@@ -2,10 +2,13 @@ import { Kysely, PostgresDialect } from "kysely";
 import { Pool } from "pg";
 import type { MarketDataDB } from "./schema.js";
 
-export function createDb(databaseUrl: string): Kysely<MarketDataDB> {
+export function createDb(databaseUrl: string, options: { max?: number; statementTimeoutMs?: number; applicationName?: string } = {}): Kysely<MarketDataDB> {
   return new Kysely<MarketDataDB>({
     dialect: new PostgresDialect({
-      pool: new Pool({ connectionString: databaseUrl, max: 10 }),
+      pool: new Pool({ connectionString: databaseUrl, max: options.max ?? 10,
+        ...(options.statementTimeoutMs===undefined?{}:{statement_timeout:options.statementTimeoutMs,query_timeout:options.statementTimeoutMs+1000,
+          connectionTimeoutMillis:options.statementTimeoutMs}),
+        ...(options.applicationName===undefined?{}:{application_name:options.applicationName}) }),
     }),
   });
 }

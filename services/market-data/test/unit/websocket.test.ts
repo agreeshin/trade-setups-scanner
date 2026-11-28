@@ -1,4 +1,5 @@
 import { once } from "node:events";
+import http from "node:http";
 import { WebSocketServer } from "ws";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { BybitClosedStream, DEFAULT_WS_OPTIONS, parseConfirmedBars, subscriptionShards } from "../../src/ingest/websocket.js";
@@ -74,14 +75,22 @@ describe("Bybit closed-candle stream", () => {
         if (mode === "payload") client.send("x".repeat(513));
       });
     });
-    stream = new BybitClosedStream({ ...DEFAULT_WS_OPTIONS, url, ackTimeoutMs: 40,
-      heartbeatMs: 20, pongTimeoutMs: 15, reconnectMinMs: 10, reconnectMaxMs: 20, maxPayloadBytes: 512 }, () => true, () => undefined);
-    stream.setSymbols([SYMBOL]);
-    await vi.waitFor(() => expect(connects).toBeGreaterThanOrEqual(2));
-    stream.stop();
-    await vi.waitFor(() => expect(server!.clients.size).toBe(0));
-    const stoppedAt = connects;
-    await new Promise((resolve) => setTimeout(resolve, 60));
-    expect(connects).toBe(stoppedAt);
+    const requests = vi.spyOn(http, "request");
+    try {
+      stream = new BybitClosedStream({ ...DEFAULT_WS_OPTIONS, url, ackTimeoutMs: 40,
+        heartbeatMs: 20, pongTimeoutMs: 15, reconnectMinMs: 10, reconnectMaxMs: 20, maxPayloadBytes: 512 }, () => true, () => undefined);
+      stream.setSymbols([SYMBOL]);
+      await vi.waitFor(() => expect(connects).toBeGreaterThanOrEqual(2));
+      stream.stop();
+      // A pre-stop handshake may still be accepted by the server after stop.
+      // Count client dials, not delayed server-side acceptance of those dials.
+      const stoppedAt = requests.mock.calls.length;
+      await new Promise((resolve) => setTimeout(resolve, 60));
+      expect(requests).toHaveBeenCalledTimes(stoppedAt);
+      await vi.waitFor(() => expect(server!.clients.size).toBe(0));
+    } finally {
+      stream?.stop();
+      requests.mockRestore();
+    }
   });
 });

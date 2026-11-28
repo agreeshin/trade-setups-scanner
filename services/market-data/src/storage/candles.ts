@@ -3,6 +3,7 @@ import type { MarketDataDB, CandleRecordJson } from "../db/schema.js";
 import { ensureMonthPartitions } from "./partitions.js";
 import { ensureWatermarks } from "./watermarks.js";
 import { recordCanonicalInserts } from "./read-guards.js";
+import { recordCoverageInserts } from "./coverage-summaries.js";
 
 export interface CandleInsert {
   openTime: Date;
@@ -135,6 +136,7 @@ export async function insertCandleBatch(
     const inserted = await tx.insertInto("candles").values(ordered.map((row) => candleValues(row.instrumentId, row.candle)))
       .onConflict((oc) => oc.constraint("candles_pkey").doNothing()).returning(["instrument_id", "open_time"]).execute();
     await recordCanonicalInserts(tx, inserted);
+    await recordCoverageInserts(tx, inserted);
     // Read back AFTER the serialized insert, including concurrent REST values.
     const keys = ordered.map((row) => ({ id: row.instrumentId, at: row.candle.openTime.toISOString() }));
     const existing = await sql<StoredShape & { instrument_id: number; open_time: Date }>`SELECT c.* FROM

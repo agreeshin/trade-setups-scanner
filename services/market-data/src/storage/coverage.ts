@@ -124,65 +124,39 @@ export interface CoverageSummaryRow {
   status: string;
   firstMinute: Date | null;
   lastMinute: Date | null;
-  totalCandles: number;
-  missingMinutes: number;
-  verifiedMinutes: number;
+  totalCandles: number | null;
+  missingMinutes: number | null;
+  verifiedMinutes: number | null;
+  summaryStatus: "fresh" | "stale" | "building" | "unavailable";
+  summaryUpdatedAt: string | null;
+  summaryRevision: string | null;
+  sourceRevision: string | null;
 }
 
-/** Aggregate snapshot across all instruments; internal missing minutes are derived
- *  as span - count, equivalent to summing gaps between consecutive candles but
- *  without the full window sort over the candle table. */
-export async function getCoverageSummaries(
-  db: Kysely<MarketDataDB>,
-): Promise<CoverageSummaryRow[]> {
-  const result = await sql<{
-    instrumentId: number;
-    exchange: string;
-    category: string;
-    symbol: string;
-    status: string;
-    firstMinute: Date | null;
-    lastMinute: Date | null;
-    totalCandles: number | null;
-    verifiedMinutes: number | null;
-  }>`
-    WITH per_instrument AS (
-      SELECT instrument_id, count(*)::int AS total, min(open_time) AS first_minute, max(open_time) AS last_minute
-      FROM candles GROUP BY instrument_id
-    ), verified AS (
-      SELECT instrument_id, sum((floor(extract(epoch FROM (to_ts - from_ts)) / 60) + 1))::int AS minutes
-      FROM gap_verifications WHERE kind = 'no_trade' GROUP BY instrument_id
-    )
+/** Catalogue-sized saved-only snapshot. Never fall back to candle history,
+ * including when metadata is absent, bootstrap is unfinished or revisions differ.
+ * Last-good columns remain visible (stale) during a bounded rebuild. */
+export async function getCoverageSummaries(db: Kysely<MarketDataDB>): Promise<CoverageSummaryRow[]> {
+  const result = await sql<Omit<CoverageSummaryRow, "missingMinutes" | "summaryUpdatedAt"> & { checkedAt: Date | null }>`
     SELECT i.id AS "instrumentId", e.code AS exchange, i.category, i.symbol, i.status,
-      p.first_minute AS "firstMinute", p.last_minute AS "lastMinute",
-      p.total AS "totalCandles", coalesce(v.minutes, 0)::int AS "verifiedMinutes"
-    FROM instruments i
-    JOIN exchanges e ON e.id = i.exchange_id
-    LEFT JOIN per_instrument p ON p.instrument_id = i.id
-    LEFT JOIN verified v ON v.instrument_id = i.id
+      s.first_minute AS "firstMinute", s.last_minute AS "lastMinute",
+      s.total_candles::double precision AS "totalCandles", s.verified_minutes::double precision AS "verifiedMinutes",
+      s.updated_at AS "checkedAt", s.source_revision::text AS "summaryRevision", h.revision::text AS "sourceRevision",
+      CASE WHEN s.instrument_id IS NULL OR h.instrument_id IS NULL OR NOT h.ready THEN 'unavailable'
+        WHEN s.total_candles IS NULL THEN 'building'
+        WHEN NOT s.build_complete OR s.source_revision IS DISTINCT FROM h.revision THEN 'stale'
+        ELSE 'fresh' END AS "summaryStatus"
+    FROM instruments i JOIN exchanges e ON e.id = i.exchange_id
+    LEFT JOIN coverage_summaries s ON s.instrument_id = i.id
+    LEFT JOIN candle_insert_heads h ON h.instrument_id = i.id
     ORDER BY i.symbol
   `.execute(db);
-  return result.rows.map((row) => {
-    const totalCandles = row.totalCandles ?? 0;
-    let missingMinutes = 0;
-    if (row.firstMinute !== null && row.lastMinute !== null) {
-      const spanMinutes =
-        Math.round((row.lastMinute.getTime() - row.firstMinute.getTime()) / 60_000) + 1;
-      missingMinutes = Math.max(0, spanMinutes - totalCandles);
-    }
-    return {
-      instrumentId: row.instrumentId,
-      exchange: row.exchange,
-      category: row.category,
-      symbol: row.symbol,
-      status: row.status,
-      firstMinute: row.firstMinute,
-      lastMinute: row.lastMinute,
-      totalCandles,
-      missingMinutes,
-      verifiedMinutes: row.verifiedMinutes ?? 0,
-    };
-  });
+  return result.rows.map(({ checkedAt, ...row }) => ({
+    ...row,
+    missingMinutes: row.totalCandles === null ? null : row.firstMinute === null || row.lastMinute === null ? 0
+      : Math.max(0, Math.round((row.lastMinute.getTime() - row.firstMinute.getTime()) / MINUTE_MS) + 1 - row.totalCandles),
+    summaryUpdatedAt: checkedAt?.toISOString() ?? null,
+  }));
 }
 
 export async function getCoverage(

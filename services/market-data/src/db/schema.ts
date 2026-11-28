@@ -144,6 +144,44 @@ export interface GapRepairJobsTable {
 }
 
 export interface MarketDataDB {
+  coverage_summaries: {
+    instrument_id: number;
+    first_minute: Date | null;
+    last_minute: Date | null;
+    total_candles: string | null;
+    verified_minutes: string | null;
+    source_revision: string | null;
+    updated_at: Date | null;
+    build_revision: string | null;
+    build_complete: boolean;
+    candle_cursor: Date | null;
+    verification_cursor: string;
+    build_total: string;
+    build_first: Date | null;
+    build_last: Date | null;
+    build_verified: string;
+    build_updated_at: Date;
+  };
+  aggregation_targets: {
+    instrument_id: number; timeframe: string; enabled: boolean;
+    revision: Generated<string>; updated_at: Generated<Date>;
+  };
+  aggregation_jobs: {
+    id: string; instrument_id: number; kind: "history" | "live" | "repair";
+    idempotency_key: string | null; request_hash: string; timeframes: string[];
+    from_unix: string; to_unix: string; effective_from_unix: string; effective_to_unix: string;
+    cursor_unix: string; checkpoint: Generated<unknown>;
+    status: Generated<"queued" | "running" | "done" | "cancelled" | "failed">;
+    lease_token: string | null; lease_until: Date | null; not_before: Generated<Date>;
+    error: string | null; source_epoch: string; source_generation: string | null;
+    created_at: Generated<Date>; updated_at: Generated<Date>;
+  };
+  aggregation_fences: {
+    job_id: string; instrument_id: number; from_unix: string; to_unix: string; generation: Generated<string>;
+  };
+  aggregation_dirty: { instrument_id: number; spans: unknown; generation: Generated<string>; updated_at: Generated<Date> };
+  aggregated_candles: AggregatedCandlesTable;
+  aggregation_heads: AggregatedCandlesTable;
   candle_source_identity: { id: number; epoch: string };
   candle_insert_heads: {
     instrument_id: number;
@@ -174,4 +212,12 @@ export interface MarketDataDB {
   gap_verifications: GapVerificationsTable;
   gap_repair_jobs: GapRepairJobsTable;
   kysely_migration: KyselyMigrationsTable;
+}
+
+export interface AggregatedCandlesTable {
+  instrument_id: number; timeframe: string; open_time_unix: string; end_time_unix: string;
+  open: string | null; high: string | null; low: string | null; close: string | null;
+  volume: string | null; quote_turnover: string | null;
+  real_minutes: number; expected_minutes: number; data_through_unix: string | null; max_minute_unix: string | null;
+  quality: unknown; provenance: unknown; computed_at: Generated<Date>; revision: Generated<string>;
 }

@@ -39,9 +39,13 @@ const CoverageSummaryResponse = Type.Object({
     status: Type.String(),
     firstMinuteUnix: Type.Union([Type.Integer(), Type.Null()]),
     lastMinuteUnix: Type.Union([Type.Integer(), Type.Null()]),
-    totalCandles: Type.Integer(),
-    missingMinutes: Type.Integer(),
-    verifiedMinutes: Type.Integer(),
+    totalCandles: Type.Union([Type.Integer(), Type.Null()]),
+    missingMinutes: Type.Union([Type.Integer(), Type.Null()]),
+    verifiedMinutes: Type.Union([Type.Integer(), Type.Null()]),
+    summaryStatus: Type.Union([Type.Literal("fresh"), Type.Literal("stale"), Type.Literal("building"), Type.Literal("unavailable")]),
+    summaryUpdatedAt: Type.Union([Type.String(), Type.Null()]),
+    summaryRevision: Type.Union([Type.String(), Type.Null()]),
+    sourceRevision: Type.Union([Type.String(), Type.Null()]),
   })),
 });
 
@@ -185,6 +189,7 @@ export function registerV1Routes(
     {
       preHandler: [requireApiKey],
       schema: {
+        description: "Saved-only catalogue-sized summary. fresh = complete at sourceRevision, not exchange freshness. stale retains last-good values; building/unavailable can have null counts. Never reads candle history or downloads data.",
         response: { 200: CoverageSummaryResponse, 401: ErrorEnvelope },
       },
     },
@@ -202,6 +207,10 @@ export function registerV1Routes(
           totalCandles: row.totalCandles,
           missingMinutes: row.missingMinutes,
           verifiedMinutes: row.verifiedMinutes,
+          summaryStatus: row.summaryStatus,
+          summaryUpdatedAt: row.summaryUpdatedAt,
+          summaryRevision: row.summaryRevision,
+          sourceRevision: row.sourceRevision,
         })),
       });
     },

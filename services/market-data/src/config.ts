@@ -1,7 +1,9 @@
 import { DEFAULT_FRESH_OPTIONS, type FreshOptions } from "./ingest/fresh.js";
 import { DEFAULT_GATE_LIMITS, type GateLimits } from "./ingest/gate.js";
+import { DEFAULT_AGGREGATION_LIMITS, type AggregationLimits } from "./aggregation/storage.js";
 
 export interface AppConfig {
+  aggregation: AggregationLimits;
   bybit: { requestTimeoutMs: number; gate: GateLimits; fresh: FreshOptions };
   databaseUrl: string;
   testDatabaseUrl?: string | undefined;
@@ -41,6 +43,18 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
   };
   const rps = bounded("BYBIT_REST_MAX_RPS", 30, 60);
   return {
+    aggregation: {
+      ...DEFAULT_AGGREGATION_LIMITS,
+      pageSize: bounded("AGGREGATION_PAGE_SIZE",1000,5000),
+      maxPendingJobs: bounded("AGGREGATION_MAX_PENDING_JOBS",100,1000),
+      maxWorkMinutes: positiveInteger(env,"AGGREGATION_MAX_WORK_MINUTES",5_270_400),
+      maxDatabaseBytes: positiveInteger(env,"MARKET_DATA_MAX_DATABASE_BYTES",100*1024**3),
+      rawReserveBytes: positiveInteger(env,"AGGREGATION_RAW_RESERVE_BYTES",5*1024**3),
+      statementTimeoutMs: bounded("AGGREGATION_STATEMENT_TIMEOUT_MS",5000,30_000),
+      leaseMs: bounded("AGGREGATION_LEASE_MS",30_000,300_000),
+      tickMs: bounded("AGGREGATION_TICK_MS",1000,30_000),
+      maxTargets: bounded("AGGREGATION_MAX_INSTRUMENTS",4096,10000),
+    },
     bybit: {
       requestTimeoutMs: bounded("BYBIT_REQUEST_TIMEOUT_MS", 5000, 60_000),
       gate: { ...DEFAULT_GATE_LIMITS, maxPerWindow: rps * 5, minIntervalMs: Math.ceil(1000 / rps), initialIntervalMs: Math.max(100, Math.ceil(1000 / rps)) },

@@ -7,6 +7,8 @@ import { createApiKeyGuard } from "./auth.js";
 import { registerV1Routes } from "./routes/v1.js";
 import type { BackfillAdmissionLimits } from "./ingest/backfill.js";
 import { registerBackupRoutes, type BackupManager } from "./backup/routes.js";
+import type { AggregationLimits } from "./aggregation/storage.js";
+import { registerAggregationRoutes } from "./routes/aggregation.js";
 
 export interface ReadinessCheck {
   name: string;
@@ -21,6 +23,7 @@ export interface AppOptions {
   backfillLimits?: BackfillAdmissionLimits;
   backupManager?: BackupManager;
   exchangeListing?: () => Promise<string[]>;
+  aggregationLimits?: AggregationLimits;
 }
 
 const HealthResponse = Type.Object({
@@ -128,6 +131,8 @@ export async function buildApp(options: AppOptions = {}): Promise<FastifyInstanc
       ...(options.backfillLimits ? { backfillLimits: options.backfillLimits } : {}),
       ...(options.exchangeListing ? { exchangeListing: options.exchangeListing } : {}),
     });
+    registerAggregationRoutes(app, {db:options.db,requireApiKey,
+      ...(options.aggregationLimits?{aggregationLimits:options.aggregationLimits}:{})});
   }
 
   return app;

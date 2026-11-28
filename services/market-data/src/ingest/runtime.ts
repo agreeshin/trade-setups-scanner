@@ -21,7 +21,7 @@ export interface IngestRuntimeOptions {
   fresh?: FreshOptions;
   onEvent?: (event: string, detail: string) => void;
 }
-export interface IngestRuntime { stop(): Promise<void> }
+export interface IngestRuntime { stop(): Promise<void>; freshDiagnostics(): ReturnType<FreshCollector["diagnostics"]> }
 
 export async function startIngestRuntime(options: IngestRuntimeOptions): Promise<IngestRuntime> {
   const clock = options.clock ?? new RealClock();
@@ -59,7 +59,7 @@ export async function startIngestRuntime(options: IngestRuntimeOptions): Promise
   const timer = setInterval(() => { void tick(); }, options.collectionIntervalMs ?? 30_000);
   void tick();
   log("ingest_started", "independent WS/fresh and serial historical lanes");
-  return { stop: async () => {
+  return { freshDiagnostics:()=>fresh.diagnostics(), stop: async () => {
     clearInterval(timer); lifetime.abort(); client.close();
     await fresh.stop(); await pulse; await history;
     log("ingest_stopped", "requests, sockets and workers drained");
