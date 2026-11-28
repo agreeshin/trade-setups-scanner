@@ -1,0 +1,48 @@
+name: market-data-standalone
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: market_admin
+      POSTGRES_DB: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_ADMIN_PASSWORD:?set POSTGRES_ADMIN_PASSWORD}
+      MARKET_DATA_DB_PASSWORD: ${MARKET_DATA_DB_PASSWORD:?set a hex MARKET_DATA_DB_PASSWORD}
+    volumes:
+      - database:/var/lib/postgresql/data
+      - ./init-db.sh:/docker-entrypoint-initdb.d/10-market-data.sh:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U market_admin -d market_data"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  market-data:
+    build:
+      context: ../..
+      dockerfile: infra/market-data/Dockerfile
+    restart: unless-stopped
+    stop_grace_period: 2m
+    environment:
+      DATABASE_URL: postgres://market_runtime:${MARKET_DATA_DB_PASSWORD}@postgres:5432/market_data
+      API_KEYS: ${MARKET_DATA_API_KEY:?set MARKET_DATA_API_KEY}
+      HOST: 0.0.0.0
+      PORT: 8080
+      BYBIT_INGEST_ENABLED: ${BYBIT_INGEST_ENABLED:-0}
+      BACKUP_SCOPE: market-data
+      BACKUP_DIR: /var/lib/market-data/backups
+      BACKUP_MAX_UPLOAD_BYTES: ${BACKUP_MAX_UPLOAD_BYTES:-128849018880}
+      BACKUP_ROLLBACK_RETENTION: ${BACKUP_ROLLBACK_RETENTION:-3}
+      MARKET_DATA_MAX_DATABASE_BYTES: ${MARKET_DATA_MAX_DATABASE_BYTES:-107374182400}
+    volumes:
+      - backups:/var/lib/market-data/backups
+    ports:
+      - "127.0.0.1:${MARKET_DATA_PORT:-8081}:8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+volumes:
+  database:
+  backups:

@@ -22,9 +22,7 @@ services:
   market-data:
     build:
       context: ../..
-      dockerfile: Dockerfile.service
-      args:
-        SERVICE: market-data
+      dockerfile: infra/market-data/Dockerfile
     restart: unless-stopped
     environment:
       DATABASE_URL: postgres://trade_setups:${POSTGRES_PASSWORD}@postgres:5432/market_data

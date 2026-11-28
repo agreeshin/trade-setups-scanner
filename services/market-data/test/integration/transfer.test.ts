@@ -17,7 +17,7 @@ import { requestBackfill, runBackfillJobOnce } from "../../src/ingest/backfill.j
 const TEST_DATABASE_URL = process.env.TEST_DATABASE_URL;
 const RESTORE_DB_NAME = "market_data_restore";
 const RESTORE_DATABASE_URL = TEST_DATABASE_URL?.replace(/[^/]+$/, RESTORE_DB_NAME);
-const CONTAINER = "trade-setups-dev-postgres";
+const CONTAINER = process.env.TEST_POSTGRES_CONTAINER ?? "trade-setups-dev-postgres";
 const MINUTE = 60_000;
 const T0 = Date.UTC(2024, 5, 1);
 const minute = (offset: number): Date => new Date(T0 + offset * MINUTE);
