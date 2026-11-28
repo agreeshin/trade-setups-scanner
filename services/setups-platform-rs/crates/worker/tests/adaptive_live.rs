@@ -1177,6 +1177,79 @@ async fn partially_adopted_candidate_survives_delayed_tail_cleanup_and_reconnect
 }
 
 #[tokio::test]
+async fn shared_control_timeouts_preserve_owned_warmup_but_candidate_source_failure_is_charged() {
+    use futures::FutureExt;
+    let Some(mut f) = LiveFixture::new("control_failure_ownership", false).await else { return; };
+    let control = PgPoolOptions::new().max_connections(1)
+        .connect_with(f.db.pool.connect_options().as_ref().clone()
+            .options([("statement_timeout", "750ms"), ("lock_timeout", "500ms")]))
+        .await.unwrap();
+    let outcome = std::panic::AssertUnwindSafe(async {
+        f.runtime = AdaptiveLiveRuntime::new(AdaptiveRuntimeLimits { warmup_pages_per_turn: 1,
+            max_history_bytes: 32 * 1024 * 1024, ..AdaptiveRuntimeLimits::default() });
+        let (spec, result) = scoped_profile(f.now, &["BTCUSDT"]);
+        sqlx::query("update continuous_generations set spec=$2,result=$3 where id=$1")
+            .bind(f.generation).bind(&spec).bind(&result).execute(&f.db.pool).await.unwrap();
+        f.tick().await.unwrap();
+        let incumbent = f.durable().await;
+        let candidate = stage(&f.db.pool, f.slot, &spec, &result).await;
+        f.market.journal.lock().unwrap().history_page_limits.insert(1, 1);
+        f.runtime.tick_at_on_pools(&f.db.pool, &control, &f.client, &AtomicBool::new(false), f.now).await.unwrap();
+        let bytes = f.runtime.retained_profile_bytes();
+        let generation_before: Value = sqlx::query_scalar("select jsonb_build_object('attempts',live_init_attempts,'deadline',live_init_deadline,'initialization',live_initialization,'status',live_init_status) from continuous_generations where id=$1")
+            .bind(candidate).fetch_one(&f.db.pool).await.unwrap();
+        assert_eq!(generation_before["attempts"], 1);
+        assert_eq!(generation_before["status"], "running");
+        let lane_before: (Option<i64>, Option<i64>, Option<String>, i64) = sqlx::query_as("select slot_id,generation_id,lease_owner,lease_token from adaptive_live_warmup_lane where id=1")
+            .fetch_one(&f.db.pool).await.unwrap();
+        assert_eq!(lane_before.1, Some(candidate));
+
+        // Three different shared stages, repeated beyond the three-attempt
+        // budget. Only these application tables are blocked, never the private
+        // supervisor lane, so shared SQL cancellation is NOT real lease loss.
+        for (table, lock_timeout) in [("adaptive_profile_handoffs", "500ms"), ("settings", "500ms"), ("continuous_slots", "500ms"), ("settings", "0")] {
+            // Last fault targets the 750ms statement deadline rather than the
+            // earlier 500ms lock deadline; production settings stay untouched.
+            sqlx::query("select set_config('lock_timeout',$1,false)").bind(lock_timeout).execute(&control).await.unwrap();
+            let mut held = f.db.pool.begin().await.unwrap();
+            sqlx::query(&format!("lock table {table} in access exclusive mode")).execute(&mut *held).await.unwrap();
+            let failed = f.runtime.tick_at_on_pools(&f.db.pool, &control, &f.client, &AtomicBool::new(false), f.now).await;
+            held.rollback().await.unwrap();
+            assert!(failed.is_err(), "injected control lock must actually fail");
+            assert!(matches!(failed, Err(setups_worker::WorkerError::LiveControl { .. })), "shared stage owns the typed error, regardless of SQLSTATE");
+            let generation_after: Value = sqlx::query_scalar("select jsonb_build_object('attempts',live_init_attempts,'deadline',live_init_deadline,'initialization',live_initialization,'status',live_init_status) from continuous_generations where id=$1")
+                .bind(candidate).fetch_one(&f.db.pool).await.unwrap();
+            assert_eq!(generation_after, generation_before, "shared {table} failure must not charge/reset/exhaust or move the deadline");
+            assert_eq!(f.runtime.retained_profile_bytes(), bytes, "shared failure cannot discard candidate RAM");
+            assert_eq!(f.durable().await, incumbent);
+            let pointers: (Option<i64>, Option<i64>) = sqlx::query_as("select active_generation_id,pending_generation_id from continuous_slots where id=$1")
+                .bind(f.slot).fetch_one(&f.db.pool).await.unwrap();
+            assert_eq!(pointers, (Some(f.generation), Some(candidate)));
+            let lane_after: (Option<i64>, Option<i64>, Option<String>, i64) = sqlx::query_as("select slot_id,generation_id,lease_owner,lease_token from adaptive_live_warmup_lane where id=1")
+                .fetch_one(&f.db.pool).await.unwrap();
+            assert_eq!(lane_after, lane_before, "supervision retains the SAME owned attempt");
+        }
+        sqlx::query("select set_config('lock_timeout','500ms',false)").execute(&control).await.unwrap();
+        // Same warmup, now a genuine candidate history HTTP failure: must
+        // report retry, release staging and preserve the accepted incumbent.
+        f.market.journal.lock().unwrap().history_error = true;
+        let error = f.runtime.tick_at_on_pools(&f.db.pool, &control, &f.client, &AtomicBool::new(false), f.now).await.unwrap_err();
+        assert!(matches!(error, setups_worker::WorkerError::WarmupFailure { .. }));
+        let failed: (String, i32) = sqlx::query_as("select live_init_status,live_init_attempts from continuous_generations where id=$1")
+            .bind(candidate).fetch_one(&f.db.pool).await.unwrap();
+        assert_eq!(failed, ("retry".into(), 1));
+        assert!(f.runtime.retained_profile_bytes() < bytes);
+        assert_eq!(f.durable().await, incumbent);
+        let lane_owner: Option<String> = sqlx::query_scalar("select lease_owner from adaptive_live_warmup_lane where id=1").fetch_one(&f.db.pool).await.unwrap();
+        assert!(lane_owner.is_none());
+    }).catch_unwind().await;
+    let _ = f.runtime.shutdown_warmup(&control).await;
+    control.close().await;
+    f.close().await;
+    if let Err(error) = outcome { std::panic::resume_unwind(error); }
+}
+
+#[tokio::test]
 async fn research_hash_and_raw_seeds_are_not_live_admission_conditions() {
     let Some(mut f)=LiveFixture::new("badcandidate",false).await else {return;};
     f.tick().await.unwrap();let before=f.durable().await.0;

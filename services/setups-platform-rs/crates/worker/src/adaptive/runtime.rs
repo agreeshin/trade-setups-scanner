@@ -43,6 +43,23 @@ const WARMUP_TIME_SLICE:Duration=Duration::from_secs(1);
 const JOIN_MAX_PER_TURN:usize=8;
 const JOIN_TIME_SLICE:Duration=Duration::from_millis(100);
 
+fn shared_control(stage:&'static str,error:impl Into<WorkerError>)->WorkerError {
+    let cause=error.into();
+    // A confirmed supervision/fence loss never becomes a neutral retry merely
+    // because it was observed while performing shared housekeeping.
+    if matches!(cause,WorkerError::WarmupControl(_)) {return cause;}
+    WorkerError::LiveControl {stage,cause:Box::new(cause)}
+}
+fn owned_work_error(candidate:Option<&str>,plans:&[SymbolPlan],stage:&'static str,error:WorkerError)->WorkerError {
+    if candidate.is_some_and(|key|plans.iter().any(|plan|plan.specs.iter().any(|spec|spec.key()==key))) {error}
+    else {shared_control(stage,error)}
+}
+fn keep_tick_error(first:&mut Option<WorkerError>,error:WorkerError) {
+    // Draining a batch must not hide a candidate failure/fence loss behind an
+    // earlier unrelated shared failure, which would make that failure neutral.
+    if first.is_none() || (matches!(first,Some(WorkerError::LiveControl {..})) && !matches!(error,WorkerError::LiveControl {..})) {*first=Some(error);}
+}
+
 fn instrument_key(instrument:&AdaptiveInstrument)->String {format!("{}/{}/{}",instrument.exchange,instrument.category,instrument.symbol)}
 fn instrument(item:&CatalogInstrument)->AdaptiveInstrument {AdaptiveInstrument {exchange:item.exchange.clone(),category:item.category.clone(),symbol:item.symbol.clone()}}
 
@@ -220,14 +237,14 @@ impl AdaptiveLiveRuntime {
                 }
                 return Ok(());
             }
-            live::release_pending_warmup(pool,&warmup.lease).await?;
+            live::release_pending_warmup(pool,&warmup.lease).await.map_err(|e|shared_control("cohort_release",e))?;
             self.discard_warmup("cohort_or_candidate_changed").await?;
         }
         if pending.is_empty() {self.admission_wait_reported=false;return Ok(());}
         for offset in 0..pending.len() {
             let index=(self.next_pending+offset)%pending.len();
             let mut candidate=pending[index].clone();
-            let Some(lease)=live::claim_pending_warmup_at(pool,&candidate,&self.worker,target).await? else {continue;};
+            let Some(lease)=live::claim_pending_warmup_at(pool,&candidate,&self.worker,target).await.map_err(|e|shared_control("claim",e))? else {continue;};
             let mut supervisor=match supervision::Supervisor::start(pool,&lease) {
                 Ok(supervisor)=>supervisor,
                 Err(error)=>{
@@ -405,7 +422,7 @@ impl AdaptiveLiveRuntime {
             let mut expected=BTreeMap::new();let mut caught_up=true;
             for spec in plan.specs.iter().filter(|spec|spec.key()!=candidate) {
                 let staged=self.state.checkpoint_for(&plan.epoch,&spec.key()).ok_or_else(||invalid("staged incumbent checkpoint missing"))?;
-                let durable=store::load_checkpoint(pool,spec.fence.slot_id,&plan.instrument).await?;
+                let durable=store::load_checkpoint(pool,spec.fence.slot_id,&plan.instrument).await.map_err(|e|shared_control("staging_predecessor",e))?;
                 if spec.waiting {
                     let production=AdaptiveRuntime::epoch_key(&plan.instrument,None);
                     // A waiting sibling has no publication authority yet.
@@ -424,7 +441,7 @@ impl AdaptiveLiveRuntime {
             self.check_supervision()?;
             let production=AdaptiveRuntime::epoch_key(&plan.instrument,None);
             if !self.state.adopt_staging(&plan.epoch,&production,&candidate,&expected)? {
-                if let Some(warmup)=&self.warmup {live::release_pending_warmup(pool,&warmup.lease).await?;}
+                if let Some(warmup)=&self.warmup {live::release_pending_warmup(pool,&warmup.lease).await.map_err(|e|shared_control("staging_release",e))?;}
                 self.discard_warmup("staging_cohort_changed").await?;break;
             }
             lifecycle::emit(Level::Debug,"adaptive_warmup_history_adopted",json!({"instrument_key":instrument_key(&plan.instrument),
@@ -458,7 +475,16 @@ impl AdaptiveLiveRuntime {
             else {Level::Debug};
         trace.finish(self,target,level,result.as_ref().err());
         if level!=Level::Debug {self.diagnostic_summary_at=Instant::now();}
-        let Err(error)=result else {return Ok(());};
+        let Err(mut error)=result else {return Ok(());};
+        if matches!(error,WorkerError::LiveControl {..}) {
+            // Keep the SAME attempt, RAM and private supervisor. A failing
+            // projection is not evidence of a bad candidate. It also cannot
+            // extend the confirmed lease, hard deadline or progress budget.
+            match self.check_supervision() {
+                Ok(())=>return Err(error),
+                Err(lost)=>error=lost,
+            }
+        }
         if let Some(warmup)=&self.warmup {
             let report=json!({"code":"adaptive_warmup_failed","message":error.to_string().chars().take(240).collect::<String>()});
             let reported=live::report_warmup_failure(pool,&warmup.lease,&report,true).await;
@@ -475,34 +501,34 @@ impl AdaptiveLiveRuntime {
     async fn tick_observed(&mut self,pool:&PgPool,data_pool:&PgPool,client:&MarketDataClient,stopped:&AtomicBool,observation_unix:i64,trace:&mut diagnostics::TickTrace)->Result<(),WorkerError> {
         if stopped.load(Ordering::SeqCst) {return Ok(());}
         self.check_supervision()?;
-        continuous::profiles::accept_handoffs(pool,continuous::ADMIN_OWNER).await?;
+        continuous::profiles::accept_handoffs(pool,continuous::ADMIN_OWNER).await.map_err(|e|shared_control("handoff",e))?;
         trace.enter("settings");
-        if settings_get(pool,"live").await?.unwrap_or(json!({}))["enabled"]!=true {
-            self.shutdown_warmup(pool).await?;
+        if settings_get(pool,"live").await.map_err(|e|shared_control("settings",e))?.unwrap_or(json!({}))["enabled"]!=true {
+            self.shutdown_warmup(pool).await.map_err(|e|shared_control("shutdown",e))?;
             self.state.clear();self.preparation.clear();
-            continuous::profiles::acknowledge_stops(pool,continuous::ADMIN_OWNER).await?;return Ok(());
+            continuous::profiles::acknowledge_stops(pool,continuous::ADMIN_OWNER).await.map_err(|e|shared_control("stop_ack",e))?;return Ok(());
         }
         trace.enter("recovery");
         // The independent supervisor owns our claim. Never reap it ahead of
         // renewal or queue its control plane behind research's owner lock.
-        if self.warmup.is_none() {live::recover_pending_warmups(pool,continuous::ADMIN_OWNER).await?;}
+        if self.warmup.is_none() {live::recover_pending_warmups(pool,continuous::ADMIN_OWNER).await.map_err(|e|shared_control("recovery",e))?;}
         let target=observation_unix.div_euclid(60)*60;
         trace.enter("projection");
-        let slots:Vec<_>=continuous::active_adaptive_slots(pool,continuous::ADMIN_OWNER).await?.into_iter().map(Arc::new).collect();
-        let pending=live::pending_adaptive_slots(pool,continuous::ADMIN_OWNER).await?;
-        if slots.is_empty() && pending.is_empty() {self.discard_warmup("no_enabled_profiles").await?;self.state.clear();self.preparation.clear();self.admission_wait_reported=false;continuous::profiles::acknowledge_stops(pool,continuous::ADMIN_OWNER).await?;return Ok(());}
+        let slots:Vec<_>=continuous::active_adaptive_slots(pool,continuous::ADMIN_OWNER).await.map_err(|e|shared_control("active_projection",e))?.into_iter().map(Arc::new).collect();
+        let pending=live::pending_adaptive_slots(pool,continuous::ADMIN_OWNER).await.map_err(|e|shared_control("pending_projection",e))?;
+        if slots.is_empty() && pending.is_empty() {self.discard_warmup("no_enabled_profiles").await?;self.state.clear();self.preparation.clear();self.admission_wait_reported=false;continuous::profiles::acknowledge_stops(pool,continuous::ADMIN_OWNER).await.map_err(|e|shared_control("stop_ack",e))?;return Ok(());}
         trace.enter("catalog");
         let catalog=client.instruments().await.map_err(|e|invalid(&e.to_string()))?;
         trace.enter("plan_refresh");
         self.check_supervision()?;
-        let active=self.active_plans(data_pool,&slots,&catalog).await?;
+        let active=self.active_plans(data_pool,&slots,&catalog).await.map_err(|e|shared_control("incumbent_plan",e))?;
         self.refresh_warmup(pool,data_pool,pending,&catalog,&active,&slots,target).await?;
         let mut wanted:BTreeMap<String,BTreeSet<String>>=BTreeMap::new();
         for plan in active.iter().chain(self.warmup.iter().flat_map(|w|w.plans.iter())) {
             wanted.entry(plan.epoch.clone()).or_default().extend(plan.specs.iter().map(ProfileSpec::key));
         }
         self.state.reconcile(&wanted);
-        continuous::profiles::acknowledge_stops(pool,continuous::ADMIN_OWNER).await?;
+        continuous::profiles::acknowledge_stops(pool,continuous::ADMIN_OWNER).await.map_err(|e|shared_control("stop_ack",e))?;
         // One current range per SOURCE, never alternating per-epoch origins.
         // Recomputed from the actual cohort so departed profiles do not leave
         // a min-ever origin or max-ever initialization boundary behind.
@@ -545,7 +571,7 @@ impl AdaptiveLiveRuntime {
                 let mut plan=cold[index].clone();
                 if !self.state.has_epoch(&plan.epoch) {
                     for spec in plan.specs.iter_mut().filter(|spec|!spec.pending) {
-                        spec.checkpoint=store::load_checkpoint(data_pool,spec.fence.slot_id,&plan.instrument).await?;
+                        spec.checkpoint=store::load_checkpoint(data_pool,spec.fence.slot_id,&plan.instrument).await.map_err(|e|shared_control("incumbent_checkpoint",e))?;
                     }
                 }
                 if let Err(error)=self.check_supervision() {first_error=Some(error);break;}
@@ -563,7 +589,7 @@ impl AdaptiveLiveRuntime {
             }
             while let Some(result)=reads.join_next().await {
                 let (plan,response)=result.map_err(|e|invalid(&e.to_string()))?;
-                if let Err(error)=self.check_supervision() {first_error.get_or_insert(error);continue;}
+                if let Err(error)=self.check_supervision() {keep_tick_error(&mut first_error,error);continue;}
                 let page=match response {
                     Ok(page)=>page,
                     Err(failure)=>{
@@ -572,7 +598,7 @@ impl AdaptiveLiveRuntime {
                         // Drain the owned batch before releasing a lease. A
                         // repair invalidation retries from the same live
                         // origin; transport/schema failures stay errors.
-                        if !failure.rebuild {first_error.get_or_insert(failure.error);}
+                        if !failure.rebuild {keep_tick_error(&mut first_error,owned_work_error(self.warmup.as_ref().map(|w|w.candidate_key.as_str()),std::slice::from_ref(&plan),"incumbent_history",failure.error));}
                         completed.insert(plan.epoch.clone());continue;
                     }
                 };
@@ -582,7 +608,7 @@ impl AdaptiveLiveRuntime {
                 let progress=self.warmup.as_ref().filter(|w|plan.specs.iter().any(|s|s.key()==w.candidate_key))
                     .map(|w|(w.supervisor.permit(),w.candidate_key.as_str()));
                 if let Err(error)=process_page(&mut self.state,data_pool,&plan,&page.bars,target,page.complete,progress).await {
-                    first_error.get_or_insert(error);continue;
+                    keep_tick_error(&mut first_error,owned_work_error(self.warmup.as_ref().map(|w|w.candidate_key.as_str()),std::slice::from_ref(&plan),"incumbent_persistence",error));continue;
                 }
                 if plan.specs.iter().any(|spec|spec.publish_enabled) {
                     if let Some(required)=preparation_requirements.get(&plan.catalog_id) {
@@ -608,7 +634,7 @@ impl AdaptiveLiveRuntime {
         }
         trace.enter("waiting_join");
         self.check_supervision()?;
-        self.join_ready_waiting(pool,&active,target).await?;
+        self.join_ready_waiting(pool,&active,target).await.map_err(|e|shared_control("incumbent_join",e))?;
         trace.enter("promotion");
         self.report_warmup_progress(target);
         self.try_promote(pool,&slots,&catalog,target,stopped).await?;
@@ -645,7 +671,7 @@ impl AdaptiveLiveRuntime {
         let mut batches=batches.into_iter();let mut first_error=None;
         loop {
             if stopped.load(Ordering::SeqCst) {break;}
-            if let Err(error)=self.check_supervision() {first_error.get_or_insert(error);break;}
+            if let Err(error)=self.check_supervision() {keep_tick_error(&mut first_error,error);break;}
             let mut reads=tokio::task::JoinSet::new();
             for batch in batches.by_ref().take(IO_CONCURRENCY) {
                 let ids:Vec<_>=batch.iter().map(|plan|plan.catalog_id).collect();
@@ -662,18 +688,19 @@ impl AdaptiveLiveRuntime {
             if reads.is_empty() {break;}
             while let Some(response)=reads.join_next().await {
                 let (batch,guards,response)=response.map_err(|e|invalid(&e.to_string()))?;
-                if let Err(error)=self.check_supervision() {first_error.get_or_insert(error);continue;}
+                if let Err(error)=self.check_supervision() {keep_tick_error(&mut first_error,error);continue;}
                 let response=match response {
                     Ok(response)=>response,
                     Err(error)=>{
                         if matches!(&error,setups_mdclient::MdClientError::Decode(_)) {
                             for plan in &batch {self.state.invalidate(&plan.epoch,None);}
                         }
-                        first_error.get_or_insert_with(||invalid(&error.to_string()));continue;
+                        keep_tick_error(&mut first_error,owned_work_error(self.warmup.as_ref().map(|w|w.candidate_key.as_str()),&batch,"incumbent_tail",invalid(&error.to_string())));continue;
                     }
                 };
                 let batch_store=batch::PgBatchStore {pool};
                 let previous:BTreeMap<_,_>=batch.iter().map(|p|(p.epoch.clone(),self.candidate_cursor(p))).collect();
+                let candidate=self.warmup.as_ref().map(|w|w.candidate_key.clone());
                 let mut window=batch::Window::new(&mut self.state,&batch_store);
                 let mut response_failed=false;
                 for item in response.instruments {
@@ -688,14 +715,14 @@ impl AdaptiveLiveRuntime {
                         }
                         window.reject(&plan.epoch);
                         if item.status!="known" || !item.read_guard.as_ref().is_some_and(|guard|guard.status==setups_mdclient::TailReadGuardStatus::Invalid) {
-                            first_error.get_or_insert_with(||invalid("source causal history changed or repair coverage is unknown"));
+                            keep_tick_error(&mut first_error,owned_work_error(candidate.as_deref(),std::slice::from_ref(plan),"incumbent_guard",invalid("source causal history changed or repair coverage is unknown")));
                         }
                         continue;
                     }
                     let bars:Vec<_>=item.candles.into_iter().map(|row|DetectorBar {open_time_unix:row.candle.open_time_unix,close:row.candle.close,quote_turnover:row.candle.quote_turnover}).collect();
                     window.state.acknowledge_source(&plan.epoch,token.unwrap())?;
                     if let Err(error)=window.prepare(plan,&bars,target).await {
-                        first_error.get_or_insert(error);
+                        keep_tick_error(&mut first_error,owned_work_error(candidate.as_deref(),std::slice::from_ref(plan),"incumbent_tail_prepare",error));
                         response_failed=true;
                         // Drop invalidates every speculative epoch in this
                         // response. Other source batches are still drained.
@@ -705,7 +732,7 @@ impl AdaptiveLiveRuntime {
                 if response_failed {
                     drop(window);
                 } else {
-                    if let Err(error)=window.finish().await {first_error.get_or_insert(error);}
+                    if let Err(error)=window.finish().await {keep_tick_error(&mut first_error,owned_work_error(candidate.as_deref(),&batch,"incumbent_tail_commit",error));}
                     for plan in &batch {self.candidate_progress(plan,previous[&plan.epoch]);}
                     for plan in &batch {self.park_waiting(plan,target);}
                 }
@@ -788,7 +815,7 @@ impl AdaptiveLiveRuntime {
                 let warmup=self.warmup.as_mut().unwrap();warmup.barrier_attempts+=1;
                 if warmup.barrier_attempts>=3 {
                     lifecycle::emit(Level::Info,"adaptive_promotion_yielded",live::warmup_diagnostic_fields(&warmup.lease));
-                    live::release_pending_warmup(pool,&warmup.lease).await?;
+                    live::release_pending_warmup(pool,&warmup.lease).await.map_err(|e|shared_control("promotion_yield",e))?;
                     self.discard_warmup("promotion_barrier_retry_limit").await?;
                 }
             },
@@ -882,15 +909,18 @@ pub(crate) async fn adaptive_live_loop(data_pool:PgPool,control_pool:PgPool,mark
         let mut owner=AdaptiveLiveRuntime::new(AdaptiveRuntimeLimits::default());
         lifecycle::emit(Level::Info,"adaptive_runtime_started",json!({"runtime_instance":owner.worker}));
         while !scan_stopped.load(Ordering::SeqCst) {
-            if let Err(error)=owner.tick_at_on_pools(&scan_data_pool,&scan_pool,&client,&scan_stopped,chrono::Utc::now().timestamp()).await {
-                if let Some(warmup)=&owner.warmup {
-                    let report=json!({"code":"adaptive_warmup_failed","message":error.to_string().chars().take(240).collect::<String>()});
-                    let _=live::report_warmup(&scan_pool,&warmup.lease,"error",None,Some(&report)).await;
-                    if let Err(error)=owner.discard_warmup("loop_failed").await {lifecycle::emit(Level::Error,"live_supervision_join_failed",json!({"error_code":diagnostics::error_code(&error)}));}
-                }
+            let tick=owner.tick_at_on_pools(&scan_data_pool,&scan_pool,&client,&scan_stopped,chrono::Utc::now().timestamp()).await;
+            let failed=tick.is_err();
+            if let Err(error)=tick {
+                // tick_at_on_pools is the sole failure-accounting/cleanup owner.
+                // In particular do not discard its neutral shared-control retry.
                 lifecycle::emit(Level::Error,"adaptive_tick_error",json!({"runtime_instance":owner.worker,"error_code":diagnostics::error_code(&error)}));
             }
-            tokio::select! {_=scan_notify.notified()=>{},_=tokio::time::sleep(Duration::from_secs(2))=>{}}
+            if failed {
+                // Notifications cannot turn a shared outage into a hot loop.
+                // The supervisor continues independently during this backoff.
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            } else {tokio::select! {_=scan_notify.notified()=>{},_=tokio::time::sleep(Duration::from_secs(2))=>{}}}
         }
         let shutdown_started=Instant::now();
         let mut fields=owner.warmup.as_ref().map_or_else(||json!({"runtime_instance":owner.worker}),|w|live::warmup_diagnostic_fields(&w.lease));
@@ -913,6 +943,30 @@ pub(crate) async fn adaptive_live_loop(data_pool:PgPool,control_pool:PgPool,mark
 mod tests {
     use super::*;
     use crate::adaptive::state::tests::{fixture,feed};
+    #[test]
+    fn candidate_failure_takes_priority_over_an_unrelated_neutral_failure() {
+        let mut first=Some(shared_control("settings",invalid("shared")));
+        keep_tick_error(&mut first,invalid("candidate source"));
+        assert!(matches!(&first,Some(WorkerError::Source(message)) if message.ends_with("candidate source")));
+        keep_tick_error(&mut first,shared_control("handoff",invalid("later shared")));
+        assert!(matches!(&first,Some(WorkerError::Source(message)) if message.ends_with("candidate source")));
+        let lost=shared_control("handoff",WorkerError::WarmupControl(WarmupControlOutcome::RenewalRejected));
+        assert!(matches!(lost,WorkerError::WarmupControl(WarmupControlOutcome::RenewalRejected)));
+        let mut shared=Some(shared_control("settings",invalid("shared")));
+        keep_tick_error(&mut shared,lost);
+        assert!(matches!(shared,Some(WorkerError::WarmupControl(WarmupControlOutcome::RenewalRejected))));
+    }
+    #[test]
+    fn work_error_ownership_uses_plan_keys_not_the_error_message_or_sqlstate() {
+        let f=fixture();let mut candidate=f.spec.clone();candidate.fence.generation_id=2;candidate.pending=true;
+        let key=candidate.key();
+        let mut plan=SymbolPlan {epoch:f.epoch,instrument:f.instrument,catalog_id:1,specs:vec![f.spec],slots:BTreeMap::new()};
+        let error=owned_work_error(Some(&key),std::slice::from_ref(&plan),"incumbent_history",invalid("market data api 504"));
+        assert!(matches!(error,WorkerError::LiveControl {..}));
+        plan.specs.push(candidate);
+        let error=owned_work_error(Some(&key),std::slice::from_ref(&plan),"incumbent_history",invalid("market data api 504"));
+        assert!(matches!(error,WorkerError::Source(_)),"same source error is candidate-owned when its plan includes the candidate");
+    }
     #[tokio::test]
     async fn cold_persistence_uses_only_data_pool_capacity() {
         for (connections,expected) in [(1,1),(2,2),(3,3),(17,16),(64,16)] {

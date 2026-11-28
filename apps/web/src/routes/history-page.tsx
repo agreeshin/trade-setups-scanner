@@ -14,6 +14,7 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from ".
 import { InstrumentPicker, type CatalogInstrument } from "./instrument-picker";
 import { endOfRangeDateChange, errorText, localTime, localTimezoneLabel, replayRange, utcMidnightOnDateChange, writePlatform } from "./platform-controls";
 import { usePlatformPoll } from "./use-platform-poll";
+import { HistoryAggregates } from "./history-aggregates";
 
 interface Coverage { instrumentId: number; firstMinuteUnix: number | null; lastMinuteUnix: number | null; totalCandles: number; intervals: { startUnix: number; endUnix: number }[]; gaps: { startUnix: number; endUnix: number }[] }
 interface BackfillJob { id: string | number; instrumentId: number; fromUnix: number; toUnix: number; status: string; checkpointUnix: number | null; error: string | null }
@@ -25,6 +26,7 @@ const HISTORY_TABS = [
   { id: "upload", label: "Загрузка истории" },
   { id: "collection", label: "Текущий сбор свечей" },
   { id: "jobs", label: "Задания загрузки" },
+  { id: "aggregates", label: "Старшие свечи" },
 ] as const;
 type HistoryTab = (typeof HISTORY_TABS)[number]["id"];
 
@@ -39,7 +41,7 @@ function InstrumentCoverage({ id, revision }: { id: number; revision: number }) 
   </section>;
 }
 
-interface CoverageSummaryRow { instrumentId: number; exchange: string; category: string; symbol: string; status: string; firstMinuteUnix: number | null; lastMinuteUnix: number | null; totalCandles: number; missingMinutes: number; verifiedMinutes: number }
+interface CoverageSummaryRow { instrumentId: number; exchange: string; category: string; symbol: string; status: string; firstMinuteUnix: number | null; lastMinuteUnix: number | null; totalCandles: number | null; missingMinutes: number | null; verifiedMinutes: number | null; summaryStatus?: "fresh" | "stale" | "building" | "unavailable"; summaryUpdatedAt?: string | null }
 interface GapRepairRow { id: number; instrumentId: number; symbol: string; status: "queued" | "running" | "done" | "failed"; gapsProcessed: number; filledMinutes: number; verifiedMinutes: number; error: string | null; createdAt: string; updatedAt: string }
 
 function CoverageOverview({ revision }: { revision: number }) {
@@ -49,12 +51,14 @@ function CoverageOverview({ revision }: { revision: number }) {
   if (state.kind === "loading") return <p className="text-sm text-muted-foreground">Загрузка обзора покрытия…</p>;
   if (state.kind === "unreachable") return <Alert variant="destructive" role="alert">Обзор покрытия неизвестен: API недоступен ({state.detail}). Это не означает отсутствие данных.</Alert>;
   const all = state.data.instruments;
-  const withData = all.filter((row) => row.totalCandles > 0).length;
+  const withData = all.filter((row) => row.totalCandles !== null && row.totalCandles > 0).length;
+  const unknown = all.filter((row) => row.totalCandles === null).length;
   const needle = filter.trim().toLowerCase();
-  const rows = all.filter((row) => (!withDataOnly || row.totalCandles > 0) && row.symbol.toLowerCase().includes(needle));
+  const rows = all.filter((row) => (!withDataOnly || row.totalCandles === null || row.totalCandles > 0 || (row.summaryStatus !== undefined && row.summaryStatus !== "fresh")) && row.symbol.toLowerCase().includes(needle));
   return <section aria-labelledby="coverage-overview-heading" className="grid gap-3">
     <SectionHeader id="coverage-overview-heading" title="Обзор покрытия истории" description="«Пропущено минут» — суммарные разрывы между первой и последней сохранённой минутой инструмента; точные интервалы — в детальном покрытии ниже." />
     <span className="text-xs text-muted-foreground">Инструментов со свечами: {withData} из {all.length}.</span>
+    {unknown > 0 && <p role="status" className="text-sm text-muted-foreground">Покрытие ещё неизвестно для {unknown} инструментов: сводка строится или недоступна. Это не означает отсутствие данных.</p>}
     <div className="flex flex-wrap items-end gap-4">
       <Field label="Фильтр по символу" className="min-w-48">{(control) => <Input value={filter} onChange={(event) => setFilter(event.target.value)} {...control} />}</Field>
       <label className="flex items-center gap-2 pb-1 text-sm"><Checkbox checked={withDataOnly} onCheckedChange={(checked) => setWithDataOnly(checked === true)} /> Только инструменты со свечами</label>
@@ -63,12 +67,12 @@ function CoverageOverview({ revision }: { revision: number }) {
       <TableHeader className="sticky top-0 bg-background"><TableRow><TableHead>Инструмент</TableHead><TableHead>Статус</TableHead><TableHead>Первая минута</TableHead><TableHead>Последняя минута</TableHead><TableHead numeric>Свечей</TableHead><TableHead numeric>Пропущено минут</TableHead><TableHead numeric>Из них без торговли</TableHead></TableRow></TableHeader>
       <TableBody>{rows.slice(0, 200).map((row) => <TableRow key={row.instrumentId}>
         <TableCell className="font-medium">{row.symbol}</TableCell>
-        <TableCell>{row.status}</TableCell>
-        <TableCell>{row.firstMinuteUnix === null ? "нет" : localTime(row.firstMinuteUnix)}</TableCell>
-        <TableCell>{row.lastMinuteUnix === null ? "нет" : localTime(row.lastMinuteUnix)}</TableCell>
-        <TableCell numeric>{row.totalCandles}</TableCell>
-        <TableCell numeric>{row.totalCandles === 0 ? "—" : row.missingMinutes}</TableCell>
-        <TableCell numeric>{row.totalCandles === 0 ? "—" : row.verifiedMinutes}</TableCell>
+        <TableCell>{row.status}{row.summaryStatus && <span className="block text-xs text-muted-foreground" title={row.summaryUpdatedAt ?? undefined}>{({ fresh: "Сводка актуальна", stale: "Сводка устарела — последние подтверждённые данные", building: "Сводка строится", unavailable: "Сводка недоступна" })[row.summaryStatus]}</span>}</TableCell>
+        <TableCell>{row.firstMinuteUnix === null ? row.totalCandles === null ? "неизвестно" : "нет" : localTime(row.firstMinuteUnix)}</TableCell>
+        <TableCell>{row.lastMinuteUnix === null ? row.totalCandles === null ? "неизвестно" : "нет" : localTime(row.lastMinuteUnix)}</TableCell>
+        <TableCell numeric>{row.totalCandles ?? "неизвестно"}</TableCell>
+        <TableCell numeric>{row.totalCandles === 0 ? "—" : row.missingMinutes ?? "неизвестно"}</TableCell>
+        <TableCell numeric>{row.totalCandles === 0 ? "—" : row.verifiedMinutes ?? "неизвестно"}</TableCell>
       </TableRow>)}</TableBody>
     </Table></div>
     {rows.length > 200 && <p className="text-sm text-muted-foreground">Показаны первые 200 из {rows.length}.</p>}
@@ -310,6 +314,7 @@ export function HistoryPage() {
         </TableRow>)}</TableBody>
       </Table>{jobs.data.jobs.length === 0 && <p>Заданий загрузки пока нет.</p>}</div>}
     </section></PageSidebarPanel>
+    <PageSidebarPanel value="aggregates" lazy><HistoryAggregates instruments={instruments} active={tab === "aggregates"} /></PageSidebarPanel>
     </PageSidebar>
   </section>;
 }

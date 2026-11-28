@@ -206,9 +206,6 @@ impl MarketDataClient {
             .await
             .map_err(|error| MdClientError::Network(error.to_string()))?;
         let status = response.status().as_u16();
-        if !response.status().is_success() {
-            return Ok((status, None));
-        }
         let payload = response.json::<Value>().await.ok();
         Ok((status, payload))
     }

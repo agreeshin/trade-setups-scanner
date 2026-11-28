@@ -202,3 +202,28 @@ async fn coverage_range_preserves_verified_no_trade_counts_and_read_only_query()
     server.abort();
     let _ = server.await;
 }
+
+#[tokio::test]
+async fn coverage_summary_proxy_preserves_building_stale_and_unknown_counts() {
+    let payload = json!({"instruments":[
+        {"instrumentId":1,"summaryStatus":"building","totalCandles":null,"missingMinutes":null,"verifiedMinutes":null,"summaryRevision":null,"sourceRevision":"81"},
+        {"instrumentId":2,"summaryStatus":"stale","totalCandles":123,"missingMinutes":4,"verifiedMinutes":2,"summaryRevision":"79","sourceRevision":"80"},
+        {"instrumentId":3,"summaryStatus":"fresh","totalCandles":0,"missingMinutes":0,"verifiedMinutes":0,"summaryRevision":"0","sourceRevision":"0"},
+        {"instrumentId":4,"summaryStatus":"unavailable","totalCandles":null,"missingMinutes":null,"verifiedMinutes":null}
+    ]});
+    let saved = payload.clone();
+    let app = Router::new().route("/v1/instruments/coverage-summary", get(move |headers: HeaderMap| {
+        let saved = saved.clone();
+        async move {
+            assert_eq!(headers.get("x-api-key").unwrap(), "test-key");
+            Json(saved)
+        }
+    }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let client = setups_mdclient::MarketDataClient::new(format!("http://{}", listener.local_addr().unwrap()), "test-key");
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
+    let result = client.proxy("GET", "/instruments/coverage-summary", None).await;
+    server.abort();
+    let _ = server.await;
+    assert_eq!(result.unwrap(), (200, Some(payload)), "the generic proxy needs no lossy coverage DTO or timeout increase");
+}

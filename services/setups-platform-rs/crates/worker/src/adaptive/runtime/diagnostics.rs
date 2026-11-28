@@ -5,6 +5,7 @@ use setups_db::diagnostics::{self as log, Level};
 pub(super) fn error_code(error: &WorkerError) -> &'static str {
     match error {
         WorkerError::WarmupFailure { cause, .. } => error_code(cause),
+        WorkerError::LiveControl { cause, .. } => error_code(cause),
         WorkerError::WarmupControl(_)=>"warmup_supervision_lost",
         WorkerError::Db(error) => log::db_error_code(error),
         WorkerError::Detector(_) => "detector",
@@ -179,7 +180,13 @@ impl TickTrace {
         }
         .into();
         if let Some(error) = error {
+            // Ownership must survive the common sink's 32-field ceiling. The
+            // initialization bounds already have admission/progress records.
+            for key in ["initialization_from_unix", "initialization_anchor_unix"] {
+                fields.as_object_mut().unwrap().remove(key);
+            }
             fields["error_code"] = error_code(error).into();
+            fields["failure_owner"] = if matches!(error, WorkerError::LiveControl { .. }) { "shared_live" } else if owner.warmup.is_some() { "candidate" } else { "runtime" }.into();
         }
         log::emit(level, "adaptive_tick_finished", fields);
     }

@@ -23,7 +23,7 @@ const coverageSummary = {
   ],
 };
 
-function stubFetch(options: { counts?: typeof emptyCounts; plans?: typeof planFixture[] } = {}) {
+function stubFetch(options: { counts?: typeof emptyCounts; plans?: typeof planFixture[]; summaries?: unknown } = {}) {
   const posts: { url: string; body: unknown }[] = [];
   vi.stubGlobal("fetch", vi.fn((url: string, init?: RequestInit) => {
     const path = url.replace(/^https?:\/\/[^/]+/, "");
@@ -39,7 +39,7 @@ function stubFetch(options: { counts?: typeof emptyCounts; plans?: typeof planFi
       return Promise.resolve(new Response(JSON.stringify({}), { status: 200 }));
     }
     if (path === "/v1/instruments") return Promise.resolve(new Response(JSON.stringify(catalog), { status: 200 }));
-    if (path === "/v1/history/instruments/coverage-summary") return Promise.resolve(new Response(JSON.stringify(coverageSummary), { status: 200 }));
+    if (path === "/v1/history/instruments/coverage-summary") return Promise.resolve(new Response(JSON.stringify(options.summaries ?? coverageSummary), { status: 200 }));
     if (path === "/v1/history/instruments/listing") return Promise.resolve(new Response(JSON.stringify({ instruments: catalog.instruments.slice(0, 2) }), { status: 200 }));
     if (path === "/v1/history/backfill-jobs") return Promise.resolve(new Response(JSON.stringify({ jobs: [], nextBeforeId: null, counts: options.counts ?? emptyCounts }), { status: 200 }));
     if (path === "/v1/history/backfill-plans") return Promise.resolve(new Response(JSON.stringify({ plans: options.plans ?? [] }), { status: 200 }));
@@ -102,6 +102,23 @@ it("shows the coverage overview table with data-only default and symbol filter",
   expect(await screen.findAllByText("—")).toHaveLength(4);
   fireEvent.change(screen.getByLabelText("Фильтр по символу"), { target: { value: "zzz" } });
   expect(await screen.findByText("Нет инструментов по текущему фильтру.")).toBeInTheDocument();
+});
+
+it("keeps building/unavailable instruments visible and last-good stale counts without false empty values", async () => {
+  stubFetch({ summaries: { instruments: [
+    { ...coverageSummary.instruments[0], summaryStatus: "stale", summaryUpdatedAt: "2026-11-25T00:00:00Z" },
+    { ...coverageSummary.instruments[1], summaryStatus: "building", totalCandles: null, missingMinutes: null, verifiedMinutes: null },
+    { ...coverageSummary.instruments[2], summaryStatus: "unavailable", totalCandles: null, missingMinutes: null, verifiedMinutes: null },
+  ] } });
+  render(<HistoryPage />);
+  await userEvent.click(screen.getByRole("tab", { name: "Текущий сбор свечей" }));
+  expect(await screen.findByText("Сводка строится")).toBeInTheDocument();
+  expect(screen.getByText("Сводка недоступна")).toBeInTheDocument();
+  expect(screen.getByText("Сводка устарела — последние подтверждённые данные")).toBeInTheDocument();
+  expect(screen.getByText("1440")).toBeInTheDocument();
+  expect(screen.getByText(/Покрытие ещё неизвестно для 2 инструментов/)).toBeInTheDocument();
+  expect(screen.getAllByText("неизвестно")).toHaveLength(10);
+  expect(screen.queryByText("Нет инструментов по текущему фильтру.")).not.toBeInTheDocument();
 });
 
 it.each(["UTC", "Asia/Yekaterinburg", "America/New_York"])("resets a newly picked date to LOCAL midnight in configured %s", (timezone) => {
@@ -178,4 +195,16 @@ it("groups long lists into separate tabs", async () => {
   expect(screen.getByText("Выберите инструмент для управления сбором.")).toBeInTheDocument();
   await userEvent.click(screen.getByRole("tab", { name: "Задания загрузки" }));
   expect(await screen.findByText("Заданий загрузки пока нет.")).toBeInTheDocument();
+});
+
+it("adds an independent higher-timeframe tab without starting aggregation or altering raw controls", async () => {
+  const posts = stubFetch();
+  render(<HistoryPage />);
+  await userEvent.click(screen.getByRole("tab", { name: "Старшие свечи" }));
+  expect(await screen.findByRole("heading", { name: "Старшие свечи" })).toBeInTheDocument();
+  expect(screen.getByLabelText("Инструмент старших свечей")).toHaveValue("");
+  expect(posts).toEqual([]);
+  await userEvent.click(screen.getByRole("tab", { name: "Загрузка истории" }));
+  expect(await screen.findByRole("heading", { name: "Загрузить историю" })).toBeInTheDocument();
+  expect(screen.getByLabelText("Начало загрузки")).toHaveValue("");
 });

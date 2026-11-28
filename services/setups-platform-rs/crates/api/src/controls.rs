@@ -1,7 +1,7 @@
 use crate::auth::SessionAuth;
 use crate::replay::{guard_auth, merge_objects, validate_algorithm_params};
-use axum::extract::{DefaultBodyLimit, Path, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::extract::{DefaultBodyLimit, OriginalUri, Path, State};
+use axum::http::{HeaderMap, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
@@ -628,6 +628,46 @@ fn parse_body(value: &str) -> Option<Value> {
     serde_json::from_str(value).ok()
 }
 
+/// Aggregate endpoints are market-data-owned. Preserve query cursors, upstream
+/// admission errors and asynchronous status codes; never touch raw collection.
+async fn h_aggregates(
+    State(state): State<Arc<ControlsState>>,
+    headers: HeaderMap,
+    OriginalUri(uri): OriginalUri,
+    method: Method,
+    body: String,
+) -> Response {
+    if let Err(response) = guard(&state, &headers, method != Method::GET) {
+        return response;
+    }
+    let Some(path) = uri.path().strip_prefix("/v1/history") else {
+        return error_response(StatusCode::BAD_REQUEST, "invalid_path");
+    };
+    let query = uri.query().unwrap_or("");
+    if query.len() > 4096 {
+        return error_response(StatusCode::BAD_REQUEST, "query_too_large");
+    }
+    let path = if query.is_empty() { path.to_owned() } else { format!("{path}?{query}") };
+    let payload = if body.is_empty() {
+        None
+    } else {
+        match parse_body(&body) {
+            Some(value) => Some(value),
+            None => return error_response(StatusCode::BAD_REQUEST, "invalid_body"),
+        }
+    };
+    let client = MarketDataClient::new(&state.market_url, &state.market_key);
+    match client.proxy(method.as_str(), &path, payload.as_ref()).await {
+        Ok((status, Some(payload))) => (
+            StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY),
+            [("cache-control", "no-store")],
+            Json(payload),
+        ).into_response(),
+        Ok(_) => error_response(StatusCode::BAD_GATEWAY, "history_service_invalid_response"),
+        Err(_) => error_response(StatusCode::BAD_GATEWAY, "history_service_unavailable"),
+    }
+}
+
 async fn h_coverage(
     State(state): State<Arc<ControlsState>>,
     headers: HeaderMap,
@@ -1037,12 +1077,75 @@ pub fn controls_router(state: Arc<ControlsState>) -> Router {
             "/v1/history/gap-repairs",
             get(h_gap_repairs).post(h_gap_repairs_post),
         )
+        .route("/v1/history/aggregates/candles", get(h_aggregates))
+        .route("/v1/history/aggregates/heads", get(h_aggregates))
+        .route("/v1/history/aggregates/status", get(h_aggregates))
+        .route("/v1/history/aggregates/coverage", get(h_aggregates))
+        .route(
+            "/v1/history/aggregates/jobs",
+            get(h_aggregates).post(h_aggregates).layer(DefaultBodyLimit::max(16384)),
+        )
+        .route("/v1/history/aggregates/jobs/{id}", get(h_aggregates))
+        .route(
+            "/v1/history/aggregates/jobs/{id}/cancel",
+            post(h_aggregates).layer(DefaultBodyLimit::max(1024)),
+        )
+        .route("/v1/history/aggregates/targets", get(h_aggregates))
+        .route(
+            "/v1/history/aggregates/targets/{instrumentId}",
+            put(h_aggregates).layer(DefaultBodyLimit::max(4096)),
+        )
         .with_state(state)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn aggregates_proxy_preserves_query_async_status_and_upstream_errors() {
+        use axum::{body::Body, http::Request, routing::any};
+        use http_body_util::BodyExt;
+        use tower::ServiceExt;
+
+        let fixture = Router::new().fallback(any(|method: Method, uri: axum::http::Uri, headers: HeaderMap, body: String| async move {
+            assert_eq!(headers.get("x-api-key").unwrap(), "market-fixture-key");
+            if method == Method::GET {
+                assert_eq!(uri.path(), "/v1/aggregates/candles");
+                assert_eq!(uri.query().unwrap(), "instrumentId=3&timeframe=1M&afterUnix=120&snapshotEpoch=e&snapshotRevision=2");
+                (StatusCode::CONFLICT, Json(json!({"error":"aggregate_snapshot_changed","message":"Restart pagination"})))
+            } else {
+                assert_eq!(uri.path(), "/v1/aggregates/jobs");
+                assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["idempotencyKey"], "same-command");
+                (StatusCode::ACCEPTED, Json(json!({"job":{"id":"saved-job","status":"queued"}})))
+            }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let fixture_task = tokio::spawn(async move { axum::serve(listener, fixture).await.unwrap(); });
+        let pool = sqlx::postgres::PgPoolOptions::new().connect_lazy("postgresql://unused@127.0.0.1/unused_test").unwrap();
+        let auth = Arc::new(SessionAuth::new(&["test-key".into()]));
+        let app = controls_router(Arc::new(ControlsState { pool: pool.clone(), auth: auth.clone(), market_url: format!("http://{address}"), market_key: "market-fixture-key".into() }));
+        let uri = "/v1/history/aggregates/candles?instrumentId=3&timeframe=1M&afterUnix=120&snapshotEpoch=e&snapshotRevision=2";
+        let denied = app.clone().oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
+        let (token, _) = auth.issue_session(crate::auth::now_ms());
+        let denied = app.clone().oneshot(Request::builder().method("PUT").uri("/v1/history/aggregates/targets/3")
+            .header("cookie", format!("platform_session={token}")).body(Body::from("{\"enabled\":true}")).unwrap()).await.unwrap();
+        assert_eq!(denied.status(), StatusCode::FORBIDDEN, "cookie mutations retain Origin/CSRF guard");
+        let response = app.clone().oneshot(Request::builder().uri(uri).header("x-api-key", "test-key").body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert_eq!(response.headers()["cache-control"], "no-store");
+        let body: Value = serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(body["error"], "aggregate_snapshot_changed");
+        let response = app.oneshot(Request::builder().method("POST").uri("/v1/history/aggregates/jobs")
+            .header("x-api-key", "test-key").body(Body::from("{\"idempotencyKey\":\"same-command\"}")).unwrap()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+        let body: Value = serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(body["job"]["id"], "saved-job");
+        fixture_task.abort();
+        pool.close().await;
+    }
 
     #[test]
     fn algorithm_dto_merges_stored_params_and_respects_enabled() {
