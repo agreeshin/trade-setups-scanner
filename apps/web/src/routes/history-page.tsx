@@ -1,5 +1,7 @@
 import { useState, type FormEvent } from "react";
 import { apiFetch } from "../lib/platform-api";
+import { clearPendingHistoryCommand, readPendingHistoryCommand, savePendingHistoryCommand,
+  type BackfillPipeline, type BackfillPlanItemsPage, type BackfillPlanRow, type PendingHistoryCommand } from "../lib/history-api";
 import { Alert } from "../components/ui/alert";
 import { Badge } from "../components/ui/badge";
 import { Button } from "../components/ui/button";
@@ -15,12 +17,77 @@ import { InstrumentPicker, type CatalogInstrument } from "./instrument-picker";
 import { endOfRangeDateChange, errorText, localTime, localTimezoneLabel, replayRange, utcMidnightOnDateChange, writePlatform } from "./platform-controls";
 import { usePlatformPoll } from "./use-platform-poll";
 import { HistoryAggregates } from "./history-aggregates";
+import { RouteActiveContext, useRouteActive } from "./route-active";
 
 interface Coverage { instrumentId: number; firstMinuteUnix: number | null; lastMinuteUnix: number | null; totalCandles: number; intervals: { startUnix: number; endUnix: number }[]; gaps: { startUnix: number; endUnix: number }[] }
 interface BackfillJob { id: string | number; instrumentId: number; fromUnix: number; toUnix: number; status: string; checkpointUnix: number | null; error: string | null }
 interface CollectionTarget { instrumentId: number; enabled: boolean; lastCollectedUnix: number | null }
 interface JobCounts { queued: number; running: number; done: number; cancel_requested: number; cancelled: number; failed: number }
-interface BackfillPlanRow { id: number; fromUnix: number; toUnix: number; status: "active" | "completed" | "cancelled"; counts: { total: number; pending: number; enqueued: number; failed: number; cancelled: number }; activeJobs: number; createdAt: string; updatedAt: string }
+
+const PHASE_LABELS = { waiting_raw: "ждёт raw", pending: "ожидает", throttled: "ограничено ресурсами", queued: "в очереди", running: "выполняется", cancel_requested: "отмена запрошена", done: "готово", failed: "ошибка", cancelled: "отменено" };
+const PIPELINE_LABELS = { pending: "Ожидает обработки", running: "Обрабатывается", done: "Обработка завершена", failed: "Ошибка обработки", cancelled: "Обработка отменена" };
+function PhaseCounts({ phase, counts }: { phase: "1m" | "HTF"; counts: BackfillPipeline["raw"] | BackfillPipeline["htf"] }) {
+  return <p className="text-xs">{phase}: {Object.entries(counts).map(([status, count]) => `${PHASE_LABELS[status as keyof typeof PHASE_LABELS]} ${count}`).join("; ")}.</p>;
+}
+function PipelineProgress({ pipeline }: { pipeline: BackfillPlanRow["pipeline"] }) {
+  if (!pipeline) return <p className="text-xs text-muted-foreground">Прогресс raw/HTF неизвестен: прежний план без pipeline.</p>;
+  return <div className="grid gap-1">
+    <Badge variant={pipeline.status === "failed" ? "danger" : pipeline.status === "done" ? "success" : pipeline.status === "running" ? "info" : "neutral"}>{PIPELINE_LABELS[pipeline.status]}</Badge>
+    <p className="text-xs">Обработано {pipeline.completedInstruments} из {pipeline.totalInstruments} инструментов; периодов: {pipeline.timeframes.length}.</p>
+    <PhaseCounts phase="1m" counts={pipeline.raw} /><PhaseCounts phase="HTF" counts={pipeline.htf} />
+    <p className="text-xs text-muted-foreground">Обработка не подтверждает полноту свечей.</p>
+  </div>;
+}
+function HistoryPlanActivity({ plans }: { plans: BackfillPlanRow[] }) {
+  const pipelines = plans.flatMap((plan) => plan.pipeline ? [plan.pipeline] : []);
+  // Fixed-size counters only; all values come from durable plan-item projections.
+  const totals: Pick<BackfillPipeline, "totalInstruments" | "completedInstruments" | "raw" | "htf"> = {
+    totalInstruments: 0, completedInstruments: 0,
+    raw: { pending: 0, throttled: 0, queued: 0, running: 0, cancel_requested: 0, done: 0, failed: 0, cancelled: 0 },
+    htf: { waiting_raw: 0, pending: 0, throttled: 0, queued: 0, running: 0, done: 0, failed: 0, cancelled: 0 },
+  };
+  for (const item of pipelines) {
+    totals.totalInstruments += item.totalInstruments; totals.completedInstruments += item.completedInstruments;
+    for (const key of Object.keys(totals.raw) as (keyof typeof totals.raw)[]) totals.raw[key] += item.raw[key];
+    for (const key of Object.keys(totals.htf) as (keyof typeof totals.htf)[]) totals.htf[key] += item.htf[key];
+  }
+  return <section aria-label="Прогресс планов истории" className="grid gap-1 rounded-md border border-input p-3">
+    <p className="text-sm font-medium">Сохраняемый прогресс raw → HTF по всем элементам планов</p>
+    {pipelines.length > 0 && <>
+      <p className="text-sm" role="status">Обработано {totals.completedInstruments} из {totals.totalInstruments} инструментов в {pipelines.length} планах. В работе: {pipelines.filter((item) => item.status === "running" || item.status === "pending").length}; с ошибкой: {pipelines.filter((item) => item.status === "failed").length}; завершено: {pipelines.filter((item) => item.status === "done").length}; отменено: {pipelines.filter((item) => item.status === "cancelled").length}.</p>
+      <PhaseCounts phase="1m" counts={totals.raw} /><PhaseCounts phase="HTF" counts={totals.htf} />
+      <p className="text-xs text-muted-foreground">Счётчики отражают элементы планов, не уникальный каталог или полноту свечей. Постановка raw-заданий и подготовка HTF — разные стадии.</p>
+    </>}
+    {plans.length > pipelines.length && <p className="text-sm text-muted-foreground">Прогресс raw/HTF неизвестен для {plans.length - pipelines.length} прежних планов без pipeline.</p>}
+    {plans.length === 0 && <p className="text-sm text-muted-foreground">Планов истории пока нет.</p>}
+  </section>;
+}
+
+function PlanItemsPage({ planId, after, revision, instruments, onPage }: { planId: number; after: number; revision: number; instruments: CatalogInstrument[]; onPage: (id: number) => void }) {
+  const state = usePlatformPoll<BackfillPlanItemsPage>(`/v1/history/backfill-plans/${planId}/items?limit=100${after ? `&afterInstrumentId=${after}` : ""}`, revision);
+  if (state.kind === "loading") return <p role="status">Чтение инструментов плана…</p>;
+  if (state.kind === "unreachable") return <Alert variant="destructive" role="alert">Инструменты плана неизвестны ({state.detail}). Это не означает, что инструментов нет.</Alert>;
+  return <>
+    <div className="overflow-x-auto"><Table><TableHeader><TableRow><TableHead>Инструмент / постановка</TableHead><TableHead>Raw 1m</TableHead><TableHead>HTF</TableHead><TableHead>Checkpoint HTF</TableHead></TableRow></TableHeader>
+      <TableBody>{state.data.items.map((item) => <TableRow key={item.instrumentId}>
+        <TableCell>{instruments.find((instrument) => instrument.id === item.instrumentId)?.symbol ?? `ID ${item.instrumentId}`}<p className="text-xs">Постановка: {item.dispatchStatus}</p></TableCell>
+        <TableCell>{PHASE_LABELS[item.rawStatus]}<p className="text-xs">Задание raw: {item.rawJobId ?? "нет"}</p>{item.rawError && <p role="alert" className="max-w-sm break-words text-xs text-danger">{item.rawError}</p>}</TableCell>
+        <TableCell>{PHASE_LABELS[item.htfStatus]}<p className="max-w-xs break-words text-xs">Задание HTF: {item.aggregationJobId ?? "нет"}</p>{item.htfError && <p role="alert" className="max-w-sm break-words text-xs text-danger">{item.htfError}</p>}</TableCell>
+        <TableCell>{item.aggregationCursorUnix === null ? "ещё нет" : localTime(item.aggregationCursorUnix)}<p className="text-xs text-muted-foreground">Не сертификат полноты.</p></TableCell>
+      </TableRow>)}</TableBody></Table></div>
+    {state.data.items.length === 0 && <p>В этой странице инструментов нет.</p>}
+    <div className="flex flex-wrap gap-2">{after > 0 && <Button variant="outline" onClick={() => onPage(0)}>Сначала</Button>}{state.data.nextAfterInstrumentId !== null && <Button variant="outline" onClick={() => onPage(state.data.nextAfterInstrumentId!)}>Следующие инструменты</Button>}</div>
+  </>;
+}
+function PlanItems({ planId, revision, instruments, active }: { planId: number; revision: number; instruments: CatalogInstrument[]; active: boolean }) {
+  const [after, setAfter] = useState(0);
+  const parentActive = useRouteActive();
+  return <RouteActiveContext.Provider value={active && parentActive}><section aria-label={`Инструменты плана ${planId}`} className="grid gap-3">
+    <SectionHeader title={`Инструменты плана #${planId}`} />
+    <p className="text-sm text-muted-foreground">До 100 инструментов на странице. Следующая страница заменяет предыдущую; сводка выше учитывает весь план.</p>
+    <PlanItemsPage key={after} planId={planId} after={after} revision={revision} instruments={instruments} onPage={setAfter} />
+  </section></RouteActiveContext.Provider>;
+}
 
 const HISTORY_TABS = [
   { id: "upload", label: "Загрузка истории" },
@@ -96,6 +163,11 @@ export function HistoryPage() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [message, setMessage] = useState<string | null>(null);
+  const [detailPlanId, setDetailPlanId] = useState<number | null>(null);
+  const [pendingHistory, setPendingHistory] = useState<{ command: PendingHistoryCommand | null; error: string | null }>(() => {
+    try { return { command: readPendingHistoryCommand(), error: null }; }
+    catch (cause) { return { command: null, error: errorText(cause) }; }
+  });
   const instruments = catalog.kind === "ready" ? catalog.data.instruments : [];
   const selected = instruments.find((instrument) => String(instrument.id) === instrumentId);
   const target = targets.kind === "ready" ? targets.data.targets.find((item) => item.instrumentId === selected?.id) : undefined;
@@ -194,24 +266,38 @@ export function HistoryPage() {
     finally { setBusy(false); }
   }
 
-  async function enqueue(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault(); setError(null); setMessage(null);
+  async function sendHistory(command: PendingHistoryCommand) {
+    setError(null); setMessage(null); setBusy(true);
     try {
-      if (pickedInstruments.length === 0) throw new Error("Выберите хотя бы один инструмент: вручную, импортом CSV или текущим листингом.");
-      const range = replayRange(from, to);
-      setBusy(true);
+      savePendingHistoryCommand(command);
+      setPendingHistory({ command, error: null });
       const response = await apiFetch("/v1/history/backfill-plans", {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ instrumentIds: pickedInstruments.map((instrument) => instrument.id), ...range }),
+        body: JSON.stringify(command),
       });
       const payload = await response.json() as { plan?: BackfillPlanRow; error?: string };
-      if (!response.ok || !payload.plan) throw new Error(payload.error ?? `HTTP ${response.status}`);
+      if (!response.ok || !payload.plan || !Number.isSafeInteger(payload.plan.id) || payload.plan.id < 1) throw new Error(payload.error ?? `HTTP ${response.status}: подтверждение плана некорректно`);
       const plan = payload.plan;
+      clearPendingHistoryCommand(command.idempotencyKey);
+      setPendingHistory({ command: readPendingHistoryCommand(), error: null });
       setRevision((value) => value + 1);
-      setMessage(`Создан план загрузки #${plan.id}: ${plan.counts.total} инструментов. Сервер сам ставит задания в очередь по мере освобождения лимитов — сейчас поставлено ${plan.counts.enqueued}, ожидает ${plan.counts.pending}${plan.counts.failed > 0 ? `, с невыполнимым объёмом: ${plan.counts.failed}` : ""}.`);
+      setMessage(`Создан план загрузки #${plan.id}: ${plan.counts.total} инструментов. Сервер распределяет инструменты плана по мере освобождения лимитов — сейчас назначено ${plan.counts.enqueued}, ожидает ${plan.counts.pending}${plan.counts.failed > 0 ? `, с невыполнимым объёмом: ${plan.counts.failed}` : ""}. Назначенные инструменты включают уже сохранённые диапазоны без отдельного raw-задания; это не количество raw-заданий или завершённых HTF.`);
     } catch (cause) { setError(errorText(cause)); }
     finally { setBusy(false); }
+  }
+  function enqueue(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault(); setError(null); setMessage(null);
+    try {
+      if (pendingHistory.command || pendingHistory.error) throw new Error("Сначала повторите неподтверждённую команду или явно выберите новую.");
+      if (pickedInstruments.length === 0) throw new Error("Выберите хотя бы один инструмент: вручную, импортом CSV или текущим листингом.");
+      const range = replayRange(from, to);
+      void sendHistory({ instrumentIds: pickedInstruments.map((instrument) => instrument.id).sort((a, b) => a - b), ...range, idempotencyKey: crypto.randomUUID() });
+    } catch (cause) { setError(errorText(cause)); }
+  }
+  function newHistoryIntent() {
+    try { clearPendingHistoryCommand(); setPendingHistory({ command: null, error: null }); setError(null); setMessage("Предыдущая команда могла быть принята. Новая загрузка потребует отдельного подтверждения; прежняя работа не отменена."); }
+    catch (cause) { setError(errorText(cause)); }
   }
 
   return <section aria-labelledby="history-heading" className="grid gap-5">
@@ -219,17 +305,25 @@ export function HistoryPage() {
     <PageSidebar label="Разделы «История и сбор»" items={HISTORY_TABS} value={tab} onValueChange={setTab}>
     {jobs.kind === "unreachable" && <Alert variant="destructive" role="alert">Статус массовых загрузок неизвестен ({jobs.detail}). Это не означает, что загрузок нет.</Alert>}
     {plans.kind === "unreachable" && <Alert variant="destructive" role="alert">Планы загрузки неизвестны ({plans.detail}). Это не означает, что планов нет.</Alert>}
+    {plans.kind === "ready" && <HistoryPlanActivity plans={plans.data.plans} />}
     {activePlans.length > 0 && <p role="status" className="text-sm text-muted-foreground">Активных планов загрузки: {activePlans.length}. Инструментов ожидают освобождения лимитов очереди: {pendingPlanItems}.</p>}
     {counts !== null && (activeJobs > 0
       ? <Alert variant="info" role="status">Идёт массовая загрузка истории: активных заданий {activeJobs} (в очереди {counts.queued}, выполняется {counts.running}, запрошена отмена {counts.cancel_requested}). Статус хранится на сервере и виден после перезагрузки страницы.</Alert>
-      : <p role="status" className="text-sm text-muted-foreground">Массовых загрузок, запущенных пользователем, сейчас нет. Постоянный ежеминутный сбор закрытых минут работает отдельно и здесь не учитывается.</p>)}
+      : <p role="status" className="text-sm text-muted-foreground">Активных raw-заданий загрузки сейчас нет. HTF может ещё ожидать или выполняться — смотрите отдельный прогресс планов. Постоянный ежеминутный сбор здесь не учитывается.</p>)}
+    {(pendingHistory.command !== null || pendingHistory.error !== null) && <Alert variant="warning" role="status">
+      <p>Подтверждение команды истории не получено. Повтор использует прежние инструменты, диапазон и идентичность; изменение полей формы не меняет этот повтор.</p>
+      {pendingHistory.command && <p>Инструментов: {pendingHistory.command.instrumentIds.length}; {localTime(pendingHistory.command.fromUnix)} – {localTime(pendingHistory.command.toUnix)}.</p>}
+      {pendingHistory.error && <p role="alert">{pendingHistory.error}</p>}
+      <p>Новая команда может создать ещё один план: прежняя могла быть принята, её работа не отменяется.</p>
+      <div className="mt-2 flex flex-wrap gap-2">{pendingHistory.command && <Button disabled={busy} variant="outline" onClick={() => { if (pendingHistory.command) void sendHistory(pendingHistory.command); }}>Повторить неподтверждённую команду</Button>}<Button disabled={busy} variant="outline" onClick={newHistoryIntent}>Новая команда вместо повтора</Button></div>
+    </Alert>}
     {error && <Alert variant="destructive" role="alert">{error}</Alert>}
     {message && <Alert variant="success" role="status">{message}</Alert>}
 
     <PageSidebarPanel value="upload" lazy><section className="grid gap-3" aria-labelledby="upload-heading">
       <SectionHeader id="upload-heading" title="Загрузить историю" description="Выберите инструменты вручную, импортом CSV без заголовка или текущим листингом Bybit, при необходимости отредактируйте список и подтвердите загрузку для выбранных дат. Один план подготавливает 1m и все 11 старших периодов для выбранных инструментов, используя сохранённые минуты. Загрузка истории не включает выключенный текущий сбор." />
       <div className="flex flex-wrap gap-2">
-        <Button type="button" variant="outline" disabled={busy} onClick={() => { void importListing(); }}>Импортировать текущий листинг Bybit (линейные USDT perpetual)</Button>
+        <Button type="button" variant="outline" className="h-auto max-w-full whitespace-normal" disabled={busy} onClick={() => { void importListing(); }}>Импортировать текущий листинг Bybit (линейные USDT perpetual)</Button>
         <Button type="button" variant="outline" disabled={busy || symbols.trim().length === 0} onClick={() => { setSymbols(""); setMessage(null); }}>Очистить выбор</Button>
       </div>
       <InstrumentPicker catalog={instruments} symbols={symbols} onChange={(value) => { setSymbols(value); setMessage(null); }} disabled={busy || catalog.kind !== "ready"} limit={null} />
@@ -239,20 +333,22 @@ export function HistoryPage() {
           <Field label="Конец загрузки">{(control) => <Input type="datetime-local" required value={to} onChange={(event) => setTo(endOfRangeDateChange(to, event.target.value))} {...control} />}</Field>
         </div>
         <p className="text-sm text-muted-foreground">Выбрано инструментов: {pickedInstruments.length}.</p>
-        <div><Button type="submit" disabled={busy || pickedInstruments.length === 0}>Создать план загрузки ({pickedInstruments.length})</Button></div>
+        <div><Button type="submit" disabled={busy || pickedInstruments.length === 0 || pendingHistory.command !== null || pendingHistory.error !== null}>Создать план загрузки ({pickedInstruments.length})</Button></div>
       </form>
       {plans.kind === "ready" && plans.data.plans.length > 0 && <div className="overflow-x-auto"><Table>
         <caption className="text-left text-muted-foreground">Планы загрузки</caption>
-        <TableHeader><TableRow><TableHead>План</TableHead><TableHead>Диапазон</TableHead><TableHead>Статус</TableHead><TableHead>Поставлено / ждёт / ошибки</TableHead><TableHead numeric>Активных заданий</TableHead><TableHead>Действие</TableHead></TableRow></TableHeader>
+        <TableHeader><TableRow><TableHead>План</TableHead><TableHead>Диапазон</TableHead><TableHead>Постановка инструментов</TableHead><TableHead>Инструментов: назначено / ждёт / ошибки</TableHead><TableHead numeric>Активных raw-заданий</TableHead><TableHead>Обработка raw → HTF</TableHead><TableHead>Действие</TableHead></TableRow></TableHeader>
         <TableBody>{plans.data.plans.map((plan) => <TableRow key={plan.id}>
           <TableCell className="font-medium">#{plan.id}</TableCell>
           <TableCell>{localTime(plan.fromUnix)} – {localTime(plan.toUnix)}</TableCell>
-          <TableCell><Badge variant={plan.status === "active" ? "info" : plan.status === "completed" ? "success" : "neutral"}>{plan.status === "active" ? "активен" : plan.status === "completed" ? "все поставлены в очередь" : "отменён"}</Badge></TableCell>
+          <TableCell><Badge variant={plan.status === "active" ? "info" : plan.status === "completed" ? "success" : "neutral"}>{plan.status === "active" ? "активен" : plan.status === "completed" ? "постановка завершена" : "отменён"}</Badge></TableCell>
           <TableCell numeric>{plan.counts.enqueued} / {plan.counts.pending} / {plan.counts.failed}</TableCell>
           <TableCell numeric>{plan.activeJobs}</TableCell>
-          <TableCell>{plan.status === "active" && <Button variant="outline" size="sm" disabled={busy} onClick={() => { void mutation(`/v1/history/backfill-plans/${plan.id}/cancel`, {}, "POST", `Отмена плана #${plan.id} запрошена: новые задания больше не ставятся, активные получают запрос отмены.`); }}>Отменить план {plan.id}</Button>}</TableCell>
+          <TableCell><section aria-label={`Прогресс плана ${plan.id}`}><PipelineProgress pipeline={plan.pipeline} /></section></TableCell>
+          <TableCell><div className="flex flex-wrap gap-2"><Button variant="outline" size="sm" onClick={() => setDetailPlanId((current) => current === plan.id ? null : plan.id)}>Инструменты плана {plan.id}</Button>{(plan.status === "active" || plan.pipeline?.status === "pending" || plan.pipeline?.status === "running") && <Button variant="outline" size="sm" disabled={busy} onClick={() => { void mutation(`/v1/history/backfill-plans/${plan.id}/cancel`, {}, "POST", `Отмена плана #${plan.id} запрошена: прекращается его потребность в raw/HTF. Сохранённая история и работа других планов/live не удаляются.`); }}>Отменить план {plan.id}</Button>}</div></TableCell>
         </TableRow>)}</TableBody>
       </Table></div>}
+      {detailPlanId !== null && <PlanItems key={detailPlanId} planId={detailPlanId} revision={revision} instruments={instruments} active={tab === "upload"} />}
     </section></PageSidebarPanel>
 
     <PageSidebarPanel value="collection" lazy><section className="grid gap-3" aria-labelledby="collection-heading">

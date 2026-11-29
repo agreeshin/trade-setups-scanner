@@ -1,10 +1,11 @@
 import { afterEach, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { applyInterfaceSettings, DEFAULT_INTERFACE_SETTINGS } from "../lib/datetime-format";
 import { HistoryPage } from "./history-page";
+import { PENDING_HISTORY_COMMAND_KEY, type BackfillPipeline, type BackfillPlanItemsPage, type BackfillPlanRow } from "../lib/history-api";
 
-afterEach(() => { cleanup(); vi.useRealTimers(); vi.unstubAllGlobals(); applyInterfaceSettings(DEFAULT_INTERFACE_SETTINGS); });
+afterEach(() => { cleanup(); vi.useRealTimers(); vi.restoreAllMocks(); vi.unstubAllGlobals(); sessionStorage.clear(); applyInterfaceSettings(DEFAULT_INTERFACE_SETTINGS); });
 
 const catalog = {
   instruments: [
@@ -14,7 +15,12 @@ const catalog = {
   ],
 };
 const emptyCounts = { queued: 0, running: 0, done: 0, cancel_requested: 0, cancelled: 0, failed: 0 };
-const planFixture = { id: 5, fromUnix: 1767225600, toUnix: 1767312000, status: "active", counts: { total: 2, pending: 1, enqueued: 1, failed: 0, cancelled: 0 }, activeJobs: 1, createdAt: "2026-01-01T00:00:00Z", updatedAt: "2026-01-01T00:00:00Z" };
+const planFixture: BackfillPlanRow = { id: 5, fromUnix: 1767225600, toUnix: 1767312000, status: "active", counts: { total: 2, pending: 1, enqueued: 1, failed: 0, cancelled: 0 }, activeJobs: 1, pipeline: null, createdAt: "2026-01-01T00:00:00Z", updatedAt: "2026-01-01T00:00:00Z" };
+const pipeline: BackfillPipeline = { version: 1, status: "running", totalInstruments: 850, completedInstruments: 834,
+  timeframes: ["2m", "5m", "10m", "15m", "30m", "1h", "2h", "4h", "1d", "1w", "1M"],
+  raw: { pending: 0, throttled: 0, queued: 0, running: 0, cancel_requested: 0, done: 850, failed: 0, cancelled: 0 },
+  htf: { waiting_raw: 0, pending: 10, throttled: 5, queued: 0, running: 0, done: 834, failed: 1, cancelled: 0 } };
+const pipelinePlan: BackfillPlanRow = { ...planFixture, status: "completed", counts: { total: 850, pending: 0, enqueued: 850, failed: 0, cancelled: 0 }, activeJobs: 0, pipeline };
 const coverageSummary = {
   instruments: [
     { instrumentId: 1, exchange: "bybit", category: "linear", symbol: "BTCUSDT", status: "active", firstMinuteUnix: 1767225600, lastMinuteUnix: 1767312000, totalCandles: 1440, missingMinutes: 5, verifiedMinutes: 2 },
@@ -23,13 +29,20 @@ const coverageSummary = {
   ],
 };
 
-function stubFetch(options: { counts?: typeof emptyCounts; plans?: typeof planFixture[]; summaries?: unknown } = {}) {
+function stubFetch(options: { counts?: typeof emptyCounts; plans?: BackfillPlanRow[]; summaries?: unknown; historyResponses?: ("lost" | "conflict" | "invalid_ack" | "ack")[]; itemsPages?: Record<string, BackfillPlanItemsPage>; itemsError?: boolean } = {}) {
   const posts: { url: string; body: unknown }[] = [];
   vi.stubGlobal("fetch", vi.fn((url: string, init?: RequestInit) => {
     const path = url.replace(/^https?:\/\/[^/]+/, "");
     if (init?.method === "POST") {
       posts.push({ url: path, body: typeof init.body === "string" ? (JSON.parse(init.body) as unknown) : null });
-      if (path === "/v1/history/backfill-plans") return Promise.resolve(new Response(JSON.stringify({ plan: planFixture }), { status: 202 }));
+      if (path === "/v1/history/backfill-plans") {
+        const attempt = posts.filter((post) => post.url === path).length - 1;
+        const outcome = options.historyResponses?.[attempt] ?? "ack";
+        if (outcome === "lost") return Promise.reject(new Error("ACK lost"));
+        if (outcome === "conflict") return Promise.resolve(new Response(JSON.stringify({ error: "idempotency_conflict" }), { status: 409 }));
+        if (outcome === "invalid_ack") return Promise.resolve(new Response(JSON.stringify({ plan: {} }), { status: 202 }));
+        return Promise.resolve(new Response(JSON.stringify({ plan: planFixture }), { status: 202 }));
+      }
       if (path === "/v1/history/gap-repairs") return Promise.resolve(new Response(JSON.stringify({ created: 2 }), { status: 202 }));
       return Promise.resolve(new Response(JSON.stringify({ jobs: [], created: 2, declined: 0 }), { status: 202 }));
     }
@@ -43,6 +56,10 @@ function stubFetch(options: { counts?: typeof emptyCounts; plans?: typeof planFi
     if (path === "/v1/history/instruments/listing") return Promise.resolve(new Response(JSON.stringify({ instruments: catalog.instruments.slice(0, 2) }), { status: 200 }));
     if (path === "/v1/history/backfill-jobs") return Promise.resolve(new Response(JSON.stringify({ jobs: [], nextBeforeId: null, counts: options.counts ?? emptyCounts }), { status: 200 }));
     if (path === "/v1/history/backfill-plans") return Promise.resolve(new Response(JSON.stringify({ plans: options.plans ?? [] }), { status: 200 }));
+    if (path.startsWith("/v1/history/backfill-plans/5/items?")) {
+      const cursor = new URL(path, "http://fixture").searchParams.get("afterInstrumentId") ?? "0";
+      return Promise.resolve(new Response(JSON.stringify(options.itemsPages?.[cursor] ?? { items: [], nextAfterInstrumentId: null }), { status: options.itemsError ? 503 : 200 }));
+    }
     if (path === "/v1/history/gap-repairs") return Promise.resolve(new Response(JSON.stringify({ jobs: [] }), { status: 200 }));
     if (path === "/v1/history/collection-targets") return Promise.resolve(new Response(JSON.stringify({ targets: [] }), { status: 200 }));
     return Promise.resolve(new Response(JSON.stringify({}), { status: 200 }));
@@ -57,10 +74,10 @@ it("shows the server-side bulk load status that survives page reloads", async ()
   expect(screen.getByText(/в очереди 2, выполняется 1/)).toBeInTheDocument();
 });
 
-it("reports absence of user bulk loads separately from routine collection", async () => {
+it("reports raw inactivity separately from HTF progress and routine collection", async () => {
   stubFetch();
   render(<HistoryPage />);
-  expect(await screen.findByText(/Массовых загрузок, запущенных пользователем, сейчас нет/)).toBeInTheDocument();
+  expect(await screen.findByText(/Активных raw-заданий загрузки сейчас нет/)).toBeInTheDocument();
 });
 
 it("imports the bybit listing, keeps the list editable and submits one confirmed batch", async () => {
@@ -72,6 +89,7 @@ it("imports the bybit listing, keeps the list editable and submits one confirmed
   await screen.findByText(/Выбрано инструментов: 0/);
   expect(screen.queryByText(/Лимит одного запуска/)).not.toBeInTheDocument();
   expect(screen.queryByText(/Уменьшите список/)).not.toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "Импортировать текущий листинг Bybit (линейные USDT perpetual)" })).toHaveClass("max-w-full", "whitespace-normal");
   await userEvent.click(screen.getByRole("button", { name: "Импортировать текущий листинг Bybit (линейные USDT perpetual)" }));
   expect(await screen.findByText(/Импортирован текущий листинг Bybit: 2/)).toBeInTheDocument();
   expect(await screen.findByText(/Выбрано инструментов: 2/)).toBeInTheDocument();
@@ -88,6 +106,163 @@ it("imports the bybit listing, keeps the list editable and submits one confirmed
   expect(plan.body.instrumentIds).toEqual([1, 2]);
   expect(plan.body.fromUnix).toBe(Date.parse("2025-12-31T19:00:00Z") / 1000);
   expect(plan.body.toUnix).toBe(Date.parse("2026-01-01T19:00:00Z") / 1000);
+  expect((posts[0]!.body as { idempotencyKey: string }).idempotencyKey).toMatch(/^[A-Za-z0-9._:-]{1,128}$/);
+});
+
+it("shows durable raw-done / HTF-pending, throttled and failed counters over all 850 items on every tab and reload", async () => {
+  const posts = stubFetch({ plans: [pipelinePlan] });
+  const view = render(<HistoryPage />);
+  const common = await screen.findByRole("region", { name: "Прогресс планов истории" });
+  expect(within(common).getByText(/Обработано 834 из 850 инструментов/)).toBeInTheDocument();
+  expect(within(common).getByText(/1m:.*готово 850/)).toBeInTheDocument();
+  expect(within(common).getByText(/HTF:.*ожидает 10.*ограничено ресурсами 5.*ошибка 1/)).toBeInTheDocument();
+  expect(screen.getByText("постановка завершена")).toBeInTheDocument();
+  const row = screen.getByRole("region", { name: "Прогресс плана 5" });
+  expect(within(row).getByText(/Обработано 834 из 850/)).toBeInTheDocument();
+  for (const name of ["Текущий сбор свечей", "Задания загрузки", "Старшие свечи"]) {
+    await userEvent.click(screen.getByRole("tab", { name }));
+    expect(within(common).getByText(/HTF:.*ожидает 10.*ограничено ресурсами 5/)).toBeVisible();
+  }
+  view.unmount(); render(<HistoryPage />);
+  expect(within(await screen.findByRole("region", { name: "Прогресс планов истории" })).getByText(/Обработано 834 из 850/)).toBeInTheDocument();
+  expect(posts).toEqual([]);
+});
+
+it.each([null, undefined])("never infers HTF completion for a legacy pipeline %s", async (legacy) => {
+  const legacyPlan = { ...pipelinePlan };
+  if (legacy === null) legacyPlan.pipeline = null;
+  else delete legacyPlan.pipeline;
+  stubFetch({ plans: [legacyPlan] }); render(<HistoryPage />);
+  expect(await screen.findByText("постановка завершена")).toBeInTheDocument();
+  expect(screen.getAllByText(/Прогресс raw\/HTF неизвестен/).length).toBeGreaterThan(0);
+  expect(screen.queryByText(/Обработано 850 из 850/)).not.toBeInTheDocument();
+  expect(screen.queryByText("Обработка завершена")).not.toBeInTheDocument();
+});
+
+it("distinguishes 850 dispatched plan instruments from 16 raw jobs after the cached834 bypass", async () => {
+  const cachedPlan: BackfillPlanRow = { ...pipelinePlan, activeJobs: 16, pipeline: { ...pipeline, completedInstruments: 0,
+    raw: { ...pipeline.raw, done: 834, queued: 16 },
+    htf: { ...pipeline.htf, waiting_raw: 16, pending: 834, throttled: 0, done: 0, failed: 0 },
+  } };
+  stubFetch({ plans: [cachedPlan], counts: { ...emptyCounts, queued: 16 } }); render(<HistoryPage />);
+  expect(await screen.findByText("постановка завершена")).toBeInTheDocument();
+  expect(screen.getByRole("columnheader", { name: "Постановка инструментов" })).toBeInTheDocument();
+  expect(screen.getByRole("columnheader", { name: "Инструментов: назначено / ждёт / ошибки" })).toBeInTheDocument();
+  expect(screen.getByRole("columnheader", { name: "Активных raw-заданий" })).toBeInTheDocument();
+  expect(screen.getByRole("cell", { name: "850 / 0 / 0" })).toBeInTheDocument();
+  expect(screen.getByRole("cell", { name: "16" })).toBeInTheDocument();
+  const progress = screen.getByRole("region", { name: "Прогресс плана 5" });
+  expect(within(progress).getByText(/1m:.*в очереди 16.*готово 834/)).toBeInTheDocument();
+  expect(within(progress).getByText(/HTF:.*ждёт raw 16.*ожидает 834/)).toBeInTheDocument();
+  expect(within(progress).getByText(/Обработано 0 из 850/)).toBeInTheDocument();
+  expect(screen.queryByText("все поставлены в очередь")).not.toBeInTheDocument();
+  expect(screen.queryByText("Обработка завершена")).not.toBeInTheDocument();
+});
+
+it("can cancel the plan while HTF is outstanding after raw dispatch completed", async () => {
+  const posts = stubFetch({ plans: [pipelinePlan] }); render(<HistoryPage />);
+  await userEvent.click(await screen.findByRole("button", { name: "Отменить план 5" }));
+  expect(await screen.findByText(/Отмена плана #5 запрошена/)).toBeInTheDocument();
+  expect(posts.map((post) => post.url)).toEqual(["/v1/history/backfill-plans/5/cancel"]);
+});
+
+it("pages per-plan instrument details without accumulating earlier records or creating work", async () => {
+  const item = { instrumentId: 1, dispatchStatus: "enqueued", rawStatus: "done" as const, htfStatus: "throttled" as const, rawJobId: null, aggregationJobId: null, rawError: null, htfError: "database_bytes_exceeded", aggregationCursorUnix: null };
+  const posts = stubFetch({ plans: [pipelinePlan], itemsPages: {
+    "0": { items: [item], nextAfterInstrumentId: 1 },
+    "1": { items: [{ ...item, instrumentId: 2, htfStatus: "running", aggregationJobId: "saved-htf-job", aggregationCursorUnix: 1767225600, htfError: null }], nextAfterInstrumentId: null },
+  } });
+  render(<HistoryPage />); await userEvent.click(await screen.findByRole("button", { name: "Инструменты плана 5" }));
+  const detail = await screen.findByRole("region", { name: "Инструменты плана 5" });
+  expect(await within(detail).findByText("database_bytes_exceeded")).toBeInTheDocument();
+  await userEvent.click(within(detail).getByRole("button", { name: "Следующие инструменты" }));
+  expect(await within(detail).findByText(/saved-htf-job/)).toBeInTheDocument();
+  expect(within(detail).queryByText("database_bytes_exceeded")).not.toBeInTheDocument();
+  expect(within(detail).queryByRole("button", { name: "Следующие инструменты" })).not.toBeInTheDocument();
+  await userEvent.click(within(detail).getByRole("button", { name: "Сначала" }));
+  expect(await within(detail).findByText("database_bytes_exceeded")).toBeInTheDocument();
+  expect(posts).toEqual([]);
+});
+
+it("keeps failed item reads unknown rather than showing no instruments", async () => {
+  stubFetch({ plans: [pipelinePlan], itemsError: true }); render(<HistoryPage />);
+  await userEvent.click(await screen.findByRole("button", { name: "Инструменты плана 5" }));
+  expect(await screen.findByText(/Инструменты плана неизвестны/)).toBeInTheDocument();
+  expect(screen.queryByText("В этой странице инструментов нет.")).not.toBeInTheDocument();
+});
+
+it("polls item details only while visible and aborts requests/timers when closed or unmounted", async () => {
+  stubFetch({ plans: [pipelinePlan] }); const view = render(<HistoryPage />);
+  await userEvent.click(await screen.findByRole("button", { name: "Инструменты плана 5" }));
+  await screen.findByText("В этой странице инструментов нет.");
+  await userEvent.click(screen.getByRole("tab", { name: "Текущий сбор свечей" }));
+  vi.useFakeTimers();
+  fireEvent.click(screen.getByRole("tab", { name: "Загрузка истории" }));
+  await act(async () => { await Promise.resolve(); });
+  const fetch = vi.mocked(globalThis.fetch);
+  const reads = () => fetch.mock.calls.filter(([url]) => typeof url === "string" && url.includes("/backfill-plans/5/items?"));
+  const before = reads().length;
+  await act(async () => { await vi.advanceTimersByTimeAsync(3001); });
+  expect(reads().length).toBeGreaterThan(before);
+  fireEvent.click(screen.getByRole("tab", { name: "Задания загрузки" }));
+  const paused = reads().length;
+  await act(async () => { await vi.advanceTimersByTimeAsync(6000); });
+  expect(reads()).toHaveLength(paused);
+  expect(reads().some(([, init]) => init?.signal?.aborted)).toBe(true);
+  view.unmount(); expect(vi.getTimerCount()).toBe(0);
+});
+
+async function prepareHistory() {
+  await userEvent.click(screen.getByRole("button", { name: "Импортировать текущий листинг Bybit (линейные USDT perpetual)" }));
+  await screen.findByText(/Выбрано инструментов: 2/);
+  fireEvent.change(screen.getByLabelText("Начало загрузки"), { target: { value: "2026-01-01T00:00" } });
+  fireEvent.change(screen.getByLabelText("Конец загрузки"), { target: { value: "2026-01-02T00:00" } });
+}
+it("retains the exact single POST identity after lost ACK/reload and uses a new key for later intentional identical loading", async () => {
+  const posts = stubFetch({ historyResponses: ["lost", "ack", "ack"] });
+  const view = render(<HistoryPage />); await prepareHistory();
+  await userEvent.click(screen.getByRole("button", { name: "Создать план загрузки (2)" }));
+  expect(await screen.findByText("ACK lost")).toBeInTheDocument();
+  expect(sessionStorage.getItem(PENDING_HISTORY_COMMAND_KEY)).not.toBeNull();
+  view.unmount(); render(<HistoryPage />);
+  expect(posts).toHaveLength(1);
+  await userEvent.click(screen.getByRole("button", { name: "Повторить неподтверждённую команду" }));
+  await screen.findByText(/Создан план загрузки #5/);
+  expect(posts).toHaveLength(2); expect(posts[1]!.body).toEqual(posts[0]!.body);
+  expect(sessionStorage.getItem(PENDING_HISTORY_COMMAND_KEY)).toBeNull();
+  await prepareHistory(); await userEvent.click(screen.getByRole("button", { name: "Создать план загрузки (2)" }));
+  await screen.findByText(/Создан план загрузки #5/);
+  const first = posts[0]!.body as { idempotencyKey: string };
+  const later = posts[2]!.body as { idempotencyKey: string };
+  expect(later.idempotencyKey).not.toBe(first.idempotencyKey);
+  expect(posts.every((post) => post.url === "/v1/history/backfill-plans")).toBe(true);
+});
+
+it("retains HTTP409 identity until explicit new intent and does not auto-submit a replacement", async () => {
+  const posts = stubFetch({ historyResponses: ["conflict", "ack"] }); render(<HistoryPage />); await prepareHistory();
+  await userEvent.click(screen.getByRole("button", { name: "Создать план загрузки (2)" }));
+  expect(await screen.findByText("idempotency_conflict")).toBeInTheDocument();
+  const before = sessionStorage.getItem(PENDING_HISTORY_COMMAND_KEY);
+  expect(before).not.toBeNull();
+  await userEvent.click(screen.getByRole("button", { name: "Новая команда вместо повтора" }));
+  expect(posts).toHaveLength(1); expect(sessionStorage.getItem(PENDING_HISTORY_COMMAND_KEY)).toBeNull();
+  await userEvent.click(screen.getByRole("button", { name: "Создать план загрузки (2)" }));
+  await screen.findByText(/Создан план загрузки #5/);
+  expect(posts[1]!.body).not.toEqual(posts[0]!.body);
+});
+
+it("does not send a POST when pending identity cannot be persisted", async () => {
+  const posts = stubFetch(); render(<HistoryPage />); await prepareHistory();
+  vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => { throw new Error("Storage denied"); });
+  await userEvent.click(screen.getByRole("button", { name: "Создать план загрузки (2)" }));
+  expect(await screen.findByText("Storage denied")).toBeInTheDocument(); expect(posts).toEqual([]);
+});
+
+it("does not clear uncertain identity for a malformed success response", async () => {
+  const posts = stubFetch({ historyResponses: ["invalid_ack"] }); render(<HistoryPage />); await prepareHistory();
+  await userEvent.click(screen.getByRole("button", { name: "Создать план загрузки (2)" }));
+  expect(await screen.findByText(/подтверждение плана некорректно/)).toBeInTheDocument();
+  expect(posts).toHaveLength(1); expect(sessionStorage.getItem(PENDING_HISTORY_COMMAND_KEY)).not.toBeNull();
 });
 
 it("shows the coverage overview table with data-only default and symbol filter", async () => {

@@ -628,7 +628,7 @@ fn parse_body(value: &str) -> Option<Value> {
     serde_json::from_str(value).ok()
 }
 
-/// Aggregate endpoints are market-data-owned. Preserve query cursors, upstream
+/// Saved market-data reads and aggregate commands are market-data-owned. Preserve query cursors, upstream
 /// admission errors and asynchronous status codes; never touch raw collection.
 async fn h_aggregates(
     State(state): State<Arc<ControlsState>>,
@@ -1060,6 +1060,8 @@ pub fn controls_router(state: Arc<ControlsState>) -> Router {
             "/v1/history/backfill-plans",
             get(h_backfill_plans).post(h_backfill_plans_post),
         )
+        .route("/v1/history/backfill-plans/{id}", get(h_aggregates))
+        .route("/v1/history/backfill-plans/{id}/items", get(h_aggregates))
         .route(
             "/v1/history/backfill-plans/{id}/cancel",
             post(h_plan_cancel),
@@ -1101,6 +1103,73 @@ pub fn controls_router(state: Arc<ControlsState>) -> Router {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn history_plan_reads_preserve_pipeline_pagination_auth_and_upstream_errors() {
+        use axum::{body::Body, http::Request, routing::any};
+        use http_body_util::BodyExt;
+        use tower::ServiceExt;
+
+        let fixture = Router::new().fallback(any(|method: Method, uri: axum::http::Uri, headers: HeaderMap, body: String| async move {
+            assert_eq!(headers.get("x-api-key").unwrap(), "market-fixture-key");
+            match (method, uri.path()) {
+                (Method::GET, "/v1/backfill-plans/5") => (StatusCode::OK, Json(json!({"plan":{"id":5,"status":"completed","pipeline":{"version":1,"status":"running","totalInstruments":850,"completedInstruments":834,"htf":{"throttled":16}}}}))),
+                (Method::GET, "/v1/backfill-plans/5/items") => {
+                    assert_eq!(uri.query().unwrap(), "limit=100&afterInstrumentId=834");
+                    (StatusCode::OK, Json(json!({"items":[{"instrumentId":835,"rawStatus":"done","htfStatus":"throttled","htfError":"database_bytes_exceeded","aggregationCursorUnix":null}],"nextAfterInstrumentId":835})))
+                }
+                (Method::GET, "/v1/backfill-plans/6/items") => (StatusCode::NOT_FOUND, Json(json!({"error":"plan_not_found"}))),
+                (Method::GET, "/v1/backfill-plans/7/items") => (StatusCode::BAD_REQUEST, Json(json!({"error":"invalid_query","message":"limit must be <=200"}))),
+                (Method::GET, "/v1/backfill-plans/8/items") => (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"error":"progress_unavailable"}))),
+                (Method::POST, "/v1/backfill-plans") => {
+                    let value: Value = serde_json::from_str(&body).unwrap();
+                    assert_eq!(value["idempotencyKey"], "same-history-command");
+                    assert_eq!(value["instrumentIds"], json!([1,2]));
+                    (StatusCode::ACCEPTED, Json(json!({"plan":{"id":5}})))
+                }
+                other => panic!("unexpected upstream request: {other:?}"),
+            }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let fixture_task = tokio::spawn(async move { axum::serve(listener, fixture).await.unwrap(); });
+        let pool = sqlx::postgres::PgPoolOptions::new().connect_lazy("postgresql://unused@127.0.0.1/unused_test").unwrap();
+        let auth = Arc::new(SessionAuth::new(&["test-key".into()]));
+        let app = controls_router(Arc::new(ControlsState { pool: pool.clone(), auth: auth.clone(), market_url: format!("http://{address}"), market_key: "market-fixture-key".into() }));
+        let uri = "/v1/history/backfill-plans/5/items?limit=100&afterInstrumentId=834";
+        let denied = app.clone().oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
+        let (token, _) = auth.issue_session(crate::auth::now_ms());
+        let response = app.clone().oneshot(Request::builder().uri(uri).header("cookie", format!("platform_session={token}")).body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()["cache-control"], "no-store");
+        let body: Value = serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(body["items"][0]["htfError"], "database_bytes_exceeded");
+        assert_eq!(body["nextAfterInstrumentId"], 835);
+        let response = app.clone().oneshot(Request::builder().uri("/v1/history/backfill-plans/5").header("x-api-key", "test-key").body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()["cache-control"], "no-store");
+        let body: Value = serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(body["plan"]["status"], "completed");
+        assert_eq!(body["plan"]["pipeline"]["htf"]["throttled"], 16);
+        for (id, status, error) in [(6, StatusCode::NOT_FOUND, "plan_not_found"), (7, StatusCode::BAD_REQUEST, "invalid_query"), (8, StatusCode::SERVICE_UNAVAILABLE, "progress_unavailable")] {
+            let response = app.clone().oneshot(Request::builder().uri(format!("/v1/history/backfill-plans/{id}/items?limit=201")).header("x-api-key", "test-key").body(Body::empty()).unwrap()).await.unwrap();
+            assert_eq!(response.status(), status);
+            assert_eq!(response.headers()["cache-control"], "no-store");
+            let body: Value = serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
+            assert_eq!(body["error"], error);
+            if id == 7 { assert_eq!(body["message"], "limit must be <=200"); }
+        }
+        let oversized = format!("/v1/history/backfill-plans/5/items?q={}", "x".repeat(4097));
+        let response = app.clone().oneshot(Request::builder().uri(oversized).header("x-api-key", "test-key").body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let denied = app.clone().oneshot(Request::builder().method("POST").uri("/v1/history/backfill-plans").header("cookie", format!("platform_session={token}")).body(Body::from("{}")).unwrap()).await.unwrap();
+        assert_eq!(denied.status(), StatusCode::FORBIDDEN, "ordinary POST retains Origin/CSRF guard");
+        let response = app.oneshot(Request::builder().method("POST").uri("/v1/history/backfill-plans").header("x-api-key", "test-key").body(Body::from("{\"instrumentIds\":[1,2],\"fromUnix\":0,\"toUnix\":600,\"idempotencyKey\":\"same-history-command\"}")).unwrap()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "existing ordinary POST proxy status is unchanged");
+        fixture_task.abort();
+        pool.close().await;
+    }
 
     #[tokio::test]
     async fn aggregates_proxy_preserves_query_async_status_and_upstream_errors() {
