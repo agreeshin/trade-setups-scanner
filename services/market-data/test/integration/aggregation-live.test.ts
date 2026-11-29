@@ -1,0 +1,588 @@
+import { randomUUID } from "node:crypto";
+import Fastify from "fastify";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { sql, type Kysely } from "kysely";
+import { createDb } from "../../src/db/db.js";
+import { createMigrator } from "../../src/db/migrator.js";
+import type { MarketDataDB } from "../../src/db/schema.js";
+import { createApiKeyGuard } from "../../src/auth.js";
+import { registerAggregationRoutes } from "../../src/routes/aggregation.js";
+import { AggregationWorker } from "../../src/aggregation/runtime.js";
+import { bucketBounds, createAccumulator, TIMEFRAMES } from "../../src/aggregation/model.js";
+import { DEFAULT_AGGREGATION_LIMITS, aggregationBudget, cancelAggregationJob, createAggregationJob, getLiveOverview, listAggregationTargets, liveProgress, reconcileCollectionTargets, type LiveOverview } from "../../src/aggregation/storage.js";
+import { setCollectionTarget, setCollectionTargets } from "../../src/ingest/continuous.js";
+import { cancelBackfillRequest, DEFAULT_BACKFILL_ADMISSION_LIMITS, requestBackfill, runBackfillJobOnce } from "../../src/ingest/backfill.js";
+import type { BybitClient } from "../../src/ingest/bybit.js";
+import { ensureInstrument, ensureInstruments } from "../../src/storage/instruments.js";
+import { insertCandles } from "../../src/storage/candles.js";
+
+const URL = process.env.AGGREGATION_LIVE_TEST_DATABASE_URL;
+const BASE = Date.parse("2024-05-31T12:00:00Z") / 1000;
+const limits = { ...DEFAULT_AGGREGATION_LIMITS, pageSize: 3, rawReserveBytes: 0 };
+
+describe.skipIf(!URL)("raw-authoritative saved live aggregation", () => {
+  const schema = `aggregation_live_${randomUUID().replaceAll("-", "")}`;
+  let root: Kysely<MarketDataDB>, db: Kysely<MarketDataDB>;
+  let id: number, scopedUrl: string;
+  const ids: number[] = [], workers: AggregationWorker[] = [], errors: unknown[] = [];
+  beforeAll(async () => {
+    root = createDb(URL!);
+    await sql`CREATE SCHEMA ${sql.id(schema)}`.execute(root);
+    const scoped = new globalThis.URL(URL!); scoped.searchParams.set("options", `-c search_path=${schema}`);
+    scopedUrl = scoped.toString();
+    db = createDb(scopedUrl, { max: 5, statementTimeoutMs: 5000 });
+    const migration = await createMigrator(db).migrateToLatest();
+    if (migration.error) throw new Error("Live migration failed", { cause: migration.error });
+  });
+  const instrument = async () => {
+    const value = await ensureInstrument(db, { exchangeCode: "bybit", category: "linear", symbol: `LIVE${randomUUID().replaceAll("-", "")}USDT` });
+    ids.push(value); return value;
+  };
+  beforeEach(async () => { errors.length = 0; id = await instrument(); });
+  afterEach(async () => {
+    await Promise.all(workers.splice(0).map((worker) => worker.stop()));
+    if (ids.length) {
+      for (const table of ["aggregation_jobs", "aggregation_heads", "aggregated_candles", "aggregation_dirty", "aggregation_targets", "collection_targets",
+        "gap_verifications", "candle_conflicts", "candles", "backfill_jobs"] as const) await db.deleteFrom(table).where("instrument_id", "in", ids).execute();
+      await db.deleteFrom("instruments").where("id", "in", ids.splice(0)).execute();
+    }
+  });
+  afterAll(async () => { try { await db?.destroy(); } finally { if (root) { try { await sql`DROP SCHEMA ${sql.id(schema)} CASCADE`.execute(root); } finally { await root.destroy(); } } } });
+  const worker = (now = BASE + 120, canRunHistory = () => true, afterRead?: NonNullable<ConstructorParameters<typeof AggregationWorker>[4]>["afterRead"]) => {
+    const value = new AggregationWorker(db, limits, () => now, (error) => errors.push(error), { canRunHistory, ...(afterRead ? { afterRead } : {}) });
+    workers.push(value); return value;
+  };
+  const seed = (times: number[]) => insertCandles(db, id, times.map((time) => ({ openTime: new Date(time * 1000), open: "10", high: "12", low: "9", close: "11", volume: "0.1", quoteTurnover: "1.1" })));
+
+  it("mirrors actual raw writes to all eleven periods without re-enabling old-off onlyMissing choices", async () => {
+    const other = await instrument();
+    await setCollectionTarget(db, id, false);
+    expect(await setCollectionTargets(db, [id, other], true, true)).toBe(1);
+    const targets = await listAggregationTargets(db);
+    expect(targets.filter((target) => target.instrumentId === id)).toHaveLength(11);
+    expect(targets.filter((target) => target.instrumentId === id).every((target) => !target.enabled)).toBe(true);
+    expect(targets.filter((target) => target.instrumentId === other && target.enabled)).toHaveLength(11);
+    expect(await setCollectionTargets(db, [id, other], true, true)).toBe(0);
+    expect(await db.selectFrom("aggregation_jobs").select("id").execute()).toEqual([]);
+  });
+
+  it("resolves concurrent insert-only choices atomically without a second authoritative HTF intent", async () => {
+    await Promise.all([setCollectionTargets(db, [id], true, true), setCollectionTargets(db, [id], false, true)]);
+    const raw = await db.selectFrom("collection_targets").select("enabled").where("instrument_id", "=", id).executeTakeFirstOrThrow();
+    expect((await listAggregationTargets(db, id)).every((target) => target.enabled === raw.enabled)).toBe(true);
+    await setCollectionTarget(db, id, false);
+    expect(await setCollectionTargets(db, [id], true, true)).toBe(0);
+    expect((await listAggregationTargets(db, id)).every((target) => !target.enabled)).toBe(true);
+  });
+
+  it("reconciles persisted raw intent without enabling raw, creating history or deleting old heads", async () => {
+    await db.insertInto("collection_targets").values({ instrument_id: id, enabled: true }).execute();
+    await reconcileCollectionTargets(db);
+    expect((await listAggregationTargets(db, id)).filter((target) => target.enabled)).toHaveLength(11);
+    await db.updateTable("collection_targets").set({ enabled: false }).where("instrument_id", "=", id).execute();
+    await reconcileCollectionTargets(db);
+    expect((await listAggregationTargets(db, id)).every((target) => !target.enabled)).toBe(true);
+    expect(await db.selectFrom("aggregation_jobs").select("id").execute()).toEqual([]);
+  });
+
+  it("rejects public legacy HTF writes and serves a bounded authorized saved-state overview", async () => {
+    await setCollectionTarget(db, id, true);
+    const other = await instrument(); await setCollectionTarget(db, other, false);
+    const app = Fastify(); registerAggregationRoutes(app, { db, requireApiKey: createApiKeyGuard(["live-test-key"]) });
+    const headers = { "x-api-key": "live-test-key" };
+    try {
+      expect((await app.inject({ url: "/v1/aggregates/live" })).statusCode).toBe(401);
+      const refused = await app.inject({ method: "PUT", url: `/v1/aggregates/targets/${id}`, headers, payload: { enabled: false } });
+      expect(refused.statusCode).toBe(409); expect(refused.json<{ error: string }>().error).toBe("managed_live_targets");
+      const page = await app.inject({ url: "/v1/aggregates/live?limit=1", headers });
+      expect(page.statusCode, page.body).toBe(200);
+      const value = page.json<LiveOverview>();
+      expect(value).toMatchObject({ version: 1, control: "collection_targets", nextAfterInstrumentId: id });
+      expect(value.items).toHaveLength(1); expect(value.items[0]).toMatchObject({ instrumentId: id, rawEnabled: true, rawWaiting: true, job: null });
+      expect(value.items[0]!.timeframes).toHaveLength(11);
+      expect(value.items[0]!.timeframes.every((tf) => tf.head === null && tf.state !== "fresh")).toBe(true);
+      await db.insertInto("aggregation_heads").values({ instrument_id: id, timeframe: "2m", open_time_unix: String(BASE), end_time_unix: String(BASE + 120),
+        open: "10", high: "12", low: "9", close: "11", volume: "0.1", quote_turnover: "1.1", real_minutes: 1, expected_minutes: 2,
+        data_through_unix: String(BASE + 60), max_minute_unix: String(BASE), quality: { missingMinutes: 1 },
+        provenance: { source: "canonical_closed_1m", sourceThroughUnix: BASE + 60 } }).execute();
+      const saved = await getLiveOverview(db, { instrumentId: id }, BASE + 600);
+      expect(saved.items[0]!.timeframes.find((tf) => tf.timeframe === "2m")).toMatchObject({ state: "waiting_raw", head: { stale: true } });
+      expect((await app.inject({ url: "/v1/aggregates/live?limit=101", headers })).statusCode).toBe(400);
+      const next = await getLiveOverview(db, { afterInstrumentId: id, limit: 1 });
+      expect(next.items[0]).toMatchObject({ instrumentId: other, rawEnabled: false });
+      expect(await db.selectFrom("aggregation_jobs").select("id").execute()).toEqual([]);
+    } finally { await app.close(); }
+  });
+
+  it("initializes only current per-TF heads from one shared month prefix and preserves identity on restart", async () => {
+    const month = bucketBounds("1M", BASE).openTimeUnix;
+    await seed([month, BASE]); await setCollectionTarget(db, id, true);
+    await worker(BASE + 60).pollOnce(1);
+    let job = await db.selectFrom("aggregation_jobs").selectAll().where("instrument_id", "=", id).where("kind", "=", "live").executeTakeFirstOrThrow();
+    expect(liveProgress(job.checkpoint)).toMatchObject({ phase: "fresh", admitted: false });
+    const originalId = job.id;
+    const heads = await db.selectFrom("aggregation_heads").selectAll().where("instrument_id", "=", id).execute();
+    expect(heads).toHaveLength(11);
+    for (const tf of TIMEFRAMES) expect(heads.find((head) => head.timeframe === tf)?.open_time_unix).toBe(String(bucketBounds(tf, BASE + 60).openTimeUnix));
+    expect(heads.find((head) => head.timeframe === "2m")).toMatchObject({ real_minutes: 1, volume: "0.1" });
+    expect(heads.find((head) => head.timeframe === "1M")).toMatchObject({ real_minutes: 2, volume: "0.2" });
+    expect(await db.selectFrom("aggregated_candles").selectAll().where("instrument_id", "=", id).execute()).toEqual([]);
+    await seed([BASE + 60]); await worker(BASE + 120).pollOnce(1);
+    job = await db.selectFrom("aggregation_jobs").selectAll().where("id", "=", originalId).executeTakeFirstOrThrow();
+    expect(Number(job.cursor_unix)).toBe(BASE + 120);
+    const overview = await getLiveOverview(db, { instrumentId: id }, BASE + 120);
+    expect(overview.items[0]!.timeframes.every((tf) => tf.state === "fresh")).toBe(true);
+    expect(overview.items[0]!.timeframes.every((tf) => tf.head?.stale === false)).toBe(true);
+    expect(errors).toEqual([]);
+  });
+
+  it("raw disable invalidates an active page but retains heads, history and its checkpoint", async () => {
+    await seed([BASE]); await setCollectionTarget(db, id, true);
+    await worker(BASE + 60).pollOnce(1);
+    const before = await db.selectFrom("aggregation_jobs").selectAll().where("instrument_id", "=", id).where("kind", "=", "live").executeTakeFirstOrThrow();
+    const heads = await db.selectFrom("aggregation_heads").selectAll().where("instrument_id", "=", id).orderBy("timeframe").execute();
+    await seed([BASE + 60]);
+    await worker(BASE + 120, () => true, async () => { await setCollectionTarget(db, id, false); }).pollOnce(1);
+    const cancelled = await db.selectFrom("aggregation_jobs").selectAll().where("id", "=", before.id).executeTakeFirstOrThrow();
+    expect(cancelled).toMatchObject({ status: "cancelled", checkpoint: before.checkpoint, lease_token: null });
+    expect(await db.selectFrom("aggregation_heads").selectAll().where("instrument_id", "=", id).orderBy("timeframe").execute()).toEqual(heads);
+    expect((await getLiveOverview(db, { instrumentId: id }, BASE + 120)).items[0]!.timeframes.every((tf) => tf.state === "disabled" && tf.head?.stale)).toBe(true);
+    await worker(BASE + 180).pollOnce(1);
+    expect(await db.selectFrom("aggregation_jobs").selectAll().where("instrument_id", "=", id).where("status", "in", ["queued", "running"]).execute()).toEqual([]);
+    expect(errors).toEqual([]);
+  });
+
+  it("catches up disabled time from eligible per-TF checkpoints without doubling sums, keeping the resumed ID on worker restart", async () => {
+    await seed([BASE]); await setCollectionTarget(db, id, true); await worker(BASE + 60).pollOnce(1);
+    const previous = await db.selectFrom("aggregation_jobs").selectAll().where("instrument_id", "=", id).where("kind", "=", "live").executeTakeFirstOrThrow();
+    await setCollectionTarget(db, id, false);
+    await seed([1, 2, 3, 4, 5, 6].map((n) => BASE + n * 60)); await setCollectionTarget(db, id, true);
+    await worker(BASE + 420).pollOnce(1);
+    const resumed = await db.selectFrom("aggregation_jobs").selectAll().where("instrument_id", "=", id).where("status", "=", "queued").executeTakeFirstOrThrow();
+    expect(resumed.id).not.toBe(previous.id);
+    for (let n = 0; n < 10; n += 1) {
+      const current = await db.selectFrom("aggregation_jobs").selectAll().where("id", "=", resumed.id).executeTakeFirstOrThrow();
+      if (liveProgress(current.checkpoint)?.phase === "fresh") break;
+      await worker(BASE + 420).pollOnce(1);
+    }
+    expect(liveProgress((await db.selectFrom("aggregation_jobs").selectAll().where("id", "=", resumed.id).executeTakeFirstOrThrow()).checkpoint)?.phase).toBe("fresh");
+    const closed = await db.selectFrom("aggregated_candles").selectAll().where("instrument_id", "=", id).where("timeframe", "=", "2m").orderBy("open_time_unix").execute();
+    expect(closed.map((row) => [Number(row.open_time_unix), row.volume])).toEqual([[BASE, "0.2"], [BASE + 120, "0.2"], [BASE + 240, "0.2"]]);
+    expect(errors).toEqual([]);
+  });
+
+  it("new periods do not inherit another legacy period's older checkpoint floor", async () => {
+    await seed([-4, -3, -2, -1, 0].map((n) => BASE + n * 60));
+    const epoch = await db.selectFrom("candle_source_identity").select("epoch").executeTakeFirstOrThrow();
+    await db.insertInto("aggregation_targets").values({ instrument_id: id, timeframe: "2m", enabled: false }).execute();
+    await db.insertInto("aggregation_jobs").values({ id: randomUUID(), instrument_id: id, kind: "live", status: "cancelled", idempotency_key: null,
+      request_hash: "legacy-live", timeframes: ["2m"], from_unix: String(BASE - 600), to_unix: String(BASE + 60),
+      effective_from_unix: String(BASE - 600), effective_to_unix: String(BASE + 120), cursor_unix: String(BASE - 240),
+      checkpoint: { version: 1, accumulators: { "2m": createAccumulator("2m", BASE - 240) } }, source_epoch: epoch.epoch,
+      source_generation: null, lease_token: null, lease_until: null, error: null }).execute();
+    await setCollectionTarget(db, id, true);
+    const w = worker(BASE + 60); for (let n = 0; n < 5; n += 1) await w.pollOnce(1);
+    const job = await db.selectFrom("aggregation_jobs").selectAll().where("instrument_id", "=", id).where("status", "=", "queued").executeTakeFirstOrThrow();
+    expect(liveProgress(job.checkpoint)?.floors).toMatchObject({ "2m": BASE - 240, "5m": BASE });
+    const rows = await db.selectFrom("aggregated_candles").selectAll().where("instrument_id", "=", id).execute();
+    expect(rows.filter((row) => row.timeframe === "2m").map((row) => Number(row.open_time_unix))).toEqual([BASE - 240, BASE - 120]);
+    expect(rows.filter((row) => row.timeframe === "5m")).toEqual([]);
+    const head = await db.selectFrom("aggregation_heads").selectAll().where("instrument_id", "=", id).where("timeframe", "=", "5m").executeTakeFirstOrThrow();
+    expect(head).toMatchObject({ open_time_unix: String(BASE), real_minutes: 1, volume: "0.1" });
+    expect(errors).toEqual([]);
+  });
+
+  it("background bootstrap is visibly throttled while an already-fresh instrument advances", async () => {
+    await seed([BASE]); await setCollectionTarget(db, id, true); await worker(BASE + 60).pollOnce(1);
+    const other = await instrument(); await setCollectionTarget(db, other, true);
+    await seed([BASE + 60]);
+    await worker(BASE + 120, () => false).pollOnce(4);
+    const page = await getLiveOverview(db, {}, BASE + 120);
+    expect(page.items.find((row) => row.instrumentId === id)!.timeframes.every((tf) => tf.state === "fresh")).toBe(true);
+    const pending = page.items.find((row) => row.instrumentId === other)!;
+    expect(pending.job).toMatchObject({ admitted: false, error: "waiting_raw_reserve_or_fresh_backpressure" });
+    expect(pending.timeframes.every((tf) => tf.state === "throttled" && tf.head === null)).toBe(true);
+    expect(errors).toEqual([]);
+  });
+
+  it("large checkpoint catch-up is background-admitted, pressure-paused and bounded across restart", async () => {
+    await seed([BASE]); await setCollectionTarget(db, id, true); await worker(BASE + 60).pollOnce(1);
+    await seed(Array.from({ length: 10 }, (_, n) => BASE + (n + 1) * 60));
+    await worker(BASE + 660, () => false).pollOnce(4);
+    let job = await db.selectFrom("aggregation_jobs").selectAll().where("instrument_id", "=", id).where("kind", "=", "live").executeTakeFirstOrThrow();
+    expect(Number(job.cursor_unix)).toBe(BASE + 60);
+    expect((await getLiveOverview(db, { instrumentId: id }, BASE + 660)).items[0]!.timeframes.every((tf) => tf.state === "throttled")).toBe(true);
+    await worker(BASE + 660).pollOnce(1);
+    job = await db.selectFrom("aggregation_jobs").selectAll().where("id", "=", job.id).executeTakeFirstOrThrow();
+    expect(Number(job.cursor_unix)).toBe(BASE + 240);
+    expect(liveProgress(job.checkpoint)).toMatchObject({ phase: "catchup", admitted: true });
+    for (let n = 0; n < 5; n += 1) await worker(BASE + 660).pollOnce(1);
+    expect(liveProgress((await db.selectFrom("aggregation_jobs").selectAll().where("id", "=", job.id).executeTakeFirstOrThrow()).checkpoint)?.phase).toBe("fresh");
+    expect(errors).toEqual([]);
+  });
+
+  it.each([false, true])("cancels obsolete live ownership with saved data when persisted raw is off/absent, without reconciliation churn (absent=%s)", async (absent) => {
+    await seed([BASE]); await setCollectionTarget(db, id, true); await worker(BASE + 60).pollOnce(1);
+    await seed([BASE + 60]); await worker(BASE + 120).pollOnce(1);
+    const original = await db.selectFrom("aggregation_jobs").selectAll().where("instrument_id", "=", id).where("kind", "=", "live").executeTakeFirstOrThrow();
+    expect(await db.selectFrom("aggregation_fences").selectAll().where("job_id", "=", original.id).execute()).toHaveLength(1);
+    const savedHeads = await db.selectFrom("aggregation_heads").selectAll().where("instrument_id", "=", id).orderBy("timeframe").execute();
+    const savedHistory = await db.selectFrom("aggregated_candles").selectAll().where("instrument_id", "=", id).orderBy("timeframe").execute();
+    expect(savedHistory.length).toBeGreaterThan(0);
+    if (absent) await db.deleteFrom("collection_targets").where("instrument_id", "=", id).execute();
+    else await db.updateTable("collection_targets").set({ enabled: false }).where("instrument_id", "=", id).execute();
+    await worker(BASE + 180, () => false).pollOnce(1);
+    const projected = await listAggregationTargets(db, id);
+    expect(projected.every((target) => !target.enabled)).toBe(true);
+    expect(await db.selectFrom("aggregation_jobs").selectAll().where("id", "=", original.id).executeTakeFirstOrThrow())
+      .toMatchObject({ status: "cancelled", checkpoint: original.checkpoint, lease_token: null });
+    expect(await db.selectFrom("aggregation_fences").selectAll().where("job_id", "=", original.id).execute()).toEqual([]);
+    await worker(BASE + 180, () => false).pollOnce(1);
+    expect(await listAggregationTargets(db, id)).toEqual(projected);
+    expect(await db.selectFrom("aggregation_heads").selectAll().where("instrument_id", "=", id).orderBy("timeframe").execute()).toEqual(savedHeads);
+    expect(await db.selectFrom("aggregated_candles").selectAll().where("instrument_id", "=", id).orderBy("timeframe").execute()).toEqual(savedHistory);
+    expect(await db.selectFrom("aggregation_jobs").select("id").where("kind", "!=", "live").execute()).toEqual([]);
+    expect(await db.selectFrom("backfill_jobs").select("id").execute()).toEqual([]);
+    expect(errors).toEqual([]);
+  });
+
+  it("keeps admission floors and job identity over restart/calendar rollover during incomplete bootstrap", async () => {
+    const admission = Date.parse("2024-05-31T23:59:00Z") / 1000, month = bucketBounds("1M", admission).openTimeUnix;
+    await seed([...Array.from({ length: 6 }, (_, n) => month + n * 60), admission - 60]);
+    await setCollectionTarget(db, id, true); await worker(admission).pollOnce(1);
+    const initial = await db.selectFrom("aggregation_jobs").selectAll().where("instrument_id", "=", id).where("kind", "=", "live").executeTakeFirstOrThrow();
+    const progress = liveProgress(initial.checkpoint)!;
+    expect(progress.phase).toBe("bootstrap"); expect(Number(initial.cursor_unix)).toBe(month + 180);
+    await seed([admission, admission + 60]);
+    const resumed = worker(admission + 120);
+    for (let n = 0; n < 6; n += 1) await resumed.pollOnce(1);
+    const completed = await db.selectFrom("aggregation_jobs").selectAll().where("id", "=", initial.id).executeTakeFirstOrThrow();
+    expect(liveProgress(completed.checkpoint)).toMatchObject({ phase: "fresh", floors: progress.floors });
+    const heads = await db.selectFrom("aggregation_heads").selectAll().where("instrument_id", "=", id).execute();
+    expect(heads).toHaveLength(11);
+    for (const tf of TIMEFRAMES) expect(heads.find((head) => head.timeframe === tf)?.open_time_unix).toBe(String(bucketBounds(tf, admission + 120).openTimeUnix));
+    const history = await db.selectFrom("aggregated_candles").selectAll().where("instrument_id", "=", id).where("timeframe", "=", "2m").execute();
+    expect(history.every((row) => Number(row.open_time_unix) >= progress.floors["2m"]!)).toBe(true);
+    const finalHeads = await db.selectFrom("aggregation_heads").selectAll().where("instrument_id", "=", id).orderBy("timeframe").execute();
+    await resumed.pollOnce(2);
+    expect(await db.selectFrom("aggregation_heads").selectAll().where("instrument_id", "=", id).orderBy("timeframe").execute()).toEqual(finalHeads);
+    expect(errors).toEqual([]);
+  });
+
+  it("does not report a consumed current head fresh after a real late source insertion invalidated it", async () => {
+    const month = bucketBounds("1M", BASE).openTimeUnix;
+    await seed([month, BASE]); await setCollectionTarget(db, id, true); await worker(BASE + 60).pollOnce(1);
+    expect((await getLiveOverview(db, { instrumentId: id }, BASE + 60)).items[0]!.timeframes.find((tf) => tf.timeframe === "1M")?.state).toBe("fresh");
+    await seed([month + 60]);
+    const stale = (await getLiveOverview(db, { instrumentId: id }, BASE + 60)).items[0]!.timeframes.find((tf) => tf.timeframe === "1M")!;
+    expect(stale).toMatchObject({ state: "catching_up", head: { stale: true } });
+    await worker(BASE + 60).pollOnce(6);
+    expect((await getLiveOverview(db, { instrumentId: id }, BASE + 60)).items[0]!.timeframes.find((tf) => tf.timeframe === "1M"))
+      .toMatchObject({ state: "fresh", head: { stale: false, realMinutes: 3 } });
+    expect(errors).toEqual([]);
+  });
+
+  it("a real settings-lock timeout cannot prevent an already-fresh page from committing", async () => {
+    await seed([BASE]); await setCollectionTarget(db, id, true); await worker(BASE + 60).pollOnce(1);
+    const other = await instrument();
+    await db.insertInto("collection_targets").values({ instrument_id: other, enabled: true }).execute(); // Persisted startup projection drift.
+    const single = createDb(scopedUrl, { max: 1, statementTimeoutMs: 5000, applicationName: "aggregation-live-settings-proof" });
+    const control = createDb(scopedUrl, { max: 1, statementTimeoutMs: 5000 });
+    let release = () => undefined as void;
+    const unlock = new Promise<void>((resolve) => { release = resolve; });
+    let acquired = () => undefined as void;
+    const locked = new Promise<void>((resolve) => { acquired = resolve; });
+    const holding = control.transaction().execute(async (tx) => { await sql`SELECT pg_advisory_xact_lock(716243921)`.execute(tx); acquired(); await unlock; });
+    const w = new AggregationWorker(single, limits, () => BASE + 120, (error) => errors.push(error)); workers.push(w);
+    let poll: Promise<number> | undefined;
+    try {
+      await Promise.race([locked, holding]); await seed([BASE + 60]);
+      poll = w.pollOnce(1);
+      let waiting = false;
+      for (let n = 0; n < 100; n += 1) {
+        const state = await sql<{ waiting: boolean }>`SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE application_name='aggregation-live-settings-proof'
+          AND wait_event_type='Lock' AND query LIKE '%716243921%') waiting`.execute(db);
+        if (state.rows[0]!.waiting) { waiting = true; break; }
+        await new Promise<void>((resolve) => setTimeout(resolve, 10));
+      }
+      expect(waiting).toBe(true);
+      const current = await db.selectFrom("aggregation_jobs").select("cursor_unix").where("instrument_id", "=", id).where("kind", "=", "live").executeTakeFirstOrThrow();
+      expect(Number(current.cursor_unix)).toBe(BASE + 120); // Commit precedes settings timeout, not merely eventual progress after release.
+      await expect(poll).resolves.toBe(1);
+      expect(errors).toHaveLength(1);
+      expect(errors[0]).toMatchObject({ message: "Aggregation live reconciliation failed", cause: { code: "57014" } });
+    } finally {
+      release(); await holding; await poll; await w.stop(); await Promise.all([single.destroy(), control.destroy()]);
+    }
+  }, 15_000);
+
+  it("an active legacy subset loses ownership on all11 expansion and only its own period inherits the checkpoint", async () => {
+    await seed([-4, -3, -2, -1, 0].map((n) => BASE + n * 60));
+    await db.insertInto("collection_targets").values({ instrument_id: id, enabled: true }).execute();
+    await db.insertInto("aggregation_targets").values({ instrument_id: id, timeframe: "2m", enabled: true }).execute();
+    const epoch = await db.selectFrom("candle_source_identity").select("epoch").executeTakeFirstOrThrow();
+    const previousId = randomUUID(), checkpoint = { version: 1, accumulators: { "2m": createAccumulator("2m", BASE - 120) } };
+    const values = { instrument_id: id, timeframe: "2m", open: "10", high: "12", low: "9", close: "11", quote_turnover: "2.2",
+      expected_minutes: 2, quality: {}, provenance: { source: "canonical_closed_1m", sourceEpoch: epoch.epoch, sourceThroughUnix: BASE - 120 } };
+    await db.insertInto("aggregated_candles").values({ ...values, open_time_unix: String(BASE - 240), end_time_unix: String(BASE - 120),
+      volume: "0.2", real_minutes: 2, data_through_unix: String(BASE - 120), max_minute_unix: String(BASE - 180) }).execute();
+    await db.insertInto("aggregation_jobs").values({ id: previousId, instrument_id: id, kind: "live", status: "queued", idempotency_key: null,
+      request_hash: "active-legacy", timeframes: ["2m"], from_unix: String(BASE - 240), to_unix: String(BASE + 60),
+      effective_from_unix: String(BASE - 240), effective_to_unix: String(BASE + 120), cursor_unix: String(BASE - 120), checkpoint,
+      source_epoch: epoch.epoch, source_generation: null, lease_token: null, lease_until: null, error: null }).execute();
+    const fence = await db.insertInto("aggregation_fences").values({ job_id: previousId, instrument_id: id, from_unix: String(BASE - 240), to_unix: String(BASE - 120) }).returning("generation").executeTakeFirstOrThrow();
+    await db.updateTable("aggregation_jobs").set({ source_generation: fence.generation }).where("id", "=", previousId).execute();
+    const active = await db.selectFrom("aggregation_jobs").selectAll().where("id", "=", previousId).executeTakeFirstOrThrow();
+    const oldFailedId = randomUUID();
+    await db.insertInto("aggregation_jobs").values({ ...active, id: oldFailedId, status: "failed", request_hash: "older-legacy-intent", error: "older failure",
+      source_generation: null, updated_at: new Date(BASE * 1000) }).execute();
+    let invalidated = false;
+    await worker(BASE + 60, () => true, async (job) => {
+      if (job.id === previousId) { await reconcileCollectionTargets(db); invalidated = true; }
+    }).pollOnce(1);
+    expect(invalidated).toBe(true);
+    expect(await db.selectFrom("aggregation_jobs").selectAll().where("id", "=", previousId).executeTakeFirstOrThrow())
+      .toMatchObject({ status: "cancelled", checkpoint, cursor_unix: String(BASE - 120), lease_token: null });
+    expect(await db.selectFrom("aggregation_fences").selectAll().where("job_id", "=", previousId).execute()).toEqual([]);
+    const replacement = await db.selectFrom("aggregation_jobs").selectAll().where("instrument_id", "=", id).where("status", "=", "queued").executeTakeFirstOrThrow();
+    expect(replacement.timeframes).toHaveLength(11);
+    expect(liveProgress(replacement.checkpoint)?.floors).toEqual({ "2m": BASE - 120 }); // New periods remain unpinned until real admission.
+    expect(await db.selectFrom("aggregation_heads").selectAll().where("instrument_id", "=", id).execute()).toEqual([]);
+    await worker(BASE + 60).pollOnce(1);
+    expect(liveProgress((await db.selectFrom("aggregation_jobs").select("checkpoint").where("id", "=", replacement.id).executeTakeFirstOrThrow()).checkpoint)?.floors)
+      .toMatchObject({ "2m": BASE - 120, "5m": BASE });
+    expect(await db.selectFrom("aggregation_jobs").select("error").where("id", "=", oldFailedId).executeTakeFirstOrThrow()).toEqual({ error: "older failure" });
+    expect(errors).toEqual([]);
+  });
+
+  it("bounds a failed owner's retries by intent generation and recovers on explicit raw off/on without erasing evidence", async () => {
+    await seed([BASE]); await setCollectionTarget(db, id, true); await worker(BASE + 60).pollOnce(1);
+    await seed([BASE + 60]);
+    const failure = new Error("transient live page failure");
+    await worker(BASE + 120, () => true, () => Promise.reject(failure)).pollOnce(1);
+    const failed = await db.selectFrom("aggregation_jobs").selectAll().where("instrument_id", "=", id).where("kind", "=", "live").executeTakeFirstOrThrow();
+    expect(failed).toMatchObject({ status: "failed", error: failure.message });
+    const idle = worker(BASE + 120); for (let n = 0; n < 3; n += 1) await idle.pollOnce(1);
+    expect(await db.selectFrom("aggregation_jobs").select("id").where("instrument_id", "=", id).where("kind", "=", "live").execute()).toHaveLength(1);
+    await setCollectionTarget(db, id, false); await setCollectionTarget(db, id, true);
+    await worker(BASE + 120).pollOnce(3);
+    const recovered = await db.selectFrom("aggregation_jobs").selectAll().where("instrument_id", "=", id).where("kind", "=", "live").where("status", "=", "queued").executeTakeFirstOrThrow();
+    expect(recovered.id).not.toBe(failed.id); expect(liveProgress(recovered.checkpoint)?.phase).toBe("fresh");
+    expect(await db.selectFrom("aggregation_jobs").selectAll().where("id", "=", failed.id).executeTakeFirstOrThrow()).toEqual(failed);
+    expect(await db.selectFrom("aggregated_candles").select(["real_minutes", "volume"]).where("instrument_id", "=", id).where("timeframe", "=", "2m").execute())
+      .toEqual([{ real_minutes: 2, volume: "0.2" }]);
+    expect(errors).toEqual([failure]);
+  });
+
+  it("consumes an already-admitted capacity-filling reservation while refusing another new job", async () => {
+    const month = bucketBounds("1M", BASE).openTimeUnix;
+    await seed([...Array.from({ length: 6 }, (_, n) => month + n * 60), BASE]); await setCollectionTarget(db, id, true);
+    await worker(BASE + 60).pollOnce(1);
+    const before = await db.selectFrom("aggregation_jobs").selectAll().where("instrument_id", "=", id).where("kind", "=", "live").executeTakeFirstOrThrow();
+    expect(liveProgress(before.checkpoint)?.admitted).toBe(true);
+    const budget = await aggregationBudget(db, limits), full = { ...limits, maxDatabaseBytes: Number(budget.bytes) + Number(budget.reserved) + limits.rawReserveBytes };
+    await expect(createAggregationJob(db, { instrumentId: id, timeframes: ["2m"], fromUnix: BASE, toUnix: BASE + 120, idempotencyKey: randomUUID() }, full))
+      .rejects.toMatchObject({ code: "aggregation_capacity" });
+    const w = new AggregationWorker(db, full, () => BASE + 60, (error) => errors.push(error)); workers.push(w);
+    await w.pollOnce(1);
+    const after = await db.selectFrom("aggregation_jobs").selectAll().where("id", "=", before.id).executeTakeFirstOrThrow();
+    expect(Number(after.cursor_unix)).toBeGreaterThan(Number(before.cursor_unix));
+    const paused = new AggregationWorker(db, full, () => BASE + 60, (error) => errors.push(error), { canRunHistory: () => false }); workers.push(paused);
+    await paused.pollOnce(1);
+    expect((await db.selectFrom("aggregation_jobs").select("cursor_unix").where("id", "=", before.id).executeTakeFirstOrThrow()).cursor_unix).toBe(after.cursor_unix);
+    expect(errors).toEqual([]);
+  });
+
+  it("pins never-started periods only at first actual admission after a calendar boundary", async () => {
+    const admission = Date.parse("2024-05-31T23:59:00Z") / 1000, later = admission + 120;
+    await seed([admission - 60, admission + 60]); await setCollectionTarget(db, id, true);
+    const denied = new AggregationWorker(db, { ...limits, maxPendingJobs: 0 }, () => admission, (error) => errors.push(error)); workers.push(denied);
+    await denied.pollOnce(1);
+    const pending = await db.selectFrom("aggregation_jobs").selectAll().where("instrument_id", "=", id).where("kind", "=", "live").executeTakeFirstOrThrow();
+    expect(liveProgress(pending.checkpoint)?.floors).toEqual({});
+    expect(await db.selectFrom("aggregation_heads").selectAll().where("instrument_id", "=", id).execute()).toEqual([]);
+    await worker(later).pollOnce(2);
+    const started = await db.selectFrom("aggregation_jobs").selectAll().where("id", "=", pending.id).executeTakeFirstOrThrow();
+    const progress = liveProgress(started.checkpoint)!;
+    for (const tf of TIMEFRAMES) expect(progress.floors[tf]).toBe(bucketBounds(tf, later).openTimeUnix);
+    expect(await db.selectFrom("aggregated_candles").selectAll().where("instrument_id", "=", id).where("timeframe", "=", "2m").execute()).toEqual([]);
+    expect(errors).toEqual([]);
+  });
+
+  it("yields an admitted heavy reservation to later raw work while healthy fresh live still advances, then resumes the same checkpoint", async () => {
+    const freshId = await instrument(), rawId = await instrument(), healthy = () => true;
+    await setCollectionTarget(db, freshId, true);
+    await insertCandles(db, freshId, [{ openTime: new Date(BASE * 1000), open: "10", high: "12", low: "9", close: "11", volume: "0.1", quoteTurnover: "1.1" }]);
+    await worker(BASE + 60, healthy).pollOnce(1);
+    const fresh = await db.selectFrom("aggregation_jobs").selectAll().where("instrument_id", "=", freshId).where("kind", "=", "live").executeTakeFirstOrThrow();
+    expect(liveProgress(fresh.checkpoint)?.phase).toBe("fresh");
+
+    const month = bucketBounds("1M", BASE).openTimeUnix;
+    await seed([...Array.from({ length: 6 }, (_, n) => month + n * 60), BASE]); await setCollectionTarget(db, id, true);
+    await worker(BASE + 60, healthy).pollOnce(1);
+    const admitted = await db.selectFrom("aggregation_jobs").selectAll().where("instrument_id", "=", id).where("kind", "=", "live").executeTakeFirstOrThrow();
+    expect(liveProgress(admitted.checkpoint)).toMatchObject({ phase: "bootstrap", admitted: true });
+    const before = await aggregationBudget(db, limits), derivedHold = Number(before.reserved);
+    const fixedFloor = 8 * 1024 ** 2, margin = 64 * 1024;
+    const local = { ...limits, rawReserveBytes: fixedFloor, maxDatabaseBytes: Number(before.bytes) + derivedHold + fixedFloor + margin };
+    const rawMinutes = Math.ceil((derivedHold + fixedFloor / 2 + margin - 4096) / limits.estimatedBytesPerMinute);
+    const rawHold = rawMinutes * limits.estimatedBytesPerMinute + 4096;
+    const rawJob = await requestBackfill(db, { instrumentId: rawId, fromTs: new Date(BASE * 1000),
+      toTs: new Date((BASE + (rawMinutes - 1) * 60) * 1000), requestedBy: "late-raw-priority" },
+    { ...DEFAULT_BACKFILL_ADMISSION_LIMITS, maxDatabaseBytes: local.maxDatabaseBytes });
+    expect(await db.selectFrom("backfill_jobs").select("status").where("id", "=", rawJob).executeTakeFirstOrThrow()).toEqual({ status: "queued" });
+
+    await insertCandles(db, freshId, [{ openTime: new Date((BASE + 60) * 1000), open: "10", high: "12", low: "9", close: "11", volume: "0.1", quoteTurnover: "1.1" }]);
+    const w = new AggregationWorker(db, local, () => BASE + 120, (error) => errors.push(error), { canRunHistory: healthy }); workers.push(w);
+    await w.pollOnce(2);
+    const paused = await db.selectFrom("aggregation_jobs").selectAll().where("id", "=", admitted.id).executeTakeFirstOrThrow();
+    expect(paused.cursor_unix).toBe(admitted.cursor_unix);
+    expect(paused.checkpoint).toEqual(admitted.checkpoint);
+    expect(healthy()).toBe(true);
+    expect(await db.selectFrom("aggregation_jobs").select("cursor_unix").where("id", "=", fresh.id).executeTakeFirstOrThrow()).toEqual({ cursor_unix: String(BASE + 120) });
+    expect(await db.selectFrom("aggregated_candles").select(["real_minutes", "volume"]).where("instrument_id", "=", freshId).where("timeframe", "=", "2m").execute())
+      .toEqual([{ real_minutes: 2, volume: "0.2" }]);
+    const held = await aggregationBudget(db, local);
+    expect(Number(held.rawReserved)).toBe(rawHold);
+    expect(Number(held.derivedReserved)).toBe(derivedHold);
+    expect(Number(held.reserved)).toBe(rawHold + derivedHold);
+    expect(Number(held.bytes) + rawHold + fixedFloor).toBeGreaterThan(local.maxDatabaseBytes);
+    await expect(createAggregationJob(db, { instrumentId: rawId, timeframes: ["2m"], fromUnix: BASE, toUnix: BASE + 120, idempotencyKey: randomUUID() }, local))
+      .rejects.toMatchObject({ code: "aggregation_capacity" });
+
+    await cancelBackfillRequest(db, rawJob, "late-raw-priority");
+    expect(Number((await aggregationBudget(db, local)).rawReserved)).toBe(rawHold); // cancel_requested still owns its raw hold.
+    await w.pollOnce(1);
+    expect((await db.selectFrom("aggregation_jobs").select("checkpoint").where("id", "=", admitted.id).executeTakeFirstOrThrow()).checkpoint).toEqual(admitted.checkpoint);
+    const noExchange = new Proxy({} as BybitClient, { get() { throw new Error("Cancelled raw work must not access the exchange"); } });
+    expect(await runBackfillJobOnce({ db, client: noExchange })).toBe(true);
+    expect(await db.selectFrom("backfill_jobs").select("status").where("id", "=", rawJob).executeTakeFirstOrThrow()).toEqual({ status: "cancelled" });
+    expect(Number((await aggregationBudget(db, local)).rawReserved)).toBe(0);
+    await w.pollOnce(1);
+    const resumed = await db.selectFrom("aggregation_jobs").selectAll().where("id", "=", admitted.id).executeTakeFirstOrThrow();
+    expect(Number(resumed.cursor_unix)).toBeGreaterThan(Number(admitted.cursor_unix));
+    expect(liveProgress(resumed.checkpoint)?.floors).toEqual(liveProgress(admitted.checkpoint)?.floors);
+    await w.pollOnce(2);
+    expect(await db.selectFrom("aggregation_heads").select(["real_minutes", "volume"]).where("instrument_id", "=", id).where("timeframe", "=", "1M").executeTakeFirstOrThrow())
+      .toEqual({ real_minutes: 7, volume: "0.7" });
+    expect(await db.selectFrom("aggregation_jobs").select("id").where("instrument_id", "=", id).where("kind", "=", "live").execute()).toEqual([{ id: admitted.id }]);
+    expect(errors).toEqual([]);
+  });
+
+  it("never consumes a newer heavy raw range beyond its accounted goal before renewing admission", async () => {
+    const month = bucketBounds("1M", BASE).openTimeUnix;
+    await seed([...Array.from({ length: 6 }, (_, n) => month + n * 60), BASE]); await setCollectionTarget(db, id, true);
+    await worker(BASE + 60).pollOnce(1);
+    const before = await db.selectFrom("aggregation_jobs").selectAll().where("instrument_id", "=", id).where("kind", "=", "live").executeTakeFirstOrThrow();
+    const goal = liveProgress(before.checkpoint)!.goalUnix, floors = liveProgress(before.checkpoint)!.floors;
+    await seed([BASE + 60, BASE + 120, BASE + 180]); await worker(BASE + 240).pollOnce(2);
+    const bounded = await db.selectFrom("aggregation_jobs").selectAll().where("id", "=", before.id).executeTakeFirstOrThrow();
+    expect(Number(bounded.cursor_unix)).toBe(goal);
+    expect(liveProgress(bounded.checkpoint)).toMatchObject({ goalUnix: goal, phase: "catchup", admitted: false, floors });
+    const denied = new AggregationWorker(db, { ...limits, maxPendingJobs: 0 }, () => BASE + 240, (error) => errors.push(error)); workers.push(denied);
+    await denied.pollOnce(1);
+    expect((await db.selectFrom("aggregation_jobs").select("cursor_unix").where("id", "=", before.id).executeTakeFirstOrThrow()).cursor_unix).toBe(String(goal));
+    await worker(BASE + 240).pollOnce(2);
+    const renewed = await db.selectFrom("aggregation_jobs").selectAll().where("id", "=", before.id).executeTakeFirstOrThrow();
+    expect(liveProgress(renewed.checkpoint)).toMatchObject({ goalUnix: BASE + 240, phase: "fresh", admitted: false, floors });
+    expect(errors).toEqual([]);
+  });
+
+  it("does not create orphan live jobs past the bounded 128-instrument reconciliation page", async () => {
+    const more = await ensureInstruments(db, { exchangeCode: "bybit", category: "linear" }, Array.from({ length: 129 }, (_, n) => `ORPHAN${randomUUID().replaceAll("-", "")}${n}USDT`));
+    ids.push(...more.map((row) => row.id));
+    await db.insertInto("aggregation_targets").values(more.map((row) => ({ instrument_id: row.id, timeframe: "2m", enabled: true }))).execute();
+    await worker(BASE + 60, () => false).pollOnce(1);
+    expect((await listAggregationTargets(db)).some((target) => target.enabled)).toBe(true); // Last orphan is genuinely outside this reconciliation page.
+    expect(await db.selectFrom("aggregation_jobs").select("id").execute()).toEqual([]);
+    expect(await db.selectFrom("collection_targets").selectAll().execute()).toEqual([]);
+    expect(errors).toEqual([]);
+  });
+
+  it("an unreconciled raw-off queued intent cannot acquire a live reservation", async () => {
+    const more = await ensureInstruments(db, { exchangeCode: "bybit", category: "linear" }, Array.from({ length: 129 }, (_, n) => `OFFRESERVE${randomUUID().replaceAll("-", "")}${n}USDT`));
+    ids.push(...more.map((row) => row.id));
+    await db.insertInto("aggregation_targets").values(more.map((row) => ({ instrument_id: row.id, timeframe: "2m", enabled: true }))).execute();
+    const last = Math.max(...more.map((row) => row.id)), epoch = await db.selectFrom("candle_source_identity").select("epoch").executeTakeFirstOrThrow();
+    const job = await db.insertInto("aggregation_jobs").values({ id: randomUUID(), instrument_id: last, kind: "live", status: "queued", request_hash: "old-off-intent",
+      timeframes: ["2m"], from_unix: String(BASE), to_unix: String(BASE + 60), effective_from_unix: String(BASE), effective_to_unix: String(BASE + 120),
+      cursor_unix: String(BASE), checkpoint: { version: 1, accumulators: {}, live: { version: 1, floors: {}, goalUnix: 0, phase: "bootstrap", admitted: false, started: false } },
+      source_epoch: epoch.epoch, source_generation: null, idempotency_key: null, lease_token: null, lease_until: null, error: null }).returning("id").executeTakeFirstOrThrow();
+    await worker(BASE + 60).pollOnce(1);
+    const saved = await db.selectFrom("aggregation_jobs").selectAll().where("id", "=", job.id).executeTakeFirstOrThrow();
+    expect(saved.status).toBe("queued"); expect(liveProgress(saved.checkpoint)?.admitted).toBe(false);
+    expect(Number((await aggregationBudget(db, limits)).pending)).toBe(0);
+    expect(errors).toEqual([]);
+  });
+
+  it("bulk raw-off locks fences in instrument order while an unrelated canonical insert completes", async () => {
+    const a = id, b = await instrument();
+    await setCollectionTargets(db, [a, b], true);
+    const epoch = await db.selectFrom("candle_source_identity").select("epoch").executeTakeFirstOrThrow();
+    const jobB = "00000000-0000-4000-8000-000000000001", jobA = "00000000-0000-4000-8000-000000000002";
+    await db.insertInto("aggregation_jobs").values([[b, jobB], [a, jobA]].map(([instrumentId, jobId]) => ({ id: String(jobId), instrument_id: Number(instrumentId),
+      kind: "live" as const, status: "queued" as const, request_hash: "fence-order-fixture", timeframes: ["2m"], idempotency_key: null,
+      from_unix: String(BASE), to_unix: String(BASE + 120), effective_from_unix: String(BASE), effective_to_unix: String(BASE + 120), cursor_unix: String(BASE),
+      checkpoint: { version: 1, accumulators: {} }, source_epoch: epoch.epoch, source_generation: null, lease_token: null, lease_until: null, error: null }))).execute();
+    await db.insertInto("aggregation_fences").values([{ job_id: jobB, instrument_id: b, from_unix: String(BASE), to_unix: String(BASE + 120) },
+      { job_id: jobA, instrument_id: a, from_unix: String(BASE), to_unix: String(BASE + 120) }]).execute(); // B precedes A in heap and UUID order, A<B by instrument.
+    const control = createDb(scopedUrl, { max: 1, statementTimeoutMs: 5000 }), toggle = createDb(scopedUrl, { max: 1, statementTimeoutMs: 5000, applicationName: "live-fence-order-toggle" });
+    let release = () => undefined as void, acquired = () => undefined as void, controlPid = 0;
+    const unlock = new Promise<void>((resolve) => { release = resolve; }), locked = new Promise<void>((resolve) => { acquired = resolve; });
+    const holding = control.transaction().execute(async (tx) => {
+      controlPid = (await sql<{ pid: number }>`SELECT pg_backend_pid() pid`.execute(tx)).rows[0]!.pid;
+      await tx.selectFrom("aggregation_fences").select("job_id").where("job_id", "=", jobA).forUpdate().executeTakeFirstOrThrow();
+      acquired(); await unlock;
+    });
+    let disabling: Promise<number> | undefined, writing: ReturnType<typeof insertCandles> | undefined;
+    try {
+      await Promise.race([locked, holding]); disabling = setCollectionTargets(toggle, [b, a], false);
+      await expect.poll(async () => (await sql<{ waiting: boolean }>`SELECT EXISTS(SELECT 1 FROM pg_stat_activity
+        WHERE application_name='live-fence-order-toggle' AND ${controlPid}=ANY(pg_blocking_pids(pid))) waiting`.execute(db)).rows[0]!.waiting,
+      { timeout: 2000, interval: 20 }).toBe(true);
+      let written = false;
+      writing = insertCandles(db, b, [{ openTime: new Date(BASE * 1000), open: "10", high: "12", low: "9", close: "11", volume: "0.1", quoteTurnover: "1.1" }]);
+      void writing.then(() => { written = true; }, () => undefined); // Original promise is awaited in finally; do not create an unhandled derived rejection.
+      await expect.poll(() => written, { timeout: 1000, interval: 20 }).toBe(true);
+      expect(await db.selectFrom("candles").select("instrument_id").where("instrument_id", "=", b).execute()).toHaveLength(1);
+    } finally {
+      release(); await holding; await disabling; await writing; await Promise.all([control.destroy(), toggle.destroy()]);
+    }
+    expect(await db.selectFrom("collection_targets").select("enabled").where("instrument_id", "in", [a, b]).execute()).toEqual([{ enabled: false }, { enabled: false }]);
+    expect(await db.selectFrom("aggregation_fences").select("job_id").where("job_id", "in", [jobA, jobB]).execute()).toEqual([]);
+    expect(await db.selectFrom("candle_insert_heads").select("revision").where("instrument_id", "=", b).executeTakeFirstOrThrow()).toEqual({ revision: "1" });
+  }, 15_000);
+
+  it("history and admitted bootstrap share queue reservations while pending raw intent is retained", async () => {
+    const other = await instrument(), month = bucketBounds("1M", BASE).openTimeUnix;
+    await seed([...Array.from({ length: 6 }, (_, n) => month + n * 60), BASE]); await setCollectionTarget(db, id, true);
+    const history = await createAggregationJob(db, { instrumentId: other, timeframes: ["2m"], fromUnix: BASE, toUnix: BASE + 120, idempotencyKey: randomUUID() }, limits);
+    await db.updateTable("aggregation_jobs").set({ not_before: new Date(Date.now() + 600_000) }).where("id", "=", history.id).execute();
+    const bounded = { ...limits, maxPendingJobs: 1 };
+    const w = new AggregationWorker(db, bounded, () => BASE + 60, (error) => errors.push(error)); workers.push(w);
+    await w.pollOnce(1);
+    let live = await db.selectFrom("aggregation_jobs").selectAll().where("instrument_id", "=", id).where("kind", "=", "live").executeTakeFirstOrThrow();
+    expect(live).toMatchObject({ error: "waiting_live_capacity" });
+    expect(liveProgress(live.checkpoint)?.admitted).toBe(false);
+    expect((await listAggregationTargets(db, id)).filter((target) => target.enabled)).toHaveLength(11);
+    await cancelAggregationJob(db, history.id); await w.pollOnce(1);
+    live = await db.selectFrom("aggregation_jobs").selectAll().where("id", "=", live.id).executeTakeFirstOrThrow();
+    expect(liveProgress(live.checkpoint)).toMatchObject({ phase: "bootstrap", admitted: true });
+    expect(Number((await aggregationBudget(db, limits)).pending)).toBe(1);
+    await expect(createAggregationJob(db, { instrumentId: other, timeframes: ["2m"], fromUnix: BASE, toUnix: BASE + 120, idempotencyKey: randomUUID() }, bounded))
+      .rejects.toMatchObject({ code: "aggregation_capacity" });
+    expect(errors).toEqual([]);
+  });
+
+  it("reserves an inclusive pending raw range and keeps derived admission below the unchanged database/raw reserve", async () => {
+    await db.insertInto("backfill_jobs").values({ instrument_id: id, from_ts: new Date(BASE * 1000), to_ts: new Date(BASE * 1000), status: "queued",
+      checkpoint_ts: null, requested_by: ["live-budget-fixture"], error: null }).execute();
+    const budget = await aggregationBudget(db, limits);
+    expect(Number(budget.reserved)).toBe(limits.estimatedBytesPerMinute + 4096);
+    await expect(createAggregationJob(db, { instrumentId: id, timeframes: ["2m"], fromUnix: BASE, toUnix: BASE + 120, idempotencyKey: randomUUID() }, {
+      ...limits, maxDatabaseBytes: Number(budget.bytes) + Number(budget.reserved) + limits.estimatedBytesPerMinute * 2 - 1,
+    })).rejects.toMatchObject({ code: "aggregation_capacity" });
+    expect(await db.selectFrom("aggregation_jobs").select("id").execute()).toEqual([]);
+    expect(await db.selectFrom("collection_targets").select("instrument_id").execute()).toEqual([]);
+  });
+});

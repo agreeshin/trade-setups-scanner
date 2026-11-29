@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { sql, type Kysely } from "kysely";
 import { createDb } from "../../src/db/db.js";
 import { createMigrator } from "../../src/db/migrator.js";
@@ -10,7 +10,8 @@ import { insertNoTradeVerification } from "../../src/storage/verifications.js";
 import { AggregationWorker } from "../../src/aggregation/runtime.js";
 import { TIMEFRAMES, bucketBounds } from "../../src/aggregation/model.js";
 import { cancelAggregationJob, createAggregationJob, DEFAULT_AGGREGATION_LIMITS, getAggregationJob,
-  readAggregateCandles, setAggregationTargets } from "../../src/aggregation/storage.js";
+  liveProgress, readAggregateCandles } from "../../src/aggregation/storage.js";
+import { setCollectionTarget, setCollectionTargets } from "../../src/ingest/continuous.js";
 
 const url=process.env.AGGREGATION_TEST_DATABASE_URL;
 const FROM=Date.UTC(2024,1,5)/1000; // Monday in leap February.
@@ -23,8 +24,9 @@ describe.skipIf(!url)("derived candles durable source pass",()=>{
   let root:Kysely<MarketDataDB>,db:Kysely<MarketDataDB>,id:number;
   let now=FROM+3600;
   const errors:unknown[]=[];
+  const workers:AggregationWorker[]=[];
   const limits={...DEFAULT_AGGREGATION_LIMITS,pageSize:3,tickMs:1};
-  const worker=(hooks:ConstructorParameters<typeof AggregationWorker>[4]={})=>new AggregationWorker(db,limits,()=>now,(e)=>errors.push(e),hooks);
+  const worker=(hooks:ConstructorParameters<typeof AggregationWorker>[4]={})=>{const value=new AggregationWorker(db,limits,()=>now,(e)=>errors.push(e),hooks);workers.push(value);return value;};
   beforeAll(async()=>{
     // Explicit opt-in variable only. Never load the normal .env database for
     // this suite; the schema is private even in the disposable parent-owned DB.
@@ -35,6 +37,10 @@ describe.skipIf(!url)("derived candles durable source pass",()=>{
     if(result.error)throw new Error("aggregate test migrations failed",{cause:result.error});
   });
   beforeEach(async()=>{now=FROM+3600;errors.length=0;id=await ensureInstrument(db,{exchangeCode:"bybit",category:"linear",symbol:`AGG${randomUUID().replaceAll("-","")}USDT`});});
+  afterEach(async()=>{
+    await Promise.all(workers.splice(0).map((value)=>value.stop()));
+    if(await db.selectFrom("collection_targets").select("instrument_id").where("instrument_id","=",id).executeTakeFirst())await setCollectionTarget(db,id,false);
+  });
   afterAll(async()=>{await db?.destroy();if(root){await sql`DROP SCHEMA ${sql.id(schema)} CASCADE`.execute(root);await root.destroy();}});
   async function history(tfs:typeof TIMEFRAMES[number][]= ["2m"],from=FROM,to=FROM+600){
     return createAggregationJob(db,{instrumentId:id,timeframes:tfs,fromUnix:from,toUnix:to,idempotencyKey:randomUUID()},limits);
@@ -48,6 +54,14 @@ describe.skipIf(!url)("derived candles durable source pass",()=>{
     expect(errors).toEqual([]);expect((await getAggregationJob(db,jobId)).status).toBe("done");
   }
   const read=(tf:typeof TIMEFRAMES[number]="2m",includePartial=false)=>readAggregateCandles(db,{instrumentId:id,timeframe:tf,fromUnix:FROM,toUnix:FROM+3600,includePartial});
+  async function settleLive(w=worker()) {
+    for(let n=0;n<20;n++){
+      const saved=await db.selectFrom("aggregation_jobs").select("checkpoint").where("instrument_id","=",id).where("kind","=","live").where("status","=","queued").executeTakeFirst();
+      if(saved&&liveProgress(saved.checkpoint)?.phase==="fresh")return;
+      await w.pollOnce(1);
+    }
+    throw new Error("Fixture did not reach a genuinely fresh live baseline");
+  }
 
   it("runs idempotent bounded history, exact sums, resume, and raw revision independence",async()=>{
     await insertCandles(db,id,Array.from({length:10},(_,n)=>bar(n)));
@@ -128,19 +142,19 @@ describe.skipIf(!url)("derived candles durable source pass",()=>{
     expect((await read()).candles).toEqual([]);expect(errors).toEqual([]);
     expect(await db.selectFrom("candles").selectAll().where("instrument_id","=",id).execute()).toHaveLength(2);
   });
-  it("persists live heads, advances once per new minute, rolls over without next candle and disables independently",async()=>{
+  it("persists live heads, advances once per new minute, rolls over without next candle and follows raw disable",async()=>{
     now=FROM+60;await insertCandles(db,id,[bar(0)]);
-    await setAggregationTargets(db,[{instrumentId:id,timeframe:"2m",enabled:true}],limits);
+    await setCollectionTarget(db,id,true);
     await worker().pollOnce(1);
     let heads=await db.selectFrom("aggregation_heads").selectAll().where("instrument_id","=",id).execute();
-    expect(heads[0]).toMatchObject({real_minutes:1,volume:"0.1"});
+    expect(heads.find((head)=>head.timeframe==="2m")).toMatchObject({real_minutes:1,volume:"0.1"});
     now=FROM+120;await worker().pollOnce(1);
     expect((await read("2m",true)).candles[0]).toMatchObject({timeClosed:true,realComplete:false,candle:{volume:"0.1"}});
     heads=await db.selectFrom("aggregation_heads").selectAll().where("instrument_id","=",id).execute();
-    expect(heads[0]).toMatchObject({open_time_unix:String(FROM+120),real_minutes:0,open:null});
-    await setAggregationTargets(db,[{instrumentId:id,timeframe:"2m",enabled:false}],limits);
+    expect(heads.find((head)=>head.timeframe==="2m")).toMatchObject({open_time_unix:String(FROM+120),real_minutes:0,open:null});
+    await setCollectionTarget(db,id,false);
     expect((await readAggregateCandles(db,{instrumentId:id,timeframe:"2m",fromUnix:FROM,toUnix:FROM+600,includeCurrent:true})).heads[0]?.stale).toBe(true);
-    expect(await db.selectFrom("collection_targets").selectAll().where("instrument_id","=",id).execute()).toEqual([]);
+    expect(await db.selectFrom("collection_targets").select("enabled").where("instrument_id","=",id).executeTakeFirstOrThrow()).toEqual({enabled:false});
   });
   it("repairs already-published buckets from durable dirty work without double sums",async()=>{
     await insertCandles(db,id,[bar(0),bar(3)]);const job=await history(["2m"],FROM,FROM+240);await finish(job.id);
@@ -175,8 +189,8 @@ describe.skipIf(!url)("derived candles durable source pass",()=>{
   });
   it("streams a saved monthly prefix forward without rebuilding it each minute; repairs a late prefix from zero",async()=>{
     now=FROM+180;await insertCandles(db,id,[bar(0),bar(2)]);
-    await setAggregationTargets(db,[{instrumentId:id,timeframe:"1M",enabled:true}],limits);
-    const w=worker();await w.pollOnce(1);
+    await setCollectionTarget(db,id,true);
+    const w=worker();await settleLive(w);
     let live=await db.selectFrom("aggregation_jobs").selectAll().where("instrument_id","=",id).where("kind","=","live").where("status","=","queued").executeTakeFirstOrThrow();
     const generation=live.source_generation;
     expect(live.checkpoint).toMatchObject({accumulators:{"1M":{observedMinutes:2}}});
@@ -192,8 +206,8 @@ describe.skipIf(!url)("derived candles durable source pass",()=>{
     await w.pollOnce(1); // detects invalidated prefix and persists restart.
     expect((await db.selectFrom("aggregation_jobs").selectAll().where("id","=",live.id).executeTakeFirstOrThrow()).source_generation).toBeNull();
     await w.pollOnce(2);
-    expect((await db.selectFrom("aggregation_heads").selectAll().where("instrument_id","=",id).executeTakeFirstOrThrow())).toMatchObject({real_minutes:4,volume:"0.4"});
-    await setAggregationTargets(db,[{instrumentId:id,timeframe:"1M",enabled:false}],limits);
+    expect((await db.selectFrom("aggregation_heads").selectAll().where("instrument_id","=",id).where("timeframe","=","1M").executeTakeFirstOrThrow())).toMatchObject({real_minutes:4,volume:"0.4"});
+    await setCollectionTarget(db,id,false);
   });
   it("updates coverage/lifecycle without revising canonical raw history",async()=>{
     await insertCandles(db,id,[bar(0),bar(3)]);const job=await history(["5m"],FROM,FROM+300);await finish(job.id);
@@ -255,7 +269,7 @@ describe.skipIf(!url)("derived candles durable source pass",()=>{
   });
   it("accepts the last source close arriving after time rollover without regressing or failing the new head",async()=>{
     now=FROM+60;await insertCandles(db,id,[bar(0)]);
-    await setAggregationTargets(db,[{instrumentId:id,timeframe:"2m",enabled:true},{instrumentId:id,timeframe:"1M",enabled:true}],limits);
+    await setCollectionTarget(db,id,true);
     await worker().pollOnce(1);
     now=FROM+120;
     await db.updateTable("aggregation_jobs").set({not_before:new Date(0)}).where("instrument_id","=",id).where("kind","=","live").execute();
@@ -268,7 +282,7 @@ describe.skipIf(!url)("derived candles durable source pass",()=>{
     const heads=await db.selectFrom("aggregation_heads").selectAll().where("instrument_id","=",id).execute();
     expect(heads.find((h)=>h.timeframe==="2m")).toMatchObject({open_time_unix:String(FROM+120),real_minutes:0});
     expect(heads.find((h)=>h.timeframe==="1M")).toMatchObject({real_minutes:2,volume:"0.2"});
-    await setAggregationTargets(db,[{instrumentId:id,timeframe:"2m",enabled:false},{instrumentId:id,timeframe:"1M",enabled:false}],limits);
+    await setCollectionTarget(db,id,false);
   });
   it("live targets do not exhaust the explicit history queue or supply negative disk reservations",async()=>{
     const suffix=randomUUID().replaceAll("-","");
@@ -293,11 +307,11 @@ describe.skipIf(!url)("derived candles durable source pass",()=>{
     await insertCandles(db,id,[bar(0),bar(1)]);const job=await history(["2m"],FROM,FROM+120);
     const targets=instruments.map((i)=>({instrumentId:i.id,timeframe:"1M" as const,enabled:true}));
     try {
-      await setAggregationTargets(db,targets,limits);
+      await setCollectionTargets(db,targets.map((target)=>target.instrumentId),true);
       await worker().pollOnce(9);
       expect((await getAggregationJob(db,job.id)).status).toBe("done");expect(errors).toEqual([]);
       expect((await read()).candles[0]?.candle?.volume).toBe("0.2");
-    } finally {await setAggregationTargets(db,targets.map((t)=>({...t,enabled:false})),limits);}
+    } finally {await setCollectionTargets(db,targets.map((target)=>target.instrumentId),false);}
   });
   it("keeps unfinished closed accumulators checkpoint-only instead of overwriting a complete bucket",async()=>{
     await insertCandles(db,id,Array.from({length:10},(_,n)=>bar(n)));
@@ -320,15 +334,15 @@ describe.skipIf(!url)("derived candles durable source pass",()=>{
   });
   it("re-enabling live safely rebuilds and catches up every saved disabled bucket",async()=>{
     now=FROM+60;await insertCandles(db,id,[bar(0)]);
-    await setAggregationTargets(db,[{instrumentId:id,timeframe:"2m",enabled:true}],limits);await worker().pollOnce(1);
-    await setAggregationTargets(db,[{instrumentId:id,timeframe:"2m",enabled:false}],limits);
+    await setCollectionTarget(db,id,true);await worker().pollOnce(1);
+    await setCollectionTarget(db,id,false);
     now=FROM+420;await insertCandles(db,id,[1,2,3,4,5].map((n)=>bar(n)));
-    await setAggregationTargets(db,[{instrumentId:id,timeframe:"2m",enabled:true}],limits);
+    await setCollectionTarget(db,id,true);
     const w=worker();for(let n=0;n<5;n++)await w.pollOnce(5);
     expect(errors).toEqual([]);
     expect((await read()).candles.filter((c)=>c.openTimeUnix<FROM+360).map((c)=>[c.openTimeUnix,c.candle?.volume]))
       .toEqual([[FROM,"0.2"],[FROM+120,"0.2"],[FROM+240,"0.2"]]);
-    await setAggregationTargets(db,[{instrumentId:id,timeframe:"2m",enabled:false}],limits);
+    await setCollectionTarget(db,id,false);
   });
   it("fails closed for source mutations outside the supported READ COMMITTED posture",async()=>{
     await expect(db.transaction().setIsolationLevel("repeatable read").execute((tx)=>insertCandles(tx,id,[bar(0)])))
@@ -349,9 +363,9 @@ describe.skipIf(!url)("derived candles durable source pass",()=>{
   });
   it("does not launch a monthly repair after ordinary appended minutes were incorporated by the live head",async()=>{
     now=FROM+120;await insertCandles(db,id,[bar(0),bar(1)]);
-    await setAggregationTargets(db,[{instrumentId:id,timeframe:"1M",enabled:true}],limits);
+    await setCollectionTarget(db,id,true);
     try {
-      await worker().pollOnce(1);
+      await settleLive();
       const repairs:string[][]=[];
       const w=worker({afterRead:(job)=>{if(job.kind==="repair")repairs.push(job.timeframes);return Promise.resolve();}});
       for(let minute=2;minute<5;minute++) {
@@ -360,29 +374,29 @@ describe.skipIf(!url)("derived candles durable source pass",()=>{
       }
       expect(repairs).toEqual([]);expect(errors).toEqual([]);
       expect(await db.selectFrom("aggregation_dirty").selectAll().where("instrument_id","=",id).execute()).toHaveLength(0);
-      expect(await db.selectFrom("aggregation_heads").selectAll().where("instrument_id","=",id).executeTakeFirstOrThrow()).toMatchObject({real_minutes:5,volume:"0.5"});
-    } finally {await setAggregationTargets(db,[{instrumentId:id,timeframe:"1M",enabled:false}],limits);}
+      expect(await db.selectFrom("aggregation_heads").selectAll().where("instrument_id","=",id).where("timeframe","=","1M").executeTakeFirstOrThrow()).toMatchObject({real_minutes:5,volume:"0.5"});
+    } finally {await setCollectionTarget(db,id,false);}
   });
   it("a fresh monthly head does not mask a missing owned 2m bucket or join its repair",async()=>{
     now=FROM+600;await insertCandles(db,id,[bar(0),bar(9)]);
     const job=await history(["2m"],FROM,FROM+600);await finish(job.id);
-    await setAggregationTargets(db,[{instrumentId:id,timeframe:"1M",enabled:true}],limits);
+    await setCollectionTarget(db,id,true);
     try {
-      await worker().pollOnce(1);await insertCandles(db,id,[bar(4),bar(5)]);
+      await settleLive();await insertCandles(db,id,[bar(4),bar(5)]);
       const repairs:string[][]=[];
       const w=worker({afterRead:(j)=>{if(j.kind==="repair")repairs.push(j.timeframes);return Promise.resolve();}});
       for(let n=0;n<5;n++)await w.pollOnce(20);
       expect(repairs.length).toBeGreaterThan(0);expect(repairs.every((tfs)=>tfs.length===1&&tfs[0]==="2m")).toBe(true);
       expect((await read()).candles.find((c)=>c.openTimeUnix===FROM+240)).toMatchObject({realComplete:true,candle:{volume:"0.2"}});
       expect(errors).toEqual([]);
-    } finally {await setAggregationTargets(db,[{instrumentId:id,timeframe:"1M",enabled:false}],limits);}
+    } finally {await setCollectionTarget(db,id,false);}
   });
   it("replans omitted current TFs when another source change occurs inside a selected repair's ACK interval",async()=>{
     now=FROM+600;await insertCandles(db,id,[bar(0),bar(9)]);
     const job=await history(["2m"],FROM,FROM+600);await finish(job.id);
-    await setAggregationTargets(db,[{instrumentId:id,timeframe:"1M",enabled:true}],limits);
+    await setCollectionTarget(db,id,true);
     try {
-      await worker().pollOnce(1);await insertCandles(db,id,[bar(4),bar(7)]);
+      await settleLive();await insertCandles(db,id,[bar(4),bar(7)]);
       let injected=false;
       const w=worker({afterRead:async(j)=>{if(j.kind==="repair"&&!injected){injected=true;await insertCandles(db,id,[bar(5)]);}}});
       for(let n=0;n<5;n++)await w.pollOnce(20);
@@ -391,6 +405,6 @@ describe.skipIf(!url)("derived candles durable source pass",()=>{
       expect(await db.selectFrom("aggregation_heads").selectAll().where("instrument_id","=",id).where("timeframe","=","1M").executeTakeFirstOrThrow())
         .toMatchObject({real_minutes:5,volume:"0.5"});
       expect(await db.selectFrom("aggregation_dirty").selectAll().where("instrument_id","=",id).execute()).toHaveLength(0);
-    } finally {await setAggregationTargets(db,[{instrumentId:id,timeframe:"1M",enabled:false}],limits);}
+    } finally {await setCollectionTarget(db,id,false);}
   });
 });

@@ -6,7 +6,8 @@ import { createMigrator } from "../../src/db/migrator.js";
 import type { MarketDataDB } from "../../src/db/schema.js";
 import { AggregationWorker } from "../../src/aggregation/runtime.js";
 import { TIMEFRAMES, bucketBounds, type Timeframe } from "../../src/aggregation/model.js";
-import { createAggregationJob, DEFAULT_AGGREGATION_LIMITS, getAggregationJob, readAggregateCandles, setAggregationTargets } from "../../src/aggregation/storage.js";
+import { createAggregationJob, DEFAULT_AGGREGATION_LIMITS, getAggregationJob, liveProgress, readAggregateCandles } from "../../src/aggregation/storage.js";
+import { setCollectionTarget } from "../../src/ingest/continuous.js";
 import * as backfillPlans from "../../src/ingest/plans.js";
 import { ensureInstrument } from "../../src/storage/instruments.js";
 import { insertCandles, type CandleInsert } from "../../src/storage/candles.js";
@@ -61,7 +62,7 @@ describe.skipIf(!DATABASE_URL)("persisted HTF no-trade and missing gap coverage"
     } finally {
       vi.restoreAllMocks();
       if (db && instrumentId !== undefined) {
-        for (const table of ["aggregation_jobs", "aggregation_heads", "aggregated_candles", "aggregation_targets", "aggregation_dirty",
+        for (const table of ["aggregation_jobs", "aggregation_heads", "aggregated_candles", "aggregation_targets", "aggregation_dirty", "collection_targets",
           "gap_verifications", "candle_conflicts", "candles"] as const) {
           await db.deleteFrom(table).where("instrument_id", "=", instrumentId).execute();
         }
@@ -325,7 +326,7 @@ describe.skipIf(!DATABASE_URL)("persisted HTF no-trade and missing gap coverage"
     const saved = (await stored("1M"))[0]!;
     expect(saved).toMatchObject({ open_time_unix: String(august), real_minutes: 1, volume: "0.1" });
     await insertCandles(db, instrumentId, [{ ...candle(0), openTime: new Date(september * 1000) }]);
-    await setAggregationTargets(db, ["1w", "1M"].map((timeframe) => ({ instrumentId, timeframe: timeframe as Timeframe, enabled: true })), LIMITS);
+    await setCollectionTarget(db, instrumentId, true);
     await w.pollOnce(1);
     const live = await db.selectFrom("aggregation_jobs").selectAll().where("instrument_id", "=", instrumentId).where("kind", "=", "live").executeTakeFirstOrThrow();
     expect(Number(live.effective_from_unix)).toBe(bucketBounds("1w", september).openTimeUnix); // 26 August.
@@ -343,10 +344,12 @@ describe.skipIf(!DATABASE_URL)("persisted HTF no-trade and missing gap coverage"
       return instance;
     };
     await insertCandles(db, instrumentId, [candle(0)]);
-    await setAggregationTargets(db, [{ instrumentId, timeframe: "2m", enabled: true }], LIMITS);
+    await setCollectionTarget(db, instrumentId, true);
     const initial = makeWorker();
     await initial.pollOnce(1);
     await initial.stop();
+    expect(liveProgress((await db.selectFrom("aggregation_jobs").select("checkpoint").where("instrument_id", "=", instrumentId).where("kind", "=", "live").executeTakeFirstOrThrow()).checkpoint)?.phase).toBe("fresh");
+    const rawChoice = await db.selectFrom("collection_targets").select(["instrument_id", "enabled"]).where("instrument_id", "=", instrumentId).execute();
     const plan = await db.insertInto("backfill_plans").values({ from_ts: at(0), to_ts: at(0), status: "active", workflow_version: 1,
       requested_by: "gap-planner-test", idempotency_key: randomUUID(), request_hash: null }).returning("id").executeTakeFirstOrThrow();
     try {
@@ -383,7 +386,7 @@ describe.skipIf(!DATABASE_URL)("persisted HTF no-trade and missing gap coverage"
       expect(errors).toHaveLength(1);
       expect(await db.selectFrom("backfill_plan_items").selectAll().where("plan_id", "=", plan.id).executeTakeFirstOrThrow())
         .toMatchObject({ raw_ready: true, aggregation_job_id: expect.any(String) as string });
-      expect(await db.selectFrom("collection_targets").selectAll().where("instrument_id", "=", instrumentId).execute()).toEqual([]);
+      expect(await db.selectFrom("collection_targets").select(["instrument_id", "enabled"]).where("instrument_id", "=", instrumentId).execute()).toEqual(rawChoice);
     } finally {
       await Promise.all(workers.map((instance) => instance.stop()));
       await db.deleteFrom("backfill_plan_items").where("plan_id", "=", plan.id).execute();
@@ -394,11 +397,14 @@ describe.skipIf(!DATABASE_URL)("persisted HTF no-trade and missing gap coverage"
   it("runs a slow planner single-flight after fresh turns and drains it on stop without blocking live cursors", async () => {
     const entered = deferred(), release = deferred();
     let now = BASE + 60, allowed = true, firstFinished = false;
+    await insertCandles(db, instrumentId, [candle(0)]);
+    await setCollectionTarget(db, instrumentId, true);
+    const initial = new AggregationWorker(db, LIMITS, () => now, (error) => errors.push(error)); workers.push(initial);
+    await initial.pollOnce(1); await initial.stop();
+    expect(liveProgress((await db.selectFrom("aggregation_jobs").select("checkpoint").where("instrument_id", "=", instrumentId).where("kind", "=", "live").executeTakeFirstOrThrow()).checkpoint)?.phase).toBe("fresh");
     const dispatch = vi.spyOn(backfillPlans, "topUpBackfillPlans").mockImplementation(async () => {
       entered.resolve(); await release.promise; return { enqueued: 0, failed: 0 };
     });
-    await insertCandles(db, instrumentId, [candle(0)]);
-    await setAggregationTargets(db, [{ instrumentId, timeframe: "2m", enabled: true }], LIMITS);
     const w = new AggregationWorker(db, LIMITS, () => now, (error) => errors.push(error), { canRunHistory: () => allowed });
     workers.push(w);
     const first = w.pollOnce(1).then(() => { firstFinished = true; });
@@ -452,8 +458,10 @@ describe.skipIf(!DATABASE_URL)("persisted HTF no-trade and missing gap coverage"
       const pid = connection.rows[0]!.pid;
       expect(Number(connection.rows[0]!.timeout_ms)).toBe(5000);
       await insertCandles(db, instrumentId, [candle(0)]);
-      await setAggregationTargets(db, [{ instrumentId, timeframe: "2m", enabled: true }], LIMITS);
-      await w.pollOnce(1); // Establish an existing live head, with planning still paused.
+      await setCollectionTarget(db, instrumentId, true);
+      const initial = new AggregationWorker(single, LIMITS, () => now, (error) => errors.push(error)); workers.push(initial);
+      await initial.pollOnce(1); await initial.stop(); // Bootstrap is background work: settle it before the pressure/fault experiment.
+      expect(liveProgress((await db.selectFrom("aggregation_jobs").select("checkpoint").where("instrument_id", "=", instrumentId).where("kind", "=", "live").executeTakeFirstOrThrow()).checkpoint)?.phase).toBe("fresh");
       expect(errors).toEqual([]);
       blockedInstrumentId = await ensureInstrument(db, { exchangeCode: "bybit", category: "linear", symbol: `PLANLOCK${randomUUID().replaceAll("-", "")}USDT` });
       const plan = await db.insertInto("backfill_plans").values({ from_ts: at(0), to_ts: at(0), status: "active", workflow_version: 1,

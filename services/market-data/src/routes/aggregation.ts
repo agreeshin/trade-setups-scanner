@@ -5,8 +5,8 @@ import type { MarketDataDB } from "../db/schema.js";
 import { TIMEFRAMES, bucketBounds } from "../aggregation/model.js";
 import {
   AggregationError, cancelAggregationJob, createAggregationJob, getAggregationJob,
-  getAggregationStatus, listAggregationJobs, listAggregationTargets, readAggregateCandles,
-  setAggregationTargets, type AggregationLimits,
+  getAggregationStatus, getLiveOverview, listAggregationJobs, listAggregationTargets, readAggregateCandles,
+  type AggregationLimits,
 } from "../aggregation/storage.js";
 import type { ApiKeyGuard } from "./v1.js";
 
@@ -118,9 +118,16 @@ export function registerAggregationRoutes(app: FastifyInstance, { db, requireApi
       onRequest: [requireApiKey], schema: { params: Type.Object({ instrumentId: Id }, { additionalProperties: false }),
         body: Type.Object({ enabled: Type.Boolean(), timeframes: Type.Optional(Timeframes) }, { additionalProperties: false }),
         response: { 200: Type.Object({ targets: Type.Array(Target, { maxItems: 11 }) }), ...errors },
-        description: "Persist live aggregation choice for selected existing instrument/periods (default all 11). Raw collection is independent; no raw fetch, history backfill or deletion. Re-enabling catches up saved minutes only.",
+        description: "Managed-mode legacy endpoint: independent HTF live choices are rejected. Use ordinary raw collection controls; all 11 HTFs follow them.",
       },
-    }, async (request) => ({ targets: await setAggregationTargets(db, (request.body.timeframes ?? [...TIMEFRAMES]).map((timeframe) => ({ instrumentId: request.params.instrumentId, timeframe, enabled: request.body.enabled })), aggregationLimits) }));
+    }, () => { throw new AggregationError("managed_live_targets", "All HTF live periods follow ordinary raw collection targets; independent HTF changes are not supported", 409); });
+
+    routes.get<{ Querystring: { afterInstrumentId?: number; limit?: number; instrumentId?: number } }>("/v1/aggregates/live", {
+      onRequest: [requireApiKey], schema: { querystring: Type.Object({ afterInstrumentId: Type.Optional(Id), instrumentId: Type.Optional(Id),
+        limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 100 })) }, { additionalProperties: false }),
+        description: "Bounded saved-state live readiness for all 11 periods. Raw intent, raw waiting, actual checkpoints, materialized heads and throttling are separate. Never launches work or scans raw history.",
+      },
+    }, (request) => getLiveOverview(db, request.query));
 
     routes.post<{ Body: Static<typeof JobBody> }>("/v1/aggregates/jobs", {
       onRequest: [requireApiKey], schema: { body: JobBody, response: { 202: Type.Object({ job: Job }), ...errors },

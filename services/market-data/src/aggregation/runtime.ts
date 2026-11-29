@@ -3,7 +3,7 @@ import { sql, type Kysely, type Selectable } from "kysely";
 import type { AggregatedCandlesTable, MarketDataDB } from "../db/schema.js";
 import { readCandles } from "../storage/candles.js";
 import { TIMEFRAMES, addMinute, bucketBounds, createAccumulator, project, type Accumulator, type AggregateProjection, type Timeframe } from "./model.js";
-import { DEFAULT_AGGREGATION_LIMITS, effectiveBounds, validateTimeframes, type AggregationLimits } from "./storage.js";
+import { DEFAULT_AGGREGATION_LIMITS, aggregationBudget, effectiveBounds, liveProgress, reconcileCollectionTargets, validateTimeframes, type AggregationLimits, type LiveProgress } from "./storage.js";
 import { topUpBackfillPlans } from "../ingest/plans.js";
 import type { BackfillAdmissionLimits } from "../ingest/backfill.js";
 
@@ -14,6 +14,7 @@ interface Checkpoint {
   markedReal?: Partial<Record<Timeframe,number>>;
   ackFrom?: number;
   ackTo?: number;
+  live?: LiveProgress;
 }
 class SourceChanged extends Error {}
 class OwnershipLost extends Error {}
@@ -22,6 +23,7 @@ function checkpoint(value: unknown): Checkpoint {
   if (!value || typeof value!=="object" || !("version" in value) || value.version!==1 || !("accumulators" in value)
     || !value.accumulators || typeof value.accumulators!=="object") throw new Error("Incompatible aggregation checkpoint");
   const cp=value as Checkpoint;
+  liveProgress(cp);
   // The pure projection validates every restored accumulator's invariants.
   for(const acc of Object.values(cp.accumulators)) project(acc, Math.max(acc.endTimeUnix, acc.lastMinuteOpenTimeUnix===null?0:acc.lastMinuteOpenTimeUnix+60));
   return cp;
@@ -78,13 +80,29 @@ export class AggregationWorker {
     this.active=this.poll(maxPages).finally(()=>{this.active=undefined;});return this.active;
   }
   private async poll(maxPages:number):Promise<number> {
-    await this.ensureLiveJobs();
-    const size=await sql<{bytes:string}>`SELECT pg_database_size(current_database())::text bytes`.execute(this.db);
-    this.historyAllowed=Number(size.rows[0]!.bytes)+this.limits.rawReserveBytes<this.limits.maxDatabaseBytes&&(this.hooks.canRunHistory?.()??true);
+    // A settings lock or a broken legacy projection must not prevent an
+    // already-fresh raw-authoritative owner from committing its next page.
+    let n=0;
+    if(maxPages>0&&!this.stopped) {
+      const fresh=await this.claim(false,true);
+      if(fresh){await this.runPage(fresh);n++;this.liveStreak++;}
+    }
+    try {await reconcileCollectionTargets(this.db);await this.ensureLiveJobs();}
+    catch(error){this.onError(new Error("Aggregation live reconciliation failed",{cause:error}));}
+    const budget=await aggregationBudget(this.db,this.limits);
+    // Consume admitted derived reservations without charging them twice, but
+    // keep later raw promises protected. New admission still checks all holds.
+    this.historyAllowed=Number(budget.bytes)+Number(budget.rawReserved)+this.limits.rawReserveBytes<this.limits.maxDatabaseBytes&&(this.hooks.canRunHistory?.()??true);
     if(!this.historyAllowed)await this.db.updateTable("aggregation_jobs").set({error:"waiting_raw_reserve_or_fresh_backpressure"})
       .where("kind","!=","live").where("status","=","queued").execute();
-    let n=0;
+    if(!this.historyAllowed)await sql`UPDATE aggregation_jobs j SET error='waiting_raw_reserve_or_fresh_backpressure'
+      WHERE status='queued' AND kind='live' AND NOT (${this.freshLive()})`.execute(this.db);
     for(;n<maxPages&&!this.stopped;n++) {
+      if(this.historyAllowed&&!(this.hooks.canRunHistory?.()??true)) {
+        this.historyAllowed=false;
+        await sql`UPDATE aggregation_jobs j SET error='waiting_raw_reserve_or_fresh_backpressure'
+          WHERE status='queued' AND (kind<>'live' OR NOT (${this.freshLive()}))`.execute(this.db);
+      }
       let job:Job|undefined;
       // Fresh work owns most turns, but a large initial live catch-up cannot
       // starve already-admitted history/repair forever. Raw pressure still
@@ -92,18 +110,28 @@ export class AggregationWorker {
       if(this.historyAllowed&&this.liveStreak>=8) {
         this.liveStreak=0;
         job=await this.claim(true);
+        if(!job&&await this.admitLiveWork())job=await this.claim(true);
         if(!job) {
           const advancedDirty=await this.prepareRepair();job=await this.claim(true);
           if(!job&&advancedDirty)continue;
         }
       }
       job??=await this.claim();
+      if(!job&&this.historyAllowed&&await this.admitLiveWork())job=await this.claim();
       if(!job&&this.historyAllowed){
         const advancedDirty=await this.prepareRepair();job=await this.claim();
         if(!job&&advancedDirty)continue;
       }
       if(!job)break;
       this.liveStreak=job.kind==="live"?this.liveStreak+1:0;
+      await this.runPage(job);
+      // CPU/DB history yields to the event loop and fresh collector every page.
+      await new Promise<void>((resolve)=>setImmediate(resolve));
+    }
+    this.planAfterFresh();
+    return n;
+  }
+  private async runPage(job:Job):Promise<void> {
       try {await this.step(job);}
       catch(error) {
         if(error instanceof SourceChanged)await this.reset(job);
@@ -116,11 +144,6 @@ export class AggregationWorker {
           this.onError(error);
         }
       }
-      // CPU/DB history yields to the event loop and fresh collector every page.
-      await new Promise<void>((resolve)=>setImmediate(resolve));
-    }
-    this.planAfterFresh();
-    return n;
   }
   private planAfterFresh():void {
     if(this.stopped||this.planning||!this.historyAllowed||!(this.hooks.canRunHistory?.()??true))return;
@@ -133,9 +156,13 @@ export class AggregationWorker {
       .finally(()=>{this.planning=undefined;});
   }
   private async ensureLiveJobs():Promise<void> {
-    const rows=await sql<{instrument_id:number;timeframes:string[]}>`SELECT instrument_id,array_agg(timeframe ORDER BY timeframe) timeframes
-      FROM aggregation_targets t WHERE enabled AND NOT EXISTS (SELECT 1 FROM aggregation_jobs j WHERE j.instrument_id=t.instrument_id
-        AND j.kind='live' AND j.status IN ('queued','running')) GROUP BY instrument_id ORDER BY instrument_id LIMIT ${this.limits.maxTargets}`.execute(this.db);
+    const rows=await sql<{instrument_id:number;timeframes:string[];generation:string}>`WITH intents AS (
+      SELECT instrument_id,array_agg(timeframe ORDER BY timeframe) timeframes,max(revision)::text generation
+      FROM aggregation_targets t WHERE enabled AND EXISTS(SELECT 1 FROM collection_targets c WHERE c.instrument_id=t.instrument_id AND c.enabled)
+      GROUP BY instrument_id)
+      SELECT * FROM intents i WHERE NOT EXISTS (SELECT 1 FROM aggregation_jobs j WHERE j.instrument_id=i.instrument_id AND j.kind='live'
+        AND (j.status IN ('queued','running') OR (j.status='failed' AND j.request_hash='live-intent:'||i.generation)))
+      ORDER BY instrument_id LIMIT 128`.execute(this.db);
     for(const row of rows.rows) {
       const timeframes=row.timeframes;
       validateTimeframes(timeframes);
@@ -143,24 +170,83 @@ export class AggregationWorker {
       await this.db.transaction().execute(async(tx)=>{
         // Serialize with target mutations, then re-read the saved selection.
         await sql`SELECT pg_advisory_xact_lock(716243921)`.execute(tx);
-        const tfs=await tx.selectFrom("aggregation_targets").select("timeframe").where("instrument_id","=",row.instrument_id).where("enabled","=",true).execute();
+        if(!await tx.selectFrom("collection_targets").select("instrument_id").where("instrument_id","=",row.instrument_id).where("enabled","=",true).executeTakeFirst())return;
+        const tfs=await tx.selectFrom("aggregation_targets").select(["timeframe","revision"]).where("instrument_id","=",row.instrument_id).where("enabled","=",true).execute();
         if(!tfs.length||JSON.stringify(tfs.map((t)=>t.timeframe).sort())!==JSON.stringify([...timeframes].sort()))return;
+        const intent=`live-intent:${tfs.reduce((largest,t)=>BigInt(t.revision)>BigInt(largest)?t.revision:largest,"0")}`;
+        if(await tx.selectFrom("aggregation_jobs").select("id").where("instrument_id","=",row.instrument_id).where("kind","=","live")
+          .where((eb)=>eb.or([eb("status","in",["queued","running"]),eb.and([eb("status","=","failed"),eb("request_hash","=",intent)])])).executeTakeFirst())return;
         // Re-enable catches up the saved disabled interval, rebuilding the
         // containing buckets from canonical minutes rather than trusting the
         // cancelled accumulator's prefix. New settings still don't enable raw.
-        const previous=await tx.selectFrom("aggregation_jobs").select(["cursor_unix","timeframes"])
-          .where("instrument_id","=",row.instrument_id).where("kind","=","live").where("status","=","cancelled").orderBy("updated_at","desc").limit(1).executeTakeFirst();
-        const resume=previous?.timeframes.some((tf)=>timeframes.some((selected)=>selected===tf))?Number(previous.cursor_unix):current;
-        const from=Math.min(current,resume),to=current+60,bounds=effectiveBounds(timeframes,from,to);
+        const previous=await tx.selectFrom("aggregation_jobs").selectAll()
+          .where("instrument_id","=",row.instrument_id).where("kind","=","live").where("status","in",["cancelled","failed"]).orderBy("updated_at","desc").limit(1).executeTakeFirst();
         const epoch=await tx.selectFrom("candle_source_identity").select("epoch").where("id","=",1).executeTakeFirstOrThrow();
+        const prior=previous?checkpoint(previous.checkpoint):undefined;
+        const floors:LiveProgress["floors"]={};
+        let resumed=false;
+        for(const tf of timeframes) {
+          const pinned=prior?.live?.floors[tf];
+          const eligible=previous?.source_epoch===epoch.epoch&&previous.timeframes.includes(tf)
+            &&(pinned!==undefined||prior?.accumulators[tf]!==undefined||Number(previous.cursor_unix)>Number(previous.effective_from_unix));
+          if(eligible)floors[tf]=Math.max(pinned??bucketBounds(tf,Number(previous.from_unix)).openTimeUnix,
+            bucketBounds(tf,Math.min(current,Number(previous.cursor_unix))).openTimeUnix);
+          resumed||=eligible;
+        }
+        const from=Math.min(current,...Object.values(floors)),to=current+60;
+        const progress:LiveProgress={version:1,floors,phase:resumed?"catchup":"bootstrap",goalUnix:0,admitted:false,started:false};
+        const bounds={from,to:effectiveBounds(timeframes,current,to).to};
         await tx.insertInto("aggregation_jobs").values({id:randomUUID(),instrument_id:row.instrument_id,kind:"live",idempotency_key:null,
-          request_hash:"live-v1",timeframes,from_unix:String(from),to_unix:String(to),effective_from_unix:String(bounds.from),
-          effective_to_unix:String(bounds.to),cursor_unix:String(bounds.from),source_epoch:epoch.epoch,source_generation:null,lease_token:null,lease_until:null,error:null})
+          request_hash:intent,timeframes,from_unix:String(from),to_unix:String(to),effective_from_unix:String(bounds.from),
+          effective_to_unix:String(bounds.to),cursor_unix:String(bounds.from),checkpoint:{version:1,accumulators:{},live:progress},
+          source_epoch:epoch.epoch,source_generation:null,lease_token:null,lease_until:null,error:"waiting_live_admission"})
           .onConflict((oc)=>oc.doNothing()).execute();
       });
     }
   }
-  private async claim(backgroundOnly=false):Promise<Job|undefined> {
+  private freshLive() {
+    return sql<boolean>`j.kind='live' AND coalesce(j.checkpoint->'live'->>'phase','fresh')='fresh'
+      AND coalesce((SELECT extract(epoch FROM w.latest_open_time)::bigint+60 FROM instrument_watermarks w WHERE w.instrument_id=j.instrument_id),j.cursor_unix)
+        -j.cursor_unix<=${Math.max(120,this.limits.pageSize*60)}::bigint`;
+  }
+  /** Admit one finite warm-up/catch-up, under the same queue/disk reserve as history. Intent remains durable when refused. */
+  private async admitLiveWork():Promise<boolean> {
+    if(!this.historyAllowed)return false;
+    const candidate=await sql<{id:string}>`SELECT j.id FROM aggregation_jobs j WHERE kind='live' AND status='queued'
+      AND EXISTS(SELECT 1 FROM collection_targets c WHERE c.instrument_id=j.instrument_id AND c.enabled)
+      AND NOT (${this.freshLive()}) AND coalesce((checkpoint->'live'->>'admitted')::boolean,false)=false
+      AND (not_before<=now() OR EXISTS(SELECT 1 FROM instrument_watermarks w WHERE w.instrument_id=j.instrument_id
+        AND extract(epoch FROM w.latest_open_time)::bigint+60>j.cursor_unix)) ORDER BY updated_at,id LIMIT 1`.execute(this.db);
+    if(!candidate.rows.length)return false;
+    return this.db.transaction().execute(async(tx)=>{
+      await timeout(tx,this.limits.statementTimeoutMs);
+      await sql`SELECT pg_advisory_xact_lock(716243921)`.execute(tx);
+      const job=await tx.selectFrom("aggregation_jobs").selectAll().where("id","=",candidate.rows[0]!.id).forUpdate().executeTakeFirstOrThrow();
+      if(job.status!=="queued")return false;
+      if(!await tx.selectFrom("collection_targets").select("instrument_id").where("instrument_id","=",job.instrument_id).where("enabled","=",true).executeTakeFirst())return false;
+      const cp=checkpoint(job.checkpoint),current=Math.floor(this.now()/60)*60;
+      const legacyStarted=Object.keys(cp.accumulators).length>0||Number(job.cursor_unix)>Number(job.effective_from_unix);
+      const saved:LiveProgress=cp.live??{version:1,floors:legacyStarted?Object.fromEntries(job.timeframes.map((tf)=>[tf,bucketBounds(tf as Timeframe,Number(job.from_unix)).openTimeUnix])):{},
+        phase:legacyStarted?"catchup":"bootstrap",goalUnix:legacyStarted?current:0,admitted:false,started:legacyStarted};
+      const floors={...saved.floors};
+      for(const tf of job.timeframes){if(floors[tf as Timeframe]===undefined)floors[tf as Timeframe]=bucketBounds(tf as Timeframe,current).openTimeUnix;}
+      const cursor=saved.started?Number(job.cursor_unix):Math.min(...Object.values(floors));
+      const progress:LiveProgress={...saved,floors,phase:saved.phase==="fresh"?"catchup":saved.phase,goalUnix:Math.max(current,cursor),admitted:true,started:true};
+      const b=await aggregationBudget(tx,this.limits),minutes=Math.max(0,progress.goalUnix-cursor)/60;
+      const rank=await tx.selectFrom("collection_targets").select(sql<string>`count(*)::text`.as("n"))
+        .where("enabled","=",true).where("instrument_id","<=",job.instrument_id).executeTakeFirstOrThrow();
+      const allowed=Number(b.pending)<this.limits.maxPendingJobs&&minutes<=this.limits.maxWorkMinutes
+        &&Number(rank.n)<=this.limits.maxTargets
+        &&Number(b.bytes)+Number(b.reserved)+minutes*this.limits.estimatedBytesPerMinute+this.limits.rawReserveBytes<=this.limits.maxDatabaseBytes;
+      await tx.updateTable("aggregation_jobs").set({checkpoint:{...cp,live:allowed?progress:saved},
+        ...(!saved.started&&allowed?{cursor_unix:String(cursor),from_unix:String(cursor),effective_from_unix:String(cursor),to_unix:String(current+60),
+          effective_to_unix:String(effectiveBounds(job.timeframes as Timeframe[],current,current+60).to)}:{}),
+        error:allowed?null:"waiting_live_capacity",updated_at:new Date()})
+        .where("id","=",job.id).execute();
+      return allowed;
+    });
+  }
+  private async claim(backgroundOnly=false,freshOnly=false):Promise<Job|undefined> {
     return this.db.transaction().execute(async(tx)=>{
       await timeout(tx,this.limits.statementTimeoutMs);
       const token=randomUUID();
@@ -171,9 +257,11 @@ export class AggregationWorker {
           OR EXISTS(SELECT 1 FROM aggregation_fences f WHERE f.job_id=j.id AND f.generation IS DISTINCT FROM j.source_generation)
           OR EXISTS(SELECT 1 FROM aggregation_heads h WHERE h.instrument_id=j.instrument_id AND h.timeframe=ANY(j.timeframes) AND h.end_time_unix<=${this.now()}::bigint)
         )))) OR (status='running' AND lease_until<now()))
-        AND (kind='live' OR ${this.historyAllowed})
-        AND (NOT ${backgroundOnly} OR kind<>'live')
-        ORDER BY CASE kind WHEN 'live' THEN 0 WHEN 'repair' THEN 1 ELSE 2 END,j.updated_at,j.id FOR UPDATE SKIP LOCKED LIMIT 1
+        AND ((${this.freshLive()}) OR (${this.historyAllowed} AND (kind<>'live' OR coalesce((checkpoint->'live'->>'admitted')::boolean,false))))
+        AND (kind<>'live' OR EXISTS(SELECT 1 FROM collection_targets c WHERE c.instrument_id=j.instrument_id AND c.enabled))
+        AND (NOT ${freshOnly} OR (${this.freshLive()}))
+        AND (NOT ${backgroundOnly} OR NOT (${this.freshLive()}))
+        ORDER BY CASE WHEN (${this.freshLive()}) THEN 0 WHEN kind='repair' THEN 1 ELSE 2 END,j.updated_at,j.id FOR UPDATE SKIP LOCKED LIMIT 1
       ) UPDATE aggregation_jobs j SET status='running',lease_token=${token}::uuid,error=NULL,
         lease_until=now()+${this.limits.leaseMs}*interval '1 millisecond',updated_at=now()
         FROM candidate c WHERE j.id=c.id RETURNING j.*`.execute(tx);
@@ -200,10 +288,12 @@ export class AggregationWorker {
             AND c.open_time_unix<${hi}::bigint AND c.end_time_unix>${lo}::bigint ORDER BY open_time_unix LIMIT ${firstOnly?1:722}
         ) c`;
       return sql`${saved("aggregated_candles")} UNION ALL ${saved("aggregation_heads")}
-        UNION ALL SELECT tf.timeframe,effective_from_unix lo,
+        UNION ALL SELECT tf.timeframe,CASE WHEN kind='live' THEN greatest(effective_from_unix,
+          coalesce((checkpoint->'live'->'floors'->>tf.timeframe)::bigint,effective_from_unix)) ELSE effective_from_unix END lo,
           CASE WHEN kind='live' THEN cursor_unix ELSE least(cursor_unix,effective_to_unix) END hi
         FROM aggregation_jobs CROSS JOIN LATERAL unnest(timeframes) tf(timeframe)
-        WHERE instrument_id=${d.instrument_id} AND kind IN ('history','live') AND cursor_unix>effective_from_unix
+        WHERE instrument_id=${d.instrument_id} AND kind IN ('history','live') AND cursor_unix>greatest(effective_from_unix,
+          CASE WHEN kind='live' THEN coalesce((checkpoint->'live'->'floors'->>tf.timeframe)::bigint,effective_from_unix) ELSE effective_from_unix END)
           AND effective_from_unix<${hi}::bigint AND (CASE WHEN kind='live' THEN cursor_unix ELSE least(cursor_unix,effective_to_unix) END)>${lo}::bigint`;
     };
     const first=await sql<{lo:string|null}>`WITH ownership AS (${ownership(Number(d.lo),Number(d.hi),true)}) SELECT min(greatest(lo,${d.lo}::bigint))::text lo
@@ -248,6 +338,10 @@ export class AggregationWorker {
       // generation, then fence its ACK interval before releasing the barrier.
       // No raw/history scan is performed while source writers are excluded.
       await timeout(tx,this.limits.statementTimeoutMs);
+      await sql`SELECT pg_advisory_xact_lock(716243921)`.execute(tx);
+      const budget=await aggregationBudget(tx,this.limits),minutes=(bounds.to-bounds.from)/60;
+      if(Number(budget.pending)>=this.limits.maxPendingJobs||minutes>this.limits.maxWorkMinutes
+        ||Number(budget.bytes)+Number(budget.reserved)+minutes*this.limits.estimatedBytesPerMinute+this.limits.rawReserveBytes>this.limits.maxDatabaseBytes)return;
       await sql`SELECT pg_advisory_xact_lock(716243922,${d.instrument_id})`.execute(tx);
       const current=await tx.selectFrom("aggregation_dirty").select("generation").where("instrument_id","=",d.instrument_id).forUpdate().executeTakeFirst();
       if(current?.generation!==d.generation)return;
@@ -269,11 +363,13 @@ export class AggregationWorker {
     validateTimeframes(job.timeframes);
     const tfs=job.timeframes,cp=checkpoint(job.checkpoint),now=this.now();
     const cursor=Number(job.cursor_unix);
-    let end=Math.min(Number(job.effective_to_unix),Math.floor(now/60)*60);
+    let end=Math.min(Number(job.effective_to_unix),Math.floor(now/60)*60),availableEnd=end;
     if(job.kind==="live") {
       const latest=await this.db.selectFrom("instrument_watermarks").select("latest_open_time").where("instrument_id","=",job.instrument_id).executeTakeFirst();
       // Do not consume a not-yet-committed final minute as a hole on every tick.
       end=Math.max(cursor,Math.min(Math.floor(now/60)*60,latest?.latest_open_time?latest.latest_open_time.getTime()/1000+60:cursor));
+      availableEnd=end;
+      if(cp.live&&cp.live.phase!=="fresh")end=Math.min(end,cp.live.goalUnix);
     }
     if(job.kind!=="live"&&end<Number(job.effective_to_unix)) {
       // Future requested boundary buckets can still have a saved mutable head,
@@ -294,7 +390,7 @@ export class AggregationWorker {
     // from its own admitted bucket interval. Live's original demand is a lower
     // bound, not an upper bound on later ticks. Its shared W/M source prefix
     // must never publish an older, unread monthly bucket over saved history.
-    const frames=tfs.map((timeframe)=>({timeframe,floor:bucketBounds(timeframe,Number(job.from_unix)).openTimeUnix,
+    const frames=tfs.map((timeframe)=>({timeframe,floor:cp.live?.floors[timeframe]??bucketBounds(timeframe,Number(job.from_unix)).openTimeUnix,
       ceiling:job.kind==="live"?Infinity:bucketBounds(timeframe,Number(job.to_unix)-60).endTimeUnix}));
     const calendarEnd=calendarPageEnd(frames,cursor,end,bucketBudget);
     const probe=cursor<calendarEnd?await this.db.selectFrom("candles").select("open_time").where("instrument_id","=",job.instrument_id)
@@ -334,6 +430,8 @@ export class AggregationWorker {
     await this.hooks.afterRead?.(job);
     const through=source.nextCursorUnix===null?readEnd:source.candles.at(-1)!.openTimeUnix+60;
     const states:Checkpoint={...cp,accumulators:{...cp.accumulators},markedReal:{...cp.markedReal}};
+    if(job.kind==="live"&&!states.live)states.live={version:1,floors:Object.fromEntries(frames.map((frame)=>[frame.timeframe,frame.floor])),
+      phase:"fresh",goalUnix:Math.floor(now/60)*60,admitted:false,started:true};
     const published:AggregateProjection[]=[];
     const markedByBucket=new Map<string,number>();
     const markedMinutes=source.candles.length ? await sql<{at:string;marked:boolean}>`SELECT k.at::text,EXISTS(
@@ -343,7 +441,7 @@ export class AggregationWorker {
     const marked=new Set(markedMinutes.rows.filter((m)=>m.marked).map((m)=>Number(m.at)));
     const publish=(acc:Accumulator)=>{published.push(project(acc,now));markedByBucket.set(`${acc.timeframe}:${acc.openTimeUnix}`,states.markedReal?.[acc.timeframe]??0);};
     const relevant=(tf:Timeframe,open:number,bucketEnd:number)=> {
-      if(job.kind==="live")return bucketEnd>Number(job.from_unix);
+      if(job.kind==="live")return bucketEnd>(states.live!.floors[tf]??Number(job.from_unix));
       return open<Number(job.to_unix)&&bucketEnd>Number(job.from_unix);
     };
     const finished=source.nextCursorUnix===null&&readEnd===end;
@@ -375,7 +473,7 @@ export class AggregationWorker {
       // Include all consumed trailing/entirely empty buckets, even when this
       // page has no real candle. Checkpoint the one remaining partial bucket.
       while(acc.endTimeUnix<=Math.min(through,ceiling))advance();
-      if(job.kind==="live"&&finished&&acc.endTimeUnix<=now) {
+      if(job.kind==="live"&&finished&&availableEnd<=through&&acc.endTimeUnix<=now) {
         if(relevant(tf,acc.openTimeUnix,acc.endTimeUnix))publish(acc);
         acc=createAccumulator(tf,now);
         states.markedReal![tf]=0;
@@ -391,6 +489,14 @@ export class AggregationWorker {
     for(const p of heads)markedByBucket.set(`${p.timeframe}:${p.openTimeUnix}`,states.markedReal?.[p.timeframe]??0);
     const unchangedLive=job.kind==="live"&&job.source_generation!==null&&source.candles.length===0&&through===cursor&&published.length===0;
     const rows=unchangedLive?[]:await this.projections(job,[...published,...heads],generation,through,markedByBucket);
+    let liveError:string|null=null;
+    if(states.live&&job.kind==="live"&&finished) {
+      if(through>=states.live.goalUnix){
+        states.live={...states.live,phase:availableEnd>through?"catchup":"fresh",admitted:false};
+        if(availableEnd>through)liveError="waiting_live_admission";
+      }
+      else {states.live={...states.live,admitted:false};liveError="waiting_raw";}
+    }
     await this.db.transaction().execute(async(tx)=>{
       await timeout(tx,this.limits.statementTimeoutMs);
       // Publication is serialized per instrument, separately from the source
@@ -399,6 +505,8 @@ export class AggregationWorker {
       await sql`SELECT pg_advisory_xact_lock(716243923,${job.instrument_id})`.execute(tx);
       const owned=await tx.selectFrom("aggregation_jobs").select(["status","lease_token"]).where("id","=",job.id).forUpdate().executeTakeFirstOrThrow();
       if(owned.status!=="running"||owned.lease_token!==job.lease_token)throw new OwnershipLost();
+      if(job.kind==="live"&&!await tx.selectFrom("collection_targets").select("instrument_id").where("instrument_id","=",job.instrument_id)
+        .where("enabled","=",true).executeTakeFirst())throw new OwnershipLost();
       const fence=await tx.selectFrom("aggregation_fences").select("generation").where("job_id","=",job.id).forUpdate().executeTakeFirst();
       if(fence?.generation!==generation)throw new SourceChanged();
       const epoch=await tx.selectFrom("candle_source_identity").select("epoch").where("id","=",1).executeTakeFirstOrThrow();
@@ -436,7 +544,7 @@ export class AggregationWorker {
       } else {
         const nextFrom=job.kind==="repair"?Number(job.effective_from_unix):Math.min(through,...Object.values(states.accumulators).map((a)=>a.openTimeUnix));
         await tx.updateTable("aggregation_fences").set({from_unix:String(nextFrom),to_unix:String(job.kind==="repair"?Math.max(through,cp.ackTo??through):through)}).where("job_id","=",job.id).execute();
-        await tx.updateTable("aggregation_jobs").set({status:"queued",cursor_unix:String(through),checkpoint:states,lease_token:null,lease_until:null,
+        await tx.updateTable("aggregation_jobs").set({status:"queued",cursor_unix:String(through),checkpoint:states,lease_token:null,lease_until:null,error:liveError,
           not_before:finished?new Date(Date.now()+(60-this.now()%60)*1000):new Date(0),source_generation:generation,updated_at:new Date()}).where("id","=",job.id).execute();
       }
       await sql`DELETE FROM aggregation_dirty WHERE instrument_id=${job.instrument_id} AND spans='{}'::int8multirange`.execute(tx);
@@ -486,7 +594,8 @@ export class AggregationWorker {
       // restart the old subset and ACK their newly-dirty siblings away.
       if(job.kind==="repair"){await tx.deleteFrom("aggregation_jobs").where("id","=",job.id).execute();return;}
       await tx.deleteFrom("aggregation_fences").where("job_id","=",job.id).execute();
-      await tx.updateTable("aggregation_jobs").set({status:"queued",cursor_unix:String(cursor),checkpoint:{...cp,accumulators:{},markedReal:{}},source_generation:null,
+      const live=cp.live?{...cp.live,phase:"catchup" as const,admitted:false,goalUnix:Math.floor(this.now()/60)*60}:undefined;
+      await tx.updateTable("aggregation_jobs").set({status:"queued",cursor_unix:String(cursor),checkpoint:{...cp,accumulators:{},markedReal:{},...(live?{live}:{})},source_generation:null,
         lease_token:null,lease_until:null,not_before:new Date(0),updated_at:new Date()}).where("id","=",job.id).execute();
     });
   }

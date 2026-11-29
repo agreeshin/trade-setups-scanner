@@ -30,7 +30,7 @@ describe.skipIf(!url)("aggregate HTTP/storage contract", () => {
   });
   afterAll(async () => { await app?.close(); if (db) { if (instrumentId) await db.deleteFrom("instruments").where("id", "=", instrumentId).execute(); await db.destroy(); } });
 
-  it("creates idempotent jobs, explicit live choices, status and cancellation without raw jobs", async () => {
+  it("creates idempotent jobs, refuses independent live choices, and exposes status/cancellation without raw jobs", async () => {
     const payload = { instrumentId, fromUnix, toUnix: fromUnix + 3600, timeframes: ["2m", "1M"], idempotencyKey: randomUUID() };
     const created = await app.inject({ method: "POST", url: "/v1/aggregates/jobs", headers, payload });
     expect(created.statusCode, created.body).toBe(202);
@@ -45,8 +45,10 @@ describe.skipIf(!url)("aggregate HTTP/storage contract", () => {
     expect(targets.json<{ targets: TargetDto }>().targets).toHaveLength(2); expect(targets.json<{ targets: TargetDto }>().targets.every((target) => !target.enabled)).toBe(true);
     for (const enabled of [true, false]) {
       const changed = await app.inject({ method: "PUT", url: `/v1/aggregates/targets/${instrumentId}`, headers, payload: { timeframes: ["2m"], enabled } });
-      expect(changed.statusCode, changed.body).toBe(200); expect(changed.json<{ targets: TargetDto }>().targets.find((row) => row.timeframe === "2m")?.enabled).toBe(enabled);
+      expect(changed.statusCode, changed.body).toBe(409); expect(changed.json<{ error: string }>().error).toBe("managed_live_targets");
     }
+    const unchanged = await app.inject({ url: `/v1/aggregates/targets?instrumentId=${instrumentId}`, headers });
+    expect(unchanged.json<{ targets: TargetDto }>().targets).toEqual(targets.json<{ targets: TargetDto }>().targets);
     const status = await app.inject({ url: `/v1/aggregates/status?instrumentId=${instrumentId}`, headers });
     expect(status.statusCode, status.body).toBe(200); expect(status.json<{ pendingJobs: number }>().pendingJobs).toBe(1);
     const listed = await app.inject({ url: `/v1/aggregates/jobs?instrumentId=${instrumentId}`, headers });

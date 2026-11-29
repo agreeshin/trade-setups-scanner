@@ -3,6 +3,7 @@ import type { MarketDataDB } from "../db/schema.js";
 import { initializeCollectionTails } from "../storage/watermarks.js";
 import { BackfillAdmissionError, requestBackfill, runBackfillJobOnce, type BackfillAdmissionLimits, type BackfillWorkerDeps } from "./backfill.js";
 import type { Clock } from "./clock.js";
+import { lockLiveTargetOwners, mirrorCollectionTargets } from "../aggregation/storage.js";
 
 const MINUTE_MS = 60_000;
 const CONTINUOUS_CLIENT = "continuous";
@@ -12,15 +13,7 @@ export async function setCollectionTarget(
   instrumentId: number,
   enabled: boolean,
 ): Promise<void> {
-  await db
-    .insertInto("collection_targets")
-    .values({ instrument_id: instrumentId, enabled })
-    .onConflict((oc) =>
-      oc
-        .column("instrument_id")
-        .doUpdateSet({ enabled, updated_at: new Date() }),
-    )
-    .execute();
+  await setCollectionTargets(db, [instrumentId], enabled);
 }
 
 /** Returns affected rows; insert-only admission never overwrites an admin's choice. */
@@ -30,15 +23,25 @@ export async function setCollectionTargets(
   enabled: boolean,
   onlyMissing = false,
 ): Promise<number> {
-  const rows = await db
+  if (!instrumentIds.length) return 0;
+  const apply = async (tx: Kysely<MarketDataDB>) => {
+    await sql`SELECT pg_advisory_xact_lock(716243921)`.execute(tx);
+    // Canonical insertion owns source fences before updating target metadata.
+    // Take live job/fence ownership first too, never a raw row -> fence inversion.
+    // These are locks only: onlyMissing projection changes still use actual returned rows below.
+    await lockLiveTargetOwners(tx, instrumentIds);
+    const rows = await tx
     .insertInto("collection_targets")
     .values(instrumentIds.map((instrument_id) => ({ instrument_id, enabled })))
     .onConflict((oc) => onlyMissing
       ? oc.column("instrument_id").doNothing()
       : oc.column("instrument_id").doUpdateSet({ enabled, updated_at: new Date() }))
-    .returning("instrument_id")
+    .returning(["instrument_id", "enabled"])
     .execute();
-  return rows.length;
+    await mirrorCollectionTargets(tx, rows);
+    return rows.length;
+  };
+  return db.isTransaction ? apply(db) : db.transaction().execute(apply);
 }
 
 /**

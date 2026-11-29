@@ -20,6 +20,160 @@ export interface HistoryAggregationInput {
   instrumentId: number; timeframes: Timeframe[]; fromUnix: number; toUnix: number; idempotencyKey: string;
 }
 export interface AggregationTargetInput { instrumentId: number; timeframe: Timeframe; enabled: boolean }
+export interface LiveProgress {
+  version: 1;
+  floors: Partial<Record<Timeframe, number>>;
+  phase: "bootstrap" | "catchup" | "fresh";
+  goalUnix: number;
+  admitted: boolean;
+  started: boolean;
+}
+/** Optional additive metadata; shipped v1 checkpoints without it remain readable. */
+export function liveProgress(checkpoint: unknown): LiveProgress | undefined {
+  if (!checkpoint || typeof checkpoint !== "object" || !("live" in checkpoint)) return undefined;
+  const value = checkpoint.live;
+  if (!value || typeof value !== "object" || !("version" in value) || value.version !== 1 || !("floors" in value)
+    || !value.floors || typeof value.floors !== "object" || !("phase" in value) || !["bootstrap", "catchup", "fresh"].includes(String(value.phase))
+    || !("goalUnix" in value) || !Number.isSafeInteger(value.goalUnix) || Number(value.goalUnix) < 0 || Number(value.goalUnix) % 60 !== 0
+    || !("admitted" in value) || typeof value.admitted !== "boolean" || !("started" in value) || typeof value.started !== "boolean"
+    || Object.entries(value.floors).length > TIMEFRAMES.length || Object.entries(value.floors).some(([tf, floor]) =>
+      !(TIMEFRAMES as readonly string[]).includes(tf) || !Number.isSafeInteger(floor) || Number(floor) < 0 || Number(floor) % 60 !== 0))
+    throw new AggregationError("incompatible_live_checkpoint", "Incompatible saved live progress", 409);
+  return value as LiveProgress;
+}
+
+/** Caller holds the settings lock; mirror only actual raw outcomes, never user intent that lost an onlyMissing race. */
+export async function lockLiveTargetOwners(db: Kysely<MarketDataDB>, instrumentIds: number[]): Promise<void> {
+  if (!instrumentIds.length) return;
+  const jobs = await db.selectFrom("aggregation_jobs").select("id").where("kind", "=", "live").where("instrument_id", "in", instrumentIds)
+    .where("status", "in", ["queued", "running"]).orderBy("instrument_id").orderBy("id").forUpdate().execute();
+  if (jobs.length) await db.selectFrom("aggregation_fences").select("job_id").where("job_id", "in", jobs.map((job) => job.id))
+    .orderBy("instrument_id").orderBy("job_id").forUpdate().execute();
+}
+
+export async function mirrorCollectionTargets(db: Kysely<MarketDataDB>, rows: { instrument_id: number; enabled: boolean }[]): Promise<void> {
+  if (!rows.length) return;
+  const changed = await db.insertInto("aggregation_targets").values(rows.flatMap((row) => TIMEFRAMES.map((timeframe) => ({
+    instrument_id: row.instrument_id, timeframe, enabled: row.enabled,
+  })))).onConflict((oc) => oc.columns(["instrument_id", "timeframe"]).doUpdateSet({ enabled: sql`excluded.enabled`,
+    revision: sql`nextval('aggregation_generation_seq')`, updated_at: new Date() })
+    .where(sql<boolean>`aggregation_targets.enabled IS DISTINCT FROM excluded.enabled`)).returning("instrument_id").execute();
+  const ids = [...new Set(changed.map((row) => row.instrument_id))];
+  if (!ids.length) return;
+  const jobs = await db.updateTable("aggregation_jobs").set({ status: "cancelled", lease_token: null, lease_until: null, updated_at: new Date() })
+    .where("kind", "=", "live").where("instrument_id", "in", ids).where("status", "in", ["queued", "running"]).returning("id").execute();
+  if (jobs.length) {
+    const jobIds = jobs.map((job) => job.id);
+    // Match the shipped canonical batch trigger's fence order, after job ownership.
+    await db.selectFrom("aggregation_fences").select("job_id").where("job_id", "in", jobIds)
+      .orderBy("instrument_id").orderBy("job_id").forUpdate().execute();
+    await db.deleteFrom("aggregation_fences").where("job_id", "in", jobIds).execute();
+  }
+}
+
+/** Bounded startup repair of the projection, including obsolete independent HTF intent. No raw demand is created. */
+export async function reconcileCollectionTargets(db: Kysely<MarketDataDB>, limit = 128): Promise<void> {
+  const frames = JSON.stringify(TIMEFRAMES);
+  const candidates = await sql<{ instrument_id: number }>`SELECT instrument_id FROM (
+    SELECT c.instrument_id FROM collection_targets c WHERE EXISTS (
+      SELECT 1 FROM jsonb_array_elements_text(${frames}::jsonb) f(timeframe)
+      LEFT JOIN aggregation_targets a ON a.instrument_id=c.instrument_id AND a.timeframe=f.timeframe
+      WHERE a.instrument_id IS NULL OR a.enabled IS DISTINCT FROM c.enabled)
+    UNION SELECT a.instrument_id FROM aggregation_targets a WHERE a.enabled
+      AND NOT EXISTS(SELECT 1 FROM collection_targets c WHERE c.instrument_id=a.instrument_id AND c.enabled)
+    ) candidates ORDER BY instrument_id LIMIT ${Math.max(1, Math.min(limit, 128))}`.execute(db);
+  if (!candidates.rows.length) return;
+  await db.transaction().execute(async (tx) => {
+    await sql`SELECT pg_advisory_xact_lock(716243921)`.execute(tx);
+    const ids = candidates.rows.map((row) => row.instrument_id);
+    const selected = await tx.selectFrom("collection_targets").select(["instrument_id", "enabled"]).where("instrument_id", "in", ids).execute();
+    const byId = new Map(selected.map((row) => [row.instrument_id, row.enabled]));
+    await mirrorCollectionTargets(tx, ids.map((instrument_id) => ({ instrument_id, enabled: byId.get(instrument_id) ?? false })));
+  });
+}
+
+export type LiveReadiness = "disabled" | "pending" | "warming" | "catching_up" | "waiting_raw" | "throttled" | "fresh" | "failed";
+export interface LiveOverviewInput { afterInstrumentId?: number; limit?: number; instrumentId?: number }
+export function getLiveOverview(db: Kysely<MarketDataDB>, input: LiveOverviewInput = {}, now = Math.floor(Date.now() / 1000)) {
+  return db.isTransaction ? readLiveOverview(db, input, now)
+    : db.transaction().setIsolationLevel("repeatable read").execute((tx) => readLiveOverview(tx, input, now));
+}
+async function readLiveOverview(db: Kysely<MarketDataDB>, input: LiveOverviewInput, now: number) {
+  const limit = Math.max(1, Math.min(input.limit ?? 50, 100));
+  let selection = db.selectFrom("instruments as i").leftJoin("collection_targets as c", "c.instrument_id", "i.id")
+    .leftJoin("instrument_watermarks as w", "w.instrument_id", "i.id").select(["i.id", "i.symbol", "c.enabled", "w.latest_open_time"])
+    .where("i.id", ">", input.afterInstrumentId ?? 0).orderBy("i.id").limit(limit + 1);
+  if (input.instrumentId !== undefined) selection = selection.where("i.id", "=", input.instrumentId);
+  else selection = selection.where((eb) => eb.or([eb("c.instrument_id", "is not", null), eb.exists(
+    eb.selectFrom("aggregation_targets as a").select("a.instrument_id").whereRef("a.instrument_id", "=", "i.id"))]));
+  const all = await selection.execute(), page = all.slice(0, limit), ids = page.map((row) => row.id);
+  const heads = ids.length ? await db.selectFrom("aggregation_heads").select(["instrument_id", "timeframe", "open_time_unix", "end_time_unix",
+    "real_minutes", "expected_minutes", "data_through_unix", "max_minute_unix", "provenance", "computed_at"]).where("instrument_id", "in", ids).execute() : [];
+  const targets = ids.length ? await db.selectFrom("aggregation_targets").select(["instrument_id", "timeframe", "enabled"]).where("instrument_id", "in", ids).execute() : [];
+  const invalidated = ids.length ? await sql<{ instrument_id: number; timeframe: string }>`SELECT h.instrument_id,h.timeframe FROM aggregation_heads h
+    WHERE h.instrument_id=ANY(${ids}::integer[]) AND (
+      h.provenance->>'sourceEpoch' IS DISTINCT FROM (SELECT epoch::text FROM candle_source_identity WHERE id=1)
+      OR EXISTS(SELECT 1 FROM aggregation_dirty d WHERE d.instrument_id=h.instrument_id AND d.generation>=h.revision
+        AND d.spans && int8multirange(int8range(h.open_time_unix,greatest(h.open_time_unix,least(h.end_time_unix,${Math.floor(now / 60) * 60}::bigint)),'[)'))))`.execute(db) : { rows: [] };
+  const jobs = ids.length ? await sql<Selectable<MarketDataDB["aggregation_jobs"]>>`SELECT j.* FROM unnest(${ids}::integer[]) selected(instrument_id)
+    CROSS JOIN LATERAL (SELECT * FROM aggregation_jobs WHERE instrument_id=selected.instrument_id AND kind='live'
+      ORDER BY CASE WHEN status IN ('queued','running') THEN 0 ELSE 1 END,updated_at DESC,id DESC LIMIT 1) j`.execute(db) : { rows: [] };
+  const expectedRaw = Math.floor(now / 60) * 60 - 60;
+  const items = page.map((row) => {
+    const job = jobs.rows.find((candidate) => candidate.instrument_id === row.id), progress = liveProgress(job?.checkpoint);
+    const rawLatest = row.latest_open_time ? row.latest_open_time.getTime() / 1000 : null;
+    const cursor = job ? Number(job.cursor_unix) : null, rawEnabled = row.enabled ?? false;
+    const timeframes = TIMEFRAMES.map((timeframe) => {
+      const head = heads.find((candidate) => candidate.instrument_id === row.id && candidate.timeframe === timeframe);
+      const enabled = targets.some((target) => target.instrument_id === row.id && target.timeframe === timeframe && target.enabled);
+      let sourceThrough: number | null = null;
+      if (head?.provenance && typeof head.provenance === "object" && "sourceThroughUnix" in head.provenance
+        && typeof head.provenance.sourceThroughUnix === "number") sourceThrough = head.provenance.sourceThroughUnix;
+      let state: LiveReadiness = "pending";
+      if (!rawEnabled) state = "disabled";
+      else if (job?.status === "failed") state = "failed";
+      else if (job?.error?.startsWith("waiting_" ) && job.error !== "waiting_raw") state = "throttled";
+      else if (job?.error === "waiting_raw") state = "waiting_raw";
+      else if (progress?.phase === "bootstrap") state = "warming";
+      else if (progress?.phase === "catchup") state = "catching_up";
+      else if (rawLatest === null || rawLatest < expectedRaw) state = "waiting_raw";
+      else if (enabled && (job?.status === "queued" || job?.status === "running") && progress?.phase === "fresh" && cursor !== null && cursor >= expectedRaw + 60 && head
+        && !invalidated.rows.some((candidate) => candidate.instrument_id === row.id && candidate.timeframe === timeframe)
+        && Number(head.open_time_unix) === bucketBounds(timeframe, now).openTimeUnix && sourceThrough !== null && sourceThrough >= expectedRaw + 60) state = "fresh";
+      else if (job) state = "catching_up";
+      return { timeframe, enabled, state, floorUnix: progress?.floors[timeframe] ?? null,
+        head: head ? { openTimeUnix: Number(head.open_time_unix), endTimeUnix: Number(head.end_time_unix), realMinutes: head.real_minutes,
+          expectedMinutes: head.expected_minutes, dataThroughUnix: head.data_through_unix === null ? null : Number(head.data_through_unix),
+          maxMinuteUnix: head.max_minute_unix === null ? null : Number(head.max_minute_unix), sourceThroughUnix: sourceThrough,
+          // Freshness of materialization is independent of real-minute completeness.
+          // A retained head while enabled/warming must not look fresh merely because raw is on.
+          computedAt: head.computed_at.toISOString(), stale: state !== "fresh" } : null };
+    });
+    return { instrumentId: row.id, symbol: row.symbol, rawEnabled, rawLatestOpenTimeUnix: rawLatest, expectedRawOpenTimeUnix: expectedRaw,
+      rawWaiting: rawEnabled && (rawLatest === null || rawLatest < expectedRaw),
+      job: job ? { id: job.id, status: job.status, phase: progress?.phase ?? null, cursorUnix: cursor!, goalUnix: progress?.started ? progress.goalUnix : null,
+        admitted: progress?.admitted ?? false, error: job.error, updatedAt: job.updated_at.toISOString() } : null, timeframes };
+  });
+  return { version: 1 as const, control: "collection_targets" as const, checkedAt: new Date(now * 1000).toISOString(), timeframes: [...TIMEFRAMES],
+    items, nextAfterInstrumentId: all.length > limit ? page.at(-1)!.id : null };
+}
+export type LiveOverview = Awaited<ReturnType<typeof getLiveOverview>>;
+
+/** Shared derived-work reservation view. Raw work keeps its own admission; this reserves its inclusive ranges conservatively too. */
+export async function aggregationBudget(db: Kysely<MarketDataDB>, limits: AggregationLimits) {
+  const result = await sql<{ pending: string; reserved: string; rawReserved: string; derivedReserved: string; bytes: string }>`WITH reservations AS MATERIALIZED (SELECT
+    (SELECT coalesce(sum(greatest(0,(CASE WHEN kind='live' THEN (checkpoint->'live'->>'goalUnix')::bigint ELSE effective_to_unix END)-cursor_unix)/60*${limits.estimatedBytesPerMinute}),0)
+      FROM aggregation_jobs WHERE status IN ('queued','running') AND (kind IN ('history','repair')
+        OR (kind='live' AND coalesce((checkpoint->'live'->>'admitted')::boolean,false)))) derived_reserved,
+    (SELECT coalesce(sum((greatest(0,extract(epoch FROM (to_ts-from_ts))/60)+1)*${limits.estimatedBytesPerMinute}+4096),0)
+      FROM backfill_jobs WHERE status IN ('queued','running','cancel_requested')) raw_reserved)
+    SELECT
+    (SELECT count(*)::text FROM aggregation_jobs WHERE status IN ('queued','running') AND (kind IN ('history','repair')
+      OR (kind='live' AND coalesce((checkpoint->'live'->>'admitted')::boolean,false)))) pending,
+    (derived_reserved+raw_reserved)::text reserved, raw_reserved::text "rawReserved", derived_reserved::text "derivedReserved",
+    pg_database_size(current_database())::text bytes FROM reservations`.execute(db);
+  return result.rows[0]!;
+}
 export interface AggregateReadInput {
   instrumentId: number; timeframe: Timeframe; fromUnix: number; toUnix: number;
   includePartial?: boolean; includeCurrent?: boolean; limit?: number; afterUnix?: number;
@@ -61,12 +215,7 @@ export async function createAggregationJob(db: Kysely<MarketDataDB>, input: Hist
     }
     if (!(await tx.selectFrom("instruments").select("id").where("id","=",input.instrumentId).executeTakeFirst()))
       throw new AggregationError("instrument_not_found","Instrument not found",404);
-    const budget = await sql<{ pending: string; reserved: string; bytes: string }>`SELECT
-      (SELECT count(*) FROM aggregation_jobs WHERE kind='history' AND status IN ('queued','running'))::text pending,
-      ((SELECT coalesce(sum(greatest(0,effective_to_unix-cursor_unix)/60*${limits.estimatedBytesPerMinute}),0) FROM aggregation_jobs WHERE kind IN ('history','repair') AND status IN ('queued','running'))+
-       (SELECT coalesce(sum(greatest(0,extract(epoch FROM (to_ts-from_ts))/60)*${limits.estimatedBytesPerMinute}),0) FROM backfill_jobs WHERE status IN ('queued','running','cancel_requested')))::text reserved,
-      pg_database_size(current_database())::text bytes`.execute(tx);
-    const b = budget.rows[0]!;
+    const b = await aggregationBudget(tx, limits);
     const minutes = (bounds.to-bounds.from)/60;
     if (Number(b.pending) >= limits.maxPendingJobs || minutes > limits.maxWorkMinutes || Number(b.bytes)+Number(b.reserved)+minutes*limits.estimatedBytesPerMinute+limits.rawReserveBytes > limits.maxDatabaseBytes)
       throw new AggregationError("aggregation_capacity", "Aggregation admission is waiting for queue/disk capacity; raw disk reserve is protected",429);

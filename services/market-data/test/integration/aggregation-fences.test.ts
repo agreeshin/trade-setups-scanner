@@ -6,7 +6,8 @@ import { createMigrator } from "../../src/db/migrator.js";
 import type { MarketDataDB } from "../../src/db/schema.js";
 import { bucketBounds, type Timeframe } from "../../src/aggregation/model.js";
 import { AggregationWorker } from "../../src/aggregation/runtime.js";
-import { cancelAggregationJob, createAggregationJob, DEFAULT_AGGREGATION_LIMITS, setAggregationTargets } from "../../src/aggregation/storage.js";
+import { cancelAggregationJob, createAggregationJob, DEFAULT_AGGREGATION_LIMITS } from "../../src/aggregation/storage.js";
+import { setCollectionTarget } from "../../src/ingest/continuous.js";
 import { insertCandles, type CandleInsert } from "../../src/storage/candles.js";
 import { ensureInstrument } from "../../src/storage/instruments.js";
 import { ensureMonthPartitions } from "../../src/storage/partitions.js";
@@ -54,7 +55,7 @@ describe.skipIf(!DATABASE_URL)("isolated PostgreSQL aggregation dirty/fence inva
     if (!db || instrumentId === undefined) return;
     // Never truncate shared tables or drop schemas/partitions. All deletions
     // concern only the instrument allocated by this individual test.
-    for (const table of ["aggregation_jobs", "aggregation_heads", "aggregated_candles", "aggregation_dirty", "aggregation_targets",
+    for (const table of ["aggregation_jobs", "aggregation_heads", "aggregated_candles", "aggregation_dirty", "aggregation_targets", "collection_targets",
       "gap_verifications", "candle_conflicts", "candles"] as const) {
       await db.deleteFrom(table).where("instrument_id", "=", instrumentId).execute();
     }
@@ -370,21 +371,21 @@ describe.skipIf(!DATABASE_URL)("isolated PostgreSQL aggregation dirty/fence inva
     await insertCandles(db, instrumentId, [candle(BASE)]);
     const errors: unknown[] = [];
     const worker = new AggregationWorker(db, { ...LIMITS, pageSize: 3 }, () => now, (error) => { errors.push(error); });
-    const target = (enabled: boolean) => setAggregationTargets(db, [{ instrumentId, timeframe: "2m", enabled }], LIMITS);
+    const target = (enabled: boolean) => setCollectionTarget(db, instrumentId, enabled);
     try {
       await target(true);
       await worker.pollOnce(20);
-      expect(await db.selectFrom("aggregation_heads").select(["open_time_unix", "real_minutes"]).where("instrument_id", "=", instrumentId).execute())
+      expect(await db.selectFrom("aggregation_heads").select(["open_time_unix", "real_minutes"]).where("instrument_id", "=", instrumentId).where("timeframe", "=", "2m").execute())
         .toEqual([{ open_time_unix: String(BASE), real_minutes: 1 }]);
 
       now = BASE + 3 * MINUTE;
       await insertCandles(db, instrumentId, [candle(BASE + MINUTE), candle(BASE + 2 * MINUTE)]);
       await worker.pollOnce(20);
-      expect(await db.selectFrom("aggregation_heads").select(["open_time_unix", "real_minutes"]).where("instrument_id", "=", instrumentId).execute())
+      expect(await db.selectFrom("aggregation_heads").select(["open_time_unix", "real_minutes"]).where("instrument_id", "=", instrumentId).where("timeframe", "=", "2m").execute())
         .toEqual([{ open_time_unix: String(BASE + 120), real_minutes: 1 }]);
       await target(false);
 
-      // Raw collection is independent: close the saved head and two further
+      // Explicit saved canonical history can arrive while collection is off: close the saved head and two further
       // buckets, then provide one real closed minute for the new current head.
       await insertCandles(db, instrumentId, Array.from({ length: 6 }, (_, index) => candle(BASE + (index + 3) * MINUTE)));
       now = BASE + 9 * MINUTE;

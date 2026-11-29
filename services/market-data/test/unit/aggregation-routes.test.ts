@@ -85,9 +85,11 @@ describe("saved aggregate API", () => {
     }
     expect(storage.createAggregationJob).toHaveBeenCalledTimes(1);
   });
-  it("saves only selected live choices, with no automatic historical fill", async () => {
-    expect((await server().inject({ method: "PUT", url: "/v1/aggregates/targets/1", headers, payload: { enabled: false, timeframes: ["2m", "1M"] } })).statusCode).toBe(200);
-    expect(storage.setAggregationTargets).toHaveBeenCalledWith(expect.anything(), [{ instrumentId: 1, timeframe: "2m", enabled: false }, { instrumentId: 1, timeframe: "1M", enabled: false }], undefined);
+  it("rejects independent HTF choices in managed mode without mutation or historical fill", async () => {
+    const response = await server().inject({ method: "PUT", url: "/v1/aggregates/targets/1", headers, payload: { enabled: false, timeframes: ["2m", "1M"] } });
+    expect(response.statusCode).toBe(409);
+    expect(response.json<{ error: string }>().error).toBe("managed_live_targets");
+    expect(storage.setAggregationTargets).not.toHaveBeenCalled();
     expect(storage.createAggregationJob).not.toHaveBeenCalled();
   });
   it("preserves missing, conflicting and capacity outcomes instead of empty success", async () => {

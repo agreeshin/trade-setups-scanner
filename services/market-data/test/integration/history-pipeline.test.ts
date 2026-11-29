@@ -373,7 +373,9 @@ describe.skipIf(!url)("008 to 009 history workflow upgrade", () => {
       const iid = await ensureInstrument(upgradeDb, { exchangeCode: "bybit", category: "linear", symbol: "LEGACY_UPGRADE_USDT" });
       await insertCandles(upgradeDb, iid, [bar(0), bar(1), bar(2), bar(3)]);
       await insertNoTradeVerification(upgradeDb, { instrumentId: iid, fromTs: at(5), toTs: at(6), source: "repair" });
-      await setCollectionTarget(upgradeDb, iid, false);
+      // Seed shipped 008 state, not the new raw-authoritative setter (which
+      // already projects all11 and would not represent this legacy fixture).
+      await upgradeDb.insertInto("collection_targets").values({ instrument_id: iid, enabled: false }).execute();
       const raw = await upgradeDb.insertInto("backfill_jobs").values({ instrument_id: iid, from_ts: at(0), to_ts: at(3),
         status: "done", checkpoint_ts: at(3), requested_by: ["legacy-caller"] }).returning("id").executeTakeFirstOrThrow();
       const plan = await upgradeDb.insertInto("backfill_plans").values({ from_ts: at(0), to_ts: at(3), status: "completed", requested_by: "legacy-caller" })
@@ -410,6 +412,7 @@ describe.skipIf(!url)("008 to 009 history workflow upgrade", () => {
       const tables = ["instruments", "candles", "candle_conflicts", "backfill_jobs", "backfill_plans", "backfill_plan_items", "collection_targets",
         "gap_verifications", "coverage_summaries", "instrument_watermarks", "candle_source_identity", "candle_insert_heads", "candle_insert_journal",
         "aggregation_targets", "aggregation_jobs", "aggregation_heads", "aggregated_candles", "aggregation_dirty", "aggregation_fences", "service_state"];
+      expect(tables).toHaveLength(20);
       const preservedState = async () => {
         const state: Record<string, unknown> = {};
         for (const table of tables) {
@@ -424,11 +427,14 @@ describe.skipIf(!url)("008 to 009 history workflow upgrade", () => {
         return state;
       };
       const before = await preservedState();
+      const oldTargets = await upgradeDb.selectFrom("aggregation_targets").selectAll().where("instrument_id", "=", iid).orderBy("timeframe").execute();
       const oldLedger = await upgradeDb.selectFrom("kysely_migration").selectAll().orderBy("name").execute();
       const upgraded = await migrator.migrateToLatest();
       if (upgraded.error) throw new Error("009 upgrade failed", { cause: upgraded.error });
-      expect(upgraded.results?.map((r) => r.migrationName)).toEqual(["009_history_pipeline"]);
+      // Migration itself must preserve all 20 legacy tables exactly, before
+      // any runtime reconciliation is allowed to project the new live model.
       expect(await preservedState()).toEqual(before);
+      expect(upgraded.results?.map((r) => r.migrationName)).toEqual(["009_history_pipeline"]);
       expect(await upgradeDb.selectFrom("kysely_migration").selectAll().where("name", "!=", "009_history_pipeline").orderBy("name").execute()).toEqual(oldLedger);
       expect(await upgradeDb.selectFrom("backfill_plans").select(["workflow_version", "idempotency_key", "request_hash"])
         .where("id", "=", plan.id).executeTakeFirstOrThrow()).toEqual({ workflow_version: 0, idempotency_key: null, request_hash: null });
@@ -437,9 +443,31 @@ describe.skipIf(!url)("008 to 009 history workflow upgrade", () => {
 
       const errors: unknown[] = [];
       const startup = new AggregationWorker(upgradeDb, aggLimits, () => FROM + 32 * 86400, (error) => errors.push(error));
+      const startupStartedAt = Date.now();
       try { expect(await startup.pollOnce(4)).toBe(0); } finally { await startup.stop(); }
+      const startupStoppedAt = Date.now();
       expect(errors).toEqual([]);
-      expect(await preservedState()).toEqual(before);
+      const afterStartup = await preservedState();
+      for (const table of tables.filter((table) => table !== "aggregation_targets")) {
+        expect(afterStartup[table], `${table} changed during startup`).toEqual(before[table]);
+      }
+      // The sole approved startup delta is the exact missing set of disabled
+      // derived targets. Check every old row and every new row, not a masked
+      // projection-table snapshot or only a count of enabled flags.
+      const targets = await upgradeDb.selectFrom("aggregation_targets").selectAll().orderBy("timeframe").execute();
+      const oldFrames = new Set(oldTargets.map((target) => target.timeframe));
+      expect(targets.filter((target) => oldFrames.has(target.timeframe))).toEqual(oldTargets);
+      const addedTargets = targets.filter((target) => !oldFrames.has(target.timeframe));
+      expect(addedTargets.map((target) => target.timeframe)).toEqual(TIMEFRAMES.filter((tf) => !oldFrames.has(tf)).sort());
+      expect(new Set(targets.map((target) => target.revision)).size).toBe(TIMEFRAMES.length);
+      const oldMaxRevision = oldTargets.reduce((largest, target) => BigInt(target.revision) > largest ? BigInt(target.revision) : largest, 0n);
+      for (const target of addedTargets) {
+        expect(target).toEqual({ instrument_id: iid, timeframe: target.timeframe, enabled: false,
+          revision: expect.stringMatching(/^[0-9]+$/) as string, updated_at: expect.any(Date) as Date });
+        expect(BigInt(target.revision)).toBeGreaterThan(oldMaxRevision);
+        expect(target.updated_at.getTime()).toBeGreaterThanOrEqual(startupStartedAt);
+        expect(target.updated_at.getTime()).toBeLessThanOrEqual(startupStoppedAt);
+      }
       expect((await getBackfillPlan(upgradeDb, plan.id))?.pipeline).toBeNull();
       expect(await upgradeDb.selectFrom("aggregation_jobs").select("id").execute()).toEqual([{ id: savedJob }]);
     } finally {
