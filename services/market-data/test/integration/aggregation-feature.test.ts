@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
-import { sql, type Kysely } from "kysely";
+import { sql, type CompiledQuery, type Kysely } from "kysely";
 import { createDb } from "../../src/db/db.js";
 import { createMigrator } from "../../src/db/migrator.js";
 import type { MarketDataDB } from "../../src/db/schema.js";
@@ -89,6 +89,45 @@ describe.skipIf(!url)("derived candles durable source pass",()=>{
     const p=(await read("5m",true)).candles[0]!;
     expect(p).toMatchObject({timeClosed:true,realComplete:false,realMinutes:2,expectedMinutes:5,dataThroughUnix:FROM+60,maxMinuteUnix:FROM+180,
       quality:{noTradeMinutes:3,missingMinutes:0},candle:{volume:"0.2"}});
+  });
+  it("materializes bounded page marker candidates once, preserving real-minute overlap accounting",async()=>{
+    now=FROM+60_000;
+    await insertCandles(db,id,Array.from({length:1000},(_,n)=>bar(n)));
+    await sql`INSERT INTO gap_verifications(instrument_id,from_ts,to_ts,kind,source)
+      SELECT ${id},to_timestamp(${FROM}-86400-n*60),to_timestamp(${FROM}-60),'no_trade','repair'
+      FROM generate_series(1,300) n`.execute(db);
+    for(const [from,to] of [[0,2],[0,2],[1,4]])await insertNoTradeVerification(db,{instrumentId:id,fromTs:at(from!),toTs:at(to!),source:"repair"});
+    await sql`ANALYZE gap_verifications`.execute(db);
+    const scoped=new URL(url!);scoped.searchParams.set("options",`-c search_path=${schema}`);
+    const owned=createDb(scoped.toString(),{max:1,statementTimeoutMs:5000});
+    let markedQuery:CompiledQuery|undefined;
+    const tracked=owned.withPlugin({
+      transformQuery(args){
+        const query=owned.getExecutor().compileQuery(args.node,args.queryId);
+        if(query.sql.includes("gap_verifications")&&query.sql.includes(") marked"))markedQuery=query;
+        return args.node;
+      },
+      transformResult(args){return Promise.resolve(args.result);},
+    });
+    const w=new AggregationWorker(tracked,{...limits,pageSize:1000},()=>now,(error)=>errors.push(error));
+    try {
+      const job=await history(["5m"],FROM,now);
+      await w.pollOnce(1);
+      expect(errors).toEqual([]);expect((await getAggregationJob(db,job.id)).status).toBe("done");
+      if(!markedQuery)throw new Error("Actual worker marker query was not observed");
+      interface PlanNode {"Relation Name"?:string;"Actual Loops"?:number;Plans?:PlanNode[]}
+      const explained=await owned.executeQuery<{"QUERY PLAN":{Plan:PlanNode}[]}>({...markedQuery,sql:`EXPLAIN (ANALYZE,FORMAT JSON) ${markedQuery.sql}`});
+      const scans:PlanNode[]=[];
+      const visit=(node:PlanNode)=>{if(node["Relation Name"]==="gap_verifications")scans.push(node);for(const child of node.Plans??[])visit(child);};
+      visit(explained.rows[0]!["QUERY PLAN"][0]!.Plan);
+      expect(scans).not.toHaveLength(0);
+      // Assert work shape, not elapsed time: the legacy correlated query
+      // executes the base relation 1000 times even on this small fixture.
+      expect(scans.map((node)=>node["Actual Loops"])).toEqual([1]);
+      const saved=await readAggregateCandles(db,{instrumentId:id,timeframe:"5m",fromUnix:FROM,toUnix:now});
+      expect(saved.candles).toHaveLength(200);
+      for(const candle of saved.candles)expect(candle).toMatchObject({realMinutes:5,realComplete:true,quality:{noTradeMinutes:0,missingMinutes:0},candle:{volume:"0.5"}});
+    }finally{await w.stop();await owned.destroy();}
   });
   it("publishes no stale sum after a late insert behind a page cursor",async()=>{
     await insertCandles(db,id,[bar(0),bar(2),bar(3),bar(4)]);

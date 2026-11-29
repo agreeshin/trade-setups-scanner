@@ -434,10 +434,18 @@ export class AggregationWorker {
       phase:"fresh",goalUnix:Math.floor(now/60)*60,admitted:false,started:true};
     const published:AggregateProjection[]=[];
     const markedByBucket=new Map<string,number>();
-    const markedMinutes=source.candles.length ? await sql<{at:string;marked:boolean}>`SELECT k.at::text,EXISTS(
-      SELECT 1 FROM gap_verifications g WHERE g.instrument_id=${job.instrument_id} AND g.kind='no_trade'
-        AND g.from_ts<=to_timestamp(k.at) AND g.to_ts>=to_timestamp(k.at)) marked
-      FROM jsonb_to_recordset(${JSON.stringify(source.candles.map((c)=>({at:c.openTimeUnix})))}::jsonb) k(at bigint)`.execute(this.db):{rows:[]};
+    // Reuse this finite page's overlapping intervals instead of rescanning the
+    // base table per minute. PostgreSQL owns the statement-lived, demand-driven
+    // candidate tuplestore (work_mem, then spill); only page-sized flags leave it.
+    const markedMinutes=source.candles.length ? await sql<{at:string;marked:boolean}>`WITH points AS MATERIALIZED (
+      SELECT k.at,to_timestamp(k.at) ts
+      FROM jsonb_to_recordset(${JSON.stringify(source.candles.map((c)=>({at:c.openTimeUnix})))}::jsonb) k(at bigint)
+    ), candidates AS MATERIALIZED (
+      SELECT g.from_ts,g.to_ts FROM gap_verifications g
+      WHERE g.instrument_id=${job.instrument_id} AND g.kind='no_trade'
+        AND g.from_ts<=(SELECT max(ts) FROM points) AND g.to_ts>=(SELECT min(ts) FROM points)
+    ) SELECT p.at::text,EXISTS(SELECT 1 FROM candidates g WHERE g.from_ts<=p.ts AND g.to_ts>=p.ts) marked
+      FROM points p`.execute(this.db):{rows:[]};
     const marked=new Set(markedMinutes.rows.filter((m)=>m.marked).map((m)=>Number(m.at)));
     const publish=(acc:Accumulator)=>{published.push(project(acc,now));markedByBucket.set(`${acc.timeframe}:${acc.openTimeUnix}`,states.markedReal?.[acc.timeframe]??0);};
     const relevant=(tf:Timeframe,open:number,bucketEnd:number)=> {
