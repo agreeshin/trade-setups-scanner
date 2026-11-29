@@ -227,7 +227,7 @@ export function HistoryPage() {
     {message && <Alert variant="success" role="status">{message}</Alert>}
 
     <PageSidebarPanel value="upload" lazy><section className="grid gap-3" aria-labelledby="upload-heading">
-      <SectionHeader id="upload-heading" title="Загрузить историю" description="Выберите инструменты вручную, импортом CSV без заголовка или текущим листингом Bybit, при необходимости отредактируйте список и подтвердите загрузку для выбранных дат. Создаётся отдельное задание на каждый инструмент." />
+      <SectionHeader id="upload-heading" title="Загрузить историю" description="Выберите инструменты вручную, импортом CSV без заголовка или текущим листингом Bybit, при необходимости отредактируйте список и подтвердите загрузку для выбранных дат. Один план подготавливает 1m и все 11 старших периодов для выбранных инструментов, используя сохранённые минуты. Загрузка истории не включает выключенный текущий сбор." />
       <div className="flex flex-wrap gap-2">
         <Button type="button" variant="outline" disabled={busy} onClick={() => { void importListing(); }}>Импортировать текущий листинг Bybit (линейные USDT perpetual)</Button>
         <Button type="button" variant="outline" disabled={busy || symbols.trim().length === 0} onClick={() => { setSymbols(""); setMessage(null); }}>Очистить выбор</Button>
@@ -256,7 +256,7 @@ export function HistoryPage() {
     </section></PageSidebarPanel>
 
     <PageSidebarPanel value="collection" lazy><section className="grid gap-3" aria-labelledby="collection-heading">
-      <SectionHeader id="collection-heading" title="Текущий сбор свечей" description="Массовое управление сбором: выберите инструменты чек-боксами, «Все из БД» выбирает весь каталог, импорт листинга Bybit обновляет каталог биржи и добавляет её символы в выбор. Лимита на количество нет." />
+      <SectionHeader id="collection-heading" title="Текущий сбор свечей" description="Массовое управление минутным сбором и всеми 11 старшими периодами: выберите инструменты чек-боксами, «Все из БД» выбирает весь каталог, импорт листинга Bybit обновляет каталог биржи и добавляет её символы в выбор. Лимита на количество нет. После включения догоняющая обработка предшествует свежему состоянию." />
       <CoverageOverview revision={revision} />
       <div className="grid gap-3">
         <div><Button type="button" variant="outline" disabled={busy} onClick={() => { void importListingToCollection(); }}>Импортировать листинг для сбора</Button></div>

@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { applyInterfaceSettings, DEFAULT_INTERFACE_SETTINGS } from "../lib/datetime-format";
 import { HistoryPage } from "./history-page";
@@ -79,6 +79,9 @@ it("imports the bybit listing, keeps the list editable and submits one confirmed
   fireEvent.change(screen.getByLabelText("Конец загрузки"), { target: { value: "2026-01-02T00:00" } });
   await userEvent.click(screen.getByRole("button", { name: "Создать план загрузки (2)" }));
   expect(await screen.findByText(/Создан план загрузки #5: 2 инструментов/)).toBeInTheDocument();
+  await userEvent.click(within(screen.getByRole("region", { name: "Загрузить историю" })).getByRole("button", { name: "О разделе" }));
+  expect(screen.getByText(/Один план подготавливает 1m и все 11 старших периодов/)).toBeInTheDocument();
+  expect(screen.getByText(/Загрузка истории не включает выключенный текущий сбор/)).toBeInTheDocument();
   expect(posts).toHaveLength(1);
   const plan = posts[0] as { url: string; body: { instrumentIds: number[]; fromUnix: number; toUnix: number } };
   expect(plan.url).toBe("/v1/history/backfill-plans");
@@ -197,12 +200,16 @@ it("groups long lists into separate tabs", async () => {
   expect(await screen.findByText("Заданий загрузки пока нет.")).toBeInTheDocument();
 });
 
-it("adds an independent higher-timeframe tab without starting aggregation or altering raw controls", async () => {
+it("keeps the higher-timeframe inspector optional and read-only without altering ordinary loading", async () => {
   const posts = stubFetch();
   render(<HistoryPage />);
   await userEvent.click(screen.getByRole("tab", { name: "Старшие свечи" }));
   expect(await screen.findByRole("heading", { name: "Старшие свечи" })).toBeInTheDocument();
   expect(screen.getByLabelText("Инструмент старших свечей")).toHaveValue("");
+  await userEvent.click(within(screen.getByRole("region", { name: "Старшие свечи" })).getByRole("button", { name: "О разделе" }));
+  expect(screen.getByText(/Эта страница ничего не рассчитывает, не загружает и не переключает/)).toBeInTheDocument();
+  expect(screen.queryByRole("switch")).not.toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: /Заполнить старшую историю/ })).not.toBeInTheDocument();
   expect(posts).toEqual([]);
   await userEvent.click(screen.getByRole("tab", { name: "Загрузка истории" }));
   expect(await screen.findByRole("heading", { name: "Загрузить историю" })).toBeInTheDocument();
