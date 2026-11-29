@@ -345,6 +345,8 @@ it("bulk-enables collection for listing-imported instruments", async () => {
   const posts = stubFetch();
   render(<HistoryPage />);
   await userEvent.click(screen.getByRole("tab", { name: "Текущий сбор свечей" }));
+  expect(await screen.findByText(/Актуальность HTF неизвестна: Неподдерживаемый формат/)).toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "Импортировать листинг для сбора" })).toBeEnabled();
   await userEvent.click(screen.getByRole("button", { name: "Импортировать листинг для сбора" }));
   expect(await screen.findByText(/Листинг Bybit загружен: 2 инструментов/)).toBeInTheDocument();
   await userEvent.click(screen.getByRole("button", { name: "Включить сбор для выбранных (2)" }));

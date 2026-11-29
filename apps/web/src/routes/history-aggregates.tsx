@@ -1,6 +1,6 @@
 import { useState } from "react";
-import { AGGREGATE_TIMEFRAMES, aggregateReadPath,
-  type AggregateJob, type AggregatePage, type AggregateReadSelection, type AggregateTimeframe, type SavedAggregate } from "../lib/aggregate-api";
+import { AGGREGATE_TIMEFRAMES, aggregateLivePath, aggregateReadPath, parseAggregateLiveOverview,
+  type AggregateJob, type AggregateLiveOverview, type AggregatePage, type AggregateReadSelection, type AggregateTimeframe, type LiveReadiness, type SavedAggregate } from "../lib/aggregate-api";
 import { Alert } from "../components/ui/alert";
 import { Badge } from "../components/ui/badge";
 import { Button } from "../components/ui/button";
@@ -103,5 +103,86 @@ export function HistoryAggregates({ instruments, active }: { instruments: Catalo
     <p className="text-sm text-muted-foreground">Выбор в разделе «Текущий сбор свечей» управляет минутным сбором и всеми 11 старшими периодами. Загрузка истории не включает выключенный сбор. Здесь можно только прочитать уже сохранённое состояние.</p>
     <Field label="Инструмент старших свечей" className="min-w-0 sm:max-w-xl">{(control) => <Select value={id} onChange={(event) => setId(event.target.value)} {...control}><option value="">Выберите существующий инструмент</option>{instruments.map((item) => <option value={item.id} key={item.id}>{item.exchange} / {item.category} / {item.symbol} ({item.status})</option>)}</Select>}</Field>
     {instrument ? <InstrumentAggregates key={instrument.id} instrument={instrument} /> : <p>Выберите инструмент из сохранённого каталога для просмотра. Выбор не запускает расчёт или загрузку.</p>}
+  </section></RouteActiveContext.Provider>;
+}
+
+const LIVE_STATE_LABELS: Record<LiveReadiness, string> = {
+  disabled: "Выключено", pending: "Ожидает обработки", warming: "Начальная сборка", catching_up: "Догоняет",
+  waiting_raw: "Ожидание raw", throttled: "Ограничено ресурсами", fresh: "Актуально", failed: "Ошибка",
+};
+const LIVE_PHASE_LABELS = { bootstrap: "Начальная сборка", catchup: "Догоняющая обработка", fresh: "Свежий контур" };
+const LIVE_WAIT_LABELS: Record<string, string> = {
+  waiting_raw: "Ожидание сохранённых закрытых минут raw.",
+  waiting_live_capacity: "Ожидание свободной ёмкости фоновой live-обработки.",
+  waiting_raw_reserve_or_fresh_backpressure: "Фоновая обработка уступает raw-сбору и свежим данным.",
+  waiting_database_bytes: "Ожидание доступного бюджета БД.",
+};
+const savedTime = (value: number | null) => value === null ? "неизвестно" : localTime(value);
+
+function LiveJobNotice({ job }: { job: NonNullable<AggregateLiveOverview["items"][number]["job"]> }) {
+  if (!job.error) return null;
+  const detail = job.error.length > 1000 ? `${job.error.slice(0, 1000)}… (сокращено)` : job.error;
+  if (job.status !== "failed" && job.error.startsWith("waiting_")) return <p className="max-w-sm break-words text-xs text-muted-foreground">{LIVE_WAIT_LABELS[job.error] ?? `Ожидание фоновой обработки (${detail}).`}</p>;
+  return <p role="alert" className="max-w-sm break-words text-xs text-danger">{detail}</p>;
+}
+
+function LiveTimeframes({ item }: { item: AggregateLiveOverview["items"][number] }) {
+  return <section aria-label={`Периоды ${item.symbol}`} className="grid min-w-0 gap-3">
+    <SectionHeader title={`Сохранённые периоды ${item.symbol}`} />
+    <p className="text-xs text-muted-foreground">Отображение: {localTimezoneLabel()}; границы периодов UTC. Выключение не удаляет сохранённые heads, границы и checkpoint. Актуальность обработки не означает полноту реальных минут; точное качество — в read-only разделе «Старшие свечи».</p>
+    <div className="min-w-0 overflow-x-auto"><Table>
+      <TableHeader><TableRow><TableHead>Период / состояние</TableHead><TableHead>Начальная граница</TableHead><TableHead>Сохранённый head</TableHead><TableHead>Реальные минуты / непрерывность</TableHead><TableHead>Материализация</TableHead></TableRow></TableHeader>
+      <TableBody>{item.timeframes.map((tf) => <TableRow key={tf.timeframe}>
+        <TableCell><p className="font-medium">{tf.timeframe}</p><Badge variant={tf.state === "fresh" ? "success" : tf.state === "failed" ? "danger" : tf.state === "disabled" ? "neutral" : "warning"}>{LIVE_STATE_LABELS[tf.state]}</Badge><p className="text-xs">Проекция сбора: {tf.enabled ? "включена" : "выключена"}</p></TableCell>
+        <TableCell>{savedTime(tf.floorUnix)}</TableCell>
+        <TableCell>{tf.head ? <><p>{localTime(tf.head.openTimeUnix)} – {localTime(tf.head.endTimeUnix)}</p><p className="text-xs">Максимум минуты: {savedTime(tf.head.maxMinuteUnix)}</p></> : "Head не сохранён"}</TableCell>
+        <TableCell>{tf.head ? <><p>{tf.head.realMinutes} / {tf.head.expectedMinutes} реальных минут</p><p className="text-xs">Непрерывно по: {tf.head.dataThroughUnix === null ? "нет непрерывного префикса" : localTime(tf.head.dataThroughUnix)} (граница исключена)</p></> : "Покрытие неизвестно"}</TableCell>
+        <TableCell>{tf.head ? <><p>{tf.head.stale ? "Сохранённый head устарел" : "Head не помечен устаревшим"}</p><p className="text-xs">Источник обработан по: {savedTime(tf.head.sourceThroughUnix)}</p><p className="text-xs">Рассчитано: {localTime(Date.parse(tf.head.computedAt) / 1000)}</p></> : "неизвестно"}</TableCell>
+      </TableRow>)}</TableBody>
+    </Table></div>
+  </section>;
+}
+
+function CollectionLivePage({ after, revision, onPage }: { after: number; revision: number; onPage: (after: number) => void }) {
+  const state = usePlatformPoll<unknown>(aggregateLivePath(after > 0 ? { afterInstrumentId: after } : {}), revision);
+  const [selectedId, setSelectedId] = useState<number | null>(null);
+  if (state.kind === "loading") return <p role="status">Актуальность HTF неизвестна: чтение сохранённого обзора…</p>;
+  if (state.kind === "unreachable") return <Alert variant="destructive" role="alert">Актуальность HTF неизвестна: обзор недоступен ({state.detail}). Это не отсутствие целей и не готовность. Обычное управление raw-сбором доступно независимо от обзора.</Alert>;
+  let page: AggregateLiveOverview;
+  try { page = parseAggregateLiveOverview(state.data); }
+  catch (cause) { return <Alert variant="destructive" role="alert">Актуальность HTF неизвестна: {errorText(cause)} Обычное управление raw-сбором не отключено.</Alert>; }
+  const selected = page.items.find((item) => item.instrumentId === selectedId);
+  return <>
+    <p role="status" className="text-sm">На этой странице инструментов: {page.items.length}; все 11 периодов актуальны: {page.items.filter((item) => item.timeframes.every((tf) => tf.state === "fresh")).length}. Это не итог по всем целям.</p>
+    <p className="text-xs text-muted-foreground">Проверено: {localTime(Date.parse(page.checkedAt) / 1000)} ({localTimezoneLabel()}). Только серверное состояние «Актуально» подтверждает свежесть периода; включённость или фаза задания её не доказывают. Частичный head не обязательно означает отставание.</p>
+    <div className="max-h-96 min-w-0 overflow-auto"><Table>
+      <TableHeader className="sticky top-0 bg-background"><TableRow><TableHead>Инструмент / raw-сбор</TableHead><TableHead>Последняя / ожидаемая raw-минута</TableHead><TableHead>Актуальность HTF</TableHead><TableHead>Сохранённое live-задание</TableHead><TableHead>Просмотр</TableHead></TableRow></TableHeader>
+      <TableBody>{page.items.map((item) => {
+        const ready = item.timeframes.filter((tf) => tf.state === "fresh").length;
+        return <TableRow key={item.instrumentId}>
+          <TableCell><p className="font-medium">{item.symbol}</p><Badge variant={item.rawEnabled ? "info" : "neutral"}>{item.rawEnabled ? "Raw-сбор включён" : "Raw-сбор выключен"}</Badge>{item.rawWaiting && <p className="text-xs">Raw ожидает закрытые минуты</p>}</TableCell>
+          <TableCell><p>{savedTime(item.rawLatestOpenTimeUnix)}</p><p className="text-xs">Ожидается: {localTime(item.expectedRawOpenTimeUnix)}</p></TableCell>
+          <TableCell><p className="font-medium">Актуальны {ready} из {page.timeframes.length} периодов</p>{(Object.keys(LIVE_STATE_LABELS) as LiveReadiness[]).filter((status) => status !== "fresh").map((status) => {
+            const count = item.timeframes.filter((tf) => tf.state === status).length;
+            return count > 0 ? <p className="text-xs" key={status}>{LIVE_STATE_LABELS[status]}: {count}</p> : null;
+          })}</TableCell>
+          <TableCell>{item.job ? <><p className="max-w-xs break-all text-xs">{item.job.id}</p><p className="text-xs">{JOB_LABELS[item.job.status] ?? `Состояние: ${item.job.status}`}; фаза: {item.job.phase === null ? "неизвестна" : LIVE_PHASE_LABELS[item.job.phase]}</p><p className="text-xs">Checkpoint: {localTime(item.job.cursorUnix)}; цель: {savedTime(item.job.goalUnix)}</p><p className="text-xs">Допуск фоновой работы: {item.job.admitted ? "есть" : "нет"}. Обновлено: {localTime(Date.parse(item.job.updatedAt) / 1000)}</p><LiveJobNotice job={item.job} /></> : "Сохранённого live-задания нет"}</TableCell>
+          <TableCell><Button variant="outline" size="sm" onClick={() => setSelectedId((id) => id === item.instrumentId ? null : item.instrumentId)}>Периоды {item.symbol}</Button></TableCell>
+        </TableRow>;
+      })}</TableBody>
+    </Table></div>
+    {page.items.length === 0 && <p>На этой странице нет сохранённых целей для обзора.</p>}
+    <div className="flex flex-wrap gap-2">{after > 0 && <Button variant="outline" onClick={() => onPage(0)}>С первой страницы live</Button>}{page.nextAfterInstrumentId !== null && <Button variant="outline" onClick={() => onPage(page.nextAfterInstrumentId!)}>Следующие 100 целей live</Button>}</div>
+    {selected && <LiveTimeframes item={selected} />}
+  </>;
+}
+
+export function CollectionLiveOverview({ active, revision }: { active: boolean; revision: number }) {
+  const [after, setAfter] = useState(0);
+  const parentActive = useRouteActive();
+  return <RouteActiveContext.Provider value={active && parentActive}><section className="grid min-w-0 gap-3" aria-label="Актуальность старших свечей в сборе">
+    <SectionHeader title="Актуальность старших свечей в сборе" />
+    <p className="text-sm text-muted-foreground">Только чтение. Единственное управление для raw и всех 11 старших периодов — обычное включение/выключение текущего сбора ниже. До 100 инструментов на странице; следующая заменяет предыдущую. Счётчики относятся только к этой странице, не ко всему каталогу.</p>
+    <CollectionLivePage key={after} after={after} revision={revision} onPage={setAfter} />
   </section></RouteActiveContext.Provider>;
 }

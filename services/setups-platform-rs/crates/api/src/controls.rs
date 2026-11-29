@@ -1082,6 +1082,7 @@ pub fn controls_router(state: Arc<ControlsState>) -> Router {
         .route("/v1/history/aggregates/candles", get(h_aggregates))
         .route("/v1/history/aggregates/heads", get(h_aggregates))
         .route("/v1/history/aggregates/status", get(h_aggregates))
+        .route("/v1/history/aggregates/live", get(h_aggregates))
         .route("/v1/history/aggregates/coverage", get(h_aggregates))
         .route(
             "/v1/history/aggregates/jobs",
@@ -1103,6 +1104,51 @@ pub fn controls_router(state: Arc<ControlsState>) -> Router {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn live_overview_proxy_preserves_queries_read_auth_and_error_bodies() {
+        use axum::{body::Body, http::Request, routing::any};
+        use http_body_util::BodyExt;
+        use tower::ServiceExt;
+
+        let fixture = Router::new().fallback(any(|method: Method, uri: axum::http::Uri, headers: HeaderMap| async move {
+            assert_eq!(method, Method::GET);
+            assert_eq!(uri.path(), "/v1/aggregates/live");
+            assert_eq!(headers.get("x-api-key").unwrap(), "market-fixture-key");
+            match uri.query().unwrap() {
+                "limit=100&afterInstrumentId=100&instrumentId=101" => (StatusCode::OK, Json(json!({"version":1,"control":"collection_targets","items":[{"instrumentId":101,"rawEnabled":false,"timeframes":[{"timeframe":"1M","state":"disabled","head":{"stale":true,"realMinutes":1}}]}],"nextAfterInstrumentId":101}))),
+                "limit=101" => (StatusCode::BAD_REQUEST, Json(json!({"error":"invalid_aggregation_request","message":"limit must be <=100"}))),
+                "limit=100" => (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"error":"live_overview_unavailable","message":"Readiness unknown"}))),
+                query => panic!("unexpected query: {query}"),
+            }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let fixture_task = tokio::spawn(async move { axum::serve(listener, fixture).await.unwrap(); });
+        let pool = sqlx::postgres::PgPoolOptions::new().connect_lazy("postgresql://unused@127.0.0.1/unused_test").unwrap();
+        let auth = Arc::new(SessionAuth::new(&["test-key".into()]));
+        let app = controls_router(Arc::new(ControlsState { pool: pool.clone(), auth: auth.clone(), market_url: format!("http://{address}"), market_key: "market-fixture-key".into() }));
+        let uri = "/v1/history/aggregates/live?limit=100&afterInstrumentId=100&instrumentId=101";
+        let denied = app.clone().oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
+        let (token, _) = auth.issue_session(crate::auth::now_ms());
+        let response = app.clone().oneshot(Request::builder().uri(uri).header("cookie", format!("platform_session={token}")).body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()["cache-control"], "no-store");
+        let body: Value = serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(body["control"], "collection_targets");
+        assert_eq!(body["items"][0]["timeframes"][0]["head"]["stale"], true);
+        assert_eq!(body["nextAfterInstrumentId"], 101);
+        for (query, status, error) in [("limit=101", StatusCode::BAD_REQUEST, "invalid_aggregation_request"), ("limit=100", StatusCode::SERVICE_UNAVAILABLE, "live_overview_unavailable")] {
+            let response = app.clone().oneshot(Request::builder().uri(format!("/v1/history/aggregates/live?{query}")).header("x-api-key", "test-key").body(Body::empty()).unwrap()).await.unwrap();
+            assert_eq!(response.status(), status); assert_eq!(response.headers()["cache-control"], "no-store");
+            let body: Value = serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
+            assert_eq!(body["error"], error); assert!(body["message"].is_string());
+        }
+        let denied = app.oneshot(Request::builder().method("POST").uri(uri).header("x-api-key", "test-key").body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(denied.status(), StatusCode::METHOD_NOT_ALLOWED, "overview has no command route");
+        fixture_task.abort(); pool.close().await;
+    }
 
     #[tokio::test]
     async fn history_plan_reads_preserve_pipeline_pagination_auth_and_upstream_errors() {

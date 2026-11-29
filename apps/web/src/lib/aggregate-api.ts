@@ -27,6 +27,50 @@ export interface AggregateReadSelection {
   includePartial: boolean; includeCurrent: boolean;
   afterUnix?: number; snapshot?: AggregatePage["snapshot"];
 }
+export type LiveReadiness = "disabled" | "pending" | "warming" | "catching_up" | "waiting_raw" | "throttled" | "fresh" | "failed";
+export interface AggregateLiveOverview {
+  version: 1; control: "collection_targets"; checkedAt: string; timeframes: AggregateTimeframe[];
+  items: {
+    instrumentId: number; symbol: string; rawEnabled: boolean; rawLatestOpenTimeUnix: number | null; expectedRawOpenTimeUnix: number; rawWaiting: boolean;
+    job: null | { id: string; status: string; phase: null | "bootstrap" | "catchup" | "fresh"; cursorUnix: number; goalUnix: number | null; admitted: boolean; error: string | null; updatedAt: string };
+    timeframes: {
+      timeframe: AggregateTimeframe; enabled: boolean; state: LiveReadiness; floorUnix: number | null;
+      head: null | { openTimeUnix: number; endTimeUnix: number; realMinutes: number; expectedMinutes: number; dataThroughUnix: number | null;
+        maxMinuteUnix: number | null; sourceThroughUnix: number | null; computedAt: string; stale: boolean };
+    }[];
+  }[];
+  nextAfterInstrumentId: number | null;
+}
+export function aggregateLivePath(input: { afterInstrumentId?: number; instrumentId?: number } = {}): string {
+  const params = new URLSearchParams({ limit: "100" });
+  if (input.afterInstrumentId !== undefined) params.set("afterInstrumentId", String(input.afterInstrumentId));
+  if (input.instrumentId !== undefined) params.set("instrumentId", String(input.instrumentId));
+  return `/v1/history/aggregates/live?${params}`;
+}
+export function parseAggregateLiveOverview(value: unknown): AggregateLiveOverview {
+  const record = (input: unknown): input is Record<string, unknown> => input !== null && typeof input === "object";
+  const integer = (input: unknown): input is number => typeof input === "number" && Number.isSafeInteger(input);
+  const nullableInteger = (input: unknown) => input === null || integer(input);
+  const nullableText = (input: unknown) => input === null || typeof input === "string";
+  const date = (input: unknown) => typeof input === "string" && Number.isFinite(Date.parse(input));
+  const frames = (input: unknown): input is AggregateTimeframe[] => Array.isArray(input) && input.length === AGGREGATE_TIMEFRAMES.length
+    && new Set(input).size === AGGREGATE_TIMEFRAMES.length && input.every((tf: unknown) => typeof tf === "string" && (AGGREGATE_TIMEFRAMES as readonly string[]).includes(tf));
+  const readiness = ["disabled", "pending", "warming", "catching_up", "waiting_raw", "throttled", "fresh", "failed"];
+  const valid = record(value) && value.version === 1 && value.control === "collection_targets" && date(value.checkedAt)
+    && frames(value.timeframes) && nullableInteger(value.nextAfterInstrumentId) && Array.isArray(value.items) && value.items.length <= 100
+    && value.items.every((item: unknown) => record(item) && integer(item.instrumentId) && item.instrumentId > 0 && typeof item.symbol === "string"
+      && typeof item.rawEnabled === "boolean" && typeof item.rawWaiting === "boolean" && nullableInteger(item.rawLatestOpenTimeUnix) && integer(item.expectedRawOpenTimeUnix)
+      && (item.job === null || (record(item.job) && typeof item.job.id === "string" && typeof item.job.status === "string"
+        && (item.job.phase === null || (typeof item.job.phase === "string" && ["bootstrap", "catchup", "fresh"].includes(item.job.phase))) && integer(item.job.cursorUnix)
+        && nullableInteger(item.job.goalUnix) && typeof item.job.admitted === "boolean" && nullableText(item.job.error) && date(item.job.updatedAt)))
+      && Array.isArray(item.timeframes) && frames(item.timeframes.map((tf: unknown) => record(tf) ? tf.timeframe : null))
+      && item.timeframes.every((tf: unknown) => record(tf) && typeof tf.enabled === "boolean" && typeof tf.state === "string" && readiness.includes(tf.state) && nullableInteger(tf.floorUnix)
+        && (tf.head === null || (record(tf.head) && integer(tf.head.openTimeUnix) && integer(tf.head.endTimeUnix)
+          && integer(tf.head.realMinutes) && integer(tf.head.expectedMinutes) && nullableInteger(tf.head.dataThroughUnix)
+          && nullableInteger(tf.head.maxMinuteUnix) && nullableInteger(tf.head.sourceThroughUnix) && date(tf.head.computedAt) && typeof tf.head.stale === "boolean"))));
+  if (!valid) throw new Error("Неподдерживаемый формат обзора live: актуальность неизвестна.");
+  return value as unknown as AggregateLiveOverview;
+}
 export function aggregateReadPath(input: AggregateReadSelection, resource: "candles" | "coverage" = "candles"): string {
   if (input.afterUnix !== undefined && !input.snapshot) throw new Error("Для следующей страницы нужен исходный снимок.");
   const params = new URLSearchParams({ instrumentId: String(input.instrumentId), timeframe: input.timeframe,

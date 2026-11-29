@@ -1,7 +1,16 @@
 import { afterEach, expect, it, vi } from "vitest";
-import { aggregateReadPath, cancelAggregateHistory, createAggregateHistory, saveAggregateLive } from "./aggregate-api";
+import { AGGREGATE_TIMEFRAMES, aggregateLivePath, aggregateReadPath, cancelAggregateHistory, createAggregateHistory, parseAggregateLiveOverview, saveAggregateLive } from "./aggregate-api";
 
 afterEach(() => vi.unstubAllGlobals());
+it("uses a bounded live read cursor and rejects unsupported producers instead of assuming fresh or empty success", () => {
+  expect(aggregateLivePath()).toBe("/v1/history/aggregates/live?limit=100");
+  expect(aggregateLivePath({ afterInstrumentId: 100, instrumentId: 101 })).toBe("/v1/history/aggregates/live?limit=100&afterInstrumentId=100&instrumentId=101");
+  const empty = { version: 1, control: "collection_targets", checkedAt: "2026-01-01T00:00:00Z", timeframes: [...AGGREGATE_TIMEFRAMES], items: [], nextAfterInstrumentId: null };
+  expect(parseAggregateLiveOverview(empty)).toEqual(empty);
+  expect(() => parseAggregateLiveOverview({})).toThrow(/Неподдерживаемый формат/);
+  expect(() => parseAggregateLiveOverview({ ...empty, version: 2 })).toThrow(/неизвестна/);
+  expect(() => parseAggregateLiveOverview({ ...empty, timeframes: ["1h"] })).toThrow(/неизвестна/);
+});
 it("uses bounded saved-only reads with explicit flags and snapshot-bound cursor", () => {
   const input = { instrumentId: 2, timeframe: "1M" as const, fromUnix: 0, toUnix: 600, includePartial: false, includeCurrent: false };
   const path = aggregateReadPath(input); const query = new URL(path, "http://fixture").searchParams;

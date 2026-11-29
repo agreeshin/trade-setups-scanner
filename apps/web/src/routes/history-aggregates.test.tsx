@@ -1,9 +1,9 @@
 import { afterEach, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { HistoryAggregates } from "./history-aggregates";
+import { CollectionLiveOverview, HistoryAggregates } from "./history-aggregates";
 import { applyInterfaceSettings, DEFAULT_INTERFACE_SETTINGS } from "../lib/datetime-format";
-import type { SavedAggregate } from "../lib/aggregate-api";
+import { AGGREGATE_TIMEFRAMES, type AggregateLiveOverview, type LiveReadiness, type SavedAggregate } from "../lib/aggregate-api";
 
 const instruments = [
   { id: 3, exchange: "bybit", category: "linear", symbol: "BTCUSDT", status: "active" },
@@ -160,4 +160,163 @@ it("polls only GETs while active and releases its timers/inflight requests on in
   expect(fetch.mock.calls.some(([, init]) => init?.signal?.aborted)).toBe(true);
   view.unmount(); expect(vi.getTimerCount()).toBe(0);
   expect(fetch.mock.calls.every(([, init]) => !init?.method || init.method === "GET")).toBe(true);
+});
+
+type LiveItem = AggregateLiveOverview["items"][number];
+function liveItem(id: number, readiness: LiveReadiness = "pending", overrides: Partial<LiveItem> = {}): LiveItem {
+  return { instrumentId: id, symbol: `LIVE${id}`, rawEnabled: readiness !== "disabled", rawLatestOpenTimeUnix: 1767225720,
+    expectedRawOpenTimeUnix: 1767225720, rawWaiting: readiness === "waiting_raw",
+    job: { id: `live-job-${id}`, status: readiness === "failed" ? "failed" : "running", phase: "fresh", cursorUnix: 1767225780,
+      goalUnix: 1767225780, admitted: readiness !== "throttled", error: readiness === "throttled" ? "waiting_database_bytes" : readiness === "failed" ? "saved_live_failure" : null, updatedAt: "2026-01-01T00:03:00Z" },
+    timeframes: AGGREGATE_TIMEFRAMES.map((timeframe) => ({ timeframe, enabled: readiness !== "disabled", state: readiness, floorUnix: 1767225600,
+      head: { openTimeUnix: 1767225600, endTimeUnix: 1767229200, realMinutes: 1, expectedMinutes: 60, dataThroughUnix: null,
+        maxMinuteUnix: 1767225720, sourceThroughUnix: 1767225780, computedAt: "2026-01-01T00:03:00Z", stale: readiness !== "fresh" } })),
+    ...overrides };
+}
+function livePage(items: LiveItem[], nextAfterInstrumentId: number | null = null): AggregateLiveOverview {
+  return { version: 1, control: "collection_targets", checkedAt: "2026-01-01T00:03:00Z", timeframes: [...AGGREGATE_TIMEFRAMES], items, nextAfterInstrumentId };
+}
+function liveFixture(options: { status?: number; payload?: unknown; pages?: Record<string, AggregateLiveOverview> } = {}) {
+  const mutations: string[] = [];
+  const fetch = vi.fn(async (url: string, init?: RequestInit) => {
+    if (init?.method && init.method !== "GET") { mutations.push(init.method); throw new Error("No live overview writes"); }
+    const parsed = new URL(url, "http://fixture");
+    expect(parsed.pathname).toBe("/v1/history/aggregates/live"); expect(parsed.searchParams.get("limit")).toBe("100");
+    const cursor = parsed.searchParams.get("afterInstrumentId") ?? "0";
+    await Promise.resolve();
+    return new Response(JSON.stringify(options.pages?.[cursor] ?? options.payload ?? livePage([liveItem(1)])), { status: options.status ?? 200 });
+  });
+  vi.stubGlobal("fetch", fetch); return { fetch, mutations };
+}
+
+it("starts live overview as unknown and rejects an unsupported producer, without issuing commands", async () => {
+  let settle!: (response: Response) => void;
+  const fetch = vi.fn(() => new Promise<Response>((resolve) => { settle = resolve; })); vi.stubGlobal("fetch", fetch);
+  render(<CollectionLiveOverview active revision={0} />);
+  expect(screen.getByText(/Актуальность HTF неизвестна: чтение/)).toBeInTheDocument();
+  expect(screen.queryByText(/все 11 периодов актуальны:/)).not.toBeInTheDocument();
+  await act(async () => { settle(new Response(JSON.stringify({ version: 2, items: [] }))); await Promise.resolve(); });
+  expect(screen.getByRole("alert")).toHaveTextContent(/Неподдерживаемый формат/);
+  expect(screen.queryByText(/нет сохранённых целей/)).not.toBeInTheDocument();
+  expect(fetch).toHaveBeenCalledTimes(1);
+});
+
+it.each([404, 503])("keeps HTTP%s live overview failure unknown rather than fresh or empty success", async (status) => {
+  const { mutations } = liveFixture({ status }); render(<CollectionLiveOverview active revision={0} />);
+  expect(await screen.findByRole("alert")).toHaveTextContent(`HTTP ${status}`);
+  expect(screen.queryByText(/все 11 периодов актуальны:/)).not.toBeInTheDocument();
+  expect(screen.queryByText(/нет сохранённых целей/)).not.toBeInTheDocument(); expect(mutations).toEqual([]);
+});
+
+it("separates raw waiting, per-TF work states and partial freshness, retaining off heads and cursors read-only", async () => {
+  const states: LiveReadiness[] = ["waiting_raw", "throttled", "warming", "catching_up", "fresh", "failed", "disabled", "pending"];
+  const items = states.map((state, index) => liveItem(index + 1, state, state === "warming" ? { job: { ...liveItem(index + 1).job!, phase: "bootstrap" } }
+    : state === "pending" ? { job: null, timeframes: liveItem(index + 1).timeframes.map((tf) => ({ ...tf, floorUnix: null, head: null })) } : {}));
+  const { mutations } = liveFixture({ payload: livePage(items) }); render(<CollectionLiveOverview active revision={0} />);
+  expect(await screen.findByText(/На этой странице инструментов: 8; все 11 периодов актуальны: 1/)).toBeInTheDocument();
+  expect(screen.getByText(/Это не итог по всем целям/)).toBeInTheDocument();
+  const row = (id: number) => within(screen.getByRole("row", { name: new RegExp(`^LIVE${id} `) }));
+  expect(row(1).getByText("Raw ожидает закрытые минуты")).toBeInTheDocument();
+  expect(row(1).getByText("Ожидание raw: 11")).toBeInTheDocument();
+  expect(row(1).getByText("Актуальны 0 из 11 периодов")).toBeInTheDocument();
+  expect(row(2).getByText("Ограничено ресурсами: 11")).toBeInTheDocument();
+  expect(row(2).getByText("Ожидание доступного бюджета БД.")).toBeInTheDocument();
+  expect(row(2).queryByRole("alert")).not.toBeInTheDocument();
+  expect(row(3).getByText("Начальная сборка: 11")).toBeInTheDocument();
+  expect(row(4).getByText("Догоняет: 11")).toBeInTheDocument();
+  expect(row(5).getByText("Актуальны 11 из 11 периодов")).toBeInTheDocument();
+  expect(row(6).getByText("Ошибка: 11")).toBeInTheDocument();
+  expect(row(6).getByText("saved_live_failure")).toBeInTheDocument();
+  expect(row(7).getByText("Raw-сбор выключен")).toBeInTheDocument();
+  expect(row(8).getByText("Ожидает обработки: 11")).toBeInTheDocument();
+  expect(row(8).getByText("Сохранённого live-задания нет")).toBeInTheDocument();
+  await userEvent.click(row(7).getByRole("button", { name: "Периоды LIVE7" }));
+  let detail = screen.getByRole("region", { name: "Периоды LIVE7" });
+  expect(within(detail).getAllByText("Сохранённый head устарел")).toHaveLength(11);
+  expect(within(detail).getAllByText("1 / 60 реальных минут")).toHaveLength(11);
+  expect(within(detail).getAllByText(/нет непрерывного префикса/)).toHaveLength(11);
+  expect(within(detail).getAllByText(/Источник обработан по:/)).toHaveLength(11);
+  for (const tf of AGGREGATE_TIMEFRAMES) expect(within(detail).getByText(tf, { exact: true })).toBeInTheDocument();
+  expect(row(7).getByText(/Checkpoint:/)).not.toHaveTextContent("неизвестно");
+  await userEvent.click(row(5).getByRole("button", { name: "Периоды LIVE5" }));
+  detail = screen.getByRole("region", { name: "Периоды LIVE5" });
+  expect(within(detail).getAllByText("Актуально", { exact: true })).toHaveLength(11);
+  expect(within(detail).getAllByText("1 / 60 реальных минут")).toHaveLength(11);
+  expect(within(detail).queryByText("Догоняет")).not.toBeInTheDocument();
+  await userEvent.click(row(8).getByRole("button", { name: "Периоды LIVE8" }));
+  detail = screen.getByRole("region", { name: "Периоды LIVE8" });
+  expect(within(detail).getAllByText("Head не сохранён")).toHaveLength(11);
+  expect(within(detail).getAllByText("Покрытие неизвестно")).toHaveLength(11);
+  expect(screen.queryByRole("switch")).not.toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: /Включить|Выключить|Заполнить|Отменить/ })).not.toBeInTheDocument();
+  expect(mutations).toEqual([]);
+});
+
+it("labels normal background waits neutrally and background admission separately from actual freshness or failure", async () => {
+  const waits = [
+    ["waiting_raw", "Ожидание сохранённых закрытых минут raw."],
+    ["waiting_live_capacity", "Ожидание свободной ёмкости фоновой live-обработки."],
+    ["waiting_raw_reserve_or_fresh_backpressure", "Фоновая обработка уступает raw-сбору и свежим данным."],
+  ] as const;
+  const items = waits.map(([error], index) => liveItem(index + 1, index === 0 ? "waiting_raw" : "throttled", { job: { ...liveItem(index + 1).job!, status: "queued", error, admitted: false } }));
+  items.push(liveItem(4, "fresh", { job: { ...liveItem(4).job!, admitted: false } }), liveItem(5, "failed"));
+  liveFixture({ payload: livePage(items) }); render(<CollectionLiveOverview active revision={0} />);
+  await screen.findByText(/На этой странице инструментов: 5; все 11 периодов актуальны: 1/);
+  for (const [index, [, message]] of waits.entries()) {
+    const row = within(screen.getByRole("row", { name: new RegExp(`^LIVE${index + 1} `) }));
+    expect(row.getByText(message)).toHaveClass("text-muted-foreground");
+    expect(row.queryByRole("alert")).not.toBeInTheDocument();
+  }
+  const fresh = within(screen.getByRole("row", { name: /^LIVE4 / }));
+  expect(fresh.getByText(/Допуск фоновой работы: нет/)).toBeInTheDocument();
+  expect(fresh.getByText("Актуальны 11 из 11 периодов")).toBeInTheDocument();
+  expect(fresh.queryByRole("alert")).not.toBeInTheDocument();
+  expect(within(screen.getByRole("row", { name: /^LIVE5 / })).getByRole("alert")).toHaveTextContent("saved_live_failure");
+  expect(screen.queryByText(/Ресурсный допуск:/)).not.toBeInTheDocument();
+});
+
+it("replaces 100 live rows on pagination and resets to first page without retaining records", async () => {
+  const { fetch, mutations } = liveFixture({ pages: {
+    "0": livePage(Array.from({ length: 100 }, (_, i) => liveItem(i + 1)), 100),
+    "100": livePage(Array.from({ length: 100 }, (_, i) => liveItem(i + 101))),
+  } }); render(<CollectionLiveOverview active revision={0} />);
+  await screen.findByText("LIVE1", { exact: true }); expect(screen.getAllByRole("row")).toHaveLength(101);
+  await userEvent.click(screen.getByRole("button", { name: "Следующие 100 целей live" }));
+  await screen.findByText("LIVE101", { exact: true }); expect(screen.queryByText("LIVE1", { exact: true })).not.toBeInTheDocument();
+  expect(screen.getAllByRole("row")).toHaveLength(101);
+  expect(fetch.mock.calls.at(-1)![0]).toBe("/v1/history/aggregates/live?limit=100&afterInstrumentId=100");
+  await userEvent.click(screen.getByRole("button", { name: "С первой страницы live" }));
+  await screen.findByText("LIVE1", { exact: true }); expect(screen.queryByText("LIVE101", { exact: true })).not.toBeInTheDocument();
+  expect(mutations).toEqual([]);
+});
+
+it("ignores a late previous-page response and aborts its in-flight refresh on paging", async () => {
+  let resolveOld!: (response: Response) => void;
+  const fetch = vi.fn<(url: string, init?: RequestInit) => Promise<Response>>();
+  fetch.mockResolvedValueOnce(new Response(JSON.stringify(livePage([liveItem(1)], 1))));
+  fetch.mockImplementationOnce(() => new Promise<Response>((resolve) => { resolveOld = resolve; }));
+  fetch.mockResolvedValueOnce(new Response(JSON.stringify(livePage([liveItem(2)]))));
+  vi.stubGlobal("fetch", fetch); const view = render(<CollectionLiveOverview active revision={0} />);
+  await screen.findByText("LIVE1", { exact: true }); view.rerender(<CollectionLiveOverview active revision={1} />);
+  expect(fetch).toHaveBeenCalledTimes(2);
+  await userEvent.click(screen.getByRole("button", { name: "Следующие 100 целей live" }));
+  await screen.findByText("LIVE2", { exact: true }); expect(fetch.mock.calls[1]![1]?.signal?.aborted).toBe(true);
+  await act(async () => { resolveOld(new Response(JSON.stringify(livePage([liveItem(1)], 1)))); await Promise.resolve(); });
+  expect(screen.getByText("LIVE2", { exact: true })).toBeInTheDocument(); expect(screen.queryByText("LIVE1", { exact: true })).not.toBeInTheDocument();
+});
+
+it("polls live readiness only while active/document-visible and cleans timers and requests on unmount", async () => {
+  const { fetch, mutations } = liveFixture(); const view = render(<CollectionLiveOverview active={false} revision={0} />);
+  expect(fetch).not.toHaveBeenCalled(); vi.useFakeTimers();
+  view.rerender(<CollectionLiveOverview active revision={0} />); await act(async () => { await Promise.resolve(); });
+  const first = fetch.mock.calls.length; await act(async () => { await vi.advanceTimersByTimeAsync(3001); }); expect(fetch.mock.calls.length).toBeGreaterThan(first);
+  const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
+  fireEvent(document, new Event("visibilitychange")); const hidden = fetch.mock.calls.length;
+  await act(async () => { await vi.advanceTimersByTimeAsync(9000); }); expect(fetch).toHaveBeenCalledTimes(hidden);
+  visibility.mockReturnValue("visible"); fireEvent(document, new Event("visibilitychange")); await act(async () => { await Promise.resolve(); });
+  expect(fetch.mock.calls.length).toBeGreaterThan(hidden);
+  view.rerender(<CollectionLiveOverview active={false} revision={0} />); const inactive = fetch.mock.calls.length;
+  await act(async () => { await vi.advanceTimersByTimeAsync(9000); }); expect(fetch).toHaveBeenCalledTimes(inactive);
+  view.unmount(); expect(vi.getTimerCount()).toBe(0); expect(fetch.mock.calls.at(-1)![1]?.signal?.aborted).toBe(true);
+  expect(mutations).toEqual([]);
 });

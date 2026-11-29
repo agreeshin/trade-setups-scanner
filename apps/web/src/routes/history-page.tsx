@@ -16,7 +16,7 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from ".
 import { InstrumentPicker, type CatalogInstrument } from "./instrument-picker";
 import { endOfRangeDateChange, errorText, localTime, localTimezoneLabel, replayRange, utcMidnightOnDateChange, writePlatform } from "./platform-controls";
 import { usePlatformPoll } from "./use-platform-poll";
-import { HistoryAggregates } from "./history-aggregates";
+import { CollectionLiveOverview, HistoryAggregates } from "./history-aggregates";
 import { RouteActiveContext, useRouteActive } from "./route-active";
 
 interface Coverage { instrumentId: number; firstMinuteUnix: number | null; lastMinuteUnix: number | null; totalCandles: number; intervals: { startUnix: number; endUnix: number }[]; gaps: { startUnix: number; endUnix: number }[] }
@@ -353,6 +353,7 @@ export function HistoryPage() {
 
     <PageSidebarPanel value="collection" lazy><section className="grid gap-3" aria-labelledby="collection-heading">
       <SectionHeader id="collection-heading" title="Текущий сбор свечей" description="Массовое управление минутным сбором и всеми 11 старшими периодами: выберите инструменты чек-боксами, «Все из БД» выбирает весь каталог, импорт листинга Bybit обновляет каталог биржи и добавляет её символы в выбор. Лимита на количество нет. После включения догоняющая обработка предшествует свежему состоянию." />
+      <CollectionLiveOverview active={tab === "collection"} revision={revision} />
       <CoverageOverview revision={revision} />
       <div className="grid gap-3">
         <div><Button type="button" variant="outline" disabled={busy} onClick={() => { void importListingToCollection(); }}>Импортировать листинг для сбора</Button></div>
