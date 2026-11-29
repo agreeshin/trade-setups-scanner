@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { sql, type Kysely, type Selectable } from "kysely";
 import type { AggregatedCandlesTable, MarketDataDB } from "../db/schema.js";
-import { TIMEFRAMES, bucketBounds, type Timeframe } from "./model.js";
+import { TIMEFRAMES, bucketBounds, project, type Accumulator, type Timeframe } from "./model.js";
 
 export interface AggregationLimits {
   pageSize: number; maxPendingJobs: number; maxWorkMinutes: number;
@@ -90,6 +90,84 @@ export async function reconcileCollectionTargets(db: Kysely<MarketDataDB>, limit
     const byId = new Map(selected.map((row) => [row.instrument_id, row.enabled]));
     await mirrorCollectionTargets(tx, ids.map((instrument_id) => ({ instrument_id, enabled: byId.get(instrument_id) ?? false })));
   });
+}
+
+/** Trusted, explicit single-attempt authorization; never invoked by startup or public target writes. */
+export async function recoverFailedLiveJob(db: Kysely<MarketDataDB>, input: {
+  instrumentId: number; expectedFailedJobId: string; expectedIntentGeneration: string;
+}) {
+  if (db.isTransaction) throw new AggregationError("recovery_requires_own_transaction",
+    "Use a standalone service database connection; recovery must own its atomic transaction", 409);
+  if (!Number.isSafeInteger(input.instrumentId) || input.instrumentId <= 0
+    || typeof input.expectedFailedJobId !== "string" || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(input.expectedFailedJobId)
+    || typeof input.expectedIntentGeneration !== "string" || !/^[1-9][0-9]{0,18}$/.test(input.expectedIntentGeneration)
+    || BigInt(input.expectedIntentGeneration) > 9223372036854775807n)
+    throw new AggregationError("invalid_recovery_request", "Expected an instrument, failed UUID and canonical positive bigint generation");
+  const recover = async (tx: Kysely<MarketDataDB>) => {
+    // Keep a stricter caller budget; an unbounded operator connection never
+    // turns the existing five-second statement/lock-wait budget into infinity.
+    await sql`SELECT set_config('statement_timeout',least(nullif(extract(epoch FROM current_setting('statement_timeout')::interval)*1000,0),
+      ${DEFAULT_AGGREGATION_LIMITS.statementTimeoutMs})::bigint::text,true)`.execute(tx);
+    await sql`SELECT pg_advisory_xact_lock(716243921)`.execute(tx);
+    const targets = await tx.selectFrom("aggregation_targets").select(["timeframe", "enabled", "revision"])
+      .where("instrument_id", "=", input.instrumentId).execute();
+    const generation = targets.filter((target) => target.enabled).reduce((largest, target) =>
+      BigInt(target.revision) > BigInt(largest) ? target.revision : largest, "0");
+    if (generation !== input.expectedIntentGeneration)
+      throw new AggregationError("recovery_stale", "Managed live intent generation has changed; no recovery was granted", 409);
+    // Only lock the exact TERMINAL predecessor. Never lock a healthy owner or
+    // a raw row before source fences; control/new-owner creation share 716243921.
+    const failed = await tx.selectFrom("aggregation_jobs").selectAll().where("id", "=", input.expectedFailedJobId)
+      .where("instrument_id", "=", input.instrumentId).where("kind", "=", "live").where("status", "=", "failed")
+      .where("request_hash", "=", `live-intent:${generation}`).forUpdate().executeTakeFirst();
+    if (!failed) throw new AggregationError("recovery_stale", "Expected failed live owner does not match the current intent", 409);
+    if (!await tx.selectFrom("collection_targets").select("instrument_id").where("instrument_id", "=", input.instrumentId)
+      .where("enabled", "=", true).executeTakeFirst())
+      throw new AggregationError("recovery_raw_disabled", "Recovery requires an existing enabled raw collection target", 409);
+    if (targets.length !== TIMEFRAMES.length || !TIMEFRAMES.every((tf) => targets.some((target) => target.timeframe === tf && target.enabled)))
+      throw new AggregationError("recovery_projection_mismatch", "Recovery requires all eleven targets to agree with raw intent", 409);
+    if (await tx.selectFrom("aggregation_jobs").select("id").where("instrument_id", "=", input.instrumentId).where("kind", "=", "live")
+      .where("status", "in", ["queued", "running"]).executeTakeFirst())
+      throw new AggregationError("recovery_active_owner", "An active live owner must not be interrupted", 409);
+    if (failed.lease_token !== null || failed.lease_until !== null || await tx.selectFrom("aggregation_fences").select("job_id")
+      .where("job_id", "=", failed.id).executeTakeFirst())
+      throw new AggregationError("recovery_terminal_ownership", "Failed owner retains a lease or fence; reconcile ownership before recovery", 409);
+    const predecessors = await tx.selectFrom("aggregation_jobs").select(["id", sql<string>`updated_at::text`.as("stamp")])
+      .where("instrument_id", "=", input.instrumentId).where("kind", "=", "live").where("status", "in", ["cancelled", "failed"])
+      .orderBy("updated_at", "desc").limit(2).execute();
+    if (predecessors[0]?.id !== failed.id || predecessors[1]?.stamp === predecessors[0]?.stamp)
+      throw new AggregationError("recovery_predecessor_changed", "Expected failed checkpoint is not the unambiguous worker predecessor", 409);
+    const source = await tx.selectFrom("candle_source_identity").select("epoch").where("id", "=", 1).executeTakeFirst();
+    if (source?.epoch !== failed.source_epoch)
+      throw new AggregationError("incompatible_source_epoch", "Failed checkpoint belongs to another source epoch", 409);
+    try {
+      const cp = failed.checkpoint;
+      if (!cp || typeof cp !== "object" || !("version" in cp) || cp.version !== 1 || !("accumulators" in cp)
+        || !cp.accumulators || typeof cp.accumulators !== "object" || Array.isArray(cp.accumulators)
+        || Object.keys(cp.accumulators).length > TIMEFRAMES.length) throw new Error("Incompatible aggregation checkpoint");
+      validateTimeframes(failed.timeframes);
+      if (!liveProgress(cp)) throw new Error("Missing managed live progress");
+      for (const [tf, value] of Object.entries(cp.accumulators)) {
+        if (!failed.timeframes.some((timeframe) => timeframe === tf)) throw new Error("Unexpected saved accumulator timeframe");
+        const acc = value as Accumulator;
+        project(acc, Math.max(acc.endTimeUnix, acc.lastMinuteOpenTimeUnix === null ? 0 : acc.lastMinuteOpenTimeUnix + 60));
+      }
+    } catch (cause) {
+      const error = new AggregationError("incompatible_live_checkpoint", "Failed live checkpoint is incompatible; no recovery was granted", 409);
+      error.cause = cause; throw error;
+    }
+    const next = (await sql<{ generation: string }>`SELECT nextval('aggregation_generation_seq')::text generation`.execute(tx)).rows[0]!.generation;
+    if (BigInt(next) <= BigInt(generation)) throw new AggregationError("recovery_stale", "Generation sequence does not advance current intent", 409);
+    // Single statement-lived authorization, no retained RAM state. The ordinary
+    // worker owns replacement identity, safe bucket rebuild and all admission.
+    const authorized = await tx.updateTable("aggregation_targets").set({ revision: next, updated_at: new Date() })
+      .where("instrument_id", "=", input.instrumentId).returning(["timeframe", "enabled", "revision"]).execute();
+    if (authorized.length !== TIMEFRAMES.length || !TIMEFRAMES.every((tf) => authorized.some((target) =>
+      target.timeframe === tf && target.enabled && target.revision === next)))
+      throw new AggregationError("recovery_projection_changed", "Recovery did not authorize exactly eleven unchanged enabled targets", 409);
+    return { outcome: "authorized" as const, instrumentId: input.instrumentId, failedJobId: failed.id, oldGeneration: generation, newGeneration: next };
+  };
+  return db.transaction().execute(recover);
 }
 
 export type LiveReadiness = "disabled" | "pending" | "warming" | "catching_up" | "waiting_raw" | "throttled" | "fresh" | "failed";

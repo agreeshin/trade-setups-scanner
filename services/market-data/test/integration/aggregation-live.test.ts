@@ -9,7 +9,7 @@ import { createApiKeyGuard } from "../../src/auth.js";
 import { registerAggregationRoutes } from "../../src/routes/aggregation.js";
 import { AggregationWorker } from "../../src/aggregation/runtime.js";
 import { bucketBounds, createAccumulator, TIMEFRAMES } from "../../src/aggregation/model.js";
-import { DEFAULT_AGGREGATION_LIMITS, aggregationBudget, cancelAggregationJob, createAggregationJob, getLiveOverview, listAggregationTargets, liveProgress, reconcileCollectionTargets, type LiveOverview } from "../../src/aggregation/storage.js";
+import { DEFAULT_AGGREGATION_LIMITS, aggregationBudget, cancelAggregationJob, createAggregationJob, getLiveOverview, listAggregationTargets, liveProgress, reconcileCollectionTargets, recoverFailedLiveJob, type LiveOverview } from "../../src/aggregation/storage.js";
 import { setCollectionTarget, setCollectionTargets } from "../../src/ingest/continuous.js";
 import { cancelBackfillRequest, DEFAULT_BACKFILL_ADMISSION_LIMITS, requestBackfill, runBackfillJobOnce } from "../../src/ingest/backfill.js";
 import type { BybitClient } from "../../src/ingest/bybit.js";
@@ -373,6 +373,138 @@ describe.skipIf(!URL)("raw-authoritative saved live aggregation", () => {
       .toEqual([{ real_minutes: 2, volume: "0.2" }]);
     expect(errors).toEqual([failure]);
   });
+
+  const recoverable = async () => {
+    await seed([BASE]); await setCollectionTarget(db, id, true); await worker(BASE + 60).pollOnce(1);
+    await seed([BASE + 60]);
+    const failure = new Error("corrected technical live failure");
+    await worker(BASE + 120, () => true, () => Promise.reject(failure)).pollOnce(1);
+    const failed = await db.selectFrom("aggregation_jobs").selectAll().where("instrument_id", "=", id).where("kind", "=", "live").executeTakeFirstOrThrow();
+    expect(failed.status).toBe("failed");
+    return { failed, failure, input: { instrumentId: id, expectedFailedJobId: failed.id, expectedIntentGeneration: failed.request_hash.slice("live-intent:".length) } };
+  };
+  const recoverySnapshot = () => Promise.all(([
+    "collection_targets", "aggregation_targets", "aggregation_jobs", "aggregation_fences", "aggregation_heads", "aggregated_candles",
+  ] as const).map((table) => db.selectFrom(table).selectAll().where("instrument_id", "in", ids).execute()));
+
+  it("authorizes exactly one concurrent addressed recovery and preserves raw/failure evidence through a new live owner", async () => {
+    const { failed, input } = await recoverable();
+    const before = await recoverySnapshot();
+    const results = await Promise.allSettled([recoverFailedLiveJob(db, input), recoverFailedLiveJob(db, input)]);
+    const granted = results.find((result) => result.status === "fulfilled");
+    if (granted?.status !== "fulfilled") throw new Error("No recovery grant");
+    expect(results.filter((result) => result.status === "fulfilled")).toHaveLength(1);
+    expect(results.find((result) => result.status === "rejected")).toMatchObject({ reason: { code: "recovery_stale" } });
+    expect(granted.value).toMatchObject({ outcome: "authorized", failedJobId: failed.id, oldGeneration: input.expectedIntentGeneration });
+    expect(BigInt(granted.value.newGeneration)).toBeGreaterThan(BigInt(input.expectedIntentGeneration));
+    const after = await recoverySnapshot();
+    expect(after[0]).toEqual(before[0]); expect(after.slice(2)).toEqual(before.slice(2));
+    const targets = await listAggregationTargets(db, id);
+    expect(targets).toHaveLength(11); expect(targets.every((target) => target.enabled && target.revision === granted.value.newGeneration)).toBe(true);
+    await expect(recoverFailedLiveJob(db, input)).rejects.toMatchObject({ code: "recovery_stale" });
+    expect(await recoverySnapshot()).toEqual(after);
+    await worker(BASE + 120).pollOnce(3);
+    const replacement = await db.selectFrom("aggregation_jobs").selectAll().where("instrument_id", "=", id).where("kind", "=", "live").where("status", "=", "queued").executeTakeFirstOrThrow();
+    expect(replacement.id).not.toBe(failed.id); expect(replacement.request_hash).toBe(`live-intent:${granted.value.newGeneration}`);
+    const oldProgress = liveProgress(failed.checkpoint)!;
+    expect(liveProgress(replacement.checkpoint)).toMatchObject({ phase: "fresh", floors: Object.fromEntries(TIMEFRAMES.map((tf) =>
+      [tf, Math.max(oldProgress.floors[tf]!, bucketBounds(tf, Number(failed.cursor_unix)).openTimeUnix)])) });
+    expect(await db.selectFrom("aggregation_jobs").selectAll().where("id", "=", failed.id).executeTakeFirstOrThrow()).toEqual(failed);
+    expect((await recoverySnapshot())[0]).toEqual(before[0]);
+    expect(await db.selectFrom("aggregated_candles").select(["real_minutes", "volume"]).where("instrument_id", "=", id)
+      .where("timeframe", "=", "2m").where("open_time_unix", "=", String(BASE)).execute()).toEqual([{ real_minutes: 2, volume: "0.2" }]);
+    await seed([BASE + 120]);
+    await worker(BASE + 180, () => true, () => Promise.reject(new Error("new attempt also failed"))).pollOnce(1);
+    for (let n = 0; n < 3; n++) await worker(BASE + 180).pollOnce(1);
+    const terminal = await db.selectFrom("aggregation_jobs").selectAll().where("instrument_id", "=", id).where("kind", "=", "live").execute();
+    expect(terminal).toHaveLength(2);
+    expect(terminal.find((job) => job.id === replacement.id)).toMatchObject({ status: "failed", request_hash: `live-intent:${granted.value.newGeneration}` });
+    expect(terminal.find((job) => job.id === failed.id)).toEqual(failed);
+  });
+
+  it.each(["job", "instrument", "kind", "status", "generation", "raw", "missing_tf", "disabled_tf", "queued", "running", "epoch", "checkpoint", "missing_live", "live_checkpoint", "accumulator", "lease", "fence"] as const)(
+    "rejects addressed recovery without writes for incompatible %s", async (reason) => {
+      const { failed, input } = await recoverable();
+      if (reason === "job") input.expectedFailedJobId = randomUUID();
+      if (reason === "instrument") input.instrumentId = await instrument();
+      if (reason === "kind") await db.updateTable("aggregation_jobs").set({ kind: "history" }).where("id", "=", failed.id).execute();
+      if (reason === "status") await db.updateTable("aggregation_jobs").set({ status: "cancelled" }).where("id", "=", failed.id).execute();
+      if (reason === "generation") input.expectedIntentGeneration = (BigInt(input.expectedIntentGeneration) + 1n).toString();
+      if (reason === "raw") await db.updateTable("collection_targets").set({ enabled: false }).where("instrument_id", "=", id).execute();
+      if (reason === "missing_tf") await db.deleteFrom("aggregation_targets").where("instrument_id", "=", id).where("timeframe", "=", "2m").execute();
+      if (reason === "disabled_tf") await db.updateTable("aggregation_targets").set({ enabled: false }).where("instrument_id", "=", id).where("timeframe", "=", "2m").execute();
+      if (reason === "queued" || reason === "running") await db.insertInto("aggregation_jobs").values({ ...failed, id: randomUUID(), status: reason }).execute();
+      if (reason === "epoch") await db.updateTable("aggregation_jobs").set({ source_epoch: randomUUID() }).where("id", "=", failed.id).execute();
+      if (reason === "checkpoint") await db.updateTable("aggregation_jobs").set({ checkpoint: { version: 2, accumulators: {} } }).where("id", "=", failed.id).execute();
+      if (reason === "missing_live") await db.updateTable("aggregation_jobs").set({ checkpoint: { version: 1, accumulators: {} } }).where("id", "=", failed.id).execute();
+      if (reason === "live_checkpoint") await db.updateTable("aggregation_jobs").set({ checkpoint: { version: 1, accumulators: {}, live: { version: 2 } } }).where("id", "=", failed.id).execute();
+      if (reason === "accumulator") await db.updateTable("aggregation_jobs").set({ checkpoint: { version: 1, accumulators: { "2m": { timeframe: "2m" } } } }).where("id", "=", failed.id).execute();
+      if (reason === "lease") await db.updateTable("aggregation_jobs").set({ lease_token: randomUUID(), lease_until: new Date() }).where("id", "=", failed.id).execute();
+      if (reason === "fence") await db.insertInto("aggregation_fences").values({ job_id: failed.id, instrument_id: id, from_unix: String(BASE), to_unix: String(BASE + 120) }).execute();
+      const before = await recoverySnapshot();
+      await expect(recoverFailedLiveJob(db, input)).rejects.toMatchObject({ statusCode: 409 });
+      expect(await recoverySnapshot()).toEqual(before);
+    });
+
+  it("rolls back a recovery grant unless UPDATE returns exactly eleven enabled target permissions", async () => {
+    const { input } = await recoverable(), before = await recoverySnapshot();
+    await sql`CREATE FUNCTION reject_recovery_target() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN
+      IF NEW.timeframe='2m' THEN RETURN NULL; END IF; RETURN NEW; END$$`.execute(db);
+    await sql`CREATE TRIGGER reject_recovery_target BEFORE UPDATE ON aggregation_targets FOR EACH ROW EXECUTE FUNCTION reject_recovery_target()`.execute(db);
+    try {
+      await expect(recoverFailedLiveJob(db, input)).rejects.toMatchObject({ code: "recovery_projection_changed" });
+      expect(await recoverySnapshot()).toEqual(before);
+      let outerRejection: unknown;
+      await db.transaction().execute(async (tx) => {
+        // Catch inside the caller and COMMIT deliberately: a JS rejection must
+        // never leave ten granted targets behind in a borrowed transaction.
+        try { await recoverFailedLiveJob(tx, input); } catch (error) { outerRejection = error; }
+      });
+      expect(await recoverySnapshot()).toEqual(before);
+      expect(outerRejection).toMatchObject({ code: "recovery_requires_own_transaction", statusCode: 409 });
+    } finally {
+      await sql`DROP TRIGGER reject_recovery_target ON aggregation_targets`.execute(db);
+      await sql`DROP FUNCTION reject_recovery_target()`.execute(db);
+    }
+  });
+
+  it.each(["older", "newer", "tied"] as const)("matches the ordinary terminal predecessor exactly with another %s record", async (order) => {
+    const { failed, input } = await recoverable();
+    await db.insertInto("aggregation_jobs").values({ ...failed, id: randomUUID(), status: "cancelled",
+      updated_at: new Date(failed.updated_at.getTime() + (order === "older" ? -1000 : order === "newer" ? 1000 : 0)) }).execute();
+    const before = await recoverySnapshot();
+    if (order === "older") expect((await recoverFailedLiveJob(db, input)).outcome).toBe("authorized");
+    else {
+      await expect(recoverFailedLiveJob(db, input)).rejects.toMatchObject({ code: "recovery_predecessor_changed" });
+      expect(await recoverySnapshot()).toEqual(before);
+    }
+    expect(await db.selectFrom("aggregation_jobs").selectAll().where("id", "=", failed.id).executeTakeFirstOrThrow()).toEqual(failed);
+  });
+
+  it("serializes addressed recovery behind an actual raw setter without a raw-row/fence lock inversion", async () => {
+    const { failed, input } = await recoverable();
+    const control = createDb(scopedUrl, { max: 1, statementTimeoutMs: 5000 });
+    const waiter = createDb(scopedUrl, { max: 1, statementTimeoutMs: 5000, applicationName: "managed-live-recovery-waiter" });
+    let release = () => undefined as void, acquired = () => undefined as void, pid = 0;
+    const unlocked = new Promise<void>((resolve) => { release = resolve; }), locked = new Promise<void>((resolve) => { acquired = resolve; });
+    const setting = control.transaction().execute(async (tx) => {
+      await setCollectionTargets(tx, [id], false);
+      pid = (await sql<{ pid: number }>`SELECT pg_backend_pid() pid`.execute(tx)).rows[0]!.pid;
+      acquired(); await unlocked;
+    });
+    let recovering: Promise<unknown> | undefined;
+    try {
+      await Promise.race([locked, setting]);
+      recovering = recoverFailedLiveJob(waiter, input).then((value) => ({ value }), (error: unknown) => ({ error }));
+      await expect.poll(async () => (await sql<{ waiting: boolean }>`SELECT EXISTS(SELECT 1 FROM pg_stat_activity
+        WHERE application_name='managed-live-recovery-waiter' AND ${pid}=ANY(pg_blocking_pids(pid))) waiting`.execute(db)).rows[0]!.waiting,
+      { timeout: 2000, interval: 20 }).toBe(true);
+      release(); await setting;
+      expect(await recovering).toMatchObject({ error: { code: "recovery_stale" } });
+      expect(await db.selectFrom("aggregation_jobs").selectAll().where("id", "=", failed.id).executeTakeFirstOrThrow()).toEqual(failed);
+      expect((await listAggregationTargets(db, id)).every((target) => !target.enabled)).toBe(true);
+    } finally { release(); await setting; await recovering; await Promise.all([control.destroy(), waiter.destroy()]); }
+  }, 15_000);
 
   it("consumes an already-admitted capacity-filling reservation while refusing another new job", async () => {
     const month = bucketBounds("1M", BASE).openTimeUnix;
