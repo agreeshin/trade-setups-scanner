@@ -6,6 +6,7 @@ import { readCandles } from "../storage/candles.js";
 import { COVERAGE_MAX_UNIX, COVERAGE_MIN_UNIX, getCoverage, getCoverageRange, getCoverageSummaries, type CoverageRangeInput } from "../storage/coverage.js";
 import { registerManagementRoutes } from "./management.js";
 import type { BackfillAdmissionLimits } from "../ingest/backfill.js";
+import type { AggregationLimits } from "../aggregation/storage.js";
 import { readTailBatch, TailBatchSizeError, type TailBatchInput } from "../storage/tail-batch.js";
 
 export type ApiKeyGuard = (
@@ -92,6 +93,7 @@ export interface V1RouteOptions {
   db: Kysely<MarketDataDB>;
   requireApiKey: ApiKeyGuard;
   backfillLimits?: BackfillAdmissionLimits;
+  aggregationLimits?: AggregationLimits;
   exchangeListing?: () => Promise<string[]>;
 }
 

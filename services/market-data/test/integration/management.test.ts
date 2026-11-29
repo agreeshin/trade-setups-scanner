@@ -87,7 +87,7 @@ describe.skipIf(!url)("history management API", () => {
   });
 
   it("rejects invalid ids, limits and non-closed/non-minute/oversized ranges", async () => {
-    for (const path of ["/v1/backfill-jobs?limit=201", "/v1/backfill-jobs?beforeId=0", "/v1/backfill-jobs?instrumentId=2147483648", "/v1/collection-targets?limit=1001"]) {
+    for (const path of ["/v1/backfill-jobs?limit=201", "/v1/backfill-jobs?beforeId=0", "/v1/backfill-jobs?instrumentId=2147483648", "/v1/collection-targets?limit=1001", "/v1/collection-targets?afterInstrumentId=0"]) {
       expect((await app.inject({ method: "GET", url: path, headers })).statusCode).toBe(400);
     }
     const bodies = [
@@ -148,7 +148,8 @@ describe.skipIf(!url)("history management API", () => {
       expect(response.statusCode).toBe(200);
       expect(response.json()).toEqual({ instrumentId, enabled });
     }
-    const response = await app.inject({ method: "GET", url: `/v1/collection-targets?afterInstrumentId=${instrumentId - 1}&limit=1`, headers });
+    const response = await app.inject({ method: "GET", url: `/v1/collection-targets?limit=1${instrumentId > 1 ? `&afterInstrumentId=${instrumentId - 1}` : ""}`, headers });
+    expect(response.statusCode, response.body).toBe(200);
     expect(response.json<{ targets: { instrumentId: number; enabled: boolean; lastCollectedUnix: null }[] }>().targets[0]).toMatchObject({ instrumentId, enabled: false, lastCollectedUnix: null });
   });
 

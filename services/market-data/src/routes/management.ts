@@ -4,7 +4,8 @@ import type { FastifyInstance, FastifyRequest } from "fastify";
 import { sql, type Selectable } from "kysely";
 import type { BackfillJobsTable } from "../db/schema.js";
 import { BackfillAdmissionError, cancelBackfillRequest, requestBackfill } from "../ingest/backfill.js";
-import { createBackfillPlan, cancelBackfillPlan, getBackfillPlan, listBackfillPlans, type BackfillPlan } from "../ingest/plans.js";
+import { BackfillPlanConflict, RAW_PHASE_STATUSES, HTF_PHASE_STATUSES, createBackfillPlan, cancelBackfillPlan,
+  getBackfillPlan, listBackfillPlanItems, listBackfillPlans, type BackfillPlan } from "../ingest/plans.js";
 import { setCollectionTarget, setCollectionTargets } from "../ingest/continuous.js";
 import { createGapRepairJobs, listGapRepairJobs } from "../ingest/gap-repairs.js";
 import { ensureInstruments } from "../storage/instruments.js";
@@ -62,6 +63,8 @@ function jobDto(row: Selectable<BackfillJobsTable>, requestedBy: string) {
     error: row.error?.slice(0, 1000) ?? null,
     createdAt: row.created_at.toISOString(),
     updatedAt: row.updated_at.toISOString(),
+    // This flag authorizes the legacy per-job Cancel control, not every demand
+    // sharing the credential. Plan-owned work is cancelled through its plan.
     requestedByCaller: row.requested_by.includes(requestedBy),
   };
 }
@@ -73,6 +76,14 @@ const Plan = Type.Object({
   status: Type.Union([Type.Literal("active"), Type.Literal("completed"), Type.Literal("cancelled")]),
   counts: Type.Object({ total: Type.Integer(), pending: Type.Integer(), enqueued: Type.Integer(), failed: Type.Integer(), cancelled: Type.Integer() }),
   activeJobs: Type.Integer(),
+  pipeline: Type.Union([Type.Null(), Type.Object({
+    version: Type.Literal(1),
+    status: Type.Union(["pending", "running", "done", "failed", "cancelled"].map((s) => Type.Literal(s))),
+    totalInstruments: Type.Integer(), completedInstruments: Type.Integer(),
+    timeframes: Type.Array(Type.String(), { minItems: 11, maxItems: 11 }),
+    raw: Type.Object(Object.fromEntries(RAW_PHASE_STATUSES.map((s) => [s, Type.Integer()]))),
+    htf: Type.Object(Object.fromEntries(HTF_PHASE_STATUSES.map((s) => [s, Type.Integer()]))),
+  })]),
   createdAt: Type.String(),
   updatedAt: Type.String(),
 });
@@ -85,12 +96,13 @@ function planDto(plan: BackfillPlan) {
     status: plan.status as "active" | "completed" | "cancelled",
     counts: plan.counts,
     activeJobs: plan.activeJobs,
+    pipeline: plan.pipeline,
     createdAt: plan.createdAt.toISOString(),
     updatedAt: plan.updatedAt.toISOString(),
   };
 }
 
-export function registerManagementRoutes(app: FastifyInstance, { db, requireApiKey, backfillLimits, exchangeListing }: V1RouteOptions): void {
+export function registerManagementRoutes(app: FastifyInstance, { db, requireApiKey, backfillLimits, aggregationLimits, exchangeListing }: V1RouteOptions): void {
   app.get<{ Querystring: { limit?: number; beforeId?: number; instrumentId?: number } }>("/v1/backfill-jobs", {
     onRequest: [requireApiKey],
     schema: {
@@ -217,11 +229,38 @@ export function registerManagementRoutes(app: FastifyInstance, { db, requireApiK
     return { plans: plans.map(planDto) };
   });
 
-  app.post<{ Body: { instrumentIds: number[]; fromUnix: number; toUnix: number } }>("/v1/backfill-plans", {
+  app.get<{ Params: { id: number } }>("/v1/backfill-plans/:id", {
+    onRequest: [requireApiKey], schema: { params: Type.Object({ id: Id }), response: { 200: Type.Object({ plan: Plan }), 401: ErrorResponse, 404: ErrorResponse } },
+  }, async (request, reply) => {
+    const plan = await getBackfillPlan(db, request.params.id);
+    return plan ? { plan: planDto(plan) } : reply.code(404).send({ error: "plan_not_found" });
+  });
+  app.get<{ Params: { id: number }; Querystring: { afterInstrumentId?: number; limit?: number } }>("/v1/backfill-plans/:id/items", {
+    onRequest: [requireApiKey], schema: {
+      params: Type.Object({ id: Id }), querystring: Type.Object({ afterInstrumentId: Type.Optional(Id), limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 200 })) }),
+      response: { 200: Type.Object({ items: Type.Array(Type.Object({
+        instrumentId: Id, dispatchStatus: Type.String(),
+        rawStatus: Type.Union(RAW_PHASE_STATUSES.map((s) => Type.Literal(s))),
+        htfStatus: Type.Union(HTF_PHASE_STATUSES.map((s) => Type.Literal(s))),
+        rawJobId: Type.Union([Id, Type.Null()]), aggregationJobId: Type.Union([Type.String(), Type.Null()]),
+        rawError: Type.Union([Type.String(), Type.Null()]), htfError: Type.Union([Type.String(), Type.Null()]),
+        aggregationCursorUnix: Type.Union([Type.Integer(), Type.Null()]),
+      }), { maxItems: 200 }), nextAfterInstrumentId: Type.Union([Id, Type.Null()]) }), 401: ErrorResponse, 404: ErrorResponse },
+    },
+  }, async (request, reply) => {
+    if (!await db.selectFrom("backfill_plans").select("id").where("id", "=", request.params.id).executeTakeFirst())
+      return reply.code(404).send({ error: "plan_not_found" });
+    return listBackfillPlanItems(db, request.params.id, request.query.afterInstrumentId, request.query.limit);
+  });
+
+  app.post<{ Body: { instrumentIds: number[]; fromUnix: number; toUnix: number; idempotencyKey?: string } }>("/v1/backfill-plans", {
     onRequest: [requireApiKey],
     schema: {
-      body: Type.Object({ instrumentIds: Type.Array(Id, { minItems: 1, maxItems: 1000, uniqueItems: true }), fromUnix: Unix, toUnix: Unix }, { additionalProperties: false }),
-      response: { 202: Type.Object({ plan: Plan }), 400: ErrorResponse, 401: ErrorResponse, 404: ErrorResponse },
+      body: Type.Object({ instrumentIds: Type.Array(Id, { minItems: 1, maxItems: 1000, uniqueItems: true }), fromUnix: Unix, toUnix: Unix,
+        idempotencyKey: Type.Optional(Type.String({ minLength: 1, maxLength: 128, pattern: "^[A-Za-z0-9._:-]+$" })),
+      }, { additionalProperties: false }),
+      response: { 202: Type.Object({ plan: Plan }), 400: ErrorResponse, 401: ErrorResponse, 404: ErrorResponse, 409: ErrorResponse },
+      description: "Durable raw-to-all-11-HTF history plan. Supply a fresh idempotencyKey per intentional download and reuse it for transport retries, including after cancellation/completion. Without a key each POST is a new demand. status=completed means raw dispatch finished; pipeline reports execution across every item. Never enables collection.",
     },
   }, async (request, reply) => {
     const { instrumentIds, fromUnix, toUnix } = request.body;
@@ -230,11 +269,16 @@ export function registerManagementRoutes(app: FastifyInstance, { db, requireApiK
     }
     const found = await db.selectFrom("instruments").select("id").where("id", "in", instrumentIds).execute();
     if (found.length !== instrumentIds.length) return reply.code(404).send({ error: "instrument_not_found" });
-    const id = await createBackfillPlan(
+    let id: number;
+    try { id = await createBackfillPlan(
       db,
-      { instrumentIds, fromTs: new Date(fromUnix * 1000), toTs: new Date((toUnix - 60) * 1000), requestedBy: caller(request) },
-      backfillLimits,
-    );
+      { instrumentIds, fromTs: new Date(fromUnix * 1000), toTs: new Date((toUnix - 60) * 1000), requestedBy: caller(request),
+        ...(request.body.idempotencyKey !== undefined ? { idempotencyKey: request.body.idempotencyKey } : {}) },
+      backfillLimits, aggregationLimits,
+    ); } catch (error) {
+      if (error instanceof BackfillPlanConflict) return reply.code(409).send({ error: "idempotency_conflict" });
+      throw error;
+    }
     const plan = await getBackfillPlan(db, id);
     return reply.code(202).send({ plan: planDto(plan!) });
   });
@@ -295,11 +339,13 @@ export function registerManagementRoutes(app: FastifyInstance, { db, requireApiK
 
   app.post<{ Params: { id: number } }>("/v1/backfill-jobs/:id/cancel", {
     onRequest: [requireApiKey],
-    schema: { params: Type.Object({ id: Id }), response: { 200: Type.Object({ job: Job }), 401: ErrorResponse, 404: ErrorResponse } },
+    schema: { params: Type.Object({ id: Id }), response: { 200: Type.Object({ job: Job }), 401: ErrorResponse, 404: ErrorResponse, 409: ErrorResponse } },
   }, async (request, reply) => {
     const row = await db.selectFrom("backfill_jobs").selectAll().where("id", "=", request.params.id).executeTakeFirst();
     if (!row) return reply.code(404).send({ error: "job_not_found" });
     const requestedBy = caller(request);
+    if (!row.requested_by.includes(requestedBy) && row.requested_by.some((interest) => interest.startsWith(`${requestedBy}:plan:`)))
+      return reply.code(409).send({ error: "managed_by_history_plan" });
     if (row.requested_by.includes(requestedBy)) await cancelBackfillRequest(db, row.id, requestedBy);
     const current = await db.selectFrom("backfill_jobs").selectAll().where("id", "=", row.id).executeTakeFirstOrThrow();
     return { job: jobDto(current, requestedBy) };

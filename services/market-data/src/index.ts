@@ -47,6 +47,7 @@ const summaryBuilder = startCoverageSummaryBuilder(db, (error, instrumentId) => 
   app.log.error({ err: error, instrumentId }, "coverage summary page failed; retrying with backoff");
 });
 const aggregation = new AggregationWorker(aggregationDb,config.aggregation,undefined,(error)=>app.log.error({err:error},"market-data aggregation"),{
+  backfillLimits:config.backfillLimits,
   canRunHistory:()=>{
     const fresh=ingestRuntime?.freshDiagnostics();
     return !fresh||(fresh.oldestAgeMs<1000&&fresh.queued<config.bybit.fresh.batchMaxRows&&fresh.bufferedBytes<config.bybit.fresh.maxBufferedBytes/2);
@@ -56,7 +57,7 @@ aggregation.start();
 
 if (process.env.BYBIT_INGEST_ENABLED === "1") {
   ingestRuntime = await startIngestRuntime({ db, databaseUrl: config.databaseUrl, client: bybit,
-    fresh: config.bybit.fresh, backfillLimits: config.backfillLimits,
+    fresh: config.bybit.fresh, backfillLimits: config.backfillLimits, aggregationLimits: config.aggregation,
     onEvent: (event, detail) => {
       if (event.endsWith("_failed")) app.log.error({ event, detail }, "market-data ingest");
       else app.log.info({ event, detail }, "market-data ingest");

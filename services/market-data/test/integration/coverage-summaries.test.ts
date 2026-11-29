@@ -48,7 +48,9 @@ describe.skipIf(!url)("deployed coverage summary compatibility", () => {
     expect(await summary(legacy)).toMatchObject({ summaryStatus: "building", totalCandles: null, verifiedMinutes: null });
     expect(await buildCoverageSummaryPage(db, legacy, 2)).toBe(false);
     saved = await db.selectFrom("coverage_summaries").selectAll().where("instrument_id", "=", legacy).executeTakeFirstOrThrow();
-    migration = await migrator.migrateToLatest();
+    // This fixture proves the shipped 007→008 boundary; newer migrations have
+    // their own preservation tests and must not broaden its historical scope.
+    migration = await migrator.migrateTo("008_aggregates");
     if (migration.error) throw new Error("aggregate upgrade failed", { cause: migration.error });
     expect(migration.results?.map((r) => r.migrationName)).toEqual(["008_aggregates"]);
   });

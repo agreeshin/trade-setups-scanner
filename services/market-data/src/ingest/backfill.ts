@@ -1,7 +1,7 @@
 import { sql, type Kysely } from "kysely";
 import type { MarketDataDB, BackfillJobStatus } from "../db/schema.js";
 import { insertCandles } from "../storage/candles.js";
-import { getCoverage, getCoverageRange, type Coverage } from "../storage/coverage.js";
+import { getCoverage, type Coverage } from "../storage/coverage.js";
 import { getNoTradeRanges, insertNoTradeVerification, subtractRanges, uncoveredRanges } from "../storage/verifications.js";
 import type { BybitClient } from "./bybit.js";
 
@@ -41,12 +41,35 @@ export class BackfillAdmissionError extends Error {
   }
 }
 
+/** Exact saved-only work count: union markers and let real candles win. This
+ * does not change legacy coverage API semantics or allocate missing minutes. */
+export async function missingBackfillMinutes(
+  db: Kysely<MarketDataDB>, instrumentId: number, fromTs: Date, toTs: Date,
+): Promise<number> {
+  const from = fromTs.getTime() / 1000, to = toTs.getTime() / 1000 + 60;
+  const result = await sql<{ missing: string }>`WITH markers AS (
+    SELECT coalesce(range_agg(int8range(greatest(${from}::bigint,extract(epoch FROM from_ts)::bigint),
+      least(${to}::bigint,extract(epoch FROM to_ts)::bigint+60),'[)')),'{}'::int8multirange) spans
+    FROM gap_verifications WHERE instrument_id=${instrumentId} AND kind='no_trade'
+      AND from_ts<to_timestamp(${to}) AND to_ts>=to_timestamp(${from})
+  ), real AS (
+    SELECT count(*) n,count(*) FILTER (WHERE m.spans @> extract(epoch FROM c.open_time)::bigint) overlap
+    FROM candles c CROSS JOIN markers m WHERE c.instrument_id=${instrumentId} AND c.open_time>=${fromTs} AND c.open_time<=${toTs}
+  ) SELECT (${(to-from)/60}::bigint-real.n-
+    (SELECT coalesce(sum((upper(r)-lower(r))/60),0) FROM markers,LATERAL unnest(spans) r)+real.overlap)::text missing FROM real`.execute(db);
+  const missing = Number(result.rows[0]!.missing);
+  if (!Number.isSafeInteger(missing) || missing < 0) throw new Error("Invalid saved raw work count");
+  return missing;
+}
+
 export async function requestBackfill(
   db: Kysely<MarketDataDB>,
   request: BackfillRequest,
   limits: BackfillAdmissionLimits = DEFAULT_BACKFILL_ADMISSION_LIMITS,
+  /** Trusted internal inspection for these exact inputs, never an API field. */
+  inspectedWorkMinutes?: number,
 ): Promise<number> {
-  return db.transaction().execute(async (tx) => {
+  const admit = async (tx: Kysely<MarketDataDB>, workMinutes?: number): Promise<number | null> => {
     await sql`select pg_advisory_xact_lock(72423413)`.execute(tx);
     const existing = await tx
       .selectFrom("backfill_jobs")
@@ -78,15 +101,12 @@ export async function requestBackfill(
       throw new BackfillAdmissionError("queue_jobs", limits.maxPendingJobs, requestedJobs);
     }
 
-    const coverage = await getCoverageRange(tx, request.instrumentId, {
-      fromUnix: request.fromTs.getTime() / 1000,
-      toUnix: request.toTs.getTime() / 1000 + 60,
-      splitUnix: request.fromTs.getTime() / 1000,
-      limit: 1,
-    });
-    if (!coverage) throw new Error(`instrument ${request.instrumentId} not found`);
-    const workMinutes = coverage.missingMinutes;
-    if (!Number.isSafeInteger(workMinutes) || workMinutes > limits.maxWorkMinutes) {
+    // No source scan under this global lock. An initial cheap transaction can
+    // coalesce active work without inspecting it at all; new work is inspected
+    // outside admission and then rechecks covering jobs and every capacity cap.
+    if (workMinutes === undefined) return null;
+    if (!Number.isSafeInteger(workMinutes) || workMinutes < 0) throw new Error("Invalid inspected backfill work count");
+    if (workMinutes > limits.maxWorkMinutes) {
       throw new BackfillAdmissionError("work_minutes", limits.maxWorkMinutes, workMinutes);
     }
 
@@ -113,7 +133,20 @@ export async function requestBackfill(
       requested_by: [request.requestedBy],
     }).returning("id").executeTakeFirstOrThrow();
     return created.id;
-  });
+  };
+  const admission = (workMinutes?: number) => db.isTransaction ? admit(db, workMinutes)
+    : db.transaction().execute((tx) => admit(tx, workMinutes));
+  // A caller-owned transaction cannot release an advisory xact lock midway.
+  // Plans pass their existing local inspection; other transactional callers
+  // inspect before entering admission rather than acquiring the lock first.
+  const initialWork = inspectedWorkMinutes ?? (db.isTransaction
+    ? await missingBackfillMinutes(db, request.instrumentId, request.fromTs, request.toTs) : undefined);
+  const first = await admission(initialWork);
+  if (first !== null) return first;
+  const workMinutes = await missingBackfillMinutes(db, request.instrumentId, request.fromTs, request.toTs);
+  const admitted = await admission(workMinutes);
+  if (admitted === null) throw new Error("Backfill admission lost its inspected work count");
+  return admitted;
 }
 
 export async function cancelBackfillRequest(
@@ -121,32 +154,17 @@ export async function cancelBackfillRequest(
   jobId: number,
   requestedBy: string,
 ): Promise<void> {
-  const job = await db
-    .selectFrom("backfill_jobs")
-    .where("id", "=", jobId)
-    .selectAll()
-    .executeTakeFirstOrThrow();
-  if (!ACTIVE_STATUSES.includes(job.status)) {
-    return;
-  }
-  const remaining = job.requested_by.filter((client) => client !== requestedBy);
-  if (remaining.length === 0) {
-    await db
-      .updateTable("backfill_jobs")
-      .set({
-        status: "cancel_requested",
-        requested_by: remaining,
-        updated_at: new Date(),
-      })
-      .where("id", "=", jobId)
-      .execute();
-  } else {
-    await db
-      .updateTable("backfill_jobs")
-      .set({ requested_by: remaining, updated_at: new Date() })
-      .where("id", "=", jobId)
-      .execute();
-  }
+  const cancel = async (tx: Kysely<MarketDataDB>) => {
+    await sql`select pg_advisory_xact_lock(72423413)`.execute(tx);
+    const job = await tx.selectFrom("backfill_jobs").where("id", "=", jobId).forUpdate().selectAll().executeTakeFirstOrThrow();
+    if (!ACTIVE_STATUSES.includes(job.status) || !job.requested_by.includes(requestedBy)) return;
+    const remaining = job.requested_by.filter((client) => client !== requestedBy);
+    await tx.updateTable("backfill_jobs").set({
+      requested_by: remaining, status: remaining.length === 0 ? "cancel_requested" : job.status, updated_at: new Date(),
+    }).where("id", "=", jobId).execute();
+  };
+  if (db.isTransaction) await cancel(db);
+  else await db.transaction().execute(cancel);
 }
 
 export interface BackfillWorkerDeps {

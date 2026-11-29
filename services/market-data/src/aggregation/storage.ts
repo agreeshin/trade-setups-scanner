@@ -52,7 +52,7 @@ export async function createAggregationJob(db: Kysely<MarketDataDB>, input: Hist
   const tfs = TIMEFRAMES.filter((tf) => input.timeframes.includes(tf));
   const hash = createHash("sha256").update(JSON.stringify([input.instrumentId,tfs,input.fromUnix,input.toUnix])).digest("hex");
   const bounds = effectiveBounds(tfs,input.fromUnix,input.toUnix);
-  return db.transaction().execute(async (tx) => {
+  const admit = async (tx: Kysely<MarketDataDB>) => {
     await sql`SELECT pg_advisory_xact_lock(716243921)`.execute(tx);
     const existing = await tx.selectFrom("aggregation_jobs").selectAll().where("idempotency_key","=",input.idempotencyKey).executeTakeFirst();
     if (existing) {
@@ -84,7 +84,8 @@ export async function createAggregationJob(db: Kysely<MarketDataDB>, input: Hist
     await tx.insertInto("aggregation_targets").values(tfs.map((tf) => ({instrument_id:input.instrumentId,timeframe:tf,enabled:false})))
       .onConflict((oc) => oc.columns(["instrument_id","timeframe"]).doNothing()).execute();
     return aggregationJobDto(job);
-  });
+  };
+  return db.isTransaction ? admit(db) : db.transaction().execute(admit);
 }
 export async function getAggregationJob(db: Kysely<MarketDataDB>, id: string) {
   const row = await db.selectFrom("aggregation_jobs").selectAll().where("id","=",id).executeTakeFirst();

@@ -100,6 +100,9 @@ export type BackfillPlanStatus = "active" | "completed" | "cancelled";
 
 export interface BackfillPlansTable {
   id: Generated<number>;
+  workflow_version: Generated<number>;
+  idempotency_key: string | null;
+  request_hash: string | null;
   from_ts: Date;
   to_ts: Date;
   status: BackfillPlanStatus;
@@ -111,6 +114,10 @@ export interface BackfillPlansTable {
 export type BackfillPlanItemStatus = "pending" | "enqueued" | "failed" | "cancelled";
 
 export interface BackfillPlanItemsTable {
+  raw_ready: Generated<boolean>;
+  aggregation_job_id: string | null;
+  aggregation_status: Generated<"waiting_raw" | "pending" | "throttled" | "failed" | "cancelled">;
+  aggregation_error: string | null;
   plan_id: number;
   instrument_id: number;
   status: BackfillPlanItemStatus;

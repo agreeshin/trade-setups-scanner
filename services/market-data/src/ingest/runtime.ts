@@ -9,6 +9,7 @@ import { collectOnce, drainBackfills } from "./continuous.js";
 import { topUpBackfillPlans } from "./plans.js";
 import { drainGapRepairs } from "./gap-repairs.js";
 import type { BackfillAdmissionLimits } from "./backfill.js";
+import type { AggregationLimits } from "../aggregation/storage.js";
 import { FreshCollector, type FreshOptions } from "./fresh.js";
 
 export interface IngestRuntimeOptions {
@@ -18,6 +19,7 @@ export interface IngestRuntimeOptions {
   clock?: Clock;
   collectionIntervalMs?: number;
   backfillLimits?: BackfillAdmissionLimits;
+  aggregationLimits?: AggregationLimits;
   fresh?: FreshOptions;
   onEvent?: (event: string, detail: string) => void;
 }
@@ -49,7 +51,7 @@ export async function startIngestRuntime(options: IngestRuntimeOptions): Promise
     if (lifetime.signal.aborted) return Promise.resolve();
     pulse = (async () => {
       await collectOnce(options.db, clock, options.backfillLimits);
-      await topUpBackfillPlans(options.db, options.backfillLimits);
+      await topUpBackfillPlans(options.db, options.backfillLimits, undefined, options.aggregationLimits);
       startHistory();
     })().catch((value: unknown) => { if (!lifetime.signal.aborted) error("history_schedule_failed", value); startHistory(); })
       .finally(() => { pulse = undefined; });

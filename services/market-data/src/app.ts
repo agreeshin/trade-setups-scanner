@@ -129,6 +129,7 @@ export async function buildApp(options: AppOptions = {}): Promise<FastifyInstanc
       db: options.db,
       requireApiKey,
       ...(options.backfillLimits ? { backfillLimits: options.backfillLimits } : {}),
+      ...(options.aggregationLimits ? { aggregationLimits: options.aggregationLimits } : {}),
       ...(options.exchangeListing ? { exchangeListing: options.exchangeListing } : {}),
     });
     registerAggregationRoutes(app, {db:options.db,requireApiKey,

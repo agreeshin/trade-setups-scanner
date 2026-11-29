@@ -4,6 +4,8 @@ import type { AggregatedCandlesTable, MarketDataDB } from "../db/schema.js";
 import { readCandles } from "../storage/candles.js";
 import { TIMEFRAMES, addMinute, bucketBounds, createAccumulator, project, type Accumulator, type AggregateProjection, type Timeframe } from "./model.js";
 import { DEFAULT_AGGREGATION_LIMITS, effectiveBounds, validateTimeframes, type AggregationLimits } from "./storage.js";
+import { topUpBackfillPlans } from "../ingest/plans.js";
+import type { BackfillAdmissionLimits } from "../ingest/backfill.js";
 
 type Job = Selectable<MarketDataDB["aggregation_jobs"]>;
 interface Checkpoint {
@@ -29,18 +31,34 @@ async function timeout(db: Kysely<MarketDataDB>, ms: number) {
     set_config('idle_in_transaction_session_timeout',${String(ms)},true)`.execute(db);
 }
 
+/** Bound gap-only output as well as source rows, in calendar buckets rather
+ * than minutes: a sparse monthly-only job still advances whole months. */
+function calendarPageEnd(frames: readonly { timeframe: Timeframe; floor: number; ceiling: number }[], cursor: number, end: number, budget: number): number {
+  let through=end;
+  for(const {timeframe,floor,ceiling} of frames) {
+    if(cursor>=ceiling)continue;
+    let boundary=bucketBounds(timeframe,Math.max(cursor,floor)).endTimeUnix;
+    for(let count=1;count<budget&&boundary<Math.min(through,ceiling);count++)boundary=bucketBounds(timeframe,boundary).endTimeUnix;
+    // Once all this TF's requested output fits, its irrelevant tail must not
+    // limit the shared raw scan still needed by larger calendar buckets.
+    if(boundary<ceiling)through=Math.min(through,boundary);
+  }
+  return through;
+}
+
 /** One bounded page at a time, with durable checkpoints; never owns an ingest
  * client, a raw snapshot in RAM, or a second per-timeframe source scan. */
 export class AggregationWorker {
   private stopped=false;
   private timer: ReturnType<typeof setInterval>|undefined;
   private active: Promise<number>|undefined;
+  private planning: Promise<void>|undefined;
   private historyAllowed=true;
   private liveStreak=0;
   constructor(private readonly db: Kysely<MarketDataDB>, private readonly limits: AggregationLimits=DEFAULT_AGGREGATION_LIMITS,
     private readonly now: ()=>number=()=>Math.floor(Date.now()/1000),
     private readonly onError:(error:unknown)=>void=(error)=>console.error("aggregation worker failed",error),
-    private readonly hooks: { afterRead?: (job: Job)=>Promise<void>; canRunHistory?:()=>boolean } = {}) {}
+    private readonly hooks: { afterRead?: (job: Job)=>Promise<void>; canRunHistory?:()=>boolean; backfillLimits?: BackfillAdmissionLimits } = {}) {}
 
   start(): void {
     if(this.timer) return;
@@ -52,7 +70,7 @@ export class AggregationWorker {
   }
   async stop(): Promise<void> {
     this.stopped=true;if(this.timer)clearInterval(this.timer);this.timer=undefined;
-    await this.active;
+    try {await this.active;}finally {await this.planning;}
   }
   pollOnce(maxPages=64): Promise<number> {
     if(this.active)return this.active;
@@ -101,7 +119,18 @@ export class AggregationWorker {
       // CPU/DB history yields to the event loop and fresh collector every page.
       await new Promise<void>((resolve)=>setImmediate(resolve));
     }
+    this.planAfterFresh();
     return n;
+  }
+  private planAfterFresh():void {
+    if(this.stopped||this.planning||!this.historyAllowed||!(this.hooks.canRunHistory?.()??true))return;
+    // One worker-owned dispatcher page, independent of fresh polls. A planner
+    // scan/lock failure must not reject or delay live pages. Pending work stays
+    // durable for a later poll; stop drains the single already-started batch.
+    // No browser or enabled exchange runtime is needed to dispatch saved plans.
+    this.planning=topUpBackfillPlans(this.db,this.hooks.backfillLimits,undefined,this.limits)
+      .then(()=>undefined,(error:unknown)=>{this.onError(new Error("Aggregation history planner failed",{cause:error}));})
+      .finally(()=>{this.planning=undefined;});
   }
   private async ensureLiveJobs():Promise<void> {
     const rows=await sql<{instrument_id:number;timeframes:string[]}>`SELECT instrument_id,array_agg(timeframe ORDER BY timeframe) timeframes
@@ -256,10 +285,22 @@ export class AggregationWorker {
     // barrier commits. Inserts before registration are included by that read;
     // inserts after registration invalidate the page. Unread month tails never
     // reset a retained prefix merely because a new live close arrived there.
-    const probe=cursor<end?await this.db.selectFrom("candles").select("open_time").where("instrument_id","=",job.instrument_id)
-      .where("open_time",">=",new Date(cursor*1000)).where("open_time","<",new Date(end*1000))
+    // Tiny source pages need not turn sparse gaps into minute-sized work.
+    // Even an arbitrarily long empty history owns at most this many buckets
+    // per TF (+ one retained/open head) in RAM and in the publication payload.
+    const bucketBudget=Math.max(128,Math.min(this.limits.pageSize,1000));
+    // A requested monthly prefix is raw input for that month, not a request
+    // for thousands of earlier 2m outputs. Budget and traverse each TF only
+    // from its own admitted bucket interval. Live's original demand is a lower
+    // bound, not an upper bound on later ticks. Its shared W/M source prefix
+    // must never publish an older, unread monthly bucket over saved history.
+    const frames=tfs.map((timeframe)=>({timeframe,floor:bucketBounds(timeframe,Number(job.from_unix)).openTimeUnix,
+      ceiling:job.kind==="live"?Infinity:bucketBounds(timeframe,Number(job.to_unix)-60).endTimeUnix}));
+    const calendarEnd=calendarPageEnd(frames,cursor,end,bucketBudget);
+    const probe=cursor<calendarEnd?await this.db.selectFrom("candles").select("open_time").where("instrument_id","=",job.instrument_id)
+      .where("open_time",">=",new Date(cursor*1000)).where("open_time","<",new Date(calendarEnd*1000))
       .orderBy("open_time").limit(this.limits.pageSize+1).execute():[];
-    const readEnd=probe.length>this.limits.pageSize?probe[this.limits.pageSize-1]!.open_time.getTime()/1000+60:end;
+    const readEnd=probe.length>this.limits.pageSize?probe[this.limits.pageSize-1]!.open_time.getTime()/1000+60:calendarEnd;
     const fenceEnd=job.kind==="repair"?Math.max(readEnd,cp.ackTo??readEnd):readEnd;
     // Repair ACK covers the whole requested dirty interval, so its dependency
     // fence retains already-published pages until ACK. History/live may trim
@@ -302,40 +343,45 @@ export class AggregationWorker {
     const marked=new Set(markedMinutes.rows.filter((m)=>m.marked).map((m)=>Number(m.at)));
     const publish=(acc:Accumulator)=>{published.push(project(acc,now));markedByBucket.set(`${acc.timeframe}:${acc.openTimeUnix}`,states.markedReal?.[acc.timeframe]??0);};
     const relevant=(tf:Timeframe,open:number,bucketEnd:number)=> {
-      if(job.kind==="live")return true;
+      if(job.kind==="live")return bucketEnd>Number(job.from_unix);
       return open<Number(job.to_unix)&&bucketEnd>Number(job.from_unix);
     };
-    for(const candle of source.candles)for(const tf of tfs) {
-      let acc=states.accumulators[tf];
-      // A smaller head can roll over by wall clock while a larger head/cursor
-      // still waits for a final source minute. That late close belongs to the
-      // already-published smaller bucket (durable repair), not the new head.
-      if(acc&&candle.openTimeUnix<acc.openTimeUnix)continue;
-      if(acc&&candle.openTimeUnix>=acc.endTimeUnix) {
-        if(relevant(tf,acc.openTimeUnix,acc.endTimeUnix))publish(acc);
-        acc=undefined;
-        states.markedReal![tf]=0;
-      }
-      acc??=createAccumulator(tf,candle.openTimeUnix);
-      states.accumulators[tf]=addMinute(acc,candle);
-      if(marked.has(candle.openTimeUnix))states.markedReal![tf]=(states.markedReal![tf]??0)+1;
-    }
     const finished=source.nextCursorUnix===null&&readEnd===end;
-    for(const tf of tfs) {
-      let acc=states.accumulators[tf];
-      if(!acc&&cursor===Number(job.effective_from_unix))acc=createAccumulator(tf,Math.max(cursor,Number(job.from_unix)));
-      if(acc&&acc.endTimeUnix<=through) {
+    for(const {timeframe:tf,floor,ceiling} of frames) {
+      const retained=states.accumulators[tf];
+      const initial=retained&&retained.openTimeUnix>=floor&&retained.openTimeUnix<ceiling?retained:undefined;
+      // Older checkpoints can hold an irrelevant pre-request bucket. Jump to
+      // its floor rather than enumerating that empty tail in one large batch.
+      if(!initial)states.markedReal![tf]=0;
+      if(!initial&&(through<floor||cursor>=ceiling)){delete states.accumulators[tf];continue;}
+      let acc=initial??createAccumulator(tf,Math.max(cursor,floor));
+      const advance=()=>{
         if(relevant(tf,acc.openTimeUnix,acc.endTimeUnix))publish(acc);
-        acc=undefined;
+        acc=createAccumulator(tf,acc.endTimeUnix);
+        states.markedReal![tf]=0;
+      };
+      for(const candle of source.candles) {
+        if(candle.openTimeUnix>=ceiling)break;
+        // A smaller head can roll over by wall clock while a larger head/cursor
+        // still waits for a final source minute. Its late close belongs to the
+        // published smaller bucket (durable repair), not the new head.
+        if(candle.openTimeUnix<acc.openTimeUnix)continue;
+        // Never jump directly to the next real candle: empty interior buckets
+        // are saved coverage too. readEnd bounds this traversal before reading.
+        while(candle.openTimeUnix>=acc.endTimeUnix)advance();
+        acc=addMinute(acc,candle);
+        if(marked.has(candle.openTimeUnix))states.markedReal![tf]=(states.markedReal![tf]??0)+1;
+      }
+      // Include all consumed trailing/entirely empty buckets, even when this
+      // page has no real candle. Checkpoint the one remaining partial bucket.
+      while(acc.endTimeUnix<=Math.min(through,ceiling))advance();
+      if(job.kind==="live"&&finished&&acc.endTimeUnix<=now) {
+        if(relevant(tf,acc.openTimeUnix,acc.endTimeUnix))publish(acc);
+        acc=createAccumulator(tf,now);
         states.markedReal![tf]=0;
       }
-      if(job.kind==="live"&&finished&&acc?.endTimeUnix!==undefined&&acc.endTimeUnix<=now) {
-        if(relevant(tf,acc.openTimeUnix,acc.endTimeUnix))publish(acc);
-        acc=undefined;
-        states.markedReal![tf]=0;
-      }
-      if(job.kind==="live"&&finished&&!acc)acc=createAccumulator(tf,now);
-      if(acc)states.accumulators[tf]=acc;else delete states.accumulators[tf];
+      if(acc.openTimeUnix<ceiling)states.accumulators[tf]=acc;
+      else {delete states.accumulators[tf];states.markedReal![tf]=0;}
     }
     // Closed-by-clock but not fully traversed accumulators are CHECKPOINT ONLY.
     // Publishing a three-minute prefix of a closed 10m bucket would otherwise
@@ -398,8 +444,8 @@ export class AggregationWorker {
   }
   private async projections(job:Job, projections:AggregateProjection[], generation:string, through:number,markedByBucket:Map<string,number>) {
     if(!projections.length)return [];
-    // At most pageSize * number-of-timeframes projections; metadata query uses
-    // merged marker intervals and real minute precedence, no per-minute RAM set.
+    // At most (calendar bucket budget + one head) * number-of-timeframes
+    // projections; merged marker intervals need no per-minute RAM set.
     const keys=projections.map((p,index)=>({index,lo:p.openTimeUnix,hi:Math.max(p.openTimeUnix,Math.min(p.endTimeUnix,through))}));
     const quality=await sql<{index:number;no_trade_minutes:string;listed_at:Date|null;delisted_at:Date|null;status:string}>`SELECT k.index,
       (SELECT coalesce(sum((upper(r)-lower(r))/60),0)::text FROM unnest(
