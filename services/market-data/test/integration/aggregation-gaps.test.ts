@@ -1,11 +1,11 @@
 import { randomUUID } from "node:crypto";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { sql, type Kysely } from "kysely";
+import { sql, type Kysely, type Selectable } from "kysely";
 import { createDb } from "../../src/db/db.js";
 import { createMigrator } from "../../src/db/migrator.js";
 import type { MarketDataDB } from "../../src/db/schema.js";
 import { AggregationWorker } from "../../src/aggregation/runtime.js";
-import { TIMEFRAMES, bucketBounds, type Timeframe } from "../../src/aggregation/model.js";
+import { TIMEFRAMES, addMinute, bucketBounds, createAccumulator, project, type AggregateProjection, type Timeframe } from "../../src/aggregation/model.js";
 import { createAggregationJob, DEFAULT_AGGREGATION_LIMITS, getAggregationJob, liveProgress, readAggregateCandles } from "../../src/aggregation/storage.js";
 import { setCollectionTarget } from "../../src/ingest/continuous.js";
 import * as backfillPlans from "../../src/ingest/plans.js";
@@ -120,6 +120,80 @@ describe.skipIf(!DATABASE_URL)("persisted HTF no-trade and missing gap coverage"
     return db.selectFrom("aggregated_candles").selectAll().where("instrument_id", "=", instrumentId)
       .where("timeframe", "=", timeframe).orderBy("open_time_unix").execute();
   }
+
+  // Exercise the actual quality SQL with a full projection page independently
+  // of the raw scanner's deliberately tiny pageSize in this fixture.
+  async function quality(projections: AggregateProjection[], through: number, markedByBucket = new Map<string, number>()) {
+    const created = await createAggregationJob(db, {
+      instrumentId, timeframes: ["2m", "5m"], fromUnix: BASE, toUnix: BASE + 120, idempotencyKey: randomUUID(),
+    }, LIMITS);
+    const job = await db.selectFrom("aggregation_jobs").selectAll().where("id", "=", created.id).executeTakeFirstOrThrow();
+    const w = worker() as unknown as {
+      projections(job: Selectable<MarketDataDB["aggregation_jobs"]>, rows: AggregateProjection[], generation: string, through: number, marked: Map<string, number>):
+        Promise<Omit<Selectable<MarketDataDB["aggregated_candles"]>, "computed_at" | "revision">[]>;
+    };
+    return w.projections(job, projections, "quality-regression", through, markedByBucket);
+  }
+
+  it("clips one shared marker union per key, retaining inclusive ends, real overrides and zero-width heads", async () => {
+    await mark(-10, -3); // Ends exactly before the first bucket.
+    await mark(-1, -1);
+    await mark(0, 1);
+    await mark(1, 2); // Overlaps the previous marker and crosses a 2m boundary.
+    await mark(4, 4); // Inclusive last minute before the cutoff.
+    await mark(5, 6); // Starts exactly at the cutoff: not yet evaluated.
+    await mark(20, 20);
+    await db.insertInto("gap_verifications").values({ instrument_id: instrumentId, from_ts: at(3), to_ts: at(3),
+      kind: "other", source: "repair" }).execute();
+    await db.updateTable("instruments").set({ listed_at: at(1), delisted_at: at(4) }).where("id", "=", instrumentId).execute();
+    const through = BASE + 300;
+    const real = addMinute(createAccumulator("2m", BASE), {
+      openTimeUnix: BASE + 60, open: "10", high: "12", low: "9", close: "11", volume: "0.1", quoteTurnover: "1.15",
+    });
+    const projections = [
+      project(createAccumulator("2m", BASE - 120), through), project(real, through),
+      project(createAccumulator("2m", BASE + 120), through), project(createAccumulator("2m", BASE + 240), through),
+      project(createAccumulator("5m", BASE), through), project(createAccumulator("5m", BASE + 300), through),
+      project(createAccumulator("2m", BASE + 600), through),
+    ];
+    const rows = await quality(projections, through, new Map([[`2m:${BASE}`, 1]]));
+    expect(rows.map((row) => row.quality)).toMatchObject([
+      { noTradeMinutes: 1, missingMinutes: 1, evaluatedThroughUnix: BASE, lifecyclePartial: true },
+      { noTradeMinutes: 1, missingMinutes: 0, evaluatedThroughUnix: BASE + 120, lifecyclePartial: true },
+      { noTradeMinutes: 1, missingMinutes: 1, evaluatedThroughUnix: BASE + 240, lifecyclePartial: false },
+      { noTradeMinutes: 1, missingMinutes: 1, evaluatedThroughUnix: through, lifecyclePartial: true },
+      { noTradeMinutes: 4, missingMinutes: 1, evaluatedThroughUnix: through, lifecyclePartial: true },
+      { noTradeMinutes: 0, missingMinutes: 5, evaluatedThroughUnix: through, lifecyclePartial: true },
+      { noTradeMinutes: 0, missingMinutes: 2, evaluatedThroughUnix: BASE + 600, lifecyclePartial: true },
+    ]);
+    expect(rows[1]).toMatchObject({ real_minutes: 1, expected_minutes: 2, volume: "0.1",
+      provenance: { source: "canonical_closed_1m", sourceGeneration: "quality-regression", sourceThroughUnix: through } });
+    expect(rows.filter((_, index) => index !== 1).every((row) => row.open === null && row.volume === null)).toBe(true);
+  });
+
+  it("scans no-trade markers once for a 1000-key quality page within the unchanged SQL budget", async () => {
+    await sql`INSERT INTO gap_verifications(instrument_id,from_ts,to_ts,kind,source)
+      SELECT ${instrumentId},to_timestamp(${BASE}+minute*60),to_timestamp(${BASE}+minute*60),'no_trade','repair'
+      FROM generate_series(0,1999) minute`.execute(db);
+    await sql`ANALYZE gap_verifications`.execute(db);
+    const through = BASE + 2000 * 60;
+    const projections = Array.from({ length: 1000 }, (_, index) => project(createAccumulator("2m", BASE + index * 120), through));
+    const executed = vi.spyOn(db.getExecutor(), "executeQuery");
+    const rows = await quality(projections, through);
+    expect(rows).toHaveLength(1000);
+    for (const row of rows) expect(row.quality).toMatchObject({ noTradeMinutes: 2, missingMinutes: 0 });
+    const query = executed.mock.calls.find(([query]) => query.sql.includes("no_trade_minutes"))?.[0];
+    if (!query) throw new Error("Quality SQL was not executed");
+    executed.mockRestore();
+    interface PlanNode { "Relation Name"?: string; "Actual Loops"?: number; Plans?: PlanNode[] }
+    const explained = await db.executeQuery<{ "QUERY PLAN": { Plan: PlanNode }[] }>({ ...query,
+      sql: `EXPLAIN (ANALYZE, FORMAT JSON) ${query.sql}` });
+    const nodes = (node: PlanNode): PlanNode[] => [node, ...(node.Plans ?? []).flatMap(nodes)];
+    const markerScans = nodes(explained.rows[0]!["QUERY PLAN"][0]!.Plan).filter((node) => node["Relation Name"] === "gap_verifications");
+    expect(markerScans).toHaveLength(1);
+    expect(markerScans[0]!["Actual Loops"]).toBe(1); // Old correlated range_agg scans the marker relation 1000 times.
+    expect(DEFAULT_AGGREGATION_LIMITS.statementTimeoutMs).toBe(5000);
+  });
 
   it("persists a completely no-trade bucket as null OHLCV, not real-complete despite missingMinutes zero", async () => {
     await mark(0, 4);

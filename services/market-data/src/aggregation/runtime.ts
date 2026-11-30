@@ -563,14 +563,21 @@ export class AggregationWorker {
     // At most (calendar bucket budget + one head) * number-of-timeframes
     // projections; merged marker intervals need no per-minute RAM set.
     const keys=projections.map((p,index)=>({index,lo:p.openTimeUnix,hi:Math.max(p.openTimeUnix,Math.min(p.endTimeUnix,through))}));
-    const quality=await sql<{index:number;no_trade_minutes:string;listed_at:Date|null;delisted_at:Date|null;status:string}>`SELECT k.index,
+    // Merge once per bounded page, not once per bucket. PostgreSQL owns this
+    // statement-scoped union; timestamp predicates retain the marker index.
+    const quality=await sql<{index:number;no_trade_minutes:string;listed_at:Date|null;delisted_at:Date|null;status:string}>`WITH keys AS MATERIALIZED (
+        SELECT * FROM jsonb_to_recordset(${JSON.stringify(keys)}::jsonb) k(index integer,lo bigint,hi bigint)
+      ), marked AS MATERIALIZED (
+        SELECT coalesce(range_agg(int8range(extract(epoch FROM g.from_ts)::bigint,extract(epoch FROM g.to_ts)::bigint+60,'[)')),
+          '{}'::int8multirange) spans FROM gap_verifications g
+        WHERE g.instrument_id=${job.instrument_id} AND g.kind='no_trade'
+          AND g.from_ts<to_timestamp((SELECT max(hi) FROM keys))
+          AND g.to_ts>to_timestamp((SELECT min(lo) FROM keys))-interval '60 seconds'
+      ) SELECT k.index,
       (SELECT coalesce(sum((upper(r)-lower(r))/60),0)::text FROM unnest(
-        coalesce((SELECT range_agg(int8range(greatest(k.lo,extract(epoch FROM g.from_ts)::bigint),least(k.hi,extract(epoch FROM g.to_ts)::bigint+60),'[)'))
-          FROM gap_verifications g WHERE g.instrument_id=${job.instrument_id} AND g.kind='no_trade'
-          AND extract(epoch FROM g.from_ts)<k.hi AND extract(epoch FROM g.to_ts)+60>k.lo),'{}'::int8multirange)
+        marked.spans*int8multirange(int8range(k.lo,k.hi,'[)'))
       ) r) no_trade_minutes,i.listed_at,i.delisted_at,i.status
-      FROM jsonb_to_recordset(${JSON.stringify(keys)}::jsonb) k(index integer,lo bigint,hi bigint)
-      CROSS JOIN instruments i WHERE i.id=${job.instrument_id}`.execute(this.db);
+      FROM keys k CROSS JOIN marked CROSS JOIN instruments i WHERE i.id=${job.instrument_id}`.execute(this.db);
     const byIndex=new Map(quality.rows.map((q)=>[q.index,q]));
     return projections.map((p,index)=>{
       const q=byIndex.get(index);if(!q)throw new Error("Aggregation quality metadata missing");
