@@ -13,5 +13,7 @@ RUN npm run build
 # Serve stage
 FROM nginx:alpine
 COPY --from=build /app/apps/web/dist /usr/share/nginx/html
+RUN find /usr/share/nginx/html -type d -exec chmod 0755 {} + \
+  && find /usr/share/nginx/html -type f -exec chmod 0644 {} +
 COPY apps/web/nginx.conf /etc/nginx/conf.d/default.conf
 EXPOSE 80
