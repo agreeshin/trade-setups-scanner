@@ -2760,6 +2760,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "setups-indicators"
+version = "0.1.0"
+
+[[package]]
 name = "setups-mdclient"
 version = "0.1.0"
 dependencies = [
