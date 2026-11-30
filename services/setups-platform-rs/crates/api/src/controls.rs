@@ -1062,6 +1062,7 @@ pub fn controls_router(state: Arc<ControlsState>) -> Router {
         )
         .route("/v1/history/backfill-plans/{id}", get(h_aggregates))
         .route("/v1/history/backfill-plans/{id}/items", get(h_aggregates))
+        .route("/v1/history/backfill-plans/{id}/retry-failed", post(h_aggregates))
         .route(
             "/v1/history/backfill-plans/{id}/cancel",
             post(h_plan_cancel),
@@ -1147,6 +1148,50 @@ mod tests {
         }
         let denied = app.oneshot(Request::builder().method("POST").uri(uri).header("x-api-key", "test-key").body(Body::empty()).unwrap()).await.unwrap();
         assert_eq!(denied.status(), StatusCode::METHOD_NOT_ALLOWED, "overview has no command route");
+        fixture_task.abort(); pool.close().await;
+    }
+
+    #[tokio::test]
+    async fn history_retry_proxy_preserves_accepted_links_errors_and_write_auth() {
+        use axum::{body::Body, http::Request, routing::any};
+        use http_body_util::BodyExt;
+        use tower::ServiceExt;
+
+        let fixture = Router::new().fallback(any(|method: Method, uri: axum::http::Uri, headers: HeaderMap, body: String| async move {
+            assert_eq!(headers.get("x-api-key").unwrap(), "market-fixture-key");
+            assert_eq!(method, Method::POST);
+            assert_eq!(serde_json::from_str::<Value>(&body).unwrap(), json!({}));
+            match uri.path() {
+                "/v1/backfill-plans/5/retry-failed" => (StatusCode::ACCEPTED, Json(json!({"created":true,"plan":{"id":9,"retryOfPlanId":5,"retryPlanId":null,"retryEligible":false,"failedInstruments":0,"pipeline":{"status":"running"}}}))),
+                "/v1/backfill-plans/6/retry-failed" => (StatusCode::CONFLICT, Json(json!({"error":"retry_not_available"}))),
+                "/v1/backfill-plans/7/retry-failed" => (StatusCode::FORBIDDEN, Json(json!({"error":"plan_forbidden"}))),
+                _ => panic!("unexpected retry proxy request"),
+            }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let fixture_task = tokio::spawn(async move { axum::serve(listener, fixture).await.unwrap(); });
+        let pool = sqlx::postgres::PgPoolOptions::new().connect_lazy("postgresql://unused@127.0.0.1/unused_test").unwrap();
+        let auth = Arc::new(SessionAuth::new(&["test-key".into()]));
+        let app = controls_router(Arc::new(ControlsState { pool: pool.clone(), auth: auth.clone(), market_url: format!("http://{address}"), market_key: "market-fixture-key".into() }));
+        let uri = "/v1/history/backfill-plans/5/retry-failed";
+        let denied = app.clone().oneshot(Request::builder().method("POST").uri(uri).body(Body::from("{}")).unwrap()).await.unwrap();
+        assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
+        let (token, _) = auth.issue_session(crate::auth::now_ms());
+        let csrf = app.clone().oneshot(Request::builder().method("POST").uri(uri).header("cookie", format!("platform_session={token}")).body(Body::from("{}")).unwrap()).await.unwrap();
+        assert_eq!(csrf.status(), StatusCode::FORBIDDEN);
+        let accepted = app.clone().oneshot(Request::builder().method("POST").uri(uri).header("x-api-key", "test-key").body(Body::from("{}")).unwrap()).await.unwrap();
+        assert_eq!(accepted.status(), StatusCode::ACCEPTED);
+        assert_eq!(accepted.headers()["cache-control"], "no-store");
+        let body: Value = serde_json::from_slice(&accepted.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(body["plan"]["retryOfPlanId"], 5);
+        assert_eq!(body["plan"]["id"], 9);
+        for (id, expected) in [(6, StatusCode::CONFLICT), (7, StatusCode::FORBIDDEN)] {
+            let response = app.clone().oneshot(Request::builder().method("POST").uri(format!("/v1/history/backfill-plans/{id}/retry-failed")).header("x-api-key", "test-key").body(Body::from("{}")).unwrap()).await.unwrap();
+            assert_eq!(response.status(), expected);
+            let body: Value = serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
+            assert!(body["error"].is_string());
+        }
         fixture_task.abort(); pool.close().await;
     }
 

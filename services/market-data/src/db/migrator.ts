@@ -5,9 +5,10 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { MarketDataDB } from "./schema.js";
 
-export function createMigrator(db: Kysely<MarketDataDB>): Migrator {
+export function createMigrator(db: Kysely<MarketDataDB>, migrationTableSchema?: string): Migrator {
   return new Migrator({
     db,
+    ...(migrationTableSchema === undefined ? {} : { migrationTableSchema }),
     provider: new FileMigrationProvider({
       fs,
       path,

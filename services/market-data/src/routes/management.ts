@@ -4,7 +4,7 @@ import type { FastifyInstance, FastifyRequest } from "fastify";
 import { sql, type Selectable } from "kysely";
 import type { BackfillJobsTable } from "../db/schema.js";
 import { BackfillAdmissionError, cancelBackfillRequest, requestBackfill } from "../ingest/backfill.js";
-import { BackfillPlanConflict, RAW_PHASE_STATUSES, HTF_PHASE_STATUSES, createBackfillPlan, cancelBackfillPlan,
+import { BackfillPlanConflict, BackfillPlanRetryError, RAW_PHASE_STATUSES, HTF_PHASE_STATUSES, createBackfillPlan, cancelBackfillPlan, retryFailedBackfillPlan,
   getBackfillPlan, listBackfillPlanItems, listBackfillPlans, type BackfillPlan } from "../ingest/plans.js";
 import { setCollectionTarget, setCollectionTargets } from "../ingest/continuous.js";
 import { createGapRepairJobs, listGapRepairJobs } from "../ingest/gap-repairs.js";
@@ -71,6 +71,10 @@ function jobDto(row: Selectable<BackfillJobsTable>, requestedBy: string) {
 
 const Plan = Type.Object({
   id: Id,
+  retryOfPlanId: Type.Union([Id, Type.Null()]),
+  retryPlanId: Type.Union([Id, Type.Null()]),
+  retryEligible: Type.Boolean(),
+  failedInstruments: Type.Integer({ minimum: 0, maximum: 1000 }),
   fromUnix: Type.Integer(),
   toUnix: Type.Integer(),
   status: Type.Union([Type.Literal("active"), Type.Literal("completed"), Type.Literal("cancelled")]),
@@ -91,6 +95,10 @@ const Plan = Type.Object({
 function planDto(plan: BackfillPlan) {
   return {
     id: plan.id,
+    retryOfPlanId: plan.retryOfPlanId,
+    retryPlanId: plan.retryPlanId,
+    retryEligible: plan.retryEligible,
+    failedInstruments: plan.failedInstruments,
     fromUnix: plan.fromTs.getTime() / 1000,
     toUnix: plan.toTs.getTime() / 1000 + 60,
     status: plan.status as "active" | "completed" | "cancelled",
@@ -281,6 +289,24 @@ export function registerManagementRoutes(app: FastifyInstance, { db, requireApiK
     }
     const plan = await getBackfillPlan(db, id);
     return reply.code(202).send({ plan: planDto(plan!) });
+  });
+
+  app.post<{ Params: { id: number } }>("/v1/backfill-plans/:id/retry-failed", {
+    onRequest: [requireApiKey],
+    schema: {
+      params: Type.Object({ id: Id }), body: Type.Object({}, { additionalProperties: false }),
+      response: { 202: Type.Object({ plan: Plan, created: Type.Boolean() }), 400: ErrorResponse, 401: ErrorResponse, 403: ErrorResponse, 404: ErrorResponse, 409: ErrorResponse },
+      description: "Explicitly retry failed instruments of a terminal raw-to-HTF history workflow. The server preserves the parent range/errors and creates at most one linked child, even across different transport request IDs. Cancelled, legacy and outstanding workflows are not eligible. No automatic retry or live intent change.",
+    },
+  }, async (request, reply) => {
+    try {
+      const accepted = await retryFailedBackfillPlan(db, request.params.id, caller(request), backfillLimits, aggregationLimits);
+      const plan = await getBackfillPlan(db, accepted.planId);
+      return reply.code(202).send({ plan: planDto(plan!), created: accepted.created });
+    } catch (error) {
+      if (error instanceof BackfillPlanRetryError) return reply.code(error.statusCode).send({ error: error.code });
+      throw error;
+    }
   });
 
   app.post<{ Params: { id: number } }>("/v1/backfill-plans/:id/cancel", {

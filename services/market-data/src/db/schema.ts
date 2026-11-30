@@ -101,6 +101,7 @@ export type BackfillPlanStatus = "active" | "completed" | "cancelled";
 export interface BackfillPlansTable {
   id: Generated<number>;
   workflow_version: Generated<number>;
+  retry_of_plan_id: Generated<number | null>;
   idempotency_key: string | null;
   request_hash: string | null;
   from_ts: Date;

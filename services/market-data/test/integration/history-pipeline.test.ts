@@ -77,7 +77,7 @@ describe.skipIf(!url)("ordinary durable raw to all-HTF history", () => {
     root = createDb(url!); await sql`CREATE SCHEMA ${sql.id(schema)}`.execute(root);
     const scoped = new URL(url!); scoped.searchParams.set("options", `-c search_path=${schema}`);
     db = createDb(scoped.toString());
-    const migration = await createMigrator(db).migrateToLatest();
+    const migration = await createMigrator(db, schema).migrateToLatest();
     if (migration.error) throw new Error("pipeline migrations failed", { cause: migration.error });
   });
   beforeEach(async () => {
@@ -367,7 +367,7 @@ describe.skipIf(!url)("008 to 009 history workflow upgrade", () => {
       await sql`CREATE SCHEMA ${sql.id(schema)}`.execute(root); created = true;
       const scoped = new URL(url!); scoped.searchParams.set("options", `-c search_path=${schema}`);
       const upgradeDb = createDb(scoped.toString()); db = upgradeDb;
-      const migrator = createMigrator(upgradeDb);
+      const migrator = createMigrator(upgradeDb, schema);
       const initial = await migrator.migrateTo("008_aggregates");
       if (initial.error) throw new Error("008 upgrade fixture failed", { cause: initial.error });
       const iid = await ensureInstrument(upgradeDb, { exchangeCode: "bybit", category: "linear", symbol: "LEGACY_UPGRADE_USDT" });
@@ -416,7 +416,7 @@ describe.skipIf(!url)("008 to 009 history workflow upgrade", () => {
       const preservedState = async () => {
         const state: Record<string, unknown> = {};
         for (const table of tables) {
-          const added = table === "backfill_plans" ? ["workflow_version", "idempotency_key", "request_hash"]
+          const added = table === "backfill_plans" ? ["workflow_version", "idempotency_key", "request_hash", "retry_of_plan_id"]
             : table === "backfill_plan_items" ? ["raw_ready", "aggregation_job_id", "aggregation_status", "aggregation_error"] : [];
           const result = await sql<{ rows: unknown }>`SELECT coalesce(jsonb_agg(saved ORDER BY saved::text),'[]'::jsonb) rows FROM (
             SELECT to_jsonb(t)-${added}::text[] saved
@@ -434,8 +434,8 @@ describe.skipIf(!url)("008 to 009 history workflow upgrade", () => {
       // Migration itself must preserve all 20 legacy tables exactly, before
       // any runtime reconciliation is allowed to project the new live model.
       expect(await preservedState()).toEqual(before);
-      expect(upgraded.results?.map((r) => r.migrationName)).toEqual(["009_history_pipeline"]);
-      expect(await upgradeDb.selectFrom("kysely_migration").selectAll().where("name", "!=", "009_history_pipeline").orderBy("name").execute()).toEqual(oldLedger);
+      expect(upgraded.results?.map((r) => r.migrationName)).toEqual(["009_history_pipeline", "010_history_plan_retries"]);
+      expect(await upgradeDb.selectFrom("kysely_migration").selectAll().where("name", "not in", ["009_history_pipeline", "010_history_plan_retries"]).orderBy("name").execute()).toEqual(oldLedger);
       expect(await upgradeDb.selectFrom("backfill_plans").select(["workflow_version", "idempotency_key", "request_hash"])
         .where("id", "=", plan.id).executeTakeFirstOrThrow()).toEqual({ workflow_version: 0, idempotency_key: null, request_hash: null });
       expect(await upgradeDb.selectFrom("backfill_plan_items").select(["job_id", "raw_ready", "aggregation_job_id", "aggregation_status", "aggregation_error"])

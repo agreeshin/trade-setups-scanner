@@ -1,6 +1,7 @@
-import { useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import { apiFetch } from "../lib/platform-api";
-import { clearPendingHistoryCommand, readPendingHistoryCommand, savePendingHistoryCommand,
+import { randomRequestId } from "../lib/utils";
+import { canRetryFailedHistoryPlan, clearPendingHistoryCommand, readPendingHistoryCommand, savePendingHistoryCommand,
   type BackfillPipeline, type BackfillPlanItemsPage, type BackfillPlanRow, type PendingHistoryCommand } from "../lib/history-api";
 import { Alert } from "../components/ui/alert";
 import { Badge } from "../components/ui/badge";
@@ -164,11 +165,26 @@ export function HistoryPage() {
   const [error, setError] = useState<string | null>(null);
   const [message, setMessage] = useState<string | null>(null);
   const [detailPlanId, setDetailPlanId] = useState<number | null>(null);
+  const retryInFlight = useRef<number | null>(null);
+  const retryRequest = useRef<AbortController | null>(null);
+  const [retryBusyPlan, setRetryBusyPlan] = useState<number | null>(null);
+  const [retryError, setRetryError] = useState<{ planId: number; detail: string } | null>(null);
+  // At most one compact acknowledged DTO, released/replaced on the next retry
+  // or unmount. Show the actual returned child even before a stale list catches up.
+  const [acceptedRetry, setAcceptedRetry] = useState<BackfillPlanRow | null>(null);
+  useEffect(() => () => { retryRequest.current?.abort(); }, []);
   const [pendingHistory, setPendingHistory] = useState<{ command: PendingHistoryCommand | null; error: string | null }>(() => {
     try { return { command: readPendingHistoryCommand(), error: null }; }
     catch (cause) { return { command: null, error: errorText(cause) }; }
   });
   const instruments = catalog.kind === "ready" ? catalog.data.instruments : [];
+  const listedPlans = plans.kind === "ready" ? plans.data.plans : [];
+  const displayedPlans = (acceptedRetry && !listedPlans.some((plan) => plan.id === acceptedRetry.id)
+    ? [acceptedRetry, ...listedPlans].sort((a, b) => b.id - a.id) : listedPlans)
+    .map((plan) => acceptedRetry?.retryOfPlanId === plan.id
+      ? { ...plan, retryPlanId: acceptedRetry.id, retryEligible: false } : plan);
+  const unconfirmedRetryError = retryError && !displayedPlans.some((plan) => plan.id === retryError.planId && plan.retryPlanId != null)
+    ? retryError : null;
   const selected = instruments.find((instrument) => String(instrument.id) === instrumentId);
   const target = targets.kind === "ready" ? targets.data.targets.find((item) => item.instrumentId === selected?.id) : undefined;
   const pickedInstruments = [...new Set(symbols.split(/[\s,;]+/).filter(Boolean))]
@@ -286,13 +302,31 @@ export function HistoryPage() {
     } catch (cause) { setError(errorText(cause)); }
     finally { setBusy(false); }
   }
+  async function retryFailedHistory(plan: BackfillPlanRow) {
+    if (retryInFlight.current !== null) return;
+    retryInFlight.current = plan.id; setRetryBusyPlan(plan.id); setRetryError(null); setMessage(null);
+    const controller = new AbortController(); retryRequest.current = controller;
+    try {
+      const response = await apiFetch(`/v1/history/backfill-plans/${plan.id}/retry-failed`, {
+        method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({}), signal: controller.signal,
+      });
+      const payload = await response.json() as { plan?: BackfillPlanRow; created?: boolean; error?: string };
+      if (!response.ok || !payload.plan || !Number.isSafeInteger(payload.plan.id) || payload.plan.id < 1
+        || payload.plan.retryOfPlanId !== plan.id || typeof payload.created !== "boolean") {
+        throw new Error(payload.error ?? `HTTP ${response.status}: подтверждение повтора некорректно`);
+      }
+      setAcceptedRetry(payload.plan); setDetailPlanId(payload.plan.id); setRevision((value) => value + 1);
+      setMessage(`${payload.created ? "Создан" : "Найден ранее принятый"} повтор #${payload.plan.id} ошибок плана #${plan.id}: ${payload.plan.counts.total} инструментов. Исходные ошибки сохранены; готовый raw повторно не загружается.`);
+    } catch (cause) { setRetryError({ planId: plan.id, detail: errorText(cause) }); }
+    finally { retryRequest.current = null; retryInFlight.current = null; setRetryBusyPlan(null); }
+  }
   function enqueue(event: FormEvent<HTMLFormElement>) {
     event.preventDefault(); setError(null); setMessage(null);
     try {
       if (pendingHistory.command || pendingHistory.error) throw new Error("Сначала повторите неподтверждённую команду или явно выберите новую.");
       if (pickedInstruments.length === 0) throw new Error("Выберите хотя бы один инструмент: вручную, импортом CSV или текущим листингом.");
       const range = replayRange(from, to);
-      void sendHistory({ instrumentIds: pickedInstruments.map((instrument) => instrument.id).sort((a, b) => a - b), ...range, idempotencyKey: crypto.randomUUID() });
+      void sendHistory({ instrumentIds: pickedInstruments.map((instrument) => instrument.id).sort((a, b) => a - b), ...range, idempotencyKey: randomRequestId() });
     } catch (cause) { setError(errorText(cause)); }
   }
   function newHistoryIntent() {
@@ -305,7 +339,7 @@ export function HistoryPage() {
     <PageSidebar label="Разделы «История и сбор»" items={HISTORY_TABS} value={tab} onValueChange={setTab}>
     {jobs.kind === "unreachable" && <Alert variant="destructive" role="alert">Статус массовых загрузок неизвестен ({jobs.detail}). Это не означает, что загрузок нет.</Alert>}
     {plans.kind === "unreachable" && <Alert variant="destructive" role="alert">Планы загрузки неизвестны ({plans.detail}). Это не означает, что планов нет.</Alert>}
-    {plans.kind === "ready" && <HistoryPlanActivity plans={plans.data.plans} />}
+    {plans.kind === "ready" && <HistoryPlanActivity plans={displayedPlans} />}
     {activePlans.length > 0 && <p role="status" className="text-sm text-muted-foreground">Активных планов загрузки: {activePlans.length}. Инструментов ожидают освобождения лимитов очереди: {pendingPlanItems}.</p>}
     {counts !== null && (activeJobs > 0
       ? <Alert variant="info" role="status">Идёт массовая загрузка истории: активных заданий {activeJobs} (в очереди {counts.queued}, выполняется {counts.running}, запрошена отмена {counts.cancel_requested}). Статус хранится на сервере и виден после перезагрузки страницы.</Alert>
@@ -318,6 +352,7 @@ export function HistoryPage() {
       <div className="mt-2 flex flex-wrap gap-2">{pendingHistory.command && <Button disabled={busy} variant="outline" onClick={() => { if (pendingHistory.command) void sendHistory(pendingHistory.command); }}>Повторить неподтверждённую команду</Button>}<Button disabled={busy} variant="outline" onClick={newHistoryIntent}>Новая команда вместо повтора</Button></div>
     </Alert>}
     {error && <Alert variant="destructive" role="alert">{error}</Alert>}
+    {unconfirmedRetryError && <Alert variant="destructive" role="alert">Повтор ошибок плана #{unconfirmedRetryError.planId} не подтверждён: {unconfirmedRetryError.detail}. Новая явная отправка вернёт уже принятый повтор, если ответ был потерян.</Alert>}
     {message && <Alert variant="success" role="status">{message}</Alert>}
 
     <PageSidebarPanel value="upload" lazy><section className="grid gap-3" aria-labelledby="upload-heading">
@@ -335,17 +370,23 @@ export function HistoryPage() {
         <p className="text-sm text-muted-foreground">Выбрано инструментов: {pickedInstruments.length}.</p>
         <div><Button type="submit" disabled={busy || pickedInstruments.length === 0 || pendingHistory.command !== null || pendingHistory.error !== null}>Создать план загрузки ({pickedInstruments.length})</Button></div>
       </form>
-      {plans.kind === "ready" && plans.data.plans.length > 0 && <div className="overflow-x-auto"><Table>
+      {displayedPlans.length > 0 && <div className="overflow-x-auto"><Table>
         <caption className="text-left text-muted-foreground">Планы загрузки</caption>
         <TableHeader><TableRow><TableHead>План</TableHead><TableHead>Диапазон</TableHead><TableHead>Постановка инструментов</TableHead><TableHead>Инструментов: назначено / ждёт / ошибки</TableHead><TableHead numeric>Активных raw-заданий</TableHead><TableHead>Обработка raw → HTF</TableHead><TableHead>Действие</TableHead></TableRow></TableHeader>
-        <TableBody>{plans.data.plans.map((plan) => <TableRow key={plan.id}>
-          <TableCell className="font-medium">#{plan.id}</TableCell>
+        <TableBody>{displayedPlans.map((plan) => <TableRow key={plan.id}>
+          <TableCell className="font-medium">#{plan.id}{plan.retryOfPlanId != null && <p className="text-xs">Повтор ошибок плана #{plan.retryOfPlanId}</p>}</TableCell>
           <TableCell>{localTime(plan.fromUnix)} – {localTime(plan.toUnix)}</TableCell>
           <TableCell><Badge variant={plan.status === "active" ? "info" : plan.status === "completed" ? "success" : "neutral"}>{plan.status === "active" ? "активен" : plan.status === "completed" ? "постановка завершена" : "отменён"}</Badge></TableCell>
           <TableCell numeric>{plan.counts.enqueued} / {plan.counts.pending} / {plan.counts.failed}</TableCell>
           <TableCell numeric>{plan.activeJobs}</TableCell>
           <TableCell><section aria-label={`Прогресс плана ${plan.id}`}><PipelineProgress pipeline={plan.pipeline} /></section></TableCell>
-          <TableCell><div className="flex flex-wrap gap-2"><Button variant="outline" size="sm" onClick={() => setDetailPlanId((current) => current === plan.id ? null : plan.id)}>Инструменты плана {plan.id}</Button>{(plan.status === "active" || plan.pipeline?.status === "pending" || plan.pipeline?.status === "running") && <Button variant="outline" size="sm" disabled={busy} onClick={() => { void mutation(`/v1/history/backfill-plans/${plan.id}/cancel`, {}, "POST", `Отмена плана #${plan.id} запрошена: прекращается его потребность в raw/HTF. Сохранённая история и работа других планов/live не удаляются.`); }}>Отменить план {plan.id}</Button>}</div></TableCell>
+          <TableCell><div className="flex flex-wrap gap-2"><Button variant="outline" size="sm" onClick={() => setDetailPlanId((current) => current === plan.id ? null : plan.id)}>Инструменты плана {plan.id}</Button>
+            {plan.retryPlanId != null && <Button variant="outline" size="sm" onClick={() => setDetailPlanId(plan.retryPlanId!)}>Повтор #{plan.retryPlanId}</Button>}
+            {canRetryFailedHistoryPlan(plan) && <Button variant="outline" size="sm" disabled={busy || retryBusyPlan !== null}
+              aria-label={`Повторить ошибки плана ${plan.id} (${plan.failedInstruments ?? 0})`} onClick={() => { void retryFailedHistory(plan); }}>
+              {retryBusyPlan === plan.id ? "Отправка повтора…" : `Повторить ошибки (${plan.failedInstruments ?? 0})`}</Button>}
+            {(plan.status === "active" || plan.pipeline?.status === "pending" || plan.pipeline?.status === "running") && <Button variant="outline" size="sm" disabled={busy || retryBusyPlan !== null} onClick={() => { void mutation(`/v1/history/backfill-plans/${plan.id}/cancel`, {}, "POST", `Отмена плана #${plan.id} запрошена: прекращается его потребность в raw/HTF. Сохранённая история и работа других планов/live не удаляются.`); }}>Отменить план {plan.id}</Button>}
+          </div></TableCell>
         </TableRow>)}</TableBody>
       </Table></div>}
       {detailPlanId !== null && <PlanItems key={detailPlanId} planId={detailPlanId} revision={revision} instruments={instruments} active={tab === "upload"} />}

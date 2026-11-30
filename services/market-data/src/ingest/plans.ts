@@ -17,6 +17,9 @@ export interface BackfillPlanRequest {
   idempotencyKey?: string;
 }
 export class BackfillPlanConflict extends Error {}
+export class BackfillPlanRetryError extends Error {
+  constructor(readonly code: string, readonly statusCode: 403 | 404 | 409) { super(code); }
+}
 export interface BackfillPlanCounts { total: number; pending: number; enqueued: number; failed: number; cancelled: number }
 export const RAW_PHASE_STATUSES = ["pending", "throttled", "queued", "running", "cancel_requested", "done", "failed", "cancelled"] as const;
 export const HTF_PHASE_STATUSES = ["waiting_raw", "pending", "throttled", "queued", "running", "done", "failed", "cancelled"] as const;
@@ -35,6 +38,10 @@ export interface BackfillPlan {
   id: number; fromTs: Date; toTs: Date; status: string; requestedBy: string;
   createdAt: Date; updatedAt: Date; counts: BackfillPlanCounts; activeJobs: number;
   pipeline: BackfillPipeline | null;
+  retryOfPlanId: number | null;
+  retryPlanId: number | null;
+  retryEligible: boolean;
+  failedInstruments: number;
 }
 type PlanRow = Selectable<BackfillPlansTable>;
 const PAGE = 64;
@@ -71,6 +78,46 @@ export async function createBackfillPlan(
   });
   await topUpBackfillPlans(db, limits, planId, aggregationLimits);
   return planId;
+}
+
+/** An explicit new demand, never a reset of the original failed links/jobs.
+ * The parent row and unique FK serialize even callers with different request
+ * IDs. Admission remains outside this short metadata transaction. */
+export async function retryFailedBackfillPlan(
+  db: Kysely<MarketDataDB>, parentId: number, requestedBy: string,
+  limits = DEFAULT_BACKFILL_ADMISSION_LIMITS, aggregationLimits = DEFAULT_AGGREGATION_LIMITS,
+): Promise<{ planId: number; created: boolean }> {
+  const result = await db.transaction().execute(async (tx) => {
+    const parent = await tx.selectFrom("backfill_plans").selectAll().where("id", "=", parentId).forUpdate().executeTakeFirst();
+    if (!parent) throw new BackfillPlanRetryError("plan_not_found", 404);
+    if (parent.requested_by !== requestedBy) throw new BackfillPlanRetryError("plan_forbidden", 403);
+    // Return the accepted child before current eligibility: its completion or
+    // cancellation, or a lost ACK, must never create another retry set.
+    const accepted = await tx.selectFrom("backfill_plans").select("id").where("retry_of_plan_id", "=", parentId).executeTakeFirst();
+    if (accepted) return { planId: accepted.id, created: false };
+    const state = await getBackfillPlan(tx, parentId);
+    if (!state?.retryEligible) throw new BackfillPlanRetryError("retry_not_available", 409);
+    const projected = await sql<ItemState>`SELECT * FROM (${itemStates()}) s WHERE plan_id=${parentId} ORDER BY instrument_id`.execute(tx);
+    const failed = projected.rows.filter((item) => item.raw_status !== "cancelled" && item.htf_status !== "cancelled"
+      && (item.raw_status === "failed" || item.htf_status === "failed"));
+    if (!failed.length || failed.length > 1000) throw new Error("Invalid failed history instrument set");
+    const hasRawWork = failed.some((item) => item.raw_status !== "done");
+    const child = await tx.insertInto("backfill_plans").values({
+      from_ts: parent.from_ts, to_ts: parent.to_ts, status: hasRawWork ? "active" : "completed", requested_by: requestedBy,
+      workflow_version: 1, retry_of_plan_id: parentId, idempotency_key: null,
+      request_hash: createHash("sha256").update(JSON.stringify([failed.map((item) => item.instrument_id), parent.from_ts.toISOString(), parent.to_ts.toISOString()])).digest("hex"),
+    }).returning("id").executeTakeFirstOrThrow();
+    await tx.insertInto("backfill_plan_items").values(failed.map((item) => ({
+      plan_id: child.id, instrument_id: item.instrument_id,
+      // HTF-only failures reuse the proven saved raw stage, with no new raw
+      // interest/refetch. Raw failures use the ordinary only-missing planner.
+      status: item.raw_status === "done" ? "enqueued" as const : "pending" as const,
+      raw_ready: item.raw_status === "done", aggregation_status: item.raw_status === "done" ? "pending" as const : "waiting_raw" as const,
+    }))).execute();
+    return { planId: child.id, created: true };
+  });
+  await topUpBackfillPlans(db, limits, result.planId, aggregationLimits);
+  return result;
 }
 
 /** One bounded dispatch page; pending items remain durable and rotate fairly
@@ -237,6 +284,8 @@ export async function listBackfillPlans(db: Kysely<MarketDataDB>): Promise<Backf
 }
 async function attachItemStats(db: Kysely<MarketDataDB>, plans: PlanRow[]): Promise<BackfillPlan[]> {
   if (!plans.length) return [];
+  const retries = await db.selectFrom("backfill_plans").select(["id", "retry_of_plan_id"])
+    .where("retry_of_plan_id", "in", plans.map((plan) => plan.id)).execute();
   const groups = await sql<{ plan_id: number; dispatch_status: keyof Omit<BackfillPlanCounts, "total">; raw_status: RawStatus; htf_status: HtfStatus; n: number; active: number }>`
     SELECT plan_id,dispatch_status,raw_status,htf_status,count(*)::int n,
       (count(*) FILTER (WHERE raw_job_status IN ('queued','running','cancel_requested')))::int active FROM (${itemStates()}) s
@@ -245,11 +294,13 @@ async function attachItemStats(db: Kysely<MarketDataDB>, plans: PlanRow[]): Prom
     const counts: BackfillPlanCounts = { total: 0, pending: 0, enqueued: 0, failed: 0, cancelled: 0 };
     const raw = Object.fromEntries(RAW_PHASE_STATUSES.map((s) => [s, 0])) as BackfillPipeline["raw"];
     const htf = Object.fromEntries(HTF_PHASE_STATUSES.map((s) => [s, 0])) as BackfillPipeline["htf"];
-    let completedInstruments = 0, activeJobs = 0;
+    let completedInstruments = 0, activeJobs = 0, failedInstruments = 0;
     for (const row of groups.rows.filter((r) => r.plan_id === plan.id)) {
       counts.total += row.n; counts[row.dispatch_status] += row.n; raw[row.raw_status] += row.n; htf[row.htf_status] += row.n;
       activeJobs += row.active;
       if (row.raw_status === "done" && row.htf_status === "done") completedInstruments += row.n;
+      if (row.raw_status !== "cancelled" && row.htf_status !== "cancelled"
+        && (row.raw_status === "failed" || row.htf_status === "failed")) failedInstruments += row.n;
     }
     const outstanding = htf.waiting_raw + htf.pending + htf.throttled + htf.queued + htf.running;
     const pipeline: BackfillPipeline | null = plan.workflow_version !== 1 ? null : {
@@ -257,8 +308,14 @@ async function attachItemStats(db: Kysely<MarketDataDB>, plans: PlanRow[]): Prom
         : outstanding ? (counts.pending === counts.total ? "pending" : "running") : htf.failed ? "failed" : "cancelled",
       totalInstruments: counts.total, completedInstruments, timeframes: TIMEFRAMES, raw, htf,
     };
+    const retryPlanId = retries.find((retry) => retry.retry_of_plan_id === plan.id)?.id ?? null;
+    const rawOutstanding = raw.pending + raw.throttled + raw.queued + raw.running + raw.cancel_requested;
     return { id: plan.id, fromTs: plan.from_ts, toTs: plan.to_ts, status: plan.status, requestedBy: plan.requested_by,
-      createdAt: plan.created_at, updatedAt: plan.updated_at, counts, activeJobs, pipeline };
+      createdAt: plan.created_at, updatedAt: plan.updated_at, counts, activeJobs, pipeline,
+      retryOfPlanId: plan.retry_of_plan_id, retryPlanId, failedInstruments,
+      retryEligible: plan.status === "completed" && pipeline?.status === "failed" && failedInstruments > 0
+        && outstanding === 0 && rawOutstanding === 0 && activeJobs === 0 && retryPlanId === null,
+    };
   });
 }
 async function finalizeDrainedPlan(db: Kysely<MarketDataDB>, planId: number): Promise<void> {

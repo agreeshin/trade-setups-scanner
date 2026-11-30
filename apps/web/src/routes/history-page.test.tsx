@@ -21,6 +21,14 @@ const pipeline: BackfillPipeline = { version: 1, status: "running", totalInstrum
   raw: { pending: 0, throttled: 0, queued: 0, running: 0, cancel_requested: 0, done: 850, failed: 0, cancelled: 0 },
   htf: { waiting_raw: 0, pending: 10, throttled: 5, queued: 0, running: 0, done: 834, failed: 1, cancelled: 0 } };
 const pipelinePlan: BackfillPlanRow = { ...planFixture, status: "completed", counts: { total: 850, pending: 0, enqueued: 850, failed: 0, cancelled: 0 }, activeJobs: 0, pipeline };
+const failedPlan: BackfillPlanRow = { ...pipelinePlan, retryOfPlanId: null, retryPlanId: null, retryEligible: true, failedInstruments: 2,
+  pipeline: { ...pipeline, status: "failed", completedInstruments: 848,
+    htf: { waiting_raw: 0, pending: 0, throttled: 0, queued: 0, running: 0, done: 848, failed: 2, cancelled: 0 } } };
+const retryPlan: BackfillPlanRow = { ...failedPlan, id: 9, retryOfPlanId: 5, retryEligible: false, failedInstruments: 0,
+  counts: { total: 2, pending: 0, enqueued: 2, failed: 0, cancelled: 0 },
+  pipeline: { ...pipeline, status: "running", totalInstruments: 2, completedInstruments: 0,
+    raw: { ...pipeline.raw, done: 2 },
+    htf: { waiting_raw: 0, pending: 2, throttled: 0, queued: 0, running: 0, done: 0, failed: 0, cancelled: 0 } } };
 const coverageSummary = {
   instruments: [
     { instrumentId: 1, exchange: "bybit", category: "linear", symbol: "BTCUSDT", status: "active", firstMinuteUnix: 1767225600, lastMinuteUnix: 1767312000, totalCandles: 1440, missingMinutes: 5, verifiedMinutes: 2 },
@@ -29,12 +37,19 @@ const coverageSummary = {
   ],
 };
 
-function stubFetch(options: { counts?: typeof emptyCounts; plans?: BackfillPlanRow[]; summaries?: unknown; historyResponses?: ("lost" | "conflict" | "invalid_ack" | "ack")[]; itemsPages?: Record<string, BackfillPlanItemsPage>; itemsError?: boolean } = {}) {
+function stubFetch(options: { instruments?: typeof catalog.instruments; counts?: typeof emptyCounts; plans?: BackfillPlanRow[]; summaries?: unknown; historyResponses?: ("lost" | "conflict" | "invalid_ack" | "ack")[]; retryResponses?: ("lost" | "conflict" | "invalid_ack" | "ack")[]; retryPlans?: BackfillPlanRow[]; itemsPages?: Record<string, BackfillPlanItemsPage>; itemsError?: boolean } = {}) {
   const posts: { url: string; body: unknown }[] = [];
   vi.stubGlobal("fetch", vi.fn((url: string, init?: RequestInit) => {
     const path = url.replace(/^https?:\/\/[^/]+/, "");
     if (init?.method === "POST") {
       posts.push({ url: path, body: typeof init.body === "string" ? (JSON.parse(init.body) as unknown) : null });
+      if (path.endsWith("/retry-failed")) {
+        const attempt = posts.filter((post) => post.url.endsWith("/retry-failed")).length - 1;
+        const outcome = options.retryResponses?.[attempt] ?? "ack";
+        if (outcome === "lost") return Promise.reject(new Error("Retry ACK lost"));
+        if (outcome === "conflict") return Promise.resolve(new Response(JSON.stringify({ error: "retry_not_available" }), { status: 409 }));
+        return Promise.resolve(new Response(JSON.stringify({ plan: outcome === "invalid_ack" ? {} : options.retryPlans?.[attempt] ?? retryPlan, created: attempt === 0 }), { status: 202 }));
+      }
       if (path === "/v1/history/backfill-plans") {
         const attempt = posts.filter((post) => post.url === path).length - 1;
         const outcome = options.historyResponses?.[attempt] ?? "ack";
@@ -51,12 +66,12 @@ function stubFetch(options: { counts?: typeof emptyCounts; plans?: BackfillPlanR
       if (path === "/v1/history/collection-targets") return Promise.resolve(new Response(JSON.stringify({ updated: 2, enabled: true }), { status: 200 }));
       return Promise.resolve(new Response(JSON.stringify({}), { status: 200 }));
     }
-    if (path === "/v1/instruments") return Promise.resolve(new Response(JSON.stringify(catalog), { status: 200 }));
+    if (path === "/v1/instruments") return Promise.resolve(new Response(JSON.stringify(options.instruments ? { instruments: options.instruments } : catalog), { status: 200 }));
     if (path === "/v1/history/instruments/coverage-summary") return Promise.resolve(new Response(JSON.stringify(options.summaries ?? coverageSummary), { status: 200 }));
-    if (path === "/v1/history/instruments/listing") return Promise.resolve(new Response(JSON.stringify({ instruments: catalog.instruments.slice(0, 2) }), { status: 200 }));
+    if (path === "/v1/history/instruments/listing") return Promise.resolve(new Response(JSON.stringify({ instruments: options.instruments ?? catalog.instruments.slice(0, 2) }), { status: 200 }));
     if (path === "/v1/history/backfill-jobs") return Promise.resolve(new Response(JSON.stringify({ jobs: [], nextBeforeId: null, counts: options.counts ?? emptyCounts }), { status: 200 }));
     if (path === "/v1/history/backfill-plans") return Promise.resolve(new Response(JSON.stringify({ plans: options.plans ?? [] }), { status: 200 }));
-    if (path.startsWith("/v1/history/backfill-plans/5/items?")) {
+    if (/^\/v1\/history\/backfill-plans\/\d+\/items\?/.test(path)) {
       const cursor = new URL(path, "http://fixture").searchParams.get("afterInstrumentId") ?? "0";
       return Promise.resolve(new Response(JSON.stringify(options.itemsPages?.[cursor] ?? { items: [], nextAfterInstrumentId: null }), { status: options.itemsError ? 503 : 200 }));
     }
@@ -107,6 +122,41 @@ it("imports the bybit listing, keeps the list editable and submits one confirmed
   expect(plan.body.fromUnix).toBe(Date.parse("2025-12-31T19:00:00Z") / 1000);
   expect(plan.body.toUnix).toBe(Date.parse("2026-01-01T19:00:00Z") / 1000);
   expect((posts[0]!.body as { idempotencyKey: string }).idempotencyKey).toMatch(/^[A-Za-z0-9._:-]{1,128}$/);
+});
+
+it("creates the full 844-instrument plan without randomUUID and retains its fallback identity after lost ACK", async () => {
+  applyInterfaceSettings({ ...DEFAULT_INTERFACE_SETTINGS, timezone: "UTC" });
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(new Date("2026-12-01T12:00:00Z"));
+  const getRandomValues = vi.fn(crypto.getRandomValues.bind(crypto));
+  vi.stubGlobal("crypto", { getRandomValues });
+  const instruments = Array.from({ length: 844 }, (_, index) => ({ ...catalog.instruments[0]!, id: index + 1, symbol: `COIN${index + 1}USDT` }));
+  const posts = stubFetch({ instruments, historyResponses: ["lost", "ack"] });
+  const view = render(<HistoryPage />);
+  await screen.findByText(/Выбрано инструментов: 0/);
+  await userEvent.click(screen.getByRole("button", { name: "Импортировать текущий листинг Bybit (линейные USDT perpetual)" }));
+  await screen.findByText(/Выбрано инструментов: 844/);
+  fireEvent.change(screen.getByLabelText("Начало загрузки"), { target: { value: "2026-05-31T00:00" } });
+  fireEvent.change(screen.getByLabelText("Конец загрузки"), { target: { value: "2026-11-30T00:00" } });
+  fireEvent.change(screen.getByLabelText("Конец загрузки"), { target: { value: "2026-11-30T12:00" } });
+  await userEvent.click(screen.getByRole("button", { name: "Создать план загрузки (844)" }));
+  expect(screen.queryByText("crypto.randomUUID is not a function")).not.toBeInTheDocument();
+  expect(await screen.findByText("ACK lost")).toBeInTheDocument();
+  expect(posts).toHaveLength(1);
+  expect(posts[0]).toEqual({ url: "/v1/history/backfill-plans", body: {
+    instrumentIds: instruments.map((instrument) => instrument.id),
+    fromUnix: Date.parse("2026-05-31T00:00:00Z") / 1000,
+    toUnix: Date.parse("2026-11-30T12:00:00Z") / 1000,
+    idempotencyKey: expect.stringMatching(/^[0-9a-f]{32}$/) as unknown,
+  } });
+  expect(getRandomValues).toHaveBeenCalledTimes(1);
+  view.unmount(); render(<HistoryPage />);
+  await userEvent.click(screen.getByRole("button", { name: "Повторить неподтверждённую команду" }));
+  await screen.findByText(/Создан план загрузки #5/);
+  expect(posts).toHaveLength(2);
+  expect(posts[1]).toEqual(posts[0]);
+  expect(getRandomValues).toHaveBeenCalledTimes(1);
+  expect(sessionStorage.getItem(PENDING_HISTORY_COMMAND_KEY)).toBeNull();
 });
 
 it("shows durable raw-done / HTF-pending, throttled and failed counters over all 850 items on every tab and reload", async () => {
@@ -164,6 +214,86 @@ it("can cancel the plan while HTF is outstanding after raw dispatch completed", 
   await userEvent.click(await screen.findByRole("button", { name: "Отменить план 5" }));
   expect(await screen.findByText(/Отмена плана #5 запрошена/)).toBeInTheDocument();
   expect(posts.map((post) => post.url)).toEqual(["/v1/history/backfill-plans/5/cancel"]);
+});
+
+it("offers retry only for a terminal failed full workflow, never raw-dispatch completion or cancelled/legacy/healthy plans", async () => {
+  const inProgress = { ...pipelinePlan, id: 4, retryEligible: true, failedInstruments: 1 };
+  stubFetch({ plans: [inProgress, { ...failedPlan, id: 6, status: "cancelled" }, { ...failedPlan, id: 7, pipeline: null },
+    { ...failedPlan, id: 8, pipeline: { ...failedPlan.pipeline!, status: "done" } }, failedPlan] });
+  render(<HistoryPage />);
+  expect(await screen.findByRole("button", { name: "Повторить ошибки плана 5 (2)" })).toBeInTheDocument();
+  expect(screen.getAllByRole("button", { name: /Повторить ошибки/ })).toHaveLength(1);
+});
+
+it("posts one server-selected retry command and shows the returned child even while the plan list remains stale", async () => {
+  const posts = stubFetch({ plans: [failedPlan] }); render(<HistoryPage />);
+  await userEvent.click(await screen.findByRole("button", { name: "Повторить ошибки плана 5 (2)" }));
+  expect(await screen.findByText("Повтор ошибок плана #5")).toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "Повтор #9" })).toBeInTheDocument();
+  expect(screen.getByRole("region", { name: "Прогресс плана 9" })).toHaveTextContent("Обработано 0 из 2");
+  expect(screen.queryByRole("button", { name: /Повторить ошибки/ })).not.toBeInTheDocument();
+  expect(posts).toEqual([{ url: "/v1/history/backfill-plans/5/retry-failed", body: {} }]);
+  expect(await screen.findByRole("region", { name: "Инструменты плана 9" })).toBeInTheDocument();
+});
+
+it("keeps retry explicit after lost ACK/reload and does not depend on edited history form dates", async () => {
+  const posts = stubFetch({ plans: [failedPlan], retryResponses: ["lost", "ack"] });
+  const view = render(<HistoryPage />); await userEvent.click(await screen.findByRole("button", { name: /Повторить ошибки плана 5/ }));
+  expect(await screen.findByRole("alert")).toHaveTextContent("Retry ACK lost");
+  expect(screen.queryByText("Повтор ошибок плана #5")).not.toBeInTheDocument();
+  view.unmount(); render(<HistoryPage />); await screen.findByRole("button", { name: /Повторить ошибки плана 5/ });
+  expect(posts).toHaveLength(1);
+  fireEvent.change(screen.getByLabelText("Начало загрузки"), { target: { value: "2020-01-01T00:00" } });
+  await userEvent.click(screen.getByRole("button", { name: /Повторить ошибки плана 5/ }));
+  await screen.findByText("Повтор ошибок плана #5");
+  expect(posts).toEqual(Array.from({ length: 2 }, () => ({ url: "/v1/history/backfill-plans/5/retry-failed", body: {} })));
+});
+
+it.each(["conflict", "invalid_ack"] as const)("does not show a successful retry for %s", async (outcome) => {
+  const posts = stubFetch({ plans: [failedPlan], retryResponses: [outcome] }); render(<HistoryPage />);
+  await userEvent.click(await screen.findByRole("button", { name: /Повторить ошибки плана 5/ }));
+  expect(await screen.findByRole("alert")).toHaveTextContent("Повтор ошибок плана #5 не подтверждён");
+  expect(screen.queryByText("Повтор ошибок плана #5")).not.toBeInTheDocument(); expect(posts).toHaveLength(1);
+});
+
+it("removes an uncertain ACK banner when a later saved read confirms the accepted child without another POST", async () => {
+  const plans = [failedPlan]; const posts = stubFetch({ plans, retryResponses: ["lost"] }); render(<HistoryPage />);
+  await userEvent.click(await screen.findByRole("button", { name: /Повторить ошибки плана 5/ }));
+  expect(await screen.findByRole("alert")).toHaveTextContent("Retry ACK lost");
+  plans.splice(0, 1, { ...failedPlan, retryEligible: false, retryPlanId: 9 }, retryPlan);
+  await userEvent.click(screen.getByRole("tab", { name: "Текущий сбор свечей" }));
+  await userEvent.click(screen.getByRole("button", { name: "Обновить историю" }));
+  await userEvent.click(screen.getByRole("tab", { name: "Загрузка истории" }));
+  expect(await screen.findByRole("button", { name: "Повтор #9" })).toBeInTheDocument();
+  expect(screen.queryByRole("alert")).not.toBeInTheDocument(); expect(posts).toHaveLength(1);
+});
+
+it("blocks parallel clicks and aborts the finite retry request on unmount", async () => {
+  stubFetch({ plans: [failedPlan] });
+  const fetch = vi.mocked(globalThis.fetch); const original = fetch.getMockImplementation()!;
+  let command: RequestInit | undefined, requests = 0;
+  fetch.mockImplementation((input, init) => {
+    if (typeof input === "string" && input.endsWith("/retry-failed")) {
+      requests++; command = init; return new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")), { once: true });
+      });
+    }
+    return original(input, init);
+  });
+  const view = render(<HistoryPage />); const button = await screen.findByRole("button", { name: /Повторить ошибки плана 5/ });
+  fireEvent.click(button); fireEvent.click(button); expect(requests).toBe(1); expect(button).toBeDisabled();
+  view.unmount(); expect(command?.signal?.aborted).toBe(true);
+});
+
+it("links an accepted parent after reload and permits a new explicit retry only from its failed child", async () => {
+  const child = { ...failedPlan, id: 9, retryOfPlanId: 5 };
+  const grandchild = { ...retryPlan, id: 10, retryOfPlanId: 9 };
+  const posts = stubFetch({ plans: [{ ...failedPlan, retryEligible: false, retryPlanId: 9 }, child], retryPlans: [grandchild] });
+  render(<HistoryPage />); expect(await screen.findByRole("button", { name: "Повтор #9" })).toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: /Повторить ошибки плана 5/ })).not.toBeInTheDocument();
+  await userEvent.click(screen.getByRole("button", { name: /Повторить ошибки плана 9/ }));
+  expect(await screen.findByText("Повтор ошибок плана #9")).toBeInTheDocument();
+  expect(posts).toEqual([{ url: "/v1/history/backfill-plans/9/retry-failed", body: {} }]);
 });
 
 it("pages per-plan instrument details without accumulating earlier records or creating work", async () => {

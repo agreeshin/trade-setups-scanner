@@ -11,6 +11,10 @@ export interface BackfillPipeline {
 }
 export interface BackfillPlanRow {
   id: number; fromUnix: number; toUnix: number; status: "active" | "completed" | "cancelled";
+  retryOfPlanId?: number | null;
+  retryPlanId?: number | null;
+  retryEligible?: boolean;
+  failedInstruments?: number;
   counts: { total: number; pending: number; enqueued: number; failed: number; cancelled: number };
   activeJobs: number; createdAt: string; updatedAt: string;
   pipeline?: BackfillPipeline | null;
@@ -22,6 +26,15 @@ export interface BackfillPlanItemsPage {
     aggregationCursorUnix: number | null;
   }[];
   nextAfterInstrumentId: number | null;
+}
+
+export function canRetryFailedHistoryPlan(plan: BackfillPlanRow): boolean {
+  const pipeline = plan.pipeline;
+  if (!plan.retryEligible || plan.retryPlanId || plan.status !== "completed" || pipeline?.status !== "failed"
+    || pipeline.version !== 1 || !plan.failedInstruments || plan.activeJobs !== 0) return false;
+  const rawOutstanding = pipeline.raw.pending + pipeline.raw.throttled + pipeline.raw.queued + pipeline.raw.running + pipeline.raw.cancel_requested;
+  const htfOutstanding = pipeline.htf.waiting_raw + pipeline.htf.pending + pipeline.htf.throttled + pipeline.htf.queued + pipeline.htf.running;
+  return rawOutstanding === 0 && htfOutstanding === 0;
 }
 export interface PendingHistoryCommand {
   instrumentIds: number[]; fromUnix: number; toUnix: number; idempotencyKey: string;
