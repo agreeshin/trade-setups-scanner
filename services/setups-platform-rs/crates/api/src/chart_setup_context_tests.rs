@@ -397,6 +397,90 @@ fn identity_catalog_requires_one_exact_triple_and_unconflicted_bounded_ids() {
 }
 
 #[tokio::test]
+async fn postgres_fixed_live_writer_round_trips_saved_context_without_fallback() {
+    use setups_domain::{AlgorithmParams, SetupDetails, SpikeParams, SpikeSetup};
+    use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+    let Ok(url) = std::env::var("TEST_DATABASE_URL") else {
+        eprintln!("TEST_DATABASE_URL absent; isolated writer/reader round-trip skipped");
+        return;
+    };
+    let options: PgConnectOptions = url.parse().unwrap();
+    assert!(
+        options
+            .get_database()
+            .is_some_and(|db| db.ends_with("_test"))
+    );
+    assert!(matches!(
+        options.get_host(),
+        "127.0.0.1" | "localhost" | "::1"
+    ));
+    let admin = PgPoolOptions::new()
+        .max_connections(2)
+        .connect_with(options.clone())
+        .await
+        .unwrap();
+    let name = format!(
+        "chart_writer_{}_{}_test",
+        std::process::id(),
+        Utc::now().timestamp_nanos_opt().unwrap()
+    );
+    sqlx::query(&format!("create database {name}"))
+        .execute(&admin)
+        .await
+        .unwrap();
+    let pool = PgPoolOptions::new()
+        .max_connections(4)
+        .connect_with(options.database(&name))
+        .await
+        .unwrap();
+    let child = pool.clone();
+    let result=tokio::task::LocalSet::new().run_until(async move {tokio::task::spawn_local(async move {
+        let baseline=include_str!("../../db/migrations/0010_baseline.sql").lines()
+            .filter(|line|!line.starts_with('\\')&&!line.starts_with("SET transaction_timeout")&&!line.contains("set_config('search_path'"))
+            .collect::<Vec<_>>().join("\n");
+        sqlx::raw_sql(&baseline).execute(&child).await.unwrap();
+        sqlx::raw_sql("set search_path to public;create table kysely_migration(name varchar(255) primary key,timestamp varchar(255) not null);insert into kysely_migration values('0009_fixture','fixture')")
+            .execute(&child).await.unwrap();
+        setups_db::migrate::ensure_migrations(&child).await.unwrap();
+        setups_db::settings_set(&child,"live",&json!({"enabled":true})).await.unwrap();
+        let params=AlgorithmParams::Spike(SpikeParams::default());
+        let raw=SpikeSetup {algorithm_id:params.algorithm_id().into(),algorithm_version:params.algorithm_version().into(),
+            params,open_time_unix:59_940,close_time_unix:60_000,close_price:EXACT_PRICE.into(),
+            details:Some(SetupDetails {growth_pct:Some("12.3400".into()),volume_long_ratio:Some(EXACT_PRICE.into()),
+                volume_short_ratio:None,over_long:true,over_short:false,missing_minutes:0})};
+        let id=setups_db::continuous::outbox::commit_fixed_setup(&child,"bybit","linear","BTCUSDT",&raw).await.unwrap().unwrap();
+        let expected=json!({"version":1,"view":{"timeframe":"1m","from":48_000,"to":72_000},"causes":[]});
+        let saved:Value=sqlx::query_scalar("select details from live_setups where id::bigint=$1").bind(id).fetch_one(&child).await.unwrap();
+        assert_eq!(saved["chartContext"],expected);
+        assert_eq!(saved["volumeLongRatio"],EXACT_PRICE);
+        // Delete settings/workspace temptation: GET must read the stored context,
+        // not call the writer or derive a window from current algorithm values.
+        sqlx::query("update settings set value='{\"enabled\":false,\"params\":{\"windowMinutes\":999}}' where key like 'algorithm:%'")
+            .execute(&child).await.unwrap();
+        let f=fixture(child.clone()).await;
+        let (status,response)=send(&f,&id.to_string(),true,None).await;
+        assert_eq!(status,StatusCode::OK,"{response}");
+        assert_eq!(response["signalAt"],60_000);
+        assert_eq!(response["algorithm"]["params"],json!(raw.params));
+        assert_eq!(response["view"],available(expected["view"].clone()));
+        assert_eq!(response["causes"],available(json!([])));
+        assert_eq!(response["recommendation"],unavailable("not_saved"));
+        assert_eq!(response["outcome"],unavailable("not_saved"));
+        assert_eq!(f.source.calls.lock().unwrap().as_slice(),["/v1/instruments"]);
+        assert_eq!(sqlx::query_scalar::<_,Value>("select details from live_setups where id::bigint=$1").bind(id).fetch_one(&child).await.unwrap(),saved);
+    }).await}).await;
+    pool.close().await;
+    sqlx::query(&format!("drop database {name} with(force)"))
+        .execute(&admin)
+        .await
+        .unwrap();
+    admin.close().await;
+    if let Err(error) = result {
+        std::panic::resume_unwind(error.into_panic());
+    }
+}
+
+#[tokio::test]
 async fn postgres_single_user_visibility_exact_route_failure_and_no_computation_io() {
     use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
     let Ok(url) = std::env::var("TEST_DATABASE_URL") else {

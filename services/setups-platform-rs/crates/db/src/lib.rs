@@ -13,6 +13,7 @@ pub mod continuous;
 pub mod controls;
 pub mod diagnostics;
 pub mod expectancy;
+mod live_chart_context;
 pub mod live_outcomes;
 pub mod migrate;
 pub mod optimization;

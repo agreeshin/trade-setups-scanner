@@ -1603,6 +1603,104 @@ async fn adaptive_cas_is_atomic_fenced_and_deduplicates_across_generations() {
     }).await;
 }
 
+fn chart_detector_details() -> setups_domain::SetupDetails {
+    setups_domain::SetupDetails {
+        growth_pct: Some("12.3400".into()),
+        volume_long_ratio: Some("9007199254740993.00000001".into()),
+        volume_short_ratio: None,
+        over_long: true,
+        over_short: false,
+        missing_minutes: 3,
+    }
+}
+
+fn frozen_chart(signal: i64) -> Value {
+    json!({"version":1,"view":{"timeframe":"1m","from":signal-12000,"to":signal+12000},"causes":[]})
+}
+
+#[tokio::test]
+#[ignore = "requires isolated TEST_DATABASE_URL ending in _test with CREATEDB"]
+async fn live_chart_context_fixed_and_adaptive_freeze_new_rows_without_relabeling_duplicates() {
+    isolated(|pool| async move {
+        setups_db::migrate::ensure_migrations(&pool).await.unwrap();
+        let profile = accepted(&pool).await;
+        let signal = chrono::Utc::now().timestamp().div_euclid(60)*60;
+        setups_db::settings_set(&pool,"notifications",&json!({"maxAgeSeconds":3600})).await.unwrap();
+        let mut row = adaptive_write(signal-60);
+        row.setup.details = Some(chart_detector_details());
+        let detector = json!(row.setup.details);
+        let mut expected = detector.clone(); expected["chartContext"] = frozen_chart(signal);
+        let fixed_id = db::outbox::commit_fixed_setup(&pool,"bybit","linear","BTCUSDT",&row.setup).await.unwrap().unwrap();
+        let fixed:Value = sqlx::query_scalar("select to_jsonb(s) from live_setups s where id::bigint=$1").bind(fixed_id).fetch_one(&pool).await.unwrap();
+        assert_eq!(fixed["details"],expected);
+        assert_eq!(json!(row.setup.details),detector,"source detector object is not mutated");
+        let checkpoint = json!({"nextOpenUnix":signal,"lastRawOpenUnix":signal-60});
+        let committed = db::commit_adaptive_scan_cas(&pool,&profile,INSTRUMENT,None,&checkpoint,std::slice::from_ref(&row)).await.unwrap();
+        let adaptive_id = committed.inserted[0].id;
+        let adaptive:Value = sqlx::query_scalar("select to_jsonb(s) from live_setups s where id::bigint=$1").bind(adaptive_id).fetch_one(&pool).await.unwrap();
+        assert_eq!(adaptive["details"],expected);
+        assert_eq!(sqlx::query_scalar::<_,i64>("select count(*) from adaptive_notification_outbox").fetch_one(&pool).await.unwrap(),2);
+        let delivery:Value = sqlx::query_scalar("select jsonb_build_object('adaptive',(select jsonb_agg(to_jsonb(o) order by id) from adaptive_notification_outbox o),'telegram',(select jsonb_agg(to_jsonb(o) order by id) from telegram_delivery_outbox o))").fetch_one(&pool).await.unwrap();
+        let previous = db::get_adaptive_checkpoint(&pool,profile.slot_id,INSTRUMENT).await.unwrap().unwrap();
+        row.setup.details.as_mut().unwrap().growth_pct = Some("changed retry".into());
+        assert!(db::outbox::commit_fixed_setup(&pool,"bybit","linear","BTCUSDT",&row.setup).await.unwrap().is_none());
+        let retry = db::commit_adaptive_scan_cas(&pool,&profile,INSTRUMENT,Some(&previous),&checkpoint,std::slice::from_ref(&row)).await.unwrap();
+        assert!(retry.applied && retry.inserted.is_empty());
+        assert!(!db::commit_adaptive_scan_cas(&pool,&profile,INSTRUMENT,None,&checkpoint,std::slice::from_ref(&row)).await.unwrap().applied,"lost ACK predecessor stays stale");
+        for (id,saved) in [(fixed_id,fixed),(adaptive_id,adaptive)] {
+            assert_eq!(sqlx::query_scalar::<_,Value>("select to_jsonb(s) from live_setups s where id::bigint=$1").bind(id).fetch_one(&pool).await.unwrap(),saved);
+        }
+        assert_eq!(sqlx::query_scalar::<_,Value>("select jsonb_build_object('adaptive',(select jsonb_agg(to_jsonb(o) order by id) from adaptive_notification_outbox o),'telegram',(select jsonb_agg(to_jsonb(o) order by id) from telegram_delivery_outbox o))").fetch_one(&pool).await.unwrap(),delivery,"modern retry cannot enqueue or relabel deliveries");
+        // Reference API and a legacy adaptive row remain unlabelled, even when
+        // a new scanner retries their unique keys after this writer is enabled.
+        let mut legacy = adaptive_write(signal-600);
+        let old_fixed = setups_db::runs::insert_live_setup(&pool,"bybit","linear","BTCUSDT",&legacy.setup).await.unwrap().unwrap();
+        let old_adaptive:i32 = sqlx::query_scalar("insert into live_setups(exchange_code,category,symbol,algorithm_id,algorithm_version,params,open_time,close_time,close_price,details,adaptive_slot_id,adaptive_generation_id,recommendation,external_name) values('bybit','linear','BTCUSDT',$1,'1.1.1',$2,to_timestamp($3),to_timestamp($4),'100','{\"legacy\":true}',$5,$6,$7,'legacy') returning id")
+            .bind(ALGORITHM).bind(json!(legacy.setup.params)).bind(legacy.setup.open_time_unix as f64).bind(legacy.setup.close_time_unix as f64)
+            .bind(profile.slot_id).bind(profile.generation_id).bind(&legacy.recommendation).fetch_one(&pool).await.unwrap();
+        let old:Value = sqlx::query_scalar("select jsonb_agg(to_jsonb(s) order by id) from live_setups s where id=any($1)").bind(vec![old_fixed as i32,old_adaptive]).fetch_one(&pool).await.unwrap();
+        assert!(db::outbox::commit_fixed_setup(&pool,"bybit","linear","BTCUSDT",&legacy.setup).await.unwrap().is_none());
+        let predecessor = db::get_adaptive_checkpoint(&pool,profile.slot_id,INSTRUMENT).await.unwrap().unwrap();
+        // The pre-floor duplicate fast path must not invoke even the new pure
+        // builder: deliberately oversized retry-only details would be rejected.
+        sqlx::query("update continuous_generations set live_readiness=$2 where id=$1")
+            .bind(profile.generation_id).bind(json!([{"instrumentKey":INSTRUMENT,"status":"ready","reason":null,"publicationFloorCloseUnix":signal}])).execute(&pool).await.unwrap();
+        legacy.setup.details=Some(chart_detector_details());
+        legacy.setup.details.as_mut().unwrap().growth_pct=Some("x".repeat(4097));
+        assert!(db::commit_adaptive_scan_cas(&pool,&profile,INSTRUMENT,Some(&predecessor),&checkpoint,&[legacy]).await.unwrap().inserted.is_empty());
+        assert_eq!(sqlx::query_scalar::<_,Value>("select jsonb_agg(to_jsonb(s) order by id) from live_setups s where id=any($1)").bind(vec![old_fixed as i32,old_adaptive]).fetch_one(&pool).await.unwrap(),old);
+        assert_eq!(sqlx::query_scalar::<_,Value>("select jsonb_build_object('adaptive',(select jsonb_agg(to_jsonb(o) order by id) from adaptive_notification_outbox o),'telegram',(select jsonb_agg(to_jsonb(o) order by id) from telegram_delivery_outbox o))").fetch_one(&pool).await.unwrap(),delivery,"legacy retries must not backfill rows or create delivery jobs");
+    }).await;
+}
+
+#[tokio::test]
+#[ignore = "requires isolated TEST_DATABASE_URL ending in _test with CREATEDB"]
+async fn live_chart_context_invalid_signal_never_inserts_or_commits_a_cursor() {
+    isolated(|pool| async move {
+        setups_db::migrate::ensure_migrations(&pool).await.unwrap();
+        let profile = accepted(&pool).await;
+        sqlx::raw_sql("create sequence chart_insert_attempts; create function chart_insert_attempt() returns trigger language plpgsql as $$begin perform nextval('chart_insert_attempts');return new;end$$;create trigger chart_insert_attempt before insert on live_setups for each row execute function chart_insert_attempt()")
+            .execute(&pool).await.unwrap();
+        for (open,close) in [(0,60),(CUTOFF,CUTOFF+61),(CUTOFF+1,CUTOFF+61),
+            (4_102_444_740,4_102_444_800),(i64::MAX-60,i64::MAX),(i64::MIN,i64::MIN+60)] {
+            let mut row = adaptive_write(CUTOFF);
+            row.setup.open_time_unix=open;row.setup.close_time_unix=close;
+            assert!(db::outbox::commit_fixed_setup(&pool,"bybit","linear","BTCUSDT",&row.setup).await.is_err(),"fixed {open}/{close}");
+            assert!(db::commit_adaptive_scan_cas(&pool,&profile,INSTRUMENT,None,&json!({"nextOpenUnix":CUTOFF+60}),&[row]).await.is_err(),"adaptive {open}/{close}");
+            assert!(!sqlx::query_scalar::<_,bool>("select is_called from chart_insert_attempts").fetch_one(&pool).await.unwrap(),"bad row must fail before INSERT, not only roll back");
+            assert!(db::get_adaptive_checkpoint(&pool,profile.slot_id,INSTRUMENT).await.unwrap().is_none());
+        }
+        // A later bad signal rolls back earlier valid sibling setup/outbox data.
+        let valid = adaptive_write(CUTOFF);
+        let mut invalid = adaptive_write(CUTOFF+60);invalid.setup.close_time_unix+=1;
+        assert!(db::commit_adaptive_scan_cas(&pool,&profile,INSTRUMENT,None,&json!({"nextOpenUnix":CUTOFF+120}),&[valid,invalid]).await.is_err());
+        assert!(sqlx::query_scalar::<_,bool>("select is_called from chart_insert_attempts").fetch_one(&pool).await.unwrap());
+        assert_eq!(sqlx::query_scalar::<_,i64>("select count(*) from live_setups").fetch_one(&pool).await.unwrap(),0);
+        assert_eq!(sqlx::query_scalar::<_,i64>("select count(*) from adaptive_notification_outbox").fetch_one(&pool).await.unwrap(),0);
+        assert!(db::get_adaptive_checkpoint(&pool,profile.slot_id,INSTRUMENT).await.unwrap().is_none());
+    }).await;
+}
+
 async fn adaptive_batch_profile(pool: &PgPool, close: i64) -> db::ActiveAdaptiveSlot {
     setups_db::migrate::ensure_migrations(pool).await.unwrap();
     let profile = accepted(pool).await;

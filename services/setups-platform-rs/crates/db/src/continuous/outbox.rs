@@ -130,6 +130,8 @@ pub async fn commit_fixed_setup(
             "invalid fixed setup identity/time/algorithm".into(),
         ));
     }
+    let details = crate::live_chart_context::details(setup)
+        .map_err(|error| DbError::Json(error.to_string()))?;
     let mut tx = pool.begin().await?;
     let setting_key = format!("algorithm:{}", setup.algorithm_id);
     // Materialize the default row so concurrent first configuration is fenced too.
@@ -168,7 +170,7 @@ pub async fn commit_fixed_setup(
     let id: Option<i32> = sqlx::query_scalar("insert into live_setups(exchange_code,category,symbol,algorithm_id,algorithm_version,params,open_time,close_time,close_price,details,external_name) values($1,$2,$3,$4,$5,$6,to_timestamp($7),to_timestamp($8),$9,$10,$11) on conflict(exchange_code,category,symbol,algorithm_id,algorithm_version,open_time) where adaptive_slot_id is null do nothing returning id")
         .bind(exchange).bind(category).bind(symbol).bind(&setup.algorithm_id).bind(&setup.algorithm_version).bind(&params)
         .bind(setup.open_time_unix as f64).bind(setup.close_time_unix as f64).bind(&setup.close_price)
-        .bind(serde_json::to_value(&setup.details).map_err(crate::json_error)?).bind(&external_name).fetch_optional(&mut *tx).await?;
+        .bind(details).bind(&external_name).fetch_optional(&mut *tx).await?;
     let Some(id) = id else {
         return Ok(None);
     };

@@ -927,12 +927,14 @@ async fn persist_adaptive_setups(
                 "adaptive emission precedes instrument publication floor".into(),
             ));
         }
+        let details = crate::live_chart_context::details(&row.setup)
+            .map_err(|error| DbError::Json(error.to_string()))?;
         let expectancy_id = adaptive_expectancy_reference(tx, expected, row).await?;
         let id: Option<i32> = sqlx::query_scalar("insert into live_setups(exchange_code,category,symbol,algorithm_id,algorithm_version,params,open_time,close_time,close_price,details,adaptive_slot_id,adaptive_generation_id,recommendation,external_name,expectancy_artifact_id) values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15) on conflict(adaptive_slot_id,exchange_code,category,symbol,open_time) where adaptive_slot_id is not null do nothing returning id")
             .bind(&row.exchange_code).bind(&row.category).bind(&row.symbol).bind(&row.setup.algorithm_id)
             .bind(&row.setup.algorithm_version).bind(serde_json::to_value(&row.setup.params).map_err(crate::json_error)?)
             .bind(open).bind(close).bind(&row.setup.close_price)
-            .bind(serde_json::to_value(&row.setup.details).map_err(crate::json_error)?)
+            .bind(details)
             .bind(expected.slot_id).bind(expected.generation_id).bind(&row.recommendation).bind(&expected.external_name)
             .bind(expectancy_id)
             .fetch_optional(&mut **tx).await?;
