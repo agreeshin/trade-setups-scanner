@@ -61,6 +61,16 @@ const workspaceCalls = () => calls.filter(({ path }) => path === "/v1/chart/work
 const acceptedWorkspace = (revision = 8): ChartWorkspace => ({ ...workspace, revision, selectedInstrumentId: 2, views: { ...workspace.views, 2: { timeframe: "5m", ...directView } } });
 const personalReadSettled = () => waitFor(() => expect(screen.queryByRole("status", { name: "Чтение личных индикаторов" })).toBeNull());
 
+it("shows historical progress beside already available candles, then removes it", async () => {
+  mount(`/chart${directSearch()}`); await screen.findByRole("img", { name: /ETHUSDT/ });
+  const item = engine.instances.at(-1)!;
+  act(() => { item.report({ kind: "loading", count: 1, history: { loadedBuckets: 200, totalBuckets: 600 } }); });
+  expect(screen.getByRole("status", { name: "Прогресс истории" })).toHaveTextContent("Проверено 200 из 600 периодов");
+  expect(screen.getByRole("img", { name: /ETHUSDT/ })).toBeVisible();
+  act(() => { item.report({ kind: "ready", count: 600 }); });
+  expect(screen.queryByRole("status", { name: "Прогресс истории" })).toBeNull();
+});
+
 it.each(["valid", "missing"])("direct personal workspace GET waits for exact %s catalog resolution", async (kind) => {
   let finish!: (response: Response) => void; catalogResponse = () => new Promise<Response>((resolve) => { finish = resolve; }); mount(`/chart${directSearch()}`);
   await waitFor(() => expect(calls).toHaveLength(1)); expect(workspaceCalls()).toHaveLength(0); expect(engine.instances).toHaveLength(0);

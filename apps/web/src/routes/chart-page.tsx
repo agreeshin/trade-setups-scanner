@@ -109,6 +109,7 @@ function CandleChart({ instrument, timeframe, savedView, controlsRef, onViewChan
     <div className="relative min-h-0 min-w-0 flex-1 overflow-hidden bg-card" aria-busy={status.kind === "loading"}>
       <div ref={tooltip} className="pointer-events-none absolute left-2 right-16 top-1 z-10 truncate text-[10px] tabular-nums text-muted-foreground" aria-label="Свеча под курсором" />
       <div ref={host} role="img" aria-label={`Свечи и объёмы ${instrument.symbol}, ${instrument.exchange}, ${timeframe}`} className="h-full min-h-0 w-full min-w-0 flex-1 cursor-crosshair" />
+      {status.history && <p role="status" aria-label="Прогресс истории" className="pointer-events-none absolute right-3 top-7 text-xs text-muted-foreground">Проверено {status.history.loadedBuckets.toLocaleString("ru-RU")} из {status.history.totalBuckets.toLocaleString("ru-RU")} периодов…</p>}
       {status.kind === "loading" && status.count === 0 && <p role="status" className="pointer-events-none absolute left-3 top-7 text-xs text-muted-foreground">Загрузка свечей…</p>}
       {status.kind === "ready" && status.count === 0 && <div className="pointer-events-none absolute inset-0 flex items-center justify-center p-6"><p className="rounded-lg bg-card px-5 py-3 text-center text-muted-foreground">{status.emptyReason ?? "Сохранённых свечей этого таймфрейма нет."}<br />Выберите другой инструмент или период.</p></div>}
     </div>

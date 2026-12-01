@@ -33,6 +33,7 @@ export interface ChartStatus {
   error?: string | undefined;
   limitReached?: boolean;
   emptyReason?: string | undefined;
+  history?: { loadedBuckets: number; totalBuckets: number };
   indicators?: IndicatorStatus;
   live?: ChartLiveStatus;
 }
@@ -258,7 +259,14 @@ export class ChartAdapter {
   }
   private canLoad(): boolean { return this.active && !this.disposed && !document.hidden; }
   private emit(): void {
-    if (!this.disposed) this.report({ kind: this.failure ? "error" : this.busy ? "loading" : "ready", count: this.bars.size + (this.live?.book.values().filter((entry) => !this.bars.has(entry.openAt) && this.domain && entry.openAt >= this.domain.from && entry.openAt < this.domain.to).length ?? 0), error: this.failure, limitReached: this.limitReached, emptyReason: this.emptyReason, indicators: this.indicatorStatus, live: this.liveStatus });
+    if (this.disposed) return;
+    const history = this.busy && this.target && missingChartRanges(this.target, this.covered).length
+      ? {
+        loadedBuckets: bucketDistance(this.target.from, this.target.to, this.timeframe) - missingChartRanges(this.target, this.covered).reduce((total, range) => total + bucketDistance(range.from, range.to, this.timeframe), 0),
+        totalBuckets: bucketDistance(this.target.from, this.target.to, this.timeframe),
+      }
+      : undefined;
+    this.report({ kind: this.failure ? "error" : this.busy ? "loading" : "ready", count: this.bars.size + (this.live?.book.values().filter((entry) => !this.bars.has(entry.openAt) && this.domain && entry.openAt >= this.domain.from && entry.openAt < this.domain.to).length ?? 0), error: this.failure, limitReached: this.limitReached, emptyReason: this.emptyReason, ...(history ? { history } : {}), indicators: this.indicatorStatus, live: this.liveStatus });
   }
   private stopLive(): void { this.live?.dispose(); this.live = undefined; this.liveTail = undefined; this.liveDeferred = false; this.liveStatus = { kind: "paused" }; }
   private flushLive(): void { if (this.liveDeferred && this.live && !this.dragging && !this.wheelPending) { this.liveDeferred = false; this.reconcileLive(this.live.book.values()); } }

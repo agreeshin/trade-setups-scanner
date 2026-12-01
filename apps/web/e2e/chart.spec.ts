@@ -141,6 +141,34 @@ test("real Canvas colors, native drag/release, wheel debounce and theme preserve
   expect(errors).toEqual([]);
 });
 
+test("cold window shows checked-page progress beside usable candles until the target is complete", async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 900 });
+  const fixture = await chartFixture(page);
+  const from = directChartRange.from; const to = from + 600 * 300;
+  const releases = new Map<number, () => void>(); const historyReads: URLSearchParams[] = [];
+  await page.route("**/v1/chart/bars?*", async (route) => {
+    const query = new URL(route.request().url()).searchParams; historyReads.push(query);
+    const pageFrom = Number(query.get("from")); const pageTo = Number(query.get("to"));
+    if (pageFrom === from + 200 * 300 || pageFrom === from + 400 * 300) await new Promise<void>((resolve) => { releases.set(pageFrom, resolve); });
+    const bars = pageFrom === from ? [{ openAt: pageFrom, closeAt: pageFrom + 300, open: "100", high: "102", low: "98", close: "101", volume: "8", turnover: "808" }] : [];
+    return route.fulfill({ json: { bars, from: pageFrom, to: pageTo, latestAnchor: null, nextCursor: null, coverage: { status: "observed_only" } } });
+  });
+  await page.goto(`/chart${directChartSearch({ to: String(to) })}`);
+  const progress = page.getByRole("status", { name: "Прогресс истории" });
+  await expect(progress).toHaveText("Проверено 200 из 600 периодов…");
+  await expect(plot(page)).toBeVisible(); await expect.poll(async () => (await canvasPixels(page)).green).toBeGreaterThan(0);
+  const rect = (await plot(page).boundingBox())!; await page.mouse.move(rect.x + rect.width / 2, rect.y + rect.height / 2);
+  await page.mouse.down(); await page.mouse.move(rect.x + rect.width / 2 + 100, rect.y + rect.height / 2, { steps: 4 });
+  await page.waitForTimeout(250); expect(historyReads).toHaveLength(2); await page.mouse.up();
+  await expect.poll(() => releases.has(from + 200 * 300)).toBe(true); releases.get(from + 200 * 300)!();
+  await expect(progress).not.toHaveText("Проверено 200 из 600 периодов…");
+  await expect(progress).toHaveText(/Проверено \d+ из \d+ периодов…/);
+  const pending = [...releases.keys()].find((pageFrom) => pageFrom !== from + 200 * 300)!;
+  await expect.poll(() => releases.has(pending)).toBe(true); releases.get(pending)!();
+  await expect(progress).toHaveCount(0); await expect(plot(page).locator("..")).toHaveAttribute("aria-busy", "false");
+  expect(fixture.errors).toEqual([]);
+});
+
 interface BrowserLiveSession {
   instrumentId: number; timeframe: string; closed: boolean; authenticated: boolean; credentials: RequestCredentials | undefined;
   send: (event: string, value: unknown) => void; close: () => void;

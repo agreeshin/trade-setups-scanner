@@ -191,6 +191,35 @@ describe("restored UTC windows and stable navigation", () => {
     const reset = visible(); expect(reset).not.toEqual({ from: 120_000, to: 120_060 }); const count = reads.length;
     engine.resize(1000); engine.move({ from: -1, to: 0 }); await tick(300); expect(visible()).toEqual(reset); expect(reads).toHaveLength(count);
   });
+  it("reports checked target coverage while later cold pages leave the first candles available", async () => {
+    let finishSecond!: (response: Response) => void;
+    let finishThird!: (response: Response) => void;
+    historical = () => reads.length === 1
+      ? Promise.resolve(json([bar(120_000)]))
+      : reads.length === 2
+        ? new Promise<Response>((resolve) => { finishSecond = resolve; })
+        : new Promise<Response>((resolve) => { finishThird = resolve; });
+    remount({ initialView: { from: 120_000, to: 156_000, priceRange: null }, live: false });
+    await tick(0);
+    expect(reports.mock.calls.at(-1)![0]).toMatchObject({ kind: "loading", count: 1, history: { loadedBuckets: 200, totalBuckets: 600 } });
+    expect(engine.candles.data().find((point) => point.time === 120_000)).toHaveProperty("open");
+    finishSecond(json([])); await tick(0);
+    expect(reports.mock.calls.at(-1)![0]).toMatchObject({ kind: "loading", count: 1, history: { loadedBuckets: 400, totalBuckets: 600 } });
+    finishThird(json([])); await tick(0);
+    expect(reports.mock.calls.at(-1)![0]).toMatchObject({ kind: "ready", count: 1 });
+    expect(reports.mock.calls.at(-1)![0].history).toBeUndefined();
+  });
+
+  it("clears historical progress when a later page fails", async () => {
+    historical = () => reads.length === 1
+      ? Promise.resolve(json([bar(120_000)]))
+      : Promise.resolve(new Response(JSON.stringify({ error: "source_unavailable" }), { status: 503 }));
+    remount({ initialView: { from: 120_000, to: 156_000, priceRange: null }, live: false });
+    await tick(0);
+    expect(reports.mock.calls.at(-1)![0]).toMatchObject({ kind: "error", count: 1 });
+    expect(reports.mock.calls.at(-1)![0].history).toBeUndefined();
+  });
+
   it("fills the whole cold restored window in bounded pages without a latest read or anchor jump", async () => {
     const view: ChartView = { from: 120_000, to: 120_000 + 615 * 60, priceRange: { min: 4, max: 16 } };
     const changed = vi.fn();
