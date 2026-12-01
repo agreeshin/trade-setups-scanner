@@ -177,7 +177,7 @@ test("saved setup history chart action opens frozen context and Back/Forward res
   await expect(page.getByLabel("Состояние live-потока")).toHaveText("Live: отключён для контекста"); expect((await liveSessions(page)).every((session) => session.closed)).toBe(true);
   await page.getByText("Сохранённая рекомендация: сохранено", { exact: true }).click(); await expect(page.getByLabel("Сохранённая рекомендация", { exact: true })).toContainText('"tpPct": 14');
   await expect(page.getByLabel("Сохранённая позиция")).toContainText("SHORT · закрыта по TP");
-  await expect(page.getByText(/renderer сохранённых причин не подключён/)).toBeVisible();
+  await expect(page.getByLabel("Статус сохранённых причин")).toContainText("Сохранённые причины: 1");
   const candleReads = fixture.reads.length;
   await page.evaluate(() => (window as unknown as { __chartLiveFixture: BrowserLiveFixture }).__chartLiveFixture.sessions[0]!.send("candle", { instrumentId: 1, timeframe: "1m", candle: {} })); await page.waitForTimeout(150);
   expect(fixture.reads).toHaveLength(candleReads); expect(fixture.indicatorRequests).toHaveLength(calculations); expect(context.mutations).toHaveLength(mutationCount); expect(fixture.writes).toHaveLength(0); expect(fixture.workspace()).toEqual(normal);
@@ -188,19 +188,24 @@ test("saved setup history chart action opens frozen context and Back/Forward res
   expect(context.reads.every((read) => read.authenticated)).toBe(true); expect(fixture.writes).toHaveLength(0); expect(fixture.errors).toEqual([]);
 });
 
-test("saved setup position distinguishes observed open LONG from no executed position", async ({ page }) => {
+test("saved setup layers distinguish observed LONG, saved cause segment, empty and unavailable causes", async ({ page }) => {
   await chartFixture(page); await setupContextFixture(page);
   await page.route("**/v1/chart/setup-context/43", async (route) => {
     const context = chartSetupContextFixture(43); context.recommendation = { status: "available", value: { direction: "long" } };
     context.outcome = { status: "available", value: { status: "unclosed", entryTimeUnix: 1_796_025_217, entryPrice: 100, gateThreshold: null, tpPrice: 114, slPrice: 96, closeTimeUnix: null, closePrice: null, riskReturn: null, evaluatedAtUnix: 1_796_026_000, observedThroughUnix: 1_796_026_117, isFinal: false } };
+    if (context.causes.status !== "available" || !Array.isArray(context.causes.value) || typeof context.causes.value[0] !== "object" || context.causes.value[0] === null || Array.isArray(context.causes.value[0])) throw new Error("fixture");
+    context.causes = { status: "available", value: [{ ...context.causes.value[0], end: { at: 1_796_024_700, price: "108.25" } }] };
     await route.fulfill({ json: context });
   });
   await page.route("**/v1/chart/setup-context/44", async (route) => {
     const context = chartSetupContextFixture(44); context.outcome = { status: "available", value: { status: "no_data", entryTimeUnix: null, entryPrice: null, gateThreshold: null, tpPrice: null, slPrice: null, closeTimeUnix: null, closePrice: null, riskReturn: null, evaluatedAtUnix: 1_796_026_000, observedThroughUnix: 1_796_026_117, isFinal: false } };
+    context.causes = { status: "available", value: [] };
     await route.fulfill({ json: context });
   });
-  await page.goto("/chart?setupId=43"); await expect(plot(page)).toBeVisible(); await expect(page.getByLabel("Сохранённая позиция")).toContainText("LONG · не закрыта по сохранённому наблюдению");
-  await page.goto("/chart?setupId=44"); await expect(plot(page)).toBeVisible(); await expect(page.getByLabel("Сохранённая позиция")).toContainText("данных о фактическом входе нет");
+  await page.route("**/v1/chart/setup-context/45", async (route) => { const context = chartSetupContextFixture(45); context.causes = { status: "unavailable", reason: "not_saved" }; await route.fulfill({ json: context }); });
+  await page.goto("/chart?setupId=43"); await expect(plot(page)).toBeVisible(); await expect(page.getByLabel("Сохранённая позиция")).toContainText("LONG · не закрыта по сохранённому наблюдению"); await expect(page.getByLabel("Статус сохранённых причин")).toContainText("Сохранённые причины: 1");
+  await page.goto("/chart?setupId=44"); await expect(plot(page)).toBeVisible(); await expect(page.getByLabel("Сохранённая позиция")).toContainText("данных о фактическом входе нет"); await expect(page.getByLabel("Статус сохранённых причин")).toContainText("доступный набор пуст");
+  await page.goto("/chart?setupId=45"); await expect(plot(page)).toBeVisible(); await expect(page.getByLabel("Статус сохранённых причин")).toContainText("Причины недоступны: not_saved");
 });
 
 test("saved setup legacy-unavailable, 404 and invalid query never open current/default instrument", async ({ page }) => {

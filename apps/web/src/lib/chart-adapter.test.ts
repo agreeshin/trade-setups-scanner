@@ -32,8 +32,10 @@ const engine = vi.hoisted(() => {
       setVisibleRange: vi.fn((next: Range) => { autoScale = false; price = { ...next }; }),
       options: () => ({ autoScale }),
     };
-    return { setData: vi.fn((data: Point[]) => { points = data; }), update: vi.fn((point: Point) => { const index = points.findIndex((entry) => entry.time === point.time); if (index >= 0) points[index] = point; else { points.push(point); points.sort((a, b) => a.time - b.time); } }), data: () => points, applyOptions: vi.fn(), priceScale: () => priceScale,
-      reset: () => { points = []; price = { from: 8, to: 14 }; autoScale = true; } };
+    const attachPrimitive = vi.fn((primitive: { attached?: (parameter: { requestUpdate: () => void }) => void }) => primitive.attached?.({ requestUpdate: vi.fn() }));
+    const detachPrimitive = vi.fn((primitive: { detached?: () => void }) => primitive.detached?.());
+    return { setData: vi.fn((data: Point[]) => { points = data; }), update: vi.fn((point: Point) => { const index = points.findIndex((entry) => entry.time === point.time); if (index >= 0) points[index] = point; else { points.push(point); points.sort((a, b) => a.time - b.time); } }), data: () => points, applyOptions: vi.fn(), priceScale: () => priceScale, priceToCoordinate: (value: number) => value,
+      attachPrimitive, detachPrimitive, reset: () => { points = []; price = { from: 8, to: 14 }; autoScale = true; attachPrimitive.mockReset(); detachPrimitive.mockReset(); } };
   };
   const candles = series(); const volumes = series();
   let width = 800;
@@ -116,8 +118,9 @@ const pointer = (type: string, pointerId: number, clientX = 100, clientY = 100) 
 const wheel = (deltaY = -20, ctrlKey = false, clientX = 100) => host.dispatchEvent(new WheelEvent("wheel", { deltaY, ctrlKey, clientX, cancelable: true }));
 const remount = (options: ChartAdapterOptions, timeframe: ChartTimeframe = "1m") => {
   adapter.dispose(); engine.reset(); reads = [];
-  adapter = new ChartAdapter(host, document.createElement("div"), 7, timeframe, reports, options);
+  const tooltip = document.createElement("div"); adapter = new ChartAdapter(host, tooltip, 7, timeframe, reports, options);
   adapter.setActive(true);
+  return tooltip;
 };
 const visible = (timeframe: ChartTimeframe = "1m") => logicalToView(engine.scale.getVisibleLogicalRange()!, engine.candles.data()[0]!.time, timeframe);
 const queryRange = (url: string) => {
@@ -138,6 +141,15 @@ beforeEach(() => {
   adapter.setActive(true);
 });
 afterEach(() => { adapter.dispose(); host.remove(); vi.useRealTimers(); vi.unstubAllGlobals(); });
+
+it("keeps a saved-cause tooltip available without a candle timestamp and detaches its primitive", () => {
+  const tooltip = remount({ savedCauses: [{ id: "cause", label: "Причина", anchorAt: 60_001, availableAt: 60_061, price: "11.25", indicatorId: "unknown-saved", indicatorVersion: 7, end: null }] });
+  const listener = engine.chart.subscribeCrosshairMove.mock.calls.at(-1)?.[0] as ((event: { point: { x: number; y: number }; hoveredObjectId: string }) => void) | undefined;
+  if (!listener) throw new Error("crosshair listener not installed");
+  listener({ point: { x: 100, y: 100 }, hoveredObjectId: "saved-cause:cause" });
+  expect(tooltip.textContent).toContain("Причина · unknown-saved v7"); expect(tooltip.textContent).toContain("доступна");
+  expect(engine.candles.attachPrimitive).toHaveBeenCalledOnce(); adapter.dispose(); expect(engine.candles.detachPrimitive).toHaveBeenCalledOnce();
+});
 
 describe("restored UTC windows and stable navigation", () => {
   it("fills the whole cold restored window in bounded pages without a latest read or anchor jump", async () => {

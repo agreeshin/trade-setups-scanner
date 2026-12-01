@@ -19,6 +19,7 @@ import { ChartIndicatorsDialog } from "./chart-indicators-dialog";
 import { getChartSetupContext, parseChartContextQuery, type ChartSetupContext, type SavedSection } from "../lib/chart-setup-context";
 import { formatUnix } from "../lib/datetime-format";
 import { describeChartSavedPosition, parseChartSavedPosition, type ChartSavedPosition } from "../lib/chart-saved-position";
+import { parseChartSavedCauses, type ChartSavedCause } from "../lib/chart-saved-causes";
 
 function ChartInstrumentPicker({ instruments, selected, onSelect, add = false }: { instruments: CatalogInstrument[]; selected: CatalogInstrument | undefined; onSelect: (instrument: CatalogInstrument) => void; add?: boolean }) {
   const [open, setOpen] = useState(false);
@@ -76,7 +77,7 @@ function ChartWatchlist({ instruments, selectedId, pins, onPins, onSelect }: { i
   </div>;
 }
 
-function CandleChart({ instrument, timeframe, savedView, controlsRef, onViewChange, indicators, indicatorRatio, onIndicatorRatioChange, live = true, savedPosition }: { instrument: Pick<CatalogInstrument, "id" | "symbol" | "exchange">; timeframe: ChartTimeframe; savedView: ChartWorkspaceView | undefined; controlsRef: RefObject<ChartAdapter | null>; onViewChange: (instrumentId: number, timeframe: ChartTimeframe, view: ChartViewport) => void; indicators: ChartIndicator[]; indicatorRatio: number; onIndicatorRatioChange: (ratio: number) => void; live?: boolean; savedPosition?: ChartSavedPosition }) {
+function CandleChart({ instrument, timeframe, savedView, controlsRef, onViewChange, indicators, indicatorRatio, onIndicatorRatioChange, live = true, savedPosition, savedCauses }: { instrument: Pick<CatalogInstrument, "id" | "symbol" | "exchange">; timeframe: ChartTimeframe; savedView: ChartWorkspaceView | undefined; controlsRef: RefObject<ChartAdapter | null>; onViewChange: (instrumentId: number, timeframe: ChartTimeframe, view: ChartViewport) => void; indicators: ChartIndicator[]; indicatorRatio: number; onIndicatorRatioChange: (ratio: number) => void; live?: boolean; savedPosition?: ChartSavedPosition; savedCauses?: readonly ChartSavedCause[] }) {
   const active = useRouteActive();
   const host = useRef<HTMLDivElement>(null);
   const tooltip = useRef<HTMLDivElement>(null);
@@ -90,10 +91,11 @@ function CandleChart({ instrument, timeframe, savedView, controlsRef, onViewChan
       onIndicatorRatioChange,
       live,
       ...(savedPosition ? { savedPosition } : {}),
+      ...(savedCauses?.length ? { savedCauses } : {}),
     });
     controlsRef.current = instance;
     return () => { instance.dispose(); controlsRef.current = null; };
-  }, [instrument.id, timeframe, initialView, onViewChange, onIndicatorRatioChange, controlsRef, live, savedPosition]);
+  }, [instrument.id, timeframe, initialView, onViewChange, onIndicatorRatioChange, controlsRef, live, savedPosition, savedCauses]);
   useEffect(() => { controlsRef.current?.setIndicators(indicators); }, [indicators, controlsRef, instrument.id, timeframe]);
   useEffect(() => { controlsRef.current?.setIndicatorRatio(indicatorRatio); }, [indicatorRatio, controlsRef, instrument.id, timeframe]);
   useEffect(() => { controlsRef.current?.setActive(active); }, [active, instrument.id, timeframe, controlsRef]);
@@ -194,6 +196,7 @@ function SetupContextChartPage({ setupId }: { setupId: number }) {
   }, [setupId, active, revision]);
   const context = state.kind === "ready" ? state.context : undefined;
   const position = useMemo(() => context ? parseChartSavedPosition(context.recommendation, context.outcome) : undefined, [context]);
+  const causes = useMemo(() => context ? parseChartSavedCauses(context.causes) : undefined, [context]);
   return <section aria-label={`График сохранённого сетапа ${setupId}`} className="flex h-full min-h-0 min-w-0 flex-1 flex-col">
     <div className="grid shrink-0 gap-1 border-b border-input/60 px-3 py-2 text-xs">
       <div className="flex flex-wrap items-center justify-between gap-2"><h1 className="font-semibold">Сохранённый сетап #{setupId}</h1><Link to="/chart" className="text-primary underline">Обычное рабочее место</Link></div>
@@ -203,14 +206,14 @@ function SetupContextChartPage({ setupId }: { setupId: number }) {
         <details><summary className="cursor-pointer">Алгоритм: {context.algorithm.id} · версия {context.algorithm.version ?? "не сохранена"}</summary><pre aria-label="Сохранённые параметры алгоритма" className="max-h-32 overflow-auto whitespace-pre-wrap break-words">{JSON.stringify(context.algorithm.params, null, 2)}</pre></details>
         <div className="grid min-w-0 gap-1 sm:grid-cols-3"><SavedContextSection label="Сохранённая рекомендация" section={context.recommendation} /><SavedContextSection label="Сохранённый исход" section={context.outcome} /><SavedContextSection label="Сохранённые причины" section={context.causes} /></div>
         <p role="status" aria-label="Сохранённая позиция">{position?.status === "available" ? `Позиция: ${describeChartSavedPosition(position.value)}` : `Позиция не отображается: ${position?.reason ?? "контекст не загружен"}.`}</p>
-        <p role="status">{context.causes.status === "available" ? "Факты причин сохранены; геометрия причин в этом срезе не отображается: renderer сохранённых причин не подключён." : `Причины недоступны: ${context.causes.reason}`}</p>
+        <p role="status" aria-label="Статус сохранённых причин">{causes?.status === "available" ? causes.value.length ? `Сохранённые причины: ${causes.value.length}. Якоря и отрезки показаны; моменты доступности указаны в описании.` : "Сохранённые причины: доступный набор пуст." : `Причины недоступны: ${causes?.reason ?? "контекст не загружен"}.`}</p>
       </>}
     </div>
     {state.kind === "loading" && <p role="status" className="p-3">Загрузка сохранённого контекста…</p>}
     {state.kind === "error" && <Alert role="alert" variant="destructive"><span>{state.error}</span><Button variant="outline" size="sm" onClick={() => setRevision((value) => value + 1)}>Повторить контекст</Button></Alert>}
     {context?.view.status === "unavailable" && <Alert role="alert" variant="warning">Сохранённый вид графика недоступен: {context.view.reason}. Текущие настройки рабочего места не подставляются.</Alert>}
     {context?.view.status === "available" && <CandleChart key={setupId} instrument={{ id: context.instrument.instrumentId, symbol: context.instrument.symbol, exchange: context.instrument.exchange }} timeframe={context.view.value.timeframe}
-      savedView={{ timeframe: context.view.value.timeframe, from: context.view.value.from, to: context.view.value.to, priceRange: null }} controlsRef={controlsRef} onViewChange={ignoreView} indicators={indicators} indicatorRatio={0.25} onIndicatorRatioChange={ignoreView} live={false} {...(position?.status === "available" ? { savedPosition: position.value } : {})} />}
+      savedView={{ timeframe: context.view.value.timeframe, from: context.view.value.from, to: context.view.value.to, priceRange: null }} controlsRef={controlsRef} onViewChange={ignoreView} indicators={indicators} indicatorRatio={0.25} onIndicatorRatioChange={ignoreView} live={false} {...(position?.status === "available" ? { savedPosition: position.value } : {})} {...(causes?.status === "available" && causes.value.length ? { savedCauses: causes.value } : {})} />}
   </section>;
 }
 

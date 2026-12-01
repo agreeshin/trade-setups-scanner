@@ -12,6 +12,7 @@ import { ChartIndicatorRenderer } from "./chart-indicator-renderer";
 import { MAX_CHART_INDICATORS, computationKey, indicatorName, qualityLabel, requestChartIndicators, scopeKey, type ChartIndicator, type IndicatorResponse, type IndicatorStatus } from "./chart-indicators";
 import { ChartLiveClient, MAX_LIVE_CANDLES, type ChartLiveCandle, type ChartLiveStatus, type ChartLiveTransport } from "./chart-live";
 import { ChartSavedPositionPrimitive, type ChartSavedPosition } from "./chart-saved-position";
+import { ChartSavedCausesPrimitive, type ChartSavedCause } from "./chart-saved-causes";
 
 export type { ChartView } from "./chart-navigation";
 export interface ChartAdapterOptions {
@@ -21,6 +22,7 @@ export interface ChartAdapterOptions {
   onIndicatorRatioChange?: (ratio: number) => void;
   live?: boolean | ChartLiveTransport;
   savedPosition?: ChartSavedPosition;
+  savedCauses?: readonly ChartSavedCause[];
 }
 
 export interface ChartStatus {
@@ -38,7 +40,7 @@ function chartColors(host: HTMLElement) {
   const probe = document.createElement("span");
   probe.hidden = true; host.append(probe);
   const color = (className: string) => { probe.className = className; return getComputedStyle(probe).color; };
-  const colors = { background: color("text-card"), text: color("text-muted-foreground"), grid: color("text-input"), up: color("text-success"), down: color("text-danger") };
+  const colors = { background: color("text-card"), text: color("text-muted-foreground"), grid: color("text-input"), up: color("text-success"), down: color("text-danger"), cause: color("text-primary") };
   probe.remove();
   return colors;
 }
@@ -96,6 +98,7 @@ export class ChartAdapter {
   private liveDeferred = false;
   private precision = 2;
   private savedPositionRenderer: ChartSavedPositionPrimitive | undefined;
+  private savedCausesRenderer: ChartSavedCausesPrimitive | undefined;
 
   constructor(
     private readonly host: HTMLElement,
@@ -131,6 +134,11 @@ export class ChartAdapter {
       this.savedPositionRenderer = new ChartSavedPositionPrimitive(this.chart, this.candles, timeframe, () => this.domain, options.savedPosition, { target: colors.up, stop: colors.down, text: colors.text });
       this.candles.attachPrimitive(this.savedPositionRenderer);
     }
+    if (options.savedCauses?.length) {
+      const colors = chartColors(host);
+      this.savedCausesRenderer = new ChartSavedCausesPrimitive(this.chart, this.candles, timeframe, () => this.domain, options.savedCauses, { line: colors.cause });
+      this.candles.attachPrimitive(this.savedCausesRenderer);
+    }
     this.chart.panes()[0]!.setStretchFactor(9);
     this.chart.panes()[1]!.setStretchFactor(1);
     this.volumes.priceScale().applyOptions({ scaleMargins: { top: 0.05, bottom: 0 }, autoScale: true });
@@ -151,13 +159,15 @@ export class ChartAdapter {
       this.chart.timeScale().unsubscribeSizeChange(this.sizeChanged);
     });
     this.chart.subscribeCrosshairMove((event) => {
-      if (!this.canLoad() || !event.point || event.time === undefined || event.point.x < 0 || event.point.y < 0) { this.tooltip.textContent = ""; return; }
-      const bar = this.displayBar(unixTime(event.time));
-      const preliminary = this.live?.book.get(unixTime(event.time));
+      if (!this.canLoad() || !event.point || event.point.x < 0 || event.point.y < 0) { this.tooltip.textContent = ""; return; }
       const hovered = typeof event.hoveredObjectId === "string" ? event.hoveredObjectId : undefined;
-      const extra = this.indicatorRenderer?.tooltip(unixTime(event.time), hovered);
       const position = this.savedPositionRenderer?.describe(hovered);
-      this.tooltip.textContent = [bar ? `${formatUnix(bar.openAt)} · O ${bar.open}  H ${bar.high}  L ${bar.low}  C ${bar.close} · Объём ${bar.volume}` : "", preliminary && !preliminary.confirmed ? "Предварительная свеча" : "", preliminary && !preliminary.complete ? "Неполный период" : "", position, extra].filter(Boolean).join(" · ");
+      const cause = this.savedCausesRenderer?.describe(hovered);
+      const time = event.time === undefined ? undefined : unixTime(event.time);
+      const bar = time === undefined ? undefined : this.displayBar(time);
+      const preliminary = time === undefined ? undefined : this.live?.book.get(time);
+      const extra = time === undefined ? "" : this.indicatorRenderer?.tooltip(time, hovered);
+      this.tooltip.textContent = [bar ? `${formatUnix(bar.openAt)} · O ${bar.open}  H ${bar.high}  L ${bar.low}  C ${bar.close} · Объём ${bar.volume}` : "", preliminary && !preliminary.confirmed ? "Предварительная свеча" : "", preliminary && !preliminary.complete ? "Неполный период" : "", cause, position, extra].filter(Boolean).join(" · ");
     });
     host.addEventListener("pointerdown", this.pointerDown, true);
     host.addEventListener("mousedown", this.priceMouseDown, true);
@@ -229,6 +239,7 @@ export class ChartAdapter {
     this.stopLive();
     for (const cleanup of this.cleanup) cleanup();
     if (this.savedPositionRenderer) { this.candles.detachPrimitive(this.savedPositionRenderer); this.savedPositionRenderer = undefined; }
+    if (this.savedCausesRenderer) { this.candles.detachPrimitive(this.savedCausesRenderer); this.savedCausesRenderer = undefined; }
     this.indicatorRenderer?.dispose(); this.indicatorRenderer = undefined; this.indicatorResponse = undefined; this.indicators = [];
     this.chart.remove(); this.bars.clear(); this.covered = []; this.tooltip.textContent = "";
   }
@@ -586,6 +597,7 @@ export class ChartAdapter {
     });
     this.candles.applyOptions({ upColor: colors.up, downColor: colors.down, borderUpColor: colors.up, borderDownColor: colors.down, wickUpColor: colors.up, wickDownColor: colors.down });
     this.savedPositionRenderer?.setColors({ target: colors.up, stop: colors.down, text: colors.text });
+    this.savedCausesRenderer?.setColors({ line: colors.cause });
     // Recolor existing volumes without changing their times, viewport, or fetching any data.
     this.volumes.setData(this.volumes.data().map((point) => {
       const bar = this.displayBar(unixTime(point.time));
