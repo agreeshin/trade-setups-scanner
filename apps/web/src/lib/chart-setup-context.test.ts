@@ -1,0 +1,86 @@
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { getChartSetupContext, MAX_SETUP_CONTEXT_BYTES, parseChartContextQuery, parseChartSetupContext } from "./chart-setup-context";
+import { chartSetupContextFixture } from "../../test/chart-setup-context-fixture";
+import { bucketAt } from "./chart-api";
+
+afterEach(() => vi.unstubAllGlobals());
+describe("strict contextual query precedence", () => {
+  it("uses only setupId even when other chart parameters are conflicting, repeated or malformed", () => {
+    expect(parseChartContextQuery("?setupId=41&instrumentId=1&tf=bad&from=no&to=0&tf=1m")).toEqual({ kind: "setup", setupId: 41 });
+    expect(parseChartContextQuery("?tf=1m")).toEqual({ kind: "workspace" });
+  });
+  it.each(["", "0", "-1", "01", "1.1", "1e3", "%2B1", "%2041", "2147483648", "9007199254740992", "41&setupId=42"])("rejects setupId=%s without workspace fallback", (value) => {
+    expect(parseChartContextQuery(`?setupId=${value}`)).toMatchObject({ kind: "invalid" });
+  });
+});
+describe("bounded immutable v1 saved context decoder", () => {
+  it("preserves every saved recommendation/outcome/parameter/cause value without deriving geometry", () => {
+    const saved = chartSetupContextFixture(); expect(parseChartSetupContext(saved, 41)).toEqual(saved);
+    expect(parseChartSetupContext(saved, 41).signalAt % 300).not.toBe(0);
+  });
+  it("accepts explicit unavailable legacy sections and never supplies a current/default view", () => {
+    const saved = chartSetupContextFixture(); saved.view = { status: "unavailable", reason: "not_saved" }; saved.algorithm.version = null;
+    saved.recommendation = saved.outcome = saved.causes = { status: "unavailable", reason: "not_saved" };
+    expect(parseChartSetupContext(saved, 41)).toEqual(saved);
+  });
+  it.each([
+    { version: 2 }, { setupId: 42 }, { instrument: null }, { instrument: { instrumentId: null, exchange: "bybit", category: "linear", symbol: "BTC" } },
+    { signalAt: NaN }, { algorithm: { id: "x", version: {}, params: {} } },
+    { view: { status: "available", timeframe: "3m", from: 0, to: 300 } },
+    { view: { status: "available", timeframe: "5m", from: 1, to: 300 } },
+    { view: { status: "available", timeframe: "1m", from: 0, to: 60 * 2001 } },
+    { view: { status: "unavailable", reason: "" } }, { outcome: null }, { recommendation: { status: "available" } },
+    { causes: { status: "available", value: Array(257).fill(0) } }, { extra: "unversioned" },
+  ])("fails closed on malformed fields %j", (patch) => { expect(() => parseChartSetupContext({ ...chartSetupContextFixture(), ...patch }, 41)).toThrow(); });
+  it("bounds nested saved JSON instead of retaining arbitrary recursion or non-JSON values", () => {
+    let value: unknown = 0; for (let depth = 0; depth < 14; depth += 1) value = { value };
+    expect(() => parseChartSetupContext({ ...chartSetupContextFixture(), causes: { status: "available", value } }, 41)).toThrow("структуры");
+    expect(() => parseChartSetupContext({ ...chartSetupContextFixture(), causes: { status: "available", value: undefined } }, 41)).toThrow();
+  });
+  it.each([
+    { setupId: 2147483648 }, { instrument: { instrumentId: 2147483648, exchange: "bybit", category: "linear", symbol: "BTC" } },
+    { instrument: { instrumentId: 2, exchange: "bybit", category: "linear", symbol: "A".repeat(61) } },
+    { instrument: { instrumentId: 2, exchange: "bybit", category: "linear", symbol: "БТК" } },
+    { algorithm: { id: "x", version: 1, params: {} } }, { algorithm: { id: "x", version: null, params: null } },
+    { algorithm: { id: "x\n", version: null, params: {} } }, { algorithm: { id: "я".repeat(65), version: null, params: {} } },
+    { view: { status: "available", timeframe: "5m", from: 1796022000, to: 1796028000 } },
+    { view: { status: "available", value: { timeframe: "5m", from: 0, to: 300 } } },
+    { view: { status: "available", value: { timeframe: "1m", from: 1795980000, to: 1796040060 } } },
+    { view: { status: "available", value: { timeframe: "1w", from: 345600, to: 345600 + 262 * 604800 } } },
+  ])("rejects draft shape and out-of-contract backend-v1 values %j", (patch) => { expect(() => parseChartSetupContext({ ...chartSetupContextFixture(), ...patch }, 41)).toThrow(); });
+  it("rejects depth nine and UTF-8/control violations inside exact saved JSON", () => {
+    let value: unknown = 0; for (let depth = 0; depth < 9; depth += 1) value = { value };
+    for (const bad of [value, "я".repeat(2049), "saved\u0000text"]) expect(() => parseChartSetupContext({ ...chartSetupContextFixture(), recommendation: { status: "available", value: { bad } } }, 41)).toThrow();
+  });
+  it("enforces int32 identities, total response budget, and the independent 1830-day bound", () => {
+    expect(MAX_SETUP_CONTEXT_BYTES).toBe(65536); expect(parseChartContextQuery("?setupId=2147483647")).toEqual({ kind: "setup", setupId: 2147483647 });
+    expect(() => parseChartSetupContext({ ...chartSetupContextFixture(), setupId: 2147483648 }, 2147483648)).toThrow();
+    const saved = chartSetupContextFixture(); const week = bucketAt(saved.signalAt, "1w");
+    expect(() => parseChartSetupContext({ ...saved, view: { status: "available", value: { timeframe: "1w", from: week - 262 * 604800, to: week + 604800 } } }, 41)).toThrow("лимит окна");
+  });
+  it("checks saved cause identity, causality, exact positive decimals and supported fact schema", () => {
+    const saved = chartSetupContextFixture(); if (saved.causes.status !== "available" || !Array.isArray(saved.causes.value)) throw new Error("fixture");
+    const cause = saved.causes.value[0]; if (!cause || typeof cause !== "object" || Array.isArray(cause)) throw new Error("fixture");
+    for (const patch of [{ price: "0" }, { price: "1e2" }, { availableAt: saved.signalAt + 1 }, { anchorAt: saved.signalAt + 1 }, { label: "я".repeat(129) }, { end: { at: 0, price: "12" } }, { extra: true }]) {
+      expect(() => parseChartSetupContext({ ...saved, causes: { status: "available", value: [{ ...cause, ...patch }] } }, 41)).toThrow();
+    }
+    expect(() => parseChartSetupContext({ ...saved, causes: { status: "available", value: [cause, cause] } }, 41)).toThrow();
+    expect(() => parseChartSetupContext({ ...saved, recommendation: { status: "available", value: 1 } }, 41)).toThrow();
+  });
+  it("rejects overlong JSON numeric tokens without touching exact decimal strings", async () => {
+    const source = JSON.stringify(chartSetupContextFixture()).replace('"riskReturn":2', `"riskReturn":0.${"1".repeat(129)}`);
+    vi.stubGlobal("fetch", vi.fn(() => Promise.resolve(new Response(source))));
+    await expect(getChartSetupContext(41, new AbortController().signal)).rejects.toThrow("Число");
+  });
+  it("requests the authenticated same-origin platform context and explains 404", async () => {
+    const fetch = vi.fn<(path: string, init?: RequestInit) => Promise<Response>>(() => Promise.resolve(new Response(JSON.stringify(chartSetupContextFixture())))); vi.stubGlobal("fetch", fetch);
+    expect(await getChartSetupContext(41, new AbortController().signal)).toEqual(chartSetupContextFixture());
+    expect(fetch.mock.calls[0]).toMatchObject(["/v1/chart/setup-context/41", { credentials: "same-origin", redirect: "error", cache: "no-store" }]);
+    expect(new Headers(fetch.mock.calls[0]![1]?.headers).get("x-platform-request")).toBe("1");
+    fetch.mockResolvedValue(new Response("not found", { status: 404 })); await expect(getChartSetupContext(41, new AbortController().signal)).rejects.toThrow("HTTP 404");
+  });
+  it("cancels oversized response bodies before JSON parsing", async () => {
+    const cancel = vi.fn(); vi.stubGlobal("fetch", vi.fn(() => Promise.resolve(new Response(new ReadableStream({ start(controller) { controller.enqueue(new Uint8Array(MAX_SETUP_CONTEXT_BYTES + 1)); }, cancel })))));
+    await expect(getChartSetupContext(41, new AbortController().signal)).rejects.toThrow("лимит размера"); expect(cancel).toHaveBeenCalledOnce();
+  });
+});

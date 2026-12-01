@@ -4,6 +4,8 @@
 mod indicators;
 #[path = "chart_live.rs"]
 mod live;
+#[path = "chart_setup_context.rs"]
+mod setup_context;
 #[path = "chart_workspace.rs"]
 mod workspace;
 use crate::{SessionAuth, replay::guard_auth};
@@ -53,6 +55,7 @@ pub fn chart_router(state: Arc<ChartState>) -> Router {
     Router::new()
         .route("/v1/chart/bars", get(bars))
         .route("/v1/chart/live", get(live::stream))
+        .route("/v1/chart/setup-context/{setupId}", get(setup_context::get))
         .route("/v1/chart/indicators", get(indicators::catalog))
         .route(
             "/v1/chart/indicator-requests",

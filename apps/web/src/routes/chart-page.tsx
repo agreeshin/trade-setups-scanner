@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type RefObject } from "react";
+import { Link, useLocation } from "react-router";
 import { ArrowDown, ArrowUp, ChevronDown, Flag, List, Pin, Plus, RotateCcw, Search, X } from "lucide-react";
 import { Alert } from "../components/ui/alert";
 import { Button } from "../components/ui/button";
@@ -15,6 +16,8 @@ import { fetchPlatform, type PlatformState } from "../lib/platform-api";
 import type { CatalogInstrument } from "./instrument-picker";
 import { useRouteActive } from "./route-active";
 import { ChartIndicatorsDialog } from "./chart-indicators-dialog";
+import { getChartSetupContext, parseChartContextQuery, type ChartSetupContext, type SavedSection } from "../lib/chart-setup-context";
+import { formatUnix } from "../lib/datetime-format";
 
 function ChartInstrumentPicker({ instruments, selected, onSelect, add = false }: { instruments: CatalogInstrument[]; selected: CatalogInstrument | undefined; onSelect: (instrument: CatalogInstrument) => void; add?: boolean }) {
   const [open, setOpen] = useState(false);
@@ -72,7 +75,7 @@ function ChartWatchlist({ instruments, selectedId, pins, onPins, onSelect }: { i
   </div>;
 }
 
-function CandleChart({ instrument, timeframe, savedView, controlsRef, onViewChange, indicators, indicatorRatio, onIndicatorRatioChange }: { instrument: CatalogInstrument; timeframe: ChartTimeframe; savedView: ChartWorkspaceView | undefined; controlsRef: RefObject<ChartAdapter | null>; onViewChange: (instrumentId: number, timeframe: ChartTimeframe, view: ChartViewport) => void; indicators: ChartIndicator[]; indicatorRatio: number; onIndicatorRatioChange: (ratio: number) => void }) {
+function CandleChart({ instrument, timeframe, savedView, controlsRef, onViewChange, indicators, indicatorRatio, onIndicatorRatioChange, live = true }: { instrument: Pick<CatalogInstrument, "id" | "symbol" | "exchange">; timeframe: ChartTimeframe; savedView: ChartWorkspaceView | undefined; controlsRef: RefObject<ChartAdapter | null>; onViewChange: (instrumentId: number, timeframe: ChartTimeframe, view: ChartViewport) => void; indicators: ChartIndicator[]; indicatorRatio: number; onIndicatorRatioChange: (ratio: number) => void; live?: boolean }) {
   const active = useRouteActive();
   const host = useRef<HTMLDivElement>(null);
   const tooltip = useRef<HTMLDivElement>(null);
@@ -84,11 +87,11 @@ function CandleChart({ instrument, timeframe, savedView, controlsRef, onViewChan
       ...(initialView ? { initialView } : {}),
       onViewChange: (view) => onViewChange(instrument.id, timeframe, view),
       onIndicatorRatioChange,
-      live: true,
+      live,
     });
     controlsRef.current = instance;
     return () => { instance.dispose(); controlsRef.current = null; };
-  }, [instrument.id, timeframe, initialView, onViewChange, onIndicatorRatioChange, controlsRef]);
+  }, [instrument.id, timeframe, initialView, onViewChange, onIndicatorRatioChange, controlsRef, live]);
   useEffect(() => { controlsRef.current?.setIndicators(indicators); }, [indicators, controlsRef, instrument.id, timeframe]);
   useEffect(() => { controlsRef.current?.setIndicatorRatio(indicatorRatio); }, [indicatorRatio, controlsRef, instrument.id, timeframe]);
   useEffect(() => { controlsRef.current?.setActive(active); }, [active, instrument.id, timeframe, controlsRef]);
@@ -104,14 +107,14 @@ function CandleChart({ instrument, timeframe, savedView, controlsRef, onViewChan
       {status.kind === "ready" && status.count === 0 && <div className="pointer-events-none absolute inset-0 flex items-center justify-center p-6"><p className="rounded-lg bg-card px-5 py-3 text-center text-muted-foreground">{status.emptyReason ?? "Сохранённых свечей этого таймфрейма нет."}<br />Выберите другой инструмент или период.</p></div>}
     </div>
     <div className="flex shrink-0 flex-wrap items-center justify-end gap-x-3 border-t border-input/40 px-2 py-0.5 text-[10px] text-muted-foreground">
-      <span aria-label="Состояние live-потока" role="status" className="mr-auto">{status.live?.kind === "live" ? `Live${status.live.incomplete ? " · неполный период" : ""}` : status.live?.kind === "stale" ? "Live: данные устарели" : status.live?.kind === "unavailable" ? "Live: источник недоступен" : status.live?.kind === "connecting" ? "Live: сверка снимка…" : "Live: приостановлен"}</span>
+      <span aria-label="Состояние live-потока" role="status" className="mr-auto">{!live ? "Live: отключён для контекста" : status.live?.kind === "live" ? `Live${status.live.incomplete ? " · неполный период" : ""}` : status.live?.kind === "stale" ? "Live: данные устарели" : status.live?.kind === "unavailable" ? "Live: источник недоступен" : status.live?.kind === "connecting" ? "Live: сверка снимка…" : "Live: приостановлен"}</span>
       {(status.live?.kind === "stale" || status.live?.kind === "unavailable") && <button type="button" className="underline" onClick={() => controlsRef.current?.retryLive()}>Повторить live</button>}
       <a href="https://www.tradingview.com/" target="_blank" rel="noreferrer" className="underline underline-offset-2 hover:text-foreground">TradingView Lightweight Charts™</a><a href="/lightweight-charts-NOTICE.txt" target="_blank" rel="noreferrer" className="underline underline-offset-2 hover:text-foreground">Лицензия и NOTICE</a>
     </div>
   </div>;
 }
 
-export function ChartPage() {
+function WorkspaceChartPage() {
   const active = useRouteActive();
   const workspace = useChartWorkspace();
   const [catalog, setCatalog] = useState<PlatformState<{ instruments: CatalogInstrument[] }>>({ kind: "loading" });
@@ -168,4 +171,52 @@ export function ChartPage() {
       <aside aria-label="Закреплённые инструменты" className="hidden min-h-0 w-60 shrink-0 flex-col border-l border-input/60 bg-card p-2 md:flex">{watchlist}</aside>
     </div>
   </section>;
+}
+
+function SavedContextSection({ label, section }: { label: string; section: SavedSection }) {
+  return <details className="min-w-0 text-xs"><summary className="cursor-pointer">{label}: {section.status === "available" ? "сохранено" : "недоступно"}</summary>
+    {section.status === "available" ? <pre aria-label={label} className="max-h-32 overflow-auto whitespace-pre-wrap break-words py-1">{JSON.stringify(section.value, null, 2)}</pre> : <p>{section.reason}</p>}
+  </details>;
+}
+function SetupContextChartPage({ setupId }: { setupId: number }) {
+  const active = useRouteActive(); const controlsRef = useRef<ChartAdapter | null>(null);
+  const [state, setState] = useState<{ kind: "loading" } | { kind: "ready"; context: ChartSetupContext } | { kind: "error"; error: string }>({ kind: "loading" });
+  const [revision, setRevision] = useState(0); const [indicators] = useState<ChartIndicator[]>([]);
+  const ignoreView = useCallback(() => { /* Context navigation is local, never a workspace mutation. */ }, []);
+  useEffect(() => {
+    if (!active) return;
+    const controller = new AbortController();
+    void getChartSetupContext(setupId, controller.signal).then((context) => { if (!controller.signal.aborted) setState({ kind: "ready", context }); })
+      .catch((error: unknown) => { if (!controller.signal.aborted) setState({ kind: "error", error: error instanceof Error ? error.message : "Сохранённый контекст недоступен." }); });
+    return () => controller.abort();
+  }, [setupId, active, revision]);
+  const context = state.kind === "ready" ? state.context : undefined;
+  return <section aria-label={`График сохранённого сетапа ${setupId}`} className="flex h-full min-h-0 min-w-0 flex-1 flex-col">
+    <div className="grid shrink-0 gap-1 border-b border-input/60 px-3 py-2 text-xs">
+      <div className="flex flex-wrap items-center justify-between gap-2"><h1 className="font-semibold">Сохранённый сетап #{setupId}</h1><Link to="/chart" className="text-primary underline">Обычное рабочее место</Link></div>
+      <p>Контекст только для просмотра. Рабочее место и личные индикаторы не изменяются; индикаторы и причины не пересчитываются.</p>
+      {context && <>
+        <p>{context.instrument.symbol} · {context.instrument.exchange} · {context.instrument.category} · ID {context.instrument.instrumentId} · Сигнал: {formatUnix(context.signalAt)}</p>
+        <details><summary className="cursor-pointer">Алгоритм: {context.algorithm.id} · версия {context.algorithm.version ?? "не сохранена"}</summary><pre aria-label="Сохранённые параметры алгоритма" className="max-h-32 overflow-auto whitespace-pre-wrap break-words">{JSON.stringify(context.algorithm.params, null, 2)}</pre></details>
+        <div className="grid min-w-0 gap-1 sm:grid-cols-3"><SavedContextSection label="Сохранённая рекомендация" section={context.recommendation} /><SavedContextSection label="Сохранённый исход" section={context.outcome} /><SavedContextSection label="Сохранённые причины" section={context.causes} /></div>
+        <p role="status">{context.causes.status === "available" ? "Факты причин сохранены; геометрия причин в этом срезе не отображается: renderer сохранённых причин не подключён." : `Причины недоступны: ${context.causes.reason}`}</p>
+      </>}
+    </div>
+    {state.kind === "loading" && <p role="status" className="p-3">Загрузка сохранённого контекста…</p>}
+    {state.kind === "error" && <Alert role="alert" variant="destructive"><span>{state.error}</span><Button variant="outline" size="sm" onClick={() => setRevision((value) => value + 1)}>Повторить контекст</Button></Alert>}
+    {context?.view.status === "unavailable" && <Alert role="alert" variant="warning">Сохранённый вид графика недоступен: {context.view.reason}. Текущие настройки рабочего места не подставляются.</Alert>}
+    {context?.view.status === "available" && <CandleChart key={setupId} instrument={{ id: context.instrument.instrumentId, symbol: context.instrument.symbol, exchange: context.instrument.exchange }} timeframe={context.view.value.timeframe}
+      savedView={{ timeframe: context.view.value.timeframe, from: context.view.value.from, to: context.view.value.to, priceRange: null }} controlsRef={controlsRef} onViewChange={ignoreView} indicators={indicators} indicatorRatio={0.25} onIndicatorRatioChange={ignoreView} live={false} />}
+  </section>;
+}
+
+/** Freeze the last chart query while another keep-alive route owns the URL. Ordinary chart
+ * identity/lifecycle is unchanged; contextual mode owns one bounded snapshot, no workspace. */
+export function ChartPage() {
+  const active = useRouteActive(); const location = useLocation(); const [lastSearch, setLastSearch] = useState(location.search);
+  if (active && lastSearch !== location.search) setLastSearch(location.search);
+  const query = parseChartContextQuery(active ? location.search : lastSearch);
+  if (query.kind === "workspace") return <WorkspaceChartPage />;
+  if (query.kind === "invalid") return <section aria-label="Ошибка контекста графика"><Alert role="alert" variant="destructive">{query.error} Другой инструмент не открыт.</Alert><Link to="/chart">Обычное рабочее место</Link></section>;
+  return <SetupContextChartPage key={query.setupId} setupId={query.setupId} />;
 }

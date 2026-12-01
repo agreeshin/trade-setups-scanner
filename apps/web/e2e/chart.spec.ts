@@ -3,6 +3,7 @@ import type { ChartWorkspace, ChartWorkspaceOperation } from "../src/lib/chart-w
 import { chartIndicatorCatalogFixture, chartIndicatorResponseFixture } from "../test/chart-indicator-fixture";
 import type { ChartIndicator, IndicatorComputation, IndicatorScope } from "../src/lib/chart-indicators";
 import type { ChartLiveCandle } from "../src/lib/chart-live";
+import { chartSetupContextFixture } from "../test/chart-setup-context-fixture";
 
 const periods: Record<string, number> = { "1m": 60, "2m": 120, "5m": 300, "10m": 600, "15m": 900, "30m": 1800, "1h": 3600, "2h": 7200, "4h": 14400, "1d": 86400, "1w": 604800 };
 const shift = (at: number, tf: string, count: number) => {
@@ -136,6 +137,65 @@ interface BrowserLiveSession {
   send: (event: string, value: unknown) => void; close: () => void;
 }
 interface BrowserLiveFixture { sessions: BrowserLiveSession[] }
+async function setupContextFixture(page: Page) {
+  const reads: { id: number; authenticated: boolean }[] = []; const mutations: string[] = [];
+  await page.route("**/v1/**", async (route) => {
+    const request = route.request(); const url = new URL(request.url());
+    if (request.method() !== "GET") mutations.push(url.pathname);
+    if (url.pathname.startsWith("/v1/chart/setup-context/")) {
+      const id = Number(url.pathname.split("/").at(-1)); reads.push({ id, authenticated: request.headers()["x-platform-request"] === "1" });
+      if (id === 404) return route.fulfill({ status: 404, json: { error: "setup_not_found" } });
+      const context = chartSetupContextFixture(id); if (id === 42) context.view = { status: "unavailable", reason: "not_saved" };
+      return route.fulfill({ json: context });
+    }
+    if (url.pathname === "/v1/algorithms") return route.fulfill({ json: { algorithms: [{ id: "price_volume_spike", name: "Saved fixture", version: "1", description: "", enabled: true, params: {}, fields: [] }] } });
+    if (url.pathname === "/v1/setups/outcomes/refresh") return route.fulfill({ json: { snapshotId: 42, observedThroughUnix: 1_796_040_000, processed: 0, computed: 0, updated: 0, nextCursor: null } });
+    if (url.pathname === "/v1/setups/analytics/studies") return route.fulfill({ json: { studies: [] } });
+    if (url.pathname === "/v1/setups/analytics") return route.fulfill({ json: { totals: { selected: 0, gatePassed: 0, closed: 0, meanR: null }, studies: [], setups: [] } });
+    if (url.pathname === "/v1/setups") return route.fulfill({ json: { setups: [41, 42].map((id) => ({ id, symbol: id === 41 ? "ETHUSDT" : "OLDUSDT", exchange: "other", category: "linear", algorithmId: "price_volume_spike", algorithmVersion: "saved-v1", closePrice: "100", openTimeUnix: 1_796_020_000, closeTimeUnix: 1_796_025_037, params: {}, recommendation: null, tradeOutcome: null })), total: 2, offset: 0, limit: 25, snapshotId: 42 } });
+    return route.fallback();
+  });
+  return { reads, mutations };
+}
+
+test("saved setup history chart action opens frozen context and Back/Forward restores ordinary workspace without PATCH or live-follow", async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 }); await installLiveFixture(page);
+  const normal = indicatorWorkspace([savedRsi("ordinary-rsi", 14)]); normal.pins = [{ instrumentId: 1, color: "#123456" }];
+  normal.views[1] = { timeframe: "1m", from: 1_796_028_000, to: 1_796_040_000, priceRange: { min: 90, max: 150 } };
+  const fixture = await chartFixture(page, normal, undefined, true); const context = await setupContextFixture(page);
+  await page.goto("/chart"); await expect(plot(page)).toHaveAttribute("aria-label", /BTCUSDT, bybit, 1m$/); await expect(plot(page).locator("..")).toHaveAttribute("aria-busy", "false");
+  await expect.poll(async () => (await liveSessions(page)).length).toBe(1); expect(fixture.writes).toHaveLength(0);
+  await page.getByRole("link", { name: "Сетапы", exact: true }).click();
+  const history = page.getByRole("region", { name: "История сохранённых сетапов" }); await expect(history.getByRole("button", { name: "Подробности ETHUSDT" })).toBeVisible();
+  const calculations = fixture.indicatorRequests.length; const mutationCount = context.mutations.length;
+  await history.getByRole("link", { name: "График ETHUSDT", exact: true }).click();
+  await expect(page).toHaveURL(/\/chart\?setupId=41$/); await expect(page.getByRole("heading", { name: "Сохранённый сетап #41" })).toBeVisible();
+  await expect(plot(page)).toHaveAttribute("aria-label", /ETHUSDT, other, 5m$/); await expect(plot(page).locator("..")).toHaveAttribute("aria-busy", "false");
+  const saved = chartSetupContextFixture(); if (saved.view.status !== "available") throw new Error("fixture");
+  expect(fixture.reads.at(-1)!.query.get("instrumentId")).toBe("2"); expect(fixture.reads.at(-1)!.query.get("from")).toBe(String(saved.view.value.from)); expect(fixture.reads.at(-1)!.query.get("to")).toBe(String(saved.view.value.to));
+  await expect(page.getByLabel("Состояние live-потока")).toHaveText("Live: отключён для контекста"); expect((await liveSessions(page)).every((session) => session.closed)).toBe(true);
+  await page.getByText("Сохранённая рекомендация: сохранено", { exact: true }).click(); await expect(page.getByLabel("Сохранённая рекомендация", { exact: true })).toContainText('"tpPct": "14.0000"');
+  await expect(page.getByText(/renderer сохранённых причин не подключён/)).toBeVisible();
+  const candleReads = fixture.reads.length;
+  await page.evaluate(() => (window as unknown as { __chartLiveFixture: BrowserLiveFixture }).__chartLiveFixture.sessions[0]!.send("candle", { instrumentId: 1, timeframe: "1m", candle: {} })); await page.waitForTimeout(150);
+  expect(fixture.reads).toHaveLength(candleReads); expect(fixture.indicatorRequests).toHaveLength(calculations); expect(context.mutations).toHaveLength(mutationCount); expect(fixture.writes).toHaveLength(0); expect(fixture.workspace()).toEqual(normal);
+  await page.screenshot({ path: test.info().outputPath("saved-setup-context.png") });
+  await page.goBack(); await expect(history).toBeVisible(); await page.goBack(); await expect(plot(page)).toHaveAttribute("aria-label", /BTCUSDT, bybit, 1m$/); await expect(plot(page).locator("..")).toHaveAttribute("aria-busy", "false");
+  expect(fixture.workspace()).toEqual(normal); expect(fixture.writes).toHaveLength(0);
+  await page.goForward(); await expect(history).toBeVisible(); await page.goForward(); await expect(plot(page)).toHaveAttribute("aria-label", /ETHUSDT, other, 5m$/); await expect(page.getByLabel("Состояние live-потока")).toHaveText("Live: отключён для контекста");
+  expect(context.reads.every((read) => read.authenticated)).toBe(true); expect(fixture.writes).toHaveLength(0); expect(fixture.errors).toEqual([]);
+});
+
+test("saved setup legacy-unavailable, 404 and invalid query never open current/default instrument", async ({ page }) => {
+  const fixture = await chartFixture(page); const context = await setupContextFixture(page);
+  await page.goto("/chart?setupId=42&instrumentId=1&tf=1m&from=0&to=60"); await expect(page.getByRole("alert")).toContainText("Сохранённый вид графика недоступен: not_saved");
+  await expect(plot(page)).toHaveCount(0); expect(fixture.reads).toHaveLength(0); expect(fixture.writes).toHaveLength(0);
+  await page.goto("/chart?setupId=404"); await expect(page.getByRole("alert")).toContainText("HTTP 404"); await expect(plot(page)).toHaveCount(0);
+  const count = context.reads.length; await page.goto("/chart?setupId=01&instrumentId=1"); await expect(page.getByRole("alert")).toContainText("Некорректный setupId"); await expect(plot(page)).toHaveCount(0); expect(context.reads).toHaveLength(count);
+  await page.goto("/chart?setupId=41&instrumentId=1&tf=bad&from=no&to=0"); await expect(plot(page)).toHaveAttribute("aria-label", /ETHUSDT, other, 5m$/); await expect(plot(page).locator("..")).toHaveAttribute("aria-busy", "false");
+  expect(fixture.reads.every((read) => read.query.get("instrumentId") === "2" && read.query.get("timeframe") === "5m" && read.query.has("from"))).toBe(true);
+  expect(fixture.writes).toHaveLength(0); expect(fixture.indicatorRequests).toHaveLength(0); expect(context.mutations).toHaveLength(0); expect(fixture.errors).toEqual([]);
+});
 async function installLiveFixture(page: Page) {
   // Only the live fetch is a controllable browser ReadableStream; SSE decoding,
   // aborts, real Lightweight Charts drawing and all other HTTP fixtures stay real.

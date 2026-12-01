@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
+import { Link } from "react-router";
 import { Badge } from "../components/ui/badge";
 import { SetupOutcomeBadge } from "../components/entity-status-badge";
 import { Button } from "../components/ui/button";
@@ -111,7 +112,9 @@ export function SetupHistoryTable({ filter, revision = 0 }: { filter: SetupHisto
           <TableCell numeric className={outcomeMeanClass(outcome?.riskReturn ?? null)}>{formatOutcomeRisk(outcome?.riskReturn ?? null)}</TableCell>
           <TableCell><SetupOutcomeBadge status={outcome?.status} recommended={!!setup.recommendation} /></TableCell>
           <TableCell>{setup.recommendation?.studyId ? `№${setup.recommendation.studyId}` : "—"}</TableCell>
-          <TableCell><Button id={`setup-details-${setup.id}`} variant="outline" size="sm" aria-label={`Подробности ${setup.symbol}`} onClick={() => { if (setup.id !== undefined) setSelection({ id: setup.id, symbol: setup.symbol }); }}>Подробности</Button></TableCell></TableRow>;
+          <TableCell><div className="flex items-center gap-2"><Button id={`setup-details-${setup.id}`} variant="outline" size="sm" aria-label={`Подробности ${setup.symbol}`} onClick={() => { if (setup.id !== undefined) setSelection({ id: setup.id, symbol: setup.symbol }); }}>Подробности</Button>
+            {setup.id !== undefined && Number.isSafeInteger(setup.id) && setup.id > 0 && <Button asChild variant="outline" size="sm"><Link to={`/chart?setupId=${setup.id}`} aria-label={`График ${setup.symbol}`}>График</Link></Button>}
+          </div></TableCell></TableRow>;
       })}</TableBody>
     </Table></div>}
     {page !== undefined && <Pagination label="Страницы сетапов" page={Math.floor(page.offset / page.limit) + 1} pages={Math.ceil(page.total / page.limit)}

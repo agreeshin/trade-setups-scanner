@@ -1,4 +1,6 @@
-import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render as renderTest, screen, within } from "@testing-library/react";
+import type { ReactElement } from "react";
+import { MemoryRouter } from "react-router";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { SetupHistoryTable } from "./setup-history-table";
 import { RouteActiveContext } from "./route-active";
@@ -12,6 +14,7 @@ const page = (id: number, offset = 0) => json({ setups: [row(id)], total: 60, of
 const calls: { path: string; signal: AbortSignal | null | undefined }[] = [];
 let history: (params: URLSearchParams) => Response | Promise<Response>;
 const canonical = "🔴 COIN😀\nАлгоритм: <script>not HTML</script>";
+const render = (ui: ReactElement) => renderTest(ui, { wrapper: MemoryRouter });
 beforeEach(() => {
   vi.useFakeTimers(); calls.length = 0;
   applyInterfaceSettings({ ...DEFAULT_INTERFACE_SETTINGS, timezone: "UTC" });
@@ -29,6 +32,7 @@ it("keeps WATCH/null outcomes visible and pins paging and route-return reads to 
   const view = render(<RouteActiveContext.Provider value><SetupHistoryTable filter={filter} /></RouteActiveContext.Provider>);
   await settle();
   expect(screen.getByText("WATCH1")).toBeInTheDocument(); expect(screen.getByText("Неприменимо")).toHaveAttribute("data-slot", "badge");
+  expect(screen.getByRole("link", { name: "График WATCH1" })).toHaveAttribute("href", "/chart?setupId=1");
   expect(screen.queryByText("+0.00R")).toBeNull();
   fireEvent.click(screen.getByRole("button", { name: "Далее" })); await settle();
   expect(screen.getByText("WATCH2")).toBeInTheDocument(); expect(screen.queryByText("WATCH1")).toBeNull();
