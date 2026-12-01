@@ -9,7 +9,7 @@ import { Field } from "../components/ui/field";
 import { Input } from "../components/ui/input";
 import { Select } from "../components/ui/select";
 import { ChartAdapter, type ChartStatus } from "../lib/chart-adapter";
-import { CHART_TIMEFRAMES, MAX_VISIBLE_BUCKETS, bucketAt, shiftBucket, type ChartTimeframe } from "../lib/chart-api";
+import { CHART_TIMEFRAMES, MAX_VISIBLE_BUCKETS, bucketAt, describeChartCoverage, shiftBucket, type ChartTimeframe } from "../lib/chart-api";
 import type { ChartIndicator } from "../lib/chart-indicators";
 import { DEFAULT_RSI_PANEL_RATIO, acceptChartWorkspaceView, getChartWorkspace, useChartWorkspace, type ChartPin, type ChartViewport, type ChartWorkspaceView } from "../lib/chart-workspace";
 import { fetchPlatform, type PlatformState } from "../lib/platform-api";
@@ -84,6 +84,7 @@ function CandleChart({ instrument, timeframe, savedView, controlsRef, onViewChan
   const [initialView] = useState(() => savedView?.from !== null && savedView?.from !== undefined && savedView.to !== null ? { from: savedView.from, to: savedView.to, priceRange: savedView.priceRange } : undefined);
   const [initialExactView] = useState(exactInitialView);
   const [status, setStatus] = useState<ChartStatus>({ kind: "loading", count: 0 });
+  const coverage = describeChartCoverage(status.coverage);
   useEffect(() => {
     if (!host.current || !tooltip.current) return;
     const instance = new ChartAdapter(host.current, tooltip.current, instrument.id, timeframe, setStatus, {
@@ -106,6 +107,7 @@ function CandleChart({ instrument, timeframe, savedView, controlsRef, onViewChan
     {status.limitReached && <Alert variant="warning" role="status" className="shrink-0">Максимум {MAX_VISIBLE_BUCKETS.toLocaleString("ru-RU")} свечей. Выберите старший таймфрейм.</Alert>}
     {status.indicators?.kind === "error" && <Alert variant="warning" role="alert" className="flex shrink-0 flex-wrap items-center justify-between gap-2"><span>{status.indicators.error} Свечи остаются доступны.</span><Button variant="outline" size="sm" onClick={() => controlsRef.current?.retryIndicators()}>Повторить индикаторы</Button></Alert>}
     {indicators.some((item) => item.visible) && <p aria-label="Состояние индикаторов" role="status" className="shrink-0 truncate px-2 py-0.5 text-[10px] text-muted-foreground">{status.indicators?.kind === "loading" ? "Подготовка индикаторов…" : status.indicators?.summaries?.join(" · ") ?? "Индикаторы: ожидание данных"}</p>}
+    {coverage && <p aria-label="Покрытие текущего окна" role="status" className="shrink-0 px-2 py-0.5 text-[10px] text-muted-foreground">{coverage}</p>}
     <div className="relative min-h-0 min-w-0 flex-1 overflow-hidden bg-card" aria-busy={status.kind === "loading"}>
       <div ref={tooltip} className="pointer-events-none absolute left-2 right-16 top-1 z-10 truncate text-[10px] tabular-nums text-muted-foreground" aria-label="Свеча под курсором" />
       <div ref={host} role="img" aria-label={`Свечи и объёмы ${instrument.symbol}, ${instrument.exchange}, ${timeframe}`} className="h-full min-h-0 w-full min-w-0 flex-1 cursor-crosshair" />

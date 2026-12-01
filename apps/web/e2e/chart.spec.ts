@@ -228,6 +228,49 @@ test("cold window shows checked-page progress beside usable candles until the ta
   expect(fixture.errors).toEqual([]);
 });
 
+test("partial saved candle keeps real OHLCV, quality tooltip and bounded coverage summary", async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 900 });
+  const fixture = await chartFixture(page);
+  const from = Date.UTC(2024, 1, 1) / 1000; const closeAt = Date.UTC(2024, 2, 1) / 1000; const to = Date.UTC(2024, 3, 1) / 1000;
+  const coverageReads: string[] = [];
+  await page.route("**/v1/chart/bars?*", (route) => {
+    coverageReads.push(new URL(route.request().url()).search);
+    return route.fulfill({ json: {
+    bars: [{ openAt: from, closeAt, open: "10.001", high: "12.001", low: "9.001", close: "11.001", volume: "8", turnover: "88", complete: false, quality: { missingMinutes: 3, noTradeMinutes: 2 } }],
+    from, to, latestAnchor: null, nextCursor: null,
+    coverage: { status: "observed_only", missingMinutes: 3, noTradeMinutes: 2, incompleteBars: 1, unknownRanges: [] },
+    } });
+  });
+  await page.goto(`/chart?${new URLSearchParams({ instrumentId: "2", tf: "1M", from: String(from), to: String(to) })}`);
+  await expect(plot(page).locator("..")).toHaveAttribute("aria-busy", "false");
+  await expect(page.getByRole("status", { name: "Покрытие текущего окна" })).toHaveText("Отсутствует минут: 3 · Подтверждённое отсутствие торговли: 2 мин · Неполных сохранённых свечей: 1");
+  await expect.poll(async () => (await canvasPixels(page)).green).toBeGreaterThan(0);
+  const rect = (await plot(page).boundingBox())!;
+  await page.mouse.move(rect.x + rect.width / 2, rect.y + rect.height / 2);
+  await expect(page.getByLabel("Свеча под курсором")).toContainText("Неполная сохранённая свеча: отсутствует минут — 3");
+  await expect(page.getByLabel("Свеча под курсором")).toContainText("O 10.001");
+  expect(coverageReads).toHaveLength(1); expect(coverageReads[0]).toContain("tf=1M".replace("tf=", "timeframe=")); expect(fixture.errors).toEqual([]);
+});
+
+test("saved no-trade and unknown empty windows keep whitespace with distinct explanations", async ({ page }) => {
+  const fixture = await chartFixture(page);
+  let unknown = false;
+  await page.route("**/v1/chart/bars?*", (route) => route.fulfill({ json: {
+    bars: [], from: directChartRange.from, to: directChartRange.to, latestAnchor: null, nextCursor: null,
+    coverage: unknown
+      ? { status: "observed_only", missingMinutes: 0, noTradeMinutes: 0, incompleteBars: 0, unknownRanges: [directChartRange] }
+      : { status: "observed_only", missingMinutes: 0, noTradeMinutes: 20, incompleteBars: 0, unknownRanges: [] },
+  } }));
+  await page.goto(`/chart${directChartSearch()}`);
+  await expect(page.getByText("В выбранном окне сохранено подтверждённое отсутствие торговли.", { exact: false })).toBeVisible();
+  await expect(page.getByRole("status", { name: "Покрытие текущего окна" })).toHaveText("Подтверждённое отсутствие торговли: 20 мин");
+  expect((await canvasPixels(page)).green).toBe(0);
+  unknown = true; await navigateChartContext(page, directChartSearch({ instrumentId: "1" }));
+  await expect(page.getByText("В выбранном окне нет сохранённого подтверждения покрытия.", { exact: false })).toBeVisible();
+  await expect(page.getByRole("status", { name: "Покрытие текущего окна" })).toHaveText("Неизвестное покрытие: 1 интервалов");
+  expect((await canvasPixels(page)).green).toBe(0); expect(fixture.errors).toEqual([]);
+});
+
 interface BrowserLiveSession {
   instrumentId: number; timeframe: string; closed: boolean; authenticated: boolean; credentials: RequestCredentials | undefined;
   send: (event: string, value: unknown) => void; close: () => void;

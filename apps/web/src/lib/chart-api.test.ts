@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { MAX_CHART_RESPONSE_BUCKETS, bucketAt, bucketDistance, getChartBars, mergeChartRanges, missingChartRanges, shiftBucket } from "./chart-api";
+import { MAX_CHART_RESPONSE_BUCKETS, bucketAt, bucketDistance, describeChartBarQuality, describeChartCoverage, getChartBars, mergeChartRanges, missingChartRanges, shiftBucket } from "./chart-api";
 
 afterEach(() => vi.unstubAllGlobals());
 describe("chart UTC bounds and authenticated response contract", () => {
@@ -19,12 +19,12 @@ describe("chart UTC bounds and authenticated response contract", () => {
   it("keeps the server's effective empty bounds instead of inferring candle coverage", async () => {
     vi.stubGlobal("fetch", vi.fn(() => Promise.resolve(new Response(JSON.stringify({ bars: [], from: 120, to: 300, coverage: { status: "observed_only" }, nextCursor: null })))));
     const result = await getChartBars(7, "1m", { from: 120, to: 300 }, new AbortController().signal);
-    expect(result).toEqual({ bars: [], range: { from: 120, to: 300 }, coverage: "observed_only" });
+    expect(result).toEqual({ bars: [], range: { from: 120, to: 300 }, coverage: { status: "observed_only", missingMinutes: 0, noTradeMinutes: 0, incompleteBars: 0, unknownRanges: [] } });
   });
   it("deliberately handles no saved history and no closed bucket", async () => {
     for (const status of ["no_saved_history", "no_closed_bucket"]) {
       vi.stubGlobal("fetch", vi.fn(() => Promise.resolve(new Response(JSON.stringify({ bars: [], from: null, to: null, coverage: { status }, nextCursor: null })))));
-      expect(await getChartBars(7, "1M", undefined, new AbortController().signal)).toEqual({ bars: [], range: undefined, coverage: status });
+      expect(await getChartBars(7, "1M", undefined, new AbortController().signal)).toEqual({ bars: [], range: undefined, coverage: { status, missingMinutes: 0, noTradeMinutes: 0, incompleteBars: 0, unknownRanges: [] } });
     }
   });
   it("does not treat a server failure or partial page as empty success", async () => {
@@ -40,5 +40,23 @@ describe("chart UTC bounds and authenticated response contract", () => {
     }));
     vi.stubGlobal("fetch", vi.fn(() => Promise.resolve(new Response(JSON.stringify({ bars, from: 60_000, to: 60_000 + bars.length * 60, nextCursor: null })))));
     await expect(getChartBars(7, "1m", undefined, new AbortController().signal)).rejects.toThrow("некорректные данные");
+  });
+  it("keeps saved quality distinct from missing minutes and unknown whitespace", async () => {
+    const bar = { openAt: 1_706_745_600, closeAt: 1_709_251_200, open: "10", high: "12", low: "9", close: "11", volume: "8", turnover: "88", complete: false, quality: { missingMinutes: 3, noTradeMinutes: 2 } };
+    const coverage = { status: "observed_only", missingMinutes: 3, noTradeMinutes: 7, incompleteBars: 2, unknownRanges: [{ from: 1_711_929_600, to: 1_714_521_600 }] };
+    vi.stubGlobal("fetch", vi.fn(() => Promise.resolve(new Response(JSON.stringify({ bars: [bar], from: bar.openAt, to: 1_714_521_600, coverage, nextCursor: null })))));
+    const result = await getChartBars(7, "1M", undefined, new AbortController().signal);
+    expect(result.coverage).toEqual(coverage);
+    expect(describeChartBarQuality(result.bars[0]!)).toContain("отсутствует минут — 3");
+    expect(describeChartCoverage(result.coverage)).toBe("Отсутствует минут: 3 · Подтверждённое отсутствие торговли: 7 мин · Неполных сохранённых свечей: 2 · Неизвестное покрытие: 1 интервалов");
+    expect(describeChartCoverage({ ...coverage, status: "no_saved_history" })).toBeUndefined();
+    const legacy = { openAt: bar.openAt, closeAt: bar.closeAt, open: bar.open, high: bar.high, low: bar.low, close: bar.close, volume: bar.volume, turnover: bar.turnover };
+    expect(describeChartBarQuality(legacy)).toBe("Качество сохранённой свечи не сообщено");
+  });
+  it("rejects malformed quality instead of presenting it as no trade", async () => {
+    for (const coverage of [{ status: "observed_only", missingMinutes: 0, noTradeMinutes: -1, incompleteBars: 0, unknownRanges: [] }, { status: "observed_only", missingMinutes: 0, noTradeMinutes: 0, incompleteBars: 0, unknownRanges: [{ from: 60, to: 60 }] }]) {
+      vi.stubGlobal("fetch", vi.fn(() => Promise.resolve(new Response(JSON.stringify({ bars: [], from: 0, to: 120, coverage, nextCursor: null })))));
+      await expect(getChartBars(7, "1m", undefined, new AbortController().signal)).rejects.toThrow(/покрытие|неизвестные интервалы/);
+    }
   });
 });

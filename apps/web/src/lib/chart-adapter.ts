@@ -5,7 +5,7 @@ import {
 import { ChartCalendarAxis } from "./chart-calendar-axis";
 import {
   CHART_PAGE_BUCKETS, MAX_CACHED_BUCKETS, MAX_VISIBLE_BUCKETS, bucketAt, bucketDistance, getChartBars,
-  mergeChartRanges, missingChartRanges, shiftBucket, type ChartBar, type ChartRange, type ChartTimeframe,
+  mergeChartRanges, missingChartRanges, shiftBucket, describeChartBarQuality, type ChartBar, type ChartCoverage, type ChartRange, type ChartTimeframe,
 } from "./chart-api";
 import { effectiveTimezone, formatUnix, subscribeInterfaceSettings } from "./datetime-format";
 import { centeredPriceRange, chartRequestRange, logicalToView, viewToLogical, zoomLogicalRange, type ChartPriceRange, type ChartView } from "./chart-navigation";
@@ -34,6 +34,7 @@ export interface ChartStatus {
   error?: string | undefined;
   limitReached?: boolean;
   emptyReason?: string | undefined;
+  coverage?: ChartCoverage;
   history?: { loadedBuckets: number; totalBuckets: number };
   indicators?: IndicatorStatus;
   live?: ChartLiveStatus;
@@ -76,6 +77,7 @@ export class ChartAdapter {
   private limitReached = false;
   private failure: string | undefined;
   private emptyReason: string | undefined;
+  private coverages: { range: ChartRange; coverage: ChartCoverage }[] = [];
   private controller: AbortController | undefined;
   private timer: ReturnType<typeof setTimeout> | undefined;
   private wheelPending = false;
@@ -181,8 +183,9 @@ export class ChartAdapter {
       const time = event.time === undefined ? undefined : unixTime(event.time);
       const bar = time === undefined ? undefined : this.displayBar(time);
       const preliminary = time === undefined ? undefined : this.live?.book.get(time);
+      const savedQuality = bar && (!preliminary || (!preliminary.confirmed && this.bars.has(preliminary.openAt))) ? describeChartBarQuality(bar) : "";
       const extra = time === undefined ? "" : this.indicatorRenderer?.tooltip(time, hovered);
-      this.tooltip.textContent = [bar ? `${formatUnix(bar.openAt)} · O ${bar.open}  H ${bar.high}  L ${bar.low}  C ${bar.close} · Объём ${bar.volume}` : "", preliminary && !preliminary.confirmed ? "Предварительная свеча" : "", preliminary && !preliminary.complete ? "Неполный период" : "", cause, position, extra].filter(Boolean).join(" · ");
+      this.tooltip.textContent = [bar ? `${formatUnix(bar.openAt)} · O ${bar.open}  H ${bar.high}  L ${bar.low}  C ${bar.close} · Объём ${bar.volume}` : "", savedQuality, preliminary && !preliminary.confirmed ? "Предварительная свеча" : "", preliminary && !preliminary.complete ? "Неполный период" : "", cause, position, extra].filter(Boolean).join(" · ");
     });
     host.addEventListener("pointerdown", this.pointerDown, true);
     host.addEventListener("mousedown", this.priceMouseDown, true);
@@ -258,7 +261,7 @@ export class ChartAdapter {
     if (this.savedPositionRenderer) { this.candles.detachPrimitive(this.savedPositionRenderer); this.savedPositionRenderer = undefined; }
     if (this.savedCausesRenderer) { this.candles.detachPrimitive(this.savedCausesRenderer); this.savedCausesRenderer = undefined; }
     this.indicatorRenderer?.dispose(); this.indicatorRenderer = undefined; this.indicatorResponse = undefined; this.indicators = [];
-    this.chart.remove(); this.bars.clear(); this.covered = []; this.tooltip.textContent = "";
+    this.chart.remove(); this.bars.clear(); this.covered = []; this.coverages = []; this.tooltip.textContent = "";
   }
   private canLoad(): boolean { return this.active && !this.disposed && !document.hidden; }
   private emit(): void {
@@ -269,7 +272,22 @@ export class ChartAdapter {
         totalBuckets: bucketDistance(this.target.from, this.target.to, this.timeframe),
       }
       : undefined;
-    this.report({ kind: this.failure ? "error" : this.busy ? "loading" : "ready", count: this.bars.size + (this.live?.book.values().filter((entry) => !this.bars.has(entry.openAt) && this.domain && entry.openAt >= this.domain.from && entry.openAt < this.domain.to).length ?? 0), error: this.failure, limitReached: this.limitReached, emptyReason: this.emptyReason, ...(history ? { history } : {}), indicators: this.indicatorStatus, live: this.liveStatus });
+    const coverage = this.targetCoverage();
+    this.report({ kind: this.failure ? "error" : this.busy ? "loading" : "ready", count: this.bars.size + (this.live?.book.values().filter((entry) => !this.bars.has(entry.openAt) && this.domain && entry.openAt >= this.domain.from && entry.openAt < this.domain.to).length ?? 0), error: this.failure, limitReached: this.limitReached, emptyReason: this.emptyReason, ...(coverage ? { coverage } : {}), ...(history ? { history } : {}), indicators: this.indicatorStatus, live: this.liveStatus });
+  }
+  private targetCoverage(): ChartCoverage | undefined {
+    const target = this.target;
+    if (!target || missingChartRanges(target, this.covered).length) return undefined;
+    const coverage: ChartCoverage = { status: "observed_only", missingMinutes: 0, noTradeMinutes: 0, incompleteBars: 0, unknownRanges: [] };
+    for (const part of this.coverages) {
+      if (part.range.from < target.from || part.range.to > target.to) return undefined;
+      coverage.missingMinutes += part.coverage.missingMinutes;
+      coverage.noTradeMinutes += part.coverage.noTradeMinutes;
+      coverage.incompleteBars += part.coverage.incompleteBars;
+      coverage.unknownRanges.push(...part.coverage.unknownRanges.filter((range) => range.from < target.to && range.to > target.from).map((range) => ({ from: Math.max(target.from, range.from), to: Math.min(target.to, range.to) })));
+    }
+    coverage.unknownRanges = mergeChartRanges(coverage.unknownRanges);
+    return coverage;
   }
   private stopLive(): void { this.live?.dispose(); this.live = undefined; this.liveTail = undefined; this.liveDeferred = false; this.liveStatus = { kind: "paused" }; }
   private flushLive(): void { if (this.liveDeferred && this.live && !this.dragging && !this.wheelPending) { this.liveDeferred = false; this.reconcileLive(this.live.book.values()); } }
@@ -506,7 +524,10 @@ export class ChartAdapter {
         if (controller.signal.aborted || !this.canLoad()) return;
         this.latestCloseAt = page.latestCloseAt;
         this.initialized = true;
-        this.emptyReason = page.coverage === "no_closed_bucket" ? "Для этого таймфрейма ещё нет закрытой свечи." : page.coverage === "no_saved_history" ? "У инструмента нет сохранённой истории." : undefined;
+        this.emptyReason = page.coverage.status === "no_closed_bucket" ? "Для этого таймфрейма ещё нет закрытой свечи." : page.coverage.status === "no_saved_history" ? "У инструмента нет сохранённой истории." : undefined;
+        this.coverages = page.range ? [{ range: page.range, coverage: page.coverage }] : [];
+        if (!page.bars.length && page.range && page.coverage.unknownRanges.length && page.coverage.unknownRanges.some((range) => range.from <= page.range!.from && range.to >= page.range!.to)) this.emptyReason = "В выбранном окне нет сохранённого подтверждения покрытия.";
+        if (!page.bars.length && page.coverage.noTradeMinutes > 0 && page.coverage.missingMinutes === 0 && !page.coverage.unknownRanges.length) this.emptyReason = "В выбранном окне сохранено подтверждённое отсутствие торговли.";
         if (page.range) {
           this.covered = [page.range]; this.target = page.range;
           this.applyBars(page.bars, page.range, true); this.notifyView();
@@ -528,9 +549,17 @@ export class ChartAdapter {
         if (controller.signal.aborted || !this.canLoad()) return;
         if (result.range?.from !== page.from || result.range.to !== page.to) throw new Error("Сервер не подтвердил полное запрошенное окно графика.");
         this.covered = mergeChartRanges([...this.covered, result.range]);
+        this.coverages.push({ range: result.range, coverage: result.coverage });
         this.applyBars(result.bars, result.range, false); this.emit();
       }
       this.ensureLive();
+      if (this.target && !this.bars.size && !missingChartRanges(this.target, this.covered).length) {
+        const coverage = this.targetCoverage();
+        this.emptyReason = coverage?.noTradeMinutes && !coverage.missingMinutes && !coverage.unknownRanges.length
+          ? "В выбранном окне сохранено подтверждённое отсутствие торговли."
+          : coverage?.missingMinutes ? "В выбранном окне отсутствуют сохранённые минуты."
+            : coverage?.unknownRanges.length ? "В выбранном окне нет сохранённого подтверждения покрытия." : this.emptyReason;
+      }
       if (this.target && !missingChartRanges(this.target, this.covered).length && !this.dragging && !this.wheelPending && this.canLoad() && !controller.signal.aborted) await this.loadIndicators(controller.signal);
     } catch (error) {
       if (!controller.signal.aborted) this.failure = error instanceof Error ? error.message : "Не удалось загрузить график.";
@@ -600,6 +629,10 @@ export class ChartAdapter {
     const to = Math.min(keepTo, extentTo);
     this.domain = { from, to };
     this.covered = this.covered.map((interval) => ({ from: Math.max(from, interval.from), to: Math.min(to, interval.to) })).filter((interval) => interval.from < interval.to);
+    this.coverages = this.coverages.flatMap((item) => {
+      const range = { from: Math.max(from, item.range.from), to: Math.min(to, item.range.to) };
+      return range.from < range.to ? [{ range, coverage: item.coverage }] : [];
+    });
     const candleData = []; const volumeData = [];
     const colors = chartColors(this.host);
     // Whitespace, not synthetic OHLCV, preserves actual UTC gaps on the shared time axis.

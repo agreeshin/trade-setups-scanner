@@ -149,6 +149,29 @@ beforeEach(() => {
 });
 afterEach(() => { adapter.dispose(); host.remove(); applyInterfaceSettings(DEFAULT_INTERFACE_SETTINGS); vi.useRealTimers(); vi.unstubAllGlobals(); });
 
+it("keeps partial saved OHLCV and quality separate from live and empty whitespace", async () => {
+  const from = Date.UTC(2024, 1, 1) / 1000; const to = shiftBucket(from, "1M", 2);
+  const partial: ChartBar = { ...bar(from), closeAt: shiftBucket(from, "1M", 1), complete: false, quality: { missingMinutes: 3, noTradeMinutes: 2 } };
+  historical = () => Promise.resolve(new Response(JSON.stringify({ bars: [partial], from, to, nextCursor: null, coverage: { status: "observed_only", missingMinutes: 3, noTradeMinutes: 2, incompleteBars: 1, unknownRanges: [] } })));
+  const tooltip = remount({ initialView: { from, to, priceRange: null }, live: false }, "1M"); await tick(0);
+  expect(engine.candles.data().find((point) => point.time === from)).toHaveProperty("open", 10.001);
+  expect(engine.candles.data().find((point) => point.time === partial.closeAt)).toEqual({ time: partial.closeAt });
+  expect(reports.mock.calls.at(-1)![0].coverage).toMatchObject({ incompleteBars: 1, missingMinutes: 3, noTradeMinutes: 2 });
+  const listener = engine.chart.subscribeCrosshairMove.mock.calls.at(-1)?.[0] as ((event: { point: { x: number; y: number }; time: number }) => void) | undefined;
+  listener?.({ point: { x: 100, y: 100 }, time: from });
+  expect(tooltip.textContent).toContain("отсутствует минут — 3");
+});
+
+it("distinguishes saved no-trade and unknown empty coverage", async () => {
+  historical = () => Promise.resolve(new Response(JSON.stringify({ bars: [], from: 120_000, to: 120_060, nextCursor: null, coverage: { status: "observed_only", missingMinutes: 0, noTradeMinutes: 1, incompleteBars: 0, unknownRanges: [] } })));
+  remount({ initialView: { from: 120_000, to: 120_060, priceRange: null }, exactInitialView: true, live: false }); await tick(0);
+  expect(reports.mock.calls.at(-1)![0].emptyReason).toContain("подтверждённое отсутствие торговли");
+  expect(engine.candles.data()).toEqual([{ time: 120_000 }]);
+  historical = () => Promise.resolve(new Response(JSON.stringify({ bars: [], from: 120_000, to: 120_060, nextCursor: null, coverage: { status: "observed_only", missingMinutes: 0, noTradeMinutes: 0, incompleteBars: 0, unknownRanges: [{ from: 120_000, to: 120_060 }] } })));
+  remount({ initialView: { from: 120_000, to: 120_060, priceRange: null }, exactInitialView: true, live: false }); await tick(0);
+  expect(reports.mock.calls.at(-1)![0].emptyReason).toContain("нет сохранённого подтверждения");
+});
+
 it("keeps a saved-cause tooltip available without a candle timestamp and detaches its primitive", () => {
   const tooltip = remount({ savedCauses: [{ id: "cause", label: "Причина", anchorAt: 60_001, availableAt: 60_061, price: "11.25", indicatorId: "unknown-saved", indicatorVersion: 7, indicatorParams: {}, end: null }] });
   const listener = engine.chart.subscribeCrosshairMove.mock.calls.at(-1)?.[0] as ((event: { point: { x: number; y: number }; hoveredObjectId: string }) => void) | undefined;
@@ -232,6 +255,22 @@ describe("restored UTC windows and stable navigation", () => {
     finishThird(json([])); await tick(0);
     expect(reports.mock.calls.at(-1)![0]).toMatchObject({ kind: "ready", count: 1 });
     expect(reports.mock.calls.at(-1)![0].history).toBeUndefined();
+  });
+
+  it("aggregates saved coverage only after all target pages are fully checked", async () => {
+    let finishSecond!: (response: Response) => void;
+    let finishThird!: (response: Response) => void;
+    const quality = (page: number) => {
+      const from = 120_000 + page * 12_000; const to = from + 12_000;
+      return Promise.resolve(new Response(JSON.stringify({ bars: [], from, to, nextCursor: null, coverage: { status: "observed_only", missingMinutes: page + 1, noTradeMinutes: 2, incompleteBars: 3, unknownRanges: [{ from, to }] } })));
+    };
+    historical = () => reads.length === 1 ? quality(0) : reads.length === 2 ? new Promise<Response>((resolve) => { finishSecond = resolve; }) : new Promise<Response>((resolve) => { finishThird = resolve; });
+    remount({ initialView: { from: 120_000, to: 156_000, priceRange: null }, live: false }); await tick(0);
+    expect(reports.mock.calls.at(-1)![0].coverage).toBeUndefined();
+    finishSecond(new Response(JSON.stringify({ bars: [], from: 132_000, to: 144_000, nextCursor: null, coverage: { status: "observed_only", missingMinutes: 2, noTradeMinutes: 2, incompleteBars: 3, unknownRanges: [{ from: 132_000, to: 144_000 }] } }))); await tick(0);
+    expect(reports.mock.calls.at(-1)![0].coverage).toBeUndefined();
+    finishThird(new Response(JSON.stringify({ bars: [], from: 144_000, to: 156_000, nextCursor: null, coverage: { status: "observed_only", missingMinutes: 3, noTradeMinutes: 2, incompleteBars: 3, unknownRanges: [{ from: 144_000, to: 156_000 }] } }))); await tick(0);
+    expect(reports.mock.calls.at(-1)![0].coverage).toEqual({ status: "observed_only", missingMinutes: 6, noTradeMinutes: 6, incompleteBars: 9, unknownRanges: [{ from: 120_000, to: 156_000 }] });
   });
 
   it("clears historical progress when a later page fails", async () => {

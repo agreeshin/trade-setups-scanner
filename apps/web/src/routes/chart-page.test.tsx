@@ -71,6 +71,15 @@ it("shows historical progress beside already available candles, then removes it"
   expect(screen.queryByRole("status", { name: "Прогресс истории" })).toBeNull();
 });
 
+it("shows only the available saved coverage summary and distinct empty reasons", async () => {
+  mount(`/chart${directSearch()}`); await screen.findByRole("img", { name: /ETHUSDT/ }); const item = engine.instances.at(-1)!;
+  act(() => { item.report({ kind: "ready", count: 0, coverage: { status: "observed_only", missingMinutes: 3, noTradeMinutes: 7, incompleteBars: 2, unknownRanges: [{ from: directView.from, to: directView.to }] } }); });
+  expect(screen.getByRole("status", { name: "Покрытие текущего окна" })).toHaveTextContent("Отсутствует минут: 3 · Подтверждённое отсутствие торговли: 7 мин · Неполных сохранённых свечей: 2 · Неизвестное покрытие: 1 интервалов");
+  act(() => { item.report({ kind: "ready", count: 0, emptyReason: "В выбранном окне сохранено подтверждённое отсутствие торговли." }); });
+  expect(screen.getByText("В выбранном окне сохранено подтверждённое отсутствие торговли.", { exact: false })).toBeVisible();
+  expect(screen.queryByRole("status", { name: "Покрытие текущего окна" })).toBeNull();
+});
+
 it.each(["valid", "missing"])("direct personal workspace GET waits for exact %s catalog resolution", async (kind) => {
   let finish!: (response: Response) => void; catalogResponse = () => new Promise<Response>((resolve) => { finish = resolve; }); mount(`/chart${directSearch()}`);
   await waitFor(() => expect(calls).toHaveLength(1)); expect(workspaceCalls()).toHaveLength(0); expect(engine.instances).toHaveLength(0);

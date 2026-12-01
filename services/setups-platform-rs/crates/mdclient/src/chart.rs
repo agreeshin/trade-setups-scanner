@@ -95,6 +95,35 @@ impl MarketDataClient {
         .await
     }
 
+    pub async fn chart_aggregate_coverage(
+        &self,
+        instrument_id: i64,
+        timeframe: &str,
+        from_unix: i64,
+        to_unix: i64,
+        limit: u32,
+    ) -> Result<AggregateChartPage, MdClientError> {
+        let request = self
+            .http
+            .get(format!("{}/v1/aggregates/coverage", self.base_url))
+            .header("x-api-key", &self.api_key)
+            .timeout(Duration::from_secs(15))
+            .query(&[
+                ("instrumentId", instrument_id.to_string()),
+                ("timeframe", timeframe.to_owned()),
+                ("fromUnix", from_unix.to_string()),
+                ("toUnix", to_unix.to_string()),
+                ("limit", limit.to_string()),
+                ("includePartial", "true".to_owned()),
+                ("includeCurrent", "false".to_owned()),
+            ]);
+        let response = request
+            .send()
+            .await
+            .map_err(|error| MdClientError::Network(error.without_url().to_string()))?;
+        Self::decode_limited(response, 4 * 1024 * 1024).await
+    }
+
     pub async fn chart_aggregate_page(
         &self,
         query: &AggregateChartQuery<'_>,

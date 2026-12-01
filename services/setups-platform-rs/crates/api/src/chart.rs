@@ -92,6 +92,7 @@ struct ChartBar {
     close: String,
     volume: String,
     turnover: String,
+    complete: bool,
     quality: Value,
 }
 
@@ -229,6 +230,35 @@ fn empty_latest(query: &BarsQuery, checked_at: String, status: &str, anchor: Val
         "checkedAt": checked_at, "nextCursor": null,
         "coverage": {"status": status, "missingRanges": []},
         "units": {"price": "quote", "volume": "base", "turnover": "quote", "priceStep": null}})
+}
+
+fn subtract_ranges(ranges: &[(i64, i64)], evaluated: &[(i64, i64)]) -> Vec<(i64, i64)> {
+    let mut remaining = ranges.to_vec();
+    for &(used_from, used_to) in evaluated {
+        let mut next = Vec::new();
+        for (from, to) in remaining {
+            if used_to <= from || used_from >= to {
+                next.push((from, to));
+                continue;
+            }
+            if from < used_from {
+                next.push((from, used_from));
+            }
+            if used_to < to {
+                next.push((used_to, to));
+            }
+        }
+        remaining = next;
+    }
+    remaining
+}
+
+fn saved_minutes(quality: &Value, field: &str) -> Result<i64, ChartError> {
+    quality
+        .get(field)
+        .and_then(Value::as_i64)
+        .filter(|value| *value >= 0)
+        .ok_or_else(ChartError::source)
 }
 
 fn valid_decimal(value: &str) -> bool {
@@ -371,7 +401,7 @@ async fn read_window(state: &ChartState, query: BarsQuery) -> Result<Value, Char
         _ => return Err(ChartError::invalid("from_and_to_required_together")),
     };
 
-    let (bars, version, checked_at) = if query.timeframe == "1m" {
+    let (bars, version, checked_at, quality) = if query.timeframe == "1m" {
         let (before, _) = raw_guard(&state.market, query.instrument_id, from, to, None).await?;
         let page = state
             .market
@@ -405,21 +435,42 @@ async fn read_window(state: &ChartState, query: BarsQuery) -> Result<Value, Char
                     close: row.close,
                     volume: row.volume,
                     turnover: row.quote_turnover,
+                    complete: true,
                     quality: json!({"status": "saved"}),
                 })
             })
             .collect::<Result<Vec<_>, ChartError>>()?;
+        let coverage = state
+            .market
+            .coverage_range(query.instrument_id, from, to, from, 0, 1)
+            .await?;
+        if coverage.instrument_id != query.instrument_id
+            || coverage.from_unix != from
+            || coverage.to_unix != to
+            || coverage.expected_minutes != (to - from) / 60
+            || coverage.present_minutes != bars.len() as i64
+            || coverage.missing_minutes < 0
+            || coverage.verified_minutes < 0
+            || coverage.present_minutes + coverage.missing_minutes + coverage.verified_minutes
+                != coverage.expected_minutes
+        {
+            return Err(ChartError::source());
+        }
+        let quality = json!({"missingMinutes": coverage.missing_minutes,
+            "noTradeMinutes": coverage.verified_minutes, "incompleteBars": 0,
+            "unknownRanges": []});
         let (after, checked_at) =
             raw_guard(&state.market, query.instrument_id, from, to, Some(before)).await?;
         (
             bars,
             json!({"kind": "raw", "epoch": after.epoch, "revision": after.revision}),
             checked_at,
+            quality,
         )
     } else {
         let page = state
             .market
-            .chart_aggregates(
+            .chart_aggregate_coverage(
                 query.instrument_id,
                 &query.timeframe,
                 from,
@@ -435,16 +486,38 @@ async fn read_window(state: &ChartState, query: BarsQuery) -> Result<Value, Char
         }
         page.snapshot.validate()?;
         let mut bars = Vec::with_capacity(page.candles.len());
+        let mut evaluated = Vec::with_capacity(page.candles.len());
+        let mut missing_minutes = 0_i64;
+        let mut no_trade_minutes = 0_i64;
+        let mut incomplete_bars = 0_i64;
+        let mut cursor = from;
         for row in page.candles {
             if row.instrument_id != query.instrument_id
                 || row.timeframe != query.timeframe
                 || !row.time_closed
-                || !row.real_complete
                 || row.current
+                || bounds(&query.timeframe, row.open_time_unix)?
+                    != (row.open_time_unix, row.end_time_unix)
+                || row.open_time_unix < cursor
             {
                 return Err(ChartError::source());
             }
-            let candle = row.candle.ok_or_else(ChartError::source)?;
+            cursor = row.end_time_unix;
+            let missing = saved_minutes(&row.quality, "missingMinutes")?;
+            let no_trade = saved_minutes(&row.quality, "noTradeMinutes")?;
+            missing_minutes = missing_minutes
+                .checked_add(missing)
+                .ok_or_else(ChartError::source)?;
+            no_trade_minutes = no_trade_minutes
+                .checked_add(no_trade)
+                .ok_or_else(ChartError::source)?;
+            if !row.real_complete {
+                incomplete_bars = incomplete_bars
+                    .checked_add(1)
+                    .ok_or_else(ChartError::source)?;
+            }
+            evaluated.push((row.open_time_unix, row.end_time_unix));
+            let Some(candle) = row.candle else { continue };
             bars.push(ChartBar {
                 open_at: row.open_time_unix,
                 close_at: row.end_time_unix,
@@ -454,13 +527,20 @@ async fn read_window(state: &ChartState, query: BarsQuery) -> Result<Value, Char
                 close: candle.close,
                 volume: candle.volume,
                 turnover: candle.quote_turnover,
+                complete: row.real_complete,
                 quality: row.quality,
             });
         }
+        let unknown = subtract_ranges(&[(from, to)], &evaluated)
+            .into_iter()
+            .map(|(from, to)| json!({"from": from, "to": to}))
+            .collect::<Vec<_>>();
         (
             bars,
             json!({"kind": "aggregate", "epoch": page.snapshot.epoch, "revision": page.snapshot.revision}),
             page.checked_at,
+            json!({"missingMinutes": missing_minutes, "noTradeMinutes": no_trade_minutes,
+                "incompleteBars": incomplete_bars, "unknownRanges": unknown}),
         )
     };
     let mut cursor = from;
@@ -480,7 +560,9 @@ async fn read_window(state: &ChartState, query: BarsQuery) -> Result<Value, Char
         "mode": if latest {"latest"} else {"range"}, "from": from, "to": to, "bars": bars,
         "latestAnchor": latest_anchor, "windowLimitReason": window_limit_reason,
         "readVersion": version, "checkedAt": checked_at, "nextCursor": null,
-        "coverage": {"status": "observed_only", "missingRanges": missing},
+        "coverage": {"status": "observed_only", "missingRanges": missing,
+            "missingMinutes": quality["missingMinutes"], "noTradeMinutes": quality["noTradeMinutes"],
+            "incompleteBars": quality["incompleteBars"], "unknownRanges": quality["unknownRanges"]},
         "units": {"price": "quote", "volume": "base", "turnover": "quote", "priceStep": null}}),
     )
 }

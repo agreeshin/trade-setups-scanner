@@ -2,12 +2,26 @@ import { apiFetch } from "./platform-api";
 
 export const CHART_TIMEFRAMES = ["1m", "2m", "5m", "10m", "15m", "30m", "1h", "2h", "4h", "1d", "1w", "1M"] as const;
 export type ChartTimeframe = typeof CHART_TIMEFRAMES[number];
+export interface ChartBarQuality {
+  status?: "saved";
+  missingMinutes?: number;
+  noTradeMinutes?: number;
+}
 export interface ChartBar {
   openAt: number; closeAt: number;
   open: string; high: string; low: string; close: string; volume: string; turnover: string;
+  complete?: boolean;
+  quality?: ChartBarQuality;
 }
 export interface ChartRange { from: number; to: number }
-export interface ChartBarsPage { bars: ChartBar[]; range: ChartRange | undefined; coverage: string; latestCloseAt?: number }
+export interface ChartCoverage {
+  status: string;
+  missingMinutes: number;
+  noTradeMinutes: number;
+  incompleteBars: number;
+  unknownRanges: ChartRange[];
+}
+export interface ChartBarsPage { bars: ChartBar[]; range: ChartRange | undefined; coverage: ChartCoverage; latestCloseAt?: number }
 export const MAX_VISIBLE_BUCKETS = 2_000;
 export const MAX_CACHED_BUCKETS = 10_000;
 export const MAX_CHART_RESPONSE_BUCKETS = 1_000;
@@ -63,6 +77,14 @@ export function isChartBar(raw: unknown): raw is ChartBar {
   if (raw === null || typeof raw !== "object") return false;
   const bar = raw as Record<string, unknown>;
   if (!Number.isSafeInteger(bar.openAt) || !Number.isSafeInteger(bar.closeAt) || Number(bar.closeAt) <= Number(bar.openAt)) return false;
+  if (bar.complete !== undefined && typeof bar.complete !== "boolean") return false;
+  if (bar.quality === null || (bar.quality !== undefined && (typeof bar.quality !== "object" || Array.isArray(bar.quality)))) return false;
+  const quality = (bar.quality ?? {}) as Record<string, unknown>;
+  if (quality.status !== undefined && quality.status !== "saved") return false;
+  for (const field of ["missingMinutes", "noTradeMinutes"]) {
+    const value = quality[field];
+    if (value !== undefined && (!Number.isSafeInteger(value) || Number(value) < 0)) return false;
+  }
   for (const field of ["open", "high", "low", "close", "volume", "turnover"]) {
     const value = bar[field];
     if (typeof value !== "string" || value.length > 64 || !/^-?\d+(?:\.\d+)?$/.test(value) || !Number.isFinite(Number(value))) return false;
@@ -70,6 +92,42 @@ export function isChartBar(raw: unknown): raw is ChartBar {
   return Number(bar.volume) >= 0 && Number(bar.turnover) >= 0
     && Number(bar.low) <= Math.min(Number(bar.open), Number(bar.close))
     && Number(bar.high) >= Math.max(Number(bar.open), Number(bar.close));
+}
+
+function parseCoverage(raw: unknown): ChartCoverage {
+  const legacy = (status: string): ChartCoverage => ({ status, missingMinutes: 0, noTradeMinutes: 0, incompleteBars: 0, unknownRanges: [] });
+  if (raw === undefined) return legacy("observed_only");
+  if (raw === null || typeof raw !== "object") throw new Error("Сервер не указал покрытие графика.");
+  const value = raw as Record<string, unknown>;
+  if (typeof value.status !== "string") throw new Error("Сервер не указал покрытие графика.");
+  if (value.missingMinutes === undefined && value.noTradeMinutes === undefined && value.incompleteBars === undefined && value.unknownRanges === undefined) return legacy(value.status);
+  for (const field of ["missingMinutes", "noTradeMinutes", "incompleteBars"]) {
+    const count = value[field];
+    if (!Number.isSafeInteger(count) || Number(count) < 0) throw new Error("Сервер вернул некорректное покрытие графика.");
+  }
+  if (!Array.isArray(value.unknownRanges) || value.unknownRanges.length > MAX_CHART_RESPONSE_BUCKETS || !value.unknownRanges.every((range: unknown) => {
+    if (range === null || typeof range !== "object") return false;
+    const item = range as Record<string, unknown>;
+    return Number.isSafeInteger(item.from) && Number.isSafeInteger(item.to) && Number(item.from) >= 0 && Number(item.from) < Number(item.to);
+  })) throw new Error("Сервер вернул некорректные неизвестные интервалы графика.");
+  return { status: value.status, missingMinutes: Number(value.missingMinutes), noTradeMinutes: Number(value.noTradeMinutes), incompleteBars: Number(value.incompleteBars), unknownRanges: (value.unknownRanges as ChartRange[]).map((range) => ({ ...range })) };
+}
+
+export function describeChartBarQuality(bar: ChartBar): string {
+  if (bar.complete) return "Сохранённая свеча полного покрытия";
+  const quality = bar.quality;
+  if (quality?.missingMinutes === undefined || quality.noTradeMinutes === undefined) return "Качество сохранённой свечи не сообщено";
+  return `Неполная сохранённая свеча: отсутствует минут — ${quality.missingMinutes}; подтверждено отсутствие торговли, минут — ${quality.noTradeMinutes}`;
+}
+
+export function describeChartCoverage(coverage: ChartCoverage | undefined): string | undefined {
+  if (!coverage || (coverage.status !== "observed_only" && coverage.status !== "complete")) return undefined;
+  const parts = [];
+  if (coverage.missingMinutes > 0) parts.push(`Отсутствует минут: ${coverage.missingMinutes}`);
+  if (coverage.noTradeMinutes > 0) parts.push(`Подтверждённое отсутствие торговли: ${coverage.noTradeMinutes} мин`);
+  if (coverage.incompleteBars > 0) parts.push(`Неполных сохранённых свечей: ${coverage.incompleteBars}`);
+  if (coverage.unknownRanges.length > 0) parts.push(`Неизвестное покрытие: ${coverage.unknownRanges.length} интервалов`);
+  return parts.length ? parts.join(" · ") : undefined;
 }
 
 /** Only saved platform data; no browser exchange keys, fallback source, or history mutation. */
@@ -107,6 +165,6 @@ export async function getChartBars(instrumentId: number, timeframe: ChartTimefra
     if (typeof anchor !== "object" || !("closeAt" in anchor) || typeof anchor.closeAt !== "number" || !Number.isSafeInteger(anchor.closeAt) || anchor.closeAt < 60 || anchor.closeAt % 60 !== 0 || anchor.closeAt > Date.now() / 1000) throw new Error("Сервер вернул некорректный горизонт сохранённых закрытий.");
     latestCloseAt = anchor.closeAt;
   }
-  const coverage = metadata.coverage;
-  return { bars, range: effectiveRange, coverage: coverage && typeof coverage === "object" && "status" in coverage && typeof coverage.status === "string" ? coverage.status : "observed_only", ...(latestCloseAt !== undefined ? { latestCloseAt } : {}) };
+  const coverage = parseCoverage(metadata.coverage);
+  return { bars, range: effectiveRange, coverage, ...(latestCloseAt !== undefined ? { latestCloseAt } : {}) };
 }

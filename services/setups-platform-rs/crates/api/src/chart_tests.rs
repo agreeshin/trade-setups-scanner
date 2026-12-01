@@ -17,6 +17,8 @@ struct Source {
     requests: Mutex<Vec<(String, Value)>>,
     changed: AtomicBool,
     heads: AtomicBool,
+    partial_coverage: AtomicBool,
+    raw_no_trade: AtomicBool,
     hostile_raw: AtomicBool,
     raw_times: Vec<i64>,
     latest: Option<i64>,
@@ -76,6 +78,7 @@ async fn saved(
 ) -> Json<Value> {
     assert_eq!(headers["x-api-key"], "market-test-key");
     let aggregate = uri.path().contains("aggregates");
+    let coverage = uri.path().ends_with("/coverage");
     source.requests.lock().unwrap().push((
         if aggregate { "aggregate" } else { "raw" }.into(),
         json!(query),
@@ -101,15 +104,61 @@ async fn saved(
         return Json(json!({"candles": candles, "nextCursorUnix": null}));
     }
     assert_eq!(query["includeCurrent"], "false");
-    assert_eq!(query["includePartial"], "false");
+    assert_eq!(
+        query["includePartial"],
+        if coverage { "true" } else { "false" }
+    );
     let end = bounds(&query["timeframe"], from).unwrap().1;
-    Json(
-        json!({"candles": [{"instrumentId": 7, "timeframe": query["timeframe"],
+    let candle = json!({"instrumentId": 7, "timeframe": query["timeframe"],
         "openTimeUnix": from, "endTimeUnix": end, "candle": ohlcv(),
-        "timeClosed": true, "realComplete": true, "current": false, "quality": {"fixture": true}}],
+        "timeClosed": true, "realComplete": true, "current": false,
+        "quality": {"fixture": true, "missingMinutes": 0, "noTradeMinutes": 0}});
+    let mut candles = vec![candle.clone()];
+    if coverage && source.partial_coverage.load(Ordering::SeqCst) {
+        candles[0]["realComplete"] = json!(false);
+        candles[0]["quality"] = json!({"missingMinutes": 3, "noTradeMinutes": 2});
+        candles.push(json!({"instrumentId": 7, "timeframe": query["timeframe"],
+            "openTimeUnix": end, "endTimeUnix": bounds(&query["timeframe"], end).unwrap().1,
+            "candle": null, "timeClosed": true, "realComplete": false, "current": false,
+            "quality": {"missingMinutes": 0, "noTradeMinutes": 5}}));
+    }
+    Json(json!({"candles": candles,
         "heads": if source.heads.load(Ordering::SeqCst) {vec![json!({"current": true})]} else {vec![]},
         "snapshot": {"epoch": "fixture-epoch", "revision": "9007199254740993"},
-        "nextCursorUnix": null, "checkedAt": "2026-11-30T00:00:00Z"}),
+        "nextCursorUnix": null, "checkedAt": "2026-11-30T00:00:00Z"}))
+}
+
+async fn raw_coverage(
+    State(source): State<Arc<Source>>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Json<Value> {
+    assert_eq!(headers["x-api-key"], "market-test-key");
+    source
+        .requests
+        .lock()
+        .unwrap()
+        .push(("coverage".into(), json!(query)));
+    let from = query["fromUnix"].parse::<i64>().unwrap();
+    let to = query["toUnix"].parse::<i64>().unwrap();
+    let present = source
+        .raw_times
+        .iter()
+        .filter(|at| **at >= from && **at < to)
+        .count() as i64;
+    let expected = (to - from) / 60;
+    let verified = if source.raw_no_trade.load(Ordering::SeqCst) {
+        1
+    } else {
+        0
+    };
+    Json(
+        json!({"instrumentId": 7, "fromUnix": from, "toUnix": to, "splitUnix": from,
+        "expectedMinutes": expected, "presentMinutes": present, "missingMinutes": expected - present - verified,
+        "verifiedMinutes": verified, "warmupExpectedMinutes": 0, "warmupPresentMinutes": 0,
+        "signalExpectedMinutes": expected, "signalPresentMinutes": present,
+        "gaps": [], "gapCount": 0, "offset": 0, "limit": 1,
+        "checkedAt": "2026-11-30T00:00:00Z"}),
     )
 }
 
@@ -131,7 +180,12 @@ async fn fixture_with_pool(pool: sqlx::PgPool) -> Fixture {
     let source_app = Router::new()
         .route("/v1/candles/tail-batch", post(tail))
         .route("/v1/candles", get(saved))
+        .route(
+            "/v1/instruments/{instrumentId}/coverage-range",
+            get(raw_coverage),
+        )
         .route("/v1/aggregates/candles", get(saved))
+        .route("/v1/aggregates/coverage", get(saved))
         .with_state(source.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
@@ -216,11 +270,12 @@ async fn raw_window_rounds_outward_preserves_decimals_and_reports_real_holes() {
     assert_eq!(body["readVersion"]["revision"], "9007199254740993");
     assert!(body["nextCursor"].is_null());
     let recorded = f.source.requests.lock().unwrap();
-    assert_eq!(recorded.len(), 3);
+    assert_eq!(recorded.len(), 4);
     assert_eq!(recorded[0].0, "tail");
     assert_eq!(recorded[1].0, "raw");
+    assert_eq!(recorded[2].0, "coverage");
     assert_eq!(
-        recorded[2].1["readGuards"][0]["previous"]["revision"],
+        recorded[3].1["readGuards"][0]["previous"]["revision"],
         "9007199254740993"
     );
 }
@@ -238,7 +293,7 @@ async fn latest_minute_window_ends_at_saved_history_not_wall_clock() {
         body["latestAnchor"],
         json!({"kind": "raw_watermark", "openAt": 60_000, "closeAt": 60_060})
     );
-    assert_eq!(f.source.requests.lock().unwrap().len(), 4);
+    assert_eq!(f.source.requests.lock().unwrap().len(), 5);
 }
 
 #[tokio::test]
@@ -282,6 +337,47 @@ async fn changed_raw_source_does_not_publish_a_mixed_window() {
 }
 
 #[tokio::test]
+async fn raw_window_distinguishes_missing_minutes_from_verified_no_trade() {
+    let f = fixture().await;
+    f.source.raw_no_trade.store(true, Ordering::SeqCst);
+    let (status, body) = request(
+        &f.app,
+        "/v1/chart/bars?instrumentId=7&timeframe=1m&from=120&to=300",
+        true,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["bars"].as_array().unwrap().len(), 2);
+    assert_eq!(body["bars"][0]["complete"], true);
+    assert_eq!(body["coverage"]["missingMinutes"], 0);
+    assert_eq!(body["coverage"]["noTradeMinutes"], 1);
+    assert_eq!(body["coverage"]["unknownRanges"], json!([]));
+}
+
+#[tokio::test]
+async fn aggregate_coverage_retains_partial_real_bars_and_marks_unknown_whitespace() {
+    let f = fixture().await;
+    f.source.partial_coverage.store(true, Ordering::SeqCst);
+    let (status, body) = request(
+        &f.app,
+        "/v1/chart/bars?instrumentId=7&timeframe=1M&from=1706745600&to=1714521600",
+        true,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["bars"].as_array().unwrap().len(), 1);
+    assert_eq!(body["bars"][0]["complete"], false);
+    assert_eq!(body["bars"][0]["quality"]["missingMinutes"], 3);
+    assert_eq!(body["coverage"]["missingMinutes"], 3);
+    assert_eq!(body["coverage"]["noTradeMinutes"], 7);
+    assert_eq!(body["coverage"]["incompleteBars"], 2);
+    assert_eq!(
+        body["coverage"]["unknownRanges"],
+        json!([{"from": 1_711_929_600, "to": 1_714_521_600}])
+    );
+}
+
+#[tokio::test]
 async fn month_history_uses_calendar_bounds_source_quality_and_no_heads() {
     let f = fixture().await;
     let (status, body) = request(
@@ -294,7 +390,10 @@ async fn month_history_uses_calendar_bounds_source_quality_and_no_heads() {
     assert_eq!(body["from"], 1_706_745_600); // 2024-02-01
     assert_eq!(body["to"], 1_709_251_200); // 2024-03-01, leap February
     assert_eq!(body["bars"][0]["closeAt"], 1_709_251_200);
-    assert_eq!(body["bars"][0]["quality"], json!({"fixture": true}));
+    assert_eq!(
+        body["bars"][0]["quality"],
+        json!({"fixture": true, "missingMinutes": 0, "noTradeMinutes": 0})
+    );
     assert_eq!(body["readVersion"]["kind"], "aggregate");
     let recorded = f.source.requests.lock().unwrap();
     assert_eq!(recorded.len(), 1);
