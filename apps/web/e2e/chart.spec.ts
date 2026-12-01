@@ -141,6 +141,65 @@ test("real Canvas colors, native drag/release, wheel debounce and theme preserve
   expect(errors).toEqual([]);
 });
 
+test("IANA tick accents update real Canvas labels without reads, recreation or moving the UTC window", async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 900 });
+  await page.addInitScript(() => {
+    const state = window as unknown as { __chartAxisLabels: { text: string; bold: boolean; x: number; canvas: HTMLCanvasElement }[] };
+    state.__chartAxisLabels = [];
+    const originalFillText = Reflect.get<CanvasRenderingContext2D, "fillText">(CanvasRenderingContext2D.prototype, "fillText");
+    const originalClearRect = Reflect.get<CanvasRenderingContext2D, "clearRect">(CanvasRenderingContext2D.prototype, "clearRect");
+    CanvasRenderingContext2D.prototype.clearRect = function (...args) {
+      if (this.canvas.closest('[role="img"][aria-label^="Свечи и объёмы"]')) state.__chartAxisLabels = state.__chartAxisLabels.filter((label) => label.canvas !== this.canvas);
+      Reflect.apply(originalClearRect, this, args);
+    };
+    CanvasRenderingContext2D.prototype.fillText = function (...args) {
+      const [text, x, y] = args;
+      const host = this.canvas.closest('[role="img"][aria-label^="Свечи и объёмы"]');
+      const rect = this.canvas.getBoundingClientRect(); const hostRect = host?.getBoundingClientRect();
+      if (host && hostRect && rect.top > hostRect.top && rect.bottom <= hostRect.bottom + 1 && y >= 0 && y < this.canvas.height) {
+        state.__chartAxisLabels.push({ text, bold: this.font.includes("bold"), x, canvas: this.canvas });
+      }
+      Reflect.apply(originalFillText, this, args);
+    };
+  });
+  const fixture = await chartFixture(page);
+  const labels = (page: Page) => page.evaluate(() => (window as unknown as { __chartAxisLabels: { text: string; bold: boolean; x: number }[] }).__chartAxisLabels.map(({ text, bold, x }) => ({ text, bold, x })));
+  const from = Date.UTC(2024, 0, 1, 21, 0) / 1000; const to = from + 24 * 3600;
+  const dateLabel = (zone: string) => new Intl.DateTimeFormat("ru-RU", { timeZone: zone, day: "numeric", month: "short" }).format(new Date(Date.UTC(2024, 0, 2, 5, 0)));
+  await page.goto(`/chart?${new URLSearchParams({ instrumentId: "2", tf: "1h", from: String(from), to: String(to) })}`);
+  await expect(plot(page).locator("..")).toHaveAttribute("aria-busy", "false");
+  await expect.poll(async () => (await labels(page)).some((label) => label.text === dateLabel("Europe/Berlin"))).toBe(true);
+  const initial = await labels(page);
+  expect([...new Set(initial.filter((label) => label.bold).map((label) => label.text))]).toEqual([dateLabel("Europe/Berlin")]);
+  expect(initial.some((label) => label.text === "00:00" && label.bold)).toBe(false);
+  const reads = fixture.reads.length;
+  await page.evaluate(() => {
+    const state = window as unknown as { __chartAxisCanvases: HTMLCanvasElement[] };
+    state.__chartAxisCanvases = [...document.querySelectorAll<HTMLCanvasElement>('[role="img"][aria-label^="Свечи и объёмы"] canvas')];
+  });
+  await page.evaluate(async () => {
+    const state = window as unknown as { __chartAxisLabels: unknown[] };
+    state.__chartAxisLabels = [];
+    const settings = JSON.parse(window.localStorage.getItem("interface-datetime-settings-v1") ?? "{}") as Record<string, unknown>;
+    const modulePath = "/src/lib/datetime-format.ts";
+    const { applyInterfaceSettings } = await import(modulePath) as typeof import("../src/lib/datetime-format");
+    applyInterfaceSettings({ ...settings, timezone: "America/New_York" });
+  });
+  await expect.poll(async () => (await labels(page)).some((label) => label.text === dateLabel("America/New_York") && label.bold)).toBe(true);
+  const updated = await labels(page);
+  expect([...new Set(updated.filter((label) => label.bold).map((label) => label.text))]).toEqual([dateLabel("America/New_York")]);
+  expect(updated.some((label) => label.text === "05:00" && label.bold)).toBe(false);
+  expect(updated.find((label) => label.bold)?.x).not.toBe(initial.find((label) => label.bold)?.x);
+  expect(await page.evaluate(() => {
+    const state = window as unknown as { __chartAxisCanvases: HTMLCanvasElement[] };
+    const current = [...document.querySelectorAll('[role="img"][aria-label^="Свечи и объёмы"] canvas')];
+    return current.length === state.__chartAxisCanvases.length && current.every((canvas, index) => canvas === state.__chartAxisCanvases[index]);
+  })).toBe(true);
+  expect(fixture.reads.length).toBe(reads);
+  expect(fixture.reads.every((read) => read.query.get("from") === String(from) && read.query.get("to") === String(to))).toBe(true);
+  expect(fixture.errors).toEqual([]);
+});
+
 test("cold window shows checked-page progress beside usable candles until the target is complete", async ({ page }) => {
   await page.setViewportSize({ width: 1280, height: 900 });
   const fixture = await chartFixture(page);

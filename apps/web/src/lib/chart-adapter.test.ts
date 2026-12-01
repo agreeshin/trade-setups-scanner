@@ -6,6 +6,7 @@ import { chartIndicatorCatalogFixture, chartIndicatorResponseFixture } from "../
 import { createChartIndicator, parseIndicatorCatalog, type ChartIndicator, type IndicatorComputation, type IndicatorResponse, type IndicatorScope } from "./chart-indicators";
 import type { ChartLiveCandle, ChartLiveEvent, ChartLiveTransport } from "./chart-live";
 import { ChartSavedCausesPrimitive, type ChartSavedCause } from "./chart-saved-causes";
+import { applyInterfaceSettings, DEFAULT_INTERFACE_SETTINGS } from "./datetime-format";
 
 const layer = vi.hoisted(() => ({ update: vi.fn<(settings: readonly ChartIndicator[], response: IndicatorResponse | undefined) => void>(), dispose: vi.fn(), finishResize: vi.fn(), hasRsi: false }));
 vi.mock("./chart-indicator-renderer", () => ({ ChartIndicatorRenderer: class {
@@ -42,6 +43,7 @@ const engine = vi.hoisted(() => {
   let width = 800;
   let sizeListener: (() => void) | undefined;
   const createOptions: { timeScale: { maxBarSpacing?: number } }[] = [];
+  const behaviors: unknown[] = [];
   const scale = {
     width: () => width, getVisibleLogicalRange: () => visible, applyOptions: vi.fn(),
     logicalToCoordinate: (logical: number) => visible ? width - 1 - (visible.to - logical + 0.5) * width / (visible.to - visible.from + 1) : null,
@@ -51,9 +53,9 @@ const engine = vi.hoisted(() => {
     subscribeSizeChange: (next: () => void) => { sizeListener = next; }, unsubscribeSizeChange: vi.fn(),
   };
   const chart = { addSeries: vi.fn(), timeScale: () => scale, applyOptions: vi.fn(), subscribeCrosshairMove: vi.fn(), panes: () => [{ setStretchFactor: vi.fn(), getHeight: () => 540 }, { setStretchFactor: vi.fn(), getHeight: () => 60 }], remove: vi.fn() };
-  return { candles, volumes, chart, scale, createOptions, resize: (nextWidth: number) => { width = nextWidth; sizeListener?.(); },
+  return { candles, volumes, chart, scale, createOptions, behaviors, resize: (nextWidth: number) => { width = nextWidth; sizeListener?.(); },
     move: (range: Range) => { visible = range; listener?.(range); },
-    reset: () => { visible = null; listener = undefined; width = 800; sizeListener = undefined; createOptions.length = 0; candles.reset(); volumes.reset(); chart.addSeries.mockReset().mockReturnValueOnce(candles).mockReturnValueOnce(volumes); } };
+    reset: () => { visible = null; listener = undefined; width = 800; sizeListener = undefined; createOptions.length = 0; behaviors.length = 0; candles.reset(); volumes.reset(); chart.addSeries.mockReset().mockReturnValueOnce(candles).mockReturnValueOnce(volumes); } };
 });
 
 describe("live display updates are isolated from saved history and indicators", () => {
@@ -97,7 +99,10 @@ describe("live display updates are isolated from saved history and indicators", 
     adapter.setActive(true); await tick(0); expect(f.sessions).toHaveLength(2); adapter.dispose(); expect(f.sessions[1]!.signal.aborted).toBe(true); expect(vi.getTimerCount()).toBe(0);
   });
 });
-vi.mock("lightweight-charts", () => ({ createChart: (_host: HTMLElement, options: { timeScale: { maxBarSpacing?: number } }) => { engine.createOptions.push(options); return engine.chart; }, CandlestickSeries: {}, HistogramSeries: {}, ColorType: { Solid: "solid" }, CrosshairMode: { Normal: 0 }, LineStyle: { Dashed: 2 }, TickMarkType: {} }));
+vi.mock("lightweight-charts", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("lightweight-charts")>();
+  return { ...actual, createChartEx: (_host: HTMLElement, behavior: unknown, options: { timeScale: { maxBarSpacing?: number } }) => { engine.createOptions.push(options); engine.behaviors.push(behavior); return engine.chart; } };
+});
 
 const bar = (openAt: number): ChartBar => ({ openAt, closeAt: openAt + 60, open: "10.001", high: "12.001", low: "9.001", close: "11.001", volume: "8", turnover: "88" });
 const initial = [bar(60_000), bar(60_060), bar(60_180)];
@@ -142,7 +147,7 @@ beforeEach(() => {
   adapter = new ChartAdapter(host, document.createElement("div"), 7, "1m", reports);
   adapter.setActive(true);
 });
-afterEach(() => { adapter.dispose(); host.remove(); vi.useRealTimers(); vi.unstubAllGlobals(); });
+afterEach(() => { adapter.dispose(); host.remove(); applyInterfaceSettings(DEFAULT_INTERFACE_SETTINGS); vi.useRealTimers(); vi.unstubAllGlobals(); });
 
 it("keeps a saved-cause tooltip available without a candle timestamp and detaches its primitive", () => {
   const tooltip = remount({ savedCauses: [{ id: "cause", label: "Причина", anchorAt: 60_001, availableAt: 60_061, price: "11.25", indicatorId: "unknown-saved", indicatorVersion: 7, indicatorParams: {}, end: null }] });
@@ -154,6 +159,25 @@ it("keeps a saved-cause tooltip available without a candle timestamp and detache
 });
 
 describe("restored UTC windows and stable navigation", () => {
+  it("recomputes labels and weights without chart recreation, reads or UTC viewport changes", async () => {
+    applyInterfaceSettings({ ...DEFAULT_INTERFACE_SETTINGS, timezone: "UTC" });
+    await tick(0);
+    const before = visible(); const beforeTimes = engine.candles.data().map((point) => point.time);
+    const behavior = engine.behaviors[0] as { timezone: string; setTimezone: (zone: string) => boolean };
+    const readsBefore = reads.length; const removesBefore = engine.chart.remove.mock.calls.length; const writesBefore = engine.candles.setData.mock.calls.length;
+    expect(behavior.timezone).toBe("UTC");
+    applyInterfaceSettings({ ...DEFAULT_INTERFACE_SETTINGS, timezone: "Asia/Yekaterinburg" });
+    expect(behavior.timezone).toBe("Asia/Yekaterinburg");
+    expect(engine.candles.setData).toHaveBeenCalledTimes(writesBefore + 2);
+    expect(engine.candles.data().map((point) => point.time)).toEqual(beforeTimes);
+    expect(visible()).toEqual(before); expect(reads).toHaveLength(readsBefore); expect(engine.chart.remove).toHaveBeenCalledTimes(removesBefore);
+    applyInterfaceSettings({ ...DEFAULT_INTERFACE_SETTINGS, timezone: "Asia/Yekaterinburg" });
+    expect(engine.candles.setData).toHaveBeenCalledTimes(writesBefore + 2);
+    const options = engine.chart.applyOptions.mock.calls.at(-1)?.[0] as { timeScale: { tickMarkFormatter: (time: number, type: number) => string } };
+    expect(typeof options.timeScale.tickMarkFormatter).toBe("function");
+    expect(options.timeScale.tickMarkFormatter(60_000, 3)).toBe("21:40");
+  });
+
   it.each(["1m", "5m", "1w", "1M"] as const)("keeps an exact direct one-bucket %s window without padding its read or viewport", async (timeframe) => {
     Object.defineProperty(host, "clientWidth", { configurable: true, value: 1000 });
     const from = timeframe === "1w" ? 345600 : timeframe === "1M" ? Date.UTC(2024, 1, 1) / 1000 : 120_000;

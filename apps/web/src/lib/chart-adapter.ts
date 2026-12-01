@@ -1,7 +1,8 @@
 import {
-  CandlestickSeries, ColorType, CrosshairMode, HistogramSeries, LineStyle, TickMarkType, createChart,
+  CandlestickSeries, ColorType, CrosshairMode, HistogramSeries, LineStyle, TickMarkType, createChartEx,
   type IChartApi, type ISeriesApi, type Logical, type LogicalRange, type Time, type UTCTimestamp,
 } from "lightweight-charts";
+import { ChartCalendarAxis } from "./chart-calendar-axis";
 import {
   CHART_PAGE_BUCKETS, MAX_CACHED_BUCKETS, MAX_VISIBLE_BUCKETS, bucketAt, bucketDistance, getChartBars,
   mergeChartRanges, missingChartRanges, shiftBucket, type ChartBar, type ChartRange, type ChartTimeframe,
@@ -58,6 +59,7 @@ function unixTime(time: Time): number {
  * arrays) are retained. Coverage is clipped to that same domain, so evicted windows can reload. */
 export class ChartAdapter {
   private readonly chart: IChartApi;
+  private readonly calendarAxis: ChartCalendarAxis;
   private readonly candles: ISeriesApi<"Candlestick">;
   private readonly volumes: ISeriesApi<"Histogram">;
   private bars = new Map<number, ChartBar>();
@@ -130,7 +132,8 @@ export class ChartAdapter {
       this.manualPrice = priceRange ? { ...priceRange } : null;
       this.lastNotified = { from, to, priceRange: priceRange ? { ...priceRange } : null };
     }
-    this.chart = createChart(host, {
+    this.calendarAxis = new ChartCalendarAxis(timeframe, effectiveTimezone());
+    this.chart = createChartEx(host, this.calendarAxis, {
       autoSize: true,
       layout: { attributionLogo: true, panes: { enableResize: false } },
       crosshair: { mode: CrosshairMode.Normal, vertLine: { style: LineStyle.Dashed, width: 1 }, horzLine: { style: LineStyle.Dashed, width: 1 } },
@@ -642,11 +645,16 @@ export class ChartAdapter {
   }
   private refreshTimezone(): void {
     const timezone = effectiveTimezone();
-    // TODO(chart-calendar): native tick weights/bold accents still use UTC calendar boundaries.
-    // Replace weighting with an IANA-aware axis adapter when exact calendar accents are added.
+    const weightsChanged = this.calendarAxis.setTimezone(timezone);
     const formatter = (options: Intl.DateTimeFormatOptions) => new Intl.DateTimeFormat("ru-RU", { timeZone: timezone, ...options });
     const year = formatter({ year: "numeric" }); const month = formatter({ month: "short" });
     const day = formatter({ day: "numeric", month: "short" }); const clock = formatter({ hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
+    if (weightsChanged) {
+      const candleData = [...this.candles.data()]; const volumeData = [...this.volumes.data()];
+      this.candles.setData([]); this.volumes.setData([]);
+      this.candles.setData(candleData); this.volumes.setData(volumeData);
+      this.restoreView();
+    }
     this.chart.applyOptions({
       localization: { locale: "ru-RU", timeFormatter: (time: Time) => formatUnix(unixTime(time)) },
       timeScale: { tickMarkFormatter: (time: Time, type: TickMarkType) => {
