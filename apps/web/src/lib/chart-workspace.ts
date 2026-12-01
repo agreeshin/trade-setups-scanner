@@ -1,15 +1,16 @@
 import { useEffect, useState, useSyncExternalStore } from "react";
-import { CHART_TIMEFRAMES, type ChartTimeframe } from "./chart-api";
+import { CHART_TIMEFRAMES, bucketAt, bucketDistance, type ChartTimeframe } from "./chart-api";
 import { MAX_CHART_INDICATORS, indicatorColor, type ChartIndicator } from "./chart-indicators";
 import { apiFetch } from "./platform-api";
 
 export interface ChartPriceRange { min: number; max: number }
 export interface ChartViewport { from: number; to: number; priceRange: ChartPriceRange | null }
 export interface ChartWorkspaceView { timeframe: ChartTimeframe; from: number | null; to: number | null; priceRange: ChartPriceRange | null }
+export interface ChartAcceptedView { timeframe: ChartTimeframe; from: number; to: number; priceRange: null }
 export interface ChartPin { instrumentId: number; color: string | null }
 export interface ChartWorkspace { revision: number; selectedInstrumentId: number | null; pins: ChartPin[]; views: Record<string, ChartWorkspaceView>; indicators: ChartIndicator[]; rsiPanelRatio: number }
 export type ChartWorkspaceOperation = { kind: "select"; instrumentId: number } | { kind: "view"; instrumentId: number; view: ChartWorkspaceView } | { kind: "pins"; pins: ChartPin[] }
-  | { kind: "indicators"; indicators: ChartIndicator[] } | { kind: "rsiPanelRatio"; rsiPanelRatio: number };
+  | { kind: "indicators"; indicators: ChartIndicator[] } | { kind: "rsiPanelRatio"; rsiPanelRatio: number } | { kind: "acceptView"; instrumentId: number; view: ChartAcceptedView };
 interface WorkspaceState { kind: "loading" | "ready" | "error"; workspace: ChartWorkspace | null; error: string | null; saveError: string | null; notice: string | null; saving: boolean; generation: number }
 export const MAX_CHART_PINS = 100;
 export const MAX_CHART_VIEWS = 500;
@@ -56,6 +57,16 @@ function parseRsiPanelRatio(value: unknown): number {
   return value;
 }
 function checkedOperation(operation: ChartWorkspaceOperation): ChartWorkspaceOperation {
+  if (operation.kind === "acceptView") {
+    const view = operation.view;
+    const invalid = () => new Error("Некорректный прямой вид для принятия · invalid_chart_accept_view.");
+    if (!keys(operation, ["kind", "instrumentId", "view"]) || !integer(operation.instrumentId, 1, 2147483647) || !record(view) || !keys(view, ["timeframe", "from", "to", "priceRange"])
+      || !CHART_TIMEFRAMES.includes(view.timeframe) || !integer(view.from, 0, 4_102_444_800) || !integer(view.to, 0, 4_102_444_800) || view.from >= view.to || view.priceRange !== null
+      || bucketAt(view.from, view.timeframe) !== view.from || bucketAt(view.to, view.timeframe) !== view.to) throw invalid();
+    const count = bucketDistance(view.from, view.to, view.timeframe);
+    if (count < 1 || count > 1000 || view.to - view.from > 1830 * 86400) throw invalid();
+    return { kind: "acceptView", instrumentId: operation.instrumentId, view: { timeframe: view.timeframe, from: view.from, to: view.to, priceRange: null } };
+  }
   if (operation.kind === "indicators") {
     if (!keys(operation, ["kind", "indicators"])) throw invalidIndicators();
     return { kind: "indicators", indicators: parseWorkspaceIndicators(operation.indicators) };
@@ -87,54 +98,71 @@ export function parseChartWorkspace(value: unknown): ChartWorkspace {
   return { ...value, indicators, rsiPanelRatio } as unknown as ChartWorkspace;
 }
 class WorkspaceConflict extends Error {}
-async function boundedWorkspaceJson(response: Response, maxBytes: number): Promise<unknown> {
+async function boundedWorkspaceJson(response: Response, maxBytes: number, signal: AbortSignal): Promise<unknown> {
   const reader = response.body?.getReader();
   if (!reader) throw new Error("Пустой ответ рабочего места графика.");
   const buffer = new Uint8Array(maxBytes); let bytes = 0;
+  const abort = () => { void reader.cancel().catch(() => { /* The owning request reports abort, including an already-cancelled fetch reader. */ }); };
+  signal.addEventListener("abort", abort, { once: true });
+  if (signal.aborted) abort();
   try {
     for (;;) {
+      signal.throwIfAborted();
       const part = await reader.read();
+      signal.throwIfAborted();
       if (part.done) break;
       if (bytes + part.value.byteLength > maxBytes) { await reader.cancel(); throw new Error("Ответ рабочего места превышает лимит размера."); }
       buffer.set(part.value, bytes); bytes += part.value.byteLength;
     }
     return JSON.parse(new TextDecoder().decode(buffer.subarray(0, bytes))) as unknown;
-  } finally { reader.releaseLock(); }
+  } finally { signal.removeEventListener("abort", abort); reader.releaseLock(); }
 }
-async function workspaceHttpError(response: Response, description: string): Promise<never> {
+async function workspaceHttpError(response: Response, description: string, signal: AbortSignal): Promise<never> {
   let code = "";
   try {
-    const body = await boundedWorkspaceJson(response, 4096);
+    const body = await boundedWorkspaceJson(response, 4096, signal);
     if (record(body) && typeof body.error === "string" && /^[a-z0-9_]{1,80}$/.test(body.error)) code = ` · ${body.error}`;
   } catch { /* Keep HTTP status for a non-JSON or oversized error response. */ }
+  signal.throwIfAborted();
   throw new Error(`${description}: HTTP ${response.status}${code}.`);
 }
 export async function getChartWorkspace(signal: AbortSignal): Promise<ChartWorkspace> {
+  signal.throwIfAborted();
   const response = await apiFetch("/v1/chart/workspace", { signal });
-  if (!response.ok) return workspaceHttpError(response, "Рабочее место недоступно");
-  const workspace = parseChartWorkspace(await boundedWorkspaceJson(response, MAX_WORKSPACE_RESPONSE_BYTES));
+  if (!response.ok) return workspaceHttpError(response, "Рабочее место недоступно", signal);
+  const workspace = parseChartWorkspace(await boundedWorkspaceJson(response, MAX_WORKSPACE_RESPONSE_BYTES, signal));
   signal.throwIfAborted(); return workspace;
 }
 export async function patchChartWorkspace(revision: number, operation: ChartWorkspaceOperation, signal: AbortSignal): Promise<ChartWorkspace> {
+  signal.throwIfAborted();
   operation = checkedOperation(operation);
   const response = await apiFetch("/v1/chart/workspace", { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ revision, operation }), signal });
-  if (response.status === 409) throw new WorkspaceConflict("Рабочее место изменено в другой вкладке.");
-  if (!response.ok) return workspaceHttpError(response, "Не удалось сохранить график");
-  const workspace = parseChartWorkspace(await boundedWorkspaceJson(response, MAX_WORKSPACE_RESPONSE_BYTES));
+  if (response.status === 409) { await response.body?.cancel(); signal.throwIfAborted(); throw new WorkspaceConflict("Рабочее место изменено в другой вкладке (HTTP 409). Повторите принятие явно, чтобы прочитать актуальную версию."); }
+  if (!response.ok) return workspaceHttpError(response, "Не удалось сохранить график", signal);
+  const workspace = parseChartWorkspace(await boundedWorkspaceJson(response, MAX_WORKSPACE_RESPONSE_BYTES, signal));
   signal.throwIfAborted(); return workspace;
+}
+/** Explicit one-shot acceptance: one bounded GET and one PATCH, no queue, cache or automatic replay.
+ * Owns only the current workspace response until completion/abort; returns the authoritative ACK. */
+export async function acceptChartWorkspaceView(instrumentId: number, view: ChartAcceptedView, signal: AbortSignal): Promise<ChartWorkspace> {
+  const operation = checkedOperation({ kind: "acceptView", instrumentId, view });
+  const workspace = await getChartWorkspace(signal);
+  signal.throwIfAborted();
+  return patchChartWorkspace(workspace.revision, operation, signal);
 }
 function applyOperation(workspace: ChartWorkspace, operation: ChartWorkspaceOperation): ChartWorkspace {
   if (operation.kind === "select") return { ...workspace, selectedInstrumentId: operation.instrumentId };
   if (operation.kind === "pins") return { ...workspace, pins: operation.pins };
   if (operation.kind === "indicators") return { ...workspace, indicators: operation.indicators };
   if (operation.kind === "rsiPanelRatio") return { ...workspace, rsiPanelRatio: operation.rsiPanelRatio };
+  if (operation.kind === "acceptView") return { ...workspace, selectedInstrumentId: operation.instrumentId, views: { ...workspace.views, [operation.instrumentId]: operation.view } };
   return { ...workspace, views: { ...workspace.views, [operation.instrumentId]: operation.view } };
 }
 const address = (operation: ChartWorkspaceOperation) => operation.kind === "view" ? `view:${operation.instrumentId}` : operation.kind;
 const message = (error: unknown) => error instanceof Error ? error.message : "Не удалось сохранить рабочее место.";
 
 /** Page-owned document and serialized revision writer. Pending changes are coalesced per address
- * (at most 505 operations: 500 views + select/pins/indicators/ratio + one in-flight predecessor).
+ * (at most 506 operations: 500 views + select/pins/indicators/ratio/acceptView + one in-flight predecessor).
  * Views are capped at 500, pins at 100, indicators at 8 and 8 KiB. Stop aborts reads/writes
  * and releases the queue; a later start reads authoritative state after an uncertain PATCH. */
 export class ChartWorkspaceClient {
@@ -172,9 +200,10 @@ export class ChartWorkspaceClient {
     const current = this.state.workspace!;
     if (operation.kind === "view" && JSON.stringify(current.views[operation.instrumentId]) === JSON.stringify(operation.view)) return;
     if (operation.kind === "select" && current.selectedInstrumentId === operation.instrumentId) return;
+    if (operation.kind === "acceptView" && current.selectedInstrumentId === operation.instrumentId && JSON.stringify(current.views[operation.instrumentId]) === JSON.stringify(operation.view)) return;
     if (operation.kind === "indicators" && JSON.stringify(current.indicators) === JSON.stringify(operation.indicators)) return;
     if (operation.kind === "rsiPanelRatio" && current.rsiPanelRatio === operation.rsiPanelRatio) return;
-    if ((operation.kind === "pins" && operation.pins.length > MAX_CHART_PINS) || (operation.kind === "view" && !current.views[operation.instrumentId] && Object.keys(current.views).length >= MAX_CHART_VIEWS)) {
+    if ((operation.kind === "pins" && operation.pins.length > MAX_CHART_PINS) || ((operation.kind === "view" || operation.kind === "acceptView") && !current.views[operation.instrumentId] && Object.keys(current.views).length >= MAX_CHART_VIEWS)) {
       this.publish({ saveError: operation.kind === "pins" ? "Можно закрепить не более 100 инструментов." : "Достигнут лимит 500 сохранённых видов инструмента." }); return;
     }
     const firstPending = this.writing ? 1 : 0;

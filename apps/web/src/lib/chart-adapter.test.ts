@@ -40,8 +40,9 @@ const engine = vi.hoisted(() => {
   const candles = series(); const volumes = series();
   let width = 800;
   let sizeListener: (() => void) | undefined;
+  const createOptions: { timeScale: { maxBarSpacing?: number } }[] = [];
   const scale = {
-    width: () => width, getVisibleLogicalRange: () => visible,
+    width: () => width, getVisibleLogicalRange: () => visible, applyOptions: vi.fn(),
     logicalToCoordinate: (logical: number) => visible ? width - 1 - (visible.to - logical + 0.5) * width / (visible.to - visible.from + 1) : null,
     setVisibleLogicalRange: vi.fn((range: Range) => { visible = range; listener?.(range); }),
     subscribeVisibleLogicalRangeChange: (next: typeof listener) => { listener = next; },
@@ -49,9 +50,9 @@ const engine = vi.hoisted(() => {
     subscribeSizeChange: (next: () => void) => { sizeListener = next; }, unsubscribeSizeChange: vi.fn(),
   };
   const chart = { addSeries: vi.fn(), timeScale: () => scale, applyOptions: vi.fn(), subscribeCrosshairMove: vi.fn(), panes: () => [{ setStretchFactor: vi.fn(), getHeight: () => 540 }, { setStretchFactor: vi.fn(), getHeight: () => 60 }], remove: vi.fn() };
-  return { candles, volumes, chart, scale, resize: (nextWidth: number) => { width = nextWidth; sizeListener?.(); },
+  return { candles, volumes, chart, scale, createOptions, resize: (nextWidth: number) => { width = nextWidth; sizeListener?.(); },
     move: (range: Range) => { visible = range; listener?.(range); },
-    reset: () => { visible = null; listener = undefined; width = 800; sizeListener = undefined; candles.reset(); volumes.reset(); chart.addSeries.mockReset().mockReturnValueOnce(candles).mockReturnValueOnce(volumes); } };
+    reset: () => { visible = null; listener = undefined; width = 800; sizeListener = undefined; createOptions.length = 0; candles.reset(); volumes.reset(); chart.addSeries.mockReset().mockReturnValueOnce(candles).mockReturnValueOnce(volumes); } };
 });
 
 describe("live display updates are isolated from saved history and indicators", () => {
@@ -95,7 +96,7 @@ describe("live display updates are isolated from saved history and indicators", 
     adapter.setActive(true); await tick(0); expect(f.sessions).toHaveLength(2); adapter.dispose(); expect(f.sessions[1]!.signal.aborted).toBe(true); expect(vi.getTimerCount()).toBe(0);
   });
 });
-vi.mock("lightweight-charts", () => ({ createChart: () => engine.chart, CandlestickSeries: {}, HistogramSeries: {}, ColorType: { Solid: "solid" }, CrosshairMode: { Normal: 0 }, LineStyle: { Dashed: 2 }, TickMarkType: {} }));
+vi.mock("lightweight-charts", () => ({ createChart: (_host: HTMLElement, options: { timeScale: { maxBarSpacing?: number } }) => { engine.createOptions.push(options); return engine.chart; }, CandlestickSeries: {}, HistogramSeries: {}, ColorType: { Solid: "solid" }, CrosshairMode: { Normal: 0 }, LineStyle: { Dashed: 2 }, TickMarkType: {} }));
 
 const bar = (openAt: number): ChartBar => ({ openAt, closeAt: openAt + 60, open: "10.001", high: "12.001", low: "9.001", close: "11.001", volume: "8", turnover: "88" });
 const initial = [bar(60_000), bar(60_060), bar(60_180)];
@@ -153,17 +154,41 @@ it("keeps a saved-cause tooltip available without a candle timestamp and detache
 
 describe("restored UTC windows and stable navigation", () => {
   it.each(["1m", "5m", "1w", "1M"] as const)("keeps an exact direct one-bucket %s window without padding its read or viewport", async (timeframe) => {
+    Object.defineProperty(host, "clientWidth", { configurable: true, value: 1000 });
     const from = timeframe === "1w" ? 345600 : timeframe === "1M" ? Date.UTC(2024, 1, 1) / 1000 : 120_000;
     const to = shiftBucket(from, timeframe, 1);
     historical = () => Promise.resolve(json([{ ...bar(from), closeAt: to }]));
     remount({ initialView: { from, to, priceRange: null }, exactInitialView: true, live: false }, timeframe); await tick(0);
     expect(reads.map((read) => queryRange(read.url))).toEqual([{ from, to }]); expect(visible(timeframe)).toEqual({ from, to });
-    engine.resize(450); adapter.setActive(false); adapter.setActive(true); await tick(0);
+    expect(engine.createOptions[0]!.timeScale.maxBarSpacing).toBe(1000);
+    Object.defineProperty(host, "clientWidth", { configurable: true, value: 1400 }); engine.resize(1400); adapter.setActive(false); adapter.setActive(true); await tick(0);
+    expect(engine.scale.applyOptions).toHaveBeenLastCalledWith({ maxBarSpacing: 1400 });
     expect(visible(timeframe)).toEqual({ from, to }); expect(reads).toHaveLength(1);
   });
   it("preserves the default two-bucket navigation minimum without the direct opt-in", async () => {
     remount({ initialView: { from: 120_000, to: 120_060, priceRange: null } }); await tick(0);
     expect(visible()).toEqual({ from: 119_940, to: 120_060 }); expect(reads.map((read) => queryRange(read.url))).toEqual([{ from: 119_940, to: 120_060 }]);
+    expect(engine.createOptions[0]!.timeScale.maxBarSpacing).toBeUndefined(); engine.resize(1000); expect(engine.scale.applyOptions).not.toHaveBeenCalled();
+  });
+  it("rejects passive exact range drift after resize, unlocks real pan/zoom, and preserves the user's resulting view across resize/reactivation", async () => {
+    const changed = vi.fn(); remount({ initialView: { from: 120_000, to: 120_060, priceRange: null }, exactInitialView: true, onViewChange: changed }); await tick(0);
+    const initial = visible(); engine.resize(1000); engine.move({ from: -1, to: 0 }); await tick(300);
+    expect(visible()).toEqual(initial); expect(reads).toHaveLength(1); expect(changed).not.toHaveBeenCalled();
+    down(); engine.move({ from: -8, to: -5 }); window.dispatchEvent(new MouseEvent("pointerup")); await tick(0);
+    const panned = visible(); expect(panned).not.toEqual(initial); expect(changed).toHaveBeenCalledOnce(); const readsAfterPan = reads.length;
+    engine.resize(600); engine.move({ from: -100, to: 100 }); await tick(300);
+    expect(visible()).toEqual(panned); expect(reads).toHaveLength(readsAfterPan); expect(changed).toHaveBeenCalledOnce();
+    adapter.setActive(false); engine.move({ from: -200, to: 200 }); adapter.setActive(true); engine.move({ from: -1, to: 0 }); await tick(0);
+    expect(visible()).toEqual(panned); expect(reads).toHaveLength(readsAfterPan);
+    wheel(80); const zoomed = visible(); expect(zoomed).not.toEqual(panned); await tick(200); const readsAfterZoom = reads.length;
+    engine.resize(1200); engine.move({ from: -1, to: 0 }); await tick(300); expect(visible()).toEqual(zoomed); expect(reads).toHaveLength(readsAfterZoom);
+    down(); engine.move({ from: 0, to: 2 }); window.dispatchEvent(new MouseEvent("pointerup")); await tick(0); expect(visible()).not.toEqual(zoomed);
+  });
+  it("lets a native double-click time reset update the exact context, then protects that new view after resize", async () => {
+    remount({ initialView: { from: 120_000, to: 120_060, priceRange: null }, exactInitialView: true }); await tick(0);
+    host.dispatchEvent(new MouseEvent("dblclick", { clientX: 100, clientY: 100, bubbles: true })); engine.move({ from: -3, to: 2 }); await tick(200);
+    const reset = visible(); expect(reset).not.toEqual({ from: 120_000, to: 120_060 }); const count = reads.length;
+    engine.resize(1000); engine.move({ from: -1, to: 0 }); await tick(300); expect(visible()).toEqual(reset); expect(reads).toHaveLength(count);
   });
   it("fills the whole cold restored window in bounded pages without a latest read or anchor jump", async () => {
     const view: ChartView = { from: 120_000, to: 120_000 + 615 * 60, priceRange: { min: 4, max: 16 } };

@@ -205,6 +205,7 @@ pub struct Patch {
 pub enum Operation {
     Select { instrument_id: i64 },
     View { instrument_id: i64, view: View },
+    AcceptView { instrument_id: i64, view: View },
     Pins { pins: Vec<Pin> },
     Indicators { indicators: Vec<Indicator> },
     RsiPanelRatio { rsi_panel_ratio: f64 },
@@ -257,6 +258,13 @@ impl<'de> Deserialize<'de> for Operation {
             Some("view") => {
                 let body: ViewBody = serde_json::from_value(body).map_err(D::Error::custom)?;
                 Ok(Self::View {
+                    instrument_id: body.instrument_id,
+                    view: body.view,
+                })
+            }
+            Some("acceptView") => {
+                let body: ViewBody = serde_json::from_value(body).map_err(D::Error::custom)?;
+                Ok(Self::AcceptView {
                     instrument_id: body.instrument_id,
                     view: body.view,
                 })
@@ -365,12 +373,16 @@ impl Patch {
             return Err(Error::Invalid("invalid_chart_workspace_revision"));
         }
         match &self.operation {
-            Operation::Select { instrument_id } | Operation::View { instrument_id, .. }
+            Operation::Select { instrument_id }
+            | Operation::View { instrument_id, .. }
+            | Operation::AcceptView { instrument_id, .. }
                 if !valid_id(*instrument_id) =>
             {
                 Err(Error::Invalid("invalid_chart_instrument"))
             }
-            Operation::View { view, .. } => validate_view(view),
+            Operation::View { view, .. } | Operation::AcceptView { view, .. } => {
+                validate_view(view)
+            }
             Operation::Pins { pins } => validate_pins(pins),
             Operation::Indicators { indicators } => validate_indicators(indicators),
             Operation::RsiPanelRatio { rsi_panel_ratio } => validate_rsi_ratio(*rsi_panel_ratio),
@@ -408,6 +420,23 @@ impl Workspace {
             Operation::Pins { pins } => self.pins = pins,
             Operation::Indicators { indicators } => self.indicators = indicators,
             Operation::RsiPanelRatio { rsi_panel_ratio } => self.rsi_panel_ratio = rsi_panel_ratio,
+            Operation::AcceptView {
+                instrument_id,
+                view,
+            } => {
+                // Validate the whole acceptance before either field changes,
+                // including when apply is called without the HTTP parser.
+                if !valid_id(instrument_id) {
+                    return Err(Error::Invalid("invalid_chart_instrument"));
+                }
+                validate_view(&view)?;
+                let key = instrument_id.to_string();
+                if self.views.len() >= MAX_VIEWS && !self.views.contains_key(&key) {
+                    return Err(Error::Invalid("chart_workspace_views_limit"));
+                }
+                self.views.insert(key, view);
+                self.selected_instrument_id = Some(instrument_id);
+            }
             Operation::View {
                 instrument_id,
                 view,
@@ -501,6 +530,197 @@ pub async fn patch(pool: &PgPool, owner: &str, patch: Patch) -> Result<Workspace
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chart_workspace_accept_view_deserializes_exact_existing_view_schema() {
+        let body = serde_json::json!({"revision":7,"operation":{"kind":"acceptView","instrumentId":MAX_SAFE_INTEGER,
+            "view":{"timeframe":"1h","from":3600,"to":7200,"priceRange":{"min":-0.125,"max":1.75}}}});
+        let parsed: Patch = serde_json::from_str(&body.to_string()).unwrap();
+        parsed.validate().unwrap();
+        assert_eq!(parsed.revision, 7);
+        let Operation::AcceptView {
+            instrument_id,
+            view,
+        } = parsed.operation
+        else {
+            panic!("expected acceptView");
+        };
+        assert_eq!(instrument_id, MAX_SAFE_INTEGER);
+        assert_eq!(
+            view,
+            View {
+                timeframe: "1h".into(),
+                from: Some(3600),
+                to: Some(7200),
+                price_range: Some(PriceRange {
+                    min: -0.125,
+                    max: 1.75
+                })
+            }
+        );
+        let mut automatic = body.clone();
+        automatic["operation"]["view"]["priceRange"] = serde_json::Value::Null;
+        assert!(Patch::parse(automatic).is_ok());
+        let mut invalid = Vec::new();
+        let mut value = body.clone();
+        value["ownerId"] = serde_json::json!("other");
+        invalid.push(value);
+        let mut value = body.clone();
+        value["operation"]["pins"] = serde_json::json!([]);
+        invalid.push(value);
+        let mut value = body.clone();
+        value["operation"]["view"]["extra"] = serde_json::json!(true);
+        invalid.push(value);
+        let mut value = body.clone();
+        value["operation"]["view"]["priceRange"]["extra"] = serde_json::json!(true);
+        invalid.push(value);
+        let mut value = body.clone();
+        value["operation"]["instrumentId"] = serde_json::json!("7");
+        invalid.push(value);
+        let mut value = body.clone();
+        value["operation"]
+            .as_object_mut()
+            .unwrap()
+            .remove("instrumentId");
+        invalid.push(value);
+        let mut value = body;
+        value["operation"].as_object_mut().unwrap().remove("view");
+        invalid.push(value);
+        for value in invalid {
+            assert!(serde_json::from_str::<Patch>(&value.to_string()).is_err());
+            assert!(matches!(
+                Patch::parse(value),
+                Err(Error::Invalid("invalid_chart_workspace_request"))
+            ));
+        }
+    }
+
+    #[test]
+    fn chart_workspace_accept_view_invalid_inputs_leave_both_fields_untouched() {
+        let mut invalid = Vec::new();
+        for id in [-1, 0, MAX_SAFE_INTEGER + 1] {
+            invalid.push((id, view(), "invalid_chart_instrument"));
+        }
+        let mut value = view();
+        value.timeframe = "3m".into();
+        invalid.push((8, value, "unsupported_timeframe"));
+        let mut value = view();
+        value.to = Some(0);
+        invalid.push((8, value, "invalid_chart_range"));
+        let mut value = view();
+        value.to = None;
+        invalid.push((8, value, "invalid_chart_range"));
+        let mut value = view();
+        value.price_range = Some(PriceRange { min: 2.0, max: 1.0 });
+        invalid.push((8, value, "invalid_chart_price_range"));
+        let mut value = view();
+        value.price_range = Some(PriceRange {
+            min: 0.0,
+            max: f64::INFINITY,
+        });
+        invalid.push((8, value, "invalid_chart_price_range"));
+        let baseline = Workspace {
+            selected_instrument_id: Some(7),
+            views: BTreeMap::from([("7".into(), view())]),
+            ..Workspace::default()
+        };
+        for (instrument_id, view, expected) in invalid {
+            let operation = Operation::AcceptView {
+                instrument_id,
+                view,
+            };
+            assert!(
+                matches!((Patch {revision:0,operation:operation.clone()}).validate(),Err(Error::Invalid(code)) if code==expected)
+            );
+            let mut workspace = baseline.clone();
+            assert!(
+                matches!(workspace.apply(operation),Err(Error::Invalid(code)) if code==expected)
+            );
+            assert_eq!(
+                workspace, baseline,
+                "invalid acceptView must not partially select or insert"
+            );
+        }
+    }
+
+    #[test]
+    fn chart_workspace_accept_view_atomically_changes_only_selection_and_target_view() {
+        let indicators =
+            match indicator_patch(serde_json::json!([indicator("rsi-wilder", "rsi:one")]))
+                .unwrap()
+                .operation
+            {
+                Operation::Indicators { indicators } => indicators,
+                _ => unreachable!(),
+            };
+        let mut workspace = Workspace {
+            revision: 9,
+            selected_instrument_id: Some(7),
+            views: BTreeMap::from([("7".into(), view()), ("8".into(), view())]),
+            pins: vec![Pin {
+                instrument_id: 7,
+                color: Some("#aBc".into()),
+            }],
+            indicators,
+            rsi_panel_ratio: 0.375,
+        };
+        let accepted = View {
+            timeframe: "1h".into(),
+            from: Some(3600),
+            to: Some(7200),
+            price_range: None,
+        };
+        let mut expected = workspace.clone();
+        expected.selected_instrument_id = Some(8);
+        expected.views.insert("8".into(), accepted.clone());
+        workspace
+            .apply(Operation::AcceptView {
+                instrument_id: 8,
+                view: accepted,
+            })
+            .unwrap();
+        assert_eq!(
+            serde_json::to_vec(&workspace).unwrap(),
+            serde_json::to_vec(&expected).unwrap()
+        );
+        workspace.validate().unwrap();
+    }
+
+    #[test]
+    fn chart_workspace_accept_view_replaces_at_capacity_but_rejects_new_view_before_selecting() {
+        let mut workspace = Workspace {
+            selected_instrument_id: Some(MAX_SAFE_INTEGER),
+            views: (1..=MAX_VIEWS).map(|id| (id.to_string(), view())).collect(),
+            ..Workspace::default()
+        };
+        let replacement = View {
+            timeframe: "1h".into(),
+            from: Some(3600),
+            to: Some(7200),
+            price_range: None,
+        };
+        workspace
+            .apply(Operation::AcceptView {
+                instrument_id: 7,
+                view: replacement.clone(),
+            })
+            .unwrap();
+        assert_eq!(workspace.selected_instrument_id, Some(7));
+        assert_eq!(workspace.views.len(), MAX_VIEWS);
+        assert_eq!(workspace.views["7"], replacement);
+        let before = workspace.clone();
+        assert!(matches!(
+            workspace.apply(Operation::AcceptView {
+                instrument_id: MAX_VIEWS as i64 + 1,
+                view: view()
+            }),
+            Err(Error::Invalid("chart_workspace_views_limit"))
+        ));
+        assert_eq!(
+            workspace, before,
+            "capacity failure must leave selection and all views unchanged"
+        );
+    }
 
     fn indicator(definition: &str, id: &str) -> serde_json::Value {
         serde_json::json!({"computation":{"instanceId":id,"definitionId":definition,"version":1,

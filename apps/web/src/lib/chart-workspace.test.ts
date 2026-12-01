@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { waitFor } from "@testing-library/react";
-import { ChartWorkspaceClient, DEFAULT_RSI_PANEL_RATIO, MAX_WORKSPACE_RESPONSE_BYTES, getChartWorkspace, patchChartWorkspace, parseChartWorkspace, type ChartWorkspace, type ChartWorkspaceOperation } from "./chart-workspace";
+import { ChartWorkspaceClient, DEFAULT_RSI_PANEL_RATIO, MAX_WORKSPACE_RESPONSE_BYTES, acceptChartWorkspaceView, getChartWorkspace, patchChartWorkspace, parseChartWorkspace, type ChartAcceptedView, type ChartWorkspace, type ChartWorkspaceOperation } from "./chart-workspace";
 import { computationKey, type ChartIndicator } from "./chart-indicators";
 
 const fresh = (): ChartWorkspace => ({ revision: 0, selectedInstrumentId: 1, pins: [], views: {}, indicators: [], rsiPanelRatio: DEFAULT_RSI_PANEL_RATIO });
@@ -8,6 +8,83 @@ const rsi = (length = 14, instanceId = "rsi:one"): ChartIndicator => ({ computat
 const json = (value: unknown, status = 200) => new Response(JSON.stringify(value), { status });
 let client: ChartWorkspaceClient | undefined;
 afterEach(() => { client?.stop(); client = undefined; vi.unstubAllGlobals(); });
+
+describe("explicit one-shot direct view acceptance", () => {
+  const view = (): ChartAcceptedView => ({ timeframe: "5m", from: 120_000, to: 120_600, priceRange: null });
+  const saved = (): ChartWorkspace => ({ ...fresh(), revision: 7, pins: [{ instrumentId: 1, color: "#abc" }], indicators: [rsi()], rsiPanelRatio: 0.35,
+    views: { 1: { timeframe: "1m", from: 60_000, to: 60_600, priceRange: { min: 3, max: 7 } }, 3: { timeframe: "1h", from: null, to: null, priceRange: null } } });
+  it("does no passive I/O, then sends one authenticated GET/PATCH with the fetched revision and preserves the authoritative document", async () => {
+    const before = saved(); const accepted: ChartWorkspace = { ...before, revision: 8, selectedInstrumentId: 2, views: { ...before.views, 2: view() } };
+    const fetch = vi.fn((_url: string, init?: RequestInit) => Promise.resolve(json(init?.method === "PATCH" ? accepted : before))); vi.stubGlobal("fetch", fetch);
+    expect(fetch).not.toHaveBeenCalled(); const controller = new AbortController();
+    expect(await acceptChartWorkspaceView(2, view(), controller.signal)).toEqual(accepted);
+    expect(fetch).toHaveBeenCalledTimes(2);
+    for (const [url, init] of fetch.mock.calls) { expect(url).toBe("/v1/chart/workspace"); expect(init?.credentials).toBe("same-origin"); expect(init?.signal).toBe(controller.signal); expect(new Headers(init?.headers).get("x-platform-request")).toBe("1"); }
+    expect(fetch.mock.calls[0]![1]?.method).toBeUndefined();
+    const patch = fetch.mock.calls[1]![1]!; expect(patch.method).toBe("PATCH"); expect(new Headers(patch.headers).get("Content-Type")).toBe("application/json");
+    expect(JSON.parse(patch.body as string)).toEqual({ revision: 7, operation: { kind: "acceptView", instrumentId: 2, view: view() } });
+    expect(before.selectedInstrumentId).toBe(1); expect(before.views[2]).toBeUndefined(); expect(accepted.pins).toEqual(before.pins); expect(accepted.indicators).toEqual(before.indicators); expect(accepted.rsiPanelRatio).toBe(0.35); expect(accepted.views[1]).toEqual(before.views[1]); expect(accepted.views[3]).toEqual(before.views[3]);
+  });
+  it("never replays a 409 and starts a fresh GET/revision only on the next explicit invocation", async () => {
+    let revision = 7; let fail = true;
+    const fetch = vi.fn((_url: string, init?: RequestInit) => {
+      if (init?.method !== "PATCH") return Promise.resolve(json({ ...saved(), revision }));
+      if (fail) return Promise.resolve(json({ error: "chart_workspace_conflict" }, 409));
+      return Promise.resolve(json({ ...saved(), revision: revision + 1, selectedInstrumentId: 2, views: { ...saved().views, 2: view() } }));
+    }); vi.stubGlobal("fetch", fetch);
+    await expect(acceptChartWorkspaceView(2, view(), new AbortController().signal)).rejects.toThrow("409"); await Promise.resolve(); expect(fetch).toHaveBeenCalledTimes(2);
+    revision = 22; fail = false; expect((await acceptChartWorkspaceView(2, view(), new AbortController().signal)).revision).toBe(23);
+    expect(fetch.mock.calls.map(([, init]) => init?.method ?? "GET")).toEqual(["GET", "PATCH", "GET", "PATCH"]);
+    expect(fetch.mock.calls.filter(([, init]) => init?.method === "PATCH").map(([, init]) => (JSON.parse(init!.body as string) as { revision: number }).revision)).toEqual([7, 22]);
+  });
+  it.each(["read", "write"])("does not automatically retry a failed %s", async (phase) => {
+    const fetch = vi.fn((_url: string, init?: RequestInit) => Promise.resolve(phase === "read" || init?.method === "PATCH" ? json({}, 503) : json(saved()))); vi.stubGlobal("fetch", fetch);
+    await expect(acceptChartWorkspaceView(2, view(), new AbortController().signal)).rejects.toThrow("503"); await Promise.resolve(); expect(fetch).toHaveBeenCalledTimes(phase === "read" ? 1 : 2);
+  });
+  it.each(["read", "write"])("bounds and cancels an oversized %s response before parsing", async (phase) => {
+    const cancel = vi.fn(); const oversized = () => new Response(new ReadableStream({ start(controller) { controller.enqueue(new Uint8Array(MAX_WORKSPACE_RESPONSE_BYTES + 1)); }, cancel }));
+    const fetch = vi.fn((_url: string, init?: RequestInit) => Promise.resolve(phase === "read" || init?.method === "PATCH" ? oversized() : json(saved()))); vi.stubGlobal("fetch", fetch);
+    await expect(acceptChartWorkspaceView(2, view(), new AbortController().signal)).rejects.toThrow("лимит размера"); expect(cancel).toHaveBeenCalledOnce(); expect(fetch).toHaveBeenCalledTimes(phase === "read" ? 1 : 2);
+  });
+  it.each(["read", "write"])("rejects a malformed %s document without success or replay", async (phase) => {
+    const fetch = vi.fn((_url: string, init?: RequestInit) => Promise.resolve(json(phase === "read" || init?.method === "PATCH" ? { ...saved(), indicators: [rsi(0)] } : saved()))); vi.stubGlobal("fetch", fetch);
+    await expect(acceptChartWorkspaceView(2, view(), new AbortController().signal)).rejects.toThrow("invalid_chart_workspace_indicators"); expect(fetch).toHaveBeenCalledTimes(phase === "read" ? 1 : 2);
+  });
+  it("snapshots the exact operation before awaiting GET, then rejects an abort before PATCH", async () => {
+    let finish!: (response: Response) => void; const requested = view(); const controller = new AbortController();
+    const fetch = vi.fn((_url: string, init?: RequestInit) => init?.method === "PATCH" ? Promise.resolve(json(saved())) : new Promise<Response>((resolve) => { finish = resolve; })); vi.stubGlobal("fetch", fetch);
+    const pending = acceptChartWorkspaceView(2, requested, controller.signal); requested.from = 120_300;
+    finish(json(saved())); await pending;
+    expect((JSON.parse(fetch.mock.calls[1]![1]!.body as string) as { operation: { view: ChartAcceptedView } }).operation.view).toEqual(view());
+    const cancelled = acceptChartWorkspaceView(2, view(), controller.signal); controller.abort(); finish(json(saved())); await expect(cancelled).rejects.toMatchObject({ name: "AbortError" }); expect(fetch).toHaveBeenCalledTimes(3);
+  });
+  it("cancels a held response reader on abort and releases its lock without PATCH", async () => {
+    const cancel = vi.fn(); const response = new Response(new ReadableStream({ start(controller) { controller.enqueue(new TextEncoder().encode("{")); }, cancel }));
+    const fetch = vi.fn(() => Promise.resolve(response)); vi.stubGlobal("fetch", fetch); const controller = new AbortController(); const pending = acceptChartWorkspaceView(2, view(), controller.signal);
+    await waitFor(() => expect(response.body?.locked).toBe(true)); controller.abort(); await expect(pending).rejects.toMatchObject({ name: "AbortError" });
+    expect(cancel).toHaveBeenCalledOnce(); expect(response.body?.locked).toBe(false); expect(fetch).toHaveBeenCalledOnce();
+  });
+  it("rejects already-aborted or invalid acceptance before any request", async () => {
+    const fetch = vi.fn(); vi.stubGlobal("fetch", fetch); const controller = new AbortController(); controller.abort();
+    await expect(acceptChartWorkspaceView(2, view(), controller.signal)).rejects.toMatchObject({ name: "AbortError" });
+    for (const patch of [{ instrumentId: 0 }, { instrumentId: 2147483648 }, { view: { ...view(), from: null } }, { view: { ...view(), from: 120_001 } }, { view: { ...view(), to: 120_000 + 1001 * 300 } }, { view: { ...view(), priceRange: { min: 1, max: 2 } } }, { view: { ...view(), extra: true } }]) {
+      const operation = { kind: "acceptView", instrumentId: 2, view: view(), ...patch } as ChartWorkspaceOperation;
+      await expect(patchChartWorkspace(7, operation, new AbortController().signal)).rejects.toThrow("invalid_chart_accept_view");
+    }
+    expect(fetch).not.toHaveBeenCalled();
+  });
+  it("applies selection and view atomically in the addressed client while preserving unrelated state", async () => {
+    const before = saved(); const accepted = { ...before, revision: 8, selectedInstrumentId: 2, views: { ...before.views, 2: view() } }; let finish!: (response: Response) => void;
+    vi.stubGlobal("fetch", vi.fn((_url: string, init?: RequestInit) => init?.method === "PATCH" ? new Promise<Response>((resolve) => { finish = resolve; }) : Promise.resolve(json(before))));
+    client = new ChartWorkspaceClient(); client.start(); await waitFor(() => expect(client!.snapshot().kind).toBe("ready")); client.update({ kind: "acceptView", instrumentId: 2, view: view() });
+    expect(client.snapshot().workspace).toEqual({ ...accepted, revision: 7 }); finish(json(accepted)); await waitFor(() => expect(client!.snapshot().saving).toBe(false)); expect(client.snapshot().workspace).toEqual(accepted);
+  });
+  it("does not optimistically select an instrument when accepting a new view would exceed the limit", async () => {
+    const before = { ...saved(), views: Object.fromEntries(Array.from({ length: 500 }, (_, index) => [index + 1, view()])) };
+    const fetch = vi.fn(() => Promise.resolve(json(before))); vi.stubGlobal("fetch", fetch); client = new ChartWorkspaceClient(); client.start(); await waitFor(() => expect(client!.snapshot().kind).toBe("ready"));
+    client.update({ kind: "acceptView", instrumentId: 501, view: view() }); expect(client.snapshot().saveError).toContain("500"); expect(client.snapshot().workspace).toEqual(before); expect(fetch).toHaveBeenCalledOnce();
+  });
+});
 
 describe("chart workspace addressed revision writer", () => {
   it("restores explicit v1 indicator shapes and old workspace defaults without introducing style into computation", () => {

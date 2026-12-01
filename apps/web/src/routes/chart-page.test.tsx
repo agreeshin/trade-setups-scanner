@@ -7,7 +7,7 @@ import { RouteActiveContext } from "./route-active";
 import { chartSetupContextFixture } from "../../test/chart-setup-context-fixture";
 import type { ChartAdapterOptions, ChartStatus } from "../lib/chart-adapter";
 import type { ChartIndicator } from "../lib/chart-indicators";
-import type { ChartWorkspace } from "../lib/chart-workspace";
+import type { ChartWorkspace, ChartWorkspaceOperation } from "../lib/chart-workspace";
 
 const engine = vi.hoisted(() => ({ instances: [] as { instrumentId: number; timeframe: string; options: ChartAdapterOptions; disposed: boolean; active: boolean; indicators: readonly ChartIndicator[] }[] }));
 vi.mock("../lib/chart-adapter", () => ({ ChartAdapter: class {
@@ -29,12 +29,14 @@ const catalog = [{ id: 1, exchange: "bybit", category: "linear", symbol: "BTCUSD
 const calls: { path: string; init?: RequestInit }[] = [];
 let contextResponse: (id: number) => Response | Promise<Response>;
 let catalogResponse: () => Response | Promise<Response>;
+let workspaceResponse: (init?: RequestInit) => Response | Promise<Response>;
 beforeEach(() => {
   engine.instances.length = 0; calls.length = 0; contextResponse = (id) => json(chartSetupContextFixture(id)); catalogResponse = () => json({ instruments: catalog });
+  workspaceResponse = () => json(workspace);
   vi.stubGlobal("fetch", vi.fn((path: string, init?: RequestInit) => {
     calls.push({ path, ...(init ? { init } : {}) });
     if (path.startsWith("/v1/chart/setup-context/")) return Promise.resolve(contextResponse(Number(path.split("/").at(-1))));
-    if (path === "/v1/chart/workspace") return Promise.resolve(json(workspace));
+    if (path === "/v1/chart/workspace") return Promise.resolve(workspaceResponse(init));
     if (path === "/v1/instruments") return Promise.resolve(catalogResponse());
     return Promise.resolve(json({}));
   }));
@@ -50,6 +52,74 @@ function Harness() {
 }
 const mount = (url: string) => render(<MemoryRouter initialEntries={[url]}><Harness /></MemoryRouter>);
 const mutations = () => calls.filter(({ init }) => init?.method === "PATCH");
+const workspaceCalls = () => calls.filter(({ path }) => path === "/v1/chart/workspace");
+const acceptedWorkspace = (revision = 8): ChartWorkspace => ({ ...workspace, revision, selectedInstrumentId: 2, views: { ...workspace.views, 2: { timeframe: "5m", ...directView } } });
+
+it("accepts the frozen direct view only on click, single-flight, with accessible success and no navigation or indicator/live activation", async () => {
+  let finish!: (response: Response) => void; workspaceResponse = (init) => init?.method === "PATCH" ? new Promise<Response>((resolve) => { finish = resolve; }) : json(workspace);
+  mount(`/chart${directSearch()}`); await screen.findByRole("img", { name: /ETHUSDT/ }); await waitFor(() => expect(engine.instances).toHaveLength(1)); const item = engine.instances.at(-1)!;
+  const button = screen.getByRole("button", { name: "Принять в рабочее место" }); expect(workspaceCalls()).toHaveLength(0);
+  act(() => { item.options.onViewChange?.({ from: 300, to: 600, priceRange: null }); button.click(); button.click(); });
+  expect(await screen.findByRole("status", { name: "Принятие вида" })).toHaveTextContent("Чтение актуальной версии"); await waitFor(() => expect(workspaceCalls()).toHaveLength(2)); expect(button).toBeDisabled();
+  const patch = workspaceCalls()[1]!.init!; expect(JSON.parse(patch.body as string)).toEqual({ revision: 7, operation: { kind: "acceptView", instrumentId: 2, view: { timeframe: "5m", ...directView } } });
+  for (const { init } of workspaceCalls()) { expect(init?.credentials).toBe("same-origin"); expect(new Headers(init?.headers).get("x-platform-request")).toBe("1"); }
+  await act(async () => { finish(json(acceptedWorkspace())); await Promise.resolve(); });
+  expect(screen.getByRole("status", { name: "Принятие вида" })).toHaveTextContent("Вид принят в рабочее место"); expect(button).toBeDisabled(); fireEvent.click(button); expect(workspaceCalls()).toHaveLength(2);
+  expect(screen.getByLabelText("Current URL")).toHaveTextContent(`/chart${directSearch()}`); expect(engine.instances).toHaveLength(1); expect(item.disposed).toBe(false); expect(item.options.live).toBe(false); expect(item.indicators).toEqual([]);
+  expect(calls.every(({ path }) => ["/v1/instruments", "/v1/chart/workspace"].includes(path))).toBe(true);
+});
+it("acceptance conflict does not read or replay automatically; a second click starts with the latest revision", async () => {
+  let fail = true; let revision = 7;
+  workspaceResponse = (init) => init?.method === "PATCH" ? fail ? json({}, 409) : json(acceptedWorkspace(revision + 1)) : json({ ...workspace, revision });
+  mount(`/chart${directSearch()}`); await screen.findByRole("img", { name: /ETHUSDT/ }); const button = screen.getByRole("button", { name: "Принять в рабочее место" }); fireEvent.click(button);
+  expect(await screen.findByRole("alert")).toHaveTextContent("409"); expect(workspaceCalls()).toHaveLength(2); expect(button).toBeEnabled();
+  await act(async () => { await Promise.resolve(); }); expect(workspaceCalls()).toHaveLength(2);
+  fail = false; revision = 19; fireEvent.click(button); await waitFor(() => expect(screen.getByRole("status", { name: "Принятие вида" })).toHaveTextContent("Вид принят"));
+  expect(workspaceCalls().map(({ init }) => init?.method ?? "GET")).toEqual(["GET", "PATCH", "GET", "PATCH"]);
+  expect(mutations().map(({ init }) => (JSON.parse(init!.body as string) as { revision: number }).revision)).toEqual([7, 19]);
+});
+it.each(["read", "write"])("acceptance %s failure is actionable and retries only by another explicit click", async (phase) => {
+  let fail = true; workspaceResponse = (init) => fail && (phase === "read" || init?.method === "PATCH") ? json({}, 503) : json(init?.method === "PATCH" ? acceptedWorkspace() : workspace);
+  mount(`/chart${directSearch()}`); await screen.findByRole("img", { name: /ETHUSDT/ }); const button = screen.getByRole("button", { name: "Принять в рабочее место" }); fireEvent.click(button);
+  expect(await screen.findByRole("alert")).toHaveTextContent("503"); expect(workspaceCalls()).toHaveLength(phase === "read" ? 1 : 2); expect(button).toBeEnabled();
+  fail = false; fireEvent.click(button); await waitFor(() => expect(screen.getByRole("status", { name: "Принятие вида" })).toHaveTextContent("Вид принят")); expect(workspaceCalls()).toHaveLength(phase === "read" ? 3 : 4);
+});
+it.each(["read", "write"])("aborts a pending acceptance %s on context replacement and ignores its late response", async (phase) => {
+  let finish!: (response: Response) => void;
+  workspaceResponse = (init) => phase === "read" || init?.method === "PATCH" ? new Promise<Response>((resolve) => { finish = resolve; }) : json(workspace);
+  mount(`/chart${directSearch()}`); await screen.findByRole("img", { name: /ETHUSDT/ }); fireEvent.click(screen.getByRole("button", { name: "Принять в рабочее место" }));
+  const count = phase === "read" ? 1 : 2; await waitFor(() => expect(workspaceCalls()).toHaveLength(count)); const signal = workspaceCalls().at(-1)!.init?.signal;
+  fireEvent.click(screen.getByText("DirectFrom")); await screen.findByRole("img", { name: /ETHUSDT/ }); expect(signal?.aborted).toBe(true);
+  await act(async () => { finish(json(acceptedWorkspace())); await Promise.resolve(); }); expect(workspaceCalls()).toHaveLength(count); expect(screen.queryByRole("status", { name: "Принятие вида" })).toBeNull();
+  expect(screen.getByRole("button", { name: "Принять в рабочее место" })).toBeEnabled(); expect(engine.instances.at(-1)!.options.initialView?.from).toBe(directView.from + 300);
+});
+it.each(["inactive", "unmount"])("aborts acceptance on %s and does not apply its late ACK", async (mode) => {
+  let finish!: (response: Response) => void; workspaceResponse = (init) => init?.method === "PATCH" ? new Promise<Response>((resolve) => { finish = resolve; }) : json(workspace);
+  const rendered = mount(`/chart${directSearch()}`); await screen.findByRole("img", { name: /ETHUSDT/ }); fireEvent.click(screen.getByRole("button", { name: "Принять в рабочее место" })); await waitFor(() => expect(workspaceCalls()).toHaveLength(2)); const signal = workspaceCalls()[1]!.init?.signal;
+  if (mode === "inactive") fireEvent.click(screen.getByText("Away")); else rendered.unmount(); expect(signal?.aborted).toBe(true);
+  await act(async () => { finish(json(acceptedWorkspace())); await Promise.resolve(); }); expect(workspaceCalls()).toHaveLength(2); expect(screen.queryByRole("status", { name: "Принятие вида" })).toBeNull();
+  if (mode === "inactive") { fireEvent.click(screen.getByText("Back")); await screen.findByRole("img", { name: /ETHUSDT/ }); expect(screen.getByRole("button", { name: "Принять в рабочее место" })).toBeEnabled(); }
+});
+it("ordinary chart restores an explicitly accepted single-bucket view exactly", async () => {
+  const to = directView.from + 300; let server: ChartWorkspace = workspace;
+  workspaceResponse = (init) => { if (init?.method === "PATCH") server = { ...acceptedWorkspace(), views: { ...workspace.views, 2: { timeframe: "5m", ...directView, to } } }; return json(server); };
+  mount(`/chart${directSearch({ to: String(to) })}`); await screen.findByRole("img", { name: /ETHUSDT/ }); fireEvent.click(screen.getByRole("button", { name: "Принять в рабочее место" })); await waitFor(() => expect(screen.getByRole("status", { name: "Принятие вида" })).toHaveTextContent("Вид принят"));
+  fireEvent.click(screen.getByRole("link", { name: "Обычное рабочее место" })); await screen.findByRole("img", { name: /ETHUSDT, other, 5m/ });
+  expect(engine.instances.at(-1)!.options.initialView).toEqual({ ...directView, to }); expect(engine.instances.at(-1)!.options.exactInitialView).toBe(true); expect(server.pins).toEqual(workspace.pins); expect(server.views[1]).toEqual(workspace.views[1]); expect(server.rsiPanelRatio).toBe(workspace.rsiPanelRatio); expect(mutations()).toHaveLength(1);
+});
+it("does not recreate an accepted single-bucket adapter when real workspace navigation saves a wider view", async () => {
+  let server: ChartWorkspace = { ...acceptedWorkspace(), views: { ...workspace.views, 2: { timeframe: "5m", ...directView, to: directView.from + 300 } } };
+  workspaceResponse = (init) => {
+    if (init?.method === "PATCH") {
+      const { operation } = JSON.parse(init.body as string) as { operation: ChartWorkspaceOperation }; if (operation.kind !== "view") throw new Error("Unexpected navigation operation");
+      server = { ...server, revision: server.revision + 1, views: { ...server.views, [operation.instrumentId]: operation.view } };
+    }
+    return json(server);
+  };
+  mount("/chart"); await screen.findByRole("img", { name: /ETHUSDT/ }); await waitFor(() => expect(engine.instances).toHaveLength(1)); const item = engine.instances[0]!;
+  act(() => { item.options.onViewChange?.({ from: directView.from - 300, to: directView.from + 300, priceRange: null }); });
+  await waitFor(() => expect(server.views[2]?.from).toBe(directView.from - 300)); expect(mutations()).toHaveLength(1); expect(engine.instances).toHaveLength(1); expect(item.disposed).toBe(false); expect(item.active).toBe(true);
+});
 
 it("direct chart opens only the exact authorized identity/window without workspace, indicators or live", async () => {
   mount(`/chart${directSearch()}&extra=ignored`); await screen.findByRole("img", { name: /ETHUSDT, other, 5m/ });
@@ -68,6 +138,7 @@ it.each([
   directSearch({ tf: "1w", from: "345600", to: String(345600 + 262 * 604800) }),
 ])("direct chart rejects invalid query %s before reading any catalog/workspace", async (search) => {
   mount(`/chart${search}`); await screen.findByRole("alert"); expect(engine.instances).toHaveLength(0); expect(calls).toHaveLength(0);
+  expect(screen.queryByRole("button", { name: "Принять в рабочее место" })).toBeNull();
 });
 it.each([
   null, {}, [], { instruments: null }, { instruments: "not-an-array" }, { instruments: [null] },
@@ -77,11 +148,13 @@ it.each([
 ])("direct chart fails closed on corrupt or duplicate catalog entries %j", async (data) => {
   catalogResponse = () => json(data); mount(`/chart${directSearch()}`);
   expect(await screen.findByRole("alert")).toHaveTextContent("Некорректный каталог"); expect(engine.instances).toHaveLength(0);
+  expect(screen.queryByRole("button", { name: "Принять в рабочее место" })).toBeNull();
   expect(calls.map(({ path }) => path)).toEqual(["/v1/instruments"]); expect(mutations()).toHaveLength(0);
 });
 it.each(["missing", "unavailable"])("direct chart explains %s catalog identity and retries without fallback", async (kind) => {
   catalogResponse = () => kind === "missing" ? json({ instruments: [catalog[0]] }) : json({}, 503);
   mount(`/chart${directSearch()}`); expect(await screen.findByRole("alert")).toHaveTextContent(kind === "missing" ? "ID 2 отсутствует" : "HTTP 503");
+  expect(screen.queryByRole("button", { name: "Принять в рабочее место" })).toBeNull();
   expect(engine.instances).toHaveLength(0); catalogResponse = () => json({ instruments: catalog });
   fireEvent.click(screen.getByRole("button", { name: "Повторить каталог" })); await screen.findByRole("img", { name: /ETHUSDT, other, 5m/ });
   expect(calls.map(({ path }) => path)).toEqual(["/v1/instruments", "/v1/instruments"]); expect(engine.instances.at(-1)!.options.initialView).toEqual(directView);
@@ -134,6 +207,7 @@ it("opens frozen identity/view, ignores conflicting query fields and never owns 
   mount("/chart?setupId=41&instrumentId=1&tf=bad&from=no&to=0");
   await screen.findByRole("img", { name: /ETHUSDT, other, 5m/ });
   await waitFor(() => expect(engine.instances).toHaveLength(1));
+  expect(screen.queryByRole("button", { name: "Принять в рабочее место" })).toBeNull();
   const item = engine.instances.at(-1)!; const saved = chartSetupContextFixture();
   expect(saved.view.status).toBe("available"); if (saved.view.status !== "available") throw new Error("fixture");
   expect(item.options.initialView).toEqual({ from: saved.view.value.from, to: saved.view.value.to, priceRange: null });

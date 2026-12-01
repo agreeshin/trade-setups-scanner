@@ -9,9 +9,9 @@ import { Field } from "../components/ui/field";
 import { Input } from "../components/ui/input";
 import { Select } from "../components/ui/select";
 import { ChartAdapter, type ChartStatus } from "../lib/chart-adapter";
-import { CHART_TIMEFRAMES, MAX_VISIBLE_BUCKETS, type ChartTimeframe } from "../lib/chart-api";
+import { CHART_TIMEFRAMES, MAX_VISIBLE_BUCKETS, bucketAt, shiftBucket, type ChartTimeframe } from "../lib/chart-api";
 import type { ChartIndicator } from "../lib/chart-indicators";
-import { useChartWorkspace, type ChartPin, type ChartViewport, type ChartWorkspaceView } from "../lib/chart-workspace";
+import { acceptChartWorkspaceView, useChartWorkspace, type ChartPin, type ChartViewport, type ChartWorkspaceView } from "../lib/chart-workspace";
 import { fetchPlatform, type PlatformState } from "../lib/platform-api";
 import type { CatalogInstrument } from "./instrument-picker";
 import { useRouteActive } from "./route-active";
@@ -82,6 +82,7 @@ function CandleChart({ instrument, timeframe, savedView, controlsRef, onViewChan
   const host = useRef<HTMLDivElement>(null);
   const tooltip = useRef<HTMLDivElement>(null);
   const [initialView] = useState(() => savedView?.from !== null && savedView?.from !== undefined && savedView.to !== null ? { from: savedView.from, to: savedView.to, priceRange: savedView.priceRange } : undefined);
+  const [initialExactView] = useState(exactInitialView);
   const [status, setStatus] = useState<ChartStatus>({ kind: "loading", count: 0 });
   useEffect(() => {
     if (!host.current || !tooltip.current) return;
@@ -90,13 +91,13 @@ function CandleChart({ instrument, timeframe, savedView, controlsRef, onViewChan
       onViewChange: (view) => onViewChange(instrument.id, timeframe, view),
       onIndicatorRatioChange,
       live,
-      ...(exactInitialView ? { exactInitialView: true } : {}),
+      ...(initialExactView ? { exactInitialView: true } : {}),
       ...(savedPosition ? { savedPosition } : {}),
       ...(savedCauses?.length ? { savedCauses } : {}),
     });
     controlsRef.current = instance;
     return () => { instance.dispose(); controlsRef.current = null; };
-  }, [instrument.id, timeframe, initialView, onViewChange, onIndicatorRatioChange, controlsRef, live, exactInitialView, savedPosition, savedCauses]);
+  }, [instrument.id, timeframe, initialView, onViewChange, onIndicatorRatioChange, controlsRef, live, initialExactView, savedPosition, savedCauses]);
   useEffect(() => { controlsRef.current?.setIndicators(indicators); }, [indicators, controlsRef, instrument.id, timeframe]);
   useEffect(() => { controlsRef.current?.setIndicatorRatio(indicatorRatio); }, [indicatorRatio, controlsRef, instrument.id, timeframe]);
   useEffect(() => { controlsRef.current?.setActive(active); }, [active, instrument.id, timeframe, controlsRef]);
@@ -144,6 +145,8 @@ function WorkspaceChartPage() {
     ?? pins.map((pin) => instruments.find((instrument) => instrument.id === pin.instrumentId)).find((instrument) => instrument !== undefined) ?? instruments[0];
   const savedView = selected ? document?.views[selected.id] : undefined;
   const timeframe = savedView?.timeframe ?? "1m";
+  // An accepted single bucket must survive ordinary workspace restoration without navigation padding.
+  const exactInitialView = savedView?.from !== undefined && savedView.from !== null && bucketAt(savedView.from, timeframe) === savedView.from && savedView.to === shiftBucket(savedView.from, timeframe, 1);
   const pinned = pins.some((pin) => pin.instrumentId === selected?.id);
   const client = workspace.client;
   const saveView = useCallback((instrumentId: number, tf: ChartTimeframe, view: ChartViewport) => client.update({ kind: "view", instrumentId, view: { timeframe: tf, ...view } }), [client]);
@@ -172,7 +175,7 @@ function WorkspaceChartPage() {
     {catalog.kind === "unreachable" && <Alert variant="destructive" role="alert" className="flex shrink-0 flex-wrap items-center gap-2">Каталог недоступен: {catalog.detail}<Button size="sm" variant="outline" onClick={() => setRevision((value) => value + 1)}>Повторить</Button></Alert>}
     {catalog.kind === "ready" && !selected && <EmptyState title="Нет доступных инструментов" description="В каталоге платформы пока нет инструментов." />}
     <div className="flex min-h-0 min-w-0 flex-1">
-      {selected && document && workspace.kind === "ready" && <CandleChart key={`${selected.id}:${timeframe}:${workspace.generation}`} instrument={selected} timeframe={timeframe} savedView={savedView} controlsRef={controlsRef} onViewChange={saveView} indicators={document.indicators} indicatorRatio={document.rsiPanelRatio} onIndicatorRatioChange={saveIndicatorRatio} />}
+      {selected && document && workspace.kind === "ready" && <CandleChart key={`${selected.id}:${timeframe}:${workspace.generation}`} instrument={selected} timeframe={timeframe} savedView={savedView} controlsRef={controlsRef} onViewChange={saveView} indicators={document.indicators} indicatorRatio={document.rsiPanelRatio} onIndicatorRatioChange={saveIndicatorRatio} exactInitialView={exactInitialView} />}
       <aside aria-label="Закреплённые инструменты" className="hidden min-h-0 w-60 shrink-0 flex-col border-l border-input/60 bg-card p-2 md:flex">{watchlist}</aside>
     </div>
   </section>;
@@ -240,7 +243,26 @@ function DirectContextChartPage({ context: { instrumentId, timeframe, from, to }
   const active = useRouteActive(); const controlsRef = useRef<ChartAdapter | null>(null);
   const [state, setState] = useState<{ kind: "loading" } | { kind: "ready"; instrument: DirectChartInstrument } | { kind: "error"; error: string }>({ kind: "loading" });
   const [revision, setRevision] = useState(0); const [indicators] = useState<ChartIndicator[]>([]);
+  const [acceptance, setAcceptance] = useState<{ kind: "idle" | "pending" | "success" } | { kind: "error"; error: string }>({ kind: "idle" });
+  const acceptanceRequest = useRef<AbortController | null>(null); const accepted = useRef(false);
   const ignoreView = useCallback(() => { /* Direct navigation stays local; no workspace reader or writer. */ }, []);
+  // One explicit request belongs to this exact contextual mount and active route; no background retry.
+  useEffect(() => () => {
+    const pending = acceptanceRequest.current; acceptanceRequest.current = null;
+    if (pending) { pending.abort(); setAcceptance({ kind: "idle" }); }
+  }, [active]);
+  const acceptView = async () => {
+    if (!active || state.kind !== "ready" || acceptanceRequest.current || accepted.current) return;
+    const controller = new AbortController(); acceptanceRequest.current = controller; setAcceptance({ kind: "pending" });
+    try {
+      await acceptChartWorkspaceView(instrumentId, { timeframe, from, to, priceRange: null }, controller.signal);
+      if (controller.signal.aborted || acceptanceRequest.current !== controller) return;
+      accepted.current = true; setAcceptance({ kind: "success" });
+    } catch (error) {
+      if (controller.signal.aborted || acceptanceRequest.current !== controller) return;
+      setAcceptance({ kind: "error", error: error instanceof Error ? error.message : "Не удалось принять вид в рабочее место." });
+    } finally { if (acceptanceRequest.current === controller) acceptanceRequest.current = null; }
+  };
   useEffect(() => {
     if (!active) return;
     const controller = new AbortController();
@@ -255,9 +277,14 @@ function DirectContextChartPage({ context: { instrumentId, timeframe, from, to }
   return <section aria-label="График по прямой ссылке" className="flex h-full min-h-0 min-w-0 flex-1 flex-col">
     <div className="grid shrink-0 gap-1 border-b border-input/60 px-3 py-2 text-xs">
       <div className="flex flex-wrap items-center justify-between gap-2"><h1 className="font-semibold">График по прямой ссылке</h1><Link to="/chart" className="text-primary underline">Обычное рабочее место</Link></div>
-      <p>Контекст только для просмотра. Рабочее место не читается и не изменяется; live и индикаторы отключены.</p>
+      <p>До явного принятия рабочее место не читается и не изменяется. Live и индикаторы в этом контексте отключены.</p>
       <p aria-label="Окно прямой ссылки">ID {instrumentId} · {timeframe} · UTC seconds [{from}, {to}) · {formatUnix(from)} — {formatUnix(to)}</p>
-      {state.kind === "ready" && <p>{state.instrument.symbol} · {state.instrument.exchange} · {state.instrument.category}</p>}
+      {state.kind === "ready" && <><p>{state.instrument.symbol} · {state.instrument.exchange} · {state.instrument.category}</p>
+        <div><Button variant="outline" size="sm" disabled={!active || acceptance.kind === "pending" || acceptance.kind === "success"} onClick={() => { void acceptView(); }}>Принять в рабочее место</Button></div>
+        {acceptance.kind === "pending" && <p role="status" aria-label="Принятие вида">Чтение актуальной версии и сохранение вида…</p>}
+        {acceptance.kind === "success" && <p role="status" aria-label="Принятие вида">Вид принят в рабочее место. Можно открыть обычное рабочее место по ссылке выше.</p>}
+        {acceptance.kind === "error" && <Alert role="alert" variant="destructive">{acceptance.error} Для повтора нажмите «Принять в рабочее место»: актуальная версия будет прочитана заново.</Alert>}
+      </>}
     </div>
     {state.kind === "loading" && <p role="status" className="p-3">Загрузка инструмента прямой ссылки…</p>}
     {state.kind === "error" && <Alert role="alert" variant="destructive"><span>{state.error}</span><Button variant="outline" size="sm" onClick={() => { setState({ kind: "loading" }); setRevision((value) => value + 1); }}>Повторить каталог</Button></Alert>}

@@ -54,6 +54,38 @@ fn saved_indicators() -> Value {
 }
 
 #[tokio::test]
+async fn workspace_accept_view_validation_precedes_storage_or_market_access() {
+    let f = fixture().await;
+    let valid = json!({"revision":0,"operation":{"kind":"acceptView","instrumentId":7,"view":saved_view()}});
+    let mut invalid = Vec::new();
+    let mut value = valid.clone();
+    value["operation"]["instrumentId"] = json!(0);
+    invalid.push((value, "invalid_chart_instrument"));
+    let mut value = valid.clone();
+    value["operation"]["view"]["timeframe"] = json!("3m");
+    invalid.push((value, "unsupported_timeframe"));
+    let mut value = valid.clone();
+    value["operation"]["view"]["from"] = json!(600);
+    invalid.push((value, "invalid_chart_range"));
+    let mut value = valid.clone();
+    value["operation"]["view"]["priceRange"] = json!({"min":2,"max":1});
+    invalid.push((value, "invalid_chart_price_range"));
+    let mut value = valid.clone();
+    value["operation"]["selectedInstrumentId"] = json!(99);
+    invalid.push((value, "invalid_chart_workspace_request"));
+    let mut value = valid;
+    value["operation"]["view"]["extra"] = json!(true);
+    invalid.push((value, "invalid_chart_workspace_request"));
+    for (body, code) in invalid {
+        assert_eq!(
+            send(&f.app, body.to_string(), true, None, None).await,
+            (StatusCode::BAD_REQUEST, json!({"error":code}))
+        );
+    }
+    assert!(f.source.requests.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn workspace_indicator_validation_is_specific_and_precedes_all_storage() {
     let f = fixture().await;
     let mut invalid_lists = vec![Value::Null, json!([{}])];
@@ -278,7 +310,7 @@ async fn workspace_postgres_cas_persistence_isolation_and_addressed_updates() {
         assert_eq!(send(&f.app,select(6,8),true,None,None).await.0,StatusCode::OK);
         let body=json!({"revision":7,"operation":{"kind":"view","instrumentId":8,"view":saved_view()}}).to_string();
         assert_eq!(send(&f.app,body,true,None,None).await.0,StatusCode::OK);
-        let body=json!({"revision":8,"operation":{"kind":"pins","pins":[]}}).to_string();
+        let body=json!({"revision":8,"operation":{"kind":"pins","pins":pins}}).to_string();
         let (status,persisted)=send(&f.app,body,true,None,None).await;
         assert_eq!(status,StatusCode::OK);
         assert_eq!(persisted["indicators"],saved_indicators());
@@ -304,6 +336,20 @@ async fn workspace_postgres_cas_persistence_isolation_and_addressed_updates() {
         assert_eq!(send(&reloaded.app, select(4, 7), false, Some(&cookie), Some("https://platform.test")).await.0, StatusCode::UNAUTHORIZED);
         assert_eq!(sqlx::query_scalar::<_,Value>("select value from settings where key='cart'").fetch_one(&child).await.unwrap(), json!([7]));
         assert_eq!(sqlx::query_scalar::<_,i64>("select count(*) from chart_workspaces").fetch_one(&child).await.unwrap(), 2);
+        // One acceptView changes selection + the addressed view in one revision.
+        // Compare canonical stored bytes for every protected JSON field too.
+        let protected_before:(String,String,f64,String)=sqlx::query_as("select pins::text,indicators::text,rsi_panel_ratio,(views-'7')::text from chart_workspaces where owner_id='admin'").fetch_one(&child).await.unwrap();
+        let accepted_view=json!({"timeframe":"1h","from":3600,"to":7200,"priceRange":null});
+        let body=json!({"revision":9,"operation":{"kind":"acceptView","instrumentId":7,"view":accepted_view}}).to_string();
+        let (status,accepted)=send(&f.app,body,true,None,None).await;
+        assert_eq!(status,StatusCode::OK,"{accepted}");
+        let mut expected=persisted.clone();expected["revision"]=json!(10);expected["selectedInstrumentId"]=json!(7);expected["views"]["7"]=accepted_view;
+        assert_eq!(accepted,expected);
+        let protected_after:(String,String,f64,String)=sqlx::query_as("select pins::text,indicators::text,rsi_panel_ratio,(views-'7')::text from chart_workspaces where owner_id='admin'").fetch_one(&child).await.unwrap();
+        assert_eq!(protected_after,protected_before);
+        let stale=json!({"revision":9,"operation":{"kind":"acceptView","instrumentId":99,"view":saved_view()}}).to_string();
+        assert_eq!(send(&f.app,stale,true,None,None).await,(StatusCode::CONFLICT,json!({"error":"chart_workspace_conflict"})));
+        assert_eq!(request(&f.app,"/v1/chart/workspace",true).await.1,accepted,"stale acceptView must not change either field");
         // Compact serde JSON and canonical PostgreSQL jsonb text have different
         // budgets: exponent-form subnormal levels expand in the stored text.
         let oversold=f64::from_bits(1);
@@ -316,11 +362,11 @@ async fn workspace_postgres_cas_persistence_isolation_and_addressed_updates() {
         let compact=serde_json::to_string(&boundary).unwrap();
         assert!(compact.len()<=db::MAX_INDICATORS_BYTES);
         assert!(compact.contains("e-"),"fixture must exercise exponent-form JSON");
-        let patch=json!({"revision":9,"operation":{"kind":"indicators","indicators":boundary}});
+        let patch=json!({"revision":10,"operation":{"kind":"indicators","indicators":boundary}});
         db::Patch::parse(patch.clone()).expect("compact boundary must pass unchanged app validation");
         let (status,saved_boundary)=send(&f.app,patch.to_string(),true,None,None).await;
         assert_eq!(status,StatusCode::OK,"{saved_boundary}");
-        assert_eq!(saved_boundary["revision"],10);
+        assert_eq!(saved_boundary["revision"],11);
         let stored_bytes:i32=sqlx::query_scalar("select octet_length(indicators::text) from chart_workspaces where owner_id='admin'").fetch_one(&child).await.unwrap();
         assert!(stored_bytes>8192 && stored_bytes<=32768,"expected expanded canonical text, got {stored_bytes} bytes");
         eprintln!("workspace indicator boundary compact_bytes={} postgres_text_bytes={stored_bytes}",compact.len());

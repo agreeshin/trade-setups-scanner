@@ -77,6 +77,8 @@ export class ChartAdapter {
   private timer: ReturnType<typeof setTimeout> | undefined;
   private wheelPending = false;
   private view: ChartRange | undefined;
+  private exactRangeLocked = false;
+  private exactMaxSpacing = 0;
   private manualPrice: ChartPriceRange | null = null;
   private gestureView: ChartRange | undefined;
   private priceStart: { y: number; height: number; range: ChartPriceRange; previous: ChartPriceRange | null } | undefined;
@@ -111,6 +113,8 @@ export class ChartAdapter {
     private readonly options: ChartAdapterOptions = {},
   ) {
     this.indicatorRatio = options.indicatorRatio ?? 0.25;
+    this.exactRangeLocked = options.exactInitialView === true;
+    this.exactMaxSpacing = this.exactRangeLocked ? Math.max(1, host.clientWidth) : 0;
     if (options.initialView) {
       const { from, to, priceRange } = options.initialView;
       if (!Number.isFinite(from) || !Number.isFinite(to) || from >= to || (priceRange && (!Number.isFinite(priceRange.min) || !Number.isFinite(priceRange.max) || priceRange.min >= priceRange.max))) throw new Error("Некорректный сохранённый вид графика.");
@@ -126,7 +130,8 @@ export class ChartAdapter {
       autoSize: true,
       layout: { attributionLogo: true, panes: { enableResize: false } },
       crosshair: { mode: CrosshairMode.Normal, vertLine: { style: LineStyle.Dashed, width: 1 }, horzLine: { style: LineStyle.Dashed, width: 1 } },
-      timeScale: { timeVisible: true, secondsVisible: false, rightOffset: 4, minBarSpacing: 0.01, lockVisibleTimeRangeOnResize: true, shiftVisibleRangeOnNewBar: false },
+      // v5.3's default max spacing is half the width: opt-in exact windows must allow one full-width bar.
+      timeScale: { timeVisible: true, secondsVisible: false, rightOffset: 4, minBarSpacing: 0.01, ...(options.exactInitialView ? { maxBarSpacing: this.exactMaxSpacing } : {}), lockVisibleTimeRangeOnResize: true, shiftVisibleRangeOnNewBar: false },
       handleScroll: { mouseWheel: false, pressedMouseMove: true, horzTouchDrag: true, vertTouchDrag: false },
       handleScale: { mouseWheel: false, pinch: true, axisPressedMouseMove: { time: true, price: true }, axisDoubleClickReset: { time: true, price: false } },
     });
@@ -205,6 +210,7 @@ export class ChartAdapter {
     }
     if (this.themeDirty) { this.themeDirty = false; this.refreshTheme(); }
     if (this.timezoneDirty) { this.timezoneDirty = false; this.refreshTimezone(); }
+    if (this.options.exactInitialView) this.exactRangeLocked = true;
     this.restoreView();
     this.schedule(0);
   }
@@ -335,11 +341,18 @@ export class ChartAdapter {
     if (!this.canLoad()) return;
     this.applying = true;
     try {
+      if (this.options.exactInitialView) {
+        const maxSpacing = Math.max(1, this.host.clientWidth, this.chart.timeScale().width());
+        if (maxSpacing !== this.exactMaxSpacing) { this.exactMaxSpacing = maxSpacing; this.chart.timeScale().applyOptions({ maxBarSpacing: maxSpacing }); }
+      }
       if (this.view && this.domain) this.chart.timeScale().setVisibleLogicalRange(viewToLogical(this.view, this.domain.from, this.timeframe));
       this.restorePrice();
     } finally { this.applying = false; }
   }
-  private readonly sizeChanged = () => this.restoreView();
+  private readonly sizeChanged = () => {
+    if (this.options.exactInitialView && !this.dragging && !this.wheelPending) this.exactRangeLocked = true;
+    this.restoreView();
+  };
   private readonly visibilityChanged = () => this.setActive(this.active);
   private overPriceAxis(event: MouseEvent): boolean {
     return event.clientX - this.host.getBoundingClientRect().left >= this.chart.timeScale().width();
@@ -350,6 +363,7 @@ export class ChartAdapter {
     if (event.button === 0 && this.canLoad() && (region === "blocked-resize" || (region !== "resize" && this.overPriceAxis(event)))) { event.preventDefault(); event.stopPropagation(); }
   };
   private readonly doubleClick = (event: MouseEvent) => {
+    if (this.options.exactInitialView && this.canLoad() && !this.overPriceAxis(event)) this.exactRangeLocked = false;
     if (this.canLoad() && this.overPriceAxis(event)) {
       event.preventDefault(); event.stopPropagation();
       if (!this.indicatorRenderer || this.indicatorRenderer.region(event.clientY) === "price") this.resetPriceScale();
@@ -366,6 +380,7 @@ export class ChartAdapter {
     }
     this.gestureView = this.view ? { ...this.view } : undefined;
     this.priceGesture = this.overPriceAxis(event);
+    if (this.options.exactInitialView && !this.priceGesture) this.exactRangeLocked = false;
     this.dragging = true; this.wheelPending = false; this.clearTimer();
     this.pointerId = event.pointerId;
     // The engine owns field dragging and its document-level mouse handlers. Only our
@@ -415,6 +430,7 @@ export class ChartAdapter {
       if (!this.manualPrice) this.candles.priceScale().applyOptions({ autoScale: true });
     }
     this.dragging = false; this.priceGesture = false; this.priceStart = undefined; this.gestureView = undefined; this.releasePointer();
+    if (this.options.exactInitialView) this.exactRangeLocked = true;
     this.restoreView();
   }
   private readonly pointerCancel = (event: Event) => {
@@ -431,6 +447,7 @@ export class ChartAdapter {
     const scale = this.chart.timeScale();
     const range = this.view && this.domain ? viewToLogical(this.view, this.domain.from, this.timeframe) : scale.getVisibleLogicalRange();
     if (!range || !this.domain || scale.width() <= 0) return;
+    if (this.options.exactInitialView) this.exactRangeLocked = false;
     this.indicatorController?.abort();
     event.preventDefault();
     // coordinateToLogical rounds in v5.3. Interpolate public logicalToCoordinate instead.
@@ -452,6 +469,9 @@ export class ChartAdapter {
     if (!range || this.applying || !this.initialized || !this.domain || !this.canLoad() || this.priceGesture || this.indicatorResize) return;
     const wanted = this.view ? viewToLogical(this.view, this.domain.from, this.timeframe) : undefined;
     if (wanted && Math.abs(wanted.from - range.from) < 0.00001 && Math.abs(wanted.to - range.to) < 0.00001) return;
+    // Exact contexts own their current UTC range across passive engine layout callbacks. A real
+    // field/axis gesture unlocks native navigation; resize/reactivation lock the resulting view, not the initial one.
+    if (this.options.exactInitialView && this.exactRangeLocked && wanted) { this.restoreView(); return; }
     this.limitReached = range.to - range.from + 1 > MAX_VISIBLE_BUCKETS;
     const next = this.limitReached ? zoomLogicalRange(range, 1) : range;
     this.view = logicalToView(next, this.domain.from, this.timeframe);
