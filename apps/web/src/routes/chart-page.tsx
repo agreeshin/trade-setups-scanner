@@ -16,7 +16,7 @@ import { fetchPlatform, type PlatformState } from "../lib/platform-api";
 import type { CatalogInstrument } from "./instrument-picker";
 import { useRouteActive } from "./route-active";
 import { ChartIndicatorsDialog } from "./chart-indicators-dialog";
-import { getChartSetupContext, parseChartContextQuery, type ChartSetupContext, type SavedSection } from "../lib/chart-setup-context";
+import { getChartSetupContext, parseChartContextQuery, type ChartDirectContext, type ChartSetupContext, type SavedSection } from "../lib/chart-setup-context";
 import { formatUnix } from "../lib/datetime-format";
 import { describeChartSavedPosition, parseChartSavedPosition, type ChartSavedPosition } from "../lib/chart-saved-position";
 import { parseChartSavedCauses, type ChartSavedCause } from "../lib/chart-saved-causes";
@@ -77,7 +77,7 @@ function ChartWatchlist({ instruments, selectedId, pins, onPins, onSelect }: { i
   </div>;
 }
 
-function CandleChart({ instrument, timeframe, savedView, controlsRef, onViewChange, indicators, indicatorRatio, onIndicatorRatioChange, live = true, savedPosition, savedCauses }: { instrument: Pick<CatalogInstrument, "id" | "symbol" | "exchange">; timeframe: ChartTimeframe; savedView: ChartWorkspaceView | undefined; controlsRef: RefObject<ChartAdapter | null>; onViewChange: (instrumentId: number, timeframe: ChartTimeframe, view: ChartViewport) => void; indicators: ChartIndicator[]; indicatorRatio: number; onIndicatorRatioChange: (ratio: number) => void; live?: boolean; savedPosition?: ChartSavedPosition; savedCauses?: readonly ChartSavedCause[] }) {
+function CandleChart({ instrument, timeframe, savedView, controlsRef, onViewChange, indicators, indicatorRatio, onIndicatorRatioChange, live = true, exactInitialView = false, savedPosition, savedCauses }: { instrument: Pick<CatalogInstrument, "id" | "symbol" | "exchange">; timeframe: ChartTimeframe; savedView: ChartWorkspaceView | undefined; controlsRef: RefObject<ChartAdapter | null>; onViewChange: (instrumentId: number, timeframe: ChartTimeframe, view: ChartViewport) => void; indicators: ChartIndicator[]; indicatorRatio: number; onIndicatorRatioChange: (ratio: number) => void; live?: boolean; exactInitialView?: boolean; savedPosition?: ChartSavedPosition; savedCauses?: readonly ChartSavedCause[] }) {
   const active = useRouteActive();
   const host = useRef<HTMLDivElement>(null);
   const tooltip = useRef<HTMLDivElement>(null);
@@ -90,12 +90,13 @@ function CandleChart({ instrument, timeframe, savedView, controlsRef, onViewChan
       onViewChange: (view) => onViewChange(instrument.id, timeframe, view),
       onIndicatorRatioChange,
       live,
+      ...(exactInitialView ? { exactInitialView: true } : {}),
       ...(savedPosition ? { savedPosition } : {}),
       ...(savedCauses?.length ? { savedCauses } : {}),
     });
     controlsRef.current = instance;
     return () => { instance.dispose(); controlsRef.current = null; };
-  }, [instrument.id, timeframe, initialView, onViewChange, onIndicatorRatioChange, controlsRef, live, savedPosition, savedCauses]);
+  }, [instrument.id, timeframe, initialView, onViewChange, onIndicatorRatioChange, controlsRef, live, exactInitialView, savedPosition, savedCauses]);
   useEffect(() => { controlsRef.current?.setIndicators(indicators); }, [indicators, controlsRef, instrument.id, timeframe]);
   useEffect(() => { controlsRef.current?.setIndicatorRatio(indicatorRatio); }, [indicatorRatio, controlsRef, instrument.id, timeframe]);
   useEffect(() => { controlsRef.current?.setActive(active); }, [active, instrument.id, timeframe, controlsRef]);
@@ -217,6 +218,54 @@ function SetupContextChartPage({ setupId }: { setupId: number }) {
   </section>;
 }
 
+type DirectChartInstrument = Pick<CatalogInstrument, "id" | "symbol" | "exchange" | "category">;
+
+/** Validate the whole bounded catalog, retaining only the one requested identity, never a fallback. */
+function resolveDirectChartInstrument(data: unknown, instrumentId: number): DirectChartInstrument {
+  const invalid = () => new Error("Некорректный каталог инструментов для прямой ссылки. Другой инструмент не открыт.");
+  if (!data || typeof data !== "object" || !("instruments" in data) || !Array.isArray(data.instruments) || data.instruments.length > 10_000) throw invalid();
+  const text = (value: unknown): value is string => typeof value === "string" && value.trim().length > 0 && value.length <= 4096;
+  const ids = new Set<number>(); let selected: DirectChartInstrument | undefined;
+  for (const item of data.instruments as unknown[]) {
+    if (!item || typeof item !== "object" || Array.isArray(item) || !("id" in item) || typeof item.id !== "number" || !Number.isSafeInteger(item.id) || item.id <= 0 || item.id > 2147483647
+      || !("symbol" in item) || !text(item.symbol) || !("exchange" in item) || !text(item.exchange) || !("category" in item) || !text(item.category) || ids.has(item.id)) throw invalid();
+    ids.add(item.id);
+    if (item.id === instrumentId) selected = { id: item.id, symbol: item.symbol, exchange: item.exchange, category: item.category };
+  }
+  if (!selected) throw new Error(`Инструмент ID ${instrumentId} отсутствует в доступном каталоге. Другой инструмент не открыт.`);
+  return selected;
+}
+
+function DirectContextChartPage({ context: { instrumentId, timeframe, from, to } }: { context: ChartDirectContext }) {
+  const active = useRouteActive(); const controlsRef = useRef<ChartAdapter | null>(null);
+  const [state, setState] = useState<{ kind: "loading" } | { kind: "ready"; instrument: DirectChartInstrument } | { kind: "error"; error: string }>({ kind: "loading" });
+  const [revision, setRevision] = useState(0); const [indicators] = useState<ChartIndicator[]>([]);
+  const ignoreView = useCallback(() => { /* Direct navigation stays local; no workspace reader or writer. */ }, []);
+  useEffect(() => {
+    if (!active) return;
+    const controller = new AbortController();
+    void fetchPlatform<unknown>("/v1/instruments", controller.signal).then((result) => {
+      if (controller.signal.aborted) return;
+      if (result.kind !== "ready") { setState({ kind: "error", error: `Каталог инструментов недоступен: ${result.kind === "unreachable" ? result.detail : "нет ответа"}. Другой инструмент не открыт.` }); return; }
+      try { setState({ kind: "ready", instrument: resolveDirectChartInstrument(result.data, instrumentId) }); }
+      catch (error) { setState({ kind: "error", error: error instanceof Error ? error.message : "Некорректный каталог инструментов." }); }
+    });
+    return () => controller.abort();
+  }, [active, instrumentId, revision]);
+  return <section aria-label="График по прямой ссылке" className="flex h-full min-h-0 min-w-0 flex-1 flex-col">
+    <div className="grid shrink-0 gap-1 border-b border-input/60 px-3 py-2 text-xs">
+      <div className="flex flex-wrap items-center justify-between gap-2"><h1 className="font-semibold">График по прямой ссылке</h1><Link to="/chart" className="text-primary underline">Обычное рабочее место</Link></div>
+      <p>Контекст только для просмотра. Рабочее место не читается и не изменяется; live и индикаторы отключены.</p>
+      <p aria-label="Окно прямой ссылки">ID {instrumentId} · {timeframe} · UTC seconds [{from}, {to}) · {formatUnix(from)} — {formatUnix(to)}</p>
+      {state.kind === "ready" && <p>{state.instrument.symbol} · {state.instrument.exchange} · {state.instrument.category}</p>}
+    </div>
+    {state.kind === "loading" && <p role="status" className="p-3">Загрузка инструмента прямой ссылки…</p>}
+    {state.kind === "error" && <Alert role="alert" variant="destructive"><span>{state.error}</span><Button variant="outline" size="sm" onClick={() => { setState({ kind: "loading" }); setRevision((value) => value + 1); }}>Повторить каталог</Button></Alert>}
+    {state.kind === "ready" && <CandleChart instrument={state.instrument} timeframe={timeframe} savedView={{ timeframe, from, to, priceRange: null }} controlsRef={controlsRef}
+      onViewChange={ignoreView} indicators={indicators} indicatorRatio={0.25} onIndicatorRatioChange={ignoreView} live={false} exactInitialView />}
+  </section>;
+}
+
 /** Freeze the last chart query while another keep-alive route owns the URL. Ordinary chart
  * identity/lifecycle is unchanged; contextual mode owns one bounded snapshot, no workspace. */
 export function ChartPage() {
@@ -225,5 +274,6 @@ export function ChartPage() {
   const query = parseChartContextQuery(active ? location.search : lastSearch);
   if (query.kind === "workspace") return <WorkspaceChartPage />;
   if (query.kind === "invalid") return <section aria-label="Ошибка контекста графика"><Alert role="alert" variant="destructive">{query.error} Другой инструмент не открыт.</Alert><Link to="/chart">Обычное рабочее место</Link></section>;
+  if (query.kind === "direct") return <DirectContextChartPage key={`direct:${query.instrumentId}:${query.timeframe}:${query.from}:${query.to}`} context={query} />;
   return <SetupContextChartPage key={query.setupId} setupId={query.setupId} />;
 }

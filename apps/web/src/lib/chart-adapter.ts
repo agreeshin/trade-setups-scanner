@@ -17,6 +17,8 @@ import { ChartSavedCausesPrimitive, type ChartSavedCause } from "./chart-saved-c
 export type { ChartView } from "./chart-navigation";
 export interface ChartAdapterOptions {
   initialView?: ChartView;
+  /** Already-validated direct context: preserve even a single bucket instead of navigation padding. */
+  exactInitialView?: boolean;
   onViewChange?: (view: ChartView) => void;
   indicatorRatio?: number;
   onIndicatorRatioChange?: (ratio: number) => void;
@@ -114,7 +116,8 @@ export class ChartAdapter {
       if (!Number.isFinite(from) || !Number.isFinite(to) || from >= to || (priceRange && (!Number.isFinite(priceRange.min) || !Number.isFinite(priceRange.max) || priceRange.min >= priceRange.max))) throw new Error("Некорректный сохранённый вид графика.");
       const range = viewToLogical({ from, to }, bucketAt(from, timeframe), timeframe);
       this.limitReached = range.to - range.from + 1 > MAX_VISIBLE_BUCKETS;
-      this.view = logicalToView(zoomLogicalRange(range, 1), bucketAt(from, timeframe), timeframe);
+      if (options.exactInitialView && (this.limitReached || range.to - range.from + 1 < 1)) throw new Error("Точное начальное окно графика выходит за допустимые границы.");
+      this.view = options.exactInitialView ? { from, to } : logicalToView(zoomLogicalRange(range, 1), bucketAt(from, timeframe), timeframe);
       this.target = chartRequestRange(this.view, timeframe);
       this.manualPrice = priceRange ? { ...priceRange } : null;
       this.lastNotified = { from, to, priceRange: priceRange ? { ...priceRange } : null };

@@ -152,6 +152,19 @@ it("keeps a saved-cause tooltip available without a candle timestamp and detache
 });
 
 describe("restored UTC windows and stable navigation", () => {
+  it.each(["1m", "5m", "1w", "1M"] as const)("keeps an exact direct one-bucket %s window without padding its read or viewport", async (timeframe) => {
+    const from = timeframe === "1w" ? 345600 : timeframe === "1M" ? Date.UTC(2024, 1, 1) / 1000 : 120_000;
+    const to = shiftBucket(from, timeframe, 1);
+    historical = () => Promise.resolve(json([{ ...bar(from), closeAt: to }]));
+    remount({ initialView: { from, to, priceRange: null }, exactInitialView: true, live: false }, timeframe); await tick(0);
+    expect(reads.map((read) => queryRange(read.url))).toEqual([{ from, to }]); expect(visible(timeframe)).toEqual({ from, to });
+    engine.resize(450); adapter.setActive(false); adapter.setActive(true); await tick(0);
+    expect(visible(timeframe)).toEqual({ from, to }); expect(reads).toHaveLength(1);
+  });
+  it("preserves the default two-bucket navigation minimum without the direct opt-in", async () => {
+    remount({ initialView: { from: 120_000, to: 120_060, priceRange: null } }); await tick(0);
+    expect(visible()).toEqual({ from: 119_940, to: 120_060 }); expect(reads.map((read) => queryRange(read.url))).toEqual([{ from: 119_940, to: 120_060 }]);
+  });
   it("fills the whole cold restored window in bounded pages without a latest read or anchor jump", async () => {
     const view: ChartView = { from: 120_000, to: 120_000 + 615 * 60, priceRange: { min: 4, max: 16 } };
     const changed = vi.fn();

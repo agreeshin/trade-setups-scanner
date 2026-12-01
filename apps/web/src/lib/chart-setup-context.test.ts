@@ -1,17 +1,65 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { getChartSetupContext, MAX_SETUP_CONTEXT_BYTES, parseChartContextQuery, parseChartSetupContext } from "./chart-setup-context";
 import { chartSetupContextFixture } from "../../test/chart-setup-context-fixture";
-import { bucketAt } from "./chart-api";
+import { CHART_TIMEFRAMES, bucketAt, shiftBucket } from "./chart-api";
 import { parseChartSavedPosition } from "./chart-saved-position";
 
 afterEach(() => vi.unstubAllGlobals());
 describe("strict contextual query precedence", () => {
   it("uses only setupId even when other chart parameters are conflicting, repeated or malformed", () => {
     expect(parseChartContextQuery("?setupId=41&instrumentId=1&tf=bad&from=no&to=0&tf=1m")).toEqual({ kind: "setup", setupId: 41 });
-    expect(parseChartContextQuery("?tf=1m")).toEqual({ kind: "workspace" });
+    expect(parseChartContextQuery("")).toEqual({ kind: "workspace" });
+    expect(parseChartContextQuery("?unknown=1&unknown=2")).toEqual({ kind: "workspace" });
+    expect(parseChartContextQuery("?setupId=41&instrumentId=1&instrumentId=2&tf=bad")).toEqual({ kind: "setup", setupId: 41 });
   });
   it.each(["", "0", "-1", "01", "1.1", "1e3", "%2B1", "%2041", "2147483648", "9007199254740992", "41&setupId=42"])("rejects setupId=%s without workspace fallback", (value) => {
     expect(parseChartContextQuery(`?setupId=${value}`)).toMatchObject({ kind: "invalid" });
+  });
+});
+describe("strict direct chart query", () => {
+  const query = (patch: Record<string, string> = {}) => `?${new URLSearchParams({ instrumentId: "2", tf: "5m", from: "0", to: "600", ...patch })}`;
+  it("preserves exact direct values, zero and max-int32 identity, ignoring unrelated keys", () => {
+    expect(parseChartContextQuery(`${query()}&unknown=one&unknown=two`)).toEqual({ kind: "direct", instrumentId: 2, timeframe: "5m", from: 0, to: 600 });
+    expect(parseChartContextQuery(query({ instrumentId: "2147483647", tf: "1m", from: "4102444740", to: "4102444800" }))).toEqual({ kind: "direct", instrumentId: 2147483647, timeframe: "1m", from: 4102444740, to: 4102444800 });
+  });
+  it.each(["instrumentId", "tf", "from", "to"])("requires exactly one %s when any direct field exists", (field) => {
+    const partial = new URLSearchParams(query()); partial.delete(field);
+    expect(parseChartContextQuery(`?${partial}`)).toMatchObject({ kind: "invalid" });
+    expect(parseChartContextQuery(`${query()}&${field}=${new URLSearchParams(query()).get(field)}`)).toMatchObject({ kind: "invalid" });
+    expect(parseChartContextQuery(`?${field}=1`)).toMatchObject({ kind: "invalid" });
+  });
+  it.each(["", "0", "-1", "+1", "01", "1.0", "1e2", " 2", "2147483648", "9007199254740992"])("rejects noncanonical instrument ID %j", (instrumentId) => {
+    expect(parseChartContextQuery(query({ instrumentId }))).toMatchObject({ kind: "invalid" });
+  });
+  it.each(["", "-1", "-0", "+0", "00", "01", "0.0", "1e3", " 0", "NaN", "Infinity", "0x0", "4102444801", "9007199254740992"])("rejects noncanonical or out-of-range UTC second %j on either boundary", (value) => {
+    expect(parseChartContextQuery(query({ from: value }))).toMatchObject({ kind: "invalid" });
+    expect(parseChartContextQuery(query({ to: value }))).toMatchObject({ kind: "invalid" });
+  });
+  it.each(["", "3m", "1H", "1mo", " 1m", "1m "])("rejects an unsupported or normalized timeframe %j", (tf) => {
+    expect(parseChartContextQuery(query({ tf }))).toMatchObject({ kind: "invalid" });
+  });
+  it.each(CHART_TIMEFRAMES)("accepts exact single-bucket boundaries for %s", (tf) => {
+    const from = tf === "1w" ? 345600 : 0; const to = shiftBucket(from, tf, 1);
+    expect(parseChartContextQuery(query({ tf, from: String(from), to: String(to) }))).toEqual({ kind: "direct", instrumentId: 2, timeframe: tf, from, to });
+  });
+  it("rejects inverted, empty and unaligned fixed-TF ranges without rounding", () => {
+    for (const patch of [{ from: "600", to: "300" }, { from: "300", to: "300" }, { from: "1" }, { to: "601" }]) expect(parseChartContextQuery(query(patch))).toMatchObject({ kind: "invalid" });
+    expect(parseChartContextQuery(query({ tf: "1w", from: "0", to: "604800" }))).toMatchObject({ kind: "invalid" });
+  });
+  it("uses real calendar-month boundaries, including leap February, rather than 30-day periods", () => {
+    const from = Date.UTC(2024, 1, 1) / 1000; const to = Date.UTC(2024, 2, 1) / 1000;
+    expect(to - from).toBe(29 * 86400);
+    expect(parseChartContextQuery(query({ tf: "1M", from: String(from), to: String(to) }))).toEqual({ kind: "direct", instrumentId: 2, timeframe: "1M", from, to });
+    expect(parseChartContextQuery(query({ tf: "1M", from: String(from), to: String(from + 30 * 86400) }))).toMatchObject({ kind: "invalid" });
+  });
+  it("enforces the independent inclusive 1000-bucket and 1830-day budgets", () => {
+    expect(parseChartContextQuery(query({ tf: "1m", to: String(1000 * 60) }))).toMatchObject({ kind: "direct" });
+    expect(parseChartContextQuery(query({ tf: "1m", to: String(1001 * 60) }))).toMatchObject({ kind: "invalid" });
+    expect(parseChartContextQuery(query({ tf: "1w", from: "345600", to: String(345600 + 261 * 604800) }))).toMatchObject({ kind: "direct" });
+    expect(parseChartContextQuery(query({ tf: "1w", from: "345600", to: String(345600 + 262 * 604800) }))).toMatchObject({ kind: "invalid" });
+    const from = Date.UTC(2020, 0, 1) / 1000;
+    expect(parseChartContextQuery(query({ tf: "1M", from: String(from), to: String(Date.UTC(2025, 0, 1) / 1000) }))).toMatchObject({ kind: "direct" });
+    expect(parseChartContextQuery(query({ tf: "1M", from: String(from), to: String(Date.UTC(2025, 1, 1) / 1000) }))).toMatchObject({ kind: "invalid" });
   });
 });
 describe("bounded immutable v1 saved context decoder", () => {

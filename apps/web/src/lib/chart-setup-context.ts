@@ -12,7 +12,8 @@ export interface ChartSetupContext {
   algorithm: { id: string; version: string | null; params: Record<string, SavedJson> };
   view: SetupChartView; recommendation: SavedSection; outcome: SavedSection; causes: SavedSection;
 }
-export type ChartContextQuery = { kind: "workspace" } | { kind: "setup"; setupId: number } | { kind: "invalid"; error: string };
+export interface ChartDirectContext { instrumentId: number; timeframe: ChartTimeframe; from: number; to: number }
+export type ChartContextQuery = { kind: "workspace" } | { kind: "setup"; setupId: number } | ({ kind: "direct" } & ChartDirectContext) | { kind: "invalid"; error: string };
 const record = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === "object" && !Array.isArray(value);
 const id = (value: unknown): value is number => typeof value === "number" && Number.isSafeInteger(value) && value > 0 && value <= 2147483647;
 const byteLength = (value: string): number => new TextEncoder().encode(value).byteLength;
@@ -23,13 +24,28 @@ const unix = (value: unknown): value is number => typeof value === "number" && N
 const keys = (value: Record<string, unknown>, expected: readonly string[]) => Object.keys(value).length === expected.length && expected.every((key) => Object.hasOwn(value, key));
 const invalid = (detail = "Некорректный сохранённый контекст сетапа."): never => { throw new Error(detail); };
 
-/** Presence wins over every other chart query field, including malformed/conflicting ones. */
+/** setupId presence wins; direct links never normalize or fall back to the workspace. */
 export function parseChartContextQuery(search: string): ChartContextQuery {
   const query = new URLSearchParams(search);
-  if (!query.has("setupId")) return { kind: "workspace" };
-  const values = query.getAll("setupId"); const value = values[0] ?? "";
-  if (values.length !== 1 || !/^[1-9]\d{0,9}$/.test(value) || !id(Number(value))) return { kind: "invalid", error: "Некорректный setupId: нужен один ID сетапа от 1 до 2147483647." };
-  return { kind: "setup", setupId: Number(value) };
+  if (query.has("setupId")) {
+    const values = query.getAll("setupId"); const value = values[0] ?? "";
+    if (values.length !== 1 || !/^[1-9]\d{0,9}$/.test(value) || !id(Number(value))) return { kind: "invalid", error: "Некорректный setupId: нужен один ID сетапа от 1 до 2147483647." };
+    return { kind: "setup", setupId: Number(value) };
+  }
+  const fields = ["instrumentId", "tf", "from", "to"] as const;
+  if (!fields.some((field) => query.has(field))) return { kind: "workspace" };
+  if (fields.some((field) => query.getAll(field).length !== 1)) return { kind: "invalid", error: "Некорректная прямая ссылка графика: instrumentId, tf, from и to нужны ровно по одному." };
+  const instrument = query.get("instrumentId")!; const tf = query.get("tf")!;
+  const start = query.get("from")!; const end = query.get("to")!;
+  const instrumentId = Number(instrument); const from = Number(start); const to = Number(end);
+  if (!/^[1-9]\d{0,9}$/.test(instrument) || !id(instrumentId)) return { kind: "invalid", error: "Некорректный instrumentId: нужен один ID инструмента от 1 до 2147483647." };
+  if (!CHART_TIMEFRAMES.includes(tf as ChartTimeframe)) return { kind: "invalid", error: "Некорректный таймфрейм прямой ссылки графика." };
+  if (!/^(?:0|[1-9]\d{0,9})$/.test(start) || !/^(?:0|[1-9]\d{0,9})$/.test(end) || !unix(from) || !unix(to) || from >= to) return { kind: "invalid", error: "Некорректные UTC-границы прямой ссылки графика: нужны целые секунды от 0 до 4102444800 и from < to." };
+  const timeframe = tf as ChartTimeframe;
+  if (bucketAt(from, timeframe) !== from || bucketAt(to, timeframe) !== to) return { kind: "invalid", error: "Границы прямой ссылки графика не выровнены по таймфрейму." };
+  const count = bucketDistance(from, to, timeframe);
+  if (count < 1 || count > 1000 || to - from > 1830 * 86400) return { kind: "invalid", error: "Прямая ссылка графика превышает лимит окна: от 1 до 1000 свечей и не более 1830 суток." };
+  return { kind: "direct", instrumentId, timeframe, from, to };
 }
 function savedJson(value: unknown): asserts value is SavedJson {
   let nodes = 0;
