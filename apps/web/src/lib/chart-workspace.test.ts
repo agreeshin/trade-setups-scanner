@@ -1,0 +1,219 @@
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { waitFor } from "@testing-library/react";
+import { ChartWorkspaceClient, DEFAULT_RSI_PANEL_RATIO, MAX_WORKSPACE_RESPONSE_BYTES, getChartWorkspace, patchChartWorkspace, parseChartWorkspace, type ChartWorkspace, type ChartWorkspaceOperation } from "./chart-workspace";
+import { computationKey, type ChartIndicator } from "./chart-indicators";
+
+const fresh = (): ChartWorkspace => ({ revision: 0, selectedInstrumentId: 1, pins: [], views: {}, indicators: [], rsiPanelRatio: DEFAULT_RSI_PANEL_RATIO });
+const rsi = (length = 14, instanceId = "rsi:one"): ChartIndicator => ({ computation: { instanceId, definitionId: "rsi-wilder", version: 1, params: { length } }, visible: true, presentation: { color: "#aBc", width: 2, lineStyle: "dashed", overbought: 70.5, oversold: 29.25 } });
+const json = (value: unknown, status = 200) => new Response(JSON.stringify(value), { status });
+let client: ChartWorkspaceClient | undefined;
+afterEach(() => { client?.stop(); client = undefined; vi.unstubAllGlobals(); });
+
+describe("chart workspace addressed revision writer", () => {
+  it("restores explicit v1 indicator shapes and old workspace defaults without introducing style into computation", () => {
+    const legacy = { revision: 1, selectedInstrumentId: null, pins: [], views: {} };
+    expect(parseChartWorkspace(legacy)).toEqual({ ...legacy, indicators: [], rsiPanelRatio: 0.25 });
+    const indicators: ChartIndicator[] = [rsi(), { ...rsi(), computation: { instanceId: "pivot:one", definitionId: "pivot-high-ray", version: 1, params: { leftMinutes: 720, rightMinutes: 720 } }, visible: false }];
+    const parsed = parseChartWorkspace({ ...fresh(), indicators, rsiPanelRatio: 0.375 });
+    expect(parsed.indicators).toEqual(indicators); expect(parsed.rsiPanelRatio).toBe(0.375);
+    const key = computationKey(parsed.indicators[0]!.computation);
+    parsed.indicators[0]!.presentation = { color: "#123456", width: 5, lineStyle: "dotted", overbought: 80, oversold: 20 };
+    parsed.indicators[0]!.visible = false;
+    expect(computationKey(parsed.indicators[0]!.computation)).toBe(key);
+    expect(indicators[0]!.presentation.color).toBe("#aBc");
+  });
+
+  it("fails closed on unknown definitions, versions, params, style, visibility, duplicate IDs and count overflow", () => {
+    const invalid: unknown[] = [
+      { ...rsi(), computation: { ...rsi().computation, definitionId: "future-rsi" } },
+      { ...rsi(), computation: { ...rsi().computation, version: 2 } },
+      { ...rsi(), computation: { ...rsi().computation, params: { length: 0 } } },
+      { ...rsi(), computation: { ...rsi().computation, params: { length: 10081 } } },
+      { ...rsi(), computation: { ...rsi().computation, params: { length: "14" } } },
+      { ...rsi(), computation: { ...rsi().computation, params: { length: 14, extra: true } } },
+      ...["", "a".repeat(129), "id/unsafe", "іd"].map((instanceId) => ({ ...rsi(), computation: { ...rsi().computation, instanceId } })),
+      ...[{ color: "#12é" }, { width: 0 }, { width: 6 }, { width: 1.5 }, { lineStyle: "future" }, { lineStyle: ["solid"] }, { oversold: -1 }, { overbought: 101 }, { overbought: Number.POSITIVE_INFINITY }, { oversold: Number.NaN }, { oversold: 70.5 }, { extra: true }].map((style) => ({ ...rsi(), presentation: { ...rsi().presentation, ...style } })),
+      { ...rsi(), visible: "true" }, { ...rsi(), extra: true },
+    ];
+    for (const indicator of invalid) expect(() => parseChartWorkspace({ ...fresh(), indicators: [indicator] })).toThrow("invalid_chart_workspace_indicators");
+    for (const indicators of [null, {}, [rsi(), rsi()], Array.from({ length: 9 }, (_, i) => rsi(14, `id-${i}`))]) expect(() => parseChartWorkspace({ ...fresh(), indicators })).toThrow("invalid_chart_workspace_indicators");
+    expect(parseChartWorkspace({ ...fresh(), indicators: Array.from({ length: 8 }, (_, i) => rsi(i % 2 ? 10080 : 1, `id-${i}`)) }).indicators).toHaveLength(8);
+  });
+
+  it("validates rather than clamps final panel ratios, including nonfinite or explicit null values", () => {
+    for (const ratio of [0.15, 0.25, 0.5]) expect(parseChartWorkspace({ ...fresh(), rsiPanelRatio: ratio }).rsiPanelRatio).toBe(ratio);
+    for (const ratio of [0.149, 0.501, Number.NaN, Number.POSITIVE_INFINITY, null, "0.25", undefined]) expect(() => parseChartWorkspace({ ...fresh(), rsiPanelRatio: ratio })).toThrow("invalid_chart_rsi_panel_ratio");
+  });
+
+  it("coalesces both new addresses, retains one in-flight predecessor and snapshots mutable caller settings", async () => {
+    let server = { ...fresh(), pins: [{ instrumentId: 1, color: null }], views: { 1: { timeframe: "1m" as const, from: null, to: null, priceRange: null } } } as ChartWorkspace;
+    const writes: { revision: number; operation: ChartWorkspaceOperation }[] = [];
+    let finish: (() => void) | undefined;
+    vi.stubGlobal("fetch", vi.fn((_url: string, init?: RequestInit) => {
+      if (init?.method !== "PATCH") return Promise.resolve(json(server));
+      const body = JSON.parse(init.body as string) as { revision: number; operation: ChartWorkspaceOperation }; writes.push(body);
+      const response = () => {
+        expect(body.revision).toBe(server.revision);
+        if (body.operation.kind === "indicators") server = { ...server, indicators: body.operation.indicators };
+        if (body.operation.kind === "rsiPanelRatio") server = { ...server, rsiPanelRatio: body.operation.rsiPanelRatio };
+        server = { ...server, revision: server.revision + 1 }; return json(server);
+      };
+      if (writes.length === 1) return new Promise<Response>((resolve) => { finish = () => resolve(response()); });
+      return Promise.resolve(response());
+    }));
+    client = new ChartWorkspaceClient(); client.start(); await waitFor(() => expect(client!.snapshot().kind).toBe("ready"));
+    client.update({ kind: "indicators", indicators: [rsi(14)] });
+    client.update({ kind: "indicators", indicators: [rsi(20)] });
+    const final = [rsi(30)]; final[0]!.visible = false;
+    client.update({ kind: "indicators", indicators: final }); final[0]!.presentation.color = "#000";
+    client.update({ kind: "rsiPanelRatio", rsiPanelRatio: 0.2 }); client.update({ kind: "rsiPanelRatio", rsiPanelRatio: 0.3 });
+    expect(client.snapshot().workspace?.indicators).toEqual([{ ...rsi(30), visible: false }]);
+    expect(client.snapshot().workspace?.rsiPanelRatio).toBe(0.3); expect(writes).toHaveLength(1);
+    finish!(); await waitFor(() => expect(client!.snapshot().saving).toBe(false));
+    expect(writes.map(({ operation }) => operation.kind)).toEqual(["indicators", "indicators", "rsiPanelRatio"]);
+    expect(writes.map(({ revision }) => revision)).toEqual([0, 1, 2]);
+    expect(server.indicators).toEqual([{ ...rsi(30), visible: false }]); expect(server.rsiPanelRatio).toBe(0.3);
+    expect(server.selectedInstrumentId).toBe(1); expect(server.pins).toEqual([{ instrumentId: 1, color: null }]); expect(server.views[1]?.timeframe).toBe("1m");
+    client.update({ kind: "indicators", indicators: server.indicators }); client.update({ kind: "rsiPanelRatio", rsiPanelRatio: 0.3 }); expect(writes).toHaveLength(3);
+  });
+
+  it("reloads authoritative indicators and ratio on conflict without replaying either queued address", async () => {
+    let reads = 0; let writes = 0;
+    const authoritative = { ...fresh(), revision: 9, indicators: [rsi(50)], rsiPanelRatio: 0.4 };
+    vi.stubGlobal("fetch", vi.fn((_url: string, init?: RequestInit) => {
+      if (init?.method === "PATCH") { writes += 1; return Promise.resolve(json({ error: "chart_workspace_conflict" }, 409)); }
+      reads += 1; return Promise.resolve(json(reads === 1 ? fresh() : authoritative));
+    }));
+    client = new ChartWorkspaceClient(); client.start(); await waitFor(() => expect(client!.snapshot().kind).toBe("ready"));
+    client.update({ kind: "indicators", indicators: [rsi(20)] }); client.update({ kind: "rsiPanelRatio", rsiPanelRatio: 0.2 });
+    await waitFor(() => expect(client!.snapshot().workspace?.revision).toBe(9));
+    expect(client.snapshot().workspace).toEqual(authoritative); expect(writes).toBe(1); expect(reads).toBe(2);
+  });
+
+  it.each(["indicators", "rsiPanelRatio"] as const)("replaces every mutable %s predecessor after a failed in-flight write, without auto-retry or reordering other addresses", async (kind) => {
+    let server = fresh();
+    const writes: { revision: number; operation: ChartWorkspaceOperation }[] = [];
+    let failFirst: (() => void) | undefined;
+    const operation = (version: number): ChartWorkspaceOperation => kind === "indicators"
+      ? { kind, indicators: [rsi(10 + version * 10)] }
+      : { kind, rsiPanelRatio: [0.2, 0.25, 0.3, 0.35][version - 1]! };
+    const select: ChartWorkspaceOperation = { kind: "select", instrumentId: 2 };
+    const pins: ChartWorkspaceOperation = { kind: "pins", pins: [{ instrumentId: 2, color: "#abc" }] };
+    vi.stubGlobal("fetch", vi.fn((_url: string, init?: RequestInit) => {
+      if (init?.method !== "PATCH") return Promise.resolve(json(server));
+      const body = JSON.parse(init.body as string) as { revision: number; operation: ChartWorkspaceOperation }; writes.push(body);
+      if (writes.length === 1) return new Promise<Response>((resolve) => { failFirst = () => resolve(json({}, 503)); });
+      expect(body.revision).toBe(server.revision);
+      const next = body.operation;
+      if (next.kind === "indicators") server = { ...server, indicators: next.indicators };
+      if (next.kind === "rsiPanelRatio") server = { ...server, rsiPanelRatio: next.rsiPanelRatio };
+      if (next.kind === "select") server = { ...server, selectedInstrumentId: next.instrumentId };
+      if (next.kind === "pins") server = { ...server, pins: next.pins };
+      server = { ...server, revision: server.revision + 1 };
+      return Promise.resolve(json(server));
+    }));
+    client = new ChartWorkspaceClient(); client.start(); await waitFor(() => expect(client!.snapshot().kind).toBe("ready"));
+    client.update(operation(1)); // A1 stays in flight while A2/A3 coalesce behind it.
+    client.update(select); client.update(operation(2)); client.update(pins); client.update(operation(3));
+    expect(writes).toEqual([{ revision: 0, operation: operation(1) }]);
+    failFirst!();
+    await waitFor(() => { expect(client!.snapshot().saveError).toContain("503"); expect(client!.snapshot().saving).toBe(false); });
+    client.update(operation(4)); // A1 is now mutable too; no older A3 may remain.
+    expect(client.snapshot().saveError).toContain("503"); expect(writes).toHaveLength(1);
+    client.retry();
+    await waitFor(() => { expect(client!.snapshot().saving).toBe(false); expect(client!.snapshot().saveError).toBeNull(); });
+    expect(writes).toEqual([
+      { revision: 0, operation: operation(1) },
+      { revision: 0, operation: operation(4) },
+      { revision: 1, operation: select },
+      { revision: 2, operation: pins },
+    ]);
+    const newest = operation(4);
+    if (newest.kind === "indicators") expect(server.indicators).toEqual(newest.indicators);
+    if (newest.kind === "rsiPanelRatio") expect(server.rsiPanelRatio).toBe(newest.rsiPanelRatio);
+    expect(client.snapshot().workspace).toEqual(server);
+  });
+
+  it("rejects invalid new operations before sending or optimistic updates and surfaces bounded server validation codes", async () => {
+    const fetch = vi.fn((_url: string, init?: RequestInit) => Promise.resolve(init?.method === "PATCH" ? json({ error: "invalid_chart_workspace_indicators" }, 400) : json(fresh())));
+    vi.stubGlobal("fetch", fetch);
+    client = new ChartWorkspaceClient(); client.start(); await waitFor(() => expect(client!.snapshot().kind).toBe("ready"));
+    client.update({ kind: "rsiPanelRatio", rsiPanelRatio: Number.NaN });
+    expect(client.snapshot().saveError).toContain("invalid_chart_rsi_panel_ratio"); expect(client.snapshot().workspace).toEqual(fresh()); expect(fetch).toHaveBeenCalledTimes(1);
+    await expect(patchChartWorkspace(0, { kind: "indicators", indicators: [rsi(0)] }, new AbortController().signal)).rejects.toThrow("invalid_chart_workspace_indicators");
+    expect(fetch).toHaveBeenCalledTimes(1);
+    await expect(patchChartWorkspace(0, { kind: "indicators", indicators: [rsi()] }, new AbortController().signal)).rejects.toThrow("invalid_chart_workspace_indicators");
+    expect(fetch).toHaveBeenCalledTimes(2);
+  });
+
+  it("bounds workspace response bytes before parsing JSON", async () => {
+    vi.stubGlobal("fetch", vi.fn(() => Promise.resolve(new Response("x".repeat(MAX_WORKSPACE_RESPONSE_BYTES + 1)))));
+    await expect(getChartWorkspace(new AbortController().signal)).rejects.toThrow("лимит размера");
+  });
+
+  it("serializes addressed operations and never lets an older ACK replace a newer selection", async () => {
+    let server = fresh();
+    const writes: { revision: number; operation: ChartWorkspaceOperation }[] = [];
+    let finish: (() => void) | undefined;
+    vi.stubGlobal("fetch", vi.fn((_url: string, init?: RequestInit) => {
+      if (init?.method !== "PATCH") return Promise.resolve(json(server));
+      const body = JSON.parse(init.body as string) as { revision: number; operation: ChartWorkspaceOperation }; writes.push(body);
+      expect(init.credentials).toBe("same-origin"); expect(new Headers(init.headers).get("x-platform-request")).toBe("1");
+      const response = () => {
+        expect(body.revision).toBe(server.revision);
+        if (body.operation.kind === "select") server = { ...server, selectedInstrumentId: body.operation.instrumentId };
+        if (body.operation.kind === "view") server = { ...server, views: { ...server.views, [body.operation.instrumentId]: body.operation.view } };
+        server = { ...server, revision: server.revision + 1 }; return json(server);
+      };
+      if (writes.length === 1) return new Promise<Response>((resolve) => { finish = () => resolve(response()); });
+      return Promise.resolve(response());
+    }));
+    client = new ChartWorkspaceClient(); client.start(); await waitFor(() => expect(client!.snapshot().kind).toBe("ready"));
+    client.update({ kind: "select", instrumentId: 2 });
+    client.update({ kind: "view", instrumentId: 2, view: { timeframe: "5m", from: 600, to: 1200, priceRange: { min: 3, max: 7 } } });
+    client.update({ kind: "select", instrumentId: 3 });
+    expect(client.snapshot().workspace?.selectedInstrumentId).toBe(3); expect(writes).toHaveLength(1);
+    finish!(); await waitFor(() => expect(client!.snapshot().saving).toBe(false));
+    expect(writes.map((body) => body.revision)).toEqual([0, 1, 2]);
+    expect(client.snapshot().workspace?.selectedInstrumentId).toBe(3);
+    expect(server.views[2]?.timeframe).toBe("5m");
+  });
+  it("reloads after conflict and discards queued stale values without replaying them", async () => {
+    let reads = 0; let writes = 0;
+    const authoritative = { ...fresh(), revision: 9, selectedInstrumentId: 3 };
+    vi.stubGlobal("fetch", vi.fn((_url: string, init?: RequestInit) => {
+      if (init?.method === "PATCH") { writes += 1; return Promise.resolve(json({ error: "chart_workspace_conflict" }, 409)); }
+      reads += 1; return Promise.resolve(json(reads === 1 ? fresh() : authoritative));
+    }));
+    client = new ChartWorkspaceClient(); client.start(); await waitFor(() => expect(client!.snapshot().kind).toBe("ready"));
+    client.update({ kind: "select", instrumentId: 2 }); client.update({ kind: "pins", pins: [{ instrumentId: 2, color: "#ee3322" }] });
+    await waitFor(() => expect(client!.snapshot().workspace?.revision).toBe(9));
+    expect(writes).toBe(1); expect(reads).toBe(2); expect(client.snapshot().workspace?.selectedInstrumentId).toBe(3);
+    expect(client.snapshot().workspace?.pins).toEqual([]); expect(client.snapshot().notice).toContain("другой вкладке");
+  });
+  it("shows a save failure and retries only by explicit action using the same revision", async () => {
+    let writes = 0;
+    vi.stubGlobal("fetch", vi.fn((_url: string, init?: RequestInit) => {
+      if (init?.method !== "PATCH") return Promise.resolve(json(fresh()));
+      writes += 1;
+      return Promise.resolve(writes === 1 ? json({}, 503) : json({ ...fresh(), revision: 1, pins: [{ instrumentId: 1, color: "#123456" }] }));
+    }));
+    client = new ChartWorkspaceClient(); client.start(); await waitFor(() => expect(client!.snapshot().kind).toBe("ready"));
+    client.update({ kind: "pins", pins: [{ instrumentId: 1, color: "#123456" }] });
+    await waitFor(() => expect(client!.snapshot().saveError).toContain("503")); expect(writes).toBe(1);
+    client.retry(); await waitFor(() => expect(client!.snapshot().workspace?.revision).toBe(1));
+    expect(writes).toBe(2); expect(client.snapshot().saveError).toBeNull();
+  });
+  it("matches backend limits of 100 pins and 500 instrument views, including short hex colors", () => {
+    const pin = { instrumentId: 1, color: "#abc" };
+    expect(parseChartWorkspace({ ...fresh(), pins: [pin] }).pins).toEqual([pin]);
+    expect(() => parseChartWorkspace({ ...fresh(), pins: Array.from({ length: 101 }, (_, index) => ({ instrumentId: index + 1, color: null })) })).toThrow();
+    const views = Object.fromEntries(Array.from({ length: 501 }, (_, index) => [index + 1, { timeframe: "1m", from: null, to: null, priceRange: null }]));
+    expect(() => parseChartWorkspace({ ...fresh(), views })).toThrow();
+  });
+
+  it("rejects malformed workspace views and duplicate pins instead of restoring corrupted state", () => {
+    expect(() => parseChartWorkspace({ ...fresh(), views: { 1: { timeframe: "3m", from: null, to: null, priceRange: null } } })).toThrow();
+    expect(() => parseChartWorkspace({ ...fresh(), pins: [{ instrumentId: 1, color: null }, { instrumentId: 1, color: null }] })).toThrow();
+  });
+});

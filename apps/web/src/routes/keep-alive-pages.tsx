@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { useLocation } from "react-router";
 import { AlgorithmsPage } from "./algorithms-page";
+import { ChartPage } from "./chart-page";
 import { AnalyticsPage } from "./analytics-page";
 import { HistoryPage } from "./history-page";
 import { OverviewPage } from "./overview-page";
@@ -11,6 +12,7 @@ import { SetupsPage } from "./setups-page";
 
 /** Stable page registry: element identity must not change between renders, otherwise pages remount. */
 const PAGES: readonly { path: string; element: ReactNode }[] = [
+  { path: "/chart", element: <ChartPage /> },
   { path: "/", element: <OverviewPage /> },
   { path: "/setups", element: <SetupsPage /> },
   { path: "/analytics", element: <AnalyticsPage /> },
@@ -51,7 +53,7 @@ export function KeepAlivePages() {
   return <>
     {PAGES.map((page) => visited.has(page.path) ? (
       <RouteActiveContext.Provider key={page.path} value={page.path === pathname}>
-        <div hidden={page.path !== pathname} data-page-path={page.path}>{page.element}</div>
+        <div hidden={page.path !== pathname} data-page-path={page.path} className={page.path === "/chart" ? "h-full min-h-0" : undefined}>{page.element}</div>
       </RouteActiveContext.Provider>
     ) : null)}
   </>;

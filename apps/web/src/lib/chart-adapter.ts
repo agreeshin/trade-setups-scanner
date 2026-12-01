@@ -1,0 +1,525 @@
+import {
+  CandlestickSeries, ColorType, CrosshairMode, HistogramSeries, LineStyle, TickMarkType, createChart,
+  type IChartApi, type ISeriesApi, type Logical, type LogicalRange, type Time, type UTCTimestamp,
+} from "lightweight-charts";
+import {
+  CHART_PAGE_BUCKETS, MAX_CACHED_BUCKETS, MAX_VISIBLE_BUCKETS, bucketAt, bucketDistance, getChartBars,
+  mergeChartRanges, missingChartRanges, shiftBucket, type ChartBar, type ChartRange, type ChartTimeframe,
+} from "./chart-api";
+import { effectiveTimezone, formatUnix, subscribeInterfaceSettings } from "./datetime-format";
+import { centeredPriceRange, chartRequestRange, logicalToView, viewToLogical, zoomLogicalRange, type ChartPriceRange, type ChartView } from "./chart-navigation";
+import { ChartIndicatorRenderer } from "./chart-indicator-renderer";
+import { MAX_CHART_INDICATORS, computationKey, indicatorName, qualityLabel, requestChartIndicators, scopeKey, type ChartIndicator, type IndicatorResponse, type IndicatorStatus } from "./chart-indicators";
+
+export type { ChartView } from "./chart-navigation";
+export interface ChartAdapterOptions {
+  initialView?: ChartView;
+  onViewChange?: (view: ChartView) => void;
+  indicatorRatio?: number;
+  onIndicatorRatioChange?: (ratio: number) => void;
+}
+
+export interface ChartStatus {
+  kind: "loading" | "ready" | "error";
+  count: number;
+  error?: string | undefined;
+  limitReached?: boolean;
+  emptyReason?: string | undefined;
+  indicators?: IndicatorStatus;
+}
+
+/** Resolve light-dark() design tokens through CSS, not a second hard-coded chart palette. */
+function chartColors(host: HTMLElement) {
+  const probe = document.createElement("span");
+  probe.hidden = true; host.append(probe);
+  const color = (className: string) => { probe.className = className; return getComputedStyle(probe).color; };
+  const colors = { background: color("text-card"), text: color("text-muted-foreground"), grid: color("text-input"), up: color("text-success"), down: color("text-danger") };
+  probe.remove();
+  return colors;
+}
+function unixTime(time: Time): number {
+  if (typeof time === "number") return time;
+  if (typeof time === "string") return Date.parse(time) / 1000;
+  return Date.UTC(time.year, time.month - 1, time.day) / 1000;
+}
+
+/** One mounted chart owns bounded candles, coverage, listeners and requests. Dispose releases all.
+ * At most 6,000 buckets and six 64-character decimal fields/bar (< 6 MiB raw strings plus engine
+ * arrays) are retained. Coverage is clipped to that same domain, so evicted windows can reload. */
+export class ChartAdapter {
+  private readonly chart: IChartApi;
+  private readonly candles: ISeriesApi<"Candlestick">;
+  private readonly volumes: ISeriesApi<"Histogram">;
+  private bars = new Map<number, ChartBar>();
+  private covered: ChartRange[] = [];
+  private domain: ChartRange | undefined;
+  private target: ChartRange | undefined;
+  private active = false;
+  private disposed = false;
+  private initialized = false;
+  private busy = false;
+  private dragging = false;
+  private priceGesture = false;
+  private applying = false;
+  private limitReached = false;
+  private failure: string | undefined;
+  private emptyReason: string | undefined;
+  private controller: AbortController | undefined;
+  private timer: ReturnType<typeof setTimeout> | undefined;
+  private wheelPending = false;
+  private view: ChartRange | undefined;
+  private manualPrice: ChartPriceRange | null = null;
+  private gestureView: ChartRange | undefined;
+  private priceStart: { y: number; height: number; range: ChartPriceRange; previous: ChartPriceRange | null } | undefined;
+  private pointerId: number | undefined;
+  private lastNotified: ChartView | undefined;
+  private loadAgain = false;
+  private themeDirty = false;
+  private timezoneDirty = false;
+  private readonly cleanup: (() => void)[] = [];
+  private indicators: readonly ChartIndicator[] = [];
+  private indicatorResponse: IndicatorResponse | undefined;
+  private indicatorStatus: IndicatorStatus = { kind: "idle" };
+  private indicatorController: AbortController | undefined;
+  private indicatorRenderer: ChartIndicatorRenderer | undefined;
+  private indicatorResize = false;
+  private indicatorRatio: number;
+  private latestCloseAt: number | undefined;
+
+  constructor(
+    private readonly host: HTMLElement,
+    private readonly tooltip: HTMLElement,
+    private readonly instrumentId: number,
+    private readonly timeframe: ChartTimeframe,
+    private readonly report: (status: ChartStatus) => void,
+    private readonly options: ChartAdapterOptions = {},
+  ) {
+    this.indicatorRatio = options.indicatorRatio ?? 0.25;
+    if (options.initialView) {
+      const { from, to, priceRange } = options.initialView;
+      if (!Number.isFinite(from) || !Number.isFinite(to) || from >= to || (priceRange && (!Number.isFinite(priceRange.min) || !Number.isFinite(priceRange.max) || priceRange.min >= priceRange.max))) throw new Error("Некорректный сохранённый вид графика.");
+      const range = viewToLogical({ from, to }, bucketAt(from, timeframe), timeframe);
+      this.limitReached = range.to - range.from + 1 > MAX_VISIBLE_BUCKETS;
+      this.view = logicalToView(zoomLogicalRange(range, 1), bucketAt(from, timeframe), timeframe);
+      this.target = chartRequestRange(this.view, timeframe);
+      this.manualPrice = priceRange ? { ...priceRange } : null;
+      this.lastNotified = { from, to, priceRange: priceRange ? { ...priceRange } : null };
+    }
+    this.chart = createChart(host, {
+      autoSize: true,
+      layout: { attributionLogo: true, panes: { enableResize: false } },
+      crosshair: { mode: CrosshairMode.Normal, vertLine: { style: LineStyle.Dashed, width: 1 }, horzLine: { style: LineStyle.Dashed, width: 1 } },
+      timeScale: { timeVisible: true, secondsVisible: false, rightOffset: 4, minBarSpacing: 0.01, lockVisibleTimeRangeOnResize: true, shiftVisibleRangeOnNewBar: false },
+      handleScroll: { mouseWheel: false, pressedMouseMove: true, horzTouchDrag: true, vertTouchDrag: false },
+      handleScale: { mouseWheel: false, pinch: true, axisPressedMouseMove: { time: true, price: true }, axisDoubleClickReset: { time: true, price: false } },
+    });
+    this.candles = this.chart.addSeries(CandlestickSeries);
+    this.volumes = this.chart.addSeries(HistogramSeries, { priceFormat: { type: "volume" }, priceLineVisible: false, lastValueVisible: false }, 1);
+    this.chart.panes()[0]!.setStretchFactor(9);
+    this.chart.panes()[1]!.setStretchFactor(1);
+    this.volumes.priceScale().applyOptions({ scaleMargins: { top: 0.05, bottom: 0 }, autoScale: true });
+    this.refreshTheme(); this.refreshTimezone();
+    const themeChanged = () => { if (this.canLoad()) this.refreshTheme(); else this.themeDirty = true; };
+    const themeObserver = new MutationObserver(themeChanged);
+    themeObserver.observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme", "style", "class"] });
+    const media = matchMedia("(prefers-color-scheme: dark)");
+    media.addEventListener("change", themeChanged);
+    this.cleanup.push(() => themeObserver.disconnect(), () => media.removeEventListener("change", themeChanged), subscribeInterfaceSettings(() => {
+      if (this.canLoad()) this.refreshTimezone(); else this.timezoneDirty = true;
+    }));
+
+    this.chart.timeScale().subscribeVisibleLogicalRangeChange(this.rangeChanged);
+    this.chart.timeScale().subscribeSizeChange(this.sizeChanged);
+    this.cleanup.push(() => {
+      this.chart.timeScale().unsubscribeVisibleLogicalRangeChange(this.rangeChanged);
+      this.chart.timeScale().unsubscribeSizeChange(this.sizeChanged);
+    });
+    this.chart.subscribeCrosshairMove((event) => {
+      if (!this.canLoad() || !event.point || event.time === undefined || event.point.x < 0 || event.point.y < 0) { this.tooltip.textContent = ""; return; }
+      const bar = this.bars.get(unixTime(event.time));
+      const extra = this.indicatorRenderer?.tooltip(unixTime(event.time), typeof event.hoveredObjectId === "string" ? event.hoveredObjectId : undefined);
+      this.tooltip.textContent = [bar ? `${formatUnix(bar.openAt)} · O ${bar.open}  H ${bar.high}  L ${bar.low}  C ${bar.close} · Объём ${bar.volume}` : "", extra].filter(Boolean).join(" · ");
+    });
+    host.addEventListener("pointerdown", this.pointerDown, true);
+    host.addEventListener("mousedown", this.priceMouseDown, true);
+    host.addEventListener("dblclick", this.doubleClick, true);
+    host.addEventListener("wheel", this.wheel, { passive: false });
+    host.addEventListener("lostpointercapture", this.pointerCancel);
+    window.addEventListener("pointermove", this.pointerMove, true);
+    window.addEventListener("pointerup", this.pointerUp);
+    window.addEventListener("pointercancel", this.pointerCancel);
+    window.addEventListener("blur", this.pointerCancel);
+    document.addEventListener("visibilitychange", this.visibilityChanged);
+    this.cleanup.push(() => {
+      host.removeEventListener("pointerdown", this.pointerDown, true);
+      host.removeEventListener("mousedown", this.priceMouseDown, true);
+      host.removeEventListener("dblclick", this.doubleClick, true);
+      host.removeEventListener("wheel", this.wheel);
+      host.removeEventListener("lostpointercapture", this.pointerCancel);
+      window.removeEventListener("pointermove", this.pointerMove, true);
+      window.removeEventListener("pointerup", this.pointerUp);
+      window.removeEventListener("pointercancel", this.pointerCancel);
+      window.removeEventListener("blur", this.pointerCancel);
+      document.removeEventListener("visibilitychange", this.visibilityChanged);
+    });
+  }
+
+  setActive(active: boolean): void {
+    this.active = active;
+    if (!this.canLoad()) {
+      this.clearTimer(); this.wheelPending = false; this.loadAgain = false;
+      this.cancelGesture(); this.controller?.abort(); this.indicatorController?.abort(); return;
+    }
+    if (this.themeDirty) { this.themeDirty = false; this.refreshTheme(); }
+    if (this.timezoneDirty) { this.timezoneDirty = false; this.refreshTimezone(); }
+    this.restoreView();
+    this.schedule(0);
+  }
+  retry(): void { this.failure = undefined; this.schedule(0); }
+  retryIndicators(): void { this.indicatorStatus = { kind: "idle" }; this.schedule(0); }
+  setIndicators(indicators: readonly ChartIndicator[]): void {
+    if (this.disposed) return;
+    if (indicators.length > MAX_CHART_INDICATORS) throw new Error("Превышен лимит экземпляров индикаторов.");
+    const key = (settings: readonly ChartIndicator[]) => settings.filter((item) => item.visible).map((item) => computationKey(item.computation)).sort().join(";");
+    const changed = key(indicators) !== key(this.indicators);
+    this.indicators = [...indicators];
+    // Deleted/reconfigured instances release their retained output; hidden instances may reuse it.
+    if (this.indicatorResponse) this.indicatorResponse = { ...this.indicatorResponse, instances: this.indicatorResponse.instances.filter((entry) => indicators.some((item) => computationKey(item.computation) === computationKey(entry.instance))) };
+    if (changed) { this.indicatorController?.abort(); this.indicatorStatus = { kind: "idle" }; }
+    this.renderIndicators(this.indicatorResponse);
+    if (changed) { this.emit(); this.schedule(0, false); }
+  }
+  setIndicatorRatio(ratio: number): void { this.indicatorRatio = ratio; this.indicatorRenderer?.setRatio(ratio); }
+  private renderIndicators(response: IndicatorResponse | undefined): void {
+    if (!this.indicatorRenderer && this.indicators.some((item) => item.visible)) this.indicatorRenderer = new ChartIndicatorRenderer(this.chart, this.candles, this.timeframe, () => this.domain, this.indicatorRatio, (ratio) => { this.indicatorRatio = ratio; this.options.onIndicatorRatioChange?.(ratio); }, this.volumes);
+    this.applying = true;
+    try { this.indicatorRenderer?.update(this.indicators, response); this.restoreView(); }
+    finally { this.applying = false; }
+  }
+  resetPriceScale(): void {
+    if (this.disposed) return;
+    this.manualPrice = null;
+    this.candles.priceScale().applyOptions({ autoScale: true });
+    this.notifyView();
+  }
+  dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true; this.active = false; this.clearTimer(); this.cancelGesture(); this.controller?.abort(); this.indicatorController?.abort();
+    for (const cleanup of this.cleanup) cleanup();
+    this.indicatorRenderer?.dispose(); this.indicatorRenderer = undefined; this.indicatorResponse = undefined; this.indicators = [];
+    this.chart.remove(); this.bars.clear(); this.covered = []; this.tooltip.textContent = "";
+  }
+  private canLoad(): boolean { return this.active && !this.disposed && !document.hidden; }
+  private emit(): void {
+    if (!this.disposed) this.report({ kind: this.failure ? "error" : this.busy ? "loading" : "ready", count: this.bars.size, error: this.failure, limitReached: this.limitReached, emptyReason: this.emptyReason, indicators: this.indicatorStatus });
+  }
+  private clearTimer(): void { if (this.timer !== undefined) clearTimeout(this.timer); this.timer = undefined; }
+  private schedule(delay = 200, commit = true): void {
+    this.clearTimer();
+    if (!this.canLoad() || this.dragging || this.failure) return;
+    this.timer = setTimeout(() => {
+      this.timer = undefined; this.wheelPending = false;
+      if (commit) { this.commitRange(); this.notifyView(); }
+      if (this.busy) this.loadAgain = true; else void this.load();
+    }, delay);
+  }
+  private notifyView(): void {
+    if (!this.view || !this.domain || !this.initialized || !this.canLoad() || this.dragging) return;
+    // The workspace/API stores Unix seconds; fractional engine coordinates stay local to navigation.
+    const view: ChartView = { from: Math.floor(this.view.from), to: Math.ceil(this.view.to), priceRange: this.manualPrice ? { ...this.manualPrice } : null };
+    const last = this.lastNotified;
+    if (last?.from === view.from && last.to === view.to && last.priceRange?.min === view.priceRange?.min && last.priceRange?.max === view.priceRange?.max) return;
+    this.lastNotified = { ...view, priceRange: view.priceRange ? { ...view.priceRange } : null };
+    this.options.onViewChange?.(view);
+  }
+  private restorePrice(): void {
+    if (this.manualPrice) this.candles.priceScale().setVisibleRange({ from: this.manualPrice.min, to: this.manualPrice.max });
+  }
+  private restoreView(): void {
+    if (!this.canLoad()) return;
+    this.applying = true;
+    try {
+      if (this.view && this.domain) this.chart.timeScale().setVisibleLogicalRange(viewToLogical(this.view, this.domain.from, this.timeframe));
+      this.restorePrice();
+    } finally { this.applying = false; }
+  }
+  private readonly sizeChanged = () => this.restoreView();
+  private readonly visibilityChanged = () => this.setActive(this.active);
+  private overPriceAxis(event: MouseEvent): boolean {
+    return event.clientX - this.host.getBoundingClientRect().left >= this.chart.timeScale().width();
+  }
+  private readonly priceMouseDown = (event: MouseEvent) => {
+    // Keep native price-axis hover cursor, but own its scaling rather than the engine's cursor anchor.
+    const region = this.indicatorRenderer?.region(event.clientY);
+    if (event.button === 0 && this.canLoad() && (region === "blocked-resize" || (region !== "resize" && this.overPriceAxis(event)))) { event.preventDefault(); event.stopPropagation(); }
+  };
+  private readonly doubleClick = (event: MouseEvent) => {
+    if (this.canLoad() && this.overPriceAxis(event)) {
+      event.preventDefault(); event.stopPropagation();
+      if (!this.indicatorRenderer || this.indicatorRenderer.region(event.clientY) === "price") this.resetPriceScale();
+    }
+  };
+  private readonly pointerDown = (event: PointerEvent) => {
+    if (event.button !== 0 || this.dragging || !this.canLoad()) return;
+    const region = this.indicatorRenderer?.region(event.clientY);
+    if (region === "blocked-resize" || (this.overPriceAxis(event) && region && region !== "price" && region !== "resize")) { event.preventDefault(); event.stopPropagation(); return; }
+    this.indicatorController?.abort();
+    if (region === "resize") {
+      this.dragging = true; this.indicatorResize = true; this.pointerId = event.pointerId;
+      this.wheelPending = false; this.clearTimer(); this.indicatorRenderer?.beginResize(); return;
+    }
+    this.gestureView = this.view ? { ...this.view } : undefined;
+    this.priceGesture = this.overPriceAxis(event);
+    this.dragging = true; this.wheelPending = false; this.clearTimer();
+    this.pointerId = event.pointerId;
+    // The engine owns field dragging and its document-level mouse handlers. Only our
+    // manual price gesture captures the pointer; outside field release is observed on window.
+    if (this.priceGesture) {
+      if (Number.isInteger(event.pointerId) && this.host.setPointerCapture) this.host.setPointerCapture(event.pointerId);
+      event.preventDefault(); event.stopPropagation();
+      const range = this.candles.priceScale().getVisibleRange();
+      const height = this.chart.panes()[0]!.getHeight();
+      if (range && event.clientY - this.host.getBoundingClientRect().top < height) {
+        this.priceStart = { y: event.clientY, height, range: { min: range.from, max: range.to }, previous: this.manualPrice ? { ...this.manualPrice } : null };
+      }
+    }
+  };
+  private readonly pointerMove = (event: PointerEvent) => {
+    if (!this.dragging || !this.priceStart || !this.canLoad() || (this.pointerId !== undefined && event.pointerId !== this.pointerId)) return;
+    event.preventDefault(); event.stopPropagation();
+    this.manualPrice = centeredPriceRange(this.priceStart.range, event.clientY - this.priceStart.y, this.priceStart.height);
+    this.restorePrice();
+  };
+  private releasePointer(): void {
+    const pointerId = this.pointerId; this.pointerId = undefined;
+    if (pointerId !== undefined && this.host.hasPointerCapture?.(pointerId)) this.host.releasePointerCapture(pointerId);
+  }
+  private readonly pointerUp = (event: PointerEvent) => {
+    if (!this.dragging || (this.pointerId !== undefined && event.pointerId !== this.pointerId)) return;
+    if (this.indicatorResize) {
+      this.indicatorResize = false; this.dragging = false; this.releasePointer();
+      this.indicatorRenderer?.finishResize(); return; // Divider is not a time/view gesture.
+    }
+    const priceGesture = this.priceGesture;
+    this.dragging = false; this.priceGesture = false; this.priceStart = undefined; this.gestureView = undefined; this.releasePointer();
+    if (priceGesture) {
+      this.notifyView();
+      if (this.target && missingChartRanges(this.target, this.covered).length > 0) this.schedule(0, false);
+    } else this.schedule(0);
+  };
+  private cancelGesture(): void {
+    if (!this.dragging) return;
+    if (this.indicatorResize) {
+      this.indicatorResize = false; this.dragging = false; this.releasePointer(); this.indicatorRenderer?.cancelResize(); return;
+    }
+    if (this.gestureView) this.view = this.gestureView;
+    if (this.priceStart) {
+      this.manualPrice = this.priceStart.previous;
+      if (!this.manualPrice) this.candles.priceScale().applyOptions({ autoScale: true });
+    }
+    this.dragging = false; this.priceGesture = false; this.priceStart = undefined; this.gestureView = undefined; this.releasePointer();
+    this.restoreView();
+  }
+  private readonly pointerCancel = (event: Event) => {
+    // A normal release also emits lostpointercapture, after pointerUp committed its plan.
+    if (event.type === "lostpointercapture" && !this.dragging) return;
+    if ("pointerId" in event && this.pointerId !== undefined && event.pointerId !== this.pointerId) return;
+    const wasResize = this.indicatorResize;
+    this.clearTimer(); this.wheelPending = false; this.cancelGesture();
+    // Resume the previously committed target, not the cancelled drag's intermediate window.
+    if (this.canLoad() && !wasResize) this.schedule(0, false);
+  };
+  private readonly wheel = (event: WheelEvent) => {
+    if (!this.canLoad() || this.dragging || this.overPriceAxis(event) || event.deltaY === 0) return;
+    const scale = this.chart.timeScale();
+    const range = this.view && this.domain ? viewToLogical(this.view, this.domain.from, this.timeframe) : scale.getVisibleLogicalRange();
+    if (!range || !this.domain || scale.width() <= 0) return;
+    this.indicatorController?.abort();
+    event.preventDefault();
+    // coordinateToLogical rounds in v5.3. Interpolate public logicalToCoordinate instead.
+    const x = Math.max(0, Math.min(scale.width() - 1, event.clientX - this.host.getBoundingClientRect().left));
+    const x0 = scale.logicalToCoordinate(0 as Logical); const x1 = scale.logicalToCoordinate(1 as Logical);
+    const rendered = scale.getVisibleLogicalRange();
+    const fraction = rendered && x0 !== null && x1 !== null && x1 !== x0
+      ? (rendered.to + 0.5 - (x - x0) / (x1 - x0)) / (rendered.to - rendered.from + 1) : (scale.width() - 1 - x) / scale.width();
+    const anchor = event.ctrlKey ? range.to + 0.5 - fraction * (range.to - range.from + 1) : range.to;
+    const delta = event.deltaY * (event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? this.host.clientHeight : 1);
+    const factor = Math.exp(Math.max(-1, Math.min(1, delta / 500)));
+    // Logical ranges describe bar edges; logicalToCoordinate uses centers, half a bar left.
+    const next = zoomLogicalRange(range, factor, event.ctrlKey ? anchor - 0.5 : range.to);
+    this.limitReached = (range.to - range.from + 1) * factor > MAX_VISIBLE_BUCKETS;
+    this.view = logicalToView(next, this.domain.from, this.timeframe);
+    this.wheelPending = true; this.restoreView(); this.schedule(200); this.emit();
+  };
+  private readonly rangeChanged = (range: LogicalRange | null) => {
+    if (!range || this.applying || !this.initialized || !this.domain || !this.canLoad() || this.priceGesture || this.indicatorResize) return;
+    const wanted = this.view ? viewToLogical(this.view, this.domain.from, this.timeframe) : undefined;
+    if (wanted && Math.abs(wanted.from - range.from) < 0.00001 && Math.abs(wanted.to - range.to) < 0.00001) return;
+    this.limitReached = range.to - range.from + 1 > MAX_VISIBLE_BUCKETS;
+    const next = this.limitReached ? zoomLogicalRange(range, 1) : range;
+    this.view = logicalToView(next, this.domain.from, this.timeframe);
+    if (this.limitReached) { this.restoreView(); this.emit(); }
+    this.schedule();
+  };
+  private commitRange(): void {
+    if (this.view) this.target = chartRequestRange(this.view, this.timeframe);
+  }
+  private async load(): Promise<void> {
+    if (this.busy || !this.canLoad() || this.dragging) return;
+    this.busy = true; this.loadAgain = false; this.emit();
+    const controller = new AbortController(); this.controller = controller;
+    try {
+      if (!this.initialized && !this.view) {
+        const page = await getChartBars(this.instrumentId, this.timeframe, undefined, controller.signal);
+        if (controller.signal.aborted || !this.canLoad()) return;
+        this.latestCloseAt = page.latestCloseAt;
+        this.initialized = true;
+        this.emptyReason = page.coverage === "no_closed_bucket" ? "Для этого таймфрейма ещё нет закрытой свечи." : page.coverage === "no_saved_history" ? "У инструмента нет сохранённой истории." : undefined;
+        if (page.range) {
+          this.covered = [page.range]; this.target = page.range;
+          this.applyBars(page.bars, page.range, true); this.notifyView();
+        }
+      } else if (!this.initialized) {
+        // A restored UTC window is the first target: never fetch latest and then jump back.
+        this.initialized = true;
+      }
+      // TODO(chart-snapshot): the first API slice guards each response, but does not pin a
+      // shared snapshot across disjoint window reads. Add compatible read-version negotiation
+      // with the server before claiming snapshot-stable cross-page history.
+      // Sequential small pages; the next request is gated again after every await/gesture.
+      while (this.target && this.canLoad() && !this.dragging && !this.wheelPending && !controller.signal.aborted) {
+        const missing = missingChartRanges(this.target, this.covered)[0];
+        if (!missing) break;
+        const pageSize = this.timeframe === "1M" ? 50 : CHART_PAGE_BUCKETS;
+        const page = { from: missing.from, to: Math.min(missing.to, shiftBucket(missing.from, this.timeframe, pageSize)) };
+        const result = await getChartBars(this.instrumentId, this.timeframe, page, controller.signal);
+        if (controller.signal.aborted || !this.canLoad()) return;
+        if (result.range?.from !== page.from || result.range.to !== page.to) throw new Error("Сервер не подтвердил полное запрошенное окно графика.");
+        this.covered = mergeChartRanges([...this.covered, result.range]);
+        this.applyBars(result.bars, result.range, false); this.emit();
+      }
+      if (this.target && !missingChartRanges(this.target, this.covered).length && !this.dragging && !this.wheelPending && this.canLoad() && !controller.signal.aborted) await this.loadIndicators(controller.signal);
+    } catch (error) {
+      if (!controller.signal.aborted) this.failure = error instanceof Error ? error.message : "Не удалось загрузить график.";
+    } finally {
+      this.busy = false;
+      if (this.controller === controller) this.controller = undefined;
+      this.emit();
+      if ((this.loadAgain || controller.signal.aborted) && this.canLoad() && !this.dragging && !this.wheelPending && !this.failure) this.schedule(0);
+    }
+  }
+  private async loadIndicators(parentSignal: AbortSignal): Promise<void> {
+    const requested = this.indicators.filter((item) => item.visible).map((item) => item.computation);
+    if (!requested.length || !this.target) { this.indicatorStatus = { kind: "idle" }; return; }
+    const target = { ...this.target };
+    const controller = new AbortController(); this.indicatorController?.abort(); this.indicatorController = controller;
+    const signal = AbortSignal.any([controller.signal, parentSignal]);
+    const current = () => this.indicatorController === controller && !signal.aborted && this.canLoad() && !this.dragging && !this.wheelPending;
+    try {
+      if (this.latestCloseAt === undefined) {
+        this.indicatorStatus = { kind: "loading" }; this.emit();
+        // Historical views have no latestAnchor. Read one saved raw close as metadata only:
+        // never apply its bars or move the viewport, and never manufacture a wall-clock tail.
+        const latest = await getChartBars(this.instrumentId, "1m", undefined, signal, 1);
+        if (!current()) return;
+        if (latest.latestCloseAt === undefined) throw new Error("Нет подтверждённого горизонта сохранённых минут для индикаторов.");
+        this.latestCloseAt = latest.latestCloseAt;
+      }
+      if (!current()) return;
+      const scope = { instrumentId: this.instrumentId, timeframe: this.timeframe, ...target, asOf: this.latestCloseAt };
+      const cached = this.indicatorResponse;
+      if (cached && scopeKey(cached.scope) === scopeKey(scope) && requested.every((instance) => cached.instances.some((entry) => computationKey(entry.instance) === computationKey(instance)))) {
+        this.indicatorStatus = { kind: "ready", summaries: cached.instances.filter((entry) => requested.some((instance) => computationKey(instance) === computationKey(entry.instance))).map((entry) => `${indicatorName(entry.instance.definitionId)}: ${qualityLabel(entry.quality)}`) };
+        return;
+      }
+      // One whole bounded response only; no stitching across independent source snapshots.
+      this.indicatorStatus = { kind: "loading" }; this.renderIndicators(undefined); this.emit();
+      const response = await requestChartIndicators(scope, requested, signal);
+      if (!current()) return;
+      this.indicatorResponse = response;
+      this.renderIndicators(response);
+      this.indicatorStatus = { kind: "ready", summaries: response.instances.map((entry) => `${indicatorName(entry.instance.definitionId)}: ${qualityLabel(entry.quality)}`) };
+    } catch (error) {
+      if (current()) {
+        this.indicatorResponse = undefined; this.renderIndicators(undefined);
+        this.indicatorStatus = { kind: "error", error: error instanceof Error ? error.message : "Не удалось прочитать индикаторы." };
+      }
+    } finally { if (this.indicatorController === controller) this.indicatorController = undefined; }
+  }
+  private applyBars(incoming: ChartBar[], page: ChartRange, initial: boolean): void {
+    const oldDomain = this.domain;
+    const wanted = this.target ?? page;
+    const minimum = this.timeframe === "1w" ? 345600 : 0;
+    const extentFrom = Math.max(minimum, Math.min(oldDomain?.from ?? page.from, page.from, wanted.from));
+    const extentTo = Math.max(oldDomain?.to ?? page.to, page.to, wanted.to);
+    let keepFrom = extentFrom; let keepTo = extentTo;
+    if (bucketDistance(extentFrom, extentTo, this.timeframe) > MAX_CACHED_BUCKETS) {
+      const center = shiftBucket(wanted.from, this.timeframe, Math.floor(bucketDistance(wanted.from, wanted.to, this.timeframe) / 2));
+      keepFrom = Math.max(extentFrom, Math.max(minimum, shiftBucket(center, this.timeframe, -MAX_CACHED_BUCKETS / 2)));
+      keepTo = shiftBucket(keepFrom, this.timeframe, MAX_CACHED_BUCKETS);
+      if (keepTo > extentTo) { keepTo = extentTo; keepFrom = Math.max(minimum, shiftBucket(keepTo, this.timeframe, -MAX_CACHED_BUCKETS)); }
+    }
+    for (const bar of incoming) this.bars.set(bar.openAt, bar);
+    for (const time of this.bars.keys()) if (time < keepFrom || time >= keepTo) this.bars.delete(time);
+    // Materialize only bounded whitespace over the target, not invented OHLCV. This also
+    // establishes the full cold-window time axis before its later pages have arrived.
+    const from = Math.max(keepFrom, extentFrom);
+    const to = Math.min(keepTo, extentTo);
+    this.domain = { from, to };
+    this.covered = this.covered.map((interval) => ({ from: Math.max(from, interval.from), to: Math.min(to, interval.to) })).filter((interval) => interval.from < interval.to);
+    const candleData = []; const volumeData = [];
+    const colors = chartColors(this.host);
+    // Whitespace, not synthetic OHLCV, preserves actual UTC gaps on the shared time axis.
+    for (let time = from, count = 0; time < to && count < MAX_CACHED_BUCKETS; time = shiftBucket(time, this.timeframe, 1), count += 1) {
+      const bar = this.bars.get(time);
+      const stamp = time as UTCTimestamp;
+      candleData.push(bar ? { time: stamp, open: Number(bar.open), high: Number(bar.high), low: Number(bar.low), close: Number(bar.close) } : { time: stamp });
+      volumeData.push(bar ? { time: stamp, value: Number(bar.volume), color: Number(bar.close) >= Number(bar.open) ? colors.up : colors.down } : { time: stamp });
+    }
+    this.applying = true;
+    try {
+      const precision = Math.min(12, Math.max(2, ...[...this.bars.values()].flatMap((bar) => [bar.open, bar.high, bar.low, bar.close].map((value) => value.split(".")[1]?.length ?? 0))));
+      this.candles.applyOptions({ priceFormat: { type: "price", precision, minMove: 10 ** -precision } });
+      this.candles.setData(candleData); this.volumes.setData(volumeData);
+      this.indicatorRenderer?.renderData();
+      if (initial) {
+        const last = incoming.at(-1);
+        const right = last ? bucketDistance(from, last.openAt, this.timeframe) + 4 : candleData.length - 1;
+        this.view = logicalToView({ from: Math.max(0, right - 199), to: right }, from, this.timeframe);
+      }
+      if (this.view) this.chart.timeScale().setVisibleLogicalRange(viewToLogical(this.view, from, this.timeframe));
+      this.restorePrice();
+    } finally { this.applying = false; }
+  }
+  private refreshTheme(): void {
+    const colors = chartColors(this.host);
+    this.chart.applyOptions({
+      layout: { background: { type: ColorType.Solid, color: colors.background }, textColor: colors.text, panes: { separatorColor: colors.grid } },
+      grid: { vertLines: { color: colors.grid }, horzLines: { color: colors.grid } },
+      rightPriceScale: { borderColor: colors.grid }, timeScale: { borderColor: colors.grid },
+      crosshair: { vertLine: { color: colors.text, labelBackgroundColor: colors.grid }, horzLine: { color: colors.text, labelBackgroundColor: colors.grid } },
+    });
+    this.candles.applyOptions({ upColor: colors.up, downColor: colors.down, borderUpColor: colors.up, borderDownColor: colors.down, wickUpColor: colors.up, wickDownColor: colors.down });
+    // Recolor existing volumes without changing their times, viewport, or fetching any data.
+    this.volumes.setData(this.volumes.data().map((point) => {
+      const bar = this.bars.get(unixTime(point.time));
+      return bar ? { time: point.time, value: Number(bar.volume), color: Number(bar.close) >= Number(bar.open) ? colors.up : colors.down } : point;
+    }));
+    this.restoreView();
+  }
+  private refreshTimezone(): void {
+    const timezone = effectiveTimezone();
+    // TODO(chart-calendar): native tick weights/bold accents still use UTC calendar boundaries.
+    // Replace weighting with an IANA-aware axis adapter when exact calendar accents are added.
+    const formatter = (options: Intl.DateTimeFormatOptions) => new Intl.DateTimeFormat("ru-RU", { timeZone: timezone, ...options });
+    const year = formatter({ year: "numeric" }); const month = formatter({ month: "short" });
+    const day = formatter({ day: "numeric", month: "short" }); const clock = formatter({ hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
+    this.chart.applyOptions({
+      localization: { locale: "ru-RU", timeFormatter: (time: Time) => formatUnix(unixTime(time)) },
+      timeScale: { tickMarkFormatter: (time: Time, type: TickMarkType) => {
+        const date = new Date(unixTime(time) * 1000);
+        return (type === TickMarkType.Year ? year : type === TickMarkType.Month ? month : type === TickMarkType.DayOfMonth ? day : clock).format(date);
+      } },
+    });
+  }
+}

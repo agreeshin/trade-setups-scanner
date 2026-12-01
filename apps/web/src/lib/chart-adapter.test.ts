@@ -1,0 +1,456 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { ChartAdapter, type ChartAdapterOptions, type ChartStatus } from "./chart-adapter";
+import { MAX_CACHED_BUCKETS, bucketDistance, shiftBucket, type ChartBar, type ChartTimeframe } from "./chart-api";
+import { logicalToView, viewToLogical, type ChartView } from "./chart-navigation";
+import { chartIndicatorCatalogFixture, chartIndicatorResponseFixture } from "../../test/chart-indicator-fixture";
+import { createChartIndicator, parseIndicatorCatalog, type ChartIndicator, type IndicatorComputation, type IndicatorResponse, type IndicatorScope } from "./chart-indicators";
+
+const layer = vi.hoisted(() => ({ update: vi.fn<(settings: readonly ChartIndicator[], response: IndicatorResponse | undefined) => void>(), dispose: vi.fn(), finishResize: vi.fn(), hasRsi: false }));
+vi.mock("./chart-indicator-renderer", () => ({ ChartIndicatorRenderer: class {
+  update(settings: ChartIndicator[], response: IndicatorResponse | undefined) { layer.hasRsi = settings.some((item) => item.visible && item.computation.definitionId === "rsi-wilder"); layer.update(settings, response); }
+  renderData() { /* Scheduler mock: geometry has independent primitive/browser tests. */ }
+  setRatio() { /* Scheduler mock. */ } tooltip() { return ""; }
+  beginResize() { /* Scheduler mock. */ } cancelResize() { /* Scheduler mock. */ }
+  finishResize() { layer.finishResize(); }
+  region(y: number) { return !layer.hasRsi ? "price" : y >= 295 && y <= 305 ? "resize" : y >= 495 && y <= 505 ? "blocked-resize" : y > 305 && y < 495 ? "rsi" : y > 505 ? "volume" : "price"; }
+  dispose() { layer.dispose(); }
+} }));
+
+const engine = vi.hoisted(() => {
+  interface Range { from: number; to: number }
+  interface Point { time: number; value?: number }
+  let visible: Range | null = null;
+  let listener: ((range: Range | null) => void) | undefined;
+  const series = () => {
+    let points: Point[] = [];
+    let price = { from: 8, to: 14 };
+    let autoScale = true;
+    const priceScale = {
+      applyOptions: vi.fn((options: { autoScale?: boolean }) => { if (options.autoScale !== undefined) autoScale = options.autoScale; }),
+      getVisibleRange: () => price,
+      setVisibleRange: vi.fn((next: Range) => { autoScale = false; price = { ...next }; }),
+      options: () => ({ autoScale }),
+    };
+    return { setData: vi.fn((data: Point[]) => { points = data; }), data: () => points, applyOptions: vi.fn(), priceScale: () => priceScale,
+      reset: () => { points = []; price = { from: 8, to: 14 }; autoScale = true; } };
+  };
+  const candles = series(); const volumes = series();
+  let width = 800;
+  let sizeListener: (() => void) | undefined;
+  const scale = {
+    width: () => width, getVisibleLogicalRange: () => visible,
+    logicalToCoordinate: (logical: number) => visible ? width - 1 - (visible.to - logical + 0.5) * width / (visible.to - visible.from + 1) : null,
+    setVisibleLogicalRange: vi.fn((range: Range) => { visible = range; listener?.(range); }),
+    subscribeVisibleLogicalRangeChange: (next: typeof listener) => { listener = next; },
+    unsubscribeVisibleLogicalRangeChange: vi.fn(),
+    subscribeSizeChange: (next: () => void) => { sizeListener = next; }, unsubscribeSizeChange: vi.fn(),
+  };
+  const chart = { addSeries: vi.fn(), timeScale: () => scale, applyOptions: vi.fn(), subscribeCrosshairMove: vi.fn(), panes: () => [{ setStretchFactor: vi.fn(), getHeight: () => 540 }, { setStretchFactor: vi.fn(), getHeight: () => 60 }], remove: vi.fn() };
+  return { candles, volumes, chart, scale, resize: (nextWidth: number) => { width = nextWidth; sizeListener?.(); },
+    move: (range: Range) => { visible = range; listener?.(range); },
+    reset: () => { visible = null; listener = undefined; width = 800; sizeListener = undefined; candles.reset(); volumes.reset(); chart.addSeries.mockReset().mockReturnValueOnce(candles).mockReturnValueOnce(volumes); } };
+});
+vi.mock("lightweight-charts", () => ({ createChart: () => engine.chart, CandlestickSeries: {}, HistogramSeries: {}, ColorType: { Solid: "solid" }, CrosshairMode: { Normal: 0 }, LineStyle: { Dashed: 2 }, TickMarkType: {} }));
+
+const bar = (openAt: number): ChartBar => ({ openAt, closeAt: openAt + 60, open: "10.001", high: "12.001", low: "9.001", close: "11.001", volume: "8", turnover: "88" });
+const initial = [bar(60_000), bar(60_060), bar(60_180)];
+const json = (bars: ChartBar[]) => {
+  const query = new URL(reads.at(-1)?.url ?? "/", "http://localhost").searchParams;
+  return new Response(JSON.stringify({ bars, from: query.has("from") ? Number(query.get("from")) : 60_000, to: query.has("to") ? Number(query.get("to")) : 60_240, nextCursor: null }));
+};
+let host: HTMLDivElement;
+let adapter: ChartAdapter;
+let reads: { url: string; init?: RequestInit }[];
+let historical: () => Promise<Response>;
+const reports = vi.fn<(status: ChartStatus) => void>();
+const tick = (ms: number) => vi.advanceTimersByTimeAsync(ms);
+const down = (x = 100, y = 100) => host.dispatchEvent(new MouseEvent("pointerdown", { button: 0, clientX: x, clientY: y, bubbles: true, cancelable: true }));
+const pointer = (type: string, pointerId: number, clientX = 100, clientY = 100) => {
+  const event = new MouseEvent(type, { button: 0, clientX, clientY, bubbles: true, cancelable: true });
+  Object.defineProperty(event, "pointerId", { value: pointerId });
+  return event;
+};
+const wheel = (deltaY = -20, ctrlKey = false, clientX = 100) => host.dispatchEvent(new WheelEvent("wheel", { deltaY, ctrlKey, clientX, cancelable: true }));
+const remount = (options: ChartAdapterOptions, timeframe: ChartTimeframe = "1m") => {
+  adapter.dispose(); engine.reset(); reads = [];
+  adapter = new ChartAdapter(host, document.createElement("div"), 7, timeframe, reports, options);
+  adapter.setActive(true);
+};
+const visible = (timeframe: ChartTimeframe = "1m") => logicalToView(engine.scale.getVisibleLogicalRange()!, engine.candles.data()[0]!.time, timeframe);
+const queryRange = (url: string) => {
+  const query = new URL(url, "http://localhost").searchParams;
+  return { from: Number(query.get("from")), to: Number(query.get("to")) };
+};
+
+beforeEach(() => {
+  vi.useFakeTimers(); vi.clearAllMocks(); engine.reset(); reads = []; layer.hasRsi = false;
+  historical = () => Promise.resolve(json([]));
+  vi.stubGlobal("matchMedia", () => ({ addEventListener: vi.fn(), removeEventListener: vi.fn() }));
+  vi.stubGlobal("fetch", vi.fn((url: string, init?: RequestInit) => {
+    reads.push({ url, ...(init ? { init } : {}) });
+    return url.includes("from=") ? historical() : Promise.resolve(json(initial));
+  }));
+  host = document.createElement("div"); document.body.append(host);
+  adapter = new ChartAdapter(host, document.createElement("div"), 7, "1m", reports);
+  adapter.setActive(true);
+});
+afterEach(() => { adapter.dispose(); host.remove(); vi.useRealTimers(); vi.unstubAllGlobals(); });
+
+describe("restored UTC windows and stable navigation", () => {
+  it("fills the whole cold restored window in bounded pages without a latest read or anchor jump", async () => {
+    const view: ChartView = { from: 120_000, to: 120_000 + 615 * 60, priceRange: { min: 4, max: 16 } };
+    const changed = vi.fn();
+    remount({ initialView: view, onViewChange: changed });
+    await tick(0);
+    expect(reads).toHaveLength(4);
+    expect(reads.every((read) => read.url.includes("from="))).toBe(true);
+    expect(reads.map((read) => bucketDistance(queryRange(read.url).from, queryRange(read.url).to, "1m"))).toEqual([200, 200, 200, 15]);
+    expect(visible()).toEqual({ from: view.from, to: view.to });
+    expect(engine.candles.data()).toHaveLength(615);
+    expect(engine.candles.data().every((point) => Object.keys(point).length === 1)).toBe(true);
+    expect(engine.candles.priceScale().getVisibleRange()).toEqual({ from: 4, to: 16 });
+    expect(changed).not.toHaveBeenCalled();
+    engine.move(engine.scale.getVisibleLogicalRange()!); await tick(300);
+    expect(reads).toHaveLength(4);
+  });
+
+  it("pages calendar months without treating them as fixed thirty-day periods", async () => {
+    const from = Date.UTC(2015, 0, 1) / 1000; const to = shiftBucket(from, "1M", 125);
+    remount({ initialView: { from, to, priceRange: null } }, "1M");
+    await tick(0);
+    expect(reads.map((read) => queryRange(read.url))).toEqual([
+      { from, to: shiftBucket(from, "1M", 50) },
+      { from: shiftBucket(from, "1M", 50), to: shiftBucket(from, "1M", 100) },
+      { from: shiftBucket(from, "1M", 100), to },
+    ]);
+    expect(visible("1M")).toEqual({ from, to });
+  });
+
+  it("keeps the fractional UTC viewport when left pages are inserted", async () => {
+    await tick(0);
+    down(); engine.move({ from: -250.375, to: -20.125 });
+    const before = visible();
+    await tick(500); expect(reads).toHaveLength(1);
+    window.dispatchEvent(new MouseEvent("pointerup")); await tick(0);
+    expect(reads).toHaveLength(3);
+    expect(visible()).toEqual(before);
+    const after = engine.scale.getVisibleLogicalRange()!;
+    expect(after.from % 1).toBeCloseTo(0.625); expect(after.to % 1).toBeCloseTo(0.875);
+    engine.move(after); await tick(300); expect(reads).toHaveLength(3);
+  });
+
+  it("does not continue an in-flight cold fill while the pointer is down", async () => {
+    let finish: ((response: Response) => void) | undefined;
+    historical = () => new Promise<Response>((resolve) => { finish = resolve; });
+    remount({ initialView: { from: 120_000, to: 156_000, priceRange: null } });
+    await tick(0); expect(reads).toHaveLength(1);
+    down();
+    historical = () => Promise.resolve(json([]));
+    finish!(json([])); await tick(500); expect(reads).toHaveLength(1);
+    window.dispatchEvent(new MouseEvent("pointerup")); await tick(0);
+    expect(reads).toHaveLength(3);
+  });
+
+  it("zooms immediately around the right visible boundary without Ctrl and commits a wheel burst once", async () => {
+    const changed = vi.fn();
+    remount({ onViewChange: changed }); await tick(0); changed.mockClear();
+    const before = engine.scale.getVisibleLogicalRange()!;
+    const price = engine.candles.priceScale().getVisibleRange();
+    wheel(-30, false, 50); wheel(-30, false, 600);
+    const after = engine.scale.getVisibleLogicalRange()!;
+    expect(after.to).toBeCloseTo(before.to, 10);
+    expect(after.to - after.from).toBeLessThan(before.to - before.from);
+    expect(engine.candles.priceScale().getVisibleRange()).toEqual(price);
+    expect(changed).not.toHaveBeenCalled(); expect(reads).toHaveLength(1);
+    await tick(199); expect(changed).not.toHaveBeenCalled();
+    await tick(1); expect(changed).toHaveBeenCalledTimes(1);
+  });
+
+  it("retains the exact fractional coordinate under Ctrl+wheel, not the nearest candle", async () => {
+    await tick(0);
+    const range = engine.scale.getVisibleLogicalRange()!;
+    const x = 277.25;
+    const x0 = engine.scale.logicalToCoordinate(0)!; const x1 = engine.scale.logicalToCoordinate(1)!;
+    const anchor = (x - x0) / (x1 - x0);
+    expect(Math.abs(anchor - Math.round(anchor))).toBeGreaterThan(0.01);
+    wheel(-80, true, x); wheel(30, true, x); wheel(-50, true, x);
+    expect(engine.scale.logicalToCoordinate(anchor)).toBeCloseTo(x, 8);
+    expect(engine.scale.getVisibleLogicalRange()?.to).not.toBeCloseTo(range.to);
+    await tick(200);
+    // A prepend changes logical indices, never the UTC time or screen position of the anchor.
+    expect(visible().to).toBeGreaterThan(visible().from);
+  });
+
+  it("centers manual Y around the starting visible center, saves only on release, and never fetches for Y", async () => {
+    const changed = vi.fn<(view: ChartView) => void>(); remount({ onViewChange: changed }); await tick(0); changed.mockClear();
+    down(820, 40);
+    window.dispatchEvent(new MouseEvent("pointermove", { clientY: 160, cancelable: true }));
+    const range = engine.candles.priceScale().getVisibleRange();
+    expect((range.from + range.to) / 2).toBeCloseTo(11);
+    expect(range.to - range.from).toBeGreaterThan(6);
+    await tick(500); expect(reads).toHaveLength(1); expect(changed).not.toHaveBeenCalled();
+    window.dispatchEvent(new MouseEvent("pointerup")); await tick(300);
+    expect(changed).toHaveBeenCalledTimes(1);
+    expect(changed.mock.calls[0]![0].priceRange).toEqual({ min: range.from, max: range.to });
+    expect(reads).toHaveLength(1);
+    adapter.resetPriceScale(); expect(changed.mock.calls.at(-1)![0].priceRange).toBeNull();
+    expect(engine.candles.priceScale().options().autoScale).toBe(true);
+    expect(reads).toHaveLength(1);
+  });
+
+  it("retains manual Y across data insertion, theme, resize, and hidden-route reactivation without latest spins", async () => {
+    const saved: ChartView = { from: 120_000, to: 132_000, priceRange: { min: 4.25, max: 18.5 } };
+    remount({ initialView: saved }); await tick(0);
+    engine.move({ from: -25.5, to: 150.75 }); await tick(200);
+    const before = visible(); const count = reads.length;
+    document.documentElement.dataset.theme = "dark"; await tick(0);
+    engine.resize(450); await tick(300);
+    expect(visible()).toEqual(before);
+    expect(engine.candles.priceScale().getVisibleRange()).toEqual({ from: 4.25, to: 18.5 });
+    expect(reads).toHaveLength(count);
+    down(); engine.move({ from: -300, to: -200 }); adapter.setActive(false);
+    document.documentElement.dataset.theme = "light"; engine.resize(600); await tick(300);
+    adapter.setActive(true); await tick(0);
+    expect(visible()).toEqual(before); expect(reads).toHaveLength(count);
+    expect(reads.every((read) => read.url.includes("from="))).toBe(true);
+  });
+
+  it("restores a cancelled Y gesture and allows the next horizontal gesture to load", async () => {
+    await tick(0); down(820, 100);
+    window.dispatchEvent(new MouseEvent("pointermove", { clientY: 300, cancelable: true }));
+    window.dispatchEvent(new Event("pointercancel")); await tick(0);
+    expect(engine.candles.priceScale().options().autoScale).toBe(true);
+    expect(reads).toHaveLength(1);
+    down(); engine.move({ from: -25, to: -5 });
+    window.dispatchEvent(new MouseEvent("pointerup")); await tick(0);
+    expect(reads).toHaveLength(2);
+  });
+
+  it("bounds retained series and coverage, and reloads evicted history without duplicate candles", async () => {
+    const start = 120_000;
+    historical = () => {
+      const range = queryRange(reads.at(-1)!.url);
+      return Promise.resolve(json(Array.from({ length: (range.to - range.from) / 60 }, (_, index) => bar(range.from + index * 60))));
+    };
+    remount({ initialView: { from: start, to: start + 2_000 * 60, priceRange: null } }); await tick(0);
+    for (const offset of [2_000, 4_000, 6_000, 8_000]) {
+      engine.move(viewToLogical({ from: start + offset * 60, to: start + (offset + 2_000) * 60 }, engine.candles.data()[0]!.time, "1m"));
+      await tick(200);
+      expect(engine.candles.data().length).toBeLessThanOrEqual(MAX_CACHED_BUCKETS);
+      expect(new Set(engine.candles.data().map((point) => point.time)).size).toBe(engine.candles.data().length);
+    }
+    expect(engine.candles.data()).toHaveLength(MAX_CACHED_BUCKETS);
+    expect(engine.candles.data().every((point) => "open" in point)).toBe(true);
+    expect(engine.candles.data().some((point) => point.time === start)).toBe(true);
+
+    engine.move(viewToLogical({ from: start + 10_000 * 60, to: start + 12_000 * 60 }, engine.candles.data()[0]!.time, "1m"));
+    await tick(200);
+    expect(engine.candles.data()).toHaveLength(MAX_CACHED_BUCKETS);
+    expect(engine.candles.data().some((point) => point.time === start)).toBe(false);
+    const count = reads.length;
+    engine.move(viewToLogical({ from: start, to: start + 2_000 * 60 }, engine.candles.data()[0]!.time, "1m")); await tick(200);
+    expect(reads.length).toBeGreaterThan(count);
+    expect(engine.candles.data().some((point) => point.time === start)).toBe(true);
+    expect(engine.candles.data()).toHaveLength(MAX_CACHED_BUCKETS);
+    expect(new Set(engine.candles.data().map((point) => point.time)).size).toBe(MAX_CACHED_BUCKETS);
+    expect(visible()).toEqual({ from: start, to: start + 2_000 * 60 });
+  });
+});
+
+describe("pointer capture ownership and outside release", () => {
+  it("leaves field capture to the native engine and waits for the matching outside release", async () => {
+    await tick(0);
+    const capture = vi.fn(); const release = vi.fn();
+    Object.assign(host, { setPointerCapture: capture, hasPointerCapture: () => false, releasePointerCapture: release });
+    host.dispatchEvent(pointer("pointerdown", 7));
+    expect(capture).not.toHaveBeenCalled();
+    engine.move({ from: -20, to: -1 });
+    window.dispatchEvent(pointer("pointerup", 8)); await tick(300);
+    expect(reads).toHaveLength(1);
+    window.dispatchEvent(pointer("pointerup", 7)); await tick(0);
+    expect(reads).toHaveLength(2);
+    await tick(500); expect(reads).toHaveLength(2);
+    expect(release).not.toHaveBeenCalled();
+  });
+
+  it("does not let post-release capture loss erase the committed missing-window plan", async () => {
+    await tick(0);
+    host.dispatchEvent(pointer("pointerdown", 7));
+    engine.move({ from: -20, to: -1 });
+    window.dispatchEvent(pointer("pointerup", 7));
+    host.dispatchEvent(pointer("lostpointercapture", 7));
+    await tick(0); expect(reads).toHaveLength(2);
+    await tick(500); expect(reads).toHaveLength(2);
+  });
+
+  it("keeps capture for manual Y, cancels active capture loss, and releases on completion", async () => {
+    const changed = vi.fn<(view: ChartView) => void>(); remount({ onViewChange: changed }); await tick(0); changed.mockClear();
+    const captured = new Set<number>();
+    const capture = vi.fn((id: number) => { captured.add(id); });
+    const release = vi.fn((id: number) => { captured.delete(id); host.dispatchEvent(pointer("lostpointercapture", id)); });
+    Object.assign(host, { setPointerCapture: capture, hasPointerCapture: (id: number) => captured.has(id), releasePointerCapture: release });
+    host.dispatchEvent(pointer("pointerdown", 7, 820, 100));
+    expect(capture).toHaveBeenCalledWith(7);
+    window.dispatchEvent(pointer("pointermove", 7, 1000, 200));
+    captured.delete(7); host.dispatchEvent(pointer("lostpointercapture", 7)); await tick(0);
+    expect(engine.candles.priceScale().options().autoScale).toBe(true);
+    expect(changed).not.toHaveBeenCalled(); expect(reads).toHaveLength(1);
+    host.dispatchEvent(pointer("pointerdown", 8, 820, 100));
+    window.dispatchEvent(pointer("pointermove", 8, 1000, 220));
+    window.dispatchEvent(pointer("pointerup", 8, 1000, 220)); await tick(300);
+    expect(release).toHaveBeenCalledWith(8); expect(captured.size).toBe(0);
+    expect(changed).toHaveBeenCalledTimes(1); expect(reads).toHaveLength(1);
+    expect(engine.candles.priceScale().options().autoScale).toBe(false);
+  });
+});
+
+describe("bounded chart adapter scheduling", () => {
+  it("loads authenticated latest once and inserts real whitespace, not fake candles", async () => {
+    await tick(0);
+    expect(reads).toHaveLength(1); expect(reads[0]!.url).toBe("/v1/chart/bars?instrumentId=7&timeframe=1m");
+    expect(reads[0]!.init?.credentials).toBe("same-origin");
+    expect(new Headers(reads[0]!.init?.headers).get("x-platform-request")).toBe("1");
+    expect(engine.candles.data()).toHaveLength(4); expect(engine.candles.data()[2]).toEqual({ time: 60_120 });
+    expect(engine.volumes.data()[0]).toMatchObject({ time: 60_000, value: 8 });
+  });
+
+  it("does not read during drag, plans once on release, and reuses a checked window", async () => {
+    await tick(0); down(); engine.move({ from: -20, to: -1 });
+    await tick(500); expect(reads).toHaveLength(1);
+    window.dispatchEvent(new MouseEvent("pointerup")); await tick(0);
+    expect(reads).toHaveLength(2); expect(engine.scale.getVisibleLogicalRange()).toEqual({ from: 0, to: 19 });
+    engine.move({ from: 0, to: 19 }); await tick(200); expect(reads).toHaveLength(2);
+  });
+
+  it("debounces a wheel burst and cancels it on pointer cancellation or hiding", async () => {
+    await tick(0); engine.move({ from: -10, to: -1 });
+    wheel(); await tick(150);
+    wheel(); await tick(199); expect(reads).toHaveLength(1);
+    await tick(1); expect(reads).toHaveLength(2);
+    down(); engine.move({ from: -40, to: -20 }); window.dispatchEvent(new Event("pointercancel"));
+    await tick(500); expect(reads).toHaveLength(2);
+    engine.move({ from: -40, to: -20 }); adapter.setActive(false);
+    await tick(500); expect(reads).toHaveLength(2);
+  });
+
+  it("does not start the next in-flight historical page during a wheel debounce", async () => {
+    await tick(0);
+    let finish: ((response: Response) => void) | undefined;
+    historical = () => new Promise<Response>((resolve) => { finish = resolve; });
+    engine.move({ from: -600, to: -1 }); await tick(200);
+    expect(reads).toHaveLength(2);
+    // A range page resolves while the user has already started another wheel burst.
+    wheel();
+    finish!(json([])); await tick(0);
+    expect(reads).toHaveLength(2);
+    await tick(199); expect(reads).toHaveLength(2);
+    await tick(1); expect(reads).toHaveLength(3);
+  });
+
+  it("uses declared coverage including trailing empty buckets and anchors the actual last bar", async () => {
+    vi.stubGlobal("fetch", vi.fn((url: string) => {
+      reads.push({ url });
+      return Promise.resolve(new Response(JSON.stringify({ bars: initial, from: 60_000, to: 60_600, nextCursor: null })));
+    }));
+    await tick(0);
+    expect(engine.candles.data()).toHaveLength(10);
+    expect(engine.scale.getVisibleLogicalRange()?.to).toBe(7);
+    engine.move({ from: 0, to: 9 }); await tick(200);
+    expect(reads).toHaveLength(1);
+  });
+
+  it("clamps navigation before Unix epoch without issuing an invalid negative window", async () => {
+    await tick(0); engine.move({ from: -1200, to: -900 }); await tick(200);
+    for (const read of reads.filter((entry) => entry.url.includes("from="))) expect(Number(new URL(read.url, "http://localhost").searchParams.get("from"))).toBeGreaterThanOrEqual(0);
+  });
+
+  it("does not schedule series reads for the price scale and releases requests/timers on dispose", async () => {
+    await tick(0); down(820); window.dispatchEvent(new MouseEvent("pointerup")); await tick(300);
+    expect(reads).toHaveLength(1);
+    engine.move({ from: -500, to: -1 }); adapter.dispose(); await tick(500);
+    expect(reads).toHaveLength(1); expect(engine.chart.remove).toHaveBeenCalled(); expect(vi.getTimerCount()).toBe(0);
+  });
+});
+
+const indicatorSetting = (id: "pivot-high-ray" | "rsi-wilder") => createChartIndicator(parseIndicatorCatalog(chartIndicatorCatalogFixture).definitions.find((item) => item.id === id)!, `${id}-instance`);
+function indicatorTransport(post?: (body: { scope: IndicatorScope; instances: IndicatorComputation[] }, init: RequestInit) => Promise<Response>, latest?: (init: RequestInit) => Promise<Response>) {
+  const requests: { scope: IndicatorScope; instances: IndicatorComputation[] }[] = [];
+  vi.stubGlobal("fetch", vi.fn((url: string, init?: RequestInit) => {
+    reads.push({ url, ...(init ? { init } : {}) });
+    const query = new URL(url, "http://localhost").searchParams;
+    if (init?.method === "POST") {
+      if (typeof init.body !== "string") throw new Error("Expected JSON body");
+      const body = JSON.parse(init.body) as { scope: IndicatorScope; instances: IndicatorComputation[] }; requests.push(body);
+      return post ? post(body, init) : Promise.resolve(new Response(JSON.stringify(chartIndicatorResponseFixture(body.scope, body.instances))));
+    }
+    if (query.get("limit") === "1") return latest ? latest(init!) : Promise.resolve(new Response(JSON.stringify({ bars: [bar(60_540)], from: 60_540, to: 60_600, latestAnchor: { closeAt: 60_600 }, nextCursor: null })));
+    if (query.has("from")) return Promise.resolve(json(initial.filter((item) => item.openAt >= Number(query.get("from")) && item.openAt < Number(query.get("to")))));
+    return Promise.resolve(new Response(JSON.stringify({ bars: initial, from: 60_000, to: 60_240, latestAnchor: { closeAt: 60_600 }, nextCursor: null })));
+  }));
+  return requests;
+}
+describe("indicators share the committed navigation plan but not candle failures", () => {
+  it("uses one metadata-only saved raw anchor for a cold historical viewport and admits late confirmations", async () => {
+    const requests = indicatorTransport((body) => {
+      const response = chartIndicatorResponseFixture(body.scope, body.instances);
+      response.instances[0]!.objects = [{ id: "late", anchorAt: 60_060, availableAt: 60_300, price: "115.12345678", endedAt: null, endAvailableAt: null, activeAtFrom: false }];
+      return Promise.resolve(new Response(JSON.stringify(response)));
+    });
+    const saved = { from: 60_000, to: 60_240, priceRange: null };
+    remount({ initialView: saved }); adapter.setIndicators([indicatorSetting("pivot-high-ray")]); await tick(0);
+    expect(requests).toHaveLength(1); expect(requests[0]!.scope).toEqual({ instrumentId: 7, timeframe: "1m", from: saved.from, to: saved.to, asOf: 60_600 });
+    expect(reads.filter((entry) => entry.url.includes("limit=1"))).toHaveLength(1); expect(visible()).toEqual({ from: saved.from, to: saved.to });
+    expect(engine.candles.data().some((point) => point.time === 60_540)).toBe(false);
+    expect(layer.update.mock.calls.some(([, response]) => response?.instances[0]?.objects[0]?.id === "late")).toBe(true);
+    adapter.setActive(false); adapter.setActive(true); await tick(0); expect(requests).toHaveLength(1); expect(reads.filter((entry) => entry.url.includes("limit=1"))).toHaveLength(1);
+  });
+  it("aborts historical anchor discovery on keep-alive hide and ignores its stale horizon", async () => {
+    let finish: ((response: Response) => void) | undefined; let firstSignal: AbortSignal | undefined; let latestReads = 0;
+    const metadata = (at: number) => new Response(JSON.stringify({ bars: [], from: at - 60, to: at, nextCursor: null, latestAnchor: { closeAt: at } }));
+    const requests = indicatorTransport(undefined, (init) => {
+      latestReads += 1;
+      if (latestReads === 1) { firstSignal = init.signal!; return new Promise((resolve) => { finish = resolve; }); }
+      return Promise.resolve(metadata(60_720));
+    });
+    remount({ initialView: { from: 60_000, to: 60_240, priceRange: null } }); adapter.setIndicators([indicatorSetting("pivot-high-ray")]); await tick(0);
+    expect(latestReads).toBe(1); adapter.setActive(false); expect(firstSignal!.aborted).toBe(true);
+    finish!(metadata(60_600)); await tick(0); expect(requests).toHaveLength(0);
+    adapter.setActive(true); await tick(0); expect(latestReads).toBe(2); expect(requests[0]!.scope.asOf).toBe(60_720);
+  });
+  it("does not refetch for styling, hiding/showing, price/RSI divider or RSI-axis reset", async () => {
+    const requests = indicatorTransport(); const changed = vi.fn(); remount({ onViewChange: changed });
+    const setting = indicatorSetting("rsi-wilder"); adapter.setIndicators([setting]); await tick(0); changed.mockClear();
+    const count = reads.length;
+    const styled = { ...setting, presentation: { ...setting.presentation, color: "#123456", width: 5 } };
+    adapter.setIndicators([styled]); await tick(500); expect(requests).toHaveLength(1);
+    down(100, 300); await tick(500); window.dispatchEvent(new MouseEvent("pointerup")); await tick(500);
+    expect(layer.finishResize).toHaveBeenCalledTimes(1); expect(changed).not.toHaveBeenCalled(); expect(reads).toHaveLength(count);
+    const price = engine.candles.priceScale().getVisibleRange(); host.dispatchEvent(new MouseEvent("dblclick", { clientX: 820, clientY: 400, bubbles: true, cancelable: true }));
+    expect(engine.candles.priceScale().getVisibleRange()).toEqual(price); expect(changed).not.toHaveBeenCalled();
+    adapter.setIndicators([{ ...styled, visible: false }]); await tick(0); adapter.setIndicators([styled]); await tick(0); expect(requests).toHaveLength(1);
+  });
+  it("aborts a superseded computation and never applies its late response", async () => {
+    let finish: ((response: Response) => void) | undefined; let firstBody: { scope: IndicatorScope; instances: IndicatorComputation[] } | undefined; let firstSignal: AbortSignal | undefined;
+    const requests = indicatorTransport((body, init) => {
+      if (!firstBody) { firstBody = body; firstSignal = init.signal!; return new Promise((resolve) => { finish = resolve; }); }
+      return Promise.resolve(new Response(JSON.stringify(chartIndicatorResponseFixture(body.scope, body.instances))));
+    });
+    const first = indicatorSetting("rsi-wilder"); adapter.setIndicators([first]); await tick(0); expect(requests).toHaveLength(1);
+    const next: ChartIndicator = { ...first, computation: { instanceId: first.computation.instanceId, definitionId: "rsi-wilder", version: 1, params: { length: 15 } } };
+    adapter.setIndicators([next]); expect(firstSignal!.aborted).toBe(true); await tick(0);
+    finish!(new Response(JSON.stringify(chartIndicatorResponseFixture(firstBody!.scope, firstBody!.instances)))); await tick(0);
+    expect(requests).toHaveLength(2); expect(requests[1]!.instances[0]!.params).toEqual({ length: 15 });
+    const applied = layer.update.mock.calls.map(([, response]) => response).filter(Boolean);
+    expect(applied).not.toHaveLength(0); expect(applied.every((response) => { const instance = response!.instances[0]!.instance; return instance.definitionId === "rsi-wilder" && instance.params.length === 15; })).toBe(true);
+    adapter.setActive(false); adapter.dispose(); expect(layer.dispose).toHaveBeenCalled(); expect(vi.getTimerCount()).toBe(0);
+  });
+  it("keeps candle navigation alive after indicator failure and makes oversized indicator windows explicit", async () => {
+    indicatorTransport(() => Promise.resolve(new Response(JSON.stringify({ error: "indicator_resource_limit" }), { status: 422 })));
+    adapter.setIndicators([indicatorSetting("pivot-high-ray")]); await tick(0);
+    expect(reports.mock.calls.at(-1)![0]).toMatchObject({ kind: "ready", indicators: { kind: "error" } });
+    const count = reads.length; down(); engine.move({ from: -20, to: -1 }); window.dispatchEvent(new MouseEvent("pointerup")); await tick(0);
+    expect(reads.length).toBeGreaterThan(count); expect(reports.mock.calls.at(-1)![0].kind).toBe("ready");
+    const requests = indicatorTransport(); remount({ initialView: { from: 60_000, to: 60_000 + 1100 * 60, priceRange: null } }); adapter.setIndicators([indicatorSetting("rsi-wilder")]); await tick(0);
+    expect(requests).toHaveLength(0); expect(reports.mock.calls.at(-1)![0]).toMatchObject({ kind: "ready", indicators: { kind: "error" } }); expect(reports.mock.calls.at(-1)![0].indicators?.error).toContain("приблизьте");
+  });
+});

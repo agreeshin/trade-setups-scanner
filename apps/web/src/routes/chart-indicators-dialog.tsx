@@ -1,0 +1,98 @@
+import { useEffect, useRef, useState, type FormEvent } from "react";
+import { Eye, EyeOff, SlidersHorizontal, Trash2 } from "lucide-react";
+import { Alert } from "../components/ui/alert";
+import { Button } from "../components/ui/button";
+import { Checkbox } from "../components/ui/checkbox";
+import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, DialogTrigger } from "../components/ui/dialog";
+import { Field } from "../components/ui/field";
+import { Input } from "../components/ui/input";
+import { Select } from "../components/ui/select";
+import { MAX_CHART_INDICATORS, createChartIndicator, getIndicatorCatalog, indicatorColor, indicatorName, type ChartIndicator, type IndicatorCatalog, type IndicatorDefinition, type IndicatorLineStyle } from "../lib/chart-indicators";
+import type { ChartTimeframe } from "../lib/chart-api";
+import { randomRequestId } from "../lib/utils";
+import { useRouteActive } from "./route-active";
+
+function IndicatorSettings({ indicator, index, definition, onChange, onRemove }: { indicator: ChartIndicator; index: number; definition: IndicatorDefinition | undefined; onChange: (indicator: ChartIndicator) => void; onRemove: () => void }) {
+  const [error, setError] = useState<string | null>(null);
+  const { computation, presentation } = indicator;
+  const name = `${indicatorName(computation.definitionId)} ${index + 1}`;
+  function apply(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const data = new FormData(event.currentTarget);
+    const number = (field: string) => Number(data.get(field));
+    const text = (field: string) => { const value = data.get(field); return typeof value === "string" ? value : ""; };
+    const color = text("color").trim(); const width = number("width"); const lineStyle = text("lineStyle") as IndicatorLineStyle;
+    if (!definition || !indicatorColor(color) || !Number.isInteger(width) || width < 1 || width > 5 || !["solid", "dashed", "dotted"].includes(lineStyle)
+      || !definition.parameters.every((parameter) => Number.isInteger(number(parameter.name)) && number(parameter.name) >= parameter.minimum && number(parameter.name) <= parameter.maximum)) {
+      setError("Проверьте параметры: целые значения в указанных пределах, цвет #RGB или #RRGGBB, толщина 1–5."); return;
+    }
+    const overbought = computation.definitionId === "rsi-wilder" ? number("overbought") : presentation.overbought;
+    const oversold = computation.definitionId === "rsi-wilder" ? number("oversold") : presentation.oversold;
+    if (!Number.isFinite(overbought) || !Number.isFinite(oversold) || oversold < 0 || overbought > 100 || oversold >= overbought) { setError("Уровни RSI: 0 ≤ перепроданность < перекупленность ≤ 100."); return; }
+    const next = computation.definitionId === "pivot-high-ray"
+      ? { ...computation, params: { leftMinutes: number("leftMinutes"), rightMinutes: number("rightMinutes") } }
+      : { ...computation, params: { length: number("length") } };
+    setError(null); onChange({ ...indicator, computation: next, presentation: { color, width, lineStyle, overbought, oversold } });
+  }
+  return <section aria-label={name} className="space-y-3 rounded-lg border border-input p-3">
+    <div className="flex items-center justify-between gap-2"><h3 className="text-sm font-semibold">{name} <span className="text-xs font-normal text-muted-foreground">v1</span></h3><div className="flex items-center gap-1">
+      <Button type="button" variant="ghost" size="sm" aria-label={`${indicator.visible ? "Скрыть" : "Показать"} ${name}`} aria-pressed={indicator.visible} onClick={() => onChange({ ...indicator, visible: !indicator.visible })}>{indicator.visible ? <Eye className="size-3.5" aria-hidden="true" /> : <EyeOff className="size-3.5" aria-hidden="true" />}{indicator.visible ? "Скрыть" : "Показать"}</Button>
+      <Button type="button" variant="ghost" size="icon" aria-label={`Удалить ${name}`} onClick={onRemove}><Trash2 className="size-3.5" aria-hidden="true" /></Button>
+    </div></div>
+    <p className="text-xs text-muted-foreground">{computation.definitionId === "pivot-high-ray" ? "Только закрытые 1m: лучи одинаковы на всех таймфреймах при одном горизонте знания." : "Закрытия выбранного таймфрейма. Шкала 0–100, прогрев и пробелы определяет сервер."}</p>
+    <form onSubmit={apply} className="grid grid-cols-2 gap-3">
+      {(definition?.parameters ?? []).map((parameter) => <Field key={parameter.name} label={parameter.name === "length" ? "Период RSI" : parameter.name === "leftMinutes" ? "Слева, минут" : "Справа, минут"} hint={`${parameter.minimum}–${parameter.maximum}`}>
+        {(control) => <Input {...control} name={parameter.name} type="number" required step={1} min={parameter.minimum} max={parameter.maximum} defaultValue={computation.definitionId === "rsi-wilder" ? computation.params.length : parameter.name === "leftMinutes" ? computation.params.leftMinutes : computation.params.rightMinutes} />}
+      </Field>)}
+      <Field label="Цвет линии" hint="#RGB или #RRGGBB">{(control) => <Input {...control} name="color" required maxLength={7} pattern="#[0-9a-fA-F]{3}([0-9a-fA-F]{3})?" defaultValue={presentation.color} />}</Field>
+      <Field label="Толщина, px">{(control) => <Input {...control} name="width" type="number" required min={1} max={5} step={1} defaultValue={presentation.width} />}</Field>
+      <Field label="Тип линии">{(control) => <Select {...control} name="lineStyle" defaultValue={presentation.lineStyle}><option value="solid">Сплошная</option><option value="dashed">Штриховая</option><option value="dotted">Пунктирная</option></Select>}</Field>
+      {computation.definitionId === "rsi-wilder" && <>
+        <Field label="Перекупленность">{(control) => <Input {...control} name="overbought" type="number" required min={0} max={100} step="any" defaultValue={presentation.overbought} />}</Field>
+        <Field label="Перепроданность">{(control) => <Input {...control} name="oversold" type="number" required min={0} max={100} step="any" defaultValue={presentation.oversold} />}</Field>
+        <div className="col-span-2 space-y-2 text-xs text-muted-foreground">
+          <label className="flex items-center gap-2"><Checkbox disabled checked={false} />Дивергенции — недоступны</label>
+          <label className="flex items-center gap-2"><Checkbox disabled checked={false} />На основе ценовых экстремумов — недоступно</label>
+          <label className="flex items-center gap-2"><Checkbox disabled checked={false} />Bollinger Bands — недоступны</label>
+          <p>Множитель: 1.5. Сервер ещё не реализует эти выходы; браузер их не рассчитывает.</p>
+        </div>
+      </>}
+      {error && <Alert variant="destructive" role="alert" className="col-span-2">{error}</Alert>}
+      <Button type="submit" variant="outline" size="sm" disabled={!definition} className="col-span-2 justify-self-end">Применить {name}</Button>
+    </form>
+  </section>;
+}
+
+/** Bounded settings are supplied by the workspace document. This dialog owns drafts only;
+ * confirmed changes go through its parent and the single revisioned workspace writer. */
+export function ChartIndicatorsDialog({ indicators, onChange, timeframe }: { indicators: ChartIndicator[]; onChange: (indicators: ChartIndicator[]) => void; timeframe: ChartTimeframe }) {
+  const active = useRouteActive();
+  const [open, setOpen] = useState(false);
+  const [catalog, setCatalog] = useState<IndicatorCatalog | null>(null);
+  const cached = useRef<IndicatorCatalog | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [retry, setRetry] = useState(0);
+  useEffect(() => {
+    if (!open || !active || cached.current) return;
+    const controller = new AbortController();
+    void getIndicatorCatalog(controller.signal).then((value) => {
+      if (!controller.signal.aborted) { cached.current = value; setCatalog(value); setError(null); }
+    }, (failure: unknown) => { if (!controller.signal.aborted) setError(failure instanceof Error ? failure.message : "Каталог индикаторов недоступен."); });
+    return () => controller.abort();
+  }, [open, active, retry]);
+  const maximum = Math.min(MAX_CHART_INDICATORS, catalog?.limits.maxInstances ?? MAX_CHART_INDICATORS);
+  return <Dialog open={open && active} onOpenChange={setOpen}>
+    <DialogTrigger asChild><Button variant="ghost" size="sm" className="h-8 gap-1 px-2 text-xs" aria-label="Индикаторы"><SlidersHorizontal className="size-3.5" aria-hidden="true" />Индикаторы{indicators.length > 0 ? ` (${indicators.length})` : ""}</Button></DialogTrigger>
+    <DialogContent className="max-h-[85dvh] overflow-y-auto sm:max-w-xl">
+      <DialogHeader><DialogTitle>Индикаторы</DialogTitle><DialogDescription>Общие для всех инструментов. Сохраняются в вашем рабочем месте; скрытие оставляет валидные настройки.</DialogDescription></DialogHeader>
+      {error ? <Alert role="alert" variant="destructive">{error}<Button variant="outline" size="sm" onClick={() => { setError(null); setRetry((value) => value + 1); }}>Повторить каталог</Button></Alert> : !catalog ? <p role="status">Загрузка каталога…</p> : null}
+      <div className="flex flex-wrap gap-2">{(["pivot-high-ray", "rsi-wilder"] as const).map((id) => {
+        const definition = catalog?.definitions.find((item) => item.id === id);
+        const supported = definition?.input.chartTimeframes.includes(timeframe) && definition.outputs.some((output) => output.name === (id === "pivot-high-ray" ? "rays" : "rsi") && output.availability === "implemented");
+        return <div key={id}><Button variant="outline" size="sm" disabled={!definition || !supported || indicators.length >= maximum} onClick={() => { if (definition && indicators.length < maximum) onChange([...indicators, createChartIndicator(definition, randomRequestId())]); }}>Добавить {indicatorName(id)}</Button>{catalog && (!definition || !supported) && <p className="max-w-52 text-xs text-muted-foreground">Версия v1 или таймфрейм {timeframe} недоступны.</p>}</div>;
+      })}</div>
+      {indicators.length >= maximum && <p role="status" className="text-xs text-muted-foreground">Лимит {maximum} экземпляров, включая скрытые.</p>}
+      {indicators.map((indicator, index) => <IndicatorSettings key={indicator.computation.instanceId} indicator={indicator} index={index} definition={catalog?.definitions.find((item) => item.id === indicator.computation.definitionId)} onChange={(next) => onChange(indicators.map((item) => item.computation.instanceId === next.computation.instanceId ? next : item))} onRemove={() => onChange(indicators.filter((item) => item.computation.instanceId !== indicator.computation.instanceId))} />)}
+    </DialogContent>
+  </Dialog>;
+}

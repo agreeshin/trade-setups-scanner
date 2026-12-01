@@ -1,0 +1,329 @@
+import { LineSeries, LineStyle, version, type IChartApi, type IPriceLine, type IPrimitivePaneRenderer, type ISeriesApi, type ISeriesPrimitive, type Logical, type PrimitiveHoveredItem, type SeriesAttachedParameter, type UTCTimestamp } from "lightweight-charts";
+import type { ChartRange, ChartTimeframe } from "./chart-api";
+import { computationKey, indicatorName, qualityLabel, type ChartIndicator, type IndicatorPresentation, type IndicatorRay, type IndicatorResponse, type IndicatorResult, type IndicatorValue } from "./chart-indicators";
+import { logicalAtTime } from "./chart-navigation";
+import { formatUnix } from "./datetime-format";
+
+export const clampIndicatorRatio = (ratio: number): number => Math.max(0.15, Math.min(0.5, Number.isFinite(ratio) ? ratio : 0.25));
+const lineStyle = (style: IndicatorPresentation["lineStyle"]): LineStyle => style === "dashed" ? LineStyle.Dashed : style === "dotted" ? LineStyle.Dotted : LineStyle.Solid;
+/** v5.3's public converter requires integer logical positions. Interpolate inside the actual
+ * UTC bucket (also for months), never insert ray times into the regular shared series axis. */
+function indicatorCoordinateTransform(chart: IChartApi, origin: number, timeframe: ChartTimeframe) {
+  const scale = chart.timeScale(); const x0 = scale.logicalToCoordinate(0 as Logical); const x1 = scale.logicalToCoordinate(1 as Logical);
+  return x0 === null || x1 === null ? undefined : { spacing: x1 - x0, at: (at: number) => x0 + (x1 - x0) * logicalAtTime(at, origin, timeframe) };
+}
+export function indicatorTimeCoordinate(chart: IChartApi, at: number, origin: number, timeframe: ChartTimeframe): number | null {
+  return indicatorCoordinateTransform(chart, origin, timeframe)?.at(at) ?? null;
+}
+function dash(context: CanvasRenderingContext2D, style: IndicatorPresentation): void {
+  context.strokeStyle = style.color; context.lineWidth = style.width;
+  context.setLineDash(style.lineStyle === "solid" ? [] : style.lineStyle === "dashed" ? [style.width * 4, style.width * 3] : [style.width, style.width * 2]);
+}
+interface RenderRay { id: string; ray: IndicatorRay; style: IndicatorPresentation; asOf: number }
+interface RayGeometry extends RenderRay { left: number; right: number; y: number; anchor: number; confirmed: number }
+
+/** A single Canvas primitive, not a series per ray: exact minute coordinates never add time points
+ * to the candle scale. Geometry/hover caches are replaced, capped by the parsed 32,768-item response. */
+export class ChartRayPrimitive implements ISeriesPrimitive, IPrimitivePaneRenderer {
+  private rays: RenderRay[] = [];
+  private geometry: RayGeometry[] | undefined;
+  private requestUpdate: (() => void) | undefined;
+  private readonly views = [{ renderer: () => this }];
+  constructor(private readonly chart: IChartApi, private readonly candles: ISeriesApi<"Candlestick">, private readonly timeframe: ChartTimeframe, private readonly domain: () => ChartRange | undefined) {}
+  attached({ requestUpdate }: SeriesAttachedParameter): void { this.requestUpdate = requestUpdate; }
+  detached(): void { this.requestUpdate = undefined; this.rays = []; this.geometry = undefined; }
+  paneViews() { return this.views; }
+  updateAllViews(): void { this.geometry = undefined; }
+  setRays(rays: RenderRay[]): void { this.rays = rays; this.geometry = undefined; this.requestUpdate?.(); }
+  private coordinates(): RayGeometry[] {
+    if (this.geometry) return this.geometry;
+    const domain = this.domain();
+    const scale = this.chart.timeScale();
+    const width = scale.width(); const height = this.chart.panes()[0]!.getHeight();
+    this.geometry = [];
+    if (!domain) return this.geometry;
+    const x = indicatorCoordinateTransform(this.chart, domain.from, this.timeframe);
+    if (!x) return this.geometry;
+    for (const entry of this.rays) {
+      const anchor = x.at(entry.ray.anchorAt); const end = x.at(entry.ray.endedAt ?? entry.asOf); const confirmed = x.at(entry.ray.availableAt);
+      const y = this.candles.priceToCoordinate(Number(entry.ray.price));
+      if (anchor === null || end === null || confirmed === null || y === null || y < 0 || y > height || end < 0 || anchor > width) continue;
+      this.geometry.push({ ...entry, left: Math.max(0, anchor), right: Math.min(width, end), y, anchor, confirmed });
+    }
+    return this.geometry;
+  }
+  draw(target: Parameters<IPrimitivePaneRenderer["draw"]>[0]): void {
+    const geometry = this.coordinates();
+    target.useMediaCoordinateSpace(({ context, mediaSize }) => {
+      context.save(); context.beginPath(); context.rect(0, 0, mediaSize.width, mediaSize.height); context.clip();
+      for (const item of geometry) {
+        dash(context, item.style); context.fillStyle = item.style.color;
+        context.beginPath(); context.moveTo(item.left, item.y); context.lineTo(item.right, item.y); context.stroke();
+        context.beginPath(); context.arc(item.anchor, item.y, Math.max(2, item.style.width), 0, Math.PI * 2); context.fill();
+        if (item.confirmed >= item.left && item.confirmed <= item.right) context.fillRect(item.confirmed - 2, item.y - 2, 4, 4);
+      }
+      context.restore();
+    });
+  }
+  hitTest(x: number, y: number): PrimitiveHoveredItem | null {
+    let nearest: RayGeometry | undefined; let distance = 6;
+    for (const item of this.coordinates()) {
+      const delta = Math.abs(item.y - y);
+      if (x >= item.left - 3 && x <= item.right + 3 && delta < distance) { nearest = item; distance = delta; }
+    }
+    return nearest ? { externalId: nearest.id, zOrder: "normal", distance, cursorStyle: "crosshair" } : null;
+  }
+  describe(id: string): string {
+    const item = this.rays.find((ray) => ray.id === id);
+    if (!item) return "";
+    const ray = item.ray;
+    return `Экстремум ${ray.price} · вершина ${formatUnix(ray.anchorAt)} · подтверждён ${formatUnix(ray.availableAt)} · ${ray.endedAt === null ? `открыт до горизонта ${formatUnix(item.asOf)}` : `перекрыт ${formatUnix(ray.endedAt)} (известно ${formatUnix(ray.endAvailableAt!)})`}`;
+  }
+}
+interface RsiSample { openAt: number; logical: number; value: number; connected: boolean }
+interface RsiLine {
+  points: readonly IndicatorValue[]; origin: number; samples: readonly RsiSample[]; style: IndicatorPresentation;
+  path?: { from: number; to: number; value: Path2D };
+  svgGeometry?: { from: number; to: number; value: string };
+}
+/** v5.3.0 PaneApi returns a TR, not an overlay slot. Only its central drawing cell
+ * owns this exact base/input canvas pair; never search axes or alter engine nodes. */
+function rsiSvgSlot(series: ISeriesApi<"Line">, owned: SVGSVGElement | undefined) {
+  if (version() !== "5.3.0") return undefined;
+  const row = series.getPane?.().getHTMLElement();
+  if (!row?.isConnected || row.tagName !== "TR" || row.children.length !== 3 || [...row.children].some((cell) => cell.tagName !== "TD")) return undefined;
+  const cell = row.children[1]!; const host = cell.firstElementChild;
+  if (cell.children.length !== 1 || !(host instanceof HTMLDivElement) || host.style.position !== "relative" || host.style.overflow !== "hidden") return undefined;
+  const children = [...host.children].filter((child) => child !== owned);
+  if (children.length !== 2 || children.some((child, index) => !(child instanceof HTMLCanvasElement) || child.style.position !== "absolute" || child.style.zIndex !== String(index + 1) || child.style.left !== "0px" || child.style.top !== "0px")) return undefined;
+  return { host, top: children[1]! };
+}
+function svgAttribute(node: SVGElement, name: string, value: string): void {
+  if (node.getAttribute(name) !== value) node.setAttribute(name, value);
+}
+/** Native v5.3 LineSeries reconnects across whitespace; draw only explicitly contiguous ready
+ * points instead. The native invisible series retains the fixed scale and crosshair metadata.
+ * At most 8 × 1000 normalized samples own one current-domain SVG geometry each, with one root
+ * and <=8 retained paths. Unsupported engine DOM retains the accepted cached Path2D fallback.
+ * Replacement/detach releases nodes and old snapshots; no response/transform history is kept. */
+export class ChartRsiPrimitive implements ISeriesPrimitive, IPrimitivePaneRenderer {
+  private lines: readonly RsiLine[] = [];
+  private svg: SVGSVGElement | undefined;
+  private requestUpdate: (() => void) | undefined;
+  private readonly views = [{ renderer: () => this }];
+  constructor(private readonly chart: IChartApi, private readonly series: ISeriesApi<"Line">, private readonly timeframe: ChartTimeframe, private readonly domain: () => ChartRange | undefined) {}
+  attached({ requestUpdate }: SeriesAttachedParameter): void { this.requestUpdate = requestUpdate; }
+  detached(): void { this.removeSvg(); this.lines = []; this.requestUpdate = undefined; }
+  paneViews() { return this.views; }
+  setLines(lines: readonly { points: readonly IndicatorValue[]; style: IndicatorPresentation }[]): void {
+    if (lines.length !== this.lines.length || lines.some((line, index) => line.points !== this.lines[index]?.points)) this.removeSvg();
+    this.lines = lines.map(({ points, style }): RsiLine => {
+      const cached = this.lines.find((line) => line.points === points);
+      if (cached) return { ...cached, style: { ...style } };
+      const origin = points[0]?.openAt ?? 0; const samples: RsiSample[] = [];
+      let previousClose: number | undefined;
+      for (const point of points) {
+        const value = point.value;
+        if (point.quality.status !== "ready" || value === null) { previousClose = undefined; continue; }
+        samples.push({ openAt: point.openAt, logical: logicalAtTime(point.openAt, origin, this.timeframe), value: Number(value), connected: previousClose === point.openAt });
+        previousClose = point.closeAt;
+      }
+      return { points, origin, samples, style: { ...style } };
+    });
+    this.requestUpdate?.();
+  }
+  private removeSvg(): void { this.svg?.replaceChildren(); this.svg?.remove(); this.svg = undefined; }
+  private svgGeometry(line: RsiLine, domain: ChartRange): string {
+    if (line.svgGeometry?.from !== domain.from || line.svgGeometry?.to !== domain.to) {
+      const commands: string[] = []; let previous = false;
+      for (const point of line.samples) {
+        if (point.openAt < domain.from || point.openAt >= domain.to) { previous = false; continue; }
+        commands.push(`${previous && point.connected ? "L" : "M"}${point.logical} ${point.value}`); previous = true;
+      }
+      line.svgGeometry = { from: domain.from, to: domain.to, value: commands.join(" ") };
+    }
+    return line.svgGeometry.value;
+  }
+  private drawSvg(domain: ChartRange, x: NonNullable<ReturnType<typeof indicatorCoordinateTransform>>, y0: number, y100: number, width: number, height: number): boolean {
+    const slot = this.lines.length > 0 && this.lines.length <= 8 ? rsiSvgSlot(this.series, this.svg) : undefined;
+    if (!slot) { this.removeSvg(); return false; }
+    if (this.svg?.parentElement !== slot.host) this.removeSvg();
+    if (!this.svg) {
+      this.svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+      this.svg.setAttribute("data-chart-rsi", "5.3.0"); this.svg.setAttribute("aria-hidden", "true");
+      this.svg.style.cssText = "position:absolute;left:0;top:0;z-index:1;pointer-events:none;overflow:hidden";
+      slot.host.insertBefore(this.svg, slot.top);
+    }
+    svgAttribute(this.svg, "width", String(width)); svgAttribute(this.svg, "height", String(height));
+    for (const [index, line] of this.lines.entries()) {
+      let path = this.svg.children[index] as SVGPathElement | undefined;
+      if (!path) {
+        path = document.createElementNS("http://www.w3.org/2000/svg", "path");
+        for (const [name, value] of Object.entries({ fill: "none", "vector-effect": "non-scaling-stroke", "stroke-linecap": "butt", "stroke-linejoin": "miter", "stroke-miterlimit": "10", "stroke-dashoffset": "0", "pointer-events": "none" })) path.setAttribute(name, value);
+        this.svg.append(path);
+      }
+      svgAttribute(path, "d", this.svgGeometry(line, domain));
+      svgAttribute(path, "transform", `matrix(${x.spacing},0,0,${(y100 - y0) / 100},${x.at(line.origin)},${y0})`);
+      svgAttribute(path, "stroke", line.style.color); svgAttribute(path, "stroke-width", String(line.style.width));
+      svgAttribute(path, "stroke-dasharray", line.style.lineStyle === "solid" ? "none" : line.style.lineStyle === "dashed" ? `${line.style.width * 4} ${line.style.width * 3}` : `${line.style.width} ${line.style.width * 2}`);
+    }
+    return true;
+  }
+  private dataPath(line: RsiLine, domain: ChartRange): Path2D | undefined {
+    if (typeof Path2D === "undefined" || typeof DOMMatrix === "undefined" || typeof Path2D.prototype.addPath !== "function") return undefined;
+    if (line.path?.from !== domain.from || line.path?.to !== domain.to) {
+      const path = new Path2D(); let previous: RsiSample | undefined;
+      for (const point of line.samples) {
+        if (point.openAt < domain.from || point.openAt >= domain.to) { previous = undefined; continue; }
+        if (previous && point.connected) path.lineTo(point.logical, point.value);
+        else path.moveTo(point.logical, point.value);
+        previous = point;
+      }
+      // Cache data-space runs, including exact gaps and half-open domain clipping.
+      // Pixel transforms are always fresh; one path per current line/domain, not a history.
+      line.path = { from: domain.from, to: domain.to, value: path };
+    }
+    return line.path.value;
+  }
+  draw(target: Parameters<IPrimitivePaneRenderer["draw"]>[0]): void {
+    const domain = this.domain();
+    if (!domain) { this.removeSvg(); return; }
+    target.useMediaCoordinateSpace(({ context, mediaSize }) => {
+      context.save(); context.beginPath(); context.rect(0, 0, mediaSize.width, mediaSize.height); context.clip();
+      const x = indicatorCoordinateTransform(this.chart, domain.from, this.timeframe);
+      const y0 = this.series.priceToCoordinate(0); const y100 = this.series.priceToCoordinate(100);
+      if (!x || y0 === null || y100 === null) { this.removeSvg(); context.restore(); return; }
+      if (this.drawSvg(domain, x, y0, y100, mediaSize.width, mediaSize.height)) { context.restore(); return; }
+      for (const line of this.lines) {
+        dash(context, line.style);
+        const offset = x.at(line.origin); const yScale = (y100 - y0) / 100;
+        const data = this.dataPath(line, domain);
+        if (data) {
+          const path = new Path2D();
+          // Transform geometry, not the context: CSS width/dashes stay unscaled even
+          // when time and price axes have different or negative scale factors.
+          path.addPath(data, new DOMMatrix([x.spacing, 0, 0, yScale, offset, y0]));
+          context.stroke(path); continue;
+        }
+        let previous = false; let previousX = 0; let previousY = 0;
+        context.beginPath();
+        for (const point of line.samples) {
+          if (point.openAt < domain.from || point.openAt >= domain.to) { previous = false; continue; }
+          const coordinate = offset + x.spacing * point.logical; const y = y0 + yScale * point.value;
+          if (previous && point.connected) { context.moveTo(previousX, previousY); context.lineTo(coordinate, y); }
+          previous = true; previousX = coordinate; previousY = y;
+        }
+        context.stroke();
+      }
+      context.restore();
+    });
+  }
+}
+interface RsiLayer { series: ISeriesApi<"Line">; primitive: ChartRsiPrimitive; levels: IPriceLine[] }
+/** One shared engine/time axis owns every lower series and native separator. No mousemove React
+ * state. Only a completed separator gesture emits the bounded final ratio; disposal detaches all. */
+export class ChartIndicatorRenderer {
+  private readonly rays: ChartRayPrimitive;
+  private rsi: RsiLayer | undefined;
+  private settings: readonly ChartIndicator[] = [];
+  private response: IndicatorResponse | undefined;
+  private ratio: number;
+  private resizing = false;
+  constructor(private readonly chart: IChartApi, private readonly candles: ISeriesApi<"Candlestick">, private readonly timeframe: ChartTimeframe, private readonly domain: () => ChartRange | undefined, ratio: number, private readonly onRatio: (ratio: number) => void, private readonly volumes: ISeriesApi<"Histogram">) {
+    this.ratio = clampIndicatorRatio(ratio);
+    this.rays = new ChartRayPrimitive(chart, candles, timeframe, domain); candles.attachPrimitive(this.rays);
+  }
+  update(settings: readonly ChartIndicator[], response: IndicatorResponse | undefined): void {
+    this.settings = settings; this.response = response;
+    const visibleRsi = settings.filter((item) => item.visible && item.computation.definitionId === "rsi-wilder");
+    const hadRsi = this.rsi !== undefined;
+    if (!visibleRsi.length) this.removeRsi();
+    if (visibleRsi.length && !this.rsi) {
+      // PaneApi.moveTo validates against painted widget count, not model panes in v5.3:
+      // it throws on a cold TF remount before the first RAF. Model-only public series
+      // movement preserves the empty slot and establishes price → RSI → volume synchronously.
+      this.chart.panes()[1]!.setPreserveEmptyPane(true);
+      this.volumes.moveToPane(2);
+      this.volumes.priceScale().applyOptions({ scaleMargins: { top: 0.05, bottom: 0 }, autoScale: true });
+      const series = this.chart.addSeries(LineSeries, { lineVisible: false, pointMarkersVisible: false, priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false, priceFormat: { type: "price", precision: 8, minMove: 0.00000001 }, autoscaleInfoProvider: () => ({ priceRange: { minValue: 0, maxValue: 100 } }) }, 1);
+      this.chart.panes()[1]!.setPreserveEmptyPane(false);
+      series.priceScale().applyOptions({ autoScale: true, scaleMargins: { top: 0, bottom: 0 } });
+      const primitive = new ChartRsiPrimitive(this.chart, series, this.timeframe, this.domain); series.attachPrimitive(primitive);
+      this.rsi = { series, primitive, levels: [] };
+    }
+    if (this.rsi) {
+      const first = visibleRsi[0]!;
+      this.rsi.series.applyOptions({ color: first.presentation.color, lineStyle: lineStyle(first.presentation.lineStyle), title: visibleRsi.length === 1 ? `RSI ${first.computation.definitionId === "rsi-wilder" ? first.computation.params.length : ""}` : `RSI ×${visibleRsi.length}` });
+      for (const level of this.rsi.levels) this.rsi.series.removePriceLine(level);
+      this.rsi.levels = visibleRsi.flatMap((item) => [item.presentation.oversold, item.presentation.overbought].map((price) => this.rsi!.series.createPriceLine({ price, color: item.presentation.color, lineWidth: 1, lineStyle: LineStyle.Dashed, axisLabelVisible: false, title: "" })));
+    }
+    this.chart.applyOptions({ layout: { panes: { enableResize: this.rsi !== undefined } } });
+    if (hadRsi !== (this.rsi !== undefined)) this.applyRatio();
+    this.renderData();
+  }
+  private removeRsi(): void {
+    if (!this.rsi) return;
+    // v5.3 removeSeries does not invoke primitive.detached(); the owner must detach first.
+    this.rsi.series.detachPrimitive(this.rsi.primitive);
+    this.chart.removeSeries(this.rsi.series); this.rsi = undefined;
+  }
+  private result(setting: ChartIndicator): IndicatorResult | undefined { return this.response?.instances.find((entry) => computationKey(entry.instance) === computationKey(setting.computation)); }
+  /** Align RSI (including whitespace) only to the already-owned candle domain; an indicator
+   * response must never extend/reindex the shared engine axis behind the navigation adapter. */
+  renderData(): void {
+    const domain = this.domain();
+    if (this.rsi) {
+      const visibleRsi = this.settings.filter((item) => item.visible && item.computation.definitionId === "rsi-wilder");
+      // v5.3 priceToCoordinate needs a real series firstValue even with a fixed
+      // autoscale provider. A cold first instance must not blank ready siblings.
+      const carrier = visibleRsi.map((item) => this.result(item)?.values ?? []).find((values) => values.some((point) => domain && point.openAt >= domain.from && point.openAt < domain.to && point.quality.status === "ready" && point.value !== null)) ?? [];
+      this.rsi.series.setData(carrier.filter((point) => domain && point.openAt >= domain.from && point.openAt < domain.to).map((point) => {
+        const time = point.openAt as UTCTimestamp;
+        return point.value === null ? { time } : { time, value: Number(point.value) };
+      }));
+      this.rsi.primitive.setLines(visibleRsi.map((item) => ({ points: this.result(item)?.values ?? [], style: item.presentation })));
+    }
+    const rays: RenderRay[] = [];
+    for (const item of this.settings) if (item.visible && item.computation.definitionId === "pivot-high-ray") {
+      for (const ray of this.result(item)?.objects ?? []) rays.push({ id: `${item.computation.instanceId}/${ray.id}`, ray, style: item.presentation, asOf: this.response!.scope.asOf });
+    }
+    this.rays.setRays(rays);
+  }
+  tooltip(at: number, hoveredId: string | undefined): string {
+    const labels: string[] = [];
+    if (hoveredId) { const ray = this.rays.describe(hoveredId); if (ray) labels.push(ray); }
+    for (const item of this.settings) if (item.visible && item.computation.definitionId === "rsi-wilder") {
+      const point = this.result(item)?.values.find((value) => value.openAt === at);
+      if (point) labels.push(`${indicatorName(item.computation.definitionId)} (${item.computation.params.length}): ${point.value ?? qualityLabel(point.quality)}`);
+    }
+    return labels.join(" · ");
+  }
+  setRatio(ratio: number): void { const next = clampIndicatorRatio(ratio); if (Math.abs(next - this.ratio) > 0.0001) { this.ratio = next; this.applyRatio(); } }
+  private applyRatio(): void {
+    const panes = this.chart.panes();
+    panes[0]!.setStretchFactor(this.rsi ? 0.9 * (1 - this.ratio) : 9);
+    panes[1]!.setStretchFactor(this.rsi ? 0.9 * this.ratio : 1);
+    if (this.rsi) panes[2]!.setStretchFactor(0.1);
+  }
+  region(clientY: number): "price" | "rsi" | "volume" | "resize" | "blocked-resize" {
+    if (!this.rsi) return "price";
+    const panes = this.chart.panes();
+    const rsi = panes[1]?.getHTMLElement()?.getBoundingClientRect(); const volume = panes[2]?.getHTMLElement()?.getBoundingClientRect();
+    if (rsi && Math.abs(clientY - rsi.top) <= 6) return "resize";
+    if (volume && Math.abs(clientY - volume.top) <= 6) return "blocked-resize";
+    if (volume && clientY >= volume.top) return "volume";
+    return rsi && clientY >= rsi.top ? "rsi" : "price";
+  }
+  beginResize(): void { this.resizing = true; }
+  finishResize(): void {
+    if (!this.resizing) return;
+    this.resizing = false;
+    const panes = this.chart.panes();
+    if (panes.length < 3) return;
+    const total = panes[0]!.getHeight() + panes[1]!.getHeight();
+    const next = clampIndicatorRatio(panes[1]!.getHeight() / Math.max(1, total));
+    this.ratio = next; this.applyRatio(); this.onRatio(next);
+  }
+  cancelResize(): void { if (this.resizing) { this.resizing = false; this.applyRatio(); } }
+  dispose(): void { this.candles.detachPrimitive(this.rays); this.removeRsi(); this.settings = []; this.response = undefined; this.resizing = false; }
+}

@@ -1,0 +1,222 @@
+import { useEffect, useState, useSyncExternalStore } from "react";
+import { CHART_TIMEFRAMES, type ChartTimeframe } from "./chart-api";
+import { MAX_CHART_INDICATORS, indicatorColor, type ChartIndicator } from "./chart-indicators";
+import { apiFetch } from "./platform-api";
+
+export interface ChartPriceRange { min: number; max: number }
+export interface ChartViewport { from: number; to: number; priceRange: ChartPriceRange | null }
+export interface ChartWorkspaceView { timeframe: ChartTimeframe; from: number | null; to: number | null; priceRange: ChartPriceRange | null }
+export interface ChartPin { instrumentId: number; color: string | null }
+export interface ChartWorkspace { revision: number; selectedInstrumentId: number | null; pins: ChartPin[]; views: Record<string, ChartWorkspaceView>; indicators: ChartIndicator[]; rsiPanelRatio: number }
+export type ChartWorkspaceOperation = { kind: "select"; instrumentId: number } | { kind: "view"; instrumentId: number; view: ChartWorkspaceView } | { kind: "pins"; pins: ChartPin[] }
+  | { kind: "indicators"; indicators: ChartIndicator[] } | { kind: "rsiPanelRatio"; rsiPanelRatio: number };
+interface WorkspaceState { kind: "loading" | "ready" | "error"; workspace: ChartWorkspace | null; error: string | null; saveError: string | null; notice: string | null; saving: boolean; generation: number }
+export const MAX_CHART_PINS = 100;
+export const MAX_CHART_VIEWS = 500;
+/** v1 default: RSI occupies one quarter of the chart, matching the renderer. */
+export const DEFAULT_RSI_PANEL_RATIO = 0.25;
+export const MIN_RSI_PANEL_RATIO = 0.15;
+export const MAX_RSI_PANEL_RATIO = 0.5;
+export const MAX_WORKSPACE_INDICATORS_BYTES = 8192;
+// DB ceilings: views 256 KiB + pins 16 KiB + canonical indicator text 32 KiB + envelope.
+// The compact application/client indicator payload remains limited to 8 KiB.
+export const MAX_WORKSPACE_RESPONSE_BYTES = 512 * 1024;
+const identity = (id: unknown): id is number => typeof id === "number" && Number.isSafeInteger(id) && id > 0;
+const record = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === "object" && !Array.isArray(value);
+const integer = (value: unknown, min: number, max: number): value is number => typeof value === "number" && Number.isSafeInteger(value) && value >= min && value <= max;
+const keys = (value: Record<string, unknown>, expected: readonly string[]) => Object.keys(value).length === expected.length && expected.every((key) => Object.hasOwn(value, key));
+const invalidIndicators = () => new Error("Некорректные или неподдерживаемые настройки индикаторов · invalid_chart_workspace_indicators.");
+function parseWorkspaceIndicators(value: unknown): ChartIndicator[] {
+  if (!Array.isArray(value) || value.length > MAX_CHART_INDICATORS) throw invalidIndicators();
+  const ids = new Set<string>();
+  for (const indicator of value as unknown[]) {
+    if (!record(indicator) || !keys(indicator, ["computation", "visible", "presentation"]) || typeof indicator.visible !== "boolean"
+      || !record(indicator.computation) || !keys(indicator.computation, ["instanceId", "definitionId", "version", "params"])
+      || !record(indicator.presentation) || !keys(indicator.presentation, ["color", "width", "lineStyle", "overbought", "oversold"])) throw invalidIndicators();
+    const computation = indicator.computation; const style = indicator.presentation;
+    if (typeof computation.instanceId !== "string" || !/^[A-Za-z0-9_.:-]{1,128}$/.test(computation.instanceId) || ids.has(computation.instanceId)
+      || computation.version !== 1 || !record(computation.params)) throw invalidIndicators();
+    const params = computation.params;
+    if (computation.definitionId === "pivot-high-ray") {
+      if (!keys(params, ["leftMinutes", "rightMinutes"]) || !integer(params.leftMinutes, 1, 10080) || !integer(params.rightMinutes, 1, 10080)) throw invalidIndicators();
+    } else if (computation.definitionId === "rsi-wilder") {
+      if (!keys(params, ["length"]) || !integer(params.length, 1, 10080)) throw invalidIndicators();
+    } else throw invalidIndicators();
+    if (typeof style.color !== "string" || !indicatorColor(style.color) || !integer(style.width, 1, 5) || typeof style.lineStyle !== "string" || !["solid", "dashed", "dotted"].includes(style.lineStyle)
+      || typeof style.oversold !== "number" || typeof style.overbought !== "number" || !Number.isFinite(style.oversold) || !Number.isFinite(style.overbought)
+      || style.oversold < 0 || style.overbought > 100 || style.oversold >= style.overbought) throw invalidIndicators();
+    ids.add(computation.instanceId);
+  }
+  if (new TextEncoder().encode(JSON.stringify(value)).byteLength > MAX_WORKSPACE_INDICATORS_BYTES) throw invalidIndicators();
+  // Keep the queued/fetched bounded snapshot independent of dialog mutations.
+  return structuredClone(value) as ChartIndicator[];
+}
+function parseRsiPanelRatio(value: unknown): number {
+  if (typeof value !== "number" || !Number.isFinite(value) || value < MIN_RSI_PANEL_RATIO || value > MAX_RSI_PANEL_RATIO) throw new Error("Некорректная высота панели RSI · invalid_chart_rsi_panel_ratio.");
+  return value;
+}
+function checkedOperation(operation: ChartWorkspaceOperation): ChartWorkspaceOperation {
+  if (operation.kind === "indicators") {
+    if (!keys(operation, ["kind", "indicators"])) throw invalidIndicators();
+    return { kind: "indicators", indicators: parseWorkspaceIndicators(operation.indicators) };
+  }
+  if (operation.kind === "rsiPanelRatio") {
+    if (!keys(operation, ["kind", "rsiPanelRatio"])) throw new Error("Некорректное изменение высоты RSI · invalid_chart_rsi_panel_ratio.");
+    return { kind: "rsiPanelRatio", rsiPanelRatio: parseRsiPanelRatio(operation.rsiPanelRatio) };
+  }
+  return operation;
+}
+function isView(value: unknown): value is ChartWorkspaceView {
+  if (!record(value) || !CHART_TIMEFRAMES.includes(value.timeframe as ChartTimeframe)) return false;
+  if (!(value.from === null && value.to === null) && !(typeof value.from === "number" && typeof value.to === "number" && Number.isSafeInteger(value.from) && Number.isSafeInteger(value.to) && value.from >= 0 && value.from < value.to && value.to <= 4_102_444_800)) return false;
+  const price = value.priceRange;
+  return price === null || (record(price) && typeof price.min === "number" && typeof price.max === "number" && Number.isFinite(price.min) && Number.isFinite(price.max) && price.min < price.max);
+}
+export function parseChartWorkspace(value: unknown): ChartWorkspace {
+  if (!record(value) || !Number.isSafeInteger(value.revision) || Number(value.revision) < 0
+    || !(value.selectedInstrumentId === null || identity(value.selectedInstrumentId)) || !Array.isArray(value.pins) || value.pins.length > MAX_CHART_PINS
+    || !record(value.views) || Object.keys(value.views).length > MAX_CHART_VIEWS) throw new Error("Некорректное рабочее место графика.");
+  const ids = new Set<number>();
+  for (const pin of value.pins as unknown[]) {
+    if (!record(pin) || !identity(pin.instrumentId) || ids.has(pin.instrumentId) || !(pin.color === null || (typeof pin.color === "string" && /^#(?:[0-9a-f]{3}|[0-9a-f]{6})$/i.test(pin.color)))) throw new Error("Некорректный список закреплённых инструментов.");
+    ids.add(pin.instrumentId);
+  }
+  for (const [key, view] of Object.entries(value.views)) if (!/^[1-9]\d*$/.test(key) || !isView(view)) throw new Error("Некорректный сохранённый вид графика.");
+  const indicators = Object.hasOwn(value, "indicators") ? parseWorkspaceIndicators(value.indicators) : [];
+  const rsiPanelRatio = Object.hasOwn(value, "rsiPanelRatio") ? parseRsiPanelRatio(value.rsiPanelRatio) : DEFAULT_RSI_PANEL_RATIO;
+  return { ...value, indicators, rsiPanelRatio } as unknown as ChartWorkspace;
+}
+class WorkspaceConflict extends Error {}
+async function boundedWorkspaceJson(response: Response, maxBytes: number): Promise<unknown> {
+  const reader = response.body?.getReader();
+  if (!reader) throw new Error("Пустой ответ рабочего места графика.");
+  const buffer = new Uint8Array(maxBytes); let bytes = 0;
+  try {
+    for (;;) {
+      const part = await reader.read();
+      if (part.done) break;
+      if (bytes + part.value.byteLength > maxBytes) { await reader.cancel(); throw new Error("Ответ рабочего места превышает лимит размера."); }
+      buffer.set(part.value, bytes); bytes += part.value.byteLength;
+    }
+    return JSON.parse(new TextDecoder().decode(buffer.subarray(0, bytes))) as unknown;
+  } finally { reader.releaseLock(); }
+}
+async function workspaceHttpError(response: Response, description: string): Promise<never> {
+  let code = "";
+  try {
+    const body = await boundedWorkspaceJson(response, 4096);
+    if (record(body) && typeof body.error === "string" && /^[a-z0-9_]{1,80}$/.test(body.error)) code = ` · ${body.error}`;
+  } catch { /* Keep HTTP status for a non-JSON or oversized error response. */ }
+  throw new Error(`${description}: HTTP ${response.status}${code}.`);
+}
+export async function getChartWorkspace(signal: AbortSignal): Promise<ChartWorkspace> {
+  const response = await apiFetch("/v1/chart/workspace", { signal });
+  if (!response.ok) return workspaceHttpError(response, "Рабочее место недоступно");
+  const workspace = parseChartWorkspace(await boundedWorkspaceJson(response, MAX_WORKSPACE_RESPONSE_BYTES));
+  signal.throwIfAborted(); return workspace;
+}
+export async function patchChartWorkspace(revision: number, operation: ChartWorkspaceOperation, signal: AbortSignal): Promise<ChartWorkspace> {
+  operation = checkedOperation(operation);
+  const response = await apiFetch("/v1/chart/workspace", { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ revision, operation }), signal });
+  if (response.status === 409) throw new WorkspaceConflict("Рабочее место изменено в другой вкладке.");
+  if (!response.ok) return workspaceHttpError(response, "Не удалось сохранить график");
+  const workspace = parseChartWorkspace(await boundedWorkspaceJson(response, MAX_WORKSPACE_RESPONSE_BYTES));
+  signal.throwIfAborted(); return workspace;
+}
+function applyOperation(workspace: ChartWorkspace, operation: ChartWorkspaceOperation): ChartWorkspace {
+  if (operation.kind === "select") return { ...workspace, selectedInstrumentId: operation.instrumentId };
+  if (operation.kind === "pins") return { ...workspace, pins: operation.pins };
+  if (operation.kind === "indicators") return { ...workspace, indicators: operation.indicators };
+  if (operation.kind === "rsiPanelRatio") return { ...workspace, rsiPanelRatio: operation.rsiPanelRatio };
+  return { ...workspace, views: { ...workspace.views, [operation.instrumentId]: operation.view } };
+}
+const address = (operation: ChartWorkspaceOperation) => operation.kind === "view" ? `view:${operation.instrumentId}` : operation.kind;
+const message = (error: unknown) => error instanceof Error ? error.message : "Не удалось сохранить рабочее место.";
+
+/** Page-owned document and serialized revision writer. Pending changes are coalesced per address
+ * (at most 505 operations: 500 views + select/pins/indicators/ratio + one in-flight predecessor).
+ * Views are capped at 500, pins at 100, indicators at 8 and 8 KiB. Stop aborts reads/writes
+ * and releases the queue; a later start reads authoritative state after an uncertain PATCH. */
+export class ChartWorkspaceClient {
+  private state: WorkspaceState = { kind: "loading", workspace: null, error: null, saveError: null, notice: null, saving: false, generation: 0 };
+  private server: ChartWorkspace | null = null;
+  private queue: ChartWorkspaceOperation[] = [];
+  private readonly listeners = new Set<() => void>();
+  private controller: AbortController | undefined;
+  private epoch = 0;
+  private running = false;
+  private writing = false;
+  subscribe = (listener: () => void): (() => void) => { this.listeners.add(listener); return () => this.listeners.delete(listener); };
+  snapshot = (): WorkspaceState => this.state;
+  private publish(patch: Partial<WorkspaceState>): void { this.state = { ...this.state, ...patch }; for (const listener of this.listeners) listener(); }
+  start = (): void => { this.running = true; void this.reload(); };
+  stop = (): void => { this.running = false; this.epoch += 1; this.controller?.abort(); this.controller = undefined; this.queue = []; this.server = null; this.writing = false; };
+  dismissNotice = (): void => this.publish({ notice: null });
+  reload = async (notice: string | null = null): Promise<void> => {
+    const epoch = ++this.epoch;
+    this.controller?.abort(); const controller = new AbortController(); this.controller = controller;
+    this.queue = []; this.writing = false;
+    this.publish({ kind: "loading", error: null, saveError: null, saving: false, notice });
+    try {
+      const workspace = await getChartWorkspace(controller.signal);
+      if (epoch !== this.epoch || !this.running) return;
+      this.server = workspace;
+      this.publish({ kind: "ready", workspace, generation: this.state.generation + 1 });
+    } catch (error) {
+      if (epoch === this.epoch && this.running && !controller.signal.aborted) this.publish({ kind: "error", error: message(error) });
+    }
+  };
+  update = (operation: ChartWorkspaceOperation): void => {
+    if (this.state.kind !== "ready" || !this.server) return;
+    try { operation = checkedOperation(operation); } catch (error) { this.publish({ saveError: message(error) }); return; }
+    const current = this.state.workspace!;
+    if (operation.kind === "view" && JSON.stringify(current.views[operation.instrumentId]) === JSON.stringify(operation.view)) return;
+    if (operation.kind === "select" && current.selectedInstrumentId === operation.instrumentId) return;
+    if (operation.kind === "indicators" && JSON.stringify(current.indicators) === JSON.stringify(operation.indicators)) return;
+    if (operation.kind === "rsiPanelRatio" && current.rsiPanelRatio === operation.rsiPanelRatio) return;
+    if ((operation.kind === "pins" && operation.pins.length > MAX_CHART_PINS) || (operation.kind === "view" && !current.views[operation.instrumentId] && Object.keys(current.views).length >= MAX_CHART_VIEWS)) {
+      this.publish({ saveError: operation.kind === "pins" ? "Можно закрепить не более 100 инструментов." : "Достигнут лимит 500 сохранённых видов инструмента." }); return;
+    }
+    const firstPending = this.writing ? 1 : 0;
+    const operationAddress = address(operation);
+    const index = this.queue.findIndex((pending, i) => i >= firstPending && address(pending) === operationAddress);
+    if (index >= 0) {
+      this.queue[index] = operation;
+      // A failed predecessor is mutable again. Replace its first slot and
+      // remove every older duplicate, preserving the in-flight slot and the
+      // order of unrelated addresses; retry remains an explicit user action.
+      this.queue = this.queue.filter((pending, i) => i <= index || address(pending) !== operationAddress);
+    } else this.queue.push(operation);
+    this.publish({ workspace: this.queue.reduce(applyOperation, this.server) });
+    if (!this.state.saveError) void this.flush();
+  };
+  retry = (): void => { this.publish({ saveError: null }); void this.flush(); };
+  private async flush(): Promise<void> {
+    if (this.writing || !this.running || !this.server || this.queue.length === 0 || this.state.saveError || this.state.kind !== "ready") return;
+    const epoch = this.epoch;
+    this.writing = true; this.publish({ saving: true });
+    try {
+      while (this.queue.length > 0 && this.running && epoch === this.epoch) {
+        const operation = this.queue[0]!;
+        const controller = new AbortController(); this.controller = controller;
+        const saved = await patchChartWorkspace(this.server.revision, operation, controller.signal);
+        if (epoch !== this.epoch || !this.running) return;
+        this.server = saved; this.queue.shift();
+        this.publish({ workspace: this.queue.reduce(applyOperation, saved) });
+      }
+    } catch (error) {
+      if (epoch !== this.epoch || !this.running) return;
+      if (error instanceof WorkspaceConflict) {
+        await this.reload("Рабочее место изменено в другой вкладке. Загружена актуальная версия; несохранённые изменения не перезаписали её.");
+      } else this.publish({ saveError: message(error) });
+    } finally {
+      if (epoch === this.epoch) { this.writing = false; this.publish({ saving: false }); }
+    }
+  }
+}
+export function useChartWorkspace() {
+  const [client] = useState(() => new ChartWorkspaceClient());
+  const state = useSyncExternalStore(client.subscribe, client.snapshot, client.snapshot);
+  useEffect(() => { client.start(); return client.stop; }, [client]);
+  return { ...state, client };
+}

@@ -145,7 +145,7 @@ describe("keep-alive navigation tabs", () => {
     const user = userEvent.setup();
     const view = renderAppAt("/");
     const navigation = within(screen.getByRole("navigation", { name: "Основная навигация" }));
-    expect(navigation.getAllByRole("link").map((link) => link.textContent)).toEqual(["Обзор", "Сетапы", "Аналитика", "Запуски", "Алгоритмы", "Настройки", "История и сбор"]);
+    expect(navigation.getAllByRole("link").map((link) => link.textContent)).toEqual(["График", "Обзор", "Сетапы", "Аналитика", "Запуски", "Алгоритмы", "Настройки", "История и сбор"]);
     const algorithmsLink = navigation.getByRole("link", { name: "Алгоритмы" });
     expect(algorithmsLink).toHaveAttribute("href", "/algorithms");
     expect(requests.filter((path) => path === "/v1/algorithms")).toHaveLength(0);

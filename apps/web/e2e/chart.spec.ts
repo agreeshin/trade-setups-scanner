@@ -1,0 +1,535 @@
+import { expect, test, type Page } from "@playwright/test";
+import type { ChartWorkspace, ChartWorkspaceOperation } from "../src/lib/chart-workspace";
+import { chartIndicatorCatalogFixture, chartIndicatorResponseFixture } from "../test/chart-indicator-fixture";
+import type { ChartIndicator, IndicatorComputation, IndicatorScope } from "../src/lib/chart-indicators";
+
+const periods: Record<string, number> = { "1m": 60, "2m": 120, "5m": 300, "10m": 600, "15m": 900, "30m": 1800, "1h": 3600, "2h": 7200, "4h": 14400, "1d": 86400, "1w": 604800 };
+const shift = (at: number, tf: string, count: number) => {
+  if (tf !== "1M") return at + periods[tf]! * count;
+  const date = new Date(at * 1000);
+  return Date.UTC(date.getUTCFullYear(), date.getUTCMonth() + count, 1) / 1000;
+};
+async function chartFixture(page: Page, initial?: ChartWorkspace, prepareIndicators?: (response: ReturnType<typeof chartIndicatorResponseFixture>) => void) {
+  let workspace: ChartWorkspace = initial ?? { revision: 0, selectedInstrumentId: 1, pins: [], views: {}, indicators: [], rsiPanelRatio: 0.25 };
+  const writes: { revision: number; operation: ChartWorkspaceOperation }[] = [];
+  let failNextWrite = false;
+  let conflictNextWrite = false;
+  let conflictWorkspace: ChartWorkspace | undefined;
+  let nextWriteGate: Promise<void> | undefined;
+  const reads: { query: URLSearchParams; at: number; authenticated: boolean }[] = [];
+  const indicatorRequests: { scope: IndicatorScope; instances: IndicatorComputation[]; authenticated: boolean }[] = [];
+  let indicatorFailure = false;
+  const errors: string[] = [];
+  page.on("pageerror", (error) => errors.push(error.message));
+  await page.emulateMedia({ colorScheme: "dark" });
+  await page.route("**/v1/**", async (route) => {
+    const url = new URL(route.request().url());
+    if (url.pathname === "/v1/session") return route.fulfill({ json: { expiresAt: Date.now() + 3600000 } });
+    if (url.pathname === "/v1/status") return route.fulfill({ json: { platform: "ready", marketData: "ready" } });
+    if (url.pathname === "/v1/settings/ui") return route.fulfill({ json: { value: { interface: { timezone: "Europe/Berlin" } } } });
+    if (url.pathname === "/v1/chart/indicators") return route.fulfill({ json: chartIndicatorCatalogFixture });
+    if (url.pathname === "/v1/chart/indicator-requests") {
+      const body = route.request().postDataJSON() as { scope: IndicatorScope; instances: IndicatorComputation[] };
+      indicatorRequests.push({ ...body, authenticated: route.request().headers()["x-platform-request"] === "1" });
+      const response = chartIndicatorResponseFixture(body.scope, body.instances); prepareIndicators?.(response);
+      return indicatorFailure ? route.fulfill({ status: 422, json: { error: "indicator_resource_limit" } }) : route.fulfill({ json: response });
+    }
+    if (url.pathname === "/v1/chart/workspace") {
+      if (route.request().method() === "PATCH") {
+        const body = route.request().postDataJSON() as { revision: number; operation: ChartWorkspaceOperation };
+        writes.push(body);
+        const gate = nextWriteGate; nextWriteGate = undefined;
+        if (gate) await gate;
+        if (failNextWrite) { failNextWrite = false; return route.fulfill({ status: 503, json: {} }); }
+        if (conflictNextWrite) { conflictNextWrite = false; workspace = conflictWorkspace ?? { ...workspace, revision: workspace.revision + 4, selectedInstrumentId: 2 }; conflictWorkspace = undefined; return route.fulfill({ status: 409, json: { error: "chart_workspace_conflict" } }); }
+        if (body.revision !== workspace.revision) return route.fulfill({ status: 409, json: { error: "chart_workspace_conflict" } });
+        const operation = body.operation;
+        if (operation.kind === "select") workspace = { ...workspace, selectedInstrumentId: operation.instrumentId };
+        if (operation.kind === "pins") workspace = { ...workspace, pins: operation.pins };
+        if (operation.kind === "view") workspace = { ...workspace, views: { ...workspace.views, [operation.instrumentId]: operation.view } };
+        if (operation.kind === "indicators") workspace = { ...workspace, indicators: operation.indicators };
+        if (operation.kind === "rsiPanelRatio") workspace = { ...workspace, rsiPanelRatio: operation.rsiPanelRatio };
+        workspace = { ...workspace, revision: workspace.revision + 1 };
+      }
+      return route.fulfill({ json: workspace });
+    }
+    if (url.pathname === "/v1/instruments") return route.fulfill({ json: { instruments: [
+      { id: 1, symbol: "BTCUSDT", exchange: "bybit", category: "linear", status: "Trading" },
+      { id: 2, symbol: "ETHUSDT", exchange: "other", category: "linear", status: "Trading" },
+    ] } });
+    if (url.pathname === "/v1/chart/bars") {
+      const query = url.searchParams;
+      reads.push({ query, at: Date.now(), authenticated: route.request().headers()["x-platform-request"] === "1" });
+      const tf = query.get("timeframe")!;
+      const anchor = tf === "1M" ? Date.UTC(2026, 10, 1) / 1000 : tf === "1w" ? 1_796_083_200 : Math.floor(1_796_040_000 / periods[tf]!) * periods[tf]!;
+      const to = query.has("to") ? Number(query.get("to")) : anchor;
+      const from = query.has("from") ? Number(query.get("from")) : shift(to, tf, query.has("limit") ? -Number(query.get("limit")) : tf === "1M" ? -50 : -200);
+      const bars = [];
+      for (let time = from, index = 0; time < to && index < 1000; time = shift(time, tf, 1), index += 1) {
+        if (index === 80 || (!query.has("from") && time >= shift(to, tf, -4))) continue;
+        const open = 100 + index % 30; const close = open + (index % 2 ? -1 : 1);
+        bars.push({ openAt: time, closeAt: shift(time, tf, 1), open: String(open), high: String(open + 2), low: String(open - 2), close: String(close), volume: String(100 + index % 20 * 10), turnover: "20000" });
+      }
+      return route.fulfill({ json: { bars, from, to, latestAnchor: query.has("from") ? null : { closeAt: anchor }, nextCursor: null, coverage: { status: "observed_only" } } });
+    }
+    return route.fulfill({ json: {} });
+  });
+  return {
+    reads, errors, writes, indicatorRequests, failIndicators: (fail: boolean) => { indicatorFailure = fail; }, workspace: () => workspace, failWrite: () => { failNextWrite = true; },
+    conflictWrite: (authoritative?: ChartWorkspace) => { conflictNextWrite = true; conflictWorkspace = authoritative; },
+    holdNextWrite: () => { let release!: () => void; nextWriteGate = new Promise<void>((resolve) => { release = resolve; }); return release; },
+  };
+}
+const plot = (page: Page) => page.getByRole("img", { name: /Свечи и объёмы/ });
+async function canvasPixels(page: Page) {
+  return plot(page).evaluate((host) => {
+    let green = 0; let red = 0; let dark = 0; let light = 0;
+    for (const canvas of host.querySelectorAll("canvas")) {
+      const data = canvas.getContext("2d")!.getImageData(0, 0, canvas.width, canvas.height).data;
+      for (let index = 0; index < data.length; index += 4) {
+        const r = data[index]!; const g = data[index + 1]!; const b = data[index + 2]!;
+        if (data[index + 3]! < 200) continue;
+        if (g > r * 1.3 && g > b * 1.1) green += 1;
+        if (r > g * 1.3 && r > b * 1.2) red += 1;
+        if (r < 40 && g < 40 && b < 40) dark += 1;
+        if (r > 235 && g > 235 && b > 235) light += 1;
+      }
+    }
+    return { green, red, dark, light };
+  });
+}
+
+test("real Canvas colors, native drag/release, wheel debounce and theme preserve loaded context", async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 900 });
+  const { reads, errors } = await chartFixture(page);
+  await page.goto("/chart");
+  await expect.poll(async () => (await canvasPixels(page)).green).toBeGreaterThan(100);
+  await expect(page.getByText(/Свечей в кеше/)).toHaveCount(0);
+  expect(reads).toHaveLength(1); expect(reads[0]!.query.has("from")).toBe(false); expect(reads[0]!.authenticated).toBe(true);
+  await expect.poll(async () => (await canvasPixels(page)).green).toBeGreaterThan(100);
+  const darkPixels = await canvasPixels(page); expect(darkPixels.red).toBeGreaterThan(100); expect(darkPixels.dark).toBeGreaterThan(1000);
+  const rect = (await plot(page).boundingBox())!;
+  await page.mouse.move(rect.x + 200, rect.y + 140);
+  await expect(page.getByLabel("Свеча под курсором")).not.toBeEmpty();
+  await page.mouse.down(); await page.mouse.move(rect.x + 700, rect.y + 140, { steps: 12 });
+  await page.waitForTimeout(300); expect(reads).toHaveLength(1);
+  await page.mouse.up(); await expect.poll(() => reads.length).toBeGreaterThan(1);
+  const beforeWheel = reads.length;
+  await page.mouse.move(rect.x + 400, rect.y + 180);
+  const wheelStarted = Date.now();
+  for (let index = 0; index < 3; index += 1) { await page.mouse.wheel(0, 400); await page.waitForTimeout(50); }
+  expect(reads.length).toBe(beforeWheel);
+  await page.waitForTimeout(350);
+  for (const read of reads.slice(beforeWheel)) expect(read.at - wheelStarted).toBeGreaterThanOrEqual(250);
+  await expect(plot(page).locator("..")).toHaveAttribute("aria-busy", "false");
+  const beforeTheme = reads.length;
+  await page.getByLabel("Тема интерфейса").selectOption("light");
+  await expect.poll(async () => (await canvasPixels(page)).light).toBeGreaterThan(1000);
+  const lightPixels = await canvasPixels(page); expect(lightPixels.green).toBeGreaterThan(100); expect(lightPixels.red).toBeGreaterThan(100);
+  await page.waitForTimeout(300); expect(reads, reads.map((read) => read.query.toString()).join("\n")).toHaveLength(beforeTheme);
+  expect(errors).toEqual([]);
+});
+
+test("all timeframes use latest, monthly navigation is bounded and mobile selector fits viewport", async ({ page }) => {
+  await page.setViewportSize({ width: 375, height: 812 });
+  const { reads, errors } = await chartFixture(page);
+  await page.goto("/chart");
+  await expect.poll(async () => (await canvasPixels(page)).green).toBeGreaterThan(100);
+  await expect(page.getByText(/Свечей в кеше/)).toHaveCount(0);
+  await page.getByLabel("Таймфрейм", { exact: true }).selectOption("5m");
+  await expect(plot(page)).toHaveAttribute("aria-label", /5m$/);
+  await expect.poll(() => reads.at(-1)?.query.get("timeframe")).toBe("5m");
+  expect(reads.at(-1)!.query.has("from")).toBe(false);
+  await page.getByRole("button", { name: "Выбрать инструмент: BTCUSDT, bybit" }).click();
+  await page.getByLabel("Инструмент или биржа").fill("other");
+  await page.getByRole("button", { name: "ETHUSDT other · linear" }).click();
+  await expect(plot(page)).toHaveAttribute("aria-label", /ETHUSDT, other, 1m$/);
+  await expect.poll(() => reads.at(-1)?.query.get("instrumentId")).toBe("2");
+  await page.getByLabel("Таймфрейм", { exact: true }).selectOption("1M");
+  await expect.poll(() => reads.at(-1)?.query.get("timeframe")).toBe("1M");
+  expect(reads.at(-1)!.query.has("from")).toBe(false);
+  await expect.poll(async () => (await canvasPixels(page)).green).toBeGreaterThan(100);
+  const rect = (await plot(page).boundingBox())!;
+  await page.mouse.move(rect.x + 25, rect.y + 150); await page.mouse.down(); await page.mouse.move(rect.x + 290, rect.y + 150, { steps: 10 }); await page.mouse.up();
+  await expect.poll(() => reads.filter((item) => item.query.has("from") && item.query.get("timeframe") === "1M").length).toBeGreaterThan(0);
+  for (const read of reads.filter((item) => item.query.has("from") && item.query.get("timeframe") === "1M")) {
+    expect(Number(read.query.get("to")) - Number(read.query.get("from"))).toBeLessThanOrEqual(1830 * 86400);
+  }
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+  expect(errors).toEqual([]);
+});
+
+test("viewport layout and saved workspace restore per-instrument timeframe, UTC window, pins and manual Y", async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  const from = 1_796_040_000 - 60 * 1000; const to = from + 60 * 200;
+  const fixture = await chartFixture(page, { revision: 7, selectedInstrumentId: 1, pins: [{ instrumentId: 1, color: "#cc3366" }, { instrumentId: 2, color: null }], indicators: [], rsiPanelRatio: 0.25, views: {
+    1: { timeframe: "5m", from, to, priceRange: { min: 90, max: 150 } },
+    2: { timeframe: "1h", from: null, to: null, priceRange: null },
+  } });
+  await page.goto("/chart");
+  await expect.poll(async () => (await canvasPixels(page)).green).toBeGreaterThan(100);
+  expect(fixture.reads[0]!.query.get("from")).toBe(String(from)); expect(fixture.reads[0]!.query.get("to")).toBe(String(to));
+  await expect(page.getByLabel("Таймфрейм", { exact: true })).toHaveValue("5m");
+  await expect(page.getByText("Таймфрейм", { exact: true })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: /Управление графиком/ })).toHaveCount(0);
+  const actions = (await page.locator('[data-slot="app-header-actions"]').boundingBox())!;
+  expect(1440 - actions.x - actions.width).toBeLessThanOrEqual(17);
+  const bounds = (await plot(page).boundingBox())!;
+  expect(900 - bounds.y - bounds.height).toBeLessThanOrEqual(24); expect(bounds.height).toBeGreaterThan(700);
+  const sidebar = page.getByRole("complementary", { name: "Закреплённые инструменты" });
+  await sidebar.getByRole("button", { name: "Ниже BTCUSDT" }).click();
+  await expect.poll(() => fixture.workspace().pins.map((pin) => pin.instrumentId)).toEqual([2, 1]);
+  await sidebar.getByLabel("Цвет флажка BTCUSDT").evaluate((node) => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(node, "#123456");
+    node.dispatchEvent(new Event("input", { bubbles: true })); node.dispatchEvent(new Event("change", { bubbles: true }));
+  });
+  await expect.poll(() => fixture.workspace().pins.find((pin) => pin.instrumentId === 1)?.color).toBe("#123456");
+  await sidebar.getByRole("button", { name: "Убрать закрепление BTCUSDT" }).click();
+  await expect.poll(() => fixture.workspace().pins.map((pin) => pin.instrumentId)).toEqual([2]);
+  expect(fixture.workspace().views[1]?.priceRange).toEqual({ min: 90, max: 150 });
+  await page.getByRole("button", { name: "Закрепить BTCUSDT", exact: true }).click();
+  await sidebar.getByRole("button", { name: "Открыть ETHUSDT, other" }).click();
+  await expect(page.getByLabel("Таймфрейм", { exact: true })).toHaveValue("1h");
+  await sidebar.getByRole("button", { name: "Открыть BTCUSDT, bybit" }).click();
+  await expect(page.getByLabel("Таймфрейм", { exact: true })).toHaveValue("5m");
+  await expect.poll(async () => (await canvasPixels(page)).green).toBeGreaterThan(100);
+  const rect = (await plot(page).boundingBox())!;
+  await page.mouse.move(rect.x + rect.width - 20, rect.y + 180); await page.mouse.down(); await page.mouse.move(rect.x + rect.width - 20, rect.y + 230, { steps: 8 }); await page.mouse.up();
+  await expect.poll(() => JSON.stringify(fixture.workspace().views[1]?.priceRange)).not.toBe(JSON.stringify({ min: 90, max: 150 }));
+  const saved = structuredClone(fixture.workspace()); const readCount = fixture.reads.length;
+  await page.reload(); await expect.poll(() => fixture.reads.length).toBeGreaterThan(readCount);
+  await expect(page.getByLabel("Таймфрейм", { exact: true })).toHaveValue("5m");
+  const restored = fixture.reads.at(-1)!.query;
+  expect(restored.get("from")).toBe(String(saved.views[1]!.from)); expect(restored.get("to")).toBe(String(saved.views[1]!.to));
+  expect(fixture.workspace().views[1]?.priceRange).toEqual(saved.views[1]?.priceRange);
+  expect(fixture.workspace().pins).toEqual(saved.pins);
+  expect(await page.evaluate(() => document.documentElement.scrollHeight <= window.innerHeight)).toBe(true);
+  expect(fixture.errors).toEqual([]);
+});
+
+test("visible save retry, conflict reload without stale replay, and mobile watchlist", async ({ page }) => {
+  await page.setViewportSize({ width: 375, height: 812 });
+  const fixture = await chartFixture(page);
+  await page.goto("/chart"); await expect.poll(async () => (await canvasPixels(page)).green).toBeGreaterThan(100);
+  fixture.failWrite();
+  await page.getByRole("button", { name: "Закрепить BTCUSDT", exact: true }).click();
+  await expect(page.getByRole("alert")).toContainText("503");
+  await page.getByRole("button", { name: "Повторить сохранение" }).click();
+  await expect(page.getByRole("alert")).toHaveCount(0);
+  await expect.poll(() => fixture.workspace().pins.length).toBe(1);
+  await page.getByRole("button", { name: "Закреплённые инструменты", exact: true }).click();
+  const dialog = page.getByRole("dialog", { name: "Закреплённые инструменты" });
+  await expect(dialog.getByRole("button", { name: "Открыть BTCUSDT, bybit" })).toBeVisible();
+  await dialog.getByRole("button", { name: "Закрыть", exact: true }).click();
+  fixture.conflictWrite(); const writesBefore = fixture.writes.length;
+  const priorView = structuredClone(fixture.workspace().views[1]);
+  await page.getByLabel("Таймфрейм", { exact: true }).selectOption("5m");
+  await expect(page.getByRole("status").filter({ hasText: "другой вкладке" })).toBeVisible();
+  await expect(plot(page)).toHaveAttribute("aria-label", /ETHUSDT, other, 1m$/);
+  expect(fixture.writes.length).toBe(writesBefore + 1);
+  expect(fixture.workspace().views[1]).toEqual(priorView);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth && document.documentElement.scrollHeight <= window.innerHeight)).toBe(true);
+  expect(fixture.errors).toEqual([]);
+});
+
+async function indicatorPixels(page: Page) {
+  const canvas = await plot(page).evaluate((host) => {
+    let magenta = 0; let best = { cyan: 0, gapCyan: 0, height: 0 };
+    for (const canvas of host.querySelectorAll("canvas")) {
+      const { width, height } = canvas; if (!width || !height) continue;
+      const data = canvas.getContext("2d")!.getImageData(0, 0, width, height).data; let cyan = 0; let gapCyan = 0;
+      for (let index = 0; index < data.length; index += 4) {
+        if (data[index + 3]! < 200) continue;
+        const r = data[index]!; const g = data[index + 1]!; const b = data[index + 2]!;
+        if (r > 220 && g < 30 && b > 220) magenta += 1;
+        if (r < 30 && g > 220 && b > 220) {
+          cyan += 1; const x = index / 4 % width; const y = Math.floor(index / 4 / width);
+          if (x > width * 0.42 && x < width * 0.46 && y > height * 0.45 && y < height * 0.55) gapCyan += 1;
+        }
+      }
+      if (cyan > best.cyan) best = { cyan, gapCyan, height };
+    }
+    return { magenta, ...best };
+  });
+  const svg = plot(page).locator("svg[data-chart-rsi]");
+  if (!await svg.count()) return canvas;
+  // Capture the real composited element, not a separately rasterized copy of SVG markup.
+  const pixels = await svgScreenshotPixels(page, await svg.screenshot({ scale: "css" }));
+  return { magenta: canvas.magenta + pixels.magenta, cyan: pixels.cyan, gapCyan: pixels.gapCyan, height: pixels.height };
+}
+async function svgScreenshotPixels(page: Page, png: Buffer, probe?: { x: number; y: number }) {
+  return page.evaluate(async ({ base64, probe }) => {
+    const image = new Image(); image.src = `data:image/png;base64,${base64}`; await image.decode();
+    const canvas = document.createElement("canvas"); canvas.width = image.width; canvas.height = image.height;
+    const context = canvas.getContext("2d")!; context.drawImage(image, 0, 0);
+    const data = context.getImageData(0, 0, image.width, image.height).data;
+    let cyan = 0; let magenta = 0; let gapCyan = 0; let probeCyan = 0;
+    for (let index = 0; index < data.length; index += 4) {
+      if (data[index + 3]! < 200) continue;
+      const r = data[index]!; const g = data[index + 1]!; const b = data[index + 2]!;
+      if (r > 220 && g < 30 && b > 220) magenta += 1;
+      if (r < 30 && g > 220 && b > 220) {
+        const x = index / 4 % image.width; const y = Math.floor(index / 4 / image.width); cyan += 1;
+        if (x > image.width * 0.42 && x < image.width * 0.46 && y > image.height * 0.45 && y < image.height * 0.55) gapCyan += 1;
+        if (probe && Math.abs(x - probe.x) <= 3 && Math.abs(y - probe.y) <= 3) probeCyan += 1;
+      }
+    }
+    return { cyan, magenta, gapCyan, probeCyan, width: image.width, height: image.height };
+  }, { base64: png.toString("base64"), probe });
+}
+const nativeSeparators = (page: Page) => plot(page).locator('div[style*="row-resize"][style*="absolute"]');
+
+test("server rays, real RSI gap/width 5, native price-RSI resize and style changes preserve loaded navigation", async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 }); const fixture = await chartFixture(page);
+  await page.goto("/chart"); await expect.poll(async () => (await canvasPixels(page)).green).toBeGreaterThan(100);
+  await page.getByRole("button", { name: "Индикаторы", exact: true }).click();
+  const dialog = page.getByRole("dialog", { name: "Индикаторы", exact: true });
+  await dialog.getByRole("button", { name: "Добавить Экстремум" }).click();
+  await expect.poll(() => fixture.indicatorRequests.length).toBe(1);
+  const pivot = dialog.getByRole("region", { name: "Экстремум 1", exact: true });
+  await pivot.getByLabel("Цвет линии", { exact: true }).fill("#ff00ff"); await pivot.getByLabel("Толщина, px").fill("5"); await pivot.getByRole("button", { name: "Применить Экстремум 1" }).click();
+  await dialog.getByRole("button", { name: "Добавить RSI" }).click(); await expect.poll(() => fixture.indicatorRequests.length).toBe(2);
+  const rsi = dialog.getByRole("region", { name: "RSI 2", exact: true }); await rsi.getByLabel("Цвет линии", { exact: true }).fill("#00ffff"); await rsi.getByLabel("Толщина, px").fill("5"); await rsi.getByRole("button", { name: "Применить RSI 2" }).click();
+  for (const checkbox of await rsi.getByRole("checkbox").all()) await expect(checkbox).toBeDisabled();
+  await dialog.getByRole("button", { name: "Закрыть", exact: true }).click();
+  await expect.poll(async () => (await indicatorPixels(page)).magenta).toBeGreaterThan(1000);
+  await expect.poll(async () => (await indicatorPixels(page)).cyan).toBeGreaterThan(1000);
+  expect((await indicatorPixels(page)).gapCyan).toBe(0); expect(fixture.indicatorRequests.every((request) => request.authenticated)).toBe(true);
+  expect(fixture.indicatorRequests.at(-1)!.scope.asOf).toBe(1_796_040_000);
+  expect(fixture.indicatorRequests.at(-1)!.instances.every((instance) => !("presentation" in instance))).toBe(true);
+  await expect(plot(page).locator("..")).toHaveAttribute("aria-busy", "false");
+  const count = fixture.indicatorRequests.length; const reads = fixture.reads.length; const writes = fixture.writes.length;
+  await expect(nativeSeparators(page)).toHaveCount(2);
+  const divider = (await nativeSeparators(page).first().boundingBox())!; const before = (await indicatorPixels(page)).height;
+  await page.mouse.move(divider.x + 150, divider.y + divider.height / 2); await page.mouse.down(); await page.mouse.move(divider.x + 150, divider.y - 60, { steps: 8 });
+  await page.waitForTimeout(300); expect(fixture.reads).toHaveLength(reads); expect(fixture.indicatorRequests).toHaveLength(count); expect(fixture.writes).toHaveLength(writes);
+  await page.mouse.up(); await expect.poll(async () => (await indicatorPixels(page)).height).toBeGreaterThan(before + 20);
+  await expect.poll(() => fixture.writes.length).toBe(writes + 1);
+  expect(fixture.writes.at(-1)!.operation.kind).toBe("rsiPanelRatio");
+  await page.waitForTimeout(300); expect(fixture.reads).toHaveLength(reads); expect(fixture.indicatorRequests).toHaveLength(count); expect(fixture.writes).toHaveLength(writes + 1);
+  const volumeDivider = (await nativeSeparators(page).nth(1).boundingBox())!; const height = (await indicatorPixels(page)).height;
+  await page.mouse.move(volumeDivider.x + 100, volumeDivider.y + 4); await page.mouse.down(); await page.mouse.move(volumeDivider.x + 100, volumeDivider.y - 40, { steps: 4 }); await page.mouse.up(); await page.waitForTimeout(250);
+  expect((await indicatorPixels(page)).height).toBe(height);
+  await page.getByLabel("Тема интерфейса").selectOption("light"); await page.waitForTimeout(300); expect(fixture.reads).toHaveLength(reads); expect(fixture.indicatorRequests).toHaveLength(count);
+  await page.getByRole("button", { name: "Индикаторы", exact: true }).click(); await rsi.getByRole("button", { name: "Скрыть RSI 2" }).click(); await dialog.getByRole("button", { name: "Закрыть", exact: true }).click();
+  await expect(nativeSeparators(page)).toHaveCount(0);
+  await page.getByRole("button", { name: "Индикаторы", exact: true }).click(); await rsi.getByRole("button", { name: "Показать RSI 2" }).click(); await dialog.getByRole("button", { name: "Закрыть", exact: true }).click();
+  await expect(nativeSeparators(page)).toHaveCount(2); await expect.poll(async () => (await indicatorPixels(page)).cyan).toBeGreaterThan(1000);
+  expect(fixture.indicatorRequests).toHaveLength(count);
+  await page.getByLabel("Таймфрейм", { exact: true }).selectOption("5m"); await expect.poll(() => fixture.indicatorRequests.at(-1)?.scope.timeframe).toBe("5m");
+  await expect.poll(async () => (await indicatorPixels(page)).magenta).toBeGreaterThan(1000); expect(fixture.errors).toEqual([]);
+});
+
+test("indicator failures are visible and retryable without blocking candle navigation", async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 900 }); const fixture = await chartFixture(page); fixture.failIndicators(true);
+  await page.goto("/chart"); await expect.poll(async () => (await canvasPixels(page)).green).toBeGreaterThan(100);
+  await page.getByRole("button", { name: "Индикаторы", exact: true }).click(); const dialog = page.getByRole("dialog", { name: "Индикаторы", exact: true });
+  await dialog.getByRole("button", { name: "Добавить RSI" }).click(); await dialog.getByRole("button", { name: "Закрыть", exact: true }).click();
+  await expect(page.getByRole("alert")).toContainText("indicator_resource_limit");
+  const count = fixture.reads.length; const rect = (await plot(page).boundingBox())!;
+  await page.mouse.move(rect.x + 150, rect.y + 100); await page.mouse.down(); await page.mouse.move(rect.x + 650, rect.y + 100, { steps: 8 }); await page.waitForTimeout(250); expect(fixture.reads).toHaveLength(count);
+  await page.mouse.up(); await expect.poll(() => fixture.reads.length).toBeGreaterThan(count);
+  await expect(page.getByRole("alert")).toContainText("indicator_resource_limit");
+  fixture.failIndicators(false); await page.getByRole("button", { name: "Повторить индикаторы" }).click(); await expect(page.getByRole("alert")).toHaveCount(0);
+  await expect(page.getByLabel("Состояние индикаторов")).toContainText("готов"); expect(fixture.errors).toEqual([]);
+});
+
+const savedRsi = (instanceId: string, length: number, color = "#00ffff"): ChartIndicator => ({
+  computation: { instanceId, definitionId: "rsi-wilder", version: 1, params: { length } }, visible: true,
+  presentation: { color, width: 2, lineStyle: "solid", overbought: 70, oversold: 30 },
+});
+const indicatorWorkspace = (indicators: ChartIndicator[]): ChartWorkspace => ({ revision: 7, selectedInstrumentId: 1, pins: [], views: {}, indicators, rsiPanelRatio: 0.25 });
+async function openIndicators(page: Page) {
+  await page.getByRole("button", { name: "Индикаторы", exact: true }).click();
+  const dialog = page.getByRole("dialog", { name: "Индикаторы", exact: true });
+  await expect(dialog.getByRole("button", { name: "Добавить RSI" })).toBeEnabled();
+  return dialog;
+}
+async function renderedRsiRatio(page: Page) {
+  const price = (await plot(page).boundingBox())!;
+  const first = (await nativeSeparators(page).first().boundingBox())!;
+  const last = (await nativeSeparators(page).nth(1).boundingBox())!;
+  const priceHeight = first.y + 4 - price.y; // Native handle begins four pixels before the 1px separator.
+  const rsiHeight = last.y - first.y - 1;
+  return rsiHeight / (priceHeight + rsiHeight);
+}
+
+for (const width of [1440, 375]) test(`workspace indicators, hidden independent instances and final RSI ratio survive reload at ${width}px`, async ({ page }) => {
+  await page.setViewportSize({ width, height: width === 375 ? 812 : 900 });
+  const initial = indicatorWorkspace([savedRsi("saved-rsi-one", 14), savedRsi("saved-rsi-two", 28, "#aa77bb")]);
+  const fixture = await chartFixture(page, initial);
+  await page.goto("/chart"); await expect.poll(() => fixture.indicatorRequests.length).toBe(1);
+  await expect(plot(page).locator("..")).toHaveAttribute("aria-busy", "false");
+  expect(fixture.writes.filter(({ operation }) => operation.kind === "indicators" || operation.kind === "rsiPanelRatio")).toHaveLength(0);
+  const dialog = await openIndicators(page);
+  await expect(dialog).toContainText("Сохраняются в вашем рабочем месте");
+  const first = dialog.getByRole("region", { name: "RSI 1", exact: true });
+  await first.getByLabel("Толщина, px").fill("5"); await first.getByLabel("Тип линии").selectOption("dotted");
+  await first.getByLabel("Перекупленность").fill("75.5"); await first.getByLabel("Перепроданность").fill("24.5");
+  await first.getByRole("button", { name: "Применить RSI 1" }).click();
+  await expect.poll(() => fixture.workspace().indicators[0]!.presentation.width).toBe(5);
+  await dialog.getByRole("region", { name: "RSI 2", exact: true }).getByRole("button", { name: "Скрыть RSI 2" }).click();
+  await expect.poll(() => fixture.workspace().indicators[1]!.visible).toBe(false);
+  await dialog.getByRole("button", { name: "Закрыть", exact: true }).click();
+  await expect.poll(async () => (await indicatorPixels(page)).cyan).toBeGreaterThan(1000);
+  const writes = fixture.writes.length; const computations = fixture.indicatorRequests.length; const reads = fixture.reads.length;
+  const divider = (await nativeSeparators(page).first().boundingBox())!;
+  await page.mouse.move(divider.x + 120, divider.y + 4); await page.mouse.down(); await page.mouse.move(divider.x + 120, divider.y - 45, { steps: 6 });
+  await page.waitForTimeout(250); expect(fixture.writes).toHaveLength(writes); expect(fixture.indicatorRequests).toHaveLength(computations);
+  await page.mouse.up(); await expect.poll(() => fixture.workspace().rsiPanelRatio).toBeGreaterThan(0.28);
+  await expect.poll(() => fixture.writes.length).toBe(writes + 1);
+  expect(fixture.writes.at(-1)!.operation.kind).toBe("rsiPanelRatio");
+  await page.waitForTimeout(250); expect(fixture.indicatorRequests).toHaveLength(1); expect(fixture.reads).toHaveLength(reads);
+  const saved = structuredClone(fixture.workspace()); const writesBeforeReload = fixture.writes.length;
+  expect(saved.indicators.map((item) => item.computation.instanceId)).toEqual(["saved-rsi-one", "saved-rsi-two"]);
+  await page.reload(); await expect.poll(() => fixture.indicatorRequests.length).toBe(2);
+  await expect(plot(page).locator("..")).toHaveAttribute("aria-busy", "false");
+  await expect.poll(async () => (await indicatorPixels(page)).cyan).toBeGreaterThan(1000);
+  expect(await renderedRsiRatio(page)).toBeCloseTo(saved.rsiPanelRatio, 2);
+  expect(fixture.indicatorRequests.at(-1)!.instances).toEqual([saved.indicators[0]!.computation]);
+  const restored = await openIndicators(page);
+  const restoredFirst = restored.getByRole("region", { name: "RSI 1", exact: true });
+  await expect(restoredFirst.getByRole("spinbutton", { name: "Период RSI", exact: true })).toHaveValue("14"); await expect(restoredFirst.getByLabel("Цвет линии", { exact: true })).toHaveValue("#00ffff");
+  await expect(restoredFirst.getByLabel("Толщина, px")).toHaveValue("5"); await expect(restoredFirst.getByLabel("Тип линии")).toHaveValue("dotted");
+  await expect(restoredFirst.getByLabel("Перекупленность")).toHaveValue("75.5"); await expect(restoredFirst.getByLabel("Перепроданность")).toHaveValue("24.5");
+  const hidden = restored.getByRole("region", { name: "RSI 2", exact: true });
+  await expect(hidden.getByRole("spinbutton", { name: "Период RSI", exact: true })).toHaveValue("28"); await expect(hidden.getByLabel("Цвет линии", { exact: true })).toHaveValue("#aa77bb"); await expect(hidden.getByRole("button", { name: "Показать RSI 2" })).toBeVisible();
+  await restored.getByRole("button", { name: "Закрыть", exact: true }).click();
+  expect(fixture.workspace()).toEqual(saved); expect(fixture.writes).toHaveLength(writesBeforeReload);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth && document.documentElement.scrollHeight <= window.innerHeight)).toBe(true);
+  expect(fixture.errors).toEqual([]);
+});
+
+for (const firstAddress of ["indicators", "rsiPanelRatio"] as const) test(`workspace conflict on ${firstAddress} replaces both optimistic addresses without replay`, async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 }); const fixture = await chartFixture(page, indicatorWorkspace([savedRsi("same-rsi-id", 14)]));
+  await page.goto("/chart"); await expect.poll(async () => (await indicatorPixels(page)).cyan).toBeGreaterThan(1000);
+  await expect(plot(page).locator("..")).toHaveAttribute("aria-busy", "false");
+  const authoritative = { ...structuredClone(fixture.workspace()), revision: fixture.workspace().revision + 5, indicators: [{ ...savedRsi("same-rsi-id", 50), presentation: { color: "#00ffff", width: 4, lineStyle: "solid" as const, overbought: 80, oversold: 20 } }], rsiPanelRatio: 0.42 };
+  const writes = fixture.writes.length; const computations = fixture.indicatorRequests.length;
+  fixture.conflictWrite(authoritative); const release = fixture.holdNextWrite();
+  const editStyle = async () => {
+    const dialog = await openIndicators(page); const card = dialog.getByRole("region", { name: "RSI 1", exact: true });
+    await card.getByLabel("Цвет линии", { exact: true }).fill("#ff00ff"); await card.getByLabel("Толщина, px").fill("5"); await card.getByRole("button", { name: "Применить RSI 1" }).click();
+    await dialog.getByRole("button", { name: "Закрыть", exact: true }).click();
+  };
+  const resize = async () => {
+    const divider = (await nativeSeparators(page).first().boundingBox())!;
+    await page.mouse.move(divider.x + 120, divider.y + 4); await page.mouse.down(); await page.mouse.move(divider.x + 120, divider.y - 40, { steps: 6 }); await page.mouse.up();
+  };
+  try {
+    if (firstAddress === "indicators") { await editStyle(); await resize(); } else { await resize(); await editStyle(); }
+    await expect.poll(() => fixture.writes.length).toBe(writes + 1); expect(fixture.writes.at(-1)!.operation.kind).toBe(firstAddress);
+    await expect.poll(async () => (await indicatorPixels(page)).magenta).toBeGreaterThan(1000);
+    expect(await renderedRsiRatio(page)).toBeGreaterThan(0.27);
+    expect(fixture.workspace().indicators[0]!.presentation.color).toBe("#00ffff"); expect(fixture.workspace().rsiPanelRatio).toBe(0.25);
+    expect(fixture.indicatorRequests).toHaveLength(computations);
+    const stale = await openIndicators(page); await expect(stale.getByLabel("Цвет линии", { exact: true })).toHaveValue("#ff00ff");
+  } finally { release(); }
+  await expect(page.getByRole("status").filter({ hasText: "другой вкладке" })).toBeVisible();
+  await expect(page.getByRole("dialog", { name: "Индикаторы", exact: true })).toHaveCount(0);
+  await expect.poll(() => fixture.indicatorRequests.at(-1)?.instances[0]?.params).toEqual({ length: 50 });
+  await expect.poll(async () => (await indicatorPixels(page)).cyan).toBeGreaterThan(1000);
+  expect(await renderedRsiRatio(page)).toBeCloseTo(0.42, 2);
+  const restored = await openIndicators(page); const card = restored.getByRole("region", { name: "RSI 1", exact: true });
+  await expect(card.getByRole("spinbutton", { name: "Период RSI", exact: true })).toHaveValue("50"); await expect(card.getByLabel("Цвет линии", { exact: true })).toHaveValue("#00ffff"); await expect(card.getByLabel("Толщина, px")).toHaveValue("4");
+  await restored.getByRole("button", { name: "Закрыть", exact: true }).click();
+  await page.waitForTimeout(300); expect(fixture.workspace()).toEqual(authoritative); expect(fixture.writes).toHaveLength(writes + 1);
+  expect(fixture.errors).toEqual([]);
+});
+
+test("retained SVG RSI is composited, aligned through pan/both zoom anchors/resize/DPR and never owns input or stale panes", async ({ page }) => {
+  test.setTimeout(60_000);
+  await page.setViewportSize({ width: 1440, height: 900 });
+  const colors = ["#00ffff", "#ff00ff", "#ffff00", "#00ff00", "#ff8800"];
+  const styles = ["solid", "dashed", "dotted", "solid", "dashed"] as const;
+  const settings = colors.map((color, index): ChartIndicator => ({ ...savedRsi(`svg-${index}`, 10 + index, color), presentation: { color, width: 5 - index, lineStyle: styles[index]!, overbought: 70, oversold: 30 } }));
+  const fixture = await chartFixture(page, indicatorWorkspace(settings), (response) => {
+    const levels = [["20.12345678", "80.87654321"], ["40", "60"], ["50", "50"], ["10", "90"], ["35", "65"]];
+    response.instances.forEach((instance, index) => { instance.values = instance.values.map((point, position) => point.value === null ? point : { ...point, value: levels[index]![position < 80 ? 0 : 1]! }); });
+  });
+  const svg = plot(page).locator("svg[data-chart-rsi]"); const stages: unknown[] = [];
+  const aligned = async (stage: string) => {
+    await expect(plot(page).locator("..")).toHaveAttribute("aria-busy", "false"); await expect(svg).toHaveCount(1); await expect(svg.locator("path")).toHaveCount(5);
+    const geometry = await svg.evaluate((node) => {
+      const root = node as SVGSVGElement; const path = root.querySelector("path")!; const matrix = path.transform.baseVal.consolidate()!.matrix;
+      const box = root.getBoundingClientRect(); const base = root.previousElementSibling as HTMLCanvasElement; const top = root.nextElementSibling as HTMLCanvasElement;
+      const baseBox = base.getBoundingClientRect();
+      const vertices = [...path.getAttribute("d")!.matchAll(/([ML])([-+\d.e]+) ([-+\d.e]+)/g)].map((match) => ({ kind: match[1], logical: Number(match[2]), value: Number(match[3]) }));
+      const point = vertices.find((point) => point.kind === "L" && matrix.a * point.logical + matrix.e > box.width * 0.2 && matrix.a * point.logical + matrix.e < box.width * 0.7)!;
+      const sample = { x: matrix.a * point.logical + matrix.e, y: matrix.d * point.value + matrix.f, logical: point.logical, value: point.value };
+      const data = base.getContext("2d")!.getImageData(0, 0, base.width, base.height).data;
+      const rows = new Uint32Array(base.height);
+      // The final orange instance owns the overlapping native 30/70 threshold strokes.
+      for (let index = 0; index < data.length; index += 4) if (data[index]! > 220 && data[index + 1]! > 100 && data[index + 1]! < 170 && data[index + 2]! < 40 && data[index + 3]! > 200) rows[Math.floor(index / 4 / base.width)]! += 1;
+      const peak = (from: number, to: number) => { let best = Math.floor(base.height * from); for (let y = best; y < base.height * to; y += 1) if (rows[y]! > rows[best]!) best = y; return (best + 0.5) * box.height / base.height; };
+      const y70 = peak(0.2, 0.4); const y30 = peak(0.6, 0.8); const nativeScale = (y70 - y30) / 40; const nativeZero = y30 - nativeScale * 30;
+      return {
+        sample, width: box.width, height: box.height, matrix: [matrix.a, matrix.b, matrix.c, matrix.d, matrix.e, matrix.f],
+        alignedToBase: Math.max(Math.abs(box.x - baseBox.x), Math.abs(box.y - baseBox.y), Math.abs(box.width - baseBox.width), Math.abs(box.height - baseBox.height)),
+        nativeYError: Math.abs(nativeZero + nativeScale * point.value - sample.y),
+        hitTop: document.elementFromPoint(box.x + sample.x, box.y + sample.y) === top,
+        x: box.x, y: box.y, dpr: devicePixelRatio, bitmapRatio: base.height / box.height,
+        gapMoves: vertices.filter((point) => point.kind === "M").length,
+        paths: [...root.querySelectorAll("path")].map((path) => ({ stroke: path.getAttribute("stroke"), width: path.getAttribute("stroke-width"), dash: path.getAttribute("stroke-dasharray"), effect: path.getAttribute("vector-effect") })),
+      };
+    });
+    expect(geometry.alignedToBase).toBeLessThan(0.01); expect(geometry.nativeYError).toBeLessThan(1.5); expect(geometry.hitTop).toBe(true);
+    expect(geometry.paths.map((path) => path.stroke)).toEqual(colors); expect(geometry.paths.map((path) => path.width)).toEqual(["5", "4", "3", "2", "1"]);
+    expect(geometry.paths.map((path) => path.dash)).toEqual(["none", "16 12", "3 6", "none", "4 3"]); expect(geometry.paths.every((path) => path.effect === "non-scaling-stroke")).toBe(true);
+    const png = await svg.screenshot({ path: test.info().outputPath(`svg-${stage}.png`), scale: "css" });
+    const pixels = await svgScreenshotPixels(page, png, geometry.sample); expect(pixels.probeCyan).toBeGreaterThan(8);
+    const origin = fixture.indicatorRequests.at(-1)!.scope.from;
+    const time = new Intl.DateTimeFormat("ru-RU", { timeZone: "Europe/Berlin", hour: "2-digit", minute: "2-digit", hour12: false }).format(new Date((origin + geometry.sample.logical * 60) * 1000));
+    await page.mouse.move(geometry.x + geometry.sample.x, geometry.y + geometry.sample.y);
+    await expect(page.getByLabel("Свеча под курсором")).toContainText(time); await expect(page.getByLabel("Свеча под курсором")).toContainText(String(geometry.sample.value));
+    stages.push({ stage, ...geometry, pixels }); return geometry;
+  };
+  await page.goto("/chart"); const initial = await aligned("initial"); expect(initial.gapMoves).toBe(2);
+  expect((await indicatorPixels(page)).gapCyan).toBe(0);
+  const before = JSON.stringify(fixture.workspace().views[1]);
+  await page.mouse.move(initial.x + initial.width * 0.5, initial.y + initial.height * 0.5); await page.mouse.down();
+  await page.mouse.move(initial.x + initial.width * 0.5 + 45, initial.y + initial.height * 0.5, { steps: 6 }); await page.mouse.up();
+  await expect.poll(() => JSON.stringify(fixture.workspace().views[1])).not.toBe(before); await aligned("pan");
+  for (const control of [false, true]) {
+    const rect = (await svg.boundingBox())!; await page.mouse.move(rect.x + rect.width * 0.6, rect.y + rect.height * 0.5);
+    if (control) await page.keyboard.down("Control");
+    try { await page.mouse.wheel(0, -60); } finally { if (control) await page.keyboard.up("Control"); }
+    await page.waitForTimeout(350); await aligned(control ? "cursor-zoom" : "right-zoom");
+  }
+  await page.setViewportSize({ width: 1280, height: 820 }); await aligned("viewport-resize");
+  const divider = (await nativeSeparators(page).first().boundingBox())!;
+  await page.mouse.move(divider.x + 120, divider.y + 4); await page.mouse.down(); await page.mouse.move(divider.x + 120, divider.y - 35, { steps: 6 }); await page.mouse.up(); await aligned("pane-resize");
+  // Mid-session CDP DPR override does not necessarily change fancy-canvas's
+  // devicePixelContentBoxSize. The fresh-context DPR=2 test below covers this axis.
+  stages.push({ stage: "mid-session-dpr", status: "HARNESS_LIMITATION", replacement: "fresh-context DPR=2 test" });
+  const dialog = await openIndicators(page);
+  for (let index = 1; index <= 5; index += 1) await dialog.getByRole("button", { name: `Скрыть RSI ${index}`, exact: true }).click();
+  await dialog.getByRole("button", { name: "Закрыть", exact: true }).click(); await expect(svg).toHaveCount(0); await expect(nativeSeparators(page)).toHaveCount(0);
+  const show = await openIndicators(page); for (let index = 1; index <= 5; index += 1) await show.getByRole("button", { name: `Показать RSI ${index}`, exact: true }).click();
+  await show.getByRole("button", { name: "Закрыть", exact: true }).click(); await aligned("show");
+  await page.getByRole("link", { name: "Настройки", exact: true }).click(); await expect(svg).toBeHidden();
+  await page.getByRole("link", { name: "График", exact: true }).click(); await aligned("route-reuse");
+  await page.getByRole("button", { name: "Выйти", exact: true }).click(); await expect(page.locator("svg[data-chart-rsi]")).toHaveCount(0);
+  expect(fixture.errors).toEqual([]); console.log(`CHART_SVG_CORRECTNESS ${JSON.stringify({ stages, disposal: "PASS", errors: fixture.errors })}`);
+});
+
+test("retained SVG RSI preserves composited width and alignment in a fresh DPR 2 context", async ({ browser }) => {
+  const context = await browser.newContext({ viewport: { width: 1280, height: 820 }, deviceScaleFactor: 2 });
+  try {
+    const page = await context.newPage(); const setting = savedRsi("fresh-dpr-2", 14); setting.presentation.width = 5;
+    const fixture = await chartFixture(page, indicatorWorkspace([setting])); await page.goto("/chart");
+    const svg = plot(page).locator("svg[data-chart-rsi]"); await expect(svg).toHaveCount(1); await expect(svg.locator("path")).toHaveCount(1);
+    const geometry = await svg.evaluate((node) => {
+      const root = node as SVGSVGElement; const path = root.querySelector("path")!; const matrix = path.transform.baseVal.consolidate()!.matrix;
+      const box = root.getBoundingClientRect(); const base = (root.previousElementSibling as HTMLCanvasElement).getBoundingClientRect();
+      return { dpr: devicePixelRatio, width: box.width, height: box.height, xError: box.x - base.x, yError: box.y - base.y, widthError: box.width - base.width, heightError: box.height - base.height,
+        sample: { x: matrix.a * 40 + matrix.e, y: matrix.d * 20.12345678 + matrix.f }, strokeWidth: path.getAttribute("stroke-width"), effect: path.getAttribute("vector-effect") };
+    });
+    expect(geometry.dpr).toBe(2); expect(geometry.strokeWidth).toBe("5"); expect(geometry.effect).toBe("non-scaling-stroke");
+    for (const error of [geometry.xError, geometry.yError, geometry.widthError, geometry.heightError]) expect(Math.abs(error)).toBeLessThan(0.01);
+    const device = await svgScreenshotPixels(page, await svg.screenshot({ path: test.info().outputPath("svg-fresh-dpr-2-device.png"), scale: "device" }), { x: geometry.sample.x * 2, y: geometry.sample.y * 2 });
+    expect(Math.abs(device.width - geometry.width * 2)).toBeLessThanOrEqual(2); expect(device.probeCyan).toBeGreaterThan(8);
+    expect(fixture.errors).toEqual([]); console.log(`CHART_SVG_DPR2 ${JSON.stringify({ geometry, device, errors: fixture.errors })}`);
+    await page.getByRole("button", { name: "Выйти", exact: true }).click(); await expect(page.locator("svg[data-chart-rsi]")).toHaveCount(0);
+  } finally { await context.close(); }
+});

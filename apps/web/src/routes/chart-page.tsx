@@ -1,0 +1,168 @@
+import { useCallback, useEffect, useRef, useState, type RefObject } from "react";
+import { ArrowDown, ArrowUp, ChevronDown, Flag, List, Pin, Plus, RotateCcw, Search, X } from "lucide-react";
+import { Alert } from "../components/ui/alert";
+import { Button } from "../components/ui/button";
+import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, DialogTrigger } from "../components/ui/dialog";
+import { EmptyState } from "../components/ui/empty-state";
+import { Field } from "../components/ui/field";
+import { Input } from "../components/ui/input";
+import { Select } from "../components/ui/select";
+import { ChartAdapter, type ChartStatus } from "../lib/chart-adapter";
+import { CHART_TIMEFRAMES, MAX_VISIBLE_BUCKETS, type ChartTimeframe } from "../lib/chart-api";
+import type { ChartIndicator } from "../lib/chart-indicators";
+import { useChartWorkspace, type ChartPin, type ChartViewport, type ChartWorkspaceView } from "../lib/chart-workspace";
+import { fetchPlatform, type PlatformState } from "../lib/platform-api";
+import type { CatalogInstrument } from "./instrument-picker";
+import { useRouteActive } from "./route-active";
+import { ChartIndicatorsDialog } from "./chart-indicators-dialog";
+
+function ChartInstrumentPicker({ instruments, selected, onSelect, add = false }: { instruments: CatalogInstrument[]; selected: CatalogInstrument | undefined; onSelect: (instrument: CatalogInstrument) => void; add?: boolean }) {
+  const [open, setOpen] = useState(false);
+  const [search, setSearch] = useState("");
+  const query = search.trim().toLocaleLowerCase();
+  const matches = instruments.filter((instrument) => `${instrument.symbol} ${instrument.exchange} ${instrument.category}`.toLocaleLowerCase().includes(query));
+  return <Dialog open={open} onOpenChange={(next) => { setOpen(next); if (!next) setSearch(""); }}>
+    <DialogTrigger asChild><Button variant={add ? "ghost" : "outline"} size="sm" className="max-w-full min-w-0 shrink gap-1.5 px-2" aria-label={add ? "Добавить инструмент в закреплённые" : `Выбрать инструмент: ${selected?.symbol ?? "не выбран"}, ${selected?.exchange ?? ""}`}>
+      {add ? <><Plus className="size-3.5" aria-hidden="true" />Добавить</> : <><span className="min-w-0 truncate font-semibold">{selected?.symbol ?? "Инструмент"}</span><span className="text-xs text-muted-foreground">{selected?.exchange}</span><ChevronDown className="size-3 shrink-0" aria-hidden="true" /></>}
+    </Button></DialogTrigger>
+    <DialogContent>
+      <DialogHeader><DialogTitle>{add ? "Добавить закреплённый инструмент" : "Выбор инструмента"}</DialogTitle><DialogDescription>Инструменты сохранённого каталога, с указанием биржи и категории.</DialogDescription></DialogHeader>
+      <Field label="Инструмент или биржа">{(control) => <Input type="search" maxLength={100} value={search} onChange={(event) => setSearch(event.target.value)} {...control} />}</Field>
+      <div className="grid max-h-80 gap-1 overflow-y-auto" aria-label="Инструменты">
+        {matches.slice(0, 100).map((instrument) => <Button key={instrument.id} variant={instrument.id === selected?.id ? "outline" : "ghost"} className="h-auto justify-between gap-3 py-2 text-left" onClick={() => { onSelect(instrument); setOpen(false); setSearch(""); }}>
+          <span className="font-medium">{instrument.symbol}</span><span className="text-xs text-muted-foreground">{instrument.exchange} · {instrument.category}</span>
+        </Button>)}
+        {matches.length === 0 && <p className="py-6 text-center text-muted-foreground"><Search className="mx-auto mb-2 size-5" aria-hidden="true" />Инструменты не найдены</p>}
+      </div>
+      {matches.length > 100 && <p className="text-xs text-muted-foreground">Первые 100 из {matches.length}. Уточните поиск.</p>}
+    </DialogContent>
+  </Dialog>;
+}
+
+function ChartWatchlist({ instruments, selectedId, pins, onPins, onSelect }: { instruments: CatalogInstrument[]; selectedId: number | undefined; pins: ChartPin[]; onPins: (pins: ChartPin[]) => void; onSelect: (instrument: CatalogInstrument) => void }) {
+  function reorder(index: number, direction: number) {
+    const next = [...pins]; const target = index + direction;
+    if (target < 0 || target >= next.length) return;
+    [next[index], next[target]] = [next[target]!, next[index]!]; onPins(next);
+  }
+  return <div className="flex min-h-0 min-w-0 flex-1 flex-col gap-2">
+    <div className="flex shrink-0 items-center justify-between gap-1"><h2 className="text-xs font-medium">Закреплённые</h2><ChartInstrumentPicker instruments={instruments} selected={undefined} add onSelect={(instrument) => { if (!pins.some((pin) => pin.instrumentId === instrument.id)) onPins([...pins, { instrumentId: instrument.id, color: null }]); }} /></div>
+    <ol aria-label="Закреплённые инструменты" className="min-h-0 flex-1 space-y-1 overflow-y-auto">
+      {pins.map((pin, index) => {
+        const instrument = instruments.find((item) => item.id === pin.instrumentId);
+        const name = instrument?.symbol ?? `#${pin.instrumentId}`;
+        return <li key={pin.instrumentId} className="rounded-md border border-input/40 p-1.5">
+          <div className="flex min-w-0 items-center gap-1.5">
+            <Flag aria-hidden="true" className="size-3.5 shrink-0" fill={pin.color ?? "none"} stroke={pin.color ?? "currentColor"} />
+            <Button variant="navigation" size="sm" className="h-auto min-w-0 flex-1 flex-col items-start gap-0 px-1 py-1 text-left" aria-current={selectedId === pin.instrumentId ? "true" : undefined} aria-label={`Открыть ${name}, ${instrument?.exchange ?? "недоступен"}`} disabled={!instrument} onClick={() => { if (instrument) onSelect(instrument); }}>
+              <span className="max-w-full truncate text-xs font-semibold">{name}</span><span className="text-[10px] text-muted-foreground">{instrument ? `${instrument.exchange} · ${instrument.category}` : "Нет в каталоге"}{selectedId === pin.instrumentId ? " · выбран" : ""}</span>
+            </Button>
+            <Button variant="ghost" size="icon" className="size-6" aria-label={`Убрать закрепление ${name}`} onClick={() => onPins(pins.filter((item) => item.instrumentId !== pin.instrumentId))}><X aria-hidden="true" className="size-3" /></Button>
+          </div>
+          <div className="flex items-center justify-end gap-1">
+            <Input type="color" aria-label={`Цвет флажка ${name}`} title={`Цвет флажка ${name}`} value={pin.color?.length === 4 ? `#${pin.color.slice(1).split("").map((part) => part + part).join("")}` : pin.color ?? "#888888"} className="h-6 w-7 cursor-pointer p-0.5" onChange={(event) => onPins(pins.map((item) => item.instrumentId === pin.instrumentId ? { ...item, color: event.target.value } : item))} />
+            <Button variant="ghost" size="sm" className="h-6 px-1 text-[10px]" disabled={pin.color === null} aria-label={`Снять флажок ${name}`} onClick={() => onPins(pins.map((item) => item.instrumentId === pin.instrumentId ? { ...item, color: null } : item))}>Без цвета</Button>
+            <Button variant="ghost" size="icon" className="size-6" disabled={index === 0} aria-label={`Выше ${name}`} onClick={() => reorder(index, -1)}><ArrowUp aria-hidden="true" className="size-3" /></Button>
+            <Button variant="ghost" size="icon" className="size-6" disabled={index === pins.length - 1} aria-label={`Ниже ${name}`} onClick={() => reorder(index, 1)}><ArrowDown aria-hidden="true" className="size-3" /></Button>
+          </div>
+        </li>;
+      })}
+    </ol>
+    {pins.length === 0 && <p className="text-xs text-muted-foreground">Добавьте инструмент. Удаление закрепления не удаляет его историю или сохранённый вид.</p>}
+  </div>;
+}
+
+function CandleChart({ instrument, timeframe, savedView, controlsRef, onViewChange, indicators, indicatorRatio, onIndicatorRatioChange }: { instrument: CatalogInstrument; timeframe: ChartTimeframe; savedView: ChartWorkspaceView | undefined; controlsRef: RefObject<ChartAdapter | null>; onViewChange: (instrumentId: number, timeframe: ChartTimeframe, view: ChartViewport) => void; indicators: ChartIndicator[]; indicatorRatio: number; onIndicatorRatioChange: (ratio: number) => void }) {
+  const active = useRouteActive();
+  const host = useRef<HTMLDivElement>(null);
+  const tooltip = useRef<HTMLDivElement>(null);
+  const [initialView] = useState(() => savedView?.from !== null && savedView?.from !== undefined && savedView.to !== null ? { from: savedView.from, to: savedView.to, priceRange: savedView.priceRange } : undefined);
+  const [status, setStatus] = useState<ChartStatus>({ kind: "loading", count: 0 });
+  useEffect(() => {
+    if (!host.current || !tooltip.current) return;
+    const instance = new ChartAdapter(host.current, tooltip.current, instrument.id, timeframe, setStatus, {
+      ...(initialView ? { initialView } : {}),
+      onViewChange: (view) => onViewChange(instrument.id, timeframe, view),
+      onIndicatorRatioChange,
+    });
+    controlsRef.current = instance;
+    return () => { instance.dispose(); controlsRef.current = null; };
+  }, [instrument.id, timeframe, initialView, onViewChange, onIndicatorRatioChange, controlsRef]);
+  useEffect(() => { controlsRef.current?.setIndicators(indicators); }, [indicators, controlsRef, instrument.id, timeframe]);
+  useEffect(() => { controlsRef.current?.setIndicatorRatio(indicatorRatio); }, [indicatorRatio, controlsRef, instrument.id, timeframe]);
+  useEffect(() => { controlsRef.current?.setActive(active); }, [active, instrument.id, timeframe, controlsRef]);
+  return <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+    {status.error && <Alert variant="destructive" role="alert" className="flex shrink-0 flex-wrap items-center justify-between gap-2"><span>{status.error}</span><Button variant="outline" size="sm" onClick={() => controlsRef.current?.retry()}>Повторить чтение</Button></Alert>}
+    {status.limitReached && <Alert variant="warning" role="status" className="shrink-0">Максимум {MAX_VISIBLE_BUCKETS.toLocaleString("ru-RU")} свечей. Выберите старший таймфрейм.</Alert>}
+    {status.indicators?.kind === "error" && <Alert variant="warning" role="alert" className="flex shrink-0 flex-wrap items-center justify-between gap-2"><span>{status.indicators.error} Свечи остаются доступны.</span><Button variant="outline" size="sm" onClick={() => controlsRef.current?.retryIndicators()}>Повторить индикаторы</Button></Alert>}
+    {indicators.some((item) => item.visible) && <p aria-label="Состояние индикаторов" role="status" className="shrink-0 truncate px-2 py-0.5 text-[10px] text-muted-foreground">{status.indicators?.kind === "loading" ? "Подготовка индикаторов…" : status.indicators?.summaries?.join(" · ") ?? "Индикаторы: ожидание данных"}</p>}
+    <div className="relative min-h-0 min-w-0 flex-1 overflow-hidden bg-card" aria-busy={status.kind === "loading"}>
+      <div ref={tooltip} className="pointer-events-none absolute left-2 right-16 top-1 z-10 truncate text-[10px] tabular-nums text-muted-foreground" aria-label="Свеча под курсором" />
+      <div ref={host} role="img" aria-label={`Свечи и объёмы ${instrument.symbol}, ${instrument.exchange}, ${timeframe}`} className="h-full min-h-0 w-full min-w-0 flex-1 cursor-crosshair" />
+      {status.kind === "loading" && status.count === 0 && <p role="status" className="pointer-events-none absolute left-3 top-7 text-xs text-muted-foreground">Загрузка свечей…</p>}
+      {status.kind === "ready" && status.count === 0 && <div className="pointer-events-none absolute inset-0 flex items-center justify-center p-6"><p className="rounded-lg bg-card px-5 py-3 text-center text-muted-foreground">{status.emptyReason ?? "Сохранённых свечей этого таймфрейма нет."}<br />Выберите другой инструмент или период.</p></div>}
+    </div>
+    <div className="flex shrink-0 flex-wrap items-center justify-end gap-x-3 border-t border-input/40 px-2 py-0.5 text-[10px] text-muted-foreground">
+      <a href="https://www.tradingview.com/" target="_blank" rel="noreferrer" className="underline underline-offset-2 hover:text-foreground">TradingView Lightweight Charts™</a><a href="/lightweight-charts-NOTICE.txt" target="_blank" rel="noreferrer" className="underline underline-offset-2 hover:text-foreground">Лицензия и NOTICE</a>
+    </div>
+  </div>;
+}
+
+export function ChartPage() {
+  const active = useRouteActive();
+  const workspace = useChartWorkspace();
+  const [catalog, setCatalog] = useState<PlatformState<{ instruments: CatalogInstrument[] }>>({ kind: "loading" });
+  const [revision, setRevision] = useState(0);
+  const [watchlistOpen, setWatchlistOpen] = useState(false);
+  const controlsRef = useRef<ChartAdapter | null>(null);
+  const needsCatalog = catalog.kind !== "ready";
+  useEffect(() => {
+    if (!active || !needsCatalog) return;
+    const controller = new AbortController();
+    void fetchPlatform<{ instruments: CatalogInstrument[] }>("/v1/instruments", controller.signal).then((result) => {
+      if (controller.signal.aborted) return;
+      if (result.kind === "ready" && !Array.isArray(result.data.instruments)) setCatalog({ kind: "unreachable", detail: "Некорректный каталог инструментов" });
+      else setCatalog(result);
+    });
+    return () => controller.abort();
+  }, [active, needsCatalog, revision]);
+  const instruments = catalog.kind === "ready" ? catalog.data.instruments : [];
+  const document = workspace.workspace;
+  const pins = document?.pins ?? [];
+  const selected = instruments.find((instrument) => instrument.id === document?.selectedInstrumentId)
+    ?? pins.map((pin) => instruments.find((instrument) => instrument.id === pin.instrumentId)).find((instrument) => instrument !== undefined) ?? instruments[0];
+  const savedView = selected ? document?.views[selected.id] : undefined;
+  const timeframe = savedView?.timeframe ?? "1m";
+  const pinned = pins.some((pin) => pin.instrumentId === selected?.id);
+  const client = workspace.client;
+  const saveView = useCallback((instrumentId: number, tf: ChartTimeframe, view: ChartViewport) => client.update({ kind: "view", instrumentId, view: { timeframe: tf, ...view } }), [client]);
+  const saveIndicators = useCallback((indicators: ChartIndicator[]) => client.update({ kind: "indicators", indicators }), [client]);
+  const saveIndicatorRatio = useCallback((rsiPanelRatio: number) => client.update({ kind: "rsiPanelRatio", rsiPanelRatio }), [client]);
+  useEffect(() => {
+    if (workspace.kind === "ready" && selected && document?.selectedInstrumentId === null) client.update({ kind: "select", instrumentId: selected.id });
+  }, [workspace.kind, selected, document?.selectedInstrumentId, client]);
+  const select = (instrument: CatalogInstrument) => { client.update({ kind: "select", instrumentId: instrument.id }); setWatchlistOpen(false); };
+  const changePins = (next: ChartPin[]) => client.update({ kind: "pins", pins: next });
+  const watchlist = <ChartWatchlist instruments={instruments} selectedId={selected?.id} pins={pins} onPins={changePins} onSelect={select} />;
+  return <section aria-label="График" className="flex h-full min-h-0 min-w-0 flex-1 flex-col">
+    <h1 className="sr-only">График</h1>
+    <div className="flex min-w-0 shrink-0 flex-wrap items-center gap-1.5 border-b border-input/60 px-2 py-1">
+      {selected && <ChartInstrumentPicker instruments={instruments} selected={selected} onSelect={select} />}
+      <Select aria-label="Таймфрейм" className="h-8 w-20 px-2 text-xs" disabled={workspace.kind !== "ready" || !selected} value={timeframe} onChange={(event) => { if (selected) client.update({ kind: "view", instrumentId: selected.id, view: { from: null, to: null, priceRange: null, timeframe: event.target.value as ChartTimeframe } }); }}>{CHART_TIMEFRAMES.map((value) => <option key={value} value={value}>{value}</option>)}</Select>
+      {document && workspace.kind === "ready" && <ChartIndicatorsDialog key={workspace.generation} indicators={document.indicators} onChange={saveIndicators} timeframe={timeframe} />}
+      {selected && <Button variant="ghost" size="icon" className="size-8" title={pinned ? "Убрать закрепление" : "Закрепить инструмент"} aria-label={`${pinned ? "Убрать закрепление" : "Закрепить"} ${selected.symbol}`} aria-pressed={pinned} disabled={workspace.kind !== "ready"} onClick={() => changePins(pinned ? pins.filter((pin) => pin.instrumentId !== selected.id) : [...pins, { instrumentId: selected.id, color: null }])}><Pin aria-hidden="true" className="size-3.5" fill={pinned ? "currentColor" : "none"} /></Button>}
+      <Button variant="ghost" size="icon" className="size-8" aria-label="Автошкала цены" title="Автошкала цены" onClick={() => controlsRef.current?.resetPriceScale()}><RotateCcw aria-hidden="true" className="size-3.5" /></Button>
+      <Dialog open={watchlistOpen} onOpenChange={setWatchlistOpen}><DialogTrigger asChild><Button variant="ghost" size="icon" className="ml-auto size-8 md:hidden" aria-label="Закреплённые инструменты"><List aria-hidden="true" className="size-4" /></Button></DialogTrigger><DialogContent className="max-h-[85dvh]"><DialogHeader><DialogTitle>Закреплённые инструменты</DialogTitle><DialogDescription>Выбор, порядок и цвет флажка сохраняются в рабочем месте.</DialogDescription></DialogHeader>{watchlist}</DialogContent></Dialog>
+    </div>
+    {workspace.kind === "loading" && <p role="status" className="shrink-0 px-3 py-2 text-xs text-muted-foreground">Загрузка рабочего места…</p>}
+    {workspace.error && <Alert variant="destructive" role="alert" className="flex shrink-0 flex-wrap items-center gap-2">{workspace.error}<Button variant="outline" size="sm" onClick={() => { void client.reload(); }}>Повторить загрузку</Button></Alert>}
+    {workspace.saveError && <Alert variant="destructive" role="alert" className="flex shrink-0 flex-wrap items-center gap-2">{workspace.saveError}<Button variant="outline" size="sm" onClick={client.retry}>Повторить сохранение</Button></Alert>}
+    {workspace.notice && <Alert role="status" className="flex shrink-0 flex-wrap items-center gap-2">{workspace.notice}<Button variant="ghost" size="sm" onClick={client.dismissNotice}>Понятно</Button></Alert>}
+    {catalog.kind === "unreachable" && <Alert variant="destructive" role="alert" className="flex shrink-0 flex-wrap items-center gap-2">Каталог недоступен: {catalog.detail}<Button size="sm" variant="outline" onClick={() => setRevision((value) => value + 1)}>Повторить</Button></Alert>}
+    {catalog.kind === "ready" && !selected && <EmptyState title="Нет доступных инструментов" description="В каталоге платформы пока нет инструментов." />}
+    <div className="flex min-h-0 min-w-0 flex-1">
+      {selected && document && workspace.kind === "ready" && <CandleChart key={`${selected.id}:${timeframe}:${workspace.generation}`} instrument={selected} timeframe={timeframe} savedView={savedView} controlsRef={controlsRef} onViewChange={saveView} indicators={document.indicators} indicatorRatio={document.rsiPanelRatio} onIndicatorRatioChange={saveIndicatorRatio} />}
+      <aside aria-label="Закреплённые инструменты" className="hidden min-h-0 w-60 shrink-0 flex-col border-l border-input/60 bg-card p-2 md:flex">{watchlist}</aside>
+    </div>
+  </section>;
+}

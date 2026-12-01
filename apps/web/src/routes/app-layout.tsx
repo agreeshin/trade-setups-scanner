@@ -1,4 +1,4 @@
-import { NavLink, Outlet } from "react-router";
+import { NavLink, Outlet, useLocation } from "react-router";
 import { createContext, useContext, useEffect, useState } from "react";
 import { Button } from "../components/ui/button";
 import { AppFrame } from "../components/ui/app-frame";
@@ -24,6 +24,7 @@ export function useStatus(): StatusContext {
 }
 
 export function AppLayout() {
+  const { pathname } = useLocation();
   const [loadedAtUnix] = useState(() => Math.floor(Date.now() / 1000));
   const [interfaceReady, setInterfaceReady] = useState(false);
   const [status, setStatus] = useState<PlatformState<ServiceStatus>>({ kind: "loading" });
@@ -45,7 +46,8 @@ export function AppLayout() {
   }, []);
   const refresh = () => { setStatus({ kind: "loading" }); setRevision((value) => value + 1); };
   return (
-    <AppFrame navigation={<>
+    <AppFrame viewport={pathname === "/chart"} navigation={<>
+      <Button asChild variant="navigation" size="sm"><NavLink to="/chart" end>График</NavLink></Button>
       <Button asChild variant="navigation" size="sm"><NavLink to="/" end>Обзор</NavLink></Button>
       <Button asChild variant="navigation" size="sm"><NavLink to="/setups" end>Сетапы</NavLink></Button>
       <Button asChild variant="navigation" size="sm"><NavLink to="/analytics" end>Аналитика</NavLink></Button>

@@ -1,0 +1,159 @@
+import { CHART_TIMEFRAMES, bucketAt, bucketDistance, shiftBucket, type ChartTimeframe } from "./chart-api";
+import { apiFetch } from "./platform-api";
+
+export const MAX_CHART_INDICATORS = 8;
+export const MAX_INDICATOR_ITEMS = 32_768;
+const MAX_RESPONSE_BYTES = 16 * 1024 * 1024;
+export type IndicatorId = "pivot-high-ray" | "rsi-wilder";
+export type IndicatorLineStyle = "solid" | "dashed" | "dotted";
+export type IndicatorComputation = { instanceId: string; definitionId: "pivot-high-ray"; version: 1; params: { leftMinutes: number; rightMinutes: number } }
+  | { instanceId: string; definitionId: "rsi-wilder"; version: 1; params: { length: number } };
+export interface IndicatorPresentation { color: string; width: number; lineStyle: IndicatorLineStyle; overbought: number; oversold: number }
+export interface ChartIndicator { computation: IndicatorComputation; visible: boolean; presentation: IndicatorPresentation }
+export interface IndicatorParameter { name: string; kind: "integer"; default: number; minimum: number; maximum: number }
+export interface IndicatorDefinition {
+  id: IndicatorId; version: 1; parameters: IndicatorParameter[];
+  input: { timeframe: string; chartTimeframes: ChartTimeframe[] };
+  outputs: { name: string; availability: "implemented" | "unavailable"; reason: string | null }[];
+  presentationDefaults: { color: string; width: number; lineStyle: IndicatorLineStyle; overbought: string | null; oversold: string | null };
+}
+export interface IndicatorCatalog { schemaVersion: 1; definitions: IndicatorDefinition[]; limits: { maxInstances: number; maxViewportBuckets: number } }
+export interface IndicatorScope { instrumentId: number; timeframe: ChartTimeframe; from: number; to: number; asOf: number }
+export type IndicatorQuality = { status: "ready" } | { status: "warmup"; observed: number; required: number } | { status: "unavailable"; reason: string };
+export interface IndicatorValue { openAt: number; closeAt: number; availableAt: number; value: string | null; quality: IndicatorQuality }
+export interface IndicatorRay { id: string; anchorAt: number; availableAt: number; price: string; endedAt: number | null; endAvailableAt: number | null; activeAtFrom: boolean }
+export interface IndicatorEvent { kind: "confirmed" | "ended"; objectId: string; anchorAt: number; availableAt: number }
+export interface IndicatorResult {
+  instance: IndicatorComputation; quality: IndicatorQuality; outputs: { name: string; quality: IndicatorQuality }[];
+  values: IndicatorValue[]; objects: IndicatorRay[]; events: IndicatorEvent[];
+}
+export interface IndicatorResponse { scope: IndicatorScope; instances: IndicatorResult[] }
+export interface IndicatorStatus { kind: "idle" | "loading" | "ready" | "error"; error?: string; summaries?: string[] }
+const record = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === "object" && !Array.isArray(value);
+const integer = (value: unknown, min: number, max: number): value is number => typeof value === "number" && Number.isSafeInteger(value) && value >= min && value <= max;
+const stamp = (value: unknown): value is number => integer(value, 0, 4_102_444_800);
+const identifier = (value: unknown): value is string => typeof value === "string" && /^[a-zA-Z0-9_.:-]{1,128}$/.test(value);
+const decimal = (value: unknown): value is string => typeof value === "string" && value.length <= 64 && /^-?\d+(?:\.\d+)?$/.test(value) && Number.isFinite(Number(value));
+export const indicatorColor = (value: string): boolean => /^#(?:[\da-f]{3}|[\da-f]{6})$/i.test(value);
+export const indicatorName = (id: IndicatorId): string => id === "pivot-high-ray" ? "Экстремум" : "RSI";
+export function computationKey(instance: IndicatorComputation): string {
+  return JSON.stringify(instance.definitionId === "pivot-high-ray" ? [instance.instanceId, instance.definitionId, instance.version, instance.params.leftMinutes, instance.params.rightMinutes] : [instance.instanceId, instance.definitionId, instance.version, instance.params.length]);
+}
+export function scopeKey(scope: IndicatorScope): string { return JSON.stringify([scope.instrumentId, scope.timeframe, scope.from, scope.to, scope.asOf]); }
+export function qualityLabel(quality: IndicatorQuality): string {
+  if (quality.status === "ready") return "готов";
+  if (quality.status === "warmup") return `прогрев ${quality.observed}/${quality.required}`;
+  const reasons: Record<string, string> = { missing_bucket: "пропуск свечи", incomplete_bucket: "неполная свеча", source_unavailable: "источник недоступен", not_implemented: "выход ещё не реализован" };
+  return `недоступен: ${reasons[quality.reason] ?? quality.reason}`;
+}
+function quality(value: unknown): value is IndicatorQuality {
+  return record(value) && (value.status === "ready" || (value.status === "warmup" && integer(value.observed, 0, 10_081) && integer(value.required, 1, 10_081))
+    || (value.status === "unavailable" && typeof value.reason === "string" && /^[a-z_]{1,80}$/.test(value.reason)));
+}
+async function boundedJson(response: Response, maxBytes: number): Promise<unknown> {
+  const reader = response.body?.getReader();
+  if (!reader) throw new Error("Пустой ответ сервера индикаторов.");
+  // Fixed byte buffer also bounds stream-chunk metadata (including hostile tiny chunks).
+  const buffer = new Uint8Array(maxBytes); let bytes = 0;
+  try {
+    for (;;) {
+      const part = await reader.read();
+      if (part.done) break;
+      if (bytes + part.value.byteLength > maxBytes) { await reader.cancel(); throw new Error("Ответ индикаторов превышает лимит размера."); }
+      buffer.set(part.value, bytes); bytes += part.value.byteLength;
+    }
+    return JSON.parse(new TextDecoder().decode(buffer.subarray(0, bytes))) as unknown;
+  } finally { reader.releaseLock(); }
+}
+async function httpError(response: Response): Promise<never> {
+  let code = "";
+  try {
+    const body = await boundedJson(response, 4096);
+    if (record(body) && typeof body.error === "string" && /^[a-z0-9_]{1,80}$/.test(body.error)) code = ` · ${body.error}`;
+  } catch { /* Keep HTTP status for a non-JSON or oversized gateway error. */ }
+  throw new Error(`Индикаторы недоступны: HTTP ${response.status}${code}.`);
+}
+export function parseIndicatorCatalog(raw: unknown): IndicatorCatalog {
+  if (!record(raw) || raw.schemaVersion !== 1 || !Array.isArray(raw.definitions) || raw.definitions.length > 32 || !record(raw.limits)
+    || !integer(raw.limits.maxInstances, 1, MAX_CHART_INDICATORS) || !integer(raw.limits.maxViewportBuckets, 1, 1000)) throw new Error("Неподдерживаемый каталог индикаторов.");
+  const definitions: IndicatorDefinition[] = [];
+  for (const value of raw.definitions) {
+    if (!record(value) || !["pivot-high-ray", "rsi-wilder"].includes(String(value.id)) || value.version !== 1) continue;
+    if (definitions.some((item) => item.id === value.id)) throw new Error("Повтор определения в каталоге индикаторов.");
+    const expected = value.id === "pivot-high-ray" ? ["leftMinutes", "rightMinutes"] : ["length"];
+    if (!Array.isArray(value.parameters) || value.parameters.length !== expected.length || !expected.every((name) => Array.isArray(value.parameters) && value.parameters.some((p: unknown) => record(p) && p.name === name))
+      || !value.parameters.every((p: unknown) => record(p) && p.kind === "integer" && integer(p.minimum, 1, 10_080) && integer(p.maximum, p.minimum, 10_080) && integer(p.default, p.minimum, p.maximum))
+      || !record(value.input) || !Array.isArray(value.input.chartTimeframes) || value.input.chartTimeframes.length > CHART_TIMEFRAMES.length
+      || !value.input.chartTimeframes.every((tf: unknown) => CHART_TIMEFRAMES.includes(tf as ChartTimeframe))
+      || value.input.timeframe !== (value.id === "pivot-high-ray" ? "1m" : "chart_timeframe") || !Array.isArray(value.outputs) || value.outputs.length > 8
+      || !value.outputs.every((output: unknown) => record(output) && identifier(output.name) && ["implemented", "unavailable"].includes(String(output.availability)) && (output.reason === null || (typeof output.reason === "string" && output.reason.length <= 80)))
+      || !record(value.presentationDefaults)) throw new Error("Некорректное определение индикатора.");
+    const style = value.presentationDefaults;
+    if (typeof style.color !== "string" || !indicatorColor(style.color) || !integer(style.width, 1, 5) || !["solid", "dashed", "dotted"].includes(String(style.lineStyle))
+      || !(style.overbought === null || (decimal(style.overbought) && Number(style.overbought) <= 100 && Number(style.overbought) >= 0))
+      || !(style.oversold === null || (decimal(style.oversold) && Number(style.oversold) <= 100 && Number(style.oversold) >= 0))) throw new Error("Некорректный стиль индикатора.");
+    definitions.push(value as unknown as IndicatorDefinition);
+  }
+  return { schemaVersion: 1, definitions, limits: { maxInstances: raw.limits.maxInstances, maxViewportBuckets: raw.limits.maxViewportBuckets } };
+}
+export async function getIndicatorCatalog(signal: AbortSignal): Promise<IndicatorCatalog> {
+  const response = await apiFetch("/v1/chart/indicators", { signal });
+  signal.throwIfAborted();
+  if (!response.ok) return httpError(response);
+  return parseIndicatorCatalog(await boundedJson(response, 128 * 1024));
+}
+export function createChartIndicator(definition: IndicatorDefinition, instanceId: string): ChartIndicator {
+  const parameter = (name: string) => definition.parameters.find((p) => p.name === name)!.default;
+  const computation: IndicatorComputation = definition.id === "pivot-high-ray"
+    ? { instanceId, definitionId: definition.id, version: 1, params: { leftMinutes: parameter("leftMinutes"), rightMinutes: parameter("rightMinutes") } }
+    : { instanceId, definitionId: definition.id, version: 1, params: { length: parameter("length") } };
+  const { color, width, lineStyle, overbought, oversold } = definition.presentationDefaults;
+  return { computation, visible: true, presentation: { color, width, lineStyle, overbought: Number(overbought ?? 70), oversold: Number(oversold ?? 30) } };
+}
+export function parseIndicatorResponse(raw: unknown, scope: IndicatorScope, requested: readonly IndicatorComputation[]): IndicatorResponse {
+  const invalid = () => new Error("Сервер вернул некорректный или несовместимый результат индикаторов.");
+  if (!record(raw) || raw.status !== "complete" || raw.nextCursor !== null || !record(raw.scope) || scopeKey(raw.scope as unknown as IndicatorScope) !== scopeKey(scope)
+    || !Array.isArray(raw.instances) || raw.instances.length !== requested.length) throw invalid();
+  const seen = new Set<string>(); let items = 0;
+  for (const result of raw.instances) {
+    if (!record(result) || !record(result.instance) || !identifier(result.instance.instanceId) || seen.has(result.instance.instanceId) || !record(result.instance.params)) throw invalid();
+    const instanceId = result.instance.instanceId;
+    const instance = requested.find((item) => item.instanceId === instanceId);
+    if (!instance || computationKey(result.instance as unknown as IndicatorComputation) !== computationKey(instance) || !quality(result.quality)
+      || !Array.isArray(result.outputs) || !Array.isArray(result.values) || !Array.isArray(result.objects) || !Array.isArray(result.events)) throw invalid();
+    seen.add(instance.instanceId);
+    const outputs = instance.definitionId === "pivot-high-ray" ? ["rays", "ray-events"] : ["rsi", "divergences", "bollinger-bands"];
+    if (result.outputs.length !== outputs.length || !outputs.every((name) => Array.isArray(result.outputs) && result.outputs.some((o: unknown) => record(o) && o.name === name && quality(o.quality)))
+      || result.outputs.some((o: unknown) => record(o) && ["divergences", "bollinger-bands"].includes(String(o.name)) && (!record(o.quality) || o.quality.status !== "unavailable" || o.quality.reason !== "not_implemented"))) throw invalid();
+    items += result.values.length + result.objects.length + result.events.length;
+    if (items > MAX_INDICATOR_ITEMS || result.values.length > 1000 || (instance.definitionId === "pivot-high-ray" && result.values.length > 0) || (instance.definitionId === "rsi-wilder" && (result.objects.length > 0 || result.events.length > 0))) throw invalid();
+    let previous = -1;
+    for (const point of result.values) {
+      if (!record(point) || !stamp(point.openAt) || !stamp(point.closeAt) || !stamp(point.availableAt) || point.openAt <= previous
+        || point.openAt < scope.from || point.openAt >= scope.to || bucketAt(point.openAt, scope.timeframe) !== point.openAt || shiftBucket(point.openAt, scope.timeframe, 1) !== point.closeAt
+        || point.availableAt < point.closeAt || point.availableAt > scope.asOf || !quality(point.quality)
+        || (point.quality.status === "ready" ? !decimal(point.value) || Number(point.value) < 0 || Number(point.value) > 100 : point.value !== null)) throw invalid();
+      previous = point.openAt;
+    }
+    const rays = new Set<string>();
+    for (const ray of result.objects) {
+      if (!record(ray) || !identifier(ray.id) || rays.has(ray.id) || !stamp(ray.anchorAt) || !stamp(ray.availableAt) || ray.availableAt <= ray.anchorAt || ray.availableAt > scope.asOf
+        || ray.anchorAt >= scope.to || !decimal(ray.price) || typeof ray.activeAtFrom !== "boolean"
+        || (ray.endedAt === null ? ray.endAvailableAt !== null : !stamp(ray.endedAt) || !stamp(ray.endAvailableAt) || ray.endedAt < ray.availableAt || ray.endedAt <= scope.from || ray.endAvailableAt < ray.endedAt + 60 || ray.endAvailableAt > scope.asOf)) throw invalid();
+      rays.add(ray.id);
+    }
+    for (const event of result.events) {
+      if (!record(event) || !["confirmed", "ended"].includes(String(event.kind)) || !identifier(event.objectId) || !stamp(event.anchorAt) || !stamp(event.availableAt)
+        || event.availableAt <= event.anchorAt || event.availableAt < scope.from || event.availableAt >= scope.to || event.availableAt > scope.asOf) throw invalid();
+    }
+  }
+  // Retain only display data: manifests/raw tokens never become a second browser computation state.
+  return { scope, instances: raw.instances as IndicatorResult[] };
+}
+export async function requestChartIndicators(scope: IndicatorScope, instances: readonly IndicatorComputation[], signal: AbortSignal): Promise<IndicatorResponse> {
+  if (instances.length < 1 || instances.length > MAX_CHART_INDICATORS || bucketDistance(scope.from, scope.to, scope.timeframe) > 1000 || scope.to - scope.from > 1830 * 86400) throw new Error("Окно индикаторов превышает лимит: приблизьте график или выберите старший таймфрейм.");
+  const response = await apiFetch("/v1/chart/indicator-requests", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ scope, instances }), signal });
+  signal.throwIfAborted();
+  if (!response.ok) return httpError(response);
+  return parseIndicatorResponse(await boundedJson(response, MAX_RESPONSE_BYTES), scope, instances);
+}
