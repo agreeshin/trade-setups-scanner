@@ -4,6 +4,7 @@ use std::fmt;
 use std::time::Duration;
 
 mod chart;
+mod chart_live;
 mod preparation;
 pub mod source;
 mod tail;
@@ -17,6 +18,7 @@ pub use chart::{
     AggregateChartCandle, AggregateChartPage, AggregateChartQuery, AggregateOhlcv,
     CanonicalChartCandle, CanonicalChartPage,
 };
+pub use chart_live::{ChartLiveMinute, ChartLiveSnapshot, ChartLiveStatus};
 pub use source::ApiCandleSource;
 pub use tail::{
     TAIL_MAX_BYTES, TAIL_MAX_INSTRUMENTS, TailBatchQuery, TailBatchResponse, TailCandle,

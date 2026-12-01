@@ -10,6 +10,7 @@ import { effectiveTimezone, formatUnix, subscribeInterfaceSettings } from "./dat
 import { centeredPriceRange, chartRequestRange, logicalToView, viewToLogical, zoomLogicalRange, type ChartPriceRange, type ChartView } from "./chart-navigation";
 import { ChartIndicatorRenderer } from "./chart-indicator-renderer";
 import { MAX_CHART_INDICATORS, computationKey, indicatorName, qualityLabel, requestChartIndicators, scopeKey, type ChartIndicator, type IndicatorResponse, type IndicatorStatus } from "./chart-indicators";
+import { ChartLiveClient, MAX_LIVE_CANDLES, type ChartLiveCandle, type ChartLiveStatus, type ChartLiveTransport } from "./chart-live";
 
 export type { ChartView } from "./chart-navigation";
 export interface ChartAdapterOptions {
@@ -17,6 +18,7 @@ export interface ChartAdapterOptions {
   onViewChange?: (view: ChartView) => void;
   indicatorRatio?: number;
   onIndicatorRatioChange?: (ratio: number) => void;
+  live?: boolean | ChartLiveTransport;
 }
 
 export interface ChartStatus {
@@ -26,6 +28,7 @@ export interface ChartStatus {
   limitReached?: boolean;
   emptyReason?: string | undefined;
   indicators?: IndicatorStatus;
+  live?: ChartLiveStatus;
 }
 
 /** Resolve light-dark() design tokens through CSS, not a second hard-coded chart palette. */
@@ -44,7 +47,7 @@ function unixTime(time: Time): number {
 }
 
 /** One mounted chart owns bounded candles, coverage, listeners and requests. Dispose releases all.
- * At most 6,000 buckets and six 64-character decimal fields/bar (< 6 MiB raw strings plus engine
+ * At most 10,000 buckets and six 64-character decimal fields/bar (< 6 MiB raw strings plus engine
  * arrays) are retained. Coverage is clipped to that same domain, so evicted windows can reload. */
 export class ChartAdapter {
   private readonly chart: IChartApi;
@@ -85,6 +88,11 @@ export class ChartAdapter {
   private indicatorResize = false;
   private indicatorRatio: number;
   private latestCloseAt: number | undefined;
+  private live: ChartLiveClient | undefined;
+  private liveStatus: ChartLiveStatus = { kind: "paused" };
+  private liveTail: number | undefined;
+  private liveDeferred = false;
+  private precision = 2;
 
   constructor(
     private readonly host: HTMLElement,
@@ -136,9 +144,10 @@ export class ChartAdapter {
     });
     this.chart.subscribeCrosshairMove((event) => {
       if (!this.canLoad() || !event.point || event.time === undefined || event.point.x < 0 || event.point.y < 0) { this.tooltip.textContent = ""; return; }
-      const bar = this.bars.get(unixTime(event.time));
+      const bar = this.displayBar(unixTime(event.time));
+      const preliminary = this.live?.book.get(unixTime(event.time));
       const extra = this.indicatorRenderer?.tooltip(unixTime(event.time), typeof event.hoveredObjectId === "string" ? event.hoveredObjectId : undefined);
-      this.tooltip.textContent = [bar ? `${formatUnix(bar.openAt)} · O ${bar.open}  H ${bar.high}  L ${bar.low}  C ${bar.close} · Объём ${bar.volume}` : "", extra].filter(Boolean).join(" · ");
+      this.tooltip.textContent = [bar ? `${formatUnix(bar.openAt)} · O ${bar.open}  H ${bar.high}  L ${bar.low}  C ${bar.close} · Объём ${bar.volume}` : "", preliminary && !preliminary.confirmed ? "Предварительная свеча" : "", preliminary && !preliminary.complete ? "Неполный период" : "", extra].filter(Boolean).join(" · ");
     });
     host.addEventListener("pointerdown", this.pointerDown, true);
     host.addEventListener("mousedown", this.priceMouseDown, true);
@@ -167,6 +176,7 @@ export class ChartAdapter {
   setActive(active: boolean): void {
     this.active = active;
     if (!this.canLoad()) {
+      this.stopLive();
       this.clearTimer(); this.wheelPending = false; this.loadAgain = false;
       this.cancelGesture(); this.controller?.abort(); this.indicatorController?.abort(); return;
     }
@@ -177,6 +187,7 @@ export class ChartAdapter {
   }
   retry(): void { this.failure = undefined; this.schedule(0); }
   retryIndicators(): void { this.indicatorStatus = { kind: "idle" }; this.schedule(0); }
+  retryLive(): void { this.stopLive(); this.ensureLive(); }
   setIndicators(indicators: readonly ChartIndicator[]): void {
     if (this.disposed) return;
     if (indicators.length > MAX_CHART_INDICATORS) throw new Error("Превышен лимит экземпляров индикаторов.");
@@ -205,13 +216,72 @@ export class ChartAdapter {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true; this.active = false; this.clearTimer(); this.cancelGesture(); this.controller?.abort(); this.indicatorController?.abort();
+    this.stopLive();
     for (const cleanup of this.cleanup) cleanup();
     this.indicatorRenderer?.dispose(); this.indicatorRenderer = undefined; this.indicatorResponse = undefined; this.indicators = [];
     this.chart.remove(); this.bars.clear(); this.covered = []; this.tooltip.textContent = "";
   }
   private canLoad(): boolean { return this.active && !this.disposed && !document.hidden; }
   private emit(): void {
-    if (!this.disposed) this.report({ kind: this.failure ? "error" : this.busy ? "loading" : "ready", count: this.bars.size, error: this.failure, limitReached: this.limitReached, emptyReason: this.emptyReason, indicators: this.indicatorStatus });
+    if (!this.disposed) this.report({ kind: this.failure ? "error" : this.busy ? "loading" : "ready", count: this.bars.size + (this.live?.book.values().filter((entry) => !this.bars.has(entry.openAt) && this.domain && entry.openAt >= this.domain.from && entry.openAt < this.domain.to).length ?? 0), error: this.failure, limitReached: this.limitReached, emptyReason: this.emptyReason, indicators: this.indicatorStatus, live: this.liveStatus });
+  }
+  private stopLive(): void { this.live?.dispose(); this.live = undefined; this.liveTail = undefined; this.liveDeferred = false; this.liveStatus = { kind: "paused" }; }
+  private flushLive(): void { if (this.liveDeferred && this.live && !this.dragging && !this.wheelPending) { this.liveDeferred = false; this.reconcileLive(this.live.book.values()); } }
+  private ensureLive(): void {
+    if (!this.options.live || this.live || !this.initialized || !this.canLoad()) return;
+    const client = new ChartLiveClient({ instrumentId: this.instrumentId, timeframe: this.timeframe }, {
+      snapshot: (entries) => { if (this.live === client && this.canLoad()) this.reconcileLive(entries); },
+      candle: (entry) => { if (this.live === client && this.canLoad()) this.updateLive(entry); },
+      status: (status) => { if (this.live === client && this.canLoad()) { this.liveStatus = status; this.emit(); } },
+    }, typeof this.options.live === "function" ? this.options.live : undefined);
+    this.live = client; client.start();
+  }
+  private displayBar(at: number): ChartBar | undefined {
+    const live = this.live?.book.get(at);
+    return live && (live.confirmed || !this.bars.has(at)) ? live : this.bars.get(at);
+  }
+  private liveRange(entry: ChartLiveCandle): ChartRange | undefined {
+    if (!this.domain) return this.view ? undefined : { from: shiftBucket(entry.openAt, this.timeframe, -199), to: entry.closeAt };
+    const following = this.liveTail !== undefined && this.view !== undefined && this.view.to >= this.liveTail;
+    if (entry.openAt >= this.domain.to && !this.dragging && !this.wheelPending
+      && (following || bucketDistance(this.domain.to, entry.openAt, this.timeframe) <= MAX_LIVE_CANDLES)) return { from: this.domain.from, to: entry.closeAt };
+    return this.domain;
+  }
+  private followLive(entry: ChartLiveCandle): void {
+    if (this.liveTail !== undefined && entry.openAt > this.liveTail && this.view && this.view.to >= this.liveTail && !this.dragging && !this.wheelPending) {
+      const delta = entry.openAt - this.liveTail;
+      this.view = { from: this.view.from + delta, to: this.view.to + delta }; this.target = chartRequestRange(this.view, this.timeframe);
+    }
+    this.liveTail = Math.max(this.liveTail ?? entry.openAt, entry.openAt);
+  }
+  private reconcileLive(entries: readonly ChartLiveCandle[]): void {
+    const latest = entries.at(-1); if (!latest) { if (this.domain) this.applyBars([], this.domain, false); return; }
+    const range = this.liveRange(latest); this.followLive(latest);
+    if (!range) return;
+    // Rebuild once per bounded snapshot, removing obsolete provisional rows. This never
+    // enters the history/indicator scheduler and never advances the persisted RSI asOf.
+    this.applyBars(entries.filter((entry) => entry.confirmed && entry.openAt >= range.from && entry.openAt < range.to), range, !this.view);
+  }
+  private updateLive(entry: ChartLiveCandle): void {
+    if (!entry.confirmed && this.bars.has(entry.openAt)) return;
+    const range = this.liveRange(entry);
+    if (!range || entry.openAt < range.from || entry.openAt >= range.to) { if (this.dragging || this.wheelPending) this.liveDeferred = true; return; }
+    this.followLive(entry);
+    if (range.to !== this.domain?.to) { this.applyBars(entry.confirmed ? [entry] : [], range, !this.view); return; }
+    if (entry.confirmed) this.bars.set(entry.openAt, entry);
+    const visible = this.chart.timeScale().getVisibleLogicalRange(); const colors = chartColors(this.host);
+    this.applying = true;
+    try {
+      const precision = Math.min(12, Math.max(this.precision, ...[entry.open, entry.high, entry.low, entry.close].map((value) => value.split(".")[1]?.length ?? 0)));
+      if (precision !== this.precision) { this.precision = precision; this.candles.applyOptions({ priceFormat: { type: "price", precision, minMove: 10 ** -precision } }); }
+      // historicalUpdate replaces an existing real/whitespace row, including a closed
+      // correction. Volume is the source's latest cumulative value, never a delta.
+      this.candles.update({ time: entry.openAt as UTCTimestamp, open: Number(entry.open), high: Number(entry.high), low: Number(entry.low), close: Number(entry.close) }, true);
+      this.volumes.update({ time: entry.openAt as UTCTimestamp, value: Number(entry.volume), color: Number(entry.close) >= Number(entry.open) ? colors.up : colors.down }, true);
+      if (!this.dragging && !this.wheelPending && this.view && this.domain) this.chart.timeScale().setVisibleLogicalRange(viewToLogical(this.view, this.domain.from, this.timeframe));
+      else if (visible) this.chart.timeScale().setVisibleLogicalRange(visible);
+      this.restorePrice();
+    } finally { this.applying = false; }
   }
   private clearTimer(): void { if (this.timer !== undefined) clearTimeout(this.timer); this.timer = undefined; }
   private schedule(delay = 200, commit = true): void {
@@ -219,6 +289,7 @@ export class ChartAdapter {
     if (!this.canLoad() || this.dragging || this.failure) return;
     this.timer = setTimeout(() => {
       this.timer = undefined; this.wheelPending = false;
+      this.flushLive();
       if (commit) { this.commitRange(); this.notifyView(); }
       if (this.busy) this.loadAgain = true; else void this.load();
     }, delay);
@@ -302,6 +373,7 @@ export class ChartAdapter {
     }
     const priceGesture = this.priceGesture;
     this.dragging = false; this.priceGesture = false; this.priceStart = undefined; this.gestureView = undefined; this.releasePointer();
+    this.flushLive();
     if (priceGesture) {
       this.notifyView();
       if (this.target && missingChartRanges(this.target, this.covered).length > 0) this.schedule(0, false);
@@ -398,6 +470,7 @@ export class ChartAdapter {
         this.covered = mergeChartRanges([...this.covered, result.range]);
         this.applyBars(result.bars, result.range, false); this.emit();
       }
+      this.ensureLive();
       if (this.target && !missingChartRanges(this.target, this.covered).length && !this.dragging && !this.wheelPending && this.canLoad() && !controller.signal.aborted) await this.loadIndicators(controller.signal);
     } catch (error) {
       if (!controller.signal.aborted) this.failure = error instanceof Error ? error.message : "Не удалось загрузить график.";
@@ -471,14 +544,15 @@ export class ChartAdapter {
     const colors = chartColors(this.host);
     // Whitespace, not synthetic OHLCV, preserves actual UTC gaps on the shared time axis.
     for (let time = from, count = 0; time < to && count < MAX_CACHED_BUCKETS; time = shiftBucket(time, this.timeframe, 1), count += 1) {
-      const bar = this.bars.get(time);
+      const bar = this.displayBar(time);
       const stamp = time as UTCTimestamp;
       candleData.push(bar ? { time: stamp, open: Number(bar.open), high: Number(bar.high), low: Number(bar.low), close: Number(bar.close) } : { time: stamp });
       volumeData.push(bar ? { time: stamp, value: Number(bar.volume), color: Number(bar.close) >= Number(bar.open) ? colors.up : colors.down } : { time: stamp });
     }
     this.applying = true;
     try {
-      const precision = Math.min(12, Math.max(2, ...[...this.bars.values()].flatMap((bar) => [bar.open, bar.high, bar.low, bar.close].map((value) => value.split(".")[1]?.length ?? 0))));
+      const precision = Math.min(12, Math.max(2, ...[...this.bars.values(), ...(this.live?.book.values() ?? [])].flatMap((bar) => [bar.open, bar.high, bar.low, bar.close].map((value) => value.split(".")[1]?.length ?? 0))));
+      this.precision = precision;
       this.candles.applyOptions({ priceFormat: { type: "price", precision, minMove: 10 ** -precision } });
       this.candles.setData(candleData); this.volumes.setData(volumeData);
       this.indicatorRenderer?.renderData();
@@ -502,7 +576,7 @@ export class ChartAdapter {
     this.candles.applyOptions({ upColor: colors.up, downColor: colors.down, borderUpColor: colors.up, borderDownColor: colors.down, wickUpColor: colors.up, wickDownColor: colors.down });
     // Recolor existing volumes without changing their times, viewport, or fetching any data.
     this.volumes.setData(this.volumes.data().map((point) => {
-      const bar = this.bars.get(unixTime(point.time));
+      const bar = this.displayBar(unixTime(point.time));
       return bar ? { time: point.time, value: Number(bar.volume), color: Number(bar.close) >= Number(bar.open) ? colors.up : colors.down } : point;
     }));
     this.restoreView();

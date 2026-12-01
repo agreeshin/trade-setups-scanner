@@ -84,6 +84,7 @@ function CandleChart({ instrument, timeframe, savedView, controlsRef, onViewChan
       ...(initialView ? { initialView } : {}),
       onViewChange: (view) => onViewChange(instrument.id, timeframe, view),
       onIndicatorRatioChange,
+      live: true,
     });
     controlsRef.current = instance;
     return () => { instance.dispose(); controlsRef.current = null; };
@@ -103,6 +104,8 @@ function CandleChart({ instrument, timeframe, savedView, controlsRef, onViewChan
       {status.kind === "ready" && status.count === 0 && <div className="pointer-events-none absolute inset-0 flex items-center justify-center p-6"><p className="rounded-lg bg-card px-5 py-3 text-center text-muted-foreground">{status.emptyReason ?? "Сохранённых свечей этого таймфрейма нет."}<br />Выберите другой инструмент или период.</p></div>}
     </div>
     <div className="flex shrink-0 flex-wrap items-center justify-end gap-x-3 border-t border-input/40 px-2 py-0.5 text-[10px] text-muted-foreground">
+      <span aria-label="Состояние live-потока" role="status" className="mr-auto">{status.live?.kind === "live" ? `Live${status.live.incomplete ? " · неполный период" : ""}` : status.live?.kind === "stale" ? "Live: данные устарели" : status.live?.kind === "unavailable" ? "Live: источник недоступен" : status.live?.kind === "connecting" ? "Live: сверка снимка…" : "Live: приостановлен"}</span>
+      {(status.live?.kind === "stale" || status.live?.kind === "unavailable") && <button type="button" className="underline" onClick={() => controlsRef.current?.retryLive()}>Повторить live</button>}
       <a href="https://www.tradingview.com/" target="_blank" rel="noreferrer" className="underline underline-offset-2 hover:text-foreground">TradingView Lightweight Charts™</a><a href="/lightweight-charts-NOTICE.txt" target="_blank" rel="noreferrer" className="underline underline-offset-2 hover:text-foreground">Лицензия и NOTICE</a>
     </div>
   </div>;

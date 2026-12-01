@@ -2,7 +2,7 @@ import { once } from "node:events";
 import http from "node:http";
 import { WebSocketServer } from "ws";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { BybitClosedStream, DEFAULT_WS_OPTIONS, parseConfirmedBars, subscriptionShards } from "../../src/ingest/websocket.js";
+import { BybitClosedStream, DEFAULT_WS_OPTIONS, parseConfirmedBars, subscriptionShards, type LiveObserver } from "../../src/ingest/websocket.js";
 
 const NOW = Date.UTC(2024, 5, 1, 0, 10);
 const SYMBOL = "BTCUSDT";
@@ -92,5 +92,24 @@ describe("Bybit closed-candle stream", () => {
       stream?.stop();
       requests.mockRestore();
     }
+  });
+  it("taps preliminary/confirmed messages on the same socket but persists only confirmed bars", async () => {
+    const url = await listen();
+    const onBar = vi.fn(() => true), update = vi.fn<LiveObserver["update"]>(() => true), connection = vi.fn();
+    server!.on("connection", (client) => {
+      client.once("message", () => {
+        client.send(JSON.stringify({ op: "subscribe", req_id: "closed-1m", success: true }));
+        client.send(JSON.stringify({ ...message(false), ts: NOW - 10_000 }));
+        const second = message(false); second.data[0]!.volume = "11";
+        client.send(JSON.stringify({ ...second, ts: NOW - 5000 }));
+        client.send(JSON.stringify({ ...message(true), ts: NOW }));
+      });
+    });
+    stream = new BybitClosedStream({ ...DEFAULT_WS_OPTIONS, url }, onBar, () => undefined, () => NOW, { update, connection });
+    stream.setSymbols([SYMBOL]);
+    await vi.waitFor(() => expect(update).toHaveBeenCalledTimes(3));
+    expect(onBar).toHaveBeenCalledTimes(1);
+    expect(update.mock.calls.map((call) => call[1].confirmed)).toEqual([false, false, true]);
+    stream.stop(); expect(connection).toHaveBeenLastCalledWith([SYMBOL], false);
   });
 });

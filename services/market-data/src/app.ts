@@ -9,6 +9,8 @@ import type { BackfillAdmissionLimits } from "./ingest/backfill.js";
 import { registerBackupRoutes, type BackupManager } from "./backup/routes.js";
 import type { AggregationLimits } from "./aggregation/storage.js";
 import { registerAggregationRoutes } from "./routes/aggregation.js";
+import { ChartLiveHub } from "./ingest/chart-live.js";
+import { registerChartLive } from "./routes/chart-live.js";
 
 export interface ReadinessCheck {
   name: string;
@@ -24,6 +26,7 @@ export interface AppOptions {
   backupManager?: BackupManager;
   exchangeListing?: () => Promise<string[]>;
   aggregationLimits?: AggregationLimits;
+  chartLive?: ChartLiveHub;
 }
 
 const HealthResponse = Type.Object({
@@ -124,6 +127,9 @@ export async function buildApp(options: AppOptions = {}): Promise<FastifyInstanc
 
   if (options.db) {
     const requireApiKey = createApiKeyGuard(options.apiKeys ?? []);
+    const chartLive = options.chartLive ?? new ChartLiveHub();
+    app.addHook("onClose", () => { chartLive.close(); return Promise.resolve(); });
+    registerChartLive(app, options.db, requireApiKey, chartLive);
     if (options.backupManager) registerBackupRoutes(app, requireApiKey, options.backupManager);
     registerV1Routes(app, {
       db: options.db,

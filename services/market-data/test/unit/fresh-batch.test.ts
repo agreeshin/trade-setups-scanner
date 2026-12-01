@@ -5,6 +5,7 @@ import { FreshCollector, DEFAULT_FRESH_OPTIONS, type FreshOptions } from "../../
 import { RealClock } from "../../src/ingest/clock.js";
 import type { BybitClient } from "../../src/ingest/bybit.js";
 import { insertCandleBatch } from "../../src/storage/candles.js";
+import { ChartLiveHub, LIVE_VIEW_TTL_MS } from "../../src/ingest/chart-live.js";
 
 vi.mock("../../src/storage/candles.js", async (original) => ({
   ...await original<typeof import("../../src/storage/candles.js")>(),
@@ -35,6 +36,23 @@ beforeEach(() => {
 afterEach(async () => { await collector?.stop(); vi.useRealTimers(); });
 
 describe("bounded confirmed WS microbatches", () => {
+  it("leases a view-only symbol on the existing socket without enabling storage and releases it after expiry", async () => {
+    const live = new ChartLiveHub();
+    live.lease(1, "VIEWUSDT");
+    const setSymbols = vi.fn();
+    const db = { selectFrom: () => ({ innerJoin() { return this; }, where() { return this; }, select() { return this; },
+      limit() { return this; }, execute: () => Promise.resolve([]) }) } as unknown as Kysely<MarketDataDB>;
+    collector = new FreshCollector(db, {} as BybitClient, new RealClock(), DEFAULT_FRESH_OPTIONS, () => undefined,
+      { setSymbols, stop: () => undefined }, live);
+    try {
+      await collector.pollOnce(); expect(setSymbols).toHaveBeenLastCalledWith(["VIEWUSDT"]);
+      expect(collector.enqueue("VIEWUSDT", bar())).toBe(true);
+      await collector.idle(); expect(writer).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(LIVE_VIEW_TTL_MS + 1000);
+      await collector.pollOnce(); expect(setSymbols).toHaveBeenLastCalledWith([]);
+      expect(live.diagnostics()).toEqual({ views: 0, minutes: 0 });
+    } finally { live.close(); }
+  });
   it("amortizes a full 819-instrument burst into 13 bounded transactions rather than 819", async () => {
     const fresh = await make(819);
     for (let n = 0; n < 819; n++) expect(fresh.enqueue(`TEST${n}USDT`, bar())).toBe(true);

@@ -11,6 +11,7 @@ import { drainGapRepairs } from "./gap-repairs.js";
 import type { BackfillAdmissionLimits } from "./backfill.js";
 import type { AggregationLimits } from "../aggregation/storage.js";
 import { FreshCollector, type FreshOptions } from "./fresh.js";
+import type { ChartLiveHub } from "./chart-live.js";
 
 export interface IngestRuntimeOptions {
   db: Kysely<MarketDataDB>;
@@ -21,6 +22,7 @@ export interface IngestRuntimeOptions {
   backfillLimits?: BackfillAdmissionLimits;
   aggregationLimits?: AggregationLimits;
   fresh?: FreshOptions;
+  chartLive?: ChartLiveHub;
   onEvent?: (event: string, detail: string) => void;
 }
 export interface IngestRuntime { stop(): Promise<void>; freshDiagnostics(): ReturnType<FreshCollector["diagnostics"]> }
@@ -32,7 +34,7 @@ export async function startIngestRuntime(options: IngestRuntimeOptions): Promise
   const lifetime = new AbortController();
   const log = options.onEvent ?? ((event: string, detail: string) => console.info(event, detail));
   const error = (event: string, value: unknown) => log(event, (value instanceof Error ? value.message : String(value)).slice(0, 200));
-  const fresh = new FreshCollector(options.db, client, clock, options.fresh, log);
+  const fresh = new FreshCollector(options.db, client, clock, options.fresh, log, undefined, options.chartLive);
   // One runtime owns the service's historical queue. Do not multiply drains:
   // legacy backfill claims are not atomic across independent worker processes.
   await options.db.updateTable("backfill_jobs").set({ status: "queued" }).where("status", "=", "running").execute();

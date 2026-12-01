@@ -4,6 +4,7 @@ import { MAX_CACHED_BUCKETS, bucketDistance, shiftBucket, type ChartBar, type Ch
 import { logicalToView, viewToLogical, type ChartView } from "./chart-navigation";
 import { chartIndicatorCatalogFixture, chartIndicatorResponseFixture } from "../../test/chart-indicator-fixture";
 import { createChartIndicator, parseIndicatorCatalog, type ChartIndicator, type IndicatorComputation, type IndicatorResponse, type IndicatorScope } from "./chart-indicators";
+import type { ChartLiveCandle, ChartLiveEvent, ChartLiveTransport } from "./chart-live";
 
 const layer = vi.hoisted(() => ({ update: vi.fn<(settings: readonly ChartIndicator[], response: IndicatorResponse | undefined) => void>(), dispose: vi.fn(), finishResize: vi.fn(), hasRsi: false }));
 vi.mock("./chart-indicator-renderer", () => ({ ChartIndicatorRenderer: class {
@@ -31,7 +32,7 @@ const engine = vi.hoisted(() => {
       setVisibleRange: vi.fn((next: Range) => { autoScale = false; price = { ...next }; }),
       options: () => ({ autoScale }),
     };
-    return { setData: vi.fn((data: Point[]) => { points = data; }), data: () => points, applyOptions: vi.fn(), priceScale: () => priceScale,
+    return { setData: vi.fn((data: Point[]) => { points = data; }), update: vi.fn((point: Point) => { const index = points.findIndex((entry) => entry.time === point.time); if (index >= 0) points[index] = point; else { points.push(point); points.sort((a, b) => a.time - b.time); } }), data: () => points, applyOptions: vi.fn(), priceScale: () => priceScale,
       reset: () => { points = []; price = { from: 8, to: 14 }; autoScale = true; } };
   };
   const candles = series(); const volumes = series();
@@ -49,6 +50,48 @@ const engine = vi.hoisted(() => {
   return { candles, volumes, chart, scale, resize: (nextWidth: number) => { width = nextWidth; sizeListener?.(); },
     move: (range: Range) => { visible = range; listener?.(range); },
     reset: () => { visible = null; listener = undefined; width = 800; sizeListener = undefined; candles.reset(); volumes.reset(); chart.addSeries.mockReset().mockReturnValueOnce(candles).mockReturnValueOnce(volumes); } };
+});
+
+describe("live display updates are isolated from saved history and indicators", () => {
+  function liveFixture(tf: "1m" | "5m", past = false) {
+    const sessions: { signal: AbortSignal; receive: (event: ChartLiveEvent) => void }[] = [];
+    const transport: ChartLiveTransport = (_context, signal, receive) => new Promise<void>((resolve) => { sessions.push({ signal, receive }); signal.addEventListener("abort", () => resolve(), { once: true }); });
+    const from = past ? 6_000 : shiftBucket(60_000, tf, -100); const to = past ? 12_000 : 60_000;
+    remount({ live: transport, ...(past ? { initialView: { from, to, priceRange: null } } : {}) }, tf);
+    vi.stubGlobal("fetch", vi.fn((url: string, init?: RequestInit) => {
+      reads.push({ url, ...(init ? { init } : {}) });
+      if (init?.method === "POST") { if (typeof init.body !== "string") throw new Error("Expected JSON body"); const body = JSON.parse(init.body) as { scope: IndicatorScope; instances: IndicatorComputation[] }; return Promise.resolve(new Response(JSON.stringify(chartIndicatorResponseFixture(body.scope, body.instances)))); }
+      const query = new URL(url, "http://localhost").searchParams; const start = query.has("from") ? Number(query.get("from")) : from; const end = query.has("to") ? Number(query.get("to")) : to;
+      return Promise.resolve(new Response(JSON.stringify({ bars: [ { ...bar(start), closeAt: shiftBucket(start, tf, 1) } ], from: start, to: end, nextCursor: null, latestAnchor: { closeAt: 60_000 } })));
+    }));
+    const candle = (patch: Partial<ChartLiveCandle> = {}): ChartLiveCandle => ({ ...bar(60_000), closeAt: shiftBucket(60_000, tf, 1), confirmed: false, complete: false, ...patch });
+    const send = (value: ChartLiveCandle) => sessions.at(-1)!.receive({ kind: "candle", instrumentId: 7, timeframe: tf, candle: value });
+    const snapshot = () => sessions.at(-1)!.receive({ kind: "snapshot", instrumentId: 7, timeframe: tf, closedThrough: 60_000, candles: [] });
+    return { sessions, candle, send, snapshot };
+  }
+  it.each(["1m", "5m"] as const)("mutates exactly one %s candle/volume, confirms once and creates the next period only from a real event", async (tf) => {
+    const f = liveFixture(tf); adapter.setIndicators([indicatorSetting("rsi-wilder")]); await tick(0); f.snapshot();
+    const requests = reads.length; const first = f.candle(); f.send(first); f.send(f.candle({ close: "11.501", volume: "11" }));
+    expect(engine.candles.data().filter((point) => point.time === 60_000)).toHaveLength(1);
+    expect(engine.volumes.data().find((point) => point.time === 60_000)?.value).toBe(11);
+    const confirmed = f.candle({ confirmed: true, complete: true, volume: "12" }); f.send(confirmed);
+    const changes = engine.candles.update.mock.calls.length; f.send(first); f.send(confirmed);
+    expect(engine.candles.update).toHaveBeenCalledTimes(changes); expect(engine.volumes.data().find((point) => point.time === 60_000)?.value).toBe(12);
+    f.send(f.candle({ openAt: first.closeAt, closeAt: shiftBucket(first.closeAt, tf, 1) }));
+    expect(engine.candles.data().filter((point) => point.time === first.closeAt)).toHaveLength(1); await tick(200);
+    expect(reads).toHaveLength(requests);
+    expect(layer.update.mock.calls.filter(([, response]) => response).every(([, response]) => response!.scope.asOf === 60_000)).toBe(true);
+  });
+  it.each(["1m", "5m"] as const)("does not move a past %s viewport or schedule reads during a live/gesture update", async (tf) => {
+    const f = liveFixture(tf, true); await tick(0); f.snapshot(); const before = visible(tf); const requests = reads.length;
+    f.send(f.candle()); f.send(f.candle({ volume: "11" })); await tick(100);
+    expect(visible(tf)).toEqual(before); expect(reads).toHaveLength(requests);
+    down(); f.send(f.candle({ volume: "12" })); await tick(500); expect(reads).toHaveLength(requests);
+    window.dispatchEvent(new Event("pointercancel")); await tick(0); expect(visible(tf)).toEqual(before);
+    adapter.setActive(false); expect(f.sessions[0]!.signal.aborted).toBe(true); const count = reads.length;
+    f.send(f.candle({ volume: "999" })); await tick(60_000); expect(reads).toHaveLength(count); expect(f.sessions).toHaveLength(1); expect(vi.getTimerCount()).toBe(0);
+    adapter.setActive(true); await tick(0); expect(f.sessions).toHaveLength(2); adapter.dispose(); expect(f.sessions[1]!.signal.aborted).toBe(true); expect(vi.getTimerCount()).toBe(0);
+  });
 });
 vi.mock("lightweight-charts", () => ({ createChart: () => engine.chart, CandlestickSeries: {}, HistogramSeries: {}, ColorType: { Solid: "solid" }, CrosshairMode: { Normal: 0 }, LineStyle: { Dashed: 2 }, TickMarkType: {} }));
 

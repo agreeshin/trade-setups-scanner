@@ -1,5 +1,6 @@
 import WebSocket from "ws";
 import { validateBar, type KlineBar } from "./bybit.js";
+import type { LiveUpdate } from "./chart-live.js";
 
 export interface WsOptions {
   url: string;
@@ -55,6 +56,31 @@ export function parseConfirmedBars(text: string, symbols: ReadonlySet<string>, n
   return result;
 }
 
+export function parseLiveUpdates(text: string, symbols: ReadonlySet<string>, nowMs: number): { symbol: string; update: LiveUpdate }[] {
+  const payload = JSON.parse(text) as { topic?: string; ts?: number; data?: unknown[] };
+  if (typeof payload.topic !== "string") return [];
+  const symbol = payload.topic.startsWith("kline.1.") ? payload.topic.slice(8) : "";
+  if (!symbols.has(symbol)) return [];
+  if (!Number.isSafeInteger(payload.ts) || payload.ts! < 0 || payload.ts! > nowMs + 5000
+    || !Array.isArray(payload.data) || payload.data.length > 10) throw new Error("invalid live kline envelope");
+  return payload.data.map((value) => {
+    if (typeof value !== "object" || value === null) throw new Error("invalid live kline");
+    const row = value as Record<string, unknown>;
+    if (typeof row.confirm !== "boolean" || row.interval !== "1" || typeof row.start !== "number"
+      || !Number.isSafeInteger(row.start) || row.start < 0 || row.start > nowMs
+      || row.end !== row.start + 59_999 || (row.confirm && row.start + 60_000 > nowMs)) throw new Error("invalid live kline interval");
+    const bar = { openTime: new Date(row.start), open: row.open, high: row.high, low: row.low,
+      close: row.close, volume: row.volume, quoteTurnover: row.turnover } as KlineBar;
+    validateBar(bar);
+    return { symbol, update: { bar, confirmed: row.confirm, sourceAtMs: payload.ts! } };
+  });
+}
+
+export interface LiveObserver {
+  update(symbol: string, update: LiveUpdate): boolean;
+  connection(symbols: readonly string[], connected: boolean): void;
+}
+
 /** One bounded socket/timer owner per shard. No unbounded async message chains. */
 export class BybitClosedStream {
   private shards: { symbols: string[]; stop: () => void }[] = [];
@@ -64,6 +90,7 @@ export class BybitClosedStream {
     private readonly onBar: (symbol: string, bar: KlineBar) => boolean,
     private readonly onEvent: (event: string, detail: string) => void,
     private readonly now: () => number = Date.now,
+    private readonly live?: LiveObserver,
   ) {}
 
   setSymbols(symbols: string[]): void {
@@ -95,6 +122,7 @@ export class BybitClosedStream {
     const allowed = new Set(symbols);
     const clear = () => { clearTimeout(ack); clearInterval(heartbeat); clearTimeout(pong); pong = undefined; };
     const disconnect = () => {
+      this.live?.connection(symbols, false);
       clear();
       if (socket) {
         const old = socket; socket = undefined;
@@ -140,6 +168,7 @@ export class BybitClosedStream {
             if (message.req_id !== "closed-1m" || message.success !== true) throw new Error("subscription rejected");
             acknowledged = true; clearTimeout(ack);
             this.onEvent("ws_subscribed", `${symbols.length} topics`);
+            this.live?.connection(symbols, true);
           } else if (message.op === "pong" || (message.op === "ping" && message.ret_msg === "pong")) {
             clearTimeout(pong); pong = undefined;
             if (acknowledged) attempt = 0;
@@ -147,6 +176,7 @@ export class BybitClosedStream {
             for (const item of parseConfirmedBars(text, allowed, this.now())) {
               if (!this.onBar(item.symbol, item.bar)) throw new Error("fresh write queue full");
             }
+            if (this.live) for (const item of parseLiveUpdates(text, allowed, this.now())) this.live.update(item.symbol, item.update);
           }
         } catch (error) { retry(error instanceof Error ? error.message : "invalid WS message"); }
       });

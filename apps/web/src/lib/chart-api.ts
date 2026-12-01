@@ -59,7 +59,7 @@ export function mergeChartRanges(ranges: readonly ChartRange[]): ChartRange[] {
   return merged;
 }
 
-function isChartBar(raw: unknown): raw is ChartBar {
+export function isChartBar(raw: unknown): raw is ChartBar {
   if (raw === null || typeof raw !== "object") return false;
   const bar = raw as Record<string, unknown>;
   if (!Number.isSafeInteger(bar.openAt) || !Number.isSafeInteger(bar.closeAt) || Number(bar.closeAt) <= Number(bar.openAt)) return false;

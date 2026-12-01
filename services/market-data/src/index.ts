@@ -12,6 +12,7 @@ import { FetchTransport } from "./ingest/transport.js";
 import { BackupManager } from "./backup/routes.js";
 import { startCoverageSummaryBuilder } from "./storage/coverage-summaries.js";
 import { AggregationWorker } from "./aggregation/runtime.js";
+import { ChartLiveHub } from "./ingest/chart-live.js";
 
 const config = loadConfig();
 const db = createDb(config.databaseUrl);
@@ -27,9 +28,11 @@ if (migration.error) {
 }
 
 const clock = new RealClock();
+const chartLive = new ChartLiveHub(() => clock.nowMs());
 const bybit = new BybitClient(new FetchTransport(config.bybit.requestTimeoutMs),
   new AdaptiveGate(config.bybit.gate, clock, createGatePersistence(db)), clock);
 const app = await buildApp({
+  chartLive,
   db,
   apiKeys: config.apiKeys,
   backfillLimits: config.backfillLimits,
@@ -57,6 +60,7 @@ aggregation.start();
 
 if (process.env.BYBIT_INGEST_ENABLED === "1") {
   ingestRuntime = await startIngestRuntime({ db, databaseUrl: config.databaseUrl, client: bybit,
+    chartLive,
     fresh: config.bybit.fresh, backfillLimits: config.backfillLimits, aggregationLimits: config.aggregation,
     onEvent: (event, detail) => {
       if (event.endsWith("_failed")) app.log.error({ event, detail }, "market-data ingest");

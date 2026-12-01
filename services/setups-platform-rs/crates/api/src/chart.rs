@@ -2,6 +2,8 @@
 //! path controls collection, trading, reconstruction or live heads.
 #[path = "chart_indicators.rs"]
 mod indicators;
+#[path = "chart_live.rs"]
+mod live;
 #[path = "chart_workspace.rs"]
 mod workspace;
 use crate::{SessionAuth, replay::guard_auth};
@@ -32,6 +34,7 @@ pub struct ChartState {
     pub market: MarketDataClient,
     pub pool: PgPool,
     requests: Semaphore,
+    live_requests: Arc<Semaphore>,
 }
 
 impl ChartState {
@@ -41,6 +44,7 @@ impl ChartState {
             market,
             pool,
             requests: Semaphore::new(4),
+            live_requests: Arc::new(Semaphore::new(32)),
         }
     }
 }
@@ -48,6 +52,7 @@ impl ChartState {
 pub fn chart_router(state: Arc<ChartState>) -> Router {
     Router::new()
         .route("/v1/chart/bars", get(bars))
+        .route("/v1/chart/live", get(live::stream))
         .route("/v1/chart/indicators", get(indicators::catalog))
         .route(
             "/v1/chart/indicator-requests",

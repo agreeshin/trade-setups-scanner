@@ -5,6 +5,7 @@ import { initializeCollectionTails } from "../storage/watermarks.js";
 import type { BybitClient, KlineBar } from "./bybit.js";
 import type { Clock } from "./clock.js";
 import { BybitClosedStream, DEFAULT_WS_OPTIONS, type WsOptions } from "./websocket.js";
+import type { ChartLiveHub } from "./chart-live.js";
 
 const MINUTE = 60_000;
 export interface FreshOptions {
@@ -62,13 +63,15 @@ export class FreshCollector {
     private readonly options: FreshOptions = DEFAULT_FRESH_OPTIONS,
     private readonly onEvent: (event: string, detail: string) => void = (event, detail) => console.info(event, detail),
     stream?: Pick<BybitClosedStream, "setSymbols" | "stop">,
+    private readonly chartLive?: ChartLiveHub,
   ) {
     for (const value of [options.batchMaxRows, options.batchMaxBytes, options.batchDwellMs, options.batchTransactionTimeoutMs])
       if (!Number.isSafeInteger(value) || value < 1) throw new Error("invalid fresh batch limits");
-    this.stream = stream ?? new BybitClosedStream(options.ws, (symbol, bar) => this.enqueue(symbol, bar), onEvent, () => clock.nowMs());
+    this.stream = stream ?? new BybitClosedStream(options.ws, (symbol, bar) => this.enqueue(symbol, bar), onEvent, () => clock.nowMs(), chartLive);
   }
 
   async start(): Promise<void> {
+    this.chartLive?.setActive(true);
     await this.pollOnce();
     this.timer = setInterval(() => { void this.pollOnce().catch((error: unknown) => this.error("fresh_poll_failed", error)); }, this.options.tickMs);
   }
@@ -95,7 +98,7 @@ export class FreshCollector {
       this.targets.delete(symbol); this.repairs.delete(target.id);
     }
     for (const row of rows) if (!this.targets.has(row.symbol)) this.targets.set(row.symbol, { ...row, retryAt: 0 });
-    this.stream.setSymbols([...symbols]);
+    this.stream.setSymbols([...new Set([...symbols, ...(this.chartLive?.symbols() ?? [])])]);
     if (rows.length === 0) return;
     const now = this.clock.nowMs();
     const to = Math.floor((now - this.options.fallbackDelayMs) / MINUTE) * MINUTE - MINUTE;
@@ -254,6 +257,7 @@ export class FreshCollector {
   }
 
   async stop(): Promise<void> {
+    this.chartLive?.setActive(false);
     clearInterval(this.timer);
     clearTimeout(this.dwell); this.dwell = undefined;
     this.lifetime.abort(new Error("fresh collector stopped"));
