@@ -7,17 +7,18 @@ import { RouteActiveContext } from "./route-active";
 import { chartSetupContextFixture } from "../../test/chart-setup-context-fixture";
 import type { ChartAdapterOptions, ChartStatus } from "../lib/chart-adapter";
 import type { ChartIndicator } from "../lib/chart-indicators";
-import type { ChartWorkspace, ChartWorkspaceOperation } from "../lib/chart-workspace";
+import { DEFAULT_RSI_PANEL_RATIO, MAX_WORKSPACE_RESPONSE_BYTES, type ChartWorkspace, type ChartWorkspaceOperation } from "../lib/chart-workspace";
 
-const engine = vi.hoisted(() => ({ instances: [] as { instrumentId: number; timeframe: string; options: ChartAdapterOptions; disposed: boolean; active: boolean; indicators: readonly ChartIndicator[] }[] }));
+const engine = vi.hoisted(() => ({ indicatorRetries: 0, instances: [] as { instrumentId: number; timeframe: string; options: ChartAdapterOptions; disposed: boolean; active: boolean; indicators: readonly ChartIndicator[]; indicatorRatio: number; report: (status: ChartStatus) => void }[] }));
 vi.mock("../lib/chart-adapter", () => ({ ChartAdapter: class {
   private readonly item: typeof engine.instances[number];
   constructor(_host: HTMLElement, _tooltip: HTMLElement, instrumentId: number, timeframe: string, report: (status: ChartStatus) => void, options: ChartAdapterOptions) {
-    this.item = { instrumentId, timeframe, options, disposed: false, active: false, indicators: [] }; engine.instances.push(this.item); report({ kind: "ready", count: 1 });
+    this.item = { instrumentId, timeframe, options, disposed: false, active: false, indicators: [], indicatorRatio: 0.25, report }; engine.instances.push(this.item); report({ kind: "ready", count: 1 });
   }
   setActive(active: boolean) { this.item.active = active; if (active && this.item.options.initialView) this.item.options.onViewChange?.(this.item.options.initialView); }
   setIndicators(indicators: readonly ChartIndicator[]) { this.item.indicators = indicators; }
-  setIndicatorRatio() { /* No geometry in route ownership tests. */ }
+  setIndicatorRatio(ratio: number) { this.item.indicatorRatio = ratio; }
+  retryIndicators() { engine.indicatorRetries += 1; }
   dispose() { this.item.disposed = true; }
 } }));
 const json = (value: unknown, status = 200) => new Response(JSON.stringify(value), { status });
@@ -25,13 +26,17 @@ const workspace: ChartWorkspace = { revision: 7, selectedInstrumentId: 1, pins: 
   views: { 1: { timeframe: "1m", from: 1_796_028_000, to: 1_796_040_000, priceRange: { min: 80, max: 150 } } } };
 const directView = { from: 1_796_022_000, to: 1_796_028_000, priceRange: null };
 const directSearch = (patch: Record<string, string> = {}) => `?${new URLSearchParams({ instrumentId: "2", tf: "5m", from: String(directView.from), to: String(directView.to), ...patch })}`;
+const personalIndicator = (length = 14, visible = true): ChartIndicator => ({ computation: { instanceId: `personal-rsi-${length}`, definitionId: "rsi-wilder", version: 1, params: { length } }, visible,
+  presentation: { color: "#aabbcc", width: 3, lineStyle: "dashed", overbought: 75.5, oversold: 24.5 } });
+const personalDocument = (length = 14, rsiPanelRatio = 0.41): ChartWorkspace => ({ ...workspace, indicators: [personalIndicator(length), personalIndicator(28, false)], rsiPanelRatio,
+  views: { ...workspace.views, 2: { timeframe: "1h", from: null, to: null, priceRange: { min: 10, max: 20 } } } });
 const catalog = [{ id: 1, exchange: "bybit", category: "linear", symbol: "BTCUSDT", status: "Trading" }, { id: 2, exchange: "other", category: "linear", symbol: "ETHUSDT", status: "Trading" }];
 const calls: { path: string; init?: RequestInit }[] = [];
 let contextResponse: (id: number) => Response | Promise<Response>;
 let catalogResponse: () => Response | Promise<Response>;
 let workspaceResponse: (init?: RequestInit) => Response | Promise<Response>;
 beforeEach(() => {
-  engine.instances.length = 0; calls.length = 0; contextResponse = (id) => json(chartSetupContextFixture(id)); catalogResponse = () => json({ instruments: catalog });
+  engine.instances.length = 0; engine.indicatorRetries = 0; calls.length = 0; contextResponse = (id) => json(chartSetupContextFixture(id)); catalogResponse = () => json({ instruments: catalog });
   workspaceResponse = () => json(workspace);
   vi.stubGlobal("fetch", vi.fn((path: string, init?: RequestInit) => {
     calls.push({ path, ...(init ? { init } : {}) });
@@ -54,51 +59,115 @@ const mount = (url: string) => render(<MemoryRouter initialEntries={[url]}><Harn
 const mutations = () => calls.filter(({ init }) => init?.method === "PATCH");
 const workspaceCalls = () => calls.filter(({ path }) => path === "/v1/chart/workspace");
 const acceptedWorkspace = (revision = 8): ChartWorkspace => ({ ...workspace, revision, selectedInstrumentId: 2, views: { ...workspace.views, 2: { timeframe: "5m", ...directView } } });
+const personalReadSettled = () => waitFor(() => expect(screen.queryByRole("status", { name: "Чтение личных индикаторов" })).toBeNull());
+
+it.each(["valid", "missing"])("direct personal workspace GET waits for exact %s catalog resolution", async (kind) => {
+  let finish!: (response: Response) => void; catalogResponse = () => new Promise<Response>((resolve) => { finish = resolve; }); mount(`/chart${directSearch()}`);
+  await waitFor(() => expect(calls).toHaveLength(1)); expect(workspaceCalls()).toHaveLength(0); expect(engine.instances).toHaveLength(0);
+  await act(async () => { finish(json({ instruments: kind === "valid" ? catalog : [catalog[0]] })); await Promise.resolve(); });
+  if (kind === "valid") { await screen.findByRole("img", { name: /ETHUSDT/ }); await personalReadSettled(); expect(workspaceCalls()).toHaveLength(1); }
+  else { expect(await screen.findByRole("alert")).toHaveTextContent("ID 2 отсутствует"); expect(workspaceCalls()).toHaveLength(0); }
+  expect(mutations()).toHaveLength(0);
+});
+it("merges only personal instances/presentation and RSI ratio into the exact direct view with no writer/live or persistence from gestures/indicator retry", async () => {
+  const document = personalDocument(); workspaceResponse = () => json(document);
+  mount(`/chart${directSearch()}`); await screen.findByRole("img", { name: /ETHUSDT, other, 5m/ }); await waitFor(() => expect(engine.instances.at(-1)?.indicatorRatio).toBe(0.41)); const item = engine.instances.at(-1)!;
+  expect(item.indicators).toEqual(document.indicators); expect(item.options.initialView).toEqual(directView); expect(item.instrumentId).toBe(2); expect(item.timeframe).toBe("5m"); expect(item.options.exactInitialView).toBe(true); expect(item.options.live).toBe(false);
+  expect(screen.queryByLabelText("Закреплённые инструменты")).toBeNull(); expect(screen.queryByRole("button", { name: "Индикаторы" })).toBeNull();
+  act(() => { item.options.onViewChange?.({ from: 300, to: 600, priceRange: null }); item.options.onIndicatorRatioChange?.(0.47); item.report({ kind: "ready", count: 1, indicators: { kind: "error", error: "indicator_resource_limit" } }); });
+  fireEvent.click(screen.getByRole("button", { name: "Повторить индикаторы" })); expect(engine.indicatorRetries).toBe(1); expect(workspaceCalls()).toHaveLength(1); expect(mutations()).toHaveLength(0); expect(engine.instances).toHaveLength(1);
+  expect(workspaceCalls()[0]!.init?.credentials).toBe("same-origin"); expect(new Headers(workspaceCalls()[0]!.init?.headers).get("x-platform-request")).toBe("1");
+});
+it("keeps all-hidden personal instances hidden without showing an indicator status or changing the direct identity", async () => {
+  workspaceResponse = () => json({ ...workspace, indicators: [personalIndicator(28, false)], rsiPanelRatio: 0.35 });
+  mount(`/chart${directSearch()}`); await screen.findByRole("img", { name: /ETHUSDT/ }); await waitFor(() => expect(engine.instances.at(-1)?.indicatorRatio).toBe(0.35));
+  expect(engine.instances.at(-1)!.indicators).toEqual([personalIndicator(28, false)]); expect(screen.queryByLabelText("Состояние индикаторов")).toBeNull(); expect(engine.instances.at(-1)!.options.initialView).toEqual(directView); expect(mutations()).toHaveLength(0);
+});
+it("keeps candles mounted with empty/default settings after an initial workspace failure, then retries only the personal snapshot", async () => {
+  workspaceResponse = () => json({}, 503); mount(`/chart${directSearch()}`); await screen.findByRole("img", { name: /ETHUSDT/ });
+  expect(await screen.findByRole("alert", { name: "Личные индикаторы" })).toHaveTextContent("503"); const item = engine.instances.at(-1)!;
+  expect(item.indicators).toEqual([]); expect(item.indicatorRatio).toBe(DEFAULT_RSI_PANEL_RATIO); expect(item.options.initialView).toEqual(directView); expect(item.active).toBe(true);
+  workspaceResponse = () => json(personalDocument()); fireEvent.click(screen.getByRole("button", { name: "Повторить личные индикаторы" })); await waitFor(() => expect(item.indicatorRatio).toBe(0.41));
+  expect(screen.queryByRole("alert", { name: "Личные индикаторы" })).toBeNull(); expect(item.indicators).toEqual(personalDocument().indicators); expect(engine.instances).toHaveLength(1); expect(item.disposed).toBe(false);
+  expect(calls.map(({ path }) => path)).toEqual(["/v1/instruments", "/v1/chart/workspace", "/v1/chart/workspace"]); expect(mutations()).toHaveLength(0);
+});
+it.each(["malformed", "oversized"])("fails open without weakening bounded parsing for a %s personal workspace response", async (kind) => {
+  workspaceResponse = () => kind === "malformed" ? json({ ...workspace, indicators: [personalIndicator(0)] }) : new Response("x".repeat(MAX_WORKSPACE_RESPONSE_BYTES + 1));
+  mount(`/chart${directSearch()}`); await screen.findByRole("img", { name: /ETHUSDT/ }); expect(await screen.findByRole("alert", { name: "Личные индикаторы" })).toHaveTextContent(kind === "malformed" ? "invalid_chart_workspace_indicators" : "лимит размера");
+  expect(engine.instances.at(-1)!.options.initialView).toEqual(directView); expect(engine.instances.at(-1)!.indicatorRatio).toBe(DEFAULT_RSI_PANEL_RATIO); expect(workspaceCalls()).toHaveLength(1); expect(mutations()).toHaveLength(0);
+});
+it("retains the last good personal snapshot on failed reactivation/retry, and waits for a new resolved catalog before rereading workspace", async () => {
+  workspaceResponse = () => json(personalDocument()); mount(`/chart${directSearch()}`); await screen.findByRole("img", { name: /ETHUSDT/ }); await waitFor(() => expect(engine.instances.at(-1)?.indicatorRatio).toBe(0.41)); const item = engine.instances.at(-1)!;
+  fireEvent.click(screen.getByText("Away")); let finishCatalog!: (response: Response) => void; catalogResponse = () => new Promise<Response>((resolve) => { finishCatalog = resolve; }); workspaceResponse = () => json({}, 503);
+  fireEvent.click(screen.getByText("Back")); await waitFor(() => expect(calls.filter(({ path }) => path === "/v1/instruments")).toHaveLength(2)); expect(workspaceCalls()).toHaveLength(1); expect(screen.getByRole("button", { name: "Принять в рабочее место" })).toBeDisabled();
+  await act(async () => { finishCatalog(json({ instruments: catalog })); await Promise.resolve(); }); expect(await screen.findByRole("alert", { name: "Личные индикаторы" })).toHaveTextContent("последние успешно прочитанные");
+  expect(item.indicators).toEqual(personalDocument().indicators); expect(item.indicatorRatio).toBe(0.41); expect(workspaceCalls()).toHaveLength(2);
+  fireEvent.click(screen.getByRole("button", { name: "Повторить личные индикаторы" })); await waitFor(() => expect(workspaceCalls()).toHaveLength(3)); await personalReadSettled(); expect(item.indicators).toEqual(personalDocument().indicators); expect(item.indicatorRatio).toBe(0.41);
+  workspaceResponse = () => json(personalDocument(35, 0.33)); fireEvent.click(screen.getByRole("button", { name: "Повторить личные индикаторы" })); await waitFor(() => expect(item.indicatorRatio).toBe(0.33)); expect(item.indicators).toEqual(personalDocument(35, 0.33).indicators);
+  expect(engine.instances).toHaveLength(1); expect(item.disposed).toBe(false); expect(mutations()).toHaveLength(0); expect(screen.queryByRole("alert", { name: "Личные индикаторы" })).toBeNull();
+});
+it.each(["replace", "inactive", "unmount"])("aborts a personal read on %s and isolates its late snapshot", async (mode) => {
+  let finish!: (response: Response) => void; workspaceResponse = () => new Promise<Response>((resolve) => { finish = resolve; }); const rendered = mount(`/chart${directSearch()}`);
+  await screen.findByRole("img", { name: /ETHUSDT/ }); await waitFor(() => expect(workspaceCalls()).toHaveLength(1)); const signal = workspaceCalls()[0]!.init?.signal; workspaceResponse = () => json(personalDocument(35, 0.33));
+  if (mode === "replace") fireEvent.click(screen.getByText("DirectFrom")); else if (mode === "inactive") fireEvent.click(screen.getByText("Away")); else rendered.unmount(); expect(signal?.aborted).toBe(true);
+  if (mode === "replace") await waitFor(() => expect(engine.instances.at(-1)?.indicatorRatio).toBe(0.33));
+  await act(async () => { finish(json(personalDocument())); await Promise.resolve(); });
+  if (mode === "inactive") { fireEvent.click(screen.getByText("Back")); await waitFor(() => expect(engine.instances.at(-1)?.indicatorRatio).toBe(0.33)); }
+  if (mode !== "unmount") { expect(engine.instances.at(-1)!.indicators).toEqual(personalDocument(35, 0.33).indicators); expect(screen.queryByRole("alert", { name: "Личные индикаторы" })).toBeNull(); }
+  expect(workspaceCalls()).toHaveLength(mode === "unmount" ? 1 : 2); expect(mutations()).toHaveLength(0);
+});
+it("acceptance starts a distinct fresh GET even while the passive personal snapshot is pending", async () => {
+  let finishPersonal!: (response: Response) => void; let reads = 0;
+  workspaceResponse = (init) => init?.method === "PATCH" ? json(acceptedWorkspace(42)) : ++reads === 1 ? new Promise<Response>((resolve) => { finishPersonal = resolve; }) : json({ ...workspace, revision: 41 });
+  mount(`/chart${directSearch()}`); await screen.findByRole("img", { name: /ETHUSDT/ }); await waitFor(() => expect(workspaceCalls()).toHaveLength(1)); fireEvent.click(screen.getByRole("button", { name: "Принять в рабочее место" }));
+  await waitFor(() => expect(screen.getByRole("status", { name: "Принятие вида" })).toHaveTextContent("Вид принят")); expect(workspaceCalls().map(({ init }) => init?.method ?? "GET")).toEqual(["GET", "GET", "PATCH"]); expect((JSON.parse(mutations()[0]!.init!.body as string) as { revision: number }).revision).toBe(41);
+  await act(async () => { finishPersonal(json(personalDocument())); await Promise.resolve(); }); await waitFor(() => expect(engine.instances.at(-1)?.indicatorRatio).toBe(0.41)); expect(engine.instances.at(-1)!.options.initialView).toEqual(directView); expect(engine.instances.at(-1)!.options.live).toBe(false); expect(mutations()).toHaveLength(1);
+});
 
 it("accepts the frozen direct view only on click, single-flight, with accessible success and no navigation or indicator/live activation", async () => {
-  let finish!: (response: Response) => void; workspaceResponse = (init) => init?.method === "PATCH" ? new Promise<Response>((resolve) => { finish = resolve; }) : json(workspace);
+  let finish!: (response: Response) => void; let reads = 0; workspaceResponse = (init) => init?.method === "PATCH" ? new Promise<Response>((resolve) => { finish = resolve; }) : json({ ...workspace, revision: ++reads === 1 ? 7 : 41 });
   mount(`/chart${directSearch()}`); await screen.findByRole("img", { name: /ETHUSDT/ }); await waitFor(() => expect(engine.instances).toHaveLength(1)); const item = engine.instances.at(-1)!;
-  const button = screen.getByRole("button", { name: "Принять в рабочее место" }); expect(workspaceCalls()).toHaveLength(0);
+  await personalReadSettled(); const button = screen.getByRole("button", { name: "Принять в рабочее место" }); expect(workspaceCalls()).toHaveLength(1); expect(mutations()).toHaveLength(0);
   act(() => { item.options.onViewChange?.({ from: 300, to: 600, priceRange: null }); button.click(); button.click(); });
-  expect(await screen.findByRole("status", { name: "Принятие вида" })).toHaveTextContent("Чтение актуальной версии"); await waitFor(() => expect(workspaceCalls()).toHaveLength(2)); expect(button).toBeDisabled();
-  const patch = workspaceCalls()[1]!.init!; expect(JSON.parse(patch.body as string)).toEqual({ revision: 7, operation: { kind: "acceptView", instrumentId: 2, view: { timeframe: "5m", ...directView } } });
+  expect(await screen.findByRole("status", { name: "Принятие вида" })).toHaveTextContent("Чтение актуальной версии"); await waitFor(() => expect(workspaceCalls()).toHaveLength(3)); expect(button).toBeDisabled();
+  const patch = workspaceCalls()[2]!.init!; expect(JSON.parse(patch.body as string)).toEqual({ revision: 41, operation: { kind: "acceptView", instrumentId: 2, view: { timeframe: "5m", ...directView } } });
   for (const { init } of workspaceCalls()) { expect(init?.credentials).toBe("same-origin"); expect(new Headers(init?.headers).get("x-platform-request")).toBe("1"); }
-  await act(async () => { finish(json(acceptedWorkspace())); await Promise.resolve(); });
-  expect(screen.getByRole("status", { name: "Принятие вида" })).toHaveTextContent("Вид принят в рабочее место"); expect(button).toBeDisabled(); fireEvent.click(button); expect(workspaceCalls()).toHaveLength(2);
+  await act(async () => { finish(json(acceptedWorkspace(42))); await Promise.resolve(); });
+  expect(screen.getByRole("status", { name: "Принятие вида" })).toHaveTextContent("Вид принят в рабочее место"); expect(button).toBeDisabled(); fireEvent.click(button); expect(workspaceCalls()).toHaveLength(3);
   expect(screen.getByLabelText("Current URL")).toHaveTextContent(`/chart${directSearch()}`); expect(engine.instances).toHaveLength(1); expect(item.disposed).toBe(false); expect(item.options.live).toBe(false); expect(item.indicators).toEqual([]);
   expect(calls.every(({ path }) => ["/v1/instruments", "/v1/chart/workspace"].includes(path))).toBe(true);
 });
 it("acceptance conflict does not read or replay automatically; a second click starts with the latest revision", async () => {
   let fail = true; let revision = 7;
   workspaceResponse = (init) => init?.method === "PATCH" ? fail ? json({}, 409) : json(acceptedWorkspace(revision + 1)) : json({ ...workspace, revision });
-  mount(`/chart${directSearch()}`); await screen.findByRole("img", { name: /ETHUSDT/ }); const button = screen.getByRole("button", { name: "Принять в рабочее место" }); fireEvent.click(button);
-  expect(await screen.findByRole("alert")).toHaveTextContent("409"); expect(workspaceCalls()).toHaveLength(2); expect(button).toBeEnabled();
-  await act(async () => { await Promise.resolve(); }); expect(workspaceCalls()).toHaveLength(2);
+  mount(`/chart${directSearch()}`); await screen.findByRole("img", { name: /ETHUSDT/ }); await personalReadSettled(); const button = screen.getByRole("button", { name: "Принять в рабочее место" }); fireEvent.click(button);
+  expect(await screen.findByRole("alert", { name: "Принятие вида" })).toHaveTextContent("409"); expect(workspaceCalls()).toHaveLength(3); expect(button).toBeEnabled();
+  await act(async () => { await Promise.resolve(); }); expect(workspaceCalls()).toHaveLength(3);
   fail = false; revision = 19; fireEvent.click(button); await waitFor(() => expect(screen.getByRole("status", { name: "Принятие вида" })).toHaveTextContent("Вид принят"));
-  expect(workspaceCalls().map(({ init }) => init?.method ?? "GET")).toEqual(["GET", "PATCH", "GET", "PATCH"]);
+  expect(workspaceCalls().map(({ init }) => init?.method ?? "GET")).toEqual(["GET", "GET", "PATCH", "GET", "PATCH"]);
   expect(mutations().map(({ init }) => (JSON.parse(init!.body as string) as { revision: number }).revision)).toEqual([7, 19]);
 });
 it.each(["read", "write"])("acceptance %s failure is actionable and retries only by another explicit click", async (phase) => {
-  let fail = true; workspaceResponse = (init) => fail && (phase === "read" || init?.method === "PATCH") ? json({}, 503) : json(init?.method === "PATCH" ? acceptedWorkspace() : workspace);
-  mount(`/chart${directSearch()}`); await screen.findByRole("img", { name: /ETHUSDT/ }); const button = screen.getByRole("button", { name: "Принять в рабочее место" }); fireEvent.click(button);
-  expect(await screen.findByRole("alert")).toHaveTextContent("503"); expect(workspaceCalls()).toHaveLength(phase === "read" ? 1 : 2); expect(button).toBeEnabled();
-  fail = false; fireEvent.click(button); await waitFor(() => expect(screen.getByRole("status", { name: "Принятие вида" })).toHaveTextContent("Вид принят")); expect(workspaceCalls()).toHaveLength(phase === "read" ? 3 : 4);
+  let fail = true; let reads = 0; workspaceResponse = (init) => init?.method !== "PATCH" && ++reads === 1 ? json(workspace) : fail && (phase === "read" || init?.method === "PATCH") ? json({}, 503) : json(init?.method === "PATCH" ? acceptedWorkspace() : workspace);
+  mount(`/chart${directSearch()}`); await screen.findByRole("img", { name: /ETHUSDT/ }); await personalReadSettled(); const button = screen.getByRole("button", { name: "Принять в рабочее место" }); fireEvent.click(button);
+  expect(await screen.findByRole("alert", { name: "Принятие вида" })).toHaveTextContent("503"); expect(workspaceCalls()).toHaveLength(phase === "read" ? 2 : 3); expect(button).toBeEnabled();
+  fail = false; fireEvent.click(button); await waitFor(() => expect(screen.getByRole("status", { name: "Принятие вида" })).toHaveTextContent("Вид принят")); expect(workspaceCalls()).toHaveLength(phase === "read" ? 4 : 5);
 });
 it.each(["read", "write"])("aborts a pending acceptance %s on context replacement and ignores its late response", async (phase) => {
-  let finish!: (response: Response) => void;
-  workspaceResponse = (init) => phase === "read" || init?.method === "PATCH" ? new Promise<Response>((resolve) => { finish = resolve; }) : json(workspace);
-  mount(`/chart${directSearch()}`); await screen.findByRole("img", { name: /ETHUSDT/ }); fireEvent.click(screen.getByRole("button", { name: "Принять в рабочее место" }));
-  const count = phase === "read" ? 1 : 2; await waitFor(() => expect(workspaceCalls()).toHaveLength(count)); const signal = workspaceCalls().at(-1)!.init?.signal;
+  let finish!: (response: Response) => void; let reads = 0;
+  workspaceResponse = (init) => (init?.method !== "PATCH" ? phase === "read" && ++reads === 2 : true) ? new Promise<Response>((resolve) => { finish = resolve; }) : json(workspace);
+  mount(`/chart${directSearch()}`); await screen.findByRole("img", { name: /ETHUSDT/ }); await personalReadSettled(); fireEvent.click(screen.getByRole("button", { name: "Принять в рабочее место" }));
+  const count = phase === "read" ? 2 : 3; await waitFor(() => expect(workspaceCalls()).toHaveLength(count)); const signal = workspaceCalls().at(-1)!.init?.signal;
   fireEvent.click(screen.getByText("DirectFrom")); await screen.findByRole("img", { name: /ETHUSDT/ }); expect(signal?.aborted).toBe(true);
-  await act(async () => { finish(json(acceptedWorkspace())); await Promise.resolve(); }); expect(workspaceCalls()).toHaveLength(count); expect(screen.queryByRole("status", { name: "Принятие вида" })).toBeNull();
+  await personalReadSettled(); await act(async () => { finish(json(acceptedWorkspace())); await Promise.resolve(); }); expect(workspaceCalls()).toHaveLength(count + 1); expect(screen.queryByRole("status", { name: "Принятие вида" })).toBeNull();
   expect(screen.getByRole("button", { name: "Принять в рабочее место" })).toBeEnabled(); expect(engine.instances.at(-1)!.options.initialView?.from).toBe(directView.from + 300);
 });
 it.each(["inactive", "unmount"])("aborts acceptance on %s and does not apply its late ACK", async (mode) => {
   let finish!: (response: Response) => void; workspaceResponse = (init) => init?.method === "PATCH" ? new Promise<Response>((resolve) => { finish = resolve; }) : json(workspace);
-  const rendered = mount(`/chart${directSearch()}`); await screen.findByRole("img", { name: /ETHUSDT/ }); fireEvent.click(screen.getByRole("button", { name: "Принять в рабочее место" })); await waitFor(() => expect(workspaceCalls()).toHaveLength(2)); const signal = workspaceCalls()[1]!.init?.signal;
+  const rendered = mount(`/chart${directSearch()}`); await screen.findByRole("img", { name: /ETHUSDT/ }); await personalReadSettled(); fireEvent.click(screen.getByRole("button", { name: "Принять в рабочее место" })); await waitFor(() => expect(workspaceCalls()).toHaveLength(3)); const signal = workspaceCalls()[2]!.init?.signal;
   if (mode === "inactive") fireEvent.click(screen.getByText("Away")); else rendered.unmount(); expect(signal?.aborted).toBe(true);
-  await act(async () => { finish(json(acceptedWorkspace())); await Promise.resolve(); }); expect(workspaceCalls()).toHaveLength(2); expect(screen.queryByRole("status", { name: "Принятие вида" })).toBeNull();
-  if (mode === "inactive") { fireEvent.click(screen.getByText("Back")); await screen.findByRole("img", { name: /ETHUSDT/ }); expect(screen.getByRole("button", { name: "Принять в рабочее место" })).toBeEnabled(); }
+  await act(async () => { finish(json(acceptedWorkspace())); await Promise.resolve(); }); expect(workspaceCalls()).toHaveLength(3); expect(screen.queryByRole("status", { name: "Принятие вида" })).toBeNull();
+  if (mode === "inactive") { fireEvent.click(screen.getByText("Back")); await screen.findByRole("img", { name: /ETHUSDT/ }); await waitFor(() => expect(screen.getByRole("button", { name: "Принять в рабочее место" })).toBeEnabled()); }
 });
 it("ordinary chart restores an explicitly accepted single-bucket view exactly", async () => {
   const to = directView.from + 300; let server: ChartWorkspace = workspace;
@@ -121,15 +190,15 @@ it("does not recreate an accepted single-bucket adapter when real workspace navi
   await waitFor(() => expect(server.views[2]?.from).toBe(directView.from - 300)); expect(mutations()).toHaveLength(1); expect(engine.instances).toHaveLength(1); expect(item.disposed).toBe(false); expect(item.active).toBe(true);
 });
 
-it("direct chart opens only the exact authorized identity/window without workspace, indicators or live", async () => {
-  mount(`/chart${directSearch()}&extra=ignored`); await screen.findByRole("img", { name: /ETHUSDT, other, 5m/ });
+it("direct chart opens only the exact authorized identity/window with read-only workspace settings and no live or writes", async () => {
+  mount(`/chart${directSearch()}&extra=ignored`); await screen.findByRole("img", { name: /ETHUSDT, other, 5m/ }); await personalReadSettled();
   const item = engine.instances.at(-1)!;
   expect(item.instrumentId).toBe(2); expect(item.timeframe).toBe("5m"); expect(item.options.initialView).toEqual(directView);
   expect(item.options.live).toBe(false); expect(item.options.exactInitialView).toBe(true); expect(item.indicators).toEqual([]); expect(item.options.savedPosition).toBeUndefined(); expect(item.options.savedCauses).toBeUndefined();
   expect(screen.getByLabelText("Окно прямой ссылки")).toHaveTextContent(`UTC seconds [${directView.from}, ${directView.to})`);
   expect(screen.queryByRole("button", { name: "Индикаторы" })).toBeNull(); expect(screen.queryByLabelText("Закреплённые инструменты")).toBeNull();
   act(() => { item.options.onViewChange?.({ from: 300, to: 600, priceRange: null }); item.options.onIndicatorRatioChange?.(0.4); });
-  expect(calls.map(({ path }) => path)).toEqual(["/v1/instruments"]); expect(mutations()).toEqual([]);
+  expect(calls.map(({ path }) => path)).toEqual(["/v1/instruments", "/v1/chart/workspace"]); expect(mutations()).toEqual([]);
   expect(calls[0]!.init?.credentials).toBe("same-origin"); expect(new Headers(calls[0]!.init?.headers).get("x-platform-request")).toBe("1");
 });
 it.each([
@@ -156,8 +225,8 @@ it.each(["missing", "unavailable"])("direct chart explains %s catalog identity a
   mount(`/chart${directSearch()}`); expect(await screen.findByRole("alert")).toHaveTextContent(kind === "missing" ? "ID 2 отсутствует" : "HTTP 503");
   expect(screen.queryByRole("button", { name: "Принять в рабочее место" })).toBeNull();
   expect(engine.instances).toHaveLength(0); catalogResponse = () => json({ instruments: catalog });
-  fireEvent.click(screen.getByRole("button", { name: "Повторить каталог" })); await screen.findByRole("img", { name: /ETHUSDT, other, 5m/ });
-  expect(calls.map(({ path }) => path)).toEqual(["/v1/instruments", "/v1/instruments"]); expect(engine.instances.at(-1)!.options.initialView).toEqual(directView);
+  fireEvent.click(screen.getByRole("button", { name: "Повторить каталог" })); await screen.findByRole("img", { name: /ETHUSDT, other, 5m/ }); await personalReadSettled();
+  expect(calls.map(({ path }) => path)).toEqual(["/v1/instruments", "/v1/instruments", "/v1/chart/workspace"]); expect(engine.instances.at(-1)!.options.initialView).toEqual(directView);
 });
 it.each(["DirectFrom", "DirectTo"])("direct chart remounts on %s and restores each exact range with Back/Forward", async (link) => {
   mount(`/chart${directSearch()}`); await screen.findByRole("img", { name: /ETHUSDT/ }); const original = engine.instances.at(-1)!;
@@ -166,11 +235,11 @@ it.each(["DirectFrom", "DirectTo"])("direct chart remounts on %s and restores ea
   expect(original.disposed).toBe(true); expect(engine.instances).toHaveLength(2);
   fireEvent.click(screen.getByText("Back")); await waitFor(() => expect(engine.instances.at(-1)!.options.initialView).toEqual(directView));
   fireEvent.click(screen.getByText("Forward")); await waitFor(() => expect(engine.instances.at(-1)!.options.initialView).toEqual(changed));
-  expect(engine.instances).toHaveLength(4); expect(calls.every(({ path }) => path === "/v1/instruments")).toBe(true); expect(mutations()).toHaveLength(0);
+  await personalReadSettled(); expect(engine.instances).toHaveLength(4); expect(calls.every(({ path }) => ["/v1/instruments", "/v1/chart/workspace"].includes(path))).toBe(true); expect(workspaceCalls()).toHaveLength(4); expect(mutations()).toHaveLength(0);
 });
 it("direct chart restores ordinary workspace through Back/Forward without contextual writes", async () => {
   mount("/chart"); await screen.findByRole("img", { name: /BTCUSDT, bybit, 1m/ }); const ordinary = engine.instances.at(-1)!;
-  fireEvent.click(screen.getByText("Direct2")); await screen.findByRole("img", { name: /ETHUSDT, other, 5m/ });
+  fireEvent.click(screen.getByText("Direct2")); await screen.findByRole("img", { name: /ETHUSDT, other, 5m/ }); await personalReadSettled();
   expect(ordinary.disposed).toBe(true); expect(engine.instances.at(-1)!.options.initialView).toEqual(directView);
   const directCalls = calls.length;
   act(() => { engine.instances.at(-1)!.options.onViewChange?.({ from: 300, to: 600, priceRange: null }); });
@@ -188,12 +257,12 @@ it("direct chart aborts superseded catalog reads and ignores the old identity's 
   await screen.findByRole("img", { name: /BTCUSDT, bybit, 5m/ }); expect(signal?.aborted).toBe(true);
   await act(async () => { finish(json({ instruments: [{ ...catalog[1], symbol: "STALE" }] })); await Promise.resolve(); });
   expect(screen.queryByRole("img", { name: /STALE|ETHUSDT/ })).toBeNull(); expect(engine.instances).toHaveLength(1);
-  expect(calls.map(({ path }) => path)).toEqual(["/v1/instruments", "/v1/instruments"]);
+  await personalReadSettled(); expect(calls.map(({ path }) => path)).toEqual(["/v1/instruments", "/v1/instruments", "/v1/chart/workspace"]);
 });
 it("direct chart StrictMode effect replay aborts the first catalog read and admits only the current identity", async () => {
   render(<StrictMode><MemoryRouter initialEntries={[`/chart${directSearch()}`]}><Harness /></MemoryRouter></StrictMode>);
-  await screen.findByRole("img", { name: /ETHUSDT, other, 5m/ });
-  expect(calls.map(({ path }) => path)).toEqual(["/v1/instruments", "/v1/instruments"]);
+  await screen.findByRole("img", { name: /ETHUSDT, other, 5m/ }); await personalReadSettled();
+  expect(calls.map(({ path }) => path)).toEqual(["/v1/instruments", "/v1/instruments", "/v1/chart/workspace"]);
   expect(calls[0]!.init?.signal?.aborted).toBe(true); expect(calls[1]!.init?.signal?.aborted).toBe(false);
   expect(engine.instances.filter((item) => !item.disposed)).toHaveLength(1); expect(engine.instances.every((item) => item.instrumentId === 2)).toBe(true);
 });
@@ -204,6 +273,7 @@ it("direct chart aborts catalog loading on route inactivity without opening work
 });
 
 it("opens frozen identity/view, ignores conflicting query fields and never owns a workspace writer/live subscription", async () => {
+  workspaceResponse = () => json(personalDocument());
   mount("/chart?setupId=41&instrumentId=1&tf=bad&from=no&to=0");
   await screen.findByRole("img", { name: /ETHUSDT, other, 5m/ });
   await waitFor(() => expect(engine.instances).toHaveLength(1));

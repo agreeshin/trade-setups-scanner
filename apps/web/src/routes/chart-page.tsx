@@ -11,7 +11,7 @@ import { Select } from "../components/ui/select";
 import { ChartAdapter, type ChartStatus } from "../lib/chart-adapter";
 import { CHART_TIMEFRAMES, MAX_VISIBLE_BUCKETS, bucketAt, shiftBucket, type ChartTimeframe } from "../lib/chart-api";
 import type { ChartIndicator } from "../lib/chart-indicators";
-import { acceptChartWorkspaceView, useChartWorkspace, type ChartPin, type ChartViewport, type ChartWorkspaceView } from "../lib/chart-workspace";
+import { DEFAULT_RSI_PANEL_RATIO, acceptChartWorkspaceView, getChartWorkspace, useChartWorkspace, type ChartPin, type ChartViewport, type ChartWorkspaceView } from "../lib/chart-workspace";
 import { fetchPlatform, type PlatformState } from "../lib/platform-api";
 import type { CatalogInstrument } from "./instrument-picker";
 import { useRouteActive } from "./route-active";
@@ -241,18 +241,20 @@ function resolveDirectChartInstrument(data: unknown, instrumentId: number): Dire
 
 function DirectContextChartPage({ context: { instrumentId, timeframe, from, to } }: { context: ChartDirectContext }) {
   const active = useRouteActive(); const controlsRef = useRef<ChartAdapter | null>(null);
-  const [state, setState] = useState<{ kind: "loading" } | { kind: "ready"; instrument: DirectChartInstrument } | { kind: "error"; error: string }>({ kind: "loading" });
-  const [revision, setRevision] = useState(0); const [indicators] = useState<ChartIndicator[]>([]);
+  const [state, setState] = useState<{ kind: "loading" } | { kind: "ready"; instrument: DirectChartInstrument; catalogSignal: AbortSignal } | { kind: "error"; error: string }>({ kind: "loading" });
+  const [revision, setRevision] = useState(0); const [personalRevision, setPersonalRevision] = useState(0);
+  // Retain only one bounded personal snapshot, never workspace revision, selection, pins or views.
+  const [personal, setPersonal] = useState<{ indicators: ChartIndicator[]; rsiPanelRatio: number; hasSnapshot: boolean; loading: boolean; error: string | null }>(() => ({ indicators: [], rsiPanelRatio: DEFAULT_RSI_PANEL_RATIO, hasSnapshot: false, loading: true, error: null }));
   const [acceptance, setAcceptance] = useState<{ kind: "idle" | "pending" | "success" } | { kind: "error"; error: string }>({ kind: "idle" });
   const acceptanceRequest = useRef<AbortController | null>(null); const accepted = useRef(false);
-  const ignoreView = useCallback(() => { /* Direct navigation stays local; no workspace reader or writer. */ }, []);
+  const ignoreView = useCallback(() => { /* Direct navigation and RSI resize stay local; no workspace writer. */ }, []);
   // One explicit request belongs to this exact contextual mount and active route; no background retry.
   useEffect(() => () => {
     const pending = acceptanceRequest.current; acceptanceRequest.current = null;
     if (pending) { pending.abort(); setAcceptance({ kind: "idle" }); }
   }, [active]);
   const acceptView = async () => {
-    if (!active || state.kind !== "ready" || acceptanceRequest.current || accepted.current) return;
+    if (!active || state.kind !== "ready" || state.catalogSignal.aborted || acceptanceRequest.current || accepted.current) return;
     const controller = new AbortController(); acceptanceRequest.current = controller; setAcceptance({ kind: "pending" });
     try {
       await acceptChartWorkspaceView(instrumentId, { timeframe, from, to, priceRange: null }, controller.signal);
@@ -269,32 +271,45 @@ function DirectContextChartPage({ context: { instrumentId, timeframe, from, to }
     void fetchPlatform<unknown>("/v1/instruments", controller.signal).then((result) => {
       if (controller.signal.aborted) return;
       if (result.kind !== "ready") { setState({ kind: "error", error: `Каталог инструментов недоступен: ${result.kind === "unreachable" ? result.detail : "нет ответа"}. Другой инструмент не открыт.` }); return; }
-      try { setState({ kind: "ready", instrument: resolveDirectChartInstrument(result.data, instrumentId) }); }
+      try { setState({ kind: "ready", instrument: resolveDirectChartInstrument(result.data, instrumentId), catalogSignal: controller.signal }); }
       catch (error) { setState({ kind: "error", error: error instanceof Error ? error.message : "Некорректный каталог инструментов." }); }
     });
     return () => controller.abort();
   }, [active, instrumentId, revision]);
+  useEffect(() => {
+    // On reactivation the previous ready identity has an aborted catalog signal: do not race its new catalog read.
+    if (!active || state.kind !== "ready" || state.catalogSignal.aborted) return;
+    const controller = new AbortController(); const signal = AbortSignal.any([controller.signal, state.catalogSignal]);
+    void getChartWorkspace(signal).then(({ indicators, rsiPanelRatio }) => {
+      if (!signal.aborted) setPersonal({ indicators, rsiPanelRatio, hasSnapshot: true, loading: false, error: null });
+    }).catch((error: unknown) => {
+      if (!signal.aborted) setPersonal((current) => ({ ...current, loading: false, error: error instanceof Error ? error.message : "Личные индикаторы недоступны." }));
+    });
+    return () => controller.abort();
+  }, [active, state, personalRevision]);
   return <section aria-label="График по прямой ссылке" className="flex h-full min-h-0 min-w-0 flex-1 flex-col">
     <div className="grid shrink-0 gap-1 border-b border-input/60 px-3 py-2 text-xs">
       <div className="flex flex-wrap items-center justify-between gap-2"><h1 className="font-semibold">График по прямой ссылке</h1><Link to="/chart" className="text-primary underline">Обычное рабочее место</Link></div>
-      <p>До явного принятия рабочее место не читается и не изменяется. Live и индикаторы в этом контексте отключены.</p>
+      <p>Личные индикаторы читаются только для отображения. Рабочее место изменяется только при явном принятии вида; live отключён.</p>
       <p aria-label="Окно прямой ссылки">ID {instrumentId} · {timeframe} · UTC seconds [{from}, {to}) · {formatUnix(from)} — {formatUnix(to)}</p>
       {state.kind === "ready" && <><p>{state.instrument.symbol} · {state.instrument.exchange} · {state.instrument.category}</p>
-        <div><Button variant="outline" size="sm" disabled={!active || acceptance.kind === "pending" || acceptance.kind === "success"} onClick={() => { void acceptView(); }}>Принять в рабочее место</Button></div>
+        {personal.loading && <p role="status" aria-label="Чтение личных индикаторов">Загрузка личных индикаторов… Свечи остаются доступны.</p>}
+        {personal.error && <Alert role="alert" aria-label="Личные индикаторы" variant="warning"><span>Личные индикаторы не обновлены: {personal.error} Свечи и прямой вид остаются доступны. {personal.hasSnapshot ? "Показаны последние успешно прочитанные настройки." : "Пока индикаторы отключены."}</span><Button variant="outline" size="sm" disabled={personal.loading} onClick={() => { setPersonal((current) => ({ ...current, loading: true })); setPersonalRevision((value) => value + 1); }}>Повторить личные индикаторы</Button></Alert>}
+        <div><Button variant="outline" size="sm" disabled={!active || state.catalogSignal.aborted || acceptance.kind === "pending" || acceptance.kind === "success"} onClick={() => { void acceptView(); }}>Принять в рабочее место</Button></div>
         {acceptance.kind === "pending" && <p role="status" aria-label="Принятие вида">Чтение актуальной версии и сохранение вида…</p>}
         {acceptance.kind === "success" && <p role="status" aria-label="Принятие вида">Вид принят в рабочее место. Можно открыть обычное рабочее место по ссылке выше.</p>}
-        {acceptance.kind === "error" && <Alert role="alert" variant="destructive">{acceptance.error} Для повтора нажмите «Принять в рабочее место»: актуальная версия будет прочитана заново.</Alert>}
+        {acceptance.kind === "error" && <Alert role="alert" aria-label="Принятие вида" variant="destructive">{acceptance.error} Для повтора нажмите «Принять в рабочее место»: актуальная версия будет прочитана заново.</Alert>}
       </>}
     </div>
     {state.kind === "loading" && <p role="status" className="p-3">Загрузка инструмента прямой ссылки…</p>}
     {state.kind === "error" && <Alert role="alert" variant="destructive"><span>{state.error}</span><Button variant="outline" size="sm" onClick={() => { setState({ kind: "loading" }); setRevision((value) => value + 1); }}>Повторить каталог</Button></Alert>}
     {state.kind === "ready" && <CandleChart instrument={state.instrument} timeframe={timeframe} savedView={{ timeframe, from, to, priceRange: null }} controlsRef={controlsRef}
-      onViewChange={ignoreView} indicators={indicators} indicatorRatio={0.25} onIndicatorRatioChange={ignoreView} live={false} exactInitialView />}
+      onViewChange={ignoreView} indicators={personal.indicators} indicatorRatio={personal.rsiPanelRatio} onIndicatorRatioChange={ignoreView} live={false} exactInitialView />}
   </section>;
 }
 
 /** Freeze the last chart query while another keep-alive route owns the URL. Ordinary chart
- * identity/lifecycle is unchanged; contextual mode owns one bounded snapshot, no workspace. */
+ * identity/lifecycle is unchanged; contextual mode owns bounded snapshots, no workspace writer. */
 export function ChartPage() {
   const active = useRouteActive(); const location = useLocation(); const [lastSearch, setLastSearch] = useState(location.search);
   if (active && lastSearch !== location.search) setLastSearch(location.search);
