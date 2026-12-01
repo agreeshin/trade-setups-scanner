@@ -186,15 +186,41 @@ function SavedContextSection({ label, section }: { label: string; section: Saved
     {section.status === "available" ? <pre aria-label={label} className="max-h-32 overflow-auto whitespace-pre-wrap break-words py-1">{JSON.stringify(section.value, null, 2)}</pre> : <p>{section.reason}</p>}
   </details>;
 }
+/** One replaceable bounded personal layer per contextual mount. The validated context signal
+ * gates reactivation too; no document/revision is retained or shared with acceptance/writers. */
+function useContextPersonalIndicators(contextSignal: AbortSignal | undefined) {
+  const active = useRouteActive(); const [revision, setRevision] = useState(0);
+  const [personal, setPersonal] = useState<{ indicators: ChartIndicator[]; rsiPanelRatio: number; hasSnapshot: boolean; loading: boolean; error: string | null }>(() => ({ indicators: [], rsiPanelRatio: DEFAULT_RSI_PANEL_RATIO, hasSnapshot: false, loading: true, error: null }));
+  useEffect(() => {
+    if (!active || !contextSignal || contextSignal.aborted) return;
+    const controller = new AbortController(); const signal = AbortSignal.any([controller.signal, contextSignal]);
+    void getChartWorkspace(signal).then(({ indicators, rsiPanelRatio }) => {
+      if (!signal.aborted) setPersonal({ indicators, rsiPanelRatio, hasSnapshot: true, loading: false, error: null });
+    }).catch((error: unknown) => {
+      if (!signal.aborted) setPersonal((current) => ({ ...current, loading: false, error: error instanceof Error ? error.message : "Личные индикаторы недоступны." }));
+    });
+    return () => controller.abort();
+  }, [active, contextSignal, revision]);
+  const retry = () => { if (!active || !contextSignal || contextSignal.aborted || personal.loading) return; setPersonal((current) => ({ ...current, loading: true })); setRevision((value) => value + 1); };
+  return { ...personal, retry, canRetry: active && !!contextSignal && !contextSignal.aborted };
+}
+function ContextPersonalIndicatorsNotice({ personal }: { personal: ReturnType<typeof useContextPersonalIndicators> }) {
+  return <>{personal.loading && <p role="status" aria-label="Чтение личных индикаторов">Загрузка личных индикаторов… Свечи остаются доступны.</p>}
+    {personal.error && <Alert role="alert" aria-label="Личные индикаторы" variant="warning"><span>Личные индикаторы не обновлены: {personal.error} Свечи и контекст остаются доступны. {personal.hasSnapshot ? "Показаны последние успешно прочитанные настройки." : "Пока индикаторы отключены."}</span><Button variant="outline" size="sm" disabled={!personal.canRetry || personal.loading} onClick={personal.retry}>Повторить личные индикаторы</Button></Alert>}</>;
+}
 function SetupContextChartPage({ setupId }: { setupId: number }) {
   const active = useRouteActive(); const controlsRef = useRef<ChartAdapter | null>(null);
-  const [state, setState] = useState<{ kind: "loading" } | { kind: "ready"; context: ChartSetupContext } | { kind: "error"; error: string }>({ kind: "loading" });
-  const [revision, setRevision] = useState(0); const [indicators] = useState<ChartIndicator[]>([]);
+  const [state, setState] = useState<{ kind: "loading" } | { kind: "ready"; context: ChartSetupContext; contextSignal: AbortSignal } | { kind: "error"; error: string }>({ kind: "loading" });
+  const [revision, setRevision] = useState(0);
+  const personal = useContextPersonalIndicators(state.kind === "ready" && state.context.view.status === "available" ? state.contextSignal : undefined);
   const ignoreView = useCallback(() => { /* Context navigation is local, never a workspace mutation. */ }, []);
   useEffect(() => {
     if (!active) return;
     const controller = new AbortController();
-    void getChartSetupContext(setupId, controller.signal).then((context) => { if (!controller.signal.aborted) setState({ kind: "ready", context }); })
+    void getChartSetupContext(setupId, controller.signal).then((context) => {
+      // Identical immutable context keeps primitive references stable while its authorization signal renews.
+      if (!controller.signal.aborted) setState((current) => ({ kind: "ready", context: current.kind === "ready" && JSON.stringify(current.context) === JSON.stringify(context) ? current.context : context, contextSignal: controller.signal }));
+    })
       .catch((error: unknown) => { if (!controller.signal.aborted) setState({ kind: "error", error: error instanceof Error ? error.message : "Сохранённый контекст недоступен." }); });
     return () => controller.abort();
   }, [setupId, active, revision]);
@@ -204,20 +230,22 @@ function SetupContextChartPage({ setupId }: { setupId: number }) {
   return <section aria-label={`График сохранённого сетапа ${setupId}`} className="flex h-full min-h-0 min-w-0 flex-1 flex-col">
     <div className="grid shrink-0 gap-1 border-b border-input/60 px-3 py-2 text-xs">
       <div className="flex flex-wrap items-center justify-between gap-2"><h1 className="font-semibold">Сохранённый сетап #{setupId}</h1><Link to="/chart" className="text-primary underline">Обычное рабочее место</Link></div>
-      <p>Контекст только для просмотра. Рабочее место и личные индикаторы не изменяются; индикаторы и причины не пересчитываются.</p>
+      <p>Контекст только для просмотра. Рабочее место не изменяется; сохранённые позиция и причины не пересчитываются.</p>
+      <p aria-label="Текущий пользовательский слой">Личные индикаторы — текущий пользовательский слой, а не доказанная причина исторического сетапа.</p>
       {context && <>
         <p>{context.instrument.symbol} · {context.instrument.exchange} · {context.instrument.category} · ID {context.instrument.instrumentId} · Сигнал: {formatUnix(context.signalAt)}</p>
         <details><summary className="cursor-pointer">Алгоритм: {context.algorithm.id} · версия {context.algorithm.version ?? "не сохранена"}</summary><pre aria-label="Сохранённые параметры алгоритма" className="max-h-32 overflow-auto whitespace-pre-wrap break-words">{JSON.stringify(context.algorithm.params, null, 2)}</pre></details>
         <div className="grid min-w-0 gap-1 sm:grid-cols-3"><SavedContextSection label="Сохранённая рекомендация" section={context.recommendation} /><SavedContextSection label="Сохранённый исход" section={context.outcome} /><SavedContextSection label="Сохранённые причины" section={context.causes} /></div>
         <p role="status" aria-label="Сохранённая позиция">{position?.status === "available" ? `Позиция: ${describeChartSavedPosition(position.value)}` : `Позиция не отображается: ${position?.reason ?? "контекст не загружен"}.`}</p>
         <p role="status" aria-label="Статус сохранённых причин">{causes?.status === "available" ? causes.value.length ? `Сохранённые причины: ${causes.value.length}. Якоря и отрезки показаны; моменты доступности указаны в описании.` : "Сохранённые причины: доступный набор пуст." : `Причины недоступны: ${causes?.reason ?? "контекст не загружен"}.`}</p>
+        {context.view.status === "available" && <ContextPersonalIndicatorsNotice personal={personal} />}
       </>}
     </div>
     {state.kind === "loading" && <p role="status" className="p-3">Загрузка сохранённого контекста…</p>}
     {state.kind === "error" && <Alert role="alert" variant="destructive"><span>{state.error}</span><Button variant="outline" size="sm" onClick={() => setRevision((value) => value + 1)}>Повторить контекст</Button></Alert>}
     {context?.view.status === "unavailable" && <Alert role="alert" variant="warning">Сохранённый вид графика недоступен: {context.view.reason}. Текущие настройки рабочего места не подставляются.</Alert>}
     {context?.view.status === "available" && <CandleChart key={setupId} instrument={{ id: context.instrument.instrumentId, symbol: context.instrument.symbol, exchange: context.instrument.exchange }} timeframe={context.view.value.timeframe}
-      savedView={{ timeframe: context.view.value.timeframe, from: context.view.value.from, to: context.view.value.to, priceRange: null }} controlsRef={controlsRef} onViewChange={ignoreView} indicators={indicators} indicatorRatio={0.25} onIndicatorRatioChange={ignoreView} live={false} {...(position?.status === "available" ? { savedPosition: position.value } : {})} {...(causes?.status === "available" && causes.value.length ? { savedCauses: causes.value } : {})} />}
+      savedView={{ timeframe: context.view.value.timeframe, from: context.view.value.from, to: context.view.value.to, priceRange: null }} controlsRef={controlsRef} onViewChange={ignoreView} indicators={personal.indicators} indicatorRatio={personal.rsiPanelRatio} onIndicatorRatioChange={ignoreView} live={false} exactInitialView {...(position?.status === "available" ? { savedPosition: position.value } : {})} {...(causes?.status === "available" && causes.value.length ? { savedCauses: causes.value } : {})} />}
   </section>;
 }
 
@@ -242,9 +270,8 @@ function resolveDirectChartInstrument(data: unknown, instrumentId: number): Dire
 function DirectContextChartPage({ context: { instrumentId, timeframe, from, to } }: { context: ChartDirectContext }) {
   const active = useRouteActive(); const controlsRef = useRef<ChartAdapter | null>(null);
   const [state, setState] = useState<{ kind: "loading" } | { kind: "ready"; instrument: DirectChartInstrument; catalogSignal: AbortSignal } | { kind: "error"; error: string }>({ kind: "loading" });
-  const [revision, setRevision] = useState(0); const [personalRevision, setPersonalRevision] = useState(0);
-  // Retain only one bounded personal snapshot, never workspace revision, selection, pins or views.
-  const [personal, setPersonal] = useState<{ indicators: ChartIndicator[]; rsiPanelRatio: number; hasSnapshot: boolean; loading: boolean; error: string | null }>(() => ({ indicators: [], rsiPanelRatio: DEFAULT_RSI_PANEL_RATIO, hasSnapshot: false, loading: true, error: null }));
+  const [revision, setRevision] = useState(0);
+  const personal = useContextPersonalIndicators(state.kind === "ready" ? state.catalogSignal : undefined);
   const [acceptance, setAcceptance] = useState<{ kind: "idle" | "pending" | "success" } | { kind: "error"; error: string }>({ kind: "idle" });
   const acceptanceRequest = useRef<AbortController | null>(null); const accepted = useRef(false);
   const ignoreView = useCallback(() => { /* Direct navigation and RSI resize stay local; no workspace writer. */ }, []);
@@ -276,25 +303,13 @@ function DirectContextChartPage({ context: { instrumentId, timeframe, from, to }
     });
     return () => controller.abort();
   }, [active, instrumentId, revision]);
-  useEffect(() => {
-    // On reactivation the previous ready identity has an aborted catalog signal: do not race its new catalog read.
-    if (!active || state.kind !== "ready" || state.catalogSignal.aborted) return;
-    const controller = new AbortController(); const signal = AbortSignal.any([controller.signal, state.catalogSignal]);
-    void getChartWorkspace(signal).then(({ indicators, rsiPanelRatio }) => {
-      if (!signal.aborted) setPersonal({ indicators, rsiPanelRatio, hasSnapshot: true, loading: false, error: null });
-    }).catch((error: unknown) => {
-      if (!signal.aborted) setPersonal((current) => ({ ...current, loading: false, error: error instanceof Error ? error.message : "Личные индикаторы недоступны." }));
-    });
-    return () => controller.abort();
-  }, [active, state, personalRevision]);
   return <section aria-label="График по прямой ссылке" className="flex h-full min-h-0 min-w-0 flex-1 flex-col">
     <div className="grid shrink-0 gap-1 border-b border-input/60 px-3 py-2 text-xs">
       <div className="flex flex-wrap items-center justify-between gap-2"><h1 className="font-semibold">График по прямой ссылке</h1><Link to="/chart" className="text-primary underline">Обычное рабочее место</Link></div>
       <p>Личные индикаторы читаются только для отображения. Рабочее место изменяется только при явном принятии вида; live отключён.</p>
       <p aria-label="Окно прямой ссылки">ID {instrumentId} · {timeframe} · UTC seconds [{from}, {to}) · {formatUnix(from)} — {formatUnix(to)}</p>
       {state.kind === "ready" && <><p>{state.instrument.symbol} · {state.instrument.exchange} · {state.instrument.category}</p>
-        {personal.loading && <p role="status" aria-label="Чтение личных индикаторов">Загрузка личных индикаторов… Свечи остаются доступны.</p>}
-        {personal.error && <Alert role="alert" aria-label="Личные индикаторы" variant="warning"><span>Личные индикаторы не обновлены: {personal.error} Свечи и прямой вид остаются доступны. {personal.hasSnapshot ? "Показаны последние успешно прочитанные настройки." : "Пока индикаторы отключены."}</span><Button variant="outline" size="sm" disabled={personal.loading} onClick={() => { setPersonal((current) => ({ ...current, loading: true })); setPersonalRevision((value) => value + 1); }}>Повторить личные индикаторы</Button></Alert>}
+        <ContextPersonalIndicatorsNotice personal={personal} />
         <div><Button variant="outline" size="sm" disabled={!active || state.catalogSignal.aborted || acceptance.kind === "pending" || acceptance.kind === "success"} onClick={() => { void acceptView(); }}>Принять в рабочее место</Button></div>
         {acceptance.kind === "pending" && <p role="status" aria-label="Принятие вида">Чтение актуальной версии и сохранение вида…</p>}
         {acceptance.kind === "success" && <p role="status" aria-label="Принятие вида">Вид принят в рабочее место. Можно открыть обычное рабочее место по ссылке выше.</p>}

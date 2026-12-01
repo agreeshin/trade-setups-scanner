@@ -1,6 +1,6 @@
 import { LineSeries, LineStyle, version, type IChartApi, type IPriceLine, type IPrimitivePaneRenderer, type ISeriesApi, type ISeriesPrimitive, type Logical, type PrimitiveHoveredItem, type SeriesAttachedParameter, type UTCTimestamp } from "lightweight-charts";
 import type { ChartRange, ChartTimeframe } from "./chart-api";
-import { computationKey, indicatorName, qualityLabel, type ChartIndicator, type IndicatorPresentation, type IndicatorRay, type IndicatorResponse, type IndicatorResult, type IndicatorValue } from "./chart-indicators";
+import { computationKey, indicatorLineDash, indicatorName, qualityLabel, type ChartIndicator, type IndicatorPresentation, type IndicatorRay, type IndicatorResponse, type IndicatorResult, type IndicatorValue } from "./chart-indicators";
 import { logicalAtTime } from "./chart-navigation";
 import { formatUnix } from "./datetime-format";
 
@@ -17,7 +17,7 @@ export function indicatorTimeCoordinate(chart: IChartApi, at: number, origin: nu
 }
 function dash(context: CanvasRenderingContext2D, style: IndicatorPresentation): void {
   context.strokeStyle = style.color; context.lineWidth = style.width;
-  context.setLineDash(style.lineStyle === "solid" ? [] : style.lineStyle === "dashed" ? [style.width * 4, style.width * 3] : [style.width, style.width * 2]);
+  context.setLineDash(indicatorLineDash(style));
 }
 interface RenderRay { id: string; ray: IndicatorRay; style: IndicatorPresentation; asOf: number }
 interface RayGeometry extends RenderRay { left: number; right: number; y: number; anchor: number; confirmed: number }
@@ -165,7 +165,7 @@ export class ChartRsiPrimitive implements ISeriesPrimitive, IPrimitivePaneRender
       svgAttribute(path, "d", this.svgGeometry(line, domain));
       svgAttribute(path, "transform", `matrix(${x.spacing},0,0,${(y100 - y0) / 100},${x.at(line.origin)},${y0})`);
       svgAttribute(path, "stroke", line.style.color); svgAttribute(path, "stroke-width", String(line.style.width));
-      svgAttribute(path, "stroke-dasharray", line.style.lineStyle === "solid" ? "none" : line.style.lineStyle === "dashed" ? `${line.style.width * 4} ${line.style.width * 3}` : `${line.style.width} ${line.style.width * 2}`);
+      svgAttribute(path, "stroke-dasharray", indicatorLineDash(line.style).join(" ") || "none");
     }
     return true;
   }

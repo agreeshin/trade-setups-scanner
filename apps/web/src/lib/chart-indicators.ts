@@ -35,6 +35,7 @@ const stamp = (value: unknown): value is number => integer(value, 0, 4_102_444_8
 const identifier = (value: unknown): value is string => typeof value === "string" && /^[a-zA-Z0-9_.:-]{1,128}$/.test(value);
 const decimal = (value: unknown): value is string => typeof value === "string" && value.length <= 64 && /^-?\d+(?:\.\d+)?$/.test(value) && Number.isFinite(Number(value));
 export const indicatorColor = (value: string): boolean => /^#(?:[\da-f]{3}|[\da-f]{6})$/i.test(value);
+export const indicatorLineDash = ({ width, lineStyle }: Pick<IndicatorPresentation, "width" | "lineStyle">): number[] => lineStyle === "solid" ? [] : lineStyle === "dashed" ? [width * 4, width * 3] : [width, width * 2];
 export const indicatorName = (id: IndicatorId): string => id === "pivot-high-ray" ? "Экстремум" : "RSI";
 export function computationKey(instance: IndicatorComputation): string {
   return JSON.stringify(instance.definitionId === "pivot-high-ray" ? [instance.instanceId, instance.definitionId, instance.version, instance.params.leftMinutes, instance.params.rightMinutes] : [instance.instanceId, instance.definitionId, instance.version, instance.params.length]);

@@ -103,6 +103,7 @@ export class ChartAdapter {
   private precision = 2;
   private savedPositionRenderer: ChartSavedPositionPrimitive | undefined;
   private savedCausesRenderer: ChartSavedCausesPrimitive | undefined;
+  private readonly options: Omit<ChartAdapterOptions, "savedPosition" | "savedCauses">;
 
   constructor(
     private readonly host: HTMLElement,
@@ -110,8 +111,10 @@ export class ChartAdapter {
     private readonly instrumentId: number,
     private readonly timeframe: ChartTimeframe,
     private readonly report: (status: ChartStatus) => void,
-    private readonly options: ChartAdapterOptions = {},
+    options: ChartAdapterOptions = {},
   ) {
+    // Saved facts belong solely to their detachable primitives, not the long-lived navigation options.
+    const { savedPosition, savedCauses, ...navigationOptions } = options; this.options = navigationOptions;
     this.indicatorRatio = options.indicatorRatio ?? 0.25;
     this.exactRangeLocked = options.exactInitialView === true;
     this.exactMaxSpacing = this.exactRangeLocked ? Math.max(1, host.clientWidth) : 0;
@@ -137,14 +140,14 @@ export class ChartAdapter {
     });
     this.candles = this.chart.addSeries(CandlestickSeries);
     this.volumes = this.chart.addSeries(HistogramSeries, { priceFormat: { type: "volume" }, priceLineVisible: false, lastValueVisible: false }, 1);
-    if (options.savedPosition) {
+    if (savedPosition) {
       const colors = chartColors(host);
-      this.savedPositionRenderer = new ChartSavedPositionPrimitive(this.chart, this.candles, timeframe, () => this.domain, options.savedPosition, { target: colors.up, stop: colors.down, text: colors.text });
+      this.savedPositionRenderer = new ChartSavedPositionPrimitive(this.chart, this.candles, timeframe, () => this.domain, savedPosition, { target: colors.up, stop: colors.down, text: colors.text });
       this.candles.attachPrimitive(this.savedPositionRenderer);
     }
-    if (options.savedCauses?.length) {
+    if (savedCauses?.length) {
       const colors = chartColors(host);
-      this.savedCausesRenderer = new ChartSavedCausesPrimitive(this.chart, this.candles, timeframe, () => this.domain, options.savedCauses, { line: colors.cause });
+      this.savedCausesRenderer = new ChartSavedCausesPrimitive(this.chart, this.candles, timeframe, () => this.domain, savedCauses, { line: colors.cause });
       this.candles.attachPrimitive(this.savedCausesRenderer);
     }
     this.chart.panes()[0]!.setStretchFactor(9);
@@ -223,6 +226,7 @@ export class ChartAdapter {
     const key = (settings: readonly ChartIndicator[]) => settings.filter((item) => item.visible).map((item) => computationKey(item.computation)).sort().join(";");
     const changed = key(indicators) !== key(this.indicators);
     this.indicators = [...indicators];
+    this.savedCausesRenderer?.setIndicators(indicators);
     // Deleted/reconfigured instances release their retained output; hidden instances may reuse it.
     if (this.indicatorResponse) this.indicatorResponse = { ...this.indicatorResponse, instances: this.indicatorResponse.instances.filter((entry) => indicators.some((item) => computationKey(item.computation) === computationKey(entry.instance))) };
     if (changed) { this.indicatorController?.abort(); this.indicatorStatus = { kind: "idle" }; }

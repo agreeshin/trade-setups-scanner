@@ -4,6 +4,7 @@ import { chartIndicatorCatalogFixture, chartIndicatorResponseFixture } from "../
 import type { ChartIndicator, IndicatorComputation, IndicatorScope } from "../src/lib/chart-indicators";
 import type { ChartLiveCandle } from "../src/lib/chart-live";
 import { chartSetupContextFixture } from "../test/chart-setup-context-fixture";
+import type { SavedJson } from "../src/lib/chart-setup-context";
 
 const periods: Record<string, number> = { "1m": 60, "2m": 120, "5m": 300, "10m": 600, "15m": 900, "30m": 1800, "1h": 3600, "2h": 7200, "4h": 14400, "1d": 86400, "1w": 604800 };
 const shift = (at: number, tf: string, count: number) => {
@@ -145,7 +146,7 @@ interface BrowserLiveSession {
   send: (event: string, value: unknown) => void; close: () => void;
 }
 interface BrowserLiveFixture { sessions: BrowserLiveSession[] }
-async function setupContextFixture(page: Page) {
+async function setupContextFixture(page: Page, prepare?: (context: ReturnType<typeof chartSetupContextFixture>) => void) {
   const reads: { id: number; authenticated: boolean }[] = []; const mutations: string[] = [];
   await page.route("**/v1/**", async (route) => {
     const request = route.request(); const url = new URL(request.url());
@@ -154,6 +155,7 @@ async function setupContextFixture(page: Page) {
       const id = Number(url.pathname.split("/").at(-1)); reads.push({ id, authenticated: request.headers()["x-platform-request"] === "1" });
       if (id === 404) return route.fulfill({ status: 404, json: { error: "setup_not_found" } });
       const context = chartSetupContextFixture(id); if (id === 42) context.view = { status: "unavailable", reason: "not_saved" };
+      prepare?.(context);
       return route.fulfill({ json: context });
     }
     if (url.pathname === "/v1/algorithms") return route.fulfill({ json: { algorithms: [{ id: "price_volume_spike", name: "Saved fixture", version: "1", description: "", enabled: true, params: {}, fields: [] }] } });
@@ -178,6 +180,126 @@ async function navigateChartContext(page: Page, search: string) {
 }
 const nonCandleChartRequests = (requests: { path: string }[]) => requests.filter(({ path }) => path.startsWith("/v1/chart/") && path !== "/v1/chart/bars");
 const passiveWorkspaceRead = { path: "/v1/chart/workspace", method: "GET", authenticated: true };
+
+interface SavedCauseFixture {
+  [key: string]: SavedJson;
+  id: string; label: string; anchorAt: number; availableAt: number; price: string;
+  indicator: { id: string; version: number; params: Record<string, number | string> };
+  end: { at: number; price: string };
+}
+const frozenPersonalCause = (): SavedCauseFixture => ({ id: "frozen-proof:001", label: "Immutable fixture α", anchorAt: directChartRange.from + 1837, availableAt: directChartRange.from + 2700, price: "112.25000001",
+  indicator: { id: "pivot-high-ray", version: 1, params: { rightMinutes: 5, leftMinutes: 5 } }, end: { at: directChartRange.from + 2437, price: "118.75000009" } });
+const personalPivot = (instanceId = "today-pivot"): ChartIndicator => ({ computation: { instanceId, definitionId: "pivot-high-ray", version: 1, params: { leftMinutes: 5, rightMinutes: 5 } }, visible: true,
+  presentation: { color: "#ff00ff", width: 5, lineStyle: "dashed", overbought: 70, oversold: 30 } });
+interface CauseDrawSample { kind: "arc" | "stroke"; color: string; width: number; dash: number[]; x: number; y: number; radius: number }
+/** Read actual Canvas calls only. No engine handles, synthetic hits, animation hooks or retained DOM
+ * references: one WeakMap and a 48-item numeric ring belong to this isolated browser document. */
+async function installCauseDrawProbe(page: Page) {
+  await page.addInitScript(() => {
+    const samples: CauseDrawSample[] = []; (window as unknown as { __causeDrawSamples: CauseDrawSample[] }).__causeDrawSamples = samples;
+    const starts = new WeakMap<CanvasRenderingContext2D, { x: number; y: number }>(); const prototype = CanvasRenderingContext2D.prototype;
+    const append = (context: CanvasRenderingContext2D, kind: CauseDrawSample["kind"], x: number, y: number, radius = 0) => {
+      const host = context.canvas.closest('[role="img"][aria-label^="Свечи и объёмы"]'); if (!host) return;
+      const box = context.canvas.getBoundingClientRect(); if (Math.abs(box.top - host.getBoundingClientRect().top) > 1 || !box.width || !box.height) return;
+      const point = context.getTransform().transformPoint(new DOMPoint(x, y)); const color = kind === "arc" ? context.fillStyle : context.strokeStyle; if (typeof color !== "string") return;
+      samples.push({ kind, color, width: context.lineWidth, dash: context.getLineDash(), x: box.left + point.x * box.width / context.canvas.width, y: box.top + point.y * box.height / context.canvas.height, radius });
+      if (samples.length > 48) samples.shift();
+    };
+    const begin = Object.getOwnPropertyDescriptor(prototype, "beginPath")!.value as CanvasRenderingContext2D["beginPath"]; prototype.beginPath = function () { starts.delete(this); return begin.call(this); };
+    const move = Object.getOwnPropertyDescriptor(prototype, "moveTo")!.value as CanvasRenderingContext2D["moveTo"]; prototype.moveTo = function (x, y) { starts.set(this, { x, y }); return move.call(this, x, y); };
+    const stroke = Object.getOwnPropertyDescriptor(prototype, "stroke")!.value as CanvasRenderingContext2D["stroke"]; prototype.stroke = function (path?: Path2D) {
+      const start = starts.get(this); if (start && this.lineWidth >= 2 && path === undefined) append(this, "stroke", start.x, start.y);
+      Reflect.apply(stroke, this, path === undefined ? [] : [path]);
+    };
+    const arc = Object.getOwnPropertyDescriptor(prototype, "arc")!.value as CanvasRenderingContext2D["arc"]; prototype.arc = function (x, y, radius, startAngle, endAngle, counterclockwise) {
+      if (radius >= 2.5 && radius <= 3.5) append(this, "arc", x, y, radius);
+      return arc.call(this, x, y, radius, startAngle, endAngle, counterclockwise);
+    };
+  });
+}
+const causeDrawSamples = (page: Page) => page.evaluate(() => (window as unknown as { __causeDrawSamples: CauseDrawSample[] }).__causeDrawSamples);
+async function hoverFrozenCause(page: Page, cause: SavedCauseFixture, color?: string) {
+  await expect.poll(async () => (await causeDrawSamples(page)).filter((sample) => sample.kind === "arc" && (!color || sample.color === color)).length).toBeGreaterThan(0);
+  const sample = (await causeDrawSamples(page)).filter((entry) => entry.kind === "arc" && (!color || entry.color === color)).at(-1)!;
+  await page.mouse.move(sample.x, sample.y); const tooltip = page.getByLabel("Свеча под курсором"); await expect(tooltip).toContainText(cause.label);
+  await expect(tooltip).toContainText(`${cause.indicator.id} v${cause.indicator.version}`); await expect(tooltip).toContainText(cause.price); await expect(tooltip).toContainText(cause.end.price);
+  for (const at of [cause.anchorAt, cause.availableAt, cause.end.at]) await expect(tooltip).toContainText(new Intl.DateTimeFormat("ru-RU", { timeZone: "Europe/Berlin", hour: "2-digit", minute: "2-digit", second: "2-digit" }).format(new Date(at * 1000)));
+  await expect(tooltip).toContainText(/сохран[её]нн.*(?:причин|факт)|(?:причин|факт).*сохран[её]нн/i);
+  return sample;
+}
+async function expectFrozenCauseRaw(page: Page, cause: SavedCauseFixture) {
+  expect(JSON.parse((await page.getByLabel("Сохранённые причины", { exact: true }).textContent())!)).toEqual([cause]);
+}
+
+test("saved setup combines one exact personal computation list with immutable matched cause provenance and real Canvas presentation", async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 }); await installLiveFixture(page); await installCauseDrawProbe(page);
+  const cause = frozenPersonalCause(); const pivot = personalPivot(); const rsi = savedRsi("today-rsi", 17, "#00ffff"); rsi.presentation.lineStyle = "dotted"; rsi.presentation.width = 3;
+  const hidden = { ...savedRsi("hidden-personal", 42), visible: false }; const normal = indicatorWorkspace([pivot, rsi, hidden]); normal.rsiPanelRatio = 0.37; normal.pins = [{ instrumentId: 1, color: "#123456" }]; normal.views[2] = { timeframe: "1h", from: 0, to: 36000, priceRange: { min: 1, max: 2 } };
+  const fixture = await chartFixture(page, normal, (response) => {
+    for (const result of response.instances) if (result.instance.definitionId === "pivot-high-ray") result.objects = [{ id: cause.id, anchorAt: response.scope.from + 1200, availableAt: response.scope.from + 1500, price: "106.50000002", endedAt: response.scope.from + 4800, endAvailableAt: response.scope.from + 4860, activeAtFrom: false }];
+  });
+  await setupContextFixture(page, (context) => { context.causes = { status: "available", value: [cause] }; });
+  await page.goto("/chart?setupId=41&instrumentId=1&tf=bad"); await expect(page.getByLabel("Состояние индикаторов")).toContainText(": готов"); await expect(plot(page).locator("..")).toHaveAttribute("aria-busy", "false");
+  expect(fixture.workspaceReadRevisions).toEqual([7]); expect(fixture.indicatorRequests).toHaveLength(1); expect(fixture.indicatorRequests[0]).toMatchObject({ scope: { instrumentId: 2, timeframe: "5m", ...directChartRange }, instances: [pivot.computation, rsi.computation], authenticated: true });
+  await expect(page.getByLabel("Текущий пользовательский слой")).toContainText("а не доказанная причина исторического сетапа");
+  expect(Object.fromEntries(fixture.reads[0]!.query)).toEqual({ instrumentId: "2", timeframe: "5m", from: String(directChartRange.from), to: String(directChartRange.to) });
+  const rsiStroke = plot(page).locator("svg[data-chart-rsi] path"); await expect(rsiStroke).toHaveCount(1); await expect(rsiStroke).toHaveAttribute("stroke", "#00ffff"); await expect(rsiStroke).toHaveAttribute("stroke-width", "3"); await expect(rsiStroke).toHaveAttribute("stroke-dasharray", "3 6"); await expect.poll(() => renderedRsiRatio(page)).toBeCloseTo(0.37, 2);
+  await expectFrozenCauseRaw(page, cause); const marker = await hoverFrozenCause(page, cause, "#ff00ff"); await expect(page.getByLabel("Свеча под курсором")).toContainText(/(?:личн|пользовательск).*(?:оформлен|стил)|(?:оформлен|стил).*(?:личн|пользовательск)/i);
+  const segment = (await causeDrawSamples(page)).findLast((sample) => sample.kind === "stroke" && sample.color === "#ff00ff" && Math.abs(sample.x - marker.x) < 1 && Math.abs(sample.y - marker.y) < 1);
+  expect(segment).toMatchObject({ width: 5, dash: [20, 15] });
+  const coloredPixels = await plot(page).evaluate((host, point) => {
+    let count = 0;
+    for (const canvas of host.querySelectorAll("canvas")) {
+      const box = canvas.getBoundingClientRect(); if (point.x < box.left || point.x >= box.right || point.y < box.top || point.y >= box.bottom) continue;
+      const x = Math.round((point.x - box.left) * canvas.width / box.width); const y = Math.round((point.y - box.top) * canvas.height / box.height);
+      const image = canvas.getContext("2d")!.getImageData(Math.max(0, x - 5), Math.max(0, y - 5), 10, 10).data;
+      for (let index = 0; index < image.length; index += 4) if (image[index]! > 180 && image[index + 1]! < 80 && image[index + 2]! > 180 && image[index + 3]! > 200) count += 1;
+    }
+    return count;
+  }, marker); expect(coloredPixels).toBeGreaterThan(5);
+  await expect(page.getByLabel("Сохранённая позиция")).toContainText("SHORT · закрыта по TP"); await expect(page.getByRole("button", { name: "Принять в рабочее место" })).toHaveCount(0); await expect(page.getByLabel("Состояние live-потока")).toHaveText("Live: отключён для контекста");
+  expect(fixture.indicatorRequests).toHaveLength(1); expect(fixture.writes).toEqual([]); expect(fixture.workspace()).toEqual(normal); expect(await liveSessions(page)).toHaveLength(0); expect(fixture.errors).toEqual([]);
+});
+
+test("saved setup different typed params, version, hidden, unknown and ambiguous matches keep neutral cause presentation without added computations", async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 }); await installLiveFixture(page); await installCauseDrawProbe(page);
+  let cause = frozenPersonalCause(); const pivot = personalPivot(); const rsi = savedRsi("neutral-current-rsi", 17);
+  const cases = [
+    { name: "different params", indicator: { ...cause.indicator, params: { leftMinutes: 6, rightMinutes: 5 } }, personal: [pivot, rsi] },
+    { name: "typed string is not a number", indicator: { ...cause.indicator, params: { leftMinutes: "5", rightMinutes: 5 } }, personal: [pivot, rsi] },
+    { name: "different version", indicator: { ...cause.indicator, version: 2 }, personal: [pivot, rsi] },
+    { name: "hidden exact match", indicator: cause.indicator, personal: [{ ...pivot, visible: false }, rsi] },
+    { name: "unknown definition", indicator: { ...cause.indicator, id: "not-in-current-registry" }, personal: [pivot, rsi] },
+    { name: "two visible exact matches", indicator: cause.indicator, personal: [pivot, { ...personalPivot("second-current-pivot"), presentation: { ...pivot.presentation, color: "#ffaa00" } }, rsi] },
+  ];
+  const fixture = await chartFixture(page); await setupContextFixture(page, (context) => { context.causes = { status: "available", value: [cause] }; });
+  let neutralColor: string | undefined;
+  for (const [index, scenario] of cases.entries()) {
+    cause = { ...frozenPersonalCause(), indicator: scenario.indicator }; const normal = indicatorWorkspace(scenario.personal); fixture.replaceWorkspace(normal); const before = fixture.indicatorRequests.length;
+    await page.goto(`/chart?setupId=${51 + index}`); await expect(page.getByLabel("Состояние индикаторов"), scenario.name).toContainText(": готов"); await expect(plot(page).locator("..")).toHaveAttribute("aria-busy", "false");
+    expect(fixture.workspaceReadRevisions).toHaveLength(index + 1); expect(fixture.indicatorRequests.slice(before), scenario.name).toHaveLength(1); expect(fixture.indicatorRequests.at(-1)).toMatchObject({ scope: { instrumentId: 2, timeframe: "5m", ...directChartRange }, instances: scenario.personal.filter(({ visible }) => visible).map(({ computation }) => computation), authenticated: true });
+    await expectFrozenCauseRaw(page, cause); const marker = await hoverFrozenCause(page, cause); neutralColor ??= marker.color; expect(marker.color, scenario.name).toBe(neutralColor); expect(marker.color).not.toBe("#ff00ff"); expect(marker.color).not.toBe("#ffaa00");
+    const segment = (await causeDrawSamples(page)).findLast((sample) => sample.kind === "stroke" && Math.abs(sample.x - marker.x) < 1 && Math.abs(sample.y - marker.y) < 1); expect(segment, scenario.name).toMatchObject({ color: neutralColor, width: 2, dash: [] });
+    expect(fixture.writes).toEqual([]); expect(fixture.workspace()).toEqual(normal); expect(await liveSessions(page)).toHaveLength(0); await expect(page.getByRole("button", { name: "Принять в рабочее место" })).toHaveCount(0);
+  }
+  expect(fixture.errors).toEqual([]);
+});
+
+test("saved setup workspace failure keeps frozen candles position and cause hoverable; workspace retry differs from computation retry", async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 }); await installLiveFixture(page); await installCauseDrawProbe(page);
+  const cause = frozenPersonalCause(); const normal = indicatorWorkspace([personalPivot(), savedRsi("retry-saved-rsi", 31)]); normal.rsiPanelRatio = 0.41;
+  const fixture = await chartFixture(page, normal); fixture.failWorkspaceReads(true); fixture.failIndicators(true); await setupContextFixture(page, (context) => { context.causes = { status: "available", value: [cause] }; });
+  await page.goto("/chart?setupId=41"); const warning = page.getByRole("alert").filter({ hasText: "HTTP 503" }); await expect(warning).toBeVisible(); await expect(plot(page)).toHaveAttribute("aria-label", /ETHUSDT, other, 5m$/); await expect(plot(page).locator("..")).toHaveAttribute("aria-busy", "false");
+  expect(fixture.workspaceReadRevisions).toEqual([7]); expect(fixture.indicatorRequests).toHaveLength(0); expect(Object.fromEntries(fixture.reads[0]!.query)).toEqual({ instrumentId: "2", timeframe: "5m", from: String(directChartRange.from), to: String(directChartRange.to) });
+  await expect.poll(async () => (await causeDrawSamples(page)).some(({ kind, dash }) => kind === "stroke" && dash.join(",") === "2,2")).toBe(true);
+  const entry = (await causeDrawSamples(page)).findLast(({ kind, dash }) => kind === "stroke" && dash.join(",") === "2,2")!; await page.mouse.move(entry.x, entry.y); await expect(page.getByLabel("Свеча под курсором")).toContainText("SHORT · закрыта по TP");
+  await expect(page.getByLabel("Сохранённая позиция")).toContainText("SHORT · закрыта по TP"); await expectFrozenCauseRaw(page, cause); await hoverFrozenCause(page, cause); const reads = fixture.reads.filter(({ query }) => query.has("from")).length;
+  fixture.failWorkspaceReads(false); await warning.getByRole("button", { name: "Повторить личные индикаторы", exact: true }).click(); await expect(warning).toHaveCount(0); await expect(page.getByRole("alert")).toContainText("indicator_resource_limit"); await expect(plot(page).locator("..")).toHaveAttribute("aria-busy", "false");
+  expect(fixture.workspaceReadRevisions).toEqual([7, 7]); const failed = fixture.indicatorRequests.length; expect(failed).toBeGreaterThan(0); await hoverFrozenCause(page, cause, "#ff00ff");
+  fixture.failIndicators(false); await page.getByRole("button", { name: "Повторить индикаторы", exact: true }).click(); await expect(page.getByLabel("Состояние индикаторов")).toContainText(": готов"); expect(fixture.indicatorRequests).toHaveLength(failed + 1); expect(fixture.workspaceReadRevisions).toEqual([7, 7]);
+  await expect.poll(() => renderedRsiRatio(page)).toBeCloseTo(0.41, 2); await hoverFrozenCause(page, cause, "#ff00ff"); expect(fixture.reads.filter(({ query }) => query.has("from"))).toHaveLength(reads); expect(fixture.indicatorRequests.every(({ instances }) => JSON.stringify(instances) === JSON.stringify(normal.indicators.map(({ computation }) => computation)))).toBe(true);
+  expect(fixture.writes).toEqual([]); expect(fixture.workspace()).toEqual(normal); expect(await liveSessions(page)).toHaveLength(0); await expect(page.getByRole("button", { name: "Принять в рабочее место" })).toHaveCount(0); expect(fixture.errors).toEqual([]);
+});
 
 test("direct chart applies read-only personal RSI parameters, presentation and ratio without hidden computations or gesture/retry/resize PATCH", async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 900 }); await installLiveFixture(page);
@@ -360,17 +482,36 @@ test("direct chart Back/Forward restores ordinary workspace and the exact fixed 
   expect(nonCandleChartRequests(fixture.apiRequests.slice(beforeForward))).toEqual([passiveWorkspaceRead, { path: "/v1/chart/indicator-requests", method: "POST", authenticated: true }]); expect(fixture.workspace()).toEqual(normal); expect(fixture.writes).toHaveLength(0); expect(fixture.errors).toEqual([]);
 });
 
-test("direct chart personal indicators never leak into saved setup and Back/Forward restores each independent layer", async ({ page }) => {
-  await installLiveFixture(page); const normal = indicatorWorkspace([savedRsi("direct-isolated", 23)]); normal.rsiPanelRatio = 0.39;
-  const fixture = await chartFixture(page, normal); await setupContextFixture(page);
-  await page.goto(`/chart${directChartSearch()}`); await expect(page.getByLabel("Состояние индикаторов")).toContainText("готов"); await expect(plot(page).locator("svg[data-chart-rsi] path")).toHaveCount(1);
-  expect(fixture.workspaceReadRevisions).toEqual([7]); expect(fixture.indicatorRequests).toHaveLength(1);
-  await navigateChartContext(page, "?setupId=41&instrumentId=1&tf=bad"); await expect(page.getByRole("heading", { name: "Сохранённый сетап #41" })).toBeVisible(); await expect(plot(page).locator("..")).toHaveAttribute("aria-busy", "false"); await expect(plot(page).locator("svg[data-chart-rsi]")).toHaveCount(0);
-  expect(fixture.workspaceReadRevisions).toEqual([7]); expect(fixture.indicatorRequests).toHaveLength(1); await expect(page.getByRole("button", { name: "Принять в рабочее место" })).toHaveCount(0);
-  await page.goBack(); await expect(page.getByLabel("Состояние индикаторов")).toContainText("готов"); await expect(plot(page).locator("svg[data-chart-rsi] path")).toHaveCount(1); await expect.poll(() => renderedRsiRatio(page)).toBeCloseTo(0.39, 2);
-  expect(fixture.workspaceReadRevisions).toEqual([7, 7]); expect(fixture.indicatorRequests).toHaveLength(2); expect(fixture.indicatorRequests.every(({ instances, scope }) => JSON.stringify(instances) === JSON.stringify([normal.indicators[0]!.computation]) && scope.instrumentId === 2 && scope.timeframe === "5m" && scope.from === directChartRange.from && scope.to === directChartRange.to)).toBe(true);
-  await page.goForward(); await expect(page.getByRole("heading", { name: "Сохранённый сетап #41" })).toBeVisible(); await expect(plot(page).locator("..")).toHaveAttribute("aria-busy", "false"); await expect(plot(page).locator("svg[data-chart-rsi]")).toHaveCount(0);
-  expect(fixture.workspaceReadRevisions).toEqual([7, 7]); expect(fixture.indicatorRequests).toHaveLength(2); expect(fixture.workspace()).toEqual(normal); expect(fixture.writes).toHaveLength(0); expect(await liveSessions(page)).toHaveLength(0); expect(fixture.errors).toEqual([]);
+test("saved setup and direct chart Back/Forward isolate fresh personal snapshots from ordinary workspace", async ({ page }) => {
+  await installLiveFixture(page); const setup = indicatorWorkspace([savedRsi("setup-only", 31, "#ff00ff")]); setup.rsiPanelRatio = 0.41; setup.pins = [{ instrumentId: 1, color: "#123456" }];
+  setup.views[1] = { timeframe: "1m", from: 1_796_028_000, to: 1_796_040_000, priceRange: { min: 90, max: 150 } };
+  const fixture = await chartFixture(page, setup, undefined, true); await setupContextFixture(page);
+  const personal = async (count: number, snapshot: ChartWorkspace) => {
+    await expect(page.getByLabel("Состояние индикаторов")).toContainText(": готов"); await expect.poll(() => fixture.indicatorRequests.length).toBe(count);
+    expect(fixture.indicatorRequests.at(-1)!.instances).toEqual(snapshot.indicators.map(({ computation }) => computation));
+    await expect(plot(page).locator("svg[data-chart-rsi] path")).toHaveAttribute("stroke", snapshot.indicators[0]!.presentation.color); await expect.poll(() => renderedRsiRatio(page)).toBeCloseTo(snapshot.rsiPanelRatio, 2);
+  };
+  const beforeInitial = fixture.workspaceReadRevisions.length;
+  await page.goto("/chart?setupId=41"); await personal(1, setup); expect(fixture.workspaceReadRevisions.slice(beforeInitial)).toEqual([7]); await expect(page.getByRole("button", { name: "Принять в рабочее место" })).toHaveCount(0);
+  const direct = { ...setup, revision: 13, indicators: [savedRsi("direct-only", 23)], rsiPanelRatio: 0.33 }; fixture.replaceWorkspace(direct);
+  const beforeDirect = fixture.workspaceReadRevisions.length;
+  await navigateChartContext(page, directChartSearch()); await personal(2, direct); expect(fixture.workspaceReadRevisions.slice(beforeDirect)).toEqual([13]); await expect(page.getByRole("button", { name: "Принять в рабочее место" })).toBeEnabled();
+  const backSetup = { ...setup, revision: 19, indicators: [savedRsi("setup-reloaded", 43, "#ff00ff")], rsiPanelRatio: 0.39 }; fixture.replaceWorkspace(backSetup);
+  const beforeBack = fixture.workspaceReadRevisions.length;
+  await page.goBack(); await expect(page.getByRole("heading", { name: "Сохранённый сетап #41" })).toBeVisible(); await personal(3, backSetup); expect(fixture.workspaceReadRevisions.slice(beforeBack)).toEqual([19]);
+  const ordinary = { ...setup, revision: 23, indicators: [savedRsi("ordinary-only", 29, "#ffff00")], rsiPanelRatio: 0.25 }; fixture.replaceWorkspace(ordinary);
+  const beforeOrdinary = fixture.workspaceReadRevisions.length;
+  await page.getByRole("link", { name: "Обычное рабочее место" }).click(); await expect(plot(page)).toHaveAttribute("aria-label", /BTCUSDT, bybit, 1m$/); await personal(4, ordinary); await expect(page.getByLabel("Цвет флажка BTCUSDT")).toHaveValue("#123456"); expect(fixture.workspace()).toEqual(ordinary);
+  // Ordinary workspace owns its existing refresh/StrictMode lifecycle, not the one-read contextual contract.
+  expect(fixture.workspaceReadRevisions.slice(beforeOrdinary).every((revision) => revision === 23)).toBe(true);
+  const returned = { ...setup, revision: 29, indicators: [savedRsi("setup-returned", 53, "#aa77bb")], rsiPanelRatio: 0.37 }; fixture.replaceWorkspace(returned);
+  const beforeReturn = fixture.workspaceReadRevisions.length;
+  await page.goBack(); await expect(page.getByRole("heading", { name: "Сохранённый сетап #41" })).toBeVisible(); await personal(5, returned); expect((await liveSessions(page)).every(({ closed }) => closed)).toBe(true);
+  expect(fixture.workspaceReadRevisions.slice(beforeReturn)).toEqual([29]); expect(fixture.indicatorRequests.at(-1)!.scope).toMatchObject({ instrumentId: 2, timeframe: "5m", ...directChartRange });
+  expect(fixture.indicatorRequests.slice(0, 3).every(({ scope }) => scope.instrumentId === 2 && scope.timeframe === "5m" && scope.from === directChartRange.from && scope.to === directChartRange.to)).toBe(true);
+  const beforeForward = fixture.workspaceReadRevisions.length;
+  await page.goForward(); await expect(plot(page)).toHaveAttribute("aria-label", /BTCUSDT, bybit, 1m$/); await personal(6, returned);
+  expect(fixture.workspaceReadRevisions.slice(beforeForward).every((revision) => revision === 29)).toBe(true); await expect(page).toHaveURL(/\/chart$/); await expect(page.getByRole("button", { name: "Открыть BTCUSDT, bybit" })).toHaveAttribute("aria-current", "true"); await expect(page.getByLabel("Цвет флажка BTCUSDT")).toHaveValue("#123456"); expect(fixture.writes).toHaveLength(0); expect(fixture.workspace()).toEqual(returned); expect(fixture.errors).toEqual([]);
 });
 
 test("saved setup history chart action opens frozen context and Back/Forward restores ordinary workspace without PATCH or live-follow", async ({ page }) => {
@@ -387,16 +528,17 @@ test("saved setup history chart action opens frozen context and Back/Forward res
   await history.getByRole("link", { name: "График ETHUSDT", exact: true }).click();
   await expect(page).toHaveURL(/\/chart\?setupId=41$/); await expect(page.getByRole("heading", { name: "Сохранённый сетап #41" })).toBeVisible();
   await expect(page.getByRole("button", { name: "Принять в рабочее место" })).toHaveCount(0);
-  await expect(plot(page)).toHaveAttribute("aria-label", /ETHUSDT, other, 5m$/); await expect(plot(page).locator("..")).toHaveAttribute("aria-busy", "false");
+  await expect(plot(page)).toHaveAttribute("aria-label", /ETHUSDT, other, 5m$/); await expect(plot(page).locator("..")).toHaveAttribute("aria-busy", "false"); await expect(page.getByLabel("Состояние индикаторов")).toContainText(": готов");
   const saved = chartSetupContextFixture(); if (saved.view.status !== "available") throw new Error("fixture");
-  expect(fixture.reads.at(-1)!.query.get("instrumentId")).toBe("2"); expect(fixture.reads.at(-1)!.query.get("from")).toBe(String(saved.view.value.from)); expect(fixture.reads.at(-1)!.query.get("to")).toBe(String(saved.view.value.to));
+  const savedRead = fixture.reads.filter(({ query }) => query.has("from")).at(-1)!;
+  expect(savedRead.query.get("instrumentId")).toBe("2"); expect(savedRead.query.get("from")).toBe(String(saved.view.value.from)); expect(savedRead.query.get("to")).toBe(String(saved.view.value.to));
   await expect(page.getByLabel("Состояние live-потока")).toHaveText("Live: отключён для контекста"); expect((await liveSessions(page)).every((session) => session.closed)).toBe(true);
   await page.getByText("Сохранённая рекомендация: сохранено", { exact: true }).click(); await expect(page.getByLabel("Сохранённая рекомендация", { exact: true })).toContainText('"tpPct": 14');
   await expect(page.getByLabel("Сохранённая позиция")).toContainText("SHORT · закрыта по TP");
   await expect(page.getByLabel("Статус сохранённых причин")).toContainText("Сохранённые причины: 1");
   const candleReads = fixture.reads.length;
   await page.evaluate(() => (window as unknown as { __chartLiveFixture: BrowserLiveFixture }).__chartLiveFixture.sessions[0]!.send("candle", { instrumentId: 1, timeframe: "1m", candle: {} })); await page.waitForTimeout(150);
-  expect(fixture.reads).toHaveLength(candleReads); expect(fixture.indicatorRequests).toHaveLength(calculations); expect(fixture.workspaceReadRevisions).toHaveLength(workspaceReads); expect(context.mutations).toHaveLength(mutationCount); expect(fixture.writes).toHaveLength(0); expect(fixture.workspace()).toEqual(normal);
+  expect(fixture.reads).toHaveLength(candleReads); expect(fixture.indicatorRequests).toHaveLength(calculations + 1); expect(fixture.workspaceReadRevisions).toHaveLength(workspaceReads + 1); expect(fixture.indicatorRequests.at(-1)).toMatchObject({ scope: { instrumentId: 2, timeframe: "5m", from: saved.view.value.from, to: saved.view.value.to }, instances: normal.indicators.map(({ computation }) => computation), authenticated: true }); expect(context.mutations.slice(mutationCount)).toEqual(["/v1/chart/indicator-requests"]); expect(fixture.writes).toHaveLength(0); expect(fixture.workspace()).toEqual(normal);
   await page.screenshot({ path: test.info().outputPath("saved-setup-context.png") });
   await page.goBack(); await expect(history).toBeVisible(); await page.goBack(); await expect(plot(page)).toHaveAttribute("aria-label", /BTCUSDT, bybit, 1m$/); await expect(plot(page).locator("..")).toHaveAttribute("aria-busy", "false");
   expect(fixture.workspace()).toEqual(normal); expect(fixture.writes).toHaveLength(0);
@@ -430,9 +572,10 @@ test("saved setup legacy-unavailable, 404 and invalid query never open current/d
   await expect(plot(page)).toHaveCount(0); expect(fixture.reads).toHaveLength(0); expect(fixture.writes).toHaveLength(0);
   await page.goto("/chart?setupId=404"); await expect(page.getByRole("alert")).toContainText("HTTP 404"); await expect(plot(page)).toHaveCount(0);
   const count = context.reads.length; await page.goto("/chart?setupId=01&instrumentId=1"); await expect(page.getByRole("alert")).toContainText("Некорректный setupId"); await expect(plot(page)).toHaveCount(0); expect(context.reads).toHaveLength(count);
+  expect(fixture.workspaceReadRevisions).toEqual([]); expect(fixture.indicatorRequests).toHaveLength(0);
   await page.goto("/chart?setupId=41&instrumentId=1&tf=bad&from=no&to=0"); await expect(plot(page)).toHaveAttribute("aria-label", /ETHUSDT, other, 5m$/); await expect(plot(page).locator("..")).toHaveAttribute("aria-busy", "false");
   expect(fixture.reads.every((read) => read.query.get("instrumentId") === "2" && read.query.get("timeframe") === "5m" && read.query.has("from"))).toBe(true);
-  expect(fixture.writes).toHaveLength(0); expect(fixture.indicatorRequests).toHaveLength(0); expect(context.mutations).toHaveLength(0); expect(fixture.errors).toEqual([]);
+  await expect.poll(() => fixture.workspaceReadRevisions.length).toBe(1); expect(fixture.writes).toHaveLength(0); expect(fixture.indicatorRequests).toHaveLength(0); expect(context.mutations).toHaveLength(0); expect(fixture.errors).toEqual([]);
 });
 async function installLiveFixture(page: Page) {
   // Only the live fetch is a controllable browser ReadableStream; SSE decoding,

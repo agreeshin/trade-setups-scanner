@@ -5,6 +5,7 @@ import { logicalToView, viewToLogical, type ChartView } from "./chart-navigation
 import { chartIndicatorCatalogFixture, chartIndicatorResponseFixture } from "../../test/chart-indicator-fixture";
 import { createChartIndicator, parseIndicatorCatalog, type ChartIndicator, type IndicatorComputation, type IndicatorResponse, type IndicatorScope } from "./chart-indicators";
 import type { ChartLiveCandle, ChartLiveEvent, ChartLiveTransport } from "./chart-live";
+import { ChartSavedCausesPrimitive, type ChartSavedCause } from "./chart-saved-causes";
 
 const layer = vi.hoisted(() => ({ update: vi.fn<(settings: readonly ChartIndicator[], response: IndicatorResponse | undefined) => void>(), dispose: vi.fn(), finishResize: vi.fn(), hasRsi: false }));
 vi.mock("./chart-indicator-renderer", () => ({ ChartIndicatorRenderer: class {
@@ -144,7 +145,7 @@ beforeEach(() => {
 afterEach(() => { adapter.dispose(); host.remove(); vi.useRealTimers(); vi.unstubAllGlobals(); });
 
 it("keeps a saved-cause tooltip available without a candle timestamp and detaches its primitive", () => {
-  const tooltip = remount({ savedCauses: [{ id: "cause", label: "Причина", anchorAt: 60_001, availableAt: 60_061, price: "11.25", indicatorId: "unknown-saved", indicatorVersion: 7, end: null }] });
+  const tooltip = remount({ savedCauses: [{ id: "cause", label: "Причина", anchorAt: 60_001, availableAt: 60_061, price: "11.25", indicatorId: "unknown-saved", indicatorVersion: 7, indicatorParams: {}, end: null }] });
   const listener = engine.chart.subscribeCrosshairMove.mock.calls.at(-1)?.[0] as ((event: { point: { x: number; y: number }; hoveredObjectId: string }) => void) | undefined;
   if (!listener) throw new Error("crosshair listener not installed");
   listener({ point: { x: 100, y: 100 }, hoveredObjectId: "saved-cause:cause" });
@@ -483,6 +484,23 @@ function indicatorTransport(post?: (body: { scope: IndicatorScope; instances: In
   return requests;
 }
 describe("indicators share the committed navigation plan but not candle failures", () => {
+  it("updates immutable cause presentation from personal settings without recreating primitives or requesting an extra cause computation", async () => {
+    const requests = indicatorTransport(); const setting = indicatorSetting("pivot-high-ray"); const hidden = { ...indicatorSetting("rsi-wilder"), visible: false };
+    const cause: ChartSavedCause = { id: "saved-highlight", label: "Сохранённый факт", anchorAt: 60_001, availableAt: 60_061, price: "011.2500", indicatorId: "pivot-high-ray", indicatorVersion: 1, indicatorParams: setting.computation.params, end: { at: 60_030, price: "011.7500" } };
+    const bytes = JSON.stringify(cause); const tooltip = remount({ live: false, initialView: { from: 60_000, to: 60_240, priceRange: null }, exactInitialView: true, savedCauses: [cause] });
+    const primitive = engine.candles.attachPrimitive.mock.calls[0]![0]; if (!(primitive instanceof ChartSavedCausesPrimitive)) throw new Error("saved cause primitive not attached"); const setPresentation = vi.spyOn(primitive, "setIndicators");
+    expect(primitive.describe("saved-cause:saved-highlight")).toContain("нейтральное оформление"); adapter.setIndicators([setting, hidden]); await tick(0);
+    expect(setPresentation).toHaveBeenLastCalledWith([setting, hidden]); expect(primitive.describe("saved-cause:saved-highlight")).toContain("текущий пользовательский слой (точное совпадение)");
+    expect(requests).toHaveLength(1); expect(requests[0]!.instances).toEqual([setting.computation]); expect(requests[0]!.scope).toMatchObject({ instrumentId: 7, timeframe: "1m", from: 60_000, to: 60_240 });
+    const styled: ChartIndicator = { ...setting, presentation: { ...setting.presentation, color: "#AbC", width: 5, lineStyle: "dotted" } };
+    adapter.setIndicators([styled, hidden]); await tick(100); expect(setPresentation).toHaveBeenLastCalledWith([styled, hidden]); expect(requests).toHaveLength(1); expect(engine.createOptions).toHaveLength(1); expect(engine.candles.attachPrimitive).toHaveBeenCalledOnce(); expect(JSON.stringify(cause)).toBe(bytes);
+    const listener = engine.chart.subscribeCrosshairMove.mock.calls.at(-1)?.[0] as (event: { point: { x: number; y: number }; hoveredObjectId: string }) => void;
+    listener({ point: { x: 100, y: 100 }, hoveredObjectId: "saved-cause:saved-highlight" }); expect(tooltip.textContent).toContain("011.2500"); expect(tooltip.textContent).toContain("сохранённый факт"); expect(tooltip.textContent).toContain("текущий пользовательский слой");
+    adapter.setIndicators([{ ...styled, visible: false }, hidden]); await tick(0); expect(primitive.describe("saved-cause:saved-highlight")).toContain("нейтральное оформление");
+    adapter.dispose(); expect(engine.candles.detachPrimitive).toHaveBeenCalledOnce(); expect(primitive.describe("saved-cause:saved-highlight")).toBe("");
+    expect((adapter as unknown as { options: Record<string, unknown> }).options).not.toHaveProperty("savedCauses"); expect((adapter as unknown as { options: Record<string, unknown> }).options).not.toHaveProperty("savedPosition");
+    const state = primitive as unknown as { causes: ChartSavedCause[]; presentations: Map<string, unknown>; geometry: unknown }; expect(state.causes).toEqual([]); expect(state.presentations.size).toBe(0); expect(state.geometry).toBeUndefined(); expect(vi.getTimerCount()).toBe(0);
+  });
   it("uses one metadata-only saved raw anchor for a cold historical viewport and admits late confirmations", async () => {
     const requests = indicatorTransport((body) => {
       const response = chartIndicatorResponseFixture(body.scope, body.instances);
