@@ -11,6 +11,7 @@ import { centeredPriceRange, chartRequestRange, logicalToView, viewToLogical, zo
 import { ChartIndicatorRenderer } from "./chart-indicator-renderer";
 import { MAX_CHART_INDICATORS, computationKey, indicatorName, qualityLabel, requestChartIndicators, scopeKey, type ChartIndicator, type IndicatorResponse, type IndicatorStatus } from "./chart-indicators";
 import { ChartLiveClient, MAX_LIVE_CANDLES, type ChartLiveCandle, type ChartLiveStatus, type ChartLiveTransport } from "./chart-live";
+import { ChartSavedPositionPrimitive, type ChartSavedPosition } from "./chart-saved-position";
 
 export type { ChartView } from "./chart-navigation";
 export interface ChartAdapterOptions {
@@ -19,6 +20,7 @@ export interface ChartAdapterOptions {
   indicatorRatio?: number;
   onIndicatorRatioChange?: (ratio: number) => void;
   live?: boolean | ChartLiveTransport;
+  savedPosition?: ChartSavedPosition;
 }
 
 export interface ChartStatus {
@@ -93,6 +95,7 @@ export class ChartAdapter {
   private liveTail: number | undefined;
   private liveDeferred = false;
   private precision = 2;
+  private savedPositionRenderer: ChartSavedPositionPrimitive | undefined;
 
   constructor(
     private readonly host: HTMLElement,
@@ -123,6 +126,11 @@ export class ChartAdapter {
     });
     this.candles = this.chart.addSeries(CandlestickSeries);
     this.volumes = this.chart.addSeries(HistogramSeries, { priceFormat: { type: "volume" }, priceLineVisible: false, lastValueVisible: false }, 1);
+    if (options.savedPosition) {
+      const colors = chartColors(host);
+      this.savedPositionRenderer = new ChartSavedPositionPrimitive(this.chart, this.candles, timeframe, () => this.domain, options.savedPosition, { target: colors.up, stop: colors.down, text: colors.text });
+      this.candles.attachPrimitive(this.savedPositionRenderer);
+    }
     this.chart.panes()[0]!.setStretchFactor(9);
     this.chart.panes()[1]!.setStretchFactor(1);
     this.volumes.priceScale().applyOptions({ scaleMargins: { top: 0.05, bottom: 0 }, autoScale: true });
@@ -146,8 +154,10 @@ export class ChartAdapter {
       if (!this.canLoad() || !event.point || event.time === undefined || event.point.x < 0 || event.point.y < 0) { this.tooltip.textContent = ""; return; }
       const bar = this.displayBar(unixTime(event.time));
       const preliminary = this.live?.book.get(unixTime(event.time));
-      const extra = this.indicatorRenderer?.tooltip(unixTime(event.time), typeof event.hoveredObjectId === "string" ? event.hoveredObjectId : undefined);
-      this.tooltip.textContent = [bar ? `${formatUnix(bar.openAt)} · O ${bar.open}  H ${bar.high}  L ${bar.low}  C ${bar.close} · Объём ${bar.volume}` : "", preliminary && !preliminary.confirmed ? "Предварительная свеча" : "", preliminary && !preliminary.complete ? "Неполный период" : "", extra].filter(Boolean).join(" · ");
+      const hovered = typeof event.hoveredObjectId === "string" ? event.hoveredObjectId : undefined;
+      const extra = this.indicatorRenderer?.tooltip(unixTime(event.time), hovered);
+      const position = this.savedPositionRenderer?.describe(hovered);
+      this.tooltip.textContent = [bar ? `${formatUnix(bar.openAt)} · O ${bar.open}  H ${bar.high}  L ${bar.low}  C ${bar.close} · Объём ${bar.volume}` : "", preliminary && !preliminary.confirmed ? "Предварительная свеча" : "", preliminary && !preliminary.complete ? "Неполный период" : "", position, extra].filter(Boolean).join(" · ");
     });
     host.addEventListener("pointerdown", this.pointerDown, true);
     host.addEventListener("mousedown", this.priceMouseDown, true);
@@ -218,6 +228,7 @@ export class ChartAdapter {
     this.disposed = true; this.active = false; this.clearTimer(); this.cancelGesture(); this.controller?.abort(); this.indicatorController?.abort();
     this.stopLive();
     for (const cleanup of this.cleanup) cleanup();
+    if (this.savedPositionRenderer) { this.candles.detachPrimitive(this.savedPositionRenderer); this.savedPositionRenderer = undefined; }
     this.indicatorRenderer?.dispose(); this.indicatorRenderer = undefined; this.indicatorResponse = undefined; this.indicators = [];
     this.chart.remove(); this.bars.clear(); this.covered = []; this.tooltip.textContent = "";
   }
@@ -574,6 +585,7 @@ export class ChartAdapter {
       crosshair: { vertLine: { color: colors.text, labelBackgroundColor: colors.grid }, horzLine: { color: colors.text, labelBackgroundColor: colors.grid } },
     });
     this.candles.applyOptions({ upColor: colors.up, downColor: colors.down, borderUpColor: colors.up, borderDownColor: colors.down, wickUpColor: colors.up, wickDownColor: colors.down });
+    this.savedPositionRenderer?.setColors({ target: colors.up, stop: colors.down, text: colors.text });
     // Recolor existing volumes without changing their times, viewport, or fetching any data.
     this.volumes.setData(this.volumes.data().map((point) => {
       const bar = this.displayBar(unixTime(point.time));

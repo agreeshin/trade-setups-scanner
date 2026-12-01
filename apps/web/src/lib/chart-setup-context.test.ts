@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { getChartSetupContext, MAX_SETUP_CONTEXT_BYTES, parseChartContextQuery, parseChartSetupContext } from "./chart-setup-context";
 import { chartSetupContextFixture } from "../../test/chart-setup-context-fixture";
 import { bucketAt } from "./chart-api";
+import { parseChartSavedPosition } from "./chart-saved-position";
 
 afterEach(() => vi.unstubAllGlobals());
 describe("strict contextual query precedence", () => {
@@ -68,7 +69,7 @@ describe("bounded immutable v1 saved context decoder", () => {
     expect(() => parseChartSetupContext({ ...saved, recommendation: { status: "available", value: 1 } }, 41)).toThrow();
   });
   it("rejects overlong JSON numeric tokens without touching exact decimal strings", async () => {
-    const source = JSON.stringify(chartSetupContextFixture()).replace('"riskReturn":2', `"riskReturn":0.${"1".repeat(129)}`);
+    const source = JSON.stringify(chartSetupContextFixture()).replace('"riskReturn":3.5', `"riskReturn":0.${"1".repeat(129)}`);
     vi.stubGlobal("fetch", vi.fn(() => Promise.resolve(new Response(source))));
     await expect(getChartSetupContext(41, new AbortController().signal)).rejects.toThrow("Число");
   });
@@ -82,5 +83,31 @@ describe("bounded immutable v1 saved context decoder", () => {
   it("cancels oversized response bodies before JSON parsing", async () => {
     const cancel = vi.fn(); vi.stubGlobal("fetch", vi.fn(() => Promise.resolve(new Response(new ReadableStream({ start(controller) { controller.enqueue(new Uint8Array(MAX_SETUP_CONTEXT_BYTES + 1)); }, cancel })))));
     await expect(getChartSetupContext(41, new AbortController().signal)).rejects.toThrow("лимит размера"); expect(cancel).toHaveBeenCalledOnce();
+  });
+});
+
+describe("actual saved position interpretation", () => {
+  it("accepts a closed SHORT with a zero 100% target and an open LONG only through its saved observation horizon", () => {
+    const closed = chartSetupContextFixture();
+    closed.outcome = { status: "available", value: { status: "tp", entryTimeUnix: 1000, entryPrice: 100, gateThreshold: null, tpPrice: 0, slPrice: 104, closeTimeUnix: 1000, closePrice: 0, riskReturn: 25, evaluatedAtUnix: 1100, observedThroughUnix: 1060, isFinal: true } };
+    expect(parseChartSavedPosition(closed.recommendation, closed.outcome)).toMatchObject({ status: "available", value: { direction: "short", status: "tp", entryAt: 1000, endAt: 1000, tpPrice: 0 } });
+    const open = chartSetupContextFixture(); open.recommendation = { status: "available", value: { direction: "long" } };
+    open.outcome = { status: "available", value: { status: "unclosed", entryTimeUnix: 1000, entryPrice: 100, gateThreshold: null, tpPrice: 114, slPrice: 96, closeTimeUnix: null, closePrice: null, riskReturn: null, evaluatedAtUnix: 1300, observedThroughUnix: 1240, isFinal: false } };
+    expect(parseChartSavedPosition(open.recommendation, open.outcome)).toMatchObject({ status: "available", value: { direction: "long", status: "unclosed", endAt: 1240, closePrice: null } });
+  });
+  it.each([
+    ["gate rejection", { status: "gate_failed", entryTimeUnix: 1000, entryPrice: 100, gateThreshold: 98, tpPrice: null, slPrice: null, closeTimeUnix: null, closePrice: null, riskReturn: null, evaluatedAtUnix: 1100, observedThroughUnix: 1060, isFinal: true }],
+    ["missing data", { status: "no_data", entryTimeUnix: null, entryPrice: null, gateThreshold: null, tpPrice: null, slPrice: null, closeTimeUnix: null, closePrice: null, riskReturn: null, evaluatedAtUnix: 1100, observedThroughUnix: 1060, isFinal: false }],
+    ["wrong direction levels", { status: "tp", entryTimeUnix: 1000, entryPrice: 100, gateThreshold: null, tpPrice: 114, slPrice: 96, closeTimeUnix: 1060, closePrice: 114, riskReturn: 2, evaluatedAtUnix: 1200, observedThroughUnix: 1120, isFinal: true }],
+    ["invented open close", { status: "unclosed", entryTimeUnix: 1000, entryPrice: 100, gateThreshold: null, tpPrice: 86, slPrice: 104, closeTimeUnix: 1060, closePrice: null, riskReturn: null, evaluatedAtUnix: 1200, observedThroughUnix: 1120, isFinal: false }],
+  ])("suppresses %s without invalidating the saved context", (_name, value) => {
+    const saved = chartSetupContextFixture(); const parsed = parseChartSavedPosition(saved.recommendation, { status: "available", value });
+    expect(parsed.status).toBe("unavailable"); expect(() => parseChartSetupContext({ ...saved, outcome: { status: "available", value } }, saved.setupId)).not.toThrow();
+  });
+  it("rejects a recommendation timestamp that does not identify the saved actual entry", () => {
+    const saved = chartSetupContextFixture(); if (saved.recommendation.status !== "available" || typeof saved.recommendation.value !== "object" || saved.recommendation.value === null || Array.isArray(saved.recommendation.value)) throw new Error("fixture");
+    saved.recommendation = { status: "available", value: { ...saved.recommendation.value, recommendedEntryAt: 1 } };
+    const result = parseChartSavedPosition(saved.recommendation, saved.outcome); expect(result.status).toBe("unavailable");
+    if (result.status !== "unavailable") throw new Error("expected unavailable position"); expect(result.reason).toContain("разному времени");
   });
 });

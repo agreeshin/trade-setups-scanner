@@ -167,6 +167,7 @@ test("saved setup history chart action opens frozen context and Back/Forward res
   await expect.poll(async () => (await liveSessions(page)).length).toBe(1); expect(fixture.writes).toHaveLength(0);
   await page.getByRole("link", { name: "Сетапы", exact: true }).click();
   const history = page.getByRole("region", { name: "История сохранённых сетапов" }); await expect(history.getByRole("button", { name: "Подробности ETHUSDT" })).toBeVisible();
+  await expect.poll(() => context.mutations.includes("/v1/setups/analytics")).toBe(true);
   const calculations = fixture.indicatorRequests.length; const mutationCount = context.mutations.length;
   await history.getByRole("link", { name: "График ETHUSDT", exact: true }).click();
   await expect(page).toHaveURL(/\/chart\?setupId=41$/); await expect(page.getByRole("heading", { name: "Сохранённый сетап #41" })).toBeVisible();
@@ -174,7 +175,8 @@ test("saved setup history chart action opens frozen context and Back/Forward res
   const saved = chartSetupContextFixture(); if (saved.view.status !== "available") throw new Error("fixture");
   expect(fixture.reads.at(-1)!.query.get("instrumentId")).toBe("2"); expect(fixture.reads.at(-1)!.query.get("from")).toBe(String(saved.view.value.from)); expect(fixture.reads.at(-1)!.query.get("to")).toBe(String(saved.view.value.to));
   await expect(page.getByLabel("Состояние live-потока")).toHaveText("Live: отключён для контекста"); expect((await liveSessions(page)).every((session) => session.closed)).toBe(true);
-  await page.getByText("Сохранённая рекомендация: сохранено", { exact: true }).click(); await expect(page.getByLabel("Сохранённая рекомендация", { exact: true })).toContainText('"tpPct": "14.0000"');
+  await page.getByText("Сохранённая рекомендация: сохранено", { exact: true }).click(); await expect(page.getByLabel("Сохранённая рекомендация", { exact: true })).toContainText('"tpPct": 14');
+  await expect(page.getByLabel("Сохранённая позиция")).toContainText("SHORT · закрыта по TP");
   await expect(page.getByText(/renderer сохранённых причин не подключён/)).toBeVisible();
   const candleReads = fixture.reads.length;
   await page.evaluate(() => (window as unknown as { __chartLiveFixture: BrowserLiveFixture }).__chartLiveFixture.sessions[0]!.send("candle", { instrumentId: 1, timeframe: "1m", candle: {} })); await page.waitForTimeout(150);
@@ -184,6 +186,21 @@ test("saved setup history chart action opens frozen context and Back/Forward res
   expect(fixture.workspace()).toEqual(normal); expect(fixture.writes).toHaveLength(0);
   await page.goForward(); await expect(history).toBeVisible(); await page.goForward(); await expect(plot(page)).toHaveAttribute("aria-label", /ETHUSDT, other, 5m$/); await expect(page.getByLabel("Состояние live-потока")).toHaveText("Live: отключён для контекста");
   expect(context.reads.every((read) => read.authenticated)).toBe(true); expect(fixture.writes).toHaveLength(0); expect(fixture.errors).toEqual([]);
+});
+
+test("saved setup position distinguishes observed open LONG from no executed position", async ({ page }) => {
+  await chartFixture(page); await setupContextFixture(page);
+  await page.route("**/v1/chart/setup-context/43", async (route) => {
+    const context = chartSetupContextFixture(43); context.recommendation = { status: "available", value: { direction: "long" } };
+    context.outcome = { status: "available", value: { status: "unclosed", entryTimeUnix: 1_796_025_217, entryPrice: 100, gateThreshold: null, tpPrice: 114, slPrice: 96, closeTimeUnix: null, closePrice: null, riskReturn: null, evaluatedAtUnix: 1_796_026_000, observedThroughUnix: 1_796_026_117, isFinal: false } };
+    await route.fulfill({ json: context });
+  });
+  await page.route("**/v1/chart/setup-context/44", async (route) => {
+    const context = chartSetupContextFixture(44); context.outcome = { status: "available", value: { status: "no_data", entryTimeUnix: null, entryPrice: null, gateThreshold: null, tpPrice: null, slPrice: null, closeTimeUnix: null, closePrice: null, riskReturn: null, evaluatedAtUnix: 1_796_026_000, observedThroughUnix: 1_796_026_117, isFinal: false } };
+    await route.fulfill({ json: context });
+  });
+  await page.goto("/chart?setupId=43"); await expect(plot(page)).toBeVisible(); await expect(page.getByLabel("Сохранённая позиция")).toContainText("LONG · не закрыта по сохранённому наблюдению");
+  await page.goto("/chart?setupId=44"); await expect(plot(page)).toBeVisible(); await expect(page.getByLabel("Сохранённая позиция")).toContainText("данных о фактическом входе нет");
 });
 
 test("saved setup legacy-unavailable, 404 and invalid query never open current/default instrument", async ({ page }) => {

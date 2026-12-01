@@ -51,12 +51,13 @@ it("opens frozen identity/view, ignores conflicting query fields and never owns 
   const item = engine.instances.at(-1)!; const saved = chartSetupContextFixture();
   expect(saved.view.status).toBe("available"); if (saved.view.status !== "available") throw new Error("fixture");
   expect(item.options.initialView).toEqual({ from: saved.view.value.from, to: saved.view.value.to, priceRange: null });
-  expect(item.instrumentId).toBe(2); expect(item.options.live).toBe(false); expect(item.indicators).toEqual([]);
+  expect(item.instrumentId).toBe(2); expect(item.options.live).toBe(false); expect(item.indicators).toEqual([]); expect(item.options.savedPosition).toMatchObject({ direction: "short", status: "tp", entryPrice: 100, closePrice: 86 });
   act(() => { item.options.onViewChange?.({ from: 300, to: 600, priceRange: null }); item.options.onIndicatorRatioChange?.(0.4); });
   expect(calls.map(({ path }) => path)).toEqual(["/v1/chart/setup-context/41"]); expect(mutations()).toEqual([]);
   fireEvent.click(screen.getByText("Сохранённая рекомендация: сохранено"));
   expect(JSON.parse(screen.getByLabelText("Сохранённая рекомендация").textContent)).toEqual(saved.recommendation.status === "available" ? saved.recommendation.value : null);
   expect(document.querySelector("script")).toBeNull(); expect(screen.getByText(/renderer сохранённых причин не подключён/)).toBeInTheDocument();
+  expect(screen.getByLabelText("Сохранённая позиция")).toHaveTextContent("закрыта по TP");
 });
 it.each(["unavailable", "missing-identity", "404", "invalid-query"])("does not silently fall back for %s", async (kind) => {
   contextResponse = () => { const saved = chartSetupContextFixture(); if (kind === "unavailable") saved.view = { status: "unavailable", reason: "not_saved" }; return kind === "404" ? json({}, 404) : json(kind === "missing-identity" ? { ...saved, instrument: null } : saved); };
