@@ -335,34 +335,202 @@ fn malformed_contexts_fail_for_the_intended_mutation_and_saved_times_are_exact()
 
 #[test]
 fn saved_json_numbers_round_trip_without_silent_decimal_rounding() {
+    // Classification from native JSON.stringify(JSON.parse(token)), comparing
+    // decimal values rather than spellings. The token budget is tested too.
     for number in [
+        "0",
+        "-0",
+        "1",
+        "42",
+        "-42",
         "1.00",
-        "0.1",
-        "1e+20",
-        "18446744073709551615",
         "-0.00",
+        "0.1",
+        "0.125",
+        "1e-6",
+        "1e20",
+        "1e+20",
+        "1e-7",
         "5e-324",
-        "0.10000000000000001",
-        "18446744073709551617",
-        "1e-1000",
+        "1.7976931348623157e308",
+        "9007199254740991",
+        "9007199254740992",
+        "9007199254740994",
+        "9007199254740996",
+        "-9007199254740994",
+        "1000000000000000100",
+        "1000000000000000.2",
+        "-1000000000000000.2",
+        "1000000000000000.8",
+        "1152921504606847000",
+        "18446744073709552000",
+        "0.30000000000000004",
+        "0.300000000000000040",
+        "1e+21",
+        "1e21",
+        "1E+021",
+        "100e-8",
+        "1000000000000000000000",
+        "1e23",
+        "1e-323",
+        "-5e-324",
+        "2.2250738585072014e-308",
+        "2.9802322387695312e-8",
+        "1424953923781206.2",
+        "10e-324",
+        "0e-1000",
+        "-0e1000",
+        "0e999999999999999999999999999999",
+        "-0e-999999999999999999999999999999",
+        "0e9999999999999999999999999999999999999999999999999999999",
+        "-0e-9999999999999999999999999999999999999999999999999999999",
+        &format!("0.{}1", "0".repeat(125)),
     ] {
         let value = decode_payload(&format!("{{\"n\":{number}}}")).unwrap();
-        validate_json(&value, 0, &mut 0).unwrap();
-        assert_eq!(
-            value["n"].to_string(),
-            number,
-            "saved JSON must retain its exact numeric token"
-        );
+        validate_json(&value, 0, &mut 0).expect(number);
     }
-    for number in ["1e1000", &"1".repeat(129)] {
+    for number in [
+        "9007199254740993",
+        "9007199254740995",
+        "18446744073709551615",
+        "18446744073709551616",
+        "18446744073709551617",
+        "1152921504606846976",
+        "1000000000000000128",
+        "1000000000000000.25",
+        "1000000000000000.3",
+        "-1000000000000000.25",
+        "-1000000000000000.3",
+        "1000000000000000.7",
+        "1000000000000000.75",
+        "0.10000000000000001",
+        "0.1000000000000000055511151231257827021181583404541015625",
+        "1.2345678901234567e+21",
+        "2.2250738585072012e-308",
+        "1.7976931348623158e308",
+        "1.7976931348623159e308",
+        "1e-1000",
+        "-1e-1000",
+        "2.9802322387695313e-8",
+        "1424953923781206.3",
+        "1e1000",
+        "-1e1000",
+        "1e-324",
+        "2e-324",
+        "3e-324",
+        "4.9406564584124654e-324",
+        "1e2147483647",
+        "1e-2147483648",
+        "1e9999999999999999999999999999999999999999999999999999999",
+        "1e-9999999999999999999999999999999999999999999999999999999",
+        &"1".repeat(129),
+        &format!("0.{}1", "0".repeat(126)),
+    ] {
         let value = decode_payload(&format!("{{\"n\":{number}}}")).unwrap();
         assert_eq!(
-            validate_json(&value, 0, &mut 0).unwrap_err().1,
+            validate_json(&value, 0, &mut 0).expect_err(number).1,
             "invalid_saved_setup_context"
         );
     }
     let value = json!({"text":"\\\"0.10000000000000001\\\\1e1000", "number":0.125});
     assert_eq!(decode_payload(&value.to_string()).unwrap(), value);
+}
+
+#[test]
+fn shortest_float_decimal_identity_matches_ecmascript_boundary_oracle() {
+    // JSON.stringify(DataView.getFloat64(bits)) in native ECMAScript. Includes
+    // halfway ties where std f64 Display can differ, layout thresholds, signed
+    // zero, subnormals and integers outside the safe-integer interval.
+    for (bits, browser) in [
+        (0x0000_0000_0000_0000, "0"),
+        (0x8000_0000_0000_0000, "0"),
+        (0x0000_0000_0000_0001, "5e-324"),
+        (0x8000_0000_0000_0001, "-5e-324"),
+        (0x7fef_ffff_ffff_ffff, "1.7976931348623157e+308"),
+        (0xffef_ffff_ffff_ffff, "-1.7976931348623157e+308"),
+        (0x4340_0000_0000_0000, "9007199254740992"),
+        (0x4340_0000_0000_0001, "9007199254740994"),
+        (0x43ab_c16d_674e_c801, "1000000000000000100"),
+        (0x4430_0000_0000_0000, "295147905179352830000"),
+        (0x44b5_2d02_c7e1_4af5, "9.999999999999997e+22"),
+        (0x44b5_2d02_c7e1_4af6, "1e+23"),
+        (0x44b5_2d02_c7e1_4af7, "1.0000000000000001e+23"),
+        (0x3eb0_c6f7_a0b5_ed8c, "9.999999999999997e-7"),
+        (0x3eb0_c6f7_a0b5_ed8d, "0.000001"),
+        (0x3e60_0000_0000_0000, "2.9802322387695312e-8"),
+        (0x4314_3ff3_c1cb_0959, "1424953923781206.2"),
+    ] {
+        let formatted = serde_json::Number::from_f64(f64::from_bits(bits))
+            .unwrap()
+            .to_string();
+        assert_eq!(
+            decimal_identity(&formatted),
+            decimal_identity(browser),
+            "ECMAScript decimal mismatch for f64 bits {bits:016x}: {formatted} vs {browser}"
+        );
+    }
+    assert_eq!(decimal_identity("1.00"), Some((false, "1".into(), 0)));
+    assert_eq!(
+        decimal_identity("-12.300E+2"),
+        Some((true, "123".into(), 1))
+    );
+    assert_eq!(decimal_identity("10e-324"), Some((false, "1".into(), -323)));
+    assert_eq!(
+        decimal_identity("-0e999999999999999999999999999999999999"),
+        Some((false, String::new(), 0))
+    );
+    assert_eq!(
+        decimal_identity("1e999999999999999999999999999999999999"),
+        None
+    );
+    assert_eq!(decimal_identity("1.0e-2147483648"), None);
+}
+
+#[test]
+fn lossy_numbers_in_each_saved_section_reject_the_whole_context_without_rewriting_safe_values() {
+    for (input, output) in [
+        ("/params", "/algorithm/params"),
+        ("/recommendation", "/recommendation/value"),
+        ("/outcome", "/outcome/value"),
+        (
+            "/details/chartContext/causes/0/indicator/params",
+            "/causes/value/0/indicator/params",
+        ),
+    ] {
+        for number in [
+            "9007199254740993",
+            "18446744073709551615",
+            "0.10000000000000001",
+            "1e-1000",
+            "1000000000000000.3",
+            "-1000000000000000.3",
+        ] {
+            let mut saved = payload();
+            saved.pointer_mut(input).unwrap()["numericExtension"] =
+                decode_payload(&format!("[{{\"n\":{number}}}]")).unwrap();
+            let error = prepare(saved, at()).expect_err(&format!("{input}: {number}"));
+            assert_eq!(
+                (error.0, error.1),
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "invalid_saved_setup_context"
+                )
+            );
+        }
+        let mut saved = payload();
+        let safe = decode_payload(
+            "[{\"n\":1.00,\"zero\":-0.00,\"exponent\":1e+20,\"large\":9007199254740994,\"positiveMidpoint\":1000000000000000.2,\"negativeMidpoint\":-1000000000000000.2,\"decimalString\":\"0.10000000000000001\"}]",
+        )
+        .unwrap();
+        let before = safe.to_string();
+        saved.pointer_mut(input).unwrap()["numericExtension"] = safe;
+        let response = prepare(saved, at()).unwrap();
+        assert_eq!(
+            response.pointer(output).unwrap()["numericExtension"].to_string(),
+            before,
+            "accepted {input} numeric tokens and decimal strings must not be rewritten"
+        );
+    }
 }
 
 #[test]
@@ -547,6 +715,15 @@ async fn postgres_single_user_visibility_exact_route_failure_and_no_computation_
         }
         assert!(f.source.calls.lock().unwrap().is_empty(),"malformed saved rows must fail before catalog reads");
         sqlx::query("update live_setups set details=$1 where id=1").bind(payload()["details"].clone()).execute(&child).await.unwrap();
+        // Exercise the real jsonb -> bounded SQL text -> decoder -> validator
+        // path, before any catalog I/O. Restore params for the assertions below.
+        for raw in [r#"{"numericExtension":[9007199254740993]}"#, r#"{"numericExtension":[1000000000000000.3]}"#] {
+            sqlx::query("update live_setups set params=$1::jsonb where id=1").bind(raw)
+                .execute(&child).await.unwrap();
+            assert_eq!(send(&f,"1",true,None).await,(StatusCode::INTERNAL_SERVER_ERROR,json!({"error":"invalid_saved_setup_context"})));
+        }
+        assert!(f.source.calls.lock().unwrap().is_empty(),"lossy saved numbers must fail before catalog reads");
+        sqlx::query("update live_setups set params=$1 where id=1").bind(payload()["params"].clone()).execute(&child).await.unwrap();
         for rows in [vec![],vec![item(7,"bybit","linear","BTCUSDT"),item(8,"bybit","linear","BTCUSDT")]] {
             *f.source.catalog.lock().unwrap() = json!({"instruments":rows});
             assert_eq!(send(&f,"1",true,None).await,(StatusCode::BAD_GATEWAY,json!({"error":"chart_setup_instrument_unresolved"})));

@@ -54,6 +54,51 @@ fn identity(value: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
 }
 
+// Identity of an already-valid JSON numeric token: sign, nonzero significant
+// digits and base-10 exponent. Never expand an exponent into zero padding. Zero
+// ignores its sign/exponent, including exponents too large to fit an integer.
+fn decimal_identity(raw: &str) -> Option<(bool, String, i32)> {
+    if raw.len() > 128 {
+        return None;
+    }
+    let negative = raw.starts_with('-');
+    let unsigned = raw.strip_prefix('-').unwrap_or(raw);
+    let (mantissa, exponent) = unsigned
+        .split_once(['e', 'E'])
+        .map_or((unsigned, None), |(m, e)| (m, Some(e)));
+    let fractional = mantissa
+        .split_once('.')
+        .map_or(0, |(_, fraction)| fraction.len());
+    let digits: String = mantissa.chars().filter(|c| *c != '.').collect();
+    let significant = digits.trim_start_matches('0');
+    if significant.is_empty() {
+        return Some((false, String::new(), 0));
+    }
+    let trimmed = significant.trim_end_matches('0');
+    let exponent = exponent
+        .map_or(Some(0), |e| e.parse::<i32>().ok())?
+        .checked_sub(i32::try_from(fractional).ok()?)?
+        .checked_add(i32::try_from(significant.len() - trimmed.len()).ok()?)?;
+    Some((negative, trimmed.to_owned(), exponent))
+}
+
+fn browser_exact_number(number: &serde_json::Number) -> bool {
+    let raw = number.to_string();
+    let Some(original) = decimal_identity(&raw) else {
+        return false;
+    };
+    let Some(binary) = number.as_f64().filter(|n| n.is_finite()) else {
+        return false;
+    };
+    // Use serde_json's shortest round-tripping float formatter, including its
+    // ties-to-even choice (std f64 Display can choose a different halfway digit).
+    // ECMAScript's fixed/scientific layout differences do not change identity.
+    let Some(round_trip) = serde_json::Number::from_f64(binary) else {
+        return false;
+    };
+    Some(original) == decimal_identity(&round_trip.to_string())
+}
+
 // Applies to the response-bound saved payload, not a process-wide cache. Depth
 // and node budgets are checked before recursive typed decoding/cloning.
 fn validate_json(value: &Value, depth: usize, nodes: &mut usize) -> Result<(), ChartError> {
@@ -63,11 +108,7 @@ fn validate_json(value: &Value, depth: usize, nodes: &mut usize) -> Result<(), C
     *nodes += 1;
     match value {
         Value::String(s) if s.len() > 4096 || s.chars().any(char::is_control) => Err(invalid()),
-        Value::Number(n)
-            if n.to_string().len() > 128 || !n.as_f64().is_some_and(f64::is_finite) =>
-        {
-            Err(invalid())
-        }
+        Value::Number(n) if !browser_exact_number(n) => Err(invalid()),
         Value::Array(values) => {
             if values.len() > 256 {
                 return Err(invalid());
@@ -98,10 +139,6 @@ struct SavedSetup {
     symbol: String,
     algorithm_id: String,
     algorithm_version: Option<String>,
-    params: Value,
-    details: Option<Value>,
-    recommendation: Option<Value>,
-    outcome: Option<Value>,
 }
 
 #[derive(Deserialize)]
@@ -120,7 +157,7 @@ struct SavedView {
     to: i64,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct SavedCause {
     id: String,
@@ -129,19 +166,19 @@ struct SavedCause {
     available_at: i64,
     price: String,
     indicator: SavedIndicator,
-    #[serde(skip_serializing_if = "Option::is_none")]
     end: Option<SavedEnd>,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SavedIndicator {
     id: String,
     version: i32,
-    params: Value,
+    #[serde(rename = "params")]
+    _params: serde::de::IgnoredAny,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SavedEnd {
     at: i64,
@@ -161,18 +198,19 @@ fn context(details: Option<&Value>, signal_at: i64) -> Result<(Value, Value), Ch
         return Ok((unavailable("not_saved"), unavailable("not_saved")));
     };
     validate_json(value, 0, &mut 0)?;
-    if value
-        .get("causes")
-        .and_then(Value::as_array)
-        .is_some_and(|causes| {
-            causes
-                .iter()
-                .any(|cause| cause.get("end").is_some_and(Value::is_null))
+    let causes = value.get("causes").filter(|c| !c.is_null());
+    if causes.and_then(Value::as_array).is_some_and(|causes| {
+        causes.iter().any(|cause| {
+            cause.get("end").is_some_and(Value::is_null)
+                || !cause
+                    .pointer("/indicator/params")
+                    .is_some_and(Value::is_object)
         })
-    {
+    }) {
         return Err(invalid());
     }
-    let saved: SavedContext = serde_json::from_value(value.clone()).map_err(|_| invalid())?;
+    // Validate typed metadata while preserving opaque params in the original causes.
+    let saved = SavedContext::deserialize(value).map_err(|_| invalid())?;
     if saved.version <= 0 {
         return Err(invalid());
     }
@@ -208,7 +246,6 @@ fn context(details: Option<&Value>, signal_at: i64) -> Result<(Value, Value), Ch
                 || !price(&cause.price)
                 || !text(&cause.indicator.id, 128)
                 || cause.indicator.version <= 0
-                || !cause.indicator.params.is_object()
                 || cause.end.as_ref().is_some_and(|end| {
                     end.at < cause.anchor_at || end.at > cause.available_at || !price(&end.price)
                 })
@@ -229,9 +266,9 @@ fn context(details: Option<&Value>, signal_at: i64) -> Result<(Value, Value), Ch
         .view
         .map(|v| available(json!(v)))
         .unwrap_or_else(|| unavailable("not_saved"));
-    let causes = saved
-        .causes
-        .map(|v| available(json!(v)))
+    let causes = causes
+        .cloned()
+        .map(available)
         .unwrap_or_else(|| unavailable("not_saved"));
     Ok((view, causes))
 }
@@ -250,11 +287,21 @@ fn decode_payload(raw: &str) -> Result<Value, ChartError> {
     serde_json::from_str(raw).map_err(|_| invalid())
 }
 
-fn prepare(payload: Value, signal_at: DateTime<Utc>) -> Result<Value, ChartError> {
+fn prepare(mut payload: Value, signal_at: DateTime<Utc>) -> Result<Value, ChartError> {
     let signal = signal_at.timestamp();
     if !(0..=MAX_UNIX).contains(&signal) || signal_at.timestamp_subsec_nanos() != 0 {
         return Err(invalid());
     }
+    // A Value -> typed -> Value round trip can normalize or round a Number.
+    // Keep saved JSON on the original Value path, and decode only metadata.
+    let fields = payload.as_object_mut().ok_or_else(invalid)?;
+    let params = fields
+        .remove("params")
+        .filter(Value::is_object)
+        .ok_or_else(invalid)?;
+    let details = fields.remove("details");
+    let recommendation = fields.remove("recommendation");
+    let outcome = fields.remove("outcome");
     let saved: SavedSetup = serde_json::from_value(payload).map_err(|_| invalid())?;
     if [&saved.exchange, &saved.category, &saved.symbol]
         .iter()
@@ -264,15 +311,14 @@ fn prepare(payload: Value, signal_at: DateTime<Utc>) -> Result<Value, ChartError
             .algorithm_version
             .as_ref()
             .is_some_and(|v| !text(v, 128))
-        || !saved.params.is_object()
     {
         return Err(invalid());
     }
-    let (view, causes) = context(saved.details.as_ref(), signal)?;
+    let (view, causes) = context(details.as_ref(), signal)?;
     let value = json!({
         "version":1,"instrument":{"exchange":saved.exchange,"category":saved.category,"symbol":saved.symbol},
-        "signalAt":signal,"algorithm":{"id":saved.algorithm_id,"version":saved.algorithm_version,"params":saved.params},
-        "view":view,"causes":causes,"recommendation":saved_object(saved.recommendation)?,"outcome":saved_object(saved.outcome)?
+        "signalAt":signal,"algorithm":{"id":saved.algorithm_id,"version":saved.algorithm_version,"params":params},
+        "view":view,"causes":causes,"recommendation":saved_object(recommendation)?,"outcome":saved_object(outcome)?
     });
     // Unrelated details are not part of the public contract and are not decoded
     // as chart causes. Their entire storage size is still bounded by the query.
