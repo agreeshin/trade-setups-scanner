@@ -1,0 +1,214 @@
+use super::*;
+use axum::{
+    body::Body,
+    extract::{OriginalUri, Query},
+    http::Request as HttpRequest,
+    routing::{get, post},
+};
+use http_body_util::BodyExt;
+use serde_json::{Value, json};
+use std::{
+    collections::HashMap,
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+};
+use tower::ServiceExt;
+
+#[derive(Default)]
+struct Source {
+    raw: Vec<Value>,
+    aggregates: Vec<Value>,
+    earliest: i64,
+    requests: Mutex<Vec<(String, Value)>>,
+    changed: AtomicBool,
+    aggregate_changed: AtomicBool,
+    bad_cursor: AtomicBool,
+    hostile: AtomicBool,
+    heads: AtomicBool,
+    incomplete: AtomicBool,
+}
+struct Fixture {
+    app: axum::Router,
+    state: Arc<ChartState>,
+    source: Arc<Source>,
+    server: tokio::task::JoinHandle<()>,
+}
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        self.server.abort();
+    }
+}
+fn candle(at: i64, high: &str, close: &str) -> Value {
+    json!({"instrumentId":7,"source":"bybit","openTimeUnix":at,
+        "open":close,"high":high,"low":"1","close":close,"volume":"1","quoteTurnover":"2"})
+}
+fn aggregate(at: i64, end: i64, tf: &str, close: &str) -> Value {
+    json!({"instrumentId":7,"timeframe":tf,"openTimeUnix":at,"endTimeUnix":end,
+        "candle":{"open":close,"high":close,"low":"1","close":close,"volume":"1","quoteTurnover":"2"},
+        "timeClosed":true,"realComplete":true,"current":false,"quality":{},"provenance":{"source":"saved-1m"}})
+}
+async fn tail(State(source): State<Arc<Source>>, Json(q): Json<Value>) -> Json<Value> {
+    source
+        .requests
+        .lock()
+        .unwrap()
+        .push(("guard".into(), q.clone()));
+    let changed =
+        !q["readGuards"][0]["previous"].is_null() && source.changed.load(Ordering::SeqCst);
+    Json(json!({"checkedAt":"2026-11-30T00:00:00Z","instruments":[{
+        "instrumentId":7,"status":"known","earliestStoredOpenTimeUnix":source.earliest,
+        "latestStoredOpenTimeUnix":source.raw.last().map(|r|r["openTimeUnix"].clone()),
+        "contiguousThroughOpenTimeUnix":null,"candles":[],"missingRanges":[{"fromUnix":0,"toUnix":60}],
+        "readGuard":{"status":if changed {"invalid"} else {"valid"},"token":{"epoch":"fixture-epoch","revision":"1"}}
+    }]}))
+}
+async fn saved(
+    State(source): State<Arc<Source>>,
+    OriginalUri(uri): OriginalUri,
+    Query(q): Query<HashMap<String, String>>,
+) -> Json<Value> {
+    let agg = uri.path().contains("aggregates");
+    source
+        .requests
+        .lock()
+        .unwrap()
+        .push((if agg { "aggregate" } else { "raw" }.into(), json!(q)));
+    let from: i64 = q["fromUnix"].parse().unwrap();
+    let to: i64 = q["toUnix"].parse().unwrap();
+    let after = q.get("afterUnix").map(|s| s.parse::<i64>().unwrap());
+    let limit: usize = q["limit"].parse::<usize>().unwrap().min(2);
+    let rows = if agg { &source.aggregates } else { &source.raw };
+    let mut rows: Vec<Value> = rows
+        .iter()
+        .filter(|r| {
+            let at = r["openTimeUnix"].as_i64().unwrap();
+            at >= from && at < to && after.is_none_or(|after| at > after)
+        })
+        .cloned()
+        .collect();
+    let more = rows.len() > limit;
+    rows.truncate(limit);
+    let mut next = if more {
+        rows.last().map(|r| r["openTimeUnix"].clone())
+    } else {
+        None
+    };
+    if source.bad_cursor.load(Ordering::SeqCst) {
+        next = Some(json!(to));
+    }
+    if source.hostile.load(Ordering::SeqCst) && !rows.is_empty() {
+        rows.push(rows[0].clone());
+    }
+    if !agg {
+        return Json(json!({"candles":rows,"nextCursorUnix":next}));
+    }
+    assert_eq!(q["includeCurrent"], "false");
+    assert_eq!(q["includePartial"], "false");
+    assert!(q.contains_key("cutoffUnix"));
+    if source.incomplete.load(Ordering::SeqCst) && !rows.is_empty() {
+        rows[0]["realComplete"] = json!(false);
+    }
+    let changed =
+        q.contains_key("snapshotEpoch") && source.aggregate_changed.load(Ordering::SeqCst);
+    Json(
+        json!({"candles":rows,"heads":if source.heads.load(Ordering::SeqCst) {vec![json!({})]} else {vec![]},
+        "snapshot":{"epoch":"fixture-epoch","revision":if changed {"2"} else {"1"}},
+        "nextCursorUnix":next,"checkedAt":"2026-11-30T00:00:00Z"}),
+    )
+}
+async fn fixture(raw: Vec<Value>, aggregates: Vec<Value>, earliest: i64) -> Fixture {
+    let source = Arc::new(Source {
+        raw,
+        aggregates,
+        earliest,
+        ..Source::default()
+    });
+    let source_app = axum::Router::new().route("/v1/candles/tail-batch", post(tail))
+        .route("/v1/candles",get(saved)).route("/v1/aggregates/candles",get(saved))
+        .route("/v1/instruments",get(|| async { Json(json!({"instruments":[{
+            "id":7,"exchange":"bybit","category":"linear","symbol":"BTCUSDT","status":"active"
+        }]})) })).with_state(source.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, source_app).await.unwrap();
+    });
+    let state = Arc::new(ChartState::new(
+        Arc::new(crate::SessionAuth::new(&["test-key".into()])),
+        setups_mdclient::MarketDataClient::new(format!("http://{address}"), "source-key"),
+        sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgresql://unused@127.0.0.1:1/unused_test")
+            .unwrap(),
+    ));
+    let app = super::super::chart_router(state.clone());
+    Fixture {
+        app,
+        state,
+        source,
+        server,
+    }
+}
+async fn request(f: &Fixture, body: Value) -> (StatusCode, Value) {
+    http(
+        &f.app,
+        "POST",
+        "/v1/chart/indicator-requests",
+        body,
+        Some("test-key"),
+        None,
+        false,
+    )
+    .await
+}
+async fn http(
+    app: &axum::Router,
+    method: &str,
+    uri: &str,
+    body: Value,
+    key: Option<&str>,
+    cookie: Option<&str>,
+    origin: bool,
+) -> (StatusCode, Value) {
+    let mut builder = HttpRequest::builder()
+        .method(method)
+        .uri(uri)
+        .header("content-type", "application/json");
+    if let Some(key) = key {
+        builder = builder.header("x-api-key", key);
+    }
+    if let Some(cookie) = cookie {
+        builder = builder.header("cookie", cookie);
+    }
+    if origin {
+        builder = builder
+            .header("x-platform-request", "1")
+            .header("sec-fetch-site", "same-origin");
+    }
+    let response = app
+        .clone()
+        .oneshot(builder.body(Body::from(body.to_string())).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(response.headers()["cache-control"], "no-store");
+    let status = response.status();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    (status, serde_json::from_slice(&bytes).unwrap())
+}
+fn body(tf: &str, from: i64, to: i64, as_of: i64, instances: Vec<Value>) -> Value {
+    json!({"scope":{"instrumentId":7,"timeframe":tf,"from":from,"to":to,"asOf":as_of},"instances":instances})
+}
+fn rsi(id: &str) -> Value {
+    json!({"definitionId":"rsi-wilder","version":1,"instanceId":id,"params":{"length":2}})
+}
+fn pivot() -> Value {
+    json!({"definitionId":"pivot-high-ray","version":1,"instanceId":"pivot","params":{"leftMinutes":1,"rightMinutes":1}})
+}
+
+#[path = "chart_indicator_cases.rs"]
+mod cases;
+#[path = "chart_indicator_geometry_tests.rs"]
+mod geometry;
+#[path = "chart_indicator_validation_tests.rs"]
+mod validation;

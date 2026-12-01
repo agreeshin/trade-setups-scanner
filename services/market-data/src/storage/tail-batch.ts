@@ -24,11 +24,13 @@ export async function readTailBatch(db: Kysely<MarketDataDB>, input: TailBatchIn
       FROM candles WHERE instrument_id = ANY(${input.instrumentIds}::int[])
         AND open_time >= ${from} AND open_time < ${to}`.execute(tx);
     if (Number(size.rows[0]!.bytes) > TAIL_MAX_BYTES) throw new TailBatchSizeError("tail response exceeds byte limit");
-    const metadata = await sql<{ id: number; latest: Date | null; checked: Date }>`
-      SELECT i.id, coalesce(w.latest_open_time, c.open_time) AS latest, statement_timestamp() AS checked
+    const metadata = await sql<{ id: number; earliest: Date | null; latest: Date | null; checked: Date }>`
+      SELECT i.id, first.open_time AS earliest, coalesce(w.latest_open_time, c.open_time) AS latest, statement_timestamp() AS checked
       FROM instruments i LEFT JOIN instrument_watermarks w ON w.instrument_id = i.id
       LEFT JOIN LATERAL (SELECT open_time FROM candles WHERE instrument_id = i.id
         AND w.latest_open_time IS NULL ORDER BY open_time DESC LIMIT 1) c ON true
+      LEFT JOIN LATERAL (SELECT open_time FROM candles WHERE instrument_id = i.id
+        ORDER BY open_time ASC LIMIT 1) first ON true
       WHERE i.id = ANY(${input.instrumentIds}::int[])`.execute(tx);
     const rows = await tx.selectFrom("candles").selectAll()
       .where("instrument_id", "in", input.instrumentIds).where("open_time", ">=", from).where("open_time", "<", to)
@@ -60,6 +62,7 @@ export async function readTailBatch(db: Kysely<MarketDataDB>, input: TailBatchIn
         }
         if (cursor < input.toUnix) missingRanges.push({ fromUnix: cursor, toUnix: input.toUnix });
         return { instrumentId, status: info ? "known" as const : "not_found" as const,
+          earliestStoredOpenTimeUnix: info?.earliest ? info.earliest.getTime() / 1000 : null,
           latestStoredOpenTimeUnix: info?.latest ? info.latest.getTime() / 1000 : null,
           contiguousThroughOpenTimeUnix, candles, missingRanges,
           ...(guards.has(instrumentId) ? { readGuard: guards.get(instrumentId)! } : {}),

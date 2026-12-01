@@ -1,6 +1,7 @@
 pub mod analytics;
 pub mod auth;
 pub mod backup;
+pub mod chart;
 
 pub use auth::{API_KEY_HEADER, COOKIE_NAME, SESSION_SECONDS, SessionAuth, cookie_string, now_ms};
 

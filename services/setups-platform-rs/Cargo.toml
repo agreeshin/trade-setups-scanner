@@ -42,6 +42,7 @@ tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"
 setups-domain = { path = "crates/domain" }
 setups-detector = { path = "crates/detector" }
+setups-indicators = { path = "crates/indicators" }
 setups-replay = { path = "crates/replay" }
 setups-mdclient = { path = "crates/mdclient" }
 setups-db = { path = "crates/db" }

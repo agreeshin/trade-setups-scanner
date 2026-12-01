@@ -1,0 +1,191 @@
+//! Stable, typed production catalog. Presentation defaults do not enter core
+//! computation parameters or identities. Optional outputs are explicitly absent.
+use super::super::TIMEFRAMES;
+use super::contract::*;
+use serde::Serialize;
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Catalog {
+    schema_version: u16,
+    definitions: Vec<Definition>,
+    limits: Limits,
+}
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Definition {
+    id: &'static str,
+    version: u16,
+    parameters: Vec<Parameter>,
+    input: Input,
+    outputs: Vec<Output>,
+    presentation_defaults: Presentation,
+}
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Parameter {
+    name: &'static str,
+    kind: &'static str,
+    default: u32,
+    minimum: u32,
+    maximum: u32,
+}
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Input {
+    kind: &'static str,
+    timeframe: &'static str,
+    chart_timeframes: &'static [&'static str],
+    availability: &'static str,
+    canonical_start: &'static str,
+    gaps: &'static str,
+}
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Output {
+    name: &'static str,
+    version: u16,
+    kind: &'static str,
+    unit: &'static str,
+    panel: &'static str,
+    availability: &'static str,
+    reason: Option<&'static str>,
+    decimal_places: Option<u8>,
+}
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Presentation {
+    color: &'static str,
+    width: u8,
+    line_style: &'static str,
+    overbought: Option<&'static str>,
+    oversold: Option<&'static str>,
+    scale_min: Option<&'static str>,
+    scale_max: Option<&'static str>,
+    show_divergences: bool,
+    based_on_price_extrema: bool,
+    show_bollinger_bands: bool,
+    multiplier: Option<&'static str>,
+}
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Limits {
+    max_instances: u8,
+    max_viewport_buckets: usize,
+    max_input_buckets: usize,
+    max_input_bytes: usize,
+    source_page_size: u32,
+    max_source_pages: usize,
+    max_source_range_seconds: i64,
+    max_output_items: usize,
+    max_response_bytes: usize,
+    max_active_rays: usize,
+    max_active_ray_bytes: usize,
+    request_timeout_seconds: u32,
+    persistent_reuse: bool,
+}
+fn output(
+    name: &'static str,
+    kind: &'static str,
+    unit: &'static str,
+    panel: &'static str,
+    ready: bool,
+) -> Output {
+    Output {
+        name,
+        version: 1,
+        kind,
+        unit,
+        panel,
+        availability: if ready { "implemented" } else { "unavailable" },
+        reason: (!ready).then_some("not_implemented"),
+        decimal_places: ready.then_some(8),
+    }
+}
+pub fn catalog() -> Catalog {
+    let parameter = |name, default| Parameter {
+        name,
+        kind: "integer",
+        default,
+        minimum: 1,
+        maximum: 10_080,
+    };
+    let input = |timeframe, gaps| Input {
+        kind: "saved_complete_closed_ohlcv",
+        timeframe,
+        chart_timeframes: TIMEFRAMES,
+        availability: "bar_close",
+        canonical_start: "first_compatible_closed_bar_from_raw_earliest",
+        gaps,
+    };
+    Catalog {
+        schema_version: 1,
+        definitions: vec![
+            Definition {
+                id: "pivot-high-ray",
+                version: 1,
+                parameters: vec![
+                    parameter("leftMinutes", 720),
+                    parameter("rightMinutes", 720),
+                ],
+                input: input("1m", "unavailable_on_any_gap"),
+                outputs: vec![
+                    output("rays", "objects", "quote", "price_overlay", true),
+                    output("ray-events", "events", "quote", "price_overlay", true),
+                ],
+                presentation_defaults: Presentation {
+                    color: "#ef5350",
+                    width: 1,
+                    line_style: "solid",
+                    overbought: None,
+                    oversold: None,
+                    scale_min: None,
+                    scale_max: None,
+                    show_divergences: false,
+                    based_on_price_extrema: false,
+                    show_bollinger_bands: false,
+                    multiplier: None,
+                },
+            },
+            Definition {
+                id: "rsi-wilder",
+                version: 1,
+                parameters: vec![parameter("length", 14)],
+                input: input("chart_timeframe", "explicit_gap_then_new_warmup"),
+                outputs: vec![
+                    output("rsi", "series", "percent", "oscillator", true),
+                    output("divergences", "events", "percent", "oscillator", false),
+                    output("bollinger-bands", "series", "percent", "oscillator", false),
+                ],
+                presentation_defaults: Presentation {
+                    color: "#7e57c2",
+                    width: 1,
+                    line_style: "solid",
+                    overbought: Some("70"),
+                    oversold: Some("30"),
+                    scale_min: Some("0"),
+                    scale_max: Some("100"),
+                    show_divergences: false,
+                    based_on_price_extrema: false,
+                    show_bollinger_bands: false,
+                    multiplier: Some("1.5"),
+                },
+            },
+        ],
+        limits: Limits {
+            max_instances: 8,
+            max_viewport_buckets: 1000,
+            max_input_buckets: MAX_INPUTS,
+            max_input_bytes: MAX_INPUT_BYTES,
+            source_page_size: PAGE_SIZE,
+            max_source_pages: MAX_PAGES,
+            max_source_range_seconds: super::super::MAX_RANGE,
+            max_output_items: MAX_OUTPUT_ITEMS,
+            max_response_bytes: MAX_RESPONSE_BYTES,
+            max_active_rays: 4096,
+            max_active_ray_bytes: 512 * 1024,
+            request_timeout_seconds: 30,
+            persistent_reuse: false,
+        },
+    }
+}

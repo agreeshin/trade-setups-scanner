@@ -9,6 +9,7 @@ setups-analytics.workspace = true
 setups-optimizer.workspace = true
 setups-db.workspace = true
 setups-mdclient.workspace = true
+setups-indicators.workspace = true
 setups-worker.workspace = true
 setups-replay.workspace = true
 serde.workspace = true

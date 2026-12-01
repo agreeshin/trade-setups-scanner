@@ -2713,6 +2713,7 @@ dependencies = [
  "setups-analytics",
  "setups-db",
  "setups-domain",
+ "setups-indicators",
  "setups-mdclient",
  "setups-optimizer",
  "setups-replay",
@@ -2762,6 +2763,12 @@ dependencies = [
 [[package]]
 name = "setups-indicators"
 version = "0.1.0"
+dependencies = [
+ "chrono",
+ "serde",
+ "serde_json",
+ "sha2",
+]
 
 [[package]]
 name = "setups-mdclient"

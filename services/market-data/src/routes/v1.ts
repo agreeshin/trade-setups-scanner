@@ -122,6 +122,7 @@ export function registerV1Routes(
       response: {
         200: Type.Object({ checkedAt: Type.String(), instruments: Type.Array(Type.Object({
           instrumentId: Type.Integer(), status: Type.Union([Type.Literal("known"), Type.Literal("not_found")]),
+          earliestStoredOpenTimeUnix: Type.Union([Type.Integer(), Type.Null()]),
           latestStoredOpenTimeUnix: Type.Union([Type.Integer(), Type.Null()]),
           contiguousThroughOpenTimeUnix: Type.Union([Type.Integer(), Type.Null()]),
           candles: Type.Array(CandleDto, { maxItems: 30 }),

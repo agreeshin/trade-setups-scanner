@@ -42,13 +42,32 @@ describe.skipIf(!URL)("bounded saved-only tail-batch API", () => {
     const response = await request({ instrumentIds: [id, 2_147_483_647], fromUnix: FROM, toUnix: FROM + 360 });
     expect(response.statusCode).toBe(200);
     const body = response.json<Body>();
-    expect(body.instruments[0]).toMatchObject({ instrumentId: id, status: "known", latestStoredOpenTimeUnix: FROM + 240,
+    expect(body.instruments[0]).toMatchObject({ instrumentId: id, status: "known", earliestStoredOpenTimeUnix: FROM, latestStoredOpenTimeUnix: FROM + 240,
       contiguousThroughOpenTimeUnix: FROM + 60, missingRanges: [{ fromUnix: FROM + 120, toUnix: FROM + 180 }, { fromUnix: FROM + 300, toUnix: FROM + 360 }] });
     expect(body.instruments[0]?.candles[0]?.open).toBe("0.100000000000000000001");
-    expect(body.instruments[1]).toMatchObject({ status: "not_found", latestStoredOpenTimeUnix: null,
+    expect(body.instruments[1]).toMatchObject({ status: "not_found", earliestStoredOpenTimeUnix: null, latestStoredOpenTimeUnix: null,
       contiguousThroughOpenTimeUnix: null, candles: [], missingRanges: [{ fromUnix: FROM, toUnix: FROM + 360 }] });
     expect(await db.selectFrom("backfill_jobs").select("id").execute()).toEqual(jobsBefore);
     expect(app.swagger().paths).toHaveProperty("/v1/candles/tail-batch");
+  });
+  it("earliest is global saved metadata, handles empty history and late older inserts with the read guard", async () => {
+    const anchorId = await ensureInstrument(db, { exchangeCode: "bybit", category: "linear", symbol: "TAILEARLIESTUSDT" });
+    ids.push(anchorId);
+    const empty = await request({ instrumentIds: [anchorId], fromUnix: FROM + 3600, toUnix: FROM + 3660 });
+    expect(empty.statusCode).toBe(200);
+    expect(empty.json<Body>().instruments[0]).toMatchObject({ earliestStoredOpenTimeUnix: null, latestStoredOpenTimeUnix: null, candles: [] });
+    const candle = (at: number) => ({ openTime: new Date(at * 1000), open: "1", high: "2", low: "1", close: "1", volume: "1", quoteTurnover: "1" });
+    await insertCandles(db, anchorId, [candle(FROM + 120)]);
+    const payload = { instrumentIds: [anchorId], fromUnix: FROM + 3600, toUnix: FROM + 3660,
+      readGuards: [{ instrumentId: anchorId, fromUnix: 0, toUnix: FROM + 3660, previous: null }] };
+    const first = (await request(payload)).json<Body>().instruments[0]!;
+    expect(first).toMatchObject({ earliestStoredOpenTimeUnix: FROM + 120, latestStoredOpenTimeUnix: FROM + 120, candles: [] });
+    await insertCandles(db, anchorId, [candle(FROM)]);
+    const next = (await request({ ...payload, readGuards: [{ ...payload.readGuards[0]!, previous: first.readGuard!.token }] })).json<Body>().instruments[0]!;
+    expect(next).toMatchObject({ earliestStoredOpenTimeUnix: FROM, latestStoredOpenTimeUnix: FROM + 120, candles: [], readGuard: { status: "invalid" } });
+    // An absent watermark still uses indexed latest/earliest lookups.
+    await db.deleteFrom("instrument_watermarks").where("instrument_id", "=", anchorId).execute();
+    expect((await request(payload)).json<Body>().instruments[0]).toMatchObject({ earliestStoredOpenTimeUnix: FROM, latestStoredOpenTimeUnix: FROM + 120 });
   });
   it("requires auth and rejects duplicate IDs, misalignment, excessive range and ID count", async () => {
     expect((await app.inject({ method: "POST", url: "/v1/candles/tail-batch", payload: {} })).statusCode).toBe(401);

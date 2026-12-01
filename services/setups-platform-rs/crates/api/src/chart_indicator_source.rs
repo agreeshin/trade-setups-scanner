@@ -1,0 +1,270 @@
+//! Request-owned frozen inputs; every retained row is bounded and dropped with
+//! the HTTP future. No persistent cache, exchange fetch, strategy or replay I/O.
+use super::{
+    super::{ChartError, ChartState, bounds},
+    contract::*,
+};
+use setups_indicators::{Bar, Identity};
+use setups_mdclient::{
+    CatalogInstrument, MarketDataClient, TailBatchQuery, TailReadGuardQuery, TailReadToken,
+};
+use sha2::{Digest, Sha256};
+
+#[path = "chart_indicator_aggregate.rs"]
+mod aggregate;
+#[path = "chart_indicator_raw.rs"]
+mod raw;
+
+pub struct Prepared {
+    pub manifest: Manifest,
+    pub inputs: Vec<Option<Bar>>,
+}
+impl Prepared {
+    pub fn identity(&self) -> Identity {
+        Identity {
+            venue: self.manifest.venue.clone(),
+            instrument: format!("{}:{}", self.manifest.category, self.manifest.symbol),
+            source: self.manifest.source.into(),
+            snapshot: self.manifest.id.clone(),
+            timeframe: core_timeframe(&self.manifest.timeframe),
+            canonical_start: self
+                .manifest
+                .canonical_start
+                .expect("prepared compatible first input"),
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct Budget {
+    inputs: usize,
+    bytes: usize,
+    pages: usize,
+}
+impl Budget {
+    pub fn reserve(&mut self, inputs: usize) -> Result<(), ChartError> {
+        self.inputs = self.inputs.checked_add(inputs).ok_or_else(limit)?;
+        if self.inputs > MAX_INPUTS {
+            return Err(limit());
+        }
+        Ok(())
+    }
+    pub fn page(&mut self) -> Result<(), ChartError> {
+        self.pages += 1;
+        if self.pages > MAX_PAGES {
+            return Err(limit());
+        }
+        Ok(())
+    }
+    pub fn digest<T: serde::Serialize>(
+        &mut self,
+        digest: &mut Sha256,
+        row: &T,
+    ) -> Result<(), ChartError> {
+        let bytes = serde_json::to_vec(row).map_err(|_| ChartError::source())?;
+        self.bytes = self.bytes.checked_add(bytes.len()).ok_or_else(limit)?;
+        if self.bytes > MAX_INPUT_BYTES {
+            return Err(limit());
+        }
+        digest.update((bytes.len() as u64).to_be_bytes());
+        digest.update(bytes);
+        Ok(())
+    }
+}
+
+pub fn intervals(timeframe: &str, from: i64, end: i64) -> Result<Vec<(i64, i64)>, ChartError> {
+    let mut buckets = Vec::new();
+    let mut at = from;
+    while at < end {
+        if buckets.len() == MAX_INPUTS {
+            return Err(limit());
+        }
+        let bucket = bounds(timeframe, at)?;
+        if bucket.0 != at || bucket.1 > end {
+            return Err(ChartError::source());
+        }
+        buckets.push(bucket);
+        at = bucket.1;
+    }
+    Ok(buckets)
+}
+
+pub fn hex(bytes: impl AsRef<[u8]>) -> String {
+    bytes.as_ref().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+pub async fn guard(
+    market: &MarketDataClient,
+    scope: &Scope,
+    previous: Option<TailReadToken>,
+) -> Result<(TailReadToken, i64), ChartError> {
+    let response = market
+        .tail_batch_guarded(
+            &TailBatchQuery {
+                instrument_ids: vec![scope.instrument_id],
+                from_unix: 0,
+                to_unix: 60,
+            },
+            &[TailReadGuardQuery {
+                instrument_id: scope.instrument_id,
+                from_unix: 0,
+                to_unix: scope.as_of,
+                previous: previous.clone(),
+            }],
+        )
+        .await?;
+    let item = &response.instruments[0];
+    if item.status == "not_found" {
+        return Err(ChartError(
+            axum::http::StatusCode::NOT_FOUND,
+            "instrument_not_found",
+        ));
+    }
+    let guard = item.read_guard.as_ref().ok_or_else(ChartError::source)?;
+    if previous
+        .as_ref()
+        .is_some_and(|token| !guard.validates(token))
+    {
+        return Err(ChartError::changed());
+    }
+    let token = guard.token.clone().ok_or_else(ChartError::changed)?;
+    token.validate()?;
+    let earliest = item
+        .earliest_stored_open_time_unix
+        .ok_or_else(unavailable)?;
+    if earliest < 0 || earliest % 60 != 0 || earliest >= scope.as_of {
+        return Err(unavailable());
+    }
+    Ok((token, earliest))
+}
+
+pub async fn instrument(state: &ChartState, id: i64) -> Result<CatalogInstrument, ChartError> {
+    let instruments = state.market.chart_instruments().await?;
+    let mut found = instruments.into_iter().filter(|i| i.id == id);
+    let item = found.next().ok_or(ChartError(
+        axum::http::StatusCode::NOT_FOUND,
+        "instrument_not_found",
+    ))?;
+    if found.next().is_some()
+        || [&item.exchange, &item.category, &item.symbol]
+            .iter()
+            .any(|s| {
+                s.is_empty()
+                    || s.len() > 60
+                    || !s
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
+            })
+    {
+        return Err(ChartError::source());
+    }
+    Ok(item)
+}
+
+pub async fn prepare(
+    state: &ChartState,
+    scope: &Scope,
+    instrument: &CatalogInstrument,
+    earliest: i64,
+    timeframe: &str,
+    token: &TailReadToken,
+    budget: &mut Budget,
+) -> Result<Prepared, ChartError> {
+    let end = bounds(timeframe, scope.as_of)?.0;
+    let from = bounds(timeframe, earliest)?.0;
+    source_range(from, end)?;
+    let buckets = intervals(timeframe, from, end)?;
+    budget.reserve(buckets.len())?;
+    let (rows, source_token, digest) = if timeframe == "1m" {
+        raw::read(state, scope, from, end, budget)
+            .await?
+            .with_token(token.clone())
+    } else {
+        aggregate::read(state, scope, timeframe, from, end, budget).await?
+    };
+    let start = rows
+        .iter()
+        .position(Option::is_some)
+        .ok_or_else(unavailable)?;
+    // Raw canonical start is never moved over a missing first minute.
+    if timeframe == "1m" && start != 0 {
+        return Err(ChartError::changed());
+    }
+    let inputs: Vec<_> = rows.into_iter().skip(start).collect();
+    let canonical_start = buckets[start].0;
+    let mut manifest = Manifest {
+        id: String::new(),
+        instrument_id: scope.instrument_id,
+        venue: instrument.exchange.clone(),
+        category: instrument.category.clone(),
+        symbol: instrument.symbol.clone(),
+        source: if timeframe == "1m" {
+            "saved-canonical-1m-v1"
+        } else {
+            "saved-aggregate-v1"
+        },
+        timeframe: timeframe.into(),
+        raw_earliest_open_at: earliest,
+        canonical_start: Some(canonical_start),
+        canonical_end: end,
+        read_from: from,
+        read_to: end,
+        token: source_token,
+        ordered_input_digest: digest,
+        input_count: inputs.len(),
+        missing_buckets: inputs.iter().filter(|row| row.is_none()).count(),
+    };
+    manifest.id = hex(Sha256::digest(
+        serde_json::to_vec(&manifest).map_err(|_| ChartError::source())?,
+    ));
+    Ok(Prepared { manifest, inputs })
+}
+
+pub async fn validate_aggregate(
+    state: &ChartState,
+    scope: &Scope,
+    prepared: &Prepared,
+) -> Result<(), ChartError> {
+    aggregate::validate(state, scope, prepared).await
+}
+
+pub fn bar(open: i64, end: i64, high: &str, close: &str) -> Result<Bar, ChartError> {
+    if !super::super::valid_decimal(high) || !super::super::valid_decimal(close) {
+        return Err(ChartError::source());
+    }
+    let high = high.parse().map_err(|_| {
+        ChartError(
+            axum::http::StatusCode::UNPROCESSABLE_ENTITY,
+            "indicator_input_precision_unsupported",
+        )
+    })?;
+    let close = close.parse().map_err(|_| {
+        ChartError(
+            axum::http::StatusCode::UNPROCESSABLE_ENTITY,
+            "indicator_input_precision_unsupported",
+        )
+    })?;
+    if close == setups_indicators::Fixed::ZERO || close > high {
+        return Err(ChartError::source());
+    }
+    Ok(Bar {
+        open_at: open,
+        close_at: end,
+        high,
+        close,
+    })
+}
+
+pub fn cursor(
+    next: Option<i64>,
+    last: Option<i64>,
+    after: Option<i64>,
+    end: i64,
+) -> Result<Option<i64>, ChartError> {
+    if let Some(next) = next
+        && (Some(next) != last || after.is_some_and(|previous| next <= previous) || next >= end)
+    {
+        return Err(ChartError::source());
+    }
+    Ok(next)
+}

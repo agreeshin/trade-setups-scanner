@@ -1,0 +1,872 @@
+//! Bounded personal chart presentation. No market-data or trading side effects.
+use crate::DbError;
+use serde::{Deserialize, Serialize};
+use sqlx::{PgPool, Row, postgres::PgRow};
+use std::collections::{BTreeMap, BTreeSet};
+
+pub const MAX_SAFE_INTEGER: i64 = 9_007_199_254_740_991;
+pub const MAX_PINS: usize = 100;
+pub const MAX_VIEWS: usize = 500;
+pub const MAX_UNIX: i64 = 4_102_444_800;
+pub const MAX_INDICATORS: usize = 8;
+pub const MAX_INDICATORS_BYTES: usize = 8192;
+/// Same initial one-quarter pane height as the chart UI; saved on final drag.
+pub const DEFAULT_RSI_PANEL_RATIO: f64 = 0.25;
+const INVALID_INDICATORS: &str = "invalid_chart_workspace_indicators";
+const INVALID_RSI_RATIO: &str = "invalid_chart_rsi_panel_ratio";
+const TIMEFRAMES: &[&str] = &[
+    "1m", "2m", "5m", "10m", "15m", "30m", "1h", "2h", "4h", "1d", "1w", "1M",
+];
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Workspace {
+    pub revision: i64,
+    pub selected_instrument_id: Option<i64>,
+    pub pins: Vec<Pin>,
+    pub views: BTreeMap<String, View>,
+    #[serde(default)]
+    pub indicators: Vec<Indicator>,
+    #[serde(default = "default_rsi_panel_ratio")]
+    pub rsi_panel_ratio: f64,
+}
+
+fn default_rsi_panel_ratio() -> f64 {
+    DEFAULT_RSI_PANEL_RATIO
+}
+
+impl Default for Workspace {
+    fn default() -> Self {
+        Self {
+            revision: 0,
+            selected_instrument_id: None,
+            pins: vec![],
+            views: BTreeMap::new(),
+            indicators: vec![],
+            rsi_panel_ratio: DEFAULT_RSI_PANEL_RATIO,
+        }
+    }
+}
+
+/// Persisted v1 shape matches ChartIndicator. Presentation/visibility are kept
+/// outside computation, and are never inputs to an indicator calculation key.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Indicator {
+    pub computation: IndicatorComputation,
+    pub visible: bool,
+    pub presentation: IndicatorPresentation,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(
+    tag = "definitionId",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+pub enum IndicatorComputation {
+    #[serde(rename = "pivot-high-ray")]
+    PivotHighRay {
+        instance_id: String,
+        version: u16,
+        params: PivotParams,
+    },
+    #[serde(rename = "rsi-wilder")]
+    RsiWilder {
+        instance_id: String,
+        version: u16,
+        params: RsiParams,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PivotParams {
+    pub left_minutes: u32,
+    pub right_minutes: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RsiParams {
+    pub length: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct IndicatorPresentation {
+    pub color: String,
+    pub width: u8,
+    pub line_style: IndicatorLineStyle,
+    pub overbought: f64,
+    pub oversold: f64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum IndicatorLineStyle {
+    Solid,
+    Dashed,
+    Dotted,
+}
+
+fn validate_indicators(indicators: &[Indicator]) -> Result<(), Error> {
+    if indicators.len() > MAX_INDICATORS {
+        return Err(Error::Invalid(INVALID_INDICATORS));
+    }
+    let mut ids = BTreeSet::new();
+    for indicator in indicators {
+        let (id, version, params_valid) = match &indicator.computation {
+            IndicatorComputation::PivotHighRay {
+                instance_id,
+                version,
+                params,
+            } => (
+                instance_id,
+                version,
+                (1..=10080).contains(&params.left_minutes)
+                    && (1..=10080).contains(&params.right_minutes),
+            ),
+            IndicatorComputation::RsiWilder {
+                instance_id,
+                version,
+                params,
+            } => (instance_id, version, (1..=10080).contains(&params.length)),
+        };
+        let style = &indicator.presentation;
+        if id.is_empty()
+            || id.len() > 128
+            || !id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"_.:-".contains(&byte))
+            || !ids.insert(id)
+            || *version != 1
+            || !params_valid
+            || !valid_color(&style.color)
+            || !(1..=5).contains(&style.width)
+            || !style.oversold.is_finite()
+            || !style.overbought.is_finite()
+            || style.oversold < 0.0
+            || style.overbought > 100.0
+            || style.oversold >= style.overbought
+        {
+            return Err(Error::Invalid(INVALID_INDICATORS));
+        }
+    }
+    if serde_json::to_vec(indicators)
+        .map_err(|_| Error::Invalid(INVALID_INDICATORS))?
+        .len()
+        > MAX_INDICATORS_BYTES
+    {
+        return Err(Error::Invalid(INVALID_INDICATORS));
+    }
+    Ok(())
+}
+
+fn validate_rsi_ratio(ratio: f64) -> Result<(), Error> {
+    if !ratio.is_finite() || !(0.15..=0.5).contains(&ratio) {
+        return Err(Error::Invalid(INVALID_RSI_RATIO));
+    }
+    Ok(())
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Pin {
+    pub instrument_id: i64,
+    pub color: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct View {
+    pub timeframe: String,
+    pub from: Option<i64>,
+    pub to: Option<i64>,
+    pub price_range: Option<PriceRange>,
+}
+
+/// These are viewport coordinates, not exact-decimal OHLCV or trade prices.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PriceRange {
+    pub min: f64,
+    pub max: f64,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Patch {
+    pub revision: i64,
+    pub operation: Operation,
+}
+
+#[derive(Clone, Debug)]
+pub enum Operation {
+    Select { instrument_id: i64 },
+    View { instrument_id: i64, view: View },
+    Pins { pins: Vec<Pin> },
+    Indicators { indicators: Vec<Indicator> },
+    RsiPanelRatio { rsi_panel_ratio: f64 },
+}
+
+impl<'de> Deserialize<'de> for Operation {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::Error as _;
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase", deny_unknown_fields)]
+        struct SelectBody {
+            instrument_id: i64,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase", deny_unknown_fields)]
+        struct ViewBody {
+            instrument_id: i64,
+            view: View,
+        }
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct PinsBody {
+            pins: Vec<Pin>,
+        }
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct IndicatorsBody {
+            indicators: Vec<Indicator>,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase", deny_unknown_fields)]
+        struct RsiPanelRatioBody {
+            rsi_panel_ratio: f64,
+        }
+
+        // Internally tagged enums use Serde's generic Content buffer, which
+        // cannot decode fractional f64 fields with serde_json/arbitrary_precision.
+        // JSON Value retains the number representation; decode the strict typed
+        // payload only after removing the operation tag.
+        let mut object = serde_json::Map::<String, serde_json::Value>::deserialize(deserializer)?;
+        let kind = object.remove("kind");
+        let body = serde_json::Value::Object(object);
+        match kind.as_ref().and_then(serde_json::Value::as_str) {
+            Some("select") => {
+                let body: SelectBody = serde_json::from_value(body).map_err(D::Error::custom)?;
+                Ok(Self::Select {
+                    instrument_id: body.instrument_id,
+                })
+            }
+            Some("view") => {
+                let body: ViewBody = serde_json::from_value(body).map_err(D::Error::custom)?;
+                Ok(Self::View {
+                    instrument_id: body.instrument_id,
+                    view: body.view,
+                })
+            }
+            Some("pins") => {
+                let body: PinsBody = serde_json::from_value(body).map_err(D::Error::custom)?;
+                Ok(Self::Pins { pins: body.pins })
+            }
+            Some("indicators") => {
+                let body: IndicatorsBody =
+                    serde_json::from_value(body).map_err(D::Error::custom)?;
+                Ok(Self::Indicators {
+                    indicators: body.indicators,
+                })
+            }
+            Some("rsiPanelRatio") => {
+                let body: RsiPanelRatioBody =
+                    serde_json::from_value(body).map_err(D::Error::custom)?;
+                Ok(Self::RsiPanelRatio {
+                    rsi_panel_ratio: body.rsi_panel_ratio,
+                })
+            }
+            _ => Err(D::Error::custom("unsupported chart workspace operation")),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum Error {
+    Invalid(&'static str),
+    Conflict,
+    Database(DbError),
+}
+
+impl From<sqlx::Error> for Error {
+    fn from(error: sqlx::Error) -> Self {
+        Self::Database(error.into())
+    }
+}
+
+fn valid_id(id: i64) -> bool {
+    (1..=MAX_SAFE_INTEGER).contains(&id)
+}
+
+fn valid_color(color: &str) -> bool {
+    let bytes = color.as_bytes();
+    matches!(bytes.len(), 4 | 7) && bytes[0] == b'#' && bytes[1..].iter().all(u8::is_ascii_hexdigit)
+}
+
+fn validate_view(view: &View) -> Result<(), Error> {
+    if !TIMEFRAMES.contains(&view.timeframe.as_str()) {
+        return Err(Error::Invalid("unsupported_timeframe"));
+    }
+    match (view.from, view.to) {
+        (None, None) => (),
+        (Some(from), Some(to)) if from >= 0 && from < to && to <= MAX_UNIX => (),
+        _ => return Err(Error::Invalid("invalid_chart_range")),
+    }
+    if let Some(range) = &view.price_range
+        && (!range.min.is_finite()
+            || !range.max.is_finite()
+            || range.min >= range.max
+            || !(range.max - range.min).is_finite())
+    {
+        return Err(Error::Invalid("invalid_chart_price_range"));
+    }
+    Ok(())
+}
+
+fn validate_pins(pins: &[Pin]) -> Result<(), Error> {
+    if pins.len() > MAX_PINS {
+        return Err(Error::Invalid("chart_workspace_pins_limit"));
+    }
+    let mut ids = BTreeSet::new();
+    for pin in pins {
+        if !valid_id(pin.instrument_id) || !ids.insert(pin.instrument_id) {
+            return Err(Error::Invalid("invalid_chart_pins"));
+        }
+        if let Some(color) = &pin.color {
+            // Byte checks also reject Unicode confusables without slicing UTF-8.
+            if !valid_color(color) {
+                return Err(Error::Invalid("invalid_chart_pin_color"));
+            }
+        }
+    }
+    Ok(())
+}
+
+impl Patch {
+    /// Decode unknown definitions/versions/payloads without falling back to a
+    /// supported definition or dropping settings. Codes never include payloads.
+    pub fn parse(value: serde_json::Value) -> Result<Self, Error> {
+        let code = match value["operation"]["kind"].as_str() {
+            Some("indicators") => INVALID_INDICATORS,
+            Some("rsiPanelRatio") => INVALID_RSI_RATIO,
+            _ => "invalid_chart_workspace_request",
+        };
+        let patch: Self = serde_json::from_value(value).map_err(|_| Error::Invalid(code))?;
+        patch.validate()?;
+        Ok(patch)
+    }
+
+    pub fn validate(&self) -> Result<(), Error> {
+        // Leave room for the next revision without losing JS integer precision.
+        if !(0..MAX_SAFE_INTEGER).contains(&self.revision) {
+            return Err(Error::Invalid("invalid_chart_workspace_revision"));
+        }
+        match &self.operation {
+            Operation::Select { instrument_id } | Operation::View { instrument_id, .. }
+                if !valid_id(*instrument_id) =>
+            {
+                Err(Error::Invalid("invalid_chart_instrument"))
+            }
+            Operation::View { view, .. } => validate_view(view),
+            Operation::Pins { pins } => validate_pins(pins),
+            Operation::Indicators { indicators } => validate_indicators(indicators),
+            Operation::RsiPanelRatio { rsi_panel_ratio } => validate_rsi_ratio(*rsi_panel_ratio),
+            Operation::Select { .. } => Ok(()),
+        }
+    }
+}
+
+impl Workspace {
+    fn validate(&self) -> Result<(), Error> {
+        if !(0..=MAX_SAFE_INTEGER).contains(&self.revision)
+            || self.selected_instrument_id.is_some_and(|id| !valid_id(id))
+            || self.views.len() > MAX_VIEWS
+        {
+            return Err(Error::Invalid("invalid_chart_workspace"));
+        }
+        validate_pins(&self.pins)?;
+        validate_indicators(&self.indicators)?;
+        validate_rsi_ratio(self.rsi_panel_ratio)?;
+        for (key, view) in &self.views {
+            let id = key.parse::<i64>().ok().filter(|id| valid_id(*id));
+            if id.is_none_or(|id| id.to_string() != *key) {
+                return Err(Error::Invalid("invalid_chart_instrument"));
+            }
+            validate_view(view)?;
+        }
+        Ok(())
+    }
+
+    fn apply(&mut self, operation: Operation) -> Result<(), Error> {
+        match operation {
+            Operation::Select { instrument_id } => {
+                self.selected_instrument_id = Some(instrument_id)
+            }
+            Operation::Pins { pins } => self.pins = pins,
+            Operation::Indicators { indicators } => self.indicators = indicators,
+            Operation::RsiPanelRatio { rsi_panel_ratio } => self.rsi_panel_ratio = rsi_panel_ratio,
+            Operation::View {
+                instrument_id,
+                view,
+            } => {
+                let key = instrument_id.to_string();
+                if self.views.len() >= MAX_VIEWS && !self.views.contains_key(&key) {
+                    return Err(Error::Invalid("chart_workspace_views_limit"));
+                }
+                self.views.insert(key, view);
+            }
+        }
+        Ok(())
+    }
+}
+
+fn validate_owner(owner: &str) -> Result<(), Error> {
+    if owner.is_empty() || owner.len() > 120 {
+        return Err(Error::Invalid("invalid_chart_workspace_owner"));
+    }
+    Ok(())
+}
+
+fn decode(row: PgRow) -> Result<Workspace, Error> {
+    let workspace = Workspace {
+        revision: row.try_get("revision")?,
+        selected_instrument_id: row.try_get("selected_instrument_id")?,
+        pins: serde_json::from_value(row.try_get("pins")?)
+            .map_err(|error| Error::Database(DbError::Json(error.to_string())))?,
+        views: serde_json::from_value(row.try_get("views")?)
+            .map_err(|error| Error::Database(DbError::Json(error.to_string())))?,
+        indicators: serde_json::from_value(row.try_get("indicators")?).map_err(|_| {
+            Error::Database(DbError::Json(
+                "invalid stored chart workspace indicators".into(),
+            ))
+        })?,
+        rsi_panel_ratio: row.try_get("rsi_panel_ratio")?,
+    };
+    workspace
+        .validate()
+        .map_err(|_| Error::Database(DbError::Json("invalid stored chart workspace".into())))?;
+    Ok(workspace)
+}
+
+pub async fn get(pool: &PgPool, owner: &str) -> Result<Workspace, Error> {
+    validate_owner(owner)?;
+    sqlx::query(
+        "select revision,selected_instrument_id,pins,views,indicators,rsi_panel_ratio from chart_workspaces where owner_id=$1",
+    )
+    .bind(owner)
+    .fetch_optional(pool)
+    .await?
+    .map(decode)
+    .transpose()
+    .map(Option::unwrap_or_default)
+}
+
+/// Lock only this owner's small row. Initial insert and CAS are in the same
+/// transaction, so concurrent first writes also have exactly one winner.
+pub async fn patch(pool: &PgPool, owner: &str, patch: Patch) -> Result<Workspace, Error> {
+    validate_owner(owner)?;
+    patch.validate()?;
+    let mut tx = pool.begin().await?;
+    sqlx::query(
+        "insert into chart_workspaces(owner_id) values($1) on conflict(owner_id) do nothing",
+    )
+    .bind(owner)
+    .execute(&mut *tx)
+    .await?;
+    let row = sqlx::query("select revision,selected_instrument_id,pins,views,indicators,rsi_panel_ratio from chart_workspaces where owner_id=$1 for update")
+        .bind(owner).fetch_one(&mut *tx).await?;
+    let mut workspace = decode(row)?;
+    if workspace.revision != patch.revision {
+        return Err(Error::Conflict);
+    }
+    workspace.apply(patch.operation)?;
+    workspace.revision += 1;
+    sqlx::query("update chart_workspaces set revision=$2,selected_instrument_id=$3,pins=$4,views=$5,indicators=$6,rsi_panel_ratio=$7 where owner_id=$1")
+        .bind(owner)
+        .bind(workspace.revision)
+        .bind(workspace.selected_instrument_id)
+        .bind(sqlx::types::Json(&workspace.pins))
+        .bind(sqlx::types::Json(&workspace.views))
+        .bind(sqlx::types::Json(&workspace.indicators))
+        .bind(workspace.rsi_panel_ratio)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(workspace)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn indicator(definition: &str, id: &str) -> serde_json::Value {
+        serde_json::json!({"computation":{"instanceId":id,"definitionId":definition,"version":1,
+            "params":if definition=="pivot-high-ray" {serde_json::json!({"leftMinutes":720,"rightMinutes":720})} else {serde_json::json!({"length":14})}},
+            "visible":true,"presentation":{"color":"#aBc","width":2,"lineStyle":"dashed","overbought":70.5,"oversold":29.25}})
+    }
+
+    fn indicator_patch(indicators: serde_json::Value) -> Result<Patch, Error> {
+        Patch::parse(
+            serde_json::json!({"revision":0,"operation":{"kind":"indicators","indicators":indicators}}),
+        )
+    }
+
+    #[test]
+    fn chart_workspace_indicator_v1_roundtrip_defaults_and_unrelated_operations() {
+        let legacy =
+            serde_json::json!({"revision":3,"selectedInstrumentId":7,"pins":[],"views":{}});
+        let mut workspace: Workspace = serde_json::from_value(legacy).unwrap();
+        assert!(workspace.indicators.is_empty());
+        assert_eq!(workspace.rsi_panel_ratio, 0.25);
+        let expected = serde_json::json!([
+            indicator("pivot-high-ray", "pivot:one"),
+            indicator("rsi-wilder", "rsi:one")
+        ]);
+        workspace
+            .apply(indicator_patch(expected.clone()).unwrap().operation)
+            .unwrap();
+        workspace
+            .apply(Operation::RsiPanelRatio {
+                rsi_panel_ratio: 0.375,
+            })
+            .unwrap();
+        workspace
+            .apply(Operation::Select { instrument_id: 8 })
+            .unwrap();
+        workspace.apply(Operation::Pins { pins: vec![] }).unwrap();
+        workspace
+            .apply(Operation::View {
+                instrument_id: 8,
+                view: view(),
+            })
+            .unwrap();
+        workspace.validate().unwrap();
+        let encoded = serde_json::to_value(&workspace).unwrap();
+        assert_eq!(encoded["indicators"], expected);
+        assert_eq!(encoded["rsiPanelRatio"], 0.375);
+        let computation = encoded["indicators"][0]["computation"].clone();
+        workspace.indicators[0].visible = false;
+        workspace.indicators[0].presentation.color = "#123456".into();
+        workspace.indicators[0].presentation.width = 5;
+        assert_eq!(
+            serde_json::to_value(&workspace).unwrap()["indicators"][0]["computation"],
+            computation
+        );
+    }
+
+    #[test]
+    fn chart_workspace_indicators_reject_unknown_and_invalid_payloads_without_reinterpretation() {
+        let good = indicator("rsi-wilder", "rsi-1");
+        let mut invalid = Vec::new();
+        for (path, value) in [
+            ("definitionId", serde_json::json!("future-rsi")),
+            ("version", serde_json::json!(2)),
+            ("instanceId", serde_json::json!("a".repeat(129))),
+            ("instanceId", serde_json::json!("")),
+            ("instanceId", serde_json::json!("id/unsafe")),
+            ("instanceId", serde_json::json!("іd")),
+            ("params", serde_json::json!({"length":0})),
+            ("params", serde_json::json!({"length":10081})),
+            ("params", serde_json::json!({"length":14,"extra":true})),
+            ("params", serde_json::json!({"length":"14"})),
+        ] {
+            let mut value_copy = good.clone();
+            value_copy["computation"][path] = value;
+            invalid.push(value_copy);
+        }
+        for (field, value) in [
+            ("color", serde_json::json!("#12é")),
+            ("width", serde_json::json!(0)),
+            ("width", serde_json::json!(6)),
+            ("width", serde_json::json!(1.5)),
+            ("lineStyle", serde_json::json!("future-style")),
+            ("oversold", serde_json::json!(-1)),
+            ("overbought", serde_json::json!(101)),
+            ("oversold", serde_json::json!(70.5)),
+            ("overbought", serde_json::json!("70")),
+            ("extra", serde_json::json!(true)),
+        ] {
+            let mut value_copy = good.clone();
+            value_copy["presentation"][field] = value;
+            invalid.push(value_copy);
+        }
+        let mut wrong_visibility = good.clone();
+        wrong_visibility["visible"] = serde_json::json!("true");
+        invalid.push(wrong_visibility);
+        let mut extra = good.clone();
+        extra["newSchema"] = serde_json::json!(1);
+        invalid.push(extra);
+        for value in invalid {
+            assert!(matches!(
+                indicator_patch(serde_json::json!([value])),
+                Err(Error::Invalid(INVALID_INDICATORS))
+            ));
+        }
+        assert!(matches!(
+            indicator_patch(serde_json::json!([good.clone(), good.clone()])),
+            Err(Error::Invalid(INVALID_INDICATORS))
+        ));
+        let max: Vec<_> = (0..MAX_INDICATORS)
+            .map(|id| indicator("rsi-wilder", &format!("rsi-{id}")))
+            .collect();
+        assert!(indicator_patch(serde_json::json!(max)).is_ok());
+        assert!(matches!(
+            indicator_patch(serde_json::json!(
+                (0..=MAX_INDICATORS)
+                    .map(|id| indicator("rsi-wilder", &format!("rsi-{id}")))
+                    .collect::<Vec<_>>()
+            )),
+            Err(Error::Invalid(INVALID_INDICATORS))
+        ));
+    }
+
+    #[test]
+    fn chart_workspace_indicator_catalog_boundaries_and_finite_ratio_are_enforced() {
+        for definition in ["pivot-high-ray", "rsi-wilder"] {
+            for bound in [1, 10080] {
+                let mut value = indicator(definition, &"A_.:-9".repeat(16));
+                value["computation"]["params"] = if definition == "pivot-high-ray" {
+                    serde_json::json!({"leftMinutes":bound,"rightMinutes":bound})
+                } else {
+                    serde_json::json!({"length":bound})
+                };
+                value["presentation"]["oversold"] = serde_json::json!(0);
+                value["presentation"]["overbought"] = serde_json::json!(100);
+                assert!(indicator_patch(serde_json::json!([value])).is_ok());
+            }
+        }
+        for ratio in [0.15, 0.25, 0.5] {
+            assert!(Patch::parse(serde_json::json!({"revision":0,"operation":{"kind":"rsiPanelRatio","rsiPanelRatio":ratio}})).is_ok());
+        }
+        for ratio in [f64::NAN, f64::INFINITY, 0.149, 0.501, -1.0] {
+            assert!(matches!(
+                validate_rsi_ratio(ratio),
+                Err(Error::Invalid(INVALID_RSI_RATIO))
+            ));
+        }
+        let mut indicators =
+            match indicator_patch(serde_json::json!([indicator("rsi-wilder", "one")]))
+                .unwrap()
+                .operation
+            {
+                Operation::Indicators { indicators } => indicators,
+                _ => unreachable!(),
+            };
+        indicators[0].presentation.oversold = f64::NAN;
+        assert!(matches!(
+            validate_indicators(&indicators),
+            Err(Error::Invalid(INVALID_INDICATORS))
+        ));
+    }
+
+    fn view() -> View {
+        View {
+            timeframe: "1m".into(),
+            from: Some(0),
+            to: Some(60),
+            price_range: None,
+        }
+    }
+
+    #[test]
+    fn chart_workspace_fractional_viewport_json_decodes_without_ohlcv_strings() {
+        let body = r##"{"revision":0,"operation":{"kind":"view","instrumentId":7,"view":{"timeframe":"1m","from":0,"to":60,"priceRange":{"min":-0.125,"max":123.45678901234567}}}}"##;
+        let patch: Patch = serde_json::from_str(body).unwrap();
+        assert!(patch.validate().is_ok());
+        let Operation::View { view, .. } = patch.operation else {
+            panic!("expected view");
+        };
+        assert_eq!(view.price_range.as_ref().unwrap().min, -0.125);
+        assert_eq!(view.price_range.as_ref().unwrap().max, 123.45678901234567);
+        let encoded = serde_json::to_value(view).unwrap();
+        assert!(encoded["priceRange"]["min"].is_number());
+        for invalid in [
+            body.replace("-0.125", "\"-0.125\""),
+            body.replace("123.45678901234567", "1e400"),
+            body.replace(
+                "\"instrumentId\":7",
+                "\"instrumentId\":7,\"ownerId\":\"foreign\"",
+            ),
+        ] {
+            assert!(
+                serde_json::from_str::<Patch>(&invalid)
+                    .map_or(true, |patch| patch.validate().is_err()),
+                "{invalid}"
+            );
+        }
+    }
+
+    #[test]
+    fn chart_workspace_validation_bounds_ids_revisions_colors_and_pin_count() {
+        for id in [1, MAX_SAFE_INTEGER] {
+            assert!(
+                Patch {
+                    revision: 0,
+                    operation: Operation::Select { instrument_id: id }
+                }
+                .validate()
+                .is_ok()
+            );
+        }
+        for id in [i64::MIN, -1, 0, MAX_SAFE_INTEGER + 1] {
+            assert!(
+                Patch {
+                    revision: 0,
+                    operation: Operation::Select { instrument_id: id }
+                }
+                .validate()
+                .is_err()
+            );
+        }
+        for revision in [-1, MAX_SAFE_INTEGER, i64::MAX] {
+            assert!(
+                Patch {
+                    revision,
+                    operation: Operation::Select { instrument_id: 1 }
+                }
+                .validate()
+                .is_err()
+            );
+        }
+        for color in [None, Some("#aBc"), Some("#A1b2C3"), Some("#000000")] {
+            assert!(
+                validate_pins(&[Pin {
+                    instrument_id: 1,
+                    color: color.map(str::to_owned)
+                }])
+                .is_ok()
+            );
+        }
+        for color in [
+            "",
+            "#",
+            "abc",
+            "#abcd",
+            "#12345",
+            "#12345678",
+            "red",
+            "#12é",
+            "#１２３",
+            "#0g0",
+            "#abc;display:none",
+        ] {
+            assert!(
+                validate_pins(&[Pin {
+                    instrument_id: 1,
+                    color: Some(color.into())
+                }])
+                .is_err(),
+                "{color}"
+            );
+        }
+        let mut pins: Vec<_> = (1..=MAX_PINS as i64)
+            .map(|instrument_id| Pin {
+                instrument_id,
+                color: None,
+            })
+            .collect();
+        assert!(validate_pins(&pins).is_ok());
+        pins.push(Pin {
+            instrument_id: 1000,
+            color: None,
+        });
+        assert!(matches!(
+            validate_pins(&pins),
+            Err(Error::Invalid("chart_workspace_pins_limit"))
+        ));
+        pins.truncate(2);
+        pins[1].instrument_id = pins[0].instrument_id;
+        assert!(validate_pins(&pins).is_err());
+    }
+
+    #[test]
+    fn chart_workspace_view_validation_preserves_viewport_numbers_not_ohlcv_constraints() {
+        let mut view = view();
+        for timeframe in TIMEFRAMES {
+            view.timeframe = (*timeframe).into();
+            assert!(validate_view(&view).is_ok());
+        }
+        view.timeframe = "3m".into();
+        assert!(validate_view(&view).is_err());
+        view.timeframe = "1m".into();
+        // Large saved windows are paged by readers, not capped at one bar page.
+        view.from = Some(0);
+        view.to = Some(MAX_UNIX);
+        assert!(validate_view(&view).is_ok());
+        for (from, to) in [
+            (Some(-1), Some(60)),
+            (Some(60), Some(60)),
+            (Some(61), Some(60)),
+            (Some(0), Some(MAX_UNIX + 1)),
+            (None, Some(60)),
+            (Some(0), None),
+        ] {
+            view.from = from;
+            view.to = to;
+            assert!(validate_view(&view).is_err());
+        }
+        view.from = None;
+        view.to = None;
+        view.price_range = Some(PriceRange {
+            min: -0.125,
+            max: 1.75,
+        });
+        assert!(validate_view(&view).is_ok());
+        for (min, max) in [
+            (1.0, 1.0),
+            (2.0, 1.0),
+            (f64::NAN, 1.0),
+            (0.0, f64::INFINITY),
+            (-f64::MAX, f64::MAX),
+        ] {
+            view.price_range = Some(PriceRange { min, max });
+            assert!(validate_view(&view).is_err());
+        }
+    }
+
+    #[test]
+    fn chart_workspace_view_budget_is_bounded_and_unpin_preserves_instrument_views() {
+        let mut workspace = Workspace::default();
+        for instrument_id in 1..=MAX_VIEWS as i64 {
+            workspace
+                .apply(Operation::View {
+                    instrument_id,
+                    view: view(),
+                })
+                .unwrap();
+        }
+        assert!(
+            workspace
+                .apply(Operation::View {
+                    instrument_id: 1,
+                    view: view()
+                })
+                .is_ok()
+        );
+        assert!(matches!(
+            workspace.apply(Operation::View {
+                instrument_id: MAX_VIEWS as i64 + 1,
+                view: view()
+            }),
+            Err(Error::Invalid("chart_workspace_views_limit"))
+        ));
+        workspace
+            .apply(Operation::Pins {
+                pins: vec![Pin {
+                    instrument_id: 1,
+                    color: None,
+                }],
+            })
+            .unwrap();
+        workspace
+            .apply(Operation::Select { instrument_id: 2 })
+            .unwrap();
+        workspace.apply(Operation::Pins { pins: vec![] }).unwrap();
+        assert_eq!(workspace.views.len(), MAX_VIEWS);
+        assert_eq!(workspace.selected_instrument_id, Some(2));
+        assert!(workspace.validate().is_ok());
+    }
+}

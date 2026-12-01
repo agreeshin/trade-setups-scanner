@@ -1,0 +1,296 @@
+//! Public v1 wire contract: computation parameters only, no presentation state.
+use super::super::{BarsQuery, ChartError, MAX_RANGE, MAX_UNIX, TIMEFRAMES, normalized_range};
+use serde::{Deserialize, Serialize};
+use setups_indicators::{Fixed, GapReason, Quality};
+use setups_mdclient::TailReadToken;
+use std::collections::BTreeSet;
+
+pub const MAX_INPUTS: usize = 65_536;
+pub const MAX_INPUT_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_PAGES: usize = 128;
+pub const PAGE_SIZE: u32 = 1000;
+pub const MAX_OUTPUT_ITEMS: usize = 32_768;
+pub const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Request {
+    pub scope: Scope,
+    pub instances: Vec<Instance>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Scope {
+    pub instrument_id: i64,
+    pub timeframe: String,
+    pub from: i64,
+    pub to: i64,
+    pub as_of: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(tag = "definitionId", deny_unknown_fields)]
+pub enum Instance {
+    #[serde(rename = "pivot-high-ray")]
+    Pivot {
+        #[serde(rename = "instanceId")]
+        instance_id: String,
+        version: u16,
+        #[serde(default)]
+        params: PivotParameters,
+    },
+    #[serde(rename = "rsi-wilder")]
+    Rsi {
+        #[serde(rename = "instanceId")]
+        instance_id: String,
+        version: u16,
+        #[serde(default)]
+        params: RsiParameters,
+    },
+}
+
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", default, deny_unknown_fields)]
+pub struct PivotParameters {
+    pub left_minutes: u32,
+    pub right_minutes: u32,
+}
+impl Default for PivotParameters {
+    fn default() -> Self {
+        Self {
+            left_minutes: 720,
+            right_minutes: 720,
+        }
+    }
+}
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RsiParameters {
+    pub length: u32,
+}
+impl Default for RsiParameters {
+    fn default() -> Self {
+        Self { length: 14 }
+    }
+}
+
+impl Instance {
+    pub fn id(&self) -> &str {
+        match self {
+            Self::Pivot { instance_id, .. } | Self::Rsi { instance_id, .. } => instance_id,
+        }
+    }
+    pub fn input_timeframe<'a>(&self, chart: &'a str) -> &'a str {
+        match self {
+            Self::Pivot { .. } => "1m",
+            Self::Rsi { .. } => chart,
+        }
+    }
+    pub fn compatible(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Pivot { params: a, .. }, Self::Pivot { params: b, .. }) => a == b,
+            (Self::Rsi { params: a, .. }, Self::Rsi { params: b, .. }) => a == b,
+            _ => false,
+        }
+    }
+}
+impl Request {
+    pub fn normalize(mut self) -> Result<Self, ChartError> {
+        let s = &mut self.scope;
+        if !(1..=i64::from(i32::MAX)).contains(&s.instrument_id)
+            || !TIMEFRAMES.contains(&s.timeframe.as_str())
+            || s.as_of < 60
+            || s.as_of > MAX_UNIX
+            || s.as_of > crate::now_ms() / 1000
+            || !(1..=8).contains(&self.instances.len())
+        {
+            return Err(ChartError::invalid("invalid_indicator_request"));
+        }
+        (s.from, s.to) = normalized_range(
+            &BarsQuery {
+                instrument_id: s.instrument_id,
+                timeframe: s.timeframe.clone(),
+                from: Some(s.from),
+                to: Some(s.to),
+                limit: None,
+            },
+            s.from,
+            s.to,
+        )?;
+        s.as_of = s.as_of.div_euclid(60) * 60;
+        let mut ids = BTreeSet::new();
+        for instance in &self.instances {
+            if instance.id().is_empty()
+                || instance.id().len() > 64
+                || !instance
+                    .id()
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"_-.:".contains(&b))
+                || !ids.insert(instance.id())
+            {
+                return Err(ChartError::invalid("invalid_indicator_instance"));
+            }
+            let valid = match instance {
+                Instance::Pivot {
+                    version, params, ..
+                } => {
+                    *version == 1
+                        && (1..=10_080).contains(&params.left_minutes)
+                        && (1..=10_080).contains(&params.right_minutes)
+                }
+                Instance::Rsi {
+                    version, params, ..
+                } => *version == 1 && (1..=10_080).contains(&params.length),
+            };
+            if !valid {
+                return Err(ChartError::invalid("invalid_indicator_params"));
+            }
+        }
+        Ok(self)
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum Readiness {
+    Ready,
+    Warmup { observed: u32, required: u32 },
+    Unavailable { reason: &'static str },
+}
+impl From<Quality> for Readiness {
+    fn from(q: Quality) -> Self {
+        match q {
+            Quality::Ready => Self::Ready,
+            Quality::Warmup { observed, required } => Self::Warmup { observed, required },
+            Quality::Unavailable(reason) => Self::Unavailable {
+                reason: match reason {
+                    GapReason::Missing => "missing_bucket",
+                    GapReason::Incomplete => "incomplete_bucket",
+                    GapReason::SourceUnavailable => "source_unavailable",
+                },
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Manifest {
+    pub id: String,
+    pub instrument_id: i64,
+    pub venue: String,
+    pub category: String,
+    pub symbol: String,
+    pub source: &'static str,
+    pub timeframe: String,
+    pub raw_earliest_open_at: i64,
+    pub canonical_start: Option<i64>,
+    pub canonical_end: i64,
+    pub read_from: i64,
+    pub read_to: i64,
+    pub token: TailReadToken,
+    pub ordered_input_digest: String,
+    pub input_count: usize,
+    pub missing_buckets: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ValuePoint {
+    pub open_at: i64,
+    pub close_at: i64,
+    pub available_at: i64,
+    pub value: Option<Fixed>,
+    pub quality: Readiness,
+}
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RayObject {
+    pub id: String,
+    pub anchor_at: i64,
+    pub available_at: i64,
+    pub price: Fixed,
+    pub ended_at: Option<i64>,
+    pub end_available_at: Option<i64>,
+    pub active_at_from: bool,
+}
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Event {
+    pub kind: &'static str,
+    pub object_id: String,
+    pub anchor_at: i64,
+    pub available_at: i64,
+}
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OutputReadiness {
+    pub name: &'static str,
+    pub quality: Readiness,
+}
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResultInstance {
+    pub instance: Instance,
+    pub outputs: Vec<OutputReadiness>,
+    pub source_manifest_id: Option<String>,
+    /// State after all admissible inputs through asOf, not a viewport warmup.
+    pub quality: Readiness,
+    pub values: Vec<ValuePoint>,
+    pub events: Vec<Event>,
+    pub objects: Vec<RayObject>,
+}
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Response {
+    pub status: &'static str,
+    pub scope: Scope,
+    pub computed_at: i64,
+    pub raw_guard: TailReadToken,
+    pub manifests: Vec<Manifest>,
+    pub instances: Vec<ResultInstance>,
+    pub next_cursor: Option<String>,
+}
+
+pub fn core_timeframe(timeframe: &str) -> setups_indicators::Timeframe {
+    use setups_indicators::Timeframe;
+    match timeframe {
+        "1w" => Timeframe::MONDAY_WEEK,
+        "1M" => Timeframe::UtcCalendarMonth,
+        fixed => Timeframe::Fixed {
+            seconds: match fixed {
+                "1m" => 60,
+                "2m" => 120,
+                "5m" => 300,
+                "10m" => 600,
+                "15m" => 900,
+                "30m" => 1800,
+                "1h" => 3600,
+                "2h" => 7200,
+                "4h" => 14400,
+                "1d" => 86400,
+                _ => unreachable!("validated chart timeframe"),
+            },
+            alignment_offset_seconds: 0,
+        },
+    }
+}
+pub fn limit() -> ChartError {
+    ChartError(
+        axum::http::StatusCode::UNPROCESSABLE_ENTITY,
+        "indicator_resource_limit",
+    )
+}
+pub fn unavailable() -> ChartError {
+    ChartError(
+        axum::http::StatusCode::UNPROCESSABLE_ENTITY,
+        "indicator_canonical_input_unavailable",
+    )
+}
+pub fn source_range(from: i64, to: i64) -> Result<(), ChartError> {
+    if to <= from || to - from > MAX_RANGE {
+        return Err(limit());
+    }
+    Ok(())
+}

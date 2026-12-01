@@ -3,6 +3,7 @@ use serde_json::Value;
 use std::fmt;
 use std::time::Duration;
 
+mod chart;
 mod preparation;
 pub mod source;
 mod tail;
@@ -12,6 +13,10 @@ pub use preparation::{
     HistoryDemand,
 };
 
+pub use chart::{
+    AggregateChartCandle, AggregateChartPage, AggregateChartQuery, AggregateOhlcv,
+    CanonicalChartCandle, CanonicalChartPage,
+};
 pub use source::ApiCandleSource;
 pub use tail::{
     TAIL_MAX_BYTES, TAIL_MAX_INSTRUMENTS, TailBatchQuery, TailBatchResponse, TailCandle,

@@ -1,0 +1,188 @@
+//! Synchronous, bounded first slice. Admission and all retained data belong to
+//! one HTTP request; no background jobs, persistent cache or strategy changes.
+#[path = "chart_indicator_catalog.rs"]
+mod catalog;
+#[path = "chart_indicator_compute.rs"]
+mod compute;
+#[path = "chart_indicator_contract.rs"]
+mod contract;
+#[path = "chart_indicator_source.rs"]
+mod source;
+use super::{ChartError, ChartState};
+use crate::replay::guard_auth;
+use axum::{
+    Json,
+    extract::{State, rejection::JsonRejection},
+    http::{HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
+};
+use contract::*;
+use std::{sync::Arc, time::Duration};
+
+pub(super) async fn catalog(State(state): State<Arc<ChartState>>, headers: HeaderMap) -> Response {
+    if let Err(response) = guard_auth(&state.auth, &headers, false) {
+        return response;
+    }
+    let Ok(_permit) = state.requests.try_acquire() else {
+        return ChartError(StatusCode::TOO_MANY_REQUESTS, "chart_busy").into_response();
+    };
+    ([("cache-control", "no-store")], Json(catalog::catalog())).into_response()
+}
+
+pub(super) async fn request(
+    State(state): State<Arc<ChartState>>,
+    headers: HeaderMap,
+    body: Result<Json<Request>, JsonRejection>,
+) -> Response {
+    // Existing platform POST convention guards browser requests even though
+    // this operation persists nothing. API keys bypass origin, never auth.
+    if let Err(response) = guard_auth(&state.auth, &headers, true) {
+        return response;
+    }
+    let request = match body {
+        Ok(Json(request)) => request,
+        Err(error) => {
+            return ChartError(
+                if error.status() == StatusCode::PAYLOAD_TOO_LARGE {
+                    StatusCode::PAYLOAD_TOO_LARGE
+                } else {
+                    StatusCode::BAD_REQUEST
+                },
+                "invalid_indicator_request",
+            )
+            .into_response();
+        }
+    };
+    let request = match request.normalize() {
+        Ok(request) => request,
+        Err(error) => return error.into_response(),
+    };
+    let Ok(_permit) = state.requests.try_acquire() else {
+        return ChartError(StatusCode::TOO_MANY_REQUESTS, "chart_busy").into_response();
+    };
+    match tokio::time::timeout(Duration::from_secs(30), prepare(&state, request)).await {
+        Ok(Ok(response)) => match serde_json::to_vec(&response) {
+            Ok(bytes) if bytes.len() <= MAX_RESPONSE_BYTES => (
+                [
+                    ("cache-control", "no-store"),
+                    ("content-type", "application/json"),
+                ],
+                bytes,
+            )
+                .into_response(),
+            Ok(_) => limit().into_response(),
+            Err(_) => ChartError::source().into_response(),
+        },
+        Ok(Err(error)) => {
+            if error.0.is_server_error() {
+                eprintln!("chart indicators failed code={}", error.1);
+            }
+            error.into_response()
+        }
+        Err(_) => {
+            ChartError(StatusCode::GATEWAY_TIMEOUT, "indicator_request_timeout").into_response()
+        }
+    }
+}
+
+async fn prepare(state: &ChartState, request: Request) -> Result<contract::Response, ChartError> {
+    let (before, earliest) = source::guard(&state.market, &request.scope, None).await?;
+    let instrument = source::instrument(state, request.scope.instrument_id).await?;
+    let mut budget = source::Budget::default();
+    let mut prepared = Vec::new();
+    for instance in &request.instances {
+        let timeframe = instance.input_timeframe(&request.scope.timeframe);
+        if !prepared
+            .iter()
+            .any(|p: &source::Prepared| p.manifest.timeframe == timeframe)
+        {
+            prepared.push(
+                source::prepare(
+                    state,
+                    &request.scope,
+                    &instrument,
+                    earliest,
+                    timeframe,
+                    &before,
+                    &mut budget,
+                )
+                .await?,
+            );
+        }
+    }
+    for input in &prepared {
+        if input.manifest.timeframe != "1m" {
+            source::validate_aggregate(state, &request.scope, input).await?;
+        }
+    }
+    let (after, after_earliest) =
+        source::guard(&state.market, &request.scope, Some(before)).await?;
+    if earliest != after_earliest {
+        return Err(ChartError::changed());
+    }
+    let mut results: Vec<ResultInstance> = Vec::new();
+    let mut output_items = 0;
+    for instance in &request.instances {
+        let mut result =
+            if let Some(previous) = results.iter().find(|r| r.instance.compatible(instance)) {
+                previous.clone()
+            } else {
+                let input = prepared
+                    .iter()
+                    .find(|p| {
+                        p.manifest.timeframe == instance.input_timeframe(&request.scope.timeframe)
+                    })
+                    .expect("each requested timeframe prepared once");
+                compute::calculate(instance, &request.scope, input).await?
+            };
+        result.instance = instance.clone();
+        result.outputs = match instance {
+            Instance::Pivot { .. } => vec![
+                OutputReadiness {
+                    name: "rays",
+                    quality: result.quality.clone(),
+                },
+                OutputReadiness {
+                    name: "ray-events",
+                    quality: result.quality.clone(),
+                },
+            ],
+            Instance::Rsi { .. } => vec![
+                OutputReadiness {
+                    name: "rsi",
+                    quality: result.quality.clone(),
+                },
+                OutputReadiness {
+                    name: "divergences",
+                    quality: Readiness::Unavailable {
+                        reason: "not_implemented",
+                    },
+                },
+                OutputReadiness {
+                    name: "bollinger-bands",
+                    quality: Readiness::Unavailable {
+                        reason: "not_implemented",
+                    },
+                },
+            ],
+        };
+        output_items += result.values.len() + result.events.len() + result.objects.len();
+        if output_items > MAX_OUTPUT_ITEMS {
+            return Err(limit());
+        }
+        results.push(result);
+    }
+    Ok(contract::Response {
+        status: "complete",
+        scope: request.scope,
+        computed_at: crate::now_ms() / 1000,
+        raw_guard: after,
+        manifests: prepared.into_iter().map(|p| p.manifest).collect(),
+        instances: results,
+        next_cursor: None,
+    })
+}
+
+#[cfg(test)]
+#[path = "chart_indicator_tests.rs"]
+mod tests;

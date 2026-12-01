@@ -198,6 +198,11 @@ async fn main() {
     });
     let app = axum::Router::new()
         .merge(setups_api::session_router(auth.clone()))
+        .merge(setups_api::chart::chart_router(Arc::new(setups_api::chart::ChartState::new(
+            auth.clone(),
+            setups_mdclient::MarketDataClient::new(&config.market_data_url, &config.market_data_api_key),
+            pool.clone(),
+        ))))
         .merge(replay_router(replay_state.clone()))
         .merge(setups_api::study_actual::study_actual_router(replay_state.clone()))
         .merge(controls_router(controls_state))

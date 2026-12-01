@@ -8,6 +8,7 @@ use sqlx::postgres::{PgPool, PgPoolOptions};
 
 pub mod admission;
 pub mod analytics;
+pub mod chart_workspace;
 pub mod continuous;
 pub mod controls;
 pub mod diagnostics;

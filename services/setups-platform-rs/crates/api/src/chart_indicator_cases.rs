@@ -1,0 +1,287 @@
+use super::*;
+
+#[tokio::test]
+async fn catalog_auth_post_origin_and_shared_admission() {
+    let f = fixture(vec![candle(0, "10", "10")], vec![], 0).await;
+    for method in ["GET", "POST"] {
+        let uri = if method == "GET" {
+            "/v1/chart/indicators"
+        } else {
+            "/v1/chart/indicator-requests"
+        };
+        assert_eq!(
+            http(&f.app, method, uri, json!({}), None, None, false)
+                .await
+                .0,
+            StatusCode::UNAUTHORIZED
+        );
+    }
+    let (status, catalog) = http(
+        &f.app,
+        "GET",
+        "/v1/chart/indicators",
+        Value::Null,
+        Some("test-key"),
+        None,
+        false,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(catalog["definitions"][0]["id"], "pivot-high-ray");
+    assert_eq!(catalog["definitions"][0]["parameters"][0]["default"], 720);
+    assert_eq!(catalog["definitions"][0]["input"]["timeframe"], "1m");
+    assert_eq!(
+        catalog["definitions"][1]["input"]["chartTimeframes"]
+            .as_array()
+            .unwrap()
+            .len(),
+        12
+    );
+    assert_eq!(
+        catalog["definitions"][1]["outputs"][1]["availability"],
+        "unavailable"
+    );
+    let (cookie, _) = f.state.auth.issue_session(crate::now_ms());
+    let cookie = crate::auth::cookie_string(&cookie, 3600, false);
+    assert_eq!(
+        http(
+            &f.app,
+            "POST",
+            "/v1/chart/indicator-requests",
+            body("1m", 0, 60, 60, vec![rsi("r")]),
+            None,
+            Some(&cookie),
+            false
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        http(
+            &f.app,
+            "POST",
+            "/v1/chart/indicator-requests",
+            body("1m", 0, 60, 60, vec![rsi("r")]),
+            None,
+            Some(&cookie),
+            true
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    let _held = f.state.requests.acquire_many(4).await.unwrap();
+    assert_eq!(
+        request(&f, body("1m", 0, 60, 60, vec![rsi("r")])).await.0,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    assert_eq!(
+        http(
+            &f.app,
+            "GET",
+            "/v1/chart/indicators",
+            Value::Null,
+            Some("test-key"),
+            None,
+            false
+        )
+        .await
+        .0,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+}
+
+#[tokio::test]
+async fn raw_pagination_freezes_full_causal_range_and_canonical_start_ignores_viewport() {
+    let raw = ["10", "12", "11", "14"]
+        .iter()
+        .enumerate()
+        .map(|(i, p)| candle(i as i64 * 60, p, p))
+        .collect();
+    let f = fixture(raw, vec![], 0).await;
+    let (status, wide) = request(
+        &f,
+        body("1m", 0, 240, 240, vec![rsi("r"), rsi("duplicate")]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{wide}");
+    let values = wide["instances"][0]["values"].as_array().unwrap();
+    assert_eq!(values[2]["value"], "66.66666667");
+    assert_eq!(values[3]["value"], "88.88888889");
+    assert_eq!(values[3]["availableAt"], 240);
+    assert_eq!(
+        wide["instances"][0]["values"],
+        wide["instances"][1]["values"]
+    );
+    assert_eq!(wide["manifests"].as_array().unwrap().len(), 1);
+    let calls = f.source.requests.lock().unwrap().clone();
+    assert_eq!(
+        calls
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["guard", "raw", "raw", "guard"]
+    );
+    assert_eq!(calls[0].1["readGuards"][0]["fromUnix"], 0);
+    assert_eq!(calls[0].1["readGuards"][0]["toUnix"], 240);
+    assert_eq!(calls[2].1["afterUnix"], "60");
+    assert_eq!(calls[3].1["readGuards"][0]["previous"]["revision"], "1");
+    let (_, narrow) = request(&f, body("1m", 120, 240, 240, vec![rsi("r")])).await;
+    assert_eq!(narrow["manifests"][0]["id"], wide["manifests"][0]["id"]);
+    assert_eq!(narrow["manifests"][0]["canonicalStart"], 0);
+    assert_eq!(narrow["instances"][0]["values"], json!(&values[2..]));
+    f.source.changed.store(true, Ordering::SeqCst);
+    let (status, error) = request(&f, body("1m", 0, 240, 240, vec![rsi("r")])).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(error, json!({"error":"chart_source_changed"}));
+}
+
+#[tokio::test]
+async fn gaps_are_explicit_rsi_resets_and_pivot_does_not_cross_them() {
+    let raw = [
+        (0, "10"),
+        (60, "12"),
+        (120, "11"),
+        (240, "14"),
+        (300, "13"),
+        (360, "15"),
+    ]
+    .iter()
+    .map(|(at, p)| candle(*at, p, p))
+    .collect();
+    let f = fixture(raw, vec![], 0).await;
+    let (status, result) = request(&f, body("1m", 120, 420, 420, vec![rsi("r"), pivot()])).await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    let values = &result["instances"][0]["values"];
+    assert_eq!(values[1]["openAt"], 180);
+    assert_eq!(
+        values[1]["quality"],
+        json!({"status":"unavailable","reason":"missing_bucket"})
+    );
+    assert_eq!(values[2]["quality"]["status"], "warmup");
+    assert_eq!(values[2]["value"], Value::Null);
+    assert_eq!(values[4]["value"], "66.66666667");
+    assert_eq!(result["instances"][1]["quality"]["status"], "unavailable");
+    assert!(
+        result["instances"][1]["objects"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn pivot_uses_one_minute_source_and_retains_active_left_edge_without_future_end() {
+    let highs = ["1", "5", "1", "2", "1", "1", "1", "1", "1", "6"];
+    let f = fixture(
+        highs
+            .iter()
+            .enumerate()
+            .map(|(i, p)| candle(i as i64 * 60, p, "1"))
+            .collect(),
+        vec![],
+        0,
+    )
+    .await;
+    let (status, result) = request(&f, body("5m", 300, 600, 540, vec![pivot()])).await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert_eq!(result["manifests"][0]["timeframe"], "1m");
+    let ray = result["instances"][0]["objects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["anchorAt"] == 60)
+        .unwrap();
+    assert_eq!(ray["availableAt"], 180);
+    assert_eq!(ray["activeAtFrom"], true);
+    assert!(ray["endedAt"].is_null());
+    assert!(
+        !f.source
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(name, _)| name == "aggregate")
+    );
+    let (_, ended) = request(&f, body("1m", 300, 600, 600, vec![pivot()])).await;
+    let ray = ended["instances"][0]["objects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["anchorAt"] == 60)
+        .unwrap();
+    assert_eq!(ray["endedAt"], 540);
+    assert_eq!(ray["endAvailableAt"], 600);
+    assert_eq!(ray["activeAtFrom"], true);
+}
+
+#[tokio::test]
+async fn aggregate_pages_pin_range_snapshot_cutoff_and_skip_only_leading_missing_buckets() {
+    let rows = [(300, "10"), (600, "12"), (900, "11"), (1500, "14")]
+        .iter()
+        .map(|(at, p)| aggregate(*at, *at + 300, "5m", p))
+        .collect();
+    let f = fixture(vec![candle(0, "1", "1")], rows, 0).await;
+    let (status, result) = request(&f, body("5m", 600, 1800, 1800, vec![rsi("r")])).await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert_eq!(result["manifests"][0]["canonicalStart"], 300);
+    assert_eq!(result["instances"][0]["values"][1]["value"], "66.66666667");
+    assert_eq!(
+        result["instances"][0]["values"][2]["quality"]["status"],
+        "unavailable"
+    );
+    let calls = f.source.requests.lock().unwrap();
+    let pages: Vec<_> = calls.iter().filter(|(n, _)| n == "aggregate").collect();
+    assert_eq!(pages.len(), 3); // two pages plus final common-snapshot validation
+    assert_eq!(pages[1].1["fromUnix"], "0");
+    assert_eq!(pages[1].1["afterUnix"], "600");
+    assert_eq!(pages[1].1["snapshotRevision"], "1");
+    assert_eq!(pages[1].1["cutoffUnix"], "1800");
+}
+
+#[tokio::test]
+async fn aggregate_snapshot_changes_heads_incomplete_rows_fail_closed() {
+    let rows = (0..3)
+        .map(|i| aggregate(i * 300, (i + 1) * 300, "5m", "10"))
+        .collect();
+    let f = fixture(vec![candle(0, "1", "1")], rows, 0).await;
+    f.source.aggregate_changed.store(true, Ordering::SeqCst);
+    assert_eq!(
+        request(&f, body("5m", 0, 900, 900, vec![rsi("r")])).await.0,
+        StatusCode::CONFLICT
+    );
+    f.source.aggregate_changed.store(false, Ordering::SeqCst);
+    f.source.heads.store(true, Ordering::SeqCst);
+    assert_eq!(
+        request(&f, body("5m", 0, 900, 900, vec![rsi("r")])).await.0,
+        StatusCode::BAD_GATEWAY
+    );
+    f.source.heads.store(false, Ordering::SeqCst);
+    f.source.incomplete.store(true, Ordering::SeqCst);
+    assert_eq!(
+        request(&f, body("5m", 0, 900, 900, vec![rsi("r")])).await.0,
+        StatusCode::BAD_GATEWAY
+    );
+}
+
+#[tokio::test]
+async fn weekly_and_calendar_month_inputs_preserve_actual_boundaries() {
+    for (tf, opens, end) in [
+        ("1w", vec![1704067200, 1704672000, 1705276800], 1705881600),
+        ("1M", vec![1704067200, 1706745600, 1709251200], 1711929600),
+    ] {
+        let mut boundaries = opens.clone();
+        boundaries.push(end);
+        let rows = boundaries
+            .windows(2)
+            .map(|pair| aggregate(pair[0], pair[1], tf, "10"))
+            .collect();
+        let f = fixture(vec![candle(opens[0], "10", "10")], rows, opens[0]).await;
+        let (status, result) = request(&f, body(tf, opens[0], end, end, vec![rsi("r")])).await;
+        assert_eq!(status, StatusCode::OK, "{tf}: {result}");
+        assert_eq!(result["instances"][0]["values"][2]["value"], "50.00000000");
+        assert_eq!(result["instances"][0]["values"][1]["closeAt"], opens[2]);
+        assert_eq!(result["instances"][0]["values"][2]["closeAt"], end);
+    }
+}

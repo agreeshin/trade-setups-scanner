@@ -103,6 +103,8 @@ pub struct TailBatchResponse {pub checked_at:String,pub instruments:Vec<TailInst
 pub struct TailInstrument {
     pub instrument_id:i64,
     pub status:String,
+    /// Absent on older sources; canonical-start consumers fail closed on None.
+    pub earliest_stored_open_time_unix:Option<i64>,
     pub latest_stored_open_time_unix:Option<i64>,
     pub contiguous_through_open_time_unix:Option<i64>,
     pub candles:Vec<TailCandle>,
