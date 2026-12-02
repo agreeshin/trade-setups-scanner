@@ -50,6 +50,10 @@ fn saved_indicators() -> Value {
             "presentation":{"color":"#abc","width":2,"lineStyle":"dashed","overbought":70.5,"oversold":29.25}},
         {"computation":{"instanceId":"rsi:one","definitionId":"rsi-wilder","version":1,"params":{"length":14}},"visible":true,
             "presentation":{"color":"#123456","width":1,"lineStyle":"solid","overbought":70.0,"oversold":30.0}}
+        ,{"computation":{"instanceId":"div:one","definitionId":"rsi-divergence","version":1,
+            "params":{"length":14,"leftBars":3,"rightBars":2,"maxLag":1,"maxDistance":60,"minMultiplicity":2}},
+            "visible":true,"presentation":{"color":"#123456","width":1,"lineStyle":"solid","overbought":70.0,"oversold":30.0,
+                "bullishColor":"#26a69a","bearishColor":"#ef5350","bullishOpacity":20,"bearishOpacity":80}}
     ])
 }
 
@@ -89,6 +93,15 @@ async fn workspace_accept_view_validation_precedes_storage_or_market_access() {
 async fn workspace_indicator_validation_is_specific_and_precedes_all_storage() {
     let f = fixture().await;
     let mut invalid_lists = vec![Value::Null, json!([{}])];
+        let mut invalid_presentation = saved_indicators();
+        invalid_presentation[2]["presentation"]["bullishOpacity"] = json!(101);
+        invalid_lists.push(invalid_presentation);
+        let mut invalid_presentation = saved_indicators();
+        invalid_presentation[2]["presentation"]["bearishColor"] = json!("#12é");
+        invalid_lists.push(invalid_presentation);
+        let mut invalid_params = saved_indicators();
+        invalid_params[2]["computation"]["params"]["maxLag"] = json!(9);
+        invalid_lists.push(invalid_params);
     for (field, value) in [
         ("definitionId", json!("new-rsi")),
         ("version", json!(2)),

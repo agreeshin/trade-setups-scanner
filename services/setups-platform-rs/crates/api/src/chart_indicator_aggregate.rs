@@ -21,7 +21,7 @@ fn valid_row(
     timeframe: &str,
     from: i64,
     end: i64,
-) -> Result<Bar, ChartError> {
+) -> Result<SourceBar, ChartError> {
     let at = row.open_time_unix;
     if row.instrument_id != scope.instrument_id
         || row.timeframe != timeframe
@@ -49,7 +49,13 @@ fn valid_row(
     {
         return Err(ChartError::source());
     }
-    bar(at, row.end_time_unix, &candle.high, &candle.close)
+    bar(
+        at,
+        row.end_time_unix,
+        &candle.high,
+        &candle.low,
+        &candle.close,
+    )
 }
 
 pub async fn read(
@@ -59,7 +65,7 @@ pub async fn read(
     from: i64,
     end: i64,
     budget: &mut Budget,
-) -> Result<(Vec<Option<Bar>>, TailReadToken, String), ChartError> {
+) -> Result<(Vec<Option<SourceBar>>, TailReadToken, String), ChartError> {
     let buckets = intervals(timeframe, from, end)?;
     let mut rows = vec![None; buckets.len()];
     let mut digest = Sha256::new();

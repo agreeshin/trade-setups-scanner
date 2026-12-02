@@ -4,11 +4,11 @@ use setups_mdclient::CandlesQuery;
 const RAW_PAGE_SIZE: u32 = 5000;
 
 pub struct Read {
-    rows: Vec<Option<Bar>>,
+    rows: Vec<Option<SourceBar>>,
     digest: String,
 }
 impl Read {
-    pub fn with_token(self, token: TailReadToken) -> (Vec<Option<Bar>>, TailReadToken, String) {
+    pub fn with_token(self, token: TailReadToken) -> (Vec<Option<SourceBar>>, TailReadToken, String) {
         (self.rows, token, self.digest)
     }
 }
@@ -63,7 +63,13 @@ pub async fn read(
                 return Err(ChartError::source());
             }
             budget.digest(&mut digest, row)?;
-            rows[((at - from) / 60) as usize] = Some(bar(at, at + 60, &c.high, &c.close)?);
+            rows[((at - from) / 60) as usize] = Some(bar(
+                at,
+                at + 60,
+                &c.high,
+                &c.low,
+                &c.close,
+            )?);
             previous = at;
         }
         let next = cursor(

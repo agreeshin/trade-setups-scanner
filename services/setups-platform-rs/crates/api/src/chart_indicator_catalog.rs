@@ -66,6 +66,14 @@ struct Presentation {
     based_on_price_extrema: bool,
     show_bollinger_bands: bool,
     multiplier: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bullish_color: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bearish_color: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bullish_opacity: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bearish_opacity: Option<u8>,
 }
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -146,6 +154,10 @@ pub fn catalog() -> Catalog {
                     based_on_price_extrema: false,
                     show_bollinger_bands: false,
                     multiplier: None,
+                    bullish_color: None,
+                    bearish_color: None,
+                    bullish_opacity: None,
+                    bearish_opacity: None,
                 },
             },
             Definition {
@@ -170,6 +182,47 @@ pub fn catalog() -> Catalog {
                     based_on_price_extrema: false,
                     show_bollinger_bands: false,
                     multiplier: Some("1.5"),
+                    bullish_color: None,
+                    bearish_color: None,
+                    bullish_opacity: None,
+                    bearish_opacity: None,
+                },
+            },
+            Definition {
+                id: "rsi-divergence",
+                version: 1,
+                parameters: vec![
+                    parameter("length", 14),
+                    Parameter { name: "leftBars", kind: "integer", default: 3, minimum: 1, maximum: 256 },
+                    Parameter { name: "rightBars", kind: "integer", default: 2, minimum: 1, maximum: 256 },
+                    Parameter { name: "maxLag", kind: "integer", default: 1, minimum: 0, maximum: 8 },
+                    Parameter { name: "maxDistance", kind: "integer", default: 60, minimum: 1, maximum: 10_080 },
+                    Parameter { name: "minMultiplicity", kind: "integer", default: 2, minimum: 1, maximum: 32 },
+                ],
+                input: input("chart_timeframe", "explicit_gap_then_new_warmup"),
+                outputs: vec![output(
+                    "zones",
+                    "zones",
+                    "quote_and_percent",
+                    "price_overlay",
+                    true,
+                )],
+                presentation_defaults: Presentation {
+                    color: "#26a69a",
+                    width: 1,
+                    line_style: "solid",
+                    overbought: None,
+                    oversold: None,
+                    scale_min: None,
+                    scale_max: None,
+                    show_divergences: true,
+                    based_on_price_extrema: true,
+                    show_bollinger_bands: false,
+                    multiplier: None,
+                    bullish_color: Some("#26a69a"),
+                    bearish_color: Some("#ef5350"),
+                    bullish_opacity: Some(20),
+                    bearish_opacity: Some(20),
                 },
             },
         ],

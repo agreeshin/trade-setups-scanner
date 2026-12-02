@@ -41,8 +41,11 @@ impl Drop for Fixture {
     }
 }
 fn candle(at: i64, high: &str, close: &str) -> Value {
+    candle_low(at, "1", high, close)
+}
+fn candle_low(at: i64, low: &str, high: &str, close: &str) -> Value {
     json!({"instrumentId":7,"source":"bybit","openTimeUnix":at,
-        "open":close,"high":high,"low":"1","close":close,"volume":"1","quoteTurnover":"2"})
+        "open":close,"high":high,"low":low,"close":close,"volume":"1","quoteTurnover":"2"})
 }
 fn aggregate(at: i64, end: i64, tf: &str, close: &str) -> Value {
     json!({"instrumentId":7,"timeframe":tf,"openTimeUnix":at,"endTimeUnix":end,
@@ -210,6 +213,65 @@ fn rsi(id: &str) -> Value {
 }
 fn pivot() -> Value {
     json!({"definitionId":"pivot-high-ray","version":1,"instanceId":"pivot","params":{"leftMinutes":1,"rightMinutes":1}})
+}
+fn divergence() -> Value {
+    json!({"definitionId":"rsi-divergence","version":1,"instanceId":"div","params":{"length":2,"leftBars":1,"rightBars":1,"maxLag":0,"maxDistance":10,"minMultiplicity":1}})
+}
+
+#[tokio::test]
+async fn rsi_divergence_uses_actual_ohlc_and_projects_zones() {
+    let start = 0;
+    let bars = [
+        ("100", "100"),
+        ("102", "102"),
+        ("101", "101"),
+        ("106", "106"),
+        ("108", "108"),
+        ("107", "107"),
+        ("110", "110"),
+        ("109", "109"),
+        ("109", "114"),
+        ("101", "101"),
+    ];
+    let raw: Vec<_> = bars
+        .iter()
+        .enumerate()
+        .map(|(index, &(close, high))| candle(start + index as i64 * 60, high, close))
+        .collect();
+    let f = fixture(raw, vec![], start).await;
+    let mut div = divergence();
+    div["instanceId"] = json!("cached");
+    let to = start + 10 * 60;
+    let (status, response) =
+        request(&f, body("1m", start, to, to, vec![div.clone()])).await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    let instance = &response["instances"][0];
+    assert_eq!(instance["instance"]["params"], json!({
+        "length": 2, "leftBars": 1, "rightBars": 1,
+        "maxLag": 0, "maxDistance": 10, "minMultiplicity": 1
+    }));
+    assert_eq!(instance["outputs"][0]["name"], "zones");
+    let zones = instance["zones"].as_array().unwrap();
+    assert_eq!(zones.len(), 1, "{zones:?}");
+    assert_eq!(zones[0]["direction"], "bearish");
+    assert_eq!(zones[0]["multiplicity"], 1);
+    assert_eq!(zones[0]["startAt"], start + 7 * 60);
+    assert_eq!(zones[0]["endAt"], start + 10 * 60);
+    assert_eq!(zones[0]["anchor"]["price"], "108.00000000");
+    assert_eq!(zones[0]["anchor"]["priceAt"], start + 4 * 60);
+
+    let history = f.state.indicator_divergence_history.lock().await.clone().unwrap();
+    let (status, cached) = request(
+        &f,
+        body("1m", start, to, to, vec![div.clone(), divergence()]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{cached}");
+    assert_eq!(
+        cached["instances"][0]["zones"],
+        response["instances"][0]["zones"]
+    );
+    assert!(Arc::ptr_eq(&history,f.state.indicator_divergence_history.lock().await.as_ref().unwrap()));
 }
 
 #[path = "chart_indicator_cases.rs"]

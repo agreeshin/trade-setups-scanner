@@ -56,6 +56,60 @@ async fn invalid_params_versions_unknown_fields_and_ids_are_rejected_before_sour
 }
 
 #[tokio::test]
+async fn divergence_defaults_are_valid_and_bounds_are_rejected_before_source_io() {
+    let f = fixture(vec![candle(0, "10", "10")], vec![], 0).await;
+    let (_, result) = request(
+        &f,
+        body(
+            "1m",
+            0,
+            60,
+            60,
+            vec![json!({"definitionId":"rsi-divergence","version":1,"instanceId":"d"})],
+        ),
+    )
+    .await;
+    assert_eq!(
+        result["instances"][0]["instance"]["params"],
+        json!({
+            "length": 14,
+            "leftBars": 3,
+            "rightBars": 2,
+            "maxLag": 1,
+            "maxDistance": 60,
+            "minMultiplicity": 2
+        })
+    );
+    f.source.requests.lock().unwrap().clear();
+    let mut invalid = json!({"definitionId":"rsi-divergence","version":1,"instanceId":"d","params":{
+        "length":14,"leftBars":3,"rightBars":2,"maxLag":1,"maxDistance":60,"minMultiplicity":2
+    }});
+    for (field, value) in [
+        ("length", json!(0)),
+        ("leftBars", json!(257)),
+        ("rightBars", json!(0)),
+        ("maxLag", json!(9)),
+        ("maxDistance", json!(0)),
+        ("minMultiplicity", json!(33)),
+        ("unknown", json!(1)),
+    ] {
+        let mut instance = invalid.clone();
+        instance["params"][field] = value;
+        assert_eq!(
+            request(&f, body("1m", 0, 60, 60, vec![instance.clone()])).await.0,
+            StatusCode::BAD_REQUEST,
+            "{instance}"
+        );
+    }
+    invalid["version"] = json!(2);
+    assert_eq!(
+        request(&f, body("1m", 0, 60, 60, vec![invalid])).await.0,
+        StatusCode::BAD_REQUEST
+    );
+    assert!(f.source.requests.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn source_order_cursor_precision_and_canonical_budget_are_fail_closed() {
     let f = fixture(
         vec![

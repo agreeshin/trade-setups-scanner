@@ -48,6 +48,14 @@ pub enum Instance {
         #[serde(default)]
         params: RsiParameters,
     },
+    #[serde(rename = "rsi-divergence")]
+    Divergence {
+        #[serde(rename = "instanceId")]
+        instance_id: String,
+        version: u16,
+        #[serde(default)]
+        params: DivergenceParameters,
+    },
 }
 
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Deserialize, Serialize)]
@@ -78,22 +86,59 @@ impl Default for RsiParameters {
     }
 }
 
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", default, deny_unknown_fields)]
+pub struct DivergenceParameters {
+    pub length: u32,
+    pub left_bars: u32,
+    pub right_bars: u32,
+    pub max_lag: u32,
+    pub max_distance: u32,
+    pub min_multiplicity: u32,
+}
+impl Default for DivergenceParameters {
+    fn default() -> Self {
+        Self {
+            length: 14,
+            left_bars: 3,
+            right_bars: 2,
+            max_lag: 1,
+            max_distance: 60,
+            min_multiplicity: 2,
+        }
+    }
+}
+
 impl Instance {
     pub fn id(&self) -> &str {
         match self {
-            Self::Pivot { instance_id, .. } | Self::Rsi { instance_id, .. } => instance_id,
+            Self::Pivot { instance_id, .. }
+            | Self::Rsi { instance_id, .. }
+            | Self::Divergence { instance_id, .. } => instance_id,
         }
     }
     pub fn input_timeframe<'a>(&self, chart: &'a str) -> &'a str {
         match self {
             Self::Pivot { .. } => "1m",
-            Self::Rsi { .. } => chart,
+            Self::Rsi { .. } | Self::Divergence { .. } => chart,
         }
     }
     pub fn compatible(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Pivot { params: a, version: av, .. }, Self::Pivot { params: b, version: bv, .. }) => a == b && av == bv,
             (Self::Rsi { params: a, .. }, Self::Rsi { params: b, .. }) => a == b,
+            (
+                Self::Divergence {
+                    params: a,
+                    version: av,
+                    ..
+                },
+                Self::Divergence {
+                    params: b,
+                    version: bv,
+                    ..
+                },
+            ) => a == b && av == bv,
             _ => false,
         }
     }
@@ -146,6 +191,15 @@ impl Request {
                 Instance::Rsi {
                     version, params, ..
                 } => *version == 1 && (1..=10_080).contains(&params.length),
+                Instance::Divergence { version, params, .. } => {
+                    *version == 1
+                        && (1..=10_080).contains(&params.length)
+                        && (1..=256).contains(&params.left_bars)
+                        && (1..=256).contains(&params.right_bars)
+                        && params.max_lag <= 8
+                        && (1..=10_080).contains(&params.max_distance)
+                        && (1..=32).contains(&params.min_multiplicity)
+                }
             };
             if !valid {
                 return Err(ChartError::invalid("invalid_indicator_params"));
@@ -244,6 +298,8 @@ pub struct ResultInstance {
     pub values: Vec<ValuePoint>,
     pub events: Vec<Event>,
     pub objects: Vec<RayObject>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub zones: Option<Vec<setups_indicators::DivergenceZone>>,
 }
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]

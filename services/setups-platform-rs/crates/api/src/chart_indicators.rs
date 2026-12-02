@@ -164,8 +164,15 @@ async fn prepare(state: &ChartState, request: Request) -> Result<contract::Respo
                     },
                 },
             ],
+            Instance::Divergence { .. } => vec![OutputReadiness {
+                name: "zones",
+                quality: result.quality.clone(),
+            }],
         };
-        output_items += result.values.len() + result.events.len() + result.objects.len();
+        output_items += result.values.len()
+            + result.events.len()
+            + result.objects.len()
+            + result.zones.as_ref().map_or(0, Vec::len);
         if output_items > MAX_OUTPUT_ITEMS {
             return Err(limit());
         }

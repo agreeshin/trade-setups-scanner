@@ -5,8 +5,8 @@ use super::{
     source::{Prepared, hex},
 };
 use setups_indicators::{
-    GapReason, PivotHighRay, PivotLimits, PivotParams, Ray, RayEvent, RsiInput, RsiParams,
-    RsiWilder, ScheduledPivotHighRay,
+    Divergence, DivergenceParams, GapReason, PivotHighRay, PivotLimits, PivotParams, Ray,
+    RayEvent, RsiInput, RsiParams, RsiWilder, ScheduledPivotHighRay,
 };
 use std::{collections::BTreeMap, sync::Arc};
 
@@ -17,6 +17,13 @@ pub struct PivotHistory {
     params: PivotParameters,
     quality: Readiness,
     events: Vec<RayEvent>,
+}
+
+pub struct DivergenceHistory {
+    manifest_id: String,
+    params: DivergenceParameters,
+    quality: Readiness,
+    zones: Vec<setups_indicators::DivergenceZone>,
 }
 
 fn core_error(error: setups_indicators::Error) -> ChartError {
@@ -51,6 +58,7 @@ fn empty(instance: Instance, input: &Prepared) -> ResultInstance {
         values: Vec::new(),
         events: Vec::new(),
         objects: Vec::new(),
+        zones: None,
     }
 }
 
@@ -63,6 +71,9 @@ pub async fn calculate(
     match instance {
         Instance::Rsi { params, .. } => rsi(instance.clone(), *params, scope, input).await,
         Instance::Pivot { params, .. } => pivot(state, instance.clone(), *params, scope, input).await,
+        Instance::Divergence { params, .. } => {
+            divergence(state, instance.clone(), *params, scope, input).await
+        }
     }
 }
 async fn rsi(
@@ -89,7 +100,7 @@ async fn rsi(
             Some(bar) => RsiInput::Close {
                 open_at: at,
                 close_at: end,
-                close: bar.close,
+                close: bar.bar.close,
             },
             None => RsiInput::Gap {
                 open_at: at,
@@ -114,6 +125,119 @@ async fn rsi(
     }
     output.quality = run.quality().into();
     Ok(output)
+}
+
+async fn divergence(
+    state: &ChartState,
+    instance: Instance,
+    params: DivergenceParameters,
+    scope: &Scope,
+    input: &Prepared,
+) -> Result<ResultInstance, ChartError> {
+    let mut output = empty(instance, input);
+    let cached = state
+        .indicator_divergence_history
+        .lock()
+        .await
+        .as_ref()
+        .filter(|history| {
+            history.manifest_id == input.manifest.id && history.params == params
+        })
+        .cloned();
+    if let Some(history) = cached {
+        project_zones(&mut output, &history.zones, scope, &history.quality)?;
+        return Ok(output);
+    }
+    let core_params = DivergenceParams {
+        length: params.length,
+        left_bars: params.left_bars,
+        right_bars: params.right_bars,
+        max_lag: params.max_lag,
+        max_distance: params.max_distance,
+        min_multiplicity: params.min_multiplicity,
+    };
+    let mut run = Divergence::new(input.identity(), core_params).map_err(core_error)?;
+    let mut zones = Vec::new();
+    let mut quality = Readiness::Warmup {
+        observed: 0,
+        required: core_params
+            .left_bars
+            .saturating_add(core_params.right_bars)
+            .saturating_add(1)
+            .saturating_add(core_params.max_lag),
+    };
+    let mut at = input.manifest.canonical_start.expect("prepared first input");
+    for (index, row) in input.inputs().enumerate() {
+        let end = bounds(&input.manifest.timeframe, at)?.1;
+        let step = row.map(|bar| (bar.bar.high, bar.low, bar.bar.close));
+        let frame = run.step(at, end, step).map_err(core_error)?;
+        quality = frame.quality.into();
+        if let Some(zone) = frame.ended {
+            retain_zone(&mut zones, zone)?;
+        }
+        if let Some(zone) = frame.active {
+            retain_zone(&mut zones, zone)?;
+        }
+        at = end;
+        if index % 512 == 0 {
+            tokio::task::yield_now().await;
+        }
+    }
+    let history = Arc::new(DivergenceHistory {
+        manifest_id: input.manifest.id.clone(),
+        params,
+        quality: quality.clone(),
+        zones,
+    });
+    project_zones(&mut output, &history.zones, scope, &quality)?;
+    *state.indicator_divergence_history.lock().await = Some(history);
+    Ok(output)
+}
+
+fn retain_zone(
+    zones: &mut Vec<setups_indicators::DivergenceZone>,
+    zone: setups_indicators::DivergenceZone,
+) -> Result<(), ChartError> {
+    if zones.len() >= MAX_OUTPUT_ITEMS {
+        return Err(limit());
+    }
+    if let Some(existing) = zones.last_mut()
+        && existing.start_at == zone.start_at
+        && existing.direction == zone.direction
+    {
+        *existing = zone;
+        return Ok(());
+    }
+    zones.push(zone);
+    Ok(())
+}
+
+fn project_zones(
+    output: &mut ResultInstance,
+    zones: &[setups_indicators::DivergenceZone],
+    scope: &Scope,
+    quality: &Readiness,
+) -> Result<(), ChartError> {
+    output.quality = quality.clone();
+    output.zones = Some(Vec::new());
+    for zone in zones {
+        let ends_after_from = zone.end_at.is_none_or(|end_at| end_at > scope.from);
+        if zone.start_at < scope.to && ends_after_from {
+            if output
+                .zones
+                .as_ref()
+                .is_some_and(|zones| zones.len() >= MAX_OUTPUT_ITEMS)
+            {
+                return Err(limit());
+            }
+            output
+                .zones
+                .as_mut()
+                .expect("divergence zone output")
+                .push(zone.clone());
+        }
+    }
+    Ok(())
 }
 async fn pivot(
     state: &ChartState,
@@ -144,7 +268,7 @@ async fn pivot(
     let mut objects = BTreeMap::new();
     let mut history = Some(Vec::new());
     for (index, row) in input.inputs().enumerate() {
-        let bar = row.expect("verified contiguous pivot input");
+        let bar = row.expect("verified contiguous pivot input").bar;
         let frame = match &mut scheduled { Some(run) => run.step(bar), None => run.step(bar) }.map_err(core_error)?;
         for event in frame.events {
             if let Some(events) = &mut history {

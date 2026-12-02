@@ -77,6 +77,12 @@ pub enum IndicatorComputation {
         version: u16,
         params: RsiParams,
     },
+    #[serde(rename = "rsi-divergence")]
+    RsiDivergence {
+        instance_id: String,
+        version: u16,
+        params: DivergenceParams,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -96,12 +102,31 @@ pub struct RsiParams {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DivergenceParams {
+    pub length: u32,
+    pub left_bars: u32,
+    pub right_bars: u32,
+    pub max_lag: u32,
+    pub max_distance: u32,
+    pub min_multiplicity: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct IndicatorPresentation {
     pub color: String,
     pub width: u8,
     pub line_style: IndicatorLineStyle,
     pub overbought: f64,
     pub oversold: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bullish_color: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bearish_color: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bullish_opacity: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bearish_opacity: Option<u8>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -134,6 +159,20 @@ fn validate_indicators(indicators: &[Indicator]) -> Result<(), Error> {
                 version,
                 params,
             } => (instance_id, *version == 1 && (1..=10080).contains(&params.length)),
+            IndicatorComputation::RsiDivergence {
+                instance_id,
+                version,
+                params,
+            } => (
+                instance_id,
+                *version == 1
+                    && (1..=10080).contains(&params.length)
+                    && (1..=256).contains(&params.left_bars)
+                    && (1..=256).contains(&params.right_bars)
+                    && params.max_lag <= 8
+                    && (1..=10080).contains(&params.max_distance)
+                    && (1..=32).contains(&params.min_multiplicity),
+            ),
         };
         let style = &indicator.presentation;
         if id.is_empty()
@@ -150,6 +189,10 @@ fn validate_indicators(indicators: &[Indicator]) -> Result<(), Error> {
             || style.oversold < 0.0
             || style.overbought > 100.0
             || style.oversold >= style.overbought
+            || style.bullish_color.as_ref().is_some_and(|color| !valid_color(color))
+            || style.bearish_color.as_ref().is_some_and(|color| !valid_color(color))
+            || style.bullish_opacity.is_some_and(|opacity| opacity > 100)
+            || style.bearish_opacity.is_some_and(|opacity| opacity > 100)
         {
             return Err(Error::Invalid(INVALID_INDICATORS));
         }

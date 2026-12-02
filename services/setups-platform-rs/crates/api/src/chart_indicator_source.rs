@@ -3,7 +3,7 @@ use super::{
     super::{ChartError, ChartState, bounds},
     contract::*,
 };
-use setups_indicators::{Bar, Identity};
+use setups_indicators::{Bar, Fixed, Identity};
 use setups_mdclient::{
     CatalogInstrument, MarketDataClient, TailBatchQuery, TailReadGuardQuery, TailReadToken,
 };
@@ -17,8 +17,14 @@ mod raw;
 
 pub struct Prepared {
     pub manifest: Manifest,
-    inputs: Vec<Arc<(Vec<Option<Bar>>, String)>>,
+    inputs: Vec<Arc<(Vec<Option<SourceBar>>, String)>>,
     skip: usize,
+}
+
+#[derive(Clone, Copy)]
+pub struct SourceBar {
+    pub bar: Bar,
+    pub low: Fixed,
 }
 
 // One instrument's complete fixed-size chunks, at most 32 chunks (524288 rows).
@@ -30,10 +36,10 @@ pub struct RawPrefix {
     instrument_id: i64,
     from: i64,
     token: Option<TailReadToken>,
-    chunks: Vec<Arc<(Vec<Option<Bar>>, String)>>,
+    chunks: Vec<Arc<(Vec<Option<SourceBar>>, String)>>,
 }
 impl Prepared {
-    pub fn inputs(&self) -> impl Iterator<Item = &Option<Bar>> {
+    pub fn inputs(&self) -> impl Iterator<Item = &Option<SourceBar>> {
         self.inputs.iter().flat_map(|chunk| chunk.0.iter()).skip(self.skip)
     }
     pub fn identity(&self) -> Identity {
@@ -288,11 +294,26 @@ pub async fn validate_aggregate(
     aggregate::validate(state, scope, prepared).await
 }
 
-pub fn bar(open: i64, end: i64, high: &str, close: &str) -> Result<Bar, ChartError> {
-    if !super::super::valid_decimal(high) || !super::super::valid_decimal(close) {
+pub fn bar(
+    open: i64,
+    end: i64,
+    high: &str,
+    low: &str,
+    close: &str,
+) -> Result<SourceBar, ChartError> {
+    if !super::super::valid_decimal(high)
+        || !super::super::valid_decimal(low)
+        || !super::super::valid_decimal(close)
+    {
         return Err(ChartError::source());
     }
     let high = high.parse().map_err(|_| {
+        ChartError(
+            axum::http::StatusCode::UNPROCESSABLE_ENTITY,
+            "indicator_input_precision_unsupported",
+        )
+    })?;
+    let low = low.parse().map_err(|_| {
         ChartError(
             axum::http::StatusCode::UNPROCESSABLE_ENTITY,
             "indicator_input_precision_unsupported",
@@ -304,14 +325,17 @@ pub fn bar(open: i64, end: i64, high: &str, close: &str) -> Result<Bar, ChartErr
             "indicator_input_precision_unsupported",
         )
     })?;
-    if close == setups_indicators::Fixed::ZERO || close > high {
+    if low == setups_indicators::Fixed::ZERO || close < low || close > high {
         return Err(ChartError::source());
     }
-    Ok(Bar {
-        open_at: open,
-        close_at: end,
-        high,
-        close,
+    Ok(SourceBar {
+        bar: Bar {
+            open_at: open,
+            close_at: end,
+            high,
+            close,
+        },
+        low,
     })
 }
 
