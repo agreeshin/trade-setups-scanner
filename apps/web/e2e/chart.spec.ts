@@ -872,6 +872,72 @@ test("viewport layout and saved workspace restore per-instrument timeframe, UTC 
   expect(fixture.errors).toEqual([]);
 });
 
+test("rapid ordinary instrument switches discard delayed history and indicator responses and restore saved views", async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  const end = 1_796_040_000;
+  const views = {
+    1: { timeframe: "5m" as const, from: end - 20 * 300, to: end, priceRange: { min: 90, max: 150 } },
+    2: { timeframe: "1h" as const, from: end - 20 * 3600, to: end, priceRange: { min: 900, max: 1500 } },
+  };
+  const pins = [{ instrumentId: 1, color: "#cc3366" }, { instrumentId: 2, color: "#123456" }];
+  const fixture = await chartFixture(page, { revision: 7, selectedInstrumentId: 1, views, pins, indicators: [savedRsi("switch-rsi", 14)], rsiPanelRatio: 0.25 });
+  let releaseHistory!: () => void; let releaseIndicator!: () => void;
+  const historyGate = new Promise<void>((resolve) => { releaseHistory = resolve; });
+  const indicatorGate = new Promise<void>((resolve) => { releaseIndicator = resolve; });
+  let historyHeld = false; let indicatorHeld = false; let historyReleased = false; let indicatorReleased = false;
+  const reads: { id: number; tf: string; from: number; to: number }[] = [];
+  await page.route("**/v1/chart/bars?*", async (route) => {
+    const query = new URL(route.request().url()).searchParams;
+    const id = Number(query.get("instrumentId")); const tf = query.get("timeframe")!;
+    const from = query.has("from") ? Number(query.get("from")) : end - 60;
+    const to = query.has("to") ? Number(query.get("to")) : end;
+    reads.push({ id, tf, from, to });
+    const hold = id === 1 && !historyHeld;
+    if (hold) { historyHeld = true; await historyGate; }
+    const price = id === 1 ? (hold ? 111 : 121) : 1121;
+    const bars = Array.from({ length: distance(from, to, tf) }, (_, i) => ({ openAt: shift(from, tf, i), closeAt: shift(from, tf, i + 1), open: String(price), high: String(price + 2), low: String(price - 1), close: String(price + 1), volume: "10", turnover: "1000" }));
+    try { await route.fulfill({ json: { bars, from, to, latestAnchor: { closeAt: end }, nextCursor: null, coverage: { status: "observed_only" } } }); }
+    finally { if (hold) historyReleased = true; }
+  });
+  await page.route("**/v1/chart/indicator-requests", async (route) => {
+    const { scope, instances } = route.request().postDataJSON() as { scope: IndicatorScope; instances: IndicatorComputation[] };
+    const hold = scope.instrumentId === 2 && !indicatorHeld;
+    if (hold) { indicatorHeld = true; await indicatorGate; }
+    const result = chartIndicatorResponseFixture(scope, instances);
+    for (const item of result.instances) for (const point of item.values) if (point.value !== null) point.value = scope.instrumentId === 1 ? "31.12345678" : hold ? "91.12345678" : "61.12345678";
+    try { await route.fulfill({ json: result }); } finally { if (hold) indicatorReleased = true; }
+  });
+  const sidebar = page.getByRole("complementary", { name: "Закреплённые инструменты" });
+  const open = (id: number) => sidebar.getByRole("button", { name: id === 1 ? "Открыть BTCUSDT, bybit" : "Открыть ETHUSDT, other" }).click();
+  const stroke = plot(page).locator("svg[data-chart-rsi] path");
+  const canvas = plot(page).locator("canvas").first();
+  const hover = async (price: number) => {
+    await expect.poll(async () => (await canvasPixels(page)).green).toBeGreaterThan(100);
+    const box = (await canvas.boundingBox())!;
+    await page.mouse.move(box.x + box.width / 2, box.y + 80);
+    await expect(page.getByLabel("Свеча под курсором")).toContainText(`O ${price} `);
+  };
+  try {
+    await page.goto("/chart"); await expect.poll(() => historyHeld).toBe(true);
+    await open(2); await expect(plot(page)).toHaveAttribute("aria-label", /ETHUSDT, other, 1h$/);
+    await expect.poll(() => indicatorHeld).toBe(true); await hover(1121);
+    await open(1); await expect(plot(page)).toHaveAttribute("aria-label", /BTCUSDT, bybit, 5m$/);
+    await expect(stroke).toHaveAttribute("d", /31\.12345678/); await hover(121);
+    releaseHistory(); releaseIndicator();
+    await expect.poll(() => historyReleased && indicatorReleased).toBe(true);
+    await hover(121); await expect(stroke).toHaveAttribute("d", /31\.12345678/);
+    await open(2); await expect(stroke).toHaveAttribute("d", /61\.12345678/); await hover(1121);
+    await expect.poll(() => fixture.workspace().selectedInstrumentId).toBe(2);
+    expect(fixture.workspace().views).toEqual(views); expect(fixture.workspace().pins).toEqual(pins);
+    const before = reads.length;
+    await page.reload(); await expect(plot(page)).toHaveAttribute("aria-label", /ETHUSDT, other, 1h$/);
+    await expect(stroke).toHaveAttribute("d", /61\.12345678/); await hover(1121);
+    expect(reads.slice(before)[0]).toEqual({ id: 2, tf: "1h", from: views[2].from, to: views[2].to });
+    expect(fixture.workspace().views).toEqual(views); expect(fixture.workspace().pins).toEqual(pins);
+    expect(fixture.errors).toEqual([]);
+  } finally { releaseHistory(); releaseIndicator(); }
+});
+
 test("visible save retry, conflict reload without stale replay, and mobile watchlist", async ({ page }) => {
   await page.setViewportSize({ width: 375, height: 812 });
   const fixture = await chartFixture(page);
