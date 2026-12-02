@@ -100,7 +100,10 @@ describe("chart workspace addressed revision writer", () => {
     expect(indicators[0]!.presentation.color).toBe("#aBc");
     const divergence: ChartIndicator = { computation: { instanceId: "div:one", definitionId: "rsi-divergence", version: 1, params: { length: 14, leftBars: 3, rightBars: 2, maxLag: 1, maxDistance: 60, minMultiplicity: 2 } }, visible: true,
       presentation: { color: "#7e57c2", width: 1, lineStyle: "solid", overbought: 70, oversold: 30, bullishColor: "#22c55e", bearishColor: "#ef4444", bullishOpacity: 16, bearishOpacity: 16 } };
-    expect(parseChartWorkspace({ ...fresh(), indicators: [divergence] }).indicators).toEqual([divergence]);
+    const updated = { ...divergence, computation: { ...divergence.computation, version: 2 } };
+    expect(parseChartWorkspace({ ...fresh(), indicators: [divergence] }).indicators).toEqual([updated]);
+    expect(parseChartWorkspace({ ...fresh(), indicators: [updated] }).indicators).toEqual([updated]);
+    expect(divergence.computation.version).toBe(1);
     const invalid = structuredClone(divergence); invalid.presentation.bullishOpacity = 101;
     expect(() => parseChartWorkspace({ ...fresh(), indicators: [invalid] })).toThrow();
   });

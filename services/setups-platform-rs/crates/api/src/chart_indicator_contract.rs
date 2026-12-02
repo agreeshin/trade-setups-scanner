@@ -192,7 +192,7 @@ impl Request {
                     version, params, ..
                 } => *version == 1 && (1..=10_080).contains(&params.length),
                 Instance::Divergence { version, params, .. } => {
-                    *version == 1
+                    matches!(*version, 1 | 2)
                         && (1..=10_080).contains(&params.length)
                         && (1..=256).contains(&params.left_bars)
                         && (1..=256).contains(&params.right_bars)

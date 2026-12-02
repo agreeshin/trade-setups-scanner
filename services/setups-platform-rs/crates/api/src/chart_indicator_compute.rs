@@ -5,7 +5,7 @@ use super::{
     source::{Prepared, hex},
 };
 use setups_indicators::{
-    Divergence, DivergenceParams, GapReason, PivotHighRay, PivotLimits, PivotParams, Ray,
+    VersionedDivergence, DivergenceParams, GapReason, PivotHighRay, PivotLimits, PivotParams, Ray,
     RayEvent, RsiInput, RsiParams, RsiWilder, ScheduledPivotHighRay,
 };
 use std::{collections::BTreeMap, sync::Arc};
@@ -21,6 +21,7 @@ pub struct PivotHistory {
 
 pub struct DivergenceHistory {
     manifest_id: String,
+    version: u16,
     params: DivergenceParameters,
     quality: Readiness,
     zones: Vec<setups_indicators::DivergenceZone>,
@@ -71,8 +72,8 @@ pub async fn calculate(
     match instance {
         Instance::Rsi { params, .. } => rsi(instance.clone(), *params, scope, input).await,
         Instance::Pivot { params, .. } => pivot(state, instance.clone(), *params, scope, input).await,
-        Instance::Divergence { params, .. } => {
-            divergence(state, instance.clone(), *params, scope, input).await
+        Instance::Divergence { params, version, .. } => {
+            divergence(state, instance.clone(), *version, *params, scope, input).await
         }
     }
 }
@@ -130,6 +131,7 @@ async fn rsi(
 async fn divergence(
     state: &ChartState,
     instance: Instance,
+    version: u16,
     params: DivergenceParameters,
     scope: &Scope,
     input: &Prepared,
@@ -141,7 +143,7 @@ async fn divergence(
         .await
         .as_ref()
         .filter(|history| {
-            history.manifest_id == input.manifest.id && history.params == params
+            history.manifest_id == input.manifest.id && history.params == params && history.version == version
         })
         .cloned();
     if let Some(history) = cached {
@@ -156,7 +158,7 @@ async fn divergence(
         max_distance: params.max_distance,
         min_multiplicity: params.min_multiplicity,
     };
-    let mut run = Divergence::new(input.identity(), core_params).map_err(core_error)?;
+    let mut run = VersionedDivergence::new(version, input.identity(), core_params).map_err(core_error)?;
     let mut zones = Vec::new();
     let mut quality = Readiness::Warmup {
         observed: 0,
@@ -185,6 +187,7 @@ async fn divergence(
     }
     let history = Arc::new(DivergenceHistory {
         manifest_id: input.manifest.id.clone(),
+        version,
         params,
         quality: quality.clone(),
         zones,

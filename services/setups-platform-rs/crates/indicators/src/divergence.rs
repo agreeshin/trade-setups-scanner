@@ -621,6 +621,37 @@ pub struct DivergenceSweep {
     locals: Vec<(u32, LocalState)>,
 }
 
+pub enum VersionedDivergence {
+    Peaks(Divergence),
+    Waves(crate::WaveDivergence),
+}
+
+impl VersionedDivergence {
+    pub fn new(version: u16, identity: Identity, params: DivergenceParams) -> Result<Self, Error> {
+        match version {
+            1 => Divergence::new(identity, params).map(Self::Peaks),
+            2 => crate::WaveDivergence::new(identity, params).map(Self::Waves),
+            _ => Err(Error::InvalidParams),
+        }
+    }
+    pub fn step(&mut self, open_at: i64, close_at: i64, input: Option<(Fixed, Fixed, Fixed)>) -> Result<DivergenceFrame, Error> {
+        match self {
+            Self::Peaks(run) => run.step(open_at, close_at, input),
+            Self::Waves(run) => run.step(open_at, close_at, input),
+        }
+    }
+    pub fn encode_checkpoint(&self) -> Result<Vec<u8>, Error> {
+        match self { Self::Peaks(run) => run.encode_checkpoint(), Self::Waves(run) => run.encode_checkpoint() }
+    }
+    pub fn from_checkpoint(version: u16, bytes: &[u8], identity: &Identity, params: DivergenceParams) -> Result<Self, Error> {
+        match version {
+            1 => Divergence::from_checkpoint(bytes, identity, params).map(Self::Peaks),
+            2 => crate::WaveDivergence::from_checkpoint(bytes, identity, params).map(Self::Waves),
+            _ => Err(Error::InvalidParams),
+        }
+    }
+}
+
 impl DivergenceSweep {
     pub fn new(
         identity: Identity,

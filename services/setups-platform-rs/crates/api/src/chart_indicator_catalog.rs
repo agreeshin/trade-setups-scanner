@@ -190,7 +190,7 @@ pub fn catalog() -> Catalog {
             },
             Definition {
                 id: "rsi-divergence",
-                version: 1,
+                version: 2,
                 parameters: vec![
                     parameter("length", 14),
                     Parameter { name: "leftBars", kind: "integer", default: 3, minimum: 1, maximum: 256 },

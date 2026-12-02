@@ -19,22 +19,29 @@ fn identity() -> Identity {
 fn rsi_divergence_engine_recovers_from_compatible_checkpoint_on_every_prefix() {
     let params = DivergenceParams::default();
     let source_bars = bars(80);
-    let mut reference = RsiDivergenceEngine::new(&identity(), params).unwrap();
-    let expected = source_bars
-        .iter()
-        .map(|bar| reference.step(bar).unwrap())
-        .collect::<Vec<_>>();
+    for version in [1, 2] {
+        let mut reference = RsiDivergenceEngine::new(version, &identity(), params).unwrap();
+        let expected = source_bars
+            .iter()
+            .map(|bar| reference.step(bar).unwrap())
+            .collect::<Vec<_>>();
 
-    for split in 0..=source_bars.len() {
-        let mut prefix = RsiDivergenceEngine::new(&identity(), params).unwrap();
-        for bar in &source_bars[..split] {
-            prefix.step(bar).unwrap();
-        }
-        let checkpoint = prefix.encode_checkpoint().unwrap();
-        let mut resumed =
-            RsiDivergenceEngine::from_checkpoint(&checkpoint, &identity(), params).unwrap();
-        for (index, bar) in source_bars.iter().enumerate().skip(split) {
-            assert_eq!(resumed.step(bar).unwrap(), expected[index]);
+        for split in 0..=source_bars.len() {
+            let mut prefix = RsiDivergenceEngine::new(version, &identity(), params).unwrap();
+            for bar in &source_bars[..split] {
+                prefix.step(bar).unwrap();
+            }
+            let checkpoint = prefix.encode_checkpoint().unwrap();
+            let mut resumed =
+                RsiDivergenceEngine::from_checkpoint(version, &checkpoint, &identity(), params)
+                    .unwrap();
+            assert!(
+                RsiDivergenceEngine::from_checkpoint(3 - version, &checkpoint, &identity(), params)
+                    .is_err()
+            );
+            for (index, bar) in source_bars.iter().enumerate().skip(split) {
+                assert_eq!(resumed.step(bar).unwrap(), expected[index]);
+            }
         }
     }
 }
@@ -42,7 +49,7 @@ fn rsi_divergence_engine_recovers_from_compatible_checkpoint_on_every_prefix() {
 #[test]
 fn rsi_divergence_engine_rejects_missing_or_non_closed_real_ohlc() {
     let params = DivergenceParams::default();
-    let mut engine = RsiDivergenceEngine::new(&identity(), params).unwrap();
+    let mut engine = RsiDivergenceEngine::new(1, &identity(), params).unwrap();
     let mut bad = bars(1);
     bad[0].high = Fixed::ZERO;
     assert!(matches!(
@@ -53,7 +60,7 @@ fn rsi_divergence_engine_rejects_missing_or_non_closed_real_ohlc() {
     ));
     let mut non_closed = bars(1);
     non_closed[0].close_time_unix += 1;
-    let mut engine = RsiDivergenceEngine::new(&identity(), params).unwrap();
+    let mut engine = RsiDivergenceEngine::new(1, &identity(), params).unwrap();
     assert!(matches!(
         engine.step(&non_closed[0]),
         Err(ReplayRunError::Indicator(
@@ -89,6 +96,7 @@ async fn divergence_replay_matches_core_on_real_closed_ohlc() {
     let result = setups_replay::divergence_replay_run(
         &source,
         DivergenceRunOptions {
+            version: 1,
             identity: &identity(),
             params,
             from_unix: 0,
@@ -101,7 +109,7 @@ async fn divergence_replay_matches_core_on_real_closed_ohlc() {
     .unwrap();
 
     let mut core = Divergence::new(identity(), params).unwrap();
-    let mut shared_engine = RsiDivergenceEngine::new(&identity(), params).unwrap();
+    let mut shared_engine = RsiDivergenceEngine::new(1, &identity(), params).unwrap();
     let mut expected = Vec::with_capacity(source_bars.len());
     for bar in &source_bars {
         let frame = core
@@ -142,6 +150,7 @@ async fn divergence_replay_reads_paginated_real_ohlc_once() {
         DivergenceRunOptions {
             identity: &identity(),
             params: DivergenceParams::default(),
+            version: 2,
             from_unix: 0,
             to_unix: 12 * 60,
             warmup_unix: Some(0),
@@ -163,6 +172,7 @@ async fn divergence_replay_rejects_non_minute_boundary() {
         DivergenceRunOptions {
             identity: &identity(),
             params: DivergenceParams::default(),
+            version: 2,
             from_unix: 1,
             to_unix: 60,
             warmup_unix: Some(0),
@@ -182,6 +192,7 @@ async fn divergence_replay_rejects_backward_warmup() {
         DivergenceRunOptions {
             identity: &identity(),
             params: DivergenceParams::default(),
+            version: 2,
             from_unix: 0,
             to_unix: 60,
             warmup_unix: Some(60),

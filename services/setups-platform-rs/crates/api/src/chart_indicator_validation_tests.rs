@@ -101,7 +101,7 @@ async fn divergence_defaults_are_valid_and_bounds_are_rejected_before_source_io(
             "{instance}"
         );
     }
-    invalid["version"] = json!(2);
+    invalid["version"] = json!(3);
     assert_eq!(
         request(&f, body("1m", 0, 60, 60, vec![invalid])).await.0,
         StatusCode::BAD_REQUEST

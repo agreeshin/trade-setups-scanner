@@ -8,7 +8,7 @@ export type IndicatorId = "pivot-high-ray" | "rsi-wilder" | "rsi-divergence";
 export type IndicatorLineStyle = "solid" | "dashed" | "dotted";
 export type IndicatorComputation = { instanceId: string; definitionId: "pivot-high-ray"; version: 1 | 2; params: { leftMinutes: number; rightMinutes: number; confirmationMinutes?: number } }
   | { instanceId: string; definitionId: "rsi-wilder"; version: 1; params: { length: number } }
-  | { instanceId: string; definitionId: "rsi-divergence"; version: 1; params: DivergenceParams };
+  | { instanceId: string; definitionId: "rsi-divergence"; version: 1 | 2; params: DivergenceParams };
 export type DivergenceParams = { length: number; leftBars: number; rightBars: number; maxLag: number; maxDistance: number; minMultiplicity: number };
 export interface IndicatorPresentation extends Partial<DivergencePresentation> { color: string; width: number; lineStyle: IndicatorLineStyle; overbought: number; oversold: number }
 export interface DivergencePresentation { bullishColor: string; bearishColor: string; bullishOpacity: number; bearishOpacity: number }
@@ -92,7 +92,7 @@ export function parseIndicatorCatalog(raw: unknown): IndicatorCatalog {
     || !integer(raw.limits.maxInstances, 1, MAX_CHART_INDICATORS) || !integer(raw.limits.maxViewportBuckets, 1, 1000)) throw new Error("Неподдерживаемый каталог индикаторов.");
   const definitions: IndicatorDefinition[] = [];
   for (const value of raw.definitions) {
-    if (!record(value) || !["pivot-high-ray", "rsi-wilder", "rsi-divergence"].includes(String(value.id)) || (value.version !== 1 && !(value.id === "pivot-high-ray" && value.version === 2))) continue;
+    if (!record(value) || !["pivot-high-ray", "rsi-wilder", "rsi-divergence"].includes(String(value.id)) || (value.version !== 1 && !(value.id !== "rsi-wilder" && value.version === 2))) continue;
     if (definitions.some((item) => item.id === value.id)) throw new Error("Повтор определения в каталоге индикаторов.");
     const expected = value.id === "pivot-high-ray" ? ["leftMinutes", "rightMinutes", ...(value.version === 2 ? ["confirmationMinutes"] : [])] : value.id === "rsi-wilder" ? ["length"] : ["length", "leftBars", "rightBars", "maxLag", "maxDistance", "minMultiplicity"];
     if (!Array.isArray(value.parameters) || value.parameters.length !== expected.length || !expected.every((name) => Array.isArray(value.parameters) && value.parameters.some((p: unknown) => record(p) && p.name === name))
@@ -122,7 +122,7 @@ export function createChartIndicator(definition: IndicatorDefinition, instanceId
     ? { instanceId, definitionId: definition.id, version: definition.version, params: { leftMinutes: parameter("leftMinutes"), rightMinutes: parameter("rightMinutes"), ...(definition.version === 2 ? { confirmationMinutes: parameter("confirmationMinutes") } : {}) } }
     : definition.id === "rsi-wilder"
       ? { instanceId, definitionId: definition.id, version: 1, params: { length: parameter("length") } }
-      : { instanceId, definitionId: definition.id, version: 1, params: { length: parameter("length"), leftBars: parameter("leftBars"), rightBars: parameter("rightBars"), maxLag: parameter("maxLag"), maxDistance: parameter("maxDistance"), minMultiplicity: parameter("minMultiplicity") } };
+      : { instanceId, definitionId: definition.id, version: definition.version, params: { length: parameter("length"), leftBars: parameter("leftBars"), rightBars: parameter("rightBars"), maxLag: parameter("maxLag"), maxDistance: parameter("maxDistance"), minMultiplicity: parameter("minMultiplicity") } };
   const { color, width, lineStyle, overbought, oversold } = definition.presentationDefaults;
   const presentation = { color, width, lineStyle, overbought: Number(overbought ?? 70), oversold: Number(oversold ?? 30) };
   return { computation, visible: true, presentation: { ...presentation, ...(definition.id === "rsi-divergence" ? { bullishColor: "#22c55e", bearishColor: "#ef4444", bullishOpacity: 16, bearishOpacity: 16 } satisfies DivergencePresentation : {}) } };

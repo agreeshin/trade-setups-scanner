@@ -3,7 +3,7 @@ use setups_detector::PriceVolumeSpikeDetector;
 use setups_detector::quality::{ReplayQuality, ReplayQualityTracker};
 use setups_domain::decimal::DecimalError;
 use setups_domain::{AlgorithmParams, MINUTE_SECONDS, PushStatus, SpikeSetup};
-use setups_indicators::{Divergence, DivergenceFrame, DivergenceParams, Fixed, Identity};
+use setups_indicators::{VersionedDivergence, DivergenceFrame, DivergenceParams, Fixed, Identity};
 
 pub const PAGE_LIMIT: usize = 5000;
 
@@ -227,6 +227,7 @@ pub struct ReplayPageCheckpoint {
 
 #[derive(Clone, Copy)]
 pub struct DivergenceRunOptions<'a> {
+    pub version: u16,
     pub identity: &'a Identity,
     pub params: DivergenceParams,
     pub from_unix: i64,
@@ -243,12 +244,12 @@ pub struct DivergenceRunResult {
 }
 
 pub struct RsiDivergenceEngine {
-    divergence: Divergence,
+    divergence: VersionedDivergence,
 }
 
 impl RsiDivergenceEngine {
-    pub fn new(identity: &Identity, params: DivergenceParams) -> Result<Self, ReplayRunError> {
-        Divergence::new(identity.clone(), params)
+    pub fn new(version: u16, identity: &Identity, params: DivergenceParams) -> Result<Self, ReplayRunError> {
+        VersionedDivergence::new(version, identity.clone(), params)
             .map(|divergence| Self { divergence })
             .map_err(ReplayRunError::Indicator)
     }
@@ -273,12 +274,13 @@ impl RsiDivergenceEngine {
     }
 
     pub fn from_checkpoint(
+        version: u16,
         bytes: &[u8],
         identity: &Identity,
         params: DivergenceParams,
     ) -> Result<Self, ReplayRunError> {
         let divergence =
-            Divergence::from_checkpoint(bytes, identity, params).map_err(ReplayRunError::Indicator)?;
+            VersionedDivergence::from_checkpoint(version, bytes, identity, params).map_err(ReplayRunError::Indicator)?;
         Ok(Self { divergence })
     }
 }
@@ -296,7 +298,7 @@ pub async fn divergence_replay_run<S: OhlcSource>(
     if warmup_unix != options.identity.canonical_start || warmup_unix > options.from_unix {
         return Err(ReplayRunError::InvalidRange);
     }
-    let mut engine = RsiDivergenceEngine::new(options.identity, options.params)?;
+    let mut engine = RsiDivergenceEngine::new(options.version, options.identity, options.params)?;
     let mut frames = Vec::new();
     let mut cursor = None;
     let mut last_processed_unix = None;

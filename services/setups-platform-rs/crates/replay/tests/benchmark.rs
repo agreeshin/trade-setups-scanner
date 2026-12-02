@@ -49,7 +49,7 @@ fn rsi_divergence_min_sweep_measures_engine_throughput() {
     let started = Instant::now();
     let mut outputs = Vec::with_capacity(variants.len());
     for params in variants {
-        let mut engine = RsiDivergenceEngine::new(&identity(), params).unwrap();
+        let mut engine = RsiDivergenceEngine::new(1, &identity(), params).unwrap();
         let mut frames = Vec::with_capacity(source.len());
         for bar in &source {
             frames.push(engine.step(bar).unwrap());
@@ -89,4 +89,21 @@ fn rsi_divergence_min_sweep_measures_engine_throughput() {
         elapsed.as_secs_f64(),
         shared_started.elapsed().as_secs_f64()
     );
+}
+
+#[test]
+fn wave_divergence_v2_measures_three_thresholds_without_retaining_frames() {
+    let source = bars(100_000);
+    let start = Instant::now();
+    let mut processed = 0;
+    for min_multiplicity in [1, 2, 3] {
+        let params = DivergenceParams { min_multiplicity, ..DivergenceParams::default() };
+        let mut engine = RsiDivergenceEngine::new(2, &identity(), params).unwrap();
+        for bar in &source {
+            std::hint::black_box(engine.step(bar).unwrap());
+            processed += 1;
+        }
+    }
+    assert_eq!(processed, 300_000);
+    eprintln!("v2: 100000 synthetic closed bars x 3 independent thresholds, {:.3}s", start.elapsed().as_secs_f64());
 }

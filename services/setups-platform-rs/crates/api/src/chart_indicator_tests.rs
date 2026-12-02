@@ -272,10 +272,39 @@ async fn rsi_divergence_uses_actual_ohlc_and_projects_zones() {
         response["instances"][0]["zones"]
     );
     assert!(Arc::ptr_eq(&history,f.state.indicator_divergence_history.lock().await.as_ref().unwrap()));
+    div["version"] = json!(2);
+    let (status, mixed) = request(&f, body("1m", start, to, to, vec![div, divergence()])).await;
+    assert_eq!(status, StatusCode::OK, "{mixed}");
+    assert_eq!(mixed["instances"][0]["zones"], json!([]));
+    assert_eq!(mixed["instances"][1]["zones"], response["instances"][0]["zones"]);
 }
 
 #[path = "chart_indicator_cases.rs"]
 mod cases;
+
+#[tokio::test]
+async fn wave_divergence_http_confirms_fight_at_close_on_real_hourly_hlc() {
+    let rows = include_str!("../../indicators/tests/rsi-waves-market.tsv").lines()
+        .filter_map(|line| {
+            let mut fields = line.split('\t');
+            if fields.next()? != "FIGHTUSDT" { return None; }
+            let at = fields.next()?.parse::<i64>().unwrap();
+            if at < 1795752000 { return None; }
+            let (high, low, close) = (fields.next()?, fields.next()?, fields.next()?);
+            let mut row = aggregate(at, at + 3600, "1h", close);
+            row["candle"]["high"] = json!(high); row["candle"]["low"] = json!(low);
+            Some(row)
+        }).collect();
+    let f = fixture(vec![candle(1795752000, "1", "1")], rows, 1795752000).await;
+    let to = 1796094000;
+    let (status, data) = request(&f, body("1h", 1795910400, to, to, vec![json!({"definitionId":"rsi-divergence","version":2,"instanceId":"waves"})])).await;
+    assert_eq!(status, StatusCode::OK, "{data}");
+    let zones = data["instances"][0]["zones"].as_array().unwrap();
+    assert_eq!(zones.len(), 1, "{zones:?}");
+    assert_eq!(zones[0]["direction"], "bearish");
+    assert_eq!(zones[0]["startAt"], 1796072400);
+    assert_eq!(zones[0]["endAt"], to);
+}
 #[path = "chart_indicator_geometry_tests.rs"]
 mod geometry;
 #[path = "chart_indicator_validation_tests.rs"]

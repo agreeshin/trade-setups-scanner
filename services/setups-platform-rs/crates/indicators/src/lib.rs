@@ -7,6 +7,7 @@
 
 mod checkpoint;
 mod divergence;
+mod wave_divergence;
 mod fixed;
 mod pivot;
 mod rsi;
@@ -14,6 +15,8 @@ mod timeframe;
 
 pub use checkpoint::MAX_CHECKPOINT_BYTES;
 pub use divergence::{Divergence, DivergenceSweep, DivergenceParams, DivergenceZone, Direction, DivergenceEnd, Anchor, DivergenceFrame};
+pub use wave_divergence::WaveDivergence;
+pub use divergence::VersionedDivergence;
 pub use fixed::Fixed;
 pub use pivot::{PivotFrame, PivotHighRay, PivotLimits, PivotParams, Ray, RayEvent, RayId, ScheduledPivotHighRay};
 pub use rsi::{RsiFrame, RsiInput, RsiParams, RsiWilder};

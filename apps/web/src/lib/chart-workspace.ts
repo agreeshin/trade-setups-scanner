@@ -36,7 +36,7 @@ function parseWorkspaceIndicators(value: unknown): ChartIndicator[] {
       || !record(indicator.presentation)) throw invalidIndicators();
     const computation = indicator.computation; const style = indicator.presentation;
     if (typeof computation.instanceId !== "string" || !/^[A-Za-z0-9_.:-]{1,128}$/.test(computation.instanceId) || ids.has(computation.instanceId)
-      || (computation.version !== 1 && !(computation.definitionId === "pivot-high-ray" && computation.version === 2)) || !record(computation.params)) throw invalidIndicators();
+      || (computation.version !== 1 && !(computation.definitionId !== "rsi-wilder" && computation.version === 2)) || !record(computation.params)) throw invalidIndicators();
     const params = computation.params;
     if (computation.definitionId === "pivot-high-ray") {
       if (!keys(params, ["leftMinutes", "rightMinutes", ...(computation.version === 2 ? ["confirmationMinutes"] : [])]) || !integer(params.leftMinutes, 1, 10080) || !integer(params.rightMinutes, 1, 10080) || (computation.version === 2 && !integer(params.confirmationMinutes, 1, 1440))) throw invalidIndicators();
@@ -58,7 +58,9 @@ function parseWorkspaceIndicators(value: unknown): ChartIndicator[] {
   }
   if (new TextEncoder().encode(JSON.stringify(value)).byteLength > MAX_WORKSPACE_INDICATORS_BYTES) throw invalidIndicators();
   // Keep the queued/fetched bounded snapshot independent of dialog mutations.
-  return structuredClone(value) as ChartIndicator[];
+  const snapshot = structuredClone(value) as ChartIndicator[];
+  for (const { computation } of snapshot) if (computation.definitionId === "rsi-divergence") computation.version = 2;
+  return snapshot;
 }
 function parseRsiPanelRatio(value: unknown): number {
   if (typeof value !== "number" || !Number.isFinite(value) || value < MIN_RSI_PANEL_RATIO || value > MAX_RSI_PANEL_RATIO) throw new Error("Некорректная высота панели RSI · invalid_chart_rsi_panel_ratio.");

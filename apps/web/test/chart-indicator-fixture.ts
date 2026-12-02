@@ -17,7 +17,7 @@ export const chartIndicatorCatalogFixture = {
     { id: "rsi-wilder", version: 1, parameters: [{ name: "length", kind: "integer", default: 14, minimum: 1, maximum: 10080 }],
       input: { timeframe: "chart_timeframe", chartTimeframes: CHART_TIMEFRAMES }, outputs: [{ name: "rsi", availability: "implemented", reason: null }, { name: "divergences", availability: "unavailable", reason: "not_implemented" }, { name: "bollinger-bands", availability: "unavailable", reason: "not_implemented" }],
       presentationDefaults: { color: "#7e57c2", width: 1, lineStyle: "solid", overbought: "70", oversold: "30" } },
-    { id: "rsi-divergence", version: 1, parameters: [
+    { id: "rsi-divergence", version: 2, parameters: [
       { name: "length", kind: "integer", default: 14, minimum: 1, maximum: 10080 },
       { name: "leftBars", kind: "integer", default: 3, minimum: 1, maximum: 256 },
       { name: "rightBars", kind: "integer", default: 2, minimum: 1, maximum: 256 },
@@ -30,7 +30,7 @@ export const chartIndicatorCatalogFixture = {
 };
 export const pivotComputation = { instanceId: "pivot-1", definitionId: "pivot-high-ray", version: 1, params: { leftMinutes: 720, rightMinutes: 720 } } satisfies IndicatorComputation;
 export const rsiComputation = { instanceId: "rsi-1", definitionId: "rsi-wilder", version: 1, params: { length: 14 } } satisfies IndicatorComputation;
-export const divergenceComputation = { instanceId: "divergence-1", definitionId: "rsi-divergence", version: 1, params: { length: 14, leftBars: 3, rightBars: 2, maxLag: 1, maxDistance: 60, minMultiplicity: 2 } } satisfies IndicatorComputation;
+export const divergenceComputation = { instanceId: "divergence-1", definitionId: "rsi-divergence", version: 2, params: { length: 14, leftBars: 3, rightBars: 2, maxLag: 1, maxDistance: 60, minMultiplicity: 2 } } satisfies IndicatorComputation;
 /** Literal server-output fixture. No RSI formula or ray-end detector in browser fixtures. */
 export function chartIndicatorResponseFixture(scope: IndicatorScope, instances: readonly IndicatorComputation[]): IndicatorResponse & { status: "complete"; nextCursor: null } {
   return { status: "complete", nextCursor: null, scope, instances: instances.map((instance): IndicatorResult => {

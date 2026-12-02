@@ -46,7 +46,7 @@ it("adds RSI-divergence with exact v1 defaults and display-only zone styling", a
   const { user, dialog } = await open();
   await user.click(within(dialog).getByRole("button", { name: "Добавить RSI-дивергенция" }));
   expect(settings()).toHaveLength(1);
-  expect(settings()[0]!.computation).toMatchObject({ definitionId: "rsi-divergence", version: 1, params: { length: 14, leftBars: 3, rightBars: 2, maxLag: 1, maxDistance: 60, minMultiplicity: 2 } });
+  expect(settings()[0]!.computation).toMatchObject({ definitionId: "rsi-divergence", version: 2, params: { length: 14, leftBars: 3, rightBars: 2, maxLag: 1, maxDistance: 60, minMultiplicity: 2 } });
   const first = within(dialog).getByRole("region", { name: "RSI-дивергенция 1" });
   expect(within(first).getByLabelText("Слева, свечей")).toHaveValue(3);
   expect(within(first).getByLabelText("Допуск, свечей")).toHaveValue(1);
