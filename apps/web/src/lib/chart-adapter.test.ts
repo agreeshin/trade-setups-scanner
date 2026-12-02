@@ -581,7 +581,7 @@ describe("bounded chart adapter scheduling", () => {
   });
 });
 
-const indicatorSetting = (id: "pivot-high-ray" | "rsi-wilder") => createChartIndicator(parseIndicatorCatalog(chartIndicatorCatalogFixture).definitions.find((item) => item.id === id)!, `${id}-instance`);
+const indicatorSetting = (id: "pivot-high-ray" | "rsi-wilder" | "rsi-divergence") => createChartIndicator(parseIndicatorCatalog(chartIndicatorCatalogFixture).definitions.find((item) => item.id === id)!, `${id}-instance`);
 function indicatorTransport(post?: (body: { scope: IndicatorScope; instances: IndicatorComputation[] }, init: RequestInit) => Promise<Response>, latest?: (init: RequestInit) => Promise<Response>) {
   const requests: { scope: IndicatorScope; instances: IndicatorComputation[] }[] = [];
   vi.stubGlobal("fetch", vi.fn((url: string, init?: RequestInit) => {
@@ -690,5 +690,17 @@ describe("indicators share the committed navigation plan but not candle failures
     down(); engine.move({ from: -2, to: 1 }); window.dispatchEvent(new MouseEvent("pointerup")); await tick(0);
     expect(requests.filter((request) => request.instances[0]?.definitionId === "rsi-wilder").at(-1)?.scope.to).toBe(60_000);
     expect(layer.update.mock.calls.at(-1)![1]?.instances.some((entry) => entry.instance.definitionId === "rsi-wilder" && entry.values.length >= 4)).toBe(true);
+  });
+  it("merges RSI-divergence zones across paged indicator windows", async () => {
+    const requests = indicatorTransport(); remount({ initialView: { from: 60_000, to: 60_000 + 1100 * 60, priceRange: null } });
+    adapter.setIndicators([indicatorSetting("rsi-divergence")]); await tick(0);
+    expect(requests).toHaveLength(2);
+    const responses = layer.update.mock.calls.map(([, response]) => response).filter(Boolean);
+    const zones = responses.at(-1)!.instances[0]!.zones!.map((zone) => zone.id);
+    expect(zones).toContain("saved-zone-1");
+    expect(zones).toContain("saved-zone-2");
+    down(); engine.move({ from: -20, to: -1 }); window.dispatchEvent(new MouseEvent("pointerup")); await tick(0);
+    expect(requests.filter((request) => request.instances[0]?.definitionId === "rsi-divergence").at(-1)?.scope.to).toBeLessThan(60_000 + 1000 * 60);
+    expect(layer.update.mock.calls.at(-1)![1]?.instances[0]!.zones!.length).toBeGreaterThanOrEqual(2);
   });
 });

@@ -33,7 +33,7 @@ function parseWorkspaceIndicators(value: unknown): ChartIndicator[] {
   for (const indicator of value as unknown[]) {
     if (!record(indicator) || !keys(indicator, ["computation", "visible", "presentation"]) || typeof indicator.visible !== "boolean"
       || !record(indicator.computation) || !keys(indicator.computation, ["instanceId", "definitionId", "version", "params"])
-      || !record(indicator.presentation) || !keys(indicator.presentation, ["color", "width", "lineStyle", "overbought", "oversold"])) throw invalidIndicators();
+      || !record(indicator.presentation)) throw invalidIndicators();
     const computation = indicator.computation; const style = indicator.presentation;
     if (typeof computation.instanceId !== "string" || !/^[A-Za-z0-9_.:-]{1,128}$/.test(computation.instanceId) || ids.has(computation.instanceId)
       || (computation.version !== 1 && !(computation.definitionId === "pivot-high-ray" && computation.version === 2)) || !record(computation.params)) throw invalidIndicators();
@@ -42,10 +42,18 @@ function parseWorkspaceIndicators(value: unknown): ChartIndicator[] {
       if (!keys(params, ["leftMinutes", "rightMinutes", ...(computation.version === 2 ? ["confirmationMinutes"] : [])]) || !integer(params.leftMinutes, 1, 10080) || !integer(params.rightMinutes, 1, 10080) || (computation.version === 2 && !integer(params.confirmationMinutes, 1, 1440))) throw invalidIndicators();
     } else if (computation.definitionId === "rsi-wilder") {
       if (!keys(params, ["length"]) || !integer(params.length, 1, 10080)) throw invalidIndicators();
+    } else if (computation.definitionId === "rsi-divergence") {
+      if (!keys(params, ["length", "leftBars", "rightBars", "maxLag", "maxDistance", "minMultiplicity"])
+        || !integer(params.length, 1, 10080) || !integer(params.leftBars, 1, 256) || !integer(params.rightBars, 1, 256)
+        || !integer(params.maxLag, 0, 8) || !integer(params.maxDistance, 1, 10080) || !integer(params.minMultiplicity, 1, 32)) throw invalidIndicators();
     } else throw invalidIndicators();
     if (typeof style.color !== "string" || !indicatorColor(style.color) || !integer(style.width, 1, 5) || typeof style.lineStyle !== "string" || !["solid", "dashed", "dotted"].includes(style.lineStyle)
       || typeof style.oversold !== "number" || typeof style.overbought !== "number" || !Number.isFinite(style.oversold) || !Number.isFinite(style.overbought)
       || style.oversold < 0 || style.overbought > 100 || style.oversold >= style.overbought) throw invalidIndicators();
+    if (computation.definitionId === "rsi-divergence") {
+      if (!keys(style, ["color", "width", "lineStyle", "overbought", "oversold", "bullishColor", "bearishColor", "bullishOpacity", "bearishOpacity"])
+        || typeof style.bullishColor !== "string" || typeof style.bearishColor !== "string" || !indicatorColor(style.bullishColor) || !indicatorColor(style.bearishColor) || !integer(style.bullishOpacity, 0, 100) || !integer(style.bearishOpacity, 0, 100)) throw invalidIndicators();
+    } else if (!keys(style, ["color", "width", "lineStyle", "overbought", "oversold"])) throw invalidIndicators();
     ids.add(computation.instanceId);
   }
   if (new TextEncoder().encode(JSON.stringify(value)).byteLength > MAX_WORKSPACE_INDICATORS_BYTES) throw invalidIndicators();

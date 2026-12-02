@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import type { IChartApi, ISeriesApi, ISeriesPrimitive, SeriesAttachedParameter } from "lightweight-charts";
-import { chartIndicatorCatalogFixture, chartIndicatorResponseFixture, pivotComputation, rsiComputation } from "../../test/chart-indicator-fixture";
-import { ChartIndicatorRenderer, ChartRayPrimitive, ChartRsiPrimitive, indicatorTimeCoordinate } from "./chart-indicator-renderer";
+import { chartIndicatorCatalogFixture, chartIndicatorResponseFixture, divergenceComputation, pivotComputation, rsiComputation } from "../../test/chart-indicator-fixture";
+import { ChartDivergencePrimitive, ChartIndicatorRenderer, ChartRayPrimitive, ChartRsiPrimitive, indicatorTimeCoordinate } from "./chart-indicator-renderer";
 import { createChartIndicator, parseIndicatorCatalog, type IndicatorScope, type IndicatorValue } from "./chart-indicators";
 
 function fixture() {
@@ -49,7 +49,7 @@ function svgPane() {
   return { table, row, host, base: host.children[0] as HTMLCanvasElement, top: host.children[1] as HTMLCanvasElement };
 }
 const scope: IndicatorScope = { instrumentId: 7, timeframe: "5m", from: 60_000, to: 61_200, asOf: 61_800 };
-const config = (id: "pivot-high-ray" | "rsi-wilder", instanceId: string) => createChartIndicator(parseIndicatorCatalog(chartIndicatorCatalogFixture).definitions.find((item) => item.id === id)!, instanceId);
+const config = (id: "pivot-high-ray" | "rsi-wilder" | "rsi-divergence", instanceId: string) => createChartIndicator(parseIndicatorCatalog(chartIndicatorCatalogFixture).definitions.find((item) => item.id === id)!, instanceId);
 
 describe("bounded indicator Canvas primitives", () => {
   it("shades the neutral band and only contiguous out-of-zone segments at exact crossings", () => {
@@ -72,6 +72,25 @@ describe("bounded indicator Canvas primitives", () => {
     expect(f.scale.logicalToCoordinate.mock.calls.every(([logical]) => Number.isInteger(logical))).toBe(true);
     expect(f.actualChart.addSeries).not.toHaveBeenCalled(); expect(f.actualCandles.setData).not.toHaveBeenCalled(); expect(f.actualCandles.createPriceLine).not.toHaveBeenCalled();
     expect(primitive.hitTest(15, 70)?.externalId).toBe("pivot-1/ray"); expect(primitive.describe("pivot-1/ray")).toContain("подтверждён"); expect(primitive.describe("pivot-1/ray")).toContain("известно");
+    layer.dispose(); expect(f.actualCandles.primitives).toHaveLength(0);
+  });
+  it("draws full-height server RSI-divergence bands with independent colors and hover facts", () => {
+    const f = fixture(); const layer = new ChartIndicatorRenderer(f.chart, f.candles, "5m", () => ({ from: 60_000, to: 60_360 }), 0.25, vi.fn(), f.volumes);
+    const setting = config("rsi-divergence", "divergence-1"); setting.presentation = { ...setting.presentation, bullishColor: "#22c55e", bearishColor: "#ef4444", bullishOpacity: 55, bearishOpacity: 65 };
+    const response = chartIndicatorResponseFixture({ ...scope, to: 60_360, asOf: 60_360 }, [divergenceComputation]);
+    response.instances[0]!.zones = [
+      { id: "bear", direction: "bearish", startAt: 60_000, endAt: 60_120, throughAt: 60_060, price: "120.12345678", rsi: "75.12345678", multiplicity: 2, endReason: "broken", anchor: { priceAt: 60_000, rsiAt: 60_000, price: "118.12345678", rsi: "80.12345678" } },
+      { id: "bull", direction: "bullish", startAt: 60_240, endAt: null, throughAt: 60_300, price: "90.12345678", rsi: "30.12345678", multiplicity: 3, endReason: null, anchor: { priceAt: 60_240, rsiAt: 60_240, price: "92.12345678", rsi: "25.12345678" } },
+    ];
+    layer.update([setting], response);
+    const primitive = f.actualCandles.primitives.find(p => p instanceof ChartDivergencePrimitive) as ChartDivergencePrimitive;
+    const { target, context } = canvasTarget(); primitive.draw(target);
+    expect(context.fillRect.mock.calls).toEqual([[10, 0, 4, 200], [18, 0, 2, 200]]);
+    expect(context.fillStyle).toBe("rgba(34, 197, 94, 0.55)");
+    expect(primitive.hitTest(10, 199)?.externalId).toBe("divergence-1/bear");
+    expect(primitive.hitTest(19, 0)?.externalId).toBe("divergence-1/bull");
+    expect(primitive.describe("divergence-1/bull")).toContain("кратность 3");
+    expect(primitive.describe("divergence-1/bull")).toContain("последнее закрытие");
     layer.dispose(); expect(f.actualCandles.primitives).toHaveLength(0);
   });
   it("uses the true calendar-month fraction and clips open ray geometry to its knowledge horizon", () => {

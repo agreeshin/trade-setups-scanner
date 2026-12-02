@@ -1,11 +1,16 @@
 import { LineSeries, LineStyle, version, type IChartApi, type IPriceLine, type IPrimitivePaneRenderer, type ISeriesApi, type ISeriesPrimitive, type Logical, type PrimitiveHoveredItem, type SeriesAttachedParameter, type UTCTimestamp } from "lightweight-charts";
 import type { ChartRange, ChartTimeframe } from "./chart-api";
-import { computationKey, indicatorLineDash, indicatorName, qualityLabel, type ChartIndicator, type IndicatorPresentation, type IndicatorRay, type IndicatorResponse, type IndicatorResult, type IndicatorValue } from "./chart-indicators";
+import { computationKey, indicatorLineDash, indicatorName, qualityLabel, type ChartIndicator, type IndicatorDivergence, type IndicatorPresentation, type IndicatorRay, type IndicatorResponse, type IndicatorResult, type IndicatorValue } from "./chart-indicators";
 import { logicalAtTime } from "./chart-navigation";
 import { formatUnix } from "./datetime-format";
 
 export const clampIndicatorRatio = (ratio: number): number => Math.max(0.15, Math.min(0.5, Number.isFinite(ratio) ? ratio : 0.25));
 const lineStyle = (style: IndicatorPresentation["lineStyle"]): LineStyle => style === "dashed" ? LineStyle.Dashed : style === "dotted" ? LineStyle.Dotted : LineStyle.Solid;
+function withOpacity(color: string, opacity: number): string {
+  const value = color.length === 4 ? [...color.slice(1)].map((part) => part + part).join("") : color.slice(1);
+  const [red, green, blue] = [0, 2, 4].map((start) => Number.parseInt(value.slice(start, start + 2), 16));
+  return `rgba(${red}, ${green}, ${blue}, ${opacity / 100})`;
+}
 /** v5.3's public converter requires integer logical positions. Interpolate inside the actual
  * UTC bucket (also for months), never insert ray times into the regular shared series axis. */
 function indicatorCoordinateTransform(chart: IChartApi, origin: number, timeframe: ChartTimeframe) {
@@ -21,6 +26,8 @@ function dash(context: CanvasRenderingContext2D, style: IndicatorPresentation): 
 }
 interface RenderRay { id: string; ray: IndicatorRay; style: IndicatorPresentation; asOf: number }
 interface RayGeometry extends RenderRay { left: number; right: number; y: number }
+interface RenderDivergence { id: string; zone: IndicatorDivergence; style: ChartIndicator["presentation"] }
+interface DivergenceGeometry extends RenderDivergence { left: number; right: number }
 
 /** A single Canvas primitive, not a series per ray: exact minute coordinates never add time points
  * to the candle scale. Geometry/hover caches are replaced, capped by the parsed 32,768-item response. */
@@ -76,6 +83,52 @@ export class ChartRayPrimitive implements ISeriesPrimitive, IPrimitivePaneRender
     if (!item) return "";
     const ray = item.ray;
     return `Экстремум ${ray.price} · вершина ${formatUnix(ray.anchorAt)} · подтверждён ${formatUnix(ray.availableAt)} · ${ray.endedAt === null ? `открыт до горизонта ${formatUnix(item.asOf)}` : `перекрыт ${formatUnix(ray.endedAt)} (известно ${formatUnix(ray.endAvailableAt!)})`}`;
+  }
+}
+export class ChartDivergencePrimitive implements ISeriesPrimitive, IPrimitivePaneRenderer {
+  private zones: RenderDivergence[] = [];
+  private geometry: DivergenceGeometry[] | undefined;
+  private requestUpdate: (() => void) | undefined;
+  private readonly views = [{ renderer: () => this }];
+  constructor(private readonly chart: IChartApi, private readonly candles: ISeriesApi<"Candlestick">, private readonly timeframe: ChartTimeframe, private readonly domain: () => ChartRange | undefined) {}
+  attached({ requestUpdate }: SeriesAttachedParameter): void { this.requestUpdate = requestUpdate; }
+  detached(): void { this.requestUpdate = undefined; this.zones = []; this.geometry = undefined; }
+  paneViews() { return this.views; }
+  updateAllViews(): void { this.geometry = undefined; }
+  setZones(zones: RenderDivergence[]): void { this.zones = zones; this.geometry = undefined; this.requestUpdate?.(); }
+  private coordinates(): DivergenceGeometry[] {
+    if (this.geometry) return this.geometry;
+    const domain = this.domain(); const scale = this.chart.timeScale(); const width = scale.width();
+    this.geometry = [];
+    const x = domain ? indicatorCoordinateTransform(this.chart, domain.from, this.timeframe) : undefined;
+    if (!x || !domain) return this.geometry;
+    for (const entry of this.zones) {
+      const left = x.at(entry.zone.startAt); const end = entry.zone.endAt ?? entry.zone.throughAt;
+      const right = x.at(end);
+      if (right < 0 || left > width) continue;
+      if (right >= left) this.geometry.push({ ...entry, left: Math.max(0, left), right: Math.max(0, Math.min(width, right)) });
+    }
+    return this.geometry;
+  }
+  draw(target: Parameters<IPrimitivePaneRenderer["draw"]>[0]): void {
+    target.useMediaCoordinateSpace(({ context, mediaSize }) => {
+      context.save(); context.beginPath(); context.rect(0, 0, mediaSize.width, mediaSize.height); context.clip();
+      for (const item of this.coordinates()) {
+        context.fillStyle = withOpacity(item.zone.direction === "bullish" ? item.style.bullishColor ?? "#22c55e" : item.style.bearishColor ?? "#ef4444", (item.zone.direction === "bullish" ? item.style.bullishOpacity : item.style.bearishOpacity) ?? 20);
+        context.fillRect(item.left, 0, item.right - item.left, mediaSize.height);
+      }
+      context.restore();
+    });
+  }
+  hitTest(x: number, y: number): PrimitiveHoveredItem | null {
+    const zone = this.coordinates().find((item) => x >= item.left && x <= item.right);
+    return zone ? { externalId: zone.id, zOrder: "normal", distance: 0, cursorStyle: "crosshair" } : null;
+  }
+  describe(id: string): string | undefined {
+    const entry = this.zones.find((item) => item.id === id); if (!entry) return undefined;
+    const end = entry.zone.endAt ? formatUnix(entry.zone.endAt) : `${formatUnix(entry.zone.throughAt)} (последнее закрытие)`;
+    const reason = entry.zone.endReason === "midline" ? "выход: мидлайн" : entry.zone.endReason === "broken" ? "выход: слом" : entry.zone.endReason === "gap" ? "выход: разрыв" : "активна";
+    return `RSI-дивергенция · ${entry.zone.direction === "bullish" ? "бычья" : "медвежья"} · кратность ${entry.zone.multiplicity} · ${reason} · ${formatUnix(entry.zone.startAt)}–${end} · опоры ${entry.zone.anchor.price}@${formatUnix(entry.zone.anchor.priceAt)}, RSI ${entry.zone.anchor.rsi}@${formatUnix(entry.zone.anchor.rsiAt)}`;
   }
 }
 interface RsiSample { openAt: number; logical: number; value: number; connected: boolean }
@@ -258,6 +311,7 @@ interface RsiLayer { series: ISeriesApi<"Line">; primitive: ChartRsiPrimitive; l
  * state. Only a completed separator gesture emits the bounded final ratio; disposal detaches all. */
 export class ChartIndicatorRenderer {
   private readonly rays: ChartRayPrimitive;
+  private readonly divergences: ChartDivergencePrimitive;
   private rsi: RsiLayer | undefined;
   private settings: readonly ChartIndicator[] = [];
   private response: IndicatorResponse | undefined;
@@ -266,6 +320,7 @@ export class ChartIndicatorRenderer {
   constructor(private readonly chart: IChartApi, private readonly candles: ISeriesApi<"Candlestick">, private readonly timeframe: ChartTimeframe, private readonly domain: () => ChartRange | undefined, ratio: number, private readonly onRatio: (ratio: number) => void, private readonly volumes: ISeriesApi<"Histogram">) {
     this.ratio = clampIndicatorRatio(ratio);
     this.rays = new ChartRayPrimitive(chart, candles, timeframe, domain); candles.attachPrimitive(this.rays);
+    this.divergences = new ChartDivergencePrimitive(chart, candles, timeframe, domain); candles.attachPrimitive(this.divergences);
   }
   update(settings: readonly ChartIndicator[], response: IndicatorResponse | undefined): void {
     this.settings = settings; this.response = response;
@@ -323,10 +378,18 @@ export class ChartIndicatorRenderer {
       for (const ray of this.result(item)?.objects ?? []) rays.push({ id: `${item.computation.instanceId}/${ray.id}`, ray, style: item.presentation, asOf: this.response!.scope.asOf });
     }
     this.rays.setRays(rays);
+    const zones: RenderDivergence[] = [];
+    for (const item of this.settings) if (item.visible && item.computation.definitionId === "rsi-divergence") {
+      for (const zone of this.result(item)?.zones ?? []) zones.push({ id: `${item.computation.instanceId}/${zone.id}`, zone, style: item.presentation });
+    }
+    this.divergences.setZones(zones);
   }
   tooltip(at: number, hoveredId: string | undefined): string {
     const labels: string[] = [];
-    if (hoveredId) { const ray = this.rays.describe(hoveredId); if (ray) labels.push(ray); }
+    if (hoveredId) {
+      const description = this.rays.describe(hoveredId) || this.divergences.describe(hoveredId);
+      if (description) labels.push(description);
+    }
     for (const item of this.settings) if (item.visible && item.computation.definitionId === "rsi-wilder") {
       const point = this.result(item)?.values.find((value) => value.openAt === at);
       if (point) labels.push(`${indicatorName(item.computation.definitionId)} (${item.computation.params.length}): ${point.value ?? qualityLabel(point.quality)}`);
@@ -360,5 +423,5 @@ export class ChartIndicatorRenderer {
     this.ratio = next; this.applyRatio(); this.onRatio(next);
   }
   cancelResize(): void { if (this.resizing) { this.resizing = false; this.applyRatio(); } }
-  dispose(): void { this.candles.detachPrimitive(this.rays); this.removeRsi(); this.settings = []; this.response = undefined; this.resizing = false; }
+  dispose(): void { this.candles.detachPrimitive(this.rays); this.candles.detachPrimitive(this.divergences); this.removeRsi(); this.settings = []; this.response = undefined; this.resizing = false; }
 }

@@ -98,6 +98,11 @@ describe("chart workspace addressed revision writer", () => {
     parsed.indicators[0]!.visible = false;
     expect(computationKey(parsed.indicators[0]!.computation)).toBe(key);
     expect(indicators[0]!.presentation.color).toBe("#aBc");
+    const divergence: ChartIndicator = { computation: { instanceId: "div:one", definitionId: "rsi-divergence", version: 1, params: { length: 14, leftBars: 3, rightBars: 2, maxLag: 1, maxDistance: 60, minMultiplicity: 2 } }, visible: true,
+      presentation: { color: "#7e57c2", width: 1, lineStyle: "solid", overbought: 70, oversold: 30, bullishColor: "#22c55e", bearishColor: "#ef4444", bullishOpacity: 16, bearishOpacity: 16 } };
+    expect(parseChartWorkspace({ ...fresh(), indicators: [divergence] }).indicators).toEqual([divergence]);
+    const invalid = structuredClone(divergence); invalid.presentation.bullishOpacity = 101;
+    expect(() => parseChartWorkspace({ ...fresh(), indicators: [invalid] })).toThrow();
   });
 
   it("fails closed on unknown definitions, versions, params, style, visibility, duplicate IDs and count overflow", () => {

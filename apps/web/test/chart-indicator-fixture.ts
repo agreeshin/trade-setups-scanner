@@ -17,19 +17,34 @@ export const chartIndicatorCatalogFixture = {
     { id: "rsi-wilder", version: 1, parameters: [{ name: "length", kind: "integer", default: 14, minimum: 1, maximum: 10080 }],
       input: { timeframe: "chart_timeframe", chartTimeframes: CHART_TIMEFRAMES }, outputs: [{ name: "rsi", availability: "implemented", reason: null }, { name: "divergences", availability: "unavailable", reason: "not_implemented" }, { name: "bollinger-bands", availability: "unavailable", reason: "not_implemented" }],
       presentationDefaults: { color: "#7e57c2", width: 1, lineStyle: "solid", overbought: "70", oversold: "30" } },
+    { id: "rsi-divergence", version: 1, parameters: [
+      { name: "length", kind: "integer", default: 14, minimum: 1, maximum: 10080 },
+      { name: "leftBars", kind: "integer", default: 3, minimum: 1, maximum: 256 },
+      { name: "rightBars", kind: "integer", default: 2, minimum: 1, maximum: 256 },
+      { name: "maxLag", kind: "integer", default: 1, minimum: 0, maximum: 8 },
+      { name: "maxDistance", kind: "integer", default: 60, minimum: 1, maximum: 10080 },
+      { name: "minMultiplicity", kind: "integer", default: 2, minimum: 1, maximum: 32 },
+    ], input: { timeframe: "chart_timeframe", chartTimeframes: CHART_TIMEFRAMES }, outputs: [{ name: "zones", availability: "implemented", reason: null }],
+      presentationDefaults: { color: "#7e57c2", width: 1, lineStyle: "solid", overbought: "70", oversold: "30" } },
   ], limits: { maxInstances: 8, maxViewportBuckets: 1000 },
 };
 export const pivotComputation = { instanceId: "pivot-1", definitionId: "pivot-high-ray", version: 1, params: { leftMinutes: 720, rightMinutes: 720 } } satisfies IndicatorComputation;
 export const rsiComputation = { instanceId: "rsi-1", definitionId: "rsi-wilder", version: 1, params: { length: 14 } } satisfies IndicatorComputation;
+export const divergenceComputation = { instanceId: "divergence-1", definitionId: "rsi-divergence", version: 1, params: { length: 14, leftBars: 3, rightBars: 2, maxLag: 1, maxDistance: 60, minMultiplicity: 2 } } satisfies IndicatorComputation;
 /** Literal server-output fixture. No RSI formula or ray-end detector in browser fixtures. */
 export function chartIndicatorResponseFixture(scope: IndicatorScope, instances: readonly IndicatorComputation[]): IndicatorResponse & { status: "complete"; nextCursor: null } {
   return { status: "complete", nextCursor: null, scope, instances: instances.map((instance): IndicatorResult => {
-    const result: IndicatorResult = { instance, quality: { status: "ready" }, outputs: [], values: [], objects: [], events: [] };
+    const result: IndicatorResult = { instance, quality: { status: "ready" }, outputs: [], values: [], objects: [], events: [], zones: [] };
     if (instance.definitionId === "pivot-high-ray") {
       result.outputs = ["rays", "ray-events"].map((name) => ({ name, quality: { status: "ready" } }));
       result.objects = [{ id: "saved-ray-1", anchorAt: scope.from - 120, availableAt: scope.from - 60, price: "115.00000001", endedAt: null, endAvailableAt: null, activeAtFrom: true },
         { id: "saved-ray-2", anchorAt: scope.from + 60, availableAt: scope.from + 180, price: "120.00000002", endedAt: scope.from + 3600, endAvailableAt: scope.from + 3660, activeAtFrom: false }]
         .filter((ray) => ray.anchorAt < scope.to && ray.availableAt <= scope.asOf && (ray.endAvailableAt === null || ray.endAvailableAt <= scope.asOf));
+    } else if (instance.definitionId === "rsi-divergence") {
+      result.outputs = [{ name: "zones", quality: { status: "ready" } }];
+      result.zones = ([{ id: "saved-zone-1", direction: "bearish", startAt: scope.from, endAt: scope.from + 120, throughAt: scope.from + 60, price: "120.12345678", rsi: "75.12345678", multiplicity: 2, endReason: "broken", anchor: { priceAt: scope.from, rsiAt: scope.from, price: "118.12345678", rsi: "80.12345678" } },
+        { id: "saved-zone-2", direction: "bullish", startAt: scope.from + 240, endAt: null, throughAt: Math.min(scope.to - 60, scope.asOf), price: "90.12345678", rsi: "30.12345678", multiplicity: 3, endReason: null, anchor: { priceAt: scope.from + 240, rsiAt: scope.from + 240, price: "92.12345678", rsi: "25.12345678" } }] satisfies NonNullable<IndicatorResult["zones"]>)
+        .filter((zone) => zone.startAt < scope.to && zone.throughAt <= scope.asOf);
     } else {
       result.outputs = [{ name: "rsi", quality: { status: "ready" } }, { name: "divergences", quality: { status: "unavailable", reason: "not_implemented" } }, { name: "bollinger-bands", quality: { status: "unavailable", reason: "not_implemented" } }];
       for (let at = scope.from, index = 0; at < scope.to && shiftBucket(at, scope.timeframe, 1) <= scope.asOf; at = shiftBucket(at, scope.timeframe, 1), index += 1) {

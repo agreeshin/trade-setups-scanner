@@ -32,22 +32,33 @@ function IndicatorSettings({ indicator, index, definition, onChange, onRemove }:
     const overbought = computation.definitionId === "rsi-wilder" ? number("overbought") : presentation.overbought;
     const oversold = computation.definitionId === "rsi-wilder" ? number("oversold") : presentation.oversold;
     if (!Number.isFinite(overbought) || !Number.isFinite(oversold) || oversold < 0 || overbought > 100 || oversold >= overbought) { setError("Уровни RSI: 0 ≤ перепроданность < перекупленность ≤ 100."); return; }
+    const bullishColor = text("bullishColor").trim(); const bearishColor = text("bearishColor").trim();
+    const bullishOpacity = number("bullishOpacity"); const bearishOpacity = number("bearishOpacity");
+    if (computation.definitionId === "rsi-divergence" && (!indicatorColor(bullishColor) || !indicatorColor(bearishColor)
+      || !Number.isInteger(bullishOpacity) || bullishOpacity < 0 || bullishOpacity > 100 || !Number.isInteger(bearishOpacity) || bearishOpacity < 0 || bearishOpacity > 100)) {
+      setError("Цвет полос — #RGB или #RRGGBB, непрозрачность — целое 0–100."); return;
+    }
     const next = computation.definitionId === "pivot-high-ray"
       ? { ...computation, version: definition.version, params: { leftMinutes: number("leftMinutes"), rightMinutes: number("rightMinutes"), ...(definition.version === 2 ? { confirmationMinutes: number("confirmationMinutes") } : {}) } }
-      : { ...computation, params: { length: number("length") } };
-    setError(null); onChange({ ...indicator, computation: next, presentation: { color, width, lineStyle, overbought, oversold } });
+      : computation.definitionId === "rsi-wilder"
+        ? { ...computation, params: { length: number("length") } }
+        : { ...computation, params: { length: number("length"), leftBars: number("leftBars"), rightBars: number("rightBars"), maxLag: number("maxLag"), maxDistance: number("maxDistance"), minMultiplicity: number("minMultiplicity") } };
+    const nextPresentation = computation.definitionId === "rsi-divergence"
+      ? { color, width, lineStyle, overbought, oversold, bullishColor, bearishColor, bullishOpacity, bearishOpacity }
+      : { color, width, lineStyle, overbought, oversold };
+    setError(null); onChange({ ...indicator, computation: next, presentation: nextPresentation });
   }
   return <section aria-label={name} className="space-y-3 rounded-lg border border-input p-3">
     <div className="flex items-center justify-between gap-2"><h3 className="text-sm font-semibold">{name} <span className="text-xs font-normal text-muted-foreground">v{computation.version}</span></h3><div className="flex items-center gap-1">
       <Button type="button" variant="ghost" size="sm" aria-label={`${indicator.visible ? "Скрыть" : "Показать"} ${name}`} aria-pressed={indicator.visible} onClick={() => onChange({ ...indicator, visible: !indicator.visible })}>{indicator.visible ? <Eye className="size-3.5" aria-hidden="true" /> : <EyeOff className="size-3.5" aria-hidden="true" />}{indicator.visible ? "Скрыть" : "Показать"}</Button>
       <Button type="button" variant="ghost" size="icon" aria-label={`Удалить ${name}`} onClick={onRemove}><Trash2 className="size-3.5" aria-hidden="true" /></Button>
     </div></div>
-    <p className="text-xs text-muted-foreground">{computation.definitionId === "pivot-high-ray" ? "Собственный таймфрейм экстремумов не зависит от периода графика. Вершины и перекрытия определяются по закрытым минутам." : "Закрытия выбранного таймфрейма. Шкала 0–100, прогрев и пробелы определяет сервер."}</p>
+    <p className="text-xs text-muted-foreground">{computation.definitionId === "pivot-high-ray" ? "Собственный таймфрейм экстремумов не зависит от периода графика. Вершины и перекрытия определяются по закрытым минутам." : computation.definitionId === "rsi-divergence" ? "Закрытые high/low и RSI выбранного таймфрейма. Зоны рассчитывает сервер; активная полоса идёт до последнего обработанного закрытия." : "Закрытия выбранного таймфрейма. Шкала 0–100, прогрев и пробелы определяет сервер."}</p>
     <form onSubmit={apply} className="grid grid-cols-2 gap-3">
       {(definition?.parameters ?? []).map((parameter) => parameter.name === "confirmationMinutes" && computation.definitionId === "pivot-high-ray" ? <Field key={parameter.name} label="Таймфрейм экстремумов" hint="Независимо от графика">
         {(control) => { const selected = computation.params.confirmationMinutes ?? parameter.default; return <Select {...control} name={parameter.name} defaultValue={String(selected)}>{pivotTimeframes.map(([minutes, label]) => <option key={minutes} value={minutes}>{label}</option>)}{!pivotTimeframes.some(([minutes]) => minutes === selected) && <option value={selected}>{selected}m</option>}</Select>; }}
-      </Field> : <Field key={parameter.name} label={parameter.name === "length" ? "Период RSI" : parameter.name === "leftMinutes" ? "Слева, минут" : "Справа, минут"} hint={`${parameter.minimum}–${parameter.maximum}`}>
-        {(control) => <Input {...control} name={parameter.name} type="number" required step={1} min={parameter.minimum} max={parameter.maximum} defaultValue={computation.definitionId === "rsi-wilder" ? computation.params.length : parameter.name === "leftMinutes" ? computation.params.leftMinutes : parameter.name === "confirmationMinutes" ? computation.params.confirmationMinutes ?? parameter.default : computation.params.rightMinutes} />}
+      </Field> : <Field key={parameter.name} label={parameter.name === "length" ? "Период RSI" : parameter.name === "leftBars" ? "Слева, свечей" : parameter.name === "rightBars" ? "Справа, свечей" : parameter.name === "maxLag" ? "Допуск, свечей" : parameter.name === "maxDistance" ? "Макс. расстояние, свечей" : parameter.name === "minMultiplicity" ? "Мин. кратность" : parameter.name === "leftMinutes" ? "Слева, минут" : "Справа, минут"} hint={`${parameter.minimum}–${parameter.maximum}`}>
+        {(control) => <Input {...control} name={parameter.name} type="number" required step={1} min={parameter.minimum} max={parameter.maximum} defaultValue={computation.definitionId === "rsi-wilder" ? computation.params.length : computation.definitionId === "rsi-divergence" ? computation.params[parameter.name as keyof typeof computation.params] : parameter.name === "leftMinutes" ? computation.params.leftMinutes : parameter.name === "confirmationMinutes" ? computation.params.confirmationMinutes ?? parameter.default : computation.params.rightMinutes} />}
       </Field>)}
       <Field label="Цвет линии" hint="#RGB или #RRGGBB">{(control) => <ColorPicker {...control} name="color" required maxLength={7} pattern="#[0-9a-fA-F]{3}([0-9a-fA-F]{3})?" defaultValue={presentation.color} />}</Field>
       <Field label="Толщина, px">{(control) => <Input {...control} name="width" type="number" required min={1} max={5} step={1} defaultValue={presentation.width} />}</Field>
@@ -59,8 +70,14 @@ function IndicatorSettings({ indicator, index, definition, onChange, onRemove }:
           <label className="flex items-center gap-2"><Checkbox disabled checked={false} />Дивергенции — недоступны</label>
           <label className="flex items-center gap-2"><Checkbox disabled checked={false} />На основе ценовых экстремумов — недоступно</label>
           <label className="flex items-center gap-2"><Checkbox disabled checked={false} />Bollinger Bands — недоступны</label>
-          <p>Множитель: 1.5. Сервер ещё не реализует эти выходы; браузер их не рассчитывает.</p>
+          <p>Сервер ещё не реализует эти выходы RSI v1. Для зон добавьте отдельный индикатор «Дивергенция на RSI».</p>
         </div>
+      </>}
+      {computation.definitionId === "rsi-divergence" && <>
+        <Field label="Цвет бычьей зоны" hint="#RGB или #RRGGBB">{(control) => <ColorPicker {...control} name="bullishColor" required maxLength={7} pattern="#[0-9a-fA-F]{3}([0-9a-fA-F]{3})?" defaultValue={presentation.bullishColor ?? "#22c55e"} />}</Field>
+        <Field label="Цвет медвежьей зоны" hint="#RGB или #RRGGBB">{(control) => <ColorPicker {...control} name="bearishColor" required maxLength={7} pattern="#[0-9a-fA-F]{3}([0-9a-fA-F]{3})?" defaultValue={presentation.bearishColor ?? "#ef4444"} />}</Field>
+        <Field label="Непрозрачность бычьей зоны, %">{(control) => <Input {...control} name="bullishOpacity" type="number" required min={0} max={100} step={1} defaultValue={presentation.bullishOpacity} />}</Field>
+        <Field label="Непрозрачность медвежьей зоны, %">{(control) => <Input {...control} name="bearishOpacity" type="number" required min={0} max={100} step={1} defaultValue={presentation.bearishOpacity} />}</Field>
       </>}
       {error && <Alert variant="destructive" role="alert" className="col-span-2">{error}</Alert>}
       <Button type="submit" variant="outline" size="sm" disabled={!definition} className="col-span-2 justify-self-end">Применить {name}</Button>
@@ -91,9 +108,9 @@ export function ChartIndicatorsDialog({ indicators, onChange, timeframe }: { ind
     <DialogContent className="max-h-[85dvh] overflow-y-auto sm:max-w-xl">
       <DialogHeader><DialogTitle>Индикаторы</DialogTitle><DialogDescription>Общие для всех инструментов. Сохраняются в вашем рабочем месте; скрытие оставляет валидные настройки.</DialogDescription></DialogHeader>
       {error ? <Alert role="alert" variant="destructive">{error}<Button variant="outline" size="sm" onClick={() => { setError(null); setRetry((value) => value + 1); }}>Повторить каталог</Button></Alert> : !catalog ? <p role="status">Загрузка каталога…</p> : null}
-      <div className="flex flex-wrap gap-2">{(["pivot-high-ray", "rsi-wilder"] as const).map((id) => {
+      <div className="flex flex-wrap gap-2">{(["pivot-high-ray", "rsi-wilder", "rsi-divergence"] as const).map((id) => {
         const definition = catalog?.definitions.find((item) => item.id === id);
-        const supported = definition?.input.chartTimeframes.includes(timeframe) && definition.outputs.some((output) => output.name === (id === "pivot-high-ray" ? "rays" : "rsi") && output.availability === "implemented");
+        const supported = definition?.input.chartTimeframes.includes(timeframe) && definition.outputs.some((output) => output.name === (id === "pivot-high-ray" ? "rays" : id === "rsi-divergence" ? "zones" : "rsi") && output.availability === "implemented");
         return <div key={id}><Button variant="outline" size="sm" disabled={!definition || !supported || indicators.length >= maximum} onClick={() => { if (definition && indicators.length < maximum) onChange([...indicators, createChartIndicator(definition, randomRequestId())]); }}>Добавить {indicatorName(id)}</Button>{catalog && (!definition || !supported) && <p className="max-w-52 text-xs text-muted-foreground">Версия v1 или таймфрейм {timeframe} недоступны.</p>}</div>;
       })}</div>
       {indicators.length >= maximum && <p role="status" className="text-xs text-muted-foreground">Лимит {maximum} экземпляров, включая скрытые.</p>}

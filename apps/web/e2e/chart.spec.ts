@@ -98,6 +98,53 @@ async function chartFixture(page: Page, initial?: ChartWorkspace, prepareIndicat
     holdNextWrite: () => { let release!: () => void; nextWriteGate = new Promise<void>((resolve) => { release = resolve; }); return release; },
   };
 }
+const savedDivergence = (instanceId: string): ChartIndicator => ({
+  computation: { instanceId, definitionId: "rsi-divergence", version: 1, params: { length: 14, leftBars: 3, rightBars: 2, maxLag: 1, maxDistance: 60, minMultiplicity: 2 } }, visible: true,
+  presentation: { color: "#7e57c2", width: 1, lineStyle: "solid", overbought: 70, oversold: 30, bullishColor: "#22c55e", bearishColor: "#ef4444", bullishOpacity: 55, bearishOpacity: 65 },
+});
+async function divergencePixels(page: Page) {
+  return plot(page).evaluate((host) => {
+    let bands = 0;
+    for (const canvas of host.querySelectorAll("canvas")) {
+      const context = canvas.getContext("2d"); if (!context) continue;
+      const { width, height } = canvas; const image = context.getImageData(0, 0, width, height).data;
+      for (let x = 1; x < width; x += 4) {
+        let full = true;
+        for (let y = 2; y < height; y += Math.max(2, Math.floor(height / 16))) {
+          const index = (y * width + x) * 4;
+          const r=image[index]!,g=image[index+1]!,b=image[index+2]!;
+          if (image[index+3]!<70 || !(r>g+50 && r>b+50 || g>r+50 && g>b+30)) { full = false; break; }
+        }
+        if (full) bands += 1;
+      }
+    }
+    return { bands };
+  });
+}
+async function divergenceBands(page: Page) {
+  const box = (await plot(page).boundingBox())!;
+  return plot(page).evaluate((host, params) => {
+    const bands: { x: number; height: number }[] = [];
+    for (const canvas of host.querySelectorAll("canvas")) {
+      const context = canvas.getContext("2d"); if (!context) continue;
+      const { width, height } = canvas; const image = context.getImageData(0, 0, width, height).data;
+      const isBand = (x: number, y: number) => {
+        const index = (y * width + x) * 4;
+        return image[index + 3]! > 70 && image[index]! > image[index+1]! + 50 && image[index]! > image[index+2]! + 50;
+      };
+      for (let x = 0; x < width; x += 2) {
+        let full = true;
+        for (let y = 2; y < height; y += Math.max(2, Math.floor(height / 16))) if (!isBand(x, y)) { full = false; break; }
+        if (full) {
+          const ratio = canvas.getBoundingClientRect().width / canvas.width;
+          bands.push({ x: canvas.getBoundingClientRect().left - params.x + x * ratio, height });
+          break;
+        }
+      }
+    }
+    return bands;
+  }, { x: box.x });
+}
 const plot = (page: Page) => page.getByRole("img", { name: /Свечи и объёмы/ });
 test("vertical field release preserves the last rendered candle position", async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 900 }); await chartFixture(page); await page.goto("/chart");
@@ -1155,6 +1202,35 @@ test("indicator failures are visible and retryable without blocking candle navig
   await expect(page.getByRole("alert")).toContainText("indicator_resource_limit");
   fixture.failIndicators(false); await page.getByRole("button", { name: "Повторить индикаторы" }).click(); await expect(page.getByRole("alert")).toHaveCount(0);
   await expect(page.getByLabel("Состояние индикаторов")).toContainText("готов"); expect(fixture.errors).toEqual([]);
+});
+
+test("RSI-divergence zones render full-height, show tooltip and dialog display-only style", async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  const fixture = await chartFixture(page, indicatorWorkspace([savedDivergence("saved-divergence")]), response => {
+    const {from,to,asOf}=response.scope; const end=Math.min(to,asOf); const width=end-from;
+    response.instances[0]!.zones?.forEach((z,i)=>{z.startAt=from+Math.floor(width*(i?0.80:0.65)/60)*60;z.endAt=i?null:from+Math.floor(width*0.75/60)*60;z.throughAt=z.endAt??end;});
+  });
+  await page.goto("/chart");
+  await expect(page.getByLabel("Состояние индикаторов")).toContainText("RSI-дивергенция: готов");
+  const chartHost = plot(page);
+  await expect.poll(async () => (await divergencePixels(page)).bands).toBeGreaterThanOrEqual(2);
+  const box = await chartHost.boundingBox();
+  const bands = await divergenceBands(page);
+  expect(bands.length).toBeGreaterThanOrEqual(1);
+  expect(Math.min(...bands.map(({ height }) => height))).toBeGreaterThanOrEqual((box!.height - 2) * 0.7);
+  await page.mouse.move(box!.x + bands[0]!.x + 10, box!.y + 100);
+  await expect(page.getByLabel("Свеча под курсором")).toContainText("RSI-дивергенция");
+  await expect(page.getByLabel("Свеча под курсором")).toContainText("кратность 2");
+  await page.getByRole("button", { name: "Индикаторы", exact: true }).click();
+  const dialog = page.getByRole("dialog", { name: "Индикаторы", exact: true });
+  await expect(dialog.getByLabel("Непрозрачность бычьей зоны, %")).toBeVisible();
+  await expect(dialog.getByRole("textbox",{name:"Цвет бычьей зоны",exact:true})).toHaveValue("#22c55e");
+  await dialog.getByLabel("Непрозрачность бычьей зоны, %").fill("34");
+  await dialog.getByRole("button", { name: /Применить RSI-дивергенция 1/ }).click();
+  await dialog.getByRole("button", { name: "Закрыть", exact: true }).click();
+  await expect.poll(async () => (await divergencePixels(page)).bands).toBeGreaterThanOrEqual(2);
+  expect(fixture.workspace().indicators[0]!.presentation).toMatchObject({ bullishOpacity: 34 });
+  expect(fixture.errors).toEqual([]);
 });
 
 const savedRsi = (instanceId: string, length: number, color = "#00ffff"): ChartIndicator => ({

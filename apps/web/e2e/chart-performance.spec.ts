@@ -50,7 +50,7 @@ function indicatorResponse(scope: IndicatorScope, instances: readonly IndicatorC
     return {
       instance, quality: { status: "ready" },
       outputs: [{ name: "rsi", quality: { status: "ready" } }, { name: "divergences", quality: { status: "unavailable", reason: "not_implemented" } }, { name: "bollinger-bands", quality: { status: "unavailable", reason: "not_implemented" } }],
-      objects: [], events: [],
+      objects: [], events: [], zones: [],
       values: Array.from({ length: bucketCount }, (_, index) => {
         const openAt = scope.from + index * MINUTE;
         return { openAt, closeAt: openAt + MINUTE, availableAt: openAt + MINUTE, value: String(25 + (index * 7) % 51), quality: { status: "ready" as const } };

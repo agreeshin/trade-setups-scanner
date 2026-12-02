@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { chartIndicatorCatalogFixture, chartIndicatorResponseFixture, pivotComputation, rsiComputation } from "../../test/chart-indicator-fixture";
+import { chartIndicatorCatalogFixture, chartIndicatorResponseFixture, divergenceComputation, pivotComputation, rsiComputation } from "../../test/chart-indicator-fixture";
 import { computationKey, createChartIndicator, getIndicatorCatalog, parseIndicatorCatalog, parseIndicatorResponse, requestChartIndicators, type IndicatorScope } from "./chart-indicators";
 const scope: IndicatorScope = { instrumentId: 7, timeframe: "1m", from: 60_000, to: 72_000, asOf: 73_200 };
 afterEach(() => vi.unstubAllGlobals());
@@ -8,6 +8,9 @@ describe("server-only indicator wire", () => {
     const catalog = parseIndicatorCatalog(chartIndicatorCatalogFixture);
     expect(createChartIndicator(catalog.definitions[0]!, "one").computation).toEqual({ ...pivotComputation, instanceId: "one" });
     const rsi = createChartIndicator(catalog.definitions[1]!, "two"); expect(rsi.presentation).toMatchObject({ overbought: 70, oversold: 30 });
+    const divergence = createChartIndicator(catalog.definitions[2]!, "three");
+    expect(divergence.computation).toEqual({ ...divergenceComputation, instanceId: "three" });
+    expect(divergence.presentation).toMatchObject({ bullishColor: "#22c55e", bearishColor: "#ef4444", bullishOpacity: 16, bearishOpacity: 16 });
     expect(parseIndicatorCatalog({ ...chartIndicatorCatalogFixture, definitions: [{ ...chartIndicatorCatalogFixture.definitions[0], version: 3 }] }).definitions).toEqual([]);
     const v2 = parseIndicatorCatalog({ ...chartIndicatorCatalogFixture, definitions: [{ ...chartIndicatorCatalogFixture.definitions[0], version: 2, parameters: [...chartIndicatorCatalogFixture.definitions[0]!.parameters, { name: "confirmationMinutes", kind: "integer", default: 60, minimum: 1, maximum: 1440 }] }] });
     expect(createChartIndicator(v2.definitions[0]!, "one").computation).toEqual({ ...pivotComputation, instanceId: "one", version: 2, params: { ...pivotComputation.params, confirmationMinutes: 60 } });
@@ -33,6 +36,22 @@ describe("server-only indicator wire", () => {
     response.instances[0]!.objects = [{ id: "late", anchorAt: 60_060, availableAt: 60_300, price: "115.12345678", endedAt: null, endAvailableAt: null, activeAtFrom: false }];
     expect(parseIndicatorResponse(response, window, [pivotComputation]).instances[0]!.objects[0]!.availableAt).toBeGreaterThan(window.to);
     expect(() => parseIndicatorResponse({ ...response, scope: { ...window, asOf: window.to } }, { ...window, asOf: window.to }, [pivotComputation])).toThrow("несовместимый");
+  });
+  it("parses core DivergenceZone wire objects and rejects malformed zone geometry", () => {
+    const response = chartIndicatorResponseFixture(scope, [divergenceComputation]);
+    const parsed = parseIndicatorResponse(response, scope, [divergenceComputation]);
+    const zones = parsed.instances[0]!.zones!;
+    expect(zones).toHaveLength(2);
+    expect(zones[0]).toMatchObject({ id: "saved-zone-1", direction: "bearish", startAt: scope.from, endAt: scope.from + 120, throughAt: scope.from + 60, multiplicity: 2, endReason: "broken", anchor: { priceAt: scope.from, rsiAt: scope.from } });
+    expect(zones[1]).toMatchObject({ id: "saved-zone-2", direction: "bullish", endAt: null, endReason: null, throughAt: Math.min(scope.to - 60, scope.asOf), multiplicity: 3 });
+    for (const change of [
+      (value: ReturnType<typeof chartIndicatorResponseFixture>) => { value.instances[0]!.zones![0]!.throughAt = scope.from - 60; },
+      (value: ReturnType<typeof chartIndicatorResponseFixture>) => { value.instances[0]!.zones![0]!.endReason = null; },
+      (value: ReturnType<typeof chartIndicatorResponseFixture>) => { value.instances[0]!.zones![0]!.id = "saved-zone-2"; },
+      (value: ReturnType<typeof chartIndicatorResponseFixture>) => { value.instances[0]!.zones![0]!.multiplicity = 0; },
+    ]) {
+      const value = structuredClone(response); change(value); expect(() => parseIndicatorResponse(value, scope, [divergenceComputation])).toThrow();
+    }
   });
   it("rejects wrong scope/identity, duplicates, causally future ends and missing unavailable outputs", () => {
     const base = chartIndicatorResponseFixture(scope, [pivotComputation]);

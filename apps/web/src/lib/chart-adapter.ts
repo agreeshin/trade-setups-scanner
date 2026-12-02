@@ -622,8 +622,12 @@ export class ChartAdapter {
           const old = results[index];
           if (old && old.sourceManifestId === entry.sourceManifestId) {
             const domain = this.domain ?? target;
-            if (instance.definitionId === "rsi-wilder") {
+          if (instance.definitionId === "rsi-wilder") {
               entry.values = [...old.values.filter((point) => point.openAt < from || point.openAt >= to), ...entry.values].filter((point) => point.openAt >= domain.from && point.openAt < domain.to).sort((a, b) => a.openAt - b.openAt);
+          } else if (instance.definitionId === "rsi-divergence") {
+            entry.zones = [...new Map([...(old.zones ?? []), ...(entry.zones ?? [])].map((zone) => [zone.id, zone])).values()]
+              .filter((zone) => zone.throughAt >= domain.from && zone.startAt < domain.to);
+            if (entry.zones.length > 32768) throw new Error("Слишком много объектов индикатора для текущего окна.");
             } else {
               entry.objects = [...new Map([...old.objects, ...entry.objects].map((ray) => [ray.id, ray])).values()].filter((ray) => ray.anchorAt < domain.to && (ray.endedAt === null || ray.endedAt > domain.from));
               if (entry.objects.length > 32768) throw new Error("Слишком много объектов индикатора для текущего окна.");

@@ -42,6 +42,20 @@ it("bounds the page-owned instance list at the catalog limit and explains absent
   expect(settings()).toHaveLength(8); expect(within(dialog).getByRole("button", { name: "Добавить RSI" })).toBeDisabled(); expect(within(dialog).getByRole("button", { name: "Добавить Экстремум" })).toBeDisabled();
   expect(within(dialog).getByText("Лимит 8 экземпляров, включая скрытые.")).toBeVisible(); expect(within(dialog).getAllByText(/Сервер ещё не реализует эти выходы/)).toHaveLength(8);
 });
+it("adds RSI-divergence with exact v1 defaults and display-only zone styling", async () => {
+  const { user, dialog } = await open();
+  await user.click(within(dialog).getByRole("button", { name: "Добавить RSI-дивергенция" }));
+  expect(settings()).toHaveLength(1);
+  expect(settings()[0]!.computation).toMatchObject({ definitionId: "rsi-divergence", version: 1, params: { length: 14, leftBars: 3, rightBars: 2, maxLag: 1, maxDistance: 60, minMultiplicity: 2 } });
+  const first = within(dialog).getByRole("region", { name: "RSI-дивергенция 1" });
+  expect(within(first).getByLabelText("Слева, свечей")).toHaveValue(3);
+  expect(within(first).getByLabelText("Допуск, свечей")).toHaveValue(1);
+  expect(within(first).getByLabelText("Мин. кратность")).toHaveValue(2);
+  expect(within(first).getByLabelText("Цвет бычьей зоны")).toHaveValue("#22c55e");
+  await user.clear(within(first).getByLabelText("Непрозрачность бычьей зоны, %")); await user.type(within(first).getByLabelText("Непрозрачность бычьей зоны, %"), "34");
+  await user.click(within(first).getByRole("button", { name: "Применить RSI-дивергенция 1" }));
+  expect(settings()[0]!.presentation).toMatchObject({ bullishOpacity: 34, bearishOpacity: 16 });
+});
 it("previews a palette color and saves it only when the indicator form is applied", async () => {
   const { user, dialog } = await open();
   await user.click(within(dialog).getByRole("button", { name: "Добавить RSI" }));
