@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ChartLiveBook, ChartLiveClient, decodeChartLiveFrame, MAX_LIVE_CANDLES, MAX_LIVE_FRAME_BYTES, streamChartLive, type ChartLiveCandle, type ChartLiveContext, type ChartLiveEvent, type ChartLiveStatus, type ChartLiveTransport } from "./chart-live";
-import { shiftBucket, type ChartTimeframe } from "./chart-api";
+import { bucketAt, CHART_TIMEFRAMES, shiftBucket, type ChartTimeframe } from "./chart-api";
 
 const context = { instrumentId: 7, timeframe: "1m" as const };
 const entry = (timeframe: ChartTimeframe = "1m", at = 60_000, patch: Partial<ChartLiveCandle> = {}): ChartLiveCandle => ({ openAt: at, closeAt: shiftBucket(at, timeframe, 1), open: "10", high: "14", low: "9", close: "11", volume: "8", turnover: "88", confirmed: false, complete: false, ...patch });
@@ -52,13 +52,29 @@ describe("isolated authenticated SSE boundary", () => {
   });
 });
 
-function clientFixture() {
+function clientFixture(ctx: ChartLiveContext = context) {
   const sessions: { signal: AbortSignal; receive: (event: ChartLiveEvent) => void; close: () => void }[] = [];
   const transport: ChartLiveTransport = (_context, signal, receive) => new Promise<void>((resolve) => { sessions.push({ signal, receive, close: resolve }); signal.addEventListener("abort", () => resolve(), { once: true }); });
-  const callbacks = { snapshot: vi.fn(), candle: vi.fn(), status: vi.fn<(status: ChartLiveStatus) => void>() }; const client = new ChartLiveClient(context, callbacks, transport); clients.push(client); client.start();
+  const callbacks = { snapshot: vi.fn(), candle: vi.fn(), status: vi.fn<(status: ChartLiveStatus) => void>() }; const client = new ChartLiveClient(ctx, callbacks, transport); clients.push(client); client.start();
   return { client, callbacks, sessions };
 }
 describe("live connection reconciliation and lifetime", () => {
+  it.each(CHART_TIMEFRAMES)("subscribes, decodes and reconciles a rollover for %s", (timeframe) => {
+    const ctx = { ...context, timeframe };
+    const at = bucketAt(1_796_040_000, timeframe);
+    const first = entry(timeframe, at);
+    const f = clientFixture(ctx);
+    const receive = (event: string, body: unknown) => f.sessions[0]!.receive(decodeChartLiveFrame(event, JSON.stringify(body), ctx));
+    receive("snapshot", snapshot(ctx, [first], at));
+    receive("candle", { ...ctx, candle: { ...first, volume: "11" } });
+    expect(f.client.book.get(at)?.volume).toBe("11");
+    const next = entry(timeframe, first.closeAt);
+    receive("snapshot", snapshot(ctx, [next], next.openAt));
+    expect(f.client.book.get(at)).toBeUndefined();
+    receive("candle", { ...ctx, candle: first });
+    expect(f.client.book.values()).toEqual([next]);
+    expect(f.callbacks.status.mock.calls.at(-1)![0]).toEqual({ kind: "live", incomplete: true });
+  });
   it("marks disconnect stale and reconciles snapshot before accepting events on reconnect", async () => {
     vi.useFakeTimers(); const f = clientFixture(); f.sessions[0]!.receive(snapshot()); f.sessions[0]!.receive({ ...context, kind: "candle", candle: entry() });
     f.sessions[0]!.close(); await vi.advanceTimersByTimeAsync(0); expect(f.callbacks.status.mock.calls.at(-1)![0].kind).toBe("stale");

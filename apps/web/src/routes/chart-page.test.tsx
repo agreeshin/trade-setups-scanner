@@ -248,7 +248,7 @@ it.each(["missing", "unavailable"])("direct chart explains %s catalog identity a
   expect(calls.map(({ path }) => path)).toEqual(["/v1/instruments", "/v1/instruments", "/v1/chart/workspace"]); expect(engine.instances.at(-1)!.options.initialView).toEqual(directView);
 });
 it.each(["DirectFrom", "DirectTo"])("direct chart remounts on %s and restores each exact range with Back/Forward", async (link) => {
-  mount(`/chart${directSearch()}`); await screen.findByRole("img", { name: /ETHUSDT/ }); const original = engine.instances.at(-1)!;
+  mount(`/chart${directSearch()}`); await screen.findByRole("img", { name: /ETHUSDT/ }); await waitFor(() => expect(engine.instances).toHaveLength(1)); const original = engine.instances.at(-1)!;
   const changed = { ...directView, ...(link === "DirectFrom" ? { from: directView.from + 300 } : { to: directView.to + 300 }) };
   fireEvent.click(screen.getByText(link)); await waitFor(() => expect(engine.instances.at(-1)!.options.initialView).toEqual(changed));
   expect(original.disposed).toBe(true); expect(engine.instances).toHaveLength(2);

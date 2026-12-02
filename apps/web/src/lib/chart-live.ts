@@ -124,7 +124,6 @@ export class ChartLiveClient {
   start(): void {
     if (!this.stopped || !this.callbacks) return;
     this.stopped = false;
-    if (this.context.timeframe !== "1m" && this.context.timeframe !== "5m") { this.setStatus({ kind: "unavailable", detail: "Live для этого таймфрейма ещё недоступен." }); return; }
     void this.connect();
   }
   dispose(): void {

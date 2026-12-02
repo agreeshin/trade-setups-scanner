@@ -7,6 +7,12 @@ import { chartSetupContextFixture } from "../test/chart-setup-context-fixture";
 import type { SavedJson } from "../src/lib/chart-setup-context";
 
 const periods: Record<string, number> = { "1m": 60, "2m": 120, "5m": 300, "10m": 600, "15m": 900, "30m": 1800, "1h": 3600, "2h": 7200, "4h": 14400, "1d": 86400, "1w": 604800 };
+const latestAnchor = (tf: string) => tf === "1M" ? Date.UTC(2026, 10, 1) / 1000 : tf === "1w" ? Date.UTC(2026, 10, 30) / 1000 : Math.floor(1_796_040_000 / periods[tf]!) * periods[tf]!;
+const distance = (from: number, to: number, tf: string) => {
+  if (tf !== "1M") return (to - from) / periods[tf]!;
+  const a = new Date(from * 1000); const b = new Date(to * 1000);
+  return (b.getUTCFullYear() - a.getUTCFullYear()) * 12 + b.getUTCMonth() - a.getUTCMonth();
+};
 const shift = (at: number, tf: string, count: number) => {
   if (tf !== "1M") return at + periods[tf]! * count;
   const date = new Date(at * 1000);
@@ -71,7 +77,7 @@ async function chartFixture(page: Page, initial?: ChartWorkspace, prepareIndicat
       const query = url.searchParams;
       reads.push({ query, at: Date.now(), authenticated: route.request().headers()["x-platform-request"] === "1" });
       const tf = query.get("timeframe")!;
-      const anchor = tf === "1M" ? Date.UTC(2026, 10, 1) / 1000 : tf === "1w" ? 1_796_083_200 : Math.floor(1_796_040_000 / periods[tf]!) * periods[tf]!;
+      const anchor = latestAnchor(tf);
       const to = query.has("to") ? Number(query.get("to")) : anchor;
       const from = query.has("from") ? Number(query.get("from")) : shift(to, tf, query.has("limit") ? -Number(query.get("limit")) : tf === "1M" ? -50 : -200);
       const bars = [];
@@ -735,12 +741,12 @@ async function liveSend(page: Page, event: string, value: unknown) {
   await page.evaluate(({ event, value }) => (window as unknown as { __chartLiveFixture: BrowserLiveFixture }).__chartLiveFixture.sessions.at(-1)!.send(event, value), { event, value });
 }
 
-for (const tf of ["1m", "5m"] as const) test(`live ${tf}: source replacement, close fence, next candle, past viewport, reconnect and keep-alive cleanup`, async ({ page }) => {
+for (const tf of ["1m", "5m", "1h", "1w", "1M"] as const) test(`live ${tf}: source replacement, close fence, next candle, past viewport, reconnect and keep-alive cleanup`, async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 900 }); await installLiveFixture(page);
   const workspace = indicatorWorkspace([savedRsi("live-rsi", 14)]); workspace.views[1] = { timeframe: tf, from: null, to: null, priceRange: null };
-  const fixture = await chartFixture(page, workspace, undefined, true); const step = periods[tf]!; const at = Math.floor(1_796_040_000 / step) * step;
+  const fixture = await chartFixture(page, workspace, undefined, true); const at = latestAnchor(tf);
   const ctx = { instrumentId: 1, timeframe: tf };
-  const candle = (patch: Partial<ChartLiveCandle> = {}): ChartLiveCandle => ({ openAt: at, closeAt: at + step, open: "100", high: "150", low: "90", close: "107", volume: "8", turnover: "856", confirmed: false, complete: false, ...patch });
+  const candle = (patch: Partial<ChartLiveCandle> = {}): ChartLiveCandle => ({ openAt: at, closeAt: shift(at, tf, 1), open: "100", high: "150", low: "90", close: "107", volume: "8", turnover: "856", confirmed: false, complete: false, ...patch });
   const status = page.getByLabel("Состояние live-потока");
   await page.goto("/chart"); await expect.poll(async () => (await liveSessions(page)).length).toBe(1);
   expect((await liveSessions(page))[0]).toMatchObject({ authenticated: true, credentials: "same-origin", timeframe: tf });
@@ -748,10 +754,11 @@ for (const tf of ["1m", "5m"] as const) test(`live ${tf}: source replacement, cl
   await expect(plot(page).locator("..")).toHaveAttribute("aria-busy", "false"); await expect(status).toHaveText("Live");
   const reads = fixture.reads.length; const computations = fixture.indicatorRequests.length;
   const hover = async (openAt: number, volume: string, close: string, preliminary: boolean) => {
+    await page.evaluate(() => new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
     const origin = fixture.indicatorRequests.at(-1)!.scope.from;
     const x = await plot(page).locator("svg[data-chart-rsi] path").first().evaluate((node, logical) => {
       const matrix = (node as SVGPathElement).transform.baseVal.consolidate()!.matrix; return node.closest("svg")!.getBoundingClientRect().x + matrix.a * logical + matrix.e;
-    }, (openAt - origin) / step);
+    }, distance(origin, openAt, tf));
     const bounds = (await plot(page).boundingBox())!; await page.mouse.move(x - 2, bounds.y + 120); await page.mouse.move(x, bounds.y + 120);
     await expect(page.getByLabel("Свеча под курсором")).toContainText(`Объём ${volume}`); await expect(page.getByLabel("Свеча под курсором")).toContainText(`C ${close}`);
     if (preliminary) await expect(page.getByLabel("Свеча под курсором")).toContainText("Предварительная свеча"); else await expect(page.getByLabel("Свеча под курсором")).not.toContainText("Предварительная свеча");
@@ -761,7 +768,7 @@ for (const tf of ["1m", "5m"] as const) test(`live ${tf}: source replacement, cl
   const closed = candle({ confirmed: true, complete: true, close: "108", volume: "12" });
   await liveSend(page, "candle", { ...ctx, candle: closed }); await hover(at, "12", "108", false);
   await liveSend(page, "candle", { ...ctx, candle: candle({ close: "120", volume: "999" }) }); await liveSend(page, "candle", { ...ctx, candle: closed }); await hover(at, "12", "108", false);
-  const next = candle({ openAt: at + step, closeAt: at + step * 2, close: "110", volume: "2" }); await liveSend(page, "candle", { ...ctx, candle: next }); await hover(next.openAt, "2", "110", true);
+  const next = candle({ openAt: shift(at, tf, 1), closeAt: shift(at, tf, 2), close: "110", volume: "2" }); await liveSend(page, "candle", { ...ctx, candle: next }); await hover(next.openAt, "2", "110", true);
   expect(fixture.reads).toHaveLength(reads); expect(fixture.indicatorRequests).toHaveLength(computations);
   await page.screenshot({ path: test.info().outputPath(`live-${tf}-sequence.png`) });
   const bounds = (await plot(page).boundingBox())!;
@@ -776,7 +783,7 @@ for (const tf of ["1m", "5m"] as const) test(`live ${tf}: source replacement, cl
   expect(await plot(page).locator("svg[data-chart-rsi] path").first().getAttribute("transform")).toBe(transform);
   await page.evaluate(() => (window as unknown as { __chartLiveFixture: BrowserLiveFixture }).__chartLiveFixture.sessions.at(-1)!.close());
   await expect(status).toContainText("устарели"); await expect.poll(async () => (await liveSessions(page)).length).toBe(2);
-  await liveSend(page, "snapshot", { ...ctx, closedThrough: at + step * 2, candles: [closed, { ...next, confirmed: true, complete: true, volume: "5" }, candle({ openAt: at + step * 2, closeAt: at + step * 3 })] });
+  await liveSend(page, "snapshot", { ...ctx, closedThrough: shift(at, tf, 2), candles: [closed, { ...next, confirmed: true, complete: true, volume: "5" }, candle({ openAt: shift(at, tf, 2), closeAt: shift(at, tf, 3) })] });
   await expect(status).toHaveText("Live · неполный период"); expect(fixture.workspace().views[1]).toEqual(past); expect(fixture.reads).toHaveLength(count); expect(fixture.indicatorRequests).toHaveLength(indicatorCount);
   await page.getByRole("link", { name: "Настройки", exact: true }).click(); await expect.poll(async () => (await liveSessions(page)).filter((session) => !session.closed).length).toBe(0);
   await page.waitForTimeout(1100); expect(await liveSessions(page)).toHaveLength(2);

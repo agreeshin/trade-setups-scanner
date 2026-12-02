@@ -313,8 +313,9 @@ export class ChartAdapter {
   }
   private followLive(entry: ChartLiveCandle): void {
     if (this.liveTail !== undefined && entry.openAt > this.liveTail && this.view && this.view.to >= this.liveTail && !this.dragging && !this.wheelPending) {
-      const delta = entry.openAt - this.liveTail;
-      this.view = { from: this.view.from + delta, to: this.view.to + delta }; this.target = chartRequestRange(this.view, this.timeframe);
+      const delta = bucketDistance(this.liveTail, entry.openAt, this.timeframe);
+      const logical = viewToLogical(this.view, this.liveTail, this.timeframe);
+      this.view = logicalToView({ from: logical.from + delta, to: logical.to + delta }, this.liveTail, this.timeframe); this.target = chartRequestRange(this.view, this.timeframe);
     }
     this.liveTail = Math.max(this.liveTail ?? entry.openAt, entry.openAt);
   }
