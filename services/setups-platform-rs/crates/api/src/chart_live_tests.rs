@@ -30,25 +30,29 @@ fn one_minute_and_five_minute_replace_cumulative_values_and_close_the_same_key()
         rows.insert(at, minute(at, "1", true));
     }
     rows.insert(240, minute(240, "8", false));
-    let first = project(&rows, "5m", 270).unwrap();
+    let first = project(&rows, None, None, "5m", 270).unwrap();
     assert_eq!(first[0].volume, "12");
     assert!(!first[0].confirmed);
     assert!(first[0].complete);
     rows.insert(240, minute(240, "11", false));
     assert_eq!(
-        project(&rows, "1m", 280).unwrap().last().unwrap().volume,
+        project(&rows, None, None, "1m", 280)
+            .unwrap()
+            .last()
+            .unwrap()
+            .volume,
         "11"
     );
-    let second = project(&rows, "5m", 280).unwrap();
+    let second = project(&rows, None, None, "5m", 280).unwrap();
     assert_eq!(second[0].volume, "15");
     assert_eq!(first[0].open_at, second[0].open_at);
     rows.insert(240, minute(240, "13", true));
-    let closed = project(&rows, "5m", 300).unwrap();
+    let closed = project(&rows, None, None, "5m", 300).unwrap();
     assert_eq!(closed[0].volume, "17");
     assert!(closed[0].confirmed);
     assert_eq!(closed[0].open_at, 0);
     rows.insert(300, minute(300, "2", false));
-    let next = project(&rows, "5m", 310).unwrap();
+    let next = project(&rows, None, None, "5m", 310).unwrap();
     assert_eq!(next.len(), 2);
     assert_eq!(next[1].open_at, 300);
     assert_eq!(next[1].volume, "2");
@@ -60,10 +64,10 @@ fn partial_buckets_and_full_precision_arithmetic_are_explicit() {
         (0, minute(0, "0.100000000000000000001", true)),
         (120, minute(120, "0.200000000000000000002", true)),
     ]);
-    let bars = project(&rows, "5m", 300).unwrap();
+    let bars = project(&rows, None, None, "5m", 300).unwrap();
     assert_eq!(bars[0].volume, "0.300000000000000000003");
     assert!(!bars[0].complete);
-    assert!(bars[0].confirmed);
+    assert!(!bars[0].confirmed);
     assert_eq!(
         add(&"9".repeat(128), "1").unwrap(),
         format!("1{}", "0".repeat(128))
@@ -72,10 +76,119 @@ fn partial_buckets_and_full_precision_arithmetic_are_explicit() {
     assert_eq!(add("000.00", "0").unwrap(), "0");
 }
 
+#[test]
+fn higher_timeframes_merge_a_saved_prefix_once_and_keep_incomplete_past_buckets_unconfirmed() {
+    let open = 1_764_547_200;
+    let now = open + 1861;
+    let head = json!({"instrumentId":7,"timeframe":"1h","openTimeUnix":open,"endTimeUnix":open+3600,
+        "candle":{"open":"10","high":"12","low":"9","close":"11","volume":"20","quoteTurnover":"200"},
+        "timeClosed":false,"realComplete":false,"current":true,"realMinutes":30,"expectedMinutes":60,"maxMinuteUnix":open+1740,
+        "quality":{},"provenance":{}});
+    let head: AggregateChartCandle = serde_json::from_value(head).unwrap();
+    let rows = BTreeMap::from([
+        (open, minute(open, "999", true)),
+        (open + 1740, minute(open + 1740, "999", true)),
+        (open + 1800, minute(open + 1800, "0.1", true)),
+        (open + 1860, minute(open + 1860, "0.2", false)),
+    ]);
+    let bars = project(&rows, Some(&head), None, "1h", now).unwrap();
+    assert_eq!(bars.len(), 1);
+    assert_eq!(bars[0].open_at, open);
+    assert_eq!(bars[0].close_at, open + 3600);
+    assert_eq!(bars[0].volume, "20.3");
+    assert_eq!(bars[0].open, "10");
+    assert_eq!(bars[0].close, "2");
+    assert!(!bars[0].confirmed);
+    assert!(!bars[0].complete);
+    let closed = project(
+        &BTreeMap::from([(open, minute(open, "1", true))]),
+        None,
+        None,
+        "1h",
+        open + 3600,
+    )
+    .unwrap();
+    assert_eq!(closed.len(), 1);
+    assert!(!closed[0].confirmed);
+    assert!(!closed[0].complete);
+}
+
+#[test]
+fn weekly_and_calendar_month_projection_uses_actual_bounds_without_a_head() {
+    let monday = 1_764_547_200;
+    let rows = BTreeMap::from([(monday + 86_400, minute(monday + 86_400, "2", true))]);
+    let week = project(&rows, None, None, "1w", monday + 604_799).unwrap();
+    assert_eq!(
+        (week[0].open_at, week[0].close_at),
+        (monday, monday + 604_800)
+    );
+    assert!(!week[0].confirmed);
+    assert!(!week[0].complete);
+    let february = 1_769_904_000;
+    let rows = BTreeMap::from([(february, minute(february, "3", false))]);
+    let month = project(&rows, None, None, "1M", february + 2_419_199).unwrap();
+    assert_eq!(
+        (month[0].open_at, month[0].close_at),
+        (february, february + 2_419_200)
+    );
+    assert_eq!(month[0].volume, "3");
+}
+
+#[test]
+fn stale_or_malformed_head_is_rejected_instead_of_becoming_current() {
+    let now = 1_764_808_000;
+    let current = bounds("1h", now).unwrap().0;
+    let old: AggregateChartCandle =
+        serde_json::from_value(head_value("1h", current - 3600, current, 1)).unwrap();
+    assert!(
+        project(&BTreeMap::new(), Some(&old), None, "1h", now)
+            .unwrap()
+            .is_empty()
+    );
+    let mut bad = head_value("1h", current, current + 3600, 1);
+    bad["maxMinuteUnix"] = Value::Null;
+    let bad: AggregateChartCandle = serde_json::from_value(bad).unwrap();
+    assert!(project(&BTreeMap::new(), Some(&bad), None, "1h", now).is_err());
+}
+
+#[test]
+fn rollover_uses_only_the_previously_observed_head_for_the_closed_bucket() {
+    let open = 1_764_547_200;
+    let end = open + 3600;
+    let mut old = head_value("1h", open, end, 59);
+    old["timeClosed"] = json!(false);
+    let old: AggregateChartCandle = serde_json::from_value(old).unwrap();
+    let mut rows = BTreeMap::from([
+        (end - 120, minute(end - 120, "999", true)),
+        (end - 60, minute(end - 60, "3", true)),
+        (end, minute(end, "4", false)),
+    ]);
+    let bars = project(&rows, None, Some(&old), "1h", end + 1).unwrap();
+    assert_eq!(bars.len(), 2);
+    assert_eq!(bars[0].volume, "23");
+    assert!(bars[0].confirmed && bars[0].complete);
+    assert_eq!(bars[1].volume, "4");
+    assert!(!bars[1].confirmed);
+    rows.remove(&(end - 60));
+    let bars = project(&rows, None, Some(&old), "1h", end + 1).unwrap();
+    assert!(!bars[0].confirmed && !bars[0].complete);
+}
+
+fn head_value(timeframe: &str, open: i64, end: i64, real: i64) -> Value {
+    json!({"instrumentId":7,"timeframe":timeframe,"openTimeUnix":open,"endTimeUnix":end,
+        "candle": if real == 0 { Value::Null } else {json!({"open":"10","high":"12","low":"9","close":"11","volume":"20","quoteTurnover":"200"})},
+        "timeClosed":end <= crate::now_ms()/1000,"realComplete":real == (end-open)/60,"current":true,
+        "realMinutes":real,"expectedMinutes":(end-open)/60,"maxMinuteUnix":if real == 0 { None } else { Some(open+(real-1)*60) },
+        "quality":{},"provenance":{}})
+}
+
 struct Source {
     snapshot: Mutex<Value>,
     saved: Vec<Value>,
+    heads: Mutex<Vec<Value>>,
     calls: AtomicUsize,
+    head_calls: AtomicUsize,
+    head_failures: AtomicUsize,
 }
 struct Fixture {
     app: Router,
@@ -115,6 +228,16 @@ async fn saved_source(
         .collect::<Vec<_>>();
     Json(json!({"candles": candles, "nextCursorUnix": null}))
 }
+async fn head_source(State(source): State<Arc<Source>>, headers: HeaderMap) -> Response {
+    assert_eq!(headers["x-api-key"], "source-test-secret");
+    source.head_calls.fetch_add(1, AtomicOrdering::SeqCst);
+    if source.head_failures.swap(0, AtomicOrdering::SeqCst) > 0 {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
+    Json(
+        json!({"candles": [], "heads": *source.heads.lock().unwrap(), "snapshot": {"epoch": "head-epoch", "revision": "1"}, "nextCursorUnix": null, "checkedAt": "2026-12-01T00:00:00Z"}),
+    ).into_response()
+}
 async fn fixture() -> Fixture {
     let now = crate::now_ms();
     let at = now.div_euclid(60_000) * 60;
@@ -130,11 +253,15 @@ async fn fixture() -> Fixture {
         "epoch": "fixture-epoch", "revision": "1", "status": "fresh", "reason": null,
         "checkedAtMs": now, "minutes": [current]})),
         saved,
+        heads: Mutex::new(Vec::new()),
         calls: AtomicUsize::new(0),
+        head_calls: AtomicUsize::new(0),
+        head_failures: AtomicUsize::new(0),
     });
     let app = Router::new()
         .route("/v1/chart/live", get(live_source))
         .route("/v1/candles", get(saved_source))
+        .route("/v1/aggregates/heads", get(head_source))
         .with_state(source.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
@@ -227,7 +354,7 @@ async fn sse_auth_scope_and_capacity_precede_any_source_access() {
         StatusCode::UNAUTHORIZED
     );
     assert_eq!(
-        connect(&f, "1h", true).await.status(),
+        connect(&f, "unknown", true).await.status(),
         StatusCode::BAD_REQUEST
     );
     let permit = f
@@ -242,6 +369,7 @@ async fn sse_auth_scope_and_capacity_precede_any_source_access() {
         StatusCode::TOO_MANY_REQUESTS
     );
     assert_eq!(f.source.calls.load(AtomicOrdering::SeqCst), 0);
+    assert_eq!(f.source.head_calls.load(AtomicOrdering::SeqCst), 0);
     drop(permit);
 }
 
@@ -324,6 +452,72 @@ async fn sse_five_minute_seed_and_current_minute_are_never_counted_twice() {
 }
 
 #[tokio::test]
+async fn sse_higher_timeframes_use_saved_prefix_and_replace_cumulative_volume() {
+    for timeframe in ["1h", "1w", "1M"] {
+        let f = fixture().await;
+        let at = f.source.snapshot.lock().unwrap()["minutes"][0]["openAt"]
+            .as_i64()
+            .unwrap();
+        let (open, end) = bounds(timeframe, at).unwrap();
+        let real = (at - open) / 60;
+        *f.source.heads.lock().unwrap() = vec![head_value(timeframe, open, end, real)];
+        let mut body = connect(&f, timeframe, true).await.into_body();
+        let (kind, snapshot) = event(&mut body).await;
+        assert_eq!(kind, "snapshot", "{timeframe}");
+        assert_eq!(snapshot["closedThrough"], open);
+        let candle = snapshot["candles"].as_array().unwrap().last().unwrap();
+        assert_candle(candle);
+        let prefix = if real > 0 { 20 } else { 0 };
+        assert_eq!(candle["openAt"], open);
+        assert_eq!(candle["closeAt"], end);
+        assert_eq!(candle["volume"], (prefix + 8).to_string());
+        assert_eq!(candle["confirmed"], false);
+        assert_eq!(event(&mut body).await.1["status"], "live");
+        assert_eq!(f.source.head_calls.load(AtomicOrdering::SeqCst), 1);
+        {
+            let mut source = f.source.snapshot.lock().unwrap();
+            source["revision"] = json!("2");
+            source["minutes"][0]["volume"] = json!("11");
+            source["minutes"][0]["turnover"] = json!("11");
+        }
+        let (kind, updated) = event(&mut body).await;
+        assert_eq!(kind, "candle");
+        assert_eq!(updated["candle"]["volume"], (prefix + 11).to_string());
+        assert_eq!(f.source.head_calls.load(AtomicOrdering::SeqCst), 1);
+    }
+}
+
+#[tokio::test]
+async fn sse_old_head_is_ignored_and_retried_until_current_head_arrives() {
+    let f = fixture().await;
+    let at = f.source.snapshot.lock().unwrap()["minutes"][0]["openAt"]
+        .as_i64()
+        .unwrap();
+    let timeframe = "1M";
+    let (open, end) = bounds(timeframe, at).unwrap();
+    let (old_open, old_end) = bounds(timeframe, open - 1).unwrap();
+    *f.source.heads.lock().unwrap() = vec![head_value(timeframe, old_open, old_end, 1)];
+    let mut body = connect(&f, timeframe, true).await.into_body();
+    let (kind, snapshot) = event(&mut body).await;
+    assert_eq!(kind, "snapshot");
+    let candle = snapshot["candles"].as_array().unwrap().last().unwrap();
+    assert_eq!(candle["openAt"], open);
+    assert_ne!(candle["open"], "10");
+    assert_eq!(candle["complete"], false);
+    assert_eq!(event(&mut body).await.1["status"], "live");
+    assert_eq!(f.source.head_calls.load(AtomicOrdering::SeqCst), 1);
+    let real = (at - open) / 60;
+    *f.source.heads.lock().unwrap() = vec![head_value(timeframe, open, end, real)];
+    if real > 0 {
+        let (kind, update) = event(&mut body).await;
+        assert_eq!(kind, "candle");
+        assert_eq!(update["candle"]["volume"], "28");
+        assert_eq!(update["candle"]["open"], "10");
+        assert_eq!(f.source.head_calls.load(AtomicOrdering::SeqCst), 2);
+    }
+}
+
+#[tokio::test]
 async fn recovery_resnapshots_before_more_candles_and_empty_watermark_is_valid() {
     let f = fixture().await;
     {
@@ -354,6 +548,30 @@ async fn recovery_resnapshots_before_more_candles_and_empty_watermark_is_valid()
     }
     assert_eq!(event(&mut body).await.0, "snapshot");
     assert_eq!(event(&mut body).await.1["status"], "live");
+}
+
+#[tokio::test]
+async fn sse_transient_head_failure_recovers_without_immediate_head_retry() {
+    let f = fixture().await;
+    f.source.head_failures.store(1, AtomicOrdering::SeqCst);
+    let mut body = connect(&f, "1M", true).await.into_body();
+    assert_eq!(event(&mut body).await.0, "snapshot");
+    assert_eq!(event(&mut body).await.1["status"], "unavailable");
+    assert_eq!(event(&mut body).await.0, "snapshot");
+    assert_eq!(event(&mut body).await.1["status"], "live");
+    assert_eq!(f.source.head_calls.load(AtomicOrdering::SeqCst), 1);
+    let at = f.source.snapshot.lock().unwrap()["minutes"][0]["openAt"]
+        .as_i64()
+        .unwrap();
+    let (open, end) = bounds("1M", at).unwrap();
+    let real = (at - open) / 60;
+    *f.source.heads.lock().unwrap() = vec![head_value("1M", open, end, real)];
+    if real > 0 {
+        let (kind, update) = event(&mut body).await;
+        assert_eq!(kind, "candle");
+        assert_eq!(update["candle"]["volume"], "28");
+        assert_eq!(f.source.head_calls.load(AtomicOrdering::SeqCst), 2);
+    }
 }
 
 #[test]

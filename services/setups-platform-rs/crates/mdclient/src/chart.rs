@@ -1,4 +1,4 @@
-//! Bounded saved chart reads. Never request current heads or initiate work.
+//! Bounded saved chart reads. Historical reads never initiate work; live heads are display-only.
 use crate::{
     CandleDto, CatalogInstrument, InstrumentsResponse, MarketDataClient, MdClientError,
     TailReadToken,
@@ -29,6 +29,12 @@ pub struct AggregateChartCandle {
     pub time_closed: bool,
     pub real_complete: bool,
     pub current: bool,
+    #[serde(default)]
+    pub real_minutes: Option<i64>,
+    #[serde(default)]
+    pub expected_minutes: Option<i64>,
+    #[serde(default)]
+    pub max_minute_unix: Option<i64>,
     pub quality: Value,
     #[serde(default)]
     pub provenance: Value,
@@ -38,7 +44,7 @@ pub struct AggregateChartCandle {
 #[serde(rename_all = "camelCase")]
 pub struct AggregateChartPage {
     pub candles: Vec<AggregateChartCandle>,
-    pub heads: Vec<Value>,
+    pub heads: Vec<AggregateChartCandle>,
     pub snapshot: TailReadToken,
     pub next_cursor_unix: Option<i64>,
     pub checked_at: String,
@@ -116,6 +122,27 @@ impl MarketDataClient {
                 ("limit", limit.to_string()),
                 ("includePartial", "true".to_owned()),
                 ("includeCurrent", "false".to_owned()),
+            ]);
+        let response = request
+            .send()
+            .await
+            .map_err(|error| MdClientError::Network(error.without_url().to_string()))?;
+        Self::decode_limited(response, 4 * 1024 * 1024).await
+    }
+
+    pub async fn chart_aggregate_head(
+        &self,
+        instrument_id: i64,
+        timeframe: &str,
+    ) -> Result<AggregateChartPage, MdClientError> {
+        let request = self
+            .http
+            .get(format!("{}/v1/aggregates/heads", self.base_url))
+            .header("x-api-key", &self.api_key)
+            .timeout(Duration::from_secs(15))
+            .query(&[
+                ("instrumentId", instrument_id.to_string()),
+                ("timeframe", timeframe.to_owned()),
             ]);
         let response = request
             .send()

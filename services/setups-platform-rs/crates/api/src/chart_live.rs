@@ -1,6 +1,6 @@
 //! One SSE body owns one bounded display projection and its polling future.
 //! No spawned producer, channel queue, shared heads or persistent writes.
-use super::{ChartError, ChartState, guard_auth, valid_decimal};
+use super::{ChartError, ChartState, MAX_UNIX, TIMEFRAMES, bounds, guard_auth, valid_decimal};
 use axum::{
     extract::{Query, State, rejection::QueryRejection},
     http::{HeaderMap, StatusCode},
@@ -12,7 +12,9 @@ use axum::{
 use futures::stream;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use setups_mdclient::{CandlesQuery, ChartLiveMinute, ChartLiveSnapshot, ChartLiveStatus};
+use setups_mdclient::{
+    AggregateChartCandle, CandlesQuery, ChartLiveMinute, ChartLiveSnapshot, ChartLiveStatus,
+};
 use std::{
     cmp::Ordering,
     collections::{BTreeMap, VecDeque},
@@ -110,35 +112,147 @@ fn add(a: &str, b: &str) -> Result<String, ChartError> {
     Ok(out)
 }
 
+fn validate_ohlcv(
+    open: &str,
+    high: &str,
+    low: &str,
+    close: &str,
+    volume: &str,
+    turnover: &str,
+) -> Result<(), ChartError> {
+    if [open, high, low, close, volume, turnover]
+        .iter()
+        .any(|value| value.len() > 260 || !valid_decimal(value))
+        || compare(high, low) == Ordering::Less
+        || compare(high, open) == Ordering::Less
+        || compare(high, close) == Ordering::Less
+        || compare(low, open) == Ordering::Greater
+        || compare(low, close) == Ordering::Greater
+    {
+        return Err(ChartError::source());
+    }
+    Ok(())
+}
+
+#[derive(Clone)]
+struct LiveSeed {
+    bar: LiveBar,
+    real_minutes: usize,
+    max_minute_unix: Option<i64>,
+}
+
+fn seed(row: &AggregateChartCandle, now: i64) -> Result<Option<LiveSeed>, ChartError> {
+    let current = bounds(&row.timeframe, now)?.0;
+    if row.instrument_id <= 0
+        || !(0..=MAX_UNIX).contains(&row.open_time_unix)
+        || !(0..=MAX_UNIX).contains(&row.end_time_unix)
+        || bounds(&row.timeframe, row.open_time_unix)? != (row.open_time_unix, row.end_time_unix)
+        || !row.current
+        || (row.max_minute_unix.is_some_and(|at| {
+            at < row.open_time_unix || at % 60 != 0 || at > row.end_time_unix - 60
+        }))
+    {
+        return Err(ChartError::source());
+    }
+    let real = row.real_minutes.ok_or_else(ChartError::source)?;
+    let expected = row.expected_minutes.ok_or_else(ChartError::source)?;
+    if real < 0
+        || real > expected
+        || expected != (row.end_time_unix - row.open_time_unix) / 60
+        || row.real_complete != (real == expected)
+        || (real > 0 && row.max_minute_unix.is_none())
+        || (real == 0 && (row.max_minute_unix.is_some() || row.candle.is_some()))
+        || row
+            .max_minute_unix
+            .is_some_and(|at| real > (at - row.open_time_unix) / 60 + 1)
+    {
+        return Err(ChartError::source());
+    }
+    if row.open_time_unix < current || real == 0 {
+        return Ok(None);
+    }
+    if row.time_closed || row.open_time_unix != current {
+        return Err(ChartError::source());
+    }
+    let candle = row.candle.as_ref().ok_or_else(ChartError::source)?;
+    validate_ohlcv(
+        &candle.open,
+        &candle.high,
+        &candle.low,
+        &candle.close,
+        &candle.volume,
+        &candle.quote_turnover,
+    )?;
+    Ok(Some(LiveSeed {
+        bar: LiveBar {
+            open_at: row.open_time_unix,
+            close_at: row.end_time_unix,
+            open: candle.open.clone(),
+            high: candle.high.clone(),
+            low: candle.low.clone(),
+            close: candle.close.clone(),
+            volume: candle.volume.clone(),
+            turnover: candle.quote_turnover.clone(),
+            confirmed: false,
+            complete: row.real_complete && real == expected,
+        },
+        real_minutes: real as usize,
+        max_minute_unix: row.max_minute_unix,
+    }))
+}
+
 fn project(
     rows: &BTreeMap<i64, ChartLiveMinute>,
+    head: Option<&AggregateChartCandle>,
+    previous_head: Option<&AggregateChartCandle>,
     timeframe: &str,
     now: i64,
 ) -> Result<Vec<LiveBar>, ChartError> {
-    let width = if timeframe == "5m" { 300 } else { 60 };
-    let mut groups = BTreeMap::<i64, Vec<&ChartLiveMinute>>::new();
-    for row in rows.values() {
-        if compare(&row.high, &row.low) == Ordering::Less
-            || compare(&row.high, &row.open) == Ordering::Less
-            || compare(&row.high, &row.close) == Ordering::Less
-            || compare(&row.low, &row.open) == Ordering::Greater
-            || compare(&row.low, &row.close) == Ordering::Greater
-        {
+    let current = bounds(timeframe, now)?.0;
+    if head.is_some_and(|row| row.timeframe != timeframe) {
+        return Err(ChartError::source());
+    }
+    let mut seeds = BTreeMap::new();
+    if let Some(seed) = head.map(|row| seed(row, now)).transpose()?.flatten() {
+        seeds.insert(seed.bar.open_at, seed);
+    }
+    if let Some(row) = previous_head.filter(|row| row.end_time_unix == current) {
+        if row.timeframe != timeframe {
             return Err(ChartError::source());
         }
-        groups
-            .entry(row.open_at.div_euclid(width) * width)
-            .or_default()
-            .push(row);
+        if let Some(seed) = seed(row, current - 1)? {
+            seeds.insert(seed.bar.open_at, seed);
+        }
     }
-    let mut bars = Vec::with_capacity(groups.len());
+    let mut groups = BTreeMap::<i64, Vec<&ChartLiveMinute>>::new();
+    for row in rows.values() {
+        let bucket = bounds(timeframe, row.open_at)?.0;
+        if seeds
+            .get(&bucket)
+            .is_some_and(|seed| seed.max_minute_unix.is_some_and(|max| row.open_at <= max))
+        {
+            continue;
+        }
+        validate_ohlcv(
+            &row.open,
+            &row.high,
+            &row.low,
+            &row.close,
+            &row.volume,
+            &row.turnover,
+        )?;
+        groups.entry(bucket).or_default().push(row);
+    }
+    let mut bars = Vec::with_capacity(groups.len() + seeds.len());
     for (open_at, rows) in groups {
         let first = rows[0];
         let last = rows[rows.len() - 1];
-        let mut high = first.high.clone();
-        let mut low = first.low.clone();
-        let mut volume = "0".to_owned();
-        let mut turnover = "0".to_owned();
+        let existing = seeds.get(&open_at);
+        let mut high = existing.map_or_else(|| first.high.clone(), |seed| seed.bar.high.clone());
+        let mut low = existing.map_or_else(|| first.low.clone(), |seed| seed.bar.low.clone());
+        let mut volume = existing.map_or_else(|| "0".to_owned(), |seed| seed.bar.volume.clone());
+        let mut turnover =
+            existing.map_or_else(|| "0".to_owned(), |seed| seed.bar.turnover.clone());
         for row in &rows {
             if compare(&row.high, &high) == Ordering::Greater {
                 high = row.high.clone();
@@ -149,28 +263,37 @@ fn project(
             volume = add(&volume, &row.volume)?;
             turnover = add(&turnover, &row.turnover)?;
         }
-        let complete = rows.len() == width as usize / 60;
+        let close_at = bounds(timeframe, open_at)?.1;
+        let real_minutes = rows.len() + existing.map_or(0, |seed| seed.real_minutes);
+        let complete = real_minutes as i64 == (close_at - open_at) / 60;
         bars.push(LiveBar {
             open_at,
-            close_at: open_at + width,
-            open: first.open.clone(),
+            close_at,
+            open: existing.map_or_else(|| first.open.clone(), |seed| seed.bar.open.clone()),
             high,
             low,
             close: last.close.clone(),
-            volume: if width == 60 {
+            volume: if timeframe == "1m" {
                 first.volume.clone()
             } else {
                 volume
             },
-            turnover: if width == 60 {
+            turnover: if timeframe == "1m" {
                 first.turnover.clone()
             } else {
                 turnover
             },
-            confirmed: open_at + width <= now && rows.iter().all(|row| row.confirmed),
+            confirmed: close_at <= now && complete && rows.iter().all(|row| row.confirmed),
             complete,
         });
     }
+    for (_, mut seed) in seeds {
+        if !bars.iter().any(|bar| bar.open_at == seed.bar.open_at) {
+            seed.bar.confirmed = seed.bar.complete && seed.bar.close_at <= now;
+            bars.push(seed.bar);
+        }
+    }
+    bars.sort_by_key(|bar| bar.open_at);
     Ok(bars)
 }
 
@@ -190,6 +313,10 @@ struct Connection {
     saved: BTreeMap<i64, ChartLiveMinute>,
     saved_minute: i64,
     observed: BTreeMap<i64, ChartLiveMinute>,
+    head: Option<AggregateChartCandle>,
+    previous_head: Option<AggregateChartCandle>,
+    head_period: i64,
+    next_head_retry_at: i64,
     closed_through: i64,
 }
 
@@ -207,6 +334,44 @@ impl Connection {
             .event(kind)
             .json_data(envelope)
             .map_err(|_| ChartError::source())
+    }
+
+    async fn refresh_head(&mut self, now: i64) -> Result<(), ChartError> {
+        let period = bounds(&self.query.timeframe, now)?.0;
+        if self.head_period != period {
+            self.previous_head = self.head.take().filter(|row| {
+                row.open_time_unix == self.head_period && row.end_time_unix == period
+            });
+        }
+        self.head_period = period;
+        self.next_head_retry_at = now.saturating_add(5);
+        if matches!(self.query.timeframe.as_str(), "1m" | "5m") {
+            self.head = None;
+            self.next_head_retry_at = i64::MAX;
+            return Ok(());
+        }
+        let page = self
+            .state
+            .market
+            .chart_aggregate_head(self.query.instrument_id, &self.query.timeframe)
+            .await?;
+        if page.candles.len() > 1 || page.heads.len() > 1 || page.next_cursor_unix.is_some() {
+            return Err(ChartError::source());
+        }
+        page.snapshot.validate()?;
+        let head = page.heads.into_iter().next();
+        if let Some(head) = &head {
+            if head.instrument_id != self.query.instrument_id
+                || head.timeframe != self.query.timeframe
+            {
+                return Err(ChartError::source());
+            }
+            if seed(head, now)?.is_some() {
+                self.next_head_retry_at = i64::MAX;
+            }
+        }
+        self.head = head;
+        Ok(())
     }
 
     async fn refresh_saved(&mut self, now: i64) -> Result<(), ChartError> {
@@ -293,10 +458,27 @@ impl Connection {
         }
         let reconnect = self.source_epoch.as_deref() != Some(&snapshot.epoch)
             || (self.status != "live" && snapshot.status == ChartLiveStatus::Fresh);
-        if reconnect || self.saved_minute != now.div_euclid(60) {
+        let minute_changed = self.saved_minute != now.div_euclid(60);
+        if reconnect || minute_changed {
             self.refresh_saved(now).await?;
         }
-        let floor = (now.div_euclid(300) * 300 - 300).max(0);
+        if ((reconnect || minute_changed) && self.next_head_retry_at == i64::MAX)
+            || self.head_period != bounds(&self.query.timeframe, now)?.0
+            || now >= self.next_head_retry_at
+        {
+            self.refresh_head(now).await?;
+        }
+        let floor = if self.query.timeframe == "1m" {
+            (now.div_euclid(60) * 60 - 60).max(0)
+        } else {
+            bounds(
+                &self.query.timeframe,
+                bounds(&self.query.timeframe, now)?.0 - 1,
+            )?
+            .0
+            .max(now.div_euclid(60) * 60 - 119 * 60)
+            .max(0)
+        };
         let mut observed = self.observed.clone();
         observed.retain(|at, _| *at >= floor);
         for row in snapshot.minutes {
@@ -324,7 +506,13 @@ impl Connection {
         for (&at, row) in &self.saved {
             rows.insert(at, row.clone());
         }
-        let bars = project(&rows, &self.query.timeframe, now)?;
+        let bars = project(
+            &rows,
+            self.head.as_ref(),
+            self.previous_head.as_ref(),
+            &self.query.timeframe,
+            now,
+        )?;
         self.observed = observed;
         self.source_epoch = Some(snapshot.epoch);
         self.last_source = Some(version);
@@ -361,14 +549,13 @@ impl Connection {
                     Some(error.1.into()),
                 ),
             };
-            let width = if self.query.timeframe == "5m" {
-                300
-            } else {
-                60
-            };
             self.closed_through = self
                 .closed_through
-                .max((crate::now_ms() / 1000).div_euclid(width) * width)
+                .max(
+                    bounds(&self.query.timeframe, crate::now_ms() / 1000)
+                        .ok()?
+                        .0,
+                )
                 .max(0);
             // Never send an abandoned old preliminary bucket as either a
             // confirmed close or an unconfirmed candle behind the watermark.
@@ -381,7 +568,13 @@ impl Connection {
             });
             let snapshot = self.initial
                 || (status == "live" && self.status != "live")
-                || (status == "live" && old_epoch != self.source_epoch);
+                || (status == "live" && old_epoch != self.source_epoch)
+                || (status == "live"
+                    && self.last_bars.iter().any(|old| {
+                        !old.confirmed
+                            && old.open_at < self.closed_through
+                            && !bars.iter().any(|bar| bar.open_at == old.open_at)
+                    }));
             if snapshot {
                 let event = self
                     .event(
@@ -426,7 +619,7 @@ pub(super) async fn stream(
         return ChartError::invalid("invalid_chart_live_request").into_response();
     };
     if !(1..=i64::from(i32::MAX)).contains(&query.instrument_id)
-        || !matches!(query.timeframe.as_str(), "1m" | "5m")
+        || !TIMEFRAMES.contains(&query.timeframe.as_str())
     {
         return ChartError::invalid("unsupported_chart_live_scope").into_response();
     }
@@ -449,6 +642,10 @@ pub(super) async fn stream(
         saved: BTreeMap::new(),
         saved_minute: -1,
         observed: BTreeMap::new(),
+        head: None,
+        previous_head: None,
+        head_period: -1,
+        next_head_retry_at: 0,
         closed_through: 0,
     };
     let mut response = Sse::new(stream::unfold(connection, Connection::next))
