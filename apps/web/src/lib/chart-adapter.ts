@@ -273,19 +273,27 @@ export class ChartAdapter {
       }
       : undefined;
     const coverage = this.targetCoverage();
-    this.report({ kind: this.failure ? "error" : this.busy ? "loading" : "ready", count: this.bars.size + (this.live?.book.values().filter((entry) => !this.bars.has(entry.openAt) && this.domain && entry.openAt >= this.domain.from && entry.openAt < this.domain.to).length ?? 0), error: this.failure, limitReached: this.limitReached, emptyReason: this.emptyReason, ...(coverage ? { coverage } : {}), ...(history ? { history } : {}), indicators: this.indicatorStatus, live: this.liveStatus });
+    const emptyReason = coverage?.noTradeMinutes && !coverage.missingMinutes && !coverage.unknownRanges.length
+      ? "В выбранном окне сохранено подтверждённое отсутствие торговли."
+      : coverage?.missingMinutes ? "В выбранном окне отсутствуют сохранённые минуты."
+        : coverage?.unknownRanges.length ? "В выбранном окне нет сохранённого подтверждения покрытия." : this.emptyReason;
+    this.report({ kind: this.failure ? "error" : this.busy ? "loading" : "ready", count: this.bars.size + (this.live?.book.values().filter((entry) => !this.bars.has(entry.openAt) && this.domain && entry.openAt >= this.domain.from && entry.openAt < this.domain.to).length ?? 0), error: this.failure, limitReached: this.limitReached, emptyReason, ...(coverage ? { coverage } : {}), ...(history ? { history } : {}), indicators: this.indicatorStatus, live: this.liveStatus });
   }
   private targetCoverage(): ChartCoverage | undefined {
     const target = this.target;
     if (!target || missingChartRanges(target, this.covered).length) return undefined;
     const coverage: ChartCoverage = { status: "observed_only", missingMinutes: 0, noTradeMinutes: 0, incompleteBars: 0, unknownRanges: [] };
-    for (const part of this.coverages) {
-      if (part.range.from < target.from || part.range.to > target.to) return undefined;
+    const parts = this.coverages.filter(({ range }) => range.from < target.to && range.to > target.from).sort((a, b) => a.range.from - b.range.from);
+    let cursor = target.from;
+    for (const part of parts) {
+      if (part.range.from !== cursor || part.range.to > target.to) return undefined;
+      cursor = part.range.to;
       coverage.missingMinutes += part.coverage.missingMinutes;
       coverage.noTradeMinutes += part.coverage.noTradeMinutes;
       coverage.incompleteBars += part.coverage.incompleteBars;
       coverage.unknownRanges.push(...part.coverage.unknownRanges.filter((range) => range.from < target.to && range.to > target.from).map((range) => ({ from: Math.max(target.from, range.from), to: Math.min(target.to, range.to) })));
     }
+    if (cursor !== target.to) return undefined;
     coverage.unknownRanges = mergeChartRanges(coverage.unknownRanges);
     return coverage;
   }
@@ -527,8 +535,6 @@ export class ChartAdapter {
         this.initialized = true;
         this.emptyReason = page.coverage.status === "no_closed_bucket" ? "Для этого таймфрейма ещё нет закрытой свечи." : page.coverage.status === "no_saved_history" ? "У инструмента нет сохранённой истории." : undefined;
         this.coverages = page.range ? [{ range: page.range, coverage: page.coverage }] : [];
-        if (!page.bars.length && page.range && page.coverage.unknownRanges.length && page.coverage.unknownRanges.some((range) => range.from <= page.range!.from && range.to >= page.range!.to)) this.emptyReason = "В выбранном окне нет сохранённого подтверждения покрытия.";
-        if (!page.bars.length && page.coverage.noTradeMinutes > 0 && page.coverage.missingMinutes === 0 && !page.coverage.unknownRanges.length) this.emptyReason = "В выбранном окне сохранено подтверждённое отсутствие торговли.";
         if (page.range) {
           this.covered = [page.range]; this.target = page.range;
           this.applyBars(page.bars, page.range, true); this.notifyView();
@@ -554,13 +560,6 @@ export class ChartAdapter {
         this.applyBars(result.bars, result.range, false); this.emit();
       }
       this.ensureLive();
-      if (this.target && !this.bars.size && !missingChartRanges(this.target, this.covered).length) {
-        const coverage = this.targetCoverage();
-        this.emptyReason = coverage?.noTradeMinutes && !coverage.missingMinutes && !coverage.unknownRanges.length
-          ? "В выбранном окне сохранено подтверждённое отсутствие торговли."
-          : coverage?.missingMinutes ? "В выбранном окне отсутствуют сохранённые минуты."
-            : coverage?.unknownRanges.length ? "В выбранном окне нет сохранённого подтверждения покрытия." : this.emptyReason;
-      }
       if (this.target && !missingChartRanges(this.target, this.covered).length && !this.dragging && !this.wheelPending && this.canLoad() && !controller.signal.aborted) await this.loadIndicators(controller.signal);
     } catch (error) {
       if (!controller.signal.aborted) this.failure = error instanceof Error ? error.message : "Не удалось загрузить график.";
@@ -630,10 +629,7 @@ export class ChartAdapter {
     const to = Math.min(keepTo, extentTo);
     this.domain = { from, to };
     this.covered = this.covered.map((interval) => ({ from: Math.max(from, interval.from), to: Math.min(to, interval.to) })).filter((interval) => interval.from < interval.to);
-    this.coverages = this.coverages.flatMap((item) => {
-      const range = { from: Math.max(from, item.range.from), to: Math.min(to, item.range.to) };
-      return range.from < range.to ? [{ range, coverage: item.coverage }] : [];
-    });
+    this.coverages = this.coverages.filter(({ range }) => range.from >= from && range.to <= to);
     const candleData = []; const volumeData = [];
     const colors = chartColors(this.host);
     // Whitespace, not synthetic OHLCV, preserves actual UTC gaps on the shared time axis.

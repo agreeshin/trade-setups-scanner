@@ -283,6 +283,29 @@ describe("restored UTC windows and stable navigation", () => {
     expect(reports.mock.calls.at(-1)![0].history).toBeUndefined();
   });
 
+  it("reports only whole nonoverlapping coverage pages belonging to the target", async () => {
+    const start = 120_000;
+    historical = () => {
+      const { from, to } = queryRange(reads.at(-1)!.url);
+      return Promise.resolve(new Response(JSON.stringify({ bars: [], from, to, nextCursor: null, coverage: { status: "observed_only", missingMinutes: (to - from) / 60, noTradeMinutes: 0, incompleteBars: 0, unknownRanges: [] } })));
+    };
+    remount({ initialView: { from: start, to: start + 600 * 60, priceRange: null }, live: false }); await tick(0);
+    const move = async (left: number, right: number) => {
+      engine.move(viewToLogical({ from: start + left * 60, to: start + right * 60 }, engine.candles.data()[0]!.time, "1m")); await tick(200);
+    };
+    await move(200, 400);
+    expect(reports.mock.calls.at(-1)![0].coverage?.missingMinutes).toBe(200);
+    await move(250, 400);
+    expect(reports.mock.calls.at(-1)![0].coverage).toBeUndefined();
+    expect(reports.mock.calls.at(-1)![0].emptyReason).toBeUndefined();
+    await move(10_050, 10_250);
+    expect(engine.candles.data()[0]!.time).toBe(start + 250 * 60);
+    await move(250, 400);
+    expect(reports.mock.calls.at(-1)![0].coverage).toBeUndefined();
+    await move(200, 400);
+    expect(reports.mock.calls.at(-1)![0].coverage).toBeUndefined();
+  });
+
   it("fills the whole cold restored window in bounded pages without a latest read or anchor jump", async () => {
     const view: ChartView = { from: 120_000, to: 120_000 + 615 * 60, priceRange: { min: 4, max: 16 } };
     const changed = vi.fn();
