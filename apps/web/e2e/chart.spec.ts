@@ -99,6 +99,20 @@ async function chartFixture(page: Page, initial?: ChartWorkspace, prepareIndicat
   };
 }
 const plot = (page: Page) => page.getByRole("img", { name: /Свечи и объёмы/ });
+test("vertical field release preserves the last rendered candle position", async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 }); await chartFixture(page); await page.goto("/chart");
+  await expect.poll(async () => (await canvasPixels(page)).green).toBeGreaterThan(100);
+  const rect = (await plot(page).boundingBox())!;
+  const candleY = () => plot(page).evaluate((host) => {
+    const canvas = host.querySelectorAll("tr")[0]!.querySelectorAll("td")[1]!.querySelector("canvas")!;
+    const {data} = canvas.getContext("2d")!.getImageData(0, 0, canvas.width, canvas.height); let sum = 0; let count = 0;
+    for (let i = 0; i < data.length; i += 4) if (data[i+1]! > data[i]! * 1.3 && data[i+1]! > data[i+2]! * 1.1 && data[i+3]! > 200) { sum += Math.floor(i / 4 / canvas.width); count++; }
+    return sum / count;
+  });
+  await page.mouse.move(rect.x + 400, rect.y + 250); await page.mouse.down(); await page.mouse.move(rect.x + 400, rect.y + 340, { steps: 12 }); await page.waitForTimeout(100);
+  const before = await candleY(); await page.mouse.up(); await page.waitForTimeout(300); const after = await candleY();
+  expect(Math.abs(after - before)).toBeLessThan(1);
+});
 async function canvasPixels(page: Page) {
   return plot(page).evaluate((host) => {
     let green = 0; let red = 0; let dark = 0; let light = 0;
@@ -1090,6 +1104,9 @@ test("server rays, real RSI gap/width 5, native price-RSI resize and style chang
   const pivot = dialog.getByRole("region", { name: "Экстремум 1", exact: true });
   await expect(pivot.getByLabel("Таймфрейм экстремумов", { exact: true })).toHaveValue("60");
   await pivot.getByLabel("Таймфрейм экстремумов", { exact: true }).selectOption("240");
+  await pivot.getByRole("button", { name: "Выбрать цвет", exact: true }).click();
+  await page.getByRole("button", { name: "#4caf50", exact: true }).click();
+  await expect(pivot.getByLabel("Цвет линии", { exact: true })).toHaveValue("#4caf50");
   await pivot.getByLabel("Цвет линии", { exact: true }).fill("#ff00ff"); await pivot.getByLabel("Толщина, px").fill("5"); await pivot.getByRole("button", { name: "Применить Экстремум 1" }).click();
   await expect.poll(() => fixture.indicatorRequests.length).toBe(2);
   await dialog.getByRole("button", { name: "Добавить RSI" }).click(); await expect.poll(() => fixture.indicatorRequests.length).toBe(3);

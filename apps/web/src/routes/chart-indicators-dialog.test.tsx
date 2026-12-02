@@ -42,3 +42,16 @@ it("bounds the page-owned instance list at the catalog limit and explains absent
   expect(settings()).toHaveLength(8); expect(within(dialog).getByRole("button", { name: "Добавить RSI" })).toBeDisabled(); expect(within(dialog).getByRole("button", { name: "Добавить Экстремум" })).toBeDisabled();
   expect(within(dialog).getByText("Лимит 8 экземпляров, включая скрытые.")).toBeVisible(); expect(within(dialog).getAllByText(/Сервер ещё не реализует эти выходы/)).toHaveLength(8);
 });
+it("previews a palette color and saves it only when the indicator form is applied", async () => {
+  const { user, dialog } = await open();
+  await user.click(within(dialog).getByRole("button", { name: "Добавить RSI" }));
+  const first = within(dialog).getByRole("region", { name: "RSI 1" });
+  const original = settings()[0]!.presentation.color;
+  await user.click(within(first).getByRole("button", { name: "Выбрать цвет" }));
+  await user.click(screen.getByRole("button", { name: "#4caf50" }));
+  expect(within(first).getByLabelText("Цвет линии")).toHaveValue("#4caf50");
+  expect(first.querySelector('[data-slot="color-swatch"]')).toHaveStyle({ backgroundColor: "#4caf50" });
+  expect(settings()[0]!.presentation.color).toBe(original);
+  await user.click(within(first).getByRole("button", { name: "Применить RSI 1" }));
+  expect(settings()[0]!.presentation.color).toBe("#4caf50");
+});

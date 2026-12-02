@@ -3,6 +3,7 @@ import { Eye, EyeOff, SlidersHorizontal, Trash2 } from "lucide-react";
 import { Alert } from "../components/ui/alert";
 import { Button } from "../components/ui/button";
 import { Checkbox } from "../components/ui/checkbox";
+import { ColorPicker } from "../components/ui/color-picker";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, DialogTrigger } from "../components/ui/dialog";
 import { Field } from "../components/ui/field";
 import { Input } from "../components/ui/input";
@@ -48,7 +49,7 @@ function IndicatorSettings({ indicator, index, definition, onChange, onRemove }:
       </Field> : <Field key={parameter.name} label={parameter.name === "length" ? "Период RSI" : parameter.name === "leftMinutes" ? "Слева, минут" : "Справа, минут"} hint={`${parameter.minimum}–${parameter.maximum}`}>
         {(control) => <Input {...control} name={parameter.name} type="number" required step={1} min={parameter.minimum} max={parameter.maximum} defaultValue={computation.definitionId === "rsi-wilder" ? computation.params.length : parameter.name === "leftMinutes" ? computation.params.leftMinutes : parameter.name === "confirmationMinutes" ? computation.params.confirmationMinutes ?? parameter.default : computation.params.rightMinutes} />}
       </Field>)}
-      <Field label="Цвет линии" hint="#RGB или #RRGGBB">{(control) => <Input {...control} name="color" required maxLength={7} pattern="#[0-9a-fA-F]{3}([0-9a-fA-F]{3})?" defaultValue={presentation.color} />}</Field>
+      <Field label="Цвет линии" hint="#RGB или #RRGGBB">{(control) => <ColorPicker {...control} name="color" required maxLength={7} pattern="#[0-9a-fA-F]{3}([0-9a-fA-F]{3})?" defaultValue={presentation.color} />}</Field>
       <Field label="Толщина, px">{(control) => <Input {...control} name="width" type="number" required min={1} max={5} step={1} defaultValue={presentation.width} />}</Field>
       <Field label="Тип линии">{(control) => <Select {...control} name="lineStyle" defaultValue={presentation.lineStyle}><option value="solid">Сплошная</option><option value="dashed">Штриховая</option><option value="dotted">Пунктирная</option></Select>}</Field>
       {computation.definitionId === "rsi-wilder" && <>
