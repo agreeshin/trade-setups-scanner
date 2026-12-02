@@ -1,4 +1,5 @@
 import { expect, test, type Page } from "@playwright/test";
+import { readFileSync } from "node:fs";
 import type { ChartWorkspace, ChartWorkspaceOperation } from "../src/lib/chart-workspace";
 import { chartIndicatorCatalogFixture, chartIndicatorResponseFixture } from "../test/chart-indicator-fixture";
 import type { ChartIndicator, IndicatorComputation, IndicatorScope } from "../src/lib/chart-indicators";
@@ -942,6 +943,73 @@ async function svgScreenshotPixels(page: Page, png: Buffer, probe?: { x: number;
   }, { base64: png.toString("base64"), probe });
 }
 const nativeSeparators = (page: Page) => plot(page).locator('div[style*="row-resize"][style*="absolute"]');
+
+test("same saved history renders the Rust oracle RSI and independent pivot rays", async ({ page }) => {
+  const oracle = JSON.parse(readFileSync(new URL("../test/chart-rust-oracle.json", import.meta.url), "utf8")) as {
+    bars: import("../src/lib/chart-api").ChartBar[];
+    response: import("../src/lib/chart-indicators").IndicatorResponse;
+  };
+  const { scope, instances } = oracle.response;
+  const [pivot, rsi] = instances;
+  const settings = instances.map(({ instance }, index): ChartIndicator => ({ computation: instance, visible: true, presentation: { color: index === 0 ? "#ff00ff" : "#00ffff", width: 3, lineStyle: "solid", overbought: 70, oversold: 30 } }));
+  await page.setViewportSize({ width: 1440, height: 900 });
+  const fixture = await chartFixture(page, indicatorWorkspace(settings));
+  await page.route("**/v1/instruments*", (route) => route.fulfill({ json: { instruments: [{ id: scope.instrumentId, symbol: "BTCUSDT", exchange: "bybit", category: "linear", status: "Trading" }] } }));
+  await page.route("**/v1/chart/bars?*", (route) => {
+    const query = new URL(route.request().url()).searchParams;
+    const from = query.has("from") ? Number(query.get("from")) : scope.asOf - 60;
+    const to = query.has("to") ? Number(query.get("to")) : scope.asOf;
+    return route.fulfill({ json: { bars: oracle.bars.filter((bar) => bar.openAt >= from && bar.openAt < to), from, to, nextCursor: null, latestAnchor: { closeAt: scope.asOf }, coverage: { status: "observed_only" } } });
+  });
+  const requests: unknown[] = [];
+  await page.route("**/v1/chart/indicator-requests", (route) => {
+    requests.push(route.request().postDataJSON());
+    return route.fulfill({ json: oracle.response });
+  });
+  await page.goto(`/chart${directChartSearch({ instrumentId: String(scope.instrumentId), tf: scope.timeframe, from: String(scope.from), to: String(scope.to) })}`);
+  await expect(page.getByLabel("Состояние индикаторов")).toContainText("RSI: готов");
+  expect(requests).toEqual([{ scope, instances: instances.map(({ instance }) => instance) }]);
+  const stroke = plot(page).locator("svg[data-chart-rsi] path");
+  const expected = rsi!.values.map((point, index) => `${index === 0 ? "M" : "L"}${(point.openAt - scope.from) / 60} ${Number(point.value)}`).join(" ");
+  await expect(stroke).toHaveAttribute("d", expected);
+  const transform = await stroke.evaluate((node) => {
+    const matrix = (node as SVGPathElement).transform.baseVal.consolidate()!.matrix;
+    const box = node.closest("svg")!.getBoundingClientRect();
+    return { a: matrix.a, e: matrix.e, x: box.x, y: box.y };
+  });
+  // Probe actual painted ray rows using the shared native time axis. Each ends at its own Rust timestamp.
+  const price = plot(page).locator("canvas").first();
+  const rect = (await price.boundingBox())!;
+  const rays = pivot!.objects;
+  const probe = async () => price.evaluate((canvas, params) => {
+    const c = canvas as HTMLCanvasElement;
+    const box = c.getBoundingClientRect(); const ratio = c.width / box.width;
+    const img = c.getContext("2d")!.getImageData(0, 0, c.width, c.height);
+    const rows: { y: number; left: number; right: number }[] = [];
+    for (let y = 0; y < c.height; y++) {
+      let left = c.width; let right = -1;
+      for (let x = 0; x < c.width; x++) {
+        const i = (y * c.width + x) * 4;
+        if (img.data[i]! > 220 && img.data[i + 1]! < 30 && img.data[i + 2]! > 220) { left = Math.min(left, x); right = x; }
+      }
+      if (right - left > params.a * ratio / 2) rows.push({ y: y * box.height / c.height, left: left / ratio, right: right / ratio });
+    }
+    return rows;
+  }, { a: transform.a });
+  const x = (at: number) => transform.e + transform.a * (at - scope.from) / 60;
+  await expect.poll(async () => (await probe()).length).toBeGreaterThanOrEqual(rays.length);
+  const rows = await probe();
+  for (const ray of rays) {
+    const left = Math.max(0, x(ray.anchorAt)); const right = Math.min(rect.width - 1, x(ray.endedAt ?? scope.asOf));
+    const row = rows.find((row) => Math.abs(row.left - left) < 5 && Math.abs(row.right - right) < 5);
+    expect(row, `painted ray ${ray.price}`).toBeDefined();
+    await page.mouse.move(rect.x + (left + right) / 2, rect.y + row!.y);
+    await expect(page.getByLabel("Свеча под курсором")).toContainText(`Экстремум ${ray.price}`);
+  }
+  await page.mouse.move(transform.x + x(scope.from + 2 * 60), rect.y + 20);
+  await expect(page.getByLabel("Свеча под курсором")).toContainText(`RSI (2): ${rsi!.values[2]!.value}`);
+  expect(fixture.errors).toEqual([]);
+});
 
 test("server rays, real RSI gap/width 5, native price-RSI resize and style changes preserve loaded navigation", async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 900 }); const fixture = await chartFixture(page);

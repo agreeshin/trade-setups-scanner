@@ -1,6 +1,59 @@
 use super::*;
 
 #[tokio::test]
+async fn browser_same_history_oracle() {
+    let start = 1_796_022_000;
+    let highs = [
+        "11", "18", "12", "11", "15", "12", "11", "13", "12", "16", "12", "11", "12", "11", "19",
+        "13", "12", "14", "12", "11",
+    ];
+    let closes = [
+        "10", "12", "11", "10", "13", "11", "10", "12", "11", "14", "11", "10", "11", "10", "15",
+        "12", "11", "13", "11", "10",
+    ];
+    let raw: Vec<_> = highs
+        .iter()
+        .zip(closes)
+        .enumerate()
+        .map(|(i, (high, close))| candle(start + i as i64 * 60, high, close))
+        .collect();
+    let f = fixture(raw.clone(), vec![], start).await;
+    let from = start + 3 * 60;
+    let to = start + 20 * 60;
+    let (status, mut response) =
+        request(&f, body("1m", from, to, to, vec![pivot(), rsi("r")])).await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    let rays = response["instances"][0]["objects"].as_array().unwrap();
+    let old = rays
+        .iter()
+        .find(|ray| ray["anchorAt"] == start + 60)
+        .unwrap();
+    assert_eq!(old["activeAtFrom"], true);
+    assert_eq!(old["endedAt"], start + 14 * 60);
+    assert!(rays.iter().any(|ray| ray["endedAt"].is_null()));
+    assert_eq!(
+        response["instances"][1]["values"][0]["value"],
+        "40.00000000"
+    );
+    let bars: Vec<_> = raw.iter().map(|row| {
+        let at = row["openTimeUnix"].as_i64().unwrap();
+        json!({"openAt":at,"closeAt":at+60,"open":row["open"],"high":row["high"],"low":row["low"],"close":row["close"],"volume":row["volume"],"turnover":row["quoteTurnover"],"complete":true})
+    }).collect();
+    // Wall-clock execution metadata is not part of the deterministic calculation.
+    response["computedAt"] = json!(to);
+    let oracle = json!({"bars":bars,"response":response});
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../../apps/web/test/chart-rust-oracle.json");
+    if std::env::var_os("UPDATE_CHART_RUST_ORACLE").is_some() {
+        std::fs::write(&path, serde_json::to_string_pretty(&oracle).unwrap() + "\n").unwrap();
+    } else {
+        let expected: Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(oracle, expected, "Rust oracle fixture drift");
+    }
+}
+
+#[tokio::test]
 async fn catalog_auth_post_origin_and_shared_admission() {
     let f = fixture(vec![candle(0, "10", "10")], vec![], 0).await;
     for method in ["GET", "POST"] {
