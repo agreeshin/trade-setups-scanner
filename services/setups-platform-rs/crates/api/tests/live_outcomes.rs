@@ -496,9 +496,19 @@ async fn postgres_http_persist_refresh_cached_reads_pagination_failures_and_auth
         assert_eq!(value["error"], "setups_analytics_outcomes_missing");
         assert_eq!(market.calls.load(Ordering::SeqCst), 0);
         market.failure.store(1, Ordering::SeqCst);
-        assert_eq!(request(&app, "POST", &uri, json!({})).await.0, StatusCode::BAD_GATEWAY);
-        assert!(sqlx::query_scalar::<_, bool>("select trade_outcome is null from live_setups where id=$1")
-            .bind(id as i32).fetch_one(&pool).await.unwrap());
+        assert_eq!(
+            request(&app, "POST", &uri, json!({})).await.0,
+            StatusCode::BAD_GATEWAY
+        );
+        assert!(
+            sqlx::query_scalar::<_, bool>(
+                "select trade_outcome is null from live_setups where id=$1"
+            )
+            .bind(id as i32)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        );
         market.failure.store(0, Ordering::SeqCst);
         let (status, first) = request(&app, "POST", &uri, json!({})).await;
         assert_eq!(status, StatusCode::OK);
@@ -745,4 +755,26 @@ async fn postgres_same_cutoff_repair_cas_terminal_and_owner_protection() {
         assert!(untouched);
     })
     .await;
+}
+
+#[tokio::test]
+#[ignore = "requires isolated TEST_DATABASE_URL ending _test with CREATEDB"]
+async fn postgres_outcome_timestamp_bounds_preserve_existing_row() {
+    isolated(|pool| async move {
+        let slot = profile(&pool, "admin").await;
+        let id = setup(&pool, slot, RAW).await;
+        let valid = json!({"status":"no_data","observedThroughUnix":0,"evaluatedAtUnix":0,"entryTimeUnix":null,"closeTimeUnix":null});
+        assert!(setups_db::live_outcomes::save(&pool, "admin", id, &valid, false, None).await.unwrap().1);
+        for field in ["observedThroughUnix", "evaluatedAtUnix", "entryTimeUnix", "closeTimeUnix"] {
+            for invalid in [json!(-1), json!(4_102_444_801_i64), json!(1.5), json!("1")] {
+                let mut bad = valid.clone();
+                bad[field] = invalid;
+                assert!(matches!(setups_db::live_outcomes::save(&pool, "admin", id, &bad, true, Some(&valid)).await, Err(setups_db::DbError::Json(_))));
+            }
+        }
+        let stored: Value = sqlx::query_scalar("select trade_outcome from live_setups where id=$1").bind(id as i32).fetch_one(&pool).await.unwrap();
+        assert_eq!(stored, valid);
+        let max = json!({"status":"no_data","observedThroughUnix":4_102_444_800_i64,"evaluatedAtUnix":4_102_444_800_i64,"entryTimeUnix":4_102_444_800_i64,"closeTimeUnix":4_102_444_800_i64});
+        assert_eq!(setups_db::live_outcomes::save(&pool, "admin", id, &max, true, Some(&valid)).await.unwrap(), (max, true));
+    }).await;
 }

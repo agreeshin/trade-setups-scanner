@@ -12,11 +12,16 @@ it("reads integral outcome metadata and distinguishes missing results from unclo
   expect(parseSetupTradeOutcome(null)).toBeNull();
   expect(parseSetupTradeOutcome(undefined)).toBeNull();
   expect(parseSetupTradeOutcome({ ...outcome, status: "unclosed", closeTimeUnix: null, closePrice: null, riskReturn: null, isFinal: false })?.status).toBe("unclosed");
+  for (const at of [0, 4_102_444_800]) {
+    const bounded = { ...outcome, entryTimeUnix: at, closeTimeUnix: at, evaluatedAtUnix: at, observedThroughUnix: at };
+    expect(parseSetupTradeOutcome(bounded)).toEqual(bounded);
+  }
 });
 
 it.each([
   { status: "other" }, { status: ["tp"] }, { closePrice: Infinity }, { riskReturn: NaN },
   { observedThroughUnix: 1.5 }, { evaluatedAtUnix: undefined }, { isFinal: "true" }, { closeTimeUnix: -1 },
+  { evaluatedAtUnix: 4_102_444_801 }, { observedThroughUnix: 4_102_444_801 }, { entryTimeUnix: 4_102_444_801 }, { closeTimeUnix: 4_102_444_801 },
 ])("rejects malformed persisted fields %j", (invalid) => {
   expect(() => parseSetupTradeOutcome({ ...outcome, ...invalid })).toThrow("Некорректный сохранённый результат");
 });

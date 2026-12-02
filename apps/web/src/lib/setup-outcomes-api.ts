@@ -31,6 +31,7 @@ const isRecord = (value: unknown): value is Record<string, unknown> =>
   value !== null && typeof value === "object" && !Array.isArray(value);
 const isCount = (value: unknown): value is number =>
   typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+const isUnix = (value: unknown): value is number => isCount(value) && value <= 4_102_444_800;
 const isNullableNumber = (value: unknown): value is number | null =>
   value === null || (typeof value === "number" && Number.isFinite(value));
 const isStatus = (value: unknown): value is SetupTradeOutcomeStatus =>
@@ -41,12 +42,12 @@ export function parseSetupTradeOutcome(value: unknown): SetupTradeOutcome | null
   if (value === null || value === undefined) return null;
   if (!isRecord(value)
     || !isStatus(value.status)
-    || !(value.entryTimeUnix === null || isCount(value.entryTimeUnix))
-    || !(value.closeTimeUnix === null || isCount(value.closeTimeUnix))
+    || !(value.entryTimeUnix === null || isUnix(value.entryTimeUnix))
+    || !(value.closeTimeUnix === null || isUnix(value.closeTimeUnix))
     || !isNullableNumber(value.entryPrice) || !isNullableNumber(value.gateThreshold)
     || !isNullableNumber(value.tpPrice) || !isNullableNumber(value.slPrice)
     || !isNullableNumber(value.closePrice) || !isNullableNumber(value.riskReturn)
-    || !isCount(value.evaluatedAtUnix) || !isCount(value.observedThroughUnix)
+    || !isUnix(value.evaluatedAtUnix) || !isUnix(value.observedThroughUnix)
     || typeof value.isFinal !== "boolean") {
     throw new Error("Некорректный сохранённый результат сделки в ленте.");
   }

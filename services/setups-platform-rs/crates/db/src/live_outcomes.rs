@@ -2,6 +2,8 @@
 use crate::{DbError, PgPool};
 use serde_json::Value;
 
+const MAX_UNIX: i64 = 4_102_444_800;
+
 /// Returns the durable winner, including when a concurrent calculation already won.
 /// No transaction or row lock is held while callers read candles or calculate.
 pub async fn save(
@@ -18,6 +20,19 @@ pub async fn save(
     let evaluated = outcome["evaluatedAtUnix"]
         .as_i64()
         .ok_or_else(|| DbError::Json("live_outcome_timestamp_missing".into()))?;
+    if !(0..=MAX_UNIX).contains(&observed)
+        || !(0..=MAX_UNIX).contains(&evaluated)
+        || ["entryTimeUnix", "closeTimeUnix"].iter().any(|field| {
+            outcome.get(*field).is_some_and(|value| {
+                !value.is_null()
+                    && !value
+                        .as_i64()
+                        .is_some_and(|at| (0..=MAX_UNIX).contains(&at))
+            })
+        })
+    {
+        return Err(DbError::Json("live_outcome_timestamp_out_of_range".into()));
+    }
     let updated: Option<Value> = sqlx::query_scalar(
         "update live_setups l set trade_outcome=$3 where l.id=$1 \
          and exists(select 1 from adaptive_profiles p where p.id=l.adaptive_slot_id and p.owner_id=$2) \
