@@ -20,7 +20,7 @@ function dash(context: CanvasRenderingContext2D, style: IndicatorPresentation): 
   context.setLineDash(indicatorLineDash(style));
 }
 interface RenderRay { id: string; ray: IndicatorRay; style: IndicatorPresentation; asOf: number }
-interface RayGeometry extends RenderRay { left: number; right: number; y: number; anchor: number; confirmed: number }
+interface RayGeometry extends RenderRay { left: number; right: number; y: number }
 
 /** A single Canvas primitive, not a series per ray: exact minute coordinates never add time points
  * to the candle scale. Geometry/hover caches are replaced, capped by the parsed 32,768-item response. */
@@ -45,10 +45,10 @@ export class ChartRayPrimitive implements ISeriesPrimitive, IPrimitivePaneRender
     const x = indicatorCoordinateTransform(this.chart, domain.from, this.timeframe);
     if (!x) return this.geometry;
     for (const entry of this.rays) {
-      const anchor = x.at(entry.ray.anchorAt); const end = x.at(entry.ray.endedAt ?? entry.asOf); const confirmed = x.at(entry.ray.availableAt);
+      const anchor = x.at(entry.ray.anchorAt); const end = entry.ray.endedAt === null ? width : x.at(entry.ray.endedAt);
       const y = this.candles.priceToCoordinate(Number(entry.ray.price));
-      if (anchor === null || end === null || confirmed === null || y === null || y < 0 || y > height || end < 0 || anchor > width) continue;
-      this.geometry.push({ ...entry, left: Math.max(0, anchor), right: Math.min(width, end), y, anchor, confirmed });
+      if (y === null || y < 0 || y > height || end < 0 || anchor > width) continue;
+      this.geometry.push({ ...entry, left: Math.max(0, anchor), right: Math.min(width, end), y });
     }
     return this.geometry;
   }
@@ -57,10 +57,8 @@ export class ChartRayPrimitive implements ISeriesPrimitive, IPrimitivePaneRender
     target.useMediaCoordinateSpace(({ context, mediaSize }) => {
       context.save(); context.beginPath(); context.rect(0, 0, mediaSize.width, mediaSize.height); context.clip();
       for (const item of geometry) {
-        dash(context, item.style); context.fillStyle = item.style.color;
+        dash(context, item.style);
         context.beginPath(); context.moveTo(item.left, item.y); context.lineTo(item.right, item.y); context.stroke();
-        context.beginPath(); context.arc(item.anchor, item.y, Math.max(2, item.style.width), 0, Math.PI * 2); context.fill();
-        if (item.confirmed >= item.left && item.confirmed <= item.right) context.fillRect(item.confirmed - 2, item.y - 2, 4, 4);
       }
       context.restore();
     });

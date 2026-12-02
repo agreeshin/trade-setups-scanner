@@ -80,8 +80,9 @@ describe("bounded indicator Canvas primitives", () => {
     const primitive = new ChartRayPrimitive(f.chart, f.candles, "5m", () => scope);
     primitive.setRays([{ id: "one/same-id", style: config("pivot-high-ray", "one").presentation, asOf: 60_300, ray: { id: "same-id", anchorAt: 59_700, availableAt: 59_820, price: "115", endedAt: null, endAvailableAt: null, activeAtFrom: true } }]);
     const { target, context } = canvasTarget(); primitive.draw(target);
-    expect(context.moveTo).toHaveBeenCalledWith(0, 70); expect(context.lineTo).toHaveBeenCalledWith(20, 70);
-    expect(primitive.hitTest(25, 70)).toBeNull();
+    expect(context.moveTo).toHaveBeenCalledWith(0, 70); expect(context.lineTo).toHaveBeenCalledWith(400, 70);
+    expect(context.arc).not.toHaveBeenCalled(); expect(context.fillRect).not.toHaveBeenCalled();
+    expect(primitive.hitTest(399, 70)?.externalId).toBe("one/same-id");
   });
   it("draws only contiguous ready RSI runs: no bridge over null, warmup or omitted buckets; width 5 is real Canvas width", () => {
     const f = fixture(); const layer = new ChartIndicatorRenderer(f.chart, f.candles, "1m", () => ({ from: 60_000, to: 60_480 }), 0.25, vi.fn(), f.volumes);

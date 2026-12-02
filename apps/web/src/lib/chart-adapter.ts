@@ -459,6 +459,12 @@ export class ChartAdapter {
       this.indicatorRenderer?.finishResize(); return; // Divider is not a time/view gesture.
     }
     const priceGesture = this.priceGesture;
+    // The native field drag also scrolls the unlocked price scale after pointerMove.
+    // Commit the range actually displayed by the engine, not the earlier pointer sample.
+    if (!priceGesture && this.priceStart && this.manualPrice) {
+      const displayed = this.candles.priceScale().getVisibleRange();
+      if (displayed) this.manualPrice = { min: displayed.from, max: displayed.to };
+    }
     this.dragging = false; this.priceGesture = false; this.priceStart = undefined; this.gestureView = undefined; this.releasePointer();
     this.flushLive();
     if (priceGesture) {
