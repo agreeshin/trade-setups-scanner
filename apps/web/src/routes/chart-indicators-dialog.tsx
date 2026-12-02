@@ -12,6 +12,8 @@ import type { ChartTimeframe } from "../lib/chart-api";
 import { randomRequestId } from "../lib/utils";
 import { useRouteActive } from "./route-active";
 
+const pivotTimeframes = [[1, "1m"], [2, "2m"], [5, "5m"], [10, "10m"], [15, "15m"], [30, "30m"], [60, "1h"], [120, "2h"], [240, "4h"], [1440, "1d"]] as const;
+
 function IndicatorSettings({ indicator, index, definition, onChange, onRemove }: { indicator: ChartIndicator; index: number; definition: IndicatorDefinition | undefined; onChange: (indicator: ChartIndicator) => void; onRemove: () => void }) {
   const [error, setError] = useState<string | null>(null);
   const { computation, presentation } = indicator;
@@ -30,19 +32,21 @@ function IndicatorSettings({ indicator, index, definition, onChange, onRemove }:
     const oversold = computation.definitionId === "rsi-wilder" ? number("oversold") : presentation.oversold;
     if (!Number.isFinite(overbought) || !Number.isFinite(oversold) || oversold < 0 || overbought > 100 || oversold >= overbought) { setError("Уровни RSI: 0 ≤ перепроданность < перекупленность ≤ 100."); return; }
     const next = computation.definitionId === "pivot-high-ray"
-      ? { ...computation, params: { leftMinutes: number("leftMinutes"), rightMinutes: number("rightMinutes") } }
+      ? { ...computation, version: definition.version, params: { leftMinutes: number("leftMinutes"), rightMinutes: number("rightMinutes"), ...(definition.version === 2 ? { confirmationMinutes: number("confirmationMinutes") } : {}) } }
       : { ...computation, params: { length: number("length") } };
     setError(null); onChange({ ...indicator, computation: next, presentation: { color, width, lineStyle, overbought, oversold } });
   }
   return <section aria-label={name} className="space-y-3 rounded-lg border border-input p-3">
-    <div className="flex items-center justify-between gap-2"><h3 className="text-sm font-semibold">{name} <span className="text-xs font-normal text-muted-foreground">v1</span></h3><div className="flex items-center gap-1">
+    <div className="flex items-center justify-between gap-2"><h3 className="text-sm font-semibold">{name} <span className="text-xs font-normal text-muted-foreground">v{computation.version}</span></h3><div className="flex items-center gap-1">
       <Button type="button" variant="ghost" size="sm" aria-label={`${indicator.visible ? "Скрыть" : "Показать"} ${name}`} aria-pressed={indicator.visible} onClick={() => onChange({ ...indicator, visible: !indicator.visible })}>{indicator.visible ? <Eye className="size-3.5" aria-hidden="true" /> : <EyeOff className="size-3.5" aria-hidden="true" />}{indicator.visible ? "Скрыть" : "Показать"}</Button>
       <Button type="button" variant="ghost" size="icon" aria-label={`Удалить ${name}`} onClick={onRemove}><Trash2 className="size-3.5" aria-hidden="true" /></Button>
     </div></div>
-    <p className="text-xs text-muted-foreground">{computation.definitionId === "pivot-high-ray" ? "Только закрытые 1m: лучи одинаковы на всех таймфреймах при одном горизонте знания." : "Закрытия выбранного таймфрейма. Шкала 0–100, прогрев и пробелы определяет сервер."}</p>
+    <p className="text-xs text-muted-foreground">{computation.definitionId === "pivot-high-ray" ? "Собственный таймфрейм экстремумов не зависит от периода графика. Вершины и перекрытия определяются по закрытым минутам." : "Закрытия выбранного таймфрейма. Шкала 0–100, прогрев и пробелы определяет сервер."}</p>
     <form onSubmit={apply} className="grid grid-cols-2 gap-3">
-      {(definition?.parameters ?? []).map((parameter) => <Field key={parameter.name} label={parameter.name === "length" ? "Период RSI" : parameter.name === "leftMinutes" ? "Слева, минут" : "Справа, минут"} hint={`${parameter.minimum}–${parameter.maximum}`}>
-        {(control) => <Input {...control} name={parameter.name} type="number" required step={1} min={parameter.minimum} max={parameter.maximum} defaultValue={computation.definitionId === "rsi-wilder" ? computation.params.length : parameter.name === "leftMinutes" ? computation.params.leftMinutes : computation.params.rightMinutes} />}
+      {(definition?.parameters ?? []).map((parameter) => parameter.name === "confirmationMinutes" && computation.definitionId === "pivot-high-ray" ? <Field key={parameter.name} label="Таймфрейм экстремумов" hint="Независимо от графика">
+        {(control) => { const selected = computation.params.confirmationMinutes ?? parameter.default; return <Select {...control} name={parameter.name} defaultValue={String(selected)}>{pivotTimeframes.map(([minutes, label]) => <option key={minutes} value={minutes}>{label}</option>)}{!pivotTimeframes.some(([minutes]) => minutes === selected) && <option value={selected}>{selected}m</option>}</Select>; }}
+      </Field> : <Field key={parameter.name} label={parameter.name === "length" ? "Период RSI" : parameter.name === "leftMinutes" ? "Слева, минут" : "Справа, минут"} hint={`${parameter.minimum}–${parameter.maximum}`}>
+        {(control) => <Input {...control} name={parameter.name} type="number" required step={1} min={parameter.minimum} max={parameter.maximum} defaultValue={computation.definitionId === "rsi-wilder" ? computation.params.length : parameter.name === "leftMinutes" ? computation.params.leftMinutes : parameter.name === "confirmationMinutes" ? computation.params.confirmationMinutes ?? parameter.default : computation.params.rightMinutes} />}
       </Field>)}
       <Field label="Цвет линии" hint="#RGB или #RRGGBB">{(control) => <Input {...control} name="color" required maxLength={7} pattern="#[0-9a-fA-F]{3}([0-9a-fA-F]{3})?" defaultValue={presentation.color} />}</Field>
       <Field label="Толщина, px">{(control) => <Input {...control} name="width" type="number" required min={1} max={5} step={1} defaultValue={presentation.width} />}</Field>

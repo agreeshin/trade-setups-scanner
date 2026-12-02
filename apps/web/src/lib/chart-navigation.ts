@@ -1,4 +1,4 @@
-import { MAX_VISIBLE_BUCKETS, bucketAt, bucketDistance, shiftBucket, type ChartRange, type ChartTimeframe } from "./chart-api";
+import { bucketAt, bucketDistance, shiftBucket, type ChartRange, type ChartTimeframe } from "./chart-api";
 
 export interface ChartPriceRange { min: number; max: number }
 export interface ChartView extends ChartRange { priceRange: ChartPriceRange | null }
@@ -25,7 +25,7 @@ export function logicalToView(range: ChartRange, origin: number, timeframe: Char
 /** Scale the full (inclusive) logical span, retaining a fractional, not snapped, anchor. */
 export function zoomLogicalRange(range: ChartRange, factor: number, anchor = range.to): ChartRange {
   const count = range.to - range.from + 1;
-  const nextCount = Math.max(2, Math.min(MAX_VISIBLE_BUCKETS, count * factor));
+  const nextCount = Math.max(2, count * factor);
   const to = anchor + (range.to - anchor) * nextCount / count;
   return { from: to - nextCount + 1, to };
 }

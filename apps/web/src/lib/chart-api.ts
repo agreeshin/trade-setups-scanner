@@ -22,7 +22,6 @@ export interface ChartCoverage {
   unknownRanges: ChartRange[];
 }
 export interface ChartBarsPage { bars: ChartBar[]; range: ChartRange | undefined; coverage: ChartCoverage; latestCloseAt?: number }
-export const MAX_VISIBLE_BUCKETS = 2_000;
 export const MAX_CACHED_BUCKETS = 10_000;
 export const MAX_CHART_RESPONSE_BUCKETS = 1_000;
 export const CHART_PAGE_BUCKETS = 200;

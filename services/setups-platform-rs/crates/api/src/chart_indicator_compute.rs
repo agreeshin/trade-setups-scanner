@@ -1,14 +1,23 @@
 //! Thin projections over the common core; never a second indicator formula.
 use super::{
-    super::{ChartError, bounds},
+    super::{ChartError, ChartState, bounds},
     contract::*,
     source::{Prepared, hex},
 };
 use setups_indicators::{
     GapReason, PivotHighRay, PivotLimits, PivotParams, Ray, RayEvent, RsiInput, RsiParams,
-    RsiWilder,
+    RsiWilder, ScheduledPivotHighRay,
 };
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::Arc};
+
+// One verified full-history projection, independent of the viewport. Dense
+// histories exceeding this cache budget still use the bounded request path.
+pub struct PivotHistory {
+    manifest_id: String,
+    params: PivotParameters,
+    quality: Readiness,
+    events: Vec<RayEvent>,
+}
 
 fn core_error(error: setups_indicators::Error) -> ChartError {
     match error {
@@ -46,13 +55,14 @@ fn empty(instance: Instance, input: &Prepared) -> ResultInstance {
 }
 
 pub async fn calculate(
+    state: &ChartState,
     instance: &Instance,
     scope: &Scope,
     input: &Prepared,
 ) -> Result<ResultInstance, ChartError> {
     match instance {
         Instance::Rsi { params, .. } => rsi(instance.clone(), *params, scope, input).await,
-        Instance::Pivot { params, .. } => pivot(instance.clone(), *params, scope, input).await,
+        Instance::Pivot { params, .. } => pivot(state, instance.clone(), *params, scope, input).await,
     }
 }
 async fn rsi(
@@ -73,7 +83,7 @@ async fn rsi(
         .manifest
         .canonical_start
         .expect("prepared first input");
-    for (index, row) in input.inputs.iter().enumerate() {
+    for (index, row) in input.inputs().enumerate() {
         let end = bounds(&input.manifest.timeframe, at)?.1;
         let step = match row {
             Some(bar) => RsiInput::Close {
@@ -106,6 +116,7 @@ async fn rsi(
     Ok(output)
 }
 async fn pivot(
+    state: &ChartState,
     instance: Instance,
     params: PivotParameters,
     scope: &Scope,
@@ -117,20 +128,43 @@ async fn pivot(
     if input.manifest.missing_buckets > 0 {
         return Ok(output);
     }
-    let mut run = PivotHighRay::new(
-        input.identity(),
-        PivotParams {
-            left_minutes: params.left_minutes,
-            right_minutes: params.right_minutes,
-        },
-        PivotLimits::default(),
-    )
-    .map_err(core_error)?;
+    let cached = state.indicator_pivot_history.lock().await.as_ref()
+        .filter(|history| history.manifest_id == input.manifest.id && history.params == params).cloned();
+    if let Some(history) = cached {
+        let mut objects = BTreeMap::new();
+        for &event in &history.events {
+            project_event(&mut output, &mut objects, scope, event)?;
+        }
+        finish_pivot(&mut output, objects, history.quality.clone());
+        return Ok(output);
+    }
+    let core_params = PivotParams { left_minutes: params.left_minutes, right_minutes: params.right_minutes };
+    let mut run = PivotHighRay::new(input.identity(), core_params, PivotLimits::default()).map_err(core_error)?;
+    let mut scheduled = params.confirmation_minutes.map(|minutes| ScheduledPivotHighRay::new(input.identity(), core_params, PivotLimits::default(), minutes)).transpose().map_err(core_error)?;
     let mut objects = BTreeMap::new();
-    for (index, row) in input.inputs.iter().enumerate() {
+    let mut history = Some(Vec::new());
+    for (index, row) in input.inputs().enumerate() {
         let bar = row.expect("verified contiguous pivot input");
-        let frame = run.step(bar).map_err(core_error)?;
+        let frame = match &mut scheduled { Some(run) => run.step(bar), None => run.step(bar) }.map_err(core_error)?;
         for event in frame.events {
+            if let Some(events) = &mut history {
+                if events.len() < MAX_OUTPUT_ITEMS { events.push(event); } else { history = None; }
+            }
+            project_event(&mut output, &mut objects, scope, event)?;
+        }
+        if index % 512 == 0 {
+            tokio::task::yield_now().await;
+        }
+    }
+    let quality: Readiness = scheduled.as_ref().map_or_else(|| run.quality(), |run| run.quality()).into();
+    if let Some(events) = history {
+        *state.indicator_pivot_history.lock().await = Some(Arc::new(PivotHistory { manifest_id: input.manifest.id.clone(), params, quality: quality.clone(), events }));
+    }
+    finish_pivot(&mut output, objects, quality);
+    Ok(output)
+}
+
+fn project_event(output: &mut ResultInstance, objects: &mut BTreeMap<setups_indicators::RayId, RayObject>, scope: &Scope, event: RayEvent) -> Result<(), ChartError> {
             let (kind, ray, end) = match event {
                 RayEvent::Confirmed(ray) => ("confirmed", ray, None),
                 RayEvent::Ended { ray, available_at } => ("ended", ray, Some(available_at)),
@@ -147,26 +181,25 @@ async fn pivot(
                 }
             }
             // Events remain changes on the availability timeline [from,to).
-            if frame.available_at >= scope.from && frame.available_at < scope.to {
+            let available_at = end.unwrap_or(ray.available_at);
+            if available_at >= scope.from && available_at < scope.to {
                 output.events.push(Event {
                     kind,
                     object_id: hex(ray.id.0),
                     anchor_at: ray.anchor_at,
-                    available_at: frame.available_at,
+                    available_at,
                 });
             }
-        }
         if objects.len() + output.events.len() > MAX_OUTPUT_ITEMS {
             return Err(limit());
         }
-        if index % 512 == 0 {
-            tokio::task::yield_now().await;
-        }
-    }
+    Ok(())
+}
+
+fn finish_pivot(output: &mut ResultInstance, objects: BTreeMap<setups_indicators::RayId, RayObject>, quality: Readiness) {
     output.objects = objects.into_values().collect();
     output
         .objects
         .sort_by(|a, b| (a.anchor_at, &a.id).cmp(&(b.anchor_at, &b.id)));
-    output.quality = run.quality().into();
-    Ok(output)
+    output.quality = quality;
 }

@@ -79,7 +79,7 @@ async fn source_order_cursor_precision_and_canonical_budget_are_fail_closed() {
         StatusCode::BAD_GATEWAY
     );
     f.source.hostile.store(false, Ordering::SeqCst);
-    let end = (MAX_INPUTS as i64 + 1) * 60;
+    let end = 2_000_001 * 60;
     let (status, result) = request(&f, body("1m", end - 60, end, end, vec![rsi("r")])).await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(result["error"], "indicator_resource_limit");
@@ -104,4 +104,25 @@ fn page_and_input_budgets_do_not_silently_evict_or_truncate() {
     budget.reserve(MAX_INPUTS).unwrap();
     assert!(budget.reserve(1).is_err());
     assert!(source::intervals("1m", 0, (MAX_INPUTS as i64 + 1) * 60).is_err());
+}
+
+#[tokio::test]
+async fn long_raw_history_keeps_old_ray_and_reuses_verified_prefix() {
+    let count = 267_000i64;
+    let end = count * 60;
+    let f = fixture((0..count).map(|i| candle(i * 60, if i == 1 { "9" } else { "1" }, "1")).collect(), vec![], 0).await;
+    let mut p = pivot();
+    p["version"] = json!(2);
+    p["params"]["confirmationMinutes"] = json!(60);
+    let (status, first) = request(&f, body("1m", end - 600, end, end, vec![p.clone()])).await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    assert_eq!(first["instances"][0]["objects"][0]["anchorAt"], 60);
+    assert_eq!(first["instances"][0]["objects"][0]["availableAt"], 3600);
+    let first_calls = f.source.requests.lock().unwrap().iter().filter(|(kind, _)| kind == "raw").count();
+    f.source.requests.lock().unwrap().clear();
+    let (status, second) = request(&f, body("5m", end - 960, end - 60, end, vec![p])).await;
+    assert_eq!(status, StatusCode::OK, "{second}");
+    assert_eq!(second["instances"][0]["objects"][0]["id"], first["instances"][0]["objects"][0]["id"]);
+    let second_calls = f.source.requests.lock().unwrap().iter().filter(|(kind, _)| kind == "raw").count();
+    assert!(second_calls < first_calls, "{second_calls} >= {first_calls}");
 }

@@ -13,7 +13,7 @@ mod timeframe;
 
 pub use checkpoint::MAX_CHECKPOINT_BYTES;
 pub use fixed::Fixed;
-pub use pivot::{PivotFrame, PivotHighRay, PivotLimits, PivotParams, Ray, RayEvent, RayId};
+pub use pivot::{PivotFrame, PivotHighRay, PivotLimits, PivotParams, Ray, RayEvent, RayId, ScheduledPivotHighRay};
 pub use rsi::{RsiFrame, RsiInput, RsiParams, RsiWilder};
 pub use timeframe::Timeframe;
 

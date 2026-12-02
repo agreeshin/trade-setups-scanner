@@ -1,5 +1,4 @@
-//! Request-owned frozen inputs; every retained row is bounded and dropped with
-//! the HTTP future. No persistent cache, exchange fetch, strategy or replay I/O.
+//! Frozen inputs with bounded, guard-validated raw prefix reuse.
 use super::{
     super::{ChartError, ChartState, bounds},
     contract::*,
@@ -9,6 +8,7 @@ use setups_mdclient::{
     CatalogInstrument, MarketDataClient, TailBatchQuery, TailReadGuardQuery, TailReadToken,
 };
 use sha2::{Digest, Sha256};
+use std::sync::Arc;
 
 #[path = "chart_indicator_aggregate.rs"]
 mod aggregate;
@@ -17,9 +17,25 @@ mod raw;
 
 pub struct Prepared {
     pub manifest: Manifest,
-    pub inputs: Vec<Option<Bar>>,
+    inputs: Vec<Arc<(Vec<Option<Bar>>, String)>>,
+    skip: usize,
+}
+
+// One instrument's complete fixed-size chunks, at most 32 chunks (524288 rows).
+// The incomplete last chunk is request-owned and never retained.
+const RAW_CHUNK: i64 = 16_384 * 60;
+const MAX_CACHED_CHUNKS: usize = 32;
+#[derive(Default)]
+pub struct RawPrefix {
+    instrument_id: i64,
+    from: i64,
+    token: Option<TailReadToken>,
+    chunks: Vec<Arc<(Vec<Option<Bar>>, String)>>,
 }
 impl Prepared {
+    pub fn inputs(&self) -> impl Iterator<Item = &Option<Bar>> {
+        self.inputs.iter().flat_map(|chunk| chunk.0.iter()).skip(self.skip)
+    }
     pub fn identity(&self) -> Identity {
         Identity {
             venue: self.manifest.venue.clone(),
@@ -173,25 +189,69 @@ pub async fn prepare(
     let end = bounds(timeframe, scope.as_of)?.0;
     let from = bounds(timeframe, earliest)?.0;
     source_range(from, end)?;
-    let buckets = intervals(timeframe, from, end)?;
-    budget.reserve(buckets.len())?;
-    let (rows, source_token, digest) = if timeframe == "1m" {
-        raw::read(state, scope, from, end, budget)
-            .await?
-            .with_token(token.clone())
+    // Raw histories are read in independently bounded chunks. Unlike a viewport,
+    // canonical history can already exceed the original per-chunk budget.
+    let raw_count = ((end - from) / 60) as usize;
+    if timeframe == "1m" && raw_count > 2_000_000 { return Err(limit()); }
+    let buckets = if timeframe == "1m" { Vec::new() } else { intervals(timeframe, from, end)? };
+    if timeframe != "1m" { budget.reserve(buckets.len())?; }
+    let (chunks, source_token, digest) = if timeframe == "1m" {
+        if raw_count <= 16_384 {
+            budget.reserve(raw_count)?;
+            let (rows, token, digest) = raw::read(state, scope, from, end, budget).await?.with_token(token.clone());
+            (vec![Arc::new((rows, digest.clone()))], token, digest)
+        } else {
+            let (old_token, mut chunks) = {
+                let cached = state.indicator_raw_prefix.lock().await;
+                if cached.instrument_id == scope.instrument_id && cached.from == from {
+                    (cached.token.clone(), cached.chunks.clone())
+                } else { (None, Vec::new()) }
+            };
+            chunks.truncate(raw_count / (RAW_CHUNK / 60) as usize);
+            let cached_end = from + chunks.len() as i64 * RAW_CHUNK;
+            if !chunks.is_empty() {
+                let prefix_scope = Scope { as_of: cached_end, ..scope.clone() };
+                if !matches!(guard(&state.market, &prefix_scope, old_token).await, Ok((_, start)) if start == earliest) { chunks.clear(); }
+            }
+            let mut inputs = Vec::new();
+            let mut digest = Sha256::new();
+            let mut start = from;
+            let mut retained = Vec::new();
+            while start < end {
+                let stop = end.min(start + RAW_CHUNK);
+                let index = ((start - from) / RAW_CHUNK) as usize;
+                let chunk = if stop - start == RAW_CHUNK && index < chunks.len() {
+                    chunks[index].clone()
+                } else {
+                    let (rows, _, hash) = raw::read(state, scope, start, stop, &mut Budget::default()).await?.with_token(token.clone());
+                    Arc::new((rows, hash))
+                };
+                digest.update(chunk.1.as_bytes());
+                if stop - start == RAW_CHUNK && retained.len() < MAX_CACHED_CHUNKS { retained.push(chunk.clone()); }
+                inputs.push(chunk);
+                start = stop;
+            }
+            // Publish only after proving that every reused/new chunk belongs to
+            // this request's causal source snapshot.
+            let (_, verified_start) = guard(&state.market, scope, Some(token.clone())).await?;
+            if verified_start != earliest { return Err(ChartError::changed()); }
+            *state.indicator_raw_prefix.lock().await = RawPrefix { instrument_id: scope.instrument_id, from, token: Some(token.clone()), chunks: retained };
+            (inputs, token.clone(), hex(digest.finalize()))
+        }
     } else {
-        aggregate::read(state, scope, timeframe, from, end, budget).await?
+        let (rows, token, digest) = aggregate::read(state, scope, timeframe, from, end, budget).await?;
+        (vec![Arc::new((rows, digest.clone()))], token, digest)
     };
-    let start = rows
-        .iter()
+    let start = chunks.iter().flat_map(|chunk| chunk.0.iter())
         .position(Option::is_some)
         .ok_or_else(unavailable)?;
     // Raw canonical start is never moved over a missing first minute.
     if timeframe == "1m" && start != 0 {
         return Err(ChartError::changed());
     }
-    let inputs: Vec<_> = rows.into_iter().skip(start).collect();
-    let canonical_start = buckets[start].0;
+    let input_count = chunks.iter().map(|chunk| chunk.0.len()).sum::<usize>() - start;
+    let missing_buckets = chunks.iter().flat_map(|chunk| chunk.0.iter()).skip(start).filter(|row| row.is_none()).count();
+    let canonical_start = if timeframe == "1m" { from } else { buckets[start].0 };
     let mut manifest = Manifest {
         id: String::new(),
         instrument_id: scope.instrument_id,
@@ -211,13 +271,13 @@ pub async fn prepare(
         read_to: end,
         token: source_token,
         ordered_input_digest: digest,
-        input_count: inputs.len(),
-        missing_buckets: inputs.iter().filter(|row| row.is_none()).count(),
+        input_count,
+        missing_buckets,
     };
     manifest.id = hex(Sha256::digest(
         serde_json::to_vec(&manifest).map_err(|_| ChartError::source())?,
     ));
-    Ok(Prepared { manifest, inputs })
+    Ok(Prepared { manifest, inputs: chunks, skip: start })
 }
 
 pub async fn validate_aggregate(

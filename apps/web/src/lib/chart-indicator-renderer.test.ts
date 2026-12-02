@@ -52,6 +52,16 @@ const scope: IndicatorScope = { instrumentId: 7, timeframe: "5m", from: 60_000, 
 const config = (id: "pivot-high-ray" | "rsi-wilder", instanceId: string) => createChartIndicator(parseIndicatorCatalog(chartIndicatorCatalogFixture).definitions.find((item) => item.id === id)!, instanceId);
 
 describe("bounded indicator Canvas primitives", () => {
+  it("shades the neutral band and only contiguous out-of-zone segments at exact crossings", () => {
+    const f = fixture(); const domain = { from: 60_000, to: 60_360 };
+    const series = { priceToCoordinate: (price: number) => 100 - price } as ISeriesApi<"Line">;
+    const primitive = new ChartRsiPrimitive(f.chart, series, "1m", () => domain);
+    const points = [50, 90, 50, null, 10, 50].map((value, index): IndicatorValue => ({ openAt: 60_000 + index * 60, closeAt: 60_060 + index * 60, availableAt: 60_060 + index * 60, value: value === null ? null : String(value), quality: value === null ? { status: "unavailable", reason: "missing_bucket" } : { status: "ready" } }));
+    primitive.setLines([{ points, style: { ...config("rsi-wilder", "one").presentation, oversold: 30, overbought: 70 } }]);
+    const { context, target } = canvasTarget(); primitive.drawBackground(target);
+    expect(context.fillRect.mock.calls).toEqual([[0, 30, 400, 40], [15, 30, 5, 40], [20, 30, 5, 40], [50, 30, 5, 40]]);
+    expect(context.fill).toHaveBeenCalledTimes(2);
+  });
   it("interpolates minute ray coordinates on 5m without inserting a timestamp or a series", () => {
     const f = fixture(); const layer = new ChartIndicatorRenderer(f.chart, f.candles, "5m", () => scope, 0.25, vi.fn(), f.volumes);
     const response = chartIndicatorResponseFixture(scope, [pivotComputation]); response.instances[0]!.objects = [{ id: "ray", anchorAt: 60_060, availableAt: 60_180, price: "115.00000001", endedAt: 60_240, endAvailableAt: 60_300, activeAtFrom: false }];
@@ -288,6 +298,7 @@ describe("bounded indicator Canvas primitives", () => {
   it("orders price / RSI / volume, holds volume at 10%, commits one bounded final ratio and survives automatic pane deletion", () => {
     const f = fixture(); const ratio = vi.fn(); const layer = new ChartIndicatorRenderer(f.chart, f.candles, "1m", () => scope, 0.25, ratio, f.volumes);
     const setting = config("rsi-wilder", "rsi-1"); layer.update([setting], undefined);
+    expect(f.added[0]!.createPriceLine).toHaveBeenCalledWith(expect.objectContaining({ price: 50 }));
     expect(f.panes.map((pane) => pane.name)).toEqual(["price", "rsi", "volume"]); expect(f.panes.map((pane) => pane.factor)).toEqual([0.675, 0.225, 0.1]);
     layer.beginResize(); f.panes[0]!.height = 200; f.panes[1]!.height = 600;
     expect(ratio).not.toHaveBeenCalled(); layer.finishResize(); layer.finishResize(); expect(ratio).toHaveBeenCalledExactlyOnceWith(0.5); expect(f.panes[2]!.factor).toBe(0.1);

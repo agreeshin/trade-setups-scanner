@@ -670,13 +670,25 @@ describe("indicators share the committed navigation plan but not candle failures
     expect(applied).not.toHaveLength(0); expect(applied.every((response) => { const instance = response!.instances[0]!.instance; return instance.definitionId === "rsi-wilder" && instance.params.length === 15; })).toBe(true);
     adapter.setActive(false); adapter.dispose(); expect(layer.dispose).toHaveBeenCalled(); expect(vi.getTimerCount()).toBe(0);
   });
-  it("keeps candle navigation alive after indicator failure and makes oversized indicator windows explicit", async () => {
+  it("keeps candle navigation alive after indicator failure and pages wide indicator windows", async () => {
     indicatorTransport(() => Promise.resolve(new Response(JSON.stringify({ error: "indicator_resource_limit" }), { status: 422 })));
     adapter.setIndicators([indicatorSetting("pivot-high-ray")]); await tick(0);
     expect(reports.mock.calls.at(-1)![0]).toMatchObject({ kind: "ready", indicators: { kind: "error" } });
     const count = reads.length; down(); engine.move({ from: -20, to: -1 }); window.dispatchEvent(new MouseEvent("pointerup")); await tick(0);
     expect(reads.length).toBeGreaterThan(count); expect(reports.mock.calls.at(-1)![0].kind).toBe("ready");
     const requests = indicatorTransport(); remount({ initialView: { from: 60_000, to: 60_000 + 1100 * 60, priceRange: null } }); adapter.setIndicators([indicatorSetting("rsi-wilder")]); await tick(0);
-    expect(requests).toHaveLength(0); expect(reports.mock.calls.at(-1)![0]).toMatchObject({ kind: "ready", indicators: { kind: "error" } }); expect(reports.mock.calls.at(-1)![0].indicators?.error).toContain("приблизьте");
+    expect(requests).toHaveLength(2); expect(reports.mock.calls.at(-1)![0]).toMatchObject({ kind: "ready", indicators: { kind: "ready" } });
+  });
+  it("retains RSI during navigation and an independent pivot failure", async () => {
+    const requests = indicatorTransport((body) => Promise.resolve(body.instances.some((item) => item.definitionId === "pivot-high-ray")
+      ? new Response(JSON.stringify({ error: "indicator_resource_limit" }), { status: 422 })
+      : new Response(JSON.stringify(chartIndicatorResponseFixture(body.scope, body.instances)))));
+    remount({ initialView: { from: 60_000, to: 60_240, priceRange: null } });
+    adapter.setIndicators([indicatorSetting("pivot-high-ray"), indicatorSetting("rsi-wilder")]); await tick(0);
+    expect(requests).toHaveLength(2);
+    expect(layer.update.mock.calls.at(-1)![1]?.instances.some((entry) => entry.instance.definitionId === "rsi-wilder" && entry.values.length > 0)).toBe(true);
+    down(); engine.move({ from: -2, to: 1 }); window.dispatchEvent(new MouseEvent("pointerup")); await tick(0);
+    expect(requests.filter((request) => request.instances[0]?.definitionId === "rsi-wilder").at(-1)?.scope.to).toBe(60_000);
+    expect(layer.update.mock.calls.at(-1)![1]?.instances.some((entry) => entry.instance.definitionId === "rsi-wilder" && entry.values.length >= 4)).toBe(true);
   });
 });

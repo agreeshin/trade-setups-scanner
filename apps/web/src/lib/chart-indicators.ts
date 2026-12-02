@@ -6,13 +6,13 @@ export const MAX_INDICATOR_ITEMS = 32_768;
 const MAX_RESPONSE_BYTES = 16 * 1024 * 1024;
 export type IndicatorId = "pivot-high-ray" | "rsi-wilder";
 export type IndicatorLineStyle = "solid" | "dashed" | "dotted";
-export type IndicatorComputation = { instanceId: string; definitionId: "pivot-high-ray"; version: 1; params: { leftMinutes: number; rightMinutes: number } }
+export type IndicatorComputation = { instanceId: string; definitionId: "pivot-high-ray"; version: 1 | 2; params: { leftMinutes: number; rightMinutes: number; confirmationMinutes?: number } }
   | { instanceId: string; definitionId: "rsi-wilder"; version: 1; params: { length: number } };
 export interface IndicatorPresentation { color: string; width: number; lineStyle: IndicatorLineStyle; overbought: number; oversold: number }
 export interface ChartIndicator { computation: IndicatorComputation; visible: boolean; presentation: IndicatorPresentation }
 export interface IndicatorParameter { name: string; kind: "integer"; default: number; minimum: number; maximum: number }
 export interface IndicatorDefinition {
-  id: IndicatorId; version: 1; parameters: IndicatorParameter[];
+  id: IndicatorId; version: 1 | 2; parameters: IndicatorParameter[];
   input: { timeframe: string; chartTimeframes: ChartTimeframe[] };
   outputs: { name: string; availability: "implemented" | "unavailable"; reason: string | null }[];
   presentationDefaults: { color: string; width: number; lineStyle: IndicatorLineStyle; overbought: string | null; oversold: string | null };
@@ -25,6 +25,7 @@ export interface IndicatorRay { id: string; anchorAt: number; availableAt: numbe
 export interface IndicatorEvent { kind: "confirmed" | "ended"; objectId: string; anchorAt: number; availableAt: number }
 export interface IndicatorResult {
   instance: IndicatorComputation; quality: IndicatorQuality; outputs: { name: string; quality: IndicatorQuality }[];
+  sourceManifestId?: string | null;
   values: IndicatorValue[]; objects: IndicatorRay[]; events: IndicatorEvent[];
 }
 export interface IndicatorResponse { scope: IndicatorScope; instances: IndicatorResult[] }
@@ -38,7 +39,7 @@ export const indicatorColor = (value: string): boolean => /^#(?:[\da-f]{3}|[\da-
 export const indicatorLineDash = ({ width, lineStyle }: Pick<IndicatorPresentation, "width" | "lineStyle">): number[] => lineStyle === "solid" ? [] : lineStyle === "dashed" ? [width * 4, width * 3] : [width, width * 2];
 export const indicatorName = (id: IndicatorId): string => id === "pivot-high-ray" ? "Экстремум" : "RSI";
 export function computationKey(instance: IndicatorComputation): string {
-  return JSON.stringify(instance.definitionId === "pivot-high-ray" ? [instance.instanceId, instance.definitionId, instance.version, instance.params.leftMinutes, instance.params.rightMinutes] : [instance.instanceId, instance.definitionId, instance.version, instance.params.length]);
+  return JSON.stringify(instance.definitionId === "pivot-high-ray" ? [instance.instanceId, instance.definitionId, instance.version, instance.params.leftMinutes, instance.params.rightMinutes, instance.params.confirmationMinutes] : [instance.instanceId, instance.definitionId, instance.version, instance.params.length]);
 }
 export function scopeKey(scope: IndicatorScope): string { return JSON.stringify([scope.instrumentId, scope.timeframe, scope.from, scope.to, scope.asOf]); }
 export function qualityLabel(quality: IndicatorQuality): string {
@@ -48,7 +49,7 @@ export function qualityLabel(quality: IndicatorQuality): string {
   return `недоступен: ${reasons[quality.reason] ?? quality.reason}`;
 }
 function quality(value: unknown): value is IndicatorQuality {
-  return record(value) && (value.status === "ready" || (value.status === "warmup" && integer(value.observed, 0, 10_081) && integer(value.required, 1, 10_081))
+  return record(value) && (value.status === "ready" || (value.status === "warmup" && integer(value.observed, 0, 20_161) && integer(value.required, 1, 20_161))
     || (value.status === "unavailable" && typeof value.reason === "string" && /^[a-z_]{1,80}$/.test(value.reason)));
 }
 async function boundedJson(response: Response, maxBytes: number): Promise<unknown> {
@@ -79,9 +80,9 @@ export function parseIndicatorCatalog(raw: unknown): IndicatorCatalog {
     || !integer(raw.limits.maxInstances, 1, MAX_CHART_INDICATORS) || !integer(raw.limits.maxViewportBuckets, 1, 1000)) throw new Error("Неподдерживаемый каталог индикаторов.");
   const definitions: IndicatorDefinition[] = [];
   for (const value of raw.definitions) {
-    if (!record(value) || !["pivot-high-ray", "rsi-wilder"].includes(String(value.id)) || value.version !== 1) continue;
+    if (!record(value) || !["pivot-high-ray", "rsi-wilder"].includes(String(value.id)) || (value.version !== 1 && !(value.id === "pivot-high-ray" && value.version === 2))) continue;
     if (definitions.some((item) => item.id === value.id)) throw new Error("Повтор определения в каталоге индикаторов.");
-    const expected = value.id === "pivot-high-ray" ? ["leftMinutes", "rightMinutes"] : ["length"];
+    const expected = value.id === "pivot-high-ray" ? ["leftMinutes", "rightMinutes", ...(value.version === 2 ? ["confirmationMinutes"] : [])] : ["length"];
     if (!Array.isArray(value.parameters) || value.parameters.length !== expected.length || !expected.every((name) => Array.isArray(value.parameters) && value.parameters.some((p: unknown) => record(p) && p.name === name))
       || !value.parameters.every((p: unknown) => record(p) && p.kind === "integer" && integer(p.minimum, 1, 10_080) && integer(p.maximum, p.minimum, 10_080) && integer(p.default, p.minimum, p.maximum))
       || !record(value.input) || !Array.isArray(value.input.chartTimeframes) || value.input.chartTimeframes.length > CHART_TIMEFRAMES.length
@@ -106,7 +107,7 @@ export async function getIndicatorCatalog(signal: AbortSignal): Promise<Indicato
 export function createChartIndicator(definition: IndicatorDefinition, instanceId: string): ChartIndicator {
   const parameter = (name: string) => definition.parameters.find((p) => p.name === name)!.default;
   const computation: IndicatorComputation = definition.id === "pivot-high-ray"
-    ? { instanceId, definitionId: definition.id, version: 1, params: { leftMinutes: parameter("leftMinutes"), rightMinutes: parameter("rightMinutes") } }
+    ? { instanceId, definitionId: definition.id, version: definition.version, params: { leftMinutes: parameter("leftMinutes"), rightMinutes: parameter("rightMinutes"), ...(definition.version === 2 ? { confirmationMinutes: parameter("confirmationMinutes") } : {}) } }
     : { instanceId, definitionId: definition.id, version: 1, params: { length: parameter("length") } };
   const { color, width, lineStyle, overbought, oversold } = definition.presentationDefaults;
   return { computation, visible: true, presentation: { color, width, lineStyle, overbought: Number(overbought ?? 70), oversold: Number(oversold ?? 30) } };

@@ -37,6 +37,8 @@ pub struct ChartState {
     pub pool: PgPool,
     requests: Semaphore,
     live_requests: Arc<Semaphore>,
+    indicator_raw_prefix: tokio::sync::Mutex<indicators::source::RawPrefix>,
+    indicator_pivot_history: tokio::sync::Mutex<Option<Arc<indicators::compute::PivotHistory>>>,
 }
 
 impl ChartState {
@@ -47,6 +49,8 @@ impl ChartState {
             pool,
             requests: Semaphore::new(4),
             live_requests: Arc::new(Semaphore::new(32)),
+            indicator_raw_prefix: Default::default(),
+            indicator_pivot_history: Default::default(),
         }
     }
 }

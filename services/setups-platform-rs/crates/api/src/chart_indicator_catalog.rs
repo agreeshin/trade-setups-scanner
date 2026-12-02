@@ -123,10 +123,11 @@ pub fn catalog() -> Catalog {
         definitions: vec![
             Definition {
                 id: "pivot-high-ray",
-                version: 1,
+                version: 2,
                 parameters: vec![
                     parameter("leftMinutes", 720),
                     parameter("rightMinutes", 720),
+                    Parameter { name: "confirmationMinutes", kind: "integer", default: 60, minimum: 1, maximum: 1440 },
                 ],
                 input: input("1m", "unavailable_on_any_gap"),
                 outputs: vec![

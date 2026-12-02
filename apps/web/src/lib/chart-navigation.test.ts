@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { MAX_VISIBLE_BUCKETS, shiftBucket } from "./chart-api";
+import { shiftBucket } from "./chart-api";
 import { centeredPriceRange, chartRequestRange, logicalAtTime, logicalToView, timeAtLogical, viewToLogical, zoomLogicalRange } from "./chart-navigation";
 
 describe("chart navigation coordinates", () => {
@@ -27,8 +27,8 @@ describe("chart navigation coordinates", () => {
     const cursor = zoomLogicalRange(range, 2, anchor);
     expect((cursor.to - anchor) / (cursor.to - cursor.from + 1)).toBeCloseTo((range.to - anchor) / (range.to - range.from + 1));
     const limited = zoomLogicalRange(range, 100, anchor);
-    expect(limited.to - limited.from + 1).toBe(MAX_VISIBLE_BUCKETS);
-    expect((limited.to - anchor) / MAX_VISIBLE_BUCKETS).toBeCloseTo((range.to - anchor) / (range.to - range.from + 1));
+    expect(limited.to - limited.from + 1).toBe(20100);
+    expect((limited.to - anchor) / 20100).toBeCloseTo((range.to - anchor) / (range.to - range.from + 1));
     expect(zoomLogicalRange(range, 0.0001).to - zoomLogicalRange(range, 0.0001).from + 1).toBe(2);
   });
 

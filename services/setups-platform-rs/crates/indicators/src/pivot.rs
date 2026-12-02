@@ -296,3 +296,61 @@ impl PivotHighRay {
         })
     }
 }
+
+/// V2 keeps the exact minute peak criterion and minute invalidation, but publishes
+/// only surviving candidates at UTC cadence boundaries. All consumers use this
+/// same step, including when replaying a historical prefix.
+#[derive(Debug, Clone)]
+pub struct ScheduledPivotHighRay {
+    inner: PivotHighRay,
+    confirmation_minutes: u32,
+    pending: Vec<Ray>,
+    active: Vec<Ray>,
+}
+
+impl ScheduledPivotHighRay {
+    pub fn new(identity: Identity, params: PivotParams, limits: PivotLimits, confirmation_minutes: u32) -> Result<Self, Error> {
+        if !(1..=1440).contains(&confirmation_minutes) {
+            return Err(Error::InvalidParams);
+        }
+        Ok(Self { inner: PivotHighRay::new(identity, params, limits)?, confirmation_minutes, pending: Vec::new(), active: Vec::new() })
+    }
+
+    pub fn active_rays(&self) -> &[Ray] { &self.active }
+
+    pub fn quality(&self) -> Quality { self.inner.quality() }
+
+    pub fn cursor(&self) -> Cursor { self.inner.cursor() }
+
+    pub fn step(&mut self, bar: Bar) -> Result<PivotFrame, Error> {
+        let mut frame = self.inner.step(bar)?;
+        let mut events = Vec::new();
+        for event in frame.events.drain(..) {
+            let (mut ray, end) = match event {
+                RayEvent::Confirmed(ray) => (ray, None),
+                RayEvent::Ended { ray, available_at } => (ray, Some(available_at)),
+            };
+            ray.id = RayId(Sha256::digest(serde_json::to_vec(&(2u16, self.confirmation_minutes, ray.id)).expect("typed ray identity")).into());
+            if let Some(available_at) = end {
+                if let Some(index) = self.pending.iter().position(|item| item.id == ray.id) {
+                    self.pending.remove(index);
+                } else if let Some(index) = self.active.iter().position(|item| item.id == ray.id) {
+                    let previous = self.active.remove(index);
+                    events.push(RayEvent::Ended { ray: Ray { ended_at: ray.ended_at, ..previous }, available_at });
+                }
+            } else {
+                self.pending.push(ray);
+            }
+        }
+        if bar.close_at % (i64::from(self.confirmation_minutes) * 60) == 0 {
+            for mut ray in self.pending.drain(..) {
+                ray.available_at = bar.close_at;
+                self.active.push(ray);
+                events.push(RayEvent::Confirmed(ray));
+            }
+        }
+        frame.events = events;
+        frame.active_count = self.active.len();
+        Ok(frame)
+    }
+}

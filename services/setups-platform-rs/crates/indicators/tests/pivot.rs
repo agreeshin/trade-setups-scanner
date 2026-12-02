@@ -1,6 +1,6 @@
 use setups_indicators::{
     Bar, Error, Fixed, Identity, MAX_WINDOW, PivotHighRay, PivotLimits, PivotParams, Quality, Ray,
-    RayEvent, Timeframe,
+    RayEvent, ScheduledPivotHighRay, Timeframe,
 };
 use std::mem::size_of;
 
@@ -58,6 +58,29 @@ fn confirmed(events: &[RayEvent]) -> Vec<Ray> {
             }
         })
         .collect()
+}
+
+#[test]
+fn scheduled_confirmation_and_minute_invalidation_are_causal() {
+    let mut run = ScheduledPivotHighRay::new(identity(), params(1, 1), PivotLimits::default(), 5).unwrap();
+    for (i, high) in [1, 9, 1, 2, 1, 9].into_iter().enumerate() {
+        let frame = run.step(bar(i as i64, high)).unwrap();
+        match i {
+            0..=3 => assert!(frame.events.is_empty()),
+            4 => {
+                let rays = confirmed(&frame.events);
+                assert_eq!(rays.len(), 2);
+                assert!(rays.iter().all(|ray| ray.available_at == 300));
+                assert_eq!(run.active_rays().len(), 2);
+            }
+            5 => {
+                assert_eq!(frame.events.len(), 2);
+                assert!(frame.events.iter().all(|event| matches!(event, RayEvent::Ended { ray, available_at: 360 } if ray.ended_at == Some(300))));
+                assert!(run.active_rays().is_empty());
+            }
+            _ => unreachable!(),
+        }
+    }
 }
 
 #[test]

@@ -84,6 +84,8 @@ pub enum IndicatorComputation {
 pub struct PivotParams {
     pub left_minutes: u32,
     pub right_minutes: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirmation_minutes: Option<u32>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -116,22 +118,22 @@ fn validate_indicators(indicators: &[Indicator]) -> Result<(), Error> {
     }
     let mut ids = BTreeSet::new();
     for indicator in indicators {
-        let (id, version, params_valid) = match &indicator.computation {
+        let (id, params_valid) = match &indicator.computation {
             IndicatorComputation::PivotHighRay {
                 instance_id,
                 version,
                 params,
             } => (
                 instance_id,
-                version,
                 (1..=10080).contains(&params.left_minutes)
-                    && (1..=10080).contains(&params.right_minutes),
+                    && (1..=10080).contains(&params.right_minutes)
+                    && ((*version == 1 && params.confirmation_minutes.is_none()) || (*version == 2 && params.confirmation_minutes.is_some_and(|n| (1..=1440).contains(&n)))),
             ),
             IndicatorComputation::RsiWilder {
                 instance_id,
                 version,
                 params,
-            } => (instance_id, version, (1..=10080).contains(&params.length)),
+            } => (instance_id, *version == 1 && (1..=10080).contains(&params.length)),
         };
         let style = &indicator.presentation;
         if id.is_empty()
@@ -140,7 +142,6 @@ fn validate_indicators(indicators: &[Indicator]) -> Result<(), Error> {
                 .bytes()
                 .all(|byte| byte.is_ascii_alphanumeric() || b"_.:-".contains(&byte))
             || !ids.insert(id)
-            || *version != 1
             || !params_valid
             || !valid_color(&style.color)
             || !(1..=5).contains(&style.width)

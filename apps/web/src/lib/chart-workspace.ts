@@ -36,10 +36,10 @@ function parseWorkspaceIndicators(value: unknown): ChartIndicator[] {
       || !record(indicator.presentation) || !keys(indicator.presentation, ["color", "width", "lineStyle", "overbought", "oversold"])) throw invalidIndicators();
     const computation = indicator.computation; const style = indicator.presentation;
     if (typeof computation.instanceId !== "string" || !/^[A-Za-z0-9_.:-]{1,128}$/.test(computation.instanceId) || ids.has(computation.instanceId)
-      || computation.version !== 1 || !record(computation.params)) throw invalidIndicators();
+      || (computation.version !== 1 && !(computation.definitionId === "pivot-high-ray" && computation.version === 2)) || !record(computation.params)) throw invalidIndicators();
     const params = computation.params;
     if (computation.definitionId === "pivot-high-ray") {
-      if (!keys(params, ["leftMinutes", "rightMinutes"]) || !integer(params.leftMinutes, 1, 10080) || !integer(params.rightMinutes, 1, 10080)) throw invalidIndicators();
+      if (!keys(params, ["leftMinutes", "rightMinutes", ...(computation.version === 2 ? ["confirmationMinutes"] : [])]) || !integer(params.leftMinutes, 1, 10080) || !integer(params.rightMinutes, 1, 10080) || (computation.version === 2 && !integer(params.confirmationMinutes, 1, 1440))) throw invalidIndicators();
     } else if (computation.definitionId === "rsi-wilder") {
       if (!keys(params, ["length"]) || !integer(params.length, 1, 10080)) throw invalidIndicators();
     } else throw invalidIndicators();

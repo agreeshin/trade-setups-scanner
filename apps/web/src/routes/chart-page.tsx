@@ -9,7 +9,7 @@ import { Field } from "../components/ui/field";
 import { Input } from "../components/ui/input";
 import { Select } from "../components/ui/select";
 import { ChartAdapter, type ChartStatus } from "../lib/chart-adapter";
-import { CHART_TIMEFRAMES, MAX_VISIBLE_BUCKETS, bucketAt, describeChartCoverage, shiftBucket, type ChartTimeframe } from "../lib/chart-api";
+import { CHART_TIMEFRAMES, bucketAt, describeChartCoverage, shiftBucket, type ChartTimeframe } from "../lib/chart-api";
 import type { ChartIndicator } from "../lib/chart-indicators";
 import { DEFAULT_RSI_PANEL_RATIO, acceptChartWorkspaceView, getChartWorkspace, useChartWorkspace, type ChartPin, type ChartViewport, type ChartWorkspaceView } from "../lib/chart-workspace";
 import { fetchPlatform, type PlatformState } from "../lib/platform-api";
@@ -104,7 +104,6 @@ function CandleChart({ instrument, timeframe, savedView, controlsRef, onViewChan
   useEffect(() => { controlsRef.current?.setActive(active); }, [active, instrument.id, timeframe, controlsRef]);
   return <div className="flex min-h-0 min-w-0 flex-1 flex-col">
     {status.error && <Alert variant="destructive" role="alert" className="flex shrink-0 flex-wrap items-center justify-between gap-2"><span>{status.error}</span><Button variant="outline" size="sm" onClick={() => controlsRef.current?.retry()}>Повторить чтение</Button></Alert>}
-    {status.limitReached && <Alert variant="warning" role="status" className="shrink-0">Максимум {MAX_VISIBLE_BUCKETS.toLocaleString("ru-RU")} свечей. Выберите старший таймфрейм.</Alert>}
     {status.indicators?.kind === "error" && <Alert variant="warning" role="alert" className="flex shrink-0 flex-wrap items-center justify-between gap-2"><span>{status.indicators.error} Свечи остаются доступны.</span><Button variant="outline" size="sm" onClick={() => controlsRef.current?.retryIndicators()}>Повторить индикаторы</Button></Alert>}
     {indicators.some((item) => item.visible) && <p aria-label="Состояние индикаторов" role="status" className="shrink-0 truncate px-2 py-0.5 text-[10px] text-muted-foreground">{status.indicators?.kind === "loading" ? "Подготовка индикаторов…" : status.indicators?.summaries?.join(" · ") ?? "Индикаторы: ожидание данных"}</p>}
     {coverage && <p aria-label="Покрытие текущего окна" role="status" className="shrink-0 px-2 py-0.5 text-[10px] text-muted-foreground">{coverage}</p>}

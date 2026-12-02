@@ -116,7 +116,7 @@ export class ChartRsiPrimitive implements ISeriesPrimitive, IPrimitivePaneRender
   detached(): void { this.removeSvg(); this.lines = []; this.requestUpdate = undefined; }
   paneViews() { return this.views; }
   setLines(lines: readonly { points: readonly IndicatorValue[]; style: IndicatorPresentation }[]): void {
-    if (lines.length !== this.lines.length || lines.some((line, index) => line.points !== this.lines[index]?.points)) this.removeSvg();
+    if (lines.length !== this.lines.length) this.removeSvg();
     this.lines = lines.map(({ points, style }): RsiLine => {
       const cached = this.lines.find((line) => line.points === points);
       if (cached) return { ...cached, style: { ...style } };
@@ -185,6 +185,42 @@ export class ChartRsiPrimitive implements ISeriesPrimitive, IPrimitivePaneRender
     }
     return line.path.value;
   }
+  drawBackground(target: Parameters<IPrimitivePaneRenderer["draw"]>[0]): void {
+    const domain = this.domain(); const line = this.lines[0];
+    if (!domain || !line) return;
+    const x = indicatorCoordinateTransform(this.chart, domain.from, this.timeframe);
+    const y0 = this.series.priceToCoordinate(0); const y100 = this.series.priceToCoordinate(100);
+    if (!x || y0 === null || y100 === null) return;
+    const y = (value: number) => y0 + (y100 - y0) * value / 100;
+    const { oversold, overbought } = line.style;
+    target.useMediaCoordinateSpace(({ context, mediaSize }) => {
+      context.save(); context.beginPath(); context.rect(0, 0, mediaSize.width, mediaSize.height); context.clip();
+      context.fillStyle = "rgba(192, 64, 192, 0.08)";
+      context.fillRect(0, y(overbought), mediaSize.width, y(oversold) - y(overbought));
+      for (const [level, direction, color] of [[overbought, 1, "rgba(255, 48, 48, 0.16)"], [oversold, -1, "rgba(34, 197, 94, 0.16)"]] as const) {
+        context.fillStyle = color; context.beginPath();
+        let previous: RsiSample | undefined;
+        const offset = x.at(line.origin);
+        for (const point of line.samples) {
+          if (point.openAt < domain.from || point.openAt >= domain.to) { previous = undefined; continue; }
+          if (previous && point.connected) {
+            const a = direction * (previous.value - level); const b = direction * (point.value - level);
+            if (a > 0 || b > 0) {
+              const px = offset + x.spacing * previous.logical; const qx = offset + x.spacing * point.logical;
+              const crossing = a === b ? px : px + (qx - px) * a / (a - b);
+              const left = a > 0 ? px : crossing; const right = b > 0 ? qx : crossing;
+              context.fillRect(left, y(overbought), right - left, y(oversold) - y(overbought));
+              context.moveTo(left, y(level)); context.lineTo(left, y(a > 0 ? previous.value : level));
+              context.lineTo(right, y(b > 0 ? point.value : level)); context.lineTo(right, y(level));
+            }
+          }
+          previous = point;
+        }
+        context.fill();
+      }
+      context.restore();
+    });
+  }
   draw(target: Parameters<IPrimitivePaneRenderer["draw"]>[0]): void {
     const domain = this.domain();
     if (!domain) { this.removeSvg(); return; }
@@ -245,9 +281,9 @@ export class ChartIndicatorRenderer {
       this.chart.panes()[1]!.setPreserveEmptyPane(true);
       this.volumes.moveToPane(2);
       this.volumes.priceScale().applyOptions({ scaleMargins: { top: 0.05, bottom: 0 }, autoScale: true });
-      const series = this.chart.addSeries(LineSeries, { lineVisible: false, pointMarkersVisible: false, priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false, priceFormat: { type: "price", precision: 8, minMove: 0.00000001 }, autoscaleInfoProvider: () => ({ priceRange: { minValue: 0, maxValue: 100 } }) }, 1);
+      const series = this.chart.addSeries(LineSeries, { lineVisible: false, pointMarkersVisible: false, priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false, priceFormat: { type: "price", precision: 1, minMove: 0.1 }, autoscaleInfoProvider: () => ({ priceRange: { minValue: 0, maxValue: 100 } }) }, 1);
       this.chart.panes()[1]!.setPreserveEmptyPane(false);
-      series.priceScale().applyOptions({ autoScale: true, scaleMargins: { top: 0, bottom: 0 } });
+      series.priceScale().applyOptions({ autoScale: true, scaleMargins: { top: 0.04, bottom: 0.04 }, ticksVisible: true, ensureEdgeTickMarksVisible: true, tickMarkDensity: 2 });
       const primitive = new ChartRsiPrimitive(this.chart, series, this.timeframe, this.domain); series.attachPrimitive(primitive);
       this.rsi = { series, primitive, levels: [] };
     }
@@ -256,6 +292,7 @@ export class ChartIndicatorRenderer {
       this.rsi.series.applyOptions({ color: first.presentation.color, lineStyle: lineStyle(first.presentation.lineStyle), title: visibleRsi.length === 1 ? `RSI ${first.computation.definitionId === "rsi-wilder" ? first.computation.params.length : ""}` : `RSI ×${visibleRsi.length}` });
       for (const level of this.rsi.levels) this.rsi.series.removePriceLine(level);
       this.rsi.levels = visibleRsi.flatMap((item) => [item.presentation.oversold, item.presentation.overbought].map((price) => this.rsi!.series.createPriceLine({ price, color: item.presentation.color, lineWidth: 1, lineStyle: LineStyle.Dashed, axisLabelVisible: false, title: "" })));
+      this.rsi.levels.push(this.rsi.series.createPriceLine({ price: 50, color: "#8b8b95", lineWidth: 1, lineStyle: LineStyle.Solid, axisLabelVisible: false, title: "" }));
     }
     this.chart.applyOptions({ layout: { panes: { enableResize: this.rsi !== undefined } } });
     if (hadRsi !== (this.rsi !== undefined)) this.applyRatio();

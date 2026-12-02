@@ -1,6 +1,8 @@
 use super::*;
 use setups_mdclient::CandlesQuery;
 
+const RAW_PAGE_SIZE: u32 = 5000;
+
 pub struct Read {
     rows: Vec<Option<Bar>>,
     digest: String,
@@ -31,10 +33,10 @@ pub async fn read(
                 from_unix: from,
                 to_unix: end,
                 after_unix: after,
-                limit: Some(PAGE_SIZE),
+                limit: Some(RAW_PAGE_SIZE),
             })
             .await?;
-        if page.candles.len() > PAGE_SIZE as usize {
+        if page.candles.len() > RAW_PAGE_SIZE as usize {
             return Err(ChartError::source());
         }
         for row in &page.candles {

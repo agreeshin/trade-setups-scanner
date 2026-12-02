@@ -8,7 +8,9 @@ describe("server-only indicator wire", () => {
     const catalog = parseIndicatorCatalog(chartIndicatorCatalogFixture);
     expect(createChartIndicator(catalog.definitions[0]!, "one").computation).toEqual({ ...pivotComputation, instanceId: "one" });
     const rsi = createChartIndicator(catalog.definitions[1]!, "two"); expect(rsi.presentation).toMatchObject({ overbought: 70, oversold: 30 });
-    expect(parseIndicatorCatalog({ ...chartIndicatorCatalogFixture, definitions: [{ ...chartIndicatorCatalogFixture.definitions[0], version: 2 }] }).definitions).toEqual([]);
+    expect(parseIndicatorCatalog({ ...chartIndicatorCatalogFixture, definitions: [{ ...chartIndicatorCatalogFixture.definitions[0], version: 3 }] }).definitions).toEqual([]);
+    const v2 = parseIndicatorCatalog({ ...chartIndicatorCatalogFixture, definitions: [{ ...chartIndicatorCatalogFixture.definitions[0], version: 2, parameters: [...chartIndicatorCatalogFixture.definitions[0]!.parameters, { name: "confirmationMinutes", kind: "integer", default: 60, minimum: 1, maximum: 1440 }] }] });
+    expect(createChartIndicator(v2.definitions[0]!, "one").computation).toEqual({ ...pivotComputation, instanceId: "one", version: 2, params: { ...pivotComputation.params, confirmationMinutes: 60 } });
     expect(() => parseIndicatorCatalog({ ...chartIndicatorCatalogFixture, schemaVersion: 2 })).toThrow("Неподдерживаемый");
   });
   it("authenticates catalog/POST, excludes presentation and preserves exact decimal strings and gaps", async () => {

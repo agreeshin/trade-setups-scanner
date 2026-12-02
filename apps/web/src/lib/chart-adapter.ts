@@ -4,13 +4,13 @@ import {
 } from "lightweight-charts";
 import { ChartCalendarAxis } from "./chart-calendar-axis";
 import {
-  CHART_PAGE_BUCKETS, MAX_CACHED_BUCKETS, MAX_VISIBLE_BUCKETS, bucketAt, bucketDistance, getChartBars,
+  CHART_PAGE_BUCKETS, MAX_CACHED_BUCKETS, bucketAt, bucketDistance, getChartBars,
   mergeChartRanges, missingChartRanges, shiftBucket, describeChartBarQuality, type ChartBar, type ChartCoverage, type ChartRange, type ChartTimeframe,
 } from "./chart-api";
 import { effectiveTimezone, formatUnix, subscribeInterfaceSettings } from "./datetime-format";
 import { centeredPriceRange, chartRequestRange, logicalToView, viewToLogical, zoomLogicalRange, type ChartPriceRange, type ChartView } from "./chart-navigation";
 import { ChartIndicatorRenderer } from "./chart-indicator-renderer";
-import { MAX_CHART_INDICATORS, computationKey, indicatorName, qualityLabel, requestChartIndicators, scopeKey, type ChartIndicator, type IndicatorResponse, type IndicatorStatus } from "./chart-indicators";
+import { MAX_CHART_INDICATORS, computationKey, indicatorName, qualityLabel, requestChartIndicators, type ChartIndicator, type IndicatorResponse, type IndicatorStatus } from "./chart-indicators";
 import { ChartLiveClient, MAX_LIVE_CANDLES, type ChartLiveCandle, type ChartLiveStatus, type ChartLiveTransport } from "./chart-live";
 import { ChartSavedPositionPrimitive, type ChartSavedPosition } from "./chart-saved-position";
 import { ChartSavedCausesPrimitive, type ChartSavedCause } from "./chart-saved-causes";
@@ -32,7 +32,6 @@ export interface ChartStatus {
   kind: "loading" | "ready" | "error";
   count: number;
   error?: string | undefined;
-  limitReached?: boolean;
   emptyReason?: string | undefined;
   coverage?: ChartCoverage;
   history?: { loadedBuckets: number; totalBuckets: number };
@@ -74,7 +73,6 @@ export class ChartAdapter {
   private dragging = false;
   private priceGesture = false;
   private applying = false;
-  private limitReached = false;
   private failure: string | undefined;
   private emptyReason: string | undefined;
   private coverages: { range: ChartRange; coverage: ChartCoverage }[] = [];
@@ -95,6 +93,7 @@ export class ChartAdapter {
   private readonly cleanup: (() => void)[] = [];
   private indicators: readonly ChartIndicator[] = [];
   private indicatorResponse: IndicatorResponse | undefined;
+  private indicatorCoverage = new Map<string, ChartRange[]>();
   private indicatorStatus: IndicatorStatus = { kind: "idle" };
   private indicatorController: AbortController | undefined;
   private indicatorRenderer: ChartIndicatorRenderer | undefined;
@@ -127,10 +126,9 @@ export class ChartAdapter {
       const { from, to, priceRange } = options.initialView;
       if (!Number.isFinite(from) || !Number.isFinite(to) || from >= to || (priceRange && (!Number.isFinite(priceRange.min) || !Number.isFinite(priceRange.max) || priceRange.min >= priceRange.max))) throw new Error("Некорректный сохранённый вид графика.");
       const range = viewToLogical({ from, to }, bucketAt(from, timeframe), timeframe);
-      this.limitReached = range.to - range.from + 1 > MAX_VISIBLE_BUCKETS;
-      if (options.exactInitialView && (this.limitReached || range.to - range.from + 1 < 1)) throw new Error("Точное начальное окно графика выходит за допустимые границы.");
+      if (options.exactInitialView && range.to - range.from + 1 < 1) throw new Error("Точное начальное окно графика выходит за допустимые границы.");
       this.view = options.exactInitialView ? { from, to } : logicalToView(zoomLogicalRange(range, 1), bucketAt(from, timeframe), timeframe);
-      this.target = chartRequestRange(this.view, timeframe);
+      this.commitRange();
       this.manualPrice = priceRange ? { ...priceRange } : null;
       this.lastNotified = { from, to, priceRange: priceRange ? { ...priceRange } : null };
     }
@@ -225,7 +223,7 @@ export class ChartAdapter {
     this.schedule(0);
   }
   retry(): void { this.failure = undefined; this.schedule(0); }
-  retryIndicators(): void { this.indicatorStatus = { kind: "idle" }; this.schedule(0); }
+  retryIndicators(): void { this.indicatorCoverage.clear(); this.indicatorStatus = { kind: "idle" }; this.schedule(0); }
   retryLive(): void { this.stopLive(); this.ensureLive(); }
   setIndicators(indicators: readonly ChartIndicator[]): void {
     if (this.disposed) return;
@@ -233,6 +231,7 @@ export class ChartAdapter {
     const key = (settings: readonly ChartIndicator[]) => settings.filter((item) => item.visible).map((item) => computationKey(item.computation)).sort().join(";");
     const changed = key(indicators) !== key(this.indicators);
     this.indicators = [...indicators];
+    for (const key of this.indicatorCoverage.keys()) if (!indicators.some((item) => computationKey(item.computation) === key)) this.indicatorCoverage.delete(key);
     this.savedCausesRenderer?.setIndicators(indicators);
     // Deleted/reconfigured instances release their retained output; hidden instances may reuse it.
     if (this.indicatorResponse) this.indicatorResponse = { ...this.indicatorResponse, instances: this.indicatorResponse.instances.filter((entry) => indicators.some((item) => computationKey(item.computation) === computationKey(entry.instance))) };
@@ -260,7 +259,7 @@ export class ChartAdapter {
     for (const cleanup of this.cleanup) cleanup();
     if (this.savedPositionRenderer) { this.candles.detachPrimitive(this.savedPositionRenderer); this.savedPositionRenderer = undefined; }
     if (this.savedCausesRenderer) { this.candles.detachPrimitive(this.savedCausesRenderer); this.savedCausesRenderer = undefined; }
-    this.indicatorRenderer?.dispose(); this.indicatorRenderer = undefined; this.indicatorResponse = undefined; this.indicators = [];
+    this.indicatorRenderer?.dispose(); this.indicatorRenderer = undefined; this.indicatorResponse = undefined; this.indicatorCoverage.clear(); this.indicators = [];
     this.chart.remove(); this.bars.clear(); this.covered = []; this.coverages = []; this.tooltip.textContent = "";
   }
   private canLoad(): boolean { return this.active && !this.disposed && !document.hidden; }
@@ -277,7 +276,7 @@ export class ChartAdapter {
       ? "В выбранном окне сохранено подтверждённое отсутствие торговли."
       : coverage?.missingMinutes ? "В выбранном окне отсутствуют сохранённые минуты."
         : coverage?.unknownRanges.length ? "В выбранном окне нет сохранённого подтверждения покрытия." : this.emptyReason;
-    this.report({ kind: this.failure ? "error" : this.busy ? "loading" : "ready", count: this.bars.size + (this.live?.book.values().filter((entry) => !this.bars.has(entry.openAt) && this.domain && entry.openAt >= this.domain.from && entry.openAt < this.domain.to).length ?? 0), error: this.failure, limitReached: this.limitReached, emptyReason, ...(coverage ? { coverage } : {}), ...(history ? { history } : {}), indicators: this.indicatorStatus, live: this.liveStatus });
+    this.report({ kind: this.failure ? "error" : this.busy ? "loading" : "ready", count: this.bars.size + (this.live?.book.values().filter((entry) => !this.bars.has(entry.openAt) && this.domain && entry.openAt >= this.domain.from && entry.openAt < this.domain.to).length ?? 0), error: this.failure, emptyReason, ...(coverage ? { coverage } : {}), ...(history ? { history } : {}), indicators: this.indicatorStatus, live: this.liveStatus });
   }
   private targetCoverage(): ChartCoverage | undefined {
     const target = this.target;
@@ -323,7 +322,7 @@ export class ChartAdapter {
     if (this.liveTail !== undefined && entry.openAt > this.liveTail && this.view && this.view.to >= this.liveTail && !this.dragging && !this.wheelPending) {
       const delta = bucketDistance(this.liveTail, entry.openAt, this.timeframe);
       const logical = viewToLogical(this.view, this.liveTail, this.timeframe);
-      this.view = logicalToView({ from: logical.from + delta, to: logical.to + delta }, this.liveTail, this.timeframe); this.target = chartRequestRange(this.view, this.timeframe);
+      this.view = logicalToView({ from: logical.from + delta, to: logical.to + delta }, this.liveTail, this.timeframe); this.commitRange();
     }
     this.liveTail = Math.max(this.liveTail ?? entry.openAt, entry.openAt);
   }
@@ -430,6 +429,8 @@ export class ChartAdapter {
     if (this.priceGesture) {
       if (Number.isInteger(event.pointerId) && this.host.setPointerCapture) this.host.setPointerCapture(event.pointerId);
       event.preventDefault(); event.stopPropagation();
+    }
+    if (this.priceGesture || !region || region === "price") {
       const range = this.candles.priceScale().getVisibleRange();
       const height = this.chart.panes()[0]!.getHeight();
       if (range && event.clientY - this.host.getBoundingClientRect().top < height) {
@@ -439,8 +440,12 @@ export class ChartAdapter {
   };
   private readonly pointerMove = (event: PointerEvent) => {
     if (!this.dragging || !this.priceStart || !this.canLoad() || (this.pointerId !== undefined && event.pointerId !== this.pointerId)) return;
-    event.preventDefault(); event.stopPropagation();
-    this.manualPrice = centeredPriceRange(this.priceStart.range, event.clientY - this.priceStart.y, this.priceStart.height);
+    const delta = event.clientY - this.priceStart.y;
+    if (this.priceGesture) { event.preventDefault(); event.stopPropagation(); }
+    else if (delta === 0 && !this.manualPrice) return;
+    const { range, height } = this.priceStart;
+    const shift = delta * (range.max - range.min) / height;
+    this.manualPrice = this.priceGesture ? centeredPriceRange(range, delta, height) : { min: range.min + shift, max: range.max + shift };
     this.restorePrice();
   };
   private releasePointer(): void {
@@ -503,7 +508,6 @@ export class ChartAdapter {
     const factor = Math.exp(Math.max(-1, Math.min(1, delta / 500)));
     // Logical ranges describe bar edges; logicalToCoordinate uses centers, half a bar left.
     const next = zoomLogicalRange(range, factor, event.ctrlKey ? anchor - 0.5 : range.to);
-    this.limitReached = (range.to - range.from + 1) * factor > MAX_VISIBLE_BUCKETS;
     this.view = logicalToView(next, this.domain.from, this.timeframe);
     this.wheelPending = true; this.restoreView(); this.schedule(200); this.emit();
   };
@@ -514,14 +518,16 @@ export class ChartAdapter {
     // Exact contexts own their current UTC range across passive engine layout callbacks. A real
     // field/axis gesture unlocks native navigation; resize/reactivation lock the resulting view, not the initial one.
     if (this.options.exactInitialView && this.exactRangeLocked && wanted) { this.restoreView(); return; }
-    this.limitReached = range.to - range.from + 1 > MAX_VISIBLE_BUCKETS;
-    const next = this.limitReached ? zoomLogicalRange(range, 1) : range;
-    this.view = logicalToView(next, this.domain.from, this.timeframe);
-    if (this.limitReached) { this.restoreView(); this.emit(); }
+    this.view = logicalToView(range, this.domain.from, this.timeframe);
     this.schedule();
   };
   private commitRange(): void {
-    if (this.view) this.target = chartRequestRange(this.view, this.timeframe);
+    if (!this.view) return;
+    this.target = chartRequestRange(this.view, this.timeframe);
+    // Do not request pages that the bounded candle cache would immediately evict.
+    if (this.target && bucketDistance(this.target.from, this.target.to, this.timeframe) > MAX_CACHED_BUCKETS) {
+      this.target = { from: shiftBucket(this.target.to, this.timeframe, -MAX_CACHED_BUCKETS), to: this.target.to };
+    }
   }
   private async load(): Promise<void> {
     if (this.busy || !this.canLoad() || this.dragging) return;
@@ -590,20 +596,57 @@ export class ChartAdapter {
       if (!current()) return;
       const scope = { instrumentId: this.instrumentId, timeframe: this.timeframe, ...target, asOf: this.latestCloseAt };
       const cached = this.indicatorResponse;
-      if (cached && scopeKey(cached.scope) === scopeKey(scope) && requested.every((instance) => cached.instances.some((entry) => computationKey(entry.instance) === computationKey(instance)))) {
-        this.indicatorStatus = { kind: "ready", summaries: cached.instances.filter((entry) => requested.some((instance) => computationKey(instance) === computationKey(entry.instance))).map((entry) => `${indicatorName(entry.instance.definitionId)}: ${qualityLabel(entry.quality)}`) };
-        return;
+      if (cached && cached.scope.asOf !== scope.asOf) this.indicatorCoverage.clear();
+      const results = cached?.scope.asOf === scope.asOf ? [...cached.instances] : [];
+      const missing = requested.filter((instance) => missingChartRanges(target, this.indicatorCoverage.get(computationKey(instance)) ?? []).length);
+      const errors: string[] = [];
+      if (missing.length) { this.indicatorStatus = { kind: "loading" }; this.emit(); }
+      // Independent requests: an unavailable pivot must not discard a ready RSI.
+      for (const instance of missing.sort((a, b) => Number(a.definitionId === "pivot-high-ray") - Number(b.definitionId === "pivot-high-ray"))) {
+        try {
+          const key = computationKey(instance);
+          const previous = this.indicatorCoverage.get(key) ?? [];
+          const windows = missingChartRanges(target, previous);
+          for (const window of windows) for (let from = window.from; from < window.to;) {
+          const to = Math.min(window.to, shiftBucket(from, this.timeframe, this.timeframe === "1M" ? 50 : 1000));
+          const response = await requestChartIndicators({ ...scope, from, to }, [instance], signal);
+          if (!current()) return;
+          const entry = response.instances[0]!;
+          const index = results.findIndex((value) => computationKey(value.instance) === key);
+          const old = results[index];
+          if (old && old.sourceManifestId === entry.sourceManifestId) {
+            const domain = this.domain ?? target;
+            if (instance.definitionId === "rsi-wilder") {
+              entry.values = [...old.values.filter((point) => point.openAt < from || point.openAt >= to), ...entry.values].filter((point) => point.openAt >= domain.from && point.openAt < domain.to).sort((a, b) => a.openAt - b.openAt);
+            } else {
+              entry.objects = [...new Map([...old.objects, ...entry.objects].map((ray) => [ray.id, ray])).values()].filter((ray) => ray.anchorAt < domain.to && (ray.endedAt === null || ray.endedAt > domain.from));
+              if (entry.objects.length > 32768) throw new Error("Слишком много объектов индикатора для текущего окна.");
+            }
+          } else if (old) {
+            this.indicatorCoverage.delete(key);
+            if (previous.length) {
+              results.splice(index, 1);
+              this.indicatorResponse = { scope, instances: [...results] };
+              this.renderIndicators(this.indicatorResponse);
+              throw new Error("История индикатора изменилась. Повторите расчёт.");
+            }
+          }
+          if (index < 0) results.push(entry); else results[index] = entry;
+          const domain = this.domain ?? target;
+          this.indicatorCoverage.set(key, mergeChartRanges([...(this.indicatorCoverage.get(key) ?? []), { from, to }]).map((range) => ({ from: Math.max(domain.from, range.from), to: Math.min(domain.to, range.to) })).filter((range) => range.from < range.to));
+          this.indicatorResponse = { scope, instances: [...results] };
+          this.renderIndicators(this.indicatorResponse);
+          from = to;
+          }
+        } catch (error) {
+          if (!current()) return;
+          errors.push(`${indicatorName(instance.definitionId)}: ${error instanceof Error ? error.message : "Не удалось прочитать индикатор."}`);
+        }
       }
-      // One whole bounded response only; no stitching across independent source snapshots.
-      this.indicatorStatus = { kind: "loading" }; this.renderIndicators(undefined); this.emit();
-      const response = await requestChartIndicators(scope, requested, signal);
-      if (!current()) return;
-      this.indicatorResponse = response;
-      this.renderIndicators(response);
-      this.indicatorStatus = { kind: "ready", summaries: response.instances.map((entry) => `${indicatorName(entry.instance.definitionId)}: ${qualityLabel(entry.quality)}`) };
+      const summaries = results.filter((entry) => requested.some((instance) => computationKey(entry.instance) === computationKey(instance))).map((entry) => `${indicatorName(entry.instance.definitionId)}: ${qualityLabel(entry.quality)}`);
+      this.indicatorStatus = errors.length ? { kind: "error", error: errors.join(" · "), summaries } : { kind: "ready", summaries };
     } catch (error) {
       if (current()) {
-        this.indicatorResponse = undefined; this.renderIndicators(undefined);
         this.indicatorStatus = { kind: "error", error: error instanceof Error ? error.message : "Не удалось прочитать индикаторы." };
       }
     } finally { if (this.indicatorController === controller) this.indicatorController = undefined; }
@@ -628,6 +671,9 @@ export class ChartAdapter {
     const from = Math.max(keepFrom, extentFrom);
     const to = Math.min(keepTo, extentTo);
     this.domain = { from, to };
+    for (const [key, ranges] of this.indicatorCoverage) {
+      this.indicatorCoverage.set(key, ranges.map((range) => ({ from: Math.max(from, range.from), to: Math.min(to, range.to) })).filter((range) => range.from < range.to));
+    }
     this.covered = this.covered.map((interval) => ({ from: Math.max(from, interval.from), to: Math.min(to, interval.to) })).filter((interval) => interval.from < interval.to);
     this.coverages = this.coverages.filter(({ range }) => range.from >= from && range.to <= to);
     const candleData = []; const volumeData = [];
@@ -641,7 +687,10 @@ export class ChartAdapter {
     }
     this.applying = true;
     try {
-      const precision = Math.min(12, Math.max(2, ...[...this.bars.values(), ...(this.live?.book.values() ?? [])].flatMap((bar) => [bar.open, bar.high, bar.low, bar.close].map((value) => value.split(".")[1]?.length ?? 0))));
+      let precision = 2;
+      for (const bars of [this.bars.values(), this.live?.book.values() ?? []]) {
+        for (const bar of bars) for (const value of [bar.open, bar.high, bar.low, bar.close]) precision = Math.min(12, Math.max(precision, value.split(".")[1]?.length ?? 0));
+      }
       this.precision = precision;
       this.candles.applyOptions({ priceFormat: { type: "price", precision, minMove: 10 ** -precision } });
       this.candles.setData(candleData); this.volumes.setData(volumeData);

@@ -78,14 +78,20 @@ async fn saved(
     let from: i64 = q["fromUnix"].parse().unwrap();
     let to: i64 = q["toUnix"].parse().unwrap();
     let after = q.get("afterUnix").map(|s| s.parse::<i64>().unwrap());
-    let limit: usize = q["limit"].parse::<usize>().unwrap().min(2);
+    let limit: usize = q["limit"].parse::<usize>().unwrap().min(if source.raw.len() > MAX_INPUTS { 5000 } else { 2 });
     let rows = if agg { &source.aggregates } else { &source.raw };
-    let mut rows: Vec<Value> = rows
+    // The fixture is ordered, except deliberately malformed small test cases.
+    let candidates = if source.raw.len() > MAX_INPUTS && !agg {
+        let start = rows.partition_point(|r| r["openTimeUnix"].as_i64().unwrap() < from.max(after.map_or(from, |at| at + 1)));
+        &rows[start..]
+    } else { rows.as_slice() };
+    let mut rows: Vec<Value> = candidates
         .iter()
         .filter(|r| {
             let at = r["openTimeUnix"].as_i64().unwrap();
             at >= from && at < to && after.is_none_or(|after| at > after)
         })
+        .take(limit + 1)
         .cloned()
         .collect();
     let more = rows.len() > limit;

@@ -55,12 +55,15 @@ pub enum Instance {
 pub struct PivotParameters {
     pub left_minutes: u32,
     pub right_minutes: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub confirmation_minutes: Option<u32>,
 }
 impl Default for PivotParameters {
     fn default() -> Self {
         Self {
             left_minutes: 720,
             right_minutes: 720,
+            confirmation_minutes: None,
         }
     }
 }
@@ -89,7 +92,7 @@ impl Instance {
     }
     pub fn compatible(&self, other: &Self) -> bool {
         match (self, other) {
-            (Self::Pivot { params: a, .. }, Self::Pivot { params: b, .. }) => a == b,
+            (Self::Pivot { params: a, version: av, .. }, Self::Pivot { params: b, version: bv, .. }) => a == b && av == bv,
             (Self::Rsi { params: a, .. }, Self::Rsi { params: b, .. }) => a == b,
             _ => false,
         }
@@ -135,7 +138,8 @@ impl Request {
                 Instance::Pivot {
                     version, params, ..
                 } => {
-                    *version == 1
+                    ((*version == 1 && params.confirmation_minutes.is_none())
+                        || (*version == 2 && params.confirmation_minutes.is_some_and(|n| (1..=1440).contains(&n))))
                         && (1..=10_080).contains(&params.left_minutes)
                         && (1..=10_080).contains(&params.right_minutes)
                 }

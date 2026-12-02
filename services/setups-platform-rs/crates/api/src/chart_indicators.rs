@@ -1,13 +1,12 @@
-//! Synchronous, bounded first slice. Admission and all retained data belong to
-//! one HTTP request; no background jobs, persistent cache or strategy changes.
+//! Bounded synchronous chart reads with snapshot-qualified in-memory reuse.
 #[path = "chart_indicator_catalog.rs"]
 mod catalog;
 #[path = "chart_indicator_compute.rs"]
-mod compute;
+pub(super) mod compute;
 #[path = "chart_indicator_contract.rs"]
 mod contract;
 #[path = "chart_indicator_source.rs"]
-mod source;
+pub(super) mod source;
 use super::{ChartError, ChartState};
 use crate::replay::guard_auth;
 use axum::{
@@ -133,7 +132,7 @@ async fn prepare(state: &ChartState, request: Request) -> Result<contract::Respo
                         p.manifest.timeframe == instance.input_timeframe(&request.scope.timeframe)
                     })
                     .expect("each requested timeframe prepared once");
-                compute::calculate(instance, &request.scope, input).await?
+                compute::calculate(state, instance, &request.scope, input).await?
             };
         result.instance = instance.clone();
         result.outputs = match instance {
