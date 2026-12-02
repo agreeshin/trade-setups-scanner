@@ -13,7 +13,7 @@ mod rsi;
 mod timeframe;
 
 pub use checkpoint::MAX_CHECKPOINT_BYTES;
-pub use divergence::{Divergence, DivergenceParams, DivergenceZone, Direction, DivergenceEnd, Anchor, DivergenceFrame};
+pub use divergence::{Divergence, DivergenceSweep, DivergenceParams, DivergenceZone, Direction, DivergenceEnd, Anchor, DivergenceFrame};
 pub use fixed::Fixed;
 pub use pivot::{PivotFrame, PivotHighRay, PivotLimits, PivotParams, Ray, RayEvent, RayId, ScheduledPivotHighRay};
 pub use rsi::{RsiFrame, RsiInput, RsiParams, RsiWilder};

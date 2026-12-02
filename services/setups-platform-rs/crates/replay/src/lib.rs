@@ -3,6 +3,7 @@ use setups_detector::PriceVolumeSpikeDetector;
 use setups_detector::quality::{ReplayQuality, ReplayQualityTracker};
 use setups_domain::decimal::DecimalError;
 use setups_domain::{AlgorithmParams, MINUTE_SECONDS, PushStatus, SpikeSetup};
+use setups_indicators::{Divergence, DivergenceFrame, DivergenceParams, Fixed, Identity};
 
 pub const PAGE_LIMIT: usize = 5000;
 
@@ -15,6 +16,38 @@ pub struct CandleBarDto {
     pub close: String,
     pub volume: String,
     pub quote_turnover: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OhlcBarDto {
+    pub open_time_unix: i64,
+    pub close_time_unix: i64,
+    pub high: Fixed,
+    pub low: Fixed,
+    pub close: Fixed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OhlcPage {
+    pub bars: Vec<OhlcBarDto>,
+    pub next_cursor_unix: Option<i64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OhlcSourceQuery {
+    pub from_unix: i64,
+    pub to_unix: i64,
+    pub after_unix: Option<i64>,
+    pub limit: Option<u32>,
+}
+
+pub type OhlcSourceResult = Result<OhlcPage, String>;
+
+#[allow(async_fn_in_trait)]
+pub trait OhlcSource: Send + Sync {
+    async fn read(&self, query: &OhlcSourceQuery) -> OhlcSourceResult;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -99,6 +132,46 @@ impl CandleSource for ArrayCandleSource {
     }
 }
 
+pub struct ArrayOhlcSource {
+    bars: Vec<OhlcBarDto>,
+}
+
+impl ArrayOhlcSource {
+    pub fn new(bars: Vec<OhlcBarDto>) -> Self {
+        ArrayOhlcSource { bars }
+    }
+}
+
+impl OhlcSource for ArrayOhlcSource {
+    async fn read(&self, query: &OhlcSourceQuery) -> OhlcSourceResult {
+        let limit = query
+            .limit
+            .unwrap_or(DEFAULT_PAGE_LIMIT)
+            .min(PAGE_LIMIT as u32) as usize;
+        let mut bars = Vec::with_capacity(limit.min(self.bars.len()));
+        let mut has_more = false;
+        for bar in self
+            .bars
+            .iter()
+            .filter(|bar| {
+                bar.open_time_unix >= query.from_unix
+                    && bar.open_time_unix < query.to_unix
+                    && query
+                        .after_unix
+                        .is_none_or(|after| bar.open_time_unix > after)
+            })
+        {
+            if bars.len() == limit {
+                has_more = true;
+                break;
+            }
+            bars.push(bar.clone());
+        }
+        let next_cursor_unix = bars.last().filter(|_| has_more).map(|bar| bar.open_time_unix);
+        Ok(OhlcPage { bars, next_cursor_unix })
+    }
+}
+
 #[derive(Default)]
 pub struct CancelToken {
     cancelled: std::sync::atomic::AtomicBool,
@@ -124,6 +197,8 @@ pub enum ReplayRunError {
     Source(String),
     PageLimitExceeded(usize),
     Detector(DecimalError),
+    Indicator(setups_indicators::Error),
+    InvalidRange,
     OutputBudgetExceeded,
 }
 
@@ -135,6 +210,8 @@ impl std::fmt::Display for ReplayRunError {
                 write!(f, "replay source exceeded page limit: {size}")
             }
             ReplayRunError::Detector(error) => write!(f, "detector error: {error}"),
+            ReplayRunError::Indicator(error) => write!(f, "indicator error: {error}"),
+            ReplayRunError::InvalidRange => write!(f, "replay range is invalid"),
             ReplayRunError::OutputBudgetExceeded => write!(f, "replay output budget exceeded"),
         }
     }
@@ -146,6 +223,125 @@ pub struct ReplayPageCheckpoint {
     pub setups: Vec<SpikeSetup>,
     pub warmup_minutes: u64,
     pub processed_minutes: u64,
+}
+
+#[derive(Clone, Copy)]
+pub struct DivergenceRunOptions<'a> {
+    pub identity: &'a Identity,
+    pub params: DivergenceParams,
+    pub from_unix: i64,
+    pub to_unix: i64,
+    pub warmup_unix: Option<i64>,
+    pub cancel: Option<&'a CancelToken>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DivergenceRunResult {
+    pub frames: Vec<DivergenceFrame>,
+    pub last_processed_unix: Option<i64>,
+    pub cancelled: bool,
+}
+
+pub struct RsiDivergenceEngine {
+    divergence: Divergence,
+}
+
+impl RsiDivergenceEngine {
+    pub fn new(identity: &Identity, params: DivergenceParams) -> Result<Self, ReplayRunError> {
+        Divergence::new(identity.clone(), params)
+            .map(|divergence| Self { divergence })
+            .map_err(ReplayRunError::Indicator)
+    }
+
+    pub fn step(
+        &mut self,
+        bar: &OhlcBarDto,
+    ) -> Result<DivergenceFrame, ReplayRunError> {
+        self.divergence
+            .step(
+                bar.open_time_unix,
+                bar.close_time_unix,
+                Some((bar.high, bar.low, bar.close)),
+            )
+            .map_err(ReplayRunError::Indicator)
+    }
+
+    pub fn encode_checkpoint(&self) -> Result<Vec<u8>, ReplayRunError> {
+        self.divergence
+            .encode_checkpoint()
+            .map_err(ReplayRunError::Indicator)
+    }
+
+    pub fn from_checkpoint(
+        bytes: &[u8],
+        identity: &Identity,
+        params: DivergenceParams,
+    ) -> Result<Self, ReplayRunError> {
+        let divergence =
+            Divergence::from_checkpoint(bytes, identity, params).map_err(ReplayRunError::Indicator)?;
+        Ok(Self { divergence })
+    }
+}
+
+pub async fn divergence_replay_run<S: OhlcSource>(
+    source: &S,
+    options: DivergenceRunOptions<'_>,
+) -> Result<DivergenceRunResult, ReplayRunError> {
+    if options.from_unix >= options.to_unix || options.from_unix % MINUTE_SECONDS != 0 {
+        return Err(ReplayRunError::InvalidRange);
+    }
+    let warmup_unix = options
+        .warmup_unix
+        .unwrap_or(options.identity.canonical_start);
+    if warmup_unix != options.identity.canonical_start || warmup_unix > options.from_unix {
+        return Err(ReplayRunError::InvalidRange);
+    }
+    let mut engine = RsiDivergenceEngine::new(options.identity, options.params)?;
+    let mut frames = Vec::new();
+    let mut cursor = None;
+    let mut last_processed_unix = None;
+    let cancelled = || options.cancel.is_some_and(|token| token.is_cancelled());
+
+    'outer: loop {
+        if cancelled() {
+            break;
+        }
+        let page = source
+            .read(&OhlcSourceQuery {
+                from_unix: warmup_unix,
+                to_unix: options.to_unix,
+                after_unix: cursor,
+                limit: Some(PAGE_LIMIT as u32),
+            })
+            .await
+            .map_err(ReplayRunError::Source)?;
+        if page.bars.is_empty() {
+            break;
+        }
+        if page.bars.len() > PAGE_LIMIT {
+            return Err(ReplayRunError::PageLimitExceeded(page.bars.len()));
+        }
+        for bar in &page.bars {
+            if cancelled() {
+                break 'outer;
+            }
+            if bar.close_time_unix > options.to_unix {return Err(ReplayRunError::InvalidRange)}
+            let frame=engine.step(bar)?;
+            if bar.open_time_unix>=options.from_unix {if frames.len()==1_000_000 {return Err(ReplayRunError::OutputBudgetExceeded)} frames.push(frame);}
+            last_processed_unix = Some(bar.open_time_unix);
+        }
+        let Some(next_cursor) = page.next_cursor_unix else {
+            break;
+        };
+        if Some(next_cursor)!=last_processed_unix || cursor.is_some_and(|at|at>=next_cursor){return Err(ReplayRunError::InvalidRange)}
+        cursor = Some(next_cursor);
+    }
+
+    Ok(DivergenceRunResult {
+        frames,
+        last_processed_unix,
+        cancelled: cancelled(),
+    })
 }
 
 #[derive(Serialize)]
