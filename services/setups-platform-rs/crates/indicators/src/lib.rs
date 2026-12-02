@@ -6,12 +6,14 @@
 //! availability at close. A live adapter must wait for actual receipt as well.
 
 mod checkpoint;
+mod divergence;
 mod fixed;
 mod pivot;
 mod rsi;
 mod timeframe;
 
 pub use checkpoint::MAX_CHECKPOINT_BYTES;
+pub use divergence::{Divergence, DivergenceParams, DivergenceZone, Direction, DivergenceEnd, Anchor, DivergenceFrame};
 pub use fixed::Fixed;
 pub use pivot::{PivotFrame, PivotHighRay, PivotLimits, PivotParams, Ray, RayEvent, RayId, ScheduledPivotHighRay};
 pub use rsi::{RsiFrame, RsiInput, RsiParams, RsiWilder};

@@ -64,7 +64,7 @@ struct StoredRsi {
     smoothed: Option<(Fixed, Fixed)>,
 }
 
-fn encode<T: Serialize>(definition: &str, state: T) -> Result<Vec<u8>, Error> {
+pub(crate) fn encode<T: Serialize>(definition: &str, state: T) -> Result<Vec<u8>, Error> {
     let payload = serde_json::to_string(&Payload {
         definition: definition.to_owned(),
         compute_version: COMPUTE_VERSION,
@@ -83,7 +83,7 @@ fn encode<T: Serialize>(definition: &str, state: T) -> Result<Vec<u8>, Error> {
     Ok(bytes)
 }
 
-fn decode<T: for<'de> Deserialize<'de> + Serialize>(
+pub(crate) fn decode<T: for<'de> Deserialize<'de> + Serialize>(
     bytes: &[u8],
     definition: &str,
 ) -> Result<T, Error> {
