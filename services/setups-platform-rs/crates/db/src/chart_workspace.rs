@@ -83,6 +83,34 @@ pub enum IndicatorComputation {
         version: u16,
         params: DivergenceParams,
     },
+    #[serde(rename = "imbalance")]
+    Imbalance { instance_id: String, version: u16, params: ImbalanceParams },
+}
+
+const IMBALANCE_TFS: [&str; 7] = ["15m", "30m", "1h", "2h", "4h", "1d", "1w"];
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ImbalanceParams { pub timeframes: Vec<String>, pub min_width_percent: f64 }
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ImbalanceStyle {
+    pub border_color: String,
+    pub fill_color: String,
+    pub border_opacity: u8,
+    pub fill_opacity: u8,
+    pub line_style: IndicatorLineStyle,
+    pub widths: BTreeMap<String, u8>,
+}
+
+impl ImbalanceStyle {
+    fn valid(&self) -> bool {
+        valid_color(&self.border_color) && valid_color(&self.fill_color)
+            && self.border_opacity <= 100 && self.fill_opacity <= 100
+            && self.widths.len() == IMBALANCE_TFS.len()
+            && self.widths.iter().all(|(tf, px)| IMBALANCE_TFS.contains(&tf.as_str()) && (1..=5).contains(px))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -127,6 +155,8 @@ pub struct IndicatorPresentation {
     pub bullish_opacity: Option<u8>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bearish_opacity: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub imbalance_styles: Option<BTreeMap<String, ImbalanceStyle>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -144,6 +174,11 @@ fn validate_indicators(indicators: &[Indicator]) -> Result<(), Error> {
     let mut ids = BTreeSet::new();
     for indicator in indicators {
         let (id, params_valid) = match &indicator.computation {
+            IndicatorComputation::Imbalance { instance_id, version, params } => (instance_id,
+                *version == 1 && params.min_width_percent.is_finite() && params.min_width_percent >= 0.0
+                    && !params.timeframes.is_empty() && params.timeframes.len() <= IMBALANCE_TFS.len()
+                    && params.timeframes.iter().all(|tf| IMBALANCE_TFS.contains(&tf.as_str()))
+                    && params.timeframes.iter().collect::<BTreeSet<_>>().len() == params.timeframes.len()),
             IndicatorComputation::PivotHighRay {
                 instance_id,
                 version,
@@ -182,6 +217,10 @@ fn validate_indicators(indicators: &[Indicator]) -> Result<(), Error> {
                 .all(|byte| byte.is_ascii_alphanumeric() || b"_.:-".contains(&byte))
             || !ids.insert(id)
             || !params_valid
+            || style.imbalance_styles.as_ref().is_some_and(|styles|
+                !matches!(indicator.computation, IndicatorComputation::Imbalance { .. }) || styles.len() != 4
+                    || !["bearishOpen", "bullishOpen", "bearishFilled", "bullishFilled"].iter()
+                        .all(|key| styles.get(*key).is_some_and(ImbalanceStyle::valid)))
             || !valid_color(&style.color)
             || !(1..=5).contains(&style.width)
             || !style.oversold.is_finite()
@@ -776,6 +815,21 @@ mod tests {
         Patch::parse(
             serde_json::json!({"revision":0,"operation":{"kind":"indicators","indicators":indicators}}),
         )
+    }
+
+    #[test]
+    fn chart_workspace_imbalance_styles_roundtrip_without_affecting_computation() {
+        use serde_json::json;
+        let mut item = indicator("imbalance", "fvg");
+        item["computation"]["params"] = json!({"timeframes":["1w","15m"],"minWidthPercent":0.75});
+        for (i, key) in ["bearishOpen", "bullishOpen", "bearishFilled", "bullishFilled"].iter().enumerate() {
+            item["presentation"]["imbalanceStyles"][*key] = json!({"borderColor":"#123456","fillColor":"#456789", "borderOpacity":10+i, "fillOpacity":24, "lineStyle":if i<2 {"dashed"} else {"dotted"}, "widths":{"15m":1,"30m":1,"1h":2,"2h":2,"4h":3,"1d":3,"1w":4}});
+        }
+        let mut workspace = Workspace::default();
+        workspace.apply(indicator_patch(json!([item])).unwrap().operation).unwrap();
+        assert_eq!(serde_json::to_value(workspace.indicators).unwrap(), json!([item]));
+        item["presentation"]["imbalanceStyles"]["bullishOpen"]["widths"]["1w"] = json!(0);
+        assert!(indicator_patch(json!([item])).is_err());
     }
 
     #[test]
