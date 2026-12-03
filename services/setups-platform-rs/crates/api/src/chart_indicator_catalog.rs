@@ -16,7 +16,7 @@ pub struct Catalog {
 struct Definition {
     id: &'static str,
     version: u16,
-    parameters: Vec<Parameter>,
+    parameters: Vec<serde_json::Value>,
     input: Input,
     outputs: Vec<Output>,
     presentation_defaults: Presentation,
@@ -111,13 +111,13 @@ fn output(
     }
 }
 pub fn catalog() -> Catalog {
-    let parameter = |name, default| Parameter {
+    let parameter = |name, default| serde_json::json!(Parameter {
         name,
         kind: "integer",
         default,
         minimum: 1,
         maximum: 10_080,
-    };
+    });
     let input = |timeframe, gaps| Input {
         kind: "saved_complete_closed_ohlcv",
         timeframe,
@@ -135,7 +135,7 @@ pub fn catalog() -> Catalog {
                 parameters: vec![
                     parameter("leftMinutes", 720),
                     parameter("rightMinutes", 720),
-                    Parameter { name: "confirmationMinutes", kind: "integer", default: 60, minimum: 1, maximum: 1440 },
+                    serde_json::json!(Parameter { name: "confirmationMinutes", kind: "integer", default: 60, minimum: 1, maximum: 1440 }),
                 ],
                 input: input("1m", "unavailable_on_any_gap"),
                 outputs: vec![
@@ -193,11 +193,11 @@ pub fn catalog() -> Catalog {
                 version: 2,
                 parameters: vec![
                     parameter("length", 14),
-                    Parameter { name: "leftBars", kind: "integer", default: 3, minimum: 1, maximum: 256 },
-                    Parameter { name: "rightBars", kind: "integer", default: 2, minimum: 1, maximum: 256 },
-                    Parameter { name: "maxLag", kind: "integer", default: 1, minimum: 0, maximum: 8 },
-                    Parameter { name: "maxDistance", kind: "integer", default: 60, minimum: 1, maximum: 10_080 },
-                    Parameter { name: "minMultiplicity", kind: "integer", default: 2, minimum: 1, maximum: 32 },
+                    serde_json::json!(Parameter { name: "leftBars", kind: "integer", default: 3, minimum: 1, maximum: 256 }),
+                    serde_json::json!(Parameter { name: "rightBars", kind: "integer", default: 2, minimum: 1, maximum: 256 }),
+                    serde_json::json!(Parameter { name: "maxLag", kind: "integer", default: 1, minimum: 0, maximum: 8 }),
+                    serde_json::json!(Parameter { name: "maxDistance", kind: "integer", default: 60, minimum: 1, maximum: 10_080 }),
+                    serde_json::json!(Parameter { name: "minMultiplicity", kind: "integer", default: 2, minimum: 1, maximum: 32 }),
                 ],
                 input: input("chart_timeframe", "explicit_gap_then_new_warmup"),
                 outputs: vec![output(
@@ -224,6 +224,13 @@ pub fn catalog() -> Catalog {
                     bullish_opacity: Some(20),
                     bearish_opacity: Some(20),
                 },
+            },
+            Definition {
+                id: "imbalance", version: 1,
+                parameters: vec![serde_json::json!({"name":"timeframes","kind":"timeframes","default":["1h","4h","1d","1w"],"choices":IMBALANCE_TIMEFRAMES}), serde_json::json!({"name":"minWidthPercent","kind":"number","default":1,"minimum":0,"maximum":10000})],
+                input: input("1m", "explicit_gap_then_new_warmup"),
+                outputs: vec![output("imbalance-segments", "objects", "quote", "price_overlay", true)],
+                presentation_defaults: Presentation { color: "#ef4444", width: 1, line_style: "dashed", overbought: None, oversold: None, scale_min: None, scale_max: None, show_divergences: false, based_on_price_extrema: false, show_bollinger_bands: false, multiplier: None, bullish_color: None, bearish_color: None, bullish_opacity: None, bearish_opacity: None },
             },
         ],
         limits: Limits {

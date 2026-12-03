@@ -11,6 +11,7 @@ pub const MAX_PAGES: usize = 128;
 pub const PAGE_SIZE: u32 = 1000;
 pub const MAX_OUTPUT_ITEMS: usize = 32_768;
 pub const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+pub const IMBALANCE_TIMEFRAMES: &[&str] = &["15m", "30m", "1h", "2h", "4h", "1d", "1w"];
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -56,6 +57,46 @@ pub enum Instance {
         #[serde(default)]
         params: DivergenceParameters,
     },
+    #[serde(rename = "imbalance")]
+    Imbalance {
+        #[serde(rename = "instanceId")]
+        instance_id: String,
+        version: u16,
+        #[serde(default)]
+        params: ImbalanceParameters,
+    },
+}
+
+/// Preserve exact JSON numeric parameters without an intermediate f64.
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub struct NumericFixed(pub Fixed);
+impl Serialize for NumericFixed {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let number = self.0.to_string().parse::<serde_json::Number>()
+            .map_err(serde::ser::Error::custom)?;
+        number.serialize(serializer)
+    }
+}
+impl<'de> Deserialize<'de> for NumericFixed {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let number = serde_json::Number::deserialize(deserializer)?;
+        number.to_string().parse().map(Self).map_err(serde::de::Error::custom)
+    }
+}
+
+#[derive(Debug, Clone, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", default, deny_unknown_fields)]
+pub struct ImbalanceParameters {
+    pub timeframes: Vec<String>,
+    pub min_width_percent: NumericFixed,
+}
+impl Default for ImbalanceParameters {
+    fn default() -> Self {
+        Self {
+            timeframes: ["1h", "4h", "1d", "1w"].map(str::to_owned).to_vec(),
+            min_width_percent: NumericFixed("1".parse().expect("constant percent")),
+        }
+    }
 }
 
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Deserialize, Serialize)]
@@ -114,12 +155,13 @@ impl Instance {
         match self {
             Self::Pivot { instance_id, .. }
             | Self::Rsi { instance_id, .. }
-            | Self::Divergence { instance_id, .. } => instance_id,
+            | Self::Divergence { instance_id, .. }
+            | Self::Imbalance { instance_id, .. } => instance_id,
         }
     }
     pub fn input_timeframe<'a>(&self, chart: &'a str) -> &'a str {
         match self {
-            Self::Pivot { .. } => "1m",
+            Self::Pivot { .. } | Self::Imbalance { .. } => "1m",
             Self::Rsi { .. } | Self::Divergence { .. } => chart,
         }
     }
@@ -139,6 +181,7 @@ impl Instance {
                     ..
                 },
             ) => a == b && av == bv,
+            (Self::Imbalance { params: a, .. }, Self::Imbalance { params: b, .. }) => a == b,
             _ => false,
         }
     }
@@ -168,14 +211,14 @@ impl Request {
         )?;
         s.as_of = s.as_of.div_euclid(60) * 60;
         let mut ids = BTreeSet::new();
-        for instance in &self.instances {
+        for instance in &mut self.instances {
             if instance.id().is_empty()
                 || instance.id().len() > 64
                 || !instance
                     .id()
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b"_-.:".contains(&b))
-                || !ids.insert(instance.id())
+                || !ids.insert(instance.id().to_owned())
             {
                 return Err(ChartError::invalid("invalid_indicator_instance"));
             }
@@ -199,6 +242,17 @@ impl Request {
                         && params.max_lag <= 8
                         && (1..=10_080).contains(&params.max_distance)
                         && (1..=32).contains(&params.min_multiplicity)
+                }
+                Instance::Imbalance { version, params, .. } => {
+                    let unique: BTreeSet<_> = params.timeframes.iter().map(String::as_str).collect();
+                    let valid = *version == 1 && !unique.is_empty()
+                        && unique.len() == params.timeframes.len()
+                        && params.timeframes.iter().all(|tf| IMBALANCE_TIMEFRAMES.contains(&tf.as_str()))
+                        && params.min_width_percent.0.units() <= 10_000 * Fixed::SCALE;
+                    if valid {
+                        params.timeframes.sort_by_key(|tf| IMBALANCE_TIMEFRAMES.iter().position(|candidate| *candidate == tf).expect("validated timeframe"));
+                    }
+                    valid
                 }
             };
             if !valid {
@@ -300,6 +354,8 @@ pub struct ResultInstance {
     pub objects: Vec<RayObject>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub zones: Option<Vec<setups_indicators::DivergenceZone>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub imbalance_segments: Option<Vec<setups_indicators::ImbalanceSegment>>,
 }
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]

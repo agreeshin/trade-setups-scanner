@@ -5,6 +5,8 @@ mod catalog;
 pub(super) mod compute;
 #[path = "chart_indicator_contract.rs"]
 mod contract;
+#[path = "chart_indicator_imbalance.rs"]
+mod imbalance;
 #[path = "chart_indicator_source.rs"]
 pub(super) mod source;
 use super::{ChartError, ChartState};
@@ -168,11 +170,16 @@ async fn prepare(state: &ChartState, request: Request) -> Result<contract::Respo
                 name: "zones",
                 quality: result.quality.clone(),
             }],
+            Instance::Imbalance { .. } => vec![OutputReadiness {
+                name: "imbalance-segments",
+                quality: result.quality.clone(),
+            }],
         };
         output_items += result.values.len()
             + result.events.len()
             + result.objects.len()
-            + result.zones.as_ref().map_or(0, Vec::len);
+            + result.zones.as_ref().map_or(0, Vec::len)
+            + result.imbalance_segments.as_ref().map_or(0, Vec::len);
         if output_items > MAX_OUTPUT_ITEMS {
             return Err(limit());
         }

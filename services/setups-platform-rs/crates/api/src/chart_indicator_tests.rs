@@ -283,6 +283,37 @@ async fn rsi_divergence_uses_actual_ohlc_and_projects_zones() {
 mod cases;
 
 #[tokio::test]
+async fn imbalance_http_is_causal_and_independent_of_chart_timeframe() {
+    let raw = (0..60).map(|i| match i {
+        0..=14 => candle_low(i * 60, "98", "100", "99"),
+        15..=29 => candle_low(i * 60, "99", "102", "100"),
+        30..=44 => candle_low(i * 60, "101", "103", "102"),
+        45 => candle_low(i * 60, "100.5", "103", "102"),
+        _ => candle_low(i * 60, "101", "103", "102"),
+    }).collect();
+    let f = fixture(raw, vec![], 0).await;
+    let node = json!({"definitionId":"imbalance","version":1,"instanceId":"fvg","params":{"timeframes":["15m"],"minWidthPercent":1}});
+    let (status, early) = request(&f, body("1m", 0, 2700, 2640, vec![node.clone()])).await;
+    assert_eq!(status, StatusCode::OK, "{early}");
+    assert_eq!(early["instances"][0]["imbalanceSegments"], json!([]));
+    let (status, formed) = request(&f, body("1m", 0, 2760, 2700, vec![node.clone()])).await;
+    assert_eq!(status, StatusCode::OK, "{formed}");
+    assert_eq!(formed["instances"][0]["imbalanceSegments"][0]["startAt"], 2700);
+    assert!(formed["instances"][0]["imbalanceSegments"][0]["endAt"].is_null());
+    let (status, after) = request(&f, body("1m", 0, 3600, 3600, vec![node.clone()])).await;
+    assert_eq!(status, StatusCode::OK, "{after}");
+    let pieces = after["instances"][0]["imbalanceSegments"].as_array().unwrap();
+    assert_eq!(pieces.len(), 2, "{after}");
+    assert_eq!(pieces[0]["endAt"], 2760);
+    assert_eq!(pieces[0]["lower"], "100.50000000");
+    assert_eq!(pieces[1]["upper"], "100.50000000");
+    assert!(pieces[1]["endAt"].is_null());
+    let (status, other) = request(&f, body("1h", 0, 3600, 3600, vec![node])).await;
+    assert_eq!(status, StatusCode::OK, "{other}");
+    assert_eq!(other["instances"][0]["imbalanceSegments"], after["instances"][0]["imbalanceSegments"]);
+}
+
+#[tokio::test]
 async fn wave_divergence_http_confirms_fight_at_close_on_real_hourly_hlc() {
     let rows = include_str!("../../indicators/tests/rsi-waves-market.tsv").lines()
         .filter_map(|line| {

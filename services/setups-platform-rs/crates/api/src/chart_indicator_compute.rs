@@ -60,6 +60,7 @@ fn empty(instance: Instance, input: &Prepared) -> ResultInstance {
         events: Vec::new(),
         objects: Vec::new(),
         zones: None,
+        imbalance_segments: None,
     }
 }
 
@@ -74,6 +75,9 @@ pub async fn calculate(
         Instance::Pivot { params, .. } => pivot(state, instance.clone(), *params, scope, input).await,
         Instance::Divergence { params, version, .. } => {
             divergence(state, instance.clone(), *version, *params, scope, input).await
+        }
+        Instance::Imbalance { params, .. } => {
+            super::imbalance::calculate(instance.clone(), params, scope, input).await
         }
     }
 }
