@@ -2758,6 +2758,7 @@ dependencies = [
  "chrono",
  "serde",
  "serde_json",
+ "setups-indicators",
 ]
 
 [[package]]

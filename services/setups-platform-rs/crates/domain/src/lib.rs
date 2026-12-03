@@ -2,8 +2,10 @@ pub mod decimal;
 pub mod expectancy;
 pub mod forecast;
 pub mod parameter_metadata;
+pub mod resistance;
 pub mod trend;
 pub use parameter_metadata::algorithm_fields;
+pub use resistance::{ResistanceShortParams, ResistanceShortSearchSpace};
 
 use serde::{Deserialize, Serialize};
 
