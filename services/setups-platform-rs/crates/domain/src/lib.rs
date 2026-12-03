@@ -5,7 +5,10 @@ pub mod parameter_metadata;
 pub mod resistance;
 pub mod trend;
 pub use parameter_metadata::algorithm_fields;
-pub use resistance::{ResistanceShortParams, ResistanceShortSearchSpace};
+pub use resistance::{
+    ResistanceCoordinate, ResistanceSearchDomains, ResistanceShortParams,
+    ResistanceShortSearchSpace, resistance_short_fields,
+};
 
 use serde::{Deserialize, Serialize};
 

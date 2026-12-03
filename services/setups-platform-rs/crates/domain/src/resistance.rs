@@ -1,9 +1,14 @@
 //! Additive resistance_short v1 contract, not registration in AlgorithmParams.
-//! An effective configuration owns two sets of <=12 enum values; a search space
-//! owns <=64 explicit candidates. No Cartesian expansion or process cache.
+//! An effective configuration owns two sets of <=12 enum values. The explicit
+//! candidate list owns <=64 candidates; independent search bounds each axis,
+//! not the Cartesian product. No product expansion or process cache.
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 use setups_indicators::{Fixed, PivotParams, ResistanceParams, Timeframe};
 use std::{fmt, marker::PhantomData, str::FromStr};
+
+#[path = "resistance_search.rs"]
+pub mod search;
+pub use search::{ResistanceCoordinate, ResistanceSearchDomains, resistance_short_fields};
 
 pub const RESISTANCE_SHORT_ALGORITHM_ID: &str = "resistance_short";
 pub const RESISTANCE_SHORT_ALGORITHM_VERSION: &str = "1.0.0";
@@ -389,11 +394,8 @@ impl ResistanceShortParams {
     }
 }
 
-/// A finite list of complete effective candidates, including native booleans
-/// and TF subsets. Per-coordinate optimizer/UI adapters are not implemented.
-/// This admits any combination without building a generic Cartesian framework.
-// TODO(registry): add per-coordinate manual/continuous/adaptive consumers before
-// exposing the catalog entry; never stringify the boolean or TF-set choices.
+/// A finite explicit-candidate list, distinct from independent-coordinate
+/// search::ResistanceSearchDomains. Its 64-candidate cap does not cap that product.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ResistanceShortSearchSpace {
     candidates: Box<[ResistanceShortParams]>,
