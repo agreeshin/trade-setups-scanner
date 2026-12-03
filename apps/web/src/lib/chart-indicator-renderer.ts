@@ -1,6 +1,6 @@
 import { LineSeries, LineStyle, version, type IChartApi, type IPriceLine, type IPrimitivePaneRenderer, type ISeriesApi, type ISeriesPrimitive, type Logical, type PrimitiveHoveredItem, type SeriesAttachedParameter, type UTCTimestamp } from "lightweight-charts";
 import type { ChartRange, ChartTimeframe } from "./chart-api";
-import { computationKey, indicatorLineDash, indicatorName, qualityLabel, type ChartIndicator, type IndicatorDivergence, type IndicatorPresentation, type IndicatorRay, type IndicatorResponse, type IndicatorResult, type IndicatorValue } from "./chart-indicators";
+import { computationKey, defaultImbalanceStyles, imbalanceSegmentKey, indicatorLineDash, indicatorName, qualityLabel, type ChartIndicator, type ImbalanceStyle, type IndicatorDivergence, type IndicatorImbalanceSegment, type IndicatorPresentation, type IndicatorRay, type IndicatorResponse, type IndicatorResult, type IndicatorValue } from "./chart-indicators";
 import { logicalAtTime } from "./chart-navigation";
 import { formatUnix } from "./datetime-format";
 
@@ -28,6 +28,61 @@ interface RenderRay { id: string; ray: IndicatorRay; style: IndicatorPresentatio
 interface RayGeometry extends RenderRay { left: number; right: number; y: number }
 interface RenderDivergence { id: string; zone: IndicatorDivergence; style: ChartIndicator["presentation"] }
 interface DivergenceGeometry extends RenderDivergence { left: number; right: number }
+interface RenderImbalance { id: string; segment: IndicatorImbalanceSegment; style: ImbalanceStyle }
+interface ImbalanceGeometry extends RenderImbalance { left: number; right: number; top: number; bottom: number }
+
+/** Server-owned segment rectangles, one bounded primitive/cache for all timeframes and instances.
+ * Clip the original border, not a viewport-sized surrogate (which invents edges while panning). */
+export class ChartImbalancePrimitive implements ISeriesPrimitive, IPrimitivePaneRenderer {
+  private segments: RenderImbalance[] = [];
+  private geometry: ImbalanceGeometry[] | undefined;
+  private requestUpdate: (() => void) | undefined;
+  private readonly views = [{ renderer: () => this }];
+  constructor(private readonly chart: IChartApi, private readonly candles: ISeriesApi<"Candlestick">, private readonly timeframe: ChartTimeframe, private readonly domain: () => ChartRange | undefined) {}
+  attached({ requestUpdate }: SeriesAttachedParameter): void { this.requestUpdate = requestUpdate; }
+  detached(): void { this.requestUpdate = undefined; this.segments = []; this.geometry = undefined; }
+  paneViews() { return this.views; }
+  updateAllViews(): void { this.geometry = undefined; }
+  setSegments(segments: RenderImbalance[]): void { this.segments = segments; this.geometry = undefined; this.requestUpdate?.(); }
+  private coordinates(): ImbalanceGeometry[] {
+    if (this.geometry) return this.geometry;
+    this.geometry = [];
+    const domain = this.domain(); if (!domain) return this.geometry;
+    const x = indicatorCoordinateTransform(this.chart, domain.from, this.timeframe); if (!x) return this.geometry;
+    const width = this.chart.timeScale().width(); const height = this.chart.panes()[0]!.getHeight();
+    for (const entry of this.segments) {
+      const left = x.at(entry.segment.startAt); const right = entry.segment.endAt === null ? width : x.at(entry.segment.endAt);
+      const top = this.candles.priceToCoordinate(Number(entry.segment.upper)); const bottom = this.candles.priceToCoordinate(Number(entry.segment.lower));
+      if (top === null || bottom === null || right <= left || right <= 0 || left >= width || bottom <= 0 || top >= height || bottom <= top) continue;
+      this.geometry.push({ ...entry, left, right, top, bottom });
+    }
+    return this.geometry;
+  }
+  draw(target: Parameters<IPrimitivePaneRenderer["draw"]>[0]): void {
+    target.useMediaCoordinateSpace(({ context, mediaSize }) => {
+      context.save(); context.beginPath(); context.rect(0, 0, mediaSize.width, mediaSize.height); context.clip();
+      for (const item of this.coordinates()) {
+        const width = item.style.widths[item.segment.timeframe];
+        context.fillStyle = withOpacity(item.style.fillColor, item.style.fillOpacity);
+        context.fillRect(item.left, item.top, item.right - item.left, item.bottom - item.top);
+        context.strokeStyle = withOpacity(item.style.borderColor, item.style.borderOpacity); context.lineWidth = width;
+        context.setLineDash(indicatorLineDash({ lineStyle: item.style.lineStyle, width }));
+        context.beginPath(); context.rect(item.left, item.top, item.right - item.left, item.bottom - item.top); context.stroke();
+      }
+      context.restore();
+    });
+  }
+  hitTest(x: number, y: number): PrimitiveHoveredItem | null {
+    if (x < 0 || x > this.chart.timeScale().width() || y < 0 || y > this.chart.panes()[0]!.getHeight()) return null;
+    const item = this.coordinates().findLast((item) => x >= item.left && x <= item.right && y >= item.top && y <= item.bottom);
+    return item ? { externalId: item.id, zOrder: "normal", distance: 0, cursorStyle: "crosshair" } : null;
+  }
+  describe(id: string): string | undefined {
+    const item = this.segments.find((item) => item.id === id); if (!item) return undefined;
+    const zone = item.segment;
+    return `Имбаланс ${zone.timeframe} · ${zone.direction === "bearish" ? "медвежий" : "бычий"} · ${zone.lower}–${zone.upper} · исходная зона ${zone.originalLower}–${zone.originalUpper} · ${formatUnix(zone.startAt)} · ${zone.endAt === null ? "открыт, продолжение вправо" : `перекрыт ${formatUnix(zone.endAt)}`}`;
+  }
+}
 
 /** A single Canvas primitive, not a series per ray: exact minute coordinates never add time points
  * to the candle scale. Geometry/hover caches are replaced, capped by the parsed 32,768-item response. */
@@ -121,7 +176,7 @@ export class ChartDivergencePrimitive implements ISeriesPrimitive, IPrimitivePan
     });
   }
   hitTest(x: number, y: number): PrimitiveHoveredItem | null {
-    const zone = this.coordinates().find((item) => x >= item.left && x <= item.right);
+    const zone = y >= 0 ? this.coordinates().find((item) => x >= item.left && x <= item.right) : undefined;
     return zone ? { externalId: zone.id, zOrder: "normal", distance: 0, cursorStyle: "crosshair" } : null;
   }
   describe(id: string): string | undefined {
@@ -312,6 +367,7 @@ interface RsiLayer { series: ISeriesApi<"Line">; primitive: ChartRsiPrimitive; l
 export class ChartIndicatorRenderer {
   private readonly rays: ChartRayPrimitive;
   private readonly divergences: ChartDivergencePrimitive;
+  private readonly imbalances: ChartImbalancePrimitive;
   private rsi: RsiLayer | undefined;
   private settings: readonly ChartIndicator[] = [];
   private response: IndicatorResponse | undefined;
@@ -321,6 +377,7 @@ export class ChartIndicatorRenderer {
     this.ratio = clampIndicatorRatio(ratio);
     this.rays = new ChartRayPrimitive(chart, candles, timeframe, domain); candles.attachPrimitive(this.rays);
     this.divergences = new ChartDivergencePrimitive(chart, candles, timeframe, domain); candles.attachPrimitive(this.divergences);
+    this.imbalances = new ChartImbalancePrimitive(chart, candles, timeframe, domain); candles.attachPrimitive(this.imbalances);
   }
   update(settings: readonly ChartIndicator[], response: IndicatorResponse | undefined): void {
     this.settings = settings; this.response = response;
@@ -383,11 +440,18 @@ export class ChartIndicatorRenderer {
       for (const zone of this.result(item)?.zones ?? []) zones.push({ id: `${item.computation.instanceId}/${zone.id}`, zone, style: item.presentation });
     }
     this.divergences.setZones(zones);
+    const segments: RenderImbalance[] = [];
+    for (const item of this.settings) if (item.visible && item.computation.definitionId === "imbalance") {
+      const styles = item.presentation.imbalanceStyles ?? defaultImbalanceStyles();
+      for (const segment of this.result(item)?.imbalanceSegments ?? []) segments.push({ id: `${item.computation.instanceId}/${imbalanceSegmentKey(segment)}`, segment,
+        style: styles[`${segment.direction}${segment.endAt === null ? "Open" : "Filled"}`] });
+    }
+    this.imbalances.setSegments(segments);
   }
   tooltip(at: number, hoveredId: string | undefined): string {
     const labels: string[] = [];
     if (hoveredId) {
-      const description = this.rays.describe(hoveredId) || this.divergences.describe(hoveredId);
+      const description = this.rays.describe(hoveredId) || (this.divergences.describe(hoveredId) ?? this.imbalances.describe(hoveredId));
       if (description) labels.push(description);
     }
     for (const item of this.settings) if (item.visible && item.computation.definitionId === "rsi-wilder") {
@@ -423,5 +487,5 @@ export class ChartIndicatorRenderer {
     this.ratio = next; this.applyRatio(); this.onRatio(next);
   }
   cancelResize(): void { if (this.resizing) { this.resizing = false; this.applyRatio(); } }
-  dispose(): void { this.candles.detachPrimitive(this.rays); this.candles.detachPrimitive(this.divergences); this.removeRsi(); this.settings = []; this.response = undefined; this.resizing = false; }
+  dispose(): void { this.candles.detachPrimitive(this.rays); this.candles.detachPrimitive(this.divergences); this.candles.detachPrimitive(this.imbalances); this.removeRsi(); this.settings = []; this.response = undefined; this.resizing = false; }
 }

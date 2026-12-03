@@ -1,9 +1,57 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { chartIndicatorCatalogFixture, chartIndicatorResponseFixture, divergenceComputation, pivotComputation, rsiComputation } from "../../test/chart-indicator-fixture";
-import { computationKey, createChartIndicator, getIndicatorCatalog, parseIndicatorCatalog, parseIndicatorResponse, requestChartIndicators, type IndicatorScope } from "./chart-indicators";
+import { chartIndicatorCatalogFixture, chartIndicatorResponseFixture, divergenceComputation, imbalanceComputation, pivotComputation, rsiComputation } from "../../test/chart-indicator-fixture";
+import { IMBALANCE_TIMEFRAMES, MAX_INDICATOR_ITEMS, computationKey, createChartIndicator, getIndicatorCatalog, imbalanceSegmentKey, parseIndicatorCatalog, parseIndicatorResponse, requestChartIndicators, type IndicatorScope } from "./chart-indicators";
 const scope: IndicatorScope = { instrumentId: 7, timeframe: "1m", from: 60_000, to: 72_000, asOf: 73_200 };
 afterEach(() => vi.unstubAllGlobals());
 describe("server-only indicator wire", () => {
+  it("creates multi-timeframe imbalance v1 defaults and keeps all four independent styles out of computation identity", () => {
+    const definition = parseIndicatorCatalog(chartIndicatorCatalogFixture).definitions.find((item) => item.id === "imbalance")!;
+    const indicator = createChartIndicator(definition, "imbalance-1");
+    expect(indicator.computation).toEqual(imbalanceComputation);
+    const styles = indicator.presentation.imbalanceStyles!;
+    expect(styles.bearishOpen).toMatchObject({ borderColor: "#ef4444", fillColor: "#ef4444", lineStyle: "dashed" });
+    expect(styles.bullishOpen).toMatchObject({ borderColor: "#22c55e", lineStyle: "dashed" });
+    expect(styles.bearishFilled).toMatchObject({ borderColor: "#eab308", lineStyle: "dotted" });
+    expect(styles.bullishFilled).toMatchObject({ borderColor: "#38bdf8", lineStyle: "dotted" });
+    expect(IMBALANCE_TIMEFRAMES.map((tf) => styles.bearishOpen.widths[tf])).toEqual([1, 1, 2, 2, 3, 3, 4]);
+    const key = computationKey(indicator.computation); styles.bearishFilled.widths["1w"] = 5; styles.bullishOpen.fillOpacity = 39;
+    expect(styles.bullishFilled.widths["1w"]).toBe(4); expect(computationKey(indicator.computation)).toBe(key);
+    expect(computationKey({ ...imbalanceComputation, params: { ...imbalanceComputation.params, timeframes: ["1w", "1d", "4h", "1h"] } })).toBe(key);
+    expect(computationKey({ ...imbalanceComputation, params: { ...imbalanceComputation.params, minWidthPercent: 0.125 } })).not.toBe(key);
+    expect(parseIndicatorCatalog({ ...chartIndicatorCatalogFixture, definitions: [{ ...definition, version: 2 }] }).definitions).toEqual([]);
+  });
+  it("preserves mixed source periods and split rectangles with the same zone ID without computing or thresholding remainders", async () => {
+    const base = chartIndicatorResponseFixture(scope, [imbalanceComputation]);
+    const fragments = base.instances[0]!.imbalanceSegments!;
+    fragments[0]!.lower = "120.00000001"; // A remainder narrower than 1% is still a server-owned rectangle.
+    const fetch = vi.fn<(_url: string, _init?: RequestInit) => Promise<Response>>(() => Promise.resolve(new Response(JSON.stringify(base)))); vi.stubGlobal("fetch", fetch);
+    const parsed = await requestChartIndicators(scope, [imbalanceComputation], new AbortController().signal);
+    expect(parsed.instances[0]!.imbalanceSegments).toEqual(fragments);
+    expect(fragments.map((segment) => segment.timeframe)).toEqual(["1h", "1h", "4h"]);
+    expect(new Set(fragments.map(imbalanceSegmentKey)).size).toBe(3);
+    const init = fetch.mock.calls[0]![1] as unknown as RequestInit;
+    expect(JSON.parse(init.body as string)).toEqual({ scope, instances: [imbalanceComputation] });
+  });
+  it("fails closed for malformed/missing imbalance geometry, duplicate fragments, unselected periods, future ends and response overflow", () => {
+    const base = chartIndicatorResponseFixture(scope, [imbalanceComputation]);
+    const invalid = [
+      { lower: "120.00000002" }, { lower: "0" }, { upper: "NaN" }, { upper: "120.00000003" }, { originalLower: "110.00000002" },
+      { lower: "115.00000000000000002", upper: "115.00000000000000001" }, { direction: "sideways" }, { timeframe: "30m" },
+      { startAt: scope.to }, { endAt: scope.asOf + 60 }, { endAt: scope.from - 60 }, { endAt: scope.from - 120 },
+    ];
+    for (const change of invalid) {
+      const copy = structuredClone(base); Object.assign(copy.instances[0]!.imbalanceSegments![0]!, change);
+      expect(() => parseIndicatorResponse(copy, scope, [imbalanceComputation])).toThrow("несовместимый");
+    }
+    const missing = structuredClone(base); delete missing.instances[0]!.imbalanceSegments;
+    expect(() => parseIndicatorResponse(missing, scope, [imbalanceComputation])).toThrow();
+    const duplicate = structuredClone(base); duplicate.instances[0]!.imbalanceSegments!.push(duplicate.instances[0]!.imbalanceSegments![0]!);
+    expect(() => parseIndicatorResponse(duplicate, scope, [imbalanceComputation])).toThrow();
+    const overflow = structuredClone(base); overflow.instances[0]!.imbalanceSegments = Array.from({ length: MAX_INDICATOR_ITEMS + 1 }, () => base.instances[0]!.imbalanceSegments![0]!);
+    expect(() => parseIndicatorResponse(overflow, scope, [imbalanceComputation])).toThrow();
+    const other = chartIndicatorResponseFixture(scope, [rsiComputation]); other.instances[0]!.imbalanceSegments = base.instances[0]!.imbalanceSegments!;
+    expect(() => parseIndicatorResponse(other, scope, [rsiComputation])).toThrow();
+  });
   it("takes v1 defaults/ranges from catalog and does not reinterpret an unknown version", () => {
     const catalog = parseIndicatorCatalog(chartIndicatorCatalogFixture);
     expect(createChartIndicator(catalog.definitions[0]!, "one").computation).toEqual({ ...pivotComputation, instanceId: "one" });

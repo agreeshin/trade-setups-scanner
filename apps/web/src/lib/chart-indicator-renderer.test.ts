@@ -1,8 +1,8 @@
 import { describe, expect, it, vi } from "vitest";
 import type { IChartApi, ISeriesApi, ISeriesPrimitive, SeriesAttachedParameter } from "lightweight-charts";
-import { chartIndicatorCatalogFixture, chartIndicatorResponseFixture, divergenceComputation, pivotComputation, rsiComputation } from "../../test/chart-indicator-fixture";
-import { ChartDivergencePrimitive, ChartIndicatorRenderer, ChartRayPrimitive, ChartRsiPrimitive, indicatorTimeCoordinate } from "./chart-indicator-renderer";
-import { createChartIndicator, parseIndicatorCatalog, type IndicatorScope, type IndicatorValue } from "./chart-indicators";
+import { chartIndicatorCatalogFixture, chartIndicatorResponseFixture, divergenceComputation, imbalanceComputation, pivotComputation, rsiComputation } from "../../test/chart-indicator-fixture";
+import { ChartDivergencePrimitive, ChartImbalancePrimitive, ChartIndicatorRenderer, ChartRayPrimitive, ChartRsiPrimitive, indicatorTimeCoordinate } from "./chart-indicator-renderer";
+import { createChartIndicator, imbalanceSegmentKey, parseIndicatorCatalog, type IndicatorId, type IndicatorScope, type IndicatorValue } from "./chart-indicators";
 
 function fixture() {
   const panes: ReturnType<typeof pane>[] = [];
@@ -49,9 +49,58 @@ function svgPane() {
   return { table, row, host, base: host.children[0] as HTMLCanvasElement, top: host.children[1] as HTMLCanvasElement };
 }
 const scope: IndicatorScope = { instrumentId: 7, timeframe: "5m", from: 60_000, to: 61_200, asOf: 61_800 };
-const config = (id: "pivot-high-ray" | "rsi-wilder" | "rsi-divergence", instanceId: string) => createChartIndicator(parseIndicatorCatalog(chartIndicatorCatalogFixture).definitions.find((item) => item.id === id)!, instanceId);
+const config = (id: IndicatorId, instanceId: string) => createChartIndicator(parseIndicatorCatalog(chartIndicatorCatalogFixture).definitions.find((item) => item.id === id)!, instanceId);
 
 describe("bounded indicator Canvas primitives", () => {
+  it("draws server-only imbalance price rectangles on one chart axis with per-TF widths and four independent side/state styles", () => {
+    const f = fixture(); const layer = new ChartIndicatorRenderer(f.chart, f.candles, "5m", () => scope, 0.25, vi.fn(), f.volumes);
+    const setting = config("imbalance", "imbalance-1");
+    const styles = setting.presentation.imbalanceStyles!;
+    styles.bearishOpen.borderColor = "#123"; styles.bearishOpen.fillColor = "#456"; styles.bearishOpen.fillOpacity = 37; styles.bearishOpen.borderOpacity = 83;
+    styles.bullishFilled.widths["1w"] = 5;
+    const response = chartIndicatorResponseFixture(scope, [imbalanceComputation]);
+    response.instances[0]!.imbalanceSegments = [
+      { id: "same-zone", timeframe: "1h", direction: "bearish", lower: "110", upper: "120", originalLower: "100", originalUpper: "120", startAt: 59_940, endAt: null },
+      { id: "same-zone", timeframe: "1h", direction: "bearish", lower: "100", upper: "110", originalLower: "100", originalUpper: "120", startAt: 59_940, endAt: 60_060 },
+      { id: "bull-open", timeframe: "4h", direction: "bullish", lower: "90", upper: "95", originalLower: "90", originalUpper: "95", startAt: 60_060, endAt: null },
+      { id: "bull-filled", timeframe: "1w", direction: "bullish", lower: "70", upper: "80", originalLower: "70", originalUpper: "80", startAt: 60_000, endAt: 60_600 },
+    ];
+    layer.update([setting], response);
+    const primitive = f.actualCandles.primitives.find((item) => item instanceof ChartImbalancePrimitive)!;
+    const { target, context } = canvasTarget();
+    const paints: unknown[] = []; context.stroke.mockImplementation(() => { paints.push([context.fillStyle, context.strokeStyle, context.lineWidth]); });
+    primitive.draw(target);
+    expect(context.fillRect.mock.calls).toEqual([[8, 60, 392, 20], [8, 80, 4, 20], [12, 110, 388, 10], [10, 140, 20, 20]]);
+    expect(context.setLineDash.mock.calls).toEqual([[[8, 6]], [[2, 4]], [[12, 9]], [[5, 10]]]);
+    expect(paints).toEqual([["rgba(68, 85, 102, 0.37)", "rgba(17, 34, 51, 0.83)", 2], ["rgba(234, 179, 8, 0.1)", "rgba(234, 179, 8, 0.5)", 2],
+      ["rgba(34, 197, 94, 0.15)", "rgba(34, 197, 94, 0.6)", 3], ["rgba(56, 189, 248, 0.1)", "rgba(56, 189, 248, 0.5)", 5]]);
+    const openId = primitive.hitTest(399, 70)!.externalId; const filledId = primitive.hitTest(10, 90)!.externalId;
+    expect(openId).not.toBe(filledId); expect(openId).toBe(`imbalance-1/${imbalanceSegmentKey(response.instances[0]!.imbalanceSegments[0]!)}`);
+    expect(primitive.hitTest(13, 90)).toBeNull(); expect(primitive.hitTest(399, 100)).toBeNull();
+    expect(layer.tooltip(60_000, openId)).toContain("Имбаланс 1h · медвежий · 110–120");
+    expect(layer.tooltip(60_000, filledId)).toContain("перекрыт");
+    expect(f.actualCandles.setData).not.toHaveBeenCalled(); expect(f.actualChart.addSeries).not.toHaveBeenCalled();
+    layer.dispose(); expect(f.actualCandles.primitives).toHaveLength(0);
+  });
+  it("clips imbalance rectangles on both axes without creating false borders at viewport edges and releases replaced/hidden/detached data", () => {
+    const f = fixture(); const layer = new ChartIndicatorRenderer(f.chart, f.candles, "5m", () => scope, 0.25, vi.fn(), f.volumes);
+    const setting = config("imbalance", "imbalance-1");
+    const response = chartIndicatorResponseFixture({ ...scope, asOf: 80_000 }, [imbalanceComputation]);
+    const crossing = { id: "cross", timeframe: "1h" as const, direction: "bearish" as const, lower: "30", upper: "160", originalLower: "30", originalUpper: "160", startAt: 59_400, endAt: 72_000 };
+    response.instances[0]!.imbalanceSegments = [crossing, { ...crossing, id: "left", startAt: 50_000, endAt: 58_000 }, { ...crossing, id: "above", lower: "160", upper: "170" }, { ...crossing, id: "right", startAt: 73_000, endAt: 74_000 }];
+    layer.update([setting], response);
+    const primitive = f.actualCandles.primitives.find((item) => item instanceof ChartImbalancePrimitive)!;
+    const first = canvasTarget(); primitive.draw(first.target);
+    expect(first.context.clip).toHaveBeenCalledOnce(); expect(first.context.rect.mock.calls).toEqual([[0, 0, 400, 200], [-10, -20, 420, 260]]);
+    expect(first.context.fillRect.mock.calls).toEqual([[-10, -20, 420, 260]]);
+    expect(primitive.hitTest(399, 199)).not.toBeNull(); expect(primitive.hitTest(401, 199)).toBeNull(); expect(primitive.hitTest(10, -1)).toBeNull();
+    f.scale.logicalToCoordinate.mockImplementation((logical) => 20 + logical * 5); primitive.updateAllViews();
+    const panned = canvasTarget(); primitive.draw(panned.target); expect(panned.context.fillRect.mock.calls).toContainEqual([10, -20, 210, 260]);
+    for (let index = 0; index < 20; index += 1) layer.update([setting], { ...response, instances: [{ ...response.instances[0]!, imbalanceSegments: [] }] });
+    const replaced = canvasTarget(); primitive.draw(replaced.target); expect(replaced.context.fillRect).not.toHaveBeenCalled(); expect(primitive.hitTest(20, 100)).toBeNull();
+    layer.update([{ ...setting, visible: false }], response); const hidden = canvasTarget(); primitive.draw(hidden.target); expect(hidden.context.fillRect).not.toHaveBeenCalled();
+    layer.update([setting], response); layer.dispose(); const detached = canvasTarget(); primitive.draw(detached.target); expect(detached.context.fillRect).not.toHaveBeenCalled(); expect(primitive.describe(`imbalance-1/${imbalanceSegmentKey(crossing)}`)).toBeUndefined();
+  });
   it("shades the neutral band and only contiguous out-of-zone segments at exact crossings", () => {
     const f = fixture(); const domain = { from: 60_000, to: 60_360 };
     const series = { priceToCoordinate: (price: number) => 100 - price } as ISeriesApi<"Line">;
@@ -83,7 +132,7 @@ describe("bounded indicator Canvas primitives", () => {
       { id: "bull", direction: "bullish", startAt: 60_240, endAt: null, throughAt: 60_300, price: "90.12345678", rsi: "30.12345678", multiplicity: 3, endReason: null, anchor: { priceAt: 60_240, rsiAt: 60_240, price: "92.12345678", rsi: "25.12345678" } },
     ];
     layer.update([setting], response);
-    const primitive = f.actualCandles.primitives.find(p => p instanceof ChartDivergencePrimitive) as ChartDivergencePrimitive;
+    const primitive = f.actualCandles.primitives.find(p => p instanceof ChartDivergencePrimitive)!;
     const { target, context } = canvasTarget(); primitive.draw(target);
     expect(context.fillRect.mock.calls).toEqual([[10, 0, 4, 200], [18, 0, 2, 200]]);
     expect(context.fillStyle).toBe("rgba(34, 197, 94, 0.55)");

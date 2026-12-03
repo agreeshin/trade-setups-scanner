@@ -1,10 +1,11 @@
 import { useState } from "react";
-import { cleanup, render, screen, within } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, expect, it, vi } from "vitest";
 import { chartIndicatorCatalogFixture } from "../../test/chart-indicator-fixture";
 import type { ChartIndicator } from "../lib/chart-indicators";
 import { ChartIndicatorsDialog } from "./chart-indicators-dialog";
+import { parseChartWorkspace } from "../lib/chart-workspace";
 
 afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
 function Harness() {
@@ -55,6 +56,33 @@ it("adds RSI-divergence with exact v1 defaults and display-only zone styling", a
   await user.clear(within(first).getByLabelText("Непрозрачность бычьей зоны, %")); await user.type(within(first).getByLabelText("Непрозрачность бычьей зоны, %"), "34");
   await user.click(within(first).getByRole("button", { name: "Применить RSI-дивергенция 1" }));
   expect(settings()[0]!.presentation).toMatchObject({ bullishOpacity: 34, bearishOpacity: 16 });
+});
+it("applies and persists independent imbalance source periods, fractional threshold and each state/side's styling", async () => {
+  const { user, dialog } = await open();
+  await user.click(within(dialog).getByRole("button", { name: "Добавить Имбаланс" }));
+  const first = within(dialog).getByRole("region", { name: "Имбаланс 1" });
+  expect(settings()[0]!.computation).toMatchObject({ definitionId: "imbalance", version: 1, params: { timeframes: ["1h", "4h", "1d", "1w"], minWidthPercent: 1 } });
+  await user.click(within(first).getByRole("checkbox", { name: "15m" })); await user.click(within(first).getByRole("checkbox", { name: "1d" }));
+  await user.clear(within(first).getByLabelText("Минимальная ширина, %")); await user.type(within(first).getByLabelText("Минимальная ширина, %"), "0.125");
+  await user.click(within(first).getByText("Медвежьи открытые", { selector: "summary" }));
+  const bearish = within(first).getByRole("group", { name: "Медвежьи открытые" });
+  await user.clear(within(bearish).getByLabelText("Цвет границы")); await user.type(within(bearish).getByLabelText("Цвет границы"), "#abc");
+  await user.clear(within(bearish).getByLabelText("Цвет заливки")); await user.type(within(bearish).getByLabelText("Цвет заливки"), "#123456");
+  await user.clear(within(bearish).getByLabelText("Непрозрачность заливки, %")); await user.type(within(bearish).getByLabelText("Непрозрачность заливки, %"), "37");
+  await user.clear(within(bearish).getByLabelText("Толщина 15m, px")); await user.type(within(bearish).getByLabelText("Толщина 15m, px"), "5");
+  await user.selectOptions(within(bearish).getByLabelText("Тип границы"), "solid");
+  expect(settings()[0]!.presentation.imbalanceStyles!.bearishOpen.fillOpacity).toBe(15);
+  await user.click(within(first).getByRole("button", { name: "Применить Имбаланс 1" }));
+  const applied = settings()[0]!;
+  expect(applied.computation.params).toEqual({ timeframes: ["15m", "1h", "4h", "1w"], minWidthPercent: 0.125 });
+  expect(applied.presentation.imbalanceStyles!.bearishOpen).toMatchObject({ borderColor: "#abc", fillColor: "#123456", fillOpacity: 37, borderOpacity: 60, lineStyle: "solid", widths: { "15m": 5, "1w": 4 } });
+  expect(applied.presentation.imbalanceStyles!.bearishFilled).toMatchObject({ fillColor: "#eab308", lineStyle: "dotted", widths: { "15m": 1 } });
+  await user.click(within(first).getByRole("button", { name: "Скрыть Имбаланс 1" }));
+  const persisted = parseChartWorkspace({ revision: 2, selectedInstrumentId: 7, pins: [], views: {}, indicators: settings(), rsiPanelRatio: 0.25 });
+  expect(persisted.indicators).toEqual([{ ...applied, visible: false }]);
+  for (const checkbox of within(first).getAllByRole("checkbox")) if ((checkbox as HTMLButtonElement).getAttribute("aria-checked") === "true") await user.click(checkbox);
+  fireEvent.submit(first.querySelector("form")!);
+  expect(within(first).getByRole("alert")).toHaveTextContent("хотя бы один период"); expect(settings()[0]!.computation.params).toEqual(applied.computation.params);
 });
 it("previews a palette color and saves it only when the indicator form is applied", async () => {
   const { user, dialog } = await open();

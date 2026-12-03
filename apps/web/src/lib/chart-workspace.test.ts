@@ -1,7 +1,8 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { waitFor } from "@testing-library/react";
 import { ChartWorkspaceClient, DEFAULT_RSI_PANEL_RATIO, MAX_WORKSPACE_RESPONSE_BYTES, acceptChartWorkspaceView, getChartWorkspace, patchChartWorkspace, parseChartWorkspace, type ChartAcceptedView, type ChartWorkspace, type ChartWorkspaceOperation } from "./chart-workspace";
-import { computationKey, type ChartIndicator } from "./chart-indicators";
+import { computationKey, createChartIndicator, parseIndicatorCatalog, type ChartIndicator } from "./chart-indicators";
+import { chartIndicatorCatalogFixture } from "../../test/chart-indicator-fixture";
 
 const fresh = (): ChartWorkspace => ({ revision: 0, selectedInstrumentId: 1, pins: [], views: {}, indicators: [], rsiPanelRatio: DEFAULT_RSI_PANEL_RATIO });
 const rsi = (length = 14, instanceId = "rsi:one"): ChartIndicator => ({ computation: { instanceId, definitionId: "rsi-wilder", version: 1, params: { length } }, visible: true, presentation: { color: "#aBc", width: 2, lineStyle: "dashed", overbought: 70.5, oversold: 29.25 } });
@@ -87,6 +88,44 @@ describe("explicit one-shot direct view acceptance", () => {
 });
 
 describe("chart workspace addressed revision writer", () => {
+  it("round-trips imbalance multi-TF settings and all independent per-side/state styles through GET/PATCH/reload", async () => {
+    const definition = parseIndicatorCatalog(chartIndicatorCatalogFixture).definitions.find((item) => item.id === "imbalance")!;
+    const indicator = createChartIndicator(definition, "imbalance-1");
+    if (indicator.computation.definitionId !== "imbalance") throw new Error("fixture");
+    indicator.computation.params = { timeframes: ["15m", "2h", "1w"], minWidthPercent: 0.125 }; indicator.visible = false;
+    indicator.presentation.imbalanceStyles!.bearishOpen = { borderColor: "#123", fillColor: "#abcdef", borderOpacity: 83, fillOpacity: 0, lineStyle: "solid", widths: { "15m": 5, "30m": 4, "1h": 3, "2h": 2, "4h": 1, "1d": 4, "1w": 5 } };
+    indicator.presentation.imbalanceStyles!.bullishFilled.fillOpacity = 37;
+    let server = fresh(); const writes: unknown[] = [];
+    vi.stubGlobal("fetch", vi.fn((_url: string, init?: RequestInit) => {
+      if (init?.method === "PATCH") {
+        const body = JSON.parse(init.body as string) as { revision: number; operation: ChartWorkspaceOperation }; writes.push(body);
+        if (body.operation.kind !== "indicators") throw new Error("unexpected address");
+        server = { ...server, revision: body.revision + 1, indicators: body.operation.indicators };
+      }
+      return Promise.resolve(json(server));
+    }));
+    client = new ChartWorkspaceClient(); client.start(); await waitFor(() => expect(client!.snapshot().kind).toBe("ready"));
+    client.update({ kind: "indicators", indicators: [indicator] });
+    await waitFor(() => expect(client!.snapshot().workspace?.revision).toBe(1));
+    expect(writes).toEqual([{ revision: 0, operation: { kind: "indicators", indicators: [indicator] } }]);
+    expect((await getChartWorkspace(new AbortController().signal)).indicators).toEqual([indicator]);
+    indicator.presentation.imbalanceStyles!.bearishOpen.widths["15m"] = 1;
+    expect(client.snapshot().workspace!.indicators[0]!.presentation.imbalanceStyles!.bearishOpen.widths["15m"]).toBe(5);
+  });
+  it("rejects malformed imbalance settings without silently filling unknown periods, states or styles", () => {
+    const indicator = createChartIndicator(parseIndicatorCatalog(chartIndicatorCatalogFixture).definitions.find((item) => item.id === "imbalance")!, "imbalance-1");
+    const invalid: unknown[] = [
+      { ...indicator, computation: { ...indicator.computation, version: 2 } },
+      ...[[], ["1m"], ["1h", "1h"], ["1h", "1M"]].map((timeframes) => ({ ...indicator, computation: { ...indicator.computation, params: { timeframes, minWidthPercent: 1 } } })),
+      ...[-1, Number.NaN, Number.POSITIVE_INFINITY, "1"].map((minWidthPercent) => ({ ...indicator, computation: { ...indicator.computation, params: { timeframes: ["1h"], minWidthPercent } } })),
+      ...[undefined, {}, { ...indicator.presentation.imbalanceStyles, futureState: {} }].map((imbalanceStyles) => ({ ...indicator, presentation: { ...indicator.presentation, imbalanceStyles } })),
+    ];
+    for (const change of [{ fillOpacity: 101 }, { borderOpacity: -1 }, { fillColor: "red" }, { lineStyle: "future" }, { widths: { "1h": 2 } }]) {
+      const copy = structuredClone(indicator); Object.assign(copy.presentation.imbalanceStyles!.bearishOpen, change); invalid.push(copy);
+    }
+    for (const value of invalid) expect(() => parseChartWorkspace({ ...fresh(), indicators: [value] })).toThrow("invalid_chart_workspace_indicators");
+    expect(parseChartWorkspace({ ...fresh(), indicators: [indicator] }).indicators).toEqual([indicator]);
+  });
   it("restores explicit v1 indicator shapes and old workspace defaults without introducing style into computation", () => {
     const legacy = { revision: 1, selectedInstrumentId: null, pins: [], views: {} };
     expect(parseChartWorkspace(legacy)).toEqual({ ...legacy, indicators: [], rsiPanelRatio: 0.25 });

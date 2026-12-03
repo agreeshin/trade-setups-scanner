@@ -3,7 +3,7 @@ import { ChartAdapter, type ChartAdapterOptions, type ChartStatus } from "./char
 import { MAX_CACHED_BUCKETS, bucketDistance, shiftBucket, type ChartBar, type ChartTimeframe } from "./chart-api";
 import { logicalToView, viewToLogical, type ChartView } from "./chart-navigation";
 import { chartIndicatorCatalogFixture, chartIndicatorResponseFixture } from "../../test/chart-indicator-fixture";
-import { createChartIndicator, parseIndicatorCatalog, type ChartIndicator, type IndicatorComputation, type IndicatorResponse, type IndicatorScope } from "./chart-indicators";
+import { createChartIndicator, imbalanceSegmentKey, parseIndicatorCatalog, type ChartIndicator, type IndicatorComputation, type IndicatorId, type IndicatorResponse, type IndicatorScope } from "./chart-indicators";
 import type { ChartLiveCandle, ChartLiveEvent, ChartLiveTransport } from "./chart-live";
 import { ChartSavedCausesPrimitive, type ChartSavedCause } from "./chart-saved-causes";
 import { applyInterfaceSettings, DEFAULT_INTERFACE_SETTINGS } from "./datetime-format";
@@ -581,7 +581,7 @@ describe("bounded chart adapter scheduling", () => {
   });
 });
 
-const indicatorSetting = (id: "pivot-high-ray" | "rsi-wilder" | "rsi-divergence") => createChartIndicator(parseIndicatorCatalog(chartIndicatorCatalogFixture).definitions.find((item) => item.id === id)!, `${id}-instance`);
+const indicatorSetting = (id: IndicatorId) => createChartIndicator(parseIndicatorCatalog(chartIndicatorCatalogFixture).definitions.find((item) => item.id === id)!, `${id}-instance`);
 function indicatorTransport(post?: (body: { scope: IndicatorScope; instances: IndicatorComputation[] }, init: RequestInit) => Promise<Response>, latest?: (init: RequestInit) => Promise<Response>) {
   const requests: { scope: IndicatorScope; instances: IndicatorComputation[] }[] = [];
   vi.stubGlobal("fetch", vi.fn((url: string, init?: RequestInit) => {
@@ -599,6 +599,25 @@ function indicatorTransport(post?: (body: { scope: IndicatorScope; instances: In
   return requests;
 }
 describe("indicators share the committed navigation plan but not candle failures", () => {
+  it("merges imbalance fragments across pages without overwriting shared zone IDs or repeating computation for presentation-only changes", async () => {
+    const requests = indicatorTransport((body) => {
+      const response = chartIndicatorResponseFixture(body.scope, body.instances);
+      const original = { id: "same-zone", timeframe: "1h" as const, direction: "bearish" as const, originalLower: "100", originalUpper: "120", startAt: 59_940 };
+      response.instances[0]!.imbalanceSegments = [{ ...original, lower: "110", upper: "120", endAt: null }, { ...original, lower: "100", upper: "105", endAt: null },
+        ...(body.scope.from === 60_000 ? [{ ...original, lower: "105", upper: "110", endAt: 60_060 }] : [])];
+      return Promise.resolve(new Response(JSON.stringify(response)));
+    });
+    remount({ initialView: { from: 60_000, to: 60_000 + 1100 * 60, priceRange: null } });
+    const setting = indicatorSetting("imbalance"); adapter.setIndicators([setting]); await tick(0);
+    expect(requests).toHaveLength(2); expect(requests.every((request) => request.instances[0]!.definitionId === "imbalance")).toBe(true);
+    const fragments = layer.update.mock.calls.at(-1)![1]!.instances[0]!.imbalanceSegments!;
+    expect(fragments).toHaveLength(3); expect(new Set(fragments.map(imbalanceSegmentKey)).size).toBe(3);
+    expect(fragments.map((fragment) => fragment.lower).sort()).toEqual(["100", "105", "110"]);
+    const styled = structuredClone(setting); styled.presentation.imbalanceStyles!.bearishFilled.fillColor = "#abc";
+    adapter.setIndicators([styled]); await tick(100); expect(requests).toHaveLength(2);
+    adapter.setIndicators([{ ...styled, visible: false }]); await tick(100); expect(requests).toHaveLength(2);
+    expect(reports.mock.calls.at(-1)![0].kind).toBe("ready");
+  });
   it("updates immutable cause presentation from personal settings without recreating primitives or requesting an extra cause computation", async () => {
     const requests = indicatorTransport(); const setting = indicatorSetting("pivot-high-ray"); const hidden = { ...indicatorSetting("rsi-wilder"), visible: false };
     const cause: ChartSavedCause = { id: "saved-highlight", label: "Сохранённый факт", anchorAt: 60_001, availableAt: 60_061, price: "011.2500", indicatorId: "pivot-high-ray", indicatorVersion: 1, indicatorParams: setting.computation.params, end: { at: 60_030, price: "011.7500" } };

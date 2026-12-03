@@ -8,12 +8,48 @@ import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, Di
 import { Field } from "../components/ui/field";
 import { Input } from "../components/ui/input";
 import { Select } from "../components/ui/select";
-import { MAX_CHART_INDICATORS, createChartIndicator, getIndicatorCatalog, indicatorColor, indicatorName, type ChartIndicator, type IndicatorCatalog, type IndicatorDefinition, type IndicatorLineStyle } from "../lib/chart-indicators";
+import { IMBALANCE_STYLE_KEYS, IMBALANCE_TIMEFRAMES, MAX_CHART_INDICATORS, createChartIndicator, defaultImbalanceStyles, getIndicatorCatalog, indicatorColor, indicatorName, validImbalanceStyles, validImbalanceTimeframes, type ChartIndicator, type ImbalanceStyles, type IndicatorCatalog, type IndicatorDefinition, type IndicatorLineStyle } from "../lib/chart-indicators";
 import type { ChartTimeframe } from "../lib/chart-api";
 import { randomRequestId } from "../lib/utils";
 import { useRouteActive } from "./route-active";
 
 const pivotTimeframes = [[1, "1m"], [2, "2m"], [5, "5m"], [10, "10m"], [15, "15m"], [30, "30m"], [60, "1h"], [120, "2h"], [240, "4h"], [1440, "1d"]] as const;
+const imbalanceStyleLabels = { bearishOpen: "Медвежьи открытые", bullishOpen: "Бычьи открытые", bearishFilled: "Медвежьи закрытые", bullishFilled: "Бычьи закрытые" };
+
+function ImbalanceSettings({ indicator, definition, name, onChange }: { indicator: ChartIndicator; definition: IndicatorDefinition | undefined; name: string; onChange: (indicator: ChartIndicator) => void }) {
+  const [error, setError] = useState<string | null>(null);
+  const computation = indicator.computation;
+  if (computation.definitionId !== "imbalance") return null;
+  const styles = indicator.presentation.imbalanceStyles ?? defaultImbalanceStyles();
+  const threshold = definition?.parameters.find((p) => p.name === "minWidthPercent");
+  function apply(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault(); const data = new FormData(event.currentTarget);
+    const text = (name: string) => { const value = data.get(name); return typeof value === "string" ? value.trim() : ""; };
+    const timeframes = data.getAll("timeframes"); const minWidthPercent = Number(data.get("minWidthPercent"));
+    const nextStyles = Object.fromEntries(IMBALANCE_STYLE_KEYS.map((key) => [key, {
+      borderColor: text(`${key}.borderColor`), fillColor: text(`${key}.fillColor`),
+      borderOpacity: Number(data.get(`${key}.borderOpacity`)), fillOpacity: Number(data.get(`${key}.fillOpacity`)), lineStyle: data.get(`${key}.lineStyle`),
+      widths: Object.fromEntries(IMBALANCE_TIMEFRAMES.map((tf) => [tf, Number(data.get(`${key}.width.${tf}`))])),
+    }])) as ImbalanceStyles;
+    if (!definition || !validImbalanceTimeframes(timeframes) || !Number.isFinite(minWidthPercent) || minWidthPercent < 0
+      || (threshold && threshold.kind !== "timeframes" && (minWidthPercent < threshold.minimum || minWidthPercent > threshold.maximum)) || !validImbalanceStyles(nextStyles)) {
+      setError("Выберите хотя бы один период. Ширина — неотрицательный процент, непрозрачности — 0–100, толщина — 1–5, цвета — #RGB или #RRGGBB."); return;
+    }
+    setError(null); onChange({ ...indicator, computation: { instanceId: computation.instanceId, definitionId: "imbalance", version: 1, params: { timeframes, minWidthPercent } }, presentation: { ...indicator.presentation, imbalanceStyles: nextStyles } });
+  }
+  return <form onSubmit={apply} className="space-y-3">
+    <fieldset className="flex flex-wrap gap-3"><legend className="mb-1 text-xs font-medium">Исходные периоды зон</legend>{IMBALANCE_TIMEFRAMES.map((tf) => <label key={tf} className="flex items-center gap-1.5 text-xs"><Checkbox name="timeframes" value={tf} defaultChecked={computation.params.timeframes.includes(tf)} />{tf}</label>)}</fieldset>
+    <Field label="Минимальная ширина, %" hint="От исходной зоны; к остаткам повторно не применяется">{(control) => <Input {...control} name="minWidthPercent" type="number" required min={0} step="any" defaultValue={computation.params.minWidthPercent} />}</Field>
+    {IMBALANCE_STYLE_KEYS.map((key) => <details key={key} className="rounded border border-input p-2"><summary className="cursor-pointer text-xs font-semibold">{imbalanceStyleLabels[key]}</summary><div role="group" aria-label={imbalanceStyleLabels[key]} className="mt-3 grid grid-cols-2 gap-3">
+      {([ ["borderColor", "Цвет границы"], ["fillColor", "Цвет заливки"] ] as const).map(([field, label]) => <Field key={field} label={label}>{(control) => <ColorPicker {...control} name={`${key}.${field}`} required maxLength={7} pattern="#[0-9a-fA-F]{3}([0-9a-fA-F]{3})?" defaultValue={styles[key][field]} />}</Field>)}
+      {([ ["borderOpacity", "Непрозрачность границы, %"], ["fillOpacity", "Непрозрачность заливки, %"] ] as const).map(([field, label]) => <Field key={field} label={label}>{(control) => <Input {...control} name={`${key}.${field}`} type="number" required min={0} max={100} step={1} defaultValue={styles[key][field]} />}</Field>)}
+      <Field label="Тип границы">{(control) => <Select {...control} name={`${key}.lineStyle`} defaultValue={styles[key].lineStyle}><option value="solid">Сплошная</option><option value="dashed">Штриховая</option><option value="dotted">Пунктирная</option></Select>}</Field>
+      {IMBALANCE_TIMEFRAMES.map((tf) => <Field key={tf} label={`Толщина ${tf}, px`}>{(control) => <Input {...control} name={`${key}.width.${tf}`} type="number" required min={1} max={5} step={1} defaultValue={styles[key].widths[tf]} />}</Field>)}
+    </div></details>)}
+    {error && <Alert role="alert" variant="destructive">{error}</Alert>}
+    <Button type="submit" variant="outline" size="sm" disabled={!definition}>Применить {name}</Button>
+  </form>;
+}
 
 function IndicatorSettings({ indicator, index, definition, onChange, onRemove }: { indicator: ChartIndicator; index: number; definition: IndicatorDefinition | undefined; onChange: (indicator: ChartIndicator) => void; onRemove: () => void }) {
   const [error, setError] = useState<string | null>(null);
@@ -21,12 +57,13 @@ function IndicatorSettings({ indicator, index, definition, onChange, onRemove }:
   const name = `${indicatorName(computation.definitionId)} ${index + 1}`;
   function apply(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    if (computation.definitionId === "imbalance") return;
     const data = new FormData(event.currentTarget);
     const number = (field: string) => Number(data.get(field));
     const text = (field: string) => { const value = data.get(field); return typeof value === "string" ? value : ""; };
     const color = text("color").trim(); const width = number("width"); const lineStyle = text("lineStyle") as IndicatorLineStyle;
     if (!definition || !indicatorColor(color) || !Number.isInteger(width) || width < 1 || width > 5 || !["solid", "dashed", "dotted"].includes(lineStyle)
-      || !definition.parameters.every((parameter) => Number.isInteger(number(parameter.name)) && number(parameter.name) >= parameter.minimum && number(parameter.name) <= parameter.maximum)) {
+      || !definition.parameters.every((parameter) => parameter.kind !== "timeframes" && Number.isInteger(number(parameter.name)) && number(parameter.name) >= parameter.minimum && number(parameter.name) <= parameter.maximum)) {
       setError("Проверьте параметры: целые значения в указанных пределах, цвет #RGB или #RRGGBB, толщина 1–5."); return;
     }
     const overbought = computation.definitionId === "rsi-wilder" ? number("overbought") : presentation.overbought;
@@ -53,9 +90,9 @@ function IndicatorSettings({ indicator, index, definition, onChange, onRemove }:
       <Button type="button" variant="ghost" size="sm" aria-label={`${indicator.visible ? "Скрыть" : "Показать"} ${name}`} aria-pressed={indicator.visible} onClick={() => onChange({ ...indicator, visible: !indicator.visible })}>{indicator.visible ? <Eye className="size-3.5" aria-hidden="true" /> : <EyeOff className="size-3.5" aria-hidden="true" />}{indicator.visible ? "Скрыть" : "Показать"}</Button>
       <Button type="button" variant="ghost" size="icon" aria-label={`Удалить ${name}`} onClick={onRemove}><Trash2 className="size-3.5" aria-hidden="true" /></Button>
     </div></div>
-    <p className="text-xs text-muted-foreground">{computation.definitionId === "pivot-high-ray" ? "Собственный таймфрейм экстремумов не зависит от периода графика. Вершины и перекрытия определяются по закрытым минутам." : computation.definitionId === "rsi-divergence" ? "Закрытые high/low и RSI выбранного таймфрейма. Зоны рассчитывает сервер; активная полоса идёт до последнего обработанного закрытия." : "Закрытия выбранного таймфрейма. Шкала 0–100, прогрев и пробелы определяет сервер."}</p>
-    <form onSubmit={apply} className="grid grid-cols-2 gap-3">
-      {(definition?.parameters ?? []).map((parameter) => parameter.name === "confirmationMinutes" && computation.definitionId === "pivot-high-ray" ? <Field key={parameter.name} label="Таймфрейм экстремумов" hint="Независимо от графика">
+    <p className="text-xs text-muted-foreground">{computation.definitionId === "pivot-high-ray" ? "Собственный таймфрейм экстремумов не зависит от периода графика. Вершины и перекрытия определяются по закрытым минутам." : computation.definitionId === "rsi-divergence" ? "Закрытые high/low и RSI выбранного таймфрейма. Зоны рассчитывает сервер; активная полоса идёт до последнего обработанного закрытия." : computation.definitionId === "imbalance" ? "Горизонтальные зоны выбранных периодов не зависят от периода графика. Сервер определяет границы и перекрытые части; открытые части продолжаются вправо." : "Закрытия выбранного таймфрейма. Шкала 0–100, прогрев и пробелы определяет сервер."}</p>
+    {computation.definitionId === "imbalance" ? <ImbalanceSettings indicator={indicator} definition={definition} name={name} onChange={onChange} /> : <form onSubmit={apply} className="grid grid-cols-2 gap-3">
+      {(definition?.parameters ?? []).filter((parameter) => parameter.kind !== "timeframes").map((parameter) => parameter.name === "confirmationMinutes" && computation.definitionId === "pivot-high-ray" ? <Field key={parameter.name} label="Таймфрейм экстремумов" hint="Независимо от графика">
         {(control) => { const selected = computation.params.confirmationMinutes ?? parameter.default; return <Select {...control} name={parameter.name} defaultValue={String(selected)}>{pivotTimeframes.map(([minutes, label]) => <option key={minutes} value={minutes}>{label}</option>)}{!pivotTimeframes.some(([minutes]) => minutes === selected) && <option value={selected}>{selected}m</option>}</Select>; }}
       </Field> : <Field key={parameter.name} label={parameter.name === "length" ? "Период RSI" : parameter.name === "leftBars" ? "Слева, свечей" : parameter.name === "rightBars" ? "Справа, свечей" : parameter.name === "maxLag" ? "Допуск, свечей" : parameter.name === "maxDistance" ? "Макс. расстояние, свечей" : parameter.name === "minMultiplicity" ? "Мин. кратность" : parameter.name === "leftMinutes" ? "Слева, минут" : "Справа, минут"} hint={`${parameter.minimum}–${parameter.maximum}`}>
         {(control) => <Input {...control} name={parameter.name} type="number" required step={1} min={parameter.minimum} max={parameter.maximum} defaultValue={computation.definitionId === "rsi-wilder" ? computation.params.length : computation.definitionId === "rsi-divergence" ? computation.params[parameter.name as keyof typeof computation.params] : parameter.name === "leftMinutes" ? computation.params.leftMinutes : parameter.name === "confirmationMinutes" ? computation.params.confirmationMinutes ?? parameter.default : computation.params.rightMinutes} />}
@@ -81,7 +118,7 @@ function IndicatorSettings({ indicator, index, definition, onChange, onRemove }:
       </>}
       {error && <Alert variant="destructive" role="alert" className="col-span-2">{error}</Alert>}
       <Button type="submit" variant="outline" size="sm" disabled={!definition} className="col-span-2 justify-self-end">Применить {name}</Button>
-    </form>
+    </form>}
   </section>;
 }
 
@@ -108,9 +145,9 @@ export function ChartIndicatorsDialog({ indicators, onChange, timeframe }: { ind
     <DialogContent className="max-h-[85dvh] overflow-y-auto sm:max-w-xl">
       <DialogHeader><DialogTitle>Индикаторы</DialogTitle><DialogDescription>Общие для всех инструментов. Сохраняются в вашем рабочем месте; скрытие оставляет валидные настройки.</DialogDescription></DialogHeader>
       {error ? <Alert role="alert" variant="destructive">{error}<Button variant="outline" size="sm" onClick={() => { setError(null); setRetry((value) => value + 1); }}>Повторить каталог</Button></Alert> : !catalog ? <p role="status">Загрузка каталога…</p> : null}
-      <div className="flex flex-wrap gap-2">{(["pivot-high-ray", "rsi-wilder", "rsi-divergence"] as const).map((id) => {
+      <div className="flex flex-wrap gap-2">{(["pivot-high-ray", "rsi-wilder", "rsi-divergence", "imbalance"] as const).map((id) => {
         const definition = catalog?.definitions.find((item) => item.id === id);
-        const supported = definition?.input.chartTimeframes.includes(timeframe) && definition.outputs.some((output) => output.name === (id === "pivot-high-ray" ? "rays" : id === "rsi-divergence" ? "zones" : "rsi") && output.availability === "implemented");
+        const supported = definition?.input.chartTimeframes.includes(timeframe) && definition.outputs.some((output) => output.name === (id === "pivot-high-ray" ? "rays" : id === "rsi-divergence" ? "zones" : id === "imbalance" ? "imbalance-segments" : "rsi") && output.availability === "implemented");
         return <div key={id}><Button variant="outline" size="sm" disabled={!definition || !supported || indicators.length >= maximum} onClick={() => { if (definition && indicators.length < maximum) onChange([...indicators, createChartIndicator(definition, randomRequestId())]); }}>Добавить {indicatorName(id)}</Button>{catalog && (!definition || !supported) && <p className="max-w-52 text-xs text-muted-foreground">Версия v1 или таймфрейм {timeframe} недоступны.</p>}</div>;
       })}</div>
       {indicators.length >= maximum && <p role="status" className="text-xs text-muted-foreground">Лимит {maximum} экземпляров, включая скрытые.</p>}

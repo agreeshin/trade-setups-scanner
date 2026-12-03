@@ -1,6 +1,6 @@
 import { useEffect, useState, useSyncExternalStore } from "react";
 import { CHART_TIMEFRAMES, bucketAt, bucketDistance, type ChartTimeframe } from "./chart-api";
-import { MAX_CHART_INDICATORS, indicatorColor, type ChartIndicator } from "./chart-indicators";
+import { MAX_CHART_INDICATORS, indicatorColor, validImbalanceStyles, validImbalanceTimeframes, type ChartIndicator } from "./chart-indicators";
 import { apiFetch } from "./platform-api";
 
 export interface ChartPriceRange { min: number; max: number }
@@ -36,7 +36,7 @@ function parseWorkspaceIndicators(value: unknown): ChartIndicator[] {
       || !record(indicator.presentation)) throw invalidIndicators();
     const computation = indicator.computation; const style = indicator.presentation;
     if (typeof computation.instanceId !== "string" || !/^[A-Za-z0-9_.:-]{1,128}$/.test(computation.instanceId) || ids.has(computation.instanceId)
-      || (computation.version !== 1 && !(computation.definitionId !== "rsi-wilder" && computation.version === 2)) || !record(computation.params)) throw invalidIndicators();
+      || (computation.version !== 1 && !(["pivot-high-ray", "rsi-divergence"].includes(String(computation.definitionId)) && computation.version === 2)) || !record(computation.params)) throw invalidIndicators();
     const params = computation.params;
     if (computation.definitionId === "pivot-high-ray") {
       if (!keys(params, ["leftMinutes", "rightMinutes", ...(computation.version === 2 ? ["confirmationMinutes"] : [])]) || !integer(params.leftMinutes, 1, 10080) || !integer(params.rightMinutes, 1, 10080) || (computation.version === 2 && !integer(params.confirmationMinutes, 1, 1440))) throw invalidIndicators();
@@ -46,6 +46,8 @@ function parseWorkspaceIndicators(value: unknown): ChartIndicator[] {
       if (!keys(params, ["length", "leftBars", "rightBars", "maxLag", "maxDistance", "minMultiplicity"])
         || !integer(params.length, 1, 10080) || !integer(params.leftBars, 1, 256) || !integer(params.rightBars, 1, 256)
         || !integer(params.maxLag, 0, 8) || !integer(params.maxDistance, 1, 10080) || !integer(params.minMultiplicity, 1, 32)) throw invalidIndicators();
+    } else if (computation.definitionId === "imbalance") {
+      if (!keys(params, ["timeframes", "minWidthPercent"]) || !validImbalanceTimeframes(params.timeframes) || typeof params.minWidthPercent !== "number" || !Number.isFinite(params.minWidthPercent) || params.minWidthPercent < 0) throw invalidIndicators();
     } else throw invalidIndicators();
     if (typeof style.color !== "string" || !indicatorColor(style.color) || !integer(style.width, 1, 5) || typeof style.lineStyle !== "string" || !["solid", "dashed", "dotted"].includes(style.lineStyle)
       || typeof style.oversold !== "number" || typeof style.overbought !== "number" || !Number.isFinite(style.oversold) || !Number.isFinite(style.overbought)
@@ -53,6 +55,8 @@ function parseWorkspaceIndicators(value: unknown): ChartIndicator[] {
     if (computation.definitionId === "rsi-divergence") {
       if (!keys(style, ["color", "width", "lineStyle", "overbought", "oversold", "bullishColor", "bearishColor", "bullishOpacity", "bearishOpacity"])
         || typeof style.bullishColor !== "string" || typeof style.bearishColor !== "string" || !indicatorColor(style.bullishColor) || !indicatorColor(style.bearishColor) || !integer(style.bullishOpacity, 0, 100) || !integer(style.bearishOpacity, 0, 100)) throw invalidIndicators();
+    } else if (computation.definitionId === "imbalance") {
+      if (!keys(style, ["color", "width", "lineStyle", "overbought", "oversold", "imbalanceStyles"]) || !validImbalanceStyles(style.imbalanceStyles)) throw invalidIndicators();
     } else if (!keys(style, ["color", "width", "lineStyle", "overbought", "oversold"])) throw invalidIndicators();
     ids.add(computation.instanceId);
   }
