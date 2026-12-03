@@ -9,6 +9,7 @@ mod checkpoint;
 mod divergence;
 mod wave_divergence;
 mod fixed;
+mod imbalance;
 mod pivot;
 mod rsi;
 mod timeframe;
@@ -18,6 +19,7 @@ pub use divergence::{Divergence, DivergenceSweep, DivergenceParams, DivergenceZo
 pub use wave_divergence::WaveDivergence;
 pub use divergence::VersionedDivergence;
 pub use fixed::Fixed;
+pub use imbalance::{ImbalanceEngine, ImbalanceLimits, ImbalanceSegment};
 pub use pivot::{PivotFrame, PivotHighRay, PivotLimits, PivotParams, Ray, RayEvent, RayId, ScheduledPivotHighRay};
 pub use rsi::{RsiFrame, RsiInput, RsiParams, RsiWilder};
 pub use timeframe::Timeframe;
@@ -27,6 +29,7 @@ use std::fmt;
 
 pub const PIVOT_DEFINITION: &str = "pivot-high-ray";
 pub const RSI_DEFINITION: &str = "rsi-wilder";
+pub const IMBALANCE_DEFINITION: &str = "imbalance";
 pub const COMPUTE_VERSION: u16 = 1;
 // v2 replaces the ambiguous duration-only identity with typed UTC boundaries.
 // No silent migration: v1 checkpoints must be recomputed from frozen inputs.
