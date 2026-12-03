@@ -1,10 +1,55 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { getChartSetupContext, MAX_SETUP_CONTEXT_BYTES, parseChartContextQuery, parseChartSetupContext } from "./chart-setup-context";
+import { getChartSetupContext, MAX_SETUP_CONTEXT_BYTES, parseChartContextQuery, parseChartSetupContext, setupChartNavigation } from "./chart-setup-context";
 import { chartSetupContextFixture } from "../../test/chart-setup-context-fixture";
 import { CHART_TIMEFRAMES, bucketAt, shiftBucket } from "./chart-api";
 import { parseChartSavedPosition } from "./chart-saved-position";
 
 afterEach(() => vi.unstubAllGlobals());
+describe("simple saved-entry chart navigation", () => {
+  it("uses saved outcome entry time without requiring direction, TP/SL geometry or cause explanations, preserving saved data", () => {
+    const saved = chartSetupContextFixture(); const at = saved.signalAt + 30 * 300;
+    saved.algorithm.id = "another-algorithm"; saved.causes = { status: "unavailable", reason: "not_saved" };
+    saved.outcome = { status: "available", value: { status: "unclosed", entryTimeUnix: at } };
+    saved.recommendation = { status: "available", value: { recommendedEntryAt: saved.signalAt + 60 } };
+    const before = JSON.stringify(saved); const navigation = setupChartNavigation(saved);
+    expect(navigation).toMatchObject({ status: "available", at, source: "outcome" });
+    if (navigation.status !== "available" || saved.view.status !== "available") throw new Error("fixture");
+    expect(navigation.view).toEqual({ timeframe: "5m", from: saved.view.value.from + 30 * 300, to: saved.view.value.to + 30 * 300 });
+    expect(navigation.view.from).toBeLessThanOrEqual(at); expect(navigation.view.to).toBeGreaterThan(at);
+    expect(JSON.stringify(saved)).toBe(before);
+  });
+  it.each(["gate_failed", "no_data"])("opens a saved recommended entry for %s without asserting execution or needing a frozen view", (status) => {
+    const saved = chartSetupContextFixture(); const at = saved.signalAt + 300;
+    saved.view = { status: "unavailable", reason: "not_saved" }; saved.causes = { status: "unavailable", reason: "not_saved" };
+    saved.outcome = { status: "available", value: { status, entryTimeUnix: at + 60 } };
+    saved.recommendation = { status: "available", value: { recommendedEntryAt: at } };
+    expect(setupChartNavigation(saved)).toEqual({ status: "available", at, source: "recommendation", view: { timeframe: "1m", from: bucketAt(at, "1m") - 200 * 60, to: bucketAt(at, "1m") + 200 * 60 } });
+  });
+  it("uses the existing saved signal-plus-shift semantics for legacy recommendations, never the browser clock or current settings", () => {
+    const saved = chartSetupContextFixture(); saved.outcome = { status: "unavailable", reason: "not_saved" };
+    saved.recommendation = { status: "available", value: { timeShiftMinutes: 3 } };
+    expect(setupChartNavigation(saved)).toMatchObject({ status: "available", at: saved.signalAt + 180, source: "recommendation" });
+    saved.recommendation = { status: "unavailable", reason: "not_saved" };
+    expect(setupChartNavigation(saved)).toMatchObject({ status: "available", at: saved.signalAt, source: "signal" });
+  });
+  it("preserves calendar offsets when centering saved month views at the entry month", () => {
+    const saved = chartSetupContextFixture(); saved.signalAt = Date.UTC(2024, 1, 15) / 1000;
+    saved.view = { status: "available", value: { timeframe: "1M", from: Date.UTC(2024, 0, 1) / 1000, to: Date.UTC(2024, 3, 1) / 1000 } };
+    saved.outcome = { status: "available", value: { status: "tp", entryTimeUnix: Date.UTC(2024, 2, 15) / 1000 } };
+    expect(setupChartNavigation(saved)).toMatchObject({ status: "available", source: "outcome", view: { timeframe: "1M", from: Date.UTC(2024, 1, 1) / 1000, to: Date.UTC(2024, 4, 1) / 1000 } });
+  });
+  it.each([{ recommendedEntryAt: -1 }, { recommendedEntryAt: 4_102_444_801 }, { recommendedEntryAt: "123" }, { timeShiftMinutes: -1 }, { timeShiftMinutes: 0.5 }, { timeShiftMinutes: 43_201 }])("rejects malformed saved entry semantics %j rather than inventing another entry", (value) => {
+    const saved = chartSetupContextFixture(); saved.outcome = { status: "unavailable", reason: "not_saved" }; saved.recommendation = { status: "available", value };
+    expect(setupChartNavigation(saved).status).toBe("unavailable");
+  });
+  it("bounds local fallback windows at the Unix epoch and rejects an unrepresentable right endpoint", () => {
+    const saved = chartSetupContextFixture(); saved.view = { status: "unavailable", reason: "not_saved" };
+    saved.outcome = { status: "available", value: { status: "unclosed", entryTimeUnix: 0 } };
+    expect(setupChartNavigation(saved)).toMatchObject({ status: "available", at: 0, view: { timeframe: "1m", from: 0, to: 400 * 60 } });
+    saved.outcome = { status: "available", value: { status: "unclosed", entryTimeUnix: 4_102_444_800 } };
+    expect(setupChartNavigation(saved).status).toBe("unavailable");
+  });
+});
 describe("strict contextual query precedence", () => {
   it("uses only setupId even when other chart parameters are conflicting, repeated or malformed", () => {
     expect(parseChartContextQuery("?setupId=41&instrumentId=1&tf=bad&from=no&to=0&tf=1m")).toEqual({ kind: "setup", setupId: 41 });

@@ -113,7 +113,7 @@ export function SetupHistoryTable({ filter, revision = 0 }: { filter: SetupHisto
           <TableCell><SetupOutcomeBadge status={outcome?.status} recommended={!!setup.recommendation} /></TableCell>
           <TableCell>{setup.recommendation?.studyId ? `№${setup.recommendation.studyId}` : "—"}</TableCell>
           <TableCell><div className="flex items-center gap-2"><Button id={`setup-details-${setup.id}`} variant="outline" size="sm" aria-label={`Подробности ${setup.symbol}`} onClick={() => { if (setup.id !== undefined) setSelection({ id: setup.id, symbol: setup.symbol }); }}>Подробности</Button>
-            {setup.id !== undefined && Number.isSafeInteger(setup.id) && setup.id > 0 && <Button asChild variant="outline" size="sm"><Link to={`/chart?setupId=${setup.id}`} aria-label={`График ${setup.symbol}`}>График</Link></Button>}
+            {setup.id !== undefined && Number.isSafeInteger(setup.id) && setup.id > 0 && setup.id <= 2147483647 && <Button asChild variant="outline" size="sm"><Link to={`/chart?setupId=${setup.id}`} aria-label={`График ${setup.symbol}`}>График</Link></Button>}
           </div></TableCell></TableRow>;
       })}</TableBody>
     </Table></div>}

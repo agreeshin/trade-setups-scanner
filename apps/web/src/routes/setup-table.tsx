@@ -1,6 +1,8 @@
 import { useRef, useState, useSyncExternalStore } from "react";
+import { Link } from "react-router";
 import { localTime, localTimezoneLabel, type SetupRow } from "./platform-controls";
 import { Badge } from "../components/ui/badge";
+import { Button } from "../components/ui/button";
 import { SetupOutcomeBadge } from "../components/entity-status-badge";
 import { EmptyState } from "../components/ui/empty-state";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "../components/ui/table";
@@ -73,7 +75,10 @@ export function SetupTable({ setups, showOutcomes = false }: { setups: SetupRow[
         <TableCell numeric>{setup.closePrice}</TableCell>
         {showOutcomes && <TableCell numeric><div className={`font-medium ${riskClass(setup.tradeOutcome?.riskReturn ?? null)}`}>{riskText(setup.tradeOutcome?.riskReturn ?? null)}</div><SetupOutcomeBadge status={setup.tradeOutcome?.status} recommended={!!setup.recommendation} /></TableCell>}
         <TableCell><SetupRecommendationPreview setup={setup} onOpen={setSelection} dialogOpen={selection !== null} /><SetupDetails setup={setup} showOutcome={showOutcomes} /></TableCell>
-        <TableCell>{setup.exchange === "bybit" && setup.category === "linear" ? <div className="flex flex-wrap gap-x-3 gap-y-1"><a className="text-primary underline-offset-4 hover:underline" href={`https://www.tradingview.com/chart/?symbol=${encodeURIComponent(`BYBIT:${setup.symbol}.P`)}`} target="_blank" rel="noopener noreferrer">TradingView</a><a className="text-primary underline-offset-4 hover:underline" href={`https://www.bybit.com/trade/usdt/${encodeURIComponent(setup.symbol)}`} target="_blank" rel="noopener noreferrer">Bybit</a></div> : <span className="text-muted-foreground">Нет ссылки</span>}</TableCell>
+        <TableCell><div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+          {setup.id !== undefined && Number.isSafeInteger(setup.id) && setup.id > 0 && setup.id <= 2147483647 && <Button asChild variant="outline" size="sm"><Link to={`/chart?setupId=${setup.id}`} aria-label={`График ${setup.symbol}`}>График</Link></Button>}
+          {setup.exchange === "bybit" && setup.category === "linear" ? <><a className="text-primary underline-offset-4 hover:underline" href={`https://www.tradingview.com/chart/?symbol=${encodeURIComponent(`BYBIT:${setup.symbol}.P`)}`} target="_blank" rel="noopener noreferrer">TradingView</a><a className="text-primary underline-offset-4 hover:underline" href={`https://www.bybit.com/trade/usdt/${encodeURIComponent(setup.symbol)}`} target="_blank" rel="noopener noreferrer">Bybit</a></> : <span className="text-muted-foreground">Нет внешних ссылок</span>}
+        </div></TableCell>
       </TableRow>)}</TableBody>
     </Table>
     </div>}

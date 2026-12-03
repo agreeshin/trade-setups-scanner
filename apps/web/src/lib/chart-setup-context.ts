@@ -1,4 +1,4 @@
-import { CHART_TIMEFRAMES, bucketAt, bucketDistance, type ChartTimeframe } from "./chart-api";
+import { CHART_TIMEFRAMES, bucketAt, bucketDistance, shiftBucket, type ChartTimeframe } from "./chart-api";
 import { apiFetch, PLATFORM_URL } from "./platform-api";
 
 export const MAX_SETUP_CONTEXT_BYTES = 64 * 1024;
@@ -13,6 +13,7 @@ export interface ChartSetupContext {
   view: SetupChartView; recommendation: SavedSection; outcome: SavedSection; causes: SavedSection;
 }
 export interface ChartDirectContext { instrumentId: number; timeframe: ChartTimeframe; from: number; to: number }
+export type SetupChartNavigation = { status: "available"; at: number; source: "outcome" | "recommendation" | "signal"; view: { timeframe: ChartTimeframe; from: number; to: number } } | { status: "unavailable"; reason: string };
 export type ChartContextQuery = { kind: "workspace" } | { kind: "setup"; setupId: number } | ({ kind: "direct" } & ChartDirectContext) | { kind: "invalid"; error: string };
 const record = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === "object" && !Array.isArray(value);
 const id = (value: unknown): value is number => typeof value === "number" && Number.isSafeInteger(value) && value > 0 && value <= 2147483647;
@@ -23,6 +24,33 @@ const identity = (value: unknown): value is string => typeof value === "string" 
 const unix = (value: unknown): value is number => typeof value === "number" && Number.isSafeInteger(value) && value >= 0 && value <= 4_102_444_800;
 const keys = (value: Record<string, unknown>, expected: readonly string[]) => Object.keys(value).length === expected.length && expected.every((key) => Object.hasOwn(value, key));
 const invalid = (detail = "Некорректный сохранённый контекст сетапа."): never => { throw new Error(detail); };
+
+/** Local navigation only: no position/causes, price inference, current settings or writes.
+ * Retain a saved view's timeframe/offsets, moving its anchor from signal to saved entry. */
+export function setupChartNavigation(context: ChartSetupContext): SetupChartNavigation {
+  const outcome = context.outcome.status === "available" && record(context.outcome.value) ? context.outcome.value : undefined;
+  const recommendation = context.recommendation.status === "available" && record(context.recommendation.value) ? context.recommendation.value : undefined;
+  let at = context.signalAt; let source: "outcome" | "recommendation" | "signal" = "signal";
+  if (outcome && (outcome.status === "tp" || outcome.status === "sl" || outcome.status === "unclosed") && unix(outcome.entryTimeUnix)) { at = outcome.entryTimeUnix; source = "outcome"; }
+  else if (recommendation?.recommendedEntryAt !== undefined) {
+    if (!unix(recommendation.recommendedEntryAt)) return { status: "unavailable", reason: "Сохранённое рекомендуемое время входа некорректно." };
+    at = recommendation.recommendedEntryAt; source = "recommendation";
+  } else if (recommendation?.timeShiftMinutes !== undefined) {
+    const shift = recommendation.timeShiftMinutes;
+    if (typeof shift !== "number" || !Number.isSafeInteger(shift) || shift < 0 || shift > 43_200 || !unix(context.signalAt + shift * 60)) return { status: "unavailable", reason: "Сохранённый сдвиг времени входа некорректен." };
+    at = context.signalAt + shift * 60; source = "recommendation";
+  }
+  const saved = context.view.status === "available" ? context.view.value : undefined;
+  const timeframe = saved?.timeframe ?? "1m";
+  const count = saved ? bucketDistance(saved.from, saved.to, timeframe) : 400;
+  const before = saved ? bucketDistance(saved.from, bucketAt(context.signalAt, timeframe), timeframe) : 200;
+  let from = shiftBucket(bucketAt(at, timeframe), timeframe, -before); let to = shiftBucket(from, timeframe, count);
+  const minimum = timeframe === "1w" ? 345_600 : 0;
+  if (from < minimum) { from = minimum; to = shiftBucket(from, timeframe, count); }
+  if (to > 4_102_444_800) { to = bucketAt(4_102_444_800, timeframe); from = shiftBucket(to, timeframe, -count); }
+  if (from < minimum || from > at || at >= to) return { status: "unavailable", reason: "Сохранённый момент находится за доступными границами окна графика." };
+  return { status: "available", at, source, view: { timeframe, from, to } };
+}
 
 /** setupId presence wins; direct links never normalize or fall back to the workspace. */
 export function parseChartContextQuery(search: string): ChartContextQuery {

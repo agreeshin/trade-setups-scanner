@@ -1,5 +1,6 @@
-import { StrictMode } from "react";
-import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { StrictMode, type ReactElement } from "react";
+import { act, cleanup, fireEvent, render as renderTest, screen, within } from "@testing-library/react";
+import { MemoryRouter } from "react-router";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { applyInterfaceSettings, DEFAULT_INTERFACE_SETTINGS } from "../lib/datetime-format";
 import type { SetupsAnalyticsResult } from "../lib/setups-analytics-api";
@@ -10,6 +11,7 @@ import { RouteActiveContext } from "./route-active";
 import type { SetupRow } from "./platform-controls";
 
 const loadedAt = Date.parse("2026-11-21T12:34:56Z") / 1000;
+const render = (ui: ReactElement) => renderTest(ui, { wrapper: MemoryRouter });
 const row = (id: number): SetupRow => ({ id, exchange: "bybit", category: "linear", symbol: `BTC${id}`, algorithmId: "price_volume_spike",
   openTimeUnix: loadedAt - 3660, closeTimeUnix: loadedAt - 3600, closePrice: "100", recommendation: null, tradeOutcome: null });
 const recommendation: AdaptiveRecommendation = { direction: "short", tpPct: 10, slPct: 5, rawR: 2, meanR: 0.3, robustScore: 0.2,

@@ -1,13 +1,16 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { StrictMode } from "react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { Link, MemoryRouter, useLocation, useNavigate } from "react-router";
+import { Link, MemoryRouter, Route, Routes, useLocation, useNavigate } from "react-router";
 import { ChartPage } from "./chart-page";
 import { RouteActiveContext } from "./route-active";
 import { chartSetupContextFixture } from "../../test/chart-setup-context-fixture";
 import type { ChartAdapterOptions, ChartStatus } from "../lib/chart-adapter";
 import type { ChartIndicator } from "../lib/chart-indicators";
 import { DEFAULT_RSI_PANEL_RATIO, MAX_WORKSPACE_RESPONSE_BYTES, type ChartWorkspace, type ChartWorkspaceOperation } from "../lib/chart-workspace";
+import { SetupTable } from "./setup-table";
+import { bucketAt } from "../lib/chart-api";
+import { setupChartNavigation } from "../lib/chart-setup-context";
 
 const engine = vi.hoisted(() => ({ indicatorRetries: 0, instances: [] as { instrumentId: number; timeframe: string; options: ChartAdapterOptions; disposed: boolean; active: boolean; indicators: readonly ChartIndicator[]; indicatorRatio: number; report: (status: ChartStatus) => void }[] }));
 vi.mock("../lib/chart-adapter", () => ({ ChartAdapter: class {
@@ -297,10 +300,10 @@ it("setup personal read waits for a valid available frozen view instead of racin
   await act(async () => { finish(json(chartSetupContextFixture())); await Promise.resolve(); }); await screen.findByRole("img", { name: /ETHUSDT, other, 5m/ }); await waitFor(() => expect(engine.instances.at(-1)?.indicatorRatio).toBe(0.41));
   expect(calls.map(({ path }) => path)).toEqual(["/v1/chart/setup-context/41", "/v1/chart/workspace"]); expect(workspaceCalls()[0]!.init?.credentials).toBe("same-origin"); expect(new Headers(workspaceCalls()[0]!.init?.headers).get("x-platform-request")).toBe("1"); expect(mutations()).toHaveLength(0);
 });
-it("setup personal read failure/retry leaves saved candles/position/causes mounted and never persists computation retry or gestures", async () => {
+it("setup personal read failure/retry leaves saved candles mounted without position/causes and never persists computation retry or gestures", async () => {
   workspaceResponse = () => json({}, 503); mount("/chart?setupId=41"); await screen.findByRole("img", { name: /ETHUSDT/ }); expect(await screen.findByRole("alert", { name: "Личные индикаторы" })).toHaveTextContent("503");
   const item = engine.instances.at(-1)!; const savedCauses = item.options.savedCauses; const savedPosition = item.options.savedPosition;
-  expect(item.indicators).toEqual([]); expect(item.indicatorRatio).toBe(DEFAULT_RSI_PANEL_RATIO); expect(savedCauses).toHaveLength(1); expect(savedPosition?.status).toBe("tp"); expect(item.options.live).toBe(false); expect(item.options.exactInitialView).toBe(true);
+  expect(item.indicators).toEqual([]); expect(item.indicatorRatio).toBe(DEFAULT_RSI_PANEL_RATIO); expect(savedCauses).toBeUndefined(); expect(savedPosition).toBeUndefined(); expect(item.options.live).toBe(false); expect(item.options.exactInitialView).toBe(true);
   workspaceResponse = () => json(personalDocument()); fireEvent.click(screen.getByRole("button", { name: "Повторить личные индикаторы" })); await waitFor(() => expect(item.indicatorRatio).toBe(0.41));
   expect(item.indicators).toEqual(personalDocument().indicators); expect(item.options.savedCauses).toBe(savedCauses); expect(item.options.savedPosition).toBe(savedPosition); expect(engine.instances).toHaveLength(1); expect(item.disposed).toBe(false);
   act(() => { item.options.onViewChange?.({ from: 300, to: 600, priceRange: null }); item.options.onIndicatorRatioChange?.(0.45); item.report({ kind: "ready", count: 1, indicators: { kind: "error", error: "indicator_resource_limit" } }); });
@@ -332,13 +335,13 @@ it("does not inherit a successful setup snapshot in direct mode or a direct snap
   let finish!: (response: Response) => void; workspaceResponse = () => new Promise<Response>((resolve) => { finish = resolve; }); fireEvent.click(screen.getByText("Direct2"));
   await waitFor(() => expect(engine.instances).toHaveLength(2)); expect(engine.instances.at(-1)!.indicators).toEqual([]); expect(engine.instances.at(-1)!.indicatorRatio).toBe(DEFAULT_RSI_PANEL_RATIO); expect(engine.instances.at(-1)!.options.savedCauses).toBeUndefined();
   await act(async () => { finish(json(personalDocument(35, 0.33))); await Promise.resolve(); }); await waitFor(() => expect(engine.instances.at(-1)?.indicatorRatio).toBe(0.33));
-  workspaceResponse = () => json(personalDocument()); fireEvent.click(screen.getByText("Back")); await waitFor(() => expect(engine.instances.at(-1)?.indicatorRatio).toBe(0.41)); expect(engine.instances.at(-1)!.indicators).toEqual(personalDocument().indicators); expect(engine.instances.at(-1)!.options.savedCauses).toHaveLength(1); expect(mutations()).toHaveLength(0);
+  workspaceResponse = () => json(personalDocument()); fireEvent.click(screen.getByText("Back")); await waitFor(() => expect(engine.instances.at(-1)?.indicatorRatio).toBe(0.41)); expect(engine.instances.at(-1)!.indicators).toEqual(personalDocument().indicators); expect(engine.instances.at(-1)!.options.savedCauses).toBeUndefined(); expect(mutations()).toHaveLength(0);
 });
 it("setup StrictMode replay aborts stale endpoint reads and admits one current personal snapshot", async () => {
   render(<StrictMode><MemoryRouter initialEntries={["/chart?setupId=41"]}><Harness /></MemoryRouter></StrictMode>); await screen.findByRole("img", { name: /ETHUSDT/ }); await personalReadSettled();
   expect(calls.map(({ path }) => path)).toEqual(["/v1/chart/setup-context/41", "/v1/chart/setup-context/41", "/v1/chart/workspace"]); expect(calls[0]!.init?.signal?.aborted).toBe(true); expect(engine.instances.filter((item) => !item.disposed)).toHaveLength(1); expect(mutations()).toHaveLength(0);
 });
-it("opens frozen identity/view, ignores conflicting query fields and never owns a workspace writer/live subscription", async () => {
+it("opens saved entry identity/view without forced cause/position rendering, ignores conflicting query fields and never owns a workspace writer/live subscription", async () => {
   workspaceResponse = () => json(personalDocument());
   mount("/chart?setupId=41&instrumentId=1&tf=bad&from=no&to=0");
   await screen.findByRole("img", { name: /ETHUSDT, other, 5m/ });
@@ -346,18 +349,42 @@ it("opens frozen identity/view, ignores conflicting query fields and never owns 
   expect(screen.queryByRole("button", { name: "Принять в рабочее место" })).toBeNull();
   const item = engine.instances.at(-1)!; const saved = chartSetupContextFixture();
   expect(saved.view.status).toBe("available"); if (saved.view.status !== "available") throw new Error("fixture");
-  expect(item.options.initialView).toEqual({ from: saved.view.value.from, to: saved.view.value.to, priceRange: null });
-  expect(item.instrumentId).toBe(2); expect(item.options.live).toBe(false); expect(item.options.exactInitialView).toBe(true); expect(item.indicators).toEqual(personalDocument().indicators); expect(item.options.savedPosition).toMatchObject({ direction: "short", status: "tp", entryPrice: 100, closePrice: 86 });
-  expect(item.options.savedCauses?.[0]).toMatchObject({ id: "pivot-1", end: null, indicatorParams: { leftMinutes: 5, rightMinutes: 5 } }); expect(typeof item.options.savedCauses?.[0]?.anchorAt).toBe("number"); expect(typeof item.options.savedCauses?.[0]?.availableAt).toBe("number");
+  expect(item.options.initialView).toEqual({ from: saved.view.value.from + 300, to: saved.view.value.to + 300, priceRange: null });
+  expect(item.instrumentId).toBe(2); expect(item.options.live).toBe(false); expect(item.options.exactInitialView).toBe(true); expect(item.indicators).toEqual(personalDocument().indicators);
+  expect(item.options).not.toHaveProperty("savedPosition"); expect(item.options).not.toHaveProperty("savedCauses");
   act(() => { item.options.onViewChange?.({ from: 300, to: 600, priceRange: null }); item.options.onIndicatorRatioChange?.(0.4); });
   expect(calls.map(({ path }) => path)).toEqual(["/v1/chart/setup-context/41", "/v1/chart/workspace"]); expect(mutations()).toEqual([]);
   fireEvent.click(screen.getByText("Сохранённая рекомендация: сохранено"));
   expect(JSON.parse(screen.getByLabelText("Сохранённая рекомендация").textContent)).toEqual(saved.recommendation.status === "available" ? saved.recommendation.value : null);
-  expect(document.querySelector("script")).toBeNull(); expect(screen.getByLabelText("Статус сохранённых причин")).toHaveTextContent("Сохранённые причины: 1");
-  expect(screen.getByLabelText("Сохранённая позиция")).toHaveTextContent("закрыта по TP");
+  expect(document.querySelector("script")).toBeNull(); expect(screen.queryByLabelText("Статус сохранённых причин")).toBeNull(); expect(screen.queryByLabelText("Сохранённая позиция")).toBeNull();
+  expect(screen.getByLabelText("Момент открытия графика")).toHaveTextContent("Вход по сохранённому исходу");
+  fireEvent.click(screen.getByText("Сохранённые причины: сохранено"));
+  expect(JSON.parse(screen.getByLabelText("Сохранённые причины").textContent)).toEqual(saved.causes.status === "available" ? saved.causes.value : null);
 });
-it.each(["unavailable", "invalid-view", "missing-identity", "404", "invalid-query"])("does not silently fall back or read personal indicators for %s", async (kind) => {
-  contextResponse = () => { const saved = chartSetupContextFixture(); if (kind === "unavailable") saved.view = { status: "unavailable", reason: "not_saved" }; if (kind === "invalid-view" && saved.view.status === "available") saved.view.value.from += 1; return kind === "404" ? json({}, 404) : json(kind === "missing-identity" ? { ...saved, instrument: null } : saved); };
+it("navigates an arbitrary algorithm's Graph action without saved view or cause geometry, using only saved recommended entry and shared indicators", async () => {
+  const saved = chartSetupContextFixture(); const at = saved.signalAt + 3 * 60;
+  saved.algorithm.id = "night-short-v1"; saved.view = { status: "unavailable", reason: "not_saved" }; saved.causes = { status: "unavailable", reason: "not_saved" };
+  saved.outcome = { status: "unavailable", reason: "not_saved" }; saved.recommendation = { status: "available", value: { recommendedEntryAt: at } };
+  const original = JSON.stringify(saved); contextResponse = () => json(saved); workspaceResponse = () => json(personalDocument());
+  render(<MemoryRouter initialEntries={["/setups"]}><Routes><Route path="/setups" element={<SetupTable setups={[{ id: 41, algorithmId: saved.algorithm.id, exchange: "other", symbol: "ETHUSDT", openTimeUnix: saved.signalAt - 60, closeTimeUnix: saved.signalAt, closePrice: "100" }]} />} /><Route path="/chart" element={<ChartPage />} /></Routes></MemoryRouter>);
+  expect(calls).toHaveLength(0); fireEvent.click(screen.getByRole("link", { name: "График ETHUSDT" }));
+  await screen.findByRole("img", { name: /ETHUSDT, other, 1m/ }); await waitFor(() => expect(engine.instances.at(-1)?.indicatorRatio).toBe(0.41));
+  const item = engine.instances.at(-1)!;
+  expect(item.options.initialView).toEqual({ from: bucketAt(at, "1m") - 200 * 60, to: bucketAt(at, "1m") + 200 * 60, priceRange: null });
+  expect(item.options).not.toHaveProperty("savedPosition"); expect(item.options).not.toHaveProperty("savedCauses"); expect(item.indicators).toEqual(personalDocument().indicators);
+  expect(screen.getByLabelText("Момент открытия графика")).toHaveTextContent("Рекомендуемый вход"); expect(screen.getByText(/не подтверждает исполнение сделки/)).toBeVisible();
+  expect(calls.map(({ path }) => path)).toEqual(["/v1/chart/setup-context/41", "/v1/chart/workspace"]); expect(mutations()).toHaveLength(0); expect(JSON.stringify(saved)).toBe(original);
+});
+it("opens a WATCH signal without inventing an entry or requiring cause geometry", async () => {
+  const saved = chartSetupContextFixture(); saved.outcome = { status: "unavailable", reason: "not_saved" }; saved.recommendation = { status: "unavailable", reason: "not_saved" }; saved.causes = { status: "unavailable", reason: "not_saved" };
+  contextResponse = () => json(saved); mount("/chart?setupId=41"); await screen.findByRole("img", { name: /ETHUSDT/ }); await personalReadSettled();
+  const navigation = setupChartNavigation(saved); if (navigation.status !== "available") throw new Error("fixture");
+  expect(engine.instances.at(-1)!.options.initialView).toEqual({ from: navigation.view.from, to: navigation.view.to, priceRange: null });
+  expect(screen.getByLabelText("Момент открытия графика")).toHaveTextContent("Время сигнала: вход не сохранён");
+  expect(engine.instances.at(-1)!.options).not.toHaveProperty("savedPosition"); expect(engine.instances.at(-1)!.options).not.toHaveProperty("savedCauses"); expect(mutations()).toHaveLength(0);
+});
+it.each(["invalid-view", "missing-identity", "404", "invalid-query"])("does not silently fall back or read personal indicators for %s", async (kind) => {
+  contextResponse = () => { const saved = chartSetupContextFixture(); if (kind === "invalid-view" && saved.view.status === "available") saved.view.value.from += 1; return kind === "404" ? json({}, 404) : json(kind === "missing-identity" ? { ...saved, instrument: null } : saved); };
   mount(kind === "invalid-query" ? "/chart?setupId=01&instrumentId=1" : "/chart?setupId=41");
   await screen.findByRole("alert"); expect(engine.instances).toHaveLength(0); expect(calls.every(({ path }) => path.startsWith("/v1/chart/setup-context/"))).toBe(true); expect(mutations()).toHaveLength(0);
   if (kind === "invalid-query") expect(calls).toHaveLength(0);

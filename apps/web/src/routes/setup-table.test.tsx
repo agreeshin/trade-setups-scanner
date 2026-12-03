@@ -1,4 +1,6 @@
-import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render as renderTest, screen, within } from "@testing-library/react";
+import type { ReactElement } from "react";
+import { MemoryRouter } from "react-router";
 import userEvent from "@testing-library/user-event";
 import { afterEach, expect, it, vi } from "vitest";
 import { SetupTable } from "./setup-table";
@@ -11,6 +13,20 @@ import type { SetupTradeOutcome } from "../lib/setup-outcomes-api";
 afterEach(() => { cleanup(); vi.useRealTimers(); vi.restoreAllMocks(); vi.unstubAllGlobals(); applyInterfaceSettings({ timezone: "auto" }); });
 const setup: SetupRow = { exchange: "bybit", category: "linear", symbol: "BTCUSDT", algorithmId: "price_volume_spike", openTimeUnix: 100, closeTimeUnix: 200, closePrice: "100" };
 const tradeOutcome: SetupTradeOutcome = { status: "tp", entryTimeUnix: 200, entryPrice: 100, gateThreshold: null, tpPrice: 110, slPrice: 95, closeTimeUnix: Date.parse("2026-11-19T23:30:00Z") / 1000, closePrice: 0.00007421, riskReturn: 2, evaluatedAtUnix: 1795125600, observedThroughUnix: 1795125540, isFinal: true };
+const render = (ui: ReactElement) => renderTest(ui, { wrapper: MemoryRouter });
+
+it("links every saved algorithm to the internal chart by identity without requiring causes, a recommendation or an outcome", () => {
+  const fetch = vi.fn(); vi.stubGlobal("fetch", fetch);
+  render(<SetupTable setups={[
+    { ...setup, id: 41, algorithmId: "future-short", exchange: "other", symbol: "UNKNOWNUSDT", recommendation: null, tradeOutcome: null, details: null },
+    { ...setup, id: 42, symbol: "OLDUSDT", algorithmId: "legacy-watch" },
+    { ...setup, symbol: "REPLAYUSDT" }, { ...setup, id: 2147483648, symbol: "INVALIDUSDT" },
+  ]} />);
+  expect(screen.getByRole("link", { name: "График UNKNOWNUSDT" })).toHaveAttribute("href", "/chart?setupId=41");
+  expect(screen.getByRole("link", { name: "График OLDUSDT" })).toHaveAttribute("href", "/chart?setupId=42");
+  expect(screen.queryByRole("link", { name: "График REPLAYUSDT" })).toBeNull(); expect(screen.queryByRole("link", { name: "График INVALIDUSDT" })).toBeNull();
+  expect(fetch).not.toHaveBeenCalled();
+});
 
 it.each([
   { risk: 2, status: "tp" as const, text: "+2.00 R", color: "text-success", label: "TP" },
