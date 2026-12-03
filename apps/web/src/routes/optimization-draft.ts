@@ -151,12 +151,13 @@ export function createOptimizationDraft(
   return "manual" in mode ? { ...next, manual: mode.manual } : { ...next, continuous: mode.continuous };
 }
 
-export function applyOptimizationDraftScope(scope: ScopeDraft, draft: OptimizationFormDraft, mode: "manual" | "continuous"): ScopeDraft {
+export function applyOptimizationDraftScope(scope: ScopeDraft, draft: OptimizationFormDraft, mode: "manual" | "continuous", algorithmId?: string): ScopeDraft {
   return {
     ...scope,
     ...draft.shared.scope,
     forecast: draft.shared.scope.forecast,
     ...(mode === "manual" ? draft.manual : { setupMaturity: "0" }),
+    ...(algorithmId === "resistance_short" ? { direction: "short" as const } : {}),
   };
 }
 

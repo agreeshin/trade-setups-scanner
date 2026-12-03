@@ -6,6 +6,8 @@ import { actualContinuousFixture, notCalculatedActualResponse } from "../../test
 import { applyInterfaceSettings, formatUnix, interfaceSettings } from "../lib/datetime-format";
 import { AlgorithmsPage } from "./algorithms-page";
 import type { Algorithm } from "./platform-controls";
+import { resistanceAlgorithm } from "../../test/resistance-algorithm-fixture";
+import { getParameter, parameterText, parseParameter } from "../lib/algorithm-parameters";
 
 const algorithm: Algorithm = {
   id: "future_algorithm", name: "Новый алгоритм", version: "2.0", description: "Metadata driven", enabled: true,
@@ -80,6 +82,89 @@ let cleanupPreview = cleanupFixture;
 let cleanupStatus = 200;
 const requests: { path: string; method: string; body: unknown; signal?: AbortSignal | null; key?: string | null }[] = [];
 const initialInterfaceSettings = interfaceSettings();
+
+it("saves all16 resistance fixed fields through pointers with native false and numeric JSON", async () => {
+  listedAlgorithms = [resistanceAlgorithm];
+  render(<AlgorithmsPage />);
+  const settings = within((await screen.findByText("Resistance short · 1.0.0")).closest("form")!);
+  fireEvent.mouseDown(settings.getByRole("tab", { name: "Live-сканирование с постоянными параметрами" }), { button: 0, ctrlKey: false });
+  for (const field of resistanceAlgorithm.fields.filter((item) => item.type === "decimal" || item.type === "integer")) {
+    const input = settings.getByLabelText(`${field.label}${field.unit ? ` (${field.unit})` : ""}`);
+    expect(input).toHaveValue(Number(getParameter(resistanceAlgorithm.params, field)));
+    expect(input).toHaveAttribute("step", String(field.step));
+    fireEvent.change(input, { target: { value: String(field.optimization!.values[0]) } });
+  }
+  fireEvent.change(settings.getByLabelText("Require bearish divergence"), { target: { value: "false" } });
+  expect(settings.getByLabelText("RSI length (bars)")).toBeEnabled();
+  const imbalance = within(settings.getByRole("group", { name: "Imbalance timeframes" }));
+  expect(imbalance.queryByRole("checkbox", { name: "Imbalance timeframes: 1m" })).toBeNull();
+  fireEvent.click(imbalance.getByRole("checkbox", { name: "Imbalance timeframes: 15m" }));
+  const divergence = within(settings.getByRole("group", { name: "Divergence timeframes (ANY)" }));
+  fireEvent.click(divergence.getByRole("checkbox", { name: "Divergence timeframes (ANY): 2m" }));
+  fireEvent.click(divergence.getByRole("checkbox", { name: "Divergence timeframes (ANY): 1M" }));
+  fireEvent.click(settings.getByRole("button", { name: "Сохранить алгоритм" }));
+  await settings.findByText("Настройки алгоритма сохранены.");
+  const params = (requests.find((request) => request.path === "/v1/algorithms/resistance_short" && request.method === "PUT")!.body as { params: Algorithm["params"] }).params;
+  for (const field of resistanceAlgorithm.fields.filter((item) => item.type === "decimal" || item.type === "integer")) expect(getParameter(params, field)).toEqual(parseParameter(field, String(field.optimization!.values[0])));
+  expect(params.requireDivergence).toBe(false);
+  expect(params.divergenceTimeframes).toEqual(["2m", "1h", "1M"]);
+  expect(params.imbalance).toMatchObject({ timeframes: ["15m", "1h", "4h", "1d", "1w"] });
+  expect(Object.keys(params)).toHaveLength(8);
+  expect(resistanceAlgorithm.params.requireDivergence).toBe(true);
+});
+
+it("renders and submits all16 resistance research domains, keeping multiple TF subsets when the gate is false", async () => {
+  listedAlgorithms = [resistanceAlgorithm];
+  render(<AlgorithmsPage />);
+  fireEvent.click(await screen.findByRole("button", { name: "Запустить новое исследование Resistance short" }));
+  const controls = within(await screen.findByRole("dialog", { name: "Оптимизация · Resistance short" }));
+  await waitFor(() => expect(controls.getByRole("button", { name: "Начать исследование" })).toBeEnabled());
+  for (const field of resistanceAlgorithm.fields) {
+    expect(controls.getByLabelText(`Baseline: ${field.label}`)).toBeInTheDocument();
+    const search = controls.getByLabelText(`Подбирать: ${field.label}`);
+    if (search.getAttribute("data-state") !== "checked") fireEvent.click(search);
+  }
+  expect(controls.getByLabelText("Направление сделки")).toBeDisabled();
+  expect(controls.getByLabelText("Направление сделки")).toHaveValue("short");
+  expect(controls.queryByRole("option", { name: "LONG" })).toBeNull();
+  expect(controls.queryByText(/\(фиксирован\)/, { selector: "p" })).toBeNull();
+  fireEvent.change(controls.getByLabelText("Baseline: Require bearish divergence"), { target: { value: "false" } });
+  expect(controls.getByLabelText("Baseline: RSI length")).toBeEnabled();
+  expect(controls.getByLabelText("Подбирать: Divergence timeframes (ANY)")).toBeChecked();
+  const choices = within(controls.getByRole("group", { name: "Значения: Imbalance timeframes" }));
+  fireEvent.click(choices.getByRole("button", { name: "Добавить: Значения: Imbalance timeframes" }));
+  fireEvent.click(choices.getByRole("checkbox", { name: "Значения: Imbalance timeframes, набор 4: 1w" }));
+  fireEvent.change(controls.getByLabelText("Начало периода сигналов"), { target: { value: "2026-10-01T00:00" } });
+  fireEvent.change(controls.getByLabelText("Конец периода сигналов"), { target: { value: "2026-10-03T00:00" } });
+  fireEvent.click(controls.getByRole("button", { name: "Начать исследование" }));
+  await waitFor(() => expect(requests.some((request) => request.path === "/v1/optimization-studies" && request.method === "POST")).toBe(true));
+  const payload = requests.find((request) => request.path === "/v1/optimization-studies" && request.method === "POST")!.body as OptimizationSpec;
+  expect(payload.direction).toBe("short");
+  expect(payload.algorithmParams).toEqual({ ...resistanceAlgorithm.params, requireDivergence: false });
+  expect(Object.keys(payload.algorithmSearch)).toHaveLength(16);
+  expect(payload.algorithmSearch.requireDivergence).toEqual([false, true]);
+  expect(payload.algorithmSearch["imbalance.timeframes"]).toEqual([["15m", "2h"], ["1h"], ["1h", "4h", "1d", "1w"], ["1w"]]);
+  expect(payload.algorithmSearch.divergenceTimeframes).toEqual([["1h"], ["2m", "1M"], ["1h", "4h"]]);
+  expect(payload.algorithmParams).not.toHaveProperty("maxGapPercent");
+  // All16 fields plus multiple subset editors exceed the scalar-form test budget in jsdom.
+}, 15000);
+
+it("shows a saved resistance winner's native nested parameters without changing its snapshot", async () => {
+  listedAlgorithms = [resistanceAlgorithm];
+  const saved = winnerRecord("mean");
+  saved.spec = { ...saved.spec, algorithmId: resistanceAlgorithm.id, algorithmVersion: resistanceAlgorithm.version, algorithmParams: resistanceAlgorithm.params };
+  saved.result!.best!.params = { ...resistanceAlgorithm.params, requireDivergence: false };
+  studies = [saved];
+  render(<AlgorithmsPage />);
+  fireEvent.click(await historyButton("Результат исследования 17"));
+  const dialog = within(await screen.findByRole("dialog", { name: "Исследование #17 · Resistance short" }));
+  const details = within(await dialog.findByRole("region", { name: "Полные параметры результата" }));
+  expect(details.getByText(JSON.stringify(resistanceAlgorithm.params.pivot))).toBeVisible();
+  expect(details.getByText("false")).toBeVisible();
+  expect(details.queryByText("[object Object]")).toBeNull();
+  expect(requests.some((request) => request.method !== "GET")).toBe(false);
+});
+
 beforeEach(() => {
   studies = []; createStatus = 202; deleteStatus = 200; deleteErrorCode = "delete_failed"; cancelStatus = 202; draftStatus = 200; drafts = {}; requests.length = 0;
   listedAlgorithms = [algorithm, { ...algorithm, id: "second_algorithm", name: "Второй алгоритм" }];
@@ -324,7 +409,7 @@ it.each([0, 1])("switches algorithm cards without stale metadata and submits onl
   expect(controls.queryByLabelText(`Подбирать: ${otherLabel}`)).not.toBeInTheDocument();
   expect(controls.getAllByLabelText(/^Baseline:/).slice(0, target.fields.length)).toEqual(target.fields.map((field) => controls.getByLabelText(`Baseline: ${field.label}`)));
   for (const field of target.fields) {
-    expect(controls.getByLabelText(`Baseline: ${field.label}`)).toHaveValue(String(target.params[field.key]));
+    expect(controls.getByLabelText(`Baseline: ${field.label}`)).toHaveValue(parameterText(getParameter(target.params, field)));
     if (field.optimization?.enabledByDefault) expect(controls.getByLabelText(`Подбирать: ${field.label}`)).toBeChecked();
     else expect(controls.getByLabelText(`Подбирать: ${field.label}`)).not.toBeChecked();
   }

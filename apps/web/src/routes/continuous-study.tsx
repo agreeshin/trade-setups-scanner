@@ -252,7 +252,7 @@ function ProfileControl({ profile, controller }: { profile: AdaptiveProfile; con
 function ContinuousForm({ algorithm, controller, onSaved }: { algorithm: Algorithm; controller: ContinuousController; onSaved: () => void }) {
   const saved = controller.process?.pendingConfig ?? controller.process?.config;
   const baseline = saved ? { ...algorithm, params: saved.study.algorithmParams } : algorithm;
-  const [scope, setScope] = useState<ScopeDraft>(() => saved ? { ...initialScope(), symbols: saved.study.instruments.map((item) => item.symbol).join("\n"), direction: saved.study.direction,
+  const [scope, setScope] = useState<ScopeDraft>(() => saved ? { ...initialScope(), symbols: saved.study.instruments.map((item) => item.symbol).join("\n"), direction: algorithm.id === "resistance_short" ? "short" : saved.study.direction,
     horizonMinutes: String(saved.study.horizonMinutes), tpLevels: saved.study.tpLevels.join(", "), slLevels: saved.study.slLevels.join(", "), minClosedPerCell: String(saved.study.minClosedPerCell), seed: String(saved.study.seed), maxTrials: String(saved.study.maxTrials), maxSeconds: String(saved.study.maxSeconds), trendMode: saved.study.trendMode ?? "mean", trendBendDays: saved.study.trendBendDays ?? "linear",
     trendBlendLambda: String(saved.study.trendBlendLambda ?? 0.7), minForecastExpectancy: String(saved.study.minForecastExpectancy ?? 0),
     forecast: restoreForecastRecipeDraft(saved.study.forecast) } : initialScope());
@@ -279,7 +279,7 @@ function ContinuousForm({ algorithm, controller, onSaved }: { algorithm: Algorit
       storedDraft.current = restored;
       setCatalog(items);
       if (restored) {
-        setScope(applyOptimizationDraftScope(fallbackScope, restored, "continuous"));
+        setScope(applyOptimizationDraftScope(fallbackScope, restored, "continuous", algorithm.id));
         setDraft((previous) => ({ ...previous, ...restored.continuous }));
         setAlgorithmDomains(restored.shared.algorithmDomains);
         setAnalyticsDomains(restored.shared.analyticsDomains);

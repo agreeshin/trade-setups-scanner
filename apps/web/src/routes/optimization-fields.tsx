@@ -7,6 +7,8 @@ import { Select } from "../components/ui/select";
 import { InstrumentPicker, type CatalogInstrument } from "./instrument-picker";
 import { ANALYTICS_SEARCH_FIELDS, type DomainDrafts, type ScopeDraft, type SearchField } from "./optimization-form";
 import { localTimezoneLabel, nowOnTodayDateChange, type Algorithm } from "./platform-controls";
+import { formatParameter, unlistedParameters } from "../lib/algorithm-parameters";
+import { ParameterInput, TimeframeChoices } from "../components/algorithm-parameter-input";
 
 function DomainControls({ fields, value, onChange }: { fields: SearchField[]; value: DomainDrafts; onChange: (next: DomainDrafts) => void }) {
   return <div className="grid gap-3">{fields.map((field) => {
@@ -14,15 +16,17 @@ function DomainControls({ fields, value, onChange }: { fields: SearchField[]; va
     const update = (patch: Partial<typeof draft>) => onChange({ ...value, [field.key]: { ...draft, ...patch } });
     return <fieldset key={field.key} className="grid min-w-0 gap-3 rounded-md border border-input p-3 sm:grid-cols-2">
       <legend className="px-1 font-medium">{field.label}{field.unit ? ` (${field.unit})` : ""}</legend>
-      <Field label={`Baseline: ${field.label}`} hint={field.type === "boolean" ? "true / false" : field.type === "nullable" ? "null — гейт отключён; 0 — отдельный числовой порог" : `${field.min}..${field.max}${field.type === "integer" ? ", целое" : ", десятичная точка"}`}>
-        {(control) => field.type === "boolean" ? <Select {...control} value={draft.baseline} onChange={(event) => update({ baseline: event.target.value })}><option value="true">Включена</option><option value="false">Выключена</option></Select>
-          : <Input {...control} maxLength={128} value={draft.baseline} onChange={(event) => update({ baseline: event.target.value })} />}
+      <Field label={`Baseline: ${field.label}`} hint={field.type === "timeframe_set" ? "Непустой набор различных допустимых TF." : field.type === "boolean" ? "true / false" : field.type === "nullable" ? "null — гейт отключён; 0 — отдельный числовой порог" : `${field.min}..${field.max}${field.type === "integer" ? ", целое" : ", десятичная точка"}`}>
+        {(control) => <ParameterInput {...control} field={field} label={`Baseline: ${field.label}`} value={draft.baseline} onChange={(baseline) => update({ baseline })} />}
       </Field>
       <div className="grid gap-2">
         <label className="flex items-center gap-2 text-sm"><Checkbox checked={draft.search} onCheckedChange={(checked) => update({ search: checked === true })} />Подбирать: {field.label}</label>
-        <Field label={`Значения: ${field.label}`} hint="Через запятую, до 256 значений. Выключенный подбор фиксирует baseline.">
-          {(control) => <Input {...control} disabled={!draft.search} maxLength={8192} value={draft.values} onChange={(event) => update({ values: event.target.value })} />}
-        </Field>
+        <fieldset disabled={!draft.search}>
+          <Field label={`Значения: ${field.label}`} hint={`${field.type === "timeframe_set" ? "Каждый набор TF — отдельный вариант" : "Через запятую"}, до ${field.optimization?.maxChoices ?? 256} значений. Выключенный подбор фиксирует baseline.`}>
+            {(control) => field.type === "timeframe_set" ? <TimeframeChoices {...control} field={field} label={`Значения: ${field.label}`} value={draft.values} onChange={(values) => update({ values })} />
+              : <Input {...control} maxLength={8192} value={draft.values} onChange={(event) => update({ values: event.target.value })} />}
+          </Field>
+        </fieldset>
       </div>
     </fieldset>;
   })}</div>;
@@ -53,7 +57,7 @@ export function OptimizationFields({ algorithm, scope, onScopeChange, catalog, r
         <Field label="Начало периода сигналов">{(control) => <Input {...control} type="datetime-local" step={60} value={scope.from} onChange={(event) => onScopeChange({ from: event.target.value })} />}</Field>
         <Field label="Конец периода сигналов">{(control) => <Input {...control} type="datetime-local" step={60} value={scope.to} onChange={(event) => onScopeChange({ to: nowOnTodayDateChange(scope.to, event.target.value) })} />}</Field>
       </>}
-      <Field label="Направление сделки">{(control) => <Select {...control} value={scope.direction} onChange={(event) => onScopeChange({ direction: event.target.value === "long" ? "long" : "short" })}><option value="short">SHORT</option><option value="long">LONG</option></Select>}</Field>
+      <Field label="Направление сделки">{(control) => <Select {...control} disabled={algorithm.id === "resistance_short"} value={algorithm.id === "resistance_short" ? "short" : scope.direction} onChange={(event) => onScopeChange({ direction: event.target.value === "long" ? "long" : "short" })}><option value="short">SHORT</option>{algorithm.id !== "resistance_short" && <option value="long">LONG</option>}</Select>}</Field>
     </div>
     <InstrumentPicker catalog={catalog} symbols={scope.symbols} onChange={(symbols) => onScopeChange({ symbols })} disabled={!ready || disabled} limit={null} />
     <div className="grid gap-3 sm:grid-cols-2">
@@ -64,7 +68,7 @@ export function OptimizationFields({ algorithm, scope, onScopeChange, catalog, r
     <div className="flex items-center gap-2"><h3 className="font-semibold">Параметры алгоритма · {algorithm.version}</h3>
     <InfoNote>Baseline скопирован из сохранённой конфигурации, а не из несохранённых правок карточки. Изменения здесь относятся только к исследованию. Составные ограничения проверяет сервер.</InfoNote></div>
     <DomainControls fields={algorithm.fields} value={algorithmDomains} onChange={onAlgorithmDomainsChange} />
-    {Object.entries(algorithm.params).filter(([key]) => !algorithm.fields.some((field) => field.key === key)).map(([key, value]) => <p key={key} className="text-sm">{key}: {value} (фиксирован)</p>)}
+    {unlistedParameters(algorithm.params, algorithm.fields).map(([key, value]) => <p key={key} className="text-sm">{key}: {formatParameter(value)} (фиксирован)</p>)}
     <h3 className="font-semibold">Параметры аналитики</h3>
     <DomainControls fields={ANALYTICS_SEARCH_FIELDS} value={analyticsDomains} onChange={onAnalyticsDomainsChange} />
     <section aria-labelledby={expectationId} className="grid min-w-0 gap-3">

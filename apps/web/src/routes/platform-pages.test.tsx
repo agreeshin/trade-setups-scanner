@@ -536,7 +536,7 @@ describe("platform screens", () => {
   });
 
   it("requests server pages and finds records beyond the former latest-500 cap", async () => {
-    render(<SetupsPage />);
+    render(<MemoryRouter><SetupsPage /></MemoryRouter>);
     const history = within(screen.getByRole("region", { name: "История сохранённых сетапов" }));
     await history.findByText("Страница 1 из 25");
     expect(history.getByRole("heading")).toHaveTextContent("Найдено: 601");
@@ -572,7 +572,7 @@ describe("platform screens", () => {
       return Promise.resolve(new Response(JSON.stringify({ setups: [{ id: 1, symbol, exchange: "bybit", algorithmId: "price_volume_spike", openTimeUnix: 100,
         closeTimeUnix: 200, closePrice: "100", recommendation: null, tradeOutcome: null }], total: 1, limit: 25, offset: 0, snapshotId: 1 })));
     }));
-    const { unmount } = render(<SetupsPage />);
+    const { unmount } = render(<MemoryRouter><SetupsPage /></MemoryRouter>);
     await screen.findByRole("cell", { name: "INITIAL" });
     const filter = screen.getByLabelText("Инструмент, биржа или алгоритм");
     fireEvent.change(filter, { target: { value: "slow" } });
@@ -616,9 +616,9 @@ describe("platform screens", () => {
   it("parses headerless single-column CSV with BOM and quoted symbols", () => {
     expect(previewSymbols('\uFEFF"BTCUSDT"\r\nETHUSDT\r\nBTCUSDT\r\n', instruments)).toEqual({ accepted: ["BTCUSDT", "ETHUSDT"], excluded: [], duplicates: 1 });
   });
-  it("shows saved run params, WATCH and external chart links", async () => {
+  it("shows saved nested run params, WATCH and external chart links", async () => {
     const original = globalThis.fetch;
-    const run = { id: 7, name: "Прогон с сохранёнными параметрами", symbol: "BTCUSDT", status: "completed", cacheHit: false, setupCount: 1, error: null, algorithmId: "price_volume_spike", algorithmVersion: "1", fromUnix: 100, toUnix: 300, params: { priceGrowthPct: "17", windowMinutes: 5 } };
+    const run = { id: 7, name: "Прогон с сохранёнными параметрами", symbol: "BTCUSDT", status: "completed", cacheHit: false, setupCount: 1, error: null, algorithmId: "price_volume_spike", algorithmVersion: "1", fromUnix: 100, toUnix: 300, params: { priceGrowthPct: "17", windowMinutes: 5, pivot: { leftMinutes: 720 }, requireDivergence: false } };
     vi.stubGlobal("fetch", vi.fn((path: string, init?: RequestInit) => {
       if (path === "/v1/replay-runs") return Promise.resolve(new Response(JSON.stringify({ runs: [run] })));
       if (path === "/v1/replay-runs/7?offset=0&limit=100") return Promise.resolve(new Response(JSON.stringify({ run, offset: 0, limit: 100, total: 1, setups: [{ exchange: "bybit", category: "linear", symbol: "BTCUSDT", algorithmId: "price_volume_spike", openTimeUnix: 100, closeTimeUnix: 200, closePrice: "100" }] })));
@@ -629,6 +629,8 @@ describe("platform screens", () => {
     await userEvent.click(await screen.findByText("Снимок параметров запуска"));
     expect(screen.getByText("Прогон с сохранёнными параметрами · BTCUSDT · price_volume_spike · 1 · completed")).toBeVisible();
     expect(screen.getByText("17")).toBeVisible();
+    expect(screen.getByText('{"leftMinutes":720}')).toBeVisible();
+    expect(screen.getByText("false")).toBeVisible();
     expect(screen.getByText("WATCH")).toBeVisible();
     expect(screen.getByRole("link", { name: "TradingView" })).toHaveAttribute("href", "https://www.tradingview.com/chart/?symbol=BYBIT%3ABTCUSDT.P");
     expect(screen.getByRole("link", { name: "Bybit" })).toHaveAttribute("rel", "noopener noreferrer");
@@ -649,9 +651,14 @@ describe("platform screens", () => {
     fireEvent.change(screen.getByLabelText("Начало загрузки"), { target: { value: "2026-10-10T12:00" } });
     fireEvent.change(screen.getByLabelText("Конец загрузки"), { target: { value: "2026-10-11T13:00" } });
     expect(screen.getByLabelText("Начало загрузки").closest("form")?.className).not.toMatch(/max-w-/);
+    const historyWrites = () => requests.filter((request) => request.path === "/v1/history/backfill-plans" && request.method === "POST");
+    expect(historyWrites()).toHaveLength(0);
     await userEvent.click(screen.getByRole("button", { name: "Создать план загрузки (1)" }));
     await screen.findByText(/Создан план загрузки #3: 1 инструментов/);
-    expect(requests.find((request) => request.path === "/v1/history/backfill-plans" && request.method === "POST")?.body).toEqual({ instrumentIds: [1], fromUnix: Date.parse("2026-10-09T19:00:00Z") / 1000, toUnix: Date.parse("2026-10-10T19:00:00Z") / 1000 });
+    expect(historyWrites()).toHaveLength(1);
+    const key = (historyWrites()[0]!.body as { idempotencyKey: string }).idempotencyKey;
+    expect(key).toMatch(/^[A-Za-z0-9._:-]{1,128}$/);
+    expect(historyWrites()[0]!.body).toEqual({ instrumentIds: [1], fromUnix: Date.parse("2026-10-09T19:00:00Z") / 1000, toUnix: Date.parse("2026-10-10T19:00:00Z") / 1000, idempotencyKey: key });
     await userEvent.click(screen.getByRole("tab", { name: "Задания загрузки" }));
     await userEvent.click(screen.getByRole("button", { name: "Отменить загрузку 9" }));
     await screen.findByText("Отмена задания #9 запрошена.");
@@ -661,6 +668,8 @@ describe("platform screens", () => {
     await userEvent.click(screen.getByRole("button", { name: "Включить сбор" }));
     await screen.findByText("Настройка сбора сохранена.");
     expect(requests.find((request) => request.path === "/v1/history/collection-targets/1")?.body).toEqual({ enabled: true });
+    expect(historyWrites()).toHaveLength(1);
+    expect((historyWrites()[0]!.body as { idempotencyKey: string }).idempotencyKey).toBe(key);
   });
   it("loads heavy history panels lazily and retains their filters after switching the sidebar", async () => {
     const { container } = render(<HistoryPage />);

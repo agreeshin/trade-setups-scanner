@@ -11,6 +11,7 @@ import { summarizeOptimizationStudy, type OptimizationSpec, type OptimizationStu
 import { AlgorithmsPage } from "./algorithms-page";
 import type { Algorithm } from "./platform-controls";
 import { actualContinuousFixture } from "../../test/study-actual-fixture";
+import { resistanceAlgorithm } from "../../test/resistance-algorithm-fixture";
 
 const algorithm: Algorithm = { id: "future", name: "Stable service name", externalName: "Мой алгоритм", version: "1", description: "Metadata", enabled: false,
   params: { futureThreshold: "2.5", opaqueFixed: "kept" }, fields: [{ key: "futureThreshold", label: "Новый порог", type: "decimal", min: 0, max: 100, unit: "%", optimization: { enabledByDefault: true, values: ["1.5", "2.5"] } }] };
@@ -106,6 +107,47 @@ async function configure() {
   await waitFor(() => expect(dialog.getByRole("button", { name: "Сохранить параметры" })).toBeEnabled());
   return dialog;
 }
+
+it("restores native resistance config and saves its nested baseline, subset domains and separate profiles unchanged", async () => {
+  const original = globalThis.fetch;
+  const config: ContinuousConfig = { lookbackDays: 30, minSetupsPerDay: [0, 0.6, 4], minMeanExpectancy: 0.15, adaptiveEnabled: false,
+    study: { ...spec, algorithmId: resistanceAlgorithm.id, algorithmVersion: resistanceAlgorithm.version, algorithmParams: { ...resistanceAlgorithm.params, requireDivergence: false },
+      algorithmSearch: { requireDivergence: [false, true], "pivot.leftMinutes": [360, 720], "imbalance.timeframes": [["15m", "2h"], ["1w"]], divergenceTimeframes: [["2m", "1M"], ["1h"]] } } };
+  let current: ContinuousProcess = { algorithmId: resistanceAlgorithm.id, status: "stopped", configRevision: 1, config, activeStudyId: null, phase: null, error: null, slots: [] };
+  vi.stubGlobal("fetch", vi.fn((path: string, init?: RequestInit) => {
+    const json = (body: unknown) => Promise.resolve(new Response(JSON.stringify(body)));
+    if (path === "/v1/algorithms") return json({ algorithms: [resistanceAlgorithm] });
+    if (path.startsWith("/v1/continuous-studies?")) return json({ processes: [current] });
+    if (path.startsWith("/v1/adaptive-profiles?")) return json({ profiles: [], total: 0, offset: 0, limit: 50, limits: { totalProfiles: 50, runningProfiles: 30 }, blockedHandoffs: [] });
+    if (path === "/v1/adaptive-live/resistance_short/permission") return json({ algorithmId: resistanceAlgorithm.id, enabled: false });
+    if (path === "/v1/continuous-studies/resistance_short" && init?.method === "PUT") {
+      const body = JSON.parse(init.body as string) as ContinuousConfig;
+      requests.push({ path, method: "PUT", body }); current = { ...current, config: body, configRevision: 2 }; return json(current);
+    }
+    return original(path, init);
+  }));
+  render(<AlgorithmsPage />);
+  const button = await screen.findByRole("button", { name: "Настроить непрерывное исследование" });
+  await waitFor(() => expect(button).toBeEnabled()); fireEvent.click(button);
+  const controls = within(await screen.findByRole("dialog", { name: "Непрерывное исследование · Resistance short" }));
+  const save = controls.getByRole("button", { name: "Сохранить параметры" });
+  await waitFor(() => expect(save).toBeEnabled());
+  expect(controls.getByLabelText("Baseline: Require bearish divergence")).toHaveValue("false");
+  expect(controls.getByLabelText("Baseline: RSI length")).toHaveValue("14");
+  expect(controls.getByLabelText("Направление сделки")).toBeDisabled();
+  expect(controls.getByLabelText("Зрелость (фиксирована)")).toBeDisabled();
+  expect(controls.getByLabelText("Подбирать: Divergence timeframes (ANY)")).toBeChecked();
+  expect(controls.getByRole("checkbox", { name: "Значения: Divergence timeframes (ANY), набор 1: 2m" })).toBeChecked();
+  expect(controls.getByRole("checkbox", { name: "Значения: Divergence timeframes (ANY), набор 1: 1M" })).toBeChecked();
+  fireEvent.click(save);
+  await waitFor(() => expect(requests.some((request) => request.path === "/v1/continuous-studies/resistance_short" && request.method === "PUT")).toBe(true));
+  const payload = requests.find((request) => request.path === "/v1/continuous-studies/resistance_short" && request.method === "PUT")!.body as ContinuousConfig;
+  expect(payload.study.algorithmParams).toEqual(config.study.algorithmParams);
+  expect(payload.study.algorithmSearch).toEqual(config.study.algorithmSearch);
+  expect(payload.minSetupsPerDay).toEqual([0, 0.6, 4]);
+  expect(payload.study).not.toHaveProperty("minSetupsPerDay");
+  expect(payload.study).not.toHaveProperty("setupMaturity");
+});
 
 it("shows retained studies and standalone profiles when selecting the algorithm that owns them", async () => {
   const growth = { ...algorithm, id: "price_volume_spike", externalName: "Рост" };

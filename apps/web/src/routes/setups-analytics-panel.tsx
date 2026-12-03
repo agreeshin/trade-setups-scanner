@@ -15,6 +15,7 @@ import { Spinner } from "../components/ui/spinner";
 import { Switch } from "../components/ui/switch";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "../components/ui/table";
 import { fetchPlatform, PLATFORM_URL } from "../lib/platform-api";
+import { formatParameter } from "../lib/algorithm-parameters";
 import { effectiveTimezone, interfaceSettings, subscribeInterfaceSettings, zonedDateLabel, zonedDayStart } from "../lib/datetime-format";
 import { getOptimizationStudy, isTrendBlendLambda, type OptimizationStudy } from "../lib/optimization-api";
 import { useSharedAnalyticsSettings } from "../lib/analytics-settings-store";
@@ -313,7 +314,7 @@ function StudyDetailsDialog({ studyId, fields, meta, onClose }: { studyId: numbe
           <h4 className="font-medium">Полные параметры алгоритма</h4>
           {best === null
             ? <p className="mt-1 text-sm text-muted-foreground">Не сохранено</p>
-            : <dl className="mt-2 grid gap-2 text-sm sm:grid-cols-2">{Object.entries(best.params).map(([key, value]) => <div key={key} className="break-words"><dt className="text-muted-foreground">{paramFieldLabel(fields, key)}</dt><dd>{String(value)}</dd></div>)}</dl>}
+            : <dl className="mt-2 grid gap-2 text-sm sm:grid-cols-2">{Object.entries(best.params).map(([key, value]) => <div key={key} className="break-words"><dt className="text-muted-foreground">{paramFieldLabel(fields, key)}</dt><dd>{formatParameter(value)}</dd></div>)}</dl>}
         </div>
         <div>
           <h4 className="font-medium">Аналитические параметры</h4>

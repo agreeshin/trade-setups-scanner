@@ -2,6 +2,7 @@ import { apiFetch } from "./platform-api";
 import type { ForecastRecipe, TrendRecipe } from "./forecast-recipe";
 import type { ProbabilityForecast } from "./forecast-api";
 import { sameForecastRecipe } from "./forecast-api";
+import type { AlgorithmParams } from "./algorithm-parameters";
 
 export type TrendBendDays = "7" | "14" | "30" | "linear";
 export type TrendMode = "mean" | "forecast" | "blend";
@@ -77,7 +78,7 @@ export interface AnalyticsSet {
   label: string;
   algorithmId: string;
   algorithmVersion: string | null;
-  params: Record<string, string | number>;
+  params: AlgorithmParams;
   exchange: string;
   category: string;
   symbol: string | null;

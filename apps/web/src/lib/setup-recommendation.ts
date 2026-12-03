@@ -1,4 +1,5 @@
 import { effectiveTimezone } from "./datetime-format";
+import type { AlgorithmParams } from "./algorithm-parameters";
 
 export type ExpectancyUnavailableReason = "missing_selected_cell" | "missing_selected_mean" | "missing_matrix_mean" | "missing_frozen_outcomes"
   | "unproven_outcome_provenance" | "incomplete_outcome_history" | "no_closed_outcomes" | "insufficient_finite_days";
@@ -29,7 +30,7 @@ export interface AdaptiveRecommendation {
   ownerId: string;
   clusterEnabled: boolean;
   clusterGapMinutes: number | null;
-  params: Record<string, string | number>;
+  params: AlgorithmParams;
   provenance: { algorithmId: string; algorithmVersion: string; optimizerVersion: string; seed: number; snapshotHash: string; capturedAt: string; fromUnix: number; toUnix: number; observationCutoff: number };
   rawSignalAt?: number;
   expectancy?: AdaptiveExpectancySnapshot | null;

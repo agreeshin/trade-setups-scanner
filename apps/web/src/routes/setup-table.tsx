@@ -8,6 +8,7 @@ import { EmptyState } from "../components/ui/empty-state";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "../components/ui/table";
 import { formatSetupRecommendation } from "../lib/setup-recommendation";
 import { interfaceSettings, subscribeInterfaceSettings } from "../lib/datetime-format";
+import { formatParameter } from "../lib/algorithm-parameters";
 import { SetupRecommendationDialog, SetupRecommendationPreview, type SelectedSetupRecommendation } from "./setup-recommendation-preview";
 
 const riskText = (value: number | null): string => value === null ? "—" : `${value >= 0 ? "+" : ""}${value.toFixed(2)} R`;
@@ -35,7 +36,7 @@ export function SetupSavedDetails({ setup, showOutcome }: { setup: SetupRow; sho
       <div><dt className="text-muted-foreground">Рассчитано</dt><dd className="tabular-nums">{localTime(outcome.evaluatedAtUnix)}</dd></div>
       <div><dt className="text-muted-foreground">Данные учтены по</dt><dd className="tabular-nums">{localTime(outcome.observedThroughUnix)}</dd></div>
     </dl></div>}
-    {setup.params !== undefined && <div className="mt-3"><h3 className="text-xs font-medium">Параметры алгоритма</h3><dl className="mt-1 grid gap-1">{Object.entries(setup.params).map(([key, value]) => <div key={key} className="break-words"><dt className="text-muted-foreground">{key}</dt><dd>{value}</dd></div>)}</dl></div>}
+    {setup.params !== undefined && <div className="mt-3"><h3 className="text-xs font-medium">Параметры алгоритма</h3><dl className="mt-1 grid gap-1">{Object.entries(setup.params).map(([key, value]) => <div key={key} className="break-words"><dt className="text-muted-foreground">{key}</dt><dd>{formatParameter(value)}</dd></div>)}</dl></div>}
   </div>;
 }
 

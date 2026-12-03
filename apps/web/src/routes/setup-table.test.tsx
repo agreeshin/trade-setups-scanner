@@ -9,11 +9,20 @@ import { applyInterfaceSettings } from "../lib/datetime-format";
 import type { AdaptiveExpectancySnapshot, AdaptiveRecommendation } from "../lib/setup-recommendation";
 import { RouteActiveContext } from "./route-active";
 import type { SetupTradeOutcome } from "../lib/setup-outcomes-api";
+import { resistanceAlgorithm } from "../../test/resistance-algorithm-fixture";
 
 afterEach(() => { cleanup(); vi.useRealTimers(); vi.restoreAllMocks(); vi.unstubAllGlobals(); applyInterfaceSettings({ timezone: "auto" }); });
 const setup: SetupRow = { exchange: "bybit", category: "linear", symbol: "BTCUSDT", algorithmId: "price_volume_spike", openTimeUnix: 100, closeTimeUnix: 200, closePrice: "100" };
 const tradeOutcome: SetupTradeOutcome = { status: "tp", entryTimeUnix: 200, entryPrice: 100, gateThreshold: null, tpPrice: 110, slPrice: 95, closeTimeUnix: Date.parse("2026-11-19T23:30:00Z") / 1000, closePrice: 0.00007421, riskReturn: 2, evaluatedAtUnix: 1795125600, observedThroughUnix: 1795125540, isFinal: true };
 const render = (ui: ReactElement) => renderTest(ui, { wrapper: MemoryRouter });
+
+it("renders a nested resistance snapshot including false without blocking the published chart link", async () => {
+  render(<SetupTable setups={[{ ...setup, id: 41, algorithmId: resistanceAlgorithm.id, params: { ...resistanceAlgorithm.params, requireDivergence: false } }]} />);
+  await userEvent.click(screen.getByText("Подробности BTCUSDT"));
+  expect(screen.getByText(JSON.stringify(resistanceAlgorithm.params.pivot))).toBeVisible();
+  expect(screen.getByText("false")).toBeVisible();
+  expect(screen.getByRole("link", { name: "График BTCUSDT" })).toHaveAttribute("href", "/chart?setupId=41");
+});
 
 it("links every saved algorithm to the internal chart by identity without requiring causes, a recommendation or an outcome", () => {
   const fetch = vi.fn(); vi.stubGlobal("fetch", fetch);

@@ -15,6 +15,7 @@ import { Select } from "../components/ui/select";
 import { Separator } from "../components/ui/separator";
 import { Spinner } from "../components/ui/spinner";
 import { parameterLabels } from "../lib/parameter-labels";
+import { formatParameter } from "../lib/algorithm-parameters";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "../components/ui/table";
 import {
   clearAnalyticsCache,
@@ -1088,7 +1089,7 @@ export function AnalyticsPage() {
                 {Object.entries(activeSet.params).map(([key, value]) => (
                   <div key={key} className="break-words">
                     <dt className="text-muted-foreground">{parameterLabels[key] ?? key}</dt>
-                    <dd>{value}</dd>
+                    <dd>{formatParameter(value)}</dd>
                   </div>
                 ))}
               </dl>

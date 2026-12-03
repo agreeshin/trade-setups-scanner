@@ -1,0 +1,61 @@
+import { expect, it } from "vitest";
+import { resistanceAlgorithm } from "../../test/resistance-algorithm-fixture";
+import { formatParameter, getParameter, parameterText, parseParameter, parseParameterChoices, setParameter, unlistedParameters, type ParameterField } from "./algorithm-parameters";
+
+const field = (key: string): ParameterField => resistanceAlgorithm.fields.find((item) => item.key === key)!;
+it("reads all16 real nested leaves and preserves saved objects when assigning through pointers", () => {
+  expect(resistanceAlgorithm.fields).toHaveLength(16);
+  for (const descriptor of resistanceAlgorithm.fields) expect(getParameter(resistanceAlgorithm.params, descriptor)).toEqual(descriptor.default);
+  const updated = setParameter(resistanceAlgorithm.params, field("pivot.leftMinutes"), 1440);
+  expect(updated.pivot).toEqual({ leftMinutes: 1440, rightMinutes: 720, confirmationMinutes: 60 });
+  expect(updated.imbalance).toBe(resistanceAlgorithm.params.imbalance);
+  expect(Object.hasOwn(updated, "pivot.leftMinutes")).toBe(false);
+  expect(getParameter(resistanceAlgorithm.params, field("pivot.leftMinutes"))).toBe(720);
+  expect(unlistedParameters(resistanceAlgorithm.params, resistanceAlgorithm.fields)).toEqual([]);
+});
+it("uses metadata pointers rather than interpreting dotted search keys as parameter paths", () => {
+  const descriptor = { ...field("pivot.leftMinutes"), key: "other.search.key" };
+  expect(getParameter(resistanceAlgorithm.params, descriptor)).toBe(720);
+  expect(setParameter(resistanceAlgorithm.params, descriptor, 360).pivot).toMatchObject({ leftMinutes: 360 });
+  const legacy = { ...descriptor }; delete legacy.pointer;
+  expect(setParameter({}, legacy, 7)).toEqual({ "other.search.key": 7 });
+  expect(() => setParameter({}, { ...descriptor, pointer: "/__proto__/polluted" }, 1)).toThrow("Invalid parameter path");
+});
+it("preserves false, zero and supplied defaults, never treating them as missing", () => {
+  expect(getParameter({ requireDivergence: false }, field("requireDivergence"))).toBe(false);
+  expect(getParameter({ cooldownMinutes: 0 }, field("cooldownMinutes"))).toBe(0);
+  expect(getParameter({}, field("requireDivergence"))).toBe(true);
+  expect(parseParameter(field("requireDivergence"), "false")).toBe(false);
+  expect(parseParameterChoices(field("requireDivergence"), "false, true")).toEqual([false, true]);
+});
+it("emits numeric JSON for resistance decimals while retaining exact legacy decimal strings", () => {
+  const decimal = field("approachDistancePct");
+  expect(parseParameter(decimal, "1.00000001")).toBe(1.00000001);
+  expect(parseParameter(decimal, "1e-8")).toBe(0.00000001);
+  expect(parseParameter(decimal, "1000e-9")).toBe(0.000001);
+  expect(parseParameter(decimal, "10000.00000000")).toBe(10000);
+  const legacy = { ...decimal }; delete legacy.wireType; delete legacy.step;
+  expect(parseParameter(legacy, "1.00000000000000001")).toBe("1.00000000000000001");
+  for (const raw of ["1.000000001", "1.00000000000000001", "0.000000001", "0x10", "Infinity", "", "10000.00000001"]) expect(() => parseParameter(decimal, raw)).toThrow();
+});
+it("validates each native TF subset against its own producer options and canonicalizes order", () => {
+  const imbalance = field("imbalance.timeframes");
+  const divergence = field("divergenceTimeframes");
+  expect(imbalance.options).toHaveLength(7); expect(divergence.options).toHaveLength(12);
+  expect(parseParameterChoices(imbalance, '[["2h","15m"],["1w"]]')).toEqual([["15m", "2h"], ["1w"]]);
+  expect(parseParameter(divergence, '["1M","2m"]')).toEqual(["2m", "1M"]);
+  expect(parseParameterChoices(imbalance, '[["4h","1h"],["1h","4h"]]')).toEqual([["1h", "4h"]]);
+  for (const raw of ['[]', '["1m"]', '["1h","1h"]', '["1M"]', '[true]', '"1h"']) expect(() => parseParameter(imbalance, raw)).toThrow();
+  for (const raw of ['[]', '["1h","4h"]', '[["1h"],[]]']) expect(() => parseParameterChoices(imbalance, raw)).toThrow();
+});
+it("applies producer per-axis budgets without limiting the product to64", () => {
+  expect(parseParameterChoices(field("minScore"), Array.from({ length: 64 }, (_, index) => String(index + 1)).join(","))).toHaveLength(64);
+  expect(() => parseParameterChoices(field("minScore"), Array.from({ length: 65 }, (_, index) => String(index + 1)).join(","))).toThrow("64");
+  expect(() => parseParameterChoices(field("minScore"), "1".repeat(8193))).toThrow("домен слишком длинный");
+});
+it("formats nested snapshots and booleans as bounded text, not React objects or hidden false", () => {
+  expect(parameterText(["2m", "1M"])).toBe('["2m","1M"]');
+  expect(formatParameter({ leftMinutes: 720, enabled: false })).toBe('{"leftMinutes":720,"enabled":false}');
+  expect(formatParameter(false)).toBe("false");
+  expect(formatParameter("x".repeat(3000))).toHaveLength(2063);
+});

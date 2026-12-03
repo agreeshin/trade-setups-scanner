@@ -20,6 +20,8 @@ import { useContinuousStudy } from "./use-continuous-study";
 import { useAdaptiveProfiles } from "./use-adaptive-profiles";
 import { AdaptiveLive, AdaptiveProfiles, ContinuousControls, ContinuousResearch } from "./continuous-study";
 import { ContinuousHistoryCleanup } from "./continuous-history-cleanup";
+import { getParameter, parameterText, parseParameter, setParameter } from "../lib/algorithm-parameters";
+import { ParameterInput } from "../components/algorithm-parameter-input";
 
 const groups = [
   { title: "Цена и объём", keys: ["priceGrowthPct", "priceDropPct", "windowMinutes", "volumeMultiplier"] },
@@ -44,7 +46,7 @@ function AlgorithmForm({ algorithm, optimization, onSaved, onActivity, continuou
   useEffect(() => { onActivity(algorithm.id, continuousActive); }, [algorithm.id, continuousActive, onActivity]);
   useEffect(() => { if (adaptiveSaved !== undefined) onSaved(algorithm.id, { adaptiveEnabled: adaptiveSaved }); }, [adaptiveSaved, algorithm.id, onSaved]);
   useEffect(() => { if (continuous.revision > 0) refreshOptimization(); }, [continuous.revision, refreshOptimization]);
-  const [params, setParams] = useState(algorithm.params);
+  const [params, setParams] = useState(() => Object.fromEntries(algorithm.fields.map((field) => [field.key, parameterText(getParameter(algorithm.params, field))])));
   const [baseline, setBaseline] = useState(algorithm.params);
   const optimizerAlgorithm = useMemo(() => ({ ...algorithm, params: baseline }), [algorithm, baseline]);
   const [optimizationOpen, setOptimizationOpen] = useState(false);
@@ -71,16 +73,9 @@ function AlgorithmForm({ algorithm, optimization, onSaved, onActivity, continuou
     event.preventDefault();
     setError(null);
     setSaved(false);
-    const values = { ...params };
-    for (const field of algorithm.fields) {
-      const raw = String(params[field.key] ?? "");
-      const number = Number(raw);
-      if (!raw.trim() || !Number.isFinite(number) || number < field.min || number > field.max || (field.type === "integer" && !Number.isInteger(number))) {
-        setError(`Проверьте поле «${field.label}»: от ${field.min} до ${field.max} ${field.unit}.`);
-        return;
-      }
-      values[field.key] = field.type === "integer" ? number : raw;
-    }
+    let values = baseline;
+    try { for (const field of algorithm.fields) values = setParameter(values, field, parseParameter(field, params[field.key] ?? "")); }
+    catch (cause) { setError(errorText(cause)); return; }
     setBusy(true);
     try {
       await writePlatform(`/v1/algorithms/${encodeURIComponent(algorithm.id)}`, { params: values, enabled });
@@ -126,12 +121,12 @@ function AlgorithmForm({ algorithm, optimization, onSaved, onActivity, continuou
     <TabsContent value="constant" forceMount hidden={liveMode !== "constant"} className="mt-0 min-w-0">
     <section className="grid min-w-0 gap-4">
     <div className="flex items-center justify-center gap-2 text-center"><h4 className="font-semibold">Live-сканирование с постоянными параметрами</h4>
-    <InfoNote>Порог цены задаётся в процентах — рост или падение, зависит от алгоритма; окно в минутах. Множитель объёма 3 означает 3× (300% базового объёма). Изменения общие для live и новых исторических запусков; завершённые запуски сохраняют свой снимок параметров.</InfoNote></div>
+    <InfoNote>{algorithm.id === "resistance_short" ? "Сопротивления и медвежья дивергенция рассчитываются сервером. Направление алгоритма фиксировано: SHORT. " : "Порог цены задаётся в процентах — рост или падение, зависит от алгоритма; окно в минутах. Множитель объёма 3 означает 3× (300% базового объёма). "}Изменения общие для live и новых исторических запусков; завершённые запуски сохраняют свой снимок параметров.</InfoNote></div>
     <label className="flex items-center gap-2 text-sm"><Checkbox checked={enabled} onCheckedChange={(checked) => { setEnabled(checked === true); setSaved(false); }} />Включён для live-сканирования</label>
-    {fieldGroups.map((group) => <fieldset key={group.title} className="grid gap-3 sm:grid-cols-2">
+    {fieldGroups.filter((group) => algorithm.fields.some((field) => group.keys.includes(field.key))).map((group) => <fieldset key={group.title} className="grid gap-3 sm:grid-cols-2">
       <legend className="mb-2 font-medium">{group.title}</legend>
-      {algorithm.fields.filter((field) => group.keys.includes(field.key)).map((field) => <Field key={field.key} label={`${field.label} (${field.unit})`}>
-        {(control) => <Input type="number" required min={field.min} max={field.max} step={field.type === "integer" ? "1" : "any"} value={params[field.key] ?? ""} onChange={(event) => { setParams({ ...params, [field.key]: event.target.value }); setSaved(false); }} {...control} />}
+      {algorithm.fields.filter((field) => group.keys.includes(field.key)).map((field) => <Field key={field.key} label={`${field.label}${field.unit ? ` (${field.unit})` : ""}`}>
+        {(control) => <ParameterInput {...control} field={field} numeric label={`${field.label}${field.unit ? ` (${field.unit})` : ""}`} value={params[field.key] ?? ""} onChange={(value) => { setParams({ ...params, [field.key]: value }); setSaved(false); }} />}
       </Field>)}
     </fieldset>)}
     {error && <Alert variant="destructive" role="alert">{error}</Alert>}

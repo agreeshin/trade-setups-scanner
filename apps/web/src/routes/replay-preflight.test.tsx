@@ -4,6 +4,7 @@ import { MemoryRouter } from "react-router";
 import { afterEach, expect, it, vi } from "vitest";
 import { RunsPage } from "./runs-page";
 import { ReplayPreflight, type PreflightResponse } from "./replay-preflight";
+import { resistanceAlgorithm } from "../../test/resistance-algorithm-fixture";
 
 afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
 const identity = { exchange: "bybit", category: "linear", symbol: "BTCUSDT" };
@@ -30,6 +31,14 @@ async function openForm() {
   render(<MemoryRouter><RunsPage /></MemoryRouter>);
   await waitFor(() => expect(screen.getByRole("button", { name: "Проверить данные" })).toBeEnabled());
 }
+it("renders nested resistance preflight parameters without flattening native false or timeframe sets", async () => {
+  const request: PreflightResponse["request"] = { ...preview.request, algorithmId: resistanceAlgorithm.id, params: { ...resistanceAlgorithm.params, requireDivergence: false } };
+  render(<ReplayPreflight preview={{ ...preview, request }} />);
+  await userEvent.click(screen.getByText("Снимок параметров для подтверждения"));
+  expect(screen.getByText(JSON.stringify(resistanceAlgorithm.params.imbalance))).toBeVisible();
+  expect(screen.getByText("false")).toBeVisible();
+  expect(request.params.divergenceTimeframes).toEqual(["1h"]);
+});
 it("checks cache offline using persisted identities and launches only the exact confirmed snapshot", async () => {
   const { writes } = mockApi({ offline: true });
   await openForm();

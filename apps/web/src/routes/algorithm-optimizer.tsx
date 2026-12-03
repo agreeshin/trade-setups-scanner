@@ -53,7 +53,7 @@ function OptimizerForm({ algorithm, controller, onStarted }: { algorithm: Algori
       const restored = restoreOptimizationDraft(rawDraft, algorithm.fields, ANALYTICS_SEARCH_FIELDS, fallbackScope, fallbackAlgorithmDomains, fallbackAnalyticsDomains);
       storedDraft.current = restored;
       setCatalog(items);
-      setScope(restored ? applyOptimizationDraftScope(fallbackScope, restored, "manual") : fallbackScope);
+      setScope(restored ? applyOptimizationDraftScope(fallbackScope, restored, "manual", algorithm.id) : fallbackScope);
       setAlgorithmDomains(restored?.shared.algorithmDomains ?? fallbackAlgorithmDomains);
       setAnalyticsDomains(restored?.shared.analyticsDomains ?? fallbackAnalyticsDomains);
       setLoadError(null); setReady(true);

@@ -12,6 +12,7 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from ".
 import { effectiveTimezone, formatIsoDateTime, formatUnix } from "../lib/datetime-format";
 import { canPauseStudy, canPlayStudy, canStopStudy, isActiveStudy, isContinuousStudy, type OptimizationStudy, type OptimizationStudyAction } from "../lib/optimization-api";
 import { parameterLabels } from "../lib/parameter-labels";
+import { formatParameter } from "../lib/algorithm-parameters";
 import { forecastRecipeLabel } from "../lib/forecast-recipe";
 import type { Algorithm } from "./platform-controls";
 import type { OptimizationController } from "./use-optimization-studies";
@@ -199,7 +200,7 @@ export function OptimizationResults({ study, algorithm, controller, onNew }: { s
         <dl className="grid gap-2 text-sm sm:grid-cols-2">{Object.entries(best.params).map(([key, value]) => {
           const field = algorithm.fields.find((item) => item.key === key);
           const label = field ? `${field.label} (${field.unit})` : parameterLabels[key] ?? key;
-          return <div key={key} className="break-words"><dt className="text-muted-foreground">{label}</dt><dd>{String(value)}</dd></div>;
+          return <div key={key} className="break-words"><dt className="text-muted-foreground">{label}</dt><dd>{formatParameter(value)}</dd></div>;
         })}</dl>
         <h4 className="font-medium">Эффективная аналитика</h4>
         <dl className="grid gap-2 text-sm sm:grid-cols-2">{Object.entries({ ...best.analytics, setupMaturity: best.analytics.clusterEnabled ? spec.setupMaturity : null, horizonMinutes: spec.horizonMinutes }).map(([key, value]) => <div key={key}><dt className="text-muted-foreground">{analyticsLabels[key] ?? key}</dt><dd>{String(key === "clusterGapMinutes" && typeof value === "number" ? value / 60 : value)}</dd></div>)}</dl>

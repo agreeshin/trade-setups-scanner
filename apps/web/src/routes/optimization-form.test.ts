@@ -2,6 +2,10 @@ import { describe, expect, it } from "vitest";
 import type { Algorithm } from "./platform-controls";
 import { ANALYTICS_BASELINE, ANALYTICS_SEARCH_FIELDS, buildContinuousConfig, buildOptimizationSpec, DEFAULT_AXIS, initialDomains, initialScope, parseAxis, type ScopeDraft } from "./optimization-form";
 import { initialForecastRecipeDraft } from "../lib/forecast-recipe";
+import { resistanceAlgorithm } from "../../test/resistance-algorithm-fixture";
+import { getParameter, parameterText } from "../lib/algorithm-parameters";
+import { restoreDomains } from "./optimization-form";
+import { applyOptimizationDraftScope, createOptimizationDraft, restoreOptimizationDraft } from "./optimization-draft";
 
 const algorithm: Algorithm = {
   id: "unknown", version: "1", enabled: true, name: "Unknown", description: "",
@@ -172,5 +176,66 @@ describe("bounded finite inputs", () => {
     expect(() => build({ slLevels: "0" })).toThrow("SL");
     expect(() => parseAxis(Array.from({ length: 65 }, (_, i) => String(i + 1)).join(","), "SL")).toThrow("64");
     expect(() => parseAxis("4, 4.0", "SL")).toThrow("уникальных");
+  });
+});
+
+describe("resistance metadata and shared draft", () => {
+  function domains() {
+    const result = initialDomains(resistanceAlgorithm.fields, resistanceAlgorithm.params);
+    for (const descriptor of resistanceAlgorithm.fields) result[descriptor.key]!.search = true;
+    result.requireDivergence!.baseline = "false";
+    return result;
+  }
+  const analytics = () => initialDomains(ANALYTICS_SEARCH_FIELDS, { ...ANALYTICS_BASELINE });
+  it("submits all16 nested effective leaves and native dotted domains identically in manual and continuous", () => {
+    const values = domains();
+    values["pivot.leftMinutes"]!.baseline = "1440";
+    values["imbalance.timeframes"]!.baseline = '["2h","15m"]';
+    values.divergenceTimeframes!.baseline = '["1M","2m"]';
+    const manual = buildOptimizationSpec(resistanceAlgorithm, scope, catalog, values, analytics());
+    const continuous = buildContinuousConfig(resistanceAlgorithm, scope, catalog, values, analytics(), { lookbackDays: "30", minSetupsPerDay: "0,4", minMeanExpectancy: "0.15", adaptiveEnabled: false });
+    expect(manual.algorithmParams).toEqual({ ...resistanceAlgorithm.params, requireDivergence: false,
+      pivot: { leftMinutes: 1440, rightMinutes: 720, confirmationMinutes: 60 },
+      imbalance: { timeframes: ["15m", "2h"], minWidthPercent: 1 }, divergenceTimeframes: ["2m", "1M"] });
+    expect(continuous.study.algorithmParams).toEqual(manual.algorithmParams);
+    expect(continuous.study.algorithmSearch).toEqual(manual.algorithmSearch);
+    expect(Object.keys(manual.algorithmSearch)).toHaveLength(16);
+    for (const descriptor of resistanceAlgorithm.fields) expect(manual.algorithmSearch[descriptor.key]).toEqual(descriptor.optimization!.values);
+    expect(manual.algorithmSearch.requireDivergence).toEqual([false, true]);
+    expect(manual.algorithmSearch["imbalance.timeframes"]).toEqual([["15m", "2h"], ["1h"], ["1h", "4h", "1d", "1w"]]);
+    expect(Object.hasOwn(manual.algorithmParams, "pivot.leftMinutes")).toBe(false);
+    expect(manual.algorithmParams).not.toHaveProperty("maxGapPercent");
+    expect(manual.analyticsSearch.priceChangePct).toEqual([null, 0, 1]);
+    expect(continuous.minSetupsPerDay).toEqual([0, 4]);
+    expect(continuous.study).not.toHaveProperty("minSetupsPerDay");
+    expect(JSON.stringify(manual)).toContain('"requireDivergence":false');
+    expect(resistanceAlgorithm.params.requireDivergence).toBe(true);
+  });
+  it("does not materialize the product or cap it at64 while all16 fields remain independently editable", () => {
+    const values = domains();
+    values.minScore!.values = Array.from({ length: 64 }, (_, index) => String(index + 1)).join(",");
+    const result = buildOptimizationSpec(resistanceAlgorithm, scope, catalog, values, analytics());
+    expect(result.algorithmSearch.minScore).toHaveLength(64);
+    expect(Object.values(result.algorithmSearch).flat()).toHaveLength(109);
+    expect(result).not.toHaveProperty("candidates");
+  });
+  it("roundtrips native saved config and v1 shared drafts without losing false, subsets or dormant divergence domains", () => {
+    const values = domains();
+    const result = buildOptimizationSpec(resistanceAlgorithm, scope, catalog, values, analytics());
+    const restoredValues = restoreDomains(resistanceAlgorithm.fields, result.algorithmParams, result.algorithmSearch);
+    for (const descriptor of resistanceAlgorithm.fields) expect(restoredValues[descriptor.key]!.baseline).toBe(parameterText(getParameter(result.algorithmParams, descriptor)));
+    const draft = createOptimizationDraft({ ...scope, direction: "long" }, restoredValues, analytics(), null, { manual: { from: scope.from, to: scope.to, setupMaturity: "0.5", minSetupsPerDay: "0.6" } });
+    const restored = restoreOptimizationDraft(JSON.parse(JSON.stringify(draft)), resistanceAlgorithm.fields, ANALYTICS_SEARCH_FIELDS, scope, values, analytics())!;
+    expect(restored.version).toBe(1);
+    expect(restored.shared.algorithmDomains).toEqual(restoredValues);
+    expect(restored.shared.algorithmDomains["divergence.length"]!.search).toBe(true);
+    expect(JSON.parse(restored.shared.algorithmDomains.divergenceTimeframes!.values)).toEqual([["1h"], ["2m", "1M"], ["1h", "4h"]]);
+    expect(applyOptimizationDraftScope(scope, restored, "continuous", resistanceAlgorithm.id)).toMatchObject({ direction: "short", setupMaturity: "0" });
+    expect(applyOptimizationDraftScope(scope, restored, "manual", "other_algorithm")).toMatchObject({ direction: "long", minSetupsPerDay: "0.6" });
+  });
+  it("rejects LONG in both builders without adding an algorithm allowlist or locking older algorithms", () => {
+    expect(() => buildOptimizationSpec(resistanceAlgorithm, { ...scope, direction: "long" }, catalog, domains(), analytics())).toThrow("только SHORT");
+    expect(() => buildContinuousConfig(resistanceAlgorithm, { ...scope, direction: "long" }, catalog, domains(), analytics(), { lookbackDays: "30", minSetupsPerDay: "4", minMeanExpectancy: "0.15", adaptiveEnabled: false })).toThrow("только SHORT");
+    expect(build({ direction: "long" }).direction).toBe("long");
   });
 });

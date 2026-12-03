@@ -5,11 +5,12 @@ import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, Di
 import { formatIsoDateTime } from "../lib/datetime-format";
 import { localTime, localTimezoneLabel } from "./platform-controls";
 import { qualityLabel, type ReplayQuality } from "./replay-quality";
+import { formatParameter, type AlgorithmParams } from "../lib/algorithm-parameters";
 
 export interface ReplayInstrument { exchange: string; category: string; symbol: string }
 export interface PreflightResponse {
   checkedAt: string; algorithmVersion: string; requiredHistoryMinutes: number; canRun: boolean;
-  request: { instruments: ReplayInstrument[]; fromUnix: number; toUnix: number; algorithmId: string; algorithmVersion: string; params: Record<string, string | number>; async: true };
+  request: { instruments: ReplayInstrument[]; fromUnix: number; toUnix: number; algorithmId: string; algorithmVersion: string; params: AlgorithmParams; async: true };
   results: (ReplayInstrument & {
     cacheHit: boolean; status: "cached" | "ready" | "unavailable" | "not_found";
     computedAt?: string; quality?: ReplayQuality | null; setupCount?: number; error?: string;
@@ -23,7 +24,7 @@ export function ReplayPreflight({ preview }: { preview: PreflightResponse }) {
     <InfoNote>Это снимок на момент проверки. Кеш и покрытие могут измениться до исполнения; исполнитель повторно проверяет кеш. Покрытие минут не гарантирует пригодность по допускам алгоритма. Частичный расчёт по имеющимся данным разрешён; история автоматически не догружается.</InfoNote></div>
     <p className="text-sm">Проверено: {formatIsoDateTime(preview.checkedAt)}. Версия алгоритма: {preview.algorithmVersion}. Требуемая история: {preview.requiredHistoryMinutes} мин.</p>
     <p className="text-sm">Период расчёта: {localTime(preview.request.fromUnix)} – {localTime(preview.request.toUnix)} ({localTimezoneLabel()}).</p>
-    <details><summary className="cursor-pointer">Снимок параметров для подтверждения</summary><dl className="mt-2 grid gap-2 text-sm sm:grid-cols-2">{Object.entries(preview.request.params).map(([key, value]) => <div key={key}><dt className="break-words text-muted-foreground">{key}</dt><dd>{value}</dd></div>)}</dl></details>
+    <details><summary className="cursor-pointer">Снимок параметров для подтверждения</summary><dl className="mt-2 grid gap-2 text-sm sm:grid-cols-2">{Object.entries(preview.request.params).map(([key, value]) => <div key={key}><dt className="break-words text-muted-foreground">{key}</dt><dd>{formatParameter(value)}</dd></div>)}</dl></details>
     {preview.results.length > 0 && <Dialog>
       <DialogTrigger asChild><Button variant="outline" className="h-auto whitespace-normal py-2 text-left">Показать проверенные наборы свечей</Button></DialogTrigger>
       <DialogContent className="max-w-2xl">

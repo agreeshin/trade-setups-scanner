@@ -2,6 +2,7 @@ import { effectiveTimezone, formatUnix, parseZonedDateTimeInput, zonedDateTimeIn
 import { apiFetch } from "../lib/platform-api";
 import type { AdaptiveRecommendation } from "../lib/setup-recommendation";
 import type { SetupTradeOutcome } from "../lib/setup-outcomes-api";
+import type { AlgorithmParams, ParameterField } from "../lib/algorithm-parameters";
 
 export interface Algorithm {
   id: string;
@@ -10,8 +11,8 @@ export interface Algorithm {
   version: string;
   description: string;
   enabled: boolean;
-  params: Record<string, string | number>;
-  fields: { key: string; label: string; type: "decimal" | "integer"; min: number; max: number; unit: string; optimization?: { enabledByDefault: boolean; values: (string | number)[] } }[];
+  params: AlgorithmParams;
+  fields: ParameterField[];
 }
 
 export const algorithmDisplayName = (algorithm: Pick<Algorithm, "name" | "externalName">): string => algorithm.externalName ?? algorithm.name;
@@ -29,7 +30,7 @@ export interface SetupRow {
   recommendation?: AdaptiveRecommendation | null;
   tradeOutcome?: SetupTradeOutcome | null;
   algorithmVersion?: string;
-  params?: Record<string, string | number>;
+  params?: AlgorithmParams;
   details?: {
     growthPct: string | null;
     volumeLongRatio: string | null;

@@ -2,6 +2,7 @@ import { apiFetch } from "./platform-api";
 import { parseStudyActualSummary, type StudyActualSummary } from "./study-actual-api";
 import { parseCurrentStudyPresentation, type CurrentStudyPresentation } from "./study-presentation-api";
 import type { ForecastRecipe } from "./forecast-recipe";
+import type { AlgorithmParams, ParameterValue } from "./algorithm-parameters";
 import type { TrendBendDays, TrendMode as AnalyticsTrendMode } from "./analytics-api";
 export type StudyTrendMode = AnalyticsTrendMode | "blend";
 export function isTrendBlendLambda(value: unknown): value is number {
@@ -18,8 +19,8 @@ export interface OptimizationAnalytics {
 export interface OptimizationSpec {
   algorithmId: string;
   algorithmVersion: string;
-  algorithmParams: Record<string, string | number>;
-  algorithmSearch: Record<string, (string | number)[]>;
+  algorithmParams: AlgorithmParams;
+  algorithmSearch: Record<string, ParameterValue[]>;
   analyticsParams: OptimizationAnalytics;
   analyticsSearch: Partial<{ [K in keyof OptimizationAnalytics]: OptimizationAnalytics[K][] }>;
   instruments: { exchange: string; category: string; symbol: string }[];
@@ -68,7 +69,7 @@ export interface OptimizationBest {
   forecast?: ForecastRecipe;
   observationCutoff?: number;
   partial: boolean;
-  params: Record<string, string | number>;
+  params: AlgorithmParams;
   analytics: Omit<OptimizationAnalytics, "clusterGapMinutes"> & { clusterGapMinutes: number | null; setupMaturity?: number | null; horizonMinutes?: number };
   matrix: OptimizationMatrixCell[];
   support?: {

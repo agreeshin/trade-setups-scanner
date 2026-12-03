@@ -13,6 +13,7 @@ import { Select } from "../components/ui/select";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "../components/ui/table";
 import { apiFetch, fetchPlatform, type PlatformState } from "../lib/platform-api";
 import { parameterLabels } from "../lib/parameter-labels";
+import { formatParameter, type AlgorithmParams } from "../lib/algorithm-parameters";
 import { endOfRangeDateChange, errorText, localDateInput, localTime, localTimezoneLabel, replayRange, savePreference, utcMidnightOnDateChange, writePlatform, type Algorithm, type SetupRow } from "./platform-controls";
 import { SetupTable } from "./setup-table";
 import { InstrumentPicker, type CatalogInstrument } from "./instrument-picker";
@@ -33,7 +34,7 @@ interface RunRow {
   fromUnix: number;
   toUnix: number;
   createdAt: string;
-  params: Record<string, string | number>;
+  params: AlgorithmParams;
   quality?: ReplayQuality | null;
   qualityComputedAt?: string | null;
   qualitySourceRunId?: number | null;
@@ -70,7 +71,7 @@ function RunResultPage({ id, isBatch, offset, revision, onPage, qualityPanel, on
     {state.kind === "ready" && <>
       <p className="mt-2 break-words text-sm">{state.data.run.name} · {state.data.run.symbol} · {state.data.run.algorithmId} · {state.data.run.algorithmVersion} · {state.data.run.status}</p>
       <p className="text-sm text-muted-foreground">{localTime(state.data.run.fromUnix)} – {localTime(state.data.run.toUnix)} ({localTimezoneLabel()})</p>
-      <details className="mt-3"><summary className="cursor-pointer font-medium">Снимок параметров запуска</summary><dl className="mt-2 grid gap-2 text-sm sm:grid-cols-2">{Object.entries(state.data.run.params).map(([key, value]) => <div key={key} className="break-words"><dt className="text-muted-foreground">{parameterLabels[key] ?? key}</dt><dd>{value}</dd></div>)}</dl></details>
+      <details className="mt-3"><summary className="cursor-pointer font-medium">Снимок параметров запуска</summary><dl className="mt-2 grid gap-2 text-sm sm:grid-cols-2">{Object.entries(state.data.run.params).map(([key, value]) => <div key={key} className="break-words"><dt className="text-muted-foreground">{parameterLabels[key] ?? key}</dt><dd>{formatParameter(value)}</dd></div>)}</dl></details>
       {state.data.run.error && <Alert variant="destructive" role="alert">{state.data.run.error}</Alert>}
       {!isBatch && <ReplayQualitySummary run={state.data.run} panel={qualityPanel} onPanel={onQualityPanel} revision={revision} />}
       {state.data.total === 0 ? <EmptyReplayResult quality={state.data.run.quality} /> : <SetupTable setups={state.data.setups.slice(0, 100)} />}

@@ -1,16 +1,13 @@
-import { isTrendBlendLambda, type OptimizationAnalytics, type OptimizationSpec, type OptimizationValue, type StudyTrendMode } from "../lib/optimization-api";
+import { isTrendBlendLambda, type OptimizationAnalytics, type OptimizationSpec, type StudyTrendMode } from "../lib/optimization-api";
 import { isContinuousLookbackDays, MAX_CONTINUOUS_THRESHOLDS, type ContinuousConfig, type ContinuousStudySpec } from "../lib/continuous-api";
 import type { Algorithm } from "./platform-controls";
 import { replayRange } from "./platform-controls";
 import type { CatalogInstrument } from "./instrument-picker";
 import type { TrendBendDays } from "../lib/analytics-api";
 import { buildForecastRecipe, initialForecastRecipeDraft, type ForecastRecipeDraft } from "../lib/forecast-recipe";
+import { getParameter, parameterChoicesText, parameterText, parseParameter, parseParameterChoices, setParameter, type AlgorithmParams, type ParameterField, type ParameterValue } from "../lib/algorithm-parameters";
 
-export interface SearchField {
-  key: string; label: string; type: "decimal" | "integer" | "boolean" | "nullable";
-  min: number; max: number; unit: string;
-  optimization?: { enabledByDefault: boolean; values: OptimizationValue[] };
-}
+export type SearchField = ParameterField;
 export interface DomainDraft { baseline: string; search: boolean; values: string }
 export type DomainDrafts = Record<string, DomainDraft>;
 export const ANALYTICS_SEARCH_FIELDS: SearchField[] = [
@@ -23,61 +20,33 @@ export const ANALYTICS_BASELINE: OptimizationAnalytics = { clusterEnabled: true,
 export const DEFAULT_AXIS = "4, 6, 8, 10, 12, 14, 16, 18, 20";
 // Bounds the form's retained text and expanded search domains, not the server's search algorithm.
 const MAX_DOMAIN_VALUES = 256;
-export function initialDomains(fields: SearchField[], params: Record<string, OptimizationValue>): DomainDrafts {
+export function initialDomains(fields: SearchField[], params: AlgorithmParams): DomainDrafts {
   return Object.fromEntries(fields.map((field) => [field.key, {
-    baseline: String(params[field.key] ?? "null"), search: field.optimization?.enabledByDefault ?? false,
-    values: (field.optimization?.values ?? [params[field.key] ?? null]).map(String).join(", "),
+    baseline: parameterText(getParameter(params, field)), search: field.optimization?.enabledByDefault ?? false,
+    values: parameterChoicesText(field, field.optimization?.values ?? [getParameter(params, field) as ParameterValue ?? null]),
   }]));
 }
-function fieldValue(field: SearchField, raw: string, algorithm: boolean): OptimizationValue {
-  const text = raw.trim();
-  if (field.type === "boolean" && (text === "true" || text === "false")) return text === "true";
-  if (field.type === "nullable" && text === "null") return null;
-  const value = Number(text);
-  if (!text || field.type === "boolean" || !Number.isFinite(value) || value < field.min || value > field.max || (field.type === "integer" && !Number.isSafeInteger(value))) {
-    throw new Error(`Проверьте «${field.label}»: ${field.type === "boolean" ? "true или false" : `от ${field.min} до ${field.max}${field.type === "integer" ? ", целое число" : ""}${field.type === "nullable" ? " или null (гейт отключён)" : ""}`}.`);
-  }
-  if (algorithm && field.type === "decimal") {
-    if (!/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)$/.test(text)) throw new Error(`«${field.label}»: используйте десятичную запись с точкой.`);
-    return text;
-  }
-  return value;
-}
-function parseDomains<T extends OptimizationValue>(fields: SearchField[], drafts: DomainDrafts, algorithm: boolean, typed: (value: OptimizationValue) => T) {
+function parseDomains<T extends ParameterValue>(fields: SearchField[], drafts: DomainDrafts, algorithm: boolean, typed: (value: ParameterValue) => T) {
   const baseline: Record<string, T> = {};
   const search: Record<string, T[]> = {};
   for (const field of fields) {
     const draft = drafts[field.key];
     if (!draft) throw new Error(`Не заполнено поле «${field.label}».`);
-    baseline[field.key] = typed(fieldValue(field, draft.baseline, algorithm));
+    baseline[field.key] = typed(parseParameter(field, draft.baseline, algorithm));
     if (!draft.search) continue;
-    const parts = draft.values.split(",");
-    if (draft.values.length > 8192 || parts.length > MAX_DOMAIN_VALUES) throw new Error(`«${field.label}»: не больше ${MAX_DOMAIN_VALUES} значений в домене.`);
-    const values = parts.map((part) => typed(fieldValue(field, part, algorithm)));
-    const seen = new Set<string>();
-    search[field.key] = values.filter((value) => {
-      // Decimal strings are exact detector thresholds. Never merge them via IEEE-754;
-      // the server can canonicalize textually different but exactly equal decimals.
-      const key = `${typeof value}:${String(value)}`;
-      if (seen.has(key)) return false;
-      seen.add(key); return true;
-    });
+    search[field.key] = parseParameterChoices(field, draft.values, algorithm).map(typed);
   }
   return { baseline, search };
 }
-function algorithmValue(value: OptimizationValue): string | number {
-  if (typeof value !== "number" && typeof value !== "string") throw new Error("Метаданные алгоритма должны задавать числовой параметр.");
-  return value;
-}
-function booleanValue(value: OptimizationValue | undefined): boolean {
+function booleanValue(value: ParameterValue | undefined): boolean {
   if (typeof value !== "boolean") throw new Error("Кластеризация: требуется true или false.");
   return value;
 }
-function numberValue(value: OptimizationValue | undefined): number {
+function numberValue(value: ParameterValue | undefined): number {
   if (typeof value !== "number") throw new Error("Требуется числовое значение аналитики.");
   return value;
 }
-function nullableValue(value: OptimizationValue | undefined): number | null {
+function nullableValue(value: ParameterValue | undefined): number | null {
   return value === null ? null : numberValue(value);
 }
 export function parseAxis(raw: string, name: string): number[] {
@@ -111,14 +80,15 @@ export interface ScopeDraft {
 }
 export const initialScope = (): ScopeDraft => ({ from: "", to: "", symbols: "", direction: "short", setupMaturity: "0", horizonMinutes: "10080", tpLevels: DEFAULT_AXIS, slLevels: DEFAULT_AXIS, minClosedPerCell: "1", minSetupsPerDay: "4", seed: "42", maxTrials: "256", maxSeconds: "3600", trendMode: "mean", trendBendDays: "linear", trendBlendLambda: "0.7", minForecastExpectancy: "0", forecast: initialForecastRecipeDraft() });
 
-export function restoreDomains(fields: SearchField[], baseline: Record<string, OptimizationValue>, search: Record<string, OptimizationValue[]>): DomainDrafts {
+export function restoreDomains(fields: SearchField[], baseline: AlgorithmParams, search: Record<string, ParameterValue[]>): DomainDrafts {
   return Object.fromEntries(fields.map((field) => [field.key, {
-    baseline: String(baseline[field.key] ?? "null"), search: Object.hasOwn(search, field.key),
-    values: (search[field.key] ?? field.optimization?.values ?? [baseline[field.key] ?? null]).map(String).join(", "),
+    baseline: parameterText(getParameter(baseline, field)), search: Object.hasOwn(search, field.key),
+    values: parameterChoicesText(field, search[field.key] ?? field.optimization?.values ?? [getParameter(baseline, field) as ParameterValue ?? null]),
   }]));
 }
 
 function buildStudyParameters(algorithm: Algorithm, scope: ScopeDraft, catalog: CatalogInstrument[], params: DomainDrafts, analytics: DomainDrafts): ContinuousStudySpec {
+  if (algorithm.id === "resistance_short" && scope.direction !== "short") throw new Error("resistance_short поддерживает только SHORT.");
   if (scope.forecast?.method === "trend_sum_r") throw new Error("Тренд сумм в рисках доступен только для ручной Аналитики и графика Сетапов, не для исследований.");
   const trendMode = scope.trendMode ?? "mean";
   const trendBendDays = scope.forecast?.method === "trend" ? scope.forecast.bendDays : scope.trendBendDays ?? "linear";
@@ -137,7 +107,7 @@ function buildStudyParameters(algorithm: Algorithm, scope: ScopeDraft, catalog: 
     if (!instrument) throw new Error(`Инструмент ${symbol} отсутствует в historical-каталоге. Уберите его или обновите каталог.`);
     return { exchange: instrument.exchange, category: instrument.category, symbol: instrument.symbol };
   });
-  const algorithmValues = parseDomains(algorithm.fields, params, true, algorithmValue);
+  const algorithmValues = parseDomains(algorithm.fields, params, true, (value) => value);
   const analyticsValues = parseDomains(ANALYTICS_SEARCH_FIELDS, analytics, false, (value) => value);
   const analyticsParams: OptimizationAnalytics = {
     clusterEnabled: booleanValue(analyticsValues.baseline.clusterEnabled),
@@ -152,7 +122,7 @@ function buildStudyParameters(algorithm: Algorithm, scope: ScopeDraft, catalog: 
   if (analyticsValues.search.priceChangePct) analyticsSearch.priceChangePct = analyticsValues.search.priceChangePct.map(nullableValue);
   return {
     algorithmId: algorithm.id, algorithmVersion: algorithm.version,
-    algorithmParams: { ...algorithm.params, ...algorithmValues.baseline }, algorithmSearch: algorithmValues.search,
+    algorithmParams: algorithm.fields.reduce((effective, field) => setParameter(effective, field, algorithmValues.baseline[field.key]!), algorithm.params), algorithmSearch: algorithmValues.search,
     analyticsParams, analyticsSearch,
     instruments, direction: scope.direction,
     trendMode, trendBendDays,
