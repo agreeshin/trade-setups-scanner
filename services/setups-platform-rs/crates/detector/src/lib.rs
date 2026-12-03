@@ -1,5 +1,10 @@
 pub mod quality;
+pub mod resistance;
 pub mod shared;
+
+pub use resistance::{ResistanceShortDetector, ResistanceDetectorIdentity, ResistanceBootstrap,
+    ResistanceDecision, ResistancePushResult, ResistanceShortSetup, ResistanceShortDirection,
+    ResistanceDetectorError};
 
 use std::collections::VecDeque;
 

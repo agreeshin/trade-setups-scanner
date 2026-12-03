@@ -2749,6 +2749,8 @@ dependencies = [
  "serde",
  "serde_json",
  "setups-domain",
+ "setups-indicators",
+ "sha2",
 ]
 
 [[package]]

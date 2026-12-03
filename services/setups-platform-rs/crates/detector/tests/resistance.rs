@@ -1,0 +1,493 @@
+use serde_json::{Value, json};
+use setups_detector::{
+    ResistanceBootstrap, ResistanceDecision, ResistanceDetectorError, ResistanceDetectorIdentity,
+    ResistanceShortDetector, ResistanceShortDirection,
+};
+use setups_domain::ResistanceShortParams;
+use setups_indicators::{
+    Error, Fixed, Identity, ResistanceError, ResistanceGate, ResistanceHlc, ResistanceLimits,
+    ResistanceReadiness, Timeframe,
+};
+use sha2::{Digest, Sha256};
+
+fn identity() -> ResistanceDetectorIdentity {
+    ResistanceDetectorIdentity {
+        source: Identity {
+            venue: "venue".into(),
+            instrument: "TEST".into(),
+            source: "canonical-1m".into(),
+            snapshot: "frozen-1".into(),
+            timeframe: Timeframe::MINUTE,
+            canonical_start: 0,
+        },
+        consumer: "replay-1".into(),
+    }
+}
+fn params() -> ResistanceShortParams {
+    serde_json::from_value(json!({"approachDistancePct":3,"minScore":2,"cooldownMinutes":5,
+        "requireDivergence":false,"pivot":{"leftMinutes":1,"rightMinutes":1,"confirmationMinutes":1},
+        "imbalance":{"timeframes":["15m"],"minWidthPercent":10000}})).unwrap()
+}
+fn detector(p: ResistanceShortParams, b: ResistanceBootstrap) -> ResistanceShortDetector {
+    ResistanceShortDetector::new(identity(), p, b, ResistanceLimits::default()).unwrap()
+}
+fn independent() -> ResistanceBootstrap {
+    ResistanceBootstrap::IndependentReplay { emission_floor: 0 }
+}
+fn fixed(value: i64) -> Fixed {
+    Fixed::from_units(i128::from(value) * Fixed::SCALE).unwrap()
+}
+fn hlc(h: i64, l: i64, c: i64) -> ResistanceHlc {
+    ResistanceHlc {
+        high: fixed(h),
+        low: fixed(l),
+        close: fixed(c),
+    }
+}
+fn bar(i: i64) -> ResistanceHlc {
+    match i {
+        0 => hlc(80, 70, 75),
+        1 => hlc(100, 1, 80),
+        _ => hlc(99, 50, if i % 2 == 0 { 99 } else { 98 }),
+    }
+}
+fn warm(run: &mut ResistanceShortDetector) {
+    for i in 0..44 {
+        assert!(
+            run.push(i * 60, Some(bar(i)), (i + 1) * 60)
+                .unwrap()
+                .setup
+                .is_none()
+        );
+    }
+}
+fn edited(bytes: &[u8], change: impl FnOnce(&mut Value), rehash: bool) -> Vec<u8> {
+    let mut envelope: Value = serde_json::from_slice(bytes).unwrap();
+    let mut payload: Value = serde_json::from_str(envelope["payload"].as_str().unwrap()).unwrap();
+    change(&mut payload);
+    let text = serde_json::to_string(&payload).unwrap();
+    if rehash {
+        envelope["checksum"] = json!(<[u8; 32]>::from(Sha256::digest(text.as_bytes())));
+    }
+    envelope["payload"] = json!(text);
+    serde_json::to_vec(&envelope).unwrap()
+}
+
+#[test]
+fn emits_short_at_exact_score_then_repeats_on_signal_time_without_rearm_or_rising_close() {
+    let mut run = detector(params(), independent());
+    let mut times = Vec::new();
+    for i in 0..60 {
+        // All deliveries/observations are late; cooldown still uses bar close.
+        let out = run
+            .push(i * 60, Some(bar(i)), (i + 1) * 60 + 86400)
+            .unwrap();
+        if let Some(setup) = out.setup {
+            assert_eq!(out.decision, ResistanceDecision::Emitted);
+            assert_eq!(setup.algorithm_id, "resistance_short");
+            assert_eq!(setup.algorithm_version, "1.0.0");
+            assert_eq!(setup.direction, ResistanceShortDirection::Short);
+            assert_eq!(setup.score, 2);
+            assert_eq!(setup.close_price, bar(i).close);
+            assert_eq!(setup.identity, identity());
+            assert_eq!(setup.id.len(), 64);
+            times.push(setup.close_time_unix);
+        }
+    }
+    assert_eq!(times, [2700, 3000, 3300, 3600]);
+    let mut p = params();
+    p.min_score = 3;
+    let mut below = detector(p, independent());
+    warm(&mut below);
+    let out = below.push(2640, Some(bar(44)), 2700).unwrap();
+    assert_eq!(out.features.score, Some(2));
+    assert_eq!(out.decision, ResistanceDecision::BelowMinScore);
+    assert_eq!(below.last_signal_at(), None);
+}
+
+#[test]
+fn zero_cooldown_still_emits_once_per_minute_and_ids_bind_consumer_and_frozen_source() {
+    let mut p = params();
+    p.cooldown_minutes = 0;
+    let mut first = detector(p.clone(), independent());
+    warm(&mut first);
+    let before = first.encode_checkpoint().unwrap();
+    let mut same = ResistanceShortDetector::from_checkpoint(
+        &before,
+        &identity(),
+        p.clone(),
+        independent(),
+        ResistanceLimits::default(),
+    )
+    .unwrap();
+    let first_setup = first
+        .push(2640, Some(bar(44)), 2700)
+        .unwrap()
+        .setup
+        .unwrap();
+    assert_eq!(
+        same.push(2640, Some(bar(44)), 2700).unwrap().setup.unwrap(),
+        first_setup
+    );
+    assert!(matches!(
+        first.push(2640, Some(bar(44)), 2700),
+        Err(ResistanceDetectorError::Core(ResistanceError::Indicator(
+            Error::NonContiguous { .. }
+        )))
+    ));
+    assert_eq!(first.last_signal_at(), Some(2700));
+    assert!(
+        first
+            .push(2700, Some(bar(45)), 2760)
+            .unwrap()
+            .setup
+            .is_some()
+    );
+    for change_source in [false, true] {
+        let mut other_id = identity();
+        if change_source {
+            other_id.source.snapshot.push('2');
+        } else {
+            other_id.consumer.push('2');
+        }
+        let mut other = ResistanceShortDetector::new(
+            other_id,
+            p.clone(),
+            independent(),
+            ResistanceLimits::default(),
+        )
+        .unwrap();
+        warm(&mut other);
+        assert_ne!(
+            other
+                .push(2640, Some(bar(44)), 2700)
+                .unwrap()
+                .setup
+                .unwrap()
+                .id,
+            first_setup.id
+        );
+    }
+}
+
+#[test]
+fn not_closed_or_invalid_hlc_does_not_consume_the_minute_or_cooldown() {
+    let mut run = detector(params(), independent());
+    warm(&mut run);
+    let before = run.encode_checkpoint().unwrap();
+    assert_eq!(
+        run.push(2640, Some(bar(44)), 2699),
+        Err(ResistanceDetectorError::BarNotClosed {
+            close_at: 2700,
+            observation_cutoff: 2699
+        })
+    );
+    assert!(run.push(2640, Some(hlc(99, 100, 99)), 2700).is_err());
+    assert_eq!(run.encode_checkpoint().unwrap(), before);
+    assert_eq!(run.next_open_at(), 2640);
+    assert!(run.push(2640, Some(bar(44)), 2700).unwrap().setup.is_some());
+}
+
+#[test]
+fn unknown_score_or_gate_stays_unavailable_and_known_absent_divergence_is_distinct() {
+    let mut p = params();
+    p.require_divergence = true;
+    let mut run = detector(p.clone(), independent());
+    warm(&mut run);
+    let out = run.push(2640, Some(bar(44)), 2700).unwrap();
+    assert_eq!(out.features.score, Some(2));
+    assert_eq!(out.features.divergence_gate, ResistanceGate::Unavailable);
+    assert_eq!(out.decision, ResistanceDecision::Unavailable);
+    assert_eq!(run.last_signal_at(), None);
+    p = serde_json::from_value({
+        let mut value = serde_json::to_value(p).unwrap();
+        value["divergenceTimeframes"] = json!(["1m"]);
+        value["divergence"] = json!({"length":3,"leftBars":1,"rightBars":1,"maxLag":0});
+        value
+    })
+    .unwrap();
+    let mut absent = detector(p, independent());
+    warm(&mut absent);
+    let out = absent.push(2640, Some(bar(44)), 2700).unwrap();
+    assert_eq!(out.features.divergence_gate, ResistanceGate::NotMatched);
+    assert_eq!(out.decision, ResistanceDecision::DivergenceNotMatched);
+    assert!(out.setup.is_none());
+}
+
+#[test]
+fn any_live_bearish_divergence_can_emit_while_another_period_is_unready() {
+    let mut value = serde_json::to_value(params()).unwrap();
+    value["approachDistancePct"] = json!(100);
+    value["requireDivergence"] = json!(true);
+    value["divergenceTimeframes"] = json!(["1m", "1h"]);
+    value["divergence"] =
+        json!({"length":3,"leftBars":1,"rightBars":1,"maxLag":0,"minMultiplicity":1});
+    let mut run = detector(serde_json::from_value(value).unwrap(), independent());
+    for i in 0..45 {
+        assert!(
+            run.push(
+                i * 60,
+                Some(hlc(
+                    if i == 1 { 200 } else { 100 },
+                    if i == 1 { 1 } else { 100 },
+                    100
+                )),
+                (i + 1) * 60
+            )
+            .unwrap()
+            .setup
+            .is_none()
+        );
+    }
+    let mut last = None;
+    for (j, (c, h)) in [
+        (99, 99),
+        (101, 101),
+        (103, 103),
+        (106, 106),
+        (108, 108),
+        (107, 107),
+        (107, 109),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let i = j as i64 + 45;
+        last = Some(run.push(i * 60, Some(hlc(h, c, c)), (i + 1) * 60).unwrap());
+    }
+    let out = last.unwrap();
+    assert_eq!(out.features.divergence_gate, ResistanceGate::Passed);
+    assert_eq!(out.decision, ResistanceDecision::Emitted);
+    assert_eq!(
+        out.setup.unwrap().direction,
+        ResistanceShortDirection::Short
+    );
+}
+
+#[test]
+fn independent_floor_has_empty_cooldown_but_continuous_bootstrap_advances_without_publication() {
+    let floor = 2820;
+    let independent = ResistanceBootstrap::IndependentReplay {
+        emission_floor: floor,
+    };
+    let causal = ResistanceBootstrap::CausalWarmup {
+        emission_floor: floor,
+    };
+    let mut replay = detector(params(), independent);
+    let mut continuous = detector(params(), causal);
+    for i in 0..44 {
+        replay.push(i * 60, Some(bar(i)), (i + 1) * 60).unwrap();
+        continuous.push(i * 60, Some(bar(i)), (i + 1) * 60).unwrap();
+    }
+    let warm_replay = replay.push(2640, Some(bar(44)), 2700).unwrap();
+    let warm_continuous = continuous.push(2640, Some(bar(44)), 2700).unwrap();
+    assert_eq!(warm_replay.decision, ResistanceDecision::BootstrapOnly);
+    assert_eq!(
+        warm_continuous.decision,
+        ResistanceDecision::BootstrapSignal
+    );
+    assert!(warm_continuous.setup.is_none());
+    assert_eq!(replay.last_signal_at(), None);
+    assert_eq!(continuous.last_signal_at(), Some(2700));
+    for (run, policy) in [(&mut replay, independent), (&mut continuous, causal)] {
+        run.push(2700, Some(bar(45)), 2760).unwrap();
+        *run = ResistanceShortDetector::from_checkpoint(
+            &run.encode_checkpoint().unwrap(),
+            &identity(),
+            params(),
+            policy,
+            ResistanceLimits::default(),
+        )
+        .unwrap();
+    }
+    assert_eq!(
+        replay.push(2760, Some(bar(46)), floor).unwrap().decision,
+        ResistanceDecision::Emitted
+    );
+    assert_eq!(
+        continuous
+            .push(2760, Some(bar(46)), floor)
+            .unwrap()
+            .decision,
+        ResistanceDecision::Cooldown
+    );
+    for i in 47..=49 {
+        let out = continuous.push(i * 60, Some(bar(i)), (i + 1) * 60).unwrap();
+        assert_eq!(
+            out.decision,
+            if i == 49 {
+                ResistanceDecision::Emitted
+            } else {
+                ResistanceDecision::Cooldown
+            }
+        );
+    }
+}
+
+#[test]
+fn every_page_restart_preserves_features_setup_ids_and_own_cooldown() {
+    let p = params();
+    let policy = independent();
+    let limits = ResistanceLimits::default();
+    let mut whole = detector(p.clone(), policy);
+    let mut pages = ResistanceShortDetector::from_checkpoint(
+        &whole.encode_checkpoint().unwrap(),
+        &identity(),
+        p.clone(),
+        policy,
+        limits,
+    )
+    .unwrap();
+    let initial_bytes = whole.retained_capacity_bytes();
+    for i in 0..70 {
+        assert_eq!(
+            whole.push(i * 60, Some(bar(i)), (i + 1) * 60).unwrap(),
+            pages
+                .push(i * 60, Some(bar(i)), (i + 1) * 60 + 86400)
+                .unwrap()
+        );
+        assert_eq!(whole.last_signal_at(), pages.last_signal_at());
+        assert_eq!(whole.retained_capacity_bytes(), initial_bytes);
+        if i % 7 == 0 || [2, 44, 45, 49].contains(&i) {
+            let bytes = pages.encode_checkpoint().unwrap();
+            pages = ResistanceShortDetector::from_checkpoint(
+                &bytes,
+                &identity(),
+                p.clone(),
+                policy,
+                limits,
+            )
+            .unwrap();
+            assert_eq!(pages.encode_checkpoint().unwrap(), bytes);
+        }
+    }
+    assert_eq!(
+        whole.encode_checkpoint().unwrap(),
+        pages.encode_checkpoint().unwrap()
+    );
+}
+
+#[test]
+fn checkpoints_reject_changed_identity_params_bootstrap_format_and_inconsistent_cooldown() {
+    let mut run = detector(params(), independent());
+    warm(&mut run);
+    run.push(2640, Some(bar(44)), 2700).unwrap();
+    let bytes = run.encode_checkpoint().unwrap();
+    let restore = |data: &[u8]| {
+        ResistanceShortDetector::from_checkpoint(
+            data,
+            &identity(),
+            params(),
+            independent(),
+            ResistanceLimits::default(),
+        )
+    };
+    assert!(matches!(
+        restore(&edited(
+            &bytes,
+            |p| p["last_signal_at"] = json!(2760),
+            false
+        )),
+        Err(ResistanceDetectorError::ChecksumMismatch)
+    ));
+    for last in [0, 2699, 2760] {
+        assert!(matches!(
+            restore(&edited(&bytes, |p| p["last_signal_at"] = json!(last), true)),
+            Err(ResistanceDetectorError::InvalidCheckpoint)
+        ));
+    }
+    assert!(matches!(
+        restore(&edited(
+            &bytes,
+            |p| p["algorithm_version"] = json!("2.0.0"),
+            true
+        )),
+        Err(ResistanceDetectorError::IncompatibleCheckpoint)
+    ));
+    let mut envelope: Value = serde_json::from_slice(&bytes).unwrap();
+    envelope["format_version"] = json!(999);
+    assert!(matches!(
+        restore(&serde_json::to_vec(&envelope).unwrap()),
+        Err(ResistanceDetectorError::IncompatibleCheckpoint)
+    ));
+    for truncated in [&bytes[..0], &bytes[..bytes.len() - 1]] {
+        assert!(restore(truncated).is_err());
+    }
+    let mut wrong_identity = identity();
+    wrong_identity.source.snapshot.push('2');
+    assert!(matches!(
+        ResistanceShortDetector::from_checkpoint(
+            &bytes,
+            &wrong_identity,
+            params(),
+            independent(),
+            ResistanceLimits::default()
+        ),
+        Err(ResistanceDetectorError::IncompatibleCheckpoint)
+    ));
+    wrong_identity = identity();
+    wrong_identity.consumer.push('2');
+    assert!(
+        ResistanceShortDetector::from_checkpoint(
+            &bytes,
+            &wrong_identity,
+            params(),
+            independent(),
+            ResistanceLimits::default()
+        )
+        .is_err()
+    );
+    let mut wrong_params = params();
+    wrong_params.cooldown_minutes = 0;
+    assert!(
+        ResistanceShortDetector::from_checkpoint(
+            &bytes,
+            &identity(),
+            wrong_params,
+            independent(),
+            ResistanceLimits::default()
+        )
+        .is_err()
+    );
+    assert!(
+        ResistanceShortDetector::from_checkpoint(
+            &bytes,
+            &identity(),
+            params(),
+            ResistanceBootstrap::CausalWarmup { emission_floor: 0 },
+            ResistanceLimits::default()
+        )
+        .is_err()
+    );
+    assert_eq!(run.encode_checkpoint().unwrap(), bytes);
+}
+
+#[test]
+fn historical_gap_remains_unavailable_after_restart_and_does_not_reset_cooldown() {
+    let mut run = detector(params(), independent());
+    warm(&mut run);
+    run.push(2640, Some(bar(44)), 2700).unwrap();
+    let before_gap = run.retained_capacity_bytes();
+    let gap = run.push(2700, None, 2760).unwrap();
+    assert_eq!(
+        gap.features.readiness,
+        ResistanceReadiness::HistoricalGap { from_at: 2700 }
+    );
+    assert_eq!(gap.decision, ResistanceDecision::Unavailable);
+    assert!(run.retained_capacity_bytes() < before_gap);
+    run = ResistanceShortDetector::from_checkpoint(
+        &run.encode_checkpoint().unwrap(),
+        &identity(),
+        params(),
+        independent(),
+        ResistanceLimits::default(),
+    )
+    .unwrap();
+    for i in 46..100 {
+        let out = run.push(i * 60, Some(bar(i)), (i + 1) * 60).unwrap();
+        assert_eq!(out.features.score, None);
+        assert_eq!(out.decision, ResistanceDecision::Unavailable);
+        assert!(out.setup.is_none());
+        assert_eq!(run.last_signal_at(), Some(2700));
+    }
+}
