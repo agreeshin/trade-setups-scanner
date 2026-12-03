@@ -6,6 +6,17 @@ pub use setups_domain::trend::{TrendBendDays, TrendBlendLambda, TrendMode};
 pub use setups_domain::forecast::{ForecastMethod, ForecastRecipe};
 use std::collections::BTreeMap;
 
+#[path = "resistance_input.rs"]
+pub mod resistance_input;
+pub use resistance_input::{
+    RESISTANCE_FROZEN_INPUT_VERSION, ResistanceFrozenInputKind, ResistanceInputBar,
+    ResistanceInstrumentInput, ResistanceSourceDescriptor, ResistanceStudyInput,
+    resistance_snapshot_bytes,
+};
+pub use crate::input_codec::resistance::{
+    read_resistance_frozen_input, write_resistance_frozen_input,
+};
+
 pub type ParamMap = BTreeMap<String, Value>;
 pub type SearchMap = BTreeMap<String, Vec<Value>>;
 
