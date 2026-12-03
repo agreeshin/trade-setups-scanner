@@ -316,6 +316,7 @@ fn validate_minute_ledger(artifact:&ExpectancyArtifact, points:&[OriginalMinute]
 
 pub struct DisplaySnapshot {
     pub actual_row:Option<Value>, pub start_day_unix:Option<i64>, pub original_identity:Option<String>,
+    pub actual_start_day_unix:Option<i64>,
     pub original_fidelity:Option<String>,
     pub raw_replay_available:bool, pub original_daily:Vec<DisplayDay>, pub combined_daily:Vec<DisplayDay>,
     /// Current published UTC cohorts, including scientific setup-count weights.
@@ -503,11 +504,13 @@ pub async fn display_snapshot(pool:&PgPool,owner:&str,study:i64,zone:&str,start:
     if !valid {return Err(invalid("invalid_time_zone"));}
     let actual_row=sqlx::query_scalar::<_,Value>(&crate::study_actual::head_sql())
         .bind(owner).bind(study).fetch_optional(&mut *tx).await?;
-    let start=start.or_else(||actual_row.as_ref()?.get("execution_started_at")?.as_str()?.parse::<DateTime<Utc>>().ok());
-    let start_day_unix=match start {
-        Some(s)=>Some(sqlx::query_scalar::<_,i64>("select study_local_day_start($1,timezone($1,$2::timestamptz)::date)")
-            .bind(zone).bind(s).fetch_one(&mut *tx).await?),None=>None,
-    };
+    let actual_start=actual_row.as_ref().map(|row| match row["sourceFacts"].get("researchPeriodEndUnix") {
+        Some(end)=>end.as_i64().and_then(|end|DateTime::from_timestamp(end,0)),
+        None=>row["execution_started_at"].as_str().and_then(|s|s.parse::<DateTime<Utc>>().ok()),
+    }.ok_or_else(||invalid("actual_period_invalid"))).transpose()?;
+    let (start_day_unix,actual_start_day_unix)=sqlx::query_as::<_,(Option<i64>,Option<i64>)>(
+        "select case when $2::timestamptz is not null then study_local_day_start($1,timezone($1,$2)::date) end, case when $3::timestamptz is not null then study_local_day_start($1,timezone($1,$3)::date) end")
+        .bind(zone).bind(start.or(actual_start)).bind(actual_start).fetch_one(&mut *tx).await?;
     if let Some(expected)=source_identity {
         let matches:bool=sqlx::query_scalar("select exists(select 1 from optimization_studies where owner_id=$1 and id=$2 and md5(spec::text||coalesce(result::text,'null'))=$3)")
             .bind(owner).bind(study).bind(expected).fetch_one(&mut *tx).await?;
@@ -524,7 +527,7 @@ pub async fn display_snapshot(pool:&PgPool,owner:&str,study:i64,zone:&str,start:
         && source_identity.is_none_or(|id|r["source_identity"].as_str()==Some(id)));
     let actual_daily=if let Some(row)=published {
         let bad:bool=sqlx::query_scalar("select exists(select 1 from study_actual_setups where owner_id=$1 and study_id=$2 and revision=$3 and (signal_close_unix<extract(epoch from $4::timestamptz) or signal_close_unix>$5 or row_data->>'status' not in ('tp','sl','gate_failed','unclosed','no_data') or row_data->>'status' in ('tp','sl') and (row_data->>'riskReturn') is null))")
-            .bind(owner).bind(study).bind(row["revision"].as_i64().ok_or_else(||invalid("invalid_revision"))?).bind(start)
+            .bind(owner).bind(study).bind(row["revision"].as_i64().ok_or_else(||invalid("invalid_revision"))?).bind(actual_start)
             .bind(row["observed_through_unix"].as_i64().ok_or_else(||invalid("invalid_cutoff"))?).fetch_one(&mut *tx).await?;
         if bad {return Err(invalid("actual_outcome_invariant"));}
         let rows=sqlx::query("with d as (select timezone($4,to_timestamp(signal_close_unix))::date as day,coalesce(sum((row_data->>'riskReturn')::float8) filter(where row_data->>'status' in ('tp','sl')),0)::float8 sum_r,count(*) filter(where row_data->>'status' in ('tp','sl'))::bigint closed,count(*) filter(where row_data->>'status'='tp')::bigint tp,count(*) filter(where row_data->>'status'='sl')::bigint sl from study_actual_setups where owner_id=$1 and study_id=$2 and revision=$3 group by 1) select day::text date,study_local_day_start($4,day) day_unix,sum_r,closed,tp,sl from d order by day limit 7323")
@@ -549,7 +552,7 @@ pub async fn display_snapshot(pool:&PgPool,owner:&str,study:i64,zone:&str,start:
     let combined_daily=fill_calendar(&mut tx,zone,merge_days(original_daily.clone(),actual_daily)?).await?;
     let original_daily=fill_calendar(&mut tx,zone,original_daily).await?;
     tx.commit().await?;
-    Ok(DisplaySnapshot{actual_row,start_day_unix,original_identity,original_fidelity,raw_replay_available,original_daily,combined_daily,actual_utc_daily})
+    Ok(DisplaySnapshot{actual_row,start_day_unix,actual_start_day_unix,original_identity,original_fidelity,raw_replay_available,original_daily,combined_daily,actual_utc_daily})
 }
 
 async fn fill_calendar(tx:&mut Transaction<'_,Postgres>,zone:&str,points:Vec<DisplayDay>)->Result<Vec<DisplayDay>,DbError> {

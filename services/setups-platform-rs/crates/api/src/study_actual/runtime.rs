@@ -22,6 +22,17 @@ use tokio_util::sync::CancellationToken;
 const MAX_INPUT_BYTES: usize = 64 * 1024 * 1024;
 const MAX_INSTRUMENT_OUTPUT: usize = 8 * 1024 * 1024;
 const JOB_SECONDS: u64 = 600;
+const MAX_JOB_SECONDS: u64 = 3600;
+
+fn job_seconds(source: &Value, cutoff: i64) -> u64 {
+    // Older revisions keep their original deadline policy. Longer new replay
+    // ranges get more time without changing any input/output memory caps.
+    const WEEK: i64 = 7 * 86400;
+    let weeks = source["researchPeriodEndUnix"].as_i64().map_or(1, |end| {
+        cutoff.saturating_sub(end).saturating_add(WEEK - 1).div_euclid(WEEK).max(1) as u64
+    });
+    JOB_SECONDS.saturating_mul(weeks).min(MAX_JOB_SECONDS)
+}
 const MARKET_REQUEST_ATTEMPTS: usize = 4;
 pub struct ActualHandle {
     stop: CancellationToken,
@@ -117,7 +128,7 @@ async fn run_job(
             biased;
             _=root.cancelled()=>Err("study_actual_interrupted_by_shutdown"),
             _=epoch.cancelled()=>Err("study_actual_runtime_ownership_lost"),
-            result=tokio::time::timeout(Duration::from_secs(JOB_SECONDS),compute)=>match result {
+            result=tokio::time::timeout(Duration::from_secs(job_seconds(&job.source, job.cutoff)),compute)=>match result {
                 Ok(Ok(result))=>result,Ok(Err(_))=>Err("study_actual_compute_panicked"),Err(_)=>Err("study_actual_deadline_exceeded"),
             }
         }
@@ -668,11 +679,11 @@ pub(crate) fn emitted(
     all: &[AnalyticsSetup],
     cutoff: i64,
 ) -> Result<(Vec<AnalyticsSetup>, u64, u64), &'static str> {
+    let start = source.replay_start()?;
     let in_scope = |s: &AnalyticsSetup| {
         s.close_time_unix <= cutoff
-            && (s.close_time_unix > source.execution_started_at.timestamp()
-                || s.close_time_unix == source.execution_started_at.timestamp()
-                    && source.execution_started_at.timestamp_subsec_nanos() == 0)
+            && (s.close_time_unix > start.timestamp()
+                || s.close_time_unix == start.timestamp() && start.timestamp_subsec_nanos() == 0)
     };
     let raw = all.iter().filter(|s| in_scope(s)).count() as u64;
     let selected = if !source.analytics.cluster_enabled {
@@ -844,6 +855,7 @@ async fn compute(
     if source.source_identity != job.identity {
         return Err("study_actual_source_identity_invalid");
     }
+    let first_open = first_signal_open(source.replay_start()?);
     if source.params.algorithm_id() != source.algorithm_id
         || source.params.algorithm_version() != source.algorithm_version
         || crate::replay::validate_algorithm_params(&source.params).is_some()
@@ -876,12 +888,9 @@ async fn compute(
         }
         let context_open = source.selection_from_open_unix;
         let warmup = context_open - i64::from(source.params.baseline_long_days()) * 86400;
-        let read_from = warmup.min(
-            first_signal_open(source.execution_started_at)
-                + source.analytics.time_shift_minutes.min(0) * 60,
-        );
+        let read_from = warmup.min(first_open + source.analytics.time_shift_minutes.min(0) * 60);
         if !db::progress(&state.pool,job,"acquiring",&json!({"instrumentsTotal":source.instruments.len(),"instrumentsDone":index,"rawDetectedCount":raw_total,"clusterExcludedCount":excluded_total,"evaluatedSetups":aggregate.total})).await.map_err(|_|"study_actual_storage_unavailable")? {return Err("study_actual_fence_lost");}
-        let (input, fingerprint) = if first_signal_open(source.execution_started_at) >= job.cutoff {
+        let (input, fingerprint) = if first_open >= job.cutoff {
             (Vec::new(), format!("{:x}", Sha256::digest([])))
         } else {
             candles(&client, matches[0].id, read_from, job.cutoff).await?
@@ -890,7 +899,7 @@ async fn compute(
         present_minutes += input
             .iter()
             .filter(|b| {
-                b.open_time_unix >= first_signal_open(source.execution_started_at)
+                b.open_time_unix >= first_open
                     && b.open_time_unix + 60 <= job.cutoff
             })
             .count() as u64;
@@ -1019,7 +1028,7 @@ async fn compute(
     };
     let daily=days.into_iter().map(|(day,a)|json!({"dayUnix":day,"plotAtUnix":(day as f64).max(source.start_unix).min(job.cutoff as f64),"meanR":a.value()["meanR"],"closedCount":a.tp+a.sl,"tpCount":a.tp,"slCount":a.sl})).collect();
     let mut report = chart(&source, job.cutoff, daily);
-    let expected_minutes = ((job.cutoff - first_signal_open(source.execution_started_at)).max(0)
+    let expected_minutes = ((job.cutoff - first_open).max(0)
         / 60) as u64
         * source.instruments.len() as u64;
     report["coverage"] = json!({"status":if present_minutes==0{"empty"}else if present_minutes<expected_minutes{"partial"}else{"complete"},"instrumentsExpected":source.instruments.len(),"instrumentsRead":source.instruments.len(),"expectedMinutes":expected_minutes,"presentMinutes":present_minutes,"missingMinutes":expected_minutes.saturating_sub(present_minutes),"pointInTimeMarketSnapshot":false});
@@ -1098,6 +1107,21 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![360]
         );
+    }
+    #[test]
+    fn new_jobs_include_the_historical_boundary_before_execution_and_keep_a_bounded_budget() {
+        let mut source = source();
+        source.analytics.cluster_enabled = false;
+        source.execution_started_at = chrono::DateTime::from_timestamp(360, 0).unwrap();
+        source.research_period_end_unix = Some(120);
+        source.start_unix = 120.0;
+        assert_eq!(first_signal_open(source.replay_start().unwrap()), 60);
+        let (selected, raw, excluded) = emitted(&source, &[setup(60), setup(120), setup(180), setup(420)], 180).unwrap();
+        assert_eq!((raw, excluded), (2, 0));
+        assert_eq!(selected.iter().map(|s| s.close_time_unix).collect::<Vec<_>>(), vec![120, 180]);
+        assert_eq!(job_seconds(&json!({}), 90 * 86400), JOB_SECONDS);
+        assert_eq!(job_seconds(&json!(source), 86400), JOB_SECONDS);
+        assert_eq!(job_seconds(&json!(source), 75 * 86400), MAX_JOB_SECONDS);
     }
     #[test]
     fn manual_maturity_is_preserved_and_gate_is_not_a_selection_stage() {

@@ -19,7 +19,10 @@ function segments(points: readonly PlotPoint[]): PlotPoint[][] {
 /** Geometry only: exact local-day aggregation and sealed model values are server-owned. */
 export function StudyActualChart({ report, combinedUnavailableReason }: { report: StudyActualReport; combinedUnavailableReason?: string }) {
   useSyncExternalStore(subscribeInterfaceSettings, interfaceSettings);
-  const start = Date.parse(report.executionStartedAt) / 1000;
+  const executionStart = Date.parse(report.executionStartedAt) / 1000;
+  const start = report.researchPeriodEndUnix ?? executionStart;
+  const startIso = report.researchPeriodEndUnix === undefined ? report.executionStartedAt : new Date(start * 1000).toISOString();
+  const startLabel = report.researchPeriodEndUnix === undefined ? "Начало исполнения исследования" : "Конец исследовательского интервала";
   const cutoff = report.observedThroughUnix;
   const display = report.display;
   const timeZone = display?.timeZone ?? effectiveTimezone();
@@ -54,7 +57,7 @@ export function StudyActualChart({ report, combinedUnavailableReason }: { report
   const levelStep = Math.max(1, Math.ceil((max - min) / 20));
   for (let level = Math.ceil(min / levelStep) * levelStep; level <= Math.floor(max); level += levelStep) if (level !== 0) levels.push(level);
   const path = (points: PlotPoint[]) => points.map((point) => `${x(point.at)},${y(point.value!)}`).join(" ");
-  return <><svg data-testid="study-actual-chart" data-execution-start={start} data-start-day={startDay} data-time-zone={display?.timeZone} data-cutoff={cutoff} data-objective={report.originalObjective?.trendMode} data-method={report.projection.method ?? undefined}
+  return <><svg data-testid="study-actual-chart" data-execution-start={executionStart} data-start-day={startDay} data-time-zone={display?.timeZone} data-cutoff={cutoff} data-objective={report.originalObjective?.trendMode} data-method={report.projection.method ?? undefined}
     viewBox={`0 0 ${C.width} ${C.height}`} role="img" aria-label="Матожидание: Исходная модель (пунктир), Модель по всем данным (сплошная) и наблюдаемые дневные результаты" className="w-full rounded-md border border-input/60">
     <rect width={C.width} height={C.height} fill={C.background} />
     <text x={C.width / 2} y={28} textAnchor="middle" fontSize={14} fill={C.foreground}>Динамика матожидания: исследование и новый факт</text>
@@ -82,7 +85,7 @@ export function StudyActualChart({ report, combinedUnavailableReason }: { report
         <title>{`${zonedDateLabel(point.dayUnix)} (${point.date}, ${timeZone}): ${formatOutcomeRisk(point.meanR)} · закрытых ${point.closedCount} · TP ${point.tpCount} / SL ${point.slCount}`}</title>
       </circle>)}
     </g>
-    <g data-testid="study-execution-divider"><title>{`Начало исполнения исследования: ${formatIsoDateTime(report.executionStartedAt)} (${display?.timeZone ?? ""}) · UTC ${report.executionStartedAt}`}</title><line x1={x(startDay)} y1={C.top} x2={x(startDay)} y2={C.bottom} stroke={C.axis} strokeWidth={1.5} strokeDasharray="3 4" /><text x={x(startDay) > C.width / 2 ? x(startDay) - 6 : x(startDay) + 6} y={45} textAnchor={x(startDay) > C.width / 2 ? "end" : "start"} fontSize={11} fill={C.axis}>Начало исполнения исследования</text></g>
+    <g data-testid="study-execution-divider"><title>{`${startLabel}: ${formatIsoDateTime(startIso)} (${display?.timeZone ?? ""}) · UTC ${startIso}`}</title><line x1={x(startDay)} y1={C.top} x2={x(startDay)} y2={C.bottom} stroke={C.axis} strokeWidth={1.5} strokeDasharray="3 4" /><text x={x(startDay) > C.width / 2 ? x(startDay) - 6 : x(startDay) + 6} y={45} textAnchor={x(startDay) > C.width / 2 ? "end" : "start"} fontSize={11} fill={C.axis}>{startLabel}</text></g>
   </svg>
     <div aria-label="Легенда модельных линий" className="flex flex-wrap gap-x-4 gap-y-1 text-xs text-muted-foreground">
       <span className="inline-flex items-center gap-2"><svg aria-hidden="true" width="28" height="10"><line x1="0" y1="5" x2="28" y2="5" stroke={C.trend} strokeWidth="2" strokeDasharray="6 4" /></svg>Исходная модель · пунктир</span>

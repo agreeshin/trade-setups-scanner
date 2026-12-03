@@ -157,6 +157,20 @@ it.each([
   expect(chart.querySelector(`[data-day-unix="${second}"] title`)).toHaveTextContent(secondDate);
 });
 
+it("marks the historical period end rather than the later execution date", () => {
+  act(() => { applyInterfaceSettings({ ...DEFAULT_INTERFACE_SETTINGS, timezone: "UTC" }); });
+  const endIso = "2026-09-20T14:21:00.000Z";
+  const startDay = Date.parse("2026-09-20T00:00:00Z") / 1000;
+  const base = actualReportFixture();
+  render(<StudyActualChart report={{ ...base, executionStartedAt: "2026-12-01T13:37:49Z",
+    researchPeriodEndUnix: Date.parse(endIso) / 1000, observedThroughUnix: Date.parse("2026-12-03T07:24:00Z") / 1000,
+    display: { ...base.display!, timeZone: "UTC", startDayUnix: startDay } }} />);
+  const marker = screen.getByTestId("study-execution-divider");
+  expect(marker.querySelector("title")).toHaveTextContent(endIso);
+  expect(marker.querySelector("text")).toHaveTextContent("Конец исследовательского интервала");
+  expect(marker.querySelector("line")).toHaveAttribute("x1", screen.getByTestId("study-actual-chart").querySelector(`[data-grid-day="${startDay}"]`)!.getAttribute("x1"));
+});
+
 it.each(["original-only", "merged"])("connects sparse %s finite observations with real time spacing and no invented points/tooltips", (source) => {
   const base = actualReportFixture({ ...(source === "original-only" ? { actual: { daily: [] } } : {}) });
   const first = base.display!.daily[0]!;

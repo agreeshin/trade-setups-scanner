@@ -46,7 +46,7 @@ pub fn dto(row: &Value) -> Value {
     let completed = row["status"] == "completed";
     let totals = &row["totals"];
     let extra = json!({"studyId":row["study_id"],"jobId":row["job_id"],"revision":row["revision"],"status":row["status"],"stage":row["stage"],
-        "eligibility":{"eligible":true,"reason":null},"sourceIdentity":row["source_identity"],"source":row["sourceFacts"],"executionStartedAt":row["execution_started_at"],"fromUnix":row["execution_started_at"].as_str().and_then(|s|chrono::DateTime::parse_from_rfc3339(s).ok()).map(|s|s.timestamp()),
+        "eligibility":{"eligible":true,"reason":null},"sourceIdentity":row["source_identity"],"source":row["sourceFacts"],"executionStartedAt":row["execution_started_at"],"fromUnix":row["sourceFacts"]["researchPeriodEndUnix"].as_i64().or_else(||row["execution_started_at"].as_str().and_then(|s|chrono::DateTime::parse_from_rfc3339(s).ok()).map(|s|s.timestamp())),
         "observedThroughUnix":row["observed_through_unix"],"requestedAt":row["requested_at"],"startedAt":row["started_at"],"completedAt":row["completed_at"],
         "replayBatchId":if completed {row["batch_id"].clone()}else{Value::Null},"progress":row["progress"],"counts":if completed{totals.clone()}else{Value::Null},
         "meanR":if completed{totals["meanR"].clone()}else{Value::Null},"error":row["error"],"report":if completed{row["report"].clone()}else{Value::Null}});

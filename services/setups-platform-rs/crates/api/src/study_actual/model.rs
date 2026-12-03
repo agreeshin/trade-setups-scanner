@@ -18,6 +18,8 @@ pub struct Source {
     pub instruments: Vec<StudyInstrument>,
     pub start_unix: f64,
     pub execution_started_at: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub research_period_end_unix: Option<i64>,
     pub direction: setups_analytics::TradeDirection,
     pub analytics: EffectiveAnalytics,
     pub tp_pct: f64,
@@ -66,6 +68,9 @@ async fn load_source(
     }
     let spec: StudyRequest =
         serde_json::from_value(row.get("spec")).map_err(|_| "study_recipe_unavailable")?;
+    let period_end = DateTime::from_timestamp(spec.to_unix, 0)
+        .filter(|_| spec.from_unix >= 0 && spec.from_unix < spec.to_unix)
+        .ok_or("study_period_unavailable")?;
     let result: Value = row
         .get::<Option<Value>, _>("result")
         .ok_or("winner_missing")?;
@@ -170,7 +175,7 @@ async fn load_source(
     let artifact_id = artifact
         .as_ref()
         .and_then(|_| artifact_row.as_ref().map(|r| r.get::<i64, _>("id")));
-    let context_open = first_signal_open(start)
+    let context_open = first_signal_open(period_end)
         - a.cluster_gap_minutes
             .filter(|_| a.cluster_enabled)
             .unwrap_or(0)
@@ -190,8 +195,9 @@ async fn load_source(
         algorithm_version: spec.algorithm_version,
         params,
         instruments: spec.instruments,
-        start_unix: start.timestamp() as f64 + start.timestamp_subsec_nanos() as f64 / 1e9,
+        start_unix: spec.to_unix as f64,
         execution_started_at: start,
+        research_period_end_unix: Some(spec.to_unix),
         direction: spec.direction,
         analytics,
         tp_pct: selected.tp_pct,
@@ -243,12 +249,20 @@ pub fn first_signal_open(start: DateTime<Utc>) -> i64 {
     first_close - 60
 }
 impl Source {
+    pub fn replay_start(&self) -> Result<DateTime<Utc>, &'static str> {
+        // Jobs already queued before the change keep their admitted boundary.
+        match self.research_period_end_unix {
+            Some(end) => DateTime::from_timestamp(end, 0).ok_or("study_period_unavailable"),
+            None => Ok(self.execution_started_at),
+        }
+    }
+
     pub fn refresh_eligibility(&self, cutoff: i64) -> Result<(), &'static str> {
         let input_minutes = (cutoff - self.selection_from_open_unix).max(0) / 60
             + i64::from(self.params.baseline_long_days()) * 1440;
         if cutoff < 0
             || input_minutes > MAX_CANDLES
-            || cutoff - self.execution_started_at.timestamp() > 3660 * 86400
+            || cutoff - self.replay_start()?.timestamp() > 3660 * 86400
         {
             return Err("study_actual_period_budget_exceeded");
         }
@@ -273,6 +287,9 @@ pub fn chart(source: &Source, cutoff: i64, actual: Vec<Value>) -> Value {
     let mut report = json!({"sourceArtifactId":source.source_artifact_id,"retrospective":true,"executionStartedAt":source.execution_started_at,"observedThroughUnix":cutoff,
         "actual":{"daily":actual},"historical":{"availability":unavailable,"daily":[]},"originalObjective":source.objective,"originalEndpoint":source.original_endpoint,
         "projection":{"availability":unavailable,"method":null,"points":[],"fittedOnPostStudyData":false}});
+    if let Some(end) = source.research_period_end_unix {
+        report["researchPeriodEndUnix"] = json!(end);
+    }
     if let Some(artifact) = &source.artifact {
         if let MetricAvailability::Available { value } = &artifact.daily {
             report["historical"] = json!({"availability":{"status":"available"},"daily":value.iter().map(|p|json!({"dayUnix":p.day_start_unix,"plotAtUnix":(p.day_start_unix as f64).min(source.start_unix),"meanR":p.mean_r,"closedCount":p.tp_count+p.sl_count,"tpCount":p.tp_count,"slCount":p.sl_count})).collect::<Vec<_>>()});

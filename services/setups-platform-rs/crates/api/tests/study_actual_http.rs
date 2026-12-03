@@ -561,6 +561,9 @@ async fn headless_default_automatic_runtime_skips_invalid_source_and_reports_can
     let runtime=start_actual_runtime(state,2).await.unwrap();let completed=wait(&pool,valid,"completed").await;
     assert_eq!(completed["request_origin"],"automatic");assert!(db::get(&pool,"admin",invalid).await.unwrap().is_none(),"invalid source never admits or cleans an actual revision");
     let (_,detail)=http(&app,"GET",&format!("/v1/optimization-studies/{valid}/actual")).await;canonical(&detail,valid);assert_eq!(detail["requestOrigin"],"automatic");
+    assert_eq!(detail["fromUnix"], start - 60);
+    assert_eq!(detail["report"]["researchPeriodEndUnix"], start - 60);
+    assert_eq!(detail["report"]["executionStartedAt"], json!(chrono::DateTime::from_timestamp(start,0).unwrap()));
     let (_,history)=http(&app,"GET","/v1/optimization-studies?limit=100").await;
     assert_eq!(history["studies"].as_array().unwrap().iter().find(|s|s["id"]==valid).unwrap()["actual"]["requestOrigin"],"automatic");
     runtime.stop().await;market.stop.cancel();server.abort();let _=server.await;
@@ -676,6 +679,7 @@ async fn legacy_event_only_sources_keep_exact_fraction_offsets_and_first_valid_s
             )
             .await;
             assert_eq!(status, StatusCode::ACCEPTED, "{queued}");
+            assert_eq!(queued["fromUnix"], start - 60);
             let source: Value =
                 sqlx::query_scalar("select source from study_actualizations where study_id=$1")
                     .bind(id)
@@ -1020,6 +1024,7 @@ async fn exact_display_original_only_weighted_merge_and_refresh_preservation_wir
     assert!(before.get("lastSetupAt").is_some_and(Value::is_null));
     let original=&before["originalReport"];let display=&original["display"];
     assert_eq!(original["executionStartedAt"],"2026-11-20T23:30:00.250Z");assert_eq!(display["timeZone"],"Asia/Kathmandu");
+    assert_eq!(original["researchPeriodEndUnix"],spec["toUnix"]);
     assert_eq!(display["startDayUnix"],unix("2026-11-20T18:15:00Z"));assert_eq!(display["daily"].as_array().unwrap().len(),1);
     assert_eq!(display["daily"][0]["date"],"2026-11-21");assert_eq!(display["daily"][0]["closedCount"],4);assert_eq!(display["daily"][0]["sumR"],2.0);assert_eq!(display["daily"][0]["meanR"],0.5);
     assert_eq!(display["historical"]["availability"]["status"],"available");assert_eq!(display["historical"]["complete"],true);assert_eq!(display["historical"]["fidelity"],"native_original");assert_eq!(display["historical"]["rawReplayAvailable"],false);
@@ -1033,7 +1038,7 @@ async fn exact_display_original_only_weighted_merge_and_refresh_preservation_wir
     let job=db::claim(&pool,2).await.unwrap().unwrap();let batch=db::create_batch(&pool,&job).await.unwrap().unwrap();
     let rows=vec![json!({"setupTimeUnix":unix("2026-11-21T00:30:00Z"),"entryTimeUnix":unix("2026-11-21T00:31:00Z"),"status":"sl","riskReturn":-1.0})];
     assert!(db::append(&pool,&job,batch,db::InstrumentOutput{exchange:"fixture",category:"linear",symbol:"FIX",emitted:&json!([]),rows:&rows,quality:&json!({})}).await.unwrap());
-    let mut report=original.clone();report.as_object_mut().unwrap().remove("display");report["observedThroughUnix"]=json!(start+7200);
+    let mut report=original.clone();report.as_object_mut().unwrap().remove("display");report.as_object_mut().unwrap().remove("researchPeriodEndUnix");report["observedThroughUnix"]=json!(start+7200);
     assert!(db::finish(&pool,&job,&report,&json!({"total":1,"closed":1,"tp":0,"sl":1,"gateFailed":0,"unclosed":0,"noData":0,"meanR":-1.0})).await.unwrap());
     let (status,completed)=http(&app,"GET",&zoned).await;assert_eq!(status,StatusCode::OK,"{completed}");let merged=&completed["report"]["display"];
     assert_eq!(completed["lastSetupAt"],"2026-11-21T00:30:00Z");
@@ -1234,12 +1239,12 @@ async fn exact_display_dst_iana_midnights_old_original_and_unavailable_legacy() 
             (
                 "America%2FHavana",
                 [
-                    "2026-11-01T04:30:00Z",
-                    "2026-11-01T05:30:00Z",
-                    "2026-11-02T05:30:00Z",
+                    "2025-11-02T04:30:00Z",
+                    "2025-11-02T05:30:00Z",
+                    "2025-11-03T05:30:00Z",
                 ],
-                "2026-11-01T04:00:00Z",
-                "2026-11-02T05:00:00Z",
+                "2025-11-02T04:00:00Z",
+                "2025-11-03T05:00:00Z",
                 25,
             ),
         ] {

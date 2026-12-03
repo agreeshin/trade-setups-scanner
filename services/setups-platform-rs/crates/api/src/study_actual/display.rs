@@ -46,7 +46,7 @@ pub struct StudyDisplay {
 pub async fn detail(pool: &PgPool, owner: &str, study: i64, zone: &str) -> Result<Value, &'static str> {
     let source = model::original_source(pool, study, owner).await;
     let (start, artifact_id, identity) = match &source {
-        Ok(s) => (Some(s.execution_started_at), s.source_artifact_id, Some(s.source_identity.as_str())),
+        Ok(s) => (Some(s.replay_start()?), s.source_artifact_id, Some(s.source_identity.as_str())),
         Err(_) => (None, None, None),
     };
     let snapshot = db::display_snapshot(pool, owner, study, zone, start, artifact_id, identity).await
@@ -114,7 +114,7 @@ pub async fn detail(pool: &PgPool, owner: &str, study: i64, zone: &str) -> Resul
             _=>unreachable!("source and metadata availability must agree"),
         };
         value["report"]["combinedProjection"]=json!(combined);
-        let display = StudyDisplay { time_zone: zone.into(), start_day_unix,
+        let display = StudyDisplay { time_zone: zone.into(), start_day_unix: snapshot.actual_start_day_unix.ok_or("actual_period_invalid")?,
             daily: if observed_error.is_some(){snapshot.original_daily}else{snapshot.combined_daily},
             historical, actual };
         value["report"]["display"] = serde_json::to_value(display).map_err(|_|"study_display_invalid_outcomes")?;

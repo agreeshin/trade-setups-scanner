@@ -52,7 +52,7 @@ export interface StudyActualCombinedProjection {
   observationCutoff: number | null; revision: number | null; jobId: string | null;
 }
 export interface StudyActualReport {
-  sourceArtifactId: number | null; retrospective: true; executionStartedAt: string; observedThroughUnix: number;
+  sourceArtifactId: number | null; retrospective: true; executionStartedAt: string; researchPeriodEndUnix?: number; observedThroughUnix: number;
   historical: { availability: StudyActualAvailability; daily: StudyActualDailyPoint[] };
   actual: { daily: StudyActualDailyPoint[] };
   originalObjective: OriginalObjectiveDTO | null;
@@ -195,7 +195,7 @@ function displayQuality(value: unknown): StudyActualDisplayQuality {
     ...(value.sourceIdentity === undefined ? {} : { sourceIdentity: value.sourceIdentity }),
     ...(value.rawReplayAvailable === undefined ? {} : { rawReplayAvailable: value.rawReplayAvailable }) };
 }
-function parseDisplay(value: unknown, executionStartedAt: string, expectedTimeZone?: string): StudyActualDisplay {
+function parseDisplay(value: unknown, start: number, expectedTimeZone?: string): StudyActualDisplay {
   if (!record(value) || typeof value.timeZone !== "string" || value.timeZone.length > 128 || !count(value.startDayUnix)
     || !Array.isArray(value.daily) || value.daily.length > 3661) throw invalidReport();
   const zone = canonicalTimeZone(value.timeZone);
@@ -206,7 +206,6 @@ function parseDisplay(value: unknown, executionStartedAt: string, expectedTimeZo
     const parts = formatter.formatToParts(unix * 1000);
     return ["year", "month", "day"].map((part) => parts.find((item) => item.type === part)?.value).join("-");
   };
-  const start = Date.parse(executionStartedAt) / 1000;
   if (value.startDayUnix > start || dateKey(value.startDayUnix) !== dateKey(start)
     || dateKey(value.startDayUnix - 1) === dateKey(value.startDayUnix)) throw invalidReport();
   let previous = -Infinity;
@@ -228,6 +227,7 @@ function parseDisplay(value: unknown, executionStartedAt: string, expectedTimeZo
 function parseReport(value: unknown, expectedTimeZone?: string): StudyActualReport {
   if (!record(value) || !(value.sourceArtifactId === null || (count(value.sourceArtifactId) && value.sourceArtifactId > 0))
     || value.retrospective !== true || typeof value.executionStartedAt !== "string" || !Number.isFinite(Date.parse(value.executionStartedAt))
+    || !(value.researchPeriodEndUnix === undefined || count(value.researchPeriodEndUnix))
     || !count(value.observedThroughUnix) || !record(value.historical) || !record(value.actual) || !record(value.projection)
     || value.projection.fittedOnPostStudyData !== false || !(value.projection.method === null || typeof value.projection.method === "string")
     || !Array.isArray(value.projection.points) || value.projection.points.length > 10_000 || !record(value.originalEndpoint)
@@ -239,12 +239,13 @@ function parseReport(value: unknown, expectedTimeZone?: string): StudyActualRepo
   const combinedProjection = value.combinedProjection === undefined ? undefined : parseCombinedProjection(value.combinedProjection, value.observedThroughUnix);
   if (expectedTimeZone !== undefined && value.display === undefined) throw invalidReport();
   return { sourceArtifactId: value.sourceArtifactId, retrospective: true, executionStartedAt: value.executionStartedAt, observedThroughUnix: value.observedThroughUnix,
+    ...(value.researchPeriodEndUnix === undefined ? {} : { researchPeriodEndUnix: value.researchPeriodEndUnix }),
     historical: { availability: availability(value.historical.availability), daily: dailyPoints(value.historical.daily) },
     actual: { daily: dailyPoints(value.actual.daily) }, originalObjective: parseOriginalObjective(value.originalObjective),
     projection: { availability: availability(value.projection.availability), method: value.projection.method, points, fittedOnPostStudyData: false },
     ...(combinedProjection === undefined ? {} : { combinedProjection }),
     originalEndpoint: { meanR: availableNumber(value.originalEndpoint.meanR), forecastR: availableNumber(value.originalEndpoint.forecastR), decisionR: availableNumber(value.originalEndpoint.decisionR), atUnix: value.originalEndpoint.atUnix },
-    ...(value.display === undefined ? {} : { display: parseDisplay(value.display, value.executionStartedAt, expectedTimeZone) }) };
+    ...(value.display === undefined ? {} : { display: parseDisplay(value.display, value.researchPeriodEndUnix ?? Date.parse(value.executionStartedAt) / 1000, expectedTimeZone) }) };
 }
 function parseCombinedProjection(value: unknown, cutoff: number): StudyActualCombinedProjection {
   if (!record(value) || value.fittedOnPostStudyData !== true || !(value.method === null || typeof value.method === "string")
