@@ -11,6 +11,7 @@ mod wave_divergence;
 mod fixed;
 mod imbalance;
 mod pivot;
+mod resistance;
 mod rsi;
 mod timeframe;
 
@@ -21,6 +22,9 @@ pub use divergence::VersionedDivergence;
 pub use fixed::Fixed;
 pub use imbalance::{ImbalanceEngine, ImbalanceLimits, ImbalanceSegment};
 pub use pivot::{PivotFrame, PivotHighRay, PivotLimits, PivotParams, Ray, RayEvent, RayId, ScheduledPivotHighRay};
+pub use resistance::{ResistanceCore, ResistanceParams, ResistanceLimits, ResistanceHlc,
+    ResistanceFrame, ResistanceReadiness, ResistanceGate, ResistanceError,
+    ResistanceRayEvidence, ResistanceImbalanceEvidence, ResistanceImbalancePart, ResistanceDivergenceEvidence};
 pub use rsi::{RsiFrame, RsiInput, RsiParams, RsiWilder};
 pub use timeframe::Timeframe;
 

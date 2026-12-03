@@ -54,6 +54,29 @@ pub struct WaveDivergence {
 }
 
 impl WaveDivergence {
+    pub fn cursor(&self) -> crate::Cursor { self.rsi.cursor() }
+
+    pub fn quality(&self) -> Quality {
+        if self.rsi.quality() != Quality::Ready { return self.rsi.quality(); }
+        let required = self.params.left_bars + self.params.right_bars + self.params.max_lag;
+        if self.waves.samples.len() <= required as usize {
+            Quality::Warmup { observed: self.waves.samples.len().saturating_sub(1) as u32, required }
+        } else { Quality::Ready }
+    }
+
+    pub fn active_zone(&self) -> Option<&DivergenceZone> { self.waves.active.as_ref() }
+
+    pub(crate) fn retained_capacity_bytes(&self) -> usize {
+        std::mem::size_of::<Self>() + self.waves.samples.capacity() * std::mem::size_of::<Sample>() + 512
+    }
+
+    /// Conservative retained allocation bound, including deque growth and the
+    /// four bounded source identity strings; no input history is retained.
+    pub(crate) fn capacity_budget_bytes(params: DivergenceParams) -> usize {
+        let cap = (params.max_distance.max(params.left_bars) + params.right_bars + params.max_lag + 1) as usize;
+        std::mem::size_of::<Self>() + 2 * cap * std::mem::size_of::<Sample>() + 512
+    }
+
     pub fn new(identity: Identity, params: DivergenceParams) -> Result<Self, Error> {
         if !params.valid() {
             return Err(Error::InvalidParams);

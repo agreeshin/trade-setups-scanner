@@ -477,6 +477,8 @@ impl ImbalanceEngine {
         self.next_open
     }
 
+    pub(crate) fn first_open_at(&self) -> Option<i64> { self.first_open }
+
     /// Readiness of all selected periods. Warmed shorter TFs can already
     /// produce valid zones while a longer selected TF is still warming.
     pub fn quality(&self) -> Quality {

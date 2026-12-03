@@ -5,6 +5,29 @@ use setups_indicators::{
 };
 use sha2::{Digest, Sha256};
 
+#[test]
+fn scheduled_v2_restores_real_pending_and_active_state_and_rejects_relabelled_candidates() {
+    use setups_indicators::ScheduledPivotHighRay;
+    let limits = PivotLimits::default();
+    let mut run = ScheduledPivotHighRay::new(identity(), pivot_params(), limits, 5).unwrap();
+    for (i, high) in ["2", "10", "3", "8", "2", "9"].into_iter().enumerate() {
+        let bytes = run.encode_checkpoint().unwrap();
+        let mut restored = ScheduledPivotHighRay::from_checkpoint(&bytes, &identity(), pivot_params(), limits, 5).unwrap();
+        assert_eq!(run, restored);
+        let bar = Bar { open_at: i as i64 * 60, close_at: (i as i64 + 1) * 60,
+            high: high.parse().unwrap(), close: "1".parse().unwrap() };
+        assert_eq!(run.step(bar).unwrap(), restored.step(bar).unwrap());
+        assert_eq!(run, restored);
+        if i == 2 {
+            let pending = run.encode_checkpoint().unwrap();
+            let changed = edited(&pending, |p| p["state"]["pending"][0]["available_at"] = json!(999), true);
+            assert!(ScheduledPivotHighRay::from_checkpoint(&changed, &identity(), pivot_params(), limits, 5).is_err());
+        }
+    }
+    assert!(matches!(ScheduledPivotHighRay::from_checkpoint(&run.encode_checkpoint().unwrap(), &identity(), pivot_params(), limits, 6),
+        Err(Error::IncompatibleCheckpoint)));
+}
+
 fn identity() -> Identity {
     Identity {
         venue: "venue".into(),

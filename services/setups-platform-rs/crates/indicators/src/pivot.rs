@@ -300,7 +300,7 @@ impl PivotHighRay {
 /// V2 keeps the exact minute peak criterion and minute invalidation, but publishes
 /// only surviving candidates at UTC cadence boundaries. All consumers use this
 /// same step, including when replaying a historical prefix.
-#[derive(Debug, Clone)]
+#[derive(Debug, Eq, PartialEq)]
 pub struct ScheduledPivotHighRay {
     inner: PivotHighRay,
     confirmation_minutes: u32,
@@ -308,12 +308,29 @@ pub struct ScheduledPivotHighRay {
     active: Vec<Ray>,
 }
 
+impl Clone for ScheduledPivotHighRay {
+    fn clone(&self) -> Self {
+        let capacity = self.inner.limits.capacity().expect("validated pivot limits");
+        let mut pending = Vec::with_capacity(capacity);
+        let mut active = Vec::with_capacity(capacity);
+        pending.extend(self.pending.iter().copied());
+        active.extend(self.active.iter().copied());
+        Self { inner: self.inner.clone(), confirmation_minutes: self.confirmation_minutes, pending, active }
+    }
+}
+
+fn scheduled_id(minutes: u32, id: RayId) -> RayId {
+    RayId(Sha256::digest(serde_json::to_vec(&(2u16, minutes, id)).expect("typed ray identity")).into())
+}
+
 impl ScheduledPivotHighRay {
     pub fn new(identity: Identity, params: PivotParams, limits: PivotLimits, confirmation_minutes: u32) -> Result<Self, Error> {
         if !(1..=1440).contains(&confirmation_minutes) {
             return Err(Error::InvalidParams);
         }
-        Ok(Self { inner: PivotHighRay::new(identity, params, limits)?, confirmation_minutes, pending: Vec::new(), active: Vec::new() })
+        let capacity = limits.capacity()?;
+        Ok(Self { inner: PivotHighRay::new(identity, params, limits)?, confirmation_minutes,
+            pending: Vec::with_capacity(capacity), active: Vec::with_capacity(capacity) })
     }
 
     pub fn active_rays(&self) -> &[Ray] { &self.active }
@@ -321,6 +338,11 @@ impl ScheduledPivotHighRay {
     pub fn quality(&self) -> Quality { self.inner.quality() }
 
     pub fn cursor(&self) -> Cursor { self.inner.cursor() }
+
+    pub fn retained_capacity_bytes(&self) -> usize {
+        self.inner.retained_capacity_bytes()
+            + (self.pending.capacity() + self.active.capacity()) * size_of::<Ray>()
+    }
 
     pub fn step(&mut self, bar: Bar) -> Result<PivotFrame, Error> {
         let mut frame = self.inner.step(bar)?;
@@ -330,7 +352,7 @@ impl ScheduledPivotHighRay {
                 RayEvent::Confirmed(ray) => (ray, None),
                 RayEvent::Ended { ray, available_at } => (ray, Some(available_at)),
             };
-            ray.id = RayId(Sha256::digest(serde_json::to_vec(&(2u16, self.confirmation_minutes, ray.id)).expect("typed ray identity")).into());
+            ray.id = scheduled_id(self.confirmation_minutes, ray.id);
             if let Some(available_at) = end {
                 if let Some(index) = self.pending.iter().position(|item| item.id == ray.id) {
                     self.pending.remove(index);
@@ -353,4 +375,39 @@ impl ScheduledPivotHighRay {
         frame.active_count = self.active.len();
         Ok(frame)
     }
+
+    pub fn encode_checkpoint(&self) -> Result<Vec<u8>, Error> {
+        crate::checkpoint::encode("pivot-high-ray/scheduled-v2", ScheduledState {
+            confirmation_minutes: self.confirmation_minutes,
+            inner: self.inner.encode_checkpoint()?, pending: self.pending.clone(), active: self.active.clone(),
+        })
+    }
+
+    pub fn from_checkpoint(bytes: &[u8], identity: &Identity, params: PivotParams,
+        limits: PivotLimits, confirmation_minutes: u32) -> Result<Self, Error> {
+        let state: ScheduledState = crate::checkpoint::decode(bytes, "pivot-high-ray/scheduled-v2")?;
+        if state.confirmation_minutes != confirmation_minutes { return Err(Error::IncompatibleCheckpoint); }
+        let mut run = Self::new(identity.clone(), params, limits, confirmation_minutes)?;
+        run.inner = PivotHighRay::from_checkpoint(&state.inner, identity, params, limits)?;
+        let cadence = i128::from(confirmation_minutes) * 60;
+        for &raw in run.inner.active_rays() {
+            let scheduled = (i128::from(raw.available_at) + cadence - 1).div_euclid(cadence) * cadence;
+            let mut ray = Ray { id: scheduled_id(confirmation_minutes, raw.id), ..raw };
+            if scheduled <= i128::from(run.cursor().next_open_at) {
+                ray.available_at = i64::try_from(scheduled).map_err(|_| Error::InvalidCheckpoint)?;
+                run.active.push(ray);
+            } else { run.pending.push(ray); }
+        }
+        if state.pending != run.pending || state.active != run.active { return Err(Error::InvalidCheckpoint); }
+        Ok(run)
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ScheduledState {
+    confirmation_minutes: u32,
+    inner: Vec<u8>,
+    pending: Vec<Ray>,
+    active: Vec<Ray>,
 }
