@@ -5,6 +5,13 @@ use setups_domain::decimal::DecimalError;
 use setups_domain::{AlgorithmParams, MINUTE_SECONDS, PushStatus, SpikeSetup};
 use setups_indicators::{VersionedDivergence, DivergenceFrame, DivergenceParams, Fixed, Identity};
 
+mod resistance;
+pub use resistance::{
+    ResistanceReplayCheckpoint, ResistanceReplayCursor, ResistanceReplayError, ResistanceReplayGap,
+    ResistanceReplayLimits, ResistanceReplayOptions, ResistanceReplayPage, ResistanceReplayReadiness,
+    ResistanceReplayStop, resistance_replay_page,
+};
+
 pub const PAGE_LIMIT: usize = 5000;
 
 const DEFAULT_PAGE_LIMIT: u32 = 1000;
