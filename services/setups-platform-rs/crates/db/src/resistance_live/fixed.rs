@@ -10,6 +10,7 @@ use setups_domain::{ResistanceShortParams, resistance::RESISTANCE_SHORT_ALGORITH
 use sqlx::{PgPool, Postgres, Row, Transaction, postgres::PgRow};
 
 pub const MAX_SOURCES: i64 = 1000;
+pub mod controller;
 const SOURCE_LOCK: i64 = 72_423_447;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -154,7 +155,7 @@ pub async fn read_control(pool: &PgPool) -> Result<Control, Error> {
     Ok(control)
 }
 
-async fn selected(
+pub async fn selected_in(
     tx: &mut Transaction<'_, Postgres>,
     control: &Control,
     instrument: &str,
@@ -212,7 +213,7 @@ pub async fn bind_source_in(
     source: &Source,
 ) -> Result<Option<Fence>, Error> {
     let control = lock_control_in(tx).await?;
-    if &control != expected || !selected(tx, &control, instrument).await? {
+    if &control != expected || !selected_in(tx, &control, instrument).await? {
         return Ok(None);
     }
     sqlx::query("select pg_advisory_xact_lock($1)")
@@ -257,7 +258,7 @@ pub async fn read_fence_in(
     instrument: &str,
 ) -> Result<Option<Snapshot>, Error> {
     let control = lock_control_in(tx).await?;
-    if !selected(tx, &control, instrument).await? {
+    if !selected_in(tx, &control, instrument).await? {
         return Ok(None);
     }
     let row = sqlx::query("select generation,source_identity,source_hash from resistance_fixed_sources where instrument_key=$1 for share")

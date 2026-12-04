@@ -1,8 +1,8 @@
-//! Inactive native fixed-live adapter. No legacy params, tail bootstrap,
-//! registry, controller loop or automatic commit. One owner holds a serialized
+//! Native fixed-live page adapter. No legacy params or tail bootstrap. The
+//! bounded controller owns admission/transactions. One page owns a serialized
 //! checkpoint (<=32 MiB); a preparation owns one bounded replay page and <=32
 //! native events. Core/codec scratch is request-local and dropped on all exits.
-//! Progress MUST be saved by the controller in the same tx as persist_in.
+//! Progress is saved by controller in the same tx as persist_in.
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use setups_db::{
@@ -31,6 +31,7 @@ pub enum Error {
     Invalid(&'static str),
     Cancelled,
     SourceChanged,
+    SourceUnknown,
     SourceTimeout,
     ResourceLimit,
     State(state::Error),
@@ -39,6 +40,7 @@ pub enum Error {
     Market(setups_mdclient::MdClientError),
     Carrier(carrier::Error),
     Database(sqlx::Error),
+    Settings(setups_db::DbError),
 }
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -54,6 +56,7 @@ impl std::error::Error for Error {
             Self::Market(e) => Some(e),
             Self::Carrier(e) => Some(e),
             Self::Database(e) => Some(e),
+            Self::Settings(e) => Some(e),
             _ => None,
         }
     }
@@ -88,6 +91,13 @@ impl From<sqlx::Error> for Error {
         Self::Database(e)
     }
 }
+impl From<setups_db::DbError> for Error {
+    fn from(e: setups_db::DbError) -> Self {
+        Self::Settings(e)
+    }
+}
+
+pub(crate) mod controller;
 
 fn cancelled(cancel: Option<&CancelToken>) -> Result<(), Error> {
     if cancel.is_some_and(CancelToken::is_cancelled) {
@@ -274,6 +284,7 @@ pub struct Admission {
     identity: ResistanceDetectorIdentity,
     params: ResistanceShortParams,
     bootstrap: ResistanceBootstrap,
+    reconstruction_cutoff: i64,
 }
 impl Admission {
     /// floor is frozen once for this generation and must be reloaded, not set
@@ -284,6 +295,15 @@ impl Admission {
         instrument: carrier::Instrument,
         floor: i64,
     ) -> Result<Self, Error> {
+        Self::from_snapshot_at(snapshot, instrument_id, instrument, floor, floor)
+    }
+    pub fn from_snapshot_at(
+        snapshot: fixed::Snapshot,
+        instrument_id: i64,
+        instrument: carrier::Instrument,
+        floor: i64,
+        reconstruction_cutoff: i64,
+    ) -> Result<Self, Error> {
         if !snapshot.control.enabled
             || snapshot.control.generation != snapshot.fence.generation
             || snapshot.fence.version != 1
@@ -291,6 +311,9 @@ impl Admission {
             || snapshot.source.hash() != snapshot.fence.source.hash
             || floor < 0
             || floor % 60 != 0
+            || reconstruction_cutoff < 0
+            || reconstruction_cutoff % 60 != 0
+            || reconstruction_cutoff > floor
             || !(1..=i64::from(i32::MAX)).contains(&instrument_id)
             || snapshot.fence.instrument_key
                 != format!(
@@ -307,7 +330,7 @@ impl Admission {
         if identity.source.venue != instrument.exchange
             || identity.source.instrument != instrument.symbol
             || identity.source.source != "canonical-1m"
-            || floor < identity.source.canonical_start
+            || reconstruction_cutoff < identity.source.canonical_start
         {
             return Err(Error::Invalid("admitted_origin"));
         }
@@ -322,6 +345,7 @@ impl Admission {
             identity,
             params: snapshot.control.params,
             bootstrap,
+            reconstruction_cutoff,
         })
     }
     async fn verify<S: VerifiedSource>(
@@ -341,6 +365,9 @@ impl Admission {
         let seen = observe(source, &query, cutoff, cancel).await?;
         if seen.earliest_open != Some(self.identity.source.canonical_start) {
             return Err(Error::SourceChanged);
+        }
+        if seen.guard.status == setups_mdclient::TailReadGuardStatus::Unknown {
+            return Err(Error::SourceUnknown);
         }
         query
             .validated_token(Some(&seen.guard))
@@ -460,11 +487,12 @@ impl Run {
     ) -> Result<Preparation, Error> {
         cancelled(cancel)?;
         let floor = self.admission.bootstrap.emission_floor();
-        if cutoff < floor || cutoff < self.cursor || cutoff % 60 != 0 {
+        let reconstruction = self.admission.reconstruction_cutoff;
+        if cutoff < reconstruction || cutoff < self.cursor || cutoff % 60 != 0 {
             return Err(Error::Invalid("closed_cutoff"));
         }
-        let cold = self.cursor < floor;
-        let protected = if cold { floor } else { self.cursor };
+        let cold = self.cursor < reconstruction;
+        let protected = if cold { reconstruction } else { self.cursor };
         let base = if cold {
             token(&self.admission.identity.source.snapshot)?
         } else {
@@ -480,13 +508,14 @@ impl Run {
                 ..self
             }));
         }
-        let target = if cold { floor } else { cutoff };
+        let target = if cold { reconstruction } else { cutoff };
+        let export_from = floor.min(target);
         let end = target
             .checked_add(1)
             .ok_or(Error::Invalid("cutoff_overflow"))?;
         let saved = ResistanceReplayCheckpoint {
             version: 1,
-            from_unix: floor,
+            from_unix: export_from,
             to_unix: end,
             observation_cutoff: target,
             cursor: ResistanceReplayCursor {
@@ -500,7 +529,7 @@ impl Run {
                 identity: &self.admission.identity,
                 params: self.admission.params.clone(),
                 bootstrap: self.admission.bootstrap,
-                from_unix: floor,
+                from_unix: export_from,
                 to_unix: end,
                 observation_cutoff: target,
                 detector_limits: Default::default(),
@@ -526,7 +555,7 @@ impl Run {
             .admission
             .verify(
                 source,
-                if cold { floor } else { next },
+                if cold { reconstruction } else { next },
                 if cold { &base } else { &before },
                 cutoff,
                 cancel,
@@ -620,8 +649,8 @@ impl Prepared {
         source: &S,
         cancel: Option<&CancelToken>,
     ) -> Result<SourceProof, Error> {
-        let floor = self.admission.bootstrap.emission_floor();
-        let cold = self.to < floor;
+        let reconstruction = self.admission.reconstruction_cutoff;
+        let cold = self.to < reconstruction;
         let previous = if cold {
             token(&self.admission.identity.source.snapshot)?
         } else {
@@ -631,7 +660,7 @@ impl Prepared {
             .admission
             .verify(
                 source,
-                if cold { floor } else { self.to },
+                if cold { reconstruction } else { self.to },
                 &previous,
                 self.cutoff,
                 cancel,

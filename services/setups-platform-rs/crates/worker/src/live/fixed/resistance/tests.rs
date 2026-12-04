@@ -259,7 +259,7 @@ async fn inactive_native_fixed_adapter_canonical_atomic_restart_gap_and_fence() 
         let reads=source.0.lock().unwrap().reads.len();
         run=restart(&pool,&snapshot,&identity).await;
         source.0.lock().unwrap().unknown=true;
-        assert!(matches!(run.prepare(&source,origin+75*60,"Native fixed",None).await,Err(Error::SourceChanged)));
+        assert!(matches!(run.prepare(&source,origin+75*60,"Native fixed",None).await,Err(Error::SourceUnknown)));
         assert_eq!(source.0.lock().unwrap().reads.len(),reads);
         source.0.lock().unwrap().unknown=false;
         run=restart(&pool,&snapshot,&identity).await;

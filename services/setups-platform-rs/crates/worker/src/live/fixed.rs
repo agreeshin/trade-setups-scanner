@@ -26,8 +26,7 @@ const DEFAULT_HISTORY_BYTES: usize = 4 * 1024 * 1024 * 1024;
 
 mod guard;
 
-// Inactive native adapter; registry/controller-loop wiring is a separate slice.
-#[allow(dead_code)]
+// Typed native entry is opt-in via explicit resistance settings, not registry defaults.
 pub(crate) mod resistance;
 
 fn invalid(message: impl Into<String>) -> WorkerError {
@@ -1019,6 +1018,7 @@ pub(super) async fn run(
     let mut runtime = Runtime::default();
     let mut preparation = crate::preparation::Preparation::default();
     let client = Arc::new(MarketDataClient::new(&url, &key));
+    let native = tokio::spawn(resistance::controller::run(pool.clone(),client.clone(),stopped.clone(),notify.clone()));
     let mut catalog = Vec::new();
     let mut catalog_at = Instant::now() - Duration::from_secs(60);
     let mut tasks = tokio::task::JoinSet::new();
@@ -1193,6 +1193,9 @@ pub(super) async fn run(
     // Abort/dropped transactions roll back; then release every retained symbol.
     tasks.abort_all();
     while tasks.join_next().await.is_some() {}
+    if native.await.is_err() {
+        eprintln!("[fixed-resistance] code=controller_join_failed");
+    }
     runtime.clear();
     preparation.clear();
     let _ = settings_set(

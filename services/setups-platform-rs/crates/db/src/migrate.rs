@@ -27,6 +27,7 @@ const STUDY_CURRENT_PRESENTATION: &str = "0032_study_current_presentation.sql";
 const CHART_WORKSPACE: &str = "0033_chart_workspace.sql";
 const RESISTANCE_LIVE_STATE: &str = "0034_resistance_live_state.sql";
 const RESISTANCE_FIXED_FENCE: &str = "0035_resistance_fixed_fence.sql";
+const RESISTANCE_FIXED_PROGRESS: &str = "0036_resistance_fixed_progress.sql";
 const MIGRATIONS: &[&str] = &[
     BASELINE,
     RUN_NAMES,
@@ -54,6 +55,7 @@ const MIGRATIONS: &[&str] = &[
     CHART_WORKSPACE,
     RESISTANCE_LIVE_STATE,
     RESISTANCE_FIXED_FENCE,
+    RESISTANCE_FIXED_PROGRESS,
 ];
 
 fn migration_source(name: &str) -> &'static str {
@@ -90,6 +92,7 @@ fn migration_source(name: &str) -> &'static str {
         CHART_WORKSPACE => include_str!("../migrations/0033_chart_workspace.sql"),
         RESISTANCE_LIVE_STATE => include_str!("../migrations/0034_resistance_live_state.sql"),
         RESISTANCE_FIXED_FENCE => include_str!("../migrations/0035_resistance_fixed_fence.sql"),
+        RESISTANCE_FIXED_PROGRESS => include_str!("../migrations/0036_resistance_fixed_progress.sql"),
         other => unreachable!("unknown migration {other}"),
     }
 }
@@ -161,8 +164,14 @@ mod tests {
 
     #[test]
     fn resistance_fixed_fence_migration_is_registered() {
-        assert_eq!(MIGRATIONS.last(), Some(&RESISTANCE_FIXED_FENCE));
+        assert!(MIGRATIONS.contains(&RESISTANCE_FIXED_FENCE));
         assert!(migration_source(RESISTANCE_FIXED_FENCE).contains("DEFERRABLE INITIALLY DEFERRED"));
+    }
+
+    #[test]
+    fn resistance_fixed_progress_migration_is_registered() {
+        assert_eq!(MIGRATIONS.last(), Some(&RESISTANCE_FIXED_PROGRESS));
+        assert!(migration_source(RESISTANCE_FIXED_PROGRESS).contains("CREATE TABLE resistance_fixed_progress"));
     }
 
     #[test]
@@ -196,6 +205,7 @@ mod tests {
                 CHART_WORKSPACE,
                 RESISTANCE_LIVE_STATE,
                 RESISTANCE_FIXED_FENCE,
+                RESISTANCE_FIXED_PROGRESS,
             ]
         );
         let source = migration_source(RUN_NAMES);
