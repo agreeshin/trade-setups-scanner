@@ -2,6 +2,7 @@
 pub(crate) mod snapshot;
 mod manual_runtime;
 mod manual_frozen;
+pub mod manual_resistance_request;
 
 use crate::{
     auth::SessionAuth, config::OptimizationConfig, controls::optimization_descriptors,
