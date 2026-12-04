@@ -1,4 +1,5 @@
-//! Versioned, causal indicator cores. No I/O, cache or strategy side effects.
+//! Versioned, causal indicator cores. No strategy side effects or global cache.
+//! Cores have no I/O; the optional prepared archive owns caller-supplied streams.
 //!
 //! Each run owns bounded state and releases it on drop. Inputs are projections
 //! of a caller's frozen canonical source, not reconstructed from close prices.
@@ -26,6 +27,8 @@ pub use resistance::{ResistanceCore, ResistanceParams, ResistanceLimits, Resista
     ResistanceFrame, ResistanceReadiness, ResistanceGate, ResistanceError,
     ResistanceRayEvidence, ResistanceImbalanceEvidence, ResistanceImbalancePart, ResistanceDivergenceEvidence};
 pub use resistance::{ResistancePreparedFrame, ResistanceFeatureQuery, ResistanceAssessment};
+pub use resistance::{ResistanceArchiveBinding, ResistanceArchiveError, ResistanceArchiveLimits,
+    ResistanceArchiveReader, ResistanceArchiveResource, ResistanceArchiveSeal, ResistanceArchiveWriter};
 pub use rsi::{RsiFrame, RsiInput, RsiParams, RsiWilder};
 pub use timeframe::Timeframe;
 

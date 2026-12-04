@@ -17,6 +17,14 @@ use std::{
 const DEFINITION: &str = "resistance_short/features-v1";
 const IMBALANCE_TFS: [&str; 7] = ["15m", "30m", "1h", "2h", "4h", "1d", "1w"];
 
+#[path = "resistance_archive.rs"]
+mod archive;
+pub use archive::{
+    ResistanceArchiveBinding, ResistanceArchiveError, ResistanceArchiveLimits,
+    ResistanceArchiveReader, ResistanceArchiveResource, ResistanceArchiveSeal,
+    ResistanceArchiveWriter,
+};
+
 #[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct ResistanceParams {
