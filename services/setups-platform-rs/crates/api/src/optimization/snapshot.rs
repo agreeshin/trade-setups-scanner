@@ -1,3 +1,8 @@
+// TODO(resistance): admit this only with explicit v2 manifest/restore routing.
+#[allow(dead_code)]
+#[path = "resistance_snapshot.rs"]
+pub(crate) mod resistance;
+
 use super::JobError;
 use crate::config::OptimizationConfig;
 use futures::StreamExt;
