@@ -347,11 +347,29 @@ impl Profile {
             slot,
         })
     }
+    fn initialization(&self) -> Result<live::LiveInitialization, Error> {
+        let init = self
+            .slot
+            .live_initialization
+            .as_ref()
+            .ok_or(Error::Invalid("live_initialization_unavailable"))?;
+        if init.version != 1
+            || init.anchor_close_unix < 0
+            || init.anchor_close_unix % 60 != 0
+            || init.detector_from_open_unix < 0
+            || init.detector_from_open_unix % 60 != 0
+            || init.detector_from_open_unix > init.anchor_close_unix
+            || init.anchor_close_unix.checked_add(60) != Some(init.emit_from_close_unix)
+        {
+            return Err(Error::Invalid("live_initialization"));
+        }
+        Ok(init.clone())
+    }
 }
 
 pub struct Run {
     profile: Profile,
-    lease: live::WarmupLease,
+    initialization: live::LiveInitialization,
     instrument: carrier::Instrument,
     instrument_id: i64,
     identity: ResistanceDetectorIdentity,
@@ -364,18 +382,17 @@ pub struct Run {
 impl Run {
     pub async fn new<S: VerifiedSource>(
         profile: Profile,
-        lease: live::WarmupLease,
         instrument: carrier::Instrument,
         instrument_id: i64,
         source: &S,
+        observation_cutoff: i64,
         cancel: Option<&CancelToken>,
     ) -> Result<Self, Error> {
         cancelled(cancel)?;
-        if lease.owner_id != profile.slot.owner_id
-            || lease.algorithm_id != ALGORITHM
-            || lease.slot_id != profile.slot.slot_id
-            || lease.generation_id != profile.slot.generation_id
-            || lease.config_revision != profile.slot.config_revision
+        let initialization = profile.initialization()?;
+        if observation_cutoff < 60
+            || observation_cutoff % 60 != 0
+            || observation_cutoff < initialization.anchor_close_unix
             || !profile.instruments.iter().any(|v| {
                 v.exchange == instrument.exchange
                     && v.category == instrument.category
@@ -393,13 +410,13 @@ impl Run {
                 to_unix: 0,
                 previous: None,
             },
-            lease.initialization.anchor_close_unix,
+            observation_cutoff,
             cancel,
         )
         .await?;
         let origin = seen
             .earliest_open
-            .filter(|v| *v >= 0 && *v % 60 == 0 && *v < lease.initialization.anchor_close_unix)
+            .filter(|v| *v >= 0 && *v % 60 == 0 && *v < observation_cutoff)
             .ok_or(Error::Invalid("canonical_origin_unavailable"))?;
         let read_token = seen.guard.token.ok_or(Error::SourceUnknown)?;
         read_token.validate()?;
@@ -419,11 +436,11 @@ impl Run {
             },
         };
         identity.consumer = store::consumer_id(
-            &lease.owner_id,
-            lease.slot_id,
-            lease.generation_id,
-            lease.config_revision,
-            lease.initialization.anchor_close_unix,
+            &profile.slot.owner_id,
+            profile.slot.slot_id,
+            profile.slot.generation_id,
+            profile.slot.config_revision,
+            initialization.anchor_close_unix,
             &identity,
         )?;
         // Expose bounded raw warmup outputs only inside this request so the
@@ -442,7 +459,7 @@ impl Run {
             cursor: origin,
             checkpoint: detector.encode_checkpoint()?,
             profile,
-            lease,
+            initialization,
             instrument,
             instrument_id,
             identity,
@@ -453,19 +470,19 @@ impl Run {
     }
     pub fn restore(
         profile: Profile,
-        lease: live::WarmupLease,
         instrument: carrier::Instrument,
         progress: store::Progress,
         saved: state::StoredState,
     ) -> Result<Self, Error> {
         progress.validate()?;
+        let initialization = profile.initialization()?;
         if saved.head != progress.head
-            || saved.identity.owner_id != lease.owner_id
+            || saved.identity.owner_id != profile.slot.owner_id
             || saved.identity.params != profile.params
             || saved.identity.scope
                 != (state::Scope::Adaptive {
-                    profile_id: lease.slot_id,
-                    generation_id: lease.generation_id,
+                    profile_id: profile.slot.slot_id,
+                    generation_id: profile.slot.generation_id,
                 })
             || saved.identity.instrument_key
                 != format!(
@@ -474,17 +491,13 @@ impl Run {
                 )
             || saved.identity.detector.consumer
                 != store::consumer_id(
-                    &lease.owner_id,
-                    lease.slot_id,
-                    lease.generation_id,
-                    lease.config_revision,
-                    lease.initialization.anchor_close_unix,
+                    &profile.slot.owner_id,
+                    profile.slot.slot_id,
+                    profile.slot.generation_id,
+                    profile.slot.config_revision,
+                    initialization.anchor_close_unix,
                     &saved.identity.detector,
                 )?
-            || profile.slot.owner_id != lease.owner_id
-            || profile.slot.slot_id != lease.slot_id
-            || profile.slot.generation_id != lease.generation_id
-            || profile.slot.config_revision != lease.config_revision
         {
             return Err(Error::Invalid("restore_binding"));
         }
@@ -501,7 +514,7 @@ impl Run {
         Ok(Self {
             cursor: detector.next_open_at(),
             profile,
-            lease,
+            initialization,
             instrument,
             instrument_id: progress.instrument_id,
             identity: saved.identity.detector,
@@ -543,14 +556,14 @@ impl Run {
     ) -> Result<Prepared, Error> {
         cancelled(cancel)?;
         if cutoff < self.cursor
-            || cutoff < self.lease.initialization.anchor_close_unix
+            || cutoff < self.initialization.anchor_close_unix
             || cutoff % 60 != 0
         {
             return Err(Error::Invalid("cutoff"));
         }
-        let cold = self.cursor < self.lease.initialization.anchor_close_unix;
+        let cold = self.cursor < self.initialization.anchor_close_unix;
         let target = if cold {
-            self.lease.initialization.anchor_close_unix
+            self.initialization.anchor_close_unix
         } else {
             cutoff
         };
@@ -664,14 +677,14 @@ impl Run {
             return Err(Error::Invalid("cluster_cooldown_parity"));
         }
         let state = state::PreparedState::capture(
-            self.lease.owner_id.clone(),
+            self.profile.slot.owner_id.clone(),
             format!(
                 "{}/{}/{}",
                 self.instrument.exchange, self.instrument.category, self.instrument.symbol
             ),
             state::Scope::Adaptive {
-                profile_id: self.lease.slot_id,
-                generation_id: self.lease.generation_id,
+                profile_id: self.profile.slot.slot_id,
+                generation_id: self.profile.slot.generation_id,
             },
             &detector,
         )?;
@@ -684,7 +697,7 @@ impl Run {
                     from_open_unix: self.cursor,
                     next_open_unix: next,
                     observation_cutoff: target,
-                    config_revision: Some(self.lease.config_revision),
+                    config_revision: Some(self.profile.slot.config_revision),
                     fixed_fence: None,
                     external_name: &self.profile.slot.external_name,
                     recommendation: Some(&self.profile.recommendation),
@@ -692,10 +705,7 @@ impl Run {
                 setup,
             )?);
         }
-        let ready = next >= target
-            && page.readiness.last().is_some_and(|r| {
-                r.to_open_unix == target && r.score == setups_indicators::ResistanceReadiness::Ready
-            });
+        let disposition = Disposition::from_page(next, target, page.readiness.last());
         Ok(Prepared {
             run: self,
             state,
@@ -703,12 +713,73 @@ impl Run {
             to: next,
             cutoff,
             selected,
-            ready,
+            disposition,
             stop: page.stop,
             events,
             publication_floor,
         })
     }
+}
+/// One bounded last-interval disposition, not a second history/checkpoint.
+/// Unobserved coverage is not evidence that the instrument has no data.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Disposition {
+    CatchingUp {
+        through_unix: i64,
+    },
+    Unobserved,
+    Waiting {
+        score: setups_indicators::ResistanceReadiness,
+        divergence_gate: setups_indicators::ResistanceGate,
+    },
+    Ready,
+}
+impl Disposition {
+    fn from_page(
+        next: i64,
+        target: i64,
+        last: Option<&setups_replay::ResistanceReplayReadiness>,
+    ) -> Self {
+        if next < target {
+            return Self::CatchingUp {
+                through_unix: target,
+            };
+        }
+        match last.filter(|last| last.to_open_unix == target) {
+            Some(last)
+                if last.score == setups_indicators::ResistanceReadiness::Ready
+                    && last.divergence_gate != setups_indicators::ResistanceGate::Unavailable =>
+            {
+                Self::Ready
+            }
+            Some(last) => Self::Waiting {
+                score: last.score.clone(),
+                divergence_gate: last.divergence_gate,
+            },
+            None => Self::Unobserved,
+        }
+    }
+}
+/// Borrows the prepared body only until the caller's commit/reconciliation.
+/// A pending write alone carries a real, independently renewed warmup lease.
+pub struct PendingStage<'a> {
+    pub lease: &'a live::WarmupLease,
+    pub state: &'a state::PreparedState,
+    pub previous: Option<&'a store::Progress>,
+    pub instrument_id: i64,
+    pub read_token: store::ReadToken,
+    pub disposition: &'a Disposition,
+}
+/// Lease-free handoff to a profile-fenced native DB writer. No DB operation,
+/// admission decision, source repair or activation is performed by staging.
+pub struct ActiveStage<'a> {
+    pub slot: &'a ActiveAdaptiveSlot,
+    pub state: &'a state::PreparedState,
+    pub previous: &'a store::Progress,
+    pub read_token: store::ReadToken,
+    pub publication_floor: i64,
+    pub events: &'a [carrier::PreparedEvent],
+    pub disposition: &'a Disposition,
 }
 pub struct Prepared {
     run: Run,
@@ -717,7 +788,7 @@ pub struct Prepared {
     to: i64,
     cutoff: i64,
     pub selected: usize,
-    pub ready: bool,
+    pub disposition: Disposition,
     pub stop: ResistanceReplayStop,
     events: Vec<carrier::PreparedEvent>,
     publication_floor: Option<i64>,
@@ -727,6 +798,9 @@ pub struct SourceProof {
     read_token: TailReadToken,
 }
 impl Prepared {
+    pub fn ready(&self) -> bool {
+        self.disposition == Disposition::Ready
+    }
     pub fn cursor(&self) -> i64 {
         self.to
     }
@@ -738,7 +812,7 @@ impl Prepared {
         source: &S,
         cancel: Option<&CancelToken>,
     ) -> Result<SourceProof, Error> {
-        let cold = self.to < self.run.lease.initialization.anchor_close_unix;
+        let cold = self.to < self.run.initialization.anchor_close_unix;
         let previous = if cold {
             &self.run.read_token
         } else {
@@ -749,7 +823,7 @@ impl Prepared {
             .verify(
                 source,
                 if cold {
-                    self.run.lease.initialization.anchor_close_unix
+                    self.run.initialization.anchor_close_unix
                 } else {
                     self.to
                 },
@@ -763,24 +837,79 @@ impl Prepared {
             read_token: token,
         })
     }
-    pub async fn persist_pending_in(
+    fn proof_token(
         &self,
-        tx: &mut Transaction<'_, Postgres>,
         proof: &SourceProof,
         cancel: Option<&CancelToken>,
-    ) -> Result<Option<store::Progress>, Error> {
+    ) -> Result<store::ReadToken, Error> {
         cancelled(cancel)?;
         if proof.checksum != format!("{:x}", Sha256::digest(self.state.bytes())) {
             return Err(Error::Invalid("source_proof_binding"));
         }
+        Ok(stored_token(proof.read_token.clone()))
+    }
+    pub fn stage_pending<'a>(
+        &'a self,
+        lease: &'a live::WarmupLease,
+        proof: &SourceProof,
+        cancel: Option<&CancelToken>,
+    ) -> Result<PendingStage<'a>, Error> {
+        let slot = &self.run.profile.slot;
+        if lease.algorithm_id != ALGORITHM
+            || lease.owner_id != slot.owner_id
+            || lease.slot_id != slot.slot_id
+            || lease.generation_id != slot.generation_id
+            || lease.config_revision != slot.config_revision
+            || lease.initialization != self.run.initialization
+        {
+            return Err(Error::Invalid("pending_lease_binding"));
+        }
+        Ok(PendingStage {
+            lease,
+            state: &self.state,
+            previous: self.run.previous.as_ref(),
+            instrument_id: self.run.instrument_id,
+            read_token: self.proof_token(proof, cancel)?,
+            disposition: &self.disposition,
+        })
+    }
+    pub fn stage_active(
+        &self,
+        proof: &SourceProof,
+        cancel: Option<&CancelToken>,
+    ) -> Result<ActiveStage<'_>, Error> {
+        Ok(ActiveStage {
+            slot: &self.run.profile.slot,
+            state: &self.state,
+            previous: self
+                .run
+                .previous
+                .as_ref()
+                .ok_or(Error::Invalid("active_predecessor"))?,
+            read_token: self.proof_token(proof, cancel)?,
+            publication_floor: self
+                .publication_floor
+                .ok_or(Error::Invalid("active_publication_floor"))?,
+            events: &self.events,
+            disposition: &self.disposition,
+        })
+    }
+    pub async fn persist_pending_in(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        lease: &live::WarmupLease,
+        proof: &SourceProof,
+        cancel: Option<&CancelToken>,
+    ) -> Result<Option<store::Progress>, Error> {
+        let stage = self.stage_pending(lease, proof, cancel)?;
         Ok(store::save_pending_in(
             tx,
-            &self.run.lease,
-            &self.state,
-            self.run.previous.as_ref().map(|p| &p.head),
-            self.run.previous.as_ref(),
-            self.run.instrument_id,
-            stored_token(proof.read_token.clone()),
+            stage.lease,
+            stage.state,
+            stage.previous.map(|p| &p.head),
+            stage.previous,
+            stage.instrument_id,
+            stage.read_token,
             Default::default(),
         )
         .await?)
@@ -801,7 +930,7 @@ impl Prepared {
         .await?;
         let metadata = store::load_progress(
             pool,
-            self.run.lease.generation_id,
+            self.run.profile.slot.generation_id,
             &self.state.identity().instrument_key,
         )
         .await?;
@@ -821,32 +950,6 @@ impl Prepared {
             state::Reconciliation::Retired => state::Reconciliation::Retired,
             _ => state::Reconciliation::Changed,
         })
-    }
-    pub async fn persist_active_in(
-        &self,
-        tx: &mut Transaction<'_, Postgres>,
-        proof: &SourceProof,
-        cancel: Option<&CancelToken>,
-    ) -> Result<Option<store::Progress>, Error> {
-        cancelled(cancel)?;
-        if proof.checksum != format!("{:x}", Sha256::digest(self.state.bytes())) {
-            return Err(Error::Invalid("source_proof_binding"));
-        }
-        Ok(store::save_active_in(
-            tx,
-            &self.run.lease,
-            &self.state,
-            self.run
-                .previous
-                .as_ref()
-                .ok_or(Error::Invalid("active_predecessor"))?,
-            stored_token(proof.read_token.clone()),
-            self.publication_floor
-                .ok_or(Error::Invalid("active_publication_floor"))?,
-            &self.events,
-            Default::default(),
-        )
-        .await?)
     }
 }
 

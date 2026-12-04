@@ -13,6 +13,7 @@ struct Feed {
     unknown: bool,
     invalid: bool,
     reads: usize,
+    observations: Vec<i64>,
     quiet: bool,
 }
 struct Source(Mutex<Feed>, i64);
@@ -26,6 +27,7 @@ impl Source {
                 unknown: false,
                 invalid: false,
                 reads: 0,
+                observations: Vec::new(),
                 quiet: false,
             }),
             base,
@@ -71,8 +73,10 @@ impl OhlcSource for Source {
     }
 }
 impl VerifiedSource for Source {
-    async fn observe(&self, q: &TailReadGuardQuery, _cutoff: i64) -> Result<Observation, Error> {
-        let f = self.0.lock().unwrap();
+    async fn observe(&self, q: &TailReadGuardQuery, cutoff: i64) -> Result<Observation, Error> {
+        let mut f = self.0.lock().unwrap();
+        assert!(f.observations.len() < 64);
+        f.observations.push(cutoff);
         let status = if f.unknown {
             TailReadGuardStatus::Unknown
         } else if f.invalid {
@@ -262,6 +266,15 @@ async fn accepted(
             .unwrap(),
         1
     );
+    slot_record(slot, generation, study, spec, result)
+}
+fn slot_record(
+    slot: i64,
+    generation: i64,
+    study: i64,
+    spec: Value,
+    result: Value,
+) -> ActiveAdaptiveSlot {
     ActiveAdaptiveSlot {
         owner_id: "admin".into(),
         algorithm_id: ALGORITHM.into(),
@@ -306,7 +319,6 @@ fn instrument() -> carrier::Instrument {
 async fn prepare_saved(
     pool: &PgPool,
     slot: ActiveAdaptiveSlot,
-    lease: live::WarmupLease,
     source: &Source,
     cutoff: i64,
 ) -> Prepared {
@@ -315,21 +327,148 @@ async fn prepare_saved(
         .unwrap()
         .unwrap();
     let saved = state::load_head(pool, &progress.head).await.unwrap();
-    Run::restore(
-        current(pool, slot).await,
-        lease,
-        instrument(),
-        progress,
-        saved,
-    )
-    .unwrap()
-    .prepare(source, cutoff, None)
-    .await
-    .unwrap()
+    Run::restore(current(pool, slot).await, instrument(), progress, saved)
+        .unwrap()
+        .prepare(source, cutoff, None)
+        .await
+        .unwrap()
 }
 async fn counters(pool: &PgPool) -> (i64, i64, i64, i64, i64) {
     sqlx::query_as("select (select count(*) from resistance_live_states),(select count(*) from resistance_live_references),(select count(*) from live_setups),(select count(*) from adaptive_notification_outbox),(select count(*) from telegram_delivery_outbox)")
     .fetch_one(pool).await.unwrap()
+}
+// Test-only bridge to the unchanged native DB ABI. The production worker
+// stage is lease-free; this uses the original actual admission record, never
+// fabricates/renews a lease. Replace it when the DB writer accepts stage.slot.
+async fn persist_active(
+    tx: &mut Transaction<'_, Postgres>,
+    prepared: &Prepared,
+    proof: &SourceProof,
+    admission: &live::WarmupLease,
+) -> Result<Option<store::Progress>, Error> {
+    let stage = prepared.stage_active(proof, None)?;
+    assert_eq!(stage.slot.owner_id, admission.owner_id);
+    assert_eq!(stage.slot.slot_id, admission.slot_id);
+    assert_eq!(stage.slot.generation_id, admission.generation_id);
+    assert_eq!(stage.slot.config_revision, admission.config_revision);
+    assert_eq!(
+        stage.slot.live_initialization.as_ref(),
+        Some(&admission.initialization)
+    );
+    Ok(store::save_active_in(
+        tx,
+        admission,
+        stage.state,
+        stage.previous,
+        stage.read_token,
+        stage.publication_floor,
+        stage.events,
+        Default::default(),
+    )
+    .await?)
+}
+fn initialized_profile(anchor: i64) -> Profile {
+    let (spec, result) = science(1, "OTHER", false, 0);
+    let mut slot = slot_record(1, 1, 1, spec, result);
+    slot.live_initialization = Some(live::LiveInitialization {
+        version: 1,
+        anchor_close_unix: anchor,
+        detector_from_open_unix: 0,
+        emit_from_close_unix: anchor + 60,
+    });
+    slot.live_readiness = vec![live::LiveInstrumentReadiness {
+        instrument_key: "bybit/linear/TEST".into(),
+        status: "waiting".into(),
+        reason: Some("not_listed".into()),
+        publication_floor_close_unix: anchor,
+    }];
+    Profile::parse(slot).unwrap()
+}
+#[test]
+fn native_disposition_requires_complete_score_and_available_divergence() {
+    use setups_indicators::{ResistanceGate as Gate, ResistanceReadiness as Score};
+    let mut last = setups_replay::ResistanceReplayReadiness {
+        from_open_unix: 3540,
+        to_open_unix: 3600,
+        score: Score::Ready,
+        divergence_gate: Gate::Unavailable,
+    };
+    assert_eq!(
+        Disposition::from_page(3600, 3600, Some(&last)),
+        Disposition::Waiting {
+            score: Score::Ready,
+            divergence_gate: Gate::Unavailable
+        }
+    );
+    for gate in [Gate::Bypassed, Gate::Passed, Gate::NotMatched] {
+        last.divergence_gate = gate;
+        assert_eq!(
+            Disposition::from_page(3600, 3600, Some(&last)),
+            Disposition::Ready
+        );
+    }
+    last.score = Score::HistoricalGap { from_at: 120 };
+    assert_eq!(
+        Disposition::from_page(3600, 3600, Some(&last)),
+        Disposition::Waiting {
+            score: last.score.clone(),
+            divergence_gate: last.divergence_gate
+        }
+    );
+    assert_eq!(
+        Disposition::from_page(3540, 3600, Some(&last)),
+        Disposition::CatchingUp { through_unix: 3600 }
+    );
+    last.to_open_unix = 3540;
+    assert_eq!(
+        Disposition::from_page(3600, 3600, Some(&last)),
+        Disposition::Unobserved
+    );
+    assert_eq!(
+        Disposition::from_page(3600, 3600, None),
+        Disposition::Unobserved
+    );
+}
+#[tokio::test]
+async fn native_later_listing_uses_fresh_cutoff_without_reanchoring_activation() {
+    let profile = initialized_profile(3600);
+    let candidate = profile.candidate.clone();
+    let source = Source::new(4500);
+    let run = Run::new(profile, instrument(), 1, &source, 8100, None)
+        .await
+        .unwrap();
+    assert_eq!(run.initialization.anchor_close_unix, 3600);
+    assert_eq!(run.identity.source.canonical_start, 4500);
+    assert_eq!(run.profile.candidate, candidate);
+    assert_eq!(source.0.lock().unwrap().observations.as_slice(), &[8100]);
+    let prepared = run.prepare(&source, 8100, None).await.unwrap();
+    assert!(prepared.ready());
+    assert_eq!(prepared.cursor(), 8100);
+    assert_eq!(prepared.run.initialization.anchor_close_unix, 3600);
+    assert!(
+        prepared.events.is_empty(),
+        "waiting warmup cannot export historical setups"
+    );
+    prepared.revalidate(&source, None).await.unwrap();
+    assert!(
+        source
+            .0
+            .lock()
+            .unwrap()
+            .observations
+            .iter()
+            .all(|cutoff| *cutoff == 8100)
+    );
+    let profile = initialized_profile(3600);
+    assert!(matches!(
+        Run::new(profile, instrument(), 1, &source, 3600, None).await,
+        Err(Error::Invalid("canonical_origin_unavailable"))
+    ));
+    let profile = initialized_profile(3600);
+    assert!(matches!(
+        Run::new(profile, instrument(), 1, &source, 3540, None).await,
+        Err(Error::Invalid("admission"))
+    ));
 }
 
 #[tokio::test]
@@ -375,13 +514,15 @@ async fn native_adaptive_preparation_promotion_full_scope_watermark_and_atomic_d
         let mut missing=first.clone();missing.result.as_object_mut().unwrap().remove("liveOrigin");assert!(matches!(Profile::parse(missing),Err(Error::Invalid("live_origin_unavailable"))));
         let pending=live::PendingAdaptiveSlot {profile:first.clone(),expected_active_generation_id:None,warmup_status:"warming".into(),readiness_frontier:None};
         let lease=live::claim_pending_warmup_at(&pool,&pending,"native-fixture",at(3600)).await.unwrap().unwrap();
-        let source=Source::new(base);let prepared=Run::new(Profile::parse(first.clone()).unwrap(),lease.clone(),instrument(),1,&source,None).await.unwrap().prepare(&source,at(3600),None).await.unwrap();
-        assert!(prepared.ready);let proof=prepared.revalidate(&source,None).await.unwrap();let mut tx=pool.begin().await.unwrap();
-        let progress=prepared.persist_pending_in(&mut tx,&proof,None).await.unwrap().unwrap();tx.commit().await.unwrap();
+        let source=Source::new(base);let prepared=Run::new(current(&pool,first.clone()).await,instrument(),1,&source,at(3600),None).await.unwrap().prepare(&source,at(3600),None).await.unwrap();
+        assert!(prepared.ready());let proof=prepared.revalidate(&source,None).await.unwrap();let mut tx=pool.begin().await.unwrap();
+        let mut wrong_lease=lease.clone();wrong_lease.config_revision+=1;
+        assert!(matches!(prepared.stage_pending(&wrong_lease,&proof,None),Err(Error::Invalid("pending_lease_binding"))));
+        let progress=prepared.persist_pending_in(&mut tx,&lease,&proof,None).await.unwrap().unwrap();tx.commit().await.unwrap();
         assert_eq!(prepared.reconcile(&pool,&proof).await.unwrap(),state::Reconciliation::Successor(progress.head.clone()),"lost successful ACK resolves exact native successor");
         assert_eq!(counters(&pool).await,(1,1,0,0,0));assert!(state::load_head(&pool,&progress.head).await.unwrap().payload.len()>16384);
-        source.append(65);let caught=prepare_saved(&pool,first.clone(),lease.clone(),&source,at(3900)).await;let proof=caught.revalidate(&source,None).await.unwrap();
-        let mut tx=pool.begin().await.unwrap();let progress=caught.persist_pending_in(&mut tx,&proof,None).await.unwrap().unwrap();tx.commit().await.unwrap();
+        source.append(65);let caught=prepare_saved(&pool,first.clone(),&source,at(3900)).await;let proof=caught.revalidate(&source,None).await.unwrap();
+        let mut tx=pool.begin().await.unwrap();let progress=caught.persist_pending_in(&mut tx,&lease,&proof,None).await.unwrap().unwrap();tx.commit().await.unwrap();
         assert_eq!(progress.head.next_open_unix,at(3900));assert_eq!(counters(&pool).await,(1,1,0,0,0));
         live::report_warmup(&pool,&lease,"ready",Some(at(3900)),None).await.unwrap();
         let expected=vec![live::CheckpointExpectation {instrument_key:"bybit/linear/TEST".into(),checkpoint:None},live::CheckpointExpectation {instrument_key:"bybit/linear/OLD_ONLY".into(),checkpoint:None}];
@@ -391,17 +532,17 @@ async fn native_adaptive_preparation_promotion_full_scope_watermark_and_atomic_d
         assert_eq!(counters(&pool).await,(1,1,0,0,0));
         let projection=continuous::get_adaptive_checkpoint(&pool,id,"bybit/linear/TEST").await.unwrap().unwrap();
         assert!(serde_json::to_vec(&projection.state).unwrap().len()<4096);assert_eq!(projection.state,progress.checkpoint(first.generation_id));
-        source.append(70);let hot=prepare_saved(&pool,first.clone(),lease.clone(),&source,at(4200)).await;assert_eq!(hot.events.len(),1);
-        let proof=hot.revalidate(&source,None).await.unwrap();let mut tx=pool.begin().await.unwrap();hot.persist_active_in(&mut tx,&proof,None).await.unwrap().unwrap();tx.commit().await.unwrap();
+        source.append(70);let hot=prepare_saved(&pool,first.clone(),&source,at(4200)).await;assert_eq!(hot.events.len(),1);
+        let proof=hot.revalidate(&source,None).await.unwrap();let mut tx=pool.begin().await.unwrap();persist_active(&mut tx,&hot,&proof,&lease).await.unwrap().unwrap();tx.commit().await.unwrap();
         assert_eq!(counters(&pool).await,(1,1,1,1,1));
         let second=accepted(&pool,id,"NEW_WAITING",true,base).await;
-        source.append(75);let old_hot=prepare_saved(&pool,first.clone(),lease.clone(),&source,at(4500)).await;
-        let proof=old_hot.revalidate(&source,None).await.unwrap();let mut tx=pool.begin().await.unwrap();old_hot.persist_active_in(&mut tx,&proof,None).await.unwrap().unwrap();tx.commit().await.unwrap();
+        source.append(75);let old_hot=prepare_saved(&pool,first.clone(),&source,at(4500)).await;
+        let proof=old_hot.revalidate(&source,None).await.unwrap();let mut tx=pool.begin().await.unwrap();persist_active(&mut tx,&old_hot,&proof,&lease).await.unwrap().unwrap();tx.commit().await.unwrap();
         let second_pending=live::PendingAdaptiveSlot {profile:second.clone(),expected_active_generation_id:Some(first.generation_id),warmup_status:"warming".into(),readiness_frontier:None};
         let new_lease=live::claim_pending_warmup_at(&pool,&second_pending,"native-fixture",at(4500)).await.unwrap().unwrap();
-        let candidate=Run::new(Profile::parse(second.clone()).unwrap(),new_lease.clone(),instrument(),1,&source,None).await.unwrap().prepare(&source,at(4500),None).await.unwrap();assert!(candidate.ready);
+        let candidate=Run::new(current(&pool,second.clone()).await,instrument(),1,&source,at(4500),None).await.unwrap().prepare(&source,at(4500),None).await.unwrap();assert!(candidate.ready());
         let proof=candidate.revalidate(&source,None).await.unwrap();let mut tx=pool.begin().await.unwrap();
-        let new_progress=candidate.persist_pending_in(&mut tx,&proof,None).await.unwrap().unwrap();tx.commit().await.unwrap();
+        let new_progress=candidate.persist_pending_in(&mut tx,&new_lease,&proof,None).await.unwrap().unwrap();tx.commit().await.unwrap();
         assert_ne!(candidate.identity().detector.consumer,old_hot.identity().detector.consumer);assert_eq!(counters(&pool).await,(2,2,2,2,2));
         source.0.lock().unwrap().unknown=true;
         assert!(matches!(candidate.revalidate(&source,None).await,Err(Error::SourceUnknown)));source.0.lock().unwrap().unknown=false;
@@ -421,24 +562,24 @@ async fn native_adaptive_preparation_promotion_full_scope_watermark_and_atomic_d
         assert!(live::promote_pending_with_dispositions(&pool,&new_lease,Some(first.generation_id),&expected[..2],at(4500),&initial,&waiting,&retired).await.is_err());
         assert_eq!(counters(&pool).await,(2,2,2,2,2),"full scope mismatch cannot retire incumbent or mutate queues");
         assert!(!live::promote_pending_with_dispositions_guarded(&pool,&new_lease,Some(first.generation_id),&expected,at(4500),&initial,&waiting,&retired,||false).await.unwrap());
-        source.append(80);let late=prepare_saved(&pool,first.clone(),lease.clone(),&source,at(4800)).await;let late_proof=late.revalidate(&source,None).await.unwrap();
+        source.append(80);let late=prepare_saved(&pool,first.clone(),&source,at(4800)).await;let late_proof=late.revalidate(&source,None).await.unwrap();
         candidate.revalidate(&source,None).await.unwrap();
         assert!(live::promote_pending_with_dispositions(&pool,&new_lease,Some(first.generation_id),&expected,at(4500),&initial,&waiting,&retired).await.unwrap());
         assert_eq!(counters(&pool).await,(1,1,2,2,2),"obsolete private body reclaimed; published history retained");
-        let mut tx=pool.begin().await.unwrap();assert!(late.persist_active_in(&mut tx,&late_proof,None).await.unwrap().is_none());tx.rollback().await.unwrap();
+        let mut tx=pool.begin().await.unwrap();assert!(persist_active(&mut tx,&late,&late_proof,&lease).await.unwrap().is_none());tx.rollback().await.unwrap();
         let active=current(&pool,second.clone()).await;assert_eq!(active.slot.live_readiness.len(),2);
         assert!(active.slot.live_readiness.iter().all(|r|r.publication_floor_close_unix==at(4500)));
         let active_progress=store::load_progress(&pool,second.generation_id,"bybit/linear/TEST").await.unwrap().unwrap();
         assert_eq!(active_progress.head,new_progress.head);assert!(store::load_progress(&pool,second.generation_id,"bybit/linear/NEW_WAITING").await.unwrap().is_none());
-        let hot=prepare_saved(&pool,second.clone(),new_lease.clone(),&source,at(4800)).await;
+        let hot=prepare_saved(&pool,second.clone(),&source,at(4800)).await;
         assert_eq!(hot.events.len(),0,"new generation's causal cluster was warmed, not reset at promotion");
-        let proof=hot.revalidate(&source,None).await.unwrap();let mut tx=pool.begin().await.unwrap();hot.persist_active_in(&mut tx,&proof,None).await.unwrap().unwrap();tx.commit().await.unwrap();
+        let proof=hot.revalidate(&source,None).await.unwrap();let mut tx=pool.begin().await.unwrap();persist_active(&mut tx,&hot,&proof,&new_lease).await.unwrap().unwrap();tx.commit().await.unwrap();
         assert_eq!(counters(&pool).await,(1,1,2,2,2));
         source.0.lock().unwrap().quiet=true;source.append(92);
-        let eligible=prepare_saved(&pool,second.clone(),new_lease.clone(),&source,at(5520)).await;assert_eq!(eligible.events.len(),1,"first eligible causal cluster after gap publishes");
+        let eligible=prepare_saved(&pool,second.clone(),&source,at(5520)).await;assert_eq!(eligible.events.len(),1,"first eligible causal cluster after gap publishes");
         let proof=eligible.revalidate(&source,None).await.unwrap();let before=counters(&pool).await;let mut tx=pool.begin().await.unwrap();
-        eligible.persist_active_in(&mut tx,&proof,None).await.unwrap().unwrap();tx.rollback().await.unwrap();assert_eq!(counters(&pool).await,before,"checkpoint and both queues roll back together");
-        let mut tx=pool.begin().await.unwrap();eligible.persist_active_in(&mut tx,&proof,None).await.unwrap().unwrap();tx.commit().await.unwrap();
+        persist_active(&mut tx,&eligible,&proof,&new_lease).await.unwrap().unwrap();tx.rollback().await.unwrap();assert_eq!(counters(&pool).await,before,"checkpoint and both queues roll back together");
+        let mut tx=pool.begin().await.unwrap();persist_active(&mut tx,&eligible,&proof,&new_lease).await.unwrap().unwrap();tx.commit().await.unwrap();
         assert_eq!(counters(&pool).await,(1,1,3,3,3));
         let rows:Vec<(i64,i64)>=sqlx::query_as("select adaptive_generation_id,extract(epoch from close_time)::bigint from live_setups order by close_time").fetch_all(&pool).await.unwrap();
         assert_eq!(rows,vec![(first.generation_id,at(4200)),(first.generation_id,at(4500)),(second.generation_id,at(5520))]);
