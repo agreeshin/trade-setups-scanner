@@ -22,9 +22,8 @@ pub use post_chain::*;
 
 pub const RESISTANCE_STUDY_VERSION: u16 = 1;
 
-/// Controller-admitted exact requirement for THIS signal duration. The shared
-/// generic frequency calculator is currently private to a legacy request;
-/// admission must supply its integer result, never a rounded display average.
+/// Controller-admitted exact requirement for THIS signal duration. Prefer new()
+/// so admission reuses the shared exact-decimal calculator, never display f64.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ResistanceAdmittedFrequencyProfile {
     pub profile_id: String,
@@ -32,6 +31,39 @@ pub struct ResistanceAdmittedFrequencyProfile {
     pub duration_seconds: u64,
     /// None means the exact minimum overflows usize: no candidate can pass.
     pub required_setup_count: Option<usize>,
+}
+impl ResistanceAdmittedFrequencyProfile {
+    pub fn new(
+        profile_id: impl Into<String>,
+        min_setups_per_day: f64,
+        from_unix: i64,
+        to_unix: i64,
+    ) -> StudyResult<Self> {
+        let profile_id = profile_id.into();
+        if profile_id.is_empty()
+            || profile_id.len() > 128
+            || profile_id.chars().any(char::is_control)
+            || !min_setups_per_day.is_finite()
+            || min_setups_per_day < 0.0
+            || from_unix < 0
+        {
+            return Err(invalid("invalid native frequency profile"));
+        }
+        let duration_seconds = to_unix
+            .checked_sub(from_unix)
+            .filter(|n| *n > 0)
+            .ok_or_else(|| invalid("positive native frequency duration required"))?
+            as u64;
+        Ok(Self {
+            profile_id,
+            min_setups_per_day,
+            duration_seconds,
+            required_setup_count: crate::frequency::required_count(
+                min_setups_per_day,
+                duration_seconds,
+            ),
+        })
+    }
 }
 #[derive(Debug, Clone, Serialize)]
 pub struct ResistanceNativeStudySpec {
@@ -309,7 +341,7 @@ pub struct ResistanceNativeStudyProgress {
     pub best_score: Option<f64>,
     pub elapsed_ms: u64,
 }
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ResistanceNativeStudyOutcome {
     pub study_hash: String,
     pub input_hash: String,
@@ -319,6 +351,123 @@ pub struct ResistanceNativeStudyOutcome {
     pub progress: ResistanceNativeStudyProgress,
     pub reason: TerminationReason,
 }
+pub const RESISTANCE_STUDY_OUTCOME_VERSION: u16 = 1;
+
+/// Native original result DTO, not a resumable cursor. Its checksum belongs to
+/// the same authenticated persistence owner/manifest as the original study.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ResistanceNativeStudyResultV1 {
+    pub version: u16,
+    pub outcome: ResistanceNativeStudyOutcome,
+}
+impl ResistanceNativeStudyResultV1 {
+    pub fn from_outcome(outcome: ResistanceNativeStudyOutcome) -> Self {
+        Self {
+            version: RESISTANCE_STUDY_OUTCOME_VERSION,
+            outcome,
+        }
+    }
+    pub fn encode(&self, limits: &ResistanceStudyLimits) -> StudyResult<(Vec<u8>, String)> {
+        self.validate_shape(limits)?;
+        let mut sink = crate::checkpoint::BoundedBytes {
+            bytes: Vec::new(),
+            limit: limits.max_checkpoint_bytes,
+        };
+        serde_json::to_writer(&mut sink, self).map_err(|_| {
+            ResistanceStudyError::ResourceLimit {
+                resource: "native_outcome_bytes",
+                requested: limits.max_checkpoint_bytes.saturating_add(1) as u128,
+                limit: limits.max_checkpoint_bytes as u128,
+            }
+        })?;
+        let sha = format!("{:x}", Sha256::digest(&sink.bytes));
+        Ok((sink.bytes, sha))
+    }
+    pub fn decode(
+        bytes: &[u8],
+        expected_sha256: &str,
+        limits: &ResistanceStudyLimits,
+    ) -> StudyResult<Self> {
+        bounded(
+            "native_outcome_bytes",
+            bytes.len(),
+            limits.max_checkpoint_bytes,
+        )?;
+        if format!("{:x}", Sha256::digest(bytes)) != expected_sha256 {
+            return Err(invalid("native outcome digest mismatch"));
+        }
+        let value: Value =
+            serde_json::from_slice(bytes).map_err(|_| invalid("invalid native outcome JSON"))?;
+        let result: Self =
+            serde_json::from_value(value).map_err(|_| invalid("invalid native outcome schema"))?;
+        result.validate_shape(limits)?;
+        Ok(result)
+    }
+    fn validate_shape(&self, limits: &ResistanceStudyLimits) -> StudyResult<()> {
+        let outcome = &self.outcome;
+        let p = &outcome.progress;
+        let f = &outcome.profile;
+        if self.version != RESISTANCE_STUDY_OUTCOME_VERSION
+            || !hex(&outcome.study_hash)
+            || !hex(&outcome.input_hash)
+            || p.committed_trials > 4096
+            || p.scorable_trials > p.committed_trials
+            || outcome.baseline.is_some() != (p.committed_trials > 0)
+            || outcome.best.is_some() != (p.scorable_trials > 0)
+            || f.profile_id.is_empty()
+            || f.profile_id.len() > 128
+            || f.profile_id.chars().any(char::is_control)
+            || f.duration_seconds == 0
+            || !f.min_setups_per_day.is_finite()
+            || f.min_setups_per_day < 0.0
+            || f.required_setup_count
+                != crate::frequency::required_count(f.min_setups_per_day, f.duration_seconds)
+        {
+            return Err(invalid("invalid native outcome header/profile/frontier"));
+        }
+        if p.committed_core_steps > limits.max_committed_core_steps {
+            return Err(ResistanceStudyError::ResourceLimit {
+                resource: "native_committed_core_steps",
+                requested: p.committed_core_steps as u128,
+                limit: limits.max_committed_core_steps as u128,
+            });
+        }
+        if let Some(b) = &outcome.baseline {
+            if b.trial_index != 0
+                || b.eligible_setup_count > limits.research.detector.max_setups
+                || b.objective_score.is_some_and(|v| !v.is_finite())
+            {
+                return Err(invalid("invalid native outcome baseline"));
+            }
+        }
+        if p.best_score.map(f64::to_bits)
+            != outcome.best.as_ref().map(|w| w.objective_score.to_bits())
+        {
+            return Err(invalid("native outcome best score differs"));
+        }
+        if let Some(w) = &outcome.best {
+            if w.trial.trial_index >= p.committed_trials
+                || w.trial.candidate_id.len() > 256
+                || !hex(&w.research_hash)
+                || !w.objective_score.is_finite()
+                || w.mean_score.is_some_and(|v| !v.is_finite())
+                || w.matrix.is_empty()
+                || w.matrix.len() > 4096
+                || (!w.diagnostics.is_empty() && w.diagnostics.len() != w.matrix.len())
+                || w.eligible_setup_count > limits.research.detector.max_setups
+            {
+                return Err(invalid("invalid native outcome winner"));
+            }
+            w.trial
+                .params
+                .validate()
+                .map_err(|e| invalid(e.to_string()))?;
+        }
+        Ok(())
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Wire {
@@ -338,6 +487,85 @@ pub enum ResistanceNativeStudyExit {
     Suspended(ResistanceStudyCheckpoint),
 }
 impl ResistanceStudyCheckpoint {
+    /// Mint a genesis cursor only after validating the exact original spec and
+    /// frozen HLC/OHLC universe. No evaluator, clock reset or proposal is run.
+    pub fn initial(
+        spec: &ResistanceNativeStudySpec,
+        input: &ResistanceStudyInput,
+        limits: &ResistanceStudyLimits,
+        cancel: &CancelToken,
+    ) -> StudyResult<Self> {
+        validate_resistance_study_spec(spec, limits)?;
+        let (study_hash, input_hash) = frozen_scope(spec, input, limits, cancel)?;
+        let checkpoint = Self {
+            wire: Wire {
+                version: RESISTANCE_STUDY_VERSION,
+                study_hash,
+                input_hash,
+                ledger: Vec::new(),
+                baseline: None,
+                winner: None,
+                progress: ResistanceNativeStudyProgress::default(),
+            },
+        };
+        checkpoint.encode(limits)?;
+        Ok(checkpoint)
+    }
+    pub fn study_hash(&self) -> &str {
+        &self.wire.study_hash
+    }
+    pub fn input_hash(&self) -> &str {
+        &self.wire.input_hash
+    }
+    pub fn progress(&self) -> ResistanceNativeStudyProgress {
+        self.wire.progress
+    }
+    /// Decode with the owner's trusted checksum first. expected_input_hash is
+    /// the authenticated native input hash retained by that same owner, not a
+    /// request field. Stop validates the committed cursor without an evaluator
+    /// or requiring cancelled acquisition to reread the entire frozen snapshot.
+    pub fn into_cancelled_outcome(
+        self,
+        spec: &ResistanceNativeStudySpec,
+        expected_input_hash: &str,
+        limits: &ResistanceStudyLimits,
+        stopped_at_unix_ms: i64,
+    ) -> StudyResult<ResistanceNativeStudyOutcome> {
+        if stopped_at_unix_ms < spec.started_at_unix_ms {
+            return Err(invalid("stop clock precedes original study start"));
+        }
+        validate_resistance_study_spec(spec, limits)?;
+        self.encode(limits)?;
+        if self.wire.input_hash != expected_input_hash
+            || self.wire.study_hash != study_scope_hash(spec, expected_input_hash)?
+        {
+            return Err(ResistanceStudyError::InvalidCheckpoint(
+                "stop native spec/input identity differs",
+            ));
+        }
+        let mut scheduler = Scheduler::new(spec, limits)?;
+        verify_resume(
+            spec,
+            &self.wire.study_hash,
+            &self.wire,
+            &mut scheduler,
+            limits,
+        )?;
+        let mut wire = self.wire;
+        wire.progress.elapsed_ms = wire
+            .progress
+            .elapsed_ms
+            .max(stopped_at_unix_ms.saturating_sub(spec.started_at_unix_ms) as u64);
+        Ok(ResistanceNativeStudyOutcome {
+            study_hash: wire.study_hash,
+            input_hash: wire.input_hash,
+            profile: spec.profile.clone(),
+            baseline: wire.baseline,
+            best: wire.winner,
+            progress: wire.progress,
+            reason: TerminationReason::Cancelled,
+        })
+    }
     pub fn encode(&self, limits: &ResistanceStudyLimits) -> StudyResult<(Vec<u8>, String)> {
         let mut sink = crate::checkpoint::BoundedBytes {
             bytes: Vec::new(),
@@ -431,6 +659,60 @@ fn study_scope_hash(spec: &ResistanceNativeStudySpec, input_hash: &str) -> Study
     .map_err(Into::into)
 }
 
+/// Input-free admission uses execution's native schema/domain/resource/byte
+/// checks. Frozen source identity and cutoff are checked by initial().
+pub fn validate_resistance_study_spec(
+    spec: &ResistanceNativeStudySpec,
+    limits: &ResistanceStudyLimits,
+) -> StudyResult<()> {
+    validate(spec, limits)?;
+    validated_scheduler(spec, limits).map(|_| ())
+}
+fn validated_scheduler(
+    spec: &ResistanceNativeStudySpec,
+    limits: &ResistanceStudyLimits,
+) -> StudyResult<Scheduler> {
+    let scheduler = Scheduler::new(spec, limits)?;
+    let mut sink = crate::checkpoint::BoundedBytes {
+        bytes: Vec::new(),
+        limit: 512 * 1024,
+    };
+    serde_json::to_writer(&mut sink, spec).map_err(|_| ResistanceStudyError::ResourceLimit {
+        resource: "native_spec_bytes",
+        requested: 512 * 1024 + 1,
+        limit: 512 * 1024,
+    })?;
+    Ok(scheduler)
+}
+fn frozen_scope(
+    spec: &ResistanceNativeStudySpec,
+    input: &ResistanceStudyInput,
+    limits: &ResistanceStudyLimits,
+    cancel: &CancelToken,
+) -> StudyResult<(String, String)> {
+    let input_hash = input_hash(input, limits, cancel)?;
+    let last_close = (spec.options.to_unix - 1).div_euclid(60) * 60;
+    if input.instruments.iter().any(|data| {
+        data.source.canonical_start_unix < last_close && data.source.through_unix < last_close
+    }) {
+        return Err(invalid(
+            "native study frozen prefix cannot cover requested signal closes",
+        ));
+    }
+    if let Some(cutoff) = spec.objective.observation_cutoff {
+        if cutoff < 0
+            || cutoff % 60 != 0
+            || input.instruments.iter().any(|data| {
+                data.source.observation_cutoff != cutoff
+                    || (data.source.canonical_start_unix < last_close && cutoff < last_close)
+            })
+        {
+            return Err(invalid("native study cutoff differs from frozen universe"));
+        }
+    }
+    Ok((study_scope_hash(spec, &input_hash)?, input_hash))
+}
+
 fn validate(spec: &ResistanceNativeStudySpec, limits: &ResistanceStudyLimits) -> StudyResult<()> {
     let duration = spec
         .options
@@ -460,6 +742,8 @@ fn validate(spec: &ResistanceNativeStudySpec, limits: &ResistanceStudyLimits) ->
         || spec.profile.min_setups_per_day < 0.0
         || (spec.profile.min_setups_per_day == 0.0 && spec.profile.required_setup_count != Some(0))
         || (spec.profile.min_setups_per_day > 0.0 && spec.profile.required_setup_count == Some(0))
+        || spec.profile.required_setup_count
+            != crate::frequency::required_count(spec.profile.min_setups_per_day, duration as u64)
     {
         return Err(invalid(
             "invalid native budget/profile/context; research count must be zero and admission duration exact",
@@ -658,11 +942,21 @@ fn verify_resume(
     if wire.version != RESISTANCE_STUDY_VERSION
         || wire.ledger.len() > spec.max_trials
         || wire.progress.committed_trials != wire.ledger.len()
-        || wire.ledger.is_empty()
         || !hex(&wire.study_hash)
         || !hex(&wire.input_hash)
     {
         return Err(bad("native cursor header/count mismatch"));
+    }
+    if wire.ledger.is_empty() {
+        let mut empty = wire.progress;
+        empty.elapsed_ms = 0;
+        if wire.baseline.is_some()
+            || wire.winner.is_some()
+            || empty != ResistanceNativeStudyProgress::default()
+        {
+            return Err(bad("native genesis cursor contains uncommitted state"));
+        }
+        return Ok(());
     }
     let mut at = 0;
     let mut packets = 0;
@@ -830,42 +1124,8 @@ pub fn run_resistance_study_with_evaluator(
     if wall < 0 {
         return Err(invalid("runtime clock before Unix epoch"));
     }
-    let mut scheduler = Scheduler::new(spec, limits)?;
-    // Validate typed choices before hashing, then bound serialization itself,
-    // not only the size of an already-materialized JSON buffer.
-    let mut spec_bytes = crate::checkpoint::BoundedBytes {
-        bytes: Vec::new(),
-        limit: 512 * 1024,
-    };
-    serde_json::to_writer(&mut spec_bytes, spec).map_err(|_| {
-        ResistanceStudyError::ResourceLimit {
-            resource: "native_spec_bytes",
-            requested: 512 * 1024 + 1,
-            limit: 512 * 1024,
-        }
-    })?;
-    drop(spec_bytes);
-    let input_hash = input_hash(input, limits, cancel)?;
-    let last_close = (spec.options.to_unix - 1).div_euclid(60) * 60;
-    if input.instruments.iter().any(|data| {
-        data.source.canonical_start_unix < last_close && data.source.through_unix < last_close
-    }) {
-        return Err(invalid(
-            "native study frozen prefix cannot cover requested signal closes",
-        ));
-    }
-    if let Some(cutoff) = spec.objective.observation_cutoff {
-        if cutoff < 0
-            || cutoff % 60 != 0
-            || input.instruments.iter().any(|data| {
-                data.source.observation_cutoff != cutoff
-                    || (data.source.canonical_start_unix < last_close && cutoff < last_close)
-            })
-        {
-            return Err(invalid("native study cutoff differs from frozen universe"));
-        }
-    }
-    let scope = study_scope_hash(spec, &input_hash)?;
+    let mut scheduler = validated_scheduler(spec, limits)?;
+    let (scope, input_hash) = frozen_scope(spec, input, limits, cancel)?;
     let mut wire = if let Some(resume) = resume {
         let wire = resume.wire;
         if wire.study_hash != scope || wire.input_hash != input_hash {

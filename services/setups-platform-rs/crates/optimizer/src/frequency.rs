@@ -39,7 +39,7 @@ impl FrequencyGate {
 /// decimal boundaries such as 6 signals / 10 days >= 0.6 without an epsilon.
 /// Finite f64 spelling bounds these temporary digit vectors (< 1 KiB each),
 /// including extreme/subnormal thresholds; no big-int dependency or scale cap.
-fn required_count(threshold: f64, duration_seconds: u64) -> Option<usize> {
+pub(crate) fn required_count(threshold: f64, duration_seconds: u64) -> Option<usize> {
     let text = threshold.to_string();
     let (mantissa, exponent) = match text.split_once(['e', 'E']) {
         Some((mantissa, exponent)) => (

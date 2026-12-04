@@ -713,6 +713,293 @@ fn checkpoint_digest_cursor_input_profile_and_original_deadline_are_strict() {
 }
 
 #[test]
+fn lifecycle_native_exact_frequency_constructor_and_input_free_admission_share_validation() {
+    for (threshold, seconds, count) in [
+        (0.6, 864000, Some(6)),
+        (0.6000000000000001, 864000, Some(7)),
+        (4.0, 864060, Some(41)),
+        (4.0, 129600, Some(6)),
+        (0.0, 60, Some(0)),
+        (-0.0, 60, Some(0)),
+        (f64::from_bits(1), 864000, Some(1)),
+        (f64::MAX, 864000, None),
+    ] {
+        let profile =
+            ResistanceAdmittedFrequencyProfile::new("exact", threshold, 120, 120 + seconds)
+                .unwrap();
+        assert_eq!(profile.duration_seconds, seconds as u64);
+        assert_eq!(profile.required_setup_count, count);
+    }
+    for threshold in [f64::NAN, f64::INFINITY, -1.0] {
+        assert!(ResistanceAdmittedFrequencyProfile::new("bad", threshold, 0, 60).is_err());
+    }
+    assert!(ResistanceAdmittedFrequencyProfile::new("", 0.0, 0, 60).is_err());
+    assert!(ResistanceAdmittedFrequencyProfile::new("bad", 0.0, 60, 60).is_err());
+    let mut spec = spec();
+    let limits = ResistanceStudyLimits::default();
+    validate_resistance_study_spec(&spec, &limits).unwrap();
+    spec.profile.required_setup_count = Some(1);
+    assert!(validate_resistance_study_spec(&spec, &limits).is_err());
+    spec.profile = ResistanceAdmittedFrequencyProfile::new(
+        "frequency/0",
+        0.0,
+        spec.options.from_unix,
+        spec.options.to_unix,
+    )
+    .unwrap();
+    spec.analytics_search
+        .insert("setupMaturity".into(), vec![json!(0)]);
+    assert!(validate_resistance_study_spec(&spec, &limits).is_err());
+    let mut fake = Fake::default();
+    assert!(
+        run_resistance_study_with_evaluator(
+            &spec,
+            &analytics_input(),
+            &limits,
+            &CancelToken::new(),
+            None,
+            None,
+            || 1000,
+            &mut fake,
+            |_| {}
+        )
+        .is_err()
+    );
+    assert!(fake.calls.is_empty());
+}
+
+#[test]
+fn lifecycle_native_initial_checkpoint_resumes_exact_baseline_sequence_and_original_deadline() {
+    let spec = spec();
+    let input = analytics_input();
+    let limits = ResistanceStudyLimits::default();
+    let initial =
+        ResistanceStudyCheckpoint::initial(&spec, &input, &limits, &CancelToken::new()).unwrap();
+    assert_eq!(initial.progress(), ResistanceNativeStudyProgress::default());
+    assert!(initial.wire.baseline.is_none());
+    assert!(initial.wire.winner.is_none());
+    let (bytes, sha) = initial.encode(&limits).unwrap();
+    let value: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(value.as_object().unwrap().len(), 7);
+    assert_eq!(value["version"], RESISTANCE_STUDY_VERSION);
+    assert_eq!(value["ledger"], json!([]));
+    let mut expected = Fake::default();
+    let full = run(&spec, &input, &mut expected);
+    let restored = ResistanceStudyCheckpoint::decode(&bytes, &sha, &limits).unwrap();
+    let mut resumed = Fake::default();
+    let result = finished(
+        run_resistance_study_with_evaluator(
+            &spec,
+            &input,
+            &limits,
+            &CancelToken::new(),
+            Some(restored),
+            None,
+            || 1000,
+            &mut resumed,
+            |_| {},
+        )
+        .unwrap(),
+    );
+    assert_eq!(expected.calls, resumed.calls);
+    assert_eq!(result.best, full.best);
+    assert_eq!(result.baseline, full.baseline);
+    assert_eq!(result.study_hash, full.study_hash);
+    let restored = ResistanceStudyCheckpoint::decode(&bytes, &sha, &limits).unwrap();
+    let mut never = Fake::default();
+    let expired = finished(
+        run_resistance_study_with_evaluator(
+            &spec,
+            &input,
+            &limits,
+            &CancelToken::new(),
+            Some(restored),
+            None,
+            || 61000,
+            &mut never,
+            |_| {},
+        )
+        .unwrap(),
+    );
+    assert_eq!(expired.reason, TerminationReason::TimeBudget);
+    assert!(never.calls.is_empty());
+    assert!(expired.baseline.is_none());
+    assert!(expired.best.is_none());
+    let stopped = ResistanceStudyCheckpoint::decode(&bytes, &sha, &limits)
+        .unwrap()
+        .into_cancelled_outcome(&spec, initial.input_hash(), &limits, 1100)
+        .unwrap();
+    assert_eq!(stopped.progress.committed_trials, 0);
+    assert!(stopped.baseline.is_none());
+    assert!(stopped.best.is_none());
+    let mut corrupted = ResistanceStudyCheckpoint::decode(&bytes, &sha, &limits).unwrap();
+    corrupted.wire.progress.attempted_proposals = 1;
+    assert!(
+        run_resistance_study_with_evaluator(
+            &spec,
+            &input,
+            &limits,
+            &CancelToken::new(),
+            Some(corrupted),
+            None,
+            || 1000,
+            &mut never,
+            |_| {}
+        )
+        .is_err()
+    );
+    assert!(never.calls.is_empty());
+    let cancelled = CancelToken::new();
+    cancelled.cancel();
+    assert!(ResistanceStudyCheckpoint::initial(&spec, &input, &limits, &cancelled).is_err());
+    assert!(
+        ResistanceStudyCheckpoint::initial(
+            &spec,
+            &input,
+            &ResistanceStudyLimits {
+                max_checkpoint_bytes: 1,
+                ..limits
+            },
+            &CancelToken::new()
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn lifecycle_native_verified_stop_exports_committed_partial_without_evaluator_or_input_reload() {
+    let spec = spec();
+    let input = analytics_input();
+    let limits = ResistanceStudyLimits::default();
+    let mut evaluator = Fake::default();
+    let checkpoint = paused(
+        run_resistance_study_with_evaluator(
+            &spec,
+            &input,
+            &limits,
+            &CancelToken::new(),
+            None,
+            Some(2),
+            || 1000,
+            &mut evaluator,
+            |_| {},
+        )
+        .unwrap(),
+    );
+    let expected_best = checkpoint.wire.winner.clone();
+    let expected_baseline = checkpoint.wire.baseline;
+    let expected_progress = checkpoint.progress();
+    let expected_input = checkpoint.input_hash().to_owned();
+    let (bytes, sha) = checkpoint.encode(&limits).unwrap();
+    let calls = evaluator.calls.len();
+    drop(input);
+    let stopped = ResistanceStudyCheckpoint::decode(&bytes, &sha, &limits)
+        .unwrap()
+        .into_cancelled_outcome(&spec, &expected_input, &limits, 62000)
+        .unwrap();
+    assert_eq!(stopped.reason, TerminationReason::Cancelled);
+    assert_eq!(stopped.best, expected_best);
+    assert_eq!(stopped.baseline, expected_baseline);
+    assert_eq!(
+        stopped.progress.committed_trials,
+        expected_progress.committed_trials
+    );
+    assert_eq!(
+        stopped.progress.committed_core_steps,
+        expected_progress.committed_core_steps
+    );
+    assert!(stopped.progress.elapsed_ms >= 61000);
+    assert_eq!(evaluator.calls.len(), calls);
+    let restore = || ResistanceStudyCheckpoint::decode(&bytes, &sha, &limits).unwrap();
+    assert!(
+        restore()
+            .into_cancelled_outcome(&spec, &"f".repeat(64), &limits, 1100)
+            .is_err()
+    );
+    let mut wrong = spec.clone();
+    wrong.seed += 1;
+    assert!(
+        restore()
+            .into_cancelled_outcome(&wrong, &expected_input, &limits, 1100)
+            .is_err()
+    );
+    wrong = spec.clone();
+    wrong.deadline_unix_ms += 1;
+    assert!(
+        restore()
+            .into_cancelled_outcome(&wrong, &expected_input, &limits, 1100)
+            .is_err()
+    );
+    assert!(
+        restore()
+            .into_cancelled_outcome(
+                &spec,
+                &expected_input,
+                &ResistanceStudyLimits {
+                    max_committed_core_steps: 0,
+                    ..limits
+                },
+                1100
+            )
+            .is_err()
+    );
+    assert!(
+        restore()
+            .into_cancelled_outcome(
+                &spec,
+                &expected_input,
+                &ResistanceStudyLimits {
+                    max_checkpoint_bytes: 1,
+                    ..limits
+                },
+                1100
+            )
+            .is_err()
+    );
+    assert!(
+        restore()
+            .into_cancelled_outcome(&spec, &expected_input, &limits, 0)
+            .is_err()
+    );
+    assert_eq!(evaluator.calls.len(), calls);
+}
+
+#[test]
+fn lifecycle_native_versioned_original_outcome_codec_preserves_native_best_and_baseline() {
+    let spec = spec();
+    let input = analytics_input();
+    let limits = ResistanceStudyLimits::default();
+    let outcome = run(&spec, &input, &mut Fake::default());
+    let dto = ResistanceNativeStudyResultV1::from_outcome(outcome.clone());
+    let (bytes, sha) = dto.encode(&limits).unwrap();
+    let decoded = ResistanceNativeStudyResultV1::decode(&bytes, &sha, &limits).unwrap();
+    assert_eq!(decoded.outcome, outcome);
+    assert_eq!(decoded.version, 1);
+    assert!(
+        dto.encode(&ResistanceStudyLimits {
+            max_checkpoint_bytes: 1,
+            ..limits
+        })
+        .is_err()
+    );
+    assert!(ResistanceNativeStudyResultV1::decode(&bytes, &"f".repeat(64), &limits).is_err());
+    assert!(
+        ResistanceNativeStudyResultV1::decode(
+            &bytes,
+            &sha,
+            &ResistanceStudyLimits {
+                max_checkpoint_bytes: 1,
+                ..limits
+            }
+        )
+        .is_err()
+    );
+    let mut wrong = dto;
+    wrong.version = 2;
+    assert!(wrong.encode(&limits).is_err());
+}
+
+#[test]
 fn post_chain_native_raw_effective_counts_matrix_and_robust_winner_match_all_objectives() {
     let input = analytics_input();
     let limits = ResistancePostChainLimits::default();
