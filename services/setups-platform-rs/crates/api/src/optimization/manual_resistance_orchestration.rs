@@ -1,4 +1,4 @@
-//! Draft opt-in orchestration. Terminal projection is intentionally returned to
+//! Native manual orchestration. Terminal projection is intentionally returned to
 //! the caller: a native winner matrix is not the original minute-outcome ledger.
 use super::{Job, JobError, OptimizationConfig, database, resistance};
 use crate::optimization::manual_frozen::resistance as frozen;
@@ -136,6 +136,8 @@ async fn prepare(
         let mut interruption = None;
         let mut polling = tokio::time::interval(super::POLL);
         polling.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut publishing = tokio::time::interval(Duration::from_secs(1));
+        publishing.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let result = loop {
             tokio::select! { biased;
                 result = &mut future => break result,
@@ -144,6 +146,18 @@ async fn prepare(
                 }
                 _ = tokio::time::sleep_until(deadline), if interruption.is_none() => {
                     interruption = Some(Interruption::TimeBudget); token.cancel();
+                }
+                _ = publishing.tick(), if interruption.is_none() => {
+                    let mut progress=job.study.progress.clone();
+                    progress["phase"]=json!(core::StudyPhase::Acquiring);
+                    progress["elapsedSeconds"]=json!(job.elapsed_ms().max(0) as f64/1000.0);
+                    match storage::save_progress(pool,job,&progress,&json!(events(job))).await {
+                        Ok(())=>{},
+                        Err(error) if setups_db::continuous::recovery::is_transient(&error)=>{
+                            available.store(false,Ordering::SeqCst);
+                        }
+                        Err(error)=>{interruption=Some(Interruption::Error(database(error)));token.cancel();}
+                    }
                 }
                 _ = polling.tick(), if interruption.is_none() => {
                     match storage::status(pool, job).await {
@@ -299,12 +313,38 @@ pub(super) async fn execute(
             }
             resistance::BoundaryAction::Continue => {}
         }
+        let committed_progress=prepared.public_progress()?;
+        // Only confirmed checkpoint counters/scores are public. ACK uncertainty
+        // retains this owner; it must not silently restart acquisition/search.
+        loop {
+            match storage::save_progress(pool,job,&committed_progress,&json!(events)).await {
+                Ok(())=>break,
+                Err(error) if setups_db::continuous::recovery::is_transient(&error)=>{
+                    available.store(false,Ordering::SeqCst);
+                    tokio::select!{_=stop.cancelled()=>{drop(prepared);return Ok(Exit::Deferred);},_=tokio::time::sleep(Duration::from_millis(500))=>{}}
+                }
+                Err(error)=>return Err(database(error)),
+            }
+        }
+        // Progress ACK retries may have waited while a user Pause/Stop arrived.
+        // Re-enter the existing boundary, never start another packet on stale
+        // control state. This does not re-commit an acknowledged checkpoint.
+        match storage::status(pool,job).await {
+            Ok(status) if status!="running"=>continue,
+            Ok(_)=>{},
+            Err(error) if setups_db::continuous::recovery::is_transient(&error)=>{
+                available.store(false,Ordering::SeqCst);continue;
+            }
+            Err(error)=>return Err(database(error)),
+        }
         // Pausing/shutdown does not cancel an admitted packet. Actual Stop
         // cancels cooperatively; ALWAYS await the joined worker before settlement.
         let cancel = Arc::new(core::CancelToken::new());
         let (sender, _receiver) = watch::channel(core::ResistanceNativeStudyProgress::default());
         let mut polling = tokio::time::interval(super::POLL);
         polling.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut publishing = tokio::time::interval(Duration::from_secs(1));
+        publishing.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut failure = None;
         let mut stopped = false;
         let result = {
@@ -313,6 +353,17 @@ pub(super) async fn execute(
             loop {
                 tokio::select! {
                     result = &mut packet => break result,
+                    _ = publishing.tick() => {
+                        // The watch channel can contain a joined but not yet
+                        // acknowledged packet. Publish no speculative science.
+                        let mut progress=committed_progress.clone();
+                        progress["elapsedSeconds"]=json!(job.elapsed_ms().max(0) as f64/1000.0);
+                        match storage::save_progress(pool,job,&progress,&json!(events)).await {
+                            Ok(())=>{},
+                            Err(error) if setups_db::continuous::recovery::is_transient(&error)=>{available.store(false,Ordering::SeqCst);}
+                            Err(error)=>{failure=Some(database(error));cancel.cancel();}
+                        }
+                    }
                     _ = polling.tick() => {
                         match storage::status(pool, job).await {
                             Ok(status) if status == "cancel_requested" => { stopped = true; cancel.cancel(); }

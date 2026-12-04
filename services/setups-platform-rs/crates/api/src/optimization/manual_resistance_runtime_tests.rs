@@ -147,6 +147,163 @@ async fn native_manual_original_is_kernel_captured_and_survives_committed_stop()
 #[path = "../../../db/tests/resistance_manifest_support/mod.rs"]
 mod native_terminal_fixture;
 
+async fn actual_caller_fixture(pool:&sqlx::PgPool,owner:&str,config:&OptimizationConfig,freeze:bool)->(Job,Vec<StudyInstrument>,crate::optimization::snapshot::resistance::ResistanceSnapshotBounds) {
+    let mut raw=winning_uncommitted();let request=native_request(&raw);
+    let data=&mut Arc::get_mut(&mut raw.input).unwrap().instruments[0];
+    // Independent expected bounds for the caller: last signal close is 3060,
+    // its one-minute outcome can observe through the original C=3120.
+    data.bars.retain(|b|b.open_time_unix<3060);
+    data.candles.retain(|c|c.open_time_unix>=2820 && c.open_time_unix<3120);
+    data.source.through_unix=3060;
+    let input=raw.input.clone();drop(raw);
+    let admitted=crate::optimization::manual_resistance_request::decode_admitted_manual_request(
+        &serde_json::to_vec(&request).unwrap(),config,ResistanceStudyLimits::default(),
+    ).unwrap();
+    let spec=admitted.into_normalized_spec();
+    let progress=json!({"phase":"acquiring","evaluatedCandidates":0,"scorableCandidates":0,"maxTrials":3,"elapsedSeconds":0.0,"bestScore":null});
+    let setups_db::optimization::Admission::Created(created)=storage::create(pool,owner,"resistance_short",&spec,&progress,None,&config.manual).await.unwrap() else{panic!("native caller admission required");};
+    let job=storage::claim(pool,Some(&json!(config))).await.unwrap().unwrap();assert_eq!(job.study.id,created.id);
+    sqlx::query("update optimization_studies set execution_started_at=to_timestamp(3120) where id=$1").bind(job.study.id).execute(pool).await.unwrap();
+    let instruments=vec![input.instruments[0].source.instrument.clone()];
+    let bounds=crate::optimization::snapshot::resistance::ResistanceSnapshotBounds{through_unix:3060,candles_from_unix:2820,candles_to_unix:3120,observation_cutoff:3120};
+    if freeze {
+        let scope=frozen::Scope{instruments:&instruments,bounds};
+        let bound=bind_admitted(pool,&job,config,scope,ResistanceStudyLimits::default()).await.unwrap();
+        let mut base=identity(&job,config);base["nativeStudyVersion"]=json!(core::RESISTANCE_STUDY_VERSION);base["nativeStudySha256"]=json!(spec_hash(&bound.spec).unwrap());
+        base["executionStartedAtUnixMs"]=json!(bound.spec.started_at_unix_ms);base["nativeDeadlineUnixMs"]=json!(bound.spec.deadline_unix_ms);
+        let expected=frozen::bind_identity(&base,&scope).unwrap();
+        frozen::persist(frozen::Owner::Manual{pool,job:&job,limits:&config.manual},&expected,&scope,input,bound.limits.research.detector.max_input_bytes,&CancellationToken::new()).await.unwrap();
+    }
+    (job,instruments,bounds)
+}
+
+#[tokio::test]
+#[ignore = "Requires disposable resistance-manifest Unix-socket PG via TEST_DATABASE_URL"]
+async fn private_native_manual_actual_caller_lifecycle_confirmed_progress_and_commit_ack() {
+    native_terminal_fixture::isolated(|pool|async move {
+        let mut config=OptimizationConfig::default();config.batch_size=1;
+        let stop=CancellationToken::new();let available=std::sync::atomic::AtomicBool::new(true);
+        // A small isolated trace observes real committed public rows, rather
+        // than relying on timing a millisecond-sized native packet from polling.
+        sqlx::raw_sql("create table native_caller_progress_trace(study_id bigint,progress jsonb,result_visible boolean,sequence bigint,status text);create table native_caller_failure_target(id bigint primary key);
+            create function native_caller_trace() returns trigger language plpgsql as $$begin
+              insert into native_caller_progress_trace values(new.id,new.progress,new.result is not null,(select checkpoint_sequence from manual_runtime_artifacts where study_id=new.id),new.status);return new;end$$;
+            create trigger native_caller_trace after update of progress on optimization_studies for each row execute function native_caller_trace();
+            create function native_caller_reject_progress() returns trigger language plpgsql as $$begin
+              if exists(select 1 from native_caller_failure_target where id=new.id) and (new.progress->>'evaluatedCandidates')::integer=2 then raise exception 'injected_manual_progress_rejection';end if;return new;end$$;
+            create trigger native_caller_reject_progress before update of progress on optimization_studies for each row execute function native_caller_reject_progress();")
+            .execute(&pool).await.unwrap();
+
+        let(job,_,_)=actual_caller_fixture(&pool,"native-actual-complete",&config,true).await;
+        let original_spec:String=sqlx::query_scalar("select md5(spec::text) from optimization_studies where id=$1").bind(job.study.id).fetch_one(&pool).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(10),super::super::execute(&pool,job.clone(),"http://127.0.0.1:1","unused",&config,&stop,&available)).await.unwrap();
+        let(status,result,progress):(String,serde_json::Value,serde_json::Value)=sqlx::query_as("select status,result,progress from optimization_studies where id=$1").bind(job.study.id).fetch_one(&pool).await.unwrap();
+        assert_eq!(status,"completed");assert_eq!(result["reason"],"trial_budget");assert!(result["best"].is_object());
+        assert_eq!(progress["evaluatedCandidates"],3);assert_eq!(progress["phase"],"cleanup");
+        assert_eq!(sqlx::query_scalar::<_,String>("select md5(spec::text) from optimization_studies where id=$1").bind(job.study.id).fetch_one(&pool).await.unwrap(),original_spec);
+        let trace:Vec<(serde_json::Value,bool,Option<i64>,String)>=sqlx::query_as("select progress,result_visible,sequence,status from native_caller_progress_trace where study_id=$1 order by ctid").bind(job.study.id).fetch_all(&pool).await.unwrap();
+        assert!(trace.len()<32);let mut previous=0;
+        for(p,visible,sequence,status)in &trace {
+            let count=p["evaluatedCandidates"].as_u64().unwrap();assert!(count>=previous);previous=count;
+            assert!(["acquiring","initial","sensitivity","refinement","cleanup"].contains(&p["phase"].as_str().unwrap()));
+            assert!(p.get("bestScore").is_some());assert!(p["elapsedSeconds"].as_f64().unwrap()>=0.0);
+            if status=="running" {assert!(!visible);assert!(count<=sequence.unwrap_or(0) as u64);}
+        }
+        assert!(trace.iter().any(|(p,_,_,_)|p["evaluatedCandidates"]==1));
+        assert!(trace.iter().any(|(p,_,_,_)|p["evaluatedCandidates"]==2));
+        let utc=setups_db::study_display::display_snapshot(&pool,&job.study.owner_id,job.study.id,"UTC",None,None,None).await.unwrap();
+        let local=setups_db::study_display::display_snapshot(&pool,&job.study.owner_id,job.study.id,"Europe/Moscow",None,None,None).await.unwrap();
+        assert_eq!(utc.original_fidelity.as_deref(),Some("native_original"));assert_eq!(utc.original_identity,local.original_identity);
+        assert!(!utc.original_daily.is_empty());
+        assert_eq!(utc.original_daily.iter().map(|d|d.closed_count).sum::<u64>(),local.original_daily.iter().map(|d|d.closed_count).sum::<u64>());
+
+        // Actual caller handles Pause and same-ID Play with an exhausted active
+        // budget. The immutable chunks are deliberately unreadable by name on
+        // export: terminal cleanup can still cascade through their intact FK.
+        for cancel in [false,true] {
+        let(job,instruments,bounds)=actual_caller_fixture(&pool,if cancel{"native-actual-paused-stop"}else{"native-actual-pause"},&config,true).await;
+        let scope=frozen::Scope{instruments:&instruments,bounds};
+        let mut prepared=prepare_admitted(&pool,&job,&config,scope,ResistanceStudyLimits::default(),&std::env::temp_dir(),Default::default(),"http://127.0.0.1:1","unused",&stop).await.unwrap();
+        assert_eq!(prepared.before_packet(&pool,&job,&config.manual).await.unwrap(),BoundaryAction::Continue);
+        assert!(matches!(prepared.run_packet(Arc::new(core::CancelToken::new()),watch::channel(Default::default()).0).await.unwrap(),PacketExit::CheckpointReady));
+        assert_eq!(prepared.before_packet(&pool,&job,&config.manual).await.unwrap(),BoundaryAction::Continue);drop(prepared);
+        let pin:serde_json::Value=sqlx::query_scalar("select identity from manual_runtime_artifacts where study_id=$1").bind(job.study.id).fetch_one(&pool).await.unwrap();
+        let revision:i64=sqlx::query_scalar("select manual_control_revision from optimization_studies where id=$1").bind(job.study.id).fetch_one(&pool).await.unwrap();
+        assert!(matches!(storage::control(&pool,&job.study.owner_id,job.study.id,revision,false).await.unwrap(),storage::Control::Changed(_)));
+        super::super::execute(&pool,job.clone(),"http://127.0.0.1:1","unused",&config,&stop,&available).await;
+        let(status,progress):(String,serde_json::Value)=sqlx::query_as("select status,progress from optimization_studies where id=$1").bind(job.study.id).fetch_one(&pool).await.unwrap();
+        assert_eq!(status,"paused");assert_eq!(progress["evaluatedCandidates"],1);assert_eq!(progress["phase"],"initial");
+        assert_eq!(sqlx::query_scalar::<_,serde_json::Value>("select identity from manual_runtime_artifacts where study_id=$1").bind(job.study.id).fetch_one(&pool).await.unwrap(),pin);
+        let resumed=if cancel {
+            storage::cancel(&pool,job.study.id).await.unwrap();None
+        }else {
+            sqlx::query("update optimization_studies set manual_spent_ms=60000 where id=$1").bind(job.study.id).execute(&pool).await.unwrap();
+            assert!(matches!(storage::control(&pool,&job.study.owner_id,job.study.id,revision+1,true).await.unwrap(),storage::Control::Changed(_)));
+            let resumed=storage::claim(&pool,None).await.unwrap().unwrap();assert_eq!(resumed.study.id,job.study.id);assert!(resumed.epoch>job.epoch);Some(resumed)
+        };
+        sqlx::raw_sql("alter table manual_frozen_chunks rename to held_manual_frozen_chunks").execute(&pool).await.unwrap();
+        if let Some(resumed)=resumed {
+            tokio::time::timeout(std::time::Duration::from_secs(10),super::super::execute(&pool,resumed,"http://127.0.0.1:1","unused",&config,&stop,&available)).await.unwrap();
+        }else {
+            tokio::time::timeout(std::time::Duration::from_secs(10),super::super::settle_one_stop(&pool,&config,&stop,&available)).await.unwrap();
+        }
+        sqlx::raw_sql("alter table held_manual_frozen_chunks rename to manual_frozen_chunks").execute(&pool).await.unwrap();
+        let result:serde_json::Value=sqlx::query_scalar("select result from optimization_studies where id=$1").bind(job.study.id).fetch_one(&pool).await.unwrap();
+        assert_eq!(result["reason"],if cancel{"cancelled"}else{"time_budget"});assert_eq!(result["progress"]["evaluatedCandidates"],1);
+        assert_eq!(result["best"]["partial"],cancel);
+        assert_eq!(result["nativeInputHash"],pin["nativeInputSha256"]);assert!(result["best"].is_object());
+        assert_eq!(sqlx::query_scalar::<_,i64>("select count(*) from manual_runtime_artifacts where study_id=$1").bind(job.study.id).fetch_one(&pool).await.unwrap(),0);
+        }
+
+        // Real writer commits first, then the injected transport outcome loses
+        // its ACK. The same production publication loop retries identical bytes.
+        let(job,instruments,bounds)=actual_caller_fixture(&pool,"native-actual-ack",&config,true).await;
+        let scope=frozen::Scope{instruments:&instruments,bounds};
+        let mut prepared=prepare_admitted(&pool,&job,&config,scope,ResistanceStudyLimits::default(),&std::env::temp_dir(),Default::default(),"http://127.0.0.1:1","unused",&stop).await.unwrap();
+        prepared.before_packet(&pool,&job,&config.manual).await.unwrap();
+        assert!(matches!(prepared.run_packet(Arc::new(core::CancelToken::new()),watch::channel(Default::default()).0).await.unwrap(),PacketExit::CheckpointReady));
+        prepared.before_packet(&pool,&job,&config.manual).await.unwrap();
+        let native=prepared.into_stopped_result().unwrap();
+        let projection=super::super::native_terminal::project(&job,native,&ResistanceStudyLimits::default()).unwrap();
+        let expected=serde_json::to_vec(&projection.result).unwrap();let events=json!([]);
+        let attempts=&std::cell::Cell::new(0usize);let projection=&projection;let pool_ref=&pool;let job_ref=&job;let events=&events;let expected=&expected;
+        super::super::native_caller::publish_with(&pool,&job,projection,&stop,&available,||{
+            let attempt=attempts.get()+1;attempts.set(attempt);
+            async move {
+                assert_eq!(&serde_json::to_vec(&projection.result).unwrap(),expected);
+                super::super::native_terminal::persist(pool_ref,job_ref,projection,events).await?;
+                if attempt==1 {Err(JobError::new("persistence_unconfirmed","injected post-COMMIT ACK loss"))}else{Ok(())}
+            }
+        }).await;
+        assert_eq!(attempts.get(),2);assert!(available.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(sqlx::query_scalar::<_,i64>("select count(*) from study_manual_original_outcomes where study_id=$1").bind(job.study.id).fetch_one(&pool).await.unwrap(),1);
+        assert_eq!(sqlx::query_scalar::<_,i64>("select count(*) from manual_runtime_artifacts where study_id=$1").bind(job.study.id).fetch_one(&pool).await.unwrap(),0);
+        assert!(sqlx::query_scalar::<_,bool>("select result=$2::jsonb from optimization_studies where id=$1").bind(job.study.id).bind(&projection.result).fetch_one(&pool).await.unwrap());
+
+        // A real progress-write rejection after packet two must not reset the
+        // public count to the claim's original zero or invent a partial result.
+        let(job,_,_)=actual_caller_fixture(&pool,"native-actual-failure",&config,true).await;
+        sqlx::query("insert into native_caller_failure_target values($1)").bind(job.study.id).execute(&pool).await.unwrap();
+        super::super::execute(&pool,job.clone(),"http://127.0.0.1:1","unused",&config,&stop,&available).await;
+        let(status,progress,empty,error):(String,serde_json::Value,bool,serde_json::Value)=sqlx::query_as("select status,progress,result is null,error from optimization_studies where id=$1").bind(job.study.id).fetch_one(&pool).await.unwrap();
+        assert_eq!(status,"failed");assert_eq!(progress["evaluatedCandidates"],1);assert!(empty);
+        assert_eq!(error["code"],"manual_storage_invalid");
+
+        // No snapshot/checkpoint exists. Exhausted budget and a concurrent Stop
+        // must publish only a controller envelope, never fabricated science.
+        for cancel in [false,true] {
+            let(mut job,_,_)=actual_caller_fixture(&pool,if cancel{"native-before-stop"}else{"native-before-budget"},&config,false).await;
+            sqlx::query("update optimization_studies set manual_spent_ms=60000 where id=$1").bind(job.study.id).execute(&pool).await.unwrap();job.spent_ms=60000;
+            if cancel {storage::cancel(&pool,job.study.id).await.unwrap();}
+            super::super::execute(&pool,job.clone(),"http://127.0.0.1:1","unused",&config,&stop,&available).await;
+            let(status,result):(String,serde_json::Value)=sqlx::query_as("select status,result from optimization_studies where id=$1").bind(job.study.id).fetch_one(&pool).await.unwrap();
+            assert_eq!(status,if cancel{"cancelled"}else{"completed"});assert_eq!(result["reason"],if cancel{"cancelled"}else{"time_budget"});
+            assert_eq!(result["nativeCompletion"],"before_input");assert!(result["best"].is_null());assert!(result.get("nativeStudyHash").is_none());assert!(result.get("nativeInputHash").is_none());
+            assert_eq!(sqlx::query_scalar::<_,i64>("select count(*) from study_manual_original_outcomes where study_id=$1").bind(job.study.id).fetch_one(&pool).await.unwrap(),0);
+        }
+    }).await;
+}
+
 #[tokio::test]
 #[ignore = "Requires disposable resistance-manifest Unix-socket PG via TEST_DATABASE_URL"]
 async fn private_native_manual_terminal_pause_resume_budget_stop_race_and_archive_atomicity() {

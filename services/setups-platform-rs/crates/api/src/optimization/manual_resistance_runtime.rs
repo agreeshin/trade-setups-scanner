@@ -497,12 +497,18 @@ impl Prepared {
         }
         Ok(action)
     }
-    pub(super) fn public_progress(&self) -> serde_json::Value {
-        json!({"phase":self.progress().phase, "evaluatedCandidates":self.progress.committed_trials,
+    pub(super) fn public_progress(&self) -> Result<serde_json::Value, JobError> {
+        let State::Ready(Some(saved)) = &self.state else {
+            return Err(invalid("public progress requires a confirmed native boundary"));
+        };
+        let checkpoint = core::ResistanceStudyCheckpoint::decode(
+            &saved.bytes, &saved.sha256, &self.limits,
+        ).map_err(engine)?;
+        Ok(json!({"phase":checkpoint.last_committed_phase(), "evaluatedCandidates":self.progress.committed_trials,
             "scorableCandidates":self.progress.scorable_trials,"maxTrials":self.spec.max_trials,
             "elapsedSeconds":self.progress.elapsed_ms.max(self.clock.now()
                 .saturating_sub(self.spec.started_at_unix_ms).max(0) as u64) as f64/1000.0,
-            "bestScore":self.progress.best_score})
+            "bestScore":self.progress.best_score}))
     }
     /// Consuming the owner releases input, checkpoint and operation archives
     /// BEFORE the caller can acknowledge Pause. Retain the returned small value
@@ -512,7 +518,7 @@ impl Prepared {
             return Err(invalid("Pause requires a confirmed native boundary"));
         }
         self.close_archives()?;
-        Ok(self.public_progress())
+        self.public_progress()
     }
     pub(super) fn into_stopped_result(
         mut self,

@@ -665,6 +665,11 @@ impl ResistanceStudyCheckpoint {
     pub fn progress(&self) -> ResistanceNativeStudyProgress {
         self.wire.progress
     }
+    /// Public progress describes confirmed work, not the next uncommitted trial.
+    /// Reading existing ledger metadata does not change checkpoint bytes.
+    pub fn last_committed_phase(&self) -> StudyPhase {
+        self.wire.ledger.last().map_or(StudyPhase::Initial, |record| record.phase)
+    }
     pub fn failure_policy(&self) -> ResistanceStudyFailurePolicy {
         self.wire.failure_policy
     }
