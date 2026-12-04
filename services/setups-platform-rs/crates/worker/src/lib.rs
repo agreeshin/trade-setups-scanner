@@ -2,7 +2,7 @@ use serde_json::Value;
 use setups_db::admission::{ReplayAdmissionLimits, admit_replay_cache_miss, interrupt_queued_runs};
 use setups_db::runs::complete_run_from_cache_by_key;
 use setups_db::{DbError, ReplayRun, settings_get};
-use setups_db::{canonical_cache_key, claim_next_queued_run_with_capacity, fail_interrupted_runs, run_query};
+use setups_db::{canonical_cache_key, fail_interrupted_runs, run_query};
 use setups_detector::PriceVolumeSpikeDetector;
 use setups_detector::quality::{QualityInterval, ReplayQuality, ReplayQualityTracker};
 use setups_domain::decimal::DecimalError;
@@ -24,6 +24,7 @@ pub mod adaptive;
 pub mod live;
 pub mod telegram;
 mod preparation;
+pub mod resistance_replay;
 
 const CACHE_LOCK_KEY: i64 = 72_423_411;
 const PAUSE_POLL: Duration = Duration::from_secs(1);
@@ -537,10 +538,13 @@ async fn worker_loop(
         let claimed = if paused {
             None
         } else {
-            claim_next_queued_run_with_capacity(&pool,capacity as i64).await.ok().flatten()
+            setups_db::runs::resistance::claim(&pool,capacity as i64).await.ok().flatten()
         };
         if let Some(run) = claimed {
-            execute_queued_run(&pool, &run, &market_url, &market_key, &stopped).await;
+            match run {
+                setups_db::runs::resistance::Claimed::Legacy(run)=>execute_queued_run(&pool,&run,&market_url,&market_key,&stopped).await,
+                setups_db::runs::resistance::Claimed::Native(run)=>{let _=resistance_replay::execute_market(&pool,&run,&market_url,&market_key,&stopped).await;}
+            }
             continue;
         }
         tokio::select! {

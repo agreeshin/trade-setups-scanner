@@ -6,7 +6,7 @@ use sqlx::{PgConnection, Row};
 use std::collections::HashSet;
 use std::fmt;
 
-const QUEUE_LOCK_KEY: i64 = 72_423_412;
+pub(crate) const QUEUE_LOCK_KEY: i64 = 72_423_412;
 const PENDING: [&str; 3] = ["queued", "running", "cancel_requested"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -125,7 +125,7 @@ pub enum ReserveStatus {
 }
 
 impl ReserveStatus {
-    fn as_str(self) -> &'static str {
+    pub(crate) fn as_str(self) -> &'static str {
         match self {
             ReserveStatus::Queued => "queued",
             ReserveStatus::Running => "running",
@@ -137,7 +137,7 @@ pub fn replay_work_minutes(from_unix: i64, to_unix: i64, params: &AlgorithmParam
     (to_unix - from_unix + 59) / 60 + i64::from(params.baseline_long_days()) * 24 * 60
 }
 
-fn admission(resource: AdmissionResource, limit: i64, requested: i64) -> QueueError {
+pub(crate) fn admission(resource: AdmissionResource, limit: i64, requested: i64) -> QueueError {
     QueueError::Admission(ReplayAdmissionError {
         resource,
         limit,
@@ -148,6 +148,12 @@ fn admission(resource: AdmissionResource, limit: i64, requested: i64) -> QueueEr
 fn work_minutes_of(row: &PgRow) -> Result<i64, QueueError> {
     let from = row.try_get::<DateTime<Utc>, _>("from_ts")?.timestamp();
     let to = row.try_get::<DateTime<Utc>, _>("to_ts")?.timestamp();
+    let algorithm: String = row.try_get("algorithm_id")?;
+    if algorithm == setups_domain::resistance::RESISTANCE_SHORT_ALGORITHM_ID {
+        let quality: Option<serde_json::Value> = row.try_get("quality")?;
+        let start=quality.as_ref().and_then(|q|q["source"]["canonicalStart"].as_i64()).unwrap_or(0);
+        return Ok(crate::runs::resistance::work_minutes(start,to));
+    }
     let params: serde_json::Value = row.try_get("params")?;
     let params: AlgorithmParams =
         serde_json::from_value(params).map_err(|error| QueueError::Json(error.to_string()))?;
@@ -160,7 +166,7 @@ pub(crate) async fn active_reservation_bytes(
     exclude_run_id: Option<i64>,
 ) -> Result<i64, QueueError> {
     let rows = sqlx::query(
-        "select from_ts, to_ts, params from replay_runs \
+        "select from_ts, to_ts, params,algorithm_id,quality from replay_runs \
          where origin='manual' and status = any($1) and cache_hit = false and ($2::int4 is null or id <> $2)",
     )
     .bind(PENDING.as_slice())
@@ -179,7 +185,7 @@ pub(crate) async fn active_reservation_bytes(
     Ok(total)
 }
 
-async fn database_bytes(tx: &mut PgConnection) -> Result<i64, QueueError> {
+pub(crate) async fn database_bytes(tx: &mut PgConnection) -> Result<i64, QueueError> {
     let row = sqlx::query("select pg_database_size(current_database())::bigint as bytes")
         .fetch_one(tx)
         .await?;

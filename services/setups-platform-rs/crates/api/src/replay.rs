@@ -29,6 +29,8 @@ use sqlx::postgres::PgPool;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+mod resistance;
+
 pub struct ReplayState {
     pub pool: PgPool,
     pub auth: Arc<SessionAuth>,
@@ -336,6 +338,9 @@ async fn create_replay_runs(
         Ok(value) => value,
         Err(_) => return error_response(StatusCode::BAD_REQUEST, "invalid_body"),
     };
+    if parsed.algorithm_id.as_deref()==Some(setups_domain::resistance::RESISTANCE_SHORT_ALGORITHM_ID) {
+        return resistance::create(&state,&parsed).await;
+    }
     let prepared = match prepare_replay_request(&state.pool, &parsed).await {
         Err(_) => return internal_error(),
         Ok(Err(message)) => return error_response(StatusCode::BAD_REQUEST, &message),
@@ -533,16 +538,21 @@ async fn get_replay_run(
         return error_response(StatusCode::NOT_FOUND, "run not found");
     };
     let run = &page.run;
-    let setups: Vec<Value> = page
+    let setups: Result<Vec<Value>,()> = page
         .setups_page
         .as_array()
         .map(|values| {
             values
                 .iter()
-                .map(|setup| setup_dto(setup, &run.exchange_code, &run.category, &run.symbol))
+                .map(|setup| {
+                    if run.algorithm_id==setups_domain::resistance::RESISTANCE_SHORT_ALGORITHM_ID {
+                        resistance::setup_dto(setup,&run.exchange_code,&run.category,&run.symbol)
+                    } else {Ok(setup_dto(setup,&run.exchange_code,&run.category,&run.symbol))}
+                })
                 .collect()
         })
-        .unwrap_or_default();
+        .unwrap_or_else(||Ok(Vec::new()));
+    let setups=match setups {Ok(setups)=>setups,Err(())=>return error_response(StatusCode::INTERNAL_SERVER_ERROR,"invalid_native_replay_result")};
     Json(json!({
         "offset": offset,
         "limit": limit,
@@ -615,6 +625,10 @@ async fn cancel_run(
         Ok(false) => {}
         Err(_) => return internal_error(),
     }
+    let native:bool=match sqlx::query_scalar("select exists(select 1 from replay_runs where id=$1 and algorithm_id='resistance_short')").bind(run_id as i32).fetch_one(&state.pool).await {
+        Ok(native)=>native,Err(_)=>return internal_error(),
+    };
+    if native {return resistance::cancel(&state,run_id).await;}
     match cancel_replay_run(&state.pool, run_id).await {
         Ok(None) => error_response(StatusCode::NOT_FOUND, "run not found"),
         Ok(Some(run)) => match get_run_full(&state.pool, run.id).await {
@@ -964,6 +978,9 @@ async fn preflight_replay(
         Ok(value) => value,
         Err(_) => return error_response(StatusCode::BAD_REQUEST, "invalid_body"),
     };
+    if parsed.algorithm_id.as_deref()==Some(setups_domain::resistance::RESISTANCE_SHORT_ALGORITHM_ID) {
+        return resistance::preflight(&state,&parsed).await;
+    }
     let prepared = match prepare_replay_request(&state.pool, &parsed).await {
         Ok(Ok(prepared)) => prepared,
         Ok(Err(message)) => return error_response(StatusCode::BAD_REQUEST, &message),

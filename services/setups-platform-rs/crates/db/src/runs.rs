@@ -5,6 +5,8 @@ use setups_domain::{AlgorithmParams, SPIKE_DROP_ALGORITHM_ID, SpikeDropParams, S
 use sqlx::Row;
 use sqlx::postgres::{PgPool, PgRow};
 
+pub mod resistance;
+
 const CACHE_LOCK_KEY: i64 = 72_423_411;
 // Instrument children are durable but private until the complete pair is published.
 pub(crate) const RUN_VISIBLE:&str="(replay_runs.origin<>'study_actual' or exists(select 1 from study_actualizations a where a.owner_id=replay_runs.owner_id and a.study_id=replay_runs.actual_study_id and a.revision=replay_runs.actual_revision and a.job_id=replay_runs.actual_job_id and a.batch_id=replay_runs.batch_id and a.status='completed'))";
@@ -87,8 +89,10 @@ fn run_full_from_row(row: &PgRow) -> Result<ReplayRunFull, DbError> {
 }
 
 pub async fn list_recent_runs(pool: &PgPool, limit: i64) -> Result<Vec<ReplayRunFull>, DbError> {
+    // Native archives are bounded per run but must not be multiplied by a list.
+    let columns = RUN_COLUMNS.replace("setups,", "case when algorithm_id='resistance_short' then null::jsonb else setups end as setups,");
     let rows = sqlx::query(&format!(
-        "select {RUN_COLUMNS}, coalesce(jsonb_array_length(setups), 0) as setup_count \
+        "select {columns}, coalesce(jsonb_array_length(setups), 0) as setup_count \
          from replay_runs where batch_id is null and {RUN_VISIBLE} order by id desc limit $1"
     ))
     .bind(limit as i32)
@@ -160,14 +164,15 @@ pub async fn get_run_page(
     offset: i64,
     limit: i64,
 ) -> Result<Option<RunPage>, DbError> {
+    let columns = RUN_COLUMNS.replace("setups,", "case when algorithm_id='resistance_short' then null::jsonb else setups end as setups,");
     let path = format!("$[{offset} to {}]", (offset + limit - 1).min(2_147_483_647));
     let query = if offset > 2_147_483_647 {
         format!(
-            "select {RUN_COLUMNS}, coalesce(jsonb_array_length(setups), 0) as setup_count, '[]'::jsonb as setups_page from replay_runs where id = $1 and {RUN_VISIBLE}"
+            "select {columns}, coalesce(jsonb_array_length(setups), 0) as setup_count, '[]'::jsonb as setups_page from replay_runs where id = $1 and {RUN_VISIBLE}"
         )
     } else {
         format!(
-            "select {RUN_COLUMNS}, coalesce(jsonb_array_length(setups), 0) as setup_count, \
+            "select {columns}, coalesce(jsonb_array_length(setups), 0) as setup_count, \
              jsonb_path_query_array(coalesce(setups, '[]'::jsonb), $2::jsonpath) as setups_page \
              from replay_runs where id = $1 and {RUN_VISIBLE}"
         )

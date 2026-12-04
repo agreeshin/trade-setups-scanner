@@ -2861,6 +2861,7 @@ dependencies = [
  "setups-db",
  "setups-detector",
  "setups-domain",
+ "setups-indicators",
  "setups-mdclient",
  "setups-optimizer",
  "setups-relay-protocol",
