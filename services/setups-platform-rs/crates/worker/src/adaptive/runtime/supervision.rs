@@ -70,6 +70,14 @@ impl Permit {
     pub fn current(&self) -> bool {
         self.outcome().is_none()
     }
+    #[cfg(test)]
+    pub(in crate::adaptive::runtime) fn fixture_progress_stamp(&self) -> u64 {
+        self.0.last_progress_ms.load(Ordering::Acquire)
+    }
+    #[cfg(test)]
+    pub(in crate::adaptive::runtime) fn fixture_same_owner(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
     fn safe_remaining(&self) -> Duration {
         Duration::from_millis(self.0.safe_until_ms.load(Ordering::Acquire))
             .saturating_sub(self.0.started.elapsed())
@@ -733,7 +741,7 @@ mod tests {
             sqlx::query("create trigger slow_renewal before update of lease_until on adaptive_live_warmup_lane for each row execute function slow_renewal()")
                 .execute(&pool).await.unwrap();
             let policy = Policy { interval: Duration::from_millis(200), lease_margin: Duration::from_millis(200), ..Policy::default() };
-            let horizon = fence.lease_valid_until - policy.lease_margin;
+            let requested_horizon = fence.lease_valid_until - policy.lease_margin;
             let options = pool.connect_options().as_ref().clone();
             let claim = fence.clone();
             let (observed_successes, observed_failures) = (successes.clone(), failures.clone());
@@ -741,6 +749,11 @@ mod tests {
             owner = Supervisor::spawn(move || Observed {
                 pg: PgHeartbeat::new(options, claim), successes: observed_successes, failures: observed_failures,
             }, fence.clone(), policy).unwrap();
+            // Permit intentionally floors its safe deadline to milliseconds.
+            let horizon = owner.permit().0.started
+                + Duration::from_millis(owner.permit().0.safe_until_ms.load(Ordering::Acquire));
+            assert!(horizon <= requested_horizon);
+            assert!(requested_horizon.duration_since(horizon) < Duration::from_millis(1));
             tokio::time::sleep(Duration::from_millis(1600)).await;
             owner.permit().check().unwrap();
             owner.permit().progress();

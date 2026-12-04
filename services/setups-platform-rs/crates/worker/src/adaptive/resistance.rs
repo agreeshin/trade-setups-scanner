@@ -1005,4 +1005,4 @@ impl Prepared {
 }
 
 #[cfg(test)]
-mod tests;
+pub(in crate::adaptive) mod tests;

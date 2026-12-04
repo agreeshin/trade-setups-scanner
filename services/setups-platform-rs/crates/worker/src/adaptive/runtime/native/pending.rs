@@ -7,6 +7,15 @@ pub(in crate::adaptive::runtime) struct Pending {
     last: Option<String>,
     credited: BTreeMap<String, state::Head>,
     credited_pages: u64,
+    #[cfg(test)]
+    fixture: FixtureHooks,
+}
+#[cfg(test)]
+#[derive(Default)]
+struct FixtureHooks {
+    discard_next_commit_reply: bool,
+    discarded_commit_replies: usize,
+    last_ack: Option<Ack>,
 }
 // Non-Clone, private construction: only the strong commit/ACK boundary below
 // can mint credit, and the same exact frame can never earn credit twice.
@@ -16,6 +25,16 @@ struct Ack {
     origin: i64,
     previous: Option<state::Head>,
     head: state::Head,
+    #[cfg(test)]
+    discarded_commit_reply: bool,
+}
+#[cfg(test)]
+impl Ack {
+    fn fixture_replay(&self) -> Self {
+        Self { lease: self.lease.clone(), key: self.key.clone(), origin: self.origin,
+            previous: self.previous.clone(), head: self.head.clone(),
+            discarded_commit_reply: self.discarded_commit_reply }
+    }
 }
 fn same_claim(a: &live::WarmupLease, b: &live::WarmupLease) -> bool {
     a.owner_id == b.owner_id
@@ -52,6 +71,8 @@ impl Pending {
             last: None,
             credited: BTreeMap::new(),
             credited_pages: 0,
+            #[cfg(test)]
+            fixture: FixtureHooks::default(),
         })
     }
     fn choose(&mut self) -> String {
@@ -122,6 +143,7 @@ impl PendingControl<'_> {
         prepared: &engine::Prepared,
         proof: &engine::SourceProof,
         stopped: &AtomicBool,
+        #[cfg(test)] discard_successful_reply: bool,
     ) -> Result<Option<Ack>, WorkerError> {
         self.permit.check()?;
         if stopped.load(Ordering::SeqCst) {
@@ -148,6 +170,12 @@ impl PendingControl<'_> {
             return Ok(None);
         }
         let commit_error = tx.commit().await.err();
+        #[cfg(test)]
+        let discarded_commit_reply = discard_successful_reply && commit_error.is_none();
+        #[cfg(test)]
+        let commit_error = if discarded_commit_reply {
+            Some(sqlx::Error::Protocol("fixture discarded successful COMMIT reply".into()))
+        } else { commit_error };
         // Even a normal ACK is re-bound to the actual live claim. A lost ACK
         // never falls back to the old weak body+metadata observation.
         let durable = match prepared.reconcile_pending(pool, self.lease, proof).await {
@@ -173,6 +201,8 @@ impl PendingControl<'_> {
                 origin,
                 previous,
                 head,
+                #[cfg(test)]
+                discarded_commit_reply,
             })),
             state::Reconciliation::Predecessor => Err(commit_error
                 .map(WorkerError::from)
@@ -329,6 +359,7 @@ mod tests {
             origin: 0,
             previous,
             head: next,
+            discarded_commit_reply: false,
         }
     }
     #[test]
@@ -418,6 +449,14 @@ mod tests {
     }
 }
 impl Warmup {
+    // Both the real page driver and sealed-ACK replay use this same boundary.
+    fn accept_native_ack(&mut self, ack: Ack) -> Result<bool, WorkerError> {
+        self.supervisor.permit().check()?;
+        let advanced = self.native.as_mut().expect("native ACK belongs to native work")
+            .acknowledge(&self.lease, ack)?;
+        if advanced { self.supervisor.permit().progress(); }
+        Ok(advanced)
+    }
     async fn native_step(
         &mut self,
         pool: &PgPool,
@@ -486,21 +525,25 @@ impl Warmup {
             return Ok(());
         }
         let proof = prepared.revalidate(&source, None).await?;
+        #[cfg(test)]
+        let discard_successful_reply = std::mem::take(&mut self.native.as_mut().unwrap().fixture.discard_next_commit_reply);
         let ack = PendingControl::checked(self)?
-            .commit(pool, &prepared, &proof, stopped)
+            .commit(pool, &prepared, &proof, stopped, #[cfg(test)] discard_successful_reply)
             .await?;
         if let Some(ack) = ack {
-            self.supervisor.permit().check()?;
-            let advanced = self
-                .native
-                .as_mut()
-                .unwrap()
-                .acknowledge(&self.lease, ack)?;
-            if advanced {
-                self.supervisor.permit().progress();
+            #[cfg(test)]
+            {
+                let fixture = &mut self.native.as_mut().unwrap().fixture;
+                fixture.discarded_commit_replies += usize::from(ack.discarded_commit_reply);
+                fixture.last_ack = Some(ack.fixture_replay());
             }
+            self.accept_native_ack(ack)?;
         }
         // No Run/Prepared/HTTP buffers survive the turn, on any outcome.
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "pending/owner_tests.rs"]
+mod owner_tests;

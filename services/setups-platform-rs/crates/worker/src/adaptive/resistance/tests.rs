@@ -16,9 +16,9 @@ struct Feed {
     observations: Vec<i64>,
     quiet: bool,
 }
-struct Source(Mutex<Feed>, i64);
+pub(in crate::adaptive) struct Source(Mutex<Feed>, i64);
 impl Source {
-    fn new(base: i64) -> Self {
+    pub(in crate::adaptive) fn new(base: i64) -> Self {
         Self(
             Mutex::new(Feed {
                 end: 60,
@@ -33,7 +33,7 @@ impl Source {
             base,
         )
     }
-    fn append(&self, end: i64) {
+    pub(in crate::adaptive) fn append(&self, end: i64) {
         let mut f = self.0.lock().unwrap();
         let from = f.end;
         assert!(end > from && end <= 92);
@@ -247,7 +247,7 @@ fn science(slot: i64, other: &str, cluster: bool, base: i64) -> (Value, Value) {
         "liveOrigin":{"version":1,"capturedAt":input.captured_at,"seed":42}});
     (request, result)
 }
-async fn accepted(
+pub(in crate::adaptive) async fn accepted(
     pool: &PgPool,
     slot: i64,
     other: &str,
