@@ -297,6 +297,156 @@ fn slot_record(
         live_readiness: Vec::new(),
     }
 }
+fn assert_native_projection(projected: &store::SlotProjection, expected: &ActiveAdaptiveSlot) {
+    let slot = &projected.slot;
+    assert_eq!(
+        (
+            slot.slot_id,
+            slot.generation_id,
+            slot.study_id,
+            slot.config_revision
+        ),
+        (
+            expected.slot_id,
+            expected.generation_id,
+            expected.study_id,
+            expected.config_revision
+        )
+    );
+    assert_eq!(
+        (&slot.owner_id, &slot.algorithm_id, &slot.direction),
+        (
+            &expected.owner_id,
+            &expected.algorithm_id,
+            &expected.direction
+        )
+    );
+    assert_eq!(slot.spec, expected.spec);
+    assert_eq!(slot.result, expected.result);
+    assert_eq!(slot.params, expected.params);
+    assert_eq!(slot.analytics, expected.analytics);
+    assert_eq!(slot.selected_cell, expected.selected_cell);
+    assert_eq!(slot.mean_expectancy, expected.mean_expectancy);
+    assert_eq!(
+        projected.params,
+        serde_json::from_value::<setups_domain::ResistanceShortParams>(expected.params.clone())
+            .unwrap()
+    );
+    assert_eq!(
+        projected.study_hash,
+        expected.result["studyHash"].as_str().unwrap()
+    );
+    assert_eq!(
+        projected.input_hash,
+        expected.result["inputHash"].as_str().unwrap()
+    );
+    assert_eq!(
+        serde_json::to_value(&projected.live_origin).unwrap(),
+        expected.result["liveOrigin"]
+    );
+    Profile::parse(slot.clone()).unwrap();
+}
+async fn projection_legacy_parity(pool: &PgPool, native: &ActiveAdaptiveSlot) {
+    let algorithm = "price_volume_spike";
+    continuous::configure(
+        pool,
+        "admin",
+        algorithm,
+        &json!({"adaptiveEnabled":true}),
+        &[0.0],
+    )
+    .await
+    .unwrap();
+    continuous::profiles::set_permission(pool, "admin", algorithm, true)
+        .await
+        .unwrap();
+    setups_db::settings_set(
+        pool,
+        &format!("algorithm:{algorithm}"),
+        &json!({"externalName":"Legacy projection"}),
+    )
+    .await
+    .unwrap();
+    let slot: i64 = sqlx::query_scalar(
+        "select id from continuous_slots where owner_id='admin' and algorithm_id=$1",
+    )
+    .bind(algorithm)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    let mut generations = Vec::new();
+    for window in [7, 11] {
+        let spec =
+            json!({"algorithmId":algorithm,"algorithmVersion":"1","direction":"short","seed":42});
+        let params = json!({"windowMinutes":window,"baselineLongDays":3,"minSpikeFactor":4});
+        let analytics = json!({"clusterEnabled":false,"clusterGapMinutes":480,"timeShiftMinutes":0,"priceChangePct":null});
+        let result = json!({"best":{"params":params,"analytics":analytics},"selectedCell":{"tpPct":2,"slPct":1,"rawR":0.5},"meanExpectancy":window as f64/10.0});
+        let study:i64=sqlx::query_scalar("insert into optimization_studies(owner_id,algorithm_id,status,spec,progress,origin) values('admin',$1,'completed',$2,'{}','continuous') returning id")
+            .bind(algorithm).bind(&spec).fetch_one(pool).await.unwrap();
+        let generation:i64=sqlx::query_scalar("insert into continuous_generations(owner_id,algorithm_id,slot_id,study_id,config_revision,lease_token,status,phase,spec,result,accepted,execution_started_at,observation_cutoff) values('admin',$1,$2,$3,1,1,'completed','completed',$4,$5,true,now(),floor(extract(epoch from now()))::bigint) returning id")
+            .bind(algorithm).bind(slot).bind(study).bind(&spec).bind(&result).fetch_one(pool).await.unwrap();
+        sqlx::query("insert into adaptive_profile_handoffs(generation_id,owner_id,slot_id) values($1,'admin',$2)")
+            .bind(generation).bind(slot).execute(pool).await.unwrap();
+        assert_eq!(
+            continuous::profiles::accept_handoffs(pool, "admin")
+                .await
+                .unwrap(),
+            1
+        );
+        generations.push((generation, study, spec, result));
+    }
+    let first = &generations[0];
+    let pending = &generations[1];
+    sqlx::query("update continuous_slots set active_generation_id=$2,mean_expectancy=$3,selected_cell=$4,status='active' where id=$1")
+        .bind(slot).bind(first.0).bind(first.3["meanExpectancy"].as_f64().unwrap()).bind(&first.3["selectedCell"])
+        .execute(pool).await.unwrap();
+    let active = continuous::active_adaptive_slots(pool, "admin")
+        .await
+        .unwrap();
+    let waiting = live::pending_adaptive_slots(pool, "admin").await.unwrap();
+    assert_eq!(
+        active.len(),
+        1,
+        "native incumbent must not enter the legacy scanner"
+    );
+    assert_eq!(
+        waiting.len(),
+        1,
+        "native pending must not enter legacy claim/plan construction"
+    );
+    for (actual, expected) in [(&active[0], first), (&waiting[0].profile, pending)] {
+        assert_eq!(
+            (
+                actual.slot_id,
+                actual.generation_id,
+                actual.study_id,
+                actual.config_revision
+            ),
+            (slot, expected.0, expected.1, 1)
+        );
+        assert_eq!(actual.spec, expected.2);
+        assert_eq!(actual.result, expected.3);
+        assert_eq!(actual.params, expected.3["best"]["params"]);
+        assert_eq!(actual.analytics, expected.3["best"]["analytics"]);
+        assert_eq!(actual.selected_cell, expected.3["selectedCell"]);
+        assert_eq!(
+            actual.mean_expectancy,
+            expected.3["meanExpectancy"].as_f64().unwrap()
+        );
+        assert_eq!(actual.external_name, "Legacy projection");
+        assert_eq!(actual.direction, "short");
+    }
+    assert_eq!(waiting[0].expected_active_generation_id, Some(first.0));
+    // Research intent/revision do not revoke or reinterpret accepted live science.
+    sqlx::query("update continuous_processes set desired_running=false,config_revision=config_revision+10 where owner_id='admin' and algorithm_id='resistance_short'")
+        .execute(pool).await.unwrap();
+    let projected = store::slot_projections(pool, "admin").await.unwrap();
+    assert_eq!(projected.active.len(), 1);
+    assert!(projected.pending.is_empty());
+    assert_native_projection(&projected.active[0], native);
+    let other = store::slot_projections(pool, "other-owner").await.unwrap();
+    assert!(other.active.is_empty() && other.pending.is_empty());
+}
 async fn current(pool: &PgPool, mut slot: ActiveAdaptiveSlot) -> Profile {
     let row = sqlx::query(
         "select live_initialization,live_readiness from continuous_generations where id=$1",
@@ -687,6 +837,12 @@ async fn native_adaptive_preparation_promotion_full_scope_watermark_and_atomic_d
         let base=(chrono::Utc::now().timestamp()-6000).div_euclid(900)*900;
         let at=|seconds:i64|base+seconds;
         let first=accepted(&pool,id,"OLD_ONLY",false,base).await;
+        let projected=store::slot_projections(&pool,"admin").await.unwrap();
+        assert!(projected.active.is_empty());assert_eq!(projected.pending.len(),1);
+        assert_native_projection(&projected.pending[0].profile,&first);
+        assert_eq!(projected.pending[0].expected_active_generation_id,None);
+        assert!(continuous::active_adaptive_slots(&pool,"admin").await.unwrap().is_empty());
+        assert!(live::pending_adaptive_slots(&pool,"admin").await.unwrap().is_empty());
         let mut missing=first.clone();missing.result.as_object_mut().unwrap().remove("liveOrigin");assert!(matches!(Profile::parse(missing),Err(Error::Invalid("live_origin_unavailable"))));
         let pending=live::PendingAdaptiveSlot {profile:first.clone(),expected_active_generation_id:None,warmup_status:"warming".into(),readiness_frontier:None};
         let lease=live::claim_pending_warmup_at(&pool,&pending,"native-fixture",at(3600)).await.unwrap().unwrap();
@@ -719,6 +875,13 @@ async fn native_adaptive_preparation_promotion_full_scope_watermark_and_atomic_d
         active_authority_faults(&pool,&hot,&proof).await;
         assert_eq!(counters(&pool).await,(1,1,1,1,1));
         let second=accepted(&pool,id,"NEW_WAITING",true,base).await;
+        let projected=store::slot_projections(&pool,"admin").await.unwrap();
+        assert_eq!((projected.active.len(),projected.pending.len()),(1,1));
+        assert_native_projection(&projected.active[0],&first);
+        assert_native_projection(&projected.pending[0].profile,&second);
+        assert_eq!(projected.pending[0].expected_active_generation_id,Some(first.generation_id));
+        assert!(continuous::active_adaptive_slots(&pool,"admin").await.unwrap().is_empty());
+        assert!(live::pending_adaptive_slots(&pool,"admin").await.unwrap().is_empty());
         source.append(75);let old_hot=prepare_saved(&pool,first.clone(),&source,at(4500)).await;
         let proof=old_hot.revalidate(&source,None).await.unwrap();let mut tx=pool.begin().await.unwrap();old_hot.persist_active_in(&mut tx,&proof,None).await.unwrap().unwrap();tx.commit().await.unwrap();
         let second_pending=live::PendingAdaptiveSlot {profile:second.clone(),expected_active_generation_id:Some(first.generation_id),warmup_status:"warming".into(),readiness_frontier:None};
@@ -771,6 +934,7 @@ async fn native_adaptive_preparation_promotion_full_scope_watermark_and_atomic_d
         let rows:Vec<(i64,i64)>=sqlx::query_as("select adaptive_generation_id,extract(epoch from close_time)::bigint from live_setups order by close_time").fetch_all(&pool).await.unwrap();
         assert_eq!(rows,vec![(first.generation_id,at(4200)),(first.generation_id,at(4500)),(second.generation_id,at(5520))]);
         assert_eq!(source.0.lock().unwrap().reads,8);
+        projection_legacy_parity(&pool,&second).await;
     }).catch_unwind().await;
     pool.close().await;
     sqlx::query(&format!("drop database {name} with (force)"))

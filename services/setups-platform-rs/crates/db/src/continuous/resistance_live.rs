@@ -11,7 +11,7 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use setups_domain::ResistanceShortParams;
+use setups_domain::{ResistanceShortParams, resistance::RESISTANCE_SHORT_ALGORITHM_VERSION};
 use sha2::{Digest, Sha256};
 use sqlx::{PgPool, Postgres, Row, Transaction};
 
@@ -24,6 +24,208 @@ fn storage(error: state::Error) -> DbError {
     match error {
         state::Error::Sqlx(error) => DbError::Sqlx(error),
         error => DbError::Json(format!("native adaptive storage: {error}")),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct LiveOrigin {
+    pub version: u16,
+    pub captured_at: String,
+    pub seed: u64,
+}
+
+/// Native dispatch input, not a legacy scalar-history recipe. The shared slot
+/// remains the identity consumed by the native engine/writer; immutable native
+/// provenance and effective typed parameters are retained alongside it.
+#[derive(Debug, Clone)]
+pub struct SlotProjection {
+    pub slot: ActiveAdaptiveSlot,
+    pub params: ResistanceShortParams,
+    pub study_hash: String,
+    pub input_hash: String,
+    pub live_origin: LiveOrigin,
+}
+#[derive(Debug, Clone)]
+pub struct PendingSlotProjection {
+    pub profile: SlotProjection,
+    pub expected_active_generation_id: Option<i64>,
+    pub warmup_status: String,
+    pub readiness_frontier: Option<i64>,
+}
+#[derive(Debug, Default)]
+pub struct SlotProjections {
+    pub active: Vec<SlotProjection>,
+    pub pending: Vec<PendingSlotProjection>,
+}
+const MAX_PROJECTION_ROWS: usize = 512;
+const MAX_PROJECTION_BYTES: i64 = 32 * 1024 * 1024;
+fn projection_budget(rows: usize, bytes: i64) -> Result<(), DbError> {
+    if rows > MAX_PROJECTION_ROWS || bytes > MAX_PROJECTION_BYTES {
+        return Err(invalid("slot_projection_resource_limit"));
+    }
+    Ok(())
+}
+
+/// One statement/snapshot for both pointers: accepting a newer pending result
+/// never projects it as the incumbent. No research state or lease is required.
+/// Rows and combined snapshot bytes are bounded before bodies cross the wire;
+/// the returned vectors belong to the caller's current refresh only.
+pub async fn slot_projections(pool: &PgPool, owner: &str) -> Result<SlotProjections, DbError> {
+    let rows = sqlx::query(r#"
+        with candidates as (
+            select s.id slot_id,s.owner_id,s.algorithm_id,
+                s.min_setups_per_day::double precision frequency,
+                s.active_generation_id,s.pending_status,s.readiness_frontier,
+                pointer.pending,g.id generation_id,g.study_id,p.config_revision,
+                n.value->>'externalName' external_name,
+                octet_length(g.spec::text)::bigint+coalesce(octet_length(g.result::text),0)
+                    +octet_length(g.live_readiness::text)
+                    +coalesce(octet_length(g.live_initialization::text),0) snapshot_bytes
+            from continuous_slots s
+            cross join lateral (values (s.active_generation_id,false),(s.pending_generation_id,true)) pointer(generation_id,pending)
+            join continuous_generations g on g.id=pointer.generation_id
+                and g.owner_id=s.owner_id and g.slot_id=s.id and g.algorithm_id=s.algorithm_id
+            join adaptive_live_controls p on p.id=s.id and p.owner_id=s.owner_id and p.algorithm_id=s.algorithm_id
+            left join settings n on n.key='algorithm:'||s.algorithm_id
+            where s.owner_id=$1 and s.algorithm_id='resistance_short'
+                and p.desired_running and p.config->'adaptiveEnabled'='true'::jsonb
+                and g.accepted and g.status='completed'
+                and (not pointer.pending or (g.live_init_status is distinct from 'exhausted'
+                    and g.live_init_status is distinct from 'superseded'))
+            order by s.id,pointer.pending limit 513
+        ), budget as (select coalesce(sum(snapshot_bytes),0)::bigint bytes from candidates)
+        select c.*,b.bytes projection_bytes,g.spec,g.result,g.live_initialization,g.live_readiness
+        from candidates c cross join budget b
+        left join continuous_generations g on g.id=c.generation_id and b.bytes<=$2
+        order by c.slot_id,c.pending
+    "#).bind(owner).bind(MAX_PROJECTION_BYTES).fetch_all(pool).await?;
+    projection_budget(
+        rows.len(),
+        rows.first()
+            .map(|r| r.try_get::<i64, _>("projection_bytes"))
+            .transpose()?
+            .unwrap_or(0),
+    )?;
+    let mut result = SlotProjections::default();
+    for row in rows {
+        let spec: Value = row.try_get("spec")?;
+        let snapshot: Value = row.try_get("result")?;
+        let origin = &snapshot["analytics"]["origin"];
+        let winner = &snapshot["analytics"]["winner"];
+        let params: ResistanceShortParams =
+            serde_json::from_value(origin["params"].clone()).map_err(crate::json_error)?;
+        params
+            .validate()
+            .map_err(|_| invalid("projection_params"))?;
+        let winning_params: ResistanceShortParams =
+            serde_json::from_value(winner["trial"]["params"].clone()).map_err(crate::json_error)?;
+        let live_origin: LiveOrigin =
+            serde_json::from_value(snapshot["liveOrigin"].clone()).map_err(crate::json_error)?;
+        let hash = |key: &str| -> Result<String, DbError> {
+            let value = snapshot[key]
+                .as_str()
+                .ok_or_else(|| invalid("projection_hash"))?;
+            if value.len() != 64
+                || !value.bytes().all(|b| b.is_ascii_hexdigit())
+                || origin[key] != value
+            {
+                return Err(invalid("projection_hash_binding"));
+            }
+            Ok(value.into())
+        };
+        let study_hash = hash("studyHash")?;
+        let input_hash = hash("inputHash")?;
+        let mean_expectancy = winner["mean_score"]
+            .as_f64()
+            .filter(|v| v.is_finite())
+            .ok_or_else(|| invalid("projection_mean"))?;
+        let slot_id: i64 = row.try_get("slot_id")?;
+        let frequency: f64 = row.try_get("frequency")?;
+        if snapshot["format"] != "resistance-continuous-v1"
+            || snapshot["analytics"]["gatePassed"] != true
+            || origin["version"] != 1
+            || origin["algorithmId"] != "resistance_short"
+            || origin["algorithmVersion"] != RESISTANCE_SHORT_ALGORITHM_VERSION
+            || spec["algorithmId"] != "resistance_short"
+            || spec["algorithmVersion"] != RESISTANCE_SHORT_ALGORITHM_VERSION
+            || spec["direction"] != "short"
+        {
+            return Err(invalid("projection_snapshot_binding"));
+        }
+        if params != winning_params
+            || !winner["trial"]["analytics"].is_object()
+            || !winner["recommendation"].is_object()
+        {
+            return Err(invalid("projection_winner_binding"));
+        }
+        // The native admitted-frequency struct is snake_case inside the
+        // camelCase post-chain origin; preserve its actual persisted schema.
+        if origin["profile"]["profile_id"] != slot_id.to_string()
+            || origin["profile"]["min_setups_per_day"].as_f64() != Some(frequency)
+        {
+            return Err(invalid("projection_profile_binding"));
+        }
+        if live_origin.version != 1
+            || live_origin.captured_at.len() > 64
+            || chrono::DateTime::parse_from_rfc3339(&live_origin.captured_at).is_err()
+            || spec["seed"].as_u64() != Some(live_origin.seed)
+        {
+            return Err(invalid("projection_live_origin_binding"));
+        }
+        let (live_initialization, live_readiness) = live::decode_live_metadata(&row)?;
+        let slot = ActiveAdaptiveSlot {
+            owner_id: row.try_get("owner_id")?,
+            algorithm_id: row.try_get("algorithm_id")?,
+            slot_id,
+            generation_id: row.try_get("generation_id")?,
+            study_id: row.try_get("study_id")?,
+            config_revision: row.try_get("config_revision")?,
+            min_setups_per_day: frequency,
+            params: origin["params"].clone(),
+            analytics: winner["trial"]["analytics"].clone(),
+            selected_cell: winner["recommendation"].clone(),
+            mean_expectancy,
+            direction: "short".into(),
+            external_name: row
+                .try_get::<Option<String>, _>("external_name")?
+                .unwrap_or_else(|| crate::algorithm_name("resistance_short")),
+            live_initialization,
+            live_readiness,
+            spec,
+            result: snapshot,
+        };
+        let projection = SlotProjection {
+            slot,
+            params,
+            study_hash,
+            input_hash,
+            live_origin,
+        };
+        if row.try_get::<bool, _>("pending")? {
+            result.pending.push(PendingSlotProjection {
+                profile: projection,
+                expected_active_generation_id: row.try_get("active_generation_id")?,
+                warmup_status: row.try_get("pending_status")?,
+                readiness_frontier: row.try_get("readiness_frontier")?,
+            });
+        } else {
+            result.active.push(projection);
+        }
+    }
+    Ok(result)
+}
+
+#[cfg(test)]
+mod projection_tests {
+    use super::*;
+
+    #[test]
+    fn native_projection_budget_accepts_boundary_and_rejects_either_overrun() {
+        assert!(projection_budget(0, 0).is_ok());
+        assert!(projection_budget(MAX_PROJECTION_ROWS, MAX_PROJECTION_BYTES).is_ok());
+        assert!(projection_budget(MAX_PROJECTION_ROWS + 1, 0).is_err());
+        assert!(projection_budget(1, MAX_PROJECTION_BYTES + 1).is_err());
     }
 }
 
