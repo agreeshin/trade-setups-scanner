@@ -870,7 +870,12 @@ async fn native_adaptive_preparation_promotion_full_scope_watermark_and_atomic_d
         let proof=hot.revalidate(&source,None).await.unwrap();
         assert_eq!(hot.reconcile_active(&pool,&proof).await.unwrap(),state::Reconciliation::Predecessor);
         active_authority_faults(&pool,&hot,&proof).await;
-        let mut tx=pool.begin().await.unwrap();let committed=hot.persist_active_in(&mut tx,&proof,None).await.unwrap().unwrap();tx.commit().await.unwrap();
+        let stopped=std::sync::atomic::AtomicBool::new(true);
+        assert_eq!(crate::adaptive::runtime::native::commit(&pool,&hot,&proof,&stopped).await.unwrap(),crate::adaptive::runtime::native::Outcome::Stopped);
+        assert_eq!(counters(&pool).await,(1,1,0,0,0),"cancelled native hook must not commit a prepared frame");
+        stopped.store(false,std::sync::atomic::Ordering::SeqCst);
+        assert!(matches!(crate::adaptive::runtime::native::commit(&pool,&hot,&proof,&stopped).await.unwrap(),crate::adaptive::runtime::native::Outcome::Committed {..}));
+        let committed=store::load_progress(&pool,first.generation_id,"bybit/linear/TEST").await.unwrap().unwrap();
         assert_eq!(hot.reconcile(&pool,&proof).await.unwrap(),state::Reconciliation::Successor(committed.head.clone()));
         active_authority_faults(&pool,&hot,&proof).await;
         assert_eq!(counters(&pool).await,(1,1,1,1,1));

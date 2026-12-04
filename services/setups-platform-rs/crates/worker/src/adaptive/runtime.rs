@@ -21,6 +21,7 @@ mod caption;
 mod enrichment;
 mod diagnostics;
 mod supervision;
+pub(super) mod native;
 use setups_db::diagnostics::{self as lifecycle,Level};
 use profile::{LiveProfile,RecommendationEnvelope};
 pub use store::PgAdaptiveStore;
@@ -109,6 +110,7 @@ struct Warmup {
 }
 pub struct AdaptiveLiveRuntime {
     state:AdaptiveRuntime,
+    native:native::Active,
     warmup:Option<Warmup>,
     worker:String,
     next_pending:usize,
@@ -121,7 +123,7 @@ pub struct AdaptiveLiveRuntime {
 }
 impl AdaptiveLiveRuntime {
     pub fn new(limits:AdaptiveRuntimeLimits)->Self {
-        Self {state:AdaptiveRuntime::new(limits),warmup:None,
+        Self {state:AdaptiveRuntime::new(limits),native:Default::default(),warmup:None,
             worker:format!("adaptive-live-{}-{:016x}",std::process::id(),rand::random::<u64>()),next_pending:0,cold_schedule:schedule::ColdSchedule::default(),join_cursor:0,peak_staging_epochs:0,preparation:Default::default(),diagnostic_summary_at:Instant::now(),admission_wait_reported:false}
     }
     pub fn peak_staging_epochs(&self)->usize {self.peak_staging_epochs}
@@ -129,6 +131,34 @@ impl AdaptiveLiveRuntime {
     pub fn retained_history_bytes(&self)->usize {self.state.retained_history_bytes()}
     pub fn retained_profile_bytes(&self)->usize {self.state.retained_profile_bytes()}
     pub fn preparation_status(&self)->Value {self.preparation.status()}
+    async fn native_active_tick(&mut self,pool:&PgPool,data_pool:&PgPool,client:&MarketDataClient,catalog:Option<&[CatalogInstrument]>,target:i64,stopped:&AtomicBool)->Result<(),WorkerError> {
+        if stopped.load(Ordering::SeqCst) {return Ok(());}
+        let cohort=live::resistance::slot_projections(pool,continuous::ADMIN_OWNER).await?;
+        self.native.block_pending(cohort.pending.len());
+        drop(cohort.pending); // No native claim, retry debit or promotion in this slice.
+        let listed;
+        let catalog=match catalog {
+            Some(catalog)=>catalog,
+            None if cohort.active.iter().all(|slot|slot.slot.live_readiness.iter().all(|v|v.status!="ready"))=>&[],
+            None=>{listed=client.instruments().await.map_err(crate::adaptive::resistance::Error::from)?;&listed},
+        };
+        let result=self.native.tick(data_pool,client,catalog,cohort.active,target,stopped).await;
+        if let Err(error)=&result {
+            let mut fields=self.native.context();fields["error_code"]=diagnostics::error_code(error).into();
+            lifecycle::emit(Level::Error,"native_adaptive_active_failed",fields);
+        }
+        let outcome=result?;
+        let mut fields=self.native.context();
+        match outcome {
+            native::Outcome::Committed {next_open_unix,disposition}=>{
+                fields["next_open_unix"]=next_open_unix.into();fields["disposition"]=disposition.into();
+                lifecycle::emit(if disposition=="waiting" {Level::Warn}else{Level::Debug},"native_adaptive_active_progress",fields);
+            },
+            native::Outcome::Unavailable(reason)=>{fields["reason"]=reason.into();lifecycle::emit(Level::Warn,"native_adaptive_active_unavailable",fields);},
+            _=>{},
+        }
+        Ok(())
+    }
     async fn active_plans(&mut self,pool:&PgPool,slots:&[Arc<ActiveAdaptiveSlot>],catalog:&[CatalogInstrument])->Result<Vec<SymbolPlan>,WorkerError> {
         if slots.len()>self.state.limits.max_profiles {return Err(invalid("active live slot count exceeds admission budget"));}
         let mut plans:BTreeMap<String,SymbolPlan>=BTreeMap::new();
@@ -506,6 +536,7 @@ impl AdaptiveLiveRuntime {
         if settings_get(pool,"live").await.map_err(|e|shared_control("settings",e))?.unwrap_or(json!({}))["enabled"]!=true {
             self.shutdown_warmup(pool).await.map_err(|e|shared_control("shutdown",e))?;
             self.state.clear();self.preparation.clear();
+            self.native.clear();
             continuous::profiles::acknowledge_stops(pool,continuous::ADMIN_OWNER).await.map_err(|e|shared_control("stop_ack",e))?;return Ok(());
         }
         trace.enter("recovery");
@@ -516,7 +547,13 @@ impl AdaptiveLiveRuntime {
         trace.enter("projection");
         let slots:Vec<_>=continuous::active_adaptive_slots(pool,continuous::ADMIN_OWNER).await.map_err(|e|shared_control("active_projection",e))?.into_iter().map(Arc::new).collect();
         let pending=live::pending_adaptive_slots(pool,continuous::ADMIN_OWNER).await.map_err(|e|shared_control("pending_projection",e))?;
-        if slots.is_empty() && pending.is_empty() {self.discard_warmup("no_enabled_profiles").await?;self.state.clear();self.preparation.clear();self.admission_wait_reported=false;continuous::profiles::acknowledge_stops(pool,continuous::ADMIN_OWNER).await.map_err(|e|shared_control("stop_ack",e))?;return Ok(());}
+        if slots.is_empty() && pending.is_empty() {
+            self.discard_warmup("no_enabled_profiles").await?;self.state.clear();self.preparation.clear();self.admission_wait_reported=false;
+            continuous::profiles::acknowledge_stops(pool,continuous::ADMIN_OWNER).await.map_err(|e|shared_control("stop_ack",e))?;
+            trace.enter("native_active");
+            self.native_active_tick(pool,data_pool,client,None,target,stopped).await.map_err(|e|shared_control("native_active",e))?;
+            return Ok(());
+        }
         trace.enter("catalog");
         let catalog=client.instruments().await.map_err(|e|invalid(&e.to_string()))?;
         trace.enter("plan_refresh");
@@ -639,6 +676,10 @@ impl AdaptiveLiveRuntime {
         self.report_warmup_progress(target);
         self.try_promote(pool,&slots,&catalog,target,stopped).await?;
         self.preparation.poll(client,stopped.load(Ordering::SeqCst));
+        // Legacy hot/cold/promotion progress has completed before native IO.
+        // Native errors are shared control, never charged to a legacy candidate.
+        trace.enter("native_active");
+        self.native_active_tick(pool,data_pool,client,Some(&catalog),target,stopped).await.map_err(|e|shared_control("native_active",e))?;
         Ok(())
     }
     async fn hot_tail(&mut self,pool:&PgPool,client:&MarketDataClient,plans:&[SymbolPlan],target:i64,stopped:&AtomicBool)->Result<(),WorkerError> {
