@@ -12,6 +12,22 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use sqlx::{PgPool, Postgres, Row, Transaction};
 
+#[path = "resistance_manifest.rs"]
+pub mod resistance;
+pub use resistance::ResistanceSnapshotManifest;
+
+pub(crate) trait StoredManifest: Serialize + serde::de::DeserializeOwned + PartialEq {
+    fn validate(&self, limit: usize) -> Result<(), DbError>;
+    fn chunks(&self) -> u32;
+    fn encoded_bytes(&self) -> u64;
+    fn full_sha256(&self) -> Option<&str> { None }
+}
+impl StoredManifest for SnapshotManifest {
+    fn validate(&self, limit: usize) -> Result<(), DbError> { self.validate(limit) }
+    fn chunks(&self) -> u32 { self.chunks }
+    fn encoded_bytes(&self) -> u64 { self.encoded_bytes }
+}
+
 pub const CHUNK_BYTES: usize = 1024 * 1024;
 pub const FORMAT_VERSION: u32 = 1;
 // One current checkpoint plus its replacement/WAL allowance and two chunk buffers.
@@ -118,8 +134,8 @@ async fn admission(
     }
     Ok(())
 }
-fn manifest(value: Value, limit: usize) -> Result<SnapshotManifest, DbError> {
-    let value: SnapshotManifest =
+fn manifest<M: StoredManifest>(value: Value, limit: usize) -> Result<M, DbError> {
+    let value: M =
         serde_json::from_value(value).map_err(|_| invalid("malformed snapshot manifest"))?;
     value.validate(limit)?;
     Ok(value)
@@ -136,6 +152,12 @@ pub async fn reserve(
     max_database_bytes: i64,
     replay_admission: &ReplayAdmissionLimits,
 ) -> Result<Option<SnapshotManifest>, DbError> {
+    reserve_manifest(pool, job, identity, max_encoded_bytes, max_runtime_bytes, max_database_bytes, replay_admission).await
+}
+async fn reserve_manifest<M: StoredManifest>(
+    pool: &PgPool, job: &ChainJob, identity: &Value, max_encoded_bytes: usize,
+    max_runtime_bytes: i64, max_database_bytes: i64, replay_admission: &ReplayAdmissionLimits,
+) -> Result<Option<M>, DbError> {
     validate_identity(identity)?;
     let reserved = i64::try_from(max_encoded_bytes)
         .ok()
@@ -152,7 +174,7 @@ pub async fn reserve(
             return Err(invalid("identity incompatible"));
         }
         if let Some(value) = row.try_get::<Option<Value>, _>("snapshot_manifest")? {
-            let result = manifest(value, max_encoded_bytes)?;
+            let result = manifest::<M>(value, max_encoded_bytes)?;
             admission(
                 &mut tx,
                 max_runtime_bytes,
@@ -252,6 +274,14 @@ pub async fn seal(
     max_database_bytes: i64,
     replay_admission: &ReplayAdmissionLimits,
 ) -> Result<(), DbError> {
+    seal_manifest(pool, job, identity, snapshot, max_encoded_bytes, max_runtime_bytes, max_database_bytes, replay_admission).await
+}
+#[allow(clippy::too_many_arguments)]
+async fn seal_manifest<M: StoredManifest>(
+    pool: &PgPool, job: &ChainJob, identity: &Value, snapshot: &M,
+    max_encoded_bytes: usize, max_runtime_bytes: i64, max_database_bytes: i64,
+    replay_admission: &ReplayAdmissionLimits,
+) -> Result<(), DbError> {
     snapshot.validate(max_encoded_bytes)?;
     let mut tx = pool.begin().await?;
     fence(&mut tx, job).await?;
@@ -262,21 +292,22 @@ pub async fn seal(
         return Err(invalid("seal identity mismatch"));
     }
     if let Some(old) = row.try_get::<Option<Value>, _>("snapshot_manifest")? {
-        if manifest(old, max_encoded_bytes)? != *snapshot {
+        if manifest::<M>(old, max_encoded_bytes)? != *snapshot {
             return Err(invalid("committed snapshot is immutable"));
         }
     } else {
         let chunks = sqlx::query("select count(*)::bigint count,coalesce(sum(octet_length(payload)),0)::bigint bytes,min(chunk_index) first,max(chunk_index) last,count(*) filter(where octet_length(payload)<>1048576 and chunk_index<>$2)::bigint short from continuous_frozen_chunks where generation_id=$1")
-            .bind(job.generation_id).bind(snapshot.chunks as i32 - 1).fetch_one(&mut *tx).await?;
-        if chunks.try_get::<i64, _>("count")? != i64::from(snapshot.chunks)
-            || chunks.try_get::<i64, _>("bytes")? as u64 != snapshot.encoded_bytes
-            || row.try_get::<i64, _>("snapshot_bytes")? as u64 != snapshot.encoded_bytes
+            .bind(job.generation_id).bind(snapshot.chunks() as i32 - 1).fetch_one(&mut *tx).await?;
+        if chunks.try_get::<i64, _>("count")? != i64::from(snapshot.chunks())
+            || chunks.try_get::<i64, _>("bytes")? as u64 != snapshot.encoded_bytes()
+            || row.try_get::<i64, _>("snapshot_bytes")? as u64 != snapshot.encoded_bytes()
             || chunks.try_get::<Option<i32>, _>("first")? != Some(0)
-            || chunks.try_get::<Option<i32>, _>("last")? != Some(snapshot.chunks as i32 - 1)
+            || chunks.try_get::<Option<i32>, _>("last")? != Some(snapshot.chunks() as i32 - 1)
             || chunks.try_get::<i64, _>("short")? != 0
         {
             return Err(invalid("incomplete snapshot chunks"));
         }
+        verify_stream_digest(&mut tx, job.generation_id, false, snapshot).await?;
         sqlx::query("update continuous_runtime_artifacts set snapshot_manifest=$2,reserved_bytes=snapshot_bytes+$3,updated_at=now() where generation_id=$1")
             .bind(job.generation_id).bind(serde_json::to_value(snapshot).map_err(crate::json_error)?)
             .bind(STORAGE_HEADROOM).execute(&mut *tx).await?;
@@ -293,12 +324,32 @@ pub async fn seal(
     Ok(())
 }
 
+/// V2 only, before seal: one bounded chunk at a time under the same owner fence.
+/// Legacy manifests deliberately keep their original seal behavior.
+pub(crate) async fn verify_stream_digest<M:StoredManifest>(tx:&mut Transaction<'_,Postgres>,id:i64,manual:bool,manifest:&M)->Result<(),DbError> {
+    let Some(expected)=manifest.full_sha256() else{return Ok(());};
+    let mut digest=Sha256::new();
+    for index in 0..manifest.chunks() {
+        let query=if manual {"select payload,checksum from manual_frozen_chunks where study_id=$1 and chunk_index=$2"}
+            else {"select payload,checksum from continuous_frozen_chunks where generation_id=$1 and chunk_index=$2"};
+        let row=sqlx::query(query).bind(id).bind(index as i32).fetch_optional(&mut **tx).await?.ok_or_else(||invalid("missing v2 chunk before seal"))?;
+        let bytes:Vec<u8>=row.try_get("payload")?;
+        if bytes.is_empty() || bytes.len()>CHUNK_BYTES || checksum(&bytes)!=row.try_get::<String,_>("checksum")? {return Err(invalid("v2 chunk checksum before seal"));}
+        digest.update(&bytes);
+    }
+    if format!("{:x}",digest.finalize())!=expected {return Err(invalid("v2 full-stream checksum before seal"));}
+    Ok(())
+}
+
 pub async fn load_manifest(
     pool: &PgPool,
     job: &ChainJob,
     identity: &Value,
     max_encoded_bytes: usize,
 ) -> Result<SnapshotManifest, DbError> {
+    load_manifest_as(pool, job, identity, max_encoded_bytes).await
+}
+async fn load_manifest_as<M: StoredManifest>(pool: &PgPool, job: &ChainJob, identity: &Value, max_encoded_bytes: usize) -> Result<M, DbError> {
     let mut tx = pool.begin().await?;
     fence(&mut tx, job).await?;
     let row = sqlx::query("select identity,snapshot_manifest,snapshot_bytes from continuous_runtime_artifacts where generation_id=$1")
@@ -306,12 +357,12 @@ pub async fn load_manifest(
     if row.try_get::<Value, _>("identity")? != *identity {
         return Err(invalid("identity incompatible"));
     }
-    let result = manifest(
+    let result = manifest::<M>(
         row.try_get::<Option<Value>, _>("snapshot_manifest")?
             .ok_or_else(|| invalid("snapshot incomplete"))?,
         max_encoded_bytes,
     )?;
-    if row.try_get::<i64, _>("snapshot_bytes")? as u64 != result.encoded_bytes {
+    if row.try_get::<i64, _>("snapshot_bytes")? as u64 != result.encoded_bytes() {
         return Err(invalid("snapshot length mismatch"));
     }
     let chunks: i64 = sqlx::query_scalar(
@@ -320,7 +371,7 @@ pub async fn load_manifest(
     .bind(job.generation_id)
     .fetch_one(&mut *tx)
     .await?;
-    if chunks != i64::from(result.chunks) {
+    if chunks != i64::from(result.chunks()) {
         return Err(invalid("snapshot chunk count mismatch"));
     }
     tx.commit().await?;
@@ -334,7 +385,10 @@ pub async fn read_chunk(
     snapshot: &SnapshotManifest,
     index: u32,
 ) -> Result<Vec<u8>, DbError> {
-    if index >= snapshot.chunks {
+    read_chunk_as(pool, job, identity, snapshot, index).await
+}
+async fn read_chunk_as<M: StoredManifest>(pool: &PgPool, job: &ChainJob, identity: &Value, snapshot: &M, index: u32) -> Result<Vec<u8>, DbError> {
+    if index >= snapshot.chunks() {
         return Err(invalid("chunk index outside manifest"));
     }
     let mut tx = pool.begin().await?;
@@ -342,10 +396,10 @@ pub async fn read_chunk(
     let row = sqlx::query("select c.payload,c.checksum from continuous_frozen_chunks c join continuous_runtime_artifacts a using(generation_id) where c.generation_id=$1 and c.chunk_index=$2 and a.identity=$3 and a.snapshot_manifest=$4 and a.snapshot_bytes=$5")
         .bind(job.generation_id).bind(index as i32).bind(identity)
         .bind(serde_json::to_value(snapshot).map_err(crate::json_error)?)
-        .bind(snapshot.encoded_bytes as i64).fetch_optional(&mut *tx).await?.ok_or_else(|| invalid("chunk missing or manifest/identity changed"))?;
+        .bind(snapshot.encoded_bytes() as i64).fetch_optional(&mut *tx).await?.ok_or_else(|| invalid("chunk missing or manifest/identity changed"))?;
     let bytes: Vec<u8> = row.try_get("payload")?;
-    let expected = if index + 1 == snapshot.chunks {
-        ((snapshot.encoded_bytes - 1) % CHUNK_BYTES as u64 + 1) as usize
+    let expected = if index + 1 == snapshot.chunks() {
+        ((snapshot.encoded_bytes() - 1) % CHUNK_BYTES as u64 + 1) as usize
     } else {
         CHUNK_BYTES
     };

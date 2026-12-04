@@ -6,6 +6,10 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sqlx::{PgPool, Postgres, Row, Transaction};
+use crate::continuous::frozen::StoredManifest;
+
+#[path = "manual_resistance.rs"]
+pub mod resistance;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Limits {
@@ -179,13 +183,13 @@ pub async fn recover(pool:&PgPool)->Result<u64,DbError> {
             let row=sqlx::query("select * from optimization_studies where owner_id=$1 and origin='manual' and status='pausing' and id>$2 order by id limit 1")
                 .bind(&owner).bind(cursor).fetch_optional(&mut *tx).await?;
             let Some(row)=row else {break;};let head=job(row)?;cursor=head.study.id;
-            let valid=match artifact(pool,&head,&Limits::default()).await {
+            let valid=match artifact_manifest::<Value>(pool,&head,&Limits::default()).await {
                 Ok(Some(a))=>if let (Some(manifest),Some(_))=(a.manifest,a.checkpoint) {
-                    if manifest.validate(Limits::default().max_runtime_bytes as usize).is_err(){false}else{
+                    if let Ok((chunks,encoded_bytes))=crate::continuous::frozen::resistance::recovery_manifest(&a.identity,manifest,Limits::default().max_runtime_bytes as usize) {
                         let (count,bytes):(i64,i64)=sqlx::query_as("select count(*),coalesce(sum(octet_length(payload)),0)::bigint from manual_frozen_chunks where study_id=$1")
                             .bind(cursor).fetch_one(&mut *tx).await?;
-                        count==i64::from(manifest.chunks) && bytes==manifest.encoded_bytes as i64
-                    }
+                        count==i64::from(chunks) && bytes==encoded_bytes as i64
+                    }else{false}
                 }else{false},
                 Ok(None)=>false,
                 Err(DbError::Json(_))=>false,
@@ -202,8 +206,11 @@ pub async fn recover(pool:&PgPool)->Result<u64,DbError> {
 }
 
 #[derive(Debug)]
-pub struct Artifact { pub identity:Value,pub manifest:Option<SnapshotManifest>,pub checkpoint:Option<Vec<u8>>,pub max_encoded:usize,pub observation_cutoff:Option<i64> }
+pub struct Artifact<M=SnapshotManifest> { pub identity:Value,pub manifest:Option<M>,pub checkpoint:Option<Vec<u8>>,pub max_encoded:usize,pub observation_cutoff:Option<i64> }
 pub async fn artifact(pool:&PgPool,job:&Job,limits:&Limits)->Result<Option<Artifact>,DbError> {
+    artifact_manifest(pool,job,limits).await
+}
+async fn artifact_manifest<M:serde::de::DeserializeOwned>(pool:&PgPool,job:&Job,limits:&Limits)->Result<Option<Artifact<M>>,DbError> {
     let row=sqlx::query("select * from manual_runtime_artifacts where study_id=$1").bind(job.study.id).fetch_optional(pool).await?;
     row.map(|row| {
         let checkpoint:Option<Vec<u8>>=row.try_get("checkpoint")?;
@@ -214,13 +221,21 @@ pub async fn artifact(pool:&PgPool,job:&Job,limits:&Limits)->Result<Option<Artif
     }).transpose()
 }
 pub async fn reserve(pool:&PgPool,job:&Job,identity:&Value,desired_encoded:usize,limits:&Limits)->Result<usize,DbError> {
+    reserve_for(pool,job,identity,desired_encoded,limits,false).await
+}
+async fn reserve_for(pool:&PgPool,job:&Job,identity:&Value,desired_encoded:usize,limits:&Limits,resistance:bool)->Result<usize,DbError> {
     if !limits.validate() || serde_json::to_vec(identity).map_err(crate::json_error)?.len()>4096 {return Err(invalid("identity/storage limits"));}
     let mut tx=pool.begin().await?;fence(&mut tx,job).await?;
     sqlx::query("select pg_advisory_xact_lock(72423412)").execute(&mut *tx).await?;
     if let Some(row)=sqlx::query("select identity,snapshot_manifest,reserved_bytes from manual_runtime_artifacts where study_id=$1 for update").bind(job.study.id).fetch_optional(&mut *tx).await? {
         if row.get::<Value,_>("identity")!=*identity {return Err(invalid("identity incompatible"));}
-        if row.get::<Option<Value>,_>("snapshot_manifest").is_some() {
-            let cap=row.get::<i64,_>("reserved_bytes")-limits.headroom();tx.commit().await?;return Ok(cap as usize);
+        if let Some(value)=row.get::<Option<Value>,_>("snapshot_manifest") {
+            let cap=row.get::<i64,_>("reserved_bytes")-limits.headroom();
+            if resistance {
+                let manifest:crate::continuous::frozen::ResistanceSnapshotManifest=serde_json::from_value(value).map_err(crate::json_error)?;
+                manifest.validate(usize::try_from(cap).map_err(|_|invalid("negative snapshot reservation"))?)?;
+            }
+            tx.commit().await?;return Ok(cap as usize);
         }
         sqlx::query("delete from manual_runtime_artifacts where study_id=$1").bind(job.study.id).execute(&mut *tx).await?;
     }
@@ -234,10 +249,14 @@ pub async fn reserve(pool:&PgPool,job:&Job,identity:&Value,desired_encoded:usize
     tx.commit().await?;Ok(encoded as usize)
 }
 pub async fn write_chunk(pool:&PgPool,job:&Job,index:u32,payload:&[u8],limits:&Limits)->Result<(),DbError> {
+    write_chunk_for(pool,job,None,index,payload,limits).await
+}
+async fn write_chunk_for(pool:&PgPool,job:&Job,identity:Option<&Value>,index:u32,payload:&[u8],limits:&Limits)->Result<(),DbError> {
     if payload.is_empty() || payload.len()>CHUNK_BYTES || index>i32::MAX as u32 {return Err(invalid("chunk limit"));}
     let mut tx=pool.begin().await?;
     if fence(&mut tx,job).await?=="cancel_requested" {return Err(invalid("manual_snapshot_cancelled"));}
-    let row=sqlx::query("select snapshot_manifest,snapshot_bytes,reserved_bytes,observation_cutoff from manual_runtime_artifacts where study_id=$1 for update").bind(job.study.id).fetch_one(&mut *tx).await?;
+    let row=sqlx::query("select identity,snapshot_manifest,snapshot_bytes,reserved_bytes,observation_cutoff from manual_runtime_artifacts where study_id=$1 for update").bind(job.study.id).fetch_one(&mut *tx).await?;
+    if identity.is_some_and(|expected|row.get::<Value,_>("identity")!=*expected) {return Err(invalid("write identity mismatch"));}
     if row.get::<Option<Value>,_>("snapshot_manifest").is_some() {return Err(invalid("committed input immutable"));}
     if let Some(old)=sqlx::query_scalar::<_,String>("select checksum from manual_frozen_chunks where study_id=$1 and chunk_index=$2").bind(job.study.id).bind(index as i32).fetch_optional(&mut *tx).await? {
         if old!=checksum(payload) {return Err(invalid("different repeated chunk"));}return Ok(());
@@ -248,22 +267,32 @@ pub async fn write_chunk(pool:&PgPool,job:&Job,index:u32,payload:&[u8],limits:&L
     sqlx::query("update manual_runtime_artifacts set snapshot_bytes=$2 where study_id=$1").bind(job.study.id).bind(total).execute(&mut *tx).await?;tx.commit().await?;Ok(())
 }
 pub async fn seal(pool:&PgPool,job:&Job,manifest:&SnapshotManifest,observation_cutoff:i64,limits:&Limits)->Result<(),DbError> {
+    seal_manifest(pool,job,None,manifest,observation_cutoff,limits).await
+}
+async fn seal_manifest<M:StoredManifest>(pool:&PgPool,job:&Job,identity:Option<&Value>,manifest:&M,observation_cutoff:i64,limits:&Limits)->Result<(),DbError> {
     manifest.validate(limits.max_runtime_bytes as usize)?;
-    let mut tx=pool.begin().await?;fence(&mut tx,job).await?;
-    let row=sqlx::query("select snapshot_manifest,snapshot_bytes,reserved_bytes,observation_cutoff from manual_runtime_artifacts where study_id=$1 for update").bind(job.study.id).fetch_one(&mut *tx).await?;
+    let mut tx=pool.begin().await?;
+    if fence(&mut tx,job).await?=="cancel_requested" && identity.is_some() {return Err(invalid("manual_snapshot_cancelled"));}
+    let row=sqlx::query("select identity,snapshot_manifest,snapshot_bytes,reserved_bytes,observation_cutoff from manual_runtime_artifacts where study_id=$1 for update").bind(job.study.id).fetch_one(&mut *tx).await?;
+    if identity.is_some_and(|expected|row.get::<Value,_>("identity")!=*expected) {return Err(invalid("seal identity mismatch"));}
     let value=serde_json::to_value(manifest).map_err(crate::json_error)?;
     if let Some(old)=row.get::<Option<Value>,_>("snapshot_manifest") {if old!=value || row.get::<Option<i64>,_>("observation_cutoff")!=Some(observation_cutoff) {return Err(invalid("committed manifest/cutoff immutable"));}}
-    let (count,bytes,short):(i64,i64,i64)=sqlx::query_as("select count(*),coalesce(sum(octet_length(payload)),0)::bigint,count(*) filter(where chunk_index<>$2 and octet_length(payload)<>1048576) from manual_frozen_chunks where study_id=$1").bind(job.study.id).bind(manifest.chunks as i32-1).fetch_one(&mut *tx).await?;
-    if count!=i64::from(manifest.chunks) || bytes!=manifest.encoded_bytes as i64 || bytes!=row.get::<i64,_>("snapshot_bytes") || short!=0 || bytes+limits.headroom()>row.get::<i64,_>("reserved_bytes") {return Err(invalid("incomplete snapshot"));}
+    let (count,bytes,short):(i64,i64,i64)=sqlx::query_as("select count(*),coalesce(sum(octet_length(payload)),0)::bigint,count(*) filter(where chunk_index<>$2 and octet_length(payload)<>1048576) from manual_frozen_chunks where study_id=$1").bind(job.study.id).bind(manifest.chunks() as i32-1).fetch_one(&mut *tx).await?;
+    if count!=i64::from(manifest.chunks()) || bytes!=manifest.encoded_bytes() as i64 || bytes!=row.get::<i64,_>("snapshot_bytes") || short!=0 || bytes+limits.headroom()>row.get::<i64,_>("reserved_bytes") {return Err(invalid("incomplete snapshot"));}
+    crate::continuous::frozen::verify_stream_digest(&mut tx,job.study.id,true,manifest).await?;
     sqlx::query("update manual_runtime_artifacts set snapshot_manifest=$2,reserved_bytes=snapshot_bytes+$3,observation_cutoff=$4 where study_id=$1").bind(job.study.id).bind(value).bind(limits.headroom()).bind(observation_cutoff).execute(&mut *tx).await?;tx.commit().await?;Ok(())
 }
 pub async fn read_chunk(pool:&PgPool,job:&Job,manifest:&SnapshotManifest,index:u32)->Result<Vec<u8>,DbError> {
-    if index>=manifest.chunks {return Err(invalid("chunk outside manifest"));}
+    read_chunk_manifest(pool,job,None,manifest,index).await
+}
+async fn read_chunk_manifest<M:StoredManifest>(pool:&PgPool,job:&Job,identity:Option<&Value>,manifest:&M,index:u32)->Result<Vec<u8>,DbError> {
+    if index>=manifest.chunks() {return Err(invalid("chunk outside manifest"));}
     let mut tx=pool.begin().await?;
     if fence(&mut tx,job).await?=="cancel_requested" {return Err(invalid("manual_snapshot_cancelled"));}
-    let row=sqlx::query("select c.payload,c.checksum from manual_frozen_chunks c join manual_runtime_artifacts a using(study_id) where c.study_id=$1 and c.chunk_index=$2 and a.snapshot_manifest=$3")
+    let row=sqlx::query("select a.identity,c.payload,c.checksum from manual_frozen_chunks c join manual_runtime_artifacts a using(study_id) where c.study_id=$1 and c.chunk_index=$2 and a.snapshot_manifest=$3")
         .bind(job.study.id).bind(index as i32).bind(serde_json::to_value(manifest).map_err(crate::json_error)?).fetch_optional(&mut *tx).await?.ok_or_else(||invalid("missing chunk/changed manifest"))?;
-    let bytes:Vec<u8>=row.get("payload");let expected=if index+1==manifest.chunks {((manifest.encoded_bytes-1)%CHUNK_BYTES as u64+1) as usize}else{CHUNK_BYTES};
+    if identity.is_some_and(|expected|row.get::<Value,_>("identity")!=*expected) {return Err(invalid("read identity mismatch"));}
+    let bytes:Vec<u8>=row.get("payload");let expected=if index+1==manifest.chunks() {((manifest.encoded_bytes()-1)%CHUNK_BYTES as u64+1) as usize}else{CHUNK_BYTES};
     if bytes.len()!=expected || checksum(&bytes)!=row.get::<String,_>("checksum") {return Err(invalid("chunk checksum/length"));}
     tx.commit().await?;Ok(bytes)
 }
