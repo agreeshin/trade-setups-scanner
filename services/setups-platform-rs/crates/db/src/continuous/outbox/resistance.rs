@@ -552,6 +552,108 @@ pub async fn persist_in(
     })
 }
 
+/// Checks immutable admission data, not current generation/private state.
+/// Existing generic profile permission gates still run after this precheck.
+fn adaptive_payload_matches(
+    owner: &str, slot: Option<i64>, generation: Option<i64>, revision: Option<i64>,
+    close: i64, payload: &Value,
+) -> bool {
+    let (Some(slot), Some(generation), Some(revision)) = (slot, generation, revision) else {
+        return false;
+    };
+    if slot <= 0 || generation <= 0 || revision <= 0 || !valid_text(owner, 120)
+        || bounded_json(payload, MAX_PAYLOAD_BYTES).is_err()
+        || payload["rawKind"] != RAW_KIND || !payload["raw"].is_object()
+        || !payload["instrument"].is_object() || !payload["recommendation"].is_object()
+        || bounded_json(&payload["recommendation"], MAX_DETAILS_BYTES).is_err()
+    { return false; }
+    let Ok(raw) = serde_json::from_value::<ResistanceShortSetup>(payload["raw"].clone()) else {
+        return false;
+    };
+    let Ok(instrument) = serde_json::from_value::<Instrument>(payload["instrument"].clone()) else {
+        return false;
+    };
+    let binding = &payload["resistanceContext"];
+    let Ok(scope) = serde_json::from_value::<Scope>(binding["scope"].clone()) else { return false; };
+    let recommendation = &payload["recommendation"];
+    let Ok(snapshot) = serde_json::from_value::<AdaptiveRecommendationSnapshot>(recommendation.clone()) else {
+        return false;
+    };
+    let Ok(params) = serde_json::to_value(&raw.params) else { return false; };
+    let Ok(id_bytes) = serde_json::to_vec(&(ALGORITHM, VERSION, &raw.identity, &raw.params, close)) else {
+        return false;
+    };
+    raw.algorithm_id == ALGORITHM && raw.algorithm_version == VERSION
+        && raw.close_time_unix == close && raw.open_time_unix.checked_add(60) == Some(close)
+        && raw.id == format!("{:x}", Sha256::digest(id_bytes))
+        && scope == (Scope::Adaptive { profile_id: slot, generation_id: generation })
+        && binding["ownerId"] == owner && binding["configRevision"].as_i64() == Some(revision)
+        && binding.get("resistanceFence").is_none()
+        && binding["instrumentKey"] == format!("{}/{}/{}", instrument.exchange, instrument.category, instrument.symbol)
+        && raw.identity.source.venue == instrument.exchange
+        && recommendation["ownerId"] == owner && recommendation["slotId"].as_i64() == Some(slot)
+        && recommendation["generationId"].as_i64() == Some(generation)
+        && recommendation["studyId"].as_i64().is_some_and(|id| id > 0)
+        && recommendation["externalName"] == payload["externalName"]
+        && recommendation["params"] == params && snapshot.direction == RecommendationDirection::Short
+        && snapshot.provenance.algorithm_id == ALGORITHM
+        && snapshot.provenance.algorithm_version == VERSION
+        && snapshot.provenance.observation_cutoff <= close && snapshot.time_shift_minutes >= 0
+        && snapshot.time_shift_minutes.checked_mul(60).and_then(|shift| close.checked_add(shift)).is_some()
+}
+
+// Match the claimed job to its immutable saved setup, not mutable selection or
+// retired private state. Original generation/control revision come from both.
+const ADAPTIVE_SAVED_JOIN: &str = "join live_setups l on l.id=o.setup_id \
+    join continuous_slots s on s.id=o.slot_id and s.owner_id=o.owner_id and s.algorithm_id=o.algorithm_id \
+    join continuous_generations g on g.id=o.generation_id and g.slot_id=o.slot_id \
+    and g.owner_id=o.owner_id and g.algorithm_id=o.algorithm_id";
+const ADAPTIVE_SAVED_WHERE: &str = "o.id=$1 and o.lease_owner=$2 and o.lease_token=$3 \
+    and o.owner_id=$4 and o.algorithm_id=$5 and o.setup_id::bigint=$6 \
+    and o.slot_id=$7 and o.generation_id=$8 and o.config_revision=$9 \
+    and o.raw_close_unix=$10 and o.payload=$11 and extract(epoch from o.expires_at)::bigint=$12 \
+    and o.fixed_config is null and l.adaptive_slot_id=o.slot_id and l.adaptive_generation_id=o.generation_id \
+    and l.algorithm_id=o.algorithm_id and l.algorithm_version=o.payload->'raw'->>'algorithmVersion' \
+    and l.exchange_code=o.payload->'instrument'->>'exchange' \
+    and l.category=o.payload->'instrument'->>'category' and l.symbol=o.payload->'instrument'->>'symbol' \
+    and l.params=o.payload->'raw'->'params' and l.close_price=o.payload->'raw'->>'closePrice' \
+    and l.open_time=to_timestamp((o.payload->'raw'->>'openTimeUnix')::bigint) \
+    and l.close_time=to_timestamp(o.raw_close_unix) \
+    and l.details->'resistanceShort'->'version'='1'::jsonb \
+    and l.details->'resistanceShort'->'raw'=o.payload->'raw' \
+    and l.details->'resistanceShort'->'binding'=o.payload->'resistanceContext' \
+    and l.details->'resistanceShort'->'observationCutoff'=o.payload->'observationCutoff' \
+    and l.recommendation=o.payload->'recommendation' and l.external_name=o.payload->>'externalName'";
+
+pub(super) async fn adaptive_notification_binding(
+    pool: &PgPool, worker: &str, job: &super::NotificationJob,
+) -> Result<bool, DbError> {
+    if job.algorithm_id != ALGORITHM || job.fixed_config.is_some() || !adaptive_payload_matches(&job.owner_id,
+        job.slot_id, job.generation_id, job.config_revision, job.raw_close_unix, &job.payload) {
+        return Ok(false);
+    }
+    let query = format!("select exists(select 1 from adaptive_notification_outbox o {ADAPTIVE_SAVED_JOIN} where {ADAPTIVE_SAVED_WHERE} and o.lease_until>clock_timestamp() and o.expires_at>clock_timestamp())");
+    sqlx::query_scalar(&query).bind(job.id).bind(worker).bind(job.lease_token)
+        .bind(&job.owner_id).bind(&job.algorithm_id).bind(job.setup_id).bind(job.slot_id)
+        .bind(job.generation_id).bind(job.config_revision).bind(job.raw_close_unix)
+        .bind(&job.payload).bind(job.expires_at_unix).fetch_one(pool).await.map_err(Into::into)
+}
+
+pub(crate) async fn adaptive_telegram_binding(
+    pool: &PgPool, worker: &str, job: &crate::telegram::TelegramJob,
+) -> Result<bool, DbError> {
+    if job.algorithm_id != ALGORITHM || job.fixed_config.is_some() || !adaptive_payload_matches(&job.owner_id,
+        job.slot_id, job.generation_id, job.config_revision, job.raw_close_unix, &job.payload) {
+        return Ok(false);
+    }
+    let query = format!("select exists(select 1 from telegram_delivery_outbox o {ADAPTIVE_SAVED_JOIN} where {ADAPTIVE_SAVED_WHERE} and o.lease_until>clock_timestamp() and o.expires_at>=date_trunc('second',clock_timestamp()) and o.delivery_id=$13 and o.wire_version=$14 and o.settings_revision=$15 and o.endpoint_url=$16)");
+    sqlx::query_scalar(&query).bind(job.id).bind(worker).bind(job.lease_token)
+        .bind(&job.owner_id).bind(&job.algorithm_id).bind(job.setup_id).bind(job.slot_id)
+        .bind(job.generation_id).bind(job.config_revision).bind(job.raw_close_unix)
+        .bind(&job.payload).bind(job.expires_at_unix).bind(&job.delivery_id).bind(job.wire_version)
+        .bind(job.settings_revision).bind(&job.endpoint_url).fetch_one(pool).await.map_err(Into::into)
+}
+
 /// Native fixed Web Push gate. Validate captured raw/config, then hold durable
 /// control/source locks through the exact leased-row read. No transport here.
 pub(super) async fn notification_permitted(

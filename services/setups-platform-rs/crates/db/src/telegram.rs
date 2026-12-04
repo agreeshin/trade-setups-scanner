@@ -534,6 +534,9 @@ pub async fn permitted(pool: &PgPool, worker: &str, job: &TelegramJob) -> Result
         if job.slot_id.is_none() || job.generation_id.is_none() || job.config_revision.is_none() {
             return Ok(false);
         }
+        if !crate::continuous::outbox::resistance::adaptive_telegram_binding(pool, worker, job).await? {
+            return Ok(false);
+        }
     }
     if let Some(fence) = &job.fixed_config {
         let row=sqlx::query("select (select value from settings where key='live') global,(select value from settings where key=$1) algorithm")
