@@ -4,7 +4,7 @@ use setups_optimizer::{
     ResistanceInputBar, ResistanceInstrumentInput, ResistanceSourceDescriptor, StudyInstrument,
 };
 
-fn fixture() -> Prepared {
+fn uncommitted_fixture() -> Prepared {
     let bars: Vec<_> = (0..5)
         .map(|i| ResistanceInputBar {
             open_time_unix: i * 60,
@@ -59,6 +59,8 @@ fn fixture() -> Prepared {
         seed:42,max_trials:3,packet_size:1,started_at_unix_ms:1000,deadline_unix_ms:61000,
     };
     Prepared {
+        identity: json!({}),
+        input_hash: String::new(),
         spec: Arc::new(spec),
         input: Arc::new(input),
         limits: ResistanceStudyLimits::default(),
@@ -75,6 +77,15 @@ fn fixture() -> Prepared {
         ),
         archive_stats: Default::default(),
     }
+}
+
+fn fixture() -> Prepared {
+    let mut prepared = uncommitted_fixture().initialize().unwrap();
+    assert_eq!(
+        prepared.confirm(Ok("running".into())).unwrap(),
+        BoundaryAction::Continue
+    );
+    prepared
 }
 
 #[tokio::test]
@@ -243,4 +254,233 @@ async fn native_manual_packet_requires_same_checkpoint_ack_and_keeps_original_ac
             .is_err()
     );
     assert!(!directory.exists());
+}
+
+#[tokio::test]
+async fn native_manual_genesis_blocks_cpu_and_retains_zero_cursor_through_ack_loss_and_pause() {
+    let mut prepared = uncommitted_fixture().initialize().unwrap();
+    let input = Arc::downgrade(&prepared.input);
+    let directory = prepared.archives.as_ref().unwrap().directory().to_owned();
+    let State::AwaitingAck(pending) = &prepared.state else {
+        panic!("genesis pending");
+    };
+    assert_eq!(pending.sequence, 0);
+    let bytes = pending.checkpoint.bytes.clone();
+    let sha = pending.checkpoint.sha256.clone();
+    let wire: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(wire["ledger"], json!([]));
+    assert_eq!(prepared.archive_stats().builds, 0);
+    assert!(
+        prepared
+            .run_packet(
+                Arc::new(core::CancelToken::new()),
+                watch::channel(Default::default()).0
+            )
+            .await
+            .is_err()
+    );
+    assert!(
+        prepared
+            .confirm(Err(JobError::new("persistence_unconfirmed", "ACK lost")))
+            .is_err()
+    );
+    let State::AwaitingAck(pending) = &prepared.state else {
+        panic!("same genesis pending");
+    };
+    assert_eq!(pending.checkpoint.bytes, bytes);
+    assert_eq!(pending.checkpoint.sha256, sha);
+    assert_eq!(
+        prepared.confirm(Ok("pausing".into())).unwrap(),
+        BoundaryAction::Pause
+    );
+    assert!(!directory.exists());
+    let progress = prepared.into_pause().unwrap();
+    assert_eq!(progress["evaluatedCandidates"], 0);
+    assert_eq!(progress["bestScore"], serde_json::Value::Null);
+    assert!(input.upgrade().is_none());
+}
+#[tokio::test]
+async fn native_manual_stop_exports_only_committed_partial_and_releases_input() {
+    let mut prepared = fixture();
+    let input = Arc::downgrade(&prepared.input);
+    let directory = prepared.archives.as_ref().unwrap().directory().to_owned();
+    let (sender, _) = watch::channel(Default::default());
+    assert!(matches!(
+        prepared
+            .run_packet(Arc::new(core::CancelToken::new()), sender)
+            .await
+            .unwrap(),
+        PacketExit::CheckpointReady
+    ));
+    assert_eq!(
+        prepared.confirm(Ok("cancel_requested".into())).unwrap(),
+        BoundaryAction::Stop
+    );
+    let hash = prepared.input_hash.clone();
+    let steps = prepared.progress.committed_core_steps;
+    let result = prepared.into_stopped_result().unwrap();
+    assert_eq!(result.outcome.reason, core::TerminationReason::Cancelled);
+    assert_eq!(
+        result.outcome.failure_policy,
+        core::ResistanceStudyFailurePolicy::FailFast
+    );
+    assert_eq!(result.outcome.input_hash, hash);
+    assert_eq!(result.outcome.progress.committed_trials, 1);
+    assert_eq!(result.outcome.progress.committed_core_steps, steps);
+    assert!(result.outcome.baseline.is_some());
+    assert!(!directory.exists());
+    assert!(input.upgrade().is_none());
+    let limits = ResistanceStudyLimits::default();
+    let (bytes, sha) = result.encode(&limits).unwrap();
+    assert_eq!(
+        core::ResistanceNativeStudyResultV1::decode(&bytes, &sha, &limits).unwrap(),
+        result
+    );
+}
+#[tokio::test]
+async fn native_manual_resume_restores_progress_before_cpu_and_checks_independent_input_pin() {
+    let mut first = fixture();
+    assert!(matches!(
+        first
+            .run_packet(
+                Arc::new(core::CancelToken::new()),
+                watch::channel(Default::default()).0
+            )
+            .await
+            .unwrap(),
+        PacketExit::CheckpointReady
+    ));
+    first.confirm(Ok("running".into())).unwrap();
+    let State::Ready(Some(saved)) = &first.state else {
+        panic!("committed cursor");
+    };
+    let bytes = saved.bytes.clone();
+    let sha = saved.sha256.clone();
+    let identity = first.identity.clone();
+    let hash = first.input_hash.clone();
+    let deadline = first.spec.deadline_unix_ms;
+    drop(first);
+    let mut resumed = uncommitted_fixture();
+    resumed.identity = identity.clone();
+    resumed.state = State::Ready(Some(VerifiedCheckpoint {
+        bytes: bytes.clone(),
+        sha256: sha.clone(),
+    }));
+    let mut resumed = resumed.initialize().unwrap();
+    assert_eq!(resumed.progress.committed_trials, 1);
+    assert_eq!(resumed.input_hash, hash);
+    assert_eq!(resumed.spec.deadline_unix_ms, deadline);
+    assert_eq!(resumed.archive_stats().builds, 0);
+    assert!(matches!(
+        resumed
+            .run_packet(
+                Arc::new(core::CancelToken::new()),
+                watch::channel(Default::default()).0
+            )
+            .await
+            .unwrap(),
+        PacketExit::CheckpointReady
+    ));
+    let State::AwaitingAck(pending) = &resumed.state else {
+        panic!("second packet pending");
+    };
+    assert_eq!(pending.sequence, 2);
+    let mut wrong = uncommitted_fixture();
+    wrong.identity = identity;
+    wrong.identity["nativeInputSha256"] = json!("0".repeat(64));
+    wrong.state = State::Ready(Some(VerifiedCheckpoint { bytes, sha256: sha }));
+    assert!(wrong.initialize().is_err());
+}
+#[test]
+fn native_manual_server_binding_uses_original_clock_study_id_and_exact_scope() {
+    let prepared = uncommitted_fixture();
+    let instruments = prepared
+        .input
+        .instruments
+        .iter()
+        .map(|i| i.source.instrument.clone())
+        .collect::<Vec<_>>();
+    let scope = frozen::Scope {
+        instruments: &instruments,
+        bounds: crate::optimization::snapshot::resistance::ResistanceSnapshotBounds {
+            through_unix: 300,
+            candles_from_unix: 0,
+            candles_to_unix: 300,
+            observation_cutoff: 300,
+        },
+    };
+    let request = json!({"algorithmId":"resistance_short","algorithmVersion":"1.0.0","direction":"short",
+        "algorithmParams":prepared.spec.plan.base,"algorithmSearch":prepared.spec.plan.search,
+        "analyticsParams":prepared.spec.research.analytics,"analyticsSearch":{},"instruments":instruments,
+        "fromUnix":180,"toUnix":300,"setupMaturity":0,"horizonMinutes":1,"tpLevels":[1],"slLevels":[1],
+        "minClosedPerCell":1,"minSetupsPerDay":0,"seed":42,"maxTrials":3,"maxSeconds":60});
+    let config = OptimizationConfig::default();
+    let bound = admitted_execution(
+        &request,
+        &config,
+        ResistanceStudyLimits::default(),
+        7,
+        300000,
+        scope,
+    )
+    .unwrap();
+    assert_eq!(bound.spec.options.run_id, "manual/resistance/7");
+    assert_eq!(bound.spec.started_at_unix_ms, 300000);
+    assert_eq!(bound.spec.deadline_unix_ms, 360000);
+    assert_eq!(bound.spec.objective.observation_cutoff, Some(300));
+    assert!(
+        admitted_execution(
+            &request,
+            &config,
+            ResistanceStudyLimits::default(),
+            0,
+            300000,
+            scope
+        )
+        .is_err()
+    );
+    let mut injected = request.clone();
+    injected["startedAtUnixMs"] = json!(0);
+    assert!(
+        admitted_execution(
+            &injected,
+            &config,
+            ResistanceStudyLimits::default(),
+            7,
+            300000,
+            scope
+        )
+        .is_err()
+    );
+    let mut mismatch = instruments.clone();
+    mismatch[0].symbol = "OTHER".into();
+    assert!(
+        admitted_execution(
+            &request,
+            &config,
+            ResistanceStudyLimits::default(),
+            7,
+            300000,
+            frozen::Scope {
+                instruments: &mismatch,
+                ..scope
+            }
+        )
+        .is_err()
+    );
+}
+#[test]
+fn native_manual_cancelled_error_is_distinct_from_strict_resource_failure() {
+    let cancelled = engine(core::ResistanceStudyError::Evaluation(
+        core::ResistanceEvaluationError::Cancelled { core_steps: 7 },
+    ));
+    assert_eq!(cancelled.code, "manual_native_cancelled");
+    let resource = engine(core::ResistanceStudyError::Evaluation(
+        core::ResistanceEvaluationError::ResourceLimit {
+            resource: "setups",
+            requested: 2,
+            limit: 1,
+        },
+    ));
+    assert_eq!(resource.code, "resource_limit");
 }
