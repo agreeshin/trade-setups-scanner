@@ -22,6 +22,14 @@ use setups_indicators::{
 use sha2::{Digest, Sha256};
 use std::{fmt, mem::size_of};
 
+#[path = "resistance_research.rs"]
+pub mod research;
+pub use research::*;
+
+// TODO(feature archive): late trials need a producer-owned, sealed streaming
+// codec for opaque PreparedFrame. Public Frame JSON cannot restore provenance;
+// keep the current bounded cold-batch path until that interface is available.
+
 #[derive(Debug, Clone, Serialize)]
 pub struct ResistanceBatchPlan {
     pub base: ResistanceShortParams,
@@ -147,6 +155,9 @@ pub struct ResistanceInstrumentResult {
     pub export_minutes: u64,
     pub unavailable_export_minutes: u64,
     pub historical_gap_from: Option<i64>,
+    /// Last causal raw event before the export floor, including unpublished
+    /// bootstrap signals. Seeds analytics clustering, never another consumer.
+    pub previous_raw_close_unix: Option<i64>,
     pub next_open_at: i64,
     pub last_signal_at: Option<i64>,
     pub setups: Vec<ResistanceShortSetup>,
@@ -624,6 +635,7 @@ pub fn evaluate_resistance_batch(
                         export_minutes: 0,
                         unavailable_export_minutes: 0,
                         historical_gap_from: None,
+                        previous_raw_close_unix: None,
                         next_open_at: identity.canonical_start,
                         last_signal_at: None,
                         setups: Vec::new(),
@@ -666,6 +678,9 @@ pub fn evaluate_resistance_batch(
                         let emission = consumer
                             .push_features(&assessment, data.source.observation_cutoff)
                             .map_err(ResistanceEvaluationError::Detector)?;
+                        if close < options.from_unix {
+                            result.previous_raw_close_unix = consumer.last_signal_at();
+                        }
                         result.decisions.record(emission.decision);
                         if let ResistanceReadiness::HistoricalGap { from_at } =
                             assessment.readiness()
@@ -739,3 +754,7 @@ pub fn evaluate_resistance_batch(
 #[cfg(test)]
 #[path = "resistance_evaluation_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "resistance_feature_experiment_tests.rs"]
+mod feature_experiment_tests;

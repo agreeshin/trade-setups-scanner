@@ -3,13 +3,13 @@ use crate::{ResistanceInputBar, ResistanceInstrumentInput, StudyInstrument};
 use serde_json::json;
 use setups_detector::ResistanceShortDetector;
 
-fn params() -> ResistanceShortParams {
+pub(super) fn params() -> ResistanceShortParams {
     serde_json::from_value(json!({"approachDistancePct":100,"minScore":2,"cooldownMinutes":5,
         "requireDivergence":true,"pivot":{"leftMinutes":1,"rightMinutes":1,"confirmationMinutes":1},
         "imbalance":{"timeframes":["15m"],"minWidthPercent":10000},"divergenceTimeframes":["1m","1h"],
         "divergence":{"length":3,"leftBars":1,"rightBars":1,"maxLag":0,"minMultiplicity":1}})).unwrap()
 }
-fn plan() -> ResistanceBatchPlan {
+pub(super) fn plan() -> ResistanceBatchPlan {
     ResistanceBatchPlan {
         base: params(),
         search: serde_json::from_value(json!({
@@ -27,7 +27,7 @@ fn bar(minute: i64, h: i64, l: i64, c: i64) -> ResistanceInputBar {
         close: c.to_string(),
     }
 }
-fn input() -> ResistanceStudyInput {
+pub(super) fn input() -> ResistanceStudyInput {
     let mut bars: Vec<_> = (0..45)
         .map(|i| {
             if i == 1 {
@@ -74,7 +74,7 @@ fn input() -> ResistanceStudyInput {
         }],
     }
 }
-fn options(bootstrap: ResistanceBootstrap) -> ResistanceBatchOptions {
+pub(super) fn options(bootstrap: ResistanceBootstrap) -> ResistanceBatchOptions {
     ResistanceBatchOptions {
         run_id: "research/run/full-id".into(),
         from_unix: 2820,
@@ -82,7 +82,7 @@ fn options(bootstrap: ResistanceBootstrap) -> ResistanceBatchOptions {
         bootstrap,
     }
 }
-fn candidates() -> Vec<ResistanceBatchCandidate> {
+pub(super) fn candidates() -> Vec<ResistanceBatchCandidate> {
     let mut candidates = Vec::new();
     for gate in [false, true] {
         for distance in ["1", "3", "100"] {
