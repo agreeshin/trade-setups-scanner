@@ -66,18 +66,22 @@ export interface OptimizationBest {
   trendMode?: StudyTrendMode;
   trendBendDays?: TrendBendDays;
   trendBlendLambda?: number;
-  forecast?: ForecastRecipe;
+  forecast?: ForecastRecipe | null;
   observationCutoff?: number;
   partial: boolean;
+  trialIndex?: number;
   params: AlgorithmParams;
   analytics: Omit<OptimizationAnalytics, "clusterGapMinutes"> & { clusterGapMinutes: number | null; setupMaturity?: number | null; horizonMinutes?: number };
   matrix: OptimizationMatrixCell[];
   support?: {
+    score?: number | null;
     selectedSetupCount?: number;
     avgSetupsPerDay?: number | null;
     requiredSetupCount?: number | null;
   } | null;
-  provenance: { optimizerVersion: string; seed: number; snapshotHash: string; capturedAt: string };
+  provenance: { optimizerVersion: string; seed: number; snapshotHash: string; capturedAt: string;
+    nativeStudyHash?: string; nativeInputHash?: string;
+    frozenInput?: { version: number; codec: string; kind: string } };
   conclusions: string[];
 }
 export interface OptimizationForecastBestPair {
@@ -126,6 +130,9 @@ export interface ResistanceContinuousResult {
 export interface OptimizationResult {
   progress: OptimizationProgress; best: OptimizationBest | null;
   reason: "trial_budget" | "time_budget" | "space_exhausted" | "cancelled";
+  baseline?: { score: number | null; selectedSetupCount: number; avgSetupsPerDay: number; requiredSetupCount: number | null } | null;
+  /** Additive native Manual terminal metadata; its public winner retains the common shape. */
+  invalidProposals?: number; nativeStudyHash?: string; nativeInputHash?: string; nativeResultVersion?: number;
 }
 export function isResistanceContinuousResult(result: OptimizationStudy["result"] | undefined): result is ResistanceContinuousResult {
   return result != null && "format" in result && result.format === "resistance-continuous-v1";

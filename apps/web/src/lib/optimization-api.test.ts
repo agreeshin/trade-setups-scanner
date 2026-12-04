@@ -2,6 +2,7 @@ import { afterEach, expect, it, vi } from "vitest";
 import producerPagesJson from "../../test/study-actual-producer-pages.json?raw";
 import { canDeleteStudy, canPauseStudy, canPlayStudy, createOptimizationStudy, deleteOptimizationStudy, getOptimizationStudy, isActiveStudy, isResistanceContinuousResult, listOptimizationStudies, optimizationProgress, pauseOptimizationStudy, playOptimizationStudy, summarizeOptimizationStudy, type OptimizationStudy } from "./optimization-api";
 import { resistanceContinuousStudy } from "../../test/resistance-continuous-result-fixture";
+import { resistanceManualStudy } from "../../test/resistance-manual-result-fixture";
 
 type ProducerPhase = "idle" | "queued" | "running" | "completed" | "failed";
 // Sanitized real cookie-authenticated HTTP list responses, captured on 2026-11-20.
@@ -11,6 +12,25 @@ const producerPages = JSON.parse(producerPagesJson) as Record<ProducerPhase, {
 }>;
 
 afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals(); });
+
+it("keeps native Manual terminal metadata, nullable recipe and measured counts without synthesizing a Continuous result", async () => {
+  const fetch = vi.fn().mockResolvedValue(new Response(JSON.stringify(resistanceManualStudy)));
+  vi.stubGlobal("fetch", fetch);
+  const saved = await getOptimizationStudy(62, new AbortController().signal);
+  const original = JSON.stringify(saved);
+  expect(isResistanceContinuousResult(saved.result)).toBe(false);
+  expect(saved.result).toEqual(resistanceManualStudy.result);
+  expect(optimizationProgress(saved)).toEqual(resistanceManualStudy.progress);
+  const summary = summarizeOptimizationStudy(saved);
+  expect(summary.bestScore).toBe(0.5);
+  expect(summary.forecastBest).toBeNull();
+  expect(summary.progress).toEqual(resistanceManualStudy.progress);
+  expect(summary).not.toHaveProperty("result");
+  expect(summary).not.toHaveProperty("events");
+  expect(summary).not.toHaveProperty("recommendedPair");
+  expect(JSON.stringify(saved)).toBe(original);
+  expect(fetch).toHaveBeenCalledTimes(1);
+});
 
 it("keeps native scientific DTO fields unchanged while projecting only committed display counters", async () => {
   vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(JSON.stringify(resistanceContinuousStudy))));

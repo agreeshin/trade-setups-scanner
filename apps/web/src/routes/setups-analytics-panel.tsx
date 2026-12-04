@@ -314,6 +314,7 @@ function StudyDetailsDialog({ studyId, fields, meta, onClose }: { studyId: numbe
           <div><dt className="text-muted-foreground">Лучший score</dt><dd className="tabular-nums">{score === null ? "—" : formatSignedR(score)}</dd></div>
           <div><dt className="text-muted-foreground">Рекомендованная пара исследования</dt><dd className="tabular-nums">{pair == null ? "Не сохранено" : `TP ${pair.tpPct}% / SL ${pair.slPct}%`}</dd></div>
         </dl>
+        {best?.partial && <p className="text-sm text-muted-foreground">Частичный итог остановленного исследования.</p>}
         <div>
           <h4 className="font-medium">Полные параметры алгоритма</h4>
           {best === null

@@ -105,6 +105,24 @@ it("accepts factual results with unavailable legacy graph assets and a nullable 
   expect(await getStudyActual(49, new AbortController().signal)).toEqual(actual);
 });
 
+it("reads native Manual's original ledger with no Continuous artifact or post-study calculation", async () => {
+  // Source-shaped quality/identity from study_display::original_observed_in;
+  // synthetic report values, not an HTTP capture or a replay execution.
+  const originalReport = originalReportFixture({ sourceArtifactId: null });
+  originalReport.display = { ...originalReport.display!, historical: { availability: { status: "available" },
+    fidelity: "native_original", complete: true, sourceIdentity: `${"a".repeat(64)}:${"b".repeat(64)}`, rawReplayAvailable: false } };
+  const fetch = vi.fn().mockResolvedValue(json({ ...notCalculatedActualResponse(62), originalReport }));
+  vi.stubGlobal("fetch", fetch);
+  const actual = await getStudyActual(62, new AbortController().signal, "UTC");
+  expect(actual.originalReport).toEqual(originalReport);
+  expect(actual.report).toBeNull();
+  expect(actual.counts).toBeNull();
+  expect(actual.meanR).toBeNull();
+  expect(fetch).toHaveBeenCalledTimes(1);
+  expect(fetch.mock.calls[0]?.[0]).toBe("/v1/optimization-studies/62/actual?timeZone=UTC");
+  expect((fetch.mock.calls[0]?.[1] as RequestInit).method ?? "GET").toBe("GET");
+});
+
 it("does not expose stale report bytes attached to a queued replacement", async () => {
   const actual = { ...actualDetailFixture(), status: "queued", stage: "queued", counts: null, meanR: null };
   vi.stubGlobal("fetch", vi.fn().mockResolvedValue(json(actual)));

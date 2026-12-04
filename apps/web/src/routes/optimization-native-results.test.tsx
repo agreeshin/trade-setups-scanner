@@ -2,8 +2,10 @@ import { cleanup, render, screen, within } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { resistanceAlgorithm } from "../../test/resistance-algorithm-fixture";
 import { resistanceContinuousStudy } from "../../test/resistance-continuous-result-fixture";
+import { resistanceManualStudy } from "../../test/resistance-manual-result-fixture";
 import { getOptimizationStudy } from "../lib/optimization-api";
 import { OptimizationResults } from "./optimization-results";
+import userEvent from "@testing-library/user-event";
 import type { OptimizationController } from "./use-optimization-studies";
 
 const controller: OptimizationController = {
@@ -51,4 +53,58 @@ it("keeps a native no-winner result unavailable instead of inventing a zero scor
   expect(screen.queryByRole("table")).not.toBeInTheDocument();
   expect(screen.queryByText("Лучший score: 0.00 R")).not.toBeInTheDocument();
   expect(screen.queryByText(/NaN|undefined/)).not.toBeInTheDocument();
+});
+
+it.each([false, true])("renders native Manual's public projection and original provenance without writes (partial=%s)", async (partial) => {
+  const saved = structuredClone(resistanceManualStudy);
+  const wire = { ...saved, status: partial ? "cancelled" : "completed",
+    result: { ...saved.result, reason: partial ? "cancelled" : "trial_budget", best: { ...saved.result.best, partial } } };
+  const fetch = vi.fn().mockResolvedValue(new Response(JSON.stringify(wire)));
+  vi.stubGlobal("fetch", fetch);
+  const study = await getOptimizationStudy(62, new AbortController().signal);
+  const original = JSON.stringify(study);
+  render(<OptimizationResults study={study} algorithm={resistanceAlgorithm} controller={controller} />);
+
+  expect(screen.getByText("8 / 8")).toBeInTheDocument();
+  expect(screen.getByText("12.5")).toBeInTheDocument();
+  expect(screen.getByText("Лучший score: 0.50 R")).toBeInTheDocument();
+  const params = within(screen.getByRole("region", { name: "Полные параметры результата" }));
+  expect(params.getAllByText("false")).toHaveLength(2);
+  expect(params.getByText('{"leftMinutes":720,"rightMinutes":720,"confirmationMinutes":60}')).toBeInTheDocument();
+  expect(params.getByText("Time-shift, мин").nextElementSibling).toHaveTextContent("3");
+  expect(params.getByText("Смещение цены, %").nextElementSibling).toHaveTextContent("1");
+  expect(params.getByText("Разрыв кластера, ч").nextElementSibling).toHaveTextContent("null");
+  expect(params.getByText("Зрелость сетапа в кластере").nextElementSibling).toHaveTextContent("null");
+  const support = within(screen.getByRole("region", { name: "Поддержка результата" }));
+  expect(support.getByText("Выбрано сетапов").nextElementSibling).toHaveTextContent("7");
+  expect(support.getByText("Среднее сетапов в день").nextElementSibling).toHaveTextContent("7");
+  expect(screen.getByText("resistance-native-study-1")).toBeInTheDocument();
+  expect(screen.getByText('{"version":2,"codec":"framed-cbor-2","kind":"resistance_hlc_1m"}')).toBeInTheDocument();
+  expect(screen.getByText("nativeInputHash").nextElementSibling).toHaveTextContent(saved.result.nativeInputHash);
+  expect(screen.queryByText(/NaN|undefined|\[object Object\]/)).not.toBeInTheDocument();
+  expect(screen.queryByText("resistance-continuous-v1")).not.toBeInTheDocument();
+  expect(screen.getByText(/Сохранённая рекомендованная пара недоступна/)).toBeInTheDocument();
+  await userEvent.click(screen.getByText("Матрица и поддержка результата", { selector: "summary" }));
+  const matrix = within(screen.getByRole("table", { name: "Матрица и поддержка результата" }));
+  expect(matrix.getAllByRole("cell").map((cell) => cell.textContent)).toEqual(["4.0000", "2.0000", "0.5000", "—", "6", "3", "3", "1", "0", "2"]);
+  await userEvent.click(screen.getByRole("button", { name: "О лучшем score" }));
+  expect(screen.getByRole("tooltip")).toHaveTextContent(partial ? "Частичный итог остановленного исследования." : "Лучший полностью проверенный кандидат в пределах бюджета.");
+  expect(JSON.stringify(study)).toBe(original);
+  expect(fetch).toHaveBeenCalledTimes(1);
+  expect(fetch.mock.calls[0]?.[0]).toBe("/v1/optimization-studies/62");
+  expect((fetch.mock.calls[0]?.[1] as RequestInit | undefined)?.method ?? "GET").toBe("GET");
+});
+
+it("keeps the native Manual no-winner projection empty without fabricating a score or provenance", async () => {
+  const saved = structuredClone(resistanceManualStudy);
+  const progress = { ...saved.progress, scorableCandidates: 0, bestScore: null };
+  const wire = { ...saved, progress, result: { ...saved.result, progress, best: null, baseline: { ...saved.result.baseline, score: null } } };
+  vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(JSON.stringify(wire))));
+  const study = await getOptimizationStudy(62, new AbortController().signal);
+  render(<OptimizationResults study={study} algorithm={resistanceAlgorithm} controller={controller} />);
+  expect(screen.getByText(/Нет оценимого кандидата/)).toHaveTextContent("частотному порогу");
+  expect(screen.queryByText(/Лучший score:/)).not.toBeInTheDocument();
+  expect(screen.queryByText("optimizerVersion")).not.toBeInTheDocument();
+  expect(screen.queryByRole("table")).not.toBeInTheDocument();
+  expect(screen.queryByText(/NaN|undefined|\[object Object\]/)).not.toBeInTheDocument();
 });
