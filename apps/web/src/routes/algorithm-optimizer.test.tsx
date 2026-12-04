@@ -1,7 +1,7 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { summarizeOptimizationStudy, type OptimizationSpec, type OptimizationStudy } from "../lib/optimization-api";
+import { summarizeOptimizationStudy, type OptimizationBest, type OptimizationResult, type OptimizationSpec, type OptimizationStudy } from "../lib/optimization-api";
 import { actualContinuousFixture, notCalculatedActualResponse } from "../../test/study-actual-fixture";
 import { applyInterfaceSettings, formatUnix, interfaceSettings } from "../lib/datetime-format";
 import { AlgorithmsPage } from "./algorithms-page";
@@ -53,7 +53,7 @@ const progress = { phase: "acquiring", evaluatedCandidates: 0, scorableCandidate
 function record(status: OptimizationStudy["status"] = "running"): OptimizationStudy {
   return { id: 17, status, spec, progress, result: null as OptimizationStudy["result"], error: null, createdAt: "2026-11-10T00:00:00Z", updatedAt: "2026-11-10T00:01:00Z", events: [{ at: "2026-11-10T00:00:00Z", kind: "started", message: "Подготовка снимка" }] };
 }
-function winnerRecord(mode: "mean" | "forecast" | "blend" = "blend", partial = false): OptimizationStudy {
+function winnerRecord(mode: "mean" | "forecast" | "blend" = "blend", partial = false): OptimizationStudy & { result: OptimizationResult & { best: OptimizationBest } } {
   const saved = record(partial ? "cancelled" : "completed");
   const forecast = { method: "trend", version: 1, bendDays: "30" } as const;
   const winnerProgress = { ...progress, phase: "done", bestScore: 0.23145202240242907 };
@@ -153,7 +153,7 @@ it("shows a saved resistance winner's native nested parameters without changing 
   listedAlgorithms = [resistanceAlgorithm];
   const saved = winnerRecord("mean");
   saved.spec = { ...saved.spec, algorithmId: resistanceAlgorithm.id, algorithmVersion: resistanceAlgorithm.version, algorithmParams: resistanceAlgorithm.params };
-  saved.result!.best!.params = { ...resistanceAlgorithm.params, requireDivergence: false };
+  saved.result.best.params = { ...resistanceAlgorithm.params, requireDivergence: false };
   studies = [saved];
   render(<AlgorithmsPage />);
   fireEvent.click(await historyButton("Результат исследования 17"));
@@ -528,12 +528,12 @@ it.each([
 
 it.each([[0.6, 0.174321, "40/60", "0.17 R"], [0.7, null, "30/70", "Не сохранено"]] as const)("shows only the concise saved blend caption for lambda %s and mean %s", async (lambda, mean, weights, formatted) => {
   const saved = winnerRecord();
-  saved.result!.best = { ...saved.result!.best!, trendBlendLambda: lambda, meanScore: mean };
+  saved.result.best = { ...saved.result.best, trendBlendLambda: lambda, meanScore: mean };
   studies = [saved]; render(<AlgorithmsPage />); await openOptimizer();
   expect(await screen.findByText(`Выбор по смеси среднего и прогноза (Смесь · ${weights}). Среднее всей матрицы за период: ${formatted}.`)).toBeInTheDocument();
   expect(screen.queryByText(/Прогноз не является средним за период/)).not.toBeInTheDocument();
-  expect(saved.result!.best.score).toBe(0.23145202240242907);
-  expect(saved.result!.best.meanScore).toBe(mean);
+  expect(saved.result.best.score).toBe(0.23145202240242907);
+  expect(saved.result.best.meanScore).toBe(mean);
 });
 
 it.each(["mean", "forecast", "blend"] as const)("keeps the %s matrix collapsed, keyboard-focusable and bounded, with four-decimal metrics but integer counts", async (mode) => {
@@ -572,7 +572,7 @@ it.each(["mean", "forecast", "blend"] as const)("keeps the %s matrix collapsed, 
 
 it("preserves unavailable matrix metrics as dashes and real numeric zero as four decimals", async () => {
   const saved = winnerRecord();
-  saved.result!.best!.matrix = [{ ...saved.result!.best!.matrix[0]!, riskExpectancy: 0, avgMovePct: 0, meanRiskExpectancy: null, forecastRiskExpectancy: null }];
+  saved.result.best.matrix = [{ ...saved.result.best.matrix[0]!, riskExpectancy: 0, avgMovePct: 0, meanRiskExpectancy: null, forecastRiskExpectancy: null }];
   studies = [saved]; render(<AlgorithmsPage />); await openOptimizer();
   await screen.findByRole("heading", { name: "Лучший score: 0.23 R" });
   await userEvent.click(screen.getByText("Матрица и поддержка результата"));

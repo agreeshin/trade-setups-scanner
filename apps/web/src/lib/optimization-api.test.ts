@@ -1,6 +1,7 @@
 import { afterEach, expect, it, vi } from "vitest";
 import producerPagesJson from "../../test/study-actual-producer-pages.json?raw";
-import { canDeleteStudy, canPauseStudy, canPlayStudy, createOptimizationStudy, deleteOptimizationStudy, getOptimizationStudy, isActiveStudy, listOptimizationStudies, pauseOptimizationStudy, playOptimizationStudy, summarizeOptimizationStudy, type OptimizationStudy } from "./optimization-api";
+import { canDeleteStudy, canPauseStudy, canPlayStudy, createOptimizationStudy, deleteOptimizationStudy, getOptimizationStudy, isActiveStudy, isResistanceContinuousResult, listOptimizationStudies, optimizationProgress, pauseOptimizationStudy, playOptimizationStudy, summarizeOptimizationStudy, type OptimizationStudy } from "./optimization-api";
+import { resistanceContinuousStudy } from "../../test/resistance-continuous-result-fixture";
 
 type ProducerPhase = "idle" | "queued" | "running" | "completed" | "failed";
 // Sanitized real cookie-authenticated HTTP list responses, captured on 2026-11-20.
@@ -10,6 +11,45 @@ const producerPages = JSON.parse(producerPagesJson) as Record<ProducerPhase, {
 }>;
 
 afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals(); });
+
+it("keeps native scientific DTO fields unchanged while projecting only committed display counters", async () => {
+  vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(JSON.stringify(resistanceContinuousStudy))));
+  const saved = await getOptimizationStudy(61, new AbortController().signal);
+  const original = JSON.stringify(saved);
+  expect(isResistanceContinuousResult(saved.result)).toBe(true);
+  expect(saved.result).toEqual(resistanceContinuousStudy.result);
+  expect(optimizationProgress(saved)).toEqual({ phase: "native_search", evaluatedCandidates: 8, scorableCandidates: 3,
+    maxTrials: 256, elapsedSeconds: 12.5, bestScore: 0.28 });
+  const summary = summarizeOptimizationStudy(saved);
+  expect(summary.bestScore).toBe(0.28);
+  expect(summary.progress).toEqual(resistanceContinuousStudy.progress);
+  expect(summary.forecastBest).toBeNull();
+  expect(summary).not.toHaveProperty("result");
+  expect(summary).not.toHaveProperty("events");
+  expect(summary).not.toHaveProperty("recommendedPair");
+  expect(saved.result?.best).not.toHaveProperty("provenance");
+  expect(saved.result?.best).not.toHaveProperty("conclusions");
+  expect(JSON.stringify(saved)).toBe(original);
+});
+
+it("reads native compact-list progress without fetching a detail or inventing the missing server bestScore", async () => {
+  const row: Record<string, unknown> = { ...resistanceContinuousStudy, bestScore: null };
+  delete row.result; delete row.events; delete row.recommendedPair;
+  const fetch = vi.fn().mockResolvedValue(new Response(JSON.stringify({ studies: [row], limit: 20, offset: 0, total: 1 })));
+  vi.stubGlobal("fetch", fetch);
+  const page = await listOptimizationStudies(undefined, new AbortController().signal, 20);
+  expect(page.studies[0]?.bestScore).toBeNull();
+  expect(optimizationProgress(page.studies[0]!)).toMatchObject({ elapsedSeconds: 12.5, bestScore: 0.28 });
+  expect(fetch).toHaveBeenCalledTimes(1);
+  expect(page.studies[0]).not.toHaveProperty("result");
+});
+
+it("preserves a native zero objective score rather than substituting interim progress or a forecast pair", () => {
+  const saved = { ...resistanceContinuousStudy, result: { ...resistanceContinuousStudy.result,
+    best: { ...resistanceContinuousStudy.result.best, objective_score: 0 } } };
+  expect(summarizeOptimizationStudy(saved).bestScore).toBe(0);
+  expect(summarizeOptimizationStudy(saved).forecastBest).toBeNull();
+});
 
 it("requests bounded paginated compact summaries and keeps top-level bestScore", async () => {
   const page = { studies: [{ id: 7, status: "completed", bestScore: 0.25, forecastBest: { forecastR: 0.8, meanR: -0.3, tpPct: 6, slPct: 4 } }], total: 42, limit: 10, offset: 20 };

@@ -4,6 +4,7 @@ import userEvent from "@testing-library/user-event";
 import { applyInterfaceSettings, DEFAULT_INTERFACE_SETTINGS } from "../lib/datetime-format";
 import { SetupsAnalyticsPanel } from "./setups-analytics-panel";
 import { forecastViewFixture } from "../../test/setups-forecast-fixture";
+import { resistanceContinuousStudy } from "../../test/resistance-continuous-result-fixture";
 import type { SetupsProjectionRequest } from "../lib/setups-projection-api";
 import { AnalyticsPage } from "./analytics-page";
 import { RouteActiveContext } from "./route-active";
@@ -294,6 +295,23 @@ it("restores persisted filters and selection from local storage", async () => {
   await settle();
   const query = new URL(analyticsCalls().at(-1)!, "http://localhost").searchParams;
   expect(query.get("studies")).toBe("40");
+});
+
+it("opens native saved details without a legacy best or an invented issued chart when that projection is unavailable", async () => {
+  studyResponse = () => json({ ...resistanceContinuousStudy, id: 40 });
+  expectancyResponse = () => json({ error: "native_issued_projection_unavailable" }, 404);
+  await rendered();
+  fireEvent.click(screen.getByRole("button", { name: "Рассчитать" })); await settle();
+  fireEvent.click(screen.getByRole("button", { name: "Подробности исследования 40" })); await settle(); await settle();
+  const dialog = within(screen.getByRole("dialog"));
+  expect(dialog.getByText("resistance-continuous-v1")).toBeInTheDocument();
+  expect(dialog.getByText("Лучший score: 0.28 R")).toBeInTheDocument();
+  expect(dialog.getByRole("region", { name: "Параметры native-кандидата" })).toBeInTheDocument();
+  expect(dialog.queryByTestId("study-horizon-chart")).not.toBeInTheDocument();
+  expect(dialog.queryByText("Рекомендованная пара исследования")).not.toBeInTheDocument();
+  expect(dialog.queryByText(/NaN|undefined/)).not.toBeInTheDocument();
+  expect(vi.mocked(fetch).mock.calls.filter(([path, init]) => requestPath(path).includes("study-expectancy") && init?.method === "POST")).toHaveLength(0);
+  expect(requests.some((path) => /study-actual|replay|outcomes\/refresh/.test(path))).toBe(false);
 });
 
 it("shows study details with the past-and-live chart in a modal", async () => {

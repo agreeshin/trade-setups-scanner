@@ -7,7 +7,7 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow, TableSke
 import { formatUnix, interfaceSettings, subscribeInterfaceSettings } from "../lib/datetime-format";
 import { formatElapsedDuration } from "../lib/format-duration";
 import { forecastRecipeLabel } from "../lib/forecast-recipe";
-import { canDeleteStudy, isActiveStudy, isContinuousStudy, isStudyTransitioning, listOptimizationStudies, type OptimizationStudyAction, type OptimizationStudyPage, type OptimizationStudySummary } from "../lib/optimization-api";
+import { canDeleteStudy, isActiveStudy, isContinuousStudy, isStudyTransitioning, listOptimizationStudies, optimizationProgress, type OptimizationStudyAction, type OptimizationStudyPage, type OptimizationStudySummary } from "../lib/optimization-api";
 import { isStudyActualPending } from "../lib/study-actual-api";
 import { StudyActualFact, StudyActualRefreshButton } from "./study-actual-controls";
 import { StudyActualContinuousControls } from "./study-actual-continuous";
@@ -62,7 +62,7 @@ function OptimizationHistoryRow({ study, latest, controller, busy, instanceId, o
     <TableCell><div className="grid justify-items-start gap-1"><Button id={`${instanceId}-study-${study.id}`} type="button" variant="outline" size="sm" aria-label={`Результат исследования ${study.id}`} onClick={() => onSelect(study.id, `${instanceId}-study-${study.id}`, isContinuousStudy(study))}>#{study.id}</Button><StudyStatusBadge study={actionStudy} /></div></TableCell>
     <TableCell><Badge>{isContinuousStudy(study) ? "Непрерывное" : "Ручное"}</Badge></TableCell>
     <TableCell className="whitespace-nowrap text-xs" title="Начало включительно; конец исключительно."><span className="block">{formatUnix(study.spec.fromUnix)} -</span><span className="block">{formatUnix(study.spec.toUnix)}</span></TableCell>
-    <TableCell className="whitespace-nowrap">{formatElapsedDuration(study.progress.elapsedSeconds)}</TableCell>
+    <TableCell className="whitespace-nowrap">{formatElapsedDuration(optimizationProgress(study).elapsedSeconds)}</TableCell>
     <TableCell>{study.spec.minSetupsPerDay ?? "Гейт не применялся"}</TableCell>
     <TableCell><OptimizationExpectationSummary spec={study.spec} /></TableCell>
     <TableCell className="whitespace-nowrap">{study.forecastBest == null || !Number.isFinite(study.forecastBest.tpPct) || !Number.isFinite(study.forecastBest.slPct)

@@ -17,7 +17,8 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from ".
 import { fetchPlatform, PLATFORM_URL } from "../lib/platform-api";
 import { formatParameter } from "../lib/algorithm-parameters";
 import { effectiveTimezone, interfaceSettings, subscribeInterfaceSettings, zonedDateLabel, zonedDayStart } from "../lib/datetime-format";
-import { getOptimizationStudy, isTrendBlendLambda, type OptimizationStudy } from "../lib/optimization-api";
+import { getOptimizationStudy, isResistanceContinuousResult, isTrendBlendLambda, optimizationProgress, type OptimizationStudy } from "../lib/optimization-api";
+import { ResistanceContinuousResults } from "./optimization-results";
 import { useSharedAnalyticsSettings } from "../lib/analytics-settings-store";
 import { buildForecastRecipe, forecastRecipeLabel } from "../lib/forecast-recipe";
 import { fetchSetupsProjection, type SetupsProjection, type SetupsProjectionRequest } from "../lib/setups-projection-api";
@@ -291,10 +292,12 @@ function StudyDetailsDialog({ studyId, fields, meta, onClose }: { studyId: numbe
     return () => controller.abort();
   }, [studyId]);
 
-  const best = study?.result?.best ?? null;
+  const savedResult = study?.result;
+  const nativeResult = isResistanceContinuousResult(savedResult) ? savedResult : null;
+  const best = savedResult && !isResistanceContinuousResult(savedResult) ? savedResult.best : null;
   const pair = series?.recommendedPair;
   const objective = series?.objective;
-  const score = best?.score ?? study?.progress.bestScore ?? null;
+  const score = best?.score ?? (study ? optimizationProgress(study).bestScore : null);
 
   return <Dialog open={studyId !== null} onOpenChange={(open) => { if (!open) onClose(); }}>
     {studyId !== null && <DialogContent className="max-w-5xl" aria-label={`Исследование №${studyId}`}>
@@ -306,6 +309,7 @@ function StudyDetailsDialog({ studyId, fields, meta, onClose }: { studyId: numbe
       {study === null && loadError === null && <p className="text-sm text-muted-foreground">Загрузка подробностей…</p>}
       {study !== null && <div className="grid gap-4">
         <StudyStatusBadge status={study.status} />
+        {nativeResult ? <ResistanceContinuousResults study={study} result={nativeResult} /> : <>
         <dl className="grid gap-2 text-sm sm:grid-cols-2">
           <div><dt className="text-muted-foreground">Лучший score</dt><dd className="tabular-nums">{score === null ? "—" : formatSignedR(score)}</dd></div>
           <div><dt className="text-muted-foreground">Рекомендованная пара исследования</dt><dd className="tabular-nums">{pair == null ? "Не сохранено" : `TP ${pair.tpPct}% / SL ${pair.slPct}%`}</dd></div>
@@ -329,6 +333,7 @@ function StudyDetailsDialog({ studyId, fields, meta, onClose }: { studyId: numbe
               <div><dt className="text-muted-foreground">Горизонт сделки, мин</dt><dd className="tabular-nums">{best.analytics.horizonMinutes === undefined ? "—" : String(best.analytics.horizonMinutes)}</dd></div>
             </dl>}
         </div>
+        </>}
       </div>}
       <div className="grid gap-2">
         <h4 className="font-medium">Динамика матожидания: ретроспектива и live</h4>
