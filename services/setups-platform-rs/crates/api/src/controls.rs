@@ -16,7 +16,10 @@ use setups_db::push::{
 use setups_db::{DbError, settings_get, settings_set};
 use setups_domain::{
     AlgorithmParams, SPIKE_ALGORITHM_ID, SPIKE_ALGORITHM_VERSION, SPIKE_DROP_ALGORITHM_ID,
-    SPIKE_DROP_ALGORITHM_VERSION, SpikeDropParams, SpikeParams,
+    SPIKE_DROP_ALGORITHM_VERSION, ResistanceShortParams, SpikeDropParams, SpikeParams,
+};
+use setups_domain::resistance::{
+    RESISTANCE_SHORT_ALGORITHM_ID, RESISTANCE_SHORT_ALGORITHM_VERSION, resistance_short_fields,
 };
 use setups_mdclient::MarketDataClient;
 use sqlx::postgres::PgPool;
@@ -51,7 +54,11 @@ fn guard(state: &ControlsState, headers: &HeaderMap, mutation: bool) -> Result<(
 }
 
 fn algorithm_fields(id: &str) -> Value {
-    setups_domain::algorithm_fields(id).expect("registered algorithm fields")
+    if id == RESISTANCE_SHORT_ALGORITHM_ID {
+        resistance_short_fields()
+    } else {
+        setups_domain::algorithm_fields(id).expect("registered algorithm fields")
+    }
 }
 
 /// Validation uses the exact module fields exposed to the UI, not a separate
@@ -60,7 +67,9 @@ pub fn optimization_descriptors(
     id: &str,
 ) -> Option<std::collections::BTreeMap<String, setups_optimizer::ParameterDescriptor>> {
     use setups_optimizer::{ParameterDescriptor, ParameterKind};
-    if !ALGORITHM_IDS.contains(&id) {
+    // Native boolean/TF-set fields never enter the legacy numeric optimizer,
+    // including after a separately approved registry activation.
+    if !matches!(id, SPIKE_ALGORITHM_ID | SPIKE_DROP_ALGORITHM_ID) {
         return None;
     }
     Some(
@@ -87,7 +96,13 @@ pub fn optimization_descriptors(
 }
 
 fn algorithm_identity(id: &str) -> (&'static str, &'static str, &'static str) {
-    if id == SPIKE_DROP_ALGORITHM_ID {
+    if id == RESISTANCE_SHORT_ALGORITHM_ID {
+        (
+            "Подход к сопротивлению",
+            RESISTANCE_SHORT_ALGORITHM_VERSION,
+            "Причинный SHORT у сопротивления: канонические закрытые high/low/close, общий расчёт для истории и live.",
+        )
+    } else if id == SPIKE_DROP_ALGORITHM_ID {
         (
             "Падение цены и всплеск оборота",
             SPIKE_DROP_ALGORITHM_VERSION,
@@ -104,18 +119,41 @@ fn algorithm_identity(id: &str) -> (&'static str, &'static str, &'static str) {
 
 fn algorithm_dto(id: &str, stored: Option<Value>) -> Value {
     let (name, version, description) = algorithm_identity(id);
-    let mut params = if id == SPIKE_DROP_ALGORITHM_ID {
+    let mut params = if id == RESISTANCE_SHORT_ALGORITHM_ID {
+        serde_json::to_value(ResistanceShortParams::default()).expect("typed native defaults")
+    } else if id == SPIKE_DROP_ALGORITHM_ID {
         serde_json::to_value(SpikeDropParams::default()).unwrap_or(Value::Null)
     } else {
         serde_json::to_value(SpikeParams::default()).unwrap_or(Value::Null)
     };
     if let Some(stored_params) = stored.as_ref().and_then(|value| value.get("params")) {
-        merge_objects(&mut params, stored_params);
+        if id == RESISTANCE_SHORT_ALGORITHM_ID {
+            // Metadata pointers address nested params; a partial pivot update
+            // must not remove defaults of its sibling coordinates.
+            fn overlay(base: &mut Value, value: &Value) {
+                if let (Some(base), Some(value)) = (base.as_object_mut(), value.as_object()) {
+                    for (key, value) in value {
+                        if let Some(current) = base.get_mut(key)
+                            && current.is_object() && value.is_object()
+                        {
+                            overlay(current, value);
+                        } else {
+                            base.insert(key.clone(), value.clone());
+                        }
+                    }
+                }
+            }
+            overlay(&mut params, stored_params);
+        } else {
+            merge_objects(&mut params, stored_params);
+        }
     }
-    let enabled = stored
-        .as_ref()
-        .and_then(|value| value.get("enabled"))
-        .is_none_or(|value| *value != Value::Bool(false));
+    let stored_enabled = stored.as_ref().and_then(|value| value.get("enabled"));
+    let enabled = if id == RESISTANCE_SHORT_ALGORITHM_ID {
+        stored_enabled == Some(&Value::Bool(true))
+    } else {
+        stored_enabled.is_none_or(|value| *value != Value::Bool(false))
+    };
     let external_name = stored
         .as_ref()
         .and_then(|value| value.get("externalName"))
@@ -260,22 +298,30 @@ struct AlgorithmUpdateBody {
 fn algorithm_update_value(id: &str, body: AlgorithmUpdateBody) -> Result<Value, &'static str> {
     let mut value = serde_json::Map::new();
     if let Some(raw) = body.params {
-        let params = if id == SPIKE_DROP_ALGORITHM_ID {
-            AlgorithmParams::SpikeDrop(
-                serde_json::from_value::<SpikeDropParams>(raw).map_err(|_| "invalid_body")?,
-            )
+        let params = if id == RESISTANCE_SHORT_ALGORITHM_ID {
+            // Serde default structs also accept sequences; the UI wire contract does not.
+            if !raw.is_object() || ["pivot", "imbalance", "divergence"].iter()
+                .any(|key| raw.get(*key).is_some_and(|value| !value.is_object())) {
+                return Err("invalid_body");
+            }
+            let params: ResistanceShortParams = serde_json::from_value(raw).map_err(|_| "invalid_body")?;
+            serde_json::to_value(params).map_err(|_| "invalid_body")?
         } else {
-            AlgorithmParams::Spike(
-                serde_json::from_value::<SpikeParams>(raw).map_err(|_| "invalid_body")?,
-            )
+            let params = if id == SPIKE_DROP_ALGORITHM_ID {
+                AlgorithmParams::SpikeDrop(
+                    serde_json::from_value::<SpikeDropParams>(raw).map_err(|_| "invalid_body")?,
+                )
+            } else {
+                AlgorithmParams::Spike(
+                    serde_json::from_value::<SpikeParams>(raw).map_err(|_| "invalid_body")?,
+                )
+            };
+            if let Some(error) = validate_algorithm_params(&params) {
+                return Err(error);
+            }
+            serde_json::to_value(params).map_err(|_| "invalid_body")?
         };
-        if let Some(error) = validate_algorithm_params(&params) {
-            return Err(error);
-        }
-        value.insert(
-            "params".into(),
-            serde_json::to_value(params).map_err(|_| "invalid_body")?,
-        );
+        value.insert("params".into(), params);
     }
     if let Some(enabled) = body.enabled {
         value.insert("enabled".into(), json!(enabled));
@@ -1315,6 +1361,179 @@ mod tests {
         let defaults = serde_json::to_value(SpikeParams::default()).unwrap();
         assert_eq!(dto["params"]["windowMinutes"], defaults["windowMinutes"]);
         assert_eq!(dto["enabled"], json!(false));
+    }
+
+    #[test]
+    fn native_controls_dto_uses_all_domain_fields_and_defaults() {
+        let dto = algorithm_dto(RESISTANCE_SHORT_ALGORITHM_ID, None);
+        assert_eq!(dto["id"], RESISTANCE_SHORT_ALGORITHM_ID);
+        assert_eq!(dto["version"], RESISTANCE_SHORT_ALGORITHM_VERSION);
+        assert_eq!(dto["params"], json!(ResistanceShortParams::default()));
+        assert_eq!(dto["fields"], resistance_short_fields());
+        assert_eq!(dto["enabled"], false);
+        assert_eq!(dto["externalName"], dto["name"]);
+        for legacy_key in ["priceGrowthPct", "priceDropPct", "volumeMultiplier", "baselineLongDays"] {
+            assert!(dto["params"].get(legacy_key).is_none());
+        }
+        let expected = [
+            ("approachDistancePct", "/approachDistancePct"),
+            ("minScore", "/minScore"),
+            ("cooldownMinutes", "/cooldownMinutes"),
+            ("requireDivergence", "/requireDivergence"),
+            ("pivot.leftMinutes", "/pivot/leftMinutes"),
+            ("pivot.rightMinutes", "/pivot/rightMinutes"),
+            ("pivot.confirmationMinutes", "/pivot/confirmationMinutes"),
+            ("imbalance.timeframes", "/imbalance/timeframes"),
+            ("imbalance.minWidthPercent", "/imbalance/minWidthPercent"),
+            ("divergenceTimeframes", "/divergenceTimeframes"),
+            ("divergence.length", "/divergence/length"),
+            ("divergence.leftBars", "/divergence/leftBars"),
+            ("divergence.rightBars", "/divergence/rightBars"),
+            ("divergence.maxLag", "/divergence/maxLag"),
+            ("divergence.maxDistance", "/divergence/maxDistance"),
+            ("divergence.minMultiplicity", "/divergence/minMultiplicity"),
+        ];
+        let fields = dto["fields"].as_array().unwrap();
+        assert_eq!(fields.len(), expected.len());
+        let mut keys = HashSet::new();
+        for (field, (key, pointer)) in fields.iter().zip(expected) {
+            assert_eq!(field["key"], key);
+            assert_eq!(field["pointer"], pointer);
+            assert!(keys.insert(key));
+            assert_eq!(dto["params"].pointer(pointer), Some(&field["default"]));
+            assert!(field["optimization"]["values"].is_array());
+        }
+    }
+
+    #[test]
+    fn native_controls_partial_dto_preserves_nested_defaults_and_alias() {
+        let defaults = json!(ResistanceShortParams::default());
+        let dto = algorithm_dto(RESISTANCE_SHORT_ALGORITHM_ID, Some(json!({
+            "externalName":"Native alias", "enabled":true,
+            "params":{"pivot":{"leftMinutes":30},"requireDivergence":false},
+        })));
+        assert_eq!(dto["params"]["pivot"]["leftMinutes"], 30);
+        assert_eq!(dto["params"]["pivot"]["rightMinutes"], defaults["pivot"]["rightMinutes"]);
+        assert_eq!(dto["params"]["pivot"]["confirmationMinutes"], defaults["pivot"]["confirmationMinutes"]);
+        assert_eq!(dto["params"]["requireDivergence"], false);
+        assert_eq!(dto["enabled"], true);
+        assert_eq!(dto["externalName"], "Native alias");
+        assert_ne!(dto["name"], dto["externalName"]);
+        serde_json::from_value::<ResistanceShortParams>(dto["params"].clone()).unwrap();
+    }
+
+    #[test]
+    fn native_controls_updates_preserve_boolean_and_tf_set_wire_types() {
+        for require in [false, true] {
+            let body = serde_json::from_value(json!({"enabled":true,"params":{
+                "requireDivergence":require,
+                "pivot":{"leftMinutes":30},
+                "imbalance":{"timeframes":["2h","15m"],"minWidthPercent":0.5},
+                "divergenceTimeframes":["1M","2m"],
+            }})).unwrap();
+            let saved = algorithm_update_value(RESISTANCE_SHORT_ALGORITHM_ID, body).unwrap();
+            assert_eq!(saved["params"]["requireDivergence"], json!(require));
+            assert!(saved["params"]["approachDistancePct"].is_number());
+            assert_eq!(saved["params"]["imbalance"]["timeframes"], json!(["15m","2h"]));
+            assert_eq!(saved["params"]["divergenceTimeframes"], json!(["2m","1M"]));
+            let typed: ResistanceShortParams = serde_json::from_value(saved["params"].clone()).unwrap();
+            assert_eq!(saved["params"], json!(typed));
+            assert!(saved.get("externalName").is_none());
+            assert_eq!(algorithm_dto(RESISTANCE_SHORT_ALGORITHM_ID, Some(saved))["params"], json!(typed));
+        }
+        let renamed = serde_json::from_value(json!({"externalName":"  Native alias  "})).unwrap();
+        assert_eq!(algorithm_update_value(RESISTANCE_SHORT_ALGORITHM_ID, renamed), Ok(json!({"externalName":"Native alias"})));
+    }
+
+    #[test]
+    fn native_controls_metadata_boolean_and_tf_subsets_match_typed_validation() {
+        let metadata = algorithm_fields(RESISTANCE_SHORT_ALGORITHM_ID);
+        let fields = metadata.as_array().unwrap();
+        let boolean = fields.iter().find(|f| f["key"] == "requireDivergence").unwrap();
+        assert_eq!(boolean["type"], "boolean");
+        assert_eq!(boolean["wireType"], "boolean");
+        assert_eq!(boolean["options"], json!([false,true]));
+        for (key, pointer) in [
+            ("imbalance.timeframes", "/imbalance/timeframes"),
+            ("divergenceTimeframes", "/divergenceTimeframes"),
+        ] {
+            let field = fields.iter().find(|f| f["key"] == key).unwrap();
+            assert_eq!(field["type"], "timeframe_set");
+            assert_eq!(field["wireType"], "array");
+            assert_eq!(field["minItems"], 1);
+            assert_eq!(field["uniqueItems"], true);
+            let options = field["options"].as_array().unwrap();
+            assert!(!options.is_empty());
+            assert_eq!(field["maxItems"], json!(options.len()));
+            for timeframe in setups_domain::resistance::ResistanceTimeframe::ALL {
+                let option = json!(timeframe);
+                let mut params = json!(ResistanceShortParams::default());
+                *params.pointer_mut(pointer).unwrap() = json!([option]);
+                let body = serde_json::from_value(json!({"params":params})).unwrap();
+                assert_eq!(algorithm_update_value(RESISTANCE_SHORT_ALGORITHM_ID, body).is_ok(), options.contains(&option), "metadata/typed validation differ for {key} {option}");
+            }
+        }
+    }
+
+    #[test]
+    fn native_controls_reject_invalid_typed_updates_atomically() {
+        for params in [
+            json!(false), json!([]), json!({"unknown":1}),
+            json!({"pivot":[]}), json!({"pivot":[1,1,1]}),
+            json!({"imbalance":[]}), json!({"divergence":[]}),
+            json!({"approachDistancePct":0}), json!({"approachDistancePct":"1"}),
+            json!({"minScore":0}), json!({"minScore":1.5}),
+            json!({"cooldownMinutes":10081}),
+            json!({"requireDivergence":0}), json!({"requireDivergence":"false"}),
+            json!({"pivot":{"leftMinutes":0}}), json!({"pivot":{"confirmationMinutes":1441}}),
+            json!({"pivot.leftMinutes":30}),
+            json!({"imbalance":{"timeframes":[]}}), json!({"imbalance":{"timeframes":["1m"]}}),
+            json!({"imbalance":{"timeframes":["15m","15m"]}}),
+            json!({"divergenceTimeframes":[]}), json!({"divergenceTimeframes":["3m"]}),
+            json!({"divergence":{"leftBars":0}}), json!({"divergence":{"maxLag":9}}),
+            json!({"divergence":{"minMultiplicity":33}}),
+        ] {
+            let body = serde_json::from_value(json!({"params":params,"enabled":true,"externalName":"Do not partially save"})).unwrap();
+            assert_eq!(algorithm_update_value(RESISTANCE_SHORT_ALGORITHM_ID, body), Err("invalid_body"), "accepted {params}");
+        }
+    }
+
+    #[test]
+    fn native_controls_do_not_enter_legacy_numeric_descriptors() {
+        assert_eq!(ALGORITHM_IDS, [SPIKE_ALGORITHM_ID, SPIKE_DROP_ALGORITHM_ID]);
+        assert!(optimization_descriptors(RESISTANCE_SHORT_ALGORITHM_ID).is_none());
+        assert!(optimization_descriptors("unknown").is_none());
+        for id in ALGORITHM_IDS {
+            let descriptors = optimization_descriptors(id).unwrap();
+            let fields = algorithm_fields(id);
+            assert_eq!(descriptors.len(), fields.as_array().unwrap().len());
+            for field in fields.as_array().unwrap() {
+                let descriptor = &descriptors[field["key"].as_str().unwrap()];
+                assert_eq!(descriptor.min, field["min"]);
+                assert_eq!(descriptor.max, field["max"]);
+            }
+            assert_eq!(algorithm_dto(id, None)["enabled"], true);
+        }
+    }
+
+    #[tokio::test]
+    async fn native_controls_remain_http_gated_before_registry_activation() {
+        use axum::{body::Body, http::Request};
+        use sqlx::postgres::PgPoolOptions;
+        use tower::ServiceExt;
+
+        let pool = PgPoolOptions::new().max_connections(1).connect_lazy("postgresql://fixture@127.0.0.1:1/unused_test").unwrap();
+        assert!(get_algorithm(&pool, RESISTANCE_SHORT_ALGORITHM_ID).await.unwrap().is_none());
+        let app = controls_router(Arc::new(ControlsState {
+            pool:pool.clone(), auth:Arc::new(SessionAuth::new(&["native-controls-test".into()])),
+            market_url:"http://127.0.0.1:1".into(), market_key:"unused".into(),
+        }));
+        let response = app.oneshot(Request::builder().method("PUT")
+            .uri(format!("/v1/algorithms/{RESISTANCE_SHORT_ALGORITHM_ID}"))
+            .header("x-api-key","native-controls-test").header("content-type","application/json")
+            .body(Body::from(json!({"params":ResistanceShortParams::default(),"enabled":true}).to_string())).unwrap()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        pool.close().await;
     }
 
     #[test]
