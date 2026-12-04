@@ -1,6 +1,6 @@
 import { cleanup, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { afterEach, expect, it } from "vitest";
+import { afterEach, expect, it, vi } from "vitest";
 import { RefreshCw } from "lucide-react";
 import { InfoNote } from "./info-note";
 import { IconButton } from "./icon-button";
@@ -39,6 +39,21 @@ it("supports keyboard focus, touch clicks and cleans up its portal on unmount", 
   expect(screen.queryByRole("tooltip")).not.toBeInTheDocument();
 });
 
+it("dismisses before a parent's document capture listener and releases Escape after closing", async () => {
+  const dismiss = vi.fn();
+  document.addEventListener("keydown", dismiss, true);
+  try {
+    const user = userEvent.setup();
+    render(<InfoNote label="Справка">Подробности</InfoNote>);
+    await user.click(screen.getByRole("button", { name: "Справка" }));
+    await user.keyboard("{Escape}");
+    expect(screen.queryByRole("tooltip")).not.toBeInTheDocument();
+    expect(dismiss).not.toHaveBeenCalled();
+    await user.keyboard("{Escape}");
+    expect(dismiss).toHaveBeenCalledTimes(1);
+  } finally { document.removeEventListener("keydown", dismiss, true); }
+});
+
 it("keeps an icon action named without visible text", async () => {
   render(<IconButton label="Обновить статус" icon={RefreshCw} />);
   const button = screen.getByRole("button", { name: "Обновить статус" });
@@ -46,6 +61,15 @@ it("keeps an icon action named without visible text", async () => {
   expect(button.textContent).toBe("");
   await userEvent.hover(button);
   expect(screen.getByRole("tooltip")).toHaveTextContent("Обновить статус");
+});
+
+it("places an upward tooltip above the trigger rather than over its click target", async () => {
+  render(<IconButton label="Настроить" icon={RefreshCw} />);
+  const button = screen.getByRole("button", { name: "Настроить" });
+  vi.spyOn(button.parentElement!, "getBoundingClientRect").mockReturnValue(new DOMRect(100, window.innerHeight - 40, 36, 36));
+  await userEvent.hover(button);
+  expect(screen.getByRole("tooltip")).toHaveClass("bottom-[var(--tooltip-offset)]");
+  expect(screen.getByRole("tooltip").style.getPropertyValue("--tooltip-offset")).toBe("48px");
 });
 
 it("animates only explicitly pending icon actions without leaking the option into DOM attributes", () => {

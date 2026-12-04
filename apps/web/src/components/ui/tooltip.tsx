@@ -13,7 +13,10 @@ export function Tooltip({ content, children }: { content: ReactNode; children: R
   function show() {
     cancelClose();
     const rect = trigger.current?.getBoundingClientRect();
-    if (rect) setPosition({ left: Math.max(12, Math.min(rect.left, window.innerWidth - 332)), top: rect.bottom + 8, above: window.innerHeight - rect.bottom < 160 });
+    if (rect) {
+      const above = window.innerHeight - rect.bottom < 160;
+      setPosition({ left: Math.max(12, Math.min(rect.left, window.innerWidth - 332)), top: (above ? rect.top : rect.bottom) + 8, above });
+    }
   }
   function hide() { cancelClose(); setPosition(null); }
   function leave() { cancelClose(); timer.current = setTimeout(() => setPosition(null), 120); }
@@ -28,10 +31,11 @@ export function Tooltip({ content, children }: { content: ReactNode; children: R
     };
     const visibility = new MutationObserver(() => { if (trigger.current?.closest('[hidden], [aria-hidden="true"]')) close(); });
     visibility.observe(document.body, { subtree: true, attributes: true, attributeFilter: ["hidden", "aria-hidden"] });
-    document.addEventListener("keydown", key, true);
+    // Handle Escape before a parent dialog's document-level dismiss listener.
+    window.addEventListener("keydown", key, true);
     document.addEventListener("pointerdown", outside);
     window.addEventListener("resize", close);
-    return () => { visibility.disconnect(); document.removeEventListener("keydown", key, true); document.removeEventListener("pointerdown", outside); window.removeEventListener("resize", close); };
+    return () => { visibility.disconnect(); window.removeEventListener("keydown", key, true); document.removeEventListener("pointerdown", outside); window.removeEventListener("resize", close); };
   }, [open]);
   return <span ref={trigger} data-slot="tooltip-trigger" className="inline-flex min-w-0 align-middle" onMouseEnter={show} onMouseLeave={leave} onBlur={(event) => {
     if (!event.currentTarget.contains(event.relatedTarget) && !popup.current?.contains(event.relatedTarget)) hide();

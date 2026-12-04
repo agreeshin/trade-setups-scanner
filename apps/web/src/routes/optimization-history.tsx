@@ -185,7 +185,7 @@ export function OptimizationHistory({ id, algorithmId, algorithmName, controller
     {error && <Alert variant="destructive" role="alert">{error}<Button type="button" variant="outline" onClick={() => setRetry((value) => value + 1)}>Повторить загрузку истории</Button></Alert>}
     {actions && <div className="flex min-w-0 flex-wrap items-start justify-between gap-3">{actions}<StudyActualContinuousControls algorithmId={algorithmId} active={active && controller.ready} onChanged={() => refreshPage.current()} /></div>}
     {/* Reserve 20 h-13 rows plus a header outside the table; real rows never inherit its height. */}
-    <div className={pageSize === 20 ? "min-h-[68.25rem] overflow-x-auto" : "overflow-x-auto"}>
+    <div className={pageSize === 20 ? "relative min-h-[68.25rem] overflow-x-auto" : "relative overflow-x-auto"}>
       <Table aria-label={`Исследования · ${algorithmName}`} aria-busy={fetching || placeholders} className="table-auto">
         <TableHeader><TableRow>{headers.map((lines, index) => <TableHead key={index} aria-label={lines.join(" ")} className={index === headers.length - 1 ? "w-px px-2 pr-0" : "px-2"}>{lines.map((line) => <span key={line} className="block whitespace-nowrap">{line}</span>)}</TableHead>)}</TableRow></TableHeader>
         <TableBody className="[&_td]:px-2 [&_td]:py-1.5 [&_td]:align-middle [&_td:last-child]:pr-0">{placeholders ? <TableSkeletonRows rows={pageSize} columns={headers.length} /> : <>

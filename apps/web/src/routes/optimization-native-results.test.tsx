@@ -55,6 +55,27 @@ it("keeps a native no-winner result unavailable instead of inventing a zero scor
   expect(screen.queryByText(/NaN|undefined/)).not.toBeInTheDocument();
 });
 
+it("renders the native original selected pair independently of the objective score and forecast-best pair", async () => {
+  const saved = { ...resistanceContinuousStudy,
+    recommendedPair: { tpPct: 4, slPct: 2, meanR: -0.75, forecastR: 0.91, decisionR: 0.2468, adaptiveAccepted: true },
+    forecastBest: { tpPct: 14, slPct: 6, forecastR: 1.23, meanR: 0.2 } };
+  const fetch = vi.fn().mockResolvedValue(new Response(JSON.stringify(saved)));
+  vi.stubGlobal("fetch", fetch);
+  const study = await getOptimizationStudy(61, new AbortController().signal);
+  render(<OptimizationResults study={study} algorithm={resistanceAlgorithm} controller={controller} />);
+  expect(screen.getByText("Лучший score: 0.28 R")).toBeInTheDocument();
+  const pair = within(screen.getByRole("region", { name: "Рекомендованная пара" }));
+  expect(pair.getByText("4% / 2%")).toBeInTheDocument();
+  expect(pair.getByText("-0.75 R")).toBeInTheDocument();
+  expect(pair.getByText("0.91 R")).toBeInTheDocument();
+  expect(pair.getByText("0.25 R")).toBeInTheDocument();
+  expect(pair.queryByText("14% / 6%")).not.toBeInTheDocument();
+  expect(pair.getByText(/Это не статус текущего профиля/)).toBeInTheDocument();
+  expect(screen.queryByText(/Допуск post-chain и применение в live здесь не подтверждены/)).not.toBeInTheDocument();
+  expect(study).toEqual(saved);
+  expect(fetch).toHaveBeenCalledTimes(1);
+});
+
 it.each([false, true])("renders native Manual's public projection and original provenance without writes (partial=%s)", async (partial) => {
   const saved = structuredClone(resistanceManualStudy);
   const wire = { ...saved, status: partial ? "cancelled" : "completed",

@@ -122,6 +122,24 @@ export function ManualStudyActions({ study, controller, compact = false }: { stu
   </div>;
 }
 
+function SavedRecommendedPair({ study }: { study: OptimizationStudy }) {
+  const recommended = study.recommendedPair;
+  const risk = (value: number | null | undefined) => value != null && Number.isFinite(value) ? `${expectancyFormatter.format(value)} R` : "—";
+  return <section aria-label="Рекомендованная пара" className="grid gap-2">
+    <div className="flex flex-wrap items-center gap-2"><h4 className="font-medium">Рекомендованная пара</h4><InfoNote label="О рекомендованной паре">Сохранённый selectedCell исходного исследования, не текущий профиль и не максимум forecast. После допуска именно эти TP/SL передаются в Telegram, а среднее этой пары — в заголовок PNG. Decision R — значение выбранного objective, не robust rank и не score всей матрицы.</InfoNote></div>
+    {recommended == null ? <p className="text-sm text-muted-foreground">Сохранённая рекомендованная пара недоступна. История не пересчитывается, лучшая forecast-пара не подставляется.</p> : <>
+      <dl className="grid gap-2 text-sm sm:grid-cols-2">
+        <div><dt className="text-muted-foreground">TP / SL</dt><dd>{recommended.tpPct}% / {recommended.slPct}%</dd></div>
+        <div><dt className="text-muted-foreground">Среднее МО пары за период</dt><dd>{risk(recommended.meanR)}</dd></div>
+        <div><dt className="text-muted-foreground">Чистый прогноз МО пары</dt><dd>{risk(recommended.forecastR)}</dd></div>
+        <div><dt className="text-muted-foreground">Decision R выбранного objective</dt><dd>{risk(recommended.decisionR)}</dd></div>
+      </dl>
+      <p className="text-xs text-muted-foreground">Источник: selectedCell исследования #{study.id}{study.continuousGenerationId != null ? ` · исходное поколение #${study.continuousGenerationId}` : ""}. Отсутствующие сохранённые метрики — «—».</p>
+      <p className="text-xs text-muted-foreground">{recommended.adaptiveAccepted === true ? "Принята для adaptive handoff исходного поколения. Это не статус текущего профиля." : recommended.adaptiveAccepted === false ? "Не принята для adaptive handoff: выбранная пара не означает применение в live." : "Допуск в adaptive handoff не подтверждён сохранёнными данными."}</p>
+    </>}
+  </section>;
+}
+
 export function ResistanceContinuousResults({ study, result }: { study: OptimizationStudy; result: ResistanceContinuousResult }) {
   const { spec } = study;
   const best = result.best;
@@ -130,7 +148,7 @@ export function ResistanceContinuousResults({ study, result }: { study: Optimiza
   const risk = (value: number | null | undefined) => value != null && Number.isFinite(value) ? `${expectancyFormatter.format(value)} R` : "Не сохранено";
   return <section aria-label="Сохранённый native-результат" className="grid min-w-0 gap-4">
     <div className="flex flex-wrap items-center gap-2"><h3 className="font-semibold">Результат native-поиска</h3><Badge>{result.format}</Badge></div>
-    <p className="text-sm">Сохранённый результат поиска. Допуск post-chain и применение в live здесь не подтверждены. Legacy-рекомендации и выводы не синтезируются.</p>
+    <p className="text-sm">Сохранённый результат поиска. {study.recommendedPair == null ? "Допуск post-chain и применение в live здесь не подтверждены. Legacy-рекомендации и выводы не синтезируются." : "Сохранённая рекомендация относится к исходному исследованию и не подтверждает текущий статус live."}</p>
     <dl className="grid gap-2 text-sm sm:grid-cols-2">
       <div><dt className="text-muted-foreground">Завершено trials / бюджет</dt><dd>{progress.committed_trials} / {spec.maxTrials}</dd></div>
       <div><dt className="text-muted-foreground">Оценимых кандидатов</dt><dd>{progress.scorable_trials}</dd></div>
@@ -150,9 +168,10 @@ export function ResistanceContinuousResults({ study, result }: { study: Optimiza
         <div><dt className="text-muted-foreground">Пригодных сетапов</dt><dd>{best.eligible_setup_count}</dd></div>
         <div><dt className="text-muted-foreground">Индекс кандидата / ID</dt><dd className="break-all">{best.trial.trial_index} / {best.trial.candidate_id}</dd></div>
       </dl>
+      {study.recommendedPair != null && <SavedRecommendedPair study={study} />}
       <section aria-label="Параметры native-кандидата" className="grid gap-2">
         <h4 className="font-medium">Полные параметры алгоритма</h4>
-        <dl className="grid gap-2 text-sm sm:grid-cols-2">{Object.entries(best.trial.params).map(([key, value]) => <div key={key} className="break-words"><dt className="text-muted-foreground">{parameterLabels[key] ?? key}</dt><dd>{formatParameter(value)}</dd></div>)}</dl>
+        <dl className="grid gap-2 text-sm sm:grid-cols-2">{Object.entries(best.trial.params).map(([key, value]) => <div key={key} className="min-w-0 break-words"><dt className="text-muted-foreground">{parameterLabels[key] ?? key}</dt><dd>{formatParameter(value)}</dd></div>)}</dl>
         <h4 className="font-medium">Сохранённые настройки аналитики кандидата</h4>
         <dl className="grid gap-2 text-sm sm:grid-cols-2">{Object.entries(best.trial.analytics).map(([key, value]) => <div key={key}><dt className="text-muted-foreground">{analyticsLabels[key] ?? key}</dt><dd>{String(key === "clusterGapMinutes" && typeof value === "number" ? value / 60 : value)}</dd></div>)}</dl>
       </section>
@@ -182,8 +201,6 @@ function LegacyOptimizationResults({ study, algorithm, controller, onNew, result
   const progress = optimizationProgress(study);
   const best = result?.best;
   const pair = study.forecastBest;
-  const recommended = study.recommendedPair;
-  const risk = (value: number | null | undefined) => value != null && Number.isFinite(value) ? `${expectancyFormatter.format(value)} R` : "—";
   const mode = best?.trendMode ?? spec.trendMode ?? "mean";
   const blend = mode === "blend";
   const forecast = mode !== "mean";
@@ -228,19 +245,7 @@ function LegacyOptimizationResults({ study, algorithm, controller, onNew, result
       <div className="flex flex-wrap items-center gap-2"><h3 className="font-semibold">Лучший score: {expectancyFormatter.format(best.score)} R</h3>
       <InfoNote label="О лучшем score">{best.partial ? "Частичный итог остановленного исследования." : "Лучший полностью проверенный кандидат в пределах бюджета."} Это не доказанный глобальный оптимум. Score — равное среднее {blend ? "blend R" : forecast ? "прогноза R" : "R"} всех выбранных TP×SL-ячеек, а не выбор лучшей TP/SL-пары.</InfoNote></div>
       {forecast && <p className="text-sm">{blend ? `Выбор по смеси среднего и прогноза (${blendLabel}).` : recipe?.method === "decayed_probability" ? "Выбор по вероятностному прогнозу TP с памятью." : "Выбор по прогнозу тренда."} Среднее всей матрицы за период: {best.meanScore == null ? "Не сохранено" : `${expectancyFormatter.format(best.meanScore)} R`}.{!blend && " Прогноз не является средним за период; ретроспективная оценка не доказывает качество будущих сделок."}</p>}
-      <section aria-label="Рекомендованная пара" className="grid gap-2">
-        <div className="flex flex-wrap items-center gap-2"><h4 className="font-medium">Рекомендованная пара</h4><InfoNote label="О рекомендованной паре">Сохранённый selectedCell исходного исследования, не текущий профиль и не максимум forecast. После допуска именно эти TP/SL передаются в Telegram, а среднее этой пары — в заголовок PNG. Decision R — значение выбранного objective, не robust rank и не score всей матрицы.</InfoNote></div>
-        {recommended == null ? <p className="text-sm text-muted-foreground">Сохранённая рекомендованная пара недоступна. История не пересчитывается, лучшая forecast-пара не подставляется.</p> : <>
-          <dl className="grid gap-2 text-sm sm:grid-cols-2">
-            <div><dt className="text-muted-foreground">TP / SL</dt><dd>{recommended.tpPct}% / {recommended.slPct}%</dd></div>
-            <div><dt className="text-muted-foreground">Среднее МО пары за период</dt><dd>{risk(recommended.meanR)}</dd></div>
-            <div><dt className="text-muted-foreground">Чистый прогноз МО пары</dt><dd>{risk(recommended.forecastR)}</dd></div>
-            <div><dt className="text-muted-foreground">Decision R выбранного objective</dt><dd>{risk(recommended.decisionR)}</dd></div>
-          </dl>
-          <p className="text-xs text-muted-foreground">Источник: selectedCell исследования #{study.id}{study.continuousGenerationId != null ? ` · исходное поколение #${study.continuousGenerationId}` : ""}. Отсутствующие сохранённые метрики — «—».</p>
-          <p className="text-xs text-muted-foreground">{recommended.adaptiveAccepted === true ? "Принята для adaptive handoff исходного поколения. Это не статус текущего профиля." : recommended.adaptiveAccepted === false ? "Не принята для adaptive handoff: выбранная пара не означает применение в live." : "Допуск в adaptive handoff не подтверждён сохранёнными данными."}</p>
-        </>}
-      </section>
+      <SavedRecommendedPair study={study} />
       <section aria-label="Лучшая forecast-пара" className="grid gap-2">
         <div className="flex flex-wrap items-center gap-2"><h4 className="font-medium">Лучшая forecast-пара</h4><InfoNote label="О лучшей forecast-паре">Максимальный чистый прогноз ячейки сохранённого победителя, не score всей матрицы. Среднее и TP/SL относятся к этой же ячейке.</InfoNote></div>
         <p className="text-xs text-muted-foreground">Сравнительный максимум чистого F, не рекомендация: TP/SL и среднее могут отличаться от рекомендованной пары.</p>
@@ -256,7 +261,7 @@ function LegacyOptimizationResults({ study, algorithm, controller, onNew, result
         <dl className="grid gap-2 text-sm sm:grid-cols-2">{Object.entries(best.params).map(([key, value]) => {
           const field = algorithm.fields.find((item) => item.key === key);
           const label = field ? `${field.label} (${field.unit})` : parameterLabels[key] ?? key;
-          return <div key={key} className="break-words"><dt className="text-muted-foreground">{label}</dt><dd>{formatParameter(value)}</dd></div>;
+          return <div key={key} className="min-w-0 break-words"><dt className="text-muted-foreground">{label}</dt><dd>{formatParameter(value)}</dd></div>;
         })}</dl>
         <h4 className="font-medium">Эффективная аналитика</h4>
         <dl className="grid gap-2 text-sm sm:grid-cols-2">{Object.entries({ ...best.analytics, setupMaturity: best.analytics.clusterEnabled ? spec.setupMaturity : null, horizonMinutes: spec.horizonMinutes }).map(([key, value]) => <div key={key}><dt className="text-muted-foreground">{analyticsLabels[key] ?? key}</dt><dd>{String(key === "clusterGapMinutes" && typeof value === "number" ? value / 60 : value)}</dd></div>)}</dl>
