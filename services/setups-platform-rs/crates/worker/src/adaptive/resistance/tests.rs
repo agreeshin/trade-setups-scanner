@@ -1,0 +1,455 @@
+use super::*;
+use futures::FutureExt;
+use setups_mdclient::TailReadGuard;
+use setups_optimizer as core;
+use setups_replay::{OhlcBarDto, OhlcPage, OhlcSourceQuery};
+use sqlx::{Connection, Row};
+use std::sync::Mutex;
+
+struct Feed {
+    end: i64,
+    revision: i64,
+    changes: Vec<(i64, i64, i64)>,
+    unknown: bool,
+    invalid: bool,
+    reads: usize,
+    quiet: bool,
+}
+struct Source(Mutex<Feed>, i64);
+impl Source {
+    fn new(base: i64) -> Self {
+        Self(
+            Mutex::new(Feed {
+                end: 60,
+                revision: 0,
+                changes: Vec::new(),
+                unknown: false,
+                invalid: false,
+                reads: 0,
+                quiet: false,
+            }),
+            base,
+        )
+    }
+    fn append(&self, end: i64) {
+        let mut f = self.0.lock().unwrap();
+        let from = f.end;
+        assert!(end > from && end <= 92);
+        f.end = end;
+        f.revision += 1;
+        let revision = f.revision;
+        assert!(f.changes.len() < 8);
+        f.changes
+            .push((revision, self.1 + from * 60, self.1 + end * 60));
+    }
+}
+impl OhlcSource for Source {
+    async fn read(&self, q: &OhlcSourceQuery) -> Result<OhlcPage, String> {
+        let mut f = self.0.lock().unwrap();
+        f.reads += 1;
+        assert!(f.reads <= 32);
+        assert!(q.limit.is_some_and(|v| v <= 1000));
+        let bars = (0..f.end)
+            .filter(|m| self.1 + m * 60 >= q.from_unix && self.1 + m * 60 < q.to_unix)
+            .map(|m| {
+                let close = if f.quiet && (80..91).contains(&m) {
+                    "1"
+                } else {
+                    "100"
+                };
+                serde_json::from_value::<OhlcBarDto>(
+                    json!({"openTimeUnix":self.1+m*60,"closeTimeUnix":self.1+(m+1)*60,
+                "high":if m==1 {"200"}else{close},"low":close,"close":close}),
+                )
+                .unwrap()
+            })
+            .collect();
+        Ok(OhlcPage {
+            bars,
+            next_cursor_unix: None,
+        })
+    }
+}
+impl VerifiedSource for Source {
+    async fn observe(&self, q: &TailReadGuardQuery, _cutoff: i64) -> Result<Observation, Error> {
+        let f = self.0.lock().unwrap();
+        let status = if f.unknown {
+            TailReadGuardStatus::Unknown
+        } else if f.invalid {
+            TailReadGuardStatus::Invalid
+        } else if let Some(previous) = &q.previous {
+            if previous.epoch != "adaptive-fixture"
+                || f.changes.iter().any(|(r, from, to)| {
+                    *r > previous.revision.parse::<i64>().unwrap()
+                        && *from < q.to_unix
+                        && *to > q.from_unix
+                })
+            {
+                TailReadGuardStatus::Invalid
+            } else {
+                TailReadGuardStatus::Valid
+            }
+        } else {
+            TailReadGuardStatus::Unknown
+        };
+        Ok(Observation {
+            instrument_id: q.instrument_id,
+            earliest_open: Some(self.1),
+            guard: TailReadGuard {
+                status,
+                token: Some(TailReadToken {
+                    epoch: "adaptive-fixture".into(),
+                    revision: f.revision.to_string(),
+                }),
+            },
+        })
+    }
+}
+fn scope(other: &str) -> Vec<core::StudyInstrument> {
+    vec![
+        core::StudyInstrument {
+            exchange: "bybit".into(),
+            category: "linear".into(),
+            symbol: "TEST".into(),
+        },
+        core::StudyInstrument {
+            exchange: "bybit".into(),
+            category: "linear".into(),
+            symbol: other.into(),
+        },
+    ]
+}
+fn params() -> setups_domain::ResistanceShortParams {
+    serde_json::from_value(json!({"approachDistancePct":100,"minScore":1,"cooldownMinutes":5,"requireDivergence":false,
+    "pivot":{"leftMinutes":1,"rightMinutes":1,"confirmationMinutes":1},"imbalance":{"timeframes":["15m"],"minWidthPercent":10000}})).unwrap()
+}
+// Genuine native search -> frozen raw replay -> analytics. Test acceptance is
+// not a handwritten winner, legacy recommendation, or live revalidation.
+fn science(slot: i64, other: &str, cluster: bool, base: i64) -> (Value, Value) {
+    let instruments = scope(other);
+    let now = chrono::Utc::now().timestamp_millis();
+    let input = core::ResistanceStudyInput {
+        snapshot_hash: "fixture-native-science".into(),
+        captured_at: chrono::Utc::now().to_rfc3339(),
+        instruments: instruments
+            .iter()
+            .enumerate()
+            .map(|(i, instrument)| {
+                let bars: Vec<_> = (0..60)
+                    .map(|m| {
+                        let quiet = cluster && (30..50).contains(&m);
+                        let close = if quiet { "1" } else { "100" };
+                        core::ResistanceInputBar {
+                            open_time_unix: base + m * 60,
+                            high: if m == 1 { "200" } else { close }.into(),
+                            low: if quiet { "1" } else { "98" }.into(),
+                            close: close.into(),
+                        }
+                    })
+                    .collect();
+                let candles = (50..60)
+                    .map(|m| setups_analytics::OhlcCandle {
+                        open_time_unix: base + m * 60,
+                        open: 100.0,
+                        high: 100.0,
+                        low: 98.0,
+                        close: 100.0,
+                    })
+                    .collect();
+                core::ResistanceInstrumentInput {
+                    source: core::ResistanceSourceDescriptor {
+                        instrument: instrument.clone(),
+                        instrument_id: i as i64 + 1,
+                        source: "saved-canonical-1m-v1".into(),
+                        canonical_start_unix: base,
+                        through_unix: base + 3600,
+                        observation_cutoff: base + 3600,
+                        read_epoch: "scientific-fixture".into(),
+                        read_revision: "0".into(),
+                    },
+                    bars,
+                    candles,
+                }
+            })
+            .collect(),
+    };
+    let spec = core::ResistanceNativeStudySpec {
+        plan: core::ResistanceBatchPlan {
+            base: params(),
+            search: serde_json::from_value(json!({})).unwrap(),
+        },
+        options: core::ResistanceBatchOptions {
+            run_id: format!("fixture-study/{slot}/{other}"),
+            from_unix: base + 3000,
+            to_unix: base + 3600,
+            bootstrap: ResistanceBootstrap::CausalWarmup {
+                emission_floor: base + 3000,
+            },
+        },
+        research: core::ResistanceResearchSpec {
+            analytics: core::AnalyticsParams {
+                cluster_enabled: cluster,
+                cluster_gap_minutes: 10,
+                ..Default::default()
+            },
+            setup_maturity: 0.0,
+            tp_levels: vec![1.0],
+            sl_levels: vec![1.0],
+            horizon_minutes: 1,
+            min_closed_per_cell: 1,
+            required_setup_count: 0,
+        },
+        objective: core::ResistanceResearchObjective {
+            observation_cutoff: Some(base + 3600),
+            min_mean_expectancy: -2.0,
+            ..Default::default()
+        },
+        analytics_search: Default::default(),
+        profile: core::ResistanceAdmittedFrequencyProfile {
+            profile_id: slot.to_string(),
+            min_setups_per_day: 0.0,
+            duration_seconds: 600,
+            required_setup_count: Some(0),
+        },
+        seed: 42,
+        max_trials: 1,
+        packet_size: 1,
+        started_at_unix_ms: now,
+        deadline_unix_ms: now + 60_000,
+    };
+    let limits = core::ResistancePostChainLimits::default();
+    let cancel = CancelToken::new();
+    let core::ResistanceNativeStudyExit::Finished(outcome) =
+        core::run_resistance_study(&spec, &input, &limits.study, &cancel, |_| {}).unwrap()
+    else {
+        panic!("fixture did not finish");
+    };
+    let replay = core::materialize_resistance_winner(
+        &spec,
+        &outcome,
+        &input,
+        &limits,
+        &cancel,
+        None,
+        |_| {},
+    )
+    .unwrap();
+    let analysis =
+        core::analyze_resistance_winner(&spec, &outcome, &input, replay, &limits, &cancel, |_| {})
+            .unwrap();
+    assert!(analysis.gate_passed);
+    let request = json!({"algorithmId":ALGORITHM,"algorithmVersion":VERSION,"fromUnix":base+3000,"toUnix":base+3600,"seed":42,"instruments":instruments,"direction":"short"});
+    let result = json!({"format":"resistance-continuous-v1","studyHash":outcome.study_hash,"inputHash":outcome.input_hash,"analytics":analysis,
+        "liveOrigin":{"version":1,"capturedAt":input.captured_at,"seed":42}});
+    (request, result)
+}
+async fn accepted(
+    pool: &PgPool,
+    slot: i64,
+    other: &str,
+    cluster: bool,
+    base: i64,
+) -> ActiveAdaptiveSlot {
+    let (spec, result) = science(slot, other, cluster, base);
+    let study:i64=sqlx::query_scalar("insert into optimization_studies(owner_id,algorithm_id,status,spec,progress,origin) values('admin','resistance_short','completed',$1,'{}','continuous') returning id")
+        .bind(&spec).fetch_one(pool).await.unwrap();
+    let generation:i64=sqlx::query_scalar("insert into continuous_generations(owner_id,algorithm_id,slot_id,study_id,config_revision,lease_token,status,phase,spec,result,accepted,execution_started_at,observation_cutoff) values('admin','resistance_short',$1,$2,1,1,'completed','completed',$3,$4,true,now(),$5) returning id")
+        .bind(slot).bind(study).bind(&spec).bind(&result).bind(base+3600).fetch_one(pool).await.unwrap();
+    sqlx::query("insert into adaptive_profile_handoffs(generation_id,owner_id,slot_id,status) values($1,'admin',$2,'pending')").bind(generation).bind(slot).execute(pool).await.unwrap();
+    assert_eq!(
+        continuous::profiles::accept_handoffs(pool, "admin")
+            .await
+            .unwrap(),
+        1
+    );
+    ActiveAdaptiveSlot {
+        owner_id: "admin".into(),
+        algorithm_id: ALGORITHM.into(),
+        slot_id: slot,
+        generation_id: generation,
+        study_id: study,
+        config_revision: 1,
+        min_setups_per_day: 0.0,
+        params: result["analytics"]["origin"]["params"].clone(),
+        analytics: result["analytics"]["winner"]["trial"]["analytics"].clone(),
+        selected_cell: result["analytics"]["winner"]["recommendation"].clone(),
+        mean_expectancy: result["analytics"]["winner"]["mean_score"]
+            .as_f64()
+            .unwrap(),
+        spec,
+        result,
+        direction: "short".into(),
+        external_name: "Native SHORT".into(),
+        live_initialization: None,
+        live_readiness: Vec::new(),
+    }
+}
+async fn current(pool: &PgPool, mut slot: ActiveAdaptiveSlot) -> Profile {
+    let row = sqlx::query(
+        "select live_initialization,live_readiness from continuous_generations where id=$1",
+    )
+    .bind(slot.generation_id)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    slot.live_initialization = serde_json::from_value(row.get("live_initialization")).unwrap();
+    slot.live_readiness = serde_json::from_value(row.get("live_readiness")).unwrap();
+    Profile::parse(slot).unwrap()
+}
+fn instrument() -> carrier::Instrument {
+    carrier::Instrument {
+        exchange: "bybit".into(),
+        category: "linear".into(),
+        symbol: "TEST".into(),
+    }
+}
+async fn prepare_saved(
+    pool: &PgPool,
+    slot: ActiveAdaptiveSlot,
+    lease: live::WarmupLease,
+    source: &Source,
+    cutoff: i64,
+) -> Prepared {
+    let progress = store::load_progress(pool, slot.generation_id, "bybit/linear/TEST")
+        .await
+        .unwrap()
+        .unwrap();
+    let saved = state::load_head(pool, &progress.head).await.unwrap();
+    Run::restore(
+        current(pool, slot).await,
+        lease,
+        instrument(),
+        progress,
+        saved,
+    )
+    .unwrap()
+    .prepare(source, cutoff, None)
+    .await
+    .unwrap()
+}
+async fn counters(pool: &PgPool) -> (i64, i64, i64, i64, i64) {
+    sqlx::query_as("select (select count(*) from resistance_live_states),(select count(*) from resistance_live_references),(select count(*) from live_setups),(select count(*) from adaptive_notification_outbox),(select count(*) from telegram_delivery_outbox)")
+    .fetch_one(pool).await.unwrap()
+}
+
+#[tokio::test]
+async fn native_adaptive_preparation_promotion_full_scope_watermark_and_atomic_delivery() {
+    let url = std::env::var("TEST_DATABASE_URL").expect("isolated TEST_DATABASE_URL required");
+    let options: sqlx::postgres::PgConnectOptions = url.parse().unwrap();
+    assert!(matches!(
+        options.get_host(),
+        "127.0.0.1" | "localhost" | "::1"
+    ));
+    assert!(options.get_database().unwrap_or("").ends_with("_test"));
+    let name = format!(
+        "native_adaptive_{}_{:x}_test",
+        std::process::id(),
+        rand::random::<u64>()
+    );
+    let mut admin = sqlx::PgConnection::connect_with(&options).await.unwrap();
+    sqlx::query(&format!("create database {name}"))
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(6)
+        .connect_with(options.database(&name))
+        .await
+        .unwrap();
+    let test_pool = pool.clone();
+    let result=std::panic::AssertUnwindSafe(async move {
+        let pool=test_pool;let baseline=include_str!("../../../../db/migrations/0010_baseline.sql").lines()
+            .filter(|v|!v.starts_with('\\') && !v.starts_with("SET transaction_timeout")).collect::<Vec<_>>().join("\n");
+        sqlx::raw_sql(&format!("{baseline}\nset search_path=public;create table kysely_migration(name varchar(255) primary key,timestamp varchar(255) not null);insert into kysely_migration values('0010_baseline.sql','fixture');"))
+            .execute(&pool).await.unwrap();setups_db::migrate::ensure_migrations(&pool).await.unwrap();
+        continuous::configure(&pool,"admin",ALGORITHM,&json!({"adaptiveEnabled":true}),&[0.0]).await.unwrap();
+        continuous::profiles::set_permission(&pool,"admin",ALGORITHM,true).await.unwrap();setups_db::settings_set(&pool,"live",&json!({"enabled":true})).await.unwrap();
+        setups_db::settings_set(&pool,"notifications",&json!({"maxAgeSeconds":86400})).await.unwrap();
+        let relay=setups_db::telegram::get_config(&pool).await.unwrap();setups_db::telegram::set_config(&pool,relay.revision,true,"https://relay.example").await.unwrap();
+        let id:i64=sqlx::query_scalar("select id from continuous_slots where algorithm_id='resistance_short'").fetch_one(&pool).await.unwrap();
+        // Preserve the real delivery age gates: all raw events are recent,
+        // with a UTC 15m-aligned canonical origin and a nonzero warmup prefix.
+        let base=(chrono::Utc::now().timestamp()-6000).div_euclid(900)*900;
+        let at=|seconds:i64|base+seconds;
+        let first=accepted(&pool,id,"OLD_ONLY",false,base).await;
+        let mut missing=first.clone();missing.result.as_object_mut().unwrap().remove("liveOrigin");assert!(matches!(Profile::parse(missing),Err(Error::Invalid("live_origin_unavailable"))));
+        let pending=live::PendingAdaptiveSlot {profile:first.clone(),expected_active_generation_id:None,warmup_status:"warming".into(),readiness_frontier:None};
+        let lease=live::claim_pending_warmup_at(&pool,&pending,"native-fixture",at(3600)).await.unwrap().unwrap();
+        let source=Source::new(base);let prepared=Run::new(Profile::parse(first.clone()).unwrap(),lease.clone(),instrument(),1,&source,None).await.unwrap().prepare(&source,at(3600),None).await.unwrap();
+        assert!(prepared.ready);let proof=prepared.revalidate(&source,None).await.unwrap();let mut tx=pool.begin().await.unwrap();
+        let progress=prepared.persist_pending_in(&mut tx,&proof,None).await.unwrap().unwrap();tx.commit().await.unwrap();
+        assert_eq!(prepared.reconcile(&pool,&proof).await.unwrap(),state::Reconciliation::Successor(progress.head.clone()),"lost successful ACK resolves exact native successor");
+        assert_eq!(counters(&pool).await,(1,1,0,0,0));assert!(state::load_head(&pool,&progress.head).await.unwrap().payload.len()>16384);
+        source.append(65);let caught=prepare_saved(&pool,first.clone(),lease.clone(),&source,at(3900)).await;let proof=caught.revalidate(&source,None).await.unwrap();
+        let mut tx=pool.begin().await.unwrap();let progress=caught.persist_pending_in(&mut tx,&proof,None).await.unwrap().unwrap();tx.commit().await.unwrap();
+        assert_eq!(progress.head.next_open_unix,at(3900));assert_eq!(counters(&pool).await,(1,1,0,0,0));
+        live::report_warmup(&pool,&lease,"ready",Some(at(3900)),None).await.unwrap();
+        let expected=vec![live::CheckpointExpectation {instrument_key:"bybit/linear/TEST".into(),checkpoint:None},live::CheckpointExpectation {instrument_key:"bybit/linear/OLD_ONLY".into(),checkpoint:None}];
+        let initial=vec![live::InitialAdaptiveCheckpoint {instrument_key:"bybit/linear/TEST".into(),state:progress.checkpoint(first.generation_id)}];
+        let old_wait=vec![live::WaitingInstrument {instrument_key:"bybit/linear/OLD_ONLY".into(),reason:"not_listed".into()}];
+        assert!(live::promote_pending_with_waiting(&pool,&lease,None,&expected,at(3900),&initial,&old_wait).await.unwrap());
+        assert_eq!(counters(&pool).await,(1,1,0,0,0));
+        let projection=continuous::get_adaptive_checkpoint(&pool,id,"bybit/linear/TEST").await.unwrap().unwrap();
+        assert!(serde_json::to_vec(&projection.state).unwrap().len()<4096);assert_eq!(projection.state,progress.checkpoint(first.generation_id));
+        source.append(70);let hot=prepare_saved(&pool,first.clone(),lease.clone(),&source,at(4200)).await;assert_eq!(hot.events.len(),1);
+        let proof=hot.revalidate(&source,None).await.unwrap();let mut tx=pool.begin().await.unwrap();hot.persist_active_in(&mut tx,&proof,None).await.unwrap().unwrap();tx.commit().await.unwrap();
+        assert_eq!(counters(&pool).await,(1,1,1,1,1));
+        let second=accepted(&pool,id,"NEW_WAITING",true,base).await;
+        source.append(75);let old_hot=prepare_saved(&pool,first.clone(),lease.clone(),&source,at(4500)).await;
+        let proof=old_hot.revalidate(&source,None).await.unwrap();let mut tx=pool.begin().await.unwrap();old_hot.persist_active_in(&mut tx,&proof,None).await.unwrap().unwrap();tx.commit().await.unwrap();
+        let second_pending=live::PendingAdaptiveSlot {profile:second.clone(),expected_active_generation_id:Some(first.generation_id),warmup_status:"warming".into(),readiness_frontier:None};
+        let new_lease=live::claim_pending_warmup_at(&pool,&second_pending,"native-fixture",at(4500)).await.unwrap().unwrap();
+        let candidate=Run::new(Profile::parse(second.clone()).unwrap(),new_lease.clone(),instrument(),1,&source,None).await.unwrap().prepare(&source,at(4500),None).await.unwrap();assert!(candidate.ready);
+        let proof=candidate.revalidate(&source,None).await.unwrap();let mut tx=pool.begin().await.unwrap();
+        let new_progress=candidate.persist_pending_in(&mut tx,&proof,None).await.unwrap().unwrap();tx.commit().await.unwrap();
+        assert_ne!(candidate.identity().detector.consumer,old_hot.identity().detector.consumer);assert_eq!(counters(&pool).await,(2,2,2,2,2));
+        source.0.lock().unwrap().unknown=true;
+        assert!(matches!(candidate.revalidate(&source,None).await,Err(Error::SourceUnknown)));source.0.lock().unwrap().unknown=false;
+        source.0.lock().unwrap().invalid=true;
+        assert!(matches!(candidate.revalidate(&source,None).await,Err(Error::SourceChanged)));source.0.lock().unwrap().invalid=false;
+        let cancelled=CancelToken::new();cancelled.cancel();
+        assert!(matches!(candidate.revalidate(&source,Some(&cancelled)).await,Err(Error::Cancelled)));
+        assert_eq!(counters(&pool).await,(2,2,2,2,2),"source changes, unknown guards and cancellation leave both generations untouched");
+        let active:Option<i64>=sqlx::query_scalar("select active_generation_id from continuous_slots where id=$1").bind(id).fetch_one(&pool).await.unwrap();assert_eq!(active,Some(first.generation_id));
+        live::report_warmup(&pool,&new_lease,"ready",Some(at(4500)),None).await.unwrap();
+        let old=continuous::get_adaptive_checkpoint(&pool,id,"bybit/linear/TEST").await.unwrap().unwrap();
+        let expected=vec![live::CheckpointExpectation {instrument_key:"bybit/linear/TEST".into(),checkpoint:Some(old)},
+            live::CheckpointExpectation {instrument_key:"bybit/linear/OLD_ONLY".into(),checkpoint:None},live::CheckpointExpectation {instrument_key:"bybit/linear/NEW_WAITING".into(),checkpoint:None}];
+        let initial=vec![live::InitialAdaptiveCheckpoint {instrument_key:"bybit/linear/TEST".into(),state:new_progress.checkpoint(second.generation_id)}];
+        let waiting=vec![live::WaitingInstrument {instrument_key:"bybit/linear/NEW_WAITING".into(),reason:"no_data".into()}];
+        let retired=vec![live::WaitingInstrument {instrument_key:"bybit/linear/OLD_ONLY".into(),reason:"not_listed".into()}];
+        assert!(live::promote_pending_with_dispositions(&pool,&new_lease,Some(first.generation_id),&expected[..2],at(4500),&initial,&waiting,&retired).await.is_err());
+        assert_eq!(counters(&pool).await,(2,2,2,2,2),"full scope mismatch cannot retire incumbent or mutate queues");
+        assert!(!live::promote_pending_with_dispositions_guarded(&pool,&new_lease,Some(first.generation_id),&expected,at(4500),&initial,&waiting,&retired,||false).await.unwrap());
+        source.append(80);let late=prepare_saved(&pool,first.clone(),lease.clone(),&source,at(4800)).await;let late_proof=late.revalidate(&source,None).await.unwrap();
+        candidate.revalidate(&source,None).await.unwrap();
+        assert!(live::promote_pending_with_dispositions(&pool,&new_lease,Some(first.generation_id),&expected,at(4500),&initial,&waiting,&retired).await.unwrap());
+        assert_eq!(counters(&pool).await,(1,1,2,2,2),"obsolete private body reclaimed; published history retained");
+        let mut tx=pool.begin().await.unwrap();assert!(late.persist_active_in(&mut tx,&late_proof,None).await.unwrap().is_none());tx.rollback().await.unwrap();
+        let active=current(&pool,second.clone()).await;assert_eq!(active.slot.live_readiness.len(),2);
+        assert!(active.slot.live_readiness.iter().all(|r|r.publication_floor_close_unix==at(4500)));
+        let active_progress=store::load_progress(&pool,second.generation_id,"bybit/linear/TEST").await.unwrap().unwrap();
+        assert_eq!(active_progress.head,new_progress.head);assert!(store::load_progress(&pool,second.generation_id,"bybit/linear/NEW_WAITING").await.unwrap().is_none());
+        let hot=prepare_saved(&pool,second.clone(),new_lease.clone(),&source,at(4800)).await;
+        assert_eq!(hot.events.len(),0,"new generation's causal cluster was warmed, not reset at promotion");
+        let proof=hot.revalidate(&source,None).await.unwrap();let mut tx=pool.begin().await.unwrap();hot.persist_active_in(&mut tx,&proof,None).await.unwrap().unwrap();tx.commit().await.unwrap();
+        assert_eq!(counters(&pool).await,(1,1,2,2,2));
+        source.0.lock().unwrap().quiet=true;source.append(92);
+        let eligible=prepare_saved(&pool,second.clone(),new_lease.clone(),&source,at(5520)).await;assert_eq!(eligible.events.len(),1,"first eligible causal cluster after gap publishes");
+        let proof=eligible.revalidate(&source,None).await.unwrap();let before=counters(&pool).await;let mut tx=pool.begin().await.unwrap();
+        eligible.persist_active_in(&mut tx,&proof,None).await.unwrap().unwrap();tx.rollback().await.unwrap();assert_eq!(counters(&pool).await,before,"checkpoint and both queues roll back together");
+        let mut tx=pool.begin().await.unwrap();eligible.persist_active_in(&mut tx,&proof,None).await.unwrap().unwrap();tx.commit().await.unwrap();
+        assert_eq!(counters(&pool).await,(1,1,3,3,3));
+        let rows:Vec<(i64,i64)>=sqlx::query_as("select adaptive_generation_id,extract(epoch from close_time)::bigint from live_setups order by close_time").fetch_all(&pool).await.unwrap();
+        assert_eq!(rows,vec![(first.generation_id,at(4200)),(first.generation_id,at(4500)),(second.generation_id,at(5520))]);
+        assert_eq!(source.0.lock().unwrap().reads,8);
+    }).catch_unwind().await;
+    pool.close().await;
+    sqlx::query(&format!("drop database {name} with (force)"))
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    if let Err(panic) = result {
+        std::panic::resume_unwind(panic);
+    }
+}

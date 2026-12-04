@@ -7,6 +7,9 @@ use serde_json::{Value, json};
 use sqlx::{PgPool, Postgres, Row, Transaction};
 use std::collections::{BTreeMap, BTreeSet};
 
+#[path = "resistance_live.rs"]
+pub mod resistance;
+
 pub const WARMUP_LEASE_SECONDS: i64 = 30;
 pub const MAX_PROMOTION_INSTRUMENTS: usize = 1000;
 pub const MAX_INITIALIZATION_ATTEMPTS: i32 = 3;
@@ -112,6 +115,15 @@ fn initialization_at(
     profile: &ActiveAdaptiveSlot,
     anchor: i64,
 ) -> Result<LiveInitialization, DbError> {
+    if profile.algorithm_id == "resistance_short" {
+        let params:setups_domain::ResistanceShortParams=serde_json::from_value(profile.params.clone()).map_err(crate::json_error)?;
+        params.validate().map_err(|_|DbError::Json("invalid native live parameters".into()))?;
+        return Ok(LiveInitialization {version:1,anchor_close_unix:anchor,
+            // A lower bound only, NOT a consumed cursor. Native admission pins
+            // each instrument's actual canonical origin and guarded source.
+            detector_from_open_unix:0,
+            emit_from_close_unix:anchor.checked_add(60).ok_or_else(||DbError::Json("native live anchor overflow".into()))?});
+    }
     let params: setups_domain::AlgorithmParams =
         serde_json::from_value(profile.params.clone()).map_err(crate::json_error)?;
     let causal =
@@ -999,6 +1011,9 @@ pub async fn promote_pending_with_dispositions_guarded(
             return Ok(false);
         }
     }
+    if fence.algorithm_id == "resistance_short" {
+        resistance::promote_references_in(&mut tx,fence,expected_checkpoints,initial_new_checkpoints).await?;
+    }
     // Delete only these ephemeral old detector cursors, never historical setups or research.
     sqlx::query("delete from adaptive_live_checkpoints where slot_id=$1")
         .bind(fence.slot_id)
@@ -1025,9 +1040,12 @@ pub async fn promote_pending_with_dispositions_guarded(
             }
         })
         .collect();
+    let readiness=if fence.algorithm_id=="resistance_short" {
+        resistance::merge_readiness_in(&mut tx,fence.generation_id,&readiness).await?
+    }else{json!(readiness)};
     sqlx::query("update continuous_generations set live_readiness=$2,live_init_status='active',live_init_next_attempt_at=null,live_init_error=null where id=$1")
-        .bind(fence.generation_id).bind(json!(readiness)).execute(&mut *tx).await?;
-    sqlx::query("update continuous_slots s set active_generation_id=s.pending_generation_id,pending_generation_id=null,pending_status=null,pending_error=null,readiness_frontier=null,live_watermark=$2,status='active',mean_expectancy=(g.result->>'meanExpectancy')::double precision,selected_cell=g.result->'selectedCell',updated_at=now() from continuous_generations g where s.id=$1 and g.id=s.pending_generation_id")
+        .bind(fence.generation_id).bind(readiness).execute(&mut *tx).await?;
+    sqlx::query("update continuous_slots s set active_generation_id=s.pending_generation_id,pending_generation_id=null,pending_status=null,pending_error=null,readiness_frontier=null,live_watermark=$2,status='active',mean_expectancy=case when s.algorithm_id='resistance_short' then (g.result#>>'{analytics,winner,mean_score}')::double precision else (g.result->>'meanExpectancy')::double precision end,selected_cell=case when s.algorithm_id='resistance_short' then g.result#>'{analytics,winner,recommendation}' else g.result->'selectedCell' end,updated_at=now() from continuous_generations g where s.id=$1 and g.id=s.pending_generation_id")
         .bind(fence.slot_id).bind(readiness_frontier).execute(&mut *tx).await?;
     if !lease_current(&mut tx, fence).await? || !can_commit() {
         return Ok(false);

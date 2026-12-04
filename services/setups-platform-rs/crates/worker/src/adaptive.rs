@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 mod runtime;
 mod state;
+pub mod resistance;
 pub use state::{AdaptiveRuntime, AdaptiveRuntimeLimits};
 pub(crate) use runtime::{adaptive_live_loop, recommendation_message};
 pub use runtime::{AdaptiveLiveBootstrap, AdaptiveLiveRuntime, PgAdaptiveStore, adaptive_live_tick};

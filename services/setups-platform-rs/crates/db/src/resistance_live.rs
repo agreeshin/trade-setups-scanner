@@ -295,6 +295,44 @@ pub async fn load(pool: &PgPool, identity: &Identity) -> Result<Option<StoredSta
         .transpose()
 }
 
+/// A pointer projection never authorizes or replaces the full checkpoint.
+/// Restore callers still rehash bytes and use the exact native codec identity.
+pub async fn load_head(pool: &PgPool, expected: &Head) -> Result<StoredState, Error> {
+    let sql = format!("{SELECT_STATE} where id=$1");
+    let row = sqlx::query(&sql)
+        .bind(expected.id)
+        .fetch_optional(pool)
+        .await?
+        .ok_or(Error::CorruptState)?;
+    let identity: Identity =
+        serde_json::from_value(row.try_get("identity")?).map_err(|_| Error::CorruptState)?;
+    let saved = decode(row, &identity)?;
+    if saved.head != *expected {
+        return Err(Error::CorruptState);
+    }
+    Ok(saved)
+}
+
+/// Short metadata-only promotion check. Bodies were validated during native
+/// preparation; promotion compares the exact durable sequence/hash/reference,
+/// without loading 1000 potentially 32 MiB bodies under controller locks.
+pub(crate) async fn identity_for_head_in(
+    tx: &mut Transaction<'_, Postgres>,
+    expected: &Head,
+) -> Result<Identity, Error> {
+    let row=sqlx::query("select id,identity,identity_hash,sequence,next_open_unix,checksum,retired from resistance_live_states where id=$1")
+        .bind(expected.id).fetch_optional(&mut **tx).await?.ok_or(Error::CorruptState)?;
+    if row.try_get::<bool, _>("retired")? || head(&row)? != *expected {
+        return Err(Error::CorruptState);
+    }
+    let identity: Identity =
+        serde_json::from_value(row.try_get("identity")?).map_err(|_| Error::CorruptState)?;
+    if identity_document(&identity)?.1 != expected.identity_hash {
+        return Err(Error::CorruptState);
+    }
+    Ok(identity)
+}
+
 async fn lock(tx: &mut Transaction<'_, Postgres>) -> Result<(), Error> {
     // Dedicated component lock, never the research admission/storage lock.
     sqlx::query(
@@ -445,7 +483,7 @@ impl Role {
     }
 }
 
-async fn referenced_head(
+pub(crate) async fn referenced_head(
     tx: &mut Transaction<'_, Postgres>,
     identity: &Identity,
     role: Role,
