@@ -237,7 +237,7 @@ pub(crate) async fn run_admitted_chain(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn run(
+pub(super) async fn run(
     pool: &PgPool,
     job: &ChainJob,
     mut admitted: Admitted,

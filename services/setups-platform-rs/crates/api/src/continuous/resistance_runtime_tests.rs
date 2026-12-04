@@ -49,8 +49,15 @@ async fn fixture(
     mapper: fn(&ChainJob) -> Admitted,
 ) -> (ChainJob, ContinuousRuntimeConfig, Value) {
     let config = ContinuousRuntimeConfig::default();
-    let request = json!({"lookbackDays":600.0/86400.0,"minSetupsPerDay":[0],"minMeanExpectancy":-2.0,"adaptiveEnabled":true,
-        "study":{"algorithmId":"resistance_short","algorithmVersion":RESISTANCE_SHORT_ALGORITHM_VERSION,"maxTrials":3,"maxSeconds":seconds}});
+    let request = json!({"lookbackDays":600.0/86400.0,"minSetupsPerDay":[0],"minMeanExpectancy":-2.0,"adaptiveEnabled":true,"study":{
+        "algorithmId":"resistance_short","algorithmVersion":RESISTANCE_SHORT_ALGORITHM_VERSION,"direction":"short",
+        "algorithmParams":{"approachDistancePct":100,"minScore":1,"cooldownMinutes":0,"requireDivergence":false,
+            "pivot":{"leftMinutes":1,"rightMinutes":1,"confirmationMinutes":1},"imbalance":{"timeframes":["15m"],"minWidthPercent":10000},
+            "divergenceTimeframes":["1m"],"divergence":{"length":3,"leftBars":1,"rightBars":1,"maxLag":0,"minMultiplicity":1}},
+        "algorithmSearch":{"minScore":[1,2,3]},"analyticsParams":{"clusterEnabled":false,"clusterGapMinutes":480,"timeShiftMinutes":0,"priceChangePct":null},
+        "analyticsSearch":{},"instruments":[{"exchange":"venue","category":"linear","symbol":"TEST"}],"tpLevels":[1],"slLevels":[1],
+        "horizonMinutes":1,"minClosedPerCell":1,"seed":42,"maxTrials":3,"maxSeconds":seconds}});
+    let request = json!(crate::continuous::normalize_config_with_runtime(serde_json::from_value(request).unwrap(), "resistance_short", &config).unwrap());
     setups_db::continuous::configure(pool, "admin", "resistance_short", &request, &[0.0])
         .await
         .unwrap();
@@ -198,6 +205,53 @@ fn assert_policy_roundtrip(
             .is_err()
     );
     outcome
+}
+
+#[tokio::test]
+#[ignore = "requires isolated TEST_DATABASE_URL"]
+async fn native_continuous_owner_dispatch_preserves_frozen_input_monitor_and_blocked_handoff() {
+    fn mapped(job: &ChainJob) -> Admitted {
+        let config = ContinuousRuntimeConfig::default();
+        super::super::resistance_admission::map_job(job, &config, &super::super::resistance_resources(&config)).unwrap()
+    }
+    super::super::persistence_tests::isolated(|pool| async move {
+        let (job, config, identity) = fixture(&pool, 120, mapped).await;
+        setups_db::continuous::pause(&pool, "admin", "resistance_short").await.unwrap();
+        setups_db::continuous::maintenance::set_paused(&pool, "admin", true).await.unwrap();
+        let observed = Arc::new(AtomicUsize::new(0)); let seen = observed.clone();
+        let persistence = Persistence { after_success: Some(Arc::new(move |stage| {
+            assert_ne!(stage, "load", "native dispatch must precede legacy recovery/DTO decoding");
+            if stage == "native_load" {seen.fetch_add(1, Ordering::SeqCst);}
+            Ok(())
+        })) };
+        let shutdown = CancellationToken::new();
+        super::super::run_owner(&pool, &job.lease, "http://127.0.0.1:1", "unused", &config, &shutdown, LeaseInstant::now(), &persistence).await.unwrap();
+        assert_eq!(observed.load(Ordering::SeqCst), 1);
+        let row = sqlx::query("select status,accepted,result,error,study_id,spec,execution_started_at,research_deadline,observation_cutoff from continuous_generations where id=$1")
+            .bind(job.generation_id).fetch_one(&pool).await.unwrap();
+        assert_eq!(row.get::<String,_>("status"), "completed", "native owner failed: {:?}", row.get::<Option<Value>,_>("error"));
+        assert!(row.get::<bool,_>("accepted"));
+        assert_eq!(row.get::<i64,_>("study_id"), job.study_id);
+        assert_eq!(row.get::<Value,_>("spec"), job.spec);
+        assert_eq!(row.get::<chrono::DateTime<chrono::Utc>,_>("execution_started_at"), job.execution_started_at);
+        assert_eq!(row.get::<Option<chrono::DateTime<chrono::Utc>>,_>("research_deadline"), job.research_deadline);
+        assert_eq!(row.get::<i64,_>("observation_cutoff"), job.observation_cutoff);
+        let result = row.get::<Value,_>("result");
+        assert_eq!(result["liveOrigin"], json!({"version":1,"capturedAt":"2026-12-04T00:00:00Z","seed":42}));
+        let saved: Value = sqlx::query_scalar("select result from optimization_studies where id=$1").bind(job.study_id).fetch_one(&pool).await.unwrap();
+        assert_eq!(saved["nativeSpecSha256"], identity["nativeStudySha256"]);
+        assert_eq!(result["studyHash"], saved["studyHash"]);
+        assert_eq!(result["inputHash"], saved["inputHash"]);
+        let handoff = sqlx::query("select status,error->>'code' code from adaptive_profile_handoffs where generation_id=$1").bind(job.generation_id).fetch_one(&pool).await.unwrap();
+        assert_eq!(handoff.get::<String,_>("status"), "blocked");
+        assert_eq!(handoff.get::<String,_>("code"), storage::HANDOFF_UNAVAILABLE);
+        assert_eq!(sqlx::query_scalar::<_,i64>("select count(*) from continuous_generations").fetch_one(&pool).await.unwrap(), 1);
+        assert_eq!(sqlx::query_scalar::<_,i64>("select count(*) from replay_runs where continuous_generation_id=$1 and status='done'").bind(job.generation_id).fetch_one(&pool).await.unwrap(), 1);
+        assert_eq!(sqlx::query_scalar::<_,i64>("select count(*) from adaptive_profiles").fetch_one(&pool).await.unwrap(), 0);
+        assert_eq!(sqlx::query_scalar::<_,i64>("select count(*) from continuous_runtime_artifacts").fetch_one(&pool).await.unwrap(), 0);
+        assert!(db::prepare_next(&pool, &job.lease).await.unwrap().is_none());
+        db::release(&pool, &job.lease).await.unwrap();
+    }).await;
 }
 
 #[tokio::test]

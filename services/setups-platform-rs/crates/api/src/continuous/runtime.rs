@@ -11,15 +11,38 @@ use tokio::sync::{Notify,watch};
 use tokio::time::Instant as LeaseInstant;
 use tokio_util::sync::CancellationToken;
 
-// Explicit typed admission only; registry/global dispatch remains unchanged.
+// Continuous-only native dispatch; the optimizer registry remains unchanged.
 #[allow(dead_code)]
 #[path = "resistance_runtime.rs"]
 pub(crate) mod resistance;
 
-// Pure native mapper only; no HTTP/runtime dispatch is admitted here.
+// Pure typed mapper; transport and lease supervision stay in this module.
 #[allow(dead_code)]
 #[path = "resistance_admission.rs"]
 pub(crate) mod resistance_admission;
+
+pub(super) fn resistance_resources(config: &ContinuousRuntimeConfig) -> resistance_admission::Resources {
+    let mut limits = core::ResistancePostChainLimits::default();
+    limits.max_working_bytes = limits.max_working_bytes.min(config.optimizer.max_working_bytes);
+    // Post-chain holds two detector working/output sets within the same cap.
+    let buffer_bytes = limits.max_working_bytes / 4;
+    limits.max_replay_bytes = limits.max_replay_bytes.min(limits.max_working_bytes / 16);
+    limits.max_analysis_bytes = limits.max_analysis_bytes.min(buffer_bytes);
+    limits.study.research.detector.max_working_bytes = limits.study.research.detector.max_working_bytes.min(buffer_bytes);
+    limits.study.research.detector.max_output_bytes = limits.study.research.detector.max_output_bytes.min(buffer_bytes);
+    // Keep frame/archive reservations below a quarter; the rest owns two cores.
+    limits.study.research.detector.core.max_evidence_items = limits.study.research.detector.core.max_evidence_items.min(buffer_bytes / 8192);
+    let mut archive_limits = core::ResistanceOperationArchiveLimits::default();
+    archive_limits.max_metadata_bytes = archive_limits.max_metadata_bytes.min(buffer_bytes / 16);
+    archive_limits.codec.max_page_bytes = archive_limits.codec.max_page_bytes.min(buffer_bytes / 32);
+    archive_limits.codec.max_record_bytes = archive_limits.codec.max_record_bytes.min(buffer_bytes / 128);
+    archive_limits.codec.max_seal_metadata_bytes = archive_limits.codec.max_seal_metadata_bytes.min(archive_limits.max_metadata_bytes / 4);
+    resistance_admission::Resources {
+        limits,
+        archive_root: std::env::temp_dir(),
+        archive_limits,
+    }
+}
 
 pub struct ContinuousHandle {
     stop: CancellationToken,
@@ -446,6 +469,10 @@ async fn change_phase(pool:&PgPool,job:&ChainJob,phase:&str,persistence:&Persist
 
 #[allow(clippy::too_many_arguments)]
 async fn run_chain(pool:&PgPool,job:&ChainJob,url:&str,key:&str,config:&ContinuousRuntimeConfig,cancel:&CancellationToken,shutdown:&CancellationToken,persistence:&Persistence)->Result<(),JobError> {
+    if job.algorithm_id == setups_domain::resistance::RESISTANCE_SHORT_ALGORITHM_ID {
+        let admitted = resistance_admission::map_job(job, config, &resistance_resources(config))?;
+        return resistance::run(pool, job, admitted, url, key, config, cancel, shutdown, persistence).await;
+    }
     let spec:StudyRequest=serde_json::from_value(job.spec.clone()).map_err(|e|JobError::new("invalid_persisted_spec",e.to_string()))?;
     let context=ContinuousContext{observation_cutoff:job.observation_cutoff};
     core::validate_continuous_request(&spec,context).map_err(compute_error)?;

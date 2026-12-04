@@ -133,6 +133,19 @@ pub fn registered(id: &str) -> bool {
     setups_optimizer::default_parameter_descriptors(id).is_ok()
 }
 
+// Internal native admission seam; public routing still requires registered().
+fn normalize_config_with_runtime(
+    config: ContinuousConfig,
+    algorithm: &str,
+    runtime: &ContinuousRuntimeConfig,
+) -> Result<ContinuousConfig, String> {
+    if algorithm == setups_domain::resistance::RESISTANCE_SHORT_ALGORITHM_ID {
+        return runtime::resistance_admission::normalize(config, runtime, &runtime::resistance_resources(runtime))
+            .map_err(|error| error.message);
+    }
+    normalize_config(config, algorithm, &runtime.optimizer)
+}
+
 pub fn normalize_config(
     mut config: ContinuousConfig,
     algorithm: &str,
@@ -452,7 +465,12 @@ async fn configure(
     }
     let config = serde_json::from_str::<ContinuousConfig>(&body)
         .map_err(|e| e.to_string())
-        .and_then(|c| normalize_config(c, &id, &state.config.optimizer));
+        .and_then(|c| {
+            if !registered(&id) {
+                return Err("algorithmId differs from process identity".into());
+            }
+            normalize_config_with_runtime(c, &id, &state.config)
+        });
     let config = match config {
         Ok(c) => c,
         Err(e) => {
@@ -557,6 +575,77 @@ async fn stop(
 #[cfg(test)]
 mod tests {
     use super::ContinuousRuntimeConfig;
+
+    fn native_config() -> super::ContinuousConfig {
+        serde_json::from_value(serde_json::json!({"lookbackDays":1.5,"minSetupsPerDay":[0,0.6],"minMeanExpectancy":-0.25,"adaptiveEnabled":true,"study":{
+            "algorithmId":"resistance_short","algorithmVersion":setups_domain::resistance::RESISTANCE_SHORT_ALGORITHM_VERSION,
+            "algorithmParams":setups_domain::ResistanceShortParams::default(),"algorithmSearch":{"requireDivergence":[false,true]},
+            "analyticsParams":{"clusterEnabled":false,"clusterGapMinutes":480,"timeShiftMinutes":0,"priceChangePct":null},"analyticsSearch":{},
+            "instruments":[{"exchange":"venue","category":"linear","symbol":"TEST"}],"direction":"short","seed":42,"maxTrials":3,"maxSeconds":120
+        }})).unwrap()
+    }
+
+    #[test]
+    fn native_continuous_normalization_selects_typed_mapper_without_registry_activation() {
+        let runtime = ContinuousRuntimeConfig::default();
+        let original = native_config();
+        let expected = super::runtime::resistance_admission::normalize(original.clone(), &runtime, &super::runtime::resistance_resources(&runtime)).unwrap();
+        let actual = super::normalize_config_with_runtime(original, "resistance_short", &runtime).unwrap();
+        assert_eq!(actual, expected);
+        assert_eq!(super::normalize_config_with_runtime(actual.clone(), "resistance_short", &runtime).unwrap(), actual);
+        for bytes in [32*1024*1024, 64*1024*1024, 512*1024*1024] {
+            let mut configured = runtime.clone(); configured.optimizer.max_working_bytes = bytes;
+            let limits = super::runtime::resistance_resources(&configured).limits;
+            let detector = limits.study.research.detector;
+            assert!(2*(detector.max_working_bytes + detector.max_output_bytes) <= limits.max_working_bytes);
+            assert!(8*limits.max_replay_bytes + 2*detector.max_output_bytes <= limits.max_working_bytes);
+            assert!(2*limits.max_analysis_bytes + detector.max_output_bytes <= limits.max_working_bytes);
+            assert!(limits.max_working_bytes <= bytes);
+            super::normalize_config_with_runtime(native_config(), "resistance_short", &configured).unwrap();
+        }
+        assert_eq!(actual.study["algorithmSearch"]["requireDivergence"], serde_json::json!([false,true]));
+        for field in ["fromUnix","toUnix","minSetupsPerDay","setupMaturity","bootstrap","failurePolicy","limits","archiveRoot"] {
+            assert!(actual.study.get(field).is_none(), "{field} stays server-owned");
+        }
+        assert!(!super::registered("resistance_short"));
+        assert!(!super::registered("missing"));
+        assert!(setups_optimizer::default_parameter_descriptors("resistance_short").is_err());
+        assert!(super::normalize_config(native_config(), "resistance_short", &runtime.optimizer).is_err());
+        assert!(super::normalize_config(native_config(), "price_volume_spike", &runtime.optimizer).is_err());
+        let mut invalid_runtime = runtime.clone(); invalid_runtime.max_runtime_bytes = 0;
+        assert_eq!(super::normalize_config_with_runtime(native_config(), "resistance_short", &invalid_runtime).unwrap_err(), "invalid trusted native continuous resources");
+        for field in ["fromUnix","setupMaturity","bootstrap","failurePolicy","limits","archiveRoot"] {
+            let mut config = native_config(); config.study[field] = serde_json::json!(0);
+            assert!(super::normalize_config_with_runtime(config, "resistance_short", &runtime).is_err(), "{field}");
+        }
+    }
+
+    #[tokio::test]
+    async fn native_continuous_http_remains_closed_after_auth_before_database() {
+        use tower::ServiceExt;
+        let state = std::sync::Arc::new(super::ContinuousState {
+            pool:sqlx::postgres::PgPoolOptions::new().connect_lazy("postgres://invalid:invalid@127.0.0.1:1/never_connect_test").unwrap(),
+            auth:std::sync::Arc::new(crate::auth::SessionAuth::new(&["fixture-key".into()])),config:ContinuousRuntimeConfig::default(),
+            notify:std::sync::Arc::new(tokio::sync::Notify::new()),available:std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        });
+        let app = super::continuous_router(state);
+        for authenticated in [false,true] {
+            let mut builder = axum::http::Request::builder().method("PUT").uri("/v1/continuous-studies/resistance_short");
+            if authenticated {builder = builder.header("x-api-key", "fixture-key");}
+            let result = app.clone().oneshot(builder.body(axum::body::Body::from(serde_json::to_string(&native_config()).unwrap())).unwrap()).await.unwrap();
+            assert_eq!(result.status(), if authenticated {axum::http::StatusCode::BAD_REQUEST} else {axum::http::StatusCode::UNAUTHORIZED});
+            if authenticated {
+                let bytes = axum::body::to_bytes(result.into_body(), 4096).await.unwrap();
+                let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(body["error"], "invalid_config");
+                assert_eq!(body["message"], "algorithmId differs from process identity");
+            }
+        }
+        for (method, path) in [("GET","/v1/continuous-studies/resistance_short"),("POST","/v1/continuous-studies/resistance_short/start"),("POST","/v1/continuous-studies/resistance_short/pause"),("POST","/v1/continuous-studies/resistance_short/stop"),("POST","/v1/continuous-studies/resistance_short/recovery/retry")] {
+            let result = app.clone().oneshot(axum::http::Request::builder().method(method).uri(path).header("x-api-key", "fixture-key").body(axum::body::Body::empty()).unwrap()).await.unwrap();
+            assert_eq!(result.status(), axum::http::StatusCode::BAD_REQUEST, "{method} {path}");
+        }
+    }
 
     #[tokio::test]
     async fn independent_profile_and_permission_routes_authenticate_before_database_access() {
