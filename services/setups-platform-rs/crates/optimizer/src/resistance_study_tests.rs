@@ -713,6 +713,641 @@ fn checkpoint_digest_cursor_input_profile_and_original_deadline_are_strict() {
 }
 
 #[test]
+fn continuous_cap_policy_siblings_have_no_fabricated_science_and_resume_without_detector_work() {
+    let mut spec = spec();
+    spec.max_trials = 4;
+    spec.plan.search = ResistanceSearchDomains::new(BTreeMap::new()).unwrap();
+    spec.analytics_search.insert(
+        "timeShiftMinutes".into(),
+        vec![json!(0), json!(1), json!(2), json!(3)],
+    );
+    spec.options.bootstrap = ResistanceBootstrap::CausalWarmup {
+        emission_floor: 2820,
+    };
+    spec.objective.observation_cutoff = Some(3120);
+    let input = analytics_input();
+    let mut limits = ResistanceStudyLimits::default();
+    limits.research.detector.max_setups = 1;
+    let policy = ResistanceStudyFailurePolicy::ContinuousSetupCapInfeasible;
+    let tight = ResistanceStudyLimits {
+        max_retained_bytes: retained_bytes(&spec),
+        ..limits
+    };
+    validate_resistance_study_spec(&spec, &tight).unwrap();
+    assert!(validate_resistance_study_spec_with_policy(&spec, &tight, policy).is_err());
+    let mut full = NativeTrace {
+        inner: ResistanceColdStudyEvaluator {
+            input: &input,
+            limits: &limits.research,
+        },
+        trials: Vec::new(),
+    };
+    let expected = finished(
+        run_resistance_study_with_evaluator_and_policy(
+            &spec,
+            &input,
+            &limits,
+            &CancelToken::new(),
+            policy,
+            None,
+            None,
+            || 1000,
+            &mut full,
+            |_| {},
+        )
+        .unwrap(),
+    );
+    assert_eq!(expected.progress.committed_trials, 4);
+    assert_eq!(expected.progress.infeasible_trials, 4);
+    assert_eq!(expected.progress.scorable_trials, 0);
+    assert!(expected.best.is_none());
+    assert!(expected.baseline.is_none());
+    assert!(expected.baseline_infeasible);
+    assert_eq!(full.trials.len(), 1);
+    assert!(expected.progress.committed_core_steps > 0);
+    assert_eq!(expected.reason, TerminationReason::TrialBudget);
+    let mut split = NativeTrace {
+        inner: ResistanceColdStudyEvaluator {
+            input: &input,
+            limits: &limits.research,
+        },
+        trials: Vec::new(),
+    };
+    let checkpoint = paused(
+        run_resistance_study_with_evaluator_and_policy(
+            &spec,
+            &input,
+            &limits,
+            &CancelToken::new(),
+            policy,
+            None,
+            Some(1),
+            || 1000,
+            &mut split,
+            |_| {},
+        )
+        .unwrap(),
+    );
+    assert!(checkpoint.wire.baseline_infeasible);
+    assert_eq!(checkpoint.wire.ledger.len(), 1);
+    let (bytes, sha) = checkpoint.encode(&limits).unwrap();
+    let value: Value = serde_json::from_slice(&bytes).unwrap();
+    let record = &value["ledger"][0];
+    for key in [
+        "raw",
+        "clustered",
+        "eligible",
+        "research_hash",
+        "evaluation_hash",
+    ] {
+        assert!(record.get(key).is_none());
+    }
+    assert!(record["score_bits"].is_null());
+    assert_eq!(record["infeasible"]["observed_raw_at_least"], 2);
+    let restored = ResistanceStudyCheckpoint::decode(&bytes, &sha, &limits).unwrap();
+    let resumed = finished(
+        run_resistance_study_with_evaluator_and_policy(
+            &spec,
+            &input,
+            &limits,
+            &CancelToken::new(),
+            policy,
+            Some(restored),
+            None,
+            || 1000,
+            &mut split,
+            |_| {},
+        )
+        .unwrap(),
+    );
+    assert_eq!(full.trials, split.trials);
+    assert_eq!(resumed.best, expected.best);
+    assert_eq!(resumed.baseline, expected.baseline);
+    let mut actual_progress = resumed.progress;
+    actual_progress.elapsed_ms = 0;
+    let mut expected_progress = expected.progress;
+    expected_progress.elapsed_ms = 0;
+    assert_eq!(actual_progress, expected_progress);
+    let dto = ResistanceNativeStudyResultV1::from_outcome(resumed);
+    let (result, hash) = dto.encode(&limits).unwrap();
+    assert_eq!(
+        ResistanceNativeStudyResultV1::decode(&result, &hash, &limits)
+            .unwrap()
+            .outcome
+            .progress
+            .infeasible_trials,
+        4
+    );
+    let mut fabricated = ResistanceStudyCheckpoint::decode(&bytes, &sha, &limits).unwrap();
+    fabricated.wire.ledger[0].raw = Some(0);
+    let mut never = Fake::default();
+    assert!(
+        run_resistance_study_with_evaluator_and_policy(
+            &spec,
+            &input,
+            &limits,
+            &CancelToken::new(),
+            policy,
+            Some(fabricated),
+            None,
+            || 1000,
+            &mut never,
+            |_| {}
+        )
+        .is_err()
+    );
+    assert!(never.calls.is_empty());
+}
+
+#[test]
+fn continuous_cap_policy_outside_baseline_uses_marker_not_record_and_other_groups_continue() {
+    let mut spec = spec();
+    spec.max_trials = 5;
+    spec.plan.search = serde_json::from_value(json!({"cooldownMinutes":[5,10]})).unwrap();
+    spec.analytics_search
+        .insert("timeShiftMinutes".into(), vec![json!(0), json!(1)]);
+    spec.options.bootstrap = ResistanceBootstrap::CausalWarmup {
+        emission_floor: 2820,
+    };
+    spec.objective.observation_cutoff = Some(3120);
+    let input = analytics_input();
+    let mut limits = ResistanceStudyLimits::default();
+    limits.research.detector.max_setups = 1;
+    let policy = ResistanceStudyFailurePolicy::ContinuousSetupCapInfeasible;
+    let genesis = ResistanceStudyCheckpoint::initial_with_policy(
+        &spec,
+        &input,
+        &limits,
+        &CancelToken::new(),
+        policy,
+    )
+    .unwrap();
+    let mut evaluator = NativeTrace {
+        inner: ResistanceColdStudyEvaluator {
+            input: &input,
+            limits: &limits.research,
+        },
+        trials: Vec::new(),
+    };
+    let checkpoint = paused(
+        run_resistance_study_with_evaluator_and_policy(
+            &spec,
+            &input,
+            &limits,
+            &CancelToken::new(),
+            policy,
+            Some(genesis),
+            Some(1),
+            || 1000,
+            &mut evaluator,
+            |_| {},
+        )
+        .unwrap(),
+    );
+    assert!(checkpoint.wire.baseline_infeasible);
+    assert!(checkpoint.wire.baseline.is_none());
+    assert!(checkpoint.wire.ledger.is_empty());
+    assert_eq!(checkpoint.progress().committed_trials, 1);
+    let input_hash = checkpoint.input_hash().to_owned();
+    let (bytes, sha) = checkpoint.encode(&limits).unwrap();
+    let restored = ResistanceStudyCheckpoint::decode(&bytes, &sha, &limits).unwrap();
+    let stopped = restored
+        .into_cancelled_outcome(&spec, &input_hash, &limits, 1100)
+        .unwrap();
+    assert!(stopped.baseline_infeasible);
+    assert!(stopped.baseline.is_none());
+    let restore = || ResistanceStudyCheckpoint::decode(&bytes, &sha, &limits).unwrap();
+    let result = finished(
+        run_resistance_study_with_evaluator_and_policy(
+            &spec,
+            &input,
+            &limits,
+            &CancelToken::new(),
+            policy,
+            Some(restore()),
+            None,
+            || 1000,
+            &mut evaluator,
+            |_| {},
+        )
+        .unwrap(),
+    );
+    assert_eq!(result.progress.committed_trials, 5);
+    assert_eq!(result.progress.infeasible_trials, 1);
+    assert!(result.best.is_some());
+    assert!(result.best.as_ref().unwrap().trial.params.cooldown_minutes >= 5);
+    assert!(result.baseline.is_none());
+    let mut uninterrupted = NativeTrace {
+        inner: ResistanceColdStudyEvaluator {
+            input: &input,
+            limits: &limits.research,
+        },
+        trials: Vec::new(),
+    };
+    let expected = finished(
+        run_resistance_study_with_evaluator_and_policy(
+            &spec,
+            &input,
+            &limits,
+            &CancelToken::new(),
+            policy,
+            None,
+            None,
+            || 1000,
+            &mut uninterrupted,
+            |_| {},
+        )
+        .unwrap(),
+    );
+    assert_eq!(uninterrupted.trials, evaluator.trials);
+    assert_eq!(expected.best, result.best);
+    let mut continuous = expected.progress;
+    continuous.elapsed_ms = 0;
+    let mut resumed = result.progress;
+    resumed.elapsed_ms = 0;
+    assert_eq!(continuous, resumed);
+    let mut never = Fake::default();
+    assert!(
+        run_resistance_study_with_evaluator(
+            &spec,
+            &input,
+            &limits,
+            &CancelToken::new(),
+            Some(restore()),
+            None,
+            || 1000,
+            &mut never,
+            |_| {}
+        )
+        .is_err()
+    );
+    let mut changed = limits;
+    changed.research.detector.max_setups = 2;
+    assert!(
+        run_resistance_study_with_evaluator_and_policy(
+            &spec,
+            &input,
+            &changed,
+            &CancelToken::new(),
+            policy,
+            Some(restore()),
+            None,
+            || 1000,
+            &mut never,
+            |_| {}
+        )
+        .is_err()
+    );
+    assert!(never.calls.is_empty());
+    let mut corrupted = restore();
+    corrupted.wire.baseline_infeasible = false;
+    assert!(
+        run_resistance_study_with_evaluator_and_policy(
+            &spec,
+            &input,
+            &limits,
+            &CancelToken::new(),
+            policy,
+            Some(corrupted),
+            None,
+            || 1000,
+            &mut never,
+            |_| {}
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn continuous_cap_policy_manual_exact_limit_post_chain_and_non_cap_failures_remain_strict() {
+    let mut spec = spec();
+    spec.max_trials = 1;
+    spec.options.bootstrap = ResistanceBootstrap::CausalWarmup {
+        emission_floor: 2820,
+    };
+    spec.objective.observation_cutoff = Some(3120);
+    let input = analytics_input();
+    let mut limits = ResistanceStudyLimits::default();
+    limits.research.detector.max_setups = 1;
+    let mut cold = ResistanceColdStudyEvaluator {
+        input: &input,
+        limits: &limits.research,
+    };
+    assert!(matches!(
+        run_resistance_study_with_evaluator(
+            &spec,
+            &input,
+            &limits,
+            &CancelToken::new(),
+            None,
+            None,
+            || 1000,
+            &mut cold,
+            |_| {}
+        ),
+        Err(ResistanceStudyError::Evaluation(
+            ResistanceEvaluationError::ResourceLimit {
+                resource: "setups",
+                ..
+            }
+        ))
+    ));
+    struct Broken;
+    impl ResistanceStudyEvaluator for Broken {
+        fn evaluate(
+            &mut self,
+            _: &ResistanceNativeStudySpec,
+            _: &ResistanceStudyTrial,
+            _: &ResistanceStudyEvaluationControl<'_>,
+        ) -> StudyResult<ResistanceStudyTrialEvaluation> {
+            Err(ResistanceStudyError::Evaluation(
+                ResistanceEvaluationError::ResourceLimit {
+                    resource: "working_bytes",
+                    requested: 2,
+                    limit: 1,
+                },
+            ))
+        }
+    }
+    let policy = ResistanceStudyFailurePolicy::ContinuousSetupCapInfeasible;
+    assert!(matches!(
+        run_resistance_study_with_evaluator_and_policy(
+            &spec,
+            &input,
+            &limits,
+            &CancelToken::new(),
+            policy,
+            None,
+            None,
+            || 1000,
+            &mut Broken,
+            |_| {}
+        ),
+        Err(ResistanceStudyError::Evaluation(
+            ResistanceEvaluationError::ResourceLimit {
+                resource: "working_bytes",
+                ..
+            }
+        ))
+    ));
+    let generous = ResistanceStudyLimits::default();
+    let mut good = ResistanceColdStudyEvaluator {
+        input: &input,
+        limits: &generous.research,
+    };
+    let original = finished(
+        run_resistance_study_with_evaluator(
+            &spec,
+            &input,
+            &generous,
+            &CancelToken::new(),
+            None,
+            None,
+            || 1000,
+            &mut good,
+            |_| {},
+        )
+        .unwrap(),
+    );
+    let post_limits = ResistancePostChainLimits {
+        study: limits,
+        ..Default::default()
+    };
+    assert!(matches!(
+        materialize_resistance_winner(
+            &spec,
+            &original,
+            &input,
+            &post_limits,
+            &CancelToken::new(),
+            None,
+            |_| {}
+        ),
+        Err(ResistanceStudyError::Evaluation(
+            ResistanceEvaluationError::ResourceLimit {
+                resource: "setups",
+                ..
+            }
+        ))
+    ));
+    spec.plan.base.cooldown_minutes = 5;
+    spec.plan.search = ResistanceSearchDomains::new(BTreeMap::new()).unwrap();
+    let mut exact = ResistanceColdStudyEvaluator {
+        input: &input,
+        limits: &limits.research,
+    };
+    let result = finished(
+        run_resistance_study_with_evaluator_and_policy(
+            &spec,
+            &input,
+            &limits,
+            &CancelToken::new(),
+            policy,
+            None,
+            None,
+            || 1000,
+            &mut exact,
+            |_| {},
+        )
+        .unwrap(),
+    );
+    assert_eq!(result.progress.infeasible_trials, 0);
+    assert!(!result.baseline_infeasible);
+    assert_eq!(result.baseline.as_ref().unwrap().eligible_setup_count, 1);
+    let strict =
+        ResistanceStudyCheckpoint::initial(&spec, &input, &limits, &CancelToken::new()).unwrap();
+    let (bytes, _) = strict.encode(&limits).unwrap();
+    let value: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(value.as_object().unwrap().len(), 7);
+    assert!(value.get("failure_policy").is_none());
+    assert_eq!(
+        strict.study_hash(),
+        study_scope_hash(&spec, strict.input_hash()).unwrap()
+    );
+}
+
+#[test]
+fn continuous_cap_policy_cancel_universe_scope_and_post_chain_keep_their_distinct_contracts() {
+    let mut spec = spec();
+    spec.max_trials = 5;
+    spec.plan.search = serde_json::from_value(json!({"cooldownMinutes":[5,10]})).unwrap();
+    spec.analytics_search
+        .insert("timeShiftMinutes".into(), vec![json!(0), json!(1)]);
+    spec.options.bootstrap = ResistanceBootstrap::CausalWarmup {
+        emission_floor: 2820,
+    };
+    spec.objective.observation_cutoff = Some(3120);
+    let input = analytics_input();
+    let mut limits = ResistanceStudyLimits::default();
+    limits.research.detector.max_setups = 1;
+    let policy = ResistanceStudyFailurePolicy::ContinuousSetupCapInfeasible;
+    let mut evaluator = ResistanceColdStudyEvaluator {
+        input: &input,
+        limits: &limits.research,
+    };
+    let outcome = finished(
+        run_resistance_study_with_evaluator_and_policy(
+            &spec,
+            &input,
+            &limits,
+            &CancelToken::new(),
+            policy,
+            None,
+            None,
+            || 1000,
+            &mut evaluator,
+            |_| {},
+        )
+        .unwrap(),
+    );
+    let post_limits = ResistancePostChainLimits {
+        study: limits,
+        ..Default::default()
+    };
+    let replay = materialize_resistance_winner(
+        &spec,
+        &outcome,
+        &input,
+        &post_limits,
+        &CancelToken::new(),
+        None,
+        |_| {},
+    )
+    .unwrap();
+    let analysis = analyze_resistance_winner(
+        &spec,
+        &outcome,
+        &input,
+        replay,
+        &post_limits,
+        &CancelToken::new(),
+        |_| {},
+    )
+    .unwrap();
+    assert_eq!(analysis.winner, *outcome.best.as_ref().unwrap());
+    assert_eq!(analysis.analysis_core_steps, 0);
+    struct CancelCap<'a> {
+        inner: ResistanceColdStudyEvaluator<'a>,
+        cancel: &'a CancelToken,
+    }
+    impl ResistanceStudyEvaluator for CancelCap<'_> {
+        fn evaluate(
+            &mut self,
+            spec: &ResistanceNativeStudySpec,
+            trial: &ResistanceStudyTrial,
+            control: &ResistanceStudyEvaluationControl<'_>,
+        ) -> StudyResult<ResistanceStudyTrialEvaluation> {
+            let result = self.inner.evaluate(spec, trial, control);
+            if result.as_ref().is_err_and(|e| is_setup_cap(e)) {
+                self.cancel.cancel();
+            }
+            result
+        }
+    }
+    let cancel = CancelToken::new();
+    let mut evaluator = CancelCap {
+        inner: ResistanceColdStudyEvaluator {
+            input: &input,
+            limits: &limits.research,
+        },
+        cancel: &cancel,
+    };
+    let stopped = finished(
+        run_resistance_study_with_evaluator_and_policy(
+            &spec,
+            &input,
+            &limits,
+            &cancel,
+            policy,
+            None,
+            None,
+            || 1000,
+            &mut evaluator,
+            |_| {},
+        )
+        .unwrap(),
+    );
+    assert_eq!(stopped.reason, TerminationReason::Cancelled);
+    assert_eq!(stopped.progress.committed_trials, 0);
+    assert_eq!(stopped.progress.infeasible_trials, 0);
+    assert!(!stopped.baseline_infeasible);
+    spec.plan.base.cooldown_minutes = 5;
+    spec.plan.search = ResistanceSearchDomains::new(BTreeMap::new()).unwrap();
+    spec.analytics_search.clear();
+    spec.max_trials = 1;
+    let mut universe = input.clone();
+    let mut second = universe.instruments[0].clone();
+    second.source.instrument_id += 1;
+    second.source.instrument.symbol.push('2');
+    universe.instruments.push(second);
+    let mut evaluator = ResistanceColdStudyEvaluator {
+        input: &universe,
+        limits: &limits.research,
+    };
+    let all = finished(
+        run_resistance_study_with_evaluator_and_policy(
+            &spec,
+            &universe,
+            &limits,
+            &CancelToken::new(),
+            policy,
+            None,
+            None,
+            || 1000,
+            &mut evaluator,
+            |_| {},
+        )
+        .unwrap(),
+    );
+    assert_eq!(all.progress.infeasible_trials, 1);
+    assert_eq!(
+        all.progress.last_infeasible.unwrap().observed_raw_at_least,
+        2
+    );
+    assert!(all.best.is_none());
+    spec.max_trials = 2;
+    spec.analytics_search
+        .insert("timeShiftMinutes".into(), vec![json!(0), json!(1)]);
+    let mut evaluator = ResistanceColdStudyEvaluator {
+        input: &input,
+        limits: &limits.research,
+    };
+    let mut checkpoint = paused(
+        run_resistance_study_with_evaluator(
+            &spec,
+            &input,
+            &limits,
+            &CancelToken::new(),
+            None,
+            Some(1),
+            || 1000,
+            &mut evaluator,
+            |_| {},
+        )
+        .unwrap(),
+    );
+    assert!(checkpoint.wire.baseline.is_some());
+    assert!(!checkpoint.wire.baseline_infeasible);
+    checkpoint.wire.baseline = None;
+    let mut never = Fake::default();
+    assert!(
+        run_resistance_study_with_evaluator(
+            &spec,
+            &input,
+            &limits,
+            &CancelToken::new(),
+            Some(checkpoint),
+            None,
+            || 1000,
+            &mut never,
+            |_| {}
+        )
+        .is_err()
+    );
+    assert!(never.calls.is_empty());
+}
+
+#[test]
 fn lifecycle_native_exact_frequency_constructor_and_input_free_admission_share_validation() {
     for (threshold, seconds, count) in [
         (0.6, 864000, Some(6)),

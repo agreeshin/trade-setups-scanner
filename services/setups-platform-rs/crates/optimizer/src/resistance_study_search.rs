@@ -25,13 +25,20 @@ pub(super) struct Record {
     pub phase: StudyPhase,
     pub coordinates: Option<Vec<usize>>,
     pub score_bits: Option<u64>,
-    pub raw: usize,
-    pub clustered: usize,
-    pub eligible: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub raw: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub clustered: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub eligible: Option<usize>,
     pub core_steps: u64,
     pub assessments: u64,
-    pub research_hash: String,
-    pub evaluation_hash: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub research_hash: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub evaluation_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub infeasible: Option<ResistanceSetupCapInfeasibility>,
 }
 impl Record {
     pub fn score(&self) -> Option<f64> {
@@ -60,11 +67,9 @@ pub(super) struct Scheduler {
     random: SearchRng,
     pub attempts: usize,
     pub invalid: usize,
+    outside_infeasible_baseline: bool,
 }
-fn candidate_key(
-    params: &ResistanceShortParams,
-    analytics: &AnalyticsParams,
-) -> StudyResult<String> {
+fn canonical_raw_params(params: &ResistanceShortParams) -> StudyResult<Value> {
     let mut params = serde_json::to_value(params).map_err(|e| invalid(e.to_string()))?;
     if params["requireDivergence"] == false {
         params
@@ -76,6 +81,16 @@ fn candidate_key(
             .expect("typed parameters")
             .remove("divergenceTimeframes");
     }
+    Ok(params)
+}
+pub(super) fn raw_group_key(params: &ResistanceShortParams) -> StudyResult<String> {
+    digest(&canonical_raw_params(params)?).map_err(Into::into)
+}
+fn candidate_key(
+    params: &ResistanceShortParams,
+    analytics: &AnalyticsParams,
+) -> StudyResult<String> {
+    let params = canonical_raw_params(params)?;
     let mut analytics = serde_json::to_value(analytics).map_err(|e| invalid(e.to_string()))?;
     if analytics["clusterEnabled"] == false {
         analytics
@@ -179,6 +194,7 @@ impl Scheduler {
             random,
             attempts: 0,
             invalid: 0,
+            outside_infeasible_baseline: false,
         })
     }
     fn baseline_coordinates(&self, spec: &ResistanceNativeStudySpec) -> Option<Vec<usize>> {
@@ -342,7 +358,7 @@ impl Scheduler {
             1 => 2.min(dims),
             _ => dims,
         };
-        let stage = (self.records.len() * 4 / spec.max_trials).min(3);
+        let stage = (self.committed() * 4 / spec.max_trials).min(3);
         for offset in 0..count {
             let dim = priority[(step / 4 + offset) % dims];
             let width = self.dimensions[dim].values.len();
@@ -372,7 +388,7 @@ impl Scheduler {
             self.seen.insert(baseline.key.clone());
             return Ok(vec![baseline]);
         }
-        let count = spec.packet_size.min(spec.max_trials - self.records.len());
+        let count = spec.packet_size.min(spec.max_trials - self.committed());
         let mut packet = Vec::with_capacity(count);
         let mut misses = 0;
         while packet.len() < count {
@@ -403,7 +419,7 @@ impl Scheduler {
             let proposal = match self.build(
                 spec,
                 scope,
-                self.records.len() + packet.len(),
+                self.committed() + packet.len(),
                 Some(coords),
                 phase,
                 comparison,
@@ -441,6 +457,9 @@ impl Scheduler {
         self.dimensions.len()
     }
     pub fn committed(&self) -> usize {
-        self.records.len()
+        self.records.len() + usize::from(self.outside_infeasible_baseline)
+    }
+    pub fn observe_outside_infeasible_baseline(&mut self) {
+        self.outside_infeasible_baseline = true;
     }
 }

@@ -22,6 +22,45 @@ pub use post_chain::*;
 
 pub const RESISTANCE_STUDY_VERSION: u16 = 1;
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResistanceStudyFailurePolicy {
+    #[default]
+    FailFast,
+    ContinuousSetupCapInfeasible,
+}
+impl ResistanceStudyFailurePolicy {
+    fn is_strict(&self) -> bool {
+        *self == Self::FailFast
+    }
+}
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+fn is_zero(value: &usize) -> bool {
+    *value == 0
+}
+
+/// A proven lower bound, never a truncated raw count or an analytical result.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResistanceSetupCapInfeasibility {
+    pub group_hash: String,
+    pub observed_raw_at_least: usize,
+    pub allowed_raw: usize,
+    /// True only when a previous proof for the same raw detector group avoided
+    /// this evaluation entirely; its zero work then means actual no work.
+    pub reused: bool,
+    pub work: ResistanceBatchProgress,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResistanceStudyInfeasibleEvent {
+    pub trial_index: usize,
+    pub observed_raw_at_least: usize,
+    pub allowed_raw: usize,
+}
+
 /// Controller-admitted exact requirement for THIS signal duration. Prefer new()
 /// so admission reuses the shared exact-decimal calculator, never display f64.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -180,8 +219,14 @@ pub struct ResistanceStudyEvaluationControl<'a> {
     clock: &'a dyn Fn() -> i64,
     wall_deadline: i64,
     monotonic_deadline: Instant,
+    detector_work: std::cell::Cell<Option<ResistanceBatchProgress>>,
 }
 impl ResistanceStudyEvaluationControl<'_> {
+    /// Trusted evaluators report actual successful detector work, including the
+    /// final failed-cap minute. No scientific counts are inferred from this.
+    pub fn observe_detector_progress(&self, progress: ResistanceBatchProgress) {
+        self.detector_work.set(Some(progress));
+    }
     pub fn stopped(&self) -> bool {
         let stopped = self.cancel.is_cancelled()
             || (self.clock)() >= self.wall_deadline
@@ -222,7 +267,8 @@ impl ResistanceStudyEvaluator for ResistanceColdStudyEvaluator<'_> {
             &spec.objective,
             self.limits,
             control.cancel_token(),
-            |_| {
+            |p| {
+                control.observe_detector_progress(p.detector);
                 control.stopped();
             },
         )?;
@@ -302,7 +348,8 @@ impl ResistanceStudyEvaluator for ResistanceArchivedStudyEvaluator<'_> {
             self.limits,
             control.cancel_token(),
             &mut self.archives,
-            |_| {
+            |p| {
+                control.observe_detector_progress(p.detector);
                 control.stopped();
             },
         )?;
@@ -335,11 +382,16 @@ pub struct ResistanceNativeStudyProgress {
     pub scorable_trials: usize,
     pub attempted_proposals: usize,
     pub invalid_proposals: usize,
-    /// Successful whole-packet work only; not interrupted/discarded effort.
+    /// Actual whole-packet committed work, including infeasibility decisions;
+    /// excludes effort in interrupted/discarded packets.
     pub committed_core_steps: u64,
     pub committed_assessments: u64,
     pub best_score: Option<f64>,
     pub elapsed_ms: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub infeasible_trials: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_infeasible: Option<ResistanceStudyInfeasibleEvent>,
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ResistanceNativeStudyOutcome {
@@ -350,6 +402,15 @@ pub struct ResistanceNativeStudyOutcome {
     pub best: Option<ResistanceStudyWinner>,
     pub progress: ResistanceNativeStudyProgress,
     pub reason: TerminationReason,
+    #[serde(
+        default,
+        skip_serializing_if = "ResistanceStudyFailurePolicy::is_strict"
+    )]
+    pub failure_policy: ResistanceStudyFailurePolicy,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate_setup_cap: Option<usize>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub baseline_infeasible: bool,
 }
 pub const RESISTANCE_STUDY_OUTCOME_VERSION: u16 = 1;
 
@@ -413,8 +474,27 @@ impl ResistanceNativeStudyResultV1 {
             || !hex(&outcome.input_hash)
             || p.committed_trials > 4096
             || p.scorable_trials > p.committed_trials
-            || outcome.baseline.is_some() != (p.committed_trials > 0)
+            || outcome.baseline.is_some()
+                != (p.committed_trials > 0 && !outcome.baseline_infeasible)
             || outcome.best.is_some() != (p.scorable_trials > 0)
+            || p.scorable_trials.saturating_add(p.infeasible_trials) > p.committed_trials
+            || (p.infeasible_trials == 0) != p.last_infeasible.is_none()
+            || p.last_infeasible.is_some_and(|e| {
+                e.trial_index >= p.committed_trials
+                    || e.allowed_raw.checked_add(1) != Some(e.observed_raw_at_least)
+            })
+            || (outcome.failure_policy.is_strict()
+                && (outcome.candidate_setup_cap.is_some()
+                    || outcome.baseline_infeasible
+                    || p.infeasible_trials != 0))
+            || (!outcome.failure_policy.is_strict() && outcome.candidate_setup_cap.is_none())
+            || (outcome.baseline_infeasible
+                && (p.infeasible_trials == 0
+                    || p.committed_trials == 0
+                    || outcome
+                        .best
+                        .as_ref()
+                        .is_some_and(|w| w.trial.trial_index == 0)))
             || f.profile_id.is_empty()
             || f.profile_id.len() > 128
             || f.profile_id.chars().any(char::is_control)
@@ -478,6 +558,17 @@ struct Wire {
     baseline: Option<ResistanceStudyTrialSummary>,
     winner: Option<ResistanceStudyWinner>,
     progress: ResistanceNativeStudyProgress,
+    #[serde(
+        default,
+        skip_serializing_if = "ResistanceStudyFailurePolicy::is_strict"
+    )]
+    failure_policy: ResistanceStudyFailurePolicy,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    candidate_setup_cap: Option<usize>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    baseline_infeasible: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    baseline_setup_cap: Option<ResistanceSetupCapInfeasibility>,
 }
 pub struct ResistanceStudyCheckpoint {
     wire: Wire,
@@ -495,8 +586,25 @@ impl ResistanceStudyCheckpoint {
         limits: &ResistanceStudyLimits,
         cancel: &CancelToken,
     ) -> StudyResult<Self> {
-        validate_resistance_study_spec(spec, limits)?;
-        let (study_hash, input_hash) = frozen_scope(spec, input, limits, cancel)?;
+        Self::initial_with_policy(
+            spec,
+            input,
+            limits,
+            cancel,
+            ResistanceStudyFailurePolicy::FailFast,
+        )
+    }
+    pub fn initial_with_policy(
+        spec: &ResistanceNativeStudySpec,
+        input: &ResistanceStudyInput,
+        limits: &ResistanceStudyLimits,
+        cancel: &CancelToken,
+        failure_policy: ResistanceStudyFailurePolicy,
+    ) -> StudyResult<Self> {
+        validate_resistance_study_spec_with_policy(spec, limits, failure_policy)?;
+        let (_, input_hash) = frozen_scope(spec, input, limits, cancel)?;
+        let candidate_setup_cap = setup_cap_for_policy(failure_policy, limits);
+        let study_hash = policy_scope_hash(spec, &input_hash, failure_policy, candidate_setup_cap)?;
         let checkpoint = Self {
             wire: Wire {
                 version: RESISTANCE_STUDY_VERSION,
@@ -506,6 +614,10 @@ impl ResistanceStudyCheckpoint {
                 baseline: None,
                 winner: None,
                 progress: ResistanceNativeStudyProgress::default(),
+                failure_policy,
+                candidate_setup_cap,
+                baseline_infeasible: false,
+                baseline_setup_cap: None,
             },
         };
         checkpoint.encode(limits)?;
@@ -519,6 +631,12 @@ impl ResistanceStudyCheckpoint {
     }
     pub fn progress(&self) -> ResistanceNativeStudyProgress {
         self.wire.progress
+    }
+    pub fn failure_policy(&self) -> ResistanceStudyFailurePolicy {
+        self.wire.failure_policy
+    }
+    pub fn candidate_setup_cap(&self) -> Option<usize> {
+        self.wire.candidate_setup_cap
     }
     /// Decode with the owner's trusted checksum first. expected_input_hash is
     /// the authenticated native input hash retained by that same owner, not a
@@ -534,10 +652,18 @@ impl ResistanceStudyCheckpoint {
         if stopped_at_unix_ms < spec.started_at_unix_ms {
             return Err(invalid("stop clock precedes original study start"));
         }
-        validate_resistance_study_spec(spec, limits)?;
+        validate_resistance_study_spec_with_policy(spec, limits, self.wire.failure_policy)?;
         self.encode(limits)?;
         if self.wire.input_hash != expected_input_hash
-            || self.wire.study_hash != study_scope_hash(spec, expected_input_hash)?
+            || self.wire.candidate_setup_cap
+                != setup_cap_for_policy(self.wire.failure_policy, limits)
+            || self.wire.study_hash
+                != policy_scope_hash(
+                    spec,
+                    expected_input_hash,
+                    self.wire.failure_policy,
+                    self.wire.candidate_setup_cap,
+                )?
         {
             return Err(ResistanceStudyError::InvalidCheckpoint(
                 "stop native spec/input identity differs",
@@ -564,6 +690,9 @@ impl ResistanceStudyCheckpoint {
             best: wire.winner,
             progress: wire.progress,
             reason: TerminationReason::Cancelled,
+            failure_policy: wire.failure_policy,
+            candidate_setup_cap: wire.candidate_setup_cap,
+            baseline_infeasible: wire.baseline_infeasible,
         })
     }
     pub fn encode(&self, limits: &ResistanceStudyLimits) -> StudyResult<(Vec<u8>, String)> {
@@ -657,6 +786,71 @@ fn study_scope_hash(spec: &ResistanceNativeStudySpec, input_hash: &str) -> Study
         input_hash,
     ))
     .map_err(Into::into)
+}
+fn setup_cap_for_policy(
+    policy: ResistanceStudyFailurePolicy,
+    limits: &ResistanceStudyLimits,
+) -> Option<usize> {
+    (!policy.is_strict()).then_some(limits.research.detector.max_setups)
+}
+fn policy_scope_hash(
+    spec: &ResistanceNativeStudySpec,
+    input_hash: &str,
+    policy: ResistanceStudyFailurePolicy,
+    cap: Option<usize>,
+) -> StudyResult<String> {
+    let strict = study_scope_hash(spec, input_hash)?;
+    match (policy, cap) {
+        (ResistanceStudyFailurePolicy::FailFast, None) => Ok(strict),
+        (ResistanceStudyFailurePolicy::ContinuousSetupCapInfeasible, Some(cap)) => {
+            digest(&("resistance-continuous-setup-cap-v1", strict, cap)).map_err(Into::into)
+        }
+        _ => Err(invalid("native failure policy/cap identity mismatch")),
+    }
+}
+pub fn validate_resistance_study_spec_with_policy(
+    spec: &ResistanceNativeStudySpec,
+    limits: &ResistanceStudyLimits,
+    policy: ResistanceStudyFailurePolicy,
+) -> StudyResult<()> {
+    validate_resistance_study_spec(spec, limits)?;
+    validate_failure_policy(spec, policy)?;
+    validate_policy_budget(spec, limits, policy)
+}
+fn validate_policy_budget(
+    spec: &ResistanceNativeStudySpec,
+    limits: &ResistanceStudyLimits,
+    policy: ResistanceStudyFailurePolicy,
+) -> StudyResult<()> {
+    if !policy.is_strict() {
+        // Per-trial headroom covers both ledger copies plus the bounded
+        // operation-local group proof index; no raw setups/matrices are cached.
+        bounded(
+            "native_retained_bytes",
+            retained_bytes(spec)
+                .saturating_add(spec.max_trials.saturating_mul(1024))
+                .saturating_add(1024),
+            limits.max_retained_bytes,
+        )?;
+    }
+    Ok(())
+}
+fn validate_failure_policy(
+    spec: &ResistanceNativeStudySpec,
+    policy: ResistanceStudyFailurePolicy,
+) -> StudyResult<()> {
+    if !policy.is_strict()
+        && (!matches!(
+            spec.options.bootstrap,
+            ResistanceBootstrap::CausalWarmup { .. }
+        ) || spec.research.setup_maturity != 0.0
+            || spec.objective.observation_cutoff.is_none())
+    {
+        return Err(invalid(
+            "continuous setup-cap policy requires causal bootstrap and frozen cutoff",
+        ));
+    }
+    Ok(())
 }
 
 /// Input-free admission uses execution's native schema/domain/resource/byte
@@ -793,16 +987,21 @@ fn validate(spec: &ResistanceNativeStudySpec, limits: &ResistanceStudyLimits) ->
             .validate_for_study()
             .map_err(|e| invalid(e.to_string()))?;
     }
+    bounded(
+        "native_retained_bytes",
+        retained_bytes(spec),
+        limits.max_retained_bytes,
+    )?;
+    Ok(())
+}
+fn retained_bytes(spec: &ResistanceNativeStudySpec) -> usize {
     let cells = spec.research.tp_levels.len() * spec.research.sl_levels.len();
-    let state = spec
-        .max_trials
+    spec.max_trials
         .saturating_mul(2 * (1024 + 20 * size_of::<usize>()))
         .saturating_add((spec.packet_size + 1).saturating_mul(
             4096 + cells * (size_of::<MatrixCell>() + size_of::<ContinuousCellDiagnostics>()),
         ))
-        .saturating_add(1024 * 1024);
-    bounded("native_retained_bytes", state, limits.max_retained_bytes)?;
-    Ok(())
+        .saturating_add(1024 * 1024)
 }
 fn score(
     spec: &ResistanceNativeStudySpec,
@@ -931,69 +1130,195 @@ fn winner(
     })
 }
 
+fn verify_cap_proof(
+    proof: &ResistanceSetupCapInfeasibility,
+    trial: &ResistanceStudyTrial,
+    groups: &mut BTreeMap<String, ResistanceSetupCapInfeasibility>,
+    limits: &ResistanceStudyLimits,
+) -> StudyResult<()> {
+    let bad = ResistanceStudyError::InvalidCheckpoint;
+    if proof.group_hash != scheduling::raw_group_key(&trial.params)?
+        || proof.allowed_raw != limits.research.detector.max_setups
+        || proof.allowed_raw.checked_add(1) != Some(proof.observed_raw_at_least)
+    {
+        return Err(bad("native infeasible group/cap proof differs"));
+    }
+    if let Some(previous) = groups.get(&proof.group_hash) {
+        if !proof.reused
+            || proof.work != ResistanceBatchProgress::default()
+            || proof.observed_raw_at_least != previous.observed_raw_at_least
+        {
+            return Err(bad("native infeasible sibling work/proof differs"));
+        }
+    } else {
+        if proof.reused
+            || proof.work.setups != proof.allowed_raw
+            || proof.work.core_steps > limits.research.detector.max_core_steps
+        {
+            return Err(bad("native original infeasible proof has invalid work"));
+        }
+        groups.insert(proof.group_hash.clone(), proof.clone());
+    }
+    Ok(())
+}
 fn verify_resume(
     spec: &ResistanceNativeStudySpec,
     scope: &str,
     wire: &Wire,
     scheduler: &mut Scheduler,
     limits: &ResistanceStudyLimits,
-) -> StudyResult<()> {
+) -> StudyResult<BTreeMap<String, ResistanceSetupCapInfeasibility>> {
     let bad = ResistanceStudyError::InvalidCheckpoint;
     if wire.version != RESISTANCE_STUDY_VERSION
         || wire.ledger.len() > spec.max_trials
-        || wire.progress.committed_trials != wire.ledger.len()
+        || wire.progress.committed_trials > spec.max_trials
         || !hex(&wire.study_hash)
         || !hex(&wire.input_hash)
+        || wire.candidate_setup_cap != setup_cap_for_policy(wire.failure_policy, limits)
+        || wire.study_hash != scope
+        || wire.baseline_infeasible != wire.baseline_setup_cap.is_some()
+        || (wire.failure_policy.is_strict()
+            && (wire.baseline_infeasible || wire.progress.infeasible_trials != 0))
     {
         return Err(bad("native cursor header/count mismatch"));
     }
-    if wire.ledger.is_empty() {
+    let mut groups = BTreeMap::new();
+    if wire.progress.committed_trials == 0 {
         let mut empty = wire.progress;
         empty.elapsed_ms = 0;
         if wire.baseline.is_some()
             || wire.winner.is_some()
+            || wire.baseline_infeasible
+            || !wire.ledger.is_empty()
             || empty != ResistanceNativeStudyProgress::default()
         {
             return Err(bad("native genesis cursor contains uncommitted state"));
         }
-        return Ok(());
+        return Ok(groups);
     }
     let mut at = 0;
     let mut packets = 0;
     let mut core = 0_u64;
     let mut assessments = 0_u64;
+    let mut baseline = None;
+    let mut infeasible = 0;
+    let mut last_infeasible = None;
     let mut best: Option<(&Record, ResistanceStudyTrial)> = None;
-    while at < wire.ledger.len() {
+    while scheduler.committed() < wire.progress.committed_trials {
         let proposals = scheduler.packet(spec, scope, || false)?;
-        if proposals.is_empty() || at + proposals.len() > wire.ledger.len() {
+        if proposals.is_empty()
+            || scheduler.committed() + proposals.len() > wire.progress.committed_trials
+        {
             return Err(bad("checkpoint cuts a deterministic packet"));
         }
-        for (proposal, record) in proposals.into_iter().zip(&wire.ledger[at..]) {
+        for proposal in proposals {
+            if proposal.trial.trial_index == 0
+                && proposal.coordinates.is_none()
+                && wire.baseline_infeasible
+            {
+                let proof = wire
+                    .baseline_setup_cap
+                    .as_ref()
+                    .ok_or(bad("missing native baseline cap proof"))?;
+                verify_cap_proof(proof, &proposal.trial, &mut groups, limits)?;
+                core = core
+                    .checked_add(proof.work.core_steps)
+                    .ok_or(bad("core counter overflow"))?;
+                assessments = assessments
+                    .checked_add(proof.work.assessments)
+                    .ok_or(bad("assessment counter overflow"))?;
+                infeasible += 1;
+                last_infeasible = Some(ResistanceStudyInfeasibleEvent {
+                    trial_index: 0,
+                    observed_raw_at_least: proof.observed_raw_at_least,
+                    allowed_raw: proof.allowed_raw,
+                });
+                scheduler.observe_outside_infeasible_baseline();
+                continue;
+            }
+            let record = wire
+                .ledger
+                .get(at)
+                .ok_or(bad("native committed record missing"))?;
+            at += 1;
             if record.trial != proposal.trial.trial_index
                 || record.packet != packets
                 || record.key != proposal.key
                 || record.phase != proposal.trial.phase
                 || record.coordinates != proposal.coordinates
                 || record.score().is_some_and(|v| !v.is_finite())
-                || record.raw > limits.research.detector.max_setups
-                || record.eligible > record.clustered
-                || record.clustered > record.raw
-                || !hex(&record.evaluation_hash)
-                || !hex(&record.research_hash)
-                || (record.score().is_some()
-                    && !spec
-                        .profile
-                        .required_setup_count
-                        .is_some_and(|n| record.eligible >= n))
             {
                 return Err(bad("native scheduler cursor/record mismatch"));
             }
-            if let Some(value) = record.score() {
-                if best
-                    .as_ref()
-                    .is_none_or(|(old, _)| value > old.score().expect("scorable record"))
+            if let Some(proof) = &record.infeasible {
+                if wire.failure_policy.is_strict()
+                    || record.coordinates.is_none()
+                    || record.score_bits.is_some()
+                    || record.raw.is_some()
+                    || record.clustered.is_some()
+                    || record.eligible.is_some()
+                    || record.research_hash.is_some()
+                    || record.evaluation_hash.is_some()
+                    || record.core_steps != proof.work.core_steps
+                    || record.assessments != proof.work.assessments
                 {
-                    best = Some((record, proposal.trial.clone()));
+                    return Err(bad(
+                        "native infeasible record contains fabricated science/work",
+                    ));
+                }
+                verify_cap_proof(proof, &proposal.trial, &mut groups, limits)?;
+                if record.trial == 0
+                    && (!wire.baseline_infeasible
+                        || wire.baseline_setup_cap.as_ref() != Some(proof))
+                {
+                    return Err(bad("native baseline infeasible marker/proof differs"));
+                }
+                infeasible += 1;
+                last_infeasible = Some(ResistanceStudyInfeasibleEvent {
+                    trial_index: record.trial,
+                    observed_raw_at_least: proof.observed_raw_at_least,
+                    allowed_raw: proof.allowed_raw,
+                });
+            } else {
+                let (Some(raw), Some(clustered), Some(eligible), Some(research), Some(evaluation)) = (
+                    record.raw,
+                    record.clustered,
+                    record.eligible,
+                    record.research_hash.as_ref(),
+                    record.evaluation_hash.as_ref(),
+                ) else {
+                    return Err(bad("native evaluated record lost scientific fields"));
+                };
+                if raw > limits.research.detector.max_setups
+                    || eligible > clustered
+                    || clustered > raw
+                    || !hex(research)
+                    || !hex(evaluation)
+                    || (record.score().is_some()
+                        && !spec
+                            .profile
+                            .required_setup_count
+                            .is_some_and(|n| eligible >= n))
+                {
+                    return Err(bad("native evaluated record counts/hash differ"));
+                }
+                if record.trial == 0 {
+                    if wire.baseline_infeasible {
+                        return Err(bad("native evaluated baseline marked infeasible"));
+                    }
+                    baseline = Some(ResistanceStudyTrialSummary {
+                        trial_index: 0,
+                        eligible_setup_count: eligible,
+                        objective_score: record.score(),
+                    });
+                }
+                if let Some(value) = record.score() {
+                    if best
+                        .as_ref()
+                        .is_none_or(|(old, _)| value > old.score().expect("scorable record"))
+                    {
+                        best = Some((record, proposal.trial.clone()));
+                    }
                 }
             }
             core = core
@@ -1004,14 +1329,11 @@ fn verify_resume(
                 .ok_or(bad("assessment counter overflow"))?;
             scheduler.observe(&proposal, record.clone());
         }
-        at = scheduler.committed();
         packets += 1;
     }
-    let baseline = ResistanceStudyTrialSummary {
-        trial_index: 0,
-        eligible_setup_count: wire.ledger[0].eligible,
-        objective_score: wire.ledger[0].score(),
-    };
+    if at != wire.ledger.len() {
+        return Err(bad("native ledger has uncommitted extra records"));
+    }
     if core > limits.max_committed_core_steps {
         return Err(ResistanceStudyError::ResourceLimit {
             resource: "native_committed_core_steps",
@@ -1019,7 +1341,10 @@ fn verify_resume(
             limit: limits.max_committed_core_steps as u128,
         });
     }
-    if wire.baseline != Some(baseline)
+    if wire.baseline != baseline
+        || wire.baseline.is_some() == wire.baseline_infeasible
+        || infeasible != wire.progress.infeasible_trials
+        || last_infeasible != wire.progress.last_infeasible
         || packets != wire.progress.committed_packets
         || core != wire.progress.committed_core_steps
         || assessments != wire.progress.committed_assessments
@@ -1041,7 +1366,7 @@ fn verify_resume(
         (Some((record, trial)), Some(saved)) => {
             if saved.trial != trial
                 || saved.objective_score.to_bits() != record.score_bits.expect("scorable record")
-                || saved.eligible_setup_count != record.eligible
+                || Some(saved.eligible_setup_count) != record.eligible
             {
                 return Err(bad("native winner does not match committed selection"));
             }
@@ -1050,14 +1375,14 @@ fn verify_resume(
                 research_hash: saved.research_hash.clone(),
                 matrix: saved.matrix.clone(),
                 diagnostics: saved.diagnostics.clone(),
-                raw_setup_count: record.raw,
-                cluster_selected_count: record.clustered,
-                eligible_setup_count: record.eligible,
+                raw_setup_count: record.raw.expect("validated evaluated record"),
+                cluster_selected_count: record.clustered.expect("validated evaluated record"),
+                eligible_setup_count: record.eligible.expect("validated evaluated record"),
                 core_steps: record.core_steps,
                 assessments: record.assessments,
             };
             validate_evaluation(spec, &trial, &evaluation, limits)?;
-            if evaluation_hash(&evaluation)? != record.evaluation_hash
+            if Some(evaluation_hash(&evaluation)?) != record.evaluation_hash
                 || score(spec, &evaluation).map(f64::to_bits) != record.score_bits
                 || winner(spec, trial, evaluation, saved.objective_score)? != *saved
             {
@@ -1066,7 +1391,7 @@ fn verify_resume(
         }
         _ => return Err(bad("native winner presence mismatch")),
     }
-    Ok(())
+    Ok(groups)
 }
 
 fn now_ms() -> i64 {
@@ -1074,6 +1399,71 @@ fn now_ms() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis().min(i64::MAX as u128) as i64)
         .unwrap_or(-1)
+}
+
+enum TrialDisposition {
+    Evaluated(ResistanceStudyTrialEvaluation),
+    Infeasible(ResistanceSetupCapInfeasibility),
+}
+impl TrialDisposition {
+    fn work(&self) -> (u64, u64) {
+        match self {
+            Self::Evaluated(e) => (e.core_steps, e.assessments),
+            Self::Infeasible(e) => (e.work.core_steps, e.work.assessments),
+        }
+    }
+}
+fn is_setup_cap(error: &ResistanceStudyError) -> bool {
+    matches!(
+        error,
+        ResistanceStudyError::Evaluation(ResistanceEvaluationError::ResourceLimit {
+            resource: "setups",
+            ..
+        })
+    )
+}
+fn classify_setup_cap(
+    error: &ResistanceStudyError,
+    group_hash: String,
+    control: &ResistanceStudyEvaluationControl<'_>,
+    limits: &ResistanceStudyLimits,
+) -> StudyResult<ResistanceSetupCapInfeasibility> {
+    let ResistanceStudyError::Evaluation(ResistanceEvaluationError::ResourceLimit {
+        resource: "setups",
+        requested,
+        limit,
+    }) = error
+    else {
+        return Err(ResistanceStudyError::EvaluatorContract(
+            "only native raw setup cap is infeasible",
+        ));
+    };
+    let allowed_raw = limits.research.detector.max_setups;
+    let observed_raw_at_least = allowed_raw
+        .checked_add(1)
+        .ok_or_else(|| invalid("native setup cap count overflow"))?;
+    let work = control
+        .detector_work
+        .get()
+        .ok_or(ResistanceStudyError::EvaluatorContract(
+            "setup cap lacks actual detector work",
+        ))?;
+    if *limit != allowed_raw as u128
+        || *requested != observed_raw_at_least as u128
+        || work.setups != allowed_raw
+        || work.core_steps > limits.research.detector.max_core_steps
+    {
+        return Err(ResistanceStudyError::EvaluatorContract(
+            "invalid native setup cap evidence",
+        ));
+    }
+    Ok(ResistanceSetupCapInfeasibility {
+        group_hash,
+        observed_raw_at_least,
+        allowed_raw,
+        reused: false,
+        work,
+    })
 }
 
 pub fn run_resistance_study(
@@ -1100,6 +1490,32 @@ pub fn run_resistance_study(
     )
 }
 
+pub fn run_resistance_study_with_policy(
+    spec: &ResistanceNativeStudySpec,
+    input: &ResistanceStudyInput,
+    limits: &ResistanceStudyLimits,
+    cancel: &CancelToken,
+    failure_policy: ResistanceStudyFailurePolicy,
+    progress: impl FnMut(ResistanceNativeStudyProgress),
+) -> StudyResult<ResistanceNativeStudyExit> {
+    let mut evaluator = ResistanceColdStudyEvaluator {
+        input,
+        limits: &limits.research,
+    };
+    run_resistance_study_with_evaluator_and_policy(
+        spec,
+        input,
+        limits,
+        cancel,
+        failure_policy,
+        None,
+        None,
+        now_ms,
+        &mut evaluator,
+        progress,
+    )
+}
+
 /// A pause is only admitted AFTER a whole deterministic packet. The caller owns
 /// checkpoint persistence and the original frozen input; no scheduler/timer is
 /// created here. clock is an internal runtime dependency, never HTTP input.
@@ -1113,11 +1529,40 @@ pub fn run_resistance_study_with_evaluator(
     stop_after_packets: Option<usize>,
     clock: impl Fn() -> i64,
     evaluator: &mut impl ResistanceStudyEvaluator,
+    progress: impl FnMut(ResistanceNativeStudyProgress),
+) -> StudyResult<ResistanceNativeStudyExit> {
+    run_resistance_study_with_evaluator_and_policy(
+        spec,
+        input,
+        limits,
+        cancel,
+        ResistanceStudyFailurePolicy::FailFast,
+        resume,
+        stop_after_packets,
+        clock,
+        evaluator,
+        progress,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_resistance_study_with_evaluator_and_policy(
+    spec: &ResistanceNativeStudySpec,
+    input: &ResistanceStudyInput,
+    limits: &ResistanceStudyLimits,
+    cancel: &CancelToken,
+    failure_policy: ResistanceStudyFailurePolicy,
+    resume: Option<ResistanceStudyCheckpoint>,
+    stop_after_packets: Option<usize>,
+    clock: impl Fn() -> i64,
+    evaluator: &mut impl ResistanceStudyEvaluator,
     mut progress: impl FnMut(ResistanceNativeStudyProgress),
 ) -> StudyResult<ResistanceNativeStudyExit> {
     let start = Instant::now();
     let wall = clock();
     validate(spec, limits)?;
+    validate_failure_policy(spec, failure_policy)?;
+    validate_policy_budget(spec, limits, failure_policy)?;
     if stop_after_packets == Some(0) {
         return Err(invalid("pause packet budget must be positive"));
     }
@@ -1125,15 +1570,22 @@ pub fn run_resistance_study_with_evaluator(
         return Err(invalid("runtime clock before Unix epoch"));
     }
     let mut scheduler = validated_scheduler(spec, limits)?;
-    let (scope, input_hash) = frozen_scope(spec, input, limits, cancel)?;
+    let (_, input_hash) = frozen_scope(spec, input, limits, cancel)?;
+    let candidate_setup_cap = setup_cap_for_policy(failure_policy, limits);
+    let scope = policy_scope_hash(spec, &input_hash, failure_policy, candidate_setup_cap)?;
+    let mut cap_groups = BTreeMap::new();
     let mut wire = if let Some(resume) = resume {
         let wire = resume.wire;
-        if wire.study_hash != scope || wire.input_hash != input_hash {
+        if wire.study_hash != scope
+            || wire.input_hash != input_hash
+            || wire.failure_policy != failure_policy
+            || wire.candidate_setup_cap != candidate_setup_cap
+        {
             return Err(ResistanceStudyError::InvalidCheckpoint(
                 "native frozen spec/input/profile/deadline differs",
             ));
         }
-        verify_resume(spec, &scope, &wire, &mut scheduler, limits)?;
+        cap_groups = verify_resume(spec, &scope, &wire, &mut scheduler, limits)?;
         wire
     } else {
         Wire {
@@ -1144,6 +1596,10 @@ pub fn run_resistance_study_with_evaluator(
             baseline: None,
             winner: None,
             progress: ResistanceNativeStudyProgress::default(),
+            failure_policy,
+            candidate_setup_cap,
+            baseline_infeasible: false,
+            baseline_setup_cap: None,
         }
     };
     let wall_elapsed = wall.saturating_sub(spec.started_at_unix_ms).max(0) as u64;
@@ -1157,6 +1613,7 @@ pub fn run_resistance_study_with_evaluator(
         clock: &clock,
         wall_deadline: spec.deadline_unix_ms,
         monotonic_deadline: start + Duration::from_millis(remaining),
+        detector_work: std::cell::Cell::new(None),
     };
     let elapsed = || {
         prior_elapsed
@@ -1172,7 +1629,7 @@ pub fn run_resistance_study_with_evaluator(
                 TerminationReason::TimeBudget
             };
         }
-        if wire.ledger.len() >= spec.max_trials {
+        if scheduler.committed() >= spec.max_trials {
             break TerminationReason::TrialBudget;
         }
         let packet = scheduler.packet(spec, &scope, || control.stopped())?;
@@ -1193,6 +1650,19 @@ pub fn run_resistance_study_with_evaluator(
                 interrupted = true;
                 break;
             }
+            let group = if failure_policy.is_strict() {
+                None
+            } else {
+                Some(scheduling::raw_group_key(&proposal.trial.params)?)
+            };
+            if let Some(proof) = group.as_ref().and_then(|key| cap_groups.get(key)) {
+                let mut proof: ResistanceSetupCapInfeasibility = proof.clone();
+                proof.reused = true;
+                proof.work = ResistanceBatchProgress::default();
+                evaluated.push(TrialDisposition::Infeasible(proof));
+                continue;
+            }
+            control.detector_work.set(None);
             match evaluator.evaluate(spec, &proposal.trial, &control) {
                 Ok(result) => {
                     validate_evaluation(spec, &proposal.trial, &result, limits)?;
@@ -1200,13 +1670,27 @@ pub fn run_resistance_study_with_evaluator(
                         interrupted = true;
                         break;
                     }
-                    evaluated.push(result);
+                    evaluated.push(TrialDisposition::Evaluated(result));
                 }
                 Err(ResistanceStudyError::Evaluation(ResistanceEvaluationError::Cancelled {
                     ..
                 })) if control.stopped() => {
                     interrupted = true;
                     break;
+                }
+                Err(error) if !failure_policy.is_strict() && is_setup_cap(&error) => {
+                    if control.stopped() {
+                        interrupted = true;
+                        break;
+                    }
+                    let proof = classify_setup_cap(
+                        &error,
+                        group.expect("continuous group"),
+                        &control,
+                        limits,
+                    )?;
+                    cap_groups.insert(proof.group_hash.clone(), proof.clone());
+                    evaluated.push(TrialDisposition::Infeasible(proof));
                 }
                 Err(error) => return Err(error),
             }
@@ -1220,11 +1704,11 @@ pub fn run_resistance_study_with_evaluator(
         }
         let packet_core = evaluated
             .iter()
-            .try_fold(0_u64, |sum, e| sum.checked_add(e.core_steps))
+            .try_fold(0_u64, |sum, e| sum.checked_add(e.work().0))
             .ok_or_else(|| invalid("native core counter overflow"))?;
         let packet_assessments = evaluated
             .iter()
-            .try_fold(0_u64, |sum, e| sum.checked_add(e.assessments))
+            .try_fold(0_u64, |sum, e| sum.checked_add(e.work().1))
             .ok_or_else(|| invalid("native assessment counter overflow"))?;
         let core = wire
             .progress
@@ -1243,7 +1727,46 @@ pub fn run_resistance_study_with_evaluator(
             .committed_assessments
             .checked_add(packet_assessments)
             .ok_or_else(|| invalid("native assessment counter overflow"))?;
-        for (proposal, evaluation) in packet.into_iter().zip(evaluated) {
+        for (proposal, disposition) in packet.into_iter().zip(evaluated) {
+            let evaluation = match disposition {
+                TrialDisposition::Evaluated(evaluation) => evaluation,
+                TrialDisposition::Infeasible(proof) => {
+                    wire.progress.infeasible_trials += 1;
+                    wire.progress.last_infeasible = Some(ResistanceStudyInfeasibleEvent {
+                        trial_index: proposal.trial.trial_index,
+                        observed_raw_at_least: proof.observed_raw_at_least,
+                        allowed_raw: proof.allowed_raw,
+                    });
+                    if proposal.trial.trial_index == 0 {
+                        wire.baseline_infeasible = true;
+                        wire.baseline = None;
+                        wire.baseline_setup_cap = Some(proof.clone());
+                    }
+                    if proposal.trial.trial_index == 0 && proposal.coordinates.is_none() {
+                        scheduler.observe_outside_infeasible_baseline();
+                        continue;
+                    }
+                    let record = Record {
+                        trial: proposal.trial.trial_index,
+                        packet: wire.progress.committed_packets,
+                        key: proposal.key.clone(),
+                        phase: proposal.trial.phase,
+                        coordinates: proposal.coordinates.clone(),
+                        score_bits: None,
+                        raw: None,
+                        clustered: None,
+                        eligible: None,
+                        core_steps: proof.work.core_steps,
+                        assessments: proof.work.assessments,
+                        research_hash: None,
+                        evaluation_hash: None,
+                        infeasible: Some(proof),
+                    };
+                    scheduler.observe(&proposal, record.clone());
+                    wire.ledger.push(record);
+                    continue;
+                }
+            };
             let metric = score(spec, &evaluation);
             let record = Record {
                 trial: proposal.trial.trial_index,
@@ -1252,13 +1775,14 @@ pub fn run_resistance_study_with_evaluator(
                 phase: proposal.trial.phase,
                 coordinates: proposal.coordinates.clone(),
                 score_bits: metric.map(f64::to_bits),
-                raw: evaluation.raw_setup_count,
-                clustered: evaluation.cluster_selected_count,
-                eligible: evaluation.eligible_setup_count,
+                raw: Some(evaluation.raw_setup_count),
+                clustered: Some(evaluation.cluster_selected_count),
+                eligible: Some(evaluation.eligible_setup_count),
                 core_steps: evaluation.core_steps,
                 assessments: evaluation.assessments,
-                research_hash: evaluation.research_hash.clone(),
-                evaluation_hash: evaluation_hash(&evaluation)?,
+                research_hash: Some(evaluation.research_hash.clone()),
+                evaluation_hash: Some(evaluation_hash(&evaluation)?),
+                infeasible: None,
             };
             if record.trial == 0 {
                 wire.baseline = Some(ResistanceStudyTrialSummary {
@@ -1280,7 +1804,7 @@ pub fn run_resistance_study_with_evaluator(
             scheduler.observe(&proposal, record.clone());
             wire.ledger.push(record);
         }
-        wire.progress.committed_trials = wire.ledger.len();
+        wire.progress.committed_trials = scheduler.committed();
         wire.progress.committed_packets += 1;
         new_packets += 1;
         wire.progress.attempted_proposals = scheduler.attempts;
@@ -1297,7 +1821,7 @@ pub fn run_resistance_study_with_evaluator(
                 TerminationReason::TimeBudget
             };
         }
-        if wire.ledger.len() < spec.max_trials
+        if scheduler.committed() < spec.max_trials
             && stop_after_packets.is_some_and(|maximum| new_packets >= maximum)
         {
             return Ok(ResistanceNativeStudyExit::Suspended(
@@ -1318,6 +1842,9 @@ pub fn run_resistance_study_with_evaluator(
             best: wire.winner,
             progress: wire.progress,
             reason,
+            failure_policy: wire.failure_policy,
+            candidate_setup_cap: wire.candidate_setup_cap,
+            baseline_infeasible: wire.baseline_infeasible,
         },
     ))
 }

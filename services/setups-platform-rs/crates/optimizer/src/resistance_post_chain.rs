@@ -192,6 +192,7 @@ fn validate_selection<'a>(
 ) -> StudyResult<&'a ResistanceStudyWinner> {
     cancelled(cancel, 0)?;
     validate(spec, &limits.study)?;
+    validate_failure_policy(spec, outcome.failure_policy)?;
     Scheduler::new(spec, &limits.study)?;
     let mut sink = crate::checkpoint::BoundedBytes {
         bytes: Vec::new(),
@@ -205,7 +206,15 @@ fn validate_selection<'a>(
     drop(sink);
     let frozen = input_hash(input, &limits.study, cancel)?;
     if outcome.input_hash != frozen
-        || outcome.study_hash != study_scope_hash(spec, &frozen)?
+        || outcome.study_hash
+            != policy_scope_hash(
+                spec,
+                &frozen,
+                outcome.failure_policy,
+                outcome.candidate_setup_cap,
+            )?
+        || outcome.candidate_setup_cap
+            != setup_cap_for_policy(outcome.failure_policy, &limits.study)
         || outcome.profile != spec.profile
         || outcome.reason == TerminationReason::Cancelled
         || !matches!(

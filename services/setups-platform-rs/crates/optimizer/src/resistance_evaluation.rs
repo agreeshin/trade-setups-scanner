@@ -799,6 +799,9 @@ fn evaluate_resistance_batch_impl(
                                 u64::from(emission.decision == ResistanceDecision::Unavailable);
                         }
                         if let Some(setup) = emission.setup.filter(|_| export) {
+                            if counters.setups >= limits.max_setups {
+                                progress(counters);
+                            }
                             cap(
                                 "setups",
                                 (counters.setups as u128) + 1,
