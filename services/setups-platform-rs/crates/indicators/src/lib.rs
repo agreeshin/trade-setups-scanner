@@ -25,6 +25,7 @@ pub use pivot::{PivotFrame, PivotHighRay, PivotLimits, PivotParams, Ray, RayEven
 pub use resistance::{ResistanceCore, ResistanceParams, ResistanceLimits, ResistanceHlc,
     ResistanceFrame, ResistanceReadiness, ResistanceGate, ResistanceError,
     ResistanceRayEvidence, ResistanceImbalanceEvidence, ResistanceImbalancePart, ResistanceDivergenceEvidence};
+pub use resistance::{ResistancePreparedFrame, ResistanceFeatureQuery, ResistanceAssessment};
 pub use rsi::{RsiFrame, RsiInput, RsiParams, RsiWilder};
 pub use timeframe::Timeframe;
 

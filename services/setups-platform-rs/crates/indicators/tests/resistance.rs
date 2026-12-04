@@ -1,3 +1,4 @@
+use setups_indicators::ResistanceFeatureQuery;
 use setups_indicators::{
     Direction, DivergenceParams, Error, Fixed, Identity, PivotParams, ResistanceCore,
     ResistanceError, ResistanceGate, ResistanceHlc, ResistanceLimits, ResistanceParams,
@@ -113,6 +114,97 @@ fn bearish_fragments_deduplicate_the_original_root_and_fills_precede_scoring() {
     let ended = run.step(2820, Some(hlc(111, 99, 99))).unwrap();
     assert!(ended.imbalances.is_empty());
     assert_eq!(split.imbalances[0].contributing_fragments, 2);
+}
+
+#[test]
+fn shared_assessment_refilters_remaining_fragments_then_deduplicates_roots() {
+    let wide_params = params();
+    let mut narrow_params = wide_params.clone();
+    narrow_params.approach_distance_pct = f(5);
+    let mut wide =
+        ResistanceCore::new(identity(), wide_params, ResistanceLimits::default()).unwrap();
+    let mut narrow = ResistanceCore::new(
+        identity(),
+        narrow_params.clone(),
+        ResistanceLimits::default(),
+    )
+    .unwrap();
+    for i in 0..47 {
+        let bar = if i < 45 {
+            match i / 15 {
+                0 => hlc(120, 110, 115),
+                1 => hlc(110, 100, 105),
+                _ => hlc(100, 90, 95),
+            }
+        } else if i == 45 {
+            hlc(106, 104, 105)
+        } else {
+            hlc(99, 95, 99)
+        };
+        let prepared = wide.step_shared(i * 60, Some(bar)).unwrap();
+        let projected = prepared
+            .assess(ResistanceFeatureQuery {
+                approach_distance_pct: f(5),
+                require_divergence: false,
+            })
+            .unwrap();
+        assert_eq!(
+            projected.materialize(&narrow_params).unwrap(),
+            narrow.step(i * 60, Some(bar)).unwrap()
+        );
+        if i == 46 {
+            assert_eq!(prepared.frame().imbalances[0].contributing_fragments, 2);
+            let frame = projected.materialize(&narrow_params).unwrap();
+            assert_eq!(frame.score, Some(1));
+            assert_eq!(frame.imbalances.len(), 1);
+            assert_eq!(frame.imbalances[0].parts.len(), 1);
+            assert_eq!(frame.imbalances[0].contributing_fragments, 1);
+            assert_eq!(frame.imbalances[0].parts[0].lower, f(100));
+        }
+    }
+}
+
+#[test]
+fn assessment_uses_exact_inclusive_upper_band_boundary_not_the_wide_scalar() {
+    let mut p = params();
+    p.approach_distance_pct = f(3);
+    p.pivot_confirmation_minutes = 1;
+    p.imbalance_min_width_percent = f(10000);
+    let mut wide = ResistanceCore::new(identity(), p.clone(), ResistanceLimits::default()).unwrap();
+    for i in 0..45 {
+        let bar = match i {
+            0 => hlc(80, 70, 75),
+            1 => hlc(102, 1, 80),
+            _ => hlc(101, 50, 100),
+        };
+        let prepared = wide.step_shared(i * 60, Some(bar)).unwrap();
+        if i == 44 {
+            assert_eq!(prepared.frame().score, Some(2));
+            for (distance, expected) in [("1.99999999", 0), ("2", 2), ("2.00000001", 2)] {
+                let query = ResistanceFeatureQuery {
+                    approach_distance_pct: distance.parse().unwrap(),
+                    require_divergence: false,
+                };
+                assert_eq!(prepared.assess(query).unwrap().score(), Some(expected));
+            }
+            assert!(
+                prepared
+                    .assess(ResistanceFeatureQuery {
+                        approach_distance_pct: f(4),
+                        require_divergence: false
+                    })
+                    .is_err()
+            );
+            assert!(
+                prepared
+                    .assess(ResistanceFeatureQuery {
+                        approach_distance_pct: f(2),
+                        require_divergence: true
+                    })
+                    .is_err()
+            );
+        }
+    }
 }
 
 #[test]

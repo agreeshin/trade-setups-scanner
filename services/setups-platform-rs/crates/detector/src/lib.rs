@@ -5,6 +5,7 @@ pub mod shared;
 pub use resistance::{ResistanceShortDetector, ResistanceDetectorIdentity, ResistanceBootstrap,
     ResistanceDecision, ResistancePushResult, ResistanceShortSetup, ResistanceShortDirection,
     ResistanceDetectorError};
+pub use resistance::{ResistanceShortConsumer, ResistanceEmission};
 
 use std::collections::VecDeque;
 

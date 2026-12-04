@@ -112,6 +112,8 @@ impl Default for ResistanceLimits {
 pub enum ResistanceError {
     Indicator(Error),
     ResourceLimit { required: usize, allowed: usize },
+    InvalidFeatures,
+    IncompatibleFeatures,
 }
 impl From<Error> for ResistanceError {
     fn from(error: Error) -> Self {
@@ -126,6 +128,7 @@ impl std::fmt::Display for ResistanceError {
         match self {
             Self::ResourceLimit { .. } => write!(f, "resistance resource_limit: {self:?}"),
             Self::Indicator(error) => write!(f, "resistance {error}"),
+            other => write!(f, "resistance {other:?}"),
         }
     }
 }
@@ -227,6 +230,252 @@ pub struct ResistanceFrame {
     pub rays: Vec<ResistanceRayEvidence>,
     pub imbalances: Vec<ResistanceImbalanceEvidence>,
     pub divergences: Vec<ResistanceDivergenceEvidence>,
+}
+
+/// A producer-owned maximum-band envelope. No public constructor, mutable frame
+/// access or Deserialize: a display/JSON ResistanceFrame cannot mint provenance.
+/// The owner drops it after the minute's consumers; assessments only borrow it.
+#[derive(Debug)]
+pub struct ResistancePreparedFrame {
+    frame: ResistanceFrame,
+}
+
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub struct ResistanceFeatureQuery {
+    pub approach_distance_pct: Fixed,
+    pub require_divergence: bool,
+}
+
+/// O(1) retained metadata, no per-candidate evidence vectors or core state.
+#[derive(Debug)]
+pub struct ResistanceAssessment<'f> {
+    frame: &'f ResistanceFrame,
+    query: ResistanceFeatureQuery,
+    score: Option<u32>,
+    gate: ResistanceGate,
+}
+
+impl ResistancePreparedFrame {
+    pub fn frame(&self) -> &ResistanceFrame {
+        &self.frame
+    }
+    pub fn into_frame(self) -> ResistanceFrame {
+        self.frame
+    }
+
+    pub fn assess(
+        &self,
+        query: ResistanceFeatureQuery,
+    ) -> Result<ResistanceAssessment<'_>, ResistanceError> {
+        let frame = &self.frame;
+        frame.identity.validate()?;
+        frame.params.validate()?;
+        if frame.identity.timeframe != Timeframe::MINUTE
+            || frame.as_of % 60 != 0
+            || frame.as_of <= frame.identity.canonical_start
+            || frame.version != 1
+            || frame.pivot_version != 2
+            || frame.imbalance_version != 1
+            || frame.divergence_version != frame.params.require_divergence.then_some(2)
+            || frame.close == Some(Fixed::ZERO)
+            || (frame.readiness == ResistanceReadiness::Ready) != frame.score.is_some()
+            || (frame.score.is_some() && frame.close.is_none())
+        {
+            return Err(ResistanceError::InvalidFeatures);
+        }
+        if query.approach_distance_pct > frame.params.approach_distance_pct
+            || (query.require_divergence && !frame.params.require_divergence)
+        {
+            return Err(ResistanceError::IncompatibleFeatures);
+        }
+        if let ResistanceReadiness::HistoricalGap { from_at } = frame.readiness {
+            if from_at < frame.identity.canonical_start
+                || from_at >= frame.as_of
+                || from_at % 60 != 0
+                || !frame.rays.is_empty()
+                || !frame.imbalances.is_empty()
+                || !frame.divergences.is_empty()
+                || frame.divergence_gate
+                    != if frame.params.require_divergence {
+                        ResistanceGate::Unavailable
+                    } else {
+                        ResistanceGate::Bypassed
+                    }
+            {
+                return Err(ResistanceError::InvalidFeatures);
+            }
+        } else {
+            if frame.close.is_none()
+                || (!frame.params.require_divergence && !frame.divergences.is_empty())
+                || (frame.params.require_divergence
+                    && (frame.divergences.len() != frame.params.divergence_timeframes.len()
+                        || frame
+                            .divergences
+                            .iter()
+                            .zip(&frame.params.divergence_timeframes)
+                            .any(|(slot, tf)| slot.timeframe != *tf)))
+                || frame.divergence_gate
+                    != divergence_gate(frame.params.require_divergence, &frame.divergences)
+            {
+                return Err(ResistanceError::InvalidFeatures);
+            }
+        }
+        let mut full = 0u32;
+        let mut selected = 0u32;
+        if let Some(close) = frame.close {
+            for ray in &frame.rays {
+                let weight = ray
+                    .drawdown_score
+                    .checked_add(ray.age_score)
+                    .ok_or(Error::ArithmeticOverflow)?;
+                full = full.checked_add(weight).ok_or(Error::ArithmeticOverflow)?;
+                if in_band(ray.ray.price, close, query.approach_distance_pct)? {
+                    selected = selected
+                        .checked_add(weight)
+                        .ok_or(Error::ArithmeticOverflow)?;
+                }
+            }
+            for root in &frame.imbalances {
+                full = full.checked_add(1).ok_or(Error::ArithmeticOverflow)?;
+                for part in &root.parts {
+                    if part_in_band(part.lower, part.upper, close, query.approach_distance_pct)? {
+                        selected = selected.checked_add(1).ok_or(Error::ArithmeticOverflow)?;
+                        break;
+                    }
+                }
+            }
+        }
+        if frame.score.is_some_and(|score| score != full) {
+            return Err(ResistanceError::InvalidFeatures);
+        }
+        Ok(ResistanceAssessment {
+            frame,
+            query,
+            score: frame.score.map(|_| selected),
+            gate: if query.require_divergence {
+                frame.divergence_gate
+            } else {
+                ResistanceGate::Bypassed
+            },
+        })
+    }
+}
+
+impl ResistanceAssessment<'_> {
+    pub fn identity(&self) -> &Identity {
+        &self.frame.identity
+    }
+    pub fn as_of(&self) -> i64 {
+        self.frame.as_of
+    }
+    pub fn close(&self) -> Option<Fixed> {
+        self.frame.close
+    }
+    pub fn score(&self) -> Option<u32> {
+        self.score
+    }
+    pub fn readiness(&self) -> &ResistanceReadiness {
+        &self.frame.readiness
+    }
+    pub fn divergence_gate(&self) -> ResistanceGate {
+        self.gate
+    }
+
+    /// Full effective query and causal base config must match. Inactive
+    /// divergence settings remain candidate metadata, not a computation key.
+    pub fn validate_for(
+        &self,
+        identity: &Identity,
+        params: &ResistanceParams,
+    ) -> Result<(), ResistanceError> {
+        params.validate()?;
+        let prepared = &self.frame.params;
+        if self.identity() != identity
+            || params.approach_distance_pct != self.query.approach_distance_pct
+            || params.require_divergence != self.query.require_divergence
+            || params.pivot != prepared.pivot
+            || params.pivot_confirmation_minutes != prepared.pivot_confirmation_minutes
+            || params.imbalance_min_width_percent != prepared.imbalance_min_width_percent
+            || params.imbalance_timeframes.len() != prepared.imbalance_timeframes.len()
+            || params
+                .imbalance_timeframes
+                .iter()
+                .any(|tf| !prepared.imbalance_timeframes.contains(tf))
+            || (params.require_divergence
+                && (params.divergence != prepared.divergence
+                    || params.divergence_timeframes.len() != prepared.divergence_timeframes.len()
+                    || params
+                        .divergence_timeframes
+                        .iter()
+                        .any(|tf| !prepared.divergence_timeframes.contains(tf))))
+        {
+            return Err(ResistanceError::IncompatibleFeatures);
+        }
+        Ok(())
+    }
+
+    /// Explicit caller-owned evidence. At most the producer's evidence budget;
+    /// ordinary threshold/cooldown consumers never need this allocation.
+    pub fn materialize(
+        &self,
+        params: &ResistanceParams,
+    ) -> Result<ResistanceFrame, ResistanceError> {
+        self.validate_for(self.identity(), params)?;
+        let mut rays = Vec::new();
+        let mut imbalances = Vec::new();
+        if let Some(close) = self.close() {
+            for ray in &self.frame.rays {
+                if in_band(ray.ray.price, close, self.query.approach_distance_pct)? {
+                    rays.push(ray.clone());
+                }
+            }
+            for root in &self.frame.imbalances {
+                let mut parts = Vec::new();
+                for part in &root.parts {
+                    if part_in_band(
+                        part.lower,
+                        part.upper,
+                        close,
+                        self.query.approach_distance_pct,
+                    )? {
+                        parts.push(part.clone());
+                    }
+                }
+                if !parts.is_empty() {
+                    imbalances.push(ResistanceImbalanceEvidence {
+                        root_id: root.root_id.clone(),
+                        timeframe: root.timeframe.clone(),
+                        direction: root.direction,
+                        start_at: root.start_at,
+                        original_lower: root.original_lower,
+                        original_upper: root.original_upper,
+                        contributing_fragments: parts.len(),
+                        parts,
+                    });
+                }
+            }
+        }
+        Ok(ResistanceFrame {
+            identity: self.identity().clone(),
+            params: params.clone().normalize(),
+            version: self.frame.version,
+            pivot_version: self.frame.pivot_version,
+            imbalance_version: self.frame.imbalance_version,
+            divergence_version: params.require_divergence.then_some(2),
+            as_of: self.as_of(),
+            close: self.close(),
+            score: self.score(),
+            readiness: self.readiness().clone(),
+            divergence_gate: self.gate,
+            rays,
+            imbalances,
+            divergences: if params.require_divergence {
+                self.frame.divergences.clone()
+            } else {
+                Vec::new()
+            },
+        })
+    }
 }
 
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Serialize, Deserialize)]
@@ -378,6 +627,17 @@ impl ResistanceCore {
         self.reserved_bytes
     }
 
+    /// Same causal step, with opaque provenance for borrowed grouped consumers.
+    /// Configure the core's band as the maximum admitted search envelope.
+    pub fn step_shared(
+        &mut self,
+        open_at: i64,
+        input: Option<ResistanceHlc>,
+    ) -> Result<ResistancePreparedFrame, ResistanceError> {
+        self.step(open_at, input)
+            .map(|frame| ResistancePreparedFrame { frame })
+    }
+
     /// A None is an absent REAL candle, including verified no_trade under v1.
     /// A forward timestamp jump also latches historical_gap at the first missed
     /// minute. Duplicate/out-of-order and invalid prices are caller errors.
@@ -502,16 +762,13 @@ impl ResistanceCore {
         for segment in run.imbalance.active() {
             if segment.direction != Direction::Bearish
                 || segment.end_at.is_some()
-                || segment.upper <= hlc.close
+                || !part_in_band(
+                    segment.lower,
+                    segment.upper,
+                    hlc.close,
+                    self.params.approach_distance_pct,
+                )?
             {
-                continue;
-            }
-            if segment.lower > hlc.close
-                && !in_band(segment.lower, hlc.close, self.params.approach_distance_pct)?
-            {
-                continue;
-            }
-            if self.params.approach_distance_pct == Fixed::ZERO {
                 continue;
             }
             let id: [u8; 32] = Sha256::digest(
@@ -566,19 +823,7 @@ impl ResistanceCore {
             rays.len() + fragment_count + divergences.len(),
             self.limits.max_evidence_items,
         )?;
-        let divergence_gate = if !self.params.require_divergence {
-            ResistanceGate::Bypassed
-        } else if divergences.iter().any(|d| {
-            d.active
-                .as_ref()
-                .is_some_and(|z| z.direction == Direction::Bearish && z.end_at.is_none())
-        }) {
-            ResistanceGate::Passed
-        } else if divergences.iter().all(|d| d.quality == Quality::Ready) {
-            ResistanceGate::NotMatched
-        } else {
-            ResistanceGate::Unavailable
-        };
+        let divergence_gate = divergence_gate(self.params.require_divergence, &divergences);
         let ready = pivot.quality == Quality::Ready && run.imbalance.quality() == Quality::Ready;
         let score = if ready {
             Some(
@@ -851,6 +1096,27 @@ fn in_band(price: Fixed, close: Fixed, pct: Fixed) -> Result<bool, Error> {
         .ok_or(Error::ArithmeticOverflow)?;
     Ok(left <= right)
 }
+fn part_in_band(lower: Fixed, upper: Fixed, close: Fixed, pct: Fixed) -> Result<bool, Error> {
+    if upper <= close || (lower > close && !in_band(lower, close, pct)?) {
+        return Ok(false);
+    }
+    Ok(pct != Fixed::ZERO)
+}
+fn divergence_gate(required: bool, slots: &[ResistanceDivergenceEvidence]) -> ResistanceGate {
+    if !required {
+        ResistanceGate::Bypassed
+    } else if slots.iter().any(|d| {
+        d.active
+            .as_ref()
+            .is_some_and(|z| z.direction == Direction::Bearish && z.end_at.is_none())
+    }) {
+        ResistanceGate::Passed
+    } else if slots.iter().all(|d| d.quality == Quality::Ready) {
+        ResistanceGate::NotMatched
+    } else {
+        ResistanceGate::Unavailable
+    }
+}
 fn ray_evidence(tracked: RayLow, at: i64) -> Result<ResistanceRayEvidence, Error> {
     let h = tracked.ray.price.units();
     let drop = h
@@ -984,6 +1250,70 @@ fn bucket(tf: Timeframe, at: i64) -> Result<(i64, i64), Error> {
         }
     };
     Ok((open, tf.boundary_after(open, 1)?))
+}
+
+#[cfg(test)]
+mod assessment_metadata_tests {
+    use super::*;
+
+    #[test]
+    fn ready_scalar_cannot_override_malformed_frame_metadata_or_evidence() {
+        let identity = Identity {
+            venue: "venue".into(),
+            instrument: "TEST".into(),
+            source: "canonical".into(),
+            snapshot: "frozen".into(),
+            timeframe: Timeframe::MINUTE,
+            canonical_start: 0,
+        };
+        let params = ResistanceParams {
+            require_divergence: false,
+            ..Default::default()
+        };
+        let mut core =
+            ResistanceCore::new(identity, params.clone(), ResistanceLimits::default()).unwrap();
+        let frame = core
+            .step_shared(
+                0,
+                Some(ResistanceHlc {
+                    high: "100".parse().unwrap(),
+                    low: "90".parse().unwrap(),
+                    close: "95".parse().unwrap(),
+                }),
+            )
+            .unwrap();
+        let query = ResistanceFeatureQuery {
+            approach_distance_pct: params.approach_distance_pct,
+            require_divergence: false,
+        };
+        assert!(frame.assess(query).is_ok());
+        assert!(std::mem::size_of::<ResistanceAssessment<'_>>() <= 128);
+        // Only this private module can fabricate a producer capability. Public
+        // callers cannot wrap mutable/decoded ResistanceFrame data this way.
+        for field in ["version", "pivot", "time", "gate", "scalar", "divergence"] {
+            let mut fabricated = ResistancePreparedFrame {
+                frame: frame.frame().clone(),
+            };
+            match field {
+                "version" => fabricated.frame.version = 2,
+                "pivot" => fabricated.frame.pivot_version = 1,
+                "time" => fabricated.frame.as_of = 61,
+                "gate" => fabricated.frame.divergence_gate = ResistanceGate::Passed,
+                "scalar" => {
+                    fabricated.frame.readiness = ResistanceReadiness::Ready;
+                    fabricated.frame.score = Some(99);
+                }
+                _ => fabricated.frame.divergence_version = Some(2),
+            }
+            assert!(
+                matches!(
+                    fabricated.assess(query),
+                    Err(ResistanceError::InvalidFeatures)
+                ),
+                "{field}"
+            );
+        }
+    }
 }
 
 #[cfg(test)]

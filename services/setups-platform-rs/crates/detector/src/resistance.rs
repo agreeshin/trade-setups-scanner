@@ -10,13 +10,16 @@ use setups_domain::{
     },
 };
 use setups_indicators::{
-    Fixed, Identity, MAX_CHECKPOINT_BYTES, ResistanceCore, ResistanceError, ResistanceFrame,
-    ResistanceGate, ResistanceHlc, ResistanceLimits, ResistanceReadiness,
+    Fixed, Identity, MAX_CHECKPOINT_BYTES, ResistanceAssessment, ResistanceCore, ResistanceError,
+    ResistanceFeatureQuery, ResistanceFrame, ResistanceGate, ResistanceHlc, ResistanceLimits,
+    ResistanceParams, ResistanceReadiness, Timeframe,
 };
 use sha2::{Digest, Sha256};
 use std::fmt;
 
 const CHECKPOINT_FORMAT: u16 = 1;
+const CONSUMER_DEFINITION: &str = "resistance_short/consumer-v1";
+const MAX_CONSUMER_CHECKPOINT_BYTES: usize = 16 * 1024;
 
 /// A consumer names the same persisted run/profile across restarts. Different
 /// profiles/runs must use different names even when they share frozen inputs.
@@ -137,38 +140,56 @@ pub struct ResistancePushResult {
     pub setup: Option<ResistanceShortSetup>,
 }
 
-pub struct ResistanceShortDetector {
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct ResistanceEmission {
+    pub decision: ResistanceDecision,
+    pub setup: Option<ResistanceShortSetup>,
+}
+
+/// Candidate-local config, cursor and cooldown only. No core, evidence cache,
+/// history or mutable state shared with another consumer.
+pub struct ResistanceShortConsumer {
     identity: ResistanceDetectorIdentity,
     params: ResistanceShortParams,
+    core_params: ResistanceParams,
     bootstrap: ResistanceBootstrap,
-    limits: ResistanceLimits,
-    core: ResistanceCore,
+    next_open_at: i64,
     last_signal_at: Option<i64>,
 }
-impl ResistanceShortDetector {
+
+impl ResistanceShortConsumer {
     pub fn new(
         mut identity: ResistanceDetectorIdentity,
         params: ResistanceShortParams,
         bootstrap: ResistanceBootstrap,
-        limits: ResistanceLimits,
     ) -> Result<Self, ResistanceDetectorError> {
         params.validate()?;
-        if identity.consumer.is_empty() || identity.consumer.len() > 128 {
+        if identity.consumer.is_empty()
+            || identity.consumer.len() > 128
+            || identity.source.timeframe != Timeframe::MINUTE
+            || identity.source.canonical_start % 60 != 0
+            || [
+                &identity.source.venue,
+                &identity.source.instrument,
+                &identity.source.source,
+                &identity.source.snapshot,
+            ]
+            .iter()
+            .any(|name| name.is_empty() || name.len() > 128)
+        {
             return Err(ResistanceDetectorError::InvalidIdentity);
         }
-        let core = ResistanceCore::new(identity.source, params.core_params()?, limits)?;
-        identity.source = core.identity().clone();
+        identity.source = identity.source.clone();
         identity.consumer = identity.consumer.into_boxed_str().into_string();
         Ok(Self {
+            next_open_at: identity.source.canonical_start,
+            core_params: params.core_params()?,
             identity,
             params,
             bootstrap,
-            limits,
-            core,
             last_signal_at: None,
         })
     }
-
     pub fn identity(&self) -> &ResistanceDetectorIdentity {
         &self.identity
     }
@@ -179,28 +200,24 @@ impl ResistanceShortDetector {
         self.bootstrap
     }
     pub fn next_open_at(&self) -> i64 {
-        self.core.next_open_at()
+        self.next_open_at
     }
-    /// Includes suppressed raw bootstrap events in CausalWarmup mode.
     pub fn last_signal_at(&self) -> Option<i64> {
         self.last_signal_at
     }
-    /// The core accounts variable queues; detector control/config is bounded.
+    /// Conservative config/identity capacity bound, independent of input count.
     pub fn retained_capacity_bytes(&self) -> usize {
-        self.core.retained_capacity_bytes() + std::mem::size_of::<Self>() + 4096
+        std::mem::size_of::<Self>() + 4096
     }
 
-    /// Exact real closed HLC only. A missing minute is None, never a synthesized
-    /// flat candle. The observation cutoff is knowledge time, not signal time.
-    /// Core rejects a duplicate/reversed minute; it cannot emit twice on retry.
-    pub fn push(
+    pub fn push_features(
         &mut self,
-        open_at: i64,
-        input: Option<ResistanceHlc>,
+        features: &ResistanceAssessment<'_>,
         observation_cutoff: i64,
-    ) -> Result<ResistancePushResult, ResistanceDetectorError> {
-        let end = open_at
-            .checked_add(60)
+    ) -> Result<ResistanceEmission, ResistanceDetectorError> {
+        let end = features.as_of();
+        let open_at = end
+            .checked_sub(60)
             .ok_or(ResistanceDetectorError::InvalidTimestamp)?;
         if end > observation_cutoff {
             return Err(ResistanceDetectorError::BarNotClosed {
@@ -208,22 +225,48 @@ impl ResistanceShortDetector {
                 observation_cutoff,
             });
         }
-        let features = self.core.step(open_at, input)?;
-        let result = |features, decision, setup| ResistancePushResult {
-            features,
-            decision,
-            setup,
-        };
+        features.validate_for(&self.identity.source, &self.core_params)?;
+        if open_at < self.next_open_at
+            || (open_at > self.next_open_at
+                && !matches!(features.readiness(), ResistanceReadiness::HistoricalGap { from_at } if *from_at <= self.next_open_at))
+        {
+            return Err(
+                ResistanceError::Indicator(setups_indicators::Error::NonContiguous {
+                    expected: self.next_open_at,
+                    actual: open_at,
+                })
+                .into(),
+            );
+        }
+        let emission = self.decide(features, open_at, end)?;
+        // All fallible compatibility/sequence/decision checks precede mutation.
+        self.next_open_at = end;
+        if matches!(
+            emission.decision,
+            ResistanceDecision::Emitted | ResistanceDecision::BootstrapSignal
+        ) {
+            self.last_signal_at = Some(end);
+        }
+        Ok(emission)
+    }
+
+    fn decide(
+        &self,
+        features: &ResistanceAssessment<'_>,
+        open_at: i64,
+        end: i64,
+    ) -> Result<ResistanceEmission, ResistanceDetectorError> {
+        let result = |decision, setup| ResistanceEmission { decision, setup };
         let score = match (
-            features.readiness == ResistanceReadiness::Ready,
-            features.score,
+            *features.readiness() == ResistanceReadiness::Ready,
+            features.score(),
         ) {
             (true, Some(score)) => score,
-            (false, None) => return Ok(result(features, ResistanceDecision::Unavailable, None)),
+            (false, None) => return Ok(result(ResistanceDecision::Unavailable, None)),
             _ => return Err(ResistanceDetectorError::InvalidCoreState),
         };
-        if features.divergence_gate == ResistanceGate::Unavailable {
-            return Ok(result(features, ResistanceDecision::Unavailable, None));
+        if features.divergence_gate() == ResistanceGate::Unavailable {
+            return Ok(result(ResistanceDecision::Unavailable, None));
         }
         if end < self.bootstrap.emission_floor()
             && matches!(
@@ -231,28 +274,24 @@ impl ResistanceShortDetector {
                 ResistanceBootstrap::IndependentReplay { .. }
             )
         {
-            return Ok(result(features, ResistanceDecision::BootstrapOnly, None));
+            return Ok(result(ResistanceDecision::BootstrapOnly, None));
         }
         if score < self.params.min_score {
-            return Ok(result(features, ResistanceDecision::BelowMinScore, None));
+            return Ok(result(ResistanceDecision::BelowMinScore, None));
         }
-        match features.divergence_gate {
+        match features.divergence_gate() {
             ResistanceGate::Passed | ResistanceGate::Bypassed => {}
             ResistanceGate::NotMatched => {
-                return Ok(result(
-                    features,
-                    ResistanceDecision::DivergenceNotMatched,
-                    None,
-                ));
+                return Ok(result(ResistanceDecision::DivergenceNotMatched, None));
             }
             ResistanceGate::Unavailable => {
-                return Ok(result(features, ResistanceDecision::Unavailable, None));
+                return Ok(result(ResistanceDecision::Unavailable, None));
             }
         }
         if self.last_signal_at.is_some_and(|last| {
             i128::from(end) - i128::from(last) < i128::from(self.params.cooldown_minutes) * 60
         }) {
-            return Ok(result(features, ResistanceDecision::Cooldown, None));
+            return Ok(result(ResistanceDecision::Cooldown, None));
         }
         // Timestamp/price are from this closed bar, never delivery wall time.
         let setup = if end >= self.bootstrap.emission_floor() {
@@ -272,45 +311,174 @@ impl ResistanceShortDetector {
                 direction: ResistanceShortDirection::Short,
                 open_time_unix: open_at,
                 close_time_unix: end,
-                close_price: input.expect("ready real minute").close,
+                close_price: features
+                    .close()
+                    .ok_or(ResistanceDetectorError::InvalidCoreState)?,
                 params: self.params.clone(),
                 score,
             })
         } else {
             None
         };
-        self.last_signal_at = Some(end);
         let decision = if setup.is_some() {
             ResistanceDecision::Emitted
         } else {
             ResistanceDecision::BootstrapSignal
         };
-        Ok(result(features, decision, setup))
+        Ok(result(decision, setup))
     }
 
     pub fn encode_checkpoint(&self) -> Result<Vec<u8>, ResistanceDetectorError> {
-        let payload = serde_json::to_string(&Stored {
-            algorithm_id: RESISTANCE_SHORT_ALGORITHM_ID.into(),
-            algorithm_version: RESISTANCE_SHORT_ALGORITHM_VERSION.into(),
-            identity: self.identity.clone(),
-            params: self.params.clone(),
-            bootstrap: self.bootstrap,
-            limits: self.limits,
-            last_signal_at: self.last_signal_at,
-            core: self.core.encode_checkpoint()?,
-        })
-        .map_err(|_| ResistanceDetectorError::InvalidCheckpoint)?;
-        let envelope = Envelope {
-            format_version: CHECKPOINT_FORMAT,
-            checksum: Sha256::digest(payload.as_bytes()).into(),
-            payload,
-        };
-        let bytes = serde_json::to_vec(&envelope)
-            .map_err(|_| ResistanceDetectorError::InvalidCheckpoint)?;
-        if bytes.len() > MAX_CHECKPOINT_BYTES {
-            return Err(ResistanceDetectorError::CheckpointTooLarge);
+        encode_payload(
+            &StoredConsumer {
+                definition: CONSUMER_DEFINITION.into(),
+                algorithm_id: RESISTANCE_SHORT_ALGORITHM_ID.into(),
+                algorithm_version: RESISTANCE_SHORT_ALGORITHM_VERSION.into(),
+                identity: self.identity.clone(),
+                params: self.params.clone(),
+                bootstrap: self.bootstrap,
+                next_open_at: self.next_open_at,
+                last_signal_at: self.last_signal_at,
+            },
+            MAX_CONSUMER_CHECKPOINT_BYTES,
+        )
+    }
+
+    pub fn from_checkpoint(
+        bytes: &[u8],
+        identity: &ResistanceDetectorIdentity,
+        params: ResistanceShortParams,
+        bootstrap: ResistanceBootstrap,
+    ) -> Result<Self, ResistanceDetectorError> {
+        let saved: StoredConsumer = decode_payload(bytes, MAX_CONSUMER_CHECKPOINT_BYTES)?;
+        if saved.definition != CONSUMER_DEFINITION
+            || saved.algorithm_id != RESISTANCE_SHORT_ALGORITHM_ID
+            || saved.algorithm_version != RESISTANCE_SHORT_ALGORITHM_VERSION
+            || saved.identity != *identity
+            || saved.params != params
+            || saved.bootstrap != bootstrap
+        {
+            return Err(ResistanceDetectorError::IncompatibleCheckpoint);
         }
-        Ok(bytes)
+        let mut consumer = Self::new(identity.clone(), params, bootstrap)?;
+        consumer.restore_progress(saved.next_open_at, saved.last_signal_at)?;
+        Ok(consumer)
+    }
+
+    fn restore_progress(
+        &mut self,
+        next: i64,
+        last: Option<i64>,
+    ) -> Result<(), ResistanceDetectorError> {
+        if next < self.identity.source.canonical_start
+            || next % 60 != 0
+            || last.is_some_and(|last| {
+                last % 60 != 0
+                    || last <= self.identity.source.canonical_start
+                    || last > next
+                    || (matches!(
+                        self.bootstrap,
+                        ResistanceBootstrap::IndependentReplay { .. }
+                    ) && last < self.bootstrap.emission_floor())
+            })
+        {
+            return Err(ResistanceDetectorError::InvalidCheckpoint);
+        }
+        self.next_open_at = next;
+        self.last_signal_at = last;
+        Ok(())
+    }
+}
+
+pub struct ResistanceShortDetector {
+    consumer: ResistanceShortConsumer,
+    limits: ResistanceLimits,
+    core: ResistanceCore,
+}
+impl ResistanceShortDetector {
+    pub fn new(
+        identity: ResistanceDetectorIdentity,
+        params: ResistanceShortParams,
+        bootstrap: ResistanceBootstrap,
+        limits: ResistanceLimits,
+    ) -> Result<Self, ResistanceDetectorError> {
+        let consumer = ResistanceShortConsumer::new(identity, params, bootstrap)?;
+        let core = ResistanceCore::new(
+            consumer.identity.source.clone(),
+            consumer.core_params.clone(),
+            limits,
+        )?;
+        Ok(Self {
+            consumer,
+            limits,
+            core,
+        })
+    }
+    pub fn identity(&self) -> &ResistanceDetectorIdentity {
+        self.consumer.identity()
+    }
+    pub fn params(&self) -> &ResistanceShortParams {
+        self.consumer.params()
+    }
+    pub fn bootstrap(&self) -> ResistanceBootstrap {
+        self.consumer.bootstrap()
+    }
+    pub fn next_open_at(&self) -> i64 {
+        self.core.next_open_at()
+    }
+    pub fn last_signal_at(&self) -> Option<i64> {
+        self.consumer.last_signal_at()
+    }
+    pub fn retained_capacity_bytes(&self) -> usize {
+        self.core.retained_capacity_bytes()
+            + self.consumer.retained_capacity_bytes()
+            + std::mem::size_of::<Self>()
+    }
+    pub fn push(
+        &mut self,
+        open_at: i64,
+        input: Option<ResistanceHlc>,
+        observation_cutoff: i64,
+    ) -> Result<ResistancePushResult, ResistanceDetectorError> {
+        let end = open_at
+            .checked_add(60)
+            .ok_or(ResistanceDetectorError::InvalidTimestamp)?;
+        if end > observation_cutoff {
+            return Err(ResistanceDetectorError::BarNotClosed {
+                close_at: end,
+                observation_cutoff,
+            });
+        }
+        let prepared = self.core.step_shared(open_at, input)?;
+        let assessment = prepared.assess(ResistanceFeatureQuery {
+            approach_distance_pct: self.consumer.core_params.approach_distance_pct,
+            require_divergence: self.consumer.params.require_divergence,
+        })?;
+        let emission = self
+            .consumer
+            .push_features(&assessment, observation_cutoff)?;
+        Ok(ResistancePushResult {
+            features: prepared.into_frame(),
+            decision: emission.decision,
+            setup: emission.setup,
+        })
+    }
+
+    /// Original format1 payload field order and values are intentionally stable.
+    pub fn encode_checkpoint(&self) -> Result<Vec<u8>, ResistanceDetectorError> {
+        encode_payload(
+            &Stored {
+                algorithm_id: RESISTANCE_SHORT_ALGORITHM_ID.into(),
+                algorithm_version: RESISTANCE_SHORT_ALGORITHM_VERSION.into(),
+                identity: self.identity().clone(),
+                params: self.params().clone(),
+                bootstrap: self.bootstrap(),
+                limits: self.limits,
+                last_signal_at: self.last_signal_at(),
+                core: self.core.encode_checkpoint()?,
+            },
+            MAX_CHECKPOINT_BYTES,
+        )
     }
 
     pub fn from_checkpoint(
@@ -320,25 +488,7 @@ impl ResistanceShortDetector {
         bootstrap: ResistanceBootstrap,
         limits: ResistanceLimits,
     ) -> Result<Self, ResistanceDetectorError> {
-        if bytes.len() > MAX_CHECKPOINT_BYTES {
-            return Err(ResistanceDetectorError::CheckpointTooLarge);
-        }
-        let envelope: Envelope = serde_json::from_slice(bytes)
-            .map_err(|_| ResistanceDetectorError::InvalidCheckpoint)?;
-        if envelope.format_version != CHECKPOINT_FORMAT {
-            return Err(ResistanceDetectorError::IncompatibleCheckpoint);
-        }
-        let checksum: [u8; 32] = Sha256::digest(envelope.payload.as_bytes()).into();
-        if checksum != envelope.checksum {
-            return Err(ResistanceDetectorError::ChecksumMismatch);
-        }
-        let stored: Stored = serde_json::from_str(&envelope.payload)
-            .map_err(|_| ResistanceDetectorError::InvalidCheckpoint)?;
-        if serde_json::to_string(&stored).map_err(|_| ResistanceDetectorError::InvalidCheckpoint)?
-            != envelope.payload
-        {
-            return Err(ResistanceDetectorError::InvalidCheckpoint);
-        }
+        let stored: Stored = decode_payload(bytes, MAX_CHECKPOINT_BYTES)?;
         if stored.algorithm_id != RESISTANCE_SHORT_ALGORITHM_ID
             || stored.algorithm_version != RESISTANCE_SHORT_ALGORITHM_VERSION
             || stored.identity != *identity
@@ -348,42 +498,65 @@ impl ResistanceShortDetector {
         {
             return Err(ResistanceDetectorError::IncompatibleCheckpoint);
         }
-        params.validate()?;
-        if identity.consumer.is_empty() || identity.consumer.len() > 128 {
-            return Err(ResistanceDetectorError::InvalidIdentity);
-        }
+        let mut consumer =
+            ResistanceShortConsumer::new(identity.clone(), params.clone(), bootstrap)?;
         let core = ResistanceCore::from_checkpoint(
             &stored.core,
             &identity.source,
             params.core_params()?,
             limits,
         )?;
-        if let Some(last) = stored.last_signal_at {
-            if last % 60 != 0
-                || last <= identity.source.canonical_start
-                || last > core.next_open_at()
-                || (matches!(bootstrap, ResistanceBootstrap::IndependentReplay { .. })
-                    && last < bootstrap.emission_floor())
-            {
-                return Err(ResistanceDetectorError::InvalidCheckpoint);
-            }
-        }
+        consumer.restore_progress(core.next_open_at(), stored.last_signal_at)?;
         Ok(Self {
-            identity: ResistanceDetectorIdentity {
-                source: core.identity().clone(),
-                consumer: identity.consumer.clone().into_boxed_str().into_string(),
-            },
-            params,
-            bootstrap,
+            consumer,
             limits,
             core,
-            last_signal_at: stored.last_signal_at,
         })
     }
 }
 
 fn hex(hash: [u8; 32]) -> String {
     hash.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+fn encode_payload<T: Serialize>(value: &T, max: usize) -> Result<Vec<u8>, ResistanceDetectorError> {
+    let payload =
+        serde_json::to_string(value).map_err(|_| ResistanceDetectorError::InvalidCheckpoint)?;
+    let envelope = Envelope {
+        format_version: CHECKPOINT_FORMAT,
+        checksum: Sha256::digest(payload.as_bytes()).into(),
+        payload,
+    };
+    let bytes =
+        serde_json::to_vec(&envelope).map_err(|_| ResistanceDetectorError::InvalidCheckpoint)?;
+    if bytes.len() > max {
+        return Err(ResistanceDetectorError::CheckpointTooLarge);
+    }
+    Ok(bytes)
+}
+fn decode_payload<T: serde::de::DeserializeOwned + Serialize>(
+    bytes: &[u8],
+    max: usize,
+) -> Result<T, ResistanceDetectorError> {
+    if bytes.len() > max {
+        return Err(ResistanceDetectorError::CheckpointTooLarge);
+    }
+    let envelope: Envelope =
+        serde_json::from_slice(bytes).map_err(|_| ResistanceDetectorError::InvalidCheckpoint)?;
+    if envelope.format_version != CHECKPOINT_FORMAT {
+        return Err(ResistanceDetectorError::IncompatibleCheckpoint);
+    }
+    let checksum: [u8; 32] = Sha256::digest(envelope.payload.as_bytes()).into();
+    if checksum != envelope.checksum {
+        return Err(ResistanceDetectorError::ChecksumMismatch);
+    }
+    let stored: T = serde_json::from_str(&envelope.payload)
+        .map_err(|_| ResistanceDetectorError::InvalidCheckpoint)?;
+    if serde_json::to_string(&stored).map_err(|_| ResistanceDetectorError::InvalidCheckpoint)?
+        != envelope.payload
+    {
+        return Err(ResistanceDetectorError::InvalidCheckpoint);
+    }
+    Ok(stored)
 }
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -405,4 +578,17 @@ struct Stored {
     // TODO: use a compact envelope if large valid windows hit the 32 MiB cap;
     // JSON byte arrays amplify temporary serialization, but never truncate state.
     core: Vec<u8>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoredConsumer {
+    definition: String,
+    algorithm_id: String,
+    algorithm_version: String,
+    identity: ResistanceDetectorIdentity,
+    params: ResistanceShortParams,
+    bootstrap: ResistanceBootstrap,
+    next_open_at: i64,
+    last_signal_at: Option<i64>,
 }
