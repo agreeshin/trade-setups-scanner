@@ -480,6 +480,7 @@ fn render_v2_message(
         "png_hash_mismatch" => "png_hash_mismatch",
         "png_lookup_unavailable" => "png_lookup_unavailable",
         "png_objective_unavailable" => "png_objective_unavailable",
+        "png_native_contract_unavailable" => "png_native_contract_unavailable",
         _ => "png_unavailable",
     };
     Ok(RenderedV2 {
@@ -532,6 +533,19 @@ async fn saved_presentation_with_lane(
     job: &TelegramJob,
     charts: Option<&ChartRenderLane>,
 ) -> Result<TelegramV2Presentation, ClientFailure> {
+    if job.algorithm_id == setups_domain::resistance::RESISTANCE_SHORT_ALGORITHM_ID
+        || job.payload.get("rawKind").is_some()
+    {
+        let body = render_message(job, chrono::Utc::now().timestamp())?;
+        let message = protocol::RelayMessage::parse(&body, chrono::Utc::now().timestamp())
+            .map_err(|_| ClientFailure::before("invalid_saved_payload"))?;
+        // No SpikeSetup, legacy expectancy artifact, current-study lookup or
+        // pseudo chartPresentation is valid for this native carrier contract.
+        return Ok(TelegramV2Presentation {
+            text: message.text, entities: Vec::new(), png: None,
+            unavailable_reason: job.slot_id.is_some().then_some("png_native_contract_unavailable"),
+        });
+    }
     // Validate saved identity/name/params using the unchanged v1 path too;
     // rendering rich text must not weaken the original snapshot fence.
     let body = render_message(job, chrono::Utc::now().timestamp())?;
@@ -1315,6 +1329,19 @@ pub fn fixed_watch_text(
 }
 
 fn render_message(job: &TelegramJob, now: i64) -> Result<Vec<u8>, ClientFailure> {
+    if job.algorithm_id == setups_domain::resistance::RESISTANCE_SHORT_ALGORITHM_ID
+        || job.payload.get("rawKind").is_some()
+    {
+        if job.algorithm_id != setups_domain::resistance::RESISTANCE_SHORT_ALGORITHM_ID {
+            return Err(ClientFailure::before("invalid_saved_payload"));
+        }
+        let text = resistance_delivery_text(&job.payload, &job.owner_id, job.slot_id,
+            job.generation_id, job.config_revision, job.fixed_config.as_ref(), job.raw_close_unix)
+            .map_err(ClientFailure::before)?;
+        return protocol::RelayMessage { version: protocol::VERSION, id: job.delivery_id.clone(),
+            text, expires_at: job.expires_at_unix, attachment: None }.encode(now)
+            .map_err(|error| ClientFailure::before(error.code()));
+    }
     let instrument: crate::adaptive::AdaptiveInstrument =
         serde_json::from_value(job.payload["instrument"].clone())
             .map_err(|_| ClientFailure::before("invalid_saved_payload"))?;
@@ -1373,6 +1400,87 @@ fn render_message(job: &TelegramJob, now: i64) -> Result<Vec<u8>, ClientFailure>
     }
     .encode(now)
     .map_err(|error| ClientFailure::before(error.code()))
+}
+
+/// Shared pure native presentation for both channels. Prices remain exact
+/// Fixed text; saved native params/evidence are never coerced to SpikeSetup.
+pub(crate) fn resistance_delivery_text(
+    payload: &serde_json::Value, owner: &str, slot: Option<i64>, generation: Option<i64>,
+    revision: Option<i64>, fixed_config: Option<&serde_json::Value>, raw_close: i64,
+) -> Result<String, &'static str> {
+    use setups_db::resistance_live::Scope;
+    use setups_detector::{ResistanceBootstrap, ResistanceShortConsumer, ResistanceShortSetup};
+    use setups_domain::{AdaptiveRecommendationSnapshot, RecommendationDirection,
+        resistance::{RESISTANCE_SHORT_ALGORITHM_ID, RESISTANCE_SHORT_ALGORITHM_VERSION}};
+    let bad = "invalid_saved_payload";
+    if payload["rawKind"] != setups_db::continuous::outbox::resistance::RAW_KIND
+        || payload.get("chartPresentation").is_some() || payload.get("studyPresentation").is_some()
+        || serde_json::to_vec(payload).map_err(|_| bad)?.len() > 32768 {
+        return Err(bad);
+    }
+    let raw: ResistanceShortSetup = serde_json::from_value(payload["raw"].clone()).map_err(|_| bad)?;
+    let instrument: setups_db::continuous::outbox::resistance::Instrument =
+        serde_json::from_value(payload["instrument"].clone()).map_err(|_| bad)?;
+    let name = payload["externalName"].as_str().ok_or(bad)?;
+    let label = |text: &str, maximum: usize| !text.trim().is_empty() && text.len() <= maximum
+        && !text.chars().any(char::is_control);
+    let binding = &payload["resistanceContext"];
+    let scope: Scope = serde_json::from_value(binding["scope"].clone()).map_err(|_| bad)?;
+    let bootstrap: ResistanceBootstrap = serde_json::from_value(binding["bootstrap"].clone()).map_err(|_| bad)?;
+    if raw.algorithm_id != RESISTANCE_SHORT_ALGORITHM_ID || raw.algorithm_version != RESISTANCE_SHORT_ALGORITHM_VERSION
+        || raw.close_time_unix != raw_close || raw.open_time_unix < 0 || raw.open_time_unix % 60 != 0
+        || raw.open_time_unix.checked_add(60) != Some(raw_close) || raw.close_price.units() <= 0
+        || raw.score < raw.params.min_score || raw_close < bootstrap.emission_floor()
+        || raw.open_time_unix < raw.identity.source.canonical_start
+        || raw.identity.source.venue != instrument.exchange
+        || !label(name, 480) || name.chars().count() > 120
+        || [&instrument.exchange,&instrument.category,&instrument.symbol].iter()
+            .any(|value| !label(value,128) || value.contains('/'))
+        || raw.id.len() != 64 || !raw.id.bytes().all(|byte| byte.is_ascii_hexdigit())
+        || binding["ownerId"] != owner || binding["instrumentKey"] != format!("{}/{}/{}",instrument.exchange,instrument.category,instrument.symbol)
+        || binding["configRevision"].as_i64() != revision
+        || payload["observationCutoff"].as_i64().is_none_or(|cutoff| cutoff < raw_close) {
+        return Err(bad);
+    }
+    ResistanceShortConsumer::new(raw.identity.clone(), raw.params.clone(), bootstrap).map_err(|_| bad)?;
+    let close = chrono::DateTime::from_timestamp(raw_close,0).ok_or(bad)?;
+    let mut text = format!("SHORT {} · {}\n{} · {}\nЦена: {}\nScore: {}",
+        instrument.symbol,name,instrument.exchange,close.format("%Y-%m-%d %H:%M:%S UTC"),raw.close_price,raw.score);
+    let recommendation = &payload["recommendation"];
+    match (slot,generation,revision,fixed_config,&scope) {
+        (None,None,None,Some(config),Scope::Fixed { .. }) if recommendation.is_null() => {
+            setups_db::telegram::resistance_fixed_fence(owner,raw_close,payload,config).ok_or("native_fixed_fence_missing")?;
+        }
+        (Some(slot),Some(generation),Some(revision),None,Scope::Adaptive { profile_id,generation_id })
+            if slot > 0 && generation > 0 && revision > 0 && *profile_id == slot && *generation_id == generation => {
+            let saved: AdaptiveRecommendationSnapshot = serde_json::from_value(recommendation.clone()).map_err(|_| bad)?;
+            let entry = saved.time_shift_minutes.checked_mul(60).and_then(|shift| raw_close.checked_add(shift)).ok_or(bad)?;
+            if saved.direction != RecommendationDirection::Short || saved.time_shift_minutes < 0
+                || !saved.tp_pct.is_finite() || saved.tp_pct <= 0.0 || !saved.sl_pct.is_finite() || saved.sl_pct <= 0.0
+                || [saved.raw_r,saved.mean_r,saved.robust_score].iter().any(|value| !value.is_finite())
+                || saved.price_change_pct.is_some_and(|value| !value.is_finite())
+                || saved.provenance.algorithm_id != raw.algorithm_id || saved.provenance.algorithm_version != raw.algorithm_version
+                || saved.provenance.observation_cutoff > raw_close
+                || recommendation["params"] != serde_json::to_value(&raw.params).map_err(|_| bad)?
+                || recommendation["ownerId"] != owner || recommendation["slotId"] != slot
+                || recommendation["generationId"] != generation || recommendation["externalName"] != name
+                || recommendation["studyId"].as_i64().is_none_or(|study| study <= 0)
+                || recommendation.get("rawSignalAt").is_some_and(|at| at.as_i64() != Some(raw_close))
+                || recommendation.get("recommendedEntryAt").is_some_and(|at| at.as_i64() != Some(entry)) {
+                return Err(bad);
+            }
+            let entry = chrono::DateTime::from_timestamp(entry,0).ok_or(bad)?;
+            text.push_str(&format!("\n\nРекомендуемое время входа: {}\nTP = {}%, SL = {}% (от фактической цены входа)",
+                entry.format("%Y-%m-%d %H:%M:%S UTC"),saved.tp_pct,saved.sl_pct));
+            if let Some(percent) = saved.price_change_pct {
+                text.push_str(&format!("\nУсловие SHORT: изменение цены от сигнала > {percent}% на момент входа"));
+            }
+            text.push_str(&format!("\nИсследование №{}",recommendation["studyId"].as_i64().ok_or(bad)?));
+        }
+        _ => return Err(bad),
+    }
+    if text.encode_utf16().count() > v2::MAX_TEXT_UTF16_UNITS { return Err(bad); }
+    Ok(text)
 }
 fn retry_outcome(
     job: &TelegramJob,
@@ -1723,3 +1831,6 @@ pub(crate) async fn run(pool: PgPool, stopped: Arc<AtomicBool>, notify: Arc<toki
 #[cfg(test)]
 #[path = "telegram_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+pub(crate) mod resistance_delivery_tests;

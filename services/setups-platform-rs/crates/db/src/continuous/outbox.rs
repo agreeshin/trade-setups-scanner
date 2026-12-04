@@ -1,4 +1,6 @@
 //! Bounded durable post-commit delivery. No network runs in a scan transaction.
+pub mod resistance;
+
 use super::{ActiveAdaptiveSlot, AdaptiveSetupWrite};
 use crate::DbError;
 use serde_json::{Value, json};
@@ -86,8 +88,8 @@ pub(super) async fn enqueue(
     sqlx::query("insert into adaptive_notification_outbox(setup_id,owner_id,algorithm_id,slot_id,generation_id,config_revision,raw_close_unix,expires_at,payload) values($1,$2,$3,$4,$5,$6,$7,to_timestamp($8),$9)")
         .bind(setup_id).bind(&profile.owner_id).bind(&profile.algorithm_id).bind(profile.slot_id).bind(profile.generation_id)
         .bind(profile.config_revision).bind(setup.setup.close_time_unix).bind(expiry as f64).bind(&payload).execute(&mut **tx).await?;
-    let mut telegram_payload=payload.clone();
-    telegram_payload["chartPresentation"]=json!(crate::study_presentation::PRESENTATION);
+    let mut telegram_payload = payload.clone();
+    telegram_payload["chartPresentation"] = json!(crate::study_presentation::PRESENTATION);
     crate::telegram::enqueue(
         tx,
         crate::telegram::Enqueue {
@@ -257,6 +259,21 @@ pub async fn notification_permitted(
     worker: &str,
     job: &NotificationJob,
 ) -> Result<bool, DbError> {
+    if job.algorithm_id == setups_domain::resistance::RESISTANCE_SHORT_ALGORITHM_ID
+        || job.payload.get("rawKind").is_some()
+    {
+        if job.algorithm_id != setups_domain::resistance::RESISTANCE_SHORT_ALGORITHM_ID
+            || job.payload["rawKind"] != resistance::RAW_KIND
+        {
+            return Ok(false);
+        }
+        if job.fixed_config.is_some() {
+            return resistance::notification_permitted(pool, worker, job).await;
+        }
+        if job.slot_id.is_none() || job.generation_id.is_none() || job.config_revision.is_none() {
+            return Ok(false);
+        }
+    }
     if let Some(fence) = &job.fixed_config {
         let current: bool = sqlx::query_scalar("select exists(select 1 from adaptive_notification_outbox where id=$1 and lease_owner=$2 and lease_token=$3 and lease_until>clock_timestamp() and expires_at>clock_timestamp())")
             .bind(job.id).bind(worker).bind(job.lease_token).fetch_one(pool).await?;

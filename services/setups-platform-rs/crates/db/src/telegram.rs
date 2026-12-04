@@ -507,6 +507,34 @@ pub async fn permitted(pool: &PgPool, worker: &str, job: &TelegramJob) -> Result
     if !leased {
         return Ok(false);
     }
+    if job.algorithm_id == setups_domain::resistance::RESISTANCE_SHORT_ALGORITHM_ID
+        || job.payload.get("rawKind").is_some()
+    {
+        if job.algorithm_id != setups_domain::resistance::RESISTANCE_SHORT_ALGORITHM_ID
+            || job.payload["rawKind"] != crate::continuous::outbox::resistance::RAW_KIND
+        {
+            return Ok(false);
+        }
+        if let Some(config) = &job.fixed_config {
+            if job.slot_id.is_some() || job.generation_id.is_some() || job.config_revision.is_some() {
+                return Ok(false);
+            }
+            let Some(fence) = resistance_fixed_fence(&job.owner_id, job.raw_close_unix, &job.payload, config) else {
+                return Ok(false);
+            };
+            let mut tx = pool.begin().await?;
+            let permitted = crate::resistance_live::fixed::notification_permitted_in(&mut tx, &fence)
+                .await.map_err(|error| match error {
+                    crate::resistance_live::Error::Sqlx(error) => DbError::Sqlx(error),
+                    error => DbError::Json(error.to_string()),
+                })?;
+            tx.commit().await?;
+            return Ok(permitted);
+        }
+        if job.slot_id.is_none() || job.generation_id.is_none() || job.config_revision.is_none() {
+            return Ok(false);
+        }
+    }
     if let Some(fence) = &job.fixed_config {
         let row=sqlx::query("select (select value from settings where key='live') global,(select value from settings where key=$1) algorithm")
             .bind(format!("algorithm:{}",job.algorithm_id)).fetch_one(pool).await?;
@@ -525,6 +553,49 @@ pub async fn permitted(pool: &PgPool, worker: &str, job: &TelegramJob) -> Result
     }
     Ok(sqlx::query_scalar("select exists(select 1 from continuous_slots s join adaptive_live_controls p on p.id=s.id where s.id=$1 and s.owner_id=$2 and s.algorithm_id=$3 and s.active_generation_id is not null and p.desired_running and p.config_revision=$4 and p.config->'adaptiveEnabled'='true'::jsonb and exists(select 1 from settings where key='live' and value->'enabled'='true'::jsonb))")
         .bind(job.slot_id).bind(&job.owner_id).bind(&job.algorithm_id).bind(job.config_revision).fetch_one(pool).await?)
+}
+
+/// Native fixed delivery contract shared with Web Push. The carrier must bind
+/// the actual admitted token at fixed_config.resistanceFence; a config/hash or
+/// reconstructed current token is never a substitute. Missing legacy native
+/// fixtures remain deliberately undeliverable, including already frozen bodies.
+pub fn resistance_fixed_fence(
+    owner: &str,
+    raw_close_unix: i64,
+    payload: &Value,
+    config: &Value,
+) -> Option<crate::resistance_live::fixed::Fence> {
+    use crate::resistance_live::{Scope, fixed::{Fence, Source}};
+    use setups_detector::ResistanceShortSetup;
+    use setups_domain::resistance::{RESISTANCE_SHORT_ALGORITHM_ID, RESISTANCE_SHORT_ALGORITHM_VERSION};
+    if owner != "admin" || payload["rawKind"] != crate::continuous::outbox::resistance::RAW_KIND
+        || !payload["recommendation"].is_null() {
+        return None;
+    }
+    let fence: Fence = serde_json::from_value(config.get("resistanceFence")?.clone()).ok()?;
+    let raw: ResistanceShortSetup = serde_json::from_value(payload["raw"].clone()).ok()?;
+    let instrument: crate::continuous::outbox::resistance::Instrument =
+        serde_json::from_value(payload["instrument"].clone()).ok()?;
+    let binding = &payload["resistanceContext"];
+    let scope: Scope = serde_json::from_value(binding["scope"].clone()).ok()?;
+    if raw.algorithm_id != RESISTANCE_SHORT_ALGORITHM_ID
+        || raw.algorithm_version != RESISTANCE_SHORT_ALGORITHM_VERSION
+        || raw.close_time_unix != raw_close_unix
+        || fence.version != 1 || fence.generation <= 0 || fence.source.generation <= 0
+        || fence.algorithm_version != raw.algorithm_version
+        || fence.instrument_key != format!("{}/{}/{}", instrument.exchange, instrument.category, instrument.symbol)
+        || scope != (Scope::Fixed { generation: fence.generation })
+        || binding["ownerId"] != owner || binding["instrumentKey"] != fence.instrument_key
+        || !binding["configRevision"].is_null()
+        || config["scope"] != binding["scope"] || config["bootstrap"] != binding["bootstrap"]
+        || config["algorithmVersion"] != raw.algorithm_version
+        || config["params"] != serde_json::to_value(&raw.params).ok()?
+        || config["detectorIdentity"] != serde_json::to_value(&raw.identity).ok()?
+        || raw.identity.consumer != fence.consumer_id(owner).ok()?
+        || Source::from_detector(&raw.identity).ok()?.hash() != fence.source.hash {
+        return None;
+    }
+    Some(fence)
 }
 pub async fn renew(pool: &PgPool, worker: &str, job: &TelegramJob) -> Result<bool, DbError> {
     valid_worker(worker)?;

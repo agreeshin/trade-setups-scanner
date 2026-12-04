@@ -1,0 +1,289 @@
+use super::*;
+use futures::FutureExt;
+use setups_mdclient::TailReadGuardStatus;
+use sqlx::{
+    Connection,
+    postgres::{PgConnectOptions, PgPoolOptions},
+};
+use std::sync::Mutex;
+
+// Test-owned bounded saved feed and overlap journal, not a network notifier.
+struct Feed {
+    origin: i64,
+    bars: Vec<OhlcBarDto>,
+    revision: i64,
+    changes: Vec<(i64, i64, i64)>,
+    reads: Vec<OhlcSourceQuery>,
+    guards: usize,
+    unknown: bool,
+}
+struct Source(Mutex<Feed>);
+fn bar(origin: i64, minute: i64) -> OhlcBarDto {
+    serde_json::from_value(
+        json!({"openTimeUnix":origin+minute*60,"closeTimeUnix":origin+(minute+1)*60,
+        "high":if minute==1 {"200"}else{"100"},"low":"100","close":"100"}),
+    )
+    .unwrap()
+}
+impl Source {
+    fn new(origin: i64) -> Self {
+        Self(Mutex::new(Feed {
+            origin,
+            bars: (0..60).map(|minute| bar(origin, minute)).collect(),
+            revision: 0,
+            changes: Vec::new(),
+            reads: Vec::new(),
+            guards: 0,
+            unknown: false,
+        }))
+    }
+}
+impl OhlcSource for Source {
+    async fn read(&self, q: &OhlcSourceQuery) -> Result<OhlcPage, String> {
+        let mut feed = self.0.lock().unwrap();
+        assert!(q.limit.is_some_and(|limit| limit <= 1000));
+        assert!(q.to_unix - q.from_unix <= 1000 * 60);
+        assert!(feed.reads.len() < 64);
+        feed.reads.push(*q);
+        let mut bars: Vec<_> = feed
+            .bars
+            .iter()
+            .filter(|bar| bar.open_time_unix >= q.from_unix && bar.open_time_unix < q.to_unix)
+            .take(4)
+            .cloned()
+            .collect();
+        let more = bars.len() > 3;
+        bars.truncate(3);
+        Ok(OhlcPage {
+            next_cursor_unix: more.then(|| bars.last().unwrap().open_time_unix),
+            bars,
+        })
+    }
+}
+impl VerifiedSource for Source {
+    async fn observe(&self, q: &TailReadGuardQuery, _cutoff: i64) -> Result<Observation, Error> {
+        let mut feed = self.0.lock().unwrap();
+        feed.guards += 1;
+        assert!(feed.guards < 256);
+        let status = if feed.unknown {
+            TailReadGuardStatus::Unknown
+        } else if let Some(previous) = &q.previous {
+            if previous.epoch != "adapter-fixture"
+                || feed.changes.iter().any(|(revision, from, to)| {
+                    *revision > previous.revision.parse::<i64>().unwrap()
+                        && *from < q.to_unix
+                        && *to > q.from_unix
+                })
+            {
+                TailReadGuardStatus::Invalid
+            } else {
+                TailReadGuardStatus::Valid
+            }
+        } else {
+            TailReadGuardStatus::Unknown
+        };
+        Ok(Observation {
+            instrument_id: q.instrument_id,
+            earliest_open: Some(feed.origin),
+            guard: TailReadGuard {
+                status,
+                token: Some(TailReadToken {
+                    epoch: "adapter-fixture".into(),
+                    revision: feed.revision.to_string(),
+                }),
+            },
+        })
+    }
+}
+fn instrument() -> carrier::Instrument {
+    carrier::Instrument {
+        exchange: "bybit".into(),
+        category: "linear".into(),
+        symbol: "TEST".into(),
+    }
+}
+fn admission(snapshot: &fixed::Snapshot, floor: i64) -> Admission {
+    Admission::from_snapshot(snapshot.clone(), 1, instrument(), floor).unwrap()
+}
+async fn counts(pool: &PgPool) -> (i64, i64, i64, i64) {
+    sqlx::query_as("select (select count(*) from resistance_live_states),(select count(*) from live_setups where algorithm_id='resistance_short'),(select count(*) from adaptive_notification_outbox),(select count(*) from telegram_delivery_outbox)")
+        .fetch_one(pool).await.unwrap()
+}
+async fn save_progress(tx: &mut Transaction<'_, Postgres>, progress: &Progress) {
+    // Fixture controller store only. Production metadata ownership remains an
+    // explicit integration dependency, not a new hidden settings namespace.
+    sqlx::query("insert into adapter_progress(id,value) values(1,$1) on conflict(id) do update set value=excluded.value")
+        .bind(json!(progress)).execute(&mut **tx).await.unwrap();
+}
+async fn restart(pool: &PgPool, snapshot: &fixed::Snapshot, identity: &state::Identity) -> Run {
+    let value: serde_json::Value =
+        sqlx::query_scalar("select value from adapter_progress where id=1")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    let progress: Progress = serde_json::from_value(value).unwrap();
+    let saved = state::load(pool, identity).await.unwrap().unwrap();
+    Run::restore(
+        admission(snapshot, progress.bootstrap.emission_floor()),
+        saved,
+        progress,
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+async fn inactive_native_fixed_adapter_canonical_atomic_restart_gap_and_fence() {
+    let url = std::env::var("TEST_DATABASE_URL")
+        .expect("isolated TEST_DATABASE_URL required for this focused acceptance test");
+    let options: PgConnectOptions = url.parse().unwrap();
+    assert!(matches!(
+        options.get_host(),
+        "127.0.0.1" | "localhost" | "::1"
+    ));
+    assert!(options.get_database().unwrap_or("").ends_with("_test"));
+    let name = format!(
+        "fixed_resistance_adapter_{}_{:x}_test",
+        std::process::id(),
+        rand::random::<u64>()
+    );
+    let mut admin = sqlx::PgConnection::connect_with(&options).await.unwrap();
+    sqlx::query(&format!("create database {name}"))
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    let pool = PgPoolOptions::new()
+        .max_connections(5)
+        .connect_with(options.database(&name))
+        .await
+        .unwrap();
+    let test_pool = pool.clone();
+    let result=std::panic::AssertUnwindSafe(async move {
+        let pool=test_pool;
+        let baseline=include_str!("../../../../../db/migrations/0010_baseline.sql").lines()
+            .filter(|line|!line.starts_with('\\') && !line.starts_with("SET transaction_timeout"))
+            .collect::<Vec<_>>().join("\n");
+        sqlx::raw_sql(&format!("{baseline}\nset search_path=public;create table kysely_migration(name varchar(255) primary key,timestamp varchar(255) not null);insert into kysely_migration values('0010_baseline.sql','fixture');"))
+            .execute(&pool).await.unwrap();
+        setups_db::migrate::ensure_migrations(&pool).await.unwrap();
+        sqlx::query("create table adapter_progress(id integer primary key,value jsonb not null check(octet_length(value::text)<=4096))")
+            .execute(&pool).await.unwrap();
+        let params:ResistanceShortParams=serde_json::from_value(json!({"approachDistancePct":100,"minScore":1,"cooldownMinutes":5,
+            "requireDivergence":false,"pivot":{"leftMinutes":1,"rightMinutes":1,"confirmationMinutes":1},
+            "imbalance":{"timeframes":["15m"],"minWidthPercent":10000}})).unwrap();
+        setups_db::settings_set(&pool,"live",&json!({"enabled":true})).await.unwrap();
+        setups_db::settings_set(&pool,"algorithm:resistance_short",&json!({"enabled":true,"params":params})).await.unwrap();
+        setups_db::settings_set(&pool,"notifications",&json!({"maxAgeSeconds":3600})).await.unwrap();
+        let relay=setups_db::telegram::get_config(&pool).await.unwrap();
+        setups_db::telegram::set_config(&pool,relay.revision,true,"https://relay.example").await.unwrap();
+
+        let origin=chrono::Utc::now().timestamp().div_euclid(900)*900-75*60;
+        let floor=origin+45*60;let cutoff=origin+60*60;let source=Source::new(origin);
+        let captured=capture_source(&source,1,&instrument(),floor,None).await.unwrap();
+        let control=fixed::read_control(&pool).await.unwrap();
+        let mut tx=pool.begin().await.unwrap();
+        let fence=fixed::bind_source_in(&mut tx,&control,"bybit/linear/TEST",None,&captured).await.unwrap().unwrap();
+        let snapshot=fixed::Snapshot {control,source:captured,fence};
+        tx.commit().await.unwrap();
+        let mut run=Run::new(admission(&snapshot,floor)).unwrap();
+        assert_eq!(run.cursor(),origin,"cold starts at canonical origin, never a recent tail");
+        let mut emitted=Vec::new();let mut saved_identity=None;
+        while run.cursor()<cutoff {
+            let Preparation::Page(prepared)=run.prepare(&source,cutoff,"Native fixed",None).await.unwrap() else {panic!("expected progress");};
+            assert!(prepared.range().1-prepared.range().0<=3*60);
+            assert!(prepared.state.bytes().len()<=state::MAX_CHECKPOINT_BYTES);
+            assert!(prepared.setups().len()<=32);
+            assert!(prepared.setups().iter().all(|raw|raw.close_time_unix>=floor && raw.close_time_unix<=cutoff));
+            emitted.extend_from_slice(prepared.setups());
+            let proof=prepared.revalidate(&source,None).await.unwrap();
+            let before=counts(&pool).await;
+            let mut tx=pool.begin().await.unwrap();
+            let tentative=prepared.persist_in(&mut tx,&proof,Default::default(),None).await.unwrap().unwrap();
+            save_progress(&mut tx,&tentative).await;
+            tx.rollback().await.unwrap();
+            assert_eq!(counts(&pool).await,before,"state and native setup/outboxes roll back together");
+            let mut tx=pool.begin().await.unwrap();
+            let progress=prepared.persist_in(&mut tx,&proof,Default::default(),None).await.unwrap().unwrap();
+            save_progress(&mut tx,&progress).await;tx.commit().await.unwrap();
+            assert_eq!(prepared.reconcile(&pool).await.unwrap(),state::Reconciliation::Successor(progress.head.clone()));
+            let mut stale=pool.begin().await.unwrap();
+            assert!(prepared.persist_in(&mut stale,&proof,Default::default(),None).await.unwrap().is_none());
+            stale.rollback().await.unwrap();
+            let identity=prepared.identity().clone();saved_identity=Some(identity.clone());
+            let next=prepared.into_run(progress).unwrap();
+            run=restart(&pool,&snapshot,&identity).await;
+            assert_eq!(run.cursor(),next.cursor(),"every page restores the exact head/cooldown");
+        }
+        assert!(!emitted.is_empty());
+        let identity=saved_identity.unwrap();
+        assert_eq!(source.0.lock().unwrap().reads[0].from_unix,origin);
+        // Compare page/restart output against one native streaming detector,
+        // without another source scan or an alternate scoring formula.
+        let mut native=ResistanceShortDetector::new(identity.detector.clone(),identity.params.clone(),identity.bootstrap,Default::default()).unwrap();
+        let mut direct=Vec::new();
+        for row in &source.0.lock().unwrap().bars {
+            let input=serde_json::from_value(json!({"high":row.high,"low":row.low,"close":row.close})).unwrap();
+            if let Some(raw)=native.push(row.open_time_unix,Some(input),cutoff).unwrap().setup {direct.push(raw);}
+        }
+        assert_eq!(emitted,direct);
+        let (_,setups,push,telegram)=counts(&pool).await;
+        assert_eq!(setups,emitted.len() as i64);assert_eq!(push,setups);assert_eq!(telegram,setups);
+
+        // Ordinary forward inserts are outside the consumed prefix. A newer
+        // mutable guard token is persisted separately from the native identity.
+        {let mut feed=source.0.lock().unwrap();feed.bars.extend((60..75).map(|minute|bar(origin,minute)));
+            feed.revision=1;feed.changes.push((1,cutoff,origin+75*60));}
+        let Preparation::Page(prepared)=run.prepare(&source,origin+63*60,"Native fixed",None).await.unwrap() else {panic!("tail page");};
+        let proof=prepared.revalidate(&source,None).await.unwrap();let mut tx=pool.begin().await.unwrap();
+        let progress=prepared.persist_in(&mut tx,&proof,Default::default(),None).await.unwrap().unwrap();
+        assert_eq!(progress.read_token.revision,"1");save_progress(&mut tx,&progress).await;tx.commit().await.unwrap();
+        run=restart(&pool,&snapshot,&identity).await;
+        assert_eq!(run.read_token.revision,"1");
+        assert!(run.admission.identity.source.snapshot.ends_with("/0"));
+        assert_eq!(run.cursor(),prepared.into_run(progress).unwrap().cursor());
+
+        {let mut feed=source.0.lock().unwrap();feed.bars.retain(|row|row.open_time_unix!=origin+65*60);
+            feed.revision=2;feed.changes.push((2,origin+65*60,origin+66*60));}
+        while run.cursor()<origin+75*60 {
+            let Preparation::Page(prepared)=run.prepare(&source,origin+75*60,"Native fixed",None).await.unwrap() else {panic!("gap page");};
+            if prepared.range().0>=origin+66*60 {
+                assert!(prepared.setups().is_empty());
+                assert!(prepared.readiness.iter().all(|interval|serde_json::to_value(&interval.score).unwrap()["status"]=="historical_gap"));
+            }
+            let proof=prepared.revalidate(&source,None).await.unwrap();let mut tx=pool.begin().await.unwrap();
+            let progress=prepared.persist_in(&mut tx,&proof,Default::default(),None).await.unwrap().unwrap();
+            save_progress(&mut tx,&progress).await;tx.commit().await.unwrap();
+            run=restart(&pool,&snapshot,&identity).await;
+        }
+        let Preparation::Page(stale_candidate)=run.prepare(&source,origin+76*60,"Native fixed",None).await.unwrap() else {panic!("pending missing closed minute");};
+        let stale_proof=stale_candidate.revalidate(&source,None).await.unwrap();
+        let reads=source.0.lock().unwrap().reads.len();
+        run=restart(&pool,&snapshot,&identity).await;
+        source.0.lock().unwrap().unknown=true;
+        assert!(matches!(run.prepare(&source,origin+75*60,"Native fixed",None).await,Err(Error::SourceChanged)));
+        assert_eq!(source.0.lock().unwrap().reads.len(),reads);
+        source.0.lock().unwrap().unknown=false;
+        run=restart(&pool,&snapshot,&identity).await;
+        {let mut feed=source.0.lock().unwrap();feed.bars.push(bar(origin,65));feed.bars.sort_by_key(|row|row.open_time_unix);
+            feed.revision=3;feed.changes.push((3,origin+65*60,origin+66*60));}
+        assert!(matches!(run.prepare(&source,origin+75*60,"Native fixed",None).await,Err(Error::SourceChanged)),"repair cannot silently re-warm the same source generation");
+        let cancelled=CancelToken::new();cancelled.cancel();
+        run=restart(&pool,&snapshot,&identity).await;
+        assert!(matches!(run.prepare(&source,origin+75*60,"Native fixed",Some(&cancelled)).await,Err(Error::Cancelled)));
+
+        // A pre-admitted candidate must not reconstruct a current token after
+        // Stop->Start, even when its bytes and source proof are retained.
+        setups_db::settings_set(&pool,"live",&json!({"enabled":false})).await.unwrap();
+        setups_db::settings_set(&pool,"live",&json!({"enabled":true})).await.unwrap();
+        let before=counts(&pool).await;let mut tx=pool.begin().await.unwrap();
+        assert!(stale_candidate.persist_in(&mut tx,&stale_proof,Default::default(),None).await.unwrap().is_none());
+        tx.rollback().await.unwrap();assert_eq!(counts(&pool).await,before);
+    }).catch_unwind().await;
+    pool.close().await;
+    sqlx::query(&format!("drop database {name} with (force)"))
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    if let Err(panic) = result {
+        std::panic::resume_unwind(panic);
+    }
+}

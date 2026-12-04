@@ -66,6 +66,18 @@ async fn deliver_once(pool: &PgPool, worker: &str, stopped: &Arc<AtomicBool>) ->
 }
 
 fn payload(job: &NotificationJob) -> Result<Vec<u8>, WorkerError> {
+    if job.algorithm_id == setups_domain::resistance::RESISTANCE_SHORT_ALGORITHM_ID || job.payload.get("rawKind").is_some() {
+        if job.algorithm_id != setups_domain::resistance::RESISTANCE_SHORT_ALGORITHM_ID { return Err(invalid("invalid native delivery kind")); }
+        let instrument: AdaptiveInstrument = serde_json::from_value(job.payload["instrument"].clone())?;
+        let message = crate::telegram::resistance_delivery_text(&job.payload,&job.owner_id,job.slot_id,
+            job.generation_id,job.config_revision,job.fixed_config.as_ref(),job.raw_close_unix).map_err(invalid)?;
+        let body = serde_json::to_vec(&json!({"symbol":instrument.symbol,"setupId":job.setup_id,"slotId":job.slot_id,
+            "tag":format!("setup-{}",job.setup_id),"timestamp":job.raw_close_unix.checked_mul(1000).ok_or_else(||invalid("raw timestamp overflow"))?,
+            "expiresAt":job.expires_at_unix.checked_mul(1000).ok_or_else(||invalid("expiry overflow"))?,
+            "recommendation":if job.slot_id.is_some(){json!({"direction":"short"})}else{Value::Null},"message":message}))?;
+        if body.len()>3800 { return Err(invalid("native notification exceeds push payload budget")); }
+        return Ok(body);
+    }
     let instrument: AdaptiveInstrument = serde_json::from_value(job.payload["instrument"].clone())?;
     let raw: SpikeSetup = serde_json::from_value(job.payload["raw"].clone())?;
     let recommendation = &job.payload["recommendation"];
@@ -106,7 +118,7 @@ async fn send_job(
     stopped: Arc<AtomicBool>,
 ) -> Result<NotificationOutcome, WorkerError> {
     if chrono::Utc::now().timestamp() >= job.expires_at_unix
-        || !outbox::notification_permitted(pool, worker, job).await?
+        || !notification_permitted(pool, worker, job).await?
     {
         return Ok(NotificationOutcome::Skipped);
     }
@@ -136,6 +148,10 @@ async fn send_job(
     Ok(NotificationOutcome::Sent)
 }
 
+async fn notification_permitted(pool:&PgPool,worker:&str,job:&NotificationJob)->Result<bool,WorkerError> {
+    outbox::notification_permitted(pool,worker,job).await.map_err(Into::into)
+}
+
 fn send_result(result:Result<Result<bool,WorkerError>,tokio::task::JoinError>)->Result<bool,WorkerError> {
     result.map_err(|_|invalid("push subscriber task failed"))?
 }
@@ -151,7 +167,7 @@ impl SendContext {
         let signature=signature.build().map_err(|_|invalid("invalid push signature"))?;
         if self.stopped.load(Ordering::SeqCst) || chrono::Utc::now().timestamp()>=self.job.expires_at_unix
             || !outbox::renew_notification(&self.pool,&self.worker,&self.job).await?
-            || !outbox::notification_permitted(&self.pool,&self.worker,&self.job).await? {return Ok(false);}
+            || !notification_permitted(&self.pool,&self.worker,&self.job).await? {return Ok(false);}
         let remaining=self.job.expires_at_unix-chrono::Utc::now().timestamp();
         if remaining<=0 {return Ok(false);}
         let mut builder=WebPushMessageBuilder::new(&info);
@@ -214,5 +230,24 @@ mod tests {
         let mut job=adaptive();job.payload["externalName"]="renamed".into();assert!(payload(&job).is_err());
         let mut job=adaptive();job.raw_close_unix+=60;assert!(payload(&job).is_err());
         let mut job=adaptive();job.payload["recommendation"]["padding"]="x".repeat(MAX_SNAPSHOT_BYTES).into();assert!(payload(&job).is_err());
+    }
+
+    #[test]
+    fn native_delivery_webpush_preserves_exact_native_short_and_saved_expiry() {
+        for adaptive in [false,true] {
+            let (saved,_) = crate::telegram::resistance_delivery_tests::fixture(adaptive);
+            let job = NotificationJob { id:saved.id,setup_id:saved.setup_id,owner_id:saved.owner_id,algorithm_id:saved.algorithm_id,
+                slot_id:saved.slot_id,generation_id:saved.generation_id,config_revision:saved.config_revision,fixed_config:saved.fixed_config,
+                lease_token:saved.lease_token,raw_close_unix:saved.raw_close_unix,expires_at_unix:saved.expires_at_unix,
+                attempts:saved.attempts,payload:saved.payload };
+            let bytes=payload(&job).unwrap();
+            let value:Value=serde_json::from_slice(&bytes).unwrap();
+            assert!(value["message"].as_str().unwrap().starts_with("SHORT TEST"));
+            assert!(value["message"].as_str().unwrap().contains("9007199254740993.00000001"));
+            assert_eq!(value["expiresAt"],job.expires_at_unix*1000);
+            assert_eq!(value["timestamp"],job.raw_close_unix*1000);
+            assert_eq!(value["recommendation"],if adaptive {json!({"direction":"short"})}else{Value::Null});
+            assert_eq!(payload(&job).unwrap(),bytes);
+        }
     }
 }

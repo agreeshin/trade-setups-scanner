@@ -26,6 +26,10 @@ const DEFAULT_HISTORY_BYTES: usize = 4 * 1024 * 1024 * 1024;
 
 mod guard;
 
+// Inactive native adapter; registry/controller-loop wiring is a separate slice.
+#[allow(dead_code)]
+pub(crate) mod resistance;
+
 fn invalid(message: impl Into<String>) -> WorkerError {
     WorkerError::Source(message.into())
 }
