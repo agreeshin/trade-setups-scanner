@@ -4,6 +4,11 @@ use super::*;
 use setups_db::optimization::manual::{self as storage,Job};
 use setups_optimizer::{self as core,ManualSearchControl,ManualSearchExit,CheckpointAction};
 
+// Explicit opt-in seam only; the legacy executor below does not dispatch here.
+#[allow(dead_code)]
+#[path = "manual_resistance_runtime.rs"]
+pub(super) mod resistance;
+
 fn database(error:setups_db::DbError)->JobError {
     let code=if setups_db::continuous::recovery::is_transient(&error){"persistence_unconfirmed"}
         else if error.to_string().contains("resource_limit"){"resource_limit"}else{"manual_storage_invalid"};
