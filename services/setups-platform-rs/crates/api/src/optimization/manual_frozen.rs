@@ -9,6 +9,10 @@ use sqlx::PgPool;
 use std::{io::{self,Read,Write},sync::Arc};
 use tokio::sync::{mpsc,oneshot};
 
+// Both owners use the same v2 codec lifecycle; legacy functions below are unchanged.
+#[allow(unused_imports)]
+pub(super) use crate::continuous::frozen::resistance;
+
 fn error(error:impl std::fmt::Display)->JobError {JobError::new("manual_frozen_input",error.to_string())}
 fn database(error:setups_db::DbError)->JobError {
     JobError::new(if matches!(&error,setups_db::DbError::Json(message) if message.contains("manual_snapshot_cancelled")){"manual_snapshot_cancelled"}

@@ -14,6 +14,11 @@ use std::{
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
+// Inactive until resistance evaluation/admission explicitly selects this family.
+#[allow(dead_code)]
+#[path = "resistance_frozen.rs"]
+pub(crate) mod resistance;
+
 fn error(code: &'static str, message: impl std::fmt::Display) -> JobError {
     JobError::new(
         code,
