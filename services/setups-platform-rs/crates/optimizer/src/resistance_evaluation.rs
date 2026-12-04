@@ -5,7 +5,7 @@ use crate::{
     CancelToken, ResistanceSourceDescriptor, ResistanceStudyInput, StudyError,
     resistance_snapshot_bytes,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use setups_analytics::AnalyticsSetup;
 use setups_detector::{
     ResistanceBootstrap, ResistanceDecision, ResistanceDetectorError, ResistanceDetectorIdentity,
@@ -52,7 +52,7 @@ pub struct ResistanceBatchCandidate {
     pub params: ResistanceShortParams,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ResistanceBatchOptions {
     pub run_id: String,
     /// Inclusive/exclusive SIGNAL CLOSE bounds, not candle OPEN bounds.
@@ -126,7 +126,7 @@ impl std::error::Error for ResistanceEvaluationError {
 }
 type Result<T> = std::result::Result<T, ResistanceEvaluationError>;
 
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResistanceBatchProgress {
     /// Actual successful step_shared calls, including proven missing minutes.
     pub core_steps: u64,
@@ -135,7 +135,7 @@ pub struct ResistanceBatchProgress {
     pub setups: usize,
 }
 
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResistanceDecisionCounts {
     pub unavailable: u64,
     pub below_min_score: u64,
@@ -159,7 +159,7 @@ impl ResistanceDecisionCounts {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct ResistanceInstrumentResult {
     pub source: ResistanceSourceDescriptor,
     pub identity: ResistanceDetectorIdentity,
@@ -169,6 +169,7 @@ pub struct ResistanceInstrumentResult {
     pub historical_gap_from: Option<i64>,
     /// Last causal raw event before the export floor, including unpublished
     /// bootstrap signals. Seeds analytics clustering, never another consumer.
+    #[serde(deserialize_with = "Deserialize::deserialize")]
     pub previous_raw_close_unix: Option<i64>,
     pub next_open_at: i64,
     pub last_signal_at: Option<i64>,
@@ -189,14 +190,14 @@ impl ResistanceInstrumentResult {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct ResistanceCandidateResult {
     pub id: String,
     pub params: ResistanceShortParams,
     pub instruments: Vec<ResistanceInstrumentResult>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct ResistanceBatchResult {
     pub plan_hash: String,
     pub group_count: usize,

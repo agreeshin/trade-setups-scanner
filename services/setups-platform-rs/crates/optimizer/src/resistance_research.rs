@@ -16,7 +16,7 @@ use forecast::NativeForecastMatrix;
 
 /// Fixed per research, never a searched coordinate. None retains legacy trend
 /// in forward modes; explicit recipes are validated by the shared study schema.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct ResistanceResearchObjective {
     pub trend_mode: TrendMode,
     pub forecast: Option<ForecastRecipe>,
@@ -99,7 +99,7 @@ pub struct ResistanceResearchRecommendation {
     pub has_neighbors: bool,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ResistanceResearchSpec {
     pub analytics: AnalyticsParams,
     pub setup_maturity: f64,
@@ -306,6 +306,7 @@ pub fn evaluate_resistance_research_batch_with_objective(
         limits,
         cancel,
         None,
+        None,
         &mut progress,
     )
 }
@@ -333,6 +334,37 @@ pub fn evaluate_resistance_research_batch_with_archives(
         limits,
         cancel,
         Some(archives),
+        None,
+        &mut progress,
+    )
+}
+
+/// Only the post-chain adapter supplies an authenticated, already materialized
+/// native batch. Analytics never reruns a detector or changes its bootstrap.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn analyze_materialized_resistance(
+    input: &ResistanceStudyInput,
+    plan: &ResistanceBatchPlan,
+    candidates: &[ResistanceBatchCandidate],
+    options: &ResistanceBatchOptions,
+    spec: &ResistanceResearchSpec,
+    objective: &ResistanceResearchObjective,
+    limits: &ResistanceResearchLimits,
+    cancel: &CancelToken,
+    detector: ResistanceBatchResult,
+    mut progress: impl FnMut(ResistanceResearchProgress),
+) -> Result<ResistanceResearchResult> {
+    evaluate_research_impl(
+        input,
+        plan,
+        candidates,
+        options,
+        spec,
+        objective,
+        limits,
+        cancel,
+        None,
+        Some(detector),
         &mut progress,
     )
 }
@@ -348,6 +380,7 @@ fn evaluate_research_impl(
     limits: &ResistanceResearchLimits,
     cancel: &CancelToken,
     mut archives: Option<&mut ResistanceOperationArchives>,
+    materialized: Option<ResistanceBatchResult>,
     progress: &mut dyn FnMut(ResistanceResearchProgress),
 ) -> Result<ResistanceResearchResult> {
     validate(spec, options)?;
@@ -400,21 +433,25 @@ fn evaluate_research_impl(
             }
         }
     }
-    let detector = evaluate_resistance_batch_impl(
-        input,
-        plan,
-        candidates,
-        options,
-        &limits.detector,
-        cancel,
-        archives.as_deref_mut(),
-        &mut |detector| {
-            progress(ResistanceResearchProgress {
-                detector,
-                ..Default::default()
-            })
-        },
-    )?;
+    let detector = if let Some(detector) = materialized {
+        detector
+    } else {
+        evaluate_resistance_batch_impl(
+            input,
+            plan,
+            candidates,
+            options,
+            &limits.detector,
+            cancel,
+            archives.as_deref_mut(),
+            &mut |detector| {
+                progress(ResistanceResearchProgress {
+                    detector,
+                    ..Default::default()
+                })
+            },
+        )?
+    };
     let mut state = ResistanceResearchProgress {
         detector: detector.progress,
         ..Default::default()

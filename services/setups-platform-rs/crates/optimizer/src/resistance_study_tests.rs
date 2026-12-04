@@ -713,6 +713,282 @@ fn checkpoint_digest_cursor_input_profile_and_original_deadline_are_strict() {
 }
 
 #[test]
+fn post_chain_native_raw_effective_counts_matrix_and_robust_winner_match_all_objectives() {
+    let input = analytics_input();
+    let limits = ResistancePostChainLimits::default();
+    for mode in [
+        crate::TrendMode::Mean,
+        crate::TrendMode::Forecast,
+        crate::TrendMode::Blend,
+    ] {
+        let mut spec = spec();
+        spec.max_trials = 1;
+        spec.options.from_unix = 0;
+        spec.options.bootstrap = ResistanceBootstrap::CausalWarmup { emission_floor: 0 };
+        spec.profile.duration_seconds = (spec.options.to_unix - spec.options.from_unix) as u64;
+        spec.research.analytics.cluster_enabled = true;
+        spec.research.analytics.cluster_gap_minutes = 480;
+        spec.research.tp_levels = vec![2.0, 0.5];
+        spec.research.sl_levels = vec![2.0, 0.5];
+        spec.objective.observation_cutoff = Some(3120);
+        spec.objective.trend_mode = mode;
+        spec.objective.forecast = Some(crate::ForecastRecipe::engineering_baseline());
+        let mut evaluator = ResistanceColdStudyEvaluator {
+            input: &input,
+            limits: &limits.study.research,
+        };
+        let outcome = finished(
+            run_resistance_study_with_evaluator(
+                &spec,
+                &input,
+                &limits.study,
+                &CancelToken::new(),
+                None,
+                None,
+                || 1000,
+                &mut evaluator,
+                |_| {},
+            )
+            .unwrap(),
+        );
+        assert!(outcome.best.is_some());
+        let replay = materialize_resistance_winner(
+            &spec,
+            &outcome,
+            &input,
+            &limits,
+            &CancelToken::new(),
+            None,
+            |_| {},
+        )
+        .unwrap();
+        assert!(replay.raw_setup_count() > 1);
+        assert_eq!(replay.origin().options, spec.options);
+        let (bytes, sha) = replay.encode(&limits, &CancelToken::new()).unwrap();
+        let replay =
+            ResistanceWinnerReplay::decode(&bytes, &sha, &limits, &CancelToken::new()).unwrap();
+        let result = analyze_resistance_winner(
+            &spec,
+            &outcome,
+            &input,
+            replay,
+            &limits,
+            &CancelToken::new(),
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(result.winner, *outcome.best.as_ref().unwrap());
+        assert_eq!(result.winner.matrix.len(), 4);
+        assert!(result.raw_setup_count > result.effective_setup_count);
+        assert_eq!(result.effective_setup_count, 1);
+        assert_eq!(result.cluster_excluded_count, result.raw_setup_count - 1);
+        assert_eq!(result.analysis_core_steps, 0);
+        assert_eq!(
+            result.gate_passed,
+            outcome.best.as_ref().unwrap().recommendation.is_some()
+        );
+        let (encoded, _) = result.encode(&limits, &CancelToken::new()).unwrap();
+        assert!(!encoded.is_empty());
+    }
+}
+
+#[test]
+fn post_chain_native_missing_entries_and_historical_seed_keep_frozen_winner_parity() {
+    let mut input = analytics_input();
+    let mut spec = spec();
+    let limits = ResistancePostChainLimits::default();
+    spec.max_trials = 1;
+    spec.options.from_unix = 2880;
+    spec.options.bootstrap = ResistanceBootstrap::CausalWarmup {
+        emission_floor: 2880,
+    };
+    spec.profile.duration_seconds = (spec.options.to_unix - spec.options.from_unix) as u64;
+    spec.objective.observation_cutoff = Some(3120);
+    // Frozen analytics can lack an entry even when exact indicator HLC exists.
+    input.instruments[0]
+        .candles
+        .retain(|c| c.open_time_unix != 47 * 60);
+    let mut evaluator = ResistanceColdStudyEvaluator {
+        input: &input,
+        limits: &limits.study.research,
+    };
+    let outcome = finished(
+        run_resistance_study_with_evaluator(
+            &spec,
+            &input,
+            &limits.study,
+            &CancelToken::new(),
+            None,
+            None,
+            || 1000,
+            &mut evaluator,
+            |_| {},
+        )
+        .unwrap(),
+    );
+    let replay = materialize_resistance_winner(
+        &spec,
+        &outcome,
+        &input,
+        &limits,
+        &CancelToken::new(),
+        None,
+        |_| {},
+    )
+    .unwrap();
+    assert!(replay.instruments()[0].previous_raw_close_unix.is_some());
+    let seed = replay.instruments()[0].previous_raw_close_unix;
+    let (bytes, sha) = replay.encode(&limits, &CancelToken::new()).unwrap();
+    let replay =
+        ResistanceWinnerReplay::decode(&bytes, &sha, &limits, &CancelToken::new()).unwrap();
+    assert_eq!(replay.instruments()[0].previous_raw_close_unix, seed);
+    let analysis = analyze_resistance_winner(
+        &spec,
+        &outcome,
+        &input,
+        replay,
+        &limits,
+        &CancelToken::new(),
+        |_| {},
+    )
+    .unwrap();
+    assert_eq!(analysis.winner, *outcome.best.as_ref().unwrap());
+    assert!(analysis.winner.matrix.iter().any(|c| c.no_data_count > 0));
+    assert!(
+        analysis
+            .winner
+            .diagnostics
+            .iter()
+            .any(|d| d.missing_entry_count > 0)
+    );
+    assert!(analysis.raw_setup_count > analysis.eligible_setup_count);
+    let mut changed = input.clone();
+    changed.instruments[0].bars.pop();
+    assert!(
+        materialize_resistance_winner(
+            &spec,
+            &outcome,
+            &changed,
+            &limits,
+            &CancelToken::new(),
+            None,
+            |_| {}
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn post_chain_native_cancellation_authenticated_codec_caps_and_nonpass_remain_explicit() {
+    let input = analytics_input();
+    let mut spec = spec();
+    let limits = ResistancePostChainLimits::default();
+    spec.max_trials = 1;
+    spec.options.bootstrap = ResistanceBootstrap::CausalWarmup {
+        emission_floor: 2820,
+    };
+    spec.objective.observation_cutoff = Some(3120);
+    spec.objective.min_mean_expectancy = 100.0;
+    let mut evaluator = ResistanceColdStudyEvaluator {
+        input: &input,
+        limits: &limits.study.research,
+    };
+    let outcome = finished(
+        run_resistance_study_with_evaluator(
+            &spec,
+            &input,
+            &limits.study,
+            &CancelToken::new(),
+            None,
+            None,
+            || 1000,
+            &mut evaluator,
+            |_| {},
+        )
+        .unwrap(),
+    );
+    let cancel = CancelToken::new();
+    assert!(
+        materialize_resistance_winner(&spec, &outcome, &input, &limits, &cancel, None, |p| {
+            if p.core_steps == 2 {
+                cancel.cancel();
+            }
+        })
+        .is_err()
+    );
+    let replay = materialize_resistance_winner(
+        &spec,
+        &outcome,
+        &input,
+        &limits,
+        &CancelToken::new(),
+        None,
+        |_| {},
+    )
+    .unwrap();
+    let tiny = ResistancePostChainLimits {
+        max_replay_bytes: 1,
+        ..limits
+    };
+    assert!(replay.encode(&tiny, &CancelToken::new()).is_err());
+    let (bytes, sha) = replay.encode(&limits, &CancelToken::new()).unwrap();
+    assert!(
+        ResistanceWinnerReplay::decode(&bytes, &"f".repeat(64), &limits, &CancelToken::new())
+            .is_err()
+    );
+    let mut missing_seed: Value = serde_json::from_slice(&bytes).unwrap();
+    missing_seed["detector"]["candidates"][0]["instruments"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("previous_raw_close_unix");
+    let missing_seed = serde_json::to_vec(&missing_seed).unwrap();
+    let digest = format!("{:x}", Sha256::digest(&missing_seed));
+    assert!(
+        ResistanceWinnerReplay::decode(&missing_seed, &digest, &limits, &CancelToken::new())
+            .is_err()
+    );
+    let stopped = CancelToken::new();
+    stopped.cancel();
+    let decoded =
+        ResistanceWinnerReplay::decode(&bytes, &sha, &limits, &CancelToken::new()).unwrap();
+    assert!(
+        analyze_resistance_winner(&spec, &outcome, &input, decoded, &limits, &stopped, |_| {})
+            .is_err()
+    );
+    let decoded =
+        ResistanceWinnerReplay::decode(&bytes, &sha, &limits, &CancelToken::new()).unwrap();
+    let analysis = analyze_resistance_winner(
+        &spec,
+        &outcome,
+        &input,
+        decoded,
+        &limits,
+        &CancelToken::new(),
+        |_| {},
+    )
+    .unwrap();
+    assert!(!analysis.gate_passed);
+    assert_eq!(analysis.winner, *outcome.best.as_ref().unwrap());
+    assert_eq!(format!("{:x}", Sha256::digest(&bytes)), sha);
+    let mut altered = outcome;
+    altered.best.as_mut().unwrap().matrix[0].risk_expectancy = Some(999.0);
+    let decoded =
+        ResistanceWinnerReplay::decode(&bytes, &sha, &limits, &CancelToken::new()).unwrap();
+    assert!(
+        analyze_resistance_winner(
+            &spec,
+            &altered,
+            &input,
+            decoded,
+            &limits,
+            &CancelToken::new(),
+            |_| {}
+        )
+        .is_err()
+    );
+}
+
+#[test]
 fn sealed_study_reuse_matches_native_objectives_recommendations_and_actual_core_counters() {
     let mut input = analytics_input();
     for bar in &mut input.instruments[0].bars {

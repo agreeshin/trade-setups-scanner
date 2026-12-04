@@ -16,6 +16,10 @@ use std::{
 mod scheduling;
 use scheduling::{Record, Scheduler};
 
+#[path = "resistance_post_chain.rs"]
+pub mod post_chain;
+pub use post_chain::*;
+
 pub const RESISTANCE_STUDY_VERSION: u16 = 1;
 
 /// Controller-admitted exact requirement for THIS signal duration. The shared
@@ -412,6 +416,19 @@ fn input_hash(
         }
     }
     Ok(format!("{:x}", hash.finalize()))
+}
+
+fn study_scope_hash(spec: &ResistanceNativeStudySpec, input_hash: &str) -> StudyResult<String> {
+    digest(&(
+        "resistance-native-study",
+        RESISTANCE_STUDY_VERSION,
+        RESISTANCE_SHORT_ALGORITHM_ID,
+        RESISTANCE_SHORT_ALGORITHM_VERSION,
+        RESISTANCE_DEPENDENCIES,
+        spec,
+        input_hash,
+    ))
+    .map_err(Into::into)
 }
 
 fn validate(spec: &ResistanceNativeStudySpec, limits: &ResistanceStudyLimits) -> StudyResult<()> {
@@ -848,15 +865,7 @@ pub fn run_resistance_study_with_evaluator(
             return Err(invalid("native study cutoff differs from frozen universe"));
         }
     }
-    let scope = digest(&(
-        "resistance-native-study",
-        RESISTANCE_STUDY_VERSION,
-        RESISTANCE_SHORT_ALGORITHM_ID,
-        RESISTANCE_SHORT_ALGORITHM_VERSION,
-        RESISTANCE_DEPENDENCIES,
-        spec,
-        &input_hash,
-    ))?;
+    let scope = study_scope_hash(spec, &input_hash)?;
     let mut wire = if let Some(resume) = resume {
         let wire = resume.wire;
         if wire.study_hash != scope || wire.input_hash != input_hash {
