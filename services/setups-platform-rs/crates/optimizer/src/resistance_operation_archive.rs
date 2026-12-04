@@ -1,0 +1,368 @@
+//! Bounded operation-owned sealed spools, never a process/restart cache. Files
+//! cannot mint seals; every late read uses the genuine producer capability.
+use super::*;
+use setups_indicators::{
+    ResistanceArchiveBinding, ResistanceArchiveLimits, ResistanceArchiveReader,
+    ResistanceArchiveSeal, ResistanceArchiveWriter, ResistancePreparedFrame,
+};
+use std::{
+    fs::{self, File, OpenOptions},
+    path::{Path, PathBuf},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+#[derive(Debug, Clone, Copy)]
+pub struct ResistanceOperationArchiveLimits {
+    pub codec: ResistanceArchiveLimits,
+    pub max_entries: usize,
+    pub max_disk_bytes: u64,
+    pub max_metadata_bytes: usize,
+}
+impl Default for ResistanceOperationArchiveLimits {
+    fn default() -> Self {
+        Self {
+            codec: ResistanceArchiveLimits {
+                max_disk_bytes: 64 * 1024 * 1024,
+                max_seal_metadata_bytes: 512 * 1024,
+                max_pages: 8192,
+                ..Default::default()
+            },
+            max_entries: 16,
+            max_disk_bytes: 512 * 1024 * 1024,
+            max_metadata_bytes: 8 * 1024 * 1024,
+        }
+    }
+}
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ResistanceOperationArchiveStats {
+    /// Actual successful producer calls, including a subsequently aborted spool.
+    pub core_steps: u64,
+    pub builds: u64,
+    pub hits: u64,
+    pub replayed_frames: u64,
+    pub evictions: u64,
+}
+pub(crate) struct OwnedFile(PathBuf);
+impl Drop for OwnedFile {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+struct Entry {
+    file: OwnedFile,
+    seal: ResistanceArchiveSeal,
+    used: u64,
+    frame_bytes: usize,
+    core_limits: ResistanceLimits,
+}
+pub struct ResistanceOperationArchives {
+    directory: PathBuf,
+    limits: ResistanceOperationArchiveLimits,
+    entries: Vec<Entry>,
+    sequence: u64,
+    stats: ResistanceOperationArchiveStats,
+}
+impl ResistanceOperationArchives {
+    /// root must exist. Only a fresh private child directory is ever removed.
+    pub fn new(root: &Path, limits: ResistanceOperationArchiveLimits) -> Result<Self> {
+        if !(1..=64).contains(&limits.max_entries)
+            || limits.max_disk_bytes == 0
+            || limits.max_metadata_bytes == 0
+            || limits.codec.max_disk_bytes > limits.max_disk_bytes
+            || limits
+                .codec
+                .max_seal_metadata_bytes
+                .saturating_add(limits.max_entries * size_of::<Entry>())
+                > limits.max_metadata_bytes
+        {
+            return Err(request("invalid operation archive quota"));
+        }
+        if !fs::metadata(root)
+            .map_err(ResistanceEvaluationError::Io)?
+            .is_dir()
+        {
+            return Err(request("archive root is not a directory"));
+        }
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| request("archive clock before epoch"))?
+            .as_nanos();
+        for attempt in 0..16 {
+            let directory = root.join(format!(
+                "resistance-{}-{nonce:x}-{attempt}",
+                std::process::id()
+            ));
+            let mut builder = fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            match builder.create(&directory) {
+                Ok(()) => {
+                    return Ok(Self {
+                        directory,
+                        limits,
+                        entries: Vec::new(),
+                        sequence: 0,
+                        stats: Default::default(),
+                    });
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(ResistanceEvaluationError::Io(error)),
+            }
+        }
+        Err(request(
+            "cannot allocate unique operation archive directory",
+        ))
+    }
+    pub fn stats(&self) -> ResistanceOperationArchiveStats {
+        self.stats
+    }
+    pub fn directory(&self) -> &Path {
+        &self.directory
+    }
+    pub fn resident_archives(&self) -> usize {
+        self.entries.len()
+    }
+    pub fn disk_bytes(&self) -> u64 {
+        self.entries.iter().map(|e| e.seal.disk_bytes()).sum()
+    }
+    pub fn metadata_bytes(&self) -> usize {
+        self.entries
+            .iter()
+            .map(|e| e.seal.metadata_capacity_bytes() + e.file.0.capacity())
+            .sum::<usize>()
+            + self.entries.capacity() * size_of::<Entry>()
+            + self.directory.capacity()
+            + size_of::<Self>()
+    }
+    /// Includes simultaneous retained seals and a new writer, its fixed buffers,
+    /// plus decoding scratch. Core/frame reservations belong to the evaluator.
+    pub fn working_reservation(&self) -> usize {
+        self.limits
+            .max_metadata_bytes
+            .saturating_add(self.limits.codec.max_seal_metadata_bytes)
+            .saturating_add(self.limits.codec.max_page_bytes)
+            .saturating_add(self.limits.codec.max_record_bytes)
+            .saturating_add(self.limits.max_entries * size_of::<Entry>())
+    }
+    fn evict(&mut self) -> Result<()> {
+        let index = self
+            .entries
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, entry)| entry.used)
+            .map(|(i, _)| i)
+            .ok_or_else(|| request("archive quota cannot admit one entry"))?;
+        fs::remove_file(&self.entries[index].file.0).map_err(ResistanceEvaluationError::Io)?;
+        self.entries.swap_remove(index);
+        self.stats.evictions += 1;
+        Ok(())
+    }
+    pub(crate) fn frames<'a>(
+        &'a mut self,
+        identity: Identity,
+        params: ResistanceParams,
+        through: i64,
+        core_limits: ResistanceLimits,
+    ) -> Result<FrameStream<'a>> {
+        let binding = ResistanceArchiveBinding::new(identity.clone(), params.clone(), through)
+            .map_err(ResistanceEvaluationError::Archive)?;
+        self.sequence = self
+            .sequence
+            .checked_add(1)
+            .ok_or_else(|| request("archive operation sequence overflow"))?;
+        if let Some(index) = self
+            .entries
+            .iter()
+            .position(|entry| entry.seal.binding() == &binding && entry.core_limits == core_limits)
+        {
+            self.entries[index].used = self.sequence;
+            self.stats.hits += 1;
+            let entry = &self.entries[index];
+            let file = File::open(&entry.file.0).map_err(ResistanceEvaluationError::Io)?;
+            let reader =
+                ResistanceArchiveReader::new(file, &entry.seal, &binding, self.limits.codec)
+                    .map_err(ResistanceEvaluationError::Archive)?;
+            return Ok(FrameStream::Read {
+                reader,
+                stats: &mut self.stats,
+                frame_bytes: entry.frame_bytes,
+            });
+        }
+        // Reserve a complete entry before production, not a partially written
+        // spool followed by a second, unaccounted producer replay.
+        let path = self.directory.join(format!("{}.frames", self.sequence));
+        while self.entries.len() >= self.limits.max_entries
+            || self.disk_bytes() > self.limits.max_disk_bytes - self.limits.codec.max_disk_bytes
+            || self
+                .metadata_bytes()
+                .saturating_add(self.limits.codec.max_seal_metadata_bytes)
+                .saturating_add(
+                    usize::from(self.entries.len() == self.entries.capacity()) * size_of::<Entry>(),
+                )
+                .saturating_add(path.capacity())
+                > self.limits.max_metadata_bytes
+        {
+            self.evict()?;
+        }
+        self.entries
+            .try_reserve_exact(1)
+            .map_err(ResistanceEvaluationError::Allocation)?;
+        cap(
+            "archive_metadata_bytes",
+            self.metadata_bytes()
+                .saturating_add(path.capacity())
+                .saturating_add(self.limits.codec.max_seal_metadata_bytes) as u128,
+            self.limits.max_metadata_bytes as u128,
+        )?;
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let file = options.open(&path).map_err(ResistanceEvaluationError::Io)?;
+        let guard = OwnedFile(path);
+        let writer = ResistanceArchiveWriter::new(file, binding, self.limits.codec)
+            .map_err(ResistanceEvaluationError::Archive)?;
+        let core = ResistanceCore::new(identity, params, core_limits)
+            .map_err(ResistanceEvaluationError::Core)?;
+        self.stats.builds += 1;
+        Ok(FrameStream::Write {
+            core,
+            writer,
+            guard,
+            core_limits,
+            store: self,
+        })
+    }
+    /// Observe cleanup errors at the operation boundary. Drop is best effort on
+    /// unwind; it never broadens deletion outside this newly owned directory.
+    pub fn close(mut self) -> Result<()> {
+        self.entries.clear();
+        fs::remove_dir_all(&self.directory).map_err(ResistanceEvaluationError::Io)?;
+        self.directory = PathBuf::new();
+        Ok(())
+    }
+}
+impl Drop for ResistanceOperationArchives {
+    fn drop(&mut self) {
+        if !self.directory.as_os_str().is_empty() {
+            let _ = fs::remove_dir_all(&self.directory);
+        }
+    }
+}
+
+pub(crate) enum FrameStream<'a> {
+    Read {
+        reader: ResistanceArchiveReader<'a, File>,
+        stats: &'a mut ResistanceOperationArchiveStats,
+        frame_bytes: usize,
+    },
+    Write {
+        core: ResistanceCore,
+        writer: ResistanceArchiveWriter<File>,
+        guard: OwnedFile,
+        core_limits: ResistanceLimits,
+        store: &'a mut ResistanceOperationArchives,
+    },
+}
+impl FrameStream<'_> {
+    pub fn uses_core(&self) -> bool {
+        matches!(self, Self::Write { .. })
+    }
+    pub fn core_bytes(&self) -> usize {
+        match self {
+            Self::Write { core, .. } => core.reserved_capacity_bytes(),
+            Self::Read { frame_bytes, .. } => *frame_bytes,
+        }
+    }
+    pub fn next(
+        &mut self,
+        at: i64,
+        value: Option<ResistanceHlc>,
+    ) -> Result<ResistancePreparedFrame> {
+        match self {
+            Self::Read { reader, stats, .. } => {
+                let frame = reader
+                    .next_frame()
+                    .map_err(ResistanceEvaluationError::Archive)?
+                    .ok_or_else(|| {
+                        ResistanceEvaluationError::InvalidInput("sealed archive ended early".into())
+                    })?;
+                if frame.frame().as_of != at + 60 {
+                    return Err(ResistanceEvaluationError::InvalidInput(
+                        "sealed archive cursor mismatch".into(),
+                    ));
+                }
+                stats.replayed_frames += 1;
+                Ok(frame)
+            }
+            Self::Write {
+                core,
+                writer,
+                store,
+                ..
+            } => {
+                let frame = core
+                    .step_shared(at, value)
+                    .map_err(ResistanceEvaluationError::Core)?;
+                store.stats.core_steps += 1;
+                writer
+                    .push(&frame)
+                    .map_err(ResistanceEvaluationError::Archive)?;
+                Ok(frame)
+            }
+        }
+    }
+    pub fn finish(self) -> Result<()> {
+        match self {
+            Self::Read { mut reader, .. } => {
+                if reader
+                    .next_frame()
+                    .map_err(ResistanceEvaluationError::Archive)?
+                    .is_some()
+                {
+                    return Err(ResistanceEvaluationError::InvalidInput(
+                        "sealed archive has unconsumed frames".into(),
+                    ));
+                }
+                Ok(())
+            }
+            Self::Write {
+                writer,
+                guard,
+                store,
+                core,
+                core_limits,
+            } => {
+                let frame_bytes = core.reserved_capacity_bytes();
+                let (file, seal) = writer
+                    .finish()
+                    .map_err(ResistanceEvaluationError::Archive)?;
+                drop(file);
+                cap(
+                    "archive_metadata_bytes",
+                    (store.metadata_bytes() + seal.metadata_capacity_bytes() + guard.0.capacity())
+                        as u128,
+                    store.limits.max_metadata_bytes as u128,
+                )?;
+                store.entries.push(Entry {
+                    file: guard,
+                    seal,
+                    used: store.sequence,
+                    frame_bytes,
+                    core_limits,
+                });
+                Ok(())
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "resistance_operation_archive_tests.rs"]
+mod tests;

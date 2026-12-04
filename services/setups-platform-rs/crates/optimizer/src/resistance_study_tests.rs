@@ -1,0 +1,1108 @@
+use super::super::tests::{options, plan};
+use super::*;
+use serde_json::json;
+use std::{cell::Cell, rc::Rc};
+
+fn analytics_input() -> ResistanceStudyInput {
+    let mut input = super::super::tests::input();
+    input.instruments[0].candles = input.instruments[0]
+        .bars
+        .iter()
+        .map(|bar| setups_analytics::OhlcCandle {
+            open_time_unix: bar.open_time_unix,
+            open: bar.close.parse().unwrap(),
+            high: bar.high.parse().unwrap(),
+            low: bar.low.parse().unwrap(),
+            close: bar.close.parse().unwrap(),
+        })
+        .collect();
+    input
+}
+fn research_spec() -> ResistanceResearchSpec {
+    ResistanceResearchSpec {
+        analytics: AnalyticsParams {
+            cluster_enabled: false,
+            ..Default::default()
+        },
+        setup_maturity: 0.0,
+        tp_levels: vec![0.5, 2.0],
+        sl_levels: vec![0.5, 2.0],
+        horizon_minutes: 10,
+        min_closed_per_cell: 1,
+        required_setup_count: 0,
+    }
+}
+
+fn spec() -> ResistanceNativeStudySpec {
+    let mut plan = plan();
+    plan.base.require_divergence = false;
+    plan.base.min_score = 1;
+    plan.base.cooldown_minutes = 0;
+    plan.search = serde_json::from_value(json!({"minScore":[2,3,4,5,6,7,8,9,10]})).unwrap();
+    let mut research = research_spec();
+    research.tp_levels = vec![1.0];
+    research.sl_levels = vec![1.0];
+    let options = options(ResistanceBootstrap::IndependentReplay {
+        emission_floor: 2820,
+    });
+    ResistanceNativeStudySpec {
+        profile: ResistanceAdmittedFrequencyProfile {
+            profile_id: "frequency/0".into(),
+            min_setups_per_day: 0.0,
+            duration_seconds: (options.to_unix - options.from_unix) as u64,
+            required_setup_count: Some(0),
+        },
+        plan,
+        options,
+        research,
+        objective: ResistanceResearchObjective {
+            min_mean_expectancy: -2.0,
+            ..Default::default()
+        },
+        analytics_search: BTreeMap::new(),
+        seed: 42,
+        max_trials: 12,
+        packet_size: 3,
+        started_at_unix_ms: 1000,
+        deadline_unix_ms: 61000,
+    }
+}
+#[derive(Default)]
+struct Fake {
+    calls: Vec<ResistanceStudyTrial>,
+    cancel_at: Option<usize>,
+    expire_at: Option<usize>,
+    clock: Option<Rc<Cell<i64>>>,
+    corrupt: bool,
+}
+impl ResistanceStudyEvaluator for Fake {
+    fn evaluate(
+        &mut self,
+        spec: &ResistanceNativeStudySpec,
+        trial: &ResistanceStudyTrial,
+        control: &ResistanceStudyEvaluationControl<'_>,
+    ) -> StudyResult<ResistanceStudyTrialEvaluation> {
+        self.calls.push(trial.clone());
+        let n = if trial.params.min_score == 1 { 2 } else { 6 };
+        let tp = if n == 2 { 2 } else { 4 };
+        let sl = n - tp;
+        let mut matrix = Vec::new();
+        for &tp_pct in &spec.research.tp_levels {
+            for &sl_pct in &spec.research.sl_levels {
+                let sum = std::iter::repeat_n(tp_pct, tp)
+                    .chain(std::iter::repeat_n(-sl_pct, sl))
+                    .fold(0.0, |sum, value| sum + value);
+                let mean = sum / n as f64 / sl_pct;
+                let forward = !spec.objective.trend_mode.is_mean();
+                let f = mean / 2.0;
+                let risk = if forward {
+                    setups_domain::forecast::decision_r(
+                        spec.objective.trend_mode,
+                        Some(mean),
+                        Some(f),
+                        spec.objective.trend_blend_lambda,
+                    )
+                    .unwrap()
+                } else {
+                    Some(mean)
+                };
+                matrix.push(MatrixCell {
+                    tp_pct,
+                    sl_pct,
+                    risk_expectancy: risk,
+                    avg_move_pct: Some(sum / n as f64),
+                    closed_count: n,
+                    tp_count: tp,
+                    sl_count: sl,
+                    no_data_count: 0,
+                    unclosed_count: 0,
+                    price_change_filtered_count: 0,
+                    mean_risk_expectancy: forward.then_some(mean),
+                    forecast_risk_expectancy: forward.then_some(f),
+                });
+            }
+        }
+        let diagnostics = if spec.objective.observation_cutoff.is_some() {
+            matrix
+                .iter()
+                .map(|cell| ContinuousCellDiagnostics {
+                    tp_pct: cell.tp_pct,
+                    sl_pct: cell.sl_pct,
+                    future_entry_count: 0,
+                    missing_entry_count: 0,
+                    right_censored_count: 0,
+                    observation_gap_count: 0,
+                    horizon_expired_count: 0,
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        if self.cancel_at == Some(self.calls.len()) {
+            control.cancel.cancel();
+        }
+        if self.expire_at == Some(self.calls.len()) {
+            self.clock.as_ref().unwrap().set(spec.deadline_unix_ms);
+        }
+        Ok(ResistanceStudyTrialEvaluation {
+            candidate_id: if self.corrupt {
+                "wrong".into()
+            } else {
+                trial.candidate_id.clone()
+            },
+            research_hash: digest(&(&trial.params, &trial.analytics))?,
+            matrix,
+            diagnostics,
+            raw_setup_count: n,
+            cluster_selected_count: n,
+            eligible_setup_count: n,
+            core_steps: 52,
+            assessments: 52,
+        })
+    }
+}
+fn finished(exit: ResistanceNativeStudyExit) -> ResistanceNativeStudyOutcome {
+    match exit {
+        ResistanceNativeStudyExit::Finished(outcome) => outcome,
+        _ => panic!("expected completion"),
+    }
+}
+fn paused(exit: ResistanceNativeStudyExit) -> ResistanceStudyCheckpoint {
+    match exit {
+        ResistanceNativeStudyExit::Suspended(checkpoint) => checkpoint,
+        _ => panic!("expected native pause"),
+    }
+}
+fn run(
+    spec: &ResistanceNativeStudySpec,
+    input: &ResistanceStudyInput,
+    evaluator: &mut Fake,
+) -> ResistanceNativeStudyOutcome {
+    finished(
+        run_resistance_study_with_evaluator(
+            spec,
+            input,
+            &ResistanceStudyLimits::default(),
+            &CancelToken::new(),
+            None,
+            None,
+            || 1000,
+            evaluator,
+            |_| {},
+        )
+        .unwrap(),
+    )
+}
+fn large_domains() -> ResistanceSearchDomains {
+    let fields = setups_domain::resistance::resistance_short_fields();
+    let mut map = BTreeMap::new();
+    for field in fields.as_array().unwrap() {
+        let coordinate: ResistanceCoordinate =
+            serde_json::from_value(field["key"].clone()).unwrap();
+        let values = match field["type"].as_str().unwrap() {
+            "boolean" => vec![json!(false), json!(true)],
+            "timeframe_set" => {
+                let options = field["options"].as_array().unwrap();
+                (1_u32..=64)
+                    .map(|mask| {
+                        Value::Array(
+                            options
+                                .iter()
+                                .enumerate()
+                                .filter(|(index, _)| mask & (1 << index) != 0)
+                                .map(|(_, value)| value.clone())
+                                .collect(),
+                        )
+                    })
+                    .collect()
+            }
+            "integer" => {
+                let low = field["min"].as_u64().unwrap();
+                let high = field["max"].as_u64().unwrap();
+                (low..=high.min(low + 63)).map(|n| json!(n)).collect()
+            }
+            "decimal" => {
+                let low = u64::from(coordinate == ResistanceCoordinate::ApproachDistancePct);
+                (low..low + 64).map(|n| json!(n)).collect()
+            }
+            _ => panic!("new typed field needs search test"),
+        };
+        map.insert(coordinate, values);
+    }
+    ResistanceSearchDomains::new(map).unwrap()
+}
+
+#[test]
+fn lazy_huge_product_covers_all_typed_and_shared_coordinates_with_bounded_deterministic_trials() {
+    let mut spec = spec();
+    spec.plan.search = large_domains();
+    spec.max_trials = 64;
+    spec.packet_size = 4;
+    spec.analytics_search = BTreeMap::from([
+        ("clusterEnabled".into(), vec![json!(false), json!(true)]),
+        ("clusterGapMinutes".into(), vec![json!(60), json!(480)]),
+        (
+            "timeShiftMinutes".into(),
+            vec![json!(0), json!(1), json!(7)],
+        ),
+        (
+            "priceChangePct".into(),
+            vec![Value::Null, json!(0), json!(-1), json!(1e-20)],
+        ),
+    ]);
+    assert!(spec.plan.search.combination_count() > u64::MAX as u128);
+    let scheduler = Scheduler::new(&spec, &ResistanceStudyLimits::default()).unwrap();
+    assert_eq!(scheduler.dimensions(), 20);
+    let mut first = Fake::default();
+    let a = run(&spec, &analytics_input(), &mut first);
+    let mut second = Fake::default();
+    let b = run(&spec, &analytics_input(), &mut second);
+    assert_eq!(a.reason, TerminationReason::TrialBudget);
+    assert_eq!(a.progress.committed_trials, 64);
+    assert_eq!(first.calls, second.calls);
+    assert_eq!(a.best, b.best);
+    assert_eq!(first.calls[0].params, spec.plan.base);
+    assert_eq!(
+        first
+            .calls
+            .iter()
+            .map(|trial| &trial.candidate_id)
+            .collect::<std::collections::BTreeSet<_>>()
+            .len(),
+        64
+    );
+    assert!(a.progress.attempted_proposals <= spec.max_trials * 128 + 4096);
+    assert!(
+        first
+            .calls
+            .iter()
+            .any(|trial| trial.phase == StudyPhase::Sensitivity)
+    );
+    assert!(
+        first
+            .calls
+            .iter()
+            .any(|trial| trial.phase == StudyPhase::Refinement)
+    );
+    for trial in first.calls {
+        trial.params.validate().unwrap();
+        crate::validation::validate_analytics(&trial.analytics).unwrap();
+    }
+}
+
+#[test]
+fn baseline_outside_domain_is_trial_zero_and_complete_native_resume_reconstructs_exact_cursor() {
+    let mut spec = spec();
+    spec.max_trials = 8;
+    let input = analytics_input();
+    let limits = ResistanceStudyLimits::default();
+    let mut full = Fake::default();
+    let expected = run(&spec, &input, &mut full);
+    let mut before = Fake::default();
+    let checkpoint = paused(
+        run_resistance_study_with_evaluator(
+            &spec,
+            &input,
+            &limits,
+            &CancelToken::new(),
+            None,
+            Some(2),
+            || 1000,
+            &mut before,
+            |_| {},
+        )
+        .unwrap(),
+    );
+    assert_eq!(checkpoint.wire.progress.committed_trials, 4);
+    assert_eq!(before.calls[0].params.min_score, 1);
+    let (bytes, hash) = checkpoint.encode(&limits).unwrap();
+    let restored = ResistanceStudyCheckpoint::decode(&bytes, &hash, &limits).unwrap();
+    let mut after = Fake::default();
+    let actual = finished(
+        run_resistance_study_with_evaluator(
+            &spec,
+            &input,
+            &limits,
+            &CancelToken::new(),
+            Some(restored),
+            None,
+            || 1000,
+            &mut after,
+            |_| {},
+        )
+        .unwrap(),
+    );
+    before.calls.extend(after.calls);
+    assert_eq!(full.calls, before.calls);
+    assert_eq!(actual.best, expected.best);
+    assert_eq!(actual.baseline, expected.baseline);
+    assert_eq!(actual.study_hash, expected.study_hash);
+    assert_eq!(
+        actual.progress.committed_core_steps,
+        expected.progress.committed_core_steps
+    );
+    assert_eq!(
+        actual.progress.attempted_proposals,
+        expected.progress.attempted_proposals
+    );
+}
+
+#[test]
+fn exact_admitted_frequency_profiles_remain_independent_and_never_use_display_averages() {
+    let mut spec = spec();
+    let mut input = analytics_input();
+    spec.options.from_unix = 0;
+    spec.options.to_unix = 10 * 86400;
+    spec.options.bootstrap = ResistanceBootstrap::IndependentReplay { emission_floor: 0 };
+    spec.profile.duration_seconds = 10 * 86400;
+    input.instruments[0].source.through_unix = 10 * 86400;
+    input.instruments[0].source.observation_cutoff = 10 * 86400;
+    let mut identities = std::collections::BTreeSet::new();
+    for (index, (threshold, minimum, winner)) in [
+        (0.0, Some(0), Some(true)),
+        (0.6, Some(6), Some(false)),
+        (0.6000000000000001, Some(7), None),
+        (f64::MAX, None, None),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        spec.profile.min_setups_per_day = threshold;
+        spec.profile.required_setup_count = minimum;
+        spec.profile.profile_id = format!("frequency/{index}");
+        let outcome = run(&spec, &input, &mut Fake::default());
+        identities.insert(outcome.study_hash);
+        if let Some(rare) = winner {
+            assert_eq!(outcome.best.unwrap().trial.params.min_score == 1, rare);
+        } else {
+            assert!(outcome.best.is_none());
+        }
+    }
+    assert_eq!(identities.len(), 4);
+    spec.profile.min_setups_per_day = 4.0;
+    spec.profile.duration_seconds = 864060;
+    spec.profile.required_setup_count = Some(41);
+    spec.options.to_unix = 864060;
+    input.instruments[0].source.through_unix = 864060;
+    input.instruments[0].source.observation_cutoff = 864060;
+    assert!(run(&spec, &input, &mut Fake::default()).best.is_none());
+}
+
+#[test]
+fn cold_native_mean_forecast_blend_objectives_and_recommendations_match_existing_batch_kernel() {
+    let input = analytics_input();
+    let limits = ResistanceStudyLimits::default();
+    for mode in [
+        crate::TrendMode::Mean,
+        crate::TrendMode::Forecast,
+        crate::TrendMode::Blend,
+    ] {
+        let mut spec = spec();
+        spec.max_trials = 1;
+        spec.research = research_spec();
+        spec.objective.trend_mode = mode;
+        if !mode.is_mean() {
+            spec.objective.forecast = Some(crate::ForecastRecipe::engineering_baseline());
+            spec.objective.observation_cutoff = Some(3120);
+        }
+        let mut evaluator = ResistanceColdStudyEvaluator {
+            input: &input,
+            limits: &limits.research,
+        };
+        let outcome = finished(
+            run_resistance_study_with_evaluator(
+                &spec,
+                &input,
+                &limits,
+                &CancelToken::new(),
+                None,
+                None,
+                || 1000,
+                &mut evaluator,
+                |_| {},
+            )
+            .unwrap(),
+        );
+        assert_eq!(outcome.progress.committed_core_steps, 52);
+        let winner = outcome.best.unwrap();
+        let native = evaluate_resistance_research_batch_with_objective(
+            &input,
+            &spec.plan,
+            &[ResistanceBatchCandidate {
+                id: winner.trial.candidate_id.clone(),
+                params: winner.trial.params.clone(),
+            }],
+            &spec.options,
+            &spec.research,
+            &spec.objective,
+            &limits.research,
+            &CancelToken::new(),
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(winner.matrix, native.scores[0].matrix);
+        assert_eq!(
+            Some(winner.objective_score),
+            native.scores[0].objective_score
+        );
+        assert_eq!(winner.mean_score, native.scores[0].mean_score);
+        assert_eq!(winner.research_hash, native.research_hash);
+        assert_eq!(
+            winner.recommendation,
+            native.recommendation.map(|r| r.selected_cell)
+        );
+        spec.max_trials = 2;
+        let checkpoint = paused(
+            run_resistance_study_with_evaluator(
+                &spec,
+                &input,
+                &limits,
+                &CancelToken::new(),
+                None,
+                Some(1),
+                || 1000,
+                &mut evaluator,
+                |_| {},
+            )
+            .unwrap(),
+        );
+        let original = checkpoint.wire.winner.clone();
+        let (bytes, hash) = checkpoint.encode(&limits).unwrap();
+        let restored = ResistanceStudyCheckpoint::decode(&bytes, &hash, &limits).unwrap();
+        assert_eq!(restored.wire.winner, original);
+        let resumed = finished(
+            run_resistance_study_with_evaluator(
+                &spec,
+                &input,
+                &limits,
+                &CancelToken::new(),
+                Some(restored),
+                None,
+                || 1000,
+                &mut evaluator,
+                |_| {},
+            )
+            .unwrap(),
+        );
+        assert_eq!(resumed.best, original);
+    }
+}
+
+#[test]
+fn admitted_native_forward_recommendations_preserve_full_matrix_provenance_without_mean_gate() {
+    let mut input = analytics_input();
+    for bar in &mut input.instruments[0].bars {
+        if bar.open_time_unix >= 47 * 60 {
+            bar.low = "1".into();
+        }
+    }
+    for candle in &mut input.instruments[0].candles {
+        if candle.open_time_unix >= 47 * 60 {
+            candle.low = 1.0;
+        }
+    }
+    let limits = ResistanceStudyLimits::default();
+    for mode in [crate::TrendMode::Forecast, crate::TrendMode::Blend] {
+        let mut spec = spec();
+        spec.max_trials = 1;
+        spec.research.tp_levels = vec![4.0];
+        spec.research.sl_levels = vec![50.0];
+        spec.objective.trend_mode = mode;
+        spec.objective.forecast = Some(crate::ForecastRecipe::engineering_baseline());
+        spec.objective.observation_cutoff = Some(3120);
+        spec.objective.min_mean_expectancy = 1000.0;
+        let mut evaluator = ResistanceColdStudyEvaluator {
+            input: &input,
+            limits: &limits.research,
+        };
+        let outcome = finished(
+            run_resistance_study_with_evaluator(
+                &spec,
+                &input,
+                &limits,
+                &CancelToken::new(),
+                None,
+                None,
+                || 1000,
+                &mut evaluator,
+                |_| {},
+            )
+            .unwrap(),
+        );
+        let winner = outcome.best.unwrap();
+        let selected = winner.recommendation.unwrap();
+        assert!(winner.mean_score.unwrap() < 1000.0 && winner.objective_score > 0.0);
+        assert!(!winner.has_neighbors);
+        assert!(selected.forecast_matrix_r.is_some());
+        assert_eq!(
+            selected.blend_matrix_r.is_some(),
+            mode == crate::TrendMode::Blend
+        );
+        let native = evaluate_resistance_research_batch_with_objective(
+            &input,
+            &spec.plan,
+            &[ResistanceBatchCandidate {
+                id: winner.trial.candidate_id.clone(),
+                params: winner.trial.params.clone(),
+            }],
+            &spec.options,
+            &spec.research,
+            &spec.objective,
+            &limits.research,
+            &CancelToken::new(),
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(
+            Some(selected),
+            native.recommendation.map(|value| value.selected_cell)
+        );
+    }
+}
+
+#[test]
+fn cancellation_and_deadline_discard_incomplete_packets_but_keep_the_previous_complete_winner() {
+    let spec = spec();
+    let input = analytics_input();
+    let limits = ResistanceStudyLimits::default();
+    let mut cancel = Fake {
+        cancel_at: Some(2),
+        ..Default::default()
+    };
+    let outcome = finished(
+        run_resistance_study_with_evaluator(
+            &spec,
+            &input,
+            &limits,
+            &CancelToken::new(),
+            None,
+            None,
+            || 1000,
+            &mut cancel,
+            |_| {},
+        )
+        .unwrap(),
+    );
+    assert_eq!(outcome.reason, TerminationReason::Cancelled);
+    assert_eq!(outcome.progress.committed_trials, 1);
+    assert_eq!(outcome.best.unwrap().trial.trial_index, 0);
+    let clock = Rc::new(Cell::new(1000));
+    let mut timeout = Fake {
+        expire_at: Some(2),
+        clock: Some(clock.clone()),
+        ..Default::default()
+    };
+    let outcome = finished(
+        run_resistance_study_with_evaluator(
+            &spec,
+            &input,
+            &limits,
+            &CancelToken::new(),
+            None,
+            None,
+            || clock.get(),
+            &mut timeout,
+            |_| {},
+        )
+        .unwrap(),
+    );
+    assert_eq!(outcome.reason, TerminationReason::TimeBudget);
+    assert_eq!(outcome.progress.committed_trials, 1);
+    let mut never = Fake::default();
+    let outcome = finished(
+        run_resistance_study_with_evaluator(
+            &spec,
+            &input,
+            &limits,
+            &CancelToken::new(),
+            None,
+            None,
+            || 61000,
+            &mut never,
+            |_| {},
+        )
+        .unwrap(),
+    );
+    assert_eq!(outcome.reason, TerminationReason::TimeBudget);
+    assert!(never.calls.is_empty());
+}
+
+#[test]
+fn checkpoint_digest_cursor_input_profile_and_original_deadline_are_strict() {
+    let spec = spec();
+    let input = analytics_input();
+    let limits = ResistanceStudyLimits::default();
+    let checkpoint = paused(
+        run_resistance_study_with_evaluator(
+            &spec,
+            &input,
+            &limits,
+            &CancelToken::new(),
+            None,
+            Some(1),
+            || 1000,
+            &mut Fake::default(),
+            |_| {},
+        )
+        .unwrap(),
+    );
+    let (bytes, hash) = checkpoint.encode(&limits).unwrap();
+    assert!(ResistanceStudyCheckpoint::decode(&bytes, "wrong", &limits).is_err());
+    for variant in 0..4 {
+        let mut changed = spec.clone();
+        let mut data = input.clone();
+        match variant {
+            0 => changed.seed += 1,
+            1 => changed.profile.profile_id = "other-profile".into(),
+            2 => changed.deadline_unix_ms += 1,
+            _ => data.instruments[0].bars[0].high = "100.00000001".into(),
+        }
+        let restored = ResistanceStudyCheckpoint::decode(&bytes, &hash, &limits).unwrap();
+        assert!(matches!(
+            run_resistance_study_with_evaluator(
+                &changed,
+                &data,
+                &limits,
+                &CancelToken::new(),
+                Some(restored),
+                None,
+                || 1000,
+                &mut Fake::default(),
+                |_| {}
+            ),
+            Err(ResistanceStudyError::InvalidCheckpoint(_))
+        ));
+    }
+    let mut malformed: Value = serde_json::from_slice(&bytes).unwrap();
+    malformed["ledger"][0]["coordinates"] = json!([999]);
+    let malformed = serde_json::to_vec(&malformed).unwrap();
+    let digest = format!("{:x}", Sha256::digest(&malformed));
+    let restored = ResistanceStudyCheckpoint::decode(&malformed, &digest, &limits).unwrap();
+    assert!(matches!(
+        run_resistance_study_with_evaluator(
+            &spec,
+            &input,
+            &limits,
+            &CancelToken::new(),
+            Some(restored),
+            None,
+            || 1000,
+            &mut Fake::default(),
+            |_| {}
+        ),
+        Err(ResistanceStudyError::InvalidCheckpoint(_))
+    ));
+    let restored = ResistanceStudyCheckpoint::decode(&bytes, &hash, &limits).unwrap();
+    let mut never = Fake::default();
+    let expired = finished(
+        run_resistance_study_with_evaluator(
+            &spec,
+            &input,
+            &limits,
+            &CancelToken::new(),
+            Some(restored),
+            None,
+            || 61000,
+            &mut never,
+            |_| {},
+        )
+        .unwrap(),
+    );
+    assert_eq!(expired.reason, TerminationReason::TimeBudget);
+    assert!(never.calls.is_empty());
+}
+
+#[test]
+fn sealed_study_reuse_matches_native_objectives_recommendations_and_actual_core_counters() {
+    let mut input = analytics_input();
+    for bar in &mut input.instruments[0].bars {
+        if bar.open_time_unix >= 47 * 60 {
+            bar.low = "1".into();
+        }
+    }
+    for bar in &mut input.instruments[0].candles {
+        if bar.open_time_unix >= 47 * 60 {
+            bar.low = 1.0;
+        }
+    }
+    let limits = ResistanceStudyLimits::default();
+    for mode in [
+        crate::TrendMode::Mean,
+        crate::TrendMode::Forecast,
+        crate::TrendMode::Blend,
+    ] {
+        let mut spec = spec();
+        spec.max_trials = 6;
+        spec.research.tp_levels = vec![4.0];
+        spec.research.sl_levels = vec![50.0];
+        spec.objective.trend_mode = mode;
+        spec.objective.observation_cutoff = Some(3120);
+        spec.objective.forecast = Some(crate::ForecastRecipe::engineering_baseline());
+        let mut cold = ResistanceColdStudyEvaluator {
+            input: &input,
+            limits: &limits.research,
+        };
+        let expected = finished(
+            run_resistance_study_with_evaluator(
+                &spec,
+                &input,
+                &limits,
+                &CancelToken::new(),
+                None,
+                None,
+                || 1000,
+                &mut cold,
+                |_| {},
+            )
+            .unwrap(),
+        );
+        let mut archived = ResistanceArchivedStudyEvaluator::new(
+            &input,
+            &limits.research,
+            &std::env::temp_dir(),
+            Default::default(),
+        )
+        .unwrap();
+        let actual = finished(
+            run_resistance_study_with_evaluator(
+                &spec,
+                &input,
+                &limits,
+                &CancelToken::new(),
+                None,
+                None,
+                || 1000,
+                &mut archived,
+                |_| {},
+            )
+            .unwrap(),
+        );
+        assert_eq!(actual.study_hash, expected.study_hash);
+        assert_eq!(actual.best, expected.best);
+        assert_eq!(actual.baseline, expected.baseline);
+        assert!(actual.best.as_ref().unwrap().recommendation.is_some());
+        assert_eq!(expected.progress.committed_core_steps, 6 * 52);
+        assert_eq!(actual.progress.committed_core_steps, 52);
+        assert_eq!(archived.archives.stats().core_steps, 52);
+        assert_eq!(archived.archives.stats().replayed_frames, 5 * 52);
+        let directory = archived.archives.directory().to_owned();
+        archived.close().unwrap();
+        assert!(!directory.exists());
+    }
+}
+
+struct NativeTrace<E> {
+    inner: E,
+    trials: Vec<ResistanceStudyTrial>,
+}
+impl<E: ResistanceStudyEvaluator> ResistanceStudyEvaluator for NativeTrace<E> {
+    fn evaluate(
+        &mut self,
+        spec: &ResistanceNativeStudySpec,
+        trial: &ResistanceStudyTrial,
+        control: &ResistanceStudyEvaluationControl<'_>,
+    ) -> StudyResult<ResistanceStudyTrialEvaluation> {
+        self.trials.push(trial.clone());
+        self.inner.evaluate(spec, trial, control)
+    }
+}
+#[test]
+fn sealed_study_resume_keeps_exact_sequence_and_rebuilds_only_performance_state_after_restart() {
+    let mut spec = spec();
+    spec.max_trials = 8;
+    let input = analytics_input();
+    let limits = ResistanceStudyLimits::default();
+    let factory = || {
+        ResistanceArchivedStudyEvaluator::new(
+            &input,
+            &limits.research,
+            &std::env::temp_dir(),
+            Default::default(),
+        )
+        .unwrap()
+    };
+    let mut full = NativeTrace {
+        inner: factory(),
+        trials: Vec::new(),
+    };
+    let expected = finished(
+        run_resistance_study_with_evaluator(
+            &spec,
+            &input,
+            &limits,
+            &CancelToken::new(),
+            None,
+            None,
+            || 1000,
+            &mut full,
+            |_| {},
+        )
+        .unwrap(),
+    );
+    let mut split = NativeTrace {
+        inner: factory(),
+        trials: Vec::new(),
+    };
+    let checkpoint = paused(
+        run_resistance_study_with_evaluator(
+            &spec,
+            &input,
+            &limits,
+            &CancelToken::new(),
+            None,
+            Some(2),
+            || 1000,
+            &mut split,
+            |_| {},
+        )
+        .unwrap(),
+    );
+    let prefix = split.trials.clone();
+    let (bytes, sha) = checkpoint.encode(&limits).unwrap();
+    let restored = ResistanceStudyCheckpoint::decode(&bytes, &sha, &limits).unwrap();
+    let resumed = finished(
+        run_resistance_study_with_evaluator(
+            &spec,
+            &input,
+            &limits,
+            &CancelToken::new(),
+            Some(restored),
+            None,
+            || 1000,
+            &mut split,
+            |_| {},
+        )
+        .unwrap(),
+    );
+    assert_eq!(full.trials, split.trials);
+    assert_eq!(resumed.best, expected.best);
+    assert_eq!(resumed.progress.committed_core_steps, 52);
+    split.inner.close().unwrap();
+    full.inner.close().unwrap();
+    let mut restarted = NativeTrace {
+        inner: factory(),
+        trials: prefix,
+    };
+    let restored = ResistanceStudyCheckpoint::decode(&bytes, &sha, &limits).unwrap();
+    let resumed = finished(
+        run_resistance_study_with_evaluator(
+            &spec,
+            &input,
+            &limits,
+            &CancelToken::new(),
+            Some(restored),
+            None,
+            || 1000,
+            &mut restarted,
+            |_| {},
+        )
+        .unwrap(),
+    );
+    assert_eq!(full.trials, restarted.trials);
+    assert_eq!(resumed.best, expected.best);
+    assert_eq!(resumed.progress.committed_core_steps, 104);
+    assert_eq!(restarted.inner.archives.stats().core_steps, 52);
+    restarted.inner.close().unwrap();
+}
+
+#[test]
+fn sealed_study_cooperative_cancellation_drops_unsealed_files_without_promoting_partial_trials() {
+    let spec = spec();
+    let input = analytics_input();
+    let limits = ResistanceStudyLimits::default();
+    let cancel = CancelToken::new();
+    let calls = Cell::new(0);
+    let mut evaluator = ResistanceArchivedStudyEvaluator::new(
+        &input,
+        &limits.research,
+        &std::env::temp_dir(),
+        Default::default(),
+    )
+    .unwrap();
+    let result = finished(
+        run_resistance_study_with_evaluator(
+            &spec,
+            &input,
+            &limits,
+            &cancel,
+            None,
+            None,
+            || {
+                calls.set(calls.get() + 1);
+                if calls.get() == 10 {
+                    cancel.cancel();
+                }
+                1000
+            },
+            &mut evaluator,
+            |_| {},
+        )
+        .unwrap(),
+    );
+    assert_eq!(result.reason, TerminationReason::Cancelled);
+    assert_eq!(result.progress.committed_trials, 0);
+    assert!(result.best.is_none());
+    assert!(
+        evaluator.archives.stats().core_steps > 0 && evaluator.archives.stats().core_steps < 52
+    );
+    assert_eq!(evaluator.archives.resident_archives(), 0);
+    assert_eq!(
+        std::fs::read_dir(evaluator.archives.directory())
+            .unwrap()
+            .count(),
+        0
+    );
+    let directory = evaluator.archives.directory().to_owned();
+    evaluator.close().unwrap();
+    assert!(!directory.exists());
+}
+
+#[test]
+fn native_spec_schema_is_checked_before_bounded_hash_serialization() {
+    let mut spec = spec();
+    let input = analytics_input();
+    let limits = ResistanceStudyLimits::default();
+    spec.analytics_search.insert(
+        "timeShiftMinutes".into(),
+        vec![json!({"invalid":"x".repeat(1024*1024)})],
+    );
+    let mut evaluator = Fake::default();
+    assert!(matches!(
+        run_resistance_study_with_evaluator(
+            &spec,
+            &input,
+            &limits,
+            &CancelToken::new(),
+            None,
+            None,
+            || 1000,
+            &mut evaluator,
+            |_| {}
+        ),
+        Err(ResistanceStudyError::InvalidRequest(_))
+    ));
+    assert!(evaluator.calls.is_empty());
+    spec.analytics_search.clear();
+    spec.analytics_search.insert(
+        "priceChangePct".into(),
+        (1..=2048)
+            .map(|i| serde_json::from_str(&format!("0.{}{:04}", "0".repeat(315), i)).unwrap())
+            .collect(),
+    );
+    assert!(matches!(
+        run_resistance_study_with_evaluator(
+            &spec,
+            &input,
+            &limits,
+            &CancelToken::new(),
+            None,
+            None,
+            || 1000,
+            &mut evaluator,
+            |_| {}
+        ),
+        Err(ResistanceStudyError::ResourceLimit {
+            resource: "native_spec_bytes",
+            ..
+        })
+    ));
+    assert!(evaluator.calls.is_empty());
+    spec.analytics_search.clear();
+    spec.options.run_id = "s".repeat(256);
+    spec.max_trials = 1;
+    assert_eq!(
+        run(&spec, &input, &mut evaluator).progress.committed_trials,
+        1
+    );
+}
+
+#[test]
+fn inactive_coordinates_unknown_analytics_resource_and_evaluator_failures_are_explicit() {
+    let mut spec = spec();
+    let input = analytics_input();
+    spec.research.analytics.cluster_enabled = false;
+    spec.analytics_search
+        .insert("clusterGapMinutes".into(), vec![json!(60), json!(480)]);
+    assert_eq!(
+        Scheduler::new(&spec, &ResistanceStudyLimits::default())
+            .unwrap()
+            .dimensions(),
+        1
+    );
+    spec.analytics_search
+        .insert("setupMaturity".into(), vec![json!(0)]);
+    assert!(matches!(
+        run_resistance_study_with_evaluator(
+            &spec,
+            &input,
+            &ResistanceStudyLimits::default(),
+            &CancelToken::new(),
+            None,
+            None,
+            || 1000,
+            &mut Fake::default(),
+            |_| {}
+        ),
+        Err(ResistanceStudyError::InvalidRequest(_))
+    ));
+    spec.analytics_search.remove("setupMaturity");
+    let limits = ResistanceStudyLimits {
+        max_retained_bytes: 1,
+        ..Default::default()
+    };
+    assert!(matches!(
+        run_resistance_study_with_evaluator(
+            &spec,
+            &input,
+            &limits,
+            &CancelToken::new(),
+            None,
+            None,
+            || 1000,
+            &mut Fake::default(),
+            |_| {}
+        ),
+        Err(ResistanceStudyError::ResourceLimit { .. })
+    ));
+    assert!(matches!(
+        run_resistance_study_with_evaluator(
+            &spec,
+            &input,
+            &ResistanceStudyLimits::default(),
+            &CancelToken::new(),
+            None,
+            None,
+            || 1000,
+            &mut Fake {
+                corrupt: true,
+                ..Default::default()
+            },
+            |_| {}
+        ),
+        Err(ResistanceStudyError::EvaluatorContract(_))
+    ));
+    let checkpoint = paused(
+        run_resistance_study_with_evaluator(
+            &spec,
+            &input,
+            &ResistanceStudyLimits::default(),
+            &CancelToken::new(),
+            None,
+            Some(1),
+            || 1000,
+            &mut Fake::default(),
+            |_| {},
+        )
+        .unwrap(),
+    );
+    assert!(matches!(
+        checkpoint.encode(&ResistanceStudyLimits {
+            max_checkpoint_bytes: 1,
+            ..Default::default()
+        }),
+        Err(ResistanceStudyError::ResourceLimit {
+            resource: "checkpoint_bytes",
+            ..
+        })
+    ));
+}

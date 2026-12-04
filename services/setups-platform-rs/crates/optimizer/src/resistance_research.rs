@@ -296,6 +296,60 @@ pub fn evaluate_resistance_research_batch_with_objective(
     cancel: &CancelToken,
     mut progress: impl FnMut(ResistanceResearchProgress),
 ) -> Result<ResistanceResearchResult> {
+    evaluate_research_impl(
+        input,
+        plan,
+        candidates,
+        options,
+        spec,
+        objective,
+        limits,
+        cancel,
+        None,
+        &mut progress,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_resistance_research_batch_with_archives(
+    input: &ResistanceStudyInput,
+    plan: &ResistanceBatchPlan,
+    candidates: &[ResistanceBatchCandidate],
+    options: &ResistanceBatchOptions,
+    spec: &ResistanceResearchSpec,
+    objective: &ResistanceResearchObjective,
+    limits: &ResistanceResearchLimits,
+    cancel: &CancelToken,
+    archives: &mut ResistanceOperationArchives,
+    mut progress: impl FnMut(ResistanceResearchProgress),
+) -> Result<ResistanceResearchResult> {
+    evaluate_research_impl(
+        input,
+        plan,
+        candidates,
+        options,
+        spec,
+        objective,
+        limits,
+        cancel,
+        Some(archives),
+        &mut progress,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_research_impl(
+    input: &ResistanceStudyInput,
+    plan: &ResistanceBatchPlan,
+    candidates: &[ResistanceBatchCandidate],
+    options: &ResistanceBatchOptions,
+    spec: &ResistanceResearchSpec,
+    objective: &ResistanceResearchObjective,
+    limits: &ResistanceResearchLimits,
+    cancel: &CancelToken,
+    mut archives: Option<&mut ResistanceOperationArchives>,
+    progress: &mut dyn FnMut(ResistanceResearchProgress),
+) -> Result<ResistanceResearchResult> {
     validate(spec, options)?;
     if options.from_unix < 0
         || options.to_unix <= options.from_unix
@@ -346,14 +400,15 @@ pub fn evaluate_resistance_research_batch_with_objective(
             }
         }
     }
-    let detector = evaluate_resistance_batch(
+    let detector = evaluate_resistance_batch_impl(
         input,
         plan,
         candidates,
         options,
         &limits.detector,
         cancel,
-        |detector| {
+        archives.as_deref_mut(),
+        &mut |detector| {
             progress(ResistanceResearchProgress {
                 detector,
                 ..Default::default()
@@ -396,7 +451,10 @@ pub fn evaluate_resistance_research_batch_with_objective(
     )?;
     let mut scores = Vec::<ResistanceResearchScore>::with_capacity(candidates.len());
     let mut best = None;
-    let mut peak = detector.peak_working_bytes.max(forecast_base);
+    let retained_archive = archives.as_ref().map_or(0, |store| store.metadata_bytes());
+    let mut peak = detector
+        .peak_working_bytes
+        .max(forecast_base.saturating_add(retained_archive));
     for candidate in &detector.candidates {
         cancelled(cancel, state.detector.core_steps)?;
         let mut matrix = empty_matrix(spec);
@@ -440,6 +498,7 @@ pub fn evaluate_resistance_research_batch_with_objective(
                 .saturating_add(cells * size_of::<MatrixCell>())
                 .saturating_add(forecast_bytes)
                 .saturating_add(cells * size_of::<ContinuousCellDiagnostics>())
+                .saturating_add(retained_archive)
                 .saturating_add(64 * 1024);
             cap(
                 "analytics_working_bytes",

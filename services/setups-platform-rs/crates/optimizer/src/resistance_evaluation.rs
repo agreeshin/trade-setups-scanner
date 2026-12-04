@@ -26,9 +26,17 @@ use std::{fmt, mem::size_of};
 pub mod research;
 pub use research::*;
 
-// TODO(feature archive): late trials need a producer-owned, sealed streaming
-// codec for opaque PreparedFrame. Public Frame JSON cannot restore provenance;
-// keep the current bounded cold-batch path until that interface is available.
+#[path = "resistance_study.rs"]
+pub mod study;
+pub use study::*;
+
+#[path = "resistance_operation_archive.rs"]
+pub mod archive;
+pub use archive::{
+    ResistanceOperationArchiveLimits, ResistanceOperationArchiveStats, ResistanceOperationArchives,
+};
+
+// Standalone batches may run cold; studies reuse operation-owned sealed frames.
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ResistanceBatchPlan {
@@ -95,6 +103,8 @@ pub enum ResistanceEvaluationError {
     Core(ResistanceError),
     Detector(ResistanceDetectorError),
     Allocation(std::collections::TryReserveError),
+    Archive(setups_indicators::ResistanceArchiveError),
+    Io(std::io::Error),
 }
 impl fmt::Display for ResistanceEvaluationError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -108,6 +118,8 @@ impl std::error::Error for ResistanceEvaluationError {
             Self::Core(e) => Some(e),
             Self::Detector(e) => Some(e),
             Self::Allocation(e) => Some(e),
+            Self::Archive(e) => Some(e),
+            Self::Io(e) => Some(e),
             _ => None,
         }
     }
@@ -496,6 +508,52 @@ pub fn evaluate_resistance_batch(
     cancel: &CancelToken,
     mut progress: impl FnMut(ResistanceBatchProgress),
 ) -> Result<ResistanceBatchResult> {
+    evaluate_resistance_batch_impl(
+        input,
+        plan,
+        candidates,
+        options,
+        limits,
+        cancel,
+        None,
+        &mut progress,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_resistance_batch_with_archives(
+    input: &ResistanceStudyInput,
+    plan: &ResistanceBatchPlan,
+    candidates: &[ResistanceBatchCandidate],
+    options: &ResistanceBatchOptions,
+    limits: &ResistanceBatchLimits,
+    cancel: &CancelToken,
+    archives: &mut ResistanceOperationArchives,
+    mut progress: impl FnMut(ResistanceBatchProgress),
+) -> Result<ResistanceBatchResult> {
+    evaluate_resistance_batch_impl(
+        input,
+        plan,
+        candidates,
+        options,
+        limits,
+        cancel,
+        Some(archives),
+        &mut progress,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_resistance_batch_impl(
+    input: &ResistanceStudyInput,
+    plan: &ResistanceBatchPlan,
+    candidates: &[ResistanceBatchCandidate],
+    options: &ResistanceBatchOptions,
+    limits: &ResistanceBatchLimits,
+    cancel: &CancelToken,
+    mut archives: Option<&mut ResistanceOperationArchives>,
+    progress: &mut dyn FnMut(ResistanceBatchProgress),
+) -> Result<ResistanceBatchResult> {
     cancelled(cancel, 0)?;
     if options.run_id.is_empty()
         || options.run_id.len() > 256
@@ -529,7 +587,11 @@ pub fn evaluate_resistance_batch(
         .max_evidence_items
         .saturating_mul(1024)
         .saturating_add(64 * 1024);
-    let working = metadata.saturating_add(frame_budget);
+    let working = metadata.saturating_add(frame_budget).saturating_add(
+        archives
+            .as_ref()
+            .map_or(0, |store| store.working_reservation()),
+    );
     cap(
         "working_bytes",
         working.saturating_add(2 * size_of::<ResistanceCore>()) as u128,
@@ -562,11 +624,13 @@ pub fn evaluate_resistance_batch(
         )
         .ok_or_else(|| request("step count overflow"))
     })?;
-    cap(
-        "core_steps",
-        u128::from(planned_steps),
-        u128::from(limits.max_core_steps),
-    )?;
+    if archives.is_none() {
+        cap(
+            "core_steps",
+            u128::from(planned_steps),
+            u128::from(limits.max_core_steps),
+        )?;
+    }
     let plan_hash = digest(&(
         RESISTANCE_SHORT_ALGORITHM_ID,
         RESISTANCE_SHORT_ALGORITHM_VERSION,
@@ -613,9 +677,38 @@ pub fn evaluate_resistance_batch(
             core_limits.max_retained_bytes = core_limits
                 .max_retained_bytes
                 .min((limits.max_working_bytes - working) / 2);
-            let mut core = ResistanceCore::new(identity.clone(), group.params.clone(), core_limits)
-                .map_err(ResistanceEvaluationError::Core)?;
-            peak = peak.max(working.saturating_add(2 * core.reserved_capacity_bytes()));
+            let end = end_open(&data.source, options);
+            let mut stream = if end > identity.canonical_start {
+                match archives.as_deref_mut() {
+                    Some(store) => Some(store.frames(
+                        identity.clone(),
+                        group.params.clone(),
+                        end,
+                        core_limits,
+                    )?),
+                    None => None,
+                }
+            } else {
+                None
+            };
+            let mut core = if stream.is_none() {
+                Some(
+                    ResistanceCore::new(identity.clone(), group.params.clone(), core_limits)
+                        .map_err(ResistanceEvaluationError::Core)?,
+                )
+            } else {
+                None
+            };
+            let core_bytes = stream.as_ref().map_or_else(
+                || core.as_ref().expect("cold core").reserved_capacity_bytes(),
+                |feed| feed.core_bytes(),
+            );
+            cap(
+                "working_bytes",
+                working.saturating_add(2 * core_bytes) as u128,
+                limits.max_working_bytes as u128,
+            )?;
+            peak = peak.max(working.saturating_add(2 * core_bytes));
             let mut members = Vec::new();
             for slot in &group.queries {
                 for &index in &slot.members {
@@ -645,7 +738,6 @@ pub fn evaluate_resistance_batch(
             }
             let mut row = 0;
             let mut at = identity.canonical_start;
-            let end = end_open(&data.source, options);
             while at < end {
                 cancelled(cancel, counters.core_steps)?;
                 let value = if data
@@ -659,10 +751,23 @@ pub fn evaluate_resistance_batch(
                 } else {
                     None
                 };
-                let prepared = core
-                    .step_shared(at, value)
-                    .map_err(ResistanceEvaluationError::Core)?;
-                counters.core_steps += 1;
+                let uses_core = stream.as_ref().is_none_or(|feed| feed.uses_core());
+                if uses_core {
+                    cap(
+                        "core_steps",
+                        u128::from(counters.core_steps) + 1,
+                        u128::from(limits.max_core_steps),
+                    )?;
+                }
+                let prepared = match &mut stream {
+                    Some(feed) => feed.next(at, value)?,
+                    None => core
+                        .as_mut()
+                        .expect("cold core")
+                        .step_shared(at, value)
+                        .map_err(ResistanceEvaluationError::Core)?,
+                };
+                counters.core_steps += u64::from(uses_core);
                 let close = at + 60;
                 let export = close >= options.from_unix && close < options.to_unix;
                 let mut offset = 0;
@@ -732,6 +837,9 @@ pub fn evaluate_resistance_batch(
                 at = close;
                 progress(counters);
                 cancelled(cancel, counters.core_steps)?;
+            }
+            if let Some(feed) = stream {
+                feed.finish()?;
             }
             for (index, consumer, mut result) in members {
                 result.next_open_at = consumer.next_open_at();
