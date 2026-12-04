@@ -9,6 +9,10 @@ use setups_optimizer::{self as core,ManualSearchControl,ManualSearchExit,Checkpo
 #[path = "manual_resistance_runtime.rs"]
 pub(super) mod resistance;
 
+#[allow(dead_code)]
+#[path = "manual_resistance_orchestration.rs"]
+pub(super) mod native_orchestration;
+
 fn database(error:setups_db::DbError)->JobError {
     let code=if setups_db::continuous::recovery::is_transient(&error){"persistence_unconfirmed"}
         else if error.to_string().contains("resource_limit"){"resource_limit"}else{"manual_storage_invalid"};
@@ -34,6 +38,16 @@ fn archive(archive:Option<core::ManualOriginalArchive>)->Option<setups_db::study
 enum Exit {Completed(StudyOutcome,Option<core::ManualOriginalArchive>),Suspended,Deferred}
 
 pub(super) async fn execute(pool:&PgPool,job:Job,url:&str,key:&str,fallback:&OptimizationConfig,stop:&CancellationToken,available:&AtomicBool) {
+    let _=execute_with_native(pool,job,url,key,fallback,stop,available,None).await;
+}
+
+// The caller must handle the typed native terminal result/projection. Existing
+// runtime calls stay on the None path until that contract and scope are wired.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn execute_with_native(pool:&PgPool,job:Job,url:&str,key:&str,fallback:&OptimizationConfig,stop:&CancellationToken,available:&AtomicBool,native:Option<&native_orchestration::Context>)->Option<Result<native_orchestration::Exit,JobError>> {
+    if job.study.spec["algorithmId"]=="resistance_short" && let Some(context)=native {
+        return Some(native_orchestration::execute(pool,&job,url,key,fallback,stop,available,context).await);
+    }
     let spec:Result<StudyRequest,_>=serde_json::from_value(job.study.spec.clone());
     let mut latest=Latest{progress:spec.as_ref().map(initial_progress).unwrap_or(StudyProgress{phase:StudyPhase::Acquiring,evaluated_candidates:0,scorable_candidates:0,max_trials:0,elapsed_seconds:0.0,best_score:None}),events:VecDeque::new()};
     latest.events=serde_json::from_value(job.study.events.clone()).unwrap_or_default();
@@ -88,6 +102,7 @@ pub(super) async fn execute(pool:&PgPool,job:Job,url:&str,key:&str,fallback:&Opt
             terminal(pool,&job,TerminalPayload{id:job.study.id,status,progress:json!(latest.progress),result,error,archive:original,events:json!(latest.events)},stop,available).await;
         }
     }
+    None
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -197,6 +212,15 @@ pub(super) async fn settle_stops(pool:&PgPool,config:&OptimizationConfig,stop:&C
     }
 }
 async fn settle_stop(pool:&PgPool,job:Job,fallback:&OptimizationConfig,stop:&CancellationToken,available:&AtomicBool) {
+    let _=settle_stop_with_native(pool,job,fallback,stop,available,None).await;
+}
+
+// Explicit opt-in settlement also dispatches BEFORE the v1 request/artifact
+// reader. A caller receives native output and owns its fenced finalization.
+pub(super) async fn settle_stop_with_native(pool:&PgPool,job:Job,fallback:&OptimizationConfig,stop:&CancellationToken,available:&AtomicBool,native:Option<&native_orchestration::Context>)->Option<Result<native_orchestration::Exit,JobError>> {
+    if job.study.spec["algorithmId"]=="resistance_short" && let Some(context)=native {
+        return Some(native_orchestration::settle_stop(pool,&job,fallback,context,stop,available).await);
+    }
     // The joined executor remains responsible when Stop beats pause ACK. In
     // that race its reservation is still true, so handing a transient read to
     // the non-reserved settlement scanner would permanently strand the lane.
@@ -218,14 +242,14 @@ async fn settle_stop(pool:&PgPool,job:Job,fallback:&OptimizationConfig,stop:&Can
     let(status,result,error,archive)=match result {
         Ok((mut outcome,original))=>{outcome.progress.elapsed_seconds=job.elapsed_ms() as f64/1000.0;("cancelled",Some(json!(outcome)),None,archive(original))},
         Err(error) if error.code=="persistence_unconfirmed"=>{
-            if stop.is_cancelled(){return;}
+            if stop.is_cancelled(){return None;}
             tokio::time::sleep(Duration::from_millis(500)).await;continue;
         },
         Err(error)=>("failed",None,Some(json!({"code":error.code,"message":error.message})),None),
     };
     let progress=result.as_ref().map(|v|v["progress"].clone()).unwrap_or_else(||job.study.progress.clone());
     terminal(pool,&job,TerminalPayload{id:job.study.id,status,progress,result,error,archive,events:job.study.events.clone()},stop,available).await;
-    return;
+    return None;
     }
 }
 async fn terminal(pool:&PgPool,job:&Job,mut payload:TerminalPayload,stop:&CancellationToken,available:&AtomicBool) {

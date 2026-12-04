@@ -1,0 +1,521 @@
+//! Draft opt-in orchestration. Terminal projection is intentionally returned to
+//! the caller: a native winner matrix is not the original minute-outcome ledger.
+use super::{Job, JobError, OptimizationConfig, database, resistance};
+use crate::optimization::manual_frozen::resistance as frozen;
+use crate::optimization::snapshot::resistance::ResistanceSnapshotBounds;
+use serde_json::{Value, json};
+use setups_db::optimization::manual as storage;
+use setups_optimizer::{self as core, ResistanceStudyLimits, StudyInstrument};
+use sqlx::PgPool;
+use std::{
+    collections::VecDeque,
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
+use tokio::sync::watch;
+use tokio_util::sync::CancellationToken;
+
+/// Supplied by the saved historical-scope owner, once for this claimed job.
+/// Resume/settlement must reconstruct the SAME universe, cutoff and bounds, not
+/// substitute today's market scope. This object never changes request or queue.
+pub(in crate::optimization) struct Context {
+    pub instruments: Vec<StudyInstrument>,
+    pub bounds: ResistanceSnapshotBounds,
+    pub limits: ResistanceStudyLimits,
+    pub archive_root: PathBuf,
+    pub archive_limits: core::ResistanceOperationArchiveLimits,
+}
+impl Context {
+    fn scope(&self) -> frozen::Scope<'_> {
+        frozen::Scope {
+            instruments: &self.instruments,
+            bounds: self.bounds,
+        }
+    }
+}
+
+/// No public JSON or archive is fabricated. A caller must project Terminal
+/// through the native original-archive contract before fenced finalization.
+pub(in crate::optimization) enum Exit {
+    Terminal {
+        result: core::ResistanceNativeStudyResultV1,
+        events: Value,
+    },
+    BeforeInput {
+        // Input was unavailable in THIS preparation attempt. On a resumed job
+        // this is not proof that no committed checkpoint/incumbent exists; the
+        // terminal owner must resolve it before projecting a budget completion.
+        reason: core::TerminationReason,
+        progress: Value,
+        events: Value,
+    },
+    Paused,
+    Deferred,
+}
+enum Interruption {
+    Shutdown,
+    Stop,
+    TimeBudget,
+    Error(JobError),
+}
+enum Preparation {
+    Ready(resistance::Prepared),
+    Interrupted(Interruption),
+}
+
+fn invalid(message: &str) -> JobError {
+    JobError::new("manual_native_orchestration", message)
+}
+fn events(job: &Job) -> VecDeque<core::StudyEvent> {
+    let mut events: VecDeque<_> =
+        serde_json::from_value(job.study.events.clone()).unwrap_or_default();
+    while events.len() > super::MAX_EVENTS {
+        events.pop_front();
+    }
+    events
+}
+fn event(events: &mut VecDeque<core::StudyEvent>, kind: &str, message: &str) {
+    if events.len() == super::MAX_EVENTS {
+        events.pop_front();
+    }
+    events.push_back(core::StudyEvent {
+        at: chrono::Utc::now().to_rfc3339(),
+        kind: kind.into(),
+        message: message.into(),
+    });
+}
+fn before_input(job: &Job, reason: core::TerminationReason, events: Value) -> Exit {
+    // Keep unavailable science unavailable. This is a controller completion,
+    // NOT a fake native outcome with manufactured study/input hashes.
+    let mut progress = job.study.progress.clone();
+    progress["elapsedSeconds"] = json!(job.elapsed_ms().max(0) as f64 / 1000.0);
+    Exit::BeforeInput {
+        reason,
+        progress,
+        events,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn prepare(
+    pool: &PgPool,
+    job: &Job,
+    fallback: &OptimizationConfig,
+    context: &Context,
+    url: &str,
+    key: &str,
+    stop: &CancellationToken,
+    available: &AtomicBool,
+    deadline: tokio::time::Instant,
+) -> Result<Preparation, JobError> {
+    loop {
+        if stop.is_cancelled() {
+            return Ok(Preparation::Interrupted(Interruption::Shutdown));
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Ok(Preparation::Interrupted(Interruption::TimeBudget));
+        }
+        let token = stop.child_token();
+        let future = resistance::prepare_admitted(
+            pool,
+            job,
+            fallback,
+            context.scope(),
+            context.limits,
+            &context.archive_root,
+            context.archive_limits,
+            url,
+            key,
+            &token,
+        );
+        tokio::pin!(future);
+        let mut interruption = None;
+        let mut polling = tokio::time::interval(super::POLL);
+        polling.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let result = loop {
+            tokio::select! { biased;
+                result = &mut future => break result,
+                _ = stop.cancelled(), if interruption.is_none() => {
+                    interruption = Some(Interruption::Shutdown); token.cancel();
+                }
+                _ = tokio::time::sleep_until(deadline), if interruption.is_none() => {
+                    interruption = Some(Interruption::TimeBudget); token.cancel();
+                }
+                _ = polling.tick(), if interruption.is_none() => {
+                    match storage::status(pool, job).await {
+                        Ok(status) if status == "cancel_requested" => {
+                            interruption = Some(Interruption::Stop); token.cancel();
+                        }
+                        Ok(_) => {}, // Pause waits for a complete frozen input/genesis.
+                        Err(error) if setups_db::continuous::recovery::is_transient(&error) => {
+                            available.store(false, Ordering::SeqCst);
+                        }
+                        Err(error) => {
+                            interruption = Some(Interruption::Error(database(error))); token.cancel();
+                        }
+                    }
+                }
+            }
+        };
+        // Never drop a frozen/codec future on cancellation. It is now joined,
+        // and even an input that won the race is released before returning.
+        if stop.is_cancelled() {
+            drop(result);
+            return Ok(Preparation::Interrupted(Interruption::Shutdown));
+        }
+        if let Some(interruption) = interruption {
+            drop(result);
+            return Ok(Preparation::Interrupted(interruption));
+        }
+        match result {
+            Ok(prepared) => return Ok(Preparation::Ready(prepared)),
+            Err(error) if error.code == "persistence_unconfirmed" => {
+                available.store(false, Ordering::SeqCst);
+                tokio::select! { _ = stop.cancelled() => return Ok(Preparation::Interrupted(Interruption::Shutdown)), _ = tokio::time::sleep(Duration::from_millis(500)) => {} }
+                // Retry the same job/context. The fixed acquisition deadline
+                // and guarded committed frozen input are not reset.
+            }
+            Err(error)
+                if error.code == "frozen_input_cancelled"
+                    || error.code == "manual_native_cancelled" =>
+            {
+                if storage::status(pool, job).await.map_err(database)? == "cancel_requested" {
+                    return Ok(Preparation::Interrupted(Interruption::Stop));
+                }
+                return Err(error);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn execute(
+    pool: &PgPool,
+    job: &Job,
+    url: &str,
+    key: &str,
+    fallback: &OptimizationConfig,
+    stop: &CancellationToken,
+    available: &AtomicBool,
+    context: &Context,
+) -> Result<Exit, JobError> {
+    let config = super::config(job, fallback)?;
+    let seconds = job.study.spec["maxSeconds"]
+        .as_u64()
+        .filter(|v| (1..=86400).contains(v))
+        .ok_or_else(|| invalid("admitted native maxSeconds missing/invalid"))?;
+    let remaining = (seconds * 1000).saturating_sub(job.elapsed_ms().max(0) as u64);
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(remaining);
+    let mut events = events(job);
+    let mut prepared = match prepare(
+        pool, job, fallback, context, url, key, stop, available, deadline,
+    )
+    .await?
+    {
+        Preparation::Ready(prepared) => prepared,
+        Preparation::Interrupted(Interruption::Shutdown) => return Ok(Exit::Deferred),
+        Preparation::Interrupted(Interruption::Stop) => {
+            return settle_stop(pool, job, fallback, context, stop, available).await;
+        }
+        Preparation::Interrupted(Interruption::TimeBudget) => {
+            return Ok(before_input(
+                job,
+                core::TerminationReason::TimeBudget,
+                json!(events),
+            ));
+        }
+        Preparation::Interrupted(Interruption::Error(error)) => return Err(error),
+    };
+    loop {
+        let action = match prepared.before_packet(pool, job, &config.manual).await {
+            Ok(action) => action,
+            Err(error) if error.code == "persistence_unconfirmed" => {
+                available.store(false, Ordering::SeqCst);
+                tokio::select! { _ = stop.cancelled() => { drop(prepared); return Ok(Exit::Deferred); }, _ = tokio::time::sleep(Duration::from_millis(500)) => {} }
+                continue; // Same owner retains identical pending sequence/bytes.
+            }
+            Err(error) => return Err(error),
+        };
+        // Shutdown still tries to commit the joined packet/genesis once, but
+        // does not turn a running job into a user-requested paused job.
+        if stop.is_cancelled() && action != resistance::BoundaryAction::Stop {
+            drop(prepared);
+            return Ok(Exit::Deferred);
+        }
+        match action {
+            resistance::BoundaryAction::Pause => {
+                let progress = prepared.into_pause()?;
+                event(
+                    &mut events,
+                    "paused",
+                    "Native research paused after committed boundary and joined cleanup",
+                );
+                let events = json!(events);
+                loop {
+                    if stop.is_cancelled() {
+                        return Ok(Exit::Deferred);
+                    }
+                    match storage::pause_ack(pool, job, &progress, &events).await {
+                        Ok(true) => {
+                            available.store(true, Ordering::SeqCst);
+                            return Ok(Exit::Paused);
+                        }
+                        Ok(false) => {
+                            return settle_stop(pool, job, fallback, context, stop, available)
+                                .await;
+                        }
+                        Err(error) if setups_db::continuous::recovery::is_transient(&error) => {
+                            available.store(false, Ordering::SeqCst);
+                            tokio::time::sleep(Duration::from_millis(500)).await;
+                        }
+                        Err(error) => return Err(database(error)),
+                    }
+                }
+            }
+            resistance::BoundaryAction::Stop => {
+                let result = prepared.into_stopped_result()?;
+                return Ok(Exit::Terminal {
+                    result,
+                    events: json!(events),
+                });
+            }
+            resistance::BoundaryAction::Continue => {}
+        }
+        // Pausing/shutdown does not cancel an admitted packet. Actual Stop
+        // cancels cooperatively; ALWAYS await the joined worker before settlement.
+        let cancel = Arc::new(core::CancelToken::new());
+        let (sender, _receiver) = watch::channel(core::ResistanceNativeStudyProgress::default());
+        let mut polling = tokio::time::interval(super::POLL);
+        polling.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut failure = None;
+        let mut stopped = false;
+        let result = {
+            let packet = prepared.run_packet(cancel.clone(), sender);
+            tokio::pin!(packet);
+            loop {
+                tokio::select! {
+                    result = &mut packet => break result,
+                    _ = polling.tick() => {
+                        match storage::status(pool, job).await {
+                            Ok(status) if status == "cancel_requested" => { stopped = true; cancel.cancel(); }
+                            Ok(_) => {},
+                            Err(error) if setups_db::continuous::recovery::is_transient(&error) => { available.store(false, Ordering::SeqCst); }
+                            Err(error) => { failure = Some(database(error)); cancel.cancel(); }
+                        }
+                    }
+                }
+            }
+        };
+        if let Some(error) = failure {
+            return Err(error);
+        }
+        match result {
+            Ok(resistance::PacketExit::Finished(outcome)) => {
+                let result = core::ResistanceNativeStudyResultV1::from_outcome(outcome);
+                result
+                    .encode(&context.limits)
+                    .map_err(|error| invalid(&error.to_string()))?;
+                // Owned native result survives cleanup; no frozen input/archive
+                // handle escapes to a terminal persistence retry.
+                drop(prepared);
+                return Ok(Exit::Terminal {
+                    result,
+                    events: json!(events),
+                });
+            }
+            Ok(resistance::PacketExit::CheckpointReady) => {}
+            Err(error) if stopped && error.code == "manual_native_cancelled" => {
+                drop(prepared);
+                return settle_stop(pool, job, fallback, context, stop, available).await;
+            }
+            Err(error) => return Err(error),
+        }
+        // before_packet commits this exact pending checkpoint, including when
+        // Pause/Stop arrives. It cannot admit another packet after an ACK loss.
+    }
+}
+
+pub(super) async fn settle_stop(
+    pool: &PgPool,
+    job: &Job,
+    fallback: &OptimizationConfig,
+    context: &Context,
+    stop: &CancellationToken,
+    available: &AtomicBool,
+) -> Result<Exit, JobError> {
+    loop {
+        match resistance::stopped_result(pool, job, fallback, context.scope(), context.limits).await
+        {
+            Ok(Some(result)) => {
+                return Ok(Exit::Terminal {
+                    result,
+                    events: json!(events(job)),
+                });
+            }
+            Ok(None) => {
+                return Ok(before_input(
+                    job,
+                    core::TerminationReason::Cancelled,
+                    json!(events(job)),
+                ));
+            }
+            Err(error) if error.code == "persistence_unconfirmed" => {
+                available.store(false, Ordering::SeqCst);
+                tokio::select! { _ = stop.cancelled() => return Ok(Exit::Deferred), _ = tokio::time::sleep(Duration::from_millis(500)) => {} }
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn job() -> Job {
+        let now = chrono::Utc::now();
+        Job {
+            study: setups_db::optimization::StudyRecord {
+                id: 7,
+                status: "running".into(),
+                // Deliberately not a legacy StudyRequest. Shutdown/budget must
+                // dispatch natively before the legacy decoder can reject it.
+                spec: json!({"algorithmId":"resistance_short","maxSeconds":1}),
+                progress: json!({"phase":"acquiring","evaluatedCandidates":0,
+                    "scorableCandidates":0,"maxTrials":3,"elapsedSeconds":0.0,"bestScore":null}),
+                result: None,
+                error: None,
+                created_at: now,
+                updated_at: now,
+                events: json!([]),
+                origin: "manual".into(),
+                owner_id: "native-manual-test".into(),
+                continuous_generation_id: None,
+                continuous_slot_id: None,
+                manual_control: None,
+            },
+            epoch: 1,
+            spent_ms: 0,
+            segment_started_at: None,
+            limits: None,
+        }
+    }
+
+    fn context() -> Context {
+        Context {
+            instruments: vec![StudyInstrument {
+                exchange: "venue".into(),
+                category: "linear".into(),
+                symbol: "TEST".into(),
+            }],
+            bounds: ResistanceSnapshotBounds {
+                through_unix: 300,
+                candles_from_unix: 0,
+                candles_to_unix: 300,
+                observation_cutoff: 300,
+            },
+            limits: ResistanceStudyLimits::default(),
+            archive_root: std::env::temp_dir(),
+            archive_limits: Default::default(),
+        }
+    }
+
+    async fn closed_pool() -> PgPool {
+        // Lazy then closed: tests cannot contact any DB, including an accidental
+        // shared/default instance. Unexpected acquisition fails immediately.
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy_with(sqlx::postgres::PgConnectOptions::new());
+        pool.close().await;
+        pool
+    }
+
+    #[tokio::test]
+    async fn native_manual_orchestration_dispatches_before_legacy_decode_on_shutdown() {
+        let pool = closed_pool().await;
+        let stop = CancellationToken::new();
+        stop.cancel();
+        let available = AtomicBool::new(true);
+        let result = tokio::time::timeout(
+            Duration::from_secs(1),
+            super::super::execute_with_native(
+                &pool,
+                job(),
+                "",
+                "",
+                &OptimizationConfig::default(),
+                &stop,
+                &available,
+                Some(&context()),
+            ),
+        )
+        .await
+        .expect("native shutdown must not enter legacy terminal retries");
+        assert!(matches!(result, Some(Ok(Exit::Deferred))));
+        assert!(available.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn native_manual_orchestration_expired_active_budget_is_not_a_fabricated_outcome() {
+        let pool = closed_pool().await;
+        let mut job = job();
+        job.spent_ms = 1000;
+        let admitted = job.study.spec.clone();
+        let result = tokio::time::timeout(
+            Duration::from_secs(1),
+            super::super::execute_with_native(
+                &pool,
+                job,
+                "",
+                "",
+                &OptimizationConfig::default(),
+                &CancellationToken::new(),
+                &AtomicBool::new(true),
+                Some(&context()),
+            ),
+        )
+        .await
+        .expect("spent manual budget must not start acquisition");
+        let Some(Ok(Exit::BeforeInput {
+            reason,
+            progress,
+            events,
+        })) = result
+        else {
+            panic!("expected a typed preparation interruption, not native science");
+        };
+        assert_eq!(reason, core::TerminationReason::TimeBudget);
+        assert_eq!(progress["elapsedSeconds"], 1.0);
+        assert_eq!(progress["bestScore"], Value::Null);
+        assert_eq!(
+            admitted,
+            json!({"algorithmId":"resistance_short","maxSeconds":1})
+        );
+        assert_eq!(events, json!([]));
+    }
+
+    #[test]
+    fn native_manual_orchestration_scope_and_event_journal_stay_operation_owned() {
+        let context = context();
+        let scope = context.scope();
+        assert!(std::ptr::eq(
+            scope.instruments.as_ptr(),
+            context.instruments.as_ptr()
+        ));
+        assert_eq!(scope.bounds.observation_cutoff, 300);
+        let mut journal = VecDeque::new();
+        for i in 0..super::super::MAX_EVENTS + 3 {
+            event(&mut journal, "boundary", &i.to_string());
+        }
+        assert_eq!(journal.len(), super::super::MAX_EVENTS);
+        assert_eq!(journal.front().unwrap().message, "3");
+        assert_eq!(
+            journal.back().unwrap().message,
+            (super::super::MAX_EVENTS + 2).to_string()
+        );
+    }
+}
