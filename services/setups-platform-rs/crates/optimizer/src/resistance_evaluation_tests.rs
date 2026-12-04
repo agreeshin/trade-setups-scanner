@@ -1,0 +1,669 @@
+use super::*;
+use crate::{ResistanceInputBar, ResistanceInstrumentInput, StudyInstrument};
+use serde_json::json;
+use setups_detector::ResistanceShortDetector;
+
+fn params() -> ResistanceShortParams {
+    serde_json::from_value(json!({"approachDistancePct":100,"minScore":2,"cooldownMinutes":5,
+        "requireDivergence":true,"pivot":{"leftMinutes":1,"rightMinutes":1,"confirmationMinutes":1},
+        "imbalance":{"timeframes":["15m"],"minWidthPercent":10000},"divergenceTimeframes":["1m","1h"],
+        "divergence":{"length":3,"leftBars":1,"rightBars":1,"maxLag":0,"minMultiplicity":1}})).unwrap()
+}
+fn plan() -> ResistanceBatchPlan {
+    ResistanceBatchPlan {
+        base: params(),
+        search: serde_json::from_value(json!({
+            "requireDivergence":[false,true],"approachDistancePct":[1,3,100],"minScore":[1,2,3],
+            "cooldownMinutes":[0,5],"divergence.length":[3,7],"pivot.rightMinutes":[1,2]
+        }))
+        .unwrap(),
+    }
+}
+fn bar(minute: i64, h: i64, l: i64, c: i64) -> ResistanceInputBar {
+    ResistanceInputBar {
+        open_time_unix: minute * 60,
+        high: h.to_string(),
+        low: l.to_string(),
+        close: c.to_string(),
+    }
+}
+fn input() -> ResistanceStudyInput {
+    let mut bars: Vec<_> = (0..45)
+        .map(|i| {
+            if i == 1 {
+                bar(i, 200, 1, 100)
+            } else {
+                bar(i, 100, 100, 100)
+            }
+        })
+        .collect();
+    for (i, (c, h)) in [
+        (99, 99),
+        (101, 101),
+        (103, 103),
+        (106, 106),
+        (108, 108),
+        (107, 107),
+        (107, 109),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        bars.push(bar(45 + i as i64, h, c, c));
+    }
+    ResistanceStudyInput {
+        snapshot_hash: "frozen-original-exact-hlc".into(),
+        captured_at: "2026-12-04T00:00:00Z".into(),
+        instruments: vec![ResistanceInstrumentInput {
+            source: ResistanceSourceDescriptor {
+                instrument: StudyInstrument {
+                    exchange: "venue".into(),
+                    category: "linear".into(),
+                    symbol: "TEST".into(),
+                },
+                instrument_id: 7,
+                source: "canonical-1m".into(),
+                canonical_start_unix: 0,
+                through_unix: bars.len() as i64 * 60,
+                observation_cutoff: bars.len() as i64 * 60,
+                read_epoch: "epoch-1".into(),
+                read_revision: "3".into(),
+            },
+            bars,
+            candles: Vec::new(),
+        }],
+    }
+}
+fn options(bootstrap: ResistanceBootstrap) -> ResistanceBatchOptions {
+    ResistanceBatchOptions {
+        run_id: "research/run/full-id".into(),
+        from_unix: 2820,
+        to_unix: 3121,
+        bootstrap,
+    }
+}
+fn candidates() -> Vec<ResistanceBatchCandidate> {
+    let mut candidates = Vec::new();
+    for gate in [false, true] {
+        for distance in ["1", "3", "100"] {
+            for min_score in [1, 2, 3] {
+                for cooldown in [0, 5] {
+                    let mut p = params();
+                    p.require_divergence = gate;
+                    p.approach_distance_pct = distance.parse().unwrap();
+                    p.min_score = min_score;
+                    p.cooldown_minutes = cooldown;
+                    if !gate {
+                        p.divergence.length = 7;
+                    }
+                    candidates.push(ResistanceBatchCandidate {
+                        id: format!("full/candidate/{gate}/{distance}/{min_score}/{cooldown}"),
+                        params: p,
+                    });
+                }
+            }
+        }
+    }
+    candidates
+}
+fn evaluate(
+    input: &ResistanceStudyInput,
+    plan: &ResistanceBatchPlan,
+    candidates: &[ResistanceBatchCandidate],
+    options: &ResistanceBatchOptions,
+) -> ResistanceBatchResult {
+    evaluate_resistance_batch(
+        input,
+        plan,
+        candidates,
+        options,
+        &ResistanceBatchLimits::default(),
+        &CancelToken::new(),
+        |_| {},
+    )
+    .unwrap()
+}
+
+#[test]
+fn grouped_matches_standalone_exact_setups_ids_decisions_cursors_and_both_bootstraps() {
+    let input = input();
+    let plan = plan();
+    let candidates = candidates();
+    for bootstrap in [
+        ResistanceBootstrap::IndependentReplay {
+            emission_floor: 2820,
+        },
+        ResistanceBootstrap::CausalWarmup {
+            emission_floor: 2820,
+        },
+    ] {
+        let options = options(bootstrap);
+        let actual = evaluate(&input, &plan, &candidates, &options);
+        assert_eq!(actual.group_count, 1);
+        assert_eq!(actual.progress.core_steps, 52);
+        assert_eq!(actual.progress.assessments, 52 * 6);
+        assert!(actual.peak_working_bytes <= ResistanceBatchLimits::default().max_working_bytes);
+        assert!(actual.reserved_output_bytes <= ResistanceBatchLimits::default().max_output_bytes);
+        let mut standalone_steps = 0;
+        let mut true_emitted = false;
+        let mut false_emitted = false;
+        for (result, candidate) in actual.candidates.iter().zip(&candidates) {
+            assert_eq!(result.id, candidate.id);
+            assert_eq!(result.params, candidate.params);
+            let report = &result.instruments[0];
+            let data = &input.instruments[0];
+            let mut detector = ResistanceShortDetector::new(
+                report.identity.clone(),
+                candidate.params.clone(),
+                bootstrap,
+                ResistanceLimits::default(),
+            )
+            .unwrap();
+            let mut expected = Vec::new();
+            let mut decisions = ResistanceDecisionCounts::default();
+            for bar in &data.bars {
+                let pushed = detector
+                    .push(
+                        bar.open_time_unix,
+                        Some(hlc(bar).unwrap()),
+                        data.source.observation_cutoff,
+                    )
+                    .unwrap();
+                standalone_steps += 1;
+                decisions.record(pushed.decision);
+                if let Some(setup) = pushed.setup.filter(|s| {
+                    s.close_time_unix >= options.from_unix && s.close_time_unix < options.to_unix
+                }) {
+                    expected.push(setup);
+                }
+            }
+            assert_eq!(report.setups, expected);
+            assert_eq!(report.decisions, decisions);
+            assert_eq!(report.last_signal_at, detector.last_signal_at());
+            assert_eq!(report.next_open_at, detector.next_open_at());
+            let analytics: Vec<_> = report.analytics_setups().collect();
+            assert_eq!(analytics.len(), report.setups.len());
+            for (event, setup) in analytics.iter().zip(&report.setups) {
+                assert_eq!(event.close_price, setup.close_price.to_string());
+                assert_eq!(event.symbol, "TEST");
+                assert_eq!(event.close_time_unix, setup.close_time_unix);
+            }
+            if !expected.is_empty() {
+                if candidate.params.require_divergence {
+                    true_emitted = true;
+                } else {
+                    false_emitted = true;
+                }
+            }
+        }
+        assert!(true_emitted && false_emitted);
+        assert_eq!(
+            standalone_steps,
+            actual.progress.core_steps * candidates.len() as u64
+        );
+        assert_eq!(
+            actual.progress.setups,
+            actual
+                .candidates
+                .iter()
+                .map(|r| r.instruments[0].setups.len())
+                .sum::<usize>()
+        );
+    }
+}
+
+#[test]
+fn envelope_and_true_capability_come_from_plan_not_only_current_false_batch() {
+    let mut plan = plan();
+    plan.base.approach_distance_pct = "1".parse().unwrap();
+    plan.base.require_divergence = false;
+    let mut p = plan.base.clone();
+    p.divergence.length = 7;
+    let batch = vec![ResistanceBatchCandidate {
+        id: "inactive/config/full/id".into(),
+        params: p,
+    }];
+    let groups = groups(&plan, &batch, &ResistanceBatchLimits::default()).unwrap();
+    assert_eq!(groups.len(), 1);
+    assert_eq!(
+        groups[0].params.approach_distance_pct,
+        "100".parse().unwrap()
+    );
+    assert!(groups[0].params.require_divergence);
+    assert_eq!(groups[0].params.divergence, plan.base.divergence);
+    assert_eq!(batch[0].params.divergence.length, 7);
+}
+
+#[test]
+fn exact_active_configs_split_groups_but_threshold_cooldown_and_inactive_divergence_do_not() {
+    let input = input();
+    let plan = plan();
+    let mut candidates = candidates();
+    let mut other = candidates
+        .iter()
+        .find(|c| c.params.require_divergence)
+        .unwrap()
+        .clone();
+    other.id = "another/exact/pivot-config".into();
+    other.params.pivot.right_minutes = 2;
+    candidates.push(other);
+    let result = evaluate(
+        &input,
+        &plan,
+        &candidates,
+        &options(ResistanceBootstrap::CausalWarmup {
+            emission_floor: 2820,
+        }),
+    );
+    assert_eq!(result.group_count, 2);
+    assert_eq!(result.progress.core_steps, 104);
+    let mut limits = ResistanceBatchLimits::default();
+    limits.max_groups = 1;
+    assert!(matches!(
+        evaluate_resistance_batch(
+            &input,
+            &plan,
+            &candidates,
+            &options(ResistanceBootstrap::CausalWarmup {
+                emission_floor: 2820
+            }),
+            &limits,
+            &CancelToken::new(),
+            |_| {}
+        ),
+        Err(ResistanceEvaluationError::ResourceLimit {
+            resource: "groups",
+            ..
+        })
+    ));
+}
+
+#[test]
+fn historical_hole_is_a_real_missing_step_and_stays_unavailable_with_no_recent_tail_reset() {
+    let mut input = input();
+    input.instruments[0]
+        .bars
+        .retain(|b| b.open_time_unix != 46 * 60);
+    let plan = plan();
+    let batch = candidates();
+    let options = options(ResistanceBootstrap::CausalWarmup {
+        emission_floor: 2820,
+    });
+    let result = evaluate(&input, &plan, &batch, &options);
+    assert_eq!(result.progress.core_steps, 52);
+    for (candidate, report) in batch.iter().zip(&result.candidates) {
+        let report = &report.instruments[0];
+        assert_eq!(report.historical_gap_from, Some(46 * 60));
+        assert!(report.unavailable_export_minutes > 0);
+        assert!(report.setups.iter().all(|s| s.close_time_unix <= 46 * 60));
+        let mut single = ResistanceShortDetector::new(
+            report.identity.clone(),
+            candidate.params.clone(),
+            options.bootstrap,
+            ResistanceLimits::default(),
+        )
+        .unwrap();
+        let mut expected = Vec::new();
+        let mut counts = ResistanceDecisionCounts::default();
+        for minute in 0..52 {
+            let value = input.instruments[0]
+                .bars
+                .iter()
+                .find(|b| b.open_time_unix == minute * 60)
+                .map(|b| hlc(b).unwrap());
+            let pushed = single
+                .push(
+                    minute * 60,
+                    value,
+                    input.instruments[0].source.observation_cutoff,
+                )
+                .unwrap();
+            counts.record(pushed.decision);
+            if let Some(setup) = pushed
+                .setup
+                .filter(|s| s.close_time_unix >= options.from_unix)
+            {
+                expected.push(setup);
+            }
+        }
+        assert_eq!(report.setups, expected);
+        assert_eq!(report.decisions, counts);
+    }
+}
+
+#[test]
+fn signal_close_bounds_are_half_open_and_future_frozen_prefix_is_not_stepped() {
+    let input = input();
+    let mut options = options(ResistanceBootstrap::IndependentReplay {
+        emission_floor: 2820,
+    });
+    options.from_unix = 2821;
+    options.to_unix = 3000;
+    let result = evaluate(&input, &plan(), &candidates(), &options);
+    assert_eq!(result.progress.core_steps, 49);
+    for candidate in result.candidates {
+        let report = &candidate.instruments[0];
+        assert_eq!(report.export_minutes, 2);
+        assert_eq!(report.next_open_at, 2940);
+        assert!(
+            report
+                .setups
+                .iter()
+                .all(|s| s.close_time_unix >= 2821 && s.close_time_unix < 3000)
+        );
+    }
+}
+
+#[test]
+fn short_frozen_prefix_cannot_claim_export_coverage_even_with_a_later_observation_cutoff() {
+    let mut input = input();
+    let plan = plan();
+    let batch = candidates();
+    let options = options(ResistanceBootstrap::IndependentReplay {
+        emission_floor: 2820,
+    });
+    input.instruments[0].source.through_unix = 48 * 60;
+    input.instruments[0]
+        .bars
+        .retain(|b| b.open_time_unix + 60 <= 48 * 60);
+    assert_eq!(input.instruments[0].source.observation_cutoff, 52 * 60);
+    let mut stepped = false;
+    assert!(
+        matches!(evaluate_resistance_batch(&input,&plan,&batch,&options,&ResistanceBatchLimits::default(),&CancelToken::new(),|_|stepped=true),
+        Err(ResistanceEvaluationError::InvalidInput(message)) if message.contains("last signal close"))
+    );
+    assert!(!stepped);
+}
+
+#[test]
+fn fractional_exclusive_bound_needs_only_actual_eligible_closes_and_known_later_origin_is_empty() {
+    let mut input = input();
+    let plan = plan();
+    let batch = candidates();
+    let mut options = options(ResistanceBootstrap::IndependentReplay {
+        emission_floor: 2820,
+    });
+    options.from_unix = 2821;
+    options.to_unix = 3000;
+    input.instruments[0].source.through_unix = 2940;
+    input.instruments[0].source.observation_cutoff = 2940;
+    input.instruments[0]
+        .bars
+        .retain(|b| b.open_time_unix + 60 <= 2940);
+    let result = evaluate(&input, &plan, &batch, &options);
+    assert_eq!(result.progress.core_steps, 49);
+    assert_eq!(result.candidates[0].instruments[0].export_minutes, 2);
+    options.to_unix = 3001;
+    assert!(matches!(
+        evaluate_resistance_batch(
+            &input,
+            &plan,
+            &batch,
+            &options,
+            &ResistanceBatchLimits::default(),
+            &CancelToken::new(),
+            |_| {}
+        ),
+        Err(ResistanceEvaluationError::InvalidInput(_))
+    ));
+    input.instruments[0].source.canonical_start_unix = 3600;
+    input.instruments[0].source.through_unix = 0;
+    input.instruments[0].source.observation_cutoff = 0;
+    input.instruments[0].bars.clear();
+    let empty = evaluate(&input, &plan, &batch, &options);
+    assert_eq!(empty.progress.core_steps, 0);
+    assert_eq!(empty.progress.setups, 0);
+    assert!(
+        empty
+            .candidates
+            .iter()
+            .all(|c| c.instruments[0].export_minutes == 0 && c.instruments[0].next_open_at == 3600)
+    );
+}
+
+#[test]
+fn full_source_and_candidate_identities_are_bound_even_with_same_symbol_close_and_snapshot_seed() {
+    let input = input();
+    let plan = plan();
+    let batch = candidates();
+    let options = options(ResistanceBootstrap::IndependentReplay {
+        emission_floor: 2820,
+    });
+    let original = evaluate(&input, &plan, &batch, &options);
+    let source = &original.candidates[0].instruments[0].identity.source;
+    for field in [
+        "category",
+        "instrument_id",
+        "epoch",
+        "revision",
+        "cutoff",
+        "high",
+    ] {
+        let mut changed = input.clone();
+        let data = &mut changed.instruments[0];
+        match field {
+            "category" => data.source.instrument.category = "spot".into(),
+            "instrument_id" => data.source.instrument_id += 1,
+            "epoch" => data.source.read_epoch.push('2'),
+            "revision" => data.source.read_revision = "4".into(),
+            "cutoff" => data.source.observation_cutoff += 60,
+            _ => data.bars[0].high = "100.00000001".into(),
+        }
+        let changed = evaluate(&changed, &plan, &batch, &options);
+        assert_ne!(
+            source.snapshot,
+            changed.candidates[0].instruments[0]
+                .identity
+                .source
+                .snapshot,
+            "{field}"
+        );
+    }
+    let mut batch = batch;
+    batch[0].id.push_str("/another-full-candidate-id");
+    let changed = evaluate(&input, &plan, &batch, &options);
+    assert_eq!(
+        original.candidates[0].instruments[0].identity.source,
+        changed.candidates[0].instruments[0].identity.source
+    );
+    assert_ne!(
+        original.candidates[0].instruments[0].identity.consumer,
+        changed.candidates[0].instruments[0].identity.consumer
+    );
+}
+
+#[test]
+fn fixed_precision_never_rounds_and_analytics_f64_is_not_a_detector_source() {
+    let mut input = input();
+    let plan = plan();
+    let batch = candidates();
+    let options = options(ResistanceBootstrap::IndependentReplay {
+        emission_floor: 2820,
+    });
+    input.instruments[0].bars[0].high = "100.000000001".into();
+    assert!(matches!(
+        evaluate_resistance_batch(
+            &input,
+            &plan,
+            &batch,
+            &options,
+            &ResistanceBatchLimits::default(),
+            &CancelToken::new(),
+            |_| {}
+        ),
+        Err(ResistanceEvaluationError::InvalidInput(_))
+    ));
+    input.instruments[0].bars[0].high = "100.000000000".into();
+    let exact = evaluate(&input, &plan, &batch, &options);
+    input.instruments[0]
+        .candles
+        .push(setups_analytics::OhlcCandle {
+            open_time_unix: 0,
+            open: 900.0,
+            high: 999.0,
+            low: 800.0,
+            close: 901.0,
+        });
+    let independent = evaluate(&input, &plan, &batch, &options);
+    assert_eq!(
+        exact.candidates[0].instruments[0].setups,
+        independent.candidates[0].instruments[0].setups
+    );
+    input.instruments[0].bars[0].open_time_unix = 60;
+    assert!(
+        evaluate_resistance_batch(
+            &input,
+            &plan,
+            &batch,
+            &options,
+            &ResistanceBatchLimits::default(),
+            &CancelToken::new(),
+            |_| {}
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn cancellation_is_explicit_before_and_during_work_with_no_partial_success_or_retained_run() {
+    let input = input();
+    let plan = plan();
+    let batch = candidates();
+    let options = options(ResistanceBootstrap::CausalWarmup {
+        emission_floor: 2820,
+    });
+    let cancel = CancelToken::new();
+    cancel.cancel();
+    assert!(matches!(
+        evaluate_resistance_batch(
+            &input,
+            &plan,
+            &batch,
+            &options,
+            &ResistanceBatchLimits::default(),
+            &cancel,
+            |_| {}
+        ),
+        Err(ResistanceEvaluationError::Cancelled { core_steps: 0 })
+    ));
+    let cancel = CancelToken::new();
+    assert!(matches!(
+        evaluate_resistance_batch(
+            &input,
+            &plan,
+            &batch,
+            &options,
+            &ResistanceBatchLimits::default(),
+            &cancel,
+            |p| if p.core_steps == 3 {
+                cancel.cancel();
+            }
+        ),
+        Err(ResistanceEvaluationError::Cancelled { core_steps: 3 })
+    ));
+    for _ in 0..3 {
+        let next = evaluate(&input, &plan, &batch, &options);
+        assert_eq!(next.progress.core_steps, 52);
+    }
+}
+
+#[test]
+fn limits_and_undeclared_or_duplicate_candidates_fail_explicitly() {
+    let input = input();
+    let plan = plan();
+    let batch = candidates();
+    let options = options(ResistanceBootstrap::IndependentReplay {
+        emission_floor: 2820,
+    });
+    for resource in [
+        "candidates",
+        "core_steps",
+        "snapshot_bytes",
+        "working_bytes",
+        "output_bytes",
+        "setups",
+    ] {
+        let mut limits = ResistanceBatchLimits::default();
+        match resource {
+            "candidates" => limits.max_candidates = 1,
+            "core_steps" => limits.max_core_steps = 1,
+            "snapshot_bytes" => limits.max_input_bytes = 1,
+            "working_bytes" => limits.max_working_bytes = 1,
+            "output_bytes" => limits.max_output_bytes = 1,
+            _ => limits.max_setups = 0,
+        }
+        assert!(
+            matches!(evaluate_resistance_batch(&input,&plan,&batch,&options,&limits,&CancelToken::new(),|_|{}),
+            Err(ResistanceEvaluationError::ResourceLimit{resource:actual,..}) if actual==resource),
+            "{resource}"
+        );
+    }
+    let mut changed = batch.clone();
+    changed[0].params.cooldown_minutes = 4;
+    assert!(matches!(
+        evaluate_resistance_batch(
+            &input,
+            &plan,
+            &changed,
+            &options,
+            &ResistanceBatchLimits::default(),
+            &CancelToken::new(),
+            |_| {}
+        ),
+        Err(ResistanceEvaluationError::InvalidRequest(_))
+    ));
+    changed = batch.clone();
+    changed[1].id = changed[0].id.clone();
+    assert!(matches!(
+        evaluate_resistance_batch(
+            &input,
+            &plan,
+            &changed,
+            &options,
+            &ResistanceBatchLimits::default(),
+            &CancelToken::new(),
+            |_| {}
+        ),
+        Err(ResistanceEvaluationError::InvalidRequest(_))
+    ));
+}
+
+#[test]
+fn complete_canonical_prefix_beyond_65536_minutes_is_not_recent_tail_truncated() {
+    let mut input = input();
+    let count = 65_537;
+    input.instruments[0].bars = (0..count).map(|i| bar(i, 100, 100, 100)).collect();
+    input.instruments[0].source.through_unix = count * 60;
+    input.instruments[0].source.observation_cutoff = count * 60;
+    let mut base = params();
+    base.require_divergence = false;
+    let plan = ResistanceBatchPlan {
+        base: base.clone(),
+        search: ResistanceSearchDomains::default(),
+    };
+    let batch = [ResistanceBatchCandidate {
+        id: "long/full-prefix/candidate".into(),
+        params: base,
+    }];
+    let from = (count - 2) * 60;
+    let options = ResistanceBatchOptions {
+        run_id: "long-prefix-independent".into(),
+        from_unix: from,
+        to_unix: count * 60 + 1,
+        bootstrap: ResistanceBootstrap::IndependentReplay {
+            emission_floor: from,
+        },
+    };
+    let result = evaluate(&input, &plan, &batch, &options);
+    assert_eq!(result.progress.core_steps, count as u64);
+    assert_eq!(result.progress.assessments, count as u64);
+    assert_eq!(result.candidates[0].instruments[0].next_open_at, count * 60);
+    assert_eq!(result.candidates[0].instruments[0].export_minutes, 3);
+    assert!(
+        result.candidates[0].instruments[0]
+            .historical_gap_from
+            .is_none()
+    );
+    assert!(result.candidates[0].instruments[0].setups.is_empty());
+    assert!(result.peak_working_bytes <= ResistanceBatchLimits::default().max_working_bytes);
+}

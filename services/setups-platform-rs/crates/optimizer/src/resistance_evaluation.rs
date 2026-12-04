@@ -1,0 +1,741 @@
+//! Standalone admitted-batch research, not a legacy search/checkpoint adapter.
+//! One instrument/group owns one core, one minute owns its borrowed assessments,
+//! and each candidate owns its consumer. Only bounded setups/summary survive.
+use crate::{
+    CancelToken, ResistanceSourceDescriptor, ResistanceStudyInput, StudyError,
+    resistance_snapshot_bytes,
+};
+use serde::Serialize;
+use setups_analytics::AnalyticsSetup;
+use setups_detector::{
+    ResistanceBootstrap, ResistanceDecision, ResistanceDetectorError, ResistanceDetectorIdentity,
+    ResistanceShortConsumer, ResistanceShortSetup,
+};
+use setups_domain::resistance::{
+    RESISTANCE_DEPENDENCIES, RESISTANCE_SHORT_ALGORITHM_ID, RESISTANCE_SHORT_ALGORITHM_VERSION,
+    ResistanceCoordinate, ResistanceSearchDomains, ResistanceShortParams, ResistanceTimeframe,
+};
+use setups_indicators::{
+    Fixed, Identity, ResistanceCore, ResistanceError, ResistanceFeatureQuery, ResistanceHlc,
+    ResistanceLimits, ResistanceParams, ResistanceReadiness, Timeframe,
+};
+use sha2::{Digest, Sha256};
+use std::{fmt, mem::size_of};
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ResistanceBatchPlan {
+    pub base: ResistanceShortParams,
+    pub search: ResistanceSearchDomains,
+}
+
+/// Full caller ID is retained, never truncated or replaced by a trial index.
+/// The baseline and effective combinations of declared coordinates are admitted.
+#[derive(Debug, Clone)]
+pub struct ResistanceBatchCandidate {
+    pub id: String,
+    pub params: ResistanceShortParams,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ResistanceBatchOptions {
+    pub run_id: String,
+    /// Inclusive/exclusive SIGNAL CLOSE bounds, not candle OPEN bounds.
+    pub from_unix: i64,
+    pub to_unix: i64,
+    pub bootstrap: ResistanceBootstrap,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ResistanceBatchLimits {
+    pub max_candidates: usize,
+    pub max_groups: usize,
+    pub max_core_steps: u64,
+    pub max_input_bytes: usize,
+    pub max_working_bytes: usize,
+    pub max_output_bytes: usize,
+    pub max_setups: usize,
+    pub core: ResistanceLimits,
+}
+impl Default for ResistanceBatchLimits {
+    fn default() -> Self {
+        Self {
+            max_candidates: 64,
+            max_groups: 16,
+            max_core_steps: 5_000_000,
+            max_input_bytes: 256 * 1024 * 1024,
+            max_working_bytes: 128 * 1024 * 1024,
+            max_output_bytes: 16 * 1024 * 1024,
+            max_setups: 100_000,
+            core: ResistanceLimits::default(),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum ResistanceEvaluationError {
+    InvalidRequest(String),
+    InvalidInput(String),
+    FrozenInput(StudyError),
+    ResourceLimit {
+        resource: &'static str,
+        requested: u128,
+        limit: u128,
+    },
+    Cancelled {
+        core_steps: u64,
+    },
+    Core(ResistanceError),
+    Detector(ResistanceDetectorError),
+    Allocation(std::collections::TryReserveError),
+}
+impl fmt::Display for ResistanceEvaluationError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "resistance research: {self:?}")
+    }
+}
+impl std::error::Error for ResistanceEvaluationError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::FrozenInput(e) => Some(e),
+            Self::Core(e) => Some(e),
+            Self::Detector(e) => Some(e),
+            Self::Allocation(e) => Some(e),
+            _ => None,
+        }
+    }
+}
+type Result<T> = std::result::Result<T, ResistanceEvaluationError>;
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ResistanceBatchProgress {
+    /// Actual successful step_shared calls, including proven missing minutes.
+    pub core_steps: u64,
+    /// One borrowed assess per distinct band/gate, not per candidate.
+    pub assessments: u64,
+    pub setups: usize,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct ResistanceDecisionCounts {
+    pub unavailable: u64,
+    pub below_min_score: u64,
+    pub divergence_not_matched: u64,
+    pub cooldown: u64,
+    pub bootstrap_only: u64,
+    pub bootstrap_signal: u64,
+    pub emitted: u64,
+}
+impl ResistanceDecisionCounts {
+    fn record(&mut self, decision: ResistanceDecision) {
+        *match decision {
+            ResistanceDecision::Unavailable => &mut self.unavailable,
+            ResistanceDecision::BelowMinScore => &mut self.below_min_score,
+            ResistanceDecision::DivergenceNotMatched => &mut self.divergence_not_matched,
+            ResistanceDecision::Cooldown => &mut self.cooldown,
+            ResistanceDecision::BootstrapOnly => &mut self.bootstrap_only,
+            ResistanceDecision::BootstrapSignal => &mut self.bootstrap_signal,
+            ResistanceDecision::Emitted => &mut self.emitted,
+        } += 1;
+    }
+}
+
+#[derive(Debug)]
+pub struct ResistanceInstrumentResult {
+    pub source: ResistanceSourceDescriptor,
+    pub identity: ResistanceDetectorIdentity,
+    pub decisions: ResistanceDecisionCounts,
+    pub export_minutes: u64,
+    pub unavailable_export_minutes: u64,
+    pub historical_gap_from: Option<i64>,
+    pub next_open_at: i64,
+    pub last_signal_at: Option<i64>,
+    pub setups: Vec<ResistanceShortSetup>,
+}
+impl ResistanceInstrumentResult {
+    /// Caller-owned analytics inputs, with exact canonical close text. No
+    /// fabricated SpikeSetup/AlgorithmParams, detector rerun or f64 HLC rebuild.
+    pub fn analytics_setups(&self) -> impl Iterator<Item = AnalyticsSetup> + '_ {
+        self.setups.iter().map(|setup| AnalyticsSetup {
+            exchange_code: self.source.instrument.exchange.clone(),
+            category: self.source.instrument.category.clone(),
+            symbol: self.source.instrument.symbol.clone(),
+            open_time_unix: setup.open_time_unix,
+            close_time_unix: setup.close_time_unix,
+            close_price: setup.close_price.to_string(),
+        })
+    }
+}
+
+#[derive(Debug)]
+pub struct ResistanceCandidateResult {
+    pub id: String,
+    pub params: ResistanceShortParams,
+    pub instruments: Vec<ResistanceInstrumentResult>,
+}
+
+#[derive(Debug)]
+pub struct ResistanceBatchResult {
+    pub plan_hash: String,
+    pub group_count: usize,
+    pub progress: ResistanceBatchProgress,
+    /// Conservative reservations including one bounded evidence frame. Not RSS.
+    pub peak_working_bytes: usize,
+    pub reserved_output_bytes: usize,
+    pub candidates: Vec<ResistanceCandidateResult>,
+}
+
+fn request(message: impl Into<String>) -> ResistanceEvaluationError {
+    ResistanceEvaluationError::InvalidRequest(message.into())
+}
+fn cap(resource: &'static str, requested: u128, limit: u128) -> Result<()> {
+    if requested > limit {
+        Err(ResistanceEvaluationError::ResourceLimit {
+            resource,
+            requested,
+            limit,
+        })
+    } else {
+        Ok(())
+    }
+}
+fn cancelled(cancel: &CancelToken, core_steps: u64) -> Result<()> {
+    if cancel.is_cancelled() {
+        Err(ResistanceEvaluationError::Cancelled { core_steps })
+    } else {
+        Ok(())
+    }
+}
+fn digest<T: Serialize>(value: &T) -> Result<String> {
+    let bytes = serde_json::to_vec(value).map_err(|e| request(e.to_string()))?;
+    Ok(format!("{:x}", Sha256::digest(bytes)))
+}
+
+/// Strip only insignificant fractional zeros; reject unsupported precision,
+/// overflow and malformed lexemes. Never round/truncate a nonzero price digit.
+fn fixed(raw: &str) -> Result<Fixed> {
+    let text = match raw.split_once('.') {
+        Some((_, "")) => {
+            return Err(ResistanceEvaluationError::InvalidInput(
+                "empty price fraction".into(),
+            ));
+        }
+        Some(_) => raw.trim_end_matches('0').trim_end_matches('.'),
+        None => raw,
+    };
+    text.parse().map_err(|_| {
+        ResistanceEvaluationError::InvalidInput(
+            "price is not exactly representable by indicator Fixed".into(),
+        )
+    })
+}
+fn hlc(bar: &crate::ResistanceInputBar) -> Result<ResistanceHlc> {
+    Ok(ResistanceHlc {
+        high: fixed(&bar.high)?,
+        low: fixed(&bar.low)?,
+        close: fixed(&bar.close)?,
+    })
+}
+
+/// One full-prefix hash binds the original HLC lexemes and every guarded source
+/// descriptor field, not just symbol, close/turnover, or a caller-supplied seed.
+fn validate_sources(
+    input: &ResistanceStudyInput,
+    limits: &ResistanceBatchLimits,
+    cancel: &CancelToken,
+) -> Result<Vec<Identity>> {
+    cap(
+        "snapshot_bytes",
+        resistance_snapshot_bytes(input) as u128,
+        limits.max_input_bytes as u128,
+    )?;
+    crate::types::resistance_input::header_valid(&input.snapshot_hash, &input.captured_at)
+        .map_err(ResistanceEvaluationError::FrozenInput)?;
+    cap("instruments", input.instruments.len() as u128, 1000)?;
+    let mut identities = Vec::with_capacity(input.instruments.len());
+    for (index, data) in input.instruments.iter().enumerate() {
+        cancelled(cancel, 0)?;
+        data.source
+            .validate()
+            .map_err(ResistanceEvaluationError::FrozenInput)?;
+        data.prefix_valid()
+            .map_err(ResistanceEvaluationError::FrozenInput)?;
+        if input.instruments[..index].iter().any(|old| {
+            old.source.instrument == data.source.instrument
+                || old.source.instrument_id == data.source.instrument_id
+        }) {
+            return Err(ResistanceEvaluationError::InvalidInput(
+                "duplicate instrument identity".into(),
+            ));
+        }
+        let mut hash = Sha256::new();
+        hash.update(
+            serde_json::to_vec(&(&input.snapshot_hash, &input.captured_at, &data.source))
+                .map_err(|e| ResistanceEvaluationError::InvalidInput(e.to_string()))?,
+        );
+        let mut previous = None;
+        for bar in &data.bars {
+            cancelled(cancel, 0)?;
+            hlc(bar)?;
+            bar.validate(&data.source)
+                .map_err(ResistanceEvaluationError::FrozenInput)?;
+            if previous.is_some_and(|at| at >= bar.open_time_unix) {
+                return Err(ResistanceEvaluationError::InvalidInput(
+                    "unordered HLC prefix".into(),
+                ));
+            }
+            previous = Some(bar.open_time_unix);
+            hash.update(bar.open_time_unix.to_le_bytes());
+            for value in [&bar.high, &bar.low, &bar.close] {
+                hash.update((value.len() as u64).to_le_bytes());
+                hash.update(value.as_bytes());
+            }
+        }
+        previous = None;
+        for candle in &data.candles {
+            cancelled(cancel, 0)?;
+            crate::types::resistance_input::candle_valid(candle, &data.source)
+                .map_err(ResistanceEvaluationError::FrozenInput)?;
+            if previous.is_some_and(|at| at >= candle.open_time_unix) {
+                return Err(ResistanceEvaluationError::InvalidInput(
+                    "unordered analytics prefix".into(),
+                ));
+            }
+            previous = Some(candle.open_time_unix);
+        }
+        identities.push(Identity {
+            venue: data.source.instrument.exchange.clone(),
+            instrument: data.source.instrument.symbol.clone(),
+            source: data.source.source.clone(),
+            snapshot: format!("{:x}", hash.finalize()),
+            timeframe: Timeframe::MINUTE,
+            canonical_start: data.source.canonical_start_unix,
+        });
+    }
+    Ok(identities)
+}
+
+struct QueryMembers {
+    query: ResistanceFeatureQuery,
+    members: Vec<usize>,
+}
+struct Group {
+    params: ResistanceParams,
+    queries: Vec<QueryMembers>,
+}
+fn same_base(a: &ResistanceParams, b: &ResistanceParams) -> bool {
+    a.pivot == b.pivot
+        && a.pivot_confirmation_minutes == b.pivot_confirmation_minutes
+        && a.imbalance_timeframes == b.imbalance_timeframes
+        && a.imbalance_min_width_percent == b.imbalance_min_width_percent
+}
+fn groups(
+    plan: &ResistanceBatchPlan,
+    candidates: &[ResistanceBatchCandidate],
+    limits: &ResistanceBatchLimits,
+) -> Result<Vec<Group>> {
+    plan.base.validate().map_err(|e| request(e.to_string()))?;
+    let mut maximum = plan.base.approach_distance_pct;
+    let mut gate_capability = plan.base.require_divergence;
+    for (coordinate, values) in plan.search.dimensions() {
+        match coordinate {
+            ResistanceCoordinate::ApproachDistancePct => {
+                for value in values {
+                    maximum = maximum.max(
+                        serde_json::from_value(value.clone())
+                            .map_err(|e| request(e.to_string()))?,
+                    );
+                }
+            }
+            ResistanceCoordinate::RequireDivergence => {
+                gate_capability |= values.iter().any(|v| v.as_bool() == Some(true))
+            }
+            _ => {}
+        }
+    }
+    let base_value = serde_json::to_value(&plan.base).map_err(|e| request(e.to_string()))?;
+    let mut cores = Vec::with_capacity(candidates.len());
+    for (index, candidate) in candidates.iter().enumerate() {
+        if candidate.id.is_empty()
+            || candidate.id.len() > 256
+            || candidate.id.chars().any(char::is_control)
+            || candidates[..index].iter().any(|old| old.id == candidate.id)
+        {
+            return Err(request("invalid or duplicate candidate ID"));
+        }
+        candidate
+            .params
+            .validate()
+            .map_err(|e| request(e.to_string()))?;
+        if candidate.params != plan.base {
+            let value =
+                serde_json::to_value(&candidate.params).map_err(|e| request(e.to_string()))?;
+            for coordinate in ResistanceCoordinate::ALL {
+                let effective = value
+                    .pointer(coordinate.pointer())
+                    .expect("typed declared coordinate");
+                let allowed = match plan.search.dimensions().find(|(key, _)| *key == coordinate) {
+                    Some((_, values)) => values.contains(effective),
+                    None => base_value.pointer(coordinate.pointer()) == Some(effective),
+                };
+                if !allowed {
+                    return Err(request(format!(
+                        "candidate outside declared coordinate {}",
+                        coordinate.key()
+                    )));
+                }
+            }
+        }
+        let mut core = candidate
+            .params
+            .core_params()
+            .map_err(|e| request(e.to_string()))?;
+        core.approach_distance_pct =
+            Fixed::from_units(i128::from(maximum.units())).map_err(|e| request(e.to_string()))?;
+        core.require_divergence = gate_capability;
+        cores.push(core);
+    }
+    let base_core = plan
+        .base
+        .core_params()
+        .map_err(|e| request(e.to_string()))?;
+    let mut groups = Vec::<Group>::new();
+    // Prepare active divergence groups first. False-gate consumers can share
+    // any compatible causal base, ignoring their inactive divergence metadata.
+    for require_gate in [true, false] {
+        for (index, candidate) in candidates
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.params.require_divergence == require_gate)
+        {
+            let mut core = cores[index].clone();
+            let existing = groups.iter().position(|g| {
+                if require_gate {
+                    g.params == core
+                } else {
+                    same_base(&g.params, &core)
+                }
+            });
+            let group = match existing {
+                Some(i) => i,
+                None => {
+                    cap(
+                        "groups",
+                        (groups.len() + 1) as u128,
+                        limits.max_groups as u128,
+                    )?;
+                    if !require_gate {
+                        core.divergence = base_core.divergence;
+                        core.divergence_timeframes = base_core.divergence_timeframes.clone();
+                    }
+                    groups.push(Group {
+                        params: core,
+                        queries: Vec::new(),
+                    });
+                    groups.len() - 1
+                }
+            };
+            let query = ResistanceFeatureQuery {
+                approach_distance_pct: Fixed::from_units(i128::from(
+                    candidate.params.approach_distance_pct.units(),
+                ))
+                .map_err(|e| request(e.to_string()))?,
+                require_divergence: require_gate,
+            };
+            let queries = &mut groups[group].queries;
+            if let Some(slot) = queries.iter_mut().find(|slot| slot.query == query) {
+                slot.members.push(index);
+            } else {
+                queries.push(QueryMembers {
+                    query,
+                    members: vec![index],
+                });
+            }
+        }
+    }
+    Ok(groups)
+}
+
+fn end_open(source: &ResistanceSourceDescriptor, options: &ResistanceBatchOptions) -> i64 {
+    source.through_unix.min((options.to_unix - 1) / 60 * 60)
+}
+fn setup_heap(setup: &ResistanceShortSetup) -> usize {
+    let source = &setup.identity.source;
+    setup.id.capacity()
+        + setup.algorithm_id.capacity()
+        + setup.algorithm_version.capacity()
+        + setup.identity.consumer.capacity()
+        + source.venue.capacity()
+        + source.instrument.capacity()
+        + source.source.capacity()
+        + source.snapshot.capacity()
+        + (setup.params.imbalance.timeframes.as_slice().len()
+            + setup.params.divergence_timeframes.as_slice().len())
+            * size_of::<ResistanceTimeframe>()
+}
+
+/// Evaluate only this admitted batch. No product expansion, cache, late-trial
+/// spool, optimizer routing or private checkpoint/persisted-format changes.
+/// Error/cancel returns no partial result; all local cores/frames/outputs drop.
+pub fn evaluate_resistance_batch(
+    input: &ResistanceStudyInput,
+    plan: &ResistanceBatchPlan,
+    candidates: &[ResistanceBatchCandidate],
+    options: &ResistanceBatchOptions,
+    limits: &ResistanceBatchLimits,
+    cancel: &CancelToken,
+    mut progress: impl FnMut(ResistanceBatchProgress),
+) -> Result<ResistanceBatchResult> {
+    cancelled(cancel, 0)?;
+    if options.run_id.is_empty()
+        || options.run_id.len() > 256
+        || options.run_id.chars().any(char::is_control)
+        || options.from_unix < 0
+        || options.to_unix <= options.from_unix
+        || options.to_unix > 253_402_300_800
+        || options.bootstrap.emission_floor() < 0
+        || options.bootstrap.emission_floor() > options.from_unix
+        || candidates.is_empty()
+        || limits.max_candidates == 0
+        || limits.max_groups == 0
+        || limits.max_working_bytes == 0
+    {
+        return Err(request("invalid run/bounds/bootstrap/batch limits"));
+    }
+    cap(
+        "candidates",
+        candidates.len() as u128,
+        limits.max_candidates as u128,
+    )?;
+    // Reserve all bounded config/group metadata and source identities before
+    // allocation. Scratch never contains a history-wide frame collection.
+    let metadata = candidates
+        .len()
+        .saturating_mul(32 * 1024)
+        .saturating_add(input.instruments.len().saturating_mul(4096))
+        .saturating_add(64 * 1024);
+    let frame_budget = limits
+        .core
+        .max_evidence_items
+        .saturating_mul(1024)
+        .saturating_add(64 * 1024);
+    let working = metadata.saturating_add(frame_budget);
+    cap(
+        "working_bytes",
+        working.saturating_add(2 * size_of::<ResistanceCore>()) as u128,
+        limits.max_working_bytes as u128,
+    )?;
+    let groups = groups(plan, candidates, limits)?;
+    let identities = validate_sources(input, limits, cancel)?;
+    let planned_steps = input.instruments.iter().try_fold(0_u64, |sum, data| {
+        let last_close = (options.to_unix - 1) / 60 * 60;
+        // A declared canonical origin after the requested close window proves
+        // there are no eligible real minutes. Otherwise a short frozen prefix
+        // is not proof of absent tail: fail before claiming successful coverage.
+        if last_close >= options.from_unix
+            && data.source.canonical_start_unix < last_close
+            && (data.source.through_unix < last_close
+                || data.source.observation_cutoff < last_close)
+        {
+            return Err(ResistanceEvaluationError::InvalidInput(
+                "frozen source does not cover requested last signal close".into(),
+            ));
+        }
+        let minutes = end_open(&data.source, options)
+            .saturating_sub(data.source.canonical_start_unix)
+            .max(0) as u64
+            / 60;
+        sum.checked_add(
+            minutes
+                .checked_mul(groups.len() as u64)
+                .ok_or_else(|| request("step count overflow"))?,
+        )
+        .ok_or_else(|| request("step count overflow"))
+    })?;
+    cap(
+        "core_steps",
+        u128::from(planned_steps),
+        u128::from(limits.max_core_steps),
+    )?;
+    let plan_hash = digest(&(
+        RESISTANCE_SHORT_ALGORITHM_ID,
+        RESISTANCE_SHORT_ALGORITHM_VERSION,
+        RESISTANCE_DEPENDENCIES,
+        plan,
+        options,
+    ))?;
+    let consumers = candidates
+        .iter()
+        .map(|c| digest(&(&plan_hash, &c.id, &c.params)))
+        .collect::<Result<Vec<_>>>()?;
+    let mut output_bytes = size_of::<ResistanceBatchResult>()
+        + plan_hash.len()
+        + candidates
+            .len()
+            .saturating_mul(size_of::<ResistanceCandidateResult>() + 1024)
+        + input
+            .instruments
+            .len()
+            .saturating_mul(candidates.len())
+            .saturating_mul(size_of::<ResistanceInstrumentResult>() + 4096);
+    cap(
+        "output_bytes",
+        output_bytes as u128,
+        limits.max_output_bytes as u128,
+    )?;
+    let mut outputs = candidates
+        .iter()
+        .map(|candidate| ResistanceCandidateResult {
+            id: candidate.id.clone(),
+            params: candidate.params.clone(),
+            instruments: Vec::with_capacity(input.instruments.len()),
+        })
+        .collect::<Vec<_>>();
+    let mut counters = ResistanceBatchProgress::default();
+    let mut peak = working;
+    for (data, identity) in input.instruments.iter().zip(&identities) {
+        for group in &groups {
+            cancelled(cancel, counters.core_steps)?;
+            let mut core_limits = limits.core;
+            // A prepared frame can clone variable-sized divergence evidence
+            // from retained state. Reserve a second core-sized upper bound in
+            // addition to the item-bounded frame metadata, not one KiB/zone.
+            core_limits.max_retained_bytes = core_limits
+                .max_retained_bytes
+                .min((limits.max_working_bytes - working) / 2);
+            let mut core = ResistanceCore::new(identity.clone(), group.params.clone(), core_limits)
+                .map_err(ResistanceEvaluationError::Core)?;
+            peak = peak.max(working.saturating_add(2 * core.reserved_capacity_bytes()));
+            let mut members = Vec::new();
+            for slot in &group.queries {
+                for &index in &slot.members {
+                    let consumer = ResistanceShortConsumer::new(
+                        ResistanceDetectorIdentity {
+                            source: identity.clone(),
+                            consumer: consumers[index].clone(),
+                        },
+                        candidates[index].params.clone(),
+                        options.bootstrap,
+                    )
+                    .map_err(ResistanceEvaluationError::Detector)?;
+                    let result = ResistanceInstrumentResult {
+                        source: data.source.clone(),
+                        identity: consumer.identity().clone(),
+                        decisions: Default::default(),
+                        export_minutes: 0,
+                        unavailable_export_minutes: 0,
+                        historical_gap_from: None,
+                        next_open_at: identity.canonical_start,
+                        last_signal_at: None,
+                        setups: Vec::new(),
+                    };
+                    members.push((index, consumer, result));
+                }
+            }
+            let mut row = 0;
+            let mut at = identity.canonical_start;
+            let end = end_open(&data.source, options);
+            while at < end {
+                cancelled(cancel, counters.core_steps)?;
+                let value = if data
+                    .bars
+                    .get(row)
+                    .is_some_and(|bar| bar.open_time_unix == at)
+                {
+                    let value = hlc(&data.bars[row])?;
+                    row += 1;
+                    Some(value)
+                } else {
+                    None
+                };
+                let prepared = core
+                    .step_shared(at, value)
+                    .map_err(ResistanceEvaluationError::Core)?;
+                counters.core_steps += 1;
+                let close = at + 60;
+                let export = close >= options.from_unix && close < options.to_unix;
+                let mut offset = 0;
+                for slot in &group.queries {
+                    let assessment = prepared
+                        .assess(slot.query)
+                        .map_err(ResistanceEvaluationError::Core)?;
+                    counters.assessments += 1;
+                    // Members were built in this exact query-slot order. Each
+                    // consumer is visited once, without an O(N^2) ID lookup.
+                    for (_, consumer, result) in &mut members[offset..offset + slot.members.len()] {
+                        cancelled(cancel, counters.core_steps)?;
+                        let emission = consumer
+                            .push_features(&assessment, data.source.observation_cutoff)
+                            .map_err(ResistanceEvaluationError::Detector)?;
+                        result.decisions.record(emission.decision);
+                        if let ResistanceReadiness::HistoricalGap { from_at } =
+                            assessment.readiness()
+                        {
+                            result.historical_gap_from = Some(*from_at);
+                        }
+                        if export {
+                            result.export_minutes += 1;
+                            result.unavailable_export_minutes +=
+                                u64::from(emission.decision == ResistanceDecision::Unavailable);
+                        }
+                        if let Some(setup) = emission.setup.filter(|_| export) {
+                            cap(
+                                "setups",
+                                (counters.setups as u128) + 1,
+                                limits.max_setups as u128,
+                            )?;
+                            if result.setups.len() == result.setups.capacity() {
+                                let extra = (limits.max_setups - counters.setups).min(64);
+                                cap(
+                                    "output_bytes",
+                                    output_bytes
+                                        .saturating_add(extra * size_of::<ResistanceShortSetup>())
+                                        as u128,
+                                    limits.max_output_bytes as u128,
+                                )?;
+                                let old = result.setups.capacity();
+                                result
+                                    .setups
+                                    .try_reserve_exact(extra)
+                                    .map_err(ResistanceEvaluationError::Allocation)?;
+                                output_bytes = output_bytes.saturating_add(
+                                    (result.setups.capacity() - old)
+                                        * size_of::<ResistanceShortSetup>(),
+                                );
+                            }
+                            output_bytes = output_bytes.saturating_add(setup_heap(&setup));
+                            cap(
+                                "output_bytes",
+                                output_bytes as u128,
+                                limits.max_output_bytes as u128,
+                            )?;
+                            result.setups.push(setup);
+                            counters.setups += 1;
+                        }
+                    }
+                    offset += slot.members.len();
+                }
+                at = close;
+                progress(counters);
+                cancelled(cancel, counters.core_steps)?;
+            }
+            for (index, consumer, mut result) in members {
+                result.next_open_at = consumer.next_open_at();
+                result.last_signal_at = consumer.last_signal_at();
+                outputs[index].instruments.push(result);
+            }
+        }
+    }
+    cancelled(cancel, counters.core_steps)?;
+    Ok(ResistanceBatchResult {
+        plan_hash,
+        group_count: groups.len(),
+        progress: counters,
+        peak_working_bytes: peak,
+        reserved_output_bytes: output_bytes,
+        candidates: outputs,
+    })
+}
+
+#[cfg(test)]
+#[path = "resistance_evaluation_tests.rs"]
+mod tests;

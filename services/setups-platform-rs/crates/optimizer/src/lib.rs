@@ -7,6 +7,8 @@ mod input_codec;
 mod search;
 mod types;
 mod validation;
+pub mod resistance_evaluation;
+pub use resistance_evaluation::*;
 
 pub use checkpoint::{
     CheckpointAction, ContinuousCheckpointInfo, ContinuousSearchControl, ContinuousSearchExit,

@@ -2799,6 +2799,7 @@ dependencies = [
  "setups-analytics",
  "setups-detector",
  "setups-domain",
+ "setups-indicators",
  "setups-replay",
  "sha2",
  "tokio",

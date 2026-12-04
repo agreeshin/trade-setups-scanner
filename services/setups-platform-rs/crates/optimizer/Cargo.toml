@@ -8,6 +8,7 @@ serde.workspace = true
 serde_json.workspace = true
 setups-domain.workspace = true
 setups-detector.workspace = true
+setups-indicators.workspace = true
 setups-analytics.workspace = true
 setups-replay.workspace = true
 rayon.workspace = true
