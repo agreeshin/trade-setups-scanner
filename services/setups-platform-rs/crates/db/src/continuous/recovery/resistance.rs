@@ -10,6 +10,78 @@ use sqlx::{PgPool, Row};
 pub const FORMAT: &str = "resistance-continuous-v1";
 pub const HANDOFF_UNAVAILABLE: &str = "native_adaptive_controller_unavailable";
 
+/// Trusted producer policy, not user config, live permission or frozen science.
+/// NativeConsumerV1 requires the independently verified native Adaptive owner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HandoffPolicy {
+    #[default]
+    Blocked,
+    NativeConsumerV1,
+}
+
+/// Dormant producer bridge. The caller must first verify native pending
+/// admission/warmup/promotion under the existing Adaptive owner. No current
+/// producer or runtime calls this; ordinary finalize() stays visibly blocked.
+/// Only the handoff row changes: scientific result/spec/start and retries are
+/// immutable. Profile admission, frequency, supersession and Stop/Play remain
+/// owned by profiles::accept_handoffs and the existing profile controls.
+pub async fn queue_handoff_after_native_consumer_ready(
+    pool: &PgPool,
+    owner: &str,
+    generation: i64,
+) -> Result<bool, DbError> {
+    let mut tx = pool.begin().await?;
+    crate::continuous::owner_lock(&mut tx, owner).await?;
+    let row = sqlx::query(r#"
+        select h.status,h.error->>'code' error_code,
+            (g.status='completed' and g.accepted and o.status='completed'
+             and g.algorithm_id='resistance_short' and o.algorithm_id=g.algorithm_id
+             and g.spec->>'algorithmId'=g.algorithm_id
+             and g.spec=o.spec
+             and g.spec->>'algorithmVersion'=g.result#>>'{analytics,origin,algorithmVersion}'
+             and g.result->>'format'=$3 and o.result->>'format'=$3
+             and g.result#>'{analytics,gatePassed}'='true'::jsonb
+             and jsonb_typeof(o.result->'best')='object'
+             and o.result->'best'=g.result#>'{analytics,winner}'
+             and jsonb_typeof(g.result#>'{analytics,winner,recommendation}')='object'
+             and g.result->'studyHash'=o.result->'studyHash'
+             and g.result->'inputHash'=o.result->'inputHash'
+             and g.result->'studyHash'=g.result#>'{analytics,origin,studyHash}'
+             and g.result->'inputHash'=g.result#>'{analytics,origin,inputHash}'
+             and g.result#>>'{analytics,origin,profile,profile_id}'=s.id::text
+             and g.result#>'{analytics,origin,profile,min_setups_per_day}'=to_jsonb(s.min_setups_per_day::double precision)
+             and g.spec->'minSetupsPerDay'=to_jsonb(s.min_setups_per_day::double precision)
+             and g.result#>'{analytics,origin,options,from_unix}'=g.spec->'fromUnix'
+             and g.result#>'{analytics,origin,options,to_unix}'=g.spec->'toUnix'
+             and g.result#>>'{analytics,origin,options,run_id}'='continuous/'||g.id||'/'||g.study_id
+             and g.spec->'toUnix'=to_jsonb(floor(extract(epoch from g.execution_started_at))::bigint)
+             and g.result#>'{analytics,origin,objective,observation_cutoff}'=to_jsonb(g.observation_cutoff)
+             and g.research_deadline=g.execution_started_at+(g.spec->>'maxSeconds')::bigint*interval '1 second'
+             and g.result#>'{liveOrigin,version}'='1'::jsonb
+             and jsonb_typeof(g.result#>'{liveOrigin,capturedAt}')='string'
+             and g.result#>'{liveOrigin,seed}'=g.spec->'seed') valid
+        from adaptive_profile_handoffs h
+        join continuous_generations g on g.id=h.generation_id and g.owner_id=h.owner_id and g.slot_id=h.slot_id
+        join continuous_slots s on s.id=g.slot_id and s.owner_id=g.owner_id and s.algorithm_id=g.algorithm_id
+        join optimization_studies o on o.id=g.study_id and o.owner_id=g.owner_id and o.continuous_generation_id=g.id and o.continuous_slot_id=g.slot_id and o.origin='continuous'
+        where h.owner_id=$1 and h.generation_id=$2
+        for update of h
+    "#).bind(owner).bind(generation).bind(FORMAT).fetch_optional(&mut *tx).await?;
+    let Some(row) = row else { return Ok(false); };
+    if !row.try_get::<Option<bool>, _>("valid")?.unwrap_or(false) {
+        return Err(DbError::Json("native_handoff_identity_incompatible".into()));
+    }
+    if row.try_get::<String, _>("status")? != "blocked"
+        || row.try_get::<Option<String>, _>("error_code")?.as_deref() != Some(HANDOFF_UNAVAILABLE)
+    {
+        return Ok(false);
+    }
+    sqlx::query("update adaptive_profile_handoffs set status='pending',error=null where generation_id=$1 and owner_id=$2")
+        .bind(generation).bind(owner).execute(&mut *tx).await?;
+    tx.commit().await?;
+    Ok(true)
+}
+
 pub async fn finish_search(
     pool: &PgPool,
     job: &scheduler::ChainJob,
@@ -85,6 +157,19 @@ pub async fn finalize(
     identity: &Value,
     gate: &super::Gate,
 ) -> Result<bool, DbError> {
+    finalize_with_handoff_policy(pool, job, identity, gate, HandoffPolicy::Blocked).await
+}
+
+/// New accepted handoffs share the fenced scientific finalization COMMIT.
+/// Completed ACK retries never upgrade/downgrade an existing handoff or grant
+/// initialization attempts. Historical blocked rows need explicit release.
+pub async fn finalize_with_handoff_policy(
+    pool: &PgPool,
+    job: &scheduler::ChainJob,
+    identity: &Value,
+    gate: &super::Gate,
+    handoff_policy: HandoffPolicy,
+) -> Result<bool, DbError> {
     let mut tx = pool.begin().await?;
     let completed: bool = sqlx::query_scalar("select exists(select 1 from continuous_generations where id=$1 and owner_id=$2 and config_revision=$3 and status='completed' and result=$4 and accepted=$5)")
         .bind(job.generation_id).bind(&job.lease.owner_id).bind(job.config_revision).bind(&gate.result).bind(gate.accepted).fetch_one(&mut *tx).await?;
@@ -106,9 +191,13 @@ pub async fn finalize(
     sqlx::query("update continuous_generations set status='completed',phase='completed',result=$2,accepted=$3,error=null,reserved_bytes=0,updated_at=now() where id=$1")
         .bind(job.generation_id).bind(&gate.result).bind(gate.accepted).execute(&mut *tx).await?;
     if gate.accepted {
-        sqlx::query("insert into adaptive_profile_handoffs(generation_id,owner_id,slot_id,status,error) values($1,$2,$3,'blocked',$4) on conflict do nothing")
+        let (status, error) = match handoff_policy {
+            HandoffPolicy::Blocked => ("blocked", Some(json!({"code":HANDOFF_UNAVAILABLE,"format":FORMAT}))),
+            HandoffPolicy::NativeConsumerV1 => ("pending", None),
+        };
+        sqlx::query("insert into adaptive_profile_handoffs(generation_id,owner_id,slot_id,status,error) values($1,$2,$3,$4,$5) on conflict do nothing")
             .bind(job.generation_id).bind(&job.lease.owner_id).bind(job.slot_id)
-            .bind(json!({"code":HANDOFF_UNAVAILABLE,"format":FORMAT})).execute(&mut *tx).await?;
+            .bind(status).bind(error).execute(&mut *tx).await?;
     }
     scheduler::apply_pending_config(&mut tx, &job.lease.owner_id, &job.algorithm_id).await?;
     sqlx::query("update continuous_processes set active_generation_id=null,active_study_id=null,phase='queued',status='running',retry_count=0,error=null,next_slot=(next_slot+1)%jsonb_array_length(config->'minSetupsPerDay'),next_attempt_at=now()+interval '1 second',updated_at=now() where owner_id=$1 and algorithm_id=$2")

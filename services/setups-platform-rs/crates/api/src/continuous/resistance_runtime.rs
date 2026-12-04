@@ -208,6 +208,10 @@ async fn cpu<T: Send + 'static>(
     result
 }
 
+/// Closed until the atomic producer/HTTP/native-consumer cut is verified.
+/// This is trusted service code, never a request, saved spec or permission bit.
+const NATIVE_HANDOFF_POLICY: storage::HandoffPolicy = storage::HandoffPolicy::Blocked;
+
 /// Entry point for the shared native mapper. Caller owns the existing leased
 /// owner lane and must keep the standard monitor alive until this future joins.
 /// Pause/maintenance do not cancel the admitted chain; Stop/revision/lease do.
@@ -240,6 +244,21 @@ pub(crate) async fn run_admitted_chain(
 pub(super) async fn run(
     pool: &PgPool,
     job: &ChainJob,
+    admitted: Admitted,
+    url: &str,
+    key: &str,
+    config: &ContinuousRuntimeConfig,
+    cancel: &CancellationToken,
+    shutdown: &CancellationToken,
+    persistence: &Persistence,
+) -> Result<(), JobError> {
+    run_with_handoff_policy(pool, job, admitted, url, key, config, cancel, shutdown, persistence, NATIVE_HANDOFF_POLICY).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_with_handoff_policy(
+    pool: &PgPool,
+    job: &ChainJob,
     mut admitted: Admitted,
     url: &str,
     key: &str,
@@ -247,6 +266,7 @@ pub(super) async fn run(
     cancel: &CancellationToken,
     shutdown: &CancellationToken,
     persistence: &Persistence,
+    handoff_policy: storage::HandoffPolicy,
 ) -> Result<(), JobError> {
     admitted.limits.study.research.detector.max_input_bytes = admitted
         .limits
@@ -288,7 +308,7 @@ pub(super) async fn run(
     if let Some(gate) = state.gate {
         if persistence
             .call("native_finalize", || {
-                storage::finalize(pool, job, &identity, &gate)
+                storage::finalize_with_handoff_policy(pool, job, &identity, &gate, handoff_policy)
             })
             .await?
         {
@@ -527,7 +547,7 @@ pub(super) async fn run(
         }
         if !persistence
             .call("native_finalize", || {
-                storage::finalize(pool, job, &identity, &gate)
+                storage::finalize_with_handoff_policy(pool, job, &identity, &gate, handoff_policy)
             })
             .await?
         {
@@ -653,7 +673,7 @@ pub(super) async fn run(
     check_shutdown(shutdown)?;
     if !persistence
         .call("native_finalize", || {
-            storage::finalize(pool, job, &identity, &gate)
+            storage::finalize_with_handoff_policy(pool, job, &identity, &gate, handoff_policy)
         })
         .await?
     {
