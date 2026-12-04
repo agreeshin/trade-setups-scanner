@@ -160,6 +160,24 @@ fn version(id: &str) -> Option<&'static str> {
     }
 }
 
+// Reading saved native history must not enable admission, drafts or registry.
+fn history_algorithm(id: &str) -> bool {
+    version(id).is_some() || id == setups_domain::resistance::RESISTANCE_SHORT_ALGORITHM_ID
+}
+
+#[cfg(test)]
+mod native_readside_history_tests {
+    #[test]
+    fn native_readside_history_does_not_open_admission_or_drafts() {
+        let native = setups_domain::resistance::RESISTANCE_SHORT_ALGORITHM_ID;
+        assert!(super::history_algorithm(native));
+        assert!(super::version(native).is_none());
+        assert!(!crate::controls::ALGORITHM_IDS.contains(&native));
+        assert!(!super::history_algorithm("unknown-algorithm"));
+        for id in crate::controls::ALGORITHM_IDS { assert!(super::history_algorithm(id)); }
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct DraftBody {
@@ -399,7 +417,7 @@ async fn list_studies(
         || query
             .algorithm_id
             .as_deref()
-            .is_some_and(|id| version(id).is_none())
+            .is_some_and(|id| !history_algorithm(id))
     {
         return response(StatusCode::BAD_REQUEST, json!({"error":"invalid_query"}));
     }
