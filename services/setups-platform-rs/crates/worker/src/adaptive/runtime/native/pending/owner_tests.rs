@@ -295,3 +295,127 @@ async fn native_pending_owner_md_pg_actual_driver_lost_ack_and_claim_invariance(
     );
     assert!(md_stopped, "fixture HTTP server required forced cleanup");
 }
+
+async fn paid_generation(pool: &PgPool, generation: i64) -> Value {
+    sqlx::query_scalar("select jsonb_build_object('attempt',live_init_attempts,'deadline',live_init_deadline,'initializer',live_initialization) from continuous_generations where id=$1")
+        .bind(generation).fetch_one(pool).await.unwrap()
+}
+async fn assert_active(pool: &PgPool, slot: i64, generation: i64, head: &state::Head, frontier: i64) {
+    let active=native_store::slot_projections(pool,"admin").await.unwrap().active.into_iter().find(|p|p.slot.slot_id==slot).unwrap();
+    assert_eq!(active.slot.generation_id,generation);
+    assert_eq!(active.slot.live_readiness.len(),2,"complete declared candidate scope");
+    assert_eq!(active.slot.live_readiness.iter().filter(|v|v.status=="ready"&&v.publication_floor_close_unix==frontier).count(),1);
+    assert_eq!(active.slot.live_readiness.iter().filter(|v|v.status=="waiting"&&v.reason.as_deref()==Some("not_listed")&&v.publication_floor_close_unix==frontier).count(),1);
+    let progress=native_store::load_progress(pool,generation,"bybit/linear/TEST").await.unwrap().unwrap();
+    assert_eq!(progress.head,*head);
+    assert_eq!(state::load_head(pool,head).await.unwrap().head,*head);
+    let reference:i64=sqlx::query_scalar("select state_id from resistance_live_references where owner_id='admin' and lane_key=$1 and instrument_key='bybit/linear/TEST' and role='active'")
+        .bind(format!("adaptive:{slot}")).fetch_one(pool).await.unwrap();
+    assert_eq!(reference,head.id);
+    let checkpoint=continuous::get_adaptive_checkpoint(pool,slot,"bybit/linear/TEST").await.unwrap().unwrap();
+    assert_eq!(checkpoint.generation_id,generation);assert_eq!(checkpoint.state,progress.checkpoint(generation));
+}
+
+#[tokio::test]
+async fn native_pending_promotion_actual_caller_md_pg_lost_ack_and_full_scope_readiness() {
+    let options:sqlx::postgres::PgConnectOptions=std::env::var("TEST_DATABASE_URL").expect("explicit private TEST_DATABASE_URL required").parse().unwrap();
+    assert!(matches!(options.get_host(),"127.0.0.1"|"localhost"|"::1"));
+    assert!(options.get_database().unwrap_or("").ends_with("_test"));
+    let name=format!("native_promotion_{}_{:x}_test",std::process::id(),rand::random::<u64>());
+    let mut admin=sqlx::PgConnection::connect_with(&options).await.unwrap();
+    sqlx::query(&format!("create database {name}")).execute(&mut admin).await.unwrap();
+    let pool=sqlx::postgres::PgPoolOptions::new().max_connections(6).connect_with(options.database(&name)).await.unwrap();
+    let mut owner=AdaptiveLiveRuntime::new(AdaptiveRuntimeLimits::default());let mut md=None;
+    let result=std::panic::AssertUnwindSafe(async {
+        let baseline=include_str!("../../../../../../db/migrations/0010_baseline.sql").lines()
+            .filter(|line|!line.starts_with('\\')&&!line.starts_with("SET transaction_timeout")).collect::<Vec<_>>().join("\n");
+        sqlx::raw_sql(&format!("{baseline}\nset search_path=public;create table kysely_migration(name varchar(255) primary key,timestamp varchar(255) not null);insert into kysely_migration values('0010_baseline.sql','fixture');"))
+            .execute(&pool).await.unwrap();setups_db::migrate::ensure_migrations(&pool).await.unwrap();
+        continuous::configure(&pool,"admin","resistance_short",&json!({"adaptiveEnabled":true}),&[0.0]).await.unwrap();
+        continuous::profiles::set_permission(&pool,"admin","resistance_short",true).await.unwrap();
+        setups_db::settings_set(&pool,"live",&json!({"enabled":true})).await.unwrap();
+        let slot:i64=sqlx::query_scalar("select id from continuous_slots where algorithm_id='resistance_short'").fetch_one(&pool).await.unwrap();
+        let base=(chrono::Utc::now().timestamp()-6000).div_euclid(900)*900;
+        md=Some(MdFixture::new(base).await);let md=md.as_ref().unwrap();let catalog=md.client.instruments().await.unwrap();
+        let stopped=AtomicBool::new(false);
+        let first=accepted(&pool,slot,"OLD",false,base).await;
+        owner.refresh_warmup(&pool,&pool,vec![],None,&catalog,&[],&[],base+3600,&stopped).await.unwrap();
+        let lease=owner.warmup.as_ref().unwrap().lease.clone();let permit=owner.warmup.as_ref().unwrap().supervisor.permit().clone();
+        assert_eq!(lease.generation_id,first.generation_id);assert_eq!(lease.attempt,1);
+        let original=paid_generation(&pool,lease.generation_id).await;
+        owner.native_promotion_tick(&pool,&pool,&md.client,&catalog,base+3600,&stopped).await.unwrap();
+        assert!(owner.warmup.is_some(),"no scientific ACK means no ready membership");
+        round(&mut owner,&pool,md,&catalog,base+3600).await;
+        let head=native_store::load_progress(&pool,lease.generation_id,"bybit/linear/TEST").await.unwrap().unwrap().head;
+        let native=owner.warmup.as_ref().unwrap().native.as_ref().unwrap();
+        assert!(matches!(native.confirmed_disposition("bybit/linear/TEST"),Some((seen,engine::Disposition::Ready)) if *seen==head));
+        let hooks=native.promotion_fixture.clone();
+        let stamp=permit.fixture_progress_stamp();assert_eq!(replay_without_credit(&mut owner),(stamp,stamp));
+        assert_eq!(paid_generation(&pool,lease.generation_id).await,original,"same original deadline until promotion commits");
+        owner.native_promotion_tick(&pool,&pool,&md.client,&catalog,base+3600,&stopped).await.unwrap();
+        assert!(owner.warmup.is_none());assert!(!permit.current(),"same supervisor stopped at promotion");
+        assert_eq!(hooks.attempts.load(Ordering::SeqCst),1);assert_eq!(hooks.committed.load(Ordering::SeqCst),1);assert_eq!(hooks.rereads.load(Ordering::SeqCst),0);
+        assert_active(&pool,slot,lease.generation_id,&head,base+3600).await;
+        // Existing promote_pending clears the finished deadline, never resets
+        // the paid attempt or the captured initializer for an active generation.
+        let mut completed=original;completed["deadline"]=Value::Null;
+        assert_eq!(paid_generation(&pool,lease.generation_id).await,completed);
+
+        // Native Active must load the promoted physical body, not seed a new run.
+        md.source.append(65);
+        owner.native_active_tick(&pool,&pool,&md.client,None,Some(&catalog),base+3900,&stopped).await.unwrap();
+        let old=native_store::load_progress(&pool,lease.generation_id,"bybit/linear/TEST").await.unwrap().unwrap().head;
+        assert_eq!(old.id,head.id);assert_eq!(old.identity_hash,head.identity_hash);assert_eq!(old.sequence,head.sequence+1);assert_eq!(old.next_open_unix,base+3900);
+
+        let next=accepted(&pool,slot,"OTHER",false,base).await;
+        owner.refresh_warmup(&pool,&pool,vec![],None,&catalog,&[],&[],base+3900,&stopped).await.unwrap();
+        let lease=owner.warmup.as_ref().unwrap().lease.clone();let permit=owner.warmup.as_ref().unwrap().supervisor.permit().clone();
+        assert_eq!(lease.generation_id,next.generation_id);assert_eq!(lease.attempt,1);
+        assert_eq!(owner.warmup.as_ref().unwrap().pending.expected_active_generation_id,Some(first.generation_id));
+        let original=paid_generation(&pool,lease.generation_id).await;
+        owner.warmup.as_mut().unwrap().native.as_mut().unwrap().fixture.discard_next_commit_reply=true;
+        round(&mut owner,&pool,md,&catalog,base+3900).await;
+        let next_head=native_store::load_progress(&pool,lease.generation_id,"bybit/linear/TEST").await.unwrap().unwrap().head;
+        let native=owner.warmup.as_ref().unwrap().native.as_ref().unwrap();
+        assert_eq!(native.fixture.discarded_commit_replies,1);
+        assert!(matches!(native.confirmed_disposition("bybit/linear/TEST"),Some((seen,engine::Disposition::Ready)) if *seen==next_head));
+        let hooks=native.promotion_fixture.clone();let stamp=permit.fixture_progress_stamp();assert_eq!(replay_without_credit(&mut owner),(stamp,stamp));
+        assert_eq!(super::super::promotion::fixture_barrier_counts(owner.warmup.as_ref().unwrap(),&pool,&md.client,&catalog,base+3900,&stopped).await,
+            (3,2,1,1,1),"full old/new scope, absent cursors, ready/waiting/retired");
+        stopped.store(true,Ordering::SeqCst);
+        owner.native_promotion_tick(&pool,&pool,&md.client,&catalog,base+3900,&stopped).await.unwrap();
+        stopped.store(false,Ordering::SeqCst);assert_eq!(hooks.attempts.load(Ordering::SeqCst),0);
+        owner.warmup.as_mut().unwrap().lease.token+=1;
+        assert!(matches!(owner.native_promotion_tick(&pool,&pool,&md.client,&catalog,base+3900,&stopped).await,Err(WorkerError::WarmupControl(_))));
+        owner.warmup.as_mut().unwrap().lease.token=lease.token;
+        assert_eq!(hooks.attempts.load(Ordering::SeqCst),0);assert_active(&pool,slot,first.generation_id,&old,base+3600).await;
+        assert_eq!(paid_generation(&pool,lease.generation_id).await,original,"fenced/Stop probes cannot reset paid claim");
+        hooks.discard_successful_reply.store(true,Ordering::SeqCst);
+        owner.native_promotion_tick(&pool,&pool,&md.client,&catalog,base+3900,&stopped).await.unwrap();
+        assert!(owner.warmup.is_none());assert!(!permit.current());
+        assert_eq!(hooks.attempts.load(Ordering::SeqCst),1);assert_eq!(hooks.committed.load(Ordering::SeqCst),1);assert_eq!(hooks.rereads.load(Ordering::SeqCst),1,"actual committed lost reply used strong native reread");
+        assert_active(&pool,slot,lease.generation_id,&next_head,base+3900).await;
+        let mut completed=original;completed["deadline"]=Value::Null;
+        assert_eq!(paid_generation(&pool,lease.generation_id).await,completed);
+        let retired:i64=sqlx::query_scalar("select count(*) from resistance_live_states where id=$1").bind(old.id).fetch_one(&pool).await.unwrap();assert_eq!(retired,0,"only exact old reference/body is retired");
+        let rows:i64=sqlx::query_scalar("select count(*) from adaptive_live_checkpoints where slot_id=$1").bind(slot).fetch_one(&pool).await.unwrap();assert_eq!(rows,1);
+        let pending_refs:i64=sqlx::query_scalar("select count(*) from resistance_live_references where owner_id='admin' and lane_key=$1 and role='pending'").bind(format!("adaptive:{slot}")).fetch_one(&pool).await.unwrap();assert_eq!(pending_refs,0);
+
+        // A genuine new paid candidate may warm, but disabled live or lost
+        // supervision must not activate it or replace the healthy incumbent.
+        let third=accepted(&pool,slot,"THIRD",false,base).await;
+        owner.refresh_warmup(&pool,&pool,vec![],None,&catalog,&[],&[],base+3900,&stopped).await.unwrap();
+        round(&mut owner,&pool,md,&catalog,base+3900).await;
+        setups_db::settings_set(&pool,"live",&json!({"enabled":false})).await.unwrap();
+        assert!(owner.native_promotion_tick(&pool,&pool,&md.client,&catalog,base+3900,&stopped).await.is_err());
+        owner.warmup.as_mut().unwrap().supervisor.stop().await.unwrap();
+        assert!(matches!(owner.native_promotion_tick(&pool,&pool,&md.client,&catalog,base+3900,&stopped).await,Err(WorkerError::WarmupControl(_))));
+        let active:Option<i64>=sqlx::query_scalar("select active_generation_id from continuous_slots where id=$1").bind(slot).fetch_one(&pool).await.unwrap();assert_eq!(active,Some(next.generation_id));assert_ne!(active,Some(third.generation_id));
+    }).catch_unwind().await;
+    let released=owner.shutdown_warmup(&pool).await;
+    if released.is_err(){let _=owner.discard_warmup("promotion_fixture_cleanup").await;}
+    let md_stopped=if let Some(md)=md.as_mut(){md.close().await}else{true};
+    pool.close().await;sqlx::query(&format!("drop database {name} with (force)")).execute(&mut admin).await.unwrap();admin.close().await.unwrap();
+    if let Err(panic)=result{std::panic::resume_unwind(panic);}
+    released.unwrap();assert!(md_stopped);
+}

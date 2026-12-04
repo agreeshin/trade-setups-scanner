@@ -7,6 +7,11 @@ pub(in crate::adaptive::runtime) struct Pending {
     last: Option<String>,
     credited: BTreeMap<String, state::Head>,
     credited_pages: u64,
+    // One small scientific witness per declared key, minted only by the
+    // existing strong durable successor ACK. No checkpoint body is retained.
+    confirmed_dispositions: BTreeMap<String, (state::Head, engine::Disposition)>,
+    #[cfg(test)]
+    pub(super) promotion_fixture: Arc<super::promotion::Fixture>,
     #[cfg(test)]
     fixture: FixtureHooks,
 }
@@ -25,6 +30,7 @@ struct Ack {
     origin: i64,
     previous: Option<state::Head>,
     head: state::Head,
+    disposition: engine::Disposition,
     #[cfg(test)]
     discarded_commit_reply: bool,
 }
@@ -33,6 +39,7 @@ impl Ack {
     fn fixture_replay(&self) -> Self {
         Self { lease: self.lease.clone(), key: self.key.clone(), origin: self.origin,
             previous: self.previous.clone(), head: self.head.clone(),
+            disposition: self.disposition.clone(),
             discarded_commit_reply: self.discarded_commit_reply }
     }
 }
@@ -71,6 +78,9 @@ impl Pending {
             last: None,
             credited: BTreeMap::new(),
             credited_pages: 0,
+            confirmed_dispositions: BTreeMap::new(),
+            #[cfg(test)]
+            promotion_fixture: Arc::default(),
             #[cfg(test)]
             fixture: FixtureHooks::default(),
         })
@@ -123,13 +133,18 @@ impl Pending {
             return Err(invalid("native ACK cursor regression"));
         }
         let advanced = ack.head.next_open_unix > previous;
+        self.confirmed_dispositions.insert(ack.key.clone(), (ack.head.clone(), ack.disposition));
         self.credited.insert(ack.key, ack.head);
         if advanced {
             self.credited_pages = self.credited_pages.saturating_add(1);
         }
         Ok(advanced)
     }
+    pub(super) fn confirmed_disposition(&self, key: &str) -> Option<(&state::Head, &engine::Disposition)> {
+        self.confirmed_dispositions.get(key).map(|(head, disposition)| (head, disposition))
+    }
     pub(in crate::adaptive::runtime) fn fields(&self) -> Value {
+        // Diagnostics do not confer readiness or extend the progress permit.
         json!({"native_pending":true,"declared_instruments":self.scope.len(),
             "confirmed_instruments":self.credited.len(),"confirmed_progress_pages":self.credited_pages,
             "cursor_min_unix":self.credited.values().map(|head|head.next_open_unix).min(),
@@ -201,6 +216,7 @@ impl PendingControl<'_> {
                 origin,
                 previous,
                 head,
+                disposition: prepared.disposition.clone(),
                 #[cfg(test)]
                 discarded_commit_reply,
             })),
@@ -359,6 +375,7 @@ mod tests {
             origin: 0,
             previous,
             head: next,
+            disposition: engine::Disposition::Unobserved,
             discarded_commit_reply: false,
         }
     }

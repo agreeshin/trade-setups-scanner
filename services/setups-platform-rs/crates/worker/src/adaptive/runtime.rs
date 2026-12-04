@@ -711,6 +711,10 @@ impl AdaptiveLiveRuntime {
         // Native incumbent errors remain shared control for every candidate.
         trace.enter("native_active");
         self.native_active_tick(pool,data_pool,client,None,Some(&catalog),target,stopped).await.map_err(|e|shared_control("native_active",e))?;
+        // Both native actors have joined their work. Only exact durable
+        // reference/body readiness may now enter the shared promotion CAS.
+        trace.enter("native_promotion");
+        self.native_promotion_tick(pool,data_pool,client,&catalog,target,stopped).await?;
         Ok(())
     }
     async fn hot_tail(&mut self,pool:&PgPool,client:&MarketDataClient,plans:&[SymbolPlan],target:i64,stopped:&AtomicBool)->Result<(),WorkerError> {

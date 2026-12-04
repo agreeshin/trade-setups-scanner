@@ -5,6 +5,7 @@ use super::*;
 use crate::adaptive::resistance as engine;
 use setups_db::{continuous::live::resistance as native_store, resistance_live as state};
 mod pending;
+mod promotion;
 pub(super) use pending::Pending;
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
