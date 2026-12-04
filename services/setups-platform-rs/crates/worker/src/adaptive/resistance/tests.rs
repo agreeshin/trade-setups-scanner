@@ -845,12 +845,28 @@ async fn native_adaptive_preparation_promotion_full_scope_watermark_and_atomic_d
         assert!(live::pending_adaptive_slots(&pool,"admin").await.unwrap().is_empty());
         let mut missing=first.clone();missing.result.as_object_mut().unwrap().remove("liveOrigin");assert!(matches!(Profile::parse(missing),Err(Error::Invalid("live_origin_unavailable"))));
         let pending=live::PendingAdaptiveSlot {profile:first.clone(),expected_active_generation_id:None,warmup_status:"warming".into(),readiness_frontier:None};
-        let lease=live::claim_pending_warmup_at(&pool,&pending,"native-fixture",at(3600)).await.unwrap().unwrap();
+        let mut lease=live::claim_pending_warmup_at(&pool,&pending,"native-fixture",at(3600)).await.unwrap().unwrap();
+        // Claim transports PostgreSQL's rounded epoch second, not floor.
+        // Force its upper fractional half so this binding test cannot pass
+        // accidentally depending on the wall-clock phase of the claim.
+        let deadline:(i64,i64)=sqlx::query_as("update continuous_generations set live_init_deadline=date_trunc('second',live_init_deadline)+interval '750 milliseconds' where id=$1 returning extract(epoch from live_init_deadline)::bigint,floor(extract(epoch from live_init_deadline))::bigint")
+            .bind(lease.generation_id).fetch_one(&pool).await.unwrap();
+        lease.attempt_deadline_unix=deadline.0;assert_eq!(deadline.0,deadline.1+1);
         let source=Source::new(base);let prepared=Run::new(current(&pool,first.clone()).await,instrument(),1,&source,at(3600),None).await.unwrap().prepare(&source,at(3600),None).await.unwrap();
         assert!(prepared.ready());let proof=prepared.revalidate(&source,None).await.unwrap();let mut tx=pool.begin().await.unwrap();
+        assert_eq!(prepared.reconcile_pending(&pool,&lease,&proof).await.unwrap(),state::Reconciliation::Predecessor);
         let mut wrong_lease=lease.clone();wrong_lease.config_revision+=1;
         assert!(matches!(prepared.stage_pending(&wrong_lease,&proof,None),Err(Error::Invalid("pending_lease_binding"))));
         let progress=prepared.persist_pending_in(&mut tx,&lease,&proof,None).await.unwrap().unwrap();tx.commit().await.unwrap();
+        assert_eq!(prepared.reconcile_pending(&pool,&lease,&proof).await.unwrap(),state::Reconciliation::Successor(progress.head.clone()));
+        let mut wrong_claim=lease.clone();wrong_claim.token+=1;
+        assert_eq!(prepared.reconcile_pending(&pool,&wrong_claim,&proof).await.unwrap(),state::Reconciliation::Changed);
+        let mut wrong_claim=lease.clone();wrong_claim.attempt+=1;
+        assert_eq!(prepared.reconcile_pending(&pool,&wrong_claim,&proof).await.unwrap(),state::Reconciliation::Changed);
+        let mut wrong_claim=lease.clone();wrong_claim.attempt_deadline_unix+=1;
+        assert_eq!(prepared.reconcile_pending(&pool,&wrong_claim,&proof).await.unwrap(),state::Reconciliation::Changed);
+        let mut wrong_claim=lease.clone();wrong_claim.initialization.anchor_close_unix+=60;
+        assert!(matches!(prepared.reconcile_pending(&pool,&wrong_claim,&proof).await,Err(Error::Invalid("pending_lease_binding"))));
         assert_eq!(prepared.reconcile(&pool,&proof).await.unwrap(),state::Reconciliation::Successor(progress.head.clone()),"lost successful ACK resolves exact native successor");
         assert_eq!(counters(&pool).await,(1,1,0,0,0));assert!(state::load_head(&pool,&progress.head).await.unwrap().payload.len()>16384);
         source.append(65);let caught=prepare_saved(&pool,first.clone(),&source,at(3900)).await;let proof=caught.revalidate(&source,None).await.unwrap();

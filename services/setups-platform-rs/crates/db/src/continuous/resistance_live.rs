@@ -468,10 +468,7 @@ pub async fn save_pending_in(
     if fence.algorithm_id != "resistance_short" {
         return Err(invalid("state_binding"));
     }
-    if !live::lock_pending(tx, fence).await?
-        || !global_in(tx).await?
-        || !live::lease_current(tx, fence).await?
-    {
+    if !pending_current_in(tx, fence).await? {
         return Ok(None);
     }
     let identity = prepared.identity();
@@ -574,6 +571,79 @@ pub async fn save_pending_in(
         return Err(invalid("warmup_lease_expired"));
     }
     Ok(Some(next))
+}
+
+// Native pending ACKs use the same process/slot/global ordering as their
+// writer, but additionally pin actual initializer, attempt and hard deadline.
+async fn pending_current_in(tx:&mut Transaction<'_,Postgres>,fence:&WarmupLease)->Result<bool,DbError> {
+    if fence.algorithm_id!="resistance_short" {return Err(invalid("pending_algorithm"));}
+    live::control_timeouts(tx).await?;
+    if !live::lock_pending(tx,fence).await? || !global_in(tx).await? || !live::lease_current(tx,fence).await? {return Ok(false);}
+    // Match claim's rounded transport second; the precise timestamp still
+    // independently fences expiry below, without extending the deadline.
+    let current:bool=sqlx::query_scalar("select exists(select 1 from continuous_generations g where g.id=$1 and g.owner_id=$2 and g.slot_id=$3 and g.algorithm_id=$4 and g.accepted and g.status='completed' and g.live_init_status='running' and g.live_init_attempts=$5 and g.live_initialization=$6 and extract(epoch from g.live_init_deadline)::bigint=$7 and g.live_init_deadline>clock_timestamp())")
+        .bind(fence.generation_id).bind(&fence.owner_id).bind(fence.slot_id).bind(&fence.algorithm_id)
+        .bind(fence.attempt).bind(json!(fence.initialization)).bind(fence.attempt_deadline_unix)
+        .fetch_one(&mut **tx).await?;
+    Ok(current)
+}
+pub async fn pending_lease_current(pool:&PgPool,fence:&WarmupLease)->Result<bool,DbError> {
+    let mut tx=pool.begin().await?;
+    let current=pending_current_in(&mut tx,fence).await?;
+    tx.commit().await?;Ok(current)
+}
+/// Strong ACK boundary. A body/cursor alone is never confirmation: actual
+/// lease/control/initializer, pending role, metadata and bounded rehashed bytes
+/// must describe the same exact successor in this locked transaction.
+pub async fn reconcile_pending_in(
+    tx:&mut Transaction<'_,Postgres>,fence:&WarmupLease,prepared:&state::PreparedState,
+    expected:Option<&Progress>,instrument_id:i64,read_token:&ReadToken,next_open_unix:i64,
+)->Result<state::Reconciliation,DbError> {
+    use state::Reconciliation as Outcome;
+    if let Some(expected)=expected {expected.validate()?;}
+    read_token.validate()?;
+    if next_open_unix<prepared.identity().detector.source.canonical_start || next_open_unix%60!=0 {return Err(invalid("pending_ack_cursor"));}
+    if !pending_current_in(tx,fence).await? {return Ok(Outcome::Changed);}
+    let identity=prepared.identity();
+    validate_identity(tx,&fence.owner_id,fence.slot_id,fence.generation_id,fence.config_revision,
+        fence.initialization.anchor_close_unix,identity).await?;
+    validate_read_token(identity,read_token)?;
+    if let Some(expected)=expected {validate_read_token(identity,&expected.read_token)?;}
+    let entries=metadata_in(tx,fence.generation_id).await?;
+    let actual=progress(&entries,&identity.instrument_key)?;
+    let reference:Option<i64>=sqlx::query_scalar("select state_id from resistance_live_references where owner_id=$1 and lane_key=$2 and instrument_key=$3 and role='pending' for share")
+        .bind(&fence.owner_id).bind(format!("adaptive:{}",fence.slot_id)).bind(&identity.instrument_key)
+        .fetch_optional(&mut **tx).await?;
+    let Some(actual)=actual else {
+        if expected.is_some() || reference.is_some() {return Ok(Outcome::Changed);}
+        // An orphan/tombstone cannot masquerade as an absent predecessor.
+        let exists:bool=sqlx::query_scalar("select exists(select 1 from resistance_live_states where owner_id=$1 and lane_key=$2 and instrument_key=$3 and identity=$4)")
+            .bind(&fence.owner_id).bind(format!("adaptive:{}",fence.slot_id)).bind(&identity.instrument_key)
+            .bind(json!(identity)).fetch_one(&mut **tx).await?;
+        return Ok(if !exists && live::lease_current(tx,fence).await? {Outcome::Predecessor}else{Outcome::Changed});
+    };
+    if !entries.iter().any(|entry|entry["instrumentKey"]==identity.instrument_key
+        && entry["status"]=="warming" && entry["publicationFloorCloseUnix"].as_i64()==Some(fence.initialization.anchor_close_unix))
+        || reference!=Some(actual.head.id) || actual.instrument_id!=instrument_id {return Ok(Outcome::Changed);}
+    let Some(head)=state::referenced_head(tx,identity,Role::Pending).await.map_err(storage)? else {return Ok(Outcome::Changed);};
+    if head!=actual.head || state::identity_for_head_in(tx,&head).await.map_err(storage)?!=*identity
+        || state::referenced_head(tx,identity,Role::Active).await.map_err(storage)?.is_some_and(|active|active.id==head.id)
+        || expected.is_some_and(|old|old.head.id!=head.id || old.head.identity_hash!=head.identity_hash)
+    {return Ok(Outcome::Changed);}
+    let row=sqlx::query("select case when octet_length(payload)<=$2::bigint then payload else null end payload from resistance_live_states where id=$1 and sequence=$3 and identity_hash=$4 and checksum=$5 and next_open_unix=$6 and not retired for share")
+        .bind(head.id).bind(state::MAX_CHECKPOINT_BYTES as i64).bind(head.sequence).bind(&head.identity_hash)
+        .bind(&head.checksum).bind(head.next_open_unix).fetch_optional(&mut **tx).await?;
+    let Some(row)=row else {return Ok(Outcome::Changed);};
+    let payload:Option<Vec<u8>>=row.try_get("payload")?;
+    let payload=payload.ok_or_else(||invalid("pending_ack_body_resource_limit"))?;
+    if payload.is_empty() || format!("{:x}",Sha256::digest(&payload))!=head.checksum {return Err(invalid("pending_ack_body_checksum"));}
+    drop(payload);
+    if !live::lease_current(tx,fence).await? {return Ok(Outcome::Changed);}
+    if Some(&actual)==expected {return Ok(Outcome::Predecessor);}
+    if Some(head.sequence)==expected.map_or(Some(1),|old|old.head.sequence.checked_add(1))
+        && head.next_open_unix==next_open_unix && head.checksum==format!("{:x}",Sha256::digest(prepared.bytes()))
+        && actual.read_token==*read_token {return Ok(Outcome::Successor(head));}
+    Ok(Outcome::Changed)
 }
 
 pub(super) async fn promote_references_in(

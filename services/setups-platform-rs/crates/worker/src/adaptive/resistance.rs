@@ -914,6 +914,15 @@ impl Prepared {
         )
         .await?)
     }
+    pub async fn reconcile_pending(
+        &self,pool:&PgPool,lease:&live::WarmupLease,proof:&SourceProof,
+    )->Result<state::Reconciliation,Error> {
+        let stage=self.stage_pending(lease,proof,None)?;
+        let mut tx=pool.begin().await?;
+        let outcome=store::reconcile_pending_in(&mut tx,stage.lease,stage.state,stage.previous,
+            stage.instrument_id,&stage.read_token,self.to).await?;
+        tx.commit().await?;Ok(outcome)
+    }
     pub async fn reconcile(
         &self,
         pool: &PgPool,

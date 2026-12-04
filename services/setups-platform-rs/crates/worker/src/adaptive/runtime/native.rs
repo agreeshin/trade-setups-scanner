@@ -4,6 +4,8 @@
 use super::*;
 use crate::adaptive::resistance as engine;
 use setups_db::{continuous::live::resistance as native_store, resistance_live as state};
+mod pending;
+pub(super) use pending::Pending;
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct Key {
@@ -229,14 +231,13 @@ pub(super) struct PendingControl<'a> {
 }
 impl<'a> PendingControl<'a> {
     pub fn checked(
-        candidate: &native_store::PendingSlotProjection,
         owner: &'a Warmup,
     ) -> Result<Self, WorkerError> {
         let lease = &owner.lease;
         let permit = owner.supervisor.permit();
         permit.check()?;
-        let slot = &candidate.profile.slot;
-        if lease.algorithm_id != "resistance_short"
+        let slot = &owner.pending.profile;
+        if owner.native.is_none() || lease.algorithm_id != "resistance_short"
             || slot.algorithm_id != lease.algorithm_id
             || slot.owner_id != lease.owner_id
             || slot.slot_id != lease.slot_id
