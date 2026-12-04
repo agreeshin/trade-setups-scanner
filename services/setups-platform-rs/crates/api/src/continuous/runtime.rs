@@ -11,6 +11,11 @@ use tokio::sync::{Notify,watch};
 use tokio::time::Instant as LeaseInstant;
 use tokio_util::sync::CancellationToken;
 
+// Explicit typed admission only; registry/global dispatch remains unchanged.
+#[allow(dead_code)]
+#[path = "resistance_runtime.rs"]
+pub(crate) mod resistance;
+
 pub struct ContinuousHandle {
     stop: CancellationToken,
     tasks: Vec<tokio::task::JoinHandle<()>>,
@@ -793,7 +798,7 @@ mod persistence_tests {
     use sqlx::{Row,postgres::{PgConnectOptions,PgPoolOptions}};
     use std::{str::FromStr,sync::atomic::AtomicUsize};
 
-    async fn isolated<F,Fut>(body:F) where F:FnOnce(PgPool)->Fut+'static,Fut:std::future::Future<Output=()>+'static {
+    pub(super) async fn isolated<F,Fut>(body:F) where F:FnOnce(PgPool)->Fut+'static,Fut:std::future::Future<Output=()>+'static {
         let options=PgConnectOptions::from_str(&std::env::var("TEST_DATABASE_URL").expect("isolated TEST_DATABASE_URL required")).unwrap();
         assert!(options.get_database().is_some_and(|name|name.ends_with("_test")));
         let admin=PgPoolOptions::new().max_connections(2).connect_with(options.clone()).await.unwrap();

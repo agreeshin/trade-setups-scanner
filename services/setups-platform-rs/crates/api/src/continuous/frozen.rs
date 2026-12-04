@@ -85,7 +85,7 @@ pub fn identity(job: &ChainJob) -> Value {
     if let Some(object) = research_config.as_object_mut() {
         object.remove("adaptiveEnabled");
     }
-    canonical(&json!({
+    let mut identity = canonical(&json!({
         "version": 1, "ownerId": job.lease.owner_id, "algorithmId": job.algorithm_id,
         "algorithmVersion": job.spec.get("algorithmVersion"),
         "optimizerVersion": core::CONTINUOUS_OPTIMIZER_VERSION,
@@ -99,7 +99,13 @@ pub fn identity(job: &ChainJob) -> Value {
         // so a genuine DB reload does not invalidate unchanged durable state.
         "executionStartedAt": job.execution_started_at.to_rfc3339_opts(chrono::SecondsFormat::Micros, true), "observationCutoff": job.observation_cutoff,
         "researchDeadline": job.research_deadline.map(|at| at.to_rfc3339_opts(chrono::SecondsFormat::Micros, true)),
-    }))
+    }));
+    if job.algorithm_id == "resistance_short" {
+        identity["optimizerVersion"] = json!("resistance-native-study-v1");
+        identity["checkpointVersion"] = json!(core::RESISTANCE_STUDY_VERSION);
+        identity.as_object_mut().unwrap().remove("checkpointRngVersion");
+    }
+    identity
 }
 fn encoded_cap(max_decoded_bytes: usize) -> Result<usize, JobError> {
     // Framed named-field CBOR is 2.087x retained bytes for the focused

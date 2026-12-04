@@ -5,6 +5,8 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use sqlx::{PgPool, Postgres, Row, Transaction};
 
+pub mod resistance;
+
 pub const MAX_CHECKPOINT_BYTES: usize = 16 * 1024 * 1024;
 
 /// Classification precedes any display/string conversion. A retry is permitted

@@ -204,8 +204,17 @@ impl Owner<'_> {
         validate_identity(identity, scope)?;
         match self {
             Self::Continuous { job, .. } => {
+                let mut base = super::identity(job);
+                if let Some(hash) = identity.get("nativeStudySha256") {
+                    if job.algorithm_id != "resistance_short"
+                        || !hash.as_str().is_some_and(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+                    {
+                        return Err(corrupt());
+                    }
+                    base["nativeStudySha256"] = hash.clone();
+                }
                 if job.observation_cutoff != scope.bounds.observation_cutoff
-                    || *identity != bind_identity(&super::identity(job), scope)?
+                    || *identity != bind_identity(&base, scope)?
                 {
                     return Err(corrupt());
                 }

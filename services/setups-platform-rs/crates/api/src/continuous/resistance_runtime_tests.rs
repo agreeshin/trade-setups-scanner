@@ -1,0 +1,529 @@
+use super::*;
+use setups_analytics::OhlcCandle;
+use sqlx::Row;
+use std::sync::atomic::AtomicUsize;
+
+fn admitted(job: &ChainJob) -> Admitted {
+    let from = job.spec["fromUnix"].as_i64().unwrap();
+    let to = job.spec["toUnix"].as_i64().unwrap();
+    let mut limits = core::ResistancePostChainLimits::default();
+    limits.study.research.detector.max_working_bytes = 16 * 1024 * 1024;
+    limits.study.research.detector.max_output_bytes = 4 * 1024 * 1024;
+    limits.study.research.detector.core.max_evidence_items = 64;
+    limits.max_replay_bytes = 4 * 1024 * 1024;
+    limits.max_analysis_bytes = 2 * 1024 * 1024;
+    let mut archive_limits = core::ResistanceOperationArchiveLimits::default();
+    archive_limits.max_entries = 2;
+    archive_limits.max_metadata_bytes = 1024 * 1024;
+    archive_limits.codec.max_seal_metadata_bytes = 256 * 1024;
+    archive_limits.codec.max_record_bytes = 128 * 1024;
+    archive_limits.codec.max_page_bytes = 512 * 1024;
+    Admitted {
+        spec: core::ResistanceNativeStudySpec {
+            plan: core::ResistanceBatchPlan {
+                base: serde_json::from_value(json!({"approachDistancePct":100,"minScore":1,"cooldownMinutes":0,"requireDivergence":false,
+                    "pivot":{"leftMinutes":1,"rightMinutes":1,"confirmationMinutes":1},"imbalance":{"timeframes":["15m"],"minWidthPercent":10000},
+                    "divergenceTimeframes":["1m"],"divergence":{"length":3,"leftBars":1,"rightBars":1,"maxLag":0,"minMultiplicity":1}})).unwrap(),
+                search: serde_json::from_value(json!({"minScore":[1,2,3]})).unwrap(),
+            },
+            options: core::ResistanceBatchOptions { run_id: format!("continuous/{}/{}", job.generation_id, job.study_id),
+                from_unix: from, to_unix: to, bootstrap: serde_json::from_value(json!({"kind":"causal_warmup","emission_floor":from})).unwrap() },
+            research: core::ResistanceResearchSpec { analytics: core::AnalyticsParams { cluster_enabled: false, ..Default::default() },
+                setup_maturity: 0.0, tp_levels: vec![1.0], sl_levels: vec![1.0], horizon_minutes: 1, min_closed_per_cell: 1, required_setup_count: 0 },
+            objective: core::ResistanceResearchObjective { observation_cutoff: Some(job.observation_cutoff), min_mean_expectancy: -2.0, ..Default::default() },
+            analytics_search: Default::default(), profile: core::ResistanceAdmittedFrequencyProfile { profile_id: job.slot_id.to_string(), min_setups_per_day: 0.0,
+                duration_seconds: (to - from) as u64, required_setup_count: Some(0) },
+            seed: 42, max_trials: 3, packet_size: 1, started_at_unix_ms: job.execution_started_at.timestamp_millis(),
+            deadline_unix_ms: job.research_deadline.unwrap().timestamp_millis(),
+        },
+        instruments: vec![core::StudyInstrument { exchange: "venue".into(), category: "linear".into(), symbol: "TEST".into() }],
+        bounds: ResistanceSnapshotBounds { through_unix: job.observation_cutoff, candles_from_unix: from.div_euclid(60)*60,
+            candles_to_unix: job.observation_cutoff, observation_cutoff: job.observation_cutoff },
+        limits, archive_root: std::env::temp_dir(), archive_limits,
+    }
+}
+
+async fn fixture(
+    pool: &PgPool,
+    seconds: i64,
+    mapper: fn(&ChainJob) -> Admitted,
+) -> (ChainJob, ContinuousRuntimeConfig, Value) {
+    let config = ContinuousRuntimeConfig::default();
+    let request = json!({"lookbackDays":600.0/86400.0,"minSetupsPerDay":[0],"minMeanExpectancy":-2.0,"adaptiveEnabled":true,
+        "study":{"algorithmId":"resistance_short","algorithmVersion":RESISTANCE_SHORT_ALGORITHM_VERSION,"maxTrials":3,"maxSeconds":seconds}});
+    setups_db::continuous::configure(pool, "admin", "resistance_short", &request, &[0.0])
+        .await
+        .unwrap();
+    setups_db::continuous::start(pool, "admin", "resistance_short")
+        .await
+        .unwrap();
+    let lease = db::claim_owner(pool, "native-fixture")
+        .await
+        .unwrap()
+        .unwrap();
+    let job = db::prepare_next(pool, &lease).await.unwrap().unwrap();
+    let admitted = mapper(&job);
+    // At least three complete 15m candles are required for imbalance readiness;
+    // this is real canonical prehistory, not a bypass of score completeness.
+    let first = admitted.bounds.candles_from_unix - 3600;
+    let bars: Vec<_> = (first..job.observation_cutoff)
+        .step_by(60)
+        .enumerate()
+        .map(|(i, open_time_unix)| core::ResistanceInputBar {
+            open_time_unix,
+            high: if i == 1 { "200" } else { "100" }.into(),
+            low: if i == 1 { "1" } else { "98" }.into(),
+            close: "100".into(),
+        })
+        .collect();
+    let candles = bars
+        .iter()
+        .filter(|b| b.open_time_unix >= admitted.bounds.candles_from_unix)
+        .map(|b| OhlcCandle {
+            open_time_unix: b.open_time_unix,
+            open: 100.0,
+            high: b.high.parse().unwrap(),
+            low: b.low.parse().unwrap(),
+            close: 100.0,
+        })
+        .collect();
+    let input = Arc::new(core::ResistanceStudyInput {
+        snapshot_hash: "frozen-native-exact-source".into(),
+        captured_at: "2026-12-04T00:00:00Z".into(),
+        instruments: vec![core::ResistanceInstrumentInput {
+            source: core::ResistanceSourceDescriptor {
+                instrument: admitted.instruments[0].clone(),
+                instrument_id: 7,
+                source: "saved-canonical-1m-v1".into(),
+                canonical_start_unix: first,
+                through_unix: job.observation_cutoff,
+                observation_cutoff: job.observation_cutoff,
+                read_epoch: "epoch-original".into(),
+                read_revision: "3".into(),
+            },
+            bars,
+            candles,
+        }],
+    });
+    let identity = admitted.identity(&job).unwrap();
+    frozen::persist(
+        frozen::Owner::Continuous {
+            pool,
+            job: &job,
+            max_runtime_bytes: config.max_runtime_bytes,
+            max_database_bytes: config.max_database_bytes,
+            admission: &config.replay_admission,
+        },
+        &identity,
+        &admitted.scope(),
+        input,
+        config.optimizer.max_snapshot_bytes,
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    (job, config, identity)
+}
+
+fn lost_ack(stage: &'static str) -> (Persistence, Arc<AtomicUsize>) {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let seen = calls.clone();
+    (
+        Persistence {
+            after_success: Some(Arc::new(move |operation| {
+                if operation == stage {
+                    seen.fetch_add(1, Ordering::SeqCst);
+                    return Err(setups_db::DbError::Sqlx(sqlx::Error::PoolTimedOut));
+                }
+                Ok(())
+            })),
+        },
+        calls,
+    )
+}
+
+async fn recover(pool: &PgPool, previous: &ChainJob) -> ChainJob {
+    db::release(pool, &previous.lease).await.unwrap();
+    let lease = db::claim_owner(pool, "native-recovered")
+        .await
+        .unwrap()
+        .unwrap();
+    db::recover_owner(pool, &lease).await.unwrap();
+    let same = recovery::active_job(pool, &lease).await.unwrap().unwrap();
+    assert_eq!(same.study_id, previous.study_id);
+    assert_eq!(same.generation_id, previous.generation_id);
+    assert_eq!(same.execution_started_at, previous.execution_started_at);
+    assert_eq!(same.research_deadline, previous.research_deadline);
+    assert_eq!(same.observation_cutoff, previous.observation_cutoff);
+    same
+}
+
+fn assert_policy_roundtrip(
+    value: &Value,
+    hash: &str,
+    cap: usize,
+) -> core::ResistanceNativeStudyOutcome {
+    assert_eq!(value["failurePolicy"], "continuous_setup_cap_infeasible");
+    assert_eq!(value["candidateSetupCap"], cap);
+    let outcome = serde_json::from_value::<SearchResult>(value.clone())
+        .unwrap()
+        .into_native(hash, cap)
+        .unwrap();
+    let encoded =
+        serde_json::to_value(SearchResult::from_native(outcome.clone(), hash.to_owned())).unwrap();
+    assert_eq!(
+        encoded, *value,
+        "native metadata and numerical values must survive unchanged"
+    );
+    assert_eq!(
+        serde_json::from_value::<SearchResult>(encoded)
+            .unwrap()
+            .into_native(hash, cap)
+            .unwrap(),
+        outcome
+    );
+    assert!(
+        serde_json::from_value::<SearchResult>(value.clone())
+            .unwrap()
+            .into_native(hash, cap + 1)
+            .is_err()
+    );
+    let mut strict = value.clone();
+    strict["failurePolicy"] = json!("fail_fast");
+    strict["candidateSetupCap"] = Value::Null;
+    assert!(
+        serde_json::from_value::<SearchResult>(strict)
+            .unwrap()
+            .into_native(hash, cap)
+            .is_err()
+    );
+    outcome
+}
+
+#[tokio::test]
+#[ignore = "requires isolated TEST_DATABASE_URL"]
+async fn native_continuous_search_replay_analytics_gate_resume_preserves_original_chain() {
+    super::super::persistence_tests::isolated(|pool| async move {
+        let (mut job, config, identity) = fixture(&pool, 120, admitted).await;
+        let cancel = CancellationToken::new(); let shutdown = CancellationToken::new();
+        let stale = job.clone();
+        // Both admission pauses leave this already-admitted full chain eligible.
+        setups_db::continuous::pause(&pool, "admin", "resistance_short").await.unwrap();
+        setups_db::continuous::maintenance::set_paused(&pool, "admin", true).await.unwrap();
+        for stage in ["native_initial_checkpoint", "native_checkpoint", "native_search", "native_replay", "native_gate"] {
+            let (fault, calls) = lost_ack(stage);
+            let error = run(&pool, &job, admitted(&job), "http://127.0.0.1:1", "unused", &config, &cancel, &shutdown, &fault).await.expect_err(stage);
+            assert_eq!(error.code, "persistence_unconfirmed", "{stage}: {}", error.message);
+            assert_eq!(calls.load(Ordering::SeqCst), 3);
+            let state = recovery::load(&pool, &job, &identity).await.unwrap();
+            assert!(state.snapshot_committed);
+            match stage {
+                "native_initial_checkpoint" => {
+                    assert_eq!(state.checkpoint_sequence, 1);
+                    assert!(state.search_result.is_none());
+                    assert!(!state.replay_committed);
+                    let saved: Value = serde_json::from_slice(state.checkpoint.as_ref().unwrap()).unwrap();
+                    assert_eq!(saved["failure_policy"], "continuous_setup_cap_infeasible");
+                    assert_eq!(saved["candidate_setup_cap"], config.optimizer.max_setups_per_candidate);
+                    assert_eq!(saved["progress"]["committed_trials"], 0);
+                    assert_eq!(saved["progress"]["committed_core_steps"], 0);
+                    assert!(saved["baseline"].is_null());
+                    assert!(saved["winner"].is_null());
+                },
+                "native_checkpoint" => {
+                    assert_eq!(state.checkpoint_sequence, 2, "genesis then first joined packet");
+                    assert!(state.search_result.is_none());
+                    let saved: Value = serde_json::from_slice(state.checkpoint.as_ref().unwrap()).unwrap();
+                    assert_eq!(saved["failure_policy"], "continuous_setup_cap_infeasible");
+                    assert_eq!(saved["candidate_setup_cap"], config.optimizer.max_setups_per_candidate);
+                },
+                "native_search" => {
+                    let result = state.search_result.as_ref().unwrap();
+                    assert!(result["best"].is_object(), "fixture needs a native winner: {result}");
+                    assert!(!state.replay_committed);
+                },
+                "native_replay" => {
+                    assert!(state.replay_committed); assert!(state.gate.is_none());
+                    let original: Value = sqlx::query_scalar("select setups from replay_runs where continuous_generation_id=$1").bind(job.generation_id).fetch_one(&pool).await.unwrap();
+                    sqlx::query("update replay_runs set setups='[]' where continuous_generation_id=$1").bind(job.generation_id).execute(&pool).await.unwrap();
+                    let error = run_admitted_chain(&pool, &job, admitted(&job), "http://127.0.0.1:1", "unused", &config, &cancel, &shutdown).await.unwrap_err();
+                    assert_eq!(error.code, "continuous_native_incompatible");
+                    assert!(error.message.contains("saved setup set differs"));
+                    sqlx::query("update replay_runs set setups=$2 where continuous_generation_id=$1").bind(job.generation_id).bind(original).execute(&pool).await.unwrap();
+                },
+                "native_gate" => assert!(state.gate.as_ref().unwrap().accepted),
+                _ => unreachable!(),
+            }
+            job = recover(&pool, &job).await;
+            assert_eq!(admitted(&job).identity(&job).unwrap(), identity);
+        }
+        let state = recovery::load(&pool, &job, &identity).await.unwrap();
+        let gate = state.gate.unwrap();
+        assert_eq!(gate.result["liveOrigin"], json!({"version":1,"capturedAt":"2026-12-04T00:00:00Z","seed":42}));
+        let search = state.search_result.as_ref().unwrap();
+        let outcome = assert_policy_roundtrip(search, identity["nativeStudySha256"].as_str().unwrap(), config.optimizer.max_setups_per_candidate);
+        assert!(!outcome.baseline_infeasible);
+        assert_eq!(outcome.progress.infeasible_trials, 0);
+        assert_eq!(gate.result["failurePolicy"], search["failurePolicy"]);
+        assert_eq!(gate.result["candidateSetupCap"], search["candidateSetupCap"]);
+        assert_eq!(gate.result["baselineInfeasible"], search["baselineInfeasible"]);
+        assert_eq!(search["nativeSpecSha256"], identity["nativeStudySha256"]);
+        assert_eq!(gate.result["studyHash"], search["studyHash"]);
+        assert_eq!(gate.result["inputHash"], search["inputHash"]);
+        assert_eq!(gate.result["analytics"]["analysisCoreSteps"], 0);
+        assert!(gate.result["analytics"]["rawSetupCount"].as_u64().unwrap() > 0);
+        assert_eq!(gate.result["analytics"]["winner"]["matrix"].as_array().unwrap().len(), 1);
+        assert!(!storage::finalize(&pool, &stale, &identity, &gate).await.unwrap());
+        // Recovery with a ready gate needs neither input nor market access.
+        run_admitted_chain(&pool, &job, admitted(&job), "http://127.0.0.1:1", "unused", &config, &cancel, &shutdown).await.unwrap();
+        assert!(storage::finalize(&pool, &stale, &identity, &gate).await.unwrap(), "an exact completed ACK is idempotent even with an old lease");
+        let row = sqlx::query("select status,accepted,result from continuous_generations where id=$1").bind(job.generation_id).fetch_one(&pool).await.unwrap();
+        assert_eq!(row.get::<String, _>("status"), "completed");
+        assert!(row.get::<bool, _>("accepted"));
+        assert_eq!(row.get::<Value, _>("result"), gate.result);
+        let handoff = sqlx::query("select status,error->>'code' code from adaptive_profile_handoffs where generation_id=$1").bind(job.generation_id).fetch_one(&pool).await.unwrap();
+        assert_eq!(handoff.get::<String, _>("status"), "blocked");
+        assert_eq!(handoff.get::<String, _>("code"), storage::HANDOFF_UNAVAILABLE);
+        assert_eq!(sqlx::query_scalar::<_, i64>("select count(*) from adaptive_profiles").fetch_one(&pool).await.unwrap(), 0);
+        assert_eq!(sqlx::query_scalar::<_, i64>("select count(*) from continuous_runtime_artifacts").fetch_one(&pool).await.unwrap(), 0);
+        assert_eq!(sqlx::query_scalar::<_, i64>("select count(*) from replay_runs where status='done' and algorithm_id='resistance_short'").fetch_one(&pool).await.unwrap(), 1);
+        assert_eq!(sqlx::query_scalar::<_, i64>("select count(*) from optimization_studies").fetch_one(&pool).await.unwrap(), 1);
+        assert!(db::prepare_next(&pool, &job.lease).await.unwrap().is_none());
+        db::release(&pool, &job.lease).await.unwrap();
+    }).await;
+}
+
+#[tokio::test]
+#[ignore = "requires isolated TEST_DATABASE_URL"]
+async fn native_continuous_all_infeasible_resumes_without_replay_or_replacing_prior_profile() {
+    fn infeasible_admitted(job: &ChainJob) -> Admitted {
+        let mut admitted = admitted(job);
+        admitted.spec.plan.search = serde_json::from_value(json!({"cooldownMinutes":[0]})).unwrap();
+        admitted.spec.analytics_search.insert(
+            "timeShiftMinutes".into(),
+            vec![json!(0), json!(1), json!(2)],
+        );
+        admitted
+    }
+    super::super::persistence_tests::isolated(|pool| async move {
+        let (mut job, mut config, identity) = fixture(&pool, 120, infeasible_admitted).await;
+        config.optimizer.max_setups_per_candidate = 1;
+        // A pre-existing accepted profile is independent of this new research.
+        let prior: i64 = sqlx::query_scalar("insert into continuous_generations(owner_id,algorithm_id,slot_id,config_revision,lease_token,spec,execution_started_at,observation_cutoff,status,phase,accepted,result) select owner_id,algorithm_id,slot_id,config_revision,lease_token,spec,execution_started_at,observation_cutoff,'completed','completed',true,'{\"fixture\":\"accepted-before-research\"}'::jsonb from continuous_generations where id=$1 returning id")
+            .bind(job.generation_id).fetch_one(&pool).await.unwrap();
+        sqlx::query("insert into adaptive_live_permissions(owner_id,algorithm_id,enabled) values('admin','resistance_short',true) on conflict do nothing").execute(&pool).await.unwrap();
+        sqlx::query("insert into adaptive_profiles(id,owner_id,algorithm_id,min_setups_per_day,control_revision,accepted_generation_id) values($1,'admin','resistance_short',0,7,$2)")
+            .bind(job.slot_id).bind(prior).execute(&pool).await.unwrap();
+        let profile: Value = sqlx::query_scalar("select to_jsonb(p) from adaptive_profiles p where id=$1").bind(job.slot_id).fetch_one(&pool).await.unwrap();
+        let cancel = CancellationToken::new(); let shutdown = CancellationToken::new();
+        for stage in ["native_checkpoint", "native_search"] {
+            let (fault, calls) = lost_ack(stage);
+            let error = run(&pool, &job, infeasible_admitted(&job), "http://127.0.0.1:1", "unused", &config, &cancel, &shutdown, &fault).await.expect_err(stage);
+            assert_eq!(error.code, "persistence_unconfirmed", "{stage}: {}", error.message);
+            assert_eq!(calls.load(Ordering::SeqCst), 3);
+            let state = recovery::load(&pool, &job, &identity).await.unwrap();
+            assert!(state.snapshot_committed);
+            assert!(!state.replay_committed);
+            if stage == "native_checkpoint" {
+                assert_eq!(state.checkpoint_sequence, 2);
+                let saved: Value = serde_json::from_slice(state.checkpoint.as_ref().unwrap()).unwrap();
+                assert_eq!(saved["failure_policy"], "continuous_setup_cap_infeasible");
+                assert_eq!(saved["candidate_setup_cap"], 1);
+                assert_eq!(saved["baseline_infeasible"], true);
+                assert!(saved["baseline"].is_null());
+                assert_eq!(saved["progress"]["committed_trials"], 1);
+                assert_eq!(saved["progress"]["infeasible_trials"], 1);
+                for record in saved["ledger"].as_array().unwrap() {
+                    for field in ["raw", "clustered", "eligible", "research_hash", "evaluation_hash"] {
+                        assert!(record.get(field).is_none(), "infeasible trials have no invented {field}");
+                    }
+                    assert_eq!(record["infeasible"]["observed_raw_at_least"], 2);
+                    assert_eq!(record["infeasible"]["allowed_raw"], 1);
+                }
+                // A changed runtime cap cannot reinterpret this saved frontier.
+                let mut changed = config.clone(); changed.optimizer.max_setups_per_candidate = 2;
+                let error = run_admitted_chain(&pool, &job, infeasible_admitted(&job), "http://127.0.0.1:1", "unused", &changed, &cancel, &shutdown).await.unwrap_err();
+                assert_eq!(error.code, "continuous_native_evaluation");
+            }
+            job = recover(&pool, &job).await;
+        }
+        let state = recovery::load(&pool, &job, &identity).await.unwrap();
+        let search = state.search_result.as_ref().unwrap();
+        let outcome = assert_policy_roundtrip(search, identity["nativeStudySha256"].as_str().unwrap(), 1);
+        assert!(outcome.baseline_infeasible);
+        assert!(outcome.baseline.is_none());
+        assert!(outcome.best.is_none());
+        assert_eq!(outcome.progress.committed_trials, 3);
+        assert_eq!(outcome.progress.infeasible_trials, 3);
+        assert_eq!(outcome.progress.scorable_trials, 0);
+        assert_eq!(outcome.progress.best_score, None);
+        let event = outcome.progress.last_infeasible.unwrap();
+        assert_eq!(event.allowed_raw, 1);
+        assert_eq!(event.observed_raw_at_least, 2);
+        run_admitted_chain(&pool, &job, infeasible_admitted(&job), "http://127.0.0.1:1", "unused", &config, &cancel, &shutdown).await.unwrap();
+        let row = sqlx::query("select status,accepted,result from continuous_generations where id=$1").bind(job.generation_id).fetch_one(&pool).await.unwrap();
+        assert_eq!(row.get::<String, _>("status"), "completed");
+        assert!(!row.get::<bool, _>("accepted"));
+        let gate: Value = row.get("result");
+        assert_eq!(gate["reason"], "no_winner");
+        assert!(gate["best"].is_null());
+        assert!(gate.get("analytics").is_none());
+        assert_eq!(gate["failurePolicy"], search["failurePolicy"]);
+        assert_eq!(gate["candidateSetupCap"], 1);
+        assert_eq!(gate["baselineInfeasible"], true);
+        assert_eq!(gate["progress"], search["progress"]);
+        assert_eq!(gate["terminationReason"], search["reason"]);
+        assert_eq!(gate["liveOrigin"], json!({"version":1,"capturedAt":"2026-12-04T00:00:00Z","seed":42}));
+        assert_eq!(sqlx::query_scalar::<_, i64>("select count(*) from replay_runs where continuous_generation_id=$1").bind(job.generation_id).fetch_one(&pool).await.unwrap(), 0);
+        assert_eq!(sqlx::query_scalar::<_, i64>("select count(*) from adaptive_profile_handoffs where generation_id=$1").bind(job.generation_id).fetch_one(&pool).await.unwrap(), 0);
+        assert_eq!(sqlx::query_scalar::<_, Value>("select to_jsonb(p) from adaptive_profiles p where id=$1").bind(job.slot_id).fetch_one(&pool).await.unwrap(), profile);
+        assert_eq!(sqlx::query_scalar::<_, i64>("select count(*) from continuous_runtime_artifacts").fetch_one(&pool).await.unwrap(), 0);
+        db::release(&pool, &job.lease).await.unwrap();
+    }).await;
+}
+
+#[tokio::test]
+#[ignore = "requires isolated TEST_DATABASE_URL"]
+async fn native_continuous_shutdown_deadline_and_stop_fence_are_not_new_admission() {
+    super::super::persistence_tests::isolated(|pool| async move {
+        let (job, config, identity) = fixture(&pool, 120, admitted).await;
+        let cancelled = CancellationToken::new();
+        let shutdown = CancellationToken::new();
+        shutdown.cancel();
+        assert_eq!(
+            run_admitted_chain(
+                &pool,
+                &job,
+                admitted(&job),
+                "http://127.0.0.1:1",
+                "unused",
+                &config,
+                &cancelled,
+                &shutdown
+            )
+            .await
+            .unwrap_err()
+            .code,
+            "chain_suspended"
+        );
+        let mut changed = admitted(&job);
+        changed.spec.deadline_unix_ms += 1;
+        assert!(changed.identity(&job).is_err());
+        let mut changed = admitted(&job);
+        changed.spec.plan.base.min_score += 1;
+        let wrong_identity = changed.identity(&job).unwrap();
+        assert!(
+            recovery::load(&pool, &job, &wrong_identity).await.is_err(),
+            "typed spec hash is bound before any checkpoint"
+        );
+        setups_db::continuous::stop(&pool, "admin", "resistance_short")
+            .await
+            .unwrap();
+        assert!(!db::current(&pool, &job).await.unwrap());
+        assert!(
+            run_admitted_chain(
+                &pool,
+                &job,
+                admitted(&job),
+                "http://127.0.0.1:1",
+                "unused",
+                &config,
+                &cancelled,
+                &CancellationToken::new()
+            )
+            .await
+            .is_err()
+        );
+        let gate = recovery::Gate {
+            result: json!({"format":storage::FORMAT,"best":null}),
+            accepted: false,
+            mean: None,
+            selected: None,
+        };
+        assert!(
+            !storage::finalize(&pool, &job, &identity, &gate)
+                .await
+                .unwrap()
+        );
+        db::drain_stops(&pool, &job.lease).await.unwrap();
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("select count(*) from continuous_runtime_artifacts")
+                .fetch_one(&pool)
+                .await
+                .unwrap(),
+            0
+        );
+        db::release(&pool, &job.lease).await.unwrap();
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "requires isolated TEST_DATABASE_URL"]
+async fn native_continuous_expired_original_deadline_retains_incumbent_and_finishes_post_chain() {
+    super::super::persistence_tests::isolated(|pool| async move {
+        let (job, config, _) = fixture(&pool, 1, admitted).await;
+        let cancel = CancellationToken::new();
+        let shutdown = CancellationToken::new();
+        let (fault, _) = lost_ack("native_checkpoint");
+        let error = run(
+            &pool,
+            &job,
+            admitted(&job),
+            "http://127.0.0.1:1",
+            "unused",
+            &config,
+            &cancel,
+            &shutdown,
+            &fault,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code, "persistence_unconfirmed");
+        let delay = job
+            .research_deadline
+            .unwrap()
+            .signed_duration_since(chrono::Utc::now())
+            .to_std()
+            .unwrap_or_default()
+            + Duration::from_millis(30);
+        tokio::time::sleep(delay).await;
+        let resumed = recover(&pool, &job).await;
+        run_admitted_chain(
+            &pool,
+            &resumed,
+            admitted(&resumed),
+            "http://127.0.0.1:1",
+            "unused",
+            &config,
+            &cancel,
+            &shutdown,
+        )
+        .await
+        .unwrap();
+        let result: Value =
+            sqlx::query_scalar("select result from optimization_studies where id=$1")
+                .bind(job.study_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(result["reason"], "time_budget");
+        assert_eq!(result["progress"]["committed_trials"], 1);
+        assert!(result["best"].is_object());
+        let row = sqlx::query(
+            "select status,accepted,research_deadline from continuous_generations where id=$1",
+        )
+        .bind(job.generation_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(row.get::<String, _>("status"), "completed");
+        assert!(row.get::<bool, _>("accepted"));
+        assert_eq!(
+            row.get::<Option<chrono::DateTime<chrono::Utc>>, _>("research_deadline"),
+            job.research_deadline
+        );
+        db::release(&pool, &resumed.lease).await.unwrap();
+    })
+    .await;
+}
