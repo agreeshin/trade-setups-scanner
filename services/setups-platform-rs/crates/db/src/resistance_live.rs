@@ -9,6 +9,8 @@ use setups_domain::{ResistanceShortParams, resistance::RESISTANCE_SHORT_ALGORITH
 use sha2::{Digest, Sha256};
 use sqlx::{PgPool, Postgres, Row, Transaction, postgres::PgRow};
 
+pub mod fixed;
+
 pub const MAX_CHECKPOINT_BYTES: usize = 32 * 1024 * 1024;
 const MAX_IDENTITY_BYTES: usize = 16 * 1024;
 const STORAGE_LOCK: i64 = 72_423_446;

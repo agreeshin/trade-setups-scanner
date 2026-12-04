@@ -5,7 +5,7 @@ use sqlx::{
     postgres::{PgConnectOptions, PgPoolOptions},
 };
 
-fn detector(consumer: &str, snapshot: &str) -> ResistanceShortDetector {
+pub(super) fn detector(consumer: &str, snapshot: &str) -> ResistanceShortDetector {
     let identity = serde_json::from_value(json!({"consumer":consumer,"source":{
         "venue":"bybit","instrument":"TEST","source":"canonical-1m",
         "snapshot":snapshot,"timeframe":{"kind":"fixed","seconds":60,"alignment_offset_seconds":0},"canonical_start":0
@@ -43,7 +43,7 @@ fn capture(detector: &ResistanceShortDetector, generation: i64) -> PreparedState
     .unwrap()
 }
 
-async fn isolated<F, Fut>(test: F)
+pub(super) async fn isolated<F, Fut>(test: F)
 where
     F: FnOnce(PgPool) -> Fut + Send + 'static,
     Fut: std::future::Future<Output = ()> + Send + 'static,
