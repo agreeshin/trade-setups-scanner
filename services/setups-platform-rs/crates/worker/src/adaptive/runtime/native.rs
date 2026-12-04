@@ -52,8 +52,8 @@ impl Active {
             self.blocked_pending = count;
             lifecycle::emit(
                 if count > 0 { Level::Warn } else { Level::Info },
-                "native_adaptive_handoff_blocked",
-                json!({"pending_profiles":count,"admission_enabled":false}),
+                "native_adaptive_pending_waiting",
+                json!({"pending_profiles":count,"claim_policy":"shared_paid_lane","public_admission_enabled":false}),
             );
         }
     }

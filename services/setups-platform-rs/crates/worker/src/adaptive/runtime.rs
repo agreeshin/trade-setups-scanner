@@ -21,6 +21,7 @@ mod caption;
 mod enrichment;
 mod diagnostics;
 mod supervision;
+mod admission;
 pub(super) mod native;
 use setups_db::diagnostics::{self as lifecycle,Level};
 use profile::{LiveProfile,RecommendationEnvelope};
@@ -132,13 +133,13 @@ impl AdaptiveLiveRuntime {
     pub fn retained_history_bytes(&self)->usize {self.state.retained_history_bytes()}
     pub fn retained_profile_bytes(&self)->usize {self.state.retained_profile_bytes()}
     pub fn preparation_status(&self)->Value {self.preparation.status()}
-    async fn native_active_tick(&mut self,pool:&PgPool,data_pool:&PgPool,client:&MarketDataClient,catalog:Option<&[CatalogInstrument]>,target:i64,stopped:&AtomicBool)->Result<(),WorkerError> {
+    async fn native_active_tick(&mut self,pool:&PgPool,data_pool:&PgPool,client:&MarketDataClient,projected:Option<live::resistance::SlotProjections>,catalog:Option<&[CatalogInstrument]>,target:i64,stopped:&AtomicBool)->Result<(),WorkerError> {
         if stopped.load(Ordering::SeqCst) {return Ok(());}
-        let cohort=live::resistance::slot_projections(pool,continuous::ADMIN_OWNER).await?;
+        let cohort=match projected {Some(cohort)=>cohort,None=>live::resistance::slot_projections(pool,continuous::ADMIN_OWNER).await?};
         let blocked=cohort.pending.iter().filter(|candidate|self.warmup.as_ref().is_none_or(|owner|
             owner.native.is_none() || owner.lease.slot_id!=candidate.profile.slot.slot_id || owner.lease.generation_id!=candidate.profile.slot.generation_id)).count();
         self.native.block_pending(blocked);
-        drop(cohort.pending); // No native claim, retry debit or promotion in this slice.
+        drop(cohort.pending); // Shared refresh owns claims; active IO never does.
         let listed;
         let catalog=match catalog {
             Some(catalog)=>catalog,
@@ -240,7 +241,7 @@ impl AdaptiveLiveRuntime {
         if total>self.state.limits.max_history_bytes {return Err(invalid("complete pending universe plus staging exceeds history byte admission budget"));}
         Ok(())
     }
-    async fn refresh_warmup(&mut self,pool:&PgPool,data_pool:&PgPool,pending:Vec<live::PendingAdaptiveSlot>,catalog:&[CatalogInstrument],active:&[SymbolPlan],slots:&[Arc<ActiveAdaptiveSlot>],target:i64)->Result<(),WorkerError> {
+    async fn refresh_warmup(&mut self,pool:&PgPool,data_pool:&PgPool,pending:Vec<live::PendingAdaptiveSlot>,native_pending:Option<Vec<live::resistance::PendingSlotProjection>>,catalog:&[CatalogInstrument],active:&[SymbolPlan],slots:&[Arc<ActiveAdaptiveSlot>],target:i64,stopped:&AtomicBool)->Result<(),WorkerError> {
         if let Some(owner)=self.warmup.as_ref().filter(|owner|owner.native.is_some()) {
             owner.supervisor.permit().check()?;
             if live::resistance::pending_lease_current(pool,&owner.lease).await.map_err(|error|shared_control("native_pending_fence",error))? {return Ok(());}
@@ -278,11 +279,25 @@ impl AdaptiveLiveRuntime {
             live::release_pending_warmup(pool,&warmup.lease).await.map_err(|e|shared_control("cohort_release",e))?;
             self.discard_warmup("cohort_or_candidate_changed").await?;
         }
-        if pending.is_empty() {self.admission_wait_reported=false;return Ok(());}
-        for offset in 0..pending.len() {
-            let index=(self.next_pending+offset)%pending.len();
-            let mut candidate=pending[index].clone();
+        if stopped.load(Ordering::SeqCst) {return Ok(());}
+        let native_pending=match native_pending {Some(candidates)=>candidates,None=>Self::native_pending_candidates(pool).await?};
+        let mut pending=admission::pending_candidates(pending,native_pending)?;
+        let pending_count=pending.len();
+        if pending_count==0 {self.admission_wait_reported=false;return Ok(());}
+        for offset in 0..pending_count {
+            if stopped.load(Ordering::SeqCst) {return Ok(());}
+            let index=admission::candidate_index(self.next_pending,offset,pending_count);
+            let mut candidate=pending[index].claim_metadata();
             let Some(lease)=live::claim_pending_warmup_at(pool,&candidate,&self.worker,target).await.map_err(|e|shared_control("claim",e))? else {continue;};
+            // Only a paid grant advances the single shared rotor.
+            self.next_pending=(index+1)%pending_count;self.admission_wait_reported=false;
+            if stopped.load(Ordering::SeqCst) {
+                live::release_pending_warmup(pool,&lease).await.map_err(|error|shared_control("unadopted_claim_release",error))?;return Ok(());
+            }
+            if let admission::PendingCandidate::Native(native)=pending.swap_remove(index) {
+                drop(candidate);
+                return self.adopt_new_native_claim(pool,native,&lease,stopped).await;
+            }
             let mut supervisor=match supervision::Supervisor::start(pool,&lease) {
                 Ok(supervisor)=>supervisor,
                 Err(error)=>{
@@ -293,8 +308,6 @@ impl AdaptiveLiveRuntime {
             };
             // The claim, not the pre-claim pending DTO, owns the stable anchor.
             candidate.profile.live_initialization=Some(lease.initialization.clone());
-            self.next_pending=(index+1)%pending.len();
-            self.admission_wait_reported=false;
             let started=Instant::now();
             let mut fields=live::warmup_diagnostic_fields(&lease);
             fields["study_id"]=candidate.profile.study_id.into();fields["stage"]="plan_build".into();
@@ -331,7 +344,7 @@ impl AdaptiveLiveRuntime {
         if self.warmup.is_none() && !self.admission_wait_reported {
             self.admission_wait_reported=true;
             lifecycle::emit(Level::Info,"adaptive_warmup_waiting",json!({"runtime_instance":self.worker,"stage":"admission",
-                "outcome":"no_candidate_claimed","pending_candidates":pending.len()}));
+                "outcome":"no_candidate_claimed","pending_candidates":pending_count}));
         }
         Ok(())
     }
@@ -555,19 +568,25 @@ impl AdaptiveLiveRuntime {
         trace.enter("projection");
         let slots:Vec<_>=continuous::active_adaptive_slots(pool,continuous::ADMIN_OWNER).await.map_err(|e|shared_control("active_projection",e))?.into_iter().map(Arc::new).collect();
         let pending=live::pending_adaptive_slots(pool,continuous::ADMIN_OWNER).await.map_err(|e|shared_control("pending_projection",e))?;
-        if slots.is_empty() && pending.is_empty() && self.warmup.as_ref().is_none_or(|owner|owner.native.is_none()) {
+        // An empty legacy projection does not mean no typed native candidate.
+        let mut native_cohort=if slots.is_empty() && pending.is_empty() && self.warmup.as_ref().is_none_or(|owner|owner.native.is_none()) {
+            Some(live::resistance::slot_projections(pool,continuous::ADMIN_OWNER).await.map_err(|error|shared_control("native_pending_projection",error))?)
+        } else {None};
+        let native_pending=native_cohort.as_mut().map(|cohort|std::mem::take(&mut cohort.pending));
+        if slots.is_empty() && pending.is_empty() && native_pending.as_ref().is_some_and(Vec::is_empty) && self.warmup.as_ref().is_none_or(|owner|owner.native.is_none()) {
             self.discard_warmup("no_enabled_profiles").await?;self.state.clear();self.preparation.clear();self.admission_wait_reported=false;
             continuous::profiles::acknowledge_stops(pool,continuous::ADMIN_OWNER).await.map_err(|e|shared_control("stop_ack",e))?;
             trace.enter("native_active");
-            self.native_active_tick(pool,data_pool,client,None,target,stopped).await.map_err(|e|shared_control("native_active",e))?;
+            self.native_active_tick(pool,data_pool,client,native_cohort.take(),None,target,stopped).await.map_err(|e|shared_control("native_active",e))?;
             return Ok(());
         }
+        drop(native_cohort); // Do not retain native incumbent bodies across legacy work.
         trace.enter("catalog");
         let catalog=client.instruments().await.map_err(|e|invalid(&e.to_string()))?;
         trace.enter("plan_refresh");
         self.check_supervision()?;
         let active=self.active_plans(data_pool,&slots,&catalog).await.map_err(|e|shared_control("incumbent_plan",e))?;
-        self.refresh_warmup(pool,data_pool,pending,&catalog,&active,&slots,target).await?;
+        self.refresh_warmup(pool,data_pool,pending,native_pending,&catalog,&active,&slots,target,stopped).await?;
         let mut wanted:BTreeMap<String,BTreeSet<String>>=BTreeMap::new();
         for plan in active.iter().chain(self.warmup.iter().flat_map(|w|w.plans.iter())) {
             wanted.entry(plan.epoch.clone()).or_default().extend(plan.specs.iter().map(ProfileSpec::key));
@@ -691,7 +710,7 @@ impl AdaptiveLiveRuntime {
         self.native_pending_tick(data_pool,client,&catalog,target,stopped).await?;
         // Native incumbent errors remain shared control for every candidate.
         trace.enter("native_active");
-        self.native_active_tick(pool,data_pool,client,Some(&catalog),target,stopped).await.map_err(|e|shared_control("native_active",e))?;
+        self.native_active_tick(pool,data_pool,client,None,Some(&catalog),target,stopped).await.map_err(|e|shared_control("native_active",e))?;
         Ok(())
     }
     async fn hot_tail(&mut self,pool:&PgPool,client:&MarketDataClient,plans:&[SymbolPlan],target:i64,stopped:&AtomicBool)->Result<(),WorkerError> {
