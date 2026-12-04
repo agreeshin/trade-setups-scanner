@@ -1008,7 +1008,8 @@ async fn compute(
         tokio::task::yield_now().await;
     }
     let actual_counts=aggregate.value();
-    let presentation=match crate::study_presentation::original(&state.pool,&job.owner,job.study,&source).await {
+    let original_source=super::model::OriginalSource::from(&source);
+    let presentation=match crate::study_presentation::original(&state.pool,&job.owner,job.study,&original_source).await {
         Ok((original,observed,_))=>{
             let include_gate=source.objective.trend_mode.is_mean() && source.objective.forecast.is_none();
             let actual=days.iter().filter_map(|(&day,a)| {
@@ -1019,7 +1020,7 @@ async fn compute(
                 date:setups_domain::expectancy::utc_date(day).map_err(|_|"study_actual_daily_invalid")?,sum_r:a.sum,
                 mean_r:if a.tp+a.sl>0{Some(a.sum/(a.tp+a.sl) as f64)}else{None},closed_count:a.tp+a.sl,tp_count:a.tp,sl_count:a.sl})).collect::<Result<Vec<_>,&'static str>>()?;
             Some(crate::study_presentation::render_owned(&state.pool,||crate::study_presentation::prepare(
-                &job.owner,job.study,&source,&original,observed,&actual,actual_observed,job.cutoff,Some(job.revision),Some(&actual_counts))).await?)
+                &job.owner,job.study,&original_source,&original,observed,&actual,actual_observed,job.cutoff,Some(job.revision),Some(&actual_counts))).await?)
         },
         // Expected legacy absence keeps the original post-only diagnostics
         // usable. Corruption/transient storage failures never count as absence.
@@ -1027,7 +1028,7 @@ async fn compute(
         Err(code)=>return Err(code),
     };
     let daily=days.into_iter().map(|(day,a)|json!({"dayUnix":day,"plotAtUnix":(day as f64).max(source.start_unix).min(job.cutoff as f64),"meanR":a.value()["meanR"],"closedCount":a.tp+a.sl,"tpCount":a.tp,"slCount":a.sl})).collect();
-    let mut report = chart(&source, job.cutoff, daily);
+    let mut report = chart(&original_source, job.cutoff, daily);
     let expected_minutes = ((job.cutoff - first_open).max(0)
         / 60) as u64
         * source.instruments.len() as u64;
@@ -1055,6 +1056,16 @@ mod tests {
             "direction":"short","analytics":{"clusterEnabled":true,"clusterGapMinutes":1,"timeShiftMinutes":1,"priceChangePct":null,"setupMaturity":0.0,"horizonMinutes":10},
             "tpPct":10.0,"slPct":10.0,"continuous":true,"objective":{"version":1,"trendMode":"mean","trendBendDays":"linear","trendBlendLambda":0.5},
             "originalEndpoint":{},"sourceArtifactId":null,"artifact":null,"sourceIdentity":"fixture"})).unwrap()
+    }
+    #[test]
+    fn original_view_adapter_preserves_legacy_executable_source_bytes() {
+        let source=source();let before=serde_json::to_vec(&source).unwrap();
+        let original=super::super::model::OriginalSource::from(&source);
+        assert_eq!(serde_json::to_vec(&source).unwrap(),before);
+        assert!(original.native_params.is_none());
+        assert_eq!(original.objective,source.objective);
+        assert_eq!(original.original_endpoint,source.original_endpoint);
+        assert_eq!(original.display_start().unwrap(),source.replay_start().unwrap());
     }
     fn setup(close: i64) -> AnalyticsSetup {
         AnalyticsSetup {
@@ -1161,8 +1172,9 @@ mod tests {
     #[test]
     fn no_original_chart_does_not_remove_factual_points() {
         let source = source();
+        let original_source = super::super::model::OriginalSource::from(&source);
         let report = chart(
-            &source,
+            &original_source,
             240,
             vec![json!({"dayUnix":0,"plotAtUnix":source.start_unix,"meanR":1.0})],
         );

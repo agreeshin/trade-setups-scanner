@@ -8,6 +8,9 @@ use setups_domain::{
 use setups_optimizer::{EffectiveAnalytics, StudyBest, StudyInstrument, StudyRequest};
 use sqlx::{PgPool, Row};
 
+#[path = "native_original.rs"]
+pub(crate) mod native_original;
+
 pub const MAX_CANDLES: i64 = 200_000;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -33,12 +36,84 @@ pub struct Source {
     pub selection_from_open_unix: i64,
 }
 
+/// Saved presentation facts only. Never serialized as an executable actual job.
+/// The request owns this bounded metadata/artifact until render or read completes.
+#[derive(Debug, Clone)]
+pub(crate) struct OriginalSource {
+    pub algorithm_id: String,
+    pub algorithm_version: String,
+    pub start_unix: f64,
+    pub execution_started_at: DateTime<Utc>,
+    pub research_period_end_unix: Option<i64>,
+    pub direction: setups_analytics::TradeDirection,
+    pub analytics: EffectiveAnalytics,
+    pub tp_pct: f64,
+    pub sl_pct: f64,
+    pub objective: ExpectancyObjective,
+    pub original_endpoint: Value,
+    pub source_artifact_id: Option<i64>,
+    pub artifact: Option<ExpectancyArtifact>,
+    pub source_identity: String,
+    pub native_params: Option<setups_domain::resistance::ResistanceShortParams>,
+    pub model_unavailable: Option<&'static str>,
+}
+
+impl From<&Source> for OriginalSource {
+    fn from(source: &Source) -> Self {
+        Self {
+            algorithm_id: source.algorithm_id.clone(),
+            algorithm_version: source.algorithm_version.clone(),
+            start_unix: source.start_unix,
+            execution_started_at: source.execution_started_at,
+            research_period_end_unix: source.research_period_end_unix,
+            direction: source.direction,
+            analytics: source.analytics.clone(),
+            tp_pct: source.tp_pct,
+            sl_pct: source.sl_pct,
+            objective: source.objective,
+            original_endpoint: source.original_endpoint.clone(),
+            source_artifact_id: source.source_artifact_id,
+            artifact: source.artifact.clone(),
+            source_identity: source.source_identity.clone(),
+            native_params: None,
+            model_unavailable: None,
+        }
+    }
+}
+
+impl OriginalSource {
+    pub fn display_start(&self) -> Result<DateTime<Utc>, &'static str> {
+        match self.research_period_end_unix {
+            Some(end) => DateTime::from_timestamp(end, 0).ok_or("study_period_unavailable"),
+            None => Ok(self.execution_started_at),
+        }
+    }
+}
+
+async fn native_study(pool: &PgPool, study: i64, owner: &str) -> Result<bool, &'static str> {
+    sqlx::query_scalar("select algorithm_id='resistance_short' or coalesce(spec->>'algorithmId'='resistance_short',false) from optimization_studies where id=$1 and owner_id=$2")
+        .bind(study).bind(owner).fetch_optional(pool).await
+        .map_err(|_| "study_actual_storage_unavailable")?.ok_or("study_not_found")
+}
+
+pub(crate) async fn original_view(
+    pool: &PgPool, study: i64, owner: &str,
+) -> Result<OriginalSource, &'static str> {
+    if native_study(pool, study, owner).await? {
+        return native_original::load(pool, study, owner).await;
+    }
+    Ok(OriginalSource::from(&original_source(pool, study, owner).await?))
+}
+
 pub async fn source(
     pool: &PgPool,
     study: i64,
     owner: &str,
     cutoff: i64,
 ) -> Result<Source, &'static str> {
+    if native_study(pool, study, owner).await? {
+        return Err("study_actual_native_refresh_unsupported");
+    }
     load_source(pool, study, owner, cutoff, true).await
 }
 
@@ -217,22 +292,31 @@ async fn load_source(
 }
 
 pub(crate) fn source_objective(spec: &StudyRequest) -> Result<ExpectancyObjective, &'static str> {
+    saved_objective(spec.trend_mode, spec.trend_bend_days, spec.trend_blend_lambda, spec.forecast)
+}
+
+pub(crate) fn saved_objective(
+    trend_mode: setups_domain::trend::TrendMode,
+    trend_bend_days: setups_domain::trend::TrendBendDays,
+    trend_blend_lambda: setups_domain::trend::TrendBlendLambda,
+    forecast: Option<setups_domain::forecast::ForecastRecipe>,
+) -> Result<ExpectancyObjective, &'static str> {
     // Same method dispatch as optimizer::trend::effective_bend: the legacy
     // spec bend is inactive for explicit recipes. Never rewrite the saved spec.
-    let bend = match spec.forecast {
+    let bend = match forecast {
         Some(setups_domain::forecast::ForecastRecipe::TrendSumR { .. }) => return Err("unsupported_study_forecast"),
         Some(setups_domain::forecast::ForecastRecipe::Trend { bend_days, .. }) => bend_days,
         Some(setups_domain::forecast::ForecastRecipe::DecayedProbability { .. }) => {
             setups_domain::trend::TrendBendDays::Linear
         }
-        None => spec.trend_bend_days,
+        None => trend_bend_days,
     };
     let objective = ExpectancyObjective {
         version: 1,
-        trend_mode: spec.trend_mode,
+        trend_mode,
         trend_bend_days: bend,
-        trend_blend_lambda: spec.trend_blend_lambda,
-        forecast: spec.forecast,
+        trend_blend_lambda,
+        forecast,
     };
     objective
         .validate()
@@ -282,8 +366,8 @@ impl Source {
     }
 }
 
-pub fn chart(source: &Source, cutoff: i64, actual: Vec<Value>) -> Value {
-    let unavailable = json!({"status":"unavailable","reason":"original_series_unavailable"});
+pub fn chart(source: &OriginalSource, cutoff: i64, actual: Vec<Value>) -> Value {
+    let unavailable = json!({"status":"unavailable","reason":source.model_unavailable.unwrap_or("original_series_unavailable")});
     let mut report = json!({"sourceArtifactId":source.source_artifact_id,"retrospective":true,"executionStartedAt":source.execution_started_at,"observedThroughUnix":cutoff,
         "actual":{"daily":actual},"historical":{"availability":unavailable,"daily":[]},"originalObjective":source.objective,"originalEndpoint":source.original_endpoint,
         "projection":{"availability":unavailable,"method":null,"points":[],"fittedOnPostStudyData":false}});

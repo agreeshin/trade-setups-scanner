@@ -201,6 +201,48 @@ async fn private_native_manual_actual_caller_lifecycle_confirmed_progress_and_co
         assert_eq!(status,"completed");assert_eq!(result["reason"],"trial_budget");assert!(result["best"].is_object());
         assert_eq!(progress["evaluatedCandidates"],3);assert_eq!(progress["phase"],"cleanup");
         assert_eq!(sqlx::query_scalar::<_,String>("select md5(spec::text) from optimization_studies where id=$1").bind(job.study.id).fetch_one(&pool).await.unwrap(),original_spec);
+        // The real actual caller already published the terminal native winner
+        // and original archive. Viewing must use that saved pair/science and
+        // must not make native post-study execution eligible or queue a job.
+        let(saved_spec,saved_archive,identity):(serde_json::Value,serde_json::Value,String)=sqlx::query_as("select s.spec,o.source,md5(s.spec::text||coalesce(s.result::text,'null')) from optimization_studies s join study_manual_original_outcomes o on o.study_id=s.id and o.owner_id=s.owner_id where s.id=$1")
+            .bind(job.study.id).fetch_one(&pool).await.unwrap();
+        let frozen_before:(String,String,String)=sqlx::query_as("select md5(s.spec::text||coalesce(s.result::text,'null')),o.source_key,o.payload_sha256 from optimization_studies s join study_manual_original_outcomes o on o.study_id=s.id and o.owner_id=s.owner_id where s.id=$1")
+            .bind(job.study.id).fetch_one(&pool).await.unwrap();
+        let jobs_before:(i64,i64)=sqlx::query_as("select (select count(*) from study_actualizations),(select count(*) from replay_batches)").fetch_one(&pool).await.unwrap();
+        let original_view=crate::study_actual::model::original_view(&pool,job.study.id,&job.study.owner_id).await.unwrap();
+        assert_eq!(original_view.source_identity,identity);
+        assert_eq!(original_view.tp_pct,saved_archive["tpPct"].as_f64().unwrap());
+        assert_eq!(original_view.sl_pct,saved_archive["slPct"].as_f64().unwrap());
+        assert_eq!(original_view.research_period_end_unix,saved_spec["toUnix"].as_i64());
+        let selected=result["best"]["matrix"].as_array().unwrap().iter().find(|c|c["tpPct"]==saved_archive["tpPct"]&&c["slPct"]==saved_archive["slPct"]).unwrap();
+        let selected_mean=selected["meanRiskExpectancy"].as_f64().or_else(||selected["riskExpectancy"].as_f64().filter(|_|original_view.objective.trend_mode.is_mean())).unwrap();
+        let native_params: setups_domain::resistance::ResistanceShortParams=serde_json::from_value(result["best"]["params"].clone()).unwrap();
+        assert_eq!(original_view.native_params.as_ref(),Some(&native_params));
+        let artifact=original_view.artifact.as_ref().expect("supported mean fixture keeps original model ready");
+        assert_eq!(artifact.source.provenance.observation_cutoff,saved_archive["observationCutoff"].as_i64().unwrap());
+        assert_eq!(artifact.selected_cell.as_ref().unwrap().raw_r.as_ref(),Some(&selected_mean));
+        let saved_weights=artifact.daily.as_ref().unwrap().iter().map(|p|json!({"dayStartUnix":p.day_start_unix,"rowCount":p.row_count,"tpCount":p.tp_count,"slCount":p.sl_count,"meanR":p.mean_r})).collect::<Vec<_>>();
+        assert_eq!(json!(saved_weights),saved_archive["modelDaily"],"preserve exact native scientific weights, including non-closed rows");
+        crate::study_presentation::initialize_study(&pool,&job.study.owner_id,job.study.id,&identity).await.unwrap();
+        let presentation=setups_db::study_presentation::summary(&pool,&job.study.owner_id,job.study.id).await.unwrap();
+        assert_eq!(presentation["status"],"available","{presentation}");
+        assert_eq!(presentation["snapshot"]["source"],"initial");
+        for field in ["tpPct","slPct","observationCutoff"] {assert_eq!(presentation["snapshot"][field],saved_archive[field]);}
+        for field in ["closedCount","tpCount","slCount"] {assert_eq!(presentation["snapshot"][field],selected[field]);}
+        assert_eq!(presentation["snapshot"]["meanR"].as_f64(),Some(selected_mean));
+        assert_eq!(presentation["snapshot"]["selectedObjectiveR"],selected["riskExpectancy"]);
+        assert_eq!(crate::study_actual::model::source(&pool,job.study.id,&job.study.owner_id,3180).await.unwrap_err(),"study_actual_native_refresh_unsupported");
+        for zone in ["UTC","Europe/Moscow"] {
+            let display=crate::study_actual::display::detail(&pool,&job.study.owner_id,job.study.id,zone).await.unwrap();
+            assert_eq!(display["eligibility"],json!({"eligible":false,"reason":"study_actual_native_refresh_unsupported"}));
+            assert_eq!(display["originalReport"]["display"]["historical"]["availability"]["status"],"available");
+            assert_eq!(display["originalReport"]["projection"]["availability"]["status"],"available");
+            assert_eq!(display["originalReport"]["originalEndpoint"]["meanR"]["value"].as_f64(),Some(selected_mean));
+        }
+        let frozen_after:(String,String,String)=sqlx::query_as("select md5(s.spec::text||coalesce(s.result::text,'null')),o.source_key,o.payload_sha256 from optimization_studies s join study_manual_original_outcomes o on o.study_id=s.id and o.owner_id=s.owner_id where s.id=$1")
+            .bind(job.study.id).fetch_one(&pool).await.unwrap();
+        assert_eq!(frozen_after,frozen_before,"original viewing never rewrites science/archive");
+        assert_eq!(sqlx::query_as::<_,(i64,i64)>("select (select count(*) from study_actualizations),(select count(*) from replay_batches)").fetch_one(&pool).await.unwrap(),jobs_before,"viewing does not queue native actual/replay");
         let trace:Vec<(serde_json::Value,bool,Option<i64>,String)>=sqlx::query_as("select progress,result_visible,sequence,status from native_caller_progress_trace where study_id=$1 order by ctid").bind(job.study.id).fetch_all(&pool).await.unwrap();
         assert!(trace.len()<32);let mut previous=0;
         for(p,visible,sequence,status)in &trace {

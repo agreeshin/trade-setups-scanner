@@ -1,6 +1,6 @@
 //! Durable current study presentation owner. Initialization reads saved sources
 //! only; no market/replay or rendering is performed by an HTTP GET or sender.
-use crate::study_actual::model::{self,Source};
+use crate::study_actual::model::{self,OriginalSource};
 use serde_json::{Value,json};
 use setups_db::{study_display::{self,DisplayDay},study_presentation::{self as db,Prepared}};
 use setups_domain::expectancy::*;
@@ -8,8 +8,10 @@ use sqlx::{PgPool,Row};
 
 fn fail(_:impl std::fmt::Display)->&'static str {"study_presentation_source_unavailable"}
 
-pub(crate) async fn original(pool:&PgPool,owner:&str,study:i64,source:&Source)->Result<(ExpectancyArtifact,Vec<DisplayDay>,String),&'static str> {
+pub(crate) async fn original(pool:&PgPool,owner:&str,study:i64,source:&OriginalSource)->Result<(ExpectancyArtifact,Vec<DisplayDay>,String),&'static str> {
     let observed=study_display::original_observed(pool,owner,study,source.source_artifact_id,"UTC").await.map_err(fail)?;
+    if source.native_params.is_some() && observed.is_none() {return Err("original_outcomes_not_persisted");}
+    if let Some(reason)=source.model_unavailable {return Err(reason);}
     if let Some(artifact)=&source.artifact {
         artifact.validate().map_err(fail)?;
         let days=match observed {
@@ -57,7 +59,7 @@ pub(crate) async fn original(pool:&PgPool,owner:&str,study:i64,source:&Source)->
 }
 
 pub(crate) fn prepare(
-    owner:&str,study:i64,source:&Source,original:&ExpectancyArtifact,observed:Vec<DisplayDay>,
+    owner:&str,study:i64,source:&OriginalSource,original:&ExpectancyArtifact,observed:Vec<DisplayDay>,
     actual:&[UtcDailyInput],actual_observed:Vec<DisplayDay>,cutoff:i64,revision:Option<i64>,actual_counts:Option<&Value>,
 ) -> Result<Prepared,&'static str> {
     let artifact=if revision.is_some() {crate::expectancy_projection::combined_artifact(original,source.objective,actual,cutoff)?}else{original.clone()};
@@ -109,7 +111,7 @@ pub(crate) async fn initialize_next(pool:&PgPool)->Result<bool,setups_db::DbErro
 pub(crate) async fn initialize_study(pool:&PgPool,owner:&str,study:i64,identity:&str)->Result<(),setups_db::DbError> {
     if db::summary(pool,owner,study).await?["status"]=="available" {return Ok(());}
     let result=async {
-        let source=model::original_source(pool,study,owner).await?;
+        let source=model::original_view(pool,study,owner).await?;
         let (original,observed,_)=original(pool,owner,study,&source).await?;
         let cutoff=original.source.provenance.observation_cutoff;
         // Legacy initialization may already have a successful post-start
