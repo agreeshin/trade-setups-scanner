@@ -919,6 +919,9 @@ impl Prepared {
         pool: &PgPool,
         proof: &SourceProof,
     ) -> Result<state::Reconciliation, Error> {
+        if self.publication_floor.is_some() {
+            return self.reconcile_active(pool, proof).await;
+        }
         if proof.checksum != format!("{:x}", Sha256::digest(self.state.bytes())) {
             return Err(Error::Invalid("source_proof_binding"));
         }
@@ -950,6 +953,45 @@ impl Prepared {
             state::Reconciliation::Retired => state::Reconciliation::Retired,
             _ => state::Reconciliation::Changed,
         })
+    }
+    pub async fn persist_active_in(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        proof: &SourceProof,
+        cancel: Option<&CancelToken>,
+    ) -> Result<Option<store::Progress>, Error> {
+        let stage = self.stage_active(proof, cancel)?;
+        Ok(store::save_active_in(
+            tx,
+            stage.slot,
+            stage.state,
+            stage.previous,
+            stage.read_token,
+            stage.publication_floor,
+            stage.events,
+            Default::default(),
+        )
+        .await?)
+    }
+    pub async fn reconcile_active(
+        &self,
+        pool: &PgPool,
+        proof: &SourceProof,
+    ) -> Result<state::Reconciliation, Error> {
+        let stage = self.stage_active(proof, None)?;
+        let mut tx = pool.begin().await?;
+        let outcome = store::reconcile_active_in(
+            &mut tx,
+            stage.slot,
+            stage.state,
+            stage.previous,
+            &stage.read_token,
+            stage.publication_floor,
+            self.to,
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(outcome)
     }
 }
 

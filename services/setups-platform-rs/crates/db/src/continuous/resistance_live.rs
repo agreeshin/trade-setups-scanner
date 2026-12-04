@@ -1,6 +1,7 @@
 //! Native adaptive progress is a bounded pointer beside live readiness. Full
 //! format1 detector bodies remain solely in resistance_live_states. Existing
 //! 16 KiB adaptive cursors and every legacy algorithm retain their contracts.
+use crate::continuous::ActiveAdaptiveSlot;
 use crate::continuous::live::{
     self, CheckpointExpectation, InitialAdaptiveCheckpoint, LiveInstrumentReadiness, WarmupLease,
 };
@@ -187,25 +188,28 @@ pub async fn load_progress(
 }
 async fn validate_identity(
     tx: &mut Transaction<'_, Postgres>,
-    fence: &WarmupLease,
+    owner: &str,
+    profile: i64,
+    generation: i64,
+    revision: i64,
+    anchor: i64,
     identity: &Identity,
 ) -> Result<(), DbError> {
     let parts: Vec<_> = identity.instrument_key.split('/').collect();
     let source = &identity.detector.source;
-    if fence.algorithm_id != "resistance_short"
-        || identity.owner_id != fence.owner_id
+    if identity.owner_id != owner
         || identity.scope
             != (Scope::Adaptive {
-                profile_id: fence.slot_id,
-                generation_id: fence.generation_id,
+                profile_id: profile,
+                generation_id: generation,
             })
         || identity.detector.consumer
             != consumer_id(
-                &fence.owner_id,
-                fence.slot_id,
-                fence.generation_id,
-                fence.config_revision,
-                fence.initialization.anchor_close_unix,
+                owner,
+                profile,
+                generation,
+                revision,
+                anchor,
                 &identity.detector,
             )?
         || !live::valid_instrument_key(&identity.instrument_key)
@@ -222,8 +226,8 @@ async fn validate_identity(
     {
         return Err(invalid("state_binding"));
     }
-    let row=sqlx::query("select spec,result from continuous_generations where id=$1 and owner_id=$2 and algorithm_id='resistance_short' and accepted and status='completed'")
-        .bind(fence.generation_id).bind(&fence.owner_id).fetch_one(&mut **tx).await?;
+    let row=sqlx::query("select spec,result from continuous_generations where id=$1 and owner_id=$2 and slot_id=$3 and algorithm_id='resistance_short' and accepted and status='completed'")
+        .bind(generation).bind(owner).bind(profile).fetch_one(&mut **tx).await?;
     let result: Value = row.try_get("result")?;
     let params: ResistanceShortParams =
         serde_json::from_value(result["analytics"]["origin"]["params"].clone())
@@ -259,6 +263,9 @@ pub async fn save_pending_in(
     limits: state::Limits,
 ) -> Result<Option<Progress>, DbError> {
     read_token.validate()?;
+    if fence.algorithm_id != "resistance_short" {
+        return Err(invalid("state_binding"));
+    }
     if !live::lock_pending(tx, fence).await?
         || !global_in(tx).await?
         || !live::lease_current(tx, fence).await?
@@ -266,7 +273,16 @@ pub async fn save_pending_in(
         return Ok(None);
     }
     let identity = prepared.identity();
-    validate_identity(tx, fence, identity).await?;
+    validate_identity(
+        tx,
+        &fence.owner_id,
+        fence.slot_id,
+        fence.generation_id,
+        fence.config_revision,
+        fence.initialization.anchor_close_unix,
+        identity,
+    )
+    .await?;
     validate_read_token(identity, &read_token)?;
     let mut entries = metadata_in(tx, fence.generation_id).await?;
     if progress(&entries, &identity.instrument_key)?.as_ref() != expected {
@@ -364,6 +380,9 @@ pub(super) async fn promote_references_in(
     expected: &[CheckpointExpectation],
     initial: &[InitialAdaptiveCheckpoint],
 ) -> Result<(), DbError> {
+    if fence.algorithm_id != "resistance_short" {
+        return Err(invalid("state_binding"));
+    }
     if !global_in(tx).await? {
         return Err(invalid("live_disabled"));
     }
@@ -386,7 +405,16 @@ pub(super) async fn promote_references_in(
             let identity = state::identity_for_head_in(tx, &new.head)
                 .await
                 .map_err(storage)?;
-            validate_identity(tx, fence, &identity).await?;
+            validate_identity(
+                tx,
+                &fence.owner_id,
+                fence.slot_id,
+                fence.generation_id,
+                fence.config_revision,
+                fence.initialization.anchor_close_unix,
+                &identity,
+            )
+            .await?;
             if identity.instrument_key != entry.instrument_key
                 || !state::promote_references_in(
                     tx,
@@ -457,7 +485,7 @@ pub(super) async fn merge_readiness_in(
 /// admission belong to the owning caller; all changes remain in its tx.
 pub async fn save_active_in(
     tx: &mut Transaction<'_, Postgres>,
-    fence: &WarmupLease,
+    slot: &ActiveAdaptiveSlot,
     prepared: &state::PreparedState,
     expected: &Progress,
     read_token: ReadToken,
@@ -471,22 +499,22 @@ pub async fn save_active_in(
     if events.len() > 32 {
         return Err(invalid("event_resource_limit"));
     }
-    let control=sqlx::query("select desired_running,config_revision,config from adaptive_live_controls where id=$1 and owner_id=$2 and algorithm_id='resistance_short' for share")
-        .bind(fence.slot_id).bind(&fence.owner_id).fetch_optional(&mut **tx).await?;
-    let active:Option<i64>=sqlx::query_scalar("select active_generation_id from continuous_slots where id=$1 and owner_id=$2 and algorithm_id='resistance_short' for update")
-        .bind(fence.slot_id).bind(&fence.owner_id).fetch_optional(&mut **tx).await?.flatten();
-    let permitted = control.is_some_and(|r| {
-        r.get::<bool, _>("desired_running")
-            && r.get::<i64, _>("config_revision") == fence.config_revision
-            && r.get::<Value, _>("config")["adaptiveEnabled"] == true
-    });
-    if !permitted || active != Some(fence.generation_id) || !global_in(tx).await? {
+    if !lock_active_in(tx, slot).await? {
         return Ok(None);
     }
     let identity = prepared.identity();
-    validate_identity(tx, fence, identity).await?;
+    validate_identity(
+        tx,
+        &slot.owner_id,
+        slot.slot_id,
+        slot.generation_id,
+        slot.config_revision,
+        slot.live_initialization.as_ref().unwrap().anchor_close_unix,
+        identity,
+    )
+    .await?;
     validate_read_token(identity, &read_token)?;
-    let mut entries = metadata_in(tx, fence.generation_id).await?;
+    let mut entries = metadata_in(tx, slot.generation_id).await?;
     if progress(&entries, &identity.instrument_key)?.as_ref() != Some(expected) {
         return Ok(None);
     }
@@ -498,8 +526,14 @@ pub async fn save_active_in(
         return Ok(None);
     };
     let projection:Option<Value>=sqlx::query_scalar("select state from adaptive_live_checkpoints where slot_id=$1 and instrument_key=$2 and generation_id=$3 for update")
-        .bind(fence.slot_id).bind(&identity.instrument_key).bind(fence.generation_id).fetch_optional(&mut **tx).await?;
-    if projection.as_ref() != Some(&expected.checkpoint(fence.generation_id)) {
+        .bind(slot.slot_id).bind(&identity.instrument_key).bind(slot.generation_id).fetch_optional(&mut **tx).await?;
+    if projection.as_ref() != Some(&expected.checkpoint(slot.generation_id))
+        || state::referenced_head(tx, identity, Role::Active)
+            .await
+            .map_err(storage)?
+            .as_ref()
+            != Some(&expected.head)
+    {
         return Ok(None);
     }
     let Some(head) = state::compare_and_swap_in(tx, prepared, Some(&expected.head), limits)
@@ -525,8 +559,7 @@ pub async fn save_active_in(
             || payload["raw"]["identity"] != json!(identity.detector)
             || payload["resistanceContext"]["scope"] != json!(identity.scope)
             || payload["resistanceContext"]["ownerId"] != identity.owner_id
-            || payload["resistanceContext"]["configRevision"].as_i64()
-                != Some(fence.config_revision)
+            || payload["resistanceContext"]["configRevision"].as_i64() != Some(slot.config_revision)
         {
             return Err(invalid("event_state_or_watermark_binding"));
         }
@@ -543,11 +576,157 @@ pub async fn save_active_in(
     next.validate()?;
     entry["nativeProgress"] = json!(next);
     sqlx::query("update continuous_generations set live_readiness=$2 where id=$1")
-        .bind(fence.generation_id)
+        .bind(slot.generation_id)
         .bind(json!(entries))
         .execute(&mut **tx)
         .await?;
     sqlx::query("update adaptive_live_checkpoints set state=$3,updated_at=now() where slot_id=$1 and instrument_key=$2")
-        .bind(fence.slot_id).bind(&identity.instrument_key).bind(next.checkpoint(fence.generation_id)).execute(&mut **tx).await?;
+        .bind(slot.slot_id).bind(&identity.instrument_key).bind(next.checkpoint(slot.generation_id)).execute(&mut **tx).await?;
     Ok(Some(next))
+}
+
+// Shared by active writes and lost-ACK reconciliation. Lock order matches the
+// existing writer: profile control, slot, global permission, then generation.
+// A newer accepted/pending generation does not revoke the actual incumbent.
+async fn lock_active_in(
+    tx: &mut Transaction<'_, Postgres>,
+    slot: &ActiveAdaptiveSlot,
+) -> Result<bool, DbError> {
+    let init = slot
+        .live_initialization
+        .as_ref()
+        .ok_or_else(|| invalid("active_initialization"))?;
+    if slot.algorithm_id != "resistance_short"
+        || slot.owner_id.is_empty()
+        || slot.slot_id <= 0
+        || slot.generation_id <= 0
+        || slot.study_id <= 0
+        || slot.config_revision <= 0
+        || init.version != 1
+        || init.anchor_close_unix < 0
+        || init.anchor_close_unix % 60 != 0
+        || init.detector_from_open_unix < 0
+        || init.detector_from_open_unix % 60 != 0
+        || init.detector_from_open_unix > init.anchor_close_unix
+        || init.anchor_close_unix.checked_add(60) != Some(init.emit_from_close_unix)
+    {
+        return Err(invalid("active_control_binding"));
+    }
+    let control=sqlx::query("select desired_running,config_revision,config from adaptive_live_controls where id=$1 and owner_id=$2 and algorithm_id='resistance_short' for share")
+        .bind(slot.slot_id).bind(&slot.owner_id).fetch_optional(&mut **tx).await?;
+    let active:Option<i64>=sqlx::query_scalar("select active_generation_id from continuous_slots where id=$1 and owner_id=$2 and algorithm_id='resistance_short' for update")
+        .bind(slot.slot_id).bind(&slot.owner_id).fetch_optional(&mut **tx).await?.flatten();
+    let permitted = control.is_some_and(|row| {
+        row.get::<bool, _>("desired_running")
+            && row.get::<i64, _>("config_revision") == slot.config_revision
+            && row.get::<Value, _>("config")["adaptiveEnabled"] == true
+    });
+    if !permitted || active != Some(slot.generation_id) || !global_in(tx).await? {
+        return Ok(false);
+    }
+    let actual:Option<Value>=sqlx::query_scalar("select live_initialization from continuous_generations where id=$1 and owner_id=$2 and slot_id=$3 and study_id=$4 and algorithm_id='resistance_short' and accepted and status='completed' for update")
+        .bind(slot.generation_id).bind(&slot.owner_id).bind(slot.slot_id).bind(slot.study_id)
+        .fetch_optional(&mut **tx).await?.flatten();
+    Ok(actual.as_ref() == Some(&json!(init)))
+}
+
+/// Reconcile an uncertain active commit under the same current authority as
+/// its writer. Never infer success from an unreferenced/pending body or a
+/// generation/cursor alone. At most one bounded checkpoint is rehashed.
+pub async fn reconcile_active_in(
+    tx: &mut Transaction<'_, Postgres>,
+    slot: &ActiveAdaptiveSlot,
+    prepared: &state::PreparedState,
+    expected: &Progress,
+    read_token: &ReadToken,
+    publication_floor: i64,
+    next_open_unix: i64,
+) -> Result<state::Reconciliation, DbError> {
+    use state::Reconciliation as Outcome;
+    expected.validate()?;
+    if next_open_unix < expected.head.next_open_unix || next_open_unix % 60 != 0 {
+        return Err(invalid("reconciliation_cursor"));
+    }
+    if !lock_active_in(tx, slot).await? {
+        return Ok(Outcome::Changed);
+    }
+    let identity = prepared.identity();
+    validate_identity(
+        tx,
+        &slot.owner_id,
+        slot.slot_id,
+        slot.generation_id,
+        slot.config_revision,
+        slot.live_initialization.as_ref().unwrap().anchor_close_unix,
+        identity,
+    )
+    .await?;
+    validate_read_token(identity, read_token)?;
+    let entries = metadata_in(tx, slot.generation_id).await?;
+    if !entries.iter().any(|entry| {
+        entry["instrumentKey"] == identity.instrument_key
+            && entry["status"] == "ready"
+            && entry["publicationFloorCloseUnix"].as_i64() == Some(publication_floor)
+    }) {
+        return Ok(Outcome::Changed);
+    }
+    let Some(actual) = progress(&entries, &identity.instrument_key)? else {
+        return Ok(Outcome::Changed);
+    };
+    let projection:Option<Value>=sqlx::query_scalar("select state from adaptive_live_checkpoints where slot_id=$1 and instrument_key=$2 and generation_id=$3 for update")
+        .bind(slot.slot_id).bind(&identity.instrument_key).bind(slot.generation_id).fetch_optional(&mut **tx).await?;
+    if projection.as_ref() != Some(&actual.checkpoint(slot.generation_id)) {
+        return Ok(Outcome::Changed);
+    }
+    // Keep ownership stable until this reconciliation transaction ends.
+    let reference:Option<i64>=sqlx::query_scalar("select state_id from resistance_live_references where owner_id=$1 and lane_key=$2 and instrument_key=$3 and role='active' for share")
+        .bind(&slot.owner_id).bind(format!("adaptive:{}",slot.slot_id)).bind(&identity.instrument_key)
+        .fetch_optional(&mut **tx).await?;
+    if reference != Some(actual.head.id) {
+        return Ok(Outcome::Changed);
+    }
+    let Some(head) = state::referenced_head(tx, identity, Role::Active)
+        .await
+        .map_err(storage)?
+    else {
+        return Ok(Outcome::Changed);
+    };
+    if head != actual.head
+        || head.id != expected.head.id
+        || head.identity_hash != expected.head.identity_hash
+    {
+        return Ok(Outcome::Changed);
+    }
+    if state::identity_for_head_in(tx, &head)
+        .await
+        .map_err(storage)?
+        != *identity
+    {
+        return Ok(Outcome::Changed);
+    }
+    // Do not fetch an oversized body merely to discover its size afterwards.
+    let row=sqlx::query("select case when octet_length(payload)<=$2::bigint then payload else null end payload from resistance_live_states where id=$1 and sequence=$3 and identity_hash=$4 and checksum=$5 and next_open_unix=$6 and not retired for share")
+        .bind(head.id).bind(state::MAX_CHECKPOINT_BYTES as i64).bind(head.sequence).bind(&head.identity_hash)
+        .bind(&head.checksum).bind(head.next_open_unix).fetch_optional(&mut **tx).await?;
+    let Some(row) = row else {
+        return Ok(Outcome::Changed);
+    };
+    let payload: Option<Vec<u8>> = row.try_get("payload")?;
+    let payload = payload.ok_or_else(|| invalid("reconciliation_body_resource_limit"))?;
+    if payload.is_empty() || format!("{:x}", Sha256::digest(&payload)) != head.checksum {
+        return Err(invalid("reconciliation_body_checksum"));
+    }
+    drop(payload);
+    if actual == *expected {
+        return Ok(Outcome::Predecessor);
+    }
+    if Some(head.sequence) == expected.head.sequence.checked_add(1)
+        && head.next_open_unix == next_open_unix
+        && head.checksum == format!("{:x}", Sha256::digest(prepared.bytes()))
+        && actual.instrument_id == expected.instrument_id
+        && actual.read_token == *read_token
+    {
+        return Ok(Outcome::Successor(head));
+    }
+    Ok(Outcome::Changed)
 }

@@ -337,35 +337,211 @@ async fn counters(pool: &PgPool) -> (i64, i64, i64, i64, i64) {
     sqlx::query_as("select (select count(*) from resistance_live_states),(select count(*) from resistance_live_references),(select count(*) from live_setups),(select count(*) from adaptive_notification_outbox),(select count(*) from telegram_delivery_outbox)")
     .fetch_one(pool).await.unwrap()
 }
-// Test-only bridge to the unchanged native DB ABI. The production worker
-// stage is lease-free; this uses the original actual admission record, never
-// fabricates/renews a lease. Replace it when the DB writer accepts stage.slot.
-async fn persist_active(
+async fn assert_active_rejected_in(
     tx: &mut Transaction<'_, Postgres>,
+    slot: &ActiveAdaptiveSlot,
     prepared: &Prepared,
     proof: &SourceProof,
-    admission: &live::WarmupLease,
-) -> Result<Option<store::Progress>, Error> {
-    let stage = prepared.stage_active(proof, None)?;
-    assert_eq!(stage.slot.owner_id, admission.owner_id);
-    assert_eq!(stage.slot.slot_id, admission.slot_id);
-    assert_eq!(stage.slot.generation_id, admission.generation_id);
-    assert_eq!(stage.slot.config_revision, admission.config_revision);
-    assert_eq!(
-        stage.slot.live_initialization.as_ref(),
-        Some(&admission.initialization)
+) {
+    let stage = prepared.stage_active(proof, None).unwrap();
+    assert!(
+        store::save_active_in(
+            tx,
+            slot,
+            stage.state,
+            stage.previous,
+            stage.read_token.clone(),
+            stage.publication_floor,
+            stage.events,
+            Default::default()
+        )
+        .await
+        .unwrap()
+        .is_none()
     );
-    Ok(store::save_active_in(
-        tx,
-        admission,
-        stage.state,
-        stage.previous,
-        stage.read_token,
-        stage.publication_floor,
-        stage.events,
-        Default::default(),
+    assert_eq!(
+        store::reconcile_active_in(
+            tx,
+            slot,
+            stage.state,
+            stage.previous,
+            &stage.read_token,
+            stage.publication_floor,
+            prepared.cursor()
+        )
+        .await
+        .unwrap(),
+        state::Reconciliation::Changed
+    );
+}
+// Faults remain transaction-local. Test both a real predecessor and an exact
+// committed successor: neither may be adopted after control/role loss.
+async fn active_authority_faults(pool: &PgPool, prepared: &Prepared, proof: &SourceProof) {
+    let stage = prepared.stage_active(proof, None).unwrap();
+    let before = counters(pool).await;
+    let current = store::load_progress(
+        pool,
+        stage.slot.generation_id,
+        &stage.state.identity().instrument_key,
     )
-    .await?)
+    .await
+    .unwrap()
+    .unwrap();
+    let mut stale = stage.slot.clone();
+    stale.config_revision += 1;
+    let mut wrong_generation = stage.slot.clone();
+    wrong_generation.generation_id += 10_000;
+    let mut wrong_study = stage.slot.clone();
+    wrong_study.study_id += 10_000;
+    let mut wrong_init = stage.slot.clone();
+    let init = wrong_init.live_initialization.as_mut().unwrap();
+    init.anchor_close_unix += 60;
+    init.emit_from_close_unix += 60;
+    for slot in [stale, wrong_generation, wrong_study, wrong_init] {
+        let mut tx = pool.begin().await.unwrap();
+        assert_active_rejected_in(&mut tx, &slot, prepared, proof).await;
+        tx.rollback().await.unwrap();
+    }
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("update adaptive_profiles set control_revision=control_revision+1 where id=$1")
+        .bind(stage.slot.slot_id)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    assert_active_rejected_in(&mut tx, stage.slot, prepared, proof).await;
+    tx.rollback().await.unwrap();
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("update adaptive_profiles set desired_running=false where id=$1")
+        .bind(stage.slot.slot_id)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    assert_active_rejected_in(&mut tx, stage.slot, prepared, proof).await;
+    tx.rollback().await.unwrap();
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("update settings set value='{\"enabled\":false}'::jsonb where key='live'")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    assert_active_rejected_in(&mut tx, stage.slot, prepared, proof).await;
+    tx.rollback().await.unwrap();
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("update adaptive_live_permissions set enabled=false where owner_id=$1 and algorithm_id='resistance_short'")
+        .bind(&stage.slot.owner_id).execute(&mut *tx).await.unwrap();
+    assert_active_rejected_in(&mut tx, stage.slot, prepared, proof).await;
+    tx.rollback().await.unwrap();
+    let mut tx = pool.begin().await.unwrap();
+    assert!(
+        state::set_reference_in(
+            &mut tx,
+            stage.state.identity(),
+            state::Role::Active,
+            Some(&current.head),
+            None
+        )
+        .await
+        .unwrap()
+    );
+    assert!(
+        state::set_reference_in(
+            &mut tx,
+            stage.state.identity(),
+            state::Role::Pending,
+            None,
+            Some(&current.head)
+        )
+        .await
+        .unwrap()
+    );
+    assert_active_rejected_in(&mut tx, stage.slot, prepared, proof).await;
+    tx.rollback().await.unwrap();
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("update adaptive_live_checkpoints set state='{}'::jsonb where slot_id=$1 and instrument_key=$2")
+        .bind(stage.slot.slot_id).bind(&stage.state.identity().instrument_key).execute(&mut *tx).await.unwrap();
+    assert_active_rejected_in(&mut tx, stage.slot, prepared, proof).await;
+    tx.rollback().await.unwrap();
+    let mut tx = pool.begin().await.unwrap();
+    assert!(
+        store::save_active_in(
+            &mut tx,
+            stage.slot,
+            stage.state,
+            stage.previous,
+            stage.read_token.clone(),
+            stage.publication_floor + 60,
+            stage.events,
+            Default::default()
+        )
+        .await
+        .unwrap()
+        .is_none()
+    );
+    assert_eq!(
+        store::reconcile_active_in(
+            &mut tx,
+            stage.slot,
+            stage.state,
+            stage.previous,
+            &stage.read_token,
+            stage.publication_floor + 60,
+            prepared.cursor()
+        )
+        .await
+        .unwrap(),
+        state::Reconciliation::Changed
+    );
+    tx.rollback().await.unwrap();
+    let mut tx = pool.begin().await.unwrap();
+    // Honor the head guard and keep projections coherent so byte corruption,
+    // not an earlier stale-head check, is the observed reconciliation failure.
+    let mut corrupt = current.clone();
+    corrupt.head.sequence += 1;
+    sqlx::query(
+        "update resistance_live_states set payload=decode('00','hex'),sequence=$2 where id=$1",
+    )
+    .bind(current.head.id)
+    .bind(corrupt.head.sequence)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    let mut readiness: Value =
+        sqlx::query_scalar("select live_readiness from continuous_generations where id=$1")
+            .bind(stage.slot.generation_id)
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+    readiness
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|entry| entry["instrumentKey"] == stage.state.identity().instrument_key)
+        .unwrap()["nativeProgress"] = json!(corrupt);
+    sqlx::query("update continuous_generations set live_readiness=$2 where id=$1")
+        .bind(stage.slot.generation_id)
+        .bind(readiness)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query(
+        "update adaptive_live_checkpoints set state=$3 where slot_id=$1 and instrument_key=$2",
+    )
+    .bind(stage.slot.slot_id)
+    .bind(&stage.state.identity().instrument_key)
+    .bind(corrupt.checkpoint(stage.slot.generation_id))
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    assert!(
+        matches!(store::reconcile_active_in(&mut tx,stage.slot,stage.state,stage.previous,
+        &stage.read_token,stage.publication_floor,prepared.cursor()).await,
+        Err(setups_db::DbError::Json(message)) if message.contains("reconciliation_body_checksum"))
+    );
+    tx.rollback().await.unwrap();
+    assert_eq!(
+        counters(pool).await,
+        before,
+        "authority/reference faults cannot change bodies, checkpoints or queues"
+    );
 }
 fn initialized_profile(anchor: i64) -> Profile {
     let (spec, result) = science(1, "OTHER", false, 0);
@@ -532,12 +708,19 @@ async fn native_adaptive_preparation_promotion_full_scope_watermark_and_atomic_d
         assert_eq!(counters(&pool).await,(1,1,0,0,0));
         let projection=continuous::get_adaptive_checkpoint(&pool,id,"bybit/linear/TEST").await.unwrap().unwrap();
         assert!(serde_json::to_vec(&projection.state).unwrap().len()<4096);assert_eq!(projection.state,progress.checkpoint(first.generation_id));
+        drop(prepared);drop(caught);drop(lease);
+        assert!(sqlx::query_scalar::<_,bool>("select slot_id is null and lease_owner is null from adaptive_live_warmup_lane where id=1").fetch_one(&pool).await.unwrap());
         source.append(70);let hot=prepare_saved(&pool,first.clone(),&source,at(4200)).await;assert_eq!(hot.events.len(),1);
-        let proof=hot.revalidate(&source,None).await.unwrap();let mut tx=pool.begin().await.unwrap();persist_active(&mut tx,&hot,&proof,&lease).await.unwrap().unwrap();tx.commit().await.unwrap();
+        let proof=hot.revalidate(&source,None).await.unwrap();
+        assert_eq!(hot.reconcile_active(&pool,&proof).await.unwrap(),state::Reconciliation::Predecessor);
+        active_authority_faults(&pool,&hot,&proof).await;
+        let mut tx=pool.begin().await.unwrap();let committed=hot.persist_active_in(&mut tx,&proof,None).await.unwrap().unwrap();tx.commit().await.unwrap();
+        assert_eq!(hot.reconcile(&pool,&proof).await.unwrap(),state::Reconciliation::Successor(committed.head.clone()));
+        active_authority_faults(&pool,&hot,&proof).await;
         assert_eq!(counters(&pool).await,(1,1,1,1,1));
         let second=accepted(&pool,id,"NEW_WAITING",true,base).await;
         source.append(75);let old_hot=prepare_saved(&pool,first.clone(),&source,at(4500)).await;
-        let proof=old_hot.revalidate(&source,None).await.unwrap();let mut tx=pool.begin().await.unwrap();persist_active(&mut tx,&old_hot,&proof,&lease).await.unwrap().unwrap();tx.commit().await.unwrap();
+        let proof=old_hot.revalidate(&source,None).await.unwrap();let mut tx=pool.begin().await.unwrap();old_hot.persist_active_in(&mut tx,&proof,None).await.unwrap().unwrap();tx.commit().await.unwrap();
         let second_pending=live::PendingAdaptiveSlot {profile:second.clone(),expected_active_generation_id:Some(first.generation_id),warmup_status:"warming".into(),readiness_frontier:None};
         let new_lease=live::claim_pending_warmup_at(&pool,&second_pending,"native-fixture",at(4500)).await.unwrap().unwrap();
         let candidate=Run::new(current(&pool,second.clone()).await,instrument(),1,&source,at(4500),None).await.unwrap().prepare(&source,at(4500),None).await.unwrap();assert!(candidate.ready());
@@ -566,20 +749,24 @@ async fn native_adaptive_preparation_promotion_full_scope_watermark_and_atomic_d
         candidate.revalidate(&source,None).await.unwrap();
         assert!(live::promote_pending_with_dispositions(&pool,&new_lease,Some(first.generation_id),&expected,at(4500),&initial,&waiting,&retired).await.unwrap());
         assert_eq!(counters(&pool).await,(1,1,2,2,2),"obsolete private body reclaimed; published history retained");
-        let mut tx=pool.begin().await.unwrap();assert!(persist_active(&mut tx,&late,&late_proof,&lease).await.unwrap().is_none());tx.rollback().await.unwrap();
+        let mut tx=pool.begin().await.unwrap();assert!(late.persist_active_in(&mut tx,&late_proof,None).await.unwrap().is_none());tx.rollback().await.unwrap();
+        assert_eq!(late.reconcile_active(&pool,&late_proof).await.unwrap(),state::Reconciliation::Changed);
+        drop(candidate);drop(new_lease);
         let active=current(&pool,second.clone()).await;assert_eq!(active.slot.live_readiness.len(),2);
         assert!(active.slot.live_readiness.iter().all(|r|r.publication_floor_close_unix==at(4500)));
         let active_progress=store::load_progress(&pool,second.generation_id,"bybit/linear/TEST").await.unwrap().unwrap();
         assert_eq!(active_progress.head,new_progress.head);assert!(store::load_progress(&pool,second.generation_id,"bybit/linear/NEW_WAITING").await.unwrap().is_none());
         let hot=prepare_saved(&pool,second.clone(),&source,at(4800)).await;
         assert_eq!(hot.events.len(),0,"new generation's causal cluster was warmed, not reset at promotion");
-        let proof=hot.revalidate(&source,None).await.unwrap();let mut tx=pool.begin().await.unwrap();persist_active(&mut tx,&hot,&proof,&new_lease).await.unwrap().unwrap();tx.commit().await.unwrap();
+        let proof=hot.revalidate(&source,None).await.unwrap();let mut tx=pool.begin().await.unwrap();hot.persist_active_in(&mut tx,&proof,None).await.unwrap().unwrap();tx.commit().await.unwrap();
         assert_eq!(counters(&pool).await,(1,1,2,2,2));
         source.0.lock().unwrap().quiet=true;source.append(92);
         let eligible=prepare_saved(&pool,second.clone(),&source,at(5520)).await;assert_eq!(eligible.events.len(),1,"first eligible causal cluster after gap publishes");
         let proof=eligible.revalidate(&source,None).await.unwrap();let before=counters(&pool).await;let mut tx=pool.begin().await.unwrap();
-        persist_active(&mut tx,&eligible,&proof,&new_lease).await.unwrap().unwrap();tx.rollback().await.unwrap();assert_eq!(counters(&pool).await,before,"checkpoint and both queues roll back together");
-        let mut tx=pool.begin().await.unwrap();persist_active(&mut tx,&eligible,&proof,&new_lease).await.unwrap().unwrap();tx.commit().await.unwrap();
+        eligible.persist_active_in(&mut tx,&proof,None).await.unwrap().unwrap();tx.rollback().await.unwrap();assert_eq!(counters(&pool).await,before,"checkpoint and both queues roll back together");
+        assert_eq!(eligible.reconcile_active(&pool,&proof).await.unwrap(),state::Reconciliation::Predecessor);
+        let mut tx=pool.begin().await.unwrap();let committed=eligible.persist_active_in(&mut tx,&proof,None).await.unwrap().unwrap();tx.commit().await.unwrap();
+        assert_eq!(eligible.reconcile_active(&pool,&proof).await.unwrap(),state::Reconciliation::Successor(committed.head));
         assert_eq!(counters(&pool).await,(1,1,3,3,3));
         let rows:Vec<(i64,i64)>=sqlx::query_as("select adaptive_generation_id,extract(epoch from close_time)::bigint from live_setups order by close_time").fetch_all(&pool).await.unwrap();
         assert_eq!(rows,vec![(first.generation_id,at(4200)),(first.generation_id,at(4500)),(second.generation_id,at(5520))]);
