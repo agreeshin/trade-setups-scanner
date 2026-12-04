@@ -2,7 +2,7 @@ use super::super::tests::{candidates, input, options, plan};
 use super::*;
 use setups_analytics::{OhlcCandle, aggregate_limit_outcomes};
 
-fn analytics_input() -> ResistanceStudyInput {
+pub(super) fn analytics_input() -> ResistanceStudyInput {
     let mut input = input();
     input.instruments[0].candles = input.instruments[0]
         .bars
@@ -17,7 +17,7 @@ fn analytics_input() -> ResistanceStudyInput {
         .collect();
     input
 }
-fn spec() -> ResistanceResearchSpec {
+pub(super) fn spec() -> ResistanceResearchSpec {
     ResistanceResearchSpec {
         analytics: AnalyticsParams {
             cluster_enabled: false,
@@ -31,7 +31,7 @@ fn spec() -> ResistanceResearchSpec {
         required_setup_count: 0,
     }
 }
-fn run(
+pub(super) fn run(
     input: &ResistanceStudyInput,
     spec: &ResistanceResearchSpec,
     options: &ResistanceBatchOptions,
