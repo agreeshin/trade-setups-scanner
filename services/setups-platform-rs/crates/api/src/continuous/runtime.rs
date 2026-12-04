@@ -16,6 +16,11 @@ use tokio_util::sync::CancellationToken;
 #[path = "resistance_runtime.rs"]
 pub(crate) mod resistance;
 
+// Pure native mapper only; no HTTP/runtime dispatch is admitted here.
+#[allow(dead_code)]
+#[path = "resistance_admission.rs"]
+pub(crate) mod resistance_admission;
+
 pub struct ContinuousHandle {
     stop: CancellationToken,
     tasks: Vec<tokio::task::JoinHandle<()>>,
