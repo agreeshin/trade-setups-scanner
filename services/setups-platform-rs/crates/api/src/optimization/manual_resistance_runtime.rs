@@ -326,7 +326,7 @@ impl Prepared {
                 })
                 .transpose()
                 .map_err(engine)?;
-            let mut evaluator = core::ResistanceArchivedStudyEvaluator {
+            let mut evaluator = core::ResistanceManualStudyEvaluator {
                 input: &input,
                 limits: &limits.research,
                 archives,

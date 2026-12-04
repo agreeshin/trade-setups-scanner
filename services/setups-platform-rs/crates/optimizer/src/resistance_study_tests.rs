@@ -145,6 +145,7 @@ impl ResistanceStudyEvaluator for Fake {
             self.clock.as_ref().unwrap().set(spec.deadline_unix_ms);
         }
         Ok(ResistanceStudyTrialEvaluation {
+            original: None,
             candidate_id: if self.corrupt {
                 "wrong".into()
             } else {

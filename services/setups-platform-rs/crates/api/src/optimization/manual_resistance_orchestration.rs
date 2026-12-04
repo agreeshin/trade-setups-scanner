@@ -223,6 +223,19 @@ pub(super) async fn execute(
             return settle_stop(pool, job, fallback, context, stop, available).await;
         }
         Preparation::Interrupted(Interruption::TimeBudget) => {
+            // A resumed job may already own a committed incumbent. Export its
+            // authenticated cursor without reacquiring frozen input or running
+            // a new packet; only the controller-owned termination reason changes.
+            match settle_stop(pool,job,fallback,context,stop,available).await? {
+                Exit::Terminal{mut result,events}=>{
+                    result.outcome.reason=core::TerminationReason::TimeBudget;
+                    result.encode(&context.limits).map_err(|error|invalid(&error.to_string()))?;
+                    return Ok(Exit::Terminal{result,events});
+                }
+                Exit::Deferred=>return Ok(Exit::Deferred),
+                Exit::BeforeInput{..}=>{},
+                Exit::Paused=>return Err(invalid("stopped settlement returned paused")),
+            }
             return Ok(before_input(
                 job,
                 core::TerminationReason::TimeBudget,
@@ -460,42 +473,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn native_manual_orchestration_expired_active_budget_is_not_a_fabricated_outcome() {
+    async fn native_manual_orchestration_expired_budget_must_check_committed_state_before_empty_result() {
         let pool = closed_pool().await;
         let mut job = job();
         job.spent_ms = 1000;
-        let admitted = job.study.spec.clone();
-        let result = tokio::time::timeout(
-            Duration::from_secs(1),
-            super::super::execute_with_native(
+        let stop=CancellationToken::new();let available=AtomicBool::new(true);
+        let config=OptimizationConfig::default();let context=context();
+        let future=super::super::execute_with_native(
                 &pool,
                 job,
                 "",
                 "",
-                &OptimizationConfig::default(),
-                &CancellationToken::new(),
-                &AtomicBool::new(true),
-                Some(&context()),
-            ),
-        )
-        .await
-        .expect("spent manual budget must not start acquisition");
-        let Some(Ok(Exit::BeforeInput {
-            reason,
-            progress,
-            events,
-        })) = result
-        else {
-            panic!("expected a typed preparation interruption, not native science");
-        };
-        assert_eq!(reason, core::TerminationReason::TimeBudget);
-        assert_eq!(progress["elapsedSeconds"], 1.0);
-        assert_eq!(progress["bestScore"], Value::Null);
-        assert_eq!(
-            admitted,
-            json!({"algorithmId":"resistance_short","maxSeconds":1})
-        );
-        assert_eq!(events, json!([]));
+                &config,&stop,&available,Some(&context));
+        tokio::pin!(future);
+        assert!(tokio::time::timeout(Duration::from_millis(100),&mut future).await.is_err(),"unconfirmed state read must not fabricate a no-incumbent completion");
+        assert!(!available.load(Ordering::SeqCst));stop.cancel();
+        assert!(matches!(tokio::time::timeout(Duration::from_secs(1),future).await.unwrap(),Some(Ok(Exit::Deferred))));
     }
 
     #[test]

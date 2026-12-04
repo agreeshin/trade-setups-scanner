@@ -195,6 +195,7 @@ pub struct ResistanceStudyTrial {
 /// Trusted native evaluator seam. An archive-backed implementation can replace
 /// Cold without changing proposal order or introducing a legacy request.
 pub struct ResistanceStudyTrialEvaluation {
+    pub original: Option<ResistanceManualOriginal>,
     pub candidate_id: String,
     pub research_hash: String,
     pub matrix: Vec<MatrixCell>,
@@ -286,6 +287,7 @@ fn native_trial_result(
             "missing native score",
         ))?;
     Ok(ResistanceStudyTrialEvaluation {
+        original: None,
         candidate_id: score.candidate_id,
         research_hash: result.research_hash,
         matrix: score.matrix,
@@ -357,6 +359,30 @@ impl ResistanceStudyEvaluator for ResistanceArchivedStudyEvaluator<'_> {
     }
 }
 
+/// Manual-only evaluator: genuine winning-pair minutes travel with each
+/// evaluable candidate, then only the committed incumbent survives a packet.
+pub struct ResistanceManualStudyEvaluator<'a> {
+    pub input:&'a ResistanceStudyInput,
+    pub limits:&'a ResistanceResearchLimits,
+    pub archives:ResistanceOperationArchives,
+}
+impl ResistanceStudyEvaluator for ResistanceManualStudyEvaluator<'_> {
+    fn evaluate(&mut self,spec:&ResistanceNativeStudySpec,trial:&ResistanceStudyTrial,control:&ResistanceStudyEvaluationControl<'_>)->StudyResult<ResistanceStudyTrialEvaluation> {
+        control.stopped();let mut research=spec.research.clone();research.analytics=trial.analytics.clone();research.required_setup_count=0;
+        let result=evaluate_resistance_research_batch_with_archives(self.input,&spec.plan,&[ResistanceBatchCandidate{id:trial.candidate_id.clone(),params:trial.params.clone()}],
+            &spec.options,&research,&spec.objective,self.limits,control.cancel_token(),&mut self.archives,|p|{control.observe_detector_progress(p.detector);control.stopped();})?;
+        let score=result.scores.first().ok_or(ResistanceStudyError::EvaluatorContract("missing native manual score"))?;
+        let mut evaluated=ResistanceStudyTrialEvaluation{original:None,candidate_id:score.candidate_id.clone(),research_hash:result.research_hash.clone(),matrix:score.matrix.clone(),diagnostics:score.diagnostics.clone(),
+            raw_setup_count:score.raw_setup_count,cluster_selected_count:score.cluster_selected_count,eligible_setup_count:score.eligible_setup_count,core_steps:result.progress.detector.core_steps,assessments:result.progress.detector.assessments};
+        if super::study::score(spec,&evaluated).is_some() {
+            let pair=crate::select_robust_cell_for_mode(&evaluated.matrix,&research.tp_levels,&research.sl_levels,research.min_closed_per_cell,spec.objective.trend_mode)
+                .map_err(|e|invalid(e.to_string()))?.ok_or(ResistanceStudyError::EvaluatorContract("scorable native manual matrix has no selected pair"))?;
+            evaluated.original=Some(capture_resistance_manual_original(self.input,&spec.plan,&spec.options,&research,&spec.objective,self.limits,control.cancel_token(),result,pair)?);
+        }
+        Ok(evaluated)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct ResistanceStudyTrialSummary {
     pub trial_index: usize,
@@ -365,6 +391,8 @@ pub struct ResistanceStudyTrialSummary {
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ResistanceStudyWinner {
+    #[serde(default, skip_serializing_if="Option::is_none")]
+    pub original: Option<ResistanceManualOriginal>,
     pub trial: ResistanceStudyTrial,
     pub research_hash: String,
     pub objective_score: f64,
@@ -527,6 +555,11 @@ impl ResistanceNativeStudyResultV1 {
             return Err(invalid("native outcome best score differs"));
         }
         if let Some(w) = &outcome.best {
+            if let Some(original)=&w.original {
+                let cell=w.matrix.iter().find(|c|c.tp_pct==original.tp_pct && c.sl_pct==original.sl_pct).ok_or_else(||invalid("native original selected cell missing"))?;
+                original.validate(cell,limits.max_retained_bytes)?;
+                if original.to_unix.checked_sub(original.from_unix)!=i64::try_from(outcome.profile.duration_seconds).ok() {return Err(invalid("native original duration differs"));}
+            }
             if w.trial.trial_index >= p.committed_trials
                 || w.trial.candidate_id.len() > 256
                 || !hex(&w.research_hash)
@@ -1017,7 +1050,7 @@ fn score(
     crate::score_matrix(&evaluation.matrix, spec.research.min_closed_per_cell)
 }
 fn evaluation_hash(evaluation: &ResistanceStudyTrialEvaluation) -> StudyResult<String> {
-    digest(&(
+    let hash=digest(&(
         &evaluation.candidate_id,
         &evaluation.research_hash,
         &evaluation.matrix,
@@ -1028,7 +1061,8 @@ fn evaluation_hash(evaluation: &ResistanceStudyTrialEvaluation) -> StudyResult<S
         evaluation.core_steps,
         evaluation.assessments,
     ))
-    .map_err(Into::into)
+    .map_err(ResistanceStudyError::from)?;
+    match &evaluation.original {Some(original)=>digest(&(hash,original)).map_err(Into::into),None=>Ok(hash)}
 }
 fn validate_evaluation(
     spec: &ResistanceNativeStudySpec,
@@ -1037,6 +1071,15 @@ fn validate_evaluation(
     limits: &ResistanceStudyLimits,
 ) -> StudyResult<()> {
     let failure = ResistanceStudyError::EvaluatorContract;
+    if let Some(original)=&evaluation.original {
+        let cell=evaluation.matrix.iter().find(|c|c.tp_pct==original.tp_pct && c.sl_pct==original.sl_pct).ok_or_else(||failure("native original pair missing"))?;
+        original.validate(cell,limits.max_retained_bytes/(spec.packet_size+2))?;
+        let rows=original.model_daily.iter().try_fold(0u64,|sum,day|sum.checked_add(day.row_count)).ok_or_else(||failure("native original row count overflow"))?;
+        if rows!=evaluation.eligible_setup_count as u64+cell.no_data_count as u64 {return Err(failure("native original scientific row weights differ"));}
+        if original.from_unix!=spec.options.from_unix || original.to_unix!=spec.options.to_unix || Some(original.observation_cutoff)!=spec.objective.observation_cutoff {
+            return Err(failure("native original scope differs"));
+        }
+    }
     if evaluation.candidate_id != trial.candidate_id
         || !hex(&evaluation.research_hash)
         || evaluation.matrix.len() != spec.research.tp_levels.len() * spec.research.sl_levels.len()
@@ -1118,6 +1161,7 @@ fn winner(
         None
     };
     Ok(ResistanceStudyWinner {
+        original: evaluation.original,
         trial,
         research_hash: evaluation.research_hash,
         objective_score: metric,
@@ -1371,6 +1415,7 @@ fn verify_resume(
                 return Err(bad("native winner does not match committed selection"));
             }
             let evaluation = ResistanceStudyTrialEvaluation {
+                original: saved.original.clone(),
                 candidate_id: trial.candidate_id.clone(),
                 research_hash: saved.research_hash.clone(),
                 matrix: saved.matrix.clone(),

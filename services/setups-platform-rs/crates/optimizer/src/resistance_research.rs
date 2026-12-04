@@ -14,6 +14,10 @@ use setups_analytics::{
 mod forecast;
 use forecast::NativeForecastMatrix;
 
+#[path = "resistance_manual_original.rs"]
+mod original;
+pub use original::*;
+
 /// Fixed per research, never a searched coordinate. None retains legacy trend
 /// in forward modes; explicit recipes are validated by the shared study schema.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -307,6 +311,7 @@ pub fn evaluate_resistance_research_batch_with_objective(
         cancel,
         None,
         None,
+        None,
         &mut progress,
     )
 }
@@ -334,6 +339,7 @@ pub fn evaluate_resistance_research_batch_with_archives(
         limits,
         cancel,
         Some(archives),
+        None,
         None,
         &mut progress,
     )
@@ -365,6 +371,7 @@ pub(super) fn analyze_materialized_resistance(
         cancel,
         None,
         Some(detector),
+        None,
         &mut progress,
     )
 }
@@ -381,6 +388,7 @@ fn evaluate_research_impl(
     cancel: &CancelToken,
     mut archives: Option<&mut ResistanceOperationArchives>,
     materialized: Option<ResistanceBatchResult>,
+    mut original: Option<&mut original::Capture>,
     progress: &mut dyn FnMut(ResistanceResearchProgress),
 ) -> Result<ResistanceResearchResult> {
     validate(spec, options)?;
@@ -598,6 +606,7 @@ fn evaluate_research_impl(
                     resolve_entry(&data.candles, setup, spec.analytics.time_shift_minutes)
                 else {
                     daily.record_setup(setup.close_time_unix)?;
+                    if let Some(capture) = original.as_deref_mut() { capture.row(setup.close_time_unix)?; }
                     for cell in &mut matrix {
                         cell.no_data_count += 1;
                     }
@@ -628,6 +637,7 @@ fn evaluate_research_impl(
                 }
                 eligible += 1;
                 let day = daily.record_setup(setup.close_time_unix)?;
+                if let Some(capture) = original.as_deref_mut() { capture.row(setup.close_time_unix)?; }
                 let visits = (data.candles.len() as u64)
                     .min(spec.horizon_minutes as u64)
                     .checked_mul(cells as u64 + u64::from(objective.observation_cutoff.is_some()))
@@ -693,6 +703,7 @@ fn evaluate_research_impl(
                         LimitStatus::PriceChangeFiltered => cell.price_change_filtered_count += 1,
                     }
                     if matches!(outcome.status, LimitStatus::Tp | LimitStatus::Sl) {
+                        if let Some(capture) = original.as_deref_mut() { capture.closed(setup.close_time_unix, outcome.status)?; }
                         let available_at = outcome
                             .close_time_unix
                             .and_then(|at| at.checked_add(60))

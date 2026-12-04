@@ -13,6 +13,9 @@ pub(super) mod resistance;
 #[path = "manual_resistance_orchestration.rs"]
 pub(super) mod native_orchestration;
 
+#[path = "manual_resistance_terminal.rs"]
+pub(super) mod native_terminal;
+
 fn database(error:setups_db::DbError)->JobError {
     let code=if setups_db::continuous::recovery::is_transient(&error){"persistence_unconfirmed"}
         else if error.to_string().contains("resource_limit"){"resource_limit"}else{"manual_storage_invalid"};

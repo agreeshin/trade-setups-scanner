@@ -65,8 +65,9 @@ fn manual_source_checked(owner:&str,study:i64,identity:&str,start:DateTime<Utc>,
     let from=spec["fromUnix"].as_i64().ok_or_else(||invalid("manual_period_invalid"))?;
     let to=spec["toUnix"].as_i64().ok_or_else(||invalid("manual_period_invalid"))?;
     let a=&archive;
+    let native=a.kernel=="original-resistance-manual-close-1";
     if owner.is_empty() || study<=0 || identity.len()!=32 || from>=to || a.observation_cutoff%60!=0
-        || a.kernel!="original-manual-close-1" || !a.tp_pct.is_finite() || !a.sl_pct.is_finite()
+        || !(a.kernel=="original-manual-close-1" || (native && spec["algorithmId"]=="resistance_short" && best["provenance"]["frozenInput"]["version"]==2)) || !a.tp_pct.is_finite() || !a.sl_pct.is_finite()
         || a.tp_pct<=0.0 || a.sl_pct<=0.0 || !(a.tp_pct/a.sl_pct).is_finite()
         || !best["provenance"].is_object() || !best["analytics"].is_object() {return Err(invalid("manual_source_invalid"));}
     let cell=best["matrix"].as_array().and_then(|cells|cells.iter().find(|c|c["tpPct"].as_f64()==Some(a.tp_pct)&&c["slPct"].as_f64()==Some(a.sl_pct)))
@@ -433,7 +434,7 @@ async fn original_observed_in(tx:&mut Transaction<'_,Postgres>,owner:&str,study:
     let manual=if artifact.is_none() {
         let source:Value=row.try_get("source")?;
         if row.try_get::<String,_>("study_identity")?!=row.try_get::<String,_>("current_identity")? || source_key(&source)?!=key
-            || kernel!="original-manual-close-1" {return Err(invalid("archive_source_mismatch"));}
+            || !matches!(kernel.as_str(),"original-manual-close-1"|"original-resistance-manual-close-1") {return Err(invalid("archive_source_mismatch"));}
         let archive=ManualArchive{observation_cutoff:source["observationCutoff"].as_i64().ok_or_else(||invalid("manual_source_invalid"))?,
             tp_pct:source["tpPct"].as_f64().ok_or_else(||invalid("manual_source_invalid"))?,sl_pct:source["slPct"].as_f64().ok_or_else(||invalid("manual_source_invalid"))?,kernel:kernel.clone(),minutes:vec![],model_daily:source.get("modelDaily").map(|v|serde_json::from_value(v.clone())).transpose().map_err(crate::json_error)?};
         let check=manual_source_checked(owner,study,&row.try_get::<String,_>("current_identity")?,

@@ -28,6 +28,7 @@ const CHART_WORKSPACE: &str = "0033_chart_workspace.sql";
 const RESISTANCE_LIVE_STATE: &str = "0034_resistance_live_state.sql";
 const RESISTANCE_FIXED_FENCE: &str = "0035_resistance_fixed_fence.sql";
 const RESISTANCE_FIXED_PROGRESS: &str = "0036_resistance_fixed_progress.sql";
+const RESISTANCE_MANUAL_ORIGINAL: &str = "0037_resistance_manual_original.sql";
 const MIGRATIONS: &[&str] = &[
     BASELINE,
     RUN_NAMES,
@@ -56,6 +57,7 @@ const MIGRATIONS: &[&str] = &[
     RESISTANCE_LIVE_STATE,
     RESISTANCE_FIXED_FENCE,
     RESISTANCE_FIXED_PROGRESS,
+    RESISTANCE_MANUAL_ORIGINAL,
 ];
 
 fn migration_source(name: &str) -> &'static str {
@@ -93,6 +95,7 @@ fn migration_source(name: &str) -> &'static str {
         RESISTANCE_LIVE_STATE => include_str!("../migrations/0034_resistance_live_state.sql"),
         RESISTANCE_FIXED_FENCE => include_str!("../migrations/0035_resistance_fixed_fence.sql"),
         RESISTANCE_FIXED_PROGRESS => include_str!("../migrations/0036_resistance_fixed_progress.sql"),
+        RESISTANCE_MANUAL_ORIGINAL => include_str!("../migrations/0037_resistance_manual_original.sql"),
         other => unreachable!("unknown migration {other}"),
     }
 }

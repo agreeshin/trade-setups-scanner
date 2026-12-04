@@ -564,7 +564,7 @@ pub async fn finish_fenced(
         .as_deref()
         .is_some_and(|status| matches!(status, "running" | "pausing" | "cancel_requested"))
     {
-        if archive.is_some() {
+        if archive.is_some() || result.is_some_and(|value|value["nativeResultVersion"]==1) {
             // A lost COMMIT ACK must verify what was committed, not turn an
             // already-terminal study into an unconditional default-success.
             let mut expected = result.cloned();
@@ -585,12 +585,9 @@ pub async fn finish_fenced(
                     "study_display_manual_terminal_conflict".into(),
                 ));
             }
-            crate::study_display::seal_manual_in(
-                &mut tx,
-                id,
-                archive.expect("archive presence checked"),
-            )
-            .await?;
+            if let Some(archive)=archive {
+                crate::study_display::seal_manual_in(&mut tx,id,archive).await?;
+            }
         }
         tx.commit().await?;
         return Ok(());
