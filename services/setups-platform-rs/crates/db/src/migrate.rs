@@ -25,6 +25,7 @@ const CONTINUOUS_USER_PAUSE: &str = "0030_continuous_user_pause.sql";
 const MANUAL_RESUME_QUEUE: &str = "0031_manual_resume_queue.sql";
 const STUDY_CURRENT_PRESENTATION: &str = "0032_study_current_presentation.sql";
 const CHART_WORKSPACE: &str = "0033_chart_workspace.sql";
+const RESISTANCE_LIVE_STATE: &str = "0034_resistance_live_state.sql";
 const MIGRATIONS: &[&str] = &[
     BASELINE,
     RUN_NAMES,
@@ -50,6 +51,7 @@ const MIGRATIONS: &[&str] = &[
     MANUAL_RESUME_QUEUE,
     STUDY_CURRENT_PRESENTATION,
     CHART_WORKSPACE,
+    RESISTANCE_LIVE_STATE,
 ];
 
 fn migration_source(name: &str) -> &'static str {
@@ -84,6 +86,7 @@ fn migration_source(name: &str) -> &'static str {
         MANUAL_RESUME_QUEUE => include_str!("../migrations/0031_manual_resume_queue.sql"),
         STUDY_CURRENT_PRESENTATION => include_str!("../migrations/0032_study_current_presentation.sql"),
         CHART_WORKSPACE => include_str!("../migrations/0033_chart_workspace.sql"),
+        RESISTANCE_LIVE_STATE => include_str!("../migrations/0034_resistance_live_state.sql"),
         other => unreachable!("unknown migration {other}"),
     }
 }
@@ -145,6 +148,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn resistance_live_state_migration_is_registered() {
+        assert_eq!(MIGRATIONS.last(), Some(&RESISTANCE_LIVE_STATE));
+        let source = migration_source(RESISTANCE_LIVE_STATE);
+        assert!(source.contains("CREATE TABLE resistance_live_states"));
+        assert!(source.contains("CREATE TABLE resistance_live_references"));
+        assert!(!source.contains("ALTER TABLE"));
+    }
+
+    #[test]
     fn run_names_migration_is_registered_after_baseline() {
         assert_eq!(
             MIGRATIONS,
@@ -173,6 +185,7 @@ mod tests {
                 MANUAL_RESUME_QUEUE,
                 STUDY_CURRENT_PRESENTATION,
                 CHART_WORKSPACE,
+                RESISTANCE_LIVE_STATE,
             ]
         );
         let source = migration_source(RUN_NAMES);

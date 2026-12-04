@@ -18,6 +18,7 @@ pub mod live_outcomes;
 pub mod migrate;
 pub mod optimization;
 pub mod push;
+pub mod resistance_live;
 pub mod runs;
 pub mod study_actual;
 pub mod study_display;
