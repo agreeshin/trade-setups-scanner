@@ -18,6 +18,7 @@ struct Feed {
     reads: usize,
     observations: Vec<i64>,
     quiet: bool,
+    repaired: bool,
 }
 pub(in crate::adaptive) struct Source(Mutex<Feed>, i64);
 impl Source {
@@ -32,6 +33,7 @@ impl Source {
                 reads: 0,
                 observations: Vec::new(),
                 quiet: false,
+                repaired: false,
             }),
             base,
         )
@@ -47,6 +49,9 @@ impl Source {
         f.changes
             .push((revision, self.1 + from * 60, self.1 + end * 60));
     }
+    pub(in crate::adaptive) fn repair_prefix(&self) {
+        let mut f=self.0.lock().unwrap();assert!(!f.repaired);f.repaired=true;f.revision+=1;let revision=f.revision;assert!(f.changes.len()<8);f.changes.push((revision,self.1+600,self.1+660));
+    }
 }
 impl OhlcSource for Source {
     async fn read(&self, q: &OhlcSourceQuery) -> Result<OhlcPage, String> {
@@ -57,7 +62,7 @@ impl OhlcSource for Source {
         let bars = (0..f.end)
             .filter(|m| self.1 + m * 60 >= q.from_unix && self.1 + m * 60 < q.to_unix)
             .map(|m| {
-                let close = if f.quiet && (80..91).contains(&m) {
+                let close = if f.repaired && m==10 {"101"} else if f.quiet && (80..91).contains(&m) {
                     "1"
                 } else {
                     "100"

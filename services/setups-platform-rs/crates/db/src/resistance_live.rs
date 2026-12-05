@@ -246,6 +246,11 @@ fn identity_document(identity: &Identity) -> Result<(Value, String), Error> {
     Ok((value, checksum(&bytes)))
 }
 
+// Internal metadata binding only; never controller/source permission.
+pub(crate) fn identity_hash(identity: &Identity) -> Result<String, Error> {
+    Ok(identity_document(identity)?.1)
+}
+
 const SELECT_STATE: &str = "select id,identity,identity_hash,sequence,next_open_unix,checksum,retired,case when octet_length(payload)<=33554432 then payload end payload from resistance_live_states";
 fn head(row: &PgRow) -> Result<Head, Error> {
     Ok(Head {
@@ -336,7 +341,7 @@ pub(crate) async fn identity_for_head_in(
     Ok(identity)
 }
 
-async fn lock(tx: &mut Transaction<'_, Postgres>) -> Result<(), Error> {
+pub(crate) async fn lock(tx: &mut Transaction<'_, Postgres>) -> Result<(), Error> {
     // Dedicated component lock, never the research admission/storage lock.
     sqlx::query(
         "select set_config('statement_timeout','5000',true),set_config('lock_timeout','1000',true)",

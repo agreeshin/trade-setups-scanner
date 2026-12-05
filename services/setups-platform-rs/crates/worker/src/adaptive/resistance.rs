@@ -33,6 +33,7 @@ use std::{collections::BTreeSet, time::Duration};
 
 mod source;
 pub use source::{MarketSource, Observation, VerifiedSource};
+pub mod stopped_source;
 pub mod referenced;
 
 #[derive(Debug)]

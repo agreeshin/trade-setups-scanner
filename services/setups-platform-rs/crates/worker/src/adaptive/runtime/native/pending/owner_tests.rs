@@ -20,6 +20,9 @@ use std::sync::atomic::AtomicUsize;
 #[path = "recovery_tests.rs"]
 mod recovery_tests;
 
+#[path = "custody_tests.rs"]
+mod custody_tests;
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct PageQuery {
@@ -41,6 +44,9 @@ struct MdFixture {
     pages: Arc<AtomicUsize>,
     guards: Arc<AtomicUsize>,
     invalid_guard: Arc<AtomicBool>,
+    guard_delay_ms: Arc<AtomicUsize>,
+    catalog_fault: Arc<AtomicUsize>,
+    guard_queries: Arc<std::sync::Mutex<Vec<Value>>>,
     stop: Option<tokio::sync::oneshot::Sender<()>>,
     server: Option<tokio::task::JoinHandle<()>>,
 }
@@ -59,12 +65,15 @@ impl MdFixture {
         let guard_waiting = waiting;
         let invalid_guard = Arc::new(AtomicBool::new(false));
         let invalid = invalid_guard.clone();
+        let guard_delay_ms=Arc::new(AtomicUsize::new(0));let delay=guard_delay_ms.clone();
+        let catalog_fault=Arc::new(AtomicUsize::new(0));let catalog_mode=catalog_fault.clone();
+        let guard_queries=Arc::new(std::sync::Mutex::new(Vec::new()));let queries_seen=guard_queries.clone();
         let page_calls = pages.clone();
         let guard_calls = guards.clone();
         let mut listing=vec![json!({"id":1,"exchange":"bybit","category":"linear","symbol":"TEST","status":"active"})];
         if listed_waiting {listing.push(json!({"id":2,"exchange":"bybit","category":"linear","symbol":"OTHER","status":"active"}));}
         let app=Router::new()
-            .route("/v1/instruments",get(move ||{let listing=listing.clone();async move {Json(json!({"instruments":listing}))}}))
+            .route("/v1/instruments",get(move ||{let mut listing=listing.clone();let mode=catalog_mode.load(Ordering::SeqCst);async move {match mode {1=>listing[0]["symbol"]=json!("RELISTED"),2=>{listing.remove(0);},3=>listing.push(listing[0].clone()),_=>{}}Json(json!({"instruments":listing}))}}))
             .route("/v1/candles",get(move |Query(query):Query<PageQuery>| {
                 let source=if query.instrument_id==1 {page_source.clone()}else{assert_eq!(query.instrument_id,2);page_waiting.clone()};let calls=page_calls.clone();
                 async move {
@@ -76,12 +85,14 @@ impl MdFixture {
             }))
             .route("/v1/candles/tail-batch",post(move |Json(request):Json<Value>| {
                 let id=request["instrumentIds"][0].as_i64().unwrap();
-                let source=if id==1 {guard_source.clone()}else{assert_eq!(id,2);guard_waiting.clone()};let calls=guard_calls.clone();let invalid=invalid.clone();
+                let source=if id==1 {guard_source.clone()}else{assert_eq!(id,2);guard_waiting.clone()};let calls=guard_calls.clone();let invalid=invalid.clone();let delay=delay.clone();let seen=queries_seen.clone();
                 async move {
-                    assert!(calls.fetch_add(1,Ordering::SeqCst)<64);assert_eq!(request["instrumentIds"],json!([id]));
+                    assert!(calls.fetch_add(1,Ordering::SeqCst)<128);assert_eq!(request["instrumentIds"],json!([id]));
                     let queries:Vec<TailReadGuardQuery>=serde_json::from_value(request["readGuards"].clone()).unwrap();
                     assert_eq!(queries.len(),1);
                     let from=request["fromUnix"].as_i64().unwrap();let to=request["toUnix"].as_i64().unwrap();
+                    {let mut rows=seen.lock().unwrap();assert!(rows.len()<128);rows.push(json!({"query":queries[0],"cutoff":to}));}
+                    let ms=delay.load(Ordering::SeqCst);if ms>0 {tokio::time::sleep(Duration::from_millis(ms as u64)).await;}
                     let mut observation=source.observe(&queries[0],to).await.unwrap();
                     if invalid.load(Ordering::SeqCst) {observation.guard.status=setups_mdclient::TailReadGuardStatus::Invalid;}
                     let page=source.read(&OhlcSourceQuery {from_unix:from,to_unix:to,after_unix:None,limit:Some(1000)}).await.unwrap();
@@ -120,6 +131,9 @@ impl MdFixture {
             pages,
             guards,
             invalid_guard,
+            guard_delay_ms,
+            catalog_fault,
+            guard_queries,
             stop: Some(stop),
             server: Some(server),
         }

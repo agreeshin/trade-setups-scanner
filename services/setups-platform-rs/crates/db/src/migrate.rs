@@ -31,6 +31,7 @@ const RESISTANCE_FIXED_PROGRESS: &str = "0036_resistance_fixed_progress.sql";
 const RESISTANCE_MANUAL_ORIGINAL: &str = "0037_resistance_manual_original.sql";
 const NATIVE_ACTIVATION_AUTHORITY: &str = "0038_native_activation_authority.sql";
 const NATIVE_STOPPED_PREDECESSOR: &str = "0039_native_stopped_predecessor.sql";
+const NATIVE_STOPPED_SEALER: &str = "0040_native_stopped_sealer.sql";
 const MIGRATIONS: &[&str] = &[
     BASELINE,
     RUN_NAMES,
@@ -62,6 +63,7 @@ const MIGRATIONS: &[&str] = &[
     RESISTANCE_MANUAL_ORIGINAL,
     NATIVE_ACTIVATION_AUTHORITY,
     NATIVE_STOPPED_PREDECESSOR,
+    NATIVE_STOPPED_SEALER,
 ];
 
 fn migration_source(name: &str) -> &'static str {
@@ -102,6 +104,7 @@ fn migration_source(name: &str) -> &'static str {
         RESISTANCE_MANUAL_ORIGINAL => include_str!("../migrations/0037_resistance_manual_original.sql"),
         NATIVE_ACTIVATION_AUTHORITY => include_str!("../migrations/0038_native_activation_authority.sql"),
         NATIVE_STOPPED_PREDECESSOR => include_str!("../migrations/0039_native_stopped_predecessor.sql"),
+        NATIVE_STOPPED_SEALER => include_str!("../migrations/0040_native_stopped_sealer.sql"),
         other => unreachable!("unknown migration {other}"),
     }
 }
@@ -218,6 +221,7 @@ mod tests {
                 RESISTANCE_MANUAL_ORIGINAL,
                 NATIVE_ACTIVATION_AUTHORITY,
                 NATIVE_STOPPED_PREDECESSOR,
+                NATIVE_STOPPED_SEALER,
             ]
         );
         let source = migration_source(RUN_NAMES);
@@ -238,8 +242,17 @@ mod tests {
     }
 
     #[test]
+    fn stopped_sealer_lineage_migration_is_registered() {
+        assert_eq!(MIGRATIONS.last(),Some(&NATIVE_STOPPED_SEALER));
+        let source=migration_source(NATIVE_STOPPED_SEALER);
+        assert!(source.contains("CREATE TABLE native_stopped_generation_dependencies"));
+        assert!(source.contains("native_stopped_pin_source_dependency"));
+        assert!(source.contains("explicit source evidence migration"));
+    }
+
+    #[test]
     fn stopped_predecessor_storage_is_registered_without_data_backfill() {
-        assert_eq!(MIGRATIONS.last(),Some(&NATIVE_STOPPED_PREDECESSOR));
+        assert!(MIGRATIONS.contains(&NATIVE_STOPPED_PREDECESSOR));
         let source=migration_source(NATIVE_STOPPED_PREDECESSOR);
         assert!(source.contains("CREATE TABLE native_stopped_predecessors"));
         assert!(source.contains("CREATE TABLE native_stopped_body_pins"));

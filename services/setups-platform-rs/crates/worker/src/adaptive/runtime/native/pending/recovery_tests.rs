@@ -13,9 +13,10 @@ enum FixtureCase {
     Stopped,
     Scheduling,
     EpochMuted,
+    Custody(bool),
 }
 
-fn rss() -> Value {
+pub(super) fn rss() -> Value {
     let status = std::fs::read_to_string("/proc/self/status").unwrap();
     let value = |name: &str| {
         status
@@ -28,7 +29,7 @@ fn rss() -> Value {
     };
     json!({"rss_kib":value("VmRSS:"),"high_water_kib":value("VmHWM:")})
 }
-fn no_credit(owner: &AdaptiveLiveRuntime, stamp: u64) {
+pub(super) fn no_credit(owner: &AdaptiveLiveRuntime, stamp: u64) {
     let warmup = owner.warmup.as_ref().unwrap();
     let native = warmup.native.as_ref().unwrap();
     assert!(native.credited.is_empty());
@@ -229,6 +230,10 @@ async fn fixed_frontier_actual_paid_retry_and_neutral_reclaim() {
 async fn epoch_muted_actual_waiting_pending_source_codec_and_reconciliation() {
     readiness_fixture(FixtureCase::EpochMuted).await;
 }
+#[tokio::test]
+async fn stopped_custody_same_g_actual_paid_md_codec_and_role_transfer() {readiness_fixture(FixtureCase::Custody(true)).await;}
+#[tokio::test]
+async fn stopped_custody_new_g_actual_paid_md_codec_and_role_transfer() {readiness_fixture(FixtureCase::Custody(false)).await;}
 async fn readiness_fixture(case: FixtureCase) {
     let options: sqlx::postgres::PgConnectOptions = std::env::var("TEST_DATABASE_URL")
         .expect("explicit private TEST_DATABASE_URL required")
@@ -375,6 +380,7 @@ async fn readiness_fixture(case: FixtureCase) {
         assert_eq!(sqlx::query_scalar::<_,i32>("select live_init_attempt_limit from continuous_generations where id=$1").bind(lease.generation_id).fetch_one(&pool).await.unwrap(),attempt_limit);
         assert_eq!(md.pages.load(Ordering::SeqCst),page_calls);
         match case {
+            FixtureCase::Custody(same)=>super::custody_tests::exercise(same,&mut owner,&pool,md,&catalog,base,&active.slot,&ready,&waiting).await,
             FixtureCase::Observation=>referenced_tests::exercise(&mut owner,&pool,md,&catalog,base,&active.slot,&ready,&waiting).await,
             FixtureCase::Stopped=>stopped_tests::exercise(&pool,base,&active.slot,&ready,&waiting).await,
             FixtureCase::Commands=>dormant_commands(&pool,slot,lease.generation_id,frontier).await,

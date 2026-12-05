@@ -16,9 +16,9 @@ async fn insert(pool: &PgPool, row: &Value) -> Result<sqlx::postgres::PgQueryRes
         .bind(row["count"].as_i64().unwrap() as i32).bind(&row["proof"]).execute(pool).await
 }
 async fn pin(pool: &PgPool, row: &Value) -> Result<sqlx::postgres::PgQueryResult, sqlx::Error> {
-    sqlx::query("insert into native_stopped_body_pins(state_id,owner_id,profile_id,lane_key,instrument_key,first_epoch_revision,state_retired) values($1,$2,$3,$4,$5,$6,$7) on conflict do nothing")
+    sqlx::query("insert into native_stopped_body_pins(state_id,owner_id,profile_id,lane_key,instrument_key,first_epoch_revision,state_retired,source_generation_id) values($1,$2,$3,$4,$5,$6,$7,$8) on conflict do nothing")
         .bind(row["state"].as_i64().unwrap()).bind(row["owner"].as_str().unwrap()).bind(row["profile"].as_i64().unwrap()).bind(row["lane"].as_str().unwrap())
-        .bind(row["key"].as_str().unwrap()).bind(row["epoch"].as_i64().unwrap()).bind(row["retired"].as_bool().unwrap()).execute(pool).await
+        .bind(row["key"].as_str().unwrap()).bind(row["epoch"].as_i64().unwrap()).bind(row["retired"].as_bool().unwrap()).bind(row["source"].as_i64().unwrap()).execute(pool).await
 }
 async fn inventory(pool: &PgPool) -> Value {
     sqlx::query_scalar("select jsonb_build_object('manifests',(select coalesce(jsonb_agg(to_jsonb(m) order by epoch_revision),'[]') from native_stopped_predecessors m),'pins',(select coalesce(jsonb_agg(to_jsonb(p) order by state_id),'[]') from native_stopped_body_pins p))").fetch_one(pool).await.unwrap()
@@ -54,12 +54,12 @@ pub(super) async fn exercise(
     assert_eq!(inventory(pool).await, json!({"manifests":[],"pins":[]}));
     // Establish the exact pre-0039 schema while retaining real controller,
     // native bytes/checkpoints and references. Only empty extension is removed.
-    sqlx::raw_sql("drop table native_stopped_body_pins;drop table native_stopped_predecessors;drop function native_stopped_manifest_immutable();delete from kysely_migration where name='0039_native_stopped_predecessor.sql';").execute(pool).await.unwrap();
+    sqlx::raw_sql("drop table native_stopped_body_pins;drop table native_stopped_generation_dependencies;drop table native_stopped_predecessors;drop function native_stopped_manifest_immutable();delete from kysely_migration where name in('0039_native_stopped_predecessor.sql','0040_native_stopped_sealer.sql');").execute(pool).await.unwrap();
     assert!(
         setups_db::migrate::ensure_migrations(pool)
             .await
             .unwrap()
-            .starts_with("1 applied,")
+            .starts_with("2 applied,")
     );
     assert_eq!(authority_snapshot(pool, slot, generation).await, original);
     assert_eq!(references(pool, slot).await, roles);
@@ -167,7 +167,9 @@ pub(super) async fn exercise(
     second["authority"] = json!(2);
     second["hash"] = json!("b".repeat(64));
     assert_eq!(insert(pool, &second).await.unwrap().rows_affected(), 1);
-    let pin_row = json!({"state":waiting.head.id,"owner":"admin","profile":slot,"lane":format!("adaptive:{slot}"),"key":"bybit/linear/OTHER","epoch":1,"retired":false});
+    // Schema-only lineage fixture, not a sealer/custody acceptance receipt.
+    sqlx::query("insert into native_stopped_generation_dependencies(owner_id,profile_id,epoch_revision,generation_id) values('admin',$1,1,$2),('admin',$1,2,$2)").bind(slot).bind(generation).execute(pool).await.unwrap();
+    let pin_row = json!({"state":waiting.head.id,"owner":"admin","profile":slot,"lane":format!("adaptive:{slot}"),"key":"bybit/linear/OTHER","epoch":1,"retired":false,"source":generation});
     assert_eq!(pin(pool, &pin_row).await.unwrap().rows_affected(), 1);
     let pinned = inventory(pool).await;
     let mut duplicate = pin_row.clone();
@@ -356,6 +358,6 @@ pub(super) async fn exercise(
     );
     println!(
         "STOPPED_PREDECESSOR_DORMANT_ACTUAL {}",
-        json!({"migration_additive_no_backfill":true,"invalid_manifest_cases":invalid_count,"invalid_pin_cases":7,"immutable_manifest":true,"target_dormant_fk":true,"pin_retire_delete_protection":true,"pin_dedup":true,"real_body_cas_rollback":true,"native_fresh_replacement_stopped_replay_closed":true,"legacy_fresh_replay_unchanged":true,"runtime_epochs_and_tags_absent":true,"role_transfer_committed":false,"proof_sealed":false,"sealer_budget_lineage_0040_not_implemented":true,"authority_cut_ready":profiles::native_activation::AUTHORITY_CUT_READY})
+        json!({"migration_additive_no_backfill":true,"invalid_manifest_cases":invalid_count,"invalid_pin_cases":7,"immutable_manifest":true,"target_dormant_fk":true,"pin_retire_delete_protection":true,"pin_dedup":true,"real_body_cas_rollback":true,"native_fresh_replacement_stopped_replay_closed":true,"legacy_fresh_replay_unchanged":true,"runtime_epochs_and_tags_absent":true,"role_transfer_committed":false,"proof_sealed":false,"schema_probe_only_0040_sealer_not_invoked":true,"authority_cut_ready":profiles::native_activation::AUTHORITY_CUT_READY})
     );
 }
