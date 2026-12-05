@@ -6,6 +6,9 @@ use setups_replay::{OhlcBarDto, OhlcPage, OhlcSourceQuery};
 use sqlx::{Connection, Row};
 use std::sync::Mutex;
 
+#[path = "rejoin_tests.rs"]
+mod rejoin_tests;
+
 struct Feed {
     end: i64,
     revision: i64,

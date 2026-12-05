@@ -15,6 +15,10 @@ use setups_domain::{ResistanceShortParams, resistance::RESISTANCE_SHORT_ALGORITH
 use sha2::{Digest, Sha256};
 use sqlx::{PgPool, Postgres, Row, Transaction};
 
+#[path = "resistance_live/rejoin.rs"]
+mod rejoin;
+pub use rejoin::{RejoinStage, join_waiting_guarded, reconcile_waiting_join};
+
 pub const FORMAT: &str = "resistance-adaptive-progress-v1";
 const MAX_METADATA: usize = 4 * 1024 * 1024;
 fn invalid(code: &str) -> DbError {

@@ -163,6 +163,9 @@ impl PreparedState {
     pub fn bytes(&self) -> &[u8] {
         &self.payload
     }
+    pub fn next_open_unix(&self) -> i64 {
+        self.next_open_unix
+    }
     fn validate(&self) -> Result<(), Error> {
         if self.payload.is_empty() || self.payload.len() > MAX_CHECKPOINT_BYTES {
             return Err(Error::ResourceLimit);
