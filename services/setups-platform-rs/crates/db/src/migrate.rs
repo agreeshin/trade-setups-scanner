@@ -30,6 +30,7 @@ const RESISTANCE_FIXED_FENCE: &str = "0035_resistance_fixed_fence.sql";
 const RESISTANCE_FIXED_PROGRESS: &str = "0036_resistance_fixed_progress.sql";
 const RESISTANCE_MANUAL_ORIGINAL: &str = "0037_resistance_manual_original.sql";
 const NATIVE_ACTIVATION_AUTHORITY: &str = "0038_native_activation_authority.sql";
+const NATIVE_STOPPED_PREDECESSOR: &str = "0039_native_stopped_predecessor.sql";
 const MIGRATIONS: &[&str] = &[
     BASELINE,
     RUN_NAMES,
@@ -60,6 +61,7 @@ const MIGRATIONS: &[&str] = &[
     RESISTANCE_FIXED_PROGRESS,
     RESISTANCE_MANUAL_ORIGINAL,
     NATIVE_ACTIVATION_AUTHORITY,
+    NATIVE_STOPPED_PREDECESSOR,
 ];
 
 fn migration_source(name: &str) -> &'static str {
@@ -99,6 +101,7 @@ fn migration_source(name: &str) -> &'static str {
         RESISTANCE_FIXED_PROGRESS => include_str!("../migrations/0036_resistance_fixed_progress.sql"),
         RESISTANCE_MANUAL_ORIGINAL => include_str!("../migrations/0037_resistance_manual_original.sql"),
         NATIVE_ACTIVATION_AUTHORITY => include_str!("../migrations/0038_native_activation_authority.sql"),
+        NATIVE_STOPPED_PREDECESSOR => include_str!("../migrations/0039_native_stopped_predecessor.sql"),
         other => unreachable!("unknown migration {other}"),
     }
 }
@@ -214,6 +217,7 @@ mod tests {
                 RESISTANCE_FIXED_PROGRESS,
                 RESISTANCE_MANUAL_ORIGINAL,
                 NATIVE_ACTIVATION_AUTHORITY,
+                NATIVE_STOPPED_PREDECESSOR,
             ]
         );
         let source = migration_source(RUN_NAMES);
@@ -234,8 +238,17 @@ mod tests {
     }
 
     #[test]
+    fn stopped_predecessor_storage_is_registered_without_data_backfill() {
+        assert_eq!(MIGRATIONS.last(),Some(&NATIVE_STOPPED_PREDECESSOR));
+        let source=migration_source(NATIVE_STOPPED_PREDECESSOR);
+        assert!(source.contains("CREATE TABLE native_stopped_predecessors"));
+        assert!(source.contains("CREATE TABLE native_stopped_body_pins"));
+        assert!(source.contains("ON UPDATE RESTRICT ON DELETE RESTRICT"));
+    }
+
+    #[test]
     fn native_activation_authority_migration_is_registered_dormant() {
-        assert_eq!(MIGRATIONS.last(), Some(&NATIVE_ACTIVATION_AUTHORITY));
+        assert!(MIGRATIONS.contains(&NATIVE_ACTIVATION_AUTHORITY));
         let source=migration_source(NATIVE_ACTIVATION_AUTHORITY);
         assert!(source.contains("ADD COLUMN native_activation jsonb"));
         assert!(source.contains("adaptive_profiles_native_activation_v1"));

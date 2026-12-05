@@ -47,9 +47,9 @@ pub(crate) fn plan_command(
         return Err(invalid("authority_cut_closed"));
     }
     let before = decode(value, revision)?;
-    // Missing epoch proves no CURRENT authorized native epoch, not historical
-    // non-use. Only explicit authenticated Play can create a fresh one; no GET,
-    // migration, startup or research handoff may infer/backfill one.
+    // Missing epoch is not historical proof. Existing profiles need explicit
+    // Play; only a proven new INSERT has the fresh-handoff hook below. No GET,
+    // migration, startup or existing-profile handoff may infer/backfill one.
     let effective_running = was_running && before.is_some();
     let effect = classify_native_command(
         play,
@@ -150,4 +150,28 @@ mod tests {
         assert_eq!(stop.receipt()["epochBefore"], epoch);
         assert!(!stop.admission());
     }
+}
+
+#[path = "stopped_predecessor.rs"]
+pub mod stopped_predecessor;
+
+/// Call only immediately after this transaction actually INSERTed a new native
+/// profile from its authorized fresh handoff. Never infer freshness from NULL
+/// epoch or desired_running on an existing row. Existing/replayed handoffs do
+/// not call this; the outer handoff COMMIT remains the only acceptance ACK.
+pub(super) async fn initial_handoff_epoch_in(
+    tx:&mut Transaction<'_,Postgres>,owner:&str,id:i64,generation:i64,
+)->Result<Option<NativeActivationEpoch>,DbError> {
+    if !AUTHORITY_CUT_READY {return Ok(None);}
+    let row=sqlx::query("select floor(extract(epoch from clock_timestamp())/60)::bigint*60 closed,s.live_watermark from adaptive_profiles p join continuous_slots s on s.id=p.id join continuous_generations g on g.id=p.accepted_generation_id where p.id=$1 and p.owner_id=$2 and p.algorithm_id='resistance_short' and p.desired_running and p.control_revision=1 and p.native_activation is null and g.id=$3 and g.owner_id=p.owner_id and g.slot_id=p.id and g.algorithm_id=p.algorithm_id and g.accepted and g.status='completed' and g.result->>'format'='resistance-continuous-v1' for update of p,s")
+        .bind(id).bind(owner).bind(generation).fetch_optional(&mut **tx).await?;
+    let row=row.ok_or_else(||invalid("fresh_handoff_epoch_binding"))?;
+    let closed:i64=row.try_get("closed")?;let watermark:Option<i64>=row.try_get("live_watermark")?;
+    if watermark.is_some_and(|value|value<0 || value%60!=0) {return Err(invalid("fresh_handoff_watermark"));}
+    let epoch=NativeActivationEpoch {version:1,epoch_revision:1,admission_close_unix:closed,
+        publication_floor_close_unix:closed.max(watermark.unwrap_or(0))};
+    epoch.validate(1).map_err(invalid)?;
+    let changed=sqlx::query("update adaptive_profiles set native_activation=$4 where id=$1 and owner_id=$2 and algorithm_id='resistance_short' and accepted_generation_id=$3 and desired_running and control_revision=1 and native_activation is null")
+        .bind(id).bind(owner).bind(generation).bind(json!(epoch)).execute(&mut **tx).await?.rows_affected();
+    if changed!=1 {return Err(invalid("fresh_handoff_epoch_cas"));}Ok(Some(epoch))
 }

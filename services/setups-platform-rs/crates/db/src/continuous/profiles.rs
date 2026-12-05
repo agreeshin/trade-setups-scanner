@@ -270,6 +270,9 @@ async fn accept_handoffs_inner(
             sqlx::query("insert into adaptive_profiles(id,owner_id,algorithm_id,min_setups_per_day,desired_running,accepted_generation_id,error) values($1,$2,$3,$4::text::numeric,$5,$6,$7)")
                 .bind(id).bind(owner).bind(row.try_get::<String,_>("algorithm_id")?).bind(row.try_get::<String,_>("frequency")?)
                 .bind(running).bind(generation).bind(&error).execute(&mut *tx).await?;
+            if running && row.try_get::<String,_>("algorithm_id")?=="resistance_short" {
+                native_activation::initial_handoff_epoch_in(&mut tx,owner,id,generation).await?;
+            }
         } else {
             live::supersede_pending(&mut tx, id).await?;
             sqlx::query("update adaptive_profiles set accepted_generation_id=$2,error=null,updated_at=now() where id=$1")
