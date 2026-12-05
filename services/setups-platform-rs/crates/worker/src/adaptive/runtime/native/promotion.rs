@@ -162,27 +162,12 @@ async fn barrier(
         let mut waiting = false;
         if new_scope.contains(&key) {
             if let Some(listed) = listed {
-                let Some((head, disposition)) =
-                    owner.native.as_ref().unwrap().confirmed_disposition(&key)
-                else {
-                    return Ok(None);
-                };
-                if head.next_open_unix != frontier {
-                    return Ok(None);
-                }
-                let ready = match disposition {
-                    engine::Disposition::Ready => true,
-                    engine::Disposition::Waiting { .. } => false,
-                    engine::Disposition::CatchingUp { .. } | engine::Disposition::Unobserved => {
-                        return Ok(None);
-                    }
-                };
                 let Some(progress) =
                     native_store::load_progress(data_pool, owner.lease.generation_id, &key).await?
                 else {
                     return Ok(None);
                 };
-                if progress.head != *head || progress.instrument_id != listed.id {
+                if progress.head.next_open_unix != frontier || progress.instrument_id != listed.id {
                     return Ok(None);
                 }
                 let saved = reference(
@@ -220,13 +205,31 @@ async fn barrier(
                     client,
                     instrument_id: listed.id,
                 };
-                let seen = source.observe(&query, frontier).await?;
-                if seen.earliest_open != Some(identity.source.canonical_start)
-                    || query.validated_token(Some(&seen.guard)).is_none()
-                {
-                    return Err(engine::Error::SourceChanged.into());
-                }
-                drop(saved);
+                let sealed = owner.native.as_ref().unwrap().confirmed_disposition(&key)
+                    .filter(|(head, _)| **head == progress.head).map(|(_, disposition)| disposition.clone());
+                let disposition = if let Some(disposition) = sealed {
+                    let seen = source.observe(&query, frontier).await?;
+                    if seen.earliest_open != Some(identity.source.canonical_start)
+                        || query.validated_token(Some(&seen.guard)).is_none() {
+                        return Err(engine::Error::SourceChanged.into());
+                    }
+                    drop(saved);
+                    disposition
+                } else {
+                    let instrument = setups_db::continuous::outbox::resistance::Instrument {
+                        exchange: parts[0].into(), category: parts[1].into(), symbol: parts[2].into(),
+                    };
+                    // This turn owns one full restore, never a new ACK/witness.
+                    let run = engine::Run::restore(engine::Profile::parse(candidate.slot.clone())?, instrument, progress.clone(), saved)?;
+                    run.recover_disposition(&source, frontier, None).await?
+                };
+                owner.supervisor.permit().check()?;
+                if stopped.load(Ordering::SeqCst) { return Ok(None); }
+                let ready = match disposition {
+                    engine::Disposition::Ready => true,
+                    engine::Disposition::Waiting { .. } => false,
+                    engine::Disposition::CatchingUp { .. } | engine::Disposition::Unobserved => return Ok(None),
+                };
                 if ready {
                     result.initial.push(live::InitialAdaptiveCheckpoint {
                         instrument_key: key.clone(),

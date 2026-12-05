@@ -606,6 +606,45 @@ impl ResistanceCore {
     pub fn next_open_at(&self) -> i64 {
         self.next_open_at
     }
+    /// Last processed interval only. No input has been observed at the origin;
+    /// querying or restoring this summary never advances any engine or cursor.
+    pub fn readiness_summary(
+        &self,
+    ) -> Result<Option<(ResistanceReadiness, ResistanceGate)>, ResistanceError> {
+        if let Some(error) = &self.failure {
+            return Err(error.clone());
+        }
+        Ok((self.next_open_at > self.identity.canonical_start).then(|| self.current_readiness()))
+    }
+    fn current_readiness(&self) -> (ResistanceReadiness, ResistanceGate) {
+        if let Some(from_at) = self.historical_gap {
+            return (
+                ResistanceReadiness::HistoricalGap { from_at },
+                if self.params.require_divergence {
+                    ResistanceGate::Unavailable
+                } else {
+                    ResistanceGate::Bypassed
+                },
+            );
+        }
+        let run = self.running.as_ref().expect("nonterminated preparation");
+        let pivot = run.pivot.quality();
+        let imbalance = run.imbalance.quality();
+        let readiness = if pivot == Quality::Ready && imbalance == Quality::Ready {
+            ResistanceReadiness::Ready
+        } else {
+            ResistanceReadiness::Warmup { pivot, imbalance }
+        };
+        (
+            readiness,
+            divergence_gate_from(
+                self.params.require_divergence,
+                run.divergences
+                    .iter()
+                    .map(|slot| (slot.quality, slot.active.as_ref())),
+            ),
+        )
+    }
     /// Capacity-based retained upper bound, not RSS. Fixed metadata is charged
     /// conservatively; variable queues use actual allocation capacities.
     pub fn retained_capacity_bytes(&self) -> usize {
@@ -673,8 +712,9 @@ impl ResistanceCore {
             self.historical_gap.get_or_insert(self.next_open_at);
             self.running = None;
         }
-        if let Some(from_at) = self.historical_gap {
+        if self.historical_gap.is_some() {
             self.next_open_at = close_at;
+            let (readiness, divergence_gate) = self.current_readiness();
             return Ok(ResistanceFrame {
                 identity: self.identity.clone(),
                 params: self.params.clone(),
@@ -685,12 +725,8 @@ impl ResistanceCore {
                 as_of: close_at,
                 close: input.map(|hlc| hlc.close),
                 score: None,
-                readiness: ResistanceReadiness::HistoricalGap { from_at },
-                divergence_gate: if self.params.require_divergence {
-                    ResistanceGate::Unavailable
-                } else {
-                    ResistanceGate::Bypassed
-                },
+                readiness,
+                divergence_gate,
                 rays: Vec::new(),
                 imbalances: Vec::new(),
                 divergences: Vec::new(),
@@ -831,8 +867,8 @@ impl ResistanceCore {
             rays.len() + fragment_count + divergences.len(),
             self.limits.max_evidence_items,
         )?;
-        let divergence_gate = divergence_gate(self.params.require_divergence, &divergences);
-        let ready = pivot.quality == Quality::Ready && run.imbalance.quality() == Quality::Ready;
+        let (readiness, divergence_gate) = self.current_readiness();
+        let ready = readiness == ResistanceReadiness::Ready;
         let score = if ready {
             Some(
                 rays.iter()
@@ -853,14 +889,7 @@ impl ResistanceCore {
             as_of: end,
             close: Some(hlc.close),
             score,
-            readiness: if ready {
-                ResistanceReadiness::Ready
-            } else {
-                ResistanceReadiness::Warmup {
-                    pivot: pivot.quality,
-                    imbalance: run.imbalance.quality(),
-                }
-            },
+            readiness,
             divergence_gate,
             rays,
             imbalances: roots.into_values().collect(),
@@ -1111,15 +1140,29 @@ fn part_in_band(lower: Fixed, upper: Fixed, close: Fixed, pct: Fixed) -> Result<
     Ok(pct != Fixed::ZERO)
 }
 fn divergence_gate(required: bool, slots: &[ResistanceDivergenceEvidence]) -> ResistanceGate {
+    divergence_gate_from(
+        required,
+        slots
+            .iter()
+            .map(|slot| (slot.quality, slot.active.as_ref())),
+    )
+}
+fn divergence_gate_from<'a>(
+    required: bool,
+    slots: impl Iterator<Item = (Quality, Option<&'a DivergenceZone>)>,
+) -> ResistanceGate {
     if !required {
-        ResistanceGate::Bypassed
-    } else if slots.iter().any(|d| {
-        d.active
-            .as_ref()
-            .is_some_and(|z| z.direction == Direction::Bearish && z.end_at.is_none())
-    }) {
-        ResistanceGate::Passed
-    } else if slots.iter().all(|d| d.quality == Quality::Ready) {
+        return ResistanceGate::Bypassed;
+    }
+    let mut all_ready = true;
+    for (quality, active) in slots {
+        if active.is_some_and(|zone| zone.direction == Direction::Bearish && zone.end_at.is_none())
+        {
+            return ResistanceGate::Passed;
+        }
+        all_ready &= quality == Quality::Ready;
+    }
+    if all_ready {
         ResistanceGate::NotMatched
     } else {
         ResistanceGate::Unavailable

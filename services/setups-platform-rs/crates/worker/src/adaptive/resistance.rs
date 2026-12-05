@@ -378,6 +378,7 @@ pub struct Run {
     previous: Option<store::Progress>,
     read_token: TailReadToken,
     cursor: i64,
+    restored_readiness: Option<setups_replay::ResistanceReplayReadiness>,
 }
 impl Run {
     pub async fn new<S: VerifiedSource>(
@@ -466,6 +467,7 @@ impl Run {
             bootstrap,
             previous: None,
             read_token,
+            restored_readiness: None,
         })
     }
     pub fn restore(
@@ -511,6 +513,14 @@ impl Run {
         if detector.next_open_at() != saved.head.next_open_unix {
             return Err(Error::Invalid("restore_cursor"));
         }
+        let restored_readiness = detector.readiness_summary()?.map(|(score, divergence_gate)| {
+            setups_replay::ResistanceReplayReadiness {
+                from_open_unix: detector.next_open_at() - 60,
+                to_open_unix: detector.next_open_at(),
+                score,
+                divergence_gate,
+            }
+        });
         Ok(Self {
             cursor: detector.next_open_at(),
             profile,
@@ -522,6 +532,7 @@ impl Run {
             checkpoint: saved.payload,
             read_token: md_token(&progress.read_token),
             previous: Some(progress),
+            restored_readiness,
         })
     }
     async fn verify<S: VerifiedSource>(
@@ -547,6 +558,27 @@ impl Run {
         }
         q.validated_token(Some(&seen.guard))
             .ok_or(Error::SourceChanged)
+    }
+    /// Consumes one fully validated durable restore, without replay or credit.
+    /// The scalar summary was captured from that same authoritative decode.
+    pub async fn recover_disposition<S: VerifiedSource>(
+        self,
+        source: &S,
+        cutoff: i64,
+        cancel: Option<&CancelToken>,
+    ) -> Result<Disposition, Error> {
+        cancelled(cancel)?;
+        let previous = self.previous.as_ref().ok_or(Error::Invalid("readiness_requires_durable_restore"))?;
+        if cutoff < self.initialization.anchor_close_unix
+            || cutoff != self.cursor
+            || previous.head.next_open_unix != self.cursor
+            || format!("{:x}", Sha256::digest(&self.checkpoint)) != previous.head.checksum
+        {
+            return Err(Error::Invalid("readiness_durable_head_binding"));
+        }
+        self.verify(source, self.cursor, &self.read_token, cutoff, cancel).await?;
+        cancelled(cancel)?;
+        Ok(Disposition::from_page(self.cursor, cutoff, self.restored_readiness.as_ref()))
     }
     pub async fn prepare<S: VerifiedSource>(
         mut self,

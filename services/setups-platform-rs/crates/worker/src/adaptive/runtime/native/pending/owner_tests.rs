@@ -17,6 +17,9 @@ use setups_replay::{OhlcBarDto, OhlcSource, OhlcSourceQuery};
 use sqlx::Connection;
 use std::sync::atomic::AtomicUsize;
 
+#[path = "recovery_tests.rs"]
+mod recovery_tests;
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct PageQuery {
@@ -26,9 +29,9 @@ struct PageQuery {
     after_unix: Option<i64>,
     limit: Option<u32>,
 }
-fn candle(bar: OhlcBarDto) -> Value {
+fn candle(bar: OhlcBarDto, instrument_id: i64) -> Value {
     let value = serde_json::to_value(bar).unwrap();
-    json!({"instrumentId":1,"source":"bybit","openTimeUnix":value["openTimeUnix"],
+    json!({"instrumentId":instrument_id,"source":"bybit","openTimeUnix":value["openTimeUnix"],
         "open":value["close"],"high":value["high"],"low":value["low"],"close":value["close"],
         "volume":"1","quoteTurnover":"1"})
 }
@@ -37,39 +40,52 @@ struct MdFixture {
     source: Arc<Source>,
     pages: Arc<AtomicUsize>,
     guards: Arc<AtomicUsize>,
+    invalid_guard: Arc<AtomicBool>,
     stop: Option<tokio::sync::oneshot::Sender<()>>,
     server: Option<tokio::task::JoinHandle<()>>,
 }
 impl MdFixture {
     async fn new(base: i64) -> Self {
+        Self::with_waiting(base, false).await
+    }
+    async fn with_waiting(base: i64, listed_waiting: bool) -> Self {
         let source = Arc::new(Source::new(base));
+        let waiting = Arc::new(Source::new(base + 3540));
         let pages = Arc::new(AtomicUsize::new(0));
         let guards = Arc::new(AtomicUsize::new(0));
         let page_source = source.clone();
         let guard_source = source.clone();
+        let page_waiting = waiting.clone();
+        let guard_waiting = waiting;
+        let invalid_guard = Arc::new(AtomicBool::new(false));
+        let invalid = invalid_guard.clone();
         let page_calls = pages.clone();
         let guard_calls = guards.clone();
+        let mut listing=vec![json!({"id":1,"exchange":"bybit","category":"linear","symbol":"TEST","status":"active"})];
+        if listed_waiting {listing.push(json!({"id":2,"exchange":"bybit","category":"linear","symbol":"OTHER","status":"active"}));}
         let app=Router::new()
-            .route("/v1/instruments",get(||async {Json(json!({"instruments":[{"id":1,"exchange":"bybit","category":"linear","symbol":"TEST","status":"active"}]}))}))
+            .route("/v1/instruments",get(move ||{let listing=listing.clone();async move {Json(json!({"instruments":listing}))}}))
             .route("/v1/candles",get(move |Query(query):Query<PageQuery>| {
-                let source=page_source.clone();let calls=page_calls.clone();
+                let source=if query.instrument_id==1 {page_source.clone()}else{assert_eq!(query.instrument_id,2);page_waiting.clone()};let calls=page_calls.clone();
                 async move {
-                    assert_eq!(query.instrument_id,1);assert!(calls.fetch_add(1,Ordering::SeqCst)<16);
+                    assert!(calls.fetch_add(1,Ordering::SeqCst)<16);
                     let page=source.read(&OhlcSourceQuery {from_unix:query.from_unix,to_unix:query.to_unix,
                         after_unix:query.after_unix,limit:query.limit}).await.unwrap();
-                    Json(json!({"candles":page.bars.into_iter().map(candle).collect::<Vec<_>>(),"nextCursorUnix":page.next_cursor_unix}))
+                    Json(json!({"candles":page.bars.into_iter().map(|bar|candle(bar,query.instrument_id)).collect::<Vec<_>>(),"nextCursorUnix":page.next_cursor_unix}))
                 }
             }))
             .route("/v1/candles/tail-batch",post(move |Json(request):Json<Value>| {
-                let source=guard_source.clone();let calls=guard_calls.clone();
+                let id=request["instrumentIds"][0].as_i64().unwrap();
+                let source=if id==1 {guard_source.clone()}else{assert_eq!(id,2);guard_waiting.clone()};let calls=guard_calls.clone();let invalid=invalid.clone();
                 async move {
-                    assert!(calls.fetch_add(1,Ordering::SeqCst)<32);assert_eq!(request["instrumentIds"],json!([1]));
+                    assert!(calls.fetch_add(1,Ordering::SeqCst)<32);assert_eq!(request["instrumentIds"],json!([id]));
                     let queries:Vec<TailReadGuardQuery>=serde_json::from_value(request["readGuards"].clone()).unwrap();
                     assert_eq!(queries.len(),1);
                     let from=request["fromUnix"].as_i64().unwrap();let to=request["toUnix"].as_i64().unwrap();
-                    let observation=source.observe(&queries[0],to).await.unwrap();
+                    let mut observation=source.observe(&queries[0],to).await.unwrap();
+                    if invalid.load(Ordering::SeqCst) {observation.guard.status=setups_mdclient::TailReadGuardStatus::Invalid;}
                     let page=source.read(&OhlcSourceQuery {from_unix:from,to_unix:to,after_unix:None,limit:Some(1000)}).await.unwrap();
-                    let rows=page.bars.into_iter().map(candle).collect::<Vec<_>>();
+                    let rows=page.bars.into_iter().map(|bar|candle(bar,id)).collect::<Vec<_>>();
                     let mut missing=Vec::new();let mut cursor=from;let mut contiguous=None;
                     for row in &rows {
                         let open=row["openTimeUnix"].as_i64().unwrap();
@@ -78,7 +94,7 @@ impl MdFixture {
                         cursor=open+60;
                     }
                     if cursor<to {missing.push(json!({"fromUnix":cursor,"toUnix":to}));}
-                    Json(json!({"checkedAt":"native-owner-fixture","instruments":[{"instrumentId":1,"status":"known",
+                    Json(json!({"checkedAt":"native-owner-fixture","instruments":[{"instrumentId":id,"status":"known",
                         "earliestStoredOpenTimeUnix":observation.earliest_open,
                         "latestStoredOpenTimeUnix":rows.last().map(|row|row["openTimeUnix"].as_i64().unwrap()),
                         "contiguousThroughOpenTimeUnix":contiguous,"missingRanges":missing,"candles":rows,"readGuard":observation.guard}]}))
@@ -103,6 +119,7 @@ impl MdFixture {
             source,
             pages,
             guards,
+            invalid_guard,
             stop: Some(stop),
             server: Some(server),
         }

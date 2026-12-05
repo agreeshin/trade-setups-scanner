@@ -21,6 +21,8 @@ struct FixtureHooks {
     discard_next_commit_reply: bool,
     discarded_commit_replies: usize,
     last_ack: Option<Ack>,
+    discard_owner_acks: bool,
+    discarded_owner_acks: usize,
 }
 // Non-Clone, private construction: only the strong commit/ACK boundary below
 // can mint credit, and the same exact frame can never earn credit twice.
@@ -552,6 +554,10 @@ impl Warmup {
             {
                 let fixture = &mut self.native.as_mut().unwrap().fixture;
                 fixture.discarded_commit_replies += usize::from(ack.discarded_commit_reply);
+                if fixture.discard_owner_acks {
+                    fixture.discarded_owner_acks += 1;
+                    return Ok(());
+                }
                 fixture.last_ack = Some(ack.fixture_replay());
             }
             self.accept_native_ack(ack)?;

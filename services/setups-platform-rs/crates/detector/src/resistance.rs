@@ -426,6 +426,12 @@ impl ResistanceShortDetector {
     pub fn next_open_at(&self) -> i64 {
         self.core.next_open_at()
     }
+    /// Authoritative read-only summary of this already restored native core.
+    pub fn readiness_summary(
+        &self,
+    ) -> Result<Option<(ResistanceReadiness, ResistanceGate)>, ResistanceDetectorError> {
+        Ok(self.core.readiness_summary()?)
+    }
     pub fn last_signal_at(&self) -> Option<i64> {
         self.consumer.last_signal_at()
     }
