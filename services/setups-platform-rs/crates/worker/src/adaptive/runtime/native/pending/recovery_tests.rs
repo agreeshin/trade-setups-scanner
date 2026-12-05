@@ -1,5 +1,8 @@
 use super::*;
 
+#[path = "referenced_tests.rs"]
+mod referenced_tests;
+
 fn rss() -> Value {
     let status = std::fs::read_to_string("/proc/self/status").unwrap();
     let value = |name: &str| {
@@ -196,6 +199,13 @@ async fn dormant_commands(pool: &PgPool, slot: i64, generation: i64, frontier: i
 
 #[tokio::test]
 async fn native_readiness_recovery_empty_ram_real_md_pg_waiting_and_zero_credit() {
+    readiness_fixture(false).await;
+}
+#[tokio::test]
+async fn native_referenced_observation_actual_roles_source_and_fences() {
+    readiness_fixture(true).await;
+}
+async fn readiness_fixture(observation: bool) {
     let options: sqlx::postgres::PgConnectOptions = std::env::var("TEST_DATABASE_URL")
         .expect("explicit private TEST_DATABASE_URL required")
         .parse()
@@ -233,6 +243,7 @@ async fn native_readiness_recovery_empty_ram_real_md_pg_waiting_and_zero_credit(
         let base=(chrono::Utc::now().timestamp()-6000).div_euclid(900)*900;let frontier=base+3600;
         let accepted=accepted(&pool,slot,"OTHER",false,base).await;
         md=Some(MdFixture::with_waiting(base,true).await);let md=md.as_ref().unwrap();let catalog=md.client.instruments().await.unwrap();let stopped=AtomicBool::new(false);
+        if observation {md.source.append(61);}
         owner.refresh_warmup(&pool,&pool,vec![],None,&catalog,&[],&[],frontier,&stopped).await.unwrap();
         let lease=owner.warmup.as_ref().unwrap().lease.clone();let permit=owner.warmup.as_ref().unwrap().supervisor.permit().clone();let stamp=permit.fixture_progress_stamp();
         let original=claim_snapshot(&pool,lease.generation_id).await;
@@ -326,7 +337,11 @@ async fn native_readiness_recovery_empty_ram_real_md_pg_waiting_and_zero_credit(
         assert_eq!(final_paid["attempt"],json!(1));assert_eq!(final_paid["deadline"],Value::Null);assert_eq!(final_paid["initializer"],original["initializer"]);
         assert_eq!(sqlx::query_scalar::<_,i32>("select live_init_attempt_limit from continuous_generations where id=$1").bind(lease.generation_id).fetch_one(&pool).await.unwrap(),attempt_limit);
         assert_eq!(md.pages.load(Ordering::SeqCst),page_calls);
-        dormant_commands(&pool,slot,lease.generation_id,frontier).await;
+        if observation {
+            referenced_tests::exercise(&mut owner,&pool,md,&catalog,base,&active.slot,&ready,&waiting).await;
+        } else {
+            dormant_commands(&pool,slot,lease.generation_id,frontier).await;
+        }
         unchanged_bodies(&pool,lease.generation_id,[(&ready,&ready_before),(&waiting,&waiting_before)]).await;
     }).catch_unwind().await;
     let cleanup = owner.shutdown_warmup(&pool).await;

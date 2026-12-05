@@ -19,6 +19,10 @@ use sqlx::{PgPool, Postgres, Row, Transaction};
 mod rejoin;
 pub use rejoin::{RejoinStage, join_waiting_guarded, reconcile_waiting_join};
 
+#[path = "resistance_live/observation.rs"]
+mod observation;
+pub use observation::{ReferenceAuthority, ReferencedResumeObservation, observe_referenced_resume};
+
 pub const FORMAT: &str = "resistance-adaptive-progress-v1";
 const MAX_METADATA: usize = 4 * 1024 * 1024;
 fn invalid(code: &str) -> DbError {
