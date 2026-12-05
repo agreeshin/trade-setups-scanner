@@ -15,6 +15,9 @@ const OTHER_ALGORITHM: &str = "price_drop_volume_spike";
 const CUTOFF: i64 = 1_700_000_040;
 const INSTRUMENT: &str = "bybit/linear/BTCUSDT";
 
+#[path = "continuous_integration/native_activation.rs"]
+mod native_activation;
+
 struct TestDb {
     admin: PgPool,
     pool: PgPool,

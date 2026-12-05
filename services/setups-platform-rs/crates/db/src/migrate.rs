@@ -29,6 +29,7 @@ const RESISTANCE_LIVE_STATE: &str = "0034_resistance_live_state.sql";
 const RESISTANCE_FIXED_FENCE: &str = "0035_resistance_fixed_fence.sql";
 const RESISTANCE_FIXED_PROGRESS: &str = "0036_resistance_fixed_progress.sql";
 const RESISTANCE_MANUAL_ORIGINAL: &str = "0037_resistance_manual_original.sql";
+const NATIVE_ACTIVATION_AUTHORITY: &str = "0038_native_activation_authority.sql";
 const MIGRATIONS: &[&str] = &[
     BASELINE,
     RUN_NAMES,
@@ -58,6 +59,7 @@ const MIGRATIONS: &[&str] = &[
     RESISTANCE_FIXED_FENCE,
     RESISTANCE_FIXED_PROGRESS,
     RESISTANCE_MANUAL_ORIGINAL,
+    NATIVE_ACTIVATION_AUTHORITY,
 ];
 
 fn migration_source(name: &str) -> &'static str {
@@ -96,6 +98,7 @@ fn migration_source(name: &str) -> &'static str {
         RESISTANCE_FIXED_FENCE => include_str!("../migrations/0035_resistance_fixed_fence.sql"),
         RESISTANCE_FIXED_PROGRESS => include_str!("../migrations/0036_resistance_fixed_progress.sql"),
         RESISTANCE_MANUAL_ORIGINAL => include_str!("../migrations/0037_resistance_manual_original.sql"),
+        NATIVE_ACTIVATION_AUTHORITY => include_str!("../migrations/0038_native_activation_authority.sql"),
         other => unreachable!("unknown migration {other}"),
     }
 }
@@ -173,7 +176,7 @@ mod tests {
 
     #[test]
     fn resistance_fixed_progress_migration_is_registered() {
-        assert_eq!(MIGRATIONS.last(), Some(&RESISTANCE_FIXED_PROGRESS));
+        assert!(MIGRATIONS.contains(&RESISTANCE_FIXED_PROGRESS));
         assert!(migration_source(RESISTANCE_FIXED_PROGRESS).contains("CREATE TABLE resistance_fixed_progress"));
     }
 
@@ -209,6 +212,8 @@ mod tests {
                 RESISTANCE_LIVE_STATE,
                 RESISTANCE_FIXED_FENCE,
                 RESISTANCE_FIXED_PROGRESS,
+                RESISTANCE_MANUAL_ORIGINAL,
+                NATIVE_ACTIVATION_AUTHORITY,
             ]
         );
         let source = migration_source(RUN_NAMES);
@@ -226,6 +231,15 @@ mod tests {
         // фиксироваться; правило проверяется на живой БД в деплой-верификации.
         assert_eq!(BASELINE, "0010_baseline.sql");
         assert!(migration_source(BASELINE).contains("CREATE TABLE"));
+    }
+
+    #[test]
+    fn native_activation_authority_migration_is_registered_dormant() {
+        assert_eq!(MIGRATIONS.last(), Some(&NATIVE_ACTIVATION_AUTHORITY));
+        let source=migration_source(NATIVE_ACTIVATION_AUTHORITY);
+        assert!(source.contains("ADD COLUMN native_activation jsonb"));
+        assert!(source.contains("adaptive_profiles_native_activation_v1"));
+        assert!(!source.contains("UPDATE "));assert!(!source.contains("INSERT "));
     }
 
     #[tokio::test]

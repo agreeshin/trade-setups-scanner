@@ -46,6 +46,154 @@ async fn references(pool: &PgPool, slot: i64) -> Value {
         .bind(format!("adaptive:{slot}")).fetch_one(pool).await.unwrap()
 }
 
+async fn authority_snapshot(pool: &PgPool, slot: i64, generation: i64) -> Value {
+    sqlx::query_scalar("select jsonb_build_object('profile',(select to_jsonb(p) from adaptive_profiles p where id=$1),'generation',(select to_jsonb(g) from continuous_generations g where id=$2),'slot',(select to_jsonb(s) from continuous_slots s where id=$1),'lane',(select to_jsonb(w) from adaptive_live_warmup_lane w where id=1),'checkpoints',(select jsonb_agg(to_jsonb(c) order by instrument_key) from adaptive_live_checkpoints c where slot_id=$1),'archive',(select jsonb_agg(to_jsonb(c) order by instrument_key) from adaptive_profile_stopped_checkpoints c where profile_id=$1),'commands',(select count(*) from adaptive_profile_commands where profile_id=$1))")
+        .bind(slot).bind(generation).fetch_one(pool).await.unwrap()
+}
+async fn dormant_commands(pool: &PgPool, slot: i64, generation: i64, frontier: i64) {
+    use continuous::profiles::{self, CommandOutcome, ProfileCommand};
+    assert!(!profiles::native_activation::AUTHORITY_CUT_READY);
+    let listed = profiles::list(pool, "admin", Some("resistance_short"), 0, 50)
+        .await
+        .unwrap();
+    let active = &listed["profiles"][0];
+    assert_eq!(active["activeStatus"], "active");
+    assert_eq!(active["status"], "active");
+    assert!(active["liveReadinessSummary"].is_object());
+    assert!(active.get("nativeActivationEpoch").is_none());
+    assert!(active.get("_nativeActivation").is_none());
+    assert_eq!(
+        profiles::detail(pool, "admin", slot)
+            .await
+            .unwrap()
+            .unwrap()["status"],
+        "active"
+    );
+    let request = ProfileCommand {
+        expected_revision: 1,
+        expected_generation_id: generation,
+        request_id: "native-cut-closed-0001".into(),
+    };
+    for exhausted in [false, true] {
+        if exhausted {
+            sqlx::query("update continuous_generations set live_init_attempts=3,live_init_attempt_limit=3,live_init_status='exhausted' where id=$1").bind(generation).execute(pool).await.unwrap();
+        }
+        let before = authority_snapshot(pool, slot, generation).await;
+        assert!(matches!(
+            profiles::command(pool, "admin", slot, true, &request)
+                .await
+                .unwrap(),
+            CommandOutcome::Conflict("native_activation_authority_cut_closed")
+        ));
+        assert_eq!(
+            authority_snapshot(pool, slot, generation).await,
+            before,
+            "closed Play must not grant, archive, claim, change control or backfill epoch"
+        );
+    }
+    let old = ProfileCommand {
+        request_id: "native-old-play-receipt-01".into(),
+        ..request.clone()
+    };
+    let prior = json!({"version":0,"immutable":"original-native-receipt","grantedAttempts":3,"controlRevision":1});
+    sqlx::query("insert into adaptive_profile_commands(owner_id,request_id,profile_id,action,expected_revision,expected_generation_id,receipt) values('admin',$1,$2,'play',1,$3,$4)")
+        .bind(&old.request_id).bind(slot).bind(generation).bind(&prior).execute(pool).await.unwrap();
+    let stored:String=sqlx::query_scalar("select receipt::text from adaptive_profile_commands where owner_id='admin' and request_id=$1").bind(&old.request_id).fetch_one(pool).await.unwrap();
+    assert_eq!(
+        match profiles::command(pool, "admin", slot, true, &old)
+            .await
+            .unwrap()
+        {
+            CommandOutcome::Applied(receipt) => receipt,
+            _ => panic!("old receipt must replay before closed-cut check"),
+        },
+        prior
+    );
+    assert!(matches!(
+        profiles::command(pool, "admin", slot, false, &old)
+            .await
+            .unwrap(),
+        CommandOutcome::Conflict("profile_command_key_conflict")
+    ));
+    let stop = ProfileCommand {
+        request_id: "native-stop-receipt-0001".into(),
+        ..request.clone()
+    };
+    let receipt = match profiles::command(pool, "admin", slot, false, &stop)
+        .await
+        .unwrap()
+    {
+        CommandOutcome::Applied(value) => value,
+        _ => panic!("native Stop remains available"),
+    };
+    assert_eq!(receipt["nativeActivation"]["kind"], "stop");
+    assert!(receipt["nativeActivation"]["epochAfter"].is_null());
+    assert_eq!(receipt["controlRevision"], json!(2));
+    assert_eq!(receipt["grantedAttempts"], json!(0));
+    profiles::acknowledge_stops(pool, "admin").await.unwrap();
+    let stopped = ProfileCommand {
+        expected_revision: 2,
+        request_id: "native-stopped-play-0001".into(),
+        ..request
+    };
+    let before = authority_snapshot(pool, slot, generation).await;
+    assert!(matches!(
+        profiles::command(pool, "admin", slot, true, &stopped)
+            .await
+            .unwrap(),
+        CommandOutcome::Conflict("native_activation_authority_cut_closed")
+    ));
+    assert_eq!(authority_snapshot(pool, slot, generation).await, before);
+    // Schema record fixture only, not a Play/admission. A subsequent Stop/noop
+    // retains it and never upgrades immutable earlier receipts.
+    let epoch = json!({"version":1,"epochRevision":1,"admissionCloseUnix":frontier,"publicationFloorCloseUnix":frontier});
+    sqlx::query("update adaptive_profiles set native_activation=$2 where id=$1")
+        .bind(slot)
+        .bind(&epoch)
+        .execute(pool)
+        .await
+        .unwrap();
+    let noop = ProfileCommand {
+        request_id: "native-noop-stop-00001".into(),
+        ..stopped
+    };
+    let same = match profiles::command(pool, "admin", slot, false, &noop)
+        .await
+        .unwrap()
+    {
+        CommandOutcome::Applied(value) => value,
+        _ => panic!("Stop noop must remain available"),
+    };
+    assert_eq!(same["nativeActivation"]["epochBefore"], epoch);
+    assert_eq!(same["nativeActivation"]["epochAfter"], epoch);
+    assert_eq!(same["nativeActivation"]["kind"], "noop");
+    assert_eq!(
+        match profiles::command(pool, "admin", slot, false, &stop)
+            .await
+            .unwrap()
+        {
+            CommandOutcome::Applied(value) => value,
+            _ => panic!(),
+        },
+        receipt
+    );
+    assert_eq!(
+        match profiles::command(pool, "admin", slot, true, &old)
+            .await
+            .unwrap()
+        {
+            CommandOutcome::Applied(value) => value,
+            _ => panic!(),
+        },
+        prior
+    );
+    assert_eq!(sqlx::query_scalar::<_,String>("select receipt::text from adaptive_profile_commands where owner_id='admin' and request_id=$1").bind(&old.request_id).fetch_one(pool).await.unwrap(),stored);
+    println!(
+        "NATIVE_AUTHORITY_CLOSED_COMMANDS {}",
+        json!({"active_projection_preserved":true,"healthy_exhausted_stopped_play_closed":true,"stop_available":true,"original_receipt_bytes_preserved":true,"key_conflict":true,"epoch_record_fixture_only":true,"cut_ready":profiles::native_activation::AUTHORITY_CUT_READY})
+    );
+}
+
 #[tokio::test]
 async fn native_readiness_recovery_empty_ram_real_md_pg_waiting_and_zero_credit() {
     let options: sqlx::postgres::PgConnectOptions = std::env::var("TEST_DATABASE_URL")
@@ -178,6 +326,8 @@ async fn native_readiness_recovery_empty_ram_real_md_pg_waiting_and_zero_credit(
         assert_eq!(final_paid["attempt"],json!(1));assert_eq!(final_paid["deadline"],Value::Null);assert_eq!(final_paid["initializer"],original["initializer"]);
         assert_eq!(sqlx::query_scalar::<_,i32>("select live_init_attempt_limit from continuous_generations where id=$1").bind(lease.generation_id).fetch_one(&pool).await.unwrap(),attempt_limit);
         assert_eq!(md.pages.load(Ordering::SeqCst),page_calls);
+        dormant_commands(&pool,slot,lease.generation_id,frontier).await;
+        unchanged_bodies(&pool,lease.generation_id,[(&ready,&ready_before),(&waiting,&waiting_before)]).await;
     }).catch_unwind().await;
     let cleanup = owner.shutdown_warmup(&pool).await;
     if cleanup.is_err() {

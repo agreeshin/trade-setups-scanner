@@ -7,6 +7,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sqlx::{PgPool, Postgres, Row, Transaction};
 
+pub mod native_activation;
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ProfileLimits {
@@ -408,7 +410,7 @@ pub async fn command(
         }
         return Ok(CommandOutcome::Applied(prior.try_get("receipt")?));
     }
-    let row=sqlx::query("select p.*,g.live_init_attempts,g.live_init_attempt_limit,g.live_init_status,jsonb_build_object('attempts',g.live_init_attempts,'attemptLimit',g.live_init_attempt_limit,'status',g.live_init_status,'error',s.pending_error,'deadline',g.live_init_deadline,'nextAttemptAt',g.live_init_next_attempt_at,'initialization',g.live_initialization) before_state from adaptive_profiles p join continuous_generations g on g.id=p.accepted_generation_id join continuous_slots s on s.id=p.id where p.id=$1 and p.owner_id=$2 for update of p")
+    let row=sqlx::query("select p.*,g.algorithm_id native_generation_algorithm,g.status native_generation_status,g.accepted native_generation_accepted,g.result->>'format' native_generation_format,g.live_init_attempts,g.live_init_attempt_limit,g.live_init_status,jsonb_build_object('attempts',g.live_init_attempts,'attemptLimit',g.live_init_attempt_limit,'status',g.live_init_status,'error',s.pending_error,'deadline',g.live_init_deadline,'nextAttemptAt',g.live_init_next_attempt_at,'initialization',g.live_initialization) before_state from adaptive_profiles p join continuous_generations g on g.id=p.accepted_generation_id join continuous_slots s on s.id=p.id where p.id=$1 and p.owner_id=$2 for update of p")
         .bind(id).bind(owner).fetch_optional(&mut *tx).await?;
     let Some(row) = row else {
         return Ok(CommandOutcome::NotFound);
@@ -422,6 +424,17 @@ pub async fn command(
         return Ok(CommandOutcome::Conflict("profile_stopping"));
     }
     let was_running: bool = row.try_get("desired_running")?;
+    let is_native=row.try_get::<String,_>("algorithm_id")?=="resistance_short";
+    // Receipt replay above remains exact; Stop below remains available.
+    if is_native && play && !native_activation::AUTHORITY_CUT_READY {
+        return Ok(CommandOutcome::Conflict("native_activation_authority_cut_closed"));
+    }
+    if is_native && play && (row.try_get::<String,_>("native_generation_algorithm")?!="resistance_short"
+        || row.try_get::<String,_>("native_generation_status")?!="completed"
+        || !row.try_get::<bool,_>("native_generation_accepted")?
+        || row.try_get::<Option<String>,_>("native_generation_format")?.as_deref()!=Some("resistance-continuous-v1")) {
+        return Ok(CommandOutcome::Conflict("native_accepted_snapshot_unavailable"));
+    }
     let attempts: i32 = row.try_get("live_init_attempts")?;
     let mut attempt_limit: i32 = row.try_get("live_init_attempt_limit")?;
     let exhausted = row
@@ -444,7 +457,16 @@ pub async fn command(
             });
         }
     }
-    let change = was_running != play || (play && exhausted);
+    let native_plan=if is_native {
+        let (closed,watermark)=if play {
+            let closed:i64=sqlx::query_scalar("select floor(extract(epoch from clock_timestamp())/60)::bigint*60").fetch_one(&mut *tx).await?;
+            let watermark:Option<i64>=sqlx::query_scalar("select live_watermark from continuous_slots where id=$1 for update").bind(id).fetch_one(&mut *tx).await?;
+            (closed,watermark)
+        } else {(0,None)};
+        Some(native_activation::plan_command(play,was_running,exhausted,row.try_get("stop_pending")?,request.expected_revision,
+            row.try_get("native_activation")?,closed,watermark)?)
+    } else {None};
+    let change = was_running != play || (play && exhausted) || native_plan.as_ref().is_some_and(|plan|plan.admission());
     let revision = if change {
         request
             .expected_revision
@@ -454,6 +476,7 @@ pub async fn command(
         request.expected_revision
     };
     let grant = play && exhausted;
+    if let Some(plan)=&native_plan {plan.check_revision(request.expected_revision,revision)?;}
     if grant {
         attempt_limit = attempt_limit
             .checked_add(live::MAX_INITIALIZATION_ATTEMPTS)
@@ -475,6 +498,9 @@ pub async fn command(
         sqlx::query("update adaptive_profiles set desired_running=$3,stop_pending=not $3,control_revision=$4,error=null,updated_at=now() where id=$1 and owner_id=$2")
             .bind(id).bind(owner).bind(play).bind(revision).execute(&mut *tx).await?;
         if play {
+            if let Some(plan)=&native_plan {
+                native_activation::apply_play_in(&mut tx,id,request.expected_generation_id,revision,attempt_limit,plan).await?;
+            } else {
             if !was_running {
                 sqlx::query("delete from adaptive_profile_stopped_checkpoints where profile_id=$1")
                     .bind(id)
@@ -491,15 +517,22 @@ pub async fn command(
                 .bind(request.expected_generation_id).bind(attempt_limit).bind(!was_running).execute(&mut *tx).await?;
             sqlx::query("update continuous_slots set active_generation_id=case when $3 then null else active_generation_id end,pending_generation_id=$2,pending_status='warming',pending_error=null,readiness_frontier=null,status=case when not $3 and active_generation_id is not null then 'active' else 'warming' end,updated_at=now() where id=$1")
                 .bind(id).bind(request.expected_generation_id).bind(!was_running).execute(&mut *tx).await?;
+            }
         } else {
             sqlx::query("update continuous_slots set pending_generation_id=null,pending_status=null,pending_error=null,readiness_frontier=null,status='stopping',updated_at=now() where id=$1")
                 .bind(id).execute(&mut *tx).await?;
         }
     }
-    let receipt = json!({"profileId":id,"action":action,"desiredRunning":play,"controlRevision":revision,
+    let mut receipt = json!({"profileId":id,"action":action,"desiredRunning":play,"controlRevision":revision,
         "acceptedGenerationId":request.expected_generation_id,"requestId":request.request_id,"attemptsBefore":attempts,
         "limitBefore":row.try_get::<i32,_>("live_init_attempt_limit")?,"attemptLimit":attempt_limit,"grantedAttempts":if grant {3}else{0},
         "before":row.try_get::<Value,_>("before_state")?,"status":if play {"warming"}else if change || row.try_get::<bool,_>("stop_pending")? {"stopping"}else{"stopped"}});
+    if let Some(plan)=&native_plan {
+        receipt["nativeActivation"]=plan.receipt();
+        if serde_json::to_vec(&receipt).map_err(crate::json_error)?.len()>4096 {
+            return Err(DbError::Json("native activation receipt resource limit".into()));
+        }
+    }
     sqlx::query("insert into adaptive_profile_commands(owner_id,request_id,profile_id,action,expected_revision,expected_generation_id,receipt) values($1,$2,$3,$4,$5,$6,$7)")
         .bind(owner).bind(&request.request_id).bind(id).bind(action).bind(request.expected_revision).bind(request.expected_generation_id).bind(&receipt).execute(&mut *tx).await?;
     tx.commit().await?;
