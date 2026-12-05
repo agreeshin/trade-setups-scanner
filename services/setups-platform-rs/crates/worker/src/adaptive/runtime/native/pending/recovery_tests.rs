@@ -22,6 +22,29 @@ fn no_credit(owner: &AdaptiveLiveRuntime, stamp: u64) {
     assert!(native.fixture.last_ack.is_none());
     assert_eq!(warmup.supervisor.permit().fixture_progress_stamp(), stamp);
 }
+async fn unchanged_bodies(
+    pool: &PgPool,
+    generation: i64,
+    bodies: [(&native_store::Progress, &state::StoredState); 2],
+) {
+    for (progress, saved) in bodies {
+        assert_eq!(
+            native_store::load_progress(pool, generation, &saved.identity.instrument_key)
+                .await
+                .unwrap()
+                .as_ref(),
+            Some(progress)
+        );
+        let current = state::load_head(pool, &progress.head).await.unwrap();
+        assert_eq!(current.identity, saved.identity);
+        assert_eq!(current.head, saved.head);
+        assert_eq!(current.payload, saved.payload);
+    }
+}
+async fn references(pool: &PgPool, slot: i64) -> Value {
+    sqlx::query_scalar("select coalesce(jsonb_agg(jsonb_build_object('key',instrument_key,'role',role,'state',state_id) order by instrument_key,role),'[]'::jsonb) from resistance_live_references where owner_id='admin' and lane_key=$1")
+        .bind(format!("adaptive:{slot}")).fetch_one(pool).await.unwrap()
+}
 
 #[tokio::test]
 async fn native_readiness_recovery_empty_ram_real_md_pg_waiting_and_zero_credit() {
@@ -71,15 +94,63 @@ async fn native_readiness_recovery_empty_ram_real_md_pg_waiting_and_zero_credit(
         let native=owner.warmup.as_ref().unwrap().native.as_ref().unwrap();
         assert_eq!(native.fixture.discarded_owner_acks,2);assert_eq!(native.fixture.discarded_commit_replies,1);
         no_credit(&owner,stamp);
-        // Lose only request-local native metadata. Same actual paid claim and
-        // supervisor survive; no restart/readmission grant is manufactured.
-        let native=owner.warmup.as_mut().unwrap().native.take().unwrap();
-        let mut fresh=Pending::new(native.scope.into_iter()).unwrap();fresh.promotion_fixture=native.promotion_fixture;
-        owner.warmup.as_mut().unwrap().native=Some(fresh);
         let ready=native_store::load_progress(&pool,lease.generation_id,"bybit/linear/TEST").await.unwrap().unwrap();
         let waiting=native_store::load_progress(&pool,lease.generation_id,"bybit/linear/OTHER").await.unwrap().unwrap();
         let ready_before=state::load_head(&pool,&ready.head).await.unwrap();let waiting_before=state::load_head(&pool,&waiting.head).await.unwrap();
         let page_calls=md.pages.load(Ordering::SeqCst);assert_eq!(page_calls,2);
+        let refs=references(&pool,slot).await;assert_eq!(refs.as_array().unwrap().len(),2);
+        let attempt_limit:i32=sqlx::query_scalar("select live_init_attempt_limit from continuous_generations where id=$1").bind(lease.generation_id).fetch_one(&pool).await.unwrap();
+        let old_lease=lease;let old_permit=permit;let old_stamp=stamp;
+        assert_eq!(old_lease.attempt,1);
+        assert!(owner.shutdown_warmup(&pool).await.unwrap());assert!(owner.warmup.is_none());
+        assert!(!old_permit.current());assert!(old_permit.check().is_err());assert_eq!(old_permit.fixture_progress_stamp(),old_stamp);
+        let released=claim_snapshot(&pool,old_lease.generation_id).await;
+        assert_eq!(released["attempt"],json!(0));assert_eq!(released["deadline"],Value::Null);
+        assert_eq!(released["initializer"],original["initializer"]);assert_eq!(released["token"],json!(old_lease.token+1));
+        for field in ["slot","generation","worker"] {assert_eq!(released[field],Value::Null);}
+        let refundable:bool=sqlx::query_scalar("select live_init_status='retry' and live_init_attempt_limit=$2 and live_init_next_attempt_at<=clock_timestamp() from continuous_generations where id=$1")
+            .bind(old_lease.generation_id).bind(attempt_limit).fetch_one(&pool).await.unwrap();assert!(refundable);
+        unchanged_bodies(&pool,old_lease.generation_id,[(&ready,&ready_before),(&waiting,&waiting_before)]).await;
+        assert_eq!(references(&pool,slot).await,refs);
+        // The old runtime and supervisor are actually gone. A new runtime must
+        // enter through the normal projection/paid selector, never direct adopt.
+        drop(std::mem::replace(&mut owner,AdaptiveLiveRuntime::new(AdaptiveRuntimeLimits::default())));
+        owner.refresh_warmup(&pool,&pool,vec![],None,&catalog,&[],&[],frontier,&stopped).await.unwrap();
+        let lease=owner.warmup.as_ref().unwrap().lease.clone();let permit=owner.warmup.as_ref().unwrap().supervisor.permit().clone();let stamp=permit.fixture_progress_stamp();
+        assert_ne!(lease.worker,old_lease.worker);assert_eq!(lease.token,old_lease.token+2);
+        assert_eq!((lease.slot_id,lease.generation_id,lease.config_revision,lease.attempt),
+            (old_lease.slot_id,old_lease.generation_id,old_lease.config_revision,old_lease.attempt));
+        assert_eq!(lease.initialization,old_lease.initialization);assert_eq!(stamp,0);no_credit(&owner,stamp);
+        assert!(native_store::pending_lease_current(&pool,&lease).await.unwrap());
+        let reclaimed=claim_snapshot(&pool,lease.generation_id).await;
+        assert_eq!(reclaimed["attempt"],json!(1));assert_eq!(reclaimed["initializer"],original["initializer"]);
+        let deadline=|value:&Value|chrono::DateTime::parse_from_rfc3339(value["deadline"].as_str().unwrap()).unwrap();
+        assert!(deadline(&reclaimed)>deadline(&original),"actual new claim grants its own deadline, not the old deadline or a fixture rewrite");
+        assert_eq!(reclaimed["token"],json!(lease.token));assert_eq!(reclaimed["worker"],json!(lease.worker));
+        assert!(!native_store::pending_lease_current(&pool,&old_lease).await.unwrap());
+        assert_eq!(live::renew_pending_warmup(&pool,&old_lease).await.unwrap(),live::WarmupRenewal::Rejected);
+        assert!(!live::report_warmup(&pool,&old_lease,"ready",Some(frontier),None).await.unwrap());
+        assert!(!live::release_pending_warmup(&pool,&old_lease).await.unwrap(),"stale shutdown cannot refund the new grant");
+        {
+            // Exercise the real DB write and strong-ACK fences with the exact
+            // native body, not fabricated bytes, progress, or witness state.
+            let detector=setups_detector::ResistanceShortDetector::from_checkpoint(&ready_before.payload,&ready_before.identity.detector,
+                ready_before.identity.params.clone(),ready_before.identity.bootstrap,serde_json::from_value(ready_before.identity.codec_limits.clone()).unwrap()).unwrap();
+            let body=state::PreparedState::capture(ready_before.identity.owner_id.clone(),ready_before.identity.instrument_key.clone(),ready_before.identity.scope.clone(),&detector).unwrap();
+            assert_eq!(body.bytes(),ready_before.payload.as_slice());
+            let mut tx=pool.begin().await.unwrap();
+            assert!(native_store::save_pending_in(&mut tx,&old_lease,&body,Some(&ready.head),Some(&ready),ready.instrument_id,ready.read_token.clone(),state::Limits::default()).await.unwrap().is_none());
+            assert_eq!(native_store::reconcile_pending_in(&mut tx,&old_lease,&body,Some(&ready),ready.instrument_id,&ready.read_token,ready.head.next_open_unix).await.unwrap(),state::Reconciliation::Changed);
+            tx.commit().await.unwrap();
+        }
+        assert_eq!(claim_snapshot(&pool,lease.generation_id).await,reclaimed,"all stale-owner probes are side-effect free");
+        unchanged_bodies(&pool,lease.generation_id,[(&ready,&ready_before),(&waiting,&waiting_before)]).await;
+        assert_eq!(references(&pool,slot).await,refs);
+        round(&mut owner,&pool,md,&catalog,frontier).await;
+        no_credit(&owner,stamp);assert_eq!(md.pages.load(Ordering::SeqCst),page_calls,"new actual owner skips already caught-up durable bodies");
+        println!("NATIVE_SAME_REVISION_RESTART {}",json!({"original_claim":original,"released_claim":released,"reclaimed_claim":reclaimed,"attempt_limit":attempt_limit,
+            "same_revision":lease.config_revision,"ready_head":ready.head,"waiting_head":waiting.head,"page_calls":page_calls,"old_permit_current":old_permit.current(),"new_progress_stamp":stamp,
+            "stale_write_rejected":true,"stale_ack_changed":true,"durable_identities_payloads_tokens_refs_unchanged":true}));
         md.invalid_guard.store(true,Ordering::SeqCst);
         assert!(owner.native_promotion_tick(&pool,&pool,&md.client,&catalog,frontier,&stopped).await.is_err());
         md.invalid_guard.store(false,Ordering::SeqCst);no_credit(&owner,stamp);
@@ -87,7 +158,7 @@ async fn native_readiness_recovery_empty_ram_real_md_pg_waiting_and_zero_credit(
         for _ in 0..3 {
             assert_eq!(super::super::super::promotion::fixture_barrier_counts(owner.warmup.as_ref().unwrap(),&pool,&md.client,&catalog,frontier,&stopped).await,
                 (2,2,1,1,0),"restore must distinguish real Ready TEST from real Waiting OTHER at equal cursor");
-            no_credit(&owner,stamp);assert_eq!(claim_snapshot(&pool,lease.generation_id).await,original);
+            no_credit(&owner,stamp);assert_eq!(claim_snapshot(&pool,lease.generation_id).await,reclaimed);
         }
         println!("READINESS_RECOVERY_RESOURCE {}",json!({"case":"two_real_bodies_three_complete_barriers_debug","iterations":3,"body_bytes":[ready_before.payload.len(),waiting_before.payload.len()],"elapsed_ms":begun.elapsed().as_millis(),"before":rss_before,"after":rss(),"note":"representative process RSS observation, not retained heap or large-scope capacity proof"}));
         assert_eq!(md.pages.load(Ordering::SeqCst),page_calls,"recovery performs no page/replay input reads");
@@ -102,6 +173,10 @@ async fn native_readiness_recovery_empty_ram_real_md_pg_waiting_and_zero_credit(
         assert_eq!(other.status,"waiting");assert_eq!(other.reason.as_deref(),Some("native_quality_not_ready"));
         assert_eq!(state::load_head(&pool,&ready.head).await.unwrap().payload,ready_before.payload);
         assert_eq!(state::load_head(&pool,&waiting.head).await.unwrap().payload,waiting_before.payload);
+        unchanged_bodies(&pool,lease.generation_id,[(&ready,&ready_before),(&waiting,&waiting_before)]).await;
+        let final_paid=paid_generation(&pool,lease.generation_id).await;
+        assert_eq!(final_paid["attempt"],json!(1));assert_eq!(final_paid["deadline"],Value::Null);assert_eq!(final_paid["initializer"],original["initializer"]);
+        assert_eq!(sqlx::query_scalar::<_,i32>("select live_init_attempt_limit from continuous_generations where id=$1").bind(lease.generation_id).fetch_one(&pool).await.unwrap(),attempt_limit);
         assert_eq!(md.pages.load(Ordering::SeqCst),page_calls);
     }).catch_unwind().await;
     let cleanup = owner.shutdown_warmup(&pool).await;
