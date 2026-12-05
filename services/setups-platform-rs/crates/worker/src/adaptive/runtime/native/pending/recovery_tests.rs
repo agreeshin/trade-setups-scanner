@@ -12,6 +12,7 @@ enum FixtureCase {
     Observation,
     Stopped,
     Scheduling,
+    EpochMuted,
 }
 
 fn rss() -> Value {
@@ -224,6 +225,10 @@ async fn native_stopped_predecessor_dormant_schema_and_closed_handoff() {
 async fn fixed_frontier_actual_paid_retry_and_neutral_reclaim() {
     readiness_fixture(FixtureCase::Scheduling).await;
 }
+#[tokio::test]
+async fn epoch_muted_actual_waiting_pending_source_codec_and_reconciliation() {
+    readiness_fixture(FixtureCase::EpochMuted).await;
+}
 async fn readiness_fixture(case: FixtureCase) {
     let options: sqlx::postgres::PgConnectOptions = std::env::var("TEST_DATABASE_URL")
         .expect("explicit private TEST_DATABASE_URL required")
@@ -348,6 +353,13 @@ async fn readiness_fixture(case: FixtureCase) {
         assert_eq!(md.pages.load(Ordering::SeqCst),page_calls,"recovery performs no page/replay input reads");
         assert_eq!(state::load_head(&pool,&ready.head).await.unwrap().payload,ready_before.payload);
         assert_eq!(state::load_head(&pool,&waiting.head).await.unwrap().payload,waiting_before.payload);
+        if matches!(case,FixtureCase::EpochMuted) {
+            // Fixture-only membership, not production epoch mint or Ready write.
+            sqlx::query("update adaptive_profiles set native_activation=$2 where id=$1").bind(slot).bind(json!({"version":1,"epochRevision":1,"admissionCloseUnix":frontier,"publicationFloorCloseUnix":frontier})).execute(&pool).await.unwrap();
+            let mut entries:Value=sqlx::query_scalar("select live_readiness from continuous_generations where id=$1").bind(lease.generation_id).fetch_one(&pool).await.unwrap();
+            for entry in entries.as_array_mut().unwrap() {entry["nativeProgressEpochRevision"]=json!(if entry["instrumentKey"]=="bybit/linear/TEST" {1}else{2});if entry["instrumentKey"]=="bybit/linear/TEST" {entry["nativeActivationEpochRevision"]=json!(1);}}
+            sqlx::query("update continuous_generations set live_readiness=$2 where id=$1").bind(lease.generation_id).bind(entries).execute(&pool).await.unwrap();
+        }
         owner.native_promotion_tick(&pool,&pool,&md.client,&catalog,frontier,&stopped).await.unwrap();
         assert!(owner.warmup.is_none());assert!(!permit.current());assert_eq!(permit.fixture_progress_stamp(),stamp);
         let active=native_store::slot_projections(&pool,"admin").await.unwrap().active.remove(0);
@@ -366,6 +378,37 @@ async fn readiness_fixture(case: FixtureCase) {
             FixtureCase::Observation=>referenced_tests::exercise(&mut owner,&pool,md,&catalog,base,&active.slot,&ready,&waiting).await,
             FixtureCase::Stopped=>stopped_tests::exercise(&pool,base,&active.slot,&ready,&waiting).await,
             FixtureCase::Commands=>dormant_commands(&pool,slot,lease.generation_id,frontier).await,
+            FixtureCase::EpochMuted=>{
+                use engine::referenced::{MutedAuthority,ReferencedRun};
+                use native_store::ReferenceAuthority;
+                use setups_db::continuous::outbox::resistance::Instrument;
+                let entries:Value=sqlx::query_scalar("select live_readiness from continuous_generations where id=$1").bind(lease.generation_id).fetch_one(&pool).await.unwrap();
+                assert_eq!(entries.as_array().unwrap().iter().find(|e|e["instrumentKey"]=="bybit/linear/TEST").unwrap()["nativeProgressEpochRevision"],json!(1));
+                assert_eq!(entries.as_array().unwrap().iter().find(|e|e["instrumentKey"]=="bybit/linear/OTHER").unwrap()["nativeProgressEpochRevision"],json!(2),"real merge must preserve old E, not upgrade it");
+                assert!(native_store::observe_referenced_resume(&pool,ReferenceAuthority::Waiting(&active.slot),1,"bybit/linear/OTHER",&waiting).await.unwrap().is_none());
+                referenced_tests::fixture_markers(&pool,lease.generation_id).await;
+                let active_observation=native_store::observe_referenced_resume(&pool,ReferenceAuthority::Active(&active.slot),1,"bybit/linear/TEST",&ready).await.unwrap().unwrap();
+                assert!(ReferencedRun::restore_muted(engine::Profile::parse(active.slot.clone()).unwrap(),Instrument{exchange:"bybit".into(),category:"linear".into(),symbol:"TEST".into()},&MutedAuthority::IncumbentWaiting(&active.slot),active_observation,state::load_head(&pool,&ready.head).await.unwrap()).is_err());
+                // Closed Play cannot grant: this authority transition is
+                // disposable same-E fixture setup only, preserving birth bytes.
+                sqlx::query("update adaptive_profiles set control_revision=2 where id=$1").bind(slot).execute(&pool).await.unwrap();
+                let mut current=active.slot.clone();current.config_revision=2;
+                let source=engine::MarketSource{client:&md.client,instrument_id:2};
+                let next_waiting=engine::referenced::tests::exercise(&pool,&current,&active.slot,&MutedAuthority::IncumbentWaiting(&current),&waiting,"OTHER",&source,&md.invalid_guard).await;
+                assert_eq!(next_waiting.head.id,waiting.head.id);
+                let mut candidate=crate::adaptive::resistance::tests::accepted(&pool,slot,"OTHER",false,base).await;
+                owner.refresh_warmup(&pool,&pool,vec![],None,&catalog,&[],&[],frontier,&stopped).await.unwrap();let paid_lease=owner.warmup.as_ref().unwrap().lease.clone();candidate.config_revision=paid_lease.config_revision;candidate.live_initialization=Some(paid_lease.initialization.clone());
+                let source=engine::MarketSource{client:&md.client,instrument_id:1};
+                let born=engine::Run::new(engine::Profile::parse(candidate.clone()).unwrap(),Instrument{exchange:"bybit".into(),category:"linear".into(),symbol:"TEST".into()},1,&source,frontier,None).await.unwrap().prepare(&source,frontier,None).await.unwrap();
+                let proof=born.revalidate(&source,None).await.unwrap();let stage=born.stage_pending(&paid_lease,&proof,None).unwrap();let mut tx=pool.begin().await.unwrap();let pending=native_store::save_pending_in(&mut tx,&paid_lease,stage.state,None,None,stage.instrument_id,stage.read_token,state::Limits::default()).await.unwrap().unwrap();tx.commit().await.unwrap();
+                referenced_tests::fixture_markers(&pool,paid_lease.generation_id).await;md.source.append(92);
+                let paid_before=claim_snapshot(&pool,paid_lease.generation_id).await;let stamp=owner.warmup.as_ref().unwrap().supervisor.permit().fixture_progress_stamp();
+                let next=engine::referenced::tests::exercise(&pool,&candidate,&candidate,&MutedAuthority::PaidPending(&paid_lease),&pending,"TEST",&source,&md.invalid_guard).await;
+                assert_eq!(next.head.id,pending.head.id);assert_eq!(claim_snapshot(&pool,paid_lease.generation_id).await,paid_before);no_credit(&owner,stamp);
+                assert_eq!(state::load_head(&pool,&ready.head).await.unwrap().payload,ready_before.payload);
+                assert!(!continuous::profiles::native_activation::AUTHORITY_CUT_READY);
+                println!("EPOCH_MUTED_ACTUAL_ROLES {}",json!({"waiting_without_paid_lease":true,"paid_pending_real_claim":true,"fixture_only_epoch_and_control":true,"old_E_merge_preserved":true,"strict_birth_restore_unchanged":true,"no_credit":true,"no_publication":true,"stopped_restore_or_first_epoch_mint":false,"authority_cut_ready":false}));
+            },
             FixtureCase::Scheduling=>{
                 // Only test-local F derivation/checks. The unchanged native
                 // owner above produced both bodies; no scheduler proof/ACK
@@ -405,7 +448,7 @@ async fn readiness_fixture(case: FixtureCase) {
                     "source_codec_native_prefix_regression_only":true,"scheduler_runtime_source_codec_adapter":false,"verified_cursor_adapter_calls":0,"scheduler_units_executed":0,"scheduler_progress_credit":0,"runtime_epochs_or_tags":false,"authority_cut_ready":false}));
             },
         }
-        unchanged_bodies(&pool,lease.generation_id,[(&ready,&ready_before),(&waiting,&waiting_before)]).await;
+        if !matches!(case,FixtureCase::EpochMuted) {unchanged_bodies(&pool,lease.generation_id,[(&ready,&ready_before),(&waiting,&waiting_before)]).await;}
     }).catch_unwind().await;
     let cleanup = owner.shutdown_warmup(&pool).await;
     if cleanup.is_err() {

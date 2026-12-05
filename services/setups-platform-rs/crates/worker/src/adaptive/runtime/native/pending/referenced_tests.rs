@@ -21,7 +21,7 @@ async fn set_metadata(pool: &PgPool, generation: i64, entries: &Value) {
         .await
         .unwrap();
 }
-async fn fixture_markers(pool: &PgPool, generation: i64) {
+pub(super) async fn fixture_markers(pool: &PgPool, generation: i64) {
     let mut entries = metadata(pool, generation).await;
     for entry in entries.as_array_mut().unwrap() {
         entry["nativeProgressEpochRevision"] = json!(1);

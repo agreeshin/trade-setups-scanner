@@ -24,6 +24,9 @@ mod observation;
 pub use observation::{ReferenceAuthority, ReferencedResumeObservation, observe_referenced_resume};
 
 pub const FORMAT: &str = "resistance-adaptive-progress-v1";
+
+#[path = "resistance_live/epoch_muted.rs"]
+pub mod epoch_muted;
 const MAX_METADATA: usize = 4 * 1024 * 1024;
 fn invalid(code: &str) -> DbError {
     DbError::Json(format!("native adaptive: {code}"))
@@ -755,6 +758,11 @@ pub(super) async fn merge_readiness_in(
         let mut value = json!(entry);
         if let Some(progress) = progress(&old, &entry.instrument_key)? {
             value["nativeProgress"] = json!(progress);
+            if let Some(prior)=old.iter().find(|prior|prior["instrumentKey"]==entry.instrument_key) {
+                for field in ["nativeProgressEpochRevision","nativeActivationEpochRevision"] {
+                    if let Some(marker)=prior.get(field) {value[field]=marker.clone();}
+                }
+            }
         }
         result.push(value);
     }

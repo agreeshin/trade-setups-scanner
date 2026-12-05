@@ -64,7 +64,7 @@ impl ReferencedResumeObservation {
         Ok(())
     }
 }
-fn epoch_member(entry: &Value, role: Role, epoch: i64) -> bool {
+pub(super) fn epoch_member(entry: &Value, role: Role, epoch: i64) -> bool {
     if entry["nativeProgressEpochRevision"].as_i64() != Some(epoch) {
         return false;
     }
@@ -82,7 +82,7 @@ fn epoch_member(entry: &Value, role: Role, epoch: i64) -> bool {
         }
     }
 }
-async fn accepted_binding_in(
+pub(super) async fn accepted_binding_in(
     tx: &mut Transaction<'_, Postgres>,
     owner: &str,
     profile: i64,

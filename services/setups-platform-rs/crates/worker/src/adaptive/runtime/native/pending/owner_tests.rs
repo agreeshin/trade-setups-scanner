@@ -78,7 +78,7 @@ impl MdFixture {
                 let id=request["instrumentIds"][0].as_i64().unwrap();
                 let source=if id==1 {guard_source.clone()}else{assert_eq!(id,2);guard_waiting.clone()};let calls=guard_calls.clone();let invalid=invalid.clone();
                 async move {
-                    assert!(calls.fetch_add(1,Ordering::SeqCst)<32);assert_eq!(request["instrumentIds"],json!([id]));
+                    assert!(calls.fetch_add(1,Ordering::SeqCst)<64);assert_eq!(request["instrumentIds"],json!([id]));
                     let queries:Vec<TailReadGuardQuery>=serde_json::from_value(request["readGuards"].clone()).unwrap();
                     assert_eq!(queries.len(),1);
                     let from=request["fromUnix"].as_i64().unwrap();let to=request["toUnix"].as_i64().unwrap();
