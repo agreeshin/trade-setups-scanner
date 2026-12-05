@@ -23,6 +23,9 @@ mod recovery_tests;
 #[path = "custody_tests.rs"]
 mod custody_tests;
 
+#[path = "stopped_binding_tests.rs"]
+mod stopped_binding_tests;
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct PageQuery {
@@ -41,6 +44,7 @@ fn candle(bar: OhlcBarDto, instrument_id: i64) -> Value {
 struct MdFixture {
     client: MarketDataClient,
     source: Arc<Source>,
+    waiting_source: Arc<Source>,
     pages: Arc<AtomicUsize>,
     guards: Arc<AtomicUsize>,
     invalid_guard: Arc<AtomicBool>,
@@ -62,7 +66,7 @@ impl MdFixture {
         let page_source = source.clone();
         let guard_source = source.clone();
         let page_waiting = waiting.clone();
-        let guard_waiting = waiting;
+        let guard_waiting = waiting.clone();
         let invalid_guard = Arc::new(AtomicBool::new(false));
         let invalid = invalid_guard.clone();
         let guard_delay_ms=Arc::new(AtomicUsize::new(0));let delay=guard_delay_ms.clone();
@@ -73,7 +77,7 @@ impl MdFixture {
         let mut listing=vec![json!({"id":1,"exchange":"bybit","category":"linear","symbol":"TEST","status":"active"})];
         if listed_waiting {listing.push(json!({"id":2,"exchange":"bybit","category":"linear","symbol":"OTHER","status":"active"}));}
         let app=Router::new()
-            .route("/v1/instruments",get(move ||{let mut listing=listing.clone();let mode=catalog_mode.load(Ordering::SeqCst);async move {match mode {1=>listing[0]["symbol"]=json!("RELISTED"),2=>{listing.remove(0);},3=>listing.push(listing[0].clone()),_=>{}}Json(json!({"instruments":listing}))}}))
+            .route("/v1/instruments",get(move ||{let mut listing=listing.clone();let mode=catalog_mode.load(Ordering::SeqCst);async move {match mode {1=>listing[0]["symbol"]=json!("RELISTED"),2=>{listing.remove(0);},3=>listing.push(listing[0].clone()),4=>{listing.iter_mut().find(|row|row["symbol"]=="OTHER").unwrap()["symbol"]=json!("RELISTED");},_=>{}}Json(json!({"instruments":listing}))}}))
             .route("/v1/candles",get(move |Query(query):Query<PageQuery>| {
                 let source=if query.instrument_id==1 {page_source.clone()}else{assert_eq!(query.instrument_id,2);page_waiting.clone()};let calls=page_calls.clone();
                 async move {
@@ -91,10 +95,11 @@ impl MdFixture {
                     let queries:Vec<TailReadGuardQuery>=serde_json::from_value(request["readGuards"].clone()).unwrap();
                     assert_eq!(queries.len(),1);
                     let from=request["fromUnix"].as_i64().unwrap();let to=request["toUnix"].as_i64().unwrap();
-                    {let mut rows=seen.lock().unwrap();assert!(rows.len()<128);rows.push(json!({"query":queries[0],"cutoff":to}));}
+                    let record={let mut rows=seen.lock().unwrap();assert!(rows.len()<128);rows.push(json!({"query":queries[0],"cutoff":to}));rows.len()-1};
                     let ms=delay.load(Ordering::SeqCst);if ms>0 {tokio::time::sleep(Duration::from_millis(ms as u64)).await;}
                     let mut observation=source.observe(&queries[0],to).await.unwrap();
                     if invalid.load(Ordering::SeqCst) {observation.guard.status=setups_mdclient::TailReadGuardStatus::Invalid;}
+                    seen.lock().unwrap()[record]["returnedToken"]=json!(observation.guard.token);
                     let page=source.read(&OhlcSourceQuery {from_unix:from,to_unix:to,after_unix:None,limit:Some(1000)}).await.unwrap();
                     let rows=page.bars.into_iter().map(|bar|candle(bar,id)).collect::<Vec<_>>();
                     let mut missing=Vec::new();let mut cursor=from;let mut contiguous=None;
@@ -128,6 +133,7 @@ impl MdFixture {
         Self {
             client,
             source,
+            waiting_source:waiting,
             pages,
             guards,
             invalid_guard,

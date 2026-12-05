@@ -160,7 +160,7 @@ fn canonical(value: &Value) -> Value {
         _ => value.clone(),
     }
 }
-fn hash(value: &Value) -> Result<String, DbError> {
+pub(super) fn hash(value: &Value) -> Result<String, DbError> {
     Ok(format!(
         "{:x}",
         Sha256::digest(serde_json::to_vec(&canonical(value)).map_err(crate::json_error)?)

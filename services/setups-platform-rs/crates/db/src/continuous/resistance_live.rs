@@ -29,6 +29,8 @@ pub const FORMAT: &str = "resistance-adaptive-progress-v1";
 pub mod epoch_muted;
 #[path = "resistance_live/stopped_sealer.rs"]
 pub mod stopped_sealer;
+#[path = "resistance_live/stopped_binding.rs"]
+pub mod stopped_binding;
 const MAX_METADATA: usize = 4 * 1024 * 1024;
 fn invalid(code: &str) -> DbError {
     DbError::Json(format!("native adaptive: {code}"))

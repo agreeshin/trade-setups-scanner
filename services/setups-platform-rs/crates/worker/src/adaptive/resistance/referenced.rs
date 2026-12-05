@@ -69,6 +69,9 @@ pub struct CommittedMutedPage {
     disposition: Disposition,
 }
 impl CommittedMutedPage {
+    pub(super) fn from_durable_successor(progress: store::Progress, disposition: Disposition) -> Self {
+        Self { progress, disposition }
+    }
     pub fn progress(&self) -> &store::Progress {
         &self.progress
     }

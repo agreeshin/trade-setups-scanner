@@ -14,6 +14,7 @@ enum FixtureCase {
     Scheduling,
     EpochMuted,
     Custody(bool),
+    StoppedBinding(bool),
 }
 
 pub(super) fn rss() -> Value {
@@ -234,6 +235,10 @@ async fn epoch_muted_actual_waiting_pending_source_codec_and_reconciliation() {
 async fn stopped_custody_same_g_actual_paid_md_codec_and_role_transfer() {readiness_fixture(FixtureCase::Custody(true)).await;}
 #[tokio::test]
 async fn stopped_custody_new_g_actual_paid_md_codec_and_role_transfer() {readiness_fixture(FixtureCase::Custody(false)).await;}
+#[tokio::test]
+async fn stopped_binding_same_g_first_actual_muted_successor() {readiness_fixture(FixtureCase::StoppedBinding(false)).await;}
+#[tokio::test]
+async fn stopped_binding_retained_g_first_actual_muted_successor() {readiness_fixture(FixtureCase::StoppedBinding(true)).await;}
 async fn readiness_fixture(case: FixtureCase) {
     let options: sqlx::postgres::PgConnectOptions = std::env::var("TEST_DATABASE_URL")
         .expect("explicit private TEST_DATABASE_URL required")
@@ -380,6 +385,7 @@ async fn readiness_fixture(case: FixtureCase) {
         assert_eq!(sqlx::query_scalar::<_,i32>("select live_init_attempt_limit from continuous_generations where id=$1").bind(lease.generation_id).fetch_one(&pool).await.unwrap(),attempt_limit);
         assert_eq!(md.pages.load(Ordering::SeqCst),page_calls);
         match case {
+            FixtureCase::StoppedBinding(retained)=>Box::pin(super::stopped_binding_tests::exercise(retained,&mut owner,&pool,md,&catalog,base,&active.slot,&ready,&waiting)).await,
             FixtureCase::Custody(same)=>super::custody_tests::exercise(same,&mut owner,&pool,md,&catalog,base,&active.slot,&ready,&waiting).await,
             FixtureCase::Observation=>referenced_tests::exercise(&mut owner,&pool,md,&catalog,base,&active.slot,&ready,&waiting).await,
             FixtureCase::Stopped=>stopped_tests::exercise(&pool,base,&active.slot,&ready,&waiting).await,
@@ -454,7 +460,7 @@ async fn readiness_fixture(case: FixtureCase) {
                     "source_codec_native_prefix_regression_only":true,"scheduler_runtime_source_codec_adapter":false,"verified_cursor_adapter_calls":0,"scheduler_units_executed":0,"scheduler_progress_credit":0,"runtime_epochs_or_tags":false,"authority_cut_ready":false}));
             },
         }
-        if !matches!(case,FixtureCase::EpochMuted) {unchanged_bodies(&pool,lease.generation_id,[(&ready,&ready_before),(&waiting,&waiting_before)]).await;}
+        if !matches!(case,FixtureCase::EpochMuted|FixtureCase::StoppedBinding(_)) {unchanged_bodies(&pool,lease.generation_id,[(&ready,&ready_before),(&waiting,&waiting_before)]).await;}
     }).catch_unwind().await;
     let cleanup = owner.shutdown_warmup(&pool).await;
     if cleanup.is_err() {

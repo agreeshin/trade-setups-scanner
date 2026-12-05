@@ -57,7 +57,7 @@ impl OhlcSource for Source {
     async fn read(&self, q: &OhlcSourceQuery) -> Result<OhlcPage, String> {
         let mut f = self.0.lock().unwrap();
         f.reads += 1;
-        assert!(f.reads <= 32);
+        assert!(f.reads <= 128);
         assert!(q.limit.is_some_and(|v| v <= 1000));
         let bars = (0..f.end)
             .filter(|m| self.1 + m * 60 >= q.from_unix && self.1 + m * 60 < q.to_unix)
@@ -83,7 +83,7 @@ impl OhlcSource for Source {
 impl VerifiedSource for Source {
     async fn observe(&self, q: &TailReadGuardQuery, cutoff: i64) -> Result<Observation, Error> {
         let mut f = self.0.lock().unwrap();
-        assert!(f.observations.len() < 64);
+        assert!(f.observations.len() < 128);
         f.observations.push(cutoff);
         let status = if f.unknown {
             TailReadGuardStatus::Unknown

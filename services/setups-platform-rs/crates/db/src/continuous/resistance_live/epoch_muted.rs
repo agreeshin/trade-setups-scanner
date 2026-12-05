@@ -71,7 +71,7 @@ async fn authority_in(
 fn marker(entry: &Value, epoch: i64) -> bool {
     observation::epoch_member(entry, Role::Pending, epoch)
 }
-fn token(identity: &Identity, previous: &ReadToken, next: &ReadToken) -> Result<(), DbError> {
+pub(super) fn token(identity: &Identity, previous: &ReadToken, next: &ReadToken) -> Result<(), DbError> {
     validate_read_token(identity, previous)?;
     validate_read_token(identity, next)?;
     if next.epoch != previous.epoch

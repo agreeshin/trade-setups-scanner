@@ -5,7 +5,7 @@ use engine::stopped_source::{self, SourceProtection};
 use native_store::stopped_sealer as seal;
 use setups_db::continuous::outbox::resistance::Instrument;
 
-fn limits() -> seal::SealStorageLimits {
+pub(super) fn limits() -> seal::SealStorageLimits {
     seal::SealStorageLimits {
         max_manifests: 8,
         max_proof_bytes: 8 * 1024 * 1024,
@@ -14,10 +14,10 @@ fn limits() -> seal::SealStorageLimits {
         state: state::Limits::default(),
     }
 }
-async fn protected(pool: &PgPool, slot: i64) -> Value {
+pub(super) async fn protected(pool: &PgPool, slot: i64) -> Value {
     sqlx::query_scalar("select jsonb_build_object('profile',(select to_jsonb(p) from adaptive_profiles p where id=$1),'slot',(select to_jsonb(s) from continuous_slots s where id=$1),'generations',(select jsonb_agg(to_jsonb(g) order by id) from continuous_generations g where slot_id=$1),'bodies',(select jsonb_agg(to_jsonb(b) order by id) from resistance_live_states b where lane_key='adaptive:'||$1::text),'checkpoints',(select jsonb_agg(to_jsonb(c) order by instrument_key) from adaptive_live_checkpoints c where slot_id=$1),'archive',(select jsonb_agg(to_jsonb(c) order by instrument_key) from adaptive_profile_stopped_checkpoints c where profile_id=$1),'setups',(select count(*) from live_setups),'notifications',(select count(*) from adaptive_notification_outbox),'telegram',(select count(*) from telegram_delivery_outbox))").bind(slot).fetch_one(pool).await.unwrap()
 }
-async fn custody(pool: &PgPool) -> Value {
+pub(super) async fn custody(pool: &PgPool) -> Value {
     sqlx::query_scalar("select jsonb_build_object('manifests',(select coalesce(jsonb_agg(to_jsonb(m) order by epoch_revision),'[]') from native_stopped_predecessors m),'dependencies',(select coalesce(jsonb_agg(to_jsonb(d) order by epoch_revision,generation_id),'[]') from native_stopped_generation_dependencies d),'pins',(select coalesce(jsonb_agg(to_jsonb(p) order by state_id),'[]') from native_stopped_body_pins p),'roles',(select coalesce(jsonb_agg(to_jsonb(r) order by instrument_key,role),'[]') from resistance_live_references r))").fetch_one(pool).await.unwrap()
 }
 async fn readiness(pool: &PgPool, g: i64) -> Value {
@@ -54,7 +54,7 @@ async fn guarded(
     .await
     .unwrap()
 }
-async fn make_pending(
+pub(super) async fn make_pending(
     pool: &PgPool,
     md: &MdFixture,
     candidate: &continuous::ActiveAdaptiveSlot,
