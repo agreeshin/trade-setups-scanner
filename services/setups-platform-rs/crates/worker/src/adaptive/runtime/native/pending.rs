@@ -2,6 +2,10 @@
 //! die with a turn; only declared keys and confirmed heads survive (<=1000).
 use super::*;
 
+// Dormant ledger only; real proof/resource adapter and F/W wiring are not ready.
+#[allow(dead_code)]
+mod frontier_schedule;
+
 pub(in crate::adaptive::runtime) struct Pending {
     scope: BTreeSet<String>,
     last: Option<String>,

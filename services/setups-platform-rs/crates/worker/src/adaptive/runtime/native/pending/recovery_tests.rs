@@ -1,3 +1,4 @@
+use super::super::frontier_schedule::FixedFrontier;
 use super::*;
 
 #[path = "referenced_tests.rs"]
@@ -10,6 +11,7 @@ enum FixtureCase {
     Commands,
     Observation,
     Stopped,
+    Scheduling,
 }
 
 fn rss() -> Value {
@@ -218,6 +220,10 @@ async fn native_referenced_observation_actual_roles_source_and_fences() {
 async fn native_stopped_predecessor_dormant_schema_and_closed_handoff() {
     readiness_fixture(FixtureCase::Stopped).await;
 }
+#[tokio::test]
+async fn fixed_frontier_actual_paid_retry_and_neutral_reclaim() {
+    readiness_fixture(FixtureCase::Scheduling).await;
+}
 async fn readiness_fixture(case: FixtureCase) {
     let options: sqlx::postgres::PgConnectOptions = std::env::var("TEST_DATABASE_URL")
         .expect("explicit private TEST_DATABASE_URL required")
@@ -259,6 +265,7 @@ async fn readiness_fixture(case: FixtureCase) {
         if matches!(case,FixtureCase::Observation) {md.source.append(61);}
         owner.refresh_warmup(&pool,&pool,vec![],None,&catalog,&[],&[],frontier,&stopped).await.unwrap();
         let lease=owner.warmup.as_ref().unwrap().lease.clone();let permit=owner.warmup.as_ref().unwrap().supervisor.permit().clone();let stamp=permit.fixture_progress_stamp();
+        let fixed=matches!(case,FixtureCase::Scheduling).then(||FixedFrontier::from_paid_claim(&lease).unwrap());
         let original=claim_snapshot(&pool,lease.generation_id).await;
         let fixture=&mut owner.warmup.as_mut().unwrap().native.as_mut().unwrap().fixture;
         fixture.discard_next_commit_reply=true;fixture.discard_owner_acks=true;
@@ -299,6 +306,11 @@ async fn readiness_fixture(case: FixtureCase) {
         let deadline=|value:&Value|chrono::DateTime::parse_from_rfc3339(value["deadline"].as_str().unwrap()).unwrap();
         assert!(deadline(&reclaimed)>deadline(&original),"actual new claim grants its own deadline, not the old deadline or a fixture rewrite");
         assert_eq!(reclaimed["token"],json!(lease.token));assert_eq!(reclaimed["worker"],json!(lease.worker));
+        if let Some(fixed)=&fixed {
+            fixed.check_original(&lease).unwrap();assert_eq!(fixed.target(),old_lease.initialization.anchor_close_unix);
+            assert_eq!(ready.head.next_open_unix,fixed.target());assert_eq!(waiting.head.next_open_unix,fixed.target());
+            assert_eq!(claim_snapshot(&pool,lease.generation_id).await,reclaimed,"fixed-F check has no DB effects");
+        }
         assert!(!native_store::pending_lease_current(&pool,&old_lease).await.unwrap());
         assert_eq!(live::renew_pending_warmup(&pool,&old_lease).await.unwrap(),live::WarmupRenewal::Rejected);
         assert!(!live::report_warmup(&pool,&old_lease,"ready",Some(frontier),None).await.unwrap());
@@ -354,6 +366,44 @@ async fn readiness_fixture(case: FixtureCase) {
             FixtureCase::Observation=>referenced_tests::exercise(&mut owner,&pool,md,&catalog,base,&active.slot,&ready,&waiting).await,
             FixtureCase::Stopped=>stopped_tests::exercise(&pool,base,&active.slot,&ready,&waiting).await,
             FixtureCase::Commands=>dormant_commands(&pool,slot,lease.generation_id,frontier).await,
+            FixtureCase::Scheduling=>{
+                // Only test-local F derivation/checks. The unchanged native
+                // owner above produced both bodies; no scheduler proof/ACK
+                // adapter, reached hint, unit runner or promotion target is wired.
+                let first_f=fixed.as_ref().unwrap().target();
+                let next=crate::adaptive::resistance::tests::accepted(&pool,slot,"OTHER",false,base).await;
+                owner.refresh_warmup(&pool,&pool,vec![],None,&catalog,&[],&[],frontier+600,&stopped).await.unwrap();
+                let first=owner.warmup.as_ref().unwrap().lease.clone();assert_eq!(first.generation_id,next.generation_id);
+                assert!(native_store::pending_lease_current(&pool,&first).await.unwrap());assert_eq!(first.attempt,1);
+                let fixed=FixedFrontier::from_paid_claim(&first).unwrap();let claimed=claim_snapshot(&pool,first.generation_id).await;
+                // Drain the actual owner before a fixture-injected candidate
+                // failure. Existing DB API charges the attempt and retry delay.
+                owner.discard_warmup("fixed_frontier_fixture_retry_drained").await.unwrap();
+                assert!(live::report_warmup_failure(&pool,&first,&json!({"code":"fixed_frontier_fixture_retry"}),true).await.unwrap());
+                let failed=claim_snapshot(&pool,first.generation_id).await;
+                assert_eq!(failed["attempt"],json!(1));assert_eq!(failed["deadline"],Value::Null);assert_eq!(failed["initializer"],claimed["initializer"]);
+                owner.refresh_warmup(&pool,&pool,vec![],None,&catalog,&[],&[],frontier+1200,&stopped).await.unwrap();assert!(owner.warmup.is_none(),"real retry delay cannot be bypassed");
+                tokio::time::sleep(Duration::from_millis(5100)).await;
+                owner.refresh_warmup(&pool,&pool,vec![],None,&catalog,&[],&[],frontier+1200,&stopped).await.unwrap();
+                let retry=owner.warmup.as_ref().unwrap().lease.clone();assert_eq!(retry.generation_id,first.generation_id);assert_eq!(retry.attempt,2);assert_eq!(retry.token,first.token+2);
+                assert_eq!(retry.initialization,first.initialization);assert!(native_store::pending_lease_current(&pool,&retry).await.unwrap());assert!(!native_store::pending_lease_current(&pool,&first).await.unwrap());
+                let retried=claim_snapshot(&pool,retry.generation_id).await;fixed.check_original(&retry).unwrap();assert_eq!(fixed.target(),first.initialization.anchor_close_unix);
+                assert_eq!(claim_snapshot(&pool,retry.generation_id).await,retried);assert!(deadline(&retried)>deadline(&claimed));
+                no_credit(&owner,0);assert!(owner.shutdown_warmup(&pool).await.unwrap());
+                let yielded=claim_snapshot(&pool,retry.generation_id).await;assert_eq!(yielded["attempt"],json!(1));assert_eq!(yielded["deadline"],Value::Null);assert_eq!(yielded["initializer"],claimed["initializer"]);
+                owner.refresh_warmup(&pool,&pool,vec![],None,&catalog,&[],&[],frontier+1800,&stopped).await.unwrap();
+                let final_lease=owner.warmup.as_ref().unwrap().lease.clone();assert_eq!(final_lease.generation_id,first.generation_id);assert_eq!(final_lease.attempt,2);assert_eq!(final_lease.token,retry.token+2);assert_eq!(final_lease.initialization,first.initialization);
+                assert!(native_store::pending_lease_current(&pool,&final_lease).await.unwrap());assert!(!native_store::pending_lease_current(&pool,&retry).await.unwrap());
+                let final_claim=claim_snapshot(&pool,final_lease.generation_id).await;fixed.check_original(&final_lease).unwrap();assert_eq!(fixed.target(),first.initialization.anchor_close_unix);assert_eq!(claim_snapshot(&pool,final_lease.generation_id).await,final_claim);no_credit(&owner,0);
+                for key in ["bybit/linear/TEST","bybit/linear/OTHER"] {assert!(native_store::load_progress(&pool,final_lease.generation_id,key).await.unwrap().is_none());}
+                assert_eq!(sqlx::query_scalar::<_,i64>("select count(*) from adaptive_profiles where native_activation is not null").fetch_one(&pool).await.unwrap(),0);
+                assert_eq!(sqlx::query_scalar::<_,i64>("select count(*) from continuous_generations g cross join lateral jsonb_array_elements(g.live_readiness) e where e ? 'nativeProgressEpochRevision' or e ? 'nativeActivationEpochRevision'").fetch_one(&pool).await.unwrap(),0);
+                assert!(!continuous::profiles::native_activation::AUTHORITY_CUT_READY);
+                println!("FIXED_FRONTIER_ACTUAL_PAID {}",json!({"original_generation":lease.generation_id,"restarted_generation_F":first_f,"original_actual_body_heads_at_F":2,
+                    "retry_generation":first.generation_id,"fixed_F":fixed.target(),"claimed":claimed,"failed":failed,"retried":retried,"yielded":yielded,"reclaimed":final_claim,
+                    "retry_delay_obeyed":true,"initializer_exact_unchanged":true,"later_caller_frontiers_ignored_for_F":true,"charged_attempts_preserved":true,"neutral_yield_refund_only_existing_semantics":true,"stale_claims_fenced":true,
+                    "source_codec_native_prefix_regression_only":true,"scheduler_runtime_source_codec_adapter":false,"verified_cursor_adapter_calls":0,"scheduler_units_executed":0,"scheduler_progress_credit":0,"runtime_epochs_or_tags":false,"authority_cut_ready":false}));
+            },
         }
         unchanged_bodies(&pool,lease.generation_id,[(&ready,&ready_before),(&waiting,&waiting_before)]).await;
     }).catch_unwind().await;
