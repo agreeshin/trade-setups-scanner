@@ -598,6 +598,9 @@ mod tests {
             let limits = super::runtime::resistance_resources(&configured).limits;
             let detector = limits.study.research.detector;
             assert!(2*(detector.max_working_bytes + detector.max_output_bytes) <= limits.max_working_bytes);
+            let original_bytes = setups_optimizer::RESISTANCE_CONTINUOUS_ORIGINAL_MAX_BYTES.min(limits.max_working_bytes / 8);
+            assert!(2*(detector.max_working_bytes + detector.max_output_bytes) + original_bytes <= limits.max_working_bytes);
+            assert!(2*original_bytes + detector.max_output_bytes <= limits.max_working_bytes);
             assert!(8*limits.max_replay_bytes + 2*detector.max_output_bytes <= limits.max_working_bytes);
             assert!(2*limits.max_analysis_bytes + detector.max_output_bytes <= limits.max_working_bytes);
             assert!(limits.max_working_bytes <= bytes);

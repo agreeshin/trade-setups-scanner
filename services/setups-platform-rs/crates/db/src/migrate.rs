@@ -33,6 +33,7 @@ const NATIVE_ACTIVATION_AUTHORITY: &str = "0038_native_activation_authority.sql"
 const NATIVE_STOPPED_PREDECESSOR: &str = "0039_native_stopped_predecessor.sql";
 const NATIVE_STOPPED_SEALER: &str = "0040_native_stopped_sealer.sql";
 const NATIVE_HOT_COMMIT_IDENTITY: &str = "0041_native_hot_commit_identity.sql";
+const RESISTANCE_CONTINUOUS_ORIGINAL: &str = "0042_resistance_continuous_original.sql";
 #[cfg(test)]
 #[path = "native_hot_schema_tests.rs"]
 mod native_hot_schema_tests;
@@ -69,6 +70,7 @@ const MIGRATIONS: &[&str] = &[
     NATIVE_STOPPED_PREDECESSOR,
     NATIVE_STOPPED_SEALER,
     NATIVE_HOT_COMMIT_IDENTITY,
+    RESISTANCE_CONTINUOUS_ORIGINAL,
 ];
 
 fn migration_source(name: &str) -> &'static str {
@@ -111,6 +113,7 @@ fn migration_source(name: &str) -> &'static str {
         NATIVE_STOPPED_PREDECESSOR => include_str!("../migrations/0039_native_stopped_predecessor.sql"),
         NATIVE_STOPPED_SEALER => include_str!("../migrations/0040_native_stopped_sealer.sql"),
         NATIVE_HOT_COMMIT_IDENTITY => include_str!("../migrations/0041_native_hot_commit_identity.sql"),
+        RESISTANCE_CONTINUOUS_ORIGINAL => include_str!("../migrations/0042_resistance_continuous_original.sql"),
         other => unreachable!("unknown migration {other}"),
     }
 }
@@ -229,6 +232,7 @@ mod tests {
                 NATIVE_STOPPED_PREDECESSOR,
                 NATIVE_STOPPED_SEALER,
                 NATIVE_HOT_COMMIT_IDENTITY,
+                RESISTANCE_CONTINUOUS_ORIGINAL,
             ]
         );
         let source = migration_source(RUN_NAMES);
@@ -249,6 +253,15 @@ mod tests {
     }
 
     #[test]
+    fn resistance_continuous_original_migration_is_registered() {
+        assert_eq!(MIGRATIONS.last(), Some(&RESISTANCE_CONTINUOUS_ORIGINAL));
+        let source = migration_source(RESISTANCE_CONTINUOUS_ORIGINAL);
+        assert!(source.contains("original-resistance-continuous-close-1"));
+        assert!(source.contains("original-historical-close-1"));
+        assert!(!source.contains("UPDATE "));
+    }
+
+    #[test]
     fn stopped_sealer_lineage_migration_is_registered() {
         assert!(MIGRATIONS.windows(2).any(|pair|pair==[NATIVE_STOPPED_SEALER,NATIVE_HOT_COMMIT_IDENTITY]));
         let source=migration_source(NATIVE_STOPPED_SEALER);
@@ -259,7 +272,7 @@ mod tests {
 
     #[test]
     fn native_hot_commit_identity_is_registered_after_stopped_sealer() {
-        assert_eq!(MIGRATIONS.last(),Some(&NATIVE_HOT_COMMIT_IDENTITY));
+        assert!(MIGRATIONS.windows(2).any(|pair|pair==[NATIVE_STOPPED_SEALER,NATIVE_HOT_COMMIT_IDENTITY]));
         assert_eq!(MIGRATIONS.iter().filter(|name|**name==NATIVE_HOT_COMMIT_IDENTITY).count(),1);
         let source=migration_source(NATIVE_HOT_COMMIT_IDENTITY);
         assert!(source.contains("create table adaptive_native_hot_commit_identity"));

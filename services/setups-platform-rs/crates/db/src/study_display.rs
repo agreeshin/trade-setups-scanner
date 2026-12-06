@@ -36,6 +36,8 @@ pub struct ManualArchive {
     pub model_daily:Option<Vec<setups_domain::expectancy::UtcDailyInput>>,
 }
 
+pub fn minute_payload_hash(points:&[OriginalMinute])->Result<String,DbError> {payload_hash(points)}
+
 fn payload_hash(points:&[OriginalMinute])->Result<String,DbError> {
     if points.len()>MAX_MINUTES {return Err(invalid("ledger_resource_limit"));}
     let mut digest=LedgerDigest{hash:Sha256::new(),bytes:0};
@@ -221,6 +223,9 @@ async fn publish_verified_in_storage(pool:&PgPool,source:&VerifiedOriginalIdenti
 }
 
 async fn insert_ledger_in(tx:&mut Transaction<'_,Postgres>,artifact:i64,key:&str,points:&[OriginalMinute],fidelity:&str,evidence:&Value)->Result<OriginalPublication,DbError> {
+    insert_ledger_with_kernel_in(tx,artifact,key,points,fidelity,evidence,"original-historical-close-1").await
+}
+async fn insert_ledger_with_kernel_in(tx:&mut Transaction<'_,Postgres>,artifact:i64,key:&str,points:&[OriginalMinute],fidelity:&str,evidence:&Value,kernel:&str)->Result<OriginalPublication,DbError> {
     // Hash without retaining a second serialized payload or a per-point JSON
     // object graph. SQLx owns only its one bounded encode buffer per query.
     let mut digest=LedgerDigest{hash:Sha256::new(),bytes:0};
@@ -243,9 +248,9 @@ async fn insert_ledger_in(tx:&mut Transaction<'_,Postgres>,artifact:i64,key:&str
     let (count,total)=ledger_capacity_in(tx).await?;
     if !storage_admitted(count,total,stored_bytes) {return Err(invalid("ledger_resource_limit"));}
     let utc=utc_days(points)?;let utc_hash=utc_projection_hash(&hash,&utc)?;
-    sqlx::query("insert into study_original_outcomes(artifact_id,source_key,kernel,minutes,payload_sha256,payload_bytes,fidelity,evidence,evidence_sha256,utc_daily,utc_daily_sha256,utc_source_payload_sha256) values($1,$2,'original-historical-close-1',$3,$4,$5,$6,$7,$8,$9,$10,$4)")
+    sqlx::query("insert into study_original_outcomes(artifact_id,source_key,kernel,minutes,payload_sha256,payload_bytes,fidelity,evidence,evidence_sha256,utc_daily,utc_daily_sha256,utc_source_payload_sha256) values($1,$2,$11,$3,$4,$5,$6,$7,$8,$9,$10,$4)")
         .bind(artifact).bind(key).bind(sqlx::types::Json(points)).bind(hash).bind(stored_bytes).bind(fidelity).bind(evidence).bind(proof_hash)
-        .bind(sqlx::types::Json(&utc)).bind(utc_hash).execute(&mut **tx).await?;
+        .bind(sqlx::types::Json(&utc)).bind(utc_hash).bind(kernel).execute(&mut **tx).await?;
     Ok(OriginalPublication{artifact_id:artifact,source_identity,fidelity:fidelity.into(),created:true})
 }
 
@@ -615,4 +620,46 @@ mod tests {
         assert!(merge_days(vec![day(f64::NAN,1,1,0)],vec![]).is_err());
         assert!(merge_days(vec![day(1.0,2,1,0)],vec![]).is_err());
     }
+}
+
+/// A separate true native kernel. Ordinary historical/Manual seals keep their
+/// existing validators, kernel values and retry semantics.
+pub(crate) async fn seal_native_continuous_in(tx:&mut Transaction<'_,Postgres>,artifact:i64,points:&[OriginalMinute],expected_hash:&str)->Result<(),DbError> {
+    let row=sqlx::query("select artifact_key,identity,numerical_snapshot,revision_key from study_expectancy_artifacts where id=$1 for key share")
+        .bind(artifact).fetch_one(&mut **tx).await?;
+    let identity:crate::expectancy::ArtifactIdentity=serde_json::from_value(row.try_get("identity")?).map_err(crate::json_error)?;
+    let proof=crate::expectancy::resistance::decode_proof(&identity)?.ok_or_else(||invalid("native_original_proof_missing"))?;
+    let numerical:ExpectancyArtifact=serde_json::from_value(row.try_get("numerical_snapshot")?).map_err(crate::json_error)?;
+    if row.try_get::<String,_>("revision_key")?!="original" || proof.minutes_sha256!=expected_hash || payload_hash(points)?!=expected_hash {
+        return Err(invalid("native_original_payload_mismatch"));
+    }
+    validate_minutes(&numerical,points)?;
+    insert_ledger_with_kernel_in(tx,artifact,&row.try_get::<String,_>("artifact_key")?,points,"native_original",&json!({}),crate::expectancy::resistance::KERNEL).await?;
+    verify_native_continuous_in(tx,artifact,expected_hash).await
+}
+
+/// Verify persisted bytes, not just row existence, before ACK/restart cleanup.
+/// One operation owns <=32 MiB/100k typed minute scalars plus <=3661 UTC days.
+pub(crate) async fn verify_native_continuous_in(tx:&mut Transaction<'_,Postgres>,artifact:i64,expected_hash:&str)->Result<(),DbError> {
+    let row=sqlx::query("select a.artifact_key,a.numerical_snapshot,o.source_key,o.kernel,o.fidelity,o.evidence,o.evidence_sha256,o.payload_sha256,o.utc_daily,o.utc_daily_sha256,o.utc_source_payload_sha256,case when o.payload_bytes between 0 and 33554432 and octet_length(o.minutes::text)<=33554432 and jsonb_array_length(o.minutes)<=100000 then o.minutes else null end minutes from study_expectancy_artifacts a join study_original_outcomes o on o.artifact_id=a.id where a.id=$1 and a.revision_key='original' and octet_length(a.numerical_snapshot::text)<=1048576")
+        .bind(artifact).fetch_optional(&mut **tx).await?.ok_or_else(||invalid("native_original_archive_missing"))?;
+    if row.try_get::<String,_>("source_key")?!=row.try_get::<String,_>("artifact_key")?
+        || row.try_get::<String,_>("kernel")?!=crate::expectancy::resistance::KERNEL
+        || row.try_get::<String,_>("fidelity")?!="native_original" || row.try_get::<Value,_>("evidence")?!=json!({})
+        || row.try_get::<Option<String>,_>("evidence_sha256")?.is_some()
+        || row.try_get::<String,_>("payload_sha256")?!=expected_hash {
+        return Err(invalid("native_original_archive_mismatch"));
+    }
+    let points=row.try_get::<Option<sqlx::types::Json<Vec<OriginalMinute>>>,_>("minutes")?
+        .ok_or_else(||invalid("ledger_resource_limit"))?.0;
+    if payload_hash(&points)?!=expected_hash {return Err(invalid("archive_payload_corrupt"));}
+    let numerical:ExpectancyArtifact=serde_json::from_value(row.try_get("numerical_snapshot")?).map_err(crate::json_error)?;
+    validate_minutes(&numerical,&points)?;
+    let utc=utc_days(&points)?;
+    if row.try_get::<Option<Value>,_>("utc_daily")?!=Some(json!(utc))
+        || row.try_get::<Option<String>,_>("utc_daily_sha256")?.as_deref()!=Some(utc_projection_hash(expected_hash,&utc)?.as_str())
+        || row.try_get::<Option<String>,_>("utc_source_payload_sha256")?.as_deref()!=Some(expected_hash) {
+        return Err(invalid("archive_projection_corrupt"));
+    }
+    Ok(())
 }

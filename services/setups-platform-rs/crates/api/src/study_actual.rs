@@ -282,9 +282,12 @@ async fn continuous_put(
     }
 }
 async fn owns(state: &ReplayState, id: i64) -> Result<(), Response> {
-    match setups_db::optimization::get(&state.pool, id).await {
-        Ok(Some(s)) if s.owner_id == "admin" => Ok(()),
-        Ok(_) => Err(error(StatusCode::NOT_FOUND, "study_not_found")),
+    // Authorization is scalar; do not decode an unbounded study before the
+    // original reader's owner-scoped snapshot and byte guards can run.
+    match sqlx::query_scalar::<_,bool>("select exists(select 1 from optimization_studies where id=$1 and owner_id=$2)")
+        .bind(id).bind("admin").fetch_one(&state.pool).await {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(error(StatusCode::NOT_FOUND, "study_not_found")),
         Err(_) => Err(error(
             StatusCode::INTERNAL_SERVER_ERROR,
             "study_actual_storage_unavailable",

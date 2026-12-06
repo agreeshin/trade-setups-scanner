@@ -17,6 +17,7 @@ use forecast::NativeForecastMatrix;
 #[path = "resistance_manual_original.rs"]
 mod original;
 pub use original::*;
+pub(crate) use original::capture_resistance_original_with_budget;
 
 /// Fixed per research, never a searched coordinate. None retains legacy trend
 /// in forward modes; explicit recipes are validated by the shared study schema.

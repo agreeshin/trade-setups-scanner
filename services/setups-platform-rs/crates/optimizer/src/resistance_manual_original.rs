@@ -239,6 +239,26 @@ pub fn capture_resistance_manual_original(
     result: ResistanceResearchResult,
     pair: RobustCell,
 ) -> Result<ResistanceManualOriginal> {
+    capture_resistance_original_with_budget(input, plan, options, spec, objective, limits,
+        cancel, result, pair, limits.detector.max_output_bytes.min(limits.detector.max_working_bytes))
+        .map(|(original, _)| original)
+}
+
+// The common CLOSE kernel stays unchanged; Continuous supplies its own bounded
+// sidecar/provenance, never inserts this internal Manual carrier into its winner.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn capture_resistance_original_with_budget(
+    input: &ResistanceStudyInput,
+    plan: &ResistanceBatchPlan,
+    options: &ResistanceBatchOptions,
+    spec: &ResistanceResearchSpec,
+    objective: &ResistanceResearchObjective,
+    limits: &ResistanceResearchLimits,
+    cancel: &CancelToken,
+    result: ResistanceResearchResult,
+    pair: RobustCell,
+    max_bytes: usize,
+) -> Result<(ResistanceManualOriginal, ResistanceResearchProgress)> {
     if result.scores.len() != 1 || result.detector.candidates.len() != 1 {
         return Err(request(
             "manual original capture requires one native candidate",
@@ -269,9 +289,7 @@ pub fn capture_resistance_manual_original(
         minutes: BTreeMap::new(),
         days: BTreeMap::new(),
         capacity: limits.detector.max_setups.min(100_000),
-        max_bytes: limits
-            .detector
-            .max_output_bytes
+        max_bytes: max_bytes.min(limits.detector.max_output_bytes)
             .min(limits.detector.max_working_bytes),
     };
     let candidate = &result.detector.candidates[0];
@@ -318,5 +336,5 @@ pub fn capture_resistance_manual_original(
     capture.ledger.minutes = capture.minutes.into_values().collect();
     capture.ledger.model_daily = capture.days.into_values().map(|(day, _)| day).collect();
     capture.ledger.validate(&expected, capture.max_bytes)?;
-    Ok(capture.ledger)
+    Ok((capture.ledger, repeated.progress))
 }

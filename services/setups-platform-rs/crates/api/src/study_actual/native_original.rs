@@ -114,6 +114,7 @@ pub(crate) async fn load(
         source_identity: identity,
         native_params: Some(native.params),
         model_unavailable,
+        native_archive: None,
     })
 }
 

@@ -10,6 +10,8 @@ use sqlx::{PgPool, Row};
 
 #[path = "native_original.rs"]
 pub(crate) mod native_original;
+#[path = "native_continuous_original.rs"]
+pub(crate) mod native_continuous_original;
 
 pub const MAX_CANDLES: i64 = 200_000;
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -56,6 +58,7 @@ pub(crate) struct OriginalSource {
     pub source_identity: String,
     pub native_params: Option<setups_domain::resistance::ResistanceShortParams>,
     pub model_unavailable: Option<&'static str>,
+    pub native_archive: Option<native_continuous_original::NativeArchive>,
 }
 
 impl From<&Source> for OriginalSource {
@@ -77,6 +80,7 @@ impl From<&Source> for OriginalSource {
             source_identity: source.source_identity.clone(),
             native_params: None,
             model_unavailable: None,
+            native_archive: None,
         }
     }
 }
@@ -100,6 +104,7 @@ pub(crate) async fn original_view(
     pool: &PgPool, study: i64, owner: &str,
 ) -> Result<OriginalSource, &'static str> {
     if native_study(pool, study, owner).await? {
+        if let Some(source)=native_continuous_original::load(pool,study,owner).await? {return Ok(source);}
         return native_original::load(pool, study, owner).await;
     }
     Ok(OriginalSource::from(&original_source(pool, study, owner).await?))

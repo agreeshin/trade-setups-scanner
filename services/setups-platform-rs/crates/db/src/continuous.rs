@@ -483,7 +483,7 @@ async fn cleanup_stopped_inner(
         .bind(batches).bind(owner).execute(&mut *tx).await?;
     sqlx::query("update continuous_generations set status='cancelled',phase='cancelled',updated_at=now() where owner_id=$1 and algorithm_id=$2 and status='running'")
         .bind(owner).bind(algorithm).execute(&mut *tx).await?;
-    sqlx::query("delete from continuous_runtime_artifacts a using continuous_generations g where a.generation_id=g.id and g.owner_id=$1 and g.algorithm_id=$2 and g.status<>'running'")
+    sqlx::query("delete from continuous_runtime_artifacts a using continuous_generations g where a.generation_id=g.id and g.owner_id=$1 and g.algorithm_id=$2 and g.status<>'running' and not (a.identity ? 'nativeStudySha256' and coalesce(a.gate_expectancy_required,false))")
         .bind(owner).bind(algorithm).execute(&mut *tx).await?;
     sqlx::query("update continuous_processes set status='stopped',phase=null,active_generation_id=null,active_study_id=null,cleanup_targets='{\"studies\":[],\"runs\":[],\"batches\":[]}',updated_at=now() where owner_id=$1 and algorithm_id=$2")
         .bind(owner).bind(algorithm).execute(&mut *tx).await?;

@@ -83,10 +83,23 @@ pub async fn queue_handoff_after_native_consumer_ready(
 }
 
 pub async fn finish_search(
+    pool: &PgPool, job: &scheduler::ChainJob, identity: &Value, outcome: &Value,
+) -> Result<bool, DbError> {
+    finish_search_inner(pool,job,identity,outcome,false).await
+}
+/// New producer commits required-original intent with science; old callers keep
+/// their pre-extension contract and never gain a fabricated historical archive.
+pub async fn finish_search_with_original(
+    pool: &PgPool, job: &scheduler::ChainJob, identity: &Value, outcome: &Value,
+) -> Result<bool, DbError> {
+    finish_search_inner(pool,job,identity,outcome,true).await
+}
+async fn finish_search_inner(
     pool: &PgPool,
     job: &scheduler::ChainJob,
     identity: &Value,
     outcome: &Value,
+    require_archive: bool,
 ) -> Result<bool, DbError> {
     let mut tx = pool.begin().await?;
     if job.algorithm_id != "resistance_short" || !scheduler::fenced(&mut tx, job).await? {
@@ -114,6 +127,7 @@ pub async fn finish_search(
             .bind(job.study_id).bind(&outcome["progress"]).bind(outcome).execute(&mut *tx).await?;
         acknowledge_boundary(&mut tx, job).await?;
     }
+    if require_archive && outcome["best"].is_object() {require_original_in(&mut tx,job,identity).await?;}
     tx.commit().await?;
     Ok(true)
 }
@@ -174,6 +188,7 @@ pub async fn finalize_with_handoff_policy(
     let completed: bool = sqlx::query_scalar("select exists(select 1 from continuous_generations where id=$1 and owner_id=$2 and config_revision=$3 and status='completed' and result=$4 and accepted=$5)")
         .bind(job.generation_id).bind(&job.lease.owner_id).bind(job.config_revision).bind(&gate.result).bind(gate.accepted).fetch_one(&mut *tx).await?;
     if completed {
+        crate::expectancy::resistance::verify_committed_in(&mut tx,job,identity,gate).await?;
         return Ok(true);
     }
     if job.algorithm_id != "resistance_short" || !scheduler::fenced(&mut tx, job).await? {
@@ -188,6 +203,7 @@ pub async fn finalize_with_handoff_policy(
             "native_chain_not_ready_for_finalization".into(),
         ));
     }
+    crate::expectancy::resistance::verify_committed_in(&mut tx,job,identity,gate).await?;
     sqlx::query("update continuous_generations set status='completed',phase='completed',result=$2,accepted=$3,error=null,reserved_bytes=0,updated_at=now() where id=$1")
         .bind(job.generation_id).bind(&gate.result).bind(gate.accepted).execute(&mut *tx).await?;
     if gate.accepted {
@@ -211,4 +227,28 @@ pub async fn finalize_with_handoff_policy(
     }
     tx.commit().await?;
     Ok(true)
+}
+
+pub(crate) async fn original_required_in(tx:&mut sqlx::Transaction<'_,sqlx::Postgres>,generation:i64)->Result<bool,DbError> {
+    Ok(sqlx::query_scalar("select exists(select 1 from continuous_runtime_artifacts where generation_id=$1 and identity ? 'nativeStudySha256' and coalesce(gate_expectancy_required,false))")
+        .bind(generation).fetch_one(&mut **tx).await?)
+}
+async fn require_original_in(tx:&mut sqlx::Transaction<'_,sqlx::Postgres>,job:&scheduler::ChainJob,identity:&Value)->Result<(),DbError> {
+    let valid:bool=sqlx::query_scalar("select exists(select 1 from continuous_runtime_artifacts a join optimization_studies s on s.continuous_generation_id=a.generation_id where a.generation_id=$1 and a.identity=$2 and a.snapshot_manifest is not null and a.gate_result is null and s.id=$3 and s.owner_id=$4 and s.origin='continuous' and s.status='completed' and s.result->>'format'='resistance-continuous-v1' and s.result->'nativeSpecSha256'=$2->'nativeStudySha256' and jsonb_typeof(s.result->'best')='object')")
+        .bind(job.generation_id).bind(identity).bind(job.study_id).bind(&job.lease.owner_id).fetch_one(&mut **tx).await?;
+    if !valid {return Err(DbError::Json("native_original_intent_source_mismatch".into()));}
+    sqlx::query("update continuous_runtime_artifacts set gate_expectancy_required=true where generation_id=$1 and not coalesce(gate_expectancy_required,false)")
+        .bind(job.generation_id).execute(&mut **tx).await?;
+    Ok(())
+}
+pub async fn require_original(pool:&PgPool,job:&scheduler::ChainJob,identity:&Value)->Result<bool,DbError> {
+    let mut tx=pool.begin().await?;
+    if job.algorithm_id!="resistance_short" || !scheduler::fenced(&mut tx,job).await? {return Ok(false);}
+    require_original_in(&mut tx,job,identity).await?;
+    tx.commit().await?;Ok(true)
+}
+pub async fn original_source_identity(pool:&PgPool,job:&scheduler::ChainJob)->Result<String,DbError> {
+    sqlx::query_scalar("select md5(spec::text||coalesce(result::text,'null')) from optimization_studies where id=$1 and owner_id=$2 and continuous_generation_id=$3 and continuous_slot_id=$4 and origin='continuous' and status='completed'")
+        .bind(job.study_id).bind(&job.lease.owner_id).bind(job.generation_id).bind(job.slot_id).fetch_optional(pool).await?
+        .ok_or_else(||DbError::Json("native_original_study_missing".into()))
 }

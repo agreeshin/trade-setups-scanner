@@ -10,6 +10,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use sqlx::{PgPool, Postgres, Row, Transaction};
 
+pub mod resistance;
 mod historical;
 pub use historical::*;
 
@@ -478,11 +479,18 @@ async fn insert_in(
         .historical_input_hash
         .as_deref()
         .unwrap_or("original");
-    if let Some(row) = sqlx::query("select id,identity,numerical_snapshot from study_expectancy_artifacts where owner_id=$1 and source_generation_id=$2 and source_study_id=$3 and source_slot_id=$4 and tp_pct=$5 and sl_pct=$6 and calculation_version=$7 and revision_key=$8")
+    // Compare with the stored JSONB semantics: arbitrary-precision serde_json
+    // numbers preserve exponent spelling, while JSONB normalizes that spelling.
+    // Exact JSONB equality still rejects changed numbers without float rounding
+    // or rewriting the immutable scientific artifact on an ACK retry.
+    if let Some(row) = sqlx::query("select id,identity=$9::jsonb identity_matches,numerical_snapshot=$10::jsonb numerical_matches from study_expectancy_artifacts where owner_id=$1 and source_generation_id=$2 and source_study_id=$3 and source_slot_id=$4 and tp_pct=$5 and sl_pct=$6 and calculation_version=$7 and revision_key=$8")
         .bind(&identity.owner_id).bind(identity.generation_id).bind(identity.study_id).bind(identity.slot_id)
-        .bind(identity.tp_pct).bind(identity.sl_pct).bind(&identity.calculation_version).bind(revision).fetch_optional(&mut **tx).await? {
-        if row.try_get::<Value, _>("identity")? != value || row.try_get::<Value, _>("numerical_snapshot")? != *numerical {
-            return Err(invalid("immutable_conflict"));
+        .bind(identity.tp_pct).bind(identity.sl_pct).bind(&identity.calculation_version).bind(revision).bind(&value).bind(numerical).fetch_optional(&mut **tx).await? {
+        if !row.try_get::<bool, _>("identity_matches")? {
+            return Err(invalid("identity_immutable_conflict"));
+        }
+        if !row.try_get::<bool, _>("numerical_matches")? {
+            return Err(invalid("numerical_immutable_conflict"));
         }
         return Ok(row.try_get("id")?);
     }
@@ -509,12 +517,19 @@ async fn validate_source_in(
     identity: &ArtifactIdentity,
     numerical: &Value,
 ) -> Result<i32, DbError> {
-    let row = sqlx::query("select g.spec,g.observation_cutoff,g.replay_batch_id,g.replay_manifest,s.result search_result from continuous_generations g join optimization_studies s on s.id=g.study_id and s.owner_id=g.owner_id and s.origin='continuous' and s.status='completed' where g.id=$1 and g.owner_id=$2 and g.study_id=$3 and g.slot_id=$4 for update of g")
+    let row = sqlx::query("select g.spec,s.spec study_spec,md5(s.spec::text||coalesce(s.result::text,'null')) study_identity,g.observation_cutoff,g.replay_batch_id,g.replay_manifest,s.result search_result from continuous_generations g join optimization_studies s on s.id=g.study_id and s.owner_id=g.owner_id and s.origin='continuous' and s.status='completed' where g.id=$1 and g.owner_id=$2 and g.study_id=$3 and g.slot_id=$4 for update of g")
         .bind(identity.generation_id).bind(&identity.owner_id).bind(identity.study_id).bind(identity.slot_id).fetch_optional(&mut **tx).await?
         .ok_or_else(|| invalid("source_mismatch"))?;
     let spec: Value = row.try_get("spec")?;
     let search: Value = row.try_get("search_result")?;
     let replay: Option<Value> = row.try_get("replay_manifest")?;
+    if search["format"]=="resistance-continuous-v1" || identity.provenance.get(resistance::KEY).is_some() {
+        if spec!=row.try_get::<Value,_>("study_spec")? {return Err(invalid("native_original_study_spec_mismatch"));}
+        resistance::validate_source(identity,numerical,&spec,&search,
+            replay.as_ref().ok_or_else(||invalid("native_original_replay_missing"))?,
+            &row.try_get::<String,_>("study_identity")?,row.try_get("observation_cutoff")?)?;
+        return row.try_get::<Option<i32>,_>("replay_batch_id")?.ok_or_else(||invalid("original_replay_missing"));
+    }
     if search["best"]["provenance"] != identity.provenance
         || search["best"]["analytics"] != identity.effective_analytics
         || replay

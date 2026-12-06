@@ -1,4 +1,6 @@
 use super::*;
+#[path = "resistance_original_storage_tests.rs"]
+mod original_storage;
 use setups_analytics::OhlcCandle;
 use sqlx::Row;
 use std::sync::atomic::AtomicUsize;
@@ -48,8 +50,13 @@ async fn fixture(
     seconds: i64,
     mapper: fn(&ChainJob) -> Admitted,
 ) -> (ChainJob, ContinuousRuntimeConfig, Value) {
+    fixture_with_threshold(pool,seconds,mapper,-2.0).await
+}
+async fn fixture_with_threshold(
+    pool: &PgPool, seconds: i64, mapper: fn(&ChainJob) -> Admitted, threshold:f64,
+) -> (ChainJob, ContinuousRuntimeConfig, Value) {
     let config = ContinuousRuntimeConfig::default();
-    let request = json!({"lookbackDays":600.0/86400.0,"minSetupsPerDay":[0],"minMeanExpectancy":-2.0,"adaptiveEnabled":true,"study":{
+    let request = json!({"lookbackDays":600.0/86400.0,"minSetupsPerDay":[0],"minMeanExpectancy":threshold,"adaptiveEnabled":true,"study":{
         "algorithmId":"resistance_short","algorithmVersion":RESISTANCE_SHORT_ALGORITHM_VERSION,"direction":"short",
         "algorithmParams":{"approachDistancePct":100,"minScore":1,"cooldownMinutes":0,"requireDivergence":false,
             "pivot":{"leftMinutes":1,"rightMinutes":1,"confirmationMinutes":1},"imbalance":{"timeframes":["15m"],"minWidthPercent":10000},

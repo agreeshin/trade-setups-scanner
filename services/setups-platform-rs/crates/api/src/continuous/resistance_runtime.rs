@@ -13,6 +13,9 @@ use std::{
     path::PathBuf,
 };
 
+#[path = "resistance_runtime/original.rs"]
+mod original;
+
 /// Internal mapper seam. Derive these once from the admitted request + ChainJob,
 /// not from current config/defaults on recovery. Runtime quotas/root are trusted
 /// service configuration, never client-supplied filesystem paths.
@@ -316,12 +319,19 @@ async fn run_with_handoff_policy(
         }
         return Err(interrupted());
     }
+    // Upgrade only a still-input-owning, ungated saved search. Prior committed
+    // gates returned above keep their honest pre-extension unavailable state.
+    if state.search_result.as_ref().is_some_and(|s|s["best"].is_object()) {
+        if !persistence.call("native_original_intent",||storage::require_original(pool,job,&identity)).await? {return Err(interrupted());}
+    }
     let estimate = admitted
         .limits
         .max_replay_bytes
         .saturating_mul(2)
         .saturating_add(admitted.limits.max_analysis_bytes)
-        .saturating_add(admitted.limits.study.max_retained_bytes);
+        .saturating_add(admitted.limits.study.max_retained_bytes)
+        .saturating_add(core::RESISTANCE_CONTINUOUS_ORIGINAL_MAX_BYTES)
+        .saturating_add(setups_db::expectancy::MAX_NUMERICAL_BYTES);
     let budget = persistence
         .call("native_reserve", || {
             db::reserve_storage(
@@ -512,7 +522,7 @@ async fn run_with_handoff_policy(
                             .map_err(invalid)?;
                     if !persistence
                         .call("native_search", || {
-                            storage::finish_search(pool, job, &identity, &value)
+                            storage::finish_search_with_original(pool, job, &identity, &value)
                         })
                         .await?
                     {
@@ -555,6 +565,8 @@ async fn run_with_handoff_policy(
         }
         return Ok(());
     }
+    if !persistence.call("native_original_intent",||storage::require_original(pool,job,&identity)).await? {return Err(interrupted());}
+    let original_study_identity=persistence.call("native_original_source",||storage::original_source_identity(pool,job)).await?;
     let outcome = Arc::new(outcome);
     if !state.replay_committed {
         change_phase(pool, job, "replay", persistence).await?;
@@ -619,7 +631,14 @@ async fn run_with_handoff_policy(
         .remove("nativeReplay");
     let cpu_spec = spec.clone();
     let cpu_outcome = outcome.clone();
-    let analysis = cpu(cancel, move |token| {
+    let cpu_job=job.clone();
+    let cpu_identity=identity.clone();
+    let original_budget = core::RESISTANCE_CONTINUOUS_ORIGINAL_MAX_BYTES
+        .min(limits.max_working_bytes.saturating_sub(
+            limits.study.research.detector.max_working_bytes
+                .saturating_add(limits.study.research.detector.max_output_bytes).saturating_mul(2)))
+        .min(limits.max_working_bytes.saturating_sub(limits.study.research.detector.max_output_bytes) / 2);
+    let (analysis, original) = cpu(cancel, move |token| {
         let replay = core::ResistanceWinnerReplay::decode(&bytes, &digest, &limits, &token)
             .map_err(engine)?;
         let rows = stored["instruments"]
@@ -638,7 +657,7 @@ async fn run_with_handoff_policy(
             }
         }
         drop(stored);
-        let analysis = core::analyze_resistance_winner(
+        let (analysis, original) = core::analyze_resistance_winner_with_original(
             &cpu_spec,
             &cpu_outcome,
             &input,
@@ -646,10 +665,12 @@ async fn run_with_handoff_policy(
             &limits,
             &token,
             |_| {},
+            original_budget,
         )
         .map_err(engine)?;
+        let publication=original::prepare(&cpu_job,&cpu_identity,original_study_identity,&analysis,original)?;
         let (bytes, _) = analysis.encode(&limits, &token).map_err(engine)?;
-        serde_json::from_slice::<Value>(&bytes).map_err(invalid)
+        Ok((serde_json::from_slice::<Value>(&bytes).map_err(invalid)?,publication))
     })
     .await?;
     let best = outcome.best.as_ref().unwrap();
@@ -662,14 +683,18 @@ async fn run_with_handoff_policy(
         result: json!({"format":storage::FORMAT,"analytics":analysis,"studyHash":outcome.study_hash,"inputHash":outcome.input_hash,"nativeAdaptiveHandoff":storage::HANDOFF_UNAVAILABLE,"liveOrigin":live_origin,
             "failurePolicy":outcome.failure_policy,"candidateSetupCap":outcome.candidate_setup_cap,"baselineInfeasible":outcome.baseline_infeasible}),
     };
+    // Owned publication survives uncertain ACK retries. Gate/nonpass, exact
+    // model, minute archive and durable promise commit in the same transaction.
     if !persistence
         .call("native_gate", || {
-            recovery::save_gate(pool, job, &identity, &gate)
+            recovery::save_gate_with_expectancy_minutes(pool, job, &identity, &gate,
+                Some((&original.identity,&original.numerical)),Some(&original.minutes))
         })
         .await?
     {
         return Err(interrupted());
     }
+    drop(original);
     check_shutdown(shutdown)?;
     if !persistence
         .call("native_finalize", || {

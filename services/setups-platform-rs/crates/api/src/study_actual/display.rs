@@ -44,6 +44,7 @@ pub struct StudyDisplay {
 }
 
 pub async fn detail(pool: &PgPool, owner: &str, study: i64, zone: &str) -> Result<Value, &'static str> {
+    if let Some(value)=model::native_continuous_original::detail(pool,owner,study,zone).await? {return Ok(value);}
     let source = model::original_view(pool, study, owner).await;
     let (start, artifact_id, identity) = match &source {
         Ok(s) => (Some(s.display_start()?), s.source_artifact_id, Some(s.source_identity.as_str())),
@@ -155,7 +156,7 @@ fn combined_metadata(source: &OriginalSource, row: Option<&Value>, summary: &Val
     Ok((cutoff, revision, job.to_owned()))
 }
 
-fn original_report(source: &OriginalSource, display: &StudyDisplay) -> Value {
+pub(crate) fn original_report(source: &OriginalSource, display: &StudyDisplay) -> Value {
     // Both bounds are sealed, never taken from actual. Explicit forecast sources
     // may observe exits after their signal-selection to_unix. Their sealed curve
     // already ends at C, and objective_series_through rejects a bound before C;

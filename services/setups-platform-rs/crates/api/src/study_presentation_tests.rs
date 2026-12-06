@@ -12,7 +12,12 @@ async fn isolated(body:impl AsyncFnOnce(PgPool)) {
     let Ok(url)=std::env::var("TEST_DATABASE_URL")else{return;};
     let options:sqlx::postgres::PgConnectOptions=url.parse().unwrap();
     assert!(options.get_database().unwrap_or("").ends_with("_test"));
-    assert!(matches!(options.get_host(),"localhost"|"127.0.0.1"|"::1"));
+    let local=match options.get_socket() {
+        Some(socket)=>socket.parent()==Some(std::env::temp_dir().join("opencode").as_path())
+            && socket.file_name().and_then(|name|name.to_str()).is_some_and(|name|name.starts_with("resistance-manifest-db.")),
+        None=>matches!(options.get_host(),"localhost"|"127.0.0.1"|"::1"),
+    };
+    assert!(local);
     let admin=sqlx::postgres::PgPoolOptions::new().max_connections(1).connect_with(options.clone()).await.unwrap();
     let name=format!("current_api_{}_{}_test",std::process::id(),chrono::Utc::now().timestamp_nanos_opt().unwrap());
     sqlx::query(&format!("create database {name}")).execute(&admin).await.unwrap();

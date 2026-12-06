@@ -1712,6 +1712,51 @@ fn post_chain_native_raw_effective_counts_matrix_and_robust_winner_match_all_obj
         );
         let (encoded, _) = result.encode(&limits, &CancelToken::new()).unwrap();
         assert!(!encoded.is_empty());
+        let replay = ResistanceWinnerReplay::decode(&bytes, &sha, &limits, &CancelToken::new()).unwrap();
+        let (captured_analysis, original) = analyze_resistance_winner_with_original(&spec, &outcome,
+            &input, replay, &limits, &CancelToken::new(), |_| {}, 1024 * 1024).unwrap();
+        assert_eq!(captured_analysis.encode(&limits, &CancelToken::new()).unwrap().0, encoded,
+            "sidecar never changes public scientific JSON or counters");
+        assert_eq!(original.origin, captured_analysis.origin);
+        assert_eq!(original.origin.options.bootstrap, spec.options.bootstrap);
+        assert_eq!(original.selection, crate::select_robust_cell_for_mode(&result.winner.matrix,
+            &spec.research.tp_levels, &spec.research.sl_levels, spec.research.min_closed_per_cell,
+            spec.objective.trend_mode).unwrap().unwrap());
+        assert!(result.winner.recommendation.is_none_or(|pair| pair == original.selection));
+        assert_eq!(original.snapshot_hash, input.snapshot_hash);
+        assert_eq!(original.captured_at, input.captured_at);
+        assert_eq!(original.kernel, RESISTANCE_CONTINUOUS_ORIGINAL_KERNEL);
+        assert_eq!(original.version, RESISTANCE_CONTINUOUS_ORIGINAL_VERSION);
+        assert_eq!(original.selected_cell.tp_count as u64, original.minutes.iter().map(|m|m.tp_count).sum::<u64>());
+        assert_eq!(original.selected_cell.sl_count as u64, original.minutes.iter().map(|m|m.sl_count).sum::<u64>());
+        assert_eq!(original.model_daily.iter().map(|d|d.row_count).sum::<u64>(), result.effective_setup_count as u64);
+        assert!(original.capture_matrix_updates > 0);
+        assert!(original.encode(1, &limits, &CancelToken::new()).is_err());
+        let encoded_original = original.encode(1024 * 1024, &limits, &CancelToken::new()).unwrap();
+        assert_eq!(encoded_original, original.encode(1024 * 1024, &limits, &CancelToken::new()).unwrap());
+        // Public Manual capture API remains compatible. The reference runs the
+        // genuine same kernel independently; production did not rerun detection.
+        let research = evaluate_resistance_research_batch_with_objective(&input, &spec.plan,
+            &[ResistanceBatchCandidate { id: original.origin.candidate_id.clone(), params: original.origin.params.clone() }],
+            &spec.options, &original.origin.research, &original.origin.objective,
+            &limits.study.research, &CancelToken::new(), |_| {}).unwrap();
+        let manual = capture_resistance_manual_original(&input, &spec.plan, &spec.options,
+            &original.origin.research, &original.origin.objective, &limits.study.research,
+            &CancelToken::new(), research, original.selection).unwrap();
+        assert_eq!(manual.kernel, RESISTANCE_MANUAL_ORIGINAL_KERNEL);
+        assert_eq!(manual.minutes, original.minutes);
+        assert_eq!(manual.model_daily, original.model_daily);
+        let mut damaged = evaluate_resistance_research_batch_with_objective(&input, &spec.plan,
+            &[ResistanceBatchCandidate { id: original.origin.candidate_id.clone(), params: original.origin.params.clone() }],
+            &spec.options, &original.origin.research, &original.origin.objective,
+            &limits.study.research, &CancelToken::new(), |_| {}).unwrap();
+        let damaged_cell = damaged.scores[0].matrix.iter_mut().find(|cell|
+            cell.tp_pct==original.selection.tp_pct && cell.sl_pct==original.selection.sl_pct).unwrap();
+        damaged_cell.avg_move_pct = Some(damaged_cell.avg_move_pct.unwrap()+1.0);
+        assert!(research::capture_resistance_original_with_budget(&input, &spec.plan, &spec.options,
+            &original.origin.research, &original.origin.objective, &limits.study.research,
+            &CancelToken::new(), damaged, original.selection, 1024 * 1024).is_err(),
+            "capture must compare the complete cell, not merely TP/SL counts");
     }
 }
 
@@ -1785,6 +1830,15 @@ fn post_chain_native_missing_entries_and_historical_seed_keep_frozen_winner_pari
             .any(|d| d.missing_entry_count > 0)
     );
     assert!(analysis.raw_setup_count > analysis.eligible_setup_count);
+    let replay = ResistanceWinnerReplay::decode(&bytes, &sha, &limits, &CancelToken::new()).unwrap();
+    let (captured_analysis, original) = analyze_resistance_winner_with_original(&spec, &outcome,
+        &input, replay, &limits, &CancelToken::new(), |_| {}, 1024 * 1024).unwrap();
+    assert_eq!(captured_analysis.encode(&limits, &CancelToken::new()).unwrap(), analysis.encode(&limits, &CancelToken::new()).unwrap());
+    assert_eq!(original.model_daily.iter().map(|d|d.row_count).sum::<u64>(), analysis.effective_setup_count as u64,
+        "scientific weights retain missing-entry rows, not just TP/SL");
+    assert!(original.model_daily.iter().map(|d|d.row_count).sum::<u64>() >
+        original.model_daily.iter().map(|d|d.tp_count+d.sl_count).sum::<u64>());
+    assert_eq!(original.origin.options.bootstrap, spec.options.bootstrap);
     let mut changed = input.clone();
     changed.instruments[0].bars.pop();
     assert!(
@@ -1893,8 +1947,31 @@ fn post_chain_native_cancellation_authenticated_codec_caps_and_nonpass_remain_ex
     assert!(!analysis.gate_passed);
     assert_eq!(analysis.winner, *outcome.best.as_ref().unwrap());
     assert_eq!(format!("{:x}", Sha256::digest(&bytes)), sha);
+    let before = serde_json::to_vec(&outcome).unwrap();
+    let replay = ResistanceWinnerReplay::decode(&bytes, &sha, &limits, &CancelToken::new()).unwrap();
+    let (captured_analysis, original) = analyze_resistance_winner_with_original(&spec, &outcome,
+        &input, replay, &limits, &CancelToken::new(), |_| {}, 1024 * 1024).unwrap();
+    assert!(!captured_analysis.gate_passed);
+    assert!(captured_analysis.winner.recommendation.is_none());
+    assert_eq!(original.selection, crate::select_robust_cell_for_mode(&analysis.winner.matrix,
+        &spec.research.tp_levels, &spec.research.sl_levels, spec.research.min_closed_per_cell,
+        spec.objective.trend_mode).unwrap().unwrap());
+    assert_eq!(captured_analysis.encode(&limits, &CancelToken::new()).unwrap(), analysis.encode(&limits, &CancelToken::new()).unwrap());
+    assert_eq!(serde_json::to_vec(&outcome).unwrap(), before);
+    for (budget, cancel) in [(1usize, CancelToken::new()), (1024 * 1024, stopped)] {
+        let replay = ResistanceWinnerReplay::decode(&bytes, &sha, &limits, &CancelToken::new()).unwrap();
+        assert!(analyze_resistance_winner_with_original(&spec, &outcome, &input, replay,
+            &limits, &cancel, |_| {}, budget).is_err());
+    }
+    let mut wrong_input = outcome.clone(); wrong_input.input_hash = "f".repeat(64);
+    let replay = ResistanceWinnerReplay::decode(&bytes, &sha, &limits, &CancelToken::new()).unwrap();
+    assert!(analyze_resistance_winner_with_original(&spec, &wrong_input, &input, replay,
+        &limits, &CancelToken::new(), |_| {}, 1024 * 1024).is_err());
     let mut altered = outcome;
     altered.best.as_mut().unwrap().matrix[0].risk_expectancy = Some(999.0);
+    let replay = ResistanceWinnerReplay::decode(&bytes, &sha, &limits, &CancelToken::new()).unwrap();
+    assert!(analyze_resistance_winner_with_original(&spec, &altered, &input, replay,
+        &limits, &CancelToken::new(), |_| {}, 1024 * 1024).is_err());
     let decoded =
         ResistanceWinnerReplay::decode(&bytes, &sha, &limits, &CancelToken::new()).unwrap();
     assert!(
