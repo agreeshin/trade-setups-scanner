@@ -133,7 +133,11 @@ pub fn registered(id: &str) -> bool {
     setups_optimizer::default_parameter_descriptors(id).is_ok()
 }
 
-// Internal native admission seam; public routing still requires registered().
+fn research_algorithm(id: &str) -> bool {
+    crate::controls::ALGORITHM_IDS.contains(&id)
+}
+
+// HTTP research admission is separate from the legacy numeric optimizer registry.
 fn normalize_config_with_runtime(
     config: ContinuousConfig,
     algorithm: &str,
@@ -290,7 +294,7 @@ async fn profiles(State(state):State<Arc<ContinuousState>>,headers:HeaderMap,que
     if let Err(error)=guard_auth(&state.auth,&headers,false) {return error;}
     let Ok(Query(query))=query else {return response(StatusCode::BAD_REQUEST,json!({"error":"invalid_query"}));};
     let offset=query.offset.unwrap_or(0);let limit=query.limit.unwrap_or(50);
-    if offset<0 || !(1..=100).contains(&limit) || query.algorithm_id.as_deref().is_some_and(|a|!registered(a)) {
+    if offset<0 || !(1..=100).contains(&limit) || query.algorithm_id.as_deref().is_some_and(|a|!research_algorithm(a)) {
         return response(StatusCode::BAD_REQUEST,json!({"error":"invalid_query"}));
     }
     match db::profiles::list(&state.pool,ADMIN_OWNER,query.algorithm_id.as_deref(),offset,limit).await {
@@ -326,7 +330,7 @@ async fn profile_play(State(state):State<Arc<ContinuousState>>,headers:HeaderMap
 }
 async fn retry_recovery(State(state):State<Arc<ContinuousState>>,headers:HeaderMap,Path(id):Path<String>)->Response {
     if let Err(error)=guard_auth(&state.auth,&headers,true) {return error;}
-    if !registered(&id) {return response(StatusCode::BAD_REQUEST,json!({"error":"unknown_algorithm"}));}
+    if !research_algorithm(&id) {return response(StatusCode::BAD_REQUEST,json!({"error":"unknown_algorithm"}));}
     match db::retry_recovery(&state.pool,ADMIN_OWNER,&id).await {
         Ok(true)=>{state.notify.notify_waiters();current_response(&state,&id,StatusCode::ACCEPTED).await},
         Ok(false)=>response(StatusCode::CONFLICT,json!({"error":"research_recovery_not_eligible"})),
@@ -423,7 +427,7 @@ async fn list(
     if query
         .algorithm_id
         .as_deref()
-        .is_some_and(|id| !registered(id))
+        .is_some_and(|id| !research_algorithm(id))
     {
         return response(
             StatusCode::BAD_REQUEST,
@@ -446,7 +450,7 @@ async fn detail(
     if let Err(e) = guard_auth(&state.auth, &headers, false) {
         return e;
     }
-    if !registered(&id) {
+    if !research_algorithm(&id) {
         return response(
             StatusCode::BAD_REQUEST,
             json!({"error":"unknown_algorithm"}),
@@ -466,7 +470,7 @@ async fn configure(
     let config = serde_json::from_str::<ContinuousConfig>(&body)
         .map_err(|e| e.to_string())
         .and_then(|c| {
-            if !registered(&id) {
+            if !research_algorithm(&id) {
                 return Err("algorithmId differs from process identity".into());
             }
             normalize_config_with_runtime(c, &id, &state.config)
@@ -505,7 +509,7 @@ async fn start(
     if let Err(e) = guard_auth(&state.auth, &headers, true) {
         return e;
     }
-    if !registered(&id) {
+    if !research_algorithm(&id) {
         return response(
             StatusCode::BAD_REQUEST,
             json!({"error":"unknown_algorithm"}),
@@ -537,7 +541,7 @@ async fn pause(
     if let Err(error) = guard_auth(&state.auth, &headers, true) {
         return error;
     }
-    if !registered(&id) {
+    if !research_algorithm(&id) {
         return response(StatusCode::BAD_REQUEST, json!({"error":"unknown_algorithm"}));
     }
     match db::pause(&state.pool, ADMIN_OWNER, &id).await {
@@ -557,7 +561,7 @@ async fn stop(
     if let Err(e) = guard_auth(&state.auth, &headers, true) {
         return e;
     }
-    if !registered(&id) {
+    if !research_algorithm(&id) {
         return response(
             StatusCode::BAD_REQUEST,
             json!({"error":"unknown_algorithm"}),
@@ -610,6 +614,7 @@ mod tests {
         for field in ["fromUnix","toUnix","minSetupsPerDay","setupMaturity","bootstrap","failurePolicy","limits","archiveRoot"] {
             assert!(actual.study.get(field).is_none(), "{field} stays server-owned");
         }
+        assert!(super::research_algorithm("resistance_short"));
         assert!(!super::registered("resistance_short"));
         assert!(!super::registered("missing"));
         assert!(setups_optimizer::default_parameter_descriptors("resistance_short").is_err());
@@ -624,7 +629,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn native_continuous_http_remains_closed_after_auth_before_database() {
+    async fn native_continuous_auth_and_invalid_config_precede_database() {
         use tower::ServiceExt;
         let state = std::sync::Arc::new(super::ContinuousState {
             pool:sqlx::postgres::PgPoolOptions::new().connect_lazy("postgres://invalid:invalid@127.0.0.1:1/never_connect_test").unwrap(),
@@ -635,18 +640,19 @@ mod tests {
         for authenticated in [false,true] {
             let mut builder = axum::http::Request::builder().method("PUT").uri("/v1/continuous-studies/resistance_short");
             if authenticated {builder = builder.header("x-api-key", "fixture-key");}
-            let result = app.clone().oneshot(builder.body(axum::body::Body::from(serde_json::to_string(&native_config()).unwrap())).unwrap()).await.unwrap();
+            let mut config = native_config();
+            config.study["direction"] = serde_json::json!("long");
+            let result = app.clone().oneshot(builder.body(axum::body::Body::from(serde_json::to_string(&config).unwrap())).unwrap()).await.unwrap();
             assert_eq!(result.status(), if authenticated {axum::http::StatusCode::BAD_REQUEST} else {axum::http::StatusCode::UNAUTHORIZED});
             if authenticated {
                 let bytes = axum::body::to_bytes(result.into_body(), 4096).await.unwrap();
                 let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
                 assert_eq!(body["error"], "invalid_config");
-                assert_eq!(body["message"], "algorithmId differs from process identity");
             }
         }
         for (method, path) in [("GET","/v1/continuous-studies/resistance_short"),("POST","/v1/continuous-studies/resistance_short/start"),("POST","/v1/continuous-studies/resistance_short/pause"),("POST","/v1/continuous-studies/resistance_short/stop"),("POST","/v1/continuous-studies/resistance_short/recovery/retry")] {
-            let result = app.clone().oneshot(axum::http::Request::builder().method(method).uri(path).header("x-api-key", "fixture-key").body(axum::body::Body::empty()).unwrap()).await.unwrap();
-            assert_eq!(result.status(), axum::http::StatusCode::BAD_REQUEST, "{method} {path}");
+            let result = app.clone().oneshot(axum::http::Request::builder().method(method).uri(path).body(axum::body::Body::empty()).unwrap()).await.unwrap();
+            assert_eq!(result.status(), axum::http::StatusCode::UNAUTHORIZED, "{method} {path}");
         }
     }
 

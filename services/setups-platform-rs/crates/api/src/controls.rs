@@ -26,7 +26,11 @@ use sqlx::postgres::PgPool;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-pub const ALGORITHM_IDS: [&str; 2] = [SPIKE_ALGORITHM_ID, SPIKE_DROP_ALGORITHM_ID];
+pub const ALGORITHM_IDS: [&str; 3] = [
+    SPIKE_ALGORITHM_ID,
+    SPIKE_DROP_ALGORITHM_ID,
+    RESISTANCE_SHORT_ALGORITHM_ID,
+];
 
 pub struct ControlsState {
     pub pool: PgPool,
@@ -67,8 +71,7 @@ pub fn optimization_descriptors(
     id: &str,
 ) -> Option<std::collections::BTreeMap<String, setups_optimizer::ParameterDescriptor>> {
     use setups_optimizer::{ParameterDescriptor, ParameterKind};
-    // Native boolean/TF-set fields never enter the legacy numeric optimizer,
-    // including after a separately approved registry activation.
+    // Native boolean/TF-set fields use typed admission, never numeric descriptors.
     if !matches!(id, SPIKE_ALGORITHM_ID | SPIKE_DROP_ALGORITHM_ID) {
         return None;
     }
@@ -296,6 +299,9 @@ struct AlgorithmUpdateBody {
 }
 
 fn algorithm_update_value(id: &str, body: AlgorithmUpdateBody) -> Result<Value, &'static str> {
+    if id == RESISTANCE_SHORT_ALGORITHM_ID && body.enabled == Some(true) {
+        return Err("native_live_unavailable");
+    }
     let mut value = serde_json::Map::new();
     if let Some(raw) = body.params {
         let params = if id == RESISTANCE_SHORT_ALGORITHM_ID {
@@ -1425,7 +1431,7 @@ mod tests {
     #[test]
     fn native_controls_updates_preserve_boolean_and_tf_set_wire_types() {
         for require in [false, true] {
-            let body = serde_json::from_value(json!({"enabled":true,"params":{
+            let body = serde_json::from_value(json!({"enabled":false,"params":{
                 "requireDivergence":require,
                 "pivot":{"leftMinutes":30},
                 "imbalance":{"timeframes":["2h","15m"],"minWidthPercent":0.5},
@@ -1493,17 +1499,19 @@ mod tests {
             json!({"divergence":{"leftBars":0}}), json!({"divergence":{"maxLag":9}}),
             json!({"divergence":{"minMultiplicity":33}}),
         ] {
-            let body = serde_json::from_value(json!({"params":params,"enabled":true,"externalName":"Do not partially save"})).unwrap();
+            let body = serde_json::from_value(json!({"params":params,"enabled":false,"externalName":"Do not partially save"})).unwrap();
             assert_eq!(algorithm_update_value(RESISTANCE_SHORT_ALGORITHM_ID, body), Err("invalid_body"), "accepted {params}");
         }
     }
 
     #[test]
     fn native_controls_do_not_enter_legacy_numeric_descriptors() {
-        assert_eq!(ALGORITHM_IDS, [SPIKE_ALGORITHM_ID, SPIKE_DROP_ALGORITHM_ID]);
+        assert!(ALGORITHM_IDS.contains(&RESISTANCE_SHORT_ALGORITHM_ID));
         assert!(optimization_descriptors(RESISTANCE_SHORT_ALGORITHM_ID).is_none());
         assert!(optimization_descriptors("unknown").is_none());
-        for id in ALGORITHM_IDS {
+        let enable = serde_json::from_value(json!({"enabled":true})).unwrap();
+        assert_eq!(algorithm_update_value(RESISTANCE_SHORT_ALGORITHM_ID, enable), Err("native_live_unavailable"));
+        for id in [SPIKE_ALGORITHM_ID, SPIKE_DROP_ALGORITHM_ID] {
             let descriptors = optimization_descriptors(id).unwrap();
             let fields = algorithm_fields(id);
             assert_eq!(descriptors.len(), fields.as_array().unwrap().len());
@@ -1517,22 +1525,25 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn native_controls_remain_http_gated_before_registry_activation() {
+    async fn native_controls_auth_and_invalid_updates_precede_database() {
         use axum::{body::Body, http::Request};
         use sqlx::postgres::PgPoolOptions;
         use tower::ServiceExt;
 
         let pool = PgPoolOptions::new().max_connections(1).connect_lazy("postgresql://fixture@127.0.0.1:1/unused_test").unwrap();
-        assert!(get_algorithm(&pool, RESISTANCE_SHORT_ALGORITHM_ID).await.unwrap().is_none());
         let app = controls_router(Arc::new(ControlsState {
             pool:pool.clone(), auth:Arc::new(SessionAuth::new(&["native-controls-test".into()])),
             market_url:"http://127.0.0.1:1".into(), market_key:"unused".into(),
         }));
+        let response = app.clone().oneshot(Request::builder().method("PUT")
+            .uri(format!("/v1/algorithms/{RESISTANCE_SHORT_ALGORITHM_ID}"))
+            .body(Body::from("{}")).unwrap()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
         let response = app.oneshot(Request::builder().method("PUT")
             .uri(format!("/v1/algorithms/{RESISTANCE_SHORT_ALGORITHM_ID}"))
             .header("x-api-key","native-controls-test").header("content-type","application/json")
-            .body(Body::from(json!({"params":ResistanceShortParams::default(),"enabled":true}).to_string())).unwrap()).await.unwrap();
-        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+            .body(Body::from(json!({"params":{"requireDivergence":"false"}}).to_string())).unwrap()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         pool.close().await;
     }
 

@@ -156,23 +156,26 @@ fn version(id: &str) -> Option<&'static str> {
     match id {
         SPIKE_ALGORITHM_ID => Some(SPIKE_ALGORITHM_VERSION),
         SPIKE_DROP_ALGORITHM_ID => Some(SPIKE_DROP_ALGORITHM_VERSION),
+        setups_domain::resistance::RESISTANCE_SHORT_ALGORITHM_ID => {
+            Some(setups_domain::resistance::RESISTANCE_SHORT_ALGORITHM_VERSION)
+        }
         _ => None,
     }
 }
 
-// Reading saved native history must not enable admission, drafts or registry.
 fn history_algorithm(id: &str) -> bool {
-    version(id).is_some() || id == setups_domain::resistance::RESISTANCE_SHORT_ALGORITHM_ID
+    version(id).is_some()
 }
 
 #[cfg(test)]
 mod native_readside_history_tests {
     #[test]
-    fn native_readside_history_does_not_open_admission_or_drafts() {
+    fn native_http_admission_uses_catalog_version_without_numeric_registry() {
         let native = setups_domain::resistance::RESISTANCE_SHORT_ALGORITHM_ID;
         assert!(super::history_algorithm(native));
-        assert!(super::version(native).is_none());
-        assert!(!crate::controls::ALGORITHM_IDS.contains(&native));
+        assert_eq!(super::version(native), Some(setups_domain::resistance::RESISTANCE_SHORT_ALGORITHM_VERSION));
+        assert!(crate::controls::ALGORITHM_IDS.contains(&native));
+        assert!(crate::controls::optimization_descriptors(native).is_none());
         assert!(!super::history_algorithm("unknown-algorithm"));
         for id in crate::controls::ALGORITHM_IDS { assert!(super::history_algorithm(id)); }
     }
@@ -285,6 +288,38 @@ async fn create_study(
             _=>return response(StatusCode::BAD_REQUEST,json!({"error":"invalid_idempotency_key"})),
         }
     };
+    // Select the native wire decoder before legacy numeric-domain admission.
+    // The full typed mapper still owns all request validation and normalization.
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Identity { algorithm_id: String, algorithm_version: String }
+    let native = serde_json::from_str::<Identity>(&body).ok()
+        .filter(|identity| identity.algorithm_id == setups_domain::resistance::RESISTANCE_SHORT_ALGORITHM_ID);
+    let (algorithm_id, normalized, progress) = if let Some(identity) = native {
+        let current = setups_domain::resistance::RESISTANCE_SHORT_ALGORITHM_VERSION;
+        if identity.algorithm_version != current {
+            return response(StatusCode::CONFLICT, json!({"error":"algorithm_version_changed","algorithmVersion":current}));
+        }
+        // Match the native executor's hard limits; the mapper intersects every
+        // applicable ceiling with the trusted server config, never request JSON.
+        let admitted = match manual_resistance_request::decode_admitted_manual_request(
+            body.as_bytes(), &state.config, setups_optimizer::ResistanceStudyLimits::default(),
+        ) {
+            Ok(admitted) => admitted,
+            Err(setups_optimizer::StudyError::ResourceLimit { resource, limit, requested }) => {
+                return resource_error(&resource, limit, requested);
+            }
+            Err(error) => return response(StatusCode::BAD_REQUEST,
+                json!({"error":"invalid_request","message":error.to_string().chars().take(300).collect::<String>()})),
+        };
+        let normalized = admitted.into_normalized_spec();
+        let progress = StudyProgress {
+            phase: StudyPhase::Acquiring, evaluated_candidates: 0, scorable_candidates: 0,
+            max_trials: normalized["maxTrials"].as_u64().expect("typed native maxTrials") as usize,
+            elapsed_seconds: 0.0, best_score: None,
+        };
+        (identity.algorithm_id, normalized, json!(progress))
+    } else {
     let spec: StudyRequest = match serde_json::from_str(&body) {
         Ok(spec) => spec,
         Err(_) => return response(StatusCode::BAD_REQUEST, json!({"error":"invalid_body"})),
@@ -335,6 +370,8 @@ async fn create_study(
         Ok(value) => value,
         Err(error) => return internal_error("serialize_spec", error),
     };
+    (spec.algorithm_id.clone(), normalized, json!(initial_progress(&spec)))
+    };
     if let Some(key)=key {
         match db::manual::receipt(&state.pool,"admin",key,&normalized).await {
             Ok(Some(Admission::Created(record)))=>return record_response(StatusCode::ACCEPTED,*record),
@@ -369,9 +406,9 @@ async fn create_study(
     match db::manual::create(
         &state.pool,
         "admin",
-        &spec.algorithm_id,
+        &algorithm_id,
         &normalized,
-        &json!(initial_progress(&spec)),
+        &progress,
         key,
         &state.config.manual,
     )
@@ -1061,6 +1098,10 @@ async fn execute_inner(
     }
     Ok((outcome,archive))
 }
+
+#[cfg(test)]
+#[path = "optimization/native_http_admission_tests.rs"]
+mod native_http_admission_tests;
 
 #[cfg(test)]
 mod tests {
