@@ -169,6 +169,24 @@ pub(in crate::adaptive) async fn exercise(
             5
         }
     };
+    // Actual DB-minted Pending/Waiting observation cannot enter Active assessor.
+    assert!(
+        assess_referenced_active(
+            Profile::parse(current.clone()).unwrap(),
+            carrier::Instrument {
+                exchange: "bybit".into(),
+                category: "linear".into(),
+                symbol: symbol.into()
+            },
+            observation(pool, authority, previous, symbol).await,
+            state::load_head(pool, &previous.head).await.unwrap(),
+            source,
+            previous.head.next_open_unix,
+            None,
+        )
+        .await
+        .is_err()
+    );
     let restored = restore(pool, current, authority, previous, symbol)
         .await
         .assess_restored(authority, source, previous.head.next_open_unix, None)
@@ -539,5 +557,309 @@ pub(in crate::adaptive) async fn exercise(
         "EPOCH_MUTED_ACTUAL_PAGE {}",
         json!({"symbol":symbol,"paid":matches!(authority,MutedAuthority::PaidPending(_)),"control_revision":current.config_revision,"birth_revision":birth.config_revision,"previous":previous.head,"successor":next.head,"selected_raw_clusters":baseline.selected,"codec_cooldown_cluster_exact":true,"authority_binding_cases":authority_cases,"transactional_stale_cases":9,"late_post_CAS_authority_rollback":true,"explicit_stage_rollback":true,"lost_owner_reply_exact_reconciliation":true,"reconcile_repetitions":6,"stale_accepted_binding_rejected":true,"stale_scope_and_metadata_reconcile_cases":6,"publication_rows_added":0,"epoch_markers_fixture_only":true,"current_E_preserved":true,"old_ready_witness_removed":true,"no_fake_ack_credit":true})
     );
+    next
+}
+
+/// Acceptance-owner hook: pass a REAL current-E Active fixture and original
+/// birth controller, not an invented observation/consumer/Ready marker.
+pub(in crate::adaptive) async fn exercise_active_original_identity(
+    pool: &PgPool,
+    current: &ActiveAdaptiveSlot,
+    birth: &ActiveAdaptiveSlot,
+    epoch: i64,
+    previous: &store::Progress,
+    symbol: &str,
+    source: &MarketSource<'_>,
+    invalid: &AtomicBool,
+) {
+    assert_ne!(
+        current.config_revision, birth.config_revision,
+        "fixture must exercise original consumer across real authority revision"
+    );
+    let instrument = || carrier::Instrument {
+        exchange: "bybit".into(),
+        category: "linear".into(),
+        symbol: symbol.into(),
+    };
+    let key = format!("bybit/linear/{symbol}");
+    let cutoff = previous.head.next_open_unix;
+    let get = || {
+        store::observe_referenced_resume(
+            pool,
+            store::ReferenceAuthority::Active(current),
+            epoch,
+            &key,
+            previous,
+        )
+    };
+    let before = snapshot(
+        pool,
+        current.slot_id,
+        current.generation_id,
+        previous.head.id,
+    )
+    .await;
+    let baseline = Run::restore(
+        Profile::parse(birth.clone()).unwrap(),
+        instrument(),
+        previous.clone(),
+        state::load_head(pool, &previous.head).await.unwrap(),
+    )
+    .unwrap()
+    .recover_disposition(source, cutoff, None)
+    .await
+    .unwrap();
+    if current.config_revision != birth.config_revision {
+        assert!(
+            Run::restore(
+                Profile::parse(current.clone()).unwrap(),
+                instrument(),
+                previous.clone(),
+                state::load_head(pool, &previous.head).await.unwrap()
+            )
+            .is_err()
+        );
+    }
+    let assessed = assess_referenced_active(
+        Profile::parse(current.clone()).unwrap(),
+        instrument(),
+        get().await.unwrap().unwrap(),
+        state::load_head(pool, &previous.head).await.unwrap(),
+        source,
+        cutoff,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(assessed.disposition(), &baseline);
+    assert_eq!(assessed.observation().role(), state::Role::Active);
+    assert_eq!(assessed.observation().progress(), previous);
+    drop(assessed);
+    for kind in 0..4 {
+        let mut bad = state::load_head(pool, &previous.head).await.unwrap();
+        match kind {
+            0 => bad.payload[0] ^= 1,
+            1 => bad.head.sequence += 1,
+            2 => bad.identity.params.require_divergence = !bad.identity.params.require_divergence,
+            _ => bad.identity.codec_limits = json!({"wrong":true}),
+        };
+        assert!(
+            assess_referenced_active(
+                Profile::parse(current.clone()).unwrap(),
+                instrument(),
+                get().await.unwrap().unwrap(),
+                bad,
+                source,
+                cutoff,
+                None
+            )
+            .await
+            .is_err()
+        );
+    }
+    let mut stale = current.clone();
+    stale.config_revision += 1;
+    assert!(
+        assess_referenced_active(
+            Profile::parse(stale).unwrap(),
+            instrument(),
+            get().await.unwrap().unwrap(),
+            state::load_head(pool, &previous.head).await.unwrap(),
+            source,
+            cutoff,
+            None
+        )
+        .await
+        .is_err()
+    );
+    for wrong_cutoff in [cutoff - 60, cutoff + 60] {
+        assert!(
+            assess_referenced_active(
+                Profile::parse(current.clone()).unwrap(),
+                instrument(),
+                get().await.unwrap().unwrap(),
+                state::load_head(pool, &previous.head).await.unwrap(),
+                source,
+                wrong_cutoff,
+                None
+            )
+            .await
+            .is_err()
+        );
+    }
+    let cancel = CancelToken::new();
+    cancel.cancel();
+    assert!(matches!(
+        assess_referenced_active(
+            Profile::parse(current.clone()).unwrap(),
+            instrument(),
+            get().await.unwrap().unwrap(),
+            state::load_head(pool, &previous.head).await.unwrap(),
+            source,
+            cutoff,
+            Some(&cancel)
+        )
+        .await,
+        Err(Error::Cancelled)
+    ));
+    invalid.store(true, Ordering::SeqCst);
+    let changed = assess_referenced_active(
+        Profile::parse(current.clone()).unwrap(),
+        instrument(),
+        get().await.unwrap().unwrap(),
+        state::load_head(pool, &previous.head).await.unwrap(),
+        source,
+        cutoff,
+        None,
+    )
+    .await;
+    invalid.store(false, Ordering::SeqCst);
+    assert!(matches!(changed, Err(Error::SourceChanged)));
+    assert_eq!(
+        snapshot(
+            pool,
+            current.slot_id,
+            current.generation_id,
+            previous.head.id
+        )
+        .await,
+        before
+    );
+}
+
+/// Acceptance-owner hook, actual disposable same-E Pending/Waiting fixture.
+/// No constructed observation, guessed cursor, source token, or Ready label.
+pub(in crate::adaptive) async fn exercise_actual_cut_step(
+    pool: &PgPool,
+    current: &ActiveAdaptiveSlot,
+    authority: &MutedAuthority<'_>,
+    epoch: i64,
+    previous: &store::Progress,
+    symbol: &str,
+    source: &MarketSource<'_>,
+    cut: i64,
+) -> store::Progress {
+    use super::cut_assessment::{self, CutStep, CutUnavailable};
+    let instrument = || carrier::Instrument {
+        exchange: "bybit".into(),
+        category: "linear".into(),
+        symbol: symbol.into(),
+    };
+    assert!(
+        cut > previous.head.next_open_unix
+            && cut
+                >= current
+                    .live_initialization
+                    .as_ref()
+                    .unwrap()
+                    .anchor_close_unix
+    );
+    let before = snapshot(
+        pool,
+        current.slot_id,
+        current.generation_id,
+        previous.head.id,
+    )
+    .await;
+    let mut wrong = previous.clone();
+    wrong.head.sequence += 1;
+    assert!(matches!(
+        cut_assessment::prepare_cut_step(
+            pool,
+            Profile::parse(current.clone()).unwrap(),
+            instrument(),
+            authority,
+            epoch,
+            &wrong,
+            source.client,
+            cut,
+            None
+        )
+        .await
+        .unwrap(),
+        CutStep::Unavailable(CutUnavailable::CurrentBindingUnproven)
+    ));
+    if previous.head.next_open_unix
+        < current
+            .live_initialization
+            .as_ref()
+            .unwrap()
+            .anchor_close_unix
+        && previous.head.next_open_unix >= 60
+    {
+        assert!(matches!(
+            cut_assessment::prepare_cut_step(
+                pool,
+                Profile::parse(current.clone()).unwrap(),
+                instrument(),
+                authority,
+                epoch,
+                previous,
+                source.client,
+                previous.head.next_open_unix,
+                None
+            )
+            .await
+            .unwrap(),
+            CutStep::Unavailable(CutUnavailable::CutBeforeInitializer)
+        ));
+    }
+    let step = cut_assessment::prepare_cut_step(
+        pool,
+        Profile::parse(current.clone()).unwrap(),
+        instrument(),
+        authority,
+        epoch,
+        previous,
+        source.client,
+        cut,
+        None,
+    )
+    .await
+    .unwrap();
+    let CutStep::Prepared(mut page) = step else {
+        panic!(
+            "fixture needs actual source-backed native progress, not an unavailable/AtCut substitution"
+        );
+    };
+    assert!(page.prepared_cursor() > previous.head.next_open_unix && page.prepared_cursor() <= cut);
+    assert_eq!(page.requested_cut(), cut);
+    assert!(page.reconcile(pool, authority).await.is_err());
+    assert_eq!(
+        snapshot(
+            pool,
+            current.slot_id,
+            current.generation_id,
+            previous.head.id
+        )
+        .await,
+        before
+    );
+    let committed = page
+        .commit(pool, authority, source.client, None)
+        .await
+        .unwrap()
+        .unwrap();
+    let next = committed.progress().clone();
+    assert_eq!(next.head.id, previous.head.id);
+    assert_eq!(next.head.sequence, previous.head.sequence + 1);
+    assert!(
+        next.head.next_open_unix > previous.head.next_open_unix && next.head.next_open_unix <= cut
+    );
+    assert!(
+        page.commit(pool, authority, source.client, None)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        page.reconcile(pool, authority)
+            .await
+            .unwrap()
+            .unwrap()
+            .progress(),
+        &next
+    );
+    // ACK and native disposition are facts about that real page, not W proof.
+    // Actual caller must re-observe/assess once durable cursor really is W.
     next
 }

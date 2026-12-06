@@ -2,7 +2,7 @@ use super::super::frontier_schedule::FixedFrontier;
 use super::*;
 
 #[path = "referenced_tests.rs"]
-mod referenced_tests;
+pub(super) mod referenced_tests;
 
 #[path = "stopped_tests.rs"]
 mod stopped_tests;
@@ -213,32 +213,32 @@ async fn dormant_commands(pool: &PgPool, slot: i64, generation: i64, frontier: i
 
 #[tokio::test]
 async fn native_readiness_recovery_empty_ram_real_md_pg_waiting_and_zero_credit() {
-    readiness_fixture(FixtureCase::Commands).await;
+    Box::pin(readiness_fixture(FixtureCase::Commands)).await;
 }
 #[tokio::test]
 async fn native_referenced_observation_actual_roles_source_and_fences() {
-    readiness_fixture(FixtureCase::Observation).await;
+    Box::pin(readiness_fixture(FixtureCase::Observation)).await;
 }
 #[tokio::test]
 async fn native_stopped_predecessor_dormant_schema_and_closed_handoff() {
-    readiness_fixture(FixtureCase::Stopped).await;
+    Box::pin(readiness_fixture(FixtureCase::Stopped)).await;
 }
 #[tokio::test]
 async fn fixed_frontier_actual_paid_retry_and_neutral_reclaim() {
-    readiness_fixture(FixtureCase::Scheduling).await;
+    Box::pin(readiness_fixture(FixtureCase::Scheduling)).await;
 }
 #[tokio::test]
 async fn epoch_muted_actual_waiting_pending_source_codec_and_reconciliation() {
-    readiness_fixture(FixtureCase::EpochMuted).await;
+    Box::pin(readiness_fixture(FixtureCase::EpochMuted)).await;
 }
 #[tokio::test]
-async fn stopped_custody_same_g_actual_paid_md_codec_and_role_transfer() {readiness_fixture(FixtureCase::Custody(true)).await;}
+async fn stopped_custody_same_g_actual_paid_md_codec_and_role_transfer() {Box::pin(readiness_fixture(FixtureCase::Custody(true))).await;}
 #[tokio::test]
-async fn stopped_custody_new_g_actual_paid_md_codec_and_role_transfer() {readiness_fixture(FixtureCase::Custody(false)).await;}
+async fn stopped_custody_new_g_actual_paid_md_codec_and_role_transfer() {Box::pin(readiness_fixture(FixtureCase::Custody(false))).await;}
 #[tokio::test]
-async fn stopped_binding_same_g_first_actual_muted_successor() {readiness_fixture(FixtureCase::StoppedBinding(false)).await;}
+async fn stopped_binding_same_g_first_actual_muted_successor() {Box::pin(readiness_fixture(FixtureCase::StoppedBinding(false))).await;}
 #[tokio::test]
-async fn stopped_binding_retained_g_first_actual_muted_successor() {readiness_fixture(FixtureCase::StoppedBinding(true)).await;}
+async fn stopped_binding_retained_g_first_actual_muted_successor() {Box::pin(readiness_fixture(FixtureCase::StoppedBinding(true))).await;}
 async fn readiness_fixture(case: FixtureCase) {
     let options: sqlx::postgres::PgConnectOptions = std::env::var("TEST_DATABASE_URL")
         .expect("explicit private TEST_DATABASE_URL required")

@@ -477,7 +477,7 @@ pub async fn reconcile(
     Ok(Reconciliation::Changed)
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Role {
     Active,
     Pending,

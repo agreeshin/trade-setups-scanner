@@ -2,6 +2,9 @@
 //! Run::new remain unchanged. A same-E observation is NEVER a stopped binding.
 use super::*;
 
+#[path = "referenced_cut.rs"]
+pub mod cut_assessment;
+
 #[cfg(test)]
 #[path = "referenced_tests.rs"]
 pub(in crate::adaptive) mod tests;
@@ -69,8 +72,14 @@ pub struct CommittedMutedPage {
     disposition: Disposition,
 }
 impl CommittedMutedPage {
-    pub(super) fn from_durable_successor(progress: store::Progress, disposition: Disposition) -> Self {
-        Self { progress, disposition }
+    pub(super) fn from_durable_successor(
+        progress: store::Progress,
+        disposition: Disposition,
+    ) -> Self {
+        Self {
+            progress,
+            disposition,
+        }
     }
     pub fn progress(&self) -> &store::Progress {
         &self.progress
@@ -92,6 +101,113 @@ impl RestoredReadiness {
         &self.disposition
     }
 }
+fn restore_referenced_body(
+    profile: Profile,
+    instrument: carrier::Instrument,
+    observation: &store::ReferencedResumeObservation,
+    saved: state::StoredState,
+    expected_role: state::Role,
+) -> Result<Run, Error> {
+    observation.verify_body(&saved)?;
+    let initialization = profile.initialization()?;
+    let k = format!(
+        "{}/{}/{}",
+        instrument.exchange, instrument.category, instrument.symbol
+    );
+    if observation.role() != expected_role
+        || profile.slot.config_revision != observation.control_revision()
+        || initialization != *observation.initialization()
+        || saved.identity.owner_id != profile.slot.owner_id
+        || saved.identity.instrument_key != k
+        || saved.identity.scope
+            != (state::Scope::Adaptive {
+                profile_id: profile.slot.slot_id,
+                generation_id: profile.slot.generation_id,
+            })
+        || saved.identity.params != profile.params
+        || saved.identity.algorithm_version != VERSION
+        || !profile.instruments.iter().any(|row| key(row) == k)
+        || saved.identity.codec_limits
+            != serde_json::to_value(setups_indicators::ResistanceLimits::default())
+                .map_err(|_| Error::Invalid("codec_limits_json"))?
+    {
+        return Err(Error::Invalid("referenced_restore_binding"));
+    }
+    // Full authoritative codec, original immutable consumer/source/bootstrap.
+    // Never call consumer_id(current_revision,current_anchor) in this path.
+    // Non-default limits fail explicitly: existing replay uses Default too.
+    let detector = ResistanceShortDetector::from_checkpoint(
+        &saved.payload,
+        &saved.identity.detector,
+        profile.params.clone(),
+        saved.identity.bootstrap,
+        Default::default(),
+    )?;
+    if detector.next_open_at() != saved.head.next_open_unix {
+        return Err(Error::Invalid("referenced_restore_cursor"));
+    }
+    let restored_readiness = detector
+        .readiness_summary()?
+        .map(
+            |(score, divergence_gate)| setups_replay::ResistanceReplayReadiness {
+                from_open_unix: detector.next_open_at() - 60,
+                to_open_unix: detector.next_open_at(),
+                score,
+                divergence_gate,
+            },
+        );
+    let progress = observation.progress().clone();
+    drop(detector);
+    let run = Run {
+        cursor: saved.head.next_open_unix,
+        profile,
+        initialization,
+        instrument,
+        instrument_id: progress.instrument_id,
+        identity: saved.identity.detector,
+        bootstrap: saved.identity.bootstrap,
+        checkpoint: saved.payload,
+        read_token: md_token(&progress.read_token),
+        previous: Some(progress),
+        restored_readiness,
+    };
+    Ok(run)
+}
+
+/// Read-only scientific assessment for an ACTUAL current-E Active observation.
+/// No Run escapes and no replay/write/ACK/Ready marker is performed. This is a
+/// factual assessment, not renewed authority: caller retains its actual
+/// post-observation and final locked role/epoch/head/source rechecks.
+pub async fn assess_referenced_active<S: VerifiedSource>(
+    profile: Profile,
+    instrument: carrier::Instrument,
+    observation: store::ReferencedResumeObservation,
+    saved: state::StoredState,
+    source: &S,
+    cutoff: i64,
+    cancel: Option<&CancelToken>,
+) -> Result<RestoredReadiness, Error> {
+    cancelled(cancel)?;
+    if observation.paid_claim().is_some()
+        || profile.slot.algorithm_id != ALGORITHM
+        || profile.slot.direction != "short"
+    {
+        return Err(Error::Invalid("active_reference_authority"));
+    }
+    let run = restore_referenced_body(
+        profile,
+        instrument,
+        &observation,
+        saved,
+        state::Role::Active,
+    )?;
+    let disposition = run.recover_disposition(source, cutoff, cancel).await?;
+    Ok(RestoredReadiness {
+        observation,
+        disposition,
+    })
+}
+
 impl ReferencedRun {
     pub fn restore_muted(
         profile: Profile,
@@ -101,69 +217,13 @@ impl ReferencedRun {
         saved: state::StoredState,
     ) -> Result<Self, Error> {
         authority.check(&observation)?;
-        observation.verify_body(&saved)?;
-        let initialization = profile.initialization()?;
-        let k = format!(
-            "{}/{}/{}",
-            instrument.exchange, instrument.category, instrument.symbol
-        );
-        if !matches!(observation.role(), state::Role::Pending)
-            || profile.slot.config_revision != observation.control_revision()
-            || initialization != *observation.initialization()
-            || saved.identity.owner_id != profile.slot.owner_id
-            || saved.identity.instrument_key != k
-            || saved.identity.scope
-                != (state::Scope::Adaptive {
-                    profile_id: profile.slot.slot_id,
-                    generation_id: profile.slot.generation_id,
-                })
-            || saved.identity.params != profile.params
-            || saved.identity.algorithm_version != VERSION
-            || !profile.instruments.iter().any(|row| key(row) == k)
-            || saved.identity.codec_limits
-                != serde_json::to_value(setups_indicators::ResistanceLimits::default())
-                    .map_err(|_| Error::Invalid("codec_limits_json"))?
-        {
-            return Err(Error::Invalid("referenced_restore_binding"));
-        }
-        // Full authoritative codec, original immutable consumer/source/bootstrap.
-        // Never call consumer_id(current_revision,current_anchor) in this path.
-        // Non-default limits fail explicitly: existing replay uses Default too.
-        let detector = ResistanceShortDetector::from_checkpoint(
-            &saved.payload,
-            &saved.identity.detector,
-            profile.params.clone(),
-            saved.identity.bootstrap,
-            Default::default(),
-        )?;
-        if detector.next_open_at() != saved.head.next_open_unix {
-            return Err(Error::Invalid("referenced_restore_cursor"));
-        }
-        let restored_readiness = detector
-            .readiness_summary()?
-            .map(
-                |(score, divergence_gate)| setups_replay::ResistanceReplayReadiness {
-                    from_open_unix: detector.next_open_at() - 60,
-                    to_open_unix: detector.next_open_at(),
-                    score,
-                    divergence_gate,
-                },
-            );
-        let progress = observation.progress().clone();
-        drop(detector);
-        let run = Run {
-            cursor: saved.head.next_open_unix,
+        let run = restore_referenced_body(
             profile,
-            initialization,
             instrument,
-            instrument_id: progress.instrument_id,
-            identity: saved.identity.detector,
-            bootstrap: saved.identity.bootstrap,
-            checkpoint: saved.payload,
-            read_token: md_token(&progress.read_token),
-            previous: Some(progress),
-            restored_readiness,
-        };
+            &observation,
+            saved,
+            state::Role::Pending,
+        )?;
         Ok(Self { run, observation })
     }
     pub async fn assess_restored<S: VerifiedSource>(

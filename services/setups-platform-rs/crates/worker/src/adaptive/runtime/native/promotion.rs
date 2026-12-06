@@ -5,6 +5,18 @@ use crate::adaptive::runtime::promotion as guarded;
 use engine::VerifiedSource;
 use guarded::PromotionStore;
 
+mod proof;
+mod hot_runtime;
+pub(super) use hot_runtime::HotPreparation;
+
+#[cfg(test)]
+#[path = "promotion/combined_tests.rs"]
+pub(in crate::adaptive) mod combined_tests;
+
+#[cfg(test)]
+#[path = "promotion/strong_tests.rs"]
+pub(in crate::adaptive) mod strong_tests;
+
 #[cfg(test)]
 #[derive(Default)]
 pub(super) struct Fixture {
@@ -12,6 +24,10 @@ pub(super) struct Fixture {
     pub(super) attempts: std::sync::atomic::AtomicUsize,
     pub(super) committed: std::sync::atomic::AtomicUsize,
     pub(super) rereads: std::sync::atomic::AtomicUsize,
+    pub(super) after_hot_attempt: std::sync::Mutex<Option<std::pin::Pin<Box<dyn std::future::Future<Output=()> + Send>>>>,
+    pub(super) hot_reconciled: std::sync::Mutex<Option<setups_db::continuous::live::native_hot::commit_identity::Reconciled>>,
+    pub(super) hot_error: std::sync::Mutex<Option<&'static str>>,
+    pub(super) hot_preparation_timeout: AtomicBool,
 }
 
 struct Barrier {
@@ -424,13 +440,17 @@ impl AdaptiveLiveRuntime {
         frontier: i64,
         stopped: &AtomicBool,
     ) -> Result<(), WorkerError> {
-        let Some(owner) = self.warmup.as_ref().filter(|owner| owner.native.is_some()) else {
+        if self.native_hot_promotion_tick(pool, data_pool, client, frontier, stopped).await? {
+            return Ok(());
+        }
+        let Some(owner) = self.warmup.as_mut().filter(|owner| owner.native.is_some()) else {
             return Ok(());
         };
         if stopped.load(Ordering::SeqCst) {
             return Ok(());
         }
         owner.supervisor.permit().check()?;
+        owner.lease = owner.supervisor.permit().confirmed_lease(&owner.lease)?;
         // Full scope or no promotion. Large/slow scopes fail closed instead of
         // promoting a prefix. TODO: incremental verified scan before widening
         // capacity acceptance; it must retain metadata only, never full frames.

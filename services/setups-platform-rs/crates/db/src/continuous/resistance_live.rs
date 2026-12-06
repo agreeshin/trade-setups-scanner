@@ -22,6 +22,7 @@ pub use rejoin::{RejoinStage, join_waiting_guarded, reconcile_waiting_join};
 #[path = "resistance_live/observation.rs"]
 mod observation;
 pub use observation::{ReferenceAuthority, ReferencedResumeObservation, observe_referenced_resume};
+pub use observation::scoped_absence;
 
 pub const FORMAT: &str = "resistance-adaptive-progress-v1";
 

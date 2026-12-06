@@ -1,6 +1,7 @@
 //! One native pending work item inside the existing Warmup owner. Full frames
 //! die with a turn; only declared keys and confirmed heads survive (<=1000).
 use super::*;
+use supervision::same_claim;
 
 // Dormant ledger only; real proof/resource adapter and F/W wiring are not ready.
 #[allow(dead_code)]
@@ -14,6 +15,11 @@ pub(in crate::adaptive::runtime) struct Pending {
     // One small scientific witness per declared key, minted only by the
     // existing strong durable successor ACK. No checkpoint body is retained.
     confirmed_dispositions: BTreeMap<String, (state::Head, engine::Disposition)>,
+    // One retained intent may be attempted once. Ambiguity is a read-only hold,
+    // not input to the legacy persist() automatic predecessor retry.
+    pub(super) hot_attempted: bool,
+    // At most one <=16 MiB metadata ledger; dropped with this paid owner.
+    pub(super) hot_preparation: Option<super::promotion::HotPreparation>,
     #[cfg(test)]
     pub(super) promotion_fixture: Arc<super::promotion::Fixture>,
     #[cfg(test)]
@@ -49,18 +55,6 @@ impl Ack {
             discarded_commit_reply: self.discarded_commit_reply }
     }
 }
-fn same_claim(a: &live::WarmupLease, b: &live::WarmupLease) -> bool {
-    a.owner_id == b.owner_id
-        && a.algorithm_id == b.algorithm_id
-        && a.slot_id == b.slot_id
-        && a.generation_id == b.generation_id
-        && a.config_revision == b.config_revision
-        && a.worker == b.worker
-        && a.token == b.token
-        && a.initialization == b.initialization
-        && a.attempt == b.attempt
-        && a.attempt_deadline_unix == b.attempt_deadline_unix
-}
 impl Pending {
     fn new(keys: impl Iterator<Item = String>) -> Result<Self, WorkerError> {
         let mut scope = BTreeSet::new();
@@ -85,6 +79,8 @@ impl Pending {
             credited: BTreeMap::new(),
             credited_pages: 0,
             confirmed_dispositions: BTreeMap::new(),
+            hot_attempted: false,
+            hot_preparation: None,
             #[cfg(test)]
             promotion_fixture: Arc::default(),
             #[cfg(test)]
@@ -492,6 +488,7 @@ impl Warmup {
         if stopped.load(Ordering::SeqCst) {
             return Ok(());
         }
+        self.lease = self.supervisor.permit().confirmed_lease(&self.lease)?;
         let profile = engine::Profile::parse(self.pending.profile.clone())?;
         let key = self
             .native
@@ -548,6 +545,7 @@ impl Warmup {
             return Ok(());
         }
         let proof = prepared.revalidate(&source, None).await?;
+        self.lease = self.supervisor.permit().confirmed_lease(&self.lease)?;
         #[cfg(test)]
         let discard_successful_reply = std::mem::take(&mut self.native.as_mut().unwrap().fixture.discard_next_commit_reply);
         let ack = PendingControl::checked(self)?

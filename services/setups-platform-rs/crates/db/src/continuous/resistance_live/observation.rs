@@ -3,6 +3,9 @@
 use super::*;
 use crate::continuous::profiles::native_activation::NativeActivationEpoch;
 
+#[path = "observation/scoped_absence.rs"]
+pub mod scoped_absence;
+
 /// Controller inputs are untrusted until their existing DB locks/fences pass.
 pub enum ReferenceAuthority<'a> {
     Active(&'a ActiveAdaptiveSlot),

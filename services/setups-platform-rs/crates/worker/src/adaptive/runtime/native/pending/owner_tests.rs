@@ -26,6 +26,12 @@ mod custody_tests;
 #[path = "stopped_binding_tests.rs"]
 mod stopped_binding_tests;
 
+#[path = "combined_tests.rs"]
+mod combined_tests;
+
+#[path = "strong_tests.rs"]
+mod strong_tests;
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct PageQuery {
@@ -59,8 +65,11 @@ impl MdFixture {
         Self::with_waiting(base, false).await
     }
     async fn with_waiting(base: i64, listed_waiting: bool) -> Self {
+        Self::with_shape(base, listed_waiting, true).await
+    }
+    async fn with_shape(base: i64, listed_waiting: bool, short_waiting: bool) -> Self {
         let source = Arc::new(Source::new(base));
-        let waiting = Arc::new(Source::new(base + 3540));
+        let waiting = Arc::new(Source::new(if short_waiting { base + 3540 } else { base }));
         let pages = Arc::new(AtomicUsize::new(0));
         let guards = Arc::new(AtomicUsize::new(0));
         let page_source = source.clone();
@@ -77,9 +86,9 @@ impl MdFixture {
         let mut listing=vec![json!({"id":1,"exchange":"bybit","category":"linear","symbol":"TEST","status":"active"})];
         if listed_waiting {listing.push(json!({"id":2,"exchange":"bybit","category":"linear","symbol":"OTHER","status":"active"}));}
         let app=Router::new()
-            .route("/v1/instruments",get(move ||{let mut listing=listing.clone();let mode=catalog_mode.load(Ordering::SeqCst);async move {match mode {1=>listing[0]["symbol"]=json!("RELISTED"),2=>{listing.remove(0);},3=>listing.push(listing[0].clone()),4=>{listing.iter_mut().find(|row|row["symbol"]=="OTHER").unwrap()["symbol"]=json!("RELISTED");},_=>{}}Json(json!({"instruments":listing}))}}))
+            .route("/v1/instruments",get(move ||{let mut listing=listing.clone();let mode=catalog_mode.load(Ordering::SeqCst);async move {match mode {1=>listing[0]["symbol"]=json!("RELISTED"),2=>{listing.remove(0);},3=>listing.push(listing[0].clone()),4=>{listing.iter_mut().find(|row|row["symbol"]=="OTHER").unwrap()["symbol"]=json!("RELISTED");},5=>listing.push(json!({"id":3,"exchange":"bybit","category":"linear","symbol":"NEW","status":"active"})),6|7=>listing.push(json!({"id":3,"exchange":"bybit","category":"linear","symbol":if mode==6 {"MISSING"}else{"missing"},"status":"inactive"})),_=>{}}let mut body=json!({"instruments":listing});if mode==8 {body["nextCursor"]=json!("more");}Json(body)}}))
             .route("/v1/candles",get(move |Query(query):Query<PageQuery>| {
-                let source=if query.instrument_id==1 {page_source.clone()}else{assert_eq!(query.instrument_id,2);page_waiting.clone()};let calls=page_calls.clone();
+                let source=if matches!(query.instrument_id,1|3) {page_source.clone()}else{assert_eq!(query.instrument_id,2);page_waiting.clone()};let calls=page_calls.clone();
                 async move {
                     assert!(calls.fetch_add(1,Ordering::SeqCst)<16);
                     let page=source.read(&OhlcSourceQuery {from_unix:query.from_unix,to_unix:query.to_unix,
@@ -89,7 +98,7 @@ impl MdFixture {
             }))
             .route("/v1/candles/tail-batch",post(move |Json(request):Json<Value>| {
                 let id=request["instrumentIds"][0].as_i64().unwrap();
-                let source=if id==1 {guard_source.clone()}else{assert_eq!(id,2);guard_waiting.clone()};let calls=guard_calls.clone();let invalid=invalid.clone();let delay=delay.clone();let seen=queries_seen.clone();
+                let source=if matches!(id,1|3) {guard_source.clone()}else{assert_eq!(id,2);guard_waiting.clone()};let calls=guard_calls.clone();let invalid=invalid.clone();let delay=delay.clone();let seen=queries_seen.clone();
                 async move {
                     assert!(calls.fetch_add(1,Ordering::SeqCst)<128);assert_eq!(request["instrumentIds"],json!([id]));
                     let queries:Vec<TailReadGuardQuery>=serde_json::from_value(request["readGuards"].clone()).unwrap();

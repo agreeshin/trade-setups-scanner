@@ -10,6 +10,10 @@ use std::collections::{BTreeMap, BTreeSet};
 #[path = "resistance_live.rs"]
 pub mod resistance;
 
+// Dormant native hot-cut entry; no production evidence constructor or caller.
+#[path = "live/native_hot.rs"]
+pub mod native_hot;
+
 pub const WARMUP_LEASE_SECONDS: i64 = 30;
 pub const MAX_PROMOTION_INSTRUMENTS: usize = 1000;
 pub const MAX_INITIALIZATION_ATTEMPTS: i32 = 3;
@@ -916,20 +920,39 @@ pub async fn promote_pending_with_dispositions_guarded(
     retired_unavailable: &[WaitingInstrument],
     can_commit: impl Fn() -> bool,
 ) -> Result<bool, DbError> {
+    promote_pending_inner_guarded(pool, fence, expected_active_generation_id,
+        expected_checkpoints, readiness_frontier, initial_new_checkpoints,
+        waiting, retired_unavailable, can_commit, None).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn promote_pending_inner_guarded(
+    pool: &PgPool,
+    fence: &WarmupLease,
+    expected_active_generation_id: Option<i64>,
+    expected_checkpoints: &[CheckpointExpectation],
+    readiness_frontier: i64,
+    initial_new_checkpoints: &[InitialAdaptiveCheckpoint],
+    waiting: &[WaitingInstrument],
+    retired_unavailable: &[WaitingInstrument],
+    can_commit: impl Fn() -> bool,
+    native: Option<&native_hot::VerifiedHotCommit<'_>>,
+) -> Result<bool, DbError> {
     if !can_commit() {
         return Ok(false);
     }
     if initial_new_checkpoints.is_empty() {
         return Ok(false);
     }
-    validate_promotion(
-        expected_checkpoints,
-        readiness_frontier,
-        initial_new_checkpoints,
-        fence.generation_id,
-        waiting,
-        retired_unavailable,
-    )?;
+    let publication_watermark = if let Some(native) = native {
+        native.validate_inputs(fence, expected_active_generation_id, expected_checkpoints,
+            readiness_frontier, initial_new_checkpoints, waiting, retired_unavailable)?;
+        native.watermark()
+    } else {
+        validate_promotion(expected_checkpoints, readiness_frontier,
+            initial_new_checkpoints, fence.generation_id, waiting, retired_unavailable)?;
+        readiness_frontier
+    };
     let mut tx = pool.begin().await?;
     if !lock_pending(&mut tx, fence).await? {
         return Ok(false);
@@ -1012,6 +1035,9 @@ pub async fn promote_pending_with_dispositions_guarded(
             return Ok(false);
         }
     }
+    if let Some(native) = native {
+        if !native.check_locked(&mut tx).await? { return Ok(false); }
+    }
     if fence.algorithm_id == "resistance_short" {
         resistance::promote_references_in(&mut tx,fence,expected_checkpoints,initial_new_checkpoints).await?;
     }
@@ -1037,7 +1063,7 @@ pub async fn promote_pending_with_dispositions_guarded(
                 }
                 .into(),
                 reason: missing.map(|entry| entry.reason.clone()),
-                publication_floor_close_unix: readiness_frontier,
+                publication_floor_close_unix: publication_watermark,
             }
         })
         .collect();
@@ -1047,7 +1073,7 @@ pub async fn promote_pending_with_dispositions_guarded(
     sqlx::query("update continuous_generations set live_readiness=$2,live_init_status='active',live_init_next_attempt_at=null,live_init_error=null where id=$1")
         .bind(fence.generation_id).bind(readiness).execute(&mut *tx).await?;
     sqlx::query("update continuous_slots s set active_generation_id=s.pending_generation_id,pending_generation_id=null,pending_status=null,pending_error=null,readiness_frontier=null,live_watermark=$2,status='active',mean_expectancy=case when s.algorithm_id='resistance_short' then (g.result#>>'{analytics,winner,mean_score}')::double precision else (g.result->>'meanExpectancy')::double precision end,selected_cell=case when s.algorithm_id='resistance_short' then g.result#>'{analytics,winner,recommendation}' else g.result->'selectedCell' end,updated_at=now() from continuous_generations g where s.id=$1 and g.id=s.pending_generation_id")
-        .bind(fence.slot_id).bind(readiness_frontier).execute(&mut *tx).await?;
+        .bind(fence.slot_id).bind(publication_watermark).execute(&mut *tx).await?;
     if !lease_current(&mut tx, fence).await? || !can_commit() {
         return Ok(false);
     }

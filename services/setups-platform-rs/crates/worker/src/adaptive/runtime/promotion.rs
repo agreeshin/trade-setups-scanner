@@ -3,6 +3,8 @@
 use super::*;
 use sqlx::Row;
 
+pub(super) mod native_hot;
+
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
 pub(super) enum Outcome {Adopt,Rebuild,Retry,Lost}
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
