@@ -143,8 +143,7 @@ impl ResistanceOperationArchives {
         self.limits
             .max_metadata_bytes
             .saturating_add(self.limits.codec.max_seal_metadata_bytes)
-            .saturating_add(self.limits.codec.max_page_bytes)
-            .saturating_add(self.limits.codec.max_record_bytes)
+            .saturating_add(self.limits.codec.working_buffer_bytes())
             .saturating_add(self.limits.max_entries * size_of::<Entry>())
     }
     fn evict(&mut self) -> Result<()> {

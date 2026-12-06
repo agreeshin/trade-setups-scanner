@@ -2767,7 +2767,10 @@ dependencies = [
 name = "setups-indicators"
 version = "0.1.0"
 dependencies = [
+ "cc",
  "chrono",
+ "flate2",
+ "pkg-config",
  "serde",
  "serde_json",
  "sha2",
