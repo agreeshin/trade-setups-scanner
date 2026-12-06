@@ -9,6 +9,7 @@ use setups_optimizer::{self as core, ResistanceStudyLimits, StudyInstrument};
 use sqlx::PgPool;
 use std::{
     collections::VecDeque,
+    future::Future,
     path::PathBuf,
     sync::{
         Arc,
@@ -101,6 +102,93 @@ fn before_input(job: &Job, reason: core::TerminationReason, events: Value) -> Ex
 }
 
 #[allow(clippy::too_many_arguments)]
+async fn drive_preparation<T, P, Publish, PF, Status, SF>(
+    future: P,
+    mut publish: Publish,
+    mut status: Status,
+    stop: &CancellationToken,
+    token: &CancellationToken,
+    available: &AtomicBool,
+    deadline: tokio::time::Instant,
+) -> (Result<T, JobError>, Option<Interruption>)
+where
+    P: Future<Output = Result<T, JobError>>,
+    Publish: FnMut() -> PF,
+    PF: Future<Output = Result<(), setups_db::DbError>>,
+    Status: FnMut() -> SF,
+    SF: Future<Output = Result<String, setups_db::DbError>>,
+{
+    tokio::pin!(future);
+    let monitor_stop = CancellationToken::new();
+    // At most one observation is in flight. Its DB wait must not suspend the
+    // preparation future that may itself hold that observation's fence.
+    let monitor = async {
+        let mut polling = tokio::time::interval(super::POLL);
+        polling.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut publishing = tokio::time::interval(Duration::from_secs(1));
+        publishing.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! { biased;
+                _ = monitor_stop.cancelled() => return None,
+                _ = publishing.tick() => {
+                    match publish().await {
+                        Ok(())=>{},
+                        Err(error) if setups_db::continuous::recovery::is_transient(&error)=>{
+                            available.store(false,Ordering::SeqCst);
+                        }
+                        Err(error)=>return Some(Interruption::Error(database(error))),
+                    }
+                }
+                _ = polling.tick() => {
+                    match status().await {
+                        Ok(status) if status == "cancel_requested" => return Some(Interruption::Stop),
+                        Ok(_) => {}, // Pause still waits for frozen input/genesis.
+                        Err(error) if setups_db::continuous::recovery::is_transient(&error) => {
+                            available.store(false, Ordering::SeqCst);
+                        }
+                        Err(error) => return Some(Interruption::Error(database(error))),
+                    }
+                }
+            }
+        }
+    };
+    tokio::pin!(monitor);
+    let mut interruption = None;
+    let mut monitor_joined = false;
+    let result = loop {
+        tokio::select! { biased;
+            result = &mut future => break result,
+            _ = stop.cancelled(), if interruption.is_none() => {
+                interruption = Some(Interruption::Shutdown); token.cancel(); monitor_stop.cancel();
+            }
+            _ = tokio::time::sleep_until(deadline), if interruption.is_none() => {
+                interruption = Some(Interruption::TimeBudget); token.cancel(); monitor_stop.cancel();
+            }
+            cause = &mut monitor, if !monitor_joined => {
+                monitor_joined = true;
+                if let Some(cause) = cause {
+                    interruption = Some(cause); token.cancel();
+                }
+            }
+        }
+    };
+    // Stop new observations, but finish any already-started fenced transaction
+    // before preparation can return or terminal/pause settlement can begin.
+    monitor_stop.cancel();
+    if !monitor_joined {
+        if let Some(cause) = monitor.await {
+            if interruption.is_none() {
+                interruption = Some(cause);
+            }
+        }
+    }
+    if stop.is_cancelled() {
+        interruption = Some(Interruption::Shutdown);
+    }
+    (result, interruption)
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn prepare(
     pool: &PgPool,
     job: &Job,
@@ -132,49 +220,21 @@ async fn prepare(
             key,
             &token,
         );
-        tokio::pin!(future);
-        let mut interruption = None;
-        let mut polling = tokio::time::interval(super::POLL);
-        polling.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let mut publishing = tokio::time::interval(Duration::from_secs(1));
-        publishing.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let result = loop {
-            tokio::select! { biased;
-                result = &mut future => break result,
-                _ = stop.cancelled(), if interruption.is_none() => {
-                    interruption = Some(Interruption::Shutdown); token.cancel();
-                }
-                _ = tokio::time::sleep_until(deadline), if interruption.is_none() => {
-                    interruption = Some(Interruption::TimeBudget); token.cancel();
-                }
-                _ = publishing.tick(), if interruption.is_none() => {
-                    let mut progress=job.study.progress.clone();
-                    progress["phase"]=json!(core::StudyPhase::Acquiring);
-                    progress["elapsedSeconds"]=json!(job.elapsed_ms().max(0) as f64/1000.0);
-                    match storage::save_progress(pool,job,&progress,&json!(events(job))).await {
-                        Ok(())=>{},
-                        Err(error) if setups_db::continuous::recovery::is_transient(&error)=>{
-                            available.store(false,Ordering::SeqCst);
-                        }
-                        Err(error)=>{interruption=Some(Interruption::Error(database(error)));token.cancel();}
-                    }
-                }
-                _ = polling.tick(), if interruption.is_none() => {
-                    match storage::status(pool, job).await {
-                        Ok(status) if status == "cancel_requested" => {
-                            interruption = Some(Interruption::Stop); token.cancel();
-                        }
-                        Ok(_) => {}, // Pause waits for a complete frozen input/genesis.
-                        Err(error) if setups_db::continuous::recovery::is_transient(&error) => {
-                            available.store(false, Ordering::SeqCst);
-                        }
-                        Err(error) => {
-                            interruption = Some(Interruption::Error(database(error))); token.cancel();
-                        }
-                    }
-                }
-            }
-        };
+        let (result, interruption) = drive_preparation(
+            future,
+            || async {
+                let mut progress = job.study.progress.clone();
+                progress["phase"] = json!(core::StudyPhase::Acquiring);
+                progress["elapsedSeconds"] = json!(job.elapsed_ms().max(0) as f64 / 1000.0);
+                storage::save_progress(pool, job, &progress, &json!(events(job))).await
+            },
+            || storage::status(pool, job),
+            stop,
+            &token,
+            available,
+            deadline,
+        )
+        .await;
         // Never drop a frozen/codec future on cancellation. It is now joined,
         // and even an input that won the race is released before returning.
         if stop.is_cancelled() {
@@ -240,15 +300,17 @@ pub(super) async fn execute(
             // A resumed job may already own a committed incumbent. Export its
             // authenticated cursor without reacquiring frozen input or running
             // a new packet; only the controller-owned termination reason changes.
-            match settle_stop(pool,job,fallback,context,stop,available).await? {
-                Exit::Terminal{mut result,events}=>{
-                    result.outcome.reason=core::TerminationReason::TimeBudget;
-                    result.encode(&context.limits).map_err(|error|invalid(&error.to_string()))?;
-                    return Ok(Exit::Terminal{result,events});
+            match settle_stop(pool, job, fallback, context, stop, available).await? {
+                Exit::Terminal { mut result, events } => {
+                    result.outcome.reason = core::TerminationReason::TimeBudget;
+                    result
+                        .encode(&context.limits)
+                        .map_err(|error| invalid(&error.to_string()))?;
+                    return Ok(Exit::Terminal { result, events });
                 }
-                Exit::Deferred=>return Ok(Exit::Deferred),
-                Exit::BeforeInput{..}=>{},
-                Exit::Paused=>return Err(invalid("stopped settlement returned paused")),
+                Exit::Deferred => return Ok(Exit::Deferred),
+                Exit::BeforeInput { .. } => {}
+                Exit::Paused => return Err(invalid("stopped settlement returned paused")),
             }
             return Ok(before_input(
                 job,
@@ -313,29 +375,30 @@ pub(super) async fn execute(
             }
             resistance::BoundaryAction::Continue => {}
         }
-        let committed_progress=prepared.public_progress()?;
+        let committed_progress = prepared.public_progress()?;
         // Only confirmed checkpoint counters/scores are public. ACK uncertainty
         // retains this owner; it must not silently restart acquisition/search.
         loop {
-            match storage::save_progress(pool,job,&committed_progress,&json!(events)).await {
-                Ok(())=>break,
-                Err(error) if setups_db::continuous::recovery::is_transient(&error)=>{
-                    available.store(false,Ordering::SeqCst);
-                    tokio::select!{_=stop.cancelled()=>{drop(prepared);return Ok(Exit::Deferred);},_=tokio::time::sleep(Duration::from_millis(500))=>{}}
+            match storage::save_progress(pool, job, &committed_progress, &json!(events)).await {
+                Ok(()) => break,
+                Err(error) if setups_db::continuous::recovery::is_transient(&error) => {
+                    available.store(false, Ordering::SeqCst);
+                    tokio::select! {_=stop.cancelled()=>{drop(prepared);return Ok(Exit::Deferred);},_=tokio::time::sleep(Duration::from_millis(500))=>{}}
                 }
-                Err(error)=>return Err(database(error)),
+                Err(error) => return Err(database(error)),
             }
         }
         // Progress ACK retries may have waited while a user Pause/Stop arrived.
         // Re-enter the existing boundary, never start another packet on stale
         // control state. This does not re-commit an acknowledged checkpoint.
-        match storage::status(pool,job).await {
-            Ok(status) if status!="running"=>continue,
-            Ok(_)=>{},
-            Err(error) if setups_db::continuous::recovery::is_transient(&error)=>{
-                available.store(false,Ordering::SeqCst);continue;
+        match storage::status(pool, job).await {
+            Ok(status) if status != "running" => continue,
+            Ok(_) => {}
+            Err(error) if setups_db::continuous::recovery::is_transient(&error) => {
+                available.store(false, Ordering::SeqCst);
+                continue;
             }
-            Err(error)=>return Err(database(error)),
+            Err(error) => return Err(database(error)),
         }
         // Pausing/shutdown does not cancel an admitted packet. Actual Stop
         // cancels cooperatively; ALWAYS await the joined worker before settlement.
@@ -499,6 +562,202 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn native_preparation_polls_fence_holder_while_progress_waits_and_joins_the_write() {
+        let fence = tokio::sync::Mutex::new(());
+        let progress_started = tokio::sync::Notify::new();
+        let held = AtomicBool::new(false);
+        let progress_waiting = AtomicBool::new(false);
+        let committed = AtomicBool::new(false);
+        let published = AtomicBool::new(false);
+        let stop = CancellationToken::new();
+        let token = stop.child_token();
+        let available = AtomicBool::new(true);
+        let prepare = async {
+            let _guard = fence.lock().await;
+            held.store(true, Ordering::SeqCst);
+            progress_started.notified().await;
+            assert!(progress_waiting.load(Ordering::SeqCst));
+            committed.store(true, Ordering::SeqCst);
+            Ok(())
+        };
+        let publish = || async {
+            assert!(held.load(Ordering::SeqCst));
+            assert!(
+                fence.try_lock().is_err(),
+                "progress must await the preparation fence"
+            );
+            progress_waiting.store(true, Ordering::SeqCst);
+            progress_started.notify_one();
+            let _guard = fence.lock().await;
+            assert!(committed.load(Ordering::SeqCst));
+            published.store(true, Ordering::SeqCst);
+            Ok(())
+        };
+        let result = tokio::time::timeout(
+            Duration::from_millis(250),
+            drive_preparation(
+                prepare,
+                publish,
+                || async { Ok("running".into()) },
+                &stop,
+                &token,
+                &available,
+                tokio::time::Instant::now() + Duration::from_secs(5),
+            ),
+        )
+        .await;
+        assert!(held.load(Ordering::SeqCst));
+        assert!(progress_waiting.load(Ordering::SeqCst));
+        let (prepared, interruption) =
+            result.expect("inline progress wait stopped polling its fence holder");
+        assert!(prepared.is_ok() && interruption.is_none());
+        assert!(committed.load(Ordering::SeqCst));
+        assert!(
+            published.load(Ordering::SeqCst),
+            "in-flight progress must be joined, not abandoned"
+        );
+    }
+
+    #[tokio::test]
+    async fn native_preparation_shutdown_deadline_and_stop_release_fences_before_return() {
+        for mode in ["shutdown", "deadline", "stop", "status_wait"] {
+            let fence = tokio::sync::Mutex::new(());
+            let waiting = tokio::sync::Notify::new();
+            let released = AtomicBool::new(false);
+            let joined = AtomicBool::new(false);
+            let stop = CancellationToken::new();
+            let token = stop.child_token();
+            let available = AtomicBool::new(true);
+            let prepare = async {
+                let guard = fence.lock().await;
+                token.cancelled().await;
+                drop(guard);
+                released.store(true, Ordering::SeqCst);
+                Err::<(), _>(invalid("joined preparation cancellation"))
+            };
+            let publish = || async {
+                if mode == "shutdown" || mode == "deadline" {
+                    assert!(fence.try_lock().is_err());
+                    waiting.notify_one();
+                    let _guard = fence.lock().await;
+                    assert!(released.load(Ordering::SeqCst));
+                    joined.store(true, Ordering::SeqCst);
+                }
+                Ok(())
+            };
+            let status = || async {
+                if mode == "status_wait" {
+                    assert!(fence.try_lock().is_err());
+                    waiting.notify_one();
+                    let _guard = fence.lock().await;
+                    assert!(released.load(Ordering::SeqCst));
+                    joined.store(true, Ordering::SeqCst);
+                }
+                if mode == "stop" {
+                    waiting.notify_one();
+                }
+                Ok(if mode == "stop" {
+                    "cancel_requested"
+                } else {
+                    "pausing"
+                }
+                .into())
+            };
+            let deadline = tokio::time::Instant::now()
+                + if mode == "deadline" {
+                    Duration::from_millis(30)
+                } else {
+                    Duration::from_secs(5)
+                };
+            let trigger = async {
+                waiting.notified().await;
+                if mode == "shutdown" || mode == "status_wait" {
+                    stop.cancel();
+                }
+            };
+            let (result, ()) = tokio::time::timeout(Duration::from_secs(1), async {
+                tokio::join!(
+                    drive_preparation(
+                        prepare, publish, status, &stop, &token, &available, deadline
+                    ),
+                    trigger
+                )
+            })
+            .await
+            .unwrap_or_else(|_| panic!("{mode} stopped polling preparation or interruption"));
+            assert!(result.0.is_err());
+            assert!(matches!(
+                (mode, result.1),
+                ("shutdown" | "status_wait", Some(Interruption::Shutdown))
+                    | ("deadline", Some(Interruption::TimeBudget))
+                    | ("stop", Some(Interruption::Stop))
+            ));
+            assert!(released.load(Ordering::SeqCst));
+            if mode != "stop" {
+                assert!(joined.load(Ordering::SeqCst));
+            }
+            assert!(available.load(Ordering::SeqCst));
+            assert!(fence.try_lock().is_ok());
+        }
+    }
+
+    #[tokio::test]
+    async fn native_preparation_transient_monitor_errors_degrade_and_fatal_errors_join_cleanup() {
+        for transient in [true, false] {
+            let stop = CancellationToken::new();
+            let token = stop.child_token();
+            let available = AtomicBool::new(true);
+            let observed = tokio::sync::Notify::new();
+            let completed = AtomicBool::new(false);
+            let prepare = async {
+                if transient {
+                    observed.notified().await;
+                    assert!(!token.is_cancelled());
+                    assert!(!available.load(Ordering::SeqCst));
+                } else {
+                    token.cancelled().await;
+                }
+                completed.store(true, Ordering::SeqCst);
+                Ok(())
+            };
+            let publish = || async {
+                Err(if transient {
+                    setups_db::DbError::Sqlx(sqlx::Error::PoolTimedOut)
+                } else {
+                    setups_db::DbError::Json("execution epoch lost".into())
+                })
+            };
+            let status = || async {
+                assert!(!available.load(Ordering::SeqCst));
+                observed.notify_one();
+                Ok("running".into())
+            };
+            let (result, interruption) = tokio::time::timeout(
+                Duration::from_secs(1),
+                drive_preparation(
+                    prepare,
+                    publish,
+                    status,
+                    &stop,
+                    &token,
+                    &available,
+                    tokio::time::Instant::now() + Duration::from_secs(5),
+                ),
+            )
+            .await
+            .expect("monitor errors must not abandon preparation");
+            assert!(result.is_ok() && completed.load(Ordering::SeqCst));
+            if transient {
+                assert!(interruption.is_none());
+                assert!(!available.load(Ordering::SeqCst));
+            } else {
+                assert!(matches!(interruption, Some(Interruption::Error(_))));
+                assert!(token.is_cancelled());
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn native_manual_orchestration_dispatches_before_legacy_decode_on_shutdown() {
         let pool = closed_pool().await;
         let stop = CancellationToken::new();
@@ -524,22 +783,40 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn native_manual_orchestration_expired_budget_must_check_committed_state_before_empty_result() {
+    async fn native_manual_orchestration_expired_budget_must_check_committed_state_before_empty_result()
+     {
         let pool = closed_pool().await;
         let mut job = job();
         job.spent_ms = 1000;
-        let stop=CancellationToken::new();let available=AtomicBool::new(true);
-        let config=OptimizationConfig::default();let context=context();
-        let future=super::super::execute_with_native(
-                &pool,
-                job,
-                "",
-                "",
-                &config,&stop,&available,Some(&context));
+        let stop = CancellationToken::new();
+        let available = AtomicBool::new(true);
+        let config = OptimizationConfig::default();
+        let context = context();
+        let future = super::super::execute_with_native(
+            &pool,
+            job,
+            "",
+            "",
+            &config,
+            &stop,
+            &available,
+            Some(&context),
+        );
         tokio::pin!(future);
-        assert!(tokio::time::timeout(Duration::from_millis(100),&mut future).await.is_err(),"unconfirmed state read must not fabricate a no-incumbent completion");
-        assert!(!available.load(Ordering::SeqCst));stop.cancel();
-        assert!(matches!(tokio::time::timeout(Duration::from_secs(1),future).await.unwrap(),Some(Ok(Exit::Deferred))));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), &mut future)
+                .await
+                .is_err(),
+            "unconfirmed state read must not fabricate a no-incumbent completion"
+        );
+        assert!(!available.load(Ordering::SeqCst));
+        stop.cancel();
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(1), future)
+                .await
+                .unwrap(),
+            Some(Ok(Exit::Deferred))
+        ));
     }
 
     #[test]
