@@ -14,7 +14,7 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from ".
 import { apiFetch, fetchPlatform, type PlatformState } from "../lib/platform-api";
 import { parameterLabels } from "../lib/parameter-labels";
 import { formatParameter, type AlgorithmParams } from "../lib/algorithm-parameters";
-import { endOfRangeDateChange, errorText, localDateInput, localTime, localTimezoneLabel, replayRange, savePreference, utcMidnightOnDateChange, writePlatform, type Algorithm, type SetupRow } from "./platform-controls";
+import { endOfRangeDateChange, errorText, localDateInput, localTime, localTimezoneLabel, replayRange, savePreference, utcMidnightOnDateChange, writePlatform, type Algorithm, type ReplaySetupRow } from "./platform-controls";
 import { SetupTable } from "./setup-table";
 import { InstrumentPicker, type CatalogInstrument } from "./instrument-picker";
 import { usePlatformPoll } from "./use-platform-poll";
@@ -50,7 +50,7 @@ interface RunRow {
   actualJobId?: string | null;
 }
 interface ReplayForm { symbols: string; from: string; to: string; algorithmId: string }
-interface RunDetail { run: RunRow; setups: SetupRow[]; offset: number; limit: number; total: number }
+interface RunDetail { run: RunRow; setups: ReplaySetupRow[]; offset: number; limit: number; total: number }
 const RUN_STATUS_LABELS: Record<string, string> = { queued: "В очереди", running: "Выполняется", cancel_requested: "Отмена запрошена" };
 
 /** Original research provenance survives archiving; never persist this display-only name. */

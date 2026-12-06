@@ -3,7 +3,7 @@ import { createPortal } from "react-dom";
 import { Button } from "../components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "../components/ui/dialog";
 import { formatSetupRecommendation, type RecommendationSegment } from "../lib/setup-recommendation";
-import type { SetupRow } from "./platform-controls";
+import type { ReplaySetupRow } from "./platform-controls";
 import { RouteActiveContext } from "./route-active";
 
 function usePreviewClock(visible: boolean) {
@@ -19,7 +19,7 @@ function usePreviewClock(visible: boolean) {
 const description = (elapsed: boolean) => elapsed ? "Рекомендуемый момент уже прошёл. Выполнение условия и вход не подтверждены."
   : "Цена — close сигнала; TP/SL — проценты от возможного фактического входа. Условие проверяете самостоятельно; ордер не создаётся.";
 
-export interface SelectedSetupRecommendation { setup: SetupRow; triggerId: string }
+export interface SelectedSetupRecommendation { setup: ReplaySetupRow; triggerId: string }
 
 function RecommendationText({ segments }: { segments: readonly RecommendationSegment[] }) {
   return <>{segments.map((segment, index) => segment.style === "bold" ? <strong key={index}>{segment.text}</strong>
@@ -44,11 +44,11 @@ export function SetupRecommendationDialog({ selection, onClose, onRestoreFocus }
   </Dialog>;
 }
 
-export function SetupRecommendationPreview({ setup, onOpen, dialogOpen }: { setup: SetupRow; onOpen: (selection: SelectedSetupRecommendation) => void; dialogOpen: boolean }) {
+export function SetupRecommendationPreview({ setup, onOpen, dialogOpen }: { setup: ReplaySetupRow; onOpen: (selection: SelectedSetupRecommendation) => void; dialogOpen: boolean }) {
   const routeActive = useContext(RouteActiveContext);
   const [hovered, setHovered] = useState(false);
   const [focused, setFocused] = useState(false);
-  const [preview, setPreview] = useState<SetupRow | null>(null);
+  const [preview, setPreview] = useState<ReplaySetupRow | null>(null);
   const trigger = useRef<HTMLSpanElement>(null);
   const tooltip = useRef<HTMLDivElement>(null);
   const tooltipId = useId();
