@@ -32,8 +32,12 @@ async fn schema(upgrade: bool) {
     sqlx::raw_sql(&format!("{baseline}\nset search_path=public;create table kysely_migration(name varchar(255) primary key,timestamp varchar(255) not null);insert into kysely_migration values('0010_baseline.sql','fixture');"))
         .execute(&pool).await.unwrap();
     if upgrade {
+        let last = MIGRATIONS
+            .iter()
+            .position(|name| *name == NATIVE_STOPPED_SEALER)
+            .expect("0040 prefix boundary must be registered");
         let mut connection = pool.acquire().await.unwrap();
-        for name in MIGRATIONS.iter().skip(1).take(MIGRATIONS.len() - 2) {
+        for name in &MIGRATIONS[1..=last] {
             sqlx::raw_sql(migration_source(name))
                 .execute(&mut *connection)
                 .await
@@ -50,13 +54,27 @@ async fn schema(upgrade: bool) {
             .fetch_all(&pool)
             .await
             .unwrap();
+    if upgrade {
+        assert_eq!(
+            history.last().map(|(name, _)| name.as_str()),
+            Some(NATIVE_STOPPED_SEALER)
+        );
+        assert!(!history.iter().any(|(name, _)| name == NATIVE_HOT_COMMIT_IDENTITY));
+        let absent: bool = sqlx::query_scalar(
+            "select to_regclass('public.adaptive_native_hot_commit_identity') is null",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert!(absent, "0041 table must not exist in the exact 0040 fixture");
+    }
     let summary = ensure_migrations(&pool).await.unwrap();
     assert_eq!(
         summary,
         format!(
             "{} applied, {} up to date",
-            if upgrade { 1 } else { MIGRATIONS.len() - 1 },
-            if upgrade { MIGRATIONS.len() - 1 } else { 1 }
+            MIGRATIONS.len() - history.len(),
+            history.len()
         )
     );
     let after: Vec<(String, String)> =
