@@ -55,6 +55,27 @@ it("keeps a native no-winner result unavailable instead of inventing a zero scor
   expect(screen.queryByText(/NaN|undefined/)).not.toBeInTheDocument();
 });
 
+it("renders running native envelope counters, elapsed and nullable interim score without a result or writes", async () => {
+  const progress = { format: "resistance-continuous-v1" as const, native: resistanceContinuousStudy.progress, maxTrials: 256 };
+  const wire = { ...resistanceContinuousStudy, status: "running", result: null, progress };
+  const fetch = vi.fn().mockResolvedValue(new Response(JSON.stringify(wire)));
+  vi.stubGlobal("fetch", fetch);
+  const study = await getOptimizationStudy(61, new AbortController().signal);
+  const before = JSON.stringify(study);
+  const view = render(<OptimizationResults study={study} algorithm={resistanceAlgorithm} controller={controller} />);
+  expect(screen.getByText("Сохранённый прогресс native-поиска")).toBeInTheDocument();
+  expect(screen.getByText("8 / 256")).toBeInTheDocument();
+  expect(screen.getByText("12.5")).toBeInTheDocument();
+  expect(screen.getByText("Текущий лучший score").nextElementSibling).toHaveTextContent("0.28 R");
+  expect(screen.queryByText(/NaN|undefined/)).not.toBeInTheDocument();
+  expect(JSON.stringify(study)).toBe(before);
+  const unavailable = { ...study, progress: { ...progress, native: { ...progress.native, best_score: null, scorable_trials: 0 } } };
+  view.rerender(<OptimizationResults study={unavailable} algorithm={resistanceAlgorithm} controller={controller} />);
+  expect(screen.getByText("Ещё нет оценимого кандидата")).toBeInTheDocument();
+  expect(screen.queryByText("0.00 R")).not.toBeInTheDocument();
+  expect(fetch).toHaveBeenCalledTimes(1);
+});
+
 it("renders the native original selected pair independently of the objective score and forecast-best pair", async () => {
   const saved = { ...resistanceContinuousStudy,
     recommendedPair: { tpPct: 4, slPct: 2, meanR: -0.75, forecastR: 0.91, decisionR: 0.2468, adaptiveAccepted: true },
@@ -71,8 +92,28 @@ it("renders the native original selected pair independently of the objective sco
   expect(pair.getByText("0.25 R")).toBeInTheDocument();
   expect(pair.queryByText("14% / 6%")).not.toBeInTheDocument();
   expect(pair.getByText(/Это не статус текущего профиля/)).toBeInTheDocument();
+  expect(pair.getByText(/исходное поколение #71/)).toBeInTheDocument();
+  const comparison = screen.getByRole("region", { name: "Лучшая forecast-пара" });
+  expect(within(comparison).getAllByRole("definition").map((item) => item.textContent)).toEqual(["1.23 R", "0.20 R", "14% / 6%"]);
+  expect(within(comparison).getByText(/Сравнительный максимум чистого F, не рекомендация/)).toBeInTheDocument();
+  expect(screen.getByRole("region", { name: "Рекомендованная пара" }).compareDocumentPosition(comparison) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   expect(screen.queryByText(/Допуск post-chain и применение в live здесь не подтверждены/)).not.toBeInTheDocument();
   expect(study).toEqual(saved);
+  expect(fetch).toHaveBeenCalledTimes(1);
+});
+
+it.each([null, undefined])("keeps an absent native forecast unavailable without deriving a replacement (%s)", async (forecastBest) => {
+  const wire = { ...resistanceContinuousStudy, forecastBest };
+  const before = JSON.stringify(wire);
+  const fetch = vi.fn().mockResolvedValue(new Response(before));
+  vi.stubGlobal("fetch", fetch);
+  const study = await getOptimizationStudy(61, new AbortController().signal);
+  render(<OptimizationResults study={study} algorithm={resistanceAlgorithm} controller={controller} />);
+  const comparison = within(screen.getByRole("region", { name: "Лучшая forecast-пара" }));
+  expect(comparison.getByText("—")).toBeInTheDocument();
+  expect(comparison.queryAllByRole("definition")).toHaveLength(0);
+  expect(comparison.queryByText(/0\.00 R|0\.40 R|4% \/ 2%/)).not.toBeInTheDocument();
+  expect(JSON.stringify(study)).toBe(before);
   expect(fetch).toHaveBeenCalledTimes(1);
 });
 

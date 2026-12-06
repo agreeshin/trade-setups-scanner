@@ -140,6 +140,19 @@ function SavedRecommendedPair({ study }: { study: OptimizationStudy }) {
   </section>;
 }
 
+function SavedForecastPair({ study }: { study: OptimizationStudy }) {
+  const pair = study.forecastBest;
+  return <section aria-label="Лучшая forecast-пара" className="grid gap-2">
+    <div className="flex flex-wrap items-center gap-2"><h4 className="font-medium">Лучшая forecast-пара</h4><InfoNote label="О лучшей forecast-паре">Максимальный чистый прогноз ячейки сохранённого победителя, не score всей матрицы. Среднее и TP/SL относятся к этой же ячейке.</InfoNote></div>
+    <p className="text-xs text-muted-foreground">Сравнительный максимум чистого F, не рекомендация: TP/SL и среднее могут отличаться от рекомендованной пары.</p>
+    {pair == null ? <p className="text-sm">—</p> : <dl className="grid gap-2 text-sm sm:grid-cols-3">
+      <div><dt className="text-muted-foreground">Прогноз матожидания</dt><dd>{expectancyFormatter.format(pair.forecastR)} R</dd></div>
+      <div><dt className="text-muted-foreground">Среднее матожидание этой ячейки</dt><dd>{expectancyFormatter.format(pair.meanR)} R</dd></div>
+      <div><dt className="text-muted-foreground">TP / SL</dt><dd>{pair.tpPct}% / {pair.slPct}%</dd></div>
+    </dl>}
+  </section>;
+}
+
 export function ResistanceContinuousResults({ study, result }: { study: OptimizationStudy; result: ResistanceContinuousResult }) {
   const { spec } = study;
   const best = result.best;
@@ -169,6 +182,7 @@ export function ResistanceContinuousResults({ study, result }: { study: Optimiza
         <div><dt className="text-muted-foreground">Индекс кандидата / ID</dt><dd className="break-all">{best.trial.trial_index} / {best.trial.candidate_id}</dd></div>
       </dl>
       {study.recommendedPair != null && <SavedRecommendedPair study={study} />}
+      <SavedForecastPair study={study} />
       <section aria-label="Параметры native-кандидата" className="grid gap-2">
         <h4 className="font-medium">Полные параметры алгоритма</h4>
         <dl className="grid gap-2 text-sm sm:grid-cols-2">{Object.entries(best.trial.params).map(([key, value]) => <div key={key} className="min-w-0 break-words"><dt className="text-muted-foreground">{parameterLabels[key] ?? key}</dt><dd>{formatParameter(value)}</dd></div>)}</dl>
@@ -200,7 +214,6 @@ function LegacyOptimizationResults({ study, algorithm, controller, onNew, result
   const { spec } = study;
   const progress = optimizationProgress(study);
   const best = result?.best;
-  const pair = study.forecastBest;
   const mode = best?.trendMode ?? spec.trendMode ?? "mean";
   const blend = mode === "blend";
   const forecast = mode !== "mean";
@@ -246,15 +259,7 @@ function LegacyOptimizationResults({ study, algorithm, controller, onNew, result
       <InfoNote label="О лучшем score">{best.partial ? "Частичный итог остановленного исследования." : "Лучший полностью проверенный кандидат в пределах бюджета."} Это не доказанный глобальный оптимум. Score — равное среднее {blend ? "blend R" : forecast ? "прогноза R" : "R"} всех выбранных TP×SL-ячеек, а не выбор лучшей TP/SL-пары.</InfoNote></div>
       {forecast && <p className="text-sm">{blend ? `Выбор по смеси среднего и прогноза (${blendLabel}).` : recipe?.method === "decayed_probability" ? "Выбор по вероятностному прогнозу TP с памятью." : "Выбор по прогнозу тренда."} Среднее всей матрицы за период: {best.meanScore == null ? "Не сохранено" : `${expectancyFormatter.format(best.meanScore)} R`}.{!blend && " Прогноз не является средним за период; ретроспективная оценка не доказывает качество будущих сделок."}</p>}
       <SavedRecommendedPair study={study} />
-      <section aria-label="Лучшая forecast-пара" className="grid gap-2">
-        <div className="flex flex-wrap items-center gap-2"><h4 className="font-medium">Лучшая forecast-пара</h4><InfoNote label="О лучшей forecast-паре">Максимальный чистый прогноз ячейки сохранённого победителя, не score всей матрицы. Среднее и TP/SL относятся к этой же ячейке.</InfoNote></div>
-        <p className="text-xs text-muted-foreground">Сравнительный максимум чистого F, не рекомендация: TP/SL и среднее могут отличаться от рекомендованной пары.</p>
-        {pair == null ? <p className="text-sm">—</p> : <dl className="grid gap-2 text-sm sm:grid-cols-3">
-          <div><dt className="text-muted-foreground">Прогноз матожидания</dt><dd>{expectancyFormatter.format(pair.forecastR)} R</dd></div>
-          <div><dt className="text-muted-foreground">Среднее матожидание этой ячейки</dt><dd>{expectancyFormatter.format(pair.meanR)} R</dd></div>
-          <div><dt className="text-muted-foreground">TP / SL</dt><dd>{pair.tpPct}% / {pair.slPct}%</dd></div>
-        </dl>}
-      </section>
+      <SavedForecastPair study={study} />
       <Separator />
       <section aria-label="Полные параметры результата" className="grid gap-2">
         <h4 className="font-medium">Полные параметры алгоритма</h4>

@@ -110,6 +110,11 @@ export interface ResistanceContinuousProgress {
   infeasible_trials?: number;
   last_infeasible?: { trial_index: number; observed_raw_at_least: number; allowed_raw: number };
 }
+export interface ResistanceContinuousProgressEnvelope {
+  format: "resistance-continuous-v1";
+  native: ResistanceContinuousProgress;
+  maxTrials: number;
+}
 export interface ResistanceContinuousResult {
   format: "resistance-continuous-v1";
   nativeSpecSha256: string; studyHash: string; inputHash: string;
@@ -146,7 +151,7 @@ export interface OptimizationStudy {
   /** Absent/null on legacy studies: never infer resumable support from status alone. */
   manualControl?: { revision: number; supportsPause: boolean } | null;
   spec: OptimizationSpec;
-  progress: OptimizationProgress | ResistanceContinuousProgress;
+  progress: OptimizationProgress | ResistanceContinuousProgress | ResistanceContinuousProgressEnvelope;
   result: OptimizationResult | ResistanceContinuousResult | null;
   error: { code: string; message: string } | null;
   /** Read-only server projection; absent on old APIs, null without saved forecast data. */
@@ -171,12 +176,35 @@ export interface OptimizationStudyPage {
 }
 export type OptimizationStudyAction = Pick<OptimizationStudy, "id" | "status" | "origin" | "manualControl">;
 
+function parseNativeProgressEnvelope(value: unknown): ResistanceContinuousProgressEnvelope {
+  const envelope = value as Partial<ResistanceContinuousProgressEnvelope> | null;
+  const native = envelope?.native;
+  const counter = (value: unknown): value is number => typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+  if (envelope?.format !== "resistance-continuous-v1" || Array.isArray(envelope)
+    || !counter(envelope.maxTrials) || envelope.maxTrials < 1 || envelope.maxTrials > 4096
+    || !native || typeof native !== "object" || Array.isArray(native)
+    || ![native.committed_trials, native.committed_packets, native.scorable_trials, native.attempted_proposals,
+      native.invalid_proposals, native.committed_core_steps, native.committed_assessments, native.elapsed_ms].every(counter)
+    || native.scorable_trials > native.committed_trials || native.committed_trials > envelope.maxTrials
+    || (native.infeasible_trials !== undefined && !counter(native.infeasible_trials))
+    || (native.best_score !== null && (typeof native.best_score !== "number" || !Number.isFinite(native.best_score)))) {
+    throw new OptimizationApiError("Сервер вернул неподдерживаемый native-прогресс исследования. Обновите статус.", 502);
+  }
+  return envelope as ResistanceContinuousProgressEnvelope;
+}
+
 /** Display-only counter projection; never constructs a legacy scientific winner. */
 export function optimizationProgress(study: Pick<OptimizationStudy, "progress" | "spec">): OptimizationProgress {
-  const progress = study.progress;
+  let progress = study.progress;
+  let nativeMaxTrials: number | undefined;
+  if ("format" in progress || "native" in progress) {
+    const envelope = parseNativeProgressEnvelope(progress);
+    progress = envelope.native;
+    nativeMaxTrials = envelope.maxTrials;
+  }
   if (!("committed_trials" in progress)) return progress;
   return { phase: "native_search", evaluatedCandidates: progress.committed_trials, scorableCandidates: progress.scorable_trials,
-    maxTrials: study.spec.maxTrials, elapsedSeconds: progress.elapsed_ms / 1000, bestScore: progress.best_score };
+    maxTrials: nativeMaxTrials ?? study.spec.maxTrials, elapsedSeconds: progress.elapsed_ms / 1000, bestScore: progress.best_score };
 }
 
 // Project mutation responses explicitly: a compact summary must not retain matrix/events.
@@ -238,6 +266,8 @@ function parseStudyControl<T extends OptimizationStudyAction & Pick<Optimization
     || (control != null && (typeof control !== "object" || !Number.isSafeInteger(control.revision) || control.revision < 0 || typeof control.supportsPause !== "boolean"))) {
     throw new OptimizationApiError("Сервер вернул неподдерживаемый статус исследования. Обновите статус перед выполнением команд.", 502);
   }
+  if ("progress" in study && study.progress != null && typeof study.progress === "object"
+    && ("format" in study.progress || "native" in study.progress)) parseNativeProgressEnvelope(study.progress);
   return study.currentPresentation == null ? study : { ...study, currentPresentation: parseCurrentStudyPresentation(study.currentPresentation) };
 }
 
