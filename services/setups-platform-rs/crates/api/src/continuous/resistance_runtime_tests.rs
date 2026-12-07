@@ -156,6 +156,58 @@ fn lost_ack(stage: &'static str) -> (Persistence, Arc<AtomicUsize>) {
     )
 }
 
+#[derive(Debug)]
+struct DropProbe(Arc<AtomicUsize>);
+impl Drop for DropProbe {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+#[tokio::test]
+async fn native_cpu_worker_error_drops_resources_before_returning() {
+    let drops = Arc::new(AtomicUsize::new(0));
+    let owned = drops.clone();
+    let error = cpu(&CancellationToken::new(), move |_| {
+        let _probe = DropProbe(owned);
+        Err::<(), _>(JobError::new("test_worker_error", "injected worker failure"))
+    })
+    .await
+    .unwrap_err();
+    assert_eq!(error.code, "test_worker_error");
+    assert_eq!(drops.load(Ordering::SeqCst), 1, "worker must be joined and its owned resources dropped");
+}
+
+#[tokio::test]
+async fn native_cpu_late_cancel_joins_worker_and_drops_late_success() {
+    let cancel = CancellationToken::new();
+    let drops = Arc::new(AtomicUsize::new(0));
+    let owned = drops.clone();
+    let (started, worker_started) = tokio::sync::oneshot::channel();
+    let worker = tokio::spawn({
+        let cancel = cancel.clone();
+        async move {
+            cpu(&cancel, move |token| {
+                started.send(()).unwrap();
+                while !token.is_cancelled() {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Ok(DropProbe(owned))
+            })
+            .await
+        }
+    });
+    worker_started.await.unwrap();
+    cancel.cancel();
+    let error = tokio::time::timeout(Duration::from_secs(5), worker)
+        .await
+        .expect("cancelled blocking worker must join")
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(error.code, "chain_interrupted");
+    assert_eq!(drops.load(Ordering::SeqCst), 1, "late successful value must be dropped after join");
+}
+
 async fn recover(pool: &PgPool, previous: &ChainJob) -> ChainJob {
     db::release(pool, &previous.lease).await.unwrap();
     let lease = db::claim_owner(pool, "native-recovered")
@@ -513,9 +565,78 @@ async fn native_continuous_owner_dispatch_preserves_frozen_input_monitor_and_pol
 
 #[tokio::test]
 #[ignore = "requires isolated TEST_DATABASE_URL"]
+async fn native_checkpoint_committed_ack_retry_reuses_compact_store_for_next_packet() {
+    super::super::persistence_tests::isolated(|pool| async move {
+        let (job, config, identity) = fixture(&pool, 120, admitted).await;
+        let checkpoint_calls = Arc::new(AtomicUsize::new(0));
+        let progress_calls = Arc::new(AtomicUsize::new(0));
+        let checkpoints = checkpoint_calls.clone();
+        let progresses = progress_calls.clone();
+        let persistence = Persistence {
+            after_success: Some(Arc::new(move |stage| match stage {
+                "native_checkpoint" => {
+                    if checkpoints.fetch_add(1, Ordering::SeqCst) == 0 {
+                        Err(sqlx::Error::PoolTimedOut.into())
+                    } else {
+                        Ok(())
+                    }
+                }
+                "native_progress" => {
+                    if progresses.fetch_add(1, Ordering::SeqCst) == 1 {
+                        // Stop immediately after the second committed checkpoint;
+                        // post-chain and process recovery are covered separately.
+                        Err(setups_db::DbError::Json("focused second-packet stop".into()))
+                    } else {
+                        Ok(())
+                    }
+                }
+                _ => Ok(()),
+            })),
+        };
+        let error = run(
+            &pool,
+            &job,
+            admitted(&job),
+            "http://127.0.0.1:1",
+            "unused",
+            &config,
+            &CancellationToken::new(),
+            &CancellationToken::new(),
+            &persistence,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code, "database_error");
+        assert_eq!(checkpoint_calls.load(Ordering::SeqCst), 3, "commit, lost ACK retry, next packet");
+        assert_eq!(progress_calls.load(Ordering::SeqCst), 2);
+
+        let state = recovery::load(&pool, &job, &identity).await.unwrap();
+        assert_eq!(state.checkpoint_sequence, 3, "genesis plus two distinct committed packets");
+        let saved: Value = serde_json::from_slice(state.checkpoint.as_ref().unwrap()).unwrap();
+        assert_eq!(saved["progress"]["committed_trials"], 2);
+        assert_eq!(saved["progress"]["committed_packets"], 2);
+        let ledger = saved["ledger"].as_array().unwrap();
+        assert_eq!(ledger.len(), 2);
+        let first_core = ledger[0]["core_steps"].as_u64().unwrap();
+        let second_core = ledger[1]["core_steps"].as_u64().unwrap();
+        let committed_core = saved["progress"]["committed_core_steps"].as_u64().unwrap();
+        assert!(first_core > 0, "baseline must contain a genuine core walk");
+        assert_eq!(second_core, 0, "compatible later packet must replay the retained compact tape");
+        assert_eq!(committed_core, first_core + second_core);
+        assert_eq!(committed_core, first_core, "same-store reuse adds no second genuine core walk");
+        println!("compact_same_store first_core={first_core} second_core={second_core} committed_core={committed_core}");
+        assert_eq!(sqlx::query_scalar::<_, i64>("select count(*) from optimization_studies").fetch_one(&pool).await.unwrap(), 1);
+        db::release(&pool, &job.lease).await.unwrap();
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "requires isolated TEST_DATABASE_URL"]
 async fn native_continuous_search_replay_analytics_gate_resume_preserves_original_chain() {
     super::super::persistence_tests::isolated(|pool| async move {
         let (mut job, config, identity) = fixture(&pool, 120, admitted).await;
+        let mut restart_observed = false;
         let cancel = CancellationToken::new(); let shutdown = CancellationToken::new();
         let stale = job.clone();
         // Both admission pauses leave this already-admitted full chain eligible.
@@ -547,6 +668,27 @@ async fn native_continuous_search_replay_analytics_gate_resume_preserves_origina
                     let saved: Value = serde_json::from_slice(state.checkpoint.as_ref().unwrap()).unwrap();
                     assert_eq!(saved["failure_policy"], "continuous_setup_cap_infeasible");
                     assert_eq!(saved["candidate_setup_cap"], config.optimizer.max_setups_per_candidate);
+                    let ledger = saved["ledger"].as_array().unwrap();
+                    assert_eq!(ledger.len(), 1);
+                    let first_core = ledger[0]["core_steps"].as_u64().unwrap();
+                    assert!(first_core > 0, "saved first packet must contain a genuine core walk");
+                    assert_eq!(saved["progress"]["committed_core_steps"], first_core);
+                    job = recover(&pool, &job).await;
+                    assert_eq!(admitted(&job).identity(&job).unwrap(), identity);
+                    let (second_fault, second_calls) = lost_ack("native_checkpoint");
+                    let error = run(&pool, &job, admitted(&job), "http://127.0.0.1:1", "unused", &config, &cancel, &shutdown, &second_fault).await.unwrap_err();
+                    assert_eq!(error.code, "persistence_unconfirmed");
+                    assert_eq!(second_calls.load(Ordering::SeqCst), 3);
+                    let second = recovery::load(&pool, &job, &identity).await.unwrap();
+                    assert_eq!(second.checkpoint_sequence, 3);
+                    let saved: Value = serde_json::from_slice(second.checkpoint.as_ref().unwrap()).unwrap();
+                    let ledger = saved["ledger"].as_array().unwrap();
+                    assert_eq!(ledger.len(), 2);
+                    let rebuilt_core = ledger[1]["core_steps"].as_u64().unwrap();
+                    assert!(rebuilt_core > 0, "process recovery must rebuild compact performance state");
+                    assert!(saved["progress"]["committed_core_steps"].as_u64().unwrap() > first_core);
+                    restart_observed = true;
+                    println!("compact_restart first_core={first_core} rebuilt_core={rebuilt_core} committed_core={}", saved["progress"]["committed_core_steps"].as_u64().unwrap());
                 },
                 "native_search" => {
                     let result = state.search_result.as_ref().unwrap();
@@ -573,6 +715,7 @@ async fn native_continuous_search_replay_analytics_gate_resume_preserves_origina
         assert_eq!(gate.result["liveOrigin"], json!({"version":1,"capturedAt":"2026-12-04T00:00:00Z","seed":42}));
         let search = state.search_result.as_ref().unwrap();
         let outcome = assert_policy_roundtrip(search, identity["nativeStudySha256"].as_str().unwrap(), config.optimizer.max_setups_per_candidate);
+        assert!(restart_observed, "exhausted ACK recovery must exercise a second joined packet");
         assert!(!outcome.baseline_infeasible);
         assert_eq!(outcome.progress.infeasible_trials, 0);
         assert_eq!(gate.result["failurePolicy"], search["failurePolicy"]);

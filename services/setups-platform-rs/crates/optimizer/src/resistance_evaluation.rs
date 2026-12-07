@@ -36,6 +36,24 @@ pub use archive::{
     ResistanceOperationArchiveLimits, ResistanceOperationArchiveStats, ResistanceOperationArchives,
 };
 
+#[path = "resistance_compact.rs"]
+mod compact;
+pub use compact::{
+    ResistanceCompactStoreLimits, ResistanceCompactStoreStats, ResistanceCompactStudyStore,
+};
+
+enum ResistanceBatchStorage<'a> {
+    Archived(&'a mut ResistanceOperationArchives),
+    Compact(&'a mut ResistanceCompactStudyStore, compact::Scope<'a>),
+}
+impl Drop for ResistanceBatchStorage<'_> {
+    fn drop(&mut self) {
+        if let Self::Compact(store, _) = self {
+            store.discard_staging();
+        }
+    }
+}
+
 // Standalone batches may run cold; studies reuse operation-owned sealed frames.
 
 #[derive(Debug, Clone, Serialize)]
@@ -130,7 +148,8 @@ type Result<T> = std::result::Result<T, ResistanceEvaluationError>;
 pub struct ResistanceBatchProgress {
     /// Actual successful step_shared calls, including proven missing minutes.
     pub core_steps: u64,
-    /// One borrowed assess per distinct band/gate, not per candidate.
+    /// Actual assessments by query slot, including compact recording queries,
+    /// not one assessment per candidate sharing that slot.
     pub assessments: u64,
     pub setups: usize,
 }
@@ -539,7 +558,7 @@ pub fn evaluate_resistance_batch_with_archives(
         options,
         limits,
         cancel,
-        Some(archives),
+        Some(ResistanceBatchStorage::Archived(archives)),
         &mut progress,
     )
 }
@@ -552,7 +571,7 @@ fn evaluate_resistance_batch_impl(
     options: &ResistanceBatchOptions,
     limits: &ResistanceBatchLimits,
     cancel: &CancelToken,
-    mut archives: Option<&mut ResistanceOperationArchives>,
+    mut storage: Option<ResistanceBatchStorage<'_>>,
     progress: &mut dyn FnMut(ResistanceBatchProgress),
 ) -> Result<ResistanceBatchResult> {
     cancelled(cancel, 0)?;
@@ -588,18 +607,41 @@ fn evaluate_resistance_batch_impl(
         .max_evidence_items
         .saturating_mul(1024)
         .saturating_add(64 * 1024);
-    let working = metadata.saturating_add(frame_budget).saturating_add(
-        archives
-            .as_ref()
-            .map_or(0, |store| store.working_reservation()),
-    );
+    let mut working =
+        metadata
+            .saturating_add(frame_budget)
+            .saturating_add(storage.as_ref().map_or(0, |storage| match storage {
+                ResistanceBatchStorage::Archived(store) => store.working_reservation(),
+                ResistanceBatchStorage::Compact(..) => 0,
+            }));
     cap(
         "working_bytes",
         working.saturating_add(2 * size_of::<ResistanceCore>()) as u128,
         limits.max_working_bytes as u128,
     )?;
     let groups = groups(plan, candidates, limits)?;
-    let identities = validate_sources(input, limits, cancel)?;
+    let (identities, compact_queries) = match storage.as_mut() {
+        Some(ResistanceBatchStorage::Compact(store, scope)) => {
+            let queries = compact::queries(plan, store.query_limit())?;
+            store.sources(input, *scope, limits, cancel)?;
+            (store.identities(), queries)
+        }
+        _ => (validate_sources(input, limits, cancel)?, Vec::new()),
+    };
+    if let Some(ResistanceBatchStorage::Compact(store, _)) = storage.as_mut() {
+        working = working.saturating_add(store.reserve_groups(
+            &groups,
+            &compact_queries,
+            limits,
+            working,
+            cancel,
+        )?);
+        cap(
+            "working_bytes",
+            working.saturating_add(2 * size_of::<ResistanceCore>()) as u128,
+            limits.max_working_bytes as u128,
+        )?;
+    }
     let planned_steps = input.instruments.iter().try_fold(0_u64, |sum, data| {
         let last_close = (options.to_unix - 1) / 60 * 60;
         // A declared canonical origin after the requested close window proves
@@ -625,7 +667,7 @@ fn evaluate_resistance_batch_impl(
         )
         .ok_or_else(|| request("step count overflow"))
     })?;
-    if archives.is_none() {
+    if storage.is_none() {
         cap(
             "core_steps",
             u128::from(planned_steps),
@@ -668,188 +710,227 @@ fn evaluate_resistance_batch_impl(
         .collect::<Vec<_>>();
     let mut counters = ResistanceBatchProgress::default();
     let mut peak = working;
-    for (data, identity) in input.instruments.iter().zip(&identities) {
-        for group in &groups {
-            cancelled(cancel, counters.core_steps)?;
-            let mut core_limits = limits.core;
-            // A prepared frame can clone variable-sized divergence evidence
-            // from retained state. Reserve a second core-sized upper bound in
-            // addition to the item-bounded frame metadata, not one KiB/zone.
-            core_limits.max_retained_bytes = core_limits
-                .max_retained_bytes
-                .min((limits.max_working_bytes - working) / 2);
-            let end = end_open(&data.source, options);
-            let mut stream = if end > identity.canonical_start {
-                match archives.as_deref_mut() {
-                    Some(store) => Some(store.frames(
-                        identity.clone(),
-                        group.params.clone(),
+    let compact_order = matches!(storage, Some(ResistanceBatchStorage::Compact(..)));
+    for visit in 0..input.instruments.len() * groups.len() {
+        let (source_index, group_index) = if compact_order {
+            (
+                visit % input.instruments.len(),
+                visit / input.instruments.len(),
+            )
+        } else {
+            (visit / groups.len(), visit % groups.len())
+        };
+        let data = &input.instruments[source_index];
+        let identity = &identities[source_index];
+        let group = &groups[group_index];
+        cancelled(cancel, counters.core_steps)?;
+        let mut core_limits = limits.core;
+        // A prepared frame can clone variable-sized divergence evidence
+        // from retained state. Reserve a second core-sized upper bound in
+        // addition to the item-bounded frame metadata, not one KiB/zone.
+        core_limits.max_retained_bytes = core_limits
+            .max_retained_bytes
+            .min((limits.max_working_bytes - working) / 2);
+        let end = end_open(&data.source, options);
+        let (mut stream, mut compact_stream) = if end > identity.canonical_start {
+            match storage.as_mut() {
+                Some(ResistanceBatchStorage::Archived(store)) => (
+                    Some(store.frames(identity.clone(), group.params.clone(), end, core_limits)?),
+                    None,
+                ),
+                Some(ResistanceBatchStorage::Compact(store, _)) => (
+                    None,
+                    Some(store.frames(
+                        identity,
+                        &group.params,
                         end,
                         core_limits,
+                        &compact_queries,
+                        cancel,
                     )?),
-                    None => None,
-                }
-            } else {
-                None
-            };
-            let mut core = if stream.is_none() {
-                Some(
-                    ResistanceCore::new(identity.clone(), group.params.clone(), core_limits)
-                        .map_err(ResistanceEvaluationError::Core)?,
-                )
-            } else {
-                None
-            };
-            let core_bytes = stream.as_ref().map_or_else(
-                || core.as_ref().expect("cold core").reserved_capacity_bytes(),
-                |feed| feed.core_bytes(),
-            );
-            cap(
-                "working_bytes",
-                working.saturating_add(2 * core_bytes) as u128,
-                limits.max_working_bytes as u128,
-            )?;
-            peak = peak.max(working.saturating_add(2 * core_bytes));
-            let mut members = Vec::new();
-            for slot in &group.queries {
-                for &index in &slot.members {
-                    let consumer = ResistanceShortConsumer::new(
-                        ResistanceDetectorIdentity {
-                            source: identity.clone(),
-                            consumer: consumers[index].clone(),
-                        },
-                        candidates[index].params.clone(),
-                        options.bootstrap,
-                    )
-                    .map_err(ResistanceEvaluationError::Detector)?;
-                    let result = ResistanceInstrumentResult {
-                        source: data.source.clone(),
-                        identity: consumer.identity().clone(),
-                        decisions: Default::default(),
-                        export_minutes: 0,
-                        unavailable_export_minutes: 0,
-                        historical_gap_from: None,
-                        previous_raw_close_unix: None,
-                        next_open_at: identity.canonical_start,
-                        last_signal_at: None,
-                        setups: Vec::new(),
-                    };
-                    members.push((index, consumer, result));
-                }
+                ),
+                _ => (None, None),
             }
-            let mut row = 0;
-            let mut at = identity.canonical_start;
-            while at < end {
-                cancelled(cancel, counters.core_steps)?;
-                let value = if data
-                    .bars
-                    .get(row)
-                    .is_some_and(|bar| bar.open_time_unix == at)
-                {
-                    let value = hlc(&data.bars[row])?;
-                    row += 1;
-                    Some(value)
-                } else {
-                    None
+        } else {
+            (None, None)
+        };
+        let mut core = if stream.is_none() && compact_stream.is_none() {
+            Some(
+                ResistanceCore::new(identity.clone(), group.params.clone(), core_limits)
+                    .map_err(ResistanceEvaluationError::Core)?,
+            )
+        } else {
+            None
+        };
+        let core_bytes = if let Some(feed) = &compact_stream {
+            feed.core_bytes()
+        } else if let Some(feed) = &stream {
+            feed.core_bytes()
+        } else {
+            core.as_ref().expect("cold core").reserved_capacity_bytes()
+        };
+        cap(
+            "working_bytes",
+            working.saturating_add(2 * core_bytes) as u128,
+            limits.max_working_bytes as u128,
+        )?;
+        peak = peak.max(working.saturating_add(2 * core_bytes));
+        let mut members = Vec::new();
+        for slot in &group.queries {
+            for &index in &slot.members {
+                let consumer = ResistanceShortConsumer::new(
+                    ResistanceDetectorIdentity {
+                        source: identity.clone(),
+                        consumer: consumers[index].clone(),
+                    },
+                    candidates[index].params.clone(),
+                    options.bootstrap,
+                )
+                .map_err(ResistanceEvaluationError::Detector)?;
+                let result = ResistanceInstrumentResult {
+                    source: data.source.clone(),
+                    identity: consumer.identity().clone(),
+                    decisions: Default::default(),
+                    export_minutes: 0,
+                    unavailable_export_minutes: 0,
+                    historical_gap_from: None,
+                    previous_raw_close_unix: None,
+                    next_open_at: identity.canonical_start,
+                    last_signal_at: None,
+                    setups: Vec::new(),
                 };
-                let uses_core = stream.as_ref().is_none_or(|feed| feed.uses_core());
-                if uses_core {
-                    cap(
-                        "core_steps",
-                        u128::from(counters.core_steps) + 1,
-                        u128::from(limits.max_core_steps),
-                    )?;
-                }
-                let prepared = match &mut stream {
+                members.push((index, consumer, result));
+            }
+        }
+        let mut row = 0;
+        let mut at = identity.canonical_start;
+        while at < end {
+            cancelled(cancel, counters.core_steps)?;
+            let uses_core = compact_stream.as_ref().map_or_else(
+                || stream.as_ref().is_none_or(|feed| feed.uses_core()),
+                |feed| feed.uses_core(),
+            );
+            let value = if compact_stream.is_some() && !uses_core {
+                None
+            } else if data
+                .bars
+                .get(row)
+                .is_some_and(|bar| bar.open_time_unix == at)
+            {
+                let value = hlc(&data.bars[row])?;
+                row += 1;
+                Some(value)
+            } else {
+                None
+            };
+            if uses_core {
+                cap(
+                    "core_steps",
+                    u128::from(counters.core_steps) + 1,
+                    u128::from(limits.max_core_steps),
+                )?;
+            }
+            let prepared = if let Some(feed) = &mut compact_stream {
+                feed.next(at, value)?
+            } else {
+                compact::Prepared::Native(match &mut stream {
                     Some(feed) => feed.next(at, value)?,
                     None => core
                         .as_mut()
                         .expect("cold core")
                         .step_shared(at, value)
                         .map_err(ResistanceEvaluationError::Core)?,
-                };
-                counters.core_steps += u64::from(uses_core);
-                let close = at + 60;
-                let export = close >= options.from_unix && close < options.to_unix;
-                let mut offset = 0;
-                for slot in &group.queries {
-                    let assessment = prepared
-                        .assess(slot.query)
-                        .map_err(ResistanceEvaluationError::Core)?;
-                    counters.assessments += 1;
-                    // Members were built in this exact query-slot order. Each
-                    // consumer is visited once, without an O(N^2) ID lookup.
-                    for (_, consumer, result) in &mut members[offset..offset + slot.members.len()] {
-                        cancelled(cancel, counters.core_steps)?;
-                        let emission = consumer
-                            .push_features(&assessment, data.source.observation_cutoff)
-                            .map_err(ResistanceEvaluationError::Detector)?;
-                        if close < options.from_unix {
-                            result.previous_raw_close_unix = consumer.last_signal_at();
+                })
+            };
+            counters.core_steps += u64::from(uses_core);
+            if let Some(feed) = &mut compact_stream {
+                feed.capture(&prepared)
+                    .inspect_err(|_| progress(counters))?;
+                if uses_core {
+                    counters.assessments += compact_queries.len() as u64;
+                }
+            }
+            let close = at + 60;
+            let export = close >= options.from_unix && close < options.to_unix;
+            let mut offset = 0;
+            for slot in &group.queries {
+                let assessment = prepared
+                    .assess(slot.query)
+                    .map_err(ResistanceEvaluationError::Core)?;
+                counters.assessments += 1;
+                // Members were built in this exact query-slot order. Each
+                // consumer is visited once, without an O(N^2) ID lookup.
+                for (_, consumer, result) in &mut members[offset..offset + slot.members.len()] {
+                    cancelled(cancel, counters.core_steps)?;
+                    let emission = consumer
+                        .push_features(&assessment, data.source.observation_cutoff)
+                        .map_err(ResistanceEvaluationError::Detector)?;
+                    if close < options.from_unix {
+                        result.previous_raw_close_unix = consumer.last_signal_at();
+                    }
+                    result.decisions.record(emission.decision);
+                    if let ResistanceReadiness::HistoricalGap { from_at } = assessment.readiness() {
+                        result.historical_gap_from = Some(*from_at);
+                    }
+                    if export {
+                        result.export_minutes += 1;
+                        result.unavailable_export_minutes +=
+                            u64::from(emission.decision == ResistanceDecision::Unavailable);
+                    }
+                    if let Some(setup) = emission.setup.filter(|_| export) {
+                        if counters.setups >= limits.max_setups {
+                            progress(counters);
                         }
-                        result.decisions.record(emission.decision);
-                        if let ResistanceReadiness::HistoricalGap { from_at } =
-                            assessment.readiness()
-                        {
-                            result.historical_gap_from = Some(*from_at);
-                        }
-                        if export {
-                            result.export_minutes += 1;
-                            result.unavailable_export_minutes +=
-                                u64::from(emission.decision == ResistanceDecision::Unavailable);
-                        }
-                        if let Some(setup) = emission.setup.filter(|_| export) {
-                            if counters.setups >= limits.max_setups {
-                                progress(counters);
-                            }
-                            cap(
-                                "setups",
-                                (counters.setups as u128) + 1,
-                                limits.max_setups as u128,
-                            )?;
-                            if result.setups.len() == result.setups.capacity() {
-                                let extra = (limits.max_setups - counters.setups).min(64);
-                                cap(
-                                    "output_bytes",
-                                    output_bytes
-                                        .saturating_add(extra * size_of::<ResistanceShortSetup>())
-                                        as u128,
-                                    limits.max_output_bytes as u128,
-                                )?;
-                                let old = result.setups.capacity();
-                                result
-                                    .setups
-                                    .try_reserve_exact(extra)
-                                    .map_err(ResistanceEvaluationError::Allocation)?;
-                                output_bytes = output_bytes.saturating_add(
-                                    (result.setups.capacity() - old)
-                                        * size_of::<ResistanceShortSetup>(),
-                                );
-                            }
-                            output_bytes = output_bytes.saturating_add(setup_heap(&setup));
+                        cap(
+                            "setups",
+                            (counters.setups as u128) + 1,
+                            limits.max_setups as u128,
+                        )?;
+                        if result.setups.len() == result.setups.capacity() {
+                            let extra = (limits.max_setups - counters.setups).min(64);
                             cap(
                                 "output_bytes",
-                                output_bytes as u128,
+                                output_bytes
+                                    .saturating_add(extra * size_of::<ResistanceShortSetup>())
+                                    as u128,
                                 limits.max_output_bytes as u128,
                             )?;
-                            result.setups.push(setup);
-                            counters.setups += 1;
+                            let old = result.setups.capacity();
+                            result
+                                .setups
+                                .try_reserve_exact(extra)
+                                .map_err(ResistanceEvaluationError::Allocation)?;
+                            output_bytes = output_bytes.saturating_add(
+                                (result.setups.capacity() - old)
+                                    * size_of::<ResistanceShortSetup>(),
+                            );
                         }
+                        output_bytes = output_bytes.saturating_add(setup_heap(&setup));
+                        cap(
+                            "output_bytes",
+                            output_bytes as u128,
+                            limits.max_output_bytes as u128,
+                        )?;
+                        result.setups.push(setup);
+                        counters.setups += 1;
                     }
-                    offset += slot.members.len();
                 }
-                at = close;
-                progress(counters);
-                cancelled(cancel, counters.core_steps)?;
+                offset += slot.members.len();
             }
-            if let Some(feed) = stream {
-                feed.finish()?;
-            }
-            for (index, consumer, mut result) in members {
-                result.next_open_at = consumer.next_open_at();
-                result.last_signal_at = consumer.last_signal_at();
-                outputs[index].instruments.push(result);
-            }
+            at = close;
+            progress(counters);
+            cancelled(cancel, counters.core_steps)?;
+        }
+        if let Some(feed) = stream {
+            feed.finish()?;
+        }
+        if let Some(feed) = compact_stream {
+            feed.finish(cancel)?;
+        }
+        for (index, consumer, mut result) in members {
+            result.next_open_at = consumer.next_open_at();
+            result.last_signal_at = consumer.last_signal_at();
+            outputs[index].instruments.push(result);
         }
     }
     cancelled(cancel, counters.core_steps)?;

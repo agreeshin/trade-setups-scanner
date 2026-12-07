@@ -257,10 +257,16 @@ pub struct ResistanceFeatureQuery {
 /// O(1) retained metadata, no per-candidate evidence vectors or core state.
 #[derive(Debug)]
 pub struct ResistanceAssessment<'f> {
-    frame: &'f ResistanceFrame,
+    source: AssessmentSource<'f>,
     query: ResistanceFeatureQuery,
     score: Option<u32>,
     gate: ResistanceGate,
+}
+
+#[derive(Debug)]
+enum AssessmentSource<'f> {
+    Native(&'f ResistanceFrame),
+    Compact(&'f ResistanceCompactRecord<'f>),
 }
 
 impl ResistancePreparedFrame {
@@ -357,7 +363,7 @@ impl ResistancePreparedFrame {
             return Err(ResistanceError::InvalidFeatures);
         }
         Ok(ResistanceAssessment {
-            frame,
+            source: AssessmentSource::Native(frame),
             query,
             score: frame.score.map(|_| selected),
             gate: if query.require_divergence {
@@ -371,19 +377,31 @@ impl ResistancePreparedFrame {
 
 impl ResistanceAssessment<'_> {
     pub fn identity(&self) -> &Identity {
-        &self.frame.identity
+        match self.source {
+            AssessmentSource::Native(frame) => &frame.identity,
+            AssessmentSource::Compact(record) => &record.binding.identity,
+        }
     }
     pub fn as_of(&self) -> i64 {
-        self.frame.as_of
+        match self.source {
+            AssessmentSource::Native(frame) => frame.as_of,
+            AssessmentSource::Compact(record) => record.as_of,
+        }
     }
     pub fn close(&self) -> Option<Fixed> {
-        self.frame.close
+        match self.source {
+            AssessmentSource::Native(frame) => frame.close,
+            AssessmentSource::Compact(record) => record.close,
+        }
     }
     pub fn score(&self) -> Option<u32> {
         self.score
     }
     pub fn readiness(&self) -> &ResistanceReadiness {
-        &self.frame.readiness
+        match self.source {
+            AssessmentSource::Native(frame) => &frame.readiness,
+            AssessmentSource::Compact(record) => &record.readiness,
+        }
     }
     pub fn divergence_gate(&self) -> ResistanceGate {
         self.gate
@@ -397,7 +415,10 @@ impl ResistanceAssessment<'_> {
         params: &ResistanceParams,
     ) -> Result<(), ResistanceError> {
         params.validate()?;
-        let prepared = &self.frame.params;
+        let prepared = match self.source {
+            AssessmentSource::Native(frame) => &frame.params,
+            AssessmentSource::Compact(record) => &record.binding.producer,
+        };
         if self.identity() != identity
             || params.approach_distance_pct != self.query.approach_distance_pct
             || params.require_divergence != self.query.require_divergence
@@ -424,20 +445,24 @@ impl ResistanceAssessment<'_> {
 
     /// Explicit caller-owned evidence. At most the producer's evidence budget;
     /// ordinary threshold/cooldown consumers never need this allocation.
+    /// Compact assessments deliberately cannot recreate the discarded evidence.
     pub fn materialize(
         &self,
         params: &ResistanceParams,
     ) -> Result<ResistanceFrame, ResistanceError> {
         self.validate_for(self.identity(), params)?;
+        let AssessmentSource::Native(frame) = self.source else {
+            return Err(ResistanceError::IncompatibleFeatures);
+        };
         let mut rays = Vec::new();
         let mut imbalances = Vec::new();
         if let Some(close) = self.close() {
-            for ray in &self.frame.rays {
+            for ray in &frame.rays {
                 if in_band(ray.ray.price, close, self.query.approach_distance_pct)? {
                     rays.push(ray.clone());
                 }
             }
-            for root in &self.frame.imbalances {
+            for root in &frame.imbalances {
                 let mut parts = Vec::new();
                 for part in &root.parts {
                     if part_in_band(
@@ -466,9 +491,9 @@ impl ResistanceAssessment<'_> {
         Ok(ResistanceFrame {
             identity: self.identity().clone(),
             params: params.clone().normalize(),
-            version: self.frame.version,
-            pivot_version: self.frame.pivot_version,
-            imbalance_version: self.frame.imbalance_version,
+            version: frame.version,
+            pivot_version: frame.pivot_version,
+            imbalance_version: frame.imbalance_version,
             divergence_version: params.require_divergence.then_some(2),
             as_of: self.as_of(),
             close: self.close(),
@@ -478,12 +503,412 @@ impl ResistanceAssessment<'_> {
             rays,
             imbalances,
             divergences: if params.require_divergence {
-                self.frame.divergences.clone()
+                frame.divergences.clone()
             } else {
                 Vec::new()
             },
         })
     }
+}
+
+const COMPACT_COMMON_BYTES: usize = 36;
+const COMPACT_QUERY_BYTES: usize = 6;
+const COMPACT_METADATA_BYTES: usize = 16 * 1024;
+const COMPACT_MAX_QUERIES: usize = 256;
+
+#[derive(Debug)]
+struct CompactBinding {
+    context: [u8; 32],
+    identity: Identity,
+    producer: ResistanceParams,
+    limits: ResistanceLimits,
+    through: i64,
+    queries: Vec<ResistanceFeatureQuery>,
+    rows: usize,
+    row_bytes: usize,
+}
+impl CompactBinding {
+    fn hash(&self) -> [u8; 32] {
+        let mut hash = Sha256::new();
+        hash.update(b"resistance-native-compact-assessments-v1");
+        hash.update(self.context);
+        // All fields have validated bounded sizes before this temporary encoding.
+        hash.update(
+            serde_json::to_vec(&(&self.identity, &self.producer, self.limits, self.through))
+                .expect("serializable native binding"),
+        );
+        hash.update((self.queries.len() as u64).to_le_bytes());
+        for query in &self.queries {
+            hash.update(query.approach_distance_pct.units().to_le_bytes());
+            hash.update([u8::from(query.require_divergence)]);
+        }
+        hash.finalize().into()
+    }
+    fn hasher(&self) -> Sha256 {
+        let mut hash = Sha256::new();
+        hash.update(self.hash());
+        hash.update(((self.rows * self.row_bytes) as u64).to_le_bytes());
+        hash
+    }
+    fn metadata_bytes(&self) -> usize {
+        size_of::<Self>()
+            + size_of::<ResistanceCompactRecording>()
+            + size_of::<ResistanceCompactSeal>()
+            + self.queries.capacity() * size_of::<ResistanceFeatureQuery>()
+            + [
+                &self.identity.venue,
+                &self.identity.instrument,
+                &self.identity.source,
+                &self.identity.snapshot,
+            ]
+            .iter()
+            .map(|s| s.capacity())
+            .sum::<usize>()
+            + self.producer.imbalance_timeframes.capacity() * size_of::<String>()
+            + self
+                .producer
+                .imbalance_timeframes
+                .iter()
+                .map(String::capacity)
+                .sum::<usize>()
+            + self.producer.divergence_timeframes.capacity() * size_of::<Timeframe>()
+    }
+}
+
+/// A core-minted, operation-owned recorder, not an arbitrary scalar constructor.
+/// The caller owns staging bytes and must discard them on cancellation/error.
+/// No frames, evidence or row history are retained here. Any write error poisons
+/// the recorder; only complete canonical-origin coverage can produce a seal.
+#[derive(Debug)]
+pub struct ResistanceCompactRecording {
+    binding: CompactBinding,
+    hash: Sha256,
+    written: usize,
+    failed: bool,
+}
+impl ResistanceCompactRecording {
+    pub fn rows(&self) -> usize {
+        self.binding.rows
+    }
+    pub fn row_bytes(&self) -> usize {
+        self.binding.row_bytes
+    }
+    pub fn retained_capacity_bytes(&self) -> usize {
+        self.binding.metadata_bytes()
+    }
+
+    pub fn write(
+        &mut self,
+        frame: &ResistancePreparedFrame,
+        row: &mut [u8],
+    ) -> Result<(), ResistanceError> {
+        if self.failed {
+            return Err(ResistanceError::InvalidFeatures);
+        }
+        let result = self.write_inner(frame, row);
+        if result.is_err() {
+            self.failed = true;
+        }
+        result
+    }
+    fn write_inner(
+        &mut self,
+        frame: &ResistancePreparedFrame,
+        row: &mut [u8],
+    ) -> Result<(), ResistanceError> {
+        let expected = self
+            .binding
+            .identity
+            .canonical_start
+            .checked_add(
+                ((self.written + 1) as i64)
+                    .checked_mul(60)
+                    .ok_or(Error::TimestampOverflow)?,
+            )
+            .ok_or(Error::TimestampOverflow)?;
+        let native = frame.frame();
+        if self.written >= self.binding.rows
+            || row.len() != self.binding.row_bytes
+            || native.as_of != expected
+            || native.identity != self.binding.identity
+            || native.params != self.binding.producer
+        {
+            return Err(ResistanceError::IncompatibleFeatures);
+        }
+        row.fill(0);
+        if let Some(close) = native.close {
+            row[0] = 1;
+            row[1..17].copy_from_slice(&close.units().to_le_bytes());
+        }
+        match native.readiness {
+            ResistanceReadiness::Ready => {}
+            ResistanceReadiness::Warmup { pivot, imbalance } => {
+                row[17] = 1;
+                compact_write_quality(pivot, &mut row[18..27]);
+                compact_write_quality(imbalance, &mut row[27..36]);
+            }
+            ResistanceReadiness::HistoricalGap { from_at } => {
+                row[17] = 2;
+                row[18..26].copy_from_slice(&from_at.to_le_bytes());
+            }
+        }
+        for (index, query) in self.binding.queries.iter().copied().enumerate() {
+            let assessment = frame.assess(query)?;
+            let at = COMPACT_COMMON_BYTES + index * COMPACT_QUERY_BYTES;
+            if let Some(score) = assessment.score() {
+                row[at] = 1;
+                row[at + 1..at + 5].copy_from_slice(&score.to_le_bytes());
+            }
+            row[at + 5] = match assessment.divergence_gate() {
+                ResistanceGate::Bypassed => 0,
+                ResistanceGate::Passed => 1,
+                ResistanceGate::NotMatched => 2,
+                ResistanceGate::Unavailable => 3,
+            };
+        }
+        self.hash.update(row);
+        self.written += 1;
+        Ok(())
+    }
+    pub fn finish(self) -> Result<ResistanceCompactSeal, ResistanceError> {
+        if self.failed || self.written != self.binding.rows {
+            return Err(ResistanceError::InvalidFeatures);
+        }
+        Ok(ResistanceCompactSeal {
+            binding: self.binding,
+            digest: self.hash.finalize().into(),
+        })
+    }
+}
+
+/// Opaque proof of native-produced bytes. Neither this seal nor any assessment
+/// implements Deserialize or has a public field/scalar constructor. SHA-256
+/// binds every byte and scope field; immutable reader borrows prevent later
+/// mutation. As with native assessments, the input adapter attests source HLC.
+/// This is not persistence, an authentication protocol or a public import API.
+#[derive(Debug)]
+pub struct ResistanceCompactSeal {
+    binding: CompactBinding,
+    digest: [u8; 32],
+}
+impl ResistanceCompactSeal {
+    pub fn retained_capacity_bytes(&self) -> usize {
+        self.binding.metadata_bytes()
+    }
+    pub fn digest(&self) -> [u8; 32] {
+        self.digest
+    }
+    pub fn validate_for(
+        &self,
+        context: [u8; 32],
+        identity: &Identity,
+        producer: &ResistanceParams,
+        limits: ResistanceLimits,
+        through: i64,
+        queries: &[ResistanceFeatureQuery],
+    ) -> Result<(), ResistanceError> {
+        producer.validate()?;
+        if context != self.binding.context
+            || identity != &self.binding.identity
+            || producer.clone().normalize() != self.binding.producer
+            || limits != self.binding.limits
+            || through != self.binding.through
+            || queries.iter().any(|q| !self.binding.queries.contains(q))
+        {
+            return Err(ResistanceError::IncompatibleFeatures);
+        }
+        Ok(())
+    }
+    /// Validate once, then borrow immutable bytes for all row/query views.
+    ///
+    /// ```compile_fail
+    /// use setups_indicators::{Identity, ResistanceCore, ResistanceParams, ResistanceLimits, ResistanceFeatureQuery, Timeframe};
+    /// let id = Identity { venue: "v".into(), instrument: "i".into(), source: "s".into(), snapshot: "x".into(), timeframe: Timeframe::MINUTE, canonical_start: 0 };
+    /// let core = ResistanceCore::new(id, ResistanceParams::default(), ResistanceLimits::default()).unwrap();
+    /// let q = ResistanceFeatureQuery { approach_distance_pct: "1".parse().unwrap(), require_divergence: true };
+    /// let seal = core.compact_recording([0; 32], 60, &[q], 32768).unwrap().finish().unwrap();
+    /// fn deserialize<T: serde::de::DeserializeOwned>(_: &T) {}
+    /// deserialize(&seal);
+    /// ```
+    pub fn open<'a>(
+        &'a self,
+        bytes: &'a [u8],
+    ) -> Result<ResistanceCompactReader<'a>, ResistanceError> {
+        if bytes.len() != self.binding.rows * self.binding.row_bytes {
+            return Err(ResistanceError::InvalidFeatures);
+        }
+        let mut hash = self.binding.hasher();
+        hash.update(bytes);
+        if <[u8; 32]>::from(hash.finalize()) != self.digest {
+            return Err(ResistanceError::InvalidFeatures);
+        }
+        let reader = ResistanceCompactReader {
+            binding: &self.binding,
+            bytes,
+        };
+        for index in 0..self.binding.rows {
+            let record = reader.record(index)?;
+            for slot in 0..self.binding.queries.len() {
+                record.assessment_at(slot)?;
+            }
+        }
+        Ok(reader)
+    }
+}
+
+#[derive(Debug)]
+pub struct ResistanceCompactReader<'a> {
+    binding: &'a CompactBinding,
+    bytes: &'a [u8],
+}
+impl<'a> ResistanceCompactReader<'a> {
+    pub fn record(&self, index: usize) -> Result<ResistanceCompactRecord<'a>, ResistanceError> {
+        if index >= self.binding.rows {
+            return Err(ResistanceError::IncompatibleFeatures);
+        }
+        let at = index * self.binding.row_bytes;
+        let row = &self.bytes[at..at + self.binding.row_bytes];
+        let close = match row[0] {
+            0 if row[1..17].iter().all(|b| *b == 0) => None,
+            1 => Some(Fixed::from_units(i128::from_le_bytes(
+                row[1..17].try_into().expect("fixed slice"),
+            ))?),
+            _ => return Err(ResistanceError::InvalidFeatures),
+        };
+        let readiness = match row[17] {
+            0 if row[18..36].iter().all(|b| *b == 0) => ResistanceReadiness::Ready,
+            1 => ResistanceReadiness::Warmup {
+                pivot: compact_read_quality(&row[18..27])?,
+                imbalance: compact_read_quality(&row[27..36])?,
+            },
+            2 if row[26..36].iter().all(|b| *b == 0) => ResistanceReadiness::HistoricalGap {
+                from_at: i64::from_le_bytes(row[18..26].try_into().expect("fixed slice")),
+            },
+            _ => return Err(ResistanceError::InvalidFeatures),
+        };
+        let as_of = self.binding.identity.canonical_start + (index as i64 + 1) * 60;
+        if close == Some(Fixed::ZERO) {
+            return Err(ResistanceError::InvalidFeatures);
+        }
+        match readiness {
+            ResistanceReadiness::Warmup {
+                pivot: Quality::Ready,
+                imbalance: Quality::Ready,
+            } => return Err(ResistanceError::InvalidFeatures),
+            ResistanceReadiness::HistoricalGap { from_at }
+                if from_at < self.binding.identity.canonical_start
+                    || from_at >= as_of
+                    || from_at % 60 != 0 =>
+            {
+                return Err(ResistanceError::InvalidFeatures);
+            }
+            ResistanceReadiness::Ready | ResistanceReadiness::Warmup { .. } if close.is_none() => {
+                return Err(ResistanceError::InvalidFeatures);
+            }
+            _ => {}
+        }
+        Ok(ResistanceCompactRecord {
+            binding: self.binding,
+            row,
+            as_of,
+            close,
+            readiness,
+        })
+    }
+}
+
+/// One decoded row with borrowed scope/bytes, no evidence allocation or history.
+#[derive(Debug)]
+pub struct ResistanceCompactRecord<'a> {
+    binding: &'a CompactBinding,
+    row: &'a [u8],
+    as_of: i64,
+    close: Option<Fixed>,
+    readiness: ResistanceReadiness,
+}
+impl ResistanceCompactRecord<'_> {
+    pub fn assess(
+        &self,
+        query: ResistanceFeatureQuery,
+    ) -> Result<ResistanceAssessment<'_>, ResistanceError> {
+        let slot = self
+            .binding
+            .queries
+            .iter()
+            .position(|q| *q == query)
+            .ok_or(ResistanceError::IncompatibleFeatures)?;
+        self.assessment_at(slot)
+    }
+    fn assessment_at(&self, slot: usize) -> Result<ResistanceAssessment<'_>, ResistanceError> {
+        let query = self.binding.queries[slot];
+        let at = COMPACT_COMMON_BYTES + slot * COMPACT_QUERY_BYTES;
+        let score = match self.row[at] {
+            0 if self.row[at + 1..at + 5].iter().all(|b| *b == 0) => None,
+            1 => Some(u32::from_le_bytes(
+                self.row[at + 1..at + 5].try_into().expect("fixed slice"),
+            )),
+            _ => return Err(ResistanceError::InvalidFeatures),
+        };
+        let gate = match self.row[at + 5] {
+            0 => ResistanceGate::Bypassed,
+            1 => ResistanceGate::Passed,
+            2 => ResistanceGate::NotMatched,
+            3 => ResistanceGate::Unavailable,
+            _ => return Err(ResistanceError::InvalidFeatures),
+        };
+        if (self.readiness == ResistanceReadiness::Ready) != score.is_some()
+            || (!query.require_divergence && gate != ResistanceGate::Bypassed)
+            || (query.require_divergence
+                && (gate == ResistanceGate::Bypassed
+                    || (matches!(self.readiness, ResistanceReadiness::HistoricalGap { .. })
+                        && gate != ResistanceGate::Unavailable)))
+        {
+            return Err(ResistanceError::InvalidFeatures);
+        }
+        Ok(ResistanceAssessment {
+            source: AssessmentSource::Compact(self),
+            query,
+            score,
+            gate,
+        })
+    }
+}
+
+fn compact_write_quality(quality: Quality, out: &mut [u8]) {
+    match quality {
+        Quality::Ready => {}
+        Quality::Warmup { observed, required } => {
+            out[0] = 1;
+            out[1..5].copy_from_slice(&observed.to_le_bytes());
+            out[5..9].copy_from_slice(&required.to_le_bytes());
+        }
+        Quality::Unavailable(reason) => {
+            out[0] = match reason {
+                crate::GapReason::Missing => 2,
+                crate::GapReason::Incomplete => 3,
+                crate::GapReason::SourceUnavailable => 4,
+            }
+        }
+    }
+}
+fn compact_read_quality(bytes: &[u8]) -> Result<Quality, ResistanceError> {
+    Ok(match bytes[0] {
+        0 if bytes[1..].iter().all(|b| *b == 0) => Quality::Ready,
+        1 => {
+            let observed = u32::from_le_bytes(bytes[1..5].try_into().expect("fixed slice"));
+            let required = u32::from_le_bytes(bytes[5..9].try_into().expect("fixed slice"));
+            if required == 0 || observed >= required {
+                return Err(ResistanceError::InvalidFeatures);
+            }
+            Quality::Warmup { observed, required }
+        }
+        2..=4 if bytes[1..].iter().all(|b| *b == 0) => Quality::Unavailable(match bytes[0] {
+            2 => crate::GapReason::Missing,
+            3 => crate::GapReason::Incomplete,
+            _ => crate::GapReason::SourceUnavailable,
+        }),
+        _ => return Err(ResistanceError::InvalidFeatures),
+    })
 }
 
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Serialize, Deserialize)]
@@ -517,6 +942,85 @@ pub struct ResistanceCore {
     running: Option<Running>,
 }
 impl ResistanceCore {
+    /// Mint a bounded recorder before this core's first minute. The allowance
+    /// covers canonical payload plus conservative 16 KiB metadata, not core
+    /// state or extra caller buffer capacity. Publication/cancellation belongs
+    /// to the operation owner; partial staging bytes carry no replay authority.
+    /// `context` binds the owner's frozen source/options/bootstrap manifest;
+    /// its truthfulness remains the input adapter's responsibility.
+    ///
+    /// ```compile_fail
+    /// use setups_indicators::{Identity, ResistanceCore, ResistanceParams, ResistanceLimits, ResistanceFeatureQuery, Timeframe};
+    /// let id = Identity { venue: "v".into(), instrument: "i".into(), source: "s".into(), snapshot: "x".into(), timeframe: Timeframe::MINUTE, canonical_start: 0 };
+    /// let core = ResistanceCore::new(id, ResistanceParams::default(), ResistanceLimits::default()).unwrap();
+    /// let query = ResistanceFeatureQuery { approach_distance_pct: "1".parse().unwrap(), require_divergence: true };
+    /// let recording = core.compact_recording([0; 32], 60, &[query], 32768).unwrap();
+    /// fn deserialize<T: serde::de::DeserializeOwned>(_: &T) {}
+    /// deserialize(&recording);
+    /// ```
+    pub fn compact_recording(
+        &self,
+        context: [u8; 32],
+        through: i64,
+        queries: &[ResistanceFeatureQuery],
+        max_retained_bytes: usize,
+    ) -> Result<ResistanceCompactRecording, ResistanceError> {
+        let span = through
+            .checked_sub(self.identity.canonical_start)
+            .ok_or(Error::TimestampOverflow)?;
+        if self.next_open_at != self.identity.canonical_start
+            || self.failure.is_some()
+            || span <= 0
+            || span % 60 != 0
+            || queries.is_empty()
+            || queries.len() > COMPACT_MAX_QUERIES
+        {
+            return Err(ResistanceError::IncompatibleFeatures);
+        }
+        for (index, query) in queries.iter().enumerate() {
+            if queries[..index].contains(query)
+                || query.approach_distance_pct > self.params.approach_distance_pct
+                || (query.require_divergence && !self.params.require_divergence)
+            {
+                return Err(ResistanceError::IncompatibleFeatures);
+            }
+        }
+        let rows = usize::try_from(span / 60).map_err(|_| Error::ArithmeticOverflow)?;
+        let row_bytes = COMPACT_COMMON_BYTES + COMPACT_QUERY_BYTES * queries.len();
+        let required = rows
+            .checked_mul(row_bytes)
+            .and_then(|n| n.checked_add(COMPACT_METADATA_BYTES))
+            .ok_or(Error::ArithmeticOverflow)?;
+        if required > max_retained_bytes {
+            return Err(ResistanceError::ResourceLimit {
+                required,
+                allowed: max_retained_bytes,
+            });
+        }
+        let binding = CompactBinding {
+            context,
+            identity: self.identity.clone(),
+            producer: self.params.clone(),
+            limits: self.limits,
+            through,
+            queries: queries.to_vec(),
+            rows,
+            row_bytes,
+        };
+        if binding.metadata_bytes() > COMPACT_METADATA_BYTES {
+            return Err(ResistanceError::ResourceLimit {
+                required: binding.metadata_bytes(),
+                allowed: COMPACT_METADATA_BYTES,
+            });
+        }
+        let hash = binding.hasher();
+        Ok(ResistanceCompactRecording {
+            binding,
+            hash,
+            written: 0,
+            failed: false,
+        })
+    }
     pub fn new(
         identity: Identity,
         params: ResistanceParams,
@@ -1364,6 +1868,473 @@ mod assessment_metadata_tests {
                 "{field}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod compact_assessment_tests {
+    use super::*;
+
+    fn core() -> ResistanceCore {
+        ResistanceCore::new(
+            Identity {
+                venue: "v".into(),
+                instrument: "i".into(),
+                source: "s".into(),
+                snapshot: "frozen".into(),
+                timeframe: Timeframe::MINUTE,
+                canonical_start: 0,
+            },
+            ResistanceParams {
+                approach_distance_pct: "150".parse().unwrap(),
+                pivot: PivotParams {
+                    left_minutes: 1,
+                    right_minutes: 1,
+                },
+                pivot_confirmation_minutes: 1,
+                imbalance_timeframes: vec!["2h".into(), "15m".into()],
+                divergence_timeframes: vec![
+                    Timeframe::Fixed {
+                        seconds: 120,
+                        alignment_offset_seconds: 0,
+                    },
+                    Timeframe::MINUTE,
+                ],
+                divergence: DivergenceParams {
+                    length: 3,
+                    left_bars: 1,
+                    right_bars: 1,
+                    max_lag: 0,
+                    max_distance: 20,
+                    min_multiplicity: 1,
+                },
+                ..Default::default()
+            },
+            ResistanceLimits::default(),
+        )
+        .unwrap()
+    }
+    fn queries() -> [ResistanceFeatureQuery; 4] {
+        [(100, false), (150, false), (100, true), (150, true)].map(|(band, require_divergence)| {
+            ResistanceFeatureQuery {
+                approach_distance_pct: band.to_string().parse().unwrap(),
+                require_divergence,
+            }
+        })
+    }
+    fn hlc(index: usize) -> ResistanceHlc {
+        let close = 80 + index % 17;
+        ResistanceHlc {
+            high: (close + 3).to_string().parse().unwrap(),
+            low: (close - 3).to_string().parse().unwrap(),
+            close: close.to_string().parse().unwrap(),
+        }
+    }
+    fn single() -> (ResistanceCompactSeal, Vec<u8>) {
+        let mut core = core();
+        let mut recording = core
+            .compact_recording([7; 32], 60, &queries(), 32768)
+            .unwrap();
+        let mut bytes = vec![0; recording.row_bytes()];
+        recording
+            .write(&core.step_shared(0, Some(hlc(0))).unwrap(), &mut bytes)
+            .unwrap();
+        (recording.finish().unwrap(), bytes)
+    }
+    fn rehash(seal: &mut ResistanceCompactSeal, bytes: &[u8]) {
+        let mut hash = seal.binding.hasher();
+        hash.update(bytes);
+        seal.digest = hash.finalize().into();
+    }
+
+    #[test]
+    fn compact_native_parity_ready_warmup_gap_all_queries_and_normalization() {
+        let mut core = core();
+        let params = core.params().clone();
+        let identity = core.identity().clone();
+        let limits = core.limits;
+        let queries = queries();
+        let rows = 420;
+        let through = rows as i64 * 60;
+        let mut recording = core
+            .compact_recording([7; 32], through, &queries, 128 * 1024)
+            .unwrap();
+        assert_eq!(recording.row_bytes(), 60);
+        assert_eq!(recording.rows(), rows);
+        let metadata = recording.retained_capacity_bytes();
+        assert!(metadata <= COMPACT_METADATA_BYTES);
+        let mut bytes = vec![0; recording.rows() * recording.row_bytes()];
+        let mut expected = Vec::new();
+        for index in 0..rows {
+            let frame = core
+                .step_shared(index as i64 * 60, (index != 400).then(|| hlc(index)))
+                .unwrap();
+            let values = queries.map(|query| {
+                let assessment = frame.assess(query).unwrap();
+                (assessment.score(), assessment.divergence_gate())
+            });
+            expected.push((
+                frame.frame().as_of,
+                frame.frame().close,
+                frame.frame().readiness.clone(),
+                values,
+            ));
+            recording
+                .write(&frame, &mut bytes[index * 60..(index + 1) * 60])
+                .unwrap();
+            assert_eq!(recording.retained_capacity_bytes(), metadata);
+        }
+        let seal = recording.finish().unwrap();
+        drop(core);
+        let mut permuted = params.clone();
+        permuted.imbalance_timeframes.reverse();
+        permuted.divergence_timeframes.reverse();
+        seal.validate_for([7; 32], &identity, &permuted, limits, through, &queries)
+            .unwrap();
+        let reader = seal.open(&bytes).unwrap();
+        let mut warmup = false;
+        let mut ready = false;
+        let mut gap_absent = false;
+        let mut gap_present = false;
+        let mut gate_unavailable = false;
+        let mut gate_known = false;
+        for (index, (as_of, close, readiness, values)) in expected.iter().enumerate() {
+            let record = reader.record(index).unwrap();
+            for (slot, query) in queries.iter().copied().enumerate() {
+                let assessment = record.assess(query).unwrap();
+                assert_eq!(assessment.identity(), &identity);
+                assert_eq!(assessment.as_of(), *as_of);
+                assert_eq!(assessment.close(), *close);
+                assert_eq!(assessment.readiness(), readiness);
+                assert_eq!(
+                    (assessment.score(), assessment.divergence_gate()),
+                    values[slot]
+                );
+                let mut candidate = permuted.clone();
+                candidate.approach_distance_pct = query.approach_distance_pct;
+                candidate.require_divergence = query.require_divergence;
+                if !query.require_divergence {
+                    candidate.divergence.length = 9;
+                    candidate.divergence_timeframes = vec![Timeframe::UtcCalendarMonth];
+                }
+                assessment.validate_for(&identity, &candidate).unwrap();
+                assert!(matches!(
+                    assessment.materialize(&candidate),
+                    Err(ResistanceError::IncompatibleFeatures)
+                ));
+                gate_unavailable |= query.require_divergence
+                    && assessment.divergence_gate() == ResistanceGate::Unavailable;
+                gate_known |= query.require_divergence
+                    && assessment.divergence_gate() == ResistanceGate::NotMatched;
+                let mut wrong = candidate;
+                wrong.pivot_confirmation_minutes += 1;
+                assert!(assessment.validate_for(&identity, &wrong).is_err());
+            }
+            warmup |= matches!(readiness, ResistanceReadiness::Warmup { .. });
+            ready |= *readiness == ResistanceReadiness::Ready;
+            gap_absent |=
+                matches!(readiness, ResistanceReadiness::HistoricalGap { .. }) && close.is_none();
+            gap_present |=
+                matches!(readiness, ResistanceReadiness::HistoricalGap { .. }) && close.is_some();
+        }
+        assert!(warmup && ready && gap_absent && gap_present && gate_unavailable && gate_known);
+        assert!(reader.record(rows).is_err());
+        assert!(
+            reader
+                .record(0)
+                .unwrap()
+                .assess(ResistanceFeatureQuery {
+                    approach_distance_pct: "75".parse().unwrap(),
+                    require_divergence: false
+                })
+                .is_err()
+        );
+        assert!(!std::mem::needs_drop::<ResistanceCompactReader<'_>>());
+        assert!(!std::mem::needs_drop::<ResistanceCompactRecord<'_>>());
+        assert!(size_of::<ResistanceAssessment<'_>>() <= 128);
+    }
+
+    #[test]
+    fn compact_scope_and_byte_tampering_fail_closed() {
+        let core = core();
+        let (seal, bytes) = single();
+        let queries = queries();
+        seal.validate_for(
+            [7; 32],
+            core.identity(),
+            core.params(),
+            core.limits,
+            60,
+            &queries,
+        )
+        .unwrap();
+        let mut identity = core.identity().clone();
+        identity.snapshot.push('x');
+        assert!(
+            seal.validate_for([7; 32], &identity, core.params(), core.limits, 60, &queries)
+                .is_err()
+        );
+        let mut params = core.params().clone();
+        params.divergence.length += 1;
+        assert!(
+            seal.validate_for([7; 32], core.identity(), &params, core.limits, 60, &queries)
+                .is_err()
+        );
+        let mut limits = core.limits;
+        limits.max_evidence_items += 1;
+        assert!(
+            seal.validate_for(
+                [7; 32],
+                core.identity(),
+                core.params(),
+                limits,
+                60,
+                &queries
+            )
+            .is_err()
+        );
+        assert!(
+            seal.validate_for(
+                [7; 32],
+                core.identity(),
+                core.params(),
+                core.limits,
+                120,
+                &queries
+            )
+            .is_err()
+        );
+        assert!(
+            seal.validate_for(
+                [8; 32],
+                core.identity(),
+                core.params(),
+                core.limits,
+                60,
+                &queries
+            )
+            .is_err()
+        );
+        assert!(
+            seal.validate_for(
+                [7; 32],
+                core.identity(),
+                core.params(),
+                core.limits,
+                60,
+                &[ResistanceFeatureQuery {
+                    approach_distance_pct: "75".parse().unwrap(),
+                    require_divergence: false
+                }]
+            )
+            .is_err()
+        );
+        for at in 0..bytes.len() {
+            let mut altered = bytes.clone();
+            altered[at] ^= 1;
+            assert!(seal.open(&altered).is_err(), "byte {at}");
+        }
+        assert!(seal.open(&bytes[..bytes.len() - 1]).is_err());
+        let mut longer = bytes.clone();
+        longer.push(0);
+        assert!(seal.open(&longer).is_err());
+        let (mut other, _) = single();
+        other.binding.limits.max_evidence_items += 1;
+        assert!(other.open(&bytes).is_err());
+    }
+
+    #[test]
+    fn compact_decoder_rejects_malformed_rows_even_with_private_test_only_rehash() {
+        for case in 0..12 {
+            let (mut seal, mut bytes) = single();
+            match case {
+                0 => bytes[0] = 2,
+                1 => bytes[1..17].fill(0),
+                2 => {
+                    bytes[0] = 0;
+                    bytes[1..17].fill(0);
+                }
+                3 => bytes[17] = 9,
+                4 => bytes[18] = 8,
+                5 => bytes[23..27].fill(0),
+                6 => {
+                    bytes[17] = 2;
+                    bytes[18..36].fill(0);
+                    bytes[18..26].copy_from_slice(&60_i64.to_le_bytes());
+                }
+                7 => bytes[COMPACT_COMMON_BYTES] = 2,
+                8 => bytes[COMPACT_COMMON_BYTES + 1] = 1,
+                9 => bytes[COMPACT_COMMON_BYTES + 5] = 3,
+                10 => bytes[COMPACT_COMMON_BYTES + 2 * COMPACT_QUERY_BYTES + 5] = 0,
+                _ => {
+                    bytes[COMPACT_COMMON_BYTES] = 1;
+                }
+            }
+            rehash(&mut seal, &bytes);
+            assert!(seal.open(&bytes).is_err(), "malformed case {case}");
+        }
+        for reason in [
+            crate::GapReason::Missing,
+            crate::GapReason::Incomplete,
+            crate::GapReason::SourceUnavailable,
+        ] {
+            let mut quality = [0; 9];
+            compact_write_quality(Quality::Unavailable(reason), &mut quality);
+            assert_eq!(
+                compact_read_quality(&quality).unwrap(),
+                Quality::Unavailable(reason)
+            );
+        }
+    }
+
+    #[test]
+    fn compact_budget_contiguity_poison_incomplete_and_drop_are_bounded() {
+        let mut core = core();
+        let queries = queries();
+        assert!(matches!(
+            core.compact_recording([7; 32], 60, &queries, COMPACT_METADATA_BYTES + 59),
+            Err(ResistanceError::ResourceLimit { .. })
+        ));
+        assert!(core.compact_recording([7; 32], 0, &queries, 32768).is_err());
+        assert!(
+            core.compact_recording([7; 32], 61, &queries, 32768)
+                .is_err()
+        );
+        assert!(core.compact_recording([7; 32], 60, &[], 32768).is_err());
+        assert!(
+            core.compact_recording([7; 32], 60, &[queries[0], queries[0]], 32768)
+                .is_err()
+        );
+        let oversized = ResistanceFeatureQuery {
+            approach_distance_pct: "151".parse().unwrap(),
+            require_divergence: true,
+        };
+        assert!(
+            core.compact_recording([7; 32], 60, &[oversized], 32768)
+                .is_err()
+        );
+        assert!(
+            core.compact_recording(
+                [7; 32],
+                60,
+                &vec![queries[0]; COMPACT_MAX_QUERIES + 1],
+                32768
+            )
+            .is_err()
+        );
+        let many_queries = (0..COMPACT_MAX_QUERIES)
+            .map(|i| ResistanceFeatureQuery {
+                approach_distance_pct: Fixed::from_units(i as i128).unwrap(),
+                require_divergence: false,
+            })
+            .collect::<Vec<_>>();
+        assert!(
+            core.compact_recording([7; 32], i64::MAX - i64::MAX % 60, &many_queries, usize::MAX)
+                .is_err()
+        );
+        let mut recording = core
+            .compact_recording([7; 32], 120, &queries, 32768)
+            .unwrap();
+        let mut row = vec![0; recording.row_bytes()];
+        let first = core.step_shared(0, Some(hlc(0))).unwrap();
+        recording.write(&first, &mut row).unwrap();
+        assert!(recording.finish().is_err());
+        assert!(
+            core.compact_recording([7; 32], 120, &queries, 32768)
+                .is_err()
+        );
+        let mut fresh = self::core();
+        let mut recording = fresh
+            .compact_recording([7; 32], 120, &queries, 32768)
+            .unwrap();
+        let jumped = fresh.step_shared(60, Some(hlc(1))).unwrap();
+        assert!(recording.write(&jumped, &mut row).is_err());
+        assert!(recording.finish().is_err());
+        for _ in 0..32 {
+            let (seal, bytes) = single();
+            assert!(seal.retained_capacity_bytes() <= COMPACT_METADATA_BYTES);
+            assert_eq!(bytes.len(), 60);
+            let reader = seal.open(&bytes).unwrap();
+            assert!(reader.record(0).is_ok());
+        }
+    }
+
+    #[test]
+    fn compact_write_errors_poison_and_no_partial_capability_is_published() {
+        for case in 0..4 {
+            let mut producer = core();
+            let mut recording = producer
+                .compact_recording([7; 32], 60, &queries(), 32768)
+                .unwrap();
+            let mut frame = producer.step_shared(0, Some(hlc(0))).unwrap();
+            let mut row = vec![0; recording.row_bytes()];
+            match case {
+                0 => {
+                    row.pop();
+                }
+                1 => frame.frame.identity.snapshot.push('x'),
+                2 => frame.frame.params.pivot_confirmation_minutes += 1,
+                _ => frame.frame.version = 2,
+            }
+            assert!(recording.write(&frame, &mut row).is_err());
+            assert!(recording.finish().is_err());
+        }
+        let producer = core();
+        let recording = producer
+            .compact_recording([7; 32], 60, &queries(), 32768)
+            .unwrap();
+        drop(recording); // Cancellation is dropping staging state, not publishing it.
+        assert!(
+            producer
+                .compact_recording([7; 32], 60, &queries(), 32768)
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn compact_native_validation_inactive_divergence_and_wrong_queries_agree() {
+        let mut core = core();
+        let query = queries()[0];
+        let mut recording = core
+            .compact_recording([7; 32], 60, &[query], 32768)
+            .unwrap();
+        let frame = core.step_shared(0, Some(hlc(0))).unwrap();
+        let native = frame.assess(query).unwrap();
+        let mut bytes = vec![0; recording.row_bytes()];
+        recording.write(&frame, &mut bytes).unwrap();
+        let seal = recording.finish().unwrap();
+        let reader = seal.open(&bytes).unwrap();
+        let record = reader.record(0).unwrap();
+        let compact = record.assess(query).unwrap();
+        for case in 0..7 {
+            let mut params = core.params().clone();
+            params.approach_distance_pct = query.approach_distance_pct;
+            params.require_divergence = false;
+            match case {
+                0 => params.imbalance_timeframes.reverse(),
+                1 => params.divergence_timeframes = vec![Timeframe::UtcCalendarMonth],
+                2 => params.divergence.length += 1,
+                3 => params.require_divergence = true,
+                4 => params.approach_distance_pct = "99".parse().unwrap(),
+                5 => params.pivot.left_minutes += 1,
+                _ => params.imbalance_timeframes.push("15m".into()),
+            }
+            assert_eq!(
+                native.validate_for(core.identity(), &params),
+                compact.validate_for(core.identity(), &params),
+                "case {case}"
+            );
+        }
+        assert!(
+            native
+                .materialize(&{
+                    let mut p = core.params().clone();
+                    p.require_divergence = false;
+                    p.approach_distance_pct = query.approach_distance_pct;
+                    p
+                })
+                .is_ok()
+        );
     }
 }
 

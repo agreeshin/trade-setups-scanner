@@ -27,6 +27,7 @@ pub use resistance::{ResistanceCore, ResistanceParams, ResistanceLimits, Resista
     ResistanceFrame, ResistanceReadiness, ResistanceGate, ResistanceError,
     ResistanceRayEvidence, ResistanceImbalanceEvidence, ResistanceImbalancePart, ResistanceDivergenceEvidence};
 pub use resistance::{ResistancePreparedFrame, ResistanceFeatureQuery, ResistanceAssessment};
+pub use resistance::{ResistanceCompactRecording, ResistanceCompactSeal, ResistanceCompactReader, ResistanceCompactRecord};
 pub use resistance::{ResistanceArchiveBinding, ResistanceArchiveError, ResistanceArchiveLimits,
     ResistanceArchiveReader, ResistanceArchiveResource, ResistanceArchiveSeal, ResistanceArchiveWriter};
 pub use rsi::{RsiFrame, RsiInput, RsiParams, RsiWilder};

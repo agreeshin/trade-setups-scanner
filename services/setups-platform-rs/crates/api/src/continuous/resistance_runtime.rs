@@ -434,8 +434,8 @@ async fn run_with_handoff_policy(
                 .await?;
             checkpoint = Some(bytes);
         }
-        let mut archives =
-            core::ResistanceOperationArchives::new(&admitted.archive_root, admitted.archive_limits)
+        let mut store =
+            core::ResistanceCompactStudyStore::new(core::ResistanceCompactStoreLimits::default())
                 .map_err(|e| engine(e.into()))?;
         loop {
             check_shutdown(shutdown)?;
@@ -454,10 +454,10 @@ async fn run_with_handoff_policy(
                     })
                     .transpose()
                     .map_err(engine)?;
-                let mut evaluator = core::ResistanceArchivedStudyEvaluator {
+                let mut evaluator = core::ResistanceCompactStudyEvaluator {
                     input: &cpu_input,
                     limits: &limits.study.research,
-                    archives,
+                    store,
                 };
                 let mut progress = core::ResistanceNativeStudyProgress::default();
                 let exit = core::run_resistance_study_with_evaluator_and_policy(
@@ -479,10 +479,10 @@ async fn run_with_handoff_policy(
                     }
                     core::ResistanceNativeStudyExit::Finished(outcome) => Ok(outcome),
                 };
-                Ok((exit, evaluator.archives, progress))
+                Ok((exit, evaluator.store, progress))
             })
             .await?;
-            archives = returned;
+            store = returned;
             match exit {
                 Err(bytes) => {
                     // Payload remains owned until an idempotent ACK; no next
@@ -513,7 +513,7 @@ async fn run_with_handoff_policy(
                     }
                 }
                 Ok(outcome) => {
-                    archives.close().map_err(|e| engine(e.into()))?;
+                    store.close();
                     if outcome.reason == TerminationReason::Cancelled {
                         return Err(interrupted());
                     }
