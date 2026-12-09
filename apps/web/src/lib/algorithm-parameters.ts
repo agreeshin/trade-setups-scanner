@@ -8,6 +8,49 @@ export interface ParameterField {
   optimization?: { enabledByDefault: boolean; values: ParameterValue[]; maxChoices?: number };
 }
 
+export type IndicatorParameterGroupId = "pivot-high-ray" | "imbalance" | "rsi-divergence";
+export interface IndicatorParameterGroup { id: IndicatorParameterGroupId; title: string; fields: ParameterField[] }
+
+const indicatorGroupDefinitions: { id: IndicatorParameterGroupId; pointer: string; title: string }[] = [
+  { id: "pivot-high-ray", pointer: "pivot", title: "Экстремум" },
+  { id: "imbalance", pointer: "imbalance", title: "Имбаланс" },
+  { id: "rsi-divergence", pointer: "divergence", title: "RSI-дивергенция" },
+];
+const indicatorLabels: Record<string, string> = {
+  length: "Период RSI", leftBars: "Слева, свечей", rightBars: "Справа, свечей",
+  maxLag: "Допуск, свечей", maxDistance: "Макс. расстояние, свечей", minMultiplicity: "Мин. кратность",
+  leftMinutes: "Слева, минут", rightMinutes: "Справа, минут", confirmationMinutes: "Таймфрейм экстремумов",
+  timeframes: "Исходные периоды зон", minWidthPercent: "Минимальная ширина, %",
+};
+export const indicatorParameterLabel = (_id: IndicatorParameterGroupId | "rsi-wilder", parameter: string): string => indicatorLabels[parameter] ?? parameter;
+
+function indicatorGroup(field: ParameterField): IndicatorParameterGroupId | null {
+  if (field.key === "requireDivergence" || field.key === "divergenceTimeframes") return "rsi-divergence";
+  const root = field.pointer?.startsWith("/") ? field.pointer.slice(1).split("/")[0] : undefined;
+  return indicatorGroupDefinitions.find((group) => group.pointer === root)?.id ?? null;
+}
+
+export function algorithmParameterLabel(field: ParameterField): string {
+  const group = indicatorGroup(field);
+  if (group) {
+    if (field.key === "requireDivergence") return "Требовать медвежью RSI-дивергенцию";
+    if (field.key === "divergenceTimeframes") return "Периоды RSI-дивергенции (ANY)";
+    return indicatorParameterLabel(group, field.pointer!.split("/").at(-1)!);
+  }
+  return field.label;
+}
+
+export function algorithmParameterDisplayLabel(field: ParameterField): string {
+  return `${algorithmParameterLabel(field)}${!indicatorGroup(field) && field.unit ? ` (${field.unit})` : ""}`;
+}
+
+export function groupIndicatorParameters(fields: ParameterField[]): { ungrouped: ParameterField[]; groups: IndicatorParameterGroup[] } {
+  return {
+    ungrouped: fields.filter((field) => indicatorGroup(field) === null),
+    groups: indicatorGroupDefinitions.map((group) => ({ id: group.id, title: group.title, fields: fields.filter((field) => indicatorGroup(field) === group.id) })).filter((group) => group.fields.length > 0),
+  };
+}
+
 function parameterPath(field: ParameterField): string[] {
   if (field.pointer !== undefined && !field.pointer.startsWith("/")) throw new Error(`Invalid parameter pointer: ${field.key}`);
   const path = field.pointer === undefined ? [field.key] : field.pointer.slice(1).split("/").map((key) => key.replace(/~1/g, "/").replace(/~0/g, "~"));

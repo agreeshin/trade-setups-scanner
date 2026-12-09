@@ -7,29 +7,38 @@ import { Select } from "../components/ui/select";
 import { InstrumentPicker, type CatalogInstrument } from "./instrument-picker";
 import { ANALYTICS_SEARCH_FIELDS, type DomainDrafts, type ScopeDraft, type SearchField } from "./optimization-form";
 import { localTimezoneLabel, nowOnTodayDateChange, type Algorithm } from "./platform-controls";
-import { formatParameter, unlistedParameters } from "../lib/algorithm-parameters";
+import { algorithmParameterLabel, formatParameter, groupIndicatorParameters, unlistedParameters } from "../lib/algorithm-parameters";
 import { ParameterInput, TimeframeChoices } from "../components/algorithm-parameter-input";
 
 function DomainControls({ fields, value, onChange }: { fields: SearchField[]; value: DomainDrafts; onChange: (next: DomainDrafts) => void }) {
-  return <div className="grid gap-3">{fields.map((field) => {
+  const renderField = (field: SearchField) => {
+    const label = algorithmParameterLabel(field);
     const draft = value[field.key]!;
     const update = (patch: Partial<typeof draft>) => onChange({ ...value, [field.key]: { ...draft, ...patch } });
     return <fieldset key={field.key} className="grid min-w-0 gap-3 rounded-md border border-input p-3 sm:grid-cols-2">
-      <legend className="px-1 font-medium">{field.label}{field.unit ? ` (${field.unit})` : ""}</legend>
-      <Field label={`Baseline: ${field.label}`} hint={field.type === "timeframe_set" ? "Непустой набор различных допустимых TF." : field.type === "boolean" ? "true / false" : field.type === "nullable" ? "null — гейт отключён; 0 — отдельный числовой порог" : `${field.min}..${field.max}${field.type === "integer" ? ", целое" : ", десятичная точка"}`}>
-        {(control) => <ParameterInput {...control} field={field} label={`Baseline: ${field.label}`} value={draft.baseline} onChange={(baseline) => update({ baseline })} />}
+      <legend className="px-1 font-medium">{label}{field.unit && label === field.label ? ` (${field.unit})` : ""}</legend>
+      <Field label={`Baseline: ${label}`} hint={field.type === "timeframe_set" ? "Непустой набор различных допустимых TF." : field.type === "boolean" ? "true / false" : field.type === "nullable" ? "null — гейт отключён; 0 — отдельный числовой порог" : `${field.min}..${field.max}${field.type === "integer" ? ", целое" : ", десятичная точка"}`}>
+        {(control) => <ParameterInput {...control} field={field} label={`Baseline: ${label}`} value={draft.baseline} onChange={(baseline) => update({ baseline })} />}
       </Field>
       <div className="grid gap-2">
-        <label className="flex items-center gap-2 text-sm"><Checkbox checked={draft.search} onCheckedChange={(checked) => update({ search: checked === true })} />Подбирать: {field.label}</label>
+        <label className="flex items-center gap-2 text-sm"><Checkbox checked={draft.search} onCheckedChange={(checked) => update({ search: checked === true })} />Подбирать: {label}</label>
         <fieldset disabled={!draft.search}>
-          <Field label={`Значения: ${field.label}`} hint={`${field.type === "timeframe_set" ? "Каждый набор TF — отдельный вариант" : "Через запятую"}, до ${field.optimization?.maxChoices ?? 256} значений. Выключенный подбор фиксирует baseline.`}>
-            {(control) => field.type === "timeframe_set" ? <TimeframeChoices {...control} field={field} label={`Значения: ${field.label}`} value={draft.values} onChange={(values) => update({ values })} />
+          <Field label={`Значения: ${label}`} hint={`${field.type === "timeframe_set" ? "Каждый набор TF — отдельный вариант" : "Через запятую"}, до ${field.optimization?.maxChoices ?? 256} значений. Выключенный подбор фиксирует baseline.`}>
+            {(control) => field.type === "timeframe_set" ? <TimeframeChoices {...control} field={field} label={`Значения: ${label}`} value={draft.values} onChange={(values) => update({ values })} />
               : <Input {...control} maxLength={8192} value={draft.values} onChange={(event) => update({ values: event.target.value })} />}
           </Field>
         </fieldset>
       </div>
     </fieldset>;
-  })}</div>;
+  };
+  const { ungrouped, groups } = groupIndicatorParameters(fields);
+  return <div className="grid gap-3">
+    {ungrouped.map(renderField)}
+    {groups.map((group) => <section key={group.id} role="group" aria-label={`Настройки индикатора ${group.title}`} className="grid min-w-0 gap-3 rounded-lg border border-input p-3">
+      <h4 className="font-semibold">{group.title}</h4>
+      {group.fields.map(renderField)}
+    </section>)}
+  </div>;
 }
 
 /** Identical metadata/baseline/domain controls for manual and continuous research.

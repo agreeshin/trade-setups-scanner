@@ -20,7 +20,7 @@ import { useContinuousStudy } from "./use-continuous-study";
 import { useAdaptiveProfiles } from "./use-adaptive-profiles";
 import { AdaptiveLive, AdaptiveProfiles, ContinuousControls, ContinuousResearch } from "./continuous-study";
 import { ContinuousHistoryCleanup } from "./continuous-history-cleanup";
-import { getParameter, parameterText, parseParameter, setParameter } from "../lib/algorithm-parameters";
+import { algorithmParameterDisplayLabel, getParameter, groupIndicatorParameters, parameterText, parseParameter, setParameter } from "../lib/algorithm-parameters";
 import { ParameterInput } from "../components/algorithm-parameter-input";
 
 const groups = [
@@ -61,8 +61,13 @@ function AlgorithmForm({ algorithm, optimization, onSaved, onActivity, continuou
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [saved, setSaved] = useState(false);
-  const ungrouped = algorithm.fields.filter((field) => !groups.some((group) => group.keys.includes(field.key)));
+  const indicatorParameters = groupIndicatorParameters(algorithm.fields);
+  const indicatorKeys = new Set(indicatorParameters.groups.flatMap((group) => group.fields.map((field) => field.key)));
+  const ungrouped = indicatorParameters.ungrouped.filter((field) => !groups.some((group) => group.keys.includes(field.key)));
   const fieldGroups = [...groups, ...(ungrouped.length ? [{ title: "Другие параметры", keys: ungrouped.map((field) => field.key) }] : [])];
+  const renderParameter = (field: Algorithm["fields"][number]) => <Field key={field.key} label={algorithmParameterDisplayLabel(field)}>
+    {(control) => <ParameterInput {...control} field={field} numeric label={algorithmParameterDisplayLabel(field)} value={params[field.key] ?? ""} onChange={(value) => { setParams({ ...params, [field.key]: value }); setSaved(false); }} />}
+  </Field>;
   const requestDelete = (study: OptimizationStudyAction) => {
     optimization.clearError(); setDeleteTarget({ id: study.id, status: study.status, ...(study.origin ? { origin: study.origin } : {}), cleanupRevision });
   };
@@ -125,10 +130,12 @@ function AlgorithmForm({ algorithm, optimization, onSaved, onActivity, continuou
     <label className="flex items-center gap-2 text-sm"><Checkbox checked={enabled} onCheckedChange={(checked) => { setEnabled(checked === true); setSaved(false); }} />Включён для live-сканирования</label>
     {fieldGroups.filter((group) => algorithm.fields.some((field) => group.keys.includes(field.key))).map((group) => <fieldset key={group.title} className="grid gap-3 sm:grid-cols-2">
       <legend className="mb-2 font-medium">{group.title}</legend>
-      {algorithm.fields.filter((field) => group.keys.includes(field.key)).map((field) => <Field key={field.key} label={`${field.label}${field.unit ? ` (${field.unit})` : ""}`}>
-        {(control) => <ParameterInput {...control} field={field} numeric label={`${field.label}${field.unit ? ` (${field.unit})` : ""}`} value={params[field.key] ?? ""} onChange={(value) => { setParams({ ...params, [field.key]: value }); setSaved(false); }} />}
-      </Field>)}
+      {algorithm.fields.filter((field) => !indicatorKeys.has(field.key) && group.keys.includes(field.key)).map(renderParameter)}
     </fieldset>)}
+    {indicatorParameters.groups.map((group) => <section key={group.id} role="group" aria-label={`Настройки индикатора ${group.title}`} className="grid min-w-0 gap-3 rounded-lg border border-input p-3">
+      <h4 className="font-semibold">{group.title}</h4>
+      <div className="grid gap-3 sm:grid-cols-2">{group.fields.map(renderParameter)}</div>
+    </section>)}
     {error && <Alert variant="destructive" role="alert">{error}</Alert>}
     {saved && <Alert variant="success" role="status">Настройки алгоритма сохранены.</Alert>}
     <div><Button disabled={busy} type="submit">{busy ? "Сохранение…" : "Сохранить алгоритм"}</Button></div>

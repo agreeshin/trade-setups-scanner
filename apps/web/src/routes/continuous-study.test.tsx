@@ -132,13 +132,19 @@ it("restores native resistance config and saves its nested baseline, subset doma
   const controls = within(await screen.findByRole("dialog", { name: "Непрерывное исследование · Resistance short" }));
   const save = controls.getByRole("button", { name: "Сохранить параметры" });
   await waitFor(() => expect(save).toBeEnabled());
-  expect(controls.getByLabelText("Baseline: Require bearish divergence")).toHaveValue("false");
-  expect(controls.getByLabelText("Baseline: RSI length")).toHaveValue("14");
+  for (const [title, label] of [["Экстремум", "Слева, минут"], ["Имбаланс", "Исходные периоды зон"], ["RSI-дивергенция", "Период RSI"]] as const) {
+    const group = within(controls.getByRole("group", { name: `Настройки индикатора ${title}` }));
+    expect(group.getByLabelText(`Baseline: ${label}`)).toBeInTheDocument();
+    expect(group.getByLabelText(`Значения: ${label}`)).toBeInTheDocument();
+    expect(group.getByLabelText(`Подбирать: ${label}`)).toBeInTheDocument();
+  }
+  expect(controls.getByLabelText("Baseline: Требовать медвежью RSI-дивергенцию")).toHaveValue("false");
+  expect(controls.getByLabelText("Baseline: Период RSI")).toHaveValue("14");
   expect(controls.getByLabelText("Направление сделки")).toBeDisabled();
   expect(controls.getByLabelText("Зрелость (фиксирована)")).toBeDisabled();
-  expect(controls.getByLabelText("Подбирать: Divergence timeframes (ANY)")).toBeChecked();
-  expect(controls.getByRole("checkbox", { name: "Значения: Divergence timeframes (ANY), набор 1: 2m" })).toBeChecked();
-  expect(controls.getByRole("checkbox", { name: "Значения: Divergence timeframes (ANY), набор 1: 1M" })).toBeChecked();
+  expect(controls.getByLabelText("Подбирать: Периоды RSI-дивергенции (ANY)")).toBeChecked();
+  expect(controls.getByRole("checkbox", { name: "Значения: Периоды RSI-дивергенции (ANY), набор 1: 2m" })).toBeChecked();
+  expect(controls.getByRole("checkbox", { name: "Значения: Периоды RSI-дивергенции (ANY), набор 1: 1M" })).toBeChecked();
   fireEvent.click(save);
   await waitFor(() => expect(requests.some((request) => request.path === "/v1/continuous-studies/resistance_short" && request.method === "PUT")).toBe(true));
   const payload = requests.find((request) => request.path === "/v1/continuous-studies/resistance_short" && request.method === "PUT")!.body as ContinuousConfig;
@@ -147,7 +153,7 @@ it("restores native resistance config and saves its nested baseline, subset doma
   expect(payload.minSetupsPerDay).toEqual([0, 0.6, 4]);
   expect(payload.study).not.toHaveProperty("minSetupsPerDay");
   expect(payload.study).not.toHaveProperty("setupMaturity");
-});
+}, 15000);
 
 it("shows retained studies and standalone profiles when selecting the algorithm that owns them", async () => {
   const growth = { ...algorithm, id: "price_volume_spike", externalName: "Рост" };

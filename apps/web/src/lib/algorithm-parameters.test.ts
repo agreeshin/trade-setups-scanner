@@ -1,8 +1,23 @@
 import { expect, it } from "vitest";
 import { resistanceAlgorithm } from "../../test/resistance-algorithm-fixture";
-import { formatParameter, getParameter, parameterText, parseParameter, parseParameterChoices, setParameter, unlistedParameters, type ParameterField } from "./algorithm-parameters";
+import { algorithmParameterDisplayLabel, algorithmParameterLabel, formatParameter, getParameter, groupIndicatorParameters, parameterText, parseParameter, parseParameterChoices, setParameter, unlistedParameters, type ParameterField } from "./algorithm-parameters";
 
 const field = (key: string): ParameterField => resistanceAlgorithm.fields.find((item) => item.key === key)!;
+it("groups child indicators and shares exact chart labels without changing parameter keys", () => {
+  const { ungrouped, groups } = groupIndicatorParameters(resistanceAlgorithm.fields);
+  expect(ungrouped.map((item) => item.key)).toEqual(["approachDistancePct", "minScore", "cooldownMinutes"]);
+  expect(groups.map((group) => [group.title, group.fields.map((item) => item.key)])).toEqual([
+    ["Экстремум", ["pivot.leftMinutes", "pivot.rightMinutes", "pivot.confirmationMinutes"]],
+    ["Имбаланс", ["imbalance.timeframes", "imbalance.minWidthPercent"]],
+    ["RSI-дивергенция", ["requireDivergence", "divergenceTimeframes", "divergence.length", "divergence.leftBars", "divergence.rightBars", "divergence.maxLag", "divergence.maxDistance", "divergence.minMultiplicity"]],
+  ]);
+  expect(groups.flatMap((group) => group.fields.map(algorithmParameterLabel))).toEqual([
+    "Слева, минут", "Справа, минут", "Таймфрейм экстремумов", "Исходные периоды зон", "Минимальная ширина, %",
+    "Требовать медвежью RSI-дивергенцию", "Периоды RSI-дивергенции (ANY)", "Период RSI", "Слева, свечей", "Справа, свечей", "Допуск, свечей", "Макс. расстояние, свечей", "Мин. кратность",
+  ]);
+  expect(algorithmParameterDisplayLabel(field("pivot.leftMinutes"))).toBe("Слева, минут");
+  expect(algorithmParameterDisplayLabel(field("cooldownMinutes"))).toBe("Cooldown (min)");
+});
 it("reads all16 real nested leaves and preserves saved objects when assigning through pointers", () => {
   expect(resistanceAlgorithm.fields).toHaveLength(16);
   for (const descriptor of resistanceAlgorithm.fields) expect(getParameter(resistanceAlgorithm.params, descriptor)).toEqual(descriptor.default);

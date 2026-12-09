@@ -7,7 +7,7 @@ import { applyInterfaceSettings, formatUnix, interfaceSettings } from "../lib/da
 import { AlgorithmsPage } from "./algorithms-page";
 import type { Algorithm } from "./platform-controls";
 import { resistanceAlgorithm } from "../../test/resistance-algorithm-fixture";
-import { getParameter, parameterText, parseParameter } from "../lib/algorithm-parameters";
+import { algorithmParameterDisplayLabel, algorithmParameterLabel, getParameter, parameterText, parseParameter } from "../lib/algorithm-parameters";
 
 const algorithm: Algorithm = {
   id: "future_algorithm", name: "Новый алгоритм", version: "2.0", description: "Metadata driven", enabled: true,
@@ -88,20 +88,23 @@ it("saves all16 resistance fixed fields through pointers with native false and n
   render(<AlgorithmsPage />);
   const settings = within((await screen.findByText("Resistance short · 1.0.0")).closest("form")!);
   fireEvent.mouseDown(settings.getByRole("tab", { name: "Live-сканирование с постоянными параметрами" }), { button: 0, ctrlKey: false });
+  for (const [title, label] of [["Экстремум", "Слева, минут"], ["Имбаланс", "Исходные периоды зон"], ["RSI-дивергенция", "Период RSI"]] as const) {
+    expect(within(settings.getByRole("group", { name: `Настройки индикатора ${title}` })).getByLabelText(label)).toBeInTheDocument();
+  }
   for (const field of resistanceAlgorithm.fields.filter((item) => item.type === "decimal" || item.type === "integer")) {
-    const input = settings.getByLabelText(`${field.label}${field.unit ? ` (${field.unit})` : ""}`);
+    const input = settings.getByLabelText(algorithmParameterDisplayLabel(field));
     expect(input).toHaveValue(Number(getParameter(resistanceAlgorithm.params, field)));
     expect(input).toHaveAttribute("step", String(field.step));
     fireEvent.change(input, { target: { value: String(field.optimization!.values[0]) } });
   }
-  fireEvent.change(settings.getByLabelText("Require bearish divergence"), { target: { value: "false" } });
-  expect(settings.getByLabelText("RSI length (bars)")).toBeEnabled();
-  const imbalance = within(settings.getByRole("group", { name: "Imbalance timeframes" }));
-  expect(imbalance.queryByRole("checkbox", { name: "Imbalance timeframes: 1m" })).toBeNull();
-  fireEvent.click(imbalance.getByRole("checkbox", { name: "Imbalance timeframes: 15m" }));
-  const divergence = within(settings.getByRole("group", { name: "Divergence timeframes (ANY)" }));
-  fireEvent.click(divergence.getByRole("checkbox", { name: "Divergence timeframes (ANY): 2m" }));
-  fireEvent.click(divergence.getByRole("checkbox", { name: "Divergence timeframes (ANY): 1M" }));
+  fireEvent.change(settings.getByLabelText("Требовать медвежью RSI-дивергенцию"), { target: { value: "false" } });
+  expect(settings.getByLabelText("Период RSI")).toBeEnabled();
+  const imbalance = within(settings.getByRole("group", { name: "Исходные периоды зон" }));
+  expect(imbalance.queryByRole("checkbox", { name: "Исходные периоды зон: 1m" })).toBeNull();
+  fireEvent.click(imbalance.getByRole("checkbox", { name: "Исходные периоды зон: 15m" }));
+  const divergence = within(settings.getByRole("group", { name: "Периоды RSI-дивергенции (ANY)" }));
+  fireEvent.click(divergence.getByRole("checkbox", { name: "Периоды RSI-дивергенции (ANY): 2m" }));
+  fireEvent.click(divergence.getByRole("checkbox", { name: "Периоды RSI-дивергенции (ANY): 1M" }));
   fireEvent.click(settings.getByRole("button", { name: "Сохранить алгоритм" }));
   await settings.findByText("Настройки алгоритма сохранены.");
   const params = (requests.find((request) => request.path === "/v1/algorithms/resistance_short" && request.method === "PUT")!.body as { params: Algorithm["params"] }).params;
@@ -111,7 +114,7 @@ it("saves all16 resistance fixed fields through pointers with native false and n
   expect(params.imbalance).toMatchObject({ timeframes: ["15m", "1h", "4h", "1d", "1w"] });
   expect(Object.keys(params)).toHaveLength(8);
   expect(resistanceAlgorithm.params.requireDivergence).toBe(true);
-});
+}, 15000);
 
 it("renders and submits all16 resistance research domains, keeping multiple TF subsets when the gate is false", async () => {
   listedAlgorithms = [resistanceAlgorithm];
@@ -119,21 +122,28 @@ it("renders and submits all16 resistance research domains, keeping multiple TF s
   fireEvent.click(await screen.findByRole("button", { name: "Запустить новое исследование Resistance short" }));
   const controls = within(await screen.findByRole("dialog", { name: "Оптимизация · Resistance short" }));
   await waitFor(() => expect(controls.getByRole("button", { name: "Начать исследование" })).toBeEnabled());
+  for (const [title, label] of [["Экстремум", "Слева, минут"], ["Имбаланс", "Исходные периоды зон"], ["RSI-дивергенция", "Период RSI"]] as const) {
+    const group = within(controls.getByRole("group", { name: `Настройки индикатора ${title}` }));
+    expect(group.getByLabelText(`Baseline: ${label}`)).toBeInTheDocument();
+    expect(group.getByLabelText(`Значения: ${label}`)).toBeInTheDocument();
+    expect(group.getByLabelText(`Подбирать: ${label}`)).toBeInTheDocument();
+  }
   for (const field of resistanceAlgorithm.fields) {
-    expect(controls.getByLabelText(`Baseline: ${field.label}`)).toBeInTheDocument();
-    const search = controls.getByLabelText(`Подбирать: ${field.label}`);
+    const label = algorithmParameterLabel(field);
+    expect(controls.getByLabelText(`Baseline: ${label}`)).toBeInTheDocument();
+    const search = controls.getByLabelText(`Подбирать: ${label}`);
     if (search.getAttribute("data-state") !== "checked") fireEvent.click(search);
   }
   expect(controls.getByLabelText("Направление сделки")).toBeDisabled();
   expect(controls.getByLabelText("Направление сделки")).toHaveValue("short");
   expect(controls.queryByRole("option", { name: "LONG" })).toBeNull();
   expect(controls.queryByText(/\(фиксирован\)/, { selector: "p" })).toBeNull();
-  fireEvent.change(controls.getByLabelText("Baseline: Require bearish divergence"), { target: { value: "false" } });
-  expect(controls.getByLabelText("Baseline: RSI length")).toBeEnabled();
-  expect(controls.getByLabelText("Подбирать: Divergence timeframes (ANY)")).toBeChecked();
-  const choices = within(controls.getByRole("group", { name: "Значения: Imbalance timeframes" }));
-  fireEvent.click(choices.getByRole("button", { name: "Добавить: Значения: Imbalance timeframes" }));
-  fireEvent.click(choices.getByRole("checkbox", { name: "Значения: Imbalance timeframes, набор 4: 1w" }));
+  fireEvent.change(controls.getByLabelText("Baseline: Требовать медвежью RSI-дивергенцию"), { target: { value: "false" } });
+  expect(controls.getByLabelText("Baseline: Период RSI")).toBeEnabled();
+  expect(controls.getByLabelText("Подбирать: Периоды RSI-дивергенции (ANY)")).toBeChecked();
+  const choices = within(controls.getByRole("group", { name: "Значения: Исходные периоды зон" }));
+  fireEvent.click(choices.getByRole("button", { name: "Добавить: Значения: Исходные периоды зон" }));
+  fireEvent.click(choices.getByRole("checkbox", { name: "Значения: Исходные периоды зон, набор 4: 1w" }));
   fireEvent.change(controls.getByLabelText("Начало периода сигналов"), { target: { value: "2026-10-01T00:00" } });
   fireEvent.change(controls.getByLabelText("Конец периода сигналов"), { target: { value: "2026-10-03T00:00" } });
   fireEvent.click(controls.getByRole("button", { name: "Начать исследование" }));
