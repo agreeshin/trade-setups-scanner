@@ -23,6 +23,7 @@ impl Default for Policy {
     }
 }
 struct Shared {
+    claim: live::WarmupLease,
     started: Instant,
     last_progress_ms: AtomicU64,
     state: AtomicU8,
@@ -32,15 +33,16 @@ struct Shared {
 #[derive(Clone)]
 pub(super) struct Permit(Arc<Shared>);
 impl Permit {
-    fn new(policy: Policy, valid_until: Instant) -> Self {
+    fn new(policy: Policy, claim: &live::WarmupLease) -> Self {
         let started = Instant::now();
         Self(Arc::new(Shared {
+            claim: claim.clone(),
             started,
             last_progress_ms: AtomicU64::new(0),
             state: AtomicU8::new(0),
             progress_timeout: policy.progress_timeout,
             safe_until_ms: AtomicU64::new(
-                valid_until
+                claim.lease_valid_until
                     .saturating_duration_since(started)
                     .saturating_sub(policy.lease_margin)
                     .as_millis() as u64,
@@ -70,6 +72,14 @@ impl Permit {
     pub fn current(&self) -> bool {
         self.outcome().is_none()
     }
+    #[cfg(test)]
+    pub(in crate::adaptive::runtime) fn fixture_progress_stamp(&self) -> u64 {
+        self.0.last_progress_ms.load(Ordering::Acquire)
+    }
+    #[cfg(test)]
+    pub(in crate::adaptive::runtime) fn fixture_same_owner(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
     fn safe_remaining(&self) -> Duration {
         Duration::from_millis(self.0.safe_until_ms.load(Ordering::Acquire))
             .saturating_sub(self.0.started.elapsed())
@@ -93,6 +103,19 @@ impl Permit {
         self.outcome()
             .map_or(Ok(()), |reason| Err(WorkerError::WarmupControl(reason)))
     }
+    /// Renew only the local snapshot of this exact claim, from the already
+    /// acknowledged conservative horizon. This performs no renewal or credit.
+    pub fn confirmed_lease(&self, expected: &live::WarmupLease) -> Result<live::WarmupLease, WorkerError> {
+        self.check()?;
+        if !same_claim(&self.0.claim, expected) {
+            return Err(invalid("supervisor snapshot claim binding"));
+        }
+        let mut lease = self.0.claim.clone();
+        lease.lease_valid_until = self.0.started
+            + Duration::from_millis(self.0.safe_until_ms.load(Ordering::Acquire));
+        self.check()?;
+        Ok(lease)
+    }
     /// Only an actual candidate cursor advancement earns another finite window.
     /// Completing stale work after the deadline cannot resurrect the permit.
     pub fn progress(&self) {
@@ -115,6 +138,18 @@ impl Permit {
             .state
             .compare_exchange(0, state, Ordering::AcqRel, Ordering::Acquire);
     }
+}
+pub(super) fn same_claim(a: &live::WarmupLease, b: &live::WarmupLease) -> bool {
+    a.owner_id == b.owner_id
+        && a.algorithm_id == b.algorithm_id
+        && a.slot_id == b.slot_id
+        && a.generation_id == b.generation_id
+        && a.config_revision == b.config_revision
+        && a.worker == b.worker
+        && a.token == b.token
+        && a.initialization == b.initialization
+        && a.attempt == b.attempt
+        && a.attempt_deadline_unix == b.attempt_deadline_unix
 }
 #[allow(async_fn_in_trait)]
 trait Heartbeat: Send + 'static {
@@ -176,7 +211,7 @@ impl Supervisor {
         lease: live::WarmupLease,
         policy: Policy,
     ) -> Result<Self, WorkerError> {
-        let permit = Permit::new(policy, lease.lease_valid_until);
+        let permit = Permit::new(policy, &lease);
         let control = permit.clone();
         let (stop, receiver) = watch::channel(false);
         let thread = std::thread::Builder::new()
@@ -548,12 +583,15 @@ mod tests {
             lease_margin: Duration::from_millis(10),
             ..Policy::default()
         };
-        let expired = Permit::new(policy, Instant::now() - Duration::from_millis(1));
+        let mut claim = lease();
+        claim.lease_valid_until = Instant::now() - Duration::from_millis(1);
+        let expired = Permit::new(policy, &claim);
         assert!(!expired.current());
         expired.renewed(Instant::now() + Duration::from_secs(30), policy);
         assert!(!expired.current());
 
-        let permit = Permit::new(policy, Instant::now() + Duration::from_millis(100));
+        claim.lease_valid_until = Instant::now() + Duration::from_millis(100);
+        let permit = Permit::new(policy, &claim);
         permit.renewed(Instant::now() + Duration::from_millis(200), policy);
         assert!(permit.safe_remaining() > Duration::from_millis(150));
         assert!(permit.safe_remaining() < Duration::from_millis(200));
@@ -569,6 +607,51 @@ mod tests {
         assert_eq!(fields["consecutive_failures"], 3);
         assert_eq!(fields["error_code"], "statement_timeout_or_cancel");
         assert!(fields["lease_safe_remaining_ms"].as_u64().unwrap() <= 200);
+    }
+
+    #[tokio::test]
+    async fn confirmed_snapshot_is_same_claim_current_and_never_resurrects_loss() {
+        let policy=Policy {interval:Duration::from_millis(5),progress_timeout:Duration::from_secs(2),io_timeout:Duration::from_millis(100),lease_margin:Duration::from_millis(1)};
+        let mut original=lease();
+        original.lease_valid_until=Instant::now()+Duration::from_millis(100);
+        let calls=Arc::new(AtomicUsize::new(0));
+        let backend=Fake {calls:calls.clone(),reject:false};
+        let mut owner=Supervisor::spawn(move ||backend,original.clone(),policy).unwrap();
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert!(calls.load(Ordering::SeqCst)>=2);
+        assert!(original.lease_valid_until<Instant::now());
+        assert!(owner.permit().current());
+        let current=owner.permit().confirmed_lease(&original).unwrap();
+        assert!(current.lease_valid_until>Instant::now(),"renewed owner must not return the expired captured snapshot");
+        assert_eq!(current.owner_id,original.owner_id);
+        assert_eq!(current.token,original.token);
+        assert_eq!(current.attempt_deadline_unix,original.attempt_deadline_unix);
+        let safe=owner.permit().0.started+Duration::from_millis(owner.permit().0.safe_until_ms.load(Ordering::Acquire));
+        assert!(current.lease_valid_until<=safe);
+        for field in 0..11 {
+            let mut wrong=original.clone();
+            match field {0=>wrong.owner_id.push('x'),1=>wrong.algorithm_id.push('x'),2=>wrong.slot_id+=1,3=>wrong.generation_id+=1,4=>wrong.config_revision+=1,5=>wrong.worker.push('x'),6=>wrong.token+=1,7=>wrong.attempt+=1,8=>wrong.attempt_deadline_unix+=1,9=>wrong.initialization.emit_from_close_unix+=60,_=>wrong.initialization.version+=1}
+            assert!(owner.permit().confirmed_lease(&wrong).is_err(),"wrong claim field {field}");
+        }
+        owner.stop().await.unwrap();
+        assert!(owner.permit().confirmed_lease(&original).is_err());
+        for reason in [WarmupControlOutcome::RenewalRejected,WarmupControlOutcome::RenewalUnavailable,WarmupControlOutcome::ProgressBudgetExpired,WarmupControlOutcome::SupervisorStopped] {
+            let backend=Fake {calls:Arc::new(AtomicUsize::new(0)),reject:false};
+            let mut live=lease();live.lease_valid_until=Instant::now()+Duration::from_secs(30);
+            let mut owner=Supervisor::spawn(move ||backend,live.clone(),policy).unwrap();
+            owner.permit().lose(reason);
+            owner.permit().renewed(Instant::now()+Duration::from_secs(60),policy);
+            owner.permit().progress();
+            assert!(owner.permit().confirmed_lease(&live).is_err());
+            owner.stop().await.unwrap();
+        }
+        let backend=Fake {calls:Arc::new(AtomicUsize::new(0)),reject:false};
+        let mut expired=lease();expired.lease_valid_until=Instant::now()-Duration::from_millis(1);
+        let mut owner=Supervisor::spawn(move ||backend,expired.clone(),policy).unwrap();
+        assert!(owner.permit().confirmed_lease(&expired).is_err());
+        owner.permit().renewed(Instant::now()+Duration::from_secs(60),policy);
+        assert!(owner.permit().confirmed_lease(&expired).is_err());
+        owner.stop().await.unwrap();
     }
 
     #[tokio::test]
@@ -733,7 +816,7 @@ mod tests {
             sqlx::query("create trigger slow_renewal before update of lease_until on adaptive_live_warmup_lane for each row execute function slow_renewal()")
                 .execute(&pool).await.unwrap();
             let policy = Policy { interval: Duration::from_millis(200), lease_margin: Duration::from_millis(200), ..Policy::default() };
-            let horizon = fence.lease_valid_until - policy.lease_margin;
+            let requested_horizon = fence.lease_valid_until - policy.lease_margin;
             let options = pool.connect_options().as_ref().clone();
             let claim = fence.clone();
             let (observed_successes, observed_failures) = (successes.clone(), failures.clone());
@@ -741,6 +824,11 @@ mod tests {
             owner = Supervisor::spawn(move || Observed {
                 pg: PgHeartbeat::new(options, claim), successes: observed_successes, failures: observed_failures,
             }, fence.clone(), policy).unwrap();
+            // Permit intentionally floors its safe deadline to milliseconds.
+            let horizon = owner.permit().0.started
+                + Duration::from_millis(owner.permit().0.safe_until_ms.load(Ordering::Acquire));
+            assert!(horizon <= requested_horizon);
+            assert!(requested_horizon.duration_since(horizon) < Duration::from_millis(1));
             tokio::time::sleep(Duration::from_millis(1600)).await;
             owner.permit().check().unwrap();
             owner.permit().progress();

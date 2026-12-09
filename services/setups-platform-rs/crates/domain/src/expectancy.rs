@@ -181,6 +181,9 @@ pub struct ExpectancyInput {
 #[serde(rename_all = "camelCase")]
 pub struct ExpectancyArtifact {
     pub calculation_version: u32,
+    /// Read-only native Manual presentation, never an executable signal model.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub native_manual_original: bool,
     pub timezone: ExpectancyTimezone,
     pub origin_unix: i64,
     pub from_unix: i64,
@@ -376,7 +379,25 @@ pub fn utc_day_coordinate(origin_unix: i64, timestamp: i64) -> f64 {
     (i128::from(timestamp) - i128::from(origin_unix)) as f64 / UTC_DAY_SECONDS as f64
 }
 
+fn is_false(value: &bool) -> bool { !value }
+
 fn validate_source(source: &ExpectancySource) -> Result<(i64, f64), ExpectancyError> {
+    validate_source_scope(source, false)
+}
+
+fn validate_source_scope(source: &ExpectancySource, native_manual_original: bool) -> Result<(i64, f64), ExpectancyError> {
+    if native_manual_original {
+        if source.provenance.algorithm_id != crate::resistance::RESISTANCE_SHORT_ALGORITHM_ID
+            || source.provenance.algorithm_version != crate::resistance::RESISTANCE_SHORT_ALGORITHM_VERSION
+            || source.direction != RecommendationDirection::Short
+            || source.generation_id.is_some() || source.profile_id.is_some()
+            || !source.derived_snapshot_id.starts_with("current-native-manual-")
+            || source.provenance.observation_cutoff < source.provenance.from_unix
+        {
+            return Err(ExpectancyError::InvalidSource);
+        }
+        utc_date(source.provenance.observation_cutoff)?;
+    }
     if let Some(recipe) = source.forecast {
         recipe.validate_for_study().map_err(|_| ExpectancyError::InvalidForecast)?;
         utc_date(source.provenance.observation_cutoff)?;
@@ -419,7 +440,7 @@ fn validate_source(source: &ExpectancySource) -> Result<(i64, f64), ExpectancyEr
         || a.time_shift_minutes < 0
         || a.horizon_minutes <= 0
         || a.cluster_gap_minutes.is_some_and(|gap| gap <= 0)
-        || (source.forecast.is_none() && p.observation_cutoff > p.to_unix)
+        || (!native_manual_original && source.forecast.is_none() && p.observation_cutoff > p.to_unix)
     {
         return Err(ExpectancyError::InvalidSource);
     }
@@ -434,7 +455,25 @@ fn validate_source(source: &ExpectancySource) -> Result<(i64, f64), ExpectancyEr
 pub fn build_expectancy_artifact(
     input: ExpectancyInput,
 ) -> Result<ExpectancyArtifact, ExpectancyError> {
-    let (origin_unix, period_days) = validate_source(&input.source)?;
+    build_expectancy_artifact_scope(input, false)
+}
+
+/// Native Manual view of already archived outcomes. Signal period and outcome
+/// cutoff stay distinct; a missing forecast is not replaced with a recipe.
+pub fn build_native_manual_original_expectancy_artifact(
+    input: ExpectancyInput,
+) -> Result<ExpectancyArtifact, ExpectancyError> {
+    build_expectancy_artifact_scope(input, true)
+}
+
+fn build_expectancy_artifact_scope(
+    input: ExpectancyInput, native_manual_original: bool,
+) -> Result<ExpectancyArtifact, ExpectancyError> {
+    let (origin_unix, period_days) = if native_manual_original {
+        validate_source_scope(&input.source, true)?
+    } else {
+        validate_source(&input.source)?
+    };
     let from_unix = input.source.provenance.from_unix;
     let to_unix = input.source.provenance.to_unix;
     let selected_cell = match input.selected_cell {
@@ -607,6 +646,7 @@ pub fn build_expectancy_artifact(
     let explicit = input.source.forecast.is_some();
     let artifact = ExpectancyArtifact {
         calculation_version: if explicit { EXPECTANCY_MODEL_CALCULATION_VERSION } else { EXPECTANCY_CALCULATION_VERSION },
+        native_manual_original,
         timezone: ExpectancyTimezone::UTC,
         origin_unix,
         from_unix,
@@ -780,12 +820,12 @@ impl ExpectancyArtifact {
                 }
             }
         };
-        let rebuilt = build_expectancy_artifact(ExpectancyInput {
+        let rebuilt = build_expectancy_artifact_scope(ExpectancyInput {
             source: self.source.clone(),
             selected_cell,
             matrix_mean_r: self.matrix_mean_r.as_ref().copied(),
             daily,
-        })?;
+        }, self.native_manual_original)?;
         if &rebuilt != self {
             return Err(ExpectancyError::InconsistentArtifact);
         }
@@ -798,6 +838,7 @@ impl ExpectancyArtifact {
         &self,
         raw_signal_at_unix: i64,
     ) -> Result<MetricAvailability<f64>, ExpectancyError> {
+        if self.native_manual_original { return Err(ExpectancyError::InvalidSource); }
         self.validate()?;
         if let Some(recipe) = self.source.forecast {
             if raw_signal_at_unix < self.source.provenance.observation_cutoff { return Err(ExpectancyError::InvalidForecast); }
@@ -897,6 +938,63 @@ mod tests {
     fn close(a: f64, b: f64) {
         assert!((a - b).abs() < 1e-12, "{a} != {b}");
     }
+
+    #[test]
+    fn native_manual_original_keeps_later_cutoff_and_exact_archived_weights_read_only() {
+        let (mut input, _) = fixture();
+        input.source.provenance.algorithm_id = crate::resistance::RESISTANCE_SHORT_ALGORITHM_ID.into();
+        input.source.provenance.algorithm_version = crate::resistance::RESISTANCE_SHORT_ALGORITHM_VERSION.into();
+        input.source.derived_snapshot_id = "current-native-manual-fixture".into();
+        input.source.direction = RecommendationDirection::Short;
+        input.source.generation_id = None;
+        input.source.profile_id = None;
+        input.source.forecast = None;
+        input.source.provenance.observation_cutoff = input.source.provenance.to_unix + 60;
+        assert_eq!(build_expectancy_artifact(input.clone()), Err(ExpectancyError::InvalidSource));
+        let artifact = build_native_manual_original_expectancy_artifact(input.clone()).unwrap();
+        assert!(artifact.native_manual_original);
+        assert_eq!(artifact.source, input.source);
+        assert_eq!((artifact.from_unix, artifact.to_unix),
+            (input.source.provenance.from_unix, input.source.provenance.to_unix));
+        assert!(artifact.source.forecast.is_none());
+        let daily = artifact.daily.as_ref().unwrap().iter().map(|day| UtcDailyInput {
+            day_start_unix:day.day_start_unix, row_count:day.row_count,
+            tp_count:day.tp_count, sl_count:day.sl_count, mean_r:day.mean_r,
+        }).collect::<Vec<_>>();
+        assert_eq!(&daily, input.daily.as_ref().unwrap());
+        let json = artifact.to_json().unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&json).unwrap();
+        let roundtrip: ExpectancyArtifact = serde_json::from_value(value.clone()).unwrap();
+        roundtrip.validate().unwrap();
+        assert_eq!(roundtrip, artifact);
+        assert_eq!(artifact.forecast_at_raw_signal(input.source.provenance.observation_cutoff),
+            Err(ExpectancyError::InvalidSource));
+        let mut unmarked = value;
+        unmarked.as_object_mut().unwrap().remove("nativeManualOriginal");
+        assert!(serde_json::from_value::<ExpectancyArtifact>(unmarked).unwrap().validate().is_err());
+    }
+
+    #[test]
+    fn native_manual_original_validation_cannot_widen_legacy_or_generation_sources() {
+        let (input, _) = fixture();
+        let legacy = build_expectancy_artifact(input.clone()).unwrap();
+        let value = serde_json::to_value(&legacy).unwrap();
+        assert!(value.get("nativeManualOriginal").is_none());
+        assert!(build_native_manual_original_expectancy_artifact(input.clone()).is_err());
+        let mut native = input;
+        native.source.provenance.algorithm_id = crate::resistance::RESISTANCE_SHORT_ALGORITHM_ID.into();
+        native.source.provenance.algorithm_version = crate::resistance::RESISTANCE_SHORT_ALGORITHM_VERSION.into();
+        native.source.derived_snapshot_id = "current-native-manual-fixture".into();
+        native.source.direction = RecommendationDirection::Short;
+        native.source.generation_id = None;
+        native.source.profile_id = None;
+        native.source.provenance.observation_cutoff = native.source.provenance.from_unix - 1;
+        assert!(build_native_manual_original_expectancy_artifact(native.clone()).is_err());
+        native.source.provenance.observation_cutoff = native.source.provenance.to_unix + 60;
+        native.source.generation_id = Some("generation".into());
+        assert!(build_native_manual_original_expectancy_artifact(native).is_err());
+    }
+
     #[test]
     fn objective_projection_keeps_every_probability_trend_and_legacy_curve_mode_specific() {
         use crate::forecast::decision_r;

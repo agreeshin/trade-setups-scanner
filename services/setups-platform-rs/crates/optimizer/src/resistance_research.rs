@@ -14,6 +14,11 @@ use setups_analytics::{
 mod forecast;
 use forecast::NativeForecastMatrix;
 
+#[path = "resistance_manual_original.rs"]
+mod original;
+pub(crate) use original::capture_resistance_original_with_budget;
+pub use original::*;
+
 /// Fixed per research, never a searched coordinate. None retains legacy trend
 /// in forward modes; explicit recipes are validated by the shared study schema.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -307,6 +312,7 @@ pub fn evaluate_resistance_research_batch_with_objective(
         cancel,
         None,
         None,
+        None,
         &mut progress,
     )
 }
@@ -333,7 +339,38 @@ pub fn evaluate_resistance_research_batch_with_archives(
         objective,
         limits,
         cancel,
-        Some(archives),
+        Some(ResistanceBatchStorage::Archived(archives)),
+        None,
+        None,
+        &mut progress,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn evaluate_resistance_research_batch_with_compact(
+    input: &ResistanceStudyInput,
+    plan: &ResistanceBatchPlan,
+    candidates: &[ResistanceBatchCandidate],
+    options: &ResistanceBatchOptions,
+    spec: &ResistanceResearchSpec,
+    objective: &ResistanceResearchObjective,
+    limits: &ResistanceResearchLimits,
+    cancel: &CancelToken,
+    store: &mut ResistanceCompactStudyStore,
+    scope: compact::Scope<'_>,
+    mut progress: impl FnMut(ResistanceResearchProgress),
+) -> Result<ResistanceResearchResult> {
+    evaluate_research_impl(
+        input,
+        plan,
+        candidates,
+        options,
+        spec,
+        objective,
+        limits,
+        cancel,
+        Some(ResistanceBatchStorage::Compact(store, scope)),
+        None,
         None,
         &mut progress,
     )
@@ -365,6 +402,7 @@ pub(super) fn analyze_materialized_resistance(
         cancel,
         None,
         Some(detector),
+        None,
         &mut progress,
     )
 }
@@ -379,8 +417,9 @@ fn evaluate_research_impl(
     objective: &ResistanceResearchObjective,
     limits: &ResistanceResearchLimits,
     cancel: &CancelToken,
-    mut archives: Option<&mut ResistanceOperationArchives>,
+    mut storage: Option<ResistanceBatchStorage<'_>>,
     materialized: Option<ResistanceBatchResult>,
+    mut original: Option<&mut original::Capture>,
     progress: &mut dyn FnMut(ResistanceResearchProgress),
 ) -> Result<ResistanceResearchResult> {
     validate(spec, options)?;
@@ -403,36 +442,26 @@ fn evaluate_research_impl(
         limits.detector.max_working_bytes as u128,
     )?;
     cancelled(cancel, 0)?;
+    let (input_bytes, candle_hash) = match storage.as_mut() {
+        Some(ResistanceBatchStorage::Compact(store, scope)) => {
+            store.sources(input, *scope, &limits.detector, cancel)?;
+            store.research_binding()
+        }
+        _ => {
+            let bytes = resistance_snapshot_bytes(input);
+            cap(
+                "snapshot_bytes",
+                bytes as u128,
+                limits.detector.max_input_bytes as u128,
+            )?;
+            (bytes, candle_hash(input, cancel)?)
+        }
+    };
     cap(
         "snapshot_bytes",
-        resistance_snapshot_bytes(input) as u128,
+        input_bytes as u128,
         limits.detector.max_input_bytes as u128,
     )?;
-    // Same physical OHLC admission as the existing optimizer. These candles
-    // remain analytics-only; they never reconstruct indicator HLC.
-    let mut candle_hash = Sha256::new();
-    for data in &input.instruments {
-        candle_hash.update(data.source.instrument_id.to_le_bytes());
-        candle_hash.update((data.candles.len() as u64).to_le_bytes());
-        for candle in &data.candles {
-            cancelled(cancel, 0)?;
-            if [candle.open, candle.high, candle.low, candle.close]
-                .iter()
-                .any(|v| !v.is_finite() || *v <= 0.0 || *v > 1e38)
-                || candle.low > candle.open.min(candle.close)
-                || candle.high < candle.open.max(candle.close)
-                || candle.low > candle.high
-            {
-                return Err(ResistanceEvaluationError::InvalidInput(
-                    "invalid research OHLC geometry".into(),
-                ));
-            }
-            candle_hash.update(candle.open_time_unix.to_le_bytes());
-            for value in [candle.open, candle.high, candle.low, candle.close] {
-                candle_hash.update(value.to_bits().to_le_bytes());
-            }
-        }
-    }
     let detector = if let Some(detector) = materialized {
         detector
     } else {
@@ -443,7 +472,12 @@ fn evaluate_research_impl(
             options,
             &limits.detector,
             cancel,
-            archives.as_deref_mut(),
+            storage.as_mut().map(|storage| match storage {
+                ResistanceBatchStorage::Archived(store) => ResistanceBatchStorage::Archived(store),
+                ResistanceBatchStorage::Compact(store, scope) => {
+                    ResistanceBatchStorage::Compact(store, *scope)
+                }
+            }),
             &mut |detector| {
                 progress(ResistanceResearchProgress {
                     detector,
@@ -461,12 +495,7 @@ fn evaluate_research_impl(
         .iter()
         .map(|r| &r.identity.source)
         .collect::<Vec<_>>();
-    let mean_hash = digest(&(
-        &detector.plan_hash,
-        spec,
-        bindings,
-        format!("{:x}", candle_hash.finalize()),
-    ))?;
+    let mean_hash = digest(&(&detector.plan_hash, spec, bindings, candle_hash))?;
     let research_hash = if *objective == ResistanceResearchObjective::default() {
         mean_hash
     } else {
@@ -488,7 +517,10 @@ fn evaluate_research_impl(
     )?;
     let mut scores = Vec::<ResistanceResearchScore>::with_capacity(candidates.len());
     let mut best = None;
-    let retained_archive = archives.as_ref().map_or(0, |store| store.metadata_bytes());
+    let retained_archive = storage.as_ref().map_or(0, |storage| match storage {
+        ResistanceBatchStorage::Archived(store) => store.metadata_bytes(),
+        ResistanceBatchStorage::Compact(store, _) => store.stats().retained_bytes,
+    });
     let mut peak = detector
         .peak_working_bytes
         .max(forecast_base.saturating_add(retained_archive));
@@ -598,6 +630,9 @@ fn evaluate_research_impl(
                     resolve_entry(&data.candles, setup, spec.analytics.time_shift_minutes)
                 else {
                     daily.record_setup(setup.close_time_unix)?;
+                    if let Some(capture) = original.as_deref_mut() {
+                        capture.row(setup.close_time_unix)?;
+                    }
                     for cell in &mut matrix {
                         cell.no_data_count += 1;
                     }
@@ -628,6 +663,9 @@ fn evaluate_research_impl(
                 }
                 eligible += 1;
                 let day = daily.record_setup(setup.close_time_unix)?;
+                if let Some(capture) = original.as_deref_mut() {
+                    capture.row(setup.close_time_unix)?;
+                }
                 let visits = (data.candles.len() as u64)
                     .min(spec.horizon_minutes as u64)
                     .checked_mul(cells as u64 + u64::from(objective.observation_cutoff.is_some()))
@@ -693,6 +731,9 @@ fn evaluate_research_impl(
                         LimitStatus::PriceChangeFiltered => cell.price_change_filtered_count += 1,
                     }
                     if matches!(outcome.status, LimitStatus::Tp | LimitStatus::Sl) {
+                        if let Some(capture) = original.as_deref_mut() {
+                            capture.closed(setup.close_time_unix, outcome.status)?;
+                        }
                         let available_at = outcome
                             .close_time_unix
                             .and_then(|at| at.checked_add(60))
@@ -812,6 +853,34 @@ fn evaluate_research_impl(
         reserved_output_bytes: output_bytes,
         peak_working_bytes: peak,
     })
+}
+
+// Analytics-only admission/hash; never rebuild indicator HLC from candles.
+pub(super) fn candle_hash(input: &ResistanceStudyInput, cancel: &CancelToken) -> Result<String> {
+    let mut hash = Sha256::new();
+    for data in &input.instruments {
+        hash.update(data.source.instrument_id.to_le_bytes());
+        hash.update((data.candles.len() as u64).to_le_bytes());
+        for candle in &data.candles {
+            cancelled(cancel, 0)?;
+            if [candle.open, candle.high, candle.low, candle.close]
+                .iter()
+                .any(|v| !v.is_finite() || *v <= 0.0 || *v > 1e38)
+                || candle.low > candle.open.min(candle.close)
+                || candle.high < candle.open.max(candle.close)
+                || candle.low > candle.high
+            {
+                return Err(ResistanceEvaluationError::InvalidInput(
+                    "invalid research OHLC geometry".into(),
+                ));
+            }
+            hash.update(candle.open_time_unix.to_le_bytes());
+            for value in [candle.open, candle.high, candle.low, candle.close] {
+                hash.update(value.to_bits().to_le_bytes());
+            }
+        }
+    }
+    Ok(format!("{:x}", hash.finalize()))
 }
 
 fn recommended_cell(

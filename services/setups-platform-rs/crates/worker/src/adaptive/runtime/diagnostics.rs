@@ -8,6 +8,16 @@ pub(super) fn error_code(error: &WorkerError) -> &'static str {
         WorkerError::LiveControl { cause, .. } => error_code(cause),
         WorkerError::WarmupControl(_)=>"warmup_supervision_lost",
         WorkerError::Db(error) => log::db_error_code(error),
+        WorkerError::NativeAdaptive(error)=>match error.as_ref() {
+            crate::adaptive::resistance::Error::SourceChanged=>"native_source_changed",
+            crate::adaptive::resistance::Error::SourceUnknown=>"native_source_unknown",
+            crate::adaptive::resistance::Error::SourceTimeout=>"native_source_timeout",
+            crate::adaptive::resistance::Error::Cancelled=>"native_cancelled",
+            crate::adaptive::resistance::Error::ResourceLimit=>"native_resource_limit",
+            crate::adaptive::resistance::Error::Database(error)=>log::db_error_code(error),
+            crate::adaptive::resistance::Error::Sqlx(_)=>"native_sqlx",
+            _=>"native_adaptive",
+        },
         WorkerError::Detector(_) => "detector",
         WorkerError::Json(_) => "json_decode",
         WorkerError::PageLimitExceeded(_) => "page_limit",
@@ -27,6 +37,12 @@ pub(super) fn error_code(error: &WorkerError) -> &'static str {
 /// One bounded scalar snapshot of the owned attempt, not a history of ticks.
 pub(super) fn warmup_fields(warmup:&Warmup,state:&AdaptiveRuntime,target:i64)->Value {
     let mut fields=live::warmup_diagnostic_fields(&warmup.lease);
+    if let Some(native)=&warmup.native {
+        fields.as_object_mut().unwrap().extend(native.fields().as_object().unwrap().clone());
+        fields["study_id"]=warmup.pending.profile.study_id.into();fields["stage"]="native_pending".into();
+        fields["target_unix"]=target.into();fields["duration_ms"]=(warmup.started.elapsed().as_millis() as u64).into();
+        return fields;
+    }
     let mut total=0;let mut resident=0;let mut ready=0;let mut uninspected=0;
     let mut cursor_min:Option<i64>=None;let mut cursor_max:Option<i64>=None;
     for plan in &warmup.plans {

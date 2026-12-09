@@ -337,3 +337,78 @@ fn json_depth_nodes_escaped_strings_and_numeric_expansion_are_bounded_without_tr
     )
     .unwrap();
 }
+
+pub(super) fn adaptive_delivery_event(start: i64, owner: &str, slot: i64, generation: i64, revision: i64) -> PreparedEvent {
+    let (state, raw) = native_at(start);
+    let mut identity = state.identity().clone();
+    identity.owner_id = owner.into();
+    identity.scope = Scope::Adaptive { profile_id: slot, generation_id: generation };
+    let route = instrument();
+    let mut captured = recommendation(&identity);
+    captured["slotId"] = json!(slot);
+    captured["generationId"] = json!(generation);
+    PreparedEvent::new(&Transition {
+        state: &identity, instrument: &route, from_open_unix: start,
+        next_open_unix: raw.close_time_unix, observation_cutoff: raw.close_time_unix,
+        config_revision: Some(revision), fixed_fence: None,
+        external_name: "Native resistance", recommendation: Some(&captured),
+    }, &raw).unwrap()
+}
+
+#[test]
+fn native_adaptive_delivery_binds_original_owner_profile_generation_revision_and_close() {
+    let event = adaptive_delivery_event(0, "owner", 7, 9, 13);
+    let close = event.close.timestamp();
+    assert!(adaptive_payload_matches("owner", Some(7), Some(9), Some(13), close, event.payload()));
+    for (owner, slot, generation, revision, at) in [
+        ("other", Some(7), Some(9), Some(13), close),
+        ("owner", Some(8), Some(9), Some(13), close),
+        ("owner", Some(7), Some(10), Some(13), close),
+        ("owner", Some(7), Some(9), Some(14), close),
+        ("owner", Some(7), Some(9), Some(13), close + 60),
+        ("owner", None, Some(9), Some(13), close),
+        ("owner", Some(7), Some(0), Some(13), close),
+    ] {
+        assert!(!adaptive_payload_matches(owner, slot, generation, revision, at, event.payload()));
+    }
+}
+
+#[test]
+fn native_adaptive_delivery_rejects_spliced_raw_scope_route_and_recommendation() {
+    let event = adaptive_delivery_event(0, "owner", 7, 9, 13);
+    for (pointer, value) in [
+        ("/rawKind", json!("other/v1")),
+        ("/raw/algorithmId", json!(setups_domain::SPIKE_ALGORITHM_ID)),
+        ("/raw/algorithmVersion", json!("unsupported")),
+        ("/raw/identity/source/snapshot", json!("different-source")),
+        ("/raw/params/cooldownMinutes", json!(6)),
+        ("/resistanceContext/ownerId", json!("other")),
+        ("/resistanceContext/configRevision", json!(14)),
+        ("/resistanceContext/scope", json!({"kind":"fixed","generation":9})),
+        ("/instrument/symbol", json!("OTHER")),
+        ("/recommendation/ownerId", json!("other")),
+        ("/recommendation/slotId", json!(8)),
+        ("/recommendation/generationId", json!(10)),
+        ("/recommendation/params/minScore", json!(2)),
+        ("/recommendation/direction", json!("long")),
+        ("/recommendation/provenance/algorithmVersion", json!("unsupported")),
+        ("/externalName", json!("not-admitted")),
+    ] {
+        let mut payload = event.payload().clone();
+        *payload.pointer_mut(pointer).unwrap() = value;
+        assert!(!adaptive_payload_matches("owner", Some(7), Some(9), Some(13), event.close.timestamp(), &payload), "{pointer}");
+    }
+}
+
+#[test]
+fn native_adaptive_delivery_is_bounded_and_never_treats_fixed_or_legacy_as_adaptive() {
+    let event = adaptive_delivery_event(0, "owner", 7, 9, 13);
+    let mut oversized = event.payload().clone();
+    oversized["extra"] = json!("x".repeat(MAX_PAYLOAD_BYTES));
+    assert!(!adaptive_payload_matches("owner", Some(7), Some(9), Some(13), event.close.timestamp(), &oversized));
+    let (identity, raw) = native();
+    let route = instrument();
+    let fixed = PreparedEvent::new(&transition(&identity, &route), &raw).unwrap();
+    assert!(!adaptive_payload_matches("admin", Some(7), Some(9), Some(13), raw.close_time_unix, fixed.payload()));
+    assert!(!adaptive_payload_matches("owner", Some(7), Some(9), Some(13), 60, &json!({"raw":{"algorithmId":setups_domain::SPIKE_ALGORITHM_ID}})));
+}

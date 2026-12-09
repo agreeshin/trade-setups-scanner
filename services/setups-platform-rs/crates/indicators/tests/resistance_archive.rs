@@ -96,7 +96,7 @@ fn archive(count: i64, gap: Option<i64>) -> (Vec<u8>, Seal, Binding, Vec<Resista
         assert_eq!(writer.records_written(), (i + 1) as u64);
         assert_eq!(
             writer.buffer_capacity_bytes(),
-            limits().max_record_bytes + limits().max_page_bytes
+            limits().working_buffer_bytes() - 2 * 1024 * 1024
         );
         assert!(writer.metadata_capacity_bytes() <= limits().max_seal_metadata_bytes);
     }
@@ -125,7 +125,7 @@ fn late_batches_have_exact_standalone_assessment_parity_for_bands_split_roots_an
             candidate.require_divergence = require_divergence;
             let mut standalone = core(candidate.clone());
             let mut reader = Reader::new(Cursor::new(&bytes), &seal, &binding, limits()).unwrap();
-            assert!(reader.buffer_capacity_bytes() <= limits().max_page_bytes);
+            assert!(reader.buffer_capacity_bytes() <= limits().working_buffer_bytes());
             for i in 0..52 {
                 let prepared = reader.next_frame().unwrap().unwrap();
                 assert_eq!(prepared.frame(), &wide[i as usize]);
@@ -148,11 +148,18 @@ fn late_batches_have_exact_standalone_assessment_parity_for_bands_split_roots_an
 }
 
 fn record_end(bytes: &[u8], records: usize) -> usize {
-    let mut offset = 0;
-    for _ in 0..records {
-        let length = u32::from_be_bytes(bytes[offset..offset + 4].try_into().unwrap()) as usize;
-        offset += 4 + length;
+    let mut offset = 48;
+    let mut count = 0;
+    while count < records {
+        if bytes[offset] == 3 {
+            offset += 1;
+        }
+        let length =
+            u32::from_be_bytes(bytes[offset + 8..offset + 12].try_into().unwrap()) as usize;
+        count += u32::from_be_bytes(bytes[offset + 12..offset + 16].try_into().unwrap()) as usize;
+        offset += 48 + length;
     }
+    assert_eq!(count, records);
     offset
 }
 
@@ -226,6 +233,7 @@ impl Read for MutableSource {
 fn remaining_page_records_decode_the_same_verified_buffer_without_rereading_storage() {
     let (bytes, seal, binding, expected) = archive(8, None);
     let end = record_end(&bytes, 4);
+    let first_page_reads = if bytes[48] == 3 { 4 } else { 3 };
     let bytes = Rc::new(RefCell::new(bytes));
     let reads = Rc::new(Cell::new(0));
     let source = MutableSource {
@@ -235,14 +243,14 @@ fn remaining_page_records_decode_the_same_verified_buffer_without_rereading_stor
     };
     let mut reader = Reader::new(source, &seal, &binding, limits()).unwrap();
     assert_eq!(reader.next_frame().unwrap().unwrap().frame(), &expected[0]);
-    assert_eq!(reads.get(), 1);
+    assert_eq!(reads.get(), first_page_reads);
     bytes.borrow_mut()[..end].fill(0);
     for frame in &expected[1..4] {
         assert_eq!(reader.next_frame().unwrap().unwrap().frame(), frame);
     }
     assert_eq!(
         reads.get(),
-        1,
+        first_page_reads,
         "no second read between validation and decoding"
     );
     for frame in &expected[4..] {
@@ -365,9 +373,8 @@ fn writer_record_page_count_disk_and_seal_metadata_limits_are_explicit() {
     assert!(matches!(writer.finish(), Err(ArchiveError::Failed)));
     l = limits();
     l.max_disk_bytes = 1;
-    let mut writer = Writer::new(Vec::new(), binding(1), l).unwrap();
     assert!(matches!(
-        writer.push(&first),
+        Writer::new(Vec::new(), binding(1), l),
         Err(ArchiveError::ResourceLimit {
             resource: Resource::DiskBytes,
             ..
@@ -432,9 +439,11 @@ fn reader_admission_applies_all_resource_budgets_before_reading() {
             Resource::PageBytes => {
                 let mut offset = 0;
                 let mut max_record = 0;
-                while offset < bytes.len() {
+                let expanded = expanded_wire(&bytes).0;
+                while offset < expanded.len() {
                     let length =
-                        u32::from_be_bytes(bytes[offset..offset + 4].try_into().unwrap()) as usize;
+                        u32::from_be_bytes(expanded[offset..offset + 4].try_into().unwrap())
+                            as usize;
                     max_record = max_record.max(length);
                     offset += 4 + length;
                 }
@@ -537,11 +546,18 @@ fn cancel_incomplete_and_io_failure_release_handles_and_never_return_a_seal() {
             fail_write,
             fail_flush: !fail_write,
         };
-        let mut writer = Writer::new(sink, binding(1), limits()).unwrap();
-        writer
-            .push(&core(params()).step_shared(0, Some(bar(0))).unwrap())
-            .unwrap();
-        assert!(matches!(writer.finish(), Err(ArchiveError::Io(_))));
+        if fail_write {
+            assert!(matches!(
+                Writer::new(sink, binding(1), limits()),
+                Err(ArchiveError::Io(_))
+            ));
+        } else {
+            let mut writer = Writer::new(sink, binding(1), limits()).unwrap();
+            writer
+                .push(&core(params()).step_shared(0, Some(bar(0))).unwrap())
+                .unwrap();
+            assert!(matches!(writer.finish(), Err(ArchiveError::Io(_))));
+        }
     }
     assert_eq!(drops.load(Ordering::SeqCst), 23);
 }
@@ -565,7 +581,8 @@ fn archive_does_not_change_standalone_shared_behavior_or_legacy_checkpoint_bytes
 
 #[test]
 fn page_byte_rollover_and_exact_metadata_boundary_remain_bounded() {
-    let (baseline, _, _, _) = archive(8, None);
+    let (encoded, _, _, _) = archive(8, None);
+    let baseline = expanded_wire(&encoded).0;
     let mut offset = 0;
     let mut max_record = 0;
     while offset < baseline.len() {
@@ -586,7 +603,7 @@ fn page_byte_rollover_and_exact_metadata_boundary_remain_bounded() {
         assert_eq!(writer.metadata_capacity_bytes(), metadata);
         assert_eq!(
             writer.buffer_capacity_bytes(),
-            max_record + l.max_page_bytes
+            l.working_buffer_bytes() - 2 * 1024 * 1024
         );
     }
     let (bytes, seal) = writer.finish().unwrap();
@@ -655,4 +672,259 @@ fn reader_cancel_and_read_error_release_the_owned_source_handle() {
     assert!(matches!(reader.next_frame(), Err(ArchiveError::Failed)));
     drop(reader);
     assert_eq!(drops.load(Ordering::SeqCst), 21);
+}
+
+fn expanded_wire(bytes: &[u8]) -> (Vec<u8>, [usize; 3]) {
+    assert_eq!(&bytes[..8], b"RSARCH04");
+    let mut offset = 48;
+    let mut expanded = Vec::new();
+    let mut modes = [0; 3];
+    while offset < bytes.len() {
+        let native = bytes[offset] == 3;
+        if native {
+            offset += 1;
+        }
+        let length = u32::from_be_bytes(bytes[offset..offset + 4].try_into().unwrap()) as usize;
+        let transformed =
+            u32::from_be_bytes(bytes[offset + 4..offset + 8].try_into().unwrap()) as usize;
+        let stored =
+            u32::from_be_bytes(bytes[offset + 8..offset + 12].try_into().unwrap()) as usize;
+        let records =
+            u32::from_be_bytes(bytes[offset + 12..offset + 16].try_into().unwrap()) as usize;
+        assert_eq!(transformed, length + records);
+        let start = offset + 48;
+        let mut page = Vec::new();
+        if native {
+            // Test-only wire oracle; uses the same header-checked C shim without
+            // exposing archive internals as a public reconstruction API.
+            unsafe extern "C" {
+                fn setups_archive_zstd_d_size() -> usize;
+                fn setups_archive_zstd_error(code: usize) -> u32;
+                fn setups_archive_zstd_decompress(
+                    workspace: *mut std::ffi::c_void,
+                    size: usize,
+                    input: *const u8,
+                    input_size: usize,
+                    output: *mut u8,
+                    output_size: usize,
+                ) -> usize;
+            }
+            let size = unsafe { setups_archive_zstd_d_size() };
+            assert!(size <= 256 * 1024);
+            let mut workspace = vec![0_u64; size.div_ceil(8)];
+            page.resize(transformed, 0);
+            let n = unsafe {
+                setups_archive_zstd_decompress(
+                    workspace.as_mut_ptr().cast(),
+                    workspace.len() * 8,
+                    bytes[start..].as_ptr(),
+                    stored,
+                    page.as_mut_ptr(),
+                    page.len(),
+                )
+            };
+            assert_eq!(unsafe { setups_archive_zstd_error(n) }, 0);
+            assert_eq!(n, transformed);
+        } else {
+            flate2::read::ZlibDecoder::new(&bytes[start..start + stored])
+                .take(transformed as u64 + 1)
+                .read_to_end(&mut page)
+                .unwrap();
+        }
+        assert_eq!(page.len(), transformed);
+        let initial = expanded.len();
+        let mut at = 0;
+        let mut previous = Vec::new();
+        for index in 0..records {
+            let n = u32::from_be_bytes(page[at..at + 4].try_into().unwrap()) as usize;
+            let mode = page[at + 4];
+            assert_eq!(mode, u8::from(index > 0));
+            if mode == 0 {
+                modes[0] += 1;
+            } else {
+                modes[1] += usize::from(n > previous.len());
+                modes[2] += usize::from(n < previous.len());
+            }
+            expanded.extend_from_slice(&(n as u32).to_be_bytes());
+            let mut original = page[at + 5..at + 5 + n].to_vec();
+            if mode == 1 {
+                for (i, byte) in original.iter_mut().enumerate() {
+                    *byte ^= previous.get(i).copied().unwrap_or(0);
+                }
+            }
+            expanded.extend_from_slice(&original);
+            previous = original;
+            at += 5 + n;
+        }
+        assert_eq!(at, transformed);
+        assert_eq!(expanded.len() - initial, length);
+        offset = start + stored;
+    }
+    assert_eq!(offset, bytes.len());
+    (expanded, modes)
+}
+
+#[test]
+fn hybrid_preserves_v3_modes_longer_shorter_records_and_original_page_boundary() {
+    let mut producer = core(params());
+    let frames: Vec<_> = (0..3)
+        .map(|i| {
+            let close = if i == 1 { 1_000_000 } else { 100 };
+            producer
+                .step_shared(
+                    i * 60,
+                    Some(ResistanceHlc {
+                        high: f(close + 1),
+                        low: f(close - 1),
+                        close: f(close),
+                    }),
+                )
+                .unwrap()
+        })
+        .collect();
+    let json: Vec<_> = frames
+        .iter()
+        .map(|frame| serde_json::to_vec(frame.frame()).unwrap())
+        .collect();
+    assert!(json[1].len() > json[0].len());
+    assert!(json[2].len() < json[1].len());
+    let mut quota = limits();
+    quota.max_record_bytes = json.iter().map(Vec::len).max().unwrap();
+    quota.max_page_bytes = json.iter().map(|record| record.len() + 4).sum();
+    let mut writer = Writer::new(Vec::new(), binding(3), quota).unwrap();
+    for frame in &frames {
+        writer.push(frame).unwrap();
+    }
+    let (bytes, seal) = writer.finish().unwrap();
+    let (expanded, modes) = expanded_wire(&bytes);
+    assert_eq!(&bytes[8..10], &4_u16.to_be_bytes());
+    assert_eq!(&bytes[10..12], &3_u16.to_be_bytes());
+    assert_eq!(
+        seal.page_count(),
+        1,
+        "mode bytes must not cause earlier rollover"
+    );
+    assert_eq!(modes, [1, 1, 1]);
+    let expected: Vec<_> = json
+        .iter()
+        .flat_map(|record| {
+            (record.len() as u32)
+                .to_be_bytes()
+                .into_iter()
+                .chain(record.iter().copied())
+        })
+        .collect();
+    assert_eq!(expanded, expected);
+    assert_eq!(seal.expanded_bytes(), quota.max_page_bytes as u64);
+    let mut reader = Reader::new(Cursor::new(bytes), &seal, &binding(3), quota).unwrap();
+    for frame in frames {
+        assert_eq!(reader.next_frame().unwrap().unwrap().frame(), frame.frame());
+    }
+    assert!(reader.next_frame().unwrap().is_none());
+}
+
+#[test]
+fn compressed_pages_preserve_exact_framed_json_and_physical_quota() {
+    let (bytes, seal, _, frames) = archive(52, Some(48));
+    let expanded = expanded_wire(&bytes).0;
+    let mut expected = Vec::new();
+    for frame in frames {
+        let record = serde_json::to_vec(&frame).unwrap();
+        expected.extend_from_slice(&(record.len() as u32).to_be_bytes());
+        expected.extend_from_slice(&record);
+    }
+    assert_eq!(expanded, expected);
+    assert!(bytes.len() < expanded.len());
+    assert_eq!(seal.disk_bytes(), bytes.len() as u64);
+    assert_eq!(seal.expanded_bytes(), expanded.len() as u64);
+    for deficit in [0, 1] {
+        let mut quota = limits();
+        quota.max_disk_bytes = bytes.len() as u64 - deficit;
+        let mut writer = Writer::new(Vec::new(), binding(52), quota).unwrap();
+        let mut producer = core(params());
+        for i in 0..52 {
+            writer
+                .push(
+                    &producer
+                        .step_shared(i * 60, (i != 48).then(|| bar(i)))
+                        .unwrap(),
+                )
+                .unwrap();
+        }
+        match (deficit, writer.finish()) {
+            (0, Ok((actual, seal))) => {
+                assert_eq!(actual, bytes);
+                assert_eq!(seal.disk_bytes(), actual.len() as u64);
+            }
+            (
+                1,
+                Err(ArchiveError::ResourceLimit {
+                    resource: Resource::DiskBytes,
+                    required,
+                    allowed,
+                }),
+            ) => {
+                assert_eq!(required, bytes.len() as u64);
+                assert_eq!(allowed + 1, required);
+            }
+            (_, result) => panic!("unexpected exact physical quota result: {result:?}"),
+        }
+    }
+}
+
+#[test]
+fn compressed_envelopes_authenticate_all_fields_and_page_order_before_emitting() {
+    let (bytes, seal, binding, _) = archive(8, None);
+    for offset in [0, 8, 10, 12, 16, 48, 52, 56, 60, 64, 96] {
+        let mut damaged = bytes.clone();
+        damaged[offset] ^= 0x80;
+        let mut reader = Reader::new(Cursor::new(damaged), &seal, &binding, limits()).unwrap();
+        assert!(
+            matches!(
+                reader.next_frame(),
+                Err(ArchiveError::CorruptPage { index: 0 })
+            ),
+            "offset {offset}"
+        );
+        assert_eq!(reader.records_read(), 0);
+        assert!(matches!(reader.next_frame(), Err(ArchiveError::Failed)));
+    }
+    let split = record_end(&bytes, 4);
+    let mut reordered = bytes[..48].to_vec();
+    reordered.extend_from_slice(&bytes[split..]);
+    reordered.extend_from_slice(&bytes[48..split]);
+    let mut reader = Reader::new(Cursor::new(reordered), &seal, &binding, limits()).unwrap();
+    assert!(matches!(
+        reader.next_frame(),
+        Err(ArchiveError::CorruptPage { index: 0 })
+    ));
+    assert_eq!(reader.records_read(), 0);
+}
+
+#[test]
+fn oversized_expansion_is_rejected_before_payload_read_or_buffer_growth() {
+    let (original, seal, binding, _) = archive(8, None);
+    for field in [48, 52] {
+        let mut bytes = original.clone();
+        bytes[field..field + 4].copy_from_slice(&u32::MAX.to_be_bytes());
+        let reads = Rc::new(Cell::new(0));
+        let source = MutableSource {
+            bytes: Rc::new(RefCell::new(bytes)),
+            reads: reads.clone(),
+            offset: 0,
+        };
+        let mut reader = Reader::new(source, &seal, &binding, limits()).unwrap();
+        let capacity = reader.buffer_capacity_bytes();
+        assert!(matches!(
+            reader.next_frame(),
+            Err(ArchiveError::CorruptPage { index: 0 })
+        ));
+        assert_eq!(
+            reads.get(),
+            2,
+            "only archive/page headers, no compressed payload"
+        );
+        assert_eq!(reader.buffer_capacity_bytes(), capacity);
+        assert_eq!(reader.records_read(), 0);
+    }
 }

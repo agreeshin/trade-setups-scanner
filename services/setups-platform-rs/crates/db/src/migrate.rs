@@ -28,6 +28,15 @@ const CHART_WORKSPACE: &str = "0033_chart_workspace.sql";
 const RESISTANCE_LIVE_STATE: &str = "0034_resistance_live_state.sql";
 const RESISTANCE_FIXED_FENCE: &str = "0035_resistance_fixed_fence.sql";
 const RESISTANCE_FIXED_PROGRESS: &str = "0036_resistance_fixed_progress.sql";
+const RESISTANCE_MANUAL_ORIGINAL: &str = "0037_resistance_manual_original.sql";
+const NATIVE_ACTIVATION_AUTHORITY: &str = "0038_native_activation_authority.sql";
+const NATIVE_STOPPED_PREDECESSOR: &str = "0039_native_stopped_predecessor.sql";
+const NATIVE_STOPPED_SEALER: &str = "0040_native_stopped_sealer.sql";
+const NATIVE_HOT_COMMIT_IDENTITY: &str = "0041_native_hot_commit_identity.sql";
+const RESISTANCE_CONTINUOUS_ORIGINAL: &str = "0042_resistance_continuous_original.sql";
+#[cfg(test)]
+#[path = "native_hot_schema_tests.rs"]
+mod native_hot_schema_tests;
 const MIGRATIONS: &[&str] = &[
     BASELINE,
     RUN_NAMES,
@@ -56,6 +65,12 @@ const MIGRATIONS: &[&str] = &[
     RESISTANCE_LIVE_STATE,
     RESISTANCE_FIXED_FENCE,
     RESISTANCE_FIXED_PROGRESS,
+    RESISTANCE_MANUAL_ORIGINAL,
+    NATIVE_ACTIVATION_AUTHORITY,
+    NATIVE_STOPPED_PREDECESSOR,
+    NATIVE_STOPPED_SEALER,
+    NATIVE_HOT_COMMIT_IDENTITY,
+    RESISTANCE_CONTINUOUS_ORIGINAL,
 ];
 
 fn migration_source(name: &str) -> &'static str {
@@ -93,6 +108,12 @@ fn migration_source(name: &str) -> &'static str {
         RESISTANCE_LIVE_STATE => include_str!("../migrations/0034_resistance_live_state.sql"),
         RESISTANCE_FIXED_FENCE => include_str!("../migrations/0035_resistance_fixed_fence.sql"),
         RESISTANCE_FIXED_PROGRESS => include_str!("../migrations/0036_resistance_fixed_progress.sql"),
+        RESISTANCE_MANUAL_ORIGINAL => include_str!("../migrations/0037_resistance_manual_original.sql"),
+        NATIVE_ACTIVATION_AUTHORITY => include_str!("../migrations/0038_native_activation_authority.sql"),
+        NATIVE_STOPPED_PREDECESSOR => include_str!("../migrations/0039_native_stopped_predecessor.sql"),
+        NATIVE_STOPPED_SEALER => include_str!("../migrations/0040_native_stopped_sealer.sql"),
+        NATIVE_HOT_COMMIT_IDENTITY => include_str!("../migrations/0041_native_hot_commit_identity.sql"),
+        RESISTANCE_CONTINUOUS_ORIGINAL => include_str!("../migrations/0042_resistance_continuous_original.sql"),
         other => unreachable!("unknown migration {other}"),
     }
 }
@@ -170,7 +191,7 @@ mod tests {
 
     #[test]
     fn resistance_fixed_progress_migration_is_registered() {
-        assert_eq!(MIGRATIONS.last(), Some(&RESISTANCE_FIXED_PROGRESS));
+        assert!(MIGRATIONS.contains(&RESISTANCE_FIXED_PROGRESS));
         assert!(migration_source(RESISTANCE_FIXED_PROGRESS).contains("CREATE TABLE resistance_fixed_progress"));
     }
 
@@ -206,6 +227,12 @@ mod tests {
                 RESISTANCE_LIVE_STATE,
                 RESISTANCE_FIXED_FENCE,
                 RESISTANCE_FIXED_PROGRESS,
+                RESISTANCE_MANUAL_ORIGINAL,
+                NATIVE_ACTIVATION_AUTHORITY,
+                NATIVE_STOPPED_PREDECESSOR,
+                NATIVE_STOPPED_SEALER,
+                NATIVE_HOT_COMMIT_IDENTITY,
+                RESISTANCE_CONTINUOUS_ORIGINAL,
             ]
         );
         let source = migration_source(RUN_NAMES);
@@ -223,6 +250,57 @@ mod tests {
         // фиксироваться; правило проверяется на живой БД в деплой-верификации.
         assert_eq!(BASELINE, "0010_baseline.sql");
         assert!(migration_source(BASELINE).contains("CREATE TABLE"));
+    }
+
+    #[test]
+    fn resistance_continuous_original_migration_is_registered() {
+        assert_eq!(MIGRATIONS.last(), Some(&RESISTANCE_CONTINUOUS_ORIGINAL));
+        let source = migration_source(RESISTANCE_CONTINUOUS_ORIGINAL);
+        assert!(source.contains("original-resistance-continuous-close-1"));
+        assert!(source.contains("original-historical-close-1"));
+        assert!(!source.contains("UPDATE "));
+    }
+
+    #[test]
+    fn stopped_sealer_lineage_migration_is_registered() {
+        assert!(MIGRATIONS.windows(2).any(|pair|pair==[NATIVE_STOPPED_SEALER,NATIVE_HOT_COMMIT_IDENTITY]));
+        let source=migration_source(NATIVE_STOPPED_SEALER);
+        assert!(source.contains("CREATE TABLE native_stopped_generation_dependencies"));
+        assert!(source.contains("native_stopped_pin_source_dependency"));
+        assert!(source.contains("explicit source evidence migration"));
+    }
+
+    #[test]
+    fn native_hot_commit_identity_is_registered_after_stopped_sealer() {
+        assert!(MIGRATIONS.windows(2).any(|pair|pair==[NATIVE_STOPPED_SEALER,NATIVE_HOT_COMMIT_IDENTITY]));
+        assert_eq!(MIGRATIONS.iter().filter(|name|**name==NATIVE_HOT_COMMIT_IDENTITY).count(),1);
+        let source=migration_source(NATIVE_HOT_COMMIT_IDENTITY);
+        assert!(source.contains("create table adaptive_native_hot_commit_identity"));
+        assert!(source.contains("generation_id bigint primary key"));
+        assert!(source.contains("paid_token bigint not null"));
+        assert!(source.contains("paid_attempt integer not null"));
+        assert!(source.contains("paid_deadline_unix bigint not null"));
+        assert!(source.contains("intent_hash text not null"));
+        assert!(!source.to_ascii_uppercase().contains("INSERT INTO"));
+        assert!(!source.to_ascii_uppercase().contains("UPDATE "));
+    }
+
+    #[test]
+    fn stopped_predecessor_storage_is_registered_without_data_backfill() {
+        assert!(MIGRATIONS.contains(&NATIVE_STOPPED_PREDECESSOR));
+        let source=migration_source(NATIVE_STOPPED_PREDECESSOR);
+        assert!(source.contains("CREATE TABLE native_stopped_predecessors"));
+        assert!(source.contains("CREATE TABLE native_stopped_body_pins"));
+        assert!(source.contains("ON UPDATE RESTRICT ON DELETE RESTRICT"));
+    }
+
+    #[test]
+    fn native_activation_authority_migration_is_registered_dormant() {
+        assert!(MIGRATIONS.contains(&NATIVE_ACTIVATION_AUTHORITY));
+        let source=migration_source(NATIVE_ACTIVATION_AUTHORITY);
+        assert!(source.contains("ADD COLUMN native_activation jsonb"));
+        assert!(source.contains("adaptive_profiles_native_activation_v1"));
+        assert!(!source.contains("UPDATE "));assert!(!source.contains("INSERT "));
     }
 
     #[tokio::test]

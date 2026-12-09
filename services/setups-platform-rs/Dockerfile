@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
 FROM rust:1-slim-bookworm AS build
 WORKDIR /build
-RUN apt-get update && apt-get install -y --no-install-recommends pkg-config libssl-dev \
+RUN apt-get update && apt-get install -y --no-install-recommends pkg-config libssl-dev libzstd-dev \
     && rm -rf /var/lib/apt/lists/*
 COPY services/setups-platform-rs/ ./
 RUN --mount=type=cache,target=/build/target \

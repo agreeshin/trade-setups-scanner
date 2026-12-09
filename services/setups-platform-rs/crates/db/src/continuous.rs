@@ -483,7 +483,7 @@ async fn cleanup_stopped_inner(
         .bind(batches).bind(owner).execute(&mut *tx).await?;
     sqlx::query("update continuous_generations set status='cancelled',phase='cancelled',updated_at=now() where owner_id=$1 and algorithm_id=$2 and status='running'")
         .bind(owner).bind(algorithm).execute(&mut *tx).await?;
-    sqlx::query("delete from continuous_runtime_artifacts a using continuous_generations g where a.generation_id=g.id and g.owner_id=$1 and g.algorithm_id=$2 and g.status<>'running'")
+    sqlx::query("delete from continuous_runtime_artifacts a using continuous_generations g where a.generation_id=g.id and g.owner_id=$1 and g.algorithm_id=$2 and g.status<>'running' and not (a.identity ? 'nativeStudySha256' and coalesce(a.gate_expectancy_required,false))")
         .bind(owner).bind(algorithm).execute(&mut *tx).await?;
     sqlx::query("update continuous_processes set status='stopped',phase=null,active_generation_id=null,active_study_id=null,cleanup_targets='{\"studies\":[],\"runs\":[],\"batches\":[]}',updated_at=now() where owner_id=$1 and algorithm_id=$2")
         .bind(owner).bind(algorithm).execute(&mut *tx).await?;
@@ -523,7 +523,9 @@ pub async fn active_adaptive_slots(
     pool: &PgPool,
     owner: &str,
 ) -> Result<Vec<ActiveAdaptiveSlot>, DbError> {
-    let rows = sqlx::query("select s.id slot_id,s.owner_id,s.algorithm_id,s.min_setups_per_day::double precision frequency,g.id generation_id,g.study_id,p.config_revision,g.spec,g.result,g.live_initialization,g.live_readiness,g.result#>'{best,params}' as params,g.result#>'{best,analytics}' as analytics,g.result->'selectedCell' as selected_cell,s.mean_expectancy,g.spec->>'direction' as direction,n.value->>'externalName' external_name from continuous_slots s join continuous_generations g on g.id=s.active_generation_id join adaptive_live_controls p on p.id=s.id left join settings n on n.key='algorithm:'||s.algorithm_id where s.owner_id=$1 and p.desired_running and coalesce((p.config->>'adaptiveEnabled')::boolean,false) and g.accepted=true and g.status='completed' order by s.id")
+    // Native resistance snapshots have a different recipe and execution ABI.
+    // They are projected together by resistance_live::slot_projections instead.
+    let rows = sqlx::query("select s.id slot_id,s.owner_id,s.algorithm_id,s.min_setups_per_day::double precision frequency,g.id generation_id,g.study_id,p.config_revision,g.spec,g.result,g.live_initialization,g.live_readiness,g.result#>'{best,params}' as params,g.result#>'{best,analytics}' as analytics,g.result->'selectedCell' as selected_cell,s.mean_expectancy,g.spec->>'direction' as direction,n.value->>'externalName' external_name from continuous_slots s join continuous_generations g on g.id=s.active_generation_id join adaptive_live_controls p on p.id=s.id left join settings n on n.key='algorithm:'||s.algorithm_id where s.owner_id=$1 and s.algorithm_id<>'resistance_short' and p.desired_running and coalesce((p.config->>'adaptiveEnabled')::boolean,false) and g.accepted=true and g.status='completed' order by s.id")
         .bind(owner).fetch_all(pool).await?;
     rows.into_iter()
         .map(|r| {

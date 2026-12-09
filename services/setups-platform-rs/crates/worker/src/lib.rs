@@ -34,6 +34,7 @@ type IntervalColumns = (Vec<i64>, Vec<i64>, Vec<String>);
 #[derive(Debug)]
 pub enum WorkerError {
     Db(DbError),
+    NativeAdaptive(Box<adaptive::resistance::Error>),
     Detector(DecimalError),
     Source(String),
     PageLimitExceeded(usize),
@@ -49,6 +50,7 @@ impl fmt::Display for WorkerError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             WorkerError::Db(error) => write!(f, "{error}"),
+            WorkerError::NativeAdaptive(error) => write!(f,"{error}"),
             WorkerError::Detector(error) => write!(f, "detector error: {error}"),
             WorkerError::Source(message) => write!(f, "replay source error: {message}"),
             WorkerError::PageLimitExceeded(size) => {
@@ -64,7 +66,7 @@ impl fmt::Display for WorkerError {
 
 impl std::error::Error for WorkerError {
     fn source(&self)->Option<&(dyn std::error::Error+'static)> {
-        match self {Self::WarmupFailure {cause,..}|Self::LiveControl {cause,..}=>Some(cause.as_ref()),Self::Db(error)=>Some(error),_=>None}
+        match self {Self::WarmupFailure {cause,..}|Self::LiveControl {cause,..}=>Some(cause.as_ref()),Self::Db(error)=>Some(error),Self::NativeAdaptive(error)=>Some(error.as_ref()),_=>None}
     }
 }
 
@@ -72,6 +74,10 @@ impl From<DbError> for WorkerError {
     fn from(error: DbError) -> Self {
         WorkerError::Db(error)
     }
+}
+
+impl From<adaptive::resistance::Error> for WorkerError {
+    fn from(error:adaptive::resistance::Error)->Self {Self::NativeAdaptive(Box::new(error))}
 }
 
 impl From<DecimalError> for WorkerError {

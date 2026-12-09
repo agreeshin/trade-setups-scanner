@@ -835,7 +835,7 @@ async fn history_list_is_paginated_filtered_ordered_and_compact() {
         [active, drop, failed, cancelled, completed]
     );
     for summary in summaries {
-        assert_eq!(summary.as_object().unwrap().len(), 15);
+        assert_eq!(summary.as_object().unwrap().len(), 16);
         assert!(summary["actual"].is_object());assert!(summary["manualControl"].is_object());
         for field in [
             "id",
@@ -847,6 +847,7 @@ async fn history_list_is_paginated_filtered_ordered_and_compact() {
             "updatedAt",
             "bestScore",
             "forecastBest",
+            "currentPresentation",
         ] {
             assert!(summary.get(field).is_some(), "{field}");
         }

@@ -11,10 +11,40 @@ use tokio::sync::{Notify,watch};
 use tokio::time::Instant as LeaseInstant;
 use tokio_util::sync::CancellationToken;
 
-// Explicit typed admission only; registry/global dispatch remains unchanged.
+// Continuous-only native dispatch; the optimizer registry remains unchanged.
 #[allow(dead_code)]
 #[path = "resistance_runtime.rs"]
 pub(crate) mod resistance;
+
+// Pure typed mapper; transport and lease supervision stay in this module.
+#[allow(dead_code)]
+#[path = "resistance_admission.rs"]
+pub(crate) mod resistance_admission;
+
+pub(super) fn resistance_resources(config: &ContinuousRuntimeConfig) -> resistance_admission::Resources {
+    let mut limits = core::ResistancePostChainLimits::default();
+    limits.max_working_bytes = limits.max_working_bytes.min(config.optimizer.max_working_bytes);
+    // Original capture owns a separate bounded sidecar in addition to the two
+    // detector working/output sets; all three stay inside the existing cap.
+    let original_bytes = core::RESISTANCE_CONTINUOUS_ORIGINAL_MAX_BYTES.min(limits.max_working_bytes / 8);
+    let buffer_bytes = (limits.max_working_bytes - original_bytes) / 4;
+    limits.max_replay_bytes = limits.max_replay_bytes.min(limits.max_working_bytes / 16);
+    limits.max_analysis_bytes = limits.max_analysis_bytes.min(buffer_bytes);
+    limits.study.research.detector.max_working_bytes = limits.study.research.detector.max_working_bytes.min(buffer_bytes);
+    limits.study.research.detector.max_output_bytes = limits.study.research.detector.max_output_bytes.min(buffer_bytes);
+    // Keep frame/archive reservations below a quarter; the rest owns two cores.
+    limits.study.research.detector.core.max_evidence_items = limits.study.research.detector.core.max_evidence_items.min(buffer_bytes / 8192);
+    let mut archive_limits = core::ResistanceOperationArchiveLimits::default();
+    archive_limits.max_metadata_bytes = archive_limits.max_metadata_bytes.min(buffer_bytes / 16);
+    archive_limits.codec.max_page_bytes = archive_limits.codec.max_page_bytes.min(buffer_bytes / 32);
+    archive_limits.codec.max_record_bytes = archive_limits.codec.max_record_bytes.min(buffer_bytes / 128);
+    archive_limits.codec.max_seal_metadata_bytes = archive_limits.codec.max_seal_metadata_bytes.min(archive_limits.max_metadata_bytes / 4);
+    resistance_admission::Resources {
+        limits,
+        archive_root: std::env::temp_dir(),
+        archive_limits,
+    }
+}
 
 pub struct ContinuousHandle {
     stop: CancellationToken,
@@ -441,6 +471,10 @@ async fn change_phase(pool:&PgPool,job:&ChainJob,phase:&str,persistence:&Persist
 
 #[allow(clippy::too_many_arguments)]
 async fn run_chain(pool:&PgPool,job:&ChainJob,url:&str,key:&str,config:&ContinuousRuntimeConfig,cancel:&CancellationToken,shutdown:&CancellationToken,persistence:&Persistence)->Result<(),JobError> {
+    if job.algorithm_id == setups_domain::resistance::RESISTANCE_SHORT_ALGORITHM_ID {
+        let admitted = resistance_admission::map_job(job, config, &resistance_resources(config))?;
+        return resistance::run(pool, job, admitted, url, key, config, cancel, shutdown, persistence).await;
+    }
     let spec:StudyRequest=serde_json::from_value(job.spec.clone()).map_err(|e|JobError::new("invalid_persisted_spec",e.to_string()))?;
     let context=ContinuousContext{observation_cutoff:job.observation_cutoff};
     core::validate_continuous_request(&spec,context).map_err(compute_error)?;
@@ -816,6 +850,10 @@ mod persistence_tests {
     }
 
     async fn committed_input(pool:&PgPool)->(ChainJob,Arc<core::StudyInput>,ContinuousRuntimeConfig) {
+        committed_input_at(pool,None).await
+    }
+
+    async fn committed_input_at(pool:&PgPool,cutoff:Option<i64>)->(ChainJob,Arc<core::StudyInput>,ContinuousRuntimeConfig) {
         let config=ContinuousRuntimeConfig::default();
         let request=json!({"lookbackDays":1.0/24.0,"minSetupsPerDay":[0],"minMeanExpectancy":0.15,"adaptiveEnabled":true,"study":{
             "algorithmId":"price_volume_spike","algorithmVersion":"1.1.1","algorithmParams":{"priceGrowthPct":"0","windowMinutes":1,"baselineLongDays":1,"baselineShortDays":1,"volumeMultiplier":"0.000001","cooldownMinutes":1,"maxGapPercent":"1","maxConsecutiveGapMinutes":5,"requiredRecentMinutes":1},
@@ -824,7 +862,15 @@ mod persistence_tests {
         let normalized=crate::continuous::normalize_config(serde_json::from_value(request).unwrap(),"price_volume_spike",&config.optimizer).unwrap();
         setups_db::continuous::configure(pool,"admin","price_volume_spike",&json!(normalized),&[0.0]).await.unwrap();
         setups_db::continuous::start(pool,"admin","price_volume_spike").await.unwrap();
-        let lease=db::claim_owner(pool,"runtime-fault-fixture").await.unwrap().unwrap();let job=db::prepare_next(pool,&lease).await.unwrap().unwrap();
+        let lease=db::claim_owner(pool,"runtime-fault-fixture").await.unwrap().unwrap();let mut job=db::prepare_next(pool,&lease).await.unwrap().unwrap();
+        if let Some(cutoff)=cutoff {
+            let shift=cutoff-job.observation_cutoff;
+            job.observation_cutoff=cutoff;
+            for key in ["fromUnix","toUnix"] {job.spec[key]=(job.spec[key].as_i64().unwrap()+shift).into();}
+            sqlx::query("update continuous_generations set observation_cutoff=$2,spec=$3 where id=$1")
+                .bind(job.generation_id).bind(cutoff).bind(&job.spec).execute(pool).await.unwrap();
+            sqlx::query("update optimization_studies set spec=$2 where id=$1").bind(job.study_id).bind(&job.spec).execute(pool).await.unwrap();
+        }
         let spec:StudyRequest=serde_json::from_value(job.spec.clone()).unwrap();let context=ContinuousContext{observation_cutoff:job.observation_cutoff};
         let bounds=core::required_continuous_input_bounds(&spec,context).unwrap();
         let bars=((bounds.detector_from_unix+59).div_euclid(60)*60..bounds.detector_to_unix).step_by(60).map(|open_time_unix|setups_domain::DetectorBar{open_time_unix,close:"100.0000000000000001".into(),quote_turnover:"1000.0000000000000000".into()}).collect();
@@ -842,8 +888,12 @@ mod persistence_tests {
     }
 
     async fn fault_after_actual_commit(operation:&'static str,failures:usize) {
+        fault_after_actual_commit_at(operation,failures,None).await
+    }
+
+    async fn fault_after_actual_commit_at(operation:&'static str,failures:usize,cutoff:Option<i64>) {
         isolated(move|pool|async move {
-            let (job,input,config)=committed_input(&pool).await;
+            let (job,input,config)=committed_input_at(&pool,cutoff).await;
             let remaining=Arc::new(AtomicUsize::new(failures));let calls=Arc::new(AtomicUsize::new(0));
             let left=remaining.clone();let seen=calls.clone();
             let persistence=Persistence{after_success:Some(Arc::new(move|stage|{
@@ -875,7 +925,8 @@ mod persistence_tests {
                 let lease=db::claim_owner(&pool,"after-lost-ack").await.unwrap().unwrap();
                 run_owner(&pool,&lease,"http://127.0.0.1:1","unused",&config,&stop,LeaseInstant::now(),&Persistence::default()).await.unwrap();
             }else{
-                assert!(calls.load(Ordering::SeqCst)>=2,"actual committed head must be read/adopted by the idempotent retry");
+                assert!(calls.load(Ordering::SeqCst)>=2,"actual committed head must be read/adopted by the idempotent retry; persisted error: {:?}",
+                    sqlx::query_scalar::<_,Option<Value>>("select error from continuous_generations where id=$1").bind(job.generation_id).fetch_one(&pool).await.unwrap());
             }
             let completed=sqlx::query("select status,study_id,execution_started_at,research_deadline,observation_cutoff,spec,result,error from continuous_generations where id=$1").bind(job.generation_id).fetch_one(&pool).await.unwrap();
             assert_eq!(completed.get::<String,_>("status"),"completed");assert_eq!(completed.get::<i64,_>("study_id"),job.study_id);
@@ -887,6 +938,17 @@ mod persistence_tests {
             let study=setups_db::optimization::get(&pool,job.study_id).await.unwrap().unwrap();let outcome:core::StudyOutcome=serde_json::from_value(study.result.unwrap()).unwrap();
             let sealed=setups_db::expectancy::get_for_generation(&pool,"admin",job.generation_id,&setups_domain::expectancy::EXPECTANCY_CALCULATION_VERSION.to_string()).await.unwrap().expect("actual post-chain must seal numbers before releasing input");
             let artifact=setups_domain::expectancy::ExpectancyArtifact::from_json(&serde_json::to_vec(&sealed.numerical_snapshot).unwrap()).unwrap();
+            if cutoff.is_some() {
+                let canonical=setups_db::expectancy::encode_artifact(&artifact).unwrap();
+                assert_ne!(sealed.numerical_snapshot,canonical,"fixed fixture must retain the observed JSONB numeric-notation difference");
+                let same:bool=sqlx::query_scalar("select numerical_snapshot=$2::jsonb from study_expectancy_artifacts where id=$1")
+                    .bind(sealed.id).bind(&canonical).fetch_one(&pool).await.unwrap();
+                assert!(same,"numeric notation differs, not the original scientific payload");
+                let mut changed=canonical;changed["fromUnix"]=(artifact.from_unix-60).into();
+                let changed_matches:bool=sqlx::query_scalar("select numerical_snapshot=$2::jsonb from study_expectancy_artifacts where id=$1")
+                    .bind(sealed.id).bind(changed).fetch_one(&pool).await.unwrap();
+                assert!(!changed_matches,"exact JSONB equality must still reject changed numerical payloads");
+            }
             assert_eq!(artifact.source.provenance.snapshot_hash,input.snapshot_hash);
             assert_eq!(artifact.selected_cell.as_ref().unwrap().raw_r.as_ref().copied(),result["selectedCell"]["rawR"].as_f64());
             assert!(artifact.daily.as_ref().is_some());
@@ -918,6 +980,14 @@ mod persistence_tests {
     #[tokio::test]
     #[ignore="requires isolated TEST_DATABASE_URL ending _test with CREATEDB"]
     async fn gate_and_expectancy_commit_ack_loss_is_adopted_without_duplicate_artifact() {fault_after_actual_commit("gate",1).await;}
+    #[tokio::test]
+    #[ignore="requires isolated TEST_DATABASE_URL ending _test with CREATEDB"]
+    async fn gate_ack_retry_preserves_original_across_midnight_at_observed_failure_cutoff() {
+        // Pin the original failing UTC boundary rather than retrying a moving
+        // one-hour fixture until a different daily partition happens to pass.
+        let cutoff=chrono::DateTime::parse_from_rfc3339("2026-12-06T00:33:00Z").unwrap().timestamp();
+        fault_after_actual_commit_at("gate",1,Some(cutoff)).await;
+    }
     #[tokio::test]
     #[ignore="requires isolated TEST_DATABASE_URL ending _test with CREATEDB"]
     async fn exhausted_gate_ack_retries_resume_sealed_gate_without_research_or_input_loss() {fault_after_actual_commit("gate",3).await;}

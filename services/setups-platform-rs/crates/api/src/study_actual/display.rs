@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use setups_db::study_display::{self as db, DisplayDay};
 use sqlx::PgPool;
-use super::model::{self, Source};
+use super::model::{self, OriginalSource};
 use super::projection::{self, PublishedActual};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -44,9 +44,10 @@ pub struct StudyDisplay {
 }
 
 pub async fn detail(pool: &PgPool, owner: &str, study: i64, zone: &str) -> Result<Value, &'static str> {
-    let source = model::original_source(pool, study, owner).await;
+    if let Some(value)=model::native_continuous_original::detail(pool,owner,study,zone).await? {return Ok(value);}
+    let source = model::original_view(pool, study, owner).await;
     let (start, artifact_id, identity) = match &source {
-        Ok(s) => (Some(s.replay_start()?), s.source_artifact_id, Some(s.source_identity.as_str())),
+        Ok(s) => (Some(s.display_start()?), s.source_artifact_id, Some(s.source_identity.as_str())),
         Err(_) => (None, None, None),
     };
     let snapshot = db::display_snapshot(pool, owner, study, zone, start, artifact_id, identity).await
@@ -57,7 +58,9 @@ pub async fn detail(pool: &PgPool, owner: &str, study: i64, zone: &str) -> Resul
                 json!({"studyId":study,"code":"study_display_storage_unavailable","message":message}));
             "study_display_storage_unavailable"
         })?;
-    let eligibility=match source.as_ref() {Ok(s)=>s.refresh_eligibility(chrono::Utc::now().timestamp()),Err(reason)=>Err(*reason)};
+    // Original readiness is not execution eligibility. Native original viewing
+    // never constructs spike params or an executable actual/replay Source.
+    let eligibility=model::source(pool,study,owner,chrono::Utc::now().timestamp()).await.map(|_|());
     let mut value = match snapshot.actual_row.as_ref() {
         Some(row) => super::dto(row),
         None => json!({"studyId":study,"eligibility":{"eligible":eligibility.is_ok(),"reason":eligibility.err()},
@@ -65,6 +68,9 @@ pub async fn detail(pool: &PgPool, owner: &str, study: i64, zone: &str) -> Resul
             "observedThroughUnix":null,"requestedAt":null,"startedAt":null,"completedAt":null,"replayBatchId":null,
             "progress":{},"counts":null,"meanR":null,"lastSetupAt":null,"error":null,"report":null}),
     };
+    if eligibility==Err("study_actual_native_refresh_unsupported") {
+        value["eligibility"]=json!({"eligible":false,"reason":"study_actual_native_refresh_unsupported"});
+    }
     let Some(start_day_unix) = snapshot.start_day_unix else {
         value["originalReport"] = Value::Null;
         value["originalReportUnavailableReason"] = json!(source.err().unwrap_or("execution_start_unavailable"));
@@ -122,7 +128,7 @@ pub async fn detail(pool: &PgPool, owner: &str, study: i64, zone: &str) -> Resul
     Ok(value)
 }
 
-fn combined_metadata(source: &Source, row: Option<&Value>, summary: &Value) -> Result<(i64, i64, String), &'static str> {
+fn combined_metadata(source: &OriginalSource, row: Option<&Value>, summary: &Value) -> Result<(i64, i64, String), &'static str> {
     // The row and UTC cohorts share display_snapshot's REPEATABLE READ. Derive
     // labels here, not from any separately read/assembled outer summary.
     let row = row.ok_or("post_study_identity_unavailable")?;
@@ -150,7 +156,7 @@ fn combined_metadata(source: &Source, row: Option<&Value>, summary: &Value) -> R
     Ok((cutoff, revision, job.to_owned()))
 }
 
-fn original_report(source: &Source, display: &StudyDisplay) -> Value {
+pub(crate) fn original_report(source: &OriginalSource, display: &StudyDisplay) -> Value {
     // Both bounds are sealed, never taken from actual. Explicit forecast sources
     // may observe exits after their signal-selection to_unix. Their sealed curve
     // already ends at C, and objective_series_through rejects a bound before C;
@@ -167,8 +173,8 @@ mod tests {
     use super::*;
     use setups_domain::{expectancy::*, forecast::ForecastRecipe, trend::*};
 
-    fn source() -> Source {
-        serde_json::from_value(json!({
+    fn source() -> OriginalSource {
+        let source: model::Source = serde_json::from_value(json!({
             "algorithmId":"price_volume_spike","algorithmVersion":"1.1.1","params":setups_domain::AlgorithmParams::Spike(setups_domain::SpikeParams::default()),
             "instruments":[{"exchange":"fixture","category":"linear","symbol":"FIX"}],"startUnix":600.0,
             "executionStartedAt":"1970-01-01T00:10:00Z","direction":"short",
@@ -176,9 +182,10 @@ mod tests {
             "tpPct":10.0,"slPct":3.0,"continuous":true,
             "objective":{"version":1,"trendMode":"mean","trendBendDays":"linear","trendBlendLambda":0.3,"forecast":null},
             "originalEndpoint":{},"sourceArtifactId":null,"artifact":null,"sourceIdentity":"same-study-hash","selectionFromOpenUnix":540
-        })).unwrap()
+        })).unwrap();
+        OriginalSource::from(&source)
     }
-    fn row(source: &Source) -> Value {
+    fn row(source: &OriginalSource) -> Value {
         json!({"status":"completed","revision":7,"job_id":"job-seven","observed_through_unix":86400,
             "source_identity":source.source_identity,"sourceFacts":{"tpPct":source.tp_pct,"slPct":source.sl_pct,"objective":source.objective}})
     }

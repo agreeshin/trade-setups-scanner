@@ -1,4 +1,6 @@
 use super::*;
+#[path = "resistance_original_storage_tests.rs"]
+mod original_storage;
 use setups_analytics::OhlcCandle;
 use sqlx::Row;
 use std::sync::atomic::AtomicUsize;
@@ -48,9 +50,21 @@ async fn fixture(
     seconds: i64,
     mapper: fn(&ChainJob) -> Admitted,
 ) -> (ChainJob, ContinuousRuntimeConfig, Value) {
+    fixture_with_threshold(pool,seconds,mapper,-2.0).await
+}
+async fn fixture_with_threshold(
+    pool: &PgPool, seconds: i64, mapper: fn(&ChainJob) -> Admitted, threshold:f64,
+) -> (ChainJob, ContinuousRuntimeConfig, Value) {
     let config = ContinuousRuntimeConfig::default();
-    let request = json!({"lookbackDays":600.0/86400.0,"minSetupsPerDay":[0],"minMeanExpectancy":-2.0,"adaptiveEnabled":true,
-        "study":{"algorithmId":"resistance_short","algorithmVersion":RESISTANCE_SHORT_ALGORITHM_VERSION,"maxTrials":3,"maxSeconds":seconds}});
+    let request = json!({"lookbackDays":600.0/86400.0,"minSetupsPerDay":[0],"minMeanExpectancy":threshold,"adaptiveEnabled":true,"study":{
+        "algorithmId":"resistance_short","algorithmVersion":RESISTANCE_SHORT_ALGORITHM_VERSION,"direction":"short",
+        "algorithmParams":{"approachDistancePct":100,"minScore":1,"cooldownMinutes":0,"requireDivergence":false,
+            "pivot":{"leftMinutes":1,"rightMinutes":1,"confirmationMinutes":1},"imbalance":{"timeframes":["15m"],"minWidthPercent":10000},
+            "divergenceTimeframes":["1m"],"divergence":{"length":3,"leftBars":1,"rightBars":1,"maxLag":0,"minMultiplicity":1}},
+        "algorithmSearch":{"minScore":[1,2,3]},"analyticsParams":{"clusterEnabled":false,"clusterGapMinutes":480,"timeShiftMinutes":0,"priceChangePct":null},
+        "analyticsSearch":{},"instruments":[{"exchange":"venue","category":"linear","symbol":"TEST"}],"tpLevels":[1],"slLevels":[1],
+        "horizonMinutes":1,"minClosedPerCell":1,"seed":42,"maxTrials":3,"maxSeconds":seconds}});
+    let request = json!(crate::continuous::normalize_config_with_runtime(serde_json::from_value(request).unwrap(), "resistance_short", &config).unwrap());
     setups_db::continuous::configure(pool, "admin", "resistance_short", &request, &[0.0])
         .await
         .unwrap();
@@ -142,6 +156,58 @@ fn lost_ack(stage: &'static str) -> (Persistence, Arc<AtomicUsize>) {
     )
 }
 
+#[derive(Debug)]
+struct DropProbe(Arc<AtomicUsize>);
+impl Drop for DropProbe {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+#[tokio::test]
+async fn native_cpu_worker_error_drops_resources_before_returning() {
+    let drops = Arc::new(AtomicUsize::new(0));
+    let owned = drops.clone();
+    let error = cpu(&CancellationToken::new(), move |_| {
+        let _probe = DropProbe(owned);
+        Err::<(), _>(JobError::new("test_worker_error", "injected worker failure"))
+    })
+    .await
+    .unwrap_err();
+    assert_eq!(error.code, "test_worker_error");
+    assert_eq!(drops.load(Ordering::SeqCst), 1, "worker must be joined and its owned resources dropped");
+}
+
+#[tokio::test]
+async fn native_cpu_late_cancel_joins_worker_and_drops_late_success() {
+    let cancel = CancellationToken::new();
+    let drops = Arc::new(AtomicUsize::new(0));
+    let owned = drops.clone();
+    let (started, worker_started) = tokio::sync::oneshot::channel();
+    let worker = tokio::spawn({
+        let cancel = cancel.clone();
+        async move {
+            cpu(&cancel, move |token| {
+                started.send(()).unwrap();
+                while !token.is_cancelled() {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Ok(DropProbe(owned))
+            })
+            .await
+        }
+    });
+    worker_started.await.unwrap();
+    cancel.cancel();
+    let error = tokio::time::timeout(Duration::from_secs(5), worker)
+        .await
+        .expect("cancelled blocking worker must join")
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(error.code, "chain_interrupted");
+    assert_eq!(drops.load(Ordering::SeqCst), 1, "late successful value must be dropped after join");
+}
+
 async fn recover(pool: &PgPool, previous: &ChainJob) -> ChainJob {
     db::release(pool, &previous.lease).await.unwrap();
     let lease = db::claim_owner(pool, "native-recovered")
@@ -202,9 +268,375 @@ fn assert_policy_roundtrip(
 
 #[tokio::test]
 #[ignore = "requires isolated TEST_DATABASE_URL"]
+async fn native_finalizer_accepted_policies_commit_together_and_preserve_historical_outcome() {
+    for policy in [storage::HandoffPolicy::Blocked,storage::HandoffPolicy::NativeConsumerV1] {
+        super::super::persistence_tests::isolated(move |pool| async move {
+            let (job,config,identity)=fixture(&pool,120,admitted).await;
+            let gate=finalizer_ready_gate(&pool,&job,&config,&identity).await;
+            let before=finalizer_snapshot(&pool,&job).await;
+            run_with_handoff_policy(&pool,&job,admitted(&job),"http://127.0.0.1:1","unused",&config,
+                &CancellationToken::new(),&CancellationToken::new(),&Persistence::default(),policy).await.unwrap();
+            let after=finalizer_snapshot(&pool,&job).await;
+            assert_eq!(after["generation"]["status"],"completed");
+            assert_eq!(after["generation"]["accepted"],true);
+            assert_eq!(after["generation"]["result"],gate.result);
+            for key in ["spec","start","deadline","cutoff","attempts","attemptLimit"] {
+                assert_eq!(after["generation"][key],before["generation"][key],"{key}");
+            }
+            assert_eq!(after["artifact"]["id"],Value::Null);
+            assert_eq!(after["activeGeneration"],Value::Null);
+            assert_eq!(after["handoff"]["generation_id"],job.generation_id);
+            assert_eq!(after["handoff"]["slot_id"],job.slot_id);
+            assert_finalizer_handoff(policy,after["handoff"]["status"].as_str().unwrap(),after["handoff"]["error"]["code"].as_str());
+            assert_eq!(sqlx::query_scalar::<_,i64>("select count(*) from adaptive_profiles").fetch_one(&pool).await.unwrap(),0);
+            let other=if policy==storage::HandoffPolicy::Blocked {storage::HandoffPolicy::NativeConsumerV1}else{storage::HandoffPolicy::Blocked};
+            assert!(storage::finalize_with_handoff_policy(&pool,&job,&identity,&gate,other).await.unwrap());
+            assert_eq!(finalizer_snapshot(&pool,&job).await,after,"exact completed ACK must not release old blocked rows or downgrade pending rows");
+            db::release(&pool,&job.lease).await.unwrap();
+        }).await;
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires isolated TEST_DATABASE_URL"]
+async fn native_finalizer_late_abort_rolls_back_then_recovers_same_gate_atomically() {
+    super::super::persistence_tests::isolated(|pool| async move {
+        let (job,config,identity)=fixture(&pool,120,admitted).await;
+        let gate=finalizer_ready_gate(&pool,&job,&config,&identity).await;
+        let before=finalizer_snapshot(&pool,&job).await;
+        // This fires after the accepted result/handoff/head updates, at private
+        // cleanup just before COMMIT. It is isolated fixture fault injection.
+        sqlx::raw_sql(r#"create function native_finalizer_abort() returns trigger language plpgsql as $$
+            begin
+                if not exists(select 1 from continuous_generations g
+                    join adaptive_profile_handoffs h on h.generation_id=g.id
+                    join continuous_processes p on p.owner_id=g.owner_id and p.algorithm_id=g.algorithm_id
+                    where g.id=old.generation_id and g.status='completed' and g.accepted
+                        and h.status='pending' and p.active_generation_id is null) then
+                    raise exception 'native_finalizer_not_atomic' using errcode='23514';
+                end if;
+                raise exception 'native_finalizer_late_abort' using errcode='40001';
+                return old;
+            end $$;
+            create trigger native_finalizer_abort after delete on continuous_runtime_artifacts
+                for each row execute function native_finalizer_abort();"#).execute(&pool).await.unwrap();
+        let error=run_with_handoff_policy(&pool,&job,admitted(&job),"http://127.0.0.1:1","unused",&config,
+            &CancellationToken::new(),&CancellationToken::new(),&Persistence::default(),storage::HandoffPolicy::NativeConsumerV1).await.unwrap_err();
+        assert_eq!(error.code,"persistence_unconfirmed");
+        assert_eq!(finalizer_snapshot(&pool,&job).await,before,"late failure must roll back science, handoff, released head and artifact deletion together");
+        sqlx::raw_sql("drop trigger native_finalizer_abort on continuous_runtime_artifacts;drop function native_finalizer_abort();").execute(&pool).await.unwrap();
+        let resumed=recover(&pool,&job).await;
+        assert!(!storage::finalize_with_handoff_policy(&pool,&job,&identity,&gate,storage::HandoffPolicy::NativeConsumerV1).await.unwrap(),"stale lease cannot finalize a running head");
+        run_with_handoff_policy(&pool,&resumed,admitted(&resumed),"http://127.0.0.1:1","unused",&config,
+            &CancellationToken::new(),&CancellationToken::new(),&Persistence::default(),storage::HandoffPolicy::NativeConsumerV1).await.unwrap();
+        let after=finalizer_snapshot(&pool,&resumed).await;
+        assert_eq!(after["generation"]["result"],gate.result);
+        assert_eq!(after["handoff"]["status"],"pending");
+        assert_eq!(sqlx::query_scalar::<_,i64>("select count(*) from adaptive_profile_handoffs where generation_id=$1").bind(job.generation_id).fetch_one(&pool).await.unwrap(),1);
+        assert_eq!(after["artifact"]["id"],Value::Null);
+        db::release(&pool,&resumed.lease).await.unwrap();
+    }).await;
+}
+
+#[tokio::test]
+#[ignore = "requires isolated TEST_DATABASE_URL"]
+async fn native_finalizer_lost_commit_ack_never_duplicates_requeues_or_resets_attempts() {
+    super::super::persistence_tests::isolated(|pool| async move {
+        let (job,config,identity)=fixture(&pool,120,admitted).await;
+        let gate=finalizer_ready_gate(&pool,&job,&config,&identity).await;
+        let (fault,calls)=lost_ack("native_finalize");
+        let error=run_with_handoff_policy(&pool,&job,admitted(&job),"http://127.0.0.1:1","unused",&config,
+            &CancellationToken::new(),&CancellationToken::new(),&fault,storage::HandoffPolicy::NativeConsumerV1).await.unwrap_err();
+        assert_eq!(error.code,"persistence_unconfirmed");
+        assert_eq!(calls.load(Ordering::SeqCst),3);
+        let committed=finalizer_snapshot(&pool,&job).await;
+        assert_eq!(committed["generation"]["result"],gate.result);
+        assert_eq!(committed["generation"]["status"],"completed");
+        assert_eq!(committed["handoff"]["status"],"pending");
+        assert_eq!(committed["artifact"]["id"],Value::Null);
+        assert!(recovery::active_job(&pool,&job.lease).await.unwrap().is_none());
+        db::release(&pool,&job.lease).await.unwrap();
+        assert!(storage::finalize(&pool,&job,&identity,&gate).await.unwrap(),"exact completed ACK is lease-independent and stays pending under Blocked policy");
+        assert_eq!(finalizer_snapshot(&pool,&job).await,committed);
+        // Model a consumer admission-limit outcome, not fabricated science.
+        sqlx::query(r#"update adaptive_profile_handoffs set status='blocked',error='{"code":"profile_total_limit","limit":1}'::jsonb where generation_id=$1"#).bind(job.generation_id).execute(&pool).await.unwrap();
+        let limited=finalizer_snapshot(&pool,&job).await;
+        assert!(storage::finalize_with_handoff_policy(&pool,&job,&identity,&gate,storage::HandoffPolicy::NativeConsumerV1).await.unwrap());
+        assert!(!storage::queue_handoff_after_native_consumer_ready(&pool,"admin",job.generation_id).await.unwrap());
+        assert_eq!(finalizer_snapshot(&pool,&job).await,limited,"neither ACK retry nor historical release bypasses profile limits");
+        sqlx::query("update adaptive_profile_handoffs set status='pending',error=null where generation_id=$1").bind(job.generation_id).execute(&pool).await.unwrap();
+        assert_eq!(setups_db::continuous::profiles::accept_handoffs(&pool,"admin").await.unwrap(),1);
+        assert_eq!(setups_db::continuous::profiles::accept_handoffs(&pool,"admin").await.unwrap(),0);
+        // Simulate already charged consumer progress; finalization ACKs must
+        // never grant a new initialization attempt or overwrite its outcome.
+        sqlx::query("update continuous_generations set live_init_attempts=1,live_init_status='retry' where id=$1").bind(job.generation_id).execute(&pool).await.unwrap();
+        let consumed=finalizer_snapshot(&pool,&job).await;
+        assert!(storage::finalize_with_handoff_policy(&pool,&job,&identity,&gate,storage::HandoffPolicy::NativeConsumerV1).await.unwrap());
+        assert_eq!(finalizer_snapshot(&pool,&job).await,consumed);
+        assert_eq!(consumed["handoff"]["status"],"accepted");
+        assert_eq!(consumed["generation"]["attempts"],1);
+    }).await;
+}
+
+#[tokio::test]
+#[ignore = "requires isolated TEST_DATABASE_URL"]
+async fn native_finalizer_ready_no_winner_never_creates_handoff() {
+    fn infeasible(job:&ChainJob)->Admitted {
+        let mut a=admitted(job);
+        a.spec.plan.search=serde_json::from_value(json!({"cooldownMinutes":[0]})).unwrap();
+        a.spec.analytics_search.insert("timeShiftMinutes".into(),vec![json!(0),json!(1),json!(2)]);
+        a
+    }
+    super::super::persistence_tests::isolated(|pool| async move {
+        let (job,mut config,_)=fixture(&pool,120,infeasible).await;
+        config.optimizer.max_setups_per_candidate=1;
+        run_with_handoff_policy(&pool,&job,infeasible(&job),"http://127.0.0.1:1","unused",&config,
+            &CancellationToken::new(),&CancellationToken::new(),&Persistence::default(),storage::HandoffPolicy::NativeConsumerV1).await.unwrap();
+        let after=finalizer_snapshot(&pool,&job).await;
+        assert_eq!(after["generation"]["accepted"],false);
+        assert_eq!(after["generation"]["result"]["reason"],"no_winner");
+        assert_eq!(after["handoff"],Value::Null);
+        assert_eq!(after["artifact"]["id"],Value::Null);
+        assert_eq!(sqlx::query_scalar::<_,i64>("select count(*) from adaptive_profiles").fetch_one(&pool).await.unwrap(),0);
+        db::release(&pool,&job.lease).await.unwrap();
+    }).await;
+}
+
+#[test]
+fn native_finalizer_policy_default_is_blocked() {
+    assert_eq!(storage::HandoffPolicy::default(),storage::HandoffPolicy::Blocked);
+}
+
+fn assert_finalizer_handoff(policy:storage::HandoffPolicy,status:&str,code:Option<&str>) {
+    match policy {
+        storage::HandoffPolicy::Blocked=>{assert_eq!(status,"blocked");assert_eq!(code,Some(storage::HANDOFF_UNAVAILABLE));},
+        storage::HandoffPolicy::NativeConsumerV1=>{assert_eq!(status,"pending");assert_eq!(code,None);},
+    }
+}
+
+async fn finalizer_ready_gate(pool:&PgPool,job:&ChainJob,config:&ContinuousRuntimeConfig,identity:&Value)->recovery::Gate {
+    setups_db::continuous::pause(pool,"admin","resistance_short").await.unwrap();
+    setups_db::continuous::maintenance::set_paused(pool,"admin",true).await.unwrap();
+    let (fault,calls)=lost_ack("native_gate");
+    let error=run_with_handoff_policy(pool,job,admitted(job),"http://127.0.0.1:1","unused",config,
+        &CancellationToken::new(),&CancellationToken::new(),&fault,storage::HandoffPolicy::Blocked).await.unwrap_err();
+    assert_eq!(error.code,"persistence_unconfirmed");
+    assert_eq!(calls.load(Ordering::SeqCst),3);
+    let gate=recovery::load(pool,job,identity).await.unwrap().gate.unwrap();
+    assert!(gate.accepted,"fixture requires genuine accepted native analytics");
+    gate
+}
+
+async fn finalizer_snapshot(pool:&PgPool,job:&ChainJob)->Value {
+    sqlx::query_scalar(r#"select jsonb_build_object(
+        'generation',jsonb_build_object('status',g.status,'phase',g.phase,'accepted',g.accepted,'result',g.result,'spec',g.spec,
+            'start',g.execution_started_at,'deadline',g.research_deadline,'cutoff',g.observation_cutoff,
+            'attempts',g.live_init_attempts,'attemptLimit',g.live_init_attempt_limit,'reserved',g.reserved_bytes),
+        'activeGeneration',p.active_generation_id,'activeStudy',p.active_study_id,'nextSlot',p.next_slot,'retryCount',p.retry_count,
+        'artifact',jsonb_build_object('id',a.generation_id,'identity',a.identity,'gate',a.gate_result),
+        'handoff',(select to_jsonb(h) from adaptive_profile_handoffs h where h.generation_id=g.id))
+        from continuous_generations g join continuous_processes p on p.owner_id=g.owner_id and p.algorithm_id=g.algorithm_id
+        left join continuous_runtime_artifacts a on a.generation_id=g.id where g.id=$1"#)
+        .bind(job.generation_id).fetch_one(pool).await.unwrap()
+}
+
+#[tokio::test]
+#[ignore = "requires isolated TEST_DATABASE_URL"]
+async fn native_handoff_explicit_bridge_preserves_accepted_science_and_profile_controls() {
+    use setups_db::continuous::{live, profiles};
+    super::super::persistence_tests::isolated(|pool| async move {
+        let (job, config, _) = fixture(&pool, 120, admitted).await;
+        run_with_handoff_policy(&pool, &job, admitted(&job), "http://127.0.0.1:1", "unused", &config,
+            &CancellationToken::new(), &CancellationToken::new(), &Persistence::default(), storage::HandoffPolicy::Blocked).await.unwrap();
+        let before: Value = sqlx::query_scalar("select jsonb_build_object('spec',spec,'result',result,'start',execution_started_at,'deadline',research_deadline,'cutoff',observation_cutoff) from continuous_generations where id=$1")
+            .bind(job.generation_id).fetch_one(&pool).await.unwrap();
+        assert_eq!(profiles::accept_handoffs(&pool, "admin").await.unwrap(), 0, "default finalization is still blocked");
+        // Test-only explicit readiness boundary. There is deliberately no
+        // production caller until the Adaptive pending owner is proven ready.
+        assert!(storage::queue_handoff_after_native_consumer_ready(&pool, "admin", job.generation_id).await.unwrap());
+        assert!(!storage::queue_handoff_after_native_consumer_ready(&pool, "admin", job.generation_id).await.unwrap());
+        assert!(!storage::queue_handoff_after_native_consumer_ready(&pool, "other-owner", job.generation_id).await.unwrap());
+        assert_eq!(profiles::accept_handoffs(&pool, "admin").await.unwrap(), 1);
+        assert_eq!(profiles::accept_handoffs(&pool, "admin").await.unwrap(), 0);
+        profiles::set_permission(&pool, "admin", "resistance_short", true).await.unwrap();
+        let projected = live::resistance::slot_projections(&pool, "admin").await.unwrap();
+        assert!(projected.active.is_empty());
+        assert_eq!(projected.pending.len(), 1);
+        let pending = &projected.pending[0];
+        assert_eq!(pending.profile.slot.slot_id, job.slot_id);
+        assert_eq!(pending.profile.slot.generation_id, job.generation_id);
+        assert_eq!(pending.profile.slot.spec, before["spec"]);
+        assert_eq!(pending.profile.slot.result, before["result"]);
+        assert_eq!(pending.profile.slot.selected_cell, before["result"]["analytics"]["winner"]["recommendation"]);
+        assert_eq!(pending.profile.slot.min_setups_per_day, job.spec["minSetupsPerDay"].as_f64().unwrap());
+        setups_worker::adaptive::resistance::Profile::parse(pending.profile.slot.clone()).unwrap();
+        let listed = profiles::list(&pool, "admin", Some("resistance_short"), 0, 100).await.unwrap();
+        assert_eq!(listed["profiles"][0]["selectedCell"], before["result"]["analytics"]["winner"]["recommendation"]);
+        assert_eq!(listed["profiles"][0]["meanExpectancy"].as_f64(), before["result"]["analytics"]["winner"]["mean_score"].as_f64());
+        let stop = profiles::ProfileCommand {expected_revision:1,expected_generation_id:job.generation_id,request_id:"native-handoff-stop-0001".into()};
+        assert!(matches!(profiles::command(&pool, "admin", job.slot_id, false, &stop).await.unwrap(), profiles::CommandOutcome::Applied(_)));
+        assert!(!storage::queue_handoff_after_native_consumer_ready(&pool, "admin", job.generation_id).await.unwrap());
+        assert!(live::resistance::slot_projections(&pool, "admin").await.unwrap().pending.is_empty());
+        profiles::acknowledge_stops(&pool, "admin").await.unwrap();
+        let play = profiles::ProfileCommand {expected_revision:2,request_id:"native-handoff-play-0001".into(),..stop};
+        assert!(matches!(profiles::command(&pool, "admin", job.slot_id, true, &play).await.unwrap(), profiles::CommandOutcome::Applied(_)));
+        assert_eq!(live::resistance::slot_projections(&pool, "admin").await.unwrap().pending.len(), 1);
+        let after: Value = sqlx::query_scalar("select jsonb_build_object('spec',spec,'result',result,'start',execution_started_at,'deadline',research_deadline,'cutoff',observation_cutoff) from continuous_generations where id=$1")
+            .bind(job.generation_id).fetch_one(&pool).await.unwrap();
+        assert_eq!(after, before, "handoff and controls cannot rewrite accepted science/start provenance");
+        assert_eq!(sqlx::query_scalar::<_,i32>("select live_init_attempts from continuous_generations where id=$1").bind(job.generation_id).fetch_one(&pool).await.unwrap(), 0);
+    }).await;
+}
+
+#[tokio::test]
+#[ignore = "requires isolated TEST_DATABASE_URL"]
+async fn native_handoff_bridge_rejects_nonaccepted_or_corrupt_science_without_rewriting_it() {
+    super::super::persistence_tests::isolated(|pool| async move {
+        let (job, config, _) = fixture(&pool, 120, admitted).await;
+        run_with_handoff_policy(&pool, &job, admitted(&job), "http://127.0.0.1:1", "unused", &config,
+            &CancellationToken::new(), &CancellationToken::new(), &Persistence::default(), storage::HandoffPolicy::Blocked).await.unwrap();
+        let original: Value = sqlx::query_scalar("select result from continuous_generations where id=$1").bind(job.generation_id).fetch_one(&pool).await.unwrap();
+        sqlx::query("update continuous_generations set accepted=false where id=$1").bind(job.generation_id).execute(&pool).await.unwrap();
+        assert!(storage::queue_handoff_after_native_consumer_ready(&pool, "admin", job.generation_id).await.is_err());
+        sqlx::query("update continuous_generations set accepted=true where id=$1").bind(job.generation_id).execute(&pool).await.unwrap();
+        for path in ["{studyHash}","{analytics,winner,recommendation}","{liveOrigin,seed}","{analytics,origin,options,to_unix}"] {
+            let corrupted: Value = sqlx::query_scalar("update continuous_generations set result=jsonb_set($2,$3::text[], '\"incompatible\"'::jsonb) where id=$1 returning result")
+                .bind(job.generation_id).bind(&original).bind(path).fetch_one(&pool).await.unwrap();
+            assert!(storage::queue_handoff_after_native_consumer_ready(&pool, "admin", job.generation_id).await.is_err(), "{path}");
+            let retained: Value = sqlx::query_scalar("select result from continuous_generations where id=$1").bind(job.generation_id).fetch_one(&pool).await.unwrap();
+            assert_eq!(retained, corrupted, "rejection must not repair or reinterpret immutable science");
+        }
+        let status: String = sqlx::query_scalar("select status from adaptive_profile_handoffs where generation_id=$1").bind(job.generation_id).fetch_one(&pool).await.unwrap();
+        assert_eq!(status, "blocked");
+        assert_eq!(sqlx::query_scalar::<_,i64>("select count(*) from adaptive_profiles").fetch_one(&pool).await.unwrap(), 0);
+        sqlx::query("update continuous_generations set result=$2 where id=$1").bind(job.generation_id).bind(&original).execute(&pool).await.unwrap();
+        sqlx::query(r#"update adaptive_profile_handoffs set error='{"code":"profile_total_limit","limit":1}'::jsonb where generation_id=$1"#).bind(job.generation_id).execute(&pool).await.unwrap();
+        assert!(!storage::queue_handoff_after_native_consumer_ready(&pool, "admin", job.generation_id).await.unwrap(), "consumer readiness cannot clear a profile admission limit");
+        assert_eq!(sqlx::query_scalar::<_,String>("select error->>'code' from adaptive_profile_handoffs where generation_id=$1").bind(job.generation_id).fetch_one(&pool).await.unwrap(), "profile_total_limit");
+    }).await;
+}
+
+#[tokio::test]
+#[ignore = "requires isolated TEST_DATABASE_URL"]
+async fn native_continuous_owner_dispatch_preserves_frozen_input_monitor_and_policy_handoff() {
+    fn mapped(job: &ChainJob) -> Admitted {
+        let config = ContinuousRuntimeConfig::default();
+        super::super::resistance_admission::map_job(job, &config, &super::super::resistance_resources(&config)).unwrap()
+    }
+    super::super::persistence_tests::isolated(|pool| async move {
+        let (job, config, identity) = fixture(&pool, 120, mapped).await;
+        setups_db::continuous::pause(&pool, "admin", "resistance_short").await.unwrap();
+        setups_db::continuous::maintenance::set_paused(&pool, "admin", true).await.unwrap();
+        let observed = Arc::new(AtomicUsize::new(0)); let seen = observed.clone();
+        let persistence = Persistence { after_success: Some(Arc::new(move |stage| {
+            assert_ne!(stage, "load", "native dispatch must precede legacy recovery/DTO decoding");
+            if stage == "native_load" {seen.fetch_add(1, Ordering::SeqCst);}
+            Ok(())
+        })) };
+        let shutdown = CancellationToken::new();
+        super::super::run_owner(&pool, &job.lease, "http://127.0.0.1:1", "unused", &config, &shutdown, LeaseInstant::now(), &persistence).await.unwrap();
+        assert_eq!(observed.load(Ordering::SeqCst), 1);
+        let row = sqlx::query("select status,accepted,result,error,study_id,spec,execution_started_at,research_deadline,observation_cutoff from continuous_generations where id=$1")
+            .bind(job.generation_id).fetch_one(&pool).await.unwrap();
+        assert_eq!(row.get::<String,_>("status"), "completed", "native owner failed: {:?}", row.get::<Option<Value>,_>("error"));
+        assert!(row.get::<bool,_>("accepted"));
+        assert_eq!(row.get::<i64,_>("study_id"), job.study_id);
+        assert_eq!(row.get::<Value,_>("spec"), job.spec);
+        assert_eq!(row.get::<chrono::DateTime<chrono::Utc>,_>("execution_started_at"), job.execution_started_at);
+        assert_eq!(row.get::<Option<chrono::DateTime<chrono::Utc>>,_>("research_deadline"), job.research_deadline);
+        assert_eq!(row.get::<i64,_>("observation_cutoff"), job.observation_cutoff);
+        let result = row.get::<Value,_>("result");
+        assert_eq!(result["liveOrigin"], json!({"version":1,"capturedAt":"2026-12-04T00:00:00Z","seed":42}));
+        let saved: Value = sqlx::query_scalar("select result from optimization_studies where id=$1").bind(job.study_id).fetch_one(&pool).await.unwrap();
+        assert_eq!(saved["nativeSpecSha256"], identity["nativeStudySha256"]);
+        assert_eq!(result["studyHash"], saved["studyHash"]);
+        assert_eq!(result["inputHash"], saved["inputHash"]);
+        let handoff = sqlx::query("select status,error->>'code' code from adaptive_profile_handoffs where generation_id=$1").bind(job.generation_id).fetch_one(&pool).await.unwrap();
+        let code=handoff.get::<Option<String>,_>("code");
+        assert_finalizer_handoff(NATIVE_HANDOFF_POLICY,&handoff.get::<String,_>("status"),code.as_deref());
+        assert_eq!(sqlx::query_scalar::<_,i64>("select count(*) from continuous_generations").fetch_one(&pool).await.unwrap(), 1);
+        assert_eq!(sqlx::query_scalar::<_,i64>("select count(*) from replay_runs where continuous_generation_id=$1 and status='done'").bind(job.generation_id).fetch_one(&pool).await.unwrap(), 1);
+        assert_eq!(sqlx::query_scalar::<_,i64>("select count(*) from adaptive_profiles").fetch_one(&pool).await.unwrap(), 0);
+        assert_eq!(sqlx::query_scalar::<_,i64>("select count(*) from continuous_runtime_artifacts").fetch_one(&pool).await.unwrap(), 0);
+        assert!(db::prepare_next(&pool, &job.lease).await.unwrap().is_none());
+        db::release(&pool, &job.lease).await.unwrap();
+    }).await;
+}
+
+#[tokio::test]
+#[ignore = "requires isolated TEST_DATABASE_URL"]
+async fn native_checkpoint_committed_ack_retry_reuses_compact_store_for_next_packet() {
+    super::super::persistence_tests::isolated(|pool| async move {
+        let (job, config, identity) = fixture(&pool, 120, admitted).await;
+        let checkpoint_calls = Arc::new(AtomicUsize::new(0));
+        let progress_calls = Arc::new(AtomicUsize::new(0));
+        let checkpoints = checkpoint_calls.clone();
+        let progresses = progress_calls.clone();
+        let persistence = Persistence {
+            after_success: Some(Arc::new(move |stage| match stage {
+                "native_checkpoint" => {
+                    if checkpoints.fetch_add(1, Ordering::SeqCst) == 0 {
+                        Err(sqlx::Error::PoolTimedOut.into())
+                    } else {
+                        Ok(())
+                    }
+                }
+                "native_progress" => {
+                    if progresses.fetch_add(1, Ordering::SeqCst) == 1 {
+                        // Stop immediately after the second committed checkpoint;
+                        // post-chain and process recovery are covered separately.
+                        Err(setups_db::DbError::Json("focused second-packet stop".into()))
+                    } else {
+                        Ok(())
+                    }
+                }
+                _ => Ok(()),
+            })),
+        };
+        let error = run(
+            &pool,
+            &job,
+            admitted(&job),
+            "http://127.0.0.1:1",
+            "unused",
+            &config,
+            &CancellationToken::new(),
+            &CancellationToken::new(),
+            &persistence,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code, "database_error");
+        assert_eq!(checkpoint_calls.load(Ordering::SeqCst), 3, "commit, lost ACK retry, next packet");
+        assert_eq!(progress_calls.load(Ordering::SeqCst), 2);
+
+        let state = recovery::load(&pool, &job, &identity).await.unwrap();
+        assert_eq!(state.checkpoint_sequence, 3, "genesis plus two distinct committed packets");
+        let saved: Value = serde_json::from_slice(state.checkpoint.as_ref().unwrap()).unwrap();
+        assert_eq!(saved["progress"]["committed_trials"], 2);
+        assert_eq!(saved["progress"]["committed_packets"], 2);
+        let ledger = saved["ledger"].as_array().unwrap();
+        assert_eq!(ledger.len(), 2);
+        let first_core = ledger[0]["core_steps"].as_u64().unwrap();
+        let second_core = ledger[1]["core_steps"].as_u64().unwrap();
+        let committed_core = saved["progress"]["committed_core_steps"].as_u64().unwrap();
+        assert!(first_core > 0, "baseline must contain a genuine core walk");
+        assert_eq!(second_core, 0, "compatible later packet must replay the retained compact tape");
+        assert_eq!(committed_core, first_core + second_core);
+        assert_eq!(committed_core, first_core, "same-store reuse adds no second genuine core walk");
+        println!("compact_same_store first_core={first_core} second_core={second_core} committed_core={committed_core}");
+        assert_eq!(sqlx::query_scalar::<_, i64>("select count(*) from optimization_studies").fetch_one(&pool).await.unwrap(), 1);
+        db::release(&pool, &job.lease).await.unwrap();
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "requires isolated TEST_DATABASE_URL"]
 async fn native_continuous_search_replay_analytics_gate_resume_preserves_original_chain() {
     super::super::persistence_tests::isolated(|pool| async move {
         let (mut job, config, identity) = fixture(&pool, 120, admitted).await;
+        let mut restart_observed = false;
         let cancel = CancellationToken::new(); let shutdown = CancellationToken::new();
         let stale = job.clone();
         // Both admission pauses leave this already-admitted full chain eligible.
@@ -236,6 +668,27 @@ async fn native_continuous_search_replay_analytics_gate_resume_preserves_origina
                     let saved: Value = serde_json::from_slice(state.checkpoint.as_ref().unwrap()).unwrap();
                     assert_eq!(saved["failure_policy"], "continuous_setup_cap_infeasible");
                     assert_eq!(saved["candidate_setup_cap"], config.optimizer.max_setups_per_candidate);
+                    let ledger = saved["ledger"].as_array().unwrap();
+                    assert_eq!(ledger.len(), 1);
+                    let first_core = ledger[0]["core_steps"].as_u64().unwrap();
+                    assert!(first_core > 0, "saved first packet must contain a genuine core walk");
+                    assert_eq!(saved["progress"]["committed_core_steps"], first_core);
+                    job = recover(&pool, &job).await;
+                    assert_eq!(admitted(&job).identity(&job).unwrap(), identity);
+                    let (second_fault, second_calls) = lost_ack("native_checkpoint");
+                    let error = run(&pool, &job, admitted(&job), "http://127.0.0.1:1", "unused", &config, &cancel, &shutdown, &second_fault).await.unwrap_err();
+                    assert_eq!(error.code, "persistence_unconfirmed");
+                    assert_eq!(second_calls.load(Ordering::SeqCst), 3);
+                    let second = recovery::load(&pool, &job, &identity).await.unwrap();
+                    assert_eq!(second.checkpoint_sequence, 3);
+                    let saved: Value = serde_json::from_slice(second.checkpoint.as_ref().unwrap()).unwrap();
+                    let ledger = saved["ledger"].as_array().unwrap();
+                    assert_eq!(ledger.len(), 2);
+                    let rebuilt_core = ledger[1]["core_steps"].as_u64().unwrap();
+                    assert!(rebuilt_core > 0, "process recovery must rebuild compact performance state");
+                    assert!(saved["progress"]["committed_core_steps"].as_u64().unwrap() > first_core);
+                    restart_observed = true;
+                    println!("compact_restart first_core={first_core} rebuilt_core={rebuilt_core} committed_core={}", saved["progress"]["committed_core_steps"].as_u64().unwrap());
                 },
                 "native_search" => {
                     let result = state.search_result.as_ref().unwrap();
@@ -262,6 +715,7 @@ async fn native_continuous_search_replay_analytics_gate_resume_preserves_origina
         assert_eq!(gate.result["liveOrigin"], json!({"version":1,"capturedAt":"2026-12-04T00:00:00Z","seed":42}));
         let search = state.search_result.as_ref().unwrap();
         let outcome = assert_policy_roundtrip(search, identity["nativeStudySha256"].as_str().unwrap(), config.optimizer.max_setups_per_candidate);
+        assert!(restart_observed, "exhausted ACK recovery must exercise a second joined packet");
         assert!(!outcome.baseline_infeasible);
         assert_eq!(outcome.progress.infeasible_trials, 0);
         assert_eq!(gate.result["failurePolicy"], search["failurePolicy"]);
@@ -282,8 +736,8 @@ async fn native_continuous_search_replay_analytics_gate_resume_preserves_origina
         assert!(row.get::<bool, _>("accepted"));
         assert_eq!(row.get::<Value, _>("result"), gate.result);
         let handoff = sqlx::query("select status,error->>'code' code from adaptive_profile_handoffs where generation_id=$1").bind(job.generation_id).fetch_one(&pool).await.unwrap();
-        assert_eq!(handoff.get::<String, _>("status"), "blocked");
-        assert_eq!(handoff.get::<String, _>("code"), storage::HANDOFF_UNAVAILABLE);
+        let code=handoff.get::<Option<String>,_>("code");
+        assert_finalizer_handoff(NATIVE_HANDOFF_POLICY,&handoff.get::<String,_>("status"),code.as_deref());
         assert_eq!(sqlx::query_scalar::<_, i64>("select count(*) from adaptive_profiles").fetch_one(&pool).await.unwrap(), 0);
         assert_eq!(sqlx::query_scalar::<_, i64>("select count(*) from continuous_runtime_artifacts").fetch_one(&pool).await.unwrap(), 0);
         assert_eq!(sqlx::query_scalar::<_, i64>("select count(*) from replay_runs where status='done' and algorithm_id='resistance_short'").fetch_one(&pool).await.unwrap(), 1);

@@ -133,6 +133,23 @@ pub fn registered(id: &str) -> bool {
     setups_optimizer::default_parameter_descriptors(id).is_ok()
 }
 
+fn research_algorithm(id: &str) -> bool {
+    crate::controls::ALGORITHM_IDS.contains(&id)
+}
+
+// HTTP research admission is separate from the legacy numeric optimizer registry.
+fn normalize_config_with_runtime(
+    config: ContinuousConfig,
+    algorithm: &str,
+    runtime: &ContinuousRuntimeConfig,
+) -> Result<ContinuousConfig, String> {
+    if algorithm == setups_domain::resistance::RESISTANCE_SHORT_ALGORITHM_ID {
+        return runtime::resistance_admission::normalize(config, runtime, &runtime::resistance_resources(runtime))
+            .map_err(|error| error.message);
+    }
+    normalize_config(config, algorithm, &runtime.optimizer)
+}
+
 pub fn normalize_config(
     mut config: ContinuousConfig,
     algorithm: &str,
@@ -277,7 +294,7 @@ async fn profiles(State(state):State<Arc<ContinuousState>>,headers:HeaderMap,que
     if let Err(error)=guard_auth(&state.auth,&headers,false) {return error;}
     let Ok(Query(query))=query else {return response(StatusCode::BAD_REQUEST,json!({"error":"invalid_query"}));};
     let offset=query.offset.unwrap_or(0);let limit=query.limit.unwrap_or(50);
-    if offset<0 || !(1..=100).contains(&limit) || query.algorithm_id.as_deref().is_some_and(|a|!registered(a)) {
+    if offset<0 || !(1..=100).contains(&limit) || query.algorithm_id.as_deref().is_some_and(|a|!research_algorithm(a)) {
         return response(StatusCode::BAD_REQUEST,json!({"error":"invalid_query"}));
     }
     match db::profiles::list(&state.pool,ADMIN_OWNER,query.algorithm_id.as_deref(),offset,limit).await {
@@ -313,7 +330,7 @@ async fn profile_play(State(state):State<Arc<ContinuousState>>,headers:HeaderMap
 }
 async fn retry_recovery(State(state):State<Arc<ContinuousState>>,headers:HeaderMap,Path(id):Path<String>)->Response {
     if let Err(error)=guard_auth(&state.auth,&headers,true) {return error;}
-    if !registered(&id) {return response(StatusCode::BAD_REQUEST,json!({"error":"unknown_algorithm"}));}
+    if !research_algorithm(&id) {return response(StatusCode::BAD_REQUEST,json!({"error":"unknown_algorithm"}));}
     match db::retry_recovery(&state.pool,ADMIN_OWNER,&id).await {
         Ok(true)=>{state.notify.notify_waiters();current_response(&state,&id,StatusCode::ACCEPTED).await},
         Ok(false)=>response(StatusCode::CONFLICT,json!({"error":"research_recovery_not_eligible"})),
@@ -410,7 +427,7 @@ async fn list(
     if query
         .algorithm_id
         .as_deref()
-        .is_some_and(|id| !registered(id))
+        .is_some_and(|id| !research_algorithm(id))
     {
         return response(
             StatusCode::BAD_REQUEST,
@@ -433,7 +450,7 @@ async fn detail(
     if let Err(e) = guard_auth(&state.auth, &headers, false) {
         return e;
     }
-    if !registered(&id) {
+    if !research_algorithm(&id) {
         return response(
             StatusCode::BAD_REQUEST,
             json!({"error":"unknown_algorithm"}),
@@ -452,7 +469,12 @@ async fn configure(
     }
     let config = serde_json::from_str::<ContinuousConfig>(&body)
         .map_err(|e| e.to_string())
-        .and_then(|c| normalize_config(c, &id, &state.config.optimizer));
+        .and_then(|c| {
+            if !research_algorithm(&id) {
+                return Err("algorithmId differs from process identity".into());
+            }
+            normalize_config_with_runtime(c, &id, &state.config)
+        });
     let config = match config {
         Ok(c) => c,
         Err(e) => {
@@ -487,7 +509,7 @@ async fn start(
     if let Err(e) = guard_auth(&state.auth, &headers, true) {
         return e;
     }
-    if !registered(&id) {
+    if !research_algorithm(&id) {
         return response(
             StatusCode::BAD_REQUEST,
             json!({"error":"unknown_algorithm"}),
@@ -519,7 +541,7 @@ async fn pause(
     if let Err(error) = guard_auth(&state.auth, &headers, true) {
         return error;
     }
-    if !registered(&id) {
+    if !research_algorithm(&id) {
         return response(StatusCode::BAD_REQUEST, json!({"error":"unknown_algorithm"}));
     }
     match db::pause(&state.pool, ADMIN_OWNER, &id).await {
@@ -539,7 +561,7 @@ async fn stop(
     if let Err(e) = guard_auth(&state.auth, &headers, true) {
         return e;
     }
-    if !registered(&id) {
+    if !research_algorithm(&id) {
         return response(
             StatusCode::BAD_REQUEST,
             json!({"error":"unknown_algorithm"}),
@@ -557,6 +579,82 @@ async fn stop(
 #[cfg(test)]
 mod tests {
     use super::ContinuousRuntimeConfig;
+
+    fn native_config() -> super::ContinuousConfig {
+        serde_json::from_value(serde_json::json!({"lookbackDays":1.5,"minSetupsPerDay":[0,0.6],"minMeanExpectancy":-0.25,"adaptiveEnabled":true,"study":{
+            "algorithmId":"resistance_short","algorithmVersion":setups_domain::resistance::RESISTANCE_SHORT_ALGORITHM_VERSION,
+            "algorithmParams":setups_domain::ResistanceShortParams::default(),"algorithmSearch":{"requireDivergence":[false,true]},
+            "analyticsParams":{"clusterEnabled":false,"clusterGapMinutes":480,"timeShiftMinutes":0,"priceChangePct":null},"analyticsSearch":{},
+            "instruments":[{"exchange":"venue","category":"linear","symbol":"TEST"}],"direction":"short","seed":42,"maxTrials":3,"maxSeconds":120
+        }})).unwrap()
+    }
+
+    #[test]
+    fn native_continuous_normalization_selects_typed_mapper_without_registry_activation() {
+        let runtime = ContinuousRuntimeConfig::default();
+        let original = native_config();
+        let expected = super::runtime::resistance_admission::normalize(original.clone(), &runtime, &super::runtime::resistance_resources(&runtime)).unwrap();
+        let actual = super::normalize_config_with_runtime(original, "resistance_short", &runtime).unwrap();
+        assert_eq!(actual, expected);
+        assert_eq!(super::normalize_config_with_runtime(actual.clone(), "resistance_short", &runtime).unwrap(), actual);
+        for bytes in [32*1024*1024, 64*1024*1024, 512*1024*1024] {
+            let mut configured = runtime.clone(); configured.optimizer.max_working_bytes = bytes;
+            let limits = super::runtime::resistance_resources(&configured).limits;
+            let detector = limits.study.research.detector;
+            assert!(2*(detector.max_working_bytes + detector.max_output_bytes) <= limits.max_working_bytes);
+            let original_bytes = setups_optimizer::RESISTANCE_CONTINUOUS_ORIGINAL_MAX_BYTES.min(limits.max_working_bytes / 8);
+            assert!(2*(detector.max_working_bytes + detector.max_output_bytes) + original_bytes <= limits.max_working_bytes);
+            assert!(2*original_bytes + detector.max_output_bytes <= limits.max_working_bytes);
+            assert!(8*limits.max_replay_bytes + 2*detector.max_output_bytes <= limits.max_working_bytes);
+            assert!(2*limits.max_analysis_bytes + detector.max_output_bytes <= limits.max_working_bytes);
+            assert!(limits.max_working_bytes <= bytes);
+            super::normalize_config_with_runtime(native_config(), "resistance_short", &configured).unwrap();
+        }
+        assert_eq!(actual.study["algorithmSearch"]["requireDivergence"], serde_json::json!([false,true]));
+        for field in ["fromUnix","toUnix","minSetupsPerDay","setupMaturity","bootstrap","failurePolicy","limits","archiveRoot"] {
+            assert!(actual.study.get(field).is_none(), "{field} stays server-owned");
+        }
+        assert!(super::research_algorithm("resistance_short"));
+        assert!(!super::registered("resistance_short"));
+        assert!(!super::registered("missing"));
+        assert!(setups_optimizer::default_parameter_descriptors("resistance_short").is_err());
+        assert!(super::normalize_config(native_config(), "resistance_short", &runtime.optimizer).is_err());
+        assert!(super::normalize_config(native_config(), "price_volume_spike", &runtime.optimizer).is_err());
+        let mut invalid_runtime = runtime.clone(); invalid_runtime.max_runtime_bytes = 0;
+        assert_eq!(super::normalize_config_with_runtime(native_config(), "resistance_short", &invalid_runtime).unwrap_err(), "invalid trusted native continuous resources");
+        for field in ["fromUnix","setupMaturity","bootstrap","failurePolicy","limits","archiveRoot"] {
+            let mut config = native_config(); config.study[field] = serde_json::json!(0);
+            assert!(super::normalize_config_with_runtime(config, "resistance_short", &runtime).is_err(), "{field}");
+        }
+    }
+
+    #[tokio::test]
+    async fn native_continuous_auth_and_invalid_config_precede_database() {
+        use tower::ServiceExt;
+        let state = std::sync::Arc::new(super::ContinuousState {
+            pool:sqlx::postgres::PgPoolOptions::new().connect_lazy("postgres://invalid:invalid@127.0.0.1:1/never_connect_test").unwrap(),
+            auth:std::sync::Arc::new(crate::auth::SessionAuth::new(&["fixture-key".into()])),config:ContinuousRuntimeConfig::default(),
+            notify:std::sync::Arc::new(tokio::sync::Notify::new()),available:std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        });
+        let app = super::continuous_router(state);
+        for authenticated in [false,true] {
+            let mut builder = axum::http::Request::builder().method("PUT").uri("/v1/continuous-studies/resistance_short");
+            if authenticated {builder = builder.header("x-api-key", "fixture-key");}
+            let mut config = native_config();
+            config.study["direction"] = serde_json::json!("long");
+            let result = app.clone().oneshot(builder.body(axum::body::Body::from(serde_json::to_string(&config).unwrap())).unwrap()).await.unwrap();
+            assert_eq!(result.status(), if authenticated {axum::http::StatusCode::BAD_REQUEST} else {axum::http::StatusCode::UNAUTHORIZED});
+            if authenticated {
+                let bytes = axum::body::to_bytes(result.into_body(), 4096).await.unwrap();
+                let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(body["error"], "invalid_config");
+            }
+        }
+        for (method, path) in [("GET","/v1/continuous-studies/resistance_short"),("POST","/v1/continuous-studies/resistance_short/start"),("POST","/v1/continuous-studies/resistance_short/pause"),("POST","/v1/continuous-studies/resistance_short/stop"),("POST","/v1/continuous-studies/resistance_short/recovery/retry")] {
+            let result = app.clone().oneshot(axum::http::Request::builder().method(method).uri(path).body(axum::body::Body::empty()).unwrap()).await.unwrap();
+            assert_eq!(result.status(), axum::http::StatusCode::UNAUTHORIZED, "{method} {path}");
+        }
+    }
 
     #[tokio::test]
     async fn independent_profile_and_permission_routes_authenticate_before_database_access() {

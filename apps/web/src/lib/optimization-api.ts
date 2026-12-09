@@ -66,18 +66,22 @@ export interface OptimizationBest {
   trendMode?: StudyTrendMode;
   trendBendDays?: TrendBendDays;
   trendBlendLambda?: number;
-  forecast?: ForecastRecipe;
+  forecast?: ForecastRecipe | null;
   observationCutoff?: number;
   partial: boolean;
+  trialIndex?: number;
   params: AlgorithmParams;
   analytics: Omit<OptimizationAnalytics, "clusterGapMinutes"> & { clusterGapMinutes: number | null; setupMaturity?: number | null; horizonMinutes?: number };
   matrix: OptimizationMatrixCell[];
   support?: {
+    score?: number | null;
     selectedSetupCount?: number;
     avgSetupsPerDay?: number | null;
     requiredSetupCount?: number | null;
   } | null;
-  provenance: { optimizerVersion: string; seed: number; snapshotHash: string; capturedAt: string };
+  provenance: { optimizerVersion: string; seed: number; snapshotHash: string; capturedAt: string;
+    nativeStudyHash?: string; nativeInputHash?: string;
+    frozenInput?: { version: number; codec: string; kind: string } };
   conclusions: string[];
 }
 export interface OptimizationForecastBestPair {
@@ -96,6 +100,48 @@ export interface OptimizationRecommendedPair {
   /** Immutable original generation admission, not proof the profile is active now. */
   adaptiveAccepted: boolean | null;
 }
+// Published SearchResult wire. These nested native structs are snake_case;
+// neither a legacy StudyBest nor a post-chain/adaptive admission is implied.
+export interface ResistanceContinuousProgress {
+  committed_trials: number; committed_packets: number; scorable_trials: number;
+  attempted_proposals: number; invalid_proposals: number;
+  committed_core_steps: number; committed_assessments: number;
+  best_score: number | null; elapsed_ms: number;
+  infeasible_trials?: number;
+  last_infeasible?: { trial_index: number; observed_raw_at_least: number; allowed_raw: number };
+}
+export interface ResistanceContinuousProgressEnvelope {
+  format: "resistance-continuous-v1";
+  native: ResistanceContinuousProgress;
+  maxTrials: number;
+}
+export interface ResistanceContinuousResult {
+  format: "resistance-continuous-v1";
+  nativeSpecSha256: string; studyHash: string; inputHash: string;
+  profile: { profile_id: string; min_setups_per_day: number; duration_seconds: number; required_setup_count: number | null };
+  baseline: { trial_index: number; eligible_setup_count: number; objective_score: number | null } | null;
+  best: {
+    trial: { trial_index: number; candidate_id: string; params: AlgorithmParams; analytics: OptimizationAnalytics; phase: string };
+    research_hash: string; objective_score: number; mean_score: number | null;
+    eligible_setup_count: number; matrix: OptimizationMatrixCell[]; diagnostics: unknown[];
+    recommendation: { tpPct: number; slPct: number; rawR: number; meanR: number; robustScore: number } | null;
+    has_neighbors: boolean;
+  } | null;
+  progress: ResistanceContinuousProgress;
+  reason: "trial_budget" | "time_budget" | "space_exhausted" | "cancelled";
+  failurePolicy: "fail_fast" | "continuous_setup_cap_infeasible";
+  candidateSetupCap: number | null; baselineInfeasible: boolean;
+}
+export interface OptimizationResult {
+  progress: OptimizationProgress; best: OptimizationBest | null;
+  reason: "trial_budget" | "time_budget" | "space_exhausted" | "cancelled";
+  baseline?: { score: number | null; selectedSetupCount: number; avgSetupsPerDay: number; requiredSetupCount: number | null } | null;
+  /** Additive native Manual terminal metadata; its public winner retains the common shape. */
+  invalidProposals?: number; nativeStudyHash?: string; nativeInputHash?: string; nativeResultVersion?: number;
+}
+export function isResistanceContinuousResult(result: OptimizationStudy["result"] | undefined): result is ResistanceContinuousResult {
+  return result != null && "format" in result && result.format === "resistance-continuous-v1";
+}
 export interface OptimizationStudy {
   id: number;
   origin?: "manual" | "continuous";
@@ -105,8 +151,8 @@ export interface OptimizationStudy {
   /** Absent/null on legacy studies: never infer resumable support from status alone. */
   manualControl?: { revision: number; supportsPause: boolean } | null;
   spec: OptimizationSpec;
-  progress: OptimizationProgress;
-  result: { progress: OptimizationProgress; best: OptimizationBest | null; reason: "trial_budget" | "time_budget" | "space_exhausted" | "cancelled" } | null;
+  progress: OptimizationProgress | ResistanceContinuousProgress | ResistanceContinuousProgressEnvelope;
+  result: OptimizationResult | ResistanceContinuousResult | null;
   error: { code: string; message: string } | null;
   /** Read-only server projection; absent on old APIs, null without saved forecast data. */
   forecastBest?: OptimizationForecastBestPair | null;
@@ -130,6 +176,37 @@ export interface OptimizationStudyPage {
 }
 export type OptimizationStudyAction = Pick<OptimizationStudy, "id" | "status" | "origin" | "manualControl">;
 
+function parseNativeProgressEnvelope(value: unknown): ResistanceContinuousProgressEnvelope {
+  const envelope = value as Partial<ResistanceContinuousProgressEnvelope> | null;
+  const native = envelope?.native;
+  const counter = (value: unknown): value is number => typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+  if (envelope?.format !== "resistance-continuous-v1" || Array.isArray(envelope)
+    || !counter(envelope.maxTrials) || envelope.maxTrials < 1 || envelope.maxTrials > 4096
+    || !native || typeof native !== "object" || Array.isArray(native)
+    || ![native.committed_trials, native.committed_packets, native.scorable_trials, native.attempted_proposals,
+      native.invalid_proposals, native.committed_core_steps, native.committed_assessments, native.elapsed_ms].every(counter)
+    || native.scorable_trials > native.committed_trials || native.committed_trials > envelope.maxTrials
+    || (native.infeasible_trials !== undefined && !counter(native.infeasible_trials))
+    || (native.best_score !== null && (typeof native.best_score !== "number" || !Number.isFinite(native.best_score)))) {
+    throw new OptimizationApiError("Сервер вернул неподдерживаемый native-прогресс исследования. Обновите статус.", 502);
+  }
+  return envelope as ResistanceContinuousProgressEnvelope;
+}
+
+/** Display-only counter projection; never constructs a legacy scientific winner. */
+export function optimizationProgress(study: Pick<OptimizationStudy, "progress" | "spec">): OptimizationProgress {
+  let progress = study.progress;
+  let nativeMaxTrials: number | undefined;
+  if ("format" in progress || "native" in progress) {
+    const envelope = parseNativeProgressEnvelope(progress);
+    progress = envelope.native;
+    nativeMaxTrials = envelope.maxTrials;
+  }
+  if (!("committed_trials" in progress)) return progress;
+  return { phase: "native_search", evaluatedCandidates: progress.committed_trials, scorableCandidates: progress.scorable_trials,
+    maxTrials: nativeMaxTrials ?? study.spec.maxTrials, elapsedSeconds: progress.elapsed_ms / 1000, bestScore: progress.best_score };
+}
+
 // Project mutation responses explicitly: a compact summary must not retain matrix/events.
 export function summarizeOptimizationStudy(study: OptimizationStudy): OptimizationStudySummary {
   return { id: study.id, status: study.status, spec: study.spec, progress: study.progress, error: study.error,
@@ -137,7 +214,8 @@ export function summarizeOptimizationStudy(study: OptimizationStudy): Optimizati
     ...(study.continuousGenerationId !== undefined ? { continuousGenerationId: study.continuousGenerationId } : {}),
     ...(study.continuousSlotId !== undefined ? { continuousSlotId: study.continuousSlotId } : {}),
     ...(study.manualControl !== undefined ? { manualControl: study.manualControl } : {}),
-    createdAt: study.createdAt, updatedAt: study.updatedAt, bestScore: study.result?.best?.score ?? study.progress.bestScore ?? null,
+    createdAt: study.createdAt, updatedAt: study.updatedAt,
+    bestScore: (isResistanceContinuousResult(study.result) ? study.result.best?.objective_score : study.result?.best?.score) ?? optimizationProgress(study).bestScore ?? null,
     forecastBest: study.forecastBest ?? null,
     ...(study.currentPresentation !== undefined ? { currentPresentation: study.currentPresentation === null ? null : parseCurrentStudyPresentation(study.currentPresentation) } : {}),
     ...(study.actual !== undefined ? { actual: study.actual === null ? null : parseStudyActualSummary(study.actual, study.id) } : {}) };
@@ -188,6 +266,8 @@ function parseStudyControl<T extends OptimizationStudyAction & Pick<Optimization
     || (control != null && (typeof control !== "object" || !Number.isSafeInteger(control.revision) || control.revision < 0 || typeof control.supportsPause !== "boolean"))) {
     throw new OptimizationApiError("Сервер вернул неподдерживаемый статус исследования. Обновите статус перед выполнением команд.", 502);
   }
+  if ("progress" in study && study.progress != null && typeof study.progress === "object"
+    && ("format" in study.progress || "native" in study.progress)) parseNativeProgressEnvelope(study.progress);
   return study.currentPresentation == null ? study : { ...study, currentPresentation: parseCurrentStudyPresentation(study.currentPresentation) };
 }
 

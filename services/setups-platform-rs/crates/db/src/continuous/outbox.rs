@@ -273,6 +273,9 @@ pub async fn notification_permitted(
         if job.slot_id.is_none() || job.generation_id.is_none() || job.config_revision.is_none() {
             return Ok(false);
         }
+        if !resistance::adaptive_notification_binding(pool, worker, job).await? {
+            return Ok(false);
+        }
     }
     if let Some(fence) = &job.fixed_config {
         let current: bool = sqlx::query_scalar("select exists(select 1 from adaptive_notification_outbox where id=$1 and lease_owner=$2 and lease_token=$3 and lease_until>clock_timestamp() and expires_at>clock_timestamp())")

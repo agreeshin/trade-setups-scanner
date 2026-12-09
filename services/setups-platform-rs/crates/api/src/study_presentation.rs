@@ -1,6 +1,6 @@
 //! Durable current study presentation owner. Initialization reads saved sources
 //! only; no market/replay or rendering is performed by an HTTP GET or sender.
-use crate::study_actual::model::{self,Source};
+use crate::study_actual::model::{self,OriginalSource};
 use serde_json::{Value,json};
 use setups_db::{study_display::{self,DisplayDay},study_presentation::{self as db,Prepared}};
 use setups_domain::expectancy::*;
@@ -8,8 +8,16 @@ use sqlx::{PgPool,Row};
 
 fn fail(_:impl std::fmt::Display)->&'static str {"study_presentation_source_unavailable"}
 
-pub(crate) async fn original(pool:&PgPool,owner:&str,study:i64,source:&Source)->Result<(ExpectancyArtifact,Vec<DisplayDay>,String),&'static str> {
+pub(crate) async fn original(pool:&PgPool,owner:&str,study:i64,source:&OriginalSource)->Result<(ExpectancyArtifact,Vec<DisplayDay>,String),&'static str> {
+    if let Some(native)=&source.native_archive {
+        if native.time_zone!="UTC" || source.native_params.is_none() || source.source_artifact_id.is_none() {return Err("native_original_projection_invalid");}
+        let artifact=source.artifact.as_ref().ok_or("native_original_artifact_missing_or_foreign")?;
+        if artifact.source.study_id!=study.to_string() {return Err("native_original_source_mismatch");}
+        return Ok((artifact.clone(),native.daily.clone(),source.source_identity.clone()));
+    }
     let observed=study_display::original_observed(pool,owner,study,source.source_artifact_id,"UTC").await.map_err(fail)?;
+    if source.native_params.is_some() && observed.is_none() {return Err("original_outcomes_not_persisted");}
+    if let Some(reason)=source.model_unavailable {return Err(reason);}
     if let Some(artifact)=&source.artifact {
         artifact.validate().map_err(fail)?;
         let days=match observed {
@@ -57,7 +65,7 @@ pub(crate) async fn original(pool:&PgPool,owner:&str,study:i64,source:&Source)->
 }
 
 pub(crate) fn prepare(
-    owner:&str,study:i64,source:&Source,original:&ExpectancyArtifact,observed:Vec<DisplayDay>,
+    owner:&str,study:i64,source:&OriginalSource,original:&ExpectancyArtifact,observed:Vec<DisplayDay>,
     actual:&[UtcDailyInput],actual_observed:Vec<DisplayDay>,cutoff:i64,revision:Option<i64>,actual_counts:Option<&Value>,
 ) -> Result<Prepared,&'static str> {
     let artifact=if revision.is_some() {crate::expectancy_projection::combined_artifact(original,source.objective,actual,cutoff)?}else{original.clone()};
@@ -109,14 +117,19 @@ pub(crate) async fn initialize_next(pool:&PgPool)->Result<bool,setups_db::DbErro
 pub(crate) async fn initialize_study(pool:&PgPool,owner:&str,study:i64,identity:&str)->Result<(),setups_db::DbError> {
     if db::summary(pool,owner,study).await?["status"]=="available" {return Ok(());}
     let result=async {
-        let source=model::original_source(pool,study,owner).await?;
+        let source=model::original_view(pool,study,owner).await?;
         let (original,observed,_)=original(pool,owner,study,&source).await?;
         let cutoff=original.source.provenance.observation_cutoff;
         // Legacy initialization may already have a successful post-start
         // publication. Consume its saved cohorts, never trigger a new replay.
+        let prepared=if source.native_archive.is_some() {
+            // Typed native original is already one validated saved snapshot.
+            // Do not call the legacy archive reader or combine native actuals.
+            render_owned(pool,||prepare(owner,study,&source,&original,observed,&[],vec![],cutoff,None,None)).await?
+        }else{
         let saved=study_display::display_snapshot(pool,owner,study,"UTC",Some(source.execution_started_at),source.source_artifact_id,Some(&source.source_identity)).await.map_err(fail)?;
         let published=saved.actual_row.as_ref().filter(|r|r["status"]=="completed");
-        let prepared=if let Some(row)=published {
+        if let Some(row)=published {
             let cutoff=row["observed_through_unix"].as_i64().ok_or("post_study_identity_unavailable")?;
             let revision=row["revision"].as_i64().ok_or("post_study_identity_unavailable")?;
             let facts=&row["sourceFacts"];
@@ -125,6 +138,7 @@ pub(crate) async fn initialize_study(pool:&PgPool,owner:&str,study:i64,identity:
             render_owned(pool,||prepare(owner,study,&source,&original,vec![],&saved.actual_utc_daily,saved.combined_daily,cutoff,Some(revision),Some(&row["totals"]))).await?
         }else{
             render_owned(pool,||prepare(owner,study,&source,&original,observed,&[],vec![],cutoff,None,None)).await?
+        }
         };
         if !db::publish_initial(pool,&prepared).await.map_err(fail)? && db::summary(pool,owner,study).await.map_err(fail)?["status"]!="available" {
             return Err("study_presentation_source_unavailable");

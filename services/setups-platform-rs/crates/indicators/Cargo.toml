@@ -9,3 +9,8 @@ chrono.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+flate2 = { version = "=1.1.11", default-features = false, features = ["rust_backend"] }
+
+[build-dependencies]
+cc = "=1.11.1"
+pkg-config = "=0.3.34"

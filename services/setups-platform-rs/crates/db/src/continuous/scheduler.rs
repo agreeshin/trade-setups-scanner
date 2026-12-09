@@ -649,6 +649,9 @@ async fn finalize_inner(
     if !fenced(&mut tx, job).await? {
         return Ok(false);
     }
+    if super::recovery::resistance::original_required_in(&mut tx,job.generation_id).await? {
+        return Err(DbError::Json("native_original_requires_native_finalizer".into()));
+    }
     // Process -> slot, like scan commit and promotion. No market/CPU work here.
     sqlx::query("select owner_id from continuous_processes where owner_id=$1 and algorithm_id=$2 for update")
         .bind(&job.lease.owner_id).bind(&job.algorithm_id).execute(&mut *tx).await?;
@@ -699,6 +702,13 @@ async fn finalize_inner(
 pub async fn fail(pool: &PgPool, job: &ChainJob, error: &Value) -> Result<(), DbError> {
     let mut tx = pool.begin().await?;
     if !fenced(&mut tx, job).await? {
+        return Ok(());
+    }
+    // Retention policy, not transient-error reclassification. The existing
+    // bounded durable-head retry budget owns recovery/exhaustion and identities.
+    if super::recovery::resistance::original_required_in(&mut tx,job.generation_id).await? {
+        tx.rollback().await?;
+        super::recovery::defer(pool,job,error).await?;
         return Ok(());
     }
     sqlx::query("update optimization_studies set status='failed',result=null,error=$2,updated_at=now() where id=$1 and status in ('running','cancel_requested')")

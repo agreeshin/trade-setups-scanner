@@ -12,7 +12,12 @@ async fn isolated(body:impl AsyncFnOnce(PgPool)) {
     let Ok(url)=std::env::var("TEST_DATABASE_URL")else{return;};
     let options:sqlx::postgres::PgConnectOptions=url.parse().unwrap();
     assert!(options.get_database().unwrap_or("").ends_with("_test"));
-    assert!(matches!(options.get_host(),"localhost"|"127.0.0.1"|"::1"));
+    let local=match options.get_socket() {
+        Some(socket)=>socket.parent()==Some(std::env::temp_dir().join("opencode").as_path())
+            && socket.file_name().and_then(|name|name.to_str()).is_some_and(|name|name.starts_with("resistance-manifest-db.")),
+        None=>matches!(options.get_host(),"localhost"|"127.0.0.1"|"::1"),
+    };
+    assert!(local);
     let admin=sqlx::postgres::PgPoolOptions::new().max_connections(1).connect_with(options.clone()).await.unwrap();
     let name=format!("current_api_{}_{}_test",std::process::id(),chrono::Utc::now().timestamp_nanos_opt().unwrap());
     sqlx::query(&format!("create database {name}")).execute(&admin).await.unwrap();
@@ -69,7 +74,8 @@ async fn continuous_binding(pool:&PgPool,slot:i64)->(i64,i64) {
     use setups_db::expectancy::{self,ArtifactIdentity};
     let(study,_)=manual(pool,"admin").await;
     let source=model::original_source(pool,study,"admin").await.unwrap();
-    let(mut artifact,_,_)=original(pool,"admin",study,&source).await.unwrap();
+    let original_source=model::OriginalSource::from(&source);
+    let(mut artifact,_,_)=original(pool,"admin",study,&original_source).await.unwrap();
     let(spec,result):(Value,Value)=sqlx::query_as("select spec,result from optimization_studies where id=$1").bind(study).fetch_one(pool).await.unwrap();
     let generation:i64=sqlx::query_scalar("insert into continuous_generations(owner_id,algorithm_id,slot_id,config_revision,lease_token,status,phase,spec,execution_started_at,observation_cutoff,study_id,accepted) values('admin','price_volume_spike',$1,1,1,'completed','completed',$2,to_timestamp($3),$3,$4,true) returning id")
         .bind(slot).bind(&spec).bind(START).bind(study).fetch_one(pool).await.unwrap();
@@ -139,7 +145,10 @@ async fn initial_actual_http_png_pair_owner_revision_and_legacy_recovery_are_sav
         assert_eq!(get(&app,&png_path,false).await.0,StatusCode::UNAUTHORIZED);
         assert_eq!(get(&app,&format!("{path}/presentation.png?revision=0"),true).await.0,StatusCode::BAD_REQUEST);
         let source=model::original_source(&pool,id,"admin").await.unwrap();
-        let(original,observed,_)=original(&pool,"admin",id,&source).await.unwrap();
+        let before_source=serde_json::to_vec(&source).unwrap();
+        let original_source=model::OriginalSource::from(&source);
+        assert_eq!(serde_json::to_vec(&source).unwrap(),before_source,"view adapter preserves executable Source bytes");
+        let(original,observed,_)=original(&pool,"admin",id,&original_source).await.unwrap();
         let admitted=actual::admit(&pool,actual::Request{owner:"admin",study:id,job:"current-test",start:source.execution_started_at,cutoff:START+DAY,
             source:&json!(source),identity:&identity,work:60,limits:&Default::default()}).await.unwrap();assert!(matches!(admitted,actual::Admission::Created(_)));
         assert_eq!(db::summary(&pool,"admin",id).await.unwrap(),initial,"queued refresh retains current success");
@@ -148,7 +157,7 @@ async fn initial_actual_http_png_pair_owner_revision_and_legacy_recovery_are_sav
         let additional=vec![UtcDailyInput{day_start_unix:START,row_count:1,tp_count:0,sl_count:1,mean_r:Some(-1.0)}];
         let actual_days=vec![DisplayDay{day_unix:START,date:utc_date(START).unwrap(),sum_r:-1.0,mean_r:Some(-1.0),closed_count:1,tp_count:0,sl_count:1}];
         let counts=json!({"total":1,"closed":1,"tp":0,"sl":1,"gateFailed":0,"unclosed":0,"noData":0,"meanR":-1.0});
-        let prepared=prepare("admin",id,&source,&original,observed,&additional,actual_days,job.cutoff,Some(job.revision),Some(&counts)).unwrap();
+        let prepared=prepare("admin",id,&original_source,&original,observed,&additional,actual_days,job.cutoff,Some(job.revision),Some(&counts)).unwrap();
         let report=json!({"daily":[{"dayUnix":START,"meanR":-1.0,"closedCount":1,"tpCount":0,"slCount":1}]});
         assert!(actual::finish_with_presentation(&pool,&job,&report,&counts,Some(&prepared)).await.unwrap());
         let current=db::summary(&pool,"admin",id).await.unwrap();assert_eq!(current["snapshot"]["source"],"actual");assert_eq!(current["snapshot"]["revision"],2);

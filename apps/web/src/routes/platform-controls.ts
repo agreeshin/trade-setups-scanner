@@ -17,8 +17,8 @@ export interface Algorithm {
 
 export const algorithmDisplayName = (algorithm: Pick<Algorithm, "name" | "externalName">): string => algorithm.externalName ?? algorithm.name;
 
-export interface SetupRow {
-  id?: number;
+export interface SetupRow<Id extends number | string = number> {
+  id?: Id;
   exchange: string;
   category?: string;
   symbol: string;
@@ -31,6 +31,8 @@ export interface SetupRow {
   tradeOutcome?: SetupTradeOutcome | null;
   algorithmVersion?: string;
   params?: AlgorithmParams;
+  direction?: "short";
+  score?: number | null;
   details?: {
     growthPct: string | null;
     volumeLongRatio: string | null;
@@ -43,6 +45,9 @@ export interface SetupRow {
   closeTimeUnix: number;
   closePrice: string;
 }
+
+/** Raw replay identities are opaque strings, not saved setup/chart IDs. */
+export type ReplaySetupRow = SetupRow<number | string>;
 
 export const localTimezoneLabel = (): string => effectiveTimezone();
 export const localTime = (unix: number): string => formatUnix(unix);

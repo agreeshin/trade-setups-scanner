@@ -7,6 +7,7 @@ use sqlx::{PgPool, Row, postgres::PgRow};
 
 pub const RUNTIME_LOCK: i64 = 72_423_414;
 pub mod manual;
+mod resistance_read;
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -220,6 +221,9 @@ pub async fn get_recommended_pair(
     pool: &PgPool,
     study: &StudyRecord,
 ) -> Result<Option<RecommendedPair>, DbError> {
+    if study.origin == "continuous" && study.spec["algorithmId"] == resistance_read::ID {
+        return resistance_read::get_pair(pool, study).await;
+    }
     let Some(result) = study.result.as_ref() else {
         return Ok(None);
     };
@@ -301,8 +305,9 @@ pub async fn list(
     let rows = sqlx::query(&[
         "select page.id,page.status,page.spec,page.progress,page.error,page.created_at,page.updated_at, \
          page.origin,page.owner_id,page.continuous_generation_id,page.continuous_slot_id,page.manual_format_version,page.manual_control_revision, \
-         (case when page.status in ('queued','running','pausing','paused','cancel_requested') \
-          then page.progress->>'bestScore' else page.result#>>'{best,score}' end)::double precision as best_score, \
+         (",
+        resistance_read::SUMMARY_SCORE_SQL,
+        ")::double precision as best_score, \
          coalesce(page.result#>'{best,trendMode}',page.spec->'trendMode') as forecast_mode, \
          winner.cell as best_forecast_cell, \
          (select jsonb_build_object('snapshot',cp.snapshot,'error',cp.error) from study_current_presentations cp where cp.study_id=page.id and cp.owner_id=page.owner_id) current_presentation, \
@@ -343,6 +348,7 @@ pub async fn list(
     .bind(offset)
     .bind(setups_domain::SPIKE_ALGORITHM_ID).bind(setups_domain::SPIKE_ALGORITHM_VERSION)
     .bind(setups_domain::SPIKE_DROP_ALGORITHM_ID).bind(setups_domain::SPIKE_DROP_ALGORITHM_VERSION)
+    .bind(resistance_read::ID).bind(resistance_read::VERSION).bind(resistance_read::FORMAT)
     .fetch_all(&mut *tx)
     .await?;
     tx.commit().await?;
@@ -564,7 +570,7 @@ pub async fn finish_fenced(
         .as_deref()
         .is_some_and(|status| matches!(status, "running" | "pausing" | "cancel_requested"))
     {
-        if archive.is_some() {
+        if archive.is_some() || result.is_some_and(|value|value["nativeResultVersion"]==1) {
             // A lost COMMIT ACK must verify what was committed, not turn an
             // already-terminal study into an unconditional default-success.
             let mut expected = result.cloned();
@@ -585,12 +591,9 @@ pub async fn finish_fenced(
                     "study_display_manual_terminal_conflict".into(),
                 ));
             }
-            crate::study_display::seal_manual_in(
-                &mut tx,
-                id,
-                archive.expect("archive presence checked"),
-            )
-            .await?;
+            if let Some(archive)=archive {
+                crate::study_display::seal_manual_in(&mut tx,id,archive).await?;
+            }
         }
         tx.commit().await?;
         return Ok(());

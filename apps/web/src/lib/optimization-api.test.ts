@@ -1,6 +1,8 @@
 import { afterEach, expect, it, vi } from "vitest";
 import producerPagesJson from "../../test/study-actual-producer-pages.json?raw";
-import { canDeleteStudy, canPauseStudy, canPlayStudy, createOptimizationStudy, deleteOptimizationStudy, getOptimizationStudy, isActiveStudy, listOptimizationStudies, pauseOptimizationStudy, playOptimizationStudy, summarizeOptimizationStudy, type OptimizationStudy } from "./optimization-api";
+import { canDeleteStudy, canPauseStudy, canPlayStudy, createOptimizationStudy, deleteOptimizationStudy, getOptimizationStudy, isActiveStudy, isResistanceContinuousResult, listOptimizationStudies, optimizationProgress, pauseOptimizationStudy, playOptimizationStudy, summarizeOptimizationStudy, type OptimizationStudy } from "./optimization-api";
+import { resistanceContinuousStudy } from "../../test/resistance-continuous-result-fixture";
+import { resistanceManualStudy } from "../../test/resistance-manual-result-fixture";
 
 type ProducerPhase = "idle" | "queued" | "running" | "completed" | "failed";
 // Sanitized real cookie-authenticated HTTP list responses, captured on 2026-11-20.
@@ -10,6 +12,124 @@ const producerPages = JSON.parse(producerPagesJson) as Record<ProducerPhase, {
 }>;
 
 afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals(); });
+
+it("keeps native Manual terminal metadata, nullable recipe and measured counts without synthesizing a Continuous result", async () => {
+  const fetch = vi.fn().mockResolvedValue(new Response(JSON.stringify(resistanceManualStudy)));
+  vi.stubGlobal("fetch", fetch);
+  const saved = await getOptimizationStudy(62, new AbortController().signal);
+  const original = JSON.stringify(saved);
+  expect(isResistanceContinuousResult(saved.result)).toBe(false);
+  expect(saved.result).toEqual(resistanceManualStudy.result);
+  expect(optimizationProgress(saved)).toEqual(resistanceManualStudy.progress);
+  const summary = summarizeOptimizationStudy(saved);
+  expect(summary.bestScore).toBe(0.5);
+  expect(summary.forecastBest).toBeNull();
+  expect(summary.progress).toEqual(resistanceManualStudy.progress);
+  expect(summary).not.toHaveProperty("result");
+  expect(summary).not.toHaveProperty("events");
+  expect(summary).not.toHaveProperty("recommendedPair");
+  expect(JSON.stringify(saved)).toBe(original);
+  expect(fetch).toHaveBeenCalledTimes(1);
+});
+
+it("keeps native scientific DTO fields unchanged while projecting only committed display counters", async () => {
+  vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(JSON.stringify(resistanceContinuousStudy))));
+  const saved = await getOptimizationStudy(61, new AbortController().signal);
+  const original = JSON.stringify(saved);
+  expect(isResistanceContinuousResult(saved.result)).toBe(true);
+  expect(saved.result).toEqual(resistanceContinuousStudy.result);
+  expect(optimizationProgress(saved)).toEqual({ phase: "native_search", evaluatedCandidates: 8, scorableCandidates: 3,
+    maxTrials: 256, elapsedSeconds: 12.5, bestScore: 0.28 });
+  const summary = summarizeOptimizationStudy(saved);
+  expect(summary.bestScore).toBe(0.28);
+  expect(summary.progress).toEqual(resistanceContinuousStudy.progress);
+  expect(summary.forecastBest).toBeNull();
+  expect(summary).not.toHaveProperty("result");
+  expect(summary).not.toHaveProperty("events");
+  expect(summary).not.toHaveProperty("recommendedPair");
+  expect(saved.result?.best).not.toHaveProperty("provenance");
+  expect(saved.result?.best).not.toHaveProperty("conclusions");
+  expect(JSON.stringify(saved)).toBe(original);
+});
+
+it.each([null, 0, -0.125])("unwraps versioned native progress for display without changing saved bytes or score (%s)", async (bestScore) => {
+  // Source-shaped resistance_runtime.rs publication, not a captured HTTP run.
+  const progress = { format: "resistance-continuous-v1", maxTrials: 256,
+    native: { ...resistanceContinuousStudy.progress, best_score: bestScore, scorable_trials: bestScore === null ? 0 : 3 } };
+  const wire = { ...resistanceContinuousStudy, status: "running", result: null, progress };
+  const before = JSON.stringify(wire);
+  const fetch = vi.fn().mockResolvedValue(new Response(before));
+  vi.stubGlobal("fetch", fetch);
+  const saved = await getOptimizationStudy(61, new AbortController().signal);
+  expect(optimizationProgress(saved)).toEqual({ phase: "native_search", evaluatedCandidates: 8, scorableCandidates: bestScore === null ? 0 : 3,
+    maxTrials: 256, elapsedSeconds: 12.5, bestScore });
+  const summary = summarizeOptimizationStudy(saved);
+  expect(summary.bestScore).toBe(bestScore);
+  expect(summary.progress).toBe(saved.progress);
+  expect(summary).not.toHaveProperty("result");
+  expect(JSON.stringify(saved)).toBe(before);
+  expect(fetch).toHaveBeenCalledTimes(1);
+});
+
+it.each([null, 0])("preserves legacy and native Manual common progress unchanged (%s)", (bestScore) => {
+  const progress = { ...resistanceManualStudy.progress, bestScore };
+  for (const algorithmId of ["price_volume_spike", "resistance_short"]) {
+    const saved = { ...resistanceManualStudy, spec: { ...resistanceManualStudy.spec, algorithmId }, progress };
+    const before = JSON.stringify(saved);
+    expect(optimizationProgress(saved)).toBe(progress);
+    expect(JSON.stringify(saved)).toBe(before);
+  }
+});
+
+it.each([
+  ["unsupported version", { format: "resistance-continuous-v2" }],
+  ["missing version", { format: undefined }],
+  ["missing native", { native: undefined }],
+  ["null native", { native: null }],
+  ["array native", { native: [] }],
+  ["missing elapsed", { native: { ...resistanceContinuousStudy.progress, elapsed_ms: undefined } }],
+  ["negative elapsed", { native: { ...resistanceContinuousStudy.progress, elapsed_ms: -1 } }],
+  ["unsafe counter", { native: { ...resistanceContinuousStudy.progress, committed_core_steps: Number.MAX_SAFE_INTEGER + 1 } }],
+  ["missing score", { native: { ...resistanceContinuousStudy.progress, best_score: undefined } }],
+  ["string score", { native: { ...resistanceContinuousStudy.progress, best_score: "0" } }],
+  ["invalid trial budget", { maxTrials: 0 }],
+  ["scorable exceeds committed", { native: { ...resistanceContinuousStudy.progress, scorable_trials: 9 } }],
+] as const)("rejects a malformed native envelope at detail/list boundaries and display: %s", async (_fault, patch) => {
+  const progress = { format: "resistance-continuous-v1", native: resistanceContinuousStudy.progress, maxTrials: 256, ...patch };
+  const wire = { ...resistanceContinuousStudy, progress };
+  const saved = wire as unknown as OptimizationStudy;
+  expect(() => optimizationProgress(saved)).toThrow("native-прогресс");
+  const fetch = vi.fn().mockResolvedValueOnce(new Response(JSON.stringify(wire)))
+    .mockResolvedValueOnce(new Response(JSON.stringify({ studies: [{ ...wire, bestScore: null }], limit: 20, offset: 0, total: 1 })));
+  vi.stubGlobal("fetch", fetch);
+  await expect(getOptimizationStudy(61, new AbortController().signal)).rejects.toMatchObject({ status: 502 });
+  await expect(listOptimizationStudies(undefined, new AbortController().signal, 20)).rejects.toMatchObject({ status: 502 });
+  expect(fetch).toHaveBeenCalledTimes(2);
+});
+
+it.each([NaN, Infinity, -Infinity])("rejects non-finite native scores rather than displaying zero (%s)", (best_score) => {
+  const progress = { format: "resistance-continuous-v1" as const, native: { ...resistanceContinuousStudy.progress, best_score }, maxTrials: 256 };
+  expect(() => optimizationProgress({ ...resistanceContinuousStudy, progress })).toThrow("native-прогресс");
+});
+
+it("reads native compact-list progress without fetching a detail or inventing the missing server bestScore", async () => {
+  const row: Record<string, unknown> = { ...resistanceContinuousStudy, bestScore: null };
+  delete row.result; delete row.events; delete row.recommendedPair;
+  const fetch = vi.fn().mockResolvedValue(new Response(JSON.stringify({ studies: [row], limit: 20, offset: 0, total: 1 })));
+  vi.stubGlobal("fetch", fetch);
+  const page = await listOptimizationStudies(undefined, new AbortController().signal, 20);
+  expect(page.studies[0]?.bestScore).toBeNull();
+  expect(optimizationProgress(page.studies[0]!)).toMatchObject({ elapsedSeconds: 12.5, bestScore: 0.28 });
+  expect(fetch).toHaveBeenCalledTimes(1);
+  expect(page.studies[0]).not.toHaveProperty("result");
+});
+
+it("preserves a native zero objective score rather than substituting interim progress or a forecast pair", () => {
+  const saved = { ...resistanceContinuousStudy, result: { ...resistanceContinuousStudy.result,
+    best: { ...resistanceContinuousStudy.result.best, objective_score: 0 } } };
+  expect(summarizeOptimizationStudy(saved).bestScore).toBe(0);
+  expect(summarizeOptimizationStudy(saved).forecastBest).toBeNull();
+});
 
 it("requests bounded paginated compact summaries and keeps top-level bestScore", async () => {
   const page = { studies: [{ id: 7, status: "completed", bestScore: 0.25, forecastBest: { forecastR: 0.8, meanR: -0.3, tpPct: 6, slPct: 4 } }], total: 42, limit: 10, offset: 20 };

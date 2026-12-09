@@ -172,6 +172,11 @@ pub async fn load(pool: &PgPool, job: &ChainJob, identity: &Value) -> Result<Cha
             })
         })
         .transpose()?;
+    if let Some(gate)=&gate {
+        if identity.get("nativeStudySha256").is_some() {
+            crate::expectancy::resistance::verify_committed_in(&mut tx,job,identity,gate).await?;
+        }
+    }
     let result = ChainState {
         snapshot_committed: row
             .try_get::<Option<bool>, _>("committed")?
@@ -309,9 +314,26 @@ async fn save_gate_inner(
         return Ok(false);
     }
     let required = artifact.is_some();
+    let native=artifact.map(|(source,_)|crate::expectancy::resistance::decode_proof(source)).transpose()?.flatten();
+    if resistance::original_required_in(&mut tx,job.generation_id).await? && (native.is_none() || minutes.is_none()) {
+        return Err(DbError::Json("native_original_required_before_gate".into()));
+    }
     if let Some((source, numerical)) = artifact {
-        let id=crate::expectancy::seal_for_chain_in(&mut tx, job, source, numerical).await?;
-        if let Some(points)=minutes {crate::study_display::seal_native_in(&mut tx,id,points).await?;}
+        if let Some(proof)=native {
+            crate::expectancy::resistance::validate_gate(source,numerical,identity,gate)?;
+            let snapshot:Value=sqlx::query_scalar("select snapshot_manifest from continuous_runtime_artifacts where generation_id=$1 and identity=$2 and snapshot_manifest is not null")
+                .bind(job.generation_id).bind(identity).fetch_one(&mut *tx).await?;
+            if snapshot["version"]!=2 || snapshot["snapshotHash"]!=source.provenance["snapshotHash"] || snapshot["capturedAt"]!=source.provenance["capturedAt"] {
+                return Err(DbError::Json("native_original_frozen_manifest_mismatch".into()));
+            }
+            let points=minutes.ok_or_else(||DbError::Json("native_original_minutes_missing".into()))?;
+            let id=crate::expectancy::seal_for_chain_in(&mut tx,job,source,numerical).await?;
+            crate::study_display::seal_native_continuous_in(&mut tx,id,points,&proof.minutes_sha256).await?;
+            crate::expectancy::resistance::publish_reference_in(&mut tx,source,&proof).await?;
+        }else{
+            let id=crate::expectancy::seal_for_chain_in(&mut tx, job, source, numerical).await?;
+            if let Some(points)=minutes {crate::study_display::seal_native_in(&mut tx,id,points).await?;}
+        }
     }
     let written=sqlx::query("update continuous_runtime_artifacts set gate_result=$3,gate_accepted=$4,gate_mean=$5,gate_selected=$6,gate_expectancy_required=$7,updated_at=now() where generation_id=$1 and identity=$2 and snapshot_manifest is not null and gate_result is null")
         .bind(job.generation_id).bind(identity).bind(&gate.result).bind(gate.accepted).bind(gate.mean).bind(&gate.selected).bind(required).execute(&mut *tx).await?.rows_affected();
@@ -338,13 +360,13 @@ pub(super) async fn reclaim_terminal_in(
     tx: &mut Transaction<'_, Postgres>,
     owner: &str,
 ) -> Result<u64, DbError> {
-    Ok(sqlx::query("delete from continuous_runtime_artifacts a using continuous_generations g where a.generation_id=g.id and g.owner_id=$1 and g.status<>'running'").bind(owner).execute(&mut **tx).await?.rows_affected())
+    Ok(sqlx::query("delete from continuous_runtime_artifacts a using continuous_generations g where a.generation_id=g.id and g.owner_id=$1 and g.status<>'running' and not (a.identity ? 'nativeStudySha256' and coalesce(a.gate_expectancy_required,false))").bind(owner).execute(&mut **tx).await?.rows_affected())
 }
 
 pub async fn reclaim_orphans(pool: &PgPool) -> Result<u64, DbError> {
     let mut tx = pool.begin().await?;
     // A terminal transition fences all writers before reclaim; foreign keys own true orphans.
-    let count=sqlx::query("delete from continuous_runtime_artifacts a using continuous_generations g where a.generation_id=g.id and g.status<>'running'").execute(&mut *tx).await?.rows_affected();
+    let count=sqlx::query("delete from continuous_runtime_artifacts a using continuous_generations g where a.generation_id=g.id and g.status<>'running' and not (a.identity ? 'nativeStudySha256' and coalesce(a.gate_expectancy_required,false))").execute(&mut *tx).await?.rows_affected();
     tx.commit().await?;
     // Derived numeric/image artifacts have real generation/replay/live owners,
     // independent of the disposable runtime rows above. Never evict by age.

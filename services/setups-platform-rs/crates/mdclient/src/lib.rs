@@ -4,6 +4,8 @@ use std::fmt;
 use std::time::Duration;
 
 mod chart;
+mod complete_catalog;
+pub use complete_catalog::CompleteCatalog;
 mod chart_live;
 mod preparation;
 pub mod source;

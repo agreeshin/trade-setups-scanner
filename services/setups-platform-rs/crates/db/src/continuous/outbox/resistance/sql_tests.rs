@@ -54,6 +54,7 @@ where
             include_str!("../../../../migrations/0014_adaptive_live_readiness.sql"),
             include_str!("../../../../migrations/0019_telegram_relay.sql"),
             include_str!("../../../../migrations/0021_telegram_v2_queue.sql"),
+            include_str!("../../../../migrations/0023_standalone_adaptive_profiles.sql"),
             include_str!("../../../../migrations/0034_resistance_live_state.sql"),
             include_str!("../../../../migrations/0035_resistance_fixed_fence.sql"),
         ] {
@@ -257,5 +258,105 @@ async fn native_carrier_sql_atomic_checkpoint_outboxes_retry_and_conflict() {
         let mut tx=pool.begin().await.unwrap();
         assert!(matches!(persist_in(&mut tx,&fresh_event).await,Err(Error::PermissionDenied)));
         tx.rollback().await.unwrap();
+    }).await;
+}
+
+#[tokio::test]
+#[ignore = "requires explicit local TEST_DATABASE_URL ending _test with CREATEDB"]
+async fn native_adaptive_delivery_sql_saved_identity_promotion_revision_and_legacy() {
+    isolated(|pool| async move {
+        crate::settings_set(&pool, "live", &json!({"enabled":true})).await.unwrap();
+        crate::settings_set(&pool, "notifications", &json!({"maxAgeSeconds":86400})).await.unwrap();
+        sqlx::query("update telegram_relay_config set enabled=true,endpoint_url='https://relay.example/',revision=1 where id=1")
+            .execute(&pool).await.unwrap();
+        sqlx::query("insert into continuous_owner_lanes(owner_id) values('owner')").execute(&pool).await.unwrap();
+        sqlx::query("insert into continuous_processes(owner_id,algorithm_id,config) values('owner',$1,'{}')")
+            .bind(ALGORITHM).execute(&pool).await.unwrap();
+        let slot: i64 = sqlx::query_scalar("insert into continuous_slots(owner_id,algorithm_id,min_setups_per_day) values('owner',$1,1) returning id")
+            .bind(ALGORITHM).fetch_one(&pool).await.unwrap();
+        let mut generations = Vec::new();
+        for _ in 0..2 {
+            let id: i64 = sqlx::query_scalar("insert into continuous_generations(owner_id,algorithm_id,slot_id,config_revision,lease_token,status,spec,execution_started_at,observation_cutoff,accepted) values('owner',$1,$2,13,1,'completed','{}',clock_timestamp(),0,true) returning id")
+                .bind(ALGORITHM).bind(slot).fetch_one(&pool).await.unwrap();
+            generations.push(id);
+        }
+        let (original, promoted) = (generations[0], generations[1]);
+        sqlx::query("update continuous_slots set active_generation_id=$2 where id=$1")
+            .bind(slot).bind(original).execute(&pool).await.unwrap();
+        sqlx::query("insert into adaptive_live_permissions(owner_id,algorithm_id,enabled) values('owner',$1,true)")
+            .bind(ALGORITHM).execute(&pool).await.unwrap();
+        sqlx::query("insert into adaptive_profiles(id,owner_id,algorithm_id,min_setups_per_day,control_revision,accepted_generation_id) values($1,'owner',$2,1,13,$3)")
+            .bind(slot).bind(ALGORITHM).bind(original).execute(&pool).await.unwrap();
+        let start = Utc::now().timestamp().div_euclid(900)*900-90*60;
+        let event = super::tests::adaptive_delivery_event(start, "owner", slot, original, 13);
+        let mut tx = pool.begin().await.unwrap();
+        let Persisted::Inserted { setup_id } = persist_in(&mut tx, &event).await.unwrap() else { panic!("insert"); };
+        tx.commit().await.unwrap();
+        let worker = "native-adaptive-binding";
+        let push = super::super::claim_notifications(&pool, worker, 1).await.unwrap().pop().unwrap();
+        let telegram = crate::telegram::claim(&pool, worker, 1).await.unwrap().pop().unwrap();
+        assert!(super::super::notification_permitted(&pool, worker, &push).await.unwrap());
+        assert!(crate::telegram::permitted(&pool, worker, &telegram).await.unwrap());
+
+        macro_rules! deny_forged {
+            ($field:ident, $value:expr) => {{
+                let mut forged = push.clone(); forged.$field = $value;
+                assert!(!super::super::notification_permitted(&pool, worker, &forged).await.unwrap(), "{}", stringify!($field));
+                let mut forged = telegram.clone(); forged.$field = $value;
+                assert!(!crate::telegram::permitted(&pool, worker, &forged).await.unwrap(), "{}", stringify!($field));
+            }};
+        }
+        deny_forged!(setup_id, setup_id + 1);
+        deny_forged!(owner_id, "other".into());
+        deny_forged!(algorithm_id, setups_domain::SPIKE_ALGORITHM_ID.into());
+        deny_forged!(slot_id, Some(slot + 1));
+        deny_forged!(generation_id, Some(promoted));
+        deny_forged!(config_revision, Some(14));
+        deny_forged!(raw_close_unix, push.raw_close_unix + 60);
+        deny_forged!(expires_at_unix, push.expires_at_unix + 1);
+        deny_forged!(lease_token, push.lease_token + 1);
+        let mut spliced = push.payload.clone();
+        spliced["externalName"] = json!("not-admitted");
+        spliced["recommendation"]["externalName"] = json!("not-admitted");
+        deny_forged!(payload, spliced.clone());
+        let mut forged = telegram.clone(); forged.delivery_id.push_str("-other");
+        assert!(!crate::telegram::permitted(&pool, worker, &forged).await.unwrap());
+
+        // Even a genuine queue payload must still match its saved setup record.
+        sqlx::query("update live_setups set recommendation=jsonb_set(recommendation,'{tpPct}','5') where id::bigint=$1")
+            .bind(setup_id).execute(&pool).await.unwrap();
+        assert!(!super::super::notification_permitted(&pool, worker, &push).await.unwrap());
+        assert!(!crate::telegram::permitted(&pool, worker, &telegram).await.unwrap());
+        sqlx::query("update live_setups set recommendation=$2 where id::bigint=$1")
+            .bind(setup_id).bind(&event.payload["recommendation"]).execute(&pool).await.unwrap();
+
+        // Ordinary promotion keeps old committed pre-watermark jobs deliverable.
+        // There is deliberately no native private state/checkpoint to retain.
+        sqlx::query("update continuous_slots set active_generation_id=$2,live_watermark=$3 where id=$1")
+            .bind(slot).bind(promoted).bind(event.close.timestamp()+60).execute(&pool).await.unwrap();
+        sqlx::query("update adaptive_profiles set accepted_generation_id=$2 where id=$1")
+            .bind(slot).bind(promoted).execute(&pool).await.unwrap();
+        let private_states: i64 = sqlx::query_scalar("select count(*) from resistance_live_states").fetch_one(&pool).await.unwrap();
+        assert_eq!(private_states, 0);
+        assert!(super::super::notification_permitted(&pool, worker, &push).await.unwrap());
+        assert!(crate::telegram::permitted(&pool, worker, &telegram).await.unwrap());
+
+        let params = setups_domain::AlgorithmParams::default();
+        let legacy = setups_domain::SpikeSetup { algorithm_id:params.algorithm_id().into(),
+            algorithm_version:params.algorithm_version().into(),params,open_time_unix:event.open.timestamp(),
+            close_time_unix:event.close.timestamp(),close_price:"100".into(),details:None };
+        super::super::commit_fixed_setup(&pool,"bybit","linear","LEGACY",&legacy).await.unwrap().unwrap();
+        let legacy_push = super::super::claim_notifications(&pool,worker,1).await.unwrap().pop().unwrap();
+        let legacy_telegram = crate::telegram::claim(&pool,worker,1).await.unwrap().pop().unwrap();
+        assert!(super::super::notification_permitted(&pool,worker,&legacy_push).await.unwrap());
+        assert!(crate::telegram::permitted(&pool,worker,&legacy_telegram).await.unwrap());
+        for (running, revision) in [(false,14_i64),(true,15_i64)] {
+            sqlx::query("update adaptive_profiles set desired_running=$2,control_revision=$3 where id=$1")
+                .bind(slot).bind(running).bind(revision).execute(&pool).await.unwrap();
+            assert!(!super::super::notification_permitted(&pool,worker,&push).await.unwrap());
+            assert!(!crate::telegram::permitted(&pool,worker,&telegram).await.unwrap());
+            assert!(super::super::notification_permitted(&pool,worker,&legacy_push).await.unwrap());
+            assert!(crate::telegram::permitted(&pool,worker,&legacy_telegram).await.unwrap());
+        }
     }).await;
 }

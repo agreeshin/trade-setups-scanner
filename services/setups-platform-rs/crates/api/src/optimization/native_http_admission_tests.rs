@@ -1,0 +1,211 @@
+use super::*;
+use futures::FutureExt;
+use setups_domain::resistance::{RESISTANCE_SHORT_ALGORITHM_ID, RESISTANCE_SHORT_ALGORITHM_VERSION};
+
+const KEY: &str = "native-http-admission-fixture";
+
+fn request() -> Value {
+    json!({
+        "algorithmId":RESISTANCE_SHORT_ALGORITHM_ID,"algorithmVersion":RESISTANCE_SHORT_ALGORITHM_VERSION,
+        "algorithmParams":setups_domain::ResistanceShortParams::default(),
+        "algorithmSearch":{"requireDivergence":[false,true],"imbalance.timeframes":[["15m","2h"],["1h"]]},
+        "analyticsParams":{"clusterEnabled":false,"clusterGapMinutes":480,"timeShiftMinutes":0,"priceChangePct":null},
+        "analyticsSearch":{},"direction":"short","fromUnix":1790812800_i64,"toUnix":1790899200_i64,
+        "instruments":[{"exchange":"fixture","category":"linear","symbol":"NATIVE"}],
+        "setupMaturity":0,"minSetupsPerDay":0,"horizonMinutes":60,"tpLevels":[4],"slLevels":[4],
+        "minClosedPerCell":1,"seed":42,"maxTrials":2,"maxSeconds":120
+    })
+}
+
+fn router(pool: PgPool, available: Arc<AtomicBool>, config: OptimizationConfig) -> Router {
+    let auth = Arc::new(SessionAuth::new(&[KEY.into()]));
+    Router::new()
+        .merge(crate::controls::controls_router(Arc::new(crate::controls::ControlsState {
+            pool:pool.clone(), auth:auth.clone(), market_url:"http://127.0.0.1:1".into(), market_key:String::new(),
+        })))
+        .merge(crate::continuous::continuous_router(Arc::new(crate::continuous::ContinuousState {
+            pool:pool.clone(), auth:auth.clone(), config:Default::default(), notify:Arc::new(Notify::new()), available:available.clone(),
+        })))
+        .merge(optimization_router(Arc::new(OptimizationState {
+            pool, auth, config, notify:Arc::new(Notify::new()), available,
+        })))
+}
+
+#[tokio::test]
+async fn native_http_admission_auth_version_unknown_and_validation_precede_database() {
+    use axum::{body::Body, http::Request};
+    use tower::ServiceExt;
+    let pool = sqlx::postgres::PgPoolOptions::new().connect_lazy("postgres://fixture@127.0.0.1:1/unused_test").unwrap();
+    let app = router(pool.clone(), Arc::new(AtomicBool::new(false)), Default::default());
+    for (method,path) in [
+        ("GET","/v1/algorithms"),("PUT","/v1/algorithms/resistance_short"),
+        ("GET","/v1/optimization-drafts/resistance_short"),("PUT","/v1/optimization-drafts/resistance_short"),
+        ("POST","/v1/optimization-studies"),("GET","/v1/continuous-studies?algorithmId=resistance_short"),
+        ("GET","/v1/continuous-studies/resistance_short"),("PUT","/v1/continuous-studies/resistance_short"),
+        ("POST","/v1/continuous-studies/resistance_short/start"),("POST","/v1/continuous-studies/resistance_short/pause"),
+        ("POST","/v1/continuous-studies/resistance_short/stop"),("POST","/v1/continuous-studies/resistance_short/recovery/retry"),
+        ("GET","/v1/adaptive-profiles?algorithmId=resistance_short"),("GET","/v1/adaptive-profiles/1"),
+        ("POST","/v1/adaptive-profiles/1/stop"),("POST","/v1/adaptive-profiles/1/play"),
+        ("GET","/v1/adaptive-live/resistance_short/permission"),("PUT","/v1/adaptive-live/resistance_short/permission"),
+    ] {
+        let response=app.clone().oneshot(Request::builder().method(method).uri(path)
+            .header("content-type","application/json").body(Body::from("{}")).unwrap()).await.unwrap();
+        assert_eq!(response.status(),StatusCode::UNAUTHORIZED,"{method} {path}");
+    }
+    let mut legacy=request();
+    legacy["algorithmId"]=json!(SPIKE_ALGORITHM_ID);
+    legacy["algorithmParams"]=json!(setups_domain::SpikeParams::default());
+    legacy["algorithmSearch"]=json!({});
+    for (value,status,error) in [
+        {let mut r=request();r["algorithmVersion"]=json!("0.0.0");(r,StatusCode::CONFLICT,"algorithm_version_changed")},
+        {let mut r=legacy.clone();r["algorithmVersion"]=json!("0.0.0");(r,StatusCode::CONFLICT,"algorithm_version_changed")},
+        {let mut r=legacy;r["algorithmId"]=json!("unknown");(r,StatusCode::BAD_REQUEST,"unknown_algorithm")},
+        {let mut r=request();r["direction"]=json!("long");(r,StatusCode::BAD_REQUEST,"invalid_request")},
+        {let mut r=request();r["algorithmSearch"]=json!({"requireDivergence":["false"]});(r,StatusCode::BAD_REQUEST,"invalid_request")},
+        {let mut r=request();r["instruments"]=json!([]);(r,StatusCode::BAD_REQUEST,"invalid_request")},
+    ] {
+        let response=app.clone().oneshot(Request::builder().method("POST").uri("/v1/optimization-studies")
+            .header("x-api-key",KEY).header("content-type","application/json")
+            .body(Body::from(value.to_string())).unwrap()).await.unwrap();
+        assert_eq!(response.status(),status);
+        let bytes=axum::body::to_bytes(response.into_body(),4096).await.unwrap();
+        assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap()["error"],error);
+    }
+    for (method,path,body) in [
+        ("GET","/v1/adaptive-live/resistance_short/permission",json!({})),
+        ("PUT","/v1/adaptive-live/resistance_short/permission",json!({"enabled":true})),
+        ("PUT","/v1/adaptive-live/unknown/permission",json!({"enabled":true})),
+        ("POST","/v1/continuous-studies/resistance_short/slots/1/live-readmission",json!({})),
+        ("PUT","/v1/algorithms/resistance_short",json!({"enabled":true})),
+    ] {
+        let response=app.clone().oneshot(Request::builder().method(method).uri(path)
+            .header("x-api-key",KEY).header("content-type","application/json")
+            .body(Body::from(body.to_string())).unwrap()).await.unwrap();
+        assert_eq!(response.status(),StatusCode::BAD_REQUEST,"{method} {path}");
+    }
+    pool.close().await;
+}
+
+#[tokio::test]
+async fn native_http_admission_uses_trusted_server_resource_ceilings_before_database() {
+    use axum::{body::Body,http::Request};
+    use tower::ServiceExt;
+    let pool=sqlx::postgres::PgPoolOptions::new().connect_lazy("postgres://fixture@127.0.0.1:1/unused_test").unwrap();
+    for (resource,config,value) in [
+        {let mut c=OptimizationConfig::default();c.max_instruments=1;
+            let mut r=request();r["instruments"].as_array_mut().unwrap().push(json!({"exchange":"fixture","category":"linear","symbol":"SECOND"}));("instruments",c,r)},
+        {let mut c=OptimizationConfig::default();c.max_domain_values=1;("domain_values",c,request())},
+        {let mut c=OptimizationConfig::default();c.max_working_bytes=1;("native_retained_bytes",c,request())},
+        {let mut c=OptimizationConfig::default();c.manual.max_spec_bytes=64;("normalized_request_bytes",c,request())},
+    ] {
+        let app=router(pool.clone(),Arc::new(AtomicBool::new(false)),config);
+        let response=app.oneshot(Request::builder().method("POST").uri("/v1/optimization-studies")
+            .header("x-api-key",KEY).header("content-type","application/json")
+            .body(Body::from(value.to_string())).unwrap()).await.unwrap();
+        assert_eq!(response.status(),StatusCode::TOO_MANY_REQUESTS,"{resource}");
+        let bytes=axum::body::to_bytes(response.into_body(),4096).await.unwrap();
+        let value:Value=serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(value["error"],"resource_limit");assert_eq!(value["resource"],resource);
+    }
+    pool.close().await;
+}
+
+#[tokio::test]
+#[ignore = "requires isolated Unix-socket TEST_DATABASE_URL and loopback HTTP"]
+async fn native_http_admission_genuine_http_typed_queue_draft_and_continuous_roundtrip() {
+    use sqlx::postgres::{PgConnectOptions,PgPoolOptions};
+    let options:PgConnectOptions=std::env::var("TEST_DATABASE_URL").expect("isolated TEST_DATABASE_URL required").parse().unwrap();
+    assert_eq!(options.get_database(),Some("native_http_admission_test"));
+    let socket=options.get_socket().expect("private Unix socket required");
+    assert_eq!(socket.parent(),Some(std::path::Path::new("/tmp/opencode")));
+    assert!(socket.file_name().unwrap().to_str().unwrap().starts_with("native-http-admission."));
+    let pool=PgPoolOptions::new().max_connections(4).acquire_timeout(Duration::from_secs(2)).connect_with(options).await.unwrap();
+    let baseline=include_str!("../../../db/migrations/0010_baseline.sql").lines()
+        .filter(|line|!line.starts_with('\\')&&!line.starts_with("SET transaction_timeout")&&!line.contains("set_config('search_path'"))
+        .collect::<Vec<_>>().join("\n");
+    sqlx::raw_sql(&baseline).execute(&pool).await.unwrap();
+    sqlx::raw_sql("set search_path=public;create table kysely_migration(name varchar(255) primary key,timestamp varchar(255) not null);insert into kysely_migration values('0009_legacy','fixture')").execute(&pool).await.unwrap();
+    setups_db::migrate::ensure_migrations(&pool).await.unwrap();
+    let mut owner=pool.acquire().await.unwrap().detach();
+    // Admission ownership fixture only: no worker, claim, market IO or execution.
+    sqlx::query("select pg_advisory_lock($1)").bind(db::RUNTIME_LOCK).execute(&mut owner).await.unwrap();
+    let available=Arc::new(AtomicBool::new(true));
+    let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address=listener.local_addr().unwrap();
+    let (shutdown,stopped)=tokio::sync::oneshot::channel();
+    let app=router(pool.clone(),available.clone(),Default::default());
+    let server=tokio::spawn(async move {axum::serve(listener,app).with_graceful_shutdown(async {let _=stopped.await;}).await.unwrap();});
+    let result=std::panic::AssertUnwindSafe(async {
+        let client=reqwest::Client::builder().timeout(Duration::from_secs(5)).no_proxy().build().unwrap();
+        let base=format!("http://{address}");
+        let mut observations=Vec::new();
+        let send=|method:reqwest::Method,path:&str,body:Option<Value>,key:Option<&str>| {
+            let mut request=client.request(method,format!("{base}{path}")).header("x-api-key",KEY);
+            if let Some(body)=body {request=request.json(&body);}
+            if let Some(key)=key {request=request.header("idempotency-key",key);}
+            async move {let response=request.send().await.unwrap();let status=response.status();let value=response.json::<Value>().await.unwrap();(status,value)}
+        };
+        let (status,catalog)=send(reqwest::Method::GET,"/v1/algorithms",None,None).await;
+        assert_eq!(status,StatusCode::OK);
+        let native=catalog["algorithms"].as_array().unwrap().iter().find(|a|a["id"]==RESISTANCE_SHORT_ALGORITHM_ID).unwrap();
+        assert_eq!(native["fields"].as_array().unwrap().len(),16);assert_eq!(native["enabled"],false);
+        observations.push(json!({"case":"native_catalog","status":status.as_u16(),"fields":16}));
+        let (status,algorithm)=send(reqwest::Method::PUT,"/v1/algorithms/resistance_short",Some(json!({"enabled":false,"params":{"requireDivergence":false,"imbalance":{"timeframes":["2h","15m"]}}})),None).await;
+        assert_eq!(status,StatusCode::OK);assert_eq!(algorithm["enabled"],false);
+        assert_eq!(algorithm["params"]["imbalance"]["timeframes"],json!(["15m","2h"]));
+        observations.push(json!({"case":"native_fixed_typed_update","status":status.as_u16()}));
+        let (status,empty)=send(reqwest::Method::GET,"/v1/optimization-drafts/resistance_short",None,None).await;
+        assert_eq!(status,StatusCode::OK);assert!(empty["value"].is_null());
+        let draft=json!({"shared":{"scope":{"forecast":{"method":"trend"}}},"requireDivergence":false,"timeframes":["15m","2h"],"minScore":"3"});
+        let (status,saved)=send(reqwest::Method::PUT,"/v1/optimization-drafts/resistance_short",Some(json!({"value":draft})),None).await;
+        assert_eq!(status,StatusCode::OK);assert_eq!(saved["value"],draft);
+        let (status,saved)=send(reqwest::Method::GET,"/v1/optimization-drafts/resistance_short",None,None).await;
+        assert_eq!(status,StatusCode::OK);assert_eq!(saved["value"],draft);
+        observations.push(json!({"case":"native_draft_roundtrip","status":status.as_u16()}));
+        let manual=request();
+        let (status,created)=send(reqwest::Method::POST,"/v1/optimization-studies",Some(manual.clone()),Some("native-http-manual-1")).await;
+        assert_eq!(status,StatusCode::ACCEPTED,"{created}");assert_eq!(created["status"],"queued");
+        let id=created["id"].as_i64().unwrap();
+        let saved:(Value,Option<chrono::DateTime<chrono::Utc>>,Option<i32>)=sqlx::query_as("select spec,execution_started_at,manual_format_version from optimization_studies where id=$1").bind(id).fetch_one(&pool).await.unwrap();
+        assert_eq!(saved.0["algorithmId"],RESISTANCE_SHORT_ALGORITHM_ID);assert!(saved.1.is_none());assert_eq!(saved.2,Some(1));
+        assert_eq!(saved.0["algorithmSearch"]["requireDivergence"],json!([false,true]));
+        assert_eq!(saved.0["algorithmSearch"]["imbalance.timeframes"],manual["algorithmSearch"]["imbalance.timeframes"]);
+        available.store(false,Ordering::SeqCst);
+        let (status,repeated)=send(reqwest::Method::POST,"/v1/optimization-studies",Some(manual.clone()),Some("native-http-manual-1")).await;
+        assert_eq!(status,StatusCode::ACCEPTED);assert_eq!(repeated["id"],id);
+        let mut changed=manual.clone();changed["seed"]=json!(43);
+        let (status,_)=send(reqwest::Method::POST,"/v1/optimization-studies",Some(changed),Some("native-http-manual-1")).await;
+        assert_eq!(status,StatusCode::CONFLICT);
+        observations.push(json!({"case":"native_manual_typed_queue_and_idempotency","status":202,"same_id":true,"executed":false}));
+        let mut study=manual;
+        for field in ["fromUnix","toUnix","minSetupsPerDay","setupMaturity"] {study.as_object_mut().unwrap().remove(field);}
+        let config=json!({"lookbackDays":1.0,"minSetupsPerDay":[0.0],"minMeanExpectancy":0.15,"adaptiveEnabled":false,"study":study});
+        let (status,configured)=send(reqwest::Method::PUT,"/v1/continuous-studies/resistance_short",Some(config),None).await;
+        assert_eq!(status,StatusCode::OK,"{configured}");
+        let (status,read)=send(reqwest::Method::GET,"/v1/continuous-studies/resistance_short",None,None).await;
+        assert_eq!(status,StatusCode::OK);assert_eq!(read["config"],configured["config"]);
+        assert_eq!(read["config"]["adaptiveEnabled"],false);assert_eq!(read["desiredRunning"],false);
+        let (status,_)=send(reqwest::Method::GET,"/v1/continuous-studies?algorithmId=resistance_short",None,None).await;assert_eq!(status,StatusCode::OK);
+        let (status,_)=send(reqwest::Method::POST,"/v1/continuous-studies/resistance_short/start",None,None).await;assert_eq!(status,StatusCode::SERVICE_UNAVAILABLE);
+        let (status,_)=send(reqwest::Method::POST,"/v1/continuous-studies/resistance_short/pause",None,None).await;assert_eq!(status,StatusCode::CONFLICT);
+        let (status,_)=send(reqwest::Method::POST,"/v1/continuous-studies/resistance_short/recovery/retry",None,None).await;assert_eq!(status,StatusCode::CONFLICT);
+        let (status,_)=send(reqwest::Method::POST,"/v1/continuous-studies/resistance_short/stop",None,None).await;assert_eq!(status,StatusCode::ACCEPTED);
+        observations.push(json!({"case":"native_continuous_configure_read_and_controls","status":200,"research_started":false}));
+        let (status,_)=send(reqwest::Method::GET,"/v1/adaptive-profiles?algorithmId=resistance_short",None,None).await;assert_eq!(status,StatusCode::OK);
+        for (method,path,body) in [
+            (reqwest::Method::GET,"/v1/adaptive-live/resistance_short/permission",None),
+            (reqwest::Method::PUT,"/v1/adaptive-live/resistance_short/permission",Some(json!({"enabled":false}))),
+            (reqwest::Method::PUT,"/v1/adaptive-live/resistance_short/permission",Some(json!({"enabled":true}))),
+            (reqwest::Method::PUT,"/v1/adaptive-live/unknown/permission",Some(json!({"enabled":true}))),
+            (reqwest::Method::PUT,"/v1/algorithms/resistance_short",Some(json!({"enabled":true}))),
+        ] {let (status,_)=send(method,path,body,None).await;assert_eq!(status,StatusCode::BAD_REQUEST);}
+        let permission=setups_db::continuous::profiles::permission(&pool,"admin",RESISTANCE_SHORT_ALGORITHM_ID).await.unwrap();assert!(!permission);
+        assert!(crate::controls::optimization_descriptors(RESISTANCE_SHORT_ALGORITHM_ID).is_none());
+        assert!(setups_optimizer::default_parameter_descriptors(RESISTANCE_SHORT_ALGORITHM_ID).is_err());
+        let native_profiles:i64=sqlx::query_scalar("select count(*) from adaptive_profiles where algorithm_id='resistance_short'").fetch_one(&pool).await.unwrap();assert_eq!(native_profiles,0);
+        observations.push(json!({"case":"native_adaptive_read_disabled_permission","status":200,"live_enabled":false,"native_profiles":0}));
+        println!("NATIVE_HTTP_ADMISSION_EVIDENCE {}",json!({"transport":"genuine_loopback_HTTP","database_fixture":"fresh_migrated_unix_PG; runtime advisory ownership only, no executor","observations":observations,"AUTHORITY_CUT_READY":false}));
+    }).catch_unwind().await;
+    let _=shutdown.send(());server.await.unwrap();owner.close().await.unwrap();pool.close().await;
+    if let Err(panic)=result {std::panic::resume_unwind(panic);}
+}

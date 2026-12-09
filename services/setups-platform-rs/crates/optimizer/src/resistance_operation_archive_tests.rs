@@ -263,7 +263,7 @@ fn operation_archive_cancel_failure_corruption_and_quota_cleanup_are_explicit() 
         ),
         Err(ResistanceEvaluationError::Archive(_))
     ));
-    assert_eq!(archives.stats().core_steps, 1);
+    assert_eq!(archives.stats().core_steps, 0);
     assert_eq!(archives.resident_archives(), 0);
     assert_eq!(fs::read_dir(archives.directory()).unwrap().count(), 0);
     let directory = archives.directory().to_owned();
@@ -327,4 +327,56 @@ fn operation_archive_eviction_and_changed_frozen_source_never_reuse_stale_seals(
     .unwrap();
     assert_eq!(hit.progress.core_steps, 0);
     archives.close().unwrap();
+}
+
+#[test]
+fn operation_archive_hybrid_workspace_is_charged_before_any_core_or_spool() {
+    let quota = ResistanceOperationArchiveLimits::default();
+    assert_eq!(quota.codec.max_pages, 8192);
+    assert_eq!(quota.codec.max_seal_metadata_bytes, 512 * 1024);
+    assert_eq!(quota.codec.max_disk_bytes, 64 * 1024 * 1024);
+    assert_eq!(quota.codec.working_buffer_bytes(), 12_648_704);
+    let mut archives = store();
+    let reservation = archives.working_reservation();
+    assert_eq!(
+        reservation,
+        quota.max_metadata_bytes
+            + quota.codec.max_seal_metadata_bytes
+            + quota.codec.working_buffer_bytes()
+            + quota.max_entries * size_of::<Entry>()
+    );
+    assert_eq!(
+        ResistanceBatchLimits::default().max_working_bytes,
+        128 * 1024 * 1024
+    );
+    assert!(reservation < ResistanceBatchLimits::default().max_working_bytes);
+    let limits = ResistanceBatchLimits {
+        max_working_bytes: reservation - 1,
+        ..Default::default()
+    };
+    // Existing input helper only; this checks admission, not a new market recipe.
+    assert!(matches!(
+        evaluate_resistance_batch_with_archives(
+            &input(),
+            &plan(),
+            &candidates()[..1],
+            &options(ResistanceBootstrap::IndependentReplay {
+                emission_floor: 2820
+            }),
+            &limits,
+            &CancelToken::new(),
+            &mut archives,
+            |_| {}
+        ),
+        Err(ResistanceEvaluationError::ResourceLimit {
+            resource: "working_bytes",
+            ..
+        })
+    ));
+    assert_eq!(archives.stats().core_steps, 0);
+    assert_eq!(archives.stats().builds, 0);
+    assert_eq!(fs::read_dir(archives.directory()).unwrap().count(), 0);
+    let directory = archives.directory().to_owned();
+    archives.close().unwrap();
+    assert!(!directory.exists());
 }

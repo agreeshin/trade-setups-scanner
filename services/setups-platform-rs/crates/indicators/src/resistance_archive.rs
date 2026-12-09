@@ -6,6 +6,7 @@ use super::{
     ResistancePreparedFrame,
 };
 use crate::{Identity, Timeframe};
+use flate2::{Compress, Compression, Decompress, FlushCompress, FlushDecompress, Status};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::{
@@ -13,9 +14,15 @@ use std::{
     mem::size_of,
 };
 
-const FORMAT_VERSION: u16 = 1;
+#[path = "resistance_archive_zstd.rs"]
+mod zstd;
+
+const FORMAT_VERSION: u16 = 4;
 const BINDING_BUDGET: usize = 4096;
 const LENGTH_BYTES: usize = 4;
+const ARCHIVE_HEADER_BYTES: usize = 48;
+const PAGE_HEADER_BYTES: usize = 48;
+const CODEC_STATE_RESERVATION: usize = zstd::COMPRESSION_RESERVATION;
 
 /// A full canonical prefix, not a viewport or a consumer's assessment query.
 /// `params` describe the producer's maximum band and divergence capability.
@@ -103,6 +110,14 @@ impl ResistanceArchiveBinding {
         Sha256::digest(serde_json::to_vec(self).expect("bounded typed archive binding")).into()
     }
 
+    /// Compatibility invariant: a zlib fallback retains the exact v3 page
+    /// header/payload/digest, even though its containing archive is now v4.
+    fn v3_compatibility_digest(&self) -> [u8; 32] {
+        let mut projection = self.clone();
+        projection.format_version = 3;
+        projection.digest()
+    }
+
     fn as_of(&self, index: u64) -> i64 {
         // Only called for indices below the already validated prefix length.
         (i128::from(self.identity.canonical_start) + (i128::from(index) + 1) * 60) as i64
@@ -135,6 +150,27 @@ impl Default for ResistanceArchiveLimits {
 }
 
 impl ResistanceArchiveLimits {
+    /// One operation owns these buffers and a fresh fixed-window codec per page.
+    /// Codec phases never overlap; the reservation caps the largest native or
+    /// zlib state, including rounded native allocation capacity.
+    pub fn working_buffer_bytes(self) -> usize {
+        self.transformed_page_capacity()
+            .saturating_add(self.max_record_bytes)
+            .saturating_add(self.max_record_bytes)
+            .saturating_add(self.stored_page_capacity())
+            .saturating_add(CODEC_STATE_RESERVATION)
+    }
+
+    fn stored_page_capacity(self) -> usize {
+        // Bounded slack exceeds zlib's worst-case overhead even at the 32MiB cap.
+        self.transformed_page_capacity().saturating_add(64 * 1024)
+    }
+
+    fn transformed_page_capacity(self) -> usize {
+        self.max_page_bytes
+            .saturating_add(self.max_records_per_page)
+    }
+
     fn validate(self) -> Result<(), ResistanceArchiveError> {
         if self.max_record_bytes == 0
             || self.max_record_bytes > 16 * 1024 * 1024
@@ -169,6 +205,9 @@ pub enum ResistanceArchiveError {
     Features(ResistanceError),
     Io(io::Error),
     Codec(serde_json::Error),
+    Compression(flate2::CompressError),
+    NativeCodec(io::Error),
+    CompressionIncomplete,
     InvalidLimits,
     Incompatible,
     NonContiguous {
@@ -218,6 +257,8 @@ impl std::error::Error for ResistanceArchiveError {
             Self::Features(error) => Some(error),
             Self::Io(error) => Some(error),
             Self::Codec(error) => Some(error),
+            Self::Compression(error) => Some(error),
+            Self::NativeCodec(error) => Some(error),
             _ => None,
         }
     }
@@ -239,10 +280,24 @@ fn limit(
     }
 }
 
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+#[repr(u8)]
+enum PageCodec {
+    Zlib = 0,
+    Zstd = 3,
+}
+impl PageCodec {
+    fn marker_bytes(self) -> usize {
+        usize::from(self == Self::Zstd)
+    }
+}
+
 #[derive(Debug)]
 struct PageSeal {
-    bytes: usize,
-    records: usize,
+    bytes: u32,
+    stored_bytes: u32,
+    records: u32,
+    codec: PageCodec,
     digest: [u8; 32],
 }
 
@@ -250,13 +305,93 @@ fn metadata_bytes(pages: usize) -> usize {
     size_of::<ResistanceArchiveSeal>() + BINDING_BUDGET + pages * size_of::<PageSeal>()
 }
 
-fn page_digest(binding: [u8; 32], index: usize, records: usize, bytes: &[u8]) -> [u8; 32] {
+fn page_digest(
+    binding: [u8; 32],
+    index: usize,
+    records: usize,
+    expanded: usize,
+    bytes: &[u8],
+) -> [u8; 32] {
     let mut hash = Sha256::new();
     hash.update(binding);
     hash.update((index as u64).to_be_bytes());
     hash.update((records as u64).to_be_bytes());
+    hash.update((expanded as u32).to_be_bytes());
+    hash.update(((expanded + records) as u32).to_be_bytes());
+    hash.update((bytes.len() as u32).to_be_bytes());
     hash.update(bytes);
     hash.finalize().into()
+}
+
+fn hybrid_page_digest(
+    codec: PageCodec,
+    v3: [u8; 32],
+    v4: [u8; 32],
+    index: usize,
+    records: usize,
+    expanded: usize,
+    payload: &[u8],
+) -> [u8; 32] {
+    if codec == PageCodec::Zlib {
+        return page_digest(v3, index, records, expanded, payload);
+    }
+    let mut hash = Sha256::new();
+    hash.update(b"resistance-archive-v4-zstd\0");
+    hash.update([PageCodec::Zstd as u8]);
+    hash.update(page_digest(v4, index, records, expanded, payload));
+    hash.finalize().into()
+}
+
+fn compress_zlib(input: &[u8], output: &mut [u8]) -> Result<usize, ResistanceArchiveError> {
+    let mut compressor = Compress::new(Compression::new(6), true);
+    let status = compressor
+        .compress(input, output, FlushCompress::Finish)
+        .map_err(ResistanceArchiveError::Compression)?;
+    if status != Status::StreamEnd || compressor.total_in() != input.len() as u64 {
+        return Err(ResistanceArchiveError::CompressionIncomplete);
+    }
+    Ok(compressor.total_out() as usize)
+}
+
+fn compress_page(
+    input: &[u8],
+    output: &mut [u8],
+) -> Result<(PageCodec, usize), ResistanceArchiveError> {
+    let baseline = compress_zlib(input, output)?;
+    if let Some(limit) = baseline.checked_sub(2) {
+        // The extra Zstd marker costs one byte; success must save at least two
+        // payload bytes. Never grow the existing zlib output allocation.
+        if let Some(n) = zstd::compress(input, &mut output[..limit])? {
+            return Ok((PageCodec::Zstd, n));
+        }
+        // Native workspace has already dropped. Same bytes/backend/level give
+        // exactly the original v3 payload, not a decoder-error fallback.
+        if compress_zlib(input, output)? != baseline {
+            return Err(ResistanceArchiveError::CompressionIncomplete);
+        }
+    }
+    Ok((PageCodec::Zlib, baseline))
+}
+
+fn archive_header(binding: [u8; 32], records: u64) -> [u8; ARCHIVE_HEADER_BYTES] {
+    let mut bytes = [0; ARCHIVE_HEADER_BYTES];
+    bytes[..8].copy_from_slice(b"RSARCH04");
+    bytes[8..10].copy_from_slice(&FORMAT_VERSION.to_be_bytes());
+    bytes[10..12].copy_from_slice(&3_u16.to_be_bytes()); // RAW/XOR, strict zlib/Zstd hybrid.
+    bytes[12..16].copy_from_slice(&(records as u32).to_be_bytes());
+    bytes[16..].copy_from_slice(&binding);
+    bytes
+}
+
+fn page_header(page: &PageSeal) -> [u8; PAGE_HEADER_BYTES] {
+    let mut bytes = [0; PAGE_HEADER_BYTES];
+    bytes[..4].copy_from_slice(&(page.bytes as u32).to_be_bytes());
+    // One mode byte per record; no extra per-page retained metadata is needed.
+    bytes[4..8].copy_from_slice(&((page.bytes + page.records) as u32).to_be_bytes());
+    bytes[8..12].copy_from_slice(&(page.stored_bytes as u32).to_be_bytes());
+    bytes[12..16].copy_from_slice(&(page.records as u32).to_be_bytes());
+    bytes[16..].copy_from_slice(&page.digest);
+    bytes
 }
 
 /// Private, operation-local provenance minted only by a complete writer.
@@ -271,6 +406,7 @@ fn page_digest(binding: [u8; 32], index: usize, records: usize, bytes: &[u8]) ->
 pub struct ResistanceArchiveSeal {
     binding: ResistanceArchiveBinding,
     binding_digest: [u8; 32],
+    v3_binding_digest: [u8; 32],
     pages: Vec<PageSeal>,
     disk_bytes: u64,
     max_record_bytes: usize,
@@ -289,13 +425,16 @@ impl ResistanceArchiveSeal {
     pub fn disk_bytes(&self) -> u64 {
         self.disk_bytes
     }
+    pub fn expanded_bytes(&self) -> u64 {
+        self.pages.iter().map(|page| page.bytes as u64).sum()
+    }
     /// Conservative retained allocation charge, including unused page capacity.
     pub fn metadata_capacity_bytes(&self) -> usize {
         metadata_bytes(self.pages.capacity())
     }
 }
 
-/// Owns the supplied storage handle and two fixed-capacity encoding buffers.
+/// Owns the supplied storage handle and bounded page/record/previous/codec buffers.
 /// `push` accepts only opaque core-produced frames. Any error poisons the writer;
 /// incomplete/cancelled/failed output cannot mint a seal. The operation adapter
 /// must remove its temporary file on finish/error/cancel as appropriate.
@@ -313,9 +452,12 @@ pub struct ResistanceArchiveWriter<W: Write> {
     sink: W,
     binding: ResistanceArchiveBinding,
     binding_digest: [u8; 32],
+    v3_binding_digest: [u8; 32],
     limits: ResistanceArchiveLimits,
     page: Vec<u8>,
     record: Vec<u8>,
+    previous: Vec<u8>,
+    compressed: Vec<u8>,
     page_records: usize,
     pages: Vec<PageSeal>,
     records: u64,
@@ -343,20 +485,32 @@ impl<W: Write> ResistanceArchiveWriter<W> {
             limits.max_seal_metadata_bytes as u64,
         )?;
         let binding_digest = binding.digest();
-        Ok(Self {
+        let v3_binding_digest = binding.v3_compatibility_digest();
+        limit(
+            ResistanceArchiveResource::DiskBytes,
+            ARCHIVE_HEADER_BYTES as u64,
+            limits.max_disk_bytes,
+        )?;
+        let header = archive_header(binding_digest, binding.record_count());
+        let mut writer = Self {
             sink,
             binding,
             binding_digest,
+            v3_binding_digest,
             limits,
-            page: Vec::with_capacity(limits.max_page_bytes),
+            page: Vec::with_capacity(limits.transformed_page_capacity()),
             record: Vec::with_capacity(limits.max_record_bytes),
+            previous: Vec::with_capacity(limits.max_record_bytes),
+            compressed: vec![0; limits.stored_page_capacity()],
             page_records: 0,
             pages: Vec::with_capacity(pages),
             records: 0,
-            disk_bytes: 0,
+            disk_bytes: ARCHIVE_HEADER_BYTES as u64,
             max_record_bytes: 0,
             failed: false,
-        })
+        };
+        writer.sink.write_all(&header)?;
+        Ok(writer)
     }
 
     pub fn records_written(&self) -> u64 {
@@ -364,7 +518,10 @@ impl<W: Write> ResistanceArchiveWriter<W> {
     }
 
     pub fn buffer_capacity_bytes(&self) -> usize {
-        self.page.capacity() + self.record.capacity()
+        self.page.capacity()
+            + self.record.capacity()
+            + self.previous.capacity()
+            + self.compressed.capacity()
     }
 
     pub fn metadata_capacity_bytes(&self) -> usize {
@@ -420,19 +577,26 @@ impl<W: Write> ResistanceArchiveWriter<W> {
             };
         }
         let bytes = LENGTH_BYTES + self.record.len();
-        limit(
-            ResistanceArchiveResource::DiskBytes,
-            self.disk_bytes + self.page.len() as u64 + bytes as u64,
-            self.limits.max_disk_bytes,
-        )?;
         if self.page_records == self.limits.max_records_per_page
-            || self.page.len() + bytes > self.limits.max_page_bytes
+            || self.page.len() - self.page_records + bytes > self.limits.max_page_bytes
         {
             self.flush_page()?;
         }
         self.page
             .extend_from_slice(&(self.record.len() as u32).to_be_bytes());
-        self.page.extend_from_slice(&self.record);
+        let mode = u8::from(self.page_records > 0);
+        self.page.push(mode);
+        for (index, byte) in self.record.iter().copied().enumerate() {
+            self.page.push(
+                byte ^ if mode == 1 {
+                    self.previous.get(index).copied().unwrap_or(0)
+                } else {
+                    0
+                },
+            );
+        }
+        self.previous.clear();
+        self.previous.extend_from_slice(&self.record);
         self.page_records += 1;
         self.records += 1;
         self.max_record_bytes = self.max_record_bytes.max(self.record.len());
@@ -448,20 +612,38 @@ impl<W: Write> ResistanceArchiveWriter<W> {
             self.pages.len() as u64 + 1,
             self.limits.max_pages as u64,
         )?;
-        let digest = page_digest(
+        let (codec, stored_bytes) = compress_page(&self.page, &mut self.compressed)?;
+        let physical = (PAGE_HEADER_BYTES + codec.marker_bytes() + stored_bytes) as u64;
+        limit(
+            ResistanceArchiveResource::DiskBytes,
+            self.disk_bytes + physical,
+            self.limits.max_disk_bytes,
+        )?;
+        let digest = hybrid_page_digest(
+            codec,
+            self.v3_binding_digest,
             self.binding_digest,
             self.pages.len(),
             self.page_records,
-            &self.page,
+            self.page.len() - self.page_records,
+            &self.compressed[..stored_bytes],
         );
-        self.sink.write_all(&self.page)?;
-        self.pages.push(PageSeal {
-            bytes: self.page.len(),
-            records: self.page_records,
+        let page = PageSeal {
+            bytes: (self.page.len() - self.page_records) as u32,
+            stored_bytes: stored_bytes as u32,
+            records: self.page_records as u32,
+            codec,
             digest,
-        });
-        self.disk_bytes += self.page.len() as u64;
+        };
+        if codec == PageCodec::Zstd {
+            self.sink.write_all(&[PageCodec::Zstd as u8])?;
+        }
+        self.sink.write_all(&page_header(&page))?;
+        self.sink.write_all(&self.compressed[..stored_bytes])?;
+        self.pages.push(page);
+        self.disk_bytes += physical;
         self.page.clear();
+        self.previous.clear();
         self.page_records = 0;
         Ok(())
     }
@@ -483,6 +665,7 @@ impl<W: Write> ResistanceArchiveWriter<W> {
             ResistanceArchiveSeal {
                 binding: self.binding,
                 binding_digest: self.binding_digest,
+                v3_binding_digest: self.v3_binding_digest,
                 pages: self.pages,
                 disk_bytes: self.disk_bytes,
                 max_record_bytes: self.max_record_bytes,
@@ -523,6 +706,9 @@ pub struct ResistanceArchiveReader<'s, R: Read> {
     source: R,
     seal: &'s ResistanceArchiveSeal,
     page: Vec<u8>,
+    compressed: Vec<u8>,
+    previous: Vec<u8>,
+    max_record_bytes: usize,
     page_index: usize,
     offset: usize,
     remaining: usize,
@@ -571,7 +757,9 @@ impl<'s, R: Read> ResistanceArchiveReader<'s, R> {
             limit(resource, required, allowed)?;
         }
         let mut max_page = 0;
-        for page in &seal.pages {
+        let mut max_stored = 0;
+        let mut records = 0_u64;
+        for (index, page) in seal.pages.iter().enumerate() {
             limit(
                 ResistanceArchiveResource::PageBytes,
                 page.bytes as u64,
@@ -582,12 +770,36 @@ impl<'s, R: Read> ResistanceArchiveReader<'s, R> {
                 page.records as u64,
                 limits.max_records_per_page as u64,
             )?;
-            max_page = max_page.max(page.bytes);
+            let invalid = || ResistanceArchiveError::CorruptPage { index };
+            let transformed = (page.bytes as usize)
+                .checked_add(page.records as usize)
+                .ok_or_else(invalid)?;
+            if page.records == 0
+                || (page.records as usize)
+                    .checked_mul(LENGTH_BYTES + 1)
+                    .is_none_or(|minimum| (page.bytes as usize) < minimum)
+                || transformed > limits.transformed_page_capacity()
+                || page.stored_bytes == 0
+                || page.stored_bytes as usize > limits.stored_page_capacity()
+            {
+                return Err(invalid());
+            }
+            records = records
+                .checked_add(page.records as u64)
+                .ok_or_else(invalid)?;
+            max_page = max_page.max(transformed);
+            max_stored = max_stored.max(page.stored_bytes as usize);
+        }
+        if records != seal.record_count() || seal.max_record_bytes == 0 {
+            return Err(ResistanceArchiveError::CorruptPage { index: 0 });
         }
         Ok(Self {
             source,
             seal,
             page: Vec::with_capacity(max_page),
+            compressed: Vec::with_capacity(max_stored),
+            previous: Vec::with_capacity(seal.max_record_bytes),
+            max_record_bytes: seal.max_record_bytes,
             page_index: 0,
             offset: 0,
             remaining: 0,
@@ -600,7 +812,7 @@ impl<'s, R: Read> ResistanceArchiveReader<'s, R> {
         self.records
     }
     pub fn buffer_capacity_bytes(&self) -> usize {
-        self.page.capacity()
+        self.page.capacity() + self.compressed.capacity() + self.previous.capacity()
     }
 
     pub fn next_frame(
@@ -654,21 +866,48 @@ impl<'s, R: Read> ResistanceArchiveReader<'s, R> {
     }
 
     fn load_page(&mut self) -> Result<(), ResistanceArchiveError> {
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Order {
+            as_of: i64,
+        }
         let index = self.page_index;
         let page = self
             .seal
             .pages
             .get(index)
             .ok_or(ResistanceArchiveError::CorruptPage { index })?;
-        self.page.resize(page.bytes, 0);
-        if let Err(error) = self.source.read_exact(&mut self.page) {
-            return if error.kind() == io::ErrorKind::UnexpectedEof {
-                Err(ResistanceArchiveError::TruncatedPage { index })
-            } else {
-                Err(error.into())
-            };
+        if index == 0 {
+            let mut header = [0; ARCHIVE_HEADER_BYTES];
+            read_page_bytes(&mut self.source, &mut header, index)?;
+            if header != archive_header(self.seal.binding_digest, self.seal.record_count()) {
+                return Err(ResistanceArchiveError::CorruptPage { index });
+            }
         }
-        if page_digest(self.seal.binding_digest, index, page.records, &self.page) != page.digest {
+        if page.codec == PageCodec::Zstd {
+            let mut marker = [0];
+            read_page_bytes(&mut self.source, &mut marker, index)?;
+            if marker != [PageCodec::Zstd as u8] {
+                return Err(ResistanceArchiveError::CorruptPage { index });
+            }
+        }
+        let mut header = [0; PAGE_HEADER_BYTES];
+        read_page_bytes(&mut self.source, &mut header, index)?;
+        if header != page_header(page) {
+            return Err(ResistanceArchiveError::CorruptPage { index });
+        }
+        self.compressed.resize(page.stored_bytes as usize, 0);
+        read_page_bytes(&mut self.source, &mut self.compressed, index)?;
+        if hybrid_page_digest(
+            page.codec,
+            self.seal.v3_binding_digest,
+            self.seal.binding_digest,
+            index,
+            page.records as usize,
+            page.bytes as usize,
+            &self.compressed,
+        ) != page.digest
+        {
             return Err(ResistanceArchiveError::CorruptPage { index });
         }
         if index + 1 == self.seal.pages.len() {
@@ -682,9 +921,410 @@ impl<'s, R: Read> ResistanceArchiveReader<'s, R> {
                 }
             }
         }
+        let transformed = page.bytes as usize + page.records as usize;
+        self.page.resize(transformed, 0);
+        match page.codec {
+            PageCodec::Zstd => zstd::decompress(&self.compressed, &mut self.page)?,
+            PageCodec::Zlib => {
+                let mut decoder = Decompress::new(true);
+                let status = decoder
+                    .decompress(&self.compressed, &mut self.page, FlushDecompress::Finish)
+                    .map_err(|_| ResistanceArchiveError::CorruptPage { index })?;
+                if status != Status::StreamEnd
+                    || decoder.total_in() != page.stored_bytes as u64
+                    || decoder.total_out() != transformed as u64
+                {
+                    return Err(ResistanceArchiveError::CorruptPage { index });
+                }
+            }
+        }
+        self.previous.clear();
+        let mut offset = 0_usize;
+        let mut output = 0_usize;
+        for record_index in 0..page.records {
+            let invalid = || ResistanceArchiveError::CorruptPage { index };
+            let start = offset
+                .checked_add(LENGTH_BYTES + 1)
+                .filter(|end| *end <= self.page.len())
+                .ok_or_else(invalid)?;
+            let prefix = self.page.get(offset..start - 1).ok_or_else(invalid)?;
+            let length = u32::from_be_bytes(prefix.try_into().expect("four-byte length")) as usize;
+            let mode = self.page[start - 1];
+            if length == 0 || length > self.max_record_bytes || mode != u8::from(record_index > 0) {
+                return Err(invalid());
+            }
+            let end = start
+                .checked_add(length)
+                .filter(|end| *end <= self.page.len())
+                .ok_or_else(invalid)?;
+            let output_end = output
+                .checked_add(LENGTH_BYTES + length)
+                .filter(|end| *end <= page.bytes as usize)
+                .ok_or_else(invalid)?;
+            // Decoded bytes precede unread input, so no second page buffer is needed.
+            self.page.copy_within(offset..start - 1, output);
+            for byte_index in 0..length {
+                self.page[output + LENGTH_BYTES + byte_index] = self.page[start + byte_index]
+                    ^ if mode == 1 {
+                        self.previous.get(byte_index).copied().unwrap_or(0)
+                    } else {
+                        0
+                    };
+            }
+            self.previous.clear();
+            self.previous
+                .extend_from_slice(&self.page[output + LENGTH_BYTES..output_end]);
+            // Validate ordering for the whole page before emitting its first frame.
+            let order: Order =
+                serde_json::from_slice(&self.page[output + LENGTH_BYTES..output_end])
+                    .map_err(ResistanceArchiveError::Codec)?;
+            if order.as_of != self.seal.binding.as_of(self.records + record_index as u64) {
+                return Err(invalid());
+            }
+            offset = end;
+            output = output_end;
+        }
+        if offset != self.page.len() || output != page.bytes as usize {
+            return Err(ResistanceArchiveError::CorruptPage { index });
+        }
+        self.page.truncate(output);
+        self.previous.clear();
         self.page_index += 1;
         self.offset = 0;
-        self.remaining = page.records;
+        self.remaining = page.records as usize;
         Ok(())
+    }
+}
+
+fn read_page_bytes<R: Read>(
+    source: &mut R,
+    bytes: &mut [u8],
+    index: usize,
+) -> Result<(), ResistanceArchiveError> {
+    source.read_exact(bytes).map_err(|error| {
+        if error.kind() == io::ErrorKind::UnexpectedEof {
+            ResistanceArchiveError::TruncatedPage { index }
+        } else {
+            error.into()
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Fixed, ResistanceCore, ResistanceHlc, ResistanceLimits};
+    use std::io::Cursor;
+
+    fn fixture() -> (Vec<u8>, ResistanceArchiveSeal, ResistanceArchiveLimits) {
+        let identity = Identity {
+            venue: "venue".into(),
+            instrument: "TEST".into(),
+            source: "canonical-1m".into(),
+            snapshot: "unit".into(),
+            timeframe: Timeframe::MINUTE,
+            canonical_start: 0,
+        };
+        let params = ResistanceParams::default();
+        let binding = ResistanceArchiveBinding::new(identity.clone(), params.clone(), 240).unwrap();
+        let limits = ResistanceArchiveLimits {
+            max_record_bytes: 16 * 1024,
+            max_page_bytes: 64 * 1024,
+            max_records_per_page: 4,
+            max_records: 16,
+            max_pages: 16,
+            max_disk_bytes: 4 * 1024 * 1024,
+            max_seal_metadata_bytes: 16 * 1024,
+        };
+        let mut core = ResistanceCore::new(identity, params, ResistanceLimits::default()).unwrap();
+        let mut writer = ResistanceArchiveWriter::new(Vec::new(), binding, limits).unwrap();
+        for i in 0..4 {
+            let hlc = ResistanceHlc {
+                high: Fixed::from_units(3 * Fixed::SCALE).unwrap(),
+                low: Fixed::from_units(Fixed::SCALE).unwrap(),
+                close: Fixed::from_units(2 * Fixed::SCALE).unwrap(),
+            };
+            writer
+                .push(&core.step_shared(i * 60, Some(hlc)).unwrap())
+                .unwrap();
+        }
+        let (bytes, seal) = writer.finish().unwrap();
+        (bytes, seal, limits)
+    }
+
+    #[test]
+    fn authenticated_invalid_modes_lengths_order_and_zlib_emit_no_frames() {
+        // Only this private test can alter an already genuine seal. Untrusted files cannot.
+        for case in 0..12 {
+            let (mut bytes, mut seal, limits) = fixture();
+            let binding = seal.binding.clone();
+            let mut reader =
+                ResistanceArchiveReader::new(Cursor::new(&bytes), &seal, &binding, limits).unwrap();
+            let mut frames = Vec::new();
+            while let Some(frame) = reader.next_frame().unwrap() {
+                frames.push(frame.frame);
+            }
+            drop(reader);
+            let original_page = &seal.pages[0];
+            let payload_start =
+                ARCHIVE_HEADER_BYTES + PAGE_HEADER_BYTES + original_page.codec.marker_bytes();
+            let mut transformed = Vec::new();
+            if original_page.codec == PageCodec::Zstd {
+                transformed.resize((original_page.bytes + original_page.records) as usize, 0);
+                zstd::decompress(&bytes[payload_start..], &mut transformed).unwrap();
+            } else {
+                flate2::read::ZlibDecoder::new(&bytes[payload_start..])
+                    .read_to_end(&mut transformed)
+                    .unwrap();
+            }
+            let mut offsets = Vec::new();
+            let mut at = 0;
+            while at < transformed.len() {
+                offsets.push(at);
+                at += LENGTH_BYTES
+                    + 1
+                    + u32::from_be_bytes(transformed[at..at + 4].try_into().unwrap()) as usize;
+            }
+            match case {
+                0 => transformed[4] = 1,
+                1 => transformed[offsets[1] + 4] = 0,
+                2 => transformed[offsets[3] + 4] = 2,
+                3 => transformed[..4].copy_from_slice(&0_u32.to_be_bytes()),
+                4 => transformed[..4].copy_from_slice(&u32::MAX.to_be_bytes()),
+                5 => transformed[..4]
+                    .copy_from_slice(&((seal.max_record_bytes + 1) as u32).to_be_bytes()),
+                6 => {
+                    transformed.pop();
+                }
+                7 => transformed.push(0),
+                8 => {
+                    frames.swap(2, 3);
+                    transformed.clear();
+                    let mut previous = Vec::new();
+                    for (i, frame) in frames.iter().enumerate() {
+                        let record = serde_json::to_vec(frame).unwrap();
+                        transformed.extend_from_slice(&(record.len() as u32).to_be_bytes());
+                        transformed.push(u8::from(i > 0));
+                        transformed.extend(record.iter().enumerate().map(|(offset, byte)| {
+                            byte ^ previous.get(offset).copied().unwrap_or(0)
+                        }));
+                        previous = record;
+                    }
+                }
+                9 => transformed[4] = 2,
+                _ => {}
+            }
+            let mut compressor = Compress::new(Compression::new(6), true);
+            let mut payload = vec![0; limits.stored_page_capacity()];
+            assert_eq!(
+                compressor
+                    .compress(&transformed, &mut payload, FlushCompress::Finish)
+                    .unwrap(),
+                Status::StreamEnd
+            );
+            payload.truncate(compressor.total_out() as usize);
+            if case == 10 {
+                payload.push(0);
+            }
+            if case == 11 {
+                payload.pop();
+            }
+            let page = &mut seal.pages[0];
+            page.codec = PageCodec::Zlib;
+            page.stored_bytes = payload.len() as u32;
+            page.digest = page_digest(
+                seal.v3_binding_digest,
+                0,
+                page.records as usize,
+                page.bytes as usize,
+                &payload,
+            );
+            bytes.truncate(ARCHIVE_HEADER_BYTES);
+            bytes.extend_from_slice(&page_header(page));
+            bytes.extend_from_slice(&payload);
+            seal.disk_bytes = bytes.len() as u64;
+            let mut reader =
+                ResistanceArchiveReader::new(Cursor::new(bytes), &seal, &binding, limits).unwrap();
+            let capacity = reader.buffer_capacity_bytes();
+            assert!(
+                matches!(
+                    reader.next_frame(),
+                    Err(ResistanceArchiveError::CorruptPage { .. }
+                        | ResistanceArchiveError::Codec(_))
+                ),
+                "case {case}"
+            );
+            assert_eq!(reader.records_read(), 0, "case {case}");
+            assert_eq!(reader.buffer_capacity_bytes(), capacity, "case {case}");
+            assert!(matches!(
+                reader.next_frame(),
+                Err(ResistanceArchiveError::Failed)
+            ));
+        }
+    }
+
+    #[test]
+    fn hostile_seal_dimensions_fail_admission_without_reading_or_overflow() {
+        for field in 0..5 {
+            let (bytes, mut seal, limits) = fixture();
+            let binding = seal.binding.clone();
+            match field {
+                0 => seal.pages[0].bytes = u32::MAX,
+                1 => seal.pages[0].records = u32::MAX,
+                2 => seal.pages[0].stored_bytes = u32::MAX,
+                3 => seal.pages[0].records = 0,
+                _ => seal.max_record_bytes = 0,
+            }
+            let mut source = Cursor::new(bytes);
+            assert!(ResistanceArchiveReader::new(&mut source, &seal, &binding, limits).is_err());
+            assert_eq!(source.position(), 0);
+        }
+    }
+
+    #[test]
+    fn hybrid_default_operation_metadata_and_working_reservation_remain_bounded() {
+        let (_, seal, mut limits) = fixture();
+        limits.max_record_bytes = 1024 * 1024;
+        limits.max_page_bytes = 4 * 1024 * 1024;
+        limits.max_records_per_page = 128;
+        limits.max_pages = 8192;
+        limits.max_records = 2_000_000;
+        limits.max_disk_bytes = 64 * 1024 * 1024;
+        limits.max_seal_metadata_bytes = 512 * 1024;
+        let binding =
+            ResistanceArchiveBinding::new(seal.binding.identity, seal.binding.params, 8193 * 60)
+                .unwrap();
+        let writer = ResistanceArchiveWriter::new(io::sink(), binding, limits).unwrap();
+        assert_eq!(size_of::<PageSeal>(), 48);
+        assert!(writer.metadata_capacity_bytes() <= 512 * 1024);
+        assert_eq!(
+            writer.buffer_capacity_bytes() + CODEC_STATE_RESERVATION,
+            limits.working_buffer_bytes()
+        );
+        assert_eq!(limits.working_buffer_bytes(), 12_648_704);
+        writer.abort();
+    }
+
+    #[test]
+    fn byte_fixtures_preserve_exact_v3_fallback_and_authenticated_codec_domain() {
+        // Byte-only codec fixtures; binding metadata is not a market input.
+        let binding = ResistanceArchiveBinding::new(
+            Identity {
+                venue: "fixture".into(),
+                instrument: "bytes".into(),
+                source: "canonical-1m".into(),
+                snapshot: "bytes".into(),
+                timeframe: Timeframe::MINUTE,
+                canonical_start: 0,
+            },
+            ResistanceParams::default(),
+            60,
+        )
+        .unwrap();
+        let mut old_projection = binding.clone();
+        old_projection.format_version = 3;
+        let v3 = old_projection.digest();
+        assert_eq!(binding.v3_compatibility_digest(), v3);
+        assert_ne!(binding.digest(), v3);
+        let input = b"x";
+        let mut output = vec![0; 65536];
+        let n = compress_zlib(input, &mut output).unwrap();
+        let original = output[..n].to_vec();
+        let legacy = PageSeal {
+            bytes: 1,
+            stored_bytes: n as u32,
+            records: 1,
+            codec: PageCodec::Zlib,
+            digest: page_digest(v3, 0, 1, 1, &original),
+        };
+        let old_header = page_header(&legacy);
+        for _ in 0..8 {
+            let (codec, actual) = compress_page(input, &mut output).unwrap();
+            assert_eq!(codec, PageCodec::Zlib);
+            assert_eq!(actual, n);
+            assert_eq!(&output[..n], original);
+            let digest = hybrid_page_digest(codec, v3, binding.digest(), 0, 1, 1, &output[..n]);
+            assert_eq!(digest, legacy.digest);
+            assert_eq!(page_header(&PageSeal { digest, ..legacy }), old_header);
+        }
+        let input = b"byte-level-fixed-pattern".repeat(8192);
+        let baseline = compress_zlib(&input, &mut vec![0; input.len() + 65536]).unwrap();
+        output.resize(input.len() + 65536, 0);
+        let (codec, n) = compress_page(&input, &mut output).unwrap();
+        assert_eq!(codec, PageCodec::Zstd);
+        assert!(49 + n < 48 + baseline);
+        let a = hybrid_page_digest(codec, v3, binding.digest(), 0, 1, input.len(), &output[..n]);
+        assert_ne!(a, page_digest(v3, 0, 1, input.len(), &output[..n]));
+        assert_ne!(
+            a,
+            hybrid_page_digest(codec, v3, binding.digest(), 1, 1, input.len(), &output[..n])
+        );
+    }
+
+    #[test]
+    fn authenticated_zstd_malformed_frames_and_codec_marker_emit_nothing() {
+        // Reuse the pre-existing seal fixture; mutations are byte-level only.
+        for case in 0..7 {
+            let (mut bytes, mut seal, limits) = fixture();
+            let binding = seal.binding.clone();
+            let page = &seal.pages[0];
+            let start = ARCHIVE_HEADER_BYTES + PAGE_HEADER_BYTES + page.codec.marker_bytes();
+            let mut transformed = vec![0; (page.bytes + page.records) as usize];
+            if page.codec == PageCodec::Zstd {
+                zstd::decompress(&bytes[start..], &mut transformed).unwrap();
+            } else {
+                flate2::read::ZlibDecoder::new(&bytes[start..])
+                    .read_exact(&mut transformed)
+                    .unwrap();
+            }
+            let mut payload = vec![0; limits.stored_page_capacity()];
+            let n = zstd::compress(&transformed, &mut payload).unwrap().unwrap();
+            payload.truncate(n);
+            match case {
+                0 => payload.push(0),
+                1 => {
+                    let second = payload.clone();
+                    payload.extend_from_slice(&second);
+                }
+                2 => payload = vec![0x50, 0x2a, 0x4d, 0x18, 0, 0, 0, 0],
+                3 => {
+                    payload.pop();
+                }
+                4 => payload[0] ^= 1,
+                5 => {
+                    transformed.push(0);
+                    let mut extra = vec![0; limits.stored_page_capacity()];
+                    let n = zstd::compress(&transformed, &mut extra).unwrap().unwrap();
+                    extra.truncate(n);
+                    payload = extra;
+                }
+                _ => {}
+            }
+            let page = &mut seal.pages[0];
+            page.codec = PageCodec::Zstd;
+            page.stored_bytes = payload.len() as u32;
+            page.digest = hybrid_page_digest(
+                page.codec,
+                seal.v3_binding_digest,
+                seal.binding_digest,
+                0,
+                page.records as usize,
+                page.bytes as usize,
+                &payload,
+            );
+            bytes.truncate(ARCHIVE_HEADER_BYTES);
+            bytes.push(if case == 6 { 2 } else { 3 });
+            bytes.extend_from_slice(&page_header(page));
+            bytes.extend_from_slice(&payload);
+            seal.disk_bytes = bytes.len() as u64;
+            let mut reader =
+                ResistanceArchiveReader::new(Cursor::new(bytes), &seal, &binding, limits).unwrap();
+            assert!(reader.next_frame().is_err(), "case {case}");
+            assert_eq!(reader.records_read(), 0);
+            assert!(matches!(
+                reader.next_frame(),
+                Err(ResistanceArchiveError::Failed)
+            ));
+        }
     }
 }

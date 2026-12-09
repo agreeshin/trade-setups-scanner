@@ -4,7 +4,7 @@ import { MemoryRouter } from "react-router";
 import userEvent from "@testing-library/user-event";
 import { afterEach, expect, it, vi } from "vitest";
 import { SetupTable } from "./setup-table";
-import type { SetupRow } from "./platform-controls";
+import type { ReplaySetupRow, SetupRow } from "./platform-controls";
 import { applyInterfaceSettings } from "../lib/datetime-format";
 import type { AdaptiveExpectancySnapshot, AdaptiveRecommendation } from "../lib/setup-recommendation";
 import { RouteActiveContext } from "./route-active";
@@ -15,6 +15,72 @@ afterEach(() => { cleanup(); vi.useRealTimers(); vi.restoreAllMocks(); vi.unstub
 const setup: SetupRow = { exchange: "bybit", category: "linear", symbol: "BTCUSDT", algorithmId: "price_volume_spike", openTimeUnix: 100, closeTimeUnix: 200, closePrice: "100" };
 const tradeOutcome: SetupTradeOutcome = { status: "tp", entryTimeUnix: 200, entryPrice: 100, gateThreshold: null, tpPrice: 110, slPrice: 95, closeTimeUnix: Date.parse("2026-11-19T23:30:00Z") / 1000, closePrice: 0.00007421, riskReturn: 2, evaluatedAtUnix: 1795125600, observedThroughUnix: 1795125540, isFinal: true };
 const render = (ui: ReactElement) => renderTest(ui, { wrapper: MemoryRouter });
+
+// Display fields from ResistanceShortSetup/setup_dto, not a runtime capture.
+const nativeReplaySetup = { ...setup, id: "native-replay-opaque-id", algorithmId: "resistance_short", algorithmVersion: "1.0.0",
+  direction: "short", score: 7, params: resistanceAlgorithm.params } satisfies ReplaySetupRow;
+
+it.each([7, 0])("renders native raw SHORT and its saved resistance score without a WATCH or synthetic recommendation (%s)", async (score) => {
+  const fetch = vi.fn(); vi.stubGlobal("fetch", fetch);
+  const saved = { ...nativeReplaySetup, score };
+  const before = JSON.stringify(saved);
+  render(<SetupTable setups={[saved]} />);
+  expect(screen.getByLabelText("Исходный сетап SHORT")).toHaveTextContent("SHORT");
+  expect(screen.queryByText("WATCH")).not.toBeInTheDocument();
+  expect(screen.queryByLabelText("Рекомендация SHORT")).not.toBeInTheDocument();
+  expect(screen.queryByRole("link", { name: "График BTCUSDT" })).not.toBeInTheDocument();
+  await userEvent.click(screen.getByText("Подробности BTCUSDT"));
+  expect(screen.getByText("Направление raw-сетапа").nextElementSibling).toHaveTextContent("SHORT");
+  expect(screen.getByText("Score сопротивлений").nextElementSibling).toHaveTextContent(String(score));
+  expect(screen.getByText(JSON.stringify(resistanceAlgorithm.params.pivot))).toBeVisible();
+  expect(screen.queryByText("Изменение цены (%)")).not.toBeInTheDocument();
+  expect(screen.queryByText("Оборот к длинной базе")).not.toBeInTheDocument();
+  expect(JSON.stringify(saved)).toBe(before);
+  expect(fetch).not.toHaveBeenCalled();
+});
+
+it.each([undefined, null, NaN, Infinity, -1, 1.5, "7"])("does not invent or coerce a missing or invalid native score (%s)", async (score) => {
+  const saved = { ...nativeReplaySetup, score } as unknown as ReplaySetupRow;
+  render(<SetupTable setups={[saved]} />);
+  await userEvent.click(screen.getByText("Подробности BTCUSDT"));
+  expect(screen.getByText("Score сопротивлений").nextElementSibling).toHaveTextContent("Недоступно");
+  expect(screen.getByLabelText("Исходный сетап SHORT")).toHaveTextContent("SHORT");
+  expect(screen.queryByText(/NaN|Infinity|undefined/)).not.toBeInTheDocument();
+});
+
+it.each([undefined, "long"])("does not infer native direction or fall back to WATCH when raw metadata is unsupported (%s)", async (direction) => {
+  render(<SetupTable setups={[{ ...nativeReplaySetup, direction } as unknown as ReplaySetupRow]} />);
+  expect(screen.getByText("Направление недоступно")).toHaveAttribute("data-slot", "badge");
+  expect(screen.queryByLabelText("Исходный сетап SHORT")).not.toBeInTheDocument();
+  expect(screen.queryByText("WATCH")).not.toBeInTheDocument();
+  await userEvent.click(screen.getByText("Подробности BTCUSDT"));
+  expect(screen.getByText("Направление raw-сетапа").nextElementSibling).toHaveTextContent("Недоступно");
+});
+
+it.each(["price_volume_spike", "price_drop_volume_spike"])("keeps %s raw WATCH and its legacy metrics even if native-like extra fields are present", async (algorithmId) => {
+  render(<SetupTable setups={[{ ...setup, algorithmId, direction: "short", score: 7,
+    details: { growthPct: "-12.345", volumeLongRatio: "3", volumeShortRatio: "4", overLong: true, overShort: false, missingMinutes: 2 } }]} />);
+  expect(screen.getByText("WATCH")).toHaveAttribute("title", "Исходное нейтральное событие детектора");
+  expect(screen.queryByLabelText("Исходный сетап SHORT")).not.toBeInTheDocument();
+  await userEvent.click(screen.getByText("Подробности BTCUSDT"));
+  expect(screen.getByText("-12.345%")).toBeVisible();
+  expect(screen.getByText("3.0000×")).toBeVisible();
+  expect(screen.queryByText("Score сопротивлений")).not.toBeInTheDocument();
+});
+
+it("keeps native raw direction separate from a saved adaptive recommendation", () => {
+  render(<SetupTable setups={[{ ...nativeReplaySetup, recommendation }]} />);
+  expect(screen.getByLabelText("Исходный сетап SHORT")).toHaveTextContent("SHORT");
+  expect(screen.getByLabelText("Рекомендация SHORT")).toHaveTextContent("SHORT");
+  expect(screen.queryByText("WATCH")).not.toBeInTheDocument();
+});
+
+it("never coerces an opaque or numeric-looking native replay ID into a saved chart ID", () => {
+  render(<SetupTable setups={[nativeReplaySetup, { ...nativeReplaySetup, id: "41", symbol: "STRINGUSDT" }, { ...setup, id: 42, symbol: "SAVEDUSDT" }]} />);
+  expect(screen.queryByRole("link", { name: "График BTCUSDT" })).not.toBeInTheDocument();
+  expect(screen.queryByRole("link", { name: "График STRINGUSDT" })).not.toBeInTheDocument();
+  expect(screen.getByRole("link", { name: "График SAVEDUSDT" })).toHaveAttribute("href", "/chart?setupId=42");
+});
 
 it("renders a nested resistance snapshot including false without blocking the published chart link", async () => {
   render(<SetupTable setups={[{ ...setup, id: 41, algorithmId: resistanceAlgorithm.id, params: { ...resistanceAlgorithm.params, requireDivergence: false } }]} />);

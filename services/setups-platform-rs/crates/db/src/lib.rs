@@ -16,6 +16,7 @@ pub mod expectancy;
 mod live_chart_context;
 pub mod live_outcomes;
 pub mod migrate;
+pub mod native_original_reader;
 pub mod optimization;
 pub mod push;
 pub mod resistance_live;

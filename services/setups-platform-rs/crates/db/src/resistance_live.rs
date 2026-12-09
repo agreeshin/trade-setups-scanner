@@ -163,6 +163,9 @@ impl PreparedState {
     pub fn bytes(&self) -> &[u8] {
         &self.payload
     }
+    pub fn next_open_unix(&self) -> i64 {
+        self.next_open_unix
+    }
     fn validate(&self) -> Result<(), Error> {
         if self.payload.is_empty() || self.payload.len() > MAX_CHECKPOINT_BYTES {
             return Err(Error::ResourceLimit);
@@ -241,6 +244,11 @@ fn identity_document(identity: &Identity) -> Result<(Value, String), Error> {
         return Err(Error::ResourceLimit);
     }
     Ok((value, checksum(&bytes)))
+}
+
+// Internal metadata binding only; never controller/source permission.
+pub(crate) fn identity_hash(identity: &Identity) -> Result<String, Error> {
+    Ok(identity_document(identity)?.1)
 }
 
 const SELECT_STATE: &str = "select id,identity,identity_hash,sequence,next_open_unix,checksum,retired,case when octet_length(payload)<=33554432 then payload end payload from resistance_live_states";
@@ -333,7 +341,7 @@ pub(crate) async fn identity_for_head_in(
     Ok(identity)
 }
 
-async fn lock(tx: &mut Transaction<'_, Postgres>) -> Result<(), Error> {
+pub(crate) async fn lock(tx: &mut Transaction<'_, Postgres>) -> Result<(), Error> {
     // Dedicated component lock, never the research admission/storage lock.
     sqlx::query(
         "select set_config('statement_timeout','5000',true),set_config('lock_timeout','1000',true)",
@@ -469,7 +477,7 @@ pub async fn reconcile(
     Ok(Reconciliation::Changed)
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Role {
     Active,
     Pending,

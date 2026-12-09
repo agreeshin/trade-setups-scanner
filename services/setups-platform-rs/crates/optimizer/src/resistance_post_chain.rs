@@ -158,6 +158,36 @@ impl ResistanceWinnerAnalysis {
     }
 }
 
+/// Operation-owned original sidecar, deliberately NOT a field of the scientific
+/// winner/analysis. Only genuine materialized post-chain capture constructs it;
+/// storage must bind owner/study/generation and revalidate this typed provenance.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResistanceContinuousOriginal {
+    pub version: u16,
+    pub kernel: String,
+    pub origin: ResistancePostChainOrigin,
+    pub snapshot_hash: String,
+    pub captured_at: String,
+    pub selection: RobustCell,
+    pub selected_cell: MatrixCell,
+    pub minutes: Vec<ResistanceOriginalMinute>,
+    pub model_daily: Vec<setups_domain::expectancy::UtcDailyInput>,
+    /// Extra analytics work, never added to saved scientific counters.
+    pub capture_matrix_updates: u64,
+    pub capture_outcome_evaluations: u64,
+}
+pub const RESISTANCE_CONTINUOUS_ORIGINAL_VERSION: u16 = 1;
+pub const RESISTANCE_CONTINUOUS_ORIGINAL_KERNEL: &str = "original-resistance-continuous-close-1";
+pub const RESISTANCE_CONTINUOUS_ORIGINAL_MAX_BYTES: usize = 32 * 1024 * 1024;
+impl ResistanceContinuousOriginal {
+    pub fn encode(&self, max_bytes: usize, limits: &ResistancePostChainLimits, cancel: &CancelToken)
+        -> StudyResult<(Vec<u8>, String)> {
+        bounded("post_chain_original_bytes", max_bytes, RESISTANCE_CONTINUOUS_ORIGINAL_MAX_BYTES)?;
+        encode(self, max_bytes, limits, cancel, "post_chain_original_bytes")
+    }
+}
+
 fn origin(
     spec: &ResistanceNativeStudySpec,
     outcome: &ResistanceNativeStudyOutcome,
@@ -311,6 +341,44 @@ pub fn analyze_resistance_winner(
     cancel: &CancelToken,
     progress: impl FnMut(ResistanceResearchProgress),
 ) -> StudyResult<ResistanceWinnerAnalysis> {
+    analyze_resistance_winner_inner(spec, outcome, input, replay, limits, cancel, progress, None)
+        .map(|(analysis, _)| analysis)
+}
+
+/// Opt-in producer boundary: SAME scientific analysis plus one bounded original
+/// display pair. No detector/market replay, profile mutation, storage or GET hook.
+/// The caller must fence/persist the sidecar before releasing frozen inputs.
+#[allow(clippy::too_many_arguments)]
+pub fn analyze_resistance_winner_with_original(
+    spec: &ResistanceNativeStudySpec,
+    outcome: &ResistanceNativeStudyOutcome,
+    input: &ResistanceStudyInput,
+    replay: ResistanceWinnerReplay,
+    limits: &ResistancePostChainLimits,
+    cancel: &CancelToken,
+    progress: impl FnMut(ResistanceResearchProgress),
+    max_original_bytes: usize,
+) -> StudyResult<(ResistanceWinnerAnalysis, ResistanceContinuousOriginal)> {
+    bounded("post_chain_original_bytes", max_original_bytes, RESISTANCE_CONTINUOUS_ORIGINAL_MAX_BYTES)?;
+    bounded("post_chain_original_working_bytes", limits.study.research.detector.max_working_bytes
+        .saturating_add(limits.study.research.detector.max_output_bytes).saturating_mul(2)
+        .saturating_add(max_original_bytes), limits.max_working_bytes)?;
+    let (analysis, original) = analyze_resistance_winner_inner(spec, outcome, input, replay,
+        limits, cancel, progress, Some(max_original_bytes))?;
+    Ok((analysis, original.ok_or(ResistanceStudyError::EvaluatorContract("native original capture missing"))?))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn analyze_resistance_winner_inner(
+    spec: &ResistanceNativeStudySpec,
+    outcome: &ResistanceNativeStudyOutcome,
+    input: &ResistanceStudyInput,
+    replay: ResistanceWinnerReplay,
+    limits: &ResistancePostChainLimits,
+    cancel: &CancelToken,
+    progress: impl FnMut(ResistanceResearchProgress),
+    original_budget: Option<usize>,
+) -> StudyResult<(ResistanceWinnerAnalysis, Option<ResistanceContinuousOriginal>)> {
     let selected = validate_selection(spec, outcome, input, limits, cancel)?;
     if replay.wire.origin != origin(spec, outcome, selected) {
         return Err(invalid(
@@ -398,7 +466,22 @@ pub fn analyze_resistance_winner(
         progress,
     )?;
     let work = research.progress;
-    let evaluation = native_trial_result(research)?;
+    let (evaluation, original_research) = if original_budget.is_some() {
+        // Retain genuine materialized rows only for this opt-in capture. Clone
+        // bounded scalar matrix/diagnostics, never the detector/setup graph.
+        let score = research.scores.first().ok_or(ResistanceStudyError::EvaluatorContract("missing native score"))?;
+        let evaluation = ResistanceStudyTrialEvaluation {
+            original: None,
+            candidate_id: score.candidate_id.clone(), research_hash: research.research_hash.clone(),
+            matrix: score.matrix.clone(), diagnostics: score.diagnostics.clone(),
+            raw_setup_count: score.raw_setup_count, cluster_selected_count: score.cluster_selected_count,
+            eligible_setup_count: score.eligible_setup_count, core_steps: research.progress.detector.core_steps,
+            assessments: research.progress.detector.assessments,
+        };
+        (evaluation, Some(research))
+    } else {
+        (native_trial_result(research)?, None)
+    };
     validate_evaluation(spec, &selected.trial, &evaluation, &limits.study)?;
     let raw_setup_count = evaluation.raw_setup_count;
     let effective_setup_count = evaluation.cluster_selected_count;
@@ -412,8 +495,49 @@ pub fn analyze_resistance_winner(
             "post-chain matrix/recommendation/winner parity mismatch",
         ));
     }
+    let original = match (original_budget, original_research) {
+        (Some(max_bytes), Some(research)) => {
+            // Same robust selector as winner(), WITHOUT the live threshold.
+            // A scorable nonpass retains its display cell, not a recommendation.
+            let pair = crate::select_robust_cell_for_mode(&actual.matrix,
+                &origin.research.tp_levels, &origin.research.sl_levels,
+                origin.research.min_closed_per_cell, origin.objective.trend_mode)
+                .map_err(|error| invalid(error.to_string()))?
+                .ok_or(ResistanceStudyError::EvaluatorContract("scorable native winner has no display cell"))?;
+            if actual.recommendation.is_some_and(|saved| saved != pair) {
+                return Err(ResistanceStudyError::EvaluatorContract("native original selected pair differs"));
+            }
+            let selected_cell = actual.matrix.iter().find(|cell|
+                cell.tp_pct == pair.tp_pct && cell.sl_pct == pair.sl_pct)
+                .ok_or(ResistanceStudyError::EvaluatorContract("native original cell missing"))?.clone();
+            // Reserve metadata before allocating any ledger. Final wire encoding
+            // below enforces the exact aggregate byte cap as well.
+            let metadata_bytes = encode(&origin, 512 * 1024, limits, cancel,
+                "post_chain_original_metadata_bytes")?.0.len().saturating_add(4096);
+            bounded("post_chain_original_bytes", metadata_bytes, max_bytes)?;
+            let (captured, capture_work) = research::capture_resistance_original_with_budget(input,
+                &spec.plan, &spec.options, &origin.research, &origin.objective,
+                &limits.study.research, cancel, research, pair, max_bytes - metadata_bytes)?;
+            // Full-cell equality is checked inside the shared CLOSE capture,
+            // after the full winning-matrix equality above. No science changes.
+            let original = ResistanceContinuousOriginal {
+                version: RESISTANCE_CONTINUOUS_ORIGINAL_VERSION,
+                kernel: RESISTANCE_CONTINUOUS_ORIGINAL_KERNEL.into(), origin: origin.clone(),
+                snapshot_hash: captured.snapshot_hash, captured_at: captured.captured_at,
+                selection: pair, selected_cell, minutes: captured.minutes, model_daily: captured.model_daily,
+                capture_matrix_updates: capture_work.matrix_updates,
+                capture_outcome_evaluations: capture_work.outcome_evaluations,
+            };
+            // Operation-owned verification buffer is dropped before returning;
+            // sidecar carries no candles, raw setups, trials or global cache.
+            let _ = original.encode(max_bytes, limits, cancel)?;
+            Some(original)
+        }
+        (None, None) => None,
+        _ => return Err(ResistanceStudyError::EvaluatorContract("native original capture state differs")),
+    };
     cancelled(cancel, 0)?;
-    Ok(ResistanceWinnerAnalysis {
+    Ok((ResistanceWinnerAnalysis {
         origin,
         gate_passed: actual.recommendation.is_some(),
         winner: actual,
@@ -425,7 +549,7 @@ pub fn analyze_resistance_winner(
         analysis_core_steps: 0,
         matrix_updates: work.matrix_updates,
         outcome_evaluations: work.outcome_evaluations,
-    })
+    }, original))
 }
 
 fn encode(

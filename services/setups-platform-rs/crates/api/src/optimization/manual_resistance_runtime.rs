@@ -29,6 +29,10 @@ fn invalid(message: impl std::fmt::Display) -> JobError {
     )
 }
 fn engine(error: core::ResistanceStudyError) -> JobError {
+    let cancelled = matches!(
+        &error,
+        core::ResistanceStudyError::Evaluation(core::ResistanceEvaluationError::Cancelled { .. })
+    );
     let resource = matches!(
         error,
         core::ResistanceStudyError::ResourceLimit { .. }
@@ -37,7 +41,9 @@ fn engine(error: core::ResistanceStudyError) -> JobError {
             )
     );
     JobError::new(
-        if resource {
+        if cancelled {
+            "manual_native_cancelled"
+        } else if resource {
             "resource_limit"
         } else {
             "manual_native_evaluation"
@@ -132,6 +138,8 @@ pub(super) enum PacketExit {
 /// No registry dispatch, terminal write or pause ACK is hidden in this object.
 /// The caller controls packet admission and owns its final typed result/archive.
 pub(super) struct Prepared {
+    identity: serde_json::Value,
+    input_hash: String,
     spec: Arc<ResistanceNativeStudySpec>,
     input: Arc<ResistanceStudyInput>,
     limits: ResistanceStudyLimits,
@@ -198,10 +206,16 @@ pub(super) async fn prepare(
     base["nativeStudySha256"] = json!(spec_hash(&spec)?);
     base["executionStartedAtUnixMs"] = json!(start);
     base["nativeDeadlineUnixMs"] = json!(spec.deadline_unix_ms);
-    let expected = frozen::bind_identity(&base, &scope)?;
+    let mut expected = frozen::bind_identity(&base, &scope)?;
     let mut artifact = storage::resistance::artifact(pool, job, &config.manual)
         .await
         .map_err(database)?;
+    if let Some(hash) = artifact
+        .as_ref()
+        .and_then(|a| a.identity.get("nativeInputSha256"))
+    {
+        expected["nativeInputSha256"] = hash.clone();
+    }
     if artifact
         .as_ref()
         .is_some_and(|a| a.identity != expected || (a.checkpoint.is_some() && a.manifest.is_none()))
@@ -227,7 +241,7 @@ pub(super) async fn prepare(
         &scope,
         url,
         key,
-        config.max_snapshot_bytes,
+        limits.research.detector.max_input_bytes,
         stop,
     )
     .await?;
@@ -235,7 +249,9 @@ pub(super) async fn prepare(
     // environment/temp-dir fallback or durable cache identity.
     let archives = core::ResistanceOperationArchives::new(archive_root, archive_limits)
         .map_err(|error| engine(error.into()))?;
-    Ok(Prepared {
+    let prepared = Prepared {
+        identity: expected,
+        input_hash: String::new(),
         spec: Arc::new(spec),
         input,
         limits,
@@ -248,7 +264,10 @@ pub(super) async fn prepare(
         progress: Default::default(),
         archives: Some(archives),
         archive_stats: Default::default(),
-    })
+    };
+    tokio::task::spawn_blocking(move || prepared.initialize())
+        .await
+        .map_err(|e| JobError::new("manual_native_genesis_join", e.to_string()))?
 }
 
 impl Prepared {
@@ -283,7 +302,7 @@ impl Prepared {
         cancel: Arc<core::CancelToken>,
         updates: watch::Sender<core::ResistanceNativeStudyProgress>,
     ) -> Result<PacketExit, JobError> {
-        if !matches!(self.state, State::Ready(_)) {
+        if !matches!(self.state, State::Ready(Some(_))) {
             return Err(invalid(
                 "next native packet requires a confirmed checkpoint",
             ));
@@ -307,7 +326,7 @@ impl Prepared {
                 })
                 .transpose()
                 .map_err(engine)?;
-            let mut evaluator = core::ResistanceArchivedStudyEvaluator {
+            let mut evaluator = core::ResistanceManualStudyEvaluator {
                 input: &input,
                 limits: &limits.research,
                 archives,
@@ -329,9 +348,11 @@ impl Prepared {
             .map_err(engine)?;
             let exit = match exit {
                 core::ResistanceNativeStudyExit::Finished(outcome) => {
+                    latest = outcome.progress;
                     PacketResult::Finished(outcome)
                 }
                 core::ResistanceNativeStudyExit::Suspended(checkpoint) => {
+                    latest = checkpoint.progress();
                     let (bytes, sha256) = checkpoint.encode(&limits).map_err(engine)?;
                     PacketResult::Pending(PendingCheckpoint {
                         sequence: u64::try_from(latest.committed_packets).map_err(invalid)?,
@@ -370,9 +391,11 @@ impl Prepared {
         let State::AwaitingAck(pending) = &self.state else {
             return Err(invalid("no native checkpoint pending"));
         };
-        let result = storage::checkpoint(
+        let result = storage::resistance::checkpoint(
             pool,
             job,
+            &self.identity,
+            &self.input_hash,
             pending.sequence,
             &pending.checkpoint.bytes,
             limits,
@@ -398,7 +421,8 @@ impl Prepared {
             unreachable!()
         };
         self.state = State::Ready(Some(pending.checkpoint));
-        if action == BoundaryAction::Pause {
+        self.identity["nativeInputSha256"] = json!(self.input_hash);
+        if action != BoundaryAction::Continue {
             self.close_archives()?;
         }
         Ok(action)
@@ -409,10 +433,289 @@ enum PacketResult {
     Finished(core::ResistanceNativeStudyOutcome),
 }
 
-// TODO(native-controller): activation requires the finalized admitted-request
-// mapper, initial/pre-packet Pause checkpoint, native stopped-checkpoint partial
-// export and original-outcome archive ABI. Until then this seam never pause-ACKs
-// or finalizes a study, and no legacy terminal/result projection is fabricated.
+/// Genesis is the first persisted boundary (sequence zero), not trial zero.
+/// Resume verifies the same frozen input and cursor without admitting a trial.
+impl Prepared {
+    fn initialize(mut self) -> Result<Self, JobError> {
+        let genesis = core::ResistanceStudyCheckpoint::initial(
+            &self.spec,
+            &self.input,
+            &self.limits,
+            &core::CancelToken::new(),
+        )
+        .map_err(engine)?;
+        self.input_hash = genesis.input_hash().to_owned();
+        let State::Ready(saved) = std::mem::replace(&mut self.state, State::Running) else {
+            return Err(invalid(
+                "native initialization requires a fresh prepared owner",
+            ));
+        };
+        self.state = if let Some(saved) = saved {
+            if self.identity["nativeInputSha256"].as_str() != Some(self.input_hash.as_str()) {
+                return Err(invalid("native committed input binding missing or changed"));
+            }
+            let checkpoint =
+                core::ResistanceStudyCheckpoint::decode(&saved.bytes, &saved.sha256, &self.limits)
+                    .map_err(engine)?;
+            self.progress = checkpoint.progress();
+            strict_partial(
+                checkpoint,
+                &self.spec,
+                &self.input_hash,
+                &self.limits,
+                self.spec.started_at_unix_ms,
+            )?;
+            State::Ready(Some(saved))
+        } else {
+            let (bytes, sha256) = genesis.encode(&self.limits).map_err(engine)?;
+            State::AwaitingAck(PendingCheckpoint {
+                sequence: 0,
+                checkpoint: VerifiedCheckpoint { bytes, sha256 },
+            })
+        };
+        Ok(self)
+    }
+    /// Every packet admission starts here. Genesis/packet ACK uncertainty must
+    /// be retried on this SAME owner, never by dropping and rerunning a packet.
+    pub(super) async fn before_packet(
+        &mut self,
+        pool: &PgPool,
+        job: &Job,
+        limits: &storage::Limits,
+    ) -> Result<BoundaryAction, JobError> {
+        if matches!(self.state, State::AwaitingAck(_)) {
+            return self.commit(pool, job, limits).await;
+        }
+        if !matches!(self.state, State::Ready(Some(_))) {
+            return Err(invalid(
+                "native packet admission requires a committed boundary",
+            ));
+        }
+        let action = control_action(&storage::status(pool, job).await.map_err(database)?)?;
+        if action != BoundaryAction::Continue {
+            self.close_archives()?;
+        }
+        Ok(action)
+    }
+    pub(super) fn public_progress(&self) -> Result<serde_json::Value, JobError> {
+        let State::Ready(Some(saved)) = &self.state else {
+            return Err(invalid("public progress requires a confirmed native boundary"));
+        };
+        let checkpoint = core::ResistanceStudyCheckpoint::decode(
+            &saved.bytes, &saved.sha256, &self.limits,
+        ).map_err(engine)?;
+        Ok(json!({"phase":checkpoint.last_committed_phase(), "evaluatedCandidates":self.progress.committed_trials,
+            "scorableCandidates":self.progress.scorable_trials,"maxTrials":self.spec.max_trials,
+            "elapsedSeconds":self.progress.elapsed_ms.max(self.clock.now()
+                .saturating_sub(self.spec.started_at_unix_ms).max(0) as u64) as f64/1000.0,
+            "bestScore":self.progress.best_score}))
+    }
+    /// Consuming the owner releases input, checkpoint and operation archives
+    /// BEFORE the caller can acknowledge Pause. Retain the returned small value
+    /// for pause_ack retries; false means Stop won and needs stopped_result().
+    pub(super) fn into_pause(mut self) -> Result<serde_json::Value, JobError> {
+        if !matches!(self.state, State::Ready(Some(_))) {
+            return Err(invalid("Pause requires a confirmed native boundary"));
+        }
+        self.close_archives()?;
+        self.public_progress()
+    }
+    pub(super) fn into_stopped_result(
+        mut self,
+    ) -> Result<core::ResistanceNativeStudyResultV1, JobError> {
+        let State::Ready(Some(saved)) = &self.state else {
+            return Err(invalid("Stop requires a confirmed native boundary"));
+        };
+        let checkpoint =
+            core::ResistanceStudyCheckpoint::decode(&saved.bytes, &saved.sha256, &self.limits)
+                .map_err(engine)?;
+        let result = strict_partial(
+            checkpoint,
+            &self.spec,
+            &self.input_hash,
+            &self.limits,
+            self.clock.now(),
+        )?;
+        self.close_archives()?;
+        Ok(result)
+    }
+}
+fn control_action(status: &str) -> Result<BoundaryAction, JobError> {
+    match status {
+        "running" => Ok(BoundaryAction::Continue),
+        "pausing" => Ok(BoundaryAction::Pause),
+        "cancel_requested" => Ok(BoundaryAction::Stop),
+        _ => Err(invalid("unexpected native manual control status")),
+    }
+}
+fn strict_partial(
+    checkpoint: core::ResistanceStudyCheckpoint,
+    spec: &ResistanceNativeStudySpec,
+    input_hash: &str,
+    limits: &ResistanceStudyLimits,
+    stopped_at: i64,
+) -> Result<core::ResistanceNativeStudyResultV1, JobError> {
+    if checkpoint.failure_policy() != core::ResistanceStudyFailurePolicy::FailFast {
+        return Err(invalid(
+            "manual checkpoint cannot use continuous failure policy",
+        ));
+    }
+    let result = core::ResistanceNativeStudyResultV1::from_outcome(
+        checkpoint
+            .into_cancelled_outcome(spec, input_hash, limits, stopped_at)
+            .map_err(engine)?,
+    );
+    result.encode(limits).map_err(engine)?;
+    Ok(result)
+}
+
+/// Explicit server-owned binding seam. No dispatcher or algorithm gate selects
+/// this function. Scope must be supplied by the saved historical-scope owner.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn prepare_admitted(
+    pool: &PgPool,
+    job: &Job,
+    fallback: &OptimizationConfig,
+    scope: frozen::Scope<'_>,
+    limits: ResistanceStudyLimits,
+    archive_root: &std::path::Path,
+    archive_limits: core::ResistanceOperationArchiveLimits,
+    url: &str,
+    key: &str,
+    stop: &CancellationToken,
+) -> Result<Prepared, JobError> {
+    let config = config(job, fallback)?;
+    let bound = bind_admitted(pool, job, &config, scope, limits).await?;
+    prepare(
+        pool,
+        job,
+        fallback,
+        bound.spec,
+        scope,
+        bound.limits,
+        archive_root,
+        archive_limits,
+        url,
+        key,
+        stop,
+    )
+    .await
+}
+async fn bind_admitted(
+    pool: &PgPool,
+    job: &Job,
+    config: &OptimizationConfig,
+    scope: frozen::Scope<'_>,
+    limits: ResistanceStudyLimits,
+) -> Result<crate::optimization::manual_resistance_request::BoundManualResistanceStudy, JobError> {
+    if job.study.origin != "manual" {
+        return Err(invalid("native owner must be manual"));
+    }
+    let start: Option<DateTime<Utc>> = sqlx::query_scalar(
+        "select execution_started_at from optimization_studies where id=$1 and owner_id=$2 and manual_execution_epoch=$3",
+    ).bind(job.study.id).bind(&job.study.owner_id).bind(job.epoch)
+        .fetch_optional(pool).await.map_err(setups_db::DbError::from).map_err(database)?.flatten();
+    admitted_execution(
+        &job.study.spec,
+        config,
+        limits,
+        job.study.id,
+        start
+            .ok_or_else(|| invalid("original execution start/fence missing"))?
+            .timestamp_millis(),
+        scope,
+    )
+}
+fn admitted_execution(
+    request: &serde_json::Value,
+    config: &OptimizationConfig,
+    limits: ResistanceStudyLimits,
+    study_id: i64,
+    started_at_unix_ms: i64,
+    scope: frozen::Scope<'_>,
+) -> Result<crate::optimization::manual_resistance_request::BoundManualResistanceStudy, JobError> {
+    use crate::optimization::manual_resistance_request::{
+        ManualResistanceExecution, decode_admitted_manual_request,
+    };
+    if study_id <= 0 {
+        return Err(invalid("native manual study id must be persisted"));
+    }
+    let bound = decode_admitted_manual_request(
+        &serde_json::to_vec(request).map_err(invalid)?,
+        config,
+        limits,
+    )
+    .map_err(super::engine)?
+    .bind_execution(ManualResistanceExecution {
+        run_id: format!("manual/resistance/{study_id}"),
+        started_at_unix_ms,
+        observation_cutoff: scope.bounds.observation_cutoff,
+    })
+    .map_err(super::engine)?;
+    if bound.instruments.as_slice() != scope.instruments {
+        return Err(invalid(
+            "native frozen universe differs from admitted manual universe",
+        ));
+    }
+    Ok(bound)
+}
+/// Settlement of a paused/stopped head never reacquires or decodes frozen data.
+/// The same trusted historical scope and original clock rebuild its native spec.
+pub(super) async fn stopped_result(
+    pool: &PgPool,
+    job: &Job,
+    fallback: &OptimizationConfig,
+    scope: frozen::Scope<'_>,
+    limits: ResistanceStudyLimits,
+) -> Result<Option<core::ResistanceNativeStudyResultV1>, JobError> {
+    let config = config(job, fallback)?;
+    let bound = bind_admitted(pool, job, &config, scope, limits).await?;
+    let Some(mut artifact) = storage::resistance::artifact(pool, job, &config.manual)
+        .await
+        .map_err(database)?
+    else {
+        return Ok(None);
+    };
+    let Some(bytes) = artifact.checkpoint.take() else {
+        return Ok(None);
+    };
+    let input_hash = artifact.identity["nativeInputSha256"]
+        .as_str()
+        .ok_or_else(|| invalid("committed native input binding missing"))?
+        .to_owned();
+    let mut base = identity(job, &config);
+    base["nativeStudyVersion"] = json!(core::RESISTANCE_STUDY_VERSION);
+    base["nativeStudySha256"] = json!(spec_hash(&bound.spec)?);
+    base["executionStartedAtUnixMs"] = json!(bound.spec.started_at_unix_ms);
+    base["nativeDeadlineUnixMs"] = json!(bound.spec.deadline_unix_ms);
+    let mut expected = frozen::bind_identity(&base, &scope)?;
+    expected["nativeInputSha256"] = json!(input_hash);
+    if artifact.identity != expected
+        || artifact.manifest.is_none()
+        || artifact.observation_cutoff != Some(scope.bounds.observation_cutoff)
+    {
+        return Err(invalid("stopped native frozen identity differs"));
+    }
+    let sha256 = setups_db::continuous::frozen::checksum(&bytes);
+    let stopped_at = bound
+        .spec
+        .started_at_unix_ms
+        .saturating_add(job.elapsed_ms().max(0));
+    tokio::task::spawn_blocking(move || {
+        let checkpoint = core::ResistanceStudyCheckpoint::decode(&bytes, &sha256, &bound.limits)
+            .map_err(engine)?;
+        strict_partial(
+            checkpoint,
+            &bound.spec,
+            &input_hash,
+            &bound.limits,
+            stopped_at,
+        )
+        .map(Some)
+    })
+    .await
+    .map_err(|e| JobError::new("manual_native_partial_join", e.to_string()))?
+}
 
 #[cfg(test)]
 #[path = "manual_resistance_runtime_tests.rs"]
