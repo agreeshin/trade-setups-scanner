@@ -62,21 +62,36 @@ impl SnapshotBudget {
     }
 }
 
+fn transport_reason(error: &reqwest::Error) -> &'static str {
+    if error.is_timeout() {
+        "превышен таймаут 30 секунд"
+    } else if error.is_connect() {
+        "ошибка подключения"
+    } else {
+        "ошибка HTTP-транспорта"
+    }
+}
+
 async fn read<T: DeserializeOwned>(
     request: reqwest::RequestBuilder,
     cap: usize,
     budget: SnapshotBudget,
 ) -> Result<T, JobError> {
-    let response = request
-        .timeout(Duration::from_secs(30))
-        .send()
-        .await
-        .map_err(|_| {
-            JobError::new(
-                "market_data_unavailable",
-                "Не удалось прочитать API рыночных данных",
-            )
-        })?;
+    let request = request.timeout(Duration::from_secs(30));
+    let endpoint = request
+        .try_clone()
+        .and_then(|request| request.build().ok())
+        .map(|request| request.url().path().to_owned())
+        .unwrap_or_else(|| "неизвестный endpoint".into());
+    let response = request.send().await.map_err(|error| {
+        JobError::new(
+            "market_data_unavailable",
+            format!(
+                "Не удалось прочитать API рыночных данных: {}; endpoint={endpoint}",
+                transport_reason(&error)
+            ),
+        )
+    })?;
     if !response.status().is_success() {
         return Err(JobError::new(
             "market_data_unavailable",
@@ -95,10 +110,13 @@ async fn read<T: DeserializeOwned>(
     let mut stream = response.bytes_stream();
     let mut bytes = Vec::new();
     while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|_| {
+        let chunk = chunk.map_err(|error| {
             JobError::new(
                 "market_data_unavailable",
-                "Прервано чтение API рыночных данных",
+                format!(
+                    "Прервано чтение API рыночных данных: {}; endpoint={endpoint}",
+                    transport_reason(&error)
+                ),
             )
         })?;
         if bytes.len().saturating_add(chunk.len()) > cap {
@@ -473,6 +491,24 @@ mod tests {
     async fn snapshot_retained_budget_errors_name_the_owning_lane_setting() {
         let (manual, continuous) = acquisition_errors(4096).await;
         assert_lane_errors(manual, continuous, 4096);
+    }
+
+    #[tokio::test]
+    async fn transport_error_identifies_connection_and_public_endpoint() {
+        let error = read::<InstrumentsResponse>(
+            reqwest::Client::new().get("http://127.0.0.1:1/v1/candles?apiKey=must-not-be-exposed"),
+            MAX_HTTP_BYTES,
+            SnapshotBudget {
+                limit: MAX_HTTP_BYTES,
+                setting: "OPTIMIZATION_MAX_SNAPSHOT_BYTES",
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code, "market_data_unavailable");
+        assert!(error.message.contains("ошибка подключения"));
+        assert!(error.message.contains("endpoint=/v1/candles"));
+        assert!(!error.message.contains("must-not-be-exposed"));
     }
 
     #[test]
