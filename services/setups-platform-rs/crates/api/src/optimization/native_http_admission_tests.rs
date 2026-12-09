@@ -27,7 +27,10 @@ fn router(pool: PgPool, available: Arc<AtomicBool>, config: OptimizationConfig) 
             pool:pool.clone(), auth:auth.clone(), config:Default::default(), notify:Arc::new(Notify::new()), available:available.clone(),
         })))
         .merge(optimization_router(Arc::new(OptimizationState {
-            pool, auth, config, notify:Arc::new(Notify::new()), available,
+            pool:pool.clone(), auth:auth.clone(), config, notify:Arc::new(Notify::new()), available,
+        })))
+        .merge(crate::study_actual::study_actual_router(Arc::new(crate::replay::ReplayState {
+            pool, auth, market_url:"http://127.0.0.1:1".into(), market_key:String::new(), limits:Default::default(),
         })))
 }
 
@@ -72,8 +75,6 @@ async fn native_http_admission_auth_version_unknown_and_validation_precede_datab
         assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap()["error"],error);
     }
     for (method,path,body) in [
-        ("GET","/v1/adaptive-live/resistance_short/permission",json!({})),
-        ("PUT","/v1/adaptive-live/resistance_short/permission",json!({"enabled":true})),
         ("PUT","/v1/adaptive-live/unknown/permission",json!({"enabled":true})),
         ("POST","/v1/continuous-studies/resistance_short/slots/1/live-readmission",json!({})),
         ("PUT","/v1/algorithms/resistance_short",json!({"enabled":true})),
@@ -83,6 +84,12 @@ async fn native_http_admission_auth_version_unknown_and_validation_precede_datab
             .body(Body::from(body.to_string())).unwrap()).await.unwrap();
         assert_eq!(response.status(),StatusCode::BAD_REQUEST,"{method} {path}");
     }
+    let response=app.clone().oneshot(Request::builder().method("PUT").uri("/v1/adaptive-live/resistance_short/permission")
+        .header("x-api-key",KEY).header("content-type","application/json")
+        .body(Body::from(json!({"enabled":true}).to_string())).unwrap()).await.unwrap();
+    assert_eq!(response.status(),StatusCode::CONFLICT);
+    let bytes=axum::body::to_bytes(response.into_body(),4096).await.unwrap();
+    assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap()["error"],"native_activation_authority_cut_closed");
     pool.close().await;
 }
 
@@ -192,18 +199,40 @@ async fn native_http_admission_genuine_http_typed_queue_draft_and_continuous_rou
         let (status,_)=send(reqwest::Method::POST,"/v1/continuous-studies/resistance_short/stop",None,None).await;assert_eq!(status,StatusCode::ACCEPTED);
         observations.push(json!({"case":"native_continuous_configure_read_and_controls","status":200,"research_started":false}));
         let (status,_)=send(reqwest::Method::GET,"/v1/adaptive-profiles?algorithmId=resistance_short",None,None).await;assert_eq!(status,StatusCode::OK);
-        for (method,path,body) in [
-            (reqwest::Method::GET,"/v1/adaptive-live/resistance_short/permission",None),
-            (reqwest::Method::PUT,"/v1/adaptive-live/resistance_short/permission",Some(json!({"enabled":false}))),
-            (reqwest::Method::PUT,"/v1/adaptive-live/resistance_short/permission",Some(json!({"enabled":true}))),
-            (reqwest::Method::PUT,"/v1/adaptive-live/unknown/permission",Some(json!({"enabled":true}))),
-            (reqwest::Method::PUT,"/v1/algorithms/resistance_short",Some(json!({"enabled":true}))),
-        ] {let (status,_)=send(method,path,body,None).await;assert_eq!(status,StatusCode::BAD_REQUEST);}
+        let (status,permission)=send(reqwest::Method::GET,"/v1/adaptive-live/resistance_short/permission",None,None).await;
+        assert_eq!(status,StatusCode::OK);assert_eq!(permission["enabled"],false);
+        let (status,permission)=send(reqwest::Method::PUT,"/v1/adaptive-live/resistance_short/permission",Some(json!({"enabled":false})),None).await;
+        assert_eq!(status,StatusCode::OK);assert_eq!(permission["enabled"],false);
+        let (status,permission)=send(reqwest::Method::PUT,"/v1/adaptive-live/resistance_short/permission",Some(json!({"enabled":true})),None).await;
+        assert_eq!(status,StatusCode::CONFLICT);assert_eq!(permission["error"],"native_activation_authority_cut_closed");
+        let (status,denied)=send(reqwest::Method::PUT,"/v1/adaptive-live/unknown/permission",Some(json!({"enabled":true})),None).await;
+        assert_eq!(status,StatusCode::BAD_REQUEST);assert_eq!(denied["error"],"invalid_algorithm_id");
+        let (status,denied)=send(reqwest::Method::PUT,"/v1/algorithms/resistance_short",Some(json!({"enabled":true})),None).await;
+        assert_eq!(status,StatusCode::BAD_REQUEST);assert_eq!(denied["error"],"native_live_unavailable");
+        let actual="/v1/optimization-studies/actual/continuous?algorithmId=resistance_short";
+        let (status,settings)=send(reqwest::Method::GET,actual,None,None).await;
+        assert_eq!(status,StatusCode::OK);assert_eq!(settings["enabled"],false);assert_eq!(settings["revision"],1);
+        let (status,settings)=send(reqwest::Method::PUT,actual,Some(json!({"enabled":false,"fromDate":"2026-12-01","timeZone":"UTC","revision":1})),None).await;
+        assert_eq!(status,StatusCode::OK,"{settings}");assert_eq!(settings["enabled"],false);assert_eq!(settings["fromDate"],"2026-12-01");assert_eq!(settings["revision"],2);
+        assert_eq!(sqlx::query_scalar::<_,bool>("select enabled from study_actual_continuous where owner_id='admin' and algorithm_id='resistance_short'").fetch_one(&pool).await.unwrap(),false);
+        let (status,unsupported)=send(reqwest::Method::PUT,actual,Some(json!({"enabled":true,"fromDate":"2026-12-01","timeZone":"UTC","revision":2})),None).await;
+        assert_eq!(status,StatusCode::CONFLICT);assert_eq!(unsupported["error"],"study_actual_native_refresh_unsupported");
+        let (status,unchanged)=send(reqwest::Method::GET,actual,None,None).await;
+        assert_eq!(status,StatusCode::OK);assert_eq!(unchanged["enabled"],false);assert_eq!(unchanged["revision"],2);
+        assert!(setups_db::study_actual::continuous::next(&pool).await.unwrap().is_none(),"disabled native actual cannot enter automatic scheduler");
+        let (status,unknown)=send(reqwest::Method::GET,"/v1/optimization-studies/actual/continuous?algorithmId=unknown",None,None).await;assert_eq!(status,StatusCode::BAD_REQUEST);assert_eq!(unknown["error"],"invalid_algorithm_id");
+        assert_eq!(sqlx::query_scalar::<_,i64>("select count(*) from study_actualizations").fetch_one(&pool).await.unwrap(),0);
+        let direct=sqlx::query("update study_actual_continuous set enabled=true where owner_id='admin' and algorithm_id='resistance_short'").execute(&pool).await;
+        assert!(direct.is_err(),"database must reject native actual enablement outside HTTP");
+        assert!(matches!(setups_db::study_actual::continuous::configure(&pool,"admin",RESISTANCE_SHORT_ALGORITHM_ID,2,true,"2026-12-01","UTC").await.unwrap(),setups_db::study_actual::continuous::Configure::Unsupported));
+        observations.push(json!({"case":"native_actual_read_disabled_save_and_refresh_closed","status":200,"actual_jobs":0,"automatic_scheduler":"empty","database_enablement":"rejected"}));
         let permission=setups_db::continuous::profiles::permission(&pool,"admin",RESISTANCE_SHORT_ALGORITHM_ID).await.unwrap();assert!(!permission);
         assert!(crate::controls::optimization_descriptors(RESISTANCE_SHORT_ALGORITHM_ID).is_none());
         assert!(setups_optimizer::default_parameter_descriptors(RESISTANCE_SHORT_ALGORITHM_ID).is_err());
         let native_profiles:i64=sqlx::query_scalar("select count(*) from adaptive_profiles where algorithm_id='resistance_short'").fetch_one(&pool).await.unwrap();assert_eq!(native_profiles,0);
         observations.push(json!({"case":"native_adaptive_read_disabled_permission","status":200,"live_enabled":false,"native_profiles":0}));
+        assert!(matches!(setups_db::continuous::profiles::set_permission(&pool,"admin",RESISTANCE_SHORT_ALGORITHM_ID,true).await.unwrap(),setups_db::continuous::profiles::PermissionOutcome::Conflict("native_activation_authority_cut_closed")));
+        assert!(!setups_db::continuous::profiles::permission(&pool,"admin",RESISTANCE_SHORT_ALGORITHM_ID).await.unwrap());
         println!("NATIVE_HTTP_ADMISSION_EVIDENCE {}",json!({"transport":"genuine_loopback_HTTP","database_fixture":"fresh_migrated_unix_PG; runtime advisory ownership only, no executor","observations":observations,"AUTHORITY_CUT_READY":false}));
     }).catch_unwind().await;
     let _=shutdown.send(());server.await.unwrap();owner.close().await.unwrap();pool.close().await;

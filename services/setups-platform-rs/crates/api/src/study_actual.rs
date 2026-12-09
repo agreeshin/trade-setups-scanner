@@ -238,6 +238,12 @@ async fn continuous_put(
     if b.revision <= 0 {
         return error(StatusCode::BAD_REQUEST, "invalid_revision");
     }
+    if b.enabled && !db::continuous::automatic_supported(&q.algorithm_id) {
+        return error(
+            StatusCode::CONFLICT,
+            "study_actual_native_refresh_unsupported",
+        );
+    }
     let zone = match b.time_zone {
         Some(zone) => zone,
         None => match db::continuous::ensure(&state.pool, "admin", &q.algorithm_id).await {
@@ -273,6 +279,10 @@ async fn continuous_put(
         Ok(db::continuous::Configure::Conflict(current)) => reply(
             StatusCode::CONFLICT,
             json!({"error":"study_actual_configuration_changed","current":current}),
+        ),
+        Ok(db::continuous::Configure::Unsupported) => error(
+            StatusCode::CONFLICT,
+            "study_actual_native_refresh_unsupported",
         ),
         Ok(db::continuous::Configure::Invalid(code)) => error(StatusCode::BAD_REQUEST, code),
         Err(_) => error(

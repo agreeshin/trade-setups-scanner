@@ -277,17 +277,22 @@ struct ProfilesQuery {algorithm_id:Option<String>,offset:Option<i64>,limit:Optio
 struct LivePermissionRequest {enabled:bool}
 async fn live_permission(State(state):State<Arc<ContinuousState>>,headers:HeaderMap,Path(id):Path<String>)->Response {
     if let Err(error)=guard_auth(&state.auth,&headers,false) {return error;}
-    if !registered(&id) {return response(StatusCode::BAD_REQUEST,json!({"error":"unknown_algorithm"}));}
+    if !research_algorithm(&id) {return response(StatusCode::BAD_REQUEST,json!({"error":"invalid_algorithm_id"}));}
     match db::profiles::permission(&state.pool,ADMIN_OWNER,&id).await {
         Ok(enabled)=>response(StatusCode::OK,json!({"algorithmId":id,"enabled":enabled})),Err(error)=>failure("live permission",error),
     }
 }
 async fn save_live_permission(State(state):State<Arc<ContinuousState>>,headers:HeaderMap,Path(id):Path<String>,body:String)->Response {
     if let Err(error)=guard_auth(&state.auth,&headers,true) {return error;}
-    if !registered(&id) {return response(StatusCode::BAD_REQUEST,json!({"error":"unknown_algorithm"}));}
+    if !research_algorithm(&id) {return response(StatusCode::BAD_REQUEST,json!({"error":"invalid_algorithm_id"}));}
     let Ok(request)=serde_json::from_str::<LivePermissionRequest>(&body) else {return response(StatusCode::BAD_REQUEST,json!({"error":"invalid_live_permission"}));};
+    if id==setups_domain::resistance::RESISTANCE_SHORT_ALGORITHM_ID && request.enabled && !db::profiles::native_activation::AUTHORITY_CUT_READY {
+        return response(StatusCode::CONFLICT,json!({"error":"native_activation_authority_cut_closed"}));
+    }
     match db::profiles::set_permission(&state.pool,ADMIN_OWNER,&id,request.enabled).await {
-        Ok(())=>response(StatusCode::OK,json!({"algorithmId":id,"enabled":request.enabled})),Err(error)=>failure("live permission",error),
+        Ok(db::profiles::PermissionOutcome::Saved)=>response(StatusCode::OK,json!({"algorithmId":id,"enabled":request.enabled})),
+        Ok(db::profiles::PermissionOutcome::Conflict(code))=>response(StatusCode::CONFLICT,json!({"error":code})),
+        Err(error)=>failure("live permission",error),
     }
 }
 async fn profiles(State(state):State<Arc<ContinuousState>>,headers:HeaderMap,query:Result<Query<ProfilesQuery>,QueryRejection>)->Response {
@@ -330,7 +335,7 @@ async fn profile_play(State(state):State<Arc<ContinuousState>>,headers:HeaderMap
 }
 async fn retry_recovery(State(state):State<Arc<ContinuousState>>,headers:HeaderMap,Path(id):Path<String>)->Response {
     if let Err(error)=guard_auth(&state.auth,&headers,true) {return error;}
-    if !research_algorithm(&id) {return response(StatusCode::BAD_REQUEST,json!({"error":"unknown_algorithm"}));}
+    if !research_algorithm(&id) {return response(StatusCode::BAD_REQUEST,json!({"error":"invalid_algorithm_id"}));}
     match db::retry_recovery(&state.pool,ADMIN_OWNER,&id).await {
         Ok(true)=>{state.notify.notify_waiters();current_response(&state,&id,StatusCode::ACCEPTED).await},
         Ok(false)=>response(StatusCode::CONFLICT,json!({"error":"research_recovery_not_eligible"})),

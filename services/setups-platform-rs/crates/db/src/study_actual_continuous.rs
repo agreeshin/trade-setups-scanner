@@ -3,6 +3,7 @@
 use super::*;
 use chrono::NaiveDate;
 use serde::Serialize;
+use setups_domain::resistance::RESISTANCE_SHORT_ALGORITHM_ID;
 
 pub const CANDIDATE_PAGE: i64 = 16;
 pub const EXECUTION_START_SQL: &str = "coalesce(extract(epoch from g.execution_started_at),extract(epoch from s.execution_started_at),study_actual_execution_start(s.events))";
@@ -61,7 +62,11 @@ fn decode(r: &sqlx::postgres::PgRow) -> Result<Settings, DbError> {
     })
 }
 pub fn valid_algorithm(id: &str) -> bool {
-    matches!(id, "price_volume_spike" | "price_drop_volume_spike")
+    matches!(id, "price_volume_spike" | "price_drop_volume_spike" | RESISTANCE_SHORT_ALGORITHM_ID)
+}
+
+pub fn automatic_supported(id: &str) -> bool {
+    id != RESISTANCE_SHORT_ALGORITHM_ID
 }
 
 /// Read-only effective defaults shared by GET and durable initialization.
@@ -77,7 +82,7 @@ async fn effective_default(
     Ok(Settings {
         owner_id: owner.into(),
         algorithm_id: algorithm.into(),
-        enabled: true,
+        enabled: automatic_supported(algorithm),
         from_date: row.try_get("from_date")?,
         from_boundary: row.try_get("from_boundary")?,
         time_zone: row.try_get("name")?,
@@ -110,8 +115,8 @@ pub async fn ensure(pool: &PgPool, owner: &str, algorithm: &str) -> Result<Setti
         return Ok(settings);
     }
     let defaults = effective_default(&mut tx, owner, algorithm).await?;
-    sqlx::query("insert into study_actual_continuous(owner_id,algorithm_id,from_date,from_boundary,time_zone,next_due_at) values($1,$2,$3,$4,$5,$6) on conflict do nothing")
-        .bind(owner).bind(algorithm).bind(defaults.from_date).bind(defaults.from_boundary)
+    sqlx::query("insert into study_actual_continuous(owner_id,algorithm_id,enabled,from_date,from_boundary,time_zone,next_due_at) values($1,$2,$3,$4,$5,$6,$7) on conflict do nothing")
+        .bind(owner).bind(algorithm).bind(defaults.enabled).bind(defaults.from_date).bind(defaults.from_boundary)
         .bind(defaults.time_zone).bind(defaults.next_due_at).execute(&mut *tx).await?;
     let r =
         sqlx::query("select * from study_actual_continuous where owner_id=$1 and algorithm_id=$2")
@@ -137,6 +142,7 @@ pub enum Configure {
     Saved(Settings),
     Conflict(Settings),
     Invalid(&'static str),
+    Unsupported,
 }
 pub async fn configure(
     pool: &PgPool,
@@ -178,6 +184,10 @@ pub async fn configure(
     let old = decode(&row)?;
     if old.revision != revision {
         return Ok(Configure::Conflict(old));
+    }
+    if enabled && !automatic_supported(algorithm) {
+        tx.rollback().await?;
+        return Ok(Configure::Unsupported);
     }
     // Preserve the absolute boundary if only enablement changes, even when UI
     // timezone changed. A date edit explicitly normalizes a new boundary.

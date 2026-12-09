@@ -58,12 +58,25 @@ pub async fn permission(pool: &PgPool, owner: &str, algorithm: &str) -> Result<b
     .await?
     .unwrap_or(false))
 }
+pub enum PermissionOutcome {
+    Saved,
+    Conflict(&'static str),
+}
+
 pub async fn set_permission(
     pool: &PgPool,
     owner: &str,
     algorithm: &str,
     enabled: bool,
-) -> Result<(), DbError> {
+) -> Result<PermissionOutcome, DbError> {
+    if enabled
+        && algorithm == setups_domain::resistance::RESISTANCE_SHORT_ALGORITHM_ID
+        && !native_activation::AUTHORITY_CUT_READY
+    {
+        return Ok(PermissionOutcome::Conflict(
+            "native_activation_authority_cut_closed",
+        ));
+    }
     let mut tx = pool.begin().await?;
     owner_lock(&mut tx, owner).await?;
     sqlx::query("insert into adaptive_live_permissions(owner_id,algorithm_id,enabled) values($1,$2,$3) on conflict(owner_id,algorithm_id) do update set enabled=excluded.enabled")
@@ -72,7 +85,7 @@ pub async fn set_permission(
     sqlx::query("update continuous_processes set config=jsonb_set(config,'{adaptiveEnabled}',$3) where owner_id=$1 and algorithm_id=$2")
         .bind(owner).bind(algorithm).bind(json!(enabled)).execute(&mut *tx).await?;
     tx.commit().await?;
-    Ok(())
+    Ok(PermissionOutcome::Saved)
 }
 
 /// Live owner calls this AFTER joining the previous tick, discarding fenced

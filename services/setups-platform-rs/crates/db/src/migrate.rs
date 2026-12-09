@@ -34,6 +34,7 @@ const NATIVE_STOPPED_PREDECESSOR: &str = "0039_native_stopped_predecessor.sql";
 const NATIVE_STOPPED_SEALER: &str = "0040_native_stopped_sealer.sql";
 const NATIVE_HOT_COMMIT_IDENTITY: &str = "0041_native_hot_commit_identity.sql";
 const RESISTANCE_CONTINUOUS_ORIGINAL: &str = "0042_resistance_continuous_original.sql";
+const STUDY_ACTUAL_NATIVE_DISABLED: &str = "0043_study_actual_native_disabled.sql";
 #[cfg(test)]
 #[path = "native_hot_schema_tests.rs"]
 mod native_hot_schema_tests;
@@ -71,6 +72,7 @@ const MIGRATIONS: &[&str] = &[
     NATIVE_STOPPED_SEALER,
     NATIVE_HOT_COMMIT_IDENTITY,
     RESISTANCE_CONTINUOUS_ORIGINAL,
+    STUDY_ACTUAL_NATIVE_DISABLED,
 ];
 
 fn migration_source(name: &str) -> &'static str {
@@ -114,6 +116,7 @@ fn migration_source(name: &str) -> &'static str {
         NATIVE_STOPPED_SEALER => include_str!("../migrations/0040_native_stopped_sealer.sql"),
         NATIVE_HOT_COMMIT_IDENTITY => include_str!("../migrations/0041_native_hot_commit_identity.sql"),
         RESISTANCE_CONTINUOUS_ORIGINAL => include_str!("../migrations/0042_resistance_continuous_original.sql"),
+        STUDY_ACTUAL_NATIVE_DISABLED => include_str!("../migrations/0043_study_actual_native_disabled.sql"),
         other => unreachable!("unknown migration {other}"),
     }
 }
@@ -233,6 +236,7 @@ mod tests {
                 NATIVE_STOPPED_SEALER,
                 NATIVE_HOT_COMMIT_IDENTITY,
                 RESISTANCE_CONTINUOUS_ORIGINAL,
+                STUDY_ACTUAL_NATIVE_DISABLED,
             ]
         );
         let source = migration_source(RUN_NAMES);
@@ -254,7 +258,6 @@ mod tests {
 
     #[test]
     fn resistance_continuous_original_migration_is_registered() {
-        assert_eq!(MIGRATIONS.last(), Some(&RESISTANCE_CONTINUOUS_ORIGINAL));
         let source = migration_source(RESISTANCE_CONTINUOUS_ORIGINAL);
         assert!(source.contains("original-resistance-continuous-close-1"));
         assert!(source.contains("original-historical-close-1"));
