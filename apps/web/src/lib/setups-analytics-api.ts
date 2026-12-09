@@ -149,7 +149,7 @@ async function readBody(response: Response): Promise<unknown> {
   if (!response.ok) {
     const code = isRecord(body) && typeof body.error === "string" ? body.error : "";
     if (code === "setups_analytics_limit_exceeded") {
-      throw new SetupsAnalyticsApiError("Сузьте диапазон: в выборке больше 5000 сетапов.", response.status);
+      throw new SetupsAnalyticsApiError("Сузьте диапазон: в выборке больше 20000 сетапов.", response.status);
     }
     if (code === "setups_analytics_market_data_unavailable") {
       throw new SetupsAnalyticsApiError("Не удалось прочитать свечи из сервиса данных. Повторите расчёт после восстановления сервиса; это не отсутствие сделок.", response.status);

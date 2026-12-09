@@ -25,7 +25,7 @@ mod forecast_view;
 mod study_metrics;
 mod study_projection;
 
-const MAX_ANALYTICS_SETUPS: i64 = 5000;
+const MAX_ANALYTICS_SETUPS: i64 = 20_000;
 const ANALYTICS_HORIZON_MINUTES: i64 = 10_080;
 const MAX_ANALYTICS_SLOTS: usize = 64;
 // Bounded metadata, not a cap on accessible setup history. The prior endpoint

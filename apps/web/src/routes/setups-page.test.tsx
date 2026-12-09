@@ -220,11 +220,11 @@ it("aborts an obsolete calculation when filters change and rejects its late resu
   expect(refreshes()).toHaveLength(1);
 });
 
-it("keeps history pagination available when numeric analysis rejects more than 5000 setups, without partial or zero success", async () => {
-  total = 5001; rows = Array.from({ length: 60 }, (_, index) => row(60 - index));
+it("keeps history pagination available when numeric analysis rejects more than 20000 setups, without partial or zero success", async () => {
+  total = 20001; rows = Array.from({ length: 60 }, (_, index) => row(60 - index));
   analyticsResponse = () => json({ error: "setups_analytics_limit_exceeded" }, 400);
   render(<SetupsPage />); await settle();
-  expect(screen.getByRole("alert")).toHaveTextContent("5000");
+  expect(screen.getByRole("alert")).toHaveTextContent("20000");
   expect(screen.queryByTestId("setups-analytics-mean")).not.toBeInTheDocument();
   expect(history().getByText("BTC60")).toBeInTheDocument();
   fireEvent.click(history().getByRole("button", { name: "Далее" })); await settle();

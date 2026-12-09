@@ -11,6 +11,7 @@ use setups_optimizer::{StudyBest, StudyRequest};
 use sha2::{Digest, Sha256};
 
 const MAX_INPUT_BYTES: i64 = 8 * 1024 * 1024;
+const MAX_STUDY_PROJECTION_SETUPS: i64 = 5000;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -635,13 +636,13 @@ async fn load(
             .push_bind(c as f64)
             .push(")");
     }
-    query.push(" order by id limit 5001) select id,signal,(sum(pg_column_size(recommendation)::bigint+coalesce(pg_column_size(trade_outcome),0)) over())::bigint input_bytes,case when sum(pg_column_size(recommendation)::bigint+coalesce(pg_column_size(trade_outcome),0)) over()<=8388608 then recommendation end recommendation,case when sum(pg_column_size(recommendation)::bigint+coalesce(pg_column_size(trade_outcome),0)) over()<=8388608 then trade_outcome end trade_outcome from selected order by id");
+    query.push(" order by id limit ").push_bind(MAX_STUDY_PROJECTION_SETUPS + 1).push(") select id,signal,(sum(pg_column_size(recommendation)::bigint+coalesce(pg_column_size(trade_outcome),0)) over())::bigint input_bytes,case when sum(pg_column_size(recommendation)::bigint+coalesce(pg_column_size(trade_outcome),0)) over()<=8388608 then recommendation end recommendation,case when sum(pg_column_size(recommendation)::bigint+coalesce(pg_column_size(trade_outcome),0)) over()<=8388608 then trade_outcome end trade_outcome from selected order by id");
     let saved = query
         .build()
         .fetch_all(&mut *tx)
         .await
         .map_err(|_| read_error())?;
-    let issue = if saved.len() > MAX_ANALYTICS_SETUPS as usize {
+    let issue = if saved.len() > MAX_STUDY_PROJECTION_SETUPS as usize {
         Some("issued_setups_limit_exceeded")
     } else if saved
         .first()

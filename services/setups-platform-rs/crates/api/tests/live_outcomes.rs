@@ -391,22 +391,27 @@ async fn postgres_unified_history_and_study_options_remain_accessible_beyond_mat
         let slot = profile(&pool,"admin").await;
         let id = setup(&pool,slot,RAW).await;
         let rec: Value = sqlx::query_scalar("select recommendation from live_setups where id=$1").bind(id as i32).fetch_one(&pool).await.unwrap();
-        sqlx::query("insert into live_setups(exchange_code,category,symbol,algorithm_id,algorithm_version,params,open_time,close_time,close_price,adaptive_slot_id,recommendation) select 'bybit','linear','TESTUSDT','price_volume_spike','1.1.1','{}',to_timestamp($1+g*60-60),to_timestamp($1+g*60),'100',$2,$3 from generate_series(1,5000) g")
+        sqlx::query("insert into live_setups(exchange_code,category,symbol,algorithm_id,algorithm_version,params,open_time,close_time,close_price,adaptive_slot_id,recommendation) select 'bybit','linear','TESTUSDT','price_volume_spike','1.1.1','{}',to_timestamp($1+g*60-60),to_timestamp($1+g*60),'100',$2,$3 from generate_series(1,19999) g")
             .bind(RAW as f64).bind(slot).bind(rec).execute(&pool).await.unwrap();
         sqlx::query("insert into live_setups(exchange_code,category,symbol,algorithm_id,algorithm_version,params,open_time,close_time,close_price) values('bybit','linear','WATCH_MORE','price_volume_spike','1.1.1','{}',to_timestamp($1),to_timestamp($1+60),'100')").bind(RAW as f64).execute(&pool).await.unwrap();
         let orphan = profile(&pool,"orphan-fixture").await;
-        setup(&pool,orphan,RAW+5002*60).await;
+        setup(&pool,orphan,RAW+20002*60).await;
         sqlx::query("delete from adaptive_profiles where id=$1").bind(orphan).execute(&pool).await.unwrap();
+        sqlx::query("update live_setups set trade_outcome=$1 where adaptive_slot_id=$2")
+            .bind(final_outcome(-1.0)).bind(slot).execute(&pool).await.unwrap();
         let (app,market,server,_) = app(pool.clone()).await;
-        let query = format!("algorithmId=price_volume_spike&fromUnix={RAW}&toUnix={}",RAW+1_000_000);
+        let query = format!("algorithmId=price_volume_spike&fromUnix={RAW}&toUnix={}",RAW+20003*60);
+        let (status,accepted) = request(&app,"POST",&format!("/v1/setups/analytics?{query}"),json!({})).await;
+        assert_eq!(status,StatusCode::OK,"{accepted}"); assert_eq!(accepted["totals"]["selected"],20000); assert_eq!(accepted["totals"]["closed"],20000);
+        setup(&pool,slot,RAW+20001*60).await;
         let (status,failed) = request(&app,"POST",&format!("/v1/setups/analytics?{query}"),json!({})).await;
         assert_eq!(status,StatusCode::BAD_REQUEST); assert_eq!(failed["error"],"setups_analytics_limit_exceeded");
         let (status,options) = request(&app,"GET",&format!("/v1/setups/analytics/studies?{query}"),json!({})).await;
-        assert_eq!(status,StatusCode::OK,"{options}"); assert_eq!(options["studies"][0]["setupCount"],5001);
-        let (status,page) = request(&app,"GET",&format!("/v1/setups?{query}&offset=5000&limit=25"),json!({})).await;
-        assert_eq!(status,StatusCode::OK,"{page}"); assert_eq!(page["total"],5003); assert_eq!(page["setups"].as_array().unwrap().len(),3);
+        assert_eq!(status,StatusCode::OK,"{options}"); assert_eq!(options["studies"][0]["setupCount"],20001);
+        let (status,page) = request(&app,"GET",&format!("/v1/setups?{query}&offset=20000&limit=25"),json!({})).await;
+        assert_eq!(status,StatusCode::OK,"{page}"); assert_eq!(page["total"],20003); assert_eq!(page["setups"].as_array().unwrap().len(),3);
         let (status,subset) = request(&app,"GET",&format!("/v1/setups?{query}&studies=40&limit=25"),json!({})).await;
-        assert_eq!(status,StatusCode::OK); assert_eq!(subset["total"],5002,"an explicit subset matches actual saved recommendation study, not WATCH attribution");
+        assert_eq!(status,StatusCode::OK); assert_eq!(subset["total"],20002,"an explicit subset matches actual saved recommendation study, not WATCH attribution");
         let (status,detail) = request(&app,"GET",&format!("/v1/setups/{id}/details"),json!({})).await;
         assert_eq!(status,StatusCode::OK); assert_eq!(detail["setup"]["id"],id);
         assert_eq!(market.calls.load(Ordering::SeqCst),0);
