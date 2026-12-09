@@ -2,7 +2,6 @@
 //! writes; stage/migrate/publish are separate explicit phases, never automatic.
 use setups_api::historical_expectancy::{self, HistoricalCandidate, MAX_CANDIDATE_BYTES};
 use setups_db::expectancy;
-use sqlx::postgres::PgPoolOptions;
 use std::{error::Error, fs::OpenOptions, io::{Read,Write}, path::Path};
 
 type Failure=Box<dyn Error+Send+Sync>;
@@ -45,7 +44,7 @@ async fn main()->Result<(),Failure> {
     }
     let valid=matches!((args[0].as_str(),args.len()),("compute",4)|("stage",2)|("migrate",1)|("publish",4));
     if !valid {return Err(invalid("invalid arguments; use --help"));}
-    let pool=PgPoolOptions::new().max_connections(2).acquire_timeout(std::time::Duration::from_secs(10)).connect(&env("DATABASE_URL")?).await?;
+    let pool=setups_db::pool_options().max_connections(2).acquire_timeout(std::time::Duration::from_secs(10)).connect(&env("DATABASE_URL")?).await?;
     match args[0].as_str() {
         "compute"=>{
             if !Path::new(&args[3]).is_dir() {return Err(invalid("output directory must already exist"));}

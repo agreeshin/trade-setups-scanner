@@ -171,8 +171,17 @@ fn ts_to_unix(timestamp: DateTime<Utc>) -> i64 {
     timestamp.timestamp()
 }
 
+pub fn pool_options() -> PgPoolOptions {
+    PgPoolOptions::new().after_release(|connection, _| {
+        Box::pin(async {
+            sqlx::Executor::execute(connection, "BEGIN; ROLLBACK").await?;
+            Ok(true)
+        })
+    })
+}
+
 pub async fn connect(url: &str) -> Result<PgPool, DbError> {
-    Ok(PgPoolOptions::new().connect(url).await?)
+    Ok(pool_options().connect(url).await?)
 }
 
 pub async fn cache_lookup(

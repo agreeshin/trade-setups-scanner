@@ -5,7 +5,6 @@ use setups_api::config::PlatformConfig;
 use setups_api::controls::{ControlsState, controls_router};
 use setups_api::replay::{ReplayState, replay_router};
 use setups_db::settings_set;
-use sqlx::postgres::PgPoolOptions;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -46,7 +45,7 @@ async fn main() {
     if let Some(options)=materialize {
         // Explicit one-shot operator mode: no restore, migration, status reset,
         // server listener, live/research/replay workers, or adaptive publication.
-        let pool=PgPoolOptions::new().max_connections(2).acquire_timeout(Duration::from_secs(5))
+        let pool=setups_db::pool_options().max_connections(2).acquire_timeout(Duration::from_secs(5))
             .connect(&config.database_url).await.unwrap_or_else(|_|{eprintln!("materialization database connection unavailable");std::process::exit(1)});
         let client=setups_mdclient::MarketDataClient::new(&config.market_data_url,&config.market_data_api_key);
         let result=setups_api::study_actual::legacy_cli::run(&pool,&client,&options).await;
@@ -66,7 +65,7 @@ async fn main() {
         eprintln!("pending restore failed: {message}");
         std::process::exit(1);
     }
-    let pool = match PgPoolOptions::new()
+    let pool = match setups_db::pool_options()
         .max_connections(config.resources.api_db_connections)
         .acquire_timeout(Duration::from_secs(5))
         .connect(&config.database_url)
@@ -243,7 +242,7 @@ async fn connect_lane(url: &str, connections: u32, lane: &str) -> sqlx::PgPool {
     let options=if lane=="live-control" {
         options.options([("lock_timeout","500ms"),("statement_timeout","750ms")])
     }else{options};
-    PgPoolOptions::new().max_connections(connections).acquire_timeout(Duration::from_secs(5)).connect_with(options).await
+    setups_db::pool_options().max_connections(connections).acquire_timeout(Duration::from_secs(5)).connect_with(options).await
         .unwrap_or_else(|error|{eprintln!("{lane} database lane connection failed: {error}");std::process::exit(1)})
 }
 
@@ -282,7 +281,7 @@ mod tests {
     use tower::ServiceExt;
     #[tokio::test]
     async fn production_router_mounts_telegram_and_preserves_existing_session_guard() {
-        let pool=PgPoolOptions::new().connect_lazy("postgres://unused:unused@127.0.0.1:1/unused_test").unwrap();
+        let pool=setups_db::pool_options().connect_lazy("postgres://unused:unused@127.0.0.1:1/unused_test").unwrap();
         let auth=Arc::new(SessionAuth::new(&["test-key".into()]));
         let app=with_telegram_router(setups_api::session_router(auth.clone()),pool,auth);
         for (method,path) in [("GET","/v1/session"),("GET","/v1/telegram-relay"),("PUT","/v1/telegram-relay"),("POST","/v1/telegram-relay/probe"),("POST","/v1/telegram-relay/test")] {

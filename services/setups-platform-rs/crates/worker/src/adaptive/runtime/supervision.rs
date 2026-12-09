@@ -165,7 +165,7 @@ impl PgHeartbeat {
         let options = options.application_name("setups-live-warmup-supervisor")
             .options([("statement_timeout", "750ms"), ("lock_timeout", "500ms")]);
         Self {
-            pool: sqlx::postgres::PgPoolOptions::new()
+            pool: setups_db::pool_options()
                 .max_connections(1)
                 .acquire_timeout(Duration::from_secs(2))
                 .connect_lazy_with(options),
