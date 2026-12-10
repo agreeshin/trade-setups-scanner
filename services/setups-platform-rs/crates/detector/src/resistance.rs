@@ -18,6 +18,10 @@ use sha2::{Digest, Sha256};
 use std::fmt;
 
 const CHECKPOINT_FORMAT: u16 = 1;
+const COMPACT_MAGIC: &[u8; 8] = b"RSDETCHK";
+const COMPACT_VERSION: u16 = 2;
+const COMPACT_HEADER: usize = 26;
+const COMPACT_DIGEST: usize = 32;
 const CONSUMER_DEFINITION: &str = "resistance_short/consumer-v1";
 const MAX_CONSUMER_CHECKPOINT_BYTES: usize = 16 * 1024;
 
@@ -487,6 +491,28 @@ impl ResistanceShortDetector {
         )
     }
 
+    /// Opt-in format2: original checksummed core/consumer sections, bound by
+    /// one digest over magic, version, lengths and both sections. No pruning.
+    pub fn encode_compact_checkpoint(&self) -> Result<Vec<u8>, ResistanceDetectorError> {
+        let core = self.core.encode_checkpoint()?;
+        let consumer = self.consumer.encode_checkpoint()?;
+        let size = COMPACT_HEADER.checked_add(core.len())
+            .and_then(|n| n.checked_add(consumer.len()))
+            .and_then(|n| n.checked_add(COMPACT_DIGEST))
+            .filter(|n| *n <= MAX_CHECKPOINT_BYTES)
+            .ok_or(ResistanceDetectorError::CheckpointTooLarge)?;
+        let mut bytes = Vec::with_capacity(size);
+        bytes.extend_from_slice(COMPACT_MAGIC);
+        bytes.extend_from_slice(&COMPACT_VERSION.to_le_bytes());
+        bytes.extend_from_slice(&(core.len() as u64).to_le_bytes());
+        bytes.extend_from_slice(&(consumer.len() as u64).to_le_bytes());
+        bytes.extend_from_slice(&core);
+        bytes.extend_from_slice(&consumer);
+        let digest = Sha256::digest(&bytes);
+        bytes.extend_from_slice(&digest);
+        Ok(bytes)
+    }
+
     pub fn from_checkpoint(
         bytes: &[u8],
         identity: &ResistanceDetectorIdentity,
@@ -494,6 +520,42 @@ impl ResistanceShortDetector {
         bootstrap: ResistanceBootstrap,
         limits: ResistanceLimits,
     ) -> Result<Self, ResistanceDetectorError> {
+        if bytes.len() > MAX_CHECKPOINT_BYTES {
+            return Err(ResistanceDetectorError::CheckpointTooLarge);
+        }
+        if bytes.starts_with(COMPACT_MAGIC) {
+            if bytes.len() < COMPACT_HEADER + COMPACT_DIGEST {
+                return Err(ResistanceDetectorError::InvalidCheckpoint);
+            }
+            let version = u16::from_le_bytes(bytes[8..10].try_into().unwrap());
+            if version != COMPACT_VERSION {
+                return Err(ResistanceDetectorError::IncompatibleCheckpoint);
+            }
+            let core_len = usize::try_from(u64::from_le_bytes(bytes[10..18].try_into().unwrap()))
+                .map_err(|_| ResistanceDetectorError::InvalidCheckpoint)?;
+            let consumer_len = usize::try_from(u64::from_le_bytes(bytes[18..26].try_into().unwrap()))
+                .map_err(|_| ResistanceDetectorError::InvalidCheckpoint)?;
+            let core_end = COMPACT_HEADER.checked_add(core_len)
+                .ok_or(ResistanceDetectorError::InvalidCheckpoint)?;
+            let sections_end = core_end.checked_add(consumer_len)
+                .ok_or(ResistanceDetectorError::InvalidCheckpoint)?;
+            if sections_end.checked_add(COMPACT_DIGEST) != Some(bytes.len()) {
+                return Err(ResistanceDetectorError::InvalidCheckpoint);
+            }
+            if Sha256::digest(&bytes[..sections_end]).as_slice() != &bytes[sections_end..] {
+                return Err(ResistanceDetectorError::ChecksumMismatch);
+            }
+            let core = ResistanceCore::from_checkpoint(
+                &bytes[COMPACT_HEADER..core_end], &identity.source, params.core_params()?, limits,
+            )?;
+            let consumer = ResistanceShortConsumer::from_checkpoint(
+                &bytes[core_end..sections_end], identity, params, bootstrap,
+            )?;
+            if core.next_open_at() != consumer.next_open_at() {
+                return Err(ResistanceDetectorError::IncompatibleCheckpoint);
+            }
+            return Ok(Self { consumer, limits, core });
+        }
         let stored: Stored = decode_payload(bytes, MAX_CHECKPOINT_BYTES)?;
         if stored.algorithm_id != RESISTANCE_SHORT_ALGORITHM_ID
             || stored.algorithm_version != RESISTANCE_SHORT_ALGORITHM_VERSION
@@ -581,8 +643,7 @@ struct Stored {
     bootstrap: ResistanceBootstrap,
     limits: ResistanceLimits,
     last_signal_at: Option<i64>,
-    // TODO: use a compact envelope if large valid windows hit the 32 MiB cap;
-    // JSON byte arrays amplify temporary serialization, but never truncate state.
+    // Legacy format1 is intentionally byte-stable; format2 uses raw sections.
     core: Vec<u8>,
 }
 
