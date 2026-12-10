@@ -31,7 +31,7 @@ impl Fixture {
     fn append(&self, end: i64) {
         let mut feed = self.0.lock().unwrap();
         let old = feed.end;
-        assert!(end > old && end <= 80);
+        assert!(end > old && end <= 90);
         feed.end = end;
         feed.revision += 1;
         let change = (
@@ -39,7 +39,7 @@ impl Fixture {
             feed.origin + old * 60,
             feed.origin + end * 60,
         );
-        assert!(feed.changes.len() < 8);
+        assert!(feed.changes.len() < 10);
         feed.changes.push(change);
     }
     fn repair(&self, missing: Option<i64>) {
@@ -187,6 +187,52 @@ async fn pending_with_codec(
 fn lost_ack(result: Result<(), sqlx::Error>) -> Result<(), sqlx::Error> {
     result?;
     Err(sqlx::Error::Protocol("fixture_lost_commit_ack".into()))
+}
+
+async fn owned_page(run: Run, detector: ResistanceShortDetector, source: &Fixture, cutoff: i64) -> (Prepared,ResistanceShortDetector) {
+    let before=run.admission.verify(source,run.cursor,&run.read_token,cutoff,None).await.unwrap();
+    let page=setups_replay::resistance_replay_page_owned(ResistanceReplayOptions{source,identity:&run.admission.identity,params:run.admission.params.clone(),bootstrap:run.admission.bootstrap,from_unix:run.admission.bootstrap.emission_floor().min(cutoff),to_unix:cutoff+1,observation_cutoff:cutoff,detector_limits:Default::default(),checkpoint:None,cancel:None},ResistanceReplayLimits{max_minutes:1000,source_page_bars:1000,max_setups:32,max_output_bytes:128*1024,source_timeout:Duration::from_secs(2)},detector,ResistanceReplayCursor{next_open_unix:run.cursor}).await.unwrap();
+    let detector=page.checkpoint.into_detector();let next=detector.next_open_at();
+    let after=run.admission.verify(source,next,&before,cutoff,None).await.unwrap();
+    let state=state::PreparedState::capture_compact("admin".into(),run.admission.fence.instrument_key.clone(),state::Scope::Fixed{generation:run.admission.fence.generation},&detector).unwrap();
+    let events=page.setups.iter().map(|setup|carrier::PreparedEvent::new(&carrier::Transition{state:state.identity(),instrument:&run.admission.instrument,from_open_unix:run.cursor,next_open_unix:next,observation_cutoff:cutoff,config_revision:None,fixed_fence:Some(run.admission.fence.clone()),external_name:"Native controller",recommendation:None},setup).unwrap()).collect();
+    (Prepared{admission:run.admission,state,previous:run.head,from:run.cursor,to:next,cutoff,read_token:after,events,setups:page.setups,readiness:page.readiness,stop:page.stop},detector)
+}
+
+async fn resident_lost_ack(pool: &PgPool, source: &Fixture, item: &CatalogInstrument, run: Run, predecessor: store::Record, mut reference: ResistanceShortDetector, origin: i64) {
+    let reads=source.0.lock().unwrap().reads.len();
+    let detector=ResistanceShortDetector::from_checkpoint(&run.checkpoint,&run.admission.identity,run.admission.params.clone(),run.admission.bootstrap,Default::default()).unwrap();
+    source.append(85);
+    let mut expected=Vec::new();
+    for minute in 80..85 {let input=serde_json::from_value(json!({"high":"100","low":"100","close":"100"})).unwrap();if let Some(setup)=reference.push(origin+minute*60,Some(input),origin+85*60).unwrap().setup {expected.push(setup);}}
+    let (prepared,advanced)=owned_page(run,detector,source,origin+85*60).await;
+    assert_eq!(expected.len(),1);assert_eq!(prepared.setups(),expected);assert_eq!(prepared.state.bytes(),reference.encode_compact_checkpoint().unwrap());
+    let proof=prepared.revalidate(source,None).await.unwrap();let before=counts(pool).await;
+    let mut tx=pool.begin().await.unwrap();let progress=prepared.persist_in(&mut tx,&proof,Default::default(),None).await.unwrap().unwrap();
+    assert!(store::save_in(&mut tx,"bybit/linear/TEST",&predecessor.stamp,&predecessor.admission,prepared.identity(),&json!(progress)).await.unwrap());
+    assert!(matches!(lost_ack(tx.commit().await),Err(sqlx::Error::Protocol(_))));
+    // Unknown acknowledgement never grants ownership of advanced RAM.
+    drop(advanced);
+    assert_eq!(prepared.reconcile(pool).await.unwrap(),state::Reconciliation::Successor(progress.head.clone()));
+    let loaded=store::load(pool,"bybit/linear/TEST").await.unwrap().unwrap();
+    assert_eq!(loaded.stamp.revision,predecessor.stamp.revision+1);assert_eq!(loaded.stamp.head,Some(progress.head.clone()));
+    assert_eq!(loaded.admission,predecessor.admission);assert_eq!(loaded.progress,Some(json!(progress)));
+    let mut tx=pool.begin().await.unwrap();let snapshot=fixed::read_fence_in(&mut tx,"bybit/linear/TEST").await.unwrap().unwrap();tx.commit().await.unwrap();
+    assert_eq!(snapshot.fence,loaded.admission.fence);
+    let saved=store::load_state(pool,&loaded).await.unwrap().unwrap();assert_eq!(saved.head,progress.head);assert_eq!(saved.payload,reference.encode_compact_checkpoint().unwrap());
+    assert_eq!(counts(pool).await,(before.0,before.1,before.2+1,before.3+1,before.4+1));
+    let mut tx=pool.begin().await.unwrap();assert!(prepared.persist_in(&mut tx,&proof,Default::default(),None).await.unwrap().is_none());
+    assert!(!store::save_in(&mut tx,"bybit/linear/TEST",&predecessor.stamp,&predecessor.admission,prepared.identity(),&json!(progress)).await.unwrap());tx.rollback().await.unwrap();
+    let detector=ResistanceShortDetector::from_checkpoint(&saved.payload,&saved.identity.detector,saved.identity.params.clone(),saved.identity.bootstrap,Default::default()).unwrap();
+    let admission=super::super::Admission::from_snapshot_at(snapshot,item.id,instrument(item),loaded.admission.bootstrap.emission_floor(),loaded.admission.reconstruction_cutoff).unwrap();
+    let run=Run::restore(admission,saved,serde_json::from_value(loaded.progress.clone().unwrap()).unwrap()).unwrap();
+    source.append(86);let input=serde_json::from_value(json!({"high":"100","low":"100","close":"100"})).unwrap();let expected=reference.push(origin+85*60,Some(input),origin+86*60).unwrap();assert!(expected.setup.is_none());
+    let (next,resident)=owned_page(run,detector,source,origin+86*60).await;assert!(next.setups().is_empty());assert_eq!(next.state.bytes(),reference.encode_compact_checkpoint().unwrap());
+    let proof=next.revalidate(source,None).await.unwrap();let mut tx=pool.begin().await.unwrap();let successor=next.persist_in(&mut tx,&proof,Default::default(),None).await.unwrap().unwrap();assert!(store::save_in(&mut tx,"bybit/linear/TEST",&loaded.stamp,&loaded.admission,next.identity(),&json!(successor)).await.unwrap());tx.commit().await.unwrap();
+    let accepted=next.into_run(successor.clone()).unwrap();assert_eq!(accepted.cursor(),resident.next_open_at());assert_eq!(resident.next_open_at(),reference.next_open_at());
+    let final_record=store::load(pool,"bybit/linear/TEST").await.unwrap().unwrap();assert_eq!(final_record.stamp.head,Some(successor.head));assert_eq!(store::load_state(pool,&final_record).await.unwrap().unwrap().payload,reference.encode_compact_checkpoint().unwrap());
+    assert_eq!(counts(pool).await,(before.0,before.1,before.2+1,before.3+1,before.4+1));assert_eq!(source.0.lock().unwrap().reads.len(),reads+2);
+    eprintln!("RESIDENT_LOST_ACK emitted=1 push_delta=1 telegram_delta=1 discarded_advanced_ram=true exact_successor=true revision_delta=1 fence_checked=true stale_rejected=true next_page_cooldown=true paged_reads=2");
 }
 
 #[tokio::test]
@@ -363,6 +409,7 @@ async fn native_fixed_controller_durable_progress_fairness_restart_rollover_and_
         assert_eq!(counts(&pool).await,(before.0,before.1,before.2+1,before.3+1,before.4+1));
         assert_eq!(store::load(&pool,"bybit/linear/TEST").await.unwrap().unwrap().stamp,loaded.stamp);
         eprintln!("FIXED_COMPACT_CONTROLLER_ATOMIC format=1->2 same_row=true sequence={}->{} cursor={} emitted=1 push_delta=1 telegram_delta=1 rollback_zero_delta=true stale_state_and_progress_fenced=true",predecessor.head.sequence,committed.head.sequence,committed.head.next_open_unix);
+        if std::env::var_os("FIXED_RESIDENT_LOST_ACK").is_some() {resident_lost_ack(&pool,&source,&instrument,restored,loaded,reference,origin).await;}
         assert_eq!(setups_db::settings_get(&pool,"live-checkpoint:1").await.unwrap(),Some(legacy));
         assert!(source.0.lock().unwrap().reads.len()<128);
     }).catch_unwind().await;
