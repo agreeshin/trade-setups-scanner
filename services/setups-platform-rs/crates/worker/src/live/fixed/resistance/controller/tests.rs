@@ -362,6 +362,14 @@ async fn native_fixed_controller_durable_progress_fairness_restart_rollover_and_
         // opt-in transition must commit both queues with that same successor.
         let predecessor=store::load_state(&pool,&record).await.unwrap().unwrap();
         assert_eq!(serde_json::from_slice::<serde_json::Value>(&predecessor.payload).unwrap()["format_version"],1);
+        let lz4 = std::env::var_os("FIXED_TIMING_LZ4").is_some();
+        if lz4 {
+            let method: Option<String> = sqlx::query_scalar("select pg_column_compression(payload) from resistance_live_states where id=$1")
+                .bind(predecessor.head.id).fetch_one(&pool).await.unwrap();
+            assert_eq!(method.as_deref(), Some("pglz"));
+            sqlx::query("alter table resistance_live_states alter column payload set compression lz4")
+                .execute(&pool).await.unwrap();
+        }
         let mut reference=ResistanceShortDetector::from_checkpoint(&predecessor.payload,&predecessor.identity.detector,predecessor.identity.params.clone(),predecessor.identity.bootstrap,Default::default()).unwrap();
         let mut expected=Vec::new();
         for minute in 75..80 {
@@ -399,6 +407,12 @@ async fn native_fixed_controller_durable_progress_fairness_restart_rollover_and_
         assert_eq!(saved.head,committed.head);assert_eq!(saved.identity,predecessor.identity);
         assert_eq!(saved.payload,reference.encode_compact_checkpoint().unwrap());
         assert_eq!(&saved.payload[..8],b"RSDETCHK");assert_eq!(u16::from_le_bytes(saved.payload[8..10].try_into().unwrap()),2);
+        if lz4 {
+            let method: Option<String> = sqlx::query_scalar("select pg_column_compression(payload) from resistance_live_states where id=$1")
+                .bind(saved.head.id).fetch_one(&pool).await.unwrap();
+            assert_eq!(method.as_deref(), Some("lz4"));
+            eprintln!("FIXED_COMPACT_TOAST_TRANSITION pglz->lz4 same_row=true");
+        }
         let mut tx=pool.begin().await.unwrap();let snapshot=fixed::read_fence_in(&mut tx,"bybit/linear/TEST").await.unwrap().unwrap();tx.commit().await.unwrap();
         let admission=super::super::Admission::from_snapshot_at(snapshot,instrument.id,super::instrument(&instrument),loaded.admission.bootstrap.emission_floor(),loaded.admission.reconstruction_cutoff).unwrap();
         let restored=Run::restore(admission,saved,serde_json::from_value(loaded.progress.clone().unwrap()).unwrap()).unwrap();

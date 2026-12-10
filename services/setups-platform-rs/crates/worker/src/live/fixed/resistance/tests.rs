@@ -176,6 +176,10 @@ async fn compact_next_pages(pool: &PgPool) {
     }
     tokio::time::timeout(Duration::from_secs(60), async {
         ready.wait().await;
+        if std::env::var_os("FIXED_TIMING_LZ4").is_some() {
+            sqlx::query("alter table resistance_live_states alter column payload set compression lz4")
+                .execute(pool).await.unwrap();
+        }
         let lsn: String = sqlx::query_scalar("select pg_current_wal_insert_lsn()::text")
             .fetch_one(pool).await.unwrap();
         let tick = std::time::Instant::now();
@@ -184,7 +188,13 @@ async fn compact_next_pages(pool: &PgPool) {
         let wall_us = tick.elapsed().as_micros();
         let wal: i64 = sqlx::query_scalar("select pg_wal_lsn_diff(pg_current_wal_insert_lsn(), $1::text::pg_lsn)::bigint")
             .bind(lsn).fetch_one(pool).await.unwrap();
-        eprintln!("TIMING_BATCH workers={workers} pages={} wall_us={wall_us} wal_bytes={wal}", workers * 10);
+        let compression = if std::env::var_os("FIXED_TIMING_LZ4").is_some() { "lz4" } else { "pglz" };
+        let stored: Vec<(Option<String>, i32)> = sqlx::query_as("select pg_column_compression(payload), pg_column_size(payload) from resistance_live_states")
+            .fetch_all(pool).await.unwrap();
+        assert_eq!(stored.len(), workers);
+        assert!(stored.iter().all(|(method, _)| method.as_deref() == Some(compression)));
+        let stored_bytes: i64 = stored.iter().map(|(_, size)| i64::from(*size)).sum();
+        eprintln!("TIMING_BATCH workers={workers} pages={} wall_us={wall_us} wal_bytes={wal} compression={compression} final_stored_bytes={stored_bytes}", workers * 10);
     }).await.expect("fixed timing fixture deadline");
 }
 
