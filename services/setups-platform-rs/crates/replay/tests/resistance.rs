@@ -21,6 +21,19 @@ fn identity() -> ResistanceDetectorIdentity {
         consumer: "replay-1".into(),
     }
 }
+
+#[tokio::test]
+async fn owned_live_continuation_checks_native_bindings() {
+    let source=ArrayOhlcSource::new(bars(2));
+    for mismatch in 0..5 {
+        let id=identity();let p=params();let boot=bootstrap();
+        let detector=ResistanceShortDetector::new(id.clone(),p.clone(),boot,ResistanceLimits::default()).unwrap();
+        let mut wanted=id.clone();let mut wanted_params=p;let mut wanted_boot=boot;let mut wanted_limits=ResistanceLimits::default();let mut cursor=0;
+        match mismatch {0=>wanted.consumer="other".into(),1=>wanted_params.cooldown_minutes+=1,2=>wanted_boot=ResistanceBootstrap::CausalWarmup{emission_floor:2700},3=>wanted_limits.max_retained_bytes=1,_=>cursor=60}
+        let result=setups_replay::resistance_replay_page_owned(ResistanceReplayOptions{source:&source,identity:&wanted,params:wanted_params,bootstrap:wanted_boot,from_unix:0,to_unix:61,observation_cutoff:60,detector_limits:wanted_limits,checkpoint:None,cancel:None},ResistanceReplayLimits::default(),detector,setups_replay::ResistanceReplayCursor{next_open_unix:cursor}).await;
+        assert!(matches!(result,Err(ResistanceReplayError::IncompatibleCheckpoint)));
+    }
+}
 fn params() -> ResistanceShortParams {
     serde_json::from_value(serde_json::json!({"approachDistancePct":3,"minScore":2,"cooldownMinutes":5,
         "requireDivergence":false,"pivot":{"leftMinutes":1,"rightMinutes":1,"confirmationMinutes":1},

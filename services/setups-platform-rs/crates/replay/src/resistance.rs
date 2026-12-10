@@ -215,6 +215,31 @@ pub async fn resistance_replay_page_resident<S: OhlcSource>(
     })).await
 }
 
+/// Owned live continuation under a newly supplied closed export target. The
+/// caller owns durable head/fence validation; all native bindings are checked
+/// here before source I/O. This does not relax manual resident range binding.
+pub async fn resistance_replay_page_owned<S: OhlcSource>(
+    options: ResistanceReplayOptions<'_, S>,
+    limits: ResistanceReplayLimits,
+    detector: ResistanceShortDetector,
+    expected_cursor: ResistanceReplayCursor,
+) -> Result<ResistanceReplayPage<ResistanceReplayResident>, ResistanceReplayError> {
+    if options.checkpoint.is_some()
+        || detector.identity() != options.identity
+        || detector.params() != &options.params
+        || detector.bootstrap() != options.bootstrap
+        || detector.limits() != options.detector_limits
+        || detector.next_open_at() != expected_cursor.next_open_unix
+    {
+        return Err(ResistanceReplayError::IncompatibleCheckpoint);
+    }
+    let resident = ResistanceReplayResident {
+        detector, from_unix: options.from_unix, to_unix: options.to_unix,
+        observation_cutoff: options.observation_cutoff, detector_limits: options.detector_limits,
+    };
+    resistance_replay_page_resident(options, limits, Some(resident)).await
+}
+
 async fn replay_page<S: OhlcSource, C>(
     options: ResistanceReplayOptions<'_, S>,
     limits: ResistanceReplayLimits,

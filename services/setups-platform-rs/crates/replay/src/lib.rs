@@ -9,7 +9,7 @@ mod resistance;
 pub use resistance::{
     ResistanceReplayCheckpoint, ResistanceReplayCursor, ResistanceReplayError, ResistanceReplayGap,
     ResistanceReplayLimits, ResistanceReplayOptions, ResistanceReplayPage, ResistanceReplayReadiness,
-    ResistanceReplayStop, ResistanceReplayResident, resistance_replay_page, resistance_replay_page_resident,
+    ResistanceReplayStop, ResistanceReplayResident, resistance_replay_page, resistance_replay_page_resident, resistance_replay_page_owned,
 };
 
 pub const PAGE_LIMIT: usize = 5000;
