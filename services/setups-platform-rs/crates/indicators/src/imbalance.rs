@@ -469,6 +469,21 @@ impl ImbalanceEngine {
             .collect()
     }
 
+    /// Internal consumers can filter geometry before allocating segment IDs and
+    /// TF strings. Chart callers retain the complete owned `active()` snapshot.
+    pub(crate) fn active_filtered<'a>(
+        &'a self,
+        mut keep: impl FnMut(Direction, Fixed, Fixed) -> Result<bool, Error> + 'a,
+    ) -> impl Iterator<Item = Result<ImbalanceSegment, Error>> + 'a {
+        self.active.iter().filter_map(move |piece| {
+            match keep(piece.direction, piece.lower, piece.upper) {
+                Ok(true) => Some(Ok(piece.segment(None))),
+                Ok(false) => None,
+                Err(error) => Some(Err(error)),
+            }
+        })
+    }
+
     pub fn active_count(&self) -> usize {
         self.active.len()
     }
@@ -477,7 +492,9 @@ impl ImbalanceEngine {
         self.next_open
     }
 
-    pub(crate) fn first_open_at(&self) -> Option<i64> { self.first_open }
+    pub(crate) fn first_open_at(&self) -> Option<i64> {
+        self.first_open
+    }
 
     /// Readiness of all selected periods. Warmed shorter TFs can already
     /// produce valid zones while a longer selected TF is still warming.
@@ -726,5 +743,95 @@ impl Aggregator {
             return Err(Error::InvalidCheckpoint);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod filtered_active_tests {
+    use super::*;
+
+    fn price(value: i128) -> Fixed {
+        Fixed::from_units(value * Fixed::SCALE).unwrap()
+    }
+
+    #[test]
+    fn lazy_filtered_segments_preserve_ids_order_root_fragments_and_state() {
+        let mut engine = ImbalanceEngine::new(vec!["15m".into()], Fixed::ZERO).unwrap();
+        let root = Piece::new(
+            0,
+            Direction::Bearish,
+            price(100),
+            price(120),
+            2700,
+            Fixed::ZERO,
+        );
+        engine.active.extend([
+            Piece::new(
+                0,
+                Direction::Bullish,
+                price(100),
+                price(110),
+                2700,
+                Fixed::ZERO,
+            ),
+            Piece {
+                upper: price(105),
+                ..root
+            },
+            Piece::new(
+                0,
+                Direction::Bearish,
+                price(200),
+                price(210),
+                3600,
+                Fixed::ZERO,
+            ),
+            Piece {
+                lower: price(115),
+                ..root
+            },
+        ]);
+        let expected = engine
+            .active()
+            .into_iter()
+            .filter(|segment| segment.direction == Direction::Bearish && segment.lower < price(150))
+            .collect::<Vec<_>>();
+        let before = engine.encode_checkpoint().unwrap();
+        let calls = std::cell::Cell::new(0);
+        let mut filtered = engine.active_filtered(|direction, lower, _| {
+            calls.set(calls.get() + 1);
+            Ok(direction == Direction::Bearish && lower < price(150))
+        });
+        assert_eq!(calls.get(), 0, "constructing the iterator performs no work");
+        assert_eq!(filtered.next().unwrap().unwrap(), expected[0]);
+        assert_eq!(calls.get(), 2, "unrequested tail is not materialized");
+        assert_eq!(
+            filtered.collect::<Result<Vec<_>, _>>().unwrap(),
+            expected[1..]
+        );
+        assert_eq!(calls.get(), 4);
+        assert_eq!(engine.encode_checkpoint().unwrap(), before);
+        assert_eq!(expected[0].original_lower, expected[1].original_lower);
+        assert_eq!(expected[0].original_upper, expected[1].original_upper);
+        assert_ne!(expected[0].id, expected[1].id);
+    }
+
+    #[test]
+    fn filtered_geometry_error_is_returned_without_changing_active_pieces() {
+        let mut engine = ImbalanceEngine::new(vec!["15m".into()], Fixed::ZERO).unwrap();
+        engine.active.push(Piece::new(
+            0,
+            Direction::Bearish,
+            price(100),
+            price(120),
+            2700,
+            Fixed::ZERO,
+        ));
+        let before = engine.active();
+        let result = engine
+            .active_filtered(|_, _, _| Err(Error::ArithmeticOverflow))
+            .collect::<Result<Vec<_>, _>>();
+        assert_eq!(result, Err(Error::ArithmeticOverflow));
+        assert_eq!(engine.active(), before);
     }
 }

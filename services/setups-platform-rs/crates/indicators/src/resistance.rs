@@ -1307,18 +1307,14 @@ impl ResistanceCore {
         }
         let mut roots = BTreeMap::<[u8; 32], ResistanceImbalanceEvidence>::new();
         let mut fragment_count = 0;
-        for segment in run.imbalance.active() {
-            if segment.direction != Direction::Bearish
-                || segment.end_at.is_some()
-                || !part_in_band(
-                    segment.lower,
-                    segment.upper,
-                    hlc.close,
-                    self.params.approach_distance_pct,
-                )?
-            {
-                continue;
+        let approach_distance_pct = self.params.approach_distance_pct;
+        for segment in run.imbalance.active_filtered(|direction, lower, upper| {
+            if direction != Direction::Bearish {
+                return Ok(false);
             }
+            part_in_band(lower, upper, hlc.close, approach_distance_pct)
+        }) {
+            let segment = segment?;
             let id: [u8; 32] = Sha256::digest(
                 serde_json::to_vec(&(
                     &self.identity,
@@ -1622,7 +1618,13 @@ fn check_items(required: usize, allowed: usize) -> Result<(), ResistanceError> {
     Ok(())
 }
 fn hex(hash: [u8; 32]) -> String {
-    hash.iter().map(|byte| format!("{byte:02x}")).collect()
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut result = String::with_capacity(64);
+    for byte in hash {
+        result.push(HEX[(byte >> 4) as usize] as char);
+        result.push(HEX[(byte & 15) as usize] as char);
+    }
+    result
 }
 fn in_band(price: Fixed, close: Fixed, pct: Fixed) -> Result<bool, Error> {
     if price <= close {
@@ -2343,6 +2345,15 @@ mod tests {
     use super::*;
     fn f(s: &str) -> Fixed {
         s.parse().unwrap()
+    }
+    #[test]
+    fn root_hex_is_exact_lowercase_fixed_width_for_every_byte() {
+        for start in 0..=u8::MAX {
+            let bytes = std::array::from_fn(|i| start.wrapping_add(i as u8));
+            let expected: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+            assert_eq!(hex(bytes), expected);
+            assert_eq!(hex(bytes).len(), 64);
+        }
     }
     #[test]
     fn exact_band_and_scoring_boundaries_do_not_use_display_rounding() {
