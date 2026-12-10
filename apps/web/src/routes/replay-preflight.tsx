@@ -9,12 +9,12 @@ import { formatParameter, type AlgorithmParams } from "../lib/algorithm-paramete
 
 export interface ReplayInstrument { exchange: string; category: string; symbol: string }
 export interface PreflightResponse {
-  checkedAt: string; algorithmVersion: string; requiredHistoryMinutes: number; canRun: boolean;
+  checkedAt: string; algorithmVersion: string; requiredHistoryMinutes: number | null; requiredHistory?: "canonical_saved_prefix"; canRun: boolean;
   request: { instruments: ReplayInstrument[]; fromUnix: number; toUnix: number; algorithmId: string; algorithmVersion: string; params: AlgorithmParams; async: true };
   results: (ReplayInstrument & {
-    cacheHit: boolean; status: "cached" | "ready" | "unavailable" | "not_found";
-    computedAt?: string; quality?: ReplayQuality | null; setupCount?: number; error?: string;
-    coverage?: { instrumentId: number; fromUnix: number; toUnix: number; splitUnix: number; expectedMinutes: number; presentMinutes: number; missingMinutes: number; warmupExpectedMinutes: number; warmupPresentMinutes: number; signalExpectedMinutes: number; signalPresentMinutes: number; gaps: { fromUnix: number; toUnix: number }[]; gapCount: number; offset: number; limit: number; checkedAt: string };
+    cacheHit: boolean; status: "cached" | "ready" | "unavailable" | "not_found" | "no_usable_data";
+    computedAt?: string; quality?: ReplayQuality | null; setupCount?: number; error?: string | null;
+    coverage?: { instrumentId: number; fromUnix: number; toUnix: number; splitUnix: number; canonicalStart?: number | null; expectedMinutes: number; presentMinutes: number; missingMinutes: number; warmupExpectedMinutes: number; warmupPresentMinutes: number; signalExpectedMinutes: number; signalPresentMinutes: number; gaps: { fromUnix: number; toUnix: number }[]; gapCount: number; offset: number; limit: number; checkedAt: string } | null;
   })[];
 }
 
@@ -22,7 +22,7 @@ export function ReplayPreflight({ preview }: { preview: PreflightResponse }) {
   return <Card asChild><section aria-label="Предварительная проверка" className="grid gap-3">
     <div className="flex items-center gap-2"><h2 className="text-lg font-semibold">Предварительная проверка данных</h2>
     <InfoNote>Это снимок на момент проверки. Кеш и покрытие могут измениться до исполнения; исполнитель повторно проверяет кеш. Покрытие минут не гарантирует пригодность по допускам алгоритма. Частичный расчёт по имеющимся данным разрешён; история автоматически не догружается.</InfoNote></div>
-    <p className="text-sm">Проверено: {formatIsoDateTime(preview.checkedAt)}. Версия алгоритма: {preview.algorithmVersion}. Требуемая история: {preview.requiredHistoryMinutes} мин.</p>
+    <p className="text-sm">Проверено: {formatIsoDateTime(preview.checkedAt)}. Версия алгоритма: {preview.algorithmVersion}. Требуемая история: {preview.requiredHistoryMinutes === null ? "канонический сохранённый префикс" : `${preview.requiredHistoryMinutes} мин`}.</p>
     <p className="text-sm">Период расчёта: {localTime(preview.request.fromUnix)} – {localTime(preview.request.toUnix)} ({localTimezoneLabel()}).</p>
     <details><summary className="cursor-pointer">Снимок параметров для подтверждения</summary><dl className="mt-2 grid gap-2 text-sm sm:grid-cols-2">{Object.entries(preview.request.params).map(([key, value]) => <div key={key}><dt className="break-words text-muted-foreground">{key}</dt><dd>{formatParameter(value)}</dd></div>)}</dl></details>
     {preview.results.length > 0 && <Dialog>
@@ -43,13 +43,14 @@ export function ReplayPreflight({ preview }: { preview: PreflightResponse }) {
               <p>Покрытие получено: {formatIsoDateTime(item.coverage.checkedAt)}. Имеется {item.coverage.presentMinutes} из {item.coverage.expectedMinutes} минут; отсутствует {item.coverage.missingMinutes}.</p>
               <p>Прогрев: {item.coverage.warmupPresentMinutes} из {item.coverage.warmupExpectedMinutes} минут. Период расчёта: {item.coverage.signalPresentMinutes} из {item.coverage.signalExpectedMinutes} минут.</p>
               <p className="text-muted-foreground">Входной диапазон: {localTime(item.coverage.fromUnix)} – {localTime(item.coverage.toUnix)}; граница прогрева: {localTime(item.coverage.splitUnix)}.</p>
+              {item.coverage.canonicalStart != null && <p className="text-muted-foreground">Начало канонического префикса: {localTime(item.coverage.canonicalStart)}.</p>}
               {item.coverage.presentMinutes === 0 && <p>Проверено: в этом входном диапазоне истории нет. Это не ошибка доступности; пригодных минут может не оказаться.</p>}
               {item.coverage.missingMinutes > 0 && <p>Есть отсутствующие минуты. При подтверждении будет выполнен расчёт по имеющимся данным; итог может быть частичным или без пригодных минут.</p>}
               <details><summary className="cursor-pointer">Пропуски: показано {Math.min(50, item.coverage.gaps.length)} из {item.coverage.gapCount} интервалов</summary>
                 <InfoNote>Ограниченный предварительный список. Интервалы [начало, конец), на UTC-сетке открытия минут; показаны в {localTimezoneLabel()}.</InfoNote>
                 <ul className="mt-2 max-h-64 overflow-y-auto">{item.coverage.gaps.slice(0, 50).map((gap) => <li key={`${gap.fromUnix}-${gap.toUnix}`}>{localTime(gap.fromUnix)} – {localTime(gap.toUnix)}</li>)}</ul>
               </details>
-            </> : <Alert variant="warning" role="alert">{item.status === "not_found" ? "Инструмент не найден" : "Покрытие недоступно или не получено"}{item.error ? `: ${item.error}` : ". Это не означает пустую историю."}</Alert>}
+            </> : <Alert variant="warning" role="alert">{item.status === "not_found" ? "Инструмент не найден" : item.status === "no_usable_data" ? "Нет пригодных данных для расчёта" : "Покрытие недоступно или не получено"}{item.error ? `: ${item.error}` : ". Это не означает пустую историю."}</Alert>}
           </article>)}
         </div>
       </DialogContent>

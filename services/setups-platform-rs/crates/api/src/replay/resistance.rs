@@ -188,65 +188,213 @@ pub(super) async fn preflight(state: &ReplayState, body: &ReplayRequestBody) -> 
         Ok(rows) => rows,
         Err(_) => return internal_error(),
     };
-    let misses = keys
+    let cached_by_key: HashMap<_, _> = cached
+        .into_iter()
+        .map(|row| (row.cache_key.clone(), row))
+        .collect();
+    let mut items: Vec<Value> = prepared
+        .instruments
         .iter()
-        .any(|key| !cached.iter().any(|row| row.cache_key == *key));
+        .zip(&keys)
+        .map(|(instrument, key)| {
+            let mut item = json!({"exchange":instrument.exchange,"category":instrument.category,"symbol":instrument.symbol,"cacheHit":false,"status":"unavailable","coverage":null,"error":"market_data_unavailable"});
+            if let Some(hit) = cached_by_key.get(key) {
+                item["cacheHit"] = json!(true);
+                item["status"] = json!("cached");
+                item["computedAt"] = json!(iso8601(&hit.computed_at));
+                item["quality"] = hit.quality.clone().unwrap_or(Value::Null);
+                item["setupCount"] = json!(hit.setup_count);
+                item["error"] = Value::Null;
+            }
+            item
+        })
+        .collect();
+    let miss_indices: Vec<usize> = items
+        .iter()
+        .enumerate()
+        .filter(|(_, item)| item["cacheHit"] != true)
+        .map(|(index, _)| index)
+        .collect();
     let client = MarketDataClient::new(&state.market_url, &state.market_key);
-    let catalog = if misses {
-        client.instruments().await.ok()
-    } else {
+    let catalog: Option<HashMap<(String, String, String), i64>> = if miss_indices.is_empty() {
         None
+    } else {
+        client.instruments().await.ok().map(|rows| {
+            rows.into_iter()
+                .map(|row| ((row.exchange, row.category, row.symbol), row.id))
+                .collect()
+        })
     };
-    let cutoff = setups_worker::resistance_replay::target(body.to_unix);
-    let split = ((body.from_unix + 59).div_euclid(60) * 60 - 60).max(0);
-    let mut items = Vec::with_capacity(keys.len());
-    for (instrument, key) in prepared.instruments.iter().zip(&keys) {
-        let mut item = json!({"exchange":instrument.exchange,"category":instrument.category,"symbol":instrument.symbol,"cacheHit":false,"status":"unavailable","coverage":null,"error":"market_data_unavailable"});
-        if let Some(hit) = cached.iter().find(|r| r.cache_key == *key) {
-            item["cacheHit"] = json!(true);
-            item["status"] = json!("cached");
-            item["computedAt"] = json!(iso8601(&hit.computed_at));
-            item["quality"] = hit.quality.clone().unwrap_or(Value::Null);
-            item["setupCount"] = json!(hit.setup_count);
-            item["error"] = Value::Null;
-        } else if let Some(catalog) = &catalog {
-            if let Some(row) = catalog.iter().find(|i| {
-                i.exchange == instrument.exchange
-                    && i.category == instrument.category
-                    && i.symbol == instrument.symbol
-            }) {
-                let source = setups_worker::resistance_replay::MarketSource {
-                    client: &client,
-                    instrument_id: row.id,
-                };
-                if let Ok(proof) =
-                    setups_worker::resistance_replay::capture(&source, row.id, cutoff).await
-                {
-                    let from = proof.canonical_start.unwrap_or(split).min(split);
-                    if from < cutoff {
-                        if let Ok(coverage) = client
-                            .coverage_range(row.id, from, cutoff, split, 0, 50)
+    if !miss_indices.is_empty()
+        && let Some(catalog) = catalog
+    {
+        let cutoff = setups_worker::resistance_replay::target(body.to_unix);
+        let split = ((body.from_unix + 59).div_euclid(60) * 60 - 60).max(0);
+        let chunk_count = miss_indices.len().min(4);
+        enum Outcome {
+            Unavailable,
+            NotFound,
+            Invalid,
+            NoUsableData,
+            Ready(Value),
+        }
+        let chunk_size = miss_indices.len().div_ceil(chunk_count);
+        let mut handles = Vec::new();
+        for chunk in miss_indices.chunks(chunk_size) {
+            let market_url = state.market_url.clone();
+            let market_key = state.market_key.clone();
+            let catalog = catalog.clone();
+            let requests: Vec<(usize, (String, String, String))> = chunk
+                .iter()
+                .map(|&index| {
+                    let item = &items[index];
+                    (
+                        index,
+                        (
+                            item["exchange"].as_str().expect("identity").to_string(),
+                            item["category"].as_str().expect("identity").to_string(),
+                            item["symbol"].as_str().expect("identity").to_string(),
+                        ),
+                    )
+                })
+                .collect();
+            handles.push(tokio::spawn(async move {
+                let client = MarketDataClient::new(&market_url, &market_key);
+                let mut outcomes = Vec::new();
+                for (index, identity) in requests {
+                    let outcome = match catalog.get(&identity) {
+                        None => Outcome::NotFound,
+                        Some(&instrument_id) => {
+                            let source = setups_worker::resistance_replay::MarketSource {
+                                client: &client,
+                                instrument_id,
+                            };
+                            match setups_worker::resistance_replay::capture(
+                                &source,
+                                instrument_id,
+                                cutoff,
+                            )
                             .await
-                        {
-                            if validate_coverage(&coverage, row.id, from, cutoff, split) {
-                                item["status"] = json!("ready");
-                                item["error"] = Value::Null;
-                                item["coverage"] = json!({"fromUnix":from,"toUnix":cutoff,"splitUnix":split,"canonicalStart":proof.canonical_start,
-                                    "expectedMinutes":coverage.expected_minutes,"presentMinutes":coverage.present_minutes,"missingMinutes":coverage.missing_minutes,
-                                    "verifiedMinutes":coverage.verified_minutes,"gapCount":coverage.gap_count,"gaps":coverage.gaps.iter().map(|g|json!({"fromUnix":g.from_unix,"toUnix":g.to_unix})).collect::<Vec<_>>(),"checkedAt":coverage.checked_at});
+                            {
+                                Err(_) => Outcome::Unavailable,
+                                Ok(proof) => {
+                                    let from = proof.canonical_start.unwrap_or(split).min(split);
+                                    if from >= cutoff {
+                                        outcomes.push((index, Outcome::NoUsableData));
+                                        continue;
+                                    }
+                                    match client
+                                        .coverage_range(instrument_id, from, cutoff, split, 0, 50)
+                                        .await
+                                    {
+                                        Ok(coverage)
+                                            if validate_coverage(
+                                                &coverage,
+                                                instrument_id,
+                                                from,
+                                                cutoff,
+                                                split,
+                                            ) =>
+                                        {
+                                            let mut value = serde_json::to_value(&coverage)
+                                                .unwrap_or(Value::Null);
+                                            value.as_object_mut().expect("coverage object").insert(
+                                                "canonicalStart".into(),
+                                                json!(proof.canonical_start),
+                                            );
+                                            outcomes.push((index, Outcome::Ready(value)));
+                                            continue;
+                                        }
+                                        Ok(_) => Outcome::Invalid,
+                                        Err(_) => Outcome::Unavailable,
+                                    }
+                                }
                             }
                         }
-                    } else {
+                    };
+                    outcomes.push((index, outcome));
+                }
+                outcomes
+            }));
+        }
+        for handle in handles {
+            let Ok(outcomes) = handle.await else {
+                continue;
+            };
+            for (index, outcome) in outcomes {
+                let item = &mut items[index];
+                match outcome {
+                    Outcome::NotFound => {
+                        item["status"] = json!("not_found");
+                        item["error"] = json!("instrument_not_found");
+                    }
+                    Outcome::Invalid => {
+                        item["error"] = json!("invalid_coverage_response");
+                    }
+                    Outcome::Unavailable => {}
+                    Outcome::NoUsableData => {
                         item["status"] = json!("no_usable_data");
                         item["error"] = Value::Null;
                     }
+                    Outcome::Ready(coverage) => {
+                        item["status"] = json!("ready");
+                        item["error"] = Value::Null;
+                        item["coverage"] = coverage;
+                    }
                 }
-            } else {
-                item["status"] = json!("not_found");
-                item["error"] = json!("instrument_not_found");
             }
         }
-        items.push(item);
     }
-    Json(json!({"algorithmId":setups_domain::resistance::RESISTANCE_SHORT_ALGORITHM_ID,"algorithmVersion":VERSION,"params":prepared.params,"fromUnix":body.from_unix,"toUnix":body.to_unix,"requiredHistory":"canonical_saved_prefix","instruments":items})).into_response()
+    let can_run = preflight_items_can_run(&items);
+    let request = json!({
+        "instruments": prepared.instruments.iter().map(|instrument| json!({
+            "exchange": instrument.exchange,
+            "category": instrument.category,
+            "symbol": instrument.symbol,
+        })).collect::<Vec<_>>(),
+        "fromUnix": body.from_unix,
+        "toUnix": body.to_unix,
+        "algorithmId": setups_domain::resistance::RESISTANCE_SHORT_ALGORITHM_ID,
+        "algorithmVersion": VERSION,
+        "params": prepared.params,
+        "async": true,
+    });
+    Json(json!({
+        "checkedAt": iso8601(&Utc::now()),
+        "algorithmId": setups_domain::resistance::RESISTANCE_SHORT_ALGORITHM_ID,
+        "algorithmVersion": VERSION,
+        "params": prepared.params,
+        "fromUnix": body.from_unix,
+        "toUnix": body.to_unix,
+        "requiredHistoryMinutes": Value::Null,
+        "requiredHistory": "canonical_saved_prefix",
+        "canRun": can_run,
+        "request": request,
+        "results": items,
+    }))
+    .into_response()
+}
+
+fn preflight_items_can_run(items: &[Value]) -> bool {
+    items
+        .iter()
+        .all(|item| matches!(item["status"].as_str(), Some("cached" | "ready")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preflight_can_run_requires_cached_or_ready_for_every_item() {
+        for status in ["cached", "ready"] {
+            assert!(preflight_items_can_run(&[json!({"status":status})]));
+        }
+        for status in ["no_usable_data", "unavailable", "not_found"] {
+            assert!(!preflight_items_can_run(&[
+                json!({"status":"ready"}),
+                json!({"status":status}),
+            ]));
+        }
+    }
 }

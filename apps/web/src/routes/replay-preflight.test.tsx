@@ -13,11 +13,28 @@ const preview: PreflightResponse = {
   request: { instruments: [identity], fromUnix: 100, toUnix: 200, algorithmId: "price_volume_spike", algorithmVersion: "fixed-v2", params: { priceGrowthPct: "19", baselineLongDays: 30 }, async: true },
   results: [{ ...identity, cacheHit: true, status: "cached", computedAt: "2026-10-01T00:00:00Z", quality: null, setupCount: 0 }],
 };
-function mockApi(options: { offline?: boolean; legacy?: boolean; check?: (signal: AbortSignal | null | undefined) => Promise<Response>; launchStatus?: number } = {}) {
+const nativePreview: PreflightResponse = {
+  ...preview,
+  algorithmVersion: resistanceAlgorithm.version,
+  requiredHistoryMinutes: null,
+  requiredHistory: "canonical_saved_prefix",
+  request: { ...preview.request, algorithmId: resistanceAlgorithm.id, algorithmVersion: resistanceAlgorithm.version, params: resistanceAlgorithm.params },
+  results: [{
+    ...identity, cacheHit: false, status: "ready", error: null,
+    coverage: {
+      instrumentId: 1, fromUnix: 0, toUnix: 6000, splitUnix: 3000, canonicalStart: 0,
+      expectedMinutes: 100, presentMinutes: 100, missingMinutes: 0,
+      warmupExpectedMinutes: 50, warmupPresentMinutes: 50,
+      signalExpectedMinutes: 50, signalPresentMinutes: 50,
+      gaps: [], gapCount: 0, offset: 0, limit: 50, checkedAt: "2026-11-01T00:00:00Z",
+    },
+  }],
+};
+function mockApi(options: { offline?: boolean; legacy?: boolean; native?: boolean; check?: (signal: AbortSignal | null | undefined) => Promise<Response>; launchStatus?: number } = {}) {
   const writes: { path: string; body: unknown }[] = [];
   const fetcher = vi.fn((path: string, init?: RequestInit) => {
     if (init?.method === "POST") writes.push({ path, body: JSON.parse(typeof init.body === "string" ? init.body : "{}") as unknown });
-    if (path === "/v1/replay-preflight") return options.check ? options.check(init?.signal) : Promise.resolve(new Response(JSON.stringify(preview)));
+    if (path === "/v1/replay-preflight") return options.check ? options.check(init?.signal) : Promise.resolve(new Response(JSON.stringify(options.native ? nativePreview : preview)));
     if (path === "/v1/replay-runs" && init?.method === "POST") return Promise.resolve(new Response("{}", { status: options.launchStatus ?? 200 }));
     if (path === "/v1/algorithms") return Promise.resolve(new Response(JSON.stringify({ algorithms: [{ id: "price_volume_spike", name: "Алгоритм", version: "current-v1" }] })));
     if (path === "/v1/instruments") return Promise.resolve(new Response(JSON.stringify({ instruments: [{ ...identity, id: 1, status: "active" }] }), { status: options.offline ? 503 : 200 }));
@@ -121,6 +138,31 @@ it("shows an HTTP preflight failure without restoring confirmation", async () =>
   expect(screen.queryByRole("button", { name: "Запустить проверенный расчёт" })).not.toBeInTheDocument();
   expect(screen.queryByRole("button", { name: "Показать проверенные наборы свечей" })).not.toBeInTheDocument();
   expect(writes).toHaveLength(1);
+});
+it("renders the native canonical prefix and launches the exact frozen native request", async () => {
+  const { writes } = mockApi({ native: true });
+  await openForm();
+  await userEvent.click(screen.getByRole("button", { name: "Проверить данные" }));
+  expect(await screen.findByText(/Требуемая история: канонический сохранённый префикс/)).toBeVisible();
+  await userEvent.click(screen.getByRole("button", { name: "Показать проверенные наборы свечей" }));
+  expect(await screen.findByText(/Начало канонического префикса:/)).toBeVisible();
+  await userEvent.click(screen.getByRole("button", { name: "Закрыть" }));
+  await userEvent.click(screen.getByRole("button", { name: "Запустить проверенный расчёт" }));
+  await screen.findByText(/Запрос запуска принят/);
+  expect(writes[1]).toEqual({ path: "/v1/replay-runs", body: nativePreview.request });
+});
+it("explains native no usable data without reporting a source outage", async () => {
+  mockApi({ check: () => Promise.resolve(new Response(JSON.stringify({
+    ...nativePreview, canRun: false,
+    results: [{ ...identity, cacheHit: false, status: "no_usable_data", coverage: null, error: null }],
+  }))) });
+  await openForm();
+  await userEvent.click(screen.getByRole("button", { name: "Проверить данные" }));
+  await userEvent.click(await screen.findByRole("button", { name: "Показать проверенные наборы свечей" }));
+  expect(await screen.findByText("Нет пригодных данных для расчёта. Это не означает пустую историю.")).toBeVisible();
+  expect(screen.queryByText(/Покрытие недоступно/)).not.toBeInTheDocument();
+  await userEvent.click(screen.getByRole("button", { name: "Закрыть" }));
+  expect(screen.getByRole("button", { name: "Запустить проверенный расчёт" })).toBeDisabled();
 });
 it("keeps honest preview when launch fails and blocks canRun false", async () => {
   mockApi({ launchStatus: 409 }); await openForm(); await userEvent.click(screen.getByRole("button", { name: "Проверить данные" }));

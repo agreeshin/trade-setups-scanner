@@ -2,7 +2,7 @@
 use axum::{
     Json, Router,
     body::Body,
-    extract::{Query, State},
+    extract::{Path, Query, State},
     http::{Request, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -14,7 +14,7 @@ use setups_api::{
     SessionAuth,
     replay::{ReplayState, replay_router},
 };
-use setups_db::{admission::ReplayAdmissionLimits, runs::resistance};
+use setups_db::{admission::ReplayAdmissionLimits, runs::resistance, settings_set};
 use sqlx::{
     Connection, PgConnection, PgPool,
     postgres::{PgConnectOptions, PgPoolOptions},
@@ -222,9 +222,23 @@ async fn native_replay_api_queue_full_prefix_cache_legacy_and_no_notifications()
     .unwrap();
     let result=std::panic::AssertUnwindSafe(async {
         let (status,preflight)=request(&app,"POST","/v1/replay-preflight",native(FROM,true)).await;
-        assert_eq!(status,StatusCode::OK,"{preflight}");assert_eq!(preflight["instruments"][0]["coverage"]["canonicalStart"],0);
+        assert_eq!(status,StatusCode::OK,"{preflight}");
+        assert!(preflight["checkedAt"].is_string());
+        assert!(preflight["requiredHistoryMinutes"].is_null());
+        assert_eq!(preflight["requiredHistory"],"canonical_saved_prefix");
+        assert_eq!(preflight["canRun"],true);
+        let expected_params: setups_domain::ResistanceShortParams =
+            serde_json::from_value(native(FROM, true)["params"].clone()).unwrap();
+        let mut expected_request = native(FROM, true);
+        expected_request["params"] = json!(expected_params);
+        assert_eq!(preflight["request"], expected_request);
+        assert_eq!(preflight["results"].as_array().unwrap().len(),1);
+        let coverage=&preflight["results"][0]["coverage"];
+        assert_eq!(coverage["canonicalStart"],0);
+        assert_eq!(coverage["instrumentId"],7);
+        for field in ["fromUnix","toUnix","splitUnix","expectedMinutes","presentMinutes","missingMinutes","verifiedMinutes","warmupExpectedMinutes","warmupPresentMinutes","signalExpectedMinutes","signalPresentMinutes","gapCount","gaps","offset","limit","checkedAt"] {assert!(!coverage[field].is_null(),"missing coverage field {field}: {coverage}");}
         market.block.store(true,Ordering::SeqCst);
-        let (status,created)=request(&app,"POST","/v1/replay-runs",native(FROM,true)).await;
+        let (status,created)=request(&app,"POST","/v1/replay-runs",preflight["request"].clone()).await;
         assert_eq!(status,StatusCode::ACCEPTED,"{created}");let id=created["runs"][0]["id"].as_i64().unwrap();
         tokio::time::timeout(Duration::from_secs(10),market.reached.notified()).await.unwrap();
         assert_eq!(*market.first.lock().unwrap(),Some(0),"must not substitute the last 65536 minutes");
@@ -249,7 +263,7 @@ async fn native_replay_api_queue_full_prefix_cache_legacy_and_no_notifications()
         let no_notifications:(i64,i64,i64)=sqlx::query_as("select (select count(*) from live_setups),(select count(*) from adaptive_notification_outbox),(select count(*) from telegram_delivery_outbox)").fetch_one(&pool).await.unwrap();assert_eq!(no_notifications,(0,0,0));
         market.mode.store(1,Ordering::SeqCst);let calls=market.calls.load(Ordering::SeqCst);
         let (status,hit)=request(&app,"POST","/v1/replay-runs",native(FROM,false)).await;assert_eq!(status,StatusCode::OK,"{hit}");assert_eq!(hit["runs"][0]["cacheHit"],true);assert_eq!(hit["runs"][0]["status"],"done");
-        let (_,cached_preflight)=request(&app,"POST","/v1/replay-preflight",native(FROM,true)).await;assert_eq!(cached_preflight["instruments"][0]["status"],"cached");assert_eq!(market.calls.load(Ordering::SeqCst),calls,"cache hit must not read catalog/source/coverage");
+        let (_,cached_preflight)=request(&app,"POST","/v1/replay-preflight",native(FROM,true)).await;assert_eq!(cached_preflight["canRun"],true);assert_eq!(cached_preflight["results"][0]["status"],"cached");assert_eq!(market.calls.load(Ordering::SeqCst),calls,"cache hit must not read catalog/source/coverage");
         market.mode.store(2,Ordering::SeqCst);
         let (_,changed)=request(&app,"POST","/v1/replay-runs",native(FROM-60,true)).await;let changed_id=changed["runs"][0]["id"].as_i64().unwrap();assert_eq!(terminal(&pool,changed_id).await,"failed");
         let bad_cache:i64=sqlx::query_scalar("select count(*) from replay_cache where algorithm_id='resistance_short' and from_ts=to_timestamp($1)").bind((FROM-60) as f64).fetch_one(&pool).await.unwrap();assert_eq!(bad_cache,0);
@@ -266,6 +280,228 @@ async fn native_replay_api_queue_full_prefix_cache_legacy_and_no_notifications()
     }).catch_unwind().await;
     market.release.notify_waiters();
     jobs.stop().await;
+    server.abort();
+    let _ = server.await;
+    pool.close().await;
+    let cleanup = sqlx::query(&format!("drop database {name} with (force)"))
+        .execute(&mut admin)
+        .await;
+    if let Err(panic) = result {
+        if let Err(error) = cleanup {
+            eprintln!("fixture cleanup failed: {error}");
+        }
+        std::panic::resume_unwind(panic);
+    }
+    cleanup.unwrap();
+}
+
+#[derive(Default)]
+struct DelayedMarket {
+    active: AtomicUsize,
+    max_active: AtomicUsize,
+    calls: AtomicUsize,
+}
+
+async fn delayed_catalog(State(market): State<Arc<DelayedMarket>>) -> Response {
+    market.calls.fetch_add(1, Ordering::SeqCst);
+    let instruments: Vec<_> = (100..=108)
+        .map(|id| {
+            json!({"id":id,"exchange":"bybit","category":"linear","symbol":format!("TEST{id}"),"status":"Trading"})
+        })
+        .collect();
+    Json(json!({"instruments":instruments})).into_response()
+}
+
+async fn delayed_tail(
+    State(market): State<Arc<DelayedMarket>>,
+    Json(query): Json<Value>,
+) -> Response {
+    market.calls.fetch_add(1, Ordering::SeqCst);
+    let id = query["instrumentIds"][0].as_i64().unwrap();
+    let from = query["fromUnix"].as_i64().unwrap();
+    let active = market.active.fetch_add(1, Ordering::SeqCst) + 1;
+    market.max_active.fetch_max(active, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    market.active.fetch_sub(1, Ordering::SeqCst);
+    let earliest = if query["readGuards"][0]["toUnix"] == 0 {
+        0
+    } else {
+        FROM - 120
+    };
+    let previous = &query["readGuards"][0]["previous"];
+    let guard_status = if id == 108 && !previous.is_null() {
+        "invalid"
+    } else {
+        "valid"
+    };
+    Json(json!({"checkedAt":"2026-12-09T00:00:00Z","instruments":[{
+        "instrumentId":id,"status":"known","earliestStoredOpenTimeUnix":earliest,
+        "latestStoredOpenTimeUnix":END-60,"contiguousThroughOpenTimeUnix":from,
+        "candles":[{"instrumentId":id,"openTimeUnix":from,"open":"100","high":"100","low":"100","close":"100","volume":"1","quoteTurnover":"100"}],
+        "missingRanges":[],"readGuard":{"status":guard_status,"token":{"epoch":"preflight-fixture","revision":"1"}}
+    }]}))
+    .into_response()
+}
+
+async fn delayed_coverage(
+    State(market): State<Arc<DelayedMarket>>,
+    Path(id): Path<i64>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    market.calls.fetch_add(1, Ordering::SeqCst);
+    let from = query["fromUnix"].parse::<i64>().unwrap();
+    let to = query["toUnix"].parse::<i64>().unwrap();
+    let split = query["splitUnix"].parse::<i64>().unwrap();
+    Json(json!({"instrumentId":id,"fromUnix":from,"toUnix":to,"splitUnix":split,
+        "expectedMinutes":(to-from)/60,"presentMinutes":(to-from)/60,"missingMinutes":0,"verifiedMinutes":0,
+        "warmupExpectedMinutes":(split-from)/60,"warmupPresentMinutes":(split-from)/60,
+        "signalExpectedMinutes":(to-split)/60,"signalPresentMinutes":(to-split)/60,
+        "gapCount":0,"gaps":[],"offset":0,"limit":50,"checkedAt":"2026-12-09T00:00:00Z"})).into_response()
+}
+
+#[tokio::test]
+#[ignore = "requires explicit local TEST_DATABASE_URL ending _test with CREATEDB"]
+async fn native_preflight_defaults_full_dto_bounded_misses_and_launch_snapshot() {
+    let url = std::env::var("TEST_DATABASE_URL").expect("explicit isolated TEST_DATABASE_URL");
+    let options: PgConnectOptions = url.parse().unwrap();
+    assert!(matches!(
+        options.get_host(),
+        "localhost" | "127.0.0.1" | "::1"
+    ));
+    assert!(options.get_database().unwrap().ends_with("_test"));
+    let name = format!(
+        "native_preflight_{}_{:x}_test",
+        std::process::id(),
+        rand::random::<u64>()
+    );
+    let mut admin = PgConnection::connect_with(&options).await.unwrap();
+    sqlx::query(&format!("create database {name}"))
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    let pool = PgPoolOptions::new()
+        .max_connections(4)
+        .connect_with(options.database(&name))
+        .await
+        .unwrap();
+    let baseline = include_str!("../../db/migrations/0010_baseline.sql")
+        .lines()
+        .filter(|line| !line.starts_with('\\') && !line.starts_with("SET transaction_timeout"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    sqlx::raw_sql(&format!("{baseline}\nset search_path=public;create table kysely_migration(name varchar(255) primary key,timestamp varchar(255) not null);insert into kysely_migration values('0010_baseline.sql','fixture');")).execute(&pool).await.unwrap();
+    setups_db::migrate::ensure_migrations(&pool).await.unwrap();
+    settings_set(
+        &pool,
+        "algorithm:resistance_short",
+        &json!({"params":{"cooldownMinutes":9,"requireDivergence":false,"pivot":{"leftMinutes":1},"imbalance":{"timeframes":["15m"]}}}),
+    )
+    .await
+    .unwrap();
+
+    let market = Arc::new(DelayedMarket::default());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let md = Router::new()
+        .route("/v1/instruments", get(delayed_catalog))
+        .route("/v1/candles/tail-batch", post(delayed_tail))
+        .route("/v1/instruments/{id}/coverage-range", get(delayed_coverage))
+        .with_state(market.clone());
+    let server = tokio::spawn(async move {
+        axum::serve(listener, md).await.unwrap();
+    });
+    let app = replay_router(Arc::new(ReplayState {
+        pool: pool.clone(),
+        auth: Arc::new(SessionAuth::new(&[KEY.into()])),
+        market_url: format!("http://{address}"),
+        market_key: "fixture-market-key".into(),
+        limits: ReplayAdmissionLimits::default(),
+    }));
+    let instruments: Vec<_> = (100..=108)
+        .map(|id| json!({"exchange":"bybit","category":"linear","symbol":format!("TEST{id}")}))
+        .collect();
+
+    let result = std::panic::AssertUnwindSafe(async {
+        let (status, preflight) = request(
+            &app,
+            "POST",
+            "/v1/replay-preflight",
+            json!({"algorithmId":"resistance_short","instruments":instruments,"fromUnix":FROM,"toUnix":END+1}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{preflight}");
+        let observed = market.max_active.load(Ordering::SeqCst);
+        assert!(
+            (2..=4).contains(&observed),
+            "miss concurrency must be bounded above one and at most four, observed={observed}"
+        );
+        assert!(preflight["checkedAt"].is_string());
+        assert!(preflight["requiredHistoryMinutes"].is_null());
+        assert_eq!(preflight["requiredHistory"], "canonical_saved_prefix");
+        assert_eq!(preflight["canRun"], false);
+        assert_eq!(preflight["request"]["instruments"], json!(instruments));
+        assert_eq!(preflight["request"]["fromUnix"], FROM);
+        assert_eq!(preflight["request"]["toUnix"], END + 1);
+        assert_eq!(preflight["request"]["algorithmId"], "resistance_short");
+        assert_eq!(preflight["request"]["algorithmVersion"], setups_domain::resistance::RESISTANCE_SHORT_ALGORITHM_VERSION);
+        assert_eq!(preflight["request"]["async"], true);
+        let expected: setups_domain::ResistanceShortParams = serde_json::from_value(
+            json!({"cooldownMinutes":9,"requireDivergence":false,"pivot":{"leftMinutes":1},"imbalance":{"timeframes":["15m"]}}),
+        )
+        .unwrap();
+        let actual: setups_domain::ResistanceShortParams =
+            serde_json::from_value(preflight["request"]["params"].clone()).unwrap();
+        assert_eq!(actual, expected);
+        assert_eq!(
+            preflight["request"]["params"]["pivot"]["rightMinutes"],
+            json!(setups_domain::ResistanceShortParams::default().pivot.right_minutes)
+        );
+        let results = preflight["results"].as_array().unwrap();
+        assert_eq!(results.len(), 9);
+        for (offset, result) in results.iter().enumerate() {
+            let id = 100 + offset as i64;
+            assert_eq!(result["symbol"], format!("TEST{id}"));
+            if id == 108 {
+                assert_eq!(result["status"], "unavailable");
+            } else {
+                assert_eq!(result["coverage"]["instrumentId"], id);
+                assert_eq!(result["status"], "ready");
+                for field in ["fromUnix","toUnix","splitUnix","canonicalStart","expectedMinutes","presentMinutes","missingMinutes","verifiedMinutes","warmupExpectedMinutes","warmupPresentMinutes","signalExpectedMinutes","signalPresentMinutes","gapCount","gaps","offset","limit","checkedAt"] {
+                    assert!(!result["coverage"][field].is_null(), "missing {field} for {id}");
+                }
+            }
+        }
+        let calls = market.calls.load(Ordering::SeqCst);
+        let (created_status, created) = request(
+            &app,
+            "POST",
+            "/v1/replay-runs",
+            preflight["request"].clone(),
+        )
+        .await;
+        assert_eq!(created_status, StatusCode::ACCEPTED, "{created}");
+        assert_eq!(created["runs"].as_array().unwrap().len(), 9);
+        for run in created["runs"].as_array().unwrap() {
+            let admitted: setups_domain::ResistanceShortParams =
+                serde_json::from_value(run["params"].clone()).unwrap();
+            assert_eq!(admitted, expected);
+        }
+        assert_eq!(market.calls.load(Ordering::SeqCst), calls);
+        let (_, no_usable) = request(
+            &app,
+            "POST",
+            "/v1/replay-preflight",
+            json!({"algorithmId":"resistance_short","instruments":[instruments[0]],"fromUnix":0,"toUnix":60}),
+        )
+        .await;
+        assert_eq!(no_usable["canRun"], false);
+        assert_eq!(no_usable["results"][0]["status"], "no_usable_data");
+        assert!(no_usable["results"][0]["coverage"].is_null());
+        assert!(no_usable["results"][0]["error"].is_null());
+        eprintln!("NATIVE_PREFLIGHT_ACCEPTED max_concurrency={observed} ordered_results=9 saved_nested_params=true full_coverage=true no_usable_data_blocks=true unavailable_blocks=true launch_snapshot_accepted=true");
+    })
+    .catch_unwind()
+    .await;
     server.abort();
     let _ = server.await;
     pool.close().await;
