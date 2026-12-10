@@ -2,8 +2,9 @@
 //! represents the declared frozen source: ordered pages enumerate ALL real bars
 //! in the queried range, and next_cursor=None proves exhaustion of that range.
 //! Source failures/unknown coverage must be Err, never a successful empty page.
-//! Persist each returned page's outputs and checkpoint together. No run/cache,
-//! detector clone or full input history is retained between calls.
+//! Durable callers persist page outputs and checkpoint together. Non-resumable
+//! manual callers may instead move one bounded decoded detector between pages.
+//! Neither path retains a detector clone or full input history.
 use crate::{CancelToken, OhlcSource, OhlcSourceQuery, PAGE_LIMIT};
 use serde::{Deserialize, Serialize};
 use setups_detector::{
@@ -106,7 +107,7 @@ pub enum ResistanceReplayStop {
 
 #[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct ResistanceReplayPage {
+pub struct ResistanceReplayPage<C = ResistanceReplayCheckpoint> {
     pub stop: ResistanceReplayStop,
     pub setups: Vec<ResistanceShortSetup>,
     pub setup_bytes: usize,
@@ -119,7 +120,31 @@ pub struct ResistanceReplayPage {
     pub evaluated_export_minutes: u32,
     pub unavailable_export_minutes: u32,
     pub source_cursor: ResistanceReplayCursor,
-    pub checkpoint: ResistanceReplayCheckpoint,
+    pub checkpoint: C,
+}
+
+/// Exclusive in-process continuation for a non-resumable manual run. Not a
+/// durable checkpoint: dropping it releases the detector and all retained data.
+pub struct ResistanceReplayResident {
+    detector: ResistanceShortDetector,
+    from_unix: i64,
+    to_unix: i64,
+    observation_cutoff: i64,
+    detector_limits: ResistanceLimits,
+}
+impl ResistanceReplayResident {
+    pub fn retained_capacity_bytes(&self) -> usize {
+        self.detector.retained_capacity_bytes()
+    }
+    /// Explicit durable export still enforces the original checkpoint budget.
+    pub fn encode_checkpoint(&self) -> Result<ResistanceReplayCheckpoint, ResistanceReplayError> {
+        Ok(ResistanceReplayCheckpoint {
+            version: CHECKPOINT_VERSION, from_unix: self.from_unix, to_unix: self.to_unix,
+            observation_cutoff: self.observation_cutoff,
+            cursor: ResistanceReplayCursor { next_open_unix: self.detector.next_open_at() },
+            detector: self.detector.encode_checkpoint()?,
+        })
+    }
 }
 
 #[derive(Debug)]
@@ -165,6 +190,34 @@ pub async fn resistance_replay_page<S: OhlcSource>(
     options: ResistanceReplayOptions<'_, S>,
     limits: ResistanceReplayLimits,
 ) -> Result<ResistanceReplayPage, ResistanceReplayError> {
+    let (from_unix, to_unix, observation_cutoff) = (options.from_unix, options.to_unix, options.observation_cutoff);
+    replay_page(options, limits, None, |detector| Ok(ResistanceReplayCheckpoint {
+        version: CHECKPOINT_VERSION, from_unix, to_unix, observation_cutoff,
+        cursor: ResistanceReplayCursor { next_open_unix: detector.next_open_at() },
+        detector: detector.encode_checkpoint()?,
+    })).await
+}
+
+/// Same bounded page/guards as the durable API, without a serialize/restore
+/// roundtrip. Ownership moves into this call; errors release it automatically.
+pub async fn resistance_replay_page_resident<S: OhlcSource>(
+    options: ResistanceReplayOptions<'_, S>,
+    limits: ResistanceReplayLimits,
+    resident: Option<ResistanceReplayResident>,
+) -> Result<ResistanceReplayPage<ResistanceReplayResident>, ResistanceReplayError> {
+    let (from_unix, to_unix, observation_cutoff, detector_limits) =
+        (options.from_unix, options.to_unix, options.observation_cutoff, options.detector_limits);
+    replay_page(options, limits, resident, |detector| Ok(ResistanceReplayResident {
+        detector, from_unix, to_unix, observation_cutoff, detector_limits,
+    })).await
+}
+
+async fn replay_page<S: OhlcSource, C>(
+    options: ResistanceReplayOptions<'_, S>,
+    limits: ResistanceReplayLimits,
+    resident: Option<ResistanceReplayResident>,
+    finish: impl FnOnce(ResistanceShortDetector) -> Result<C, ResistanceReplayError>,
+) -> Result<ResistanceReplayPage<C>, ResistanceReplayError> {
     if options.from_unix >= options.to_unix {
         return Err(ResistanceReplayError::InvalidOptions(
             "empty/reversed close-time export range",
@@ -192,7 +245,18 @@ pub async fn resistance_replay_page<S: OhlcSource>(
             "export range includes unclosed minutes",
         ));
     }
-    let mut detector = if let Some(saved) = options.checkpoint {
+    let mut detector = if let Some(saved) = resident {
+        if options.checkpoint.is_some()
+            || saved.from_unix != options.from_unix || saved.to_unix != options.to_unix
+            || saved.observation_cutoff != options.observation_cutoff
+            || saved.detector_limits != options.detector_limits
+            || saved.detector.identity() != options.identity
+            || saved.detector.params() != &options.params
+            || saved.detector.bootstrap() != options.bootstrap {
+            return Err(ResistanceReplayError::IncompatibleCheckpoint);
+        }
+        saved.detector
+    } else if let Some(saved) = options.checkpoint {
         if saved.version != CHECKPOINT_VERSION
             || saved.from_unix != options.from_unix
             || saved.to_unix != options.to_unix
@@ -395,14 +459,7 @@ pub async fn resistance_replay_page<S: OhlcSource>(
     let source_cursor = ResistanceReplayCursor {
         next_open_unix: detector.next_open_at(),
     };
-    let checkpoint = ResistanceReplayCheckpoint {
-        version: CHECKPOINT_VERSION,
-        from_unix: options.from_unix,
-        to_unix: options.to_unix,
-        observation_cutoff: options.observation_cutoff,
-        cursor: source_cursor,
-        detector: detector.encode_checkpoint()?,
-    };
+    let checkpoint = finish(detector)?;
     Ok(ResistanceReplayPage {
         stop,
         setups,

@@ -1,5 +1,5 @@
 //! Actual manual native replay worker. One bounded page and one complete
-//! checkpoint live per job, released on completion/error/cancellation. Outputs
+//! decoded detector live per job, released on completion/error/cancellation. Outputs
 //! are paged into the existing run, capped by DB storage; no full candle array.
 use super::{RunOutcome, WorkerError};
 use serde::{Deserialize, Serialize};
@@ -321,7 +321,7 @@ pub async fn run_source<S: VerifiedSource>(
     }
     let identity:Option<ResistanceDetectorIdentity>=proof.canonical_start.map(|start|serde_json::from_value(json!({"consumer":format!("manual-replay/{:x}",Sha256::digest(run.cache_key().as_bytes())),"source":{
         "venue":run.instrument.exchange,"instrument":run.instrument.symbol,"source":"canonical-1m","snapshot":format!("{}/{}",proof.token.epoch,proof.token.revision),"timeframe":{"kind":"fixed","seconds":60,"alignment_offset_seconds":0},"canonical_start":start}}))).transpose()?;
-    let mut checkpoint = None;
+    let mut resident = None;
     let mut processed = 0i64;
     let mut warmup = 0i64;
     let mut evaluated = 0i64;
@@ -339,7 +339,7 @@ pub async fn run_source<S: VerifiedSource>(
                 continue;
             }
             verify(source, &proof).await.map_err(WorkerError::Source)?;
-            let page = setups_replay::resistance_replay_page(
+            let page = setups_replay::resistance_replay_page_resident(
                 ResistanceReplayOptions {
                     source,
                     identity,
@@ -351,10 +351,11 @@ pub async fn run_source<S: VerifiedSource>(
                     to_unix: run.to_unix,
                     observation_cutoff: cutoff,
                     detector_limits: Default::default(),
-                    checkpoint: checkpoint.as_ref(),
+                    checkpoint: None,
                     cancel: Some(&cancel),
                 },
                 ResistanceReplayLimits::default(),
+                resident.take(),
             )
             .await
             .map_err(|e| WorkerError::Source(e.to_string()))?;
@@ -414,7 +415,7 @@ pub async fn run_source<S: VerifiedSource>(
             if page.stop == ResistanceReplayStop::Complete {
                 break;
             }
-            checkpoint = Some(page.checkpoint);
+            resident = Some(page.checkpoint);
         }
     }
     quality["complete"] = json!(true);

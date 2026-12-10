@@ -4,7 +4,7 @@ use setups_indicators::{Fixed, Identity, ResistanceLimits, ResistanceReadiness, 
 use setups_replay::{
     ArrayOhlcSource, CancelToken, OhlcBarDto, OhlcPage, OhlcSource, OhlcSourceQuery,
     OhlcSourceResult, ResistanceReplayCheckpoint, ResistanceReplayError, ResistanceReplayLimits,
-    ResistanceReplayOptions, ResistanceReplayStop, resistance_replay_page,
+    ResistanceReplayOptions, ResistanceReplayStop, resistance_replay_page, resistance_replay_page_resident,
 };
 use std::{sync::Mutex, time::Duration};
 
@@ -51,6 +51,116 @@ fn bars(count: usize) -> Vec<OhlcBarDto> {
             }
         })
         .collect()
+}
+
+#[tokio::test]
+async fn manual_production_2938_long_history_survives_checkpoint_envelope_limit() {
+    let count = 43_200i64;
+    let data: Vec<_> = (0..count).map(|i| {
+        // Deterministic market-like HLC with distinct fractional prices, not gap fillers.
+        let close = 100 * Fixed::SCALE + i128::from(i % 173) * Fixed::SCALE / 100
+            + i128::from(i) * 123_457;
+        OhlcBarDto { open_time_unix: i * 60, close_time_unix: (i + 1) * 60,
+            high: Fixed::from_units(close + Fixed::SCALE).unwrap(),
+            low: Fixed::from_units(close - Fixed::SCALE).unwrap(),
+            close: Fixed::from_units(close).unwrap() }
+    }).collect();
+    let spike = setups_replay::ArrayCandleSource::new(data.iter().map(|b| setups_replay::CandleBarDto {
+        open_time_unix: b.open_time_unix, close: b.close.to_string(), volume: "10".into(), quote_turnover: "1000".into(),
+    }).collect());
+    let source = ArrayOhlcSource::new(data);
+    let id = identity();
+    let mut checkpoint = None;
+    let began = std::time::Instant::now();
+    let mut processed = 0;
+    let mut durations = Vec::new();
+    let mut peak_retained = 0;
+    loop {
+        let tick = std::time::Instant::now();
+        let page = resistance_replay_page_resident(ResistanceReplayOptions {
+            source: &source, identity: &id, params: serde_json::from_value(serde_json::json!({"pivot":{"leftMinutes":7200,"rightMinutes":7200,"confirmationMinutes":60},"minScore":3,"imbalance":{"timeframes":["1h","4h","1d"],"minWidthPercent":2},"divergence":{"length":14,"maxLag":3,"leftBars":1,"rightBars":1,"maxDistance":300,"minMultiplicity":1},"cooldownMinutes":60,"requireDivergence":true,"approachDistancePct":5,"divergenceTimeframes":["15m","1h"]})).unwrap(),
+            bootstrap: ResistanceBootstrap::IndependentReplay { emission_floor: 780_000 },
+            from_unix: 780_000, to_unix: (count + 1) * 60, observation_cutoff: count * 60,
+            detector_limits: ResistanceLimits::default(), checkpoint: None, cancel: None,
+        }, ResistanceReplayLimits::default(), checkpoint.take()).await;
+        let page = page.unwrap_or_else(|e| panic!("production-2938 manual replay failed: {e}"));
+        peak_retained = peak_retained.max(page.checkpoint.retained_capacity_bytes());
+        assert!(page.checkpoint.retained_capacity_bytes() < ResistanceLimits::default().max_retained_bytes);
+        durations.push(tick.elapsed());
+        processed += page.processed_minutes;
+        if processed == 13_000 { eprintln!("manual_long prefix_bars=13000 total_us={}", began.elapsed().as_micros()); }
+        let done = page.stop == ResistanceReplayStop::Complete;
+        checkpoint = Some(page.checkpoint);
+        if done { break; }
+    }
+    durations.sort();
+    eprintln!("manual_long bars={count} total_us={} page_p95_us={} peak_retained_bytes={peak_retained}", began.elapsed().as_micros(), durations[(durations.len() * 95 / 100).min(durations.len()-1)].as_micros());
+    assert_eq!(i64::from(processed), count);
+    assert!(matches!(checkpoint.unwrap().encode_checkpoint(), Err(ResistanceReplayError::Detector(setups_detector::ResistanceDetectorError::CheckpointTooLarge))));
+
+    let began = std::time::Instant::now();
+    let result = setups_replay::replay_run(setups_replay::ReplayRunOptions {
+        source: &spike, from_unix: 780_000, to_unix: (count + 1) * 60, params: None,
+        warmup_unix: Some(0), last_setup_unix: None, cancel: None,
+    }).await.unwrap();
+    eprintln!("spike_control bars={count} total_us={} processed={} warmup={}", began.elapsed().as_micros(), result.processed_minutes, result.warmup_minutes);
+}
+
+#[tokio::test]
+async fn resident_pages_match_durable_outputs_gaps_readiness_and_checkpoint_bytes() {
+    let source = ArrayOhlcSource::new(bars(60).into_iter().filter(|b| b.open_time_unix != 300).collect());
+    let id = identity();
+    let mut saved = None;
+    let mut resident = None;
+    loop {
+        let limits = ResistanceReplayLimits { max_minutes: 7, source_page_bars: 3, ..Default::default() };
+        let durable = resistance_replay_page(options(&source, &id, saved.as_ref()), limits).await.unwrap();
+        let current = resistance_replay_page_resident(options(&source, &id, None), limits, resident.take()).await
+            .unwrap_or_else(|e| panic!("resident: {e}"));
+        assert_eq!(current.stop, durable.stop);
+        assert_eq!(current.setups, durable.setups);
+        assert_eq!(current.readiness, durable.readiness);
+        assert_eq!(current.gaps, durable.gaps);
+        assert_eq!(current.source_cursor, durable.source_cursor);
+        assert_eq!(current.setup_bytes, durable.setup_bytes);
+        assert_eq!(current.processed_minutes, durable.processed_minutes);
+        assert_eq!(current.evaluated_export_minutes, durable.evaluated_export_minutes);
+        assert_eq!(current.unavailable_export_minutes, durable.unavailable_export_minutes);
+        assert_eq!(current.checkpoint.encode_checkpoint().unwrap(), durable.checkpoint);
+        let done = current.stop == ResistanceReplayStop::Complete;
+        saved = Some(durable.checkpoint);
+        resident = Some(current.checkpoint);
+        if done { break; }
+    }
+}
+
+#[tokio::test]
+async fn resident_guards_cancel_limits_and_changed_run_identity() {
+    let source = ArrayOhlcSource::new(bars(60));
+    let id = identity();
+    let limits = ResistanceReplayLimits { max_minutes: 7, source_page_bars: 3, ..Default::default() };
+    let page = resistance_replay_page_resident(options(&source, &id, None), limits, None).await.unwrap_or_else(|e| panic!("{e}"));
+    let mut changed = options(&source, &id, None);
+    changed.to_unix += 60;
+    changed.observation_cutoff += 60;
+    assert!(matches!(resistance_replay_page_resident(changed, limits, Some(page.checkpoint)).await, Err(ResistanceReplayError::IncompatibleCheckpoint)));
+    let mut tiny = options(&source, &id, None);
+    tiny.detector_limits.max_retained_bytes = 1;
+    assert!(matches!(resistance_replay_page_resident(tiny, limits, None).await, Err(ResistanceReplayError::Detector(_))));
+    let cancel = CancelToken::default();
+    cancel.cancel();
+    let mut cancelled = options(&source, &id, None);
+    cancelled.cancel = Some(&cancel);
+    let page = resistance_replay_page_resident(cancelled, limits, None).await.unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(page.stop, ResistanceReplayStop::Cancelled);
+    assert_eq!(page.processed_minutes, 0);
+    drop(page); // Same ownership release as the manual worker's cancelled return.
+    let mut no_output = options(&source, &id, None);
+    no_output.from_unix = 60;
+    no_output.bootstrap = ResistanceBootstrap::IndependentReplay { emission_floor: 60 };
+    let page = resistance_replay_page_resident(no_output, ResistanceReplayLimits { max_setups: 0, ..limits }, None).await.unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(page.stop, ResistanceReplayStop::OutputLimit);
+    assert_eq!(page.processed_minutes, 0);
 }
 fn options<'a, S>(
     source: &'a S,
