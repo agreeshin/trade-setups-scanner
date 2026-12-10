@@ -311,6 +311,46 @@ async fn compact_lane(
     }
     let (_,setups,_,_)=counts(pool).await;assert_eq!(setups,total_setups as i64);
     assert_eq!(source.0.lock().unwrap().reads.len(),if resident_mode && timing.is_none() {11} else {10});
+    if std::env::var_os("FIXED_TOAST_PROBE").is_some() {
+        assert!(timing.is_none());
+        probe_toast(pool, run.head.as_ref().unwrap(), &run.checkpoint).await;
+    }
+}
+
+async fn probe_toast(pool: &PgPool, head: &state::Head, payload: &[u8]) {
+    let default: String = sqlx::query_scalar("show default_toast_compression").fetch_one(pool).await.unwrap();
+    assert_eq!(default, "pglz");
+    assert_eq!(digest(payload), head.checksum);
+    let mut conn = pool.acquire().await.unwrap();
+    for (mode, ddl) in [
+        ("pglz", None),
+        ("lz4", Some("alter table resistance_live_states alter column payload set compression lz4")),
+        ("external", Some("alter table resistance_live_states alter column payload set storage external")),
+    ] {
+        if let Some(ddl) = ddl { sqlx::query(ddl).execute(&mut *conn).await.unwrap(); }
+        for sample in 0..6 {
+            let mut tx = conn.begin().await.unwrap();
+            let started = std::time::Instant::now();
+            let size: i32 = sqlx::query_scalar("select octet_length($1::bytea)")
+                .bind(payload).fetch_one(&mut *tx).await.unwrap();
+            let transfer_us = started.elapsed().as_micros();
+            assert_eq!(size as usize, payload.len());
+            let started = std::time::Instant::now();
+            let plan: serde_json::Value = sqlx::query_scalar("explain (analyze, buffers, wal, format json) update resistance_live_states set sequence=$2,next_open_unix=$3,checksum=$4,payload=$5,updated_at=clock_timestamp() where id=$1 returning id,identity_hash,sequence,next_open_unix,checksum")
+                .bind(head.id).bind(head.sequence + 1).bind(head.next_open_unix).bind(&head.checksum)
+                .bind(payload).fetch_one(&mut *tx).await.unwrap();
+            let client_us = started.elapsed().as_micros();
+            let profile = &plan[0];
+            let server_ms = profile["Execution Time"].as_f64().unwrap();
+            let wal_bytes = profile["Plan"]["WAL Bytes"].as_u64().unwrap();
+            let (stored_bytes, compression, checksum): (i32, Option<String>, String) = sqlx::query_as("select pg_column_size(payload), pg_column_compression(payload), encode(sha256(payload),'hex') from resistance_live_states where id=$1")
+                .bind(head.id).fetch_one(&mut *tx).await.unwrap();
+            assert_eq!(compression.as_deref(), (mode != "external").then_some(mode));
+            assert_eq!(checksum, head.checksum);
+            tx.rollback().await.unwrap();
+            eprintln!("TOAST_PROBE mode={mode} sample={sample} transfer_us={transfer_us} client_us={client_us} server_ms={server_ms} wal_bytes={wal_bytes} stored_bytes={stored_bytes}");
+        }
+    }
 }
 
 // Test-only hot-page adapter, using the same checked replay and source proofs.
