@@ -141,6 +141,15 @@ async fn pending(
     item: &CatalogInstrument,
     cutoff: i64,
 ) -> (store::Record, Prepared, SourceProof) {
+    pending_with_codec(pool, source, item, cutoff, false).await
+}
+async fn pending_with_codec(
+    pool: &PgPool,
+    source: &Fixture,
+    item: &CatalogInstrument,
+    cutoff: i64,
+    compact: bool,
+) -> (store::Record, Prepared, SourceProof) {
     let record = record(pool).await;
     let mut tx = pool.begin().await.unwrap();
     let snapshot = fixed::read_fence_in(&mut tx, "bybit/linear/TEST")
@@ -163,10 +172,12 @@ async fn pending(
         serde_json::from_value(record.progress.clone().unwrap()).unwrap(),
     )
     .unwrap();
-    let Preparation::Page(prepared) = run
-        .prepare(source, cutoff, "Native controller", None)
-        .await
-        .unwrap()
+    let result = if compact {
+        run.prepare_compact(source, cutoff, "Native controller", None).await
+    } else {
+        run.prepare(source, cutoff, "Native controller", None).await
+    };
+    let Preparation::Page(prepared) = result.unwrap()
     else {
         panic!("expected a page");
     };
@@ -301,6 +312,57 @@ async fn native_fixed_controller_durable_progress_fairness_restart_rollover_and_
         tx.rollback().await.unwrap();assert_eq!(counts(&pool).await,before,"controller/ref CAS failure rolls back checkpoint and both queues");
         let cancelled=CancelToken::new();cancelled.cancel();
         assert!(matches!(step(&pool,&source,&instrument,origin+80*60,Some(&cancelled)).await,Err(Error::Cancelled)));
+        // The real controller store owns progress and the state reference. This
+        // opt-in transition must commit both queues with that same successor.
+        let predecessor=store::load_state(&pool,&record).await.unwrap().unwrap();
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&predecessor.payload).unwrap()["format_version"],1);
+        let mut reference=ResistanceShortDetector::from_checkpoint(&predecessor.payload,&predecessor.identity.detector,predecessor.identity.params.clone(),predecessor.identity.bootstrap,Default::default()).unwrap();
+        let mut expected=Vec::new();
+        for minute in 75..80 {
+            let input=serde_json::from_value(json!({"high":"100","low":"100","close":"100"})).unwrap();
+            if let Some(setup)=reference.push(origin+minute*60,Some(input),origin+80*60).unwrap().setup {expected.push(setup);}
+        }
+        assert_eq!(expected.len(),1,"short deterministic fixture must exercise nonempty publication");
+        let (compact_record,compact,proof)=pending_with_codec(&pool,&source,&instrument,origin+80*60,true).await;
+        assert_eq!(compact_record.stamp,record.stamp);
+        assert_eq!(compact.setups(),expected);
+        let before=counts(&pool).await;
+        let mut tx=pool.begin().await.unwrap();
+        let tentative=compact.persist_in(&mut tx,&proof,Default::default(),None).await.unwrap().unwrap();
+        assert!(store::save_in(&mut tx,"bybit/linear/TEST",&compact_record.stamp,&compact_record.admission,compact.identity(),&serde_json::to_value(&tentative).unwrap()).await.unwrap());
+        let transactional:(i64,i64,i64)=sqlx::query_as("select (select count(*) from live_setups where algorithm_id='resistance_short' and adaptive_slot_id is null),(select count(*) from adaptive_notification_outbox),(select count(*) from telegram_delivery_outbox)")
+            .fetch_one(&mut *tx).await.unwrap();
+        assert_eq!(transactional,(before.2+1,before.3+1,before.4+1));
+        tx.rollback().await.unwrap();
+        assert_eq!(counts(&pool).await,before,"rollback has zero setup/outbox/state/reference delta");
+        let rolled_back=store::load(&pool,"bybit/linear/TEST").await.unwrap().unwrap();
+        assert_eq!(rolled_back.stamp,compact_record.stamp);assert_eq!(rolled_back.progress,compact_record.progress);
+        let unchanged=store::load_state(&pool,&rolled_back).await.unwrap().unwrap();
+        assert_eq!(unchanged.head,predecessor.head);assert_eq!(unchanged.payload,predecessor.payload);
+        let proof=compact.revalidate(&source,None).await.unwrap();
+        let mut tx=pool.begin().await.unwrap();
+        let committed=compact.persist_in(&mut tx,&proof,Default::default(),None).await.unwrap().unwrap();
+        assert!(store::save_in(&mut tx,"bybit/linear/TEST",&compact_record.stamp,&compact_record.admission,compact.identity(),&serde_json::to_value(&committed).unwrap()).await.unwrap());
+        tx.commit().await.unwrap();
+        assert_eq!(committed.head.id,predecessor.head.id);assert_eq!(committed.head.sequence,predecessor.head.sequence+1);
+        assert_eq!(committed.head.next_open_unix,origin+80*60);
+        assert_eq!(counts(&pool).await,(before.0,before.1,before.2+1,before.3+1,before.4+1));
+        let loaded=store::load(&pool,"bybit/linear/TEST").await.unwrap().unwrap();
+        assert_eq!(loaded.stamp.head,Some(committed.head.clone()));assert_eq!(loaded.progress,Some(serde_json::to_value(&committed).unwrap()));
+        let saved=store::load_state(&pool,&loaded).await.unwrap().unwrap();
+        assert_eq!(saved.head,committed.head);assert_eq!(saved.identity,predecessor.identity);
+        assert_eq!(saved.payload,reference.encode_compact_checkpoint().unwrap());
+        assert_eq!(&saved.payload[..8],b"RSDETCHK");assert_eq!(u16::from_le_bytes(saved.payload[8..10].try_into().unwrap()),2);
+        let mut tx=pool.begin().await.unwrap();let snapshot=fixed::read_fence_in(&mut tx,"bybit/linear/TEST").await.unwrap().unwrap();tx.commit().await.unwrap();
+        let admission=super::super::Admission::from_snapshot_at(snapshot,instrument.id,super::instrument(&instrument),loaded.admission.bootstrap.emission_floor(),loaded.admission.reconstruction_cutoff).unwrap();
+        let restored=Run::restore(admission,saved,serde_json::from_value(loaded.progress.clone().unwrap()).unwrap()).unwrap();
+        assert_eq!(restored.cursor(),reference.next_open_at());
+        let mut tx=pool.begin().await.unwrap();assert!(compact.persist_in(&mut tx,&proof,Default::default(),None).await.unwrap().is_none());
+        assert!(!store::save_in(&mut tx,"bybit/linear/TEST",&compact_record.stamp,&compact_record.admission,compact.identity(),&serde_json::to_value(&committed).unwrap()).await.unwrap());
+        tx.rollback().await.unwrap();
+        assert_eq!(counts(&pool).await,(before.0,before.1,before.2+1,before.3+1,before.4+1));
+        assert_eq!(store::load(&pool,"bybit/linear/TEST").await.unwrap().unwrap().stamp,loaded.stamp);
+        eprintln!("FIXED_COMPACT_CONTROLLER_ATOMIC format=1->2 same_row=true sequence={}->{} cursor={} emitted=1 push_delta=1 telegram_delta=1 rollback_zero_delta=true stale_state_and_progress_fenced=true",predecessor.head.sequence,committed.head.sequence,committed.head.next_open_unix);
         assert_eq!(setups_db::settings_get(&pool,"live-checkpoint:1").await.unwrap(),Some(legacy));
         assert!(source.0.lock().unwrap().reads.len()<128);
     }).catch_unwind().await;
