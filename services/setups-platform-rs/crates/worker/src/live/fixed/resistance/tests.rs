@@ -154,6 +154,54 @@ async fn counts(pool: &PgPool) -> (i64, i64, i64, i64) {
     sqlx::query_as("select (select count(*) from resistance_live_states),(select count(*) from live_setups where algorithm_id='resistance_short'),(select count(*) from adaptive_notification_outbox),(select count(*) from telegram_delivery_outbox)")
         .fetch_one(pool).await.unwrap()
 }
+
+async fn compact_next_pages(pool: &PgPool) {
+    let input=std::fs::read(std::env::var("RESISTANCE_REAL_BARS").expect("saved fixture required")).unwrap();
+    assert_eq!(digest(&input),"64b5ebf8b341007eac0b60a51c3b31371a983ca50871e80dab789e1291aa6761");
+    let rows:Vec<(i64,String,String,String,String)>=serde_json::from_slice(&input).unwrap();
+    let params:ResistanceShortParams=serde_json::from_value(json!({"pivot":{"leftMinutes":7200,"rightMinutes":7200,"confirmationMinutes":60},"minScore":3,"imbalance":{"timeframes":["1h","4h","1d"],"minWidthPercent":2},"divergence":{"length":14,"maxLag":3,"leftBars":1,"rightBars":1,"maxDistance":300,"minMultiplicity":1},"cooldownMinutes":60,"requireDivergence":true,"approachDistancePct":5,"divergenceTimeframes":["15m","1h"]})).unwrap();
+    setups_db::settings_set(pool,"live",&json!({"enabled":true})).await.unwrap();
+    setups_db::settings_set(pool,"algorithm:resistance_short",&json!({"enabled":true,"params":params})).await.unwrap();
+    let origin=rows[0].0;let floor=rows[20000].0;
+    let source=Source::new(origin);
+    { let mut feed=source.0.lock().unwrap();feed.bars=rows[..20002].iter().map(|r|serde_json::from_value(json!({"openTimeUnix":r.0,"closeTimeUnix":r.0+60,"high":r.1,"low":r.2,"close":r.3})).unwrap()).collect(); }
+    let captured=capture_source(&source,1,&instrument(),floor,None).await.unwrap();
+    let control=fixed::read_control(pool).await.unwrap();let mut tx=pool.begin().await.unwrap();
+    let fence=fixed::bind_source_in(&mut tx,&control,"bybit/linear/TEST",None,&captured).await.unwrap().unwrap();
+    let snapshot=fixed::Snapshot{control,source:captured,fence};tx.commit().await.unwrap();
+    let admitted=admission(&snapshot,floor);
+    let mut reference=ResistanceShortDetector::new(admitted.identity.clone(),admitted.params.clone(),admitted.bootstrap,Default::default()).unwrap();
+    let hlc=|r:&(i64,String,String,String,String)|serde_json::from_value(json!({"high":r.1,"low":r.2,"close":r.3})).unwrap();
+    for r in &rows[..20000] {reference.push(r.0,Some(hlc(r)),r.0+60).unwrap();}
+    assert!(matches!(reference.encode_checkpoint(),Err(setups_detector::ResistanceDetectorError::CheckpointTooLarge)));
+    let initial=state::PreparedState::capture_compact("admin".into(),"bybit/linear/TEST".into(),state::Scope::Fixed{generation:snapshot.fence.generation},&reference).unwrap();
+    let mut tx=pool.begin().await.unwrap();
+    let head=state::compare_and_swap_in(&mut tx,&initial,None,Default::default()).await.unwrap().unwrap();
+    let progress=Progress{version:1,fence:snapshot.fence.clone(),bootstrap:reference.bootstrap(),head:head.clone(),read_token:TailReadToken{epoch:"adapter-fixture".into(),revision:"0".into()}};
+    save_progress(&mut tx,&progress).await;tx.commit().await.unwrap();
+    let mut run=restart(pool,&snapshot,initial.identity()).await;
+    let mut total_setups=0;
+    for (n,row) in rows[20000..20002].iter().enumerate() {
+        let expected=reference.push(row.0,Some(hlc(row)),row.0+60).unwrap();
+        let tick=std::time::Instant::now();
+        let Preparation::Page(prepared)=run.prepare_compact(&source,row.0+60,"Compact fixed fixture",None).await.unwrap() else {panic!("next page required")};
+        assert_eq!(prepared.range(),(row.0,row.0+60));
+        assert_eq!(prepared.setups(),expected.setup.as_slice());
+        total_setups+=prepared.setups().len();
+        assert_eq!(prepared.state.bytes(),reference.encode_compact_checkpoint().unwrap());
+        let proof=prepared.revalidate(&source,None).await.unwrap();
+        let mut tx=pool.begin().await.unwrap();
+        let progress=prepared.persist_in(&mut tx,&proof,Default::default(),None).await.unwrap().unwrap();
+        save_progress(&mut tx,&progress).await;tx.commit().await.unwrap();
+        assert_eq!(progress.head.id,head.id);assert_eq!(progress.head.sequence,n as i64+2);
+        let mut stale=pool.begin().await.unwrap();assert!(prepared.persist_in(&mut stale,&proof,Default::default(),None).await.unwrap().is_none());stale.rollback().await.unwrap();
+        run=restart(pool,&snapshot,initial.identity()).await;
+        assert_eq!(run.cursor(),reference.next_open_at());assert_eq!(run.checkpoint,reference.encode_compact_checkpoint().unwrap());
+        eprintln!("COMPACT_FIXED_PAGE saved_prefix=20000 page={} bytes={} sequence={} cursor={} roundtrip_us={} setups={}",n+1,run.checkpoint.len(),progress.head.sequence,run.cursor(),tick.elapsed().as_micros(),prepared.setups().len());
+    }
+    let (_,setups,_,_)=counts(pool).await;assert_eq!(setups,total_setups as i64);
+    assert_eq!(source.0.lock().unwrap().reads.len(),2);
+}
 async fn save_progress(tx: &mut Transaction<'_, Postgres>, progress: &Progress) {
     // Fixture controller store only. Production metadata ownership remains an
     // explicit integration dependency, not a new hidden settings namespace.
@@ -178,6 +226,16 @@ async fn restart(pool: &PgPool, snapshot: &fixed::Snapshot, identity: &state::Id
 
 #[tokio::test]
 async fn inactive_native_fixed_adapter_canonical_atomic_restart_gap_and_fence() {
+    fixed_sql_fixture(false).await;
+}
+
+#[tokio::test]
+#[ignore = "requires isolated TEST_DATABASE_URL and saved RESISTANCE_REAL_BARS"]
+async fn compact_fixed_prepare_large_next_pages_persist_reload_and_match() {
+    fixed_sql_fixture(true).await;
+}
+
+async fn fixed_sql_fixture(compact: bool) {
     let url = std::env::var("TEST_DATABASE_URL")
         .expect("isolated TEST_DATABASE_URL required for this focused acceptance test");
     let options: PgConnectOptions = url.parse().unwrap();
@@ -212,6 +270,7 @@ async fn inactive_native_fixed_adapter_canonical_atomic_restart_gap_and_fence() 
         setups_db::migrate::ensure_migrations(&pool).await.unwrap();
         sqlx::query("create table adapter_progress(id integer primary key,value jsonb not null check(octet_length(value::text)<=4096))")
             .execute(&pool).await.unwrap();
+        if compact { compact_next_pages(&pool).await; return; }
         let params:ResistanceShortParams=serde_json::from_value(json!({"approachDistancePct":100,"minScore":1,"cooldownMinutes":5,
             "requireDivergence":false,"pivot":{"leftMinutes":1,"rightMinutes":1,"confirmationMinutes":1},
             "imbalance":{"timeframes":["15m"],"minWidthPercent":10000}})).unwrap();
@@ -236,6 +295,7 @@ async fn inactive_native_fixed_adapter_canonical_atomic_restart_gap_and_fence() 
             let Preparation::Page(prepared)=run.prepare(&source,cutoff,"Native fixed",None).await.unwrap() else {panic!("expected progress");};
             assert!(prepared.range().1-prepared.range().0<=3*60);
             assert!(prepared.state.bytes().len()<=state::MAX_CHECKPOINT_BYTES);
+            assert_eq!(serde_json::from_slice::<serde_json::Value>(prepared.state.bytes()).unwrap()["format_version"],1);
             assert!(prepared.setups().len()<=32);
             assert!(prepared.setups().iter().all(|raw|raw.close_time_unix>=floor && raw.close_time_unix<=cutoff));
             emitted.extend_from_slice(prepared.setups());

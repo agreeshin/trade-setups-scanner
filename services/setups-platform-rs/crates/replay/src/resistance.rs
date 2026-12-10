@@ -133,6 +133,9 @@ pub struct ResistanceReplayResident {
     detector_limits: ResistanceLimits,
 }
 impl ResistanceReplayResident {
+    pub fn into_detector(self) -> ResistanceShortDetector {
+        self.detector
+    }
     pub fn retained_capacity_bytes(&self) -> usize {
         self.detector.retained_capacity_bytes()
     }

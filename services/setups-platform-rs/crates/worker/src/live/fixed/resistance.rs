@@ -481,6 +481,22 @@ impl Run {
         external_name: &str,
         cancel: Option<&CancelToken>,
     ) -> Result<Preparation, Error> {
+        self.prepare_with_codec(source, cutoff, external_name, cancel, false).await
+    }
+    /// Explicit opt-in; existing controller calls continue writing format1.
+    pub async fn prepare_compact<S: VerifiedSource>(
+        self,
+        source: &S,
+        cutoff: i64,
+        external_name: &str,
+        cancel: Option<&CancelToken>,
+    ) -> Result<Preparation, Error> {
+        self.prepare_with_codec(source, cutoff, external_name, cancel, true).await
+    }
+    async fn prepare_with_codec<S: VerifiedSource>(
+        self, source: &S, cutoff: i64, external_name: &str,
+        cancel: Option<&CancelToken>, compact: bool,
+    ) -> Result<Preparation, Error> {
         cancelled(cancel)?;
         let floor = self.admission.bootstrap.emission_floor();
         let reconstruction = self.admission.reconstruction_cutoff;
@@ -519,7 +535,7 @@ impl Run {
             },
             detector: self.checkpoint,
         };
-        let page = setups_replay::resistance_replay_page(
+        let page = setups_replay::resistance_replay_page_resident(
             ResistanceReplayOptions {
                 source,
                 identity: &self.admission.identity,
@@ -539,6 +555,7 @@ impl Run {
                 max_output_bytes: 128 * 1024,
                 source_timeout: Duration::from_secs(2),
             },
+            None,
         )
         .await?;
         drop(saved);
@@ -557,14 +574,9 @@ impl Run {
                 cancel,
             )
             .await?;
-        let detector = ResistanceShortDetector::from_checkpoint(
-            &page.checkpoint.detector,
-            &self.admission.identity,
-            self.admission.params.clone(),
-            self.admission.bootstrap,
-            Default::default(),
-        )?;
-        let state = state::PreparedState::capture(
+        let detector = page.checkpoint.into_detector();
+        let capture = if compact { state::PreparedState::capture_compact } else { state::PreparedState::capture };
+        let state = capture(
             "admin".into(),
             self.admission.fence.instrument_key.clone(),
             state::Scope::Fixed {
