@@ -117,24 +117,25 @@ impl PreparedState {
         detector: &ResistanceShortDetector,
     ) -> Result<Self, Error> {
         let payload = detector.encode_checkpoint().map_err(Error::Detector)?;
-        // Read only codec metadata; unknown core/evidence fields are skipped,
-        // not materialized as JSON arrays. Native format1 bytes remain unchanged.
-        #[derive(Deserialize)]
-        struct Envelope {
-            format_version: u16,
-            payload: String,
-        }
-        #[derive(Deserialize)]
-        struct Metadata {
-            limits: Value,
-        }
-        let envelope: Envelope =
-            serde_json::from_slice(&payload).map_err(|_| Error::CorruptState)?;
-        if envelope.format_version != 1 {
-            return Err(Error::Invalid("codec_version"));
-        }
-        let metadata: Metadata =
-            serde_json::from_str(&envelope.payload).map_err(|_| Error::CorruptState)?;
+        Self::capture_payload(owner_id, instrument_key, scope, detector, payload)
+    }
+    /// Explicit storage opt-in only; does not change runtime writer selection.
+    pub fn capture_compact(
+        owner_id: String,
+        instrument_key: String,
+        scope: Scope,
+        detector: &ResistanceShortDetector,
+    ) -> Result<Self, Error> {
+        let payload = detector.encode_compact_checkpoint().map_err(Error::Detector)?;
+        Self::capture_payload(owner_id, instrument_key, scope, detector, payload)
+    }
+    fn capture_payload(
+        owner_id: String,
+        instrument_key: String,
+        scope: Scope,
+        detector: &ResistanceShortDetector,
+        payload: Vec<u8>,
+    ) -> Result<Self, Error> {
         let identity = Identity {
             owner_id,
             instrument_key,
@@ -143,7 +144,7 @@ impl PreparedState {
             detector: detector.identity().clone(),
             params: detector.params().clone(),
             bootstrap: detector.bootstrap(),
-            codec_limits: metadata.limits,
+            codec_limits: serde_json::to_value(detector.limits()).map_err(|_| Error::CorruptState)?,
         };
         identity_document(&identity)?;
         let next_open_unix = detector.next_open_at();

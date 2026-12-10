@@ -156,6 +156,76 @@ fn resistance_identity_and_codec_are_explicit_and_bounded() {
 }
 
 #[tokio::test]
+#[ignore = "requires explicit local TEST_DATABASE_URL ending _test with CREATEDB"]
+async fn compact_capture_upgrades_same_fixed_and_adaptive_rows_with_fenced_signal_parity() {
+    std::env::var("TEST_DATABASE_URL").expect("explicit isolated database required");
+    isolated(|pool| async move {
+        let scopes = [Scope::Fixed { generation: 1 }, Scope::Adaptive { profile_id: 7, generation_id: 1 }];
+        let mut heads = Vec::new();
+        for scope in scopes {
+            let seed = detector("compact-bridge", "source-1");
+            let params:ResistanceShortParams=serde_json::from_value(json!({"approachDistancePct":3,"minScore":2,"cooldownMinutes":5,
+                "requireDivergence":false,"pivot":{"leftMinutes":1,"rightMinutes":1,"confirmationMinutes":1},
+                "imbalance":{"timeframes":["15m"],"minWidthPercent":10000}})).unwrap();
+            let bootstrap=ResistanceBootstrap::CausalWarmup {emission_floor:2700};
+            let mut codec_limits=seed.limits();
+            codec_limits.max_retained_bytes-=1024;
+            let mut run=ResistanceShortDetector::new(seed.identity().clone(),params,bootstrap,codec_limits).unwrap();
+            let input=|minute:i64| {
+                let (h,l,c)=match minute {0=>(80,70,75),1=>(100,1,80),_=>(99,50,if minute%2==0{99}else{98})};
+                serde_json::from_value(json!({"high":h.to_string(),"low":l.to_string(),"close":c.to_string()})).unwrap()
+            };
+            for i in 0..44 {run.push(i*60,Some(input(i)),(i+1)*60).unwrap();}
+            let first=PreparedState::capture("owner".into(),"bybit/linear/TEST".into(),scope.clone(),&run).unwrap();
+            assert_eq!(first.bytes(),run.encode_checkpoint().unwrap());
+            // Same legacy metadata representation, without parsing compact bytes as JSON.
+            let envelope:Value=serde_json::from_slice(first.bytes()).unwrap();
+            let legacy:Value=serde_json::from_str(envelope["payload"].as_str().unwrap()).unwrap();
+            assert_eq!(first.identity().codec_limits,legacy["limits"]);
+            let head1=compare_and_swap(&pool,&first,None,Limits::default()).await.unwrap().unwrap();
+            let stored=load(&pool,first.identity()).await.unwrap().unwrap();
+            let restore=|stored:&StoredState| ResistanceShortDetector::from_checkpoint(&stored.payload,&stored.identity.detector,
+                stored.identity.params.clone(),stored.identity.bootstrap,serde_json::from_value(stored.identity.codec_limits.clone()).unwrap()).unwrap();
+            let mut resumed=restore(&stored);
+            let expected=run.push(44*60,Some(input(44)),45*60).unwrap();
+            assert!(expected.setup.is_some(),"fixture must emit before compact storage");
+            assert_eq!(resumed.push(44*60,Some(input(44)),45*60).unwrap(),expected);
+            let second=PreparedState::capture_compact("owner".into(),"bybit/linear/TEST".into(),scope.clone(),&resumed).unwrap();
+            assert_eq!(second.identity(),first.identity());
+            assert_eq!(second.bytes(),resumed.encode_compact_checkpoint().unwrap());
+            let head2=compare_and_swap(&pool,&second,Some(&head1),Limits::default()).await.unwrap().unwrap();
+            assert_eq!(head2.id,head1.id);assert_eq!(head2.identity_hash,head1.identity_hash);
+            assert_eq!(head2.sequence,head1.sequence+1);assert!(head2.next_open_unix>head1.next_open_unix);
+            assert!(compare_and_swap(&pool,&second,Some(&head1),Limits::default()).await.unwrap().is_none());
+            assert!(compare_and_swap(&pool,&first,Some(&head1),Limits::default()).await.unwrap().is_none());
+            let stored=load(&pool,first.identity()).await.unwrap().unwrap();
+            assert_eq!(stored.head,head2);assert_eq!(stored.payload,second.bytes());
+            resumed=restore(&stored);
+            let mut emitted=Vec::new();
+            for i in 45..60 {
+                let expected=run.push(i*60,Some(input(i)),(i+1)*60).unwrap();
+                let actual=resumed.push(i*60,Some(input(i)),(i+1)*60).unwrap();
+                assert_eq!(actual,expected);if actual.setup.is_some(){emitted.push((i+1)*60);}
+            }
+            assert_eq!(emitted,vec![3000,3300,3600]);
+            assert_eq!(resumed.encode_compact_checkpoint().unwrap(),run.encode_compact_checkpoint().unwrap());
+            let third=PreparedState::capture_compact("owner".into(),"bybit/linear/TEST".into(),scope.clone(),&resumed).unwrap();
+            let head3=compare_and_swap(&pool,&third,Some(&head2),Limits::default()).await.unwrap().unwrap();
+            assert_eq!(head3.id,head1.id);assert_eq!(head3.sequence,3);assert_eq!(head3.next_open_unix,3600);
+            let other_scope=match scope {Scope::Fixed{..}=>Scope::Adaptive{profile_id:7,generation_id:1},Scope::Adaptive{..}=>Scope::Fixed{generation:1}};
+            let crossed=PreparedState::capture_compact("owner".into(),"bybit/linear/TEST".into(),other_scope,&resumed).unwrap();
+            assert!(matches!(compare_and_swap(&pool,&crossed,Some(&head3),Limits::default()).await,Err(Error::IdentityMismatch)));
+            let format:i16=sqlx::query_scalar("select format_version from resistance_live_states where id=$1").bind(head3.id).fetch_one(&pool).await.unwrap();
+            assert_eq!(format,1,"storage format/identity must not migrate with codec bytes");
+            eprintln!("COMPACT_DB_BRIDGE scope={scope:?} same_id=true sequence=1,2,3 cursor=2640,2700,3600 emitted_after_restore={emitted:?} v1_bytes={} v2_bytes={} stale_fenced=true cross_scope_rejected=true",first.bytes().len(),second.bytes().len());
+            heads.push(head3);
+        }
+        assert_ne!(heads[0].id,heads[1].id);assert_ne!(heads[0].identity_hash,heads[1].identity_hash);
+        let count:i64=sqlx::query_scalar("select count(*) from resistance_live_states").fetch_one(&pool).await.unwrap();assert_eq!(count,2);
+    }).await;
+}
+
+#[tokio::test]
 async fn resistance_native_large_checkpoint_and_exact_successor_reconciliation() {
     isolated(|pool| async move {
         let mut run = detector("large", "source-1");

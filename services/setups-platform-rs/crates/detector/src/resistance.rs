@@ -427,6 +427,9 @@ impl ResistanceShortDetector {
     pub fn bootstrap(&self) -> ResistanceBootstrap {
         self.consumer.bootstrap()
     }
+    pub fn limits(&self) -> ResistanceLimits {
+        self.limits
+    }
     pub fn next_open_at(&self) -> i64 {
         self.core.next_open_at()
     }
