@@ -23,6 +23,77 @@ const MAX_INPUT_BYTES: usize = 64 * 1024 * 1024;
 const MAX_INSTRUMENT_OUTPUT: usize = 8 * 1024 * 1024;
 const JOB_SECONDS: u64 = 600;
 const MAX_JOB_SECONDS: u64 = 3600;
+const SLOW_STAGE_MS: u128 = 2_000;
+
+#[derive(Default, Clone, Copy)]
+struct InstrumentTimings {
+    progress_ms: u128,
+    read_ms: u128,
+    replay_ms: u128,
+    evaluate_ms: u128,
+    append_ms: u128,
+    pages: usize,
+    retries: usize,
+    max_page_ms: u128,
+    max_replay_ms: u128,
+    max_evaluate_ms: u128,
+    max_append_ms: u128,
+}
+
+impl std::ops::AddAssign for InstrumentTimings {
+    fn add_assign(&mut self, other: Self) {
+        self.progress_ms += other.progress_ms;
+        self.read_ms += other.read_ms;
+        self.replay_ms += other.replay_ms;
+        self.evaluate_ms += other.evaluate_ms;
+        self.append_ms += other.append_ms;
+        self.pages += other.pages;
+        self.retries += other.retries;
+        self.max_page_ms = self.max_page_ms.max(other.max_page_ms);
+        self.max_replay_ms = self.max_replay_ms.max(other.max_replay_ms);
+        self.max_evaluate_ms = self.max_evaluate_ms.max(other.max_evaluate_ms);
+        self.max_append_ms = self.max_append_ms.max(other.max_append_ms);
+    }
+}
+
+fn slow_stage(
+    job: &Job,
+    index: usize,
+    stage: &str,
+    started: std::time::Instant,
+) -> u128 {
+    let elapsed_ms = started.elapsed().as_millis();
+    if elapsed_ms >= SLOW_STAGE_MS {
+        eprintln!(
+            "study_actual event=stage_timing outcome=finished study_id={} revision={} instrument_index={index} stage={stage} duration_ms={elapsed_ms}",
+            job.study, job.revision
+        );
+    }
+    elapsed_ms
+}
+
+async fn observe_stage<F: Future>(
+    job: &Job,
+    index: usize,
+    stage: &'static str,
+    operation: F,
+) -> (F::Output, u128) {
+    let started = std::time::Instant::now();
+    tokio::pin!(operation);
+    let slow = tokio::time::sleep(Duration::from_millis(SLOW_STAGE_MS as u64));
+    tokio::pin!(slow);
+    let result = tokio::select! {
+        result = &mut operation => result,
+        _ = &mut slow => {
+            eprintln!(
+                "study_actual event=stage_timing outcome=pending study_id={} revision={} instrument_index={index} stage={stage} duration_ms={SLOW_STAGE_MS}",
+                job.study, job.revision
+            );
+            operation.await
+        }
+    };
+    (result, slow_stage(job, index, stage, started))
+}
 
 fn job_seconds(source: &Value, cutoff: i64) -> u64 {
     // Older revisions keep their original deadline policy. Longer new replay
@@ -356,27 +427,40 @@ pub async fn start_actual_runtime(
 }
 
 async fn candles(
+    job: &Job,
+    index: usize,
     client: &MarketDataClient,
     instrument: i64,
     from: i64,
     cutoff: i64,
-) -> Result<(Vec<CandleDto>, String), &'static str> {
+) -> Result<(Vec<CandleDto>, String, InstrumentTimings), &'static str> {
     let mut rows = Vec::new();
     let mut after = None;
     let mut bytes = 0;
     let mut hash = Sha256::new();
+    let mut timings = InstrumentTimings::default();
     for _ in 0..512 {
-        let page = candle_page(
-            client,
-            &CandlesQuery {
-                instrument_id: instrument,
-                from_unix: from,
-                to_unix: cutoff,
-                after_unix: after,
-                limit: Some(5000),
-            },
+        let (page, page_ms) = observe_stage(
+            job,
+            index,
+            "market_data_page",
+            candle_page(
+                client,
+                &CandlesQuery {
+                    instrument_id: instrument,
+                    from_unix: from,
+                    to_unix: cutoff,
+                    after_unix: after,
+                    limit: Some(5000),
+                },
+                &mut timings,
+            ),
         )
-        .await?;
+        .await;
+        let page = page?;
+        timings.read_ms += page_ms;
+        timings.max_page_ms = timings.max_page_ms.max(page_ms);
+        timings.pages += 1;
         if page.candles.is_empty() && page.next_cursor_unix.is_some() {
             return Err("study_actual_pagination_incomplete");
         }
@@ -398,7 +482,7 @@ async fn candles(
             rows.push(row);
         }
         match page.next_cursor_unix {
-            None => return Ok((rows, format!("{:x}", hash.finalize()))),
+            None => return Ok((rows, format!("{:x}", hash.finalize()), timings)),
             Some(cursor) if Some(cursor) == after => {}
             _ => return Err("study_actual_pagination_incomplete"),
         }
@@ -429,11 +513,19 @@ fn market_retry_delay(attempt: usize) -> Duration {
 async fn candle_page(
     client: &MarketDataClient,
     query: &CandlesQuery,
+    timings: &mut InstrumentTimings,
 ) -> Result<CandlesResponse, &'static str> {
-    market_request(|| client.candles(query, Duration::from_secs(30))).await
+    market_request(
+        || client.candles(query, Duration::from_secs(30)),
+        Some(timings),
+    )
+    .await
 }
 
-async fn market_request<T, F, Fut>(mut request: F) -> Result<T, &'static str>
+async fn market_request<T, F, Fut>(
+    mut request: F,
+    mut timings: Option<&mut InstrumentTimings>,
+) -> Result<T, &'static str>
 where
     F: FnMut() -> Fut,
     Fut: Future<Output = Result<T, MdClientError>>,
@@ -442,6 +534,9 @@ where
         match request().await {
             Ok(page) => {
                 if attempt > 0 {
+                    if let Some(timings) = timings.as_deref_mut() {
+                        timings.retries += attempt;
+                    }
                     eprintln!("study_actual event=market_data_request_recovered retries={attempt}");
                 }
                 return Ok(page);
@@ -530,7 +625,7 @@ mod request_tests {
             "not ready",
         )
         .await;
-        let page = candle_page(&client, &query()).await.unwrap();
+        let page = candle_page(&client, &query(), &mut InstrumentTimings::default()).await.unwrap();
         assert_eq!(calls.load(Ordering::SeqCst), 2);
         assert_eq!(page.candles.len(), 1);
         assert_eq!(page.candles[0].open_time_unix, 60);
@@ -558,11 +653,11 @@ mod request_tests {
 
     async fn request_len(client: &MarketDataClient, path: &str) -> Result<usize, &'static str> {
         if path == "/v1/instruments" {
-            market_request(|| client.instruments())
+            market_request(|| client.instruments(), None)
                 .await
                 .map(|rows| rows.len())
         } else {
-            candle_page(client, &query())
+            candle_page(client, &query(), &mut InstrumentTimings::default())
                 .await
                 .map(|page| page.candles.len())
         }
@@ -616,14 +711,17 @@ mod request_tests {
     #[tokio::test]
     async fn network_error_retries_without_changing_the_result() {
         let mut calls = 0;
-        let result = market_request(|| {
-            calls += 1;
-            std::future::ready(if calls == 1 {
-                Err(MdClientError::Network("fixture disconnect".into()))
-            } else {
-                Ok(42)
-            })
-        })
+        let result = market_request(
+            || {
+                calls += 1;
+                std::future::ready(if calls == 1 {
+                    Err(MdClientError::Network("fixture disconnect".into()))
+                } else {
+                    Ok(42)
+                })
+            },
+            None,
+        )
         .await;
         assert_eq!(result, Ok(42));
         assert_eq!(calls, 2);
@@ -637,7 +735,7 @@ mod request_tests {
             calls.fetch_add(1, Ordering::SeqCst);
             stop.cancel();
             std::future::pending::<Result<(), MdClientError>>()
-        });
+        }, None);
         tokio::select! {
             biased;
             result = request => panic!("pending request completed: {result:?}"),
@@ -863,7 +961,9 @@ async fn compute(
         return Err("study_actual_algorithm_version_unavailable");
     }
     let client = MarketDataClient::new(&state.market_url, &state.market_key);
-    let catalog = market_request(|| client.instruments()).await?;
+    let catalog = observe_stage(job, 0, "catalog", market_request(|| client.instruments(), None))
+        .await
+        .0?;
     let batch = db::create_batch(&state.pool, job)
         .await
         .map_err(|_| "study_actual_storage_unavailable")?
@@ -874,6 +974,7 @@ async fn compute(
     let (mut raw_total, mut excluded_total) = (0, 0);
     let mut present_minutes = 0u64;
     let mut manifest_bytes = 0usize;
+    let mut total_timings = InstrumentTimings::default();
     for (index, instrument) in source.instruments.iter().enumerate() {
         let matches: Vec<_> = catalog
             .iter()
@@ -889,11 +990,25 @@ async fn compute(
         let context_open = source.selection_from_open_unix;
         let warmup = context_open - i64::from(source.params.baseline_long_days()) * 86400;
         let read_from = warmup.min(first_open + source.analytics.time_shift_minutes.min(0) * 60);
-        if !db::progress(&state.pool,job,"acquiring",&json!({"instrumentsTotal":source.instruments.len(),"instrumentsDone":index,"rawDetectedCount":raw_total,"clusterExcludedCount":excluded_total,"evaluatedSetups":aggregate.total})).await.map_err(|_|"study_actual_storage_unavailable")? {return Err("study_actual_fence_lost");}
-        let (input, fingerprint) = if first_open >= job.cutoff {
-            (Vec::new(), format!("{:x}", Sha256::digest([])))
+        let progress = json!({"instrumentsTotal":source.instruments.len(),"instrumentsDone":index,"rawDetectedCount":raw_total,"clusterExcludedCount":excluded_total,"evaluatedSetups":aggregate.total});
+        let (progress_result, progress_ms) = observe_stage(
+            job,
+            index,
+            "progress",
+            db::progress(&state.pool, job, "acquiring", &progress),
+        )
+        .await;
+        if !progress_result.map_err(|_| "study_actual_storage_unavailable")? {
+            return Err("study_actual_fence_lost");
+        }
+        let (input, fingerprint, read_timings) = if first_open >= job.cutoff {
+            (
+                Vec::new(),
+                format!("{:x}", Sha256::digest([])),
+                InstrumentTimings::default(),
+            )
         } else {
-            candles(&client, matches[0].id, read_from, job.cutoff).await?
+            candles(job, index, &client, matches[0].id, read_from, job.cutoff).await?
         };
         let bars = ohlc(&input)?;
         present_minutes += input
@@ -914,21 +1029,26 @@ async fn compute(
                 })
                 .collect(),
         );
-        let replay = replay_run_bounded(
-            ReplayRunOptions {
-                source: &data,
-                from_unix: context_open,
-                to_unix: job.cutoff,
-                params: Some(source.params.clone()),
-                last_setup_unix: None,
-                warmup_unix: Some(warmup),
-                cancel: Some(cancel),
-            },
-            50_000,
-            MAX_INSTRUMENT_OUTPUT,
+        let (replay_result, replay_ms) = observe_stage(
+            job,
+            index,
+            "replay",
+            replay_run_bounded(
+                ReplayRunOptions {
+                    source: &data,
+                    from_unix: context_open,
+                    to_unix: job.cutoff,
+                    params: Some(source.params.clone()),
+                    last_setup_unix: None,
+                    warmup_unix: Some(warmup),
+                    cancel: Some(cancel),
+                },
+                50_000,
+                MAX_INSTRUMENT_OUTPUT,
+            ),
         )
-        .await
-        .map_err(|_| "study_actual_replay_failed")?;
+        .await;
+        let replay = replay_result.map_err(|_| "study_actual_replay_failed")?;
         if replay.cancelled {
             return Err("study_actual_cancelled");
         }
@@ -955,16 +1075,22 @@ async fn compute(
             .filter(|s| selected_times.contains(&s.close_time_unix))
             .cloned()
             .collect();
-        let rows = evaluate_selected(
-            selected,
-            &source,
-            &bars,
+        let (evaluation_result, evaluate_ms) = observe_stage(
             job,
-            &mut aggregate,
-            &mut days,
-            cancel,
+            index,
+            "evaluate",
+            evaluate_selected(
+                selected,
+                &source,
+                &bars,
+                job,
+                &mut aggregate,
+                &mut days,
+                cancel,
+            ),
         )
-        .await?;
+        .await;
+        let rows = evaluation_result?;
         let emitted = json!(exported);
         let quality = json!(replay.quality);
         if serde_json::to_vec(&emitted)
@@ -977,24 +1103,55 @@ async fn compute(
         {
             return Err("study_actual_output_budget_exceeded");
         }
-        if !db::append(
-            &state.pool,
+        let (append_result, append_ms) = observe_stage(
             job,
-            batch,
-            db::InstrumentOutput {
-                exchange: &instrument.exchange,
-                category: &instrument.category,
-                symbol: &instrument.symbol,
-                emitted: &emitted,
-                rows: &rows,
-                quality: &quality,
-            },
+            index,
+            "append",
+            db::append(
+                &state.pool,
+                job,
+                batch,
+                db::InstrumentOutput {
+                    exchange: &instrument.exchange,
+                    category: &instrument.category,
+                    symbol: &instrument.symbol,
+                    emitted: &emitted,
+                    rows: &rows,
+                    quality: &quality,
+                },
+            ),
         )
-        .await
-        .map_err(|_| "study_actual_storage_or_output_budget")?
-        {
+        .await;
+        if !append_result.map_err(|_| "study_actual_storage_or_output_budget")? {
             return Err("study_actual_fence_lost");
         }
+        let timings = InstrumentTimings {
+            progress_ms,
+            read_ms: read_timings.read_ms,
+            replay_ms,
+            evaluate_ms,
+            append_ms,
+            pages: read_timings.pages,
+            retries: read_timings.retries,
+            max_page_ms: read_timings.max_page_ms,
+            max_replay_ms: replay_ms,
+            max_evaluate_ms: evaluate_ms,
+            max_append_ms: append_ms,
+        };
+        total_timings += timings;
+        eprintln!(
+            "study_actual event=instrument_timing study_id={} revision={} instrument_index={index} candles={} pages={} retries={} read_ms={} max_page_ms={} replay_ms={} evaluate_ms={} append_ms={} progress_ms={progress_ms}",
+            job.study,
+            job.revision,
+            input.len(),
+            timings.pages,
+            timings.retries,
+            timings.read_ms,
+            timings.max_page_ms,
+            timings.replay_ms,
+            timings.evaluate_ms,
+            timings.append_ms,
+        );
         let item = json!({"exchange":instrument.exchange,"category":instrument.category,"symbol":instrument.symbol,"instrumentId":matches[0].id,"readFromUnix":read_from,"observedThroughUnix":job.cutoff,"capturedAt":chrono::Utc::now(),"inputSha256":fingerprint,"candles":input.len(),"quality":quality,"rawDetectedCount":raw_count,"clusterExcludedCount":excluded,"artifactSetupCount":rows.len()});
         manifest_bytes = manifest_bytes.saturating_add(
             serde_json::to_vec(&item)
@@ -1007,6 +1164,23 @@ async fn compute(
         manifest.push(item);
         tokio::task::yield_now().await;
     }
+    eprintln!(
+        "study_actual event=compute_timing study_id={} revision={} instruments={} pages={} retries={} read_ms={} replay_ms={} evaluate_ms={} append_ms={} progress_ms={} max_page_ms={} max_replay_ms={} max_evaluate_ms={} max_append_ms={}",
+        job.study,
+        job.revision,
+        source.instruments.len(),
+        total_timings.pages,
+        total_timings.retries,
+        total_timings.read_ms,
+        total_timings.replay_ms,
+        total_timings.evaluate_ms,
+        total_timings.append_ms,
+        total_timings.progress_ms,
+        total_timings.max_page_ms,
+        total_timings.max_replay_ms,
+        total_timings.max_evaluate_ms,
+        total_timings.max_append_ms,
+    );
     let actual_counts=aggregate.value();
     let original_source=super::model::OriginalSource::from(&source);
     let presentation=match crate::study_presentation::original(&state.pool,&job.owner,job.study,&original_source).await {

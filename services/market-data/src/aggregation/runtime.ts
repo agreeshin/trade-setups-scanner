@@ -15,6 +15,9 @@ interface Checkpoint {
   ackFrom?: number;
   ackTo?: number;
   live?: LiveProgress;
+  historyFloors?: Partial<Record<Timeframe,number>>;
+  historyReuseInitialized?: boolean;
+  historyCoverage?: {version:1;throughUnix:number};
 }
 class SourceChanged extends Error {}
 class OwnershipLost extends Error {}
@@ -24,6 +27,13 @@ function checkpoint(value: unknown): Checkpoint {
     || !value.accumulators || typeof value.accumulators!=="object") throw new Error("Incompatible aggregation checkpoint");
   const cp=value as Checkpoint;
   liveProgress(cp);
+  if(cp.historyFloors!==undefined&&(!cp.historyFloors||typeof cp.historyFloors!=="object"||Array.isArray(cp.historyFloors)
+    ||Object.entries(cp.historyFloors).some(([tf,floor])=>!(TIMEFRAMES as readonly string[]).includes(tf)
+      ||!Number.isSafeInteger(floor)||Number(floor)<0||Number(floor)%60!==0)))throw new Error("Incompatible aggregation history floors");
+  if(cp.historyReuseInitialized!==undefined&&typeof cp.historyReuseInitialized!=="boolean")throw new Error("Incompatible aggregation history reuse marker");
+  if(cp.historyCoverage!==undefined&&(!cp.historyCoverage||typeof cp.historyCoverage!=="object"||cp.historyCoverage.version!==1
+    ||!Number.isSafeInteger(cp.historyCoverage.throughUnix)||cp.historyCoverage.throughUnix<0||cp.historyCoverage.throughUnix%60!==0))
+    throw new Error("Incompatible aggregation history coverage");
   // The pure projection validates every restored accumulator's invariants.
   for(const acc of Object.values(cp.accumulators)) project(acc, Math.max(acc.endTimeUnix, acc.lastMinuteOpenTimeUnix===null?0:acc.lastMinuteOpenTimeUnix+60));
   return cp;
@@ -359,7 +369,64 @@ export class AggregationWorker {
     });
     return true;
   }
-  private async step(job:Job):Promise<void> {
+  private async initializeHistoryReuse(input:Job):Promise<Job|undefined> {
+    return this.db.transaction().execute(async(tx)=>{
+      await timeout(tx,this.limits.statementTimeoutMs);
+      const owned=async()=>{
+        const row=await tx.selectFrom("aggregation_jobs").selectAll().where("id","=",input.id).forUpdate().executeTakeFirstOrThrow();
+        if(row.status!=="running"||row.lease_token!==input.lease_token)throw new OwnershipLost();
+        return row;
+      };
+      let job=await owned();
+      if(job.kind!=="history")return job;
+      const pristine=async(row:Job)=>{
+        const cp=checkpoint(row.checkpoint);
+        return Number(row.cursor_unix)===Number(row.effective_from_unix)&&row.source_generation===null
+          &&Object.keys(cp.accumulators).length===0&&cp.historyReuseInitialized===undefined
+          &&!await tx.selectFrom("aggregation_fences").select("job_id").where("job_id","=",row.id).executeTakeFirst();
+      };
+      if(!await pristine(job))return job;
+      await sql`SELECT pg_advisory_xact_lock(716243922,${job.instrument_id})`.execute(tx);
+      job=await owned();
+      if(!await pristine(job))return job;
+      const epoch=await tx.selectFrom("candle_source_identity").select("epoch").where("id","=",1).executeTakeFirstOrThrow();
+      if(epoch.epoch!==job.source_epoch)throw new Error("Aggregation source epoch changed; explicit new work is required");
+      const candidate=await sql<Job>`SELECT j.* FROM aggregation_jobs j
+        WHERE j.instrument_id=${job.instrument_id} AND j.kind='history' AND j.status='done' AND j.id<>${job.id}
+          AND j.source_epoch=${job.source_epoch} AND j.from_unix<=${job.from_unix} AND j.timeframes@>${job.timeframes}::text[]
+          AND least(j.cursor_unix,j.to_unix,${job.to_unix}::bigint)>${job.from_unix}::bigint
+          AND ((j.checkpoint->'historyReuseInitialized' IS NULL AND j.checkpoint->'historyCoverage' IS NULL) OR (
+            jsonb_typeof(j.checkpoint->'historyCoverage')='object'
+            AND j.checkpoint->'historyCoverage'->>'version'='1'
+            AND j.checkpoint->'historyCoverage'->>'throughUnix'~'^(0|[1-9][0-9]{0,14})$'
+            AND (j.checkpoint->'historyCoverage'->>'throughUnix')::bigint=j.cursor_unix))
+        ORDER BY least(j.cursor_unix,j.to_unix,${job.to_unix}::bigint) DESC,j.id LIMIT 1`.execute(tx);
+      const donor=candidate.rows[0];
+      let floors:Checkpoint["historyFloors"];
+      let cursor=Number(job.effective_from_unix);
+      if(donor) {
+        const coverageEnd=Math.min(Number(donor.cursor_unix),Number(donor.to_unix),Number(job.to_unix));
+        const dirty=await tx.selectFrom("aggregation_dirty").select("instrument_id").where("instrument_id","=",job.instrument_id)
+          .where(sql<boolean>`spans && int8multirange(int8range(${job.effective_from_unix}::bigint,${coverageEnd}::bigint,'[)'))`).executeTakeFirst();
+        if(!dirty) {
+          floors=Object.fromEntries(job.timeframes.map((tf)=>[tf,Math.max(bucketBounds(tf as Timeframe,Number(job.from_unix)).openTimeUnix,
+            bucketBounds(tf as Timeframe,coverageEnd-60).openTimeUnix)]));
+          cursor=Math.min(...Object.values(floors));
+        }
+      }
+      const cp=checkpoint(job.checkpoint);
+      return (await tx.updateTable("aggregation_jobs").set({cursor_unix:String(cursor),
+        checkpoint:{...cp,...(floors?{historyFloors:floors}:{}),historyReuseInitialized:true},updated_at:new Date()})
+        .where("id","=",job.id).where("lease_token","=",job.lease_token).returningAll().executeTakeFirstOrThrow());
+    });
+  }
+  private async step(input:Job):Promise<void> {
+    let job=input;
+    if(job.kind==="history") {
+      const initialized=await this.initializeHistoryReuse(job);
+      if(!initialized)return;
+      job=initialized;
+    }
     validateTimeframes(job.timeframes);
     const tfs=job.timeframes,cp=checkpoint(job.checkpoint),now=this.now();
     const cursor=Number(job.cursor_unix);
@@ -390,7 +457,8 @@ export class AggregationWorker {
     // from its own admitted bucket interval. Live's original demand is a lower
     // bound, not an upper bound on later ticks. Its shared W/M source prefix
     // must never publish an older, unread monthly bucket over saved history.
-    const frames=tfs.map((timeframe)=>({timeframe,floor:cp.live?.floors[timeframe]??bucketBounds(timeframe,Number(job.from_unix)).openTimeUnix,
+    const frames=tfs.map((timeframe)=>({timeframe,floor:(job.kind==="history"&&cp.historyReuseInitialized?cp.historyFloors?.[timeframe]:undefined)
+      ??cp.live?.floors[timeframe]??bucketBounds(timeframe,Number(job.from_unix)).openTimeUnix,
       ceiling:job.kind==="live"?Infinity:bucketBounds(timeframe,Number(job.to_unix)-60).endTimeUnix}));
     const calendarEnd=calendarPageEnd(frames,cursor,end,bucketBudget);
     const probe=cursor<calendarEnd?await this.db.selectFrom("candles").select("open_time").where("instrument_id","=",job.instrument_id)
@@ -546,7 +614,9 @@ export class AggregationWorker {
         SET spans=spans-int8multirange(int8range(${cp.ackFrom}::bigint,${cp.ackTo}::bigint,'[)')) WHERE instrument_id=${job.instrument_id}`.execute(tx);
       if(done) {
         await tx.deleteFrom("aggregation_fences").where("job_id","=",job.id).execute();
-        await tx.updateTable("aggregation_jobs").set({status:"done",cursor_unix:String(through),checkpoint:{version:1,accumulators:{}},
+        await tx.updateTable("aggregation_jobs").set({status:"done",cursor_unix:String(through),checkpoint:{version:1,accumulators:{},
+          ...(job.kind==="history"?{...(cp.historyFloors?{historyFloors:cp.historyFloors}:{}),historyReuseInitialized:cp.historyReuseInitialized??false,
+            historyCoverage:{version:1 as const,throughUnix:through}}:{})},
           lease_token:null,lease_until:null,source_generation:generation,updated_at:new Date()}).where("id","=",job.id).execute();
         if(job.kind==="repair")await tx.deleteFrom("aggregation_jobs").where("id","=",job.id).execute();
       } else {
@@ -598,16 +668,20 @@ export class AggregationWorker {
       return row;
     });
   }
-  private async reset(job:Job):Promise<void> {
-    const cp=checkpoint(job.checkpoint);
-    const cursor=job.kind==="repair"?Number(job.effective_from_unix):Math.min(Number(job.cursor_unix),...Object.values(cp.accumulators).map((a)=>a.openTimeUnix));
+  private async reset(input:Job):Promise<void> {
     await this.db.transaction().execute(async(tx)=>{
-      const row=await tx.selectFrom("aggregation_jobs").select(["lease_token","status"]).where("id","=",job.id).forUpdate().executeTakeFirstOrThrow();
-      if(row.status!=="running"||row.lease_token!==job.lease_token)return;
+      const job=await tx.selectFrom("aggregation_jobs").selectAll().where("id","=",input.id).forUpdate().executeTakeFirstOrThrow();
+      if(job.status!=="running"||job.lease_token!==input.lease_token)return;
+      const cp=checkpoint(job.checkpoint);
       // A changed repair-plan interval can invalidate the "already current"
       // TFs omitted by its selector. Replan all per-bucket needs; do not merely
       // restart the old subset and ACK their newly-dirty siblings away.
       if(job.kind==="repair"){await tx.deleteFrom("aggregation_jobs").where("id","=",job.id).execute();return;}
+      const relevant=Object.values(cp.accumulators).filter((acc)=>job.timeframes.includes(acc.timeframe)).map((acc)=>acc.openTimeUnix);
+      const floors=job.kind==="history"&&cp.historyReuseInitialized
+        ?Object.entries(cp.historyFloors??{}).filter(([tf])=>job.timeframes.includes(tf)).map(([,floor])=>floor):[];
+      const cursor=job.kind==="live"?Math.min(Number(job.cursor_unix),...Object.values(cp.accumulators).map((acc)=>acc.openTimeUnix))
+        :floors.length?Math.min(...floors,...relevant):Math.min(Number(job.cursor_unix),...relevant);
       await tx.deleteFrom("aggregation_fences").where("job_id","=",job.id).execute();
       const live=cp.live?{...cp.live,phase:"catchup" as const,admitted:false,goalUnix:Math.floor(this.now()/60)*60}:undefined;
       await tx.updateTable("aggregation_jobs").set({status:"queued",cursor_unix:String(cursor),checkpoint:{...cp,accumulators:{},markedReal:{},...(live?{live}:{})},source_generation:null,

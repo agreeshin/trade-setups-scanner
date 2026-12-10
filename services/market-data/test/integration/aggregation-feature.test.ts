@@ -33,7 +33,7 @@ describe.skipIf(!url)("derived candles durable source pass",()=>{
     root=createDb(url!);await sql`CREATE SCHEMA ${sql.id(schema)}`.execute(root);
     const scoped=new URL(url!);scoped.searchParams.set("options",`-c search_path=${schema}`);
     db=createDb(scoped.toString());
-    const result=await createMigrator(db).migrateToLatest();
+    const result=await createMigrator(db,schema).migrateToLatest();
     if(result.error)throw new Error("aggregate test migrations failed",{cause:result.error});
   });
   beforeEach(async()=>{now=FROM+3600;errors.length=0;id=await ensureInstrument(db,{exchangeCode:"bybit",category:"linear",symbol:`AGG${randomUUID().replaceAll("-","")}USDT`});});
@@ -282,7 +282,8 @@ describe.skipIf(!url)("derived candles durable source pass",()=>{
     const before=(await read()).candles;
     await insertCandles(db,id,[bar(0),bar(0,"999")]);
     expect(await db.selectFrom("aggregation_dirty").selectAll().where("instrument_id","=",id).execute()).toHaveLength(0);
-    expect((await read()).candles).toEqual(before);
+    expect((await read()).candles.map((row)=>({...row,materializationAgeSeconds:0})))
+      .toEqual(before.map((row)=>({...row,materializationAgeSeconds:0})));
   });
   it("lost/replaced ownership cannot overwrite the newer owner after a lease expires",async()=>{
     await insertCandles(db,id,[bar(0),bar(1)]);const job=await history(["2m"],FROM,FROM+120);
@@ -445,5 +446,100 @@ describe.skipIf(!url)("derived candles durable source pass",()=>{
         .toMatchObject({real_minutes:5,volume:"0.5"});
       expect(await db.selectFrom("aggregation_dirty").selectAll().where("instrument_id","=",id).execute()).toHaveLength(0);
     } finally {await setCollectionTarget(db,id,false);}
+  });
+  it("reuses a completed prefix, preserves closed buckets, and chains optimized donors",async()=>{
+    await insertCandles(db,id,Array.from({length:12},(_,n)=>bar(n)));
+    const first=await history(["2m"],FROM,FROM+600);await finish(first.id);
+    const savedBefore=await db.selectFrom("aggregated_candles").select(["open_time_unix","revision","computed_at"])
+      .where("instrument_id","=",id).where("timeframe","=","2m").where("open_time_unix","<",String(FROM+480)).orderBy("open_time_unix").execute();
+    const second=await history(["2m"],FROM,FROM+1200),reads:number[]=[];
+    await finish(second.id,worker({afterRead:(job)=>{if(job.id===second.id)reads.push(Number(job.cursor_unix));return Promise.resolve();}}));
+    expect(reads[0]).toBe(FROM+480);
+    expect(reads.every((cursor)=>cursor>=FROM+480)).toBe(true);
+    expect(await db.selectFrom("aggregated_candles").select(["open_time_unix","revision","computed_at"])
+      .where("instrument_id","=",id).where("timeframe","=","2m").where("open_time_unix","<",String(FROM+480)).orderBy("open_time_unix").execute()).toEqual(savedBefore);
+    expect((await read()).candles.filter((row)=>row.openTimeUnix<FROM+600).map((row)=>row.candle?.volume)).toEqual(Array(5).fill("0.2"));
+    const done=await db.selectFrom("aggregation_jobs").select("checkpoint").where("id","=",second.id).executeTakeFirstOrThrow();
+    expect(done.checkpoint).toMatchObject({historyReuseInitialized:true,historyFloors:{"2m":FROM+480},historyCoverage:{version:1,throughUnix:FROM+1200}});
+    const third=await history(["2m"],FROM,FROM+1800),chained:number[]=[];
+    await finish(third.id,worker({afterRead:(job)=>{if(job.id===third.id)chained.push(Number(job.cursor_unix));return Promise.resolve();}}));
+    expect(chained[0]).toBe(FROM+1080);
+  });
+  it("rebuilds weekly/monthly boundaries from raw with full-scan numeric equivalence",async()=>{
+    now=bucketBounds("1M",FROM).endTimeUnix;
+    await insertCandles(db,id,[0,1,1440,2880,10080,10081].map((n)=>bar(n)));
+    const donor=await history(["1w","1M"],FROM,FROM+3*86400);await finish(donor.id);
+    const reused=await history(["1w","1M"],FROM,FROM+8*86400),reads:number[]=[];
+    await finish(reused.id,worker({afterRead:(job)=>{if(job.id===reused.id)reads.push(Number(job.cursor_unix));return Promise.resolve();}}));
+    expect(reads[0]).toBe(bucketBounds("1M",FROM).openTimeUnix);
+    const initialized=await db.selectFrom("aggregation_jobs").select("checkpoint").where("id","=",reused.id).executeTakeFirstOrThrow();
+    expect(initialized.checkpoint).toMatchObject({historyFloors:{"1w":bucketBounds("1w",FROM).openTimeUnix,"1M":bucketBounds("1M",FROM).openTimeUnix}});
+    const fields=["timeframe","open_time_unix","end_time_unix","open","high","low","close","volume","quote_turnover","real_minutes","expected_minutes","data_through_unix","max_minute_unix"] as const;
+    const expected=await db.selectFrom("aggregated_candles").select(fields).where("instrument_id","=",id).orderBy("timeframe").execute();
+    const control=await history(["1w","1M"],FROM,FROM+8*86400);
+    await db.updateTable("aggregation_jobs").set({checkpoint:{version:1,accumulators:{},historyReuseInitialized:true}}).where("id","=",control.id).execute();
+    await finish(control.id);
+    expect(await db.selectFrom("aggregated_candles").select(fields).where("instrument_id","=",id).orderBy("timeframe").execute()).toEqual(expected);
+    expect(expected.find((row)=>row.timeframe==="1M")).toMatchObject({real_minutes:6,volume:"0.6"});
+  });
+  it("falls back to a full scan when dirty work overlaps the trusted prefix",async()=>{
+    await insertCandles(db,id,[bar(0),bar(3)]);
+    const donor=await history(["2m"],FROM,FROM+240);await finish(donor.id);
+    await insertCandles(db,id,[bar(1)]);
+    const reused=await history(["2m"],FROM,FROM+240),reads:number[]=[];
+    await finish(reused.id,worker({afterRead:(job)=>{if(job.id===reused.id)reads.push(Number(job.cursor_unix));return Promise.resolve();}}));
+    expect(reads[0]).toBe(FROM);
+    expect((await read("2m",true)).candles.find((row)=>row.openTimeUnix===FROM)).toMatchObject({realMinutes:2,candle:{volume:"0.2"}});
+    const saved=await db.selectFrom("aggregation_jobs").select("checkpoint").where("id","=",reused.id).executeTakeFirstOrThrow();
+    expect(saved.checkpoint).toMatchObject({historyReuseInitialized:true});
+    expect(saved.checkpoint).not.toHaveProperty("historyFloors");
+  });
+  it("does not reinitialize a partial legacy queued job during hot deploy",async()=>{
+    await insertCandles(db,id,Array.from({length:12},(_,n)=>bar(n)));
+    const donor=await history(["2m"],FROM,FROM+600);await finish(donor.id);
+    const partial=await history(["2m","5m"],FROM,FROM+1200);await worker().pollOnce(1);
+    const saved=await db.selectFrom("aggregation_jobs").selectAll().where("id","=",partial.id).executeTakeFirstOrThrow();
+    const legacy=saved.checkpoint as Record<string,unknown>;
+    delete legacy.historyFloors;delete legacy.historyReuseInitialized;delete legacy.historyCoverage;
+    await db.updateTable("aggregation_jobs").set({checkpoint:legacy}).where("id","=",partial.id).execute();
+    const reads:number[]=[];
+    await worker({afterRead:(job)=>{if(job.id===partial.id)reads.push(Number(job.cursor_unix));return Promise.resolve();}}).pollOnce(1);
+    expect(reads[0]).toBe(Number(saved.cursor_unix));
+    const continued=await db.selectFrom("aggregation_jobs").select("checkpoint").where("id","=",partial.id).executeTakeFirstOrThrow();
+    expect(continued.checkpoint).not.toHaveProperty("historyReuseInitialized");
+    expect(continued.checkpoint).not.toHaveProperty("historyFloors");
+  });
+  it("resets a reused page to persisted floors and finishes with a new worker",async()=>{
+    await insertCandles(db,id,[0,1,2,3,4,5,6,7,9].map((n)=>bar(n)));
+    const donor=await history(["2m"],FROM,FROM+600);await finish(donor.id);
+    const reused=await history(["2m"],FROM,FROM+1200);let injected=false;
+    await worker({afterRead:async(job)=>{if(job.id===reused.id&&!injected){injected=true;await insertCandles(db,id,[bar(8)]);}}}).pollOnce(1);
+    expect(injected).toBe(true);
+    const reset=await db.selectFrom("aggregation_jobs").selectAll().where("id","=",reused.id).executeTakeFirstOrThrow();
+    expect(reset).toMatchObject({status:"queued",cursor_unix:String(FROM+480),source_generation:null});
+    expect(reset.checkpoint).toMatchObject({historyReuseInitialized:true,historyFloors:{"2m":FROM+480},accumulators:{}});
+    const reads:number[]=[];
+    await finish(reused.id,worker({afterRead:(job)=>{if(job.id===reused.id)reads.push(Number(job.cursor_unix));return Promise.resolve();}}));
+    expect(reads[0]).toBe(FROM+480);
+    expect((await read("2m",true)).candles.find((row)=>row.openTimeUnix===FROM+480)).toMatchObject({realMinutes:2,candle:{volume:"0.2"}});
+  });
+  it("rejects no-overlap, incompatible, and malformed reuse candidates",async()=>{
+    await insertCandles(db,id,Array.from({length:12},(_,n)=>bar(n)));
+    const donor=await history(["2m"],FROM,FROM+600);await finish(donor.id);
+    const incompatible=await history(["2m","5m"],FROM,FROM+1200),fullReads:number[]=[];
+    await finish(incompatible.id,worker({afterRead:(job)=>{if(job.id===incompatible.id)fullReads.push(Number(job.cursor_unix));return Promise.resolve();}}));
+    expect(fullReads[0]).toBe(FROM);
+    await db.updateTable("aggregation_jobs").set({checkpoint:{version:1,accumulators:{},historyReuseInitialized:true,historyCoverage:{version:1,throughUnix:"invalid"}}})
+      .where("instrument_id","=",id).execute();
+    const malformed=await history(["2m"],FROM,FROM+1200),malformedReads:number[]=[];
+    await finish(malformed.id,worker({afterRead:(job)=>{if(job.id===malformed.id)malformedReads.push(Number(job.cursor_unix));return Promise.resolve();}}));
+    expect(malformedReads[0]).toBe(FROM);
+  });
+  it("keeps the original scan when a donor has no overlapping coverage",async()=>{
+    await insertCandles(db,id,Array.from({length:12},(_,n)=>bar(n)));
+    const donor=await history(["2m"],FROM,FROM+600);await finish(donor.id);
+    const adjacent=await history(["2m"],FROM+600,FROM+1200),reads:number[]=[];
+    await finish(adjacent.id,worker({afterRead:(job)=>{if(job.id===adjacent.id)reads.push(Number(job.cursor_unix));return Promise.resolve();}}));
+    expect(reads[0]).toBe(FROM+600);
   });
 });
