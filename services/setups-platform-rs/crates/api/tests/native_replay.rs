@@ -213,7 +213,7 @@ async fn native_replay_api_queue_full_prefix_cache_legacy_and_no_notifications()
     }));
     let jobs = setups_worker::start_replay_jobs(
         pool.clone(),
-        base,
+        base.clone(),
         "fixture-market-key".into(),
         1,
         Duration::from_millis(10),
@@ -265,18 +265,89 @@ async fn native_replay_api_queue_full_prefix_cache_legacy_and_no_notifications()
         let (status,hit)=request(&app,"POST","/v1/replay-runs",native(FROM,false)).await;assert_eq!(status,StatusCode::OK,"{hit}");assert_eq!(hit["runs"][0]["cacheHit"],true);assert_eq!(hit["runs"][0]["status"],"done");
         let (_,cached_preflight)=request(&app,"POST","/v1/replay-preflight",native(FROM,true)).await;assert_eq!(cached_preflight["canRun"],true);assert_eq!(cached_preflight["results"][0]["status"],"cached");assert_eq!(market.calls.load(Ordering::SeqCst),calls,"cache hit must not read catalog/source/coverage");
         market.mode.store(2,Ordering::SeqCst);
-        let (_,changed)=request(&app,"POST","/v1/replay-runs",native(FROM-60,true)).await;let changed_id=changed["runs"][0]["id"].as_i64().unwrap();assert_eq!(terminal(&pool,changed_id).await,"failed");
+        let runs_before:i64=sqlx::query_scalar("select count(*) from replay_runs").fetch_one(&pool).await.unwrap();
+        let (status,changed)=request(&app,"POST","/v1/replay-runs",native(FROM-60,true)).await;
+        assert_eq!(status,StatusCode::SERVICE_UNAVAILABLE,"{changed}");
+        assert_eq!(changed["error"],"native_source_unavailable");
+        let runs_after:i64=sqlx::query_scalar("select count(*) from replay_runs").fetch_one(&pool).await.unwrap();
+        assert_eq!(runs_after,runs_before,"source rejection must happen before enqueue");
         let bad_cache:i64=sqlx::query_scalar("select count(*) from replay_cache where algorithm_id='resistance_short' and from_ts=to_timestamp($1)").bind((FROM-60) as f64).fetch_one(&pool).await.unwrap();assert_eq!(bad_cache,0);
         market.mode.store(0,Ordering::SeqCst);market.block.store(true,Ordering::SeqCst);
         let (_,running)=request(&app,"POST","/v1/replay-runs",native(FROM-180,true)).await;let running_id=running["runs"][0]["id"].as_i64().unwrap();tokio::time::timeout(Duration::from_secs(10),market.reached.notified()).await.unwrap();
         let (status,cancelled)=request(&app,"POST",&format!("/v1/replay-runs/{running_id}/cancel"),Value::Null).await;assert_eq!(status,StatusCode::OK,"{cancelled}");assert_eq!(cancelled["run"]["status"],"cancel_requested");market.release.notify_one();assert_eq!(terminal(&pool,running_id).await,"cancelled");
         market.mode.store(3,Ordering::SeqCst);
-        let (_,missing)=request(&app,"POST","/v1/replay-runs",native(FROM-240,true)).await;let missing_id=missing["runs"][0]["id"].as_i64().unwrap();assert_eq!(terminal(&pool,missing_id).await,"failed");
-        assert!(setups_db::runs::get_run_full(&pool,missing_id).await.unwrap().unwrap().error.unwrap().contains("native_source_canonical_start_unavailable"));
+        let (status,missing)=request(&app,"POST","/v1/replay-runs",native(FROM-240,true)).await;
+        assert_eq!(status,StatusCode::SERVICE_UNAVAILABLE,"{missing}");
+        assert_eq!(missing["error"],"native_source_unavailable");
+        let runs_after_missing:i64=sqlx::query_scalar("select count(*) from replay_runs").fetch_one(&pool).await.unwrap();
+        assert_eq!(runs_after_missing,runs_before+1,"missing canonical origin must not enqueue a failed run");
         let invalid_cache:i64=sqlx::query_scalar("select count(*) from replay_cache where algorithm_id='resistance_short' and from_ts in (to_timestamp($1),to_timestamp($2),to_timestamp($3))").bind((FROM-120) as f64).bind((FROM-180) as f64).bind((FROM-240) as f64).fetch_one(&pool).await.unwrap();assert_eq!(invalid_cache,0);
         let native_params: setups_domain::ResistanceShortParams=serde_json::from_value(created["runs"][0]["params"].clone()).unwrap();let instrument=setups_db::admission::AdmissionInstrument {exchange:"bybit".into(),category:"linear".into(),symbol:"TEST".into()};
+        let race = resistance::reserve(
+            &pool,
+            &[instrument.clone()],
+            &[None],
+            FROM,
+            END + 1,
+            &native_params,
+            &ReplayAdmissionLimits::default(),
+            setups_db::admission::ReserveStatus::Running,
+        )
+        .await
+        .unwrap()
+        .remove(0);
+        assert!(race.cache_hit);
+        sqlx::query("delete from replay_cache where cache_key=$1")
+            .bind(race.cache_key())
+            .execute(&pool)
+            .await
+            .unwrap();
+        let race_limits = ReplayAdmissionLimits {
+            max_work_minutes: 69_998,
+            ..ReplayAdmissionLimits::default()
+        };
+        assert!(matches!(
+            resistance::admit_captured_miss(&pool, &race, 0, &race_limits).await,
+            Err(setups_db::admission::QueueError::Admission(ref error))
+                if error.resource == setups_db::admission::AdmissionResource::WorkMinutes
+        ));
+        let (status, cache_hit, quality): (String, bool, Option<Value>) =
+            sqlx::query_as("select status,cache_hit,quality from replay_runs where id=$1")
+                .bind(race.id as i32)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(status, "running");
+        assert!(cache_hit, "failed reserve must not change cached accounting");
+        assert_eq!(quality, None);
+
+        market.mode.store(0, Ordering::SeqCst);
+        let before = market.calls.load(Ordering::SeqCst);
+        setups_worker::resistance_replay::execute_market(
+            &pool,
+            &race,
+            &base,
+            "fixture-market-key",
+            &AtomicBool::new(false),
+        )
+        .await
+        .unwrap();
+        assert_eq!(terminal(&pool, race.id).await, "done");
+        let (cache_hit, quality): (bool, Value) =
+            sqlx::query_as("select cache_hit,quality from replay_runs where id=$1")
+                .bind(race.id as i32)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert!(!cache_hit);
+        assert_eq!(quality["source"]["canonicalStart"], 0);
+        assert!(
+            market.calls.load(Ordering::SeqCst) >= before + 5,
+            "disappeared cache must be recaptured and admitted before execution"
+        );
+        eprintln!("NATIVE_CACHE_RACE_ACCEPTED failed_reserve_preserves_hit=true recaptured_miss_admitted=true canonical_start=0");
         assert!(resistance::cache_key(&instrument,FROM,END+1,&native_params).starts_with("resistance_short@"));
-        eprintln!("NATIVE_REPLAY_ACCEPTED canonical_minutes=70000 setups={} queued_cancel=true running_cancel=true missing_origin_failed=true paged_metadata_no_archive=true source_changed_failed=true offline_cache_no_reads=true legacy_queue_done=true historical_notifications=0",page["total"]);
+        eprintln!("NATIVE_REPLAY_ACCEPTED canonical_minutes=70000 setups={} queued_cancel=true running_cancel=true missing_origin_rejected_before_enqueue=true paged_metadata_no_archive=true source_changed_rejected_before_enqueue=true offline_cache_no_reads=true legacy_queue_done=true historical_notifications=0",page["total"]);
     }).catch_unwind().await;
     market.release.notify_waiters();
     jobs.stop().await;
@@ -472,21 +543,88 @@ async fn native_preflight_defaults_full_dto_bounded_misses_and_launch_snapshot()
             }
         }
         let calls = market.calls.load(Ordering::SeqCst);
+        market.max_active.store(0, Ordering::SeqCst);
+        let mut launch_request = preflight["request"].clone();
+        launch_request["instruments"] = json!(&instruments[..8]);
         let (created_status, created) = request(
             &app,
             "POST",
             "/v1/replay-runs",
-            preflight["request"].clone(),
+            launch_request,
         )
         .await;
         assert_eq!(created_status, StatusCode::ACCEPTED, "{created}");
-        assert_eq!(created["runs"].as_array().unwrap().len(), 9);
+        assert_eq!(created["runs"].as_array().unwrap().len(), 8);
         for run in created["runs"].as_array().unwrap() {
             let admitted: setups_domain::ResistanceShortParams =
                 serde_json::from_value(run["params"].clone()).unwrap();
             assert_eq!(admitted, expected);
+            assert_eq!(run["quality"]["source"]["canonicalStart"], FROM - 120);
         }
-        assert_eq!(market.calls.load(Ordering::SeqCst), calls);
+        assert_eq!(
+            market.calls.load(Ordering::SeqCst),
+            calls + 17,
+            "eight misses require one catalog read and two guarded source reads each"
+        );
+        let admission_concurrency = market.max_active.load(Ordering::SeqCst);
+        assert!(
+            (2..=4).contains(&admission_concurrency),
+            "admission source captures must be bounded above one and at most four, observed={admission_concurrency}"
+        );
+
+        let bulk_start = 1_793_491_200;
+        let bulk_to = 1_794_700_800;
+        let bulk_instruments: Vec<_> = (0..848)
+            .map(|index| setups_db::admission::AdmissionInstrument {
+                exchange: "bybit".into(),
+                category: "linear".into(),
+                symbol: format!("BULK{index}"),
+            })
+            .collect();
+        let bulk_limits = ReplayAdmissionLimits {
+            max_work_minutes: 17_095_680,
+            ..ReplayAdmissionLimits::default()
+        };
+        let bulk = resistance::reserve(
+            &pool,
+            &bulk_instruments,
+            &vec![Some(bulk_start); 848],
+            bulk_start,
+            bulk_to,
+            &setups_domain::ResistanceShortParams::default(),
+            &bulk_limits,
+            setups_db::admission::ReserveStatus::Queued,
+        )
+        .await
+        .expect("848 canonical-start reservations fit the exact new-work limit");
+        assert_eq!(bulk.len(), 848);
+        let reserved: (i64, i64) = sqlx::query_as(
+            "select count(*),count(*) filter (where quality->'source'->>'canonicalStart'=$1::text) from replay_runs where symbol like 'BULK%'",
+        )
+        .bind(bulk_start.to_string())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(reserved, (848, 848));
+        let epoch_rejection = resistance::reserve(
+            &pool,
+            &bulk_instruments[..1],
+            &[None],
+            bulk_start,
+            bulk_to,
+            &setups_domain::ResistanceShortParams::default(),
+            &ReplayAdmissionLimits {
+                max_work_minutes: 29_911_679,
+                ..ReplayAdmissionLimits::default()
+            },
+            setups_db::admission::ReserveStatus::Queued,
+        )
+        .await;
+        assert!(matches!(
+            epoch_rejection,
+            Err(setups_db::admission::QueueError::Admission(ref error))
+                if error.requested == 29_911_680
+        ), "unknown origin must retain the conservative epoch fallback");
         let (_, no_usable) = request(
             &app,
             "POST",

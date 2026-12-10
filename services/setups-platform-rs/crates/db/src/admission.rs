@@ -151,8 +151,10 @@ fn work_minutes_of(row: &PgRow) -> Result<i64, QueueError> {
     let algorithm: String = row.try_get("algorithm_id")?;
     if algorithm == setups_domain::resistance::RESISTANCE_SHORT_ALGORITHM_ID {
         let quality: Option<serde_json::Value> = row.try_get("quality")?;
-        let start=quality.as_ref().and_then(|q|q["source"]["canonicalStart"].as_i64()).unwrap_or(0);
-        return Ok(crate::runs::resistance::work_minutes(start,to));
+        let start = quality
+            .as_ref()
+            .and_then(|q| q["source"]["canonicalStart"].as_i64());
+        return Ok(crate::runs::resistance::reservation_work_minutes(start, to));
     }
     let params: serde_json::Value = row.try_get("params")?;
     let params: AlgorithmParams =

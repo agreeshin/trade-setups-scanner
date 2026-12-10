@@ -198,14 +198,6 @@ pub async fn execute_market(
         if setups_db::runs::complete_run_from_cache_by_key(pool, run.id, &run.cache_key()).await? {
             return Ok(RunOutcome::Completed);
         }
-        if run.cache_hit {
-            db::admit_miss(
-                pool,
-                run,
-                &setups_db::admission::ReplayAdmissionLimits::default(),
-            )
-            .await?;
-        }
         let client = MarketDataClient::new(url, key);
         let catalog = client
             .instruments()
@@ -223,6 +215,21 @@ pub async fn execute_market(
             client: &client,
             instrument_id: instrument.id,
         };
+        if run.cache_hit {
+            let proof = capture(&source, instrument.id, target(run.to_unix))
+                .await
+                .map_err(WorkerError::Source)?;
+            let canonical_start = proof.canonical_start.ok_or_else(|| {
+                WorkerError::Source("native_source_canonical_start_unavailable".into())
+            })?;
+            db::admit_captured_miss(
+                pool,
+                run,
+                canonical_start,
+                &setups_db::admission::ReplayAdmissionLimits::default(),
+            )
+            .await?;
+        }
         run_source(pool, run, &source, instrument.id, stopped).await
     }
     .await;

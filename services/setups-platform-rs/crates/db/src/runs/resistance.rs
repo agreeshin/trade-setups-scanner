@@ -88,6 +88,26 @@ pub fn work_minutes(canonical_start: i64, to: i64) -> i64 {
     to.saturating_sub(canonical_start).saturating_add(59) / 60
 }
 
+pub(crate) fn reservation_work_minutes(canonical_start: Option<i64>, to: i64) -> i64 {
+    let start = canonical_start
+        .filter(|start| (0..to).contains(start) && start % 60 == 0)
+        .unwrap_or(0);
+    work_minutes(start, to).max(0)
+}
+
+fn reserve_work_minutes(entries: impl IntoIterator<Item = (Option<i64>, bool)>, to: i64) -> i64 {
+    entries
+        .into_iter()
+        .filter(|(_, cache_hit)| !cache_hit)
+        .fold(0_i64, |total, (start, _)| {
+            total.saturating_add(reservation_work_minutes(start, to))
+        })
+}
+
+fn reservation_quality(canonical_start: Option<i64>) -> Value {
+    json!({"source":{"canonicalStart":canonical_start}})
+}
+
 async fn budget(
     tx: &mut Transaction<'_, Postgres>,
     limits: &ReplayAdmissionLimits,
@@ -128,6 +148,7 @@ async fn budget(
 pub async fn reserve(
     pool: &PgPool,
     instruments: &[AdmissionInstrument],
+    canonical_starts: &[Option<i64>],
     from: i64,
     to: i64,
     params: &ResistanceShortParams,
@@ -139,6 +160,7 @@ pub async fn reserve(
         .map_err(|_| QueueError::Json("invalid native replay params".into()))?;
     if instruments.is_empty()
         || instruments.len() > 1000
+        || canonical_starts.len() != instruments.len()
         || from < 0
         || from >= to
         || to > 4_102_444_800
@@ -147,7 +169,7 @@ pub async fn reserve(
     }
     let mut seen = BTreeSet::new();
     let mut unique = Vec::new();
-    for instrument in instruments {
+    for (index, instrument) in instruments.iter().enumerate() {
         if [
             &instrument.exchange,
             &instrument.category,
@@ -163,12 +185,12 @@ pub async fn reserve(
             &instrument.category,
             &instrument.symbol,
         )) {
-            unique.push(instrument);
+            unique.push((instrument, canonical_starts[index]));
         }
     }
     let keys: Vec<String> = unique
         .iter()
-        .map(|i| cache_key(i, from, to, params))
+        .map(|(instrument, _)| cache_key(instrument, from, to, params))
         .collect();
     let mut tx = pool.begin().await?;
     sqlx::query("select pg_advisory_xact_lock($1)")
@@ -180,32 +202,68 @@ pub async fn reserve(
             .bind(&keys)
             .fetch_all(&mut *tx)
             .await?;
-    let missing = keys.iter().filter(|key| !hits.contains(key)).count() as i64;
-    // TODO: unknown canonical start reserves the complete possible epoch prefix.
-    // This is conservative admission, never an input tail. Refine after source
-    // capture if real bulk workloads hit false-positive resource rejections.
-    budget(
-        &mut tx,
-        limits,
-        unique.len() as i64,
-        work_minutes(0, to).saturating_mul(missing),
-        None,
-    )
-    .await?;
+    let work = reserve_work_minutes(
+        unique
+            .iter()
+            .zip(&keys)
+            .map(|((_, start), key)| (*start, hits.contains(key))),
+        to,
+    );
+    budget(&mut tx, limits, unique.len() as i64, work, None).await?;
     let batch: Option<i32> = if unique.len() > 1 {
         Some(sqlx::query_scalar("insert into replay_batches(exchange_code,category,algorithm_id,algorithm_version,params,from_ts,to_ts,instrument_count) values($1,$2,$3,$4,$5,$6,$7,$8) returning id")
-            .bind(&unique[0].exchange).bind(&unique[0].category).bind(ID).bind(VERSION).bind(json!(params)).bind(unix_to_ts(from)).bind(unix_to_ts(to)).bind(unique.len() as i32).fetch_one(&mut *tx).await?)
+            .bind(&unique[0].0.exchange).bind(&unique[0].0.category).bind(ID).bind(VERSION).bind(json!(params)).bind(unix_to_ts(from)).bind(unix_to_ts(to)).bind(unique.len() as i32).fetch_one(&mut *tx).await?)
     } else {
         None
     };
     let mut runs = Vec::with_capacity(unique.len());
-    for (instrument, key) in unique.into_iter().zip(keys) {
-        let row=sqlx::query("insert into replay_runs(exchange_code,category,symbol,from_ts,to_ts,algorithm_id,algorithm_version,params,status,cache_hit,batch_id) values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) returning *")
-            .bind(&instrument.exchange).bind(&instrument.category).bind(&instrument.symbol).bind(unix_to_ts(from)).bind(unix_to_ts(to)).bind(ID).bind(VERSION).bind(json!(params)).bind(status.as_str()).bind(hits.contains(&key)).bind(batch).fetch_one(&mut *tx).await?;
+    for ((instrument, canonical_start), key) in unique.into_iter().zip(keys) {
+        let cache_hit = hits.contains(&key);
+        let quality = (!cache_hit).then(|| reservation_quality(canonical_start));
+        let row=sqlx::query("insert into replay_runs(exchange_code,category,symbol,from_ts,to_ts,algorithm_id,algorithm_version,params,status,cache_hit,batch_id,quality) values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) returning *")
+            .bind(&instrument.exchange).bind(&instrument.category).bind(&instrument.symbol).bind(unix_to_ts(from)).bind(unix_to_ts(to)).bind(ID).bind(VERSION).bind(json!(params)).bind(status.as_str()).bind(cache_hit).bind(batch).bind(quality).fetch_one(&mut *tx).await?;
         runs.push(Run::decode(&row)?);
     }
     tx.commit().await?;
     Ok(runs)
+}
+
+pub async fn admit_captured_miss(
+    pool: &PgPool,
+    run: &Run,
+    canonical_start: i64,
+    limits: &ReplayAdmissionLimits,
+) -> Result<(), QueueError> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("select pg_advisory_xact_lock($1)")
+        .bind(QUEUE_LOCK_KEY)
+        .execute(&mut *tx)
+        .await?;
+    let status: String =
+        sqlx::query_scalar("select status from replay_runs where id=$1 for update")
+            .bind(run.id as i32)
+            .fetch_one(&mut *tx)
+            .await?;
+    if status != "running" {
+        return Ok(());
+    }
+    budget(
+        &mut tx,
+        limits,
+        0,
+        reservation_work_minutes(Some(canonical_start), run.to_unix),
+        Some(run.id),
+    )
+    .await?;
+    sqlx::query(
+        "update replay_runs set cache_hit=false,quality=coalesce(quality,'{}'::jsonb)||$2,updated_at=now() where id=$1 and status='running'",
+    )
+    .bind(run.id as i32)
+    .bind(reservation_quality(Some(canonical_start)))
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(())
 }
 
 /// Same lock, FIFO, SKIP LOCKED and capacity accounting as legacy replay. The
@@ -244,33 +302,6 @@ pub async fn claim(pool: &PgPool, capacity: i64) -> Result<Option<Claimed>, DbEr
         .await?;
     tx.commit().await?;
     Ok(Some(decoded?))
-}
-pub async fn admit_miss(
-    pool: &PgPool,
-    run: &Run,
-    limits: &ReplayAdmissionLimits,
-) -> Result<(), QueueError> {
-    let mut tx = pool.begin().await?;
-    sqlx::query("select pg_advisory_xact_lock($1)")
-        .bind(QUEUE_LOCK_KEY)
-        .execute(&mut *tx)
-        .await?;
-    budget(
-        &mut tx,
-        limits,
-        0,
-        work_minutes(0, run.to_unix),
-        Some(run.id),
-    )
-    .await?;
-    sqlx::query(
-        "update replay_runs set cache_hit=false,updated_at=now() where id=$1 and status='running'",
-    )
-    .bind(run.id as i32)
-    .execute(&mut *tx)
-    .await?;
-    tx.commit().await?;
-    Ok(())
 }
 pub async fn save_page(
     pool: &PgPool,

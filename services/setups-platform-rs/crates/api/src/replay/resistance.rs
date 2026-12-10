@@ -1,5 +1,6 @@
 //! Explicit native manual replay branch; no global strategy registry change.
 use super::*;
+use futures::{StreamExt, stream};
 use setups_db::runs::resistance as db;
 use setups_domain::{
     ResistanceShortParams, resistance::RESISTANCE_SHORT_ALGORITHM_VERSION as VERSION,
@@ -118,13 +119,86 @@ async fn prepare(pool: &PgPool, body: &ReplayRequestBody) -> Result<Prepared, Re
         params,
     })
 }
+async fn admission_canonical_starts(
+    state: &ReplayState,
+    prepared: &Prepared,
+    body: &ReplayRequestBody,
+) -> Result<Vec<Option<i64>>, Response> {
+    let keys: Vec<_> = prepared
+        .instruments
+        .iter()
+        .map(|instrument| db::cache_key(instrument, body.from_unix, body.to_unix, &prepared.params))
+        .collect();
+    let cached = setups_db::runs::preflight_cache_metadata(&state.pool, &keys)
+        .await
+        .map_err(|_| internal_error())?;
+    let cached_keys: std::collections::HashSet<_> =
+        cached.into_iter().map(|row| row.cache_key).collect();
+    let miss_indices: Vec<_> = keys
+        .iter()
+        .enumerate()
+        .filter(|(_, key)| !cached_keys.contains(*key))
+        .map(|(index, _)| index)
+        .collect();
+    let mut starts = vec![None; prepared.instruments.len()];
+    if miss_indices.is_empty() {
+        return Ok(starts);
+    }
+    let client = MarketDataClient::new(&state.market_url, &state.market_key);
+    let catalog: HashMap<_, _> = client
+        .instruments()
+        .await
+        .map_err(|_| error_response(StatusCode::SERVICE_UNAVAILABLE, "native_source_unavailable"))?
+        .into_iter()
+        .map(|row| ((row.exchange, row.category, row.symbol), row.id))
+        .collect();
+    let cutoff = setups_worker::resistance_replay::target(body.to_unix);
+    let captured = stream::iter(miss_indices.into_iter().map(|index| {
+        let instrument = prepared.instruments[index].clone();
+        let catalog = &catalog;
+        let client = &client;
+        async move {
+            let key = (
+                instrument.exchange.clone(),
+                instrument.category.clone(),
+                instrument.symbol.clone(),
+            );
+            let instrument_id = catalog
+                .get(&key)
+                .copied()
+                .ok_or_else(|| "instrument_not_found".to_owned())?;
+            let source = setups_worker::resistance_replay::MarketSource {
+                client,
+                instrument_id,
+            };
+            let proof =
+                setups_worker::resistance_replay::capture(&source, instrument_id, cutoff).await?;
+            Ok::<_, String>((index, proof.canonical_start))
+        }
+    }))
+    .buffer_unordered(4)
+    .collect::<Vec<_>>()
+    .await;
+    for captured in captured {
+        let (index, start) = captured.map_err(|_| {
+            error_response(StatusCode::SERVICE_UNAVAILABLE, "native_source_unavailable")
+        })?;
+        starts[index] = start;
+    }
+    Ok(starts)
+}
+
 pub(super) async fn create(state: &ReplayState, body: &ReplayRequestBody) -> Response {
     let prepared = match prepare(&state.pool, body).await {
         Ok(p) => p,
         Err(response) => return response,
     };
+    let canonical_starts = match admission_canonical_starts(state, &prepared, body).await {
+        Ok(starts) => starts,
+        Err(response) => return response,
+    };
     let asynchronous = body.async_run.unwrap_or(false);
-    let admitted=match db::reserve(&state.pool,&prepared.instruments,body.from_unix,body.to_unix,&prepared.params,&state.limits,
+    let admitted=match db::reserve(&state.pool,&prepared.instruments,&canonical_starts,body.from_unix,body.to_unix,&prepared.params,&state.limits,
         if asynchronous {ReserveStatus::Queued}else{ReserveStatus::Running}).await {
         Ok(runs)=>runs,
         Err(QueueError::Admission(error))=>return (StatusCode::TOO_MANY_REQUESTS,Json(json!({"error":format!("resource_limit_exceeded:{}:{}:{}",error.resource.as_str(),error.requested,error.limit),"resource":error.resource.as_str(),"requested":error.requested,"limit":error.limit}))).into_response(),
