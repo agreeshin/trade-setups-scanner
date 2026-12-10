@@ -430,6 +430,52 @@ impl Database {
 }
 
 #[tokio::test]
+#[ignore = "local timing: requires TEST_DATABASE_URL and RESISTANCE_REAL_BARS"]
+async fn real_btc_spike_fixed_worker_timing() {
+    let db=Database::new().await.expect("isolated PostgreSQL required; must not skip");
+    let input=std::fs::read(std::env::var("RESISTANCE_REAL_BARS").unwrap()).unwrap();
+    assert_eq!(format!("{:x}",Sha256::digest(&input)),"64b5ebf8b341007eac0b60a51c3b31371a983ca50871e80dab789e1291aa6761");
+    let rows:Vec<(i64,String,String,String,String)>=serde_json::from_slice(&input).unwrap();
+    let params=AlgorithmParams::Spike(SpikeParams{price_growth_pct:"12".into(),window_minutes:5,baseline_long_days:1,baseline_short_days:1,volume_multiplier:"3".into(),cooldown_minutes:5,max_gap_percent:"1".into(),max_consecutive_gap_minutes:5,required_recent_minutes:10});
+    let algorithms=vec![LiveAlgorithm{config_hash:live_config_hash(params.algorithm_version(),&serde_json::to_value(&params).unwrap()),checkpoint_suffix:"",stored:Some(Arc::new(json!({"params":params}))),params}];
+    settings_set(&db.pool,"live",&json!({"enabled":true})).await.unwrap();
+    settings_set(&db.pool,"algorithm:price_volume_spike",algorithms[0].stored.as_ref().unwrap()).await.unwrap();
+    let mut item=item(41);item.symbol="BTCUSDT".into();
+    let source=ArrayCandleSource::new(rows[..20010].iter().map(|r|CandleBarDto{open_time_unix:r.0,close:r.3.clone(),quote_turnover:r.4.clone(),volume:"0".into()}).collect());
+    let stopped=AtomicBool::new(false);let cutoff=rows[20000].0;
+    let tick=std::time::Instant::now();
+    let mut symbol=Symbol::load(&db.pool,&item,&algorithms,cutoff,rows[0].0+86400+600).await.unwrap();
+    let initial_load_us=tick.elapsed().as_micros();assert_eq!(symbol.read_from,rows[0].0);
+    let tick=std::time::Instant::now();let mut prefix_rows=0;let mut prefix_events=0;let mut prefix_pages=0;
+    loop {
+        let page=source.read(&symbol.query(cutoff)).await.unwrap();prefix_rows+=page.bars.len();
+        let mut batch=symbol.prepare(&page,cutoff,&stopped).unwrap();prefix_events+=batch.setups.len();
+        // Saved immutable fixture token, not a measured market-data guard.
+        batch.read_token=Some(token(1));
+        if symbol.reconstruction_to.is_none() || batch.caught_up {persist(&db.pool,&item,&mut batch,&stopped).await.unwrap();}
+        symbol.accept(batch);prefix_pages+=1;
+        if symbol.after==Some(cutoff-60) {break;}
+        assert!(prefix_pages<64);
+    }
+    eprintln!("SPIKE_WORKER_PREFIX rows={} pages={} events={} initial_load_us={} warm_read_prepare_persist_accept_us={}",prefix_rows,prefix_pages,prefix_events,initial_load_us,tick.elapsed().as_micros());
+    assert_eq!(prefix_rows,20000);assert_eq!(prefix_events,0);
+    let retained=symbol.history.retained_bytes();
+    for (n,row) in rows[20000..20010].iter().enumerate() {
+        let now=row.0+60;let tick=std::time::Instant::now();let page=source.read(&symbol.query(now)).await.unwrap();let read_us=tick.elapsed().as_micros();assert_eq!(page.bars.len(),1);
+        let tick=std::time::Instant::now();let mut batch=symbol.prepare(&page,now,&stopped).unwrap();let prepare_us=tick.elapsed().as_micros();
+        assert!(batch.setups.is_empty());batch.read_token=Some(token(1));
+        let tick=std::time::Instant::now();persist(&db.pool,&item,&mut batch,&stopped).await.unwrap();let persist_us=tick.elapsed().as_micros();
+        let tick=std::time::Instant::now();symbol.accept(batch);let accept_ns=tick.elapsed().as_nanos();
+        let tick=std::time::Instant::now();let checkpoint=settings_get(&db.pool,&checkpoint_key(item.id,&algorithms[0])).await.unwrap().unwrap();let checkpoint_load_us=tick.elapsed().as_micros();
+        assert_eq!(checkpoint["nextUnix"],now);assert_eq!(checkpoint["configHash"],algorithms[0].config_hash);assert_eq!(symbol.after,Some(row.0));assert_eq!(symbol.history.retained_bytes(),retained);
+        eprintln!("SPIKE_WORKER_PAGE sample={} read_us={} prepare_us={} persist_commit_us={} accept_ns={} checkpoint_load_us={} checkpoint_bytes={} events=0",n+1,read_us,prepare_us,persist_us,accept_ns,checkpoint_load_us,serde_json::to_vec(&checkpoint).unwrap().len());
+    }
+    let reloaded=Symbol::load(&db.pool,&item,&algorithms,rows[20010].0,rows[20010].0).await.unwrap();assert_eq!(reloaded.profiles[0].emit_from,rows[20010].0);assert_eq!(reloaded.read_from,rows[0].0);
+    let events:i64=sqlx::query_scalar("select count(*) from live_setups").fetch_one(&db.pool).await.unwrap();assert_eq!(events,0);
+    db.close().await;
+}
+
+#[tokio::test]
 async fn postgres_fixed_batch_rolls_back_errors_stop_config_and_checkpoint_conflicts() {
     let Some(db) = Database::new().await else {
         return;
