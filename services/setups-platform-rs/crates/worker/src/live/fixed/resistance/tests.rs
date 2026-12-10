@@ -156,15 +156,17 @@ async fn counts(pool: &PgPool) -> (i64, i64, i64, i64) {
 }
 
 async fn compact_next_pages(pool: &PgPool) {
+    let load_tick=std::time::Instant::now();
     let input=std::fs::read(std::env::var("RESISTANCE_REAL_BARS").expect("saved fixture required")).unwrap();
     assert_eq!(digest(&input),"64b5ebf8b341007eac0b60a51c3b31371a983ca50871e80dab789e1291aa6761");
     let rows:Vec<(i64,String,String,String,String)>=serde_json::from_slice(&input).unwrap();
+    eprintln!("TIMING_LOAD rows={} us={}",rows.len(),load_tick.elapsed().as_micros());
     let params:ResistanceShortParams=serde_json::from_value(json!({"pivot":{"leftMinutes":7200,"rightMinutes":7200,"confirmationMinutes":60},"minScore":3,"imbalance":{"timeframes":["1h","4h","1d"],"minWidthPercent":2},"divergence":{"length":14,"maxLag":3,"leftBars":1,"rightBars":1,"maxDistance":300,"minMultiplicity":1},"cooldownMinutes":60,"requireDivergence":true,"approachDistancePct":5,"divergenceTimeframes":["15m","1h"]})).unwrap();
     setups_db::settings_set(pool,"live",&json!({"enabled":true})).await.unwrap();
     setups_db::settings_set(pool,"algorithm:resistance_short",&json!({"enabled":true,"params":params})).await.unwrap();
     let origin=rows[0].0;let floor=rows[20000].0;
     let source=Source::new(origin);
-    { let mut feed=source.0.lock().unwrap();feed.bars=rows[..20002].iter().map(|r|serde_json::from_value(json!({"openTimeUnix":r.0,"closeTimeUnix":r.0+60,"high":r.1,"low":r.2,"close":r.3})).unwrap()).collect(); }
+    { let mut feed=source.0.lock().unwrap();feed.bars=rows[..20010].iter().map(|r|serde_json::from_value(json!({"openTimeUnix":r.0,"closeTimeUnix":r.0+60,"high":r.1,"low":r.2,"close":r.3})).unwrap()).collect(); }
     let captured=capture_source(&source,1,&instrument(),floor,None).await.unwrap();
     let control=fixed::read_control(pool).await.unwrap();let mut tx=pool.begin().await.unwrap();
     let fence=fixed::bind_source_in(&mut tx,&control,"bybit/linear/TEST",None,&captured).await.unwrap().unwrap();
@@ -172,7 +174,14 @@ async fn compact_next_pages(pool: &PgPool) {
     let admitted=admission(&snapshot,floor);
     let mut reference=ResistanceShortDetector::new(admitted.identity.clone(),admitted.params.clone(),admitted.bootstrap,Default::default()).unwrap();
     let hlc=|r:&(i64,String,String,String,String)|serde_json::from_value(json!({"high":r.1,"low":r.2,"close":r.3})).unwrap();
-    for r in &rows[..20000] {reference.push(r.0,Some(hlc(r)),r.0+60).unwrap();}
+    let inputs:Vec<_>=rows[..20010].iter().map(hlc).collect();
+    let spike_bars:Vec<_>=rows[..20010].iter().map(|r|setups_domain::DetectorBar{open_time_unix:r.0,close:r.3.clone(),quote_turnover:r.4.clone()}).collect();
+    let mut spike=setups_detector::PriceVolumeSpikeDetector::new(setups_domain::SpikeParams{price_growth_pct:"12".into(),window_minutes:5,baseline_long_days:1,baseline_short_days:1,volume_multiplier:"3".into(),cooldown_minutes:5,max_gap_percent:"1".into(),max_consecutive_gap_minutes:5,required_recent_minutes:10},None).unwrap();
+    let tick=std::time::Instant::now();
+    for (r,hlc) in rows[..20000].iter().zip(&inputs) {reference.push(r.0,Some(*hlc),r.0+60).unwrap();}
+    eprintln!("TIMING_PREFIX detector=resistance rows=20000 us={}",tick.elapsed().as_micros());
+    let tick=std::time::Instant::now();for bar in &spike_bars[..20000] {std::hint::black_box(spike.push(bar).unwrap());}
+    eprintln!("TIMING_PREFIX detector=spike rows=20000 us={}",tick.elapsed().as_micros());
     assert!(matches!(reference.encode_checkpoint(),Err(setups_detector::ResistanceDetectorError::CheckpointTooLarge)));
     let initial=state::PreparedState::capture_compact("admin".into(),"bybit/linear/TEST".into(),state::Scope::Fixed{generation:snapshot.fence.generation},&reference).unwrap();
     let mut tx=pool.begin().await.unwrap();
@@ -181,26 +190,36 @@ async fn compact_next_pages(pool: &PgPool) {
     save_progress(&mut tx,&progress).await;tx.commit().await.unwrap();
     let mut run=restart(pool,&snapshot,initial.identity()).await;
     let mut total_setups=0;
-    for (n,row) in rows[20000..20002].iter().enumerate() {
-        let expected=reference.push(row.0,Some(hlc(row)),row.0+60).unwrap();
+    for (n,row) in rows[20000..20010].iter().enumerate() {
+        let tick=std::time::Instant::now();
+        let expected=reference.push(row.0,Some(inputs[20000+n]),row.0+60).unwrap();
+        let resistance_ns=tick.elapsed().as_nanos();
+        let tick=std::time::Instant::now();std::hint::black_box(spike.push(&spike_bars[20000+n]).unwrap());let spike_ns=tick.elapsed().as_nanos();
         let tick=std::time::Instant::now();
         let Preparation::Page(prepared)=run.prepare_compact(&source,row.0+60,"Compact fixed fixture",None).await.unwrap() else {panic!("next page required")};
+        let prepare_us=tick.elapsed().as_micros();
         assert_eq!(prepared.range(),(row.0,row.0+60));
         assert_eq!(prepared.setups(),expected.setup.as_slice());
         total_setups+=prepared.setups().len();
         assert_eq!(prepared.state.bytes(),reference.encode_compact_checkpoint().unwrap());
-        let proof=prepared.revalidate(&source,None).await.unwrap();
+        let tick=std::time::Instant::now();let proof=prepared.revalidate(&source,None).await.unwrap();let revalidate_us=tick.elapsed().as_micros();
+        let tick=std::time::Instant::now();
         let mut tx=pool.begin().await.unwrap();
         let progress=prepared.persist_in(&mut tx,&proof,Default::default(),None).await.unwrap().unwrap();
         save_progress(&mut tx,&progress).await;tx.commit().await.unwrap();
+        let persist_us=tick.elapsed().as_micros();
         assert_eq!(progress.head.id,head.id);assert_eq!(progress.head.sequence,n as i64+2);
         let mut stale=pool.begin().await.unwrap();assert!(prepared.persist_in(&mut stale,&proof,Default::default(),None).await.unwrap().is_none());stale.rollback().await.unwrap();
-        run=restart(pool,&snapshot,initial.identity()).await;
+        let tick=std::time::Instant::now();
+        let value:serde_json::Value=sqlx::query_scalar("select value from adapter_progress where id=1").fetch_one(pool).await.unwrap();
+        let loaded_progress:Progress=serde_json::from_value(value).unwrap();
+        let saved=state::load(pool,initial.identity()).await.unwrap().unwrap();let load_us=tick.elapsed().as_micros();
+        let tick=std::time::Instant::now();run=Run::restore(admission(&snapshot,floor),saved,loaded_progress).unwrap();let restore_us=tick.elapsed().as_micros();
         assert_eq!(run.cursor(),reference.next_open_at());assert_eq!(run.checkpoint,reference.encode_compact_checkpoint().unwrap());
-        eprintln!("COMPACT_FIXED_PAGE saved_prefix=20000 page={} bytes={} sequence={} cursor={} roundtrip_us={} setups={}",n+1,run.checkpoint.len(),progress.head.sequence,run.cursor(),tick.elapsed().as_micros(),prepared.setups().len());
+        eprintln!("TIMING_PAGE sample={} resistance_ns={} spike_ns={} prepare_us={} revalidate_us={} persist_commit_us={} db_load_us={} restore_us={} bytes={} setups={}",n+1,resistance_ns,spike_ns,prepare_us,revalidate_us,persist_us,load_us,restore_us,run.checkpoint.len(),prepared.setups().len());
     }
     let (_,setups,_,_)=counts(pool).await;assert_eq!(setups,total_setups as i64);
-    assert_eq!(source.0.lock().unwrap().reads.len(),2);
+    assert_eq!(source.0.lock().unwrap().reads.len(),10);
 }
 async fn save_progress(tx: &mut Transaction<'_, Postgres>, progress: &Progress) {
     // Fixture controller store only. Production metadata ownership remains an
