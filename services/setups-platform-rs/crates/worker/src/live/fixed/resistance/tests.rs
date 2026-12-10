@@ -156,6 +156,43 @@ async fn counts(pool: &PgPool) -> (i64, i64, i64, i64) {
 }
 
 async fn compact_next_pages(pool: &PgPool) {
+    let workers = match std::env::var("FIXED_TIMING_WORKERS").as_deref() {
+        Ok("1") => Some(1),
+        Ok("2") => Some(2),
+        Err(std::env::VarError::NotPresent) => None,
+        _ => panic!("FIXED_TIMING_WORKERS must be 1 or 2"),
+    };
+    let Some(workers) = workers else {
+        compact_lane(pool, 1, None).await;
+        return;
+    };
+    assert!(std::env::var_os("FIXED_RESIDENT_EXPERIMENT").is_some());
+    let ready = std::sync::Arc::new(tokio::sync::Barrier::new(workers + 1));
+    let start = std::sync::Arc::new(tokio::sync::Barrier::new(workers + 1));
+    let mut tasks = tokio::task::JoinSet::new();
+    for lane in 1..=workers {
+        let (pool, ready, start) = (pool.clone(), ready.clone(), start.clone());
+        tasks.spawn(async move { compact_lane(&pool, lane as i64, Some((&ready, &start))).await });
+    }
+    tokio::time::timeout(Duration::from_secs(60), async {
+        ready.wait().await;
+        let lsn: String = sqlx::query_scalar("select pg_current_wal_insert_lsn()::text")
+            .fetch_one(pool).await.unwrap();
+        let tick = std::time::Instant::now();
+        start.wait().await;
+        while let Some(result) = tasks.join_next().await { result.unwrap(); }
+        let wall_us = tick.elapsed().as_micros();
+        let wal: i64 = sqlx::query_scalar("select pg_wal_lsn_diff(pg_current_wal_insert_lsn(), $1::text::pg_lsn)::bigint")
+            .bind(lsn).fetch_one(pool).await.unwrap();
+        eprintln!("TIMING_BATCH workers={workers} pages={} wall_us={wall_us} wal_bytes={wal}", workers * 10);
+    }).await.expect("fixed timing fixture deadline");
+}
+
+async fn compact_lane(
+    pool: &PgPool,
+    lane: i64,
+    timing: Option<(&tokio::sync::Barrier, &tokio::sync::Barrier)>,
+) {
     use setups_db::resistance_live::fixed::controller as store;
     let resident_mode=std::env::var_os("FIXED_RESIDENT_EXPERIMENT").is_some();
     let load_tick=std::time::Instant::now();
@@ -167,13 +204,16 @@ async fn compact_next_pages(pool: &PgPool) {
     setups_db::settings_set(pool,"live",&json!({"enabled":true})).await.unwrap();
     setups_db::settings_set(pool,"algorithm:resistance_short",&json!({"enabled":true,"params":params})).await.unwrap();
     let origin=rows[0].0;let floor=rows[20000].0;
+    let instrument = if lane == 1 { instrument() } else { carrier::Instrument {symbol:"TEST2".into(), ..instrument()} };
+    let key = format!("bybit/linear/{}", instrument.symbol);
     let source=Source::new(origin);
     { let mut feed=source.0.lock().unwrap();feed.bars=rows[..20010].iter().map(|r|serde_json::from_value(json!({"openTimeUnix":r.0,"closeTimeUnix":r.0+60,"high":r.1,"low":r.2,"close":r.3})).unwrap()).collect(); }
-    let captured=capture_source(&source,1,&instrument(),floor,None).await.unwrap();
+    let captured=capture_source(&source,lane,&instrument,floor,None).await.unwrap();
     let control=fixed::read_control(pool).await.unwrap();let mut tx=pool.begin().await.unwrap();
-    let fence=fixed::bind_source_in(&mut tx,&control,"bybit/linear/TEST",None,&captured).await.unwrap().unwrap();
+    let fence=fixed::bind_source_in(&mut tx,&control,&key,None,&captured).await.unwrap().unwrap();
     let snapshot=fixed::Snapshot{control,source:captured,fence};tx.commit().await.unwrap();
-    let admitted=admission(&snapshot,floor);
+    let admission=||Admission::from_snapshot(snapshot.clone(),lane,instrument.clone(),floor).unwrap();
+    let admitted=admission();
     let mut reference=ResistanceShortDetector::new(admitted.identity.clone(),admitted.params.clone(),admitted.bootstrap,Default::default()).unwrap();
     let hlc=|r:&(i64,String,String,String,String)|serde_json::from_value(json!({"high":r.1,"low":r.2,"close":r.3})).unwrap();
     let inputs:Vec<_>=rows[..20010].iter().map(hlc).collect();
@@ -185,28 +225,32 @@ async fn compact_next_pages(pool: &PgPool) {
     let tick=std::time::Instant::now();for bar in &spike_bars[..20000] {std::hint::black_box(spike.push(bar).unwrap());}
     eprintln!("TIMING_PREFIX detector=spike rows=20000 us={}",tick.elapsed().as_micros());
     assert!(matches!(reference.encode_checkpoint(),Err(setups_detector::ResistanceDetectorError::CheckpointTooLarge)));
-    let initial=state::PreparedState::capture_compact("admin".into(),"bybit/linear/TEST".into(),state::Scope::Fixed{generation:snapshot.fence.generation},&reference).unwrap();
+    let initial=state::PreparedState::capture_compact("admin".into(),key.clone(),state::Scope::Fixed{generation:snapshot.fence.generation},&reference).unwrap();
     let stored_admission=store::Admission{version:1,fence:snapshot.fence.clone(),bootstrap:reference.bootstrap(),reconstruction_cutoff:floor};
-    let mut tx=pool.begin().await.unwrap();assert!(store::admit_in(&mut tx,&snapshot,1,None,&stored_admission).await.unwrap());tx.commit().await.unwrap();
-    let mut record=store::load(pool,"bybit/linear/TEST").await.unwrap().unwrap();
+    let mut tx=pool.begin().await.unwrap();assert!(store::admit_in(&mut tx,&snapshot,lane,None,&stored_admission).await.unwrap());tx.commit().await.unwrap();
+    let mut record=store::load(pool,&key).await.unwrap().unwrap();
     let mut tx=pool.begin().await.unwrap();
     let head=state::compare_and_swap_in(&mut tx,&initial,None,Default::default()).await.unwrap().unwrap();
     let progress=Progress{version:1,fence:snapshot.fence.clone(),bootstrap:reference.bootstrap(),head:head.clone(),read_token:TailReadToken{epoch:"adapter-fixture".into(),revision:"0".into()}};
-    assert!(store::save_in(&mut tx,"bybit/linear/TEST",&record.stamp,&record.admission,initial.identity(),&json!(progress)).await.unwrap());tx.commit().await.unwrap();
-    record=store::load(pool,"bybit/linear/TEST").await.unwrap().unwrap();
-    let mut run=Run::restore(admission(&snapshot,floor),store::load_state(pool,&record).await.unwrap().unwrap(),serde_json::from_value(record.progress.clone().unwrap()).unwrap()).unwrap();
+    assert!(store::save_in(&mut tx,&key,&record.stamp,&record.admission,initial.identity(),&json!(progress)).await.unwrap());tx.commit().await.unwrap();
+    record=store::load(pool,&key).await.unwrap().unwrap();
+    let mut run=Run::restore(admission(),store::load_state(pool,&record).await.unwrap().unwrap(),serde_json::from_value(record.progress.clone().unwrap()).unwrap()).unwrap();
     let mut resident=resident_mode.then(||ResistanceShortDetector::from_checkpoint(initial.bytes(),&initial.identity().detector,initial.identity().params.clone(),initial.identity().bootstrap,Default::default()).unwrap());
     let mut total_setups=0;
+    if let Some((ready, start)) = timing {
+        ready.wait().await;
+        start.wait().await;
+    }
     for (n,row) in rows[20000..20010].iter().enumerate() {
         let tick=std::time::Instant::now();
         let expected=reference.push(row.0,Some(inputs[20000+n]),row.0+60).unwrap();
         let resistance_ns=tick.elapsed().as_nanos();
         let tick=std::time::Instant::now();std::hint::black_box(spike.push(&spike_bars[20000+n]).unwrap());let spike_ns=tick.elapsed().as_nanos();
         let tick=std::time::Instant::now();
-        let prepared=if let Some(detector)=resident.take() {
-            let (prepared,next)=resident_fixture_prepare(run,detector,&source,row.0+60).await;resident=Some(next);prepared
+        let (prepared,capture_us)=if let Some(detector)=resident.take() {
+            let (prepared,next,capture)=resident_fixture_prepare(run,detector,&source,row.0+60).await;resident=Some(next);(prepared,capture)
         } else {
-            let Preparation::Page(prepared)=run.prepare_compact(&source,row.0+60,"Compact fixed fixture",None).await.unwrap() else {panic!("next page required")};prepared
+            let Preparation::Page(prepared)=run.prepare_compact(&source,row.0+60,"Compact fixed fixture",None).await.unwrap() else {panic!("next page required")};(prepared,0)
         };
         let prepare_us=tick.elapsed().as_micros();
         assert_eq!(prepared.range(),(row.0,row.0+60));
@@ -216,48 +260,61 @@ async fn compact_next_pages(pool: &PgPool) {
         let tick=std::time::Instant::now();let proof=prepared.revalidate(&source,None).await.unwrap();let revalidate_us=tick.elapsed().as_micros();
         let tick=std::time::Instant::now();
         let mut tx=pool.begin().await.unwrap();
+        let begin_us=tick.elapsed().as_micros();
+        let phase=std::time::Instant::now();
         let progress=prepared.persist_in(&mut tx,&proof,Default::default(),None).await.unwrap().unwrap();
-        assert!(store::save_in(&mut tx,"bybit/linear/TEST",&record.stamp,&record.admission,prepared.identity(),&json!(progress)).await.unwrap());tx.commit().await.unwrap();
+        let state_us=phase.elapsed().as_micros();
+        let phase=std::time::Instant::now();
+        assert!(store::save_in(&mut tx,&key,&record.stamp,&record.admission,prepared.identity(),&json!(progress)).await.unwrap());
+        let progress_us=phase.elapsed().as_micros();
+        let phase=std::time::Instant::now();
+        tx.commit().await.unwrap();
+        let commit_us=phase.elapsed().as_micros();
         let persist_us=tick.elapsed().as_micros();
         // Only a known matching committed successor permits retaining RAM.
         assert_eq!(progress.head.checksum,digest(prepared.state.bytes()));
         assert_eq!(progress.head.next_open_unix,reference.next_open_at());
         assert_eq!(progress.head.id,head.id);assert_eq!(progress.head.sequence,n as i64+2);
-        let mut stale=pool.begin().await.unwrap();assert!(prepared.persist_in(&mut stale,&proof,Default::default(),None).await.unwrap().is_none());stale.rollback().await.unwrap();
+        if timing.is_none() {
+            let mut stale=pool.begin().await.unwrap();assert!(prepared.persist_in(&mut stale,&proof,Default::default(),None).await.unwrap().is_none());stale.rollback().await.unwrap();
+        }
         let tick=std::time::Instant::now();
-        record=store::load(pool,"bybit/linear/TEST").await.unwrap().unwrap();
+        record=store::load(pool,&key).await.unwrap().unwrap();
         let loaded_progress:Progress=serde_json::from_value(record.progress.clone().unwrap()).unwrap();
         let saved=store::load_state(pool,&record).await.unwrap().unwrap();let load_us=tick.elapsed().as_micros();
         assert_eq!(saved.payload,reference.encode_compact_checkpoint().unwrap());
         let tick=std::time::Instant::now();
-        run=if resident_mode { prepared.into_run(loaded_progress).unwrap() } else {Run::restore(admission(&snapshot,floor),saved,loaded_progress).unwrap()};
+        run=if resident_mode { prepared.into_run(loaded_progress).unwrap() } else {Run::restore(admission(),saved,loaded_progress).unwrap()};
         let restore_us=tick.elapsed().as_micros();
         assert_eq!(run.cursor(),reference.next_open_at());assert_eq!(run.checkpoint,reference.encode_compact_checkpoint().unwrap());
         eprintln!("TIMING_PAGE resident={} sample={} resistance_ns={} spike_ns={} prepare_us={} revalidate_us={} persist_commit_us={} db_load_us={} restore_or_accept_us={} bytes={} setups={}",resident_mode,n+1,resistance_ns,spike_ns,prepare_us,revalidate_us,persist_us,load_us,restore_us,run.checkpoint.len(),expected.setup.as_slice().len());
-        if resident_mode && n==4 {
+        if timing.is_some() {
+            eprintln!("TIMING_WRITE lane={lane} sample={} capture_us={capture_us} begin_us={begin_us} state_us={state_us} progress_us={progress_us} commit_us={commit_us}",n+1);
+        }
+        if resident_mode && timing.is_none() && n==4 {
             // Eviction, tentative advance and rollback must discard advanced RAM.
             drop(resident.take());
             let committed=store::load_state(pool,&record).await.unwrap().unwrap();
             let tentative=ResistanceShortDetector::from_checkpoint(&committed.payload,&committed.identity.detector,committed.identity.params.clone(),committed.identity.bootstrap,Default::default()).unwrap();
-            let (candidate,tentative)=resident_fixture_prepare(run,tentative,&source,rows[20005].0+60).await;
+            let (candidate,tentative,_)=resident_fixture_prepare(run,tentative,&source,rows[20005].0+60).await;
             let proof=candidate.revalidate(&source,None).await.unwrap();let before=counts(pool).await;
-            let mut tx=pool.begin().await.unwrap();let rolled=candidate.persist_in(&mut tx,&proof,Default::default(),None).await.unwrap().unwrap();assert!(store::save_in(&mut tx,"bybit/linear/TEST",&record.stamp,&record.admission,candidate.identity(),&json!(rolled)).await.unwrap());tx.rollback().await.unwrap();
+            let mut tx=pool.begin().await.unwrap();let rolled=candidate.persist_in(&mut tx,&proof,Default::default(),None).await.unwrap().unwrap();assert!(store::save_in(&mut tx,&key,&record.stamp,&record.admission,candidate.identity(),&json!(rolled)).await.unwrap());tx.rollback().await.unwrap();
             drop(candidate);drop(tentative);
             assert_eq!(counts(pool).await,before);
-            let reloaded=store::load(pool,"bybit/linear/TEST").await.unwrap().unwrap();assert_eq!(reloaded.stamp,record.stamp);assert_eq!(reloaded.progress,record.progress);
+            let reloaded=store::load(pool,&key).await.unwrap().unwrap();assert_eq!(reloaded.stamp,record.stamp);assert_eq!(reloaded.progress,record.progress);
             let saved=store::load_state(pool,&reloaded).await.unwrap().unwrap();assert_eq!(saved.head,committed.head);assert_eq!(saved.payload,committed.payload);
             resident=Some(ResistanceShortDetector::from_checkpoint(&saved.payload,&saved.identity.detector,saved.identity.params.clone(),saved.identity.bootstrap,Default::default()).unwrap());
-            run=Run::restore(admission(&snapshot,floor),saved,serde_json::from_value(reloaded.progress.unwrap()).unwrap()).unwrap();
+            run=Run::restore(admission(),saved,serde_json::from_value(reloaded.progress.unwrap()).unwrap()).unwrap();
             assert_eq!(resident.as_ref().unwrap().next_open_at(),run.cursor());
             eprintln!("RESIDENT_RECOVERY eviction=true rollback=true advanced_ram_discarded=true durable_head_unchanged=true");
         }
     }
     let (_,setups,_,_)=counts(pool).await;assert_eq!(setups,total_setups as i64);
-    assert_eq!(source.0.lock().unwrap().reads.len(),if resident_mode {11} else {10});
+    assert_eq!(source.0.lock().unwrap().reads.len(),if resident_mode && timing.is_none() {11} else {10});
 }
 
 // Test-only hot-page adapter, using the same checked replay and source proofs.
-async fn resident_fixture_prepare(run: Run, detector: ResistanceShortDetector, source: &Source, cutoff: i64) -> (Prepared,ResistanceShortDetector) {
+async fn resident_fixture_prepare(run: Run, detector: ResistanceShortDetector, source: &Source, cutoff: i64) -> (Prepared,ResistanceShortDetector,u128) {
     assert_eq!(run.cursor(),detector.next_open_at());
     assert!(run.head.is_some());
     let before=run.admission.verify(source,run.cursor,&run.read_token,cutoff,None).await.unwrap();
@@ -265,10 +322,12 @@ async fn resident_fixture_prepare(run: Run, detector: ResistanceShortDetector, s
     assert_ne!(page.stop,ResistanceReplayStop::Cancelled);
     let detector=page.checkpoint.into_detector();
     let after=run.admission.verify(source,detector.next_open_at(),&before,cutoff,None).await.unwrap();
+    let phase=std::time::Instant::now();
     let state=state::PreparedState::capture_compact("admin".into(),run.admission.fence.instrument_key.clone(),state::Scope::Fixed{generation:run.admission.fence.generation},&detector).unwrap();
+    let capture_us=phase.elapsed().as_micros();
     let setups=page.setups;
     assert!(setups.is_empty(),"this timing harness only covers the saved zero-event bars");
-    (Prepared{admission:run.admission,state,previous:run.head,from:run.cursor,to:detector.next_open_at(),cutoff,read_token:after,events:Vec::new(),setups,readiness:page.readiness,stop:page.stop},detector)
+    (Prepared{admission:run.admission,state,previous:run.head,from:run.cursor,to:detector.next_open_at(),cutoff,read_token:after,events:Vec::new(),setups,readiness:page.readiness,stop:page.stop},detector,capture_us)
 }
 async fn save_progress(tx: &mut Transaction<'_, Postgres>, progress: &Progress) {
     // Fixture controller store only. Production metadata ownership remains an
@@ -297,7 +356,7 @@ async fn inactive_native_fixed_adapter_canonical_atomic_restart_gap_and_fence() 
     fixed_sql_fixture(false).await;
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires isolated TEST_DATABASE_URL and saved RESISTANCE_REAL_BARS"]
 async fn compact_fixed_prepare_large_next_pages_persist_reload_and_match() {
     fixed_sql_fixture(true).await;
