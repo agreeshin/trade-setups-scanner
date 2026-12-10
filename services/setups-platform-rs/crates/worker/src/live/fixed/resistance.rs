@@ -451,15 +451,11 @@ impl Run {
             admission.bootstrap,
             Default::default(),
         )?;
-        let checked = state::PreparedState::capture(
-            "admin".into(),
-            admission.fence.instrument_key.clone(),
-            state::Scope::Fixed {
-                generation: admission.fence.generation,
-            },
-            &detector,
-        )?;
-        if checked.identity() != &saved.identity
+        // All other identity fields are bound above and by the native decoder.
+        // Verification must not serialize a valid compact state back into v1.
+        if saved.identity.algorithm_version != RESISTANCE_SHORT_ALGORITHM_VERSION
+            || saved.identity.codec_limits != serde_json::to_value(detector.limits())
+                .map_err(|_| Error::Invalid("restore_codec_limits"))?
             || detector.next_open_at() != saved.head.next_open_unix
         {
             return Err(Error::Invalid("restore_cursor_or_codec"));

@@ -105,6 +105,51 @@ fn instrument() -> carrier::Instrument {
 fn admission(snapshot: &fixed::Snapshot, floor: i64) -> Admission {
     Admission::from_snapshot(snapshot.clone(), 1, instrument(), floor).unwrap()
 }
+
+#[test]
+#[ignore = "requires saved real BTC fixture via RESISTANCE_REAL_BARS"]
+fn fixed_restore_accepts_large_compact_without_v1_reencode_and_rejects_bad_metadata() {
+    let input=std::fs::read(std::env::var("RESISTANCE_REAL_BARS").expect("saved fixture required")).unwrap();
+    assert_eq!(digest(&input),"64b5ebf8b341007eac0b60a51c3b31371a983ca50871e80dab789e1291aa6761");
+    let rows:Vec<(i64,String,String,String,String)>=serde_json::from_slice(&input).unwrap();
+    let params:ResistanceShortParams=serde_json::from_value(json!({"pivot":{"leftMinutes":7200,"rightMinutes":7200,"confirmationMinutes":60},"minScore":3,"imbalance":{"timeframes":["1h","4h","1d"],"minWidthPercent":2},"divergence":{"length":14,"maxLag":3,"leftBars":1,"rightBars":1,"maxDistance":300,"minMultiplicity":1},"cooldownMinutes":60,"requireDivergence":true,"approachDistancePct":5,"divergenceTimeframes":["15m","1h"]})).unwrap();
+    let identity:ResistanceDetectorIdentity=serde_json::from_value(json!({"consumer":"fixture","source":{"venue":"bybit","instrument":"TEST","source":"canonical-1m","snapshot":"adapter-fixture/0","timeframe":{"kind":"fixed","seconds":60,"alignment_offset_seconds":0},"canonical_start":rows[0].0}})).unwrap();
+    let source=fixed::Source::from_detector(&identity).unwrap();
+    let fence=fixed::Fence {version:1,algorithm_version:RESISTANCE_SHORT_ALGORITHM_VERSION.into(),generation:1,instrument_key:"bybit/linear/TEST".into(),source:fixed::SourceHead{generation:1,hash:source.hash().into()}};
+    let snapshot=fixed::Snapshot{control:fixed::Control{generation:1,enabled:true,params,list_configured:true},source,fence};
+    let floor=rows[20000].0+60;
+    let admitted=admission(&snapshot,floor);
+    let mut detector=ResistanceShortDetector::new(admitted.identity.clone(),admitted.params.clone(),admitted.bootstrap,Default::default()).unwrap();
+    for row in &rows[..20000] {
+        let hlc=serde_json::from_value(json!({"high":row.1,"low":row.2,"close":row.3})).unwrap();
+        detector.push(row.0,Some(hlc),row.0+60).unwrap();
+    }
+    assert!(matches!(detector.encode_checkpoint(),Err(setups_detector::ResistanceDetectorError::CheckpointTooLarge)));
+    let prepared=state::PreparedState::capture_compact("admin".into(),"bybit/linear/TEST".into(),state::Scope::Fixed{generation:1},&detector).unwrap();
+    let head=state::Head{id:1,identity_hash:"fixture-loaded-head".into(),sequence:20,next_open_unix:detector.next_open_at(),checksum:digest(prepared.bytes())};
+    let progress=Progress{version:1,fence:snapshot.fence.clone(),bootstrap:detector.bootstrap(),head:head.clone(),read_token:TailReadToken{epoch:"adapter-fixture".into(),revision:"0".into()}};
+    let saved=||state::StoredState{identity:prepared.identity().clone(),head:head.clone(),payload:prepared.bytes().to_vec()};
+    let tick=std::time::Instant::now();
+    let run=Run::restore(admission(&snapshot,floor),saved(),progress.clone()).unwrap();
+    eprintln!("FIXED_RESTORE_V2_REAL bars=20000 bytes={} restore_us={} cursor={} legacy_encode=CheckpointTooLarge",prepared.bytes().len(),tick.elapsed().as_micros(),run.cursor());
+    assert_eq!(run.cursor(),detector.next_open_at());assert_eq!(run.checkpoint,prepared.bytes());
+    let mut bad=saved();bad.identity.algorithm_version="wrong".into();
+    assert!(matches!(Run::restore(admission(&snapshot,floor),bad,progress.clone()),Err(Error::Invalid("restore_cursor_or_codec"))));
+    let mut bad=saved();bad.identity.codec_limits["max_retained_bytes"]=json!(1);
+    assert!(matches!(Run::restore(admission(&snapshot,floor),bad,progress.clone()),Err(Error::Invalid("restore_cursor_or_codec"))));
+    let mut bad=saved();bad.identity.owner_id="other".into();
+    assert!(Run::restore(admission(&snapshot,floor),bad,progress.clone()).is_err());
+    let mut bad=saved();bad.identity.detector.source.snapshot="other/0".into();
+    assert!(Run::restore(admission(&snapshot,floor),bad,progress.clone()).is_err());
+    let mut bad=saved();bad.head.next_open_unix+=60;let mut wrong_progress=progress.clone();wrong_progress.head=bad.head.clone();
+    assert!(matches!(Run::restore(admission(&snapshot,floor),bad,wrong_progress),Err(Error::Invalid("restore_cursor_or_codec"))));
+    let mut wrong_progress=progress.clone();wrong_progress.fence.generation+=1;
+    assert!(Run::restore(admission(&snapshot,floor),saved(),wrong_progress).is_err());
+    let mut wrong_progress=progress.clone();wrong_progress.read_token.epoch="other".into();
+    assert!(matches!(Run::restore(admission(&snapshot,floor),saved(),wrong_progress),Err(Error::SourceChanged)));
+    let mut bad=saved();bad.payload[30]^=1;
+    assert!(Run::restore(admission(&snapshot,floor),bad,progress).is_err());
+}
 async fn counts(pool: &PgPool) -> (i64, i64, i64, i64) {
     sqlx::query_as("select (select count(*) from resistance_live_states),(select count(*) from live_setups where algorithm_id='resistance_short'),(select count(*) from adaptive_notification_outbox),(select count(*) from telegram_delivery_outbox)")
         .fetch_one(pool).await.unwrap()
