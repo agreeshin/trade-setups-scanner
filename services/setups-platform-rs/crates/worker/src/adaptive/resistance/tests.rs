@@ -764,6 +764,119 @@ fn native_disposition_requires_complete_score_and_available_divergence() {
     );
 }
 #[tokio::test]
+async fn native_compact_preparation_matches_default_without_activation() {
+    let source=Source::new(0);
+    let default=Run::new(initialized_profile(3600),instrument(),1,&source,3600,None).await.unwrap().prepare(&source,3600,None).await.unwrap();
+    assert_eq!(serde_json::from_slice::<Value>(default.state.bytes()).unwrap()["format_version"],1);
+    let compact=Run::new(initialized_profile(3600),instrument(),1,&source,3600,None).await.unwrap().prepare_compact(&source,3600,None).await.unwrap();
+    let detector=ResistanceShortDetector::from_checkpoint(default.state.bytes(),&default.identity().detector,default.identity().params.clone(),default.identity().bootstrap,Default::default()).unwrap();
+    assert_eq!(compact.state.bytes(),detector.encode_compact_checkpoint().unwrap());
+    assert_eq!(compact.cursor(),default.cursor());assert_eq!(compact.events.len(),default.events.len());assert_eq!(compact.ready(),default.ready());
+    compact.revalidate(&source,None).await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires saved real BTC fixture via RESISTANCE_REAL_BARS"]
+async fn native_compact_preparation_restores_long_2938_without_activation() {
+    struct SavedBars(Vec<OhlcBarDto>);
+    impl OhlcSource for SavedBars {
+        async fn read(&self, query: &OhlcSourceQuery) -> Result<OhlcPage, String> {
+            let limit = query.limit.unwrap() as usize;
+            assert!((1..=1000).contains(&limit));
+            let start = self.0.partition_point(|bar| {
+                bar.open_time_unix < query.from_unix
+                    || query.after_unix.is_some_and(|after| bar.open_time_unix <= after)
+            });
+            let end = self.0.partition_point(|bar| bar.open_time_unix < query.to_unix);
+            let page_end = end.min(start + limit);
+            let bars = self.0[start..page_end].to_vec();
+            let next_cursor_unix = (page_end < end).then(|| bars.last().unwrap().open_time_unix);
+            Ok(OhlcPage { bars, next_cursor_unix })
+        }
+    }
+    impl VerifiedSource for SavedBars {
+        async fn observe(&self, query: &TailReadGuardQuery, _: i64) -> Result<Observation, Error> {
+            let token = TailReadToken { epoch: "adaptive-btc-fixture".into(), revision: "0".into() };
+            let status = match &query.previous {
+                None => TailReadGuardStatus::Unknown,
+                Some(previous) if previous == &token => TailReadGuardStatus::Valid,
+                Some(_) => TailReadGuardStatus::Invalid,
+            };
+            Ok(Observation {
+                instrument_id: query.instrument_id,
+                earliest_open: Some(self.0[0].open_time_unix),
+                guard: TailReadGuard { status, token: Some(token) },
+            })
+        }
+    }
+    let input = std::fs::read(std::env::var_os("RESISTANCE_REAL_BARS").unwrap()).unwrap();
+    assert_eq!(format!("{:x}", Sha256::digest(&input)), "64b5ebf8b341007eac0b60a51c3b31371a983ca50871e80dab789e1291aa6761");
+    let rows: Vec<(i64, String, String, String, String)> = serde_json::from_slice(&input).unwrap();
+    let source = SavedBars(rows[..20_001].iter().map(|(open, high, low, close, _)| OhlcBarDto {
+        open_time_unix: *open, close_time_unix: open + 60,
+        high: high.parse().unwrap(), low: low.parse().unwrap(), close: close.parse().unwrap(),
+    }).collect());
+    let anchor = source.0[20_000].open_time_unix;
+    let mut profile = initialized_profile(anchor);
+    profile.params = serde_json::from_value(json!({
+        "pivot":{"leftMinutes":7200,"rightMinutes":7200,"confirmationMinutes":60},
+        "minScore":3,"approachDistancePct":5,"cooldownMinutes":60,"requireDivergence":true,
+        "imbalance":{"timeframes":["1h","4h","1d"],"minWidthPercent":2},
+        "divergenceTimeframes":["15m","1h"],
+        "divergence":{"length":14,"maxLag":3,"leftBars":1,"rightBars":1,"maxDistance":300,"minMultiplicity":1}
+    })).unwrap();
+    let mut instrument = instrument();
+    instrument.symbol = "BTCUSDT".into();
+    profile.instruments[0].symbol = instrument.symbol.clone();
+    profile.slot.live_readiness[0].instrument_key = "bybit/linear/BTCUSDT".into();
+    let cutoff = anchor + 60;
+    let mut run = Run::new(profile, instrument.clone(), 1, &source, cutoff, None).await.unwrap();
+    let mut reference = ResistanceShortDetector::new(run.identity.clone(), run.profile.params.clone(), run.bootstrap, Default::default()).unwrap();
+    let mut covered = 0;
+    let mut final_bytes = 0;
+    for (index, bars) in source.0.chunks(1000).enumerate() {
+        let expected_cursor = bars.last().unwrap().close_time_unix;
+        let target = if expected_cursor <= anchor { anchor } else { cutoff };
+        let mut setups = 0;
+        for bar in bars {
+            let output = reference.push(bar.open_time_unix, Some(setups_indicators::ResistanceHlc {
+                high: bar.high, low: bar.low, close: bar.close,
+            }), target).unwrap();
+            setups += usize::from(output.setup.is_some());
+        }
+        let prepared = run.prepare_compact(&source, cutoff, None).await.unwrap();
+        assert_eq!(prepared.cursor(), expected_cursor);
+        assert_eq!(prepared.cursor(), reference.next_open_at());
+        assert_eq!(prepared.selected, setups);
+        assert!(prepared.events.is_empty());
+        let last = reference.readiness_summary().unwrap().map(|(score, divergence_gate)| {
+            setups_replay::ResistanceReplayReadiness {
+                from_open_unix: expected_cursor - 60, to_open_unix: expected_cursor,
+                score, divergence_gate,
+            }
+        });
+        assert_eq!(prepared.disposition, Disposition::from_page(expected_cursor, target, last.as_ref()));
+        let bytes = reference.encode_compact_checkpoint().unwrap();
+        assert_eq!(prepared.state.bytes(), bytes);
+        assert!(bytes.len() <= setups_indicators::MAX_CHECKPOINT_BYTES);
+        let proof = prepared.revalidate(&source, None).await.unwrap();
+        let head = state::Head {
+            id: 1, identity_hash: digest(prepared.identity()).unwrap(), sequence: index as i64 + 1,
+            next_open_unix: expected_cursor, checksum: proof.checksum,
+        };
+        let progress = store::Progress { version: 1, instrument_id: 1, head: head.clone(), read_token: stored_token(proof.read_token) };
+        let saved = state::StoredState { identity: prepared.identity().clone(), head, payload: bytes };
+        final_bytes = saved.payload.len();
+        run = Run::restore(prepared.run.profile, instrument.clone(), progress, saved).unwrap();
+        covered += bars.len();
+    }
+    assert_eq!(covered, 20_001);
+    assert_eq!(run.cursor, cutoff);
+    assert!(matches!(reference.encode_checkpoint(), Err(setups_detector::ResistanceDetectorError::CheckpointTooLarge)));
+    eprintln!("ADAPTIVE_REAL_2938 bars={covered} pages=21 bytes={final_bytes} legacy_writer=CheckpointTooLarge");
+}
+
+#[tokio::test]
 async fn native_later_listing_uses_fresh_cutoff_without_reanchoring_activation() {
     let profile = initialized_profile(3600);
     let candidate = profile.candidate.clone();

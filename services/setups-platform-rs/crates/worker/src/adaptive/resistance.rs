@@ -585,10 +585,28 @@ impl Run {
         Ok(Disposition::from_page(self.cursor, cutoff, self.restored_readiness.as_ref()))
     }
     pub async fn prepare<S: VerifiedSource>(
+        self,
+        source: &S,
+        cutoff: i64,
+        cancel: Option<&CancelToken>,
+    ) -> Result<Prepared, Error> {
+        self.prepare_with_codec(source, cutoff, cancel, false).await
+    }
+    /// Explicit opt-in; existing live callers continue writing v1 checkpoints.
+    pub async fn prepare_compact<S: VerifiedSource>(
+        self,
+        source: &S,
+        cutoff: i64,
+        cancel: Option<&CancelToken>,
+    ) -> Result<Prepared, Error> {
+        self.prepare_with_codec(source, cutoff, cancel, true).await
+    }
+    async fn prepare_with_codec<S: VerifiedSource>(
         mut self,
         source: &S,
         cutoff: i64,
         cancel: Option<&CancelToken>,
+        compact: bool,
     ) -> Result<Prepared, Error> {
         cancelled(cancel)?;
         if cutoff < self.cursor
@@ -637,7 +655,7 @@ impl Run {
             },
             detector: std::mem::take(&mut self.checkpoint),
         };
-        let page = setups_replay::resistance_replay_page(
+        let page = setups_replay::resistance_replay_page_resident(
             ResistanceReplayOptions {
                 source,
                 identity: &self.identity,
@@ -657,6 +675,7 @@ impl Run {
                 max_output_bytes: 128 * 1024,
                 source_timeout: Duration::from_secs(2),
             },
+            None,
         )
         .await?;
         drop(checkpoint);
@@ -674,13 +693,7 @@ impl Run {
                 cancel,
             )
             .await?;
-        let detector = ResistanceShortDetector::from_checkpoint(
-            &page.checkpoint.detector,
-            &self.identity,
-            self.profile.params.clone(),
-            self.bootstrap,
-            Default::default(),
-        )?;
+        let detector = page.checkpoint.into_detector();
         let publication_floor = self
             .profile
             .slot
@@ -712,7 +725,12 @@ impl Run {
         if cluster.last_raw_close_unix() != detector.last_signal_at() {
             return Err(Error::Invalid("cluster_cooldown_parity"));
         }
-        let state = state::PreparedState::capture(
+        let capture = if compact {
+            state::PreparedState::capture_compact
+        } else {
+            state::PreparedState::capture
+        };
+        let state = capture(
             self.profile.slot.owner_id.clone(),
             format!(
                 "{}/{}/{}",
