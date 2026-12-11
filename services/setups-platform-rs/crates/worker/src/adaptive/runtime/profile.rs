@@ -1,6 +1,6 @@
 use super::*;
 use std::{collections::BTreeSet, sync::Arc};
-use setups_domain::AdaptiveRecommendationSnapshot;
+use setups_domain::{AdaptiveRecommendationSnapshot, parameter_metadata::numeric_parameters};
 use setups_optimizer::{StudyInstrument, StudyRequest};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -56,6 +56,22 @@ mod tests {
             slot.selected_cell = json!({"tpPct":producer.tp_pct,"slPct":producer.sl_pct,"rawR":producer.raw_r,"forecastR":0.5,"forecastMatrixR":0.5});
             slot.mean_expectancy = producer.mean_r;
             LiveProfile::parse(&slot).unwrap();
+            let mut drop_slot = slot.clone();
+            let drop_params = AlgorithmParams::SpikeDrop(setups_domain::SpikeDropParams::default());
+            drop_slot.algorithm_id = drop_params.algorithm_id().into();
+            drop_slot.params = json!(drop_params);
+            drop_slot.spec["algorithmId"] = json!(drop_params.algorithm_id());
+            drop_slot.spec["algorithmVersion"] = json!(drop_params.algorithm_version());
+            drop_slot.spec["algorithmParams"] = drop_slot.params.clone();
+            drop_slot.result["recommendation"]["provenance"]["algorithmId"] = json!(drop_params.algorithm_id());
+            drop_slot.result["recommendation"]["provenance"]["algorithmVersion"] = json!(drop_params.algorithm_version());
+            assert_eq!(LiveProfile::parse(&drop_slot).unwrap().params, drop_params);
+            let mut wrong_id = drop_slot.clone();
+            wrong_id.params = slot.params.clone();
+            assert!(LiveProfile::parse(&wrong_id).is_err(), "wrong parameter family must fail");
+            drop_slot.spec["algorithmVersion"] = json!("unsupported");
+            drop_slot.result["recommendation"]["provenance"]["algorithmVersion"] = json!("unsupported");
+            assert!(LiveProfile::parse(&drop_slot).is_err(), "matching but unregistered versions must fail");
             slot.selected_cell["forecastR"] = json!(0.6);
             assert!(LiveProfile::parse(&slot).is_err(), "real metric tampering still fails closed");
         }
@@ -85,7 +101,8 @@ impl LiveProfile {
             Some(setups_domain::forecast::ForecastRecipe::TrendSumR {..})=>return Err(invalid("unsupported study forecast")),
         };
         let expected:BTreeSet<_>=spec.instruments.iter().cloned().collect();
-        if params.algorithm_id()!=slot.algorithm_id || params.algorithm_version()!=spec.algorithm_version
+        if params.algorithm_id()!=slot.algorithm_id
+            || !numeric_parameters(&slot.algorithm_id).is_some_and(|registration|registration.version==spec.algorithm_version)
             || snapshot.provenance.algorithm_id!=slot.algorithm_id || snapshot.provenance.algorithm_version!=spec.algorithm_version
             || snapshot.provenance.from_unix!=spec.from_unix || snapshot.provenance.to_unix!=spec.to_unix
             || snapshot.provenance.seed!=spec.seed
