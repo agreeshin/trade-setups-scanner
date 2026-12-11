@@ -9,7 +9,7 @@ use crate::validation::{invalid, parse_params, validate_analytics, validate_requ
 use crate::*;
 use serde::{Deserialize, Serialize};
 use setups_analytics::{AnalyticsSetup, CausalCluster, TradeDirection, find_candle_by_open_time};
-use setups_detector::PriceVolumeSpikeDetector;
+use setups_detector::create_numeric_detector;
 use setups_domain::{PushStatus, SpikeSetup};
 use setups_domain::expectancy::{
     EXPECTANCY_MAX_PERIOD_DAYS, EXPECTANCY_MAX_POINTS, UTC_DAY_SECONDS, UtcDailyInput,
@@ -785,7 +785,7 @@ pub(crate) fn materialize_inner(
             .iter()
             .find(|data| &data.instrument == identity)
             .expect("validated scope");
-        let mut detector = PriceVolumeSpikeDetector::with_params(params.clone(), None)
+        let mut detector = create_numeric_detector(params.clone(), None)
             .map_err(|error| StudyError::Detector(error.to_string()))?;
         let mut result = ContinuousInstrumentReplay {
             instrument: identity.clone(),

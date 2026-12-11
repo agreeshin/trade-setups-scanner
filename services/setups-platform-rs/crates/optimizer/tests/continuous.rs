@@ -1,7 +1,7 @@
 use serde_json::json;
 use setups_analytics::{CausalCluster, OhlcCandle, TradeDirection};
 use setups_detector::PriceVolumeSpikeDetector;
-use setups_domain::{AlgorithmParams, DetectorBar, SpikeParams, SpikeSetup};
+use setups_domain::{AlgorithmParams, DetectorBar, SpikeDropParams, SpikeParams, SpikeSetup};
 use setups_optimizer::*;
 use std::collections::BTreeMap;
 
@@ -216,6 +216,42 @@ fn continuous_search_materialization_and_reanalysis_preserve_exact_scope_and_axe
         )
         .is_err()
     );
+}
+
+#[test]
+fn continuous_materialization_preserves_spike_drop_signals() {
+    let params = AlgorithmParams::SpikeDrop(SpikeDropParams {
+        baseline_long_days: 1,
+        baseline_short_days: 1,
+        ..SpikeDropParams::default()
+    });
+    let mut spec = request();
+    spec.algorithm_id = params.algorithm_id().into();
+    spec.algorithm_version = params.algorithm_version().into();
+    spec.algorithm_params = serde_json::from_value(json!(params)).unwrap();
+    let mut data = snapshot(1500);
+    let instrument = &mut data.instruments[0];
+    for (index, (bar, candle)) in instrument.detector_bars.iter_mut().zip(&mut instrument.candles).enumerate() {
+        bar.close = format!("{:.8}", 100.0 * 0.87f64.powi(((index.saturating_sub(1434)) / 5) as i32));
+        let close: f64 = bar.close.parse().unwrap();
+        candle.open = close;
+        candle.high = close * 1.02;
+        candle.low = close * 0.98;
+        candle.close = close;
+    }
+    let context = context(&spec);
+    let bounds = required_continuous_input_bounds(&spec, context).unwrap();
+    let mut legacy = PriceVolumeSpikeDetector::with_params(params, None).unwrap();
+    let expected: Vec<_> = instrument.detector_bars.iter()
+        .filter(|bar| bar.open_time_unix >= bounds.detector_from_unix && bar.open_time_unix + 60 <= context.observation_cutoff)
+        .filter_map(|bar| legacy.push(bar).unwrap().setup)
+        .filter(|setup| (spec.from_unix..spec.to_unix).contains(&setup.close_time_unix))
+        .collect();
+    assert!(!expected.is_empty());
+    let replay = materialize_continuous(
+        &spec, &data, &candidate(&spec), context, &StudyLimits::default(), &CancelToken::new(),
+    ).unwrap().unwrap();
+    assert_eq!(replay.instruments[0].setups, expected);
 }
 
 #[test]
