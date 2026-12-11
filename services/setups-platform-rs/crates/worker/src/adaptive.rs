@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use setups_analytics::CausalCluster;
 use setups_db::continuous::AdaptiveInserted;
-use setups_detector::PriceVolumeSpikeDetector;
+use setups_detector::create_numeric_detector;
 use setups_domain::{AlgorithmParams, DetectorBar, SpikeSetup};
 use setups_replay::{CandleSource, CandleSourceQuery};
 use sha2::{Digest, Sha256};
@@ -209,7 +209,7 @@ pub async fn scan_adaptive_pages<S: CandleSource, D: AdaptiveStore>(
         last_raw_cluster_time: None,
     });
     let mut detector =
-        PriceVolumeSpikeDetector::with_params(options.params.clone(), state.last_raw_open_unix)?;
+        create_numeric_detector(options.params.clone(), state.last_raw_open_unix)?;
     let mut cluster = CausalCluster::new(
         i64::from(options.cluster_gap_minutes.unwrap_or(1)) * 60,
         state.last_raw_cluster_time,
@@ -394,7 +394,7 @@ pub async fn scan_adaptive_pages<S: CandleSource, D: AdaptiveStore>(
 mod tests {
     use super::*;
     use serde_json::json;
-    use setups_domain::SpikeParams;
+    use setups_domain::{SpikeDropParams, SpikeParams};
     use setups_replay::{ArrayCandleSource, CandleBarDto, SourceResult};
     use std::collections::HashSet;
     use std::sync::Mutex;
@@ -611,28 +611,39 @@ mod tests {
 
     #[tokio::test]
     async fn restart_restores_raw_cooldown_and_cluster_without_duplicate_publication() {
-        let f = fence();
-        let item = instrument();
-        let params = params();
-        let stop = AtomicBool::new(false);
-        let snapshot = json!({});
-        let store = MemoryStore::default();
-        let mut opts = options(&f, &item, &params, &snapshot, &stop);
-        opts.observation_close_unix = 86700;
-        scan_adaptive_pages(&bars(1450), &store, opts)
-            .await
-            .unwrap();
-        let checkpoint = store.state.lock().unwrap().checkpoint.clone();
-        let mut opts = options(&f, &item, &params, &snapshot, &stop);
-        opts.checkpoint = checkpoint;
-        assert_eq!(
-            scan_adaptive_pages(&bars(1450), &store, opts)
-                .await
-                .unwrap()
-                .inserted,
-            0
-        );
-        assert_eq!(store.state.lock().unwrap().setups.len(), 1);
+        let drop = AlgorithmParams::SpikeDrop(SpikeDropParams {
+            baseline_long_days: 1,
+            baseline_short_days: 1,
+            window_minutes: 1,
+            price_drop_pct: "0".into(),
+            volume_multiplier: "0".into(),
+            cooldown_minutes: 1,
+            ..SpikeDropParams::default()
+        });
+        for params in [params(), drop] {
+            let mut f = fence();
+            f.algorithm_id = params.algorithm_id().into();
+            let item = instrument();
+            let stop = AtomicBool::new(false);
+            let snapshot = json!({});
+            let store = MemoryStore::default();
+            let source = bars(1450);
+            let mut opts = options(&f, &item, &params, &snapshot, &stop);
+            opts.observation_close_unix = 86700;
+            let first = scan_adaptive_pages(&source, &store, opts).await.unwrap();
+            assert_eq!(first.inserted, 1);
+            let checkpoint = store.state.lock().unwrap().checkpoint.clone();
+            let mut opts = options(&f, &item, &params, &snapshot, &stop);
+            opts.checkpoint = checkpoint;
+            let resumed = scan_adaptive_pages(&source, &store, opts).await.unwrap();
+            assert!(resumed.raw_signals > 0);
+            assert_eq!(resumed.inserted, 0);
+            let state = store.state.lock().unwrap();
+            assert_eq!(state.setups.len(), 1);
+            assert_eq!(state.setups[0].raw.algorithm_id, params.algorithm_id());
+            assert_eq!(state.notified, vec![1]);
+            assert_eq!(state.checkpoint.as_ref().unwrap().next_open_unix, 87000);
+        }
     }
 
     #[tokio::test]
