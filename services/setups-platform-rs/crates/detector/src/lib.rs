@@ -52,6 +52,17 @@ pub struct PriceVolumeSpikeDetector {
     last_setup_time: Option<i64>,
 }
 
+/// Numeric detector registration keyed by the decoded parameter variant.
+pub fn create_numeric_detector(
+    params: AlgorithmParams,
+    last_setup_time: Option<i64>,
+) -> Result<PriceVolumeSpikeDetector, DecimalError> {
+    match params {
+        AlgorithmParams::Spike(params) => PriceVolumeSpikeDetector::new(params, last_setup_time),
+        AlgorithmParams::SpikeDrop(params) => PriceVolumeSpikeDetector::new_drop(params, last_setup_time),
+    }
+}
+
 impl PriceVolumeSpikeDetector {
     pub fn new(params: SpikeParams, last_setup_time: Option<i64>) -> Result<Self, DecimalError> {
         Self::with_params(AlgorithmParams::Spike(params), last_setup_time)
@@ -438,6 +449,24 @@ mod tests {
             last = Some(detector.push(entry).expect("push succeeds"));
         }
         last.expect("at least one bar")
+    }
+
+    #[test]
+    fn registered_numeric_detectors_match_legacy_replay_output() {
+        for (params, close) in [
+            (AlgorithmParams::Spike(spike_params()), "112"),
+            (AlgorithmParams::SpikeDrop(drop_params()), "88"),
+        ] {
+            let mut registered = create_numeric_detector(params.clone(), None).unwrap();
+            let mut legacy = PriceVolumeSpikeDetector::with_params(params, None).unwrap();
+            let mut emitted = false;
+            for entry in series(close, "10", "3000") {
+                let result = registered.push(&entry).unwrap();
+                emitted |= result.setup.is_some();
+                assert_eq!(result, legacy.push(&entry).unwrap());
+            }
+            assert!(emitted);
+        }
     }
 
     #[test]

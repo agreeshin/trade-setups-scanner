@@ -3,7 +3,7 @@ use setups_db::admission::{ReplayAdmissionLimits, admit_replay_cache_miss, inter
 use setups_db::runs::complete_run_from_cache_by_key;
 use setups_db::{DbError, ReplayRun, settings_get};
 use setups_db::{canonical_cache_key, fail_interrupted_runs, run_query};
-use setups_detector::PriceVolumeSpikeDetector;
+use setups_detector::create_numeric_detector;
 use setups_detector::quality::{QualityInterval, ReplayQuality, ReplayQualityTracker};
 use setups_domain::decimal::DecimalError;
 use setups_domain::{
@@ -135,7 +135,7 @@ async fn run_one_inner<S: CandleSource>(
     let from_unix = run.from_ts.timestamp();
     let to_unix = run.to_ts.timestamp();
     let required_minutes = run.params.baseline_long_days() as u64 * 1440;
-    let mut detector = PriceVolumeSpikeDetector::with_params(run.params.clone(), None)?;
+    let mut detector = create_numeric_detector(run.params.clone(), None)?;
     let mut tracker = ReplayQualityTracker::new(from_unix, to_unix, required_minutes);
     let warmup_from = from_unix - required_minutes as i64 * 60;
     let mut warmup_minutes: i64 = 0;
