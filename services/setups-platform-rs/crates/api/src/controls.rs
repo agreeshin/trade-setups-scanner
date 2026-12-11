@@ -48,6 +48,7 @@ struct AlgorithmRegistration {
     numeric_module: Option<ManualNumericModule>,
     replay: Option<crate::replay::ReplayAdapter>,
     continuous: Option<ContinuousAdapter>,
+    actual_refresh: bool,
     manual_executor: crate::optimization::manual_runtime::ManualExecutor,
 }
 
@@ -67,6 +68,7 @@ const ALGORITHMS: &[AlgorithmRegistration] = &[
         numeric_module: Some(ManualNumericModule::SPIKE),
         replay: Some(crate::replay::ReplayAdapter::SPIKE),
         continuous: Some(ContinuousAdapter::Legacy),
+        actual_refresh: true,
         manual_executor: crate::optimization::manual_runtime::numeric,
     },
     AlgorithmRegistration {
@@ -79,6 +81,7 @@ const ALGORITHMS: &[AlgorithmRegistration] = &[
         numeric_module: Some(ManualNumericModule::SPIKE_DROP),
         replay: Some(crate::replay::ReplayAdapter::SPIKE_DROP),
         continuous: Some(ContinuousAdapter::Legacy),
+        actual_refresh: true,
         manual_executor: crate::optimization::manual_runtime::numeric,
     },
     AlgorithmRegistration {
@@ -91,6 +94,7 @@ const ALGORITHMS: &[AlgorithmRegistration] = &[
         numeric_module: None,
         replay: Some(crate::replay::ReplayAdapter::Resistance),
         continuous: Some(ContinuousAdapter::Resistance),
+        actual_refresh: false,
         manual_executor: crate::optimization::manual_runtime::resistance_executor,
     },
 ];
@@ -114,6 +118,7 @@ fn algorithm_registration(id: &str) -> Option<&'static AlgorithmRegistration> {
         manual_executor: crate::optimization::manual_runtime::dispatch_fixture,
         replay: None,
         continuous: None,
+        actual_refresh: false,
     }, AlgorithmRegistration {
         id: "manual-numeric-fixture",
         version: "1",
@@ -122,6 +127,7 @@ fn algorithm_registration(id: &str) -> Option<&'static AlgorithmRegistration> {
         description: "Exercises the real numeric executor",
         replay: None,
         continuous: None,
+        actual_refresh: false,
         manual_study: ManualStudyFormat::Numeric,
         numeric_module: Some(ManualNumericModule {
             parameters: setups_optimizer::ManualParameterContract {
@@ -166,6 +172,10 @@ pub(crate) fn manual_study_format(id: &str) -> Option<ManualStudyFormat> {
 
 pub(crate) fn continuous_adapter(id: &str) -> Option<ContinuousAdapter> {
     algorithm_registration(id)?.continuous
+}
+
+pub(crate) fn actual_refresh_supported(id: &str) -> Option<bool> {
+    algorithm_registration(id).map(|registration| registration.actual_refresh)
 }
 
 pub(crate) fn manual_executor(id: &str) -> Option<crate::optimization::manual_runtime::ManualExecutor> {

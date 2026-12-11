@@ -238,7 +238,7 @@ async fn continuous_put(
     if b.revision <= 0 {
         return error(StatusCode::BAD_REQUEST, "invalid_revision");
     }
-    if b.enabled && !db::continuous::automatic_supported(&q.algorithm_id) {
+    if b.enabled && crate::controls::actual_refresh_supported(&q.algorithm_id) != Some(true) {
         return error(
             StatusCode::CONFLICT,
             "study_actual_native_refresh_unsupported",

@@ -119,7 +119,21 @@ pub async fn source(
     owner: &str,
     cutoff: i64,
 ) -> Result<Source, &'static str> {
-    if native_study(pool, study, owner).await? {
+    let (row_id, spec_id): (String, Option<String>) = sqlx::query_as(
+        "select algorithm_id, spec->>'algorithmId' from optimization_studies where id=$1 and owner_id=$2",
+    )
+    .bind(study)
+    .bind(owner)
+    .fetch_optional(pool)
+    .await
+    .map_err(|_| "study_actual_storage_unavailable")?
+    .ok_or("study_not_found")?;
+    // Unknown legacy IDs retain the errors from the normal source validation.
+    if [Some(row_id.as_str()), spec_id.as_deref()]
+        .into_iter()
+        .flatten()
+        .any(|id| crate::controls::actual_refresh_supported(id) == Some(false))
+    {
         return Err("study_actual_native_refresh_unsupported");
     }
     replay_source(pool, study, owner, Some(cutoff)).await
