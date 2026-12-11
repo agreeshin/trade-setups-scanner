@@ -22,6 +22,7 @@ use sqlx::{
 };
 use std::{
     collections::HashMap,
+    io::Read,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -37,9 +38,14 @@ const LATE_ID: i64 = 9;
 const LATE_START: i64 = END - 8_763 * 60;
 const REPAIR_ID: i64 = 10;
 const REPAIR_PAGE: usize = 13;
+const BTC_ID: i64 = 11;
+const BTC_START: i64 = 1_754_006_400;
+const BTC_END: i64 = BTC_START + END;
 const KEY: &str = "native-replay-test-key";
+type SavedBar = (i64, String, String, String, String);
 #[derive(Default)]
 struct Market {
+    btc: Option<Box<[SavedBar]>>,
     calls: AtomicUsize,
     mode: AtomicUsize,
     reads: AtomicUsize,
@@ -53,11 +59,21 @@ struct Market {
     reached: Notify,
     release: Notify,
 }
-fn candle(id: i64, open: i64) -> Value {
+fn candle(m: &Market, id: i64, open: i64) -> Value {
+    if id == BTC_ID {
+        let (at, high, low, close, turnover) = &m.btc.as_ref().unwrap()[((open - BTC_START) / 60) as usize];
+        assert_eq!(*at, open);
+        // The HLC fixture has no open or base volume; SHORT reads only HLC.
+        return json!({"instrumentId":id,"source":"saved-fixture","openTimeUnix":open,"open":close,"high":high,"low":low,"close":close,"volume":"0","quoteTurnover":turnover});
+    }
     json!({"instrumentId":id,"source":"saved-fixture","openTimeUnix":open,"open":"100.00000001","high":if open==60 {"200.00000002"}else{"100.00000001"},"low":"100.00000001","close":"100.00000001","volume":"1","quoteTurnover":"100"})
 }
 fn first_open(id: i64) -> i64 {
-    if id == LATE_ID { LATE_START } else { 0 }
+    match id {
+        LATE_ID => LATE_START,
+        BTC_ID => BTC_START,
+        _ => 0,
+    }
 }
 fn offline(m: &Market) -> bool {
     m.calls.fetch_add(1, Ordering::SeqCst);
@@ -67,12 +83,16 @@ async fn catalog(State(m): State<Arc<Market>>) -> Response {
     if offline(&m) {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
-    Json(json!({"instruments":[
-        {"id":7,"exchange":"bybit","category":"linear","symbol":"TEST","status":"Trading"},
-        {"id":8,"exchange":"bybit","category":"linear","symbol":"TESTFAIL","status":"Trading"},
-        {"id":LATE_ID,"exchange":"bybit","category":"linear","symbol":"TESTLATE","status":"Trading"},
-        {"id":REPAIR_ID,"exchange":"bybit","category":"linear","symbol":"TESTREPAIR","status":"Trading"}
-    ]})).into_response()
+    let mut instruments = vec![
+        json!({"id":7,"exchange":"bybit","category":"linear","symbol":"TEST","status":"Trading"}),
+        json!({"id":8,"exchange":"bybit","category":"linear","symbol":"TESTFAIL","status":"Trading"}),
+        json!({"id":LATE_ID,"exchange":"bybit","category":"linear","symbol":"TESTLATE","status":"Trading"}),
+        json!({"id":REPAIR_ID,"exchange":"bybit","category":"linear","symbol":"TESTREPAIR","status":"Trading"}),
+    ];
+    if m.btc.is_some() {
+        instruments.push(json!({"id":BTC_ID,"exchange":"bybit","category":"linear","symbol":"BTCUSDT","status":"Trading"}));
+    }
+    Json(json!({"instruments":instruments})).into_response()
 }
 async fn candles(
     State(m): State<Arc<Market>>,
@@ -105,13 +125,14 @@ async fn candles(
         m.release.notified().await;
     }
     let begin = from.max(after.map_or(from, |t| t + 60)).max(first_open(id));
-    let values: Vec<_> = (begin..to.min(END))
+    let end = to.min(if id == BTC_ID { BTC_END } else { END });
+    let values: Vec<_> = (begin..end)
         .step_by(60)
         .take(limit)
-        .map(|open| candle(id, open))
+        .map(|open| candle(&m, id, open))
         .collect();
     let last = values.last().and_then(|v| v["openTimeUnix"].as_i64());
-    let next = last.filter(|last| last + 60 < to.min(END));
+    let next = last.filter(|last| last + 60 < end);
     if id == REPAIR_ID {
         m.repair_reads.fetch_add(1, Ordering::SeqCst);
     }
@@ -139,8 +160,9 @@ async fn tail(State(m): State<Arc<Market>>, Json(q): Json<Value>) -> Response {
             m.primary_guards.fetch_add(1, Ordering::SeqCst);
         }
         let repaired = id == REPAIR_ID && m.repair_reads.load(Ordering::SeqCst) >= REPAIR_PAGE;
+        let last = if id == BTC_ID { BTC_END } else { END } - 60;
         json!({"instrumentId":id,"status":"known","earliestStoredOpenTimeUnix":earliest.map(|()| first_open(id)),
-            "latestStoredOpenTimeUnix":END-60,"contiguousThroughOpenTimeUnix":from,"candles":[candle(id, from)],"missingRanges":[],
+            "latestStoredOpenTimeUnix":last,"contiguousThroughOpenTimeUnix":from,"candles":[candle(&m, id, from)],"missingRanges":[],
             "readGuard":{"status":if repaired {"invalid"} else if unknown {"unknown"}else{"valid"},
                 "token":{"epoch":"native-fixture","revision":if repaired {"2"}else{"1"}}}})
     }).collect();
@@ -207,6 +229,15 @@ async fn terminal(pool: &PgPool, id: i64) -> String {
 #[tokio::test]
 #[ignore = "requires explicit local TEST_DATABASE_URL ending _test with CREATEDB"]
 async fn native_replay_api_queue_full_prefix_cache_legacy_and_no_notifications() {
+    let btc = std::env::var_os("RESISTANCE_REAL_BARS").map(|path| {
+        let mut bytes = Vec::new();
+        std::fs::File::open(path).unwrap().take(8 * 1024 * 1024).read_to_end(&mut bytes).unwrap();
+        let mut bars: Vec<SavedBar> = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(bars.len(), 130_000);
+        bars.truncate(70_000);
+        assert!(bars.iter().enumerate().all(|(i, bar)| bar.0 == BTC_START + i as i64 * 60));
+        bars.into_boxed_slice()
+    });
     let url = std::env::var("TEST_DATABASE_URL").expect("explicit isolated TEST_DATABASE_URL");
     let options: PgConnectOptions = url.parse().unwrap();
     assert!(matches!(
@@ -236,7 +267,7 @@ async fn native_replay_api_queue_full_prefix_cache_legacy_and_no_notifications()
         .join("\n");
     sqlx::raw_sql(&format!("{baseline}\nset search_path=public;create table kysely_migration(name varchar(255) primary key,timestamp varchar(255) not null);insert into kysely_migration values('0010_baseline.sql','fixture');")).execute(&pool).await.unwrap();
     setups_db::migrate::ensure_migrations(&pool).await.unwrap();
-    let market = Arc::new(Market::default());
+    let market = Arc::new(Market { btc, ..Market::default() });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let md = Router::new()
@@ -512,6 +543,35 @@ async fn native_replay_api_queue_full_prefix_cache_legacy_and_no_notifications()
         let queue_and_worker_guards = market.primary_guards.load(Ordering::SeqCst) - guards_after_preflight;
         assert!(pages >= 70, "instrument must traverse the full input");
         eprintln!("NATIVE_REPLAY_2938_SOURCE_HTTP pages={pages} preflight_guards={preflight_guards} queue_and_worker_guards={queue_and_worker_guards} injected_guard_delay_ms={} submit_to_primary_terminal_ms={primary_terminal_ms}", if delayed { 10 } else { 0 });
+        if market.btc.is_some() {
+            wide["instruments"] = json!([{"exchange":"bybit","category":"linear","symbol":"BTCUSDT"}]);
+            wide["fromUnix"] = json!(BTC_START + wide_from);
+            wide["toUnix"] = json!(BTC_END + 1);
+            let (status, preflight) = request(&app, "POST", "/v1/replay-preflight", wide).await;
+            assert_eq!(status, StatusCode::OK, "{preflight}");
+            assert_eq!(preflight["canRun"], true);
+            assert_eq!(preflight["results"][0]["coverage"]["canonicalStart"], BTC_START);
+            let (status, queued) = request(&app, "POST", "/v1/replay-runs", preflight["request"].clone()).await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{queued}");
+            let id = queued["runs"][0]["id"].as_i64().unwrap();
+            let status = terminal(&pool, id).await;
+            let (http_status, detail) = request(&app, "GET", &format!("/v1/replay-runs/{id}?limit=1"), Value::Null).await;
+            assert_eq!(http_status, StatusCode::OK, "{detail}");
+            assert_eq!(status, "done", "{}", detail["run"]["error"]);
+            let run = &detail["run"];
+            assert_eq!(run["params"], json!(typed));
+            assert!(run["error"].is_null());
+            assert_eq!(run["cacheHit"], false);
+            assert_eq!(run["processedMinutes"], 70_000);
+            assert_eq!(run["warmupMinutes"], 46_205);
+            let quality = &run["quality"];
+            assert_eq!(quality["source"]["canonicalStart"], BTC_START);
+            assert_eq!(quality["complete"], true);
+            assert_eq!(quality["status"], "complete");
+            assert_eq!(quality["evaluatedMinutes"], 23_795);
+            assert_eq!(quality["unavailableMinutes"], 0);
+            eprintln!("NATIVE_REPLAY_2938_SAVED_BTC processed=70000 warmup=46205 evaluated=23795 unavailable=0 setups={}", detail["total"]);
+        }
         let no_notifications: (i64, i64, i64) = sqlx::query_as("select (select count(*) from live_setups),(select count(*) from adaptive_notification_outbox),(select count(*) from telegram_delivery_outbox)")
             .fetch_one(&pool).await.unwrap();
         assert_eq!(no_notifications, (0, 0, 0));
