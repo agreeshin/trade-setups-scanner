@@ -43,6 +43,9 @@ const BTC_START: i64 = 1_754_006_400;
 const BTC_END: i64 = BTC_START + END;
 const CANCEL_ID: i64 = 12;
 const CANCEL_PREFIX_MINUTES: i64 = 12_000;
+const GAP_ID: i64 = 13;
+const GAP_START: i64 = 60_000 * 60;
+const GAP_END: i64 = GAP_START + 2 * 60;
 const PARALLEL_INSTRUMENTS: std::ops::Range<i64> = 20..26;
 const PARALLEL_COUNT: usize = (PARALLEL_INSTRUMENTS.end - PARALLEL_INSTRUMENTS.start) as usize;
 const KEY: &str = "native-replay-test-key";
@@ -95,6 +98,7 @@ async fn catalog(State(m): State<Arc<Market>>) -> Response {
         json!({"id":LATE_ID,"exchange":"bybit","category":"linear","symbol":"TESTLATE","status":"Trading"}),
         json!({"id":REPAIR_ID,"exchange":"bybit","category":"linear","symbol":"TESTREPAIR","status":"Trading"}),
         json!({"id":CANCEL_ID,"exchange":"bybit","category":"linear","symbol":"TESTCANCEL","status":"Trading"}),
+        json!({"id":GAP_ID,"exchange":"bybit","category":"linear","symbol":"TESTGAP","status":"Trading"}),
     ];
     if m.btc.is_some() {
         instruments.push(json!({"id":BTC_ID,"exchange":"bybit","category":"linear","symbol":"BTCUSDT","status":"Trading"}));
@@ -148,6 +152,7 @@ async fn candles(
     let end = to.min(if id == BTC_ID { BTC_END } else { END });
     let values: Vec<_> = (begin..end)
         .step_by(60)
+        .filter(|open| id != GAP_ID || !(GAP_START..GAP_END).contains(open))
         .take(limit)
         .map(|open| candle(&m, id, open))
         .collect();
@@ -200,10 +205,20 @@ async fn coverage(
     let to = q["toUnix"].parse::<i64>().unwrap();
     let split = q["splitUnix"].parse::<i64>().unwrap();
     let first = first_open(id).clamp(from, to);
-    let gaps = if first > from { vec![json!({"fromUnix":from,"toUnix":first})] } else { vec![] };
-    Json(json!({"instrumentId":id,"fromUnix":from,"toUnix":to,"splitUnix":split,"expectedMinutes":(to-from)/60,"presentMinutes":(to-first)/60,
-        "missingMinutes":(first-from)/60,"verifiedMinutes":0,"warmupExpectedMinutes":(split-from)/60,"warmupPresentMinutes":(split-first).max(0)/60,
-        "signalExpectedMinutes":(to-split)/60,"signalPresentMinutes":(to-split.max(first))/60,"gapCount":gaps.len(),"gaps":gaps,"offset":0,"limit":50,"checkedAt":"2026-12-04T00:00:00Z"})).into_response()
+    let mut gaps = if first > from { vec![json!({"fromUnix":from,"toUnix":first})] } else { vec![] };
+    let (mut missing, mut warmup_missing) = (0, 0);
+    if id == GAP_ID {
+        let start = GAP_START.max(first);
+        let end = GAP_END.min(to);
+        if start < end {
+            missing = (end - start) / 60;
+            warmup_missing = (end.min(split) - start.min(split)) / 60;
+            gaps.push(json!({"fromUnix":start,"toUnix":end}));
+        }
+    }
+    Json(json!({"instrumentId":id,"fromUnix":from,"toUnix":to,"splitUnix":split,"expectedMinutes":(to-from)/60,"presentMinutes":(to-first)/60-missing,
+        "missingMinutes":(first-from)/60+missing,"verifiedMinutes":0,"warmupExpectedMinutes":(split-from)/60,"warmupPresentMinutes":(split-first).max(0)/60-warmup_missing,
+        "signalExpectedMinutes":(to-split)/60,"signalPresentMinutes":(to-split.max(first))/60-(missing-warmup_missing),"gapCount":gaps.len(),"gaps":gaps,"offset":0,"limit":50,"checkedAt":"2026-12-04T00:00:00Z"})).into_response()
 }
 async fn request(app: &Router, method: &str, path: &str, body: Value) -> (StatusCode, Value) {
     let response = app
@@ -753,6 +768,67 @@ async fn native_replay_api_queue_full_prefix_cache_legacy_and_no_notifications()
         assert_eq!(resumed["run"]["qualitySourceRunId"], pause_id);
         assert_eq!(market.reads.load(Ordering::SeqCst) - reads_before, 70);
         eprintln!("NATIVE_REPLAY_2938_PAUSE_RESUME paused_processed=13000 stable_ms=650 paused_reads=13 done_processed=70000 reads=70 same_run=true");
+
+        let mut gap_request = native(wide_from, true);
+        gap_request["params"] = params_2938();
+        gap_request["instruments"][0]["symbol"] = json!("TESTGAP");
+        let (status, preflight) = request(&app, "POST", "/v1/replay-preflight", gap_request).await;
+        assert_eq!(status, StatusCode::OK, "{preflight}");
+        assert_eq!(preflight["canRun"], true);
+        let coverage = &preflight["results"][0]["coverage"];
+        assert_eq!(coverage["missingMinutes"], 2);
+        assert_eq!(coverage["gaps"], json!([{"fromUnix":GAP_START,"toUnix":GAP_END}]));
+        let (status, queued) = request(&app, "POST", "/v1/replay-runs", preflight["request"].clone()).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{queued}");
+        let gap_id = queued["runs"][0]["id"].as_i64().unwrap();
+        assert_eq!(terminal(&pool, gap_id).await, "done");
+        let (status, result) = request(&app, "GET", &format!("/v1/replay-runs/{gap_id}"), Value::Null).await;
+        assert_eq!(status, StatusCode::OK);
+        let run = &result["run"];
+        assert!(run["error"].is_null());
+        assert_eq!(run["cacheHit"], false);
+        assert_eq!(run["processedMinutes"], 70_000);
+        assert_eq!(run["warmupMinutes"], 46_205);
+        assert_eq!(run["quality"]["status"], "partial");
+        assert_eq!(run["quality"]["complete"], true);
+        assert_eq!(run["quality"]["evaluatedMinutes"], 13_795);
+        assert_eq!(run["quality"]["unavailableMinutes"], 10_000);
+        let (status, intervals) = request(&app, "GET", &format!("/v1/replay-runs/{gap_id}/quality-intervals?limit=500"), Value::Null).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(intervals["available"], true);
+        let rows = intervals["intervals"].as_array().unwrap();
+        assert_eq!(intervals["total"], rows.len());
+        let mut cursor = GAP_START;
+        for row in rows.iter().filter(|row| row["reason"] == "historical_gap") {
+            assert_eq!(row["fromUnix"], cursor);
+            cursor = row["toUnix"].as_i64().unwrap();
+        }
+        assert_eq!(cursor, END);
+        market.mode.store(1, Ordering::SeqCst);
+        let calls_before = market.calls.load(Ordering::SeqCst);
+        let (status, cached) = request(&app, "POST", "/v1/replay-preflight", preflight["request"].clone()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(cached["results"][0]["status"], "cached");
+        assert_eq!(cached["results"][0]["quality"], run["quality"]);
+        let (status, queued) = request(&app, "POST", "/v1/replay-runs", cached["request"].clone()).await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        let hit_id = queued["runs"][0]["id"].as_i64().unwrap();
+        assert_ne!(hit_id, gap_id);
+        assert_eq!(terminal(&pool, hit_id).await, "done");
+        let (status, hit) = request(&app, "GET", &format!("/v1/replay-runs/{hit_id}"), Value::Null).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(hit["run"]["cacheHit"], true);
+        assert_eq!(hit["run"]["qualitySourceRunId"], gap_id);
+        for field in ["quality", "qualityComputedAt", "processedMinutes", "warmupMinutes"] {
+            assert_eq!(hit["run"][field], run[field]);
+        }
+        assert_eq!(hit["setups"], result["setups"]);
+        let (status, cached_intervals) = request(&app, "GET", &format!("/v1/replay-runs/{hit_id}/quality-intervals?limit=500"), Value::Null).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(cached_intervals, intervals);
+        assert_eq!(market.calls.load(Ordering::SeqCst), calls_before);
+        market.mode.store(0, Ordering::SeqCst);
+        eprintln!("NATIVE_REPLAY_2938_PARTIAL_GAP processed=70000 missing_bars=2 evaluated=13795 unavailable=10000 sticky_gap=true cached_quality_intervals_match=true source_requests_on_repeat=0");
 
         jobs.take().unwrap().stop().await;
         jobs = Some(setups_worker::start_replay_jobs(
