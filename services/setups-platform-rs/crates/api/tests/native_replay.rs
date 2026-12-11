@@ -45,6 +45,7 @@ struct Market {
     reads: AtomicUsize,
     primary_pages: AtomicUsize,
     primary_guards: AtomicUsize,
+    delay_primary_guards: AtomicBool,
     failing_reads: AtomicUsize,
     repair_reads: AtomicUsize,
     first: Mutex<Option<i64>>,
@@ -127,6 +128,11 @@ async fn tail(State(m): State<Arc<Market>>, Json(q): Json<Value>) -> Response {
     } else {
         Some(())
     };
+    if m.delay_primary_guards.load(Ordering::SeqCst)
+        && q["instrumentIds"].as_array().unwrap().iter().any(|id| id == 7)
+    {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     let instruments: Vec<_> = q["instrumentIds"].as_array().unwrap().iter().map(|id| {
         let id = id.as_i64().unwrap();
         if id == 7 {
@@ -420,6 +426,9 @@ async fn native_replay_api_queue_full_prefix_cache_legacy_and_no_notifications()
         let typed: setups_domain::ResistanceShortParams = serde_json::from_value(wide["params"].clone()).unwrap();
         assert_eq!(preflight["request"]["params"], json!(typed));
         let guards_after_preflight = market.primary_guards.load(Ordering::SeqCst);
+        let delayed = std::env::var("REPLAY_FIXTURE_DELAY_PRIMARY_GUARDS").as_deref() == Ok("1");
+        market.delay_primary_guards.store(delayed, Ordering::SeqCst);
+        let started = std::time::Instant::now();
         let (status, queued) = request(&app, "POST", "/v1/replay-runs", preflight["request"].clone()).await;
         assert_eq!(status, StatusCode::ACCEPTED, "{queued}");
         let children = queued["runs"].as_array().unwrap();
@@ -432,6 +441,8 @@ async fn native_replay_api_queue_full_prefix_cache_legacy_and_no_notifications()
         assert!(failed_id < wide_id, "the only worker must encounter the failure first");
         assert_eq!(terminal(&pool, failed_id).await, "failed");
         let status = terminal(&pool, wide_id).await;
+        let primary_terminal_ms = started.elapsed().as_millis();
+        market.delay_primary_guards.store(false, Ordering::SeqCst);
         let (http_status, detail) = request(&app, "GET", &format!("/v1/replay-runs/{wide_id}?limit=1"), Value::Null).await;
         assert_eq!(http_status, StatusCode::OK);
         assert_eq!(status, "done", "{}", detail["run"]["error"]);
@@ -500,7 +511,7 @@ async fn native_replay_api_queue_full_prefix_cache_legacy_and_no_notifications()
         let preflight_guards = guards_after_preflight - guards_before;
         let queue_and_worker_guards = market.primary_guards.load(Ordering::SeqCst) - guards_after_preflight;
         assert!(pages >= 70, "instrument must traverse the full input");
-        eprintln!("NATIVE_REPLAY_2938_SOURCE_HTTP pages={pages} preflight_guards={preflight_guards} queue_and_worker_guards={queue_and_worker_guards}");
+        eprintln!("NATIVE_REPLAY_2938_SOURCE_HTTP pages={pages} preflight_guards={preflight_guards} queue_and_worker_guards={queue_and_worker_guards} injected_guard_delay_ms={} submit_to_primary_terminal_ms={primary_terminal_ms}", if delayed { 10 } else { 0 });
         let no_notifications: (i64, i64, i64) = sqlx::query_as("select (select count(*) from live_setups),(select count(*) from adaptive_notification_outbox),(select count(*) from telegram_delivery_outbox)")
             .fetch_one(&pool).await.unwrap();
         assert_eq!(no_notifications, (0, 0, 0));
