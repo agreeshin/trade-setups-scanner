@@ -632,11 +632,19 @@ struct DelayedMarket {
     calls: AtomicUsize,
 }
 
+const BULK_FIRST_ID: i64 = 1_000;
+const BULK_COUNT: usize = 848;
+const BULK_TO: i64 = 1_794_700_800;
+const BULK_START: i64 = BULK_TO - END;
+const BULK_WORK: i64 = 59_360_000;
+
 async fn delayed_catalog(State(market): State<Arc<DelayedMarket>>) -> Response {
     market.calls.fetch_add(1, Ordering::SeqCst);
     let instruments: Vec<_> = (100..=108)
-        .map(|id| {
-            json!({"id":id,"exchange":"bybit","category":"linear","symbol":format!("TEST{id}"),"status":"Trading"})
+        .map(|id| (id, format!("TEST{id}")))
+        .chain((0..BULK_COUNT).map(|i| (BULK_FIRST_ID + i as i64, format!("BULK{i}"))))
+        .map(|(id, symbol)| {
+            json!({"id":id,"exchange":"bybit","category":"linear","symbol":symbol,"status":"Trading"})
         })
         .collect();
     Json(json!({"instruments":instruments})).into_response()
@@ -651,10 +659,14 @@ async fn delayed_tail(
     let from = query["fromUnix"].as_i64().unwrap();
     let active = market.active.fetch_add(1, Ordering::SeqCst) + 1;
     market.max_active.fetch_max(active, Ordering::SeqCst);
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    if id < BULK_FIRST_ID {
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
     market.active.fetch_sub(1, Ordering::SeqCst);
     let earliest = if query["readGuards"][0]["toUnix"] == 0 {
         0
+    } else if id >= BULK_FIRST_ID {
+        BULK_START
     } else {
         FROM - 120
     };
@@ -666,7 +678,7 @@ async fn delayed_tail(
     };
     Json(json!({"checkedAt":"2026-12-09T00:00:00Z","instruments":[{
         "instrumentId":id,"status":"known","earliestStoredOpenTimeUnix":earliest,
-        "latestStoredOpenTimeUnix":END-60,"contiguousThroughOpenTimeUnix":from,
+        "latestStoredOpenTimeUnix":if id >= BULK_FIRST_ID { BULK_TO-60 } else { END-60 },"contiguousThroughOpenTimeUnix":from,
         "candles":[{"instrumentId":id,"openTimeUnix":from,"open":"100","high":"100","low":"100","close":"100","volume":"1","quoteTurnover":"100"}],
         "missingRanges":[],"readGuard":{"status":guard_status,"token":{"epoch":"preflight-fixture","revision":"1"}}
     }]}))
@@ -745,7 +757,7 @@ async fn native_preflight_defaults_full_dto_bounded_misses_and_launch_snapshot()
         auth: Arc::new(SessionAuth::new(&[KEY.into()])),
         market_url: format!("http://{address}"),
         market_key: "fixture-market-key".into(),
-        limits: ReplayAdmissionLimits::default(),
+        limits: ReplayAdmissionLimits { max_work_minutes: BULK_WORK, ..ReplayAdmissionLimits::default() },
     }));
     let instruments: Vec<_> = (100..=108)
         .map(|id| json!({"exchange":"bybit","category":"linear","symbol":format!("TEST{id}")}))
@@ -831,68 +843,84 @@ async fn native_preflight_defaults_full_dto_bounded_misses_and_launch_snapshot()
             "admission source captures must be bounded above one and at most four, observed={admission_concurrency}"
         );
 
-        let bulk_to = 1_794_700_800;
-        let bulk_start = bulk_to - END;
-        let bulk_from = bulk_to - (23_795 - 1) * 60;
+        let bulk_from = BULK_TO - (23_795 - 1) * 60;
         let bulk_params = serde_json::from_value(params_2938()).unwrap();
-        let bulk_instruments: Vec<_> = (0..848)
+        let bulk_instruments: Vec<_> = (0..BULK_COUNT)
             .map(|index| setups_db::admission::AdmissionInstrument {
                 exchange: "bybit".into(),
                 category: "linear".into(),
                 symbol: format!("BULK{index}"),
             })
             .collect();
-        let starts = vec![Some(bulk_start); 848];
-        let bulk_work = 59_360_000;
+        let starts = vec![Some(BULK_START); BULK_COUNT];
         let defaults = ReplayAdmissionLimits::default();
-        assert!(defaults.max_work_minutes >= bulk_work);
+        assert!(defaults.max_work_minutes >= BULK_WORK);
         let denied = resistance::reserve(
             &pool,
             &bulk_instruments,
             &starts,
             bulk_from,
-            bulk_to,
+            BULK_TO,
             &bulk_params,
-            &ReplayAdmissionLimits { max_work_minutes: bulk_work - 1, ..defaults },
+            &ReplayAdmissionLimits { max_work_minutes: BULK_WORK - 1, ..defaults },
             setups_db::admission::ReserveStatus::Queued,
         )
         .await;
         assert!(matches!(denied, Err(setups_db::admission::QueueError::Admission(error))
             if error.resource == setups_db::admission::AdmissionResource::WorkMinutes
-                && error.requested == bulk_work && error.limit == bulk_work - 1));
+                && error.requested == BULK_WORK && error.limit == BULK_WORK - 1));
         let counts: (i64, i64) = sqlx::query_as(
             "select (select count(*) from replay_batches), (select count(*) from replay_runs)",
         ).fetch_one(&pool).await.unwrap();
         assert_eq!(counts, (1, 8), "an over-budget package must not add batch or run rows");
-        let bulk = resistance::reserve(
-            &pool,
-            &bulk_instruments,
-            &starts,
-            bulk_from,
-            bulk_to,
-            &bulk_params,
-            &ReplayAdmissionLimits { max_work_minutes: bulk_work, ..defaults },
-            setups_db::admission::ReserveStatus::Queued,
-        )
-        .await
-        .expect("848 canonical-start reservations fit the exact new-work limit");
-        assert_eq!(bulk.len(), 848);
+        let mut bulk_request = native(bulk_from, true);
+        bulk_request["toUnix"] = json!(BULK_TO);
+        bulk_request["params"] = json!(bulk_params);
+        bulk_request["instruments"] = json!(bulk_instruments.iter().map(|i|
+            json!({"exchange":i.exchange,"category":i.category,"symbol":i.symbol})
+        ).collect::<Vec<_>>());
+        let calls = market.calls.load(Ordering::SeqCst);
+        let (status, bulk_preflight) = request(&app, "POST", "/v1/replay-preflight", bulk_request.clone()).await;
+        assert_eq!(status, StatusCode::OK);
+        let preflight_calls = market.calls.load(Ordering::SeqCst) - calls;
+        assert_eq!(preflight_calls, 1 + 3 * BULK_COUNT);
+        assert_eq!(bulk_preflight["canRun"], true);
+        assert_eq!(bulk_preflight["request"], bulk_request);
+        let results = bulk_preflight["results"].as_array().unwrap();
+        assert_eq!(results.len(), BULK_COUNT);
+        for (index, (item, expected)) in results.iter().zip(&bulk_instruments).enumerate() {
+            assert_eq!(item["symbol"], expected.symbol);
+            assert_eq!(item["status"], "ready");
+            assert_eq!(item["coverage"]["instrumentId"], BULK_FIRST_ID + index as i64);
+            assert_eq!(item["coverage"]["canonicalStart"], BULK_START);
+        }
+        let (status, bulk) = request(&app, "POST", "/v1/replay-runs", bulk_preflight["request"].clone()).await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        let admission_calls = market.calls.load(Ordering::SeqCst) - calls - preflight_calls;
+        assert_eq!(admission_calls, 1 + 2 * BULK_COUNT);
+        let runs = bulk["runs"].as_array().unwrap();
+        assert_eq!(runs.len(), BULK_COUNT);
+        for (run, expected) in runs.iter().zip(&bulk_instruments) {
+            assert_eq!(run["symbol"], expected.symbol);
+            assert_eq!(run["status"], "queued");
+            assert_eq!(run["cacheHit"], false);
+        }
         let reserved: (i64, i64, i64, i32) = sqlx::query_as(
             "select count(*), count(*) filter (where r.quality->'source'->>'canonicalStart'=$1::text and r.params=$2 and r.status='queued' and not r.cache_hit), count(distinct r.batch_id), max(b.instrument_count) from replay_runs r join replay_batches b on b.id=r.batch_id where r.symbol like 'BULK%'",
         )
-        .bind(bulk_start.to_string())
+        .bind(BULK_START.to_string())
         .bind(json!(bulk_params))
         .fetch_one(&pool)
         .await
         .unwrap();
         assert_eq!(reserved, (848, 848, 1, 848));
-        eprintln!("NATIVE_REPLAY_2938_BULK_ADMISSION queued=848 work_minutes={bulk_work} one_minute_under_rejects_atomically=true worker_started=false");
+        eprintln!("NATIVE_REPLAY_2938_BULK_ADMISSION queued={BULK_COUNT} preflight_calls={preflight_calls} admission_calls={admission_calls} work_minutes={BULK_WORK} one_minute_under_rejects_atomically=true worker_started=false");
         let epoch_rejection = resistance::reserve(
             &pool,
             &bulk_instruments[..1],
             &[None],
-            bulk_start,
-            bulk_to,
+            BULK_START,
+            BULK_TO,
             &setups_domain::ResistanceShortParams::default(),
             &ReplayAdmissionLimits {
                 max_work_minutes: 29_911_679,
