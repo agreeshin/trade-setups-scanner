@@ -204,6 +204,33 @@ async fn saved_btc_2938_short_spike_comparison() {
     short_samples.sort_unstable();
     spike_samples.sort_unstable();
     eprintln!("REPLAY_2938_BTC bars=130000 export={} short_us={short_samples:?} spike_us={spike_samples:?}", (cutoff-spike_from)/60);
+
+    // The old manual worker encoded v1 before it could save each page's progress.
+    let limits = ResistanceReplayLimits::default();
+    let mut saved = None;
+    let mut processed = 0;
+    for _ in 0..10 {
+        let page = resistance_replay_page(ResistanceReplayOptions {
+            source: &input, identity: &id, params: params.clone(),
+            bootstrap: ResistanceBootstrap::IndependentReplay { emission_floor: short_from },
+            from_unix: short_from, to_unix: cutoff + 1, observation_cutoff: cutoff,
+            detector_limits: ResistanceLimits::default(), checkpoint: saved.as_ref(), cancel: None,
+        }, limits).await.unwrap_or_else(|error| panic!("v1 failed after {processed} minutes: {error}"));
+        assert_eq!(page.processed_minutes, 1_000);
+        assert_eq!(page.stop, ResistanceReplayStop::PageLimit);
+        processed += page.processed_minutes;
+        saved = Some(page.checkpoint);
+    }
+    let last = saved.as_ref().unwrap();
+    assert_eq!(last.cursor.next_open_unix, start + i64::from(processed) * 60);
+    let rejected = resistance_replay_page(ResistanceReplayOptions {
+        source: &input, identity: &id, params: params.clone(),
+        bootstrap: ResistanceBootstrap::IndependentReplay { emission_floor: short_from },
+        from_unix: short_from, to_unix: cutoff + 1, observation_cutoff: cutoff,
+        detector_limits: ResistanceLimits::default(), checkpoint: Some(last), cancel: None,
+    }, limits).await;
+    assert!(matches!(rejected, Err(ResistanceReplayError::Detector(setups_detector::ResistanceDetectorError::CheckpointTooLarge))));
+    eprintln!("REPLAY_2938_BTC_MANUAL_V1 processed={processed} next_open={} checkpoint_bytes={} rejected_through={} error=CheckpointTooLarge resident_processed=130000", last.cursor.next_open_unix, last.detector.len(), processed + limits.source_page_bars);
 }
 
 #[tokio::test]
