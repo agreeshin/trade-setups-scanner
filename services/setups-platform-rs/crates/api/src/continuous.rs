@@ -134,7 +134,7 @@ pub fn registered(id: &str) -> bool {
 }
 
 fn research_algorithm(id: &str) -> bool {
-    crate::controls::algorithm_version(id).is_some()
+    crate::controls::continuous_adapter(id).is_some()
 }
 
 // HTTP research admission is separate from the legacy numeric optimizer registry.
@@ -143,11 +143,14 @@ fn normalize_config_with_runtime(
     algorithm: &str,
     runtime: &ContinuousRuntimeConfig,
 ) -> Result<ContinuousConfig, String> {
-    if algorithm == setups_domain::resistance::RESISTANCE_SHORT_ALGORITHM_ID {
-        return runtime::resistance_admission::normalize(config, runtime, &runtime::resistance_resources(runtime))
-            .map_err(|error| error.message);
+    match crate::controls::continuous_adapter(algorithm) {
+        Some(crate::controls::ContinuousAdapter::Resistance) => {
+            runtime::resistance_admission::normalize(config, runtime, &runtime::resistance_resources(runtime))
+                .map_err(|error| error.message)
+        }
+        Some(crate::controls::ContinuousAdapter::Legacy) => normalize_config(config, algorithm, &runtime.optimizer),
+        None => Err("unknown_algorithm".into()),
     }
-    normalize_config(config, algorithm, &runtime.optimizer)
 }
 
 pub fn normalize_config(
@@ -620,6 +623,9 @@ mod tests {
             assert!(actual.study.get(field).is_none(), "{field} stays server-owned");
         }
         assert!(super::research_algorithm("resistance_short"));
+        assert!(super::research_algorithm(setups_domain::SPIKE_ALGORITHM_ID));
+        assert!(super::research_algorithm(setups_domain::SPIKE_DROP_ALGORITHM_ID));
+        assert!(!super::research_algorithm("missing"));
         assert!(!super::registered("resistance_short"));
         assert!(!super::registered("missing"));
         assert!(setups_optimizer::default_parameter_descriptors("resistance_short").is_err());

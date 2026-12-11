@@ -35,6 +35,12 @@ pub(crate) enum ManualStudyFormat {
     ResistanceV1,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum ContinuousAdapter {
+    Legacy,
+    Resistance,
+}
+
 struct AlgorithmRegistration {
     id: &'static str,
     version: &'static str,
@@ -43,6 +49,7 @@ struct AlgorithmRegistration {
     manual_study: ManualStudyFormat,
     numeric_module: Option<ManualNumericModule>,
     replay: Option<crate::replay::ReplayAdapter>,
+    continuous: Option<ContinuousAdapter>,
     manual_executor: crate::optimization::manual_runtime::ManualExecutor,
 }
 
@@ -55,6 +62,7 @@ const ALGORITHMS: &[AlgorithmRegistration] = &[
         manual_study: ManualStudyFormat::Numeric,
         numeric_module: Some(ManualNumericModule::SPIKE),
         replay: Some(crate::replay::ReplayAdapter::SPIKE),
+        continuous: Some(ContinuousAdapter::Legacy),
         manual_executor: crate::optimization::manual_runtime::numeric,
     },
     AlgorithmRegistration {
@@ -65,6 +73,7 @@ const ALGORITHMS: &[AlgorithmRegistration] = &[
         manual_study: ManualStudyFormat::Numeric,
         numeric_module: Some(ManualNumericModule::SPIKE_DROP),
         replay: Some(crate::replay::ReplayAdapter::SPIKE_DROP),
+        continuous: Some(ContinuousAdapter::Legacy),
         manual_executor: crate::optimization::manual_runtime::numeric,
     },
     AlgorithmRegistration {
@@ -75,6 +84,7 @@ const ALGORITHMS: &[AlgorithmRegistration] = &[
         manual_study: ManualStudyFormat::ResistanceV1,
         numeric_module: None,
         replay: Some(crate::replay::ReplayAdapter::Resistance),
+        continuous: Some(ContinuousAdapter::Resistance),
         manual_executor: crate::optimization::manual_runtime::resistance_executor,
     },
 ];
@@ -96,12 +106,14 @@ fn algorithm_registration(id: &str) -> Option<&'static AlgorithmRegistration> {
         }),
         manual_executor: crate::optimization::manual_runtime::dispatch_fixture,
         replay: None,
+        continuous: None,
     }, AlgorithmRegistration {
         id: "manual-numeric-fixture",
         version: "1",
         name: "Manual numeric fixture",
         description: "Exercises the real numeric executor",
         replay: None,
+        continuous: None,
         manual_study: ManualStudyFormat::Numeric,
         numeric_module: Some(ManualNumericModule {
             parameters: setups_optimizer::ManualParameterContract {
@@ -142,6 +154,10 @@ pub(crate) fn replay_adapter(id: &str) -> Option<(&'static str, crate::replay::R
 
 pub(crate) fn manual_study_format(id: &str) -> Option<ManualStudyFormat> {
     algorithm_registration(id).map(|registration| registration.manual_study)
+}
+
+pub(crate) fn continuous_adapter(id: &str) -> Option<ContinuousAdapter> {
+    algorithm_registration(id)?.continuous
 }
 
 pub(crate) fn manual_executor(id: &str) -> Option<crate::optimization::manual_runtime::ManualExecutor> {

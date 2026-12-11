@@ -527,6 +527,8 @@ async fn native_continuous_owner_dispatch_preserves_frozen_input_monitor_and_pol
         let (job, config, identity) = fixture(&pool, 120, mapped).await;
         setups_db::continuous::pause(&pool, "admin", "resistance_short").await.unwrap();
         setups_db::continuous::maintenance::set_paused(&pool, "admin", true).await.unwrap();
+        let job = recover(&pool, &job).await;
+        assert_eq!(mapped(&job).identity(&job).unwrap(), identity);
         let observed = Arc::new(AtomicUsize::new(0)); let seen = observed.clone();
         let persistence = Persistence { after_success: Some(Arc::new(move |stage| {
             assert_ne!(stage, "load", "native dispatch must precede legacy recovery/DTO decoding");

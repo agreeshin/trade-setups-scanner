@@ -471,10 +471,11 @@ async fn change_phase(pool:&PgPool,job:&ChainJob,phase:&str,persistence:&Persist
 
 #[allow(clippy::too_many_arguments)]
 async fn run_chain(pool:&PgPool,job:&ChainJob,url:&str,key:&str,config:&ContinuousRuntimeConfig,cancel:&CancellationToken,shutdown:&CancellationToken,persistence:&Persistence)->Result<(),JobError> {
-    if job.algorithm_id == setups_domain::resistance::RESISTANCE_SHORT_ALGORITHM_ID {
+    if matches!(crate::controls::continuous_adapter(&job.algorithm_id), Some(crate::controls::ContinuousAdapter::Resistance)) {
         let admitted = resistance_admission::map_job(job, config, &resistance_resources(config))?;
         return resistance::run(pool, job, admitted, url, key, config, cancel, shutdown, persistence).await;
     }
+    // Unregistered persisted jobs retain the legacy decoder and validation path.
     let spec:StudyRequest=serde_json::from_value(job.spec.clone()).map_err(|e|JobError::new("invalid_persisted_spec",e.to_string()))?;
     let context=ContinuousContext{observation_cutoff:job.observation_cutoff};
     core::validate_continuous_request(&spec,context).map_err(compute_error)?;
