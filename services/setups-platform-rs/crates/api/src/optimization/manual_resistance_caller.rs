@@ -87,7 +87,7 @@ async fn run(pool:&PgPool,job:&Job,endpoint:Option<(&str,&str)>,fallback:&Optimi
         }.await;
         if result.as_ref().is_err_and(|e:&JobError|e.code=="persistence_unconfirmed") {
             available.store(false,Ordering::SeqCst);
-            tokio::select!{_=stop.cancelled()=>return,_=tokio::time::sleep(Duration::from_millis(500))=>{}}
+            if !wait_for_storage_retry(stop).await {return;}
             continue;
         }
         break result;

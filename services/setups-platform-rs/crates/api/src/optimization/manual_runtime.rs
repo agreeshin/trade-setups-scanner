@@ -44,6 +44,26 @@ fn archive(archive:Option<core::ManualOriginalArchive>)->Option<setups_db::study
 }
 enum Exit {Completed(StudyOutcome,Option<core::ManualOriginalArchive>),Suspended,Deferred}
 
+const STORAGE_RETRY_DELAY: Duration = Duration::from_millis(500);
+
+async fn wait_for_storage_retry(stop: &CancellationToken) -> bool {
+    tokio::select! {
+        _ = stop.cancelled() => false,
+        _ = tokio::time::sleep(STORAGE_RETRY_DELAY) => true,
+    }
+}
+
+fn remaining_budget(max_seconds: u64, elapsed_ms: i64) -> Duration {
+    Duration::from_millis(max_seconds.saturating_mul(1000).saturating_sub(elapsed_ms.max(0) as u64))
+}
+
+#[test]
+fn remaining_budget_counts_saved_elapsed_and_saturates_at_zero() {
+    assert_eq!(remaining_budget(5, 1250), Duration::from_millis(3750));
+    assert_eq!(remaining_budget(5, 5000), Duration::ZERO);
+    assert_eq!(remaining_budget(5, 6000), Duration::ZERO);
+}
+
 fn study_format(job: &Job) -> Option<ManualStudyFormat> {
     job.study.spec["algorithmId"].as_str().and_then(manual_study_format)
 }
@@ -73,7 +93,7 @@ pub(super) async fn execute_with_native(pool:&PgPool,job:Job,url:&str,key:&str,f
             if stop.is_cancelled() {break Ok(Exit::Deferred);}
             if result.as_ref().is_err_and(|error|error.code=="persistence_unconfirmed") {
                 available.store(false,Ordering::SeqCst);
-                tokio::time::sleep(Duration::from_millis(500)).await;continue;
+                tokio::time::sleep(STORAGE_RETRY_DELAY).await;continue;
             }
             break result;
         },
@@ -84,22 +104,16 @@ pub(super) async fn execute_with_native(pool:&PgPool,job:Job,url:&str,key:&str,f
         Ok(Exit::Deferred)=>{},
         Ok(Exit::Suspended)=>{
             latest.event("paused","Исследование приостановлено; рабочая память освобождена");
-            loop {match storage::pause_ack(pool,&job,&json!(latest.progress),&json!(latest.events)).await {
-                Ok(true)=>{available.store(true,Ordering::SeqCst);break;},
-                Ok(false)=>{ // Stop committed after the checkpoint but before pause ACK.
+            match confirm_pause(pool,&job,&json!(latest.progress),&json!(latest.events),stop,available,PauseRetryPolicy::Legacy).await {
+                Ok(PauseConfirmation::Paused | PauseConfirmation::Deferred)=>{},
+                Ok(PauseConfirmation::Lost)=>{ // Stop committed after the checkpoint but before pause ACK.
                     settle_stop(pool,job,fallback,stop,available).await;
-                    break;
                 },
                 Err(error)=>{
-                    available.store(false,Ordering::SeqCst);
-                    if stop.is_cancelled(){break;}
-                    if !setups_db::continuous::recovery::is_transient(&error) && !matches!(error,setups_db::DbError::Sqlx(_)) {
-                        let payload=TerminalPayload{id:job.study.id,status:"failed",progress:json!(latest.progress),result:None,archive:None,error:Some(json!({"code":"manual_pause_invalid","message":bounded_text(&error.to_string(),400)})),events:json!(latest.events)};
-                        terminal(pool,&job,payload,stop,available).await;break;
-                    }
-                    tokio::time::sleep(Duration::from_millis(500)).await;
+                    let payload=TerminalPayload{id:job.study.id,status:"failed",progress:json!(latest.progress),result:None,archive:None,error:Some(json!({"code":"manual_pause_invalid","message":bounded_text(&error.to_string(),400)})),events:json!(latest.events)};
+                    terminal(pool,&job,payload,stop,available).await;
                 },
-            }}
+            }
         },
         result=>{
             let(status,result,error,original)=match result {
@@ -135,9 +149,9 @@ async fn inner(pool:&PgPool,job:&Job,spec:StudyRequest,url:&str,key:&str,fallbac
     }else {
         // Reserve checkpoint replacement headroom BEFORE any search can begin.
         storage::reserve(pool,job,&expected_identity,config.max_snapshot_bytes.saturating_mul(3),&config.manual).await.map_err(database)?;
-        let budget_ms=(spec.max_seconds.saturating_mul(1000) as i64).saturating_sub(job.elapsed_ms()).max(0) as u64;
-        if budget_ms==0 {return Ok(Exit::Completed(empty_outcome(latest,TerminationReason::TimeBudget),None));}
-        let deadline=tokio::time::Instant::now()+Duration::from_millis(budget_ms);
+        let remaining=remaining_budget(spec.max_seconds,job.elapsed_ms());
+        if remaining.is_zero() {return Ok(Exit::Completed(empty_outcome(latest,TerminationReason::TimeBudget),None));}
+        let deadline=tokio::time::Instant::now()+remaining;
         let acquiring=snapshot::acquire(&spec,url,key,&config);tokio::pin!(acquiring);
         let input=loop {
             tokio::select!{biased;
@@ -164,8 +178,7 @@ async fn inner(pool:&PgPool,job:&Job,spec:StudyRequest,url:&str,key:&str,fallbac
     let cancel=Arc::new(CancelToken::new());let pause=Arc::new(CancelToken::new());
     let state=storage::status(pool,job).await.map_err(database)?;
     if state=="cancel_requested" {cancel.cancel();}else if state=="pausing" || stop.is_cancelled(){pause.cancel();}
-    let budget_ms=(spec.max_seconds.saturating_mul(1000) as i64).saturating_sub(job.elapsed_ms()).max(0) as u64;
-    let remaining=Duration::from_millis(budget_ms);
+    let remaining=remaining_budget(spec.max_seconds,job.elapsed_ms());
     let runtime=tokio::runtime::Handle::current();let db_pool=pool.clone();let db_job=job.clone();
     let callback_cancel=cancel.clone();let callback_pause=pause.clone();let cpu_cancel=cancel.clone();let cpu_pause=pause.clone();
     let limits=config.study_limits();let storage_limits=config.manual.clone();let max_checkpoint_bytes=config.manual.max_checkpoint_bytes as usize;
@@ -262,7 +275,7 @@ pub(super) async fn settle_stop_with_native(pool:&PgPool,job:Job,fallback:&Optim
         Ok((mut outcome,original))=>{outcome.progress.elapsed_seconds=job.elapsed_ms() as f64/1000.0;("cancelled",Some(json!(outcome)),None,archive(original))},
         Err(error) if error.code=="persistence_unconfirmed"=>{
             if stop.is_cancelled(){return None;}
-            tokio::time::sleep(Duration::from_millis(500)).await;continue;
+            tokio::time::sleep(STORAGE_RETRY_DELAY).await;continue;
         },
         Err(error)=>("failed",None,Some(json!({"code":error.code,"message":error.message})),None),
     };
@@ -271,6 +284,35 @@ pub(super) async fn settle_stop_with_native(pool:&PgPool,job:Job,fallback:&Optim
     return None;
     }
 }
+enum PauseConfirmation { Paused, Lost, Deferred }
+enum PauseRetryPolicy { Legacy, TransientOnly }
+
+async fn confirm_pause(pool: &PgPool, job: &Job, progress: &Value, events: &Value, stop: &CancellationToken, available: &AtomicBool, policy: PauseRetryPolicy) -> Result<PauseConfirmation, setups_db::DbError> {
+    let legacy = matches!(policy, PauseRetryPolicy::Legacy);
+    loop {
+        if !legacy && stop.is_cancelled() {
+            return Ok(PauseConfirmation::Deferred);
+        }
+        match storage::pause_ack(pool, job, progress, events).await {
+            Ok(true) => {
+                available.store(true, Ordering::SeqCst);
+                return Ok(PauseConfirmation::Paused);
+            }
+            Ok(false) => return Ok(PauseConfirmation::Lost),
+            Err(error) => {
+                let retry = setups_db::continuous::recovery::is_transient(&error)
+                    || (legacy && matches!(error, setups_db::DbError::Sqlx(_)));
+                if legacy {
+                    available.store(false, Ordering::SeqCst);
+                    if stop.is_cancelled() { return Ok(PauseConfirmation::Deferred); }
+                }
+                if !retry { return Err(error); }
+                TerminalRetry::backoff(available).await;
+            }
+        }
+    }
+}
+
 async fn terminal(pool:&PgPool,job:&Job,mut payload:TerminalPayload,stop:&CancellationToken,available:&AtomicBool) {
     if payload.result.as_ref().is_some_and(|v|serde_json::to_vec(v).map_or(true,|b|b.len()>8*1024*1024)){
         payload.status="failed";payload.result=None;payload.archive=None;payload.error=Some(json!({"code":"resource_limit","message":"Manual result exceeds byte cap"}));
@@ -311,7 +353,7 @@ impl TerminalRetry {
 
     async fn backoff(available: &AtomicBool) {
         available.store(false, Ordering::SeqCst);
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        tokio::time::sleep(STORAGE_RETRY_DELAY).await;
     }
 }
 
