@@ -758,6 +758,7 @@ struct DelayedMarket {
     active: AtomicUsize,
     max_active: AtomicUsize,
     calls: AtomicUsize,
+    chart_reads: AtomicUsize,
 }
 
 const BULK_FIRST_ID: i64 = 1_000;
@@ -765,6 +766,8 @@ const BULK_COUNT: usize = 848;
 const BULK_TO: i64 = 1_794_700_800;
 const BULK_START: i64 = BULK_TO - END;
 const BULK_WORK: i64 = 59_360_000;
+const BULK_SHORT_MINUTES: i64 = 60;
+const BULK_SHORT_END: i64 = BULK_START + BULK_SHORT_MINUTES * 60;
 
 async fn delayed_catalog(State(market): State<Arc<DelayedMarket>>) -> Response {
     market.calls.fetch_add(1, Ordering::SeqCst);
@@ -829,6 +832,24 @@ async fn delayed_coverage(
         "gapCount":0,"gaps":[],"offset":0,"limit":50,"checkedAt":"2026-12-09T00:00:00Z"})).into_response()
 }
 
+async fn bulk_short_candles(
+    State(market): State<Arc<DelayedMarket>>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let id = query["instrumentId"].parse::<i64>().unwrap();
+    let from = query["fromUnix"].parse::<i64>().unwrap();
+    let to = query["toUnix"].parse::<i64>().unwrap();
+    let limit = query["limit"].parse::<usize>().unwrap();
+    assert!((BULK_FIRST_ID..BULK_FIRST_ID + BULK_COUNT as i64).contains(&id));
+    assert_eq!((from, to), (BULK_START, BULK_SHORT_END));
+    assert!(limit >= BULK_SHORT_MINUTES as usize);
+    market.chart_reads.fetch_add(1, Ordering::SeqCst);
+    let candles: Vec<_> = (from..to).step_by(60).map(|open| {
+        json!({"instrumentId":id,"source":"saved-fixture","openTimeUnix":open,"open":"100","high":"100","low":"100","close":"100","volume":"1","quoteTurnover":"100"})
+    }).collect();
+    Json(json!({"candles":candles,"nextCursorUnix":null})).into_response()
+}
+
 #[tokio::test]
 #[ignore = "requires explicit local TEST_DATABASE_URL ending _test with CREATEDB"]
 async fn native_preflight_defaults_full_dto_bounded_misses_and_launch_snapshot() {
@@ -874,23 +895,26 @@ async fn native_preflight_defaults_full_dto_bounded_misses_and_launch_snapshot()
     let address = listener.local_addr().unwrap();
     let md = Router::new()
         .route("/v1/instruments", get(delayed_catalog))
+        .route("/v1/candles", get(bulk_short_candles))
         .route("/v1/candles/tail-batch", post(delayed_tail))
         .route("/v1/instruments/{id}/coverage-range", get(delayed_coverage))
         .with_state(market.clone());
     let server = tokio::spawn(async move {
         axum::serve(listener, md).await.unwrap();
     });
-    let app = replay_router(Arc::new(ReplayState {
+    let state = Arc::new(ReplayState {
         pool: pool.clone(),
         auth: Arc::new(SessionAuth::new(&[KEY.into()])),
         market_url: format!("http://{address}"),
         market_key: "fixture-market-key".into(),
         limits: ReplayAdmissionLimits { max_work_minutes: BULK_WORK, ..ReplayAdmissionLimits::default() },
-    }));
+    });
+    let app = replay_router(state.clone()).merge(batches_router(state));
     let instruments: Vec<_> = (100..=108)
         .map(|id| json!({"exchange":"bybit","category":"linear","symbol":format!("TEST{id}")}))
         .collect();
 
+    let mut jobs = None;
     let result = std::panic::AssertUnwindSafe(async {
         let (status, preflight) = request(
             &app,
@@ -1074,9 +1098,55 @@ async fn native_preflight_defaults_full_dto_bounded_misses_and_launch_snapshot()
         assert!(no_usable["results"][0]["coverage"].is_null());
         assert!(no_usable["results"][0]["error"].is_null());
         eprintln!("NATIVE_PREFLIGHT_ACCEPTED max_concurrency={observed} ordered_results=9 saved_nested_params=true full_coverage=true no_usable_data_blocks=true unavailable_blocks=true launch_snapshot_accepted=true");
+
+        // Startup clears the admission-only fixture backlog before the short batch is submitted.
+        jobs = Some(setups_worker::start_replay_jobs(
+            pool.clone(), format!("http://{address}"), "fixture-market-key".into(), 4, Duration::from_millis(10),
+        ).await.unwrap());
+        bulk_request["fromUnix"] = json!(BULK_START + 60);
+        bulk_request["toUnix"] = json!(BULK_SHORT_END + 1);
+        let started = std::time::Instant::now();
+        let (status, short_batch) = request(&app, "POST", "/v1/replay-runs", bulk_request).await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        let short_runs = short_batch["runs"].as_array().unwrap();
+        assert_eq!(short_runs.len(), BULK_COUNT);
+        let batch_id: i32 = sqlx::query_scalar("select batch_id from replay_runs where id=$1")
+            .bind(short_runs[0]["id"].as_i64().unwrap() as i32).fetch_one(&pool).await.unwrap();
+        let batch_path = format!("/v1/replay-batches/{batch_id}");
+        tokio::time::timeout(Duration::from_secs(90), async {
+            loop {
+                let active: bool = sqlx::query_scalar("select exists(select 1 from replay_runs where batch_id=$1 and status in ('queued','running','cancel_requested'))")
+                    .bind(batch_id).fetch_one(&pool).await.unwrap();
+                if !active { break; }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }).await.expect("bounded short batch wait");
+        let elapsed_ms = started.elapsed().as_millis();
+        let outcomes: Vec<(String, Option<String>, i64)> = sqlx::query_as(
+            "select status, error, count(*) from replay_runs where batch_id=$1 group by status, error order by count(*) desc limit 5",
+        ).bind(batch_id).fetch_all(&pool).await.unwrap();
+        assert_eq!(outcomes, [("done".into(), None, BULK_COUNT as i64)]);
+        let complete: i64 = sqlx::query_scalar(
+            "select count(*) from replay_runs r join replay_cache c on c.quality_source_run_id=r.id where r.batch_id=$1 and r.processed_minutes=$2 and r.warmup_minutes=0 and not r.cache_hit and r.quality->>'status'='no_usable_data' and r.quality->>'evaluatedMinutes'='0' and r.quality->>'unavailableMinutes'=$2::text and r.quality->>'complete'='true' and r.quality=c.quality",
+        ).bind(batch_id).bind(BULK_SHORT_MINUTES as i32).fetch_one(&pool).await.unwrap();
+        assert_eq!(complete, BULK_COUNT as i64);
+        assert_eq!(market.chart_reads.load(Ordering::SeqCst), BULK_COUNT);
+        let (status, summary) = request(&app, "GET", &batch_path, Value::Null).await;
+        assert_eq!(status, StatusCode::OK);
+        let run = &summary["run"];
+        assert_eq!(run["status"], "done");
+        assert_eq!(run["instrumentCount"], BULK_COUNT);
+        assert_eq!(run["doneInstruments"], BULK_COUNT);
+        for field in ["activeInstruments", "failedInstruments", "cancelledInstruments"] {
+            assert_eq!(run[field], 0);
+        }
+        eprintln!("NATIVE_REPLAY_2938_BULK_DRAIN done={BULK_COUNT} workers=4 minutes_per_run={BULK_SHORT_MINUTES} chart_reads={BULK_COUNT} no_usable_data={complete} submit_to_terminal_ms={elapsed_ms}");
     })
     .catch_unwind()
     .await;
+    if let Some(jobs) = jobs {
+        jobs.stop().await;
+    }
     server.abort();
     let _ = server.await;
     pool.close().await;
