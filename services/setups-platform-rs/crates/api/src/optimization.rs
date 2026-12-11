@@ -5,7 +5,8 @@ mod manual_frozen;
 pub mod manual_resistance_request;
 
 use crate::{
-    auth::SessionAuth, config::OptimizationConfig, controls::optimization_descriptors,
+    auth::SessionAuth, config::OptimizationConfig,
+    controls::{algorithm_version as version, optimization_descriptors},
     replay::guard_auth,
 };
 use axum::{
@@ -21,10 +22,6 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use setups_db::optimization::{self as db, Admission, StudyRecord};
-use setups_domain::{
-    SPIKE_ALGORITHM_ID, SPIKE_ALGORITHM_VERSION, SPIKE_DROP_ALGORITHM_ID,
-    SPIKE_DROP_ALGORITHM_VERSION,
-};
 use setups_optimizer::{
     CancelToken, StudyEvent, StudyOutcome, StudyPhase, StudyProgress, StudyRequest, StudyUpdate,
     TerminationReason,
@@ -152,17 +149,6 @@ fn internal_error(operation: &str, error: impl std::fmt::Display) -> Response {
     )
 }
 
-fn version(id: &str) -> Option<&'static str> {
-    match id {
-        SPIKE_ALGORITHM_ID => Some(SPIKE_ALGORITHM_VERSION),
-        SPIKE_DROP_ALGORITHM_ID => Some(SPIKE_DROP_ALGORITHM_VERSION),
-        setups_domain::resistance::RESISTANCE_SHORT_ALGORITHM_ID => {
-            Some(setups_domain::resistance::RESISTANCE_SHORT_ALGORITHM_VERSION)
-        }
-        _ => None,
-    }
-}
-
 fn history_algorithm(id: &str) -> bool {
     version(id).is_some()
 }
@@ -174,10 +160,14 @@ mod native_readside_history_tests {
         let native = setups_domain::resistance::RESISTANCE_SHORT_ALGORITHM_ID;
         assert!(super::history_algorithm(native));
         assert_eq!(super::version(native), Some(setups_domain::resistance::RESISTANCE_SHORT_ALGORITHM_VERSION));
-        assert!(crate::controls::ALGORITHM_IDS.contains(&native));
+        assert!(crate::controls::algorithm_ids().any(|id| id == native));
         assert!(crate::controls::optimization_descriptors(native).is_none());
         assert!(!super::history_algorithm("unknown-algorithm"));
-        for id in crate::controls::ALGORITHM_IDS { assert!(super::history_algorithm(id)); }
+        for id in crate::controls::algorithm_ids() { assert!(super::history_algorithm(id)); }
+        for id in [setups_domain::SPIKE_ALGORITHM_ID, setups_domain::SPIKE_DROP_ALGORITHM_ID] {
+            assert!(super::optimization_descriptors(id).is_some());
+        }
+        assert!(super::optimization_descriptors("unknown-algorithm").is_none());
     }
 }
 
@@ -296,7 +286,7 @@ async fn create_study(
     let native = serde_json::from_str::<Identity>(&body).ok()
         .filter(|identity| identity.algorithm_id == setups_domain::resistance::RESISTANCE_SHORT_ALGORITHM_ID);
     let (algorithm_id, normalized, progress) = if let Some(identity) = native {
-        let current = setups_domain::resistance::RESISTANCE_SHORT_ALGORITHM_VERSION;
+        let current = version(&identity.algorithm_id).expect("registered manual algorithm");
         if identity.algorithm_version != current {
             return response(StatusCode::CONFLICT, json!({"error":"algorithm_version_changed","algorithmVersion":current}));
         }

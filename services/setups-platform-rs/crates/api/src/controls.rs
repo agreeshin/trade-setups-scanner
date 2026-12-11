@@ -26,11 +26,49 @@ use sqlx::postgres::PgPool;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-pub const ALGORITHM_IDS: [&str; 3] = [
-    SPIKE_ALGORITHM_ID,
-    SPIKE_DROP_ALGORITHM_ID,
-    RESISTANCE_SHORT_ALGORITHM_ID,
+struct AlgorithmRegistration {
+    id: &'static str,
+    version: &'static str,
+    name: &'static str,
+    description: &'static str,
+    numeric_search: bool,
+}
+
+const ALGORITHMS: &[AlgorithmRegistration] = &[
+    AlgorithmRegistration {
+        id: SPIKE_ALGORITHM_ID,
+        version: SPIKE_ALGORITHM_VERSION,
+        name: "Всплеск цены и оборота",
+        description: "Нейтральный WATCH: рост цены и оборот выше короткой или длинной базы. Общая конфигурация для истории и live.",
+        numeric_search: true,
+    },
+    AlgorithmRegistration {
+        id: SPIKE_DROP_ALGORITHM_ID,
+        version: SPIKE_DROP_ALGORITHM_VERSION,
+        name: "Падение цены и всплеск оборота",
+        description: "Нейтральный WATCH: падение цены и оборот выше короткой или длинной базы. Общая конфигурация для истории и live.",
+        numeric_search: true,
+    },
+    AlgorithmRegistration {
+        id: RESISTANCE_SHORT_ALGORITHM_ID,
+        version: RESISTANCE_SHORT_ALGORITHM_VERSION,
+        name: "Подход к сопротивлению",
+        description: "Причинный SHORT у сопротивления: канонические закрытые high/low/close, общий расчёт для истории и live.",
+        numeric_search: false,
+    },
 ];
+
+fn algorithm_registration(id: &str) -> Option<&'static AlgorithmRegistration> {
+    ALGORITHMS.iter().find(|registration| registration.id == id)
+}
+
+pub(crate) fn algorithm_version(id: &str) -> Option<&'static str> {
+    algorithm_registration(id).map(|registration| registration.version)
+}
+
+pub(crate) fn algorithm_ids() -> impl Iterator<Item = &'static str> {
+    ALGORITHMS.iter().map(|registration| registration.id)
+}
 
 pub struct ControlsState {
     pub pool: PgPool,
@@ -72,7 +110,7 @@ pub fn optimization_descriptors(
 ) -> Option<std::collections::BTreeMap<String, setups_optimizer::ParameterDescriptor>> {
     use setups_optimizer::{ParameterDescriptor, ParameterKind};
     // Native boolean/TF-set fields use typed admission, never numeric descriptors.
-    if !matches!(id, SPIKE_ALGORITHM_ID | SPIKE_DROP_ALGORITHM_ID) {
+    if !algorithm_registration(id)?.numeric_search {
         return None;
     }
     Some(
@@ -98,30 +136,9 @@ pub fn optimization_descriptors(
     )
 }
 
-fn algorithm_identity(id: &str) -> (&'static str, &'static str, &'static str) {
-    if id == RESISTANCE_SHORT_ALGORITHM_ID {
-        (
-            "Подход к сопротивлению",
-            RESISTANCE_SHORT_ALGORITHM_VERSION,
-            "Причинный SHORT у сопротивления: канонические закрытые high/low/close, общий расчёт для истории и live.",
-        )
-    } else if id == SPIKE_DROP_ALGORITHM_ID {
-        (
-            "Падение цены и всплеск оборота",
-            SPIKE_DROP_ALGORITHM_VERSION,
-            "Нейтральный WATCH: падение цены и оборот выше короткой или длинной базы. Общая конфигурация для истории и live.",
-        )
-    } else {
-        (
-            "Всплеск цены и оборота",
-            SPIKE_ALGORITHM_VERSION,
-            "Нейтральный WATCH: рост цены и оборот выше короткой или длинной базы. Общая конфигурация для истории и live.",
-        )
-    }
-}
-
 fn algorithm_dto(id: &str, stored: Option<Value>) -> Value {
-    let (name, version, description) = algorithm_identity(id);
+    let &AlgorithmRegistration { name, version, description, .. } =
+        algorithm_registration(id).expect("registered algorithm identity");
     let mut params = if id == RESISTANCE_SHORT_ALGORITHM_ID {
         serde_json::to_value(ResistanceShortParams::default()).expect("typed native defaults")
     } else if id == SPIKE_DROP_ALGORITHM_ID {
@@ -175,7 +192,7 @@ fn algorithm_dto(id: &str, stored: Option<Value>) -> Value {
 }
 
 async fn get_algorithm(pool: &PgPool, id: &str) -> Result<Option<Value>, DbError> {
-    if !ALGORITHM_IDS.contains(&id) {
+    if algorithm_registration(id).is_none() {
         return Ok(None);
     }
     let stored = settings_get(pool, &format!("algorithm:{id}")).await?;
@@ -187,7 +204,7 @@ async fn list_algorithms(State(state): State<Arc<ControlsState>>, headers: Heade
         return response;
     }
     let mut algorithms: Vec<Value> = Vec::new();
-    for id in ALGORITHM_IDS {
+    for id in algorithm_ids() {
         match get_algorithm(&state.pool, id).await {
             Ok(Some(algorithm)) => algorithms.push(algorithm),
             Ok(None) => {}
@@ -202,7 +219,7 @@ async fn export_config(State(state): State<Arc<ControlsState>>, headers: HeaderM
         return response;
     }
     let mut algorithms_entries: Vec<Value> = Vec::new();
-    for id in ALGORITHM_IDS {
+    for id in algorithm_ids() {
         match get_algorithm(&state.pool, id).await {
             Ok(Some(value)) => algorithms_entries.push(json!({
                 "id": value["id"],
@@ -263,7 +280,7 @@ async fn update_algorithm(
     if let Err(response) = guard(&state, &headers, true) {
         return response;
     }
-    if !ALGORITHM_IDS.contains(&id.as_str()) {
+    if algorithm_registration(&id).is_none() {
         return error_response(StatusCode::NOT_FOUND, "unknown_algorithm");
     }
     let parsed: AlgorithmUpdateBody = match serde_json::from_str(&body) {
@@ -1506,7 +1523,7 @@ mod tests {
 
     #[test]
     fn native_controls_do_not_enter_legacy_numeric_descriptors() {
-        assert!(ALGORITHM_IDS.contains(&RESISTANCE_SHORT_ALGORITHM_ID));
+        assert!(algorithm_ids().any(|id| id == RESISTANCE_SHORT_ALGORITHM_ID));
         assert!(optimization_descriptors(RESISTANCE_SHORT_ALGORITHM_ID).is_none());
         assert!(optimization_descriptors("unknown").is_none());
         let enable = serde_json::from_value(json!({"enabled":true})).unwrap();

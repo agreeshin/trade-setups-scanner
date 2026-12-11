@@ -1,5 +1,6 @@
 use super::*;
 use futures::FutureExt;
+use setups_domain::SPIKE_ALGORITHM_ID;
 use setups_domain::resistance::{RESISTANCE_SHORT_ALGORITHM_ID, RESISTANCE_SHORT_ALGORITHM_VERSION};
 
 const KEY: &str = "native-http-admission-fixture";

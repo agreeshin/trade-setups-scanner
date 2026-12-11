@@ -134,7 +134,7 @@ pub fn registered(id: &str) -> bool {
 }
 
 fn research_algorithm(id: &str) -> bool {
-    crate::controls::ALGORITHM_IDS.contains(&id)
+    crate::controls::algorithm_version(id).is_some()
 }
 
 // HTTP research admission is separate from the legacy numeric optimizer registry.
