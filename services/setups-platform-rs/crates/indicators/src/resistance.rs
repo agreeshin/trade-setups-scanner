@@ -1398,6 +1398,15 @@ impl ResistanceCore {
     }
 
     pub fn encode_checkpoint(&self) -> Result<Vec<u8>, ResistanceError> {
+        self.encode_checkpoint_with::<false>()
+    }
+
+    /// Opt-in v3 core representation, used by detector checkpoint v3 only.
+    pub fn encode_compact_checkpoint(&self) -> Result<Vec<u8>, ResistanceError> {
+        self.encode_checkpoint_with::<true>()
+    }
+
+    fn encode_checkpoint_with<const COMPACT: bool>(&self) -> Result<Vec<u8>, ResistanceError> {
         if let Some(error) = &self.failure {
             return Err(error.clone());
         }
@@ -1405,8 +1414,8 @@ impl ResistanceCore {
             .running
             .as_ref()
             .map(|run| {
-                Ok::<_, Error>(StoredRunning {
-                    pivot: run.pivot.encode_checkpoint()?,
+                Ok::<_, Error>(StoredRunning::<COMPACT> {
+                    pivot: crate::checkpoint::PivotBytes(run.pivot.encode_checkpoint_with::<COMPACT>()?),
                     imbalance: run.imbalance.encode_checkpoint()?,
                     lows: run.lows.iter().copied().collect(),
                     rays: run.rays.clone(),
@@ -1428,9 +1437,9 @@ impl ResistanceCore {
                 })
             })
             .transpose()?;
-        Ok(crate::checkpoint::encode(
+        Ok(crate::checkpoint::encode_version(
             DEFINITION,
-            StoredCore {
+            StoredCore::<COMPACT> {
                 identity: self.identity.clone(),
                 params: self.params.clone(),
                 limits: self.limits,
@@ -1438,6 +1447,7 @@ impl ResistanceCore {
                 historical_gap: self.historical_gap,
                 running,
             },
+            crate::checkpoint::pivot_format::<COMPACT>(),
         )?)
     }
 
@@ -1447,7 +1457,19 @@ impl ResistanceCore {
         params: ResistanceParams,
         limits: ResistanceLimits,
     ) -> Result<Self, ResistanceError> {
-        let state: StoredCore = crate::checkpoint::decode(bytes, DEFINITION)?;
+        Self::from_checkpoint_with::<false>(bytes, identity, params, limits)
+    }
+
+    pub fn from_compact_checkpoint(
+        bytes: &[u8], identity: &Identity, params: ResistanceParams, limits: ResistanceLimits,
+    ) -> Result<Self, ResistanceError> {
+        Self::from_checkpoint_with::<true>(bytes, identity, params, limits)
+    }
+
+    fn from_checkpoint_with<const COMPACT: bool>(
+        bytes: &[u8], identity: &Identity, params: ResistanceParams, limits: ResistanceLimits,
+    ) -> Result<Self, ResistanceError> {
+        let state: StoredCore<COMPACT> = crate::checkpoint::decode_version(bytes, DEFINITION, crate::checkpoint::pivot_format::<COMPACT>())?;
         params.validate()?;
         let params = params.normalize();
         if state.identity != *identity || state.params != params || state.limits != limits {
@@ -1472,8 +1494,8 @@ impl ResistanceCore {
         }
         let saved = state.running.ok_or(Error::InvalidCheckpoint)?;
         let run = core.running.as_mut().expect("new preparation");
-        run.pivot = ScheduledPivotHighRay::from_checkpoint(
-            &saved.pivot,
+        run.pivot = ScheduledPivotHighRay::from_checkpoint_with::<COMPACT>(
+            &saved.pivot.0,
             identity,
             core.params.pivot,
             limits.pivot,
@@ -1582,19 +1604,18 @@ impl ResistanceCore {
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct StoredCore {
+struct StoredCore<const COMPACT: bool> {
     identity: Identity,
     params: ResistanceParams,
     limits: ResistanceLimits,
     next_open_at: i64,
     historical_gap: Option<i64>,
-    running: Option<StoredRunning>,
+    running: Option<StoredRunning<COMPACT>>,
 }
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct StoredRunning {
-    #[serde(serialize_with = "crate::checkpoint::serialize_pivot_bytes")]
-    pivot: Vec<u8>,
+struct StoredRunning<const COMPACT: bool> {
+    pivot: crate::checkpoint::PivotBytes<COMPACT>,
     imbalance: Vec<u8>,
     lows: Vec<Low>,
     rays: Vec<RayLow>,

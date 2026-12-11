@@ -20,6 +20,7 @@ use std::fmt;
 const CHECKPOINT_FORMAT: u16 = 1;
 const COMPACT_MAGIC: &[u8; 8] = b"RSDETCHK";
 const COMPACT_VERSION: u16 = 2;
+const COMPACT_VERSION_V3: u16 = 3;
 const COMPACT_HEADER: usize = 26;
 const COMPACT_DIGEST: usize = 32;
 const CONSUMER_DEFINITION: &str = "resistance_short/consumer-v1";
@@ -497,7 +498,15 @@ impl ResistanceShortDetector {
     /// Opt-in format2: original checksummed core/consumer sections, bound by
     /// one digest over magic, version, lengths and both sections. No pruning.
     pub fn encode_compact_checkpoint(&self) -> Result<Vec<u8>, ResistanceDetectorError> {
-        let core = self.core.encode_checkpoint()?;
+        self.encode_compact_with(self.core.encode_checkpoint()?, COMPACT_VERSION)
+    }
+
+    /// Opt-in v3: less redundant pivot byte representation, unchanged state.
+    pub fn encode_compact_checkpoint_v3(&self) -> Result<Vec<u8>, ResistanceDetectorError> {
+        self.encode_compact_with(self.core.encode_compact_checkpoint()?, COMPACT_VERSION_V3)
+    }
+
+    fn encode_compact_with(&self, core: Vec<u8>, version: u16) -> Result<Vec<u8>, ResistanceDetectorError> {
         let consumer = self.consumer.encode_checkpoint()?;
         let size = COMPACT_HEADER.checked_add(core.len())
             .and_then(|n| n.checked_add(consumer.len()))
@@ -506,7 +515,7 @@ impl ResistanceShortDetector {
             .ok_or(ResistanceDetectorError::CheckpointTooLarge)?;
         let mut bytes = Vec::with_capacity(size);
         bytes.extend_from_slice(COMPACT_MAGIC);
-        bytes.extend_from_slice(&COMPACT_VERSION.to_le_bytes());
+        bytes.extend_from_slice(&version.to_le_bytes());
         bytes.extend_from_slice(&(core.len() as u64).to_le_bytes());
         bytes.extend_from_slice(&(consumer.len() as u64).to_le_bytes());
         bytes.extend_from_slice(&core);
@@ -531,7 +540,7 @@ impl ResistanceShortDetector {
                 return Err(ResistanceDetectorError::InvalidCheckpoint);
             }
             let version = u16::from_le_bytes(bytes[8..10].try_into().unwrap());
-            if version != COMPACT_VERSION {
+            if !matches!(version, COMPACT_VERSION | COMPACT_VERSION_V3) {
                 return Err(ResistanceDetectorError::IncompatibleCheckpoint);
             }
             let core_len = usize::try_from(u64::from_le_bytes(bytes[10..18].try_into().unwrap()))
@@ -548,9 +557,11 @@ impl ResistanceShortDetector {
             if Sha256::digest(&bytes[..sections_end]).as_slice() != &bytes[sections_end..] {
                 return Err(ResistanceDetectorError::ChecksumMismatch);
             }
-            let core = ResistanceCore::from_checkpoint(
-                &bytes[COMPACT_HEADER..core_end], &identity.source, params.core_params()?, limits,
-            )?;
+            let core = if version == COMPACT_VERSION_V3 {
+                ResistanceCore::from_compact_checkpoint(&bytes[COMPACT_HEADER..core_end], &identity.source, params.core_params()?, limits)?
+            } else {
+                ResistanceCore::from_checkpoint(&bytes[COMPACT_HEADER..core_end], &identity.source, params.core_params()?, limits)?
+            };
             let consumer = ResistanceShortConsumer::from_checkpoint(
                 &bytes[core_end..sections_end], identity, params, bootstrap,
             )?;

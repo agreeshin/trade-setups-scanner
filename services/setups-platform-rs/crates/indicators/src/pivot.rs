@@ -377,18 +377,27 @@ impl ScheduledPivotHighRay {
     }
 
     pub fn encode_checkpoint(&self) -> Result<Vec<u8>, Error> {
-        crate::checkpoint::encode("pivot-high-ray/scheduled-v2", ScheduledState {
+        self.encode_checkpoint_with::<false>()
+    }
+
+    pub(crate) fn encode_checkpoint_with<const COMPACT: bool>(&self) -> Result<Vec<u8>, Error> {
+        crate::checkpoint::encode_version("pivot-high-ray/scheduled-v2", ScheduledState::<COMPACT> {
             confirmation_minutes: self.confirmation_minutes,
-            inner: self.inner.encode_checkpoint()?, pending: self.pending.clone(), active: self.active.clone(),
-        })
+            inner: crate::checkpoint::PivotBytes(self.inner.encode_checkpoint()?), pending: self.pending.clone(), active: self.active.clone(),
+        }, crate::checkpoint::pivot_format::<COMPACT>())
     }
 
     pub fn from_checkpoint(bytes: &[u8], identity: &Identity, params: PivotParams,
         limits: PivotLimits, confirmation_minutes: u32) -> Result<Self, Error> {
-        let state: ScheduledState = crate::checkpoint::decode(bytes, "pivot-high-ray/scheduled-v2")?;
+        Self::from_checkpoint_with::<false>(bytes, identity, params, limits, confirmation_minutes)
+    }
+
+    pub(crate) fn from_checkpoint_with<const COMPACT: bool>(bytes: &[u8], identity: &Identity, params: PivotParams,
+        limits: PivotLimits, confirmation_minutes: u32) -> Result<Self, Error> {
+        let state: ScheduledState<COMPACT> = crate::checkpoint::decode_version(bytes, "pivot-high-ray/scheduled-v2", crate::checkpoint::pivot_format::<COMPACT>())?;
         if state.confirmation_minutes != confirmation_minutes { return Err(Error::IncompatibleCheckpoint); }
         let mut run = Self::new(identity.clone(), params, limits, confirmation_minutes)?;
-        run.inner = PivotHighRay::from_checkpoint(&state.inner, identity, params, limits)?;
+        run.inner = PivotHighRay::from_checkpoint(&state.inner.0, identity, params, limits)?;
         let cadence = i128::from(confirmation_minutes) * 60;
         for &raw in run.inner.active_rays() {
             let scheduled = (i128::from(raw.available_at) + cadence - 1).div_euclid(cadence) * cadence;
@@ -405,10 +414,9 @@ impl ScheduledPivotHighRay {
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ScheduledState {
+struct ScheduledState<const COMPACT: bool> {
     confirmation_minutes: u32,
-    #[serde(serialize_with = "crate::checkpoint::serialize_pivot_bytes")]
-    inner: Vec<u8>,
+    inner: crate::checkpoint::PivotBytes<COMPACT>,
     pending: Vec<Ray>,
     active: Vec<Ray>,
 }

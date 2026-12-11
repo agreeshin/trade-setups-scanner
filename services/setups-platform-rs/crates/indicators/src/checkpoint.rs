@@ -11,6 +11,7 @@ use crate::{
     pivot::ray_id,
     rsi::{Averages, rsi_value},
 };
+use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
@@ -69,6 +70,39 @@ pub(crate) fn serialize_pivot_bytes<S: serde::Serializer>(
     serializer: S,
 ) -> Result<S::Ok, S::Error> {
     serializer.serialize_bytes(bytes)
+}
+
+/// Only the resistance core and scheduled pivot select this representation.
+/// The inner checkpoint retains its original checksum and typed validation.
+pub(crate) struct PivotBytes<const COMPACT: bool>(pub Vec<u8>);
+
+impl<const COMPACT: bool> Serialize for PivotBytes<COMPACT> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        if COMPACT {
+            serializer.serialize_str(&STANDARD.encode(&self.0))
+        } else {
+            serialize_pivot_bytes(&self.0, serializer)
+        }
+    }
+}
+
+impl<'de, const COMPACT: bool> Deserialize<'de> for PivotBytes<COMPACT> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let bytes = if COMPACT {
+            let text = String::deserialize(deserializer)?;
+            STANDARD.decode(text.as_bytes()).map_err(serde::de::Error::custom)?
+        } else {
+            Vec::<u8>::deserialize(deserializer)?
+        };
+        if bytes.len() > MAX_CHECKPOINT_BYTES {
+            return Err(serde::de::Error::custom("nested checkpoint exceeds limit"));
+        }
+        Ok(Self(bytes))
+    }
+}
+
+pub(crate) const fn pivot_format<const COMPACT: bool>() -> u16 {
+    if COMPACT { 3 } else { CHECKPOINT_VERSION }
 }
 
 struct CheckpointFormatter;
@@ -132,13 +166,17 @@ fn payload_json<T: Serialize>(value: &T) -> Result<String, Error> {
 }
 
 pub(crate) fn encode<T: Serialize>(definition: &str, state: T) -> Result<Vec<u8>, Error> {
+    encode_version(definition, state, CHECKPOINT_VERSION)
+}
+
+pub(crate) fn encode_version<T: Serialize>(definition: &str, state: T, version: u16) -> Result<Vec<u8>, Error> {
     let payload = payload_json(&Payload {
         definition: definition.to_owned(),
         compute_version: COMPUTE_VERSION,
         state,
     })?;
     let envelope = Envelope {
-        format_version: CHECKPOINT_VERSION,
+        format_version: version,
         checksum: Sha256::digest(payload.as_bytes()).into(),
         payload,
     };
@@ -153,11 +191,19 @@ pub(crate) fn decode<T: for<'de> Deserialize<'de> + Serialize>(
     bytes: &[u8],
     definition: &str,
 ) -> Result<T, Error> {
+    decode_version(bytes, definition, CHECKPOINT_VERSION)
+}
+
+pub(crate) fn decode_version<T: for<'de> Deserialize<'de> + Serialize>(
+    bytes: &[u8],
+    definition: &str,
+    version: u16,
+) -> Result<T, Error> {
     if bytes.len() > MAX_CHECKPOINT_BYTES {
         return Err(Error::CheckpointTooLarge);
     }
     let envelope: Envelope = serde_json::from_slice(bytes).map_err(|_| Error::InvalidCheckpoint)?;
-    if envelope.format_version != CHECKPOINT_VERSION {
+    if envelope.format_version != version {
         return Err(Error::IncompatibleCheckpoint);
     }
     let checksum: [u8; 32] = Sha256::digest(envelope.payload.as_bytes()).into();
@@ -209,6 +255,26 @@ mod byte_array_tests {
             decode::<PivotBytes>(&serde_json::to_vec(&envelope).unwrap(), "fixture"),
             Err(Error::InvalidCheckpoint)
         ));
+    }
+
+    #[test]
+    fn compact_pivot_bytes_preserve_legacy_encoding_and_require_canonical_base64() {
+        use super::PivotBytes as Bytes;
+        for bytes in [Vec::new(), vec![255], vec![0, 255], (0..=255).collect()] {
+            let legacy = encode("fixture", PivotBytes(bytes.clone())).unwrap();
+            assert_eq!(encode("fixture", Bytes::<false>(bytes.clone())).unwrap(), legacy);
+            let compact = encode_version("fixture", Bytes::<true>(bytes.clone()), 3).unwrap();
+            assert_eq!(decode_version::<Bytes<true>>(&compact, "fixture", 3).unwrap().0, bytes);
+            assert!(decode::<Bytes<false>>(&compact, "fixture").is_err());
+            assert!(decode_version::<Bytes<true>>(&legacy, "fixture", 3).is_err());
+        }
+        let compact = encode_version("fixture", Bytes::<true>(vec![255]), 3).unwrap();
+        for replacement in ["/x==", "/w", "[255]"] {
+            let mut envelope: Envelope = serde_json::from_slice(&compact).unwrap();
+            envelope.payload = envelope.payload.replace("/w==", replacement);
+            envelope.checksum = Sha256::digest(envelope.payload.as_bytes()).into();
+            assert!(decode_version::<Bytes<true>>(&serde_json::to_vec(&envelope).unwrap(), "fixture", 3).is_err());
+        }
     }
 }
 
