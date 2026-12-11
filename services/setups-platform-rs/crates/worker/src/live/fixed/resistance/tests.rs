@@ -254,9 +254,13 @@ async fn compact_next_pages(pool: &PgPool) {
         let stored: Vec<(Option<String>, i32)> = sqlx::query_as("select pg_column_compression(payload), pg_column_size(payload) from resistance_live_states")
             .fetch_all(pool).await.unwrap();
         assert_eq!(stored.len(), workers);
-        assert!(stored.iter().all(|(method, _)| method.as_deref() == Some(compression)));
+        if std::env::var_os("FIXED_WARM_ZSTD").is_some() {
+            assert!(stored.iter().all(|(method, _)| method.is_none()), "already compressed checkpoint: {stored:?}");
+        } else {
+            assert!(stored.iter().all(|(method, _)| method.as_deref() == Some(compression)));
+        }
         let stored_bytes: i64 = stored.iter().map(|(_, size)| i64::from(*size)).sum();
-        eprintln!("TIMING_BATCH workers={workers} pages={} wall_us={wall_us} wal_bytes={wal} compression={compression} final_stored_bytes={stored_bytes}", workers * 10);
+        eprintln!("TIMING_BATCH workers={workers} pages={} wall_us={wall_us} wal_bytes={wal} compression={compression} final_stored_bytes={stored_bytes} actual_toast={:?}", workers * 10, stored);
     }).await.expect("fixed timing fixture deadline");
 }
 
@@ -364,9 +368,11 @@ async fn compact_lane(
     const RESIDENT_BYTES_PER_LANE: usize = 8 * 1024 * 1024;
     let resident_mode=std::env::var_os("FIXED_RESIDENT_EXPERIMENT").is_some();
     let v3 = std::env::var_os("FIXED_WARM_V3").is_some();
-    assert!(!v3 || !resident_mode, "compare durable codecs without resident experiment");
-    let capture = if v3 { state::PreparedState::capture_compact_v3 } else { state::PreparedState::capture_compact };
-    let encode = if v3 { ResistanceShortDetector::encode_compact_checkpoint_v3 } else { ResistanceShortDetector::encode_compact_checkpoint };
+    let compressed = std::env::var_os("FIXED_WARM_ZSTD").is_some();
+    assert!(!(v3 || compressed) || !resident_mode, "compare durable codecs without resident experiment");
+    assert!(!(v3 && compressed), "choose one opt-in codec");
+    let capture = if compressed { state::PreparedState::capture_compressed } else if v3 { state::PreparedState::capture_compact_v3 } else { state::PreparedState::capture_compact };
+    let encode = if compressed { ResistanceShortDetector::encode_compressed_checkpoint } else if v3 { ResistanceShortDetector::encode_compact_checkpoint_v3 } else { ResistanceShortDetector::encode_compact_checkpoint };
     let load_tick=std::time::Instant::now();
     let input=std::fs::read(std::env::var("RESISTANCE_REAL_BARS").expect("saved fixture required")).unwrap();
     assert_eq!(digest(&input),"64b5ebf8b341007eac0b60a51c3b31371a983ca50871e80dab789e1291aa6761");
@@ -429,7 +435,7 @@ async fn compact_lane(
             assert!(peak_bytes<=RESIDENT_BYTES_PER_LANE);
             (prepared,Some(next),capture)
         } else {
-            let page = if v3 { run.prepare_compact_v3(&source,row.0+60,"Compact fixed fixture",None).await } else { run.prepare_compact(&source,row.0+60,"Compact fixed fixture",None).await };
+            let page = if compressed { run.prepare_compressed(&source,row.0+60,"Compact fixed fixture",None).await } else if v3 { run.prepare_compact_v3(&source,row.0+60,"Compact fixed fixture",None).await } else { run.prepare_compact(&source,row.0+60,"Compact fixed fixture",None).await };
             let Preparation::Page(prepared)=page.unwrap() else {panic!("next page required")};(prepared,None,0)
         };
         let prepare_us=tick.elapsed().as_micros();
@@ -437,6 +443,7 @@ async fn compact_lane(
         assert_eq!(prepared.setups(),expected.setup.as_slice());
         total_setups+=prepared.setups().len();
         let expected_checkpoint=encode(&reference).unwrap();
+        if compressed { assert!(expected_checkpoint.starts_with(b"RSDETZ03")); }
         assert_eq!(prepared.state.bytes(),expected_checkpoint);
         let tick=std::time::Instant::now();let proof=prepared.revalidate(&source,None).await.unwrap();let revalidate_us=tick.elapsed().as_micros();
         let tick=std::time::Instant::now();
@@ -480,7 +487,7 @@ async fn compact_lane(
         } else {Run::restore(admission(),saved,loaded_progress).unwrap()};
         let restore_us=tick.elapsed().as_micros();
         assert_eq!(run.cursor(),reference.next_open_at());
-        eprintln!("TIMING_PAGE resident={} sample={} resistance_ns={} spike_ns={} prepare_us={} revalidate_us={} persist_commit_us={} db_load_us={} restore_or_accept_us={} bytes={} setups={} version={}",resident_mode,n+1,resistance_ns,spike_ns,prepare_us,revalidate_us,persist_us,load_us,restore_us,expected_checkpoint.len(),expected.setup.as_slice().len(),if v3 {3} else {2});
+        eprintln!("TIMING_PAGE resident={} sample={} resistance_ns={} spike_ns={} prepare_us={} revalidate_us={} persist_commit_us={} db_load_us={} restore_or_accept_us={} bytes={} setups={} version={}",resident_mode,n+1,resistance_ns,spike_ns,prepare_us,revalidate_us,persist_us,load_us,restore_us,expected_checkpoint.len(),expected.setup.as_slice().len(),if compressed {4} else if v3 {3} else {2});
         if timing.is_some() {
             eprintln!("TIMING_WRITE lane={lane} sample={} capture_us={capture_us} begin_us={begin_us} state_us={state_us} progress_us={progress_us} commit_us={commit_us}",n+1);
         }
