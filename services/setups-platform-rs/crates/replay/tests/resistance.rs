@@ -272,6 +272,83 @@ async fn saved_btc_2938_short_spike_comparison() {
     eprintln!("REPLAY_2938_BTC_MANUAL_PREFIX bars=10000 v1_resident_pairs_us={pairs_us:?} checkpoint_equal=true");
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore = "local saved BTC concurrent resident memory profile"]
+async fn saved_btc_2938_parallel_resident_memory() {
+    use std::sync::Arc;
+
+    let lanes: usize = std::env::var("REPLAY_MEMORY_LANES").unwrap().parse().unwrap();
+    assert!([1, 2, 4, 8].contains(&lanes));
+    let rows: Vec<(i64, String, String, String, String)> = serde_json::from_slice(
+        &std::fs::read(std::env::var_os("RESISTANCE_REAL_BARS").unwrap()).unwrap(),
+    ).unwrap();
+    assert_eq!(rows.len(), 130_000);
+    assert!(rows.windows(2).all(|pair| pair[1].0 - pair[0].0 == 60));
+    let start = rows[0].0;
+    let cutoff = rows.last().unwrap().0 + 60;
+    let from = cutoff - (23_795 - 1) * 60;
+    let source = Arc::new(ArrayOhlcSource::new(rows.into_iter().map(|(at, h, l, c, _)| OhlcBarDto {
+        open_time_unix: at, close_time_unix: at + 60,
+        high: h.parse().unwrap(), low: l.parse().unwrap(), close: c.parse().unwrap(),
+    }).collect()));
+    let mut id = identity();
+    id.source.canonical_start = start;
+    id.source.venue = "bybit".into();
+    id.source.instrument = "BTCUSDT".into();
+    let params: ResistanceShortParams = serde_json::from_value(serde_json::json!({"pivot":{"leftMinutes":7200,"rightMinutes":7200,"confirmationMinutes":60},"minScore":3,"imbalance":{"timeframes":["1h","4h","1d"],"minWidthPercent":2},"divergence":{"length":14,"maxLag":3,"leftBars":1,"rightBars":1,"maxDistance":300,"minMultiplicity":1},"cooldownMinutes":60,"requireDivergence":true,"approachDistancePct":5,"divergenceTimeframes":["15m","1h"]})).unwrap();
+    let mut states = (0..lanes).map(|_| None).collect::<Vec<_>>();
+    let mut peak_sum = 0;
+    let mut peak_lane = 0;
+    let (mut evaluated, mut unavailable) = (0, 0);
+    let tick = std::time::Instant::now();
+    for step in 1..=130 {
+        // Join at each page boundary with every independent detector still alive.
+        let mut pending = tokio::task::JoinSet::new();
+        for state in states.drain(..) {
+            let source = Arc::clone(&source);
+            let id = id.clone();
+            let params = params.clone();
+            pending.spawn(async move {
+                resistance_replay_page_resident(ResistanceReplayOptions {
+                    source: &*source, identity: &id, params,
+                    bootstrap: ResistanceBootstrap::IndependentReplay { emission_floor: from },
+                    from_unix: from, to_unix: cutoff + 1, observation_cutoff: cutoff,
+                    detector_limits: ResistanceLimits::default(), checkpoint: None, cancel: None,
+                }, ResistanceReplayLimits::default(), state).await.unwrap()
+            });
+        }
+        let mut first = None;
+        let mut page_sum = 0;
+        while let Some(result) = pending.join_next().await {
+            let page = result.unwrap();
+            assert_eq!(page.processed_minutes, 1_000);
+            assert_eq!(page.source_cursor.next_open_unix, start + step * 60_000);
+            assert_eq!(page.stop, if step == 130 { ResistanceReplayStop::Complete } else { ResistanceReplayStop::PageLimit });
+            assert!(page.gaps.is_empty());
+            assert!(page.setups.is_empty());
+            let retained = page.checkpoint.retained_capacity_bytes();
+            assert!(retained <= ResistanceLimits::default().max_retained_bytes);
+            page_sum += retained;
+            peak_lane = peak_lane.max(retained);
+            let signature = (page.readiness, page.evaluated_export_minutes, page.unavailable_export_minutes);
+            if let Some(expected) = &first {
+                assert_eq!(&signature, expected);
+            } else {
+                evaluated += signature.1;
+                unavailable += signature.2;
+                first = Some(signature);
+            }
+            states.push(Some(page.checkpoint));
+        }
+        assert_eq!(states.len(), lanes);
+        peak_sum = peak_sum.max(page_sum);
+    }
+    assert_eq!((evaluated, unavailable), (23_795, 0));
+    let final_sum: usize = states.iter().map(|s| s.as_ref().unwrap().retained_capacity_bytes()).sum();
+    drop(states);
+    eprintln!("REPLAY_2938_RESIDENT_MEMORY lanes={lanes} minutes_per_lane=130000 evaluated_per_lane={evaluated} peak_lane_bytes={peak_lane} peak_sum_bytes={peak_sum} final_sum_bytes={final_sum} elapsed_us={}", tick.elapsed().as_micros());
+}
+
 #[tokio::test]
 async fn resident_pages_match_durable_outputs_gaps_readiness_and_checkpoint_bytes() {
     let source = ArrayOhlcSource::new(bars(60).into_iter().filter(|b| b.open_time_unix != 300).collect());
