@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use setups_detector::PriceVolumeSpikeDetector;
+use setups_detector::create_numeric_detector;
 use setups_detector::quality::{ReplayQuality, ReplayQualityTracker};
 use setups_domain::decimal::DecimalError;
 use setups_domain::{AlgorithmParams, MINUTE_SECONDS, PushStatus, SpikeSetup};
@@ -387,7 +387,7 @@ pub async fn replay_run_bounded<S: CandleSource>(
 ) -> Result<ReplayRunResult, ReplayRunError> {
     let params = options.params.unwrap_or_default();
     let required_minutes = params.baseline_long_days() as u64 * 1440;
-    let mut detector = PriceVolumeSpikeDetector::with_params(params, options.last_setup_unix)
+    let mut detector = create_numeric_detector(params, options.last_setup_unix)
         .map_err(ReplayRunError::Detector)?;
     let mut tracker =
         ReplayQualityTracker::new(options.from_unix, options.to_unix, required_minutes);
