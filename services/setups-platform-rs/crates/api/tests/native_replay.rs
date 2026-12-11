@@ -760,6 +760,8 @@ struct DelayedMarket {
     calls: AtomicUsize,
     chart_reads: AtomicUsize,
     execution_end: i64,
+    offline: AtomicBool,
+    offline_requests: AtomicUsize,
 }
 
 const BULK_FIRST_ID: i64 = 1_000;
@@ -910,6 +912,16 @@ async fn native_preflight_defaults_full_dto_bounded_misses_and_launch_snapshot()
         .route("/v1/candles", get(bulk_execution_candles))
         .route("/v1/candles/tail-batch", post(delayed_tail))
         .route("/v1/instruments/{id}/coverage-range", get(delayed_coverage))
+        .layer(axum::middleware::from_fn_with_state(
+            market.clone(),
+            |State(market): State<Arc<DelayedMarket>>, req: Request<Body>, next: axum::middleware::Next| async move {
+                if market.offline.load(Ordering::SeqCst) {
+                    market.offline_requests.fetch_add(1, Ordering::SeqCst);
+                    return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                }
+                next.run(req).await
+            },
+        ))
         .with_state(market.clone());
     let server = tokio::spawn(async move {
         axum::serve(listener, md).await.unwrap();
@@ -1117,22 +1129,25 @@ async fn native_preflight_defaults_full_dto_bounded_misses_and_launch_snapshot()
         ).await.unwrap());
         bulk_request["fromUnix"] = json!(BULK_START + (i64::from(warmup) + 1) * 60);
         bulk_request["toUnix"] = json!(market.execution_end + 1);
+        let wait_for_batch = async |batch_id: i32, timeout: Duration| {
+            tokio::time::timeout(timeout, async {
+                loop {
+                    let active: bool = sqlx::query_scalar("select exists(select 1 from replay_runs where batch_id=$1 and status in ('queued','running','cancel_requested'))")
+                        .bind(batch_id).fetch_one(&pool).await.unwrap();
+                    if !active { break; }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            }).await.expect("bounded batch execution wait");
+        };
         let started = std::time::Instant::now();
-        let (status, execution_batch) = request(&app, "POST", "/v1/replay-runs", bulk_request).await;
+        let (status, execution_batch) = request(&app, "POST", "/v1/replay-runs", bulk_request.clone()).await;
         assert_eq!(status, StatusCode::ACCEPTED);
         let execution_runs = execution_batch["runs"].as_array().unwrap();
         assert_eq!(execution_runs.len(), BULK_COUNT);
         let batch_id: i32 = sqlx::query_scalar("select batch_id from replay_runs where id=$1")
             .bind(execution_runs[0]["id"].as_i64().unwrap() as i32).fetch_one(&pool).await.unwrap();
         let batch_path = format!("/v1/replay-batches/{batch_id}");
-        tokio::time::timeout(Duration::from_secs(if minutes > 60 { 240 } else { 90 }), async {
-            loop {
-                let active: bool = sqlx::query_scalar("select exists(select 1 from replay_runs where batch_id=$1 and status in ('queued','running','cancel_requested'))")
-                    .bind(batch_id).fetch_one(&pool).await.unwrap();
-                if !active { break; }
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-        }).await.expect("bounded batch execution wait");
+        wait_for_batch(batch_id, Duration::from_secs(if minutes > 60 { 240 } else { 90 })).await;
         let elapsed_ms = started.elapsed().as_millis();
         let outcomes: Vec<(String, Option<String>, i64)> = sqlx::query_as(
             "select status, error, count(*) from replay_runs where batch_id=$1 group by status, error order by count(*) desc limit 5",
@@ -1155,6 +1170,30 @@ async fn native_preflight_defaults_full_dto_bounded_misses_and_launch_snapshot()
             assert_eq!(run[field], 0);
         }
         eprintln!("NATIVE_REPLAY_2938_BULK_DRAIN done={BULK_COUNT} workers=4 minutes_per_run={minutes} warmup_per_run={warmup} evaluated_per_run={evaluated} chart_reads={chart_reads} quality={quality_status} submit_to_terminal_ms={elapsed_ms}");
+
+        market.offline.store(true, Ordering::SeqCst);
+        let started = std::time::Instant::now();
+        let (status, cached_batch) = request(&app, "POST", "/v1/replay-runs", bulk_request).await;
+        assert_eq!(market.offline_requests.load(Ordering::SeqCst), 0);
+        assert_eq!(status, StatusCode::ACCEPTED);
+        let cached_runs = cached_batch["runs"].as_array().unwrap();
+        assert_eq!(cached_runs.len(), BULK_COUNT);
+        for (cached, original) in cached_runs.iter().zip(execution_runs) {
+            assert_ne!(cached["id"], original["id"]);
+            assert_eq!(cached["symbol"], original["symbol"]);
+            assert_eq!(cached["cacheHit"], true);
+        }
+        let cached_batch_id: i32 = sqlx::query_scalar("select batch_id from replay_runs where id=$1")
+            .bind(cached_runs[0]["id"].as_i64().unwrap() as i32).fetch_one(&pool).await.unwrap();
+        assert_ne!(cached_batch_id, batch_id);
+        wait_for_batch(cached_batch_id, Duration::from_secs(45)).await;
+        let cache_elapsed_ms = started.elapsed().as_millis();
+        let matches: (i64, i64) = sqlx::query_as(
+            "select count(*), count(*) filter (where r.status='done' and r.cache_hit and r.error is null and original.batch_id=$2 and r.symbol=original.symbol and r.params=original.params and r.from_ts=original.from_ts and r.to_ts=original.to_ts and r.quality=original.quality and r.quality_computed_at=original.quality_computed_at and r.warmup_minutes=original.warmup_minutes and r.processed_minutes=original.processed_minutes and coalesce(r.setups,'[]')=coalesce(original.setups,'[]')) from replay_runs r left join replay_runs original on original.id=r.quality_source_run_id where r.batch_id=$1",
+        ).bind(cached_batch_id).bind(batch_id).fetch_one(&pool).await.unwrap();
+        assert_eq!(matches, (BULK_COUNT as i64, BULK_COUNT as i64));
+        assert_eq!(market.offline_requests.load(Ordering::SeqCst), 0);
+        eprintln!("NATIVE_REPLAY_2938_BULK_CACHE done={BULK_COUNT} cache_hits={BULK_COUNT} source_requests=0 original_results_match=true minutes_per_run={minutes} submit_to_terminal_ms={cache_elapsed_ms}");
     })
     .catch_unwind()
     .await;
