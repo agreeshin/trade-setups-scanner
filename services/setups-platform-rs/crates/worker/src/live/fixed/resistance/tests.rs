@@ -11,6 +11,7 @@ use std::sync::Mutex;
 struct Feed {
     origin: i64,
     bars: Vec<OhlcBarDto>,
+    page_bars: usize,
     revision: i64,
     changes: Vec<(i64, i64, i64)>,
     reads: Vec<OhlcSourceQuery>,
@@ -30,6 +31,7 @@ impl Source {
         Self(Mutex::new(Feed {
             origin,
             bars: (0..60).map(|minute| bar(origin, minute)).collect(),
+            page_bars: 3,
             revision: 0,
             changes: Vec::new(),
             reads: Vec::new(),
@@ -45,15 +47,16 @@ impl OhlcSource for Source {
         assert!(q.to_unix - q.from_unix <= 1000 * 60);
         assert!(feed.reads.len() < 64);
         feed.reads.push(*q);
+        let limit = feed.page_bars.min(q.limit.unwrap() as usize);
         let mut bars: Vec<_> = feed
             .bars
             .iter()
             .filter(|bar| bar.open_time_unix >= q.from_unix && bar.open_time_unix < q.to_unix)
-            .take(4)
+            .take(limit + 1)
             .cloned()
             .collect();
-        let more = bars.len() > 3;
-        bars.truncate(3);
+        let more = bars.len() > limit;
+        bars.truncate(limit);
         Ok(OhlcPage {
             next_cursor_unix: more.then(|| bars.last().unwrap().open_time_unix),
             bars,
@@ -212,6 +215,10 @@ async fn counts(pool: &PgPool) -> (i64, i64, i64, i64) {
 }
 
 async fn compact_next_pages(pool: &PgPool) {
+    if std::env::var_os("FIXED_COLD_EXPERIMENT").is_some() {
+        compact_cold_pages(pool).await;
+        return;
+    }
     let workers = match std::env::var("FIXED_TIMING_WORKERS").as_deref() {
         Ok("1") => Some(1),
         Ok("2") => Some(2),
@@ -251,6 +258,87 @@ async fn compact_next_pages(pool: &PgPool) {
         let stored_bytes: i64 = stored.iter().map(|(_, size)| i64::from(*size)).sum();
         eprintln!("TIMING_BATCH workers={workers} pages={} wall_us={wall_us} wal_bytes={wal} compression={compression} final_stored_bytes={stored_bytes}", workers * 10);
     }).await.expect("fixed timing fixture deadline");
+}
+
+async fn compact_cold_pages(pool: &PgPool) {
+    use setups_db::resistance_live::fixed::controller as store;
+
+    let input = std::fs::read(std::env::var("RESISTANCE_REAL_BARS").expect("saved fixture required")).unwrap();
+    assert_eq!(digest(&input), "64b5ebf8b341007eac0b60a51c3b31371a983ca50871e80dab789e1291aa6761");
+    let rows: Vec<(i64, String, String, String, String)> = serde_json::from_slice(&input).unwrap();
+    let params: ResistanceShortParams = serde_json::from_value(json!({"pivot":{"leftMinutes":7200,"rightMinutes":7200,"confirmationMinutes":60},"minScore":3,"imbalance":{"timeframes":["1h","4h","1d"],"minWidthPercent":2},"divergence":{"length":14,"maxLag":3,"leftBars":1,"rightBars":1,"maxDistance":300,"minMultiplicity":1},"cooldownMinutes":60,"requireDivergence":true,"approachDistancePct":5,"divergenceTimeframes":["15m","1h"]})).unwrap();
+    setups_db::settings_set(pool, "live", &json!({"enabled":true})).await.unwrap();
+    setups_db::settings_set(pool, "algorithm:resistance_short", &json!({"enabled":true,"params":params})).await.unwrap();
+    let origin = rows[0].0;
+    let floor = rows[20_000].0;
+    let key = "bybit/linear/TEST";
+    let source = Source::new(origin);
+    {
+        let mut feed = source.0.lock().unwrap();
+        feed.page_bars = 1000;
+        feed.bars = rows[..20_001].iter().map(|r| serde_json::from_value(json!({"openTimeUnix":r.0,"closeTimeUnix":r.0+60,"high":r.1,"low":r.2,"close":r.3})).unwrap()).collect();
+    }
+    let captured = capture_source(&source, 1, &instrument(), floor, None).await.unwrap();
+    let control = fixed::read_control(pool).await.unwrap();
+    let mut tx = pool.begin().await.unwrap();
+    let fence = fixed::bind_source_in(&mut tx, &control, key, None, &captured).await.unwrap().unwrap();
+    let snapshot = fixed::Snapshot { control, source: captured, fence };
+    let admitted = admission(&snapshot, floor);
+    let stored_admission = store::Admission { version: 1, fence: snapshot.fence.clone(), bootstrap: admitted.bootstrap, reconstruction_cutoff: floor };
+    assert!(store::admit_in(&mut tx, &snapshot, 1, None, &stored_admission).await.unwrap());
+    tx.commit().await.unwrap();
+    let mut reference = ResistanceShortDetector::new(admitted.identity.clone(), admitted.params.clone(), admitted.bootstrap, Default::default()).unwrap();
+    let mut record = store::load(pool, key).await.unwrap().unwrap();
+    assert!(record.progress.is_none());
+    let mut run = Run::new(admitted).unwrap();
+    assert_eq!(run.cursor(), origin);
+    let mut peak = 0;
+    let started = std::time::Instant::now();
+    for n in 0..=20 {
+        let start = n * 1000;
+        let end = (start + 1000).min(20_001);
+        let cutoff = if n < 20 { floor } else { floor + 60 };
+        let mut expected = Vec::new();
+        for r in &rows[start..end] {
+            let input = serde_json::from_value(json!({"high":r.1,"low":r.2,"close":r.3})).unwrap();
+            if let Some(setup) = reference.push(r.0, Some(input), cutoff).unwrap().setup {
+                expected.push(setup);
+            }
+        }
+        let tick = std::time::Instant::now();
+        let Preparation::Page(page) = run.prepare_compact(&source, cutoff, "Compact cold fixture", None).await.unwrap() else { panic!("cold page required") };
+        assert_eq!(page.range(), (origin + start as i64 * 60, origin + end as i64 * 60));
+        assert_eq!(page.setups(), expected);
+        assert!(expected.is_empty());
+        let bytes = reference.encode_compact_checkpoint().unwrap();
+        assert_eq!(page.state.bytes(), bytes);
+        assert!(bytes.len() <= state::MAX_CHECKPOINT_BYTES);
+        peak = peak.max(bytes.len());
+        let proof = page.revalidate(&source, None).await.unwrap();
+        let mut tx = pool.begin().await.unwrap();
+        let progress = page.persist_in(&mut tx, &proof, Default::default(), None).await.unwrap().unwrap();
+        assert!(store::save_in(&mut tx, key, &record.stamp, &record.admission, page.identity(), &json!(progress)).await.unwrap());
+        tx.commit().await.unwrap();
+        assert_eq!(progress.head.sequence, n as i64 + 1);
+        let previous = record.stamp;
+        record = store::load(pool, key).await.unwrap().unwrap();
+        assert_eq!(record.stamp.revision, previous.revision + 1);
+        assert_eq!(record.stamp.head.as_ref(), Some(&progress.head));
+        assert_eq!(record.admission, stored_admission);
+        let saved = store::load_state(pool, &record).await.unwrap().unwrap();
+        assert_eq!(saved.payload, bytes);
+        if let Some(head) = previous.head {
+            assert_eq!(saved.head.id, head.id);
+            assert_eq!(saved.head.identity_hash, head.identity_hash);
+        }
+        run = Run::restore(admission(&snapshot, floor), saved, serde_json::from_value(record.progress.clone().unwrap()).unwrap()).unwrap();
+        assert_eq!(run.cursor(), reference.next_open_at());
+        eprintln!("FIXED_COLD_PAGE sequence={} processed={} bytes={} wall_us={}", n+1, end, bytes.len(), tick.elapsed().as_micros());
+    }
+    assert_eq!(counts(pool).await, (1, 0, 0, 0));
+    assert_eq!(source.0.lock().unwrap().reads.len(), 21);
+    assert!(matches!(reference.encode_checkpoint(), Err(setups_detector::ResistanceDetectorError::CheckpointTooLarge)));
+    eprintln!("FIXED_COLD_DONE pages=21 bars=20001 peak_bytes={peak} wall_us={} persisted_and_restored=true", started.elapsed().as_micros());
 }
 
 async fn compact_lane(
