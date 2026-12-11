@@ -60,6 +60,7 @@ struct Market {
     repair_reads: AtomicUsize,
     first: Mutex<Option<i64>>,
     block: AtomicBool,
+    block_cancel_page: AtomicBool,
     reached: Notify,
     release: Notify,
     parallel_gate: Option<(Semaphore, Semaphore)>,
@@ -132,6 +133,7 @@ async fn candles(
         }
     }
     if (id == CANCEL_ID && from == CANCEL_PREFIX_MINUTES * 60)
+        && m.block_cancel_page.swap(false, Ordering::SeqCst)
         || m.block.swap(false, Ordering::SeqCst)
     {
         m.reached.notify_one();
@@ -634,8 +636,9 @@ async fn native_replay_api_queue_full_prefix_cache_legacy_and_no_notifications()
         let mut cancel_request = native(wide_from, true);
         cancel_request["params"] = params_2938();
         cancel_request["instruments"][0]["symbol"] = json!("TESTCANCEL");
+        market.block_cancel_page.store(true, Ordering::SeqCst);
         let reads_before = market.reads.load(Ordering::SeqCst);
-        let (status, queued) = request(&app, "POST", "/v1/replay-runs", cancel_request).await;
+        let (status, queued) = request(&app, "POST", "/v1/replay-runs", cancel_request.clone()).await;
         assert_eq!(status, StatusCode::ACCEPTED, "{queued}");
         let cancel_id = queued["runs"][0]["id"].as_i64().unwrap();
         let run_path = format!("/v1/replay-runs/{cancel_id}");
@@ -664,6 +667,34 @@ async fn native_replay_api_queue_full_prefix_cache_legacy_and_no_notifications()
             .fetch_one(&pool).await.unwrap();
         assert!(!cached);
         eprintln!("NATIVE_REPLAY_2938_LONG_CANCEL processed={CANCEL_PREFIX_MINUTES} reads=13 terminal_before_page_release=true cache=false");
+
+        *market.first.lock().unwrap() = None;
+        let reads_before = market.reads.load(Ordering::SeqCst);
+        let (status, retry) = request(&app, "POST", "/v1/replay-runs", cancel_request).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{retry}");
+        let retry_id = retry["runs"][0]["id"].as_i64().unwrap();
+        assert_ne!(retry_id, cancel_id);
+        let terminal_status = terminal(&pool, retry_id).await;
+        let (status, completed) = request(&app, "GET", &format!("/v1/replay-runs/{retry_id}"), Value::Null).await;
+        assert_eq!(status, StatusCode::OK, "{completed}");
+        assert_eq!(terminal_status, "done", "{completed}");
+        let run = &completed["run"];
+        assert_eq!(run["params"], after["run"]["params"]);
+        assert_eq!(run["cacheHit"], false);
+        assert!(run["error"].is_null());
+        assert_eq!(run["processedMinutes"], 70_000);
+        assert_eq!(run["warmupMinutes"], 46_205);
+        assert_eq!(run["quality"]["evaluatedMinutes"], 23_795);
+        assert_eq!(run["quality"]["complete"], true);
+        assert_eq!(*market.first.lock().unwrap(), Some(0));
+        assert_eq!(market.reads.load(Ordering::SeqCst) - reads_before, 70);
+        let cached_from: Vec<i32> = sqlx::query_scalar("select quality_source_run_id from replay_cache where symbol='TESTCANCEL'")
+            .fetch_all(&pool).await.unwrap();
+        assert_eq!(cached_from, [retry_id as i32]);
+        let (status, cancelled_after_retry) = request(&app, "GET", &run_path, Value::Null).await;
+        assert_eq!(status, StatusCode::OK, "{cancelled_after_retry}");
+        assert_eq!(cancelled_after_retry, after);
+        eprintln!("NATIVE_REPLAY_2938_RETRY_AFTER_CANCEL processed=70000 reads=70 starts_at_origin=true original_unchanged=true cache_from_retry=true");
 
         jobs.take().unwrap().stop().await;
         jobs = Some(setups_worker::start_replay_jobs(
