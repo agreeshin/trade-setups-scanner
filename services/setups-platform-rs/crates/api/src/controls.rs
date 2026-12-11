@@ -14,12 +14,9 @@ use setups_db::push::{
     save_push_subscription, valid_push_endpoint, valid_push_subscription,
 };
 use setups_db::{DbError, settings_get, settings_set};
-use setups_domain::{
-    AlgorithmParams, SPIKE_ALGORITHM_ID, SPIKE_DROP_ALGORITHM_ID, ResistanceShortParams,
-    SpikeDropParams, SpikeParams,
-};
+use setups_domain::{SPIKE_ALGORITHM_ID, SPIKE_DROP_ALGORITHM_ID, ResistanceShortParams, parameter_metadata::numeric_parameters};
 #[cfg(test)]
-use setups_domain::{SPIKE_ALGORITHM_VERSION, SPIKE_DROP_ALGORITHM_VERSION};
+use setups_domain::{SPIKE_ALGORITHM_VERSION, SPIKE_DROP_ALGORITHM_VERSION, SpikeDropParams, SpikeParams};
 use setups_domain::resistance::{
     RESISTANCE_SHORT_ALGORITHM_ID, RESISTANCE_SHORT_ALGORITHM_VERSION, resistance_short_fields,
 };
@@ -255,7 +252,7 @@ fn algorithm_dto(id: &str, stored: Option<Value>) -> Value {
     let mut params = if id == RESISTANCE_SHORT_ALGORITHM_ID {
         serde_json::to_value(ResistanceShortParams::default()).expect("typed native defaults")
     } else {
-        let registration = setups_domain::parameter_metadata::numeric_parameters(id)
+        let registration = numeric_parameters(id)
             .expect("registered numeric algorithm parameters");
         serde_json::to_value((registration.defaults)()).expect("typed numeric defaults")
     };
@@ -444,15 +441,8 @@ fn algorithm_update_value(id: &str, body: AlgorithmUpdateBody) -> Result<Value, 
             let params: ResistanceShortParams = serde_json::from_value(raw).map_err(|_| "invalid_body")?;
             serde_json::to_value(params).map_err(|_| "invalid_body")?
         } else {
-            let params = if id == SPIKE_DROP_ALGORITHM_ID {
-                AlgorithmParams::SpikeDrop(
-                    serde_json::from_value::<SpikeDropParams>(raw).map_err(|_| "invalid_body")?,
-                )
-            } else {
-                AlgorithmParams::Spike(
-                    serde_json::from_value::<SpikeParams>(raw).map_err(|_| "invalid_body")?,
-                )
-            };
+            let registration = numeric_parameters(id).expect("registered numeric algorithm parameters");
+            let params = (registration.decode)(raw).map_err(|_| "invalid_body")?;
             if let Some(error) = validate_algorithm_params(&params) {
                 return Err(error);
             }
@@ -1738,14 +1728,24 @@ mod tests {
 
     #[test]
     fn parameter_save_does_not_overwrite_external_name() {
-        let body = serde_json::from_value(json!({
-            "params": SpikeDropParams::default(), "enabled": false,
-        }))
-        .unwrap();
-        let value = algorithm_update_value(SPIKE_DROP_ALGORITHM_ID, body).unwrap();
-        assert!(value.get("externalName").is_none());
-        assert_eq!(value["enabled"], json!(false));
-        assert_eq!(value["params"], json!(SpikeDropParams::default()));
+        for (id, defaults) in [
+            (SPIKE_ALGORITHM_ID, json!(SpikeParams::default())),
+            (SPIKE_DROP_ALGORITHM_ID, json!(SpikeDropParams::default())),
+        ] {
+            let body = serde_json::from_value(json!({"params": defaults, "enabled": false})).unwrap();
+            let value = algorithm_update_value(id, body).unwrap();
+            assert_eq!(value, json!({"params": defaults, "enabled": false}));
+
+            let mut raw = defaults;
+            raw["windowMinutes"] = json!("invalid");
+            let body = serde_json::from_value(json!({"params": raw})).unwrap();
+            assert_eq!(algorithm_update_value(id, body), Err("invalid_body"));
+
+            raw["windowMinutes"] = json!(5);
+            raw["volumeMultiplier"] = json!("0");
+            let body = serde_json::from_value(json!({"params": raw})).unwrap();
+            assert_eq!(algorithm_update_value(id, body), Err("Порог вне допустимого диапазона"));
+        }
         let empty = serde_json::from_value(json!({})).unwrap();
         assert_eq!(
             algorithm_update_value(SPIKE_ALGORITHM_ID, empty),
