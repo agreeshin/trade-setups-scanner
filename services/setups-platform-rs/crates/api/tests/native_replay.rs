@@ -1173,7 +1173,7 @@ async fn native_preflight_defaults_full_dto_bounded_misses_and_launch_snapshot()
 
         market.offline.store(true, Ordering::SeqCst);
         let started = std::time::Instant::now();
-        let (status, cached_batch) = request(&app, "POST", "/v1/replay-runs", bulk_request).await;
+        let (status, cached_batch) = request(&app, "POST", "/v1/replay-runs", bulk_request.clone()).await;
         assert_eq!(market.offline_requests.load(Ordering::SeqCst), 0);
         assert_eq!(status, StatusCode::ACCEPTED);
         let cached_runs = cached_batch["runs"].as_array().unwrap();
@@ -1194,6 +1194,40 @@ async fn native_preflight_defaults_full_dto_bounded_misses_and_launch_snapshot()
         assert_eq!(matches, (BULK_COUNT as i64, BULK_COUNT as i64));
         assert_eq!(market.offline_requests.load(Ordering::SeqCst), 0);
         eprintln!("NATIVE_REPLAY_2938_BULK_CACHE done={BULK_COUNT} cache_hits={BULK_COUNT} source_requests=0 original_results_match=true minutes_per_run={minutes} submit_to_terminal_ms={cache_elapsed_ms}");
+
+        let original_id = execution_runs[0]["id"].as_i64().unwrap() as i32;
+        let evicted = sqlx::query("delete from replay_cache where quality_source_run_id=$1")
+            .bind(original_id).execute(&pool).await.unwrap();
+        assert_eq!(evicted.rows_affected(), 1);
+        let counts = || async {
+            sqlx::query_as::<_, (i64, i64, i64)>(
+                "select (select count(*) from replay_batches), (select count(*) from replay_runs), (select count(*) from replay_cache)",
+            ).fetch_one(&pool).await.unwrap()
+        };
+        let before = counts().await;
+        let (status, denied) = request(&app, "POST", "/v1/replay-runs", bulk_request.clone()).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{denied}");
+        assert_eq!(denied["error"], "native_source_unavailable");
+        assert_eq!(market.offline_requests.load(Ordering::SeqCst), 1);
+        assert_eq!(counts().await, before, "failed admission must not create partial work");
+
+        market.offline.store(false, Ordering::SeqCst);
+        let (status, mixed) = request(&app, "POST", "/v1/replay-runs", bulk_request).await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        let mixed_runs = mixed["runs"].as_array().unwrap();
+        assert_eq!(mixed_runs.len(), BULK_COUNT);
+        let recomputed_id = mixed_runs[0]["id"].as_i64().unwrap() as i32;
+        let mixed_batch_id: i32 = sqlx::query_scalar("select batch_id from replay_runs where id=$1")
+            .bind(recomputed_id).fetch_one(&pool).await.unwrap();
+        wait_for_batch(mixed_batch_id, Duration::from_secs(45)).await;
+        let completed: (i64, i64, i64) = sqlx::query_as(
+            "select count(*), count(*) filter (where r.status='done' and r.cache_hit and r.error is null and original.batch_id=$2 and r.symbol=original.symbol and r.quality=original.quality), count(*) filter (where r.id=$3 and r.symbol='BULK0' and r.status='done' and not r.cache_hit and r.error is null and r.processed_minutes=$4 and r.quality_source_run_id=r.id and exists(select 1 from replay_cache c where c.quality_source_run_id=r.id and c.quality=r.quality)) from replay_runs r left join replay_runs original on original.id=r.quality_source_run_id where r.batch_id=$1",
+        ).bind(mixed_batch_id).bind(batch_id).bind(recomputed_id).bind(minutes).fetch_one(&pool).await.unwrap();
+        assert_eq!(completed, (BULK_COUNT as i64, BULK_COUNT as i64 - 1, 1));
+        let extra_reads = market.chart_reads.load(Ordering::SeqCst) - chart_reads;
+        assert_eq!(extra_reads, (minutes as usize).div_ceil(1_000));
+        assert_eq!(counts().await, (before.0 + 1, before.1 + BULK_COUNT as i64, before.2 + 1));
+        eprintln!("NATIVE_REPLAY_2938_BULK_CACHE_MISS offline_status=503 offline_requests=1 offline_writes=0 recovered_done={BULK_COUNT} cache_hits={} recomputed=1 chart_reads={extra_reads} minutes_per_run={minutes}", BULK_COUNT - 1);
     })
     .catch_unwind()
     .await;
