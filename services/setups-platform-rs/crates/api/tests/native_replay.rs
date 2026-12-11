@@ -41,6 +41,8 @@ const REPAIR_PAGE: usize = 13;
 const BTC_ID: i64 = 11;
 const BTC_START: i64 = 1_754_006_400;
 const BTC_END: i64 = BTC_START + END;
+const CANCEL_ID: i64 = 12;
+const CANCEL_PREFIX_MINUTES: i64 = 12_000;
 const PARALLEL_INSTRUMENTS: std::ops::Range<i64> = 20..26;
 const PARALLEL_COUNT: usize = (PARALLEL_INSTRUMENTS.end - PARALLEL_INSTRUMENTS.start) as usize;
 const KEY: &str = "native-replay-test-key";
@@ -91,6 +93,7 @@ async fn catalog(State(m): State<Arc<Market>>) -> Response {
         json!({"id":8,"exchange":"bybit","category":"linear","symbol":"TESTFAIL","status":"Trading"}),
         json!({"id":LATE_ID,"exchange":"bybit","category":"linear","symbol":"TESTLATE","status":"Trading"}),
         json!({"id":REPAIR_ID,"exchange":"bybit","category":"linear","symbol":"TESTREPAIR","status":"Trading"}),
+        json!({"id":CANCEL_ID,"exchange":"bybit","category":"linear","symbol":"TESTCANCEL","status":"Trading"}),
     ];
     if m.btc.is_some() {
         instruments.push(json!({"id":BTC_ID,"exchange":"bybit","category":"linear","symbol":"BTCUSDT","status":"Trading"}));
@@ -128,7 +131,9 @@ async fn candles(
             *first = Some(from);
         }
     }
-    if m.block.swap(false, Ordering::SeqCst) {
+    if (id == CANCEL_ID && from == CANCEL_PREFIX_MINUTES * 60)
+        || m.block.swap(false, Ordering::SeqCst)
+    {
         m.reached.notify_one();
         m.release.notified().await;
     }
@@ -625,8 +630,42 @@ async fn native_replay_api_queue_full_prefix_cache_legacy_and_no_notifications()
         assert_eq!(no_notifications, (0, 0, 0));
         eprintln!("NATIVE_REPLAY_2938_BATCH_ACCEPTED done=2 failed=2 active=0 cancelled=0 full_processed=70000 full_evaluated={} failed_processed=1000 no_usable_processed=8763 no_usable_evaluated=0 no_usable_unavailable=23795 repair_processed=12000 repair_reads={REPAIR_PAGE} repair_cached=false notifications=0", detail["run"]["quality"]["evaluatedMinutes"]);
 
-        jobs.take().unwrap().stop().await;
         market.mode.store(0, Ordering::SeqCst);
+        let mut cancel_request = native(wide_from, true);
+        cancel_request["params"] = params_2938();
+        cancel_request["instruments"][0]["symbol"] = json!("TESTCANCEL");
+        let reads_before = market.reads.load(Ordering::SeqCst);
+        let (status, queued) = request(&app, "POST", "/v1/replay-runs", cancel_request).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{queued}");
+        let cancel_id = queued["runs"][0]["id"].as_i64().unwrap();
+        let run_path = format!("/v1/replay-runs/{cancel_id}");
+        tokio::time::timeout(Duration::from_secs(10), market.reached.notified()).await.unwrap();
+        let (status, before) = request(&app, "GET", &run_path, Value::Null).await;
+        assert_eq!(status, StatusCode::OK, "{before}");
+        assert_eq!(before["run"]["status"], "running");
+        assert_eq!(before["run"]["processedMinutes"], CANCEL_PREFIX_MINUTES);
+        assert_eq!(before["run"]["warmupMinutes"], CANCEL_PREFIX_MINUTES);
+        let (status, cancelled) = request(&app, "POST", &format!("{run_path}/cancel"), Value::Null).await;
+        assert_eq!(status, StatusCode::OK, "{cancelled}");
+        assert_eq!(cancelled["run"]["status"], "cancel_requested");
+        assert_eq!(tokio::time::timeout(Duration::from_secs(5), terminal(&pool, cancel_id)).await.unwrap(), "cancelled");
+        market.release.notify_one();
+        let (status, after) = request(&app, "GET", &run_path, Value::Null).await;
+        assert_eq!(status, StatusCode::OK, "{after}");
+        assert_eq!(after["run"]["status"], "cancelled");
+        for field in ["quality", "processedMinutes", "warmupMinutes"] {
+            assert_eq!(after["run"][field], before["run"][field]);
+        }
+        assert!(after["run"]["error"].is_null());
+        assert_eq!(after["run"]["quality"]["complete"], false);
+        assert_eq!(after["total"], 0);
+        assert_eq!(market.reads.load(Ordering::SeqCst) - reads_before, 13);
+        let cached: bool = sqlx::query_scalar("select exists(select 1 from replay_cache where symbol='TESTCANCEL')")
+            .fetch_one(&pool).await.unwrap();
+        assert!(!cached);
+        eprintln!("NATIVE_REPLAY_2938_LONG_CANCEL processed={CANCEL_PREFIX_MINUTES} reads=13 terminal_before_page_release=true cache=false");
+
+        jobs.take().unwrap().stop().await;
         jobs = Some(setups_worker::start_replay_jobs(
             pool.clone(), base.clone(), "fixture-market-key".into(), 2, Duration::from_millis(10),
         ).await.unwrap());
