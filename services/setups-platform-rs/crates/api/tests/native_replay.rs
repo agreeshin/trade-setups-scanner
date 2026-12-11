@@ -35,6 +35,8 @@ const END: i64 = 70_000 * 60;
 const FROM: i64 = END - 600;
 const LATE_ID: i64 = 9;
 const LATE_START: i64 = END - 8_763 * 60;
+const REPAIR_ID: i64 = 10;
+const REPAIR_PAGE: usize = 13;
 const KEY: &str = "native-replay-test-key";
 #[derive(Default)]
 struct Market {
@@ -42,6 +44,7 @@ struct Market {
     mode: AtomicUsize,
     reads: AtomicUsize,
     failing_reads: AtomicUsize,
+    repair_reads: AtomicUsize,
     first: Mutex<Option<i64>>,
     block: AtomicBool,
     reached: Notify,
@@ -64,7 +67,8 @@ async fn catalog(State(m): State<Arc<Market>>) -> Response {
     Json(json!({"instruments":[
         {"id":7,"exchange":"bybit","category":"linear","symbol":"TEST","status":"Trading"},
         {"id":8,"exchange":"bybit","category":"linear","symbol":"TESTFAIL","status":"Trading"},
-        {"id":LATE_ID,"exchange":"bybit","category":"linear","symbol":"TESTLATE","status":"Trading"}
+        {"id":LATE_ID,"exchange":"bybit","category":"linear","symbol":"TESTLATE","status":"Trading"},
+        {"id":REPAIR_ID,"exchange":"bybit","category":"linear","symbol":"TESTREPAIR","status":"Trading"}
     ]})).into_response()
 }
 async fn candles(
@@ -102,6 +106,9 @@ async fn candles(
         .collect();
     let last = values.last().and_then(|v| v["openTimeUnix"].as_i64());
     let next = last.filter(|last| last + 60 < to.min(END));
+    if id == REPAIR_ID {
+        m.repair_reads.fetch_add(1, Ordering::SeqCst);
+    }
     Json(json!({"candles":values,"nextCursorUnix":next})).into_response()
 }
 async fn tail(State(m): State<Arc<Market>>, Json(q): Json<Value>) -> Response {
@@ -117,9 +124,11 @@ async fn tail(State(m): State<Arc<Market>>, Json(q): Json<Value>) -> Response {
     };
     let instruments: Vec<_> = q["instrumentIds"].as_array().unwrap().iter().map(|id| {
         let id = id.as_i64().unwrap();
+        let repaired = id == REPAIR_ID && m.repair_reads.load(Ordering::SeqCst) >= REPAIR_PAGE;
         json!({"instrumentId":id,"status":"known","earliestStoredOpenTimeUnix":earliest.map(|()| first_open(id)),
             "latestStoredOpenTimeUnix":END-60,"contiguousThroughOpenTimeUnix":from,"candles":[candle(id, from)],"missingRanges":[],
-            "readGuard":{"status":if unknown {"unknown"}else{"valid"},"token":{"epoch":"native-fixture","revision":"1"}}})
+            "readGuard":{"status":if repaired {"invalid"} else if unknown {"unknown"}else{"valid"},
+                "token":{"epoch":"native-fixture","revision":if repaired {"2"}else{"1"}}}})
     }).collect();
     Json(json!({"checkedAt":"2026-12-04T00:00:00Z","instruments":instruments})).into_response()
 }
@@ -378,6 +387,7 @@ async fn native_replay_api_queue_full_prefix_cache_legacy_and_no_notifications()
         let mut wide = native(wide_from, true);
         wide["instruments"] = json!([
             {"exchange":"bybit","category":"linear","symbol":"TESTFAIL"},
+            {"exchange":"bybit","category":"linear","symbol":"TESTREPAIR"},
             {"exchange":"bybit","category":"linear","symbol":"TEST"},
             {"exchange":"bybit","category":"linear","symbol":"TESTLATE"}
         ]);
@@ -393,7 +403,7 @@ async fn native_replay_api_queue_full_prefix_cache_legacy_and_no_notifications()
         assert_eq!(status, StatusCode::OK, "{preflight}");
         assert_eq!(preflight["canRun"], true);
         let results = preflight["results"].as_array().unwrap();
-        assert_eq!(results.len(), 3);
+        assert_eq!(results.len(), 4);
         let late_preflight = results.iter().find(|item| item["symbol"] == "TESTLATE").unwrap();
         assert_eq!(late_preflight["status"], "ready");
         assert_eq!(late_preflight["coverage"]["signalPresentMinutes"], 8_763);
@@ -403,10 +413,11 @@ async fn native_replay_api_queue_full_prefix_cache_legacy_and_no_notifications()
         let (status, queued) = request(&app, "POST", "/v1/replay-runs", preflight["request"].clone()).await;
         assert_eq!(status, StatusCode::ACCEPTED, "{queued}");
         let children = queued["runs"].as_array().unwrap();
-        assert_eq!(children.len(), 3);
+        assert_eq!(children.len(), 4);
         let child_id = |symbol: &str| children.iter().find(|run| run["symbol"] == symbol).unwrap()["id"].as_i64().unwrap();
         let wide_id = child_id("TEST");
         let failed_id = child_id("TESTFAIL");
+        let repair_id = child_id("TESTREPAIR");
         let late_id = child_id("TESTLATE");
         assert!(failed_id < wide_id, "the only worker must encounter the failure first");
         assert_eq!(terminal(&pool, failed_id).await, "failed");
@@ -447,26 +458,40 @@ async fn native_replay_api_queue_full_prefix_cache_legacy_and_no_notifications()
         assert_eq!(quality["status"], "no_usable_data");
         assert_eq!(quality["evaluatedMinutes"], 0);
         assert_eq!(quality["unavailableMinutes"], 23_795);
-        let batch_ids: Vec<i32> = sqlx::query_scalar("select batch_id from replay_runs where id in ($1, $2, $3)")
-            .bind(failed_id as i32).bind(wide_id as i32).bind(late_id as i32).fetch_all(&pool).await.unwrap();
-        assert_eq!(batch_ids.len(), 3);
+        assert_eq!(terminal(&pool, repair_id).await, "failed");
+        let (http_status, repair) = request(&app, "GET", &format!("/v1/replay-runs/{repair_id}?limit=1"), Value::Null).await;
+        assert_eq!(http_status, StatusCode::OK, "{repair}");
+        assert_eq!(repair["run"]["status"], "failed");
+        assert_eq!(repair["run"]["error"], "replay source error: native_frozen_source_changed_or_unknown");
+        assert_eq!(repair["run"]["processedMinutes"], 12_000);
+        assert_eq!(repair["run"]["warmupMinutes"], 12_000);
+        assert_eq!(repair["run"]["quality"]["source"]["token"]["revision"], "1");
+        assert_eq!(repair["run"]["quality"]["complete"], false);
+        assert_eq!(repair["total"], 0);
+        assert_eq!(market.repair_reads.load(Ordering::SeqCst), REPAIR_PAGE);
+        let repair_cached: bool = sqlx::query_scalar("select exists(select 1 from replay_cache where symbol='TESTREPAIR')")
+            .fetch_one(&pool).await.unwrap();
+        assert!(!repair_cached);
+        let batch_ids: Vec<i32> = sqlx::query_scalar("select batch_id from replay_runs where id in ($1, $2, $3, $4)")
+            .bind(failed_id as i32).bind(wide_id as i32).bind(late_id as i32).bind(repair_id as i32).fetch_all(&pool).await.unwrap();
+        assert_eq!(batch_ids.len(), 4);
         assert!(batch_ids.iter().all(|id| *id == batch_ids[0]));
         let (http_status, batch) = request(&app, "GET", &format!("/v1/replay-batches/{}", batch_ids[0]), Value::Null).await;
         assert_eq!(http_status, StatusCode::OK, "{batch}");
         let summary = &batch["run"];
         assert_eq!(summary["status"], "done");
-        assert_eq!(summary["instrumentCount"], 3);
+        assert_eq!(summary["instrumentCount"], 4);
         assert_eq!(summary["activeInstruments"], 0);
         assert_eq!(summary["doneInstruments"], 2);
-        assert_eq!(summary["failedInstruments"], 1);
+        assert_eq!(summary["failedInstruments"], 2);
         assert_eq!(summary["cancelledInstruments"], 0);
-        assert_eq!(summary["error"], "Инструментов с ошибкой: 1");
+        assert_eq!(summary["error"], "Инструментов с ошибкой: 2");
         let reads = market.reads.load(Ordering::SeqCst) - reads_before;
         assert!(reads >= 70);
         let no_notifications: (i64, i64, i64) = sqlx::query_as("select (select count(*) from live_setups),(select count(*) from adaptive_notification_outbox),(select count(*) from telegram_delivery_outbox)")
             .fetch_one(&pool).await.unwrap();
         assert_eq!(no_notifications, (0, 0, 0));
-        eprintln!("NATIVE_REPLAY_2938_BATCH_ACCEPTED done=2 failed=1 active=0 cancelled=0 full_processed=70000 full_evaluated={} failed_processed=1000 no_usable_processed=8763 no_usable_evaluated=0 no_usable_unavailable=23795 notifications=0", detail["run"]["quality"]["evaluatedMinutes"]);
+        eprintln!("NATIVE_REPLAY_2938_BATCH_ACCEPTED done=2 failed=2 active=0 cancelled=0 full_processed=70000 full_evaluated={} failed_processed=1000 no_usable_processed=8763 no_usable_evaluated=0 no_usable_unavailable=23795 repair_processed=12000 repair_reads={REPAIR_PAGE} repair_cached=false notifications=0", detail["run"]["quality"]["evaluatedMinutes"]);
     }).catch_unwind().await;
     market.release.notify_waiters();
     jobs.stop().await;
