@@ -29,7 +29,7 @@ use std::{
     },
     time::Duration,
 };
-use tokio::sync::Notify;
+use tokio::sync::{Notify, Semaphore};
 use tower::ServiceExt;
 
 const END: i64 = 70_000 * 60;
@@ -41,6 +41,8 @@ const REPAIR_PAGE: usize = 13;
 const BTC_ID: i64 = 11;
 const BTC_START: i64 = 1_754_006_400;
 const BTC_END: i64 = BTC_START + END;
+const PARALLEL_INSTRUMENTS: std::ops::Range<i64> = 20..26;
+const PARALLEL_COUNT: usize = (PARALLEL_INSTRUMENTS.end - PARALLEL_INSTRUMENTS.start) as usize;
 const KEY: &str = "native-replay-test-key";
 type SavedBar = (i64, String, String, String, String);
 #[derive(Default)]
@@ -58,6 +60,7 @@ struct Market {
     block: AtomicBool,
     reached: Notify,
     release: Notify,
+    parallel_gate: Option<(Semaphore, Semaphore)>,
 }
 fn candle(m: &Market, id: i64, open: i64) -> Value {
     if id == BTC_ID {
@@ -92,6 +95,11 @@ async fn catalog(State(m): State<Arc<Market>>) -> Response {
     if m.btc.is_some() {
         instruments.push(json!({"id":BTC_ID,"exchange":"bybit","category":"linear","symbol":"BTCUSDT","status":"Trading"}));
     }
+    if m.parallel_gate.is_some() {
+        instruments.extend(PARALLEL_INSTRUMENTS.map(|id|
+            json!({"id":id,"exchange":"bybit","category":"linear","symbol":format!("PAR{id}"),"status":"Trading"})
+        ));
+    }
     Json(json!({"instruments":instruments})).into_response()
 }
 async fn candles(
@@ -123,6 +131,11 @@ async fn candles(
     if m.block.swap(false, Ordering::SeqCst) {
         m.reached.notify_one();
         m.release.notified().await;
+    }
+    if PARALLEL_INSTRUMENTS.contains(&id) && from == first_open(id) && after.is_none() {
+        let (entered, release) = m.parallel_gate.as_ref().unwrap();
+        entered.add_permits(1);
+        release.acquire().await.unwrap().forget();
     }
     let begin = from.max(after.map_or(from, |t| t + 60)).max(first_open(id));
     let end = to.min(if id == BTC_ID { BTC_END } else { END });
@@ -277,7 +290,11 @@ async fn native_replay_api_queue_full_prefix_cache_legacy_and_no_notifications()
         .join("\n");
     sqlx::raw_sql(&format!("{baseline}\nset search_path=public;create table kysely_migration(name varchar(255) primary key,timestamp varchar(255) not null);insert into kysely_migration values('0010_baseline.sql','fixture');")).execute(&pool).await.unwrap();
     setups_db::migrate::ensure_migrations(&pool).await.unwrap();
-    let market = Arc::new(Market { btc, ..Market::default() });
+    let market = Arc::new(Market {
+        btc,
+        parallel_gate: Some((Semaphore::new(0), Semaphore::new(0))),
+        ..Market::default()
+    });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let md = Router::new()
@@ -298,7 +315,7 @@ async fn native_replay_api_queue_full_prefix_cache_legacy_and_no_notifications()
         limits: ReplayAdmissionLimits::default(),
     });
     let app = replay_router(state.clone()).merge(batches_router(state));
-    let jobs = setups_worker::start_replay_jobs(
+    let mut jobs = Some(setups_worker::start_replay_jobs(
         pool.clone(),
         base.clone(),
         "fixture-market-key".into(),
@@ -306,7 +323,7 @@ async fn native_replay_api_queue_full_prefix_cache_legacy_and_no_notifications()
         Duration::from_millis(10),
     )
     .await
-    .unwrap();
+    .unwrap());
     let result=std::panic::AssertUnwindSafe(async {
         let (status,preflight)=request(&app,"POST","/v1/replay-preflight",native(FROM,true)).await;
         assert_eq!(status,StatusCode::OK,"{preflight}");
@@ -607,9 +624,50 @@ async fn native_replay_api_queue_full_prefix_cache_legacy_and_no_notifications()
             .fetch_one(&pool).await.unwrap();
         assert_eq!(no_notifications, (0, 0, 0));
         eprintln!("NATIVE_REPLAY_2938_BATCH_ACCEPTED done=2 failed=2 active=0 cancelled=0 full_processed=70000 full_evaluated={} failed_processed=1000 no_usable_processed=8763 no_usable_evaluated=0 no_usable_unavailable=23795 repair_processed=12000 repair_reads={REPAIR_PAGE} repair_cached=false notifications=0", detail["run"]["quality"]["evaluatedMinutes"]);
+
+        jobs.take().unwrap().stop().await;
+        market.mode.store(0, Ordering::SeqCst);
+        jobs = Some(setups_worker::start_replay_jobs(
+            pool.clone(), base.clone(), "fixture-market-key".into(), 2, Duration::from_millis(10),
+        ).await.unwrap());
+        let mut parallel = native(wide_from, true);
+        parallel["params"] = params_2938();
+        parallel["instruments"] = json!(PARALLEL_INSTRUMENTS.map(|id|
+            json!({"exchange":"bybit","category":"linear","symbol":format!("PAR{id}")})
+        ).collect::<Vec<_>>());
+        let (entered, release) = market.parallel_gate.as_ref().unwrap();
+        let reads_before = market.reads.load(Ordering::SeqCst);
+        let (status, queued) = request(&app, "POST", "/v1/replay-runs", parallel).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{queued}");
+        let runs = queued["runs"].as_array().unwrap();
+        assert_eq!(runs.len(), PARALLEL_COUNT);
+        tokio::time::timeout(Duration::from_secs(10), entered.acquire_many(2)).await.unwrap().unwrap().forget();
+        let batch_id: i32 = sqlx::query_scalar("select batch_id from replay_runs where id=$1")
+            .bind(runs[0]["id"].as_i64().unwrap() as i32).fetch_one(&pool).await.unwrap();
+        let occupancy: (i64, i64) = sqlx::query_as("select count(*) filter(where status='running'), count(*) filter(where status='queued') from replay_runs where batch_id=$1")
+            .bind(batch_id).fetch_one(&pool).await.unwrap();
+        assert_eq!(occupancy, (2, 4));
+        release.add_permits(PARALLEL_COUNT);
+        for run in runs {
+            assert_eq!(terminal(&pool, run["id"].as_i64().unwrap()).await, "done");
+        }
+        let outcomes: (i64, i64) = sqlx::query_as("select count(*), count(*) filter(where status='done' and error is null and not cache_hit and processed_minutes=70000 and warmup_minutes=46205 and quality->>'evaluatedMinutes'='23795') from replay_runs where batch_id=$1")
+            .bind(batch_id).fetch_one(&pool).await.unwrap();
+        assert_eq!(outcomes, (6, 6));
+        assert_eq!(market.reads.load(Ordering::SeqCst) - reads_before, 420);
+        let (status, batch) = request(&app, "GET", &format!("/v1/replay-batches/{batch_id}"), Value::Null).await;
+        assert_eq!(status, StatusCode::OK, "{batch}");
+        for (field, value) in [("doneInstruments",6),("activeInstruments",0),("failedInstruments",0),("cancelledInstruments",0)] {
+            assert_eq!(batch["run"][field], value);
+        }
+        eprintln!("NATIVE_REPLAY_2938_PARALLEL done=6 observed_running=2 observed_queued=4 processed=420000 chart_reads=420 cache_hits=0");
     }).catch_unwind().await;
     market.release.notify_waiters();
-    jobs.stop().await;
+    let (_, release) = market.parallel_gate.as_ref().unwrap();
+    release.add_permits(PARALLEL_COUNT);
+    if let Some(jobs) = jobs {
+        jobs.stop().await;
+    }
     server.abort();
     let _ = server.await;
     pool.close().await;
