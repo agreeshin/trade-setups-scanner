@@ -348,6 +348,45 @@ async fn native_replay_api_queue_full_prefix_cache_legacy_and_no_notifications()
         eprintln!("NATIVE_CACHE_RACE_ACCEPTED failed_reserve_preserves_hit=true recaptured_miss_admitted=true canonical_start=0");
         assert!(resistance::cache_key(&instrument,FROM,END+1,&native_params).starts_with("resistance_short@"));
         eprintln!("NATIVE_REPLAY_ACCEPTED canonical_minutes=70000 setups={} queued_cancel=true running_cancel=true missing_origin_rejected_before_enqueue=true paged_metadata_no_archive=true source_changed_rejected_before_enqueue=true offline_cache_no_reads=true legacy_queue_done=true historical_notifications=0",page["total"]);
+
+        // The small-pivot scenario above exercises behavior around emitted setups;
+        // this request instead crosses the old checkpoint limit with #2938 settings.
+        let mut wide = native(FROM, true);
+        wide["params"] = json!({
+            "pivot": {"leftMinutes": 7200, "rightMinutes": 7200, "confirmationMinutes": 60},
+            "minScore": 3, "approachDistancePct": 5, "cooldownMinutes": 60,
+            "requireDivergence": true, "divergenceTimeframes": ["15m", "1h"],
+            "imbalance": {"timeframes": ["1h", "4h", "1d"], "minWidthPercent": 2},
+            "divergence": {"length": 14, "maxLag": 3, "leftBars": 1, "rightBars": 1,
+                           "maxDistance": 300, "minMultiplicity": 1}
+        });
+        let (status, preflight) = request(&app, "POST", "/v1/replay-preflight", wide.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{preflight}");
+        assert_eq!(preflight["canRun"], true);
+        let typed: setups_domain::ResistanceShortParams = serde_json::from_value(wide["params"].clone()).unwrap();
+        assert_eq!(preflight["request"]["params"], json!(typed));
+        let reads_before = market.reads.load(Ordering::SeqCst);
+        let (status, queued) = request(&app, "POST", "/v1/replay-runs", preflight["request"].clone()).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{queued}");
+        let wide_id = queued["runs"][0]["id"].as_i64().unwrap();
+        let status = terminal(&pool, wide_id).await;
+        let (http_status, detail) = request(&app, "GET", &format!("/v1/replay-runs/{wide_id}?limit=1"), Value::Null).await;
+        assert_eq!(http_status, StatusCode::OK);
+        assert_eq!(status, "done", "{}", detail["run"]["error"]);
+        assert_eq!(detail["run"]["status"], "done");
+        assert_eq!(detail["run"]["params"], json!(typed));
+        assert!(detail["run"]["error"].is_null());
+        assert_eq!(detail["run"]["cacheHit"], false);
+        assert_eq!(detail["run"]["processedMinutes"], 70_000);
+        assert_eq!(detail["run"]["warmupMinutes"], FROM / 60 - 1);
+        assert_eq!(detail["run"]["quality"]["source"]["canonicalStart"], 0);
+        assert_eq!(detail["run"]["quality"]["complete"], true);
+        let reads = market.reads.load(Ordering::SeqCst) - reads_before;
+        assert!(reads >= 70);
+        let no_notifications: (i64, i64, i64) = sqlx::query_as("select (select count(*) from live_setups),(select count(*) from adaptive_notification_outbox),(select count(*) from telegram_delivery_outbox)")
+            .fetch_one(&pool).await.unwrap();
+        assert_eq!(no_notifications, (0, 0, 0));
+        eprintln!("NATIVE_REPLAY_2938_ACCEPTED processed=70000 warmup={} source_reads={reads} setups={} notifications=0", detail["run"]["warmupMinutes"], detail["total"]);
     }).catch_unwind().await;
     market.release.notify_waiters();
     jobs.stop().await;
