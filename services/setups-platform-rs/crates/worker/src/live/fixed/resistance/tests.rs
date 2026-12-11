@@ -106,9 +106,9 @@ fn admission(snapshot: &fixed::Snapshot, floor: i64) -> Admission {
     Admission::from_snapshot(snapshot.clone(), 1, instrument(), floor).unwrap()
 }
 
-#[test]
+#[tokio::test]
 #[ignore = "requires saved real BTC fixture via RESISTANCE_REAL_BARS"]
-fn fixed_restore_accepts_large_compact_without_v1_reencode_and_rejects_bad_metadata() {
+async fn fixed_restore_accepts_large_compact_without_v1_reencode_and_rejects_bad_metadata() {
     let input=std::fs::read(std::env::var("RESISTANCE_REAL_BARS").expect("saved fixture required")).unwrap();
     assert_eq!(digest(&input),"64b5ebf8b341007eac0b60a51c3b31371a983ca50871e80dab789e1291aa6761");
     let rows:Vec<(i64,String,String,String,String)>=serde_json::from_slice(&input).unwrap();
@@ -148,7 +148,79 @@ fn fixed_restore_accepts_large_compact_without_v1_reencode_and_rejects_bad_metad
     let mut wrong_progress=progress.clone();wrong_progress.read_token.epoch="other".into();
     assert!(matches!(Run::restore(admission(&snapshot,floor),saved(),wrong_progress),Err(Error::SourceChanged)));
     let mut bad=saved();bad.payload[30]^=1;
-    assert!(Run::restore(admission(&snapshot,floor),bad,progress).is_err());
+    assert!(Run::restore(admission(&snapshot,floor),bad,progress.clone()).is_err());
+
+    // Benchmark the replay entry only. Both branches start from the same
+    // durable bytes; the owned branch is a stand-in for moving the detector
+    // out of restore instead of dropping it and decoding the bytes again.
+    let feed = Source::new(rows[0].0);
+    feed.0.lock().unwrap().bars = rows[20000..20010].iter().map(|row| {
+        serde_json::from_value(json!({"openTimeUnix":row.0,"closeTimeUnix":row.0+60,
+            "high":row.1,"low":row.2,"close":row.3})).unwrap()
+    }).collect();
+    // After the first minute this is the warm path on both sides. That first
+    // minute is muted by the reconstruction floor and is not timed.
+    let mut previous = saved();
+    let mut progress = progress;
+    for (n, row) in rows[20000..20010].iter().enumerate() {
+        let cutoff = row.0 + 60;
+        let expected = detector.push(row.0, Some(serde_json::from_value(json!({
+            "high":row.1,"low":row.2,"close":row.3
+        })).unwrap()), cutoff).unwrap();
+        let restore = || Run::restore(admission(&snapshot, floor), state::StoredState {
+            identity: previous.identity.clone(), head: previous.head.clone(), payload: previous.payload.clone(),
+        }, progress.clone()).unwrap();
+        let standard = restore();
+        let repeated = async {
+            let tick = std::time::Instant::now();
+            let Preparation::Page(page) = standard.prepare_compact(&feed, cutoff, "Decode fixture", None).await.unwrap() else {
+                panic!("expected a page")
+            };
+            (page, tick.elapsed().as_micros())
+        };
+        let once = || async {
+            let run = restore();
+            let tick = std::time::Instant::now();
+            let owned = ResistanceShortDetector::from_checkpoint(
+                &run.checkpoint, &run.admission.identity, run.admission.params.clone(),
+                run.admission.bootstrap, Default::default(),
+            ).unwrap();
+            let decode_us = tick.elapsed().as_micros();
+            let tick = std::time::Instant::now();
+            let (fast, _, _) = resident_fixture_prepare(run, owned, &feed, cutoff).await;
+            (fast, decode_us, tick.elapsed().as_micros())
+        };
+        if n == 0 {
+            let (page, _) = repeated.await;
+            advance_decode_fixture(&page, &mut previous, &mut progress);
+        } else {
+            let ((page, repeat_us), (fast, decode_us, owned_us)) = if n % 2 == 0 {
+                (repeated.await, once().await)
+            } else {
+                let fast = once().await;
+                (repeated.await, fast)
+            };
+            assert_eq!(page.range(), fast.range());
+            assert_eq!(page.setups(), fast.setups());
+            assert_eq!(page.setups(), expected.setup.as_slice());
+            assert_eq!(page.readiness, fast.readiness);
+            assert_eq!(page.stop, fast.stop);
+            assert_eq!(page.read_token, fast.read_token);
+            assert_eq!(page.state.bytes(), fast.state.bytes());
+            assert_eq!(page.state.bytes(), detector.encode_compact_checkpoint().unwrap());
+            eprintln!("FIXED_DECODE sample={n} decode_us={decode_us} repeat_us={repeat_us} owned_us={owned_us}");
+            advance_decode_fixture(&page, &mut previous, &mut progress);
+        }
+    }
+}
+
+fn advance_decode_fixture(page: &Prepared, previous: &mut state::StoredState, progress: &mut Progress) {
+    previous.payload = page.state.bytes().to_vec();
+    previous.head.sequence += 1;
+    previous.head.next_open_unix = page.to;
+    previous.head.checksum = digest(&previous.payload);
+    progress.head = previous.head.clone();
+    progress.read_token = page.read_token.clone();
 }
 async fn counts(pool: &PgPool) -> (i64, i64, i64, i64) {
     sqlx::query_as("select (select count(*) from resistance_live_states),(select count(*) from live_setups where algorithm_id='resistance_short'),(select count(*) from adaptive_notification_outbox),(select count(*) from telegram_delivery_outbox)")
