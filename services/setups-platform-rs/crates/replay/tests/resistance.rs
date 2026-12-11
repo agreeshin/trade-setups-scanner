@@ -120,6 +120,93 @@ async fn manual_production_2938_long_history_survives_checkpoint_envelope_limit(
 }
 
 #[tokio::test]
+#[ignore = "local saved BTC comparison"]
+async fn saved_btc_2938_short_spike_comparison() {
+    let rows: Vec<(i64, String, String, String, String)> = serde_json::from_slice(
+        &std::fs::read(std::env::var_os("RESISTANCE_REAL_BARS").unwrap()).unwrap(),
+    ).unwrap();
+    assert_eq!(rows.len(), 130_000);
+    assert!(rows.windows(2).all(|pair| pair[1].0 - pair[0].0 == 60));
+    let start = rows[0].0;
+    let cutoff = rows.last().unwrap().0 + 60;
+    let spike_from = cutoff - (16 * 1440 + 12 * 60 + 35) * 60;
+    let short_from = spike_from + 60;
+    let input = ArrayOhlcSource::new(rows.iter().map(|(at, h, l, c, _)| OhlcBarDto {
+        open_time_unix: *at, close_time_unix: at + 60,
+        high: h.parse().unwrap(), low: l.parse().unwrap(), close: c.parse().unwrap(),
+    }).collect());
+    let spike = setups_replay::ArrayCandleSource::new(rows.into_iter().map(|(at, _, _, close, quote_turnover)| setups_replay::CandleBarDto {
+        open_time_unix: at, close, quote_turnover, volume: String::new(),
+    }).collect());
+    let mut id = identity();
+    id.source.canonical_start = start;
+    id.source.venue = "bybit".into();
+    id.source.instrument = "BTCUSDT".into();
+    let params: ResistanceShortParams = serde_json::from_value(serde_json::json!({"pivot":{"leftMinutes":7200,"rightMinutes":7200,"confirmationMinutes":60},"minScore":3,"imbalance":{"timeframes":["1h","4h","1d"],"minWidthPercent":2},"divergence":{"length":14,"maxLag":3,"leftBars":1,"rightBars":1,"maxDistance":300,"minMultiplicity":1},"cooldownMinutes":60,"requireDivergence":true,"approachDistancePct":5,"divergenceTimeframes":["15m","1h"]})).unwrap();
+    let mut short_samples = Vec::new();
+    let mut spike_samples = Vec::new();
+    let mut short_oracle = None;
+    let mut spike_oracle = None;
+    for run_short in [true, false, false, true, true, false, false, true] {
+        let tick = std::time::Instant::now();
+        if run_short {
+            let mut processed = 0;
+            let mut evaluated = 0;
+            let mut unavailable = 0;
+            let mut resident = None;
+            let mut outputs = Vec::new();
+            loop {
+                let page = resistance_replay_page_resident(ResistanceReplayOptions {
+                    source: &input, identity: &id, params: params.clone(),
+                    bootstrap: ResistanceBootstrap::IndependentReplay { emission_floor: short_from },
+                    from_unix: short_from, to_unix: cutoff + 1, observation_cutoff: cutoff,
+                    detector_limits: ResistanceLimits::default(), checkpoint: None, cancel: None,
+                }, ResistanceReplayLimits::default(), resident.take()).await.unwrap();
+                assert!(page.gaps.is_empty());
+                assert!(page.processed_minutes > 0);
+                processed += page.processed_minutes;
+                assert!(processed <= 130_000);
+                evaluated += page.evaluated_export_minutes;
+                unavailable += page.unavailable_export_minutes;
+                outputs.extend(page.setups);
+                resident = Some(page.checkpoint);
+                if page.stop == ResistanceReplayStop::Complete {
+                    assert_eq!(page.source_cursor.next_open_unix, cutoff);
+                    break;
+                }
+            }
+            short_samples.push(tick.elapsed().as_micros());
+            assert_eq!(processed, 130_000);
+            assert_eq!(i64::from(evaluated + unavailable), (cutoff - spike_from) / 60);
+            if let Some(expected) = &short_oracle {
+                assert_eq!(&outputs, expected);
+            } else {
+                eprintln!("SHORT setups={} evaluated={evaluated} unavailable={unavailable} retained={}", outputs.len(), resident.unwrap().retained_capacity_bytes());
+                short_oracle = Some(outputs);
+            }
+        } else {
+            let result = setups_replay::replay_run(setups_replay::ReplayRunOptions {
+                source: &spike, from_unix: spike_from, to_unix: cutoff,
+                params: None, warmup_unix: Some(start), last_setup_unix: None, cancel: None,
+            }).await.unwrap();
+            spike_samples.push(tick.elapsed().as_micros());
+            assert_eq!(result.processed_minutes + result.warmup_minutes, 130_000);
+            assert_eq!(result.last_processed_unix, Some(cutoff - 60));
+            assert!(!result.cancelled);
+            if let Some(expected) = &spike_oracle {
+                assert_eq!(&result.setups, expected);
+            } else {
+                eprintln!("SPIKE setups={} processed={} warmup={}", result.setups.len(), result.processed_minutes, result.warmup_minutes);
+                spike_oracle = Some(result.setups);
+            }
+        }
+    }
+    short_samples.sort_unstable();
+    spike_samples.sort_unstable();
+    eprintln!("REPLAY_2938_BTC bars=130000 export={} short_us={short_samples:?} spike_us={spike_samples:?}", (cutoff-spike_from)/60);
+}
+
+#[tokio::test]
 async fn resident_pages_match_durable_outputs_gaps_readiness_and_checkpoint_bytes() {
     let source = ArrayOhlcSource::new(bars(60).into_iter().filter(|b| b.open_time_unix != 300).collect());
     let id = identity();
