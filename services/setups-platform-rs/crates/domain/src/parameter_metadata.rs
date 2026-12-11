@@ -11,6 +11,7 @@ pub type ParameterDecoder = fn(Value) -> serde_json::Result<AlgorithmParams>;
 pub struct NumericParameters {
     pub version: &'static str,
     pub fields: fn() -> Value,
+    pub defaults: fn() -> AlgorithmParams,
     pub decode: ParameterDecoder,
 }
 
@@ -22,6 +23,7 @@ pub const SPIKE_PARAMETERS: NumericParameters = NumericParameters {
             1000,
             "Окно роста цены и оборота",
     ),
+    defaults: AlgorithmParams::default,
     decode: |value| serde_json::from_value(value).map(AlgorithmParams::Spike),
 };
 
@@ -33,6 +35,7 @@ pub const SPIKE_DROP_PARAMETERS: NumericParameters = NumericParameters {
             100,
             "Окно падения цены и оборота",
     ),
+    defaults: || AlgorithmParams::SpikeDrop(crate::SpikeDropParams::default()),
     decode: |value| serde_json::from_value(value).map(AlgorithmParams::SpikeDrop),
 };
 
@@ -81,7 +84,9 @@ mod tests {
     fn parameter_decoder_preserves_the_registered_wire_shape() {
         for expected in [AlgorithmParams::Spike(SpikeParams::default()), AlgorithmParams::SpikeDrop(SpikeDropParams::default())] {
             let value = serde_json::to_value(&expected).unwrap();
-            let decoded = (numeric_parameters(expected.algorithm_id()).unwrap().decode)(value.clone()).unwrap();
+            let registration = numeric_parameters(expected.algorithm_id()).unwrap();
+            assert_eq!((registration.defaults)(), expected);
+            let decoded = (registration.decode)(value.clone()).unwrap();
             assert_eq!(decoded, expected);
             assert_eq!(serde_json::to_value(decoded).unwrap(), value);
         }

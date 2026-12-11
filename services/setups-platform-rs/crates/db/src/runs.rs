@@ -1,7 +1,7 @@
 use crate::{DbError, replay_name, unix_to_ts};
 use chrono::{DateTime, Utc};
 use serde_json::Value;
-use setups_domain::{AlgorithmParams, SPIKE_DROP_ALGORITHM_ID, SpikeDropParams, SpikeParams};
+use setups_domain::{AlgorithmParams, parameter_metadata::{SPIKE_PARAMETERS, numeric_parameters}};
 use sqlx::Row;
 use sqlx::postgres::{PgPool, PgRow};
 
@@ -517,11 +517,10 @@ pub(crate) fn algorithm_params_from_settings(
     algorithm_id: &str,
     stored: Option<&Value>,
 ) -> AlgorithmParams {
-    let mut value = match algorithm_id {
-        SPIKE_DROP_ALGORITHM_ID => serde_json::to_value(SpikeDropParams::default()),
-        _ => serde_json::to_value(SpikeParams::default()),
-    }
-    .unwrap_or(Value::Null);
+    // Unknown legacy IDs have always used the Spike defaults and wire shape.
+    let registration = numeric_parameters(algorithm_id).unwrap_or(SPIKE_PARAMETERS);
+    let defaults = (registration.defaults)();
+    let mut value = serde_json::to_value(&defaults).unwrap_or(Value::Null);
     if let Some(stored_params) = stored.and_then(|stored| stored.get("params"))
         && let (Some(target), Some(source)) = (value.as_object_mut(), stored_params.as_object())
     {
@@ -529,16 +528,27 @@ pub(crate) fn algorithm_params_from_settings(
             target.insert(key.clone(), entry.clone());
         }
     }
-    let params = match algorithm_id {
-        SPIKE_DROP_ALGORITHM_ID => {
-            serde_json::from_value::<SpikeDropParams>(value).map(AlgorithmParams::SpikeDrop)
-        }
-        _ => serde_json::from_value::<SpikeParams>(value).map(AlgorithmParams::Spike),
-    };
-    params.unwrap_or_else(|_| match algorithm_id {
-        SPIKE_DROP_ALGORITHM_ID => AlgorithmParams::SpikeDrop(SpikeDropParams::default()),
-        _ => AlgorithmParams::Spike(SpikeParams::default()),
-    })
+    (registration.decode)(value).unwrap_or(defaults)
+}
+
+#[cfg(test)]
+#[test]
+fn settings_params_preserve_legacy_overlay_and_fallback() {
+    for (id, defaults) in [
+        (setups_domain::SPIKE_ALGORITHM_ID, AlgorithmParams::default()),
+        (setups_domain::SPIKE_DROP_ALGORITHM_ID, AlgorithmParams::SpikeDrop(setups_domain::SpikeDropParams::default())),
+        ("unknown-legacy-id", AlgorithmParams::default()),
+    ] {
+        assert_eq!(algorithm_params_from_settings(id, None), defaults);
+        let mut expected = serde_json::to_value(&defaults).unwrap();
+        expected["windowMinutes"] = serde_json::json!(17);
+        let partial = serde_json::json!({"params": {"windowMinutes": 17}});
+        assert_eq!(serde_json::to_value(algorithm_params_from_settings(id, Some(&partial))).unwrap(), expected);
+        let corrupt = serde_json::json!({"params": {"windowMinutes": 17, "cooldownMinutes": "invalid"}});
+        assert_eq!(algorithm_params_from_settings(id, Some(&corrupt)), defaults);
+        let non_object = serde_json::json!({"params": [17]});
+        assert_eq!(algorithm_params_from_settings(id, Some(&non_object)), defaults);
+    }
 }
 
 pub async fn get_replay_batch(
