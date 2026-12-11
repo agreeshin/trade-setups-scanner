@@ -157,12 +157,15 @@ fn compact_v2_saved_2938_twenty_thousand_bar_roundtrip() {
     assert!(matches!(original.encode_checkpoint(),Err(ResistanceDetectorError::CheckpointTooLarge)));
     let tick=std::time::Instant::now();let bytes=original.encode_compact_checkpoint().unwrap();let encode_us=tick.elapsed().as_micros();
     assert!(bytes.len()<=setups_indicators::MAX_CHECKPOINT_BYTES);
+    assert_eq!(format!("{:x}", Sha256::digest(&bytes)), "7d3dea7a85fb2984735edd9939b483b81efdc9416e3925b67ff90390ef68db9f");
     let tick=std::time::Instant::now();let mut restored=ResistanceShortDetector::from_checkpoint(&bytes,&id,p,b,limits).unwrap();let restore_us=tick.elapsed().as_micros();
     assert_eq!(bytes,restored.encode_compact_checkpoint().unwrap());
     for row in &rows[20000..20100]{
         assert_eq!(original.push(row.0,Some(hlc(row)),row.0+60).unwrap(),restored.push(row.0,Some(hlc(row)),row.0+60).unwrap());
     }
-    assert_eq!(original.encode_compact_checkpoint().unwrap(),restored.encode_compact_checkpoint().unwrap());
+    let end = original.encode_compact_checkpoint().unwrap();
+    assert_eq!(end, restored.encode_compact_checkpoint().unwrap());
+    assert_eq!(format!("{:x}", Sha256::digest(&end)), "b3d454989d9ae31784ff1ff84b7b715f02950c7504701a38cc468a96ecb40715");
     eprintln!("COMPACT_V2_REAL_2938 bars=20000 continuation=100 bytes={} encode_us={encode_us} restore_us={restore_us} retained_bytes={} legacy_writer=CheckpointTooLarge",bytes.len(),restored.retained_capacity_bytes());
 }
 

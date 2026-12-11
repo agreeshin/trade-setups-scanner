@@ -1593,6 +1593,7 @@ struct StoredCore {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct StoredRunning {
+    #[serde(serialize_with = "crate::checkpoint::serialize_pivot_bytes")]
     pivot: Vec<u8>,
     imbalance: Vec<u8>,
     lows: Vec<Low>,

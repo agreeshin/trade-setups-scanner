@@ -64,13 +64,79 @@ struct StoredRsi {
     smoothed: Option<(Fixed, Fixed)>,
 }
 
+pub(crate) fn serialize_pivot_bytes<S: serde::Serializer>(
+    bytes: &[u8],
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.serialize_bytes(bytes)
+}
+
+struct CheckpointFormatter;
+
+impl serde_json::ser::Formatter for CheckpointFormatter {
+    fn write_byte_array<W: std::io::Write + ?Sized>(
+        &mut self,
+        writer: &mut W,
+        bytes: &[u8],
+    ) -> std::io::Result<()> {
+        // Keep serde_json's decimal array byte-for-byte, with one write per block.
+        const DECIMALS: [([u8; 4], usize); 256] = {
+            let mut entries = [([0; 4], 0); 256];
+            let mut n = 0;
+            while n < 256 {
+                let mut entry = [0; 4];
+                let mut len = 0;
+                if n >= 100 {
+                    entry[len] = b'0' + (n / 100) as u8;
+                    len += 1;
+                }
+                if n >= 10 {
+                    entry[len] = b'0' + (n / 10 % 10) as u8;
+                    len += 1;
+                }
+                entry[len] = b'0' + (n % 10) as u8;
+                entry[len + 1] = b',';
+                entries[n] = (entry, len + 2);
+                n += 1;
+            }
+            entries
+        };
+        writer.write_all(b"[")?;
+        if let Some((&last, prefix)) = bytes.split_last() {
+            let mut buffer = [0; 4096];
+            for chunk in prefix.chunks(1024) {
+                let mut offset = 0;
+                for &byte in chunk {
+                    let (digits, len) = DECIMALS[usize::from(byte)];
+                    buffer[offset..offset + 4].copy_from_slice(&digits);
+                    offset += len;
+                }
+                writer.write_all(&buffer[..offset])?;
+            }
+            let (digits, len) = DECIMALS[usize::from(last)];
+            writer.write_all(&digits[..len - 1])?;
+        }
+        writer.write_all(b"]")
+    }
+}
+
+fn payload_json<T: Serialize>(value: &T) -> Result<String, Error> {
+    let mut bytes = Vec::with_capacity(128);
+    value
+        .serialize(&mut serde_json::Serializer::with_formatter(
+            &mut bytes,
+            CheckpointFormatter,
+        ))
+        .map_err(|_| Error::InvalidCheckpoint)?;
+    String::from_utf8(bytes).map_err(|_| Error::InvalidCheckpoint)
+}
+
 pub(crate) fn encode<T: Serialize>(definition: &str, state: T) -> Result<Vec<u8>, Error> {
-    let payload = serde_json::to_string(&Payload {
+    let payload = payload_json(&Payload {
         definition: definition.to_owned(),
         compute_version: COMPUTE_VERSION,
         state,
-    })
-    .map_err(|_| Error::InvalidCheckpoint)?;
+    })?;
     let envelope = Envelope {
         format_version: CHECKPOINT_VERSION,
         checksum: Sha256::digest(payload.as_bytes()).into(),
@@ -103,10 +169,47 @@ pub(crate) fn decode<T: for<'de> Deserialize<'de> + Serialize>(
     if payload.definition != definition || payload.compute_version != COMPUTE_VERSION {
         return Err(Error::IncompatibleCheckpoint);
     }
-    if serde_json::to_string(&payload).map_err(|_| Error::InvalidCheckpoint)? != envelope.payload {
+    if payload_json(&payload)? != envelope.payload {
         return Err(Error::InvalidCheckpoint);
     }
     Ok(payload.state)
+}
+
+#[cfg(test)]
+mod byte_array_tests {
+    use super::*;
+
+    #[derive(Serialize, Deserialize)]
+    struct PivotBytes(#[serde(serialize_with = "serialize_pivot_bytes")] Vec<u8>);
+
+    #[test]
+    fn pivot_byte_arrays_match_legacy_json_and_restore() {
+        for bytes in [
+            Vec::new(),
+            vec![0],
+            (0..=u8::MAX).collect(),
+            vec![255; 1024],
+            vec![255; 1025],
+            (0..=u8::MAX).cycle().take(2051).collect(),
+        ] {
+            let legacy = encode("fixture", &bytes).unwrap();
+            assert_eq!(encode("fixture", PivotBytes(bytes.clone())).unwrap(), legacy);
+            assert_eq!(decode::<PivotBytes>(&legacy, "fixture").unwrap().0, bytes);
+        }
+    }
+
+    #[test]
+    fn noncanonical_pivot_array_with_valid_digest_is_rejected() {
+        let bytes = encode("fixture", PivotBytes(vec![10, 255])).unwrap();
+        let mut envelope: Envelope = serde_json::from_slice(&bytes).unwrap();
+        envelope.payload = envelope.payload.replace("[10,255]", "[10, 255]");
+        assert!(envelope.payload.contains("[10, 255]"));
+        envelope.checksum = Sha256::digest(envelope.payload.as_bytes()).into();
+        assert!(matches!(
+            decode::<PivotBytes>(&serde_json::to_vec(&envelope).unwrap(), "fixture"),
+            Err(Error::InvalidCheckpoint)
+        ));
+    }
 }
 
 impl PivotHighRay {

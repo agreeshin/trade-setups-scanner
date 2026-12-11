@@ -407,6 +407,7 @@ impl ScheduledPivotHighRay {
 #[serde(deny_unknown_fields)]
 struct ScheduledState {
     confirmation_minutes: u32,
+    #[serde(serialize_with = "crate::checkpoint::serialize_pivot_bytes")]
     inner: Vec<u8>,
     pending: Vec<Ray>,
     active: Vec<Ray>,
