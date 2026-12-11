@@ -1228,6 +1228,53 @@ async fn native_preflight_defaults_full_dto_bounded_misses_and_launch_snapshot()
         assert_eq!(extra_reads, (minutes as usize).div_ceil(1_000));
         assert_eq!(counts().await, (before.0 + 1, before.1 + BULK_COUNT as i64, before.2 + 1));
         eprintln!("NATIVE_REPLAY_2938_BULK_CACHE_MISS offline_status=503 offline_requests=1 offline_writes=0 recovered_done={BULK_COUNT} cache_hits={} recomputed=1 chart_reads={extra_reads} minutes_per_run={minutes}", BULK_COUNT - 1);
+
+        // Model the database left behind by an interrupted process, without racing a live worker.
+        jobs.take().unwrap().stop().await;
+        settings_set(&pool, "replay", &json!({"paused":true})).await.unwrap();
+        let interrupted = resistance::reserve(
+            &pool, &bulk_instruments[..3], &starts[..3], bulk_from + 60, BULK_TO, &bulk_params,
+            &ReplayAdmissionLimits::default(), setups_db::admission::ReserveStatus::Queued,
+        ).await.unwrap();
+        let partial = json!({"source":{"canonicalStart":BULK_START},"evaluatedMinutes":0,"unavailableMinutes":0,"complete":false});
+        for expected in &interrupted[..2] {
+            let Some(resistance::Claimed::Native(run)) = resistance::claim(&pool, 2).await.unwrap() else {
+                panic!("expected a claimed native fixture run");
+            };
+            assert_eq!(run.id, expected.id);
+            assert!(resistance::save_page(&pool, &run, &[], &partial, 12_000, 12_000, &[]).await.unwrap());
+        }
+        let (status, cancellation) = request(&app, "POST", &format!("/v1/replay-runs/{}/cancel", interrupted[1].id), Value::Null).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(cancellation["run"]["status"], "cancel_requested");
+        let durable = async |id: i64| {
+            let (status, detail) = request(&app, "GET", &format!("/v1/replay-runs/{id}"), Value::Null).await;
+            assert_eq!(status, StatusCode::OK);
+            detail["run"].clone()
+        };
+        let mut snapshots = Vec::new();
+        for (run, status) in interrupted.iter().zip(["running", "cancel_requested", "queued"]) {
+            let snapshot = durable(run.id).await;
+            assert_eq!(snapshot["status"], status);
+            assert_eq!(snapshot["cacheHit"], false);
+            snapshots.push(snapshot);
+        }
+        let before_start = counts().await;
+        market.offline.store(true, Ordering::SeqCst);
+        let offline_before = market.offline_requests.load(Ordering::SeqCst);
+        jobs = Some(setups_worker::start_replay_jobs(
+            pool.clone(), format!("http://{address}"), "fixture-market-key".into(), 1, Duration::from_millis(10),
+        ).await.unwrap());
+        for (index, (run, mut expected)) in interrupted.iter().zip(snapshots).enumerate() {
+            expected["status"] = json!(if index == 0 { "failed" } else { "cancelled" });
+            if index == 0 {
+                expected["error"] = json!("interrupted by application restart");
+            }
+            assert_eq!(durable(run.id).await, expected);
+        }
+        assert_eq!(counts().await, before_start);
+        assert_eq!(market.offline_requests.load(Ordering::SeqCst), offline_before);
+        eprintln!("NATIVE_REPLAY_2938_STARTUP running=failed cancel_requested=cancelled queued=cancelled preserved_minutes=12000 source_requests=0 no_new_cache=true");
     })
     .catch_unwind()
     .await;
