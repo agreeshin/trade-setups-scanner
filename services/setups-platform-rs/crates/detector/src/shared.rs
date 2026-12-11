@@ -318,8 +318,7 @@ impl SharedProfile {
         let pct = Decimal::parse(params.price_pct())?;
         let gap = Decimal::parse(params.max_gap_percent())?;
         let multiplier = Decimal::parse(params.volume_multiplier())?;
-        let price_drop = matches!(params, AlgorithmParams::SpikeDrop(_));
-        let bound = if price_drop { sub(HUNDRED,pct)? } else { add(HUNDRED,pct)? };
+        let (price_drop, bound) = super::price_threshold(&params, pct)?;
         let gap_divisor = 100i128.checked_mul(10i128.pow(gap.scale)).ok_or(DecimalError::Overflow("gap percent divisor"))?;
         if gap.int < 0 || compare_scaled(gap,1,HUNDRED,1)?.is_gt() || pct.int < 0 || multiplier.int <= 0 {
             return Err(SharedDetectorError::Invalid("invalid profile decimal parameters"));

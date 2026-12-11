@@ -13,13 +13,19 @@ use setups_domain::decimal::{
     Decimal, DecimalError, ZERO, add, compare_scaled, mul_by_i128, ratio, sub,
 };
 use setups_domain::{
-    AlgorithmParams, DetectorBar, PushResult, PushStatus, SPIKE_ALGORITHM_ID,
-    SPIKE_ALGORITHM_VERSION, SPIKE_DROP_ALGORITHM_ID, SPIKE_DROP_ALGORITHM_VERSION, SetupDetails,
-    SkipReason, SpikeDropParams, SpikeParams, SpikeSetup,
+    AlgorithmParams, DetectorBar, PushResult, PushStatus, SetupDetails, SkipReason,
+    SpikeDropParams, SpikeParams, SpikeSetup,
 };
 
 const MINUTE_SECONDS: i64 = 60;
 const HUNDRED: Decimal = Decimal { int: 100, scale: 0 };
+
+fn price_threshold(params: &AlgorithmParams, pct: Decimal) -> Result<(bool, Decimal), DecimalError> {
+    match params {
+        AlgorithmParams::Spike(_) => Ok((false, add(HUNDRED, pct)?)),
+        AlgorithmParams::SpikeDrop(_) => Ok((true, sub(HUNDRED, pct)?)),
+    }
+}
 
 struct CloseEntry {
     time: i64,
@@ -93,20 +99,9 @@ impl PriceVolumeSpikeDetector {
             / gap_divisor) as usize;
 
         let pct = Decimal::parse(params.price_pct())?;
-        let (algorithm_id, algorithm_version, price_drop, price_bound) = match &params {
-            AlgorithmParams::Spike(_) => (
-                SPIKE_ALGORITHM_ID,
-                SPIKE_ALGORITHM_VERSION,
-                false,
-                add(HUNDRED, pct)?,
-            ),
-            AlgorithmParams::SpikeDrop(_) => (
-                SPIKE_DROP_ALGORITHM_ID,
-                SPIKE_DROP_ALGORITHM_VERSION,
-                true,
-                sub(HUNDRED, pct)?,
-            ),
-        };
+        let (price_drop, price_bound) = price_threshold(&params, pct)?;
+        let algorithm_id = params.algorithm_id();
+        let algorithm_version = params.algorithm_version();
         let price_numerator = price_bound.int;
         let price_denominator = 100i128
             .checked_mul(10i128.pow(price_bound.scale))
