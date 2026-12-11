@@ -26,12 +26,18 @@ use sqlx::postgres::PgPool;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ManualStudyFormat {
+    Numeric,
+    ResistanceV1,
+}
+
 struct AlgorithmRegistration {
     id: &'static str,
     version: &'static str,
     name: &'static str,
     description: &'static str,
-    numeric_search: bool,
+    manual_study: ManualStudyFormat,
 }
 
 const ALGORITHMS: &[AlgorithmRegistration] = &[
@@ -40,21 +46,21 @@ const ALGORITHMS: &[AlgorithmRegistration] = &[
         version: SPIKE_ALGORITHM_VERSION,
         name: "Всплеск цены и оборота",
         description: "Нейтральный WATCH: рост цены и оборот выше короткой или длинной базы. Общая конфигурация для истории и live.",
-        numeric_search: true,
+        manual_study: ManualStudyFormat::Numeric,
     },
     AlgorithmRegistration {
         id: SPIKE_DROP_ALGORITHM_ID,
         version: SPIKE_DROP_ALGORITHM_VERSION,
         name: "Падение цены и всплеск оборота",
         description: "Нейтральный WATCH: падение цены и оборот выше короткой или длинной базы. Общая конфигурация для истории и live.",
-        numeric_search: true,
+        manual_study: ManualStudyFormat::Numeric,
     },
     AlgorithmRegistration {
         id: RESISTANCE_SHORT_ALGORITHM_ID,
         version: RESISTANCE_SHORT_ALGORITHM_VERSION,
         name: "Подход к сопротивлению",
         description: "Причинный SHORT у сопротивления: канонические закрытые high/low/close, общий расчёт для истории и live.",
-        numeric_search: false,
+        manual_study: ManualStudyFormat::ResistanceV1,
     },
 ];
 
@@ -64,6 +70,10 @@ fn algorithm_registration(id: &str) -> Option<&'static AlgorithmRegistration> {
 
 pub(crate) fn algorithm_version(id: &str) -> Option<&'static str> {
     algorithm_registration(id).map(|registration| registration.version)
+}
+
+pub(crate) fn manual_study_format(id: &str) -> Option<ManualStudyFormat> {
+    algorithm_registration(id).map(|registration| registration.manual_study)
 }
 
 pub(crate) fn algorithm_ids() -> impl Iterator<Item = &'static str> {
@@ -110,7 +120,7 @@ pub fn optimization_descriptors(
 ) -> Option<std::collections::BTreeMap<String, setups_optimizer::ParameterDescriptor>> {
     use setups_optimizer::{ParameterDescriptor, ParameterKind};
     // Native boolean/TF-set fields use typed admission, never numeric descriptors.
-    if !algorithm_registration(id)?.numeric_search {
+    if manual_study_format(id)? != ManualStudyFormat::Numeric {
         return None;
     }
     Some(

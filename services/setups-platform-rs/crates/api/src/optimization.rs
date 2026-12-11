@@ -6,7 +6,7 @@ pub mod manual_resistance_request;
 
 use crate::{
     auth::SessionAuth, config::OptimizationConfig,
-    controls::{algorithm_version as version, optimization_descriptors},
+    controls::{ManualStudyFormat, algorithm_version as version, manual_study_format, optimization_descriptors},
     replay::guard_auth,
 };
 use axum::{
@@ -162,12 +162,15 @@ mod native_readside_history_tests {
         assert_eq!(super::version(native), Some(setups_domain::resistance::RESISTANCE_SHORT_ALGORITHM_VERSION));
         assert!(crate::controls::algorithm_ids().any(|id| id == native));
         assert!(crate::controls::optimization_descriptors(native).is_none());
+        assert_eq!(super::manual_study_format(native), Some(super::ManualStudyFormat::ResistanceV1));
         assert!(!super::history_algorithm("unknown-algorithm"));
         for id in crate::controls::algorithm_ids() { assert!(super::history_algorithm(id)); }
         for id in [setups_domain::SPIKE_ALGORITHM_ID, setups_domain::SPIKE_DROP_ALGORITHM_ID] {
             assert!(super::optimization_descriptors(id).is_some());
+            assert_eq!(super::manual_study_format(id), Some(super::ManualStudyFormat::Numeric));
         }
         assert!(super::optimization_descriptors("unknown-algorithm").is_none());
+        assert_eq!(super::manual_study_format("unknown-algorithm"), None);
     }
 }
 
@@ -284,7 +287,7 @@ async fn create_study(
     #[serde(rename_all = "camelCase")]
     struct Identity { algorithm_id: String, algorithm_version: String }
     let native = serde_json::from_str::<Identity>(&body).ok()
-        .filter(|identity| identity.algorithm_id == setups_domain::resistance::RESISTANCE_SHORT_ALGORITHM_ID);
+        .filter(|identity| manual_study_format(&identity.algorithm_id) == Some(ManualStudyFormat::ResistanceV1));
     let (algorithm_id, normalized, progress) = if let Some(identity) = native {
         let current = version(&identity.algorithm_id).expect("registered manual algorithm");
         if identity.algorithm_version != current {

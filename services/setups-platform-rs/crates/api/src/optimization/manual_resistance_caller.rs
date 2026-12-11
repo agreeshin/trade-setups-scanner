@@ -112,22 +112,18 @@ where W:FnMut()->F,F:std::future::Future<Output=Result<(),JobError>> {
     // Drop all scientific owners before publication. Keep exactly this typed
     // projection/events through ACK retries; never call orchestration/project
     // again, update its elapsed clock, reacquire input or choose another pair.
-    let mut shutdown_deadline=None;
-    loop {
-        if stop.is_cancelled(){shutdown_deadline.get_or_insert_with(||tokio::time::Instant::now()+Duration::from_secs(2));}
-        if shutdown_deadline.is_some_and(|at|tokio::time::Instant::now()>=at){return;}
+    let mut retry = TerminalRetry::default();
+    while retry.can_write(stop) {
         match write().await {
             Ok(())=>{
-                if projection.status=="completed" && projection.archive.is_some() {
-                    super::initialize_presentation(pool,&job.study.owner_id,job.study.id).await;
-                }
-                available.store(true,Ordering::SeqCst);return;
+                terminal_committed(pool,job,projection.status,projection.archive.is_some(),available).await;
+                return;
             },
             Err(error) if error.message.contains("execution epoch lost")=>return,
-            Err(error) if error.code=="persistence_unconfirmed"=>{available.store(false,Ordering::SeqCst);},
+            Err(error) if error.code=="persistence_unconfirmed"=>{},
             Err(error)=>{fail(pool,job,error,stop,available).await;return;},
         }
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        TerminalRetry::backoff(available).await;
     }
 }
 
