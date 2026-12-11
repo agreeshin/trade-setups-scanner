@@ -141,32 +141,62 @@ fn compact_v2_rejects_malformed_corrupt_unknown_and_mixed_state() {
 
 #[test]
 #[ignore = "requires explicit saved BTC fixture via RESISTANCE_REAL_BARS"]
-fn compact_v2_saved_2938_twenty_thousand_bar_roundtrip() {
-    let path=std::env::var("RESISTANCE_REAL_BARS").expect("explicit saved fixture path");
-    let input=std::fs::read(path).unwrap();
-    assert_eq!(format!("{:x}",Sha256::digest(&input)),"64b5ebf8b341007eac0b60a51c3b31371a983ca50871e80dab789e1291aa6761");
-    let rows:Vec<(i64,String,String,String,String)>=serde_json::from_slice(&input).unwrap();
-    assert!(rows.len()>=20100);
+fn compact_v2_saved_2938_full_history_roundtrip() {
+    let path = std::env::var("RESISTANCE_REAL_BARS").expect("explicit saved fixture path");
+    let input = std::fs::read(path).unwrap();
+    assert_eq!(format!("{:x}", Sha256::digest(&input)), "64b5ebf8b341007eac0b60a51c3b31371a983ca50871e80dab789e1291aa6761");
+    let rows: Vec<(i64, String, String, String, String)> = serde_json::from_slice(&input).unwrap();
+    assert_eq!(rows.len(), 130_000);
     let p:ResistanceShortParams=serde_json::from_value(json!({"pivot":{"leftMinutes":7200,"rightMinutes":7200,"confirmationMinutes":60},"minScore":3,"imbalance":{"timeframes":["1h","4h","1d"],"minWidthPercent":2},"divergence":{"length":14,"maxLag":3,"leftBars":1,"rightBars":1,"maxDistance":300,"minMultiplicity":1},"cooldownMinutes":60,"requireDivergence":true,"approachDistancePct":5,"divergenceTimeframes":["15m","1h"]})).unwrap();
     let mut id=identity();id.source.canonical_start=rows[0].0;id.source.instrument="BTCUSDT".into();
     let b=ResistanceBootstrap::CausalWarmup{emission_floor:rows[20000].0+60};let limits=ResistanceLimits::default();
     let mut original=ResistanceShortDetector::new(id.clone(),p.clone(),b,limits).unwrap();
     let hlc=|row:&(i64,String,String,String,String)| ResistanceHlc{high:row.1.parse().unwrap(),low:row.2.parse().unwrap(),close:row.3.parse().unwrap()};
-    for pair in rows[..20100].windows(2){assert_eq!(pair[1].0-pair[0].0,60);}
-    for row in &rows[..20000]{original.push(row.0,Some(hlc(row)),row.0+60).unwrap();}
-    assert!(matches!(original.encode_checkpoint(),Err(ResistanceDetectorError::CheckpointTooLarge)));
-    let tick=std::time::Instant::now();let bytes=original.encode_compact_checkpoint().unwrap();let encode_us=tick.elapsed().as_micros();
-    assert!(bytes.len()<=setups_indicators::MAX_CHECKPOINT_BYTES);
-    assert_eq!(format!("{:x}", Sha256::digest(&bytes)), "7d3dea7a85fb2984735edd9939b483b81efdc9416e3925b67ff90390ef68db9f");
-    let tick=std::time::Instant::now();let mut restored=ResistanceShortDetector::from_checkpoint(&bytes,&id,p,b,limits).unwrap();let restore_us=tick.elapsed().as_micros();
-    assert_eq!(bytes,restored.encode_compact_checkpoint().unwrap());
-    for row in &rows[20000..20100]{
-        assert_eq!(original.push(row.0,Some(hlc(row)),row.0+60).unwrap(),restored.push(row.0,Some(hlc(row)),row.0+60).unwrap());
+    assert!(rows.windows(2).all(|pair| pair[1].0 - pair[0].0 == 60));
+    let mut restored: Option<ResistanceShortDetector> = None;
+    let mut samples = 0;
+    let mut largest = (0, 0);
+    let mut final_bytes = 0;
+    let mut setups = 0;
+    for (index, row) in rows.iter().enumerate() {
+        let closed = row.0 + 60;
+        let input = Some(hlc(row));
+        let expected = original.push(row.0, input, closed).unwrap();
+        setups += usize::from(expected.setup.is_some());
+        if let Some(detector) = &mut restored {
+            assert_eq!(detector.push(row.0, input, closed).unwrap(), expected);
+        }
+        let count = index + 1;
+        if count % 1000 != 0 && count != 20_100 {
+            continue;
+        }
+        let bytes = original.encode_compact_checkpoint()
+            .unwrap_or_else(|error| panic!("compact snapshot after {count} bars: {error}"));
+        assert!(bytes.len() <= setups_indicators::MAX_CHECKPOINT_BYTES);
+        if let Some(detector) = restored.take() {
+            assert!(bytes == detector.encode_compact_checkpoint().unwrap(), "snapshot at {count}");
+        }
+        if count == 20_000 {
+            assert!(matches!(original.encode_checkpoint(), Err(ResistanceDetectorError::CheckpointTooLarge)));
+            assert_eq!(format!("{:x}", Sha256::digest(&bytes)), "7d3dea7a85fb2984735edd9939b483b81efdc9416e3925b67ff90390ef68db9f");
+        } else if count == 20_100 {
+            assert_eq!(format!("{:x}", Sha256::digest(&bytes)), "b3d454989d9ae31784ff1ff84b7b715f02950c7504701a38cc468a96ecb40715");
+        }
+        let detector = ResistanceShortDetector::from_checkpoint(&bytes, &id, p.clone(), b, limits).unwrap();
+        assert_eq!(detector.next_open_at(), closed);
+        assert_eq!(detector.readiness_summary().unwrap(), original.readiness_summary().unwrap());
+        if count == rows.len() {
+            assert!(bytes == detector.encode_compact_checkpoint().unwrap());
+        }
+        restored = Some(detector);
+        samples += 1;
+        final_bytes = bytes.len();
+        if final_bytes > largest.1 {
+            largest = (count, final_bytes);
+        }
     }
-    let end = original.encode_compact_checkpoint().unwrap();
-    assert_eq!(end, restored.encode_compact_checkpoint().unwrap());
-    assert_eq!(format!("{:x}", Sha256::digest(&end)), "b3d454989d9ae31784ff1ff84b7b715f02950c7504701a38cc468a96ecb40715");
-    eprintln!("COMPACT_V2_REAL_2938 bars=20000 continuation=100 bytes={} encode_us={encode_us} restore_us={restore_us} retained_bytes={} legacy_writer=CheckpointTooLarge",bytes.len(),restored.retained_capacity_bytes());
+    assert_eq!(samples, 131);
+    eprintln!("COMPACT_V2_REAL_2938 bars={} samples={samples} peak_at={} peak_bytes={} final_bytes={final_bytes} setups={setups}", rows.len(), largest.0, largest.1);
 }
 
 #[test]
