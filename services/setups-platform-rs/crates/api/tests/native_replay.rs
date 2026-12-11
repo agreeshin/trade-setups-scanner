@@ -894,7 +894,10 @@ async fn native_preflight_defaults_full_dto_bounded_misses_and_launch_snapshot()
     .await
     .unwrap();
 
-    let (minutes, warmup, evaluated) = if std::env::var_os("REPLAY_FIXTURE_BULK_MULTIPAGE").is_some() {
+    let full = std::env::var_os("REPLAY_FIXTURE_BULK_FULL").is_some();
+    let (minutes, warmup, evaluated) = if full {
+        (70_000i32, 46_205i32, 23_795i32)
+    } else if std::env::var_os("REPLAY_FIXTURE_BULK_MULTIPAGE").is_some() {
         (16_000i32, 15_000i32, 1_000i32)
     } else {
         (60, 0, 0)
@@ -931,7 +934,9 @@ async fn native_preflight_defaults_full_dto_bounded_misses_and_launch_snapshot()
         auth: Arc::new(SessionAuth::new(&[KEY.into()])),
         market_url: format!("http://{address}"),
         market_key: "fixture-market-key".into(),
-        limits: ReplayAdmissionLimits { max_work_minutes: BULK_WORK, ..ReplayAdmissionLimits::default() },
+        // The full fixture includes the final close via an exclusive end one
+        // second later; admission conservatively rounds up that partial minute.
+        limits: ReplayAdmissionLimits { max_work_minutes: if full { BULK_WORK + BULK_COUNT as i64 } else { BULK_WORK }, ..ReplayAdmissionLimits::default() },
     });
     let app = replay_router(state.clone()).merge(batches_router(state));
     let instruments: Vec<_> = (100..=108)
@@ -1045,6 +1050,16 @@ async fn native_preflight_defaults_full_dto_bounded_misses_and_launch_snapshot()
         assert!(matches!(denied, Err(setups_db::admission::QueueError::Admission(error))
             if error.resource == setups_db::admission::AdmissionResource::WorkMinutes
                 && error.requested == BULK_WORK && error.limit == BULK_WORK - 1));
+        if full {
+            let denied = resistance::reserve(
+                &pool, &bulk_instruments, &starts, bulk_from, BULK_TO + 1,
+                &bulk_params, &ReplayAdmissionLimits { max_work_minutes: BULK_WORK, ..defaults },
+                setups_db::admission::ReserveStatus::Queued,
+            ).await;
+            assert!(matches!(denied, Err(setups_db::admission::QueueError::Admission(error))
+                if error.resource == setups_db::admission::AdmissionResource::WorkMinutes
+                    && error.requested == BULK_WORK + BULK_COUNT as i64 && error.limit == BULK_WORK));
+        }
         let counts: (i64, i64) = sqlx::query_as(
             "select (select count(*) from replay_batches), (select count(*) from replay_runs)",
         ).fetch_one(&pool).await.unwrap();
@@ -1141,13 +1156,13 @@ async fn native_preflight_defaults_full_dto_bounded_misses_and_launch_snapshot()
         };
         let started = std::time::Instant::now();
         let (status, execution_batch) = request(&app, "POST", "/v1/replay-runs", bulk_request.clone()).await;
-        assert_eq!(status, StatusCode::ACCEPTED);
+        assert_eq!(status, StatusCode::ACCEPTED, "{execution_batch}");
         let execution_runs = execution_batch["runs"].as_array().unwrap();
         assert_eq!(execution_runs.len(), BULK_COUNT);
         let batch_id: i32 = sqlx::query_scalar("select batch_id from replay_runs where id=$1")
             .bind(execution_runs[0]["id"].as_i64().unwrap() as i32).fetch_one(&pool).await.unwrap();
         let batch_path = format!("/v1/replay-batches/{batch_id}");
-        wait_for_batch(batch_id, Duration::from_secs(if minutes > 60 { 240 } else { 90 })).await;
+        wait_for_batch(batch_id, Duration::from_secs(if full { 1200 } else if minutes > 60 { 240 } else { 90 })).await;
         let elapsed_ms = started.elapsed().as_millis();
         let outcomes: Vec<(String, Option<String>, i64)> = sqlx::query_as(
             "select status, error, count(*) from replay_runs where batch_id=$1 group by status, error order by count(*) desc limit 5",
