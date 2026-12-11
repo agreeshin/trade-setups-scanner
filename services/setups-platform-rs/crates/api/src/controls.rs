@@ -254,10 +254,10 @@ fn algorithm_dto(id: &str, stored: Option<Value>) -> Value {
         algorithm_registration(id).expect("registered algorithm identity");
     let mut params = if id == RESISTANCE_SHORT_ALGORITHM_ID {
         serde_json::to_value(ResistanceShortParams::default()).expect("typed native defaults")
-    } else if id == SPIKE_DROP_ALGORITHM_ID {
-        serde_json::to_value(SpikeDropParams::default()).unwrap_or(Value::Null)
     } else {
-        serde_json::to_value(SpikeParams::default()).unwrap_or(Value::Null)
+        let registration = setups_domain::parameter_metadata::numeric_parameters(id)
+            .expect("registered numeric algorithm parameters");
+        serde_json::to_value((registration.defaults)()).expect("typed numeric defaults")
     };
     if let Some(stored_params) = stored.as_ref().and_then(|value| value.get("params")) {
         if id == RESISTANCE_SHORT_ALGORITHM_ID {
@@ -1492,8 +1492,13 @@ mod tests {
 
     #[test]
     fn algorithm_dto_merges_stored_params_and_respects_enabled() {
-        for id in [SPIKE_ALGORITHM_ID, SPIKE_DROP_ALGORITHM_ID] {
-            assert_eq!(algorithm_dto(id, None)["studyDirections"], json!(["short", "long"]));
+        for (id, defaults) in [
+            (SPIKE_ALGORITHM_ID, json!(SpikeParams::default())),
+            (SPIKE_DROP_ALGORITHM_ID, json!(SpikeDropParams::default())),
+        ] {
+            let dto = algorithm_dto(id, None);
+            assert_eq!(dto["studyDirections"], json!(["short", "long"]));
+            assert_eq!(dto["params"], defaults);
         }
         let stored = json!({ "params": { "priceGrowthPct": "20" }, "enabled": false });
         let dto = algorithm_dto(SPIKE_ALGORITHM_ID, Some(stored));
