@@ -21,6 +21,7 @@ const CHECKPOINT_FORMAT: u16 = 1;
 const COMPACT_MAGIC: &[u8; 8] = b"RSDETCHK";
 const COMPACT_VERSION: u16 = 2;
 const COMPACT_VERSION_V3: u16 = 3;
+const ZSTD_MAGIC: &[u8; 8] = b"RSDETZ03";
 const COMPACT_HEADER: usize = 26;
 const COMPACT_DIGEST: usize = 32;
 const CONSUMER_DEFINITION: &str = "resistance_short/consumer-v1";
@@ -506,6 +507,24 @@ impl ResistanceShortDetector {
         self.encode_compact_with(self.core.encode_compact_checkpoint()?, COMPACT_VERSION_V3)
     }
 
+    /// Explicit lossless opt-in. The inner v3 snapshot retains its own digest
+    /// and size limit; an incompressible snapshot remains ordinary v3.
+    pub fn encode_compressed_checkpoint(&self) -> Result<Vec<u8>, ResistanceDetectorError> {
+        let raw = self.encode_compact_checkpoint_v3()?;
+        let mut bytes = vec![0; raw.len()];
+        let Some(capacity) = raw.len().checked_sub(16 + COMPACT_DIGEST) else { return Ok(raw); };
+        if capacity == 0 { return Ok(raw); }
+        let Some(n) = setups_indicators::compress_checkpoint(&raw, &mut bytes[16..16+capacity])
+            .map_err(|_| ResistanceDetectorError::InvalidCheckpoint)? else { return Ok(raw); };
+        bytes.truncate(16+n);
+        bytes[..8].copy_from_slice(ZSTD_MAGIC);
+        bytes[8..16].copy_from_slice(&(raw.len() as u64).to_le_bytes());
+        let digest = Sha256::digest(&bytes);
+        bytes.extend_from_slice(&digest);
+        bytes.shrink_to_fit();
+        Ok(bytes)
+    }
+
     fn encode_compact_with(&self, core: Vec<u8>, version: u16) -> Result<Vec<u8>, ResistanceDetectorError> {
         let consumer = self.consumer.encode_checkpoint()?;
         let size = COMPACT_HEADER.checked_add(core.len())
@@ -534,6 +553,28 @@ impl ResistanceShortDetector {
     ) -> Result<Self, ResistanceDetectorError> {
         if bytes.len() > MAX_CHECKPOINT_BYTES {
             return Err(ResistanceDetectorError::CheckpointTooLarge);
+        }
+        if bytes.starts_with(ZSTD_MAGIC) {
+            if bytes.len() <= 16 + COMPACT_DIGEST {
+                return Err(ResistanceDetectorError::InvalidCheckpoint);
+            }
+            let n = usize::try_from(u64::from_le_bytes(bytes[8..16].try_into().unwrap()))
+                .map_err(|_| ResistanceDetectorError::CheckpointTooLarge)?;
+            if n > MAX_CHECKPOINT_BYTES { return Err(ResistanceDetectorError::CheckpointTooLarge); }
+            if n < COMPACT_HEADER + COMPACT_DIGEST { return Err(ResistanceDetectorError::InvalidCheckpoint); }
+            let end = bytes.len() - COMPACT_DIGEST;
+            if Sha256::digest(&bytes[..end]).as_slice() != &bytes[end..] {
+                return Err(ResistanceDetectorError::ChecksumMismatch);
+            }
+            let mut raw = vec![0; n];
+            setups_indicators::decompress_checkpoint(&bytes[16..end], &mut raw)
+                .map_err(|_| ResistanceDetectorError::InvalidCheckpoint)?;
+            // Only the exact v3 representation may be wrapped; no recursion
+            // through attacker-controlled nested compressed envelopes.
+            if !raw.starts_with(COMPACT_MAGIC) || raw[8..10] != COMPACT_VERSION_V3.to_le_bytes() {
+                return Err(ResistanceDetectorError::IncompatibleCheckpoint);
+            }
+            return Self::from_checkpoint(&raw, identity, params, bootstrap, limits);
         }
         if bytes.starts_with(COMPACT_MAGIC) {
             if bytes.len() < COMPACT_HEADER + COMPACT_DIGEST {

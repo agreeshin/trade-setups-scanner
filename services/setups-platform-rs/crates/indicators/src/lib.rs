@@ -30,6 +30,7 @@ pub use resistance::{ResistancePreparedFrame, ResistanceFeatureQuery, Resistance
 pub use resistance::{ResistanceCompactRecording, ResistanceCompactSeal, ResistanceCompactReader, ResistanceCompactRecord};
 pub use resistance::{ResistanceArchiveBinding, ResistanceArchiveError, ResistanceArchiveLimits,
     ResistanceArchiveReader, ResistanceArchiveResource, ResistanceArchiveSeal, ResistanceArchiveWriter};
+pub use resistance::{compress_checkpoint, decompress_checkpoint};
 pub use rsi::{RsiFrame, RsiInput, RsiParams, RsiWilder};
 pub use timeframe::Timeframe;
 

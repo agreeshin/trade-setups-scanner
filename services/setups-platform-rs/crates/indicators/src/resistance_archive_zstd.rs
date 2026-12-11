@@ -114,6 +114,22 @@ pub(super) fn decompress(input: &[u8], output: &mut [u8]) -> Result<(), Resistan
     Ok(())
 }
 
+/// Checkpoint callers own the destination and its lifetime; the same static
+/// workspace and single-frame validation as the archive codec apply.
+pub fn compress_checkpoint(input: &[u8], output: &mut [u8]) -> Result<Option<usize>, ResistanceArchiveError> {
+    if input.is_empty() || input.len() > crate::MAX_CHECKPOINT_BYTES || output.len() > crate::MAX_CHECKPOINT_BYTES {
+        return Err(error("checkpoint codec size limit"));
+    }
+    compress(input, output)
+}
+
+pub fn decompress_checkpoint(input: &[u8], output: &mut [u8]) -> Result<(), ResistanceArchiveError> {
+    if input.is_empty() || output.is_empty() || input.len() > crate::MAX_CHECKPOINT_BYTES || output.len() > crate::MAX_CHECKPOINT_BYTES {
+        return Err(error("checkpoint codec size limit"));
+    }
+    decompress(input, output)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -186,6 +186,37 @@ fn compact_v3_restores_legacy_and_preserves_signal_cooldown_and_gap() {
 }
 
 #[test]
+fn compressed_checkpoint_preserves_v3_and_rejects_invalid_envelopes() {
+    let b = independent();
+    let mut original = detector(params(), b);
+    warm(&mut original);
+    let read = |bytes: &[u8]| ResistanceShortDetector::from_checkpoint(bytes, &identity(), params(), b, ResistanceLimits::default());
+    let raw = original.encode_compact_checkpoint_v3().unwrap();
+    let compressed = original.encode_compressed_checkpoint().unwrap();
+    assert!(compressed.starts_with(b"RSDETZ03"));
+    assert!(compressed.len() < raw.len());
+    let mut restored = read(&compressed).unwrap();
+    assert_eq!(restored.encode_compact_checkpoint_v3().unwrap(), raw);
+    for i in 44..65 {
+        let input = (i != 60).then(|| bar(i));
+        assert_eq!(restored.push(i*60,input,(i+1)*60).unwrap(), original.push(i*60,input,(i+1)*60).unwrap());
+        restored = read(&restored.encode_compressed_checkpoint().unwrap()).unwrap();
+        assert_eq!(restored.encode_compact_checkpoint_v3().unwrap(),original.encode_compact_checkpoint_v3().unwrap());
+    }
+    for end in [0,7,16,48,compressed.len()-1] { assert!(read(&compressed[..end]).is_err()); }
+    let mut bad = compressed.clone(); bad[17] ^= 1;
+    assert!(matches!(read(&bad), Err(ResistanceDetectorError::ChecksumMismatch)));
+    for size in [0, u64::MAX, raw.len() as u64 + 1] {
+        let mut bad = compressed.clone(); bad[8..16].copy_from_slice(&size.to_le_bytes());
+        let end = bad.len()-32; let digest=Sha256::digest(&bad[..end]); bad[end..].copy_from_slice(&digest);
+        assert!(read(&bad).is_err());
+    }
+    let mut trailing=compressed[..compressed.len()-32].to_vec();trailing.push(0);
+    let digest=Sha256::digest(&trailing);trailing.extend_from_slice(&digest);
+    assert!(read(&trailing).is_err());
+}
+
+#[test]
 fn compact_v3_dense_pivot_window_crosses_v2_limit() {
     let mut p = params();
     p.pivot.left_minutes = 10080;
@@ -196,6 +227,9 @@ fn compact_v3_dense_pivot_window_crosses_v2_limit() {
     assert!(matches!(original.encode_compact_checkpoint(), Err(ResistanceDetectorError::Core(ResistanceError::Indicator(Error::CheckpointTooLarge))) | Err(ResistanceDetectorError::CheckpointTooLarge)));
     let bytes = original.encode_compact_checkpoint_v3().unwrap();
     assert!(bytes.len() < 10 * 1024 * 1024);
+    let compressed = original.encode_compressed_checkpoint().unwrap();
+    let restored = ResistanceShortDetector::from_checkpoint(&compressed,&identity(),p.clone(),independent(),ResistanceLimits::default()).unwrap();
+    assert_eq!(restored.encode_compact_checkpoint_v3().unwrap(),bytes);
     let mut resumed = ResistanceShortDetector::from_checkpoint(&bytes,&identity(),p,independent(),ResistanceLimits::default()).unwrap();
     assert_eq!(resumed.encode_compact_checkpoint_v3().unwrap(),bytes);
     assert_eq!(resumed.push(24000*60,Some(input),24001*60).unwrap(),original.push(24000*60,Some(input),24001*60).unwrap());

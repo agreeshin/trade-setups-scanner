@@ -20,6 +20,7 @@ const IMBALANCE_TFS: [&str; 7] = ["15m", "30m", "1h", "2h", "4h", "1d", "1w"];
 #[path = "resistance_archive.rs"]
 mod archive;
 pub use archive::{
+    compress_checkpoint, decompress_checkpoint,
     ResistanceArchiveBinding, ResistanceArchiveError, ResistanceArchiveLimits,
     ResistanceArchiveReader, ResistanceArchiveResource, ResistanceArchiveSeal,
     ResistanceArchiveWriter,

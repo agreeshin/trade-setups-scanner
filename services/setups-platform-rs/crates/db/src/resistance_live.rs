@@ -139,6 +139,12 @@ impl PreparedState {
         let payload = detector.encode_compact_checkpoint_v3().map_err(Error::Detector)?;
         Self::capture_payload(owner_id, instrument_key, scope, detector, payload)
     }
+    pub fn capture_compressed(
+        owner_id: String, instrument_key: String, scope: Scope, detector: &ResistanceShortDetector,
+    ) -> Result<Self, Error> {
+        let payload = detector.encode_compressed_checkpoint().map_err(Error::Detector)?;
+        Self::capture_payload(owner_id, instrument_key, scope, detector, payload)
+    }
     fn capture_payload(
         owner_id: String,
         instrument_key: String,

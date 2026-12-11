@@ -17,6 +17,8 @@ use std::{
 #[path = "resistance_archive_zstd.rs"]
 mod zstd;
 
+pub use zstd::{compress_checkpoint, decompress_checkpoint};
+
 const FORMAT_VERSION: u16 = 4;
 const BINDING_BUDGET: usize = 4096;
 const LENGTH_BYTES: usize = 4;

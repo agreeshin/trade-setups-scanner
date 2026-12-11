@@ -505,6 +505,11 @@ impl Run {
     ) -> Result<Preparation, Error> {
         self.prepare_with_codec(source, cutoff, external_name, cancel, state::PreparedState::capture_compact_v3).await
     }
+    pub async fn prepare_compressed<S: VerifiedSource>(
+        self, source: &S, cutoff: i64, external_name: &str, cancel: Option<&CancelToken>,
+    ) -> Result<Preparation, Error> {
+        self.prepare_with_codec(source, cutoff, external_name, cancel, state::PreparedState::capture_compressed).await
+    }
     async fn prepare_with_codec<S: VerifiedSource>(
         self, source: &S, cutoff: i64, external_name: &str,
         cancel: Option<&CancelToken>,

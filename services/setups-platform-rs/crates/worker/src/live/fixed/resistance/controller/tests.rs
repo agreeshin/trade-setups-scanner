@@ -176,6 +176,7 @@ async fn pending_with_codec(
         1 => run.prepare(source, cutoff, "Native controller", None).await,
         2 => run.prepare_compact(source, cutoff, "Native controller", None).await,
         3 => run.prepare_compact_v3(source, cutoff, "Native controller", None).await,
+        4 => run.prepare_compressed(source, cutoff, "Native controller", None).await,
         _ => panic!("unexpected fixture codec"),
     };
     let Preparation::Page(prepared) = result.unwrap()
@@ -190,13 +191,13 @@ fn lost_ack(result: Result<(), sqlx::Error>) -> Result<(), sqlx::Error> {
     Err(sqlx::Error::Protocol("fixture_lost_commit_ack".into()))
 }
 
-async fn resident_lost_ack(pool: &PgPool, source: &Fixture, item: &CatalogInstrument, run: Run, predecessor: store::Record, mut reference: ResistanceShortDetector, origin: i64, v3: bool) {
-    let encode = if v3 { ResistanceShortDetector::encode_compact_checkpoint_v3 } else { ResistanceShortDetector::encode_compact_checkpoint };
+async fn resident_lost_ack(pool: &PgPool, source: &Fixture, item: &CatalogInstrument, run: Run, predecessor: store::Record, mut reference: ResistanceShortDetector, origin: i64, version: u16) {
+    let encode = match version { 4 => ResistanceShortDetector::encode_compressed_checkpoint, 3 => ResistanceShortDetector::encode_compact_checkpoint_v3, _ => ResistanceShortDetector::encode_compact_checkpoint };
     let reads=source.0.lock().unwrap().reads.len();
     source.append(85);
     let mut expected=Vec::new();
     for minute in 80..85 {let input=serde_json::from_value(json!({"high":"100","low":"100","close":"100"})).unwrap();if let Some(setup)=reference.push(origin+minute*60,Some(input),origin+85*60).unwrap().setup {expected.push(setup);}}
-    let page = if v3 { run.prepare_compact_v3(source,origin+85*60,"Native controller",None).await } else { run.prepare_compact(source,origin+85*60,"Native controller",None).await };
+    let page = match version { 4 => run.prepare_compressed(source,origin+85*60,"Native controller",None).await, 3 => run.prepare_compact_v3(source,origin+85*60,"Native controller",None).await, _ => run.prepare_compact(source,origin+85*60,"Native controller",None).await };
     let Preparation::Page(prepared)=page.unwrap() else {panic!("expected signal page")};
     assert_eq!(expected.len(),1);assert_eq!(prepared.setups(),expected);assert_eq!(prepared.state.bytes(),encode(&reference).unwrap());
     let proof=prepared.revalidate(source,None).await.unwrap();let before=counts(pool).await;
@@ -216,7 +217,7 @@ async fn resident_lost_ack(pool: &PgPool, source: &Fixture, item: &CatalogInstru
     let admission=super::super::Admission::from_snapshot_at(snapshot,item.id,instrument(item),loaded.admission.bootstrap.emission_floor(),loaded.admission.reconstruction_cutoff).unwrap();
     let run=Run::restore(admission,saved,serde_json::from_value(loaded.progress.clone().unwrap()).unwrap()).unwrap();
     source.append(86);let input=serde_json::from_value(json!({"high":"100","low":"100","close":"100"})).unwrap();let expected=reference.push(origin+85*60,Some(input),origin+86*60).unwrap();assert!(expected.setup.is_none());
-    let page = if v3 { run.prepare_compact_v3(source,origin+86*60,"Native controller",None).await } else { run.prepare_compact(source,origin+86*60,"Native controller",None).await };
+    let page = match version { 4 => run.prepare_compressed(source,origin+86*60,"Native controller",None).await, 3 => run.prepare_compact_v3(source,origin+86*60,"Native controller",None).await, _ => run.prepare_compact(source,origin+86*60,"Native controller",None).await };
     let Preparation::Page(next)=page.unwrap() else {panic!("expected cooldown page")};
     assert!(next.setups().is_empty());assert_eq!(next.state.bytes(),encode(&reference).unwrap());
     let proof=next.revalidate(source,None).await.unwrap();let mut tx=pool.begin().await.unwrap();let successor=next.persist_in(&mut tx,&proof,Default::default(),None).await.unwrap().unwrap();assert!(store::save_in(&mut tx,"bybit/linear/TEST",&loaded.stamp,&loaded.admission,next.identity(),&json!(successor)).await.unwrap());tx.commit().await.unwrap();
@@ -275,15 +276,20 @@ fn warmup_rotation_does_not_reuse_two_residents_with_three_runnable_instruments(
 
 #[tokio::test]
 async fn native_fixed_controller_durable_progress_fairness_restart_rollover_and_watermark() {
-    fixed_controller_fixture(false).await;
+    fixed_controller_fixture(2).await;
 }
 
 #[tokio::test]
 async fn fixed_controller_v3_signal_restart_and_atomic_outboxes() {
-    fixed_controller_fixture(true).await;
+    fixed_controller_fixture(3).await;
 }
 
-async fn fixed_controller_fixture(v3: bool) {
+#[tokio::test]
+async fn fixed_controller_compressed_signal_restart_and_atomic_outboxes() {
+    fixed_controller_fixture(4).await;
+}
+
+async fn fixed_controller_fixture(version: u16) {
     let url = std::env::var("TEST_DATABASE_URL").expect("isolated TEST_DATABASE_URL required");
     let options: PgConnectOptions = url.parse().unwrap();
     assert!(options.get_database().unwrap_or("").ends_with("_test"));
@@ -424,7 +430,6 @@ async fn fixed_controller_fixture(v3: bool) {
             if let Some(setup)=reference.push(origin+minute*60,Some(input),origin+80*60).unwrap().setup {expected.push(setup);}
         }
         assert_eq!(expected.len(),1,"short deterministic fixture must exercise nonempty publication");
-        let version = if v3 { 3 } else { 2 };
         let (compact_record,compact,proof)=pending_with_codec(&pool,&source,&instrument,origin+80*60,version).await;
         assert_eq!(compact_record.stamp,record.stamp);
         assert_eq!(compact.setups(),expected);
@@ -453,10 +458,10 @@ async fn fixed_controller_fixture(v3: bool) {
         assert_eq!(loaded.stamp.head,Some(committed.head.clone()));assert_eq!(loaded.progress,Some(serde_json::to_value(&committed).unwrap()));
         let saved=store::load_state(&pool,&loaded).await.unwrap().unwrap();
         assert_eq!(saved.head,committed.head);assert_eq!(saved.identity,predecessor.identity);
-        let expected_bytes = if v3 { reference.encode_compact_checkpoint_v3() } else { reference.encode_compact_checkpoint() }.unwrap();
+        let expected_bytes = match version { 4 => reference.encode_compressed_checkpoint(), 3 => reference.encode_compact_checkpoint_v3(), _ => reference.encode_compact_checkpoint() }.unwrap();
         assert_eq!(saved.payload,expected_bytes);
-        assert_eq!(&saved.payload[..8],b"RSDETCHK");assert_eq!(u16::from_le_bytes(saved.payload[8..10].try_into().unwrap()),version);
-        if lz4 {
+        if version == 4 { assert_eq!(&saved.payload[..8],b"RSDETZ03"); } else { assert_eq!(&saved.payload[..8],b"RSDETCHK");assert_eq!(u16::from_le_bytes(saved.payload[8..10].try_into().unwrap()),version); }
+        if lz4 && version != 4 {
             let method: Option<String> = sqlx::query_scalar("select pg_column_compression(payload) from resistance_live_states where id=$1")
                 .bind(saved.head.id).fetch_one(&pool).await.unwrap();
             assert_eq!(method.as_deref(), Some("lz4"));
@@ -472,7 +477,7 @@ async fn fixed_controller_fixture(v3: bool) {
         assert_eq!(counts(&pool).await,(before.0,before.1,before.2+1,before.3+1,before.4+1));
         assert_eq!(store::load(&pool,"bybit/linear/TEST").await.unwrap().unwrap().stamp,loaded.stamp);
         eprintln!("FIXED_COMPACT_CONTROLLER_ATOMIC format=1->{version} same_row=true sequence={}->{} cursor={} emitted=1 push_delta=1 telegram_delta=1 rollback_zero_delta=true stale_state_and_progress_fenced=true",predecessor.head.sequence,committed.head.sequence,committed.head.next_open_unix);
-        if v3 || std::env::var_os("FIXED_RESIDENT_LOST_ACK").is_some() {resident_lost_ack(&pool,&source,&instrument,restored,loaded,reference,origin,v3).await;}
+        if version >= 3 || std::env::var_os("FIXED_RESIDENT_LOST_ACK").is_some() {resident_lost_ack(&pool,&source,&instrument,restored,loaded,reference,origin,version).await;}
         assert_eq!(setups_db::settings_get(&pool,"live-checkpoint:1").await.unwrap(),Some(legacy));
         assert!(source.0.lock().unwrap().reads.len()<128);
     }).catch_unwind().await;
