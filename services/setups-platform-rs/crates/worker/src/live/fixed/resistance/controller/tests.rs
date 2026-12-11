@@ -235,6 +235,53 @@ async fn resident_lost_ack(pool: &PgPool, source: &Fixture, item: &CatalogInstru
     eprintln!("RESIDENT_LOST_ACK emitted=1 push_delta=1 telegram_delta=1 discarded_advanced_ram=true exact_successor=true revision_delta=1 fence_checked=true stale_rejected=true next_page_cooldown=true paged_reads=2");
 }
 
+#[test]
+fn warmup_rotation_does_not_reuse_two_residents_with_three_runnable_instruments() {
+    assert_eq!(WORKERS, 2);
+    let warmup = Ok(Step::Advanced {
+        caught_up: false,
+        head: state::Head {
+            id: 1,
+            identity_hash: String::new(),
+            sequence: 1,
+            next_open_unix: 60,
+            checksum: String::new(),
+        },
+        emitted: 0,
+        reconciled: false,
+    });
+    for (count, completion_order, expected_hits, expected_dispatches) in [
+        (2, [0, 1, 0, 1], 24, [13, 13, 0]),
+        (2, [1, 1, 0, 0], 24, [13, 13, 0]),
+        (3, [0, 1, 0, 1], 0, [9, 9, 8]),
+        (3, [1, 1, 0, 0], 0, [7, 7, 12]),
+    ] {
+        let mut schedule = Schedule::default();
+        schedule
+            .sync((1..=count).map(|id| item(id, &format!("TEST{id}"))).collect())
+            .unwrap();
+        let mut active: [i64; WORKERS] = std::array::from_fn(|_| schedule.take().unwrap().id);
+        let mut dispatches = [0; 3];
+        for id in active {
+            dispatches[id as usize - 1] += 1;
+        }
+        let mut hits = 0;
+        for slot in completion_order.into_iter().cycle().take(24) {
+            let finished = active[slot];
+            schedule.finish(finished, &warmup);
+            // The other slot still owns its detector. With two total seats,
+            // a miss must evict the just-finished detector before starting.
+            let next = schedule.take().unwrap().id;
+            assert_ne!(next, active[1 - slot]);
+            hits += usize::from(next == finished);
+            dispatches[next as usize - 1] += 1;
+            active[slot] = next;
+        }
+        assert_eq!(hits, expected_hits, "instruments={count}, order={completion_order:?}");
+        assert_eq!(dispatches, expected_dispatches, "instruments={count}, order={completion_order:?}");
+    }
+}
+
 #[tokio::test]
 async fn native_fixed_controller_durable_progress_fairness_restart_rollover_and_watermark() {
     let url = std::env::var("TEST_DATABASE_URL").expect("isolated TEST_DATABASE_URL required");
