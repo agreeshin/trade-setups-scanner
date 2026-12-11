@@ -207,30 +207,69 @@ async fn saved_btc_2938_short_spike_comparison() {
 
     // The old manual worker encoded v1 before it could save each page's progress.
     let limits = ResistanceReplayLimits::default();
-    let mut saved = None;
-    let mut processed = 0;
-    for _ in 0..10 {
-        let page = resistance_replay_page(ResistanceReplayOptions {
+    let prefix_options = || ResistanceReplayOptions {
             source: &input, identity: &id, params: params.clone(),
             bootstrap: ResistanceBootstrap::IndependentReplay { emission_floor: short_from },
             from_unix: short_from, to_unix: cutoff + 1, observation_cutoff: cutoff,
-            detector_limits: ResistanceLimits::default(), checkpoint: saved.as_ref(), cancel: None,
-        }, limits).await.unwrap_or_else(|error| panic!("v1 failed after {processed} minutes: {error}"));
-        assert_eq!(page.processed_minutes, 1_000);
-        assert_eq!(page.stop, ResistanceReplayStop::PageLimit);
-        processed += page.processed_minutes;
-        saved = Some(page.checkpoint);
+            detector_limits: ResistanceLimits::default(), checkpoint: None, cancel: None,
+    };
+    let mut pairs_us = Vec::new();
+    for (trial, durable_first) in [true, false, false, true].into_iter().enumerate() {
+        let mut saved = None;
+        let mut resident = None;
+        let mut durable_time = Duration::ZERO;
+        let mut resident_time = Duration::ZERO;
+        for processed in (0..10_000).step_by(1_000) {
+            let mut opts = prefix_options();
+            opts.checkpoint = saved.as_ref();
+            let resident_opts = prefix_options();
+            let resident_state = resident.take();
+            let durable_page = async {
+                let tick = std::time::Instant::now();
+                let result = resistance_replay_page(opts, limits).await;
+                (result, tick.elapsed())
+            };
+            let resident_page = async {
+                let tick = std::time::Instant::now();
+                let result = resistance_replay_page_resident(resident_opts, limits, resident_state).await;
+                (result, tick.elapsed())
+            };
+            let ((old, old_time), (new, new_time)) = if durable_first {
+                (durable_page.await, resident_page.await)
+            } else {
+                let new = resident_page.await;
+                (durable_page.await, new)
+            };
+            durable_time += old_time;
+            resident_time += new_time;
+            let old = old.unwrap_or_else(|error| panic!("v1 failed after {processed} minutes: {error}"));
+            let new = new.unwrap();
+            assert_eq!(old.processed_minutes, 1_000);
+            assert_eq!(new.processed_minutes, old.processed_minutes);
+            assert_eq!(old.stop, ResistanceReplayStop::PageLimit);
+            assert_eq!(new.stop, old.stop);
+            assert_eq!(new.source_cursor, old.source_cursor);
+            assert_eq!(new.readiness, old.readiness);
+            assert_eq!(new.gaps, old.gaps);
+            assert_eq!(new.setups, old.setups);
+            assert_eq!(new.evaluated_export_minutes, old.evaluated_export_minutes);
+            assert_eq!(new.unavailable_export_minutes, old.unavailable_export_minutes);
+            saved = Some(old.checkpoint);
+            resident = Some(new.checkpoint);
+        }
+        let last = saved.as_ref().unwrap();
+        assert_eq!(last.cursor.next_open_unix, start + 10_000 * 60);
+        assert!(&resident.unwrap().encode_checkpoint().unwrap() == last, "10k prefix checkpoint mismatch");
+        pairs_us.push((durable_time.as_micros(), resident_time.as_micros()));
+        if trial == 3 {
+            let mut opts = prefix_options();
+            opts.checkpoint = Some(last);
+            let rejected = resistance_replay_page(opts, limits).await;
+            assert!(matches!(rejected, Err(ResistanceReplayError::Detector(setups_detector::ResistanceDetectorError::CheckpointTooLarge))));
+            eprintln!("REPLAY_2938_BTC_MANUAL_V1 processed=10000 next_open={} checkpoint_bytes={} rejected_through=11000 error=CheckpointTooLarge resident_processed=130000", last.cursor.next_open_unix, last.detector.len());
+        }
     }
-    let last = saved.as_ref().unwrap();
-    assert_eq!(last.cursor.next_open_unix, start + i64::from(processed) * 60);
-    let rejected = resistance_replay_page(ResistanceReplayOptions {
-        source: &input, identity: &id, params: params.clone(),
-        bootstrap: ResistanceBootstrap::IndependentReplay { emission_floor: short_from },
-        from_unix: short_from, to_unix: cutoff + 1, observation_cutoff: cutoff,
-        detector_limits: ResistanceLimits::default(), checkpoint: Some(last), cancel: None,
-    }, limits).await;
-    assert!(matches!(rejected, Err(ResistanceReplayError::Detector(setups_detector::ResistanceDetectorError::CheckpointTooLarge))));
-    eprintln!("REPLAY_2938_BTC_MANUAL_V1 processed={processed} next_open={} checkpoint_bytes={} rejected_through={} error=CheckpointTooLarge resident_processed=130000", last.cursor.next_open_unix, last.detector.len(), processed + limits.source_page_bars);
+    eprintln!("REPLAY_2938_BTC_MANUAL_PREFIX bars=10000 v1_resident_pairs_us={pairs_us:?} checkpoint_equal=true");
 }
 
 #[tokio::test]
