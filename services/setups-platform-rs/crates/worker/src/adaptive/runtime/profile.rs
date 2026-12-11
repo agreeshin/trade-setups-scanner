@@ -1,6 +1,9 @@
 use super::*;
 use std::{collections::BTreeSet, sync::Arc};
-use setups_domain::{AdaptiveRecommendationSnapshot, parameter_metadata::numeric_parameters};
+use setups_domain::{
+    AdaptiveRecommendationSnapshot,
+    parameter_metadata::{AdaptiveLivePath, LIVE_ALGORITHMS, numeric_parameters},
+};
 use setups_optimizer::{StudyInstrument, StudyRequest};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -102,6 +105,8 @@ impl LiveProfile {
         };
         let expected:BTreeSet<_>=spec.instruments.iter().cloned().collect();
         if params.algorithm_id()!=slot.algorithm_id
+            || !LIVE_ALGORITHMS.iter().any(|entry| entry.algorithm_id == slot.algorithm_id
+                && matches!(entry.adaptive, AdaptiveLivePath::Numeric))
             || !numeric_parameters(&slot.algorithm_id).is_some_and(|registration|registration.version==spec.algorithm_version)
             || snapshot.provenance.algorithm_id!=slot.algorithm_id || snapshot.provenance.algorithm_version!=spec.algorithm_version
             || snapshot.provenance.from_unix!=spec.from_unix || snapshot.provenance.to_unix!=spec.to_unix
