@@ -43,6 +43,8 @@ struct Market {
     calls: AtomicUsize,
     mode: AtomicUsize,
     reads: AtomicUsize,
+    primary_pages: AtomicUsize,
+    primary_guards: AtomicUsize,
     failing_reads: AtomicUsize,
     repair_reads: AtomicUsize,
     first: Mutex<Option<i64>>,
@@ -79,6 +81,9 @@ async fn candles(
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
     let id = q["instrumentId"].parse::<i64>().unwrap();
+    if id == 7 {
+        m.primary_pages.fetch_add(1, Ordering::SeqCst);
+    }
     if id == 8 && m.failing_reads.fetch_add(1, Ordering::SeqCst) != 0 {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
@@ -124,6 +129,9 @@ async fn tail(State(m): State<Arc<Market>>, Json(q): Json<Value>) -> Response {
     };
     let instruments: Vec<_> = q["instrumentIds"].as_array().unwrap().iter().map(|id| {
         let id = id.as_i64().unwrap();
+        if id == 7 {
+            m.primary_guards.fetch_add(1, Ordering::SeqCst);
+        }
         let repaired = id == REPAIR_ID && m.repair_reads.load(Ordering::SeqCst) >= REPAIR_PAGE;
         json!({"instrumentId":id,"status":"known","earliestStoredOpenTimeUnix":earliest.map(|()| first_open(id)),
             "latestStoredOpenTimeUnix":END-60,"contiguousThroughOpenTimeUnix":from,"candles":[candle(id, from)],"missingRanges":[],
@@ -399,6 +407,8 @@ async fn native_replay_api_queue_full_prefix_cache_legacy_and_no_notifications()
             "divergence": {"length": 14, "maxLag": 3, "leftBars": 1, "rightBars": 1,
                            "maxDistance": 300, "minMultiplicity": 1}
         });
+        let guards_before = market.primary_guards.load(Ordering::SeqCst);
+        let pages_before = market.primary_pages.load(Ordering::SeqCst);
         let (status, preflight) = request(&app, "POST", "/v1/replay-preflight", wide.clone()).await;
         assert_eq!(status, StatusCode::OK, "{preflight}");
         assert_eq!(preflight["canRun"], true);
@@ -409,7 +419,7 @@ async fn native_replay_api_queue_full_prefix_cache_legacy_and_no_notifications()
         assert_eq!(late_preflight["coverage"]["signalPresentMinutes"], 8_763);
         let typed: setups_domain::ResistanceShortParams = serde_json::from_value(wide["params"].clone()).unwrap();
         assert_eq!(preflight["request"]["params"], json!(typed));
-        let reads_before = market.reads.load(Ordering::SeqCst);
+        let guards_after_preflight = market.primary_guards.load(Ordering::SeqCst);
         let (status, queued) = request(&app, "POST", "/v1/replay-runs", preflight["request"].clone()).await;
         assert_eq!(status, StatusCode::ACCEPTED, "{queued}");
         let children = queued["runs"].as_array().unwrap();
@@ -486,8 +496,11 @@ async fn native_replay_api_queue_full_prefix_cache_legacy_and_no_notifications()
         assert_eq!(summary["failedInstruments"], 2);
         assert_eq!(summary["cancelledInstruments"], 0);
         assert_eq!(summary["error"], "Инструментов с ошибкой: 2");
-        let reads = market.reads.load(Ordering::SeqCst) - reads_before;
-        assert!(reads >= 70);
+        let pages = market.primary_pages.load(Ordering::SeqCst) - pages_before;
+        let preflight_guards = guards_after_preflight - guards_before;
+        let queue_and_worker_guards = market.primary_guards.load(Ordering::SeqCst) - guards_after_preflight;
+        assert!(pages >= 70, "instrument must traverse the full input");
+        eprintln!("NATIVE_REPLAY_2938_SOURCE_HTTP pages={pages} preflight_guards={preflight_guards} queue_and_worker_guards={queue_and_worker_guards}");
         let no_notifications: (i64, i64, i64) = sqlx::query_as("select (select count(*) from live_setups),(select count(*) from adaptive_notification_outbox),(select count(*) from telegram_delivery_outbox)")
             .fetch_one(&pool).await.unwrap();
         assert_eq!(no_notifications, (0, 0, 0));
