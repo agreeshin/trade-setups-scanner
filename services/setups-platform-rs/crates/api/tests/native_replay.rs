@@ -571,6 +571,34 @@ async fn native_replay_api_queue_full_prefix_cache_legacy_and_no_notifications()
             assert_eq!(quality["evaluatedMinutes"], 23_795);
             assert_eq!(quality["unavailableMinutes"], 0);
             eprintln!("NATIVE_REPLAY_2938_SAVED_BTC processed=70000 warmup=46205 evaluated=23795 unavailable=0 setups={}", detail["total"]);
+
+            market.mode.store(1, Ordering::SeqCst);
+            let calls_before = market.calls.load(Ordering::SeqCst);
+            let (status, cached) = request(&app, "POST", "/v1/replay-preflight", preflight["request"].clone()).await;
+            assert_eq!(status, StatusCode::OK, "{cached}");
+            assert_eq!(cached["canRun"], true);
+            assert_eq!(cached["results"][0]["status"], "cached");
+            assert_eq!(&cached["results"][0]["quality"], quality);
+            assert_eq!(cached["request"], preflight["request"]);
+            let (status, queued_hit) = request(&app, "POST", "/v1/replay-runs", cached["request"].clone()).await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{queued_hit}");
+            let hit_id = queued_hit["runs"][0]["id"].as_i64().unwrap();
+            assert_ne!(hit_id, id);
+            let status = terminal(&pool, hit_id).await;
+            let (http_status, hit) = request(&app, "GET", &format!("/v1/replay-runs/{hit_id}?limit=1"), Value::Null).await;
+            assert_eq!(http_status, StatusCode::OK, "{hit}");
+            assert_eq!(status, "done", "{hit}");
+            assert_eq!(hit["run"]["cacheHit"], true);
+            assert_eq!(hit["run"]["qualitySourceRunId"], id);
+            assert!(cached["results"][0]["computedAt"].is_string());
+            assert_eq!(hit["run"]["qualityComputedAt"], cached["results"][0]["computedAt"]);
+            for field in ["quality", "params", "processedMinutes", "warmupMinutes", "error"] {
+                assert_eq!(hit["run"][field], run[field], "cached field {field}");
+            }
+            assert_eq!(hit["total"], detail["total"]);
+            assert_eq!(hit["setups"], detail["setups"]);
+            assert_eq!(market.calls.load(Ordering::SeqCst), calls_before, "cached BTC replay must not contact the source");
+            eprintln!("NATIVE_REPLAY_2938_SAVED_BTC_CACHE_HIT done=true source_requests=0 original_quality=true processed=70000 evaluated=23795");
         }
         let no_notifications: (i64, i64, i64) = sqlx::query_as("select (select count(*) from live_setups),(select count(*) from adaptive_notification_outbox),(select count(*) from telegram_delivery_outbox)")
             .fetch_one(&pool).await.unwrap();
