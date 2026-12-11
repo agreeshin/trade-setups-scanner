@@ -12,6 +12,7 @@ use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use setups_api::{
     SessionAuth,
+    batches::batches_router,
     replay::{ReplayState, replay_router},
 };
 use setups_db::{admission::ReplayAdmissionLimits, runs::resistance, settings_set};
@@ -38,13 +39,14 @@ struct Market {
     calls: AtomicUsize,
     mode: AtomicUsize,
     reads: AtomicUsize,
+    failing_reads: AtomicUsize,
     first: Mutex<Option<i64>>,
     block: AtomicBool,
     reached: Notify,
     release: Notify,
 }
-fn candle(open: i64) -> Value {
-    json!({"instrumentId":7,"source":"saved-fixture","openTimeUnix":open,"open":"100.00000001","high":if open==60 {"200.00000002"}else{"100.00000001"},"low":"100.00000001","close":"100.00000001","volume":"1","quoteTurnover":"100"})
+fn candle(id: i64, open: i64) -> Value {
+    json!({"instrumentId":id,"source":"saved-fixture","openTimeUnix":open,"open":"100.00000001","high":if open==60 {"200.00000002"}else{"100.00000001"},"low":"100.00000001","close":"100.00000001","volume":"1","quoteTurnover":"100"})
 }
 fn offline(m: &Market) -> bool {
     m.calls.fetch_add(1, Ordering::SeqCst);
@@ -54,13 +56,20 @@ async fn catalog(State(m): State<Arc<Market>>) -> Response {
     if offline(&m) {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
-    Json(json!({"instruments":[{"id":7,"exchange":"bybit","category":"linear","symbol":"TEST","status":"Trading"}]})).into_response()
+    Json(json!({"instruments":[
+        {"id":7,"exchange":"bybit","category":"linear","symbol":"TEST","status":"Trading"},
+        {"id":8,"exchange":"bybit","category":"linear","symbol":"TESTFAIL","status":"Trading"}
+    ]})).into_response()
 }
 async fn candles(
     State(m): State<Arc<Market>>,
     Query(q): Query<HashMap<String, String>>,
 ) -> Response {
     if offline(&m) {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
+    let id = q["instrumentId"].parse::<i64>().unwrap();
+    if id == 8 && m.failing_reads.fetch_add(1, Ordering::SeqCst) != 0 {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
     let from = q["fromUnix"].parse::<i64>().unwrap();
@@ -83,7 +92,7 @@ async fn candles(
     let values: Vec<_> = (begin..to.min(END))
         .step_by(60)
         .take(limit)
-        .map(candle)
+        .map(|open| candle(id, open))
         .collect();
     let last = values.last().and_then(|v| v["openTimeUnix"].as_i64());
     let next = last.filter(|last| last + 60 < to.min(END));
@@ -100,12 +109,17 @@ async fn tail(State(m): State<Arc<Market>>, Json(q): Json<Value>) -> Response {
     } else {
         Some(0)
     };
-    Json(json!({"checkedAt":"2026-12-04T00:00:00Z","instruments":[{"instrumentId":7,"status":"known","earliestStoredOpenTimeUnix":earliest,
-        "latestStoredOpenTimeUnix":END-60,"contiguousThroughOpenTimeUnix":from,"candles":[candle(from)],"missingRanges":[],
-        "readGuard":{"status":if unknown {"unknown"}else{"valid"},"token":{"epoch":"native-fixture","revision":"1"}}}]})).into_response()
+    let instruments: Vec<_> = q["instrumentIds"].as_array().unwrap().iter().map(|id| {
+        let id = id.as_i64().unwrap();
+        json!({"instrumentId":id,"status":"known","earliestStoredOpenTimeUnix":earliest,
+            "latestStoredOpenTimeUnix":END-60,"contiguousThroughOpenTimeUnix":from,"candles":[candle(id, from)],"missingRanges":[],
+            "readGuard":{"status":if unknown {"unknown"}else{"valid"},"token":{"epoch":"native-fixture","revision":"1"}}})
+    }).collect();
+    Json(json!({"checkedAt":"2026-12-04T00:00:00Z","instruments":instruments})).into_response()
 }
 async fn coverage(
     State(m): State<Arc<Market>>,
+    Path(id): Path<i64>,
     Query(q): Query<HashMap<String, String>>,
 ) -> Response {
     if offline(&m) {
@@ -114,7 +128,7 @@ async fn coverage(
     let from = q["fromUnix"].parse::<i64>().unwrap();
     let to = q["toUnix"].parse::<i64>().unwrap();
     let split = q["splitUnix"].parse::<i64>().unwrap();
-    Json(json!({"instrumentId":7,"fromUnix":from,"toUnix":to,"splitUnix":split,"expectedMinutes":(to-from)/60,"presentMinutes":(to-from)/60,
+    Json(json!({"instrumentId":id,"fromUnix":from,"toUnix":to,"splitUnix":split,"expectedMinutes":(to-from)/60,"presentMinutes":(to-from)/60,
         "missingMinutes":0,"verifiedMinutes":0,"warmupExpectedMinutes":(split-from)/60,"warmupPresentMinutes":(split-from)/60,
         "signalExpectedMinutes":(to-split)/60,"signalPresentMinutes":(to-split)/60,"gapCount":0,"gaps":[],"offset":0,"limit":50,"checkedAt":"2026-12-04T00:00:00Z"})).into_response()
 }
@@ -204,13 +218,14 @@ async fn native_replay_api_queue_full_prefix_cache_legacy_and_no_notifications()
         axum::serve(listener, md).await.unwrap();
     });
     let base = format!("http://{address}");
-    let app = replay_router(Arc::new(ReplayState {
+    let state = Arc::new(ReplayState {
         pool: pool.clone(),
         auth: Arc::new(SessionAuth::new(&[KEY.into()])),
         market_url: base.clone(),
         market_key: "fixture-market-key".into(),
         limits: ReplayAdmissionLimits::default(),
-    }));
+    });
+    let app = replay_router(state.clone()).merge(batches_router(state));
     let jobs = setups_worker::start_replay_jobs(
         pool.clone(),
         base.clone(),
@@ -350,8 +365,12 @@ async fn native_replay_api_queue_full_prefix_cache_legacy_and_no_notifications()
         eprintln!("NATIVE_REPLAY_ACCEPTED canonical_minutes=70000 setups={} queued_cancel=true running_cancel=true missing_origin_rejected_before_enqueue=true paged_metadata_no_archive=true source_changed_rejected_before_enqueue=true offline_cache_no_reads=true legacy_queue_done=true historical_notifications=0",page["total"]);
 
         // The small-pivot scenario above exercises behavior around emitted setups;
-        // this request instead crosses the old checkpoint limit with #2938 settings.
+        // this batch crosses the old checkpoint limit despite a sibling source failure.
         let mut wide = native(FROM, true);
+        wide["instruments"] = json!([
+            {"exchange":"bybit","category":"linear","symbol":"TESTFAIL"},
+            {"exchange":"bybit","category":"linear","symbol":"TEST"}
+        ]);
         wide["params"] = json!({
             "pivot": {"leftMinutes": 7200, "rightMinutes": 7200, "confirmationMinutes": 60},
             "minScore": 3, "approachDistancePct": 5, "cooldownMinutes": 60,
@@ -363,12 +382,19 @@ async fn native_replay_api_queue_full_prefix_cache_legacy_and_no_notifications()
         let (status, preflight) = request(&app, "POST", "/v1/replay-preflight", wide.clone()).await;
         assert_eq!(status, StatusCode::OK, "{preflight}");
         assert_eq!(preflight["canRun"], true);
+        assert_eq!(preflight["results"].as_array().unwrap().len(), 2);
         let typed: setups_domain::ResistanceShortParams = serde_json::from_value(wide["params"].clone()).unwrap();
         assert_eq!(preflight["request"]["params"], json!(typed));
         let reads_before = market.reads.load(Ordering::SeqCst);
         let (status, queued) = request(&app, "POST", "/v1/replay-runs", preflight["request"].clone()).await;
         assert_eq!(status, StatusCode::ACCEPTED, "{queued}");
-        let wide_id = queued["runs"][0]["id"].as_i64().unwrap();
+        let children = queued["runs"].as_array().unwrap();
+        assert_eq!(children.len(), 2);
+        let child_id = |symbol: &str| children.iter().find(|run| run["symbol"] == symbol).unwrap()["id"].as_i64().unwrap();
+        let wide_id = child_id("TEST");
+        let failed_id = child_id("TESTFAIL");
+        assert!(failed_id < wide_id, "the only worker must encounter the failure first");
+        assert_eq!(terminal(&pool, failed_id).await, "failed");
         let status = terminal(&pool, wide_id).await;
         let (http_status, detail) = request(&app, "GET", &format!("/v1/replay-runs/{wide_id}?limit=1"), Value::Null).await;
         assert_eq!(http_status, StatusCode::OK);
@@ -381,12 +407,35 @@ async fn native_replay_api_queue_full_prefix_cache_legacy_and_no_notifications()
         assert_eq!(detail["run"]["warmupMinutes"], FROM / 60 - 1);
         assert_eq!(detail["run"]["quality"]["source"]["canonicalStart"], 0);
         assert_eq!(detail["run"]["quality"]["complete"], true);
+        let (http_status, failed) = request(&app, "GET", &format!("/v1/replay-runs/{failed_id}?limit=1"), Value::Null).await;
+        assert_eq!(http_status, StatusCode::OK, "{failed}");
+        assert_eq!(failed["run"]["status"], "failed");
+        assert_eq!(failed["run"]["params"], json!(typed));
+        assert_eq!(failed["run"]["cacheHit"], false);
+        assert_eq!(failed["run"]["processedMinutes"], 1_000);
+        assert_eq!(failed["run"]["quality"]["complete"], false);
+        assert_eq!(failed["run"]["error"], r#"replay source error: resistance replay: Source("native_market_read_failed")"#);
+        assert_eq!(market.failing_reads.load(Ordering::SeqCst), 2);
+        let batch_ids: Vec<i32> = sqlx::query_scalar("select batch_id from replay_runs where id in ($1, $2)")
+            .bind(failed_id as i32).bind(wide_id as i32).fetch_all(&pool).await.unwrap();
+        assert_eq!(batch_ids.len(), 2);
+        assert_eq!(batch_ids[0], batch_ids[1]);
+        let (http_status, batch) = request(&app, "GET", &format!("/v1/replay-batches/{}", batch_ids[0]), Value::Null).await;
+        assert_eq!(http_status, StatusCode::OK, "{batch}");
+        let summary = &batch["run"];
+        assert_eq!(summary["status"], "done");
+        assert_eq!(summary["instrumentCount"], 2);
+        assert_eq!(summary["activeInstruments"], 0);
+        assert_eq!(summary["doneInstruments"], 1);
+        assert_eq!(summary["failedInstruments"], 1);
+        assert_eq!(summary["cancelledInstruments"], 0);
+        assert_eq!(summary["error"], "Инструментов с ошибкой: 1");
         let reads = market.reads.load(Ordering::SeqCst) - reads_before;
         assert!(reads >= 70);
         let no_notifications: (i64, i64, i64) = sqlx::query_as("select (select count(*) from live_setups),(select count(*) from adaptive_notification_outbox),(select count(*) from telegram_delivery_outbox)")
             .fetch_one(&pool).await.unwrap();
         assert_eq!(no_notifications, (0, 0, 0));
-        eprintln!("NATIVE_REPLAY_2938_ACCEPTED processed=70000 warmup={} source_reads={reads} setups={} notifications=0", detail["run"]["warmupMinutes"], detail["total"]);
+        eprintln!("NATIVE_REPLAY_2938_BATCH_ACCEPTED done=1 failed=1 active=0 cancelled=0 success_processed=70000 success_warmup={} failed_processed=1000 source_reads={reads} setups={} notifications=0", detail["run"]["warmupMinutes"], detail["total"]);
     }).catch_unwind().await;
     market.release.notify_waiters();
     jobs.stop().await;
