@@ -132,7 +132,8 @@ async fn fixed_restore_accepts_large_compact_without_v1_reencode_and_rejects_bad
     let tick=std::time::Instant::now();
     let run=Run::restore(admission(&snapshot,floor),saved(),progress.clone()).unwrap();
     eprintln!("FIXED_RESTORE_V2_REAL bars=20000 bytes={} restore_us={} cursor={} legacy_encode=CheckpointTooLarge",prepared.bytes().len(),tick.elapsed().as_micros(),run.cursor());
-    assert_eq!(run.cursor(),detector.next_open_at());assert_eq!(run.checkpoint,prepared.bytes());
+    assert_eq!(run.cursor(),detector.next_open_at());
+    assert!(matches!(run.checkpoint, RunCheckpoint::Restored(_)));
     let mut bad=saved();bad.identity.algorithm_version="wrong".into();
     assert!(matches!(Run::restore(admission(&snapshot,floor),bad,progress.clone()),Err(Error::Invalid("restore_cursor_or_codec"))));
     let mut bad=saved();bad.identity.codec_limits["max_retained_bytes"]=json!(1);
@@ -150,16 +151,13 @@ async fn fixed_restore_accepts_large_compact_without_v1_reencode_and_rejects_bad
     let mut bad=saved();bad.payload[30]^=1;
     assert!(Run::restore(admission(&snapshot,floor),bad,progress.clone()).is_err());
 
-    // Benchmark the replay entry only. Both branches start from the same
-    // durable bytes; the owned branch is a stand-in for moving the detector
-    // out of restore instead of dropping it and decoding the bytes again.
+    // Benchmark preparation after restore. The encoded branch recreates the
+    // former behavior by discarding the validated detector before replay.
     let feed = Source::new(rows[0].0);
     feed.0.lock().unwrap().bars = rows[20000..20010].iter().map(|row| {
         serde_json::from_value(json!({"openTimeUnix":row.0,"closeTimeUnix":row.0+60,
             "high":row.1,"low":row.2,"close":row.3})).unwrap()
     }).collect();
-    // After the first minute this is the warm path on both sides. That first
-    // minute is muted by the reconstruction floor and is not timed.
     let mut previous = saved();
     let mut progress = progress;
     for (n, row) in rows[20000..20010].iter().enumerate() {
@@ -170,47 +168,33 @@ async fn fixed_restore_accepts_large_compact_without_v1_reencode_and_rejects_bad
         let restore = || Run::restore(admission(&snapshot, floor), state::StoredState {
             identity: previous.identity.clone(), head: previous.head.clone(), payload: previous.payload.clone(),
         }, progress.clone()).unwrap();
-        let standard = restore();
-        let repeated = async {
+        let feed = &feed;
+        let prepare = |run: Run| async move {
             let tick = std::time::Instant::now();
-            let Preparation::Page(page) = standard.prepare_compact(&feed, cutoff, "Decode fixture", None).await.unwrap() else {
+            let Preparation::Page(page) = run.prepare_compact(feed, cutoff, "Decode fixture", None).await.unwrap() else {
                 panic!("expected a page")
             };
             (page, tick.elapsed().as_micros())
         };
-        let once = || async {
-            let run = restore();
-            let tick = std::time::Instant::now();
-            let owned = ResistanceShortDetector::from_checkpoint(
-                &run.checkpoint, &run.admission.identity, run.admission.params.clone(),
-                run.admission.bootstrap, Default::default(),
-            ).unwrap();
-            let decode_us = tick.elapsed().as_micros();
-            let tick = std::time::Instant::now();
-            let (fast, _, _) = resident_fixture_prepare(run, owned, &feed, cutoff).await;
-            (fast, decode_us, tick.elapsed().as_micros())
-        };
-        if n == 0 {
-            let (page, _) = repeated.await;
-            advance_decode_fixture(&page, &mut previous, &mut progress);
+        let mut repeated = restore();
+        repeated.checkpoint = RunCheckpoint::Encoded(previous.payload.clone());
+        let owned = restore();
+        let ((page, repeat_us), (fast, owned_us)) = if n % 2 == 0 {
+            (prepare(repeated).await, prepare(owned).await)
         } else {
-            let ((page, repeat_us), (fast, decode_us, owned_us)) = if n % 2 == 0 {
-                (repeated.await, once().await)
-            } else {
-                let fast = once().await;
-                (repeated.await, fast)
-            };
-            assert_eq!(page.range(), fast.range());
-            assert_eq!(page.setups(), fast.setups());
-            assert_eq!(page.setups(), expected.setup.as_slice());
-            assert_eq!(page.readiness, fast.readiness);
-            assert_eq!(page.stop, fast.stop);
-            assert_eq!(page.read_token, fast.read_token);
-            assert_eq!(page.state.bytes(), fast.state.bytes());
-            assert_eq!(page.state.bytes(), detector.encode_compact_checkpoint().unwrap());
-            eprintln!("FIXED_DECODE sample={n} decode_us={decode_us} repeat_us={repeat_us} owned_us={owned_us}");
-            advance_decode_fixture(&page, &mut previous, &mut progress);
-        }
+            let fast = prepare(owned).await;
+            (prepare(repeated).await, fast)
+        };
+        assert_eq!(page.range(), fast.range());
+        assert_eq!(page.setups(), fast.setups());
+        assert_eq!(page.setups(), expected.setup.as_slice());
+        assert_eq!(page.readiness, fast.readiness);
+        assert_eq!(page.stop, fast.stop);
+        assert_eq!(page.read_token, fast.read_token);
+        assert_eq!(page.state.bytes(), fast.state.bytes());
+        assert_eq!(page.state.bytes(), detector.encode_compact_checkpoint().unwrap());
+        eprintln!("FIXED_DECODE sample={n} repeat_us={repeat_us} owned_us={owned_us}");
+        advance_decode_fixture(&page, &mut previous, &mut progress);
     }
 }
 
@@ -317,8 +301,8 @@ async fn compact_lane(
     assert!(store::save_in(&mut tx,&key,&record.stamp,&record.admission,initial.identity(),&json!(progress)).await.unwrap());tx.commit().await.unwrap();
     record=store::load(pool,&key).await.unwrap().unwrap();
     let mut run=Run::restore(admission(),store::load_state(pool,&record).await.unwrap().unwrap(),serde_json::from_value(record.progress.clone().unwrap()).unwrap()).unwrap();
+    let mut resident=resident_mode.then(||ResistanceShortDetector::from_checkpoint(initial.bytes(),&run.admission.identity,run.admission.params.clone(),run.admission.bootstrap,Default::default()).unwrap());
     drop(initial);
-    let mut resident=resident_mode.then(||ResistanceShortDetector::from_checkpoint(&run.checkpoint,&run.admission.identity,run.admission.params.clone(),run.admission.bootstrap,Default::default()).unwrap());
     let mut peak_bytes=resident.as_ref().map_or(0,ResistanceShortDetector::retained_capacity_bytes);
     assert!(peak_bytes<=RESIDENT_BYTES_PER_LANE);
     let mut total_setups=0;
@@ -388,8 +372,8 @@ async fn compact_lane(
             accepted
         } else {Run::restore(admission(),saved,loaded_progress).unwrap()};
         let restore_us=tick.elapsed().as_micros();
-        assert_eq!(run.cursor(),reference.next_open_at());assert_eq!(run.checkpoint,expected_checkpoint);
-        eprintln!("TIMING_PAGE resident={} sample={} resistance_ns={} spike_ns={} prepare_us={} revalidate_us={} persist_commit_us={} db_load_us={} restore_or_accept_us={} bytes={} setups={}",resident_mode,n+1,resistance_ns,spike_ns,prepare_us,revalidate_us,persist_us,load_us,restore_us,run.checkpoint.len(),expected.setup.as_slice().len());
+        assert_eq!(run.cursor(),reference.next_open_at());
+        eprintln!("TIMING_PAGE resident={} sample={} resistance_ns={} spike_ns={} prepare_us={} revalidate_us={} persist_commit_us={} db_load_us={} restore_or_accept_us={} bytes={} setups={}",resident_mode,n+1,resistance_ns,spike_ns,prepare_us,revalidate_us,persist_us,load_us,restore_us,expected_checkpoint.len(),expected.setup.as_slice().len());
         if timing.is_some() {
             eprintln!("TIMING_WRITE lane={lane} sample={} capture_us={capture_us} begin_us={begin_us} state_us={state_us} progress_us={progress_us} commit_us={commit_us}",n+1);
         }
@@ -423,7 +407,8 @@ async fn compact_lane(
     }
     if std::env::var_os("FIXED_TOAST_PROBE").is_some() {
         assert!(timing.is_none());
-        probe_toast(pool, run.head.as_ref().unwrap(), &run.checkpoint).await;
+        let saved=store::load_state(pool,&record).await.unwrap().unwrap();
+        probe_toast(pool, &saved.head, &saved.payload).await;
     }
 }
 

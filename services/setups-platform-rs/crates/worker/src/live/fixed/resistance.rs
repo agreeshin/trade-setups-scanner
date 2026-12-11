@@ -388,9 +388,14 @@ pub struct Progress {
     pub read_token: TailReadToken,
 }
 
+enum RunCheckpoint {
+    Encoded(Vec<u8>),
+    Restored(ResistanceShortDetector),
+}
+
 pub struct Run {
     admission: Admission,
-    checkpoint: Vec<u8>,
+    checkpoint: RunCheckpoint,
     cursor: i64,
     head: Option<state::Head>,
     read_token: TailReadToken,
@@ -405,7 +410,7 @@ impl Run {
         )?;
         Ok(Self {
             cursor: detector.next_open_at(),
-            checkpoint: detector.encode_checkpoint()?,
+            checkpoint: RunCheckpoint::Encoded(detector.encode_checkpoint()?),
             head: None,
             read_token: token(&admission.identity.source.snapshot)?,
             admission,
@@ -463,7 +468,7 @@ impl Run {
         Ok(Self {
             admission,
             cursor: detector.next_open_at(),
-            checkpoint: saved.payload,
+            checkpoint: RunCheckpoint::Restored(detector),
             head: Some(saved.head),
             read_token: progress.read_token,
         })
@@ -525,40 +530,48 @@ impl Run {
         let end = target
             .checked_add(1)
             .ok_or(Error::Invalid("cutoff_overflow"))?;
-        let saved = ResistanceReplayCheckpoint {
-            version: 1,
+        let cursor = ResistanceReplayCursor { next_open_unix: self.cursor };
+        let options = ResistanceReplayOptions {
+            source,
+            identity: &self.admission.identity,
+            params: self.admission.params.clone(),
+            bootstrap: self.admission.bootstrap,
             from_unix: export_from,
             to_unix: end,
             observation_cutoff: target,
-            cursor: ResistanceReplayCursor {
-                next_open_unix: self.cursor,
-            },
-            detector: self.checkpoint,
+            detector_limits: Default::default(),
+            checkpoint: None,
+            cancel,
         };
-        let page = setups_replay::resistance_replay_page_resident(
-            ResistanceReplayOptions {
-                source,
-                identity: &self.admission.identity,
-                params: self.admission.params.clone(),
-                bootstrap: self.admission.bootstrap,
-                from_unix: export_from,
-                to_unix: end,
-                observation_cutoff: target,
-                detector_limits: Default::default(),
-                checkpoint: Some(&saved),
-                cancel,
-            },
-            ResistanceReplayLimits {
-                max_minutes: 1000,
-                source_page_bars: 1000,
-                max_setups: 32,
-                max_output_bytes: 128 * 1024,
-                source_timeout: Duration::from_secs(2),
-            },
-            None,
-        )
-        .await?;
-        drop(saved);
+        let limits = ResistanceReplayLimits {
+            max_minutes: 1000,
+            source_page_bars: 1000,
+            max_setups: 32,
+            max_output_bytes: 128 * 1024,
+            source_timeout: Duration::from_secs(2),
+        };
+        let page = match self.checkpoint {
+            RunCheckpoint::Restored(detector) => {
+                setups_replay::resistance_replay_page_owned(options, limits, detector, cursor)
+                    .await?
+            }
+            RunCheckpoint::Encoded(detector) => {
+                let saved = ResistanceReplayCheckpoint {
+                    version: 1,
+                    from_unix: export_from,
+                    to_unix: end,
+                    observation_cutoff: target,
+                    cursor,
+                    detector,
+                };
+                setups_replay::resistance_replay_page_resident(
+                    ResistanceReplayOptions { checkpoint: Some(&saved), ..options },
+                    limits,
+                    None,
+                )
+                .await?
+            }
+        };
         cancelled(cancel)?;
         if page.stop == ResistanceReplayStop::Cancelled {
             return Err(Error::Cancelled);
@@ -752,7 +765,7 @@ impl Prepared {
         }
         Ok(Run {
             admission: self.admission,
-            checkpoint: self.state.bytes().to_vec(),
+            checkpoint: RunCheckpoint::Encoded(self.state.bytes().to_vec()),
             cursor: self.to,
             head: Some(progress.head),
             read_token: progress.read_token,
