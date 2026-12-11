@@ -696,6 +696,64 @@ async fn native_replay_api_queue_full_prefix_cache_legacy_and_no_notifications()
         assert_eq!(cancelled_after_retry, after);
         eprintln!("NATIVE_REPLAY_2938_RETRY_AFTER_CANCEL processed=70000 reads=70 starts_at_origin=true original_unchanged=true cache_from_retry=true");
 
+        // A distinct export range forces a cold run without evicting the retry result.
+        let mut pause_request = native(wide_from + 60, true);
+        pause_request["params"] = params_2938();
+        pause_request["instruments"][0]["symbol"] = json!("TESTCANCEL");
+        market.block_cancel_page.store(true, Ordering::SeqCst);
+        let reads_before = market.reads.load(Ordering::SeqCst);
+        let (status, queued) = request(&app, "POST", "/v1/replay-runs", pause_request).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{queued}");
+        let pause_id = queued["runs"][0]["id"].as_i64().unwrap();
+        assert_eq!(queued["runs"][0]["cacheHit"], false);
+        let pause_path = format!("/v1/replay-runs/{pause_id}");
+        tokio::time::timeout(Duration::from_secs(10), market.reached.notified()).await.unwrap();
+        let (status, before) = request(&app, "GET", &pause_path, Value::Null).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(before["run"]["processedMinutes"], CANCEL_PREFIX_MINUTES);
+        let (status, paused) = request(&app, "PUT", "/v1/settings/replay", json!({"paused":true})).await;
+        assert_eq!((status, paused), (StatusCode::OK, json!({"paused":true})));
+        let (status, paused) = request(&app, "GET", "/v1/settings/replay", Value::Null).await;
+        assert_eq!((status, paused), (StatusCode::OK, json!({"paused":true})));
+        market.release.notify_one();
+        let paused_run = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let (status, detail) = request(&app, "GET", &pause_path, Value::Null).await;
+                assert_eq!(status, StatusCode::OK);
+                assert_eq!(detail["run"]["status"], "running");
+                if detail["run"]["processedMinutes"] == CANCEL_PREFIX_MINUTES + 1_000 { break detail; }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }).await.unwrap();
+        assert_eq!(paused_run["run"]["warmupMinutes"], 13_000);
+        assert_eq!(paused_run["run"]["quality"]["complete"], false);
+        let calls_at_pause = market.calls.load(Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(650)).await;
+        let (status, still_paused) = request(&app, "GET", &pause_path, Value::Null).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(still_paused, paused_run);
+        assert_eq!(market.reads.load(Ordering::SeqCst) - reads_before, 13);
+        assert_eq!(market.calls.load(Ordering::SeqCst), calls_at_pause);
+        let cached: bool = sqlx::query_scalar("select exists(select 1 from replay_cache where quality_source_run_id=$1)")
+            .bind(pause_id as i32).fetch_one(&pool).await.unwrap();
+        assert!(!cached);
+        let (status, resumed) = request(&app, "PUT", "/v1/settings/replay", json!({"paused":false})).await;
+        assert_eq!((status, resumed), (StatusCode::OK, json!({"paused":false})));
+        assert_eq!(terminal(&pool, pause_id).await, "done");
+        let (status, resumed) = request(&app, "GET", &pause_path, Value::Null).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(resumed["run"]["id"], pause_id);
+        assert_eq!(resumed["run"]["processedMinutes"], 70_000);
+        assert_eq!(resumed["run"]["warmupMinutes"], 46_206);
+        assert_eq!(resumed["run"]["quality"]["evaluatedMinutes"], 23_794);
+        assert_eq!(resumed["run"]["quality"]["unavailableMinutes"], 0);
+        assert_eq!(resumed["run"]["quality"]["complete"], true);
+        assert!(resumed["run"]["error"].is_null());
+        assert_eq!(resumed["run"]["cacheHit"], false);
+        assert_eq!(resumed["run"]["qualitySourceRunId"], pause_id);
+        assert_eq!(market.reads.load(Ordering::SeqCst) - reads_before, 70);
+        eprintln!("NATIVE_REPLAY_2938_PAUSE_RESUME paused_processed=13000 stable_ms=650 paused_reads=13 done_processed=70000 reads=70 same_run=true");
+
         jobs.take().unwrap().stop().await;
         jobs = Some(setups_worker::start_replay_jobs(
             pool.clone(), base.clone(), "fixture-market-key".into(), 2, Duration::from_millis(10),
