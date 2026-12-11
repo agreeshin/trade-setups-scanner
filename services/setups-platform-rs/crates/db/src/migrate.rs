@@ -35,6 +35,7 @@ const NATIVE_STOPPED_SEALER: &str = "0040_native_stopped_sealer.sql";
 const NATIVE_HOT_COMMIT_IDENTITY: &str = "0041_native_hot_commit_identity.sql";
 const RESISTANCE_CONTINUOUS_ORIGINAL: &str = "0042_resistance_continuous_original.sql";
 const STUDY_ACTUAL_NATIVE_DISABLED: &str = "0043_study_actual_native_disabled.sql";
+const REPLAY_QUEUE_INDEXES: &str = "0044_replay_queue_indexes.sql";
 #[cfg(test)]
 #[path = "native_hot_schema_tests.rs"]
 mod native_hot_schema_tests;
@@ -73,6 +74,7 @@ const MIGRATIONS: &[&str] = &[
     NATIVE_HOT_COMMIT_IDENTITY,
     RESISTANCE_CONTINUOUS_ORIGINAL,
     STUDY_ACTUAL_NATIVE_DISABLED,
+    REPLAY_QUEUE_INDEXES,
 ];
 
 fn migration_source(name: &str) -> &'static str {
@@ -117,6 +119,7 @@ fn migration_source(name: &str) -> &'static str {
         NATIVE_HOT_COMMIT_IDENTITY => include_str!("../migrations/0041_native_hot_commit_identity.sql"),
         RESISTANCE_CONTINUOUS_ORIGINAL => include_str!("../migrations/0042_resistance_continuous_original.sql"),
         STUDY_ACTUAL_NATIVE_DISABLED => include_str!("../migrations/0043_study_actual_native_disabled.sql"),
+        REPLAY_QUEUE_INDEXES => include_str!("../migrations/0044_replay_queue_indexes.sql"),
         other => unreachable!("unknown migration {other}"),
     }
 }
@@ -237,6 +240,7 @@ mod tests {
                 NATIVE_HOT_COMMIT_IDENTITY,
                 RESISTANCE_CONTINUOUS_ORIGINAL,
                 STUDY_ACTUAL_NATIVE_DISABLED,
+                REPLAY_QUEUE_INDEXES,
             ]
         );
         let source = migration_source(RUN_NAMES);
@@ -304,6 +308,71 @@ mod tests {
         assert!(source.contains("ADD COLUMN native_activation jsonb"));
         assert!(source.contains("adaptive_profiles_native_activation_v1"));
         assert!(!source.contains("UPDATE "));assert!(!source.contains("INSERT "));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires explicit local TEST_DATABASE_URL ending _test with CREATEDB"]
+    async fn replay_queue_indexes_upgrade_preserves_history() {
+        use sqlx::Connection as _;
+        let options: sqlx::postgres::PgConnectOptions = std::env::var("TEST_DATABASE_URL")
+            .expect("explicit isolated TEST_DATABASE_URL")
+            .parse().unwrap();
+        assert!(options.get_database().unwrap().ends_with("_test"));
+        assert!(matches!(options.get_host(), "localhost" | "127.0.0.1" | "::1"));
+        let name = format!("replay_queue_upgrade_{}_test", std::process::id());
+        let mut admin = sqlx::PgConnection::connect_with(&options).await.unwrap();
+        sqlx::query(&format!("create database {name}"))
+            .execute(&mut admin).await.unwrap();
+        let pool = sqlx::postgres::PgPoolOptions::new().max_connections(2)
+            .connect_with(options.database(&name)).await.unwrap();
+        let baseline = migration_source(BASELINE).lines()
+            .filter(|line| !line.starts_with('\\') && !line.starts_with("SET transaction_timeout"))
+            .collect::<Vec<_>>().join("\n");
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::raw_sql(&format!("{baseline}\nset search_path=public;create table kysely_migration(name varchar(255) primary key,timestamp varchar(255) not null);"))
+            .execute(&mut *tx).await.unwrap();
+        for migration in &MIGRATIONS[..MIGRATIONS.len() - 1] {
+            if *migration != BASELINE {
+                sqlx::raw_sql(migration_source(migration)).execute(&mut *tx).await.unwrap();
+            }
+            sqlx::query("insert into kysely_migration values($1,'prefix-fixture')")
+                .bind(migration).execute(&mut *tx).await.unwrap();
+        }
+        sqlx::query("insert into replay_runs(exchange_code,category,symbol,from_ts,to_ts,algorithm_id,algorithm_version,params,status,origin,error,processed_minutes) select 'bybit','linear','FIXTURE',to_timestamp(1754006400),to_timestamp(1758206400),'resistance_short','fixture','{}'::jsonb,status,origin,case when status='failed' then 'original error' end,10000 from (values ('done','manual'),('failed','manual'),('running','manual'),('cancel_requested','manual'),('queued','manual'),('queued','manual'),('running','continuous'),('queued','study_actual')) as fixture(status,origin)")
+            .execute(&mut *tx).await.unwrap();
+        tx.commit().await.unwrap();
+        let snapshot = || async {
+            sqlx::query_scalar::<_, serde_json::Value>("select jsonb_agg(to_jsonb(r) order by id) from replay_runs r")
+                .fetch_one(&pool).await.unwrap()
+        };
+        let before = snapshot().await;
+        let history: Vec<(String,String)> = sqlx::query_as("select name,timestamp from kysely_migration order by name")
+            .fetch_all(&pool).await.unwrap();
+        assert_eq!(history.last().unwrap().0, STUDY_ACTUAL_NATIVE_DISABLED);
+        assert_eq!(ensure_migrations(&pool).await.unwrap(), format!("1 applied, {} up to date", MIGRATIONS.len()-1));
+        let indexes: Vec<(String, bool, bool)> = sqlx::query_as("select indexrelid::regclass::text,indisvalid,indisready from pg_index where indrelid='replay_runs'::regclass and indexrelid::regclass::text in ('replay_runs_manual_active','replay_runs_manual_queued') order by 1")
+            .fetch_all(&pool).await.unwrap();
+        assert_eq!(indexes, vec![("replay_runs_manual_active".into(),true,true),("replay_runs_manual_queued".into(),true,true)]);
+        assert_eq!(snapshot().await, before);
+        let active: i64 = sqlx::query_scalar("select (select count(*) from replay_runs where origin='manual' and status in ('running','cancel_requested'))+(select count(*) from study_actualizations where status='running')")
+            .fetch_one(&pool).await.unwrap();
+        assert_eq!(active,2);
+        let mut locked = pool.begin().await.unwrap();
+        let first: i32 = sqlx::query_scalar("select id from replay_runs where origin='manual' and status='queued' order by id for update skip locked limit 1")
+            .fetch_one(&mut *locked).await.unwrap();
+        let second: i32 = sqlx::query_scalar("select id from replay_runs where origin='manual' and status='queued' order by id for update skip locked limit 1")
+            .fetch_one(&pool).await.unwrap();
+        assert_eq!((first,second),(5,6));
+        locked.rollback().await.unwrap();
+        assert_eq!(ensure_migrations(&pool).await.unwrap(), format!("0 applied, {} up to date", MIGRATIONS.len()));
+        let after: Vec<(String,String)> = sqlx::query_as("select name,timestamp from kysely_migration order by name")
+            .fetch_all(&pool).await.unwrap();
+        assert_eq!(&after[..history.len()], &history);
+        assert_eq!(after.last().unwrap().0, REPLAY_QUEUE_INDEXES);
+        assert_eq!(snapshot().await, before);
+        pool.close().await;
+        sqlx::query(&format!("drop database {name} with (force)"))
+            .execute(&mut admin).await.unwrap();
     }
 
     #[tokio::test]
