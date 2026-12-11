@@ -34,6 +34,7 @@ beforeEach(() => {
     if (path === "/v1/settings/ui") data = { value: {} };
     if (path.startsWith("/v1/optimization-studies/actual/continuous?")) data = actualContinuousFixture(new URL(path, "http://localhost").searchParams.get("algorithmId")!);
     if (path === "/v1/algorithms") data = { algorithms: [{
+      studyDirections: ["short", "long"],
       id: "price_volume_spike", name: "Рост цены и объёма", version: "1", description: "Общие настройки", enabled: true,
       params: { priceGrowthPct: "12" },
       fields: [{ key: "priceGrowthPct", label: "Рост цены", type: "decimal", min: 0, max: 100, unit: "%" }],

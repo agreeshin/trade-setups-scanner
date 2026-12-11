@@ -8,6 +8,7 @@ import { restoreDomains } from "./optimization-form";
 import { applyOptimizationDraftScope, createOptimizationDraft, restoreOptimizationDraft } from "./optimization-draft";
 
 const algorithm: Algorithm = {
+  studyDirections: ["short", "long"],
   id: "unknown", version: "1", enabled: true, name: "Unknown", description: "",
   params: { addedDecimal: "0.25", addedInteger: 2, opaqueFixed: "retained" },
   fields: [
@@ -230,8 +231,9 @@ describe("resistance metadata and shared draft", () => {
     expect(restored.shared.algorithmDomains).toEqual(restoredValues);
     expect(restored.shared.algorithmDomains["divergence.length"]!.search).toBe(true);
     expect(JSON.parse(restored.shared.algorithmDomains.divergenceTimeframes!.values)).toEqual([["1h"], ["2m", "1M"], ["1h", "4h"]]);
-    expect(applyOptimizationDraftScope(scope, restored, "continuous", resistanceAlgorithm.id)).toMatchObject({ direction: "short", setupMaturity: "0" });
-    expect(applyOptimizationDraftScope(scope, restored, "manual", "other_algorithm")).toMatchObject({ direction: "long", minSetupsPerDay: "0.6" });
+    expect(applyOptimizationDraftScope(scope, restored, "continuous", resistanceAlgorithm.studyDirections)).toMatchObject({ direction: "short", setupMaturity: "0" });
+    expect(applyOptimizationDraftScope(scope, restored, "manual", resistanceAlgorithm.studyDirections)).toMatchObject({ direction: "short", minSetupsPerDay: "0.6" });
+    expect(applyOptimizationDraftScope(scope, restored, "manual", algorithm.studyDirections)).toMatchObject({ direction: "long", minSetupsPerDay: "0.6" });
   });
   it("rejects LONG in both builders without adding an algorithm allowlist or locking older algorithms", () => {
     expect(() => buildOptimizationSpec(resistanceAlgorithm, { ...scope, direction: "long" }, catalog, domains(), analytics())).toThrow("только SHORT");

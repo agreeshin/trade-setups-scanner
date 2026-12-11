@@ -10,6 +10,7 @@ import { resistanceAlgorithm } from "../../test/resistance-algorithm-fixture";
 import { algorithmParameterDisplayLabel, algorithmParameterLabel, getParameter, parameterText, parseParameter } from "../lib/algorithm-parameters";
 
 const algorithm: Algorithm = {
+  studyDirections: ["short", "long"],
   id: "future_algorithm", name: "Новый алгоритм", version: "2.0", description: "Metadata driven", enabled: true,
   params: { futureThreshold: "2.5", futureWindow: 3 },
   fields: [
@@ -29,9 +30,9 @@ const sharedFields: Algorithm["fields"] = [
   { key: "requiredRecentMinutes", label: "Последних минут без пропусков", type: "integer", min: 0, max: 10080, unit: "мин" },
 ];
 const metadataAlgorithms: Algorithm[] = [
-  { id: "price_volume_spike", name: "Рост цены и объёма", version: "1.1.1", description: "Рост", enabled: true,
+  { id: "price_volume_spike", name: "Рост цены и объёма", version: "1.1.1", description: "Рост", enabled: true, studyDirections: ["short", "long"],
     params: { priceGrowthPct: "12", ...sharedParams }, fields: [{ key: "priceGrowthPct", label: "Рост цены", type: "decimal", min: 0, max: 100, unit: "%", optimization: { enabledByDefault: true, values: ["6", "12"] } }, ...sharedFields] },
-  { id: "price_drop_volume_spike", name: "Падение цены и всплеск оборота", version: "1.1.1", description: "Падение", enabled: true,
+  { id: "price_drop_volume_spike", name: "Падение цены и всплеск оборота", version: "1.1.1", description: "Падение", enabled: true, studyDirections: ["short", "long"],
     params: { priceDropPct: "12", ...sharedParams, metadataOnlyWindow: 7 }, fields: [...sharedFields].reverse().concat([
       { key: "priceDropPct", label: "Падение цены", type: "decimal", min: 0, max: 100, unit: "%", optimization: { enabledByDefault: true, values: ["6", "12"] } },
       { key: "metadataOnlyWindow", label: "Дополнительное окно", type: "integer", min: 5, max: 20, unit: "мин" },

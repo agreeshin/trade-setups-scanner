@@ -4,12 +4,15 @@ import type { AdaptiveRecommendation } from "../lib/setup-recommendation";
 import type { SetupTradeOutcome } from "../lib/setup-outcomes-api";
 import type { AlgorithmParams, ParameterField } from "../lib/algorithm-parameters";
 
+export type StudyDirection = "short" | "long";
+
 export interface Algorithm {
   id: string;
   name: string;
   externalName?: string;
   version: string;
   description: string;
+  studyDirections: readonly [StudyDirection, ...StudyDirection[]];
   enabled: boolean;
   params: AlgorithmParams;
   fields: ParameterField[];

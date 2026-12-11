@@ -46,6 +46,7 @@ struct AlgorithmRegistration {
     version: &'static str,
     name: &'static str,
     description: &'static str,
+    study_directions: &'static [setups_domain::RecommendationDirection],
     manual_study: ManualStudyFormat,
     numeric_module: Option<ManualNumericModule>,
     replay: Option<crate::replay::ReplayAdapter>,
@@ -53,11 +54,17 @@ struct AlgorithmRegistration {
     manual_executor: crate::optimization::manual_runtime::ManualExecutor,
 }
 
+const BOTH_STUDY_DIRECTIONS: &[setups_domain::RecommendationDirection] = &[
+    setups_domain::RecommendationDirection::Short,
+    setups_domain::RecommendationDirection::Long,
+];
+
 const ALGORITHMS: &[AlgorithmRegistration] = &[
     AlgorithmRegistration {
         id: SPIKE_ALGORITHM_ID,
         version: setups_domain::parameter_metadata::SPIKE_PARAMETERS.version,
         name: "Всплеск цены и оборота",
+        study_directions: BOTH_STUDY_DIRECTIONS,
         description: "Нейтральный WATCH: рост цены и оборот выше короткой или длинной базы. Общая конфигурация для истории и live.",
         manual_study: ManualStudyFormat::Numeric,
         numeric_module: Some(ManualNumericModule::SPIKE),
@@ -69,6 +76,7 @@ const ALGORITHMS: &[AlgorithmRegistration] = &[
         id: SPIKE_DROP_ALGORITHM_ID,
         version: setups_domain::parameter_metadata::SPIKE_DROP_PARAMETERS.version,
         name: "Падение цены и всплеск оборота",
+        study_directions: BOTH_STUDY_DIRECTIONS,
         description: "Нейтральный WATCH: падение цены и оборот выше короткой или длинной базы. Общая конфигурация для истории и live.",
         manual_study: ManualStudyFormat::Numeric,
         numeric_module: Some(ManualNumericModule::SPIKE_DROP),
@@ -80,6 +88,7 @@ const ALGORITHMS: &[AlgorithmRegistration] = &[
         id: RESISTANCE_SHORT_ALGORITHM_ID,
         version: RESISTANCE_SHORT_ALGORITHM_VERSION,
         name: "Подход к сопротивлению",
+        study_directions: &[setups_domain::RecommendationDirection::Short],
         description: "Причинный SHORT у сопротивления: канонические закрытые high/low/close, общий расчёт для истории и live.",
         manual_study: ManualStudyFormat::ResistanceV1,
         numeric_module: None,
@@ -95,6 +104,7 @@ fn algorithm_registration(id: &str) -> Option<&'static AlgorithmRegistration> {
         id: "manual-dispatch-fixture",
         version: SPIKE_ALGORITHM_VERSION,
         name: "Manual dispatch fixture",
+        study_directions: BOTH_STUDY_DIRECTIONS,
         description: "Exercises both runtime operations without a database",
         manual_study: ManualStudyFormat::Numeric,
         numeric_module: Some(ManualNumericModule {
@@ -111,6 +121,7 @@ fn algorithm_registration(id: &str) -> Option<&'static AlgorithmRegistration> {
         id: "manual-numeric-fixture",
         version: "1",
         name: "Manual numeric fixture",
+        study_directions: BOTH_STUDY_DIRECTIONS,
         description: "Exercises the real numeric executor",
         replay: None,
         continuous: None,
@@ -239,7 +250,7 @@ pub fn optimization_descriptors(
 }
 
 fn algorithm_dto(id: &str, stored: Option<Value>) -> Value {
-    let &AlgorithmRegistration { name, version, description, .. } =
+    let &AlgorithmRegistration { name, version, description, study_directions, .. } =
         algorithm_registration(id).expect("registered algorithm identity");
     let mut params = if id == RESISTANCE_SHORT_ALGORITHM_ID {
         serde_json::to_value(ResistanceShortParams::default()).expect("typed native defaults")
@@ -287,6 +298,7 @@ fn algorithm_dto(id: &str, stored: Option<Value>) -> Value {
         "externalName": external_name,
         "version": version,
         "description": description,
+        "studyDirections": study_directions,
         "params": params,
         "enabled": enabled,
         "fields": algorithm_fields(id),
@@ -1480,6 +1492,9 @@ mod tests {
 
     #[test]
     fn algorithm_dto_merges_stored_params_and_respects_enabled() {
+        for id in [SPIKE_ALGORITHM_ID, SPIKE_DROP_ALGORITHM_ID] {
+            assert_eq!(algorithm_dto(id, None)["studyDirections"], json!(["short", "long"]));
+        }
         let stored = json!({ "params": { "priceGrowthPct": "20" }, "enabled": false });
         let dto = algorithm_dto(SPIKE_ALGORITHM_ID, Some(stored));
         assert_eq!(dto["params"]["priceGrowthPct"], json!("20"));
@@ -1491,6 +1506,7 @@ mod tests {
     #[test]
     fn native_controls_dto_uses_all_domain_fields_and_defaults() {
         let dto = algorithm_dto(RESISTANCE_SHORT_ALGORITHM_ID, None);
+        assert_eq!(dto["studyDirections"], json!(["short"]));
         assert_eq!(dto["id"], RESISTANCE_SHORT_ALGORITHM_ID);
         assert_eq!(dto["version"], RESISTANCE_SHORT_ALGORITHM_VERSION);
         assert_eq!(dto["params"], json!(ResistanceShortParams::default()));

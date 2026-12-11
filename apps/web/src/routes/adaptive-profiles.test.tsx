@@ -5,7 +5,7 @@ import { AdaptiveLive, AdaptiveProfiles } from "./continuous-study";
 import { useAdaptiveProfiles } from "./use-adaptive-profiles";
 import type { Algorithm } from "./platform-controls";
 
-const algorithm: Algorithm = { id: "test", name: "Test", externalName: "Тест", version: "1", description: "Metadata", enabled: false, fields: [], params: {} };
+const algorithm: Algorithm = { id: "test", name: "Test", externalName: "Тест", version: "1", description: "Metadata", enabled: false, fields: [], params: {}, studyDirections: ["short", "long"] };
 function profile(id = 1): AdaptiveProfile {
   return { id, algorithmId: "test", status: "active", minSetupsPerDay: id, desiredRunning: true, controlRevision: 7, acceptedGenerationId: 22,
     activeGenerationId: 21, activeStatus: "active", pendingGenerationId: 22, pendingStatus: "warming", pendingError: null,
