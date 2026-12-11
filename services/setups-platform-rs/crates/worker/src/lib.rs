@@ -7,8 +7,7 @@ use setups_detector::PriceVolumeSpikeDetector;
 use setups_detector::quality::{QualityInterval, ReplayQuality, ReplayQualityTracker};
 use setups_domain::decimal::DecimalError;
 use setups_domain::{
-    DetectorBar, PushStatus, SPIKE_ALGORITHM_ID, SPIKE_ALGORITHM_VERSION, SPIKE_DROP_ALGORITHM_ID,
-    SPIKE_DROP_ALGORITHM_VERSION,
+    DetectorBar, PushStatus, parameter_metadata::numeric_parameters,
 };
 use setups_mdclient::{ApiCandleSource, MarketDataClient};
 use setups_replay::{CandleSource, CandleSourceQuery, PAGE_LIMIT};
@@ -616,11 +615,8 @@ async fn execute_inner(
             .await
             .map_err(|error| error.to_string())?;
     }
-    let algorithm_supported = matches!(
-        (run.algorithm_id.as_str(), run.algorithm_version.as_str()),
-        (SPIKE_ALGORITHM_ID, SPIKE_ALGORITHM_VERSION)
-            | (SPIKE_DROP_ALGORITHM_ID, SPIKE_DROP_ALGORITHM_VERSION)
-    );
+    let algorithm_supported = numeric_parameters(&run.algorithm_id)
+        .is_some_and(|registration| registration.version == run.algorithm_version);
     if !algorithm_supported {
         return Err(UNSUPPORTED_ALGORITHM.to_string());
     }

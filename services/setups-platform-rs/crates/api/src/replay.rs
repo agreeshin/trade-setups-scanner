@@ -20,8 +20,7 @@ use setups_db::runs::{
 };
 use setups_db::{CacheQuery, DbError, cache_lookup, settings_get, settings_set};
 use setups_domain::{
-    AlgorithmParams, SPIKE_ALGORITHM_ID, SPIKE_ALGORITHM_VERSION, SPIKE_DROP_ALGORITHM_ID,
-    SPIKE_DROP_ALGORITHM_VERSION, SpikeDropParams, SpikeParams,
+    AlgorithmParams, SPIKE_ALGORITHM_ID, SpikeDropParams, SpikeParams,
 };
 use setups_mdclient::{ApiCandleSource, MarketDataClient};
 use setups_worker::run_one;
@@ -252,33 +251,54 @@ struct PreparedReplay {
     async_run: bool,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum ReplayAdapter {
+    Legacy {
+        defaults: fn() -> serde_json::Result<Value>,
+        decode: setups_domain::parameter_metadata::ParameterDecoder,
+    },
+    Resistance,
+}
+
+impl ReplayAdapter {
+    pub(crate) const SPIKE: Self = Self::Legacy {
+        defaults: || serde_json::to_value(SpikeParams::default()),
+        decode: setups_domain::parameter_metadata::SPIKE_PARAMETERS.decode,
+    };
+    pub(crate) const SPIKE_DROP: Self = Self::Legacy {
+        defaults: || serde_json::to_value(SpikeDropParams::default()),
+        decode: setups_domain::parameter_metadata::SPIKE_DROP_PARAMETERS.decode,
+    };
+}
+
+fn replay_selection(body: &ReplayRequestBody) -> Result<(&str, &'static str, ReplayAdapter), &'static str> {
+    let id = body.algorithm_id.as_deref().unwrap_or(SPIKE_ALGORITHM_ID);
+    let (version, adapter) = crate::controls::replay_adapter(id).ok_or(if body.instruments.is_empty() {
+        "invalid_body"
+    } else {
+        "unknown_algorithm"
+    })?;
+    Ok((id, version, adapter))
+}
+
 async fn prepare_replay_request(
     pool: &PgPool,
     body: &ReplayRequestBody,
+    algorithm_id: &str,
+    current_version: &str,
+    defaults: fn() -> serde_json::Result<Value>,
+    decode: setups_domain::parameter_metadata::ParameterDecoder,
 ) -> Result<Result<PreparedReplay, String>, DbError> {
     let invalid = |message: &str| Ok(Err(message.to_string()));
     if body.instruments.is_empty() {
         return invalid("invalid_body");
     }
-    let algorithm_id = body
-        .algorithm_id
-        .clone()
-        .unwrap_or_else(|| SPIKE_ALGORITHM_ID.to_string());
-    let current_version = match algorithm_id.as_str() {
-        SPIKE_ALGORITHM_ID => SPIKE_ALGORITHM_VERSION,
-        SPIKE_DROP_ALGORITHM_ID => SPIKE_DROP_ALGORITHM_VERSION,
-        _ => return invalid("unknown_algorithm"),
-    };
     if let Some(version) = &body.algorithm_version
         && version != current_version
     {
         return invalid("algorithm_version_changed_repeat_preflight");
     }
-    let mut params_value = match algorithm_id.as_str() {
-        SPIKE_DROP_ALGORITHM_ID => serde_json::to_value(SpikeDropParams::default()),
-        _ => serde_json::to_value(SpikeParams::default()),
-    }
-    .unwrap_or(Value::Null);
+    let mut params_value = defaults().unwrap_or(Value::Null);
     if let Some(stored) = settings_get(pool, &format!("algorithm:{algorithm_id}")).await?
         && let Some(stored_params) = stored.get("params")
     {
@@ -287,12 +307,7 @@ async fn prepare_replay_request(
     if let Some(body_params) = &body.params {
         merge_objects(&mut params_value, body_params);
     }
-    let parsed_params = match algorithm_id.as_str() {
-        SPIKE_DROP_ALGORITHM_ID => {
-            serde_json::from_value::<SpikeDropParams>(params_value).map(AlgorithmParams::SpikeDrop)
-        }
-        _ => serde_json::from_value::<SpikeParams>(params_value).map(AlgorithmParams::Spike),
-    };
+    let parsed_params = decode(params_value);
     let params: AlgorithmParams = match parsed_params {
         Ok(value) => value,
         Err(_) => return invalid("invalid_params"),
@@ -338,10 +353,13 @@ async fn create_replay_runs(
         Ok(value) => value,
         Err(_) => return error_response(StatusCode::BAD_REQUEST, "invalid_body"),
     };
-    if parsed.algorithm_id.as_deref()==Some(setups_domain::resistance::RESISTANCE_SHORT_ALGORITHM_ID) {
-        return resistance::create(&state,&parsed).await;
-    }
-    let prepared = match prepare_replay_request(&state.pool, &parsed).await {
+    let prepared = match replay_selection(&parsed) {
+        Err(code) => return error_response(StatusCode::BAD_REQUEST, code),
+        Ok((_, _, ReplayAdapter::Resistance)) => return resistance::create(&state, &parsed).await,
+        Ok((id, version, ReplayAdapter::Legacy { defaults, decode })) =>
+            prepare_replay_request(&state.pool, &parsed, id, version, defaults, decode).await,
+    };
+    let prepared = match prepared {
         Err(_) => return internal_error(),
         Ok(Err(message)) => return error_response(StatusCode::BAD_REQUEST, &message),
         Ok(Ok(value)) => value,
@@ -978,10 +996,13 @@ async fn preflight_replay(
         Ok(value) => value,
         Err(_) => return error_response(StatusCode::BAD_REQUEST, "invalid_body"),
     };
-    if parsed.algorithm_id.as_deref()==Some(setups_domain::resistance::RESISTANCE_SHORT_ALGORITHM_ID) {
-        return resistance::preflight(&state,&parsed).await;
-    }
-    let prepared = match prepare_replay_request(&state.pool, &parsed).await {
+    let prepared = match replay_selection(&parsed) {
+        Err(code) => return error_response(StatusCode::BAD_REQUEST, code),
+        Ok((_, _, ReplayAdapter::Resistance)) => return resistance::preflight(&state, &parsed).await,
+        Ok((id, version, ReplayAdapter::Legacy { defaults, decode })) =>
+            prepare_replay_request(&state.pool, &parsed, id, version, defaults, decode).await,
+    };
+    let prepared = match prepared {
         Ok(Ok(prepared)) => prepared,
         Ok(Err(message)) => return error_response(StatusCode::BAD_REQUEST, &message),
         Err(_) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"),

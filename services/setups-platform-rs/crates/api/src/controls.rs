@@ -15,9 +15,11 @@ use setups_db::push::{
 };
 use setups_db::{DbError, settings_get, settings_set};
 use setups_domain::{
-    AlgorithmParams, SPIKE_ALGORITHM_ID, SPIKE_ALGORITHM_VERSION, SPIKE_DROP_ALGORITHM_ID,
-    SPIKE_DROP_ALGORITHM_VERSION, ResistanceShortParams, SpikeDropParams, SpikeParams,
+    AlgorithmParams, SPIKE_ALGORITHM_ID, SPIKE_DROP_ALGORITHM_ID, ResistanceShortParams,
+    SpikeDropParams, SpikeParams,
 };
+#[cfg(test)]
+use setups_domain::{SPIKE_ALGORITHM_VERSION, SPIKE_DROP_ALGORITHM_VERSION};
 use setups_domain::resistance::{
     RESISTANCE_SHORT_ALGORITHM_ID, RESISTANCE_SHORT_ALGORITHM_VERSION, resistance_short_fields,
 };
@@ -40,26 +42,29 @@ struct AlgorithmRegistration {
     description: &'static str,
     manual_study: ManualStudyFormat,
     numeric_module: Option<ManualNumericModule>,
+    replay: Option<crate::replay::ReplayAdapter>,
     manual_executor: crate::optimization::manual_runtime::ManualExecutor,
 }
 
 const ALGORITHMS: &[AlgorithmRegistration] = &[
     AlgorithmRegistration {
         id: SPIKE_ALGORITHM_ID,
-        version: SPIKE_ALGORITHM_VERSION,
+        version: setups_domain::parameter_metadata::SPIKE_PARAMETERS.version,
         name: "Всплеск цены и оборота",
         description: "Нейтральный WATCH: рост цены и оборот выше короткой или длинной базы. Общая конфигурация для истории и live.",
         manual_study: ManualStudyFormat::Numeric,
         numeric_module: Some(ManualNumericModule::SPIKE),
+        replay: Some(crate::replay::ReplayAdapter::SPIKE),
         manual_executor: crate::optimization::manual_runtime::numeric,
     },
     AlgorithmRegistration {
         id: SPIKE_DROP_ALGORITHM_ID,
-        version: SPIKE_DROP_ALGORITHM_VERSION,
+        version: setups_domain::parameter_metadata::SPIKE_DROP_PARAMETERS.version,
         name: "Падение цены и всплеск оборота",
         description: "Нейтральный WATCH: падение цены и оборот выше короткой или длинной базы. Общая конфигурация для истории и live.",
         manual_study: ManualStudyFormat::Numeric,
         numeric_module: Some(ManualNumericModule::SPIKE_DROP),
+        replay: Some(crate::replay::ReplayAdapter::SPIKE_DROP),
         manual_executor: crate::optimization::manual_runtime::numeric,
     },
     AlgorithmRegistration {
@@ -69,6 +74,7 @@ const ALGORITHMS: &[AlgorithmRegistration] = &[
         description: "Причинный SHORT у сопротивления: канонические закрытые high/low/close, общий расчёт для истории и live.",
         manual_study: ManualStudyFormat::ResistanceV1,
         numeric_module: None,
+        replay: Some(crate::replay::ReplayAdapter::Resistance),
         manual_executor: crate::optimization::manual_runtime::resistance_executor,
     },
 ];
@@ -89,11 +95,13 @@ fn algorithm_registration(id: &str) -> Option<&'static AlgorithmRegistration> {
             prepare_detector: ManualNumericModule::SPIKE.prepare_detector,
         }),
         manual_executor: crate::optimization::manual_runtime::dispatch_fixture,
+        replay: None,
     }, AlgorithmRegistration {
         id: "manual-numeric-fixture",
         version: "1",
         name: "Manual numeric fixture",
         description: "Exercises the real numeric executor",
+        replay: None,
         manual_study: ManualStudyFormat::Numeric,
         numeric_module: Some(ManualNumericModule {
             parameters: setups_optimizer::ManualParameterContract {
@@ -125,6 +133,11 @@ fn algorithm_registration(id: &str) -> Option<&'static AlgorithmRegistration> {
 
 pub(crate) fn algorithm_version(id: &str) -> Option<&'static str> {
     algorithm_registration(id).map(|registration| registration.version)
+}
+
+pub(crate) fn replay_adapter(id: &str) -> Option<(&'static str, crate::replay::ReplayAdapter)> {
+    let registration = algorithm_registration(id)?;
+    Some((registration.version, registration.replay?))
 }
 
 pub(crate) fn manual_study_format(id: &str) -> Option<ManualStudyFormat> {

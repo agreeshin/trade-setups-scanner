@@ -347,6 +347,26 @@ async fn native_replay_api_queue_full_prefix_cache_legacy_and_no_notifications()
     .await
     .unwrap());
     let result=std::panic::AssertUnwindSafe(async {
+        let legacy=json!({"instruments":[{"exchange":"bybit","category":"linear","symbol":"TEST"}],"fromUnix":FROM,"toUnix":END+1,"async":true});
+        for path in ["/v1/replay-preflight", "/v1/replay-runs"] {
+            let mut unknown=legacy.clone();
+            unknown["algorithmId"]=json!("unknown-replay-fixture");
+            assert_eq!(request(&app,"POST",path,unknown).await,
+                (StatusCode::BAD_REQUEST,json!({"error":"unknown_algorithm"})));
+            let mut wrong_version=legacy.clone();
+            wrong_version["algorithmVersion"]=json!("wrong-version");
+            assert_eq!(request(&app,"POST",path,wrong_version).await,
+                (StatusCode::BAD_REQUEST,json!({"error":"algorithm_version_changed_repeat_preflight"})));
+        }
+        let (status, default_preflight)=request(&app,"POST","/v1/replay-preflight",legacy.clone()).await;
+        assert_eq!(status,StatusCode::OK,"{default_preflight}");
+        assert_eq!(default_preflight["request"]["algorithmId"],setups_domain::SPIKE_ALGORITHM_ID);
+        let mut drop_request=legacy.clone();
+        drop_request["algorithmId"]=json!(setups_domain::SPIKE_DROP_ALGORITHM_ID);
+        let (status, drop_preflight)=request(&app,"POST","/v1/replay-preflight",drop_request).await;
+        assert_eq!(status,StatusCode::OK,"{drop_preflight}");
+        assert_eq!(drop_preflight["request"]["algorithmVersion"],setups_domain::SPIKE_DROP_ALGORITHM_VERSION);
+        assert_eq!(drop_preflight["request"]["params"],json!(setups_domain::SpikeDropParams::default()));
         let (status,preflight)=request(&app,"POST","/v1/replay-preflight",native(FROM,true)).await;
         assert_eq!(status,StatusCode::OK,"{preflight}");
         assert!(preflight["checkedAt"].is_string());
@@ -368,7 +388,6 @@ async fn native_replay_api_queue_full_prefix_cache_legacy_and_no_notifications()
         assert_eq!(status,StatusCode::ACCEPTED,"{created}");let id=created["runs"][0]["id"].as_i64().unwrap();
         tokio::time::timeout(Duration::from_secs(10),market.reached.notified()).await.unwrap();
         assert_eq!(*market.first.lock().unwrap(),Some(0),"must not substitute the last 65536 minutes");
-        let legacy=json!({"instruments":[{"exchange":"bybit","category":"linear","symbol":"TEST"}],"fromUnix":FROM,"toUnix":END+1,"algorithmId":setups_domain::SPIKE_ALGORITHM_ID,"async":true});
         let (status,legacy_created)=request(&app,"POST","/v1/replay-runs",legacy).await;
         assert_eq!(status,StatusCode::ACCEPTED,"legacy admission must account native rows without decoding them as legacy: {legacy_created}");
         let legacy_id=legacy_created["runs"][0]["id"].as_i64().unwrap();
@@ -378,6 +397,40 @@ async fn native_replay_api_queue_full_prefix_cache_legacy_and_no_notifications()
         market.release.notify_one();
         assert_eq!(terminal(&pool,id).await,"done","{:?}",setups_db::runs::get_run_full(&pool,id).await.unwrap());
         assert_eq!(terminal(&pool,legacy_id).await,"done");
+        let (status, drop_created)=request(&app,"POST","/v1/replay-runs",drop_preflight["request"].clone()).await;
+        assert_eq!(status,StatusCode::ACCEPTED,"{drop_created}");
+        let drop_id=drop_created["runs"][0]["id"].as_i64().unwrap();
+        assert_eq!(terminal(&pool,drop_id).await,"done");
+        // The worker must honor existing cache entries even for retired versions.
+        let version = "retired-replay-fixture";
+        let from = FROM + 60;
+        let query = setups_db::CacheQuery {
+            exchange_code: "bybit".into(), category: "linear".into(), symbol: "TEST".into(),
+            algorithm_id: setups_domain::SPIKE_ALGORITHM_ID.into(), algorithm_version: version.into(),
+            params: setups_domain::AlgorithmParams::Spike(setups_domain::SpikeParams::default()),
+            from_unix: from, to_unix: END + 1,
+        };
+        let params = json!(query.params);
+        let enqueue_retired = || async {
+            sqlx::query_scalar::<_, i32>("insert into replay_runs (exchange_code, category, symbol, algorithm_id, algorithm_version, params, from_ts, to_ts, origin) values ('bybit','linear','TEST',$1,$2,$3,to_timestamp($4),to_timestamp($5),'manual') returning id")
+                .bind(&query.algorithm_id).bind(version).bind(&params).bind(from).bind(END + 1)
+                .fetch_one(&pool).await.unwrap()
+        };
+        let calls_before = market.calls.load(Ordering::SeqCst);
+        let miss_id = enqueue_retired().await;
+        assert_eq!(terminal(&pool, i64::from(miss_id)).await, "failed");
+        let error: String = sqlx::query_scalar("select error from replay_runs where id=$1")
+            .bind(miss_id).fetch_one(&pool).await.unwrap();
+        assert_eq!(error, "unsupported_algorithm_version: create a new run using the current algorithm");
+        sqlx::query("insert into replay_cache (cache_key, exchange_code, category, symbol, algorithm_id, algorithm_version, params, from_ts, to_ts, setups, warmup_minutes, processed_minutes) values ($1,'bybit','linear','TEST',$2,$3,$4,to_timestamp($5),to_timestamp($6),'[]',2,7)")
+            .bind(setups_db::canonical_cache_key(&query)).bind(&query.algorithm_id).bind(version)
+            .bind(&params).bind(from).bind(END + 1).execute(&pool).await.unwrap();
+        let hit_id = enqueue_retired().await;
+        assert_eq!(terminal(&pool, i64::from(hit_id)).await, "done");
+        let cached: (bool, i32, i32) = sqlx::query_as("select cache_hit,warmup_minutes,processed_minutes from replay_runs where id=$1")
+            .bind(hit_id).fetch_one(&pool).await.unwrap();
+        assert_eq!(cached, (true, 2, 7));
+        assert_eq!(market.calls.load(Ordering::SeqCst), calls_before);
         let (status,page)=request(&app,"GET",&format!("/v1/replay-runs/{id}?limit=500"),Value::Null).await;
         assert_eq!(status,StatusCode::OK,"{page}");assert!(page["total"].as_i64().unwrap()>0,"old resistance must remain active beyond 65536 minutes: {page}");
         assert_eq!(page["run"]["quality"]["source"]["canonicalStart"],0);assert_eq!(page["run"]["quality"]["complete"],true);

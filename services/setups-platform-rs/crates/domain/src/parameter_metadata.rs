@@ -1,16 +1,21 @@
 //! The module-owned parameter definitions used by both controls and optimizer.
-use crate::{AlgorithmParams, SPIKE_ALGORITHM_ID, SPIKE_DROP_ALGORITHM_ID};
+use crate::{
+    AlgorithmParams, SPIKE_ALGORITHM_ID, SPIKE_ALGORITHM_VERSION, SPIKE_DROP_ALGORITHM_ID,
+    SPIKE_DROP_ALGORITHM_VERSION,
+};
 use serde_json::{Value, json};
 
 pub type ParameterDecoder = fn(Value) -> serde_json::Result<AlgorithmParams>;
 
 #[derive(Clone, Copy)]
 pub struct NumericParameters {
+    pub version: &'static str,
     pub fields: fn() -> Value,
     pub decode: ParameterDecoder,
 }
 
 pub const SPIKE_PARAMETERS: NumericParameters = NumericParameters {
+    version: SPIKE_ALGORITHM_VERSION,
     fields: || fields(
             "priceGrowthPct",
             "Рост цены",
@@ -21,6 +26,7 @@ pub const SPIKE_PARAMETERS: NumericParameters = NumericParameters {
 };
 
 pub const SPIKE_DROP_PARAMETERS: NumericParameters = NumericParameters {
+    version: SPIKE_DROP_ALGORITHM_VERSION,
     fields: || fields(
             "priceDropPct",
             "Падение цены",
