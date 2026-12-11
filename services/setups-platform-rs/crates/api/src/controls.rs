@@ -21,6 +21,7 @@ use setups_domain::{
 use setups_domain::resistance::{
     RESISTANCE_SHORT_ALGORITHM_ID, RESISTANCE_SHORT_ALGORITHM_VERSION, resistance_short_fields,
 };
+use setups_optimizer::ManualNumericModule;
 use setups_mdclient::MarketDataClient;
 use sqlx::postgres::PgPool;
 use std::collections::{HashMap, HashSet};
@@ -38,6 +39,8 @@ struct AlgorithmRegistration {
     name: &'static str,
     description: &'static str,
     manual_study: ManualStudyFormat,
+    numeric_module: Option<ManualNumericModule>,
+    manual_executor: crate::optimization::manual_runtime::ManualExecutor,
 }
 
 const ALGORITHMS: &[AlgorithmRegistration] = &[
@@ -47,6 +50,8 @@ const ALGORITHMS: &[AlgorithmRegistration] = &[
         name: "Всплеск цены и оборота",
         description: "Нейтральный WATCH: рост цены и оборот выше короткой или длинной базы. Общая конфигурация для истории и live.",
         manual_study: ManualStudyFormat::Numeric,
+        numeric_module: Some(ManualNumericModule::SPIKE),
+        manual_executor: crate::optimization::manual_runtime::numeric,
     },
     AlgorithmRegistration {
         id: SPIKE_DROP_ALGORITHM_ID,
@@ -54,6 +59,8 @@ const ALGORITHMS: &[AlgorithmRegistration] = &[
         name: "Падение цены и всплеск оборота",
         description: "Нейтральный WATCH: падение цены и оборот выше короткой или длинной базы. Общая конфигурация для истории и live.",
         manual_study: ManualStudyFormat::Numeric,
+        numeric_module: Some(ManualNumericModule::SPIKE_DROP),
+        manual_executor: crate::optimization::manual_runtime::numeric,
     },
     AlgorithmRegistration {
         id: RESISTANCE_SHORT_ALGORITHM_ID,
@@ -61,11 +68,59 @@ const ALGORITHMS: &[AlgorithmRegistration] = &[
         name: "Подход к сопротивлению",
         description: "Причинный SHORT у сопротивления: канонические закрытые high/low/close, общий расчёт для истории и live.",
         manual_study: ManualStudyFormat::ResistanceV1,
+        numeric_module: None,
+        manual_executor: crate::optimization::manual_runtime::resistance_executor,
     },
 ];
 
 fn algorithm_registration(id: &str) -> Option<&'static AlgorithmRegistration> {
-    ALGORITHMS.iter().find(|registration| registration.id == id)
+    #[cfg(test)]
+    static FIXTURES: &[AlgorithmRegistration] = &[AlgorithmRegistration {
+        id: "manual-dispatch-fixture",
+        version: SPIKE_ALGORITHM_VERSION,
+        name: "Manual dispatch fixture",
+        description: "Exercises both runtime operations without a database",
+        manual_study: ManualStudyFormat::Numeric,
+        numeric_module: Some(ManualNumericModule {
+            parameters: setups_optimizer::ManualParameterContract {
+                algorithm_id: "manual-dispatch-fixture",
+                ..ManualNumericModule::SPIKE.parameters
+            },
+            prepare_detector: ManualNumericModule::SPIKE.prepare_detector,
+        }),
+        manual_executor: crate::optimization::manual_runtime::dispatch_fixture,
+    }, AlgorithmRegistration {
+        id: "manual-numeric-fixture",
+        version: "1",
+        name: "Manual numeric fixture",
+        description: "Exercises the real numeric executor",
+        manual_study: ManualStudyFormat::Numeric,
+        numeric_module: Some(ManualNumericModule {
+            parameters: setups_optimizer::ManualParameterContract {
+                algorithm_id: "manual-numeric-fixture",
+                algorithm_version: "1",
+                fields: || json!([{ "key":"lookback", "type":"integer", "min":1, "max":10 }]),
+                validate_candidate: |_| Ok(()),
+                max_warmup_minutes: |spec| Ok(spec.algorithm_params["lookback"].as_i64().unwrap()),
+            },
+            prepare_detector: |spec, params, _| {
+                let close = spec.from_unix;
+                Ok(setups_optimizer::PreparedDetector {
+                    warmup_minutes: params["lookback"].as_u64().unwrap() as usize,
+                    working_bytes: 256,
+                    create: Box::new(move || Ok(Box::new(move |bar: &setups_domain::DetectorBar| {
+                        Ok((setups_domain::PushStatus::Evaluated, (bar.open_time_unix + 60 == close).then(|| setups_optimizer::DetectorEvent {
+                            open_time_unix: bar.open_time_unix, close_time_unix: close, close_price: bar.close.clone(),
+                        })))
+                    }))),
+                })
+            },
+        }),
+        manual_executor: crate::optimization::manual_runtime::numeric,
+    }];
+    #[cfg(not(test))]
+    const FIXTURES: &[AlgorithmRegistration] = &[];
+    ALGORITHMS.iter().chain(FIXTURES).find(|registration| registration.id == id)
 }
 
 pub(crate) fn algorithm_version(id: &str) -> Option<&'static str> {
@@ -74,6 +129,14 @@ pub(crate) fn algorithm_version(id: &str) -> Option<&'static str> {
 
 pub(crate) fn manual_study_format(id: &str) -> Option<ManualStudyFormat> {
     algorithm_registration(id).map(|registration| registration.manual_study)
+}
+
+pub(crate) fn manual_executor(id: &str) -> Option<crate::optimization::manual_runtime::ManualExecutor> {
+    algorithm_registration(id).map(|registration| registration.manual_executor)
+}
+
+pub(crate) fn manual_numeric_module(id: &str) -> Option<&'static ManualNumericModule> {
+    algorithm_registration(id)?.numeric_module.as_ref()
 }
 
 pub(crate) fn algorithm_ids() -> impl Iterator<Item = &'static str> {
@@ -124,7 +187,7 @@ pub fn optimization_descriptors(
         return None;
     }
     Some(
-        algorithm_fields(id)
+        (manual_numeric_module(id)?.parameters.fields)()
             .as_array()
             .expect("algorithm fields")
             .iter()

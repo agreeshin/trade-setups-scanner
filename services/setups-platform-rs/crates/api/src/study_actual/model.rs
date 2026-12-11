@@ -107,7 +107,10 @@ pub(crate) async fn original_view(
         if let Some(source)=native_continuous_original::load(pool,study,owner).await? {return Ok(source);}
         return native_original::load(pool, study, owner).await;
     }
-    Ok(OriginalSource::from(&original_source(pool, study, owner).await?))
+    match load_source(pool, study, owner, None, true).await? {
+        LoadedSource::Original(source) => Ok(source),
+        LoadedSource::Replay(_) => unreachable!("view-only load cannot return replay source"),
+    }
 }
 
 pub async fn source(
@@ -119,7 +122,7 @@ pub async fn source(
     if native_study(pool, study, owner).await? {
         return Err("study_actual_native_refresh_unsupported");
     }
-    load_source(pool, study, owner, cutoff, true).await
+    replay_source(pool, study, owner, Some(cutoff)).await
 }
 
 /// Original viewing never inherits a refresh job's current-period admission budget.
@@ -128,17 +131,29 @@ pub async fn original_source(
     study: i64,
     owner: &str,
 ) -> Result<Source, &'static str> {
-    load_source(pool, study, owner, 0, false).await
+    replay_source(pool, study, owner, None).await
+}
+
+enum LoadedSource {
+    Original(OriginalSource),
+    Replay(Source),
+}
+
+async fn replay_source(pool: &PgPool, study: i64, owner: &str, cutoff: Option<i64>) -> Result<Source, &'static str> {
+    match load_source(pool, study, owner, cutoff, false).await? {
+        LoadedSource::Replay(source) => Ok(source),
+        LoadedSource::Original(_) => unreachable!("replay load cannot return original view"),
+    }
 }
 
 async fn load_source(
     pool: &PgPool,
     study: i64,
     owner: &str,
-    cutoff: i64,
-    refresh_budget: bool,
-) -> Result<Source, &'static str> {
-    let row=sqlx::query("select s.spec,s.result,s.events,s.status,s.origin,coalesce(g.execution_started_at,s.execution_started_at) execution_start,md5(s.spec::text||coalesce(s.result::text,'null')) identity from optimization_studies s left join continuous_generations g on g.id=s.continuous_generation_id and g.owner_id=s.owner_id where s.id=$1 and s.owner_id=$2")
+    refresh_cutoff: Option<i64>,
+    view_only: bool,
+) -> Result<LoadedSource, &'static str> {
+    let row=sqlx::query("select s.spec,s.result,s.events,s.status,s.origin,s.algorithm_id,coalesce(g.execution_started_at,s.execution_started_at) execution_start,md5(s.spec::text||coalesce(s.result::text,'null')) identity from optimization_studies s left join continuous_generations g on g.id=s.continuous_generation_id and g.owner_id=s.owner_id where s.id=$1 and s.owner_id=$2")
         .bind(study).bind(owner).fetch_optional(pool).await.map_err(|_|"study_actual_storage_unavailable")?.ok_or("study_not_found")?;
     if !matches!(
         row.get::<String, _>("status").as_str(),
@@ -171,16 +186,28 @@ async fn load_source(
                 .map(|t| t.with_timezone(&Utc))
         })
         .ok_or("execution_start_unavailable")?;
-    let params = setups_optimizer::saved_algorithm_params(&spec.algorithm_id, &best.params)
-        .map_err(|_| "winning_parameters_unavailable")?;
-    if params.algorithm_id() != spec.algorithm_id
-        || params.algorithm_version() != spec.algorithm_version
-    {
-        return Err("algorithm_version_unavailable");
-    }
-    if crate::replay::validate_algorithm_params(&params).is_some() {
-        return Err("winning_parameters_unavailable");
-    }
+    let origin: String = row.get("origin");
+    let params = match setups_optimizer::saved_algorithm_params(&spec.algorithm_id, &best.params) {
+        Ok(params) => {
+            if params.algorithm_id() != spec.algorithm_id || params.algorithm_version() != spec.algorithm_version {
+                return Err("algorithm_version_unavailable");
+            }
+            if crate::replay::validate_algorithm_params(&params).is_some() {
+                return Err("winning_parameters_unavailable");
+            }
+            Some(params)
+        }
+        Err(_) if view_only && origin == "manual"
+            && setups_domain::parameter_metadata::numeric_parameters(&spec.algorithm_id).is_none() => {
+            let module = crate::controls::manual_numeric_module(&spec.algorithm_id).ok_or("winning_parameters_unavailable")?;
+            if row.get::<String, _>("algorithm_id") != spec.algorithm_id || module.parameters.algorithm_version != spec.algorithm_version {
+                return Err("algorithm_version_unavailable");
+            }
+            module.parameters.validate_params(&best.params).map_err(|_| "winning_parameters_unavailable")?;
+            None
+        }
+        Err(_) => return Err("winning_parameters_unavailable"),
+    };
     if spec.instruments.is_empty() || spec.instruments.len() > 1000 {
         return Err("study_universe_unavailable");
     }
@@ -203,7 +230,7 @@ async fn load_source(
     {
         return Err("trade_conditions_unavailable");
     }
-    let continuous = row.get::<String, _>("origin") == "continuous";
+    let continuous = origin == "continuous";
     let maturity = a.setup_maturity.unwrap_or(spec.setup_maturity);
     if !maturity.is_finite() || !(0.0..=1.0).contains(&maturity) || continuous && maturity != 0.0 {
         return Err("selection_recipe_unavailable");
@@ -255,14 +282,24 @@ async fn load_source(
     let artifact_id = artifact
         .as_ref()
         .and_then(|_| artifact_row.as_ref().map(|r| r.get::<i64, _>("id")));
+    let mut analytics = best.analytics;
+    analytics.setup_maturity = Some(maturity);
+    let original = OriginalSource {
+        algorithm_id: spec.algorithm_id, algorithm_version: spec.algorithm_version,
+        start_unix: spec.to_unix as f64, execution_started_at: start, research_period_end_unix: Some(spec.to_unix),
+        direction: spec.direction, analytics, tp_pct: selected.tp_pct, sl_pct: selected.sl_pct, objective,
+        original_endpoint: endpoint, source_artifact_id: artifact_id, artifact, source_identity: row.get("identity"),
+        native_params: None, model_unavailable: None, native_archive: None,
+    };
+    if view_only { return Ok(LoadedSource::Original(original)); }
+    let params = params.ok_or("winning_parameters_unavailable")?;
+    let analytics = &original.analytics;
     let context_open = first_signal_open(period_end)
-        - a.cluster_gap_minutes
-            .filter(|_| a.cluster_enabled)
+        - analytics.cluster_gap_minutes
+            .filter(|_| analytics.cluster_enabled)
             .unwrap_or(0)
             * 60
         - i64::from(params.cooldown_minutes()) * 60;
-    let mut analytics = best.analytics;
-    analytics.setup_maturity = Some(maturity);
     // Nonzero manual maturity depends on both ends of a cluster. Retain its
     // original detector interval as context, not a truncated first cluster.
     let selection_from_open_unix = if !continuous && analytics.cluster_enabled && maturity > 0.0 {
@@ -271,29 +308,29 @@ async fn load_source(
         context_open
     };
     let value = Source {
-        algorithm_id: spec.algorithm_id,
-        algorithm_version: spec.algorithm_version,
+        algorithm_id: original.algorithm_id,
+        algorithm_version: original.algorithm_version,
         params,
         instruments: spec.instruments,
         start_unix: spec.to_unix as f64,
         execution_started_at: start,
         research_period_end_unix: Some(spec.to_unix),
         direction: spec.direction,
-        analytics,
+        analytics: original.analytics,
         tp_pct: selected.tp_pct,
         sl_pct: selected.sl_pct,
         continuous,
         objective,
-        original_endpoint: endpoint,
+        original_endpoint: original.original_endpoint,
         source_artifact_id: artifact_id,
-        artifact,
-        source_identity: row.get("identity"),
+        artifact: original.artifact,
+        source_identity: original.source_identity,
         selection_from_open_unix,
     };
-    if refresh_budget {
+    if let Some(cutoff) = refresh_cutoff {
         value.refresh_eligibility(cutoff)?;
     }
-    Ok(value)
+    Ok(LoadedSource::Replay(value))
 }
 
 pub(crate) fn source_objective(spec: &StudyRequest) -> Result<ExpectancyObjective, &'static str> {

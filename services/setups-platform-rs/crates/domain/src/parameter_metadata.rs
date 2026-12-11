@@ -1,24 +1,49 @@
 //! The module-owned parameter definitions used by both controls and optimizer.
-use crate::{SPIKE_ALGORITHM_ID, SPIKE_DROP_ALGORITHM_ID};
+use crate::{AlgorithmParams, SPIKE_ALGORITHM_ID, SPIKE_DROP_ALGORITHM_ID};
 use serde_json::{Value, json};
 
-pub fn algorithm_fields(id: &str) -> Option<Value> {
-    let (price_key, price_label, price_max, window_label) = match id {
-        SPIKE_ALGORITHM_ID => (
+pub type ParameterDecoder = fn(Value) -> serde_json::Result<AlgorithmParams>;
+
+#[derive(Clone, Copy)]
+pub struct NumericParameters {
+    pub fields: fn() -> Value,
+    pub decode: ParameterDecoder,
+}
+
+pub const SPIKE_PARAMETERS: NumericParameters = NumericParameters {
+    fields: || fields(
             "priceGrowthPct",
             "Рост цены",
             1000,
             "Окно роста цены и оборота",
-        ),
-        SPIKE_DROP_ALGORITHM_ID => (
+    ),
+    decode: |value| serde_json::from_value(value).map(AlgorithmParams::Spike),
+};
+
+pub const SPIKE_DROP_PARAMETERS: NumericParameters = NumericParameters {
+    fields: || fields(
             "priceDropPct",
             "Падение цены",
             100,
             "Окно падения цены и оборота",
-        ),
+    ),
+    decode: |value| serde_json::from_value(value).map(AlgorithmParams::SpikeDrop),
+};
+
+pub fn numeric_parameters(id: &str) -> Option<NumericParameters> {
+    Some(match id {
+        SPIKE_ALGORITHM_ID => SPIKE_PARAMETERS,
+        SPIKE_DROP_ALGORITHM_ID => SPIKE_DROP_PARAMETERS,
         _ => return None,
-    };
-    Some(json!([
+    })
+}
+
+pub fn algorithm_fields(id: &str) -> Option<Value> {
+    Some((numeric_parameters(id)?.fields)())
+}
+
+fn fields(price_key: &str, price_label: &str, price_max: i32, window_label: &str) -> Value {
+    json!([
         { "key": price_key, "label": price_label, "type": "decimal", "min": 0, "max": price_max, "unit": "%",
           "optimization": {"enabledByDefault":true,"values":["4","8","12","16","20"]} },
         { "key": "windowMinutes", "label": window_label, "type": "integer", "min": 1, "max": 1440, "unit": "мин",
@@ -37,7 +62,7 @@ pub fn algorithm_fields(id: &str) -> Option<Value> {
           "optimization": {"enabledByDefault":false,"values":[0,5,10]} },
         { "key": "requiredRecentMinutes", "label": "Последние минуты без пропусков", "type": "integer", "min": 0, "max": 1440, "unit": "мин",
           "optimization": {"enabledByDefault":false,"values":[5,10,30]} }
-    ]))
+    ])
 }
 
 #[cfg(test)]
@@ -45,6 +70,18 @@ mod tests {
     use super::*;
     use crate::{SpikeDropParams, SpikeParams};
     use std::collections::BTreeSet;
+
+    #[test]
+    fn parameter_decoder_preserves_the_registered_wire_shape() {
+        for expected in [AlgorithmParams::Spike(SpikeParams::default()), AlgorithmParams::SpikeDrop(SpikeDropParams::default())] {
+            let value = serde_json::to_value(&expected).unwrap();
+            let decoded = (numeric_parameters(expected.algorithm_id()).unwrap().decode)(value.clone()).unwrap();
+            assert_eq!(decoded, expected);
+            assert_eq!(serde_json::to_value(decoded).unwrap(), value);
+        }
+        assert!(numeric_parameters("unknown-algorithm").is_none());
+        assert!(numeric_parameters(crate::resistance::RESISTANCE_SHORT_ALGORITHM_ID).is_none());
+    }
 
     #[test]
     fn metadata_matches_the_actual_serialized_parameters_of_each_module() {

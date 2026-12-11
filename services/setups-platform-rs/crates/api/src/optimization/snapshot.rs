@@ -154,7 +154,10 @@ pub(super) async fn acquire(
     key: &str,
     config: &OptimizationConfig,
 ) -> Result<StudyInput, JobError> {
-    let bounds = setups_optimizer::required_input_bounds(spec)
+    let bounds = match crate::controls::manual_numeric_module(&spec.algorithm_id) {
+        Some(module) => module.parameters.required_input_bounds(spec),
+        None => setups_optimizer::required_input_bounds(spec),
+    }
         .map_err(|error| JobError::new("invalid_request", error.to_string()))?;
     acquire_bounds(
         spec,

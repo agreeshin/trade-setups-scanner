@@ -1,6 +1,6 @@
 //! Server-owned optimizer lifecycle, isolated from ordinary replay and analytics.
 pub(crate) mod snapshot;
-mod manual_runtime;
+pub(crate) mod manual_runtime;
 mod manual_frozen;
 pub mod manual_resistance_request;
 
@@ -349,8 +349,10 @@ async fn create_study(
             domain_values,
         );
     }
-    let descriptors = optimization_descriptors(&spec.algorithm_id).expect("registered algorithm");
-    if let Err(error) = setups_optimizer::validate_request(&spec, &descriptors) {
+    let Some(module) = crate::controls::manual_numeric_module(&spec.algorithm_id) else {
+        return response(StatusCode::BAD_REQUEST, json!({"error":"unsupported_manual_algorithm"}));
+    };
+    if let Err(error) = module.parameters.validate(&spec) {
         return response(
             StatusCode::BAD_REQUEST,
             json!({"error":"invalid_request","message":error.to_string()}),

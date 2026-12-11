@@ -8,7 +8,7 @@ use setups_analytics::{
 };
 use setups_detector::PriceVolumeSpikeDetector;
 use setups_domain::decimal::{Decimal, add, sub};
-use setups_domain::{AlgorithmParams, PushStatus};
+use setups_domain::{AlgorithmParams, DetectorBar, PushStatus};
 use std::collections::BTreeSet;
 use std::mem::size_of;
 use std::time::Instant;
@@ -53,7 +53,8 @@ pub fn snapshot_bytes(input: &StudyInput) -> usize {
 /// closed candle, capped by the original full-horizon input bound. This is
 /// shared by scoring and saved-result provenance, not derived from wall time.
 pub fn manual_forecast_observation_cutoff(spec:&StudyRequest,input:&StudyInput)->Result<i64,StudyError> {
-    let bound=crate::validation::input_bounds_inner(spec)?.candles_to_unix;
+    // The forward observation bound depends on analytics, not detector lookback.
+    let bound=crate::validation::input_bounds_with_warmup(spec, 0)?.candles_to_unix;
     let observed=input.instruments.iter().filter_map(|data|data.candles.last())
         .try_fold(None,|maximum:Option<i64>,bar| {
             let next=bar.open_time_unix.checked_add(60).ok_or_else(||StudyError::InvalidInput("forecast cutoff overflow".into()))?;
@@ -74,7 +75,7 @@ pub(crate) fn limit(resource: &str, requested: usize, maximum: usize) -> Result<
     }
 }
 
-pub(crate) struct InputStats {
+pub struct InputStats {
     max_close: Decimal,
     max_turnover: Decimal,
 }
@@ -256,6 +257,60 @@ pub(crate) fn numerical_budget(
         .checked_mul(10i128.pow(gap.scale))
         .ok_or_else(overflow)?;
     Ok(())
+}
+
+struct PreparedSpikeDetector {
+    params: AlgorithmParams,
+    warmup_minutes: usize,
+    working_bytes: usize,
+}
+
+impl PreparedSpikeDetector {
+    fn new(params: AlgorithmParams, stats: &InputStats) -> Result<Self, StudyError> {
+        numerical_budget(&params, stats)?;
+        let warmup_minutes = params.baseline_long_days() as usize * 1440;
+        let working_bytes = (warmup_minutes + 1)
+            .saturating_mul(size_of::<Option<Decimal>>() * 2)
+            .saturating_add((params.window_minutes() as usize + 1) * 64);
+        Ok(Self { params, warmup_minutes, working_bytes })
+    }
+
+    fn create(&self) -> Result<impl FnMut(&DetectorBar) -> Result<DetectorObservation, StudyError> + use<>, StudyError> {
+        let mut detector = PriceVolumeSpikeDetector::with_params(self.params.clone(), None)
+            .map_err(|error| StudyError::Detector(error.to_string()))?;
+        Ok(move |bar: &DetectorBar| {
+            let pushed = detector.push(bar).map_err(|error| StudyError::Detector(error.to_string()))?;
+            Ok((pushed.status, pushed.setup.map(|setup| DetectorEvent {
+                open_time_unix: setup.open_time_unix,
+                close_time_unix: setup.close_time_unix,
+                close_price: setup.close_price,
+            })))
+        })
+    }
+}
+
+pub struct DetectorEvent {
+    pub open_time_unix: i64,
+    pub close_time_unix: i64,
+    pub close_price: String,
+}
+
+type DetectorObservation = (PushStatus, Option<DetectorEvent>);
+type Detector = Box<dyn FnMut(&DetectorBar) -> Result<DetectorObservation, StudyError>>;
+pub struct PreparedDetector {
+    pub warmup_minutes: usize,
+    pub working_bytes: usize,
+    pub create: Box<dyn Fn() -> Result<Detector, StudyError>>,
+}
+pub type PrepareDetector = fn(&StudyRequest, &ParamMap, &InputStats) -> Result<PreparedDetector, StudyError>;
+
+pub(crate) fn prepare_spike(spec: &StudyRequest, params: &ParamMap, stats: &InputStats) -> Result<PreparedDetector, StudyError> {
+    let prepared = PreparedSpikeDetector::new(parse_params(&spec.algorithm_id, params)?, stats)?;
+    Ok(PreparedDetector {
+        warmup_minutes: prepared.warmup_minutes,
+        working_bytes: prepared.working_bytes,
+        create: Box::new(move || Ok(Box::new(prepared.create()?))),
+    })
 }
 
 pub fn canonical_candidate_key(candidate: &StudyCandidate) -> Result<String, StudyError> {
@@ -516,7 +571,7 @@ pub(crate) fn evaluate_inner(
     control: &Control<'_>,
 ) -> Result<Option<CandidateEvaluation>, StudyError> {
     Ok(
-        evaluate_group(spec, input, &[candidate], limits, stats, control)?
+        evaluate_group(spec, input, &[candidate], limits, stats, control, prepare_spike)?
             .into_iter()
             .next()
             .flatten(),
@@ -533,8 +588,9 @@ pub(crate) fn evaluate_group(
     limits: &StudyLimits,
     stats: &InputStats,
     control: &Control<'_>,
+    prepare: PrepareDetector,
 ) -> Result<Vec<Option<CandidateEvaluation>>, StudyError> {
-    evaluate_group_inner(spec,input,candidates,limits,stats,control,None,
+    evaluate_group_inner(spec,input,candidates,limits,stats,control,None,prepare,
         #[cfg(test)] None,
     )
 }
@@ -545,11 +601,12 @@ pub(crate) fn evaluate_group(
 pub(crate) fn evaluate_manual_with_minutes(
     spec:&StudyRequest,input:&StudyInput,candidate:&StudyCandidate,pair:ContinuousCaptureCell,
     capacity:usize,limits:&StudyLimits,stats:&InputStats,control:&Control<'_>,
+    prepare: PrepareDetector,
     #[cfg(test)] on_closed:Option<&mut dyn FnMut()>,
 )->Result<Option<(CandidateEvaluation,ContinuousSelectedMinutes)>,StudyError> {
     if control.stopped() {return Ok(None);}
     let mut minutes=crate::continuous::SelectedMinuteCapture::manual(spec,pair,capacity,limits)?;
-    let Some(evaluation)=evaluate_group_inner(spec,input,&[candidate],limits,stats,control,Some(&mut minutes),
+    let Some(evaluation)=evaluate_group_inner(spec,input,&[candidate],limits,stats,control,Some(&mut minutes),prepare,
         #[cfg(test)] on_closed,
     )?
         .into_iter().next().flatten() else {return Ok(None);};
@@ -559,13 +616,13 @@ pub(crate) fn evaluate_manual_with_minutes(
 
 fn evaluate_group_inner(
     spec:&StudyRequest,input:&StudyInput,candidates:&[&StudyCandidate],limits:&StudyLimits,
-    stats:&InputStats,control:&Control<'_>,mut minutes:Option<&mut crate::continuous::SelectedMinuteCapture>,
-    #[cfg(test)] mut on_closed:Option<&mut dyn FnMut()>,
+    stats:&InputStats,control:&Control<'_>,minutes:Option<&mut crate::continuous::SelectedMinuteCapture>,
+    prepare: PrepareDetector,
+    #[cfg(test)] on_closed:Option<&mut dyn FnMut()>,
 ) -> Result<Vec<Option<CandidateEvaluation>>, StudyError> {
     if candidates.is_empty() {
         return Ok(Vec::new());
     }
-    let params = parse_params(&spec.algorithm_id, &candidates[0].params)?;
     for candidate in candidates {
         if candidate.params != candidates[0].params {
             return Err(StudyError::Execution(
@@ -574,15 +631,25 @@ fn evaluate_group_inner(
         }
         validate_analytics(&candidate.analytics)?;
     }
-    numerical_budget(&params, stats)?;
+    let prepared = prepare(spec, &candidates[0].params, stats)?;
+    evaluate_prepared_group(spec, input, candidates, limits, control, minutes,
+        prepared.warmup_minutes, prepared.working_bytes, prepared.create,
+        #[cfg(test)] on_closed,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_prepared_group<D>(
+    spec: &StudyRequest, input: &StudyInput, candidates: &[&StudyCandidate], limits: &StudyLimits,
+    control: &Control<'_>, mut minutes: Option<&mut crate::continuous::SelectedMinuteCapture>,
+    warmup_minutes: usize, working_bytes: usize, mut create: impl FnMut() -> Result<D, StudyError>,
+    #[cfg(test)] mut on_closed: Option<&mut dyn FnMut()>,
+) -> Result<Vec<Option<CandidateEvaluation>>, StudyError>
+where D: FnMut(&DetectorBar) -> Result<DetectorObservation, StudyError> {
     let frequency_gate = FrequencyGate::new(spec)?;
-    let required = params.baseline_long_days() as usize * 1440;
-    let detector_bytes = (required + 1)
-        .saturating_mul(size_of::<Option<Decimal>>() * 2)
-        .saturating_add((params.window_minutes() as usize + 1) * 64);
     let matrix_bytes =
         spec.tp_levels.len() * spec.sl_levels.len() * size_of::<MatrixCell>() * candidates.len();
-    let base_bytes = detector_bytes
+    let base_bytes = working_bytes
         .saturating_add(matrix_bytes)
         .saturating_add(DailyMatrix::working_bytes(spec)?.saturating_mul(candidates.len()))
         .saturating_add(minutes.as_ref().map_or(0,|capture|capture.working_bytes()))
@@ -593,7 +660,7 @@ fn evaluate_group_inner(
         limits.max_working_bytes,
     )?;
     let from_open = spec.from_unix - 60;
-    let warmup_from = from_open - required as i64 * 60;
+    let warmup_from = from_open - warmup_minutes as i64 * 60;
     let to_open = spec.to_unix - 60;
     let mut matrices: Vec<_> = candidates.iter().map(|_| empty_matrix(spec)).collect();
     let mut dailies = if !spec.trend_mode.is_mean() {
@@ -624,8 +691,7 @@ fn evaluate_group_inner(
             .iter()
             .find(|data| &data.instrument == instrument)
             .expect("validated input scope");
-        let mut detector = PriceVolumeSpikeDetector::with_params(params.clone(), None)
-            .map_err(|error| StudyError::Detector(error.to_string()))?;
+        let mut detector = create()?;
         let mut setups = Vec::new();
         let mut setup_bytes = 0usize;
         let start = data
@@ -638,16 +704,14 @@ fn evaluate_group_inner(
             if bar.open_time_unix >= to_open {
                 break;
             }
-            let pushed = detector
-                .push(bar)
-                .map_err(|error| StudyError::Detector(error.to_string()))?;
-            if pushed.status == PushStatus::Warmup {
+            let (status, setup) = detector(bar)?;
+            if status == PushStatus::Warmup {
                 summary.warmup_minutes += 1;
             }
-            if bar.open_time_unix >= from_open && pushed.status == PushStatus::Evaluated {
+            if bar.open_time_unix >= from_open && status == PushStatus::Evaluated {
                 summary.evaluated_minutes += 1;
             }
-            if let Some(setup) = pushed.setup
+            if let Some(setup) = setup
                 && setup.close_time_unix >= spec.from_unix
                 && setup.close_time_unix < spec.to_unix
             {
@@ -806,6 +870,52 @@ mod tests {
             "fromUnix":120,"toUnix":180,"direction":"short","seed":42
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn prepared_evaluation_scores_events_from_an_independent_detector() {
+        let mut spec = spec();
+        spec.direction = TradeDirection::Short;
+        spec.horizon_minutes = 2;
+        spec.tp_levels = vec![4.0];
+        spec.sl_levels = vec![4.0];
+        spec.min_closed_per_cell = 1;
+        spec.min_setups_per_day = 0.0;
+        let candidate = StudyCandidate {
+            params: spec.algorithm_params.clone(),
+            analytics: spec.analytics_params.clone(),
+        };
+        let input = StudyInput {
+            instruments: vec![InstrumentInput {
+                instrument: spec.instruments[0].clone(),
+                detector_bars: vec![DetectorBar { open_time_unix: 60, close: "100".into(), quote_turnover: "1".into() }],
+                candles: vec![
+                    setups_analytics::OhlcCandle { open_time_unix: 60, open: 100.0, high: 100.0, low: 100.0, close: 100.0 },
+                    setups_analytics::OhlcCandle { open_time_unix: 120, open: 100.0, high: 100.0, low: 90.0, close: 95.0 },
+                ],
+            }],
+            snapshot_hash: "fixture".into(),
+            captured_at: "fixture".into(),
+        };
+        let token = CancelToken::new();
+        let passes = std::sync::atomic::AtomicUsize::new(0);
+        let control = Control {
+            cancel: &token,
+            deadline: Instant::now() + std::time::Duration::from_secs(30),
+            detector_passes: &passes,
+        };
+        let mut scored = evaluate_prepared_group(&spec, &input, &[&candidate], &StudyLimits::default(), &control, None, 0, 0,
+            || Ok(|bar: &DetectorBar| Ok((PushStatus::Evaluated, Some(DetectorEvent {
+                open_time_unix: bar.open_time_unix,
+                close_time_unix: bar.open_time_unix + 60,
+                close_price: bar.close.clone(),
+            })))), None,
+        ).unwrap();
+        let scored = scored.pop().unwrap().unwrap();
+        assert_eq!(scored.summary.setup_count, 1);
+        assert_eq!(scored.summary.selected_setup_count, 1);
+        assert_eq!(scored.matrix[0].tp_count, 1);
+        assert_eq!(scored.summary.score, Some(1.0));
     }
 
     fn assert_scalar_grid(

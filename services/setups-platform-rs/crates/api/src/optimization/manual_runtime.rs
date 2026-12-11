@@ -68,12 +68,57 @@ fn study_format(job: &Job) -> Option<ManualStudyFormat> {
     job.study.spec["algorithmId"].as_str().and_then(manual_study_format)
 }
 
+pub(crate) enum ManualOperation<'a> {
+    Execute { url: &'a str, key: &'a str },
+    Stop,
+}
+
+type Execution<'a> = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>>;
+pub(crate) type ManualExecutor = for<'a> fn(
+    &'a PgPool, Job, ManualOperation<'a>, &'a OptimizationConfig, &'a CancellationToken, &'a AtomicBool,
+) -> Execution<'a>;
+
+pub(crate) fn numeric<'a>(pool: &'a PgPool, job: Job, operation: ManualOperation<'a>, fallback: &'a OptimizationConfig, stop: &'a CancellationToken, available: &'a AtomicBool) -> Execution<'a> {
+    Box::pin(async move {
+        match operation {
+            ManualOperation::Execute { url, key } => { let _ = execute_with_native(pool, job, url, key, fallback, stop, available, None).await; }
+            ManualOperation::Stop => { let _ = settle_stop_with_native(pool, job, fallback, stop, available, None).await; }
+        }
+    })
+}
+
+pub(crate) fn resistance_executor<'a>(pool: &'a PgPool, job: Job, operation: ManualOperation<'a>, fallback: &'a OptimizationConfig, stop: &'a CancellationToken, available: &'a AtomicBool) -> Execution<'a> {
+    Box::pin(async move {
+        match operation {
+            ManualOperation::Execute { url, key } => native_caller::execute(pool, &job, url, key, fallback, stop, available).await,
+            ManualOperation::Stop => native_caller::settle_stop(pool, &job, fallback, stop, available).await,
+        }
+    })
+}
+
+fn executor(job: &Job) -> ManualExecutor {
+    job.study.spec["algorithmId"].as_str().and_then(crate::controls::manual_executor).unwrap_or(numeric)
+}
+
+#[cfg(test)]
+pub(crate) fn dispatch_fixture<'a>(pool: &'a PgPool, job: Job, operation: ManualOperation<'a>, _: &'a OptimizationConfig, stop: &'a CancellationToken, available: &'a AtomicBool) -> Execution<'a> {
+    Box::pin(async move {
+        assert!(matches!(operation, ManualOperation::Stop | ManualOperation::Execute { url: "fixture-url", key: "fixture-key" }));
+        let execute = matches!(operation, ManualOperation::Execute { .. });
+        if pool.is_closed() {
+            available.store(execute, Ordering::SeqCst);
+            return;
+        }
+        terminal(pool, &job, TerminalPayload {
+            id: job.study.id, status: if execute { "completed" } else { "cancelled" },
+            progress: job.study.progress.clone(), events: job.study.events.clone(),
+            result: Some(json!({"fixture": "manual-registry", "best": null})), error: None, archive: None,
+        }, stop, available).await;
+    })
+}
+
 pub(super) async fn execute(pool:&PgPool,job:Job,url:&str,key:&str,fallback:&OptimizationConfig,stop:&CancellationToken,available:&AtomicBool) {
-    if study_format(&job) == Some(ManualStudyFormat::ResistanceV1) {
-        native_caller::execute(pool,&job,url,key,fallback,stop,available).await;
-        return;
-    }
-    let _=execute_with_native(pool,job,url,key,fallback,stop,available,None).await;
+    executor(&job)(pool, job, ManualOperation::Execute { url, key }, fallback, stop, available).await;
 }
 
 // Explicit test/caller seam. The actual caller above owns trusted context and
@@ -185,9 +230,9 @@ async fn inner(pool:&PgPool,job:&Job,spec:StudyRequest,url:&str,key:&str,fallbac
     let mut progress_state=latest.clone();let progress_job=job.clone();let(sender,receiver)=watch::channel(progress_state.clone());
     let shutdown=stop.clone();
     let mut cpu=tokio::task::spawn_blocking(move|| {
-        core::search_manual_resumable(&spec,&input,&limits,ManualSearchControl{cancel:&cpu_cancel,pause:&cpu_pause,remaining_budget:remaining,resume_checkpoint:checkpoint.as_deref(),max_checkpoint_bytes},
-            move|update|{progress_state.merge(update,0.0);progress_state.progress.elapsed_seconds=progress_job.elapsed_ms() as f64/1000.0;sender.send_replace(progress_state.clone());},
-            |info,bytes|{
+        let control=ManualSearchControl{cancel:&cpu_cancel,pause:&cpu_pause,remaining_budget:remaining,resume_checkpoint:checkpoint.as_deref(),max_checkpoint_bytes};
+        let progress=move|update|{progress_state.merge(update,0.0);progress_state.progress.elapsed_seconds=progress_job.elapsed_ms() as f64/1000.0;sender.send_replace(progress_state.clone());};
+        let checkpoint=|info: &core::ManualCheckpointInfo,bytes: &[u8]|{
                 let saved=loop {
                     match runtime.block_on(storage::checkpoint(&db_pool,&db_job,info.sequence,bytes,&storage_limits)) {
                         Ok(status)=>break status,
@@ -200,7 +245,11 @@ async fn inner(pool:&PgPool,job:&Job,spec:StudyRequest,url:&str,key:&str,fallbac
                 };
                 match saved.as_str(){"cancel_requested"=>callback_cancel.cancel(),"pausing"=>callback_pause.cancel(),_=>{}}
                 Ok(if callback_pause.is_cancelled(){CheckpointAction::Suspend}else{CheckpointAction::Continue})
-            })
+            };
+        match crate::controls::manual_numeric_module(&spec.algorithm_id) {
+            Some(module) => core::search_registered_manual(&spec,&input,&limits,control,progress,checkpoint,module),
+            None => core::search_manual_resumable(&spec,&input,&limits,control,progress,checkpoint),
+        }
     });
     let mut polling=tokio::time::interval(POLL);polling.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut persistence_error=None;
@@ -240,11 +289,7 @@ pub(super) async fn settle_stops(pool:&PgPool,config:&OptimizationConfig,stop:&C
     }
 }
 async fn settle_stop(pool:&PgPool,job:Job,fallback:&OptimizationConfig,stop:&CancellationToken,available:&AtomicBool) {
-    if study_format(&job) == Some(ManualStudyFormat::ResistanceV1) {
-        native_caller::settle_stop(pool,&job,fallback,stop,available).await;
-        return;
-    }
-    let _=settle_stop_with_native(pool,job,fallback,stop,available,None).await;
+    executor(&job)(pool, job, ManualOperation::Stop, fallback, stop, available).await;
 }
 
 // Explicit opt-in settlement also dispatches BEFORE the v1 request/artifact
@@ -264,7 +309,8 @@ pub(super) async fn settle_stop_with_native(pool:&PgPool,job:Job,fallback:&Optim
             if state.identity!=identity(&job,&config){return Err(JobError::new("manual_identity_incompatible","Private identity changed"));}
             if let (Some(bytes),Some(manifest),Some(cutoff))=(state.checkpoint,state.manifest,state.observation_cutoff) {
                 let limits=config.study_limits();let max=config.manual.max_checkpoint_bytes as usize;
-                return tokio::task::spawn_blocking(move||core::export_manual_checkpoint_partial(&spec,core::ManualCheckpointIdentity{snapshot_hash:&manifest.snapshot_hash,captured_at:&manifest.captured_at,observation_cutoff:cutoff},&limits,&bytes,max))
+                let module=crate::controls::manual_numeric_module(&spec.algorithm_id);
+                return tokio::task::spawn_blocking(move||core::export_registered_manual_partial(&spec,core::ManualCheckpointIdentity{snapshot_hash:&manifest.snapshot_hash,captured_at:&manifest.captured_at,observation_cutoff:cutoff},&limits,&bytes,max,module))
                     .await.map_err(|e|JobError::new("manual_partial_join",e.to_string()))?.map_err(engine);
             }
         }
@@ -317,24 +363,54 @@ async fn terminal(pool:&PgPool,job:&Job,mut payload:TerminalPayload,stop:&Cancel
     if payload.result.as_ref().is_some_and(|v|serde_json::to_vec(v).map_or(true,|b|b.len()>8*1024*1024)){
         payload.status="failed";payload.result=None;payload.archive=None;payload.error=Some(json!({"code":"resource_limit","message":"Manual result exceeds byte cap"}));
     }
-    let mut attempt=0u64;
+    let failure = write_terminal(pool, job, stop, available, (payload, 0u64), |(mut payload, mut attempt)| async move {
+        let result=db::finish_fenced(pool,payload.id,Some(job.epoch),payload.status,&payload.progress,payload.result.as_ref(),payload.error.as_ref(),&payload.events,payload.archive.as_ref()).await;
+        let step = match result {
+            Ok(())=>TerminalStep::Committed { status: payload.status, has_archive: payload.archive.is_some() },
+            Err(error)=>{
+                if error.to_string().contains("execution epoch lost") { TerminalStep::Fenced }
+                else if settle_archive_failure(&mut payload,&error) { TerminalStep::RetryNow }
+                else {
+                    if attempt.is_multiple_of(60){eprintln!("manual finalization retry: id={} attempt={} {error}",payload.id,attempt+1);}
+                    attempt=attempt.saturating_add(1);
+                    TerminalStep::Retry
+                }
+            }
+        };
+        ((payload, attempt), step)
+    }).await;
+    debug_assert!(failure.is_none(), "legacy terminal writes handle failures in place");
+}
+
+enum TerminalStep {
+    Committed { status: &'static str, has_archive: bool },
+    Retry,
+    RetryNow,
+    Fenced,
+    Failed(JobError),
+}
+
+async fn write_terminal<S, F>(
+    pool: &PgPool, job: &Job, stop: &CancellationToken, available: &AtomicBool,
+    mut state: S, mut write: impl FnMut(S) -> F,
+) -> Option<JobError>
+where F: std::future::Future<Output = (S, TerminalStep)> {
     let mut retry = TerminalRetry::default();
     while retry.can_write(stop) {
-        let result=db::finish_fenced(pool,payload.id,Some(job.epoch),payload.status,&payload.progress,payload.result.as_ref(),payload.error.as_ref(),&payload.events,payload.archive.as_ref()).await;
-        match result {
-            Ok(())=>{
-                terminal_committed(pool,job,payload.status,payload.archive.is_some(),available).await;
-                return;
-            },
-            Err(error)=>{
-                if error.to_string().contains("execution epoch lost"){return;}
-                if settle_archive_failure(&mut payload,&error){continue;}
-                if attempt.is_multiple_of(60){eprintln!("manual finalization retry: id={} attempt={} {error}",payload.id,attempt+1);}
+        let (next, step) = write(state).await;
+        state = next;
+        match step {
+            TerminalStep::Committed { status, has_archive } => {
+                terminal_committed(pool, job, status, has_archive, available).await;
+                return None;
             }
+            TerminalStep::Retry => TerminalRetry::backoff(available).await,
+            TerminalStep::RetryNow => continue,
+            TerminalStep::Fenced => return None,
+            TerminalStep::Failed(error) => return Some(error),
         }
-        attempt=attempt.saturating_add(1);
-        TerminalRetry::backoff(available).await;
     }
+    None
 }
 
 #[derive(Default)]

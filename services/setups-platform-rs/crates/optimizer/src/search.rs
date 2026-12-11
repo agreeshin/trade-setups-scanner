@@ -1,5 +1,5 @@
 use crate::checkpoint::{BoundedBytes, SearchRng};
-use crate::evaluation::{Control, evaluate_group, limit, validate_input};
+use crate::evaluation::{Control, PrepareDetector, evaluate_group, limit, prepare_spike, validate_input};
 use crate::validation::{analytics_with_value, invalid, normalized_decimal, parse_params};
 use crate::*;
 use rand::{Rng, seq::SliceRandom};
@@ -396,12 +396,13 @@ impl Search {
 
     #[cfg(test)]
     fn next(&mut self) -> Result<Option<Proposal>, StudyError> {
-        self.next_controlled(|| false)
+        self.next_controlled(|| false, None)
     }
 
     fn next_controlled(
         &mut self,
         stopped: impl Fn() -> bool,
+        parameters: Option<&ManualParameterContract>,
     ) -> Result<Option<Proposal>, StudyError> {
         let mut consecutive_misses = 0;
         loop {
@@ -441,7 +442,7 @@ impl Search {
                     },
                 }
             };
-            if parse_params(&self.algorithm_id, &proposal.candidate.params).is_err() {
+            if validate_candidate(&self.algorithm_id, &proposal.candidate.params, parameters).is_err() {
                 self.invalid += 1;
                 consecutive_misses += 1;
                 continue;
@@ -572,6 +573,8 @@ pub fn run_study_with_original_minutes(
     let mut minutes=None;
     let exit=run_engine(spec,input,limits,cancel,progress,EngineMode{
         continuous:None,resume:None,manual_minutes:Some(&mut minutes),
+        prepare_detector:prepare_spike,
+        parameters:None,
         #[cfg(test)] manual_capture_observer:None,
     })?;
     match exit {
@@ -596,6 +599,8 @@ pub(crate) fn run_study_mode(
         progress,
         EngineMode {
             continuous,
+            prepare_detector: prepare_spike,
+            parameters: None,
             resume: None,
             manual_minutes:None,
             #[cfg(test)] manual_capture_observer:None,
@@ -634,6 +639,8 @@ impl<'a> From<ManualSearchControl<'a>> for ResumeControl<'a> {
 }
 struct EngineMode<'a> {
     continuous: Option<ContinuousContext>,
+    prepare_detector: PrepareDetector,
+    parameters: Option<&'a ManualParameterContract>,
     resume: Option<ResumeHooks<'a>>,
     manual_minutes:Option<&'a mut Option<ContinuousSelectedMinutes>>,
     // A scoped unit-test probe, never compiled into the native runtime or DTOs.
@@ -662,6 +669,8 @@ pub fn search_continuous_resumable(
         progress,
         EngineMode {
             continuous: Some(context),
+            prepare_detector: prepare_spike,
+            parameters: None,
             manual_minutes:None,
             #[cfg(test)] manual_capture_observer:None,
             resume: Some(ResumeHooks {
@@ -676,19 +685,79 @@ pub fn search_continuous_resumable(
 /// checkpoint callback must durably commit/ack the whole payload before returning
 /// Continue/Suspend; failure is fatal, never a successful pause. Each call owns
 /// only its current frontier, incumbent and matching original scalar ledger.
+pub struct ManualNumericModule {
+    pub parameters: ManualParameterContract,
+    pub prepare_detector: PrepareDetector,
+}
+
+impl ManualNumericModule {
+    pub const SPIKE: Self = Self {
+        parameters: ManualParameterContract {
+            algorithm_id: setups_domain::SPIKE_ALGORITHM_ID,
+            algorithm_version: setups_domain::SPIKE_ALGORITHM_VERSION,
+            fields: setups_domain::parameter_metadata::SPIKE_PARAMETERS.fields,
+            validate_candidate: |params| parse_params(setups_domain::SPIKE_ALGORITHM_ID, params).map(|_| ()),
+            max_warmup_minutes: crate::validation::spike_max_warmup_minutes,
+        },
+        prepare_detector: prepare_spike,
+    };
+
+    pub const SPIKE_DROP: Self = Self {
+        parameters: ManualParameterContract {
+            algorithm_id: setups_domain::SPIKE_DROP_ALGORITHM_ID,
+            algorithm_version: setups_domain::SPIKE_DROP_ALGORITHM_VERSION,
+            fields: setups_domain::parameter_metadata::SPIKE_DROP_PARAMETERS.fields,
+            validate_candidate: |params| parse_params(setups_domain::SPIKE_DROP_ALGORITHM_ID, params).map(|_| ()),
+            max_warmup_minutes: crate::validation::spike_max_warmup_minutes,
+        },
+        prepare_detector: prepare_spike,
+    };
+}
+
+fn validate_candidate(id: &str, params: &ParamMap, module: Option<&ManualParameterContract>) -> Result<(), StudyError> {
+    match module {
+        Some(module) => module.validate_params(params),
+        None => parse_params(id, params).map(|_| ()),
+    }
+}
+
 pub fn search_manual_resumable(
     spec: &StudyRequest,
     input: &StudyInput,
     limits: &StudyLimits,
     control: ManualSearchControl<'_>,
     progress: impl FnMut(StudyUpdate),
+    checkpoint: impl FnMut(&ManualCheckpointInfo, &[u8]) -> Result<CheckpointAction, StudyError>,
+) -> Result<ManualSearchExit, StudyError> {
+    search_manual_with_detector(spec, input, limits, control, progress, checkpoint, prepare_spike, None)
+}
+
+pub fn search_registered_manual(
+    spec: &StudyRequest, input: &StudyInput, limits: &StudyLimits, control: ManualSearchControl<'_>,
+    progress: impl FnMut(StudyUpdate),
+    checkpoint: impl FnMut(&ManualCheckpointInfo, &[u8]) -> Result<CheckpointAction, StudyError>,
+    module: &ManualNumericModule,
+) -> Result<ManualSearchExit, StudyError> {
+    search_manual_with_detector(spec, input, limits, control, progress, checkpoint, module.prepare_detector, Some(&module.parameters))
+}
+
+fn search_manual_with_detector(
+    spec: &StudyRequest,
+    input: &StudyInput,
+    limits: &StudyLimits,
+    control: ManualSearchControl<'_>,
+    progress: impl FnMut(StudyUpdate),
     mut checkpoint: impl FnMut(&ManualCheckpointInfo, &[u8]) -> Result<CheckpointAction, StudyError>,
+    prepare_detector: PrepareDetector,
+    parameters: Option<&ManualParameterContract>,
 ) -> Result<ManualSearchExit, StudyError> {
     let observation_cutoff = manual_forecast_observation_cutoff(spec, input)?;
     let cancel = control.cancel;
     let mut minutes = None;
     let exit = run_engine(spec, input, limits, cancel, progress, EngineMode {
         continuous: None,
+        prepare_detector,
+        parameters,
         resume: Some(ResumeHooks { control: control.into(), checkpoint: &mut checkpoint }),
         manual_minutes: Some(&mut minutes),
         #[cfg(test)] manual_capture_observer: None,
@@ -711,8 +780,11 @@ fn run_engine(
     mut mode: EngineMode<'_>,
 ) -> Result<ContinuousSearchExit, StudyError> {
     let continuous = mode.continuous;
+    let prepare_detector = mode.prepare_detector;
     if let Some(context) = continuous {
         validate_continuous_request(spec, context)?;
+    } else if let Some(parameters) = mode.parameters {
+        parameters.required_input_bounds(spec)?;
     } else {
         validate_request(spec, &default_parameter_descriptors(&spec.algorithm_id)?)?;
     }
@@ -779,7 +851,7 @@ fn run_engine(
                 if let Some(context) = continuous {
                     decode_checkpoint(bytes, spec, input, context, limits, hooks.control.max_checkpoint_bytes)
                 } else {
-                    let state = decode_manual_checkpoint(bytes, spec, manual_identity.unwrap(), limits, hooks.control.max_checkpoint_bytes)?;
+                    let state = decode_manual_checkpoint(bytes, spec, manual_identity.unwrap(), limits, hooks.control.max_checkpoint_bytes, mode.parameters)?;
                     if let Some(minutes) = mode.manual_minutes.as_deref_mut() {
                         *minutes = state.original_archive.map(|archive| archive.minutes);
                     }
@@ -940,7 +1012,7 @@ fn run_engine(
             if control.stopped() {
                 break;
             }
-            match search.next_controlled(|| control.stopped())? {
+            match search.next_controlled(|| control.stopped(), mode.parameters)? {
                 Some(proposal) => batch.push(proposal),
                 None => break,
             }
@@ -1044,6 +1116,7 @@ fn run_engine(
                             &worker_limits,
                             stats.as_ref().expect("validated stats"),
                             &control,
+                            prepare_detector,
                         )?
                     };
                     Ok(indexes.iter().copied().zip(evaluated).map(|(index, value)| {
@@ -1124,6 +1197,7 @@ fn run_engine(
                         let Some((verified,minutes))=crate::evaluation::evaluate_manual_with_minutes(
                             spec,input,&batch[index].candidate,ContinuousCaptureCell{tp_pct:pair.tp_pct,sl_pct:pair.sl_pct},
                             evaluation.summary.setup_count,&promotion_limits,stats.as_ref().expect("validated stats"),&control,
+                            prepare_detector,
                             #[cfg(test)] Some(&mut observe),
                         )? else {interrupted=true;continue;};
                         if verified!=evaluation {return Err(StudyError::Execution("manual incumbent capture differs from completed candidate".into()));}
@@ -1423,12 +1497,13 @@ fn decode_checkpoint(
     validate_checkpoint(&state, spec, ManualCheckpointIdentity {
         snapshot_hash: &input.snapshot_hash, captured_at: &input.captured_at,
         observation_cutoff: context.observation_cutoff,
-    }, CONTINUOUS_OPTIMIZER_VERSION, limits)?;
+    }, CONTINUOUS_OPTIMIZER_VERSION, limits, None)?;
     Ok(state)
 }
 
 fn decode_manual_checkpoint(bytes: &[u8], spec: &StudyRequest,
     identity: ManualCheckpointIdentity<'_>, limits: &StudyLimits, max_bytes: usize,
+    parameters: Option<&ManualParameterContract>,
 ) -> Result<ManualCheckpoint<Search, Option<ManualOriginalArchive>>, StudyError> {
     if max_bytes == 0 || limits.max_working_bytes == 0 {
         return Err(checkpoint_error("invalid manual checkpoint budget"));
@@ -1443,7 +1518,7 @@ fn decode_manual_checkpoint(bytes: &[u8], spec: &StudyRequest,
     {
         return Err(checkpoint_error("incompatible manual envelope/version/trailing bytes"));
     }
-    validate_checkpoint(&checkpoint.state, spec, identity, OPTIMIZER_VERSION, limits)?;
+    validate_checkpoint(&checkpoint.state, spec, identity, OPTIMIZER_VERSION, limits, parameters)?;
     validate_manual_checkpoint(&checkpoint, spec, identity, limits)?;
     Ok(checkpoint)
 }
@@ -1459,9 +1534,21 @@ pub fn export_manual_checkpoint_partial(
     checkpoint: &[u8],
     max_checkpoint_bytes: usize,
 ) -> Result<(StudyOutcome, Option<ManualOriginalArchive>), StudyError> {
-    validate_request(spec, &default_parameter_descriptors(&spec.algorithm_id)?)?;
+    export_registered_manual_partial(spec, identity, limits, checkpoint, max_checkpoint_bytes, None)
+}
+
+pub fn export_registered_manual_partial(
+    spec: &StudyRequest, identity: ManualCheckpointIdentity<'_>, limits: &StudyLimits,
+    checkpoint: &[u8], max_checkpoint_bytes: usize, module: Option<&ManualNumericModule>,
+) -> Result<(StudyOutcome, Option<ManualOriginalArchive>), StudyError> {
+    let parameters = module.map(|module| &module.parameters);
+    if let Some(parameters) = parameters {
+        parameters.required_input_bounds(spec)?;
+    } else {
+        validate_request(spec, &default_parameter_descriptors(&spec.algorithm_id)?)?;
+    }
     validate_limits(limits)?;
-    let checkpoint = decode_manual_checkpoint(checkpoint, spec, identity, limits, max_checkpoint_bytes)?;
+    let checkpoint = decode_manual_checkpoint(checkpoint, spec, identity, limits, max_checkpoint_bytes, parameters)?;
     let mut state = checkpoint.state;
     state.progress.phase = StudyPhase::Cleanup;
     finalize_best(spec, &state.search, &state.progress, &mut state.best, TerminationReason::Cancelled);
@@ -1484,7 +1571,7 @@ fn validate_manual_checkpoint(checkpoint: &ManualCheckpoint<Search, Option<Manua
         || identity.snapshot_hash.is_empty() || identity.snapshot_hash.len() > 256
         || identity.captured_at.is_empty() || identity.captured_at.len() > 64
         || identity.observation_cutoff % 60 != 0
-        || identity.observation_cutoff > crate::validation::input_bounds_inner(spec)?.candles_to_unix
+        || identity.observation_cutoff > crate::validation::input_bounds_with_warmup(spec, 0)?.candles_to_unix
         || state.best.is_some() != checkpoint.original_archive.is_some()
     {
         return Err(checkpoint_error("invalid manual budget/identity/incumbent-archive pair"));
@@ -1582,6 +1669,7 @@ fn validate_manual_checkpoint(checkpoint: &ManualCheckpoint<Search, Option<Manua
 
 fn validate_checkpoint(state: &Checkpoint<Search>, spec: &StudyRequest,
     identity: ManualCheckpointIdentity<'_>, optimizer_version: &str, limits: &StudyLimits,
+    parameters: Option<&ManualParameterContract>,
 ) -> Result<(), StudyError> {
     let manual = optimizer_version == OPTIMIZER_VERSION;
     if state.version != crate::checkpoint::FORMAT_VERSION
@@ -1794,7 +1882,7 @@ fn validate_checkpoint(state: &Checkpoint<Search>, spec: &StudyRequest,
         {
             return Err(checkpoint_error("invalid incumbent/matrix/provenance"));
         }
-        parse_params(&spec.algorithm_id, &best.params).map_err(checkpoint_error)?;
+        validate_candidate(&spec.algorithm_id, &best.params, parameters).map_err(checkpoint_error)?;
     }
     Ok(())
 }
@@ -1834,6 +1922,97 @@ mod tests {
     }
 
     #[test]
+    fn manual_search_resumes_with_the_same_independent_detector_and_archive() {
+        use crate::evaluation::{DetectorEvent, InputStats, PreparedDetector};
+        use setups_domain::{DetectorBar, PushStatus};
+
+        fn prepare(spec: &StudyRequest, _: &ParamMap, _: &InputStats) -> Result<PreparedDetector, StudyError> {
+            let first_close = spec.from_unix;
+            Ok(PreparedDetector {
+                warmup_minutes: 0,
+                working_bytes: 256,
+                create: Box::new(move || Ok(Box::new(move |bar: &DetectorBar| {
+                    let close = bar.open_time_unix + 60;
+                    Ok((PushStatus::Evaluated, (close == first_close).then(|| DetectorEvent {
+                        open_time_unix: bar.open_time_unix,
+                        close_time_unix: close,
+                        close_price: bar.close.clone(),
+                    })))
+                }))),
+            })
+        }
+
+        let (mut spec, input) = manual_fixture();
+        spec.algorithm_id = "independent-search-fixture".into();
+        spec.algorithm_version = "1".into();
+        spec.algorithm_params = BTreeMap::from([("lookback".into(), json!(2))]);
+        let module = ManualNumericModule {
+            parameters: ManualParameterContract {
+                algorithm_id: "independent-search-fixture", algorithm_version: "1",
+                fields: || json!([{ "key":"lookback", "type":"integer", "min":1, "max":10 }]),
+                validate_candidate: |_| Ok(()), max_warmup_minutes: |_| Ok(2),
+            },
+            prepare_detector: prepare,
+        };
+        let limits = StudyLimits { cpu_threads: 1, batch_size: 1, ..Default::default() };
+        let cancel = CancelToken::new();
+        let pause = CancelToken::new();
+        let run = |split: bool| {
+            let mut snapshots = Vec::new();
+            let mut committed = None;
+            let mut resumed = false;
+            loop {
+                let mut next = None;
+                let control = ManualSearchControl {
+                    cancel: &cancel, pause: &pause, resume_checkpoint: committed.as_deref(),
+                    remaining_budget: Duration::from_secs(30), max_checkpoint_bytes: 4 * 1024 * 1024,
+                };
+                let exit = search_registered_manual(&spec, &input, &limits, control, |_| {}, |info, bytes| {
+                    let mut state: ManualCheckpoint<Search, Option<ManualOriginalArchive>> = ciborium::de::from_reader(bytes).unwrap();
+                    state.state.elapsed_nanos = 0;
+                    state.state.progress.elapsed_seconds = 0.0;
+                    let mut normalized = Vec::new();
+                    ciborium::ser::into_writer(&state, &mut normalized).unwrap();
+                    snapshots.push(normalized);
+                    if split && !resumed && info.sequence == 1 {
+                        next = Some(bytes.to_vec());
+                        Ok(CheckpointAction::Suspend)
+                    } else {
+                        Ok(CheckpointAction::Continue)
+                    }
+                }, &module).unwrap();
+                match exit {
+                    ManualSearchExit::Suspended(info) => {
+                        assert_eq!(info.sequence, 1);
+                        assert!(!resumed);
+                        committed = Some(next.expect("committed checkpoint"));
+                        let identity = ManualCheckpointIdentity {
+                            snapshot_hash: &input.snapshot_hash, captured_at: &input.captured_at,
+                            observation_cutoff: manual_forecast_observation_cutoff(&spec, &input).unwrap(),
+                        };
+                        let (stopped, archive) = export_registered_manual_partial(&spec, identity, &limits,
+                            committed.as_deref().unwrap(), 4 * 1024 * 1024, Some(&module)).unwrap();
+                        assert_eq!(stopped.reason, TerminationReason::Cancelled);
+                        assert_eq!(archive.unwrap().minutes.points.len(), 1);
+                        resumed = true;
+                    }
+                    ManualSearchExit::Completed { mut outcome, original_archive } => {
+                        assert_eq!(resumed, split);
+                        outcome.progress.elapsed_seconds = 0.0;
+                        break (outcome, original_archive.expect("nonempty result must build the archive"), snapshots);
+                    }
+                }
+            }
+        };
+        let reference = run(false);
+        assert_eq!(reference.0.progress.evaluated_candidates, 2);
+        assert!(reference.0.best.as_ref().unwrap().score > 0.0);
+        assert_eq!(reference.0.baseline.as_ref().unwrap().setup_count, 1);
+        assert_eq!(reference.1.minutes.points.len(), 1);
+        assert_eq!(run(true), reference, "frontier, outcome, and ledger after a real resume");
+    }
+
+    #[test]
     fn manual_newer_promotion_interruption_keeps_complete_incumbent_and_archive() {
         let (spec,input)=manual_fixture();
         let limits=StudyLimits{cpu_threads:1,batch_size:1,max_setups_per_candidate:6,..Default::default()};
@@ -1858,7 +2037,7 @@ mod tests {
             };
             let exit=run_engine(&request,&input,&limits,&token,|update| {
                 if let Some(best)=update.incumbent {promotions.push(best.trial_index);}
-            },EngineMode{continuous:None,resume:None,manual_minutes:Some(&mut archive),manual_capture_observer:Some(&mut observer)}).unwrap();
+            },EngineMode{continuous:None,resume:None,manual_minutes:Some(&mut archive),prepare_detector:prepare_spike,parameters:None,manual_capture_observer:Some(&mut observer)}).unwrap();
             let ContinuousSearchExit::Completed(outcome)=exit else {panic!("manual study cannot suspend");};
             assert_eq!(reached,Some((1,1)),"interruption is inside the real newer capture");
             assert_eq!(outcome.reason,if timeout {TerminationReason::TimeBudget} else {TerminationReason::Cancelled});

@@ -62,6 +62,8 @@ async fn native_http_admission_auth_version_unknown_and_validation_precede_datab
     legacy["algorithmSearch"]=json!({});
     for (value,status,error) in [
         {let mut r=request();r["algorithmVersion"]=json!("0.0.0");(r,StatusCode::CONFLICT,"algorithm_version_changed")},
+        {let mut r=legacy.clone();r["algorithmId"]=json!("manual-dispatch-fixture");r["algorithmVersion"]=json!(setups_domain::SPIKE_ALGORITHM_VERSION);(r,StatusCode::SERVICE_UNAVAILABLE,"optimization_runtime_unavailable")},
+        {let mut r=legacy.clone();r["algorithmId"]=json!("manual-dispatch-fixture");r["algorithmVersion"]=json!(setups_domain::SPIKE_ALGORITHM_VERSION);r["algorithmParams"]["priceGrowthPct"]=json!("1001");(r,StatusCode::BAD_REQUEST,"invalid_request")},
         {let mut r=legacy.clone();r["algorithmVersion"]=json!("0.0.0");(r,StatusCode::CONFLICT,"algorithm_version_changed")},
         {let mut r=legacy;r["algorithmId"]=json!("unknown");(r,StatusCode::BAD_REQUEST,"unknown_algorithm")},
         {let mut r=request();r["direction"]=json!("long");(r,StatusCode::BAD_REQUEST,"invalid_request")},
@@ -118,12 +120,10 @@ async fn native_http_admission_uses_trusted_server_resource_ceilings_before_data
     pool.close().await;
 }
 
-#[tokio::test]
-#[ignore = "requires isolated Unix-socket TEST_DATABASE_URL and loopback HTTP"]
-async fn native_http_admission_genuine_http_typed_queue_draft_and_continuous_roundtrip() {
+async fn isolated_pool(database: &str) -> PgPool {
     use sqlx::postgres::{PgConnectOptions,PgPoolOptions};
     let options:PgConnectOptions=std::env::var("TEST_DATABASE_URL").expect("isolated TEST_DATABASE_URL required").parse().unwrap();
-    assert_eq!(options.get_database(),Some("native_http_admission_test"));
+    assert_eq!(options.get_database(),Some(database));
     let socket=options.get_socket().expect("private Unix socket required");
     assert_eq!(socket.parent(),Some(std::path::Path::new("/tmp/opencode")));
     assert!(socket.file_name().unwrap().to_str().unwrap().starts_with("native-http-admission."));
@@ -134,6 +134,119 @@ async fn native_http_admission_genuine_http_typed_queue_draft_and_continuous_rou
     sqlx::raw_sql(&baseline).execute(&pool).await.unwrap();
     sqlx::raw_sql("set search_path=public;create table kysely_migration(name varchar(255) primary key,timestamp varchar(255) not null);insert into kysely_migration values('0009_legacy','fixture')").execute(&pool).await.unwrap();
     setups_db::migrate::ensure_migrations(&pool).await.unwrap();
+    pool
+}
+
+#[tokio::test]
+#[ignore = "requires isolated Unix-socket TEST_DATABASE_URL and loopback HTTP"]
+async fn manual_registry_http_queue_and_history_roundtrip() {
+    let pool = isolated_pool("manual_registry_test").await;
+    let config = OptimizationConfig { batch_size: 1, ..Default::default() };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let market = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let market_url = format!("http://{}", market.local_addr().unwrap());
+    let from = request()["fromUnix"].as_i64().unwrap();
+    let market_app = Router::new()
+        .route("/v1/instruments", axum::routing::get(|| async {
+            Json(json!({"instruments":[{"id":42,"exchange":"fixture","category":"linear","symbol":"NATIVE","status":"active"}]}))
+        }))
+        .route("/v1/candles", axum::routing::get(move |axum::extract::Query(query): axum::extract::Query<std::collections::HashMap<String, String>>| async move {
+            if query.get("fromUnix").and_then(|value| value.parse::<i64>().ok()) != Some(from - 3 * 60) {
+                return (StatusCode::BAD_REQUEST, Json(json!({"error":"wrong module lookback"})));
+            }
+            let candles = [(from - 60, "100", "100"), (from, "90", "95")].map(|(time, low, close)| json!({
+                "instrumentId":42,"openTimeUnix":time,"open":"100","high":"100","low":low,"close":close,"volume":"1","quoteTurnover":"100"
+            }));
+            (StatusCode::OK, Json(json!({"candles":candles,"nextCursorUnix":null})))
+        }));
+    let market_server = tokio::spawn(async move { axum::serve(market, market_app).await.unwrap(); });
+    let runtime = start_optimization_runtime(pool.clone(), market_url, "fixture-key".into(), config.clone()).await.unwrap();
+    let app = optimization_router(Arc::new(OptimizationState {
+        pool: pool.clone(), auth: Arc::new(SessionAuth::new(&[KEY.into()])), config,
+        notify: runtime.notify.clone(), available: runtime.available.clone(),
+    }));
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
+    let result = std::panic::AssertUnwindSafe(async {
+        let client = reqwest::Client::builder().timeout(Duration::from_secs(3)).no_proxy().build().unwrap();
+        let mut spec = request();
+        spec["algorithmId"] = json!("manual-numeric-fixture");
+        spec["algorithmVersion"] = json!("1");
+        spec["algorithmParams"] = json!({"lookback":2});
+        spec["algorithmSearch"] = json!({});
+        let response = client.post(format!("{base}/v1/optimization-studies")).header("x-api-key", KEY).json(&spec).send().await.unwrap();
+        let status = response.status();
+        let queued: Value = response.json().await.unwrap();
+        assert_eq!(status, StatusCode::ACCEPTED, "{queued}");
+        assert_eq!(queued["status"], "queued");
+        let id = queued["id"].as_i64().unwrap();
+        let detail = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let detail: Value = client.get(format!("{base}/v1/optimization-studies/{id}")).header("x-api-key", KEY)
+                    .send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+                match detail["status"].as_str() {
+                    Some("completed") if detail["currentPresentation"]["status"] == "available" => break detail,
+                    Some("completed") if detail["currentPresentation"]["reason"] == "study_presentation_not_initialized" => tokio::time::sleep(Duration::from_millis(20)).await,
+                    Some("queued" | "running") => tokio::time::sleep(Duration::from_millis(20)).await,
+                    _ => panic!("unexpected fixture outcome: {detail}"),
+                }
+            }
+        }).await.expect("runtime must claim and complete the registered fixture");
+        assert_eq!(detail["result"]["best"]["score"], 1.0);
+        assert_eq!(detail["result"]["best"]["params"]["lookback"], 2);
+        assert_eq!(detail["spec"]["algorithmId"], spec["algorithmId"]);
+        assert_eq!(detail["spec"]["algorithmVersion"], spec["algorithmVersion"]);
+        let history: Value = client.get(format!("{base}/v1/optimization-studies?algorithmId=manual-numeric-fixture"))
+            .header("x-api-key", KEY).send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+        assert_eq!(history["total"], 1);
+        assert_eq!(history["studies"][0]["id"], id);
+        assert_eq!(history["studies"][0]["status"], "completed");
+
+        // Request a pause just as the first winning checkpoint commits. The
+        // next batch acknowledges it through the real worker and Stop scanner.
+        sqlx::raw_sql("create function pause_fixture_checkpoint() returns trigger language plpgsql as $$
+            begin if new.checkpoint_sequence=1 then update optimization_studies set status='pausing'
+            where id=new.study_id and status='running'; end if; return new; end $$;
+            create trigger pause_fixture_checkpoint after update of checkpoint_sequence on manual_runtime_artifacts
+            for each row execute function pause_fixture_checkpoint()").execute(&pool).await.unwrap();
+        spec["maxTrials"] = json!(4);
+        spec["analyticsSearch"] = json!({"clusterEnabled":[true],"clusterGapMinutes":[20,30,40]});
+        let queued: Value = client.post(format!("{base}/v1/optimization-studies")).header("x-api-key", KEY)
+            .json(&spec).send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+        let id = queued["id"].as_i64().unwrap();
+        let wait_status = |expected: &'static str| {
+            let client = &client;
+            let url = format!("{base}/v1/optimization-studies/{id}");
+            tokio::time::timeout(Duration::from_secs(5), async move {
+                loop {
+                    let detail: Value = client.get(&url).header("x-api-key", KEY).send().await.unwrap()
+                        .error_for_status().unwrap().json().await.unwrap();
+                    if detail["status"] == expected { break detail; }
+                    assert!(matches!(detail["status"].as_str(), Some("queued" | "running" | "pausing" | "paused" | "cancel_requested")), "{detail}");
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+        };
+        assert_eq!(wait_status("paused").await.unwrap()["progress"]["bestScore"], 1.0);
+        assert_eq!(client.post(format!("{base}/v1/optimization-studies/{id}/cancel")).header("x-api-key", KEY)
+            .send().await.unwrap().status(), StatusCode::ACCEPTED);
+        let stopped = wait_status("cancelled").await.unwrap();
+        assert_eq!(stopped["result"]["best"]["score"], 1.0);
+        assert_eq!(stopped["result"]["best"]["partial"], true);
+    }).catch_unwind().await;
+    server.abort();
+    let _ = server.await;
+    runtime.stop().await;
+    market_server.abort();
+    let _ = market_server.await;
+    pool.close().await;
+    if let Err(panic) = result { std::panic::resume_unwind(panic); }
+}
+
+#[tokio::test]
+#[ignore = "requires isolated Unix-socket TEST_DATABASE_URL and loopback HTTP"]
+async fn native_http_admission_genuine_http_typed_queue_draft_and_continuous_roundtrip() {
+    let pool = isolated_pool("native_http_admission_test").await;
     let mut owner=pool.acquire().await.unwrap().detach();
     // Admission ownership fixture only: no worker, claim, market IO or execution.
     sqlx::query("select pg_advisory_lock($1)").bind(db::RUNTIME_LOCK).execute(&mut owner).await.unwrap();

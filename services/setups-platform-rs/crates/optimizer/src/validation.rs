@@ -1,9 +1,7 @@
 use crate::*;
 use serde_json::Value;
 use setups_domain::decimal::{Decimal, compare_scaled};
-use setups_domain::{
-    AlgorithmParams, SPIKE_ALGORITHM_ID, SPIKE_DROP_ALGORITHM_ID, SpikeDropParams, SpikeParams,
-};
+use setups_domain::{AlgorithmParams, parameter_metadata::{NumericParameters, ParameterDecoder, numeric_parameters}};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(crate) fn invalid(message: impl Into<String>) -> StudyError {
@@ -17,6 +15,10 @@ pub fn default_parameter_descriptors(
 ) -> Result<BTreeMap<String, ParameterDescriptor>, StudyError> {
     let metadata =
         setups_domain::algorithm_fields(id).ok_or_else(|| invalid("unknown_algorithm"))?;
+    descriptors(&metadata)
+}
+
+fn descriptors(metadata: &Value) -> Result<BTreeMap<String, ParameterDescriptor>, StudyError> {
     metadata
         .as_array()
         .expect("module metadata array")
@@ -146,7 +148,16 @@ fn validate_field(key: &str, value: &Value, field: &ParameterDescriptor) -> Resu
 }
 
 pub fn parse_params(id: &str, params: &ParamMap) -> Result<AlgorithmParams, StudyError> {
-    let fields = default_parameter_descriptors(id)?;
+    let module = numeric_parameters(id).ok_or_else(|| invalid("unknown_algorithm"))?;
+    parse_module_params(params, &descriptors(&(module.fields)())?, module.decode)
+}
+
+fn parse_module_params(params: &ParamMap, fields: &BTreeMap<String, ParameterDescriptor>, decode: ParameterDecoder) -> Result<AlgorithmParams, StudyError> {
+    validate_module_fields(params, fields)?;
+    decode_spike_params(params, decode)
+}
+
+fn validate_module_fields(params: &ParamMap, fields: &BTreeMap<String, ParameterDescriptor>) -> Result<(), StudyError> {
     if params.len() != fields.len() {
         return Err(invalid(
             "algorithmParams must contain exactly the module fields",
@@ -161,18 +172,12 @@ pub fn parse_params(id: &str, params: &ParamMap) -> Result<AlgorithmParams, Stud
                 .ok_or_else(|| invalid(format!("unknown algorithm field {key}")))?,
         )?;
     }
+    Ok(())
+}
+
+fn decode_spike_params(params: &ParamMap, decode: ParameterDecoder) -> Result<AlgorithmParams, StudyError> {
     let value = serde_json::to_value(params).map_err(|error| invalid(error.to_string()))?;
-    let params = match id {
-        SPIKE_ALGORITHM_ID => AlgorithmParams::Spike(
-            serde_json::from_value::<SpikeParams>(value)
-                .map_err(|error| invalid(error.to_string()))?,
-        ),
-        SPIKE_DROP_ALGORITHM_ID => AlgorithmParams::SpikeDrop(
-            serde_json::from_value::<SpikeDropParams>(value)
-                .map_err(|error| invalid(error.to_string()))?,
-        ),
-        _ => return Err(invalid("unknown_algorithm")),
-    };
+    let params = decode(value).map_err(|error| invalid(error.to_string()))?;
     if params.baseline_short_days() > params.baseline_long_days() {
         return Err(invalid(
             "baselineShortDays must not exceed baselineLongDays",
@@ -254,10 +259,72 @@ pub(crate) fn validate_request_mode(
     fields: &BTreeMap<String, ParameterDescriptor>,
     continuous: bool,
 ) -> Result<(), StudyError> {
-    let params = parse_params(&spec.algorithm_id, &spec.algorithm_params)?;
+    let module = numeric_parameters(&spec.algorithm_id).ok_or_else(|| invalid("unknown_algorithm"))?;
+    let builtin = descriptors(&(module.fields)())?;
+    validate_request_fields(spec, fields, &builtin, continuous, || {
+        validate_spike_version(spec, module.decode)
+    })
+}
+
+pub fn validate_registered_manual_request(spec: &StudyRequest, module: NumericParameters) -> Result<(), StudyError> {
+    let builtin = descriptors(&(module.fields)())?;
+    validate_request_fields(spec, &builtin, &builtin, false, || {
+        validate_spike_version(spec, module.decode)
+    })
+}
+
+fn validate_spike_version(spec: &StudyRequest, decode: ParameterDecoder) -> Result<(), StudyError> {
+    let params = decode_spike_params(&spec.algorithm_params, decode)?;
     if spec.algorithm_version != params.algorithm_version() {
         return Err(invalid("algorithm_version_changed"));
     }
+    Ok(())
+}
+
+/// Module-owned validation and frozen-input lookback, independent of any
+/// concrete detector's parameter representation.
+pub struct ManualParameterContract {
+    pub algorithm_id: &'static str,
+    pub algorithm_version: &'static str,
+    pub fields: fn() -> Value,
+    pub validate_candidate: fn(&ParamMap) -> Result<(), StudyError>,
+    pub max_warmup_minutes: fn(&StudyRequest) -> Result<i64, StudyError>,
+}
+
+impl ManualParameterContract {
+    pub fn validate_params(&self, params: &ParamMap) -> Result<(), StudyError> {
+        validate_module_fields(params, &descriptors(&(self.fields)())?)?;
+        (self.validate_candidate)(params)
+    }
+
+    pub fn validate(&self, spec: &StudyRequest) -> Result<(), StudyError> {
+        if spec.algorithm_id != self.algorithm_id {
+            return Err(invalid("unknown_algorithm"));
+        }
+        let fields = descriptors(&(self.fields)())?;
+        validate_request_fields(spec, &fields, &fields, false, || {
+            if spec.algorithm_version != self.algorithm_version {
+                return Err(invalid("algorithm_version_changed"));
+            }
+            (self.validate_candidate)(&spec.algorithm_params)
+        })
+    }
+
+    pub fn required_input_bounds(&self, spec: &StudyRequest) -> Result<InputBounds, StudyError> {
+        self.validate(spec)?;
+        input_bounds_with_warmup(spec, (self.max_warmup_minutes)(spec)?)
+    }
+}
+
+fn validate_request_fields(
+    spec: &StudyRequest,
+    fields: &BTreeMap<String, ParameterDescriptor>,
+    builtin: &BTreeMap<String, ParameterDescriptor>,
+    continuous: bool,
+    validate_baseline: impl FnOnce() -> Result<(), StudyError>,
+) -> Result<(), StudyError> {
+    validate_module_fields(&spec.algorithm_params, builtin)?;
+    validate_baseline()?;
     if spec.from_unix < 0
         || spec.to_unix > 253_402_300_740
         || spec.from_unix >= spec.to_unix
@@ -323,7 +390,6 @@ pub(crate) fn validate_request_mode(
         }
     }
     validate_analytics(&spec.analytics_params)?;
-    let builtin = default_parameter_descriptors(&spec.algorithm_id)?;
     for (key, value) in &spec.algorithm_params {
         let descriptor = fields
             .get(key)
@@ -370,6 +436,10 @@ pub fn required_input_bounds(spec: &StudyRequest) -> Result<InputBounds, StudyEr
 }
 
 pub(crate) fn input_bounds_inner(spec: &StudyRequest) -> Result<InputBounds, StudyError> {
+    input_bounds_with_warmup(spec, spike_max_warmup_minutes(spec)?)
+}
+
+pub(crate) fn spike_max_warmup_minutes(spec: &StudyRequest) -> Result<i64, StudyError> {
     let baseline = parse_params(&spec.algorithm_id, &spec.algorithm_params)?;
     let mut max_days = i64::from(baseline.baseline_long_days());
     // The module adapter is the only component interpreting its warmup field.
@@ -382,6 +452,13 @@ pub(crate) fn input_bounds_inner(spec: &StudyRequest) -> Result<InputBounds, Stu
             );
         }
     }
+    max_days.checked_mul(1440).ok_or_else(|| invalid("input time bounds overflow"))
+}
+
+pub(crate) fn input_bounds_with_warmup(spec: &StudyRequest, max_warmup_minutes: i64) -> Result<InputBounds, StudyError> {
+    if max_warmup_minutes < 0 {
+        return Err(invalid("negative detector warmup"));
+    }
     let mut max_shift = spec.analytics_params.time_shift_minutes;
     if let Some(values) = spec.analytics_search.get("timeShiftMinutes") {
         for value in values {
@@ -393,7 +470,6 @@ pub(crate) fn input_bounds_inner(spec: &StudyRequest) -> Result<InputBounds, Stu
         }
     }
     let overflow = || invalid("input time bounds overflow");
-    let max_warmup_minutes = max_days.checked_mul(1440).ok_or_else(overflow)?;
     let candles_from_unix = spec.from_unix.checked_sub(60).ok_or_else(overflow)?;
     let detector_to_unix = spec.to_unix.checked_sub(60).ok_or_else(overflow)?;
     let detector_from_unix = candles_from_unix
@@ -417,4 +493,44 @@ pub(crate) fn input_bounds_inner(spec: &StudyRequest) -> Result<InputBounds, Stu
         max_warmup_minutes,
         max_time_shift_minutes: max_shift,
     })
+}
+
+#[cfg(test)]
+mod manual_contract_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn independent_module_sets_frozen_bounds_and_validates_candidates() {
+        let module = ManualParameterContract {
+            algorithm_id: "range-fixture",
+            algorithm_version: "1",
+            fields: || json!([{ "key": "lookback", "type": "integer", "min": 1, "max": 60 }]),
+            validate_candidate: |params| {
+                if params["lookback"].as_i64().unwrap() % 2 == 0 { Ok(()) }
+                else { Err(invalid("fixture lookback must be even")) }
+            },
+            max_warmup_minutes: |spec| {
+                Ok(std::iter::once(&spec.algorithm_params["lookback"])
+                    .chain(spec.algorithm_search.get("lookback").into_iter().flatten())
+                    .map(|value| value.as_i64().unwrap()).max().unwrap())
+            },
+        };
+        let mut spec: StudyRequest = serde_json::from_value(json!({
+            "algorithmId":"range-fixture", "algorithmVersion":"1",
+            "algorithmParams":{"lookback":4}, "algorithmSearch":{"lookback":[8,12]},
+            "analyticsParams":AnalyticsParams::default(),
+            "instruments":[{"exchange":"bybit","category":"linear","symbol":"FIXTURE"}],
+            "fromUnix":1200, "toUnix":1800, "direction":"short", "seed":1,
+        })).unwrap();
+        assert!(numeric_parameters(&spec.algorithm_id).is_none());
+        let bounds = module.required_input_bounds(&spec).unwrap();
+        assert_eq!(bounds.max_warmup_minutes, 12);
+        assert_eq!(bounds.detector_from_unix, 1200 - 60 - 12 * 60);
+        for value in [7, 62] {
+            assert!(module.validate_params(&BTreeMap::from([("lookback".into(), json!(value))])).is_err());
+        }
+        spec.algorithm_version = "2".into();
+        assert!(matches!(module.required_input_bounds(&spec), Err(StudyError::InvalidRequest(reason)) if reason == "algorithm_version_changed"));
+    }
 }
