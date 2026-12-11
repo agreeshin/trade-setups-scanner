@@ -4,7 +4,8 @@ use crate::validation::{decimal, invalid, normalized_decimal, parse_params, vali
 use crate::*;
 use serde_json::Value;
 use setups_analytics::{
-    AnalyticsSetup, TradeDirection, find_candle_by_open_time, passes_price_change,
+    AnalyticsSetup, TradeDirection, find_candle_by_open_time, passes_price_change, touches_sl,
+    touches_tp,
 };
 use setups_detector::PriceVolumeSpikeDetector;
 use setups_domain::decimal::{Decimal, add, sub};
@@ -362,6 +363,29 @@ pub fn score_matrix(matrix: &[MatrixCell], min_closed_per_cell: usize) -> Option
     score.is_finite().then_some(score)
 }
 
+pub(crate) fn finalize_mean_cell<E>(
+    cell: &mut MatrixCell,
+    mut check: impl FnMut(usize, usize) -> Result<(), E>,
+) -> Result<(), E> {
+    cell.closed_count = cell.tp_count + cell.sl_count;
+    if cell.closed_count > 0 {
+        // Preserve the scalar summation order; callers keep their own cancellation cadence.
+        let mut sum = 0.0;
+        for index in 0..cell.tp_count {
+            check(index, index)?;
+            sum += cell.tp_pct;
+        }
+        for index in 0..cell.sl_count {
+            check(index, cell.tp_count + index)?;
+            sum -= cell.sl_pct;
+        }
+        let average = sum / cell.closed_count as f64;
+        cell.avg_move_pct = Some(average);
+        cell.risk_expectancy = Some(average / cell.sl_pct);
+    }
+    Ok(())
+}
+
 pub(crate) fn empty_matrix(spec: &StudyRequest) -> Vec<MatrixCell> {
     spec.tp_levels
         .iter()
@@ -514,21 +538,13 @@ pub(crate) fn accumulate_setup_with_daily(
             break;
         }
         for (index, price) in tp_prices.iter().enumerate() {
-            let hit = match spec.direction {
-                TradeDirection::Short => candle.low <= *price,
-                TradeDirection::Long => candle.high >= *price,
-            };
-            if tp_first[index].is_none() && hit {
+            if tp_first[index].is_none() && touches_tp(candle, *price, spec.direction) {
                 tp_first[index] = Some(candle.open_time_unix);
                 remaining_tp -= 1;
             }
         }
         for (index, price) in sl_prices.iter().enumerate() {
-            let hit = match spec.direction {
-                TradeDirection::Short => candle.high >= *price,
-                TradeDirection::Long => candle.low <= *price,
-            };
-            if sl_first[index].is_none() && hit {
+            if sl_first[index].is_none() && touches_sl(candle, *price, spec.direction) {
                 sl_first[index] = Some(candle.open_time_unix);
                 remaining_sl -= 1;
             }
@@ -791,28 +807,11 @@ where D: FnMut(&DetectorBar) -> Result<DetectorObservation, StudyError> {
                 evaluations.extend((evaluations.len()..candidates.len()).map(|_| None));
                 return Ok(evaluations);
             }
-            cell.closed_count = cell.tp_count + cell.sl_count;
-            if cell.closed_count > 0 {
-                // Exact operation order of aggregate_limit_outcomes: all TP moves
-                // followed by all SL moves, no rounded/count-weighted shortcut.
-                let mut sum = 0.0;
-                for index in 0..cell.tp_count {
-                    if index % 256 == 0 && control.stopped() {
-                        evaluations.extend((evaluations.len()..candidates.len()).map(|_| None));
-                        return Ok(evaluations);
-                    }
-                    sum += cell.tp_pct;
-                }
-                for index in 0..cell.sl_count {
-                    if index % 256 == 0 && control.stopped() {
-                        evaluations.extend((evaluations.len()..candidates.len()).map(|_| None));
-                        return Ok(evaluations);
-                    }
-                    sum -= cell.sl_pct;
-                }
-                let avg = sum / cell.closed_count as f64;
-                cell.avg_move_pct = Some(avg);
-                cell.risk_expectancy = Some(avg / cell.sl_pct);
+            if finalize_mean_cell(cell, |side_index, _| {
+                if side_index % 256 == 0 && control.stopped() { Err(()) } else { Ok(()) }
+            }).is_err() {
+                evaluations.extend((evaluations.len()..candidates.len()).map(|_| None));
+                return Ok(evaluations);
             }
         }
         if let Some(daily) = dailies.get(candidate_index)
@@ -870,6 +869,31 @@ mod tests {
             "fromUnix":120,"toUnix":180,"direction":"short","seed":42
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn mean_cell_preserves_bits_and_both_cancellation_indices() {
+        let mut cell = empty_matrix(&spec()).remove(0);
+        finalize_mean_cell::<()>(&mut cell, |_, _| unreachable!()).unwrap();
+        assert_eq!((cell.closed_count, cell.avg_move_pct, cell.risk_expectancy), (0, None, None));
+        cell.tp_count = 3;
+        cell.sl_count = 257;
+        cell.tp_pct = 0.1;
+        cell.sl_pct = 0.3;
+        let mut side_checks = Vec::new();
+        let mut combined_checks = Vec::new();
+        assert_eq!(finalize_mean_cell(&mut cell, |side, combined| {
+            if side % 256 == 0 { side_checks.push(combined); }
+            if combined % 256 == 0 { combined_checks.push(combined); }
+            if combined == 256 { Err(()) } else { Ok(()) }
+        }), Err(()));
+        assert_eq!(side_checks, [0, 3]);
+        assert_eq!(combined_checks, [0, 256]);
+        assert_eq!(cell.avg_move_pct, None);
+        finalize_mean_cell(&mut cell, |_, _| Ok::<_, ()>(())).unwrap();
+        let expected: f64 = (0..260).fold(0.0, |sum, i| sum + if i < 3 { 0.1 } else { -0.3 }) / 260.0;
+        assert_eq!(cell.avg_move_pct.unwrap().to_bits(), expected.to_bits());
+        assert_eq!(cell.risk_expectancy.unwrap().to_bits(), (expected / 0.3).to_bits());
     }
 
     #[test]

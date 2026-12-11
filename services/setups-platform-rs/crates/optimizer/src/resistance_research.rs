@@ -755,24 +755,12 @@ fn evaluate_research_impl(
             }
         }
         for cell in &mut matrix {
-            cell.closed_count = cell.tp_count + cell.sl_count;
-            if cell.closed_count > 0 {
-                // Preserve the established TP-then-SL floating summation order.
-                let mut sum = 0.0;
-                for i in 0..cell.closed_count {
-                    if i % 256 == 0 {
-                        cancelled(cancel, state.detector.core_steps)?;
-                    }
-                    sum += if i < cell.tp_count {
-                        cell.tp_pct
-                    } else {
-                        -cell.sl_pct
-                    };
+            crate::evaluation::finalize_mean_cell(cell, |_, index| {
+                if index % 256 == 0 {
+                    cancelled(cancel, state.detector.core_steps)?;
                 }
-                let average = sum / cell.closed_count as f64;
-                cell.avg_move_pct = Some(average);
-                cell.risk_expectancy = Some(average / cell.sl_pct);
-            }
+                Ok(())
+            })?;
         }
         let mean_score = if eligible >= spec.required_setup_count {
             crate::score_matrix(&matrix, spec.min_closed_per_cell)
