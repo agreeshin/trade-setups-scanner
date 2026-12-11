@@ -954,12 +954,8 @@ async fn compute(
         return Err("study_actual_source_identity_invalid");
     }
     let first_open = first_signal_open(source.replay_start()?);
-    if source.params.algorithm_id() != source.algorithm_id
-        || source.params.algorithm_version() != source.algorithm_version
-        || crate::replay::validate_algorithm_params(&source.params).is_some()
-    {
-        return Err("study_actual_algorithm_version_unavailable");
-    }
+    super::model::validate_replay_params(&source.algorithm_id, &source.algorithm_version, &source.params)
+        .map_err(|_| "study_actual_algorithm_version_unavailable")?;
     let client = MarketDataClient::new(&state.market_url, &state.market_key);
     let catalog = observe_stage(job, 0, "catalog", market_request(|| client.instruments(), None))
         .await

@@ -139,6 +139,23 @@ enum LoadedSource {
     Replay(Source),
 }
 
+pub(super) fn validate_replay_params(
+    id: &str,
+    version: &str,
+    params: &AlgorithmParams,
+) -> Result<(), &'static str> {
+    if params.algorithm_id() != id
+        || !setups_domain::parameter_metadata::numeric_parameters(id)
+            .is_some_and(|registration| registration.version == version)
+    {
+        return Err("algorithm_version_unavailable");
+    }
+    if crate::replay::validate_algorithm_params(params).is_some() {
+        return Err("winning_parameters_unavailable");
+    }
+    Ok(())
+}
+
 async fn replay_source(pool: &PgPool, study: i64, owner: &str, cutoff: Option<i64>) -> Result<Source, &'static str> {
     match load_source(pool, study, owner, cutoff, false).await? {
         LoadedSource::Replay(source) => Ok(source),
@@ -189,12 +206,7 @@ async fn load_source(
     let origin: String = row.get("origin");
     let params = match setups_optimizer::saved_algorithm_params(&spec.algorithm_id, &best.params) {
         Ok(params) => {
-            if params.algorithm_id() != spec.algorithm_id || params.algorithm_version() != spec.algorithm_version {
-                return Err("algorithm_version_unavailable");
-            }
-            if crate::replay::validate_algorithm_params(&params).is_some() {
-                return Err("winning_parameters_unavailable");
-            }
+            validate_replay_params(&spec.algorithm_id, &spec.algorithm_version, &params)?;
             Some(params)
         }
         Err(_) if view_only && origin == "manual"

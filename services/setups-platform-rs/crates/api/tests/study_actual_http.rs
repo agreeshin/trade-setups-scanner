@@ -560,6 +560,8 @@ async fn headless_default_automatic_runtime_skips_invalid_source_and_reports_can
     sqlx::query("delete from study_actual_continuous").execute(&pool).await.unwrap();
     let runtime=start_actual_runtime(state,2).await.unwrap();let completed=wait(&pool,valid,"completed").await;
     assert_eq!(completed["request_origin"],"automatic");assert!(db::get(&pool,"admin",invalid).await.unwrap().is_none(),"invalid source never admits or cleans an actual revision");
+    assert_eq!(completed["observed_through_unix"], completed["last_automatic_cutoff"]);
+    assert_eq!(completed["observed_through_unix"].as_i64().unwrap() % 60, 0);
     let (_,detail)=http(&app,"GET",&format!("/v1/optimization-studies/{valid}/actual")).await;canonical(&detail,valid);assert_eq!(detail["requestOrigin"],"automatic");
     assert_eq!(detail["fromUnix"], start - 60);
     assert_eq!(detail["report"]["researchPeriodEndUnix"], start - 60);
@@ -822,6 +824,9 @@ async fn real_history_http_is_canonical_before_first_refresh_queued_and_complete
         let runtime = start_actual_runtime(state, 2).await.unwrap();
         let completed = wait(&pool, id, "completed").await;
         let (status, detail) = http(&app, "GET", &actual).await;
+        assert_eq!(completed["observed_through_unix"], queued["observedThroughUnix"]);
+        assert_eq!(detail["observedThroughUnix"], queued["observedThroughUnix"]);
+        assert_eq!(queued["observedThroughUnix"].as_i64().unwrap() % 60, 0);
         assert_eq!(status, StatusCode::OK);
         canonical(&detail, id);
         assert_eq!(
