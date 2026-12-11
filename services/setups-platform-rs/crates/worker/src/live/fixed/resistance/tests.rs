@@ -363,6 +363,10 @@ async fn compact_lane(
     use setups_db::resistance_live::fixed::controller as store;
     const RESIDENT_BYTES_PER_LANE: usize = 8 * 1024 * 1024;
     let resident_mode=std::env::var_os("FIXED_RESIDENT_EXPERIMENT").is_some();
+    let v3 = std::env::var_os("FIXED_WARM_V3").is_some();
+    assert!(!v3 || !resident_mode, "compare durable codecs without resident experiment");
+    let capture = if v3 { state::PreparedState::capture_compact_v3 } else { state::PreparedState::capture_compact };
+    let encode = if v3 { ResistanceShortDetector::encode_compact_checkpoint_v3 } else { ResistanceShortDetector::encode_compact_checkpoint };
     let load_tick=std::time::Instant::now();
     let input=std::fs::read(std::env::var("RESISTANCE_REAL_BARS").expect("saved fixture required")).unwrap();
     assert_eq!(digest(&input),"64b5ebf8b341007eac0b60a51c3b31371a983ca50871e80dab789e1291aa6761");
@@ -393,7 +397,7 @@ async fn compact_lane(
     let tick=std::time::Instant::now();for bar in &spike_bars[..20000] {std::hint::black_box(spike.push(bar).unwrap());}
     eprintln!("TIMING_PREFIX detector=spike rows=20000 us={}",tick.elapsed().as_micros());
     assert!(matches!(reference.encode_checkpoint(),Err(setups_detector::ResistanceDetectorError::CheckpointTooLarge)));
-    let initial=state::PreparedState::capture_compact("admin".into(),key.clone(),state::Scope::Fixed{generation:snapshot.fence.generation},&reference).unwrap();
+    let initial=capture("admin".into(),key.clone(),state::Scope::Fixed{generation:snapshot.fence.generation},&reference).unwrap();
     let stored_admission=store::Admission{version:1,fence:snapshot.fence.clone(),bootstrap:reference.bootstrap(),reconstruction_cutoff:floor};
     let mut tx=pool.begin().await.unwrap();assert!(store::admit_in(&mut tx,&snapshot,lane,None,&stored_admission).await.unwrap());tx.commit().await.unwrap();
     let mut record=store::load(pool,&key).await.unwrap().unwrap();
@@ -425,13 +429,14 @@ async fn compact_lane(
             assert!(peak_bytes<=RESIDENT_BYTES_PER_LANE);
             (prepared,Some(next),capture)
         } else {
-            let Preparation::Page(prepared)=run.prepare_compact(&source,row.0+60,"Compact fixed fixture",None).await.unwrap() else {panic!("next page required")};(prepared,None,0)
+            let page = if v3 { run.prepare_compact_v3(&source,row.0+60,"Compact fixed fixture",None).await } else { run.prepare_compact(&source,row.0+60,"Compact fixed fixture",None).await };
+            let Preparation::Page(prepared)=page.unwrap() else {panic!("next page required")};(prepared,None,0)
         };
         let prepare_us=tick.elapsed().as_micros();
         assert_eq!(prepared.range(),(row.0,row.0+60));
         assert_eq!(prepared.setups(),expected.setup.as_slice());
         total_setups+=prepared.setups().len();
-        let expected_checkpoint=reference.encode_compact_checkpoint().unwrap();
+        let expected_checkpoint=encode(&reference).unwrap();
         assert_eq!(prepared.state.bytes(),expected_checkpoint);
         let tick=std::time::Instant::now();let proof=prepared.revalidate(&source,None).await.unwrap();let revalidate_us=tick.elapsed().as_micros();
         let tick=std::time::Instant::now();
@@ -475,7 +480,7 @@ async fn compact_lane(
         } else {Run::restore(admission(),saved,loaded_progress).unwrap()};
         let restore_us=tick.elapsed().as_micros();
         assert_eq!(run.cursor(),reference.next_open_at());
-        eprintln!("TIMING_PAGE resident={} sample={} resistance_ns={} spike_ns={} prepare_us={} revalidate_us={} persist_commit_us={} db_load_us={} restore_or_accept_us={} bytes={} setups={}",resident_mode,n+1,resistance_ns,spike_ns,prepare_us,revalidate_us,persist_us,load_us,restore_us,expected_checkpoint.len(),expected.setup.as_slice().len());
+        eprintln!("TIMING_PAGE resident={} sample={} resistance_ns={} spike_ns={} prepare_us={} revalidate_us={} persist_commit_us={} db_load_us={} restore_or_accept_us={} bytes={} setups={} version={}",resident_mode,n+1,resistance_ns,spike_ns,prepare_us,revalidate_us,persist_us,load_us,restore_us,expected_checkpoint.len(),expected.setup.as_slice().len(),if v3 {3} else {2});
         if timing.is_some() {
             eprintln!("TIMING_WRITE lane={lane} sample={} capture_us={capture_us} begin_us={begin_us} state_us={state_us} progress_us={progress_us} commit_us={commit_us}",n+1);
         }
