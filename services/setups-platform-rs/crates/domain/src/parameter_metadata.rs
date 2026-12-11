@@ -2,8 +2,48 @@
 use crate::{
     AlgorithmParams, SPIKE_ALGORITHM_ID, SPIKE_ALGORITHM_VERSION, SPIKE_DROP_ALGORITHM_ID,
     SPIKE_DROP_ALGORITHM_VERSION,
+    resistance::RESISTANCE_SHORT_ALGORITHM_ID,
 };
 use serde_json::{Value, json};
+
+#[derive(Clone, Copy)]
+pub enum FixedLivePath {
+    Numeric { checkpoint_suffix: &'static str },
+    Native,
+}
+
+#[derive(Clone, Copy)]
+pub enum AdaptiveLivePath {
+    Numeric,
+    Native,
+}
+
+pub struct LiveRegistration {
+    pub algorithm_id: &'static str,
+    pub fixed: FixedLivePath,
+    pub adaptive: AdaptiveLivePath,
+}
+
+/// Executor availability only; this list does not grant live admission.
+pub const LIVE_ALGORITHMS: &[LiveRegistration] = &[
+    LiveRegistration {
+        algorithm_id: SPIKE_ALGORITHM_ID,
+        fixed: FixedLivePath::Numeric { checkpoint_suffix: "" },
+        adaptive: AdaptiveLivePath::Numeric,
+    },
+    LiveRegistration {
+        algorithm_id: SPIKE_DROP_ALGORITHM_ID,
+        fixed: FixedLivePath::Numeric {
+            checkpoint_suffix: ":price_drop_volume_spike",
+        },
+        adaptive: AdaptiveLivePath::Numeric,
+    },
+    LiveRegistration {
+        algorithm_id: RESISTANCE_SHORT_ALGORITHM_ID,
+        fixed: FixedLivePath::Native,
+        adaptive: AdaptiveLivePath::Native,
+    },
+];
 
 pub type ParameterDecoder = fn(Value) -> serde_json::Result<AlgorithmParams>;
 

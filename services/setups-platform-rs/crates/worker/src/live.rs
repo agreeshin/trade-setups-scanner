@@ -8,8 +8,8 @@ use setups_db::push::{
 use setups_db::runs::{get_algorithm_params, insert_live_setup, last_live_setup_open_time};
 use setups_db::{settings_get, settings_set};
 use setups_domain::{
-    AlgorithmParams, PushStatus, SPIKE_ALGORITHM_ID, SPIKE_DROP_ALGORITHM_ID, SpikeSetup,
-    parameter_metadata::numeric_parameters,
+    AlgorithmParams, PushStatus, SpikeSetup,
+    parameter_metadata::{FixedLivePath, LIVE_ALGORITHMS, numeric_parameters},
 };
 use setups_mdclient::{CatalogInstrument, MarketDataClient};
 use setups_replay::{CandleSource, ReplayRunOptions, replay_run};
@@ -26,12 +26,6 @@ use web_push::{
 };
 
 mod fixed;
-
-// Numeric parameter registration alone does not grant fixed-live support.
-const FIXED_LIVE_ALGORITHMS: &[(&str, &str)] = &[
-    (SPIKE_ALGORITHM_ID, ""),
-    (SPIKE_DROP_ALGORITHM_ID, ":price_drop_volume_spike"),
-];
 
 /// One algorithm participating in a live tick. The spike checkpoint suffix
 /// stays empty so existing `live-checkpoint:{instrument}` entries keep
@@ -53,7 +47,11 @@ fn live_config_hash(version: &str, params_value: &Value) -> String {
 
 async fn active_live_algorithms(pool: &PgPool) -> Result<Vec<LiveAlgorithm>, WorkerError> {
     let mut algorithms = Vec::new();
-    for &(algorithm_id, checkpoint_suffix) in FIXED_LIVE_ALGORITHMS {
+    for live in LIVE_ALGORITHMS {
+        let FixedLivePath::Numeric { checkpoint_suffix } = live.fixed else {
+            continue;
+        };
+        let algorithm_id = live.algorithm_id;
         let registration = numeric_parameters(algorithm_id).ok_or_else(|| {
             WorkerError::Source(format!("fixed live algorithm is not registered: {algorithm_id}"))
         })?;
