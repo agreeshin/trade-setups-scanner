@@ -216,7 +216,7 @@ async fn counts(pool: &PgPool) -> (i64, i64, i64, i64) {
 
 async fn compact_next_pages(pool: &PgPool) {
     if std::env::var_os("FIXED_COLD_EXPERIMENT").is_some() {
-        compact_cold_pages(pool).await;
+        compact_cold_pages(pool, std::env::var_os("FIXED_COLD_V3").is_some()).await;
         return;
     }
     let workers = match std::env::var("FIXED_TIMING_WORKERS").as_deref() {
@@ -260,7 +260,7 @@ async fn compact_next_pages(pool: &PgPool) {
     }).await.expect("fixed timing fixture deadline");
 }
 
-async fn compact_cold_pages(pool: &PgPool) {
+async fn compact_cold_pages(pool: &PgPool, v3: bool) {
     use setups_db::resistance_live::fixed::controller as store;
 
     let input = std::fs::read(std::env::var("RESISTANCE_REAL_BARS").expect("saved fixture required")).unwrap();
@@ -306,11 +306,18 @@ async fn compact_cold_pages(pool: &PgPool) {
             }
         }
         let tick = std::time::Instant::now();
-        let Preparation::Page(page) = run.prepare_compact(&source, cutoff, "Compact cold fixture", None).await.unwrap() else { panic!("cold page required") };
+        // Start with a committed v2 head, then transition to v3 without re-admission.
+        let use_v3 = v3 && n > 0;
+        let prepared = if use_v3 {
+            run.prepare_compact_v3(&source, cutoff, "Compact cold fixture", None).await
+        } else {
+            run.prepare_compact(&source, cutoff, "Compact cold fixture", None).await
+        }.unwrap();
+        let Preparation::Page(page) = prepared else { panic!("cold page required") };
         assert_eq!(page.range(), (origin + start as i64 * 60, origin + end as i64 * 60));
         assert_eq!(page.setups(), expected);
         assert!(expected.is_empty());
-        let bytes = reference.encode_compact_checkpoint().unwrap();
+        let bytes = if use_v3 { reference.encode_compact_checkpoint_v3() } else { reference.encode_compact_checkpoint() }.unwrap();
         assert_eq!(page.state.bytes(), bytes);
         assert!(bytes.len() <= state::MAX_CHECKPOINT_BYTES);
         peak = peak.max(bytes.len());
@@ -320,6 +327,13 @@ async fn compact_cold_pages(pool: &PgPool) {
         assert!(store::save_in(&mut tx, key, &record.stamp, &record.admission, page.identity(), &json!(progress)).await.unwrap());
         tx.commit().await.unwrap();
         assert_eq!(progress.head.sequence, n as i64 + 1);
+        assert_eq!(progress.head.checksum, digest(&bytes));
+        assert_eq!(progress.head.next_open_unix, reference.next_open_at());
+        if v3 && n == 1 {
+            let mut stale = pool.begin().await.unwrap();
+            assert!(page.persist_in(&mut stale, &proof, Default::default(), None).await.unwrap().is_none());
+            stale.rollback().await.unwrap();
+        }
         let previous = record.stamp;
         record = store::load(pool, key).await.unwrap().unwrap();
         assert_eq!(record.stamp.revision, previous.revision + 1);
@@ -333,12 +347,12 @@ async fn compact_cold_pages(pool: &PgPool) {
         }
         run = Run::restore(admission(&snapshot, floor), saved, serde_json::from_value(record.progress.clone().unwrap()).unwrap()).unwrap();
         assert_eq!(run.cursor(), reference.next_open_at());
-        eprintln!("FIXED_COLD_PAGE sequence={} processed={} bytes={} wall_us={}", n+1, end, bytes.len(), tick.elapsed().as_micros());
+        eprintln!("FIXED_COLD_PAGE version={} sequence={} processed={} bytes={} wall_us={}", if use_v3 {3} else {2}, n+1, end, bytes.len(), tick.elapsed().as_micros());
     }
     assert_eq!(counts(pool).await, (1, 0, 0, 0));
     assert_eq!(source.0.lock().unwrap().reads.len(), 21);
     assert!(matches!(reference.encode_checkpoint(), Err(setups_detector::ResistanceDetectorError::CheckpointTooLarge)));
-    eprintln!("FIXED_COLD_DONE pages=21 bars=20001 peak_bytes={peak} wall_us={} persisted_and_restored=true", started.elapsed().as_micros());
+    eprintln!("FIXED_COLD_DONE v3={v3} pages=21 bars=20001 peak_bytes={peak} wall_us={} persisted_and_restored=true", started.elapsed().as_micros());
 }
 
 async fn compact_lane(

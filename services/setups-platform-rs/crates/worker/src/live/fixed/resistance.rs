@@ -486,7 +486,7 @@ impl Run {
         external_name: &str,
         cancel: Option<&CancelToken>,
     ) -> Result<Preparation, Error> {
-        self.prepare_with_codec(source, cutoff, external_name, cancel, false).await
+        self.prepare_with_codec(source, cutoff, external_name, cancel, state::PreparedState::capture).await
     }
     /// Explicit opt-in; existing controller calls continue writing format1.
     pub async fn prepare_compact<S: VerifiedSource>(
@@ -496,11 +496,19 @@ impl Run {
         external_name: &str,
         cancel: Option<&CancelToken>,
     ) -> Result<Preparation, Error> {
-        self.prepare_with_codec(source, cutoff, external_name, cancel, true).await
+        self.prepare_with_codec(source, cutoff, external_name, cancel, state::PreparedState::capture_compact).await
+    }
+
+    /// Explicit opt-in v3; not selected by the default controller.
+    pub async fn prepare_compact_v3<S: VerifiedSource>(
+        self, source: &S, cutoff: i64, external_name: &str, cancel: Option<&CancelToken>,
+    ) -> Result<Preparation, Error> {
+        self.prepare_with_codec(source, cutoff, external_name, cancel, state::PreparedState::capture_compact_v3).await
     }
     async fn prepare_with_codec<S: VerifiedSource>(
         self, source: &S, cutoff: i64, external_name: &str,
-        cancel: Option<&CancelToken>, compact: bool,
+        cancel: Option<&CancelToken>,
+        capture: fn(String, String, state::Scope, &ResistanceShortDetector) -> Result<state::PreparedState, state::Error>,
     ) -> Result<Preparation, Error> {
         cancelled(cancel)?;
         let floor = self.admission.bootstrap.emission_floor();
@@ -588,7 +596,6 @@ impl Run {
             )
             .await?;
         let detector = page.checkpoint.into_detector();
-        let capture = if compact { state::PreparedState::capture_compact } else { state::PreparedState::capture };
         let state = capture(
             "admin".into(),
             self.admission.fence.instrument_key.clone(),
