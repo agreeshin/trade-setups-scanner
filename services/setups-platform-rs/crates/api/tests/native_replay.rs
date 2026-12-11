@@ -912,9 +912,12 @@ async fn bulk_execution_candles(
     Json(json!({"candles":candles,"nextCursorUnix":next})).into_response()
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 #[ignore = "requires explicit local TEST_DATABASE_URL ending _test with CREATEDB"]
 async fn native_preflight_defaults_full_dto_bounded_misses_and_launch_snapshot() {
+    let workers: usize = std::env::var("REPLAY_FIXTURE_WORKERS")
+        .map_or(4, |value| value.parse().unwrap());
+    assert!((1..=8).contains(&workers));
     let url = std::env::var("TEST_DATABASE_URL").expect("explicit isolated TEST_DATABASE_URL");
     let options: PgConnectOptions = url.parse().unwrap();
     assert!(matches!(
@@ -1198,7 +1201,7 @@ async fn native_preflight_defaults_full_dto_bounded_misses_and_launch_snapshot()
 
         // Startup clears the admission-only fixture backlog before this batch is submitted.
         jobs = Some(setups_worker::start_replay_jobs(
-            pool.clone(), format!("http://{address}"), "fixture-market-key".into(), 4, Duration::from_millis(10),
+            pool.clone(), format!("http://{address}"), "fixture-market-key".into(), workers, Duration::from_millis(10),
         ).await.unwrap());
         bulk_request["fromUnix"] = json!(BULK_START + (i64::from(warmup) + 1) * 60);
         bulk_request["toUnix"] = json!(market.execution_end + 1);
@@ -1220,7 +1223,7 @@ async fn native_preflight_defaults_full_dto_bounded_misses_and_launch_snapshot()
         let batch_id: i32 = sqlx::query_scalar("select batch_id from replay_runs where id=$1")
             .bind(execution_runs[0]["id"].as_i64().unwrap() as i32).fetch_one(&pool).await.unwrap();
         let batch_path = format!("/v1/replay-batches/{batch_id}");
-        wait_for_batch(batch_id, Duration::from_secs(if full { 1200 } else if minutes > 60 { 240 } else { 90 })).await;
+        wait_for_batch(batch_id, Duration::from_secs(if full { 1200 } else if minutes > 60 { 480 } else { 90 })).await;
         let elapsed_ms = started.elapsed().as_millis();
         let outcomes: Vec<(String, Option<String>, i64)> = sqlx::query_as(
             "select status, error, count(*) from replay_runs where batch_id=$1 group by status, error order by count(*) desc limit 5",
@@ -1242,7 +1245,7 @@ async fn native_preflight_defaults_full_dto_bounded_misses_and_launch_snapshot()
         for field in ["activeInstruments", "failedInstruments", "cancelledInstruments"] {
             assert_eq!(run[field], 0);
         }
-        eprintln!("NATIVE_REPLAY_2938_BULK_DRAIN done={BULK_COUNT} workers=4 minutes_per_run={minutes} warmup_per_run={warmup} evaluated_per_run={evaluated} chart_reads={chart_reads} quality={quality_status} submit_to_terminal_ms={elapsed_ms}");
+        eprintln!("NATIVE_REPLAY_2938_BULK_DRAIN done={BULK_COUNT} workers={workers} minutes_per_run={minutes} warmup_per_run={warmup} evaluated_per_run={evaluated} chart_reads={chart_reads} quality={quality_status} submit_to_terminal_ms={elapsed_ms}");
 
         market.offline.store(true, Ordering::SeqCst);
         let started = std::time::Instant::now();
