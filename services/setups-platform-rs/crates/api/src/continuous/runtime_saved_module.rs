@@ -288,6 +288,11 @@ async fn continuous_searched_module_winner_replays_from_postgres() {
         let first = replay_saved_module(&pool,&job,&config,&cancel,&allowed,&persistence).await.unwrap();
         assert_eq!(first.1.evaluation.matrix,best.matrix);
         assert_eq!(first.1.evaluation.summary,best.support);
+        let prepared = core::fixture::SavedFixture::prepare(&spec,best,context).unwrap();
+        let selected = prepared.evaluate_gate(&first.1,1.0).unwrap().expect("mean gate accepts equality");
+        assert_eq!((selected.tp_pct,selected.sl_pct),(best.matrix[0].tp_pct,best.matrix[0].sl_pct));
+        assert_eq!((selected.raw_r,selected.mean_r,selected.robust_score),(1.0,1.0,1.0));
+        assert!(prepared.evaluate_gate(&first.1,1.0_f64.next_up()).unwrap().is_none());
         let stored = db::load_replay(&pool,&job,config.optimizer.max_working_bytes).await.unwrap();
         assert_eq!(stored["fromUnix"],spec.from_unix);
         assert_eq!(stored["toUnix"],spec.to_unix);
@@ -307,6 +312,8 @@ async fn continuous_searched_module_winner_replays_from_postgres() {
         assert_eq!(commits.load(Ordering::SeqCst),1);
         let state = recovery::load(&pool,&job,&identity).await.unwrap();
         assert!(state.replay_committed && state.snapshot_committed && state.gate.is_none());
+        assert!(!sqlx::query_scalar::<_,bool>("select exists(select 1 from adaptive_profile_handoffs where generation_id=$1)")
+            .bind(job.generation_id).fetch_one(&pool).await.unwrap());
         assert_eq!(state.search_result.unwrap(),valid);
         assert_eq!(sqlx::query_scalar::<_,Value>("select spec from optimization_studies where id=$1").bind(job.study_id).fetch_one(&pool).await.unwrap(),job.spec);
         assert_eq!(sqlx::query_as::<_,(i64,i64)>("select (select count(*) from replay_batches),(select count(*) from replay_runs)")

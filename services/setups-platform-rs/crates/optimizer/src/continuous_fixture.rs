@@ -98,6 +98,11 @@ impl<'a> SavedFixture<'a> {
 
     pub fn params(&self) -> &Value { &self.params }
 
+    /// Evaluate only the numerical gate for the already checked replay result.
+    pub fn evaluate_gate(&self, result: &ContinuousEvaluation, minimum_mean_r: f64) -> Result<Option<RobustCell>, StudyError> {
+        super::evaluate_gate(self.spec, result, minimum_mean_r)
+    }
+
     fn validate_frozen(&self, input: &StudyInput, limits: &StudyLimits, cancel: &CancelToken) -> Result<bool, StudyError> {
         let provenance = &self.winner.provenance;
         if provenance.snapshot_hash != input.snapshot_hash || provenance.captured_at != input.captured_at

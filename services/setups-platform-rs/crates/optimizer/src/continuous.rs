@@ -1549,16 +1549,11 @@ fn select_robust_cell_inner(
     Ok(best)
 }
 
-pub fn recommend_continuous(
+fn evaluate_gate(
     spec: &StudyRequest,
-    candidate: &StudyCandidate,
     result: &ContinuousEvaluation,
-    provenance: &Provenance,
-    context: ContinuousContext,
     minimum_mean_r: f64,
-) -> Result<Option<AdaptiveRecommendationSnapshot>, StudyError> {
-    validate_continuous_request(spec, context)?;
-    validate_analytics(&candidate.analytics)?;
+) -> Result<Option<RobustCell>, StudyError> {
     if !minimum_mean_r.is_finite() {
         return Err(invalid("mean R threshold must be finite"));
     }
@@ -1579,6 +1574,22 @@ pub fn recommend_continuous(
     if if spec.trend_mode.is_mean() { metric_r < minimum_mean_r } else { metric_r <= spec.min_forecast_expectancy } {
         return Ok(None);
     }
+    Ok(Some(cell))
+}
+
+pub fn recommend_continuous(
+    spec: &StudyRequest,
+    candidate: &StudyCandidate,
+    result: &ContinuousEvaluation,
+    provenance: &Provenance,
+    context: ContinuousContext,
+    minimum_mean_r: f64,
+) -> Result<Option<AdaptiveRecommendationSnapshot>, StudyError> {
+    validate_continuous_request(spec, context)?;
+    validate_analytics(&candidate.analytics)?;
+    let Some(cell) = evaluate_gate(spec, result, minimum_mean_r)? else {
+        return Ok(None);
+    };
     Ok(Some(AdaptiveRecommendationSnapshot {
         forecast: spec.forecast,
         direction: match spec.direction {
