@@ -9,7 +9,7 @@ use setups_db::runs::{get_algorithm_params, insert_live_setup, last_live_setup_o
 use setups_db::{settings_get, settings_set};
 use setups_domain::{
     AlgorithmParams, PushStatus, SpikeSetup,
-    parameter_metadata::{FixedLivePath, LIVE_ALGORITHMS, numeric_parameters},
+    parameter_metadata::{ALGORITHMS, FixedLivePath},
 };
 use setups_mdclient::{CatalogInstrument, MarketDataClient};
 use setups_replay::{CandleSource, ReplayRunOptions, replay_run};
@@ -47,12 +47,12 @@ fn live_config_hash(version: &str, params_value: &Value) -> String {
 
 async fn active_live_algorithms(pool: &PgPool) -> Result<Vec<LiveAlgorithm>, WorkerError> {
     let mut algorithms = Vec::new();
-    for live in LIVE_ALGORITHMS {
+    for live in ALGORITHMS {
         let FixedLivePath::Numeric { checkpoint_suffix } = live.fixed else {
             continue;
         };
         let algorithm_id = live.algorithm_id;
-        let registration = numeric_parameters(algorithm_id).ok_or_else(|| {
+        let registration = live.numeric.ok_or_else(|| {
             WorkerError::Source(format!("fixed live algorithm is not registered: {algorithm_id}"))
         })?;
         let stored = settings_get(pool, &format!("algorithm:{algorithm_id}")).await?;

@@ -18,28 +18,32 @@ pub enum AdaptiveLivePath {
     Native,
 }
 
-pub struct LiveRegistration {
+pub struct AlgorithmRegistration {
     pub algorithm_id: &'static str,
+    pub numeric: Option<NumericParameters>,
     pub fixed: FixedLivePath,
     pub adaptive: AdaptiveLivePath,
 }
 
-/// Executor availability only; this list does not grant live admission.
-pub const LIVE_ALGORITHMS: &[LiveRegistration] = &[
-    LiveRegistration {
+/// Module capabilities do not grant permission to start live.
+pub const ALGORITHMS: &[AlgorithmRegistration] = &[
+    AlgorithmRegistration {
         algorithm_id: SPIKE_ALGORITHM_ID,
+        numeric: Some(SPIKE_PARAMETERS),
         fixed: FixedLivePath::Numeric { checkpoint_suffix: "" },
         adaptive: AdaptiveLivePath::Numeric,
     },
-    LiveRegistration {
+    AlgorithmRegistration {
         algorithm_id: SPIKE_DROP_ALGORITHM_ID,
+        numeric: Some(SPIKE_DROP_PARAMETERS),
         fixed: FixedLivePath::Numeric {
             checkpoint_suffix: ":price_drop_volume_spike",
         },
         adaptive: AdaptiveLivePath::Numeric,
     },
-    LiveRegistration {
+    AlgorithmRegistration {
         algorithm_id: RESISTANCE_SHORT_ALGORITHM_ID,
+        numeric: None,
         fixed: FixedLivePath::Native,
         adaptive: AdaptiveLivePath::Native,
     },
@@ -83,11 +87,11 @@ pub const SPIKE_DROP_PARAMETERS: NumericParameters = NumericParameters {
 };
 
 pub fn numeric_parameters(id: &str) -> Option<NumericParameters> {
-    Some(match id {
-        SPIKE_ALGORITHM_ID => SPIKE_PARAMETERS,
-        SPIKE_DROP_ALGORITHM_ID => SPIKE_DROP_PARAMETERS,
-        _ => return None,
-    })
+    algorithm_registration(id)?.numeric
+}
+
+pub fn algorithm_registration(id: &str) -> Option<&'static AlgorithmRegistration> {
+    ALGORITHMS.iter().find(|entry| entry.algorithm_id == id)
 }
 
 pub fn algorithm_fields(id: &str) -> Option<Value> {
@@ -122,6 +126,30 @@ mod tests {
     use super::*;
     use crate::{SpikeDropParams, SpikeParams};
     use std::collections::BTreeSet;
+
+    #[test]
+    fn registrations_preserve_live_paths_and_numeric_identity() {
+        let expected = [
+            (SPIKE_ALGORITHM_ID, Some("")),
+            (SPIKE_DROP_ALGORITHM_ID, Some(":price_drop_volume_spike")),
+            (RESISTANCE_SHORT_ALGORITHM_ID, None),
+        ];
+        assert_eq!(ALGORITHMS.len(), expected.len());
+        for (entry, (id, suffix)) in ALGORITHMS.iter().zip(expected) {
+            assert_eq!(entry.algorithm_id, id);
+            match (entry.fixed, entry.adaptive, entry.numeric, suffix) {
+                (FixedLivePath::Numeric { checkpoint_suffix }, AdaptiveLivePath::Numeric, Some(numeric), Some(expected)) => {
+                    assert_eq!(checkpoint_suffix, expected);
+                    let params = (numeric.defaults)();
+                    assert_eq!(params.algorithm_id(), id);
+                    assert_eq!(params.algorithm_version(), numeric.version);
+                }
+                (FixedLivePath::Native, AdaptiveLivePath::Native, None, None) => {}
+                _ => panic!("inconsistent registration for {id}"),
+            }
+        }
+        assert!(algorithm_registration("unknown-algorithm").is_none());
+    }
 
     #[test]
     fn parameter_decoder_preserves_the_registered_wire_shape() {

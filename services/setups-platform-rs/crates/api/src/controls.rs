@@ -14,7 +14,7 @@ use setups_db::push::{
     save_push_subscription, valid_push_endpoint, valid_push_subscription,
 };
 use setups_db::{DbError, settings_get, settings_set};
-use setups_domain::{SPIKE_ALGORITHM_ID, SPIKE_DROP_ALGORITHM_ID, ResistanceShortParams, parameter_metadata::{AdaptiveLivePath, FixedLivePath, LIVE_ALGORITHMS, numeric_parameters}};
+use setups_domain::{SPIKE_ALGORITHM_ID, SPIKE_DROP_ALGORITHM_ID, ResistanceShortParams, parameter_metadata::{self, AdaptiveLivePath, FixedLivePath, numeric_parameters}};
 #[cfg(test)]
 use setups_domain::{SPIKE_ALGORITHM_VERSION, SPIKE_DROP_ALGORITHM_VERSION, SpikeDropParams, SpikeParams};
 use setups_domain::resistance::{
@@ -321,7 +321,7 @@ async fn get_algorithm(pool: &PgPool, id: &str) -> Result<Option<Value>, DbError
 }
 
 fn catalog_live_support(id: &str) -> Value {
-    let registration = LIVE_ALGORITHMS.iter().find(|entry| entry.algorithm_id == id);
+    let registration = parameter_metadata::algorithm_registration(id);
     // Executor support is independent of settings and permission to start live.
     json!({
         "fixed": registration.is_some_and(|entry| matches!(entry.fixed, FixedLivePath::Numeric { .. } | FixedLivePath::Native)),
