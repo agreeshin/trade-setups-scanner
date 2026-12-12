@@ -63,6 +63,9 @@ async function request(path: string, signal: AbortSignal, method = "GET", body?:
     if ([404, 501].includes(response.status)) throw new AdaptiveProfileApiError("Самостоятельные адаптивные профили недоступны на сервере. Общее управление исследованием не используется вместо Stop/Play профиля.", response.status);
     const detail = await response.json().catch(() => null) as { error?: unknown; limit?: unknown } | null;
     const code = typeof detail?.error === "string" ? detail.error.slice(0, 120) : "";
+    if (response.status === 409 && code === "native_activation_authority_cut_closed") {
+      throw new AdaptiveProfileApiError("Для этого алгоритма нельзя включить адаптивное сканирование.", response.status);
+    }
     const limit = typeof detail?.limit === "number" ? ` Лимит: ${detail.limit}.` : "";
     throw new AdaptiveProfileApiError(`${response.status === 409 ? "Состояние профиля изменилось; обновите статус." : response.status === 429 ? "Достигнута квота профилей; действующие профили сохранены." : `Команда профиля не выполнена: HTTP ${response.status}.`}${limit}${code ? ` ${code}` : ""}`, response.status);
   }

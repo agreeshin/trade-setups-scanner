@@ -40,7 +40,7 @@ beforeEach(() => {
       return json(page(Number(new URL(path, "http://localhost").searchParams.get("offset"))), status);
     }
     if (path === "/v1/adaptive-live/test/permission") {
-      if (method === "PUT" && permissionStatus !== 200) return json({ error: "permission_save_failed" }, permissionStatus);
+      if (method === "PUT" && permissionStatus !== 200) return json({ error: permissionStatus === 409 ? "native_activation_authority_cut_closed" : "permission_save_failed" }, permissionStatus);
       if (method === "PUT") enabled = body?.enabled === true;
       return json({ algorithmId: "test", enabled });
     }
@@ -90,6 +90,20 @@ it.each([true, false])("keeps the permission switch draft local until explicit S
   expect(control).toHaveAttribute("aria-checked", String(!saved));
   expect(save).toBeDisabled();
   expect(screen.getByText("Разрешение адаптивного live сохранено.")).toBeInTheDocument();
+});
+
+it("distinguishes a closed activation policy from a stale profile after a blocked handoff", async () => {
+  enabled = false; rows = []; permissionStatus = 409;
+  const blocked = { generationId: 22, slotId: 1, error: { code: "native_adaptive_controller_unavailable" } };
+  vi.mocked(fetch).mockResolvedValueOnce(json({ ...page(), blockedHandoffs: [blocked] }));
+  render(<PermissionSurface />); await tick();
+  expect(screen.getByRole("alert")).toHaveTextContent("Результат поколения #22 сохранён, профиль не допущен: адаптивное сканирование для этого алгоритма недоступно");
+  fireEvent.click(screen.getByRole("switch"));
+  fireEvent.click(screen.getByRole("button", { name: "Сохранить разрешение адаптивного live" })); await tick();
+  expect(screen.getByRole("alert")).toHaveTextContent("Для этого алгоритма нельзя включить адаптивное сканирование.");
+  expect(screen.queryByText(/Состояние профиля изменилось/)).not.toBeInTheDocument();
+  expect(screen.getByText("Адаптивный live не разрешён.")).toBeVisible();
+  expect(writes()).toHaveLength(1);
 });
 
 it("retains an unsaved switch draft after Save fails without retrying or claiming success", async () => {

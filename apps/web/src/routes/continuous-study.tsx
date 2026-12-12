@@ -144,6 +144,7 @@ function pendingErrorMessage(value: unknown): string | null {
   if (typeof value === "string" && value.trim()) return value.slice(0, 300);
   if (typeof value === "object" && !Array.isArray(value)) {
     const detail = value as { code?: unknown; message?: unknown };
+    if (detail.code === "native_adaptive_controller_unavailable") return "адаптивное сканирование для этого алгоритма недоступно.";
     const parts = [typeof detail.code === "string" ? detail.code.slice(0, 80) : "", typeof detail.message === "string" ? detail.message.slice(0, 300) : ""].filter(Boolean);
     if (parts.length) return parts.join(": ");
   }
