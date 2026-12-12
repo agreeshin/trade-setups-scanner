@@ -5,6 +5,7 @@ use crate::DbError;
 use crate::diagnostics::{self, Level};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use setups_domain::parameter_metadata::{AdaptiveLivePath, algorithm_registration};
 use sqlx::{PgPool, Postgres, Row, Transaction};
 
 pub mod native_activation;
@@ -214,12 +215,8 @@ async fn accept_handoffs_inner(
     for row in rows {
         let id: i64 = row.try_get("slot_id")?;
         let generation: i64 = row.try_get("generation_id")?;
-        let mut fields = handoff_diagnostics(
-            generation,
-            id,
-            row.try_get("study_id")?,
-            &row.try_get::<String, _>("algorithm_id")?,
-        );
+        let algorithm: &str = row.try_get("algorithm_id")?;
+        let mut fields = handoff_diagnostics(generation, id, row.try_get("study_id")?, algorithm);
         fields["config_revision"] = row.try_get::<i64, _>("config_revision")?.into();
         fields["attempt"] = row.try_get::<i32, _>("live_init_attempts")?.into();
         fields["attempt_limit"] = row.try_get::<i32, _>("live_init_attempt_limit")?.into();
@@ -281,9 +278,12 @@ async fn accept_handoffs_inner(
                     Some(json!({"code":"profile_running_limit","limit":limits.running_profiles}));
             }
             sqlx::query("insert into adaptive_profiles(id,owner_id,algorithm_id,min_setups_per_day,desired_running,accepted_generation_id,error) values($1,$2,$3,$4::text::numeric,$5,$6,$7)")
-                .bind(id).bind(owner).bind(row.try_get::<String,_>("algorithm_id")?).bind(row.try_get::<String,_>("frequency")?)
+                .bind(id).bind(owner).bind(algorithm).bind(row.try_get::<String,_>("frequency")?)
                 .bind(running).bind(generation).bind(&error).execute(&mut *tx).await?;
-            if running && row.try_get::<String,_>("algorithm_id")?=="resistance_short" {
+            if running && matches!(
+                algorithm_registration(algorithm).map(|entry| entry.adaptive),
+                Some(AdaptiveLivePath::Native)
+            ) {
                 native_activation::initial_handoff_epoch_in(&mut tx,owner,id,generation).await?;
             }
         } else {

@@ -740,6 +740,59 @@ async fn profile_list_projects_active_metrics_before_newer_candidate_for_each_fa
 
 #[tokio::test]
 #[ignore = "requires isolated TEST_DATABASE_URL ending in _test"]
+async fn first_profile_handoff_and_replacement_preserve_stop_for_each_family() {
+    use db::profiles::{self, CommandOutcome, ProfileCommand};
+    use setups_domain::resistance::RESISTANCE_SHORT_ALGORITHM_ID as NATIVE;
+    isolated(|pool| async move {
+        setups_db::migrate::ensure_migrations(&pool).await.unwrap();
+        for id in [ALGORITHM, OTHER_ALGORITHM, NATIVE] {
+            let slot = configured(&pool, OWNER, id).await;
+            for first in [true, false] {
+                let g = generation(&pool, OWNER, id, slot, "completed").await;
+                let study = study(&pool, OWNER, id, "completed", Some(g), Some(slot)).await;
+                // Supply the committed handoff directly; no live activation is requested.
+                let result = if id == NATIVE {
+                    json!({"format":"resistance-continuous-v1","analytics":{"winner":{"mean_score":0.21}}})
+                } else {
+                    json!({"meanExpectancy":0.21})
+                };
+                sqlx::query("update continuous_generations set accepted=true,study_id=$2,result=$3 where id=$1")
+                    .bind(g).bind(study).bind(result).execute(&pool).await.unwrap();
+                sqlx::query("insert into adaptive_profile_handoffs(generation_id,owner_id,slot_id) values($1,$2,$3)")
+                    .bind(g).bind(OWNER).bind(slot).execute(&pool).await.unwrap();
+                assert_eq!(profiles::accept_handoffs(&pool, OWNER).await.unwrap(), 1);
+                assert_eq!(profiles::accept_handoffs(&pool, OWNER).await.unwrap(), 0);
+                let page = profiles::list(&pool, OWNER, Some(id), 0, 1).await.unwrap();
+                assert_eq!(page["total"], 1);
+                let p = &page["profiles"][0];
+                assert_eq!(p["id"], slot);
+                assert_eq!(p["acceptedGenerationId"], g);
+                assert_eq!(p["studyId"], study);
+                assert_eq!(p["adaptiveEnabled"], id != NATIVE);
+                assert_eq!(p["desiredRunning"], first);
+                assert_eq!(p["pendingGenerationId"], json!(first.then_some(g)));
+                assert_eq!(p["activeGenerationId"], Value::Null);
+                assert_eq!(p["pendingAttempts"], 0);
+                assert_eq!(p["controlRevision"], if first { 1 } else { 2 });
+                assert_eq!(p["status"], if first { "warming" } else { "stopped" });
+                assert!(sqlx::query_scalar::<_, bool>("select native_activation is null from adaptive_profiles where id=$1")
+                    .bind(slot).fetch_one(&pool).await.unwrap());
+                if first {
+                    let stop = ProfileCommand {
+                        expected_revision: 1,
+                        expected_generation_id: g,
+                        request_id: format!("handoff-stop-profile-{slot}"),
+                    };
+                    assert!(matches!(profiles::command(&pool, OWNER, slot, false, &stop).await.unwrap(), CommandOutcome::Applied(_)));
+                    profiles::acknowledge_stops(&pool, OWNER).await.unwrap();
+                }
+            }
+        }
+    }).await;
+}
+
+#[tokio::test]
+#[ignore = "requires isolated TEST_DATABASE_URL ending in _test"]
 async fn n8_handoff_negative_outcomes_sticky_stop_ordering_and_configured_limits() {
     isolated(|pool|async move {
         use db::profiles::{self,ProfileCommand,CommandOutcome,ProfileLimits};
