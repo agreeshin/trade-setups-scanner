@@ -14,7 +14,7 @@ use setups_db::push::{
     save_push_subscription, valid_push_endpoint, valid_push_subscription,
 };
 use setups_db::{DbError, settings_get, settings_set};
-use setups_domain::{SPIKE_ALGORITHM_ID, SPIKE_DROP_ALGORITHM_ID, ResistanceShortParams, parameter_metadata::numeric_parameters};
+use setups_domain::{SPIKE_ALGORITHM_ID, SPIKE_DROP_ALGORITHM_ID, ResistanceShortParams, parameter_metadata::{AdaptiveLivePath, FixedLivePath, LIVE_ALGORITHMS, numeric_parameters}};
 #[cfg(test)]
 use setups_domain::{SPIKE_ALGORITHM_VERSION, SPIKE_DROP_ALGORITHM_VERSION, SpikeDropParams, SpikeParams};
 use setups_domain::resistance::{
@@ -320,6 +320,15 @@ async fn get_algorithm(pool: &PgPool, id: &str) -> Result<Option<Value>, DbError
     Ok(Some(algorithm_dto(id, stored)))
 }
 
+fn catalog_live_support(id: &str) -> Value {
+    let registration = LIVE_ALGORITHMS.iter().find(|entry| entry.algorithm_id == id);
+    // Executor support is independent of settings and permission to start live.
+    json!({
+        "fixed": registration.is_some_and(|entry| matches!(entry.fixed, FixedLivePath::Numeric { .. } | FixedLivePath::Native)),
+        "adaptive": registration.is_some_and(|entry| matches!(entry.adaptive, AdaptiveLivePath::Numeric | AdaptiveLivePath::Native)),
+    })
+}
+
 async fn list_algorithms(State(state): State<Arc<ControlsState>>, headers: HeaderMap) -> Response {
     if let Err(response) = guard(&state, &headers, false) {
         return response;
@@ -327,7 +336,10 @@ async fn list_algorithms(State(state): State<Arc<ControlsState>>, headers: Heade
     let mut algorithms: Vec<Value> = Vec::new();
     for id in algorithm_ids() {
         match get_algorithm(&state.pool, id).await {
-            Ok(Some(algorithm)) => algorithms.push(algorithm),
+            Ok(Some(mut algorithm)) => {
+                algorithm["liveSupport"] = catalog_live_support(id);
+                algorithms.push(algorithm);
+            }
             Ok(None) => {}
             Err(_) => return internal_error(),
         }
@@ -1488,6 +1500,20 @@ mod tests {
         assert_eq!(body["job"]["id"], "saved-job");
         fixture_task.abort();
         pool.close().await;
+    }
+
+    #[test]
+    fn catalog_declares_live_executor_support_independently_of_settings() {
+        for (id, default_enabled) in [
+            (SPIKE_ALGORITHM_ID, true),
+            (SPIKE_DROP_ALGORITHM_ID, true),
+            (RESISTANCE_SHORT_ALGORITHM_ID, false),
+        ] {
+            assert_eq!(catalog_live_support(id), json!({"fixed":true,"adaptive":true}));
+            assert_eq!(algorithm_dto(id, None)["enabled"], default_enabled);
+            assert_eq!(algorithm_dto(id, Some(json!({"enabled":false})))["enabled"], false);
+        }
+        assert_eq!(catalog_live_support("unknown"), json!({"fixed":false,"adaptive":false}));
     }
 
     #[test]
