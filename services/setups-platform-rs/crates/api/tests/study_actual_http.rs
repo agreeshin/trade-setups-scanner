@@ -85,22 +85,29 @@ where
 }
 
 async fn seed(pool: &PgPool, start: i64) -> i64 {
-    let mut params = json!(setups_domain::SpikeParams::default());
+    seed_numeric(pool, start, setups_domain::AlgorithmParams::default()).await
+}
+
+async fn seed_numeric(pool: &PgPool, start: i64, params: setups_domain::AlgorithmParams) -> i64 {
+    let id = params.algorithm_id();
+    let version = params.algorithm_version();
+    let mut params = json!(params);
     params["baselineLongDays"] = json!(1);
     params["baselineShortDays"] = json!(1);
     let analytics = json!({"clusterEnabled":false,"clusterGapMinutes":480,"timeShiftMinutes":1,"priceChangePct":null});
-    let spec = json!({"algorithmId":"price_volume_spike","algorithmVersion":"1.1.1","algorithmParams":params,"analyticsParams":analytics,
+    let spec = json!({"algorithmId":id,"algorithmVersion":version,"algorithmParams":params,"analyticsParams":analytics,
         "instruments":[{"exchange":"fixture","category":"linear","symbol":"FIX"}],"fromUnix":start-86400*7,"toUnix":start-60,"direction":"short","seed":7,"tpLevels":[10.0],"slLevels":[10.0],"minClosedPerCell":1});
     let result = json!({"best":{"score":1.0,"partial":false,"params":params,"analytics":{"clusterEnabled":false,"clusterGapMinutes":null,"timeShiftMinutes":1,"priceChangePct":null,"setupMaturity":null,"horizonMinutes":10080},
         "matrix":[{"tpPct":10.0,"slPct":10.0,"riskExpectancy":1.0,"avgMovePct":10.0,"closedCount":1,"tpCount":1,"slCount":0,"unclosedCount":0,"noDataCount":0,"priceChangeFilteredCount":0}],
         "provenance":{"optimizerVersion":"plan-a-3","seed":7,"snapshotHash":"immutable-fixture","capturedAt":"2026-11-20T00:00:00Z"},"conclusions":[],
         "support":{"score":1.0,"setupCount":1,"selectedSetupCount":1,"evaluatedMinutes":1000,"warmupMinutes":1440},"trialIndex":0}});
-    sqlx::query_scalar("insert into optimization_studies(algorithm_id,status,spec,progress,result,execution_started_at) values('price_volume_spike','completed',$1,'{}',$2,to_timestamp($3)) returning id")
-        .bind(spec).bind(result).bind(start as f64).fetch_one(pool).await.unwrap()
+    sqlx::query_scalar("insert into optimization_studies(algorithm_id,status,spec,progress,result,execution_started_at) values($1,'completed',$2,'{}',$3,to_timestamp($4)) returning id")
+        .bind(id).bind(spec).bind(result).bind(start as f64).fetch_one(pool).await.unwrap()
 }
 
 struct Market {
     start: i64,
+    spike_drop: bool,
     ready: AtomicBool,
     ready_calls: AtomicUsize,
     hold: AtomicBool,
@@ -132,7 +139,15 @@ async fn candles(
         if open < from || open >= to || after.is_some_and(|last| open <= last) {
             continue;
         }
-        let (o, c, h, l, quote) = if open == m.start + 120 {
+        let (o, c, h, l, quote) = if m.spike_drop {
+            if open == m.start + 120 {
+                ("100", "80", "100", "80", "10000")
+            } else if open > m.start + 120 {
+                ("80", "80", "81", "79", "100")
+            } else {
+                ("100", "100", "101", "99", "100")
+            }
+        } else if open == m.start + 120 {
             ("100", "120", "120", "100", "10000")
         } else if open == m.start + 480 {
             ("120", "120", "121", "100", "100")
@@ -148,6 +163,19 @@ async fn candles(
 async fn fixture(
     pool: &PgPool,
     start: i64,
+) -> (
+    Router,
+    Arc<ReplayState>,
+    Arc<Market>,
+    tokio::task::JoinHandle<()>,
+) {
+    numeric_fixture(pool, start, false).await
+}
+
+async fn numeric_fixture(
+    pool: &PgPool,
+    start: i64,
+    spike_drop: bool,
 ) -> (
     Router,
     Arc<ReplayState>,
@@ -174,6 +202,7 @@ async fn fixture(
     }
     let market = Arc::new(Market {
         start,
+        spike_drop,
         ready: AtomicBool::new(true),
         ready_calls: AtomicUsize::new(0),
         hold: AtomicBool::new(false),
@@ -787,10 +816,23 @@ async fn wait(pool: &PgPool, id: i64, status: &str) -> Value {
 #[tokio::test]
 #[ignore = "requires isolated local TEST_DATABASE_URL ending _test with CREATEDB"]
 async fn real_history_http_is_canonical_before_first_refresh_queued_and_completed() {
-    isolated(|pool| async move {
+    numeric_history_roundtrip(setups_domain::AlgorithmParams::default()).await;
+}
+
+#[tokio::test]
+#[ignore = "requires isolated local TEST_DATABASE_URL ending _test with CREATEDB"]
+async fn real_history_http_spike_drop_preserves_identity_and_publishes_actual() {
+    numeric_history_roundtrip(setups_domain::AlgorithmParams::SpikeDrop(Default::default())).await;
+}
+
+async fn numeric_history_roundtrip(params: setups_domain::AlgorithmParams) {
+    isolated(move |pool| async move {
         let start = chrono::Utc::now().timestamp().div_euclid(60) * 60 - 600;
-        let id = seed(&pool, start).await;
-        let (app, state, market, server) = fixture(&pool, start).await;
+        let algorithm = params.algorithm_id();
+        let version = params.algorithm_version();
+        let spike_drop = matches!(&params, setups_domain::AlgorithmParams::SpikeDrop(_));
+        let id = seed_numeric(&pool, start, params).await;
+        let (app, state, market, server) = numeric_fixture(&pool, start, spike_drop).await;
         let original: String = sqlx::query_scalar(
             "select md5(to_jsonb(s)::text) from optimization_studies s where id=$1",
         )
@@ -812,6 +854,9 @@ async fn real_history_http_is_canonical_before_first_refresh_queued_and_complete
         let (status, queued) = http(&app, "POST", &format!("{actual}/refresh")).await;
         assert_eq!(status, StatusCode::ACCEPTED, "{queued}");
         canonical(&queued, id);
+        let queued_head = db::get(&pool, "admin", id).await.unwrap().unwrap();
+        assert_eq!(queued_head["sourceFacts"]["algorithmId"], algorithm);
+        assert_eq!(queued_head["sourceFacts"]["algorithmVersion"], version);
         let (_, pending) = http(&app, "GET", &history).await;
         assert_eq!(
             pending["studies"][0]["actual"],
@@ -823,6 +868,9 @@ async fn real_history_http_is_canonical_before_first_refresh_queued_and_complete
         canonical(&pending["studies"][0]["actual"], id);
         let runtime = start_actual_runtime(state, 2).await.unwrap();
         let completed = wait(&pool, id, "completed").await;
+        for key in ["job_id", "revision", "sourceFacts"] {
+            assert_eq!(completed[key], queued_head[key], "changed {key}");
+        }
         let (status, detail) = http(&app, "GET", &actual).await;
         assert_eq!(completed["observed_through_unix"], queued["observedThroughUnix"]);
         assert_eq!(detail["observedThroughUnix"], queued["observedThroughUnix"]);
