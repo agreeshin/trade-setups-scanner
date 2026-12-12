@@ -70,10 +70,7 @@ pub async fn set_permission(
     algorithm: &str,
     enabled: bool,
 ) -> Result<PermissionOutcome, DbError> {
-    if enabled
-        && algorithm == setups_domain::resistance::RESISTANCE_SHORT_ALGORITHM_ID
-        && !native_activation::AUTHORITY_CUT_READY
-    {
+    if enabled && is_native_adaptive(algorithm) && !native_activation::AUTHORITY_CUT_READY {
         return Ok(PermissionOutcome::Conflict(
             "native_activation_authority_cut_closed",
         ));

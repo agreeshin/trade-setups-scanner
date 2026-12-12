@@ -1676,6 +1676,54 @@ async fn migration_preserves_fixed_manual_history_and_manual_fifo_during_continu
 
 #[tokio::test]
 #[ignore = "requires isolated TEST_DATABASE_URL ending in _test with CREATEDB"]
+async fn live_permissions_are_independent_and_preserve_profile_choices() {
+    use db::profiles::{self, PermissionOutcome};
+    use setups_domain::resistance::RESISTANCE_SHORT_ALGORITHM_ID as NATIVE;
+    isolated(|pool| async move {
+        setups_db::migrate::ensure_migrations(&pool).await.unwrap();
+        let algorithms = [ALGORITHM, OTHER_ALGORITHM, NATIVE];
+        for id in algorithms {
+            let slot = configured(&pool, OWNER, id).await;
+            let g = generation(&pool, OWNER, id, slot, "completed").await;
+            sqlx::query("update continuous_generations set accepted=true where id=$1")
+                .bind(g).execute(&pool).await.unwrap();
+            sqlx::query("insert into adaptive_profiles(id,owner_id,algorithm_id,min_setups_per_day,accepted_generation_id,desired_running) select id,owner_id,algorithm_id,min_setups_per_day,$2,$3 from continuous_slots where id=$1")
+                .bind(slot).bind(g).bind(id != OTHER_ALGORITHM).execute(&pool).await.unwrap();
+        }
+        // Simulate an existing grant without opening native activation.
+        sqlx::query("update adaptive_live_permissions set enabled=true where owner_id=$1 and algorithm_id=$2")
+            .bind(OWNER).bind(NATIVE).execute(&pool).await.unwrap();
+        assert!(profiles::permission(&pool, OWNER, NATIVE).await.unwrap());
+        let before = maintenance_live_snapshot(&pool).await;
+        assert_eq!(before["profiles"].as_array().unwrap().len(), 3);
+        for (id, enabled, expected) in [
+            (NATIVE, false, [true, true, false]),
+            (ALGORITHM, false, [false, true, false]),
+            (NATIVE, true, [false, true, false]),
+            (OTHER_ALGORITHM, false, [false, false, false]),
+            (ALGORITHM, true, [true, false, false]),
+            (OTHER_ALGORITHM, true, [true, true, false]),
+        ] {
+            let outcome = profiles::set_permission(&pool, OWNER, id, enabled).await.unwrap();
+            if id == NATIVE && enabled {
+                assert!(matches!(outcome, PermissionOutcome::Conflict("native_activation_authority_cut_closed")));
+            } else {
+                assert!(matches!(outcome, PermissionOutcome::Saved));
+            }
+            for (algorithm, allowed) in algorithms.into_iter().zip(expected) {
+                assert_eq!(profiles::permission(&pool, OWNER, algorithm).await.unwrap(), allowed, "{algorithm}");
+                let process = db::get(&pool, OWNER, algorithm).await.unwrap().unwrap();
+                assert_eq!(process.config["adaptiveEnabled"], allowed, "{algorithm}");
+            }
+            let after = maintenance_live_snapshot(&pool).await;
+            assert_eq!(after["profiles"], before["profiles"]);
+            assert_eq!(after["generations"], before["generations"]);
+        }
+    }).await;
+}
+
+#[tokio::test]
+#[ignore = "requires isolated TEST_DATABASE_URL ending in _test with CREATEDB"]
 async fn permission_only_configure_preserves_revision_profile_but_disables_live() {
     isolated(|pool| async move {
         setups_db::migrate::ensure_migrations(&pool).await.unwrap();
