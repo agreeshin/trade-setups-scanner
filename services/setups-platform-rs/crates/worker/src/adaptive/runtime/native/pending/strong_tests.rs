@@ -70,13 +70,11 @@ async fn fixture(case: &str) {
         setups_db::migrate::ensure_migrations(&pool).await.unwrap();
         continuous::configure(&pool,"admin","resistance_short",&json!({"adaptiveEnabled":true}),&[0.0]).await.unwrap();
         let permission = continuous::profiles::set_permission(&pool,"admin","resistance_short",true).await.unwrap();
-        if case == "strong_runtime_cancel_cleanup" {
-            assert!(matches!(permission, continuous::profiles::PermissionOutcome::Conflict("native_activation_authority_cut_closed")));
-            // Model a previously admitted profile in the disposable database only.
-            let changed = sqlx::query("update adaptive_live_permissions set enabled=true where owner_id='admin' and algorithm_id='resistance_short' and not enabled")
-                .execute(&pool).await.unwrap();
-            assert_eq!(changed.rows_affected(), 1);
-        }
+        assert!(matches!(permission, continuous::profiles::PermissionOutcome::Conflict("native_activation_authority_cut_closed")));
+        // Model a previously admitted profile in the disposable database only.
+        let changed = sqlx::query("update adaptive_live_permissions set enabled=true where owner_id='admin' and algorithm_id='resistance_short' and not enabled")
+            .execute(&pool).await.unwrap();
+        assert_eq!(changed.rows_affected(), 1);
         setups_db::settings_set(&pool,"live",&json!({"enabled":true})).await.unwrap();
         let slot: i64 = sqlx::query_scalar("select id from continuous_slots where algorithm_id='resistance_short'").fetch_one(&pool).await.unwrap();
         let base = (chrono::Utc::now().timestamp()-6000).div_euclid(900)*900;
