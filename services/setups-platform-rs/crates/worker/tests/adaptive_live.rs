@@ -842,6 +842,18 @@ async fn legacy_market_omission_does_not_turn_capture_into_proof_or_fetch_unveri
     f.close().await;
 }
 
+fn expected_live_setup(raw: setups_domain::SpikeSetup) -> Value {
+    // The live writer freezes the chart window around the signal close, unlike raw replay.
+    let close = raw.close_time_unix;
+    let mut setup = json!(raw);
+    setup["details"]["chartContext"] = json!({
+        "version": 1,
+        "view": {"timeframe": "1m", "from": close - 200 * 60, "to": close + 200 * 60},
+        "causes": []
+    });
+    setup
+}
+
 async fn assert_delayed_final(restart:bool) {
     let Some(mut f)=LiveFixture::new(if restart {"delayedrestart"}else{"delayedfinal"},false).await else {return;};
     let t=f.now;
@@ -870,7 +882,7 @@ async fn assert_delayed_final(restart:bool) {
         let bar=setups_domain::DetectorBar {open_time_unix:open,close:"100".into(),quote_turnover:"1".into()};
         if let Some(raw)=reference.push(&bar).unwrap().setup
             && raw.open_time_unix>=bootstrap["nextOpenUnix"].as_i64().unwrap()
-            && raw.close_time_unix>=bootstrap["emitFromCloseUnix"].as_i64().unwrap() {expected.push(serde_json::to_value(raw).unwrap());}
+            && raw.close_time_unix>=bootstrap["emitFromCloseUnix"].as_i64().unwrap() {expected.push(expected_live_setup(raw));}
     }
     let actual:Vec<Value>=sqlx::query_scalar("select jsonb_build_object('algorithmId',algorithm_id,'algorithmVersion',algorithm_version,'openTimeUnix',extract(epoch from open_time)::bigint,'closeTimeUnix',extract(epoch from close_time)::bigint,'closePrice',close_price,'params',params,'details',details) from live_setups order by close_time")
         .fetch_all(&f.db.pool).await.unwrap();
@@ -1154,7 +1166,7 @@ async fn partially_adopted_candidate_survives_delayed_tail_cleanup_and_reconnect
         let bar=setups_domain::DetectorBar {open_time_unix:open,close:"100".into(),quote_turnover:"1".into()};
         if let Some(raw)=reference.push(&bar).unwrap().setup
             && raw.open_time_unix>=bootstrap["nextOpenUnix"].as_i64().unwrap()
-            && raw.close_time_unix>=bootstrap["emitFromCloseUnix"].as_i64().unwrap() {expected.push(serde_json::to_value(raw).unwrap());}
+            && raw.close_time_unix>=bootstrap["emitFromCloseUnix"].as_i64().unwrap() {expected.push(expected_live_setup(raw));}
     }
     let actual:Vec<Value>=sqlx::query_scalar("select jsonb_build_object('algorithmId',algorithm_id,'algorithmVersion',algorithm_version,'openTimeUnix',extract(epoch from open_time)::bigint,'closeTimeUnix',extract(epoch from close_time)::bigint,'closePrice',close_price,'params',params,'details',details) from live_setups where adaptive_slot_id=$1 order by close_time")
         .bind(f.slot).fetch_all(&f.db.pool).await.unwrap();
