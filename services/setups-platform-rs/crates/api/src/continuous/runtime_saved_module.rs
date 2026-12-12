@@ -438,6 +438,30 @@ async fn continuous_searched_module_winner_replays_from_postgres() {
                 .bind(&expected_minutes).fetch_one(&pool).await.unwrap();
             assert!(linked,"gate, numerical artifact and minute ledger must share the original generation and replay");
         }
+
+        assert!(sqlx::query_scalar::<_,bool>("select exists(select 1 from continuous_frozen_chunks where generation_id=$1)")
+            .bind(job.generation_id).fetch_one(&pool).await.unwrap());
+        let saved = recovery::load(&pool,&job,&identity).await.unwrap().gate.unwrap();
+        assert!(db::finalize(&pool,&job,&saved.result,saved.accepted,saved.mean,saved.selected.as_ref()).await.unwrap());
+
+        let retained: bool = sqlx::query_scalar(
+            "select exists(select 1 from continuous_generations g
+             join optimization_studies s on s.id=g.study_id and s.continuous_generation_id=g.id
+             join replay_batches b on b.id=g.replay_batch_id and b.continuous_generation_id=g.id
+             join study_expectancy_artifacts a on a.id=g.expectancy_artifact_id and a.id=b.expectancy_artifact_id
+             join study_original_outcomes o on o.artifact_id=a.id and o.source_key=a.artifact_key
+             where g.id=$1 and s.id=$2 and b.id=$3 and a.id=$4
+             and g.status='completed' and g.phase='completed' and g.accepted=false
+             and s.status='completed' and g.result=$5::jsonb and s.result=$6::jsonb
+             and a.numerical_snapshot=$7::jsonb and o.minutes=$8::jsonb)")
+            .bind(job.generation_id).bind(job.study_id).bind(batch).bind(first_artifact_id.unwrap())
+            .bind(&saved.result).bind(&valid).bind(&numerical).bind(&expected_minutes)
+            .fetch_one(&pool).await.unwrap();
+        assert!(retained,"nonpass finalization must preserve the exact saved study and outcomes");
+        assert_eq!(db::load_replay(&pool,&job,config.optimizer.max_working_bytes).await.unwrap(),stored);
+        assert_eq!(sqlx::query_as::<_,(i64,i64,i64)>("select (select count(*) from continuous_generations),
+            (select count(*) from continuous_runtime_artifacts),(select count(*) from continuous_frozen_chunks)")
+            .fetch_one(&pool).await.unwrap(),(1,0,0));
         assert!(!sqlx::query_scalar::<_,bool>("select exists(select 1 from adaptive_profile_handoffs where generation_id=$1)")
             .bind(job.generation_id).fetch_one(&pool).await.unwrap());
         assert_eq!(sqlx::query_as::<_,(i64,i64)>("select (select count(*) from study_expectancy_artifacts),(select count(*) from study_original_outcomes)")
