@@ -2603,14 +2603,11 @@ async fn live_readmission_guards_stale_controls_pending_lane_and_slot_scoped_aut
         assert!(matches!(db::readmission::grant(&pool,"foreign",ALGORITHM,old.slot_id,&request).await.unwrap(),db::readmission::LiveReadmissionOutcome::NotFound));
         let mut stale=request.clone();stale.expected_config_revision+=1;
         assert!(matches!(db::readmission::grant(&pool,OWNER,ALGORITHM,old.slot_id,&stale).await.unwrap(),db::readmission::LiveReadmissionOutcome::Conflict(_)));
-        for (disable,restore) in [
-            ("update continuous_processes set desired_running=false","update continuous_processes set desired_running=true"),
-            ("update continuous_processes set config_revision=config_revision+1","update continuous_processes set config_revision=config_revision-1"),
-            ("update continuous_processes set config=jsonb_set(config,'{adaptiveEnabled}','false')","update continuous_processes set config=jsonb_set(config,'{adaptiveEnabled}','true')"),
-            ("update continuous_slots set enabled=false","update continuous_slots set enabled=true"),
-            ("update settings set value='{}' where key='live'","update settings set value='{\"enabled\":true}' where key='live'"),
+        for (disable,restore,reason) in [
+            ("update adaptive_live_permissions set enabled=false","update adaptive_live_permissions set enabled=true","live_readmission_stale_process"),
+            ("update settings set value='{}' where key='live'","update settings set value='{\"enabled\":true}' where key='live'","live_readmission_disabled"),
         ] {sqlx::query(disable).execute(&pool).await.unwrap();let before=readmission_snapshot(&pool).await;
-            assert!(matches!(db::readmission::grant(&pool,OWNER,ALGORITHM,old.slot_id,&request).await.unwrap(),db::readmission::LiveReadmissionOutcome::Conflict(_)));
+            assert!(matches!(db::readmission::grant(&pool,OWNER,ALGORITHM,old.slot_id,&request).await.unwrap(),db::readmission::LiveReadmissionOutcome::Conflict(code) if code == reason));
             assert_eq!(readmission_snapshot(&pool).await,before);sqlx::query(restore).execute(&pool).await.unwrap();}
         sqlx::query("update continuous_slots set pending_generation_id=$2 where id=$1").bind(old.slot_id).bind(old.generation_id).execute(&pool).await.unwrap();
         assert!(matches!(db::readmission::grant(&pool,OWNER,ALGORITHM,old.slot_id,&request).await.unwrap(),db::readmission::LiveReadmissionOutcome::Conflict("live_readmission_pending_conflict")));
@@ -2618,48 +2615,105 @@ async fn live_readmission_guards_stale_controls_pending_lane_and_slot_scoped_aut
         sqlx::query("update adaptive_live_warmup_lane set slot_id=$1,generation_id=$2,lease_owner='competing-worker',lease_until=clock_timestamp()+interval '30 seconds'").bind(old.slot_id).bind(old.generation_id).execute(&pool).await.unwrap();
         assert!(matches!(db::readmission::grant(&pool,OWNER,ALGORITHM,old.slot_id,&request).await.unwrap(),db::readmission::LiveReadmissionOutcome::Conflict("live_readmission_lane_busy")));
         sqlx::query("update adaptive_live_warmup_lane set slot_id=null,generation_id=null,lease_owner=null,lease_until=null").execute(&pool).await.unwrap();
-        for accepted in [Some(true),Some(false),None] {
-            let newer=generation(&pool,OWNER,ALGORITHM,old.slot_id,"completed").await;
-            sqlx::query("update continuous_generations set accepted=$2 where id=$1").bind(newer).bind(accepted).execute(&pool).await.unwrap();
-            assert!(matches!(db::readmission::grant(&pool,OWNER,ALGORITHM,old.slot_id,&request).await.unwrap(),db::readmission::LiveReadmissionOutcome::Conflict("live_readmission_superseded")));
-            sqlx::query("delete from continuous_generations where id=$1").bind(newer).execute(&pool).await.unwrap();
-        }
         sqlx::query("update continuous_generations set live_init_status='superseded' where id=$1").bind(id).execute(&pool).await.unwrap();
         assert!(matches!(db::readmission::grant(&pool,OWNER,ALGORITHM,old.slot_id,&request).await.unwrap(),db::readmission::LiveReadmissionOutcome::Conflict("live_readmission_ineligible")));
         sqlx::query("update continuous_generations set live_init_status='exhausted' where id=$1").bind(id).execute(&pool).await.unwrap();
+        // Research Stop and removal from the research queue do not revoke the live profile.
+        assert!(db::stop(&pool,OWNER,ALGORITHM).await.unwrap());
+        let owner=scheduler::claim_owner(&pool,"readmission-cleanup").await.unwrap().unwrap();
+        scheduler::drain_stops(&pool,&owner).await.unwrap();
+        scheduler::release(&pool,&owner).await.unwrap();
+        let mut next=config(ALGORITHM);next["minSetupsPerDay"]=json!([8]);
+        assert!(db::configure(&pool,OWNER,ALGORITHM,&next,&[8.0]).await.unwrap());
+        assert!(!sqlx::query_scalar::<_,bool>("select enabled from continuous_slots where id=$1").bind(old.slot_id).fetch_one(&pool).await.unwrap());
         let receipt=granted_live(&pool,old.slot_id,&request).await;
+        assert!(!receipt.duplicate);
         let mut changed=request.clone();changed.expected_generation_id=old.generation_id;
         assert!(matches!(db::readmission::grant(&pool,OWNER,ALGORITHM,old.slot_id,&changed).await.unwrap(),db::readmission::LiveReadmissionOutcome::Conflict("live_readmission_key_conflict")));
-        assert!(db::stop(&pool,OWNER,ALGORITHM).await.unwrap());let stopped=readmission_snapshot(&pool).await;
+        stop_readmitted_profile(&pool, &pending).await;
+        let stopped=readmission_snapshot(&pool).await;
         let replay=granted_live(&pool,old.slot_id,&request).await;assert!(replay.duplicate);assert_eq!(replay.grant_id,receipt.grant_id);
         assert_eq!(readmission_snapshot(&pool).await,stopped,"a receipt replay after Stop is evidence, not resurrection");
         let fresh=live_readmission_request(id,"after-stop-new-operation");
         assert!(matches!(db::readmission::grant(&pool,OWNER,ALGORITHM,old.slot_id,&fresh).await.unwrap(),db::readmission::LiveReadmissionOutcome::Conflict("live_readmission_stale_process")));
+        assert_eq!(readmission_snapshot(&pool).await,stopped);
+    }).await;
+}
+
+async fn stop_readmitted_profile(pool: &PgPool, pending: &db::live::PendingAdaptiveSlot) {
+    let profile = &pending.profile;
+    let stop = db::profiles::ProfileCommand {
+        expected_revision: profile.config_revision,
+        expected_generation_id: profile.generation_id,
+        request_id: "readmission-profile-stop".into(),
+    };
+    assert!(matches!(
+        db::profiles::command(pool, OWNER, profile.slot_id, false, &stop).await.unwrap(),
+        db::profiles::CommandOutcome::Applied(receipt) if receipt["desiredRunning"] == false
+    ));
+}
+
+#[tokio::test]
+#[ignore = "requires isolated TEST_DATABASE_URL ending in _test with CREATEDB"]
+async fn live_readmission_ordinary_claim_and_promotion_ignore_unaccepted_research_results() {
+    isolated(|pool|async move {
+        let (old,pending,_)=exhausted_live_candidate(&pool).await;let id=pending.profile.generation_id;
+        let other_slot:i64=sqlx::query_scalar("insert into continuous_slots(owner_id,algorithm_id,min_setups_per_day) values($1,$2,5) returning id").bind(OWNER).bind(ALGORITHM).fetch_one(&pool).await.unwrap();
+        handoff(&pool,other_slot).await;
+        assert_eq!(db::profiles::accept_handoffs(&pool,OWNER).await.unwrap(),1);
+        let newer=generation(&pool,OWNER,ALGORITHM,old.slot_id,"completed").await;
+        sqlx::query("update continuous_generations set accepted=false where id=$1").bind(newer).execute(&pool).await.unwrap();
+        granted_live(&pool,old.slot_id,&live_readmission_request(id,"slot-scoped-readmission")).await;
+        generation(&pool,OWNER,ALGORITHM,old.slot_id,"completed").await;
+        let fence=db::live::claim_pending_warmup_at(&pool,&pending,"ordinary-claim",CUTOFF).await.unwrap().unwrap();
+        assert!(db::live::report_warmup(&pool,&fence,"ready",Some(CUTOFF+600),None).await.unwrap());
+        // The handoff exists but live has not accepted it yet.
+        handoff(&pool,old.slot_id).await;
+        let expected=[db::live::CheckpointExpectation {instrument_key:INSTRUMENT.into(),checkpoint:None}];
+        let initial=[db::live::InitialAdaptiveCheckpoint {instrument_key:INSTRUMENT.into(),state:promotion_state(id,CUTOFF+600)}];
+        assert!(db::live::promote_pending(&pool,&fence,Some(old.generation_id),&expected,CUTOFF+600,&initial).await.unwrap());
+        assert_eq!(db::active_adaptive_slots(&pool,OWNER).await.unwrap()[0].generation_id,id);
     }).await;
 }
 
 #[tokio::test]
 #[ignore = "requires isolated TEST_DATABASE_URL ending in _test with CREATEDB"]
-async fn live_readmission_ordinary_claim_and_promotion_reject_newer_same_slot_but_not_other_slot_outcomes()
- {
-    isolated(|pool|async move {
-        let (old,pending,_)=exhausted_live_candidate(&pool).await;let id=pending.profile.generation_id;
-        let other_slot:i64=sqlx::query_scalar("insert into continuous_slots(owner_id,algorithm_id,min_setups_per_day) values($1,$2,5) returning id").bind(OWNER).bind(ALGORITHM).fetch_one(&pool).await.unwrap();
-        let other=generation(&pool,OWNER,ALGORITHM,other_slot,"completed").await;
-        sqlx::query("update continuous_generations set accepted=true where id=$1").bind(other).execute(&pool).await.unwrap();
-        granted_live(&pool,old.slot_id,&live_readmission_request(id,"slot-scoped-readmission")).await;
-        let newer=generation(&pool,OWNER,ALGORITHM,old.slot_id,"completed").await;
-        assert!(db::live::claim_pending_warmup_at(&pool,&pending,"fenced-claim",CUTOFF).await.unwrap().is_none());
-        sqlx::query("delete from continuous_generations where id=$1").bind(newer).execute(&pool).await.unwrap();
-        let fence=db::live::claim_pending_warmup_at(&pool,&pending,"ordinary-claim",CUTOFF).await.unwrap().unwrap();
-        assert!(db::live::report_warmup(&pool,&fence,"ready",Some(CUTOFF+600),None).await.unwrap());
-        let newer=generation(&pool,OWNER,ALGORITHM,old.slot_id,"completed").await;
-        let expected=[db::live::CheckpointExpectation {instrument_key:INSTRUMENT.into(),checkpoint:None}];
-        let initial=[db::live::InitialAdaptiveCheckpoint {instrument_key:INSTRUMENT.into(),state:promotion_state(id,CUTOFF+600)}];
-        assert!(!db::live::promote_pending(&pool,&fence,Some(old.generation_id),&expected,CUTOFF+600,&initial).await.unwrap());
-        sqlx::query("delete from continuous_generations where id=$1").bind(newer).execute(&pool).await.unwrap();
-        assert!(db::live::promote_pending(&pool,&fence,Some(old.generation_id),&expected,CUTOFF+600,&initial).await.unwrap());
-    }).await;
+async fn live_readmission_profile_stop_or_accepted_replacement_fences_old_work() {
+    use db::live::*;
+    for stop in [false, true] {
+        isolated(move |pool| async move {
+            let (old, pending, _) = exhausted_live_candidate(&pool).await;
+            let id = pending.profile.generation_id;
+            granted_live(&pool, old.slot_id, &live_readmission_request(id, "grant-before-change")).await;
+            let fence = claim_pending_warmup_at(&pool, &pending, "before-change", CUTOFF).await.unwrap().unwrap();
+            let frontier = CUTOFF + 600;
+            assert!(report_warmup(&pool, &fence, "ready", Some(frontier), None).await.unwrap());
+            if stop {
+                stop_readmitted_profile(&pool, &pending).await;
+            } else {
+                let replacement = handoff(&pool, old.slot_id).await;
+                assert_eq!(db::profiles::accept_handoffs(&pool, OWNER).await.unwrap(), 1);
+                let next = pending_adaptive_slots(&pool, OWNER).await.unwrap().remove(0);
+                assert_eq!(next.profile.generation_id, replacement);
+                assert_eq!(next.profile.config_revision, pending.profile.config_revision);
+            }
+            let before = readmission_snapshot(&pool).await;
+            let expected = [CheckpointExpectation { instrument_key: INSTRUMENT.into(), checkpoint: None }];
+            let initial = [InitialAdaptiveCheckpoint { instrument_key: INSTRUMENT.into(), state: promotion_state(id, frontier) }];
+            assert!(!promote_pending(&pool, &fence, Some(old.generation_id), &expected, frontier, &initial).await.unwrap());
+            let fresh = live_readmission_request(id, "grant-after-change");
+            assert!(matches!(db::readmission::grant(&pool, OWNER, ALGORITHM, old.slot_id, &fresh).await.unwrap(),
+                db::readmission::LiveReadmissionOutcome::Conflict("live_readmission_stale_process")));
+            assert_eq!(readmission_snapshot(&pool).await, before);
+
+            // A busy lane must not be the reason the stale claim is rejected.
+            sqlx::query("update adaptive_live_warmup_lane set lease_until=clock_timestamp()-interval '1 second'")
+                .execute(&pool).await.unwrap();
+            let before = readmission_snapshot(&pool).await;
+            assert!(claim_pending_warmup_at(&pool, &pending, "late", CUTOFF).await.unwrap().is_none());
+            assert_eq!(readmission_snapshot(&pool).await, before);
+        }).await;
+    }
 }
 
 #[tokio::test]
