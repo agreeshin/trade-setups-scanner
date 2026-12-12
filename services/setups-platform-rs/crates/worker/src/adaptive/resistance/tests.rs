@@ -949,7 +949,13 @@ async fn native_adaptive_preparation_promotion_full_scope_watermark_and_atomic_d
         sqlx::raw_sql(&format!("{baseline}\nset search_path=public;create table kysely_migration(name varchar(255) primary key,timestamp varchar(255) not null);insert into kysely_migration values('0010_baseline.sql','fixture');"))
             .execute(&pool).await.unwrap();setups_db::migrate::ensure_migrations(&pool).await.unwrap();
         continuous::configure(&pool,"admin",ALGORITHM,&json!({"adaptiveEnabled":true}),&[0.0]).await.unwrap();
-        continuous::profiles::set_permission(&pool,"admin",ALGORITHM,true).await.unwrap();setups_db::settings_set(&pool,"live",&json!({"enabled":true})).await.unwrap();
+        let permission = continuous::profiles::set_permission(&pool,"admin",ALGORITHM,true).await.unwrap();
+        assert!(matches!(permission, continuous::profiles::PermissionOutcome::Conflict("native_activation_authority_cut_closed")));
+        // Model a previously admitted profile in the disposable database only.
+        let changed = sqlx::query("update adaptive_live_permissions set enabled=true where owner_id='admin' and algorithm_id=$1 and not enabled")
+            .bind(ALGORITHM).execute(&pool).await.unwrap();
+        assert_eq!(changed.rows_affected(), 1);
+        setups_db::settings_set(&pool,"live",&json!({"enabled":true})).await.unwrap();
         setups_db::settings_set(&pool,"notifications",&json!({"maxAgeSeconds":86400})).await.unwrap();
         let relay=setups_db::telegram::get_config(&pool).await.unwrap();setups_db::telegram::set_config(&pool,relay.revision,true,"https://relay.example").await.unwrap();
         let id:i64=sqlx::query_scalar("select id from continuous_slots where algorithm_id='resistance_short'").fetch_one(&pool).await.unwrap();
