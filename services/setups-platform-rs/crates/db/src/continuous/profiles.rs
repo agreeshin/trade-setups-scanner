@@ -183,6 +183,14 @@ pub async fn accept_handoffs(pool: &PgPool, owner: &str) -> Result<usize, DbErro
     }
     result
 }
+
+fn is_native_adaptive(algorithm: &str) -> bool {
+    matches!(
+        algorithm_registration(algorithm).map(|entry| entry.adaptive),
+        Some(AdaptiveLivePath::Native)
+    )
+}
+
 async fn accept_handoffs_inner(
     pool: &PgPool,
     owner: &str,
@@ -280,10 +288,7 @@ async fn accept_handoffs_inner(
             sqlx::query("insert into adaptive_profiles(id,owner_id,algorithm_id,min_setups_per_day,desired_running,accepted_generation_id,error) values($1,$2,$3,$4::text::numeric,$5,$6,$7)")
                 .bind(id).bind(owner).bind(algorithm).bind(row.try_get::<String,_>("frequency")?)
                 .bind(running).bind(generation).bind(&error).execute(&mut *tx).await?;
-            if running && matches!(
-                algorithm_registration(algorithm).map(|entry| entry.adaptive),
-                Some(AdaptiveLivePath::Native)
-            ) {
+            if running && is_native_adaptive(algorithm) {
                 native_activation::initial_handoff_epoch_in(&mut tx,owner,id,generation).await?;
             }
         } else {
@@ -441,7 +446,7 @@ pub async fn command(
         return Ok(CommandOutcome::Conflict("profile_stopping"));
     }
     let was_running: bool = row.try_get("desired_running")?;
-    let is_native=row.try_get::<String,_>("algorithm_id")?=="resistance_short";
+    let is_native = is_native_adaptive(row.try_get("algorithm_id")?);
     // Receipt replay above remains exact; Stop below remains available.
     if is_native && play && !native_activation::AUTHORITY_CUT_READY {
         return Ok(CommandOutcome::Conflict("native_activation_authority_cut_closed"));

@@ -750,7 +750,7 @@ async fn first_profile_handoff_and_replacement_preserve_stop_for_each_family() {
             for first in [true, false] {
                 let g = generation(&pool, OWNER, id, slot, "completed").await;
                 let study = study(&pool, OWNER, id, "completed", Some(g), Some(slot)).await;
-                // Supply the committed handoff directly; no live activation is requested.
+                // Supply the committed handoff directly without running a worker.
                 let result = if id == NATIVE {
                     json!({"format":"resistance-continuous-v1","analytics":{"winner":{"mean_score":0.21}}})
                 } else {
@@ -783,9 +783,45 @@ async fn first_profile_handoff_and_replacement_preserve_stop_for_each_family() {
                         expected_generation_id: g,
                         request_id: format!("handoff-stop-profile-{slot}"),
                     };
-                    assert!(matches!(profiles::command(&pool, OWNER, slot, false, &stop).await.unwrap(), CommandOutcome::Applied(_)));
+                    let CommandOutcome::Applied(receipt) = profiles::command(&pool, OWNER, slot, false, &stop).await.unwrap() else {
+                        panic!("Stop rejected for {id}");
+                    };
+                    assert_eq!(receipt.get("nativeActivation").is_some(), id == NATIVE);
+                    if id == NATIVE {
+                        assert_eq!(receipt["nativeActivation"]["kind"], "stop");
+                    }
                     profiles::acknowledge_stops(&pool, OWNER).await.unwrap();
+                    assert!(matches!(profiles::command(&pool, OWNER, slot, false, &stop).await.unwrap(),
+                        CommandOutcome::Applied(replay) if replay == receipt));
+                    continue;
                 }
+                let play = ProfileCommand {
+                    expected_revision: 2,
+                    expected_generation_id: g,
+                    request_id: format!("handoff-play-profile-{slot}"),
+                };
+                if id == NATIVE {
+                    assert!(matches!(profiles::command(&pool, OWNER, slot, true, &play).await.unwrap(),
+                        CommandOutcome::Conflict("native_activation_authority_cut_closed")));
+                    assert_eq!(profiles::list(&pool, OWNER, Some(id), 0, 1).await.unwrap(), page);
+                    continue;
+                }
+                sqlx::query("update continuous_generations set live_init_attempts=3,live_init_attempt_limit=3,live_init_status='exhausted' where id=$1")
+                    .bind(g).execute(&pool).await.unwrap();
+                let CommandOutcome::Applied(receipt) = profiles::command(&pool, OWNER, slot, true, &play).await.unwrap() else {
+                    panic!("Play rejected for {id}");
+                };
+                assert_eq!(receipt["grantedAttempts"], 3);
+                assert!(receipt.get("nativeActivation").is_none());
+                let resumed = profiles::list(&pool, OWNER, Some(id), 0, 1).await.unwrap();
+                let p = &resumed["profiles"][0];
+                assert_eq!(p["controlRevision"], 3);
+                assert_eq!(p["pendingGenerationId"], g);
+                assert_eq!(p["pendingAttempts"], 3);
+                assert_eq!(p["attemptLimit"], 6);
+                assert!(matches!(profiles::command(&pool, OWNER, slot, true, &play).await.unwrap(),
+                    CommandOutcome::Applied(replay) if replay == receipt));
+                assert_eq!(profiles::list(&pool, OWNER, Some(id), 0, 1).await.unwrap(), resumed);
             }
         }
     }).await;
