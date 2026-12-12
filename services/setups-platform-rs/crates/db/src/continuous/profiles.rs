@@ -342,8 +342,8 @@ pub async fn list(
       'direction',coalesce(g.spec->'direction',c.spec->'direction'),
       'blockingReason',case when not a.enabled then 'adaptive_permission_disabled' when not exists(select 1 from settings where key='live' and value->'enabled'='true'::jsonb) then 'global_live_disabled' else null end,
       'studyId',c.study_id,'activeStudyId',g.study_id,'pendingStudyId',n.study_id,
-      'meanExpectancy',case when c.algorithm_id='resistance_short' then (case when g.id is not null then g.result else c.result end#>>'{analytics,winner,mean_score}')::double precision else case when g.id is not null then coalesce((g.result->>'meanExpectancy')::double precision,s.mean_expectancy) else (c.result->>'meanExpectancy')::double precision end end,
-      'selectedCell',case when c.algorithm_id='resistance_short' then case when g.id is not null then g.result else c.result end#>'{analytics,winner,recommendation}' else case when g.id is not null then g.result->'selectedCell' else c.result->'selectedCell' end end,
+      'meanExpectancy',case when c.algorithm_id = any($5::text[]) then (case when g.id is not null then g.result else c.result end#>>'{analytics,winner,mean_score}')::double precision else case when g.id is not null then coalesce((g.result->>'meanExpectancy')::double precision,s.mean_expectancy) else (c.result->>'meanExpectancy')::double precision end end,
+      'selectedCell',case when c.algorithm_id = any($5::text[]) then case when g.id is not null then g.result else c.result end#>'{analytics,winner,recommendation}' else case when g.id is not null then g.result->'selectedCell' else c.result->'selectedCell' end end,
       'trendMode',case when g.id is not null then coalesce(g.spec->'trendMode','"mean"'::jsonb) else coalesce(c.spec->'trendMode','"mean"'::jsonb) end,
       'trendBlendLambda',case when (case when g.id is not null then g.spec else c.spec end)->>'trendMode'='blend' then coalesce((case when g.id is not null then g.spec else c.spec end)->'trendBlendLambda','0.7'::jsonb) else null end,
       'pendingAttempts',coalesce(n.live_init_attempts,c.live_init_attempts),
@@ -355,7 +355,8 @@ pub async fn list(
       left join continuous_generations g on g.id=s.active_generation_id
       left join continuous_generations n on n.id=s.pending_generation_id
       where p.owner_id=$1 and ($2::text is null or p.algorithm_id=$2) order by p.id offset $3 limit $4"#)
-        .bind(owner).bind(algorithm).bind(offset).bind(limit).fetch_all(&mut *tx).await?;
+        .bind(owner).bind(algorithm).bind(offset).bind(limit)
+        .bind(live::native_adaptive_ids()).fetch_all(&mut *tx).await?;
     for value in &mut rows {
         let spec = value
             .as_object_mut()

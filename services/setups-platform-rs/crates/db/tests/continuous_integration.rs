@@ -684,6 +684,62 @@ async fn handoff(pool: &PgPool, slot: i64) -> i64 {
 
 #[tokio::test]
 #[ignore = "requires isolated TEST_DATABASE_URL ending in _test"]
+async fn profile_list_projects_active_metrics_before_newer_candidate_for_each_family() {
+    use setups_domain::resistance::RESISTANCE_SHORT_ALGORITHM_ID as NATIVE;
+    isolated(|pool| async move {
+        setups_db::migrate::ensure_migrations(&pool).await.unwrap();
+        for id in [ALGORITHM, OTHER_ALGORITHM, NATIVE] {
+            let slot = configured(&pool, OWNER, id).await;
+            let active = generation(&pool, OWNER, id, slot, "completed").await;
+            let candidate = generation(&pool, OWNER, id, slot, "completed").await;
+            let old_cell = json!({"tpPct":14,"slPct":4});
+            let new_cell = json!({"tpPct":8,"slPct":2});
+            for (g, mean, cell) in [(active, 0.21, &old_cell), (candidate, 0.35, &new_cell)] {
+                let result = if id == NATIVE {
+                    json!({"format":"resistance-continuous-v1","analytics":{"winner":{
+                        "mean_score":mean,"recommendation":cell}}})
+                } else {
+                    json!({"meanExpectancy":mean,"selectedCell":cell})
+                };
+                sqlx::query("update continuous_generations set accepted=true,result=$2 where id=$1")
+                    .bind(g).bind(result).execute(&pool).await.unwrap();
+            }
+            // Read-only projection fixture: no native permission or activation command.
+            sqlx::query("insert into adaptive_profiles(id,owner_id,algorithm_id,min_setups_per_day,accepted_generation_id) select id,owner_id,algorithm_id,min_setups_per_day,$2 from continuous_slots where id=$1")
+                .bind(slot).bind(candidate).execute(&pool).await.unwrap();
+            sqlx::query("update continuous_slots set pending_generation_id=$2,pending_status='warming',mean_expectancy=0.11 where id=$1")
+                .bind(slot).bind(candidate).execute(&pool).await.unwrap();
+            let list = || db::profiles::list(&pool, OWNER, Some(id), 0, 1);
+            let before = list().await.unwrap();
+            let row = &before["profiles"][0];
+            assert_eq!(row["acceptedGenerationId"], candidate);
+            assert_eq!(row["activeGenerationId"], Value::Null);
+            assert_eq!(row["meanExpectancy"], 0.35, "{id}");
+            assert_eq!(row["selectedCell"], new_cell, "{id}");
+
+            sqlx::query("update continuous_slots set active_generation_id=$2 where id=$1")
+                .bind(slot).bind(active).execute(&pool).await.unwrap();
+            let during = list().await.unwrap();
+            let row = &during["profiles"][0];
+            assert_eq!(row["activeGenerationId"], active);
+            assert_eq!(row["pendingGenerationId"], candidate);
+            assert_eq!(row["meanExpectancy"], 0.21, "{id}");
+            assert_eq!(row["selectedCell"], old_cell, "{id}");
+            if id == NATIVE {
+                assert_eq!(row["adaptiveEnabled"], false);
+            } else {
+                sqlx::query("update continuous_generations set result=result-'meanExpectancy' where id=$1")
+                    .bind(active).execute(&pool).await.unwrap();
+                let legacy = list().await.unwrap();
+                assert_eq!(legacy["profiles"][0]["meanExpectancy"], 0.11, "{id}");
+                assert_eq!(legacy["profiles"][0]["selectedCell"], old_cell);
+            }
+        }
+    }).await;
+}
+
+#[tokio::test]
+#[ignore = "requires isolated TEST_DATABASE_URL ending in _test"]
 async fn n8_handoff_negative_outcomes_sticky_stop_ordering_and_configured_limits() {
     isolated(|pool|async move {
         use db::profiles::{self,ProfileCommand,CommandOutcome,ProfileLimits};
