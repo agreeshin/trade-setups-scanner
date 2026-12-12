@@ -12,6 +12,7 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use setups_db::continuous::{self as db, ADMIN_OWNER};
+use setups_domain::parameter_metadata::{AdaptiveLivePath, algorithm_registration};
 use setups_optimizer::{ContinuousContext, StudyRequest};
 use std::{
     sync::{
@@ -360,9 +361,11 @@ pub async fn configure_profile_limits_from_env(pool:&sqlx::PgPool)->Result<(),St
 async fn live_readmission(State(state):State<Arc<ContinuousState>>,headers:HeaderMap,Path((algorithm,slot)):Path<(String,String)>,body:String)->Response {
     if let Err(error)=guard_auth(&state.auth,&headers,true) {return error;}
     let Ok(slot)=slot.parse::<i64>() else {return response(StatusCode::BAD_REQUEST,json!({"error":"invalid_live_readmission"}));};
+    let numeric = algorithm_registration(&algorithm)
+        .is_some_and(|entry| matches!(entry.adaptive, AdaptiveLivePath::Numeric));
     let parsed=serde_json::from_str::<db::readmission::LiveReadmissionRequest>(&body);
     let request=match parsed {
-        Ok(request) if registered(&algorithm) && slot>0 && request.validate().is_ok()=>request,
+        Ok(request) if numeric && slot>0 && request.validate().is_ok()=>request,
         _=>return response(StatusCode::BAD_REQUEST,json!({"error":"invalid_live_readmission"})),
     };
     match db::readmission::grant(&state.pool,ADMIN_OWNER,&algorithm,slot,&request).await {

@@ -62,6 +62,7 @@ async fn continuous_config_rejects_web_sum_recipe_before_database_admission() {
 #[tokio::test]
 async fn continuous_routes_authenticate_and_validate_before_database() {
     let pool=PgPoolOptions::new().connect_lazy("postgres://unused:unused@127.0.0.1:1/unused_test").unwrap();
+    pool.close().await;
     let router=continuous_router(state(pool));
     for (method,url) in [("GET",path("")),("PUT",path("")),("POST",path("/start")),("POST",path("/pause")),("POST",path("/stop")),("POST",path("/slots/1/live-readmission")),("GET","/v1/continuous-studies/cleanup".into()),("POST","/v1/continuous-studies/cleanup".into()),("GET","/v1/continuous-studies/maintenance".into()),("POST","/v1/continuous-studies/maintenance/drain".into()),("POST","/v1/continuous-studies/maintenance/resume".into())] {
         let response=router.clone().oneshot(Request::builder().method(method).uri(url).header("content-type","application/json").body(Body::from(config().to_string())).unwrap()).await.unwrap();
@@ -82,7 +83,11 @@ async fn continuous_routes_authenticate_and_validate_before_database() {
     for body in [json!({}),json!({"expectedGenerationId":0,"expectedConfigRevision":1,"requestId":"valid-key-00000000"}),json!({"expectedGenerationId":17,"expectedConfigRevision":1,"requestId":"short"})] {
         assert_eq!(request(&router,"POST",&path("/slots/1/live-readmission"),body).await.0,StatusCode::BAD_REQUEST);
     }
-    assert_eq!(request(&router,"POST",&path("/slots/not-an-id/live-readmission"),valid).await.0,StatusCode::BAD_REQUEST);
+    for (algorithm,slot) in [(ALGORITHM,"not-an-id"),(ALGORITHM,"0"),("resistance_short","1"),("missing","1")] {
+        let url=format!("/v1/continuous-studies/{algorithm}/slots/{slot}/live-readmission");
+        let response=request(&router,"POST",&url,valid.clone()).await;
+        assert_eq!(response,(StatusCode::BAD_REQUEST,json!({"error":"invalid_live_readmission"})),"{url}");
+    }
 }
 
 #[tokio::test]
@@ -290,21 +295,35 @@ async fn n8_profile_http_commands_permissions_receipts_recovery_and_reference_pr
 #[tokio::test]
 #[ignore="requires isolated TEST_DATABASE_URL ending in _test with CREATEDB"]
 async fn live_readmission_http_grants_exact_budget_replays_receipts_and_never_restarts_research_or_stopped_live() {
+    for algorithm in [ALGORITHM, setups_domain::SPIKE_DROP_ALGORITHM_ID] {
+        check_live_readmission_http(algorithm).await;
+    }
+}
+
+async fn check_live_readmission_http(algorithm: &'static str) {
     let fixture=TestDb::new().await;
     let database=state(fixture.pool.clone());
     let result=tokio::spawn(async move {
     let router=continuous_router(database.clone());
-    assert_eq!(request(&router,"PUT",&path(""),config()).await.0,StatusCode::OK);
-    db::profiles::set_permission(&database.pool,ADMIN_OWNER,ALGORITHM,true).await.unwrap();
+    let path=|suffix:&str| format!("/v1/continuous-studies/{algorithm}{suffix}");
+    let mut body=config();
+    if algorithm == setups_domain::SPIKE_DROP_ALGORITHM_ID {
+        body["study"]["algorithmId"]=json!(algorithm);
+        body["study"]["algorithmParams"].as_object_mut().unwrap().remove("priceGrowthPct");
+        body["study"]["algorithmParams"]["priceDropPct"]=json!("0");
+    }
+    let spec=body["study"].clone();
+    assert_eq!(request(&router,"PUT",&path(""),body).await.0,StatusCode::OK);
+    db::profiles::set_permission(&database.pool,ADMIN_OWNER,algorithm,true).await.unwrap();
     assert_eq!(request(&router,"POST",&path("/start"),Value::Null).await.0,StatusCode::ACCEPTED);
     setups_db::settings_set(&database.pool,"live",&json!({"enabled":true})).await.unwrap();
-    let slot=db::get(&database.pool,ADMIN_OWNER,ALGORITHM).await.unwrap().unwrap().slots[0].id;
+    let slot=db::get(&database.pool,ADMIN_OWNER,algorithm).await.unwrap().unwrap().slots[0].id;
     let origin=json!({"version":1,"anchorCloseUnix":1_700_000_040i64,"detectorFromOpenUnix":1_697_000_040i64,"emitFromCloseUnix":1_700_000_100i64});
-    let result=json!({"best":{"params":config()["study"]["algorithmParams"],"analytics":config()["study"]["analyticsParams"]},"meanExpectancy":0.21,"selectedCell":{"tpPct":1,"slPct":1},"immutable":"original accepted study"});
+    let result=json!({"best":{"params":spec["algorithmParams"],"analytics":spec["analyticsParams"]},"meanExpectancy":0.21,"selectedCell":{"tpPct":1,"slPct":1},"immutable":"original accepted study"});
     let generation:i64=sqlx::query_scalar("insert into continuous_generations(owner_id,algorithm_id,slot_id,config_revision,lease_token,status,spec,execution_started_at,observation_cutoff,accepted,result,live_initialization,live_init_status,live_init_attempts,live_init_error) values('admin',$1,$2,1,1,'completed',$3,now(),0,true,$4,$5,'exhausted',3,'{\"code\":\"last_observed_failure\"}') returning id")
-        .bind(ALGORITHM).bind(slot).bind(&config()["study"]).bind(&result).bind(&origin).fetch_one(&database.pool).await.unwrap();
+        .bind(algorithm).bind(slot).bind(&spec).bind(&result).bind(&origin).fetch_one(&database.pool).await.unwrap();
     let study:i64=sqlx::query_scalar("insert into optimization_studies(algorithm_id,status,spec,progress,origin,owner_id,continuous_generation_id,continuous_slot_id) values($1,'completed',$2,'{}','continuous','admin',$3,$4) returning id")
-        .bind(ALGORITHM).bind(&config()["study"]).bind(generation).bind(slot).fetch_one(&database.pool).await.unwrap();
+        .bind(algorithm).bind(&spec).bind(generation).bind(slot).fetch_one(&database.pool).await.unwrap();
     sqlx::query("update continuous_generations set study_id=$2 where id=$1").bind(generation).bind(study).execute(&database.pool).await.unwrap();
     sqlx::query("insert into adaptive_profiles(id,owner_id,algorithm_id,min_setups_per_day,accepted_generation_id) select id,owner_id,algorithm_id,min_setups_per_day,$2 from continuous_slots where id=$1")
         .bind(slot).bind(generation).execute(&database.pool).await.unwrap();
@@ -314,7 +333,7 @@ async fn live_readmission_http_grants_exact_budget_replays_receipts_and_never_re
     let body=json!({"expectedGenerationId":generation,"expectedConfigRevision":1,"requestId":"http-study21-first-grant"});
     let (status,receipt)=request(&router,"POST",&url,body.clone()).await;
     assert_eq!(status,StatusCode::OK,"{receipt}");assert_eq!(receipt["attemptsBefore"],3);assert_eq!(receipt["attemptLimit"],6);assert_eq!(receipt["duplicate"],false);
-    assert_eq!(db::get(&database.pool,ADMIN_OWNER,ALGORITHM).await.unwrap().unwrap().slots[0].pending_attempts,3);
+    assert_eq!(db::get(&database.pool,ADMIN_OWNER,algorithm).await.unwrap().unwrap().slots[0].pending_attempts,3);
     let mut expected=receipt.clone();expected["duplicate"]=json!(true);
     assert_eq!(request(&router,"POST",&url,body.clone()).await,(StatusCode::OK,expected.clone()));
     assert_eq!(sqlx::query_scalar::<_,Value>("select to_jsonb(p) from continuous_processes p").fetch_one(&database.pool).await.unwrap(),process_before);
@@ -335,13 +354,13 @@ async fn live_readmission_http_grants_exact_budget_replays_receipts_and_never_re
     assert_eq!(request(&router,"POST",&url,body.clone()).await,(StatusCode::OK,expected.clone()));
     let mut fresh=body.clone();fresh["requestId"]=json!("http-study21-second-grant");
     let (status,second)=request(&router,"POST",&url,fresh).await;assert_eq!(status,StatusCode::OK);assert_eq!(second["attemptsBefore"],6);assert_eq!(second["attemptLimit"],9);
-    assert!(db::stop(&database.pool,ADMIN_OWNER,ALGORITHM).await.unwrap());
-    assert_eq!(db::get(&database.pool,ADMIN_OWNER,ALGORITHM).await.unwrap().unwrap().slots[0].pending_generation_id,Some(generation),"research Stop preserves live pending state");
+    assert!(db::stop(&database.pool,ADMIN_OWNER,algorithm).await.unwrap());
+    assert_eq!(db::get(&database.pool,ADMIN_OWNER,algorithm).await.unwrap().unwrap().slots[0].pending_generation_id,Some(generation),"research Stop preserves live pending state");
     let command=db::profiles::ProfileCommand{expected_revision:1,expected_generation_id:generation,request_id:"http-profile-stop-0001".into()};
     assert!(matches!(db::profiles::command(&database.pool,ADMIN_OWNER,slot,false,&command).await.unwrap(),db::profiles::CommandOutcome::Applied(_)));
     sqlx::query("update continuous_processes set config_revision=config_revision+1").execute(&database.pool).await.unwrap();
     assert_eq!(request(&router,"POST",&url,body.clone()).await,(StatusCode::OK,expected),"Stop/revision changes cannot turn receipt replay into another grant");
-    let stopped=db::get(&database.pool,ADMIN_OWNER,ALGORITHM).await.unwrap().unwrap();
+    let stopped=db::get(&database.pool,ADMIN_OWNER,algorithm).await.unwrap().unwrap();
     assert!(stopped.slots.iter().all(|slot|slot.active_generation_id.is_none()&&slot.pending_generation_id.is_none()),"Stop retains configured slots, but replay cannot restore active/pending pointers");
     assert_eq!(sqlx::query_scalar::<_,i64>("select count(*) from continuous_live_readmissions").fetch_one(&database.pool).await.unwrap(),2);
     let mut after_stop=body;after_stop["requestId"]=json!("after-stop-distinct-grant");
