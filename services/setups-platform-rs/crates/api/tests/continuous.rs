@@ -26,6 +26,33 @@ async fn request(router:&Router,method:&str,path:&str,body:Value)->(StatusCode,V
 }
 fn path(suffix:&str)->String {format!("/v1/continuous-studies/{ALGORITHM}{suffix}")}
 
+fn numeric_config(algorithm: &str) -> Value {
+    let mut body = config();
+    body["study"]["algorithmId"] = json!(algorithm);
+    if algorithm == setups_domain::SPIKE_DROP_ALGORITHM_ID {
+        body["study"]["algorithmParams"].as_object_mut().unwrap().remove("priceGrowthPct");
+        body["study"]["algorithmParams"]["priceDropPct"] = json!("0");
+    }
+    body
+}
+
+#[test]
+fn continuous_config_preserves_numeric_specs_and_rejects_wrong_identity() {
+    let limits = ContinuousRuntimeConfig::default().optimizer;
+    let normalize = |body, id: &str| normalize_config(serde_json::from_value(body).unwrap(), id, &limits);
+    for id in [ALGORITHM, setups_domain::SPIKE_DROP_ALGORITHM_ID] {
+        let mut body = numeric_config(id);
+        body["study"]["tpLevels"] = json!([1.0]);
+        body["study"]["slLevels"] = json!([1.0]);
+        assert_eq!(normalize(body.clone(), id).unwrap().study, body["study"]);
+        body["study"]["algorithmVersion"] = json!("0.0.0");
+        assert!(normalize(body, id).unwrap_err().contains("algorithm_version_changed"));
+    }
+    for (body, id) in [(config(), setups_domain::SPIKE_DROP_ALGORITHM_ID), (numeric_config("missing"), "missing")] {
+        assert_eq!(normalize(body, id).unwrap_err(), "algorithmId differs from process identity");
+    }
+}
+
 #[test]
 fn continuous_config_locks_owned_coordinates_and_normalizes_manual_defaults() {
     let limits=ContinuousRuntimeConfig::default().optimizer;
@@ -306,12 +333,7 @@ async fn check_live_readmission_http(algorithm: &'static str) {
     let result=tokio::spawn(async move {
     let router=continuous_router(database.clone());
     let path=|suffix:&str| format!("/v1/continuous-studies/{algorithm}{suffix}");
-    let mut body=config();
-    if algorithm == setups_domain::SPIKE_DROP_ALGORITHM_ID {
-        body["study"]["algorithmId"]=json!(algorithm);
-        body["study"]["algorithmParams"].as_object_mut().unwrap().remove("priceGrowthPct");
-        body["study"]["algorithmParams"]["priceDropPct"]=json!("0");
-    }
+    let body=numeric_config(algorithm);
     let spec=body["study"].clone();
     assert_eq!(request(&router,"PUT",&path(""),body).await.0,StatusCode::OK);
     db::profiles::set_permission(&database.pool,ADMIN_OWNER,algorithm,true).await.unwrap();

@@ -12,7 +12,7 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use setups_db::continuous::{self as db, ADMIN_OWNER};
-use setups_domain::parameter_metadata::{AdaptiveLivePath, algorithm_registration};
+use setups_domain::parameter_metadata::{AdaptiveLivePath, algorithm_registration, numeric_parameters};
 use setups_optimizer::{ContinuousContext, StudyRequest};
 use std::{
     sync::{
@@ -131,7 +131,7 @@ fn default_mean() -> f64 {
 }
 
 pub fn registered(id: &str) -> bool {
-    setups_optimizer::default_parameter_descriptors(id).is_ok()
+    numeric_parameters(id).is_some()
 }
 
 fn research_algorithm(id: &str) -> bool {
