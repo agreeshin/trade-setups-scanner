@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use setups_detector::create_numeric_detector;
 use setups_detector::quality::{ReplayQuality, ReplayQualityTracker};
 use setups_domain::decimal::DecimalError;
-use setups_domain::{AlgorithmParams, MINUTE_SECONDS, PushStatus, SpikeSetup};
+use setups_domain::{AlgorithmParams, DetectorBar, MINUTE_SECONDS, PushStatus, SkipReason, SpikeSetup};
 use setups_indicators::{VersionedDivergence, DivergenceFrame, DivergenceParams, Fixed, Identity};
 
 mod resistance;
@@ -355,9 +355,9 @@ pub async fn divergence_replay_run<S: OhlcSource>(
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct ReplayRunResult {
+pub struct ReplayRunResult<T = SpikeSetup> {
     pub quality: ReplayQuality,
-    pub setups: Vec<SpikeSetup>,
+    pub setups: Vec<T>,
     pub processed_minutes: u64,
     pub warmup_minutes: u64,
     pub last_processed_unix: Option<i64>,
@@ -375,6 +375,21 @@ pub struct ReplayRunOptions<'a, S> {
     pub cancel: Option<&'a CancelToken>,
 }
 
+pub struct ReplayWindow<'a> {
+    pub from_unix: i64,
+    pub to_unix: i64,
+    pub warmup_unix: i64,
+    pub required_history_minutes: u64,
+    pub cancel: Option<&'a CancelToken>,
+}
+
+pub struct ReplayObservation<T> {
+    pub status: PushStatus,
+    pub setup: Option<T>,
+    pub skip_reason: Option<SkipReason>,
+    pub missing_minutes: Option<u32>,
+}
+
 pub async fn replay_run<S: CandleSource>(
     options: ReplayRunOptions<'_, S>,
 ) -> Result<ReplayRunResult, ReplayRunError> {
@@ -389,14 +404,40 @@ pub async fn replay_run_bounded<S: CandleSource>(
     let required_minutes = params.baseline_long_days() as u64 * 1440;
     let mut detector = create_numeric_detector(params, options.last_setup_unix)
         .map_err(ReplayRunError::Detector)?;
-    let mut tracker =
-        ReplayQualityTracker::new(options.from_unix, options.to_unix, required_minutes);
-    let mut last_status: Option<PushStatus> = None;
-    let warmup_unix = options
-        .warmup_unix
-        .unwrap_or(options.from_unix - required_minutes as i64 * MINUTE_SECONDS);
+    replay_with_detector_bounded(
+        options.source,
+        ReplayWindow {
+            from_unix: options.from_unix,
+            to_unix: options.to_unix,
+            warmup_unix: options.warmup_unix.unwrap_or(options.from_unix - required_minutes as i64 * MINUTE_SECONDS),
+            required_history_minutes: required_minutes,
+            cancel: options.cancel,
+        },
+        max_setups,
+        max_output_bytes,
+        |bar| {
+            let result = detector.push(bar).map_err(ReplayRunError::Detector)?;
+            Ok(ReplayObservation {
+                status: result.status,
+                setup: result.setup,
+                skip_reason: result.skip_reason,
+                missing_minutes: result.missing_minutes,
+            })
+        },
+    ).await
+}
 
-    let mut setups: Vec<SpikeSetup> = Vec::new();
+/// Replay a prepared detector; the caller owns its warmup and event representation.
+pub async fn replay_with_detector_bounded<S: CandleSource, T: Serialize>(
+    source: &S,
+    window: ReplayWindow<'_>,
+    max_setups: usize,
+    max_output_bytes: usize,
+    mut detect: impl FnMut(&DetectorBar) -> Result<ReplayObservation<T>, ReplayRunError>,
+) -> Result<ReplayRunResult<T>, ReplayRunError> {
+    let mut tracker = ReplayQualityTracker::new(window.from_unix, window.to_unix, window.required_history_minutes);
+    let mut last_status = None;
+    let mut setups = Vec::new();
     let mut output_bytes=0usize;
     let cooperative=max_setups!=usize::MAX || max_output_bytes!=usize::MAX;
     let mut chunk=0u16;
@@ -405,7 +446,7 @@ pub async fn replay_run_bounded<S: CandleSource>(
     let mut last_processed_unix: Option<i64> = None;
     let mut cursor: Option<i64> = None;
 
-    let cancelled = || options.cancel.is_some_and(|token| token.is_cancelled());
+    let cancelled = || window.cancel.is_some_and(|token| token.is_cancelled());
 
     macro_rules! flush {
         () => {
@@ -418,11 +459,10 @@ pub async fn replay_run_bounded<S: CandleSource>(
         if cancelled() {
             break;
         }
-        let page = options
-            .source
+        let page = source
             .read(&CandleSourceQuery {
-                from_unix: warmup_unix,
-                to_unix: options.to_unix,
+                from_unix: window.warmup_unix,
+                to_unix: window.to_unix,
                 after_unix: cursor,
                 limit: Some(PAGE_LIMIT as u32),
             })
@@ -444,28 +484,26 @@ pub async fn replay_run_bounded<S: CandleSource>(
             if cancelled() {
                 break 'outer;
             }
-            let detector_bar = setups_domain::DetectorBar {
+            let detector_bar = DetectorBar {
                 open_time_unix: bar.open_time_unix,
                 close: bar.close.clone(),
                 quote_turnover: bar.quote_turnover.clone(),
             };
-            let result = detector
-                .push(&detector_bar)
-                .map_err(ReplayRunError::Detector)?;
-            tracker.observe(bar.open_time_unix, &result);
+            let result = detect(&detector_bar)?;
+            tracker.observe_status(bar.open_time_unix, result.status, result.skip_reason, result.missing_minutes);
             last_status = Some(result.status);
             match result.status {
                 PushStatus::Warmup => warmup_minutes += 1,
                 PushStatus::Evaluated => processed_minutes += 1,
             }
-            if let Some(setup) = &result.setup
-                && bar.open_time_unix >= options.from_unix
+            if let Some(setup) = result.setup
+                && bar.open_time_unix >= window.from_unix
             {
                 if max_output_bytes!=usize::MAX {
-                    output_bytes=output_bytes.saturating_add(serde_json::to_vec(setup).map_err(|_|ReplayRunError::OutputBudgetExceeded)?.len());
+                    output_bytes=output_bytes.saturating_add(serde_json::to_vec(&setup).map_err(|_|ReplayRunError::OutputBudgetExceeded)?.len());
                 }
                 if setups.len()>=max_setups || output_bytes>max_output_bytes {return Err(ReplayRunError::OutputBudgetExceeded);}
-                setups.push(setup.clone());
+                setups.push(setup);
             }
             last_processed_unix = Some(bar.open_time_unix);
         }

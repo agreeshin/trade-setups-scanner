@@ -19,7 +19,7 @@ pub const MAX_CANDLES: i64 = 200_000;
 pub struct Source {
     pub algorithm_id: String,
     pub algorithm_version: String,
-    pub params: AlgorithmParams,
+    pub params: Value,
     pub instruments: Vec<StudyInstrument>,
     pub start_unix: f64,
     pub execution_started_at: DateTime<Utc>,
@@ -107,9 +107,9 @@ pub(crate) async fn original_view(
         if let Some(source)=native_continuous_original::load(pool,study,owner).await? {return Ok(source);}
         return native_original::load(pool, study, owner).await;
     }
-    match load_source(pool, study, owner, None, true).await? {
+    match load_source(pool, study, owner, None, true, &[]).await? {
         LoadedSource::Original(source) => Ok(source),
-        LoadedSource::Replay(_) => unreachable!("view-only load cannot return replay source"),
+        LoadedSource::Replay(..) => unreachable!("view-only load cannot return replay source"),
     }
 }
 
@@ -119,6 +119,12 @@ pub async fn source(
     owner: &str,
     cutoff: i64,
 ) -> Result<Source, &'static str> {
+    source_with_work(pool, study, owner, cutoff).await.map(|(source, _)| source)
+}
+
+pub(super) async fn source_with_work(
+    pool: &PgPool, study: i64, owner: &str, cutoff: i64,
+) -> Result<(Source, i64), &'static str> {
     let (row_id, spec_id): (String, Option<String>) = sqlx::query_as(
         "select algorithm_id, spec->>'algorithmId' from optimization_studies where id=$1 and owner_id=$2",
     )
@@ -136,7 +142,7 @@ pub async fn source(
     {
         return Err("study_actual_native_refresh_unsupported");
     }
-    replay_source(pool, study, owner, Some(cutoff)).await
+    replay_source(pool, study, owner, Some(cutoff), &[]).await
 }
 
 /// Original viewing never inherits a refresh job's current-period admission budget.
@@ -145,12 +151,35 @@ pub async fn original_source(
     study: i64,
     owner: &str,
 ) -> Result<Source, &'static str> {
-    replay_source(pool, study, owner, None).await
+    replay_source(pool, study, owner, None, &[]).await.map(|(source, _)| source)
 }
 
 enum LoadedSource {
     Original(OriginalSource),
-    Replay(Source),
+    Replay(Source, i64),
+}
+
+pub(super) type ActualFixtures = &'static [setups_domain::parameter_metadata::AlgorithmIdentity];
+
+#[cfg(feature = "replay-test-support")]
+pub(super) fn fixture_module(
+    allowed: ActualFixtures, id: &str, version: &str,
+) -> Result<Option<&'static setups_detector::replay_test_support::ReplayModule>, &'static str> {
+    if !allowed.iter().any(|entry| entry.algorithm_id == id) {
+        return Ok(None);
+    }
+    if !allowed.iter().any(|entry| (entry.algorithm_id, entry.version) == (id, version)) {
+        return Err("algorithm_version_unavailable");
+    }
+    setups_detector::replay_test_support::replay_module(id, version)
+        .map(Some).ok_or("algorithm_version_unavailable")
+}
+
+#[cfg(feature = "replay-test-support")]
+pub(super) async fn fixture_source(
+    pool: &PgPool, study: i64, owner: &str, cutoff: i64, allowed: ActualFixtures,
+) -> Result<(Source, i64), &'static str> {
+    replay_source(pool, study, owner, Some(cutoff), allowed).await
 }
 
 pub(super) fn validate_replay_params(
@@ -170,9 +199,9 @@ pub(super) fn validate_replay_params(
     Ok(())
 }
 
-async fn replay_source(pool: &PgPool, study: i64, owner: &str, cutoff: Option<i64>) -> Result<Source, &'static str> {
-    match load_source(pool, study, owner, cutoff, false).await? {
-        LoadedSource::Replay(source) => Ok(source),
+async fn replay_source(pool: &PgPool, study: i64, owner: &str, cutoff: Option<i64>, allowed: ActualFixtures) -> Result<(Source, i64), &'static str> {
+    match load_source(pool, study, owner, cutoff, false, allowed).await? {
+        LoadedSource::Replay(source, work) => Ok((source, work)),
         LoadedSource::Original(_) => unreachable!("replay load cannot return original view"),
     }
 }
@@ -183,6 +212,7 @@ async fn load_source(
     owner: &str,
     refresh_cutoff: Option<i64>,
     view_only: bool,
+    _allowed: ActualFixtures,
 ) -> Result<LoadedSource, &'static str> {
     let row=sqlx::query("select s.spec,s.result,s.events,s.status,s.origin,s.algorithm_id,coalesce(g.execution_started_at,s.execution_started_at) execution_start,md5(s.spec::text||coalesce(s.result::text,'null')) identity from optimization_studies s left join continuous_generations g on g.id=s.continuous_generation_id and g.owner_id=s.owner_id where s.id=$1 and s.owner_id=$2")
         .bind(study).bind(owner).fetch_optional(pool).await.map_err(|_|"study_actual_storage_unavailable")?.ok_or("study_not_found")?;
@@ -218,7 +248,11 @@ async fn load_source(
         })
         .ok_or("execution_start_unavailable")?;
     let origin: String = row.get("origin");
-    let params = match setups_optimizer::saved_algorithm_params(&spec.algorithm_id, &best.params) {
+    #[cfg(feature = "replay-test-support")]
+    let fixture = fixture_module(_allowed, &spec.algorithm_id, &spec.algorithm_version)?;
+    #[cfg(not(feature = "replay-test-support"))]
+    let fixture = None::<()>;
+    let params = if fixture.is_some() { None } else { match setups_optimizer::saved_algorithm_params(&spec.algorithm_id, &best.params) {
         Ok(params) => {
             validate_replay_params(&spec.algorithm_id, &spec.algorithm_version, &params)?;
             Some(params)
@@ -233,7 +267,7 @@ async fn load_source(
             None
         }
         Err(_) => return Err("winning_parameters_unavailable"),
-    };
+    }};
     if spec.instruments.is_empty() || spec.instruments.len() > 1000 {
         return Err("study_universe_unavailable");
     }
@@ -318,14 +352,30 @@ async fn load_source(
         native_params: None, model_unavailable: None, native_archive: None,
     };
     if view_only { return Ok(LoadedSource::Original(original)); }
-    let params = params.ok_or("winning_parameters_unavailable")?;
+    #[cfg(feature = "replay-test-support")]
+    let fixture_recipe = if let Some(module) = fixture {
+        if origin != "manual" || row.get::<String, _>("algorithm_id") != original.algorithm_id {
+            return Err("algorithm_version_unavailable");
+        }
+        let value = json!(best.params);
+        let minutes = (module.warmup_minutes)(&value).map_err(|_| "winning_parameters_unavailable")?;
+        Some((value, minutes, 0))
+    } else { None };
+    #[cfg(not(feature = "replay-test-support"))]
+    let fixture_recipe = None;
+    let (params, warmup_minutes, cooldown_minutes) = if let Some(recipe) = fixture_recipe {
+        recipe
+    } else {
+        let params = params.ok_or("winning_parameters_unavailable")?;
+        (json!(params), i64::from(params.baseline_long_days()) * 1440, i64::from(params.cooldown_minutes()))
+    };
     let analytics = &original.analytics;
     let context_open = first_signal_open(period_end)
         - analytics.cluster_gap_minutes
             .filter(|_| analytics.cluster_enabled)
             .unwrap_or(0)
             * 60
-        - i64::from(params.cooldown_minutes()) * 60;
+        - cooldown_minutes * 60;
     // Nonzero manual maturity depends on both ends of a cluster. Retain its
     // original detector interval as context, not a truncated first cluster.
     let selection_from_open_unix = if !continuous && analytics.cluster_enabled && maturity > 0.0 {
@@ -353,10 +403,11 @@ async fn load_source(
         source_identity: original.source_identity,
         selection_from_open_unix,
     };
-    if let Some(cutoff) = refresh_cutoff {
-        value.refresh_eligibility(cutoff)?;
-    }
-    Ok(LoadedSource::Replay(value))
+    let work = match refresh_cutoff {
+        Some(cutoff) => value.refresh_eligibility(cutoff, warmup_minutes, fixture.is_some())?,
+        None => 0,
+    };
+    Ok(LoadedSource::Replay(value, work))
 }
 
 pub(crate) fn source_objective(spec: &StudyRequest) -> Result<ExpectancyObjective, &'static str> {
@@ -409,9 +460,22 @@ impl Source {
         }
     }
 
-    pub fn refresh_eligibility(&self, cutoff: i64) -> Result<(), &'static str> {
-        let input_minutes = (cutoff - self.selection_from_open_unix).max(0) / 60
-            + i64::from(self.params.baseline_long_days()) * 1440;
+    pub(super) fn read_bounds(&self, warmup_minutes: i64) -> Result<(i64, i64), &'static str> {
+        let warmup = self.selection_from_open_unix.checked_sub(warmup_minutes.checked_mul(60)
+            .ok_or("study_actual_period_budget_exceeded")?).ok_or("study_actual_period_budget_exceeded")?;
+        let first = first_signal_open(self.replay_start()?);
+        let shifted = first.checked_add(self.analytics.time_shift_minutes.min(0).checked_mul(60)
+            .ok_or("study_actual_period_budget_exceeded")?).ok_or("study_actual_period_budget_exceeded")?;
+        Ok((warmup, warmup.min(shifted)))
+    }
+
+    pub(super) fn refresh_eligibility(&self, cutoff: i64, warmup_minutes: i64, fixture: bool) -> Result<i64, &'static str> {
+        let input_minutes = if fixture {
+            let (_, read_from) = self.read_bounds(warmup_minutes)?;
+            cutoff.saturating_sub(read_from).max(0).saturating_add(59) / 60
+        } else {
+            cutoff.saturating_sub(self.selection_from_open_unix).max(0) / 60 + warmup_minutes
+        };
         if cutoff < 0
             || input_minutes > MAX_CANDLES
             || cutoff - self.replay_start()?.timestamp() > 3660 * 86400
@@ -425,12 +489,7 @@ impl Source {
         {
             return Err("study_actual_source_budget_exceeded");
         }
-        Ok(())
-    }
-    pub fn work_minutes(&self, cutoff: i64) -> i64 {
-        ((cutoff - self.selection_from_open_unix).max(0) / 60
-            + i64::from(self.params.baseline_long_days()) * 1440)
-            .saturating_mul(self.instruments.len() as i64)
+        Ok(input_minutes.saturating_mul(self.instruments.len() as i64))
     }
 }
 

@@ -9,6 +9,8 @@ use setups_analytics::{
 use setups_db::study_actual::{self as db, Job};
 use setups_mdclient::{CandleDto, CandlesQuery, CandlesResponse, MarketDataClient, MdClientError};
 use setups_replay::{ArrayCandleSource, CandleBarDto, ReplayRunOptions, replay_run_bounded};
+#[cfg(feature = "replay-test-support")]
+use setups_replay::{ReplayRunError, ReplayRunResult};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
@@ -24,6 +26,56 @@ const MAX_INSTRUMENT_OUTPUT: usize = 8 * 1024 * 1024;
 const JOB_SECONDS: u64 = 600;
 const MAX_JOB_SECONDS: u64 = 3600;
 const SLOW_STAGE_MS: u128 = 2_000;
+
+#[cfg(feature = "replay-test-support")]
+type FixtureReplay = dyn for<'a> Fn(
+        ReplayRunOptions<'a, ArrayCandleSource>, usize, usize,
+    ) -> futures::future::BoxFuture<'a, Result<ReplayRunResult, ReplayRunError>>
+    + Send + Sync;
+
+#[derive(Clone, Default)]
+enum ActualReplay {
+    #[default]
+    Legacy,
+    #[cfg(feature = "replay-test-support")]
+    Fixture { job_id: String, replay: Arc<FixtureReplay> },
+    #[cfg(feature = "replay-test-support")]
+    Modules(super::model::ActualFixtures),
+}
+
+#[derive(serde::Serialize)]
+#[serde(untagged)]
+enum ActualEvent {
+    Legacy(setups_domain::SpikeSetup),
+    #[cfg(feature = "replay-test-support")]
+    Module(Value),
+}
+
+impl ActualEvent {
+    fn signal(&self) -> Result<(i64, i64, &str), &'static str> {
+        match self {
+            Self::Legacy(setup) => Ok((setup.open_time_unix, setup.close_time_unix, &setup.close_price)),
+            #[cfg(feature = "replay-test-support")]
+            Self::Module(event) => Ok((
+                event["openTimeUnix"].as_i64().ok_or("study_actual_output_invalid")?,
+                event["closeTimeUnix"].as_i64().ok_or("study_actual_output_invalid")?,
+                event["closePrice"].as_str().ok_or("study_actual_output_invalid")?,
+            )),
+        }
+    }
+}
+
+impl ActualReplay {
+    async fn run(
+        &self, _job: &Job, options: ReplayRunOptions<'_, ArrayCandleSource>,
+    ) -> Result<setups_replay::ReplayRunResult, setups_replay::ReplayRunError> {
+        #[cfg(feature = "replay-test-support")]
+        if let Self::Fixture { job_id, replay } = self && *job_id == _job.job_id {
+            return replay(options, 50_000, MAX_INSTRUMENT_OUTPUT).await;
+        }
+        replay_run_bounded(options, 50_000, MAX_INSTRUMENT_OUTPUT).await
+    }
+}
 
 #[derive(Default, Clone, Copy)]
 struct InstrumentTimings {
@@ -186,6 +238,7 @@ async fn run_job(
     job: Job,
     root: CancellationToken,
     epoch: CancellationToken,
+    replay: ActualReplay,
 ) {
     let started = std::time::Instant::now();
     let cancel = setups_replay::CancelToken::new();
@@ -194,7 +247,7 @@ async fn run_job(
         job.study, job.revision
     );
     let outcome = {
-        let compute = AssertUnwindSafe(compute(&state, &job, &cancel)).catch_unwind();
+        let compute = AssertUnwindSafe(compute(&state, &job, &cancel, &replay)).catch_unwind();
         tokio::select! {
             biased;
             _=root.cancelled()=>Err("study_actual_interrupted_by_shutdown"),
@@ -235,6 +288,7 @@ async fn coordinator(
     workers: usize,
     root: CancellationToken,
     mut owner: sqlx::PgConnection,
+    replay: ActualReplay,
 ) {
     let mut bootstrap_at = tokio::time::Instant::now();
     let market = MarketDataClient::new(&state.market_url, &state.market_key);
@@ -274,7 +328,7 @@ async fn coordinator(
                         // Durable requests always claim before speculative source
                         // preparation. Slow DB/source reads cannot hold this loop.
                         match tokio::time::timeout(Duration::from_secs(5),db::claim_owned(&mut owner,workers as i64)).await {
-                            Ok(Ok(Some(job)))=>{let task=tasks.spawn(run_job(state.clone(),job.clone(),root.clone(),epoch.clone()));jobs.insert(task.id(),job);},
+                            Ok(Ok(Some(job)))=>{let task=tasks.spawn(run_job(state.clone(),job.clone(),root.clone(),epoch.clone(),replay.clone()));jobs.insert(task.id(),job);},
                             Ok(Ok(None))=>{
                                 if preparations.is_empty() {
                                     let bootstrap=tokio::time::Instant::now()>=bootstrap_at;
@@ -345,7 +399,7 @@ async fn schedule_automatic(state: &ReplayState) -> Result<(), setups_db::DbErro
     };
     let mut reason = "no_eligible_studies";
     for candidate in &ticket.candidates {
-        let source = match super::model::source(
+        let (source, work) = match super::model::source_with_work(
             &state.pool,
             candidate.study,
             &ticket.settings.owner_id,
@@ -353,7 +407,7 @@ async fn schedule_automatic(state: &ReplayState) -> Result<(), setups_db::DbErro
         )
         .await
         {
-            Ok(source) if source.execution_started_at == candidate.start => source,
+            Ok((source, work)) if source.execution_started_at == candidate.start => (source, work),
             Ok(_) => {
                 reason = "execution_start_changed";
                 continue;
@@ -368,7 +422,7 @@ async fn schedule_automatic(state: &ReplayState) -> Result<(), setups_db::DbErro
                 continue;
             }
         };
-        if source.work_minutes(ticket.cutoff) > state.limits.max_work_minutes {
+        if work > state.limits.max_work_minutes {
             reason = "study_actual_candidate_work_limit";
             continue;
         }
@@ -385,7 +439,7 @@ async fn schedule_automatic(state: &ReplayState) -> Result<(), setups_db::DbErro
                 cutoff: ticket.cutoff,
                 source: &value,
                 identity: &source.source_identity,
-                work: source.work_minutes(ticket.cutoff),
+                work,
                 limits: &state.limits,
             },
         )
@@ -409,6 +463,26 @@ pub async fn start_actual_runtime(
     state: Arc<ReplayState>,
     workers: usize,
 ) -> Result<ActualHandle, String> {
+    start_with_replay(state, workers, ActualReplay::Legacy).await
+}
+
+#[cfg(feature = "replay-test-support")]
+pub async fn start_actual_runtime_with_fixture(
+    state: Arc<ReplayState>, workers: usize, job_id: String, replay: Arc<FixtureReplay>,
+) -> Result<ActualHandle, String> {
+    start_with_replay(state, workers, ActualReplay::Fixture { job_id, replay }).await
+}
+
+#[cfg(feature = "replay-test-support")]
+pub async fn start_actual_runtime_with_modules(
+    state: Arc<ReplayState>, workers: usize, allowed: super::model::ActualFixtures,
+) -> Result<ActualHandle, String> {
+    start_with_replay(state, workers, ActualReplay::Modules(allowed)).await
+}
+
+async fn start_with_replay(
+    state: Arc<ReplayState>, workers: usize, replay: ActualReplay,
+) -> Result<ActualHandle, String> {
     let stop = CancellationToken::new();
     let mut handle = ActualHandle {
         stop: stop.clone(),
@@ -422,7 +496,7 @@ pub async fn start_actual_runtime(
         .map_err(|_| "actual_runtime_storage_timeout")?
         .map_err(|_| "actual_runtime_storage")?
         .ok_or("actual_runtime_already_owned")?;
-    handle.task = Some(tokio::spawn(coordinator(state, workers, stop, owner)));
+    handle.task = Some(tokio::spawn(coordinator(state, workers, stop, owner, replay)));
     Ok(handle)
 }
 
@@ -947,6 +1021,7 @@ async fn compute(
     state: &ReplayState,
     job: &Job,
     cancel: &setups_replay::CancelToken,
+    replay: &ActualReplay,
 ) -> Result<(), &'static str> {
     let source: Source =
         serde_json::from_value(job.source.clone()).map_err(|_| "study_actual_source_invalid")?;
@@ -954,8 +1029,33 @@ async fn compute(
         return Err("study_actual_source_identity_invalid");
     }
     let first_open = first_signal_open(source.replay_start()?);
-    super::model::validate_replay_params(&source.algorithm_id, &source.algorithm_version, &source.params)
-        .map_err(|_| "study_actual_algorithm_version_unavailable")?;
+    #[cfg(feature = "replay-test-support")]
+    let module = match replay {
+        ActualReplay::Modules(allowed) => super::model::fixture_module(allowed, &source.algorithm_id, &source.algorithm_version)
+            .map_err(|_| "study_actual_algorithm_version_unavailable")?,
+        _ => None,
+    };
+    #[cfg(feature = "replay-test-support")]
+    let prepared = module.map(|module| module.prepare(&source.params)
+        .map_err(|_| "study_actual_source_invalid")).transpose()?;
+    let fixture_minutes = {
+        #[cfg(feature = "replay-test-support")]
+        { prepared.as_ref().map(|(_, minutes)| *minutes as i64) }
+        #[cfg(not(feature = "replay-test-support"))]
+        { None }
+    };
+    let (params, warmup_minutes) = if let Some(minutes) = fixture_minutes {
+        source.refresh_eligibility(job.cutoff, minutes, true)?;
+        (None, minutes)
+    } else {
+        let params: setups_domain::AlgorithmParams = serde_json::from_value(source.params.clone())
+            .map_err(|_| "study_actual_source_invalid")?;
+        super::model::validate_replay_params(&source.algorithm_id, &source.algorithm_version, &params)
+            .map_err(|_| "study_actual_algorithm_version_unavailable")?;
+        let minutes = i64::from(params.baseline_long_days()) * 1440;
+        (Some(params), minutes)
+    };
+    let (warmup, read_from) = source.read_bounds(warmup_minutes)?;
     let client = MarketDataClient::new(&state.market_url, &state.market_key);
     let catalog = observe_stage(job, 0, "catalog", market_request(|| client.instruments(), None))
         .await
@@ -984,8 +1084,6 @@ async fn compute(
             return Err("study_actual_instrument_unavailable");
         }
         let context_open = source.selection_from_open_unix;
-        let warmup = context_open - i64::from(source.params.baseline_long_days()) * 86400;
-        let read_from = warmup.min(first_open + source.analytics.time_shift_minutes.min(0) * 60);
         let progress = json!({"instrumentsTotal":source.instruments.len(),"instrumentsDone":index,"rawDetectedCount":raw_total,"clusterExcludedCount":excluded_total,"evaluatedSetups":aggregate.total});
         let (progress_result, progress_ms) = observe_stage(
             job,
@@ -1025,51 +1123,52 @@ async fn compute(
                 })
                 .collect(),
         );
-        let (replay_result, replay_ms) = observe_stage(
-            job,
-            index,
-            "replay",
-            replay_run_bounded(
-                ReplayRunOptions {
+        let (replay_result, replay_ms) = observe_stage(job, index, "replay", async {
+            #[cfg(feature = "replay-test-support")]
+            if let Some((factory, _)) = &prepared {
+                let mut detect = factory();
+                let result = setups_replay::replay_with_detector_bounded(&data, setups_replay::ReplayWindow {
+                    from_unix: context_open, to_unix: job.cutoff, warmup_unix: warmup,
+                    required_history_minutes: warmup_minutes as u64, cancel: Some(cancel),
+                }, 50_000, MAX_INSTRUMENT_OUTPUT, |bar| {
+                    let (status, setup) = detect(bar);
+                    Ok(setups_replay::ReplayObservation { status, setup, skip_reason: None, missing_minutes: None })
+                }).await.map_err(|_| "study_actual_replay_failed")?;
+                return Ok((result.setups.into_iter().map(ActualEvent::Module).collect(), result.quality, result.cancelled));
+            }
+            let result = replay.run(job, ReplayRunOptions {
                     source: &data,
                     from_unix: context_open,
                     to_unix: job.cutoff,
-                    params: Some(source.params.clone()),
+                    params: params.clone(),
                     last_setup_unix: None,
                     warmup_unix: Some(warmup),
                     cancel: Some(cancel),
-                },
-                50_000,
-                MAX_INSTRUMENT_OUTPUT,
-            ),
-        )
-        .await;
-        let replay = replay_result.map_err(|_| "study_actual_replay_failed")?;
-        if replay.cancelled {
+            }).await.map_err(|_| "study_actual_replay_failed")?;
+            let setups: Vec<_> = result.setups.into_iter().map(ActualEvent::Legacy).collect();
+            Ok::<_, &'static str>((setups, result.quality, result.cancelled))
+        }).await;
+        let (setups, quality, cancelled) = replay_result?;
+        if cancelled {
             return Err("study_actual_cancelled");
         }
         drop(data);
-        let raw: Vec<_> = replay
-            .setups
+        let raw: Vec<_> = setups
             .iter()
-            .map(|s| AnalyticsSetup {
-                exchange_code: instrument.exchange.clone(),
-                category: instrument.category.clone(),
-                symbol: instrument.symbol.clone(),
-                open_time_unix: s.open_time_unix,
-                close_time_unix: s.close_time_unix,
-                close_price: s.close_price.clone(),
+            .map(|event| {
+                let (open_time_unix, close_time_unix, price) = event.signal()?;
+                Ok(AnalyticsSetup {
+                    exchange_code: instrument.exchange.clone(), category: instrument.category.clone(),
+                    symbol: instrument.symbol.clone(), open_time_unix, close_time_unix, close_price: price.to_owned(),
+                })
             })
-            .collect();
+            .collect::<Result<_, &'static str>>()?;
         let (selected, raw_count, excluded) = emitted(&source, &raw, job.cutoff)?;
         raw_total += raw_count;
         excluded_total += excluded;
         let selected_times: BTreeSet<_> = selected.iter().map(|s| s.close_time_unix).collect();
-        let exported: Vec<_> = replay
-            .setups
-            .iter()
-            .filter(|s| selected_times.contains(&s.close_time_unix))
-            .cloned()
+        let exported: Vec<_> = setups.into_iter().zip(raw)
+            .filter_map(|(event, setup)| selected_times.contains(&setup.close_time_unix).then_some(event))
             .collect();
         let (evaluation_result, evaluate_ms) = observe_stage(
             job,
@@ -1088,7 +1187,7 @@ async fn compute(
         .await;
         let rows = evaluation_result?;
         let emitted = json!(exported);
-        let quality = json!(replay.quality);
+        let quality = json!(quality);
         if serde_json::to_vec(&emitted)
             .map_err(|_| "study_actual_output_invalid")?
             .len()
@@ -1246,6 +1345,84 @@ mod tests {
             close_time_unix: close,
             close_price: "100".into(),
         }
+    }
+    #[tokio::test]
+    async fn independent_service_replay_events_match_actual_outcomes() {
+        use setups_replay::{ReplayObservation, ReplayWindow, replay_with_detector_bounded};
+
+        #[derive(serde::Serialize)]
+        struct TestEvent {
+            signal_open: i64,
+            signal_close_price: String,
+        }
+
+        const SIGNAL_OPENS: [i64; 3] = [1_700_088_320, 1_700_088_620, 1_700_088_920];
+        let fixture: Value = serde_json::from_str(include_str!("../../../../fixtures/parity.json")).unwrap();
+        let fixture = &fixture["replay"];
+        let candles = ArrayCandleSource::new(serde_json::from_value(fixture["bars"].clone()).unwrap());
+        let from_unix = fixture["fromUnix"].as_i64().unwrap();
+        let cutoff = SIGNAL_OPENS[2] + 120;
+        let legacy = replay_run_bounded(ReplayRunOptions {
+            source: &candles,
+            from_unix,
+            to_unix: cutoff,
+            params: Some(setups_domain::AlgorithmParams::Spike(serde_json::from_value(fixture["params"].clone()).unwrap())),
+            last_setup_unix: None,
+            warmup_unix: None,
+            cancel: None,
+        }, 3, 4096).await.unwrap();
+        let independent = replay_with_detector_bounded(&candles, ReplayWindow {
+            from_unix,
+            to_unix: cutoff,
+            warmup_unix: from_unix - 60,
+            required_history_minutes: 1,
+            cancel: None,
+        }, 3, 4096, |bar| {
+            Ok(ReplayObservation {
+                status: if bar.open_time_unix < from_unix { setups_domain::PushStatus::Warmup } else { setups_domain::PushStatus::Evaluated },
+                setup: SIGNAL_OPENS.contains(&bar.open_time_unix).then(|| TestEvent {
+                    signal_open: bar.open_time_unix,
+                    signal_close_price: bar.close.clone(),
+                }),
+                skip_reason: None,
+                missing_minutes: None,
+            })
+        }).await.unwrap();
+        assert_eq!(independent.warmup_minutes, 1);
+        assert_eq!(independent.quality.required_history_minutes, 1);
+
+        let project = |open, price| AnalyticsSetup { close_price: price, ..setup(open + 60) };
+        let legacy: Vec<_> = legacy.setups.into_iter().map(|s| {
+            assert_eq!(s.close_time_unix, s.open_time_unix + 60);
+            project(s.open_time_unix, s.close_price)
+        }).collect();
+        let independent: Vec<_> = independent.setups.into_iter()
+            .map(|s| project(s.signal_open, s.signal_close_price)).collect();
+        assert_eq!(legacy, independent);
+
+        let bars = std::array::from_fn::<_, 3, _>(|i| OhlcCandle {
+            open_time_unix: SIGNAL_OPENS[i] + 120,
+            open: 100.0,
+            high: if i == 0 { 120.0 } else { 101.0 },
+            low: 75.0,
+            close: 100.0,
+        });
+        let mut recipe = source();
+        recipe.tp_pct = 20.0;
+        let score = |events: &[AnalyticsSetup]| {
+            let (selected, raw, excluded) = emitted(&recipe, events, cutoff).unwrap();
+            assert_eq!((raw, excluded), (3, 0));
+            let trades: Vec<_> = selected.iter().map(|s| evaluate(s, &recipe, &bars, cutoff, cutoff)).collect();
+            let mut aggregate = Aggregate::default();
+            for trade in &trades {
+                aggregate.observe(trade).unwrap();
+            }
+            (trades, aggregate.value())
+        };
+        let (trades, totals) = score(&legacy);
+        assert_eq!(score(&independent), (trades.clone(), totals.clone()));
+        assert_eq!(trades.iter().map(|trade| trade.status.as_str()).collect::<Vec<_>>(), ["sl", "tp", "no_data"]);
+        assert_eq!(totals["meanR"], json!(0.5));
     }
     #[test]
     fn trade_adapter_anchors_to_signal_close_and_does_not_mutate_detector_fields() {

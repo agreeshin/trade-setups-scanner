@@ -15,6 +15,8 @@ use axum::{
     routing::{get, post},
 };
 pub use runtime::{ActualHandle, start_actual_runtime};
+#[cfg(feature = "replay-test-support")]
+pub use runtime::{start_actual_runtime_with_fixture, start_actual_runtime_with_modules};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use setups_db::study_actual as db;
@@ -25,6 +27,18 @@ fn reply(status: StatusCode, value: Value) -> Response {
 }
 fn error(status: StatusCode, code: &str) -> Response {
     reply(status, json!({"error":code}))
+}
+
+#[cfg(feature = "replay-test-support")]
+pub async fn admit_actual_fixture(
+    state: &ReplayState, owner: &str, study: i64, cutoff: i64, allowed: model::ActualFixtures,
+) -> Result<db::Admission, &'static str> {
+    let (source, work) = model::fixture_source(&state.pool, study, owner, cutoff, allowed).await?;
+    db::admit(&state.pool, db::Request {
+        owner, study, job: &format!("{:032x}", rand::random::<u128>()),
+        start: source.execution_started_at, cutoff, source: &json!(source),
+        identity: &source.source_identity, work, limits: &state.limits,
+    }).await.map_err(|_| "study_actual_storage_unavailable")
 }
 pub fn study_actual_router(state: Arc<ReplayState>) -> Router {
     Router::new()
@@ -376,7 +390,7 @@ async fn refresh(
         }
     }
     let cutoff = chrono::Utc::now().timestamp().div_euclid(60) * 60;
-    let source = match model::source(&state.pool, id, "admin", cutoff).await {
+    let (source, work) = match model::source_with_work(&state.pool, id, "admin", cutoff).await {
         Ok(v) => v,
         Err(reason) => {
             return reply(
@@ -397,7 +411,7 @@ async fn refresh(
             cutoff,
             source: &value,
             identity: &source.source_identity,
-            work: source.work_minutes(cutoff),
+            work,
             limits: &state.limits,
         },
     )

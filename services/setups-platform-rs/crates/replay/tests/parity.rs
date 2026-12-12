@@ -1,7 +1,7 @@
 use serde::Deserialize;
 use serde_json::{Value, json};
 use setups_domain::{AlgorithmParams, SpikeParams};
-use setups_replay::{ArrayCandleSource, CandleBarDto, ReplayRunOptions, replay_run};
+use setups_replay::{ArrayCandleSource, CandleBarDto, ReplayRunError, ReplayRunOptions, replay_run, replay_run_bounded};
 
 #[derive(Deserialize)]
 struct Fixture {
@@ -44,7 +44,7 @@ async fn replay_runner_parity() {
     let section = &fixture.replay;
 
     let source = ArrayCandleSource::new(section.bars.clone());
-    let result = replay_run(ReplayRunOptions {
+    let options = || ReplayRunOptions {
         source: &source,
         from_unix: section.from_unix,
         to_unix: section.to_unix,
@@ -52,9 +52,21 @@ async fn replay_runner_parity() {
         last_setup_unix: None,
         warmup_unix: None,
         cancel: None,
-    })
+    };
+    let result = replay_run(options())
     .await
     .expect("replay run succeeds");
+
+    let count = result.setups.len();
+    let bytes = result.setups.iter().map(|setup| serde_json::to_vec(setup).unwrap().len()).sum::<usize>();
+    let bounded = replay_run_bounded(options(), count, bytes).await.unwrap();
+    assert_eq!(json!(bounded), json!(&result));
+    for (count, bytes) in [(count - 1, bytes), (count, bytes - 1)] {
+        assert!(matches!(
+            replay_run_bounded(options(), count, bytes).await,
+            Err(ReplayRunError::OutputBudgetExceeded)
+        ));
+    }
 
     let actual = json!(result);
     let expected = section.result.clone();
