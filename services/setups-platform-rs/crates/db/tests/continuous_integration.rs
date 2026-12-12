@@ -3064,10 +3064,20 @@ async fn activate_after_retirement(
     key: &str,
     frontier: i64,
 ) {
-    use db::live::*;
     let pending = pending_fixture(pool, old).await;
+    promote_after_retirement(pool, old, &pending, key, frontier).await;
+}
+
+async fn promote_after_retirement(
+    pool: &PgPool,
+    old: &db::ActiveAdaptiveSlot,
+    pending: &db::live::PendingAdaptiveSlot,
+    key: &str,
+    frontier: i64,
+) {
+    use db::live::*;
     assert_eq!(pending.expected_active_generation_id, None);
-    let fence = claim_pending_warmup(pool, &pending, "fresh-after-retirement")
+    let fence = claim_pending_warmup(pool, pending, "fresh-after-retirement")
         .await
         .unwrap()
         .unwrap();
@@ -3128,27 +3138,61 @@ async fn activate_after_retirement(
 #[tokio::test]
 #[ignore = "requires isolated TEST_DATABASE_URL ending in _test with CREATEDB"]
 async fn retired_cursors_stop_restart_can_promote_without_rewriting_history() {
+    use db::profiles::{self, CommandOutcome, ProfileCommand};
     isolated(|pool| async move {
         let (old, frontier) = retirement_fixture(&pool).await;
         let history = retained_history(&pool, &old).await;
+        let cursor = db::get_adaptive_checkpoint(&pool, old.slot_id, INSTRUMENT)
+            .await.unwrap().unwrap();
         let lease = scheduler::claim_owner(&pool, "retirement-stop")
             .await
             .unwrap()
             .unwrap();
         assert!(db::stop(&pool, OWNER, ALGORITHM).await.unwrap());
-        assert!(
-            db::get_adaptive_checkpoint(&pool, old.slot_id, INSTRUMENT)
-                .await
-                .unwrap()
-                .is_none()
-        );
+        assert!(db::adaptive_notification_allowed(&pool, &old).await.unwrap());
+        assert_eq!(db::get_adaptive_checkpoint(&pool, old.slot_id, INSTRUMENT).await.unwrap().as_ref(), Some(&cursor));
         assert!(
             !db::start(&pool, OWNER, ALGORITHM).await.unwrap(),
             "Stop must drain before restart"
         );
         cleanup_owned(&pool, &lease, ALGORITHM).await.unwrap();
+        let advanced = promotion_state(old.generation_id, frontier + 60);
+        assert!(db::commit_adaptive_scan_cas(&pool, &old, INSTRUMENT, Some(&cursor), &advanced, &[])
+            .await.unwrap().applied, "live continues while research is stopped");
         assert!(db::start(&pool, OWNER, ALGORITHM).await.unwrap());
-        activate_after_retirement(&pool, &old, INSTRUMENT, frontier + 600).await;
+        assert_eq!(retained_history(&pool, &old).await, history);
+
+        // Stop fences the incumbent but retains its cursor. Play warms the latest
+        // accepted generation, without manufacturing another research result.
+        let candidate = pending_fixture(&pool, &old).await;
+        assert_eq!(candidate.expected_active_generation_id, Some(old.generation_id));
+        let stop = ProfileCommand {
+            expected_revision: old.config_revision,
+            expected_generation_id: candidate.profile.generation_id,
+            request_id: "retirement-stop-01".into(),
+        };
+        let CommandOutcome::Applied(receipt) = profiles::command(&pool, OWNER, old.slot_id, false, &stop).await.unwrap() else {
+            panic!("profile Stop rejected");
+        };
+        assert!(!db::adaptive_notification_allowed(&pool, &old).await.unwrap());
+        profiles::acknowledge_stops(&pool, OWNER).await.unwrap();
+        let stopped = db::get_adaptive_checkpoint(&pool, old.slot_id, INSTRUMENT).await.unwrap().unwrap();
+        assert_eq!(stopped.state, advanced);
+        assert!(!db::commit_adaptive_scan_cas(&pool, &old, INSTRUMENT, Some(&stopped),
+            &promotion_state(old.generation_id, frontier + 120), &[]).await.unwrap().applied);
+        let play = ProfileCommand {
+            expected_revision: receipt["controlRevision"].as_i64().unwrap(),
+            request_id: "retirement-play-01".into(),
+            ..stop
+        };
+        assert!(matches!(profiles::command(&pool, OWNER, old.slot_id, true, &play).await.unwrap(), CommandOutcome::Applied(_)));
+        assert!(db::get_adaptive_checkpoint(&pool, old.slot_id, INSTRUMENT).await.unwrap().is_none());
+        let archived: (i64, Value) = sqlx::query_as("select generation_id,state from adaptive_profile_stopped_checkpoints where profile_id=$1 and instrument_key=$2")
+            .bind(old.slot_id).bind(INSTRUMENT).fetch_one(&pool).await.unwrap();
+        assert_eq!(archived, (old.generation_id, advanced));
+        let pending = db::live::pending_adaptive_slots(&pool, OWNER).await.unwrap().remove(0);
+        assert_eq!(pending.profile.generation_id, candidate.profile.generation_id);
+        promote_after_retirement(&pool, &old, &pending, INSTRUMENT, frontier + 600).await;
         // Durable slot-level signal dedup survives retirement of detector cursors.
         let new = db::active_adaptive_slots(&pool, OWNER)
             .await
