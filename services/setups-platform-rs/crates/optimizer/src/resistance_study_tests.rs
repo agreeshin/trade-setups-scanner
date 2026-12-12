@@ -4,6 +4,80 @@ use serde_json::json;
 use std::{cell::Cell, rc::Rc};
 
 #[test]
+fn manual_setup_reservation_fits_four_slot_budget_with_or_without_diagnostics() {
+    let input = analytics_input();
+    let mut spec = spec();
+    spec.max_trials = 1;
+    spec.objective.observation_cutoff = Some(3120);
+    let mut limits = ResistanceStudyLimits::default();
+    let reference = evaluate_resistance_research_batch_with_objective(
+        &input,
+        &spec.plan,
+        &[ResistanceBatchCandidate {
+            id: "manual-reservation-reference".into(),
+            params: spec.plan.base.clone(),
+        }],
+        &spec.options,
+        &spec.research,
+        &spec.objective,
+        &limits.research,
+        &CancelToken::new(),
+        |_| {},
+    )
+    .unwrap();
+    let setups = &reference.detector.candidates[0].instruments[0].setups;
+    assert!(setups.len() > 4 && setups.len() < 64);
+    assert_eq!(setups.capacity(), 64);
+    let saved_slots = 64 - setups.len().div_ceil(4) * 4;
+    limits.research.detector.max_output_bytes =
+        reference.reserved_output_bytes - saved_slots * std::mem::size_of::<ResistanceShortSetup>();
+    let mut outcomes = Vec::new();
+    for observe in [false, true] {
+        let mut failure = None;
+        let calls = Cell::new(0);
+        let mut evaluator = ResistanceManualStudyEvaluator {
+            input: &input,
+            limits: &limits.research,
+            archives: ResistanceOperationArchives::new(&std::env::temp_dir(), Default::default())
+                .unwrap(),
+            output_budget_failure: observe.then_some(&mut failure),
+        };
+        let outcome = finished(
+            run_resistance_study_with_evaluator(
+                &spec,
+                &input,
+                &limits,
+                &CancelToken::new(),
+                None,
+                None,
+                || {
+                    let n = calls.get();
+                    calls.set(n + 1);
+                    if n == 0 { 1000 } else { 11000 }
+                },
+                &mut evaluator,
+                |_| {},
+            )
+            .expect("Manual must not reserve 64 slots for a sparse setup vector"),
+        );
+        assert_eq!(outcome.progress.committed_trials, 1);
+        assert_eq!(outcome.progress.elapsed_ms, 10000);
+        let best = outcome.best.as_ref().unwrap();
+        assert_eq!(best.matrix, reference.scores[0].matrix);
+        assert_eq!(best.diagnostics, reference.scores[0].diagnostics);
+        assert_eq!(
+            best.eligible_setup_count,
+            reference.scores[0].eligible_setup_count
+        );
+        assert!(best.original.is_some());
+        outcomes.push(serde_json::to_value(outcome).unwrap());
+        evaluator.archives.close().unwrap();
+        assert!(failure.is_none());
+    }
+    assert_eq!(outcomes[0], outcomes[1]);
+}
+
+#[test]
 fn manual_output_budget_sidecar_is_optional_and_checkpoint_neutral() {
     fn budget_error(error: ResistanceStudyError) -> (&'static str, u128, u128) {
         match error {
@@ -41,7 +115,13 @@ fn manual_output_budget_sidecar_is_optional_and_checkpoint_neutral() {
     .unwrap();
     assert!(baseline.progress.detector.setups > 1);
     let mut failure_limits = limits;
-    failure_limits.research.detector.max_output_bytes = baseline.detector.reserved_output_bytes - 1;
+    let setups = &baseline.detector.candidates[0].instruments[0].setups;
+    let slot_bytes = std::mem::size_of::<ResistanceShortSetup>();
+    let fixed = baseline.detector.reserved_output_bytes
+        - setups.capacity() * slot_bytes
+        - setups.iter().map(super::super::setup_heap).sum::<usize>();
+    failure_limits.research.detector.max_output_bytes =
+        fixed + slot_bytes + super::super::setup_heap(&setups[0]) - 1;
     let mut plain = ResistanceManualStudyEvaluator {
         input: &input,
         limits: &failure_limits.research,
@@ -94,37 +174,37 @@ fn manual_output_budget_sidecar_is_optional_and_checkpoint_neutral() {
         expected
     );
     assert_eq!(failure.stage, "output_bytes_heap");
-    assert!(failure.emitted_setups > 0);
+    assert_eq!(failure.emitted_setups, 0);
     assert_eq!(
         (failure.accepted_prefix_budget_bytes + failure.pending_failed_charge_bytes) as u128,
         failure.requested
     );
-    // This value occupies one fixed-size slot, and unrelated adapters have no
-    // route to it. Preserve the same resource failure on all existing adapters.
+    // Unrelated adapters keep their 64-slot reservation and cannot observe the
+    // Manual sidecar. They fail earlier at the same unchanged byte cap.
     sidecar = Some(failure);
     let mut archived = ResistanceArchivedStudyEvaluator {
         input: &input,
         limits: &failure_limits.research,
         archives: make_archive(),
     };
-    assert_eq!(
-        budget_error(
-            run_resistance_study_with_evaluator(
-                &spec,
-                &input,
-                &failure_limits,
-                &CancelToken::new(),
-                None,
-                None,
-                || 1000,
-                &mut archived,
-                |_| {}
-            )
-            .err()
-            .unwrap()
-        ),
-        expected
+    let sibling_error = budget_error(
+        run_resistance_study_with_evaluator(
+            &spec,
+            &input,
+            &failure_limits,
+            &CancelToken::new(),
+            None,
+            None,
+            || 1000,
+            &mut archived,
+            |_| {},
+        )
+        .err()
+        .unwrap(),
     );
+    assert_eq!(sibling_error.0, "output_bytes");
+    assert_eq!(sibling_error.2, expected.2);
+    assert!(sibling_error.1 > expected.1);
     archived.close().unwrap();
     let mut cold = ResistanceColdStudyEvaluator {
         input: &input,
@@ -146,7 +226,7 @@ fn manual_output_budget_sidecar_is_optional_and_checkpoint_neutral() {
             .err()
             .unwrap()
         ),
-        expected
+        sibling_error
     );
     let mut compact =
         ResistanceCompactStudyEvaluator::new(&input, &failure_limits.research).unwrap();
@@ -166,7 +246,7 @@ fn manual_output_budget_sidecar_is_optional_and_checkpoint_neutral() {
             .err()
             .unwrap()
         ),
-        expected
+        sibling_error
     );
     compact.close().unwrap();
     assert_eq!(sidecar, Some(failure));

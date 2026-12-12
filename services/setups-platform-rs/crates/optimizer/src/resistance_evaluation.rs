@@ -516,6 +516,12 @@ fn setup_heap(setup: &ResistanceShortSetup) -> usize {
             * size_of::<ResistanceTimeframe>()
 }
 
+#[derive(Clone, Copy)]
+enum SetupReservation {
+    Standard,
+    Manual,
+}
+
 // Stack-owned by one Manual evaluation. No payloads, per-vector collection,
 // logger or references survive the call; other adapters pass None.
 #[derive(Default)]
@@ -621,7 +627,16 @@ fn evaluate_resistance_batch_impl(
     progress: &mut dyn FnMut(ResistanceBatchProgress),
 ) -> Result<ResistanceBatchResult> {
     evaluate_resistance_batch_with_output_budget_impl(
-        input, plan, candidates, options, limits, cancel, storage, None, progress,
+        input,
+        plan,
+        candidates,
+        options,
+        limits,
+        cancel,
+        storage,
+        SetupReservation::Standard,
+        None,
+        progress,
     )
 }
 
@@ -634,6 +649,7 @@ fn evaluate_resistance_batch_with_output_budget_impl(
     limits: &ResistanceBatchLimits,
     cancel: &CancelToken,
     mut storage: Option<ResistanceBatchStorage<'_>>,
+    reservation: SetupReservation,
     mut accounting: Option<&mut OutputBudgetAccounting>,
     progress: &mut dyn FnMut(ResistanceBatchProgress),
 ) -> Result<ResistanceBatchResult> {
@@ -960,8 +976,25 @@ fn evaluate_resistance_batch_with_output_budget_impl(
                             (counters.setups as u128) + 1,
                             limits.max_setups as u128,
                         )?;
+                        let heap_bytes = setup_heap(&setup);
                         if result.setups.len() == result.setups.capacity() {
-                            let extra = (limits.max_setups - counters.setups).min(64);
+                            let extra = match reservation {
+                                SetupReservation::Standard => {
+                                    (limits.max_setups - counters.setups).min(64)
+                                }
+                                SetupReservation::Manual => {
+                                    // Leave room for this setup's heap, and allow a
+                                    // smaller final block without relaxing the cap.
+                                    let available = limits
+                                        .max_output_bytes
+                                        .saturating_sub(output_bytes)
+                                        .saturating_sub(heap_bytes)
+                                        / size_of::<ResistanceShortSetup>();
+                                    (limits.max_setups - counters.setups)
+                                        .min(4)
+                                        .min(available.max(1))
+                                }
+                            };
                             let requested = output_bytes
                                 .saturating_add(extra * size_of::<ResistanceShortSetup>());
                             if let Some(accounting) = accounting.as_deref_mut() {
@@ -990,7 +1023,6 @@ fn evaluate_resistance_batch_with_output_budget_impl(
                                     * size_of::<ResistanceShortSetup>(),
                             );
                         }
-                        let heap_bytes = setup_heap(&setup);
                         output_bytes = output_bytes.saturating_add(heap_bytes);
                         if let Some(accounting) = accounting.as_deref_mut() {
                             accounting.check(
