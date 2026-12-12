@@ -221,6 +221,24 @@ fn replay_without_credit(owner: &mut AdaptiveLiveRuntime) -> (u64, u64) {
     (before, warmup.supervisor.permit().fixture_progress_stamp())
 }
 
+async fn fixture_previously_admitted_profile(pool: &PgPool) {
+    let permission = continuous::profiles::set_permission(pool, "admin", "resistance_short", true)
+        .await
+        .unwrap();
+    assert!(matches!(
+        permission,
+        continuous::profiles::PermissionOutcome::Conflict("native_activation_authority_cut_closed")
+    ));
+    // Model a previously admitted profile in the disposable database only.
+    let changed = sqlx::query(
+        "update adaptive_live_permissions set enabled=true where owner_id='admin' and algorithm_id='resistance_short' and not enabled",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    assert_eq!(changed.rows_affected(), 1);
+}
+
 #[tokio::test]
 async fn native_pending_owner_md_pg_actual_driver_lost_ack_and_claim_invariance() {
     let url = std::env::var("TEST_DATABASE_URL")
@@ -254,7 +272,7 @@ async fn native_pending_owner_md_pg_actual_driver_lost_ack_and_claim_invariance(
         sqlx::raw_sql(&format!("{baseline}\nset search_path=public;create table kysely_migration(name varchar(255) primary key,timestamp varchar(255) not null);insert into kysely_migration values('0010_baseline.sql','fixture');"))
             .execute(&pool).await.unwrap();setups_db::migrate::ensure_migrations(&pool).await.unwrap();
         continuous::configure(&pool,"admin","resistance_short",&json!({"adaptiveEnabled":true}),&[0.0]).await.unwrap();
-        continuous::profiles::set_permission(&pool,"admin","resistance_short",true).await.unwrap();
+        fixture_previously_admitted_profile(&pool).await;
         setups_db::settings_set(&pool,"live",&json!({"enabled":true})).await.unwrap();
         let slot:i64=sqlx::query_scalar("select id from continuous_slots where algorithm_id='resistance_short'").fetch_one(&pool).await.unwrap();
         let base=(chrono::Utc::now().timestamp()-6000).div_euclid(900)*900;
@@ -378,7 +396,7 @@ async fn native_pending_promotion_actual_caller_md_pg_lost_ack_and_full_scope_re
         sqlx::raw_sql(&format!("{baseline}\nset search_path=public;create table kysely_migration(name varchar(255) primary key,timestamp varchar(255) not null);insert into kysely_migration values('0010_baseline.sql','fixture');"))
             .execute(&pool).await.unwrap();setups_db::migrate::ensure_migrations(&pool).await.unwrap();
         continuous::configure(&pool,"admin","resistance_short",&json!({"adaptiveEnabled":true}),&[0.0]).await.unwrap();
-        continuous::profiles::set_permission(&pool,"admin","resistance_short",true).await.unwrap();
+        fixture_previously_admitted_profile(&pool).await;
         setups_db::settings_set(&pool,"live",&json!({"enabled":true})).await.unwrap();
         let slot:i64=sqlx::query_scalar("select id from continuous_slots where algorithm_id='resistance_short'").fetch_one(&pool).await.unwrap();
         let base=(chrono::Utc::now().timestamp()-6000).div_euclid(900)*900;
@@ -432,8 +450,9 @@ async fn native_pending_promotion_actual_caller_md_pg_lost_ack_and_full_scope_re
         owner.native_promotion_tick(&pool,&pool,&md.client,&catalog,base+3900,&stopped).await.unwrap();
         stopped.store(false,Ordering::SeqCst);assert_eq!(hooks.attempts.load(Ordering::SeqCst),0);
         owner.warmup.as_mut().unwrap().lease.token+=1;
-        assert!(matches!(owner.native_promotion_tick(&pool,&pool,&md.client,&catalog,base+3900,&stopped).await,Err(WorkerError::WarmupControl(_))));
+        let binding = owner.native_promotion_tick(&pool,&pool,&md.client,&catalog,base+3900,&stopped).await;
         owner.warmup.as_mut().unwrap().lease.token=lease.token;
+        assert!(matches!(&binding, Err(WorkerError::Source(message)) if message == "adaptive: supervisor snapshot claim binding"), "{binding:?}");
         assert_eq!(hooks.attempts.load(Ordering::SeqCst),0);assert_active(&pool,slot,first.generation_id,&old,base+3600).await;
         assert_eq!(paid_generation(&pool,lease.generation_id).await,original,"fenced/Stop probes cannot reset paid claim");
         hooks.discard_successful_reply.store(true,Ordering::SeqCst);
