@@ -92,6 +92,12 @@ export function replayRange(from: string, to: string): { fromUnix: number; toUni
 export async function writePlatform(path: string, body: unknown, method = "PUT"): Promise<void> {
   const response = await apiFetch(path, { method, headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
   if (response.ok) return;
+  if (response.status === 400 && path.startsWith("/v1/algorithms/")) {
+    const detail = await response.json().catch(() => null) as { error?: unknown } | null;
+    if (detail?.error === "native_live_unavailable") {
+      throw new Error("Для этого алгоритма нельзя включить сканирование с постоянными параметрами.");
+    }
+  }
   if (response.status === 429) {
     const detail = await response.json().catch(() => null) as {
       resource?: string; requested?: number; limit?: number;
