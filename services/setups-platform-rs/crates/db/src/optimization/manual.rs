@@ -11,6 +11,8 @@ use crate::continuous::frozen::StoredManifest;
 #[path = "manual_resistance.rs"]
 pub mod resistance;
 
+pub const MAX_RUNTIME_BYTES: i64 = 64 * 1024 * 1024 * 1024;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Limits {
     pub max_pending: i64,
@@ -29,7 +31,7 @@ impl Limits {
     pub fn validate(&self) -> bool {
         (1..=64).contains(&self.max_pending) && (1..=8*1024*1024).contains(&self.max_spec_bytes)
             && (1..=16*1024*1024).contains(&self.max_checkpoint_bytes)
-            && self.max_runtime_bytes > self.headroom() && self.max_runtime_bytes<=16*1024*1024*1024
+            && self.max_runtime_bytes > self.headroom() && self.max_runtime_bytes <= MAX_RUNTIME_BYTES
             && self.max_database_bytes>self.max_runtime_bytes
     }
     pub fn headroom(&self)->i64 { 2*self.max_checkpoint_bytes+2*CHUNK_BYTES as i64 }

@@ -809,4 +809,34 @@ fn native_manual_cancelled_error_is_distinct_from_strict_resource_failure() {
         },
     ));
     assert_eq!(resource.code, "resource_limit");
+    assert!(resource.manual_output_budget_failure.is_none());
+}
+
+#[tokio::test]
+async fn native_manual_output_budget_failure_survives_packet_join() {
+    let mut prepared = uncommitted_fixture();
+    prepared.limits.research.detector.max_output_bytes = 1;
+    let mut prepared = prepared.initialize().unwrap();
+    prepared.confirm(Ok("running".into())).unwrap();
+    let Err(error) = prepared
+        .run_packet(Arc::new(core::CancelToken::new()), watch::channel(Default::default()).0)
+        .await
+    else {
+        panic!("the first packet must exceed its output budget");
+    };
+    let budget = error.manual_output_budget_failure.as_deref().unwrap();
+    assert_eq!(budget.stage, "output_bytes_initial");
+    assert_eq!(budget.resource, "output_bytes");
+    assert_eq!(budget.limit, 1);
+    assert!(budget.requested > budget.limit);
+    assert_eq!(budget.accepted_prefix_budget_bytes, 0);
+    assert_eq!(budget.pending_failed_charge_bytes as u128, budget.requested);
+    let expected = engine(core::ResistanceStudyError::Evaluation(
+        core::ResistanceEvaluationError::ResourceLimit {
+            resource: "output_bytes",
+            requested: budget.requested,
+            limit: 1,
+        },
+    ));
+    assert_eq!((error.code, error.message), (expected.code, expected.message));
 }

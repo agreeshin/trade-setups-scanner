@@ -5,6 +5,219 @@ use std::io::{Seek, SeekFrom, Write};
 fn store() -> ResistanceOperationArchives {
     ResistanceOperationArchives::new(&std::env::temp_dir(), Default::default()).unwrap()
 }
+
+#[test]
+fn manual_output_budget_accounting_reconciles_four_failure_stages() {
+    use super::super::{
+        OutputBudgetAccounting, ResistanceResearchLimits, ResistanceResearchObjective,
+        ResistanceResearchSpec, evaluate_resistance_research_batch_with_archives,
+        research::evaluate_resistance_research_archived_with_output_budget, setup_heap,
+    };
+    let mut input = input();
+    input.instruments[0].candles = input.instruments[0]
+        .bars
+        .iter()
+        .map(|bar| setups_analytics::OhlcCandle {
+            open_time_unix: bar.open_time_unix,
+            open: bar.close.parse().unwrap(),
+            high: bar.high.parse().unwrap(),
+            low: bar.low.parse().unwrap(),
+            close: bar.close.parse().unwrap(),
+        })
+        .collect();
+    let plan = plan();
+    let candidates = candidates();
+    let options = options(ResistanceBootstrap::IndependentReplay {
+        emission_floor: 2820,
+    });
+    let spec = ResistanceResearchSpec {
+        analytics: crate::AnalyticsParams {
+            cluster_enabled: false,
+            ..Default::default()
+        },
+        setup_maturity: 0.0,
+        tp_levels: vec![0.5, 2.0],
+        sl_levels: vec![0.5, 2.0],
+        horizon_minutes: 10,
+        min_closed_per_cell: 1,
+        required_setup_count: 0,
+    };
+    let objective = ResistanceResearchObjective::default();
+    let mut archive = store();
+    evaluate_resistance_batch_with_archives(
+        &input,
+        &plan,
+        &candidates[..1],
+        &options,
+        &Default::default(),
+        &CancelToken::new(),
+        &mut archive,
+        |_| {},
+    )
+    .unwrap();
+    let baseline = evaluate_resistance_research_batch_with_archives(
+        &input,
+        &plan,
+        &candidates,
+        &options,
+        &spec,
+        &objective,
+        &Default::default(),
+        &CancelToken::new(),
+        &mut archive,
+        |_| {},
+    )
+    .unwrap();
+    let mut accounting = OutputBudgetAccounting::default();
+    let observed = evaluate_resistance_research_archived_with_output_budget(
+        &input,
+        &plan,
+        &candidates,
+        &options,
+        &spec,
+        &objective,
+        &Default::default(),
+        &CancelToken::new(),
+        &mut archive,
+        Some(&mut accounting),
+        |_| {},
+    )
+    .unwrap();
+    assert!(accounting.failure.is_none());
+    assert_eq!(observed.progress, baseline.progress);
+    assert_eq!(observed.progress.detector.core_steps, 0);
+    assert_eq!(observed.progress.detector.setups, 26);
+    same(&observed.detector, &baseline.detector);
+    assert_eq!(
+        observed.detector.reserved_output_bytes,
+        baseline.detector.reserved_output_bytes
+    );
+    assert_eq!(
+        observed.reserved_output_bytes,
+        baseline.reserved_output_bytes
+    );
+    assert_eq!(observed.research_hash, baseline.research_hash);
+    assert_eq!(
+        format!("{:?}", observed.scores),
+        format!("{:?}", baseline.scores)
+    );
+    assert_eq!(observed.best_candidate_index, baseline.best_candidate_index);
+    assert_eq!(
+        format!("{:?}", observed.recommendation),
+        format!("{:?}", baseline.recommendation)
+    );
+    let fixed = accounting.fixed_overhead_bytes;
+    let first_heap = baseline
+        .detector
+        .candidates
+        .iter()
+        .flat_map(|c| &c.instruments)
+        .flat_map(|r| &r.setups)
+        .map(setup_heap)
+        .next()
+        .unwrap();
+    let slot_bytes = std::mem::size_of::<setups_detector::ResistanceShortSetup>();
+    let stages = [
+        ("output_bytes_initial", fixed - 1),
+        ("output_bytes_slots", fixed + 64 * slot_bytes + first_heap),
+        (
+            "output_bytes_heap",
+            baseline.detector.reserved_output_bytes - 1,
+        ),
+        ("research_output_bytes", baseline.reserved_output_bytes - 1),
+    ];
+    for (stage, limit) in stages {
+        let mut limits = ResistanceResearchLimits::default();
+        limits.detector.max_output_bytes = limit;
+        let expected = evaluate_resistance_research_batch_with_archives(
+            &input,
+            &plan,
+            &candidates,
+            &options,
+            &spec,
+            &objective,
+            &limits,
+            &CancelToken::new(),
+            &mut archive,
+            |_| {},
+        )
+        .unwrap_err();
+        let mut accounting = OutputBudgetAccounting::default();
+        let mut work = super::super::ResistanceResearchProgress::default();
+        let actual = evaluate_resistance_research_archived_with_output_budget(
+            &input,
+            &plan,
+            &candidates,
+            &options,
+            &spec,
+            &objective,
+            &limits,
+            &CancelToken::new(),
+            &mut archive,
+            Some(&mut accounting),
+            |p| work = p,
+        )
+        .unwrap_err();
+        assert_eq!(format!("{actual:?}"), format!("{expected:?}"));
+        let failure = accounting.failure.unwrap();
+        let ResistanceEvaluationError::ResourceLimit {
+            resource,
+            requested,
+            limit,
+        } = actual
+        else {
+            panic!("budget error required")
+        };
+        assert_eq!(
+            (failure.resource, failure.requested, failure.limit),
+            (resource, requested, limit)
+        );
+        assert_eq!(failure.stage, stage);
+        assert_eq!(failure.used_setup_slots, failure.emitted_setups);
+        assert_eq!(failure.setup_slot_bytes, slot_bytes);
+        assert_eq!(
+            failure.fixed_overhead_bytes
+                + failure.reserved_setup_slots * slot_bytes
+                + failure.accepted_setup_heap_bytes,
+            failure.accepted_prefix_budget_bytes
+        );
+        assert_eq!(
+            (failure.accepted_prefix_budget_bytes + failure.pending_failed_charge_bytes) as u128,
+            requested
+        );
+        assert!(failure.accepted_prefix_budget_bytes as u128 <= limit && requested > limit);
+        match stage {
+            "output_bytes_initial" => {
+                assert_eq!(failure.accepted_prefix_budget_bytes, 0);
+                assert_eq!(failure.pending_failed_charge_bytes, fixed);
+                assert_eq!(failure.emitted_setups, 0);
+            }
+            "output_bytes_slots" => {
+                assert_eq!(failure.emitted_setups, 1);
+                assert_eq!(failure.nonempty_vectors, 1);
+                assert_eq!(failure.reserved_setup_slots, 64);
+                assert_eq!(failure.pending_failed_charge_bytes, 64 * slot_bytes);
+            }
+            "output_bytes_heap" => assert_eq!(
+                failure.emitted_setups,
+                baseline.progress.detector.setups - 1
+            ),
+            "research_output_bytes" => {
+                assert_eq!(
+                    failure.accepted_prefix_budget_bytes,
+                    baseline.detector.reserved_output_bytes
+                );
+                assert_eq!(failure.emitted_setups, baseline.progress.detector.setups);
+                assert_eq!(work.matrix_updates, 0);
+                assert_eq!(work.outcome_evaluations, 0);
+            }
+            _ => unreachable!(),
+        }
+    }
+    let directory = archive.directory().to_owned();
+    archive.close().unwrap();
+    assert!(!directory.exists());
+}
 fn same(cold: &ResistanceBatchResult, warm: &ResistanceBatchResult) {
     assert_eq!(cold.plan_hash, warm.plan_hash);
     assert_eq!(cold.group_count, warm.group_count);

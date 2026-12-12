@@ -1,5 +1,10 @@
 use setups_db::admission::ReplayAdmissionLimits;
 
+const MANUAL_RESISTANCE_TRIAL_STEPS_ENV: &str = "OPTIMIZATION_MANUAL_RESISTANCE_MAX_CORE_STEPS_PER_TRIAL";
+const MANUAL_RESISTANCE_COMMITTED_STEPS_ENV: &str = "OPTIMIZATION_MANUAL_RESISTANCE_MAX_COMMITTED_CORE_STEPS";
+const MAX_MANUAL_RESISTANCE_TRIAL_STEPS: u64 = 300_000_000;
+const MAX_MANUAL_RESISTANCE_COMMITTED_STEPS: u64 = 2_700_000_000;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlatformConfig {
     pub database_url: String,
@@ -31,6 +36,10 @@ pub struct OptimizationConfig {
     pub max_domain_values: usize,
     #[serde(default)]
     pub manual: setups_db::optimization::manual::Limits,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manual_resistance_max_core_steps_per_trial: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manual_resistance_max_committed_core_steps: Option<u64>,
 }
 
 impl Default for OptimizationConfig {
@@ -47,6 +56,8 @@ impl Default for OptimizationConfig {
             max_request_bytes: 256 * 1024,
             max_domain_values: 4096,
             manual: Default::default(),
+            manual_resistance_max_core_steps_per_trial: None,
+            manual_resistance_max_committed_core_steps: None,
         }
     }
 }
@@ -67,7 +78,7 @@ impl OptimizationConfig {
             max_snapshot_bytes: bounded(
                 "OPTIMIZATION_MAX_SNAPSHOT_BYTES",
                 defaults.max_snapshot_bytes,
-                16 * 1024 * 1024 * 1024,
+                64 * 1024 * 1024 * 1024,
             )?,
             max_working_bytes: bounded(
                 "OPTIMIZATION_MAX_WORKING_BYTES",
@@ -98,11 +109,14 @@ impl OptimizationConfig {
                 max_pending: bounded("OPTIMIZATION_MANUAL_MAX_PENDING",64,64)? as i64,
                 max_spec_bytes: bounded("OPTIMIZATION_MANUAL_MAX_SPEC_BYTES",8*1024*1024,8*1024*1024)? as i64,
                 max_checkpoint_bytes: bounded("OPTIMIZATION_MANUAL_MAX_CHECKPOINT_BYTES",16*1024*1024,16*1024*1024)? as i64,
-                max_runtime_bytes: bounded("OPTIMIZATION_MANUAL_MAX_RUNTIME_BYTES",16*1024*1024*1024,16*1024*1024*1024)? as i64,
+                max_runtime_bytes: bounded("OPTIMIZATION_MANUAL_MAX_RUNTIME_BYTES",defaults.manual.max_runtime_bytes as usize,setups_db::optimization::manual::MAX_RUNTIME_BYTES as usize)? as i64,
                 max_database_bytes: positive_integer(get,"OPTIMIZATION_MANUAL_MAX_DATABASE_BYTES",48*1024*1024*1024)?,
             },
+            manual_resistance_max_core_steps_per_trial: optional_u64(get, MANUAL_RESISTANCE_TRIAL_STEPS_ENV)?,
+            manual_resistance_max_committed_core_steps: optional_u64(get, MANUAL_RESISTANCE_COMMITTED_STEPS_ENV)?,
         };
         if !config.manual.validate() {return Err("invalid manual execution storage limits".into());}
+        config.validate_manual_resistance_core_steps()?;
         Ok(config)
     }
 
@@ -115,6 +129,45 @@ impl OptimizationConfig {
             max_setups_per_candidate: self.max_setups_per_candidate,
             max_domain_values: self.max_domain_values,
         }
+    }
+
+    pub(crate) fn manual_resistance_limits(&self) -> setups_optimizer::ResistanceStudyLimits {
+        let mut limits = setups_optimizer::ResistanceStudyLimits::default();
+        // The server's configured snapshot budget owns native manual admission.
+        limits.research.detector.max_input_bytes = self.max_snapshot_bytes;
+        if let Some(steps) = self.manual_resistance_max_core_steps_per_trial {
+            limits.research.detector.max_core_steps = steps;
+        }
+        if let Some(steps) = self.manual_resistance_max_committed_core_steps {
+            limits.max_committed_core_steps = steps;
+        }
+        limits
+    }
+
+    pub(crate) fn validate_manual_resistance_core_steps(&self) -> Result<(), String> {
+        let limits = self.manual_resistance_limits();
+        let trial = limits.research.detector.max_core_steps;
+        let committed = limits.max_committed_core_steps;
+        for (key, value, max) in [
+            (MANUAL_RESISTANCE_TRIAL_STEPS_ENV, trial, MAX_MANUAL_RESISTANCE_TRIAL_STEPS),
+            (MANUAL_RESISTANCE_COMMITTED_STEPS_ENV, committed, MAX_MANUAL_RESISTANCE_COMMITTED_STEPS),
+        ] {
+            if !(1..=max).contains(&value) {
+                return Err(format!("{key} must be in 1..={max}"));
+            }
+        }
+        if committed < trial {
+            return Err(format!("{MANUAL_RESISTANCE_COMMITTED_STEPS_ENV} must be at least {MANUAL_RESISTANCE_TRIAL_STEPS_ENV} (effective limits)"));
+        }
+        Ok(())
+    }
+}
+
+fn optional_u64(get: &mut dyn FnMut(&str) -> Option<String>, key: &str) -> Result<Option<u64>, String> {
+    match get(key).as_deref() {
+        // Compose forwards an empty string when the optional setting is unset.
+        None | Some("") => Ok(None),
+        Some(text) => text.parse().map(Some).map_err(|_| format!("{key} must be an unsigned integer")),
     }
 }
 
@@ -304,11 +357,14 @@ mod tests {
     fn optimization_limits_are_portable_explicit_and_bounded() {
         let defaults = PlatformConfig::from_lookup(env(BASE)).unwrap().optimization;
         assert_eq!(defaults.max_snapshot_bytes, 8 * 1024 * 1024 * 1024);
+        assert_eq!(defaults.manual.max_runtime_bytes, 16 * 1024 * 1024 * 1024);
         assert!((1..=4).contains(&defaults.cpu_threads));
         for (key, value) in [
             ("OPTIMIZATION_CPU_THREADS", "0"),
             ("OPTIMIZATION_CPU_THREADS", "65"),
             ("OPTIMIZATION_MAX_SNAPSHOT_BYTES", "0"),
+            ("OPTIMIZATION_MAX_SNAPSHOT_BYTES", "68719476737"),
+            ("OPTIMIZATION_MANUAL_MAX_RUNTIME_BYTES", "68719476737"),
             ("OPTIMIZATION_MAX_REQUEST_BYTES", "262145"),
             ("OPTIMIZATION_BATCH_SIZE", "65"),
         ] {
@@ -329,5 +385,58 @@ mod tests {
             .optimization;
         assert_eq!(config.cpu_threads, 1);
         assert_eq!(config.max_snapshot_bytes, 1048576);
+    }
+
+    #[test]
+    fn manual_snapshot_and_storage_budgets_can_cover_full_short_history() {
+        let mut values = BASE.to_vec();
+        values.extend([
+            ("OPTIMIZATION_MAX_SNAPSHOT_BYTES", "42949672960"),
+            ("OPTIMIZATION_MANUAL_MAX_RUNTIME_BYTES", "42949672960"),
+        ]);
+        let config = PlatformConfig::from_lookup(env(&values)).unwrap().optimization;
+        assert_eq!(config.manual_resistance_limits().research.detector.max_input_bytes, 40 * 1024 * 1024 * 1024);
+        assert_eq!(config.manual.max_runtime_bytes, 40 * 1024 * 1024 * 1024);
+        assert!(config.manual.validate());
+
+        values.push(("OPTIMIZATION_MANUAL_MAX_DATABASE_BYTES", "42949672960"));
+        assert!(PlatformConfig::from_lookup(env(&values)).is_err());
+    }
+
+    #[test]
+    fn manual_resistance_core_steps_are_optional_and_bounded() {
+        let parse = |overrides: &[(&str, &str)]| {
+            let mut values = BASE.to_vec();
+            values.extend_from_slice(overrides);
+            OptimizationConfig::from_lookup(&mut env(&values))
+        };
+        let trial = MANUAL_RESISTANCE_TRIAL_STEPS_ENV;
+        let committed = MANUAL_RESISTANCE_COMMITTED_STEPS_ENV;
+        let unset = parse(&[]).unwrap();
+        let empty = parse(&[(trial, ""), (committed, "")]).unwrap();
+        assert_eq!(unset, empty);
+        let pin = serde_json::to_value(empty).unwrap();
+        assert!(pin.get("manual_resistance_max_core_steps_per_trial").is_none());
+        assert!(pin.get("manual_resistance_max_committed_core_steps").is_none());
+        let defaults = unset.manual_resistance_limits();
+        assert_eq!(defaults.research.detector.max_core_steps, 5_000_000);
+        assert_eq!(defaults.max_committed_core_steps, 100_000_000);
+
+        let configured = parse(&[(trial, "300000000"), (committed, "2700000000")]).unwrap();
+        let limits = configured.manual_resistance_limits();
+        assert_eq!(limits.research.detector.max_core_steps, 300_000_000);
+        assert_eq!(limits.max_committed_core_steps, 2_700_000_000);
+        assert_eq!(parse(&[(trial, "100000000")]).unwrap().manual_resistance_limits().max_committed_core_steps, 100_000_000);
+        assert_eq!(parse(&[(committed, "5000000")]).unwrap().manual_resistance_limits().research.detector.max_core_steps, 5_000_000);
+
+        for key in [trial, committed] {
+            for value in ["0", "-1", "1.5", " ", "18446744073709551616"] {
+                assert!(parse(&[(key, value)]).unwrap_err().contains(key), "{key}={value}");
+            }
+        }
+        for (key, value) in [(trial, "300000001"), (committed, "2700000001"), (trial, "100000001"), (committed, "4999999")] {
+            assert!(parse(&[(key, value)]).is_err(), "{key}={value}");
+        }
+        assert!(parse(&[(trial, "300000000"), (committed, "299999999")]).is_err());
     }
 }

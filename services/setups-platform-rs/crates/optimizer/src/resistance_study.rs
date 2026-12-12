@@ -421,12 +421,32 @@ impl ResistanceStudyEvaluator for ResistanceArchivedStudyEvaluator<'_> {
     }
 }
 
+/// Ephemeral Manual failure accounting, not an analytical or persisted result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResistanceManualOutputBudgetFailure {
+    pub resource: &'static str,
+    pub stage: &'static str,
+    pub requested: u128,
+    pub limit: u128,
+    pub emitted_setups: usize,
+    pub nonempty_vectors: usize,
+    pub fixed_overhead_bytes: usize,
+    pub used_setup_slots: usize,
+    pub reserved_setup_slots: usize,
+    pub setup_slot_bytes: usize,
+    pub accepted_setup_heap_bytes: usize,
+    pub accepted_prefix_budget_bytes: usize,
+    pub pending_failed_charge_bytes: usize,
+}
+
 /// Manual-only evaluator: genuine winning-pair minutes travel with each
 /// evaluable candidate, then only the committed incumbent survives a packet.
 pub struct ResistanceManualStudyEvaluator<'a> {
     pub input: &'a ResistanceStudyInput,
     pub limits: &'a ResistanceResearchLimits,
     pub archives: ResistanceOperationArchives,
+    /// One operation-local failure, cleared on every evaluation. Never persisted.
+    pub output_budget_failure: Option<&'a mut Option<ResistanceManualOutputBudgetFailure>>,
 }
 impl ResistanceStudyEvaluator for ResistanceManualStudyEvaluator<'_> {
     fn evaluate(
@@ -435,11 +455,15 @@ impl ResistanceStudyEvaluator for ResistanceManualStudyEvaluator<'_> {
         trial: &ResistanceStudyTrial,
         control: &ResistanceStudyEvaluationControl<'_>,
     ) -> StudyResult<ResistanceStudyTrialEvaluation> {
+        if let Some(failure) = self.output_budget_failure.as_deref_mut() {
+            *failure = None;
+        }
         control.stopped();
         let mut research = spec.research.clone();
         research.analytics = trial.analytics.clone();
         research.required_setup_count = 0;
-        let result = evaluate_resistance_research_batch_with_archives(
+        let mut accounting = OutputBudgetAccounting::default();
+        let result = research::evaluate_resistance_research_archived_with_output_budget(
             self.input,
             &spec.plan,
             &[ResistanceBatchCandidate {
@@ -452,11 +476,23 @@ impl ResistanceStudyEvaluator for ResistanceManualStudyEvaluator<'_> {
             self.limits,
             control.cancel_token(),
             &mut self.archives,
+            self.output_budget_failure
+                .is_some()
+                .then_some(&mut accounting),
             |p| {
                 control.observe_detector_progress(p.detector);
                 control.stopped();
             },
-        )?;
+        );
+        let result = match result {
+            Ok(result) => result,
+            Err(error) => {
+                if let Some(failure) = self.output_budget_failure.as_deref_mut() {
+                    *failure = accounting.failure;
+                }
+                return Err(error.into());
+            }
+        };
         let score = result
             .scores
             .first()

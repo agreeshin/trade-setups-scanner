@@ -682,6 +682,33 @@ fn admitted_validates_historical_universe_and_all_server_resource_caps() {
 }
 
 #[test]
+fn manual_resistance_snapshot_budget_survives_admission_and_execution_binding() {
+    let body = serde_json::to_vec(&frontend_request()).unwrap();
+    for cap in [8 * 1024 * 1024 * 1024, 12345] {
+        let config = OptimizationConfig {
+            max_snapshot_bytes: cap,
+            ..Default::default()
+        };
+        let admitted =
+            decode_admitted_manual_request(&body, &config, config.manual_resistance_limits())
+                .unwrap();
+        assert_eq!(
+            admitted.native_limits().research.detector.max_input_bytes,
+            cap
+        );
+        let rebound = decode_admitted_manual_request(
+            &serde_json::to_vec(admitted.normalized_spec()).unwrap(),
+            &config,
+            config.manual_resistance_limits(),
+        )
+        .unwrap()
+        .bind_execution(execution())
+        .unwrap();
+        assert_eq!(rebound.limits.research.detector.max_input_bytes, cap);
+    }
+}
+
+#[test]
 fn admitted_execution_binding_rejects_untrusted_time_identity_and_deadline_overflow() {
     let admitted = admit(&frontend_request()).unwrap();
     let mut empty = execution();

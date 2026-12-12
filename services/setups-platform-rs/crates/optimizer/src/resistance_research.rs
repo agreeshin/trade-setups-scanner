@@ -417,9 +417,73 @@ fn evaluate_research_impl(
     objective: &ResistanceResearchObjective,
     limits: &ResistanceResearchLimits,
     cancel: &CancelToken,
+    storage: Option<ResistanceBatchStorage<'_>>,
+    materialized: Option<ResistanceBatchResult>,
+    original: Option<&mut original::Capture>,
+    progress: &mut dyn FnMut(ResistanceResearchProgress),
+) -> Result<ResistanceResearchResult> {
+    evaluate_research_with_output_budget_impl(
+        input,
+        plan,
+        candidates,
+        options,
+        spec,
+        objective,
+        limits,
+        cancel,
+        storage,
+        materialized,
+        original,
+        None,
+        progress,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn evaluate_resistance_research_archived_with_output_budget(
+    input: &ResistanceStudyInput,
+    plan: &ResistanceBatchPlan,
+    candidates: &[ResistanceBatchCandidate],
+    options: &ResistanceBatchOptions,
+    spec: &ResistanceResearchSpec,
+    objective: &ResistanceResearchObjective,
+    limits: &ResistanceResearchLimits,
+    cancel: &CancelToken,
+    archives: &mut ResistanceOperationArchives,
+    accounting: Option<&mut OutputBudgetAccounting>,
+    mut progress: impl FnMut(ResistanceResearchProgress),
+) -> Result<ResistanceResearchResult> {
+    evaluate_research_with_output_budget_impl(
+        input,
+        plan,
+        candidates,
+        options,
+        spec,
+        objective,
+        limits,
+        cancel,
+        Some(ResistanceBatchStorage::Archived(archives)),
+        None,
+        None,
+        accounting,
+        &mut progress,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_research_with_output_budget_impl(
+    input: &ResistanceStudyInput,
+    plan: &ResistanceBatchPlan,
+    candidates: &[ResistanceBatchCandidate],
+    options: &ResistanceBatchOptions,
+    spec: &ResistanceResearchSpec,
+    objective: &ResistanceResearchObjective,
+    limits: &ResistanceResearchLimits,
+    cancel: &CancelToken,
     mut storage: Option<ResistanceBatchStorage<'_>>,
     materialized: Option<ResistanceBatchResult>,
     mut original: Option<&mut original::Capture>,
+    mut accounting: Option<&mut OutputBudgetAccounting>,
     progress: &mut dyn FnMut(ResistanceResearchProgress),
 ) -> Result<ResistanceResearchResult> {
     validate(spec, options)?;
@@ -465,7 +529,7 @@ fn evaluate_research_impl(
     let detector = if let Some(detector) = materialized {
         detector
     } else {
-        evaluate_resistance_batch_impl(
+        evaluate_resistance_batch_with_output_budget_impl(
             input,
             plan,
             candidates,
@@ -478,6 +542,7 @@ fn evaluate_research_impl(
                     ResistanceBatchStorage::Compact(store, *scope)
                 }
             }),
+            accounting.as_deref_mut(),
             &mut |detector| {
                 progress(ResistanceResearchProgress {
                     detector,
@@ -510,6 +575,14 @@ fn evaluate_research_impl(
                 + 256
                 + cells * (size_of::<MatrixCell>() + size_of::<ContinuousCellDiagnostics>()),
         ));
+    if let Some(accounting) = accounting.as_deref_mut() {
+        accounting.check(
+            "research_output_bytes",
+            "research_output_bytes",
+            output_bytes,
+            limits.detector.max_output_bytes,
+        );
+    }
     cap(
         "research_output_bytes",
         output_bytes as u128,

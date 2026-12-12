@@ -4,6 +4,263 @@ use serde_json::json;
 use std::{cell::Cell, rc::Rc};
 
 #[test]
+fn manual_output_budget_sidecar_is_optional_and_checkpoint_neutral() {
+    fn budget_error(error: ResistanceStudyError) -> (&'static str, u128, u128) {
+        match error {
+            ResistanceStudyError::Evaluation(ResistanceEvaluationError::ResourceLimit {
+                resource,
+                requested,
+                limit,
+            }) => (resource, requested, limit),
+            other => panic!("unexpected error {other:?}"),
+        }
+    }
+    let input = analytics_input();
+    let mut spec = spec();
+    spec.max_trials = 4;
+    spec.packet_size = 1;
+    spec.objective.observation_cutoff = Some(3120);
+    let limits = ResistanceStudyLimits::default();
+    let make_archive =
+        || ResistanceOperationArchives::new(&std::env::temp_dir(), Default::default()).unwrap();
+    let candidates = [ResistanceBatchCandidate {
+        id: "manual-budget-fixture".into(),
+        params: spec.plan.base.clone(),
+    }];
+    let baseline = evaluate_resistance_research_batch_with_objective(
+        &input,
+        &spec.plan,
+        &candidates,
+        &spec.options,
+        &spec.research,
+        &spec.objective,
+        &limits.research,
+        &CancelToken::new(),
+        |_| {},
+    )
+    .unwrap();
+    assert!(baseline.progress.detector.setups > 1);
+    let mut failure_limits = limits;
+    failure_limits.research.detector.max_output_bytes = baseline.detector.reserved_output_bytes - 1;
+    let mut plain = ResistanceManualStudyEvaluator {
+        input: &input,
+        limits: &failure_limits.research,
+        archives: make_archive(),
+        output_budget_failure: None,
+    };
+    let expected = budget_error(
+        run_resistance_study_with_evaluator(
+            &spec,
+            &input,
+            &failure_limits,
+            &CancelToken::new(),
+            None,
+            None,
+            || 1000,
+            &mut plain,
+            |_| {},
+        )
+        .err()
+        .unwrap(),
+    );
+    plain.archives.close().unwrap();
+    let mut sidecar = None;
+    let mut observed = ResistanceManualStudyEvaluator {
+        input: &input,
+        limits: &failure_limits.research,
+        archives: make_archive(),
+        output_budget_failure: Some(&mut sidecar),
+    };
+    let actual = budget_error(
+        run_resistance_study_with_evaluator(
+            &spec,
+            &input,
+            &failure_limits,
+            &CancelToken::new(),
+            None,
+            None,
+            || 1000,
+            &mut observed,
+            |_| {},
+        )
+        .err()
+        .unwrap(),
+    );
+    observed.archives.close().unwrap();
+    assert_eq!(actual, expected);
+    let failure = sidecar.take().unwrap();
+    assert_eq!(
+        (failure.resource, failure.requested, failure.limit),
+        expected
+    );
+    assert_eq!(failure.stage, "output_bytes_heap");
+    assert!(failure.emitted_setups > 0);
+    assert_eq!(
+        (failure.accepted_prefix_budget_bytes + failure.pending_failed_charge_bytes) as u128,
+        failure.requested
+    );
+    // This value occupies one fixed-size slot, and unrelated adapters have no
+    // route to it. Preserve the same resource failure on all existing adapters.
+    sidecar = Some(failure);
+    let mut archived = ResistanceArchivedStudyEvaluator {
+        input: &input,
+        limits: &failure_limits.research,
+        archives: make_archive(),
+    };
+    assert_eq!(
+        budget_error(
+            run_resistance_study_with_evaluator(
+                &spec,
+                &input,
+                &failure_limits,
+                &CancelToken::new(),
+                None,
+                None,
+                || 1000,
+                &mut archived,
+                |_| {}
+            )
+            .err()
+            .unwrap()
+        ),
+        expected
+    );
+    archived.close().unwrap();
+    let mut cold = ResistanceColdStudyEvaluator {
+        input: &input,
+        limits: &failure_limits.research,
+    };
+    assert_eq!(
+        budget_error(
+            run_resistance_study_with_evaluator(
+                &spec,
+                &input,
+                &failure_limits,
+                &CancelToken::new(),
+                None,
+                None,
+                || 1000,
+                &mut cold,
+                |_| {}
+            )
+            .err()
+            .unwrap()
+        ),
+        expected
+    );
+    let mut compact =
+        ResistanceCompactStudyEvaluator::new(&input, &failure_limits.research).unwrap();
+    assert_eq!(
+        budget_error(
+            run_resistance_study_with_evaluator(
+                &spec,
+                &input,
+                &failure_limits,
+                &CancelToken::new(),
+                None,
+                None,
+                || 1000,
+                &mut compact,
+                |_| {}
+            )
+            .err()
+            .unwrap()
+        ),
+        expected
+    );
+    compact.close().unwrap();
+    assert_eq!(sidecar, Some(failure));
+    let mut checkpoints = Vec::new();
+    for observe in [false, true] {
+        let mut evaluator = ResistanceManualStudyEvaluator {
+            input: &input,
+            limits: &limits.research,
+            archives: make_archive(),
+            output_budget_failure: observe.then_some(&mut sidecar),
+        };
+        let directory = evaluator.archives.directory().to_owned();
+        let calls = Cell::new(0);
+        let checkpoint = paused(
+            run_resistance_study_with_evaluator(
+                &spec,
+                &input,
+                &limits,
+                &CancelToken::new(),
+                None,
+                Some(1),
+                || {
+                    let n = calls.get();
+                    calls.set(n + 1);
+                    if n == 0 { 1000 } else { 11000 }
+                },
+                &mut evaluator,
+                |_| {},
+            )
+            .unwrap(),
+        );
+        assert_eq!(checkpoint.progress().elapsed_ms, 10000);
+        assert_eq!(checkpoint.progress().committed_trials, 1);
+        assert!(
+            !checkpoint
+                .wire
+                .winner
+                .as_ref()
+                .unwrap()
+                .original
+                .as_ref()
+                .unwrap()
+                .minutes
+                .is_empty()
+        );
+        let (bytes, sha) = checkpoint.encode(&limits).unwrap();
+        assert_eq!(
+            ResistanceStudyCheckpoint::decode(&bytes, &sha, &limits)
+                .unwrap()
+                .encode(&limits)
+                .unwrap(),
+            (bytes.clone(), sha.clone())
+        );
+        assert!(!String::from_utf8_lossy(&bytes).contains("output_budget"));
+        checkpoints.push((bytes, sha));
+        evaluator.archives.close().unwrap();
+        assert!(!directory.exists());
+    }
+    assert_eq!(checkpoints[0], checkpoints[1]);
+    assert!(
+        sidecar.is_none(),
+        "a successful evaluation clears stale failure metadata"
+    );
+    // Other terminal errors must not carry a previous budget summary either.
+    sidecar = Some(failure);
+    let mut setup_limits = limits;
+    setup_limits.research.detector.max_setups = 1;
+    let mut evaluator = ResistanceManualStudyEvaluator {
+        input: &input,
+        limits: &setup_limits.research,
+        archives: make_archive(),
+        output_budget_failure: Some(&mut sidecar),
+    };
+    let error = budget_error(
+        run_resistance_study_with_evaluator(
+            &spec,
+            &input,
+            &setup_limits,
+            &CancelToken::new(),
+            None,
+            None,
+            || 1000,
+            &mut evaluator,
+            |_| {},
+        )
+        .err()
+        .unwrap(),
+    );
+    assert_eq!(error.0, "setups");
+    evaluator.archives.close().unwrap();
+    assert!(sidecar.is_none());
+}
+
+#[test]
 fn compact_study_matches_cold_mean_forecast_blend_with_one_genuine_core_walk() {
     let mut input = analytics_input();
     for bar in &mut input.instruments[0].candles {

@@ -326,10 +326,12 @@ impl Prepared {
                 })
                 .transpose()
                 .map_err(engine)?;
+            let mut output_budget_failure = None;
             let mut evaluator = core::ResistanceManualStudyEvaluator {
                 input: &input,
                 limits: &limits.research,
                 archives,
+                output_budget_failure: Some(&mut output_budget_failure),
             };
             let exit = core::run_resistance_study_with_evaluator(
                 &spec,
@@ -345,7 +347,15 @@ impl Prepared {
                     updates.send_replace(progress);
                 },
             )
-            .map_err(engine)?;
+            .map_err(|error| {
+                let mut error = engine(error);
+                error.manual_output_budget_failure = evaluator
+                    .output_budget_failure
+                    .as_deref_mut()
+                    .and_then(Option::take)
+                    .map(Box::new);
+                error
+            })?;
             let exit = match exit {
                 core::ResistanceNativeStudyExit::Finished(outcome) => {
                     latest = outcome.progress;
