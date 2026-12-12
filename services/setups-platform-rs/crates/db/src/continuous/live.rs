@@ -4,6 +4,7 @@ use crate::DbError;
 use crate::diagnostics::{self, Level};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use setups_domain::parameter_metadata::algorithm_registration;
 use sqlx::{PgPool, Postgres, Row, Transaction};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -476,6 +477,14 @@ async fn claim_pending_warmup_inner(
     }
     let p = &pending.profile;
     recover_pending_warmups(pool, &p.owner_id).await?;
+    // Skip only this candidate, including retries with a saved initialization.
+    if !algorithm_registration(&p.algorithm_id).is_some_and(|entry| {
+        p.spec["algorithmId"] == entry.identity.algorithm_id
+            && p.spec["algorithmVersion"] == entry.identity.version
+    }) {
+        fields["reason"] = "unsupported_algorithm_identity".into();
+        return Ok(None);
+    }
     let initialization = p
         .live_initialization
         .clone()

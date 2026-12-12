@@ -664,6 +664,16 @@ async fn n8_independent_lifecycle_research_stop_new_id_profile_play_grants_and_f
     }).await;
 }
 
+async fn handoff(pool: &PgPool, slot: i64) -> i64 {
+    let generation = generation(pool, OWNER, ALGORITHM, slot, "completed").await;
+    let study = study(pool, OWNER, ALGORITHM, "completed", Some(generation), Some(slot)).await;
+    sqlx::query("update continuous_generations set accepted=true,study_id=$2,result=$3 where id=$1").bind(generation).bind(study)
+        .bind(json!({"meanExpectancy":0.2,"selectedCell":{"tpPct":14,"slPct":4},"best":{"params":SpikeParams::default(),"analytics":{"clusterEnabled":true,"clusterGapMinutes":480}}})).execute(pool).await.unwrap();
+    sqlx::query("insert into adaptive_profile_handoffs(generation_id,owner_id,slot_id) values($1,'admin',$2)")
+        .bind(generation).bind(slot).execute(pool).await.unwrap();
+    generation
+}
+
 #[tokio::test]
 #[ignore = "requires isolated TEST_DATABASE_URL ending in _test"]
 async fn n8_handoff_negative_outcomes_sticky_stop_ordering_and_configured_limits() {
@@ -672,13 +682,6 @@ async fn n8_handoff_negative_outcomes_sticky_stop_ordering_and_configured_limits
         setups_db::migrate::ensure_migrations(&pool).await.unwrap();
         profiles::configure_default_limits(&pool,ProfileLimits{total_profiles:2,running_profiles:1}).await.unwrap();
         let active=accepted(&pool).await;
-        async fn handoff(pool:&PgPool,slot:i64)->i64 {
-            let generation=generation(pool,OWNER,ALGORITHM,slot,"completed").await;
-            let study=study(pool,OWNER,ALGORITHM,"completed",Some(generation),Some(slot)).await;
-            sqlx::query("update continuous_generations set accepted=true,study_id=$2,result=$3 where id=$1").bind(generation).bind(study)
-                .bind(json!({"meanExpectancy":0.2,"selectedCell":{"tpPct":14,"slPct":4},"best":{"params":SpikeParams::default(),"analytics":{"clusterEnabled":true,"clusterGapMinutes":480}}})).execute(pool).await.unwrap();
-            sqlx::query("insert into adaptive_profile_handoffs(generation_id,owner_id,slot_id) values($1,'admin',$2)").bind(generation).bind(slot).execute(pool).await.unwrap();generation
-        }
         let old=handoff(&pool,active.slot_id).await;let latest=handoff(&pool,active.slot_id).await;
         assert_eq!(profiles::accept_handoffs(&pool,OWNER).await.unwrap(),2);
         assert_eq!(profiles::detail(&pool,OWNER,active.slot_id).await.unwrap().unwrap()["acceptedGenerationId"],latest);
@@ -2080,6 +2083,46 @@ async fn pending_fixture(
         .await
         .unwrap()
         .remove(0)
+}
+
+#[tokio::test]
+#[ignore = "requires isolated TEST_DATABASE_URL ending in _test with CREATEDB"]
+async fn unsupported_warmup_identity_skips_fresh_and_saved_attempts_without_blocking_next_slot() {
+    use db::live::{claim_pending_warmup_at, pending_adaptive_slots, release_pending_warmup};
+    isolated(|pool| async move {
+        setups_db::migrate::ensure_migrations(&pool).await.unwrap();
+        let active = accepted(&pool).await;
+        let first = handoff(&pool, active.slot_id).await;
+        let other: i64 = sqlx::query_scalar("insert into continuous_slots(owner_id,algorithm_id,min_setups_per_day) values($1,$2,8) returning id")
+            .bind(OWNER).bind(ALGORITHM).fetch_one(&pool).await.unwrap();
+        let second = handoff(&pool, other).await;
+        assert_eq!(db::profiles::accept_handoffs(&pool, OWNER).await.unwrap(), 2);
+
+        for saved in [false, true] {
+            if saved {
+                let pending = pending_adaptive_slots(&pool, OWNER).await.unwrap();
+                let lease = claim_pending_warmup_at(&pool, &pending[0], "seed", CUTOFF).await.unwrap().unwrap();
+                assert!(release_pending_warmup(&pool, &lease).await.unwrap());
+            }
+            let mut unsupported = spec(ALGORITHM);
+            unsupported["algorithmVersion"] = json!("unsupported");
+            for bad in [unsupported, spec(OTHER_ALGORITHM)] {
+                sqlx::query("update continuous_generations set spec=$2 where id=$1")
+                    .bind(first).bind(bad).execute(&pool).await.unwrap();
+                let pending = pending_adaptive_slots(&pool, OWNER).await.unwrap();
+                assert_eq!(pending[0].profile.generation_id, first);
+                assert_eq!(pending[0].profile.live_initialization.is_some(), saved);
+                let before = readmission_snapshot(&pool).await;
+                assert!(claim_pending_warmup_at(&pool, &pending[0], "skip", CUTOFF + 60).await.unwrap().is_none());
+                assert_eq!(readmission_snapshot(&pool).await, before, "no attempt, initialization or lane change");
+                let lease = claim_pending_warmup_at(&pool, &pending[1], "next", CUTOFF + 60).await.unwrap().unwrap();
+                assert_eq!((lease.generation_id, lease.attempt), (second, 1));
+                assert!(release_pending_warmup(&pool, &lease).await.unwrap());
+            }
+            sqlx::query("update continuous_generations set spec=$2 where id=$1")
+                .bind(first).bind(spec(ALGORITHM)).execute(&pool).await.unwrap();
+        }
+    }).await;
 }
 
 #[tokio::test]

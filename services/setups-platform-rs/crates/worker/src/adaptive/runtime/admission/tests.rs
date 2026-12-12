@@ -203,8 +203,13 @@ async fn native_claim_caller_actual_paid_selection_adopts_once_and_preserves_own
         let base=(chrono::Utc::now().timestamp()-6000).div_euclid(900)*900;
         let accepted=crate::adaptive::resistance::tests::accepted(&pool,slot,"OTHER",false,base).await;
         assert_eq!(sqlx::query_scalar::<_,i32>("select live_init_attempts from continuous_generations where id=$1").bind(accepted.generation_id).fetch_one(&pool).await.unwrap(),0);
-        // A stale legacy identity is scanned first but cannot debit the paid lane.
-        owner.refresh_warmup(&pool,&pool,vec![legacy(0)],None,&[],&[],&[],base+3600,&AtomicBool::new(false)).await.unwrap();
+        // Skip an unsupported version before decoding, then fence a stale but registered slot.
+        let mut unsupported = legacy(-1);
+        unsupported.profile.spec["algorithmVersion"] = json!("unsupported");
+        unsupported.profile.params = Value::Null;
+        let mut stale = legacy(0);
+        stale.profile.spec["algorithmVersion"] = json!(setups_domain::SPIKE_ALGORITHM_VERSION);
+        owner.refresh_warmup(&pool,&pool,vec![unsupported,stale],None,&[],&[],&[],base+3600,&AtomicBool::new(false)).await.unwrap();
         let warmup=owner.warmup.as_ref().unwrap();let lease=warmup.lease.clone();let permit=warmup.supervisor.permit().clone();
         assert!(warmup.native.is_some());assert!(warmup.plans.is_empty());
         assert_eq!(lease.generation_id,accepted.generation_id);assert_eq!(lease.attempt,1);
