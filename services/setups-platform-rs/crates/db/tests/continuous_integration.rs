@@ -400,13 +400,21 @@ async fn n8_migration_preserves_six_incumbents_17_to_22_and_all_durable_links() 
             sqlx::query_scalar("select jsonb_build_object('slots',(select jsonb_agg(to_jsonb(s) order by id) from continuous_slots s),'generations',(select jsonb_agg(to_jsonb(g) order by id) from continuous_generations g),'cursors',(select jsonb_agg(to_jsonb(c) order by slot_id,instrument_key) from adaptive_live_checkpoints c),'signals',(select jsonb_agg(to_jsonb(l) order by id) from live_setups l),'outbox',(select jsonb_agg(to_jsonb(o) order by id) from adaptive_notification_outbox o))")
                 .fetch_one(pool).await.unwrap()
         }
-        let before=snapshot(&pool).await;
+        let mut expected = snapshot(&pool).await;
+        // 0025 adds a nullable outcome without backfilling historical signals.
+        let signals = expected["signals"].as_array_mut().unwrap();
+        assert_eq!(signals.len(), 6);
+        for signal in signals {
+            assert!(signal.get("trade_outcome").is_none());
+            signal["trade_outcome"] = Value::Null;
+        }
         setups_db::migrate::ensure_migrations(&pool).await.unwrap();
-        assert_eq!(snapshot(&pool).await,before,"migration must not rewrite any incumbent data");
+        assert_eq!(snapshot(&pool).await,expected,"migration must not rewrite any incumbent data");
         assert_eq!(sqlx::query_scalar::<_,Vec<i64>>("select array_agg(accepted_generation_id order by accepted_generation_id) from adaptive_profiles").fetch_one(&pool).await.unwrap(),vec![17,18,19,20,21,22]);
-        assert_eq!(sqlx::query_scalar::<_,i64>("select count(*) from adaptive_profiles where desired_running and control_revision=7").fetch_one(&pool).await.unwrap(),6);
+        assert_eq!(sqlx::query_scalar::<_,i64>("select count(*) from adaptive_profiles p join continuous_slots s using(id,owner_id,algorithm_id,min_setups_per_day) where p.desired_running and p.control_revision=7 and p.accepted_generation_id=s.active_generation_id").fetch_one(&pool).await.unwrap(),6);
         assert_eq!(sqlx::query_scalar::<_,i64>("select count(*) from adaptive_notification_outbox o join adaptive_live_controls p on p.id=o.slot_id where p.desired_running and p.config_revision=o.config_revision").fetch_one(&pool).await.unwrap(),6);
-        setups_db::migrate::ensure_migrations(&pool).await.unwrap();assert_eq!(snapshot(&pool).await,before);
+        assert!(setups_db::migrate::ensure_migrations(&pool).await.unwrap().starts_with("0 applied,"));
+        assert_eq!(snapshot(&pool).await,expected);
         assert_eq!(db::profiles::limits(&pool,OWNER).await.unwrap(),db::profiles::ProfileLimits{total_profiles:50,running_profiles:30});
     }).await;
 }
@@ -2723,7 +2731,11 @@ async fn live_readmission_additive_migration_and_failed_pending_write_preserve_p
         let (old,pending,origin)=exhausted_live_candidate(&pool).await;let id=pending.profile.generation_id;
         let before=readmission_snapshot(&pool).await;
         sqlx::raw_sql("drop table continuous_live_readmissions; drop index continuous_generations_completed_slot; alter table continuous_generations drop constraint continuous_generations_live_init_budget_check,drop column live_init_attempt_limit; alter table continuous_generations add constraint continuous_generations_live_init_attempts_check check(live_init_attempts between 0 and 3); delete from kysely_migration where name='0018_live_readmission.sql';").execute(&pool).await.unwrap();
-        assert_eq!(setups_db::migrate::ensure_migrations(&pool).await.unwrap(),"1 applied, 12 up to date");assert_eq!(readmission_snapshot(&pool).await,before);
+        let applied = setups_db::migrate::ensure_migrations(&pool).await.unwrap();
+        assert!(applied.starts_with("1 applied,"), "{applied}");
+        assert!(sqlx::query_scalar::<_, bool>("select exists(select 1 from kysely_migration where name='0018_live_readmission.sql')")
+            .fetch_one(&pool).await.unwrap());
+        assert_eq!(readmission_snapshot(&pool).await,before);
         sqlx::raw_sql("create function fixture_reject_readmission() returns trigger language plpgsql as $$begin raise exception 'readmission_rollback_sentinel'; end$$; create trigger fixture_reject_readmission before update on continuous_slots for each row execute function fixture_reject_readmission();").execute(&pool).await.unwrap();
         let request=live_readmission_request(id,"readmission-rollback-key");
         assert!(db::readmission::grant(&pool,OWNER,ALGORITHM,old.slot_id,&request).await.err().unwrap().to_string().contains("readmission_rollback_sentinel"));
