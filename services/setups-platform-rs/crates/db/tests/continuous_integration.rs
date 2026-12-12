@@ -1412,18 +1412,31 @@ async fn history_purge_nonpass_archives_exact_effective_analytics_once_without_l
 
 #[tokio::test]
 #[ignore = "requires isolated TEST_DATABASE_URL ending in _test with CREATEDB"]
-async fn migration_preserves_fixed_manual_history_and_separates_active_lanes() {
+async fn migration_preserves_fixed_manual_history_and_manual_fifo_during_continuous() {
     isolated(|pool| async move {
         let fixed = fixed_setup(&pool, CUTOFF-60).await;
         let manual: i64 = sqlx::query_scalar("insert into optimization_studies(algorithm_id,spec,progress) values($1,$2,$3) returning id")
             .bind(ALGORITHM).bind(json!({"legacy":"spec untouched"})).bind(json!({"phase":"queued","bestScore":null}))
             .fetch_one(&pool).await.unwrap();
-        let fixed_before: Value = sqlx::query_scalar("select to_jsonb(s) from live_setups s where id=$1")
+        let mut fixed_before: Value = sqlx::query_scalar("select to_jsonb(s) from live_setups s where id=$1")
             .bind(fixed).fetch_one(&pool).await.unwrap();
-        let manual_before: Value = sqlx::query_scalar("select to_jsonb(s) from optimization_studies s where id=$1")
+        let mut manual_before: Value = sqlx::query_scalar("select to_jsonb(s) from optimization_studies s where id=$1")
             .bind(manual).fetch_one(&pool).await.unwrap();
+        // Only the additive defaults may differ from the original rows. This is
+        // the sole study when 0031 assigns the first durable FIFO position.
+        fixed_before["trade_outcome"] = Value::Null;
+        manual_before["execution_started_at"] = Value::Null;
+        manual_before["manual_format_version"] = Value::Null;
+        manual_before["manual_control_revision"] = json!(1);
+        manual_before["manual_queue_sequence"] = json!(1);
+        manual_before["manual_execution_epoch"] = json!(0);
+        manual_before["manual_execution_reserved"] = json!(false);
+        manual_before["manual_spent_ms"] = json!(0);
+        manual_before["manual_segment_started_at"] = Value::Null;
+        manual_before["manual_limits"] = Value::Null;
+        manual_before["manual_idempotency_key"] = Value::Null;
         setups_db::migrate::ensure_migrations(&pool).await.unwrap();
-        assert_eq!(setups_db::migrate::ensure_migrations(&pool).await.unwrap(), "0 applied, 13 up to date");
+        assert!(setups_db::migrate::ensure_migrations(&pool).await.unwrap().starts_with("0 applied,"));
         let fixed_after: Value = sqlx::query_scalar("select to_jsonb(s)-array['adaptive_slot_id','adaptive_generation_id','recommendation','external_name','notification_delivery_status','notification_delivery_error','notification_delivery_updated_at','telegram_delivery_status','telegram_delivery_error','telegram_delivery_updated_at','adaptive_generation_archive','expectancy_artifact_id'] from live_setups s where id=$1")
             .bind(fixed).fetch_one(&pool).await.unwrap();
         let manual_after: Value = sqlx::query_scalar("select to_jsonb(s)-array['origin','owner_id','continuous_generation_id','continuous_slot_id'] from optimization_studies s where id=$1")
@@ -1439,7 +1452,13 @@ async fn migration_preserves_fixed_manual_history_and_separates_active_lanes() {
         assert_eq!(optimization::get(&pool, continuous).await.unwrap().unwrap().origin, "continuous");
         assert_eq!(sqlx::query_scalar::<_,i64>("select count(*) from optimization_studies where status in ('queued','running')")
             .fetch_one(&pool).await.unwrap(), 2);
-        assert!(matches!(optimization::create(&pool, ALGORITHM, &spec(ALGORITHM), &json!({})).await.unwrap(), optimization::Admission::Busy(id) if id==manual));
+        let optimization::Admission::Created(next) = optimization::create(&pool, ALGORITHM, &spec(ALGORITHM), &json!({})).await.unwrap() else {
+            panic!("a running continuous chain must allow manual queueing");
+        };
+        assert!(optimization::manual::claim(&pool, None).await.unwrap().is_none());
+        let queued: Vec<i64> = sqlx::query_scalar("select id from optimization_studies where owner_id=$1 and origin='manual' and status='queued' order by manual_queue_sequence")
+            .bind(OWNER).fetch_all(&pool).await.unwrap();
+        assert_eq!(queued, vec![manual, next.id]);
         let error = sqlx::query("insert into continuous_slots(owner_id,algorithm_id,min_setups_per_day) values($1,$2,-1)")
             .bind(OWNER).bind(ALGORITHM).execute(&pool).await.unwrap_err();
         assert_eq!(error.as_database_error().unwrap().code().as_deref(), Some("23514"));
@@ -2808,7 +2827,10 @@ async fn independent_live_migration_keeps_legacy_anchor_and_immutable_research_a
         // Emulate the actual pre-0016 schema in this disposable child database.
         sqlx::raw_sql("alter table continuous_generations drop column live_initialization,drop column live_readiness,drop column live_init_attempts,drop column live_init_status,drop column live_init_deadline,drop column live_init_next_attempt_at,drop column live_init_error; delete from kysely_migration where name='0016_independent_live_initialization.sql';")
             .execute(&pool).await.unwrap();
-        assert_eq!(setups_db::migrate::ensure_migrations(&pool).await.unwrap(),"1 applied, 12 up to date");
+        let applied = setups_db::migrate::ensure_migrations(&pool).await.unwrap();
+        assert!(applied.starts_with("1 applied,"), "{applied}");
+        assert!(sqlx::query_scalar::<_, bool>("select exists(select 1 from kysely_migration where name='0016_independent_live_initialization.sql')")
+            .fetch_one(&pool).await.unwrap());
         let active=db::active_adaptive_slots(&pool,OWNER).await.unwrap().remove(0);
         let anchor=active.live_initialization.unwrap();
         assert_eq!(active.live_readiness.len(),2,"legacy full scope needs explicit disposition");
@@ -2821,8 +2843,10 @@ async fn independent_live_migration_keeps_legacy_anchor_and_immutable_research_a
         assert_eq!(anchor.anchor_close_unix,CUTOFF);
         assert_eq!(anchor.detector_from_open_unix,CUTOFF-45*86400);
         assert_eq!(anchor.emit_from_close_unix,CUTOFF+60);
-        setups_db::migrate::ensure_migrations(&pool).await.unwrap();
-        assert_eq!(db::active_adaptive_slots(&pool,OWNER).await.unwrap()[0].live_initialization.as_ref(),Some(&anchor));
+        assert!(setups_db::migrate::ensure_migrations(&pool).await.unwrap().starts_with("0 applied,"));
+        let restarted = db::active_adaptive_slots(&pool, OWNER).await.unwrap().remove(0);
+        assert_eq!(restarted.live_initialization.as_ref(), Some(&anchor));
+        assert_eq!(restarted.live_readiness, active.live_readiness);
         assert_eq!(db::get_adaptive_checkpoint(&pool,old.slot_id,INSTRUMENT).await.unwrap().unwrap().state,cursor);
         assert_eq!(sqlx::query_scalar::<_,Value>("select jsonb_build_object('spec',spec,'result',result,'accepted',accepted,'status',status,'updatedAt',updated_at) from continuous_generations where id=$1")
             .bind(old.generation_id).fetch_one(&pool).await.unwrap(),immutable);
