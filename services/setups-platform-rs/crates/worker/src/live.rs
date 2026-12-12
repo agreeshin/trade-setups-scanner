@@ -51,7 +51,7 @@ async fn active_live_algorithms(pool: &PgPool) -> Result<Vec<LiveAlgorithm>, Wor
         let FixedLivePath::Numeric { checkpoint_suffix } = live.fixed else {
             continue;
         };
-        let algorithm_id = live.algorithm_id;
+        let algorithm_id = live.identity.algorithm_id;
         let registration = live.numeric.ok_or_else(|| {
             WorkerError::Source(format!("fixed live algorithm is not registered: {algorithm_id}"))
         })?;

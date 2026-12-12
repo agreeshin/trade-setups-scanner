@@ -2,7 +2,7 @@
 use crate::{
     AlgorithmParams, SPIKE_ALGORITHM_ID, SPIKE_ALGORITHM_VERSION, SPIKE_DROP_ALGORITHM_ID,
     SPIKE_DROP_ALGORITHM_VERSION,
-    resistance::RESISTANCE_SHORT_ALGORITHM_ID,
+    resistance::{RESISTANCE_SHORT_ALGORITHM_ID, RESISTANCE_SHORT_ALGORITHM_VERSION},
 };
 use serde_json::{Value, json};
 
@@ -18,8 +18,27 @@ pub enum AdaptiveLivePath {
     Native,
 }
 
-pub struct AlgorithmRegistration {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AlgorithmIdentity {
     pub algorithm_id: &'static str,
+    pub version: &'static str,
+}
+
+pub const SPIKE_IDENTITY: AlgorithmIdentity = AlgorithmIdentity {
+    algorithm_id: SPIKE_ALGORITHM_ID,
+    version: SPIKE_ALGORITHM_VERSION,
+};
+pub const SPIKE_DROP_IDENTITY: AlgorithmIdentity = AlgorithmIdentity {
+    algorithm_id: SPIKE_DROP_ALGORITHM_ID,
+    version: SPIKE_DROP_ALGORITHM_VERSION,
+};
+pub const RESISTANCE_SHORT_IDENTITY: AlgorithmIdentity = AlgorithmIdentity {
+    algorithm_id: RESISTANCE_SHORT_ALGORITHM_ID,
+    version: RESISTANCE_SHORT_ALGORITHM_VERSION,
+};
+
+pub struct AlgorithmRegistration {
+    pub identity: AlgorithmIdentity,
     pub numeric: Option<NumericParameters>,
     pub fixed: FixedLivePath,
     pub adaptive: AdaptiveLivePath,
@@ -28,13 +47,13 @@ pub struct AlgorithmRegistration {
 /// Module capabilities do not grant permission to start live.
 pub const ALGORITHMS: &[AlgorithmRegistration] = &[
     AlgorithmRegistration {
-        algorithm_id: SPIKE_ALGORITHM_ID,
+        identity: SPIKE_IDENTITY,
         numeric: Some(SPIKE_PARAMETERS),
         fixed: FixedLivePath::Numeric { checkpoint_suffix: "" },
         adaptive: AdaptiveLivePath::Numeric,
     },
     AlgorithmRegistration {
-        algorithm_id: SPIKE_DROP_ALGORITHM_ID,
+        identity: SPIKE_DROP_IDENTITY,
         numeric: Some(SPIKE_DROP_PARAMETERS),
         fixed: FixedLivePath::Numeric {
             checkpoint_suffix: ":price_drop_volume_spike",
@@ -42,7 +61,7 @@ pub const ALGORITHMS: &[AlgorithmRegistration] = &[
         adaptive: AdaptiveLivePath::Numeric,
     },
     AlgorithmRegistration {
-        algorithm_id: RESISTANCE_SHORT_ALGORITHM_ID,
+        identity: RESISTANCE_SHORT_IDENTITY,
         numeric: None,
         fixed: FixedLivePath::Native,
         adaptive: AdaptiveLivePath::Native,
@@ -61,7 +80,7 @@ pub struct NumericParameters {
 }
 
 pub const SPIKE_PARAMETERS: NumericParameters = NumericParameters {
-    version: SPIKE_ALGORITHM_VERSION,
+    version: SPIKE_IDENTITY.version,
     service_replay: true,
     fields: || fields(
             "priceGrowthPct",
@@ -74,7 +93,7 @@ pub const SPIKE_PARAMETERS: NumericParameters = NumericParameters {
 };
 
 pub const SPIKE_DROP_PARAMETERS: NumericParameters = NumericParameters {
-    version: SPIKE_DROP_ALGORITHM_VERSION,
+    version: SPIKE_DROP_IDENTITY.version,
     service_replay: true,
     fields: || fields(
             "priceDropPct",
@@ -91,7 +110,7 @@ pub fn numeric_parameters(id: &str) -> Option<NumericParameters> {
 }
 
 pub fn algorithm_registration(id: &str) -> Option<&'static AlgorithmRegistration> {
-    ALGORITHMS.iter().find(|entry| entry.algorithm_id == id)
+    ALGORITHMS.iter().find(|entry| entry.identity.algorithm_id == id)
 }
 
 pub fn algorithm_fields(id: &str) -> Option<Value> {
@@ -130,19 +149,21 @@ mod tests {
     #[test]
     fn registrations_preserve_live_paths_and_numeric_identity() {
         let expected = [
-            (SPIKE_ALGORITHM_ID, Some("")),
-            (SPIKE_DROP_ALGORITHM_ID, Some(":price_drop_volume_spike")),
-            (RESISTANCE_SHORT_ALGORITHM_ID, None),
+            (SPIKE_IDENTITY, Some("")),
+            (SPIKE_DROP_IDENTITY, Some(":price_drop_volume_spike")),
+            (RESISTANCE_SHORT_IDENTITY, None),
         ];
         assert_eq!(ALGORITHMS.len(), expected.len());
-        for (entry, (id, suffix)) in ALGORITHMS.iter().zip(expected) {
-            assert_eq!(entry.algorithm_id, id);
+        for (entry, (identity, suffix)) in ALGORITHMS.iter().zip(expected) {
+            assert_eq!(entry.identity, identity);
+            let id = identity.algorithm_id;
             match (entry.fixed, entry.adaptive, entry.numeric, suffix) {
                 (FixedLivePath::Numeric { checkpoint_suffix }, AdaptiveLivePath::Numeric, Some(numeric), Some(expected)) => {
                     assert_eq!(checkpoint_suffix, expected);
                     let params = (numeric.defaults)();
                     assert_eq!(params.algorithm_id(), id);
                     assert_eq!(params.algorithm_version(), numeric.version);
+                    assert_eq!(numeric.version, identity.version);
                 }
                 (FixedLivePath::Native, AdaptiveLivePath::Native, None, None) => {}
                 _ => panic!("inconsistent registration for {id}"),

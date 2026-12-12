@@ -14,11 +14,11 @@ use setups_db::push::{
     save_push_subscription, valid_push_endpoint, valid_push_subscription,
 };
 use setups_db::{DbError, settings_get, settings_set};
-use setups_domain::{SPIKE_ALGORITHM_ID, SPIKE_DROP_ALGORITHM_ID, ResistanceShortParams, parameter_metadata::{self, AdaptiveLivePath, FixedLivePath, numeric_parameters}};
+use setups_domain::{ResistanceShortParams, parameter_metadata::{self, AdaptiveLivePath, AlgorithmIdentity, FixedLivePath, RESISTANCE_SHORT_IDENTITY, SPIKE_DROP_IDENTITY, SPIKE_IDENTITY, numeric_parameters}};
 #[cfg(test)]
-use setups_domain::{SPIKE_ALGORITHM_VERSION, SPIKE_DROP_ALGORITHM_VERSION, SpikeDropParams, SpikeParams};
+use setups_domain::{SPIKE_ALGORITHM_ID, SPIKE_ALGORITHM_VERSION, SPIKE_DROP_ALGORITHM_ID, SPIKE_DROP_ALGORITHM_VERSION, SpikeDropParams, SpikeParams, resistance::RESISTANCE_SHORT_ALGORITHM_VERSION};
 use setups_domain::resistance::{
-    RESISTANCE_SHORT_ALGORITHM_ID, RESISTANCE_SHORT_ALGORITHM_VERSION, resistance_short_fields,
+    RESISTANCE_SHORT_ALGORITHM_ID, resistance_short_fields,
 };
 use setups_optimizer::ManualNumericModule;
 use setups_mdclient::MarketDataClient;
@@ -39,8 +39,7 @@ pub(crate) enum ContinuousAdapter {
 }
 
 struct AlgorithmRegistration {
-    id: &'static str,
-    version: &'static str,
+    identity: AlgorithmIdentity,
     name: &'static str,
     description: &'static str,
     study_directions: &'static [setups_domain::RecommendationDirection],
@@ -59,8 +58,7 @@ const BOTH_STUDY_DIRECTIONS: &[setups_domain::RecommendationDirection] = &[
 
 const ALGORITHMS: &[AlgorithmRegistration] = &[
     AlgorithmRegistration {
-        id: SPIKE_ALGORITHM_ID,
-        version: setups_domain::parameter_metadata::SPIKE_PARAMETERS.version,
+        identity: SPIKE_IDENTITY,
         name: "Всплеск цены и оборота",
         study_directions: BOTH_STUDY_DIRECTIONS,
         description: "Нейтральный WATCH: рост цены и оборот выше короткой или длинной базы. Общая конфигурация для истории и live.",
@@ -72,8 +70,7 @@ const ALGORITHMS: &[AlgorithmRegistration] = &[
         manual_executor: crate::optimization::manual_runtime::numeric,
     },
     AlgorithmRegistration {
-        id: SPIKE_DROP_ALGORITHM_ID,
-        version: setups_domain::parameter_metadata::SPIKE_DROP_PARAMETERS.version,
+        identity: SPIKE_DROP_IDENTITY,
         name: "Падение цены и всплеск оборота",
         study_directions: BOTH_STUDY_DIRECTIONS,
         description: "Нейтральный WATCH: падение цены и оборот выше короткой или длинной базы. Общая конфигурация для истории и live.",
@@ -85,8 +82,7 @@ const ALGORITHMS: &[AlgorithmRegistration] = &[
         manual_executor: crate::optimization::manual_runtime::numeric,
     },
     AlgorithmRegistration {
-        id: RESISTANCE_SHORT_ALGORITHM_ID,
-        version: RESISTANCE_SHORT_ALGORITHM_VERSION,
+        identity: RESISTANCE_SHORT_IDENTITY,
         name: "Подход к сопротивлению",
         study_directions: &[setups_domain::RecommendationDirection::Short],
         description: "Причинный SHORT у сопротивления: канонические закрытые high/low/close, общий расчёт для истории и live.",
@@ -102,8 +98,7 @@ const ALGORITHMS: &[AlgorithmRegistration] = &[
 fn algorithm_registration(id: &str) -> Option<&'static AlgorithmRegistration> {
     #[cfg(test)]
     static FIXTURES: &[AlgorithmRegistration] = &[AlgorithmRegistration {
-        id: "manual-dispatch-fixture",
-        version: SPIKE_ALGORITHM_VERSION,
+        identity: AlgorithmIdentity { algorithm_id: "manual-dispatch-fixture", version: SPIKE_ALGORITHM_VERSION },
         name: "Manual dispatch fixture",
         study_directions: BOTH_STUDY_DIRECTIONS,
         description: "Exercises both runtime operations without a database",
@@ -120,8 +115,7 @@ fn algorithm_registration(id: &str) -> Option<&'static AlgorithmRegistration> {
         continuous: None,
         actual_refresh: false,
     }, AlgorithmRegistration {
-        id: "manual-numeric-fixture",
-        version: "1",
+        identity: AlgorithmIdentity { algorithm_id: "manual-numeric-fixture", version: "1" },
         name: "Manual numeric fixture",
         study_directions: BOTH_STUDY_DIRECTIONS,
         description: "Exercises the real numeric executor",
@@ -154,16 +148,16 @@ fn algorithm_registration(id: &str) -> Option<&'static AlgorithmRegistration> {
     }];
     #[cfg(not(test))]
     const FIXTURES: &[AlgorithmRegistration] = &[];
-    ALGORITHMS.iter().chain(FIXTURES).find(|registration| registration.id == id)
+    ALGORITHMS.iter().chain(FIXTURES).find(|registration| registration.identity.algorithm_id == id)
 }
 
 pub(crate) fn algorithm_version(id: &str) -> Option<&'static str> {
-    algorithm_registration(id).map(|registration| registration.version)
+    algorithm_registration(id).map(|registration| registration.identity.version)
 }
 
 pub(crate) fn replay_adapter(id: &str) -> Option<(&'static str, crate::replay::ReplayAdapter)> {
     let registration = algorithm_registration(id)?;
-    Some((registration.version, registration.replay?))
+    Some((registration.identity.version, registration.replay?))
 }
 
 pub(crate) fn manual_study_format(id: &str) -> Option<ManualStudyFormat> {
@@ -187,7 +181,7 @@ pub(crate) fn manual_numeric_module(id: &str) -> Option<&'static ManualNumericMo
 }
 
 pub(crate) fn algorithm_ids() -> impl Iterator<Item = &'static str> {
-    ALGORITHMS.iter().map(|registration| registration.id)
+    ALGORITHMS.iter().map(|registration| registration.identity.algorithm_id)
 }
 
 pub struct ControlsState {
@@ -257,7 +251,7 @@ pub fn optimization_descriptors(
 }
 
 fn algorithm_dto(id: &str, stored: Option<Value>) -> Value {
-    let &AlgorithmRegistration { name, version, description, study_directions, .. } =
+    let &AlgorithmRegistration { name, identity, description, study_directions, .. } =
         algorithm_registration(id).expect("registered algorithm identity");
     let mut params = if id == RESISTANCE_SHORT_ALGORITHM_ID {
         serde_json::to_value(ResistanceShortParams::default()).expect("typed native defaults")
@@ -303,7 +297,7 @@ fn algorithm_dto(id: &str, stored: Option<Value>) -> Value {
         "id": id,
         "name": name,
         "externalName": external_name,
-        "version": version,
+        "version": identity.version,
         "description": description,
         "studyDirections": study_directions,
         "params": params,
@@ -1500,6 +1494,20 @@ mod tests {
         assert_eq!(body["job"]["id"], "saved-job");
         fixture_task.abort();
         pool.close().await;
+    }
+
+    #[test]
+    fn catalog_and_replay_use_domain_identities_in_existing_order() {
+        let expected = [SPIKE_IDENTITY, SPIKE_DROP_IDENTITY, RESISTANCE_SHORT_IDENTITY];
+        assert!(algorithm_ids().eq(expected.map(|identity| identity.algorithm_id)));
+        for identity in expected {
+            let id = identity.algorithm_id;
+            assert_eq!(algorithm_dto(id, None)["version"], identity.version);
+            assert_eq!(replay_adapter(id).map(|(version, _)| version), Some(identity.version));
+        }
+        assert!(replay_adapter("unknown-algorithm").is_none());
+        assert!(replay_adapter("manual-numeric-fixture").is_none());
+        assert_eq!(algorithm_version("manual-numeric-fixture"), Some("1"));
     }
 
     #[test]
