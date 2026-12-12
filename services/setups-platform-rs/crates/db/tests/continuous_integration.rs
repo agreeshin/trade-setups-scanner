@@ -1014,48 +1014,105 @@ async fn telegram_fixed_independent_enqueue_raw_bytes_fences_capacity_expiry_and
     }).await;
 }
 
+fn profile_write(active: &db::ActiveAdaptiveSlot, open: i64) -> db::AdaptiveSetupWrite {
+    let mut row = adaptive_write(open);
+    row.recommendation["ownerId"] = json!(active.owner_id);
+    row.recommendation["slotId"] = json!(active.slot_id);
+    row.recommendation["generationId"] = json!(active.generation_id);
+    row.recommendation["studyId"] = json!(active.study_id);
+    row
+}
+
 #[tokio::test]
 #[ignore = "requires isolated TEST_DATABASE_URL ending in _test"]
-async fn telegram_adaptive_atomic_checkpoint_promotion_stop_and_confirmed_cleanup_preserve_publication()
- {
+async fn telegram_adaptive_atomic_checkpoint_promotion_stop_and_blocked_cleanup_preserve_publication() {
     isolated(|pool|async move {
         use setups_db::telegram as tg;
+        use db::profiles::{self, CommandOutcome, ProfileCommand};
         setups_db::migrate::ensure_migrations(&pool).await.unwrap();tg::set_config(&pool,0,true,"https://relay.example").await.unwrap();
         let fixture=purge_fixture(&pool).await;
         let rows=tg::claim(&pool,"tg",2).await.unwrap();assert_eq!(rows.len(),2,"both fixed and adaptive new writes registered independently");
         let adaptive=rows.iter().find(|job|job.slot_id.is_some()).unwrap();
-        let output:Value=sqlx::query_scalar("select jsonb_build_object('id',id,'params',params,'details',details,'close_time',close_time,'external_name',external_name) from live_setups where id::bigint=$1").bind(fixture.signal).fetch_one(&pool).await.unwrap();
-        assert!(!tg::permitted(&pool,"tg",adaptive).await.unwrap(),"Stop blocks delivery");
-        let preview=db::cleanup::preview(&pool,OWNER).await.unwrap();assert!(!preview.eligible,"active Telegram lease must block research purge");
-        assert!(tg::finish(&pool,"tg",adaptive,tg::TelegramOutcome::Retry {delay_seconds:1,reason:tg::TelegramReason::new("stopped","Stopped")}).await.unwrap());
-        let preview=db::cleanup::preview(&pool,OWNER).await.unwrap();assert!(preview.eligible);
-        assert!(matches!(db::cleanup::purge(&pool,OWNER,&preview.fingerprint).await.unwrap(),db::cleanup::Outcome::Deleted(_)));
-        assert_eq!(sqlx::query_scalar::<_,Value>("select jsonb_build_object('id',id,'params',params,'details',details,'close_time',close_time,'external_name',external_name) from live_setups where id::bigint=$1").bind(fixture.signal).fetch_one(&pool).await.unwrap(),output);
+        let fixed=rows.iter().find(|job|job.slot_id.is_none()).unwrap();
+        let active = &fixture.active;
+        assert_eq!(adaptive.setup_id, fixture.signal);
+        assert_eq!(adaptive.payload["recommendation"]["studyId"], active.study_id);
+        let publication = "select to_jsonb(l)-'telegram_delivery_status'-'telegram_delivery_error'-'telegram_delivery_updated_at' from live_setups l where id::bigint=$1";
+        let output:Value=sqlx::query_scalar(publication).bind(fixture.signal).fetch_one(&pool).await.unwrap();
+        assert!(tg::permitted(&pool,"tg",adaptive).await.unwrap(),"research Stop leaves live delivery enabled");
+        let stop = ProfileCommand {
+            expected_revision: active.config_revision,
+            expected_generation_id: active.generation_id,
+            request_id: "telegram-stop-profile".into(),
+        };
+        assert!(matches!(profiles::command(&pool, OWNER, active.slot_id, false, &stop).await.unwrap(), CommandOutcome::Applied(_)));
+        assert!(!tg::permitted(&pool,"tg",adaptive).await.unwrap(),"profile Stop blocks delivery");
+        assert!(!db::cleanup::preview(&pool, OWNER).await.unwrap().eligible, "no purge during an active delivery lease");
+        assert!(tg::finish(&pool,"tg",adaptive,tg::TelegramOutcome::Disabled {reason:tg::TelegramReason::new("stopped","Stopped")}).await.unwrap());
+        profiles::acknowledge_stops(&pool, OWNER).await.unwrap();
+        let preview=db::cleanup::preview(&pool,OWNER).await.unwrap();
+        assert!(!preview.eligible && preview.blockers.iter().any(|b| b == "accepted_profile_references"));
+        assert!(matches!(db::cleanup::purge(&pool,OWNER,&preview.fingerprint).await.unwrap(),db::cleanup::Outcome::Blocked(_)));
+        assert_eq!(sqlx::query_scalar::<_,Value>(publication).bind(fixture.signal).fetch_one(&pool).await.unwrap(),output);
         assert_eq!(sqlx::query_scalar::<_,String>("select telegram_delivery_status from live_setups where id::bigint=$1").bind(fixture.signal).fetch_one(&pool).await.unwrap(),"disabled");
-        assert_eq!(sqlx::query_scalar::<_,i64>("select pending_jobs from telegram_delivery_budget").fetch_one(&pool).await.unwrap(),1,"fixed Telegram job survives adaptive cleanup");
+        assert!(tg::permitted(&pool,"tg",fixed).await.unwrap());
+        assert_eq!(sqlx::query_scalar::<_,i64>("select pending_jobs from telegram_delivery_budget").fetch_one(&pool).await.unwrap(),1,"only the fixed Telegram job remains");
     }).await;
 }
 
 #[tokio::test]
 #[ignore = "requires isolated TEST_DATABASE_URL ending in _test"]
-async fn telegram_pre_promotion_source_remains_deliverable_but_nonpass_and_stop_block() {
+async fn telegram_pre_promotion_source_remains_deliverable_after_promotion_and_nonpass() {
     isolated(|pool|async move {
         use setups_db::telegram as tg;
+        use db::live::*;
         setups_db::migrate::ensure_migrations(&pool).await.unwrap();tg::set_config(&pool,0,true,"https://relay.example").await.unwrap();
         let active=accepted(&pool).await;let now=chrono::Utc::now().timestamp().div_euclid(60)*60;
-        let saved=db::commit_adaptive_scan_cas(&pool,&active,INSTRUMENT,None,&promotion_state(active.generation_id,now),&[adaptive_write(now-60)]).await.unwrap();assert_eq!(saved.inserted.len(),1);
+        let state = promotion_state(active.generation_id, now);
+        let missing = db::commit_adaptive_scan_cas(&pool,&active,INSTRUMENT,None,&state,&[adaptive_write(now-60)]).await.unwrap_err();
+        assert!(matches!(missing, setups_db::DbError::Json(code) if code == "study_presentation_missing_study"));
+        let saved=db::commit_adaptive_scan_cas(&pool,&active,INSTRUMENT,None,&state,&[profile_write(&active, now-60)]).await.unwrap();assert_eq!(saved.inserted.len(),1);
         let new=tg::claim(&pool,"new",1).await.unwrap().remove(0);assert!(tg::permitted(&pool,"new",&new).await.unwrap());
-        let counts="select jsonb_build_array((select count(*) from live_setups),(select count(*) from adaptive_live_checkpoints),(select count(*) from adaptive_notification_outbox),(select pending_jobs from telegram_delivery_budget),(select pending_bytes from telegram_delivery_budget))";
-        let before:Value=sqlx::query_scalar(counts).fetch_one(&pool).await.unwrap();
-        sqlx::raw_sql("create function telegram_fault() returns trigger language plpgsql as $$ begin raise exception 'injected Telegram failure after checkpoint/setup'; end $$;create trigger zz_telegram_fault before insert on telegram_delivery_outbox for each row execute function telegram_fault()").execute(&pool).await.unwrap();
-        let mut second=adaptive_write(now-60);second.symbol="ETHUSDT".into();
-        assert!(db::commit_adaptive_scan_cas(&pool,&active,"bybit/linear/ETHUSDT",None,&promotion_state(active.generation_id,now),&[second]).await.is_err());
-        assert_eq!(sqlx::query_scalar::<_,Value>(counts).fetch_one(&pool).await.unwrap(),before,"checkpoint/setup and both queues roll back atomically");
+        assert_eq!(new.setup_id, saved.inserted[0].id);
+        assert_eq!(new.generation_id, Some(active.generation_id));
+        assert_eq!(new.payload["recommendation"]["studyId"], active.study_id);
+        assert_eq!(new.payload["studyPresentation"], setups_db::study_presentation::unavailable("study_presentation_unavailable"));
+        let telegram="select jsonb_build_array((select jsonb_agg(to_jsonb(o) order by id) from telegram_delivery_outbox o),(select to_jsonb(b) from telegram_delivery_budget b))";
+        let before:Value=sqlx::query_scalar(telegram).fetch_one(&pool).await.unwrap();
+        let batch = adaptive_batch_state(&pool).await;
+        sqlx::raw_sql("create function telegram_fault() returns trigger language plpgsql as $$ begin raise exception 'injected Telegram enqueue failure'; end $$;create trigger zz_telegram_fault before insert on telegram_delivery_outbox for each row execute function telegram_fault()").execute(&pool).await.unwrap();
+        let mut second=profile_write(&active, now-60);second.symbol="ETHUSDT".into();
+        let error = db::commit_adaptive_scan_cas(&pool,&active,"bybit/linear/ETHUSDT",None,&state,&[second]).await.unwrap_err();
+        assert!(error.to_string().contains("injected Telegram enqueue failure"), "{error}");
+        assert_eq!(adaptive_batch_state(&pool).await, batch, "checkpoint, setup and Web Push roll back");
+        assert_eq!(sqlx::query_scalar::<_,Value>(telegram).fetch_one(&pool).await.unwrap(),before,"Telegram queue and budget roll back");
         sqlx::raw_sql("drop trigger zz_telegram_fault on telegram_delivery_outbox;drop function telegram_fault()").execute(&pool).await.unwrap();
-        let replacement=generation(&pool,OWNER,ALGORITHM,active.slot_id,"completed").await;
-        sqlx::query("update continuous_slots set active_generation_id=$2 where id=$1").bind(active.slot_id).bind(replacement).execute(&pool).await.unwrap();
+        let replacement = handoff(&pool, active.slot_id).await;
+        assert_eq!(db::profiles::accept_handoffs(&pool, OWNER).await.unwrap(), 1);
+        let pending = pending_adaptive_slots(&pool, OWNER).await.unwrap().remove(0);
+        assert_ne!(pending.profile.study_id, active.study_id);
+        let fence = claim_pending_warmup_at(&pool, &pending, "telegram-promotion", now).await.unwrap().unwrap();
+        assert!(report_warmup(&pool,&fence,"ready",Some(now),None).await.unwrap());
+        let expected = [CheckpointExpectation {
+            instrument_key: INSTRUMENT.into(),
+            checkpoint: db::get_adaptive_checkpoint(&pool, active.slot_id, INSTRUMENT).await.unwrap(),
+        }];
+        let initial = [InitialAdaptiveCheckpoint {
+            instrument_key: INSTRUMENT.into(),
+            state: promotion_state(replacement, now),
+        }];
+        assert!(promote_pending(&pool,&fence,Some(active.generation_id),&expected,now,&initial).await.unwrap());
         assert!(tg::permitted(&pool,"new",&new).await.unwrap(),"pre-normal-promotion committed work remains deliverable");
-        sqlx::query("update continuous_slots set active_generation_id=null where id=$1").bind(active.slot_id).execute(&pool).await.unwrap();assert!(!tg::permitted(&pool,"new",&new).await.unwrap(),"nonpass disables delivery");
+        let lease = scheduler::claim_owner(&pool, "telegram-nonpass").await.unwrap().unwrap();
+        let nonpass = scheduler::prepare_next(&pool, &lease).await.unwrap().unwrap();
+        assert_eq!(nonpass.slot_id, active.slot_id);
+        scheduler::finish_search(&pool, &nonpass, &json!({"progress":{}}), true).await.unwrap();
+        let result = json!({"best":{},"meanExpectancy":0.01,"reason":"quality_gate_nonpass"});
+        assert!(scheduler::finalize(&pool, &nonpass, &result, false, None, None).await.unwrap());
+        assert_eq!(db::profiles::accept_handoffs(&pool, OWNER).await.unwrap(), 0);
+        assert_eq!(db::active_adaptive_slots(&pool, OWNER).await.unwrap()[0].generation_id, replacement);
+        assert!(tg::permitted(&pool,"new",&new).await.unwrap());
+        assert_eq!(sqlx::query_scalar::<_,Value>(telegram).fetch_one(&pool).await.unwrap(),before,"promotion and nonpass must not rewrite the original delivery");
     }).await;
 }
 
@@ -1189,7 +1246,7 @@ async fn purge_fixture(pool: &PgPool) -> PurgeFixture {
         INSTRUMENT,
         None,
         &promotion_state(active.generation_id, now),
-        &[adaptive_write(now - 60)],
+        &[profile_write(&active, now - 60)],
     )
     .await
     .unwrap()
