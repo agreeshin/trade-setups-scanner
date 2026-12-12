@@ -462,6 +462,22 @@ async fn continuous_searched_module_winner_replays_from_postgres() {
         assert_eq!(sqlx::query_as::<_,(i64,i64,i64)>("select (select count(*) from continuous_generations),
             (select count(*) from continuous_runtime_artifacts),(select count(*) from continuous_frozen_chunks)")
             .fetch_one(&pool).await.unwrap(),(1,0,0));
+
+        let owner = job.lease.owner_id.as_str();
+        let artifact_id = first_artifact_id.unwrap();
+        let archive = setups_db::study_display::original_observed(&pool,owner,job.study_id,Some(artifact_id),"UTC")
+            .await.unwrap().expect("finalized original archive remains readable");
+        assert_eq!(archive.fidelity,"native_original");
+        assert_eq!(archive.daily.iter().map(|p| (p.day_unix,p.closed_count,p.tp_count,p.sl_count,p.mean_r))
+            .collect::<Vec<_>>(),points);
+        assert!(setups_db::study_display::original_observed(&pool,"foreign-owner",job.study_id,Some(artifact_id),"UTC")
+            .await.unwrap().is_none());
+
+        // A readable archive does not yet admit this test-only module to presentation or refresh.
+        use crate::study_actual::model;
+        assert_eq!(model::original_view(&pool,job.study_id,owner).await.unwrap_err(),"winning_parameters_unavailable");
+        assert_eq!(model::original_view(&pool,job.study_id,"foreign-owner").await.unwrap_err(),"study_not_found");
+        assert_eq!(model::source(&pool,job.study_id,owner,cutoff+60).await.unwrap_err(),"winning_parameters_unavailable");
         assert!(!sqlx::query_scalar::<_,bool>("select exists(select 1 from adaptive_profile_handoffs where generation_id=$1)")
             .bind(job.generation_id).fetch_one(&pool).await.unwrap());
         assert_eq!(sqlx::query_as::<_,(i64,i64)>("select (select count(*) from study_expectancy_artifacts),(select count(*) from study_original_outcomes)")
