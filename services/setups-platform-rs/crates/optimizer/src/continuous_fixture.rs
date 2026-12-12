@@ -135,7 +135,9 @@ impl<'a> SavedFixture<'a> {
         materialize(self.spec, input, &self.candidate, self.context, limits, &control, &self.params, self.start)
     }
 
-    pub fn evaluate(&self, input: &StudyInput, replay: &ContinuousReplay<Value>, limits: &StudyLimits, cancel: &CancelToken, deadline: Instant) -> Result<Option<ContinuousEvaluation>, StudyError> {
+    pub fn evaluate(&self, input: &StudyInput, replay: &ContinuousReplay<Value>, limits: &StudyLimits,
+        cancel: &CancelToken, deadline: Instant, capture: Option<ContinuousCaptureCell>,
+    ) -> Result<Option<CapturedContinuousAnalysis>, StudyError> {
         let passes = AtomicUsize::new(0);
         let control = Control { cancel, deadline, detector_passes: &passes };
         if control.stopped() || !self.validate_frozen(input, limits, cancel)? { return Ok(None); }
@@ -165,7 +167,7 @@ impl<'a> SavedFixture<'a> {
             }
             if last != raw.last_raw_close_unix { return Err(invalid("fixture replay last raw seed mismatch")); }
         }
-        analyze(self.spec, input, replay, &self.candidate, limits, &control)
+        analyze_with_capture(self.spec, input, replay, &self.candidate, limits, &control, capture)
     }
 }
 
@@ -208,13 +210,21 @@ pub(crate) fn analyze(
     spec: &StudyRequest, input: &StudyInput, replay: &ContinuousReplay<Value>, candidate: &StudyCandidate,
     limits: &StudyLimits, control: &Control<'_>,
 ) -> Result<Option<ContinuousEvaluation>, StudyError> {
-    Ok(analyze_projected(spec, input, replay, candidate, limits, control, None, EVENT_BYTES,
+    Ok(analyze_with_capture(spec, input, replay, candidate, limits, control, None)?
+        .map(|captured| captured.evaluation))
+}
+
+fn analyze_with_capture(
+    spec: &StudyRequest, input: &StudyInput, replay: &ContinuousReplay<Value>, candidate: &StudyCandidate,
+    limits: &StudyLimits, control: &Control<'_>, capture: Option<ContinuousCaptureCell>,
+) -> Result<Option<CapturedContinuousAnalysis>, StudyError> {
+    analyze_projected(spec, input, replay, candidate, limits, control, capture, EVENT_BYTES,
         |id, event| Ok(AnalyticsSetup {
             exchange_code: id.exchange.clone(), category: id.category.clone(), symbol: id.symbol.clone(),
             open_time_unix: event["openTimeUnix"].as_i64().expect("validated fixture event"),
             close_time_unix: event["closeTimeUnix"].as_i64().expect("validated fixture event"),
             close_price: event["closePrice"].as_str().expect("validated fixture event").into(),
-        }))?.map(|captured| captured.evaluation))
+        }))
 }
 
 fn history_domain(spec: &StudyRequest) -> Result<&[Value], StudyError> {

@@ -6,7 +6,8 @@ use setups_detector::replay_test_support::CONTINUOUS_FIXTURE;
 async fn replay_saved_module(
     pool: &PgPool, job: &ChainJob, config: &ContinuousRuntimeConfig,
     cancel: &CancellationToken, allowed: &[(&str, &str)], persistence: &Persistence,
-) -> Result<(i32, core::ContinuousEvaluation), JobError> {
+    capture: Option<core::ContinuousCaptureCell>,
+) -> Result<(i32, core::CapturedContinuousAnalysis), JobError> {
     let spec: StudyRequest = serde_json::from_value(job.spec.clone())
         .map_err(|e| JobError::new("invalid_persisted_spec", e.to_string()))?;
     let pair = (job.algorithm_id.as_str(), spec.algorithm_version.as_str());
@@ -72,8 +73,8 @@ async fn replay_saved_module(
         if prefix != json!(expected_prefix) {
             return Err(core::StudyError::InvalidInput("Saved fixture prefix differs".into()));
         }
-        let Some(result) = prepared.evaluate(&input, &replay, &limits, &token, end)? else {return Ok(None);};
-        if result.evaluation.matrix != best.matrix || result.evaluation.summary.selected_setup_count != best.support.selected_setup_count {
+        let Some(result) = prepared.evaluate(&input, &replay, &limits, &token, end, capture)? else {return Ok(None);};
+        if result.evaluation.evaluation.matrix != best.matrix || result.evaluation.evaluation.summary.selected_setup_count != best.support.selected_setup_count {
             return Err(core::StudyError::InvalidInput("Saved fixture outcomes differ from frozen winner".into()));
         }
         Ok(Some(result))
@@ -151,16 +152,16 @@ async fn continuous_saved_module_uses_exact_pair_and_frozen_json() {
         })), ..Persistence::default() };
         let mut wrong = job.clone();
         wrong.spec["algorithmVersion"] = json!("0");
-        assert_eq!(replay_saved_module(&pool,&wrong,&config,&cancel,&allowed,&persistence).await.unwrap_err().code,"fixture_module_unavailable");
-        let error = replay_saved_module(&pool,&job,&config,&cancel,&allowed,&persistence).await.unwrap_err();
+        assert_eq!(replay_saved_module(&pool,&wrong,&config,&cancel,&allowed,&persistence,None).await.unwrap_err().code,"fixture_module_unavailable");
+        let error = replay_saved_module(&pool,&job,&config,&cancel,&allowed,&persistence,None).await.unwrap_err();
         assert!(error.message.contains("invalid_continuous_fixture_parameters"),"{error:?}");
         assert!(!sqlx::query_scalar::<_,bool>("select exists(select 1 from replay_batches)").fetch_one(&pool).await.unwrap());
         assert_eq!(commits.load(Ordering::SeqCst),0);
         sqlx::query("update optimization_studies set result=$2 where id=$1").bind(job.study_id).bind(&valid).execute(&pool).await.unwrap();
-        let first = replay_saved_module(&pool,&job,&config,&cancel,&allowed,&persistence).await.unwrap();
-        assert_eq!(first.1.evaluation.summary.warmup_minutes,4);
-        assert_eq!(first.1.evaluation.summary.setup_count,2);
-        assert_eq!(first.1.evaluation.summary.selected_setup_count,1);
+        let first = replay_saved_module(&pool,&job,&config,&cancel,&allowed,&persistence,None).await.unwrap();
+        assert_eq!(first.1.evaluation.evaluation.summary.warmup_minutes,4);
+        assert_eq!(first.1.evaluation.evaluation.summary.setup_count,2);
+        assert_eq!(first.1.evaluation.evaluation.summary.selected_setup_count,1);
         let stored = db::load_replay(&pool,&job,config.optimizer.max_working_bytes).await.unwrap();
         assert_eq!(stored["instruments"][0]["previousRawCloseUnix"],from-180);
         assert_eq!(stored["instruments"][0]["lastRawCloseUnix"],from+600);
@@ -179,7 +180,7 @@ async fn continuous_saved_module_uses_exact_pair_and_frozen_json() {
         assert_eq!(row.get::<Value,_>("params"),params);
         assert_eq!(row.get::<Value,_>("run_params"),params);
         assert_eq!(row.get::<Value,_>("setups"),stored["instruments"][0]["setups"]);
-        let second = replay_saved_module(&pool,&job,&config,&cancel,&allowed,&persistence).await.unwrap();
+        let second = replay_saved_module(&pool,&job,&config,&cancel,&allowed,&persistence,None).await.unwrap();
         assert_eq!(first,second);
         assert_eq!(commits.load(Ordering::SeqCst),1);
         let state = recovery::load(&pool,&job,&super::super::frozen::identity(&job)).await.unwrap();
@@ -282,18 +283,20 @@ async fn continuous_searched_module_winner_replays_from_postgres() {
         let mut wrong = valid.clone();
         wrong["best"]["params"]["history"]["minutes"] = json!(3);
         sqlx::query("update optimization_studies set result=$2 where id=$1").bind(job.study_id).bind(&wrong).execute(&pool).await.unwrap();
-        let error = replay_saved_module(&pool,&job,&config,&cancel,&allowed,&persistence).await.unwrap_err();
+        let error = replay_saved_module(&pool,&job,&config,&cancel,&allowed,&persistence,None).await.unwrap_err();
         assert!(error.message.contains("fixture winner outside search domain"),"{error:?}");
         assert!(!sqlx::query_scalar::<_,bool>("select exists(select 1 from replay_batches)").fetch_one(&pool).await.unwrap());
         assert_eq!(commits.load(Ordering::SeqCst),0);
         sqlx::query("update optimization_studies set result=$2 where id=$1").bind(job.study_id).bind(&valid).execute(&pool).await.unwrap();
 
-        let first = replay_saved_module(&pool,&job,&config,&cancel,&allowed,&persistence).await.unwrap();
-        assert_eq!(first.1.evaluation.matrix,best.matrix);
-        assert_eq!(first.1.evaluation.summary,best.support);
+        let (batch, first) = replay_saved_module(&pool,&job,&config,&cancel,&allowed,&persistence,None).await.unwrap();
+        let evaluation = first.evaluation;
+        assert_eq!(evaluation.evaluation.matrix,best.matrix);
+        assert_eq!(evaluation.evaluation.summary,best.support);
+        assert!(first.selected_daily.is_none() && first.selected_minutes.is_none());
         let expected_grid = [[1.0,0.5,0.25],[2.0,1.0,0.5],[1.5,0.5,0.0]];
         let levels = [1.0,2.0,4.0];
-        let matrix = &first.1.evaluation.matrix;
+        let matrix = &evaluation.evaluation.matrix;
         assert_eq!(matrix.len(),9);
         for (i,tp) in levels.into_iter().enumerate() {
             for (j,sl) in levels.into_iter().enumerate() {
@@ -303,10 +306,10 @@ async fn continuous_searched_module_winner_replays_from_postgres() {
             }
         }
         let prepared = core::fixture::SavedFixture::prepare(&spec,best,context).unwrap();
-        let selected = prepared.evaluate_gate(&first.1,expected_mean).unwrap().expect("mean gate accepts equality");
+        let selected = prepared.evaluate_gate(&evaluation,expected_mean).unwrap().expect("mean gate accepts equality");
         assert_eq!((selected.tp_pct,selected.sl_pct),(4.0,1.0));
         assert_eq!((selected.raw_r,selected.mean_r,selected.robust_score),(1.5,expected_mean,1.25));
-        assert!(prepared.evaluate_gate(&first.1,expected_mean.next_up()).unwrap().is_none());
+        assert!(prepared.evaluate_gate(&evaluation,expected_mean.next_up()).unwrap().is_none());
         let stored = db::load_replay(&pool,&job,config.optimizer.max_working_bytes).await.unwrap();
         assert_eq!(stored["fromUnix"],spec.from_unix);
         assert_eq!(stored["toUnix"],spec.to_unix);
@@ -317,17 +320,46 @@ async fn continuous_searched_module_winner_replays_from_postgres() {
         assert_eq!(stored["frozenPrefix"]["toOpenUnix"],end);
         assert_eq!(stored["instruments"][0]["lastRawCloseUnix"],signal_open+660);
         let row = sqlx::query("select b.algorithm_id,b.algorithm_version,b.params,r.algorithm_id run_algorithm_id,r.algorithm_version run_algorithm_version,r.params run_params,r.setups from replay_batches b join replay_runs r on r.batch_id=b.id where b.id=$1")
-            .bind(first.0).fetch_one(&pool).await.unwrap();
+            .bind(batch).fetch_one(&pool).await.unwrap();
         for column in ["algorithm_id", "run_algorithm_id"] { assert_eq!(row.get::<String,_>(column),algorithm); }
         for column in ["algorithm_version", "run_algorithm_version"] { assert_eq!(row.get::<String,_>(column),version); }
         for column in ["params", "run_params"] { assert_eq!(row.get::<Value,_>(column),params); }
         assert_eq!(row.get::<Value,_>("setups"),stored["instruments"][0]["setups"]);
-        assert_eq!(replay_saved_module(&pool,&job,&config,&cancel,&allowed,&persistence).await.unwrap(),first);
+        let capture = core::ContinuousCaptureCell { tp_pct: selected.tp_pct, sl_pct: selected.sl_pct };
+        let (read_batch, captured) = replay_saved_module(&pool,&job,&config,&cancel,&allowed,&persistence,Some(capture)).await.unwrap();
+        assert_eq!(read_batch,batch);
+        assert_eq!(captured.evaluation,evaluation);
+        let daily = captured.selected_daily.unwrap();
+        let minutes = captured.selected_minutes.unwrap();
+        assert_eq!((daily.tp_pct,daily.sl_pct),(4.0,1.0));
+        assert_eq!((minutes.tp_pct,minutes.sl_pct),(4.0,1.0));
+        assert_eq!(minutes.version,core::CONTINUOUS_SELECTED_MINUTES_VERSION);
+        assert_eq!(minutes.evaluator,core::CONTINUOUS_SELECTED_MINUTES_EVALUATOR);
+        let closes = [signal_open+360,signal_open+660];
+        assert_eq!(minutes.points,[
+            core::ContinuousSelectedMinute { signal_close_unix: closes[0], sum_r: 4.0, closed_count: 1, tp_count: 1, sl_count: 0 },
+            core::ContinuousSelectedMinute { signal_close_unix: closes[1], sum_r: -1.0, closed_count: 1, tp_count: 0, sl_count: 1 },
+        ]);
+        let days = closes.map(|close| close.div_euclid(86_400)*86_400);
+        let points: Vec<_> = daily.points.iter().map(|p| {
+            (p.day_start_unix,p.row_count,p.tp_count,p.sl_count,p.mean_r)
+        }).collect();
+        if days[0] == days[1] {
+            assert_eq!(points,[(days[0],2,1,1,Some(1.5))]);
+        } else {
+            assert_eq!(points,[(days[0],1,1,0,Some(4.0)),(days[1],1,0,1,Some(-1.0))]);
+        }
+        let sum_r: f64 = minutes.points.iter().map(|p| p.sum_r).sum();
+        let closed: u64 = minutes.points.iter().map(|p| p.closed_count).sum();
+        assert_eq!(sum_r,3.0);
+        assert_eq!(sum_r/closed as f64,selected.raw_r);
         assert_eq!(commits.load(Ordering::SeqCst),1);
         let state = recovery::load(&pool,&job,&identity).await.unwrap();
         assert!(state.replay_committed && state.snapshot_committed && state.gate.is_none());
         assert!(!sqlx::query_scalar::<_,bool>("select exists(select 1 from adaptive_profile_handoffs where generation_id=$1)")
             .bind(job.generation_id).fetch_one(&pool).await.unwrap());
+        assert!(!sqlx::query_scalar::<_,bool>("select exists(select 1 from study_expectancy_artifacts)")
+            .fetch_one(&pool).await.unwrap());
         assert_eq!(state.search_result.unwrap(),valid);
         assert_eq!(sqlx::query_scalar::<_,Value>("select spec from optimization_studies where id=$1").bind(job.study_id).fetch_one(&pool).await.unwrap(),job.spec);
         assert_eq!(sqlx::query_as::<_,(i64,i64)>("select (select count(*) from replay_batches),(select count(*) from replay_runs)")
