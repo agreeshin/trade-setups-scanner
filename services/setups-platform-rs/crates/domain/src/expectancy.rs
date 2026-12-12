@@ -385,6 +385,19 @@ fn validate_source(source: &ExpectancySource) -> Result<(i64, f64), ExpectancyEr
     validate_source_scope(source, false)
 }
 
+// The manual archive includes the outcome horizon after the last signal.
+// This presentation-only source must never authorize a live forecast.
+fn numeric_manual_tail(source: &ExpectancySource) -> bool {
+    let p = &source.provenance;
+    source.forecast.is_none()
+        && p.observation_cutoff > p.to_unix
+        && source.generation_id.is_none()
+        && source.profile_id.is_none()
+        && source.derived_snapshot_id.starts_with("current-manual-")
+        && crate::parameter_metadata::numeric_parameters(&p.algorithm_id)
+            .is_some_and(|params| params.version == p.algorithm_version)
+}
+
 fn validate_source_scope(source: &ExpectancySource, native_manual_original: bool) -> Result<(i64, f64), ExpectancyError> {
     if native_manual_original {
         if source.provenance.algorithm_id != crate::resistance::RESISTANCE_SHORT_ALGORITHM_ID
@@ -402,6 +415,11 @@ fn validate_source_scope(source: &ExpectancySource, native_manual_original: bool
         recipe.validate_for_study().map_err(|_| ExpectancyError::InvalidForecast)?;
         utc_date(source.provenance.observation_cutoff)?;
         if source.provenance.observation_cutoff < source.provenance.from_unix { return Err(ExpectancyError::InvalidSource); }
+    } else if !native_manual_original && source.provenance.observation_cutoff > source.provenance.to_unix {
+        if !numeric_manual_tail(source) {
+            return Err(ExpectancyError::InvalidSource);
+        }
+        utc_date(source.provenance.observation_cutoff)?;
     }
     let p = &source.provenance;
     let duration = p
@@ -440,7 +458,6 @@ fn validate_source_scope(source: &ExpectancySource, native_manual_original: bool
         || a.time_shift_minutes < 0
         || a.horizon_minutes <= 0
         || a.cluster_gap_minutes.is_some_and(|gap| gap <= 0)
-        || (!native_manual_original && source.forecast.is_none() && p.observation_cutoff > p.to_unix)
     {
         return Err(ExpectancyError::InvalidSource);
     }
@@ -838,7 +855,9 @@ impl ExpectancyArtifact {
         &self,
         raw_signal_at_unix: i64,
     ) -> Result<MetricAvailability<f64>, ExpectancyError> {
-        if self.native_manual_original { return Err(ExpectancyError::InvalidSource); }
+        if self.native_manual_original || numeric_manual_tail(&self.source) {
+            return Err(ExpectancyError::InvalidSource);
+        }
         self.validate()?;
         if let Some(recipe) = self.source.forecast {
             if raw_signal_at_unix < self.source.provenance.observation_cutoff { return Err(ExpectancyError::InvalidForecast); }
@@ -937,6 +956,30 @@ mod tests {
     }
     fn close(a: f64, b: f64) {
         assert!((a - b).abs() < 1e-12, "{a} != {b}");
+    }
+
+    #[test]
+    fn numeric_manual_tail_is_read_only_and_excludes_generation_sources() {
+        let (mut input, _) = fixture();
+        let source = &mut input.source;
+        source.provenance.algorithm_id = crate::SPIKE_ALGORITHM_ID.into();
+        source.provenance.algorithm_version = crate::SPIKE_ALGORITHM_VERSION.into();
+        source.forecast = None;
+        source.generation_id = None;
+        source.profile_id = None;
+        source.provenance.observation_cutoff = source.provenance.to_unix + 60;
+        assert_eq!(build_expectancy_artifact(input.clone()), Err(ExpectancyError::InvalidSource));
+        input.source.derived_snapshot_id = "current-manual-fixture".into();
+        let artifact = build_expectancy_artifact(input.clone()).unwrap();
+        artifact.validate().unwrap();
+        assert_eq!(artifact.source, input.source);
+        assert_eq!(artifact.forecast_at_raw_signal(input.source.provenance.observation_cutoff),
+            Err(ExpectancyError::InvalidSource));
+        input.source.generation_id = Some("generation".into());
+        assert_eq!(build_expectancy_artifact(input.clone()), Err(ExpectancyError::InvalidSource));
+        input.source.generation_id = None;
+        input.source.profile_id = Some("profile".into());
+        assert_eq!(build_expectancy_artifact(input), Err(ExpectancyError::InvalidSource));
     }
 
     #[test]
