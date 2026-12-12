@@ -240,14 +240,15 @@ pub fn capture_resistance_manual_original(
     pair: RobustCell,
 ) -> Result<ResistanceManualOriginal> {
     capture_resistance_original_with_budget(input, plan, options, spec, objective, limits,
-        cancel, result, pair, limits.detector.max_output_bytes.min(limits.detector.max_working_bytes))
+        cancel, result, pair, limits.detector.max_output_bytes.min(limits.detector.max_working_bytes),
+        SetupReservation::Manual)
         .map(|(original, _)| original)
 }
 
 // The common CLOSE kernel stays unchanged; Continuous supplies its own bounded
 // sidecar/provenance, never inserts this internal Manual carrier into its winner.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn capture_resistance_original_with_budget(
+pub(in super::super) fn capture_resistance_original_with_budget(
     input: &ResistanceStudyInput,
     plan: &ResistanceBatchPlan,
     options: &ResistanceBatchOptions,
@@ -258,6 +259,7 @@ pub(crate) fn capture_resistance_original_with_budget(
     result: ResistanceResearchResult,
     pair: RobustCell,
     max_bytes: usize,
+    reservation: SetupReservation,
 ) -> Result<(ResistanceManualOriginal, ResistanceResearchProgress)> {
     if result.scores.len() != 1 || result.detector.candidates.len() != 1 {
         return Err(request(
@@ -314,7 +316,7 @@ pub(crate) fn capture_resistance_original_with_budget(
         .detector
         .max_working_bytes
         .saturating_sub(capture.max_bytes);
-    let repeated = evaluate_research_impl(
+    let repeated = evaluate_research_with_output_budget_impl(
         input,
         plan,
         &candidates,
@@ -326,6 +328,8 @@ pub(crate) fn capture_resistance_original_with_budget(
         None,
         Some(result.detector),
         Some(&mut capture),
+        reservation,
+        None,
         &mut |_| {},
     )?;
     if repeated.scores[0].matrix[0] != expected {

@@ -198,6 +198,170 @@ fn resistance_research_binds_analytics_candles_and_spec_without_reinterpreting_d
 }
 
 #[test]
+fn manual_short_first_touch_matches_scalar_grid_and_original() {
+    use setups_analytics::AnalyticsSetup;
+    let setup = AnalyticsSetup {
+        exchange_code: "test".into(),
+        category: "linear".into(),
+        symbol: "TEST".into(),
+        open_time_unix: 60,
+        close_time_unix: 120,
+        close_price: "100".into(),
+    };
+    let bar = |t, spread: f64| OhlcCandle {
+        open_time_unix: t,
+        open: 100.,
+        close: 100.,
+        high: 100. + spread,
+        low: 100. - spread,
+    };
+    let levels = (1..=9).map(f64::from).collect::<Vec<_>>();
+    for (second, horizon, cutoff) in [(180, 2, 240), (240, 2, 300), (180, 1, 240), (180, 3, 240)] {
+        for (high, low) in [(110., 90.), (105., 98.), (100., 95.), (100., 100.)] {
+            let candles = [
+                bar(60, 20.),
+                OhlcCandle {
+                    high,
+                    low,
+                    ..bar(120, 0.)
+                },
+                bar(second, 6.),
+            ];
+            let cancel = CancelToken::new();
+            let prefix = observed_prefix(&candles, 60, horizon, cutoff, &cancel, 0, None).unwrap();
+            let mut visits = 0;
+            for axis in [&levels[..], &levels[4..5]] {
+                let mut hits = ShortTouches::new(
+                    100.,
+                    &ResistanceResearchSpec {
+                        tp_levels: axis.to_vec(),
+                        sl_levels: axis.to_vec(),
+                        ..spec()
+                    },
+                );
+                let observed = observed_prefix(
+                    &candles,
+                    60,
+                    horizon,
+                    cutoff,
+                    &cancel,
+                    0,
+                    Some((&mut hits, &mut visits, 4)),
+                )
+                .unwrap();
+                for i in 0..axis.len() {
+                    for j in 0..axis.len() {
+                        let expected = evaluate_limit(EvaluateLimitOptions {
+                            candles: &candles[..prefix.end_index],
+                            setup: &setup,
+                            direction: TradeDirection::Short,
+                            tp_pct: axis[i],
+                            sl_pct: axis[j],
+                            time_shift_minutes: 0,
+                            horizon_minutes: horizon,
+                        });
+                        let actual = hits.outcome(i * axis.len() + j);
+                        if actual.0 == LimitStatus::Unclosed {
+                            assert_eq!(
+                                (observed.gap, observed.expired),
+                                (prefix.gap, prefix.expired)
+                            );
+                        }
+                        assert_eq!(actual, (expected.status, expected.close_time_unix));
+                    }
+                }
+            }
+            let scans = if high == 110. || horizon == 1 {
+                2
+            } else if high == 105. || low == 95. {
+                3
+            } else {
+                4
+            };
+            assert_eq!(visits, scans);
+        }
+    }
+}
+
+#[test]
+fn manual_short_scan_charges_gap_and_respects_remaining_budget_and_cancel() {
+    let candles = analytics_input().instruments.remove(0).candles;
+    let cancel = CancelToken::new();
+    let mut used = 0;
+    let mut hits = ShortTouches::new(100., &spec());
+    let mut scan = |limit| {
+        observed_prefix(
+            &candles[3..],
+            60,
+            10,
+            600,
+            &cancel,
+            0,
+            Some((&mut hits, &mut used, limit)),
+        )
+    };
+    assert!(scan(1).unwrap().gap);
+    assert!(matches!(
+        scan(1),
+        Err(ResistanceEvaluationError::ResourceLimit {
+            resource: "reserved_candle_visits",
+            requested: 2,
+            limit: 1,
+        })
+    ));
+    cancel.cancel();
+    assert!(matches!(
+        scan(2),
+        Err(ResistanceEvaluationError::Cancelled { .. })
+    ));
+    assert_eq!(used, 1);
+}
+
+#[test]
+fn research_reserves_full_grid_and_cutoff_before_scanning_short_prefix() {
+    let input = analytics_input();
+    let options = options(ResistanceBootstrap::IndependentReplay {
+        emission_floor: 2820,
+    });
+    let mut spec = spec();
+    spec.tp_levels = (1..=9).map(f64::from).collect();
+    spec.sl_levels = spec.tp_levels.clone();
+    let objective = ResistanceResearchObjective {
+        observation_cutoff: Some(input.instruments[0].source.observation_cutoff),
+        ..Default::default()
+    };
+    // At most five minutes remain, but the reservation charges all ten.
+    let limits = ResistanceResearchLimits {
+        max_reserved_candle_visits: 819,
+        ..Default::default()
+    };
+    let mut evaluated = 0;
+    let result = evaluate_research_impl(
+        &input,
+        &plan(),
+        &candidates(),
+        &options,
+        &spec,
+        &objective,
+        &limits,
+        &CancelToken::new(),
+        None,
+        None,
+        None,
+        &mut |p| evaluated = p.outcome_evaluations,
+    );
+    assert!(matches!(
+        result,
+        Err(ResistanceEvaluationError::ResourceLimit {
+            resource: "reserved_candle_visits",
+            requested: 820,
+            limit: 819,
+        })
+    ));
+    assert_eq!(evaluated, 0);
+}
+
+#[test]
 fn resistance_research_caps_cancellation_and_invalid_causal_maturity_are_explicit() {
     let input = analytics_input();
     let spec = spec();

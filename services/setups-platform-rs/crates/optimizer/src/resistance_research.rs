@@ -16,7 +16,7 @@ use forecast::NativeForecastMatrix;
 
 #[path = "resistance_manual_original.rs"]
 mod original;
-pub(crate) use original::capture_resistance_original_with_budget;
+pub(super) use original::capture_resistance_original_with_budget;
 pub use original::*;
 
 /// Fixed per research, never a searched coordinate. None retains legacy trend
@@ -121,7 +121,7 @@ pub struct ResistanceResearchSpec {
 pub struct ResistanceResearchLimits {
     pub detector: ResistanceBatchLimits,
     pub max_matrix_updates: u64,
-    /// Conservative scanner reservation, not a measured visit counter.
+    /// Manual counts shared scan visits; other paths reserve the full horizon.
     pub max_reserved_candle_visits: u64,
     /// Calendar-cell reservations for trend, accumulator cells for probability.
     /// Not a measured solver instruction counter.
@@ -232,6 +232,58 @@ struct ObservedPrefix {
     gap: bool,
     expired: bool,
 }
+
+struct ShortTouches {
+    tp: Vec<(f64, Option<i64>)>,
+    sl: Vec<(f64, Option<i64>)>,
+}
+
+impl ShortTouches {
+    fn new(entry: f64, spec: &ResistanceResearchSpec) -> Self {
+        use setups_analytics::trade_levels;
+        Self {
+            tp: spec
+                .tp_levels
+                .iter()
+                .map(|&x| (trade_levels(entry, x, 0., TradeDirection::Short).0, None))
+                .collect(),
+            sl: spec
+                .sl_levels
+                .iter()
+                .map(|&x| (trade_levels(entry, 0., x, TradeDirection::Short).1, None))
+                .collect(),
+        }
+    }
+
+    fn observe(&mut self, bar: &setups_analytics::OhlcCandle) -> bool {
+        for (price, time) in &mut self.tp {
+            if bar.low <= *price {
+                time.get_or_insert(bar.open_time_unix);
+            }
+        }
+        for (price, time) in &mut self.sl {
+            if bar.high >= *price {
+                time.get_or_insert(bar.open_time_unix);
+            }
+        }
+        // Only after both sides: simultaneous hits must resolve to SL.
+        self.tp.iter().all(|x| x.1.is_some()) || self.sl.iter().all(|x| x.1.is_some())
+    }
+
+    fn outcome(&self, index: usize) -> (LimitStatus, Option<i64>) {
+        match (
+            self.tp[index / self.sl.len()].1,
+            self.sl[index % self.sl.len()].1,
+        ) {
+            (None, None) => (LimitStatus::Unclosed, None),
+            (Some(t), Some(s)) if s <= t => (LimitStatus::Sl, Some(s)),
+            (Some(t), _) => (LimitStatus::Tp, Some(t)),
+            (None, Some(s)) => (LimitStatus::Sl, Some(s)),
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn observed_prefix(
     candles: &[setups_analytics::OhlcCandle],
     entry_open: i64,
@@ -239,14 +291,19 @@ fn observed_prefix(
     cutoff: i64,
     cancel: &CancelToken,
     steps: u64,
+    mut shared: Option<(&mut ShortTouches, &mut u64, u64)>,
 ) -> Result<ObservedPrefix> {
     let mut expected = entry_open + 60;
     let end = expected + horizon * 60;
     let mut index = candles.partition_point(|bar| bar.open_time_unix < expected);
     let mut gap = false;
     while index < candles.len() && expected < end {
-        if index % 128 == 0 {
+        if index % 128 == 0 || expected == entry_open + 60 {
             cancelled(cancel, steps)?;
+        }
+        if let Some((_, used, limit)) = &mut shared {
+            cap("reserved_candle_visits", **used as u128 + 1, *limit as u128)?;
+            **used += 1;
         }
         if candles[index].open_time_unix != expected {
             gap = true;
@@ -254,6 +311,15 @@ fn observed_prefix(
         }
         expected += 60;
         index += 1;
+        if let Some((hits, _, _)) = &mut shared {
+            if hits.observe(&candles[index - 1]) {
+                return Ok(ObservedPrefix {
+                    end_index: index,
+                    gap: false,
+                    expired: expected >= end,
+                });
+            }
+        }
     }
     if expected < end && expected + 60 <= cutoff {
         gap = true;
@@ -704,7 +770,7 @@ fn evaluate_research_with_output_budget_impl(
                     limits.max_matrix_updates as u128,
                 )?;
                 state.matrix_updates = next;
-                let Some((entry, _)) =
+                let Some((entry, entry_candle)) =
                     resolve_entry(&data.candles, setup, spec.analytics.time_shift_minutes)
                 else {
                     daily.record_setup(setup.close_time_unix)?;
@@ -744,28 +810,42 @@ fn evaluate_research_with_output_budget_impl(
                 if let Some(capture) = original.as_deref_mut() {
                     capture.row(setup.close_time_unix)?;
                 }
-                let visits = (data.candles.len() as u64)
-                    .min(spec.horizon_minutes as u64)
-                    .checked_mul(cells as u64 + u64::from(objective.observation_cutoff.is_some()))
-                    .ok_or_else(|| request("scanner budget overflow"))?;
-                let reserved = state
-                    .reserved_candle_visits
-                    .checked_add(visits)
-                    .ok_or_else(|| request("scanner counter overflow"))?;
-                cap(
-                    "reserved_candle_visits",
-                    reserved as u128,
-                    limits.max_reserved_candle_visits as u128,
-                )?;
-                state.reserved_candle_visits = reserved;
+                let mut hits = (matches!(reservation, SetupReservation::Manual)
+                    && objective.observation_cutoff.is_some())
+                .then(|| ShortTouches::new(entry, spec));
+                if hits.is_none() {
+                    let visits = (data.candles.len() as u64)
+                        .min(spec.horizon_minutes as u64)
+                        .checked_mul(
+                            cells as u64 + u64::from(objective.observation_cutoff.is_some()),
+                        )
+                        .ok_or_else(|| request("scanner budget overflow"))?;
+                    let reserved = state
+                        .reserved_candle_visits
+                        .checked_add(visits)
+                        .ok_or_else(|| request("scanner counter overflow"))?;
+                    cap(
+                        "reserved_candle_visits",
+                        reserved as u128,
+                        limits.max_reserved_candle_visits as u128,
+                    )?;
+                    state.reserved_candle_visits = reserved;
+                }
                 let observation = if let Some(cutoff) = objective.observation_cutoff {
                     Some(observed_prefix(
                         &data.candles,
-                        setup.open_time_unix + spec.analytics.time_shift_minutes * 60,
+                        entry_candle.open_time_unix,
                         spec.horizon_minutes,
                         cutoff,
                         cancel,
                         state.detector.core_steps,
+                        hits.as_mut().map(|h| {
+                            (
+                                h,
+                                &mut state.reserved_candle_visits,
+                                limits.max_reserved_candle_visits,
+                            )
+                        }),
                     )?)
                 } else {
                     None
@@ -777,17 +857,22 @@ fn evaluate_research_with_output_budget_impl(
                     });
                 for (index, cell) in matrix.iter_mut().enumerate() {
                     cancelled(cancel, state.detector.core_steps)?;
-                    let outcome = evaluate_limit(EvaluateLimitOptions {
-                        candles,
-                        setup,
-                        direction: TradeDirection::Short,
-                        tp_pct: cell.tp_pct,
-                        sl_pct: cell.sl_pct,
-                        time_shift_minutes: spec.analytics.time_shift_minutes,
-                        horizon_minutes: spec.horizon_minutes,
-                    });
+                    let (status, close_time) = if let Some(hits) = &hits {
+                        hits.outcome(index)
+                    } else {
+                        let outcome = evaluate_limit(EvaluateLimitOptions {
+                            candles,
+                            setup,
+                            direction: TradeDirection::Short,
+                            tp_pct: cell.tp_pct,
+                            sl_pct: cell.sl_pct,
+                            time_shift_minutes: spec.analytics.time_shift_minutes,
+                            horizon_minutes: spec.horizon_minutes,
+                        });
+                        (outcome.status, outcome.close_time_unix)
+                    };
                     state.outcome_evaluations += 1;
-                    match outcome.status {
+                    match status {
                         LimitStatus::Tp => cell.tp_count += 1,
                         LimitStatus::Sl => cell.sl_count += 1,
                         LimitStatus::Unclosed => {
@@ -808,12 +893,11 @@ fn evaluate_research_with_output_budget_impl(
                         LimitStatus::NoData => cell.no_data_count += 1,
                         LimitStatus::PriceChangeFiltered => cell.price_change_filtered_count += 1,
                     }
-                    if matches!(outcome.status, LimitStatus::Tp | LimitStatus::Sl) {
+                    if matches!(status, LimitStatus::Tp | LimitStatus::Sl) {
                         if let Some(capture) = original.as_deref_mut() {
-                            capture.closed(setup.close_time_unix, outcome.status)?;
+                            capture.closed(setup.close_time_unix, status)?;
                         }
-                        let available_at = outcome
-                            .close_time_unix
+                        let available_at = close_time
                             .and_then(|at| at.checked_add(60))
                             .ok_or_else(|| {
                                 request("closed outcome lacks candle availability time")
@@ -823,7 +907,7 @@ fn evaluate_research_with_output_budget_impl(
                             day,
                             setup.close_time_unix,
                             available_at,
-                            outcome.status,
+                            status,
                             cell.tp_pct / cell.sl_pct,
                         )?;
                     }
