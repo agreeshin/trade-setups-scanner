@@ -78,6 +78,63 @@ fn manual_setup_reservation_fits_four_slot_budget_with_or_without_diagnostics() 
 }
 
 #[test]
+fn manual_short_grid_and_original_share_exact_visit_budget() {
+    let input = analytics_input();
+    let mut spec = spec();
+    spec.max_trials = 1;
+    spec.objective.observation_cutoff = Some(3120);
+    spec.research.tp_levels = (1..=9).map(|i| f64::from(i) / 10.0).collect();
+    spec.research.sl_levels = spec.research.tp_levels.clone();
+    let run = |budget| {
+        let mut limits = ResistanceStudyLimits::default();
+        limits.research.max_reserved_candle_visits = budget;
+        let mut evaluator = ResistanceManualStudyEvaluator {
+            input: &input,
+            limits: &limits.research,
+            archives: ResistanceOperationArchives::new(&std::env::temp_dir(), Default::default())
+                .unwrap(),
+            output_budget_failure: None,
+        };
+        let result = run_resistance_study_with_evaluator(
+            &spec,
+            &input,
+            &limits,
+            &CancelToken::new(),
+            None,
+            None,
+            || 1000,
+            &mut evaluator,
+            |_| {},
+        );
+        evaluator.archives.close().unwrap();
+        result
+    };
+    // Minute 46 closes at the emission floor (47). Entries 46..50 each need one bar.
+    let best = finished(run(10).unwrap()).best.unwrap();
+    assert_eq!(best.matrix.len(), 81);
+    assert!(best.matrix.iter().all(|cell| cell.closed_count == 5));
+    assert_eq!(
+        best.original
+            .unwrap()
+            .minutes
+            .iter()
+            .map(|m| m.closed_count)
+            .sum::<u64>(),
+        5
+    );
+    assert!(matches!(
+        run(9),
+        Err(ResistanceStudyError::Evaluation(
+            ResistanceEvaluationError::ResourceLimit {
+                resource: "reserved_candle_visits",
+                requested: 5,
+                limit: 4,
+            }
+        ))
+    ));
+}
+
+#[test]
 fn manual_output_budget_sidecar_is_optional_and_checkpoint_neutral() {
     fn budget_error(error: ResistanceStudyError) -> (&'static str, u128, u128) {
         match error {
@@ -2474,7 +2531,8 @@ fn post_chain_native_raw_effective_counts_matrix_and_robust_winner_match_all_obj
                 &CancelToken::new(),
                 damaged,
                 original.selection,
-                1024 * 1024
+                1024 * 1024,
+                SetupReservation::Standard,
             )
             .is_err(),
             "capture must compare the complete cell, not merely TP/SL counts"
