@@ -69,9 +69,15 @@ mod tests {
             drop_slot.result["recommendation"]["provenance"]["algorithmId"] = json!(drop_params.algorithm_id());
             drop_slot.result["recommendation"]["provenance"]["algorithmVersion"] = json!(drop_params.algorithm_version());
             assert_eq!(LiveProfile::parse(&drop_slot).unwrap().params, drop_params);
+            let mut wrong_spec = drop_slot.clone();
+            wrong_spec.spec["algorithmId"] = slot.spec["algorithmId"].clone();
+            assert!(LiveProfile::parse(&wrong_spec).is_err(), "spec must match the slot even when versions coincide");
             let mut wrong_id = drop_slot.clone();
             wrong_id.params = slot.params.clone();
             assert!(LiveProfile::parse(&wrong_id).is_err(), "wrong parameter family must fail");
+            let mut mixed = drop_slot.clone();
+            mixed.params["priceGrowthPct"] = slot.params["priceGrowthPct"].clone();
+            assert!(LiveProfile::parse(&mixed).is_err(), "mixed parameter families must fail");
             drop_slot.spec["algorithmVersion"] = json!("unsupported");
             drop_slot.result["recommendation"]["provenance"]["algorithmVersion"] = json!("unsupported");
             assert!(LiveProfile::parse(&drop_slot).is_err(), "matching but unregistered versions must fail");
@@ -93,9 +99,20 @@ pub(super) struct LiveProfile {
 }
 impl LiveProfile {
     pub fn parse(slot:&ActiveAdaptiveSlot)->Result<Self,WorkerError> {
-        let params:AlgorithmParams=serde_json::from_value(slot.params.clone())?;
-        let snapshot:AdaptiveRecommendationSnapshot=serde_json::from_value(slot.result.get("recommendation").cloned().ok_or_else(||invalid("missing result.recommendation"))?)?;
         let spec:StudyRequest=serde_json::from_value(slot.spec.clone())?;
+        let numeric = algorithm_registration(&slot.algorithm_id)
+            .filter(|entry| entry.identity.algorithm_id == spec.algorithm_id
+                && entry.identity.version == spec.algorithm_version
+                && matches!(entry.adaptive, AdaptiveLivePath::Numeric))
+            .and_then(|entry| entry.numeric)
+            .filter(|numeric| numeric.version == spec.algorithm_version)
+            .ok_or_else(|| invalid("accepted profile algorithm mismatch"))?;
+        let params = (numeric.decode)(slot.params.clone())?;
+        // Serde also accepts positional arrays and ignores fields from another family.
+        if serde_json::to_value(&params)? != slot.params {
+            return Err(invalid("invalid winning parameter shape"));
+        }
+        let snapshot:AdaptiveRecommendationSnapshot=serde_json::from_value(slot.result.get("recommendation").cloned().ok_or_else(||invalid("missing result.recommendation"))?)?;
         let forecast=spec.forecast;
         let effective_bend=match forecast {
             None=>spec.trend_bend_days,
@@ -105,9 +122,6 @@ impl LiveProfile {
         };
         let expected:BTreeSet<_>=spec.instruments.iter().cloned().collect();
         if params.algorithm_id()!=slot.algorithm_id
-            || !algorithm_registration(&slot.algorithm_id).is_some_and(|entry|
-                matches!(entry.adaptive, AdaptiveLivePath::Numeric)
-                    && entry.numeric.is_some_and(|registration| registration.version == spec.algorithm_version))
             || snapshot.provenance.algorithm_id!=slot.algorithm_id || snapshot.provenance.algorithm_version!=spec.algorithm_version
             || snapshot.provenance.from_unix!=spec.from_unix || snapshot.provenance.to_unix!=spec.to_unix
             || snapshot.provenance.seed!=spec.seed
