@@ -289,9 +289,6 @@ async fn save_live_permission(State(state):State<Arc<ContinuousState>>,headers:H
     if let Err(error)=guard_auth(&state.auth,&headers,true) {return error;}
     if !research_algorithm(&id) {return response(StatusCode::BAD_REQUEST,json!({"error":"invalid_algorithm_id"}));}
     let Ok(request)=serde_json::from_str::<LivePermissionRequest>(&body) else {return response(StatusCode::BAD_REQUEST,json!({"error":"invalid_live_permission"}));};
-    if id==setups_domain::resistance::RESISTANCE_SHORT_ALGORITHM_ID && request.enabled && !db::profiles::native_activation::AUTHORITY_CUT_READY {
-        return response(StatusCode::CONFLICT,json!({"error":"native_activation_authority_cut_closed"}));
-    }
     match db::profiles::set_permission(&state.pool,ADMIN_OWNER,&id,request.enabled).await {
         Ok(db::profiles::PermissionOutcome::Saved)=>response(StatusCode::OK,json!({"algorithmId":id,"enabled":request.enabled})),
         Ok(db::profiles::PermissionOutcome::Conflict(code))=>response(StatusCode::CONFLICT,json!({"error":code})),

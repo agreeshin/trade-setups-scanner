@@ -1,6 +1,6 @@
 use super::*;
 use futures::FutureExt;
-use setups_domain::SPIKE_ALGORITHM_ID;
+use setups_domain::{SPIKE_ALGORITHM_ID, SPIKE_DROP_ALGORITHM_ID};
 use setups_domain::resistance::{RESISTANCE_SHORT_ALGORITHM_ID, RESISTANCE_SHORT_ALGORITHM_VERSION};
 
 const KEY: &str = "native-http-admission-fixture";
@@ -87,13 +87,19 @@ async fn native_http_admission_auth_version_unknown_and_validation_precede_datab
             .body(Body::from(body.to_string())).unwrap()).await.unwrap();
         assert_eq!(response.status(),StatusCode::BAD_REQUEST,"{method} {path}");
     }
-    let response=app.clone().oneshot(Request::builder().method("PUT").uri("/v1/adaptive-live/resistance_short/permission")
-        .header("x-api-key",KEY).header("content-type","application/json")
-        .body(Body::from(json!({"enabled":true}).to_string())).unwrap()).await.unwrap();
-    assert_eq!(response.status(),StatusCode::CONFLICT);
-    let bytes=axum::body::to_bytes(response.into_body(),4096).await.unwrap();
-    assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap()["error"],"native_activation_authority_cut_closed");
     pool.close().await;
+    for (id, body, status, error) in [
+        ("unknown", json!({}), StatusCode::BAD_REQUEST, "invalid_algorithm_id"),
+        (RESISTANCE_SHORT_ALGORITHM_ID, json!({"enabled":true,"extra":1}), StatusCode::BAD_REQUEST, "invalid_live_permission"),
+        (RESISTANCE_SHORT_ALGORITHM_ID, json!({"enabled":true}), StatusCode::CONFLICT, "native_activation_authority_cut_closed"),
+    ] {
+        let response=app.clone().oneshot(Request::builder().method("PUT").uri(format!("/v1/adaptive-live/{id}/permission"))
+            .header("x-api-key",KEY).header("content-type","application/json")
+            .body(Body::from(body.to_string())).unwrap()).await.unwrap();
+        assert_eq!(response.status(),status);
+        let bytes=axum::body::to_bytes(response.into_body(),4096).await.unwrap();
+        assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap()["error"],error);
+    }
 }
 
 #[tokio::test]
@@ -319,6 +325,23 @@ async fn native_http_admission_genuine_http_typed_queue_draft_and_continuous_rou
         assert_eq!(status,StatusCode::OK);assert_eq!(permission["enabled"],false);
         let (status,permission)=send(reqwest::Method::PUT,"/v1/adaptive-live/resistance_short/permission",Some(json!({"enabled":true})),None).await;
         assert_eq!(status,StatusCode::CONFLICT);assert_eq!(permission["error"],"native_activation_authority_cut_closed");
+        for (id, enabled, expected) in [
+            (SPIKE_ALGORITHM_ID, true, [true, false]),
+            (SPIKE_DROP_ALGORITHM_ID, true, [true, true]),
+            (SPIKE_ALGORITHM_ID, false, [false, true]),
+            (SPIKE_DROP_ALGORITHM_ID, false, [false, false]),
+        ] {
+            let path=format!("/v1/adaptive-live/{id}/permission");
+            let (status,saved)=send(reqwest::Method::PUT,&path,Some(json!({"enabled":enabled})),None).await;
+            assert_eq!(status,StatusCode::OK,"{saved}");
+            assert_eq!(saved,json!({"algorithmId":id,"enabled":enabled}));
+            for (algorithm,allowed) in [SPIKE_ALGORITHM_ID,SPIKE_DROP_ALGORITHM_ID].into_iter().zip(expected) {
+                let path=format!("/v1/adaptive-live/{algorithm}/permission");
+                let (status,permission)=send(reqwest::Method::GET,&path,None,None).await;
+                assert_eq!(status,StatusCode::OK);
+                assert_eq!(permission,json!({"algorithmId":algorithm,"enabled":allowed}));
+            }
+        }
         let (status,denied)=send(reqwest::Method::PUT,"/v1/adaptive-live/unknown/permission",Some(json!({"enabled":true})),None).await;
         assert_eq!(status,StatusCode::BAD_REQUEST);assert_eq!(denied["error"],"invalid_algorithm_id");
         let (status,denied)=send(reqwest::Method::PUT,"/v1/algorithms/resistance_short",Some(json!({"enabled":true})),None).await;
