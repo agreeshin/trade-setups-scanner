@@ -208,7 +208,7 @@ async fn continuous_searched_module_winner_replays_from_postgres() {
             "algorithmSearch":{"history":[{"minutes":1},{"minutes":4}]},
             "analyticsParams":{"clusterEnabled":false,"clusterGapMinutes":5,"timeShiftMinutes":0,"priceChangePct":null},
             "instruments":[{"exchange":"bybit","category":"linear","symbol":"BTCUSDT"}],
-            "direction":"short","tpLevels":[1.0],"slLevels":[1.0],"horizonMinutes":2,"minClosedPerCell":1,"maxTrials":2,"maxSeconds":120,"seed":42}});
+            "direction":"short","tpLevels":[1.0,2.0,4.0],"slLevels":[1.0,2.0,4.0],"horizonMinutes":2,"minClosedPerCell":1,"maxTrials":2,"maxSeconds":120,"seed":42}});
         let config = ContinuousRuntimeConfig::default();
         assert!(setups_db::continuous::configure(&pool,"admin",algorithm,&dto,&[0.0]).await.unwrap());
         assert!(setups_db::continuous::start(&pool,"admin",algorithm).await.unwrap());
@@ -219,8 +219,11 @@ async fn continuous_searched_module_winner_replays_from_postgres() {
         let start = signal_open - 4*60;
         let cutoff = job.observation_cutoff;
         let prices: Vec<_> = (start..cutoff).step_by(60).filter(|open| *open != start+60)
-            .map(|open| (open, match open-signal_open { 0 | 300 => 110, 60 => 112, 360 => 108, _ => 100 })).collect();
-        // The hole makes the four-bar candidate skip the initial SL but retain the later TP.
+            .map(|open| (open, match open-signal_open {
+                0 | 300 | 600 => 110, 60 | 720 => 116, 360 => 104, 660 => 106, _ => 100,
+            })).collect();
+        // The prehistory hole hides the initial SL from the four-bar candidate.
+        // Its first trade hits every TP; the second hits 1%/2% TP but 4% TP loses to SL.
         let input = Arc::new(core::StudyInput {
             instruments: vec![core::InstrumentInput { instrument: spec.instruments[0].clone(),
                 detector_bars: prices.iter().map(|&(open_time_unix, close)| setups_domain::DetectorBar {
@@ -265,8 +268,8 @@ async fn continuous_searched_module_winner_replays_from_postgres() {
         assert_eq!(json!(best.params),params);
         assert_eq!(best.support.warmup_minutes,4);
         assert_eq!(best.analytics.setup_maturity,None);
-        assert_eq!(best.score,1.0);
-        assert_eq!((best.matrix[0].tp_count,best.matrix[0].sl_count),(1,0));
+        let expected_mean = 29.0_f64 / 36.0;
+        assert_eq!(best.score,expected_mean);
         let valid = json!(outcome);
         db::finish_search(&pool,&job,&valid,true).await.unwrap();
 
@@ -288,11 +291,22 @@ async fn continuous_searched_module_winner_replays_from_postgres() {
         let first = replay_saved_module(&pool,&job,&config,&cancel,&allowed,&persistence).await.unwrap();
         assert_eq!(first.1.evaluation.matrix,best.matrix);
         assert_eq!(first.1.evaluation.summary,best.support);
+        let expected_grid = [[1.0,0.5,0.25],[2.0,1.0,0.5],[1.5,0.5,0.0]];
+        let levels = [1.0,2.0,4.0];
+        let matrix = &first.1.evaluation.matrix;
+        assert_eq!(matrix.len(),9);
+        for (i,tp) in levels.into_iter().enumerate() {
+            for (j,sl) in levels.into_iter().enumerate() {
+                let cell = matrix.iter().find(|cell| (cell.tp_pct,cell.sl_pct) == (tp,sl)).unwrap();
+                assert_eq!(cell.risk_expectancy,Some(expected_grid[i][j]),"TP={tp}, SL={sl}");
+                assert_eq!((cell.tp_count,cell.sl_count),if i == 2 { (1,1) } else { (2,0) });
+            }
+        }
         let prepared = core::fixture::SavedFixture::prepare(&spec,best,context).unwrap();
-        let selected = prepared.evaluate_gate(&first.1,1.0).unwrap().expect("mean gate accepts equality");
-        assert_eq!((selected.tp_pct,selected.sl_pct),(best.matrix[0].tp_pct,best.matrix[0].sl_pct));
-        assert_eq!((selected.raw_r,selected.mean_r,selected.robust_score),(1.0,1.0,1.0));
-        assert!(prepared.evaluate_gate(&first.1,1.0_f64.next_up()).unwrap().is_none());
+        let selected = prepared.evaluate_gate(&first.1,expected_mean).unwrap().expect("mean gate accepts equality");
+        assert_eq!((selected.tp_pct,selected.sl_pct),(4.0,1.0));
+        assert_eq!((selected.raw_r,selected.mean_r,selected.robust_score),(1.5,expected_mean,1.25));
+        assert!(prepared.evaluate_gate(&first.1,expected_mean.next_up()).unwrap().is_none());
         let stored = db::load_replay(&pool,&job,config.optimizer.max_working_bytes).await.unwrap();
         assert_eq!(stored["fromUnix"],spec.from_unix);
         assert_eq!(stored["toUnix"],spec.to_unix);
@@ -301,7 +315,7 @@ async fn continuous_searched_module_winner_replays_from_postgres() {
         assert_eq!(stored["frozenPrefix"]["fromOpenUnix"],start);
         let end = ((spec.to_unix-1)/60*60).min(cutoff);
         assert_eq!(stored["frozenPrefix"]["toOpenUnix"],end);
-        assert_eq!(stored["instruments"][0]["lastRawCloseUnix"],signal_open+360);
+        assert_eq!(stored["instruments"][0]["lastRawCloseUnix"],signal_open+660);
         let row = sqlx::query("select b.algorithm_id,b.algorithm_version,b.params,r.algorithm_id run_algorithm_id,r.algorithm_version run_algorithm_version,r.params run_params,r.setups from replay_batches b join replay_runs r on r.batch_id=b.id where b.id=$1")
             .bind(first.0).fetch_one(&pool).await.unwrap();
         for column in ["algorithm_id", "run_algorithm_id"] { assert_eq!(row.get::<String,_>(column),algorithm); }
