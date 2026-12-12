@@ -2095,6 +2095,49 @@ async fn pending_fixture(
 
 #[tokio::test]
 #[ignore = "requires isolated TEST_DATABASE_URL ending in _test with CREATEDB"]
+async fn spike_drop_warmup_uses_winning_window_and_reuses_saved_boundaries() {
+    use db::live::{claim_pending_warmup_at, pending_adaptive_slots, release_pending_warmup};
+    use setups_domain::SpikeDropParams;
+    isolated(|pool| async move {
+        setups_db::migrate::ensure_migrations(&pool).await.unwrap();
+        let slot = configured(&pool, OWNER, OTHER_ALGORITHM).await;
+        setups_db::settings_set(&pool, "live", &json!({"enabled":true})).await.unwrap();
+        let id = generation(&pool, OWNER, OTHER_ALGORITHM, slot, "completed").await;
+        let study = study(&pool, OWNER, OTHER_ALGORITHM, "completed", Some(id), Some(slot)).await;
+        let mut baseline = spec(OTHER_ALGORITHM);
+        baseline["algorithmParams"] = json!(SpikeDropParams::default());
+        let winner = SpikeDropParams {
+            baseline_long_days: 14,
+            window_minutes: 15,
+            cooldown_minutes: 90,
+            ..Default::default()
+        };
+        let result = json!({"meanExpectancy":0.21,"selectedCell":{"tpPct":14,"slPct":4},
+            "best":{"params":winner,"analytics":{"clusterEnabled":false,"clusterGapMinutes":480}}});
+        sqlx::query("update continuous_generations set accepted=true,study_id=$2,spec=$3,result=$4 where id=$1")
+            .bind(id).bind(study).bind(baseline).bind(result).execute(&pool).await.unwrap();
+        sqlx::query("insert into adaptive_profile_handoffs(generation_id,owner_id,slot_id) values($1,$2,$3)")
+            .bind(id).bind(OWNER).bind(slot).execute(&pool).await.unwrap();
+        assert_eq!(db::profiles::accept_handoffs(&pool, OWNER).await.unwrap(), 1);
+        let expected = db::live::LiveInitialization {
+            version: 1,
+            anchor_close_unix: CUTOFF,
+            detector_from_open_unix: CUTOFF - 14 * 86400 - (15 + 90 + 1) * 60,
+            emit_from_close_unix: CUTOFF + 60,
+        };
+        for anchor in [CUTOFF, CUTOFF + 86400] {
+            let pending = pending_adaptive_slots(&pool, OWNER).await.unwrap().remove(0);
+            assert_eq!(pending.profile.live_initialization.as_ref(), (anchor != CUTOFF).then_some(&expected));
+            let lease = claim_pending_warmup_at(&pool, &pending, "drop", anchor).await.unwrap().unwrap();
+            assert_eq!(lease.initialization, expected);
+            assert_eq!(lease.attempt, 1);
+            assert!(release_pending_warmup(&pool, &lease).await.unwrap());
+        }
+    }).await;
+}
+
+#[tokio::test]
+#[ignore = "requires isolated TEST_DATABASE_URL ending in _test with CREATEDB"]
 async fn unsupported_warmup_identity_skips_fresh_and_saved_attempts_without_blocking_next_slot() {
     use db::live::{claim_pending_warmup_at, pending_adaptive_slots, release_pending_warmup};
     isolated(|pool| async move {
@@ -2402,7 +2445,7 @@ async fn independent_initialization_retries_keep_anchor_bound_attempts_and_recov
         let first=claim_pending_warmup_at(&pool,&pending,"first",CUTOFF).await.unwrap().unwrap();
         assert_eq!(first.attempt,1);
         assert_eq!(first.initialization.anchor_close_unix,CUTOFF);
-        assert!(first.initialization.detector_from_open_unix<CUTOFF-30*86400);
+        assert_eq!(first.initialization.detector_from_open_unix, CUTOFF - 30 * 86400 - (5 + 480 + 1) * 60);
         assert_eq!(first.initialization.emit_from_close_unix,CUTOFF+60);
         let remaining=first.attempt_deadline_unix-chrono::Utc::now().timestamp();
         assert!((21590..=21601).contains(&remaining),"default must cover full cold universe, not a lease TTL");

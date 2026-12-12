@@ -973,6 +973,12 @@ async fn native_adaptive_preparation_promotion_full_scope_watermark_and_atomic_d
         let mut missing=first.clone();missing.result.as_object_mut().unwrap().remove("liveOrigin");assert!(matches!(Profile::parse(missing),Err(Error::Invalid("live_origin_unavailable"))));
         let pending=live::PendingAdaptiveSlot {profile:first.clone(),expected_active_generation_id:None,warmup_status:"warming".into(),readiness_frontier:None};
         let mut lease=live::claim_pending_warmup_at(&pool,&pending,"native-fixture",at(3600)).await.unwrap().unwrap();
+        assert_eq!(lease.initialization, live::LiveInitialization {
+            version: 1,
+            anchor_close_unix: at(3600),
+            detector_from_open_unix: 0,
+            emit_from_close_unix: at(3660),
+        });
         // Claim transports PostgreSQL's rounded epoch second, not floor.
         // Force its upper fractional half so this binding test cannot pass
         // accidentally depending on the wall-clock phase of the claim.

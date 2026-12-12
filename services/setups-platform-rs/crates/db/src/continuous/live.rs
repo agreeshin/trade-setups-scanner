@@ -4,7 +4,7 @@ use crate::DbError;
 use crate::diagnostics::{self, Level};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use setups_domain::parameter_metadata::algorithm_registration;
+use setups_domain::parameter_metadata::{AdaptiveLivePath, algorithm_registration};
 use sqlx::{PgPool, Postgres, Row, Transaction};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -118,19 +118,27 @@ pub(super) fn decode_live_metadata(
 
 fn initialization_at(
     profile: &ActiveAdaptiveSlot,
+    path: AdaptiveLivePath,
     anchor: i64,
 ) -> Result<LiveInitialization, DbError> {
-    if profile.algorithm_id == "resistance_short" {
-        let params:setups_domain::ResistanceShortParams=serde_json::from_value(profile.params.clone()).map_err(crate::json_error)?;
-        params.validate().map_err(|_|DbError::Json("invalid native live parameters".into()))?;
-        return Ok(LiveInitialization {version:1,anchor_close_unix:anchor,
-            // A lower bound only, NOT a consumed cursor. Native admission pins
-            // each instrument's actual canonical origin and guarded source.
-            detector_from_open_unix:0,
-            emit_from_close_unix:anchor.checked_add(60).ok_or_else(||DbError::Json("native live anchor overflow".into()))?});
-    }
-    let params: setups_domain::AlgorithmParams =
-        serde_json::from_value(profile.params.clone()).map_err(crate::json_error)?;
+    let params: setups_domain::AlgorithmParams = match path {
+        AdaptiveLivePath::Numeric => {
+            serde_json::from_value(profile.params.clone()).map_err(crate::json_error)?
+        }
+        AdaptiveLivePath::Native => {
+            let params: setups_domain::ResistanceShortParams =
+                serde_json::from_value(profile.params.clone()).map_err(crate::json_error)?;
+            params.validate().map_err(|_| DbError::Json("invalid native live parameters".into()))?;
+            return Ok(LiveInitialization {
+                version: 1,
+                anchor_close_unix: anchor,
+                // A lower bound, not a cursor. Native admission pins each instrument's origin.
+                detector_from_open_unix: 0,
+                emit_from_close_unix: anchor.checked_add(60)
+                    .ok_or_else(|| DbError::Json("native live anchor overflow".into()))?,
+            });
+        }
+    };
     let causal =
         i64::from(params.cooldown_minutes()).max(if profile.analytics["clusterEnabled"] == true {
             profile.analytics["clusterGapMinutes"]
@@ -478,18 +486,18 @@ async fn claim_pending_warmup_inner(
     let p = &pending.profile;
     recover_pending_warmups(pool, &p.owner_id).await?;
     // Skip only this candidate, including retries with a saved initialization.
-    if !algorithm_registration(&p.algorithm_id).is_some_and(|entry| {
+    let Some(entry) = algorithm_registration(&p.algorithm_id).filter(|entry| {
         p.spec["algorithmId"] == entry.identity.algorithm_id
             && p.spec["algorithmVersion"] == entry.identity.version
-    }) {
+    }) else {
         fields["reason"] = "unsupported_algorithm_identity".into();
         return Ok(None);
-    }
+    };
     let initialization = p
         .live_initialization
         .clone()
         .map(Ok)
-        .unwrap_or_else(|| initialization_at(p, anchor_close_unix))?;
+        .unwrap_or_else(|| initialization_at(p, entry.adaptive, anchor_close_unix))?;
     let mut fence = WarmupLease {
         owner_id: p.owner_id.clone(),
         algorithm_id: p.algorithm_id.clone(),
