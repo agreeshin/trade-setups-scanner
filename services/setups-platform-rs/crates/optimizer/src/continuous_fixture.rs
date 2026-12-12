@@ -6,6 +6,19 @@ use setups_detector::replay_test_support::{CONTINUOUS_FIXTURE, replay_module};
 
 const EVENT_BYTES: usize = 4096;
 
+/// Explicit test-fixture search; not reachable from the scheduler or HTTP.
+pub fn search_resumable(
+    spec: &StudyRequest,
+    input: &StudyInput,
+    context: ContinuousContext,
+    limits: &StudyLimits,
+    control: ContinuousSearchControl<'_>,
+    progress: impl FnMut(StudyUpdate),
+    checkpoint: impl FnMut(&ContinuousCheckpointInfo, &[u8]) -> Result<CheckpointAction, StudyError>,
+) -> Result<ContinuousSearchExit, StudyError> {
+    crate::search::search_fixture_resumable(spec, input, context, limits, control, progress, checkpoint)
+}
+
 fn validate_identity(spec: &StudyRequest) -> Result<(), StudyError> {
     replay_module(&spec.algorithm_id, &spec.algorithm_version)
         .filter(|module| std::ptr::eq(*module, &CONTINUOUS_FIXTURE))
@@ -39,9 +52,10 @@ impl<'a> SavedFixture<'a> {
         validate_identity(spec)?;
         crate::validation::validate_study_coordinates(spec, true)?;
         validate_continuous_context(spec, context)?;
-        if !spec.algorithm_search.is_empty() || !spec.analytics_search.is_empty()
+        if !spec.analytics_search.is_empty()
             || winner.analytics.horizon_minutes != spec.horizon_minutes
-            || winner.analytics.setup_maturity != Some(0.0)
+            || winner.analytics.setup_maturity != spec.analytics_params.cluster_enabled.then_some(spec.setup_maturity)
+            || winner.analytics.cluster_gap_minutes != spec.analytics_params.cluster_enabled.then_some(spec.analytics_params.cluster_gap_minutes)
             || winner.forecast != spec.forecast
             || winner.trend_mode != spec.trend_mode
             || winner.observation_cutoff.is_some_and(|close| close != context.observation_cutoff)
@@ -56,13 +70,23 @@ impl<'a> SavedFixture<'a> {
             price_change_pct: winner.analytics.price_change_pct,
         };
         validate_analytics(&analytics)?;
-        if analytics != spec.analytics_params
-            || (analytics.cluster_enabled && winner.analytics.cluster_gap_minutes.is_none())
-        {
+        if analytics != spec.analytics_params {
             return Err(invalid("fixture winner analytics mismatch"));
         }
         let params = json!(winner.params);
         let warmup = candidate_warmup(&params)? as u64;
+        if !spec.algorithm_search.is_empty() {
+            let domain = history_domain(spec)?;
+            let mut candidate = spec.algorithm_params.clone();
+            let mut allowed = candidate == winner.params;
+            for history in domain {
+                candidate.insert("history".into(), history.clone());
+                allowed |= candidate == winner.params;
+            }
+            if !allowed {
+                return Err(invalid("fixture winner outside search domain"));
+            }
+        }
         let start = fixture_start(spec, &analytics, warmup as i64);
         let end = detector_export_to_open(spec, context);
         if start < 0 || start >= end {
@@ -188,14 +212,18 @@ pub(crate) fn analyze(
         }))?.map(|captured| captured.evaluation))
 }
 
-#[cfg(test)]
+fn history_domain(spec: &StudyRequest) -> Result<&[Value], StudyError> {
+    spec.algorithm_search.get("history")
+        .filter(|domain| (1..=16).contains(&domain.len()) && spec.algorithm_search.len() == 1)
+        .map(Vec::as_slice)
+        .ok_or_else(|| invalid("fixture requires a bounded history domain"))
+}
+
 pub(crate) fn validate_search(spec: &StudyRequest, context: ContinuousContext, input: &StudyInput) -> Result<(), StudyError> {
     validate_identity(spec)?;
     crate::validation::validate_study_coordinates(spec, true)?;
     validate_continuous_context(spec, context)?;
-    let domain = spec.algorithm_search.get("history")
-        .filter(|domain| (1..=16).contains(&domain.len()) && spec.algorithm_search.len() == 1)
-        .ok_or_else(|| invalid("fixture requires a bounded history domain"))?;
+    let domain = history_domain(spec)?;
     if !spec.analytics_search.is_empty() {
         return Err(invalid("fixture search requires fixed analytics"));
     }
@@ -213,7 +241,6 @@ pub(crate) fn validate_search(spec: &StudyRequest, context: ContinuousContext, i
     Ok(())
 }
 
-#[cfg(test)]
 pub(crate) fn search_materialize(
     spec: &StudyRequest, input: &StudyInput, candidate: &StudyCandidate, context: ContinuousContext,
     limits: &StudyLimits, control: &Control<'_>,

@@ -20,14 +20,14 @@ enum TrialEvaluation {
 type PacketEvaluation = Result<Vec<(usize, TrialEvaluation)>, StudyError>;
 enum ContinuousBatch {
     Numeric(ContinuousReplay),
-    #[cfg(all(test, feature = "replay-test-support"))]
+    #[cfg(feature = "replay-test-support")]
     Fixture(ContinuousReplay<Value>),
 }
 
 #[derive(Clone, Copy)]
 enum SearchParameters<'a> {
     Numeric(Option<&'a ManualParameterContract>),
-    #[cfg(all(test, feature = "replay-test-support"))]
+    #[cfg(feature = "replay-test-support")]
     Fixture,
 }
 
@@ -37,7 +37,7 @@ impl SearchParameters<'_> {
             Self::Numeric(_) => {
                 if let Value::String(text) = value { *text = normalized_decimal(text)?; }
             }
-            #[cfg(all(test, feature = "replay-test-support"))]
+            #[cfg(feature = "replay-test-support")]
             Self::Fixture => value.sort_all_objects(),
         }
         Ok(())
@@ -46,7 +46,7 @@ impl SearchParameters<'_> {
     fn key(self, candidate: &StudyCandidate) -> Result<String, StudyError> {
         match self {
             Self::Numeric(_) => canonical_candidate_key(candidate),
-            #[cfg(all(test, feature = "replay-test-support"))]
+            #[cfg(feature = "replay-test-support")]
             Self::Fixture => {
                 let mut value = serde_json::json!(candidate);
                 value.sort_all_objects();
@@ -59,7 +59,7 @@ impl SearchParameters<'_> {
         match self {
             Self::Numeric(Some(module)) => module.validate_params(params),
             Self::Numeric(None) => parse_params(id, params).map(|_| ()),
-            #[cfg(all(test, feature = "replay-test-support"))]
+            #[cfg(feature = "replay-test-support")]
             Self::Fixture => crate::continuous::fixture::candidate_warmup(&serde_json::json!(params)).map(|_| ()),
         }
     }
@@ -700,7 +700,34 @@ pub fn search_continuous_resumable(
     limits: &StudyLimits,
     control: ContinuousSearchControl<'_>,
     progress: impl FnMut(StudyUpdate),
+    checkpoint: impl FnMut(&ContinuousCheckpointInfo, &[u8]) -> Result<CheckpointAction, StudyError>,
+) -> Result<ContinuousSearchExit, StudyError> {
+    search_continuous_with_parameters(spec, input, context, limits, control, progress, checkpoint, SearchParameters::Numeric(None))
+}
+
+#[cfg(feature = "replay-test-support")]
+pub(crate) fn search_fixture_resumable(
+    spec: &StudyRequest,
+    input: &StudyInput,
+    context: ContinuousContext,
+    limits: &StudyLimits,
+    control: ContinuousSearchControl<'_>,
+    progress: impl FnMut(StudyUpdate),
+    checkpoint: impl FnMut(&ContinuousCheckpointInfo, &[u8]) -> Result<CheckpointAction, StudyError>,
+) -> Result<ContinuousSearchExit, StudyError> {
+    search_continuous_with_parameters(spec, input, context, limits, control, progress, checkpoint, SearchParameters::Fixture)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn search_continuous_with_parameters(
+    spec: &StudyRequest,
+    input: &StudyInput,
+    context: ContinuousContext,
+    limits: &StudyLimits,
+    control: ContinuousSearchControl<'_>,
+    progress: impl FnMut(StudyUpdate),
     mut checkpoint: impl FnMut(&ContinuousCheckpointInfo, &[u8]) -> Result<CheckpointAction, StudyError>,
+    parameters: SearchParameters<'_>,
 ) -> Result<ContinuousSearchExit, StudyError> {
     let cancel = control.cancel;
     run_engine(
@@ -712,7 +739,7 @@ pub fn search_continuous_resumable(
         EngineMode {
             continuous: Some(context),
             prepare_detector: prepare_spike,
-            parameters: SearchParameters::Numeric(None),
+            parameters,
             manual_minutes:None,
             #[cfg(test)] manual_capture_observer:None,
             resume: Some(ResumeHooks {
@@ -818,12 +845,12 @@ fn run_engine(
     let prepare_detector = mode.prepare_detector;
     let parameters = mode.parameters;
     match (continuous, parameters) {
-        #[cfg(all(test, feature = "replay-test-support"))]
+        #[cfg(feature = "replay-test-support")]
         (Some(context), SearchParameters::Fixture) => crate::continuous::fixture::validate_search(spec, context, input)?,
         (Some(context), SearchParameters::Numeric(_)) => validate_continuous_request(spec, context)?,
         (None, SearchParameters::Numeric(Some(module))) => { module.required_input_bounds(spec)?; }
         (None, SearchParameters::Numeric(None)) => validate_request(spec, &default_parameter_descriptors(&spec.algorithm_id)?)?,
-        #[cfg(all(test, feature = "replay-test-support"))]
+        #[cfg(feature = "replay-test-support")]
         (None, SearchParameters::Fixture) => return Err(invalid("fixture requires continuous mode")),
     }
     let forecast_cutoff = if spec.forecast.is_some() {
@@ -1104,7 +1131,7 @@ fn run_engine(
                                 spec, input, candidates[0], context, &continuous_limits,
                                 stats.as_ref().expect("validated stats"), &control,
                             ).map(|result| result.map(ContinuousBatch::Numeric)),
-                            #[cfg(all(test, feature = "replay-test-support"))]
+                            #[cfg(feature = "replay-test-support")]
                             SearchParameters::Fixture => crate::continuous::fixture::search_materialize(
                                 spec, input, candidates[0], context, &continuous_limits, &control,
                             ).map(|result| result.map(ContinuousBatch::Fixture)),
@@ -1137,7 +1164,7 @@ fn run_engine(
                                         match &raw {
                                             ContinuousBatch::Numeric(raw) => crate::continuous::analyze_inner(
                                                 spec, input, raw, candidate, &continuous_limits, &control),
-                                            #[cfg(all(test, feature = "replay-test-support"))]
+                                            #[cfg(feature = "replay-test-support")]
                                             ContinuousBatch::Fixture(raw) => crate::continuous::fixture::analyze(
                                                 spec, input, raw, candidate, &continuous_limits, &control),
                                         }?
@@ -1409,7 +1436,7 @@ fn request_hash(spec: &StudyRequest, parameters: SearchParameters<'_>) -> Result
     use sha2::{Digest, Sha256};
     let bytes = match parameters {
         SearchParameters::Numeric(_) => serde_json::to_vec(spec),
-        #[cfg(all(test, feature = "replay-test-support"))]
+        #[cfg(feature = "replay-test-support")]
         SearchParameters::Fixture => {
             let mut value = serde_json::to_value(spec).map_err(checkpoint_error)?;
             value.sort_all_objects();

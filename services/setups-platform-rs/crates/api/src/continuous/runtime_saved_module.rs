@@ -1,4 +1,4 @@
-//! Test-only continuation of a synthetic completed search. No entry from the
+//! Test-only continuation of a completed search. No entry from the
 //! runtime scheduler, HTTP admission or adaptive profile handoff.
 use super::*;
 use setups_detector::replay_test_support::CONTINUOUS_FIXTURE;
@@ -185,6 +185,130 @@ async fn continuous_saved_module_uses_exact_pair_and_frozen_json() {
         let state = recovery::load(&pool,&job,&super::super::frozen::identity(&job)).await.unwrap();
         assert!(state.replay_committed && state.snapshot_committed && state.checkpoint.is_none() && state.gate.is_none());
         assert_eq!(state.search_result.unwrap(),valid);
+        assert_eq!(sqlx::query_as::<_,(i64,i64)>("select (select count(*) from replay_batches),(select count(*) from replay_runs)")
+            .fetch_one(&pool).await.unwrap(),(1,1));
+    }).await;
+}
+
+#[tokio::test]
+#[ignore = "requires isolated TEST_DATABASE_URL ending _test with CREATEDB"]
+async fn continuous_searched_module_winner_replays_from_postgres() {
+    use sqlx::Row;
+    use std::sync::atomic::AtomicUsize;
+
+    persistence_tests::isolated(|pool| async move {
+        let module = &CONTINUOUS_FIXTURE;
+        let (algorithm, version) = (module.identity.algorithm_id, module.identity.version);
+        let allowed = [(algorithm, version)];
+        assert!(crate::controls::continuous_adapter(algorithm).is_none());
+        let params = json!({"history":{"minutes":4},"trigger":{"close":"110"}});
+        let dto = json!({"lookbackDays":1.0/24.0,"minSetupsPerDay":[0],"minMeanExpectancy":0.0,"adaptiveEnabled":false,"study":{
+            "algorithmId":algorithm,"algorithmVersion":version,
+            "algorithmParams":{"history":{"minutes":1},"trigger":{"close":"110"}},
+            "algorithmSearch":{"history":[{"minutes":1},{"minutes":4}]},
+            "analyticsParams":{"clusterEnabled":false,"clusterGapMinutes":5,"timeShiftMinutes":0,"priceChangePct":null},
+            "instruments":[{"exchange":"bybit","category":"linear","symbol":"BTCUSDT"}],
+            "direction":"short","tpLevels":[1.0],"slLevels":[1.0],"horizonMinutes":2,"minClosedPerCell":1,"maxTrials":2,"maxSeconds":120,"seed":42}});
+        let config = ContinuousRuntimeConfig::default();
+        assert!(setups_db::continuous::configure(&pool,"admin",algorithm,&dto,&[0.0]).await.unwrap());
+        assert!(setups_db::continuous::start(&pool,"admin",algorithm).await.unwrap());
+        let lease = db::claim_owner(&pool,"searched-module-fixture").await.unwrap().unwrap();
+        let job = db::prepare_next(&pool,&lease).await.unwrap().unwrap();
+        let spec: StudyRequest = serde_json::from_value(job.spec.clone()).unwrap();
+        let signal_open = ((spec.from_unix + 59) / 60) * 60 - 60;
+        let start = signal_open - 4*60;
+        let cutoff = job.observation_cutoff;
+        let prices: Vec<_> = (start..cutoff).step_by(60).filter(|open| *open != start+60)
+            .map(|open| (open, match open-signal_open { 0 | 300 => 110, 60 => 112, 360 => 108, _ => 100 })).collect();
+        // The hole makes the four-bar candidate skip the initial SL but retain the later TP.
+        let input = Arc::new(core::StudyInput {
+            instruments: vec![core::InstrumentInput { instrument: spec.instruments[0].clone(),
+                detector_bars: prices.iter().map(|&(open_time_unix, close)| setups_domain::DetectorBar {
+                    open_time_unix, close: close.to_string(), quote_turnover: "1000".into(),
+                }).collect(),
+                candles: prices.iter().filter(|(open,_)| *open >= signal_open).map(|&(open_time_unix, price)| {
+                    let close = f64::from(price);
+                    setups_analytics::OhlcCandle { open_time_unix, open: close, high: close, low: close, close }
+                }).collect(),
+            }],
+            snapshot_hash: "searched-continuous-module-winner".into(), captured_at: "2026-12-12T00:00:00Z".into(),
+        });
+        let cancel = CancellationToken::new();
+        let identity = super::super::frozen::identity(&job);
+        super::super::frozen::persist(&pool,&job,input,config.optimizer.max_snapshot_bytes,config.max_runtime_bytes,
+            config.max_database_bytes,&config.replay_admission,&cancel).await.unwrap();
+        setups_db::continuous::maintenance::set_paused(&pool,"admin",true).await.unwrap();
+        let frozen = super::super::frozen::load(&pool,&job,config.optimizer.max_snapshot_bytes,&cancel).await.unwrap();
+        let context = ContinuousContext { observation_cutoff: cutoff };
+        let (cpu_spec, cpu_pool, cpu_job, cpu_identity) = (spec.clone(), pool.clone(), job.clone(), identity.clone());
+        let limits = config.optimizer.study_limits();
+        let max_runtime = config.max_runtime_bytes;
+        let handle = tokio::runtime::Handle::current();
+        let (outcome, _) = blocking(&cancel, None, move |token| {
+            let pause = CancelToken::new();
+            let remaining_budget = (cpu_job.research_deadline.unwrap() - chrono::Utc::now()).to_std().unwrap_or_default();
+            core::fixture::search_resumable(&cpu_spec,&frozen,context,&limits,core::ContinuousSearchControl {
+                cancel: &token, pause: &pause, remaining_budget, resume_checkpoint: None,
+                max_checkpoint_bytes: recovery::MAX_CHECKPOINT_BYTES,
+            }, |_| {}, |_, bytes| {
+                handle.block_on(recovery::save_checkpoint(&cpu_pool,&cpu_job,&cpu_identity,bytes,max_runtime))
+                    .map_err(|error| core::StudyError::Execution(error.to_string()))?;
+                Ok(core::CheckpointAction::Continue)
+            })
+        }).await.unwrap();
+        let core::ContinuousSearchExit::Completed(outcome) = outcome else { panic!("expected a completed search") };
+        assert_eq!(outcome.reason,TerminationReason::TrialBudget);
+        assert_eq!(outcome.detector_passes,2);
+        assert_eq!(outcome.baseline.as_ref().unwrap().warmup_minutes,1);
+        let best = outcome.best.as_ref().unwrap();
+        assert_eq!(best.trial_index,1);
+        assert_eq!(json!(best.params),params);
+        assert_eq!(best.support.warmup_minutes,4);
+        assert_eq!(best.analytics.setup_maturity,None);
+        assert_eq!(best.score,1.0);
+        assert_eq!((best.matrix[0].tp_count,best.matrix[0].sl_count),(1,0));
+        let valid = json!(outcome);
+        db::finish_search(&pool,&job,&valid,true).await.unwrap();
+
+        let commits = Arc::new(AtomicUsize::new(0));
+        let seen = commits.clone();
+        let persistence = Persistence { after_success: Some(Arc::new(move |stage| {
+            if stage == "replay" { seen.fetch_add(1,Ordering::SeqCst); }
+            Ok(())
+        })), ..Persistence::default() };
+        let mut wrong = valid.clone();
+        wrong["best"]["params"]["history"]["minutes"] = json!(3);
+        sqlx::query("update optimization_studies set result=$2 where id=$1").bind(job.study_id).bind(&wrong).execute(&pool).await.unwrap();
+        let error = replay_saved_module(&pool,&job,&config,&cancel,&allowed,&persistence).await.unwrap_err();
+        assert!(error.message.contains("fixture winner outside search domain"),"{error:?}");
+        assert!(!sqlx::query_scalar::<_,bool>("select exists(select 1 from replay_batches)").fetch_one(&pool).await.unwrap());
+        assert_eq!(commits.load(Ordering::SeqCst),0);
+        sqlx::query("update optimization_studies set result=$2 where id=$1").bind(job.study_id).bind(&valid).execute(&pool).await.unwrap();
+
+        let first = replay_saved_module(&pool,&job,&config,&cancel,&allowed,&persistence).await.unwrap();
+        assert_eq!(first.1.evaluation.matrix,best.matrix);
+        assert_eq!(first.1.evaluation.summary,best.support);
+        let stored = db::load_replay(&pool,&job,config.optimizer.max_working_bytes).await.unwrap();
+        assert_eq!(stored["fromUnix"],spec.from_unix);
+        assert_eq!(stored["toUnix"],spec.to_unix);
+        assert_eq!(stored["context"]["observationCutoff"],cutoff);
+        assert_eq!(stored["provenance"],json!(best.provenance));
+        assert_eq!(stored["frozenPrefix"]["fromOpenUnix"],start);
+        let end = ((spec.to_unix-1)/60*60).min(cutoff);
+        assert_eq!(stored["frozenPrefix"]["toOpenUnix"],end);
+        assert_eq!(stored["instruments"][0]["lastRawCloseUnix"],signal_open+360);
+        let row = sqlx::query("select b.algorithm_id,b.algorithm_version,b.params,r.algorithm_id run_algorithm_id,r.algorithm_version run_algorithm_version,r.params run_params,r.setups from replay_batches b join replay_runs r on r.batch_id=b.id where b.id=$1")
+            .bind(first.0).fetch_one(&pool).await.unwrap();
+        for column in ["algorithm_id", "run_algorithm_id"] { assert_eq!(row.get::<String,_>(column),algorithm); }
+        for column in ["algorithm_version", "run_algorithm_version"] { assert_eq!(row.get::<String,_>(column),version); }
+        for column in ["params", "run_params"] { assert_eq!(row.get::<Value,_>(column),params); }
+        assert_eq!(row.get::<Value,_>("setups"),stored["instruments"][0]["setups"]);
+        assert_eq!(replay_saved_module(&pool,&job,&config,&cancel,&allowed,&persistence).await.unwrap(),first);
+        assert_eq!(commits.load(Ordering::SeqCst),1);
+        let state = recovery::load(&pool,&job,&identity).await.unwrap();
+        assert!(state.replay_committed && state.snapshot_committed && state.gate.is_none());
+        assert_eq!(state.search_result.unwrap(),valid);
+        assert_eq!(sqlx::query_scalar::<_,Value>("select spec from optimization_studies where id=$1").bind(job.study_id).fetch_one(&pool).await.unwrap(),job.spec);
         assert_eq!(sqlx::query_as::<_,(i64,i64)>("select (select count(*) from replay_batches),(select count(*) from replay_runs)")
             .fetch_one(&pool).await.unwrap(),(1,1));
     }).await;
