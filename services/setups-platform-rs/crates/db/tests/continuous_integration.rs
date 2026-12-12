@@ -2229,6 +2229,68 @@ async fn spike_drop_warmup_uses_winning_window_and_reuses_saved_boundaries() {
 
 #[tokio::test]
 #[ignore = "requires isolated TEST_DATABASE_URL ending in _test with CREATEDB"]
+async fn adaptive_projections_separate_native_before_pending_limit_and_keep_unknown_visible() {
+    use db::live::{claim_pending_warmup_at, pending_adaptive_slots};
+    use setups_domain::resistance::RESISTANCE_SHORT_ALGORITHM_ID as NATIVE;
+    const UNKNOWN: &str = "unregistered-live-fixture";
+    isolated(|pool| async move {
+        setups_db::migrate::ensure_migrations(&pool).await.unwrap();
+        let spike = accepted(&pool).await;
+        let mut expected = vec![(ALGORITHM, spike.slot_id, spike.generation_id)];
+        for id in [NATIVE, UNKNOWN, OTHER_ALGORITHM] {
+            let slot = configured(&pool, OWNER, id).await;
+            let generation = generation(&pool, OWNER, id, slot, "completed").await;
+            let study = study(&pool, OWNER, id, "completed", Some(generation), Some(slot)).await;
+            let mut result = spike.result.clone();
+            if id == NATIVE {
+                // Simulate an already enabled typed row, not a new live admission.
+                sqlx::query("update adaptive_live_permissions set enabled=true where owner_id=$1 and algorithm_id=$2")
+                    .bind(OWNER).bind(id).execute(&pool).await.unwrap();
+                result = json!({"format":"resistance-continuous-v1"});
+            } else {
+                if id == OTHER_ALGORITHM {
+                    result["best"]["params"] = json!(setups_domain::SpikeDropParams::default());
+                }
+                expected.push((id, slot, generation));
+            }
+            sqlx::query("update continuous_generations set accepted=true,study_id=$2,result=$3 where id=$1")
+                .bind(generation).bind(study).bind(result).execute(&pool).await.unwrap();
+            sqlx::query("update continuous_slots set active_generation_id=$2,mean_expectancy=0.21 where id=$1")
+                .bind(slot).bind(generation).execute(&pool).await.unwrap();
+            sqlx::query("insert into adaptive_profiles(id,owner_id,algorithm_id,min_setups_per_day,accepted_generation_id) select id,owner_id,algorithm_id,min_setups_per_day,$2 from continuous_slots where id=$1")
+                .bind(slot).bind(generation).execute(&pool).await.unwrap();
+        }
+        let active = db::active_adaptive_slots(&pool, OWNER).await.unwrap();
+        let key = |p: &db::ActiveAdaptiveSlot| (p.algorithm_id.clone(), p.slot_id, p.generation_id);
+        assert_eq!(active.iter().map(key).collect::<Vec<_>>(), expected.iter().map(|&(id,s,g)| (id.to_owned(),s,g)).collect::<Vec<_>>());
+        sqlx::query("update continuous_slots set pending_generation_id=active_generation_id,active_generation_id=null,pending_status='warming' where owner_id=$1")
+            .bind(OWNER).execute(&pool).await.unwrap();
+        let pending = pending_adaptive_slots(&pool, OWNER).await.unwrap();
+        assert_eq!(pending.iter().map(|p| key(&p.profile)).collect::<Vec<_>>(), active.iter().map(key).collect::<Vec<_>>());
+        assert!(claim_pending_warmup_at(&pool, &pending[1], "unknown", CUTOFF).await.unwrap().is_none());
+
+        // Fill the numeric roster to 256, with the native row before the last slot.
+        for frequency in 5..=258 {
+            let slot = sqlx::query_scalar("insert into continuous_slots(owner_id,algorithm_id,min_setups_per_day) values($1,$2,$3) returning id")
+                .bind(OWNER).bind(ALGORITHM).bind(frequency).fetch_one(&pool).await.unwrap();
+            let generation = handoff(&pool, slot).await;
+            sqlx::query("insert into adaptive_profiles(id,owner_id,algorithm_id,min_setups_per_day,accepted_generation_id) select id,owner_id,algorithm_id,min_setups_per_day,$2 from continuous_slots where id=$1")
+                .bind(slot).bind(generation).execute(&pool).await.unwrap();
+            sqlx::query("update continuous_slots set pending_generation_id=$2,pending_status='warming' where id=$1")
+                .bind(slot).bind(generation).execute(&pool).await.unwrap();
+            if frequency == 257 {
+                let full = pending_adaptive_slots(&pool, OWNER).await.unwrap();
+                assert_eq!(full.len(), 256);
+                assert_eq!(full.last().unwrap().profile.slot_id, slot);
+            }
+        }
+        assert!(matches!(pending_adaptive_slots(&pool, OWNER).await,
+            Err(setups_db::DbError::Json(message)) if message == "pending live slot admission exceeds 256 profiles"));
+    }).await;
+}
+
+#[tokio::test]
+#[ignore = "requires isolated TEST_DATABASE_URL ending in _test with CREATEDB"]
 async fn unsupported_warmup_identity_skips_fresh_and_saved_attempts_without_blocking_next_slot() {
     use db::live::{claim_pending_warmup_at, pending_adaptive_slots, release_pending_warmup};
     isolated(|pool| async move {
