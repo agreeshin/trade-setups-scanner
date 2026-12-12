@@ -106,20 +106,30 @@ impl ReplayQualityTracker {
     }
 
     pub fn observe(&mut self, open_time_unix: i64, result: &PushResult) {
+        self.observe_status(open_time_unix, result.status, result.skip_reason, result.missing_minutes);
+    }
+
+    pub fn observe_status(
+        &mut self,
+        open_time_unix: i64,
+        status: PushStatus,
+        skip_reason: Option<SkipReason>,
+        missing_minutes: Option<u32>,
+    ) {
         let time = floor_to_minute(open_time_unix);
         if time < self.quality.assessed_through_unix || time >= self.end {
             return;
         }
         self.append(time, QualityReason::MissingCandle);
-        let reason = result.skip_reason.map(QualityReason::from).unwrap_or(
-            if result.status == PushStatus::Warmup {
+        let reason = skip_reason.map(QualityReason::from).unwrap_or(
+            if status == PushStatus::Warmup {
                 QualityReason::InsufficientWarmup
             } else {
                 QualityReason::Evaluated
             },
         );
         self.append(time + 60, reason);
-        if reason == QualityReason::Evaluated && result.missing_minutes.unwrap_or(0) > 0 {
+        if reason == QualityReason::Evaluated && missing_minutes.unwrap_or(0) > 0 {
             self.quality.evaluated_with_gaps_minutes += 1;
         }
     }

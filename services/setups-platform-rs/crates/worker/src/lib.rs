@@ -2,12 +2,13 @@ use serde_json::Value;
 use setups_db::admission::{ReplayAdmissionLimits, admit_replay_cache_miss, interrupt_queued_runs};
 use setups_db::runs::complete_run_from_cache_by_key;
 use setups_db::{DbError, ReplayRun, settings_get};
-use setups_db::{canonical_cache_key, fail_interrupted_runs, run_query};
-use setups_detector::create_numeric_detector;
+use setups_db::{canonical_cache_key, fail_interrupted_runs, module_replay_cache_key, run_query};
+use setups_detector::PriceVolumeSpikeDetector;
 use setups_detector::quality::{QualityInterval, ReplayQuality, ReplayQualityTracker};
 use setups_domain::decimal::DecimalError;
 use setups_domain::{
-    DetectorBar, PushStatus, parameter_metadata::numeric_parameters,
+    AlgorithmParams, DetectorBar, PushResult, PushStatus, SkipReason,
+    parameter_metadata::{AlgorithmIdentity, SPIKE_DROP_IDENTITY, SPIKE_IDENTITY},
 };
 use setups_mdclient::{ApiCandleSource, MarketDataClient};
 use setups_replay::{CandleSource, CandleSourceQuery, PAGE_LIMIT};
@@ -35,6 +36,7 @@ pub enum WorkerError {
     Db(DbError),
     NativeAdaptive(Box<adaptive::resistance::Error>),
     Detector(DecimalError),
+    UnsupportedReplayAlgorithm,
     Source(String),
     PageLimitExceeded(usize),
     Json(String),
@@ -51,6 +53,7 @@ impl fmt::Display for WorkerError {
             WorkerError::Db(error) => write!(f, "{error}"),
             WorkerError::NativeAdaptive(error) => write!(f,"{error}"),
             WorkerError::Detector(error) => write!(f, "detector error: {error}"),
+            WorkerError::UnsupportedReplayAlgorithm => f.write_str(UNSUPPORTED_ALGORITHM),
             WorkerError::Source(message) => write!(f, "replay source error: {message}"),
             WorkerError::PageLimitExceeded(size) => {
                 write!(f, "replay source exceeded page limit: {size}")
@@ -112,12 +115,256 @@ pub enum RunOutcome {
     Cancelled,
 }
 
+struct ReplayStep {
+    status: PushStatus,
+    skip_reason: Option<SkipReason>,
+    missing_minutes: Option<u32>,
+    setup: Option<Value>,
+}
+
+impl TryFrom<PushResult> for ReplayStep {
+    type Error = serde_json::Error;
+
+    fn try_from(result: PushResult) -> Result<Self, Self::Error> {
+        Ok(Self {
+            status: result.status,
+            skip_reason: result.skip_reason,
+            missing_minutes: result.missing_minutes,
+            setup: result.setup.map(serde_json::to_value).transpose()?,
+        })
+    }
+}
+
+type ReplayDetector = Box<dyn FnMut(&DetectorBar) -> Result<ReplayStep, WorkerError> + Send>;
+type PreparedNumericReplay = (ReplayDetector, u64);
+type ReplayFactory = fn(&ReplayRun) -> Result<PreparedNumericReplay, WorkerError>;
+
+const NUMERIC_REPLAY_FACTORIES: &[(AlgorithmIdentity, ReplayFactory)] = &[
+    (SPIKE_IDENTITY, |run| {
+        let AlgorithmParams::Spike(params) = run_query(run)?.params else {
+            return Err(WorkerError::UnsupportedReplayAlgorithm);
+        };
+        let mut detector = PriceVolumeSpikeDetector::new(params.clone(), None)?;
+        Ok((Box::new(move |bar| Ok(detector.push(bar)?.try_into()?)), u64::from(params.baseline_long_days) * 1440))
+    }),
+    (SPIKE_DROP_IDENTITY, |run| {
+        let AlgorithmParams::SpikeDrop(params) = run_query(run)?.params else {
+            return Err(WorkerError::UnsupportedReplayAlgorithm);
+        };
+        let mut detector = PriceVolumeSpikeDetector::new_drop(params.clone(), None)?;
+        Ok((Box::new(move |bar| Ok(detector.push(bar)?.try_into()?)), u64::from(params.baseline_long_days) * 1440))
+    }),
+];
+
+#[cfg(test)]
+mod replay_factory_tests {
+    use super::*;
+    use setups_domain::SpikeSetup;
+    use setups_replay::{ArrayCandleSource, CandleBarDto};
+    use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+
+    #[test]
+    fn legacy_replay_projection_keeps_setup_and_quality_fields() {
+        for params in [AlgorithmParams::default(), AlgorithmParams::SpikeDrop(setups_domain::SpikeDropParams::default())] {
+            let setup = SpikeSetup {
+                algorithm_id: params.algorithm_id().into(), algorithm_version: params.algorithm_version().into(),
+                open_time_unix: 60, close_time_unix: 120, close_price: "123.00000001".into(), params, details: None,
+            };
+            let expected = serde_json::to_value(&setup).unwrap();
+            let step = ReplayStep::try_from(PushResult {
+                status: PushStatus::Evaluated, continuous_minutes: 3,
+                skip_reason: Some(SkipReason::RecentGap), missing_minutes: Some(1), setup: Some(setup),
+            }).unwrap();
+            assert_eq!(step.setup, Some(expected));
+            assert_eq!(step.status, PushStatus::Evaluated);
+            assert_eq!(step.skip_reason, Some(SkipReason::RecentGap));
+            assert_eq!(step.missing_minutes, Some(1));
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a fresh disposable PostgreSQL database on a local socket"]
+    async fn registered_detector_drives_historical_replay() {
+        let options: PgConnectOptions = std::env::var("TEST_DATABASE_URL").unwrap().parse().unwrap();
+        assert!(options.get_socket().is_some());
+        assert!(options.get_database().is_some_and(|name| {
+            name.starts_with("replay_factory_") && name.ends_with("_test")
+        }));
+        let pool = PgPoolOptions::new().max_connections(1).connect_with(options).await.unwrap();
+        let baseline = include_str!("../../db/migrations/0010_baseline.sql")
+            .lines()
+            .filter(|line| {
+                !line.starts_with('\\')
+                    && !line.starts_with("SET transaction_timeout")
+                    && !line.starts_with("SELECT pg_catalog.set_config('search_path'")
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        sqlx::raw_sql(&baseline).execute(&pool).await.unwrap();
+
+        sqlx::raw_sql("create table kysely_migration(name varchar(255) primary key,timestamp varchar(255) not null); insert into kysely_migration values('0009_legacy','fixture')")
+            .execute(&pool).await.unwrap();
+        setups_db::migrate::ensure_migrations(&pool).await.unwrap();
+
+        let identity = AlgorithmIdentity { algorithm_id: "replay-reservation-fixture", version: "1" };
+        let params = serde_json::json!({"warmupMinutes": 1, "shape": {"values": ["a,b"], "enabled": true}});
+        assert!(serde_json::from_value::<AlgorithmParams>(params.clone()).is_err());
+        let admission_key = module_replay_cache_key(
+            (identity.algorithm_id, identity.version), ("fixture", "linear", "TEST"), (120, 240), params.clone(),
+        );
+        let id: i32 = sqlx::query_scalar(
+            "insert into replay_runs (exchange_code, category, symbol, algorithm_id, algorithm_version, params, from_ts, to_ts, status) \
+             values ('fixture', 'linear', 'TEST', $1, $2, $3, to_timestamp(120), to_timestamp(240), 'queued') returning id",
+        ).bind(identity.algorithm_id).bind(identity.version)
+            .bind(&params).fetch_one(&pool).await.unwrap();
+        let run = setups_db::claim_next_queued_run(&pool).await.unwrap().unwrap();
+        assert_eq!(run.id, i64::from(id));
+        assert_eq!(run.params, params);
+        assert_eq!(replay_cache_key(&run).unwrap(), admission_key);
+        let factories: &[(AlgorithmIdentity, ReplayFactory)] = &[(identity, |run| {
+            let warmup = run.params["warmupMinutes"].as_u64()
+                .expect("fixture warmup must be persisted as an integer");
+            let run = run.clone();
+            let mut observed = 0;
+            Ok((Box::new(move |bar| {
+                observed += 1;
+                Ok(ReplayStep {
+                    status: if observed == 1 { PushStatus::Warmup } else { PushStatus::Evaluated },
+                    setup: (observed == 2).then(|| serde_json::json!({
+                        "algorithmId": run.algorithm_id, "algorithmVersion": run.algorithm_version,
+                        "openTimeUnix": bar.open_time_unix, "closeTimeUnix": bar.open_time_unix + 60,
+                        "closePrice": bar.close, "params": run.params, "details": null,
+                    })),
+                    skip_reason: None, missing_minutes: (observed == 2).then_some(1),
+                })
+            }), warmup))
+        })];
+        let source = ArrayCandleSource::new([60, 120, 180].into_iter().map(|open_time_unix| CandleBarDto {
+            open_time_unix, close: "123".into(), volume: "1".into(), quote_turnover: "123".into(),
+        }).collect());
+        assert!(matches!(prepare_numeric_replay(&run, NUMERIC_REPLAY_FACTORIES), Err(WorkerError::UnsupportedReplayAlgorithm)));
+        let prepared = prepare_numeric_replay(&run, factories).map(|detector| (replay_cache_key(&run).unwrap(), detector));
+        assert_eq!(run_one_prepared(&pool, &run, &source, prepared).await.unwrap(), RunOutcome::Completed);
+        let (status, warmup, processed, setups): (String, i32, i32, Value) = sqlx::query_as(
+            "select status, warmup_minutes, processed_minutes, setups from replay_runs where id = $1",
+        ).bind(id).fetch_one(&pool).await.unwrap();
+        assert_eq!((status.as_str(), warmup, processed), ("done", 1, 2));
+        assert_eq!(setups, serde_json::json!([{
+            "algorithmId": run.algorithm_id, "algorithmVersion": run.algorithm_version,
+            "openTimeUnix": 120, "closeTimeUnix": 180, "closePrice": "123",
+            "params": params, "details": null,
+        }]));
+        let quality: Value = sqlx::query_scalar("select quality from replay_runs where id = $1")
+            .bind(id).fetch_one(&pool).await.unwrap();
+        assert_eq!(quality["evaluatedWithGapsMinutes"], 1);
+        let cached: (Value, Value) = sqlx::query_as("select setups, params from replay_cache where cache_key = $1")
+            .bind(&admission_key).fetch_one(&pool).await.unwrap();
+        assert_eq!(cached, (setups.clone(), params));
+
+        let repeat_id: i32 = sqlx::query_scalar(
+            "insert into replay_runs (exchange_code, category, symbol, algorithm_id, algorithm_version, params, from_ts, to_ts, status, cache_hit) \
+             select exchange_code, category, symbol, algorithm_id, algorithm_version, params, from_ts, to_ts, 'queued', true \
+             from replay_runs where id = $1 returning id",
+        ).bind(id).fetch_one(&pool).await.unwrap();
+        let repeat = setups_db::claim_next_queued_run(&pool).await.unwrap().unwrap();
+        assert_eq!(repeat.id, i64::from(repeat_id));
+        assert_eq!(replay_cache_key(&repeat).unwrap(), admission_key);
+        assert!(matches!(prepare_numeric_replay(&repeat, NUMERIC_REPLAY_FACTORIES), Err(WorkerError::UnsupportedReplayAlgorithm)));
+        execute_inner(&pool, &repeat, "not-a-url", "").await.unwrap();
+        let from_cache: (String, bool, Value, Value, i32, i32, i32) = sqlx::query_as(
+            "select status, cache_hit, setups, quality, warmup_minutes, processed_minutes, quality_source_run_id \
+             from replay_runs where id = $1",
+        ).bind(repeat_id).fetch_one(&pool).await.unwrap();
+        assert_eq!(from_cache, ("done".into(), true, setups, quality, warmup, processed, id));
+
+        // The TS writer at 11ba1a7 persisted six fields, with no gap settings.
+        let historical = serde_json::json!({"priceGrowthPct":"12", "windowMinutes":5,
+            "baselineLongDays":30, "baselineShortDays":7, "volumeMultiplier":"3", "cooldownMinutes":5});
+        let historical_key = "price_volume_spike@1.0.0|fixture/linear/TEST|120-240|baselineLongDays:30,baselineShortDays:7,cooldownMinutes:5,priceGrowthPct:12,volumeMultiplier:3,windowMinutes:5";
+        let historical_setups = serde_json::json!([{"algorithmId":"price_volume_spike", "algorithmVersion":"1.0.0",
+            "openTimeUnix":120, "closeTimeUnix":180, "closePrice":"123", "params":historical}]);
+        sqlx::query("insert into replay_cache (cache_key, exchange_code, category, symbol, algorithm_id, algorithm_version, params, from_ts, to_ts, setups, warmup_minutes, processed_minutes) \
+             values ($1, 'fixture', 'linear', 'TEST', 'price_volume_spike', '1.0.0', $2, to_timestamp(120), to_timestamp(240), $3, 1, 2)")
+            .bind(historical_key).bind(&historical).bind(&historical_setups).execute(&pool).await.unwrap();
+        for expected_hit in [true, false] {
+            if !expected_hit {
+                sqlx::query("delete from replay_cache where cache_key = $1").bind(historical_key).execute(&pool).await.unwrap();
+            }
+            let id: i32 = sqlx::query_scalar(
+                "insert into replay_runs (exchange_code, category, symbol, algorithm_id, algorithm_version, params, from_ts, to_ts, status) \
+                 values ('fixture', 'linear', 'TEST', 'price_volume_spike', '1.0.0', $1, to_timestamp(120), to_timestamp(240), 'queued') returning id",
+            ).bind(&historical).fetch_one(&pool).await.unwrap();
+            let claimed = setups_db::claim_next_queued_run(&pool).await.unwrap().unwrap();
+            assert_eq!(claimed.id, i64::from(id));
+            let outcome = execute_inner(&pool, &claimed, "not-a-url", "").await;
+            if expected_hit {
+                outcome.unwrap();
+                let result: (String, bool, Value, Value) = sqlx::query_as(
+                    "select status, cache_hit, params, setups from replay_runs where id = $1",
+                ).bind(id).fetch_one(&pool).await.unwrap();
+                assert_eq!(result, ("done".into(), true, historical.clone(), historical_setups.clone()));
+            } else {
+                assert_eq!(outcome.unwrap_err(), UNSUPPORTED_ALGORITHM);
+            }
+        }
+    }
+}
+
+fn prepare_numeric_replay(
+    run: &ReplayRun,
+    factories: &[(AlgorithmIdentity, ReplayFactory)],
+) -> Result<PreparedNumericReplay, WorkerError> {
+    let (_, factory) = factories.iter().find(|(identity, _)| {
+        identity.algorithm_id == run.algorithm_id && identity.version == run.algorithm_version
+    }).ok_or(WorkerError::UnsupportedReplayAlgorithm)?;
+    factory(run)
+}
+
+fn replay_cache_key(run: &ReplayRun) -> Result<String, DbError> {
+    if (run.algorithm_id.as_str(), run.algorithm_version.as_str()) == (setups_domain::SPIKE_ALGORITHM_ID, "1.0.0") {
+        // The original TS writer keyed the saved object without adding defaults.
+        if !run.params.is_object() {
+            return Err(DbError::Json("expected historical Spike parameters object".into()));
+        }
+        return Ok(format!(
+            "{}@{}|{}/{}/{}|{}-{}|{}",
+            run.algorithm_id, run.algorithm_version, run.exchange_code, run.category, run.symbol,
+            run.from_ts.timestamp(), run.to_ts.timestamp(), setups_db::canonical_params(&run.params),
+        ));
+    }
+    if matches!(run.algorithm_id.as_str(), setups_domain::SPIKE_ALGORITHM_ID | setups_domain::SPIKE_DROP_ALGORITHM_ID) {
+        return Ok(canonical_cache_key(&run_query(run)?));
+    }
+    Ok(module_replay_cache_key(
+        (&run.algorithm_id, &run.algorithm_version),
+        (&run.exchange_code, &run.category, &run.symbol),
+        (run.from_ts.timestamp(), run.to_ts.timestamp()),
+        run.params.clone(),
+    ))
+}
+
 pub async fn run_one<S: CandleSource>(
     pool: &PgPool,
     run: &ReplayRun,
     source: &S,
 ) -> Result<RunOutcome, WorkerError> {
-    let result = run_one_inner(pool, run, source).await;
+    let prepared = replay_cache_key(run).map_err(WorkerError::from)
+        .and_then(|key| Ok((key, prepare_numeric_replay(run, NUMERIC_REPLAY_FACTORIES)?)));
+    run_one_prepared(pool, run, source, prepared).await
+}
+
+async fn run_one_prepared<S: CandleSource>(
+    pool: &PgPool,
+    run: &ReplayRun,
+    source: &S,
+    prepared: Result<(String, PreparedNumericReplay), WorkerError>,
+) -> Result<RunOutcome, WorkerError> {
+    let result = match prepared {
+        Ok((cache_key, (detector, required_minutes))) => {
+            run_one_inner(pool, run, source, detector, required_minutes, &cache_key).await
+        }
+        Err(error) => Err(error),
+    };
     if let Err(error) = &result {
         let message = error.to_string();
         let truncated: String = message.chars().take(300).collect();
@@ -130,12 +377,13 @@ async fn run_one_inner<S: CandleSource>(
     pool: &PgPool,
     run: &ReplayRun,
     source: &S,
+    mut detect: ReplayDetector,
+    required_minutes: u64,
+    cache_key: &str,
 ) -> Result<RunOutcome, WorkerError> {
     let generation = current_generation(pool).await?;
     let from_unix = run.from_ts.timestamp();
     let to_unix = run.to_ts.timestamp();
-    let required_minutes = run.params.baseline_long_days() as u64 * 1440;
-    let mut detector = create_numeric_detector(run.params.clone(), None)?;
     let mut tracker = ReplayQualityTracker::new(from_unix, to_unix, required_minutes);
     let warmup_from = from_unix - required_minutes as i64 * 60;
     let mut warmup_minutes: i64 = 0;
@@ -167,20 +415,20 @@ async fn run_one_inner<S: CandleSource>(
         }
         let mut setups_page: Vec<Value> = Vec::new();
         for bar in &page.bars {
-            let result = detector.push(&DetectorBar {
+            let result = detect(&DetectorBar {
                 open_time_unix: bar.open_time_unix,
                 close: bar.close.clone(),
                 quote_turnover: bar.quote_turnover.clone(),
             })?;
-            tracker.observe(bar.open_time_unix, &result);
+            tracker.observe_status(bar.open_time_unix, result.status, result.skip_reason, result.missing_minutes);
             match result.status {
                 PushStatus::Warmup => warmup_minutes += 1,
                 PushStatus::Evaluated => processed_minutes += 1,
             }
-            if let Some(setup) = &result.setup
+            if let Some(setup) = result.setup
                 && bar.open_time_unix >= from_unix
             {
-                setups_page.push(serde_json::to_value(setup)?);
+                setups_page.push(setup);
             }
         }
         let intervals = tracker.drain();
@@ -217,6 +465,7 @@ async fn run_one_inner<S: CandleSource>(
         warmup_minutes,
         processed_minutes,
         &intervals,
+        cache_key,
     )
     .await?;
     Ok(RunOutcome::Completed)
@@ -362,9 +611,9 @@ async fn publish_run(
     warmup_minutes: i64,
     processed_minutes: i64,
     intervals: &[QualityInterval],
+    cache_key: &str,
 ) -> Result<(), WorkerError> {
     let quality_json = serde_json::to_value(quality)?;
-    let cache_key = setups_db::canonical_cache_key(&setups_db::run_query(run));
     let mut tx = pool.begin().await?;
     let row = sqlx::query("select status from replay_runs where id = $1 for update")
         .bind(run.id as i32)
@@ -408,7 +657,7 @@ async fn publish_run(
              quality_source_run_id = excluded.quality_source_run_id, computed_at = excluded.computed_at",
         )
         .bind(run.id as i32)
-        .bind(&cache_key)
+        .bind(cache_key)
         .bind(warmup_minutes as i32)
         .bind(processed_minutes as i32)
         .execute(&mut *tx)
@@ -603,7 +852,7 @@ async fn execute_inner(
     market_url: &str,
     market_key: &str,
 ) -> Result<(), String> {
-    let cache_key = canonical_cache_key(&run_query(run));
+    let cache_key = replay_cache_key(run).map_err(|error| error.to_string())?;
     if complete_run_from_cache_by_key(pool, run.id, &cache_key)
         .await
         .map_err(|error| error.to_string())?
@@ -615,9 +864,8 @@ async fn execute_inner(
             .await
             .map_err(|error| error.to_string())?;
     }
-    let algorithm_supported = numeric_parameters(&run.algorithm_id)
-        .is_some_and(|registration| registration.version == run.algorithm_version);
-    if !algorithm_supported {
+    let prepared = prepare_numeric_replay(run, NUMERIC_REPLAY_FACTORIES);
+    if matches!(&prepared, Err(WorkerError::UnsupportedReplayAlgorithm)) {
         return Err(UNSUPPORTED_ALGORITHM.to_string());
     }
     let catalog = MarketDataClient::new(market_url, market_key)
@@ -633,7 +881,7 @@ async fn execute_inner(
         })
         .ok_or_else(|| "instrument not found in market data catalog".to_string())?;
     let source = ApiCandleSource::new(market_url, market_key, instrument.id);
-    run_one(pool, run, &source)
+    run_one_prepared(pool, run, &source, prepared.map(|detector| (cache_key, detector)))
         .await
         .map(|_| ())
         .map_err(|error| error.to_string())

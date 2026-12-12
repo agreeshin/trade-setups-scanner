@@ -274,6 +274,7 @@ async fn permission_only_toggle_under_drain_keeps_research_identity_and_restores
 
 fn manual_request() -> ReplayAdmissionInput {
     ReplayAdmissionInput {
+        identity: setups_domain::parameter_metadata::SPIKE_IDENTITY,
         instruments: vec![AdmissionInstrument {
             exchange: "bybit".into(),
             category: "linear".into(),

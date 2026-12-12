@@ -1,6 +1,7 @@
 use crate::{CacheQuery, DbError, ReplayRun, canonical_cache_key, replay_run_from_row, unix_to_ts};
 use chrono::{DateTime, Utc};
-use setups_domain::AlgorithmParams;
+use serde::Deserialize;
+use setups_domain::{AlgorithmParams, SPIKE_ALGORITHM_ID, SPIKE_DROP_ALGORITHM_ID, parameter_metadata::AlgorithmIdentity};
 use sqlx::postgres::{PgPool, PgRow};
 use sqlx::{PgConnection, Row};
 use std::collections::HashSet;
@@ -112,6 +113,7 @@ pub struct AdmissionInstrument {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ReplayAdmissionInput {
+    pub identity: AlgorithmIdentity,
     pub instruments: Vec<AdmissionInstrument>,
     pub from_unix: i64,
     pub to_unix: i64,
@@ -134,7 +136,47 @@ impl ReserveStatus {
 }
 
 pub fn replay_work_minutes(from_unix: i64, to_unix: i64, params: &AlgorithmParams) -> i64 {
-    (to_unix - from_unix + 59) / 60 + i64::from(params.baseline_long_days()) * 24 * 60
+    replay_work_minutes_with_baseline(from_unix, to_unix, params.baseline_long_days())
+}
+
+fn replay_work_minutes_with_baseline(from_unix: i64, to_unix: i64, baseline_long_days: u32) -> i64 {
+    (to_unix - from_unix + 59) / 60 + i64::from(baseline_long_days) * 24 * 60
+}
+
+fn saved_replay_work_minutes(
+    algorithm_id: &str,
+    algorithm_version: &str,
+    from_unix: i64,
+    to_unix: i64,
+    params: &serde_json::Value,
+) -> Result<i64, QueueError> {
+    #[cfg(test)]
+    if (algorithm_id, algorithm_version) == ("replay-reservation-fixture", "1") {
+        let warmup = params.get("warmupMinutes").and_then(serde_json::Value::as_u64)
+            .filter(|value| *value <= 1440)
+            .ok_or_else(|| QueueError::Json("invalid_fixture_warmup".into()))?;
+        return Ok((to_unix - from_unix + 59) / 60 + warmup as i64);
+    }
+    // Keep persisted estimator versions independent of the current detector versions.
+    if (algorithm_id, algorithm_version) == (SPIKE_ALGORITHM_ID, "1.0.0") {
+        // This writer predates the gap settings required by AlgorithmParams.
+        let baseline = params.get("baselineLongDays")
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|days| u32::try_from(days).ok())
+            .ok_or_else(|| QueueError::Json("invalid_historical_spike_baseline_long_days".into()))?;
+        return Ok(replay_work_minutes_with_baseline(from_unix, to_unix, baseline));
+    }
+    if !matches!(
+        (algorithm_id, algorithm_version),
+        (SPIKE_ALGORITHM_ID, "1.1.0" | "1.1.1") | (SPIKE_DROP_ALGORITHM_ID, "1.1.1")
+    ) {
+        return Err(QueueError::Json("unsupported_replay_reservation_estimator".into()));
+    }
+    let params = AlgorithmParams::deserialize(params)?;
+    if params.algorithm_id() != algorithm_id {
+        return Err(QueueError::Json("replay_algorithm_identity_mismatch".into()));
+    }
+    Ok(replay_work_minutes(from_unix, to_unix, &params))
 }
 
 pub(crate) fn admission(resource: AdmissionResource, limit: i64, requested: i64) -> QueueError {
@@ -157,9 +199,8 @@ fn work_minutes_of(row: &PgRow) -> Result<i64, QueueError> {
         return Ok(crate::runs::resistance::reservation_work_minutes(start, to));
     }
     let params: serde_json::Value = row.try_get("params")?;
-    let params: AlgorithmParams =
-        serde_json::from_value(params).map_err(|error| QueueError::Json(error.to_string()))?;
-    Ok(replay_work_minutes(from, to, &params))
+    let version: String = row.try_get("algorithm_version")?;
+    saved_replay_work_minutes(&algorithm, &version, from, to, &params)
 }
 
 pub(crate) async fn active_reservation_bytes(
@@ -168,7 +209,7 @@ pub(crate) async fn active_reservation_bytes(
     exclude_run_id: Option<i64>,
 ) -> Result<i64, QueueError> {
     let rows = sqlx::query(
-        "select from_ts, to_ts, params,algorithm_id,quality from replay_runs \
+        "select from_ts, to_ts, params,algorithm_id,algorithm_version,quality from replay_runs \
          where origin='manual' and status = any($1) and cache_hit = false and ($2::int4 is null or id <> $2)",
     )
     .bind(PENDING.as_slice())
@@ -200,6 +241,40 @@ pub async fn reserve_replay_runs(
     limits: &ReplayAdmissionLimits,
     initial_status: ReserveStatus,
 ) -> Result<Vec<ReplayRun>, QueueError> {
+    let AlgorithmIdentity { algorithm_id, version: algorithm_version } = input.identity;
+    if algorithm_id != input.params.algorithm_id()
+        || algorithm_version != input.params.algorithm_version()
+    {
+        return Err(QueueError::Json("replay_algorithm_identity_mismatch".into()));
+    }
+    let params = serde_json::to_value(&input.params)?;
+    reserve_saved_replay_runs(
+        pool, input.identity, &input.instruments, (input.from_unix, input.to_unix), &params,
+        |instrument| canonical_cache_key(&CacheQuery {
+            exchange_code: instrument.exchange.clone(),
+            category: instrument.category.clone(),
+            symbol: instrument.symbol.clone(),
+            algorithm_id: algorithm_id.into(),
+            algorithm_version: algorithm_version.into(),
+            params: input.params.clone(),
+            from_unix: input.from_unix,
+            to_unix: input.to_unix,
+        }),
+        limits, initial_status,
+    ).await
+}
+
+async fn reserve_saved_replay_runs(
+    pool: &PgPool,
+    identity: AlgorithmIdentity,
+    instruments: &[AdmissionInstrument],
+    (from_unix, to_unix): (i64, i64),
+    params: &serde_json::Value,
+    cache_key: impl FnMut(&AdmissionInstrument) -> String,
+    limits: &ReplayAdmissionLimits,
+    initial_status: ReserveStatus,
+) -> Result<Vec<ReplayRun>, QueueError> {
+    let AlgorithmIdentity { algorithm_id, version: algorithm_version } = identity;
     let mut tx = pool.begin().await?;
     sqlx::query("select pg_advisory_xact_lock($1)")
         .bind(QUEUE_LOCK_KEY)
@@ -212,7 +287,7 @@ pub async fn reserve_replay_runs(
     .fetch_one(&mut *tx)
     .await?;
     let pending_count: i64 = count_row.try_get("n")?;
-    let requested_runs = pending_count + input.instruments.len() as i64;
+    let requested_runs = pending_count + instruments.len() as i64;
     if requested_runs > limits.max_pending_runs {
         return Err(admission(
             AdmissionResource::QueueJobs,
@@ -220,24 +295,7 @@ pub async fn reserve_replay_runs(
             requested_runs,
         ));
     }
-    let algorithm_id = input.params.algorithm_id().to_string();
-    let algorithm_version = input.params.algorithm_version().to_string();
-    let cache_keys: Vec<String> = input
-        .instruments
-        .iter()
-        .map(|instrument| {
-            canonical_cache_key(&CacheQuery {
-                exchange_code: instrument.exchange.clone(),
-                category: instrument.category.clone(),
-                symbol: instrument.symbol.clone(),
-                algorithm_id: algorithm_id.clone(),
-                algorithm_version: algorithm_version.clone(),
-                params: input.params.clone(),
-                from_unix: input.from_unix,
-                to_unix: input.to_unix,
-            })
-        })
-        .collect();
+    let cache_keys: Vec<String> = instruments.iter().map(cache_key).collect();
     let cached_rows = sqlx::query("select cache_key from replay_cache where cache_key = any($1)")
         .bind(&cache_keys)
         .fetch_all(&mut *tx)
@@ -250,8 +308,7 @@ pub async fn reserve_replay_runs(
         .iter()
         .filter(|key| !cached.contains(*key))
         .count() as i64;
-    let work_minutes =
-        replay_work_minutes(input.from_unix, input.to_unix, &input.params) * missing_runs;
+    let work_minutes = saved_replay_work_minutes(algorithm_id, algorithm_version, from_unix, to_unix, params)? * missing_runs;
     if work_minutes > limits.max_work_minutes {
         return Err(admission(
             AdmissionResource::WorkMinutes,
@@ -273,8 +330,8 @@ pub async fn reserve_replay_runs(
             requested_bytes,
         ));
     }
-    let batch_id: Option<i32> = if input.instruments.len() > 1 {
-        let first = &input.instruments[0];
+    let batch_id: Option<i32> = if instruments.len() > 1 {
+        let first = &instruments[0];
         let row = sqlx::query(
             "insert into replay_batches \
              (exchange_code, category, algorithm_id, algorithm_version, params, from_ts, to_ts, instrument_count) \
@@ -282,20 +339,20 @@ pub async fn reserve_replay_runs(
         )
         .bind(&first.exchange)
         .bind(&first.category)
-        .bind(&algorithm_id)
-        .bind(&algorithm_version)
-        .bind(serde_json::to_value(&input.params)?)
-        .bind(unix_to_ts(input.from_unix))
-        .bind(unix_to_ts(input.to_unix))
-        .bind(input.instruments.len() as i32)
+        .bind(algorithm_id)
+        .bind(algorithm_version)
+        .bind(params)
+        .bind(unix_to_ts(from_unix))
+        .bind(unix_to_ts(to_unix))
+        .bind(instruments.len() as i32)
         .fetch_one(&mut *tx)
         .await?;
         Some(row.try_get("id")?)
     } else {
         None
     };
-    let mut runs = Vec::with_capacity(input.instruments.len());
-    for (instrument, key) in input.instruments.iter().zip(&cache_keys) {
+    let mut runs = Vec::with_capacity(instruments.len());
+    for (instrument, key) in instruments.iter().zip(&cache_keys) {
         let row = sqlx::query(
             "insert into replay_runs \
              (exchange_code, category, symbol, from_ts, to_ts, algorithm_id, algorithm_version, params, status, cache_hit, batch_id) \
@@ -305,11 +362,11 @@ pub async fn reserve_replay_runs(
         .bind(&instrument.exchange)
         .bind(&instrument.category)
         .bind(&instrument.symbol)
-        .bind(unix_to_ts(input.from_unix))
-        .bind(unix_to_ts(input.to_unix))
-        .bind(&algorithm_id)
-        .bind(&algorithm_version)
-        .bind(serde_json::to_value(&input.params)?)
+        .bind(unix_to_ts(from_unix))
+        .bind(unix_to_ts(to_unix))
+        .bind(algorithm_id)
+        .bind(algorithm_version)
+        .bind(params)
         .bind(initial_status.as_str())
         .bind(cached.contains(key))
         .bind(batch_id)
@@ -349,8 +406,9 @@ pub async fn admit_replay_cache_miss(
         tx.commit().await?;
         return Ok(());
     }
-    let work_minutes =
-        replay_work_minutes(run.from_ts.timestamp(), run.to_ts.timestamp(), &run.params);
+    let work_minutes = saved_replay_work_minutes(
+        &run.algorithm_id, &run.algorithm_version, run.from_ts.timestamp(), run.to_ts.timestamp(), &run.params,
+    )?;
     if work_minutes > limits.max_work_minutes {
         return Err(admission(
             AdmissionResource::WorkMinutes,
@@ -558,6 +616,68 @@ pub async fn interrupt_queued_runs(pool: &PgPool) -> Result<u64, QueueError> {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    #[ignore = "requires a fresh disposable replay_module_*_test database on a local socket"]
+    async fn module_json_survives_reservation_and_cache_lookup() {
+        let options: sqlx::postgres::PgConnectOptions = std::env::var("TEST_DATABASE_URL")
+            .unwrap().parse().unwrap();
+        assert!(options.get_socket().is_some());
+        assert!(options.get_database().is_some_and(|name| {
+            name.starts_with("replay_module_") && name.ends_with("_test")
+        }));
+        let pool = sqlx::postgres::PgPoolOptions::new().max_connections(1)
+            .connect_with(options).await.unwrap();
+        let baseline = include_str!("../migrations/0010_baseline.sql").lines()
+            .filter(|line| !line.starts_with('\\') && !line.starts_with("SET transaction_timeout")
+                && !line.contains("set_config('search_path'"))
+            .collect::<Vec<_>>().join("\n");
+        sqlx::raw_sql(&baseline).execute(&pool).await.unwrap();
+        sqlx::raw_sql("create table kysely_migration(name varchar(255) primary key,timestamp varchar(255) not null); insert into kysely_migration values('0009_legacy','fixture')")
+            .execute(&pool).await.unwrap();
+        crate::migrate::ensure_migrations(&pool).await.unwrap();
+
+        let identity = AlgorithmIdentity { algorithm_id: "replay-reservation-fixture", version: "1" };
+        let instruments = [AdmissionInstrument { exchange: "bybit".into(), category: "linear".into(), symbol: "TEST".into() }];
+        let params = serde_json::json!({"warmupMinutes": 7, "shape": {"values": ["a,b"], "enabled": true}});
+        assert!(AlgorithmParams::deserialize(&params).is_err());
+        let range = (60, 121);
+        let key = |inst: &AdmissionInstrument| crate::module_replay_cache_key(
+            (identity.algorithm_id, identity.version), (&inst.exchange, &inst.category, &inst.symbol), range, params.clone(),
+        );
+        let limits = ReplayAdmissionLimits::default();
+        let constrained = ReplayAdmissionLimits { max_work_minutes: 8, ..limits };
+        let denied = reserve_saved_replay_runs(&pool, identity, &instruments, range, &params, key, &constrained, ReserveStatus::Queued).await;
+        assert!(matches!(denied, Err(QueueError::Admission(error))
+            if error.resource == AdmissionResource::WorkMinutes && error.requested == 9));
+        let runs = reserve_saved_replay_runs(&pool, identity, &instruments, range, &params, key, &limits, ReserveStatus::Queued).await.unwrap();
+        let run = &runs[0];
+        assert!(!run.cache_hit);
+        assert_eq!(run.params, params);
+        let from_row = crate::module_replay_cache_key(
+            (&run.algorithm_id, &run.algorithm_version), (&run.exchange_code, &run.category, &run.symbol),
+            (run.from_ts.timestamp(), run.to_ts.timestamp()), run.params.clone(),
+        );
+        assert_eq!(from_row, key(&instruments[0]));
+        let mut tx = pool.begin().await.unwrap();
+        assert_eq!(active_reservation_bytes(&mut tx, &limits, None).await.unwrap(),
+            9 * limits.estimated_bytes_per_work_minute + 4096);
+        tx.rollback().await.unwrap();
+        sqlx::query("insert into replay_cache (cache_key,exchange_code,category,symbol,algorithm_id,algorithm_version,params,from_ts,to_ts,setups,warmup_minutes,processed_minutes) select $2,exchange_code,category,symbol,algorithm_id,algorithm_version,params,from_ts,to_ts,'[]',7,2 from replay_runs where id=$1")
+            .bind(run.id as i32).bind(from_row).execute(&pool).await.unwrap();
+        let cached = reserve_saved_replay_runs(&pool, identity, &instruments, range, &params, key, &constrained, ReserveStatus::Queued).await.unwrap();
+        assert!(cached[0].cache_hit);
+        assert_eq!(sqlx::query("delete from replay_cache where cache_key=$1")
+            .bind(key(&instruments[0])).execute(&pool).await.unwrap().rows_affected(), 1);
+        let denied = admit_replay_cache_miss(&pool, &cached[0], &constrained).await;
+        assert!(matches!(denied, Err(QueueError::Admission(error))
+            if error.resource == AdmissionResource::WorkMinutes && error.requested == 9));
+        admit_replay_cache_miss(&pool, &cached[0], &limits).await.unwrap();
+        let mut tx = pool.begin().await.unwrap();
+        assert_eq!(active_reservation_bytes(&mut tx, &limits, None).await.unwrap(),
+            2 * (9 * limits.estimated_bytes_per_work_minute + 4096));
+        tx.rollback().await.unwrap();
+    }
+
     #[test]
     fn work_minutes_ceil_and_baseline_match_ts() {
         let params = AlgorithmParams::Spike(setups_domain::SpikeParams::default());
@@ -581,6 +701,39 @@ mod tests {
         assert_eq!(limits.max_work_minutes, 5_270_400_000);
         assert_eq!(limits.max_database_bytes, 50 * 1024 * 1024 * 1024);
         assert_eq!(limits.estimated_bytes_per_work_minute, 128);
+    }
+
+    #[test]
+    fn historical_spike_work_requires_saved_integer_baseline() {
+        assert_eq!(saved_replay_work_minutes(SPIKE_ALGORITHM_ID, "1.0.0", 0, 61,
+            &serde_json::json!({"baselineLongDays": 7})).unwrap(), 2 + 7 * 1440);
+        for params in [serde_json::json!({}), serde_json::json!({"baselineLongDays": "7"}),
+            serde_json::json!({"baselineLongDays": u64::from(u32::MAX) + 1})] {
+            assert!(matches!(saved_replay_work_minutes(SPIKE_ALGORITHM_ID, "1.0.0", 0, 61, &params),
+                Err(QueueError::Json(message)) if message == "invalid_historical_spike_baseline_long_days"));
+        }
+    }
+
+    #[test]
+    fn saved_replay_work_keeps_legacy_estimate_and_rejects_bad_params() {
+        for params in [
+            AlgorithmParams::default(),
+            AlgorithmParams::SpikeDrop(setups_domain::SpikeDropParams::default()),
+        ] {
+            let mut saved = serde_json::to_value(&params).unwrap();
+            saved["legacyExtra"] = serde_json::json!(true);
+            let id = params.algorithm_id();
+            assert_eq!(saved_replay_work_minutes(id, "1.1.1", 0, 61, &saved).unwrap(), 2 + 30 * 1440);
+            for (id, version) in [(id, "unknown"), ("unknown", "1.1.1")] {
+                assert!(matches!(saved_replay_work_minutes(id, version, 0, 61, &saved),
+                    Err(QueueError::Json(message)) if message == "unsupported_replay_reservation_estimator"));
+            }
+            let other = if id == SPIKE_ALGORITHM_ID { SPIKE_DROP_ALGORITHM_ID } else { SPIKE_ALGORITHM_ID };
+            assert!(matches!(saved_replay_work_minutes(other, "1.1.1", 0, 61, &saved),
+                Err(QueueError::Json(message)) if message == "replay_algorithm_identity_mismatch"));
+            saved["baselineLongDays"] = serde_json::json!("bad");
+            assert!(matches!(saved_replay_work_minutes(id, "1.1.1", 0, 61, &saved), Err(QueueError::Json(_))));
+        }
     }
 
     #[test]

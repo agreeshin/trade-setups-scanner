@@ -67,6 +67,7 @@ struct Market {
     reached: Notify,
     release: Notify,
     parallel_gate: Option<(Semaphore, Semaphore)>,
+    evict_on_catalog: Mutex<Option<(sqlx::PgPool, String)>>,
 }
 fn candle(m: &Market, id: i64, open: i64) -> Value {
     if id == BTC_ID {
@@ -91,6 +92,11 @@ fn offline(m: &Market) -> bool {
 async fn catalog(State(m): State<Arc<Market>>) -> Response {
     if offline(&m) {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
+    let eviction = m.evict_on_catalog.lock().unwrap().take();
+    if let Some((pool, key)) = eviction {
+        assert_eq!(sqlx::query("delete from replay_cache where cache_key=$1")
+            .bind(key).execute(&pool).await.unwrap().rows_affected(), 1);
     }
     let mut instruments = vec![
         json!({"id":7,"exchange":"bybit","category":"linear","symbol":"TEST","status":"Trading"}),
@@ -336,7 +342,7 @@ async fn native_replay_api_queue_full_prefix_cache_legacy_and_no_notifications()
         market_key: "fixture-market-key".into(),
         limits: ReplayAdmissionLimits::default(),
     });
-    let app = replay_router(state.clone()).merge(batches_router(state));
+    let app = replay_router(state.clone()).merge(batches_router(state.clone()));
     let mut jobs = Some(setups_worker::start_replay_jobs(
         pool.clone(),
         base.clone(),
@@ -347,20 +353,43 @@ async fn native_replay_api_queue_full_prefix_cache_legacy_and_no_notifications()
     .await
     .unwrap());
     let result=std::panic::AssertUnwindSafe(async {
+        use setups_db::admission::{AdmissionInstrument, QueueError, ReplayAdmissionInput, enqueue_replay_runs};
+        use setups_domain::parameter_metadata::{AlgorithmIdentity, SPIKE_DROP_IDENTITY, SPIKE_IDENTITY};
+
+        let mut mismatch = ReplayAdmissionInput {
+            identity: SPIKE_DROP_IDENTITY,
+            instruments: ["TEST", "OTHER"].into_iter().map(|symbol| AdmissionInstrument {
+                exchange: "bybit".into(), category: "linear".into(), symbol: symbol.into(),
+            }).collect(),
+            from_unix: FROM,
+            to_unix: END + 1,
+            params: setups_domain::AlgorithmParams::default(),
+        };
+        for identity in [SPIKE_DROP_IDENTITY, AlgorithmIdentity { version: "wrong-version", ..SPIKE_IDENTITY }] {
+            mismatch.identity = identity;
+            assert!(matches!(enqueue_replay_runs(&pool, &mismatch, &ReplayAdmissionLimits::default()).await,
+                Err(QueueError::Json(message)) if message == "replay_algorithm_identity_mismatch"));
+        }
         let legacy=json!({"instruments":[{"exchange":"bybit","category":"linear","symbol":"TEST"}],"fromUnix":FROM,"toUnix":END+1,"async":true});
         for path in ["/v1/replay-preflight", "/v1/replay-runs"] {
             let mut unknown=legacy.clone();
             unknown["algorithmId"]=json!("unknown-replay-fixture");
             assert_eq!(request(&app,"POST",path,unknown).await,
                 (StatusCode::BAD_REQUEST,json!({"error":"unknown_algorithm"})));
-            let mut wrong_version=legacy.clone();
-            wrong_version["algorithmVersion"]=json!("wrong-version");
-            assert_eq!(request(&app,"POST",path,wrong_version).await,
-                (StatusCode::BAD_REQUEST,json!({"error":"algorithm_version_changed_repeat_preflight"})));
+            for id in [setups_domain::SPIKE_ALGORITHM_ID, setups_domain::SPIKE_DROP_ALGORITHM_ID] {
+                let mut wrong_version=legacy.clone();
+                wrong_version["algorithmId"]=json!(id);
+                wrong_version["algorithmVersion"]=json!("wrong-version");
+                assert_eq!(request(&app,"POST",path,wrong_version).await,
+                    (StatusCode::BAD_REQUEST,json!({"error":"algorithm_version_changed_repeat_preflight"})));
+            }
         }
+        assert_eq!(sqlx::query_as::<_, (i64, i64)>("select (select count(*) from replay_batches), (select count(*) from replay_runs)")
+            .fetch_one(&pool).await.unwrap(), (0, 0));
         let (status, default_preflight)=request(&app,"POST","/v1/replay-preflight",legacy.clone()).await;
         assert_eq!(status,StatusCode::OK,"{default_preflight}");
         assert_eq!(default_preflight["request"]["algorithmId"],setups_domain::SPIKE_ALGORITHM_ID);
+        assert_eq!(default_preflight["request"]["params"],json!(setups_domain::SpikeParams::default()));
         let mut drop_request=legacy.clone();
         drop_request["algorithmId"]=json!(setups_domain::SPIKE_DROP_ALGORITHM_ID);
         let (status, drop_preflight)=request(&app,"POST","/v1/replay-preflight",drop_request).await;
@@ -410,7 +439,9 @@ async fn native_replay_api_queue_full_prefix_cache_legacy_and_no_notifications()
             params: setups_domain::AlgorithmParams::Spike(setups_domain::SpikeParams::default()),
             from_unix: from, to_unix: END + 1,
         };
-        let params = json!(query.params);
+        let mut params = json!(query.params);
+        // Historical rows can contain fields discarded by the legacy codec.
+        params["legacyExtra"] = json!(true);
         let enqueue_retired = || async {
             sqlx::query_scalar::<_, i32>("insert into replay_runs (exchange_code, category, symbol, algorithm_id, algorithm_version, params, from_ts, to_ts, origin) values ('bybit','linear','TEST',$1,$2,$3,to_timestamp($4),to_timestamp($5),'manual') returning id")
                 .bind(&query.algorithm_id).bind(version).bind(&params).bind(from).bind(END + 1)
@@ -431,6 +462,66 @@ async fn native_replay_api_queue_full_prefix_cache_legacy_and_no_notifications()
             .bind(hit_id).fetch_one(&pool).await.unwrap();
         assert_eq!(cached, (true, 2, 7));
         assert_eq!(market.calls.load(Ordering::SeqCst), calls_before);
+        let query = setups_db::CacheQuery {
+            algorithm_version: setups_domain::SPIKE_ALGORITHM_VERSION.into(),
+            from_unix: 30 * 1440 * 60,
+            to_unix: 30 * 1440 * 60 + 60,
+            ..query
+        };
+        let key = setups_db::canonical_cache_key(&query);
+        let body = json!({"instruments":[{"exchange":"bybit","category":"linear","symbol":"TEST"}],
+            "fromUnix":query.from_unix,"toUnix":query.to_unix,"params":query.params});
+        let limited = replay_router(Arc::new(ReplayState {
+            pool: pool.clone(), auth: state.auth.clone(), market_url: base.clone(),
+            market_key: state.market_key.clone(),
+            limits: ReplayAdmissionLimits { max_work_minutes: 1, ..state.limits },
+        }));
+        for (router, expected) in [(&limited, "failed"), (&app, "done")] {
+            sqlx::query("insert into replay_cache (cache_key, exchange_code, category, symbol, algorithm_id, algorithm_version, params, from_ts, to_ts, setups, warmup_minutes, processed_minutes) values ($1,'bybit','linear','TEST',$2,$3,$4,to_timestamp($5),to_timestamp($6),'[]',2,7)")
+                .bind(&key).bind(&query.algorithm_id).bind(&query.algorithm_version)
+                .bind(json!(query.params)).bind(query.from_unix).bind(query.to_unix).execute(&pool).await.unwrap();
+            *market.evict_on_catalog.lock().unwrap() = Some((pool.clone(), key.clone()));
+            let reads = market.reads.load(Ordering::SeqCst);
+            let (status, response) = request(router,"POST","/v1/replay-runs",body.clone()).await;
+            assert_eq!(status, StatusCode::OK, "{response}");
+            let run = &response["runs"][0];
+            assert_eq!(run["status"], expected, "{response}");
+            if expected == "failed" {
+                assert!(run["error"].as_str().unwrap().contains("work_minutes"), "{response}");
+                assert_eq!(market.reads.load(Ordering::SeqCst), reads);
+            } else {
+                assert_eq!(run["cacheHit"], false);
+                assert!(market.reads.load(Ordering::SeqCst) > reads);
+            }
+        }
+        let legacy_setup = json!(setups_domain::SpikeSetup {
+            algorithm_id: query.algorithm_id.clone(), algorithm_version: query.algorithm_version.clone(),
+            open_time_unix: query.from_unix, close_time_unix: query.to_unix,
+            close_price: "100.00000001".into(), params: query.params.clone(), details: None,
+        });
+        let mut independent_setup = legacy_setup.clone();
+        independent_setup["params"] = json!({"fixtureThreshold":"0.00000001","nested":{"enabled":true}});
+        assert!(serde_json::from_value::<setups_domain::SpikeSetup>(independent_setup.clone()).is_err());
+        for setup in [legacy_setup, independent_setup] {
+            let saved = json!([setup]);
+            assert_eq!(sqlx::query("update replay_cache set setups=$2 where cache_key=$1")
+                .bind(&key).bind(&saved).execute(&pool).await.unwrap().rows_affected(), 1);
+            let reads = market.reads.load(Ordering::SeqCst);
+            let (status, response) = request(&app,"POST","/v1/replay-runs",body.clone()).await;
+            assert_eq!(status, StatusCode::OK, "{response}");
+            let run = &response["runs"][0];
+            assert_eq!(run["status"], "done");
+            assert_eq!(run["cacheHit"], true);
+            assert_eq!(market.reads.load(Ordering::SeqCst), reads);
+            let run_id = run["id"].as_i64().unwrap();
+            let persisted: Value = sqlx::query_scalar("select setups from replay_runs where id=$1")
+                .bind(run_id as i32).fetch_one(&pool).await.unwrap();
+            assert_eq!(persisted, saved);
+            let (status, page) = request(&app,"GET",&format!("/v1/replay-runs/{run_id}"),Value::Null).await;
+            assert_eq!(status, StatusCode::OK, "{page}");
+            assert_eq!(page["setups"][0]["params"], saved[0]["params"]);
+            assert_eq!(page["setups"][0]["closePrice"], saved[0]["closePrice"]);
+        }
         let (status,page)=request(&app,"GET",&format!("/v1/replay-runs/{id}?limit=500"),Value::Null).await;
         assert_eq!(status,StatusCode::OK,"{page}");assert!(page["total"].as_i64().unwrap()>0,"old resistance must remain active beyond 65536 minutes: {page}");
         assert_eq!(page["run"]["quality"]["source"]["canonicalStart"],0);assert_eq!(page["run"]["quality"]["complete"],true);
@@ -884,6 +975,49 @@ async fn native_replay_api_queue_full_prefix_cache_legacy_and_no_notifications()
         eprintln!("NATIVE_REPLAY_2938_PARTIAL_GAP processed=70000 missing_bars=2 evaluated=13795 unavailable=10000 sticky_gap=true cached_quality_intervals_match=true source_requests_on_repeat=0");
 
         jobs.take().unwrap().stop().await;
+        // Claim explicitly so eviction is guaranteed to occur after admission and before execution.
+        for allowed in [true, false] {
+            let from = 30 * 1440 * 60;
+            let to = from + if allowed { 120 } else { ReplayAdmissionLimits::default().max_work_minutes * 60 };
+            let input = ReplayAdmissionInput {
+                identity: SPIKE_IDENTITY,
+                instruments: vec![AdmissionInstrument { exchange: "bybit".into(), category: "linear".into(), symbol: "TEST".into() }],
+                from_unix: from, to_unix: to, params: setups_domain::AlgorithmParams::default(),
+            };
+            let key = setups_db::canonical_cache_key(&setups_db::CacheQuery {
+                exchange_code: "bybit".into(), category: "linear".into(), symbol: "TEST".into(),
+                algorithm_id: SPIKE_IDENTITY.algorithm_id.into(), algorithm_version: SPIKE_IDENTITY.version.into(),
+                from_unix: from, to_unix: to, params: input.params.clone(),
+            });
+            sqlx::query("insert into replay_cache (cache_key, exchange_code, category, symbol, algorithm_id, algorithm_version, params, from_ts, to_ts, setups, warmup_minutes, processed_minutes) values ($1,'bybit','linear','TEST',$2,$3,$4,to_timestamp($5),to_timestamp($6),'[]',2,7)")
+                .bind(&key).bind(SPIKE_IDENTITY.algorithm_id).bind(SPIKE_IDENTITY.version)
+                .bind(json!(input.params)).bind(from).bind(to).execute(&pool).await.unwrap();
+            let queued = enqueue_replay_runs(&pool, &input, &state.limits).await.unwrap();
+            assert_eq!(queued.len(), 1);
+            assert!(queued[0].cache_hit);
+            assert_eq!(sqlx::query("delete from replay_cache where cache_key=$1")
+                .bind(&key).execute(&pool).await.unwrap().rows_affected(), 1);
+            let Some(setups_db::runs::resistance::Claimed::Legacy(run)) = setups_db::runs::resistance::claim(&pool, 1).await.unwrap() else {
+                panic!("expected a queued numeric replay");
+            };
+            assert_eq!(run.id, queued[0].id);
+            let calls = market.calls.load(Ordering::SeqCst);
+            let reads = market.reads.load(Ordering::SeqCst);
+            setups_worker::execute_queued_run(&pool, &run, &base, &state.market_key, &AtomicBool::new(false)).await;
+            let (status, cache_hit, error): (String, bool, Option<String>) = sqlx::query_as("select status, cache_hit, error from replay_runs where id=$1")
+                .bind(run.id as i32).fetch_one(&pool).await.unwrap();
+            let cached: bool = sqlx::query_scalar("select exists(select 1 from replay_cache where cache_key=$1)")
+                .bind(&key).fetch_one(&pool).await.unwrap();
+            assert_eq!(cached, allowed);
+            if allowed {
+                assert_eq!((status.as_str(), cache_hit, error), ("done", false, None));
+                assert!(market.reads.load(Ordering::SeqCst) > reads);
+            } else {
+                assert_eq!(status, "failed");
+                assert!(error.unwrap().contains("work_minutes limit exceeded"));
+                assert_eq!(market.calls.load(Ordering::SeqCst), calls);
+            }
+        }
         jobs = Some(setups_worker::start_replay_jobs(
             pool.clone(), base.clone(), "fixture-market-key".into(), 2, Duration::from_millis(10),
         ).await.unwrap());

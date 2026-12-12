@@ -553,7 +553,7 @@ async fn independent_jobs_share_capacity_and_manual_continuous_reservations() {
         let second = seed(&pool, "foreign", "second").await;
         let third = seed(&pool, "admin", "third").await;
         let limits = ReplayAdmissionLimits::default();
-        let input = ReplayAdmissionInput { instruments: vec![AdmissionInstrument {
+        let input = ReplayAdmissionInput { identity: setups_domain::parameter_metadata::SPIKE_IDENTITY, instruments: vec![AdmissionInstrument {
             exchange: "bybit".into(), category: "linear".into(), symbol: "MANUAL".into(),
         }], from_unix: START, to_unix: CUTOFF, params: AlgorithmParams::default() };
         let manual = admission::reserve_replay_runs(&pool, &input, &limits, ReserveStatus::Running).await.unwrap();
@@ -636,6 +636,111 @@ async fn independent_jobs_share_capacity_and_manual_continuous_reservations() {
             actual::fail(&pool, &after_settlement, "fixture-done").await.unwrap();
         }
         assert!(violations.is_empty(), "shared manual/actual admission violations: {}", violations.join("; "));
+    }).await;
+}
+
+#[tokio::test]
+#[ignore = "explicit loopback TEST_DATABASE_URL and CREATEDB required"]
+async fn unknown_active_replay_version_blocks_admission_until_cancelled() {
+    isolated(|pool| async move {
+        use setups_domain::parameter_metadata::SPIKE_IDENTITY;
+
+        let limits = ReplayAdmissionLimits::default();
+        let mut input = ReplayAdmissionInput {
+            identity: SPIKE_IDENTITY,
+            instruments: vec![AdmissionInstrument {
+                exchange: "bybit".into(), category: "linear".into(), symbol: "OLD".into(),
+            }],
+            from_unix: START, to_unix: CUTOFF, params: AlgorithmParams::default(),
+        };
+        let old = admission::enqueue_replay_runs(&pool, &input, &limits).await.unwrap().remove(0);
+        let old_id = old.id as i32;
+        let before: Value = sqlx::query_scalar(
+            "update replay_runs set algorithm_version='unknown-estimator-fixture' where id=$1 returning to_jsonb(replay_runs)",
+        ).bind(old_id).fetch_one(&pool).await.unwrap();
+        assert_eq!(before["status"], "queued");
+        assert_eq!(before["cache_hit"], false);
+
+        input.instruments = ["NEW-A", "NEW-B"].into_iter().map(|symbol| AdmissionInstrument {
+            exchange: "bybit".into(), category: "linear".into(), symbol: symbol.into(),
+        }).collect();
+        let outcome = admission::enqueue_replay_runs(&pool, &input, &limits).await;
+        assert!(matches!(&outcome, Err(admission::QueueError::Json(message))
+            if message == "unsupported_replay_reservation_estimator"), "{outcome:?}");
+        let after: Value = sqlx::query_scalar("select to_jsonb(r) from replay_runs r where id=$1")
+            .bind(old_id).fetch_one(&pool).await.unwrap();
+        assert_eq!(after, before);
+        let counts: (i64, i64) = sqlx::query_as(
+            "select (select count(*) from replay_batches), (select count(*) from replay_runs)",
+        ).fetch_one(&pool).await.unwrap();
+        assert_eq!(counts, (0, 1));
+
+        let cancelled = admission::cancel_replay_run(&pool, old.id).await.unwrap().unwrap();
+        assert_eq!(cancelled.status, "cancelled");
+        assert_eq!(cancelled.algorithm_version, "unknown-estimator-fixture");
+        let admitted = admission::enqueue_replay_runs(&pool, &input, &limits).await.unwrap();
+        assert_eq!(admitted.len(), 2);
+        assert!(admitted[0].batch_id.is_some());
+        assert_eq!(admitted[0].batch_id, admitted[1].batch_id);
+        assert!(admitted.iter().all(|run| run.status == "queued"));
+    }).await;
+}
+
+#[tokio::test]
+#[ignore = "explicit loopback TEST_DATABASE_URL and CREATEDB required"]
+async fn historical_spike_110_reserves_bytes_without_enabling_new_runs() {
+    // Effective defaults from the 1.1.0 writer in c9b66f2.
+    historical_spike_reserves_bytes("1.1.0", json!({"priceGrowthPct":"12","windowMinutes":5,
+        "baselineLongDays":30,"baselineShortDays":7,"volumeMultiplier":"3","cooldownMinutes":5,
+        "maxGapPercent":"1","maxConsecutiveGapMinutes":5,"requiredRecentMinutes":10})).await;
+}
+
+#[tokio::test]
+#[ignore = "explicit loopback TEST_DATABASE_URL and CREATEDB required"]
+async fn historical_spike_100_reserves_bytes_without_enabling_new_runs() {
+    // Effective defaults from the 1.0.0 writer in 11ba1a7.
+    historical_spike_reserves_bytes("1.0.0", json!({"priceGrowthPct":"12","windowMinutes":5,
+        "baselineLongDays":30,"baselineShortDays":7,"volumeMultiplier":"3","cooldownMinutes":5})).await;
+}
+
+async fn historical_spike_reserves_bytes(version: &'static str, params: Value) {
+    isolated(move |pool| async move {
+        use setups_domain::parameter_metadata::{AlgorithmIdentity, SPIKE_IDENTITY};
+
+        let limits = ReplayAdmissionLimits::default();
+        let mut input = ReplayAdmissionInput {
+            identity: AlgorithmIdentity { version, ..SPIKE_IDENTITY },
+            instruments: vec![AdmissionInstrument {
+                exchange: "bybit".into(), category: "linear".into(), symbol: "NEW".into(),
+            }],
+            from_unix: START,
+            to_unix: CUTOFF,
+            params: AlgorithmParams::default(),
+        };
+        assert!(matches!(admission::enqueue_replay_runs(&pool, &input, &limits).await,
+            Err(admission::QueueError::Json(message)) if message == "replay_algorithm_identity_mismatch"));
+        input.identity = SPIKE_IDENTITY;
+
+        let old_id: i32 = sqlx::query_scalar(
+            "insert into replay_runs (exchange_code, category, symbol, algorithm_id, algorithm_version, params, from_ts, to_ts, status) \
+             values ('bybit', 'linear', 'OLD', $1, $2, $3, to_timestamp($4), to_timestamp($5), 'running') returning id",
+        ).bind(SPIKE_IDENTITY.algorithm_id).bind(version).bind(&params).bind(START).bind(CUTOFF)
+            .fetch_one(&pool).await.unwrap();
+        let used: i64 = sqlx::query_scalar("select pg_database_size(current_database())::bigint")
+            .fetch_one(&pool).await.unwrap();
+        let one_run_bytes = (30 * 1440 + 10) * limits.estimated_bytes_per_work_minute + 4096;
+        let constrained = ReplayAdmissionLimits { max_database_bytes: used + 2 * one_run_bytes - 1, ..limits };
+        let denied = admission::enqueue_replay_runs(&pool, &input, &constrained).await;
+        assert!(matches!(&denied, Err(admission::QueueError::Admission(error))
+            if error.resource == admission::AdmissionResource::DatabaseBytes
+                && error.requested == used + 2 * one_run_bytes), "{denied:?}");
+        let exact = ReplayAdmissionLimits { max_database_bytes: used + 2 * one_run_bytes, ..limits };
+        let admitted = admission::enqueue_replay_runs(&pool, &input, &exact).await.unwrap();
+        assert_eq!(admitted.len(), 1);
+        let old: (String, String, Value) = sqlx::query_as(
+            "select algorithm_version, status, params from replay_runs where id = $1",
+        ).bind(old_id).fetch_one(&pool).await.unwrap();
+        assert_eq!(old, (version.into(), "running".into(), params));
     }).await;
 }
 

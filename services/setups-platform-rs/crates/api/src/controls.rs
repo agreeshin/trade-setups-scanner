@@ -64,7 +64,7 @@ const ALGORITHMS: &[AlgorithmRegistration] = &[
         description: "Нейтральный WATCH: рост цены и оборот выше короткой или длинной базы. Общая конфигурация для истории и live.",
         manual_study: ManualStudyFormat::Numeric,
         numeric_module: Some(ManualNumericModule::SPIKE),
-        replay: Some(crate::replay::ReplayAdapter::SPIKE),
+        replay: Some(crate::replay::ReplayAdapter::Numeric),
         continuous: Some(ContinuousAdapter::Legacy),
         actual_refresh: true,
         manual_executor: crate::optimization::manual_runtime::numeric,
@@ -76,7 +76,7 @@ const ALGORITHMS: &[AlgorithmRegistration] = &[
         description: "Нейтральный WATCH: падение цены и оборот выше короткой или длинной базы. Общая конфигурация для истории и live.",
         manual_study: ManualStudyFormat::Numeric,
         numeric_module: Some(ManualNumericModule::SPIKE_DROP),
-        replay: Some(crate::replay::ReplayAdapter::SPIKE_DROP),
+        replay: Some(crate::replay::ReplayAdapter::Numeric),
         continuous: Some(ContinuousAdapter::Legacy),
         actual_refresh: true,
         manual_executor: crate::optimization::manual_runtime::numeric,
@@ -155,9 +155,9 @@ pub(crate) fn algorithm_version(id: &str) -> Option<&'static str> {
     algorithm_registration(id).map(|registration| registration.identity.version)
 }
 
-pub(crate) fn replay_adapter(id: &str) -> Option<(&'static str, crate::replay::ReplayAdapter)> {
+pub(crate) fn replay_adapter(id: &str) -> Option<(AlgorithmIdentity, crate::replay::ReplayAdapter)> {
     let registration = algorithm_registration(id)?;
-    Some((registration.identity.version, registration.replay?))
+    Some((registration.identity, registration.replay?))
 }
 
 pub(crate) fn manual_study_format(id: &str) -> Option<ManualStudyFormat> {
@@ -1503,7 +1503,7 @@ mod tests {
         for identity in expected {
             let id = identity.algorithm_id;
             assert_eq!(algorithm_dto(id, None)["version"], identity.version);
-            assert_eq!(replay_adapter(id).map(|(version, _)| version), Some(identity.version));
+            assert_eq!(replay_adapter(id).map(|(identity, _)| identity), Some(identity));
         }
         assert!(replay_adapter("unknown-algorithm").is_none());
         assert!(replay_adapter("manual-numeric-fixture").is_none());
