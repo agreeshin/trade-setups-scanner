@@ -50,6 +50,7 @@ pub type ParameterDecoder = fn(Value) -> serde_json::Result<AlgorithmParams>;
 #[derive(Clone, Copy)]
 pub struct NumericParameters {
     pub version: &'static str,
+    pub service_replay: bool,
     pub fields: fn() -> Value,
     pub defaults: fn() -> AlgorithmParams,
     pub decode: ParameterDecoder,
@@ -57,6 +58,7 @@ pub struct NumericParameters {
 
 pub const SPIKE_PARAMETERS: NumericParameters = NumericParameters {
     version: SPIKE_ALGORITHM_VERSION,
+    service_replay: true,
     fields: || fields(
             "priceGrowthPct",
             "Рост цены",
@@ -69,6 +71,7 @@ pub const SPIKE_PARAMETERS: NumericParameters = NumericParameters {
 
 pub const SPIKE_DROP_PARAMETERS: NumericParameters = NumericParameters {
     version: SPIKE_DROP_ALGORITHM_VERSION,
+    service_replay: true,
     fields: || fields(
             "priceDropPct",
             "Падение цены",

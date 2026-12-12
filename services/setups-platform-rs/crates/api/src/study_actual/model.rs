@@ -160,7 +160,7 @@ pub(super) fn validate_replay_params(
 ) -> Result<(), &'static str> {
     if params.algorithm_id() != id
         || !setups_domain::parameter_metadata::numeric_parameters(id)
-            .is_some_and(|registration| registration.version == version)
+            .is_some_and(|registration| registration.service_replay && registration.version == version)
     {
         return Err("algorithm_version_unavailable");
     }
@@ -463,6 +463,27 @@ mod tests {
         forecast::ForecastRecipe,
         trend::{TrendBendDays, TrendBlendLambda, TrendMode},
     };
+
+    #[test]
+    fn service_replay_preserves_numeric_validation_errors() {
+        use setups_domain::{SpikeDropParams, SpikeParams, resistance::RESISTANCE_SHORT_ALGORITHM_ID};
+
+        for (params, invalid) in [
+            (AlgorithmParams::default(), AlgorithmParams::Spike(SpikeParams {
+                volume_multiplier: "0".into(), ..SpikeParams::default()
+            })),
+            (AlgorithmParams::SpikeDrop(SpikeDropParams::default()), AlgorithmParams::SpikeDrop(SpikeDropParams {
+                volume_multiplier: "0".into(), ..SpikeDropParams::default()
+            })),
+        ] {
+            let id = params.algorithm_id();
+            let version = params.algorithm_version();
+            assert_eq!(validate_replay_params(id, version, &params), Ok(()));
+            assert_eq!(validate_replay_params(id, "unsupported", &invalid), Err("algorithm_version_unavailable"));
+            assert_eq!(validate_replay_params(id, version, &invalid), Err("winning_parameters_unavailable"));
+            assert_eq!(validate_replay_params(RESISTANCE_SHORT_ALGORITHM_ID, version, &params), Err("algorithm_version_unavailable"));
+        }
+    }
 
     fn objective_spec(mode: TrendMode, forecast: Option<ForecastRecipe>) -> StudyRequest {
         serde_json::from_value(json!({
