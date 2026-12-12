@@ -69,7 +69,14 @@ async fn fixture(case: &str) {
             .execute(&pool).await.unwrap();
         setups_db::migrate::ensure_migrations(&pool).await.unwrap();
         continuous::configure(&pool,"admin","resistance_short",&json!({"adaptiveEnabled":true}),&[0.0]).await.unwrap();
-        continuous::profiles::set_permission(&pool,"admin","resistance_short",true).await.unwrap();
+        let permission = continuous::profiles::set_permission(&pool,"admin","resistance_short",true).await.unwrap();
+        if case == "strong_runtime_cancel_cleanup" {
+            assert!(matches!(permission, continuous::profiles::PermissionOutcome::Conflict("native_activation_authority_cut_closed")));
+            // Model a previously admitted profile in the disposable database only.
+            let changed = sqlx::query("update adaptive_live_permissions set enabled=true where owner_id='admin' and algorithm_id='resistance_short' and not enabled")
+                .execute(&pool).await.unwrap();
+            assert_eq!(changed.rows_affected(), 1);
+        }
         setups_db::settings_set(&pool,"live",&json!({"enabled":true})).await.unwrap();
         let slot: i64 = sqlx::query_scalar("select id from continuous_slots where algorithm_id='resistance_short'").fetch_one(&pool).await.unwrap();
         let base = (chrono::Utc::now().timestamp()-6000).div_euclid(900)*900;
@@ -106,8 +113,15 @@ async fn fixture(case: &str) {
                 owner.native_promotion_tick(&pool,&pool,&md.client,&catalog,f,&stopped).await.unwrap();
                 assert!(owner.warmup.as_ref().unwrap().native.as_ref().unwrap().hot_preparation.is_some());
                 assert_eq!(fixture.attempts.load(Ordering::SeqCst),0);
-                owner.shutdown_warmup(&pool).await.unwrap();
+                assert!(native_store::pending_lease_current(&pool,&lease).await.unwrap());
+                assert!(owner.shutdown_warmup(&pool).await.unwrap());
                 assert!(owner.warmup.is_none(),"owner teardown must drop retained proof metadata");
+                assert!(!permit.current());
+                assert!(!native_store::pending_lease_current(&pool,&lease).await.unwrap());
+                assert_eq!(fixture.attempts.load(Ordering::SeqCst),0);
+                let active: Option<i64> = sqlx::query_scalar("select active_generation_id from continuous_slots where id=$1")
+                    .bind(slot).fetch_one(&pool).await.unwrap();
+                assert_eq!(active,Some(old.generation_id));
                 return;
             }
             fixture.discard_successful_reply.store(true,Ordering::SeqCst);
