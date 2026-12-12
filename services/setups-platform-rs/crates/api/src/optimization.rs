@@ -296,7 +296,7 @@ async fn create_study(
         // Match the native executor's hard limits; the mapper intersects every
         // applicable ceiling with the trusted server config, never request JSON.
         let admitted = match manual_resistance_request::decode_admitted_manual_request(
-            body.as_bytes(), &state.config, setups_optimizer::ResistanceStudyLimits::default(),
+            body.as_bytes(), &state.config, state.config.manual_resistance_limits(),
         ) {
             Ok(admitted) => admitted,
             Err(setups_optimizer::StudyError::ResourceLimit { resource, limit, requested }) => {
@@ -944,12 +944,14 @@ fn settle_archive_failure(payload:&mut TerminalPayload,error:&setups_db::DbError
 pub(crate) struct JobError {
     pub(crate) code: &'static str,
     pub(crate) message: String,
+    manual_output_budget_failure: Option<Box<setups_optimizer::ResistanceManualOutputBudgetFailure>>,
 }
 impl JobError {
     pub(crate) fn new(code: &'static str, message: impl Into<String>) -> Self {
         Self {
             code,
             message: message.into().chars().take(500).collect(),
+            manual_output_budget_failure: None,
         }
     }
 }

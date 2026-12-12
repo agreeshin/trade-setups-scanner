@@ -516,6 +516,52 @@ fn setup_heap(setup: &ResistanceShortSetup) -> usize {
             * size_of::<ResistanceTimeframe>()
 }
 
+// Stack-owned by one Manual evaluation. No payloads, per-vector collection,
+// logger or references survive the call; other adapters pass None.
+#[derive(Default)]
+struct OutputBudgetAccounting {
+    emitted_setups: usize,
+    nonempty_vectors: usize,
+    fixed_overhead_bytes: usize,
+    reserved_setup_slots: usize,
+    accepted_setup_heap_bytes: usize,
+    failure: Option<ResistanceManualOutputBudgetFailure>,
+}
+impl OutputBudgetAccounting {
+    fn check(
+        &mut self,
+        resource: &'static str,
+        stage: &'static str,
+        requested: usize,
+        limit: usize,
+    ) {
+        if requested > limit {
+            let accepted = self
+                .fixed_overhead_bytes
+                .saturating_add(
+                    self.reserved_setup_slots
+                        .saturating_mul(size_of::<ResistanceShortSetup>()),
+                )
+                .saturating_add(self.accepted_setup_heap_bytes);
+            self.failure = Some(ResistanceManualOutputBudgetFailure {
+                resource,
+                stage,
+                requested: requested as u128,
+                limit: limit as u128,
+                emitted_setups: self.emitted_setups,
+                nonempty_vectors: self.nonempty_vectors,
+                fixed_overhead_bytes: self.fixed_overhead_bytes,
+                used_setup_slots: self.emitted_setups,
+                reserved_setup_slots: self.reserved_setup_slots,
+                setup_slot_bytes: size_of::<ResistanceShortSetup>(),
+                accepted_setup_heap_bytes: self.accepted_setup_heap_bytes,
+                accepted_prefix_budget_bytes: accepted,
+                pending_failed_charge_bytes: requested.saturating_sub(accepted),
+            });
+        }
+    }
+}
+
 /// Evaluate only this admitted batch. No product expansion, cache, late-trial
 /// spool, optimizer routing or private checkpoint/persisted-format changes.
 /// Error/cancel returns no partial result; all local cores/frames/outputs drop.
@@ -571,7 +617,24 @@ fn evaluate_resistance_batch_impl(
     options: &ResistanceBatchOptions,
     limits: &ResistanceBatchLimits,
     cancel: &CancelToken,
+    storage: Option<ResistanceBatchStorage<'_>>,
+    progress: &mut dyn FnMut(ResistanceBatchProgress),
+) -> Result<ResistanceBatchResult> {
+    evaluate_resistance_batch_with_output_budget_impl(
+        input, plan, candidates, options, limits, cancel, storage, None, progress,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_resistance_batch_with_output_budget_impl(
+    input: &ResistanceStudyInput,
+    plan: &ResistanceBatchPlan,
+    candidates: &[ResistanceBatchCandidate],
+    options: &ResistanceBatchOptions,
+    limits: &ResistanceBatchLimits,
+    cancel: &CancelToken,
     mut storage: Option<ResistanceBatchStorage<'_>>,
+    mut accounting: Option<&mut OutputBudgetAccounting>,
     progress: &mut dyn FnMut(ResistanceBatchProgress),
 ) -> Result<ResistanceBatchResult> {
     cancelled(cancel, 0)?;
@@ -695,11 +758,22 @@ fn evaluate_resistance_batch_impl(
             .len()
             .saturating_mul(candidates.len())
             .saturating_mul(size_of::<ResistanceInstrumentResult>() + 4096);
+    if let Some(accounting) = accounting.as_deref_mut() {
+        accounting.check(
+            "output_bytes",
+            "output_bytes_initial",
+            output_bytes,
+            limits.max_output_bytes,
+        );
+    }
     cap(
         "output_bytes",
         output_bytes as u128,
         limits.max_output_bytes as u128,
     )?;
+    if let Some(accounting) = accounting.as_deref_mut() {
+        accounting.fixed_overhead_bytes = output_bytes;
+    }
     let mut outputs = candidates
         .iter()
         .map(|candidate| ResistanceCandidateResult {
@@ -888,11 +962,19 @@ fn evaluate_resistance_batch_impl(
                         )?;
                         if result.setups.len() == result.setups.capacity() {
                             let extra = (limits.max_setups - counters.setups).min(64);
+                            let requested = output_bytes
+                                .saturating_add(extra * size_of::<ResistanceShortSetup>());
+                            if let Some(accounting) = accounting.as_deref_mut() {
+                                accounting.check(
+                                    "output_bytes",
+                                    "output_bytes_slots",
+                                    requested,
+                                    limits.max_output_bytes,
+                                );
+                            }
                             cap(
                                 "output_bytes",
-                                output_bytes
-                                    .saturating_add(extra * size_of::<ResistanceShortSetup>())
-                                    as u128,
+                                requested as u128,
                                 limits.max_output_bytes as u128,
                             )?;
                             let old = result.setups.capacity();
@@ -900,17 +982,34 @@ fn evaluate_resistance_batch_impl(
                                 .setups
                                 .try_reserve_exact(extra)
                                 .map_err(ResistanceEvaluationError::Allocation)?;
+                            if let Some(accounting) = accounting.as_deref_mut() {
+                                accounting.reserved_setup_slots += result.setups.capacity() - old;
+                            }
                             output_bytes = output_bytes.saturating_add(
                                 (result.setups.capacity() - old)
                                     * size_of::<ResistanceShortSetup>(),
                             );
                         }
-                        output_bytes = output_bytes.saturating_add(setup_heap(&setup));
+                        let heap_bytes = setup_heap(&setup);
+                        output_bytes = output_bytes.saturating_add(heap_bytes);
+                        if let Some(accounting) = accounting.as_deref_mut() {
+                            accounting.check(
+                                "output_bytes",
+                                "output_bytes_heap",
+                                output_bytes,
+                                limits.max_output_bytes,
+                            );
+                        }
                         cap(
                             "output_bytes",
                             output_bytes as u128,
                             limits.max_output_bytes as u128,
                         )?;
+                        if let Some(accounting) = accounting.as_deref_mut() {
+                            accounting.accepted_setup_heap_bytes += heap_bytes;
+                            accounting.emitted_setups += 1;
+                            accounting.nonempty_vectors += usize::from(result.setups.is_empty());
+                        }
                         result.setups.push(setup);
                         counters.setups += 1;
                     }

@@ -18,7 +18,7 @@ async fn context(pool:&PgPool,job:&Job,config:&OptimizationConfig)->Result<Optio
         return Err(invalid("native caller origin/algorithm mismatch"));
     }
     let admitted=super::super::manual_resistance_request::decode_admitted_manual_request(
-        &serde_json::to_vec(&job.study.spec).map_err(invalid)?,config,core::ResistanceStudyLimits::default(),
+        &serde_json::to_vec(&job.study.spec).map_err(invalid)?,config,config.manual_resistance_limits(),
     ).map_err(engine)?;
     // Read only bounded owner metadata, not a second checkpoint/snapshot clone.
     let row:Option<(Option<chrono::DateTime<chrono::Utc>>,bool)>=sqlx::query_as(
@@ -126,8 +126,24 @@ where W:FnMut()->F,F:std::future::Future<Output=Result<(),JobError>> {
     }
 }
 
+fn failure_log(id: i64, error: &JobError) -> String {
+    use std::fmt::Write as _;
+
+    let mut line = format!("manual native caller failed: id={id} code={} cause={}", error.code, bounded_text(&error.message, 400));
+    if let Some(budget) = error.manual_output_budget_failure.as_deref() {
+        let _ = write!(line, concat!(
+            " resource={} stage={} requested={} limit={} setups={} nonempty_vectors={}",
+            " fixed_bytes={} reserved_slots={} slot_bytes={} heap_bytes={} accepted_bytes={} rejected_bytes={}"
+        ), budget.resource, budget.stage, budget.requested, budget.limit, budget.emitted_setups,
+            budget.nonempty_vectors, budget.fixed_overhead_bytes, budget.reserved_setup_slots,
+            budget.setup_slot_bytes, budget.accepted_setup_heap_bytes, budget.accepted_prefix_budget_bytes,
+            budget.pending_failed_charge_bytes);
+    }
+    line
+}
+
 async fn fail(pool:&PgPool,job:&Job,error:JobError,stop:&CancellationToken,available:&AtomicBool) {
-    eprintln!("manual native caller failed: id={} code={} cause={}",job.study.id,error.code,bounded_text(&error.message,400));
+    eprintln!("{}", failure_log(job.study.id, &error));
     // The claim's progress can be older than several committed packets. Never
     // overwrite confirmed public counters with that initial/stale projection.
     let(progress,events)=loop {
@@ -152,6 +168,25 @@ async fn fail(pool:&PgPool,job:&Job,error:JobError,stop:&CancellationToken,avail
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_manual_output_budget_log_is_single_line_and_correlated() {
+        let mut error = JobError::new("resource_limit", "original\nerror");
+        let original = failure_log(7, &error);
+        assert_eq!(original, "manual native caller failed: id=7 code=resource_limit cause=original error");
+        error.manual_output_budget_failure = Some(Box::new(core::ResistanceManualOutputBudgetFailure {
+            resource: "output_bytes", stage: "output_bytes_initial", requested: 17, limit: 16,
+            emitted_setups: 0, nonempty_vectors: 0, fixed_overhead_bytes: 17, used_setup_slots: 0,
+            reserved_setup_slots: 0, setup_slot_bytes: 128, accepted_setup_heap_bytes: 0,
+            accepted_prefix_budget_bytes: 0, pending_failed_charge_bytes: 17,
+        }));
+        let line = failure_log(7, &error);
+        assert_eq!(line.lines().count(), 1);
+        assert!(line.starts_with(&original));
+        assert!(line.contains(" resource=output_bytes stage=output_bytes_initial requested=17 limit=16 "));
+        assert!(line.ends_with(" accepted_bytes=0 rejected_bytes=17"));
+        assert_eq!(error.message, "original\nerror");
+    }
 
     fn job()->Job {
         let now=chrono::Utc::now();

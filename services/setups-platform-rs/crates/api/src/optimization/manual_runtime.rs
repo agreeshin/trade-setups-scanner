@@ -27,13 +27,27 @@ fn database(error:setups_db::DbError)->JobError {
 }
 fn engine(error:core::StudyError)->JobError {JobError::new(if matches!(error,core::StudyError::ResourceLimit{..}){"resource_limit"}else{"evaluation_failed"},error.to_string())}
 fn config(job:&Job,fallback:&OptimizationConfig)->Result<OptimizationConfig,JobError> {
-    job.limits.clone().map(serde_json::from_value).transpose().map_err(|e|JobError::new("manual_limits_incompatible",e.to_string())).map(|c|c.unwrap_or_else(||fallback.clone()))
+    let config=job.limits.clone().map(serde_json::from_value).transpose()
+        .map_err(|e|JobError::new("manual_limits_incompatible",e.to_string()))?
+        .unwrap_or_else(||fallback.clone());
+    if job.study.spec["algorithmId"]=="resistance_short" {
+        config.validate_manual_resistance_core_steps().map_err(|e|JobError::new("manual_limits_incompatible",e))?;
+    }
+    Ok(config)
 }
 fn identity(job:&Job,config:&OptimizationConfig)->Value {
+    // Keep the legacy frozen identity independent of native manual opt-ins.
+    let limits = if job.study.spec["algorithmId"]=="resistance_short" { json!(config) } else {
+        json!(OptimizationConfig {
+            manual_resistance_max_core_steps_per_trial: None,
+            manual_resistance_max_committed_core_steps: None,
+            ..config.clone()
+        })
+    };
     json!({"version":1,"ownerId":job.study.owner_id,"studyId":job.study.id,
         "specHash":setups_db::continuous::frozen::checksum(&serde_json::to_vec(&job.study.spec).expect("JSON spec")),
         "optimizerVersion":core::OPTIMIZER_VERSION,"checkpointVersion":core::MANUAL_CHECKPOINT_VERSION,
-        "wordBits":usize::BITS,"codec":"framed-cbor-1","limits":config})
+        "wordBits":usize::BITS,"codec":"framed-cbor-1","limits":limits})
 }
 fn archive(archive:Option<core::ManualOriginalArchive>)->Option<setups_db::study_display::ManualArchive> {
     archive.map(|archive|setups_db::study_display::ManualArchive{observation_cutoff:archive.observation_cutoff,
@@ -444,5 +458,58 @@ async fn initialize_presentation(pool:&PgPool,owner:&str,id:i64) {
     let identity=sqlx::query_scalar::<_,String>("select md5(spec::text||coalesce(result::text,'null')) from optimization_studies where id=$1").bind(id).fetch_one(pool).await;
     if let Ok(identity)=identity && let Err(error)=crate::study_presentation::initialize_study(pool,owner,id,&identity).await {
         eprintln!("study_presentation event=manual_initial_deferred study_id={id} cause={error}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn manual_resistance_core_steps_preserve_pinned_and_legacy_identities() {
+        let old_pin = json!({
+            "cpu_threads":2,"batch_size":4,"max_snapshot_bytes":8_u64*1024*1024*1024,
+            "max_working_bytes":268435456,"max_setups_per_candidate":100000,"max_instruments":1000,
+            "max_request_bytes":262144,"max_domain_values":4096,"manual":storage::Limits::default(),
+        });
+        let old: OptimizationConfig = serde_json::from_value(old_pin.clone()).unwrap();
+        let active = OptimizationConfig {
+            manual_resistance_max_core_steps_per_trial: Some(300_000_000),
+            manual_resistance_max_committed_core_steps: Some(2_700_000_000),
+            ..old.clone()
+        };
+        let now = chrono::Utc::now();
+        let mut job = Job {
+            study: db::StudyRecord {
+                id: 136, origin: "manual".into(), owner_id: "fixture".into(), status: "running".into(),
+                spec: json!({"algorithmId":"resistance_short"}), progress: json!({}),
+                result: None, error: None, events: json!([]), created_at: now, updated_at: now,
+                continuous_generation_id: None, continuous_slot_id: None, manual_control: None,
+            },
+            epoch: 1, spent_ms: 0, segment_started_at: None, limits: Some(old_pin.clone()),
+        };
+        let decoded = config(&job, &active).unwrap();
+        assert_eq!(json!(decoded), old_pin);
+        assert_eq!(decoded.manual_resistance_limits().research.detector.max_core_steps, 5_000_000);
+        assert_eq!(decoded.manual_resistance_limits().max_committed_core_steps, 100_000_000);
+        assert_eq!(identity(&job, &decoded)["limits"], old_pin);
+        assert_eq!(identity(&job, &decoded), identity(&job, &old));
+
+        job.limits = Some(json!(active));
+        let resumed = config(&job, &old).unwrap();
+        assert_eq!(resumed.manual_resistance_limits().research.detector.max_core_steps, 300_000_000);
+        assert_eq!(resumed.manual_resistance_limits().max_committed_core_steps, 2_700_000_000);
+        let native_identity = identity(&job, &resumed);
+        assert_eq!(native_identity, identity(&job, &active));
+        assert_eq!(native_identity["limits"], json!(active));
+        assert_ne!(native_identity, identity(&job, &old));
+
+        job.study.spec["algorithmId"] = json!("price_volume_spike");
+        assert_eq!(identity(&job, &resumed), identity(&job, &old));
+        assert_eq!(identity(&job, &resumed)["limits"], old_pin);
+
+        job.study.spec["algorithmId"] = json!("resistance_short");
+        job.limits.as_mut().unwrap()["manual_resistance_max_committed_core_steps"] = json!(100_000_000);
+        assert!(config(&job, &old).is_err());
     }
 }
