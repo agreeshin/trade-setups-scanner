@@ -476,6 +476,7 @@ impl ResistanceStudyEvaluator for ResistanceManualStudyEvaluator<'_> {
             self.limits,
             control.cancel_token(),
             &mut self.archives,
+            SetupReservation::Manual,
             self.output_budget_failure
                 .is_some()
                 .then_some(&mut accounting),

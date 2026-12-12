@@ -79,6 +79,7 @@ fn manual_output_budget_accounting_reconciles_four_failure_stages() {
         &Default::default(),
         &CancelToken::new(),
         &mut archive,
+        SetupReservation::Standard,
         Some(&mut accounting),
         |_| {},
     )
@@ -154,6 +155,7 @@ fn manual_output_budget_accounting_reconciles_four_failure_stages() {
             &limits,
             &CancelToken::new(),
             &mut archive,
+            SetupReservation::Standard,
             Some(&mut accounting),
             |p| work = p,
         )

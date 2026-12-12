@@ -434,6 +434,7 @@ fn evaluate_research_impl(
         storage,
         materialized,
         original,
+        SetupReservation::Standard,
         None,
         progress,
     )
@@ -450,6 +451,7 @@ pub(super) fn evaluate_resistance_research_archived_with_output_budget(
     limits: &ResistanceResearchLimits,
     cancel: &CancelToken,
     archives: &mut ResistanceOperationArchives,
+    reservation: SetupReservation,
     accounting: Option<&mut OutputBudgetAccounting>,
     mut progress: impl FnMut(ResistanceResearchProgress),
 ) -> Result<ResistanceResearchResult> {
@@ -465,6 +467,7 @@ pub(super) fn evaluate_resistance_research_archived_with_output_budget(
         Some(ResistanceBatchStorage::Archived(archives)),
         None,
         None,
+        reservation,
         accounting,
         &mut progress,
     )
@@ -483,6 +486,7 @@ fn evaluate_research_with_output_budget_impl(
     mut storage: Option<ResistanceBatchStorage<'_>>,
     materialized: Option<ResistanceBatchResult>,
     mut original: Option<&mut original::Capture>,
+    reservation: SetupReservation,
     mut accounting: Option<&mut OutputBudgetAccounting>,
     progress: &mut dyn FnMut(ResistanceResearchProgress),
 ) -> Result<ResistanceResearchResult> {
@@ -542,6 +546,7 @@ fn evaluate_research_with_output_budget_impl(
                     ResistanceBatchStorage::Compact(store, *scope)
                 }
             }),
+            reservation,
             accounting.as_deref_mut(),
             &mut |detector| {
                 progress(ResistanceResearchProgress {

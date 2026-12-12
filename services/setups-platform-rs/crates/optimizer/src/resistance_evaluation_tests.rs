@@ -125,6 +125,132 @@ fn evaluate(
 }
 
 #[test]
+fn manual_setup_reservation_accounts_actual_capacity_and_shrinks_at_byte_boundary() {
+    let input = input();
+    let plan = plan();
+    let mut params = plan.base.clone();
+    params.require_divergence = false;
+    params.min_score = 1;
+    params.cooldown_minutes = 0;
+    let candidates = [ResistanceBatchCandidate {
+        id: "manual-slots".into(),
+        params,
+    }];
+    let options = options(ResistanceBootstrap::IndependentReplay {
+        emission_floor: 2820,
+    });
+    let limits = ResistanceBatchLimits::default();
+    assert_eq!(limits.max_output_bytes, 16 * 1024 * 1024);
+    let standard = evaluate(&input, &plan, &candidates, &options);
+    let mut accounting = OutputBudgetAccounting::default();
+    let manual = evaluate_resistance_batch_with_output_budget_impl(
+        &input,
+        &plan,
+        &candidates,
+        &options,
+        &limits,
+        &CancelToken::new(),
+        None,
+        SetupReservation::Manual,
+        Some(&mut accounting),
+        &mut |_| {},
+    )
+    .unwrap();
+    assert_eq!(
+        serde_json::to_value(&manual.candidates).unwrap(),
+        serde_json::to_value(&standard.candidates).unwrap()
+    );
+    assert_eq!(manual.progress, standard.progress);
+    assert_eq!(manual.plan_hash, standard.plan_hash);
+    let setups = &manual.candidates[0].instruments[0].setups;
+    assert!(setups.len() > 4 && setups.len() < 64);
+    assert_eq!(standard.candidates[0].instruments[0].setups.capacity(), 64);
+    assert_eq!(setups.capacity(), setups.len().div_ceil(4) * 4);
+    assert_eq!(accounting.reserved_setup_slots, setups.capacity());
+    assert_eq!(
+        accounting.accepted_setup_heap_bytes,
+        setups.iter().map(setup_heap).sum::<usize>()
+    );
+    assert_eq!(
+        manual.reserved_output_bytes,
+        accounting.fixed_overhead_bytes
+            + setups.capacity() * size_of::<ResistanceShortSetup>()
+            + accounting.accepted_setup_heap_bytes
+    );
+    assert!(manual.reserved_output_bytes < standard.reserved_output_bytes);
+
+    let mut one = options;
+    one.to_unix = setups[0].close_time_unix + 1;
+    let reference = evaluate(&input, &plan, &candidates, &one);
+    let setup = &reference.candidates[0].instruments[0].setups;
+    assert_eq!(setup.len(), 1);
+    let slot_bytes = size_of::<ResistanceShortSetup>();
+    let heap = setup_heap(&setup[0]);
+    let fixed = reference.reserved_output_bytes - setup.capacity() * slot_bytes - heap;
+    for slots in 1..=3 {
+        let limits = ResistanceBatchLimits {
+            max_output_bytes: fixed + slots * slot_bytes + heap,
+            ..limits
+        };
+        let mut accounting = OutputBudgetAccounting::default();
+        let actual = evaluate_resistance_batch_with_output_budget_impl(
+            &input,
+            &plan,
+            &candidates,
+            &one,
+            &limits,
+            &CancelToken::new(),
+            None,
+            SetupReservation::Manual,
+            Some(&mut accounting),
+            &mut |_| {},
+        )
+        .unwrap();
+        assert_eq!(actual.candidates[0].instruments[0].setups.capacity(), slots);
+        assert_eq!(actual.reserved_output_bytes, limits.max_output_bytes);
+        assert_eq!(accounting.reserved_setup_slots, slots);
+        assert_eq!(accounting.accepted_setup_heap_bytes, heap);
+        assert_eq!(
+            serde_json::to_value(&actual.candidates).unwrap(),
+            serde_json::to_value(&reference.candidates).unwrap()
+        );
+    }
+    for (stage, limit) in [
+        ("output_bytes_slots", fixed + slot_bytes - 1),
+        ("output_bytes_heap", fixed + slot_bytes + heap - 1),
+    ] {
+        let limits = ResistanceBatchLimits {
+            max_output_bytes: limit,
+            ..limits
+        };
+        let mut accounting = OutputBudgetAccounting::default();
+        let error = evaluate_resistance_batch_with_output_budget_impl(
+            &input,
+            &plan,
+            &candidates,
+            &one,
+            &limits,
+            &CancelToken::new(),
+            None,
+            SetupReservation::Manual,
+            Some(&mut accounting),
+            &mut |_| {},
+        )
+        .unwrap_err();
+        let failure = accounting.failure.unwrap();
+        assert_eq!(failure.stage, stage);
+        assert_eq!(
+            failure.accepted_prefix_budget_bytes + failure.pending_failed_charge_bytes,
+            failure.requested as usize
+        );
+        assert!(failure.requested > failure.limit);
+        assert!(matches!(error, ResistanceEvaluationError::ResourceLimit {
+            resource: "output_bytes", requested, limit
+        } if requested == failure.requested && limit == failure.limit));
+    }
+}
+
+#[test]
 fn grouped_matches_standalone_exact_setups_ids_decisions_cursors_and_both_bootstraps() {
     let input = input();
     let plan = plan();
