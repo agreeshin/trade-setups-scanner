@@ -102,9 +102,22 @@ async fn setup(pool: &PgPool, existing: bool) -> Case {
     )
     .await
     .unwrap();
-    continuous::profiles::set_permission(pool, "admin", ALGORITHM, true)
+    let permission = continuous::profiles::set_permission(pool, "admin", ALGORITHM, true)
         .await
         .unwrap();
+    assert!(matches!(
+        permission,
+        continuous::profiles::PermissionOutcome::Conflict("native_activation_authority_cut_closed")
+    ));
+    // Model a previously admitted profile in the disposable database only.
+    let changed = sqlx::query(
+        "update adaptive_live_permissions set enabled=true where owner_id='admin' and algorithm_id=$1 and not enabled",
+    )
+    .bind(ALGORITHM)
+    .execute(pool)
+    .await
+    .unwrap();
+    assert_eq!(changed.rows_affected(), 1);
     setups_db::settings_set(pool, "live", &json!({"enabled":true}))
         .await
         .unwrap();
