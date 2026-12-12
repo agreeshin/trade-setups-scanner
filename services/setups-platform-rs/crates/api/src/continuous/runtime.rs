@@ -1151,8 +1151,12 @@ mod persistence_tests {
             sqlx::query("update continuous_generations set expectancy_artifact_id=null where id=$1").bind(job.generation_id).execute(&pool).await.unwrap();
             sqlx::query("update replay_batches set expectancy_artifact_id=null where continuous_generation_id=$1").bind(job.generation_id).execute(&pool).await.unwrap();
             assert_eq!(setups_db::expectancy::collect_unreferenced(&pool,100).await.unwrap(),1);
+            // Finalization only queues the handoff. Startup scans running profiles, not bare slots.
+            assert_eq!(setups_db::continuous::profiles::accept_handoffs(&pool,"admin").await.unwrap(),1);
             assert_eq!(enrich_active_expectancy(&pool,&stop).await.unwrap().attempted,0,"pending/inactive history is not a startup backfill target");
-            sqlx::query("update continuous_slots set active_generation_id=$2,pending_generation_id=null,pending_status=null,status='active' where id=$1").bind(job.slot_id).bind(job.generation_id).execute(&pool).await.unwrap();
+            let activated=sqlx::query("update continuous_slots set active_generation_id=pending_generation_id,pending_generation_id=null,pending_status=null,status='active' where id=$1 and pending_generation_id=$2")
+                .bind(job.slot_id).bind(job.generation_id).execute(&pool).await.unwrap();
+            assert_eq!(activated.rows_affected(),1,"expected this generation to be pending after handoff");
             let before:(String,String)=sqlx::query_as("select g.result::text,s.result::text from continuous_generations g join optimization_studies s on s.id=g.study_id where g.id=$1").bind(job.generation_id).fetch_one(&pool).await.unwrap();
             let result:Value=serde_json::from_str(&before.0).unwrap();
             let old_setup:i32=sqlx::query_scalar("insert into live_setups(exchange_code,category,symbol,algorithm_id,algorithm_version,params,open_time,close_time,close_price,details,adaptive_slot_id,adaptive_generation_id,recommendation) values('bybit','linear','BTCUSDT','price_volume_spike','1.1.1','{}',to_timestamp($3),to_timestamp($3+60),'100','{}',$1,$2,$4) returning id")
