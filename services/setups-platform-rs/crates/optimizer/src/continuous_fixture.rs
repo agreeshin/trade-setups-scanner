@@ -103,6 +103,19 @@ impl<'a> SavedFixture<'a> {
         super::evaluate_gate(self.spec, result, minimum_mean_r)
     }
 
+    pub fn recommend(
+        &self,
+        result: &ContinuousEvaluation,
+        minimum_mean_r: f64,
+    ) -> Result<Option<AdaptiveRecommendationSnapshot>, StudyError> {
+        if result.evaluation.matrix != self.winner.matrix || result.evaluation.summary != self.winner.support {
+            return Err(StudyError::InvalidInput("fixture evaluation differs from saved winner".into()));
+        }
+        Ok(self.evaluate_gate(result, minimum_mean_r)?.map(|cell| {
+            super::recommendation_snapshot(self.spec, &self.candidate.analytics, cell, &self.winner.provenance, self.context)
+        }))
+    }
+
     fn validate_frozen(&self, input: &StudyInput, limits: &StudyLimits, cancel: &CancelToken) -> Result<bool, StudyError> {
         let provenance = &self.winner.provenance;
         if provenance.snapshot_hash != input.snapshot_hash || provenance.captured_at != input.captured_at

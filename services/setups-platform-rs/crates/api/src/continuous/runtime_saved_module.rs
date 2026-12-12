@@ -311,6 +311,26 @@ async fn continuous_searched_module_winner_replays_from_postgres() {
         assert_eq!((selected.tp_pct,selected.sl_pct),(4.0,1.0));
         assert_eq!((selected.raw_r,selected.mean_r,selected.robust_score),(1.5,expected_mean,1.25));
         assert!(prepared.evaluate_gate(&evaluation,expected_mean.next_up()).unwrap().is_none());
+        let recommendation = prepared.recommend(&evaluation,expected_mean).unwrap().unwrap();
+        assert_eq!(json!(recommendation),json!({
+            "direction":"short", "tpPct":4.0, "slPct":1.0, "rawR":1.5, "meanR":expected_mean, "robustScore":1.25,
+            "timeShiftMinutes":0, "priceChangePct":null, "clusterEnabled":false, "clusterGapMinutes":null,
+            "provenance":{
+                "algorithmId":algorithm, "algorithmVersion":version, "optimizerVersion":core::CONTINUOUS_OPTIMIZER_VERSION,
+                "seed":42, "snapshotHash":best.provenance.snapshot_hash, "capturedAt":best.provenance.captured_at,
+                "fromUnix":spec.from_unix, "toUnix":spec.to_unix, "observationCutoff":cutoff
+            }
+        }));
+        assert!(prepared.recommend(&evaluation,expected_mean.next_up()).unwrap().is_none());
+        let mut mismatched = evaluation.clone();
+        mismatched.evaluation.matrix[0].closed_count += 1;
+        assert!(matches!(prepared.recommend(&mismatched,expected_mean), Err(core::StudyError::InvalidInput(_))));
+        mismatched.evaluation.matrix = best.matrix.clone();
+        mismatched.evaluation.summary.selected_setup_count += 1;
+        assert!(matches!(prepared.recommend(&mismatched,expected_mean), Err(core::StudyError::InvalidInput(_))));
+        let candidate = core::StudyCandidate { params: best.params.clone(), analytics: spec.analytics_params.clone() };
+        assert_eq!(core::recommend_continuous(&spec,&candidate,&evaluation,&best.provenance,context,expected_mean),
+            Err(core::StudyError::InvalidRequest("unknown_algorithm".into())));
         let stored = db::load_replay(&pool,&job,config.optimizer.max_working_bytes).await.unwrap();
         assert_eq!(stored["fromUnix"],spec.from_unix);
         assert_eq!(stored["toUnix"],spec.to_unix);
@@ -396,11 +416,11 @@ async fn continuous_searched_module_winner_replays_from_postgres() {
         assert_eq!(state.search_result.unwrap(),valid);
 
         let threshold = job.config["minMeanExpectancy"].as_f64().unwrap();
-        let recommendation = prepared.evaluate_gate(&captured.evaluation,threshold).unwrap();
+        let recommendation = prepared.recommend(&captured.evaluation,threshold).unwrap();
         assert!(threshold > expected_mean && recommendation.is_none());
         let gate = recovery::Gate {
             result: json!({"best":best,"selectedCell":selected,"meanExpectancy":expected_mean,
-                "analytics":captured.evaluation,"recommendation":null,"setupSetId":format!("batch-{batch}")}),
+                "analytics":captured.evaluation,"recommendation":recommendation,"setupSetId":format!("batch-{batch}")}),
             accepted: false,
             mean: Some(expected_mean),
             selected: Some(json!(selected)),

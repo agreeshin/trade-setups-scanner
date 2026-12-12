@@ -1590,7 +1590,17 @@ pub fn recommend_continuous(
     let Some(cell) = evaluate_gate(spec, result, minimum_mean_r)? else {
         return Ok(None);
     };
-    Ok(Some(AdaptiveRecommendationSnapshot {
+    Ok(Some(recommendation_snapshot(spec, &candidate.analytics, cell, provenance, context)))
+}
+
+fn recommendation_snapshot(
+    spec: &StudyRequest,
+    analytics: &AnalyticsParams,
+    cell: RobustCell,
+    provenance: &Provenance,
+    context: ContinuousContext,
+) -> AdaptiveRecommendationSnapshot {
+    AdaptiveRecommendationSnapshot {
         forecast: spec.forecast,
         direction: match spec.direction {
             TradeDirection::Short => RecommendationDirection::Short,
@@ -1607,13 +1617,10 @@ pub fn recommend_continuous(
                 lambda: spec.trend_blend_lambda, cell_r, matrix_r,
             }),
         }),
-        time_shift_minutes: candidate.analytics.time_shift_minutes,
-        price_change_pct: candidate.analytics.price_change_pct,
-        cluster_enabled: candidate.analytics.cluster_enabled,
-        cluster_gap_minutes: candidate
-            .analytics
-            .cluster_enabled
-            .then_some(candidate.analytics.cluster_gap_minutes),
+        time_shift_minutes: analytics.time_shift_minutes,
+        price_change_pct: analytics.price_change_pct,
+        cluster_enabled: analytics.cluster_enabled,
+        cluster_gap_minutes: analytics.cluster_enabled.then_some(analytics.cluster_gap_minutes),
         provenance: RecommendationProvenance {
             algorithm_id: spec.algorithm_id.clone(),
             algorithm_version: spec.algorithm_version.clone(),
@@ -1625,5 +1632,5 @@ pub fn recommend_continuous(
             to_unix: spec.to_unix,
             observation_cutoff: context.observation_cutoff,
         },
-    }))
+    }
 }
