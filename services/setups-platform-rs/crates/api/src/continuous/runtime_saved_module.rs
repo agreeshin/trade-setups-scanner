@@ -204,7 +204,7 @@ async fn continuous_searched_module_winner_replays_from_postgres() {
         let allowed = [(algorithm, version)];
         assert!(crate::controls::continuous_adapter(algorithm).is_none());
         let params = json!({"history":{"minutes":4},"trigger":{"close":"110"}});
-        let dto = json!({"lookbackDays":1.0/24.0,"minSetupsPerDay":[0],"minMeanExpectancy":0.0,"adaptiveEnabled":false,"study":{
+        let dto = json!({"lookbackDays":1.0/24.0,"minSetupsPerDay":[0],"minMeanExpectancy":1.0,"adaptiveEnabled":false,"study":{
             "algorithmId":algorithm,"algorithmVersion":version,
             "algorithmParams":{"history":{"minutes":1},"trigger":{"close":"110"}},
             "algorithmSearch":{"history":[{"minutes":1},{"minutes":4}]},
@@ -394,6 +394,54 @@ async fn continuous_searched_module_winner_replays_from_postgres() {
         assert!(!sqlx::query_scalar::<_,bool>("select exists(select 1 from study_expectancy_artifacts)")
             .fetch_one(&pool).await.unwrap());
         assert_eq!(state.search_result.unwrap(),valid);
+
+        let threshold = job.config["minMeanExpectancy"].as_f64().unwrap();
+        let recommendation = prepared.evaluate_gate(&captured.evaluation,threshold).unwrap();
+        assert!(threshold > expected_mean && recommendation.is_none());
+        let gate = recovery::Gate {
+            result: json!({"best":best,"selectedCell":selected,"meanExpectancy":expected_mean,
+                "analytics":captured.evaluation,"recommendation":null,"setupSetId":format!("batch-{batch}")}),
+            accepted: false,
+            mean: Some(expected_mean),
+            selected: Some(json!(selected)),
+        };
+        let mut first_artifact_id = None;
+        for _ in 0..2 {
+            assert!(recovery::save_gate_with_expectancy_minutes(&pool,&job,&identity,&gate,
+                Some((&source,&numerical)),Some(&original_minutes)).await.unwrap());
+            let state = recovery::load(&pool,&job,&identity).await.unwrap();
+            assert!(state.replay_committed && state.snapshot_committed);
+            assert_eq!(state.search_result.unwrap(),valid);
+            let saved = state.gate.unwrap();
+            assert!(!saved.accepted);
+            assert_eq!(saved.mean,gate.mean);
+            assert!(saved.result["recommendation"].is_null());
+            let sealed = setups_db::expectancy::get_by_identity(&pool,&source).await.unwrap().unwrap();
+            assert_eq!(sealed.identity,source);
+            assert_eq!(sealed.key,artifact.source.derived_snapshot_id);
+            assert_eq!(*first_artifact_id.get_or_insert(sealed.id),sealed.id);
+            let persisted = ExpectancyArtifact::from_json(&serde_json::to_vec(&sealed.numerical_snapshot).unwrap()).unwrap();
+            assert_eq!(persisted,artifact);
+            // Compare JSONB without treating PostgreSQL's numeric notation as a payload change.
+            let linked: bool = sqlx::query_scalar(
+                "select exists(select 1 from continuous_generations g
+                 join continuous_runtime_artifacts r on r.generation_id=g.id
+                 join replay_batches b on b.id=g.replay_batch_id and b.continuous_generation_id=g.id
+                 join study_expectancy_artifacts a on a.id=g.expectancy_artifact_id and a.id=b.expectancy_artifact_id
+                 join study_original_outcomes o on o.artifact_id=a.id and o.source_key=a.artifact_key
+                 where g.id=$1 and g.study_id=$2 and g.status='running' and b.id=$3 and a.id=$4
+                 and a.source_generation_id=g.id and a.source_study_id=g.study_id and a.source_slot_id=g.slot_id
+                 and r.gate_result=$5::jsonb and r.gate_selected=$6::jsonb and r.gate_expectancy_required
+                 and o.kernel=$7 and o.minutes=$8::jsonb)")
+                .bind(job.generation_id).bind(job.study_id).bind(batch).bind(sealed.id)
+                .bind(&gate.result).bind(&gate.selected).bind(core::CONTINUOUS_SELECTED_MINUTES_EVALUATOR)
+                .bind(&expected_minutes).fetch_one(&pool).await.unwrap();
+            assert!(linked,"gate, numerical artifact and minute ledger must share the original generation and replay");
+        }
+        assert!(!sqlx::query_scalar::<_,bool>("select exists(select 1 from adaptive_profile_handoffs where generation_id=$1)")
+            .bind(job.generation_id).fetch_one(&pool).await.unwrap());
+        assert_eq!(sqlx::query_as::<_,(i64,i64)>("select (select count(*) from study_expectancy_artifacts),(select count(*) from study_original_outcomes)")
+            .fetch_one(&pool).await.unwrap(),(1,1));
         assert_eq!(sqlx::query_scalar::<_,Value>("select spec from optimization_studies where id=$1").bind(job.study_id).fetch_one(&pool).await.unwrap(),job.spec);
         assert_eq!(sqlx::query_as::<_,(i64,i64)>("select (select count(*) from replay_batches),(select count(*) from replay_runs)")
             .fetch_one(&pool).await.unwrap(),(1,1));
