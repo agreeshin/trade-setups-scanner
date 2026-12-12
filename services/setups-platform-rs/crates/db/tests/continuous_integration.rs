@@ -2152,6 +2152,21 @@ async fn spike_drop_warmup_uses_winning_window_and_reuses_saved_boundaries() {
             assert_eq!(lease.attempt, 1);
             assert!(release_pending_warmup(&pool, &lease).await.unwrap());
         }
+        let pending = pending_adaptive_slots(&pool, OWNER).await.unwrap().remove(0);
+        let lease = claim_pending_warmup_at(&pool, &pending, "drop", CUTOFF).await.unwrap().unwrap();
+        let frontier = CUTOFF + 600;
+        assert!(db::live::report_warmup(&pool, &lease, "ready", Some(frontier), None).await.unwrap());
+        let absent = db::live::CheckpointExpectation { instrument_key: INSTRUMENT.into(), checkpoint: None };
+        let initial = db::live::InitialAdaptiveCheckpoint {
+            instrument_key: INSTRUMENT.into(), state: promotion_state(id, frontier),
+        };
+        assert!(db::live::promote_pending(&pool, &lease, None, &[absent], frontier, &[initial]).await.unwrap());
+        let active = db::active_adaptive_slots(&pool, OWNER).await.unwrap().remove(0);
+        assert_eq!(active.live_initialization, Some(expected));
+        assert_eq!(active.live_readiness[0].publication_floor_close_unix, frontier);
+        let projection: (i64, f64, Value) = sqlx::query_as("select live_watermark,mean_expectancy,selected_cell from continuous_slots where id=$1")
+            .bind(slot).fetch_one(&pool).await.unwrap();
+        assert_eq!(projection, (frontier, 0.21, json!({"tpPct":14,"slPct":4})));
     }).await;
 }
 
@@ -3433,6 +3448,16 @@ async fn pending_promotion_cas_compares_absent_and_all_old_cursors_and_survives_
             instrument_key: INSTRUMENT.into(),
             checkpoint: Some(previous.clone()),
         }];
+        // A valid lease cannot authorize a different saved module after warmup.
+        for mismatch in [json!({"algorithmId":OTHER_ALGORITHM}), json!({"algorithmVersion":"unknown"})] {
+            sqlx::query("update continuous_generations set spec=$2::jsonb || $3::jsonb where id=$1")
+                .bind(fence.generation_id).bind(&pending.profile.spec).bind(mismatch).execute(&pool).await.unwrap();
+            assert!(!promote_pending(&pool, &fence, Some(old.generation_id), &expected, CUTOFF, &initial).await.unwrap());
+            assert_eq!(db::active_adaptive_slots(&pool, OWNER).await.unwrap()[0].generation_id, old.generation_id);
+            assert_eq!(db::get_adaptive_checkpoint(&pool, old.slot_id, INSTRUMENT).await.unwrap().as_ref(), Some(&previous));
+        }
+        sqlx::query("update continuous_generations set spec=$2 where id=$1")
+            .bind(fence.generation_id).bind(&pending.profile.spec).execute(&pool).await.unwrap();
         assert!(
             promote_pending(
                 &pool,

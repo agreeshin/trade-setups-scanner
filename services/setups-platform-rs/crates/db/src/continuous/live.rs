@@ -116,6 +116,13 @@ pub(super) fn decode_live_metadata(
     ))
 }
 
+fn saved_adaptive_path(algorithm_id: &str, spec: &Value) -> Option<AdaptiveLivePath> {
+    let entry = algorithm_registration(algorithm_id)?;
+    (spec["algorithmId"] == entry.identity.algorithm_id
+        && spec["algorithmVersion"] == entry.identity.version)
+        .then_some(entry.adaptive)
+}
+
 fn initialization_at(
     profile: &ActiveAdaptiveSlot,
     path: AdaptiveLivePath,
@@ -486,10 +493,7 @@ async fn claim_pending_warmup_inner(
     let p = &pending.profile;
     recover_pending_warmups(pool, &p.owner_id).await?;
     // Skip only this candidate, including retries with a saved initialization.
-    let Some(entry) = algorithm_registration(&p.algorithm_id).filter(|entry| {
-        p.spec["algorithmId"] == entry.identity.algorithm_id
-            && p.spec["algorithmVersion"] == entry.identity.version
-    }) else {
+    let Some(path) = saved_adaptive_path(&p.algorithm_id, &p.spec) else {
         fields["reason"] = "unsupported_algorithm_identity".into();
         return Ok(None);
     };
@@ -497,7 +501,7 @@ async fn claim_pending_warmup_inner(
         .live_initialization
         .clone()
         .map(Ok)
-        .unwrap_or_else(|| initialization_at(p, entry.adaptive, anchor_close_unix))?;
+        .unwrap_or_else(|| initialization_at(p, path, anchor_close_unix))?;
     let mut fence = WarmupLease {
         owner_id: p.owner_id.clone(),
         algorithm_id: p.algorithm_id.clone(),
@@ -980,16 +984,24 @@ async fn promote_pending_inner_guarded(
     if !lease_current(&mut tx, fence).await? {
         return Ok(false);
     }
-    let ready: bool = sqlx::query_scalar("select exists(select 1 from continuous_slots s join continuous_generations g on g.id=s.pending_generation_id where s.id=$1 and s.active_generation_id is not distinct from $2 and s.pending_status='ready' and s.readiness_frontier=$3 and g.status='completed' and g.accepted=true and g.owner_id=$4 and g.algorithm_id=$5 and exists(select 1 from adaptive_profiles p where p.id=s.id and p.control_revision=$6 and p.accepted_generation_id=g.id) and exists(select 1 from settings where key='live' and value->'enabled'='true'::jsonb) and exists(select 1 from adaptive_profiles p where p.id=g.slot_id and p.accepted_generation_id=g.id))")
-        .bind(fence.slot_id).bind(expected_active_generation_id).bind(readiness_frontier).bind(&fence.owner_id).bind(&fence.algorithm_id).bind(fence.config_revision).fetch_one(&mut *tx).await?;
-    if !ready {
+    let Some(candidate_spec) = sqlx::query_scalar::<_, Value>(
+        "select g.spec from continuous_slots s join continuous_generations g on g.id=s.pending_generation_id
+         where s.id=$1 and s.active_generation_id is not distinct from $2 and s.pending_status='ready'
+           and s.readiness_frontier=$3 and g.status='completed' and g.accepted=true and g.owner_id=$4 and g.algorithm_id=$5
+           and exists(select 1 from adaptive_profiles p where p.id=s.id and p.control_revision=$6 and p.accepted_generation_id=g.id)
+           and exists(select 1 from settings where key='live' and value->'enabled'='true'::jsonb)
+           and exists(select 1 from adaptive_profiles p where p.id=g.slot_id and p.accepted_generation_id=g.id)
+         for update of g")
+        .bind(fence.slot_id).bind(expected_active_generation_id).bind(readiness_frontier)
+        .bind(&fence.owner_id).bind(&fence.algorithm_id).bind(fence.config_revision)
+        .fetch_optional(&mut *tx).await? else {
         return Ok(false);
-    }
-    let candidate_spec: Value =
-        sqlx::query_scalar("select spec from continuous_generations where id=$1")
-            .bind(fence.generation_id)
-            .fetch_one(&mut *tx)
-            .await?;
+    };
+    let use_native = match saved_adaptive_path(&fence.algorithm_id, &candidate_spec) {
+        Some(AdaptiveLivePath::Numeric) => false,
+        Some(AdaptiveLivePath::Native) => true,
+        None => return Ok(false),
+    };
     let candidate_scope = scope_keys(&candidate_spec)?;
     let mut scope = candidate_scope.clone();
     if let Some(id) = expected_active_generation_id {
@@ -1055,7 +1067,7 @@ async fn promote_pending_inner_guarded(
     if let Some(native) = native {
         if !native.check_locked(&mut tx).await? { return Ok(false); }
     }
-    if fence.algorithm_id == "resistance_short" {
+    if use_native {
         resistance::promote_references_in(&mut tx,fence,expected_checkpoints,initial_new_checkpoints).await?;
     }
     // Delete only these ephemeral old detector cursors, never historical setups or research.
@@ -1084,13 +1096,19 @@ async fn promote_pending_inner_guarded(
             }
         })
         .collect();
-    let readiness=if fence.algorithm_id=="resistance_short" {
-        resistance::merge_readiness_in(&mut tx,fence.generation_id,&readiness).await?
-    }else{json!(readiness)};
+    let readiness = if use_native {
+        resistance::merge_readiness_in(&mut tx, fence.generation_id, &readiness).await?
+    } else {
+        json!(readiness)
+    };
     sqlx::query("update continuous_generations set live_readiness=$2,live_init_status='active',live_init_next_attempt_at=null,live_init_error=null where id=$1")
         .bind(fence.generation_id).bind(readiness).execute(&mut *tx).await?;
-    sqlx::query("update continuous_slots s set active_generation_id=s.pending_generation_id,pending_generation_id=null,pending_status=null,pending_error=null,readiness_frontier=null,live_watermark=$2,status='active',mean_expectancy=case when s.algorithm_id='resistance_short' then (g.result#>>'{analytics,winner,mean_score}')::double precision else (g.result->>'meanExpectancy')::double precision end,selected_cell=case when s.algorithm_id='resistance_short' then g.result#>'{analytics,winner,recommendation}' else g.result->'selectedCell' end,updated_at=now() from continuous_generations g where s.id=$1 and g.id=s.pending_generation_id")
-        .bind(fence.slot_id).bind(publication_watermark).execute(&mut *tx).await?;
+    sqlx::query("update continuous_slots s set active_generation_id=s.pending_generation_id,pending_generation_id=null,
+        pending_status=null,pending_error=null,readiness_frontier=null,live_watermark=$2,status='active',
+        mean_expectancy=case when $3 then (g.result#>>'{analytics,winner,mean_score}')::double precision else (g.result->>'meanExpectancy')::double precision end,
+        selected_cell=case when $3 then g.result#>'{analytics,winner,recommendation}' else g.result->'selectedCell' end,
+        updated_at=now() from continuous_generations g where s.id=$1 and g.id=s.pending_generation_id")
+        .bind(fence.slot_id).bind(publication_watermark).bind(use_native).execute(&mut *tx).await?;
     if !lease_current(&mut tx, fence).await? || !can_commit() {
         return Ok(false);
     }
