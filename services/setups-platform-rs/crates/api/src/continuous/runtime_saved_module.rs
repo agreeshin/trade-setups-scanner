@@ -473,8 +473,34 @@ async fn continuous_searched_module_winner_replays_from_postgres() {
         assert!(setups_db::study_display::original_observed(&pool,"foreign-owner",job.study_id,Some(artifact_id),"UTC")
             .await.unwrap().is_none());
 
-        // A readable archive does not yet admit this test-only module to presentation or refresh.
         use crate::study_actual::model;
+        use setups_domain::parameter_metadata::AlgorithmIdentity;
+        const EXACT: &[AlgorithmIdentity] = &[CONTINUOUS_FIXTURE.identity];
+        const WRONG_VERSION: &[AlgorithmIdentity] = &[AlgorithmIdentity {
+            algorithm_id: CONTINUOUS_FIXTURE.identity.algorithm_id, version: "0",
+        }];
+        let view = model::fixture_original_view(&pool,job.study_id,owner,EXACT).await.unwrap();
+        assert_eq!((view.algorithm_id.as_str(),view.algorithm_version.as_str()),(algorithm,version));
+        assert_eq!((view.tp_pct,view.sl_pct),(4.0,1.0));
+        assert_eq!(view.source_artifact_id,Some(artifact_id));
+        assert_eq!(view.artifact.as_ref(),Some(&artifact));
+        assert_eq!(model::fixture_original_view(&pool,job.study_id,"foreign-owner",EXACT).await.unwrap_err(),"study_not_found");
+        assert_eq!(model::fixture_original_view(&pool,job.study_id,owner,WRONG_VERSION).await.unwrap_err(),"algorithm_version_unavailable");
+
+        let mut invalid = valid.clone();
+        invalid["best"]["params"]["history"]["minutes"] = json!(0);
+        for result in [&invalid,&valid] {
+            sqlx::query("update optimization_studies set result=$2 where id=$1")
+                .bind(job.study_id).bind(result).execute(&pool).await.unwrap();
+            let view = model::fixture_original_view(&pool,job.study_id,owner,EXACT).await;
+            if result == &invalid {
+                assert_eq!(view.unwrap_err(),"winning_parameters_unavailable");
+            } else {
+                assert_eq!(view.unwrap().source_artifact_id,Some(artifact_id));
+            }
+        }
+
+        // The test allowlist is not used by normal presentation or refresh.
         assert_eq!(model::original_view(&pool,job.study_id,owner).await.unwrap_err(),"winning_parameters_unavailable");
         assert_eq!(model::original_view(&pool,job.study_id,"foreign-owner").await.unwrap_err(),"study_not_found");
         assert_eq!(model::source(&pool,job.study_id,owner,cutoff+60).await.unwrap_err(),"winning_parameters_unavailable");

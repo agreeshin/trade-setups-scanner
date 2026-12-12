@@ -161,7 +161,7 @@ enum LoadedSource {
 
 pub(super) type ActualFixtures = &'static [setups_domain::parameter_metadata::AlgorithmIdentity];
 
-#[cfg(feature = "replay-test-support")]
+#[cfg(any(test, feature = "replay-test-support"))]
 pub(super) fn fixture_module(
     allowed: ActualFixtures, id: &str, version: &str,
 ) -> Result<Option<&'static setups_detector::replay_test_support::ReplayModule>, &'static str> {
@@ -173,6 +173,16 @@ pub(super) fn fixture_module(
     }
     setups_detector::replay_test_support::replay_module(id, version)
         .map(Some).ok_or("algorithm_version_unavailable")
+}
+
+#[cfg(test)]
+pub(crate) async fn fixture_original_view(
+    pool: &PgPool, study: i64, owner: &str, allowed: ActualFixtures,
+) -> Result<OriginalSource, &'static str> {
+    match load_source(pool, study, owner, None, true, allowed).await? {
+        LoadedSource::Original(source) => Ok(source),
+        LoadedSource::Replay(..) => unreachable!("view-only load cannot return replay source"),
+    }
 }
 
 #[cfg(feature = "replay-test-support")]
@@ -248,10 +258,17 @@ async fn load_source(
         })
         .ok_or("execution_start_unavailable")?;
     let origin: String = row.get("origin");
-    #[cfg(feature = "replay-test-support")]
+    #[cfg(any(test, feature = "replay-test-support"))]
     let fixture = fixture_module(_allowed, &spec.algorithm_id, &spec.algorithm_version)?;
-    #[cfg(not(feature = "replay-test-support"))]
+    #[cfg(not(any(test, feature = "replay-test-support")))]
     let fixture = None::<()>;
+    #[cfg(test)]
+    if view_only && let Some(module) = fixture {
+        if origin != "continuous" || row.get::<String, _>("algorithm_id") != spec.algorithm_id {
+            return Err("algorithm_version_unavailable");
+        }
+        (module.warmup_minutes)(&json!(best.params)).map_err(|_| "winning_parameters_unavailable")?;
+    }
     let params = if fixture.is_some() { None } else { match setups_optimizer::saved_algorithm_params(&spec.algorithm_id, &best.params) {
         Ok(params) => {
             validate_replay_params(&spec.algorithm_id, &spec.algorithm_version, &params)?;
