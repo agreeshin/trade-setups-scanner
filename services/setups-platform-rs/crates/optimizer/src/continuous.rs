@@ -10,7 +10,7 @@ use crate::*;
 use serde::{Deserialize, Serialize};
 use setups_analytics::{AnalyticsSetup, CausalCluster, TradeDirection, find_candle_by_open_time};
 use setups_detector::create_numeric_detector;
-use setups_domain::{PushStatus, SpikeSetup};
+use setups_domain::{AlgorithmParams, DetectorBar, PushStatus, SpikeSetup};
 use setups_domain::expectancy::{
     EXPECTANCY_MAX_PERIOD_DAYS, EXPECTANCY_MAX_POINTS, UTC_DAY_SECONDS, UtcDailyInput,
     utc_midnight_unix,
@@ -35,10 +35,10 @@ pub struct ContinuousContext {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct ContinuousInstrumentReplay {
+pub struct ContinuousInstrumentReplay<S = SpikeSetup> {
     pub instrument: StudyInstrument,
     /// All raw detector WATCHs in the original period, before analytics gates.
-    pub setups: Vec<SpikeSetup>,
+    pub setups: Vec<S>,
     /// Last raw signal before fromUnix; causal clustering MUST start with it.
     /// Explicit null means proven-empty prehistory; a missing field is unknown,
     /// not permission to restart clustering or use the end-of-period raw seed.
@@ -51,13 +51,13 @@ pub struct ContinuousInstrumentReplay {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct ContinuousReplay {
+pub struct ContinuousReplay<S = SpikeSetup> {
     pub from_unix: i64,
     pub to_unix: i64,
     pub context: ContinuousContext,
     pub params: ParamMap,
     pub provenance: Provenance,
-    pub instruments: Vec<ContinuousInstrumentReplay>,
+    pub instruments: Vec<ContinuousInstrumentReplay<S>>,
 }
 
 /// Compact generation metadata, O(instruments), with no copied raw setup set.
@@ -540,6 +540,10 @@ pub fn validate_continuous_request(
         &default_parameter_descriptors(&spec.algorithm_id)?,
         true,
     )?;
+    validate_continuous_context(spec, context)
+}
+
+fn validate_continuous_context(spec: &StudyRequest, context: ContinuousContext) -> Result<(), StudyError> {
     if spec.setup_maturity != 0.0 {
         return Err(invalid("continuous maturity must be locked at zero"));
     }
@@ -721,20 +725,26 @@ pub(crate) fn validate_frozen_cutoff(
     Ok(true)
 }
 
-fn replay_bytes(replay: &ContinuousReplay) -> usize {
+fn replay_bytes<S>(replay: &ContinuousReplay<S>, setup_bytes: usize) -> usize {
     // Conservatively reserve Vec growth, parameter/detail strings and identity
     // buffers. All source string sizes were bounded by input/module validation.
     replay.instruments.iter().fold(
-        4096 + replay.instruments.capacity() * (size_of::<ContinuousInstrumentReplay>() + 720),
+        4096 + replay.instruments.capacity() * (size_of::<ContinuousInstrumentReplay<S>>() + 720),
         |bytes, data| {
             bytes.saturating_add(
                 data.setups
                     .capacity()
-                    .saturating_mul(size_of::<SpikeSetup>() * 3 + 4096),
+                    .saturating_mul(setup_bytes),
             )
         },
     )
 }
+
+const SPIKE_SETUP_BYTES: usize = size_of::<SpikeSetup>() * 3 + 4096;
+
+#[cfg(feature = "replay-test-support")]
+#[path = "continuous_fixture.rs"]
+pub mod fixture;
 
 pub(crate) fn materialize_inner(
     spec: &StudyRequest,
@@ -745,16 +755,57 @@ pub(crate) fn materialize_inner(
     stats: &InputStats,
     control: &Control<'_>,
 ) -> Result<Option<ContinuousReplay>, StudyError> {
+    materialize_with_factory(spec, input, candidate, context, limits, stats, control, numeric_pass)
+}
+
+fn numeric_pass(params: &AlgorithmParams) -> Result<impl FnMut(&DetectorBar) -> Result<(PushStatus, Option<SpikeSetup>), StudyError> + use<>, StudyError> {
+    let mut detector = create_numeric_detector(params.clone(), None)
+        .map_err(|error| StudyError::Detector(error.to_string()))?;
+    Ok(move |bar: &DetectorBar| {
+        let pushed = detector.push(bar).map_err(|error| StudyError::Detector(error.to_string()))?;
+        Ok((pushed.status, pushed.setup))
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn materialize_with_factory<F, D>(
+    spec: &StudyRequest,
+    input: &StudyInput,
+    candidate: &StudyCandidate,
+    context: ContinuousContext,
+    limits: &StudyLimits,
+    stats: &InputStats,
+    control: &Control<'_>,
+    factory: F,
+) -> Result<Option<ContinuousReplay>, StudyError>
+where
+    F: Fn(&AlgorithmParams) -> Result<D, StudyError>,
+    D: FnMut(&DetectorBar) -> Result<(PushStatus, Option<SpikeSetup>), StudyError>,
+{
     let params = parse_params(&spec.algorithm_id, &candidate.params)?;
     numerical_budget(&params, stats)?;
     let required = i64::from(params.baseline_long_days()) * 1440;
     let detector_bytes =
         (required as usize + 1) * 128 + (params.window_minutes() as usize + 1) * 128;
+    materialize_detector_pass(spec, input, candidate, context, limits, control,
+        detector_warmup_from(spec, required), detector_bytes, SPIKE_SETUP_BYTES,
+        || factory(&params), |setup| Ok(setup.close_time_unix))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn materialize_detector_pass<S, D>(
+    spec: &StudyRequest, input: &StudyInput, candidate: &StudyCandidate,
+    context: ContinuousContext, limits: &StudyLimits, control: &Control<'_>,
+    warmup_from: i64, detector_bytes: usize, setup_bytes: usize,
+    factory: impl Fn() -> Result<D, StudyError>, close_time: impl Fn(&S) -> Result<i64, StudyError>,
+) -> Result<Option<ContinuousReplay<S>>, StudyError>
+where D: FnMut(&DetectorBar) -> Result<(PushStatus, Option<S>), StudyError>,
+{
     let matrix_bytes = spec.tp_levels.len() * spec.sl_levels.len() * 256;
     limit(
         "continuous_working_bytes",
         detector_bytes.saturating_add(matrix_bytes).saturating_add(
-            spec.instruments.len() * (size_of::<ContinuousInstrumentReplay>() + 720) + 4096,
+            spec.instruments.len() * (size_of::<ContinuousInstrumentReplay<S>>() + 720) + 4096,
         ),
         limits.max_working_bytes,
     )?;
@@ -772,7 +823,6 @@ pub(crate) fn materialize_inner(
         instruments: Vec::with_capacity(spec.instruments.len()),
     };
     let first_open = first_signal_open(spec);
-    let warmup_from = detector_warmup_from(spec, required);
     let to_open = detector_export_to_open(spec, context);
     let mut setup_count = 0;
     for identity in &spec.instruments {
@@ -785,8 +835,7 @@ pub(crate) fn materialize_inner(
             .iter()
             .find(|data| &data.instrument == identity)
             .expect("validated scope");
-        let mut detector = create_numeric_detector(params.clone(), None)
-            .map_err(|error| StudyError::Detector(error.to_string()))?;
+        let mut detector = factory()?;
         let mut result = ContinuousInstrumentReplay {
             instrument: identity.clone(),
             setups: Vec::new(),
@@ -805,19 +854,18 @@ pub(crate) fn materialize_inner(
             if bar.open_time_unix >= to_open {
                 break;
             }
-            let pushed = detector
-                .push(bar)
-                .map_err(|error| StudyError::Detector(error.to_string()))?;
-            if pushed.status == PushStatus::Warmup {
+            let (status, setup) = detector(bar)?;
+            if status == PushStatus::Warmup {
                 result.warmup_minutes += 1;
             }
-            if bar.open_time_unix >= first_open && pushed.status == PushStatus::Evaluated {
+            if bar.open_time_unix >= first_open && status == PushStatus::Evaluated {
                 result.evaluated_minutes += 1;
             }
-            if let Some(setup) = pushed.setup {
-                result.last_raw_close_unix = Some(setup.close_time_unix);
-                if setup.close_time_unix < spec.from_unix {
-                    result.previous_raw_close_unix = Some(setup.close_time_unix);
+            if let Some(setup) = setup {
+                let close = close_time(&setup)?;
+                result.last_raw_close_unix = Some(close);
+                if close < spec.from_unix {
+                    result.previous_raw_close_unix = Some(close);
                 } else {
                     setup_count += 1;
                     limit(
@@ -830,8 +878,8 @@ pub(crate) fn materialize_inner(
                     } else {
                         result.setups.capacity()
                     };
-                    let bytes = replay_bytes(&replay).saturating_add(
-                        next_capacity.saturating_mul(size_of::<SpikeSetup>() * 3 + 4096),
+                    let bytes = replay_bytes(&replay, setup_bytes).saturating_add(
+                        next_capacity.saturating_mul(setup_bytes),
                     );
                     limit(
                         "continuous_working_bytes",
@@ -857,6 +905,32 @@ pub fn materialize_continuous(
     limits: &StudyLimits,
     cancel: &CancelToken,
 ) -> Result<Option<ContinuousReplay>, StudyError> {
+    materialize_continuous_with_factory(spec, input, candidate, context, limits, cancel, numeric_pass)
+}
+
+#[cfg(feature = "replay-test-support")]
+pub fn materialize_continuous_fixture<F, D>(
+    spec: &StudyRequest, input: &StudyInput, candidate: &StudyCandidate, context: ContinuousContext,
+    limits: &StudyLimits, cancel: &CancelToken, identity: (&str, &str), factory: F,
+) -> Result<Option<ContinuousReplay>, StudyError>
+where
+    F: Fn(&AlgorithmParams) -> Result<D, StudyError>,
+    D: FnMut(&DetectorBar) -> Result<(PushStatus, Option<SpikeSetup>), StudyError>,
+{
+    if identity != (spec.algorithm_id.as_str(), spec.algorithm_version.as_str()) {
+        return Err(invalid("fixture detector identity does not match stored winner"));
+    }
+    materialize_continuous_with_factory(spec, input, candidate, context, limits, cancel, factory)
+}
+
+fn materialize_continuous_with_factory<F, D>(
+    spec: &StudyRequest, input: &StudyInput, candidate: &StudyCandidate, context: ContinuousContext,
+    limits: &StudyLimits, cancel: &CancelToken, factory: F,
+) -> Result<Option<ContinuousReplay>, StudyError>
+where
+    F: Fn(&AlgorithmParams) -> Result<D, StudyError>,
+    D: FnMut(&DetectorBar) -> Result<(PushStatus, Option<SpikeSetup>), StudyError>,
+{
     validate_continuous_request(spec, context)?;
     validate_analytics(&candidate.analytics)?;
     let Some(stats) = validate_input(spec, input, limits, cancel)? else {
@@ -871,7 +945,7 @@ pub fn materialize_continuous(
         deadline: Instant::now() + Duration::from_secs(spec.max_seconds),
         detector_passes: &passes,
     };
-    materialize_inner(spec, input, candidate, context, limits, &stats, &control)
+    materialize_with_factory(spec, input, candidate, context, limits, &stats, &control, factory)
 }
 
 // Contiguous evidence is required up to a touch. A later observed TP must not
@@ -992,11 +1066,25 @@ fn analyze_inner_with_daily(
     control: &Control<'_>,
     capture: Option<ContinuousCaptureCell>,
 ) -> Result<Option<CapturedContinuousAnalysis>, StudyError> {
+    analyze_projected(spec, input, replay, candidate, limits, control, capture, SPIKE_SETUP_BYTES,
+        |instrument, setup| Ok(AnalyticsSetup {
+            exchange_code: instrument.exchange.clone(), category: instrument.category.clone(),
+            symbol: instrument.symbol.clone(), open_time_unix: setup.open_time_unix,
+            close_time_unix: setup.close_time_unix, close_price: setup.close_price.clone(),
+        }))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn analyze_projected<S>(
+    spec: &StudyRequest, input: &StudyInput, replay: &ContinuousReplay<S>, candidate: &StudyCandidate,
+    limits: &StudyLimits, control: &Control<'_>, capture: Option<ContinuousCaptureCell>, setup_bytes: usize,
+    project: impl Fn(&StudyInstrument, &S) -> Result<AnalyticsSetup, StudyError>,
+) -> Result<Option<CapturedContinuousAnalysis>, StudyError> {
     if control.stopped() {
         return Ok(None);
     }
     validate_analytics(&candidate.analytics)?;
-    let working_base = replay_bytes(replay)
+    let working_base = replay_bytes(replay, setup_bytes)
         .saturating_add(spec.tp_levels.len() * spec.sl_levels.len() * 256)
         .saturating_add(DailyMatrix::working_bytes(spec)?);
     let mut capture = capture
@@ -1056,24 +1144,17 @@ fn analyze_inner_with_daily(
         result.evaluation.summary.setup_count += raw.setups.len();
         result.evaluation.summary.evaluated_minutes += raw.evaluated_minutes;
         result.evaluation.summary.warmup_minutes += raw.warmup_minutes;
-        for setup in &raw.setups {
+        for event in &raw.setups {
             if control.stopped() {
                 return Ok(None);
             }
+            let setup = project(&raw.instrument, event)?;
             let first = cluster
                 .observe_raw(setup.close_time_unix)
                 .map_err(|error| StudyError::InvalidInput(error.to_string()))?;
             if candidate.analytics.cluster_enabled && !first {
                 continue;
             }
-            let setup = AnalyticsSetup {
-                exchange_code: raw.instrument.exchange.clone(),
-                category: raw.instrument.category.clone(),
-                symbol: raw.instrument.symbol.clone(),
-                open_time_unix: setup.open_time_unix,
-                close_time_unix: setup.close_time_unix,
-                close_price: setup.close_price.clone(),
-            };
             let before = capture.as_ref().map(|capture| {
                 let cell = &result.evaluation.matrix[capture.cell_index];
                 (cell.tp_count, cell.sl_count, cell.price_change_filtered_count)

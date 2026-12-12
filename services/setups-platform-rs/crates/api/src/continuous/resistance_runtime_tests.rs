@@ -151,6 +151,7 @@ fn lost_ack(stage: &'static str) -> (Persistence, Arc<AtomicUsize>) {
                 }
                 Ok(())
             })),
+            ..Persistence::default()
         },
         calls,
     )
@@ -534,7 +535,7 @@ async fn native_continuous_owner_dispatch_preserves_frozen_input_monitor_and_pol
             assert_ne!(stage, "load", "native dispatch must precede legacy recovery/DTO decoding");
             if stage == "native_load" {seen.fetch_add(1, Ordering::SeqCst);}
             Ok(())
-        })) };
+        })), ..Persistence::default() };
         let shutdown = CancellationToken::new();
         super::super::run_owner(&pool, &job.lease, "http://127.0.0.1:1", "unused", &config, &shutdown, LeaseInstant::now(), &persistence).await.unwrap();
         assert_eq!(observed.load(Ordering::SeqCst), 1);
@@ -594,6 +595,7 @@ async fn native_checkpoint_committed_ack_retry_reuses_compact_store_for_next_pac
                 }
                 _ => Ok(()),
             })),
+            ..Persistence::default()
         };
         let error = run(
             &pool,

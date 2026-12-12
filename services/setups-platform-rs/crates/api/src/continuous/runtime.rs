@@ -206,15 +206,20 @@ fn database(error:impl std::fmt::Display)->JobError {JobError::new("database_err
 fn persistence_error(error:setups_db::DbError)->JobError {
     JobError::new(if recovery::is_transient(&error){"persistence_unconfirmed"}else{"database_error"},error.to_string())
 }
-/// Per-chain control owns at most one test hook. Production retains no fault
+/// Per-chain control owns the test hooks. Production retains no fault
 /// state/history; every operation retries only typed transient errors, three
 /// times total, using its idempotent durable head as the acknowledgement.
 #[cfg(test)]
 type PersistenceFault=Arc<dyn Fn(&'static str)->Result<(),setups_db::DbError>+Send+Sync>;
+#[cfg(test)]
+type WinnerReplayFixture = Arc<dyn Fn(&StudyRequest, &core::StudyInput, &StudyCandidate,
+    ContinuousContext, &core::StudyLimits, &CancelToken) -> Result<Option<ContinuousReplay>, core::StudyError> + Send + Sync>;
 #[derive(Clone,Default)]
 struct Persistence {
     #[cfg(test)]
     after_success:Option<PersistenceFault>,
+    #[cfg(test)]
+    winner_replay_fixture: Option<WinnerReplayFixture>,
 }
 impl Persistence {
     fn after_success(&self,_operation:&'static str)->Result<(),setups_db::DbError> {
@@ -522,6 +527,8 @@ async fn run_chain(pool:&PgPool,job:&ChainJob,url:&str,key:&str,config:&Continuo
         input
     };
     check_shutdown(shutdown)?;
+    #[cfg(test)]
+    let winner_replay_fixture = if state.search_result.is_some() {persistence.winner_replay_fixture.clone()} else {None};
     let outcome=if let Some(result)=state.search_result.take() {
         serde_json::from_value::<core::StudyOutcome>(result).map_err(|error|JobError::new("resume_search_result_invalid",error.to_string()))?
     }else{
@@ -548,7 +555,12 @@ async fn run_chain(pool:&PgPool,job:&ChainJob,url:&str,key:&str,config:&Continuo
         change_phase(pool,job,"replay",persistence).await?;
         let cpu_spec=spec.clone();let cpu_input=input.clone();let cpu_candidate=candidate.clone();let limits=config.optimizer.study_limits();
         let (prepared,_)=blocking(cancel,None,move|token| {
-            let Some(replay)=core::materialize_continuous(&cpu_spec,&cpu_input,&cpu_candidate,context,&limits,&token)? else {return Ok(None);};
+            let materialize = core::materialize_continuous;
+            #[cfg(test)]
+            let materialize: &dyn Fn(&StudyRequest, &core::StudyInput, &StudyCandidate,
+                ContinuousContext, &core::StudyLimits, &CancelToken) -> Result<Option<ContinuousReplay>, core::StudyError> =
+                winner_replay_fixture.as_deref().unwrap_or(&materialize);
+            let Some(replay)=materialize(&cpu_spec,&cpu_input,&cpu_candidate,context,&limits,&token)? else {return Ok(None);};
             let bootstrap=core::continuous_bootstrap_with_frozen_prefix(&cpu_spec,&replay,&cpu_input)?;
             Ok(Some((replay,bootstrap)))
         }).await?;
@@ -746,10 +758,14 @@ async fn search_resumable(pool:&PgPool,job:&ChainJob,spec:&StudyRequest,input:Ar
     }
 }
 
-fn replay_manifest(replay:&ContinuousReplay)->Value {
+fn replay_manifest<S>(replay:&ContinuousReplay<S>)->Value {
     json!({"fromUnix":replay.from_unix,"toUnix":replay.to_unix,"context":replay.context,"params":replay.params,"provenance":replay.provenance,
         "instruments":replay.instruments.iter().map(|raw|json!({"instrument":raw.instrument,"previousRawCloseUnix":raw.previous_raw_close_unix,"lastRawCloseUnix":raw.last_raw_close_unix,"evaluatedMinutes":raw.evaluated_minutes,"warmupMinutes":raw.warmup_minutes})).collect::<Vec<_>>()})
 }
+
+#[cfg(test)]
+#[path = "runtime_saved_module.rs"]
+mod saved_module;
 
 #[cfg(test)]
 mod monitor_tests {
@@ -855,18 +871,25 @@ mod persistence_tests {
     }
 
     async fn committed_input_at(pool:&PgPool,cutoff:Option<i64>)->(ChainJob,Arc<core::StudyInput>,ContinuousRuntimeConfig) {
+        commit_input(pool,cutoff,false).await
+    }
+
+    async fn commit_input(pool:&PgPool,cutoff:Option<i64>,sparse_signals:bool)->(ChainJob,Arc<core::StudyInput>,ContinuousRuntimeConfig) {
         let config=ContinuousRuntimeConfig::default();
-        let request=json!({"lookbackDays":1.0/24.0,"minSetupsPerDay":[0],"minMeanExpectancy":0.15,"adaptiveEnabled":true,"study":{
-            "algorithmId":"price_volume_spike","algorithmVersion":"1.1.1","algorithmParams":{"priceGrowthPct":"0","windowMinutes":1,"baselineLongDays":1,"baselineShortDays":1,"volumeMultiplier":"0.000001","cooldownMinutes":1,"maxGapPercent":"1","maxConsecutiveGapMinutes":5,"requiredRecentMinutes":1},
-            "algorithmSearch":{"cooldownMinutes":[1,2,3,4]},"analyticsParams":{"clusterEnabled":false,"clusterGapMinutes":480,"timeShiftMinutes":0,"priceChangePct":null},"analyticsSearch":{},
+        let request=json!({"lookbackDays":1.0/24.0,"minSetupsPerDay":[0],"minMeanExpectancy":0.15,"adaptiveEnabled":!sparse_signals,"study":{
+            "algorithmId":"price_volume_spike","algorithmVersion":"1.1.1","algorithmParams":{"priceGrowthPct":if sparse_signals {"5"} else {"0"},"windowMinutes":1,"baselineLongDays":1,"baselineShortDays":1,"volumeMultiplier":"0.000001","cooldownMinutes":1,"maxGapPercent":"1","maxConsecutiveGapMinutes":5,"requiredRecentMinutes":1},
+            "algorithmSearch":{"cooldownMinutes":[1,2,3,4]},"analyticsParams":{"clusterEnabled":sparse_signals,"clusterGapMinutes":if sparse_signals {6} else {480},"timeShiftMinutes":0,"priceChangePct":null},"analyticsSearch":{},
             "instruments":[{"exchange":"bybit","category":"linear","symbol":"BTCUSDT"}],"direction":"short","tpLevels":[1.3],"slLevels":[0.7],"horizonMinutes":2,"minClosedPerCell":1,"maxTrials":4,"maxSeconds":120,"seed":42}});
         let normalized=crate::continuous::normalize_config(serde_json::from_value(request).unwrap(),"price_volume_spike",&config.optimizer).unwrap();
         setups_db::continuous::configure(pool,"admin","price_volume_spike",&json!(normalized),&[0.0]).await.unwrap();
         setups_db::continuous::start(pool,"admin","price_volume_spike").await.unwrap();
         let lease=db::claim_owner(pool,"runtime-fault-fixture").await.unwrap().unwrap();let mut job=db::prepare_next(pool,&lease).await.unwrap().unwrap();
-        if let Some(cutoff)=cutoff {
+        if let Some(cutoff)=cutoff.or(sparse_signals.then_some(job.observation_cutoff)) {
             let shift=cutoff-job.observation_cutoff;
             job.observation_cutoff=cutoff;
+            if sparse_signals {
+                job.spec["fromUnix"] = (cutoff - 3600).into();
+            }
             for key in ["fromUnix","toUnix"] {job.spec[key]=(job.spec[key].as_i64().unwrap()+shift).into();}
             sqlx::query("update continuous_generations set observation_cutoff=$2,spec=$3 where id=$1")
                 .bind(job.generation_id).bind(cutoff).bind(&job.spec).execute(pool).await.unwrap();
@@ -874,8 +897,18 @@ mod persistence_tests {
         }
         let spec:StudyRequest=serde_json::from_value(job.spec.clone()).unwrap();let context=ContinuousContext{observation_cutoff:job.observation_cutoff};
         let bounds=core::required_continuous_input_bounds(&spec,context).unwrap();
-        let bars=((bounds.detector_from_unix+59).div_euclid(60)*60..bounds.detector_to_unix).step_by(60).map(|open_time_unix|setups_domain::DetectorBar{open_time_unix,close:"100.0000000000000001".into(),quote_turnover:"1000.0000000000000000".into()}).collect();
-        let candles=((bounds.candles_from_unix+59).div_euclid(60)*60..bounds.candles_to_unix).step_by(60).map(|open_time_unix|setups_analytics::OhlcCandle{open_time_unix,open:100.0,high:100.0,low:98.0,close:100.0}).collect();
+        let is_rise = |open_time_unix| {
+            let delta = open_time_unix - bounds.candles_from_unix;
+            sparse_signals && matches!(delta, -300 | 0 | 600)
+        };
+        let bars=((bounds.detector_from_unix+59).div_euclid(60)*60..bounds.detector_to_unix).step_by(60).map(|open_time_unix| {
+            let close = if is_rise(open_time_unix) {"110"} else if sparse_signals {"100"} else {"100.0000000000000001"};
+            setups_domain::DetectorBar { open_time_unix, close: close.into(), quote_turnover: "1000.0000000000000000".into() }
+        }).collect();
+        let candles=((bounds.candles_from_unix+59).div_euclid(60)*60..bounds.candles_to_unix).step_by(60).map(|open_time_unix| {
+            let close = if is_rise(open_time_unix) { 110.0 } else { 100.0 };
+            setups_analytics::OhlcCandle{open_time_unix,open:100.0,high:close,low:98.0,close}
+        }).collect();
         let input=Arc::new(core::StudyInput{instruments:vec![core::InstrumentInput{instrument:spec.instruments[0].clone(),detector_bars:bars,candles}],snapshot_hash:format!("{:064x}",42),captured_at:"2026-11-14T00:00:00Z".into()});
         sqlx::query("update continuous_processes set retry_count=2,error='{\"code\":\"persistence_unconfirmed\"}'").execute(pool).await.unwrap();
         super::super::frozen::persist(pool,&job,input.clone(),config.optimizer.max_snapshot_bytes,config.max_runtime_bytes,config.max_database_bytes,&config.replay_admission,&CancellationToken::new()).await.unwrap();
@@ -909,7 +942,7 @@ mod persistence_tests {
                     }
                 }
                 Ok(())
-            }))};
+            })), ..Persistence::default()};
             let stop=CancellationToken::new();
             run_owner(&pool,&job.lease,"http://127.0.0.1:1","unused",&config,&stop,LeaseInstant::now(),&persistence).await.unwrap();
             assert_eq!(remaining.load(Ordering::SeqCst),0);assert!(calls.load(Ordering::SeqCst)>0);
@@ -975,6 +1008,118 @@ mod persistence_tests {
     #[tokio::test]
     #[ignore="requires isolated TEST_DATABASE_URL ending _test with CREATEDB"]
     async fn replay_commit_ack_loss_is_adopted_by_real_owner_without_duplicate_batch() {fault_after_actual_commit("replay",1).await;}
+
+    #[tokio::test]
+    #[ignore = "requires isolated TEST_DATABASE_URL ending _test with CREATEDB"]
+    async fn saved_winner_replays_independent_events_and_recovers_committed_set() {
+        use setups_domain::{DetectorBar, PushStatus, SetupDetails, SpikeSetup};
+
+        // This fixture detects rises in the synthetic series; it does not call
+        // the production detector or precompute events from its output.
+        struct Rise { open: i64, close: String }
+        type Boundary = (Value, Value, Vec<u8>, String, i64, i64);
+        const BOUNDARY: &str = "select a.identity,a.snapshot_manifest,a.checkpoint,a.checkpoint_hash,a.checkpoint_sequence,g.observation_cutoff from continuous_runtime_artifacts a join continuous_generations g on g.id=a.generation_id where g.id=$1";
+
+        isolated(|pool| async move {
+            let (job, input, config) = commit_input(&pool, None, true).await;
+            let cancel = CancellationToken::new();
+            let shutdown = CancellationToken::new();
+            let spec: StudyRequest = serde_json::from_value(job.spec.clone()).unwrap();
+            let context = ContinuousContext { observation_cutoff: job.observation_cutoff };
+            let identity = super::super::frozen::identity(&job);
+            let outcome = search_resumable(&pool,&job,&spec,input.clone(),context,&config,&cancel,&shutdown,None,
+                job.research_deadline.unwrap(),identity.clone(),&Persistence::default()).await.unwrap();
+            let best = outcome.best.as_ref().expect("frozen search must produce a winner");
+            let candidate = StudyCandidate { params: best.params.clone(), analytics: spec.analytics_params.clone() };
+            let limits = config.optimizer.study_limits();
+            let token = CancelToken::new();
+            let legacy = core::materialize_continuous(&spec,&input,&candidate,context,&limits,&token).unwrap().unwrap();
+            let bootstrap = core::continuous_bootstrap_with_frozen_prefix(&spec,&legacy,&input).unwrap();
+            let raw = &legacy.instruments[0];
+            assert_eq!(raw.previous_raw_close_unix, Some(spec.from_unix - 300));
+            assert_eq!(raw.last_raw_close_unix, Some(spec.from_unix + 600));
+            assert_eq!(raw.setups.iter().map(|setup| setup.close_time_unix).collect::<Vec<_>>(), [spec.from_unix,spec.from_unix+600]);
+            assert_eq!(best.support.selected_setup_count, 1, "pre-period seed must suppress one exported event");
+
+            let before: Boundary = sqlx::query_as(BOUNDARY).bind(job.generation_id).fetch_one(&pool).await.unwrap();
+            assert_eq!(before.0, identity);
+            assert!(before.4 > 0);
+            let passes = Arc::new(AtomicUsize::new(0));
+            let seen = passes.clone();
+            let fixture: WinnerReplayFixture = Arc::new(move |spec,input,candidate,context,limits,cancel| {
+                let factory = |params: &setups_domain::AlgorithmParams| {
+                    seen.fetch_add(1, Ordering::SeqCst);
+                    let params = params.clone();
+                    let warmup = usize::try_from(params.baseline_long_days()).unwrap() * 1440;
+                    let mut minutes = 0;
+                    let mut high = false;
+                    Ok(move |bar: &DetectorBar| {
+                        minutes += 1;
+                        let rising = bar.close == "110" && !high;
+                        high = bar.close == "110";
+                        if minutes < warmup { return Ok((PushStatus::Warmup, None)); }
+                        let event = rising.then(|| Rise { open: bar.open_time_unix, close: bar.close.clone() });
+                        Ok((PushStatus::Evaluated, event.map(|rise| SpikeSetup {
+                            algorithm_id: params.algorithm_id().into(), algorithm_version: params.algorithm_version().into(),
+                            open_time_unix: rise.open, close_time_unix: rise.open+60, close_price: rise.close,
+                            params: params.clone(), details: Some(SetupDetails { growth_pct: Some("10.0000".into()),
+                                volume_long_ratio: Some("1.0000".into()), volume_short_ratio: Some("1.0000".into()),
+                                over_long: true, over_short: true, missing_minutes: 0 }),
+                        })))
+                    })
+                };
+                assert!(core::materialize_continuous_fixture(spec,input,candidate,context,limits,cancel,
+                    ("price_volume_spike", "0.0.0"),&factory).is_err());
+                core::materialize_continuous_fixture(spec,input,candidate,context,limits,cancel,
+                    ("price_volume_spike", "1.1.1"),factory)
+            });
+            let acks = Arc::new(AtomicUsize::new(0));
+            let attempts = acks.clone();
+            let lose_ack = Persistence { winner_replay_fixture: Some(fixture.clone()), after_success: Some(Arc::new(move |stage| {
+                assert!(!matches!(stage, "initial_checkpoint" | "checkpoint" | "finish_search"));
+                if stage == "replay" {
+                    attempts.fetch_add(1, Ordering::SeqCst);
+                    return Err(sqlx::Error::PoolTimedOut.into());
+                }
+                Ok(())
+            })) };
+            let no_market = "http://127.0.0.1:1";
+            let error = run_chain(&pool,&job,no_market,"unused",&config,&cancel,&shutdown,&lose_ack).await.unwrap_err();
+            assert_eq!(error.code,"persistence_unconfirmed", "{error:?}");
+            assert_eq!(acks.load(Ordering::SeqCst),3);
+            assert_eq!(passes.load(Ordering::SeqCst),1);
+            let after: Boundary = sqlx::query_as(BOUNDARY).bind(job.generation_id).fetch_one(&pool).await.unwrap();
+            assert_eq!(after,before);
+            let persisted = db::load_replay(&pool,&job,limits.max_working_bytes).await.unwrap();
+            assert_eq!(persisted["bootstrap"],json!(bootstrap));
+            let replay: ContinuousReplay = serde_json::from_value(persisted).unwrap();
+            assert_eq!(json!(replay),json!(legacy));
+            let batch: (i32,String,String,Value) = sqlx::query_as("select id,algorithm_id,algorithm_version,params from replay_batches where continuous_generation_id=$1")
+                .bind(job.generation_id).fetch_one(&pool).await.unwrap();
+            assert_eq!((&batch.1,&batch.2,&batch.3), (&spec.algorithm_id,&spec.algorithm_version,&json!(best.params)));
+
+            db::release(&pool,&job.lease).await.unwrap();
+            let lease = db::claim_owner(&pool,"winner-replay-recovery").await.unwrap().unwrap();
+            let resumed = Persistence { winner_replay_fixture: Some(fixture), after_success: Some(Arc::new(|stage| {
+                assert!(!matches!(stage, "initial_checkpoint" | "checkpoint" | "finish_search" | "replay"));
+                Ok(())
+            })) };
+            run_owner(&pool,&lease,no_market,"unused",&config,&shutdown,LeaseInstant::now(),&resumed).await.unwrap();
+            assert_eq!(passes.load(Ordering::SeqCst),1);
+            let done = sqlx::query("select status,study_id,observation_cutoff,research_deadline,result,error from continuous_generations where id=$1")
+                .bind(job.generation_id).fetch_one(&pool).await.unwrap();
+            assert_eq!(done.get::<String,_>("status"),"completed", "{:?}",done.get::<Option<Value>,_>("error"));
+            assert_eq!(done.get::<i64,_>("study_id"),job.study_id);
+            assert_eq!(done.get::<i64,_>("observation_cutoff"),job.observation_cutoff);
+            assert_eq!(done.get::<Option<chrono::DateTime<chrono::Utc>>,_>("research_deadline"),job.research_deadline);
+            let result = done.get::<Value,_>("result");
+            assert_eq!(result["analytics"]["evaluation"]["matrix"],json!(best.matrix));
+            assert_eq!(result["analytics"]["evaluation"]["summary"]["selectedSetupCount"],1);
+            assert_eq!(result["setupSetId"],format!("batch-{}",batch.0));
+            let counts: (i64,i64) = sqlx::query_as("select (select count(*) from replay_batches),(select count(*) from replay_runs)").fetch_one(&pool).await.unwrap();
+            assert_eq!(counts,(1,1));
+        }).await;
+    }
     #[tokio::test]
     #[ignore="requires isolated TEST_DATABASE_URL ending _test with CREATEDB"]
     async fn exhausted_checkpoint_ack_retries_defer_then_resume_same_original_input_and_deadline() {fault_after_actual_commit("checkpoint",3).await;}

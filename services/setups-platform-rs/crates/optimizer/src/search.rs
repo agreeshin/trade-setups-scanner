@@ -18,6 +18,52 @@ enum TrialEvaluation {
     Interrupted,
 }
 type PacketEvaluation = Result<Vec<(usize, TrialEvaluation)>, StudyError>;
+enum ContinuousBatch {
+    Numeric(ContinuousReplay),
+    #[cfg(all(test, feature = "replay-test-support"))]
+    Fixture(ContinuousReplay<Value>),
+}
+
+#[derive(Clone, Copy)]
+enum SearchParameters<'a> {
+    Numeric(Option<&'a ManualParameterContract>),
+    #[cfg(all(test, feature = "replay-test-support"))]
+    Fixture,
+}
+
+impl SearchParameters<'_> {
+    fn normalize(self, value: &mut Value) -> Result<(), StudyError> {
+        match self {
+            Self::Numeric(_) => {
+                if let Value::String(text) = value { *text = normalized_decimal(text)?; }
+            }
+            #[cfg(all(test, feature = "replay-test-support"))]
+            Self::Fixture => value.sort_all_objects(),
+        }
+        Ok(())
+    }
+
+    fn key(self, candidate: &StudyCandidate) -> Result<String, StudyError> {
+        match self {
+            Self::Numeric(_) => canonical_candidate_key(candidate),
+            #[cfg(all(test, feature = "replay-test-support"))]
+            Self::Fixture => {
+                let mut value = serde_json::json!(candidate);
+                value.sort_all_objects();
+                serde_json::to_string(&value).map_err(checkpoint_error)
+            }
+        }
+    }
+
+    fn validate(self, id: &str, params: &ParamMap) -> Result<(), StudyError> {
+        match self {
+            Self::Numeric(Some(module)) => module.validate_params(params),
+            Self::Numeric(None) => parse_params(id, params).map(|_| ()),
+            #[cfg(all(test, feature = "replay-test-support"))]
+            Self::Fixture => crate::continuous::fixture::candidate_warmup(&serde_json::json!(params)).map(|_| ()),
+        }
+    }
+}
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -80,10 +126,10 @@ struct Search {
 
 impl Search {
     fn new(spec: &StudyRequest) -> Result<Self, StudyError> {
-        Self::with_rng(spec, false)
+        Self::with_rng(spec, false, SearchParameters::Numeric(None))
     }
 
-    fn with_rng(spec: &StudyRequest, durable: bool) -> Result<Self, StudyError> {
+    fn with_rng(spec: &StudyRequest, durable: bool, parameters: SearchParameters<'_>) -> Result<Self, StudyError> {
         let baseline = StudyCandidate {
             params: spec.algorithm_params.clone(),
             analytics: spec.analytics_params.clone(),
@@ -110,9 +156,7 @@ impl Search {
                 let mut seen = BTreeSet::new();
                 for value in domain {
                     let mut value = value.clone();
-                    if algorithm && let Value::String(text) = &mut value {
-                        *text = normalized_decimal(text)?;
-                    }
+                    if algorithm { parameters.normalize(&mut value)?; }
                     let identity = if !algorithm
                         && key == "priceChangePct"
                         && spec.analytics_params.time_shift_minutes == 0
@@ -164,10 +208,8 @@ impl Search {
                 } else {
                     baseline_analytics[&dimension.key].clone()
                 };
-                if dimension.algorithm
-                    && let Value::String(text) = &mut value
-                {
-                    *text = normalized_decimal(text).expect("validated baseline decimal");
+                if dimension.algorithm {
+                    parameters.normalize(&mut value).expect("validated baseline parameter");
                 }
                 dimension
                     .values
@@ -396,13 +438,13 @@ impl Search {
 
     #[cfg(test)]
     fn next(&mut self) -> Result<Option<Proposal>, StudyError> {
-        self.next_controlled(|| false, None)
+        self.next_controlled(|| false, SearchParameters::Numeric(None))
     }
 
     fn next_controlled(
         &mut self,
         stopped: impl Fn() -> bool,
-        parameters: Option<&ManualParameterContract>,
+        parameters: SearchParameters<'_>,
     ) -> Result<Option<Proposal>, StudyError> {
         let mut consecutive_misses = 0;
         loop {
@@ -442,12 +484,12 @@ impl Search {
                     },
                 }
             };
-            if validate_candidate(&self.algorithm_id, &proposal.candidate.params, parameters).is_err() {
+            if parameters.validate(&self.algorithm_id, &proposal.candidate.params).is_err() {
                 self.invalid += 1;
                 consecutive_misses += 1;
                 continue;
             }
-            let key = canonical_candidate_key(&proposal.candidate)?;
+            let key = parameters.key(&proposal.candidate)?;
             if !self.seen.insert(key) {
                 consecutive_misses += 1;
                 continue;
@@ -574,7 +616,7 @@ pub fn run_study_with_original_minutes(
     let exit=run_engine(spec,input,limits,cancel,progress,EngineMode{
         continuous:None,resume:None,manual_minutes:Some(&mut minutes),
         prepare_detector:prepare_spike,
-        parameters:None,
+        parameters:SearchParameters::Numeric(None),
         #[cfg(test)] manual_capture_observer:None,
     })?;
     match exit {
@@ -600,7 +642,7 @@ pub(crate) fn run_study_mode(
         EngineMode {
             continuous,
             prepare_detector: prepare_spike,
-            parameters: None,
+            parameters: SearchParameters::Numeric(None),
             resume: None,
             manual_minutes:None,
             #[cfg(test)] manual_capture_observer:None,
@@ -640,7 +682,7 @@ impl<'a> From<ManualSearchControl<'a>> for ResumeControl<'a> {
 struct EngineMode<'a> {
     continuous: Option<ContinuousContext>,
     prepare_detector: PrepareDetector,
-    parameters: Option<&'a ManualParameterContract>,
+    parameters: SearchParameters<'a>,
     resume: Option<ResumeHooks<'a>>,
     manual_minutes:Option<&'a mut Option<ContinuousSelectedMinutes>>,
     // A scoped unit-test probe, never compiled into the native runtime or DTOs.
@@ -670,7 +712,7 @@ pub fn search_continuous_resumable(
         EngineMode {
             continuous: Some(context),
             prepare_detector: prepare_spike,
-            parameters: None,
+            parameters: SearchParameters::Numeric(None),
             manual_minutes:None,
             #[cfg(test)] manual_capture_observer:None,
             resume: Some(ResumeHooks {
@@ -714,13 +756,6 @@ impl ManualNumericModule {
     };
 }
 
-fn validate_candidate(id: &str, params: &ParamMap, module: Option<&ManualParameterContract>) -> Result<(), StudyError> {
-    match module {
-        Some(module) => module.validate_params(params),
-        None => parse_params(id, params).map(|_| ()),
-    }
-}
-
 pub fn search_manual_resumable(
     spec: &StudyRequest,
     input: &StudyInput,
@@ -757,7 +792,7 @@ fn search_manual_with_detector(
     let exit = run_engine(spec, input, limits, cancel, progress, EngineMode {
         continuous: None,
         prepare_detector,
-        parameters,
+        parameters: SearchParameters::Numeric(parameters),
         resume: Some(ResumeHooks { control: control.into(), checkpoint: &mut checkpoint }),
         manual_minutes: Some(&mut minutes),
         #[cfg(test)] manual_capture_observer: None,
@@ -781,12 +816,15 @@ fn run_engine(
 ) -> Result<ContinuousSearchExit, StudyError> {
     let continuous = mode.continuous;
     let prepare_detector = mode.prepare_detector;
-    if let Some(context) = continuous {
-        validate_continuous_request(spec, context)?;
-    } else if let Some(parameters) = mode.parameters {
-        parameters.required_input_bounds(spec)?;
-    } else {
-        validate_request(spec, &default_parameter_descriptors(&spec.algorithm_id)?)?;
+    let parameters = mode.parameters;
+    match (continuous, parameters) {
+        #[cfg(all(test, feature = "replay-test-support"))]
+        (Some(context), SearchParameters::Fixture) => crate::continuous::fixture::validate_search(spec, context, input)?,
+        (Some(context), SearchParameters::Numeric(_)) => validate_continuous_request(spec, context)?,
+        (None, SearchParameters::Numeric(Some(module))) => { module.required_input_bounds(spec)?; }
+        (None, SearchParameters::Numeric(None)) => validate_request(spec, &default_parameter_descriptors(&spec.algorithm_id)?)?,
+        #[cfg(all(test, feature = "replay-test-support"))]
+        (None, SearchParameters::Fixture) => return Err(invalid("fixture requires continuous mode")),
     }
     let forecast_cutoff = if spec.forecast.is_some() {
         Some(match continuous {
@@ -849,9 +887,9 @@ fn run_engine(
             .resume_checkpoint
             .map(|bytes| {
                 if let Some(context) = continuous {
-                    decode_checkpoint(bytes, spec, input, context, limits, hooks.control.max_checkpoint_bytes)
+                    decode_checkpoint(bytes, spec, input, context, limits, hooks.control.max_checkpoint_bytes, parameters)
                 } else {
-                    let state = decode_manual_checkpoint(bytes, spec, manual_identity.unwrap(), limits, hooks.control.max_checkpoint_bytes, mode.parameters)?;
+                    let state = decode_manual_checkpoint(bytes, spec, manual_identity.unwrap(), limits, hooks.control.max_checkpoint_bytes, parameters)?;
                     if let Some(minutes) = mode.manual_minutes.as_deref_mut() {
                         *minutes = state.original_archive.map(|archive| archive.minutes);
                     }
@@ -886,7 +924,7 @@ fn run_engine(
         ),
         None => (
             if mode.resume.is_some() {
-                Search::with_rng(spec, true)?
+                Search::with_rng(spec, true, parameters)?
             } else {
                 Search::new(spec)?
             },
@@ -955,6 +993,7 @@ fn run_engine(
             let bytes = encode_engine_checkpoint(
                 &search,
                 spec,
+                parameters,
                 input,
                 continuous,
                 manual_identity,
@@ -1012,7 +1051,7 @@ fn run_engine(
             if control.stopped() {
                 break;
             }
-            match search.next_controlled(|| control.stopped(), mode.parameters)? {
+            match search.next_controlled(|| control.stopped(), parameters)? {
                 Some(proposal) => batch.push(proposal),
                 None => break,
             }
@@ -1060,15 +1099,16 @@ fn run_engine(
                         continuous_limits.max_working_bytes = worker_limits
                             .max_working_bytes
                             .saturating_sub(retained_matrices);
-                        let raw = match crate::continuous::materialize_inner(
-                            spec,
-                            input,
-                            candidates[0],
-                            context,
-                            &continuous_limits,
-                            stats.as_ref().expect("validated stats"),
-                            &control,
-                        ) {
+                        let raw = match match parameters {
+                            SearchParameters::Numeric(_) => crate::continuous::materialize_inner(
+                                spec, input, candidates[0], context, &continuous_limits,
+                                stats.as_ref().expect("validated stats"), &control,
+                            ).map(|result| result.map(ContinuousBatch::Numeric)),
+                            #[cfg(all(test, feature = "replay-test-support"))]
+                            SearchParameters::Fixture => crate::continuous::fixture::search_materialize(
+                                spec, input, candidates[0], context, &continuous_limits, &control,
+                            ).map(|result| result.map(ContinuousBatch::Fixture)),
+                        } {
                             // This raw-set bound is independent of analytics. Only
                             // proposals sharing this detector pass are infeasible;
                             // every other error, and final materialization, stays fatal.
@@ -1094,14 +1134,13 @@ fn run_engine(
                                 )?;
                                 for candidate in &candidates {
                                     evaluations.push(
-                                        crate::continuous::analyze_inner(
-                                            spec,
-                                            input,
-                                            &raw,
-                                            candidate,
-                                            &continuous_limits,
-                                            &control,
-                                        )?
+                                        match &raw {
+                                            ContinuousBatch::Numeric(raw) => crate::continuous::analyze_inner(
+                                                spec, input, raw, candidate, &continuous_limits, &control),
+                                            #[cfg(all(test, feature = "replay-test-support"))]
+                                            ContinuousBatch::Fixture(raw) => crate::continuous::fixture::analyze(
+                                                spec, input, raw, candidate, &continuous_limits, &control),
+                                        }?
                                         .map(|result| result.evaluation),
                                     );
                                 }
@@ -1247,6 +1286,7 @@ fn run_engine(
             let bytes = encode_engine_checkpoint(
                 &search,
                 spec,
+                parameters,
                 input,
                 continuous,
                 manual_identity,
@@ -1365,9 +1405,17 @@ fn execution_limits(limits: &StudyLimits) -> [usize; 6] {
         limits.max_domain_values,
     ]
 }
-fn request_hash(spec: &StudyRequest) -> Result<String, StudyError> {
+fn request_hash(spec: &StudyRequest, parameters: SearchParameters<'_>) -> Result<String, StudyError> {
     use sha2::{Digest, Sha256};
-    let bytes = serde_json::to_vec(spec).map_err(checkpoint_error)?;
+    let bytes = match parameters {
+        SearchParameters::Numeric(_) => serde_json::to_vec(spec),
+        #[cfg(all(test, feature = "replay-test-support"))]
+        SearchParameters::Fixture => {
+            let mut value = serde_json::to_value(spec).map_err(checkpoint_error)?;
+            value.sort_all_objects();
+            serde_json::to_vec(&value)
+        }
+    }.map_err(checkpoint_error)?;
     Ok(format!("{:x}", Sha256::digest(bytes)))
 }
 fn checkpoint_cap(limits: &StudyLimits, requested: usize) -> usize {
@@ -1392,7 +1440,7 @@ struct ManualArchiveRef<'a> {
 
 #[allow(clippy::too_many_arguments)]
 fn encode_engine_checkpoint(
-    search: &Search, spec: &StudyRequest, input: &StudyInput,
+    search: &Search, spec: &StudyRequest, parameters: SearchParameters<'_>, input: &StudyInput,
     continuous: Option<ContinuousContext>, manual: Option<ManualCheckpointIdentity<'_>>,
     minutes: Option<&ContinuousSelectedMinutes>, limits: &StudyLimits,
     info: &ContinuousCheckpointInfo, best: &Option<StudyBest>, baseline: &Option<TrialSummary>,
@@ -1400,14 +1448,14 @@ fn encode_engine_checkpoint(
     detector_passes: usize, max_bytes: usize,
 ) -> Result<Vec<u8>, StudyError> {
     if let Some(context) = continuous {
-        return encode_checkpoint(search, spec, input, context, limits, info, best, baseline,
+        return encode_checkpoint(search, spec, parameters, input, context, limits, info, best, baseline,
             baseline_infeasible, submitted, elapsed, detector_passes, max_bytes);
     }
     let identity = manual.ok_or_else(|| checkpoint_error("missing manual identity"))?;
     let checkpoint = ManualCheckpoint {
         version: crate::checkpoint::MANUAL_FORMAT_VERSION,
         kind: "manual".into(),
-        state: checkpoint_state(search, spec, identity, OPTIMIZER_VERSION, limits, info,
+        state: checkpoint_state(search, spec, parameters, identity, OPTIMIZER_VERSION, limits, info,
             best, baseline, baseline_infeasible, submitted, elapsed, detector_passes)?,
         original_archive: minutes.map(|minutes| ManualArchiveRef {
             observation_cutoff: identity.observation_cutoff, minutes,
@@ -1420,6 +1468,7 @@ fn encode_engine_checkpoint(
 
 #[allow(clippy::too_many_arguments)]
 fn checkpoint_state<'a>(search: &'a Search, spec: &StudyRequest,
+    parameters: SearchParameters<'_>,
     identity: ManualCheckpointIdentity<'_>, optimizer_version: &str,
     limits: &StudyLimits, info: &ContinuousCheckpointInfo, best: &Option<StudyBest>,
     baseline: &Option<TrialSummary>, baseline_infeasible: bool, submitted: usize,
@@ -1430,7 +1479,7 @@ fn checkpoint_state<'a>(search: &'a Search, spec: &StudyRequest,
         optimizer_version: optimizer_version.into(),
         rng_version: crate::checkpoint::RNG_VERSION.into(),
         word_bits: usize::BITS,
-        request_hash: request_hash(spec)?,
+        request_hash: request_hash(spec, parameters)?,
         input_hash: identity.snapshot_hash.into(),
         captured_at: identity.captured_at.into(),
         observation_cutoff: identity.observation_cutoff,
@@ -1450,6 +1499,7 @@ fn checkpoint_state<'a>(search: &'a Search, spec: &StudyRequest,
 fn encode_checkpoint(
     search: &Search,
     spec: &StudyRequest,
+    parameters: SearchParameters<'_>,
     input: &StudyInput,
     context: ContinuousContext,
     limits: &StudyLimits,
@@ -1462,7 +1512,7 @@ fn encode_checkpoint(
     detector_passes: usize,
     max_bytes: usize,
 ) -> Result<Vec<u8>, StudyError> {
-    let checkpoint = checkpoint_state(search, spec, ManualCheckpointIdentity {
+    let checkpoint = checkpoint_state(search, spec, parameters, ManualCheckpointIdentity {
         snapshot_hash: &input.snapshot_hash, captured_at: &input.captured_at,
         observation_cutoff: context.observation_cutoff,
     }, CONTINUOUS_OPTIMIZER_VERSION, limits, info, best, baseline, baseline_infeasible,
@@ -1482,6 +1532,7 @@ fn decode_checkpoint(
     context: ContinuousContext,
     limits: &StudyLimits,
     max_bytes: usize,
+    parameters: SearchParameters<'_>,
 ) -> Result<Checkpoint<Search>, StudyError> {
     limit(
         "checkpoint_bytes",
@@ -1497,13 +1548,13 @@ fn decode_checkpoint(
     validate_checkpoint(&state, spec, ManualCheckpointIdentity {
         snapshot_hash: &input.snapshot_hash, captured_at: &input.captured_at,
         observation_cutoff: context.observation_cutoff,
-    }, CONTINUOUS_OPTIMIZER_VERSION, limits, None)?;
+    }, CONTINUOUS_OPTIMIZER_VERSION, limits, parameters)?;
     Ok(state)
 }
 
 fn decode_manual_checkpoint(bytes: &[u8], spec: &StudyRequest,
     identity: ManualCheckpointIdentity<'_>, limits: &StudyLimits, max_bytes: usize,
-    parameters: Option<&ManualParameterContract>,
+    parameters: SearchParameters<'_>,
 ) -> Result<ManualCheckpoint<Search, Option<ManualOriginalArchive>>, StudyError> {
     if max_bytes == 0 || limits.max_working_bytes == 0 {
         return Err(checkpoint_error("invalid manual checkpoint budget"));
@@ -1548,7 +1599,7 @@ pub fn export_registered_manual_partial(
         validate_request(spec, &default_parameter_descriptors(&spec.algorithm_id)?)?;
     }
     validate_limits(limits)?;
-    let checkpoint = decode_manual_checkpoint(checkpoint, spec, identity, limits, max_checkpoint_bytes, parameters)?;
+    let checkpoint = decode_manual_checkpoint(checkpoint, spec, identity, limits, max_checkpoint_bytes, SearchParameters::Numeric(parameters))?;
     let mut state = checkpoint.state;
     state.progress.phase = StudyPhase::Cleanup;
     finalize_best(spec, &state.search, &state.progress, &mut state.best, TerminationReason::Cancelled);
@@ -1669,7 +1720,7 @@ fn validate_manual_checkpoint(checkpoint: &ManualCheckpoint<Search, Option<Manua
 
 fn validate_checkpoint(state: &Checkpoint<Search>, spec: &StudyRequest,
     identity: ManualCheckpointIdentity<'_>, optimizer_version: &str, limits: &StudyLimits,
-    parameters: Option<&ManualParameterContract>,
+    parameters: SearchParameters<'_>,
 ) -> Result<(), StudyError> {
     let manual = optimizer_version == OPTIMIZER_VERSION;
     if state.version != crate::checkpoint::FORMAT_VERSION
@@ -1678,7 +1729,7 @@ fn validate_checkpoint(state: &Checkpoint<Search>, spec: &StudyRequest,
         || state.word_bits != usize::BITS
         || state.execution_limits != execution_limits(limits)
         || state.observation_cutoff != identity.observation_cutoff
-        || state.request_hash != request_hash(spec)?
+        || state.request_hash != request_hash(spec, parameters)?
         || state.input_hash != identity.snapshot_hash
         || state.captured_at != identity.captured_at
     {
@@ -1686,7 +1737,7 @@ fn validate_checkpoint(state: &Checkpoint<Search>, spec: &StudyRequest,
             "incompatible version/request/input/context/limits",
         ));
     }
-    let expected = Search::with_rng(spec, true)?;
+    let expected = Search::with_rng(spec, true, parameters)?;
     let search = &state.search;
     let dimensions = search.dimensions.len();
     if search.baseline != expected.baseline
@@ -1761,7 +1812,7 @@ fn validate_checkpoint(state: &Checkpoint<Search>, spec: &StudyRequest,
         let proposal = search.build(record.coordinates.clone(), StudyPhase::Initial, None)?;
         if !search
             .seen
-            .contains(&canonical_candidate_key(&proposal.candidate)?)
+            .contains(&parameters.key(&proposal.candidate)?)
         {
             return Err(checkpoint_error("observed record absent from seen"));
         }
@@ -1815,7 +1866,7 @@ fn validate_checkpoint(state: &Checkpoint<Search>, spec: &StudyRequest,
             None => record.is_none(),
         };
         if !record_valid || state.best.as_ref().is_some_and(|best| best.trial_index == 0)
-            || !search.seen.contains(&canonical_candidate_key(&search.baseline)?)
+            || !search.seen.contains(&parameters.key(&search.baseline)?)
         {
             return Err(checkpoint_error("inconsistent infeasible baseline marker"));
         }
@@ -1882,7 +1933,7 @@ fn validate_checkpoint(state: &Checkpoint<Search>, spec: &StudyRequest,
         {
             return Err(checkpoint_error("invalid incumbent/matrix/provenance"));
         }
-        validate_candidate(&spec.algorithm_id, &best.params, parameters).map_err(checkpoint_error)?;
+        parameters.validate(&spec.algorithm_id, &best.params).map_err(checkpoint_error)?;
     }
     Ok(())
 }
@@ -1892,6 +1943,127 @@ mod tests {
     use super::*;
     use rand::{SeedableRng, rngs::StdRng};
     use serde_json::json;
+
+    #[cfg(feature = "replay-test-support")]
+    #[test]
+    fn continuous_json_module_resumes_after_first_committed_candidate() {
+        use setups_detector::replay_test_support::CONTINUOUS_FIXTURE;
+        let (mut spec, _) = manual_fixture();
+        let from = 1_800_000_000;
+        let cutoff = from + 600;
+        let context = ContinuousContext { observation_cutoff: cutoff };
+        spec.algorithm_id = CONTINUOUS_FIXTURE.identity.algorithm_id.into();
+        spec.algorithm_version = CONTINUOUS_FIXTURE.identity.version.into();
+        spec.algorithm_params = serde_json::from_value(json!({"history":{"minutes":1},"trigger":{"close":"110"}})).unwrap();
+        spec.algorithm_search = BTreeMap::from([("history".into(), vec![json!({"minutes":1}),json!({"minutes":4})])]);
+        spec.analytics_params = AnalyticsParams { cluster_enabled: false, ..AnalyticsParams::default() };
+        spec.analytics_search.clear();
+        spec.from_unix = from;
+        spec.to_unix = cutoff + 17;
+        spec.direction = setups_analytics::TradeDirection::Short;
+        spec.setup_maturity = 0.0;
+        spec.tp_levels = vec![1.0];
+        spec.sl_levels = vec![1.0];
+        spec.horizon_minutes = 2;
+        spec.min_closed_per_cell = 1;
+        spec.min_setups_per_day = 0.0;
+        spec.max_trials = 2;
+        spec.max_seconds = 30;
+        spec.trend_mode = TrendMode::Mean;
+        spec.forecast = None;
+        // The hole leaves three bars before the first signal for the longer
+        // warmup. That candidate skips the SL, but still sees the later TP.
+        let prices: Vec<_> = (from-300..cutoff).step_by(60).filter(|open| *open != from-240)
+            .map(|open| (open, match open-from { -60 | 240 => 110, 0 => 112, 300 => 108, _ => 100 })).collect();
+        let input = StudyInput {
+            instruments: vec![InstrumentInput { instrument: spec.instruments[0].clone(),
+                detector_bars: prices.iter().map(|&(open_time_unix, close)| setups_domain::DetectorBar {
+                    open_time_unix, close: close.to_string(), quote_turnover: "1000".into(),
+                }).collect(),
+                candles: prices.iter().map(|&(open_time_unix, price)| {
+                    let close = f64::from(price);
+                    setups_analytics::OhlcCandle { open_time_unix, open: close, high: close, low: close, close }
+                }).collect(),
+            }],
+            snapshot_hash: "continuous-json-search-frozen".into(), captured_at: "2026-12-12T00:00:00Z".into(),
+        };
+        let limits = StudyLimits { cpu_threads: 1, batch_size: 1, ..StudyLimits::default() };
+        let cancel = CancelToken::new();
+        let pause = CancelToken::new();
+        let run = |split: bool, reference_bytes: &mut Vec<Vec<u8>>| {
+            let mut committed: Option<Vec<u8>> = None;
+            let mut resumed = false;
+            loop {
+                let mut suspended = None;
+                let mut checkpoint = |info: &ContinuousCheckpointInfo, bytes: &[u8]| {
+                    let mut state: Checkpoint<Search> = ciborium::de::from_reader(bytes).unwrap();
+                    state.elapsed_nanos = 0;
+                    state.progress.elapsed_seconds = 0.0;
+                    let mut normalized = Vec::new();
+                    ciborium::ser::into_writer(&state, &mut normalized).unwrap();
+                    reference_bytes.push(normalized);
+                    if split && !resumed && info.sequence == 1 {
+                        assert_eq!(state.submitted, 1);
+                        assert_eq!(state.detector_passes, 1);
+                        assert_eq!(state.best.as_ref().unwrap().matrix[0].sl_count, 1);
+                        suspended = Some(bytes.to_vec());
+                        Ok(CheckpointAction::Suspend)
+                    } else { Ok(CheckpointAction::Continue) }
+                };
+                let exit = run_engine(&spec,&input,&limits,&cancel,|_| {},EngineMode {
+                    continuous:Some(context), prepare_detector:prepare_spike,parameters:SearchParameters::Fixture,
+                    manual_minutes:None,manual_capture_observer:None,
+                    resume:Some(ResumeHooks { control:ResumeControl {
+                        pause:&pause,remaining_budget:Duration::from_secs(30),resume_checkpoint:committed.as_deref(),
+                        max_checkpoint_bytes:4*1024*1024,
+                    },checkpoint:&mut checkpoint }),
+                }).unwrap();
+                match exit {
+                    ContinuousSearchExit::Suspended(info) => {
+                        assert_eq!(info.sequence,1);
+                        let bytes = suspended.take().unwrap();
+                        let mut wrong_version = spec.clone();
+                        wrong_version.algorithm_version = "unknown".into();
+                        let mut wrong_domain = spec.clone();
+                        wrong_domain.algorithm_search.get_mut("history").unwrap()[1] = json!({"minutes":3});
+                        for (wrong,expected) in [(&wrong_version,"fixture version unavailable"),(&wrong_domain,"incompatible version/request/input/context/limits")] {
+                            let mut no_commit = |_: &ContinuousCheckpointInfo, _: &[u8]| panic!("incompatible checkpoint reached evaluation");
+                            let error = run_engine(wrong,&input,&limits,&cancel, |_| panic!("incompatible checkpoint entered search"),EngineMode {
+                                continuous:Some(context), prepare_detector:prepare_spike, parameters:SearchParameters::Fixture,
+                                manual_minutes:None,manual_capture_observer:None,resume:Some(ResumeHooks { control:ResumeControl {
+                                    pause:&pause,remaining_budget:Duration::from_secs(30),resume_checkpoint:Some(&bytes),
+                                    max_checkpoint_bytes:4*1024*1024,
+                                },checkpoint:&mut no_commit }),
+                            }).err().expect("incompatible checkpoint rejected");
+                            assert!(error.to_string().contains(expected),"{error:?}");
+                        }
+                        committed = Some(bytes);
+                        resumed = true;
+                    }
+                    ContinuousSearchExit::Completed(mut outcome) => {
+                        assert_eq!(resumed,split);
+                        outcome.progress.elapsed_seconds = 0.0;
+                        break outcome;
+                    }
+                }
+            }
+        };
+        let mut straight = Vec::new();
+        let mut split = Vec::new();
+        let result = run(false,&mut straight);
+        assert_eq!(result,run(true,&mut split));
+        assert_eq!(straight,split);
+        assert_eq!(straight.len(),3);
+        assert_eq!(result.detector_passes,2);
+        assert_eq!(result.baseline.unwrap().warmup_minutes,1);
+        let best = result.best.unwrap();
+        assert_eq!(best.trial_index,1);
+        assert_eq!(best.params["history"],json!({"minutes":4}));
+        assert_eq!(best.support.warmup_minutes,4);
+        assert_eq!(best.matrix[0].tp_count,1);
+        assert_eq!(best.matrix[0].sl_count,0);
+        assert_eq!(best.score,1.0);
+    }
 
     fn manual_fixture() -> (StudyRequest,StudyInput) {
         const T0:i64=1_699_999_980;
@@ -2037,7 +2209,7 @@ mod tests {
             };
             let exit=run_engine(&request,&input,&limits,&token,|update| {
                 if let Some(best)=update.incumbent {promotions.push(best.trial_index);}
-            },EngineMode{continuous:None,resume:None,manual_minutes:Some(&mut archive),prepare_detector:prepare_spike,parameters:None,manual_capture_observer:Some(&mut observer)}).unwrap();
+            },EngineMode{continuous:None,resume:None,manual_minutes:Some(&mut archive),prepare_detector:prepare_spike,parameters:SearchParameters::Numeric(None),manual_capture_observer:Some(&mut observer)}).unwrap();
             let ContinuousSearchExit::Completed(outcome)=exit else {panic!("manual study cannot suspend");};
             assert_eq!(reached,Some((1,1)),"interruption is inside the real newer capture");
             assert_eq!(outcome.reason,if timeout {TerminationReason::TimeBudget} else {TerminationReason::Cancelled});

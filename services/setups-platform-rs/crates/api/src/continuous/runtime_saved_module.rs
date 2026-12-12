@@ -1,0 +1,191 @@
+//! Test-only continuation of a synthetic completed search. No entry from the
+//! runtime scheduler, HTTP admission or adaptive profile handoff.
+use super::*;
+use setups_detector::replay_test_support::CONTINUOUS_FIXTURE;
+
+async fn replay_saved_module(
+    pool: &PgPool, job: &ChainJob, config: &ContinuousRuntimeConfig,
+    cancel: &CancellationToken, allowed: &[(&str, &str)], persistence: &Persistence,
+) -> Result<(i32, core::ContinuousEvaluation), JobError> {
+    let spec: StudyRequest = serde_json::from_value(job.spec.clone())
+        .map_err(|e| JobError::new("invalid_persisted_spec", e.to_string()))?;
+    let pair = (job.algorithm_id.as_str(), spec.algorithm_version.as_str());
+    if job.algorithm_id != spec.algorithm_id || !allowed.contains(&pair) {
+        return Err(JobError::new("fixture_module_unavailable", "Saved pair is not allowed"));
+    }
+    let state = recovery::load(pool, job, &super::super::frozen::identity(job)).await.map_err(database)?;
+    if !state.snapshot_committed || state.gate.is_some() {
+        return Err(JobError::new("fixture_missing_frozen_search", "Expected a frozen input before finalization"));
+    }
+    let outcome: core::StudyOutcome = serde_json::from_value(state.search_result.ok_or_else(||
+        JobError::new("fixture_missing_frozen_search", "Expected a completed search"))?)
+        .map_err(|e| JobError::new("resume_search_result_invalid", e.to_string()))?;
+    let best = outcome.best.filter(|_| outcome.reason != TerminationReason::Cancelled)
+        .ok_or_else(|| JobError::new("fixture_missing_frozen_search", "Expected a saved winner"))?;
+    let context = ContinuousContext { observation_cutoff: job.observation_cutoff };
+    let prepared = core::fixture::SavedFixture::prepare(&spec, &best, context).map_err(compute_error)?;
+    let deadline = job.research_deadline.ok_or_else(|| JobError::new("resume_deadline_missing", "Missing original deadline"))?;
+    let remaining = (deadline - chrono::Utc::now()).to_std().unwrap_or_default();
+    if remaining.is_zero() { return Err(interrupted()); }
+    let end = std::time::Instant::now() + remaining;
+    let input = Arc::new(super::super::frozen::load(pool, job, config.optimizer.max_snapshot_bytes, cancel).await?);
+    if !state.replay_committed {
+        let estimate = config.optimizer.max_setups_per_candidate.saturating_mul(4096)
+            .saturating_add(spec.tp_levels.len().saturating_mul(spec.sl_levels.len()).saturating_mul(4096))
+            .saturating_add(config.optimizer.max_request_bytes.saturating_mul(2)).saturating_add(8*1024*1024);
+        let budget = db::reserve_storage(pool, job, i64::try_from(estimate).unwrap_or(i64::MAX),
+            config.max_database_bytes, &config.replay_admission).await.map_err(database)?.ok_or_else(interrupted)?;
+        if !budget.admitted { return Err(JobError::new("resource_limit", "Continuous database budget exceeded")); }
+        change_phase(pool, job, "replay", persistence).await?;
+        let (cpu_spec, cpu_best, cpu_input, limits) = (spec.clone(), best.clone(), input.clone(), config.optimizer.study_limits());
+        let (output, _) = blocking(cancel, None, move |token| {
+            let prepared = core::fixture::SavedFixture::prepare(&cpu_spec, &cpu_best, context)?;
+            let Some(replay) = prepared.materialize(&cpu_input, &limits, &token, end)? else {return Ok(None);};
+            let Some(prefix) = prepared.prefix(&cpu_input, &token)? else {return Ok(None);};
+            Ok(Some((replay,prefix)))
+        }).await?;
+        let (replay,prefix) = output.ok_or_else(interrupted)?;
+        if cancel.is_cancelled() || std::time::Instant::now() >= end { return Err(interrupted()); }
+        let mut manifest = replay_manifest(&replay);
+        manifest["fixtureIdentity"] = json!([pair.0,pair.1]);
+        manifest["frozenPrefix"] = json!(prefix);
+        let runs = replay.instruments.into_iter().map(|raw| ServiceReplayRun {
+            exchange: raw.instrument.exchange, category: raw.instrument.category, symbol: raw.instrument.symbol,
+            setups: Value::Array(raw.setups), warmup_minutes: raw.warmup_minutes as i64,
+            evaluated_minutes: raw.evaluated_minutes as i64,
+        }).collect::<Vec<_>>();
+        persistence.call("replay", || db::persist_replay(pool, job, prepared.params(), manifest.clone(), &runs)).await?
+            .ok_or_else(interrupted)?;
+    }
+    change_phase(pool, job, "analytics", persistence).await?;
+    let stored = db::load_replay(pool, job, config.optimizer.max_working_bytes).await.map_err(database)?;
+    if stored["fixtureIdentity"] != json!([pair.0,pair.1]) {
+        return Err(JobError::new("invalid_persisted_replay", "Saved fixture identity differs"));
+    }
+    let prefix = stored["frozenPrefix"].clone();
+    let replay: ContinuousReplay<Value> = serde_json::from_value(stored)
+        .map_err(|e| JobError::new("invalid_persisted_replay", e.to_string()))?;
+    let limits = config.optimizer.study_limits();
+    let (result, _) = blocking(cancel, None, move |token| {
+        let prepared = core::fixture::SavedFixture::prepare(&spec, &best, context)?;
+        let Some(expected_prefix) = prepared.prefix(&input, &token)? else {return Ok(None);};
+        if prefix != json!(expected_prefix) {
+            return Err(core::StudyError::InvalidInput("Saved fixture prefix differs".into()));
+        }
+        let Some(result) = prepared.evaluate(&input, &replay, &limits, &token, end)? else {return Ok(None);};
+        if result.evaluation.matrix != best.matrix || result.evaluation.summary.selected_setup_count != best.support.selected_setup_count {
+            return Err(core::StudyError::InvalidInput("Saved fixture outcomes differ from frozen winner".into()));
+        }
+        Ok(Some(result))
+    }).await?;
+    let batch = sqlx::query_scalar("select replay_batch_id from continuous_generations where id=$1")
+        .bind(job.generation_id).fetch_one(pool).await.map_err(setups_db::DbError::from).map_err(database)?;
+    Ok((batch,result.ok_or_else(interrupted)?))
+}
+
+#[tokio::test]
+#[ignore = "requires isolated TEST_DATABASE_URL ending _test with CREATEDB"]
+async fn continuous_saved_module_uses_exact_pair_and_frozen_json() {
+    use sqlx::Row;
+    use std::sync::atomic::AtomicUsize;
+
+    persistence_tests::isolated(|pool| async move {
+        let module = &CONTINUOUS_FIXTURE;
+        let algorithm = module.identity.algorithm_id;
+        let version = module.identity.version;
+        let allowed = [(algorithm, version)];
+        assert!(crate::controls::continuous_adapter(algorithm).is_none());
+        let baseline = (module.defaults)();
+        let params = json!({"history":{"minutes":4},"trigger":{"close":"110"}});
+        let config = ContinuousRuntimeConfig::default();
+        let dto = json!({"lookbackDays":1.0/24.0,"minSetupsPerDay":[0],"minMeanExpectancy":0.0,"adaptiveEnabled":false,"study":{
+            "algorithmId":algorithm,"algorithmVersion":version,"algorithmParams":baseline,
+            "analyticsParams":{"clusterEnabled":true,"clusterGapMinutes":5,"timeShiftMinutes":0,"priceChangePct":null},
+            "instruments":[{"exchange":"bybit","category":"linear","symbol":"BTCUSDT"}],
+            "direction":"short","tpLevels":[1.0],"slLevels":[1.0],"horizonMinutes":2,"minClosedPerCell":1,"maxTrials":1,"maxSeconds":120,"seed":42}});
+        // Bypass HTTP only to seed an internally consistent test generation.
+        assert!(setups_db::continuous::configure(&pool,"admin",algorithm,&dto,&[0.0]).await.unwrap());
+        assert!(setups_db::continuous::start(&pool,"admin",algorithm).await.unwrap());
+        let lease = db::claim_owner(&pool,"module-fixture").await.unwrap().unwrap();
+        let mut job = db::prepare_next(&pool,&lease).await.unwrap().unwrap();
+        let from = job.observation_cutoff - 3600;
+        job.spec["fromUnix"] = json!(from);
+        sqlx::query("update continuous_generations set spec=$2 where id=$1")
+            .bind(job.generation_id).bind(&job.spec).execute(&pool).await.unwrap();
+        sqlx::query("update optimization_studies set spec=$2 where id=$1")
+            .bind(job.study_id).bind(&job.spec).execute(&pool).await.unwrap();
+        let spec: StudyRequest = serde_json::from_value(job.spec.clone()).unwrap();
+        let start = from - 60 - (4 + 5) * 60;
+        let is_signal = |open| [from - 240,from - 60,from + 540].contains(&open);
+        let input = Arc::new(core::StudyInput {
+            instruments: vec![core::InstrumentInput { instrument: spec.instruments[0].clone(),
+                detector_bars: (start..job.observation_cutoff).step_by(60).map(|open_time_unix| setups_domain::DetectorBar {
+                    open_time_unix, close: if is_signal(open_time_unix) { "110" } else { "100" }.into(), quote_turnover: "1000".into(),
+                }).collect(),
+                candles: (from-60..job.observation_cutoff).step_by(60).map(|open_time_unix| {
+                    let close = if is_signal(open_time_unix) { 110.0 } else { 100.0 };
+                    setups_analytics::OhlcCandle { open_time_unix, open: close, high: close, low: close, close }
+                }).collect(),
+            }],
+            snapshot_hash: "synthetic-continuous-module-winner".into(), captured_at: "2026-12-12T00:00:00Z".into(),
+        });
+        let cancel = CancellationToken::new();
+        super::super::frozen::persist(&pool,&job,input.clone(),config.optimizer.max_snapshot_bytes,config.max_runtime_bytes,
+            config.max_database_bytes,&config.replay_admission,&cancel).await.unwrap();
+        setups_db::continuous::maintenance::set_paused(&pool,"admin",true).await.unwrap();
+        let mut outcome = json!({"progress":{"phase":"cleanup","evaluatedCandidates":1,"scorableCandidates":1,"maxTrials":1,"elapsedSeconds":0.0,"bestScore":1.0},
+            "reason":"trial_budget","invalidProposals":0,"detectorPasses":1,"baseline":null,"best":{
+                "score":1.0,"partial":false,"params":params,
+                "analytics":{"clusterEnabled":true,"clusterGapMinutes":5,"timeShiftMinutes":0,"priceChangePct":null,"setupMaturity":0.0,"horizonMinutes":2},
+                "matrix":[{"tpPct":1.0,"slPct":1.0,"riskExpectancy":1.0,"avgMovePct":1.0,"closedCount":1,"tpCount":1,"slCount":0,"unclosedCount":0,"noDataCount":0,"priceChangeFilteredCount":0}],
+                "provenance":{"optimizerVersion":core::CONTINUOUS_OPTIMIZER_VERSION,"seed":42,"snapshotHash":input.snapshot_hash,"capturedAt":input.captured_at},
+                "conclusions":[],"support":{"score":1.0,"setupCount":2,"selectedSetupCount":1,"evaluatedMinutes":60,"warmupMinutes":4},"trialIndex":0}});
+        let valid = outcome.clone();
+        outcome["best"]["params"]["history"]["minutes"] = json!(0);
+        db::finish_search(&pool,&job,&outcome,true).await.unwrap();
+        let commits = Arc::new(AtomicUsize::new(0));
+        let seen = commits.clone();
+        let persistence = Persistence { after_success: Some(Arc::new(move |stage| {
+            if stage == "replay" { seen.fetch_add(1,Ordering::SeqCst); }
+            Ok(())
+        })), ..Persistence::default() };
+        let mut wrong = job.clone();
+        wrong.spec["algorithmVersion"] = json!("0");
+        assert_eq!(replay_saved_module(&pool,&wrong,&config,&cancel,&allowed,&persistence).await.unwrap_err().code,"fixture_module_unavailable");
+        let error = replay_saved_module(&pool,&job,&config,&cancel,&allowed,&persistence).await.unwrap_err();
+        assert!(error.message.contains("invalid_continuous_fixture_parameters"),"{error:?}");
+        assert!(!sqlx::query_scalar::<_,bool>("select exists(select 1 from replay_batches)").fetch_one(&pool).await.unwrap());
+        assert_eq!(commits.load(Ordering::SeqCst),0);
+        sqlx::query("update optimization_studies set result=$2 where id=$1").bind(job.study_id).bind(&valid).execute(&pool).await.unwrap();
+        let first = replay_saved_module(&pool,&job,&config,&cancel,&allowed,&persistence).await.unwrap();
+        assert_eq!(first.1.evaluation.summary.warmup_minutes,4);
+        assert_eq!(first.1.evaluation.summary.setup_count,2);
+        assert_eq!(first.1.evaluation.summary.selected_setup_count,1);
+        let stored = db::load_replay(&pool,&job,config.optimizer.max_working_bytes).await.unwrap();
+        assert_eq!(stored["instruments"][0]["previousRawCloseUnix"],from-180);
+        assert_eq!(stored["instruments"][0]["lastRawCloseUnix"],from+600);
+        assert_eq!(stored["instruments"][0]["setups"][0]["eventKind"],"fixture_threshold");
+        assert_eq!(stored["instruments"][0]["setups"][0]["params"],params);
+        let prefix = &stored["frozenPrefix"];
+        let end = prefix["toOpenUnix"].as_i64().unwrap();
+        let proof = core::detector_prefix_fingerprint(&input.instruments[0].detector_bars,start,end).unwrap();
+        assert_eq!(prefix["fromOpenUnix"],start);
+        assert_eq!(prefix["instruments"][0]["sha256"],proof.sha256);
+        assert_eq!(prefix["instruments"][0]["barCount"],proof.bar_count);
+        let row = sqlx::query("select b.algorithm_id,b.algorithm_version,b.params,r.params run_params,r.setups from replay_batches b join replay_runs r on r.batch_id=b.id where b.id=$1")
+            .bind(first.0).fetch_one(&pool).await.unwrap();
+        assert_eq!(row.get::<String,_>("algorithm_id"),algorithm);
+        assert_eq!(row.get::<String,_>("algorithm_version"),version);
+        assert_eq!(row.get::<Value,_>("params"),params);
+        assert_eq!(row.get::<Value,_>("run_params"),params);
+        assert_eq!(row.get::<Value,_>("setups"),stored["instruments"][0]["setups"]);
+        let second = replay_saved_module(&pool,&job,&config,&cancel,&allowed,&persistence).await.unwrap();
+        assert_eq!(first,second);
+        assert_eq!(commits.load(Ordering::SeqCst),1);
+        let state = recovery::load(&pool,&job,&super::super::frozen::identity(&job)).await.unwrap();
+        assert!(state.replay_committed && state.snapshot_committed && state.checkpoint.is_none() && state.gate.is_none());
+        assert_eq!(state.search_result.unwrap(),valid);
+        assert_eq!(sqlx::query_as::<_,(i64,i64)>("select (select count(*) from replay_batches),(select count(*) from replay_runs)")
+            .fetch_one(&pool).await.unwrap(),(1,1));
+    }).await;
+}

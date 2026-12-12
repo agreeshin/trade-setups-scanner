@@ -325,6 +325,11 @@ fn validate_request_fields(
 ) -> Result<(), StudyError> {
     validate_module_fields(&spec.algorithm_params, builtin)?;
     validate_baseline()?;
+    validate_study_coordinates(spec, continuous)?;
+    validate_search_fields(spec, fields, builtin)
+}
+
+pub(crate) fn validate_study_coordinates(spec: &StudyRequest, continuous: bool) -> Result<(), StudyError> {
     if spec.from_unix < 0
         || spec.to_unix > 253_402_300_740
         || spec.from_unix >= spec.to_unix
@@ -389,7 +394,14 @@ fn validate_request_fields(
             }
         }
     }
-    validate_analytics(&spec.analytics_params)?;
+    validate_analytics(&spec.analytics_params)
+}
+
+fn validate_search_fields(
+    spec: &StudyRequest,
+    fields: &BTreeMap<String, ParameterDescriptor>,
+    builtin: &BTreeMap<String, ParameterDescriptor>,
+) -> Result<(), StudyError> {
     for (key, value) in &spec.algorithm_params {
         let descriptor = fields
             .get(key)
