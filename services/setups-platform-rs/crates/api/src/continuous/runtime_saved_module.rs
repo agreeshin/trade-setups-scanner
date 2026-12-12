@@ -530,6 +530,31 @@ async fn continuous_searched_module_winner_replays_from_postgres() {
         assert_eq!(model::original_view(&pool,job.study_id,owner).await.unwrap_err(),"winning_parameters_unavailable");
         assert_eq!(model::original_view(&pool,job.study_id,"foreign-owner").await.unwrap_err(),"study_not_found");
         assert_eq!(model::source(&pool,job.study_id,owner,cutoff+60).await.unwrap_err(),"winning_parameters_unavailable");
+
+        use setups_db::study_presentation as saved_presentation;
+        assert!(saved_presentation::publish_initial(&pool,&prepared).await.unwrap());
+        let summary = saved_presentation::summary(&pool,owner,job.study_id).await.unwrap();
+        assert_eq!(summary["status"],"available");
+        let mut published = summary["snapshot"].as_object().unwrap().clone();
+        let revision = published.remove("revision").unwrap().as_i64().unwrap();
+        assert_eq!(revision,1);
+        assert!(published.remove("publishedAt").unwrap().is_string());
+        assert!(published.remove("pngSha256").unwrap().is_string());
+        let mut expected = snapshot.clone();
+        expected.as_object_mut().unwrap().remove("revision");
+        assert_eq!(Value::Object(published),expected);
+
+        assert!(!saved_presentation::publish_initial(&pool,&prepared).await.unwrap());
+        assert_eq!(saved_presentation::summary(&pool,owner,job.study_id).await.unwrap(),summary);
+        assert!(matches!(saved_presentation::png(&pool,owner,job.study_id,revision).await.unwrap(),
+            saved_presentation::Png::Available(bytes) if bytes == prepared.png));
+        assert_eq!(saved_presentation::summary(&pool,"foreign-owner",job.study_id).await.unwrap(),
+            saved_presentation::unavailable("study_presentation_not_initialized"));
+        assert!(matches!(saved_presentation::png(&pool,"foreign-owner",job.study_id,revision).await.unwrap(),
+            saved_presentation::Png::Unavailable));
+        assert_eq!(sqlx::query_as::<_,(i64,i64)>("select (select count(*) from study_current_presentations),
+            (select count(*) from study_actualizations)").fetch_one(&pool).await.unwrap(),(1,0));
+
         assert!(!sqlx::query_scalar::<_,bool>("select exists(select 1 from adaptive_profile_handoffs where generation_id=$1)")
             .bind(job.generation_id).fetch_one(&pool).await.unwrap());
         assert_eq!(sqlx::query_as::<_,(i64,i64)>("select (select count(*) from study_expectancy_artifacts),(select count(*) from study_original_outcomes)")
