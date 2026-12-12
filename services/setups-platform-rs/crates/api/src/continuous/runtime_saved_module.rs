@@ -552,6 +552,40 @@ async fn continuous_searched_module_winner_replays_from_postgres() {
             saved_presentation::unavailable("study_presentation_not_initialized"));
         assert!(matches!(saved_presentation::png(&pool,"foreign-owner",job.study_id,revision).await.unwrap(),
             saved_presentation::Png::Unavailable));
+
+        use axum::{body::Body, http::{Request, StatusCode}};
+        use http_body_util::BodyExt;
+        use tower::ServiceExt;
+        let app = crate::optimization::optimization_router(Arc::new(crate::optimization::OptimizationState {
+            pool: pool.clone(),
+            auth: Arc::new(crate::SessionAuth::new(&["fixture-key".into()])),
+            config: Default::default(),
+            notify: Arc::new(tokio::sync::Notify::new()),
+            available: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        }));
+        let get = |path: &str, authorized| {
+            let mut request = Request::builder().uri(path);
+            if authorized { request = request.header("x-api-key", "fixture-key"); }
+            app.clone().oneshot(request.body(Body::empty()).unwrap())
+        };
+        let detail = format!("/v1/optimization-studies/{}",job.study_id);
+        let png = format!("{detail}/presentation.png?revision={revision}");
+        for path in [&detail,&png] {
+            assert_eq!(get(path,false).await.unwrap().status(),StatusCode::UNAUTHORIZED);
+        }
+        let response = get(&detail,true).await.unwrap();
+        assert_eq!(response.status(),StatusCode::OK);
+        let body: Value = serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(body["currentPresentation"],summary);
+        let response = get(&png,true).await.unwrap();
+        assert_eq!(response.status(),StatusCode::OK);
+        assert_eq!(response.headers()["content-type"],"image/png");
+        assert_eq!(response.into_body().collect().await.unwrap().to_bytes().as_ref(),prepared.png.as_slice());
+        let response = get(&format!("{detail}/presentation.png?revision={}",revision+1),true).await.unwrap();
+        assert_eq!(response.status(),StatusCode::CONFLICT);
+        let body: Value = serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(body["error"],"study_presentation_revision_changed");
+        assert_eq!(saved_presentation::summary(&pool,owner,job.study_id).await.unwrap(),summary);
         assert_eq!(sqlx::query_as::<_,(i64,i64)>("select (select count(*) from study_current_presentations),
             (select count(*) from study_actualizations)").fetch_one(&pool).await.unwrap(),(1,0));
 
