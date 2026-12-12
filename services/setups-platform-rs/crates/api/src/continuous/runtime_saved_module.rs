@@ -194,6 +194,7 @@ async fn continuous_saved_module_uses_exact_pair_and_frozen_json() {
 #[tokio::test]
 #[ignore = "requires isolated TEST_DATABASE_URL ending _test with CREATEDB"]
 async fn continuous_searched_module_winner_replays_from_postgres() {
+    use setups_domain::expectancy::ExpectancyArtifact;
     use sqlx::Row;
     use std::sync::atomic::AtomicUsize;
 
@@ -353,6 +354,38 @@ async fn continuous_searched_module_winner_replays_from_postgres() {
         let closed: u64 = minutes.points.iter().map(|p| p.closed_count).sum();
         assert_eq!(sum_r,3.0);
         assert_eq!(sum_r/closed as f64,selected.raw_r);
+
+        let expected_minutes = json!(minutes.points);
+        let original_minutes = post_chain_minutes(Some(&selected),Some(minutes)).unwrap().unwrap();
+        assert_eq!(json!(original_minutes),expected_minutes);
+        let (source, numerical) = post_chain_expectancy(&job,&spec,best,&captured.evaluation,Some(&selected),Some(daily))
+            .unwrap().unwrap();
+        assert_eq!((source.generation_id,source.study_id,source.slot_id),(job.generation_id,job.study_id,job.slot_id));
+        assert_eq!((source.from_unix,source.to_unix,source.observation_cutoff),(spec.from_unix,spec.to_unix,cutoff));
+        assert_eq!((source.tp_pct,source.sl_pct),(4.0,1.0));
+        assert_eq!(source.provenance,stored["provenance"]);
+        assert_eq!(source.effective_analytics,json!(best.analytics));
+        let artifact = ExpectancyArtifact::from_json(&serde_json::to_vec(&numerical).unwrap()).unwrap();
+        assert_eq!(artifact.source.derived_snapshot_id,setups_db::expectancy::artifact_key(&source).unwrap());
+        assert_eq!(artifact.source.study_id,job.study_id.to_string());
+        assert_eq!(artifact.source.generation_id,Some(job.generation_id.to_string()));
+        assert_eq!(artifact.source.profile_id,Some(job.slot_id.to_string()));
+        assert_eq!((artifact.source.tp_pct,artifact.source.sl_pct),(4.0,1.0));
+        let provenance = &artifact.source.provenance;
+        assert_eq!((provenance.algorithm_id.as_str(),provenance.algorithm_version.as_str()),(algorithm,version));
+        assert_eq!((provenance.from_unix,provenance.to_unix,provenance.observation_cutoff),(spec.from_unix,spec.to_unix,cutoff));
+        assert_eq!(provenance.optimizer_version,best.provenance.optimizer_version);
+        assert_eq!(provenance.seed,best.provenance.seed);
+        assert_eq!(provenance.snapshot_hash,best.provenance.snapshot_hash);
+        assert_eq!(provenance.captured_at,best.provenance.captured_at);
+        let cell = artifact.selected_cell.as_ref().unwrap();
+        assert_eq!(cell.raw_r.as_ref().copied(),Some(1.5));
+        assert_eq!((cell.closed_count,cell.tp_count,cell.sl_count),(2,1,1));
+        assert_eq!(artifact.matrix_mean_r.as_ref().copied(),Some(expected_mean));
+        let artifact_points: Vec<_> = artifact.daily.as_ref().unwrap().iter().map(|p| {
+            (p.day_start_unix,p.row_count,p.tp_count,p.sl_count,p.mean_r)
+        }).collect();
+        assert_eq!(artifact_points,points);
         assert_eq!(commits.load(Ordering::SeqCst),1);
         let state = recovery::load(&pool,&job,&identity).await.unwrap();
         assert!(state.replay_committed && state.snapshot_committed && state.gate.is_none());
