@@ -4,6 +4,8 @@ use super::*;
 fn profile(id: i64, algorithm: &str) -> ActiveAdaptiveSlot {
     let params = if algorithm == "resistance_short" {
         json!(setups_domain::ResistanceShortParams::default())
+    } else if algorithm == setups_domain::SPIKE_DROP_ALGORITHM_ID {
+        json!(setups_domain::SpikeDropParams::default())
     } else {
         json!(setups_domain::SpikeParams::default())
     };
@@ -56,8 +58,17 @@ fn native(id: i64) -> PendingSlotProjection {
 
 #[test]
 fn native_claim_caller_union_is_stable_and_keeps_native_wire_types() {
-    let a = pending_candidates(vec![legacy(7), legacy(9)], vec![native(3), native(1)]).unwrap();
-    let b = pending_candidates(vec![legacy(9), legacy(7)], vec![native(1), native(3)]).unwrap();
+    let drop = || live::PendingAdaptiveSlot {
+        profile: profile(9, setups_domain::SPIKE_DROP_ALGORITHM_ID),
+        ..legacy(9)
+    };
+    let a = pending_candidates(vec![legacy(7), drop()], vec![native(3), native(1)]).unwrap();
+    let b = pending_candidates(vec![drop(), legacy(7)], vec![native(1), native(3)]).unwrap();
+    assert!(matches!(a[3], PendingCandidate::Legacy(_)));
+    assert_eq!(
+        a[3].claim_metadata().profile.params,
+        json!(setups_domain::SpikeDropParams::default())
+    );
     assert_eq!(
         a.iter().map(|p| p.profile().slot_id).collect::<Vec<_>>(),
         vec![1, 3, 7, 9]
@@ -119,9 +130,15 @@ fn native_claim_caller_roster_caps_and_family_identity_fail_closed() {
     let mut wrong = legacy(1);
     wrong.profile.algorithm_id = "resistance_short".into();
     assert!(pending_candidates(vec![wrong], vec![]).is_err());
-    let mut wrong = native(1);
-    wrong.profile.slot.algorithm_id = "price_volume_spike".into();
-    assert!(pending_candidates(vec![], vec![wrong]).is_err());
+    for id in [
+        "price_volume_spike",
+        setups_domain::SPIKE_DROP_ALGORITHM_ID,
+        "unknown",
+    ] {
+        let mut wrong = native(1);
+        wrong.profile.slot.algorithm_id = id.into();
+        assert!(pending_candidates(vec![], vec![wrong]).is_err(), "{id}");
+    }
     assert!(pending_candidates(vec![], vec![]).unwrap().is_empty());
 }
 
@@ -203,13 +220,17 @@ async fn native_claim_caller_actual_paid_selection_adopts_once_and_preserves_own
         let base=(chrono::Utc::now().timestamp()-6000).div_euclid(900)*900;
         let accepted=crate::adaptive::resistance::tests::accepted(&pool,slot,"OTHER",false,base).await;
         assert_eq!(sqlx::query_scalar::<_,i32>("select live_init_attempts from continuous_generations where id=$1").bind(accepted.generation_id).fetch_one(&pool).await.unwrap(),0);
-        // Skip an unsupported version before decoding, then fence a stale but registered slot.
+        // Skip an unknown ID and unsupported version before decoding, then fence a stale slot.
+        let mut unknown = legacy(-2);
+        unknown.profile.algorithm_id = "unknown".into();
+        unknown.profile.spec = json!({"algorithmId":"unknown","algorithmVersion":setups_domain::SPIKE_ALGORITHM_VERSION});
+        unknown.profile.params = Value::Null;
         let mut unsupported = legacy(-1);
         unsupported.profile.spec["algorithmVersion"] = json!("unsupported");
         unsupported.profile.params = Value::Null;
         let mut stale = legacy(0);
         stale.profile.spec["algorithmVersion"] = json!(setups_domain::SPIKE_ALGORITHM_VERSION);
-        owner.refresh_warmup(&pool,&pool,vec![unsupported,stale],None,&[],&[],&[],base+3600,&AtomicBool::new(false)).await.unwrap();
+        owner.refresh_warmup(&pool,&pool,vec![unknown,unsupported,stale],None,&[],&[],&[],base+3600,&AtomicBool::new(false)).await.unwrap();
         let warmup=owner.warmup.as_ref().unwrap();let lease=warmup.lease.clone();let permit=warmup.supervisor.permit().clone();
         assert!(warmup.native.is_some());assert!(warmup.plans.is_empty());
         assert_eq!(lease.generation_id,accepted.generation_id);assert_eq!(lease.attempt,1);

@@ -2,6 +2,7 @@
 //! Native rows never enter LiveProfile or scalar-history plan construction.
 use super::*;
 use setups_db::continuous::live::resistance::PendingSlotProjection;
+use setups_domain::parameter_metadata::{AdaptiveLivePath, algorithm_registration};
 
 pub(super) enum PendingCandidate {
     Legacy(live::PendingAdaptiveSlot),
@@ -34,13 +35,20 @@ pub(super) fn pending_candidates(
     if legacy.len() > 256 || native.len() > 512 {
         return Err(invalid("shared pending candidate budget"));
     }
-    if legacy
-        .iter()
-        .any(|candidate| candidate.profile.algorithm_id == "resistance_short")
-        || native
-            .iter()
-            .any(|candidate| candidate.profile.slot.algorithm_id != "resistance_short")
-    {
+    // Unknown legacy IDs reach the per-slot claim gate, which skips them without
+    // blocking the roster. A typed native projection must have a known owner.
+    let path = |id: &str| algorithm_registration(id).map(|entry| entry.adaptive);
+    if legacy.iter().any(|candidate| {
+        !matches!(
+            path(&candidate.profile.algorithm_id),
+            Some(AdaptiveLivePath::Numeric) | None
+        )
+    }) || native.iter().any(|candidate| {
+        !matches!(
+            path(&candidate.profile.slot.algorithm_id),
+            Some(AdaptiveLivePath::Native)
+        )
+    }) {
         return Err(invalid("pending candidate family projection"));
     }
     let mut candidates: Vec<_> = legacy
