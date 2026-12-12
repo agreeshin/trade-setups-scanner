@@ -274,19 +274,37 @@ fn warmup_rotation_does_not_reuse_two_residents_with_three_runnable_instruments(
     }
 }
 
-#[tokio::test]
-async fn native_fixed_controller_durable_progress_fairness_restart_rollover_and_watermark() {
-    fixed_controller_fixture(2).await;
+#[test]
+fn native_fixed_controller_durable_progress_fairness_restart_rollover_and_watermark() {
+    run_controller_fixture(2);
 }
 
-#[tokio::test]
-async fn fixed_controller_v3_signal_restart_and_atomic_outboxes() {
-    fixed_controller_fixture(3).await;
+#[test]
+fn fixed_controller_v3_signal_restart_and_atomic_outboxes() {
+    run_controller_fixture(3);
 }
 
-#[tokio::test]
-async fn fixed_controller_compressed_signal_restart_and_atomic_outboxes() {
-    fixed_controller_fixture(4).await;
+#[test]
+fn fixed_controller_compressed_signal_restart_and_atomic_outboxes() {
+    run_controller_fixture(4);
+}
+
+fn run_controller_fixture(version: u16) {
+    // The unoptimized scenario and its nested futures exceed libtest's 2 MiB stack.
+    let result = std::thread::Builder::new()
+        .stack_size(8 * 1024 * 1024)
+        .spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(fixed_controller_fixture(version));
+        })
+        .unwrap()
+        .join();
+    if let Err(panic) = result {
+        std::panic::resume_unwind(panic);
+    }
 }
 
 async fn fixed_controller_fixture(version: u16) {

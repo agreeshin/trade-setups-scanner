@@ -78,7 +78,7 @@ struct PageQuery {
 }
 
 fn candle_json(bar: &CandleBarDto) -> Value {
-    json!({"instrumentId":1,"openTimeUnix":bar.open_time_unix,"open":"100","high":"100","low":"100",
+    json!({"instrumentId":1,"openTimeUnix":bar.open_time_unix,"open":bar.close,"high":bar.close,"low":bar.close,
         "close":bar.close,"volume":bar.volume,"quoteTurnover":bar.quote_turnover,"source":"bybit"})
 }
 
@@ -400,9 +400,14 @@ async fn enable_publication(db: &Database, algorithm: &LiveAlgorithm) {
 }
 
 fn comparable_setup(setup: &SpikeSetup) -> Value {
-    json!({"algorithmId":setup.algorithm_id,"algorithmVersion":setup.algorithm_version,
-        "openTimeUnix":setup.open_time_unix,"closeTimeUnix":setup.close_time_unix,
-        "closePrice":setup.close_price,"params":setup.params,"details":setup.details})
+    let close = setup.close_time_unix;
+    let mut expected = json!(setup);
+    expected["details"]["chartContext"] = json!({
+        "version": 1,
+        "view": {"timeframe": "1m", "from": close - 200 * 60, "to": close + 200 * 60},
+        "causes": []
+    });
+    expected
 }
 
 async fn saved_setups(pool: &PgPool, symbol: &str, from: i64) -> Vec<Value> {
@@ -554,6 +559,85 @@ async fn delayed_final_publication_case(restart: bool) {
         empty_checkpoint, checkpoint,
         "empty responses do not move durable publication progress"
     );
+}
+
+#[tokio::test]
+async fn fixed_profiles_publish_only_their_own_closed_minute_after_shared_warmup() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    for mut algorithm in algorithms() {
+        match &mut algorithm.params {
+            AlgorithmParams::Spike(p) => p.price_growth_pct = "6".into(),
+            AlgorithmParams::SpikeDrop(p) => p.price_drop_pct = "6".into(),
+        }
+        algorithm.stored = Some(Arc::new(json!({"enabled":true,"params":algorithm.params})));
+        enable_publication(&db, &algorithm).await;
+    }
+    let profiles = active_live_algorithms(&db.pool).await.unwrap();
+    assert_eq!(profiles.len(), 2);
+    let first = chrono::Utc::now().timestamp().div_euclid(60) * 60 - 120;
+    let origin = first - 2900 * 60;
+    let fixture = Fixture::new(bars(origin, 2900)).await;
+    let item = item(1);
+    let mut runtime = Runtime::default();
+    runtime
+        .sync(vec![item.clone()], &profiles, usize::MAX)
+        .unwrap();
+    let (id, mut entry) = runtime.take(true).unwrap();
+    finish_work(&db, &fixture, &mut entry, &profiles).await;
+    runtime.put(id, entry);
+    let mut expected = Vec::new();
+    for (open, price, algorithm) in [
+        (first, "110", setups_domain::SPIKE_ALGORITHM_ID),
+        (first + 60, "100", setups_domain::SPIKE_DROP_ALGORITHM_ID),
+    ] {
+        assert_eq!(saved_setups(&db.pool, &item.symbol, 0).await, expected);
+        let mut bar = bars(open, 1).remove(0);
+        bar.close = price.into();
+        fixture.feed.lock().unwrap().insert(bar);
+        let source = ArrayCandleSource::new(fixture.feed.lock().unwrap().bars.clone());
+        let profile = profiles
+            .iter()
+            .find(|p| p.params.algorithm_id() == algorithm)
+            .unwrap();
+        let replay = replay_run(ReplayRunOptions {
+            source: &source,
+            from_unix: open,
+            to_unix: open + 60,
+            params: Some(profile.params.clone()),
+            last_setup_unix: None,
+            warmup_unix: Some(origin),
+            cancel: None,
+        })
+        .await
+        .unwrap();
+        assert_eq!(replay.setups.len(), 1);
+        expected.push(comparable_setup(&replay.setups[0]));
+        for _ in 0..2 {
+            runtime.entries.get_mut(&id).unwrap().next_poll = Instant::now();
+            prefetch(&mut runtime, &fixture.client, &AtomicBool::new(false))
+                .await
+                .unwrap();
+            if let Some((id, mut entry)) = runtime.take(false).or_else(|| runtime.take(true)) {
+                finish_work(&db, &fixture, &mut entry, &profiles).await;
+                runtime.put(id, entry);
+            }
+            assert_eq!(saved_setups(&db.pool, &item.symbol, 0).await, expected);
+            for profile in &profiles {
+                let cp = settings_get(&db.pool, &checkpoint_key(id, profile))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(cp["nextUnix"], open + 60);
+            }
+            let jobs: i64 = sqlx::query_scalar("select count(*) from adaptive_notification_outbox where fixed_config is not null and attempts=0")
+                .fetch_one(&db.pool).await.unwrap();
+            assert_eq!(jobs, expected.len() as i64);
+        }
+    }
+    runtime.clear();
+    db.close().await;
 }
 
 #[tokio::test]

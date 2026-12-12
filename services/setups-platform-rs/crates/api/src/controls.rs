@@ -1713,6 +1713,13 @@ mod tests {
             .uri(format!("/v1/algorithms/{RESISTANCE_SHORT_ALGORITHM_ID}"))
             .body(Body::from("{}")).unwrap()).await.unwrap();
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        let response = app.clone().oneshot(Request::builder().method("PUT")
+            .uri(format!("/v1/algorithms/{RESISTANCE_SHORT_ALGORITHM_ID}"))
+            .header("x-api-key","native-controls-test").header("content-type","application/json")
+            .body(Body::from(json!({"enabled":true}).to_string())).unwrap()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = axum::body::to_bytes(response.into_body(), 4096).await.unwrap();
+        assert_eq!(serde_json::from_slice::<Value>(&body).unwrap()["error"], "native_live_unavailable");
         let response = app.oneshot(Request::builder().method("PUT")
             .uri(format!("/v1/algorithms/{RESISTANCE_SHORT_ALGORITHM_ID}"))
             .header("x-api-key","native-controls-test").header("content-type","application/json")
