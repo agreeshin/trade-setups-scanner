@@ -487,6 +487,32 @@ async fn continuous_searched_module_winner_replays_from_postgres() {
         assert_eq!(model::fixture_original_view(&pool,job.study_id,"foreign-owner",EXACT).await.unwrap_err(),"study_not_found");
         assert_eq!(model::fixture_original_view(&pool,job.study_id,owner,WRONG_VERSION).await.unwrap_err(),"algorithm_version_unavailable");
 
+        use crate::study_presentation as presentation;
+        let (original, observed, identity) = presentation::original(&pool,owner,job.study_id,&view).await.unwrap();
+        assert_eq!(original,artifact);
+        assert_eq!(identity,view.source_identity);
+        assert_eq!(observed.iter().map(|p| (p.day_unix,p.closed_count,p.tp_count,p.sl_count,p.mean_r))
+            .collect::<Vec<_>>(),points);
+        let prepared = presentation::render_owned(&pool,||presentation::prepare(
+            owner,job.study_id,&view,&original,observed,&[],vec![],cutoff,None,None)).await.unwrap();
+        assert_eq!(prepared.numerical,numerical);
+        let snapshot = &prepared.snapshot;
+        assert_eq!(snapshot["source"],"initial");
+        assert!(snapshot["sourceRevision"].is_null());
+        assert_eq!(snapshot["studyId"],job.study_id);
+        assert_eq!(snapshot["generationId"],job.generation_id);
+        assert_eq!(snapshot["sourceArtifactId"],artifact_id);
+        assert_eq!(snapshot["observationCutoff"],cutoff);
+        assert_eq!((snapshot["tpPct"].as_f64(),snapshot["slPct"].as_f64()),(Some(4.0),Some(1.0)));
+        assert_eq!(snapshot["meanR"],1.5);
+        assert_eq!(snapshot["decisionR"],1.5);
+        assert_eq!(snapshot["closedCount"],2);
+        assert_eq!(snapshot["tpCount"],1);
+        assert_eq!(snapshot["slCount"],1);
+        assert!(prepared.png.starts_with(b"\x89PNG\r\n\x1a\n") && prepared.png.len()>8);
+        assert_eq!(sqlx::query_as::<_,(i64,i64)>("select (select count(*) from study_current_presentations),
+            (select count(*) from study_actualizations)").fetch_one(&pool).await.unwrap(),(0,0));
+
         let mut invalid = valid.clone();
         invalid["best"]["params"]["history"]["minutes"] = json!(0);
         for result in [&invalid,&valid] {
