@@ -1,5 +1,5 @@
 //! Test-only continuation of a completed search. No entry from the
-//! runtime scheduler, HTTP admission or adaptive profile handoff.
+//! runtime scheduler, HTTP admission or live execution.
 use super::*;
 use setups_detector::replay_test_support::CONTINUOUS_FIXTURE;
 
@@ -194,17 +194,28 @@ async fn continuous_saved_module_uses_exact_pair_and_frozen_json() {
 #[tokio::test]
 #[ignore = "requires isolated TEST_DATABASE_URL ending _test with CREATEDB"]
 async fn continuous_searched_module_winner_replays_from_postgres() {
+    check_searched_module(1.0, false).await;
+}
+
+#[tokio::test]
+#[ignore = "requires isolated TEST_DATABASE_URL ending _test with CREATEDB"]
+async fn continuous_searched_module_hands_off_once_without_live_permission() {
+    check_searched_module(29.0 / 36.0, true).await;
+}
+
+async fn check_searched_module(min_mean: f64, expect_accepted: bool) {
+    use setups_db::continuous::{active_adaptive_slots, live, profiles};
     use setups_domain::expectancy::ExpectancyArtifact;
     use sqlx::Row;
     use std::sync::atomic::AtomicUsize;
 
-    persistence_tests::isolated(|pool| async move {
+    persistence_tests::isolated(move |pool| async move {
         let module = &CONTINUOUS_FIXTURE;
         let (algorithm, version) = (module.identity.algorithm_id, module.identity.version);
         let allowed = [(algorithm, version)];
         assert!(crate::controls::continuous_adapter(algorithm).is_none());
         let params = json!({"history":{"minutes":4},"trigger":{"close":"110"}});
-        let dto = json!({"lookbackDays":1.0/24.0,"minSetupsPerDay":[0],"minMeanExpectancy":1.0,"adaptiveEnabled":false,"study":{
+        let dto = json!({"lookbackDays":1.0/24.0,"minSetupsPerDay":[0],"minMeanExpectancy":min_mean,"adaptiveEnabled":false,"study":{
             "algorithmId":algorithm,"algorithmVersion":version,
             "algorithmParams":{"history":{"minutes":1},"trigger":{"close":"110"}},
             "algorithmSearch":{"history":[{"minutes":1},{"minutes":4}]},
@@ -416,12 +427,14 @@ async fn continuous_searched_module_winner_replays_from_postgres() {
         assert_eq!(state.search_result.unwrap(),valid);
 
         let threshold = job.config["minMeanExpectancy"].as_f64().unwrap();
+        assert_eq!(threshold,min_mean);
+        let expected_recommendation = if expect_accepted { json!(recommendation) } else { Value::Null };
         let recommendation = prepared.recommend(&captured.evaluation,threshold).unwrap();
-        assert!(threshold > expected_mean && recommendation.is_none());
+        assert_eq!(json!(recommendation),expected_recommendation);
         let gate = recovery::Gate {
             result: json!({"best":best,"selectedCell":selected,"meanExpectancy":expected_mean,
                 "analytics":captured.evaluation,"recommendation":recommendation,"setupSetId":format!("batch-{batch}")}),
-            accepted: false,
+            accepted: recommendation.is_some(),
             mean: Some(expected_mean),
             selected: Some(json!(selected)),
         };
@@ -433,9 +446,9 @@ async fn continuous_searched_module_winner_replays_from_postgres() {
             assert!(state.replay_committed && state.snapshot_committed);
             assert_eq!(state.search_result.unwrap(),valid);
             let saved = state.gate.unwrap();
-            assert!(!saved.accepted);
+            assert_eq!(saved.accepted,expect_accepted);
             assert_eq!(saved.mean,gate.mean);
-            assert!(saved.result["recommendation"].is_null());
+            assert_eq!(saved.result["recommendation"],expected_recommendation);
             let sealed = setups_db::expectancy::get_by_identity(&pool,&source).await.unwrap().unwrap();
             assert_eq!(sealed.identity,source);
             assert_eq!(sealed.key,artifact.source.derived_snapshot_id);
@@ -471,19 +484,53 @@ async fn continuous_searched_module_winner_replays_from_postgres() {
              join study_expectancy_artifacts a on a.id=g.expectancy_artifact_id and a.id=b.expectancy_artifact_id
              join study_original_outcomes o on o.artifact_id=a.id and o.source_key=a.artifact_key
              where g.id=$1 and s.id=$2 and b.id=$3 and a.id=$4
-             and g.status='completed' and g.phase='completed' and g.accepted=false
+             and g.status='completed' and g.phase='completed' and g.accepted=$9
              and s.status='completed' and g.result=$5::jsonb and s.result=$6::jsonb
              and a.numerical_snapshot=$7::jsonb and o.minutes=$8::jsonb)")
             .bind(job.generation_id).bind(job.study_id).bind(batch).bind(first_artifact_id.unwrap())
-            .bind(&saved.result).bind(&valid).bind(&numerical).bind(&expected_minutes)
+            .bind(&saved.result).bind(&valid).bind(&numerical).bind(&expected_minutes).bind(expect_accepted)
             .fetch_one(&pool).await.unwrap();
-        assert!(retained,"nonpass finalization must preserve the exact saved study and outcomes");
+        assert!(retained,"finalization must preserve the exact saved study and outcomes");
         assert_eq!(db::load_replay(&pool,&job,config.optimizer.max_working_bytes).await.unwrap(),stored);
         assert_eq!(sqlx::query_as::<_,(i64,i64,i64)>("select (select count(*) from continuous_generations),
             (select count(*) from continuous_runtime_artifacts),(select count(*) from continuous_frozen_chunks)")
             .fetch_one(&pool).await.unwrap(),(1,0,0));
 
         let owner = job.lease.owner_id.as_str();
+        if expect_accepted {
+            let handoff = || sqlx::query_scalar::<_,String>(
+                "select status from adaptive_profile_handoffs where owner_id=$1 and slot_id=$2 and generation_id=$3")
+                .bind(owner).bind(job.slot_id).bind(job.generation_id).fetch_one(&pool);
+            assert_eq!(handoff().await.unwrap(),"pending");
+            assert!(profiles::detail(&pool,owner,job.slot_id).await.unwrap().is_none());
+            assert_eq!(profiles::accept_handoffs(&pool,owner).await.unwrap(),1);
+            assert_eq!(profiles::accept_handoffs(&pool,owner).await.unwrap(),0);
+            assert_eq!(handoff().await.unwrap(),"accepted");
+
+            let listed = profiles::list(&pool,owner,None,0,10).await.unwrap();
+            assert_eq!(listed["total"],1);
+            let profile = &listed["profiles"][0];
+            assert_eq!(profile["id"],job.slot_id);
+            assert_eq!(profile["algorithmId"],algorithm);
+            assert_eq!(profile["studyId"],job.study_id);
+            assert_eq!(profile["acceptedGenerationId"],job.generation_id);
+            assert_eq!(profile["pendingGenerationId"],job.generation_id);
+            assert_eq!(profile["status"],"warming");
+            assert_eq!(profile["pendingStatus"],"warming");
+            assert_eq!(profile["meanExpectancy"].as_f64(),Some(expected_mean));
+            assert_eq!(profile["selectedCell"],json!(selected));
+            assert_eq!(profile["adaptiveEnabled"],false);
+            assert_eq!(profile["blockingReason"],"adaptive_permission_disabled");
+            assert!(profile["activeGenerationId"].is_null());
+            let detail = profiles::detail(&pool,owner,job.slot_id).await.unwrap().unwrap();
+            assert_eq!(detail["spec"],job.spec);
+            assert_eq!(detail["result"],saved.result);
+            assert_eq!(detail["result"]["best"]["params"],params);
+            assert_eq!(detail["result"]["recommendation"],expected_recommendation);
+            assert!(live::pending_adaptive_slots(&pool,owner).await.unwrap().is_empty());
+            assert!(active_adaptive_slots(&pool,owner).await.unwrap().is_empty());
+            return;
+        }
         let artifact_id = first_artifact_id.unwrap();
         let archive = setups_db::study_display::original_observed(&pool,owner,job.study_id,Some(artifact_id),"UTC")
             .await.unwrap().expect("finalized original archive remains readable");
