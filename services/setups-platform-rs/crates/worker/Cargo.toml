@@ -3,6 +3,9 @@ name = "setups-worker"
 version.workspace = true
 edition.workspace = true
 
+[features]
+replay-test-support = ["setups-detector/replay-test-support", "setups-db/replay-test-support"]
+
 [dependencies]
 setups-domain.workspace = true
 setups-analytics.workspace = true

@@ -3,6 +3,9 @@ name = "setups-db"
 version.workspace = true
 edition.workspace = true
 
+[features]
+replay-test-support = ["setups-detector/replay-test-support"]
+
 [dependencies]
 setups-domain.workspace = true
 setups-detector.workspace = true
@@ -16,4 +19,5 @@ base64.workspace = true
 sha2.workspace = true
 
 [dev-dependencies]
+setups-detector = { workspace = true, features = ["replay-test-support"] }
 tokio.workspace = true

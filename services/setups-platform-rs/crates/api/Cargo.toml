@@ -3,8 +3,12 @@ name = "setups-api"
 version.workspace = true
 edition.workspace = true
 
+[features]
+replay-test-support = ["dep:setups-detector", "setups-detector/replay-test-support", "setups-db/replay-test-support", "setups-worker/replay-test-support"]
+
 [dependencies]
 setups-domain.workspace = true
+setups-detector = { workspace = true, optional = true }
 setups-analytics.workspace = true
 setups-optimizer.workspace = true
 setups-db.workspace = true
@@ -31,5 +35,7 @@ name = "setups-platform-server"
 path = "src/main.rs"
 
 [dev-dependencies]
+setups-detector = { workspace = true, features = ["replay-test-support"] }
+setups-optimizer = { workspace = true, features = ["replay-test-support"] }
 tower.workspace = true
 http-body-util.workspace = true

@@ -3,6 +3,9 @@ name = "setups-optimizer"
 version.workspace = true
 edition.workspace = true
 
+[features]
+replay-test-support = ["setups-detector/replay-test-support"]
+
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true

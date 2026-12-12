@@ -2,6 +2,115 @@ pub mod quality;
 pub mod resistance;
 pub mod shared;
 
+#[cfg(feature = "replay-test-support")]
+pub mod replay_test_support {
+    use serde_json::{Value, json};
+    use setups_domain::{DetectorBar, PushStatus, parameter_metadata::AlgorithmIdentity};
+
+    pub type ModuleReplayDetector = Box<dyn FnMut(&DetectorBar) -> (PushStatus, Option<Value>) + Send>;
+
+    pub struct ReplayModule {
+        pub identity: AlgorithmIdentity,
+        pub defaults: fn() -> Value,
+        pub warmup_minutes: fn(&Value) -> Result<i64, &'static str>,
+        factory: fn(AlgorithmIdentity, &Value, u64) -> ModuleReplayDetector,
+    }
+
+    impl ReplayModule {
+        pub fn prepare<'a>(&'a self, params: &'a Value) -> Result<(impl Fn() -> ModuleReplayDetector + use<'a>, u64), &'static str> {
+            let warmup = (self.warmup_minutes)(params)? as u64;
+            Ok((move || (self.factory)(self.identity, params, warmup), warmup))
+        }
+
+        pub fn detector(&self, params: &Value) -> Result<(ModuleReplayDetector, u64), &'static str> {
+            let (factory, warmup) = self.prepare(params)?;
+            Ok((factory(), warmup))
+        }
+    }
+
+    pub static FIXTURE: ReplayModule = ReplayModule {
+        identity: AlgorithmIdentity { algorithm_id: "replay-reservation-fixture", version: "1" },
+        defaults: || json!({"warmupMinutes": 7, "shape": {"values": ["a,b"], "enabled": true}}),
+        warmup_minutes: |params| params.get("warmupMinutes").and_then(Value::as_u64)
+            .filter(|value| *value <= 1440).map(|value| value as i64)
+            .ok_or("invalid_fixture_warmup"),
+        factory: |id, params, warmup| {
+            let params = params.clone();
+            let mut observed = 0;
+            Box::new(move |bar| {
+                observed += 1;
+                if observed <= warmup {
+                    return (PushStatus::Warmup, None);
+                }
+                let setup = (observed == warmup + 1).then(|| json!({
+                    "algorithmId": id.algorithm_id, "algorithmVersion": id.version,
+                    "openTimeUnix": bar.open_time_unix, "closeTimeUnix": bar.open_time_unix + 60,
+                    "closePrice": bar.close, "params": params,
+                }));
+                (PushStatus::Evaluated, setup)
+            })
+        },
+    };
+
+    pub static SECOND_FIXTURE: ReplayModule = ReplayModule {
+        identity: AlgorithmIdentity { algorithm_id: "replay-second-fixture", version: "2" },
+        defaults: || json!({"history": {"minutes": 3}, "label": "second"}),
+        warmup_minutes: |params| params.pointer("/history/minutes").and_then(Value::as_u64)
+            .filter(|value| *value <= 1440).map(|value| value as i64)
+            .ok_or("invalid_second_fixture_history"),
+        factory: |id, params, warmup| {
+            let params = params.clone();
+            let mut observed = 0;
+            Box::new(move |bar| {
+                observed += 1;
+                if observed <= warmup {
+                    return (PushStatus::Warmup, None);
+                }
+                let setup = (observed == warmup + 2).then(|| json!({
+                    "algorithmId": id.algorithm_id, "algorithmVersion": id.version,
+                    "openTimeUnix": bar.open_time_unix, "closeTimeUnix": bar.open_time_unix + 60,
+                    "closePrice": bar.close, "params": params, "label": params["label"],
+                }));
+                (PushStatus::Evaluated, setup)
+            })
+        },
+    };
+
+    pub fn replay_module(algorithm_id: &str, version: &str) -> Option<&'static ReplayModule> {
+        [&FIXTURE, &SECOND_FIXTURE, &CONTINUOUS_FIXTURE].into_iter().find(|module| {
+            (module.identity.algorithm_id, module.identity.version) == (algorithm_id, version)
+        })
+    }
+
+    pub static CONTINUOUS_FIXTURE: ReplayModule = ReplayModule {
+        identity: AlgorithmIdentity { algorithm_id: "replay-continuous-fixture", version: "1" },
+        defaults: || json!({"history": {"minutes": 1}, "trigger": {"close": "120"}}),
+        warmup_minutes: |params| {
+            let exact_shape = params.as_object().is_some_and(|obj| obj.len() == 2)
+                && ["history", "trigger"].iter().all(|key| params[key].as_object().is_some_and(|obj| obj.len() == 1));
+            let valid_trigger = params.pointer("/trigger/close").and_then(Value::as_str)
+                .is_some_and(|price| exact_shape && matches!(price, "110" | "120"));
+            params.pointer("/history/minutes").and_then(Value::as_u64)
+                .filter(|value| (1..=1440).contains(value) && valid_trigger)
+                .map(|value| value as i64).ok_or("invalid_continuous_fixture_parameters")
+        },
+        factory: |id, params, warmup| {
+            let params = params.clone();
+            let mut observed = 0;
+            Box::new(move |bar| {
+                observed += 1;
+                if observed <= warmup { return (PushStatus::Warmup, None); }
+                let event = (params["trigger"]["close"] == bar.close).then(|| json!({
+                    "algorithmId": id.algorithm_id, "algorithmVersion": id.version,
+                    "openTimeUnix": bar.open_time_unix, "closeTimeUnix": bar.open_time_unix + 60,
+                    "closePrice": bar.close, "params": params, "eventKind": "fixture_threshold",
+                }));
+                (PushStatus::Evaluated, event)
+            })
+        },
+    };
+}
+
 pub use resistance::{ResistanceShortDetector, ResistanceDetectorIdentity, ResistanceBootstrap,
     ResistanceDecision, ResistancePushResult, ResistanceShortSetup, ResistanceShortDirection,
     ResistanceDetectorError};

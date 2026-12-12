@@ -150,12 +150,12 @@ fn saved_replay_work_minutes(
     to_unix: i64,
     params: &serde_json::Value,
 ) -> Result<i64, QueueError> {
-    #[cfg(test)]
-    if (algorithm_id, algorithm_version) == ("replay-reservation-fixture", "1") {
-        let warmup = params.get("warmupMinutes").and_then(serde_json::Value::as_u64)
-            .filter(|value| *value <= 1440)
-            .ok_or_else(|| QueueError::Json("invalid_fixture_warmup".into()))?;
-        return Ok((to_unix - from_unix + 59) / 60 + warmup as i64);
+    #[cfg(any(test, feature = "replay-test-support"))]
+    {
+        if let Some(module) = setups_detector::replay_test_support::replay_module(algorithm_id, algorithm_version) {
+            let warmup = (module.warmup_minutes)(params).map_err(|error| QueueError::Json(error.into()))?;
+            return Ok((to_unix - from_unix + 59) / 60 + warmup);
+        }
     }
     // Keep persisted estimator versions independent of the current detector versions.
     if (algorithm_id, algorithm_version) == (SPIKE_ALGORITHM_ID, "1.0.0") {
@@ -262,6 +262,24 @@ pub async fn reserve_replay_runs(
         }),
         limits, initial_status,
     ).await
+}
+
+#[cfg(feature = "replay-test-support")]
+pub async fn reserve_module_replay_runs(
+    pool: &PgPool,
+    module: &setups_detector::replay_test_support::ReplayModule,
+    instruments: &[AdmissionInstrument],
+    range: (i64, i64),
+    params: &serde_json::Value,
+    limits: &ReplayAdmissionLimits,
+) -> Result<Vec<ReplayRun>, QueueError> {
+    let identity = module.identity;
+    reserve_saved_replay_runs(pool, identity, instruments, range, params, |instrument| {
+        crate::module_replay_cache_key(
+            (identity.algorithm_id, identity.version), (&instrument.exchange, &instrument.category, &instrument.symbol),
+            range, params.clone(),
+        )
+    }, limits, ReserveStatus::Queued).await
 }
 
 async fn reserve_saved_replay_runs(
@@ -636,9 +654,10 @@ mod tests {
             .execute(&pool).await.unwrap();
         crate::migrate::ensure_migrations(&pool).await.unwrap();
 
-        let identity = AlgorithmIdentity { algorithm_id: "replay-reservation-fixture", version: "1" };
+        use setups_detector::replay_test_support::FIXTURE;
+        let identity = FIXTURE.identity;
         let instruments = [AdmissionInstrument { exchange: "bybit".into(), category: "linear".into(), symbol: "TEST".into() }];
-        let params = serde_json::json!({"warmupMinutes": 7, "shape": {"values": ["a,b"], "enabled": true}});
+        let params = (FIXTURE.defaults)();
         assert!(AlgorithmParams::deserialize(&params).is_err());
         let range = (60, 121);
         let key = |inst: &AdmissionInstrument| crate::module_replay_cache_key(

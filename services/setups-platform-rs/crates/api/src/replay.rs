@@ -19,6 +19,8 @@ use setups_db::runs::{
     list_recent_runs, list_replay_batches, mark_run_instrument_not_found, rename_replay_run,
 };
 use setups_db::{DbError, cache_lookup, run_query, settings_get, settings_set};
+#[cfg(feature = "replay-test-support")]
+use setups_detector::replay_test_support::ReplayModule;
 use setups_domain::parameter_metadata::AlgorithmIdentity;
 use setups_domain::{
     AlgorithmParams, SPIKE_ALGORITHM_ID, SpikeDropParams, SpikeParams,
@@ -249,15 +251,33 @@ struct PreparedReplay {
     instruments: Vec<AdmissionInstrument>,
     from_unix: i64,
     to_unix: i64,
-    params: AlgorithmParams,
+    params: PreparedReplayParams,
     async_run: bool,
+}
+
+enum PreparedReplayParams {
+    Numeric(AlgorithmParams),
+    #[cfg(feature = "replay-test-support")]
+    Module { declaration: &'static ReplayModule, json: Value, warmup_minutes: i64 },
 }
 
 #[derive(Clone, Copy)]
 pub(crate) enum ReplayAdapter {
     Numeric,
     Resistance,
+    #[cfg(feature = "replay-test-support")]
+    Module(&'static ReplayModule),
 }
+
+trait ReplaySelector:
+    Fn(&ReplayRequestBody) -> Result<(AlgorithmIdentity, ReplayAdapter), &'static str>
+    + Copy + Send + Sync + 'static
+{}
+
+impl<T> ReplaySelector for T where T:
+    Fn(&ReplayRequestBody) -> Result<(AlgorithmIdentity, ReplayAdapter), &'static str>
+    + Copy + Send + Sync + 'static
+{}
 
 fn replay_selection(body: &ReplayRequestBody) -> Result<(AlgorithmIdentity, ReplayAdapter), &'static str> {
     let id = body.algorithm_id.as_deref().unwrap_or(SPIKE_ALGORITHM_ID);
@@ -272,6 +292,7 @@ async fn prepare_replay_request(
     pool: &PgPool,
     body: &ReplayRequestBody,
     identity: AlgorithmIdentity,
+    adapter: ReplayAdapter,
 ) -> Result<Result<PreparedReplay, String>, DbError> {
     let AlgorithmIdentity { algorithm_id, version: current_version } = identity;
     let invalid = |message: &str| Ok(Err(message.to_string()));
@@ -283,9 +304,13 @@ async fn prepare_replay_request(
     {
         return invalid("algorithm_version_changed_repeat_preflight");
     }
-    let registration = setups_domain::parameter_metadata::numeric_parameters(algorithm_id)
-        .expect("numeric replay adapter requires domain parameter metadata");
-    let mut params_value = serde_json::to_value((registration.defaults)()).unwrap_or(Value::Null);
+    let registration = setups_domain::parameter_metadata::numeric_parameters(algorithm_id);
+    let mut params_value = match adapter {
+        ReplayAdapter::Numeric => serde_json::to_value((registration.expect("numeric replay metadata").defaults)()).unwrap_or(Value::Null),
+        #[cfg(feature = "replay-test-support")]
+        ReplayAdapter::Module(declaration) => (declaration.defaults)(),
+        ReplayAdapter::Resistance => unreachable!("typed replay uses its own preparation"),
+    };
     if let Some(stored) = settings_get(pool, &format!("algorithm:{algorithm_id}")).await?
         && let Some(stored_params) = stored.get("params")
     {
@@ -294,18 +319,31 @@ async fn prepare_replay_request(
     if let Some(body_params) = &body.params {
         merge_objects(&mut params_value, body_params);
     }
-    let parsed_params = (registration.decode)(params_value);
-    let params: AlgorithmParams = match parsed_params {
-        Ok(value) => value,
-        Err(_) => return invalid("invalid_params"),
+    let params = match adapter {
+        ReplayAdapter::Numeric => {
+            let Ok(params) = (registration.expect("numeric replay metadata").decode)(params_value) else {
+                return invalid("invalid_params");
+            };
+            if let Some(error) = validate_algorithm_params(&params) {
+                return invalid(error);
+            }
+            PreparedReplayParams::Numeric(params)
+        }
+        #[cfg(feature = "replay-test-support")]
+        ReplayAdapter::Module(declaration) => {
+            let Ok(warmup_minutes) = (declaration.warmup_minutes)(&params_value) else {
+                return invalid("invalid_params");
+            };
+            PreparedReplayParams::Module { declaration, json: params_value, warmup_minutes }
+        }
+        ReplayAdapter::Resistance => unreachable!("typed replay uses its own preparation"),
     };
-    let semantic = validate_algorithm_params(&params);
     let range_invalid = body.from_unix < 0
         || body.to_unix > 253_402_300_740
         || body.from_unix >= body.to_unix
         || body.to_unix - body.from_unix > 366 * 86400;
-    if semantic.is_some() || range_invalid {
-        return invalid(semantic.unwrap_or("invalid_range_max_366_days"));
+    if range_invalid {
+        return invalid("invalid_range_max_366_days");
     }
     Ok(Ok(PreparedReplay {
         identity,
@@ -333,6 +371,7 @@ async fn create_replay_runs(
     State(state): State<Arc<ReplayState>>,
     headers: HeaderMap,
     body: String,
+    select: impl ReplaySelector,
 ) -> Response {
     if let Err(response) = guard(&state, &headers, true) {
         return response;
@@ -341,31 +380,36 @@ async fn create_replay_runs(
         Ok(value) => value,
         Err(_) => return error_response(StatusCode::BAD_REQUEST, "invalid_body"),
     };
-    let prepared = match replay_selection(&parsed) {
+    let prepared = match select(&parsed) {
         Err(code) => return error_response(StatusCode::BAD_REQUEST, code),
         Ok((_, ReplayAdapter::Resistance)) => return resistance::create(&state, &parsed).await,
-        Ok((identity, ReplayAdapter::Numeric)) =>
-            prepare_replay_request(&state.pool, &parsed, identity).await,
+        Ok((identity, adapter)) => prepare_replay_request(&state.pool, &parsed, identity, adapter).await,
     };
     let prepared = match prepared {
         Err(_) => return internal_error(),
         Ok(Err(message)) => return error_response(StatusCode::BAD_REQUEST, &message),
         Ok(Ok(value)) => value,
     };
-    let input = ReplayAdmissionInput {
-        identity: prepared.identity,
-        instruments: prepared.instruments.clone(),
-        from_unix: prepared.from_unix,
-        to_unix: prepared.to_unix,
-        params: prepared.params.clone(),
-    };
     let initial_status = if prepared.async_run {
         ReserveStatus::Queued
     } else {
         ReserveStatus::Running
     };
-    let admitted =
-        match reserve_replay_runs(&state.pool, &input, &state.limits, initial_status).await {
+    let reservation = match &prepared.params {
+        PreparedReplayParams::Numeric(params) => reserve_replay_runs(&state.pool, &ReplayAdmissionInput {
+            identity: prepared.identity, instruments: prepared.instruments.clone(),
+            from_unix: prepared.from_unix, to_unix: prepared.to_unix, params: params.clone(),
+        }, &state.limits, initial_status).await,
+        #[cfg(feature = "replay-test-support")]
+        PreparedReplayParams::Module { declaration, json, .. } => {
+            if !prepared.async_run {
+                return error_response(StatusCode::BAD_REQUEST, "fixture_requires_async");
+            }
+            setups_db::admission::reserve_module_replay_runs(&state.pool, declaration, &prepared.instruments,
+                (prepared.from_unix, prepared.to_unix), json, &state.limits).await
+        }
+    };
+    let admitted = match reservation {
             Ok(runs) => runs,
             Err(QueueError::Admission(error)) => {
                 let payload = json!({
@@ -844,13 +888,30 @@ async fn clear_cache_handler(
 }
 
 pub fn replay_router(state: Arc<ReplayState>) -> Router {
+    replay_router_with_selector(state, replay_selection)
+}
+
+#[cfg(feature = "replay-test-support")]
+pub fn fixture_replay_router(state: Arc<ReplayState>, allowed: &'static [AlgorithmIdentity]) -> Router {
+    replay_router_with_selector(state, move |body: &ReplayRequestBody| {
+        if let Some(identity) = allowed.iter().find(|identity| body.algorithm_id.as_deref() == Some(identity.algorithm_id)) {
+            use setups_detector::replay_test_support::replay_module;
+            let declaration = replay_module(identity.algorithm_id, identity.version)
+                .expect("explicit test admission must refer to a registered replay module");
+            return Ok((declaration.identity, ReplayAdapter::Module(declaration)));
+        }
+        replay_selection(body)
+    })
+}
+
+fn replay_router_with_selector(state: Arc<ReplayState>, select: impl ReplaySelector) -> Router {
     Router::new()
         .route(
             "/v1/replay-runs",
-            post(create_replay_runs).get(list_replay_runs),
+            post(move |state, headers, body| create_replay_runs(state, headers, body, select)).get(list_replay_runs),
         )
         .route("/v1/replay-runs/purge", post(purge_runs))
-        .route("/v1/replay-preflight", post(preflight_replay))
+        .route("/v1/replay-preflight", post(move |state, headers, body| preflight_replay(state, headers, body, select)))
         .route(
             "/v1/replay-runs/{id}",
             get(get_replay_run).patch(rename_run).delete(delete_run),
@@ -992,6 +1053,7 @@ async fn preflight_replay(
     State(state): State<Arc<ReplayState>>,
     headers: HeaderMap,
     body: String,
+    select: impl ReplaySelector,
 ) -> Response {
     if let Err(response) = guard(&state, &headers, true) {
         return response;
@@ -1000,11 +1062,10 @@ async fn preflight_replay(
         Ok(value) => value,
         Err(_) => return error_response(StatusCode::BAD_REQUEST, "invalid_body"),
     };
-    let prepared = match replay_selection(&parsed) {
+    let prepared = match select(&parsed) {
         Err(code) => return error_response(StatusCode::BAD_REQUEST, code),
         Ok((_, ReplayAdapter::Resistance)) => return resistance::preflight(&state, &parsed).await,
-        Ok((identity, ReplayAdapter::Numeric)) =>
-            prepare_replay_request(&state.pool, &parsed, identity).await,
+        Ok((identity, adapter)) => prepare_replay_request(&state.pool, &parsed, identity, adapter).await,
     };
     let prepared = match prepared {
         Ok(Ok(prepared)) => prepared,
@@ -1018,22 +1079,31 @@ async fn preflight_replay(
 }
 
 async fn run_preflight(state: &ReplayState, prepared: &PreparedReplay) -> Result<Value, DbError> {
-    let required_history_minutes = i64::from(prepared.params.baseline_long_days()) * 1440;
+    let (params_json, required_history_minutes) = match &prepared.params {
+        PreparedReplayParams::Numeric(params) => (serde_json::to_value(params).unwrap_or(Value::Null), i64::from(params.baseline_long_days()) * 1440),
+        #[cfg(feature = "replay-test-support")]
+        PreparedReplayParams::Module { json, warmup_minutes, .. } => (json.clone(), *warmup_minutes),
+    };
     let AlgorithmIdentity { algorithm_id, version: algorithm_version } = prepared.identity;
     let keys: Vec<String> = prepared
         .instruments
         .iter()
-        .map(|instrument| {
-            setups_db::canonical_cache_key(&setups_db::CacheQuery {
+        .map(|instrument| match &prepared.params {
+            PreparedReplayParams::Numeric(params) => setups_db::canonical_cache_key(&setups_db::CacheQuery {
                 exchange_code: instrument.exchange.clone(),
                 category: instrument.category.clone(),
                 symbol: instrument.symbol.clone(),
                 algorithm_id: algorithm_id.into(),
                 algorithm_version: algorithm_version.into(),
-                params: prepared.params.clone(),
+                params: params.clone(),
                 from_unix: prepared.from_unix,
                 to_unix: prepared.to_unix,
-            })
+            }),
+            #[cfg(feature = "replay-test-support")]
+            PreparedReplayParams::Module { json, .. } => setups_db::module_replay_cache_key(
+                (algorithm_id, algorithm_version), (&instrument.exchange, &instrument.category, &instrument.symbol),
+                (prepared.from_unix, prepared.to_unix), json.clone(),
+            ),
         })
         .collect();
     let cached = setups_db::runs::preflight_cache_metadata(&state.pool, &keys).await?;
@@ -1248,7 +1318,7 @@ async fn run_preflight(state: &ReplayState, prepared: &PreparedReplay) -> Result
             "toUnix": prepared.to_unix,
             "algorithmId": algorithm_id,
             "algorithmVersion": algorithm_version,
-            "params": serde_json::to_value(&prepared.params).unwrap_or(Value::Null),
+            "params": params_json,
             "async": true,
         },
         "results": results,
@@ -1257,6 +1327,24 @@ async fn run_preflight(state: &ReplayState, prepared: &PreparedReplay) -> Result
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn replay_fixture_preflight_inputs_share_defaults_and_warmup_contract() {
+        use setups_detector::replay_test_support::FIXTURE;
+        use serde_json::json;
+
+        let mut effective = (FIXTURE.defaults)();
+        super::merge_objects(&mut effective, &json!({"warmupMinutes": 6}));
+        super::merge_objects(&mut effective, &json!({"warmupMinutes": 7}));
+        assert_eq!(effective, (FIXTURE.defaults)());
+        assert_eq!((FIXTURE.warmup_minutes)(&effective), Ok(7));
+        assert!(super::replay_selection(&serde_json::from_value(json!({
+            "algorithmId": FIXTURE.identity.algorithm_id, "algorithmVersion": FIXTURE.identity.version,
+            "instruments": [{"exchange":"bybit","category":"linear","symbol":"TEST"}],
+            "fromUnix": 60, "toUnix": 121
+        })).unwrap()).is_err());
+        super::merge_objects(&mut effective, &json!({"warmupMinutes": "7"}));
+        assert_eq!((FIXTURE.warmup_minutes)(&effective), Err("invalid_fixture_warmup"));
+    }
     use super::*;
 
     #[test]

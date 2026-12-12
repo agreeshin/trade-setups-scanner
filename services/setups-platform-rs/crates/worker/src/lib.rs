@@ -865,6 +865,19 @@ async fn execute_inner(
             .map_err(|error| error.to_string())?;
     }
     let prepared = prepare_numeric_replay(run, NUMERIC_REPLAY_FACTORIES);
+    #[cfg(feature = "replay-test-support")]
+    let prepared = {
+        if let Some(module) = setups_detector::replay_test_support::replay_module(&run.algorithm_id, &run.algorithm_version) {
+            let (mut detect, warmup) = module.detector(&run.params).map_err(str::to_string)?;
+            let detector: ReplayDetector = Box::new(move |bar| {
+                let (status, setup) = detect(bar);
+                Ok(ReplayStep { status, setup, skip_reason: None, missing_minutes: None })
+            });
+            Ok((detector, warmup))
+        } else {
+            prepared
+        }
+    };
     if matches!(&prepared, Err(WorkerError::UnsupportedReplayAlgorithm)) {
         return Err(UNSUPPORTED_ALGORITHM.to_string());
     }

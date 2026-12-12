@@ -277,6 +277,130 @@ async fn terminal(pool: &PgPool, id: i64) -> String {
     .expect("bounded fixture wait, not a replay runtime deadline")
 }
 
+#[cfg(feature = "replay-test-support")]
+#[tokio::test]
+#[ignore = "requires fresh replay_http_fixture_test on a local socket"]
+async fn module_declaration_drives_http_preflight_queue_and_cache() {
+    use setups_api::replay::fixture_replay_router;
+    use setups_detector::replay_test_support::{FIXTURE, SECOND_FIXTURE};
+    static ALLOWED: [setups_domain::parameter_metadata::AlgorithmIdentity; 2] =
+        [FIXTURE.identity, SECOND_FIXTURE.identity];
+
+    let options: PgConnectOptions = std::env::var("TEST_DATABASE_URL").unwrap().parse().unwrap();
+    assert!(options.get_socket().is_some());
+    assert_eq!(options.get_database(), Some("replay_http_fixture_test"));
+    let pool = PgPoolOptions::new().max_connections(6).connect_with(options).await.unwrap();
+    let baseline = include_str!("../../db/migrations/0010_baseline.sql")
+        .lines().filter(|l| !l.starts_with('\\') && !l.starts_with("SET transaction_timeout"))
+        .collect::<Vec<_>>().join("\n");
+    sqlx::raw_sql(&format!("{baseline}\nset search_path=public;create table kysely_migration(name varchar(255) primary key,timestamp varchar(255) not null);insert into kysely_migration values('0010_baseline.sql','fixture');"))
+        .execute(&pool).await.unwrap();
+    setups_db::migrate::ensure_migrations(&pool).await.unwrap();
+    let market = Arc::new(Market::default());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let md = Router::new().route("/v1/instruments", get(catalog))
+        .route("/v1/candles", get(candles))
+        .route("/v1/instruments/{id}/coverage-range", get(coverage)).with_state(market.clone());
+    let server = tokio::spawn(async move { axum::serve(listener, md).await.unwrap() });
+    let state = Arc::new(ReplayState {
+        pool: pool.clone(), auth: Arc::new(SessionAuth::new(&[KEY.into()])),
+        market_url: base.clone(), market_key: "fixture-market-key".into(),
+        limits: ReplayAdmissionLimits::default(),
+    });
+    let jobs = setups_worker::start_replay_jobs(pool.clone(), base, state.market_key.clone(), 1, Duration::from_millis(10)).await.unwrap();
+    let result = std::panic::AssertUnwindSafe(async {
+        let app = fixture_replay_router(state.clone(), &ALLOWED);
+        let default_app = replay_router(state.clone());
+        let from = 600;
+        let to = 720;
+        for (index, (module, saved, params, effective, expected_warmup, signal_offset, label)) in [
+            (&FIXTURE, json!({"warmupMinutes":3,"saved":true}), json!({"warmupMinutes":2}),
+                json!({"warmupMinutes":2,"shape":{"values":["a,b"],"enabled":true},"saved":true}), 2, 0, None),
+            (&SECOND_FIXTURE, json!({"label":"saved-label"}), json!({}),
+                json!({"history":{"minutes":3},"label":"saved-label"}), 3, 60, Some("saved-label")),
+        ].into_iter().enumerate() {
+        market.mode.store(0, Ordering::SeqCst);
+        let identity = module.identity;
+        settings_set(&pool, &format!("algorithm:{}", identity.algorithm_id), &json!({"params":saved})).await.unwrap();
+        let body = json!({
+            "instruments":[{"exchange":"bybit","category":"linear","symbol":"TEST"}],
+            "fromUnix":from,"toUnix":to,"algorithmId":identity.algorithm_id,
+            "algorithmVersion":identity.version,"params":params,"async":true,
+        });
+        let mut wrong = body.clone();
+        wrong["algorithmVersion"] = json!("0");
+        wrong["instruments"].as_array_mut().unwrap().push(json!({"exchange":"bybit","category":"linear","symbol":"TESTFAIL"}));
+        let calls = market.calls.load(Ordering::SeqCst);
+        for path in ["/v1/replay-preflight", "/v1/replay-runs"] {
+            assert_eq!(request(&default_app, "POST", path, body.clone()).await,
+                (StatusCode::BAD_REQUEST, json!({"error":"unknown_algorithm"})));
+            assert_eq!(request(&app, "POST", path, wrong.clone()).await,
+                (StatusCode::BAD_REQUEST, json!({"error":"algorithm_version_changed_repeat_preflight"})));
+        }
+        let counts: (i64, i64) = sqlx::query_as("select (select count(*) from replay_runs), (select count(*) from replay_batches)")
+            .fetch_one(&pool).await.unwrap();
+        assert_eq!(counts, (index as i64 * 2, 0));
+        assert_eq!(market.calls.load(Ordering::SeqCst), calls);
+
+        let (status, preflight) = request(&app, "POST", "/v1/replay-preflight", body.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{preflight}");
+        assert_eq!(preflight["canRun"], true);
+        assert_eq!(preflight["results"][0]["status"], "ready");
+        assert_eq!(preflight["results"][0]["coverage"]["fromUnix"], from - i64::from(expected_warmup) * 60);
+        assert_eq!(preflight["requiredHistoryMinutes"], expected_warmup);
+        assert_eq!(preflight["algorithmVersion"], identity.version);
+        assert_eq!(preflight["request"]["params"], effective);
+        let launch = preflight["request"].clone();
+        let limited = fixture_replay_router(Arc::new(ReplayState {
+            pool: pool.clone(), auth: state.auth.clone(), market_url: state.market_url.clone(),
+            market_key: state.market_key.clone(),
+            limits: ReplayAdmissionLimits { max_work_minutes: i64::from(expected_warmup) + 1, ..state.limits },
+        }), &ALLOWED);
+        let (status, rejected) = request(&limited, "POST", "/v1/replay-runs", launch.clone()).await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{rejected}");
+        assert_eq!(rejected["requested"], expected_warmup + 2);
+        let (status, queued) = request(&app, "POST", "/v1/replay-runs", launch.clone()).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{queued}");
+        let id = queued["runs"][0]["id"].as_i64().unwrap();
+        assert_eq!(terminal(&pool, id).await, "done");
+        let (algorithm, version, params, setups, warmup, processed): (String, String, Value, Value, i32, i32) =
+            sqlx::query_as("select algorithm_id, algorithm_version, params, setups, warmup_minutes, processed_minutes from replay_runs where id=$1")
+                .bind(id as i32).fetch_one(&pool).await.unwrap();
+        assert_eq!((algorithm.as_str(), version.as_str(), &params, warmup, processed),
+            (identity.algorithm_id, identity.version, &effective, expected_warmup, 2));
+        let mut expected = json!({"algorithmId":algorithm,"algorithmVersion":version,
+            "openTimeUnix":from+signal_offset,"closeTimeUnix":from+signal_offset+60,
+            "closePrice":"100.00000001","params":effective});
+        if let Some(label) = label { expected["label"] = json!(label); }
+        assert_eq!(setups, json!([expected]));
+        let key = setups_db::module_replay_cache_key((identity.algorithm_id, identity.version), ("bybit", "linear", "TEST"), (from, to), effective.clone());
+        let cached: (Value, Value) = sqlx::query_as("select params,setups from replay_cache where cache_key=$1")
+            .bind(key).fetch_one(&pool).await.unwrap();
+        assert_eq!(cached, (effective, setups.clone()));
+
+        market.mode.store(1, Ordering::SeqCst);
+        let calls = market.calls.load(Ordering::SeqCst);
+        let (status, cached) = request(&app, "POST", "/v1/replay-preflight", body).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(cached["results"][0]["status"], "cached");
+        let (status, queued) = request(&app, "POST", "/v1/replay-runs", launch).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{queued}");
+        let hit = queued["runs"][0]["id"].as_i64().unwrap();
+        assert_ne!(id, hit);
+        assert_eq!(terminal(&pool, hit).await, "done");
+        let cached: (bool, Value) = sqlx::query_as("select cache_hit,setups from replay_runs where id=$1")
+            .bind(hit as i32).fetch_one(&pool).await.unwrap();
+        assert_eq!(cached, (true, setups));
+        assert_eq!(market.calls.load(Ordering::SeqCst), calls);
+        }
+    }).catch_unwind().await;
+    jobs.stop().await;
+    server.abort();
+    pool.close().await;
+    if let Err(panic) = result { std::panic::resume_unwind(panic); }
+}
+
 #[tokio::test]
 #[ignore = "requires explicit local TEST_DATABASE_URL ending _test with CREATEDB"]
 async fn native_replay_api_queue_full_prefix_cache_legacy_and_no_notifications() {
