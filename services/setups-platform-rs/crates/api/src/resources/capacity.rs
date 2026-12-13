@@ -23,6 +23,23 @@ impl HostCapacity {
         Self::sample(threads, if colocated { history } else { 0 }, |path| std::fs::read_to_string(path).ok())
     }
 
+    // A sibling service shares host RAM, not this process's private cgroup.
+    pub(super) fn host_free() -> Option<u64> {
+        Self::mem_available(&std::fs::read_to_string("/proc/meminfo").ok()?)
+    }
+
+    fn mem_available(text: &str) -> Option<u64> {
+        text.lines().find_map(|line| {
+            line.strip_prefix("MemAvailable:")?
+                .trim()
+                .strip_suffix("kB")?
+                .trim()
+                .parse::<u64>()
+                .ok()?
+                .checked_mul(1024)
+        })
+    }
+
     fn sample(threads: usize, history: u64, read: impl Fn(&Path) -> Option<String>) -> Self {
         let mut capacity = Self {
             cpu_threads: threads.max(1),
@@ -40,17 +57,7 @@ impl HostCapacity {
         {
             return capacity;
         }
-        capacity.available_bytes = read(Path::new("/proc/meminfo")).and_then(|text| {
-            text.lines().find_map(|line| {
-                line.strip_prefix("MemAvailable:")?
-                    .trim()
-                    .strip_suffix("kB")?
-                    .trim()
-                    .parse::<u64>()
-                    .ok()?
-                    .checked_mul(1024)
-            })
-        });
+        capacity.available_bytes = read(Path::new("/proc/meminfo")).as_deref().and_then(Self::mem_available);
         // Protect host headroom, not the sibling container's private quota.
         capacity.available_bytes = capacity.available_bytes.map(|free| free.saturating_sub(history));
         let root = Path::new("/sys/fs/cgroup");
@@ -107,6 +114,15 @@ impl HostCapacity {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn host_memory_requires_valid_available_kib() {
+        for text in ["MemFree: 123 kB", "MemAvailable: 32 MB", "MemAvailable: 18446744073709551615 kB"] {
+            assert_eq!(HostCapacity::mem_available(text), None);
+        }
+        assert_eq!(HostCapacity::mem_available("MemAvailable: 0 kB"), Some(0));
+        assert_eq!(HostCapacity::mem_available("MemAvailable: 839680 kB"), Some(820 << 20));
+    }
 
     #[test]
     fn respects_affinity_and_parent_limits_without_multiplying_ram() {

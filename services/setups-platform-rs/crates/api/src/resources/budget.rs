@@ -197,6 +197,17 @@ impl ComputeBudget {
     #[cfg(target_os = "linux")]
     async fn serve_history_request(
         &self,
+        socket: tokio::net::UnixStream,
+        owner: &std::fs::File,
+        deadline: tokio::time::Instant,
+        slot: tokio::sync::OwnedSemaphorePermit,
+    ) -> std::io::Result<()> {
+        self.serve_history_request_with(socket, owner, HostCapacity::host_free, deadline, slot).await
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn serve_history_request_with(
+        &self,
         mut socket: tokio::net::UnixStream,
         owner: &std::fs::File,
         host_free: impl FnOnce() -> Option<u64>,
@@ -465,7 +476,7 @@ mod tests {
             }
             let slot = slots.clone().try_acquire_owned().unwrap();
             assert!(slots.clone().try_acquire_owned().is_err());
-            pool.serve_history_request(socket, &owner, || Some(if step == "deny" { 513 << 20 } else { free }),
+            pool.serve_history_request_with(socket, &owner, || Some(if step == "deny" { 513 << 20 } else { free }),
                 Instant::now() + Duration::from_secs(2), slot).await?;
             if step == "deny" { assert_eq!(pool.usage.lock().unwrap().history.reserved(), 0); }
             assert_eq!(slots.available_permits(), 1);
@@ -490,7 +501,7 @@ mod tests {
         let owner = std::fs::File::open("/dev/null").unwrap();
         let slots = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
         let serve = |socket, deadline| pool.serve_history_request(
-            socket, &owner, || None, deadline, slots.clone().try_acquire_owned().unwrap(),
+            socket, &owner, deadline, slots.clone().try_acquire_owned().unwrap(),
         );
         let (socket, mut peer) = UnixStream::pair().unwrap();
         let deadline = Instant::now() + Duration::from_millis(80);
@@ -525,6 +536,39 @@ mod tests {
         peer.read_to_string(&mut reply).await.unwrap();
         assert_eq!(reply, format!("\"{}\"\n", pool.usage.lock().unwrap().history_epoch));
         assert_eq!(slots.available_permits(), 1);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn history_socket_samples_host_and_charges_pending_short_once() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::UnixStream;
+        let pool = ComputeBudget::new(1, 512 << 20, 280 << 20);
+        let epoch = pool.usage.lock().unwrap().history_epoch;
+        assert!(pool.sync_history(epoch, 0, None));
+        let manual = pool.acquire_with(2, 24 << 20, 128 << 20, |_| capacity(820 << 20)).unwrap();
+        assert_eq!(manual.threads(), 2);
+        let owner = std::fs::File::open("/dev/null").unwrap();
+        let frame = format!("[\"reserve\",\"{epoch}\",1,{}]\n", 28 << 20);
+        for (free, expected) in [(None, false), (Some((820 << 20) - 1), false), (Some(820 << 20), true)] {
+            assert_eq!(pool.history_request(&mut frame.as_bytes(), &owner, || free).unwrap(), expected);
+        }
+        assert!(pool.release_history(epoch, 1));
+        drop(manual);
+        let (socket, mut peer) = UnixStream::pair().unwrap();
+        peer.write_all(format!("[\"reserve\",\"{epoch}\",2,1]\n").as_bytes()).await.unwrap();
+        let slot = std::sync::Arc::new(tokio::sync::Semaphore::new(1)).try_acquire_owned().unwrap();
+        let before = HostCapacity::host_free().unwrap();
+        pool.serve_history_request(socket, &owner, tokio::time::Instant::now() + std::time::Duration::from_secs(1), slot).await.unwrap();
+        let after = HostCapacity::host_free().unwrap();
+        let mut reply = String::new();
+        peer.read_to_string(&mut reply).await.unwrap();
+        let granted: bool = serde_json::from_str(&reply).unwrap();
+        if (before > 512 << 20) == (after > 512 << 20) {
+            assert_eq!(granted, before > 512 << 20);
+        }
+        assert_eq!(pool.usage.lock().unwrap().history.reserved(), u64::from(granted));
+        if granted { assert!(pool.release_history(epoch, 2)); }
     }
 
     #[cfg(target_os = "linux")]
