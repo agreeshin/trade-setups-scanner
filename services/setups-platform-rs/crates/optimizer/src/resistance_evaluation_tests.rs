@@ -125,6 +125,40 @@ fn evaluate(
 }
 
 #[test]
+fn manual_bitmap_eight_matches_serial_and_respects_wave_budget() {
+    let mut input = input();
+    for i in 1..8 {
+        let mut row = input.instruments[0].clone();
+        row.source.instrument_id += i;
+        row.source.instrument.symbol.push_str(&i.to_string());
+        input.instruments.push(row);
+    }
+    let opts = options(ResistanceBootstrap::IndependentReplay { emission_floor: 2820 });
+    let limits = ResistanceBatchLimits::default();
+    let run = |threads, mib, expected| {
+        let mut store = ResistanceOperationArchives::new(&std::env::temp_dir(), Default::default()).unwrap();
+        store.set_reader_budget(threads, mib << 20);
+        let mut account = OutputBudgetAccounting::default();
+        let signals = ManualSignals::new(&input, &opts, limits.max_output_bytes, &mut account).unwrap();
+        let result = evaluate_resistance_batch_with_output_budget_impl(
+            &input, &plan(), &candidates()[13..14], &opts, &limits, &CancelToken::new(),
+            Some(ResistanceBatchStorage::Archived(&mut store)), SetupReservation::Bitmap(&signals),
+            Some(&mut account), &mut |_| {},
+        ).unwrap();
+        assert_eq!(store.stats().widest_wave, expected);
+        assert!(result.peak_working_bytes <= mib << 20);
+        let indices: Vec<_> = (0..8).map(|i| signals.indices(i).collect::<Vec<_>>()).collect();
+        assert!(result.progress.setups > 0);
+        store.close().unwrap();
+        (result.progress, indices, serde_json::to_vec(&result.candidates).unwrap())
+    };
+    let serial = run(1, 128usize, 0);
+    for (mib, width) in [(512, 8), (256, 4), (128, 2)] {
+        assert_eq!(run(8, mib, width), serial);
+    }
+}
+
+#[test]
 fn manual_archive_four_matches_serial_and_falls_back_to_pairs() {
     let mut input = input();
     for i in 1..4 {

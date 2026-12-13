@@ -1320,8 +1320,9 @@ fn evaluate_resistance_batch_with_output_budget_impl(
             ).map_err(ResistanceEvaluationError::Archive);
             let mut core_limits = limits.core;
             core_limits.max_retained_bytes = core_limits.max_retained_bytes.min((limits.max_working_bytes - working) / 2);
-            for width in [4, 2] {
-                if (width > store.reader_threads && store.extra_pair.is_none())
+            for width in [8, 4, 2] {
+                if (width > store.reader_threads && !(width == 4 && store.extra_pair.is_some()))
+                    || (width == 8 && !matches!(reservation, SetupReservation::Bitmap(_)))
                     || visit + width > visits
                     || !archive_pair(&input.instruments[visit..visit + width], options)
                     || (width > 2 && matches!(reservation, SetupReservation::Standard))
@@ -1351,7 +1352,7 @@ fn evaluate_resistance_batch_with_output_budget_impl(
                     fits.then_some((share, setup_share))
                 };
                 let budget = shares(width);
-                if width == 4 && budget.is_none() && shares(2).is_some() {
+                if width > 2 && budget.is_none() && shares(2).is_some() {
                     continue;
                 }
                 let extra = metadata
@@ -1380,7 +1381,13 @@ fn evaluate_resistance_batch_with_output_budget_impl(
                     } else {
                         None
                     };
-                    let streams = if width == 4 {
+                    let streams = if width == 8 {
+                        store.open_wave(
+                            [binding(visit)?, binding(visit + 1)?, binding(visit + 2)?, binding(visit + 3)?,
+                             binding(visit + 4)?, binding(visit + 5)?, binding(visit + 6)?, binding(visit + 7)?],
+                            core_limits, available, remaining,
+                        )?
+                    } else if width == 4 {
                         store.open_wave(
                             [
                                 binding(visit)?,

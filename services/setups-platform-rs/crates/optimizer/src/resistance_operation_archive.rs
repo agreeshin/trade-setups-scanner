@@ -79,7 +79,7 @@ pub(super) fn identity_bytes(ids: &[Identity]) -> usize {
 }
 impl ResistanceOperationArchives {
     pub fn set_reader_threads(&mut self, granted: usize) {
-        self.reader_threads = granted.clamp(1, 4);
+        self.reader_threads = granted.clamp(1, 8);
         self.wave_bytes = 0;
         self.extra_pair = None;
     }
