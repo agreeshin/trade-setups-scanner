@@ -7,6 +7,7 @@ use setups_indicators::{VersionedDivergence, DivergenceFrame, DivergenceParams, 
 
 mod resistance;
 pub use resistance::{
+    ReplayAdmission, resistance_replay_page_admitted,
     ResistanceReplayCheckpoint, ResistanceReplayCursor, ResistanceReplayError, ResistanceReplayGap,
     ResistanceReplayLimits, ResistanceReplayOptions, ResistanceReplayPage, ResistanceReplayReadiness,
     ResistanceReplayStop, ResistanceReplayResident, resistance_replay_page, resistance_replay_page_resident, resistance_replay_page_owned,

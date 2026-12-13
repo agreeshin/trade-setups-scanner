@@ -194,7 +194,7 @@ pub async fn resistance_replay_page<S: OhlcSource>(
     limits: ResistanceReplayLimits,
 ) -> Result<ResistanceReplayPage, ResistanceReplayError> {
     let (from_unix, to_unix, observation_cutoff) = (options.from_unix, options.to_unix, options.observation_cutoff);
-    replay_page(options, limits, None, |detector| Ok(ResistanceReplayCheckpoint {
+    replay_page(options, limits, None, None, |detector| Ok(ResistanceReplayCheckpoint {
         version: CHECKPOINT_VERSION, from_unix, to_unix, observation_cutoff,
         cursor: ResistanceReplayCursor { next_open_unix: detector.next_open_at() },
         detector: detector.encode_checkpoint()?,
@@ -208,9 +208,20 @@ pub async fn resistance_replay_page_resident<S: OhlcSource>(
     limits: ResistanceReplayLimits,
     resident: Option<ResistanceReplayResident>,
 ) -> Result<ResistanceReplayPage<ResistanceReplayResident>, ResistanceReplayError> {
+    resistance_replay_page_admitted(options, limits, resident, None).await
+}
+
+pub type ReplayAdmission = fn(usize) -> std::pin::Pin<Box<dyn Future<Output = Box<dyn Send>> + Send>>;
+
+pub async fn resistance_replay_page_admitted<S: OhlcSource>(
+    options: ResistanceReplayOptions<'_, S>,
+    limits: ResistanceReplayLimits,
+    resident: Option<ResistanceReplayResident>,
+    admission: Option<ReplayAdmission>,
+) -> Result<ResistanceReplayPage<ResistanceReplayResident>, ResistanceReplayError> {
     let (from_unix, to_unix, observation_cutoff, detector_limits) =
         (options.from_unix, options.to_unix, options.observation_cutoff, options.detector_limits);
-    replay_page(options, limits, resident, |detector| Ok(ResistanceReplayResident {
+    replay_page(options, limits, resident, admission, |detector| Ok(ResistanceReplayResident {
         detector, from_unix, to_unix, observation_cutoff, detector_limits,
     })).await
 }
@@ -244,6 +255,7 @@ async fn replay_page<S: OhlcSource, C>(
     options: ResistanceReplayOptions<'_, S>,
     limits: ResistanceReplayLimits,
     resident: Option<ResistanceReplayResident>,
+    admission: Option<ReplayAdmission>,
     finish: impl FnOnce(ResistanceShortDetector) -> Result<C, ResistanceReplayError>,
 ) -> Result<ResistanceReplayPage<C>, ResistanceReplayError> {
     if options.from_unix >= options.to_unix {
@@ -399,6 +411,14 @@ async fn replay_page<S: OhlcSource, C>(
             } else {
                 query_to
             };
+            // Missing minutes also advance the detector. Never hold a slot across source I/O.
+            let _lease = if let Some(acquire) = admission {
+                tokio::select! {
+                    biased;
+                    _ = wait_for_cancel(options.cancel) => None,
+                    lease = acquire(((through - start) / 60) as usize) => Some(lease),
+                }
+            } else { None };
             let mut row = 0;
             stop = ResistanceReplayStop::PageLimit;
             while detector.next_open_at() < through {

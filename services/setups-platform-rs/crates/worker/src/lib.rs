@@ -365,7 +365,7 @@ pub async fn run_one<S: CandleSource>(
     run_one_prepared(pool, run, source, prepared, None).await
 }
 
-pub type ReplayAdmission = fn(usize) -> std::pin::Pin<Box<dyn Future<Output = Box<dyn Send>> + Send>>;
+pub use setups_replay::ReplayAdmission;
 
 async fn run_one_prepared<S: CandleSource>(
     pool: &PgPool,
@@ -838,7 +838,7 @@ async fn worker_loop(
         if let Some(run) = claimed {
             match run {
                 setups_db::runs::resistance::Claimed::Legacy(run)=>execute_admitted(&pool,&run,&market_url,&market_key,&stopped,admission).await,
-                setups_db::runs::resistance::Claimed::Native(run)=>{let _=resistance_replay::execute_market(&pool,&run,&market_url,&market_key,&stopped).await;}
+                setups_db::runs::resistance::Claimed::Native(run)=>{let _=resistance_replay::execute_market_admitted(&pool,&run,&market_url,&market_key,&stopped,admission).await;}
             }
             continue;
         }

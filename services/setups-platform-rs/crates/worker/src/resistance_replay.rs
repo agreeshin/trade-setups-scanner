@@ -192,6 +192,13 @@ pub async fn execute_market(
     key: &str,
     stopped: &AtomicBool,
 ) -> Result<RunOutcome, WorkerError> {
+    execute_market_admitted(pool, run, url, key, stopped, None).await
+}
+
+pub async fn execute_market_admitted(
+    pool: &PgPool, run: &Run, url: &str, key: &str, stopped: &AtomicBool,
+    admission: Option<super::ReplayAdmission>,
+) -> Result<RunOutcome, WorkerError> {
     // Cache copy precedes even catalog discovery. Ordinary manual cache keeps
     // its original proof/quality without revalidating today's source.
     let result = async {
@@ -230,7 +237,7 @@ pub async fn execute_market(
             )
             .await?;
         }
-        run_source(pool, run, &source, instrument.id, stopped).await
+        run_source(pool, run, &source, instrument.id, stopped, admission).await
     }
     .await;
     settle(pool, run, stopped, &result).await?;
@@ -272,6 +279,7 @@ pub async fn run_source<S: VerifiedSource>(
     source: &S,
     instrument_id: i64,
     stopped: &AtomicBool,
+    admission: Option<super::ReplayAdmission>,
 ) -> Result<RunOutcome, WorkerError> {
     let cutoff = target(run.to_unix);
     if cutoff > chrono::Utc::now().timestamp().div_euclid(60) * 60 {
@@ -339,7 +347,7 @@ pub async fn run_source<S: VerifiedSource>(
                 continue;
             }
             verify(source, &proof).await.map_err(WorkerError::Source)?;
-            let page = setups_replay::resistance_replay_page_resident(
+            let page = setups_replay::resistance_replay_page_admitted(
                 ResistanceReplayOptions {
                     source,
                     identity,
@@ -356,8 +364,15 @@ pub async fn run_source<S: VerifiedSource>(
                 },
                 ResistanceReplayLimits::default(),
                 resident.take(),
-            )
-            .await
+                admission,
+            );
+            tokio::pin!(page);
+            let page = loop {
+                if let Ok(result) = tokio::time::timeout(Duration::from_millis(250), &mut page).await {
+                    break result;
+                }
+                if stopped.load(Ordering::SeqCst) { cancel.cancel(); }
+            }
             .map_err(|e| WorkerError::Source(e.to_string()))?;
             if page.stop == ResistanceReplayStop::Cancelled {
                 return Ok(RunOutcome::Cancelled);

@@ -207,12 +207,13 @@ pub(super) async fn create(state: &ReplayState, body: &ReplayRequestBody) -> Res
     if !asynchronous {
         let stopped = AtomicBool::new(false);
         for run in &admitted {
-            let _ = setups_worker::resistance_replay::execute_market(
+            let _ = setups_worker::resistance_replay::execute_market_admitted(
                 &state.pool,
                 run,
                 &state.market_url,
                 &state.market_key,
                 &stopped,
+                Some(|minutes| Box::pin(crate::resources::ComputeBudget::acquire_replay_page(minutes))),
             )
             .await;
         }

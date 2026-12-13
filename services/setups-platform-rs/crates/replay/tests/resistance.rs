@@ -358,7 +358,11 @@ async fn resident_pages_match_durable_outputs_gaps_readiness_and_checkpoint_byte
     loop {
         let limits = ResistanceReplayLimits { max_minutes: 7, source_page_bars: 3, ..Default::default() };
         let durable = resistance_replay_page(options(&source, &id, saved.as_ref()), limits).await.unwrap();
-        let current = resistance_replay_page_resident(options(&source, &id, None), limits, resident.take()).await
+        let current = setups_replay::resistance_replay_page_admitted(options(&source, &id, None), limits, resident.take(),
+            Some(|minutes| {
+                assert!((1..=7).contains(&minutes));
+                Box::pin(async { Box::new(()) as Box<dyn Send> })
+            })).await
             .unwrap_or_else(|e| panic!("resident: {e}"));
         assert_eq!(current.stop, durable.stop);
         assert_eq!(current.setups, durable.setups);
@@ -375,6 +379,31 @@ async fn resident_pages_match_durable_outputs_gaps_readiness_and_checkpoint_byte
         resident = Some(current.checkpoint);
         if done { break; }
     }
+}
+
+#[tokio::test]
+async fn cancelled_admission_does_not_consume_missing_minutes() {
+    let source = ArrayOhlcSource::new(vec![]);
+    let id = identity();
+    let cancel = CancelToken::default();
+    let mut request = options(&source, &id, None);
+    request.cancel = Some(&cancel);
+    let limits = ResistanceReplayLimits { max_minutes: 7, ..Default::default() };
+    let page = setups_replay::resistance_replay_page_admitted(request, limits, None, Some(|minutes| {
+        assert_eq!(minutes, 7);
+        Box::pin(std::future::pending())
+    }));
+    tokio::pin!(page);
+    tokio::select! {
+        biased;
+        _ = &mut page => panic!("page advanced without admission"),
+        _ = std::future::ready(()) => cancel.cancel(),
+    }
+    let result = tokio::time::timeout(std::time::Duration::from_secs(1), page).await.unwrap()
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(result.stop, ResistanceReplayStop::Cancelled);
+    assert_eq!(result.processed_minutes, 0);
+    assert!(result.gaps.is_empty() && result.setups.is_empty());
 }
 
 #[tokio::test]
