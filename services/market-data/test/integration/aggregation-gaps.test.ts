@@ -47,7 +47,7 @@ describe.skipIf(!DATABASE_URL)("persisted HTF no-trade and missing gap coverage"
     const scoped = new URL(DATABASE_URL!);
     scoped.searchParams.set("options", `-c search_path=${schema}`);
     db = createDb(scoped.toString(), { max: 4, statementTimeoutMs: 5000, applicationName: "aggregation-gaps-test" });
-    const migration = await createMigrator(db).migrateToLatest();
+    const migration = await createMigrator(db, schema).migrateToLatest();
     if (migration.error) throw new Error("Gap test migrations failed", { cause: migration.error });
   });
 
@@ -93,24 +93,27 @@ describe.skipIf(!DATABASE_URL)("persisted HTF no-trade and missing gap coverage"
     return instance;
   }
 
-  it.skipIf(!process.env.HISTORY_TEST_SOCKET || !process.env.HISTORY_TEST_LOCK)("Rust history admission retries once without duplicating publication", async () => {
+  it.skipIf(!process.env.HISTORY_TEST_SOCKET || !process.env.HISTORY_TEST_LOCK)("Rust history admission publishes exactly once", async () => {
+    const measured = process.env.HISTORY_TEST_MEMORY === "measured";
     const io = historySocket(process.env.HISTORY_TEST_SOCKET!, process.env.HISTORY_TEST_LOCK!);
     const afterRead = vi.fn(async () => { await io.epoch(); });
     const w = new AggregationWorker(db, LIMITS, () => BASE + 3600, error => errors.push(error),
-      { afterRead }, new HistoryPageMemory(() => 800 << 20), new HistoryOwner(io));
+      { afterRead }, measured ? undefined : new HistoryPageMemory(() => 800 << 20), new HistoryOwner(io));
     workers.push(w);
     await insertCandles(db, instrumentId, [candle(0), candle(1)]);
     const job = await createAggregationJob(db, { instrumentId, timeframes: ["2m"],
       fromUnix: BASE, toUnix: BASE + 120, idempotencyKey: randomUUID() }, LIMITS);
     const state = () => db.selectFrom("aggregation_jobs").select(["cursor_unix", "checkpoint", "source_generation"])
       .where("id", "=", job.id).executeTakeFirstOrThrow();
-    const before = await state();
-    await w.pollOnce(1);
-    expect(await state()).toEqual(before);
-    expect(await getAggregationJob(db, job.id)).toMatchObject({ status: "queued", error: "waiting_history_memory" });
-    expect(afterRead).not.toHaveBeenCalled();
-    expect(await stored("2m")).toHaveLength(0);
-    await db.updateTable("aggregation_jobs").set({ not_before: new Date(0) }).where("id", "=", job.id).execute();
+    if (!measured) {
+      const before = await state();
+      await w.pollOnce(1);
+      expect(await state()).toEqual(before);
+      expect(await getAggregationJob(db, job.id)).toMatchObject({ status: "queued", error: "waiting_history_memory" });
+      expect(afterRead).not.toHaveBeenCalled();
+      expect(await stored("2m")).toHaveLength(0);
+      await db.updateTable("aggregation_jobs").set({ not_before: new Date(0) }).where("id", "=", job.id).execute();
+    }
     await w.pollOnce(1);
     await w.pollOnce(1);
     expect(errors).toEqual([]);

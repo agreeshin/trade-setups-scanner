@@ -506,6 +506,48 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
+    fn postgres_worker(path: &std::path::Path, socket: &std::path::Path) -> tokio::process::Command {
+        let mut cmd = tokio::process::Command::new("npm");
+        cmd.args(["test", "--", "test/integration/aggregation-gaps.test.ts", "-t", "Rust history admission"])
+            .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../market-data"))
+            .env("HISTORY_TEST_LOCK", path).env("HISTORY_TEST_SOCKET", socket)
+            .env("HISTORY_TEST_MEMORY", "model").kill_on_drop(true);
+        cmd
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[ignore = "requires disposable AGGREGATION_GAPS_TEST_DATABASE_URL, Node and util-linux flock"]
+    async fn measured_history_page_roundtrip() -> std::io::Result<()> {
+        use std::os::unix::fs::DirBuilderExt;
+        use tokio::time::{Duration, timeout};
+        assert!(std::env::var_os("AGGREGATION_GAPS_TEST_DATABASE_URL").is_some());
+        let pool = ComputeBudget::new(1, 512 << 20, u64::MAX);
+        let initial = pool.usage.lock().unwrap().history_epoch;
+        let root = std::env::temp_dir().join(format!("history-{initial:x}"));
+        std::fs::DirBuilder::new().mode(0o700).create(&root)?;
+        let _cleanup = TestDir(root.clone());
+        let path = root.join("owner");
+        let address = root.join("dispatcher.sock");
+        let owner = std::fs::File::create_new(&path)?;
+        let listener = history_listener::HistoryListener::bind(&address, owner.try_clone()?)?;
+        let stop = tokio_util::sync::CancellationToken::new();
+        let mut node = postgres_worker(&path, &address).env("HISTORY_TEST_MEMORY", "measured").spawn()?;
+        let server = tokio::spawn(listener.run(pool.clone(), stop.clone()));
+        let status = timeout(Duration::from_secs(30), node.wait()).await;
+        stop.cancel();
+        server.await.unwrap()?;
+        assert!(status??.success());
+        assert!(!address.try_exists()?);
+        owner.try_lock().unwrap();
+        let usage = pool.usage.lock().unwrap();
+        assert_ne!(usage.history_epoch, initial);
+        assert_eq!(usage.history, HistoryPage::Idle(1));
+        assert_eq!(usage.history.reserved(), 0);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
     async fn history_roundtrip(postgres: bool) -> std::io::Result<()> {
         use std::os::unix::fs::DirBuilderExt;
         use std::time::Duration;
@@ -521,10 +563,7 @@ mod tests {
         let listener = tokio::net::UnixListener::bind(&address)?;
         let slots = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
         let mut command = if postgres {
-            let mut cmd = tokio::process::Command::new("npm");
-            cmd.args(["test", "--", "test/integration/aggregation-gaps.test.ts", "-t", "Rust history admission"])
-                .env("HISTORY_TEST_LOCK", &path).env("HISTORY_TEST_SOCKET", &address);
-            cmd
+            postgres_worker(&path, &address)
         } else {
             let mut cmd = tokio::process::Command::new("node");
             cmd.args(["--import", "tsx", "test/history-roundtrip.mjs"]).arg(&path).arg(&address);
