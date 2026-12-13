@@ -260,6 +260,67 @@ fn continuous_materialization_preserves_spike_drop_signals() {
     assert_eq!(replay.instruments[0].setups, expected);
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "run alone in release mode: process CPU includes all test threads"]
+fn spike_pair_long_history() {
+    fn ticks() -> u64 {
+        let stat = std::fs::read_to_string("/proc/self/stat").unwrap();
+        let mut fields = stat.rsplit_once(')').unwrap().1.split_whitespace().skip(11);
+        let mut next = || fields.next().unwrap().parse::<u64>().unwrap();
+        next() + next()
+    }
+    let hz = std::process::Command::new("getconf").arg("CLK_TCK").output().unwrap();
+    let hz: f64 = std::str::from_utf8(&hz.stdout).unwrap().trim().parse().unwrap();
+    let (drop_spec, drop_data, _) = drop_fixture();
+    for (mut spec, mut data) in [(request(), snapshot(1500)), (drop_spec, drop_data)] {
+        let source = data.instruments.pop().unwrap();
+        spec.instruments.clear();
+        spec.to_unix = minute(30 * 1440);
+        spec.max_trials = 1;
+        for i in 0..4 {
+            let mut row = source.clone();
+            row.instrument.symbol = format!("LONG{i}USDT");
+            for j in 1500..30 * 1440 {
+                let mut bar = source.detector_bars[0].clone();
+                let mut candle = source.candles[0].clone();
+                bar.open_time_unix = minute(j);
+                candle.open_time_unix = minute(j);
+                row.detector_bars.push(bar);
+                row.candles.push(candle);
+            }
+            spec.instruments.push(row.instrument.clone());
+            data.instruments.push(row);
+        }
+        let limits = StudyLimits { cpu_threads: 1, batch_size: 1, ..Default::default() };
+        let cancel = CancelToken::new();
+        let mut reference = None;
+        for pair in [false, true, true, false, false, true] {
+            let requests = std::sync::atomic::AtomicUsize::new(0);
+            let cpu = ticks();
+            let start = std::time::Instant::now();
+            let exit = search_continuous_budgeted(
+                &spec, &data, context(&spec), &limits,
+                ContinuousSearchControl {
+                    cancel: &cancel, pause: &cancel, remaining_budget: std::time::Duration::from_secs(30),
+                    resume_checkpoint: None, max_checkpoint_bytes: 4 << 20,
+                },
+                &|_| {
+                    requests.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    pair.then(|| Box::new(()) as Box<dyn Send>)
+                }, |_| {}, |_, _| Ok(CheckpointAction::Continue),
+            ).unwrap();
+            let wall = start.elapsed().as_secs_f64();
+            let cores = (ticks() - cpu) as f64 / hz / wall;
+            let ContinuousSearchExit::Completed(mut outcome) = exit else { panic!("suspended") };
+            assert_eq!(requests.into_inner(), if pair { 2 } else { 3 });
+            outcome.progress.elapsed_seconds = 0.0;
+            assert_eq!(reference.get_or_insert_with(|| outcome.clone()), &outcome);
+            eprintln!("{} pair={pair} wall={wall:.4}s cores={cores:.2}", spec.algorithm_id);
+        }
+    }
+}
+
 #[test]
 fn spike_scope_preserves_order_and_shares_candidate_limits() {
     let (drop_spec, drop_data, _) = drop_fixture();
