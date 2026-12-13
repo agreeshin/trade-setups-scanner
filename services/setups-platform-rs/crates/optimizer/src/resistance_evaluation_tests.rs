@@ -207,6 +207,61 @@ fn manual_packet_demand_checks_full_window_before_reserving_cpu() {
 }
 
 #[test]
+#[ignore = "full-window archive replay and output boundary probe"]
+fn manual_full_window_asymmetric_signal_budget() {
+    let mut input = input();
+    let mut opts = options(ResistanceBootstrap::IndependentReplay { emission_floor: 2820 });
+    opts.to_unix = opts.from_unix + 22_740 * 60;
+    let end = (opts.to_unix - 1) / 60;
+    let data = &mut input.instruments[0];
+    data.source.through_unix = end * 60;
+    data.source.observation_cutoff = end * 60;
+    let mut other = data.clone();
+    other.source.instrument_id += 1;
+    other.source.instrument.symbol.push('2');
+    other.bars.truncate(47);
+    data.bars.extend((52..end).map(|i| bar(i, 100, 100, 100)));
+    input.instruments.push(other);
+    let mut plan = plan();
+    plan.search = serde_json::from_value(json!({"cooldownMinutes":[0,5,15]})).unwrap();
+    plan.base.require_divergence = false;
+    plan.base.min_score = 1;
+    let mut store = ResistanceOperationArchives::new(&std::env::temp_dir(), Default::default()).unwrap();
+    for cooldown in [0, 5, 15] {
+        let mut params = plan.base.clone();
+        params.cooldown_minutes = cooldown;
+        let batch = [ResistanceBatchCandidate { id: "window".into(), params }];
+        let mut run = |max_output_bytes| {
+            let mut account = OutputBudgetAccounting::default();
+            let result = evaluate_resistance_batch_with_output_budget_impl(
+                &input, &plan, &batch, &opts,
+                &ResistanceBatchLimits { max_output_bytes, ..Default::default() },
+                &CancelToken::new(), Some(ResistanceBatchStorage::Archived(&mut store)),
+                SetupReservation::Manual, Some(&mut account), &mut |_| {},
+            );
+            (result, account)
+        };
+        let (reference, account) = run(ResistanceBatchLimits::default().max_output_bytes);
+        let reference = reference.unwrap();
+        let rows = &reference.candidates[0].instruments;
+        assert!(rows[0].setups.len() > rows[1].setups.len());
+        let required = reference.reserved_output_bytes;
+        assert_eq!(required, account.fixed_overhead_bytes + account.accepted_setup_heap_bytes
+            + account.reserved_setup_slots * size_of::<ResistanceShortSetup>());
+        eprintln!("cooldown={cooldown} counts={:?} fixed={} total={required}",
+            rows.iter().map(|r| r.setups.len()).collect::<Vec<_>>(), account.fixed_overhead_bytes);
+        let exact = run(required).0.unwrap();
+        assert_eq!(exact.progress.core_steps, 0);
+        assert_eq!(serde_json::to_vec(&reference.candidates).unwrap(), serde_json::to_vec(&exact.candidates).unwrap());
+        let minimum = account.fixed_overhead_bytes + account.accepted_setup_heap_bytes
+            + reference.progress.setups * size_of::<ResistanceShortSetup>();
+        assert!(matches!(run(minimum - 1).0, Err(ResistanceEvaluationError::ResourceLimit { resource: "output_bytes", .. })));
+        assert_eq!(store.stats().core_steps, 2 * end as u64);
+    }
+    store.close().unwrap();
+}
+
+#[test]
 fn long_archive_pair_respects_cooldown_and_serial_output() {
     let mut input = input();
     let data = &mut input.instruments[0];
