@@ -169,7 +169,9 @@ describe.skipIf(!TEST_DATABASE_URL)("independent fresh collector", () => {
     const transactions = vi.spyOn(db, "transaction");
     try {
       for (const row of rows) expect(fresh.enqueue(row.symbol, candle(9))).toBe(true);
+      expect(fresh.canRunHistory()).toBe(false);
       await fresh.idle();
+      expect(fresh.canRunHistory()).toBe(true);
       expect(transactions).toHaveBeenCalledTimes(13);
       expect(await db.selectFrom("candles").where("instrument_id", "in", ids).select("instrument_id").execute()).toHaveLength(819);
       expect(await db.selectFrom("candle_insert_journal").where("instrument_id", "in", ids).select("instrument_id").execute()).toHaveLength(819);

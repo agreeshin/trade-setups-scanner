@@ -15,6 +15,7 @@ export interface GapRepairDeps {
   db: Kysely<MarketDataDB>;
   client: BybitClient;
   signal?: AbortSignal;
+  canRunHistory?: () => boolean;
 }
 
 export async function createGapRepairJobs(db: Kysely<MarketDataDB>, instrumentIds: number[]): Promise<number[]> {
@@ -70,7 +71,7 @@ export async function listGapRepairJobs(db: Kysely<MarketDataDB>, limit: number)
 export async function drainGapRepairs(deps: GapRepairDeps, budgetMs = 25_000): Promise<number> {
   const deadline = Date.now() + budgetMs;
   let processed = 0;
-  while (Date.now() < deadline && !deps.signal?.aborted) {
+  while (Date.now() < deadline && !deps.signal?.aborted && deps.canRunHistory?.() !== false) {
     const worked = await processOneGapRepair(deps);
     if (!worked) break;
     processed += 1;
@@ -128,7 +129,7 @@ async function processOneGapRepair(deps: GapRepairDeps): Promise<boolean | "wait
 
     for (const gap of pending) {
       deps.signal?.throwIfAborted();
-      if (budget <= 0) {
+      if (budget <= 0 || deps.canRunHistory?.() === false) {
         exhausted = true;
         break;
       }

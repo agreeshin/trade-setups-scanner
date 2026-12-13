@@ -25,7 +25,7 @@ export interface IngestRuntimeOptions {
   chartLive?: ChartLiveHub;
   onEvent?: (event: string, detail: string) => void;
 }
-export interface IngestRuntime { stop(): Promise<void>; freshDiagnostics(): ReturnType<FreshCollector["diagnostics"]> }
+export interface IngestRuntime { stop(): Promise<void>; canRunHistory(): boolean }
 
 export async function startIngestRuntime(options: IngestRuntimeOptions): Promise<IngestRuntime> {
   const clock = options.clock ?? new RealClock();
@@ -35,6 +35,7 @@ export async function startIngestRuntime(options: IngestRuntimeOptions): Promise
   const log = options.onEvent ?? ((event: string, detail: string) => console.info(event, detail));
   const error = (event: string, value: unknown) => log(event, (value instanceof Error ? value.message : String(value)).slice(0, 200));
   const fresh = new FreshCollector(options.db, client, clock, options.fresh, log, undefined, options.chartLive);
+  const canRunHistory = () => fresh.canRunHistory();
   // One runtime owns the service's historical queue. Do not multiply drains:
   // legacy backfill claims are not atomic across independent worker processes.
   await options.db.updateTable("backfill_jobs").set({ status: "queued" }).where("status", "=", "running").execute();
@@ -43,8 +44,9 @@ export async function startIngestRuntime(options: IngestRuntimeOptions): Promise
   const startHistory = () => {
     if (history || lifetime.signal.aborted) return;
     history = (async () => {
-      await drainBackfills({ db: options.db, client, signal: lifetime.signal });
-      if (!lifetime.signal.aborted) await drainGapRepairs({ db: options.db, client, signal: lifetime.signal });
+      const deps = { db: options.db, client, signal: lifetime.signal, canRunHistory };
+      await drainBackfills(deps);
+      if (!lifetime.signal.aborted) await drainGapRepairs(deps);
     })().catch((value: unknown) => { if (!lifetime.signal.aborted) error("history_drain_failed", value); })
       .finally(() => { history = undefined; });
   };
@@ -63,7 +65,7 @@ export async function startIngestRuntime(options: IngestRuntimeOptions): Promise
   const timer = setInterval(() => { void tick(); }, options.collectionIntervalMs ?? 30_000);
   void tick();
   log("ingest_started", "independent WS/fresh and serial historical lanes");
-  return { freshDiagnostics:()=>fresh.diagnostics(), stop: async () => {
+  return { canRunHistory, stop: async () => {
     clearInterval(timer); lifetime.abort(); client.close();
     await fresh.stop(); await pulse; await history;
     log("ingest_stopped", "requests, sockets and workers drained");

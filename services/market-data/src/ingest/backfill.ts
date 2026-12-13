@@ -171,6 +171,7 @@ export interface BackfillWorkerDeps {
   db: Kysely<MarketDataDB>;
   client: BybitClient;
   chunkMinutes?: number;
+  canRunHistory?: () => boolean;
   signal?: AbortSignal;
 }
 
@@ -249,11 +250,14 @@ export async function runBackfillJobOnce(deps: BackfillWorkerDeps): Promise<bool
     return true;
   }
 
-  await db
+  if (deps.canRunHistory?.() === false) return false;
+  const claimed = await db
     .updateTable("backfill_jobs")
     .set({ status: "running", updated_at: new Date() })
     .where("id", "=", job.id)
-    .execute();
+    .where("status", "=", "queued")
+    .executeTakeFirst();
+  if (!claimed.numUpdatedRows) return false;
 
   const instrument = await db
     .selectFrom("instruments")
@@ -272,9 +276,11 @@ export async function runBackfillJobOnce(deps: BackfillWorkerDeps): Promise<bool
   let chunkFailures = 0;
   let earliestPendingMs: number | null = null;
 
+  const requeue = () => db.updateTable("backfill_jobs").set({ status: "queued", updated_at: new Date() })
+    .where("id", "=", job.id).where("status", "=", "running").execute();
   while (cursorMs <= endMs) {
-    if (deps.signal?.aborted) {
-      await db.updateTable("backfill_jobs").set({ status: "queued", updated_at: new Date() }).where("id", "=", job.id).execute();
+    if (deps.signal?.aborted || deps.canRunHistory?.() === false) {
+      await requeue();
       return false;
     }
     const fresh = await db
@@ -339,7 +345,7 @@ export async function runBackfillJobOnce(deps: BackfillWorkerDeps): Promise<bool
         .execute();
     } catch (error) {
       if (deps.signal?.aborted) {
-        await db.updateTable("backfill_jobs").set({ status: "queued", updated_at: new Date() }).where("id", "=", job.id).execute();
+        await requeue();
         return false;
       }
       chunkFailures += 1;

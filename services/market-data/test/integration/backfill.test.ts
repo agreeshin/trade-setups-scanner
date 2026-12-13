@@ -170,6 +170,28 @@ describe.skipIf(!TEST_DATABASE_URL)("backfill jobs", () => {
       .toMatchObject({ reason: { resource: "database_bytes" } });
   });
 
+  it("yields to fresh writes between chunks and resumes without fetching the committed prefix", async () => {
+    const transport = fullHistoryTransport();
+    const client = makeClient(transport, new FakeClock(T0 + DAY));
+    const request = { instrumentId, fromTs: minute(0), toTs: minute(3), requestedBy: "client-a" };
+    const id = await requestBackfill(db, request);
+    const deps = { db, client, chunkMinutes: 2, canRunHistory: () => transport.calls.length === 0 };
+    const job = () => db.selectFrom("backfill_jobs").where("id", "=", id).selectAll().executeTakeFirstOrThrow();
+    expect(await runBackfillJobOnce(deps)).toBe(false);
+    expect(await job()).toMatchObject({ status: "queued", checkpoint_ts: minute(1) });
+    expect(await runBackfillJobOnce(deps)).toBe(false);
+    expect(transport.calls).toHaveLength(1);
+    expect(await runBackfillJobOnce({ ...deps, canRunHistory: () => true })).toBe(true);
+    expect(await job()).toMatchObject({ status: "done", checkpoint_ts: minute(3) });
+    expect(Number(new URL(transport.calls[1]!).searchParams.get("start"))).toBe(minute(2).getTime());
+    const next = await requestBackfill(db, { ...request, fromTs: minute(4), toTs: minute(5) });
+    await cancelBackfillRequest(db, next, request.requestedBy);
+    expect(await runBackfillJobOnce(deps)).toBe(true);
+    expect(await db.selectFrom("backfill_jobs").where("id", "=", next).select("status").executeTakeFirstOrThrow())
+      .toEqual({ status: "cancelled" });
+    expect(transport.calls).toHaveLength(2);
+  });
+
   it("fills candles across chunks with checkpoints and completes", async () => {
     const clock = new FakeClock(T0 + 3 * DAY + MINUTE);
     const transport = fullHistoryTransport();

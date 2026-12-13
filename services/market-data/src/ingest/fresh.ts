@@ -206,6 +206,11 @@ export class FreshCollector {
     } finally { for (const write of batch) this.release(write); this.summary(); }
   }
 
+  canRunHistory(): boolean {
+    const { oldestAgeMs, queued, bufferedBytes } = this.diagnostics();
+    return oldestAgeMs < 1000 && queued < this.options.batchMaxRows && bufferedBytes < this.options.maxBufferedBytes / 2;
+  }
+
   diagnostics() {
     return { ...this.counters, pending: this.pending.size, queued: this.writes.length,
       inFlight: this.pending.size - this.writes.length, bufferedBytes: this.bufferedBytes,

@@ -128,6 +128,8 @@ describe.skipIf(!TEST_DATABASE_URL)("gap verification and repair", () => {
     const clock = new FakeClock(T0 + 10 * MINUTE + 5000);
     const { transport, requests } = recordingTransport((ms) => ms < minute(7).getTime() || ms === minute(9).getTime());
     const [jobId] = await createGapRepairJobs(db, [instrumentId]);
+    expect(await drainGapRepairs({ db, client: makeClient(transport, clock), canRunHistory: () => false })).toBe(0);
+    expect(requests).toHaveLength(0);
     expect(await drainGapRepairs({ db, client: makeClient(transport, clock) })).toBe(1);
     expect(requests).toHaveLength(2);
     expect(await verificationRanges()).toEqual([[minute(7).getTime(), minute(7).getTime(), "repair"]]);
