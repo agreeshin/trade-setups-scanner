@@ -446,20 +446,24 @@ async fn private_native_manual_terminal_pause_resume_budget_stop_race_and_archiv
 async fn native_manual_four_reader_lease_preserves_checkpoint() {
     let mut reference = None;
     for (threads, mib, expected) in [(1, 128, 0), (2, 256, 2), (4, 128, 2), (4, 256, 4)] {
-        let checkpoints = reader_checkpoints(threads, mib, expected, 3).await;
+        let checkpoints = reader_checkpoints(threads, mib, &[expected], 3, 4).await;
         assert_eq!(reference.get_or_insert_with(|| checkpoints.clone()), &checkpoints);
     }
 }
 
+const MIXED_PROFILES: &[(usize, usize, &[usize])] = &[
+    (1, 128, &[0]), (4, 128, &[2]), (4, 256, &[4]), (8, 512, &[4, 8]),
+];
+
 async fn check_reader_parity(mut reference: Option<serde_json::Value>) -> serde_json::Value {
-    for (threads, mib, expected) in [(1, 128, 0), (4, 128, 2), (4, 256, 4)] {
-        let wire = reader_checkpoints(threads, mib, expected, 1).await.pop().unwrap();
+    for &(threads, mib, expected) in MIXED_PROFILES {
+        let wire = reader_checkpoints(threads, mib, expected, 1, 8).await.pop().unwrap();
         assert_eq!(reference.get_or_insert_with(|| wire.clone()), &wire);
     }
     reference.unwrap()
 }
 
-async fn reader_checkpoints(threads: usize, mib: usize, expected: usize, count: u64) -> Vec<serde_json::Value> {
+async fn reader_checkpoints(threads: usize, mib: usize, expected: &[usize], count: u64, instruments: i64) -> Vec<serde_json::Value> {
     let mut prepared = uncommitted_fixture();
     assert_eq!(prepared.spec.packet_size, 1);
     // The final trial returns Finished rather than a resumable checkpoint.
@@ -471,7 +475,7 @@ async fn reader_checkpoints(threads: usize, mib: usize, expected: usize, count: 
     prepared.cpu_threads = threads;
     prepared.max_wave_bytes = mib << 20;
     let input = Arc::get_mut(&mut prepared.input).unwrap();
-    for i in 1..4 {
+    for i in 1..instruments {
         let mut row = input.instruments[0].clone();
         row.source.instrument_id += i;
         row.source.instrument.symbol.push_str(&i.to_string());
@@ -482,7 +486,9 @@ async fn reader_checkpoints(threads: usize, mib: usize, expected: usize, count: 
     for sequence in 1..=count {
         prepared.confirm(Ok("running".into())).unwrap();
         prepared.run_packet(Arc::new(core::CancelToken::new()), watch::channel(Default::default()).0).await.unwrap();
-        assert_eq!(prepared.archive_stats().widest_wave, expected);
+        let width = prepared.archive_stats().widest_wave;
+        assert!(expected.contains(&width), "expected {expected:?}, got {width}");
+        if threads == 8 { eprintln!("SHORT adaptive width: {width}"); }
         let State::AwaitingAck(pending) = &prepared.state else { panic!("missing checkpoint") };
         assert_eq!(pending.sequence, sequence);
         assert_eq!(prepared.progress().native.committed_trials, sequence as usize);
@@ -532,7 +538,7 @@ async fn mixed_manual_history_checkpoint_parity() -> std::io::Result<()> {
                 let before = pool.history_releases();
                 check_reader_parity(Some(baseline.clone())).await;
                 if pool.history_releases() > before { confirmed = completed; }
-                completed += 3;
+                completed += MIXED_PROFILES.len();
             }
             eprintln!("History releases: {}, SHORT packets between releases: at least {confirmed}", pool.history_releases());
             assert!(confirmed > 0);
