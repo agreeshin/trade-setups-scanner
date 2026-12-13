@@ -166,6 +166,26 @@ impl Drop for DropProbe {
 }
 
 #[tokio::test]
+async fn native_initial_slot_respects_shared_memory_and_shutdown_before_checkpoint() {
+    let limits = core::ResistanceStudyLimits::default();
+    let bytes = (limits.max_retained_bytes + limits.max_checkpoint_bytes) as u64 + (4 << 20);
+    let budget = crate::resources::ComputeBudget::new(0, 0, bytes);
+    let cancel = CancellationToken::new();
+    let shutdown = CancellationToken::new();
+    let acquire = || search_slot(&budget, &limits, SearchWork::Initial { threads: 8 }, &cancel, &shutdown, 0);
+    let lease = acquire().await.unwrap();
+    assert_eq!(lease.threads(), 1);
+    assert!(budget.try_acquire(1, 1, 0).is_none());
+    let waiting = acquire();
+    tokio::pin!(waiting);
+    assert!(tokio::time::timeout(Duration::from_millis(10), &mut waiting).await.is_err());
+    shutdown.cancel();
+    assert_eq!(waiting.await.err().unwrap().code, "chain_suspended");
+    drop(lease);
+    assert!(budget.try_acquire(1, bytes, 0).is_some());
+}
+
+#[tokio::test]
 async fn native_search_slot_shares_manual_budget_and_releases_before_persistence() {
     use crate::resources::ComputeBudget;
     let mut limits = core::ResistanceStudyLimits::default();
@@ -178,7 +198,7 @@ async fn native_search_slot_shares_manual_budget_and_releases_before_persistence
     for stop in [true, false] {
         let cancel = CancellationToken::new();
         let shutdown = CancellationToken::new();
-        let slot = search_slot(&budget, &limits, &cancel, &shutdown, 0);
+        let slot = search_slot(&budget, &limits, SearchWork::Packet, &cancel, &shutdown, 0);
         tokio::pin!(slot);
         assert!(tokio::time::timeout(Duration::from_millis(10), &mut slot).await.is_err());
         if stop { cancel.cancel(); } else { shutdown.cancel(); }
@@ -188,7 +208,7 @@ async fn native_search_slot_shares_manual_budget_and_releases_before_persistence
     drop(manual);
     let cancel = CancellationToken::new();
     let shutdown = CancellationToken::new();
-    let lease = search_slot(&budget, &limits, &cancel, &shutdown, 0).await.unwrap();
+    let lease = search_slot(&budget, &limits, SearchWork::Packet, &cancel, &shutdown, 0).await.unwrap();
     let probe = budget.clone();
     cpu(&cancel, move |_| {
         let _lease = lease;

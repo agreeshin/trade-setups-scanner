@@ -211,24 +211,32 @@ async fn cpu<T: Send + 'static>(
     result
 }
 
+enum SearchWork {
+    Initial { threads: usize },
+    Packet,
+}
+
 async fn search_slot(
     budget: &Arc<crate::resources::ComputeBudget>,
     limits: &core::ResistanceStudyLimits,
+    work: SearchWork,
     cancel: &CancellationToken,
     shutdown: &CancellationToken,
     deadline_ms: i64,
 ) -> Result<crate::resources::ComputeLease, JobError> {
-    // The frozen input is resident. Only the serial packet's incremental
-    // allocations compete with Manual; expired resumes still need to finalize.
+    // Frozen rows are resident. Initial validation needs no detector output.
     let detector = &limits.research.detector;
-    let shared = limits.max_retained_bytes as u64 + limits.max_checkpoint_bytes as u64
-        + detector.max_output_bytes as u64;
+    let shared = limits.max_retained_bytes as u64 + limits.max_checkpoint_bytes as u64;
+    let (threads, shared, scratch) = match work {
+        SearchWork::Initial { threads } => (threads, shared, 4 << 20),
+        SearchWork::Packet => (1, shared + detector.max_output_bytes as u64, detector.max_working_bytes as u64),
+    };
     let wait_ms = deadline_ms.saturating_sub(chrono::Utc::now().timestamp_millis()).max(2000);
     tokio::select! {
         biased;
         _ = cancel.cancelled() => Err(interrupted()),
         _ = shutdown.cancelled() => Err(suspended()),
-        lease = budget.acquire_packet(1, shared, detector.max_working_bytes as u64) => Ok(lease),
+        lease = budget.acquire_packet(threads, shared, scratch) => Ok(lease),
         _ = tokio::time::sleep(Duration::from_millis(wait_ms as u64)) =>
             Err(JobError::new("resource_limit", "No CPU or memory available for continuous SHORT packet")),
     }
@@ -428,15 +436,21 @@ async fn run_with_handoff_policy(
         change_phase(pool, job, "searching", persistence).await?;
         let mut checkpoint = state.checkpoint.take();
         if checkpoint.is_none() {
+            let threads = config.optimizer.cpu_threads.min(input.instruments.len()).max(1);
+            let lease = search_slot(
+                crate::resources::ComputeBudget::process(), &limits.study, SearchWork::Initial { threads },
+                cancel, shutdown, spec.deadline_unix_ms,
+            ).await?;
             let cpu_spec = spec.clone();
             let cpu_input = input.clone();
             let bytes = cpu(cancel, move |token| {
-                core::ResistanceStudyCheckpoint::initial_with_policy(
+                core::ResistanceStudyCheckpoint::initial_with_threads(
                     &cpu_spec,
                     &cpu_input,
                     &limits.study,
                     &token,
                     policy,
+                    lease.threads(),
                 )
                 .map_err(engine)?
                 .encode(&limits.study)
@@ -463,7 +477,7 @@ async fn run_with_handoff_policy(
         loop {
             check_shutdown(shutdown)?;
             let lease = search_slot(
-                crate::resources::ComputeBudget::process(), &limits.study, cancel, shutdown,
+                crate::resources::ComputeBudget::process(), &limits.study, SearchWork::Packet, cancel, shutdown,
                 spec.deadline_unix_ms,
             ).await?;
             let cpu_spec = spec.clone();
