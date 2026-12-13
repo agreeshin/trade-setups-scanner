@@ -470,6 +470,52 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn history_start_race_and_live_worker_recovery_after_dispatcher_restart() {
+        use std::fs::File;
+        let pool = ComputeBudget::new(1, 512 << 20, u64::MAX);
+        let initial = pool.usage.lock().unwrap().history_epoch;
+        let path = std::env::temp_dir().join(format!("history-{initial:x}"));
+        let owner = File::create_new(&path).unwrap();
+        let first = File::open(&path).unwrap();
+        let second = File::open(&path).unwrap();
+
+        // A lost rotation reply is not permission to start. Read back the
+        // current epoch and request a fresh one before taking the worker lock.
+        pool.rotate_history(initial, &owner).unwrap().unwrap();
+        assert!(pool.rotate_history(initial, &owner).unwrap().is_none());
+        let observed = pool.usage.lock().unwrap().history_epoch;
+        let stale = pool.rotate_history(observed, &owner).unwrap().unwrap();
+        let winner = pool.rotate_history(stale, &owner).unwrap().unwrap();
+        first.try_lock().unwrap();
+        assert!(matches!(second.try_lock(), Err(std::fs::TryLockError::WouldBlock)));
+        assert!(!pool.sync_history(stale, 0, None));
+        assert!(!pool.reserve_history(stale, 1, 1, || Some(820 << 20)));
+        first.unlock().unwrap();
+
+        second.try_lock().unwrap();
+        assert!(pool.rotate_history(winner, &owner).unwrap().is_none());
+        assert!(pool.sync_history(winner, 0, None));
+        assert!(pool.sync_history(winner, 0, None));
+        assert!(pool.reserve_history(winner, 1, 16 << 20, || Some(820 << 20)));
+        drop(pool);
+
+        // A surviving worker must reconcile, not wait for rotation while
+        // holding the very lock required by the dispatcher for rotation.
+        let restarted = ComputeBudget::new(1, 512 << 20, u64::MAX);
+        let fresh = restarted.usage.lock().unwrap().history_epoch;
+        assert!(restarted.rotate_history(fresh, &owner).unwrap().is_none());
+        assert!(!restarted.sync_history(winner, 0, None));
+        assert_eq!(restarted.usage.lock().unwrap().history.reserved(), HISTORY_PAGE_MAX);
+        assert!(restarted.sync_history(fresh, 1, Some(16 << 20)));
+        assert!(!restarted.release_history(winner, 1));
+        assert_eq!(restarted.usage.lock().unwrap().history.reserved(), 16 << 20);
+        assert!(restarted.release_history(fresh, 1));
+        second.unlock().unwrap();
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     #[ignore = "requires util-linux flock and Node"]
     fn crashed_history_worker_must_lose_lock_before_epoch_changes() {
         use std::io::Read;
