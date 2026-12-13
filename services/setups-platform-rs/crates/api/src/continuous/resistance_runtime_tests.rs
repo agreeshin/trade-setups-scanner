@@ -262,14 +262,16 @@ async fn native_cpu_worker_error_drops_resources_before_returning() {
 
 #[tokio::test]
 async fn native_cpu_late_cancel_joins_worker_and_drops_late_success() {
+    let budget = crate::resources::ComputeBudget::new(0, 0, 800);
     let cancel = CancellationToken::new();
     let drops = Arc::new(AtomicUsize::new(0));
     let owned = drops.clone();
     let (started, worker_started) = tokio::sync::oneshot::channel();
     let worker = tokio::spawn({
         let cancel = cancel.clone();
+        let budget = budget.clone();
         async move {
-            cpu(&cancel, move |token| {
+            post_cpu(&budget, 800, Duration::from_secs(30), &cancel, &CancellationToken::new(), move |token| {
                 started.send(()).unwrap();
                 while !token.is_cancelled() {
                     std::thread::sleep(Duration::from_millis(1));
@@ -280,6 +282,7 @@ async fn native_cpu_late_cancel_joins_worker_and_drops_late_success() {
         }
     });
     worker_started.await.unwrap();
+    assert!(budget.try_acquire(1, 1, 0).is_none());
     cancel.cancel();
     let error = tokio::time::timeout(Duration::from_secs(5), worker)
         .await
@@ -287,6 +290,7 @@ async fn native_cpu_late_cancel_joins_worker_and_drops_late_success() {
         .unwrap()
         .unwrap_err();
     assert_eq!(error.code, "chain_interrupted");
+    assert!(budget.try_acquire(1, 800, 0).is_some());
     assert_eq!(drops.load(Ordering::SeqCst), 1, "late successful value must be dropped after join");
 }
 
@@ -815,6 +819,8 @@ async fn native_continuous_search_replay_analytics_gate_resume_preserves_origina
                     let error = run_admitted_chain(&pool, &job, admitted(&job), "http://127.0.0.1:1", "unused", &config, &cancel, &shutdown).await.unwrap_err();
                     assert_eq!(error.code, "continuous_native_incompatible");
                     assert!(error.message.contains("saved setup set differs"));
+                    let failed = recovery::load(&pool, &job, &identity).await.unwrap();
+                    assert!(failed.replay_committed && failed.gate.is_none());
                     sqlx::query("update replay_runs set setups=$2 where continuous_generation_id=$1").bind(job.generation_id).bind(original).execute(&pool).await.unwrap();
                 },
                 "native_gate" => assert!(state.gate.as_ref().unwrap().accepted),

@@ -704,7 +704,9 @@ async fn run_with_handoff_policy(
             limits.study.research.detector.max_working_bytes
                 .saturating_add(limits.study.research.detector.max_output_bytes).saturating_mul(2)))
         .min(limits.max_working_bytes.saturating_sub(limits.study.research.detector.max_output_bytes) / 2);
-    let (analysis, original) = cpu(cancel, move |token| {
+    let (analysis, original) = post_cpu(
+        crate::resources::ComputeBudget::process(), limits.max_working_bytes,
+        Duration::from_secs(30), cancel, shutdown, move |token| {
         let replay = core::ResistanceWinnerReplay::decode(&bytes, &digest, &limits, &token)
             .map_err(engine)?;
         let rows = stored["instruments"]
@@ -723,6 +725,7 @@ async fn run_with_handoff_policy(
             }
         }
         drop(stored);
+        drop(bytes);
         let (analysis, original) = core::analyze_resistance_winner_with_original(
             &cpu_spec,
             &cpu_outcome,
