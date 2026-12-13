@@ -353,13 +353,14 @@ impl Prepared {
         let mut wave = limits.research.detector;
         let scratch = wave.max_working_bytes;
         wave.max_working_bytes = self.max_wave_bytes.min(scratch.saturating_mul(self.cpu_threads));
-        let lease = tokio::time::timeout(
+        let shared = limits.max_retained_bytes as u64 + limits.max_checkpoint_bytes as u64;
+        let mut lease = tokio::time::timeout(
             std::time::Duration::from_secs(2),
             crate::resources::ComputeBudget::process().acquire_packet(
                 self.cpu_threads.min(self.archives.as_ref().map_or(1, |archives| {
                     archives.reader_demand(&self.input, &self.spec.options, &wave)
                 })),
-                limits.max_retained_bytes as u64 + limits.max_checkpoint_bytes as u64,
+                shared,
                 scratch as u64,
             ),
         ).await.map_err(|_| JobError::new(
@@ -370,7 +371,8 @@ impl Prepared {
             .archives
             .take()
             .ok_or_else(|| invalid("native operation archive released; resume through prepare"))?;
-        archives.set_reader_budget(lease.threads(), wave.max_working_bytes.min(scratch.saturating_mul(lease.threads())));
+        let wave_bytes = lease.trim_manual_wave(shared, scratch as u64, wave.max_working_bytes as u64);
+        archives.set_reader_budget(lease.threads(), wave_bytes as usize);
         let State::Ready(resume) = std::mem::replace(&mut self.state, State::Running) else {
             unreachable!()
         };

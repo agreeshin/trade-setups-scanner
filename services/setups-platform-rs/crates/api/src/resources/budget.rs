@@ -173,6 +173,29 @@ impl ComputeLease {
         self.threads
     }
 
+    /// Trim unused capacity before starting work, never after marking pages resident.
+    pub(crate) fn trim_manual_wave(&mut self, shared: u64, scratch: u64, ceiling: u64) -> u64 {
+        assert_eq!(self.pending, self.bytes);
+        assert_eq!(self.bytes, shared + scratch * self.threads as u64);
+        assert!(ceiling >= scratch);
+        // Archived execution only supports widths 1, 2 and 4.
+        let threads = if self.threads == 3 { 2 } else { self.threads };
+        let wave = ceiling.min(scratch * threads as u64);
+        let bytes = shared + wave;
+        if threads != self.threads || bytes != self.bytes {
+            let mut usage = self.owner.usage.lock().expect("compute budget poisoned");
+            usage.threads -= self.threads - threads;
+            usage.bytes -= self.bytes - bytes;
+            usage.pending -= self.pending - bytes;
+            self.threads = threads;
+            self.bytes = bytes;
+            self.pending = bytes;
+            drop(usage);
+            self.owner.released.notify_waiters();
+        }
+        wave
+    }
+
     /// Only for pages already populated and retained until this lease ends.
     /// Scratch space that may be freed and reallocated must stay pending.
     pub fn mark_resident(&mut self, additional: u64) {
@@ -208,6 +231,24 @@ mod tests {
         HostCapacity {
             cpu_threads: 8,
             available_bytes: Some(free),
+        }
+    }
+
+    #[test]
+    fn manual_wave_returns_excess_before_packet_completion() {
+        for (requested, actual) in [(1, 1), (2, 2), (3, 2), (4, 4)] {
+            let pool = ComputeBudget::new(1, 0, 536 << 20);
+            let sample = || capacity(536 << 20);
+            let mut manual = pool.acquire_with(requested, 24 << 20, 128 << 20, sample).unwrap();
+            let wave = manual.trim_manual_wave(24 << 20, 128 << 20, 256 << 20);
+            assert_eq!(manual.threads(), actual);
+            assert_eq!(wave, if actual == 1 { 128 << 20 } else { 256 << 20 });
+            let other = pool.acquire_with(7, (512 << 20) - wave, 0, sample).unwrap();
+            assert_eq!(other.threads(), 7 - actual);
+            assert!(pool.acquire_with(1, 1, 0, sample).is_none());
+            drop((other, manual));
+            let usage = pool.usage.lock().unwrap();
+            assert_eq!((usage.threads, usage.bytes, usage.pending), (0, 0, 0));
         }
     }
 
