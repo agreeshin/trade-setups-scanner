@@ -938,6 +938,45 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    #[ignore = "run alone: process-wide budget, at least four CPUs and loopback HTTP"]
+    async fn live_pressure_blocks_third_replay_page_but_not_tail_reads() {
+        use setups_mdclient::{MarketDataClient, TailBatchQuery};
+        use std::time::Duration;
+        let budget = ComputeBudget::process();
+        let app = axum::Router::new().route("/v1/candles/tail-batch", axum::routing::post(|| async {
+            ([("x-fresh-pressure", "1")], axum::Json(serde_json::json!({"checkedAt":"now", "instruments":[{
+                "instrumentId":42, "status":"not_found", "candles":[],
+                "missingRanges":[{"fromUnix":0,"toUnix":60}]
+            }]})))
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = MarketDataClient::new(format!("http://{}", listener.local_addr().unwrap()), "fixture")
+            .with_fresh_pressure(budget.fresh_pressure().clone());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let query = TailBatchQuery { instrument_ids: vec![42], from_unix: 0, to_unix: 60 };
+        let page = || tokio::time::timeout(Duration::from_secs(2), ComputeBudget::acquire_replay_page(5000));
+        let first = page().await.unwrap();
+        let second = page().await.unwrap();
+        drop(page().await.unwrap());
+        client.tail_batch(&query).await.unwrap();
+        assert_eq!(budget.fresh_pressure().overloaded(), Some(true));
+        let waiting = page();
+        tokio::pin!(waiting);
+        tokio::select! {
+            biased;
+            _ = &mut waiting => panic!("third replay page admitted under live pressure"),
+            _ = std::future::ready(()) => {}
+        }
+        tokio::time::timeout(Duration::from_secs(1), client.tail_batch(&query)).await.unwrap().unwrap();
+        drop(first);
+        let third = waiting.await.unwrap();
+        drop((second, third));
+        let usage = budget.usage.lock().unwrap();
+        assert_eq!((usage.threads, usage.bytes, usage.pending), (0, 0, 0));
+        server.abort();
+    }
+
     #[test]
     fn fresh_pressure_limits_new_grants_and_recovers_by_time() {
         for cores in [8usize, 56] {
