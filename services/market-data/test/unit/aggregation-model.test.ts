@@ -1,8 +1,30 @@
 import { describe, expect, it } from "vitest";
+import { aggregationPageBudget } from "../../src/aggregation/runtime.js";
 import {
   TIMEFRAMES, AggregationInvariantError, addMinute, bucketBounds, createAccumulator, finalize, project,
   type Accumulator, type AggregationInvariantCode, type CandleValues, type MinuteCandle, type Timeframe,
 } from "../../src/aggregation/model.js";
+
+describe("aggregation page memory estimate", () => {
+  it("reserves empty calendar buckets and a head even for one source row", () => {
+    const page = aggregationPageBudget(1, 1);
+    expect(page.bucketBudget).toBe(128);
+    expect(page.projections).toBe(129);
+    expect(page.estimatedBytes).toBe(2 * 4096 + 129 * 12288);
+  });
+
+  it("charges source only once and caps calendar output independently", () => {
+    const all = aggregationPageBudget(1000, TIMEFRAMES.length);
+    expect(all.projections).toBe(11011);
+    expect(all.estimatedBytes - aggregationPageBudget(1000, 1).estimatedBytes).toBe(10010 * 12288);
+    expect(aggregationPageBudget(1500, TIMEFRAMES.length).estimatedBytes - all.estimatedBytes).toBe(500 * 4096);
+  });
+
+  it("rejects invalid dimensions and unsafe byte totals", () => {
+    for (const size of [0, 1.5, Number.MAX_SAFE_INTEGER]) expect(() => aggregationPageBudget(size, 1)).toThrow(RangeError);
+    for (const count of [0, TIMEFRAMES.length + 1]) expect(() => aggregationPageBudget(1, count)).toThrow(RangeError);
+  });
+});
 
 const MINUTE = 60;
 const DAY = 86_400;

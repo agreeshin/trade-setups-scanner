@@ -43,6 +43,19 @@ async function timeout(db: Kysely<MarketDataDB>, ms: number) {
     set_config('idle_in_transaction_session_timeout',${String(ms)},true)`.execute(db);
 }
 
+/** Estimated incremental JS/driver working set, not RSS or PostgreSQL work_mem. */
+export function aggregationPageBudget(pageSize: number, frameCount: number) {
+  if (!Number.isSafeInteger(pageSize) || pageSize < 1 || !Number.isInteger(frameCount)
+    || frameCount < 1 || frameCount > TIMEFRAMES.length) throw new RangeError("Invalid aggregation page dimensions");
+  const bucketBudget = Math.max(128, Math.min(pageSize, 1000));
+  const projections = (bucketBudget + 1) * frameCount; // Include one open head per frame.
+  // One shared probe/source page plus marker lookup. Per output: projection,
+  // quality maps and publication row (4 KiB), SQL parameters and encoding (8 KiB).
+  const estimatedBytes = (pageSize + 1) * 4096 + projections * 12288;
+  if (!Number.isSafeInteger(estimatedBytes)) throw new RangeError("Aggregation page estimate overflow");
+  return { bucketBudget, projections, estimatedBytes };
+}
+
 /** Bound gap-only output as well as source rows, in calendar buckets rather
  * than minutes: a sparse monthly-only job still advances whole months. */
 function calendarPageEnd(frames: readonly { timeframe: Timeframe; floor: number; ceiling: number }[], cursor: number, end: number, budget: number): number {
@@ -451,7 +464,7 @@ export class AggregationWorker {
     // Tiny source pages need not turn sparse gaps into minute-sized work.
     // Even an arbitrarily long empty history owns at most this many buckets
     // per TF (+ one retained/open head) in RAM and in the publication payload.
-    const bucketBudget=Math.max(128,Math.min(this.limits.pageSize,1000));
+    const {bucketBudget}=aggregationPageBudget(this.limits.pageSize,tfs.length);
     // A requested monthly prefix is raw input for that month, not a request
     // for thousands of earlier 2m outputs. Budget and traverse each TF only
     // from its own admitted bucket interval. Live's original demand is a lower
