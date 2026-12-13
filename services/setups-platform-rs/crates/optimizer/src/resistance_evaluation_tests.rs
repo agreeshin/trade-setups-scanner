@@ -301,27 +301,29 @@ fn manual_full_window_asymmetric_signal_budget() {
 
 #[test]
 #[ignore = "release-only cold archive timing probe"]
-fn manual_cold_pair_timing() {
+fn manual_cold_wave_timing() {
     let mut input = input();
-    let count = 32_768;
+    let count = 22_740;
     let data = &mut input.instruments[0];
     data.bars.extend((52..count).map(|i| bar(i, 100, 100, 100)));
     data.source.through_unix = count * 60;
     data.source.observation_cutoff = count * 60;
-    let mut other = data.clone();
-    other.source.instrument_id += 1;
-    other.source.instrument.symbol.push('2');
-    input.instruments.push(other);
+    for i in 1..4 {
+        let mut other = input.instruments[0].clone();
+        other.source.instrument_id += i;
+        other.source.instrument.symbol.push_str(&i.to_string());
+        input.instruments.push(other);
+    }
     let plan = plan();
     let batch = candidates();
-    for floor in [30_000, 47] {
+    for floor in [20_000, 47] {
         let mut opts = options(ResistanceBootstrap::IndependentReplay { emission_floor: floor * 60 });
         opts.from_unix = floor * 60;
         opts.to_unix = count * 60 + 1;
         let mut reference = None;
-        for threads in [1, 2, 2, 1] {
+        for threads in [1, 2, 4, 4, 2, 1] {
             let mut store = ResistanceOperationArchives::new(&std::env::temp_dir(), Default::default()).unwrap();
-            store.set_reader_threads(threads);
+            store.set_reader_budget(threads, 256 << 20);
             let mut updates = 0;
             let start = std::time::Instant::now();
             let result = evaluate_resistance_batch_with_output_budget_impl(
@@ -330,11 +332,12 @@ fn manual_cold_pair_timing() {
                 SetupReservation::Manual, None, &mut |_| updates += 1,
             ).unwrap();
             let elapsed = start.elapsed();
-            assert_eq!(store.stats().core_steps, 2 * count as u64);
-            assert_eq!(store.stats().builds, 2);
+            assert_eq!(store.stats().core_steps, 4 * count as u64);
+            assert_eq!(store.stats().builds, 4);
             assert_eq!(store.stats().hits, 0);
-            assert_eq!(updates < 2 * count, threads == 2);
+            assert_eq!(store.stats().widest_wave, if threads == 1 { 0 } else { threads });
             let first = result.candidates[0].instruments[1].setups[0].close_time_unix / 60;
+            assert!((floor..floor + 60).contains(&first));
             eprintln!("floor={floor} first={first} threads={threads} elapsed={elapsed:?} updates={updates}");
             let value = (result.progress, result.reserved_output_bytes, serde_json::to_vec(&result.candidates).unwrap());
             if let Some(expected) = &reference {
