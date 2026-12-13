@@ -1218,6 +1218,38 @@ mod tests {
         assert!(pool.try_acquire(1, 800, 0).is_some());
     }
 
+    #[test]
+    fn manual_wave_releases_partial_grants_under_cpu_and_memory_contention() {
+        for cores in [6, 8, 56] {
+            let pool = ComputeBudget::new(1, 0, 536 << 20);
+            let host = |_| HostCapacity { cpu_threads: cores, available_bytes: Some(536 << 20) };
+            let base = pool.acquire_with(2, 24 << 20, 128 << 20, host).unwrap();
+            assert_eq!(base.threads(), 2);
+            let wave = || {
+                [6, 2].into_iter().find_map(|extra| {
+                    pool.acquire_with(extra, 256 << 20, 0, host)
+                        .filter(|grant| grant.threads() == extra)
+                })
+            };
+            for _ in 0..32 {
+                let full = wave().unwrap();
+                assert_eq!(base.threads() + full.threads(), if cores == 56 { 8 } else { 4 });
+                drop(full);
+                let competitor = pool.acquire_with(cores - cores.div_ceil(8) - 4, 0, 0, host).unwrap();
+                assert_eq!(wave().unwrap().threads(), 2);
+                drop(competitor);
+                let memory = pool.acquire_with(1, 1, 0, host).unwrap();
+                assert!(wave().is_none());
+                drop(memory);
+                let usage = pool.usage.lock().unwrap();
+                assert_eq!((usage.threads, usage.bytes, usage.pending), (2, 280 << 20, 280 << 20));
+            }
+            drop(base);
+            let usage = pool.usage.lock().unwrap();
+            assert_eq!((usage.threads, usage.bytes, usage.pending), (0, 0, 0));
+        }
+    }
+
     #[tokio::test]
     async fn manual_extra_pair_yields_between_waves_and_after_fresh_pressure() {
         use std::time::Duration;
