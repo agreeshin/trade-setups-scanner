@@ -580,7 +580,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     fn postgres_worker(path: &std::path::Path, socket: &std::path::Path) -> tokio::process::Command {
         let mut cmd = tokio::process::Command::new("npm");
-        cmd.args(["test", "--", "test/integration/aggregation-gaps.test.ts", "-t", "Rust history admission"])
+        cmd.args(["test", "--", "test/integration/aggregation-gaps.test.ts", "-t"])
             .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../market-data"))
             .env("HISTORY_TEST_LOCK", path).env("HISTORY_TEST_SOCKET", socket)
             .env("HISTORY_TEST_MEMORY", "model").kill_on_drop(true);
@@ -608,7 +608,8 @@ mod tests {
         let server = pool.start_history_listener(Some(&root), true, stop.clone())?.unwrap();
         assert_eq!(pool.usage.lock().unwrap().history.reserved(), HISTORY_PAGE_MAX);
         let owner = std::fs::File::open(&path)?;
-        let mut node = postgres_worker(&path, &address).env("HISTORY_TEST_MEMORY", "measured")
+        let mut node = postgres_worker(&path, &address).arg("Rust history admission|bounds a sparse gap page")
+            .env("HISTORY_TEST_MEMORY", "measured")
             .env("HISTORY_DISPATCH_DIR", &root).spawn()?;
         let status = timeout(Duration::from_secs(30), node.wait()).await;
         let after_exit = pool.acquire_with(2, 24 << 20, 128 << 20, |page| {
@@ -705,7 +706,9 @@ mod tests {
         let listener = tokio::net::UnixListener::bind(&address)?;
         let slots = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
         let mut command = if postgres {
-            postgres_worker(&path, &address)
+            let mut cmd = postgres_worker(&path, &address);
+            cmd.arg("Rust history admission");
+            cmd
         } else {
             let mut cmd = tokio::process::Command::new("node");
             cmd.args(["--import", "tsx", "test/history-roundtrip.mjs"]).arg(&path).arg(&address);

@@ -398,15 +398,27 @@ describe.skipIf(!DATABASE_URL)("persisted HTF no-trade and missing gap coverage"
   it("bounds a sparse gap page, checkpoints its retained dependency, and publishes all remaining coverage after restart", async () => {
     await insertCandles(db, instrumentId, [candle(0), candle(399)]);
     await mark(1, 398);
-    const makeWorker = () => {
-      const instance = new AggregationWorker(db, LIMITS, () => BASE + 400 * 60, (error) => errors.push(error));
+    const measured = process.env.HISTORY_TEST_MEMORY === "measured";
+    const owner = measured ? configuredHistoryOwner(process.env.HISTORY_DISPATCH_DIR) : undefined;
+    if (measured) expect(owner).toBeDefined();
+    const admission = owner && vi.spyOn(owner, "runPage");
+    const makeWorker = (dispatcher?: HistoryOwner, resume?: typeof saved) => {
+      const instance = new AggregationWorker(db, LIMITS, () => BASE + 400 * 60, (error) => errors.push(error), {
+        afterRead: async current => {
+          if (!resume) return;
+          expect(current.id).toBe(resume.id);
+          expect(current.cursor_unix).toBe(resume.cursor_unix);
+          expect(current.checkpoint).toEqual(resume.checkpoint);
+          resume = undefined;
+        },
+      }, undefined, dispatcher);
       workers.push(instance);
       return instance;
     };
     const job = await createAggregationJob(db, {
       instrumentId, timeframes: ["2m", "5m"], fromUnix: BASE, toUnix: BASE + 400 * 60, idempotencyKey: randomUUID(),
     }, LIMITS);
-    const first = makeWorker();
+    const first = makeWorker(owner);
     await first.pollOnce(1);
     const saved = await db.selectFrom("aggregation_jobs").selectAll().where("id", "=", job.id).executeTakeFirstOrThrow();
     expect(saved.status).toBe("queued");
@@ -422,11 +434,12 @@ describe.skipIf(!DATABASE_URL)("persisted HTF no-trade and missing gap coverage"
     expect(fence.to_unix).toBe(saved.cursor_unix);
     await first.stop();
 
-    const resumed = makeWorker();
+    const resumed = makeWorker(undefined, saved);
     for (let page = 0; page < 20 && (await getAggregationJob(db, job.id)).status !== "done"; page += 1) {
       await resumed.pollOnce(1);
     }
     expect(await getAggregationJob(db, job.id)).toMatchObject({ status: "done", cursorUnix: BASE + 400 * 60 });
+    if (admission) expect(admission).toHaveBeenCalledTimes(1);
     expect(errors).toEqual([]);
     expect(await db.selectFrom("aggregation_fences").selectAll().where("job_id", "=", job.id).execute()).toEqual([]);
     for (const [timeframe, minutes] of [["2m", 2], ["5m", 5]] as const) {
