@@ -947,6 +947,43 @@ mod tests {
     }
 
     #[test]
+    fn two_spike_pairs_and_short_share_recovery_after_fresh_pressure() {
+        use std::time::Duration;
+        for cores in [6usize, 12, 56] {
+            let pool = ComputeBudget::new(1, 0, 536 << 20);
+            let start = Instant::now();
+            let grant = |shared, scratch, pressure, second| pool.admit(2, shared, scratch, |_| (
+                HostCapacity { cpu_threads: cores, available_bytes: Some(536 << 20) },
+                Some(pressure), start + Duration::from_secs(second),
+            ));
+            // Both spike searches discard a partial pair and continue serially.
+            let pair = |pressure, second| grant(128 << 20, 0, pressure, second)
+                .filter(|lease| lease.threads() == 2);
+            for round in 0..32 {
+                let now = round * 10;
+                let short = grant(24 << 20, 128 << 20, true, now).unwrap();
+                assert_eq!(short.threads(), 1);
+                for _ in 0..2 {
+                    assert!(pair(true, now).is_none());
+                }
+                let first = pair(false, now + 1).unwrap();
+                if cores == 6 {
+                    assert!(pair(false, now + 2).is_none());
+                }
+                let second = pair(false, now + 3).unwrap();
+                {
+                    let usage = pool.usage.lock().unwrap();
+                    assert_eq!((usage.threads, usage.bytes, usage.pending), (5, 408 << 20, 408 << 20));
+                }
+                assert!(grant(129 << 20, 0, false, now + 3).is_none());
+                drop((first, second, short));
+                let usage = pool.usage.lock().unwrap();
+                assert_eq!((usage.threads, usage.bytes, usage.pending), (0, 0, 0));
+            }
+        }
+    }
+
+    #[test]
     fn history_page_shares_host_memory_without_taking_rust_cpu_or_private_quota() {
         let sample = |page| capacity((820 << 20) - page);
         for history_first in [true, false] {
