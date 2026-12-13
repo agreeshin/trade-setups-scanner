@@ -468,9 +468,18 @@ mod tests {
         assert!(!full_page()?);
         drop(active);
         assert!(full_page()?);
-        assert_eq!(manual().unwrap().threads(), 1);
+        let last = pool.usage.lock().unwrap().history_epoch;
+        owner.try_lock().unwrap();
+        let active = manual().unwrap();
+        assert_eq!(active.threads(), 2);
         stop.cancel();
         server.await.unwrap();
+        assert!(!pool.sync_history(last, 1, None));
+        assert_eq!(pool.usage.lock().unwrap().history.reserved(), HISTORY_PAGE_MAX);
+        assert!(manual().is_none());
+        drop(active);
+        assert_eq!(manual().unwrap().threads(), 1);
+        drop(owner);
         assert_eq!(manual().unwrap().threads(), 1);
         Ok(())
     }
@@ -608,15 +617,18 @@ mod tests {
         }).unwrap();
         assert_eq!(after_exit.threads(), 1);
         drop(after_exit);
+        {
+            let usage = pool.usage.lock().unwrap();
+            assert_ne!(usage.history_epoch, initial);
+            assert_eq!(usage.history, HistoryPage::Idle(1));
+            assert_eq!(usage.history.reserved(), 0);
+        }
         stop.cancel();
         server.await.unwrap();
         assert!(status??.success());
         assert!(!address.try_exists()?);
         owner.try_lock().unwrap();
-        let usage = pool.usage.lock().unwrap();
-        assert_ne!(usage.history_epoch, initial);
-        assert_eq!(usage.history, HistoryPage::Idle(1));
-        assert_eq!(usage.history.reserved(), 0);
+        assert_eq!(pool.usage.lock().unwrap().history, HistoryPage::Unknown);
         Ok(())
     }
 

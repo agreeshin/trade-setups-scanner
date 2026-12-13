@@ -39,7 +39,15 @@ impl ComputeBudget {
         self.usage.lock().expect("compute budget poisoned").history_owner = Some(owner);
         let pool = self.clone();
         Ok(Some(tokio::spawn(async move {
-            if let Err(error) = listener.run(pool, stop).await {
+            let result = listener.run(pool.clone(), stop).await;
+            // Fence stale acknowledgements before shutdown is reported to the caller.
+            {
+                let mut usage = pool.usage.lock().expect("compute budget poisoned");
+                usage.history_epoch = rand::random();
+                usage.history = super::HistoryPage::Unknown;
+                usage.history_owner = None;
+            }
+            if let Err(error) = result {
                 eprintln!("history listener stopped: {:?}", error.kind());
             }
         })))
