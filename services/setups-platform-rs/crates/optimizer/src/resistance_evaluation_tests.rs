@@ -253,6 +253,54 @@ fn manual_full_window_asymmetric_signal_budget() {
 }
 
 #[test]
+#[ignore = "release-only cold archive timing probe"]
+fn manual_cold_pair_timing() {
+    let mut input = input();
+    let count = 32_768;
+    let data = &mut input.instruments[0];
+    data.bars.extend((52..count).map(|i| bar(i, 100, 100, 100)));
+    data.source.through_unix = count * 60;
+    data.source.observation_cutoff = count * 60;
+    let mut other = data.clone();
+    other.source.instrument_id += 1;
+    other.source.instrument.symbol.push('2');
+    input.instruments.push(other);
+    let plan = plan();
+    let batch = candidates();
+    for floor in [30_000, 47] {
+        let mut opts = options(ResistanceBootstrap::IndependentReplay { emission_floor: floor * 60 });
+        opts.from_unix = floor * 60;
+        opts.to_unix = count * 60 + 1;
+        let mut reference = None;
+        for threads in [1, 2, 2, 1] {
+            let mut store = ResistanceOperationArchives::new(&std::env::temp_dir(), Default::default()).unwrap();
+            store.set_reader_threads(threads);
+            let mut updates = 0;
+            let start = std::time::Instant::now();
+            let result = evaluate_resistance_batch_with_output_budget_impl(
+                &input, &plan, &batch[13..14], &opts, &ResistanceBatchLimits::default(),
+                &CancelToken::new(), Some(ResistanceBatchStorage::Archived(&mut store)),
+                SetupReservation::Manual, None, &mut |_| updates += 1,
+            ).unwrap();
+            let elapsed = start.elapsed();
+            assert_eq!(store.stats().core_steps, 2 * count as u64);
+            assert_eq!(store.stats().builds, 2);
+            assert_eq!(store.stats().hits, 0);
+            assert_eq!(updates < 2 * count, threads == 2);
+            let first = result.candidates[0].instruments[1].setups[0].close_time_unix / 60;
+            eprintln!("floor={floor} first={first} threads={threads} elapsed={elapsed:?} updates={updates}");
+            let value = (result.progress, result.reserved_output_bytes, serde_json::to_vec(&result.candidates).unwrap());
+            if let Some(expected) = &reference {
+                assert_eq!(&value, expected);
+            } else {
+                reference = Some(value);
+            }
+            store.close().unwrap();
+        }
+    }
+}
+
+#[test]
 fn long_archive_pair_respects_cooldown_and_serial_output() {
     let mut input = input();
     let data = &mut input.instruments[0];
