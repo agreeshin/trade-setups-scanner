@@ -1066,6 +1066,77 @@ mod persistence_tests {
         }).await;
     }
 
+    #[tokio::test]
+    #[ignore = "isolated TEST_DATABASE_URL; run alone with affinity 2 and 4 CPUs"]
+    async fn spike_search_and_winner_replay_overlap_by_capacity() {
+        use std::time::Instant;
+        type Intervals = Arc<std::sync::Mutex<Vec<(Instant, Instant)>>>;
+        struct Packet(Instant, Intervals);
+        impl Drop for Packet {
+            fn drop(&mut self) {
+                self.1.lock().unwrap().push((self.0, Instant::now()));
+            }
+        }
+        isolated(|pool| async move {
+            let (job, input, config) = committed_input(&pool).await;
+            let spec: StudyRequest = serde_json::from_value(job.spec).unwrap();
+            let context = ContinuousContext { observation_cutoff: job.observation_cutoff };
+            let mut limits = config.optimizer.study_limits();
+            limits.cpu_threads = 1;
+            let cancel = CancelToken::new();
+            let reference = core::search_continuous(&spec, &input, context, &limits, &cancel, |_| {}).unwrap();
+            let best = reference.best.as_ref().unwrap();
+            let candidate = StudyCandidate { params: best.params.clone(), analytics: core::AnalyticsParams {
+                cluster_enabled: best.analytics.cluster_enabled,
+                cluster_gap_minutes: best.analytics.cluster_gap_minutes.unwrap_or(spec.analytics_params.cluster_gap_minutes),
+                time_shift_minutes: best.analytics.time_shift_minutes, price_change_pct: best.analytics.price_change_pct,
+            }};
+            let budget = crate::resources::ComputeBudget::process();
+            let packets: Intervals = Default::default();
+            let (data, request, settings, spans) = (input.clone(), spec.clone(), limits.clone(), packets.clone());
+            let (start, ready) = tokio::sync::oneshot::channel();
+            let search = tokio::task::spawn_blocking(move || {
+                let mut start = Some(start);
+                for _ in 0..4 {
+                    let admit = |n, bytes, deadline| {
+                        let (width, lease) = budget.search_packet(n, bytes, deadline, || false)?;
+                        // Tuple fields drop in order: stop timing before returning the slot.
+                        Some((width, Box::new((Packet(Instant::now(), spans.clone()), lease)) as Box<dyn Send>))
+                    };
+                    if let Some(tx) = start.take() { tx.send(()).unwrap(); }
+                    let exit = core::search_continuous_packets(&request, &data, context, &settings,
+                        core::ContinuousSearchControl { cancel: &cancel, pause: &cancel, remaining_budget: Duration::from_secs(30),
+                            resume_checkpoint: None, max_checkpoint_bytes: recovery::MAX_CHECKPOINT_BYTES },
+                        &admit, &|_| None, |_| {}, |_, _| Ok(core::CheckpointAction::Continue)).unwrap();
+                    let core::ContinuousSearchExit::Completed(outcome) = exit else { panic!("suspended") };
+                    assert_eq!(outcome.best, reference.best);
+                }
+            });
+            ready.await.unwrap();
+            let token = CancellationToken::new();
+            let mut replays = Vec::new();
+            for _ in 0..16 {
+                let lease = post_lease(budget, limits.max_working_bytes, Duration::from_secs(10), &token, &token).await.unwrap();
+                let (data, request, settings, winner) = (input.clone(), spec.clone(), limits.clone(), candidate.clone());
+                replays.push(tokio::task::spawn_blocking(move || {
+                    let _lease = lease;
+                    let begin = Instant::now();
+                    let replay = core::materialize_continuous(&request, &data, &winner, context, &settings, &CancelToken::new()).unwrap().unwrap();
+                    assert!(!replay.instruments.is_empty());
+                    (begin, Instant::now())
+                }).await.unwrap());
+            }
+            search.await.unwrap();
+            let spans = packets.lock().unwrap();
+            assert!(!spans.is_empty());
+            let overlap: Duration = spans.iter().flat_map(|&(a, b)| replays.iter().map(move |&(c, d)|
+                b.min(d).saturating_duration_since(a.max(c)))).sum();
+            let cpus = std::thread::available_parallelism().unwrap().get();
+            eprintln!("cpus={cpus} packets={} replays={} overlap_us={}", spans.len(), replays.len(), overlap.as_micros());
+            assert_eq!(overlap.is_zero(), cpus <= 2);
+        }).await;
+    }
+
     async fn fault_after_actual_commit(operation:&'static str,failures:usize) {
         fault_after_actual_commit_at(operation,failures,None).await
     }
