@@ -194,15 +194,27 @@ impl ComputeBudget {
 // Not exposed to clients until the colocated worker handshake fences old epochs.
 #[allow(dead_code)]
 impl ComputeBudget {
-    // Only the owner may bind a new exclusive worker, never an incoming page request.
-    fn rotate_history(&self, epoch: u128) -> Option<u128> {
+    // Reopen the pinned inode: a cloned descriptor would share the same flock.
+    #[cfg(target_os = "linux")]
+    fn rotate_history(&self, epoch: u128, owner: &std::fs::File) -> std::io::Result<Option<u128>> {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::MetadataExt;
+        let guard = std::fs::File::open(format!("/proc/self/fd/{}", owner.as_raw_fd()))?;
+        match guard.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => return Ok(None),
+            Err(std::fs::TryLockError::Error(error)) => return Err(error),
+        }
+        if guard.metadata()?.nlink() == 0 {
+            return Err(std::io::ErrorKind::NotFound.into());
+        }
         let mut usage = self.usage.lock().expect("compute budget poisoned");
-        if usage.history_epoch != epoch || !matches!(usage.history, HistoryPage::Idle(_)) {
-            return None;
+        if usage.history_epoch != epoch {
+            return Ok(None);
         }
         usage.history_epoch = rand::random();
         usage.history = HistoryPage::Unknown;
-        Some(usage.history_epoch)
+        Ok(Some(usage.history_epoch))
     }
 
     fn sync_history(&self, epoch: u128, sequence: u64, active: Option<u64>) -> bool {
@@ -420,6 +432,7 @@ mod tests {
         assert_eq!(pool.usage.lock().unwrap().history.reserved(), 0);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn history_epochs_reject_delayed_messages_even_when_sequence_repeats() {
         let original = ComputeBudget::new(1, 512 << 20, u64::MAX);
@@ -436,10 +449,16 @@ mod tests {
             assert!(pool.reserve_history(current, 1, 16 << 20, || panic!("duplicate sampled")));
         }
         assert!(!pool.release_history(old, 1));
-        assert!(pool.rotate_history(current).is_none());
+        let path = std::env::temp_dir().join(format!("history-{current:x}"));
+        let owner = std::fs::File::create_new(&path).unwrap();
+        owner.try_lock().unwrap();
+        assert!(pool.rotate_history(current, &owner).unwrap().is_none());
         assert!(pool.release_history(current, 1));
-        let next = pool.rotate_history(current).unwrap();
-        assert!(pool.rotate_history(current).is_none());
+        owner.unlock().unwrap();
+        let next = pool.rotate_history(current, &owner).unwrap().unwrap();
+        assert!(pool.rotate_history(current, &owner).unwrap().is_none());
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(pool.rotate_history(next, &owner).unwrap_err().kind(), std::io::ErrorKind::NotFound);
         assert!(!pool.sync_history(current, 1, None));
         assert!(pool.sync_history(next, 0, None));
         assert!(!pool.reserve_history(current, 1, 1, || Some(820 << 20)));
@@ -447,6 +466,43 @@ mod tests {
         assert!(!pool.release_history(current, 1));
         assert_eq!(pool.usage.lock().unwrap().history.reserved(), 16 << 20);
         assert!(pool.release_history(next, 1));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires util-linux flock and Node"]
+    fn crashed_history_worker_must_lose_lock_before_epoch_changes() {
+        use std::io::Read;
+        use std::process::{Command, Stdio};
+        let pool = ComputeBudget::new(1, 512 << 20, u64::MAX);
+        let epoch = pool.usage.lock().unwrap().history_epoch;
+        let path = std::env::temp_dir().join(format!("history-{epoch:x}"));
+        let owner = std::fs::File::create_new(&path).unwrap();
+        let start = || {
+            let mut child = Command::new("flock").args(["-n", "-F"]).arg(&path)
+                .args(["node", "-e", "process.stdout.write('1');process.stdin.resume()"])
+                .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+            let mut ready = [0];
+            child.stdout.take().unwrap().read_exact(&mut ready).unwrap();
+            assert_eq!(ready, *b"1");
+            child
+        };
+        let mut first = start();
+        assert!(pool.sync_history(epoch, 1, Some(16 << 20)));
+        assert!(pool.rotate_history(epoch, &owner).unwrap().is_none());
+        first.kill().unwrap();
+        first.wait().unwrap();
+        let mut contender = start();
+        assert!(pool.rotate_history(epoch, &owner).unwrap().is_none());
+        assert_eq!(pool.usage.lock().unwrap().history.reserved(), 16 << 20);
+        drop(contender.stdin.take());
+        assert!(contender.wait().unwrap().success());
+        let next = pool.rotate_history(epoch, &owner).unwrap().unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(pool.usage.lock().unwrap().history.reserved(), HISTORY_PAGE_MAX);
+        assert!(!pool.release_history(epoch, 1));
+        assert!(!pool.reserve_history(next, 1, 1, || Some(820 << 20)));
+        assert!(pool.sync_history(next, 0, None));
     }
 
     #[test]
