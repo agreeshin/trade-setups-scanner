@@ -135,6 +135,31 @@ pub(super) enum PacketExit {
     Finished(core::ResistanceNativeStudyOutcome),
 }
 
+/// Transient work only. Detector snapshots are cumulative within one trial.
+#[derive(Default, Clone, Copy)]
+pub(super) struct PacketWork {
+    trial: Option<usize>,
+    previous: core::ResistanceBatchProgress,
+    pub(super) total: core::ResistanceBatchProgress,
+}
+
+impl PacketWork {
+    fn observe(&mut self, trial: usize, current: core::ResistanceBatchProgress) -> bool {
+        if self.trial != Some(trial) {
+            self.trial = Some(trial);
+            self.previous = Default::default();
+        }
+        if current == self.previous {
+            return false;
+        }
+        self.total.core_steps += current.core_steps.checked_sub(self.previous.core_steps).expect("detector steps regressed");
+        self.total.assessments += current.assessments.checked_sub(self.previous.assessments).expect("assessments regressed");
+        self.total.setups += current.setups.checked_sub(self.previous.setups).expect("setup count regressed");
+        self.previous = current;
+        true
+    }
+}
+
 /// No registry dispatch, terminal write or pause ACK is hidden in this object.
 /// The caller controls packet admission and owns its final typed result/archive.
 pub(super) struct Prepared {
@@ -312,7 +337,7 @@ impl Prepared {
     pub(super) async fn run_packet(
         &mut self,
         cancel: Arc<core::CancelToken>,
-        updates: watch::Sender<core::ResistanceNativeStudyProgress>,
+        updates: watch::Sender<PacketWork>,
     ) -> Result<PacketExit, JobError> {
         if !matches!(self.state, State::Ready(Some(_))) {
             return Err(invalid(
@@ -322,6 +347,7 @@ impl Prepared {
         // Frozen input is already resident. Reserve incremental memory before
         // consuming the confirmed cursor, never while awaiting database I/O.
         let limits = self.limits;
+        updates.send_replace(PacketWork::default());
         let lease = tokio::time::timeout(
             std::time::Duration::from_secs(2),
             crate::resources::ComputeBudget::process().acquire_packet(
@@ -357,6 +383,9 @@ impl Prepared {
                 .map_err(engine)?;
             let mut output_budget_failure = None;
             let mut evaluator = core::ResistanceManualStudyEvaluator {
+                detector_observer: Some(&mut |trial, counters| {
+                    updates.send_if_modified(|work| work.observe(trial, counters));
+                }),
                 input: &input,
                 limits: &limits.research,
                 archives,
@@ -374,7 +403,6 @@ impl Prepared {
                 &mut evaluator,
                 |progress| {
                     latest = progress;
-                    updates.send_replace(progress);
                 },
             )
             .map_err(|error| {

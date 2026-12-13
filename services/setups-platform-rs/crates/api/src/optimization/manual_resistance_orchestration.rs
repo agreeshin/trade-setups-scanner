@@ -389,7 +389,7 @@ pub(super) async fn execute(
         // Pausing/shutdown does not cancel an admitted packet. Actual Stop
         // cancels cooperatively; ALWAYS await the joined worker before settlement.
         let cancel = Arc::new(core::CancelToken::new());
-        let (sender, _receiver) = watch::channel(core::ResistanceNativeStudyProgress::default());
+        let (sender, receiver) = watch::channel(resistance::PacketWork::default());
         let mut polling = tokio::time::interval(super::POLL);
         polling.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut publishing = tokio::time::interval(Duration::from_secs(1));
@@ -406,6 +406,9 @@ pub(super) async fn execute(
                         // The watch channel can contain a joined but not yet
                         // acknowledged packet. Publish no speculative science.
                         let mut progress=committed_progress.clone();
+                        let work = receiver.borrow().total;
+                        progress["inFlightDetector"] = json!({"coreSteps": work.core_steps,
+                            "assessments": work.assessments, "setups": work.setups});
                         progress["elapsedSeconds"]=json!(job.elapsed_ms().max(0) as f64/1000.0);
                         match storage::save_progress(pool,job,&progress,&json!(events)).await {
                             Ok(())=>{},

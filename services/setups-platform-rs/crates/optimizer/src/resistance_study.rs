@@ -482,6 +482,7 @@ pub struct VisitPrefix {
 /// Manual-only evaluator: genuine winning-pair minutes travel with each
 /// evaluable candidate, then only the committed incumbent survives a packet.
 pub struct ResistanceManualStudyEvaluator<'a> {
+    pub detector_observer: Option<&'a mut dyn FnMut(usize, ResistanceBatchProgress)>,
     pub input: &'a ResistanceStudyInput,
     pub limits: &'a ResistanceResearchLimits,
     pub archives: ResistanceOperationArchives,
@@ -525,6 +526,9 @@ impl ResistanceStudyEvaluator for ResistanceManualStudyEvaluator<'_> {
             Some(&mut accounting),
             |p| {
                 control.observe_detector_progress(p.detector);
+                if let Some(observer) = &mut self.detector_observer {
+                    observer(trial.trial_index, p.detector);
+                }
                 control.stopped();
             },
         );

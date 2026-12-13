@@ -119,6 +119,7 @@ fn manual_setup_reservation_fits_four_slot_budget_with_or_without_diagnostics() 
         let mut failure = None;
         let calls = Cell::new(0);
         let mut evaluator = ResistanceManualStudyEvaluator {
+            detector_observer: None,
             input: &input,
             limits: &limits.research,
             archives: ResistanceOperationArchives::new(&std::env::temp_dir(), Default::default())
@@ -173,6 +174,7 @@ fn manual_short_grid_and_original_share_exact_visit_budget() {
         let mut limits = ResistanceStudyLimits::default();
         limits.research.max_reserved_candle_visits = budget;
         let mut evaluator = ResistanceManualStudyEvaluator {
+            detector_observer: None,
             input: &input,
             limits: &limits.research,
             archives: ResistanceOperationArchives::new(&std::env::temp_dir(), Default::default())
@@ -288,6 +290,7 @@ fn manual_output_budget_sidecar_is_optional_and_checkpoint_neutral() {
     failure_limits.research.detector.max_output_bytes =
         fixed + slot_bytes + super::super::setup_heap(&setups[0]) - 1;
     let mut plain = ResistanceManualStudyEvaluator {
+        detector_observer: None,
         input: &input,
         limits: &failure_limits.research,
         archives: make_archive(),
@@ -312,6 +315,7 @@ fn manual_output_budget_sidecar_is_optional_and_checkpoint_neutral() {
     plain.archives.close().unwrap();
     let mut sidecar = None;
     let mut observed = ResistanceManualStudyEvaluator {
+        detector_observer: None,
         input: &input,
         limits: &failure_limits.research,
         archives: make_archive(),
@@ -420,6 +424,7 @@ fn manual_output_budget_sidecar_is_optional_and_checkpoint_neutral() {
     let mut checkpoints = Vec::new();
     for observe in [false, true] {
         let mut evaluator = ResistanceManualStudyEvaluator {
+            detector_observer: None,
             input: &input,
             limits: &limits.research,
             archives: make_archive(),
@@ -483,6 +488,7 @@ fn manual_output_budget_sidecar_is_optional_and_checkpoint_neutral() {
     let mut setup_limits = limits;
     setup_limits.research.detector.max_setups = 1;
     let mut evaluator = ResistanceManualStudyEvaluator {
+        detector_observer: None,
         input: &input,
         limits: &setup_limits.research,
         archives: make_archive(),

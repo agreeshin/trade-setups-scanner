@@ -415,6 +415,20 @@ async fn private_native_manual_terminal_pause_resume_budget_stop_race_and_archiv
     }).await;
 }
 
+#[test]
+fn native_manual_packet_work_counts_repeated_snapshots_once_across_trials() {
+    let mut work = PacketWork::default();
+    let snapshot = |core_steps, assessments, setups| core::ResistanceBatchProgress {
+        core_steps, assessments, setups,
+    };
+    assert!(work.observe(4, snapshot(10, 3, 1)));
+    assert!(!work.observe(4, snapshot(10, 3, 1)));
+    assert!(work.observe(4, snapshot(15, 5, 2)));
+    assert_eq!(work.total, snapshot(15, 5, 2));
+    assert!(work.observe(5, snapshot(0, 2, 1)));
+    assert_eq!(work.total, snapshot(15, 7, 3));
+}
+
 #[tokio::test]
 async fn native_manual_packet_requires_same_checkpoint_ack_and_keeps_original_active_deadline() {
     let mut prepared = fixture();
@@ -429,7 +443,8 @@ async fn native_manual_packet_requires_same_checkpoint_ack_and_keeps_original_ac
             .unwrap(),
         PacketExit::CheckpointReady
     ));
-    assert_eq!(receiver.borrow().committed_trials, 1);
+    assert_eq!(prepared.progress().native.committed_trials, 1);
+    assert!(receiver.borrow().total.core_steps > 0);
     assert_eq!(prepared.progress().native.committed_packets, 1);
     let State::AwaitingAck(pending) = &prepared.state else {
         panic!("checkpoint required");
@@ -561,12 +576,15 @@ async fn native_manual_packet_requires_same_checkpoint_ack_and_keeps_original_ac
     let directory = cancelled.archives.as_ref().unwrap().directory().to_owned();
     let cancel = Arc::new(core::CancelToken::new());
     cancel.cancel();
+    let (updates, observed) = watch::channel(*receiver.borrow());
     assert!(
         cancelled
-            .run_packet(cancel, watch::channel(Default::default()).0)
+            .run_packet(cancel, updates)
             .await
             .is_err()
     );
+    assert_eq!(observed.borrow().total, core::ResistanceBatchProgress::default());
+    assert_eq!(cancelled.progress().native.committed_trials, 0);
     assert!(!directory.exists());
     let mut failed = fixture();
     failed.limits.max_checkpoint_bytes = 1;
