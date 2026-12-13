@@ -14,6 +14,7 @@ pub struct ComputeBudget {
     memory_reserve: u64,
     memory_ceiling: u64,
     usage: Mutex<Usage>,
+    released: tokio::sync::Notify,
 }
 
 /// Move into the worker, not the future awaiting its result.
@@ -26,13 +27,35 @@ pub struct ComputeLease {
 }
 
 impl ComputeBudget {
+    pub(crate) fn process() -> &'static Arc<Self> {
+        static BUDGET: std::sync::LazyLock<Arc<ComputeBudget>> =
+            std::sync::LazyLock::new(|| ComputeBudget::new(1, 512 << 20, u64::MAX));
+        &BUDGET
+    }
+
     pub fn new(cpu_reserve: usize, memory_reserve: u64, memory_ceiling: u64) -> Arc<Self> {
         Arc::new(Self {
             cpu_reserve,
             memory_reserve,
             memory_ceiling,
             usage: Mutex::default(),
+            released: tokio::sync::Notify::new(),
         })
+    }
+
+    pub(crate) async fn acquire_packet(
+        self: &Arc<Self>,
+        shared: u64,
+        scratch: u64,
+    ) -> ComputeLease {
+        loop {
+            let released = self.released.notified();
+            if let Some(lease) = self.try_acquire(1, shared, scratch) {
+                return lease;
+            }
+            // External memory pressure can subside without a local release.
+            let _ = tokio::time::timeout(std::time::Duration::from_millis(250), released).await;
+        }
     }
 
     /// Grant up to `wanted` workers and charge shared data only once.
@@ -55,16 +78,22 @@ impl ComputeBudget {
         // Serialize sampling with reservations and transitions to resident memory.
         let mut usage = self.usage.lock().expect("compute budget poisoned");
         let host = sample();
-        let cpu = host
+        let mut cpu = host
             .cpu_threads
             .saturating_sub(self.cpu_reserve)
             .max(1)
             .saturating_sub(usage.threads);
-        let free = host
-            .available_bytes?
-            .checked_sub(self.memory_reserve)?
-            .checked_sub(usage.pending)?
-            .min(self.memory_ceiling.checked_sub(usage.bytes)?);
+        let free = match host.available_bytes {
+            Some(bytes) => bytes
+                .checked_sub(self.memory_reserve)?
+                .checked_sub(usage.pending)?,
+            // Without telemetry allow only one bounded serial working set.
+            None => {
+                cpu = cpu.min(1usize.saturating_sub(usage.threads));
+                512 << 20
+            }
+        }
+        .min(self.memory_ceiling.checked_sub(usage.bytes)?);
         let scratch = free.checked_sub(shared)?;
         let mut threads = wanted.min(cpu);
         if per_thread != 0 {
@@ -113,6 +142,8 @@ impl Drop for ComputeLease {
         usage.threads -= self.threads;
         usage.bytes -= self.bytes;
         usage.pending -= self.pending;
+        drop(usage);
+        self.owner.released.notify_waiters();
     }
 }
 
@@ -125,6 +156,21 @@ mod tests {
             cpu_threads: 8,
             available_bytes: Some(free),
         }
+    }
+
+    #[test]
+    fn missing_telemetry_allows_only_one_bounded_worker() {
+        let pool = ComputeBudget::new(1, 100, u64::MAX);
+        let unknown = || HostCapacity {
+            cpu_threads: 56,
+            available_bytes: None,
+        };
+        assert!(pool.acquire_with(1, 1 << 30, 0, unknown).is_none());
+        let lease = pool.acquire_with(56, 0, 256 << 20, unknown).unwrap();
+        assert_eq!(lease.threads(), 1);
+        assert!(pool.acquire_with(1, 0, 1, unknown).is_none());
+        drop(lease);
+        assert!(pool.acquire_with(1, 0, 1, || capacity(0)).is_none());
     }
 
     #[test]

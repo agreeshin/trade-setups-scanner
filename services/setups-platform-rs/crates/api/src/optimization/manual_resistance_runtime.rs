@@ -307,6 +307,19 @@ impl Prepared {
                 "next native packet requires a confirmed checkpoint",
             ));
         }
+        // Frozen input is already resident. Reserve incremental memory before
+        // consuming the confirmed cursor, never while awaiting database I/O.
+        let limits = self.limits;
+        let lease = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            crate::resources::ComputeBudget::process().acquire_packet(
+                limits.max_retained_bytes as u64 + limits.max_checkpoint_bytes as u64,
+                limits.research.detector.max_working_bytes as u64,
+            ),
+        ).await.map_err(|_| JobError::new(
+            "resource_limit",
+            "Недостаточно CPU или памяти для пакета ручного SHORT".to_owned(),
+        ))?;
         let archives = self
             .archives
             .take()
@@ -316,10 +329,10 @@ impl Prepared {
         };
         let spec = self.spec.clone();
         let input = self.input.clone();
-        let limits = self.limits;
         let clock = self.clock;
         let mut latest = self.progress;
         let result = tokio::task::spawn_blocking(move || {
+            let _lease = lease;
             let resume = resume
                 .map(|saved| {
                     core::ResistanceStudyCheckpoint::decode(&saved.bytes, &saved.sha256, &limits)
