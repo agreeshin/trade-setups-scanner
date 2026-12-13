@@ -91,6 +91,42 @@ describe.skipIf(!DATABASE_URL)("persisted HTF no-trade and missing gap coverage"
     return instance;
   }
 
+  it("defers refused history and never repeats a published page after release fails", async () => {
+    const bytes = aggregationPageBudget(LIMITS.pageSize, 1).estimatedBytes;
+    const memory = new HistoryPageMemory(() => (512 << 20) + bytes);
+    const afterRead = vi.fn(async () => {});
+    const runPage = vi.fn(async (_bytes: number, work: () => Promise<void>): Promise<boolean> => {
+      await work();
+      throw new Error("release failed");
+    }).mockResolvedValueOnce(false).mockRejectedValueOnce(new Error("offline"));
+    const w = new AggregationWorker(db, LIMITS, () => BASE + 3600, error => errors.push(error),
+      { afterRead }, memory, { runPage });
+    workers.push(w);
+    const job = await createAggregationJob(db, { instrumentId, timeframes: ["2m"],
+      fromUnix: BASE, toUnix: BASE + 120, idempotencyKey: randomUUID() }, LIMITS);
+    const state = () => db.selectFrom("aggregation_jobs").select(["cursor_unix", "checkpoint", "source_generation"])
+      .where("id", "=", job.id).executeTakeFirstOrThrow();
+    const before = await state();
+    for (let attempt = 0; attempt < 2; attempt++) {
+      await w.pollOnce(1);
+      expect(await state()).toEqual(before);
+      expect(afterRead).not.toHaveBeenCalled();
+      expect(await getAggregationJob(db, job.id)).toMatchObject({ status: "queued", error: "waiting_history_memory" });
+      await db.updateTable("aggregation_jobs").set({ not_before: new Date(0) }).where("id", "=", job.id).execute();
+    }
+    await w.pollOnce(1);
+    await w.pollOnce(1);
+    expect(await getAggregationJob(db, job.id)).toMatchObject({ status: "done", error: null });
+    expect(await stored("2m")).toHaveLength(1);
+    expect(afterRead).toHaveBeenCalledTimes(1);
+    expect(runPage).toHaveBeenCalledTimes(3);
+    expect(runPage).toHaveBeenCalledWith(bytes, expect.any(Function));
+    expect(errors).toEqual([new Error("offline"), new Error("release failed")]);
+    const release = memory.tryReserve(bytes);
+    expect(release).toBeDefined();
+    release?.();
+  });
+
   it("defers history without reading or advancing and releases memory after publication or failure", async () => {
     const bytes = aggregationPageBudget(LIMITS.pageSize, 1).estimatedBytes;
     let free = (512 << 20) + bytes - 1;

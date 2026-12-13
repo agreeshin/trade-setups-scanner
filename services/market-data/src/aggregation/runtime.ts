@@ -6,6 +6,7 @@ import { TIMEFRAMES, addMinute, bucketBounds, createAccumulator, project, type A
 import { DEFAULT_AGGREGATION_LIMITS, aggregationBudget, effectiveBounds, liveProgress, reconcileCollectionTargets, validateTimeframes, type AggregationLimits, type LiveProgress } from "./storage.js";
 import { topUpBackfillPlans } from "../ingest/plans.js";
 import type { BackfillAdmissionLimits } from "../ingest/backfill.js";
+import type { HistoryOwner } from "./history-owner.js";
 
 type Job = Selectable<MarketDataDB["aggregation_jobs"]>;
 interface Checkpoint {
@@ -97,7 +98,8 @@ export class AggregationWorker {
     private readonly now: ()=>number=()=>Math.floor(Date.now()/1000),
     private readonly onError:(error:unknown)=>void=(error)=>console.error("aggregation worker failed",error),
     private readonly hooks: { afterRead?: (job: Job)=>Promise<void>; canRunHistory?:()=>boolean; backfillLimits?: BackfillAdmissionLimits } = {},
-    private readonly historyMemory = new HistoryPageMemory()) {}
+    private readonly historyMemory = new HistoryPageMemory(),
+    private readonly historyOwner?: Pick<HistoryOwner, "runPage">) {}
 
   start(): void {
     if(this.timer) return;
@@ -174,7 +176,22 @@ export class AggregationWorker {
         if (job.kind === "history") {
           const { estimatedBytes } = aggregationPageBudget(this.limits.pageSize, job.timeframes.length);
           release = this.historyMemory.tryReserve(estimatedBytes);
-          if (!release) {
+          if (release && this.historyOwner) {
+            let started = false;
+            let failure: { cause: unknown } | undefined;
+            try {
+              await this.historyOwner.runPage(estimatedBytes, async () => {
+                started = true;
+                // Preserve step errors (including lease loss) independently of release errors.
+                try { await this.step(job); } catch (cause) { failure = { cause }; }
+              });
+            } catch (error) {
+              this.onError(error);
+            }
+            if (failure) throw failure.cause;
+            if (started) return;
+          }
+          if (!release || this.historyOwner) {
             await this.db.updateTable("aggregation_jobs").set({ status: "queued", error: "waiting_history_memory",
               lease_token: null, lease_until: null, updated_at: sql`now()`, not_before: sql`now() + interval '1 second'` })
               .where("id", "=", job.id).where("status", "=", "running").where("lease_token", "=", job.lease_token).execute();
