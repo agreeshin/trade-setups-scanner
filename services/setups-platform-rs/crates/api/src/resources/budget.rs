@@ -1,4 +1,6 @@
 use super::HostCapacity;
+#[cfg(target_os = "linux")]
+mod history_listener;
 use super::capacity::HISTORY_PAGE_MAX;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -416,7 +418,7 @@ mod tests {
         use std::os::unix::fs::DirBuilderExt;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::{UnixListener, UnixStream};
-        use tokio::time::{Duration, Instant, timeout};
+        use tokio::time::{Duration, timeout};
         let pool = ComputeBudget::new(1, 512 << 20, u64::MAX);
         let epoch = pool.usage.lock().unwrap().history_epoch;
         let root = std::env::temp_dir().join(format!("history-{epoch:x}"));
@@ -424,29 +426,15 @@ mod tests {
         let cleanup = TestDir(root.clone());
         let address = root.join("dispatcher.sock");
         let owner = std::fs::File::create_new(root.join("owner"))?;
-        let slots = Arc::new(tokio::sync::Semaphore::new(1));
-        let serve = |listener: UnixListener, stop: tokio_util::sync::CancellationToken| {
-            let pool = pool.clone();
-            let slots = slots.clone();
-            let owner = owner.try_clone().unwrap();
-            tokio::spawn(async move {
-                loop {
-                    tokio::select! {
-                        biased;
-                        _ = stop.cancelled() => return Ok::<(), std::io::Error>(()),
-                        result = async {
-                            let (socket, _) = listener.accept().await?;
-                            let slot = slots.clone().try_acquire_owned().unwrap();
-                            pool.serve_history_request(socket, &owner, Instant::now() + Duration::from_secs(5), slot).await
-                        } => result?,
-                    }
-                }
-            })
-        };
         timeout(Duration::from_secs(3), async {
             let stop = tokio_util::sync::CancellationToken::new();
-            let server = serve(UnixListener::bind(&address)?, stop.clone());
+            let listener = history_listener::HistoryListener::bind(&address, owner.try_clone()?)?;
+            let slots = listener.slots.clone();
+            let server = tokio::spawn(listener.run(pool.clone(), stop.clone()));
             assert_eq!(UnixListener::bind(&address).unwrap_err().kind(), std::io::ErrorKind::AddrInUse);
+            let mut bad = UnixStream::connect(&address).await?;
+            bad.write_all(b"[\"invalid\"]\n").await?;
+            assert_eq!(bad.read(&mut [0]).await?, 0);
             let mut first = UnixStream::connect(&address).await?;
             first.write_all(b"[\"epoch\"]").await?;
             while slots.available_permits() != 0 { tokio::task::yield_now().await; }
@@ -465,18 +453,24 @@ mod tests {
             server.await.unwrap()?;
             assert_eq!(stalled.read(&mut [0]).await?, 0);
             assert_eq!(slots.available_permits(), 1);
-            std::fs::remove_file(&address)?;
+            assert!(!address.try_exists()?);
 
             let stop = tokio_util::sync::CancellationToken::new();
-            let server = serve(UnixListener::bind(&address)?, stop.clone());
+            let listener = history_listener::HistoryListener::bind(&address, owner.try_clone()?)?;
+            let slots = listener.slots.clone();
+            let server = tokio::spawn(listener.run(pool.clone(), stop.clone()));
             assert!(pool.sync_history(epoch, 0, None));
             let mut client = UnixStream::connect(&address).await?;
             client.write_all(format!("[\"reserve\",\"{epoch}\",1,1]\n").as_bytes()).await?;
             let mut reply = String::new();
             client.read_to_string(&mut reply).await?;
             let granted: bool = serde_json::from_str(&reply)?;
+            std::fs::remove_file(&address)?;
+            let replacement = UnixListener::bind(&address)?;
             stop.cancel();
             server.await.unwrap()?;
+            let _peer = UnixStream::connect(&address).await?;
+            replacement.accept().await?;
             assert_eq!(slots.available_permits(), 1);
             assert_eq!(pool.usage.lock().unwrap().history.reserved(), u64::from(granted));
             if granted { assert!(pool.release_history(epoch, 1)); }
