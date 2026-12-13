@@ -1217,7 +1217,10 @@ fn evaluate_resistance_batch_with_output_budget_impl(
             let keys = [binding(visit)?, binding(visit + 1)?];
             let mut core_limits = limits.core;
             core_limits.max_retained_bytes = core_limits.max_retained_bytes.min((limits.max_working_bytes - working) / 2);
-            let frame_budget = (limits.max_working_bytes / 2).saturating_sub(working);
+            // Both workers borrow the same archive catalog and verified input.
+            let pair_working = working.saturating_add(metadata).saturating_add(frame_budget)
+                .saturating_add(store.extra_stream_bytes());
+            let frame_budget = limits.max_working_bytes.saturating_sub(pair_working) / 2;
             let pair_steps = keys[0].record_count() + keys[1].record_count();
             let streams = if let Some([a, b]) = store.admit_readers([&keys[0], &keys[1]], core_limits, frame_budget)? {
                 Some([store.open_reader(a, &keys[0])?, store.open_reader(b, &keys[1])?])
@@ -1225,15 +1228,14 @@ fn evaluate_resistance_batch_with_output_budget_impl(
                 && ResistanceCore::required_capacity_bytes(keys[0].params(), core_limits)
                     .is_ok_and(|required| required <= frame_budget / 2)
             {
-                // Each copy of working includes one full archive reservation.
-                let archive_bytes = store.working_reservation().saturating_mul(2);
+                let archive_bytes = store.working_reservation().saturating_add(store.extra_stream_bytes());
                 store.writer_pair(keys, core_limits, archive_bytes)?
             } else {
                 None
             };
             let mut right_account = OutputBudgetAccounting::default();
             let completed = streams.map(|[first, second]| {
-                let pair_peak = working.saturating_mul(2)
+                let pair_peak = pair_working
                     .saturating_add(2 * first.core_bytes()).saturating_add(2 * second.core_bytes());
                 debug_assert!(pair_peak <= limits.max_working_bytes);
                 let mut lane = *limits;

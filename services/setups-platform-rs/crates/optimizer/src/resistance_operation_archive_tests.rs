@@ -433,6 +433,42 @@ fn operation_archives_isolate_every_causal_coordinate_and_sticky_gaps() {
 }
 
 #[test]
+fn full_archive_keeps_pair_admission_across_848_instruments() {
+    let mut input = input();
+    let mut template = input.instruments.pop().unwrap();
+    template.bars.truncate(2);
+    template.source.through_unix = 120;
+    for i in 0..848 {
+        let mut data = template.clone();
+        data.source.instrument_id += i;
+        data.source.instrument.symbol.push_str(&i.to_string());
+        input.instruments.push(data);
+    }
+    let mut opts = options(ResistanceBootstrap::IndependentReplay { emission_floor: 60 });
+    opts.from_unix = 60;
+    opts.to_unix = 121;
+    let mut archives = store();
+    archives.set_reader_threads(2);
+    let mut pairs = 0;
+    let mut previous = 0;
+    let result = evaluate_resistance_batch_with_archives(
+        &input, &plan(), &candidates()[..1], &opts,
+        &ResistanceBatchLimits::default(),
+        &CancelToken::new(), &mut archives,
+        |p| {
+            pairs += usize::from(p.core_steps - previous == 2);
+            previous = p.core_steps;
+        },
+    ).unwrap();
+    assert_eq!(result.progress.core_steps, 1696);
+    assert!(result.peak_working_bytes <= ResistanceBatchLimits::default().max_working_bytes);
+    assert_eq!(archives.resident_archives(), 16);
+    assert_eq!(archives.stats().evictions, 832);
+    assert_eq!(pairs, 424);
+    archives.close().unwrap();
+}
+
+#[test]
 fn writer_pair_reserves_before_open_and_releases_unpublished_files() {
     let input = input();
     let mut seed = store();

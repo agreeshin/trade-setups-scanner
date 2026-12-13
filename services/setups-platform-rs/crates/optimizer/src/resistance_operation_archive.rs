@@ -278,8 +278,12 @@ impl ResistanceOperationArchives {
         Ok(stream)
     }
 
-    // Both spools must fit without speculative eviction. The caller budgets
-    // the two cores separately and passes the remaining archive allowance.
+    pub(super) fn extra_stream_bytes(&self) -> usize {
+        self.limits.codec.working_buffer_bytes()
+            .saturating_add(self.limits.codec.max_seal_metadata_bytes)
+    }
+
+    // Check both spools before evicting any entry for the two cold misses.
     pub(super) fn writer_pair(
         &mut self,
         keys: [ResistanceArchiveBinding; 2],
@@ -287,7 +291,7 @@ impl ResistanceOperationArchives {
         archive_bytes: usize,
     ) -> Result<Option<[FrameStream<'_>; 2]>> {
         let codec = self.limits.codec;
-        if self.entries.len() + 2 > self.limits.max_entries
+        if self.limits.max_entries < 2
             || codec.max_disk_bytes > (self.limits.max_disk_bytes - self.disk_bytes()) / 2
             || self.working_reservation().saturating_add(codec.working_buffer_bytes())
                 .saturating_add(codec.max_seal_metadata_bytes) > archive_bytes
@@ -306,6 +310,9 @@ impl ResistanceOperationArchives {
             > self.limits.max_metadata_bytes
         {
             return Ok(None);
+        }
+        while self.entries.len() + 2 > self.limits.max_entries {
+            self.evict()?;
         }
         self.entries.try_reserve_exact(2).map_err(ResistanceEvaluationError::Allocation)?;
         if self.metadata_bytes().saturating_add(extra) > self.limits.max_metadata_bytes {
