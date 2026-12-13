@@ -284,6 +284,123 @@ fn manual_short_first_touch_matches_scalar_grid_and_original() {
 }
 
 #[test]
+fn manual_short_overlapping_windows_match_individual_prefixes() {
+    fn sweep(
+        candles: &[OhlcCandle],
+        entries: &[usize],
+        spec: &ResistanceResearchSpec,
+        cutoff: i64,
+        cancel: &CancelToken,
+        used: &mut u64,
+        limit: u64,
+    ) -> Result<Vec<(ShortTouches, ObservedPrefix)>> {
+        sweep_short(
+            candles,
+            entries,
+            spec,
+            cutoff,
+            cancel,
+            0,
+            used,
+            limit,
+            &mut (0, 0),
+        )
+    }
+
+    let cancel = CancelToken::new();
+    let levels: Vec<_> = (1..=9).map(f64::from).collect();
+    let mut candles: Vec<_> = (0..=10_980)
+        .map(|i| OhlcCandle {
+            open_time_unix: i * 60,
+            open: 100.,
+            close: 100.,
+            high: 100.,
+            low: 100.,
+        })
+        .collect();
+    let entries: Vec<_> = (0..10).map(|i| i * 100).collect();
+    for (horizon, cutoff) in [(10_080, 10_981 * 60), (4, 600), (4, 660), (1, 600)] {
+        if horizon == 4 && candles.len() > 10 {
+            candles.truncate(10);
+            candles[2].low = 97.;
+            candles[3].high = 110.;
+            candles[3].low = 90.;
+            candles[6].close = 101.;
+            candles[6].high = 101.;
+            candles.remove(5);
+        }
+        let starts = if horizon == 10_080 {
+            &entries[..]
+        } else {
+            &[0, 1, 3, 4, 5, 6, 8][..]
+        };
+        let (mut separate, mut shared) = (0, 0);
+        for axis in [&levels[..], &levels[4..5]] {
+            let grid = ResistanceResearchSpec {
+                tp_levels: axis.to_vec(),
+                sl_levels: axis.to_vec(),
+                horizon_minutes: horizon,
+                ..spec()
+            };
+            let rows = sweep(
+                &candles,
+                starts,
+                &grid,
+                cutoff,
+                &cancel,
+                &mut shared,
+                21_960,
+            )
+            .unwrap();
+            assert_eq!(rows.len(), starts.len());
+            for (&idx, (hits, p)) in starts.iter().zip(rows) {
+                let mut reference = ShortTouches::new(candles[idx].close, &grid);
+                let q = observed_prefix(
+                    &candles,
+                    candles[idx].open_time_unix,
+                    horizon,
+                    cutoff,
+                    &cancel,
+                    0,
+                    Some((&mut reference, &mut separate, u64::MAX)),
+                )
+                .unwrap();
+                assert_eq!(
+                    (hits.start_index, p.end_index, p.gap, p.expired),
+                    (reference.start_index, q.end_index, q.gap, q.expired)
+                );
+                for cell in 0..axis.len().pow(2) {
+                    assert_eq!(hits.outcome(cell), reference.outcome(cell));
+                }
+            }
+            if horizon == 10_080 && axis.len() == 1 {
+                assert_eq!((separate, shared), (201_600, 21_960));
+                let mut paid = 10_980;
+                assert!(matches!(
+                    sweep(&candles, starts, &grid, cutoff, &cancel, &mut paid, 21_959),
+                    Err(ResistanceEvaluationError::ResourceLimit {
+                        resource: "reserved_candle_visits",
+                        requested: 21_960,
+                        limit: 21_959
+                    })
+                ));
+                assert_eq!(paid, 21_959);
+            }
+        }
+        if horizon == 4 {
+            assert_eq!(shared, 16);
+        }
+    }
+    cancel.cancel();
+    let mut paid = 0;
+    assert!(matches!(
+        sweep(&candles, &[0], &spec(), 600, &cancel, &mut paid, 0),
+        Err(ResistanceEvaluationError::Cancelled { .. })
+    ));
+    assert_eq!(paid, 0);
+}
+
+#[test]
 fn manual_short_scan_charges_gap_and_respects_remaining_budget_and_cancel() {
     let candles = analytics_input().instruments.remove(0).candles;
     let cancel = CancelToken::new();

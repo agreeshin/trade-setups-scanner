@@ -143,11 +143,19 @@ fn manual_short_grid_and_original_share_exact_visit_budget() {
     ));
     spec.research.tp_levels = vec![50.0];
     spec.research.sl_levels = vec![50.0];
-    let (result, diagnostic) = run(7, &spec);
-    assert!(result.is_err());
+    // No touches: the five overlapping windows cover just five distinct bars.
+    let (result, diagnostic) = run(5, &spec);
+    assert!(diagnostic.is_none());
+    assert!(finished(result.unwrap()).best.is_none());
+    let (result, diagnostic) = run(4, &spec);
+    assert!(matches!(result, Err(ResistanceStudyError::Evaluation(
+        ResistanceEvaluationError::ResourceLimit {
+            resource: "reserved_candle_visits", requested: 5, limit: 4,
+        }
+    ))));
     let d = diagnostic.unwrap();
     assert!(!d.in_original);
-    assert_eq!((d.matrix.paid, d.matrix.distinct, d.failed_window_paid), (7, 5, 2));
+    assert_eq!((d.matrix.paid, d.matrix.distinct, d.failed_window_paid), (4, 4, 4));
     assert_eq!(d.original, VisitPrefix::default());
 }
 

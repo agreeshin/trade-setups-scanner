@@ -7,7 +7,7 @@ use crate::{
 };
 use setups_analytics::{
     CausalCluster, EvaluateLimitOptions, LimitStatus, TradeDirection, evaluate_limit,
-    passes_price_change, resolve_entry, select_by_maturity,
+    passes_price_change, select_by_maturity,
 };
 
 #[path = "resistance_forecast.rs"]
@@ -283,6 +283,73 @@ impl ShortTouches {
             (None, Some(s)) => (LimitStatus::Sl, Some(s)),
         }
     }
+}
+
+// Entries are resolved and filtered before scanning. Keep completed rows in setup
+// order, but only update windows still waiting for a touch or expiry.
+#[allow(clippy::too_many_arguments)]
+fn sweep_short(
+    candles: &[setups_analytics::OhlcCandle],
+    entries: &[usize],
+    spec: &ResistanceResearchSpec,
+    cutoff: i64,
+    cancel: &CancelToken,
+    steps: u64,
+    used: &mut u64,
+    limit: u64,
+    failure: &mut (usize, u64),
+) -> Result<Vec<(ShortTouches, ObservedPrefix)>> {
+    let mut rows = Vec::with_capacity(entries.len());
+    let mut active = Vec::with_capacity(entries.len());
+    let mut next = entries.iter().copied().peekable();
+    let mut i = 0;
+    while !active.is_empty() || next.peek().is_some() {
+        cancelled(cancel, steps)?;
+        if active.is_empty() {
+            i = *next.peek().unwrap() + 1;
+        }
+        while next.peek().is_some_and(|&entry| entry + 1 == i) {
+            let entry = &candles[next.next().unwrap()];
+            let mut hits = ShortTouches::new(entry.close, spec);
+            hits.start_index = i;
+            let start = entry.open_time_unix + 60;
+            active.push((rows.len(), start, start + spec.horizon_minutes * 60));
+            rows.push((
+                hits,
+                ObservedPrefix {
+                    end_index: i,
+                    gap: false,
+                    expired: false,
+                },
+            ));
+        }
+        if i == candles.len() {
+            for (row, expected, _) in active {
+                rows[row].1.gap = expected + 60 <= cutoff;
+            }
+            break;
+        }
+        if let Err(error) = cap("reserved_candle_visits", *used as u128 + 1, limit as u128) {
+            // Report the oldest window still needing this unpaid candle.
+            *failure = (rows.len(), (i - rows[active[0].0].0.start_index) as u64);
+            return Err(error);
+        }
+        *used += 1;
+        let bar = &candles[i];
+        active.retain_mut(|(row, expected, end)| {
+            let (hits, prefix) = &mut rows[*row];
+            if bar.open_time_unix != *expected {
+                prefix.gap = true;
+                return false;
+            }
+            *expected += 60;
+            prefix.end_index = i + 1;
+            prefix.expired = *expected >= *end;
+            !hits.observe(bar) && !prefix.expired
+        });
+        i += 1;
+    }
+    Ok(rows)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -763,8 +830,122 @@ fn evaluate_research_with_output_budget_impl(
                 raw
             };
             cluster_count += rows.len();
-            // Shifted entries are chronological within this instrument and pass.
-            let mut right = 0;
+            enum Entry {
+                Missing,
+                Filtered,
+                Ready(usize),
+            }
+            let resolve = |setup: &setups_analytics::AnalyticsSetup| -> Result<Entry> {
+                let at = setup.open_time_unix + spec.analytics.time_shift_minutes * 60;
+                let Ok(idx) = data
+                    .candles
+                    .binary_search_by_key(&at, |bar| bar.open_time_unix)
+                else {
+                    return Ok(Entry::Missing);
+                };
+                let setup_price = setup
+                    .close_price
+                    .parse::<f64>()
+                    .map_err(|_| request("invalid exact setup close for analytics"))?;
+                if spec.analytics.price_change_pct.is_some_and(|pct| {
+                    !passes_price_change(
+                        setup_price,
+                        data.candles[idx].close,
+                        TradeDirection::Short,
+                        pct,
+                    )
+                }) {
+                    return Ok(Entry::Filtered);
+                }
+                Ok(Entry::Ready(idx))
+            };
+            let manual_cutoff = objective
+                .observation_cutoff
+                .filter(|_| matches!(reservation, SetupReservation::Manual));
+            let mut prepared = Vec::new();
+            let mut scanned = Vec::new().into_iter();
+            if let Some(cutoff) = manual_cutoff {
+                // One instrument only. Reserve both axes and scan bookkeeping in
+                // addition to the existing maturity-selection workspace.
+                let per_row = size_of::<(ShortTouches, ObservedPrefix)>()
+                    + size_of::<(usize, i64, i64)>()
+                    + size_of::<Entry>()
+                    + size_of::<usize>()
+                    + (spec.tp_levels.len() + spec.sl_levels.len())
+                        * size_of::<(f64, Option<i64>)>();
+                let scan_bytes = working.saturating_add(rows.len().saturating_mul(per_row));
+                cap(
+                    "analytics_working_bytes",
+                    scan_bytes as u128,
+                    limits.detector.max_working_bytes as u128,
+                )?;
+                peak = peak.max(scan_bytes);
+                cap(
+                    "matrix_updates",
+                    state.matrix_updates as u128 + rows.len() as u128 * cells as u128,
+                    limits.max_matrix_updates as u128,
+                )?;
+                prepared.reserve_exact(rows.len());
+                let mut entries = Vec::with_capacity(rows.len());
+                for setup in &rows {
+                    cancelled(cancel, state.detector.core_steps)?;
+                    let entry = resolve(setup)?;
+                    if let Entry::Ready(idx) = entry {
+                        if entries.last().is_some_and(|&prev| prev > idx) {
+                            return Err(request("manual SHORT entries not chronological"));
+                        }
+                        entries.push(idx);
+                    }
+                    prepared.push(entry);
+                }
+                let before = state.reserved_candle_visits;
+                let mut failure = (0, 0);
+                let result = sweep_short(
+                    &data.candles,
+                    &entries,
+                    spec,
+                    cutoff,
+                    cancel,
+                    state.detector.core_steps,
+                    &mut state.reserved_candle_visits,
+                    limits.max_reserved_candle_visits,
+                    &mut failure,
+                );
+                if let Some(a) = accounting.as_deref_mut() {
+                    let v = &mut a.visits;
+                    let pass = if original.is_some() {
+                        &mut v.original
+                    } else {
+                        &mut v.matrix
+                    };
+                    pass.paid = state.reserved_candle_visits;
+                    pass.distinct += state.reserved_candle_visits - before;
+                    if matches!(
+                        result,
+                        Err(ResistanceEvaluationError::ResourceLimit {
+                            resource: "reserved_candle_visits",
+                            ..
+                        })
+                    ) {
+                        // Only the prefix through the last activated entry has started.
+                        let (started, paid) = failure;
+                        let (last, _) = prepared
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, row)| matches!(row, Entry::Ready(_)))
+                            .nth(started - 1)
+                            .expect("budget failure requires an active window");
+                        pass.rows_started += last as u64 + 1;
+                        a.visit_failed = true;
+                        v.in_original = original.is_some();
+                        v.failed_window_paid = paid;
+                    } else {
+                        pass.rows_started += rows.len() as u64;
+                    }
+                }
+                scanned = result?.into_iter();
+            }
+            let mut prepared = prepared.into_iter();
             for setup in &rows {
                 cancelled(cancel, state.detector.core_steps)?;
                 let next = state
@@ -777,57 +958,51 @@ fn evaluate_research_with_output_budget_impl(
                     limits.max_matrix_updates as u128,
                 )?;
                 state.matrix_updates = next;
-                if let Some(a) = accounting.as_deref_mut() {
-                    if original.is_some() {
-                        a.visits.original.rows_started += 1;
-                    } else {
-                        a.visits.matrix.rows_started += 1;
-                    }
-                }
-                let Some((entry, entry_candle)) =
-                    resolve_entry(&data.candles, setup, spec.analytics.time_shift_minutes)
-                else {
-                    daily.record_setup(setup.close_time_unix)?;
-                    if let Some(capture) = original.as_deref_mut() {
-                        capture.row(setup.close_time_unix)?;
-                    }
-                    for cell in &mut matrix {
-                        cell.no_data_count += 1;
-                    }
-                    for diagnostic in &mut diagnostics {
-                        if setup.open_time_unix + spec.analytics.time_shift_minutes * 60 + 60
-                            > objective.observation_cutoff.expect("diagnostic cutoff")
-                        {
-                            diagnostic.future_entry_count += 1;
-                        } else {
-                            diagnostic.missing_entry_count += 1;
-                        }
-                    }
-                    progress(state);
-                    continue;
+                let entry = match prepared.next() {
+                    Some(entry) => entry,
+                    None => resolve(setup)?,
                 };
-                let setup_price = setup
-                    .close_price
-                    .parse::<f64>()
-                    .map_err(|_| request("invalid exact setup close for analytics"))?;
-                if spec.analytics.price_change_pct.is_some_and(|pct| {
-                    !passes_price_change(setup_price, entry, TradeDirection::Short, pct)
-                }) {
-                    for cell in &mut matrix {
-                        cell.price_change_filtered_count += 1;
+                let idx = match entry {
+                    Entry::Ready(idx) => idx,
+                    Entry::Missing => {
+                        daily.record_setup(setup.close_time_unix)?;
+                        if let Some(capture) = original.as_deref_mut() {
+                            capture.row(setup.close_time_unix)?;
+                        }
+                        for cell in &mut matrix {
+                            cell.no_data_count += 1;
+                        }
+                        for diagnostic in &mut diagnostics {
+                            if setup.open_time_unix + spec.analytics.time_shift_minutes * 60 + 60
+                                > objective.observation_cutoff.expect("diagnostic cutoff")
+                            {
+                                diagnostic.future_entry_count += 1;
+                            } else {
+                                diagnostic.missing_entry_count += 1;
+                            }
+                        }
+                        progress(state);
+                        continue;
                     }
-                    progress(state);
-                    continue;
-                }
+                    Entry::Filtered => {
+                        for cell in &mut matrix {
+                            cell.price_change_filtered_count += 1;
+                        }
+                        progress(state);
+                        continue;
+                    }
+                };
                 eligible += 1;
                 let day = daily.record_setup(setup.close_time_unix)?;
                 if let Some(capture) = original.as_deref_mut() {
                     capture.row(setup.close_time_unix)?;
                 }
-                let mut hits = (matches!(reservation, SetupReservation::Manual)
-                    && objective.observation_cutoff.is_some())
-                .then(|| ShortTouches::new(entry, spec));
-                if hits.is_none() {
+                let (hits, observation) = if manual_cutoff.is_some() {
+                    let (hits, prefix) = scanned
+                        .next()
+                        .ok_or_else(|| request("missing manual SHORT window"))?;
+                    (Some(hits), Some(prefix))
+                } else {
                     let visits = (data.candles.len() as u64)
                         .min(spec.horizon_minutes as u64)
                         .checked_mul(
@@ -844,45 +1019,21 @@ fn evaluate_research_with_output_budget_impl(
                         limits.max_reserved_candle_visits as u128,
                     )?;
                     state.reserved_candle_visits = reserved;
-                }
-                let observation = if let Some(cutoff) = objective.observation_cutoff {
-                    let before = state.reserved_candle_visits;
-                    let prefix = observed_prefix(
-                        &data.candles,
-                        entry_candle.open_time_unix,
-                        spec.horizon_minutes,
-                        cutoff,
-                        cancel,
-                        state.detector.core_steps,
-                        hits.as_mut().map(|h| {
-                            (
-                                h,
-                                &mut state.reserved_candle_visits,
-                                limits.max_reserved_candle_visits,
+                    let observation = objective
+                        .observation_cutoff
+                        .map(|cutoff| {
+                            observed_prefix(
+                                &data.candles,
+                                data.candles[idx].open_time_unix,
+                                spec.horizon_minutes,
+                                cutoff,
+                                cancel,
+                                state.detector.core_steps,
+                                None,
                             )
-                        }),
-                    );
-                    if let (Some(h), Some(a)) = (&hits, accounting.as_deref_mut()) {
-                        // The gap probe is paid even though it does not advance end_index.
-                        let paid = state.reserved_candle_visits - before;
-                        let start = h.start_index as u64;
-                        let end = start + paid;
-                        let v = &mut a.visits;
-                        if let Err(ResistanceEvaluationError::ResourceLimit {
-                            resource: "reserved_candle_visits", ..
-                        }) = &prefix {
-                            a.visit_failed = true;
-                            v.in_original = original.is_some();
-                            v.failed_window_paid = paid;
-                        }
-                        let pass = if original.is_some() { &mut v.original } else { &mut v.matrix };
-                        pass.paid = state.reserved_candle_visits;
-                        pass.distinct += end.saturating_sub(start.max(right));
-                        right = right.max(end);
-                    }
-                    Some(prefix?)
-                } else {
-                    None
+                        })
+                        .transpose()?;
+                    (None, observation)
                 };
                 let candles = observation
                     .as_ref()
