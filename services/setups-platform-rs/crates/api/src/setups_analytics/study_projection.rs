@@ -480,9 +480,9 @@ async fn respond(
             }
             let evaluate = expected.is_some();
             let permit = if evaluate {
-                match state.forecast_cpu.clone().try_acquire_owned() {
-                    Ok(p) => Some(p),
-                    Err(_) => return error_response(StatusCode::CONFLICT, "setups_forecast_busy"),
+                match projection_permit(crate::resources::ComputeBudget::process(), &state.forecast_cpu) {
+                    Some(p) => Some(p),
+                    None => return error_response(StatusCode::CONFLICT, "setups_forecast_busy"),
                 }
             } else {
                 None
@@ -549,8 +549,16 @@ async fn respond(
     }
 }
 
+fn projection_permit(
+    budget: &Arc<crate::resources::ComputeBudget>,
+    lane: &Arc<tokio::sync::Semaphore>,
+) -> Option<impl Send + 'static> {
+    // Both original and combined curves and their daily series coexist until reply.
+    crate::analytics::forecast_permit(budget, lane, 32 << 20)
+}
+
 fn spawn_projection(
-    permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    permit: Option<impl Send + 'static>,
     work: impl FnOnce() -> Value + Send + 'static,
 ) -> tokio::task::JoinHandle<Value> {
     tokio::task::spawn_blocking(move || {
@@ -732,7 +740,8 @@ mod tests {
     #[tokio::test]
     async fn cancelled_projection_holds_lane_until_worker_exits() {
         let lane = Arc::new(tokio::sync::Semaphore::new(1));
-        let permit = lane.clone().try_acquire_owned().unwrap();
+        let budget = crate::resources::ComputeBudget::new(0, 0, 31 << 20);
+        let permit = projection_permit(&budget, &lane).unwrap();
         let (started, ready) = tokio::sync::oneshot::channel();
         let (release, wait) = std::sync::mpsc::channel();
         let worker = spawn_projection(Some(permit), move || {
@@ -743,6 +752,12 @@ mod tests {
         ready.await.unwrap();
         worker.abort();
         assert_eq!(lane.available_permits(), 0);
+        assert!(projection_permit(&budget, &lane).is_none());
+        let shared = crate::resources::ComputeBudget::new(0, 0, 32 << 20);
+        let extra = projection_permit(&shared, &lane).unwrap();
+        assert!(projection_permit(&shared, &lane).is_none());
+        drop(extra);
+        assert!(projection_permit(&shared, &lane).is_some());
         release.send(()).unwrap();
         worker.await.unwrap();
         assert_eq!(lane.available_permits(), 1);

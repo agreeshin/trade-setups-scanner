@@ -1916,9 +1916,16 @@ pub(crate) fn graph_permit(
     budget: &Arc<crate::resources::ComputeBudget>,
     forecast: &Arc<tokio::sync::Semaphore>,
 ) -> Option<impl Send + 'static> {
-    // Reserve solver scratch and JSON curves for up to 3661 days.
+    forecast_permit(budget, forecast, 16 << 20)
+}
+
+pub(crate) fn forecast_permit(
+    budget: &Arc<crate::resources::ComputeBudget>,
+    forecast: &Arc<tokio::sync::Semaphore>,
+    scratch_bytes: u64,
+) -> Option<impl Send + 'static> {
     // Leave the interactive forecast lane free unless shared capacity is busy.
-    let shared = budget.try_acquire(1, 16 << 20, 0);
+    let shared = budget.try_acquire(1, scratch_bytes, 0);
     let interactive = if shared.is_none() {
         Some(forecast.clone().try_acquire_owned().ok()?)
     } else {
