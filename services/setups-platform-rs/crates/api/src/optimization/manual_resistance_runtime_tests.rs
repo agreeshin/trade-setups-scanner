@@ -419,34 +419,56 @@ async fn private_native_manual_terminal_pause_resume_budget_stop_race_and_archiv
 #[tokio::test]
 #[ignore = "requires four available compute slots and sufficient host RAM"]
 async fn native_manual_four_reader_lease_preserves_checkpoint() {
-    check_reader_parity(None).await;
+    let mut reference = None;
+    for (threads, mib, expected) in [(1, 128, 0), (2, 256, 2), (4, 128, 2), (4, 256, 4)] {
+        let checkpoints = reader_checkpoints(threads, mib, expected, 3).await;
+        assert_eq!(reference.get_or_insert_with(|| checkpoints.clone()), &checkpoints);
+    }
 }
 
 async fn check_reader_parity(mut reference: Option<serde_json::Value>) -> serde_json::Value {
     for (threads, mib, expected) in [(1, 128, 0), (4, 128, 2), (4, 256, 4)] {
-        let mut prepared = uncommitted_fixture();
-        prepared.cpu_threads = threads;
-        prepared.max_wave_bytes = mib << 20;
-        let input = Arc::get_mut(&mut prepared.input).unwrap();
-        for i in 1..4 {
-            let mut row = input.instruments[0].clone();
-            row.source.instrument_id += i;
-            row.source.instrument.symbol.push_str(&i.to_string());
-            input.instruments.push(row);
-        }
-        let mut prepared = prepared.initialize().unwrap();
+        let wire = reader_checkpoints(threads, mib, expected, 1).await.pop().unwrap();
+        assert_eq!(reference.get_or_insert_with(|| wire.clone()), &wire);
+    }
+    reference.unwrap()
+}
+
+async fn reader_checkpoints(threads: usize, mib: usize, expected: usize, count: u64) -> Vec<serde_json::Value> {
+    let mut prepared = uncommitted_fixture();
+    assert_eq!(prepared.spec.packet_size, 1);
+    // The final trial returns Finished rather than a resumable checkpoint.
+    if count == 3 {
+        let spec = Arc::get_mut(&mut prepared.spec).unwrap();
+        spec.max_trials = 4;
+        spec.plan.search = serde_json::from_value(json!({"minScore":[1,2,3,4]})).unwrap();
+    }
+    prepared.cpu_threads = threads;
+    prepared.max_wave_bytes = mib << 20;
+    let input = Arc::get_mut(&mut prepared.input).unwrap();
+    for i in 1..4 {
+        let mut row = input.instruments[0].clone();
+        row.source.instrument_id += i;
+        row.source.instrument.symbol.push_str(&i.to_string());
+        input.instruments.push(row);
+    }
+    let mut prepared = prepared.initialize().unwrap();
+    let mut checkpoints = Vec::new();
+    for sequence in 1..=count {
         prepared.confirm(Ok("running".into())).unwrap();
         prepared.run_packet(Arc::new(core::CancelToken::new()), watch::channel(Default::default()).0).await.unwrap();
         assert_eq!(prepared.archive_stats().widest_wave, expected);
         let State::AwaitingAck(pending) = &prepared.state else { panic!("missing checkpoint") };
+        assert_eq!(pending.sequence, sequence);
+        assert_eq!(prepared.progress().native.committed_trials, sequence as usize);
         let saved = &pending.checkpoint;
         core::ResistanceStudyCheckpoint::decode(&saved.bytes, &saved.sha256, &prepared.limits).unwrap();
         let mut wire: serde_json::Value = serde_json::from_slice(&saved.bytes).unwrap();
         // The monotonic runtime is measured separately for each execution.
         assert!(wire["progress"].as_object_mut().unwrap().remove("elapsed_ms").unwrap().is_u64());
-        assert_eq!(reference.get_or_insert_with(|| wire.clone()), &wire);
+        checkpoints.push(wire);
     }
-    reference.unwrap()
+    checkpoints
 }
 
 #[cfg(target_os = "linux")]
