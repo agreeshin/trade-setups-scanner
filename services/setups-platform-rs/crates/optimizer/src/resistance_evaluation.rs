@@ -522,6 +522,20 @@ fn end_open(source: &ResistanceSourceDescriptor, options: &ResistanceBatchOption
     source.through_unix.min((options.to_unix - 1) / 60 * 60)
 }
 
+fn wait_for_archive_worker(
+    done: std::sync::mpsc::Receiver<()>,
+    cancel: &CancelToken,
+    mut check_control: impl FnMut(),
+) {
+    // Only the caller can poll the study clock and forward external cancellation.
+    while !cancel.is_cancelled()
+        && matches!(done.recv_timeout(std::time::Duration::from_millis(25)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout))
+    {
+        check_control();
+    }
+}
+
 fn short_pair(pair: &[crate::ResistanceInstrumentInput], options: &ResistanceBatchOptions) -> bool {
     pair.iter().all(|data| {
         let span = end_open(&data.source, options) - data.source.canonical_start_unix;
@@ -1224,23 +1238,33 @@ fn evaluate_resistance_batch_with_output_budget_impl(
                 let pair_peak = working.saturating_mul(2)
                     .saturating_add(2 * first.core_bytes()).saturating_add(2 * second.core_bytes());
                 debug_assert!(pair_peak <= limits.max_working_bytes);
-                    let mut lane = *limits;
-                    lane.max_output_bytes = (limits.max_output_bytes - output_bytes) / 2;
-                    let mut left = lane;
-                    left.max_output_bytes += output_bytes;
-                    let (left_result, right_result) = std::thread::scope(|scope| {
-                        let right = scope.spawn(|| evaluate_visit(visit + 1, 0, &lane, &mut None,
-                            Some(second), Default::default(), 0, Some(&mut right_account), &mut |_| {}));
-                        let result = evaluate_visit(visit, 0, &left, &mut None, Some(first),
-                            counters, output_bytes, accounting.as_deref_mut(), progress);
-                        (result, right.join().expect("archive worker panicked"))
+                let mut lane = *limits;
+                lane.max_output_bytes = (limits.max_output_bytes - output_bytes) / 2;
+                let mut left = lane;
+                left.max_output_bytes += output_bytes;
+                let (left_result, right_result) = std::thread::scope(|scope| {
+                    let (finished, done) = std::sync::mpsc::sync_channel::<()>(0);
+                    let right = scope.spawn(|| {
+                        let _finished = finished;
+                        evaluate_visit(visit + 1, 0, &lane, &mut None,
+                            Some(second), Default::default(), 0, Some(&mut right_account), &mut |_| {})
                     });
+                    let mut latest = counters;
+                    let result = evaluate_visit(visit, 0, &left, &mut None, Some(first),
+                        counters, output_bytes, accounting.as_deref_mut(), &mut |p| {
+                            latest = p;
+                            progress(p);
+                        });
+                    wait_for_archive_worker(done, cancel, || progress(latest));
+                    (result, right.join().expect("archive worker panicked"))
+                });
                 (left_result, right_result, pair_peak)
             });
             if let Some((left_result, right_result, pair_peak)) = completed {
                     let (left_members, mut next, left_bytes, _, left_entry) = left_result?;
                     let (right_members, delta, right_bytes, _, right_entry) = right_result?;
                     next.core_steps += delta.core_steps;
+                    cancelled(cancel, next.core_steps)?;
                     next.assessments += delta.assessments;
                     next.setups += delta.setups;
                     counters = next;

@@ -173,6 +173,23 @@ fn manual_archive_pair_matches_serial_replay() {
 }
 
 #[test]
+fn archive_wait_polls_control_until_cancel_or_worker_exit() {
+    let cancel = CancelToken::new();
+    let (worker, done) = std::sync::mpsc::sync_channel(0);
+    let mut checks = 0;
+    wait_for_archive_worker(done, &cancel, || {
+        checks += 1;
+        cancel.cancel();
+    });
+    assert_eq!(checks, 1);
+    drop(worker);
+
+    let (worker, done) = std::sync::mpsc::sync_channel(0);
+    drop(worker);
+    wait_for_archive_worker(done, &CancelToken::new(), || panic!("worker already exited"));
+}
+
+#[test]
 fn manual_archive_pair_cancel_and_shared_step_limit() {
     let mut input = input();
     let mut other = input.instruments[0].clone();
