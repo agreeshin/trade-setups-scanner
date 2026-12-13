@@ -28,7 +28,7 @@ futures-core.workspace = true
 hmac.workspace = true
 sha2.workspace = true
 rand.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["io-util"] }
 
 [[bin]]
 name = "setups-platform-server"

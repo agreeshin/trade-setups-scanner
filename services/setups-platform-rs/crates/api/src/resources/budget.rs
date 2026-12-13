@@ -195,6 +195,29 @@ impl ComputeBudget {
 #[allow(dead_code)]
 impl ComputeBudget {
     #[cfg(target_os = "linux")]
+    async fn serve_history_request(
+        &self,
+        mut socket: tokio::net::UnixStream,
+        owner: &std::fs::File,
+        host_free: impl FnOnce() -> Option<u64>,
+        deadline: tokio::time::Instant,
+        _slot: tokio::sync::OwnedSemaphorePermit,
+    ) -> std::io::Result<()> {
+        use std::io::ErrorKind;
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        // One frame per connection. Never restart the clock on partial reads.
+        tokio::time::timeout_at(deadline, async {
+            let mut frame = Vec::new();
+            BufReader::with_capacity(256, &mut socket).take(256).read_until(b'\n', &mut frame).await?;
+            if tokio::time::Instant::now() >= deadline {
+                return Err(ErrorKind::TimedOut.into());
+            }
+            let reply = self.history_request(&mut frame.as_slice(), owner, host_free)?;
+            socket.write_all(format!("{reply}\n").as_bytes()).await
+        }).await.map_err(|_| std::io::Error::from(ErrorKind::TimedOut))?
+    }
+
+    #[cfg(target_os = "linux")]
     fn history_request(
         &self,
         reader: &mut impl std::io::BufRead,
@@ -426,6 +449,55 @@ mod tests {
         assert_eq!(threads(), 2);
         owner.try_lock().unwrap();
         Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn history_deadline_returns_slot_after_slow_read_or_blocked_write() {
+        use std::io::ErrorKind;
+        use std::time::Duration;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::UnixStream;
+        use tokio::time::Instant;
+        let pool = ComputeBudget::new(1, 512 << 20, u64::MAX);
+        let owner = std::fs::File::open("/dev/null").unwrap();
+        let slots = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
+        let serve = |socket, deadline| pool.serve_history_request(
+            socket, &owner, || None, deadline, slots.clone().try_acquire_owned().unwrap(),
+        );
+        let (socket, mut peer) = UnixStream::pair().unwrap();
+        let deadline = Instant::now() + Duration::from_millis(80);
+        let drip = async {
+            for byte in b"[\"epoch\"]\n" {
+                if peer.write_all(&[*byte]).await.is_err() { break; }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        };
+        let (result, ()) = tokio::join!(serve(socket, deadline), drip);
+        assert_eq!(result.unwrap_err().kind(), ErrorKind::TimedOut);
+        assert_eq!(slots.available_permits(), 1);
+
+        let (socket, mut peer) = UnixStream::pair().unwrap();
+        socket.writable().await.unwrap();
+        loop {
+            match socket.try_write(&[0; 4096]) {
+                Ok(n) => assert!(n > 0),
+                Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                Err(e) => panic!("{e}"),
+            }
+        }
+        peer.write_all(b"[\"epoch\"]\n").await.unwrap();
+        let result = serve(socket, Instant::now() + Duration::from_millis(50)).await;
+        assert_eq!(result.unwrap_err().kind(), ErrorKind::TimedOut);
+        assert_eq!(slots.available_permits(), 1);
+
+        let (socket, mut peer) = UnixStream::pair().unwrap();
+        peer.write_all(b"[\"epoch\"]\n").await.unwrap();
+        serve(socket, Instant::now() + Duration::from_secs(1)).await.unwrap();
+        let mut reply = String::new();
+        peer.read_to_string(&mut reply).await.unwrap();
+        assert_eq!(reply, format!("\"{}\"\n", pool.usage.lock().unwrap().history_epoch));
+        assert_eq!(slots.available_permits(), 1);
     }
 
     #[cfg(target_os = "linux")]
