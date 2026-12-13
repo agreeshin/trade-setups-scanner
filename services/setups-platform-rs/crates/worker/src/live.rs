@@ -192,7 +192,8 @@ impl LiveHandle {
 }
 
 /// Data producers never receive the dedicated serial adaptive control pool.
-pub fn start_live_runtime(data_pool: PgPool, control_pool: PgPool, market_url: String, market_key: String) -> LiveHandle {
+pub fn start_live_runtime(data_pool: PgPool, control_pool: PgPool, market_url: String, market_key: String,
+    pressure: setups_mdclient::FreshPressure) -> LiveHandle {
     let stopped = Arc::new(AtomicBool::new(false));
     let notify = Arc::new(Notify::new());
     let task_stopped = stopped.clone();
@@ -201,18 +202,16 @@ pub fn start_live_runtime(data_pool: PgPool, control_pool: PgPool, market_url: S
         // Independent timers: an expensive fixed catch-up must not keep an
         // otherwise current adaptive slot waiting for the next closed minute.
         tokio::join!(
-            live_loop(
+            fixed::run(
                 data_pool.clone(),
-                market_url.clone(),
-                market_key.clone(),
+                setups_mdclient::MarketDataClient::new(&market_url, &market_key).with_fresh_pressure(pressure.clone()),
                 task_stopped.clone(),
                 task_notify.clone()
             ),
             crate::adaptive::adaptive_live_loop(
                 data_pool.clone(),
                 control_pool,
-                market_url,
-                market_key,
+                setups_mdclient::MarketDataClient::new(market_url, market_key).with_fresh_pressure(pressure),
                 task_stopped.clone(),
                 task_notify.clone()
             ),
@@ -224,16 +223,6 @@ pub fn start_live_runtime(data_pool: PgPool, control_pool: PgPool, market_url: S
         notify,
         task,
     }
-}
-
-async fn live_loop(
-    pool: PgPool,
-    market_url: String,
-    market_key: String,
-    stopped: Arc<AtomicBool>,
-    notify: Arc<Notify>,
-) {
-    fixed::run(pool, market_url, market_key, stopped, notify).await;
 }
 
 pub async fn send_web_push_notifications(

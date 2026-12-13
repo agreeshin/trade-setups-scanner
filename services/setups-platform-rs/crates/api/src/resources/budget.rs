@@ -10,6 +10,7 @@ struct Usage {
 
 /// Share one instance across compute lanes. No waiting queue or per-job registry.
 pub struct ComputeBudget {
+    fresh_pressure: setups_mdclient::FreshPressure,
     cpu_reserve: usize,
     memory_reserve: u64,
     memory_ceiling: u64,
@@ -27,7 +28,7 @@ pub struct ComputeLease {
 }
 
 impl ComputeBudget {
-    pub(crate) fn process() -> &'static Arc<Self> {
+    pub fn process() -> &'static Arc<Self> {
         static BUDGET: std::sync::LazyLock<Arc<ComputeBudget>> =
             std::sync::LazyLock::new(|| ComputeBudget::new(1, 512 << 20, u64::MAX));
         &BUDGET
@@ -35,12 +36,17 @@ impl ComputeBudget {
 
     pub fn new(cpu_reserve: usize, memory_reserve: u64, memory_ceiling: u64) -> Arc<Self> {
         Arc::new(Self {
+            fresh_pressure: Default::default(),
             cpu_reserve,
             memory_reserve,
             memory_ceiling,
             usage: Mutex::default(),
             released: tokio::sync::Notify::new(),
         })
+    }
+
+    pub fn fresh_pressure(&self) -> &setups_mdclient::FreshPressure {
+        &self.fresh_pressure
     }
 
     pub(crate) async fn acquire_packet(

@@ -979,10 +979,9 @@ pub async fn adaptive_live_tick(pool:&PgPool,market_url:&str,market_key:&str,sto
     Ok(())
 }
 
-pub(crate) async fn adaptive_live_loop(data_pool:PgPool,control_pool:PgPool,market_url:String,market_key:String,stopped:Arc<AtomicBool>,notify:Arc<tokio::sync::Notify>) {
+pub(crate) async fn adaptive_live_loop(data_pool:PgPool,control_pool:PgPool,client:MarketDataClient,stopped:Arc<AtomicBool>,notify:Arc<tokio::sync::Notify>) {
     let scan_pool=control_pool;let scan_data_pool=data_pool.clone();let scan_stopped=stopped.clone();let scan_notify=notify.clone();
     let scan=async move {
-        let client=MarketDataClient::new(market_url,market_key);
         let mut owner=AdaptiveLiveRuntime::new(AdaptiveRuntimeLimits::default());
         lifecycle::emit(Level::Info,"adaptive_runtime_started",json!({"runtime_instance":owner.worker}));
         while !scan_stopped.load(Ordering::SeqCst) {

@@ -143,6 +143,11 @@ impl MarketDataClient {
         }
     }
 
+    pub fn with_fresh_pressure(mut self, pressure: FreshPressure) -> Self {
+        self.pressure = pressure;
+        self
+    }
+
     pub fn fresh_pressure(&self) -> &FreshPressure {
         &self.pressure
     }

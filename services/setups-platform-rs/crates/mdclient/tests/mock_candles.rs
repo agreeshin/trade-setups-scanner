@@ -87,13 +87,22 @@ async fn pressure_is_shared_by_clones_without_changing_candle_reads() {
             }]})))
         }));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let client = MarketDataClient::new(format!("http://{}", listener.local_addr().unwrap()), "test-key");
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let pressure = setups_mdclient::FreshPressure::default();
+    let client = MarketDataClient::new(&url, "test-key").with_fresh_pressure(pressure.clone());
+    let adaptive = MarketDataClient::new(&url, "test-key").with_fresh_pressure(pressure.clone());
+    let independent = MarketDataClient::new(&url, "test-key");
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let query = CandlesQuery { instrument_id: 42, from_unix: 0, to_unix: 60, after_unix: None, limit: None };
     let timeout = Duration::from_secs(2);
     assert!(client.candles(&query, timeout).await.unwrap().candles.is_empty());
     assert_eq!(client.fresh_pressure().overloaded(), Some(true));
-    client.clone().tail_batch(&TailBatchQuery { instrument_ids: vec![42], from_unix: 0, to_unix: 60 }).await.unwrap();
+    assert_eq!(adaptive.fresh_pressure().overloaded(), Some(true));
+    assert_eq!(independent.fresh_pressure().overloaded(), None);
+    adaptive.clone().tail_batch(&TailBatchQuery { instrument_ids: vec![42], from_unix: 0, to_unix: 60 }).await.unwrap();
+    assert_eq!(pressure.overloaded(), Some(false));
+    independent.candles(&query, timeout).await.unwrap();
+    assert_eq!(independent.fresh_pressure().overloaded(), Some(true));
     assert_eq!(client.fresh_pressure().overloaded(), Some(false));
     client.candles(&CandlesQuery { after_unix: Some(0), ..query }, timeout).await.unwrap();
     assert_eq!(client.fresh_pressure().overloaded(), None);

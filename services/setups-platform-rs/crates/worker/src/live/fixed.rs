@@ -998,8 +998,7 @@ async fn work(
 
 pub(super) async fn run(
     pool: PgPool,
-    url: String,
-    key: String,
+    client: MarketDataClient,
     stopped: Arc<AtomicBool>,
     notify: Arc<Notify>,
 ) {
@@ -1017,7 +1016,7 @@ pub(super) async fn run(
     };
     let mut runtime = Runtime::default();
     let mut preparation = crate::preparation::Preparation::default();
-    let client = Arc::new(MarketDataClient::new(&url, &key));
+    let client = Arc::new(client);
     let native = tokio::spawn(resistance::controller::run(pool.clone(),client.clone(),stopped.clone(),notify.clone()));
     let mut catalog = Vec::new();
     let mut catalog_at = Instant::now() - Duration::from_secs(60);
