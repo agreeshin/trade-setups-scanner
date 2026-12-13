@@ -397,14 +397,16 @@ describe.skipIf(!DATABASE_URL)("persisted HTF no-trade and missing gap coverage"
   });
 
   it("bounds a sparse gap page, checkpoints its retained dependency, and publishes all remaining coverage after restart", async () => {
-    await insertCandles(db, instrumentId, [candle(0), candle(399)]);
-    await mark(1, 398);
+    const concurrent = process.env.HISTORY_TEST_CONCURRENT === "1";
+    const span = concurrent ? 3200 : 400;
+    await insertCandles(db, instrumentId, [candle(0), candle(span - 1)]);
+    await mark(1, span - 2);
     const measured = process.env.HISTORY_TEST_MEMORY === "measured";
     const owner = measured ? configuredHistoryOwner(process.env.HISTORY_DISPATCH_DIR) : undefined;
     if (measured) expect(owner).toBeDefined();
     const admission = owner && vi.spyOn(owner, "runPage");
     const makeWorker = (dispatcher?: HistoryOwner, resume?: typeof saved) => {
-      const instance = new AggregationWorker(db, LIMITS, () => BASE + 400 * 60, (error) => errors.push(error), {
+      const instance = new AggregationWorker(db, LIMITS, () => BASE + span * 60, (error) => errors.push(error), {
         afterRead: async current => {
           if (dispatcher && process.env.HISTORY_TEST_BARRIER) {
             const socket = createConnection(process.env.HISTORY_TEST_BARRIER);
@@ -424,14 +426,14 @@ describe.skipIf(!DATABASE_URL)("persisted HTF no-trade and missing gap coverage"
       return instance;
     };
     const job = await createAggregationJob(db, {
-      instrumentId, timeframes: ["2m", "5m"], fromUnix: BASE, toUnix: BASE + 400 * 60, idempotencyKey: randomUUID(),
+      instrumentId, timeframes: ["2m", "5m"], fromUnix: BASE, toUnix: BASE + span * 60, idempotencyKey: randomUUID(),
     }, LIMITS);
     const first = makeWorker(owner);
     await first.pollOnce(1);
     const saved = await db.selectFrom("aggregation_jobs").selectAll().where("id", "=", job.id).executeTakeFirstOrThrow();
     expect(saved.status).toBe("queued");
     expect(Number(saved.cursor_unix)).toBeGreaterThan(BASE);
-    expect(Number(saved.cursor_unix)).toBeLessThan(BASE + 400 * 60);
+    expect(Number(saved.cursor_unix)).toBeLessThan(BASE + span * 60);
     expect(saved.checkpoint).toMatchObject({ version: 1, accumulators: { "5m": { observedMinutes: 0 } } });
     const firstRows = await stored("2m");
     expect(firstRows.length).toBeGreaterThan(1);
@@ -442,17 +444,20 @@ describe.skipIf(!DATABASE_URL)("persisted HTF no-trade and missing gap coverage"
     expect(fence.to_unix).toBe(saved.cursor_unix);
     await first.stop();
 
-    const resumed = makeWorker(undefined, saved);
+    const resumed = makeWorker(concurrent ? owner : undefined, saved);
     for (let page = 0; page < 20 && (await getAggregationJob(db, job.id)).status !== "done"; page += 1) {
       await resumed.pollOnce(1);
     }
-    expect(await getAggregationJob(db, job.id)).toMatchObject({ status: "done", cursorUnix: BASE + 400 * 60 });
-    if (admission) expect(admission).toHaveBeenCalledTimes(1);
+    expect(await getAggregationJob(db, job.id)).toMatchObject({ status: "done", cursorUnix: BASE + span * 60 });
+    if (concurrent) {
+      expect(admission!.mock.calls.length).toBeGreaterThan(2);
+      console.log("Concurrent history pages", admission!.mock.calls.length);
+    } else if (admission) expect(admission).toHaveBeenCalledTimes(1);
     expect(errors).toEqual([]);
     expect(await db.selectFrom("aggregation_fences").selectAll().where("job_id", "=", job.id).execute()).toEqual([]);
     for (const [timeframe, minutes] of [["2m", 2], ["5m", 5]] as const) {
       const rows = await stored(timeframe);
-      expect(rows.map((row) => row.open_time_unix)).toEqual(Array.from({ length: 400 / minutes }, (_, index) => String(BASE + index * minutes * 60)));
+      expect(rows.map((row) => row.open_time_unix)).toEqual(Array.from({ length: span / minutes }, (_, index) => String(BASE + index * minutes * 60)));
       expect(rows.slice(1, -1)).toMatchObject(Array.from({ length: rows.length - 2 }, () => ({
         ...NULL_OHLCV, real_minutes: 0, expected_minutes: minutes, quality: { noTradeMinutes: minutes, missingMinutes: 0 },
       })));

@@ -464,18 +464,39 @@ async fn mixed_manual_history_checkpoint_parity() -> std::io::Result<()> {
     let pool = crate::resources::ComputeBudget::process();
     let stop = tokio_util::sync::CancellationToken::new();
     let server = pool.start_history_listener(Some(&root), true, stop.clone())?.unwrap();
-    let mut node = tokio::process::Command::new("npm")
+    let concurrent = std::env::var("HISTORY_TEST_CONCURRENT").as_deref() == Ok("1");
+    let mut command = tokio::process::Command::new("npm");
+    if !concurrent { command.env("HISTORY_TEST_BARRIER", root.join("ready")); }
+    else { command.env_remove("HISTORY_TEST_BARRIER"); }
+    let mut node = command
         .args(["test", "--", "test/integration/aggregation-gaps.test.ts", "-t", "bounds a sparse gap page"])
         .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../market-data"))
         .env("HISTORY_DISPATCH_DIR", &root).env("HISTORY_TEST_MEMORY", "measured")
-        .env("HISTORY_TEST_BARRIER", root.join("ready")).kill_on_drop(true).spawn()?;
+        .kill_on_drop(true).spawn()?;
     let result = timeout(Duration::from_secs(30), async {
-        let (mut page, _) = ready.accept().await?;
-        pool.assert_manual_released(true);
-        check_reader_parity(Some(baseline)).await;
-        pool.assert_manual_released(true);
-        page.write_all(b"R").await?;
-        page.shutdown().await?;
+        if concurrent {
+            while pool.history_releases() == 0 {
+                assert!(node.try_wait()?.is_none(), "history exited before first release");
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            let mut completed = 0;
+            let mut confirmed = 0;
+            while node.try_wait()?.is_none() {
+                let before = pool.history_releases();
+                check_reader_parity(Some(baseline.clone())).await;
+                if pool.history_releases() > before { confirmed = completed; }
+                completed += 3;
+            }
+            eprintln!("History releases: {}, SHORT packets between releases: at least {confirmed}", pool.history_releases());
+            assert!(confirmed > 0);
+        } else {
+            let (mut page, _) = ready.accept().await?;
+            pool.assert_manual_released(true);
+            check_reader_parity(Some(baseline)).await;
+            pool.assert_manual_released(true);
+            page.write_all(b"R").await?;
+            page.shutdown().await?;
+        }
         let status = node.wait().await?;
         pool.assert_manual_released(false);
         Ok::<_, std::io::Error>(status)

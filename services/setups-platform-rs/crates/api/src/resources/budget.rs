@@ -7,6 +7,8 @@ use std::time::Instant;
 
 #[derive(Default)]
 struct Usage {
+    #[cfg(test)]
+    history_releases: u64,
     #[cfg(target_os = "linux")]
     history_owner: Option<std::fs::File>,
     history_epoch: u128,
@@ -58,6 +60,11 @@ pub struct ComputeLease {
 }
 
 impl ComputeBudget {
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn history_releases(&self) -> u64 {
+        self.usage.lock().unwrap().history_releases
+    }
+
     #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn assert_manual_released(&self, history_active: bool) {
         let usage = self.usage.lock().unwrap();
@@ -372,6 +379,8 @@ impl ComputeBudget {
         match usage.history {
             HistoryPage::Active { sequence: current, .. } if current == sequence => {
                 usage.history = HistoryPage::Idle(sequence);
+                #[cfg(test)]
+                { usage.history_releases += 1; }
                 drop(usage);
                 self.released.notify_waiters();
                 true
