@@ -1,18 +1,27 @@
-// Private socket pair inherited from the Rust node_history_page_roundtrip test.
+// Private Unix listener created by the Rust node_history_page_roundtrip test.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { open } from "node:fs/promises";
-import { createInterface } from "node:readline";
+import { createConnection } from "node:net";
 import { HistoryOwner } from "../src/aggregation/history-owner.ts";
 
-const lines = createInterface({ input: process.stdin });
-const replies = lines[Symbol.asyncIterator]();
 async function request(...args) {
-  process.stdout.write(JSON.stringify(args) + "\n");
-  const reply = await replies.next();
-  assert.ok(!reply.done);
-  return JSON.parse(reply.value);
+  const socket = createConnection(process.argv[3]);
+  const timer = setTimeout(() => socket.destroy(new Error("history request timeout")), 3000);
+  try {
+    socket.write(JSON.stringify(args) + "\n");
+    let reply = "";
+    for await (const chunk of socket) {
+      assert.ok(reply.length + chunk.length <= 256);
+      reply += chunk.toString("utf8");
+    }
+    assert.ok(reply.endsWith("\n"));
+    return JSON.parse(reply);
+  } finally {
+    clearTimeout(timer);
+    socket.destroy();
+  }
 }
 
 let current;
@@ -39,11 +48,6 @@ const owner = new HistoryOwner({
   release: (...args) => request("release", ...args),
 });
 
-try {
-  assert.equal(await owner.runPage(133 << 20, async () => {
-    assert.equal(await request("work", current), true);
-  }), true);
-} finally {
-  lines.close();
-  process.stdin.destroy();
-}
+assert.equal(await owner.runPage(133 << 20, async () => {
+  assert.equal(await request("epoch"), current);
+}), true);

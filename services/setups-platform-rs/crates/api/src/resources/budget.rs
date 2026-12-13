@@ -400,54 +400,54 @@ mod tests {
     use super::*;
 
     #[cfg(target_os = "linux")]
-    #[test]
+    #[tokio::test]
     #[ignore = "requires market-data dependencies, Node and util-linux flock"]
-    fn node_history_page_roundtrip() -> std::io::Result<()> {
-        use std::io::{BufRead, BufReader, Write};
-        use std::os::{fd::OwnedFd, unix::net::UnixStream};
-        use std::process::{Command, Stdio};
+    async fn node_history_page_roundtrip() -> std::io::Result<()> {
+        use std::os::unix::fs::DirBuilderExt;
         use std::time::Duration;
+        use tokio::time::{Instant, timeout};
+        struct TestDir(std::path::PathBuf);
+        impl Drop for TestDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
         let pool = ComputeBudget::new(1, 512 << 20, u64::MAX);
         let initial = pool.usage.lock().unwrap().history_epoch;
-        let path = std::env::temp_dir().join(format!("history-{initial:x}"));
+        let root = std::env::temp_dir().join(format!("history-{initial:x}"));
+        std::fs::DirBuilder::new().mode(0o700).create(&root)?;
+        let cleanup = TestDir(root.clone());
+        let path = root.join("owner");
+        let address = root.join("dispatcher.sock");
         let owner = std::fs::File::create_new(&path)?;
-        let (socket, peer) = UnixStream::pair()?;
-        socket.set_read_timeout(Some(Duration::from_secs(5)))?;
-        let mut channel = BufReader::new(socket);
-        let mut node = Command::new("node")
+        let listener = tokio::net::UnixListener::bind(&address)?;
+        let slots = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
+        let mut node = tokio::process::Command::new("node")
             .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../market-data"))
-            .args(["--import", "tsx", "test/history-roundtrip.mjs"]).arg(&path)
-            .stdin(Stdio::from(OwnedFd::from(peer.try_clone()?)))
-            .stdout(Stdio::from(OwnedFd::from(peer))).spawn()?;
+            .args(["--import", "tsx", "test/history-roundtrip.mjs"])
+            .arg(&path).arg(&address).kill_on_drop(true).spawn()?;
         let threads = || pool.acquire_with(2, 24 << 20, 128 << 20,
             |page| capacity((820 << 20) - page)).unwrap().threads();
-        let result = (|| -> std::io::Result<()> {
-            let mut line = String::new();
-            for step in ["epoch", "rotate", "sync", "reserve", "work", "release"] {
-                let reply = if step == "work" {
-                    use std::io::Read;
-                    (&mut channel).take(256).read_line(&mut line)?;
-                    let epoch = pool.usage.lock().unwrap().history_epoch;
-                    assert_eq!(serde_json::from_str::<serde_json::Value>(&line)?, serde_json::json!(["work", epoch.to_string()]));
-                    assert!(pool.rotate_history(epoch, &owner)?.is_none());
-                    assert_eq!(pool.usage.lock().unwrap().history.reserved(), 133 << 20);
-                    assert_eq!(threads(), 1);
-                    serde_json::json!(true)
-                } else {
-                    if step == "reserve" { assert_eq!(threads(), 2); }
-                    pool.history_request(&mut channel, &owner, || Some(820 << 20))?
-                };
-                writeln!(channel.get_mut(), "{reply}")?;
+        for step in ["epoch", "rotate", "sync", "reserve", "work", "release"] {
+            let (socket, _) = timeout(Duration::from_secs(5), listener.accept()).await??;
+            if step == "reserve" { assert_eq!(threads(), 2); }
+            if step == "work" {
+                let epoch = pool.usage.lock().unwrap().history_epoch;
+                assert!(pool.rotate_history(epoch, &owner)?.is_none());
+                assert_eq!(pool.usage.lock().unwrap().history.reserved(), 133 << 20);
+                assert_eq!(threads(), 1);
             }
-            Ok(())
-        })();
-        drop(channel);
-        let status = node.wait()?;
-        std::fs::remove_file(path)?;
-        result?;
-        assert!(status.success());
+            let slot = slots.clone().try_acquire_owned().unwrap();
+            assert!(slots.clone().try_acquire_owned().is_err());
+            pool.serve_history_request(socket, &owner, || Some(820 << 20),
+                Instant::now() + Duration::from_secs(2), slot).await?;
+            assert_eq!(slots.available_permits(), 1);
+        }
+        assert!(timeout(Duration::from_secs(5), node.wait()).await??.success());
         assert_eq!(threads(), 2);
         owner.try_lock().unwrap();
+        drop((listener, owner, cleanup));
+        assert!(!root.try_exists()?);
         Ok(())
     }
 
