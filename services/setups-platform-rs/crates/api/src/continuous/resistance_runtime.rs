@@ -211,6 +211,29 @@ async fn cpu<T: Send + 'static>(
     result
 }
 
+async fn search_slot(
+    budget: &Arc<crate::resources::ComputeBudget>,
+    limits: &core::ResistanceStudyLimits,
+    cancel: &CancellationToken,
+    shutdown: &CancellationToken,
+    deadline_ms: i64,
+) -> Result<crate::resources::ComputeLease, JobError> {
+    // The frozen input is resident. Only the serial packet's incremental
+    // allocations compete with Manual; expired resumes still need to finalize.
+    let detector = &limits.research.detector;
+    let shared = limits.max_retained_bytes as u64 + limits.max_checkpoint_bytes as u64
+        + detector.max_output_bytes as u64;
+    let wait_ms = deadline_ms.saturating_sub(chrono::Utc::now().timestamp_millis()).max(2000);
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Err(interrupted()),
+        _ = shutdown.cancelled() => Err(suspended()),
+        lease = budget.acquire_packet(1, shared, detector.max_working_bytes as u64) => Ok(lease),
+        _ = tokio::time::sleep(Duration::from_millis(wait_ms as u64)) =>
+            Err(JobError::new("resource_limit", "No CPU or memory available for continuous SHORT packet")),
+    }
+}
+
 /// Closed until the atomic producer/HTTP/native-consumer cut is verified.
 /// This is trusted service code, never a request, saved spec or permission bit.
 const NATIVE_HANDOFF_POLICY: storage::HandoffPolicy = storage::HandoffPolicy::Blocked;
@@ -439,10 +462,15 @@ async fn run_with_handoff_policy(
                 .map_err(|e| engine(e.into()))?;
         loop {
             check_shutdown(shutdown)?;
+            let lease = search_slot(
+                crate::resources::ComputeBudget::process(), &limits.study, cancel, shutdown,
+                spec.deadline_unix_ms,
+            ).await?;
             let cpu_spec = spec.clone();
             let cpu_input = input.clone();
             let resume = checkpoint.take();
             let (exit, returned, progress) = cpu(cancel, move |token| {
+                let _lease = lease;
                 let restored = resume
                     .as_ref()
                     .map(|bytes| {

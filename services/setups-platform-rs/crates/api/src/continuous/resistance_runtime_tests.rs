@@ -166,6 +166,39 @@ impl Drop for DropProbe {
 }
 
 #[tokio::test]
+async fn native_search_slot_shares_manual_budget_and_releases_before_persistence() {
+    use crate::resources::ComputeBudget;
+    let mut limits = core::ResistanceStudyLimits::default();
+    limits.max_retained_bytes = 100;
+    limits.max_checkpoint_bytes = 100;
+    limits.research.detector.max_output_bytes = 100;
+    limits.research.detector.max_working_bytes = 500;
+    let budget = ComputeBudget::new(0, 0, 800);
+    let manual = budget.try_acquire(1, 1, 0).unwrap();
+    for stop in [true, false] {
+        let cancel = CancellationToken::new();
+        let shutdown = CancellationToken::new();
+        let slot = search_slot(&budget, &limits, &cancel, &shutdown, 0);
+        tokio::pin!(slot);
+        assert!(tokio::time::timeout(Duration::from_millis(10), &mut slot).await.is_err());
+        if stop { cancel.cancel(); } else { shutdown.cancel(); }
+        let error = slot.await.err().expect("blocked search must not start");
+        assert_eq!(error.code, if stop { "chain_interrupted" } else { "chain_suspended" });
+    }
+    drop(manual);
+    let cancel = CancellationToken::new();
+    let shutdown = CancellationToken::new();
+    let lease = search_slot(&budget, &limits, &cancel, &shutdown, 0).await.unwrap();
+    let probe = budget.clone();
+    cpu(&cancel, move |_| {
+        let _lease = lease;
+        assert!(probe.try_acquire(1, 1, 0).is_none());
+        Ok(())
+    }).await.unwrap();
+    assert!(budget.try_acquire(1, 800, 0).is_some());
+}
+
+#[tokio::test]
 async fn native_cpu_worker_error_drops_resources_before_returning() {
     let drops = Arc::new(AtomicUsize::new(0));
     let owned = drops.clone();
