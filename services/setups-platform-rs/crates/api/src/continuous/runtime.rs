@@ -970,6 +970,69 @@ mod persistence_tests {
         }).await;
     }
 
+    #[tokio::test]
+    #[ignore = "requires disposable TEST_DATABASE_URL; run alone with two and eight CPUs"]
+    async fn mixed_spike_searches_and_short_match_serial_results() {
+        use crate::optimization::manual_runtime::reader_checkpoints;
+        isolated(|pool| async move {
+            let (job, input, config) = committed_input(&pool).await;
+            let mut rise: StudyRequest = serde_json::from_value(job.spec).unwrap();
+            let mut input = Arc::unwrap_or_clone(input);
+            let mut second = input.instruments[0].clone();
+            second.instrument.symbol = "ETHUSDT".into();
+            rise.instruments.push(second.instrument.clone());
+            input.instruments.push(second);
+            let mut fall = rise.clone();
+            fall.algorithm_id = "price_drop_volume_spike".into();
+            fall.direction = setups_analytics::TradeDirection::Long;
+            let threshold = fall.algorithm_params.remove("priceGrowthPct").unwrap();
+            fall.algorithm_params.insert("priceDropPct".into(), threshold);
+            let input = Arc::new(input);
+            let search = |spec: StudyRequest, mixed: bool| {
+                let input = input.clone();
+                let limits = config.optimizer.study_limits();
+                let observation_cutoff = job.observation_cutoff;
+                tokio::task::spawn_blocking(move || {
+                    let cancel = CancelToken::new();
+                    let grants = AtomicUsize::new(0);
+                    let attempts = AtomicUsize::new(0);
+                    let exit = core::search_continuous_budgeted(
+                        &spec, &input, ContinuousContext { observation_cutoff }, &limits,
+                        core::ContinuousSearchControl { cancel: &cancel, pause: &cancel,
+                            remaining_budget: Duration::from_secs(30), resume_checkpoint: None,
+                            max_checkpoint_bytes: recovery::MAX_CHECKPOINT_BYTES },
+                        &|bytes| {
+                            if !mixed { return None; }
+                            attempts.fetch_add(1, Ordering::Relaxed);
+                            let lease = spike_pair(crate::resources::ComputeBudget::process(), bytes)?;
+                            grants.fetch_add(1, Ordering::Relaxed);
+                            Some(lease)
+                        }, |_| {}, |_, _| Ok(core::CheckpointAction::Continue),
+                    ).unwrap();
+                    let core::ContinuousSearchExit::Completed(mut outcome) = exit else { panic!("paused") };
+                    assert!(outcome.progress.evaluated_candidates > 0);
+                    if mixed {
+                        let attempts = attempts.into_inner();
+                        let grants = grants.into_inner();
+                        assert!(attempts > 0);
+                        if std::thread::available_parallelism().unwrap().get() <= 2 { assert_eq!(grants, 0); }
+                        eprintln!("{}: {grants}/{attempts} pairs", spec.algorithm_id);
+                    }
+                    outcome.progress.elapsed_seconds = 0.0;
+                    outcome
+                })
+            };
+            let rise_ref = search(rise.clone(), false).await.unwrap();
+            let fall_ref = search(fall.clone(), false).await.unwrap();
+            let short_ref = reader_checkpoints(1, 128, &[0], 1, 8).await;
+            let (a, b, short) = tokio::join!(search(rise, true), search(fall, true),
+                reader_checkpoints(4, 256, &[0, 2, 4], 1, 8));
+            assert_eq!(a.unwrap(), rise_ref);
+            assert_eq!(b.unwrap(), fall_ref);
+            assert_eq!(short, short_ref);
+        }).await;
+    }
+
     async fn fault_after_actual_commit(operation:&'static str,failures:usize) {
         fault_after_actual_commit_at(operation,failures,None).await
     }

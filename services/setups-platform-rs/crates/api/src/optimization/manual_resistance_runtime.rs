@@ -809,3 +809,5 @@ pub(super) async fn stopped_result(
 #[cfg(test)]
 #[path = "manual_resistance_runtime_tests.rs"]
 mod tests;
+#[cfg(test)]
+pub(crate) use tests::reader_checkpoints;

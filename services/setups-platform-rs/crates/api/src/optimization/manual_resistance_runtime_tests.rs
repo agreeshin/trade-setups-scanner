@@ -466,7 +466,7 @@ async fn check_reader_parity(mut reference: Option<serde_json::Value>) -> serde_
     reference.unwrap()
 }
 
-async fn reader_checkpoints(threads: usize, mib: usize, expected: &[usize], count: u64, instruments: i64) -> Vec<serde_json::Value> {
+pub(crate) async fn reader_checkpoints(threads: usize, mib: usize, expected: &[usize], count: u64, instruments: i64) -> Vec<serde_json::Value> {
     let mut prepared = uncommitted_fixture();
     assert_eq!(prepared.spec.packet_size, 1);
     // The final trial returns Finished rather than a resumable checkpoint.

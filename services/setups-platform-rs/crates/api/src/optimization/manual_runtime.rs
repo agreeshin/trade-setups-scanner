@@ -9,6 +9,8 @@ use setups_optimizer::{self as core,ManualSearchControl,ManualSearchExit,Checkpo
 #[allow(dead_code)]
 #[path = "manual_resistance_runtime.rs"]
 pub(super) mod resistance;
+#[cfg(test)]
+pub(crate) use resistance::reader_checkpoints;
 
 #[allow(dead_code)]
 #[path = "manual_resistance_orchestration.rs"]
