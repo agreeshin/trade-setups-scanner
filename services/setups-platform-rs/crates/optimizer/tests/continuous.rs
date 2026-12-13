@@ -218,8 +218,7 @@ fn continuous_search_materialization_and_reanalysis_preserve_exact_scope_and_axe
     );
 }
 
-#[test]
-fn continuous_materialization_preserves_spike_drop_signals() {
+fn drop_fixture() -> (StudyRequest, StudyInput, AlgorithmParams) {
     let params = AlgorithmParams::SpikeDrop(SpikeDropParams {
         baseline_long_days: 1,
         baseline_short_days: 1,
@@ -239,6 +238,13 @@ fn continuous_materialization_preserves_spike_drop_signals() {
         candle.low = close * 0.98;
         candle.close = close;
     }
+    (spec, data, params)
+}
+
+#[test]
+fn continuous_materialization_preserves_spike_drop_signals() {
+    let (spec, data, params) = drop_fixture();
+    let instrument = &data.instruments[0];
     let context = context(&spec);
     let bounds = required_continuous_input_bounds(&spec, context).unwrap();
     let mut legacy = PriceVolumeSpikeDetector::with_params(params, None).unwrap();
@@ -252,6 +258,75 @@ fn continuous_materialization_preserves_spike_drop_signals() {
         &spec, &data, &candidate(&spec), context, &StudyLimits::default(), &CancelToken::new(),
     ).unwrap().unwrap();
     assert_eq!(replay.instruments[0].setups, expected);
+}
+
+#[test]
+fn spike_scope_preserves_order_and_shares_candidate_limits() {
+    let (drop_spec, drop_data, _) = drop_fixture();
+    for (mut spec, mut data) in [(request(), snapshot(1500)), (drop_spec, drop_data)] {
+        let mut second = data.instruments[0].clone();
+        second.instrument.symbol = "AAAUSDT".into();
+        spec.instruments.push(second.instrument.clone());
+        data.instruments.push(second);
+        let run = |limits: &StudyLimits| materialize_continuous(
+            &spec, &data, &candidate(&spec), context(&spec), limits, &CancelToken::new(),
+        );
+        let mut limits = StudyLimits::default();
+        let replay = run(&limits).unwrap().unwrap();
+        let rows = &replay.instruments;
+        assert!(rows.iter().map(|r| &r.instrument).eq(&spec.instruments));
+        assert!(!rows[0].setups.is_empty());
+        assert_eq!(rows[0].setups, rows[1].setups);
+        let total = rows[0].setups.len() * 2;
+        limits.max_setups_per_candidate = total - 1;
+        assert!(matches!(run(&limits), Err(StudyError::ResourceLimit { resource, requested, .. })
+            if resource == "setups_per_candidate" && requested == total));
+        limits.max_setups_per_candidate = total;
+
+        // Discover the boundary without duplicating the allocator's growth policy.
+        let (mut low, mut high) = (0, limits.max_working_bytes);
+        while high - low > 1 {
+            limits.max_working_bytes = low + (high - low) / 2;
+            match run(&limits) {
+                Ok(Some(_)) => high = limits.max_working_bytes,
+                Err(StudyError::ResourceLimit { resource, .. }) if resource == "continuous_working_bytes" => low = limits.max_working_bytes,
+                other => panic!("unexpected outcome: {other:?}"),
+            }
+        }
+        limits.max_working_bytes = high;
+        assert_eq!(run(&limits).unwrap().unwrap().instruments[1].setups, rows[1].setups);
+        limits.max_working_bytes = low;
+        assert!(matches!(run(&limits), Err(StudyError::ResourceLimit { requested, .. }) if requested == high));
+        // Same scope and byte cap, but no retained setup buffer for the first instrument.
+        let mut quiet = data.clone();
+        for bar in &mut quiet.instruments[0].detector_bars {
+            bar.quote_turnover = "10".into();
+        }
+        let reduced = materialize_continuous(
+            &spec, &quiet, &candidate(&spec), context(&spec), &limits, &CancelToken::new(),
+        ).unwrap().unwrap();
+        assert!(reduced.instruments[0].setups.is_empty());
+        assert_eq!(reduced.instruments[1].setups, rows[1].setups);
+        #[cfg(feature = "replay-test-support")]
+        {
+            let cancel = CancelToken::new();
+            let passes = std::cell::Cell::new(0);
+            let result = materialize_continuous_fixture(
+                &spec, &data, &candidate(&spec), context(&spec), &StudyLimits::default(), &cancel,
+                (&spec.algorithm_id, &spec.algorithm_version), |params| {
+                    passes.set(passes.get() + 1);
+                    if passes.get() == 2 { cancel.cancel(); }
+                    let mut detector = PriceVolumeSpikeDetector::with_params(params.clone(), None).unwrap();
+                    Ok(move |bar: &DetectorBar| {
+                        let pushed = detector.push(bar).unwrap();
+                        Ok((pushed.status, pushed.setup))
+                    })
+                },
+            ).unwrap();
+            assert_eq!(passes.get(), 2);
+            assert!(result.is_none());
+        }
+    }
 }
 
 #[test]
