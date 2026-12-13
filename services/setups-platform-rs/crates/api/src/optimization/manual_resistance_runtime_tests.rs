@@ -419,7 +419,10 @@ async fn private_native_manual_terminal_pause_resume_budget_stop_race_and_archiv
 #[tokio::test]
 #[ignore = "requires four available compute slots and sufficient host RAM"]
 async fn native_manual_four_reader_lease_preserves_checkpoint() {
-    let mut reference = None;
+    check_reader_parity(None).await;
+}
+
+async fn check_reader_parity(mut reference: Option<serde_json::Value>) -> serde_json::Value {
     for (threads, mib, expected) in [(1, 128, 0), (4, 128, 2), (4, 256, 4)] {
         let mut prepared = uncommitted_fixture();
         prepared.cpu_threads = threads;
@@ -443,6 +446,46 @@ async fn native_manual_four_reader_lease_preserves_checkpoint() {
         assert!(wire["progress"].as_object_mut().unwrap().remove("elapsed_ms").unwrap().is_u64());
         assert_eq!(reference.get_or_insert_with(|| wire.clone()), &wire);
     }
+    reference.unwrap()
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "requires disposable AGGREGATION_GAPS_TEST_DATABASE_URL, Node, flock and four CPU slots"]
+async fn mixed_manual_history_checkpoint_parity() -> std::io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    use tokio::io::AsyncWriteExt;
+    use tokio::time::{Duration, timeout};
+    assert!(std::env::var_os("AGGREGATION_GAPS_TEST_DATABASE_URL").is_some());
+    let baseline = check_reader_parity(None).await;
+    let root = std::env::temp_dir().join(format!("mixed-{:x}", rand::random::<u128>()));
+    std::fs::DirBuilder::new().mode(0o700).create(&root)?;
+    let ready = tokio::net::UnixListener::bind(root.join("ready"))?;
+    let pool = crate::resources::ComputeBudget::process();
+    let stop = tokio_util::sync::CancellationToken::new();
+    let server = pool.start_history_listener(Some(&root), true, stop.clone())?.unwrap();
+    let mut node = tokio::process::Command::new("npm")
+        .args(["test", "--", "test/integration/aggregation-gaps.test.ts", "-t", "bounds a sparse gap page"])
+        .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../market-data"))
+        .env("HISTORY_DISPATCH_DIR", &root).env("HISTORY_TEST_MEMORY", "measured")
+        .env("HISTORY_TEST_BARRIER", root.join("ready")).kill_on_drop(true).spawn()?;
+    let result = timeout(Duration::from_secs(30), async {
+        let (mut page, _) = ready.accept().await?;
+        pool.assert_manual_released(true);
+        check_reader_parity(Some(baseline)).await;
+        pool.assert_manual_released(true);
+        page.write_all(b"R").await?;
+        page.shutdown().await?;
+        let status = node.wait().await?;
+        pool.assert_manual_released(false);
+        Ok::<_, std::io::Error>(status)
+    }).await;
+    stop.cancel();
+    server.await.unwrap();
+    drop(ready);
+    std::fs::remove_dir_all(root)?;
+    assert!(result??.success());
+    Ok(())
 }
 
 #[test]

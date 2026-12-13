@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { createConnection } from "node:net";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { sql, type Kysely, type Selectable } from "kysely";
 import { createDb } from "../../src/db/db.js";
@@ -405,6 +406,13 @@ describe.skipIf(!DATABASE_URL)("persisted HTF no-trade and missing gap coverage"
     const makeWorker = (dispatcher?: HistoryOwner, resume?: typeof saved) => {
       const instance = new AggregationWorker(db, LIMITS, () => BASE + 400 * 60, (error) => errors.push(error), {
         afterRead: async current => {
+          if (dispatcher && process.env.HISTORY_TEST_BARRIER) {
+            const socket = createConnection(process.env.HISTORY_TEST_BARRIER);
+            socket.setTimeout(4000, () => socket.destroy(new Error("SHORT barrier timeout")));
+            let reply = "";
+            for await (const chunk of socket) reply += chunk;
+            expect(reply).toBe("R");
+          }
           if (!resume) return;
           expect(current.id).toBe(resume.id);
           expect(current.cursor_unix).toBe(resume.cursor_unix);

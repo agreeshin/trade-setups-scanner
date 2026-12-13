@@ -58,6 +58,17 @@ pub struct ComputeLease {
 }
 
 impl ComputeBudget {
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn assert_manual_released(&self, history_active: bool) {
+        let usage = self.usage.lock().unwrap();
+        assert_eq!((usage.threads, usage.bytes, usage.pending), (0, 0, 0));
+        if history_active {
+            assert!(matches!(usage.history, HistoryPage::Active { bytes: 1.., .. }));
+        } else {
+            assert_eq!(usage.history, HistoryPage::Idle(1));
+        }
+    }
+
     pub fn process() -> &'static Arc<Self> {
         static BUDGET: std::sync::LazyLock<Arc<ComputeBudget>> =
             std::sync::LazyLock::new(|| ComputeBudget::new(1, 512 << 20, u64::MAX));
