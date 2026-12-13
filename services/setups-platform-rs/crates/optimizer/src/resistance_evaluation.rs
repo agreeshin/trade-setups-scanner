@@ -1249,10 +1249,13 @@ fn evaluate_resistance_batch_with_output_budget_impl(
                     .saturating_add(frame_budget)
                     .saturating_add(store.extra_stream_bytes());
                 let wave_working = working.saturating_add(extra.saturating_mul(width - 1));
-                if wave_working >= limits.max_working_bytes {
+                // Only concurrent scratch may use the wider lease. Per-stream,
+                // analytics and Original limits remain the study's own limits.
+                let wave_limit = limits.max_working_bytes.max(store.wave_bytes);
+                if wave_working >= wave_limit {
                     continue;
                 }
-                let available = (limits.max_working_bytes - wave_working) / 2;
+                let available = (wave_limit - wave_working) / 2;
                 let remaining = limits.max_core_steps.saturating_sub(counters.core_steps);
                 let steps_before = store.stats().core_steps;
                 let mut latest = counters;
@@ -1279,7 +1282,7 @@ fn evaluate_resistance_batch_with_output_budget_impl(
                     };
                     let Some(streams) = streams else { continue };
                     let wave_peak = wave_working + streams.iter().map(|s| 2 * s.core_bytes()).sum::<usize>();
-                    debug_assert!(wave_peak <= limits.max_working_bytes);
+                    debug_assert!(wave_peak <= wave_limit);
                     let mut streams = streams.into_iter();
                     let first = streams.next().unwrap();
                     let (left_result, others) = std::thread::scope(|scope| {
@@ -1391,6 +1394,7 @@ fn evaluate_resistance_batch_with_output_budget_impl(
                 cancelled(cancel, next.core_steps)?;
                 counters = next;
                 output_bytes = used;
+                store.record_wave(width);
                 peak = peak.max(wave_peak);
                 for (index, consumer, mut result) in members {
                     result.next_open_at = consumer.next_open_at();

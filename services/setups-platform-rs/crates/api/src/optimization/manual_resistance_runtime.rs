@@ -164,6 +164,7 @@ impl PacketWork {
 /// The caller controls packet admission and owns its final typed result/archive.
 pub(super) struct Prepared {
     cpu_threads: usize,
+    max_wave_bytes: usize,
     identity: serde_json::Value,
     input_hash: String,
     spec: Arc<ResistanceNativeStudySpec>,
@@ -277,6 +278,7 @@ pub(super) async fn prepare(
         .map_err(|error| engine(error.into()))?;
     let prepared = Prepared {
         cpu_threads: config.cpu_threads,
+        max_wave_bytes: config.max_working_bytes,
         identity: expected,
         input_hash: String::new(),
         spec: Arc::new(spec),
@@ -348,14 +350,17 @@ impl Prepared {
         // consuming the confirmed cursor, never while awaiting database I/O.
         let limits = self.limits;
         updates.send_replace(PacketWork::default());
+        let mut wave = limits.research.detector;
+        let scratch = wave.max_working_bytes;
+        wave.max_working_bytes = self.max_wave_bytes.min(scratch.saturating_mul(self.cpu_threads));
         let lease = tokio::time::timeout(
             std::time::Duration::from_secs(2),
             crate::resources::ComputeBudget::process().acquire_packet(
                 self.cpu_threads.min(self.archives.as_ref().map_or(1, |archives| {
-                    archives.reader_demand(&self.input, &self.spec.options, &limits.research.detector)
+                    archives.reader_demand(&self.input, &self.spec.options, &wave)
                 })),
                 limits.max_retained_bytes as u64 + limits.max_checkpoint_bytes as u64,
-                limits.research.detector.max_working_bytes as u64,
+                scratch as u64,
             ),
         ).await.map_err(|_| JobError::new(
             "resource_limit",
@@ -365,7 +370,7 @@ impl Prepared {
             .archives
             .take()
             .ok_or_else(|| invalid("native operation archive released; resume through prepare"))?;
-        archives.set_reader_threads(lease.threads());
+        archives.set_reader_budget(lease.threads(), wave.max_working_bytes.min(scratch.saturating_mul(lease.threads())));
         let State::Ready(resume) = std::mem::replace(&mut self.state, State::Running) else {
             unreachable!()
         };

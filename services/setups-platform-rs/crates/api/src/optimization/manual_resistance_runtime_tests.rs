@@ -60,6 +60,7 @@ fn uncommitted_fixture() -> Prepared {
     };
     Prepared {
         cpu_threads: 2,
+        max_wave_bytes: 256 << 20,
         identity: json!({}),
         input_hash: String::new(),
         spec: Arc::new(spec),
@@ -413,6 +414,35 @@ async fn private_native_manual_terminal_pause_resume_budget_stop_race_and_archiv
         assert_eq!(utc.original_daily.iter().map(|d|d.tp_count).sum::<u64>(),projection.archive.as_ref().unwrap().minutes.iter().map(|p|p.tp_count).sum::<u64>());
         assert_eq!(local.original_daily.iter().map(|d|d.sl_count).sum::<u64>(),projection.archive.as_ref().unwrap().minutes.iter().map(|p|p.sl_count).sum::<u64>());
     }).await;
+}
+
+#[tokio::test]
+#[ignore = "requires four available compute slots and sufficient host RAM"]
+async fn native_manual_four_reader_lease_preserves_checkpoint() {
+    let mut reference = None;
+    for (threads, mib, expected) in [(1, 128, 0), (4, 128, 2), (4, 256, 4)] {
+        let mut prepared = uncommitted_fixture();
+        prepared.cpu_threads = threads;
+        prepared.max_wave_bytes = mib << 20;
+        let input = Arc::get_mut(&mut prepared.input).unwrap();
+        for i in 1..4 {
+            let mut row = input.instruments[0].clone();
+            row.source.instrument_id += i;
+            row.source.instrument.symbol.push_str(&i.to_string());
+            input.instruments.push(row);
+        }
+        let mut prepared = prepared.initialize().unwrap();
+        prepared.confirm(Ok("running".into())).unwrap();
+        prepared.run_packet(Arc::new(core::CancelToken::new()), watch::channel(Default::default()).0).await.unwrap();
+        assert_eq!(prepared.archive_stats().widest_wave, expected);
+        let State::AwaitingAck(pending) = &prepared.state else { panic!("missing checkpoint") };
+        let saved = &pending.checkpoint;
+        core::ResistanceStudyCheckpoint::decode(&saved.bytes, &saved.sha256, &prepared.limits).unwrap();
+        let mut wire: serde_json::Value = serde_json::from_slice(&saved.bytes).unwrap();
+        // The monotonic runtime is measured separately for each execution.
+        assert!(wire["progress"].as_object_mut().unwrap().remove("elapsed_ms").unwrap().is_u64());
+        assert_eq!(reference.get_or_insert_with(|| wire.clone()), &wire);
+    }
 }
 
 #[test]

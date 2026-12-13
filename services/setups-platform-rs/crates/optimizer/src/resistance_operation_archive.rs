@@ -36,6 +36,7 @@ impl Default for ResistanceOperationArchiveLimits {
 }
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ResistanceOperationArchiveStats {
+    pub widest_wave: usize,
     /// Actual successful producer calls, including a subsequently aborted spool.
     pub core_steps: u64,
     pub builds: u64,
@@ -58,6 +59,7 @@ pub(super) struct Entry {
 }
 pub struct ResistanceOperationArchives {
     pub(super) reader_threads: usize,
+    pub(super) wave_bytes: usize,
     pub(super) verified: Option<ResistanceVerifiedInput>,
     directory: PathBuf,
     limits: ResistanceOperationArchiveLimits,
@@ -75,6 +77,14 @@ pub(super) fn identity_bytes(ids: &[Identity]) -> usize {
 impl ResistanceOperationArchives {
     pub fn set_reader_threads(&mut self, granted: usize) {
         self.reader_threads = granted.clamp(1, 4);
+        self.wave_bytes = 0;
+    }
+    pub fn set_reader_budget(&mut self, granted: usize, bytes: usize) {
+        self.set_reader_threads(granted);
+        self.wave_bytes = bytes;
+    }
+    pub(super) fn record_wave(&mut self, width: usize) {
+        self.stats.widest_wave = self.stats.widest_wave.max(width);
     }
     /// root must exist. Only a fresh private child directory is ever removed.
     pub fn new(root: &Path, limits: ResistanceOperationArchiveLimits) -> Result<Self> {
@@ -115,6 +125,7 @@ impl ResistanceOperationArchives {
                 Ok(()) => {
                     return Ok(Self {
                         reader_threads: 1,
+                        wave_bytes: 0,
                         verified: None,
                         directory,
                         limits,

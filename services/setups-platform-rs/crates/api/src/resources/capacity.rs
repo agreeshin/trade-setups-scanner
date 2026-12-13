@@ -70,8 +70,11 @@ impl HostCapacity {
                 }
                 usize::try_from(quota.parse::<u64>().ok()? / period).ok()
             });
-            // The real hierarchy root has no controller limits.
-            if dir != root || cpu.is_some() {
+            // A parent may not delegate CPU to this child. In that case
+            // cpu.max is absent by design; continue checking the ancestors.
+            let inherited = cpu.is_none() && (dir == root || read(&dir.join("cgroup.controllers"))
+                .is_some_and(|s| !s.split_whitespace().any(|name| name == "cpu")));
+            if !inherited {
                 capacity.cpu_threads = capacity.cpu_threads.min(quota.unwrap_or(1).max(1));
             }
             let limit = read(&dir.join("memory.max"));
@@ -111,7 +114,7 @@ mod tests {
                         "/proc/self/cgroup" => "0::/jobs/manual\n",
                         "/proc/meminfo" => "MemAvailable:  1048576 kB\n",
                         "/sys/fs/cgroup/cgroup.controllers" => "cpu memory",
-                        "/sys/fs/cgroup/jobs/manual/cpu.max" => "max 100000",
+                        "/sys/fs/cgroup/jobs/manual/cgroup.controllers" => "memory pids",
                         "/sys/fs/cgroup/jobs/manual/memory.max" => "max",
                         "/sys/fs/cgroup/jobs/cpu.max" => cpu,
                         "/sys/fs/cgroup/jobs/memory.max" => "2147483648",
