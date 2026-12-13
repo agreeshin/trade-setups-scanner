@@ -479,7 +479,7 @@ async fn respond(
                 );
             }
             let evaluate = expected.is_some();
-            let _permit = if evaluate {
+            let permit = if evaluate {
                 match state.forecast_cpu.clone().try_acquire_owned() {
                     Ok(p) => Some(p),
                     Err(_) => return error_response(StatusCode::CONFLICT, "setups_forecast_busy"),
@@ -541,12 +541,23 @@ async fn respond(
             };
             // Even GET's sealed curve materialization/validation is bounded and
             // off the I/O executor. GET never enters the diagnostic evaluator.
-            match tokio::task::spawn_blocking(work).await {
+            match spawn_projection(permit, work).await {
                 Ok(value) => reply(value),
                 Err(_) => read_error(),
             }
         }
     }
+}
+
+fn spawn_projection(
+    permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    work: impl FnOnce() -> Value + Send + 'static,
+) -> tokio::task::JoinHandle<Value> {
+    tokio::task::spawn_blocking(move || {
+        // A disconnected HTTP caller cannot stop a running blocking computation.
+        let _permit = permit;
+        work()
+    })
 }
 
 type Loaded = (
@@ -716,6 +727,25 @@ mod tests {
     #[allow(dead_code, unused_imports)]
     mod fixture {
         include!("../../tests/fixtures/issued_projection.rs");
+    }
+
+    #[tokio::test]
+    async fn cancelled_projection_holds_lane_until_worker_exits() {
+        let lane = Arc::new(tokio::sync::Semaphore::new(1));
+        let permit = lane.clone().try_acquire_owned().unwrap();
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        let worker = spawn_projection(Some(permit), move || {
+            started.send(()).unwrap();
+            wait.recv().unwrap();
+            Value::Null
+        });
+        ready.await.unwrap();
+        worker.abort();
+        assert_eq!(lane.available_permits(), 0);
+        release.send(()).unwrap();
+        worker.await.unwrap();
+        assert_eq!(lane.available_permits(), 1);
     }
 
     fn source(f: &fixture::Fixture) -> Source {
