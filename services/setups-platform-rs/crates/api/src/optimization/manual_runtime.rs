@@ -264,17 +264,8 @@ async fn inner(pool:&PgPool,job:&Job,spec:StudyRequest,url:&str,key:&str,fallbac
                 match saved.as_str(){"cancel_requested"=>callback_cancel.cancel(),"pausing"=>callback_pause.cancel(),_=>{}}
                 Ok(if callback_pause.is_cancelled(){CheckpointAction::Suspend}else{CheckpointAction::Continue})
             };
-        let admit = |wanted, bytes: usize, deadline: std::time::Instant| runtime.block_on(async {
-            let request = crate::resources::ComputeBudget::process().acquire_packet(wanted, bytes as u64, 0);
-            tokio::pin!(request);
-            while !cpu_cancel.is_cancelled() && !cpu_pause.is_cancelled() {
-                let remaining = deadline.checked_duration_since(std::time::Instant::now())?;
-                if let Ok(lease) = tokio::time::timeout(remaining.min(POLL), &mut request).await {
-                    return Some((lease.threads(), Box::new(lease) as Box<dyn Send>));
-                }
-            }
-            None
-        });
+        let admit = |wanted, bytes, deadline| crate::resources::ComputeBudget::process()
+            .search_packet(wanted, bytes, deadline, || cpu_cancel.is_cancelled() || cpu_pause.is_cancelled());
         core::search_manual_budgeted(&spec,&input,&limits,control,progress,checkpoint,
             crate::controls::manual_numeric_module(&spec.algorithm_id), &admit)
     });

@@ -697,9 +697,8 @@ fn post_chain_expectancy(job:&ChainJob,spec:&StudyRequest,best:&core::StudyBest,
     Ok(Some((identity,numerical)))
 }
 
-fn spike_pair(budget: &Arc<crate::resources::ComputeBudget>, bytes: usize) -> Option<Box<dyn Send>> {
-    budget.try_acquire(2, bytes as u64, 0)
-        .filter(|lease| lease.threads() == 2).map(|lease| Box::new(lease) as Box<dyn Send>)
+fn extra_spike_worker(budget: &Arc<crate::resources::ComputeBudget>) -> Option<Box<dyn Send>> {
+    budget.try_acquire(1, 0, 0).map(|lease| Box::new(lease) as Box<dyn Send>)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -713,9 +712,12 @@ async fn search_resumable(pool:&PgPool,job:&ChainJob,spec:&StudyRequest,input:Ar
     // seam without string-parsing or a process-wide registry. Read after join.
     let checkpoint_error=Arc::new(std::sync::Mutex::new(None));let saved_error=checkpoint_error.clone();
     let checkpoint_persistence=persistence.clone();
-    let mut search=tokio::task::spawn_blocking(move||core::search_continuous_budgeted(&cpu_spec,&input,context,&limits,
+    let budget = crate::resources::ComputeBudget::process();
+    let mut search=tokio::task::spawn_blocking(move||core::search_continuous_packets(&cpu_spec,&input,context,&limits,
         core::ContinuousSearchControl {cancel:&cpu_cancel,pause:&cpu_pause,remaining_budget:deadline.signed_duration_since(chrono::Utc::now()).to_std().unwrap_or(Duration::ZERO),resume_checkpoint:checkpoint.as_deref(),max_checkpoint_bytes:recovery::MAX_CHECKPOINT_BYTES},
-        &|bytes| spike_pair(crate::resources::ComputeBudget::process(), bytes),
+        &|wanted, bytes, until| budget.search_packet(wanted, bytes, until, || cpu_cancel.is_cancelled() || cpu_pause.is_cancelled()),
+        // The packet owns the first worker and the scratch split between both instruments.
+        &|_| extra_spike_worker(budget),
         move|update|{sender.send_replace(json!(update.progress));},
         |info,bytes| {
             let operation=if info.progress.evaluated_candidates==0 {"initial_checkpoint"}else{"checkpoint"};
@@ -941,22 +943,29 @@ mod persistence_tests {
             let limits = config.optimizer.study_limits();
             let cap = limits.max_working_bytes as u64;
             let budget = crate::resources::ComputeBudget::new(0, 0, cap);
-            let mut competitor = Some(budget.try_acquire(1, cap, 0).unwrap());
+            let slots = budget.try_acquire(usize::MAX, 0, 0).unwrap().threads();
+            assert!(slots >= 2);
+            let mut competitor = Some(budget.try_acquire(slots - 1, 0, 0).unwrap());
             let cancel = CancelToken::new();
             let grants = std::sync::Mutex::new(Vec::new());
             let mut checked = 0;
-            let exit = core::search_continuous_budgeted(
+            let exit = core::search_continuous_packets(
                 &spec, &input, ContinuousContext { observation_cutoff: job.observation_cutoff }, &limits,
                 core::ContinuousSearchControl { cancel: &cancel, pause: &cancel, remaining_budget: Duration::from_secs(30),
                     resume_checkpoint: None, max_checkpoint_bytes: recovery::MAX_CHECKPOINT_BYTES },
-                &|bytes| {
-                    let lease = spike_pair(&budget, bytes);
+                &|_, bytes, _| {
+                    assert_eq!(bytes as u64, cap);
+                    budget.try_acquire(1, cap, 0).map(|lease| (1, Box::new(lease) as Box<dyn Send>))
+                },
+                &|_| {
+                    assert!(budget.try_acquire(1, 1, 0).is_none());
+                    let lease = extra_spike_worker(&budget);
                     grants.lock().unwrap().push(lease.is_some());
                     lease
                 }, |_| {}, |info, _| {
                     if info.progress.evaluated_candidates > 0 {
                         drop(competitor.take());
-                        assert!(spike_pair(&budget, limits.max_working_bytes).is_some());
+                        assert_eq!(budget.try_acquire(slots, cap, 0).unwrap().threads(), slots);
                         checked += 1;
                     }
                     Ok(core::CheckpointAction::Continue)
@@ -966,7 +975,7 @@ mod persistence_tests {
             let grants = grants.into_inner().unwrap();
             assert!(checked >= 2 && grants.len() >= 2);
             assert!(!grants[0] && grants[1..].iter().all(|&granted| granted));
-            assert!(spike_pair(&budget, limits.max_working_bytes).is_some());
+            assert_eq!(budget.try_acquire(slots, cap, 0).unwrap().threads(), slots);
         }).await;
     }
 
@@ -996,15 +1005,17 @@ mod persistence_tests {
                     let cancel = CancelToken::new();
                     let grants = AtomicUsize::new(0);
                     let attempts = AtomicUsize::new(0);
-                    let exit = core::search_continuous_budgeted(
+                    let budget = crate::resources::ComputeBudget::process();
+                    let exit = core::search_continuous_packets(
                         &spec, &input, ContinuousContext { observation_cutoff }, &limits,
                         core::ContinuousSearchControl { cancel: &cancel, pause: &cancel,
                             remaining_budget: Duration::from_secs(30), resume_checkpoint: None,
                             max_checkpoint_bytes: recovery::MAX_CHECKPOINT_BYTES },
-                        &|bytes| {
+                        &|wanted, bytes, until| budget.search_packet(if mixed { wanted } else { 1 }, bytes, until, || false),
+                        &|_| {
                             if !mixed { return None; }
                             attempts.fetch_add(1, Ordering::Relaxed);
-                            let lease = spike_pair(crate::resources::ComputeBudget::process(), bytes)?;
+                            let lease = extra_spike_worker(budget)?;
                             grants.fetch_add(1, Ordering::Relaxed);
                             Some(lease)
                         }, |_| {}, |_, _| Ok(core::CheckpointAction::Continue),

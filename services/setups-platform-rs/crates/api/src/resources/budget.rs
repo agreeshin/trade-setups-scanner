@@ -98,6 +98,24 @@ impl ComputeBudget {
         &self.fresh_pressure
     }
 
+    // Called only by blocking search workers. Keep FIFO position across control polls.
+    pub(crate) fn search_packet(
+        self: &Arc<Self>, wanted: usize, bytes: usize, deadline: Instant,
+        stopped: impl Fn() -> bool,
+    ) -> Option<(usize, Box<dyn Send>)> {
+        tokio::runtime::Handle::current().block_on(async {
+            let request = self.acquire_packet(wanted, bytes as u64, 0);
+            tokio::pin!(request);
+            while !stopped() {
+                let remaining = deadline.checked_duration_since(Instant::now())?;
+                if let Ok(lease) = tokio::time::timeout(remaining.min(std::time::Duration::from_millis(100)), &mut request).await {
+                    return Some((lease.threads(), Box::new(lease) as Box<dyn Send>));
+                }
+            }
+            None
+        })
+    }
+
     pub(crate) async fn acquire_packet(
         self: &Arc<Self>,
         wanted: usize,

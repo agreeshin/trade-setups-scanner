@@ -705,7 +705,7 @@ pub fn search_continuous_resumable(
     progress: impl FnMut(StudyUpdate),
     checkpoint: impl FnMut(&ContinuousCheckpointInfo, &[u8]) -> Result<CheckpointAction, StudyError>,
 ) -> Result<ContinuousSearchExit, StudyError> {
-    search_continuous_with_parameters(spec, input, context, limits, control, progress, checkpoint, SearchParameters::Numeric(None), None)
+    search_continuous_with_parameters(spec, input, context, limits, control, progress, checkpoint, SearchParameters::Numeric(None), None, None)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -715,7 +715,18 @@ pub fn search_continuous_budgeted(
     progress: impl FnMut(StudyUpdate),
     checkpoint: impl FnMut(&ContinuousCheckpointInfo, &[u8]) -> Result<CheckpointAction, StudyError>,
 ) -> Result<ContinuousSearchExit, StudyError> {
-    search_continuous_with_parameters(spec, input, context, limits, control, progress, checkpoint, SearchParameters::Numeric(None), Some(pair))
+    search_continuous_with_parameters(spec, input, context, limits, control, progress, checkpoint, SearchParameters::Numeric(None), Some(pair), None)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn search_continuous_packets(
+    spec: &StudyRequest, input: &StudyInput, context: ContinuousContext, limits: &StudyLimits,
+    control: ContinuousSearchControl<'_>, packet: &PacketAdmission<'_>,
+    extra_worker: &crate::continuous::PairAdmission<'_>, progress: impl FnMut(StudyUpdate),
+    checkpoint: impl FnMut(&ContinuousCheckpointInfo, &[u8]) -> Result<CheckpointAction, StudyError>,
+) -> Result<ContinuousSearchExit, StudyError> {
+    search_continuous_with_parameters(spec, input, context, limits, control, progress, checkpoint,
+        SearchParameters::Numeric(None), Some(extra_worker), Some(packet))
 }
 
 #[cfg(feature = "replay-test-support")]
@@ -728,7 +739,7 @@ pub(crate) fn search_fixture_resumable(
     progress: impl FnMut(StudyUpdate),
     checkpoint: impl FnMut(&ContinuousCheckpointInfo, &[u8]) -> Result<CheckpointAction, StudyError>,
 ) -> Result<ContinuousSearchExit, StudyError> {
-    search_continuous_with_parameters(spec, input, context, limits, control, progress, checkpoint, SearchParameters::Fixture, None)
+    search_continuous_with_parameters(spec, input, context, limits, control, progress, checkpoint, SearchParameters::Fixture, None, None)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -742,6 +753,7 @@ fn search_continuous_with_parameters(
     mut checkpoint: impl FnMut(&ContinuousCheckpointInfo, &[u8]) -> Result<CheckpointAction, StudyError>,
     parameters: SearchParameters<'_>,
     pair: Option<&crate::continuous::PairAdmission<'_>>,
+    packet: Option<&PacketAdmission<'_>>,
 ) -> Result<ContinuousSearchExit, StudyError> {
     let cancel = control.cancel;
     run_engine(
@@ -757,7 +769,7 @@ fn search_continuous_with_parameters(
             manual_minutes:None,
             #[cfg(test)] manual_capture_observer:None,
             resume: Some(ResumeHooks {
-                packet: None,
+                packet,
                 pair,
                 control: control.into(),
                 checkpoint: &mut checkpoint,
@@ -1109,7 +1121,7 @@ fn run_engine(
                 }));
             }
             Some(result.filter(|(n, _)| (1..=wanted).contains(n))
-                .ok_or_else(|| StudyError::Execution("invalid manual packet grant".into()))?)
+                .ok_or_else(|| StudyError::Execution("invalid search packet grant".into()))?)
         } else { None };
         let width = grant.as_ref().map_or(limits.cpu_threads, |(threads, _)| *threads);
         if pool.as_ref().is_none_or(|p| p.current_num_threads() != width) {
