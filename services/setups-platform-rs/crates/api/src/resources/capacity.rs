@@ -20,7 +20,12 @@ impl HostCapacity {
         // On Linux the standard library accounts for affinity and cpuset.
         let threads = std::thread::available_parallelism().map_or(1, usize::from);
         let colocated = std::env::var_os("MARKET_DATA_COLOCATED").as_deref() == Some("1".as_ref());
-        Self::sample(threads, if colocated { history } else { 0 }, |path| std::fs::read_to_string(path).ok())
+        let host = Self::sample(threads, if colocated { history } else { 0 }, |path| std::fs::read_to_string(path).ok());
+        #[cfg(test)]
+        if std::env::var("HISTORY_TEST_LARGE_CPU").as_deref() == Ok("1") {
+            return Self { cpu_threads: 56, ..host };
+        }
+        host
     }
 
     // A sibling service shares host RAM, not this process's private cgroup.

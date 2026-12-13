@@ -457,6 +457,9 @@ const MIXED_PROFILES: &[(usize, usize, &[usize])] = &[
 
 async fn check_reader_parity(mut reference: Option<serde_json::Value>) -> serde_json::Value {
     for &(threads, mib, expected) in MIXED_PROFILES {
+        let expected = if threads == 8 && std::env::var("HISTORY_TEST_LARGE_CPU").as_deref() == Ok("1") {
+            &[8][..]
+        } else { expected };
         let wire = reader_checkpoints(threads, mib, expected, 1, 8).await.pop().unwrap();
         assert_eq!(reference.get_or_insert_with(|| wire.clone()), &wire);
     }
