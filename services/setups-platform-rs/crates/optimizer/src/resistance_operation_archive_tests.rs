@@ -307,9 +307,26 @@ fn operation_archives_reuse_two_instruments_and_late_queries_with_exact_native_c
     assert_eq!(archives.stats().core_steps, 104);
     assert_eq!(archives.resident_archives(), 2);
     let before = archives.stats();
+    let first_key = archives.entries[0].seal.binding().clone();
+    let second_key = archives.entries[1].seal.binding().clone();
+    let core_limits = archives.entries[0].core_limits;
+    let sequence = archives.sequence;
+    let used = archives.entries[1].used;
+    let original = archives.entries[0].core_limits;
+    archives.entries[0].core_limits.max_retained_bytes -= 1;
+    assert!(archives.admit_readers([&second_key, &first_key], core_limits).unwrap().is_none());
+    assert_eq!(archives.sequence, sequence);
+    assert_eq!(archives.entries[1].used, used);
+    assert_eq!(archives.stats(), before);
+    archives.entries[0].core_limits = original;
+    let [a, b] = archives.admit_readers([&second_key, &first_key], core_limits).unwrap().unwrap();
+    assert_eq!([a, b], [1, 0]);
+    assert_eq!(archives.entries[a].used, sequence + 1);
+    assert_eq!(archives.entries[b].used, sequence + 2);
+    assert_eq!(archives.stats().hits, before.hits + 2);
     std::thread::scope(|scope| {
-        let mut first = archives.open_reader(0, archives.entries[0].seal.binding()).unwrap();
-        let mut second = archives.open_reader(1, archives.entries[1].seal.binding()).unwrap();
+        let mut first = archives.open_reader(a, &second_key).unwrap();
+        let mut second = archives.open_reader(b, &first_key).unwrap();
         scope.spawn(move || {
             first.next(0, None).unwrap();
             // Early drop still charges the one successfully replayed frame.

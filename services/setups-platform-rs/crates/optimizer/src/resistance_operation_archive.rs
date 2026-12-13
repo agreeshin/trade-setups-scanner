@@ -178,9 +178,36 @@ impl ResistanceOperationArchives {
         self.stats.evictions += 1;
         Ok(())
     }
+    // A partial hit must not reorder entries before the serial fallback.
+    pub(super) fn admit_readers<const N: usize>(
+        &mut self,
+        bindings: [&ResistanceArchiveBinding; N],
+        core_limits: ResistanceLimits,
+    ) -> Result<Option<[usize; N]>> {
+        if N == 0 || N > self.limits.max_entries {
+            return Ok(None);
+        }
+        let mut indices = [0; N];
+        for (index, binding) in indices.iter_mut().zip(bindings) {
+            let Some(found) = self.entries.iter().position(|entry| {
+                entry.seal.binding() == binding && entry.core_limits == core_limits
+            }) else {
+                return Ok(None);
+            };
+            *index = found;
+        }
+        let end = self.sequence.checked_add(N as u64)
+            .ok_or_else(|| request("archive operation sequence overflow"))?;
+        for (offset, index) in indices.iter().enumerate() {
+            self.entries[*index].used = self.sequence + offset as u64 + 1;
+        }
+        self.sequence = end;
+        self.stats.hits += N as u64;
+        Ok(Some(indices))
+    }
     // Admission updates LRU in visit order. Readers borrow immutable seals, so
     // eviction cannot run until every reader in the admitted wave has joined.
-    fn open_reader(&self, index: usize, binding: &ResistanceArchiveBinding) -> Result<FrameStream<'_>> {
+    pub(super) fn open_reader(&self, index: usize, binding: &ResistanceArchiveBinding) -> Result<FrameStream<'_>> {
         let entry = &self.entries[index];
         let file = File::open(&entry.file.0).map_err(ResistanceEvaluationError::Io)?;
         let reader = ResistanceArchiveReader::new(file, &entry.seal, binding, self.limits.codec)
@@ -200,19 +227,13 @@ impl ResistanceOperationArchives {
     ) -> Result<FrameStream<'a>> {
         let binding = ResistanceArchiveBinding::new(identity.clone(), params.clone(), through)
             .map_err(ResistanceEvaluationError::Archive)?;
+        if let Some([index]) = self.admit_readers([&binding], core_limits)? {
+            return self.open_reader(index, &binding);
+        }
         self.sequence = self
             .sequence
             .checked_add(1)
             .ok_or_else(|| request("archive operation sequence overflow"))?;
-        if let Some(index) = self
-            .entries
-            .iter()
-            .position(|entry| entry.seal.binding() == &binding && entry.core_limits == core_limits)
-        {
-            self.entries[index].used = self.sequence;
-            self.stats.hits += 1;
-            return self.open_reader(index, &binding);
-        }
         // Reserve a complete entry before production, not a partially written
         // spool followed by a second, unaccounted producer replay.
         let path = self.directory.join(format!("{}.frames", self.sequence));
