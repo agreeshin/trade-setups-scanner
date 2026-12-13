@@ -274,15 +274,36 @@ pub async fn seal(pool:&PgPool,job:&Job,manifest:&SnapshotManifest,observation_c
 async fn seal_manifest<M:StoredManifest>(pool:&PgPool,job:&Job,identity:Option<&Value>,manifest:&M,observation_cutoff:i64,limits:&Limits)->Result<(),DbError> {
     manifest.validate(limits.max_runtime_bytes as usize)?;
     let mut tx=pool.begin().await?;
+    // Chunks are append-only. Every append updates the artifact in the same
+    // transaction; re-reserving replaces it. Pin its version without holding
+    // the live owner's lock during the full stream read.
+    let verified_version = if let Some(expected) = identity {
+        let version: String = sqlx::query_scalar(
+            "select xmin::text from manual_runtime_artifacts where study_id=$1 and identity=$2 and snapshot_bytes=$3")
+            .bind(job.study.id).bind(expected).bind(manifest.encoded_bytes() as i64)
+            .fetch_optional(&mut *tx).await?.ok_or_else(||invalid("seal identity or size mismatch"))?;
+        crate::continuous::frozen::verify_stream_digest(&mut tx,job.study.id,true,manifest).await?;
+        Some(version)
+    } else { None };
     if fence(&mut tx,job).await?=="cancel_requested" && identity.is_some() {return Err(invalid("manual_snapshot_cancelled"));}
-    let row=sqlx::query("select identity,snapshot_manifest,snapshot_bytes,reserved_bytes,observation_cutoff from manual_runtime_artifacts where study_id=$1 for update").bind(job.study.id).fetch_one(&mut *tx).await?;
+    let row=sqlx::query("select xmin::text as version,identity,snapshot_manifest,snapshot_bytes,reserved_bytes,observation_cutoff from manual_runtime_artifacts where study_id=$1 for update").bind(job.study.id).fetch_one(&mut *tx).await?;
     if identity.is_some_and(|expected|row.get::<Value,_>("identity")!=*expected) {return Err(invalid("seal identity mismatch"));}
     let value=serde_json::to_value(manifest).map_err(crate::json_error)?;
-    if let Some(old)=row.get::<Option<Value>,_>("snapshot_manifest") {if old!=value || row.get::<Option<i64>,_>("observation_cutoff")!=Some(observation_cutoff) {return Err(invalid("committed manifest/cutoff immutable"));}}
+    let committed = row.get::<Option<Value>,_>("snapshot_manifest");
+    if let Some(old) = &committed {
+        if old != &value || row.get::<Option<i64>,_>("observation_cutoff") != Some(observation_cutoff) {
+            return Err(invalid("committed manifest/cutoff immutable"));
+        }
+    } else if verified_version.as_deref().is_some_and(|v| v != row.get::<&str,_>("version")) {
+        return Err(invalid("snapshot changed during verification"));
+    }
     let (count,bytes,short):(i64,i64,i64)=sqlx::query_as("select count(*),coalesce(sum(octet_length(payload)),0)::bigint,count(*) filter(where chunk_index<>$2 and octet_length(payload)<>1048576) from manual_frozen_chunks where study_id=$1").bind(job.study.id).bind(manifest.chunks() as i32-1).fetch_one(&mut *tx).await?;
     if count!=i64::from(manifest.chunks()) || bytes!=manifest.encoded_bytes() as i64 || bytes!=row.get::<i64,_>("snapshot_bytes") || short!=0 || bytes+limits.headroom()>row.get::<i64,_>("reserved_bytes") {return Err(invalid("incomplete snapshot"));}
-    crate::continuous::frozen::verify_stream_digest(&mut tx,job.study.id,true,manifest).await?;
-    sqlx::query("update manual_runtime_artifacts set snapshot_manifest=$2,reserved_bytes=snapshot_bytes+$3,observation_cutoff=$4 where study_id=$1").bind(job.study.id).bind(value).bind(limits.headroom()).bind(observation_cutoff).execute(&mut *tx).await?;tx.commit().await?;Ok(())
+    // An identical concurrent seal already published the verified stream.
+    if committed.is_none() {
+        sqlx::query("update manual_runtime_artifacts set snapshot_manifest=$2,reserved_bytes=snapshot_bytes+$3,observation_cutoff=$4 where study_id=$1").bind(job.study.id).bind(value).bind(limits.headroom()).bind(observation_cutoff).execute(&mut *tx).await?;
+    }
+    tx.commit().await?;Ok(())
 }
 pub async fn read_chunk(pool:&PgPool,job:&Job,manifest:&SnapshotManifest,index:u32)->Result<Vec<u8>,DbError> {
     read_chunk_manifest(pool,job,None,manifest,index).await

@@ -24,6 +24,99 @@ fn manifest() -> ResistanceSnapshotManifest {
 
 #[tokio::test]
 #[ignore = "requires isolated TEST_DATABASE_URL ending _test with CREATEDB"]
+async fn manual_checksum_read_leaves_live_owner_lock_available() {
+    check_concurrent_seal(Race::Live).await;
+}
+
+#[tokio::test]
+#[ignore = "requires isolated TEST_DATABASE_URL ending _test with CREATEDB"]
+async fn manual_checksum_rejects_replaced_snapshot() {
+    check_concurrent_seal(Race::Replace).await;
+}
+
+#[tokio::test]
+#[ignore = "requires isolated TEST_DATABASE_URL ending _test with CREATEDB"]
+async fn manual_checksum_rechecks_cancel_and_epoch() {
+    check_concurrent_seal(Race::Cancel).await;
+    check_concurrent_seal(Race::Takeover).await;
+}
+
+#[tokio::test]
+#[ignore = "requires isolated TEST_DATABASE_URL ending _test with CREATEDB"]
+async fn manual_checksum_concurrent_retry_is_idempotent() {
+    check_concurrent_seal(Race::Retry).await;
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Race { Live, Replace, Cancel, Takeover, Retry }
+
+async fn check_concurrent_seal(race: Race) {
+    isolated(move |pool| async move {
+        let limits = manual::Limits::default();
+        let identity = identity();
+        let job = manual_job(&pool, "live-owner").await;
+        let m = manifest();
+        manual::resistance::reserve(&pool, &job, &identity, 4096, &limits).await.unwrap();
+        manual::resistance::write_chunk(&pool, &job, &identity, 0, b"snapshot", &limits).await.unwrap();
+
+        // Stall only the checksum projection, not the preceding length check.
+        sqlx::raw_sql("alter table manual_frozen_chunks rename to test_chunks;
+            create function slow_checksum(v text) returns text language plpgsql volatile as $$
+            begin perform pg_advisory_xact_lock(991, 42); return v; end $$;
+            create view manual_frozen_chunks as select study_id,chunk_index,payload,
+                slow_checksum(checksum) as checksum from test_chunks")
+            .execute(&pool).await.unwrap();
+        let mut gate = pool.begin().await.unwrap();
+        sqlx::query("select pg_advisory_xact_lock(991, 42)").execute(&mut *gate).await.unwrap();
+        let probe = async {
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                while sqlx::query_scalar::<_, i64>("select count(*) from pg_locks
+                    where locktype='advisory' and classid=991 and objid=42 and not granted
+                    and pg_backend_pid()=any(pg_blocking_pids(pid))")
+                    .fetch_one(&mut *gate).await.unwrap() < if race == Race::Retry { 2 } else { 1 } {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            }).await.expect("seal must reach the checksum read");
+            let available = sqlx::query_scalar::<_, bool>(
+                "select pg_try_advisory_xact_lock(hashtextextended($1,72423415))")
+                .bind(&job.study.owner_id).fetch_one(&mut *gate).await.unwrap();
+            if available && race == Race::Cancel {
+                sqlx::query("update optimization_studies set status='cancel_requested' where id=$1")
+                    .bind(job.study.id).execute(&mut *gate).await.unwrap();
+            } else if available && race == Race::Takeover {
+                sqlx::query("update optimization_studies set manual_execution_epoch=manual_execution_epoch+1 where id=$1")
+                    .bind(job.study.id).execute(&mut *gate).await.unwrap();
+            } else if available && race == Race::Replace {
+                // The replacement has the same identity and length, not the same bytes.
+                sqlx::query("update test_chunks set payload=$2,checksum=$3 where study_id=$1")
+                    .bind(job.study.id).bind(&b"replaced"[..]).bind(frozen::checksum(b"replaced"))
+                    .execute(&mut *gate).await.unwrap();
+                sqlx::query("update manual_runtime_artifacts set snapshot_bytes=8 where study_id=$1")
+                    .bind(job.study.id).execute(&mut *gate).await.unwrap();
+            }
+            gate.commit().await.unwrap();
+            available
+        };
+        let seal = || manual::resistance::seal(&pool, &job, &identity, &m, 120, &limits);
+        let (sealed, retry, available) = tokio::join!(seal(), async {
+            if race == Race::Retry { seal().await } else { Ok(()) }
+        }, probe);
+        assert!(available, "checksum verification blocked the live owner lock");
+        retry.unwrap();
+        match race {
+            Race::Live | Race::Retry => sealed.unwrap(),
+            Race::Replace => assert!(sealed.unwrap_err().to_string().contains("snapshot changed during verification")),
+            Race::Cancel => assert!(sealed.unwrap_err().to_string().contains("manual_snapshot_cancelled")),
+            Race::Takeover => assert!(sealed.unwrap_err().to_string().contains("execution epoch lost")),
+        }
+        let published: bool = sqlx::query_scalar("select snapshot_manifest is not null from manual_runtime_artifacts where study_id=$1")
+            .bind(job.study.id).fetch_one(&pool).await.unwrap();
+        assert_eq!(published, matches!(race, Race::Live | Race::Retry));
+    }).await;
+}
+
+#[tokio::test]
+#[ignore = "requires isolated TEST_DATABASE_URL ending _test with CREATEDB"]
 async fn resistance_manifest_storage_pause_recovery_and_legacy_separation() {
     isolated(|pool|async move{
         let limits=manual::Limits::default();let identity=identity();let m=manifest();
