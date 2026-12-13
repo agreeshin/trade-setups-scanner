@@ -166,6 +166,34 @@ impl Drop for DropProbe {
 }
 
 #[tokio::test]
+async fn native_replay_wait_is_interruptible_and_releases_before_persistence() {
+    let budget = crate::resources::ComputeBudget::new(0, 0, 800);
+    let manual = budget.try_acquire(1, 1, 0).unwrap();
+    for stop in [true, false] {
+        let cancel = CancellationToken::new();
+        let shutdown = CancellationToken::new();
+        let replay = post_cpu::<()>(&budget, 800, Duration::from_secs(30), &cancel, &shutdown, |_| panic!("not admitted"));
+        tokio::pin!(replay);
+        assert!(tokio::time::timeout(Duration::from_millis(10), &mut replay).await.is_err());
+        if stop { cancel.cancel(); } else { shutdown.cancel(); }
+        assert_eq!(replay.await.unwrap_err().code, if stop { "chain_interrupted" } else { "chain_suspended" });
+    }
+    let cancel = CancellationToken::new();
+    let shutdown = CancellationToken::new();
+    let error = post_cpu::<()>(&budget, 800, Duration::ZERO, &cancel, &shutdown, |_| panic!("not admitted"))
+        .await.unwrap_err();
+    assert_eq!(error.code, "resource_limit");
+    drop(manual);
+    let probe = budget.clone();
+    let result = post_cpu(&budget, 800, Duration::from_secs(30), &cancel, &shutdown, move |_| {
+        assert!(probe.try_acquire(1, 1, 0).is_none());
+        Ok(vec![42])
+    }).await.unwrap();
+    assert!(budget.try_acquire(1, 800, 0).is_some());
+    assert_eq!(result, [42]);
+}
+
+#[tokio::test]
 async fn native_initial_slot_respects_shared_memory_and_shutdown_before_checkpoint() {
     let limits = core::ResistanceStudyLimits::default();
     let bytes = (limits.max_retained_bytes + limits.max_checkpoint_bytes) as u64 + (4 << 20);

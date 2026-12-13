@@ -211,6 +211,30 @@ async fn cpu<T: Send + 'static>(
     result
 }
 
+// Post-search work can outlive the search deadline. Wait only at a durable
+// boundary and release the worker's reservation before persistence starts.
+async fn post_cpu<T: Send + 'static>(
+    budget: &Arc<crate::resources::ComputeBudget>,
+    working_bytes: usize,
+    wait_limit: Duration,
+    cancel: &CancellationToken,
+    shutdown: &CancellationToken,
+    run: impl FnOnce(Arc<CancelToken>) -> Result<T, JobError> + Send + 'static,
+) -> Result<T, JobError> {
+    let lease = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err(interrupted()),
+        _ = shutdown.cancelled() => return Err(suspended()),
+        lease = budget.acquire_packet(1, 0, working_bytes as u64) => lease,
+        _ = tokio::time::sleep(wait_limit) =>
+            return Err(JobError::new("resource_limit", "No CPU or memory available for continuous SHORT post-processing")),
+    };
+    cpu(cancel, move |token| {
+        let _lease = lease;
+        run(token)
+    }).await
+}
+
 enum SearchWork {
     Initial { threads: usize },
     Packet,
@@ -615,7 +639,8 @@ async fn run_with_handoff_policy(
         let cpu_spec = spec.clone();
         let cpu_input = input.clone();
         let cpu_outcome = outcome.clone();
-        let (encoded, digest, manifest, runs) = cpu(cancel, move |token| {
+        let (manifest, runs) = post_cpu(
+            crate::resources::ComputeBudget::process(), limits.max_working_bytes, Duration::from_secs(30), cancel, shutdown, move |token| {
             let replay = core::materialize_resistance_winner(&cpu_spec, &cpu_outcome, &cpu_input, &limits, &token, None, |_| {}).map_err(engine)?;
             let runs = replay.instruments().iter().zip(&cpu_input.instruments).map(|(raw, data)| Ok(ServiceReplayRun {
                 exchange: raw.source.instrument.exchange.clone(), category: raw.source.instrument.category.clone(), symbol: raw.source.instrument.symbol.clone(),
@@ -624,12 +649,11 @@ async fn run_with_handoff_policy(
                 evaluated_minutes: raw.export_minutes as i64,
             })).collect::<Result<Vec<_>, JobError>>()?;
             let (bytes, digest) = replay.encode(&limits, &token).map_err(engine)?;
-            let manifest = json!({"format":storage::FORMAT,"origin":replay.origin(),"instruments":replay.instruments().iter().map(|r|json!({"instrument":r.source.instrument})).collect::<Vec<_>>()});
-            Ok((String::from_utf8(bytes).map_err(invalid)?, digest, manifest, runs))
+            let mut manifest = json!({"format":storage::FORMAT,"origin":replay.origin(),"instruments":replay.instruments().iter().map(|r|json!({"instrument":r.source.instrument})).collect::<Vec<_>>()});
+            manifest["nativeReplay"] = serde_json::Value::String(String::from_utf8(bytes).map_err(invalid)?);
+            manifest["nativeReplaySha256"] = json!(digest);
+            Ok((manifest, runs))
         }).await?;
-        let mut manifest = manifest;
-        manifest["nativeReplay"] = json!(encoded);
-        manifest["nativeReplaySha256"] = json!(digest);
         let params = json!(outcome.best.as_ref().unwrap().trial.params);
         if persistence
             .call("native_replay", || {
