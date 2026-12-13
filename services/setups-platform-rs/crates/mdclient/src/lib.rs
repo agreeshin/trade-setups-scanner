@@ -8,6 +8,8 @@ mod complete_catalog;
 pub use complete_catalog::CompleteCatalog;
 mod chart_live;
 mod preparation;
+mod pressure;
+pub use pressure::FreshPressure;
 pub mod source;
 mod tail;
 
@@ -125,6 +127,7 @@ impl std::error::Error for MdClientError {}
 
 #[derive(Clone)]
 pub struct MarketDataClient {
+    pressure: FreshPressure,
     base_url: String,
     api_key: String,
     http: reqwest::Client,
@@ -133,10 +136,15 @@ pub struct MarketDataClient {
 impl MarketDataClient {
     pub fn new(base_url: impl Into<String>, api_key: impl Into<String>) -> Self {
         MarketDataClient {
+            pressure: FreshPressure::default(),
             base_url: base_url.into(),
             api_key: api_key.into(),
             http: reqwest::Client::new(),
         }
+    }
+
+    pub fn fresh_pressure(&self) -> &FreshPressure {
+        &self.pressure
     }
 
     pub async fn instruments(&self) -> Result<Vec<CatalogInstrument>, MdClientError> {
@@ -173,11 +181,15 @@ impl MarketDataClient {
         if let Some(after) = query.after_unix {
             request = request.query(&[("afterUnix", after.to_string())]);
         }
+        let started = std::time::Instant::now();
         let response = request
             .send()
             .await
             .map_err(|error| MdClientError::Network(error.to_string()))?;
-        Self::decode_limited(response, TAIL_MAX_BYTES).await
+        let pressure = pressure::parse(response.headers());
+        let page = Self::decode_limited(response, TAIL_MAX_BYTES).await?;
+        self.pressure.record(started, pressure);
+        Ok(page)
     }
 
     pub async fn ready(&self) -> Result<bool, MdClientError> {

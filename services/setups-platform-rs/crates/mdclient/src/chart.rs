@@ -193,6 +193,7 @@ impl MarketDataClient {
         &self,
         query: &crate::CandlesQuery,
     ) -> Result<CanonicalChartPage, MdClientError> {
+        let started = std::time::Instant::now();
         let mut request = self
             .http
             .get(format!("{}/v1/candles", self.base_url))
@@ -211,7 +212,10 @@ impl MarketDataClient {
             .send()
             .await
             .map_err(|error| MdClientError::Network(error.without_url().to_string()))?;
-        Self::decode_limited(response, 4 * 1024 * 1024).await
+        let pressure = super::pressure::parse(response.headers());
+        let page = Self::decode_limited(response, 4 * 1024 * 1024).await?;
+        self.pressure.record(started, pressure);
+        Ok(page)
     }
 
     /// Request-owned, bounded catalogue; no changes to legacy replay reads.

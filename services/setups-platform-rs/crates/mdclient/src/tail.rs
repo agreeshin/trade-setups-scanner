@@ -213,8 +213,10 @@ impl MarketDataClient {
         let response=self.http.post(format!("{}/v1/candles/tail-batch",self.base_url))
             .header("x-api-key",&self.api_key).timeout(Duration::from_secs(5)).json(&Request {query,read_guards:guards})
             .send().await.map_err(|error|transport_error(error,TransportPhase::TailSend,started))?;
+        let pressure=super::pressure::parse(response.headers());
         let body:TailBatchResponse=Self::decode_limited(response,TAIL_MAX_BYTES).await?;
         body.validate(query,guards)?;
+        self.pressure.record(started,pressure);
         Ok(body)
     }
     pub(crate) async fn decode_limited<T:serde::de::DeserializeOwned>(mut response:reqwest::Response,max_bytes:usize)->Result<T,MdClientError> {

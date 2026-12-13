@@ -72,6 +72,35 @@ async fn spawn_server() -> (String, Captured) {
 }
 
 #[tokio::test]
+async fn pressure_is_shared_by_clones_without_changing_candle_reads() {
+    use setups_mdclient::{CandlesQuery, MarketDataClient, TailBatchQuery};
+    use std::time::Duration;
+    let app = Router::new()
+        .route("/v1/candles", get(|Query(params): Query<HashMap<String, String>>| async move {
+            let value = if params.contains_key("afterUnix") { "bad" } else { "1" };
+            ([("x-fresh-pressure", value)], Json(json!({"candles": [], "nextCursorUnix": null})))
+        }))
+        .route("/v1/candles/tail-batch", axum::routing::post(|| async {
+            ([("x-fresh-pressure", "0")], Json(json!({"checkedAt":"now", "instruments":[{
+                "instrumentId":42, "status":"not_found", "candles":[],
+                "missingRanges":[{"fromUnix":0,"toUnix":60}]
+            }]})))
+        }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let client = MarketDataClient::new(format!("http://{}", listener.local_addr().unwrap()), "test-key");
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let query = CandlesQuery { instrument_id: 42, from_unix: 0, to_unix: 60, after_unix: None, limit: None };
+    let timeout = Duration::from_secs(2);
+    assert!(client.candles(&query, timeout).await.unwrap().candles.is_empty());
+    assert_eq!(client.fresh_pressure().overloaded(), Some(true));
+    client.clone().tail_batch(&TailBatchQuery { instrument_ids: vec![42], from_unix: 0, to_unix: 60 }).await.unwrap();
+    assert_eq!(client.fresh_pressure().overloaded(), Some(false));
+    client.candles(&CandlesQuery { after_unix: Some(0), ..query }, timeout).await.unwrap();
+    assert_eq!(client.fresh_pressure().overloaded(), None);
+    server.abort();
+}
+
+#[tokio::test]
 async fn api_candle_source_reads_pages_and_maps_bars() {
     let (base_url, captured) = spawn_server().await;
     let source = ApiCandleSource::new(base_url, "test-key", 42);
