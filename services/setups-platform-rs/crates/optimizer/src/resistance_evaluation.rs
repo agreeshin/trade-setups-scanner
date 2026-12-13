@@ -1363,27 +1363,34 @@ fn evaluate_resistance_batch_with_output_budget_impl(
                 let wave_working = working.saturating_add(extra.saturating_mul(width - 1));
                 // Only concurrent scratch may use the wider lease. Per-stream,
                 // analytics and Original limits remain the study's own limits.
-                let mut wave_limit = limits.max_working_bytes.max(store.wave_bytes);
+                let base_limit = limits.max_working_bytes.max(store.wave_bytes);
+                let mut wave_limit = base_limit;
                 if width > store.reader_threads && let Some((_, ceiling, _)) = &store.extra_readers {
                     wave_limit = (*ceiling).min(limits.max_working_bytes.saturating_mul(width));
                 }
                 if wave_working >= wave_limit {
                     continue;
                 }
-                let available = (wave_limit - wave_working) / 2;
                 let remaining = limits.max_core_steps.saturating_sub(counters.core_steps);
                 let steps_before = store.stats().core_steps;
                 let mut latest = counters;
                 let (left_result, others, wave_peak) = {
                     let _extra_readers = if width > store.reader_threads {
-                        let extra = wave_limit.saturating_sub(store.wave_bytes.max(limits.max_working_bytes));
-                        let Some(guard) = store.extra_readers.as_ref().and_then(|(_, _, acquire)| acquire(width - store.reader_threads, extra)) else {
-                            continue;
-                        };
-                        Some(guard)
+                        let (_, _, acquire) = store.extra_readers.as_ref().expect("checked reader grant");
+                        let threads = width - store.reader_threads;
+                        match acquire(threads, wave_limit.saturating_sub(base_limit)) {
+                            Some(guard) => Some(guard),
+                            None if width == 4 && wave_limit > base_limit && wave_working < base_limit => {
+                                let Some(guard) = acquire(threads, 0) else { continue };
+                                wave_limit = base_limit;
+                                Some(guard)
+                            }
+                            None => continue,
+                        }
                     } else {
                         None
                     };
+                    let available = (wave_limit - wave_working) / 2;
                     let streams = if width == 8 {
                         store.open_wave(
                             [binding(visit)?, binding(visit + 1)?, binding(visit + 2)?, binding(visit + 3)?,
