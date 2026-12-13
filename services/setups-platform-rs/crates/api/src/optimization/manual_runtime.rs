@@ -264,10 +264,19 @@ async fn inner(pool:&PgPool,job:&Job,spec:StudyRequest,url:&str,key:&str,fallbac
                 match saved.as_str(){"cancel_requested"=>callback_cancel.cancel(),"pausing"=>callback_pause.cancel(),_=>{}}
                 Ok(if callback_pause.is_cancelled(){CheckpointAction::Suspend}else{CheckpointAction::Continue})
             };
-        match crate::controls::manual_numeric_module(&spec.algorithm_id) {
-            Some(module) => core::search_registered_manual(&spec,&input,&limits,control,progress,checkpoint,module),
-            None => core::search_manual_resumable(&spec,&input,&limits,control,progress,checkpoint),
-        }
+        let admit = |wanted, bytes: usize, deadline: std::time::Instant| runtime.block_on(async {
+            let request = crate::resources::ComputeBudget::process().acquire_packet(wanted, bytes as u64, 0);
+            tokio::pin!(request);
+            while !cpu_cancel.is_cancelled() && !cpu_pause.is_cancelled() {
+                let remaining = deadline.checked_duration_since(std::time::Instant::now())?;
+                if let Ok(lease) = tokio::time::timeout(remaining.min(POLL), &mut request).await {
+                    return Some((lease.threads(), Box::new(lease) as Box<dyn Send>));
+                }
+            }
+            None
+        });
+        core::search_manual_budgeted(&spec,&input,&limits,control,progress,checkpoint,
+            crate::controls::manual_numeric_module(&spec.algorithm_id), &admit)
     });
     let mut polling=tokio::time::interval(POLL);polling.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut persistence_error=None;

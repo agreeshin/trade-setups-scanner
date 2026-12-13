@@ -657,7 +657,9 @@ pub(crate) fn run_study_mode(
 
 type CheckpointCallback<'a> =
     dyn FnMut(&ContinuousCheckpointInfo, &[u8]) -> Result<CheckpointAction, StudyError> + 'a;
+type PacketAdmission<'a> = dyn Fn(usize, usize, Instant) -> Option<(usize, Box<dyn Send>)> + 'a;
 struct ResumeHooks<'a> {
+    packet: Option<&'a PacketAdmission<'a>>,
     pair: Option<&'a crate::continuous::PairAdmission<'a>>,
     control: ResumeControl<'a>,
     checkpoint: &'a mut CheckpointCallback<'a>,
@@ -755,6 +757,7 @@ fn search_continuous_with_parameters(
             manual_minutes:None,
             #[cfg(test)] manual_capture_observer:None,
             resume: Some(ResumeHooks {
+                packet: None,
                 pair,
                 control: control.into(),
                 checkpoint: &mut checkpoint,
@@ -804,7 +807,7 @@ pub fn search_manual_resumable(
     progress: impl FnMut(StudyUpdate),
     checkpoint: impl FnMut(&ManualCheckpointInfo, &[u8]) -> Result<CheckpointAction, StudyError>,
 ) -> Result<ManualSearchExit, StudyError> {
-    search_manual_with_detector(spec, input, limits, control, progress, checkpoint, prepare_spike, None)
+    search_manual_with_detector(spec, input, limits, control, progress, checkpoint, prepare_spike, None, None)
 }
 
 pub fn search_registered_manual(
@@ -813,7 +816,18 @@ pub fn search_registered_manual(
     checkpoint: impl FnMut(&ManualCheckpointInfo, &[u8]) -> Result<CheckpointAction, StudyError>,
     module: &ManualNumericModule,
 ) -> Result<ManualSearchExit, StudyError> {
-    search_manual_with_detector(spec, input, limits, control, progress, checkpoint, module.prepare_detector, Some(&module.parameters))
+    search_manual_with_detector(spec, input, limits, control, progress, checkpoint, module.prepare_detector, Some(&module.parameters), None)
+}
+
+pub fn search_manual_budgeted(
+    spec: &StudyRequest, input: &StudyInput, limits: &StudyLimits, control: ManualSearchControl<'_>,
+    progress: impl FnMut(StudyUpdate),
+    checkpoint: impl FnMut(&ManualCheckpointInfo, &[u8]) -> Result<CheckpointAction, StudyError>,
+    module: Option<&ManualNumericModule>, packet: &PacketAdmission<'_>,
+) -> Result<ManualSearchExit, StudyError> {
+    let detector: PrepareDetector = match module { Some(m) => m.prepare_detector, None => prepare_spike };
+    search_manual_with_detector(spec, input, limits, control, progress, checkpoint, detector,
+        module.map(|m| &m.parameters), Some(packet))
 }
 
 fn search_manual_with_detector(
@@ -825,6 +839,7 @@ fn search_manual_with_detector(
     mut checkpoint: impl FnMut(&ManualCheckpointInfo, &[u8]) -> Result<CheckpointAction, StudyError>,
     prepare_detector: PrepareDetector,
     parameters: Option<&ManualParameterContract>,
+    packet: Option<&PacketAdmission<'_>>,
 ) -> Result<ManualSearchExit, StudyError> {
     let observation_cutoff = manual_forecast_observation_cutoff(spec, input)?;
     let cancel = control.cancel;
@@ -833,7 +848,7 @@ fn search_manual_with_detector(
         continuous: None,
         prepare_detector,
         parameters: SearchParameters::Numeric(parameters),
-        resume: Some(ResumeHooks { pair: None, control: control.into(), checkpoint: &mut checkpoint }),
+        resume: Some(ResumeHooks { packet, pair: None, control: control.into(), checkpoint: &mut checkpoint }),
         manual_minutes: Some(&mut minutes),
         #[cfg(test)] manual_capture_observer: None,
     })?;
@@ -1018,11 +1033,7 @@ fn run_engine(
     if let Some(context) = continuous {
         crate::continuous::validate_frozen_cutoff(input, context, cancel)?;
     }
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(limits.cpu_threads)
-        .stack_size(512 * 1024)
-        .build()
-        .map_err(|error| StudyError::Execution(error.to_string()))?;
+    let mut pool: Option<rayon::ThreadPool> = None;
     if let Some(hooks) = &mut mode.resume {
         if hooks.control.resume_checkpoint.is_none() {
             snapshot.elapsed_seconds = elapsed().as_secs_f64();
@@ -1086,6 +1097,25 @@ fn run_engine(
         let available = limits
             .batch_size
             .min(spec.max_trials - snapshot.evaluated_candidates);
+        let admission = mode.resume.as_ref().and_then(|hooks| hooks.packet);
+        let grant = if let Some(admit) = admission {
+            let wanted = available.min(limits.cpu_threads);
+            let result = admit(wanted, limits.max_working_bytes, control.deadline);
+            if cancel.is_cancelled() { break TerminationReason::Cancelled; }
+            if control.stopped() { break TerminationReason::TimeBudget; }
+            if mode.resume.as_ref().unwrap().control.pause.is_cancelled() {
+                return Ok(ContinuousSearchExit::Suspended(ContinuousCheckpointInfo {
+                    sequence, progress: snapshot.clone(),
+                }));
+            }
+            Some(result.filter(|(n, _)| (1..=wanted).contains(n))
+                .ok_or_else(|| StudyError::Execution("invalid manual packet grant".into()))?)
+        } else { None };
+        let width = grant.as_ref().map_or(limits.cpu_threads, |(threads, _)| *threads);
+        if pool.as_ref().is_none_or(|p| p.current_num_threads() != width) {
+            pool = Some(rayon::ThreadPoolBuilder::new().num_threads(width).stack_size(512 * 1024)
+                .build().map_err(|error| StudyError::Execution(error.to_string()))?);
+        }
         let mut batch = Vec::with_capacity(available);
         for _ in 0..available {
             if control.stopped() {
@@ -1123,7 +1153,7 @@ fn run_engine(
         worker_limits.max_working_bytes =
             (limits.max_working_bytes - search_bytes) / groups.len().min(limits.cpu_threads).max(1);
         let pair = mode.resume.as_ref().and_then(|hooks| hooks.pair);
-        let results: Vec<PacketEvaluation> = pool.install(|| {
+        let results: Vec<PacketEvaluation> = pool.as_ref().unwrap().install(|| {
             groups
                 .par_iter()
                 .map(|indexes| {
@@ -1307,6 +1337,7 @@ fn run_engine(
                 event: None,
             });
         }
+        drop(grant);
         submitted += batch.len();
         if interrupted {
             break 'search if cancel.is_cancelled() {
@@ -2054,7 +2085,7 @@ mod tests {
                 let exit = run_engine(&spec,&input,&limits,&cancel,|_| {},EngineMode {
                     continuous:Some(context), prepare_detector:prepare_spike,parameters:SearchParameters::Fixture,
                     manual_minutes:None,manual_capture_observer:None,
-                    resume:Some(ResumeHooks { pair: None, control:ResumeControl {
+                    resume:Some(ResumeHooks { packet: None, pair: None, control:ResumeControl {
                         pause:&pause,remaining_budget:Duration::from_secs(30),resume_checkpoint:committed.as_deref(),
                         max_checkpoint_bytes:4*1024*1024,
                     },checkpoint:&mut checkpoint }),
@@ -2071,7 +2102,7 @@ mod tests {
                             let mut no_commit = |_: &ContinuousCheckpointInfo, _: &[u8]| panic!("incompatible checkpoint reached evaluation");
                             let error = run_engine(wrong,&input,&limits,&cancel, |_| panic!("incompatible checkpoint entered search"),EngineMode {
                                 continuous:Some(context), prepare_detector:prepare_spike, parameters:SearchParameters::Fixture,
-                                manual_minutes:None,manual_capture_observer:None,resume:Some(ResumeHooks { pair: None, control:ResumeControl {
+                                manual_minutes:None,manual_capture_observer:None,resume:Some(ResumeHooks { packet: None, pair: None, control:ResumeControl {
                                     pause:&pause,remaining_budget:Duration::from_secs(30),resume_checkpoint:Some(&bytes),
                                     max_checkpoint_bytes:4*1024*1024,
                                 },checkpoint:&mut no_commit }),
@@ -2132,6 +2163,54 @@ mod tests {
         let input=StudyInput{instruments:vec![InstrumentInput{instrument:spec.instruments[0].clone(),detector_bars:bars,candles}],
             snapshot_hash:"manual-promotion-fixture".into(),captured_at:"2026-11-21T00:00:00Z".into()};
         (spec,input)
+    }
+
+    #[test]
+    fn manual_packet_admission_preserves_results_and_releases_before_checkpoint() {
+        use std::sync::Arc;
+        let (mut spec, input) = manual_fixture();
+        spec.algorithm_search.insert("cooldownMinutes".into(), vec![json!(1), json!(2)]);
+        spec.max_trials = 4;
+        let limits = StudyLimits { cpu_threads: 2, batch_size: 2, ..Default::default() };
+        let run = |width: usize| {
+            let cancel = CancelToken::new();
+            let pause = CancelToken::new();
+            let held = Arc::new(());
+            let calls = std::cell::Cell::new(0);
+            let control = ManualSearchControl { cancel: &cancel, pause: &pause, resume_checkpoint: None,
+                remaining_budget: Duration::from_secs(30), max_checkpoint_bytes: 4 << 20 };
+            let exit = search_manual_budgeted(&spec, &input, &limits, control, |_| {}, |_, _| {
+                assert_eq!(Arc::strong_count(&held), 1);
+                Ok(CheckpointAction::Continue)
+            }, Some(&ManualNumericModule::SPIKE), &|wanted, bytes, _| {
+                calls.set(calls.get() + 1);
+                assert_eq!(bytes, limits.max_working_bytes);
+                match width {
+                    0 => { pause.cancel(); None }
+                    3 => { cancel.cancel(); None }
+                    _ => Some((wanted.min(width), Box::new(held.clone()))),
+                }
+            }).unwrap();
+            assert!(calls.get() > 0);
+            match exit {
+                ManualSearchExit::Suspended(info) => {
+                    assert_eq!((width, info.progress.evaluated_candidates), (0, 0));
+                    None
+                }
+                ManualSearchExit::Completed { mut outcome, original_archive } => {
+                    if width == 3 {
+                        assert_eq!(outcome.reason, TerminationReason::Cancelled);
+                        assert_eq!(outcome.progress.evaluated_candidates, 0);
+                        return None;
+                    }
+                    assert!(calls.get() >= 2);
+                    outcome.progress.elapsed_seconds = 0.0;
+                    Some((outcome, original_archive))
+                }
+            }
+        };
+        assert_eq!(run(1).unwrap(), run(2).unwrap());
+        assert!(run(0).is_none() && run(3).is_none());
     }
 
     #[test]

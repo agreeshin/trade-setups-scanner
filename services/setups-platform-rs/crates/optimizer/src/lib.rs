@@ -31,7 +31,7 @@ pub use input_codec::{
 pub use search::run_study;
 pub use search::run_study_with_original_minutes;
 pub use search::{search_continuous_resumable, search_continuous_budgeted};
-pub use search::{search_manual_resumable, export_manual_checkpoint_partial};
+pub use search::{search_manual_resumable, search_manual_budgeted, export_manual_checkpoint_partial};
 pub use search::{ManualNumericModule, export_registered_manual_partial, search_registered_manual};
 pub use setups_replay::CancelToken;
 pub use types::*;
