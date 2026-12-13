@@ -3,7 +3,34 @@ import { fetchForecastCurve, type ForecastCurveRequest } from "./forecast-api";
 import { fetchDailyTrend, fetchMatrixCell, fetchMatrixCells, fetchMatrixGrid, type TrendProjectionRequest } from "./analytics-api";
 import { forecastFixture, withDisplayCurve } from "../../test/forecast-fixture";
 
-afterEach(() => vi.unstubAllGlobals());
+afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals(); });
+
+it("retries a busy trend once with unchanged input and surfaces sustained pressure", async () => {
+  const busy = () => Response.json({ error: "forecast_busy" }, { status: 429 });
+  const fetch = vi.fn(busy).mockImplementationOnce(busy).mockImplementationOnce(() => Response.json({ trend: null }));
+  vi.stubGlobal("fetch", fetch);
+  const signal = new AbortController().signal;
+  expect(await fetchDailyTrend([], "linear", signal)).toBeNull();
+  expect(fetch.mock.calls[1]).toEqual(fetch.mock.calls[0]);
+  await expect(fetchDailyTrend([], "linear", signal)).rejects.toThrow("HTTP 429");
+  expect(fetch).toHaveBeenCalledTimes(4);
+});
+
+it("cancels a pending trend retry and does not retry unrelated rate limits", async () => {
+  vi.useFakeTimers();
+  const fetch = vi.fn().mockResolvedValueOnce(Response.json({ error: "forecast_busy" }, { status: 429 }))
+    .mockResolvedValueOnce(new Response("rate limit", { status: 429 }));
+  vi.stubGlobal("fetch", fetch);
+  const controller = new AbortController();
+  const pending = fetchDailyTrend([], "linear", controller.signal);
+  await vi.advanceTimersByTimeAsync(0);
+  expect(vi.getTimerCount()).toBe(1);
+  controller.abort();
+  await expect(pending).rejects.toMatchObject({ name: "AbortError" });
+  expect(vi.getTimerCount()).toBe(0);
+  await expect(fetchDailyTrend([], "linear", new AbortController().signal)).rejects.toThrow("HTTP 429: rate limit");
+  expect(fetch).toHaveBeenCalledTimes(2);
+});
 const day = Date.parse("2026-01-01T00:00:00Z") / 1000;
 const request: ForecastCurveRequest = { forecast: { method: "decayed_probability", version: 1, halfLifeDays: 14, kappa: 10, priorPolicy: "gross_break_even" },
   trendMode: "blend", trendBlendLambda: 0.7, q: 2, fromUnix: day, toUnix: day + 86400 * 3, observationCutoff: day + 86400 * 4, atUnix: day + 86400 * 5,

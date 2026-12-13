@@ -52,10 +52,30 @@ function validTrend(value: unknown): value is TrendSummary | null {
 export function fetchDailyTrend(points: TrendInput[], trendBendDays: TrendBendDays, signal: AbortSignal): Promise<TrendSummary | null>;
 export function fetchDailyTrend(points: TrendInput[], trendBendDays: TrendBendDays, signal: AbortSignal, projection: TrendProjectionRequest): Promise<TrendProjectionResponse>;
 export async function fetchDailyTrend(points: TrendInput[], trendBendDays: TrendBendDays, signal: AbortSignal, projection?: TrendProjectionRequest): Promise<TrendSummary | null | TrendProjectionResponse> {
-  const response = await apiFetch("/v1/analytics/trend", {
+  const init = {
     method: "POST", signal, headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ points, trendBendDays, ...(projection ? { projection } : {}) }),
-  });
+  };
+  let response = await apiFetch("/v1/analytics/trend", init);
+  if (response.status === 429) {
+    const text = await response.text();
+    const failure = new Error(`HTTP 429: ${text.slice(0, 120)}`);
+    let detail: unknown;
+    try { detail = JSON.parse(text); } catch { throw failure; }
+    if (!record(detail) || detail.error !== "forecast_busy") throw failure;
+    signal.throwIfAborted();
+    await new Promise<void>((resolve) => {
+      const finish = () => {
+        clearTimeout(timer);
+        signal.removeEventListener("abort", finish);
+        resolve();
+      };
+      const timer = setTimeout(finish, 200);
+      signal.addEventListener("abort", finish);
+    });
+    signal.throwIfAborted();
+    response = await apiFetch("/v1/analytics/trend", init);
+  }
   if (!response.ok) throw new Error(`HTTP ${response.status}: ${(await response.text()).slice(0, 120)}`);
   const body: unknown = await response.json();
   if (!record(body) || !validTrend(body.trend)) throw new Error("Сервер вернул несовместимую кривую тренда.");
