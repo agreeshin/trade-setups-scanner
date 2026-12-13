@@ -174,6 +174,18 @@ fn manual_dense_single_instrument_fits_analytics_workspace() {
     check_dense_manual(22_740 + 46, 1);
 }
 
+#[test]
+#[ignore = "dense Manual SHORT release regression at the setup limit"]
+fn manual_dense_at_setup_limit_preserves_original() {
+    check_dense_manual(2_000 + 46, 50);
+}
+
+#[test]
+#[ignore = "dense Manual SHORT release regression above the setup limit"]
+fn manual_dense_fail_fast_rejects_one_extra_setup() {
+    check_dense_manual(9_091 + 46, 11);
+}
+
 fn check_dense_manual(minutes: i64, instruments: i64) {
     let mut input = analytics_input();
     let row = &mut input.instruments[0];
@@ -222,12 +234,23 @@ fn check_dense_manual(minutes: i64, instruments: i64) {
     };
     let mut limits = ResistanceStudyLimits::default();
     assert_eq!(limits.research.detector.max_output_bytes, 16 << 20);
-    if instruments == 1 {
+    let rows = ((minutes - 46) * instruments) as u64;
+    if rows == 100_001 {
+        limits.research.max_matrix_updates = 8_200_000;
+        assert!(matches!(run(&limits), Err(ResistanceStudyError::Evaluation(
+            ResistanceEvaluationError::ResourceLimit {
+                resource: "setups", requested: 100_001, limit: 100_000,
+            }
+        ))));
+        return;
+    }
+    if instruments == 1 || rows == 100_000 {
         assert_eq!(limits.research.detector.max_working_bytes, 128 << 20);
-        limits.research.max_matrix_updates = 22_740 * 82;
+        assert_eq!(limits.research.detector.max_setups, 100_000);
+        limits.research.max_matrix_updates = rows * 82;
         let best = finished(run(&limits).unwrap()).best.unwrap();
         assert_eq!(best.matrix.len(), 81);
-        assert_eq!(best.original.unwrap().model_daily.iter().map(|d| d.row_count).sum::<u64>(), 22_740);
+        assert_eq!(best.original.unwrap().model_daily.iter().map(|d| d.row_count).sum::<u64>(), rows);
         return;
     }
     assert!(matches!(run(&limits), Err(ResistanceStudyError::Evaluation(
