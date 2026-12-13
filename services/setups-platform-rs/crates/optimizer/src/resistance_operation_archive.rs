@@ -292,7 +292,6 @@ impl ResistanceOperationArchives {
     ) -> Result<Option<[FrameStream<'_>; 2]>> {
         let codec = self.limits.codec;
         if self.limits.max_entries < 2
-            || codec.max_disk_bytes > (self.limits.max_disk_bytes - self.disk_bytes()) / 2
             || self.working_reservation().saturating_add(codec.working_buffer_bytes())
                 .saturating_add(codec.max_seal_metadata_bytes) > archive_bytes
             || keys[0] == keys[1]
@@ -300,18 +299,31 @@ impl ResistanceOperationArchives {
         {
             return Ok(None);
         }
+        // Credit only the LRU entries that must leave to make two slots.
+        let victims = (self.entries.len() + 2).saturating_sub(self.limits.max_entries);
+        let mut free = self.limits.max_disk_bytes - self.disk_bytes();
+        let mut last = 0;
+        for _ in 0..victims {
+            let oldest = self.entries.iter().filter(|e| e.used > last)
+                .min_by_key(|e| e.used).expect("unique archive admission sequence");
+            free += oldest.seal.disk_bytes();
+            last = oldest.used;
+        }
+        if codec.max_disk_bytes > free / 2 {
+            return Ok(None);
+        }
         let end = self.sequence.checked_add(2)
             .ok_or_else(|| request("archive operation sequence overflow"))?;
         let paths = [end - 1, end].map(|n| self.directory.join(format!("{n}.frames")));
         let extra = codec.max_seal_metadata_bytes.saturating_mul(2)
             .saturating_add(paths[0].capacity()).saturating_add(paths[1].capacity());
-        let growth = (self.entries.len() + 2).saturating_sub(self.entries.capacity());
+        let growth = (self.entries.len() + 2 - victims).saturating_sub(self.entries.capacity());
         if self.metadata_bytes().saturating_add(extra).saturating_add(growth * size_of::<Entry>())
             > self.limits.max_metadata_bytes
         {
             return Ok(None);
         }
-        while self.entries.len() + 2 > self.limits.max_entries {
+        for _ in 0..victims {
             self.evict()?;
         }
         self.entries.try_reserve_exact(2).map_err(ResistanceEvaluationError::Allocation)?;

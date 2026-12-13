@@ -517,6 +517,24 @@ fn writer_pair_reserves_before_open_and_releases_unpublished_files() {
     assert_eq!(archives.entries[0].seal.binding(), &keys[0]);
     assert_eq!(archives.entries[1].seal.binding(), &keys[1]);
     assert!(archives.entries[0].used < archives.entries[1].used);
+    let next = keys.clone().map(|key| {
+        let mut id = key.identity().clone();
+        id.instrument.push('3');
+        ResistanceArchiveBinding::new(id, key.params().clone(), key.through_at()).unwrap()
+    });
+    archives.limits.max_entries = 3;
+    let ram = archives.working_reservation() + archives.extra_stream_bytes();
+    let before = archives.stats();
+    assert!(archives.writer_pair(next.clone(), core, ram).unwrap().is_none());
+    assert_eq!(archives.stats(), before);
+    archives.limits.max_disk_bytes = 2 * codec.max_disk_bytes + archives.disk_bytes() - 1;
+    assert!(archives.writer_pair(next.clone(), core, ram - 1).unwrap().is_none());
+    assert_eq!(archives.stats(), before);
+    drop(archives.writer_pair(next, core, ram).unwrap().expect("mandatory eviction frees space"));
+    assert_eq!(archives.stats().evictions, before.evictions + 1);
+    assert_eq!(archives.resident_archives(), 1);
+    assert_eq!(archives.entries[0].seal.binding(), &keys[1]);
+    assert_eq!(fs::read_dir(&directory).unwrap().count(), 1);
     archives.close().unwrap();
     assert!(!directory.exists());
 }
