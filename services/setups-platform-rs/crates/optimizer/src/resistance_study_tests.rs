@@ -1641,6 +1641,46 @@ fn cancellation_and_deadline_discard_incomplete_packets_but_keep_the_previous_co
 }
 
 #[test]
+fn manual_deadline_mid_packet_preserves_committed_original() {
+    let input = analytics_input();
+    let limits = ResistanceStudyLimits::default();
+    let run = |max_trials| {
+        let mut spec = spec();
+        spec.objective.observation_cutoff = Some(3120);
+        spec.packet_size = 4;
+        spec.max_trials = max_trials;
+        let clock = Cell::new(1000);
+        let mut observe = |index, _| {
+            if index == 2 {
+                clock.set(spec.deadline_unix_ms);
+            }
+        };
+        let mut evaluator = ResistanceManualStudyEvaluator {
+            detector_observer: Some(&mut observe),
+            input: &input,
+            limits: &limits.research,
+            archives: ResistanceOperationArchives::new(&std::env::temp_dir(), Default::default()).unwrap(),
+            output_budget_failure: None,
+            visit_failure: None,
+        };
+        let outcome = finished(run_resistance_study_with_evaluator(
+            &spec, &input, &limits, &CancelToken::new(), None, None,
+            || clock.get(), &mut evaluator, |_| {},
+        ).unwrap());
+        evaluator.archives.close().unwrap();
+        outcome
+    };
+    let baseline = run(1).best.unwrap();
+    let expired = run(5);
+    assert_eq!(expired.reason, TerminationReason::TimeBudget);
+    assert_eq!(expired.progress.committed_trials, 1);
+    let best = expired.best.unwrap();
+    assert_eq!(best.trial.trial_index, 0);
+    assert_eq!(best.matrix, baseline.matrix);
+    assert_eq!(best.original.unwrap(), baseline.original.unwrap());
+}
+
+#[test]
 fn deadline_during_fifth_evaluation_keeps_only_complete_packets() {
     let input = analytics_input();
     let limits = ResistanceStudyLimits::default();

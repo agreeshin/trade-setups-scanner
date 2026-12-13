@@ -314,6 +314,8 @@ async fn private_native_manual_actual_caller_lifecycle_confirmed_progress_and_co
         assert_eq!(result["reason"],if cancel{"cancelled"}else{"time_budget"});assert_eq!(result["progress"]["evaluatedCandidates"],1);
         assert_eq!(result["best"]["partial"],cancel);
         assert_eq!(result["nativeInputHash"],pin["nativeInputSha256"]);assert!(result["best"].is_object());
+        assert_eq!(sqlx::query_scalar::<_,i64>("select count(*) from study_manual_original_outcomes where study_id=$1 and owner_id=$2 and kernel='original-resistance-manual-close-1'")
+            .bind(job.study.id).bind(&job.study.owner_id).fetch_one(&pool).await.unwrap(),1);
         assert_eq!(sqlx::query_scalar::<_,i64>("select count(*) from manual_runtime_artifacts where study_id=$1").bind(job.study.id).fetch_one(&pool).await.unwrap(),0);
         }
 
