@@ -18,6 +18,7 @@ export interface ReadinessCheck {
 }
 
 export interface AppOptions {
+  canRunHistory?: () => boolean | undefined;
   readinessChecks?: ReadinessCheck[];
   openApiEnabled?: boolean;
   db?: Kysely<MarketDataDB>;
@@ -132,6 +133,7 @@ export async function buildApp(options: AppOptions = {}): Promise<FastifyInstanc
     registerChartLive(app, options.db, requireApiKey, chartLive);
     if (options.backupManager) registerBackupRoutes(app, requireApiKey, options.backupManager);
     registerV1Routes(app, {
+      ...(options.canRunHistory ? { canRunHistory: options.canRunHistory } : {}),
       db: options.db,
       requireApiKey,
       ...(options.backfillLimits ? { backfillLimits: options.backfillLimits } : {}),

@@ -37,6 +37,34 @@ describe.skipIf(!URL)("bounded saved-only tail-batch API", () => {
   });
   const request = (payload: object) => app.inject({ method: "POST", url: "/v1/candles/tail-batch", headers, payload });
 
+  it("reports fresh pressure only on successful candle reads without changing the payload", async () => {
+    let allowed: boolean | undefined;
+    const observed = await buildApp({ db, apiKeys: [headers["x-api-key"]], canRunHistory: () => allowed });
+    const tail = { method: "POST" as const, url: "/v1/candles/tail-batch",
+      payload: { instrumentIds: [id], fromUnix: FROM, toUnix: FROM + 360 } };
+    const page = { method: "GET" as const, url: `/v1/candles?instrumentId=${id}&fromUnix=${FROM}&toUnix=${FROM + 360}` };
+    try {
+      for (const route of [tail, page]) {
+        const baseline = await app.inject({ ...route, headers });
+        expect(baseline.headers["x-fresh-pressure"]).toBeUndefined();
+        for (allowed of [undefined, true, false]) {
+          const response = await observed.inject({ ...route, headers });
+          expect(response.statusCode).toBe(200);
+          expect(response.headers["x-fresh-pressure"]).toBe(allowed === undefined ? undefined : allowed ? "0" : "1");
+          if (route.method === "POST") {
+            expect(response.json()).toEqual({ ...baseline.json(), checkedAt: expect.any(String) });
+          } else expect(response.body).toBe(baseline.body);
+        }
+        const denied = await observed.inject(route);
+        expect(denied.statusCode).toBe(401);
+        expect(denied.headers["x-fresh-pressure"]).toBeUndefined();
+      }
+      const invalid = await observed.inject({ ...tail, headers, payload: { ...tail.payload, toUnix: FROM } });
+      expect(invalid.statusCode).toBe(400);
+      expect(invalid.headers["x-fresh-pressure"]).toBeUndefined();
+    } finally { await observed.close(); }
+  });
+
   it("separates latest from requested-prefix continuity, preserves decimals and performs no loading", async () => {
     const jobsBefore = await db.selectFrom("backfill_jobs").select("id").execute();
     const response = await request({ instrumentIds: [id, 2_147_483_647], fromUnix: FROM, toUnix: FROM + 360 });

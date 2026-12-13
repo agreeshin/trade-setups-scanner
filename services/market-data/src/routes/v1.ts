@@ -90,6 +90,7 @@ const unixSeconds = (iso: string | null): number | null =>
   iso === null ? null : Math.floor(new Date(iso).getTime() / 1000);
 
 export interface V1RouteOptions {
+  canRunHistory?: () => boolean | undefined;
   db: Kysely<MarketDataDB>;
   requireApiKey: ApiKeyGuard;
   backfillLimits?: BackfillAdmissionLimits;
@@ -104,7 +105,16 @@ export function registerV1Routes(
   const { db, requireApiKey } = options;
   registerManagementRoutes(app, options);
 
+  const reportPressure = async (_request: FastifyRequest, reply: FastifyReply, payload: unknown) => {
+    if (reply.statusCode === 200) {
+      const allowed = options.canRunHistory?.();
+      if (allowed !== undefined) reply.header("X-Fresh-Pressure", allowed ? "0" : "1");
+    }
+    return payload;
+  };
+
   app.post<{ Body: TailBatchInput }>("/v1/candles/tail-batch", {
+    onSend: reportPressure,
     onRequest: [requireApiKey],
     schema: {
       description: "Bounded saved-only tail snapshot. Minute-aligned half-open open times; contiguous means real candles starting at fromUnix, not latest availability. Optional readGuards validate a separate causal interval against committed canonical inserts; unknown is not unchanged. previous=null captures a token only, not historical proof. Never downloads data.",
@@ -285,6 +295,7 @@ export function registerV1Routes(
   app.get(
     "/v1/candles",
     {
+      onSend: reportPressure,
       preHandler: [requireApiKey],
       schema: {
         querystring: Type.Object({

@@ -31,7 +31,9 @@ const clock = new RealClock();
 const chartLive = new ChartLiveHub(() => clock.nowMs());
 const bybit = new BybitClient(new FetchTransport(config.bybit.requestTimeoutMs),
   new AdaptiveGate(config.bybit.gate, clock, createGatePersistence(db)), clock);
+let ingestRuntime: IngestRuntime | undefined;
 const app = await buildApp({
+  canRunHistory: () => ingestRuntime?.canRunHistory(),
   chartLive,
   db,
   apiKeys: config.apiKeys,
@@ -45,7 +47,6 @@ const app = await buildApp({
   }),
   exchangeListing: () => bybit.fetchLinearPerpetualUsdtSymbols(),
 });
-let ingestRuntime: IngestRuntime | undefined;
 const summaryBuilder = startCoverageSummaryBuilder(db, (error, instrumentId) => {
   app.log.error({ err: error, instrumentId }, "coverage summary page failed; retrying with backoff");
 });
