@@ -18,6 +18,61 @@ async fn pause_with_winner(router:&Router,pool:&PgPool,id:i64)->db::StudyRecord 
 }
 
 #[tokio::test]
+#[ignore = "requires isolated TEST_DATABASE_URL with CREATEDB; run alone (process budget)"]
+async fn manual_budget_wait_supports_pause_play_and_cancel() {
+    let database = TestDb::new().await;
+    let (url, requests, server) = market(Duration::from_millis(5), 0).await;
+    let config = OptimizationConfig::default();
+    let runtime = start_optimization_runtime(database.pool.clone(), url, "key".into(), config.clone()).await.unwrap();
+    let router = app(database.pool.clone(), config);
+    let budget = setups_api::resources::ComputeBudget::process();
+    for action in ["pause", "cancel"] {
+        let held = budget.try_acquire(usize::MAX, 0, 0).unwrap();
+        let id = create(&router, spec()).await;
+        let path = format!("/v1/optimization-studies/{id}");
+        let checkpoint = || sqlx::query_scalar::<_, String>(
+            "select checkpoint_hash from manual_runtime_artifacts where study_id=$1 and checkpoint is not null"
+        ).bind(id).fetch_optional(&database.pool);
+        let hash = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Some(hash) = checkpoint().await.unwrap() { break hash; }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }).await.expect("initial checkpoint before CPU admission");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let running = db::get(&database.pool, id).await.unwrap().unwrap();
+        assert_eq!(running.status, "running");
+        assert_eq!(checkpoint().await.unwrap().as_ref(), Some(&hash));
+        let calls = requests.load(Ordering::SeqCst);
+        let body = if action == "pause" {
+            json!({"expectedControlRevision":running.manual_control.unwrap().revision})
+        } else { Value::Null };
+        let (status, reply) = request(&router, "POST", &format!("{path}/{action}"), body).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
+        if action == "pause" {
+            let paused = wait_for(&database.pool, id, |r| r.status == "paused").await;
+            assert_eq!(checkpoint().await.unwrap(), Some(hash));
+            let (status, reply) = request(&router, "POST", &format!("{path}/play"),
+                json!({"expectedControlRevision":paused.manual_control.unwrap().revision})).await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
+            assert_eq!(reply["id"], id);
+            wait_for(&database.pool, id, |r| r.status == "running").await;
+            drop(held);
+            let done = wait_for(&database.pool, id, |r| !r.active()).await;
+            assert_eq!(done.status, "completed", "{:?}", done.error);
+        } else {
+            wait_for(&database.pool, id, |r| r.status == "cancelled").await;
+            drop(held);
+        }
+        assert_eq!(requests.load(Ordering::SeqCst), calls);
+        assert!(budget.try_acquire(1, 0, 0).is_some());
+    }
+    runtime.stop().await;
+    server.abort();
+    database.cleanup().await;
+}
+
+#[tokio::test]
 #[ignore="requires isolated TEST_DATABASE_URL ending _test with CREATEDB"]
 async fn manual_http_idempotency_control_guards_and_queue_limits() {
     let database=TestDb::new().await;let mut owner=database.pool.begin().await.unwrap();
