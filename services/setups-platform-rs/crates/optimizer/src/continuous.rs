@@ -824,8 +824,8 @@ where D: FnMut(&DetectorBar) -> Result<(PushStatus, Option<S>), StudyError>,
     };
     let first_open = first_signal_open(spec);
     let to_open = detector_export_to_open(spec, context);
-    let mut setup_count = 0;
-    for identity in &spec.instruments {
+    let evaluate = |identity: &StudyInstrument, prior_setups: usize, retained: usize|
+        -> Result<Option<ContinuousInstrumentReplay<S>>, StudyError> {
         if control.stopped() {
             return Ok(None);
         }
@@ -867,10 +867,9 @@ where D: FnMut(&DetectorBar) -> Result<(PushStatus, Option<S>), StudyError>,
                 if close < spec.from_unix {
                     result.previous_raw_close_unix = Some(close);
                 } else {
-                    setup_count += 1;
                     limit(
                         "setups_per_candidate",
-                        setup_count,
+                        prior_setups + result.setups.len() + 1,
                         limits.max_setups_per_candidate,
                     )?;
                     let next_capacity = if result.setups.len() == result.setups.capacity() {
@@ -878,7 +877,7 @@ where D: FnMut(&DetectorBar) -> Result<(PushStatus, Option<S>), StudyError>,
                     } else {
                         result.setups.capacity()
                     };
-                    let bytes = replay_bytes(&replay, setup_bytes).saturating_add(
+                    let bytes = retained.saturating_add(
                         next_capacity.saturating_mul(setup_bytes),
                     );
                     limit(
@@ -890,6 +889,15 @@ where D: FnMut(&DetectorBar) -> Result<(PushStatus, Option<S>), StudyError>,
                 }
             }
         }
+        Ok(Some(result))
+    };
+    // Completed buffers no longer grow. Account for their capacity once in scope order.
+    let mut retained = replay_bytes(&replay, setup_bytes);
+    let mut setup_count = 0;
+    for identity in &spec.instruments {
+        let Some(result) = evaluate(identity, setup_count, retained)? else { return Ok(None) };
+        setup_count += result.setups.len();
+        retained = retained.saturating_add(result.setups.capacity().saturating_mul(setup_bytes));
         replay.instruments.push(result);
     }
     Ok(Some(replay))
