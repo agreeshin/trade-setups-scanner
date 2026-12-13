@@ -4,7 +4,7 @@ import { sql, type Kysely, type Selectable } from "kysely";
 import { createDb } from "../../src/db/db.js";
 import { createMigrator } from "../../src/db/migrator.js";
 import type { MarketDataDB } from "../../src/db/schema.js";
-import { AggregationWorker } from "../../src/aggregation/runtime.js";
+import { AggregationWorker, HistoryPageMemory, aggregationPageBudget } from "../../src/aggregation/runtime.js";
 import { TIMEFRAMES, addMinute, bucketBounds, createAccumulator, project, type AggregateProjection, type Timeframe } from "../../src/aggregation/model.js";
 import { createAggregationJob, DEFAULT_AGGREGATION_LIMITS, getAggregationJob, liveProgress, readAggregateCandles } from "../../src/aggregation/storage.js";
 import { setCollectionTarget } from "../../src/ingest/continuous.js";
@@ -90,6 +90,42 @@ describe.skipIf(!DATABASE_URL)("persisted HTF no-trade and missing gap coverage"
     workers.push(instance);
     return instance;
   }
+
+  it("defers history without reading or advancing and releases memory after publication or failure", async () => {
+    const bytes = aggregationPageBudget(LIMITS.pageSize, 1).estimatedBytes;
+    let free = (512 << 20) + bytes - 1;
+    const memory = new HistoryPageMemory(() => free);
+    let reads = 0;
+    const w = new AggregationWorker(db, LIMITS, () => BASE + 3600, error => errors.push(error), {
+      afterRead: async () => {
+        expect(memory.tryReserve(bytes)).toBeUndefined();
+        if (++reads === 2) throw new Error("fixture page failure");
+      },
+    }, memory);
+    workers.push(w);
+    const create = (minute: number) => createAggregationJob(db, { instrumentId, timeframes: ["2m"],
+      fromUnix: BASE + minute * 60, toUnix: BASE + (minute + 2) * 60, idempotencyKey: randomUUID() }, LIMITS);
+    const job = await create(0);
+    const state = () => db.selectFrom("aggregation_jobs").select(["cursor_unix", "checkpoint", "source_generation"])
+      .where("id", "=", job.id).executeTakeFirstOrThrow();
+    const before = await state();
+    await w.pollOnce(1);
+    expect(await state()).toEqual(before);
+    expect(reads).toBe(0);
+    expect(await getAggregationJob(db, job.id)).toMatchObject({ status: "queued", error: "waiting_history_memory" });
+    free++;
+    await db.updateTable("aggregation_jobs").set({ not_before: new Date(0) }).where("id", "=", job.id).execute();
+    await w.pollOnce(1);
+    expect(await getAggregationJob(db, job.id)).toMatchObject({ status: "done", error: null });
+    expect(await stored("2m")).toHaveLength(1);
+    const second = await create(2);
+    await w.pollOnce(1);
+    expect(await getAggregationJob(db, second.id)).toMatchObject({ status: "failed", error: "fixture page failure" });
+    expect(errors).toHaveLength(1);
+    const release = memory.tryReserve(bytes);
+    expect(release).toBeDefined();
+    release?.();
+  });
 
   function mark(from: number, to: number) {
     return insertNoTradeVerification(db, { instrumentId, fromTs: at(from), toTs: at(to), source: "repair" });

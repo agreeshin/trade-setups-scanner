@@ -56,6 +56,19 @@ export function aggregationPageBudget(pageSize: number, frameCount: number) {
   return { bucketBudget, projections, estimatedBytes };
 }
 
+export class HistoryPageMemory {
+  private reserved = 0;
+  constructor(private readonly available = () => process.availableMemory()) {}
+
+  tryReserve(bytes: number): (() => void) | undefined {
+    // Available memory already excludes resident pages. Keep headroom for fresh/API.
+    const free = this.available();
+    if (!Number.isSafeInteger(free) || free < (512 << 20) + this.reserved + bytes) return;
+    this.reserved += bytes;
+    return () => { this.reserved -= bytes; };
+  }
+}
+
 /** Bound gap-only output as well as source rows, in calendar buckets rather
  * than minutes: a sparse monthly-only job still advances whole months. */
 function calendarPageEnd(frames: readonly { timeframe: Timeframe; floor: number; ceiling: number }[], cursor: number, end: number, budget: number): number {
@@ -83,7 +96,8 @@ export class AggregationWorker {
   constructor(private readonly db: Kysely<MarketDataDB>, private readonly limits: AggregationLimits=DEFAULT_AGGREGATION_LIMITS,
     private readonly now: ()=>number=()=>Math.floor(Date.now()/1000),
     private readonly onError:(error:unknown)=>void=(error)=>console.error("aggregation worker failed",error),
-    private readonly hooks: { afterRead?: (job: Job)=>Promise<void>; canRunHistory?:()=>boolean; backfillLimits?: BackfillAdmissionLimits } = {}) {}
+    private readonly hooks: { afterRead?: (job: Job)=>Promise<void>; canRunHistory?:()=>boolean; backfillLimits?: BackfillAdmissionLimits } = {},
+    private readonly historyMemory = new HistoryPageMemory()) {}
 
   start(): void {
     if(this.timer) return;
@@ -155,7 +169,20 @@ export class AggregationWorker {
     return n;
   }
   private async runPage(job:Job):Promise<void> {
-      try {await this.step(job);}
+      let release: (() => void) | undefined;
+      try {
+        if (job.kind === "history") {
+          const { estimatedBytes } = aggregationPageBudget(this.limits.pageSize, job.timeframes.length);
+          release = this.historyMemory.tryReserve(estimatedBytes);
+          if (!release) {
+            await this.db.updateTable("aggregation_jobs").set({ status: "queued", error: "waiting_history_memory",
+              lease_token: null, lease_until: null, updated_at: sql`now()`, not_before: sql`now() + interval '1 second'` })
+              .where("id", "=", job.id).where("status", "=", "running").where("lease_token", "=", job.lease_token).execute();
+            return;
+          }
+        }
+        await this.step(job);
+      }
       catch(error) {
         if(error instanceof SourceChanged)await this.reset(job);
         else if(!(error instanceof OwnershipLost)) {
@@ -166,6 +193,8 @@ export class AggregationWorker {
           });
           this.onError(error);
         }
+      } finally {
+        release?.();
       }
   }
   private planAfterFresh():void {
