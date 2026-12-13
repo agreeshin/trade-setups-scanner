@@ -59,6 +59,16 @@ impl ComputeBudget {
         shared: u64,
         scratch: u64,
     ) -> ComputeLease {
+        self.acquire_packet_with(wanted, shared, scratch, HostCapacity::detect).await
+    }
+
+    async fn acquire_packet_with(
+        self: &Arc<Self>,
+        wanted: usize,
+        shared: u64,
+        scratch: u64,
+        sample: impl Fn() -> HostCapacity,
+    ) -> ComputeLease {
         loop {
             // Hold FIFO priority across releases, never during computation.
             // Rotate after a bounded turn if the requested memory cannot fit.
@@ -66,7 +76,7 @@ impl ComputeBudget {
             let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(250);
             loop {
                 let released = self.released.notified();
-                if let Some(lease) = self.acquire_with(wanted, shared, scratch, HostCapacity::detect) {
+                if let Some(lease) = self.acquire_with(wanted, shared, scratch, &sample) {
                     return lease;
                 }
                 if tokio::time::timeout_at(deadline, released).await.is_err() {
@@ -266,6 +276,49 @@ mod tests {
                 .threads(),
             3
         );
+    }
+
+    #[tokio::test]
+    async fn mixed_short_packets_progress_and_return_all_capacity() {
+        use std::time::Duration;
+        for cores in [8, 56] {
+            let pool = ComputeBudget::new(1, 128 << 20, 640 << 20);
+            let sample = || HostCapacity { cpu_threads: cores, available_bytes: Some(768 << 20) };
+            let ceiling = cores - cores.div_ceil(8);
+            let pool_ref = &pool;
+            let lane = |wanted, shared: u64, scratch: u64, hold_ms| async move {
+                let pool = pool_ref;
+                let mut longest = Duration::ZERO;
+                for _ in 0..24 {
+                    let start = Instant::now();
+                    let lease = tokio::time::timeout(
+                        Duration::from_secs(2),
+                        pool.acquire_packet_with(wanted, shared << 20, scratch << 20, sample),
+                    ).await.expect("packet admission timed out");
+                    longest = longest.max(start.elapsed());
+                    {
+                        let usage = pool.usage.lock().unwrap();
+                        assert!(usage.threads <= ceiling && usage.bytes <= 640 << 20);
+                        assert_eq!(usage.bytes, usage.pending);
+                    }
+                    tokio::time::sleep(Duration::from_millis(hold_ms)).await;
+                    drop(lease);
+                }
+                longest
+            };
+            let waits = tokio::join!(
+                biased;
+                lane(cores, 24, 4, 8),
+                lane(2, 24, 128, 3),
+                lane(1, 40, 128, 6),
+                lane(1, 0, 512, 15),
+            );
+            eprintln!("cores={cores} max_wait(validation,manual,continuous,replay)={waits:?}");
+            let usage = pool.usage.lock().unwrap();
+            assert_eq!((usage.threads, usage.bytes, usage.pending), (0, 0, 0));
+            drop(usage);
+            assert_eq!(pool.acquire_with(cores, 640 << 20, 0, sample).unwrap().threads(), ceiling);
+        }
     }
 
     #[tokio::test]
