@@ -57,9 +57,12 @@ pub(super) struct Entry {
     frame_bytes: usize,
     core_limits: ResistanceLimits,
 }
+type ExtraPair = Box<dyn Fn() -> Option<Box<dyn Send>> + Send + Sync>;
+
 pub struct ResistanceOperationArchives {
     pub(super) reader_threads: usize,
     pub(super) wave_bytes: usize,
+    pub(super) extra_pair: Option<(usize, ExtraPair)>,
     pub(super) verified: Option<ResistanceVerifiedInput>,
     directory: PathBuf,
     limits: ResistanceOperationArchiveLimits,
@@ -78,10 +81,16 @@ impl ResistanceOperationArchives {
     pub fn set_reader_threads(&mut self, granted: usize) {
         self.reader_threads = granted.clamp(1, 4);
         self.wave_bytes = 0;
+        self.extra_pair = None;
     }
     pub fn set_reader_budget(&mut self, granted: usize, bytes: usize) {
         self.set_reader_threads(granted);
         self.wave_bytes = bytes;
+    }
+    /// A four-reader wave must hold the returned guard until all workers join.
+    pub fn set_extra_pair(&mut self, bytes: usize, acquire: impl Fn() -> Option<Box<dyn Send>> + Send + Sync + 'static) {
+        assert_eq!(self.reader_threads, 2);
+        self.extra_pair = Some((bytes, Box::new(acquire)));
     }
     pub(super) fn record_wave(&mut self, width: usize) {
         self.stats.widest_wave = self.stats.widest_wave.max(width);
@@ -126,6 +135,7 @@ impl ResistanceOperationArchives {
                     return Ok(Self {
                         reader_threads: 1,
                         wave_bytes: 0,
+                        extra_pair: None,
                         verified: None,
                         directory,
                         limits,

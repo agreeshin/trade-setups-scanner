@@ -1241,7 +1241,7 @@ fn evaluate_resistance_batch_with_output_budget_impl(
             let mut core_limits = limits.core;
             core_limits.max_retained_bytes = core_limits.max_retained_bytes.min((limits.max_working_bytes - working) / 2);
             for width in [4, 2] {
-                if width > store.reader_threads
+                if (width > store.reader_threads && store.extra_pair.is_none())
                     || visit + width > visits
                     || !archive_pair(&input.instruments[visit..visit + width], options)
                     || (width > 2 && !matches!(reservation, SetupReservation::Manual))
@@ -1276,7 +1276,10 @@ fn evaluate_resistance_batch_with_output_budget_impl(
                 let wave_working = working.saturating_add(extra.saturating_mul(width - 1));
                 // Only concurrent scratch may use the wider lease. Per-stream,
                 // analytics and Original limits remain the study's own limits.
-                let wave_limit = limits.max_working_bytes.max(store.wave_bytes);
+                let mut wave_limit = limits.max_working_bytes.max(store.wave_bytes);
+                if width == 4 && let Some((extra, _)) = &store.extra_pair {
+                    wave_limit = wave_limit.saturating_add(*extra);
+                }
                 if wave_working >= wave_limit {
                     continue;
                 }
@@ -1285,6 +1288,14 @@ fn evaluate_resistance_batch_with_output_budget_impl(
                 let steps_before = store.stats().core_steps;
                 let mut latest = counters;
                 let (left_result, others, wave_peak) = {
+                    let _extra_pair = if width > store.reader_threads {
+                        let Some(guard) = store.extra_pair.as_ref().and_then(|(_, acquire)| acquire()) else {
+                            continue;
+                        };
+                        Some(guard)
+                    } else {
+                        None
+                    };
                     let streams = if width == 4 {
                         store.open_wave(
                             [

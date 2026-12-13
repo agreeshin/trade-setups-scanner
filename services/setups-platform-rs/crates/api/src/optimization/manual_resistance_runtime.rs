@@ -354,12 +354,13 @@ impl Prepared {
         let scratch = wave.max_working_bytes;
         wave.max_working_bytes = self.max_wave_bytes.min(scratch.saturating_mul(self.cpu_threads));
         let shared = limits.max_retained_bytes as u64 + limits.max_checkpoint_bytes as u64;
+        let wanted = self.cpu_threads.min(self.archives.as_ref().map_or(1, |archives| {
+            archives.reader_demand(&self.input, &self.spec.options, &wave)
+        }));
         let mut lease = tokio::time::timeout(
             std::time::Duration::from_secs(2),
             crate::resources::ComputeBudget::process().acquire_packet(
-                self.cpu_threads.min(self.archives.as_ref().map_or(1, |archives| {
-                    archives.reader_demand(&self.input, &self.spec.options, &wave)
-                })),
+                wanted.min(2),
                 shared,
                 scratch as u64,
             ),
@@ -373,6 +374,13 @@ impl Prepared {
             .ok_or_else(|| invalid("native operation archive released; resume through prepare"))?;
         let wave_bytes = lease.trim_manual_wave(shared, scratch as u64, wave.max_working_bytes as u64);
         archives.set_reader_budget(lease.threads(), wave_bytes as usize);
+        if wanted == 4 && lease.threads() == 2 {
+            let extra = wave.max_working_bytes as u64 - wave_bytes;
+            archives.set_extra_pair(extra as usize, move || {
+                let grant = crate::resources::ComputeBudget::process().try_acquire(2, extra, 0)?;
+                (grant.threads() == 2).then(|| Box::new(grant) as Box<dyn Send>)
+            });
+        }
         let State::Ready(resume) = std::mem::replace(&mut self.state, State::Running) else {
             unreachable!()
         };

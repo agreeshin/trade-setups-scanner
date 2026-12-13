@@ -135,12 +135,17 @@ fn manual_archive_four_matches_serial_and_falls_back_to_pairs() {
     }
     let opts = options(ResistanceBootstrap::IndependentReplay { emission_floor: 2820 });
     let limits = ResistanceBatchLimits::default();
-    let run = |threads, entries, stop, mib| {
+    let run = |threads: usize, entries, stop, mib, grant: bool| {
         let limits = ResistanceBatchLimits { max_working_bytes: mib << 20, ..limits };
         let mut store = ResistanceOperationArchives::new(&std::env::temp_dir(),
             ResistanceOperationArchiveLimits { max_entries: entries, ..Default::default() }).unwrap();
         assert_eq!(store.reader_demand(&input, &opts, &limits), if mib == 128 { 2 } else { 4 });
-        store.set_reader_threads(threads);
+        store.set_reader_threads(threads.min(2));
+        let token = std::sync::Arc::new(());
+        if threads == 4 {
+            let guard = token.clone();
+            store.set_extra_pair(0, move || grant.then(|| Box::new(guard.clone()) as Box<dyn Send>));
+        }
         let cancel = CancelToken::new();
         let mut reported = 0;
         let mut account = OutputBudgetAccounting::default();
@@ -149,12 +154,16 @@ fn manual_archive_four_matches_serial_and_falls_back_to_pairs() {
             Some(ResistanceBatchStorage::Archived(&mut store)), SetupReservation::Manual,
             Some(&mut account), &mut |p| {
                 reported = p.core_steps;
-                if stop && reported == 40 { cancel.cancel(); }
+                if stop && reported == 40 {
+                    assert_eq!(std::sync::Arc::strong_count(&token), if grant && entries == 4 && mib == 256 { 3 } else { 2 });
+                    cancel.cancel();
+                }
             });
+        assert_eq!(std::sync::Arc::strong_count(&token), if threads == 4 { 2 } else { 1 });
         assert_eq!(reported, store.stats().core_steps);
         if stop {
             assert!(matches!(result, Err(ResistanceEvaluationError::Cancelled { core_steps }) if core_steps == reported));
-            assert_eq!(store.stats().builds, if mib == 128 { 2 } else { entries as u64 });
+            assert_eq!(store.stats().builds, if mib == 128 || !grant { 2 } else { entries as u64 });
             assert_eq!(store.resident_archives(), 0);
             assert_eq!(std::fs::read_dir(store.directory()).unwrap().count(), 0);
             return None;
@@ -164,10 +173,10 @@ fn manual_archive_four_matches_serial_and_falls_back_to_pairs() {
         assert_eq!(account.emitted_setups, result.progress.setups);
         Some((result.progress, result.reserved_output_bytes, serde_json::to_vec(&result.candidates).unwrap()))
     };
-    let serial = run(1, 4, false, 256usize);
-    for (entries, mib) in [(4, 256), (2, 256), (4, 128)] {
-        assert_eq!(run(4, entries, false, mib), serial);
-        assert!(run(4, entries, true, mib).is_none());
+    let serial = run(1usize, 4, false, 256usize, false);
+    for (entries, mib, grant) in [(4, 256, true), (2, 256, true), (4, 128, true), (4, 256, false)] {
+        assert_eq!(run(4, entries, false, mib, grant), serial);
+        assert!(run(4, entries, true, mib, grant).is_none());
     }
 }
 
