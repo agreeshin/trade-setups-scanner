@@ -320,14 +320,19 @@ fn manual_cold_wave_timing() {
         let mut opts = options(ResistanceBootstrap::IndependentReplay { emission_floor: floor * 60 });
         opts.from_unix = floor * 60;
         opts.to_unix = count * 60 + 1;
-        let mut reference = None;
-        for threads in [1, 2, 4, 4, 2, 1] {
+        let mut reference: Option<(ResistanceBatchProgress, usize, Vec<u8>)> = None;
+        let mut limits = ResistanceBatchLimits::default();
+        for (threads, expected) in [(1, 0), (2, 2), (4, 4), (4, 4), (2, 2), (1, 0), (4, 2), (1, 0)] {
+            if threads == 4 && expected == 2 {
+                // Enough for every actual signal, but not four independent final blocks.
+                limits.max_setups = reference.take().unwrap().0.setups;
+            }
             let mut store = ResistanceOperationArchives::new(&std::env::temp_dir(), Default::default()).unwrap();
             store.set_reader_budget(threads, 256 << 20);
             let mut updates = 0;
             let start = std::time::Instant::now();
             let result = evaluate_resistance_batch_with_output_budget_impl(
-                &input, &plan, &batch[13..14], &opts, &ResistanceBatchLimits::default(),
+                &input, &plan, &batch[13..14], &opts, &limits,
                 &CancelToken::new(), Some(ResistanceBatchStorage::Archived(&mut store)),
                 SetupReservation::Manual, None, &mut |_| updates += 1,
             ).unwrap();
@@ -335,10 +340,10 @@ fn manual_cold_wave_timing() {
             assert_eq!(store.stats().core_steps, 4 * count as u64);
             assert_eq!(store.stats().builds, 4);
             assert_eq!(store.stats().hits, 0);
-            assert_eq!(store.stats().widest_wave, if threads == 1 { 0 } else { threads });
+            assert_eq!(store.stats().widest_wave, expected);
             let first = result.candidates[0].instruments[1].setups[0].close_time_unix / 60;
             assert!((floor..floor + 60).contains(&first));
-            eprintln!("floor={floor} first={first} threads={threads} elapsed={elapsed:?} updates={updates}");
+            eprintln!("floor={floor} first={first} threads={threads} wave={expected} cap={} elapsed={elapsed:?} updates={updates}", limits.max_setups);
             let value = (result.progress, result.reserved_output_bytes, serde_json::to_vec(&result.candidates).unwrap());
             if let Some(expected) = &reference {
                 assert_eq!(&value, expected);

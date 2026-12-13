@@ -1248,6 +1248,28 @@ fn evaluate_resistance_batch_with_output_budget_impl(
                 {
                     continue;
                 }
+                // Prefer an independent pair over four streams waiting on the first signal.
+                // If neither fits, retain the exact ordered prefix for the widest wave.
+                let shares = |n: usize| {
+                    let share = (limits.max_output_bytes - output_bytes) / n;
+                    let setup_share = (limits.max_setups - counters.setups) / n;
+                    let fits = matches!(reservation, SetupReservation::Manual)
+                        && slots.saturating_add(3) <= setup_share
+                        && identities[visit..visit + n].iter().all(|id| {
+                            // Detector clones the identity and emits a hex SHA-256 ID.
+                            let heap = 64 + RESISTANCE_SHORT_ALGORITHM_ID.len()
+                                + RESISTANCE_SHORT_ALGORITHM_VERSION.len() + consumers[0].len()
+                                + id.venue.len() + id.instrument.len() + id.source.len() + id.snapshot.len()
+                                + timeframe_bytes(&candidates[0].params);
+                            slots.saturating_mul(heap + size_of::<ResistanceShortSetup>())
+                                .saturating_add(3 * size_of::<ResistanceShortSetup>()) <= share
+                        });
+                    fits.then_some((share, setup_share))
+                };
+                let budget = shares(width);
+                if width == 4 && budget.is_none() && shares(2).is_some() {
+                    continue;
+                }
                 let extra = metadata
                     .saturating_add(frame_budget)
                     .saturating_add(store.extra_stream_bytes());
@@ -1262,7 +1284,7 @@ fn evaluate_resistance_batch_with_output_budget_impl(
                 let remaining = limits.max_core_steps.saturating_sub(counters.core_steps);
                 let steps_before = store.stats().core_steps;
                 let mut latest = counters;
-                let (left_result, others, wave_peak, independent) = {
+                let (left_result, others, wave_peak) = {
                     let streams = if width == 4 {
                         store.open_wave(
                             [
@@ -1288,24 +1310,9 @@ fn evaluate_resistance_batch_with_output_budget_impl(
                     debug_assert!(wave_peak <= wave_limit);
                     let mut streams = streams.into_iter();
                     let first = streams.next().unwrap();
-                    // Skip the prefix wait only if even the densest possible stream fits
-                    // its own share, including the final four-slot Manual allocation.
-                    let share = (limits.max_output_bytes - output_bytes) / width;
-                    let setup_share = (limits.max_setups - counters.setups) / width;
-                    let independent = matches!(reservation, SetupReservation::Manual)
-                        && slots.saturating_add(3) <= setup_share
-                        && identities[visit..visit + width].iter().all(|id| {
-                            // Detector clones the identity and emits a hex SHA-256 ID.
-                            let heap = 64 + RESISTANCE_SHORT_ALGORITHM_ID.len()
-                                + RESISTANCE_SHORT_ALGORITHM_VERSION.len() + consumers[0].len()
-                                + id.venue.len() + id.instrument.len() + id.source.len() + id.snapshot.len()
-                                + timeframe_bytes(&candidates[0].params);
-                            slots.saturating_mul(heap + size_of::<ResistanceShortSetup>())
-                                .saturating_add(3 * size_of::<ResistanceShortSetup>()) <= share
-                        });
                     let mut lane = *limits;
                     let mut lead = *limits;
-                    if independent {
+                    if let Some((share, setup_share)) = budget {
                         lane.max_output_bytes = share;
                         lane.max_setups = setup_share;
                         lead.max_output_bytes = output_bytes + share;
@@ -1329,7 +1336,7 @@ fn evaluate_resistance_batch_with_output_budget_impl(
                                     Some(stream),
                                     Default::default(),
                                     0,
-                                    (!independent).then_some(receive),
+                                    budget.is_none().then_some(receive),
                                     Some(&mut account),
                                     &mut |p| last = p,
                                 );
@@ -1372,7 +1379,7 @@ fn evaluate_resistance_batch_with_output_budget_impl(
                         }
                         (result, others)
                     });
-                    (left_result, others, wave_peak, independent)
+                    (left_result, others, wave_peak)
                 };
                 // Join flushes actual steps even on interrupted streams.
                 let actual = counters.core_steps + (store.stats().core_steps - steps_before);
@@ -1380,7 +1387,7 @@ fn evaluate_resistance_batch_with_output_budget_impl(
                     latest.core_steps = actual;
                     for (_, _, last) in &others {
                         latest.assessments += last.assessments;
-                        if independent {
+                        if budget.is_some() {
                             latest.setups += last.setups;
                         } else {
                             latest.setups = latest.setups.max(last.setups);
