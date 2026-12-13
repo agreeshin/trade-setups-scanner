@@ -521,6 +521,23 @@ fn groups(
 fn end_open(source: &ResistanceSourceDescriptor, options: &ResistanceBatchOptions) -> i64 {
     source.through_unix.min((options.to_unix - 1) / 60 * 60)
 }
+
+fn short_pair(pair: &[crate::ResistanceInstrumentInput], options: &ResistanceBatchOptions) -> bool {
+    pair.iter().all(|data| {
+        let span = end_open(&data.source, options) - data.source.canonical_start_unix;
+        (1..=4096 * 60).contains(&span)
+    })
+}
+
+impl ResistanceOperationArchives {
+    pub fn reader_demand(&self, input: &ResistanceStudyInput, options: &ResistanceBatchOptions) -> usize {
+        if self.resident_archives() >= 2 && input.instruments.windows(2).any(|p| short_pair(p, options)) {
+            2
+        } else {
+            1
+        }
+    }
+}
 fn setup_heap(setup: &ResistanceShortSetup) -> usize {
     let source = &setup.identity.source;
     setup.id.capacity()
@@ -1182,10 +1199,7 @@ fn evaluate_resistance_batch_with_output_budget_impl(
             && visit + 1 < visits && store.resident_archives() >= 2
             && slots.saturating_mul(2).saturating_add(64) <= limits.max_setups - counters.setups
             && bytes.saturating_mul(2) <= limits.max_output_bytes - output_bytes
-            && (visit..visit + 2).all(|i| {
-                let span = end_open(&input.instruments[i].source, options) - identities[i].canonical_start;
-                (1..=4096 * 60).contains(&span)
-            })
+            && short_pair(&input.instruments[visit..visit + 2], options)
         {
             let binding = |i: usize| setups_indicators::ResistanceArchiveBinding::new(
                 identities[i].clone(), groups[0].params.clone(), end_open(&input.instruments[i].source, options),

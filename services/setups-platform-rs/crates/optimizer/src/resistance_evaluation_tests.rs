@@ -154,6 +154,17 @@ fn manual_archive_pair_matches_serial_replay() {
     assert_eq!(pair.reserved_output_bytes, serial.reserved_output_bytes);
     assert_eq!(serde_json::to_vec(&pair.candidates).unwrap(), serde_json::to_vec(&serial.candidates).unwrap());
     assert_eq!(store.stats().hits, 4);
+    let mut opts = options(ResistanceBootstrap::IndependentReplay { emission_floor: 2820 });
+    assert_eq!(store.reader_demand(&input, &opts), 2);
+    opts.to_unix = 10_487 * 60 + 1;
+    for data in &mut input.instruments {
+        data.source.through_unix = opts.to_unix - 1;
+    }
+    assert_eq!(store.reader_demand(&input, &opts), 1);
+    input.instruments[0].source.through_unix = 4096 * 60;
+    assert_eq!(store.reader_demand(&input, &opts), 1);
+    input.instruments[1].source.through_unix = 4096 * 60;
+    assert_eq!(store.reader_demand(&input, &opts), 2);
     store.close().unwrap();
 }
 

@@ -325,9 +325,9 @@ impl Prepared {
         let lease = tokio::time::timeout(
             std::time::Duration::from_secs(2),
             crate::resources::ComputeBudget::process().acquire_packet(
-                if self.archives.as_ref().is_some_and(|a| a.resident_archives() >= 2) {
-                    self.cpu_threads.min(2)
-                } else { 1 },
+                self.cpu_threads.min(self.archives.as_ref().map_or(1, |archives| {
+                    archives.reader_demand(&self.input, &self.spec.options)
+                })),
                 limits.max_retained_bytes as u64 + limits.max_checkpoint_bytes as u64,
                 limits.research.detector.max_working_bytes as u64,
             ),
