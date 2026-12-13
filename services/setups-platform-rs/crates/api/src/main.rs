@@ -226,10 +226,26 @@ async fn main() {
         "signals platform listening at http://{}:{}",
         config.host, config.port
     );
-    if let Err(error) = axum::serve(listener, app)
+    #[cfg(target_os = "linux")]
+    let history_stop = tokio_util::sync::CancellationToken::new();
+    #[cfg(target_os = "linux")]
+    let history = setups_api::resources::ComputeBudget::process().start_history_listener(
+        std::env::var_os("HISTORY_DISPATCH_DIR").as_deref().map(std::path::Path::new),
+        std::env::var_os("MARKET_DATA_COLOCATED").as_deref() == Some("1".as_ref()),
+        history_stop.clone(),
+    ).unwrap_or_else(|error| {
+        eprintln!("history dispatch unavailable; keeping static reserve: {error}");
+        None
+    });
+    let result = axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_signal(jobs, live_runtime, optimization_runtime,continuous_runtime,actual_runtime))
-        .await
-    {
+        .await;
+    #[cfg(target_os = "linux")]
+    if let Some(task) = history {
+        history_stop.cancel();
+        if let Err(error) = task.await { eprintln!("history listener failed: {error}"); }
+    }
+    if let Err(error) = result {
         eprintln!("server error: {error}");
         std::process::exit(1);
     }

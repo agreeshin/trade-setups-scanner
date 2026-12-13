@@ -2,7 +2,14 @@ import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { open } from "node:fs/promises";
 import { createConnection } from "node:net";
-import { HistoryAckLost, type HistoryHandshake } from "./history-owner.js";
+import { isAbsolute, join } from "node:path";
+import { HistoryAckLost, HistoryOwner, type HistoryHandshake } from "./history-owner.js";
+
+export function configuredHistoryOwner(directory: string | undefined) {
+  if (!directory) return undefined;
+  if (!isAbsolute(directory)) throw new Error("HISTORY_DISPATCH_DIR must be absolute");
+  return new HistoryOwner(historySocket(join(directory, "dispatcher.sock"), join(directory, "owner")));
+}
 
 function epochId(value: unknown): string {
   if (typeof value !== "string" || !/^(0|[1-9]\d{0,38})$/.test(value) || BigInt(value) >= (1n << 128n)) {

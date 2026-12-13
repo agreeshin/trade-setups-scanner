@@ -5,7 +5,22 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it } from "vitest";
 import { HistoryAckLost } from "../../src/aggregation/history-owner.js";
-import { historySocket } from "../../src/aggregation/history-socket.js";
+import { configuredHistoryOwner, historySocket } from "../../src/aggregation/history-socket.js";
+
+it("keeps dispatch opt-in and never starts work without the configured dispatcher", async () => {
+  expect(configuredHistoryOwner(undefined)).toBeUndefined();
+  expect(configuredHistoryOwner("")).toBeUndefined();
+  expect(() => configuredHistoryOwner("relative")).toThrow("absolute");
+  const dir = await mkdtemp(join(tmpdir(), "history-"));
+  try {
+    const owner = configuredHistoryOwner(dir)!;
+    let ran = false;
+    await expect(owner.runPage(1, async () => { ran = true; })).rejects.toMatchObject({ code: "ENOENT" });
+    expect(ran).toBe(false);
+  } finally {
+    await rm(dir, { recursive: true });
+  }
+});
 
 it("rejects malformed or incomplete replies and recovers after timeout", async () => {
   const dir = await mkdtemp(join(tmpdir(), "history-"));

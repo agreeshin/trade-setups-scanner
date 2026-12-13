@@ -1,7 +1,7 @@
 use super::ComputeBudget;
 use std::fs::{self, File};
 use std::io;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::net::UnixListener;
@@ -10,7 +10,6 @@ use tokio::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
 // Only bind inside a private directory with a single writer. Never unlink on startup.
-#[allow(dead_code)]
 pub(super) struct HistoryListener {
     listener: UnixListener,
     owner: File,
@@ -19,7 +18,33 @@ pub(super) struct HistoryListener {
     pub(super) slots: Arc<Semaphore>,
 }
 
-#[allow(dead_code)]
+impl ComputeBudget {
+    pub fn start_history_listener(
+        self: &Arc<Self>,
+        directory: Option<&Path>,
+        colocated: bool,
+        stop: CancellationToken,
+    ) -> io::Result<Option<tokio::task::JoinHandle<()>>> {
+        let Some(dir) = directory.filter(|p| !p.as_os_str().is_empty()) else { return Ok(None) };
+        if !colocated || !dir.is_absolute() {
+            return Err(io::Error::other("history dispatch requires colocated services and an absolute directory"));
+        }
+        let meta = fs::symlink_metadata(dir)?;
+        if !meta.is_dir() || meta.mode() & 0o077 != 0 {
+            return Err(io::Error::other("history dispatch requires a private directory"));
+        }
+        let owner = File::options().read(true).write(true).create(true).truncate(false)
+            .mode(0o600).open(dir.join("owner"))?;
+        let listener = HistoryListener::bind(&dir.join("dispatcher.sock"), owner)?;
+        let pool = self.clone();
+        Ok(Some(tokio::spawn(async move {
+            if let Err(error) = listener.run(pool, stop).await {
+                eprintln!("history listener stopped: {:?}", error.kind());
+            }
+        })))
+    }
+}
+
 impl HistoryListener {
     pub(super) fn bind(path: &Path, owner: File) -> io::Result<Self> {
         let listener = UnixListener::bind(path)?;

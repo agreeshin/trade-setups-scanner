@@ -529,14 +529,18 @@ mod tests {
         let _cleanup = TestDir(root.clone());
         let path = root.join("owner");
         let address = root.join("dispatcher.sock");
-        let owner = std::fs::File::create_new(&path)?;
-        let listener = history_listener::HistoryListener::bind(&address, owner.try_clone()?)?;
         let stop = tokio_util::sync::CancellationToken::new();
-        let mut node = postgres_worker(&path, &address).env("HISTORY_TEST_MEMORY", "measured").spawn()?;
-        let server = tokio::spawn(listener.run(pool.clone(), stop.clone()));
+        assert!(pool.start_history_listener(None, true, stop.clone())?.is_none());
+        assert!(pool.start_history_listener(Some(&root), false, stop.clone()).is_err());
+        assert!(!address.try_exists()?);
+        let server = pool.start_history_listener(Some(&root), true, stop.clone())?.unwrap();
+        assert_eq!(pool.usage.lock().unwrap().history.reserved(), HISTORY_PAGE_MAX);
+        let owner = std::fs::File::open(&path)?;
+        let mut node = postgres_worker(&path, &address).env("HISTORY_TEST_MEMORY", "measured")
+            .env("HISTORY_DISPATCH_DIR", &root).spawn()?;
         let status = timeout(Duration::from_secs(30), node.wait()).await;
         stop.cancel();
-        server.await.unwrap()?;
+        server.await.unwrap();
         assert!(status??.success());
         assert!(!address.try_exists()?);
         owner.try_lock().unwrap();

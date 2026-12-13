@@ -6,7 +6,7 @@ import { createMigrator } from "../../src/db/migrator.js";
 import type { MarketDataDB } from "../../src/db/schema.js";
 import { AggregationWorker, HistoryPageMemory, aggregationPageBudget } from "../../src/aggregation/runtime.js";
 import { HistoryOwner } from "../../src/aggregation/history-owner.js";
-import { historySocket } from "../../src/aggregation/history-socket.js";
+import { configuredHistoryOwner, historySocket } from "../../src/aggregation/history-socket.js";
 import { TIMEFRAMES, addMinute, bucketBounds, createAccumulator, project, type AggregateProjection, type Timeframe } from "../../src/aggregation/model.js";
 import { createAggregationJob, DEFAULT_AGGREGATION_LIMITS, getAggregationJob, liveProgress, readAggregateCandles } from "../../src/aggregation/storage.js";
 import { setCollectionTarget } from "../../src/ingest/continuous.js";
@@ -98,7 +98,8 @@ describe.skipIf(!DATABASE_URL)("persisted HTF no-trade and missing gap coverage"
     const io = historySocket(process.env.HISTORY_TEST_SOCKET!, process.env.HISTORY_TEST_LOCK!);
     const afterRead = vi.fn(async () => { await io.epoch(); });
     const w = new AggregationWorker(db, LIMITS, () => BASE + 3600, error => errors.push(error),
-      { afterRead }, measured ? undefined : new HistoryPageMemory(() => 800 << 20), new HistoryOwner(io));
+      { afterRead }, measured ? undefined : new HistoryPageMemory(() => 800 << 20),
+      measured ? configuredHistoryOwner(process.env.HISTORY_DISPATCH_DIR) : new HistoryOwner(io));
     workers.push(w);
     await insertCandles(db, instrumentId, [candle(0), candle(1)]);
     const job = await createAggregationJob(db, { instrumentId, timeframes: ["2m"],

@@ -12,6 +12,7 @@ import { FetchTransport } from "./ingest/transport.js";
 import { BackupManager } from "./backup/routes.js";
 import { startCoverageSummaryBuilder } from "./storage/coverage-summaries.js";
 import { AggregationWorker } from "./aggregation/runtime.js";
+import { configuredHistoryOwner } from "./aggregation/history-socket.js";
 import { ChartLiveHub } from "./ingest/chart-live.js";
 
 const config = loadConfig();
@@ -53,7 +54,7 @@ const summaryBuilder = startCoverageSummaryBuilder(db, (error, instrumentId) => 
 const aggregation = new AggregationWorker(aggregationDb,config.aggregation,undefined,(error)=>app.log.error({err:error},"market-data aggregation"),{
   backfillLimits:config.backfillLimits,
   canRunHistory:()=>ingestRuntime?.canRunHistory() ?? true,
-});
+}, undefined, configuredHistoryOwner(process.env.HISTORY_DISPATCH_DIR));
 aggregation.start();
 
 if (process.env.BYBIT_INGEST_ENABLED === "1") {
