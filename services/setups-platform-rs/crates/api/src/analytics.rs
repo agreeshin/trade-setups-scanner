@@ -1912,11 +1912,11 @@ impl TrendRequest {
     }
 }
 
-fn trend_permit(
+fn graph_permit(
     budget: &Arc<crate::resources::ComputeBudget>,
     forecast: &Arc<tokio::sync::Semaphore>,
 ) -> Option<impl Send + 'static> {
-    // Reserve solver scratch and both JSON curves for up to 3661 days.
+    // Reserve solver scratch and JSON curves for up to 3661 days.
     // Leave the interactive forecast lane free unless shared capacity is busy.
     let shared = budget.try_acquire(1, 16 << 20, 0);
     let interactive = if shared.is_none() {
@@ -1940,7 +1940,7 @@ async fn analytics_trend(
     if request.points.len() > setups_analytics::manual_trend::MAX_TREND_DAYS {
         return error_response(StatusCode::BAD_REQUEST, "trend: TooManyDays");
     }
-    let Some(permit) = trend_permit(crate::resources::ComputeBudget::process(), &state.forecast_cpu) else {
+    let Some(permit) = graph_permit(crate::resources::ComputeBudget::process(), &state.forecast_cpu) else {
         return error_response(StatusCode::TOO_MANY_REQUESTS, "forecast_busy");
     };
     match tokio::task::spawn_blocking(move || {
@@ -2030,10 +2030,10 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn trend_permit_survives_cancelled_waiter_and_releases_after_work() {
+    async fn graph_permit_survives_cancelled_waiter_and_releases_after_work() {
         let budget = crate::resources::ComputeBudget::new(0, 0, 0);
         let lane = Arc::new(tokio::sync::Semaphore::new(1));
-        let permit = trend_permit(&budget, &lane).unwrap();
+        let permit = graph_permit(&budget, &lane).unwrap();
         let (started, ready) = tokio::sync::oneshot::channel();
         let (release, wait) = std::sync::mpsc::channel();
         let worker = tokio::task::spawn_blocking(move || {
@@ -2043,10 +2043,10 @@ mod tests {
         });
         ready.await.unwrap();
         worker.abort();
-        assert!(trend_permit(&budget, &lane).is_none());
+        assert!(graph_permit(&budget, &lane).is_none());
         release.send(()).unwrap();
         worker.await.unwrap();
-        assert!(trend_permit(&budget, &lane).is_some());
+        assert!(graph_permit(&budget, &lane).is_some());
         assert_eq!(lane.available_permits(), 1);
     }
 

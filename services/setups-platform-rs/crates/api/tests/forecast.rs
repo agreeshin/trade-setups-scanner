@@ -109,6 +109,10 @@ async fn forecast_http_auth_validation_busy_lane_and_cleanup_do_not_need_databas
         "browser mutation boundary remains unchanged"
     );
     let permit = state.forecast_cpu.clone().acquire_owned().await.unwrap();
+    let budget = setups_api::resources::ComputeBudget::process();
+    let (status, shared) = request(&app, "POST", "/v1/analytics/forecast", graph_body()).await;
+    assert_eq!(status, StatusCode::OK);
+    let occupied = budget.try_acquire(usize::MAX, 0, 0).unwrap();
     assert_eq!(
         request(&app, "POST", "/v1/analytics/forecast", graph_body())
             .await
@@ -116,6 +120,10 @@ async fn forecast_http_auth_validation_busy_lane_and_cleanup_do_not_need_databas
         StatusCode::TOO_MANY_REQUESTS
     );
     drop(permit);
+    let (status, fallback) = request(&app, "POST", "/v1/analytics/forecast", graph_body()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(fallback, shared);
+    drop(occupied);
     for _ in 0..3 {
         let (status, response) =
             request(&app, "POST", "/v1/analytics/forecast", graph_body()).await;

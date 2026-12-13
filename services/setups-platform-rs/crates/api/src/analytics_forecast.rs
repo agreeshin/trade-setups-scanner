@@ -150,13 +150,13 @@ pub(super) fn compute(request: ForecastRequest) -> Result<Value, String> {
         "observationCutoff": request.observation_cutoff, "retrospective": true,
         "estimate": estimate, "meanR": mean_r, "forecastR": forecast_r, "decisionR": decision,
         "curve": model.curve,
-        "displayCurve": display_curve,
         "flatFuture": {"fromUnix": request.observation_cutoff, "toUnix": at,
             "forecastR": forecast_r, "decisionR": decision},
         "provenance": {"kind": "supplied_closed_outcomes", "availability": "asserted_at_cutoff"}
     });
+    response["displayCurve"] = Value::Array(display_curve);
     if let Some(curve) = blend_curve {
-        response["blendCurve"] = json!(curve);
+        response["blendCurve"] = Value::Array(curve);
         response["trendBlendLambda"] = json!(request.trend_blend_lambda);
     }
     Ok(response)
@@ -174,7 +174,7 @@ pub(super) async fn handle(
     if request.daily.len() > MAX_FORECAST_DAYS {
         return error_response(StatusCode::BAD_REQUEST, "forecast: TooManyDays");
     }
-    let Ok(permit) = state.forecast_cpu.clone().try_acquire_owned() else {
+    let Some(permit) = graph_permit(crate::resources::ComputeBudget::process(), &state.forecast_cpu) else {
         return error_response(StatusCode::TOO_MANY_REQUESTS, "forecast_busy");
     };
     match tokio::task::spawn_blocking(move || {
