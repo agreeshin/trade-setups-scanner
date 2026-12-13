@@ -331,6 +331,72 @@ impl Drop for ComputeLease {
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires market-data dependencies, Node and util-linux flock"]
+    fn node_history_page_roundtrip() -> std::io::Result<()> {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::{fd::OwnedFd, unix::net::UnixStream};
+        use std::process::{Command, Stdio};
+        use std::time::Duration;
+        let pool = ComputeBudget::new(1, 512 << 20, u64::MAX);
+        let initial = pool.usage.lock().unwrap().history_epoch;
+        let path = std::env::temp_dir().join(format!("history-{initial:x}"));
+        let owner = std::fs::File::create_new(&path)?;
+        let (socket, peer) = UnixStream::pair()?;
+        socket.set_read_timeout(Some(Duration::from_secs(5)))?;
+        let mut channel = BufReader::new(socket);
+        let mut node = Command::new("node")
+            .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../market-data"))
+            .args(["--import", "tsx", "test/history-roundtrip.mjs"]).arg(&path)
+            .stdin(Stdio::from(OwnedFd::from(peer.try_clone()?)))
+            .stdout(Stdio::from(OwnedFd::from(peer))).spawn()?;
+        let threads = || pool.acquire_with(2, 24 << 20, 128 << 20,
+            |page| capacity((820 << 20) - page)).unwrap().threads();
+        let result = (|| -> std::io::Result<()> {
+            let mut line = String::new();
+            for step in ["epoch", "rotate", "sync", "reserve", "work", "release"] {
+                line.clear();
+                channel.read_line(&mut line)?;
+                let msg: serde_json::Value = serde_json::from_str(&line)?;
+                assert_eq!(msg[0], step);
+                let epoch = pool.usage.lock().unwrap().history_epoch;
+                if step != "epoch" { assert_eq!(msg[1], epoch.to_string()); }
+                let reply = match step {
+                    "epoch" => serde_json::json!(epoch.to_string()),
+                    "rotate" => serde_json::json!(pool.rotate_history(epoch, &owner)?.unwrap().to_string()),
+                    "sync" => {
+                        assert!(pool.rotate_history(epoch, &owner)?.is_none());
+                        assert!(msg[3].is_null());
+                        serde_json::json!(pool.sync_history(epoch, msg[2].as_u64().unwrap(), None))
+                    }
+                    "reserve" => {
+                        assert_eq!(threads(), 2);
+                        serde_json::json!(pool.reserve_history(epoch, msg[2].as_u64().unwrap(),
+                            msg[3].as_u64().unwrap(), || Some(820 << 20)))
+                    }
+                    "work" => {
+                        assert_eq!(pool.usage.lock().unwrap().history.reserved(), 133 << 20);
+                        assert_eq!(threads(), 1);
+                        serde_json::json!(true)
+                    }
+                    "release" => serde_json::json!(pool.release_history(epoch, msg[2].as_u64().unwrap())),
+                    _ => unreachable!(),
+                };
+                writeln!(channel.get_mut(), "{reply}")?;
+            }
+            Ok(())
+        })();
+        drop(channel);
+        let status = node.wait()?;
+        std::fs::remove_file(path)?;
+        result?;
+        assert!(status.success());
+        assert_eq!(threads(), 2);
+        owner.try_lock().unwrap();
+        Ok(())
+    }
+
     fn capacity(free: u64) -> HostCapacity {
         HostCapacity {
             cpu_threads: 8,
