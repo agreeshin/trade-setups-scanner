@@ -135,9 +135,22 @@ fn manual_bitmap_eight_matches_serial_and_respects_wave_budget() {
     }
     let opts = options(ResistanceBootstrap::IndependentReplay { emission_floor: 2820 });
     let limits = ResistanceBatchLimits::default();
-    let run = |threads, mib, expected| {
+    let run = |threads: usize, mib: usize, expected| {
         let mut store = ResistanceOperationArchives::new(&std::env::temp_dir(), Default::default()).unwrap();
-        store.set_reader_budget(threads, mib << 20);
+        let demand = store.reader_demand(&input, &opts, &ResistanceBatchLimits {
+            max_working_bytes: 512 << 20, ..limits
+        });
+        assert_eq!(demand, 8);
+        let token = std::sync::Arc::new(());
+        store.set_reader_budget(threads.min(2), (mib.min(256)) << 20);
+        if threads > 2 {
+            let guard = token.clone();
+            store.set_extra_readers(demand, mib << 20, move |extra, bytes| {
+                assert_eq!(std::sync::Arc::strong_count(&guard), 2);
+                assert_eq!(bytes, (mib.saturating_sub(256)) << 20);
+                (extra + 2 <= threads).then(|| Box::new(guard.clone()) as Box<dyn Send>)
+            });
+        }
         let mut account = OutputBudgetAccounting::default();
         let signals = ManualSignals::new(&input, &opts, limits.max_output_bytes, &mut account).unwrap();
         let result = evaluate_resistance_batch_with_output_budget_impl(
@@ -146,6 +159,7 @@ fn manual_bitmap_eight_matches_serial_and_respects_wave_budget() {
             Some(&mut account), &mut |_| {},
         ).unwrap();
         assert_eq!(store.stats().widest_wave, expected);
+        assert_eq!(std::sync::Arc::strong_count(&token), if threads > 2 { 2 } else { 1 });
         assert!(result.peak_working_bytes <= mib << 20);
         let indices: Vec<_> = (0..8).map(|i| signals.indices(i).collect::<Vec<_>>()).collect();
         assert!(result.progress.setups > 0);
@@ -153,6 +167,7 @@ fn manual_bitmap_eight_matches_serial_and_respects_wave_budget() {
         (result.progress, indices, serde_json::to_vec(&result.candidates).unwrap())
     };
     let serial = run(1, 128usize, 0);
+    assert_eq!(run(4, 512, 4), serial);
     for (mib, width) in [(512, 8), (256, 4), (128, 2)] {
         assert_eq!(run(8, mib, width), serial);
     }
@@ -178,7 +193,7 @@ fn manual_archive_four_matches_serial_and_falls_back_to_pairs() {
         let token = std::sync::Arc::new(());
         if threads == 4 {
             let guard = token.clone();
-            store.set_extra_pair(0, move || grant.then(|| Box::new(guard.clone()) as Box<dyn Send>));
+            store.set_extra_readers(4, limits.max_working_bytes, move |_, _| grant.then(|| Box::new(guard.clone()) as Box<dyn Send>));
         }
         let cancel = CancelToken::new();
         let mut reported = 0;

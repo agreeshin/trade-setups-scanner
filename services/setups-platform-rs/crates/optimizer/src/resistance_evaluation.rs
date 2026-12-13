@@ -561,7 +561,9 @@ impl ResistanceOperationArchives {
         if limits.max_setups > 0 && remaining >= size_of::<ResistanceShortSetup>()
             && input.instruments.windows(2).any(|p| archive_pair(p, options)) {
             let frame = limits.core.max_evidence_items.saturating_mul(1024).saturating_add(64 * 1024);
-            if frame.saturating_mul(4) < limits.max_working_bytes
+            if frame.saturating_mul(8) < limits.max_working_bytes
+                && input.instruments.windows(8).any(|p| archive_pair(p, options)) { 8 }
+            else if frame.saturating_mul(4) < limits.max_working_bytes
                 && input.instruments.windows(4).any(|p| archive_pair(p, options)) { 4 } else { 2 }
         } else {
             1
@@ -1321,7 +1323,7 @@ fn evaluate_resistance_batch_with_output_budget_impl(
             let mut core_limits = limits.core;
             core_limits.max_retained_bytes = core_limits.max_retained_bytes.min((limits.max_working_bytes - working) / 2);
             for width in [8, 4, 2] {
-                if (width > store.reader_threads && !(width == 4 && store.extra_pair.is_some()))
+                if (width > store.reader_threads && store.extra_readers.as_ref().is_none_or(|(max, _, _)| width > *max))
                     || (width == 8 && !matches!(reservation, SetupReservation::Bitmap(_)))
                     || visit + width > visits
                     || !archive_pair(&input.instruments[visit..visit + width], options)
@@ -1362,8 +1364,8 @@ fn evaluate_resistance_batch_with_output_budget_impl(
                 // Only concurrent scratch may use the wider lease. Per-stream,
                 // analytics and Original limits remain the study's own limits.
                 let mut wave_limit = limits.max_working_bytes.max(store.wave_bytes);
-                if width == 4 && let Some((extra, _)) = &store.extra_pair {
-                    wave_limit = wave_limit.saturating_add(*extra);
+                if width > store.reader_threads && let Some((_, ceiling, _)) = &store.extra_readers {
+                    wave_limit = (*ceiling).min(limits.max_working_bytes.saturating_mul(width));
                 }
                 if wave_working >= wave_limit {
                     continue;
@@ -1373,8 +1375,9 @@ fn evaluate_resistance_batch_with_output_budget_impl(
                 let steps_before = store.stats().core_steps;
                 let mut latest = counters;
                 let (left_result, others, wave_peak) = {
-                    let _extra_pair = if width > store.reader_threads {
-                        let Some(guard) = store.extra_pair.as_ref().and_then(|(_, acquire)| acquire()) else {
+                    let _extra_readers = if width > store.reader_threads {
+                        let extra = wave_limit.saturating_sub(store.wave_bytes.max(limits.max_working_bytes));
+                        let Some(guard) = store.extra_readers.as_ref().and_then(|(_, _, acquire)| acquire(width - store.reader_threads, extra)) else {
                             continue;
                         };
                         Some(guard)

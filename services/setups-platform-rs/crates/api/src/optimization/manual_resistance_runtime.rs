@@ -374,11 +374,10 @@ impl Prepared {
             .ok_or_else(|| invalid("native operation archive released; resume through prepare"))?;
         let wave_bytes = lease.trim_manual_wave(shared, scratch as u64, wave.max_working_bytes as u64);
         archives.set_reader_budget(lease.threads(), wave_bytes as usize);
-        if wanted == 4 && lease.threads() == 2 {
-            let extra = wave.max_working_bytes as u64 - wave_bytes;
-            archives.set_extra_pair(extra as usize, move || {
-                let grant = crate::resources::ComputeBudget::process().try_acquire(2, extra, 0)?;
-                (grant.threads() == 2).then(|| Box::new(grant) as Box<dyn Send>)
+        if wanted >= 4 && lease.threads() == 2 {
+            archives.set_extra_readers(wanted, wave.max_working_bytes, move |threads, extra| {
+                let grant = crate::resources::ComputeBudget::process().try_acquire(threads, extra as u64, 0)?;
+                (grant.threads() == threads).then(|| Box::new(grant) as Box<dyn Send>)
             });
         }
         let State::Ready(resume) = std::mem::replace(&mut self.state, State::Running) else {
