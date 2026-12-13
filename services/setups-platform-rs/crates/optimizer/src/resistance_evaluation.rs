@@ -536,16 +536,13 @@ fn wait_for_archive_worker(
     }
 }
 
-fn short_pair(pair: &[crate::ResistanceInstrumentInput], options: &ResistanceBatchOptions) -> bool {
-    pair.iter().all(|data| {
-        let span = end_open(&data.source, options) - data.source.canonical_start_unix;
-        (1..=4096 * 60).contains(&span)
-    })
+fn archive_pair(pair: &[crate::ResistanceInstrumentInput], options: &ResistanceBatchOptions) -> bool {
+    pair.iter().all(|data| end_open(&data.source, options) > data.source.canonical_start_unix)
 }
 
 impl ResistanceOperationArchives {
     pub fn reader_demand(&self, input: &ResistanceStudyInput, options: &ResistanceBatchOptions) -> usize {
-        if input.instruments.windows(2).any(|p| short_pair(p, options)) {
+        if input.instruments.windows(2).any(|p| archive_pair(p, options)) {
             2
         } else {
             1
@@ -1163,15 +1160,16 @@ fn evaluate_resistance_batch_with_output_budget_impl(
         Some(rayon::ThreadPoolBuilder::new().num_threads(threads).build()
             .map_err(|error| ResistanceEvaluationError::InvalidInput(error.to_string()))?)
     } else { None };
+    // Warmup cannot export setups. A consumer emits at most once per cooldown.
+    let minutes = ((options.to_unix - options.from_unix) / 60 + 1) as usize;
+    let slots = candidates.iter().fold(0usize, |total, candidate| {
+        total.saturating_add(minutes.div_ceil((candidate.params.cooldown_minutes as usize).max(1)))
+    });
+    let bytes = slots.saturating_mul(4096 + size_of::<ResistanceShortSetup>())
+        .saturating_add(candidates.len().saturating_mul(64 * size_of::<ResistanceShortSetup>()));
     let mut visit = 0;
     while visit < visits {
-        // Only launch independent cold streams when worst-case emissions fit
-        // the remaining shared budget. Otherwise retain serial cap semantics.
         let width = threads.min(visits - visit);
-        let slots = ((options.to_unix - options.from_unix) / 60 + 1) as usize;
-        let slots = slots.saturating_mul(candidates.len());
-        let bytes = slots.saturating_mul(4096 + size_of::<ResistanceShortSetup>())
-            .saturating_add(candidates.len().saturating_mul(64 * size_of::<ResistanceShortSetup>()));
         if let Some(pool) = &pool
             && width > 1
             && slots.saturating_mul(width).saturating_add(64) <= limits.max_setups - counters.setups
@@ -1211,7 +1209,7 @@ fn evaluate_resistance_batch_with_output_budget_impl(
             && visit + 1 < visits
             && slots.saturating_mul(2).saturating_add(64) <= limits.max_setups - counters.setups
             && bytes.saturating_mul(2) <= limits.max_output_bytes - output_bytes
-            && short_pair(&input.instruments[visit..visit + 2], options)
+            && archive_pair(&input.instruments[visit..visit + 2], options)
         {
             let binding = |i: usize| setups_indicators::ResistanceArchiveBinding::new(
                 identities[i].clone(), groups[0].params.clone(), end_open(&input.instruments[i].source, options),

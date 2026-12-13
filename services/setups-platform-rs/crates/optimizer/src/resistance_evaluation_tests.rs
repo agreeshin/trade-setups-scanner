@@ -164,12 +164,48 @@ fn manual_archive_pair_matches_serial_replay() {
     for data in &mut input.instruments {
         data.source.through_unix = opts.to_unix - 1;
     }
-    assert_eq!(store.reader_demand(&input, &opts), 1);
+    assert_eq!(store.reader_demand(&input, &opts), 2);
+    input.instruments[1].source.through_unix = 0;
     input.instruments[0].source.through_unix = 4096 * 60;
     assert_eq!(store.reader_demand(&input, &opts), 1);
     input.instruments[1].source.through_unix = 4096 * 60;
     assert_eq!(store.reader_demand(&input, &opts), 2);
     store.close().unwrap();
+}
+
+#[test]
+fn long_archive_pair_respects_cooldown_and_serial_output() {
+    let mut input = input();
+    let data = &mut input.instruments[0];
+    data.bars.extend((52..5000).map(|i| bar(i, 100, 100, 100)));
+    data.source.through_unix = 5000 * 60;
+    data.source.observation_cutoff = data.source.through_unix;
+    let mut other = data.clone();
+    other.source.instrument_id += 1;
+    other.source.instrument.symbol.push('2');
+    input.instruments.push(other);
+    let mut opts = options(ResistanceBootstrap::IndependentReplay { emission_floor: 2820 });
+    opts.to_unix = 5000 * 60 + 1;
+    let run = |threads| {
+        let mut store = ResistanceOperationArchives::new(&std::env::temp_dir(), Default::default()).unwrap();
+        store.set_reader_threads(threads);
+        let mut updates = 0;
+        let result = evaluate_resistance_batch_with_output_budget_impl(
+            &input, &plan(), &candidates()[13..14], &opts,
+            &ResistanceBatchLimits::default(), &CancelToken::new(),
+            Some(ResistanceBatchStorage::Archived(&mut store)), SetupReservation::Manual,
+            None, &mut |_| updates += 1,
+        ).unwrap();
+        store.close().unwrap();
+        (result, updates)
+    };
+    let (serial, full) = run(1);
+    let (pair, updates) = run(2);
+    assert!(updates < full);
+    assert!(pair.progress.setups > 0);
+    assert_eq!(pair.progress, serial.progress);
+    assert_eq!(pair.reserved_output_bytes, serial.reserved_output_bytes);
+    assert_eq!(serde_json::to_vec(&pair.candidates).unwrap(), serde_json::to_vec(&serial.candidates).unwrap());
 }
 
 #[test]
