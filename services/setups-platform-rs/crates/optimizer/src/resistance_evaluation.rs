@@ -843,15 +843,14 @@ fn evaluate_resistance_batch_with_output_budget_impl(
     let mut counters = ResistanceBatchProgress::default();
     let mut peak = working;
     let compact_order = matches!(storage, Some(ResistanceBatchStorage::Compact(..)));
-    for visit in 0..input.instruments.len() * groups.len() {
-        let (source_index, group_index) = if compact_order {
-            (
-                visit % input.instruments.len(),
-                visit / input.instruments.len(),
-            )
-        } else {
-            (visit / groups.len(), visit % groups.len())
-        };
+    // A visit owns its minute stream and consumers, never the output order.
+    let evaluate_visit = |source_index: usize,
+                          group_index: usize,
+                          storage: &mut Option<ResistanceBatchStorage<'_>>,
+                          mut counters: ResistanceBatchProgress,
+                          mut output_bytes: usize,
+                          mut accounting: Option<&mut OutputBudgetAccounting>,
+                          progress: &mut dyn FnMut(ResistanceBatchProgress)| -> Result<_> {
         let data = &input.instruments[source_index];
         let identity = &identities[source_index];
         let group = &groups[group_index];
@@ -906,7 +905,7 @@ fn evaluate_resistance_batch_with_output_budget_impl(
             working.saturating_add(2 * core_bytes) as u128,
             limits.max_working_bytes as u128,
         )?;
-        peak = peak.max(working.saturating_add(2 * core_bytes));
+        let visit_peak = working.saturating_add(2 * core_bytes);
         let mut members = Vec::new();
         for slot in &group.queries {
             for &index in &slot.members {
@@ -1100,6 +1099,29 @@ fn evaluate_resistance_batch_with_output_budget_impl(
         if let Some(feed) = compact_stream {
             feed.finish(cancel)?;
         }
+        Ok((members, counters, output_bytes, visit_peak))
+    };
+    for visit in 0..input.instruments.len() * groups.len() {
+        let (source_index, group_index) = if compact_order {
+            (
+                visit % input.instruments.len(),
+                visit / input.instruments.len(),
+            )
+        } else {
+            (visit / groups.len(), visit % groups.len())
+        };
+        let (members, next, bytes, visit_peak) = evaluate_visit(
+            source_index,
+            group_index,
+            &mut storage,
+            counters,
+            output_bytes,
+            accounting.as_deref_mut(),
+            progress,
+        )?;
+        counters = next;
+        output_bytes = bytes;
+        peak = peak.max(visit_peak);
         for (index, consumer, mut result) in members {
             result.next_open_at = consumer.next_open_at();
             result.last_signal_at = consumer.last_signal_at();
