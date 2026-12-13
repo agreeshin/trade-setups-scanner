@@ -24,6 +24,20 @@ export class HistoryOwner {
 
   constructor(private readonly io: HistoryHandshake) {}
 
+  private async releasePage(epoch: string) {
+    try {
+      if (await confirmed(() => this.io.release(epoch, 1))) return;
+    } catch (error) {
+      if (!(error instanceof HistoryAckLost)) throw error;
+    }
+    // Work has settled and we still hold the lock. A restarted dispatcher
+    // starts unknown, so reconcile directly to idle without replaying work.
+    const current = await this.io.epoch();
+    if (!current || current === epoch || !await confirmed(() => this.io.sync(current, 1, null))) {
+      throw new Error("History page release not confirmed");
+    }
+  }
+
   // One page per ownership scope: sync starts at zero in a newly fenced epoch.
   async runPage(bytes: number, work: () => Promise<void>): Promise<boolean> {
     if (!Number.isSafeInteger(bytes) || bytes < 1 || bytes > (149 << 20)) {
@@ -40,9 +54,7 @@ export class HistoryOwner {
         failure = { cause };
       }
       try {
-        if (!await confirmed(() => this.io.release(epoch, 1))) {
-          throw new Error("History page release not confirmed");
-        }
+        await this.releasePage(epoch);
       } catch (error) {
         if (failure) throw new AggregateError([failure.cause, error], "History page and release failed");
         throw error;

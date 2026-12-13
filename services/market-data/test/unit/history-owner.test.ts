@@ -42,10 +42,39 @@ it("does not start a rejected or unconfirmed page", async () => {
   expect(unlock).toHaveBeenCalledTimes(2);
 });
 
+it.each([false, true])("reconciles completed work under lock after restart (lost ACK: %s)", async (lost) => {
+  const { owner, io, unlock } = fixture();
+  const work = vi.fn(async () => {
+    io.epoch.mockResolvedValue("restarted");
+    if (lost) io.release.mockRejectedValue(new HistoryAckLost());
+    else io.release.mockResolvedValue(false);
+    io.sync.mockRejectedValueOnce(new HistoryAckLost()).mockImplementation(async () => {
+      expect(unlock).not.toHaveBeenCalled();
+      return true;
+    });
+  });
+  expect(await owner.runPage(1024, work)).toBe(true);
+  expect(io.sync.mock.calls).toEqual([["next", 0, null], ["restarted", 1, null], ["restarted", 1, null]]);
+  expect(io.reserve).toHaveBeenCalledTimes(1);
+  expect(work).toHaveBeenCalledTimes(1);
+  expect(unlock).toHaveBeenCalledTimes(1);
+});
+
+it("does not report success when the new dispatcher rejects reconciliation", async () => {
+  const { owner, io, unlock } = fixture();
+  io.release.mockResolvedValue(false);
+  await expect(owner.runPage(1, async () => {
+    io.epoch.mockResolvedValue("restarted");
+    io.sync.mockResolvedValue(false);
+  })).rejects.toThrow("release not confirmed");
+  expect(unlock).toHaveBeenCalledTimes(1);
+});
+
 it("releases failed work and distinguishes failed cleanup from refused admission", async () => {
   const { owner, io, unlock } = fixture();
   await expect(owner.runPage(1, async () => { throw new Error("cancelled"); })).rejects.toThrow("cancelled");
   expect(io.release).toHaveBeenCalledTimes(1);
+  io.epoch.mockResolvedValue("next");
   io.release.mockResolvedValueOnce(false);
   await expect(owner.runPage(1, async () => {})).rejects.toThrow("release not confirmed");
   expect(unlock).toHaveBeenCalledTimes(2);
