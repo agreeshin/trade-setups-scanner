@@ -1,13 +1,35 @@
 use super::HostCapacity;
+use super::capacity::HISTORY_PAGE_MAX;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 #[derive(Default)]
 struct Usage {
+    history: HistoryPage,
     last_pressure: Option<Instant>,
     threads: usize,
     bytes: u64,
     pending: u64,
+}
+
+// Sequence numbers belong to one synchronized worker epoch. A restart always
+// starts unknown; loss of transport is not evidence that the page finished.
+#[derive(Default, Debug, PartialEq, Eq)]
+enum HistoryPage {
+    #[default]
+    Unknown,
+    Idle(u64),
+    Active { sequence: u64, bytes: u64 },
+}
+
+impl HistoryPage {
+    fn reserved(&self) -> u64 {
+        match *self {
+            Self::Unknown => HISTORY_PAGE_MAX,
+            Self::Idle(_) => 0,
+            Self::Active { bytes, .. } => bytes,
+        }
+    }
 }
 
 /// Share one instance across compute lanes. Waiters belong to the calling futures.
@@ -59,7 +81,7 @@ impl ComputeBudget {
         shared: u64,
         scratch: u64,
     ) -> ComputeLease {
-        self.acquire_packet_with(wanted, shared, scratch, HostCapacity::detect).await
+        self.acquire_packet_with(wanted, shared, scratch, HostCapacity::detect_with_history).await
     }
 
     async fn acquire_packet_with(
@@ -67,7 +89,7 @@ impl ComputeBudget {
         wanted: usize,
         shared: u64,
         scratch: u64,
-        sample: impl Fn() -> HostCapacity,
+        sample: impl Fn(u64) -> HostCapacity,
     ) -> ComputeLease {
         loop {
             // Hold FIFO priority across releases, never during computation.
@@ -94,7 +116,7 @@ impl ComputeBudget {
         per_thread: u64,
     ) -> Option<ComputeLease> {
         let _turn = self.admission.try_lock().ok()?;
-        self.acquire_with(wanted, shared, per_thread, HostCapacity::detect)
+        self.acquire_with(wanted, shared, per_thread, HostCapacity::detect_with_history)
     }
 
     fn acquire_with(
@@ -102,10 +124,10 @@ impl ComputeBudget {
         wanted: usize,
         shared: u64,
         per_thread: u64,
-        sample: impl FnOnce() -> HostCapacity,
+        sample: impl FnOnce(u64) -> HostCapacity,
     ) -> Option<ComputeLease> {
-        self.admit(wanted, shared, per_thread, || {
-            (sample(), self.fresh_pressure.overloaded(), Instant::now())
+        self.admit(wanted, shared, per_thread, |history| {
+            (sample(history), self.fresh_pressure.overloaded(), Instant::now())
         })
     }
 
@@ -114,11 +136,11 @@ impl ComputeBudget {
         wanted: usize,
         shared: u64,
         per_thread: u64,
-        sample: impl FnOnce() -> (HostCapacity, Option<bool>, Instant),
+        sample: impl FnOnce(u64) -> (HostCapacity, Option<bool>, Instant),
     ) -> Option<ComputeLease> {
         // Serialize sampling with reservations and transitions to resident memory.
         let mut usage = self.usage.lock().expect("compute budget poisoned");
-        let (host, pressure, now) = sample();
+        let (host, pressure, now) = sample(usage.history.reserved());
         let mut ceiling = host.cpu_threads.saturating_sub(self.cpu_reserve).max(1);
         if pressure == Some(true) {
             usage.last_pressure = Some(now);
@@ -165,6 +187,58 @@ impl ComputeBudget {
             bytes,
             pending: bytes,
         })
+    }
+}
+
+// Not exposed to clients until the colocated worker handshake fences old epochs.
+#[allow(dead_code)]
+impl ComputeBudget {
+    fn sync_history(&self, sequence: u64, active: Option<u64>) -> bool {
+        let mut usage = self.usage.lock().expect("compute budget poisoned");
+        if usage.history != HistoryPage::Unknown {
+            return false;
+        }
+        usage.history = match active {
+            None => HistoryPage::Idle(sequence),
+            Some(bytes @ 1..=HISTORY_PAGE_MAX) => HistoryPage::Active { sequence, bytes },
+            _ => return false,
+        };
+        drop(usage);
+        self.released.notify_waiters();
+        true
+    }
+
+    fn reserve_history(&self, sequence: u64, bytes: u64, host_free: impl FnOnce() -> Option<u64>) -> bool {
+        let mut usage = self.usage.lock().expect("compute budget poisoned");
+        let page = HistoryPage::Active { sequence, bytes };
+        let HistoryPage::Idle(previous) = usage.history else {
+            return usage.history == page;
+        };
+        if previous.checked_add(1) != Some(sequence) || !(1..=HISTORY_PAGE_MAX).contains(&bytes) {
+            return false;
+        }
+        // Node checks its own cgroup. Only unplaced Rust reservations compete here.
+        let free = host_free().and_then(|n| n.checked_sub(self.memory_reserve))
+            .and_then(|n| n.checked_sub(usage.pending));
+        if !free.is_some_and(|n| n >= bytes) {
+            return false;
+        }
+        usage.history = page;
+        true
+    }
+
+    fn release_history(&self, sequence: u64) -> bool {
+        let mut usage = self.usage.lock().expect("compute budget poisoned");
+        match usage.history {
+            HistoryPage::Active { sequence: current, .. } if current == sequence => {
+                usage.history = HistoryPage::Idle(sequence);
+                drop(usage);
+                self.released.notify_waiters();
+                true
+            }
+            HistoryPage::Idle(last) => last == sequence,
+            _ => false,
+        }
     }
 }
 
@@ -238,7 +312,7 @@ mod tests {
     fn manual_wave_returns_excess_before_packet_completion() {
         for (requested, actual) in [(1, 1), (2, 2), (3, 2), (4, 4)] {
             let pool = ComputeBudget::new(1, 0, 536 << 20);
-            let sample = || capacity(536 << 20);
+            let sample = |_| capacity(536 << 20);
             let mut manual = pool.acquire_with(requested, 24 << 20, 128 << 20, sample).unwrap();
             let wave = manual.trim_manual_wave(24 << 20, 128 << 20, 256 << 20);
             assert_eq!(manual.threads(), actual);
@@ -258,7 +332,7 @@ mod tests {
             let pool = ComputeBudget::new(1, 0, u64::MAX);
             let start = Instant::now();
             let grant = |pressure, seconds| {
-                pool.admit(cores, 0, 1, || (
+                pool.admit(cores, 0, 1, |_| (
                     HostCapacity { cpu_threads: cores, available_bytes: Some(1024) },
                     pressure, start + std::time::Duration::from_secs(seconds),
                 ))
@@ -284,12 +358,55 @@ mod tests {
     }
 
     #[test]
+    fn history_page_shares_host_memory_without_taking_rust_cpu_or_private_quota() {
+        let sample = |page| capacity((820 << 20) - page);
+        for history_first in [true, false] {
+            let pool = ComputeBudget::new(1, 512 << 20, 280 << 20);
+            let manual = || pool.acquire_with(2, 24 << 20, 128 << 20, sample).unwrap();
+            let reserve = |bytes| pool.reserve_history(1, bytes, || Some(820 << 20));
+            assert_eq!(manual().threads(), 1);
+            assert!(!reserve(1));
+            assert!(pool.sync_history(0, None));
+            assert!(!pool.reserve_history(1, 1, || None));
+            if history_first { assert!(reserve(28 << 20)); }
+            let active = manual();
+            assert_eq!(active.threads(), 2);
+            assert!(!reserve((28 << 20) + 1));
+            assert!(reserve(28 << 20));
+            assert!(reserve(28 << 20));
+            assert!(!pool.sync_history(1, None));
+            assert!(!pool.reserve_history(2, 1, || Some(820 << 20)));
+            drop(active);
+            assert!(pool.release_history(1));
+            assert!(pool.release_history(1));
+            assert!(!reserve(1));
+            assert!(pool.reserve_history(2, HISTORY_PAGE_MAX, || Some(820 << 20)));
+            assert!(!pool.release_history(1));
+            assert_eq!(manual().threads(), 1);
+            assert!(pool.release_history(2));
+            assert_eq!(manual().threads(), 2);
+        }
+    }
+
+    #[test]
+    fn restarted_budget_keeps_active_history_until_matching_release() {
+        let pool = ComputeBudget::new(1, 512 << 20, u64::MAX);
+        assert!(!pool.sync_history(7, Some(HISTORY_PAGE_MAX + 1)));
+        assert!(!pool.release_history(7));
+        assert!(pool.sync_history(7, Some(133 << 20)));
+        assert!(!pool.release_history(6));
+        assert_eq!(pool.usage.lock().unwrap().history.reserved(), 133 << 20);
+        assert!(pool.release_history(7));
+        assert_eq!(pool.usage.lock().unwrap().history.reserved(), 0);
+    }
+
+    #[test]
     fn colocated_history_headroom_survives_either_start_order() {
         let pool = ComputeBudget::new(1, 512 << 20, u64::MAX);
         // 1 GiB host less 149 MiB protected for the next page. If history
         // started first its resident bytes are already absent from MemAvailable.
         for resident in [0, 149 << 20] {
-            let sample = || capacity((875 << 20) - resident);
+            let sample = |history| capacity((1024 << 20) - resident - history);
             let max = (363 << 20) - resident;
             assert!(pool.acquire_with(1, max + 1, 0, sample).is_none());
             let lease = pool.acquire_with(1, max, 0, sample).unwrap();
@@ -301,7 +418,7 @@ mod tests {
     #[test]
     fn missing_telemetry_allows_only_one_bounded_worker() {
         let pool = ComputeBudget::new(1, 100, u64::MAX);
-        let unknown = || HostCapacity {
+        let unknown = |_| HostCapacity {
             cpu_threads: 56,
             available_bytes: None,
         };
@@ -310,24 +427,24 @@ mod tests {
         assert_eq!(lease.threads(), 1);
         assert!(pool.acquire_with(1, 0, 1, unknown).is_none());
         drop(lease);
-        assert!(pool.acquire_with(1, 0, 1, || capacity(0)).is_none());
+        assert!(pool.acquire_with(1, 0, 1, |_| capacity(0)).is_none());
     }
 
     #[test]
     fn shared_and_resident_memory_are_charged_once() {
         let pool = ComputeBudget::new(2, 100, 800);
-        let mut first = pool.acquire_with(4, 300, 50, || capacity(900)).unwrap();
+        let mut first = pool.acquire_with(4, 300, 50, |_| capacity(900)).unwrap();
         assert_eq!(first.threads(), 4);
-        assert!(pool.acquire_with(1, 301, 0, || capacity(900)).is_none());
+        assert!(pool.acquire_with(1, 301, 0, |_| capacity(900)).is_none());
         first.mark_resident(300);
-        let second = pool.acquire_with(8, 100, 100, || capacity(600)).unwrap();
+        let second = pool.acquire_with(8, 100, 100, |_| capacity(600)).unwrap();
         assert_eq!(second.threads(), 2);
         drop(first);
-        assert!(pool.acquire_with(1, 0, 1, || capacity(400)).is_none());
-        assert!(pool.acquire_with(1, 501, 0, || capacity(2000)).is_none());
+        assert!(pool.acquire_with(1, 0, 1, |_| capacity(400)).is_none());
+        assert!(pool.acquire_with(1, 501, 0, |_| capacity(2000)).is_none());
         drop(second);
         assert_eq!(
-            pool.acquire_with(8, 450, 100, || capacity(900))
+            pool.acquire_with(8, 450, 100, |_| capacity(900))
                 .unwrap()
                 .threads(),
             3
@@ -339,7 +456,7 @@ mod tests {
         use std::time::Duration;
         for cores in [8, 56] {
             let pool = ComputeBudget::new(1, 128 << 20, 640 << 20);
-            let sample = || HostCapacity { cpu_threads: cores, available_bytes: Some(768 << 20) };
+            let sample = |_| HostCapacity { cpu_threads: cores, available_bytes: Some(768 << 20) };
             let ceiling = cores - cores.div_ceil(8);
             let pool_ref = &pool;
             let lane = |wanted, shared: u64, scratch: u64, hold_ms| async move {
@@ -397,7 +514,7 @@ mod tests {
         for cores in [8, 56] {
             // Leave exactly four compute slots: a base pair and one contested pair.
             let pool = ComputeBudget::new(cores - 4, 0, 536 << 20);
-            let host = || HostCapacity { cpu_threads: cores, available_bytes: Some(536 << 20) };
+            let host = |_| HostCapacity { cpu_threads: cores, available_bytes: Some(536 << 20) };
             let base = pool.acquire_packet_with(2, 24 << 20, 128 << 20, host).await;
             assert_eq!(base.threads(), 2);
             for _ in 0..64 {
@@ -419,8 +536,8 @@ mod tests {
                 drop(other);
             }
             let start = Instant::now();
-            let pair = |pressure, ms| pool.admit(2, 256 << 20, 0, || {
-                (host(), Some(pressure), start + Duration::from_millis(ms))
+            let pair = |pressure, ms| pool.admit(2, 256 << 20, 0, |history| {
+                (host(history), Some(pressure), start + Duration::from_millis(ms))
             }).filter(|lease| lease.threads() == 2);
             assert!(pair(true, 0).is_none());
             let recovery = if cores == 8 { 2000 } else { 1000 };
@@ -467,7 +584,7 @@ mod tests {
         let (started, ready) = tokio::sync::oneshot::channel();
         let (finish, wait) = std::sync::mpsc::channel();
         let (released, done) = tokio::sync::oneshot::channel();
-        let lease = pool.acquire_with(7, 800, 0, || capacity(900)).unwrap();
+        let lease = pool.acquire_with(7, 800, 0, |_| capacity(900)).unwrap();
         let waiter = tokio::spawn(async move {
             tokio::task::spawn_blocking(move || {
                 started.send(()).unwrap();
@@ -481,11 +598,11 @@ mod tests {
         ready.await.unwrap();
         waiter.abort();
         assert!(waiter.await.unwrap_err().is_cancelled());
-        assert!(pool.acquire_with(1, 0, 0, || capacity(900)).is_none());
+        assert!(pool.acquire_with(1, 0, 0, |_| capacity(900)).is_none());
         finish.send(()).unwrap();
         done.await.unwrap();
         assert_eq!(
-            pool.acquire_with(8, 800, 0, || capacity(900))
+            pool.acquire_with(8, 800, 0, |_| capacity(900))
                 .unwrap()
                 .threads(),
             7
