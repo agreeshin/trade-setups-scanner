@@ -243,8 +243,20 @@ mod replay_factory_tests {
             open_time_unix, close: "123".into(), volume: "1".into(), quote_turnover: "123".into(),
         }).collect());
         assert!(matches!(prepare_numeric_replay(&run, NUMERIC_REPLAY_FACTORIES), Err(WorkerError::UnsupportedReplayAlgorithm)));
-        let prepared = prepare_numeric_replay(&run, factories).map(|detector| (replay_cache_key(&run).unwrap(), detector));
-        assert_eq!(run_one_prepared(&pool, &run, &source, prepared).await.unwrap(), RunOutcome::Completed);
+        let prepare = || prepare_numeric_replay(&run, factories).map(|detector| (replay_cache_key(&run).unwrap(), detector));
+        let stopped = AtomicBool::new(false);
+        let blocked: ReplayAdmission = |_| Box::pin(std::future::pending());
+        let waiting = run_one_prepared(&pool, &run, &source, prepare(), Some((blocked, &stopped)));
+        tokio::pin!(waiting);
+        assert!(tokio::time::timeout(Duration::from_millis(100), &mut waiting).await.is_err());
+        stopped.store(true, Ordering::SeqCst);
+        assert_eq!(tokio::time::timeout(Duration::from_secs(3), waiting).await.unwrap().unwrap(), RunOutcome::Cancelled);
+        stopped.store(false, Ordering::SeqCst);
+        let admit: ReplayAdmission = |bars| {
+            assert_eq!(bars, 3);
+            Box::pin(async { Box::new(()) as Box<dyn Send> })
+        };
+        assert_eq!(run_one_prepared(&pool, &run, &source, prepare(), Some((admit, &stopped))).await.unwrap(), RunOutcome::Completed);
         let (status, warmup, processed, setups): (String, i32, i32, Value) = sqlx::query_as(
             "select status, warmup_minutes, processed_minutes, setups from replay_runs where id = $1",
         ).bind(id).fetch_one(&pool).await.unwrap();
@@ -270,7 +282,7 @@ mod replay_factory_tests {
         assert_eq!(repeat.id, i64::from(repeat_id));
         assert_eq!(replay_cache_key(&repeat).unwrap(), admission_key);
         assert!(matches!(prepare_numeric_replay(&repeat, NUMERIC_REPLAY_FACTORIES), Err(WorkerError::UnsupportedReplayAlgorithm)));
-        execute_inner(&pool, &repeat, "not-a-url", "").await.unwrap();
+        execute_inner(&pool, &repeat, "not-a-url", "", None).await.unwrap();
         let from_cache: (String, bool, Value, Value, i32, i32, i32) = sqlx::query_as(
             "select status, cache_hit, setups, quality, warmup_minutes, processed_minutes, quality_source_run_id \
              from replay_runs where id = $1",
@@ -296,7 +308,7 @@ mod replay_factory_tests {
             ).bind(&historical).fetch_one(&pool).await.unwrap();
             let claimed = setups_db::claim_next_queued_run(&pool).await.unwrap().unwrap();
             assert_eq!(claimed.id, i64::from(id));
-            let outcome = execute_inner(&pool, &claimed, "not-a-url", "").await;
+            let outcome = execute_inner(&pool, &claimed, "not-a-url", "", None).await;
             if expected_hit {
                 outcome.unwrap();
                 let result: (String, bool, Value, Value) = sqlx::query_as(
@@ -350,18 +362,21 @@ pub async fn run_one<S: CandleSource>(
 ) -> Result<RunOutcome, WorkerError> {
     let prepared = replay_cache_key(run).map_err(WorkerError::from)
         .and_then(|key| Ok((key, prepare_numeric_replay(run, NUMERIC_REPLAY_FACTORIES)?)));
-    run_one_prepared(pool, run, source, prepared).await
+    run_one_prepared(pool, run, source, prepared, None).await
 }
+
+pub type ReplayAdmission = fn(usize) -> std::pin::Pin<Box<dyn Future<Output = Box<dyn Send>> + Send>>;
 
 async fn run_one_prepared<S: CandleSource>(
     pool: &PgPool,
     run: &ReplayRun,
     source: &S,
     prepared: Result<(String, PreparedNumericReplay), WorkerError>,
+    admission: Option<(ReplayAdmission, &AtomicBool)>,
 ) -> Result<RunOutcome, WorkerError> {
     let result = match prepared {
         Ok((cache_key, (detector, required_minutes))) => {
-            run_one_inner(pool, run, source, detector, required_minutes, &cache_key).await
+            run_one_inner(pool, run, source, detector, required_minutes, &cache_key, admission).await
         }
         Err(error) => Err(error),
     };
@@ -380,6 +395,7 @@ async fn run_one_inner<S: CandleSource>(
     mut detect: ReplayDetector,
     required_minutes: u64,
     cache_key: &str,
+    admission: Option<(ReplayAdmission, &AtomicBool)>,
 ) -> Result<RunOutcome, WorkerError> {
     let generation = current_generation(pool).await?;
     let from_unix = run.from_ts.timestamp();
@@ -391,7 +407,8 @@ async fn run_one_inner<S: CandleSource>(
     let mut cursor: Option<i64> = None;
 
     loop {
-        if run_status(pool, run.id).await? == "cancel_requested" {
+        if admission.is_some_and(|(_, stopped)| stopped.load(Ordering::SeqCst))
+            || run_status(pool, run.id).await? == "cancel_requested" {
             return Ok(RunOutcome::Cancelled);
         }
         if replay_paused(pool).await? {
@@ -413,6 +430,20 @@ async fn run_one_inner<S: CandleSource>(
         if page.bars.len() > PAGE_LIMIT {
             return Err(WorkerError::PageLimitExceeded(page.bars.len()));
         }
+        let lease = if let Some((acquire, stopped)) = admission {
+            loop {
+                if let Ok(permit) = tokio::time::timeout(PAUSE_POLL, acquire(page.bars.len())).await {
+                    break Some(permit);
+                }
+                loop {
+                    if stopped.load(Ordering::SeqCst) || run_status(pool, run.id).await? == "cancel_requested" {
+                        return Ok(RunOutcome::Cancelled);
+                    }
+                    if !replay_paused(pool).await? { break; }
+                    tokio::time::sleep(PAUSE_POLL).await;
+                }
+            }
+        } else { None };
         let mut setups_page: Vec<Value> = Vec::new();
         for bar in &page.bars {
             let result = detect(&DetectorBar {
@@ -432,6 +463,7 @@ async fn run_one_inner<S: CandleSource>(
             }
         }
         let intervals = tracker.drain();
+        drop(lease);
         save_page(
             pool,
             run.id,
@@ -727,6 +759,13 @@ pub async fn start_replay_jobs(
     workers: usize,
     poll: Duration,
 ) -> Result<JobsHandle, WorkerError> {
+    start_replay_jobs_with_admission(pool, market_url, market_key, workers, poll, None).await
+}
+
+pub async fn start_replay_jobs_with_admission(
+    pool: PgPool, market_url: String, market_key: String, workers: usize, poll: Duration,
+    admission: Option<ReplayAdmission>,
+) -> Result<JobsHandle, WorkerError> {
     if workers == 0 {
         // Shadow mode: serve the API without claiming replay work or
         // mutating run state during startup recovery.
@@ -763,6 +802,7 @@ pub async fn start_replay_jobs(
                 worker_stopped,
                 worker_notify,
                 poll,
+                admission,
                 workers,
             )
             .await;
@@ -782,6 +822,7 @@ async fn worker_loop(
     stopped: Arc<AtomicBool>,
     notify: Arc<Notify>,
     poll: Duration,
+    admission: Option<ReplayAdmission>,
     capacity: usize,
 ) {
     loop {
@@ -796,7 +837,7 @@ async fn worker_loop(
         };
         if let Some(run) = claimed {
             match run {
-                setups_db::runs::resistance::Claimed::Legacy(run)=>execute_queued_run(&pool,&run,&market_url,&market_key,&stopped).await,
+                setups_db::runs::resistance::Claimed::Legacy(run)=>execute_admitted(&pool,&run,&market_url,&market_key,&stopped,admission).await,
                 setups_db::runs::resistance::Claimed::Native(run)=>{let _=resistance_replay::execute_market(&pool,&run,&market_url,&market_key,&stopped).await;}
             }
             continue;
@@ -815,7 +856,12 @@ pub async fn execute_queued_run(
     market_key: &str,
     stopped: &AtomicBool,
 ) {
-    let outcome = execute_inner(pool, run, market_url, market_key).await;
+    execute_admitted(pool, run, market_url, market_key, stopped, None).await;
+}
+
+async fn execute_admitted(pool: &PgPool, run: &ReplayRun, market_url: &str, market_key: &str,
+    stopped: &AtomicBool, admission: Option<ReplayAdmission>) {
+    let outcome = execute_inner(pool, run, market_url, market_key, admission.map(|a| (a, stopped))).await;
     if let Err(message) = &outcome {
         let truncated: String = message.chars().take(500).collect();
         let _ = sqlx::query(
@@ -851,6 +897,7 @@ async fn execute_inner(
     run: &ReplayRun,
     market_url: &str,
     market_key: &str,
+    admission: Option<(ReplayAdmission, &AtomicBool)>,
 ) -> Result<(), String> {
     let cache_key = replay_cache_key(run).map_err(|error| error.to_string())?;
     if complete_run_from_cache_by_key(pool, run.id, &cache_key)
@@ -894,7 +941,7 @@ async fn execute_inner(
         })
         .ok_or_else(|| "instrument not found in market data catalog".to_string())?;
     let source = ApiCandleSource::new(market_url, market_key, instrument.id);
-    run_one_prepared(pool, run, &source, prepared.map(|detector| (cache_key, detector)))
+    run_one_prepared(pool, run, &source, prepared.map(|detector| (cache_key, detector)), admission)
         .await
         .map(|_| ())
         .map_err(|error| error.to_string())

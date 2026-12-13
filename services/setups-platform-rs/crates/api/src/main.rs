@@ -116,12 +116,13 @@ async fn main() {
         market_url: config.market_data_url.clone(),
         market_key: config.market_data_api_key.clone(),
     });
-    let jobs = match setups_worker::start_replay_jobs(
+    let jobs = match setups_worker::start_replay_jobs_with_admission(
         manual_pool.clone(),
         config.market_data_url.clone(),
         config.market_data_api_key.clone(),
         config.replay_workers,
         REPLAY_POLL,
+        Some(|bars| Box::pin(setups_api::resources::ComputeBudget::acquire_replay_page(bars))),
     )
     .await
     {

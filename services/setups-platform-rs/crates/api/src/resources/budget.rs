@@ -116,6 +116,11 @@ impl ComputeBudget {
         })
     }
 
+    pub async fn acquire_replay_page(bars: usize) -> Box<dyn Send> {
+        // Estimate transient detector output and JSON scratch; input is already resident.
+        Box::new(Self::process().acquire_packet(1, (bars as u64) * 4096, 0).await)
+    }
+
     pub(crate) async fn acquire_packet(
         self: &Arc<Self>,
         wanted: usize,
