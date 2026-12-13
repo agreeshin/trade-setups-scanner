@@ -42,6 +42,11 @@ fn cold_commit_concurrency(pool:&PgPool)->Result<usize,WorkerError> {
     Ok(COMMIT_CONCURRENCY.min(capacity as usize))
 }
 const WARMUP_TIME_SLICE:Duration=Duration::from_secs(1);
+const SCAN_DELAY:Duration=Duration::from_secs(2);
+
+fn scan_delay(cold_progress:bool, cold_remaining:bool)->Duration {
+    if cold_progress && cold_remaining {Duration::from_millis(250)} else {SCAN_DELAY}
+}
 const JOIN_MAX_PER_TURN:usize=8;
 const JOIN_TIME_SLICE:Duration=Duration::from_millis(100);
 
@@ -517,6 +522,9 @@ impl AdaptiveLiveRuntime {
         self.tick_at_on_pools(pool,pool,client,stopped,observation_unix).await
     }
     pub async fn tick_at_on_pools(&mut self,data_pool:&PgPool,control_pool:&PgPool,client:&MarketDataClient,stopped:&AtomicBool,observation_unix:i64)->Result<(),WorkerError> {
+        self.tick_with_delay(data_pool,control_pool,client,stopped,observation_unix).await.map(|_| ())
+    }
+    async fn tick_with_delay(&mut self,data_pool:&PgPool,control_pool:&PgPool,client:&MarketDataClient,stopped:&AtomicBool,observation_unix:i64)->Result<Duration,WorkerError> {
         let pool=control_pool;
         let mut trace=diagnostics::TickTrace::new(&self.worker);
         let result=self.tick_observed(pool,data_pool,client,stopped,observation_unix,&mut trace).await;
@@ -526,7 +534,7 @@ impl AdaptiveLiveRuntime {
             else {Level::Debug};
         trace.finish(self,target,level,result.as_ref().err());
         if level!=Level::Debug {self.diagnostic_summary_at=Instant::now();}
-        let Err(mut error)=result else {return Ok(());};
+        let mut error=match result {Ok(delay)=>return Ok(delay),Err(error)=>error};
         if matches!(error,WorkerError::LiveControl {..}) {
             // Keep the SAME attempt, RAM and private supervisor. A failing
             // projection is not evidence of a bad candidate. It also cannot
@@ -549,8 +557,8 @@ impl AdaptiveLiveRuntime {
         Err(error)
     }
     // `pool` is exclusively serial control: no data task receives/clones it.
-    async fn tick_observed(&mut self,pool:&PgPool,data_pool:&PgPool,client:&MarketDataClient,stopped:&AtomicBool,observation_unix:i64,trace:&mut diagnostics::TickTrace)->Result<(),WorkerError> {
-        if stopped.load(Ordering::SeqCst) {return Ok(());}
+    async fn tick_observed(&mut self,pool:&PgPool,data_pool:&PgPool,client:&MarketDataClient,stopped:&AtomicBool,observation_unix:i64,trace:&mut diagnostics::TickTrace)->Result<Duration,WorkerError> {
+        if stopped.load(Ordering::SeqCst) {return Ok(SCAN_DELAY);}
         self.check_supervision()?;
         continuous::profiles::accept_handoffs(pool,continuous::ADMIN_OWNER).await.map_err(|e|shared_control("handoff",e))?;
         trace.enter("settings");
@@ -558,7 +566,7 @@ impl AdaptiveLiveRuntime {
             self.shutdown_warmup(pool).await.map_err(|e|shared_control("shutdown",e))?;
             self.state.clear();self.preparation.clear();
             self.native.clear();
-            continuous::profiles::acknowledge_stops(pool,continuous::ADMIN_OWNER).await.map_err(|e|shared_control("stop_ack",e))?;return Ok(());
+            continuous::profiles::acknowledge_stops(pool,continuous::ADMIN_OWNER).await.map_err(|e|shared_control("stop_ack",e))?;return Ok(SCAN_DELAY);
         }
         trace.enter("recovery");
         // The independent supervisor owns our claim. Never reap it ahead of
@@ -578,7 +586,7 @@ impl AdaptiveLiveRuntime {
             continuous::profiles::acknowledge_stops(pool,continuous::ADMIN_OWNER).await.map_err(|e|shared_control("stop_ack",e))?;
             trace.enter("native_active");
             self.native_active_tick(pool,data_pool,client,native_cohort.take(),None,target,stopped).await.map_err(|e|shared_control("native_active",e))?;
-            return Ok(());
+            return Ok(SCAN_DELAY);
         }
         drop(native_cohort); // Do not retain native incumbent bodies across legacy work.
         trace.enter("catalog");
@@ -625,6 +633,7 @@ impl AdaptiveLiveRuntime {
         let mut cold=self.cold_plans(&active,target,&completed);
         let started=Instant::now();
         let mut pages=0;
+        let mut cold_progress=false;
         while !cold.is_empty() && pages<self.state.limits.warmup_pages_per_turn && started.elapsed()<WARMUP_TIME_SLICE && !stopped.load(Ordering::SeqCst) {
             self.check_supervision()?;
             let count=IO_CONCURRENCY.min(self.state.limits.warmup_pages_per_turn-pages).min(cold.len());
@@ -674,6 +683,7 @@ impl AdaptiveLiveRuntime {
                 if let Err(error)=process_page(&mut self.state,data_pool,&plan,&page.bars,target,page.complete,progress).await {
                     keep_tick_error(&mut first_error,owned_work_error(self.warmup.as_ref().map(|w|w.candidate_key.as_str()),std::slice::from_ref(&plan),"incumbent_persistence",error));continue;
                 }
+                cold_progress |= !page.bars.is_empty();
                 if plan.specs.iter().any(|spec|spec.publish_enabled) {
                     if let Some(required)=preparation_requirements.get(&plan.catalog_id) {
                         let ready=preparation_source_ready(&self.state,active.iter().chain(self.warmup.iter().flat_map(|warmup|warmup.plans.iter())),plan.catalog_id,target);
@@ -715,7 +725,7 @@ impl AdaptiveLiveRuntime {
         // reference/body readiness may now enter the shared promotion CAS.
         trace.enter("native_promotion");
         self.native_promotion_tick(pool,data_pool,client,&catalog,target,stopped).await?;
-        Ok(())
+        Ok(scan_delay(cold_progress,!cold.is_empty()))
     }
     async fn hot_tail(&mut self,pool:&PgPool,client:&MarketDataClient,plans:&[SymbolPlan],target:i64,stopped:&AtomicBool)->Result<(),WorkerError> {
         let mut by_epoch:BTreeMap<String,SymbolPlan>=BTreeMap::new();
@@ -985,18 +995,16 @@ pub(crate) async fn adaptive_live_loop(data_pool:PgPool,control_pool:PgPool,clie
         let mut owner=AdaptiveLiveRuntime::new(AdaptiveRuntimeLimits::default());
         lifecycle::emit(Level::Info,"adaptive_runtime_started",json!({"runtime_instance":owner.worker}));
         while !scan_stopped.load(Ordering::SeqCst) {
-            let tick=owner.tick_at_on_pools(&scan_data_pool,&scan_pool,&client,&scan_stopped,chrono::Utc::now().timestamp()).await;
-            let failed=tick.is_err();
-            if let Err(error)=tick {
-                // tick_at_on_pools is the sole failure-accounting/cleanup owner.
-                // In particular do not discard its neutral shared-control retry.
-                lifecycle::emit(Level::Error,"adaptive_tick_error",json!({"runtime_instance":owner.worker,"error_code":diagnostics::error_code(&error)}));
+            let tick=owner.tick_with_delay(&scan_data_pool,&scan_pool,&client,&scan_stopped,chrono::Utc::now().timestamp()).await;
+            match tick {
+                Ok(delay)=>tokio::select! {_=scan_notify.notified()=>{},_=tokio::time::sleep(delay)=>{}},
+                Err(error)=>{
+                    // tick_with_delay owns cleanup, including neutral shared-control retries.
+                    lifecycle::emit(Level::Error,"adaptive_tick_error",json!({"runtime_instance":owner.worker,"error_code":diagnostics::error_code(&error)}));
+                    // Notifications cannot turn a shared outage into a hot loop.
+                    tokio::time::sleep(SCAN_DELAY).await;
+                }
             }
-            if failed {
-                // Notifications cannot turn a shared outage into a hot loop.
-                // The supervisor continues independently during this backoff.
-                tokio::time::sleep(Duration::from_secs(2)).await;
-            } else {tokio::select! {_=scan_notify.notified()=>{},_=tokio::time::sleep(Duration::from_secs(2))=>{}}}
         }
         let shutdown_started=Instant::now();
         let mut fields=owner.warmup.as_ref().map_or_else(||json!({"runtime_instance":owner.worker}),|w|live::warmup_diagnostic_fields(&w.lease));
@@ -1017,6 +1025,13 @@ pub(crate) async fn adaptive_live_loop(data_pool:PgPool,control_pool:PgPool,clie
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn shorter_delay_requires_both_progress_and_pending_cold_work() {
+        assert_eq!(super::scan_delay(true,true),std::time::Duration::from_millis(250));
+        for (progress,remaining) in [(true,false),(false,true),(false,false)] {
+            assert_eq!(super::scan_delay(progress,remaining),std::time::Duration::from_secs(2));
+        }
+    }
     use super::*;
     use crate::adaptive::state::tests::{fixture,feed};
     #[test]
