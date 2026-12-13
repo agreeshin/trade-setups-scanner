@@ -403,6 +403,19 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires market-data dependencies, Node and util-linux flock"]
     async fn node_history_page_roundtrip() -> std::io::Result<()> {
+        history_roundtrip(false).await
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[ignore = "requires disposable AGGREGATION_GAPS_TEST_DATABASE_URL, Node and util-linux flock"]
+    async fn postgres_history_page_roundtrip() -> std::io::Result<()> {
+        assert!(std::env::var_os("AGGREGATION_GAPS_TEST_DATABASE_URL").is_some());
+        history_roundtrip(true).await
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn history_roundtrip(postgres: bool) -> std::io::Result<()> {
         use std::os::unix::fs::DirBuilderExt;
         use std::time::Duration;
         use tokio::time::{Instant, timeout};
@@ -422,25 +435,39 @@ mod tests {
         let owner = std::fs::File::create_new(&path)?;
         let listener = tokio::net::UnixListener::bind(&address)?;
         let slots = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
-        let mut node = tokio::process::Command::new("node")
+        let mut command = if postgres {
+            let mut cmd = tokio::process::Command::new("npm");
+            cmd.args(["test", "--", "test/integration/aggregation-gaps.test.ts", "-t", "Rust history admission"])
+                .env("HISTORY_TEST_LOCK", &path).env("HISTORY_TEST_SOCKET", &address);
+            cmd
+        } else {
+            let mut cmd = tokio::process::Command::new("node");
+            cmd.args(["--import", "tsx", "test/history-roundtrip.mjs"]).arg(&path).arg(&address);
+            cmd
+        };
+        let mut node = command
             .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../market-data"))
-            .args(["--import", "tsx", "test/history-roundtrip.mjs"])
-            .arg(&path).arg(&address).kill_on_drop(true).spawn()?;
+            .kill_on_drop(true).spawn()?;
+        let free = if postgres { 793 << 20 } else { 820 << 20 };
         let threads = || pool.acquire_with(2, 24 << 20, 128 << 20,
-            |page| capacity((820 << 20) - page)).unwrap().threads();
-        for step in ["epoch", "rotate", "sync", "reserve", "work", "release"] {
-            let (socket, _) = timeout(Duration::from_secs(5), listener.accept()).await??;
+            |page| capacity(free - page)).unwrap().threads();
+        let denied = ["epoch", "rotate", "sync", "deny"];
+        for step in denied.into_iter().filter(|_| postgres)
+            .chain(["epoch", "rotate", "sync", "reserve", "work", "release"]) {
+            let (socket, _) = timeout(Duration::from_secs(15), listener.accept()).await??;
             if step == "reserve" { assert_eq!(threads(), 2); }
             if step == "work" {
                 let epoch = pool.usage.lock().unwrap().history_epoch;
                 assert!(pool.rotate_history(epoch, &owner)?.is_none());
-                assert_eq!(pool.usage.lock().unwrap().history.reserved(), 133 << 20);
+                let expected = if postgres { 4 * 4096 + 129 * 12288 } else { 133 << 20 };
+                assert_eq!(pool.usage.lock().unwrap().history.reserved(), expected);
                 assert_eq!(threads(), 1);
             }
             let slot = slots.clone().try_acquire_owned().unwrap();
             assert!(slots.clone().try_acquire_owned().is_err());
-            pool.serve_history_request(socket, &owner, || Some(820 << 20),
+            pool.serve_history_request(socket, &owner, || Some(if step == "deny" { 513 << 20 } else { free }),
                 Instant::now() + Duration::from_secs(2), slot).await?;
+            if step == "deny" { assert_eq!(pool.usage.lock().unwrap().history.reserved(), 0); }
             assert_eq!(slots.available_permits(), 1);
         }
         assert!(timeout(Duration::from_secs(5), node.wait()).await??.success());

@@ -5,6 +5,8 @@ import { createDb } from "../../src/db/db.js";
 import { createMigrator } from "../../src/db/migrator.js";
 import type { MarketDataDB } from "../../src/db/schema.js";
 import { AggregationWorker, HistoryPageMemory, aggregationPageBudget } from "../../src/aggregation/runtime.js";
+import { HistoryOwner } from "../../src/aggregation/history-owner.js";
+import { historySocket } from "../../src/aggregation/history-socket.js";
 import { TIMEFRAMES, addMinute, bucketBounds, createAccumulator, project, type AggregateProjection, type Timeframe } from "../../src/aggregation/model.js";
 import { createAggregationJob, DEFAULT_AGGREGATION_LIMITS, getAggregationJob, liveProgress, readAggregateCandles } from "../../src/aggregation/storage.js";
 import { setCollectionTarget } from "../../src/ingest/continuous.js";
@@ -90,6 +92,32 @@ describe.skipIf(!DATABASE_URL)("persisted HTF no-trade and missing gap coverage"
     workers.push(instance);
     return instance;
   }
+
+  it.skipIf(!process.env.HISTORY_TEST_SOCKET || !process.env.HISTORY_TEST_LOCK)("Rust history admission retries once without duplicating publication", async () => {
+    const io = historySocket(process.env.HISTORY_TEST_SOCKET!, process.env.HISTORY_TEST_LOCK!);
+    const afterRead = vi.fn(async () => { await io.epoch(); });
+    const w = new AggregationWorker(db, LIMITS, () => BASE + 3600, error => errors.push(error),
+      { afterRead }, new HistoryPageMemory(() => 800 << 20), new HistoryOwner(io));
+    workers.push(w);
+    await insertCandles(db, instrumentId, [candle(0), candle(1)]);
+    const job = await createAggregationJob(db, { instrumentId, timeframes: ["2m"],
+      fromUnix: BASE, toUnix: BASE + 120, idempotencyKey: randomUUID() }, LIMITS);
+    const state = () => db.selectFrom("aggregation_jobs").select(["cursor_unix", "checkpoint", "source_generation"])
+      .where("id", "=", job.id).executeTakeFirstOrThrow();
+    const before = await state();
+    await w.pollOnce(1);
+    expect(await state()).toEqual(before);
+    expect(await getAggregationJob(db, job.id)).toMatchObject({ status: "queued", error: "waiting_history_memory" });
+    expect(afterRead).not.toHaveBeenCalled();
+    expect(await stored("2m")).toHaveLength(0);
+    await db.updateTable("aggregation_jobs").set({ not_before: new Date(0) }).where("id", "=", job.id).execute();
+    await w.pollOnce(1);
+    await w.pollOnce(1);
+    expect(errors).toEqual([]);
+    expect(await getAggregationJob(db, job.id)).toMatchObject({ status: "done", error: null });
+    expect(afterRead).toHaveBeenCalledTimes(1);
+    expect(await stored("2m")).toHaveLength(1);
+  });
 
   it("defers refused history and never repeats a published page after release fails", async () => {
     const bytes = aggregationPageBudget(LIMITS.pageSize, 1).estimatedBytes;
