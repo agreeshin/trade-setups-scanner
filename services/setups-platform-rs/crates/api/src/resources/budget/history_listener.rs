@@ -35,7 +35,8 @@ impl ComputeBudget {
         }
         let owner = File::options().read(true).write(true).create(true).truncate(false)
             .mode(0o600).open(dir.join("owner"))?;
-        let listener = HistoryListener::bind(&dir.join("dispatcher.sock"), owner)?;
+        let listener = HistoryListener::bind(&dir.join("dispatcher.sock"), owner.try_clone()?)?;
+        self.usage.lock().expect("compute budget poisoned").history_owner = Some(owner);
         let pool = self.clone();
         Ok(Some(tokio::spawn(async move {
             if let Err(error) = listener.run(pool, stop).await {

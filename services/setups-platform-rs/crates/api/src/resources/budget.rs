@@ -7,6 +7,8 @@ use std::time::Instant;
 
 #[derive(Default)]
 struct Usage {
+    #[cfg(target_os = "linux")]
+    history_owner: Option<std::fs::File>,
     history_epoch: u128,
     history: HistoryPage,
     last_pressure: Option<Instant>,
@@ -143,7 +145,16 @@ impl ComputeBudget {
     ) -> Option<ComputeLease> {
         // Serialize sampling with reservations and transitions to resident memory.
         let mut usage = self.usage.lock().expect("compute budget poisoned");
-        let (host, pressure, now) = sample(usage.history.reserved());
+        let history = usage.history.reserved();
+        #[cfg(target_os = "linux")]
+        let history = match &usage.history_owner {
+            // Idle describes the last page, not whether the next worker participates.
+            Some(owner) if history < HISTORY_PAGE_MAX && !matches!(
+                Self::try_history_lock(owner), Ok(None)
+            ) => HISTORY_PAGE_MAX,
+            _ => history,
+        };
+        let (host, pressure, now) = sample(history);
         let mut ceiling = host.cpu_threads.saturating_sub(self.cpu_reserve).max(1);
         if pressure == Some(true) {
             usage.last_pressure = Some(now);
@@ -277,19 +288,26 @@ impl ComputeBudget {
 
     // Reopen the pinned inode: a cloned descriptor would share the same flock.
     #[cfg(target_os = "linux")]
-    fn rotate_history(&self, epoch: u128, owner: &std::fs::File) -> std::io::Result<Option<u128>> {
+    fn try_history_lock(owner: &std::fs::File) -> std::io::Result<Option<std::fs::File>> {
         use std::os::fd::AsRawFd;
         use std::os::unix::fs::MetadataExt;
         let guard = std::fs::File::open(format!("/proc/self/fd/{}", owner.as_raw_fd()))?;
+        if guard.metadata()?.nlink() == 0 {
+            return Err(std::io::ErrorKind::NotFound.into());
+        }
         match guard.try_lock() {
             Ok(()) => {}
             Err(std::fs::TryLockError::WouldBlock) => return Ok(None),
             Err(std::fs::TryLockError::Error(error)) => return Err(error),
         }
-        if guard.metadata()?.nlink() == 0 {
-            return Err(std::io::ErrorKind::NotFound.into());
-        }
+        Ok(Some(guard))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn rotate_history(&self, epoch: u128, owner: &std::fs::File) -> std::io::Result<Option<u128>> {
+        // Admission must never mistake our rotation lock for a worker's lock.
         let mut usage = self.usage.lock().expect("compute budget poisoned");
+        let Some(_guard) = Self::try_history_lock(owner)? else { return Ok(None) };
         if usage.history_epoch != epoch {
             return Ok(None);
         }
@@ -411,6 +429,33 @@ impl Drop for ComputeLease {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn history_worker_disconnect_restores_headroom_without_restarting_rust() -> std::io::Result<()> {
+        use std::os::unix::fs::DirBuilderExt;
+        let pool = ComputeBudget::new(1, 512 << 20, u64::MAX);
+        let epoch = pool.usage.lock().unwrap().history_epoch;
+        let root = std::env::temp_dir().join(format!("history-{epoch:x}"));
+        std::fs::DirBuilder::new().mode(0o700).create(&root)?;
+        let _cleanup = TestDir(root.clone());
+        let stop = tokio_util::sync::CancellationToken::new();
+        let server = pool.start_history_listener(Some(&root), true, stop.clone())?.unwrap();
+        let threads = || pool.acquire_with(2, 24 << 20, 128 << 20,
+            |page| capacity((820 << 20) - page)).unwrap().threads();
+        let worker = std::fs::File::open(root.join("owner"))?;
+        worker.try_lock().unwrap();
+        assert!(pool.sync_history(epoch, 0, None));
+        assert!(pool.reserve_history(epoch, 1, 16 << 20, || Some(820 << 20)));
+        assert_eq!(threads(), 2);
+        assert!(pool.release_history(epoch, 1));
+        drop(worker);
+        assert_eq!(threads(), 1);
+        stop.cancel();
+        server.await.unwrap();
+        assert_eq!(threads(), 1);
+        Ok(())
+    }
 
     #[cfg(target_os = "linux")]
     #[tokio::test]
@@ -539,6 +584,12 @@ mod tests {
         let mut node = postgres_worker(&path, &address).env("HISTORY_TEST_MEMORY", "measured")
             .env("HISTORY_DISPATCH_DIR", &root).spawn()?;
         let status = timeout(Duration::from_secs(30), node.wait()).await;
+        let after_exit = pool.acquire_with(2, 24 << 20, 128 << 20, |page| {
+            assert_eq!(page, HISTORY_PAGE_MAX);
+            capacity((820 << 20) - page)
+        }).unwrap();
+        assert_eq!(after_exit.threads(), 1);
+        drop(after_exit);
         stop.cancel();
         server.await.unwrap();
         assert!(status??.success());
