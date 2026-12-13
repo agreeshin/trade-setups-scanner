@@ -1,6 +1,9 @@
 //! Enforced connection and resident-background-chain budgets, not OS CPU/RAM quotas.
 use crate::continuous::ContinuousRuntimeConfig;
 
+mod capacity;
+pub use capacity::HostCapacity;
+
 // Four logical lane budgets (live is data+control) exclude these sessions.
 const EXTRA_DB_CONNECTIONS:u32=3; // optimizer, study-actual, warmup supervisor
 const DEFAULT_MAX_DB_CONNECTIONS:u32=21;
