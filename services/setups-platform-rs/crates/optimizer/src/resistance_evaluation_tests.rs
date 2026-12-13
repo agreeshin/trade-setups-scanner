@@ -125,6 +125,53 @@ fn evaluate(
 }
 
 #[test]
+fn manual_archive_four_matches_serial_and_falls_back_to_pairs() {
+    let mut input = input();
+    for i in 1..4 {
+        let mut row = input.instruments[0].clone();
+        row.source.instrument_id += i;
+        row.source.instrument.symbol.push_str(&i.to_string());
+        input.instruments.push(row);
+    }
+    let opts = options(ResistanceBootstrap::IndependentReplay { emission_floor: 2820 });
+    let limits = ResistanceBatchLimits::default();
+    let run = |threads, entries, stop, mib| {
+        let limits = ResistanceBatchLimits { max_working_bytes: mib << 20, ..limits };
+        let mut store = ResistanceOperationArchives::new(&std::env::temp_dir(),
+            ResistanceOperationArchiveLimits { max_entries: entries, ..Default::default() }).unwrap();
+        assert_eq!(store.reader_demand(&input, &opts, &limits), if mib == 128 { 2 } else { 4 });
+        store.set_reader_threads(threads);
+        let cancel = CancelToken::new();
+        let mut reported = 0;
+        let mut account = OutputBudgetAccounting::default();
+        let result = evaluate_resistance_batch_with_output_budget_impl(
+            &input, &plan(), &candidates()[12..13], &opts, &limits, &cancel,
+            Some(ResistanceBatchStorage::Archived(&mut store)), SetupReservation::Manual,
+            Some(&mut account), &mut |p| {
+                reported = p.core_steps;
+                if stop && reported == 40 { cancel.cancel(); }
+            });
+        assert_eq!(reported, store.stats().core_steps);
+        if stop {
+            assert!(matches!(result, Err(ResistanceEvaluationError::Cancelled { core_steps }) if core_steps == reported));
+            assert_eq!(store.stats().builds, if mib == 128 { 2 } else { entries as u64 });
+            assert_eq!(store.resident_archives(), 0);
+            assert_eq!(std::fs::read_dir(store.directory()).unwrap().count(), 0);
+            return None;
+        }
+        let result = result.unwrap();
+        assert!(result.peak_working_bytes <= limits.max_working_bytes);
+        assert_eq!(account.emitted_setups, result.progress.setups);
+        Some((result.progress, result.reserved_output_bytes, serde_json::to_vec(&result.candidates).unwrap()))
+    };
+    let serial = run(1, 4, false, 256usize);
+    for (entries, mib) in [(4, 256), (2, 256), (4, 128)] {
+        assert_eq!(run(4, entries, false, mib), serial);
+        assert!(run(4, entries, true, mib).is_none());
+    }
+}
+
+#[test]
 fn manual_archive_pair_matches_serial_replay() {
     let mut input = input();
     let mut other = input.instruments[0].clone();

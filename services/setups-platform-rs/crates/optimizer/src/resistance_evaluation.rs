@@ -560,7 +560,9 @@ impl ResistanceOperationArchives {
         let remaining = limits.max_output_bytes.saturating_sub(initial_output_bytes(input.instruments.len(), 1));
         if limits.max_setups > 0 && remaining >= size_of::<ResistanceShortSetup>()
             && input.instruments.windows(2).any(|p| archive_pair(p, options)) {
-            2
+            let frame = limits.core.max_evidence_items.saturating_mul(1024).saturating_add(64 * 1024);
+            if frame.saturating_mul(4) < limits.max_working_bytes
+                && input.instruments.windows(4).any(|p| archive_pair(p, options)) { 4 } else { 2 }
         } else {
             1
         }
@@ -1186,7 +1188,7 @@ fn evaluate_resistance_batch_with_output_budget_impl(
         (slots.saturating_add(n), bytes.saturating_add(b))
     });
     let mut visit = 0;
-    while visit < visits {
+    'visits: while visit < visits {
         let width = threads.min(visits - visit);
         if let Some(pool) = &pool
             && width > 1
@@ -1223,7 +1225,7 @@ fn evaluate_resistance_batch_with_output_budget_impl(
         }
         // Keep the first stream on the caller for deadline/progress checks.
         if let Some(ResistanceBatchStorage::Archived(store)) = storage.as_mut()
-            && store.reader_threads == 2 && groups.len() == 1 && candidates.len() == 1
+            && store.reader_threads >= 2 && groups.len() == 1 && candidates.len() == 1
             && visit + 1 < visits
             && (matches!(reservation, SetupReservation::Manual)
                 || (slots.saturating_mul(2).saturating_add(64) <= limits.max_setups - counters.setups
@@ -1233,103 +1235,175 @@ fn evaluate_resistance_batch_with_output_budget_impl(
             let binding = |i: usize| setups_indicators::ResistanceArchiveBinding::new(
                 identities[i].clone(), groups[0].params.clone(), end_open(&input.instruments[i].source, options),
             ).map_err(ResistanceEvaluationError::Archive);
-            let keys = [binding(visit)?, binding(visit + 1)?];
             let mut core_limits = limits.core;
             core_limits.max_retained_bytes = core_limits.max_retained_bytes.min((limits.max_working_bytes - working) / 2);
-            // Both workers borrow the same archive catalog and verified input.
-            let pair_working = working.saturating_add(metadata).saturating_add(frame_budget)
-                .saturating_add(store.extra_stream_bytes());
-            let frame_budget = limits.max_working_bytes.saturating_sub(pair_working) / 2;
-            let pair_steps = keys[0].record_count() + keys[1].record_count();
-            let steps_before = store.stats().core_steps;
-            let streams = if let Some([a, b]) = store.admit_readers([&keys[0], &keys[1]], core_limits, frame_budget)? {
-                Some([store.open_reader(a, &keys[0])?, store.open_reader(b, &keys[1])?])
-            } else if pair_steps <= limits.max_core_steps.saturating_sub(counters.core_steps)
-                && ResistanceCore::required_capacity_bytes(keys[0].params(), core_limits)
-                    .is_ok_and(|required| required <= frame_budget / 2)
-            {
-                let archive_bytes = store.working_reservation().saturating_add(store.extra_stream_bytes());
-                store.writer_wave(keys, core_limits, archive_bytes)?
-            } else {
-                None
-            };
-            let mut right_account = OutputBudgetAccounting::default();
-            let mut latest = counters;
-            let mut right_latest = ResistanceBatchProgress::default();
-            let completed = streams.map(|[first, second]| {
-                let pair_peak = pair_working
-                    .saturating_add(2 * first.core_bytes()).saturating_add(2 * second.core_bytes());
-                debug_assert!(pair_peak <= limits.max_working_bytes);
-                let (left_result, right_result) = std::thread::scope(|scope| {
-                    let (send, receive) = std::sync::mpsc::sync_channel(1);
-                    let (finished, done) = std::sync::mpsc::sync_channel::<()>(0);
-                    let right = scope.spawn(|| {
-                        let _finished = finished;
-                        evaluate_visit(visit + 1, 0, limits, &mut None,
-                            Some(second), Default::default(), 0, Some(receive), Some(&mut right_account),
-                            &mut |p| right_latest = p)
-                    });
-                    let result = evaluate_visit(visit, 0, limits, &mut None, Some(first),
-                        counters, output_bytes, None, accounting.as_deref_mut(), &mut |p| {
-                            latest = p;
-                            progress(p);
-                        });
-                    if let Ok((_, next, used, _, _)) = &result {
-                        // No receiver remains when the second stream had no signals.
-                        let _ = send.send((*used, next.setups));
-                    }
-                    drop(send);
-                    wait_for_archive_worker(done, cancel, || progress(latest));
-                    (result, right.join().expect("archive worker panicked"))
-                });
-                (left_result, right_result, pair_peak)
-            });
-            if let Some((left_result, right_result, pair_peak)) = completed {
-                    // Dropping both streams flushes successful steps even when a
-                    // worker stopped before its next progress callback.
-                    let actual = counters.core_steps + (store.stats().core_steps - steps_before);
-                    if left_result.is_err() || right_result.is_err() || cancel.is_cancelled() {
-                        latest.core_steps = actual;
-                        latest.assessments += right_latest.assessments;
-                        latest.setups = latest.setups.max(right_latest.setups);
-                        progress(latest);
-                    }
-                    let reconcile = |error| match error {
-                        ResistanceEvaluationError::Cancelled { .. } =>
-                            ResistanceEvaluationError::Cancelled { core_steps: actual },
-                        other => other,
+            for width in [4, 2] {
+                if width > store.reader_threads
+                    || visit + width > visits
+                    || !archive_pair(&input.instruments[visit..visit + width], options)
+                    || (width > 2 && !matches!(reservation, SetupReservation::Manual))
+                {
+                    continue;
+                }
+                let extra = metadata
+                    .saturating_add(frame_budget)
+                    .saturating_add(store.extra_stream_bytes());
+                let wave_working = working.saturating_add(extra.saturating_mul(width - 1));
+                if wave_working >= limits.max_working_bytes {
+                    continue;
+                }
+                let available = (limits.max_working_bytes - wave_working) / 2;
+                let remaining = limits.max_core_steps.saturating_sub(counters.core_steps);
+                let steps_before = store.stats().core_steps;
+                let mut latest = counters;
+                let (left_result, others, wave_peak) = {
+                    let streams = if width == 4 {
+                        store.open_wave(
+                            [
+                                binding(visit)?,
+                                binding(visit + 1)?,
+                                binding(visit + 2)?,
+                                binding(visit + 3)?,
+                            ],
+                            core_limits,
+                            available,
+                            remaining,
+                        )?
+                    } else {
+                        store.open_wave(
+                            [binding(visit)?, binding(visit + 1)?],
+                            core_limits,
+                            available,
+                            remaining,
+                        )?
                     };
-                    let (left_members, mut next, left_bytes, _, left_entry) = left_result.map_err(reconcile)?;
+                    let Some(streams) = streams else { continue };
+                    let wave_peak = wave_working + streams.iter().map(|s| 2 * s.core_bytes()).sum::<usize>();
+                    debug_assert!(wave_peak <= limits.max_working_bytes);
+                    let mut streams = streams.into_iter();
+                    let first = streams.next().unwrap();
+                    let (left_result, others) = std::thread::scope(|scope| {
+                        let mut workers = Vec::with_capacity(width - 1);
+                        for (offset, stream) in streams.enumerate() {
+                            let (send, receive) = std::sync::mpsc::sync_channel(1);
+                            let (finished, done) = std::sync::mpsc::sync_channel::<()>(0);
+                            let evaluate = &evaluate_visit;
+                            let worker = scope.spawn(move || {
+                                let _finished = finished;
+                                let mut account = OutputBudgetAccounting::default();
+                                let mut last = ResistanceBatchProgress::default();
+                                let result = evaluate(
+                                    visit + offset + 1,
+                                    0,
+                                    limits,
+                                    &mut None,
+                                    Some(stream),
+                                    Default::default(),
+                                    0,
+                                    Some(receive),
+                                    Some(&mut account),
+                                    &mut |p| last = p,
+                                );
+                                (result, account, last)
+                            });
+                            workers.push((send, done, worker));
+                        }
+                        let result = evaluate_visit(
+                            visit,
+                            0,
+                            limits,
+                            &mut None,
+                            Some(first),
+                            counters,
+                            output_bytes,
+                            None,
+                            accounting.as_deref_mut(),
+                            &mut |p| {
+                                latest = p;
+                                progress(p);
+                            },
+                        );
+                        let mut prefix = result.as_ref().ok().map(|(_, p, used, _, _)| (*used, p.setups));
+                        let mut others = Vec::with_capacity(width - 1);
+                        for (send, done, worker) in workers {
+                            // A signal-free worker may already have dropped its receiver.
+                            if let Some(value) = prefix {
+                                let _ = send.send(value);
+                            }
+                            drop(send);
+                            wait_for_archive_worker(done, cancel, || progress(latest));
+                            let item = worker.join().expect("archive worker panicked");
+                            prefix = prefix.and_then(|(bytes, setups)| {
+                                item.0
+                                    .as_ref()
+                                    .ok()
+                                    .map(|(_, p, used, _, _)| (bytes + used, setups + p.setups))
+                            });
+                            others.push(item);
+                        }
+                        (result, others)
+                    });
+                    (left_result, others, wave_peak)
+                };
+                // Join flushes actual steps even on interrupted streams.
+                let actual = counters.core_steps + (store.stats().core_steps - steps_before);
+                if left_result.is_err() || others.iter().any(|item| item.0.is_err()) || cancel.is_cancelled() {
+                    latest.core_steps = actual;
+                    for (_, _, last) in &others {
+                        latest.assessments += last.assessments;
+                        latest.setups = latest.setups.max(last.setups);
+                    }
+                    progress(latest);
+                }
+                let reconcile = |error| match error {
+                    ResistanceEvaluationError::Cancelled { .. } => {
+                        ResistanceEvaluationError::Cancelled { core_steps: actual }
+                    }
+                    other => other,
+                };
+                let (mut members, mut next, mut used, _, left_entry) = left_result.map_err(reconcile)?;
+                let mut entries = Vec::with_capacity(width);
+                entries.extend(left_entry);
+                for (right_result, right_account, _) in others {
                     if let Some(total) = accounting.as_deref_mut() {
                         total.reserved_setup_slots += right_account.reserved_setup_slots;
                         total.accepted_setup_heap_bytes += right_account.accepted_setup_heap_bytes;
                         total.emitted_setups += right_account.emitted_setups;
                         total.nonempty_vectors += right_account.nonempty_vectors;
                         if let Some(failure) = right_account.failure {
-                            total.check(failure.resource, failure.stage, failure.requested as usize, limits.max_output_bytes);
+                            total.check(
+                                failure.resource,
+                                failure.stage,
+                                failure.requested as usize,
+                                limits.max_output_bytes,
+                            );
                         }
                     }
                     let (right_members, delta, right_bytes, _, right_entry) = right_result.map_err(reconcile)?;
                     next.core_steps += delta.core_steps;
-                    debug_assert_eq!(next.core_steps, actual);
-                    cancelled(cancel, next.core_steps)?;
                     next.assessments += delta.assessments;
                     next.setups += delta.setups;
-                    counters = next;
-                    output_bytes = left_bytes + right_bytes;
-                    peak = peak.max(pair_peak);
-                    for (index, consumer, mut result) in left_members.into_iter().chain(right_members) {
-                        result.next_open_at = consumer.next_open_at();
-                        result.last_signal_at = consumer.last_signal_at();
-                        outputs[index].instruments.push(result);
-                    }
-                    for entry in left_entry.into_iter().chain(right_entry) {
-                        store.publish(entry)?;
-                    }
-                    progress(counters);
-                    cancelled(cancel, counters.core_steps)?;
-                    visit += 2;
-                    continue;
+                    used += right_bytes;
+                    members.extend(right_members);
+                    entries.extend(right_entry);
+                }
+                debug_assert_eq!(next.core_steps, actual);
+                cancelled(cancel, next.core_steps)?;
+                counters = next;
+                output_bytes = used;
+                peak = peak.max(wave_peak);
+                for (index, consumer, mut result) in members {
+                    result.next_open_at = consumer.next_open_at();
+                    result.last_signal_at = consumer.last_signal_at();
+                    outputs[index].instruments.push(result);
+                }
+                for entry in entries {
+                    store.publish(entry)?;
+                }
+                progress(counters);
+                cancelled(cancel, counters.core_steps)?;
+                visit += width;
+                continue 'visits;
             }
         }
         let (source_index, group_index) = if compact_order {

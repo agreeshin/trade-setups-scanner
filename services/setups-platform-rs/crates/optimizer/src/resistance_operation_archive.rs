@@ -74,7 +74,7 @@ pub(super) fn identity_bytes(ids: &[Identity]) -> usize {
 }
 impl ResistanceOperationArchives {
     pub fn set_reader_threads(&mut self, granted: usize) {
-        self.reader_threads = granted.clamp(1, 2);
+        self.reader_threads = granted.clamp(1, 4);
     }
     /// root must exist. Only a fresh private child directory is ever removed.
     pub fn new(root: &Path, limits: ResistanceOperationArchiveLimits) -> Result<Self> {
@@ -281,6 +281,25 @@ impl ResistanceOperationArchives {
     pub(super) fn extra_stream_bytes(&self) -> usize {
         self.limits.codec.working_buffer_bytes()
             .saturating_add(self.limits.codec.max_seal_metadata_bytes)
+    }
+
+    pub(super) fn open_wave<const N: usize>(
+        &mut self, keys: [ResistanceArchiveBinding; N], core_limits: ResistanceLimits,
+        frame_budget: usize, remaining_steps: u64,
+    ) -> Result<Option<Vec<FrameStream<'_>>>> {
+        if let Some(indices) = self.admit_readers(keys.each_ref(), core_limits, frame_budget)? {
+            return indices.into_iter().zip(&keys).map(|(i, key)| self.open_reader(i, key))
+                .collect::<Result<Vec<_>>>().map(Some);
+        }
+        let steps = keys.iter().try_fold(0u64, |sum, key| sum.checked_add(key.record_count()));
+        if !steps.is_some_and(|n| n <= remaining_steps)
+            || !ResistanceCore::required_capacity_bytes(keys[0].params(), core_limits)
+                .is_ok_and(|required| required <= frame_budget / N)
+        {
+            return Ok(None);
+        }
+        let bytes = self.working_reservation().saturating_add(self.extra_stream_bytes().saturating_mul(N - 1));
+        Ok(self.writer_wave(keys, core_limits, bytes)?.map(Vec::from))
     }
 
     // Reserve the entire cold wave before evicting any existing entry.
