@@ -433,6 +433,59 @@ fn operation_archives_isolate_every_causal_coordinate_and_sticky_gaps() {
 }
 
 #[test]
+fn writer_pair_reserves_before_open_and_releases_unpublished_files() {
+    let input = input();
+    let mut seed = store();
+    evaluate_resistance_batch_with_archives(
+        &input, &plan(), &candidates()[..1],
+        &options(ResistanceBootstrap::IndependentReplay { emission_floor: 2820 }),
+        &ResistanceBatchLimits::default(), &CancelToken::new(), &mut seed, |_| {},
+    ).unwrap();
+    let first = seed.entries[0].seal.binding().clone();
+    let core = seed.entries[0].core_limits;
+    let mut id = first.identity().clone();
+    id.instrument.push('2');
+    let second = ResistanceArchiveBinding::new(id, first.params().clone(), first.through_at()).unwrap();
+    let keys = [first, second];
+    let mut archives = store();
+    let codec = archives.limits.codec;
+    let ram = archives.working_reservation() + codec.working_buffer_bytes() + codec.max_seal_metadata_bytes;
+    archives.limits.max_disk_bytes = 2 * codec.max_disk_bytes - 1;
+    assert!(archives.writer_pair(keys.clone(), core, ram).unwrap().is_none());
+    archives.limits.max_disk_bytes += 1;
+    assert!(archives.writer_pair(keys.clone(), core, ram - 1).unwrap().is_none());
+    let metadata = archives.limits.max_metadata_bytes;
+    archives.limits.max_metadata_bytes = 2 * codec.max_seal_metadata_bytes;
+    assert!(archives.writer_pair(keys.clone(), core, ram).unwrap().is_none());
+    archives.limits.max_metadata_bytes = metadata;
+    assert_eq!(archives.sequence, 0);
+    assert_eq!(archives.stats().builds, 0);
+    let directory = archives.directory().to_owned();
+    assert_eq!(fs::read_dir(&directory).unwrap().count(), 0);
+    {
+        let mut pair = archives.writer_pair(keys.clone(), core, ram).unwrap().unwrap();
+        assert_eq!(fs::read_dir(&directory).unwrap().count(), 2);
+        pair[0].next(0, None).unwrap();
+    }
+    assert_eq!(archives.stats().core_steps, 1);
+    assert_eq!(fs::read_dir(&directory).unwrap().count(), 0);
+    let [mut left, mut right] = archives.writer_pair(keys.clone(), core, ram).unwrap().unwrap();
+    for bar in &input.instruments[0].bars {
+        left.next(bar.open_time_unix, Some(hlc(bar).unwrap())).unwrap();
+        right.next(bar.open_time_unix, Some(hlc(bar).unwrap())).unwrap();
+    }
+    let b = right.finish().unwrap().unwrap();
+    let a = left.finish().unwrap().unwrap();
+    archives.publish(a).unwrap();
+    archives.publish(b).unwrap();
+    assert_eq!(archives.entries[0].seal.binding(), &keys[0]);
+    assert_eq!(archives.entries[1].seal.binding(), &keys[1]);
+    assert!(archives.entries[0].used < archives.entries[1].used);
+    archives.close().unwrap();
+    assert!(!directory.exists());
+}
+
+#[test]
 fn operation_archive_cancel_failure_corruption_and_quota_cleanup_are_explicit() {
     let input = input();
     let plan = plan();

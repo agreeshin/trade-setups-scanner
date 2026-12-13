@@ -272,6 +272,64 @@ impl ResistanceOperationArchives {
                 .saturating_add(self.limits.codec.max_seal_metadata_bytes) as u128,
             self.limits.max_metadata_bytes as u128,
         )?;
+        let stream = Self::new_writer(path, self.sequence, binding, identity, params, core_limits,
+            self.limits.codec, &self.produced)?;
+        self.stats.builds += 1;
+        Ok(stream)
+    }
+
+    // Both spools must fit without speculative eviction. The caller budgets
+    // the two cores separately and passes the remaining archive allowance.
+    pub(super) fn writer_pair(
+        &mut self,
+        keys: [ResistanceArchiveBinding; 2],
+        core_limits: ResistanceLimits,
+        archive_bytes: usize,
+    ) -> Result<Option<[FrameStream<'_>; 2]>> {
+        let codec = self.limits.codec;
+        if self.entries.len() + 2 > self.limits.max_entries
+            || codec.max_disk_bytes > (self.limits.max_disk_bytes - self.disk_bytes()) / 2
+            || self.working_reservation().saturating_add(codec.working_buffer_bytes())
+                .saturating_add(codec.max_seal_metadata_bytes) > archive_bytes
+            || keys[0] == keys[1]
+            || self.entries.iter().any(|e| e.core_limits == core_limits && keys.contains(e.seal.binding()))
+        {
+            return Ok(None);
+        }
+        let end = self.sequence.checked_add(2)
+            .ok_or_else(|| request("archive operation sequence overflow"))?;
+        let paths = [end - 1, end].map(|n| self.directory.join(format!("{n}.frames")));
+        let extra = codec.max_seal_metadata_bytes.saturating_mul(2)
+            .saturating_add(paths[0].capacity()).saturating_add(paths[1].capacity());
+        let growth = (self.entries.len() + 2).saturating_sub(self.entries.capacity());
+        if self.metadata_bytes().saturating_add(extra).saturating_add(growth * size_of::<Entry>())
+            > self.limits.max_metadata_bytes
+        {
+            return Ok(None);
+        }
+        self.entries.try_reserve_exact(2).map_err(ResistanceEvaluationError::Allocation)?;
+        if self.metadata_bytes().saturating_add(extra) > self.limits.max_metadata_bytes {
+            return Ok(None);
+        }
+        let [a, b] = keys;
+        let [first, second] = paths;
+        let open = |path, sequence, key: ResistanceArchiveBinding| {
+            let identity = key.identity().clone();
+            let params = key.params().clone();
+            Self::new_writer(path, sequence, key, identity, params, core_limits, codec, &self.produced)
+        };
+        let pair = [open(first, end - 1, a)?, open(second, end, b)?];
+        self.sequence = end;
+        self.stats.builds += 2;
+        Ok(Some(pair))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn new_writer(
+        path: PathBuf, sequence: u64, binding: ResistanceArchiveBinding,
+        identity: Identity, params: ResistanceParams, core_limits: ResistanceLimits,
+        codec: ResistanceArchiveLimits, produced: &AtomicU64,
+    ) -> Result<FrameStream<'_>> {
         let mut options = OpenOptions::new();
         options.write(true).create_new(true);
         #[cfg(unix)]
@@ -281,18 +339,17 @@ impl ResistanceOperationArchives {
         }
         let file = options.open(&path).map_err(ResistanceEvaluationError::Io)?;
         let guard = OwnedFile(path);
-        let writer = ResistanceArchiveWriter::new(file, binding, self.limits.codec)
+        let writer = ResistanceArchiveWriter::new(file, binding, codec)
             .map_err(ResistanceEvaluationError::Archive)?;
         let core = ResistanceCore::new(identity, params, core_limits)
             .map_err(ResistanceEvaluationError::Core)?;
-        self.stats.builds += 1;
         Ok(FrameStream::Write {
             core,
             writer,
             guard,
             core_limits,
-            produced: FrameCount { total: &self.produced, frames: 0 },
-            sequence: self.sequence,
+            produced: FrameCount { total: produced, frames: 0 },
+            sequence,
         })
     }
     pub(super) fn publish(&mut self, entry: Entry) -> Result<()> {
