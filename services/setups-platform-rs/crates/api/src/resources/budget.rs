@@ -633,6 +633,63 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[ignore = "requires local Docker and HISTORY_TEST_IMAGE built from infra/market-data/Dockerfile"]
+    async fn alpine_history_listener_roundtrip() -> std::io::Result<()> {
+        use std::os::unix::fs::DirBuilderExt;
+        use std::process::Stdio;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::time::{Duration, timeout};
+        let image = std::env::var("HISTORY_TEST_IMAGE").unwrap();
+        let root = std::env::temp_dir().join(format!("history-{:x}", rand::random::<u128>()));
+        std::fs::DirBuilder::new().mode(0o700).create(&root)?;
+        let _cleanup = TestDir(root.clone());
+        let pool = ComputeBudget::new(1, 512 << 20, u64::MAX);
+        let stop = tokio_util::sync::CancellationToken::new();
+        let server = pool.start_history_listener(Some(&root), true, stop.clone())?.unwrap();
+        let mut client = tokio::process::Command::new("docker")
+            .args(["run", "--rm", "--pull=never", "-i", "--network=none", "-e", "BACKUP_SCOPE=test",
+                "-e", "HISTORY_DISPATCH_DIR=/run/history-dispatch", "--mount"])
+            .arg(format!("type=bind,src={},dst=/run/history-dispatch", root.display()))
+            .arg(image).args(["node", "--input-type=module", "-e", r#"
+                import { configuredHistoryOwner } from './dist/aggregation/history-socket.js';
+                import { once } from 'node:events';
+                const owner = configuredHistoryOwner(process.env.HISTORY_DISPATCH_DIR);
+                const timer = setTimeout(() => process.exit(2), 10000);
+                if (!await owner.runPage(16 << 20, async () => {
+                    process.stdout.write('A');
+                    const [signal] = await once(process.stdin, 'data');
+                    process.stdin.pause();
+                    if (signal.toString() !== 'R') throw Error('missing release');
+                })) throw Error('page denied');
+                clearTimeout(timer);
+            "#]).stdin(Stdio::piped()).stdout(Stdio::piped()).kill_on_drop(true).spawn()?;
+        timeout(Duration::from_secs(30), async {
+            assert_eq!(client.stdout.take().unwrap().read_u8().await?, b'A');
+            assert_eq!(pool.usage.lock().unwrap().history.reserved(), 16 << 20);
+            let owner = std::fs::File::open(root.join("owner"))?;
+            assert!(ComputeBudget::try_history_lock(&owner)?.is_none());
+            let lease = pool.acquire_with(2, 24 << 20, 128 << 20, |page| capacity((820 << 20) - page)).unwrap();
+            assert_eq!(lease.threads(), 2);
+            client.stdin.take().unwrap().write_all(b"R").await?;
+            assert!(client.wait().await?.success());
+            assert_eq!(pool.usage.lock().unwrap().history, HistoryPage::Idle(1));
+            assert!(ComputeBudget::try_history_lock(&owner)?.is_some());
+            stop.cancel();
+            server.await.unwrap();
+            drop(lease);
+            assert!(!root.join("dispatcher.sock").try_exists()?);
+            Ok::<_, std::io::Error>(())
+        }).await??;
+        assert_eq!(Arc::strong_count(&pool), 1);
+        drop(pool);
+        let next = ComputeBudget::new(1, 512 << 20, u64::MAX);
+        assert!(next.start_history_listener(None, true, Default::default())?.is_none());
+        assert_eq!(next.usage.lock().unwrap().history.reserved(), HISTORY_PAGE_MAX);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
     async fn history_roundtrip(postgres: bool) -> std::io::Result<()> {
         use std::os::unix::fs::DirBuilderExt;
         use std::time::Duration;
