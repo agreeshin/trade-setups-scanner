@@ -392,6 +392,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn manual_extra_pair_yields_between_waves_and_after_fresh_pressure() {
+        use std::time::Duration;
+        for cores in [8, 56] {
+            // Leave exactly four compute slots: a base pair and one contested pair.
+            let pool = ComputeBudget::new(cores - 4, 0, 536 << 20);
+            let host = || HostCapacity { cpu_threads: cores, available_bytes: Some(536 << 20) };
+            let base = pool.acquire_packet_with(2, 24 << 20, 128 << 20, host).await;
+            assert_eq!(base.threads(), 2);
+            for _ in 0..64 {
+                let extra = pool.acquire_with(2, 256 << 20, 0, host).unwrap();
+                assert_eq!(extra.threads(), 2);
+                let mut waiting = Box::pin(pool.acquire_packet_with(2, 256 << 20, 0, host));
+                tokio::select! {
+                    biased;
+                    _ = &mut waiting => panic!("occupied pair granted twice"),
+                    _ = std::future::ready(()) => {}
+                }
+                drop(extra);
+                // Manual retries before the awakened waiter has been polled.
+                assert!(pool.admission.try_lock().is_err());
+                assert!(pool.try_acquire(2, 256 << 20, 0).is_none());
+                let other = tokio::time::timeout(Duration::from_secs(1), waiting).await.unwrap();
+                assert_eq!(other.threads(), 2);
+                assert!(pool.acquire_with(2, 256 << 20, 0, host).is_none());
+                drop(other);
+            }
+            let start = Instant::now();
+            let pair = |pressure, ms| pool.admit(2, 256 << 20, 0, || {
+                (host(), Some(pressure), start + Duration::from_millis(ms))
+            }).filter(|lease| lease.threads() == 2);
+            assert!(pair(true, 0).is_none());
+            let recovery = if cores == 8 { 2000 } else { 1000 };
+            assert!(pair(false, recovery - 1).is_none());
+            let restored = pair(false, recovery).expect("extra pair did not recover");
+            drop((restored, base));
+            let usage = pool.usage.lock().unwrap();
+            assert_eq!((usage.threads, usage.bytes, usage.pending), (0, 0, 0));
+        }
+    }
+
+    #[tokio::test]
     async fn repeated_reacquisition_cannot_overtake_a_waiting_packet() {
         let pool = ComputeBudget::new(usize::MAX, 0, 800);
         let mut active = pool.acquire_packet(1, 0, 1).await;
