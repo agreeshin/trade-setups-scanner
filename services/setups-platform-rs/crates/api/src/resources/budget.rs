@@ -441,19 +441,37 @@ mod tests {
         let _cleanup = TestDir(root.clone());
         let stop = tokio_util::sync::CancellationToken::new();
         let server = pool.start_history_listener(Some(&root), true, stop.clone())?.unwrap();
-        let threads = || pool.acquire_with(2, 24 << 20, 128 << 20,
-            |page| capacity((820 << 20) - page)).unwrap().threads();
+        let manual = || pool.acquire_with(2, 24 << 20, 128 << 20,
+            |page| capacity((820 << 20) - page));
         let worker = std::fs::File::open(root.join("owner"))?;
         worker.try_lock().unwrap();
         assert!(pool.sync_history(epoch, 0, None));
         assert!(pool.reserve_history(epoch, 1, 16 << 20, || Some(820 << 20)));
-        assert_eq!(threads(), 2);
+        let active = manual().unwrap();
+        assert_eq!(active.threads(), 2);
         assert!(pool.release_history(epoch, 1));
         drop(worker);
-        assert_eq!(threads(), 1);
+        // The restored static reserve cannot revoke an earlier 280 MiB grant.
+        // Check a full page while still coordinated, before switching to legacy.
+        assert!(manual().is_none());
+        let owner = std::fs::File::open(root.join("owner"))?;
+        let full_page = || -> std::io::Result<bool> {
+            let current = pool.usage.lock().unwrap().history_epoch;
+            let next = pool.rotate_history(current, &owner)?.unwrap();
+            let worker = std::fs::File::open(root.join("owner"))?;
+            worker.try_lock().unwrap();
+            assert!(pool.sync_history(next, 0, None));
+            let admitted = pool.reserve_history(next, 1, HISTORY_PAGE_MAX, || Some(820 << 20));
+            if admitted { assert!(pool.release_history(next, 1)); }
+            Ok(admitted)
+        };
+        assert!(!full_page()?);
+        drop(active);
+        assert!(full_page()?);
+        assert_eq!(manual().unwrap().threads(), 1);
         stop.cancel();
         server.await.unwrap();
-        assert_eq!(threads(), 1);
+        assert_eq!(manual().unwrap().threads(), 1);
         Ok(())
     }
 
