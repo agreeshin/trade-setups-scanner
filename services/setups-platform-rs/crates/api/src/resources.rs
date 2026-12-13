@@ -2,6 +2,8 @@
 use crate::continuous::ContinuousRuntimeConfig;
 
 mod capacity;
+mod budget;
+pub use budget::{ComputeBudget, ComputeLease};
 pub use capacity::HostCapacity;
 
 // Four logical lane budgets (live is data+control) exclude these sessions.

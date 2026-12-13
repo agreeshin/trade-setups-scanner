@@ -1,0 +1,181 @@
+use super::HostCapacity;
+use std::sync::{Arc, Mutex};
+
+#[derive(Default)]
+struct Usage {
+    threads: usize,
+    bytes: u64,
+    pending: u64,
+}
+
+/// Share one instance across compute lanes. No waiting queue or per-job registry.
+pub struct ComputeBudget {
+    cpu_reserve: usize,
+    memory_reserve: u64,
+    memory_ceiling: u64,
+    usage: Mutex<Usage>,
+}
+
+/// Move into the worker, not the future awaiting its result.
+#[must_use]
+pub struct ComputeLease {
+    owner: Arc<ComputeBudget>,
+    threads: usize,
+    bytes: u64,
+    pending: u64,
+}
+
+impl ComputeBudget {
+    pub fn new(cpu_reserve: usize, memory_reserve: u64, memory_ceiling: u64) -> Arc<Self> {
+        Arc::new(Self {
+            cpu_reserve,
+            memory_reserve,
+            memory_ceiling,
+            usage: Mutex::default(),
+        })
+    }
+
+    /// Grant up to `wanted` workers and charge shared data only once.
+    pub fn try_acquire(
+        self: &Arc<Self>,
+        wanted: usize,
+        shared: u64,
+        per_thread: u64,
+    ) -> Option<ComputeLease> {
+        self.acquire_with(wanted, shared, per_thread, HostCapacity::detect)
+    }
+
+    fn acquire_with(
+        self: &Arc<Self>,
+        wanted: usize,
+        shared: u64,
+        per_thread: u64,
+        sample: impl FnOnce() -> HostCapacity,
+    ) -> Option<ComputeLease> {
+        // Serialize sampling with reservations and transitions to resident memory.
+        let mut usage = self.usage.lock().expect("compute budget poisoned");
+        let host = sample();
+        let cpu = host
+            .cpu_threads
+            .saturating_sub(self.cpu_reserve)
+            .max(1)
+            .saturating_sub(usage.threads);
+        let free = host
+            .available_bytes?
+            .checked_sub(self.memory_reserve)?
+            .checked_sub(usage.pending)?
+            .min(self.memory_ceiling.checked_sub(usage.bytes)?);
+        let scratch = free.checked_sub(shared)?;
+        let mut threads = wanted.min(cpu);
+        if per_thread != 0 {
+            threads = threads.min(usize::try_from(scratch / per_thread).unwrap_or(usize::MAX));
+        }
+        if threads == 0 {
+            return None;
+        }
+        let bytes = shared + per_thread * threads as u64;
+        usage.threads += threads;
+        usage.bytes += bytes;
+        usage.pending += bytes;
+        Some(ComputeLease {
+            owner: Arc::clone(self),
+            threads,
+            bytes,
+            pending: bytes,
+        })
+    }
+}
+
+impl ComputeLease {
+    pub fn threads(&self) -> usize {
+        self.threads
+    }
+
+    /// Only for pages already populated and retained until this lease ends.
+    /// Scratch space that may be freed and reallocated must stay pending.
+    pub fn mark_resident(&mut self, additional: u64) {
+        assert!(
+            additional <= self.pending,
+            "resident memory exceeds reservation"
+        );
+        self.owner
+            .usage
+            .lock()
+            .expect("compute budget poisoned")
+            .pending -= additional;
+        self.pending -= additional;
+    }
+}
+
+impl Drop for ComputeLease {
+    fn drop(&mut self) {
+        let mut usage = self.owner.usage.lock().expect("compute budget poisoned");
+        usage.threads -= self.threads;
+        usage.bytes -= self.bytes;
+        usage.pending -= self.pending;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn capacity(free: u64) -> HostCapacity {
+        HostCapacity {
+            cpu_threads: 8,
+            available_bytes: Some(free),
+        }
+    }
+
+    #[test]
+    fn shared_and_resident_memory_are_charged_once() {
+        let pool = ComputeBudget::new(2, 100, 800);
+        let mut first = pool.acquire_with(4, 300, 50, || capacity(900)).unwrap();
+        assert_eq!(first.threads(), 4);
+        assert!(pool.acquire_with(1, 301, 0, || capacity(900)).is_none());
+        first.mark_resident(300);
+        let second = pool.acquire_with(8, 100, 100, || capacity(600)).unwrap();
+        assert_eq!(second.threads(), 2);
+        drop(first);
+        assert!(pool.acquire_with(1, 0, 1, || capacity(400)).is_none());
+        assert!(pool.acquire_with(1, 501, 0, || capacity(2000)).is_none());
+        drop(second);
+        assert_eq!(
+            pool.acquire_with(8, 450, 100, || capacity(900))
+                .unwrap()
+                .threads(),
+            3
+        );
+    }
+
+    #[tokio::test]
+    async fn cancelling_waiter_does_not_release_running_worker() {
+        let pool = ComputeBudget::new(1, 100, 800);
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let (finish, wait) = std::sync::mpsc::channel();
+        let (released, done) = tokio::sync::oneshot::channel();
+        let lease = pool.acquire_with(7, 800, 0, || capacity(900)).unwrap();
+        let waiter = tokio::spawn(async move {
+            tokio::task::spawn_blocking(move || {
+                started.send(()).unwrap();
+                wait.recv().unwrap();
+                drop(lease);
+                released.send(()).unwrap();
+            })
+            .await
+            .unwrap();
+        });
+        ready.await.unwrap();
+        waiter.abort();
+        assert!(waiter.await.unwrap_err().is_cancelled());
+        assert!(pool.acquire_with(1, 0, 0, || capacity(900)).is_none());
+        finish.send(()).unwrap();
+        done.await.unwrap();
+        assert_eq!(
+            pool.acquire_with(8, 800, 0, || capacity(900))
+                .unwrap()
+                .threads(),
+            7
+        );
+    }
+}
