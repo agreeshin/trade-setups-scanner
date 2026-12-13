@@ -10,8 +10,9 @@ struct Usage {
     pending: u64,
 }
 
-/// Share one instance across compute lanes. No waiting queue or per-job registry.
+/// Share one instance across compute lanes. Waiters belong to the calling futures.
 pub struct ComputeBudget {
+    admission: tokio::sync::Mutex<()>,
     fresh_pressure: setups_mdclient::FreshPressure,
     cpu_reserve: usize,
     memory_reserve: u64,
@@ -38,6 +39,7 @@ impl ComputeBudget {
 
     pub fn new(cpu_reserve: usize, memory_reserve: u64, memory_ceiling: u64) -> Arc<Self> {
         Arc::new(Self {
+            admission: tokio::sync::Mutex::new(()),
             fresh_pressure: Default::default(),
             cpu_reserve,
             memory_reserve,
@@ -58,12 +60,19 @@ impl ComputeBudget {
         scratch: u64,
     ) -> ComputeLease {
         loop {
-            let released = self.released.notified();
-            if let Some(lease) = self.try_acquire(wanted, shared, scratch) {
-                return lease;
+            // Hold FIFO priority across releases, never during computation.
+            // Rotate after a bounded turn if the requested memory cannot fit.
+            let _turn = self.admission.lock().await;
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(250);
+            loop {
+                let released = self.released.notified();
+                if let Some(lease) = self.acquire_with(wanted, shared, scratch, HostCapacity::detect) {
+                    return lease;
+                }
+                if tokio::time::timeout_at(deadline, released).await.is_err() {
+                    break;
+                }
             }
-            // External memory pressure can subside without a local release.
-            let _ = tokio::time::timeout(std::time::Duration::from_millis(250), released).await;
         }
     }
 
@@ -74,6 +83,7 @@ impl ComputeBudget {
         shared: u64,
         per_thread: u64,
     ) -> Option<ComputeLease> {
+        let _turn = self.admission.try_lock().ok()?;
         self.acquire_with(wanted, shared, per_thread, HostCapacity::detect)
     }
 
@@ -256,6 +266,49 @@ mod tests {
                 .threads(),
             3
         );
+    }
+
+    #[tokio::test]
+    async fn oversized_waiter_yields_to_smaller_packet_and_cancels_cleanly() {
+        let pool = ComputeBudget::new(0, 0, 800);
+        let mut oversized = Box::pin(pool.acquire_packet(1, 801, 0));
+        let small = tokio::select! {
+            biased;
+            _ = &mut oversized => panic!("memory ceiling exceeded"),
+            result = tokio::time::timeout(std::time::Duration::from_secs(2), pool.acquire_packet(1, 800, 0)) => result.unwrap(),
+        };
+        drop(oversized);
+        drop(small);
+        assert!(pool.try_acquire(1, 800, 0).is_some());
+    }
+
+    #[tokio::test]
+    async fn repeated_reacquisition_cannot_overtake_a_waiting_packet() {
+        let pool = ComputeBudget::new(usize::MAX, 0, 800);
+        let mut active = pool.acquire_packet(1, 0, 1).await;
+        for _ in 0..64 {
+            let mut first = Box::pin(pool.acquire_packet(1, 0, 1));
+            let mut cancelled = Box::pin(pool.acquire_packet(1, 0, 1));
+            for waiter in [&mut first, &mut cancelled] {
+                tokio::select! {
+                    biased;
+                    _ = waiter => panic!("occupied CPU was granted twice"),
+                    _ = std::future::ready(()) => {}
+                }
+            }
+            drop(active);
+            let mut retry = Box::pin(pool.acquire_packet(1, 0, 1));
+            let next = tokio::select! {
+                biased;
+                _ = &mut retry => panic!("new packet overtook the waiting packet"),
+                lease = first => lease,
+            };
+            drop(cancelled);
+            drop(next);
+            active = tokio::time::timeout(std::time::Duration::from_secs(1), retry).await.unwrap();
+        }
+        drop(active);
+        assert!(pool.try_acquire(1, 800, 0).is_some());
     }
 
     #[tokio::test]
