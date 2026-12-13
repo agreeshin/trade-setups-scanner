@@ -15,6 +15,7 @@ services:
       - *history-mount
   signals-rust:
     environment:
+      MARKET_DATA_COLOCATED: "1"
       HISTORY_DISPATCH_DIR: /run/history-dispatch
     volumes:
       - *history-mount
