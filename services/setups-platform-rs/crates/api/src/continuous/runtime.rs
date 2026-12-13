@@ -697,6 +697,11 @@ fn post_chain_expectancy(job:&ChainJob,spec:&StudyRequest,best:&core::StudyBest,
     Ok(Some((identity,numerical)))
 }
 
+fn spike_pair(budget: &Arc<crate::resources::ComputeBudget>, bytes: usize) -> Option<Box<dyn Send>> {
+    budget.try_acquire(2, bytes as u64, 0)
+        .filter(|lease| lease.threads() == 2).map(|lease| Box::new(lease) as Box<dyn Send>)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn search_resumable(pool:&PgPool,job:&ChainJob,spec:&StudyRequest,input:Arc<core::StudyInput>,context:ContinuousContext,config:&ContinuousRuntimeConfig,cancel:&CancellationToken,shutdown:&CancellationToken,checkpoint:Option<Vec<u8>>,deadline:chrono::DateTime<chrono::Utc>,identity:Value,persistence:&Persistence)->Result<core::StudyOutcome,JobError> {
     let cpu_spec=spec.clone();let limits=config.optimizer.study_limits();
@@ -710,8 +715,7 @@ async fn search_resumable(pool:&PgPool,job:&ChainJob,spec:&StudyRequest,input:Ar
     let checkpoint_persistence=persistence.clone();
     let mut search=tokio::task::spawn_blocking(move||core::search_continuous_budgeted(&cpu_spec,&input,context,&limits,
         core::ContinuousSearchControl {cancel:&cpu_cancel,pause:&cpu_pause,remaining_budget:deadline.signed_duration_since(chrono::Utc::now()).to_std().unwrap_or(Duration::ZERO),resume_checkpoint:checkpoint.as_deref(),max_checkpoint_bytes:recovery::MAX_CHECKPOINT_BYTES},
-        &|bytes| crate::resources::ComputeBudget::process().try_acquire(2, bytes as u64, 0)
-            .filter(|lease| lease.threads() == 2).map(|lease| Box::new(lease) as Box<dyn Send>),
+        &|bytes| spike_pair(crate::resources::ComputeBudget::process(), bytes),
         move|update|{sender.send_replace(json!(update.progress));},
         |info,bytes| {
             let operation=if info.progress.evaluated_candidates==0 {"initial_checkpoint"}else{"checkpoint"};
@@ -921,6 +925,49 @@ mod persistence_tests {
         sqlx::query("update continuous_processes set retry_count=0,error=null").execute(pool).await.unwrap();
         setups_db::continuous::maintenance::set_paused(pool,"admin",true).await.unwrap();
         (job,input,config)
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable TEST_DATABASE_URL and two available CPU slots"]
+    async fn spike_pair_yields_and_releases_before_checkpoint() {
+        isolated(|pool| async move {
+            let (job, input, config) = committed_input(&pool).await;
+            let mut spec: StudyRequest = serde_json::from_value(job.spec).unwrap();
+            let mut input = Arc::unwrap_or_clone(input);
+            let mut second = input.instruments[0].clone();
+            second.instrument.symbol = "ETHUSDT".into();
+            spec.instruments.push(second.instrument.clone());
+            input.instruments.push(second);
+            let limits = config.optimizer.study_limits();
+            let cap = limits.max_working_bytes as u64;
+            let budget = crate::resources::ComputeBudget::new(0, 0, cap);
+            let mut competitor = Some(budget.try_acquire(1, cap, 0).unwrap());
+            let cancel = CancelToken::new();
+            let grants = std::sync::Mutex::new(Vec::new());
+            let mut checked = 0;
+            let exit = core::search_continuous_budgeted(
+                &spec, &input, ContinuousContext { observation_cutoff: job.observation_cutoff }, &limits,
+                core::ContinuousSearchControl { cancel: &cancel, pause: &cancel, remaining_budget: Duration::from_secs(30),
+                    resume_checkpoint: None, max_checkpoint_bytes: recovery::MAX_CHECKPOINT_BYTES },
+                &|bytes| {
+                    let lease = spike_pair(&budget, bytes);
+                    grants.lock().unwrap().push(lease.is_some());
+                    lease
+                }, |_| {}, |info, _| {
+                    if info.progress.evaluated_candidates > 0 {
+                        drop(competitor.take());
+                        assert!(spike_pair(&budget, limits.max_working_bytes).is_some());
+                        checked += 1;
+                    }
+                    Ok(core::CheckpointAction::Continue)
+                },
+            ).unwrap();
+            assert!(matches!(exit, core::ContinuousSearchExit::Completed(_)));
+            let grants = grants.into_inner().unwrap();
+            assert!(checked >= 2 && grants.len() >= 2);
+            assert!(!grants[0] && grants[1..].iter().all(|&granted| granted));
+            assert!(spike_pair(&budget, limits.max_working_bytes).is_some());
+        }).await;
     }
 
     async fn fault_after_actual_commit(operation:&'static str,failures:usize) {
