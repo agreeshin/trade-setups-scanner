@@ -5,6 +5,7 @@ use std::time::Instant;
 
 #[derive(Default)]
 struct Usage {
+    history_epoch: u128,
     history: HistoryPage,
     last_pressure: Option<Instant>,
     threads: usize,
@@ -66,7 +67,7 @@ impl ComputeBudget {
             cpu_reserve,
             memory_reserve,
             memory_ceiling,
-            usage: Mutex::default(),
+            usage: Mutex::new(Usage { history_epoch: rand::random(), ..Usage::default() }),
             released: tokio::sync::Notify::new(),
         })
     }
@@ -193,23 +194,39 @@ impl ComputeBudget {
 // Not exposed to clients until the colocated worker handshake fences old epochs.
 #[allow(dead_code)]
 impl ComputeBudget {
-    fn sync_history(&self, sequence: u64, active: Option<u64>) -> bool {
+    // Only the owner may bind a new exclusive worker, never an incoming page request.
+    fn rotate_history(&self, epoch: u128) -> Option<u128> {
         let mut usage = self.usage.lock().expect("compute budget poisoned");
-        if usage.history != HistoryPage::Unknown {
+        if usage.history_epoch != epoch || !matches!(usage.history, HistoryPage::Idle(_)) {
+            return None;
+        }
+        usage.history_epoch = rand::random();
+        usage.history = HistoryPage::Unknown;
+        Some(usage.history_epoch)
+    }
+
+    fn sync_history(&self, epoch: u128, sequence: u64, active: Option<u64>) -> bool {
+        let mut usage = self.usage.lock().expect("compute budget poisoned");
+        if usage.history_epoch != epoch {
             return false;
         }
-        usage.history = match active {
+        let page = match active {
             None => HistoryPage::Idle(sequence),
             Some(bytes @ 1..=HISTORY_PAGE_MAX) => HistoryPage::Active { sequence, bytes },
             _ => return false,
         };
+        if usage.history != HistoryPage::Unknown {
+            return usage.history == page;
+        }
+        usage.history = page;
         drop(usage);
         self.released.notify_waiters();
         true
     }
 
-    fn reserve_history(&self, sequence: u64, bytes: u64, host_free: impl FnOnce() -> Option<u64>) -> bool {
+    fn reserve_history(&self, epoch: u128, sequence: u64, bytes: u64, host_free: impl FnOnce() -> Option<u64>) -> bool {
         let mut usage = self.usage.lock().expect("compute budget poisoned");
+        if usage.history_epoch != epoch { return false; }
         let page = HistoryPage::Active { sequence, bytes };
         let HistoryPage::Idle(previous) = usage.history else {
             return usage.history == page;
@@ -227,8 +244,9 @@ impl ComputeBudget {
         true
     }
 
-    fn release_history(&self, sequence: u64) -> bool {
+    fn release_history(&self, epoch: u128, sequence: u64) -> bool {
         let mut usage = self.usage.lock().expect("compute budget poisoned");
+        if usage.history_epoch != epoch { return false; }
         match usage.history {
             HistoryPage::Active { sequence: current, .. } if current == sequence => {
                 usage.history = HistoryPage::Idle(sequence);
@@ -363,27 +381,28 @@ mod tests {
         for history_first in [true, false] {
             let pool = ComputeBudget::new(1, 512 << 20, 280 << 20);
             let manual = || pool.acquire_with(2, 24 << 20, 128 << 20, sample).unwrap();
-            let reserve = |bytes| pool.reserve_history(1, bytes, || Some(820 << 20));
+            let epoch = pool.usage.lock().unwrap().history_epoch;
+            let reserve = |bytes| pool.reserve_history(epoch, 1, bytes, || Some(820 << 20));
             assert_eq!(manual().threads(), 1);
             assert!(!reserve(1));
-            assert!(pool.sync_history(0, None));
-            assert!(!pool.reserve_history(1, 1, || None));
+            assert!(pool.sync_history(epoch, 0, None));
+            assert!(!pool.reserve_history(epoch, 1, 1, || None));
             if history_first { assert!(reserve(28 << 20)); }
             let active = manual();
             assert_eq!(active.threads(), 2);
             assert!(!reserve((28 << 20) + 1));
             assert!(reserve(28 << 20));
             assert!(reserve(28 << 20));
-            assert!(!pool.sync_history(1, None));
-            assert!(!pool.reserve_history(2, 1, || Some(820 << 20)));
+            assert!(!pool.sync_history(epoch, 1, None));
+            assert!(!pool.reserve_history(epoch, 2, 1, || Some(820 << 20)));
             drop(active);
-            assert!(pool.release_history(1));
-            assert!(pool.release_history(1));
+            assert!(pool.release_history(epoch, 1));
+            assert!(pool.release_history(epoch, 1));
             assert!(!reserve(1));
-            assert!(pool.reserve_history(2, HISTORY_PAGE_MAX, || Some(820 << 20)));
-            assert!(!pool.release_history(1));
+            assert!(pool.reserve_history(epoch, 2, HISTORY_PAGE_MAX, || Some(820 << 20)));
+            assert!(!pool.release_history(epoch, 1));
             assert_eq!(manual().threads(), 1);
-            assert!(pool.release_history(2));
+            assert!(pool.release_history(epoch, 2));
             assert_eq!(manual().threads(), 2);
         }
     }
@@ -391,13 +410,43 @@ mod tests {
     #[test]
     fn restarted_budget_keeps_active_history_until_matching_release() {
         let pool = ComputeBudget::new(1, 512 << 20, u64::MAX);
-        assert!(!pool.sync_history(7, Some(HISTORY_PAGE_MAX + 1)));
-        assert!(!pool.release_history(7));
-        assert!(pool.sync_history(7, Some(133 << 20)));
-        assert!(!pool.release_history(6));
+        let epoch = pool.usage.lock().unwrap().history_epoch;
+        assert!(!pool.sync_history(epoch, 7, Some(HISTORY_PAGE_MAX + 1)));
+        assert!(!pool.release_history(epoch, 7));
+        assert!(pool.sync_history(epoch, 7, Some(133 << 20)));
+        assert!(!pool.release_history(epoch, 6));
         assert_eq!(pool.usage.lock().unwrap().history.reserved(), 133 << 20);
-        assert!(pool.release_history(7));
+        assert!(pool.release_history(epoch, 7));
         assert_eq!(pool.usage.lock().unwrap().history.reserved(), 0);
+    }
+
+    #[test]
+    fn history_epochs_reject_delayed_messages_even_when_sequence_repeats() {
+        let original = ComputeBudget::new(1, 512 << 20, u64::MAX);
+        let old = original.usage.lock().unwrap().history_epoch;
+        assert!(original.sync_history(old, 0, None));
+        assert!(original.reserve_history(old, 1, 16 << 20, || Some(820 << 20)));
+        drop(original);
+        let pool = ComputeBudget::new(1, 512 << 20, u64::MAX);
+        let current = pool.usage.lock().unwrap().history_epoch;
+        assert!(!pool.sync_history(old, 0, None));
+        assert_eq!(pool.usage.lock().unwrap().history.reserved(), HISTORY_PAGE_MAX);
+        for _ in 0..2 {
+            assert!(pool.sync_history(current, 1, Some(16 << 20)));
+            assert!(pool.reserve_history(current, 1, 16 << 20, || panic!("duplicate sampled")));
+        }
+        assert!(!pool.release_history(old, 1));
+        assert!(pool.rotate_history(current).is_none());
+        assert!(pool.release_history(current, 1));
+        let next = pool.rotate_history(current).unwrap();
+        assert!(pool.rotate_history(current).is_none());
+        assert!(!pool.sync_history(current, 1, None));
+        assert!(pool.sync_history(next, 0, None));
+        assert!(!pool.reserve_history(current, 1, 1, || Some(820 << 20)));
+        assert!(pool.reserve_history(next, 1, 16 << 20, || Some(820 << 20)));
+        assert!(!pool.release_history(current, 1));
+        assert_eq!(pool.usage.lock().unwrap().history.reserved(), 16 << 20);
+        assert!(pool.release_history(next, 1));
     }
 
     #[test]
