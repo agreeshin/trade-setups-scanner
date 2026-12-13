@@ -794,10 +794,22 @@ fn evaluate_research_with_output_budget_impl(
                 SetupReservation::Bitmap(signals) => signals.indices(index).count(),
                 _ => report.setups.len(),
             };
-            // Native maturity selection can transiently own several copies of
-            // one instrument's rows. This conservative reservation includes them.
+            // Independent bitmap replay moves a single pre-sized vector into
+            // analytics. Allow 64 bytes for Fixed text and 64 per string for
+            // allocation overhead. Scan buffers are charged separately below.
+            let row_bytes = if matches!(reservation, SetupReservation::Bitmap(_))
+                && matches!(options.bootstrap, ResistanceBootstrap::IndependentReplay { .. })
+                && !spec.analytics.cluster_enabled
+            {
+                let instrument = &report.source.instrument;
+                size_of::<AnalyticsSetup>() + instrument.exchange.len() + instrument.category.len()
+                    + instrument.symbol.len() + 64 + 4 * 64
+            } else {
+                // Maturity selection can transiently own several copies.
+                8192
+            };
             let working = count
-                .saturating_mul(8192)
+                .saturating_mul(row_bytes)
                 .saturating_add(cells * size_of::<MatrixCell>())
                 .saturating_add(forecast_bytes)
                 .saturating_add(cells * size_of::<ContinuousCellDiagnostics>())

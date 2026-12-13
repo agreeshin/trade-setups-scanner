@@ -165,9 +165,19 @@ fn manual_setup_reservation_fits_four_slot_budget_with_or_without_diagnostics() 
 #[test]
 #[ignore = "dense Manual SHORT release regression"]
 fn manual_dense_bitmap_matches_full_setups_and_original() {
+    check_dense_manual(2100, 16);
+}
+
+#[test]
+#[ignore = "dense single-instrument Manual SHORT release regression"]
+fn manual_dense_single_instrument_fits_analytics_workspace() {
+    check_dense_manual(22_740 + 46, 1);
+}
+
+fn check_dense_manual(minutes: i64, instruments: i64) {
     let mut input = analytics_input();
     let row = &mut input.instruments[0];
-    for i in 52..2100 {
+    for i in 52..minutes {
         let mut bar = row.bars[2].clone();
         bar.open_time_unix = i * 60;
         row.bars.push(bar);
@@ -176,9 +186,9 @@ fn manual_dense_bitmap_matches_full_setups_and_original() {
             ..row.candles[2].clone()
         });
     }
-    row.source.through_unix = 2100 * 60;
-    row.source.observation_cutoff = 2100 * 60;
-    for i in 1..16 {
+    row.source.through_unix = minutes * 60;
+    row.source.observation_cutoff = minutes * 60;
+    for i in 1..instruments {
         let mut next = input.instruments[0].clone();
         next.source.instrument_id += i;
         next.source.instrument.symbol.push_str(&i.to_string());
@@ -187,9 +197,9 @@ fn manual_dense_bitmap_matches_full_setups_and_original() {
     let mut spec = spec();
     spec.plan.base = super::super::tests::candidates()[12].params.clone();
     spec.max_trials = 1;
-    spec.options.to_unix = 2100 * 60 + 1;
+    spec.options.to_unix = minutes * 60 + 1;
     spec.profile.duration_seconds = (spec.options.to_unix - spec.options.from_unix) as u64;
-    spec.objective.observation_cutoff = Some(2100 * 60);
+    spec.objective.observation_cutoff = Some(minutes * 60);
     // The short price excursion before the flat tail must close every cell.
     spec.research.tp_levels = (1..=9).map(|i| f64::from(i) / 10.0).collect();
     spec.research.sl_levels = spec.research.tp_levels.clone();
@@ -212,6 +222,14 @@ fn manual_dense_bitmap_matches_full_setups_and_original() {
     };
     let mut limits = ResistanceStudyLimits::default();
     assert_eq!(limits.research.detector.max_output_bytes, 16 << 20);
+    if instruments == 1 {
+        assert_eq!(limits.research.detector.max_working_bytes, 128 << 20);
+        limits.research.max_matrix_updates = 22_740 * 82;
+        let best = finished(run(&limits).unwrap()).best.unwrap();
+        assert_eq!(best.matrix.len(), 81);
+        assert_eq!(best.original.unwrap().model_daily.iter().map(|d| d.row_count).sum::<u64>(), 22_740);
+        return;
+    }
     assert!(matches!(run(&limits), Err(ResistanceStudyError::Evaluation(
         ResistanceEvaluationError::ResourceLimit {
             resource: "matrix_updates", requested: 1_164_618, limit: 1_000_000,
