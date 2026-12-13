@@ -264,10 +264,18 @@ async fn private_native_manual_actual_caller_lifecycle_confirmed_progress_and_co
         // Actual caller handles Pause and same-ID Play with an exhausted active
         // budget. The immutable chunks are deliberately unreadable by name on
         // export: terminal cleanup can still cascade through their intact FK.
-        for cancel in [false,true] {
-        let(job,instruments,bounds)=actual_caller_fixture(&pool,if cancel{"native-actual-paused-stop"}else{"native-actual-pause"},&config,true).await;
+        for (owner, cancel, legacy) in [
+            ("native-actual-pause", false, false),
+            ("native-actual-old-budget", false, true),
+            ("native-actual-paused-stop", true, false),
+        ] {
+        let mut config = config.clone();
+        if legacy { config.manual_resistance_max_matrix_updates = None; }
+        let(job,instruments,bounds)=actual_caller_fixture(&pool,owner,&config,true).await;
+        assert_eq!(job.limits, Some(json!(config)));
         let scope=frozen::Scope{instruments:&instruments,bounds};
-        let mut prepared=prepare_admitted(&pool,&job,&config,scope,ResistanceStudyLimits::default(),&std::env::temp_dir(),Default::default(),"http://127.0.0.1:1","unused",&stop).await.unwrap();
+        let mut prepared=prepare_admitted(&pool,&job,&config,scope,config.manual_resistance_limits(),&std::env::temp_dir(),Default::default(),"http://127.0.0.1:1","unused",&stop).await.unwrap();
+        let deadline = prepared.spec.deadline_unix_ms;
         assert_eq!(prepared.before_packet(&pool,&job,&config.manual).await.unwrap(),BoundaryAction::Continue);
         assert!(matches!(prepared.run_packet(Arc::new(core::CancelToken::new()),watch::channel(Default::default()).0).await.unwrap(),PacketExit::CheckpointReady));
         assert_eq!(prepared.before_packet(&pool,&job,&config.manual).await.unwrap(),BoundaryAction::Continue);drop(prepared);
@@ -283,7 +291,17 @@ async fn private_native_manual_actual_caller_lifecycle_confirmed_progress_and_co
         }else {
             sqlx::query("update optimization_studies set manual_spent_ms=60000 where id=$1").bind(job.study.id).execute(&pool).await.unwrap();
             assert!(matches!(storage::control(&pool,&job.study.owner_id,job.study.id,revision+1,true).await.unwrap(),storage::Control::Changed(_)));
-            let resumed=storage::claim(&pool,None).await.unwrap().unwrap();assert_eq!(resumed.study.id,job.study.id);assert!(resumed.epoch>job.epoch);Some(resumed)
+            // A different server default must not replace the first claim's budget.
+            config.manual_resistance_max_matrix_updates = if legacy { Some(8_200_000) } else { None };
+            let resumed=storage::claim(&pool,Some(&json!(config))).await.unwrap().unwrap();
+            assert_eq!(resumed.study.id,job.study.id);
+            assert!(resumed.epoch>job.epoch);
+            assert_eq!(resumed.limits, job.limits);
+            let saved = super::super::config(&resumed, &config).unwrap();
+            let bound = bind_admitted(&pool, &resumed, &saved, scope, saved.manual_resistance_limits()).await.unwrap();
+            assert_eq!(bound.limits.research.max_matrix_updates, if legacy { 1_000_000 } else { 8_200_000 });
+            assert_eq!(bound.spec.deadline_unix_ms, deadline);
+            Some(resumed)
         };
         sqlx::raw_sql("alter table manual_frozen_chunks rename to held_manual_frozen_chunks").execute(&pool).await.unwrap();
         if let Some(resumed)=resumed {
