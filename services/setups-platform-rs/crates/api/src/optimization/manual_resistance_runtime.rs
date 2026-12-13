@@ -326,7 +326,7 @@ impl Prepared {
             std::time::Duration::from_secs(2),
             crate::resources::ComputeBudget::process().acquire_packet(
                 self.cpu_threads.min(self.archives.as_ref().map_or(1, |archives| {
-                    archives.reader_demand(&self.input, &self.spec.options, &self.spec.plan, &limits.research.detector)
+                    archives.reader_demand(&self.input, &self.spec.options, &limits.research.detector)
                 })),
                 limits.max_retained_bytes as u64 + limits.max_checkpoint_bytes as u64,
                 limits.research.detector.max_working_bytes as u64,

@@ -556,17 +556,9 @@ fn stream_output_bound(options: &ResistanceBatchOptions, cooldown: usize) -> (us
 
 impl ResistanceOperationArchives {
     pub fn reader_demand(&self, input: &ResistanceStudyInput, options: &ResistanceBatchOptions,
-        plan: &ResistanceBatchPlan, limits: &ResistanceBatchLimits) -> usize {
-        // A packet can include the baseline and search trials. Only rule out
-        // a second worker if even the sparsest allowed trial cannot fit.
-        let cooldown = plan.search.dimensions()
-            .filter(|(key, _)| *key == ResistanceCoordinate::CooldownMinutes)
-            .flat_map(|(_, values)| values.iter().filter_map(|v| v.as_u64()))
-            .fold(plan.base.cooldown_minutes as u64, u64::max);
-        let (slots, bytes) = stream_output_bound(options, cooldown as usize);
+        limits: &ResistanceBatchLimits) -> usize {
         let remaining = limits.max_output_bytes.saturating_sub(initial_output_bytes(input.instruments.len(), 1));
-        if slots.saturating_mul(2).saturating_add(64) <= limits.max_setups
-            && bytes <= remaining / 2
+        if limits.max_setups > 0 && remaining >= size_of::<ResistanceShortSetup>()
             && input.instruments.windows(2).any(|p| archive_pair(p, options)) {
             2
         } else {
@@ -917,8 +909,10 @@ fn evaluate_resistance_batch_with_output_budget_impl(
                           reader: Option<archive::FrameStream<'_>>,
                           mut counters: ResistanceBatchProgress,
                           mut output_bytes: usize,
+                          mut prefix: Option<std::sync::mpsc::Receiver<(usize, usize)>>,
                           mut accounting: Option<&mut OutputBudgetAccounting>,
                           progress: &mut dyn FnMut(ResistanceBatchProgress)| -> Result<_> {
+        let mut prior = (0, 0);
         let data = &input.instruments[source_index];
         let identity = &identities[source_index];
         let group = &groups[group_index];
@@ -1079,6 +1073,15 @@ fn evaluate_resistance_batch_with_output_budget_impl(
                             u64::from(emission.decision == ResistanceDecision::Unavailable);
                     }
                     if let Some(setup) = emission.setup.filter(|_| export) {
+                        // Only the first allocation needs the preceding stream's
+                        // exact prefix. Indicator work can overlap until then.
+                        if let Some(rx) = prefix.take() {
+                            prior = rx.recv().map_err(|_| ResistanceEvaluationError::Cancelled {
+                                core_steps: counters.core_steps,
+                            })?;
+                            (output_bytes, counters.setups) = prior;
+                            cancelled(cancel, counters.core_steps)?;
+                        }
                         if counters.setups >= limits.max_setups {
                             progress(counters);
                         }
@@ -1167,7 +1170,8 @@ fn evaluate_resistance_batch_with_output_budget_impl(
             feed.finish(cancel)?;
         }
         let sealed = stream.map(archive::FrameStream::finish).transpose()?.flatten();
-        Ok((members, counters, output_bytes, visit_peak, sealed))
+        counters.setups -= prior.1;
+        Ok((members, counters, output_bytes - prior.0, visit_peak, sealed))
     };
     let visits = input.instruments.len() * groups.len();
     let per_worker = working.saturating_add(limits.core.max_retained_bytes.saturating_mul(2));
@@ -1195,7 +1199,7 @@ fn evaluate_resistance_batch_with_output_budget_impl(
             lane.max_output_bytes = (limits.max_output_bytes - output_bytes) / width;
             let results = pool.install(|| (visit..visit + width).into_par_iter().map(|i| {
                 evaluate_visit(i / groups.len(), i % groups.len(), &lane, &mut None, None,
-                    ResistanceBatchProgress::default(), 0, None, &mut |_| {})
+                    ResistanceBatchProgress::default(), 0, None, None, &mut |_| {})
             }).collect::<Vec<_>>());
             let mut wave_peak = 0;
             for result in results {
@@ -1221,8 +1225,9 @@ fn evaluate_resistance_batch_with_output_budget_impl(
         if let Some(ResistanceBatchStorage::Archived(store)) = storage.as_mut()
             && store.reader_threads == 2 && groups.len() == 1 && candidates.len() == 1
             && visit + 1 < visits
-            && slots.saturating_mul(2).saturating_add(64) <= limits.max_setups - counters.setups
-            && bytes.saturating_mul(2) <= limits.max_output_bytes - output_bytes
+            && (matches!(reservation, SetupReservation::Manual)
+                || (slots.saturating_mul(2).saturating_add(64) <= limits.max_setups - counters.setups
+                    && bytes.saturating_mul(2) <= limits.max_output_bytes - output_bytes))
             && archive_pair(&input.instruments[visit..visit + 2], options)
         {
             let binding = |i: usize| setups_indicators::ResistanceArchiveBinding::new(
@@ -1252,23 +1257,25 @@ fn evaluate_resistance_batch_with_output_budget_impl(
                 let pair_peak = pair_working
                     .saturating_add(2 * first.core_bytes()).saturating_add(2 * second.core_bytes());
                 debug_assert!(pair_peak <= limits.max_working_bytes);
-                let mut lane = *limits;
-                lane.max_output_bytes = (limits.max_output_bytes - output_bytes) / 2;
-                let mut left = lane;
-                left.max_output_bytes += output_bytes;
                 let (left_result, right_result) = std::thread::scope(|scope| {
+                    let (send, receive) = std::sync::mpsc::sync_channel(1);
                     let (finished, done) = std::sync::mpsc::sync_channel::<()>(0);
                     let right = scope.spawn(|| {
                         let _finished = finished;
-                        evaluate_visit(visit + 1, 0, &lane, &mut None,
-                            Some(second), Default::default(), 0, Some(&mut right_account), &mut |_| {})
+                        evaluate_visit(visit + 1, 0, limits, &mut None,
+                            Some(second), Default::default(), 0, Some(receive), Some(&mut right_account), &mut |_| {})
                     });
                     let mut latest = counters;
-                    let result = evaluate_visit(visit, 0, &left, &mut None, Some(first),
-                        counters, output_bytes, accounting.as_deref_mut(), &mut |p| {
+                    let result = evaluate_visit(visit, 0, limits, &mut None, Some(first),
+                        counters, output_bytes, None, accounting.as_deref_mut(), &mut |p| {
                             latest = p;
                             progress(p);
                         });
+                    if let Ok((_, next, used, _, _)) = &result {
+                        // No receiver remains when the second stream had no signals.
+                        let _ = send.send((*used, next.setups));
+                    }
+                    drop(send);
                     wait_for_archive_worker(done, cancel, || progress(latest));
                     (result, right.join().expect("archive worker panicked"))
                 });
@@ -1276,6 +1283,15 @@ fn evaluate_resistance_batch_with_output_budget_impl(
             });
             if let Some((left_result, right_result, pair_peak)) = completed {
                     let (left_members, mut next, left_bytes, _, left_entry) = left_result?;
+                    if let Some(total) = accounting.as_deref_mut() {
+                        total.reserved_setup_slots += right_account.reserved_setup_slots;
+                        total.accepted_setup_heap_bytes += right_account.accepted_setup_heap_bytes;
+                        total.emitted_setups += right_account.emitted_setups;
+                        total.nonempty_vectors += right_account.nonempty_vectors;
+                        if let Some(failure) = right_account.failure {
+                            total.check(failure.resource, failure.stage, failure.requested as usize, limits.max_output_bytes);
+                        }
+                    }
                     let (right_members, delta, right_bytes, _, right_entry) = right_result?;
                     next.core_steps += delta.core_steps;
                     cancelled(cancel, next.core_steps)?;
@@ -1284,12 +1300,6 @@ fn evaluate_resistance_batch_with_output_budget_impl(
                     counters = next;
                     output_bytes = left_bytes + right_bytes;
                     peak = peak.max(pair_peak);
-                    if let Some(total) = accounting.as_deref_mut() {
-                        total.reserved_setup_slots += right_account.reserved_setup_slots;
-                        total.accepted_setup_heap_bytes += right_account.accepted_setup_heap_bytes;
-                        total.emitted_setups += right_account.emitted_setups;
-                        total.nonempty_vectors += right_account.nonempty_vectors;
-                    }
                     for (index, consumer, mut result) in left_members.into_iter().chain(right_members) {
                         result.next_open_at = consumer.next_open_at();
                         result.last_signal_at = consumer.last_signal_at();
@@ -1320,6 +1330,7 @@ fn evaluate_resistance_batch_with_output_budget_impl(
             None,
             counters,
             output_bytes,
+            None,
             accounting.as_deref_mut(),
             progress,
         )?;

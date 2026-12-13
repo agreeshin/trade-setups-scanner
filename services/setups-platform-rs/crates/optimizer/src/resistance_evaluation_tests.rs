@@ -160,9 +160,7 @@ fn manual_archive_pair_matches_serial_replay() {
     assert_eq!(store.stats().hits, 4);
     let mut opts = options(ResistanceBootstrap::IndependentReplay { emission_floor: 2820 });
     let demand = |input: &ResistanceStudyInput, opts: &ResistanceBatchOptions| {
-        let mut p = plan();
-        p.base.cooldown_minutes = 60;
-        store.reader_demand(input, opts, &p, &ResistanceBatchLimits::default())
+        store.reader_demand(input, opts, &ResistanceBatchLimits::default())
     };
     assert_eq!(demand(&input, &opts), 2);
     opts.to_unix = 10_487 * 60 + 1;
@@ -186,23 +184,12 @@ fn manual_packet_demand_checks_full_window_before_reserving_cpu() {
     input.instruments[0].source.through_unix = opts.to_unix - 60;
     input.instruments.resize(848, input.instruments[0].clone());
     let store = ResistanceOperationArchives::new(&std::env::temp_dir(), Default::default()).unwrap();
-    let mut p = plan();
-    p.search = Default::default();
-    let limits = ResistanceBatchLimits::default();
-    for (cooldown, expected) in [(0, 1), (5, 1), (15, 1), (60, 2)] {
-        p.base.cooldown_minutes = cooldown;
-        let (_, bytes) = stream_output_bound(&opts, cooldown as usize);
-        let required = initial_output_bytes(848, 1) + 2 * bytes;
-        assert_eq!(store.reader_demand(&input, &opts, &p, &limits), expected);
-        let mut exact = limits;
-        exact.max_output_bytes = required;
-        assert_eq!(store.reader_demand(&input, &opts, &p, &exact), 2);
-        exact.max_output_bytes -= 1;
-        assert_eq!(store.reader_demand(&input, &opts, &p, &exact), 1);
-    }
-    p.base.cooldown_minutes = 0;
-    p.search = serde_json::from_value(json!({"cooldownMinutes":[0,60]})).unwrap();
-    assert_eq!(store.reader_demand(&input, &opts, &p, &limits), 2);
+    let mut limits = ResistanceBatchLimits::default();
+    assert_eq!(store.reader_demand(&input, &opts, &limits), 2);
+    limits.max_output_bytes = initial_output_bytes(848, 1) + size_of::<ResistanceShortSetup>();
+    assert_eq!(store.reader_demand(&input, &opts, &limits), 2);
+    limits.max_output_bytes -= 1;
+    assert_eq!(store.reader_demand(&input, &opts, &limits), 1);
     store.close().unwrap();
 }
 
@@ -231,7 +218,8 @@ fn manual_full_window_asymmetric_signal_budget() {
         let mut params = plan.base.clone();
         params.cooldown_minutes = cooldown;
         let batch = [ResistanceBatchCandidate { id: "window".into(), params }];
-        let mut run = |max_output_bytes| {
+        let mut run = |threads, max_output_bytes| {
+            store.set_reader_threads(threads);
             let mut account = OutputBudgetAccounting::default();
             let result = evaluate_resistance_batch_with_output_budget_impl(
                 &input, &plan, &batch, &opts,
@@ -241,7 +229,7 @@ fn manual_full_window_asymmetric_signal_budget() {
             );
             (result, account)
         };
-        let (reference, account) = run(ResistanceBatchLimits::default().max_output_bytes);
+        let (reference, account) = run(1, ResistanceBatchLimits::default().max_output_bytes);
         let reference = reference.unwrap();
         let rows = &reference.candidates[0].instruments;
         assert!(rows[0].setups.len() > rows[1].setups.len());
@@ -250,12 +238,15 @@ fn manual_full_window_asymmetric_signal_budget() {
             + account.reserved_setup_slots * size_of::<ResistanceShortSetup>());
         eprintln!("cooldown={cooldown} counts={:?} fixed={} total={required}",
             rows.iter().map(|r| r.setups.len()).collect::<Vec<_>>(), account.fixed_overhead_bytes);
-        let exact = run(required).0.unwrap();
+        let exact = run(2, required).0.unwrap();
+        assert_eq!(exact.reserved_output_bytes, required);
         assert_eq!(exact.progress.core_steps, 0);
         assert_eq!(serde_json::to_vec(&reference.candidates).unwrap(), serde_json::to_vec(&exact.candidates).unwrap());
         let minimum = account.fixed_overhead_bytes + account.accepted_setup_heap_bytes
             + reference.progress.setups * size_of::<ResistanceShortSetup>();
-        assert!(matches!(run(minimum - 1).0, Err(ResistanceEvaluationError::ResourceLimit { resource: "output_bytes", .. })));
+        let (failed, diagnostics) = run(2, minimum - 1);
+        assert!(matches!(failed, Err(ResistanceEvaluationError::ResourceLimit { resource: "output_bytes", .. })));
+        assert!(diagnostics.failure.is_some());
         assert_eq!(store.stats().core_steps, 2 * end as u64);
     }
     store.close().unwrap();
@@ -323,7 +314,7 @@ fn manual_archive_pair_cancel_and_shared_step_limit() {
     let opts = options(ResistanceBootstrap::IndependentReplay { emission_floor: 2820 });
     for (budget, stop) in [(104, true), (103, false)] {
         let mut store = ResistanceOperationArchives::new(&std::env::temp_dir(), Default::default()).unwrap();
-        assert_eq!(store.reader_demand(&input, &opts, &plan(), &ResistanceBatchLimits::default()), 2);
+        assert_eq!(store.reader_demand(&input, &opts, &ResistanceBatchLimits::default()), 2);
         store.set_reader_threads(2);
         let cancel = CancelToken::new();
         let error = evaluate_resistance_batch_with_archives(
