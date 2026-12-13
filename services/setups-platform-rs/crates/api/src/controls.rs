@@ -14,23 +14,175 @@ use setups_db::push::{
     save_push_subscription, valid_push_endpoint, valid_push_subscription,
 };
 use setups_db::{DbError, settings_get, settings_set};
-use setups_domain::{
-    AlgorithmParams, SPIKE_ALGORITHM_ID, SPIKE_ALGORITHM_VERSION, SPIKE_DROP_ALGORITHM_ID,
-    SPIKE_DROP_ALGORITHM_VERSION, ResistanceShortParams, SpikeDropParams, SpikeParams,
-};
+use setups_domain::{ResistanceShortParams, parameter_metadata::{self, AdaptiveLivePath, AlgorithmIdentity, FixedLivePath, RESISTANCE_SHORT_IDENTITY, SPIKE_DROP_IDENTITY, SPIKE_IDENTITY, numeric_parameters}};
+#[cfg(test)]
+use setups_domain::{SPIKE_ALGORITHM_ID, SPIKE_ALGORITHM_VERSION, SPIKE_DROP_ALGORITHM_ID, SPIKE_DROP_ALGORITHM_VERSION, SpikeDropParams, SpikeParams, resistance::RESISTANCE_SHORT_ALGORITHM_VERSION};
 use setups_domain::resistance::{
-    RESISTANCE_SHORT_ALGORITHM_ID, RESISTANCE_SHORT_ALGORITHM_VERSION, resistance_short_fields,
+    RESISTANCE_SHORT_ALGORITHM_ID, resistance_short_fields,
 };
+use setups_optimizer::ManualNumericModule;
 use setups_mdclient::MarketDataClient;
 use sqlx::postgres::PgPool;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-pub const ALGORITHM_IDS: [&str; 3] = [
-    SPIKE_ALGORITHM_ID,
-    SPIKE_DROP_ALGORITHM_ID,
-    RESISTANCE_SHORT_ALGORITHM_ID,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ManualStudyFormat {
+    Numeric,
+    ResistanceV1,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum ContinuousAdapter {
+    Legacy,
+    Resistance,
+}
+
+struct AlgorithmRegistration {
+    identity: AlgorithmIdentity,
+    name: &'static str,
+    description: &'static str,
+    study_directions: &'static [setups_domain::RecommendationDirection],
+    manual_study: ManualStudyFormat,
+    numeric_module: Option<ManualNumericModule>,
+    replay: Option<crate::replay::ReplayAdapter>,
+    continuous: Option<ContinuousAdapter>,
+    actual_refresh: bool,
+    manual_executor: crate::optimization::manual_runtime::ManualExecutor,
+}
+
+const BOTH_STUDY_DIRECTIONS: &[setups_domain::RecommendationDirection] = &[
+    setups_domain::RecommendationDirection::Short,
+    setups_domain::RecommendationDirection::Long,
 ];
+
+const ALGORITHMS: &[AlgorithmRegistration] = &[
+    AlgorithmRegistration {
+        identity: SPIKE_IDENTITY,
+        name: "Всплеск цены и оборота",
+        study_directions: BOTH_STUDY_DIRECTIONS,
+        description: "Нейтральный WATCH: рост цены и оборот выше короткой или длинной базы. Общая конфигурация для истории и live.",
+        manual_study: ManualStudyFormat::Numeric,
+        numeric_module: Some(ManualNumericModule::SPIKE),
+        replay: Some(crate::replay::ReplayAdapter::Numeric),
+        continuous: Some(ContinuousAdapter::Legacy),
+        actual_refresh: true,
+        manual_executor: crate::optimization::manual_runtime::numeric,
+    },
+    AlgorithmRegistration {
+        identity: SPIKE_DROP_IDENTITY,
+        name: "Падение цены и всплеск оборота",
+        study_directions: BOTH_STUDY_DIRECTIONS,
+        description: "Нейтральный WATCH: падение цены и оборот выше короткой или длинной базы. Общая конфигурация для истории и live.",
+        manual_study: ManualStudyFormat::Numeric,
+        numeric_module: Some(ManualNumericModule::SPIKE_DROP),
+        replay: Some(crate::replay::ReplayAdapter::Numeric),
+        continuous: Some(ContinuousAdapter::Legacy),
+        actual_refresh: true,
+        manual_executor: crate::optimization::manual_runtime::numeric,
+    },
+    AlgorithmRegistration {
+        identity: RESISTANCE_SHORT_IDENTITY,
+        name: "Подход к сопротивлению",
+        study_directions: &[setups_domain::RecommendationDirection::Short],
+        description: "Причинный SHORT у сопротивления: канонические закрытые high/low/close, общий расчёт для истории и live.",
+        manual_study: ManualStudyFormat::ResistanceV1,
+        numeric_module: None,
+        replay: Some(crate::replay::ReplayAdapter::Resistance),
+        continuous: Some(ContinuousAdapter::Resistance),
+        actual_refresh: false,
+        manual_executor: crate::optimization::manual_runtime::resistance_executor,
+    },
+];
+
+fn algorithm_registration(id: &str) -> Option<&'static AlgorithmRegistration> {
+    #[cfg(test)]
+    static FIXTURES: &[AlgorithmRegistration] = &[AlgorithmRegistration {
+        identity: AlgorithmIdentity { algorithm_id: "manual-dispatch-fixture", version: SPIKE_ALGORITHM_VERSION },
+        name: "Manual dispatch fixture",
+        study_directions: BOTH_STUDY_DIRECTIONS,
+        description: "Exercises both runtime operations without a database",
+        manual_study: ManualStudyFormat::Numeric,
+        numeric_module: Some(ManualNumericModule {
+            parameters: setups_optimizer::ManualParameterContract {
+                algorithm_id: "manual-dispatch-fixture",
+                ..ManualNumericModule::SPIKE.parameters
+            },
+            prepare_detector: ManualNumericModule::SPIKE.prepare_detector,
+        }),
+        manual_executor: crate::optimization::manual_runtime::dispatch_fixture,
+        replay: None,
+        continuous: None,
+        actual_refresh: false,
+    }, AlgorithmRegistration {
+        identity: AlgorithmIdentity { algorithm_id: "manual-numeric-fixture", version: "1" },
+        name: "Manual numeric fixture",
+        study_directions: BOTH_STUDY_DIRECTIONS,
+        description: "Exercises the real numeric executor",
+        replay: None,
+        continuous: None,
+        actual_refresh: false,
+        manual_study: ManualStudyFormat::Numeric,
+        numeric_module: Some(ManualNumericModule {
+            parameters: setups_optimizer::ManualParameterContract {
+                algorithm_id: "manual-numeric-fixture",
+                algorithm_version: "1",
+                fields: || json!([{ "key":"lookback", "type":"integer", "min":1, "max":10 }]),
+                validate_candidate: |_| Ok(()),
+                max_warmup_minutes: |spec| Ok(spec.algorithm_params["lookback"].as_i64().unwrap()),
+            },
+            prepare_detector: |spec, params, _| {
+                let close = spec.from_unix;
+                Ok(setups_optimizer::PreparedDetector {
+                    warmup_minutes: params["lookback"].as_u64().unwrap() as usize,
+                    working_bytes: 256,
+                    create: Box::new(move || Ok(Box::new(move |bar: &setups_domain::DetectorBar| {
+                        Ok((setups_domain::PushStatus::Evaluated, (bar.open_time_unix + 60 == close).then(|| setups_optimizer::DetectorEvent {
+                            open_time_unix: bar.open_time_unix, close_time_unix: close, close_price: bar.close.clone(),
+                        })))
+                    }))),
+                })
+            },
+        }),
+        manual_executor: crate::optimization::manual_runtime::numeric,
+    }];
+    #[cfg(not(test))]
+    const FIXTURES: &[AlgorithmRegistration] = &[];
+    ALGORITHMS.iter().chain(FIXTURES).find(|registration| registration.identity.algorithm_id == id)
+}
+
+pub(crate) fn algorithm_version(id: &str) -> Option<&'static str> {
+    algorithm_registration(id).map(|registration| registration.identity.version)
+}
+
+pub(crate) fn replay_adapter(id: &str) -> Option<(AlgorithmIdentity, crate::replay::ReplayAdapter)> {
+    let registration = algorithm_registration(id)?;
+    Some((registration.identity, registration.replay?))
+}
+
+pub(crate) fn manual_study_format(id: &str) -> Option<ManualStudyFormat> {
+    algorithm_registration(id).map(|registration| registration.manual_study)
+}
+
+pub(crate) fn continuous_adapter(id: &str) -> Option<ContinuousAdapter> {
+    algorithm_registration(id)?.continuous
+}
+
+pub(crate) fn actual_refresh_supported(id: &str) -> Option<bool> {
+    algorithm_registration(id).map(|registration| registration.actual_refresh)
+}
+
+pub(crate) fn manual_executor(id: &str) -> Option<crate::optimization::manual_runtime::ManualExecutor> {
+    algorithm_registration(id).map(|registration| registration.manual_executor)
+}
+
+pub(crate) fn manual_numeric_module(id: &str) -> Option<&'static ManualNumericModule> {
+    algorithm_registration(id)?.numeric_module.as_ref()
+}
+
+pub(crate) fn algorithm_ids() -> impl Iterator<Item = &'static str> {
+    ALGORITHMS.iter().map(|registration| registration.identity.algorithm_id)
+}
 
 pub struct ControlsState {
     pub pool: PgPool,
@@ -72,11 +224,11 @@ pub fn optimization_descriptors(
 ) -> Option<std::collections::BTreeMap<String, setups_optimizer::ParameterDescriptor>> {
     use setups_optimizer::{ParameterDescriptor, ParameterKind};
     // Native boolean/TF-set fields use typed admission, never numeric descriptors.
-    if !matches!(id, SPIKE_ALGORITHM_ID | SPIKE_DROP_ALGORITHM_ID) {
+    if manual_study_format(id)? != ManualStudyFormat::Numeric {
         return None;
     }
     Some(
-        algorithm_fields(id)
+        (manual_numeric_module(id)?.parameters.fields)()
             .as_array()
             .expect("algorithm fields")
             .iter()
@@ -98,36 +250,15 @@ pub fn optimization_descriptors(
     )
 }
 
-fn algorithm_identity(id: &str) -> (&'static str, &'static str, &'static str) {
-    if id == RESISTANCE_SHORT_ALGORITHM_ID {
-        (
-            "Подход к сопротивлению",
-            RESISTANCE_SHORT_ALGORITHM_VERSION,
-            "Причинный SHORT у сопротивления: канонические закрытые high/low/close, общий расчёт для истории и live.",
-        )
-    } else if id == SPIKE_DROP_ALGORITHM_ID {
-        (
-            "Падение цены и всплеск оборота",
-            SPIKE_DROP_ALGORITHM_VERSION,
-            "Нейтральный WATCH: падение цены и оборот выше короткой или длинной базы. Общая конфигурация для истории и live.",
-        )
-    } else {
-        (
-            "Всплеск цены и оборота",
-            SPIKE_ALGORITHM_VERSION,
-            "Нейтральный WATCH: рост цены и оборот выше короткой или длинной базы. Общая конфигурация для истории и live.",
-        )
-    }
-}
-
 fn algorithm_dto(id: &str, stored: Option<Value>) -> Value {
-    let (name, version, description) = algorithm_identity(id);
+    let &AlgorithmRegistration { name, identity, description, study_directions, .. } =
+        algorithm_registration(id).expect("registered algorithm identity");
     let mut params = if id == RESISTANCE_SHORT_ALGORITHM_ID {
         serde_json::to_value(ResistanceShortParams::default()).expect("typed native defaults")
-    } else if id == SPIKE_DROP_ALGORITHM_ID {
-        serde_json::to_value(SpikeDropParams::default()).unwrap_or(Value::Null)
     } else {
-        serde_json::to_value(SpikeParams::default()).unwrap_or(Value::Null)
+        let registration = numeric_parameters(id)
+            .expect("registered numeric algorithm parameters");
+        serde_json::to_value((registration.defaults)()).expect("typed numeric defaults")
     };
     if let Some(stored_params) = stored.as_ref().and_then(|value| value.get("params")) {
         if id == RESISTANCE_SHORT_ALGORITHM_ID {
@@ -166,8 +297,9 @@ fn algorithm_dto(id: &str, stored: Option<Value>) -> Value {
         "id": id,
         "name": name,
         "externalName": external_name,
-        "version": version,
+        "version": identity.version,
         "description": description,
+        "studyDirections": study_directions,
         "params": params,
         "enabled": enabled,
         "fields": algorithm_fields(id),
@@ -175,11 +307,20 @@ fn algorithm_dto(id: &str, stored: Option<Value>) -> Value {
 }
 
 async fn get_algorithm(pool: &PgPool, id: &str) -> Result<Option<Value>, DbError> {
-    if !ALGORITHM_IDS.contains(&id) {
+    if algorithm_registration(id).is_none() {
         return Ok(None);
     }
     let stored = settings_get(pool, &format!("algorithm:{id}")).await?;
     Ok(Some(algorithm_dto(id, stored)))
+}
+
+fn catalog_live_support(id: &str) -> Value {
+    let registration = parameter_metadata::algorithm_registration(id);
+    // Executor support is independent of settings and permission to start live.
+    json!({
+        "fixed": registration.is_some_and(|entry| matches!(entry.fixed, FixedLivePath::Numeric { .. } | FixedLivePath::Native)),
+        "adaptive": registration.is_some_and(|entry| matches!(entry.adaptive, AdaptiveLivePath::Numeric | AdaptiveLivePath::Native)),
+    })
 }
 
 async fn list_algorithms(State(state): State<Arc<ControlsState>>, headers: HeaderMap) -> Response {
@@ -187,9 +328,12 @@ async fn list_algorithms(State(state): State<Arc<ControlsState>>, headers: Heade
         return response;
     }
     let mut algorithms: Vec<Value> = Vec::new();
-    for id in ALGORITHM_IDS {
+    for id in algorithm_ids() {
         match get_algorithm(&state.pool, id).await {
-            Ok(Some(algorithm)) => algorithms.push(algorithm),
+            Ok(Some(mut algorithm)) => {
+                algorithm["liveSupport"] = catalog_live_support(id);
+                algorithms.push(algorithm);
+            }
             Ok(None) => {}
             Err(_) => return internal_error(),
         }
@@ -202,7 +346,7 @@ async fn export_config(State(state): State<Arc<ControlsState>>, headers: HeaderM
         return response;
     }
     let mut algorithms_entries: Vec<Value> = Vec::new();
-    for id in ALGORITHM_IDS {
+    for id in algorithm_ids() {
         match get_algorithm(&state.pool, id).await {
             Ok(Some(value)) => algorithms_entries.push(json!({
                 "id": value["id"],
@@ -263,7 +407,7 @@ async fn update_algorithm(
     if let Err(response) = guard(&state, &headers, true) {
         return response;
     }
-    if !ALGORITHM_IDS.contains(&id.as_str()) {
+    if algorithm_registration(&id).is_none() {
         return error_response(StatusCode::NOT_FOUND, "unknown_algorithm");
     }
     let parsed: AlgorithmUpdateBody = match serde_json::from_str(&body) {
@@ -313,15 +457,8 @@ fn algorithm_update_value(id: &str, body: AlgorithmUpdateBody) -> Result<Value, 
             let params: ResistanceShortParams = serde_json::from_value(raw).map_err(|_| "invalid_body")?;
             serde_json::to_value(params).map_err(|_| "invalid_body")?
         } else {
-            let params = if id == SPIKE_DROP_ALGORITHM_ID {
-                AlgorithmParams::SpikeDrop(
-                    serde_json::from_value::<SpikeDropParams>(raw).map_err(|_| "invalid_body")?,
-                )
-            } else {
-                AlgorithmParams::Spike(
-                    serde_json::from_value::<SpikeParams>(raw).map_err(|_| "invalid_body")?,
-                )
-            };
+            let registration = numeric_parameters(id).expect("registered numeric algorithm parameters");
+            let params = (registration.decode)(raw).map_err(|_| "invalid_body")?;
             if let Some(error) = validate_algorithm_params(&params) {
                 return Err(error);
             }
@@ -1360,7 +1497,43 @@ mod tests {
     }
 
     #[test]
+    fn catalog_and_replay_use_domain_identities_in_existing_order() {
+        let expected = [SPIKE_IDENTITY, SPIKE_DROP_IDENTITY, RESISTANCE_SHORT_IDENTITY];
+        assert!(algorithm_ids().eq(expected.map(|identity| identity.algorithm_id)));
+        for identity in expected {
+            let id = identity.algorithm_id;
+            assert_eq!(algorithm_dto(id, None)["version"], identity.version);
+            assert_eq!(replay_adapter(id).map(|(identity, _)| identity), Some(identity));
+        }
+        assert!(replay_adapter("unknown-algorithm").is_none());
+        assert!(replay_adapter("manual-numeric-fixture").is_none());
+        assert_eq!(algorithm_version("manual-numeric-fixture"), Some("1"));
+    }
+
+    #[test]
+    fn catalog_declares_live_executor_support_independently_of_settings() {
+        for (id, default_enabled) in [
+            (SPIKE_ALGORITHM_ID, true),
+            (SPIKE_DROP_ALGORITHM_ID, true),
+            (RESISTANCE_SHORT_ALGORITHM_ID, false),
+        ] {
+            assert_eq!(catalog_live_support(id), json!({"fixed":true,"adaptive":true}));
+            assert_eq!(algorithm_dto(id, None)["enabled"], default_enabled);
+            assert_eq!(algorithm_dto(id, Some(json!({"enabled":false})))["enabled"], false);
+        }
+        assert_eq!(catalog_live_support("unknown"), json!({"fixed":false,"adaptive":false}));
+    }
+
+    #[test]
     fn algorithm_dto_merges_stored_params_and_respects_enabled() {
+        for (id, defaults) in [
+            (SPIKE_ALGORITHM_ID, json!(SpikeParams::default())),
+            (SPIKE_DROP_ALGORITHM_ID, json!(SpikeDropParams::default())),
+        ] {
+            let dto = algorithm_dto(id, None);
+            assert_eq!(dto["studyDirections"], json!(["short", "long"]));
+            assert_eq!(dto["params"], defaults);
+        }
         let stored = json!({ "params": { "priceGrowthPct": "20" }, "enabled": false });
         let dto = algorithm_dto(SPIKE_ALGORITHM_ID, Some(stored));
         assert_eq!(dto["params"]["priceGrowthPct"], json!("20"));
@@ -1372,6 +1545,7 @@ mod tests {
     #[test]
     fn native_controls_dto_uses_all_domain_fields_and_defaults() {
         let dto = algorithm_dto(RESISTANCE_SHORT_ALGORITHM_ID, None);
+        assert_eq!(dto["studyDirections"], json!(["short"]));
         assert_eq!(dto["id"], RESISTANCE_SHORT_ALGORITHM_ID);
         assert_eq!(dto["version"], RESISTANCE_SHORT_ALGORITHM_VERSION);
         assert_eq!(dto["params"], json!(ResistanceShortParams::default()));
@@ -1506,7 +1680,7 @@ mod tests {
 
     #[test]
     fn native_controls_do_not_enter_legacy_numeric_descriptors() {
-        assert!(ALGORITHM_IDS.contains(&RESISTANCE_SHORT_ALGORITHM_ID));
+        assert!(algorithm_ids().any(|id| id == RESISTANCE_SHORT_ALGORITHM_ID));
         assert!(optimization_descriptors(RESISTANCE_SHORT_ALGORITHM_ID).is_none());
         assert!(optimization_descriptors("unknown").is_none());
         let enable = serde_json::from_value(json!({"enabled":true})).unwrap();
@@ -1539,6 +1713,13 @@ mod tests {
             .uri(format!("/v1/algorithms/{RESISTANCE_SHORT_ALGORITHM_ID}"))
             .body(Body::from("{}")).unwrap()).await.unwrap();
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        let response = app.clone().oneshot(Request::builder().method("PUT")
+            .uri(format!("/v1/algorithms/{RESISTANCE_SHORT_ALGORITHM_ID}"))
+            .header("x-api-key","native-controls-test").header("content-type","application/json")
+            .body(Body::from(json!({"enabled":true}).to_string())).unwrap()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = axum::body::to_bytes(response.into_body(), 4096).await.unwrap();
+        assert_eq!(serde_json::from_slice::<Value>(&body).unwrap()["error"], "native_live_unavailable");
         let response = app.oneshot(Request::builder().method("PUT")
             .uri(format!("/v1/algorithms/{RESISTANCE_SHORT_ALGORITHM_ID}"))
             .header("x-api-key","native-controls-test").header("content-type","application/json")
@@ -1598,14 +1779,24 @@ mod tests {
 
     #[test]
     fn parameter_save_does_not_overwrite_external_name() {
-        let body = serde_json::from_value(json!({
-            "params": SpikeDropParams::default(), "enabled": false,
-        }))
-        .unwrap();
-        let value = algorithm_update_value(SPIKE_DROP_ALGORITHM_ID, body).unwrap();
-        assert!(value.get("externalName").is_none());
-        assert_eq!(value["enabled"], json!(false));
-        assert_eq!(value["params"], json!(SpikeDropParams::default()));
+        for (id, defaults) in [
+            (SPIKE_ALGORITHM_ID, json!(SpikeParams::default())),
+            (SPIKE_DROP_ALGORITHM_ID, json!(SpikeDropParams::default())),
+        ] {
+            let body = serde_json::from_value(json!({"params": defaults, "enabled": false})).unwrap();
+            let value = algorithm_update_value(id, body).unwrap();
+            assert_eq!(value, json!({"params": defaults, "enabled": false}));
+
+            let mut raw = defaults;
+            raw["windowMinutes"] = json!("invalid");
+            let body = serde_json::from_value(json!({"params": raw})).unwrap();
+            assert_eq!(algorithm_update_value(id, body), Err("invalid_body"));
+
+            raw["windowMinutes"] = json!(5);
+            raw["volumeMultiplier"] = json!("0");
+            let body = serde_json::from_value(json!({"params": raw})).unwrap();
+            assert_eq!(algorithm_update_value(id, body), Err("Порог вне допустимого диапазона"));
+        }
         let empty = serde_json::from_value(json!({})).unwrap();
         assert_eq!(
             algorithm_update_value(SPIKE_ALGORITHM_ID, empty),

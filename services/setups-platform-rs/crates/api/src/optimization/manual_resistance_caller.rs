@@ -87,7 +87,7 @@ async fn run(pool:&PgPool,job:&Job,endpoint:Option<(&str,&str)>,fallback:&Optimi
         }.await;
         if result.as_ref().is_err_and(|e:&JobError|e.code=="persistence_unconfirmed") {
             available.store(false,Ordering::SeqCst);
-            tokio::select!{_=stop.cancelled()=>return,_=tokio::time::sleep(Duration::from_millis(500))=>{}}
+            if !wait_for_storage_retry(stop).await {return;}
             continue;
         }
         break result;
@@ -112,22 +112,17 @@ where W:FnMut()->F,F:std::future::Future<Output=Result<(),JobError>> {
     // Drop all scientific owners before publication. Keep exactly this typed
     // projection/events through ACK retries; never call orchestration/project
     // again, update its elapsed clock, reacquire input or choose another pair.
-    let mut shutdown_deadline=None;
-    loop {
-        if stop.is_cancelled(){shutdown_deadline.get_or_insert_with(||tokio::time::Instant::now()+Duration::from_secs(2));}
-        if shutdown_deadline.is_some_and(|at|tokio::time::Instant::now()>=at){return;}
-        match write().await {
-            Ok(())=>{
-                if projection.status=="completed" && projection.archive.is_some() {
-                    super::initialize_presentation(pool,&job.study.owner_id,job.study.id).await;
-                }
-                available.store(true,Ordering::SeqCst);return;
-            },
-            Err(error) if error.message.contains("execution epoch lost")=>return,
-            Err(error) if error.code=="persistence_unconfirmed"=>{available.store(false,Ordering::SeqCst);},
-            Err(error)=>{fail(pool,job,error,stop,available).await;return;},
-        }
-        tokio::time::sleep(Duration::from_millis(500)).await;
+    let failure = write_terminal(pool, job, stop, available, (), |()| {
+        let pending = write();
+        async move { ((), match pending.await {
+            Ok(())=>TerminalStep::Committed { status: projection.status, has_archive: projection.archive.is_some() },
+            Err(error) if error.message.contains("execution epoch lost")=>TerminalStep::Fenced,
+            Err(error) if error.code=="persistence_unconfirmed"=>TerminalStep::Retry,
+            Err(error)=>TerminalStep::Failed(error),
+        }) }
+    }).await;
+    if let Some(error) = failure {
+        fail(pool,job,error,stop,available).await;
     }
 }
 
@@ -248,6 +243,21 @@ mod tests {
         let mut progress=job.study.progress.clone();progress["evaluatedCandidates"]=json!(1);
         assert!(before_input(&job,TerminationReason::Cancelled,progress).is_err());
         assert!(before_input(&job,TerminationReason::SpaceExhausted,job.study.progress.clone()).is_err());
+    }
+
+    #[tokio::test]
+    async fn manual_registry_dispatches_fixture_execute_and_stop() {
+        let pool=sqlx::postgres::PgPoolOptions::new().connect_lazy_with(sqlx::postgres::PgConnectOptions::new());
+        pool.close().await;
+        let stop=CancellationToken::new();
+        let available=AtomicBool::new(false);
+        let config=OptimizationConfig::default();
+        let mut job=job();
+        job.study.spec["algorithmId"]=json!("manual-dispatch-fixture");
+        super::super::execute(&pool,job.clone(),"fixture-url","fixture-key",&config,&stop,&available).await;
+        assert!(available.load(Ordering::SeqCst));
+        super::super::settle_stop(&pool,job,&config,&stop,&available).await;
+        assert!(!available.load(Ordering::SeqCst));
     }
 
     #[tokio::test]

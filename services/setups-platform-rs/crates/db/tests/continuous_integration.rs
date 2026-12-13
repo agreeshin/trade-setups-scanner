@@ -400,13 +400,21 @@ async fn n8_migration_preserves_six_incumbents_17_to_22_and_all_durable_links() 
             sqlx::query_scalar("select jsonb_build_object('slots',(select jsonb_agg(to_jsonb(s) order by id) from continuous_slots s),'generations',(select jsonb_agg(to_jsonb(g) order by id) from continuous_generations g),'cursors',(select jsonb_agg(to_jsonb(c) order by slot_id,instrument_key) from adaptive_live_checkpoints c),'signals',(select jsonb_agg(to_jsonb(l) order by id) from live_setups l),'outbox',(select jsonb_agg(to_jsonb(o) order by id) from adaptive_notification_outbox o))")
                 .fetch_one(pool).await.unwrap()
         }
-        let before=snapshot(&pool).await;
+        let mut expected = snapshot(&pool).await;
+        // 0025 adds a nullable outcome without backfilling historical signals.
+        let signals = expected["signals"].as_array_mut().unwrap();
+        assert_eq!(signals.len(), 6);
+        for signal in signals {
+            assert!(signal.get("trade_outcome").is_none());
+            signal["trade_outcome"] = Value::Null;
+        }
         setups_db::migrate::ensure_migrations(&pool).await.unwrap();
-        assert_eq!(snapshot(&pool).await,before,"migration must not rewrite any incumbent data");
+        assert_eq!(snapshot(&pool).await,expected,"migration must not rewrite any incumbent data");
         assert_eq!(sqlx::query_scalar::<_,Vec<i64>>("select array_agg(accepted_generation_id order by accepted_generation_id) from adaptive_profiles").fetch_one(&pool).await.unwrap(),vec![17,18,19,20,21,22]);
-        assert_eq!(sqlx::query_scalar::<_,i64>("select count(*) from adaptive_profiles where desired_running and control_revision=7").fetch_one(&pool).await.unwrap(),6);
+        assert_eq!(sqlx::query_scalar::<_,i64>("select count(*) from adaptive_profiles p join continuous_slots s using(id,owner_id,algorithm_id,min_setups_per_day) where p.desired_running and p.control_revision=7 and p.accepted_generation_id=s.active_generation_id").fetch_one(&pool).await.unwrap(),6);
         assert_eq!(sqlx::query_scalar::<_,i64>("select count(*) from adaptive_notification_outbox o join adaptive_live_controls p on p.id=o.slot_id where p.desired_running and p.config_revision=o.config_revision").fetch_one(&pool).await.unwrap(),6);
-        setups_db::migrate::ensure_migrations(&pool).await.unwrap();assert_eq!(snapshot(&pool).await,before);
+        assert!(setups_db::migrate::ensure_migrations(&pool).await.unwrap().starts_with("0 applied,"));
+        assert_eq!(snapshot(&pool).await,expected);
         assert_eq!(db::profiles::limits(&pool,OWNER).await.unwrap(),db::profiles::ProfileLimits{total_profiles:50,running_profiles:30});
     }).await;
 }
@@ -664,6 +672,161 @@ async fn n8_independent_lifecycle_research_stop_new_id_profile_play_grants_and_f
     }).await;
 }
 
+async fn handoff(pool: &PgPool, slot: i64) -> i64 {
+    let generation = generation(pool, OWNER, ALGORITHM, slot, "completed").await;
+    let study = study(pool, OWNER, ALGORITHM, "completed", Some(generation), Some(slot)).await;
+    sqlx::query("update continuous_generations set accepted=true,study_id=$2,result=$3 where id=$1").bind(generation).bind(study)
+        .bind(json!({"meanExpectancy":0.2,"selectedCell":{"tpPct":14,"slPct":4},"best":{"params":SpikeParams::default(),"analytics":{"clusterEnabled":true,"clusterGapMinutes":480}}})).execute(pool).await.unwrap();
+    sqlx::query("insert into adaptive_profile_handoffs(generation_id,owner_id,slot_id) values($1,'admin',$2)")
+        .bind(generation).bind(slot).execute(pool).await.unwrap();
+    generation
+}
+
+#[tokio::test]
+#[ignore = "requires isolated TEST_DATABASE_URL ending in _test"]
+async fn profile_list_projects_active_metrics_before_newer_candidate_for_each_family() {
+    use setups_domain::resistance::RESISTANCE_SHORT_ALGORITHM_ID as NATIVE;
+    isolated(|pool| async move {
+        setups_db::migrate::ensure_migrations(&pool).await.unwrap();
+        for id in [ALGORITHM, OTHER_ALGORITHM, NATIVE] {
+            let slot = configured(&pool, OWNER, id).await;
+            let active = generation(&pool, OWNER, id, slot, "completed").await;
+            let candidate = generation(&pool, OWNER, id, slot, "completed").await;
+            let old_cell = json!({"tpPct":14,"slPct":4});
+            let new_cell = json!({"tpPct":8,"slPct":2});
+            for (g, mean, cell) in [(active, 0.21, &old_cell), (candidate, 0.35, &new_cell)] {
+                let result = if id == NATIVE {
+                    json!({"format":"resistance-continuous-v1","analytics":{"winner":{
+                        "mean_score":mean,"recommendation":cell}}})
+                } else {
+                    json!({"meanExpectancy":mean,"selectedCell":cell})
+                };
+                sqlx::query("update continuous_generations set accepted=true,result=$2 where id=$1")
+                    .bind(g).bind(result).execute(&pool).await.unwrap();
+            }
+            // Read-only projection fixture: no native permission or activation command.
+            sqlx::query("insert into adaptive_profiles(id,owner_id,algorithm_id,min_setups_per_day,accepted_generation_id) select id,owner_id,algorithm_id,min_setups_per_day,$2 from continuous_slots where id=$1")
+                .bind(slot).bind(candidate).execute(&pool).await.unwrap();
+            sqlx::query("update continuous_slots set pending_generation_id=$2,pending_status='warming',mean_expectancy=0.11 where id=$1")
+                .bind(slot).bind(candidate).execute(&pool).await.unwrap();
+            let list = || db::profiles::list(&pool, OWNER, Some(id), 0, 1);
+            let before = list().await.unwrap();
+            let row = &before["profiles"][0];
+            assert_eq!(row["acceptedGenerationId"], candidate);
+            assert_eq!(row["activeGenerationId"], Value::Null);
+            assert_eq!(row["meanExpectancy"], 0.35, "{id}");
+            assert_eq!(row["selectedCell"], new_cell, "{id}");
+
+            sqlx::query("update continuous_slots set active_generation_id=$2 where id=$1")
+                .bind(slot).bind(active).execute(&pool).await.unwrap();
+            let during = list().await.unwrap();
+            let row = &during["profiles"][0];
+            assert_eq!(row["activeGenerationId"], active);
+            assert_eq!(row["pendingGenerationId"], candidate);
+            assert_eq!(row["meanExpectancy"], 0.21, "{id}");
+            assert_eq!(row["selectedCell"], old_cell, "{id}");
+            if id == NATIVE {
+                assert_eq!(row["adaptiveEnabled"], false);
+            } else {
+                sqlx::query("update continuous_generations set result=result-'meanExpectancy' where id=$1")
+                    .bind(active).execute(&pool).await.unwrap();
+                let legacy = list().await.unwrap();
+                assert_eq!(legacy["profiles"][0]["meanExpectancy"], 0.11, "{id}");
+                assert_eq!(legacy["profiles"][0]["selectedCell"], old_cell);
+            }
+        }
+    }).await;
+}
+
+#[tokio::test]
+#[ignore = "requires isolated TEST_DATABASE_URL ending in _test"]
+async fn first_profile_handoff_and_replacement_preserve_stop_for_each_family() {
+    use db::profiles::{self, CommandOutcome, ProfileCommand};
+    use setups_domain::resistance::RESISTANCE_SHORT_ALGORITHM_ID as NATIVE;
+    isolated(|pool| async move {
+        setups_db::migrate::ensure_migrations(&pool).await.unwrap();
+        for id in [ALGORITHM, OTHER_ALGORITHM, NATIVE] {
+            let slot = configured(&pool, OWNER, id).await;
+            for first in [true, false] {
+                let g = generation(&pool, OWNER, id, slot, "completed").await;
+                let study = study(&pool, OWNER, id, "completed", Some(g), Some(slot)).await;
+                // Supply the committed handoff directly without running a worker.
+                let result = if id == NATIVE {
+                    json!({"format":"resistance-continuous-v1","analytics":{"winner":{"mean_score":0.21}}})
+                } else {
+                    json!({"meanExpectancy":0.21})
+                };
+                sqlx::query("update continuous_generations set accepted=true,study_id=$2,result=$3 where id=$1")
+                    .bind(g).bind(study).bind(result).execute(&pool).await.unwrap();
+                sqlx::query("insert into adaptive_profile_handoffs(generation_id,owner_id,slot_id) values($1,$2,$3)")
+                    .bind(g).bind(OWNER).bind(slot).execute(&pool).await.unwrap();
+                assert_eq!(profiles::accept_handoffs(&pool, OWNER).await.unwrap(), 1);
+                assert_eq!(profiles::accept_handoffs(&pool, OWNER).await.unwrap(), 0);
+                let page = profiles::list(&pool, OWNER, Some(id), 0, 1).await.unwrap();
+                assert_eq!(page["total"], 1);
+                let p = &page["profiles"][0];
+                assert_eq!(p["id"], slot);
+                assert_eq!(p["acceptedGenerationId"], g);
+                assert_eq!(p["studyId"], study);
+                assert_eq!(p["adaptiveEnabled"], id != NATIVE);
+                assert_eq!(p["desiredRunning"], first);
+                assert_eq!(p["pendingGenerationId"], json!(first.then_some(g)));
+                assert_eq!(p["activeGenerationId"], Value::Null);
+                assert_eq!(p["pendingAttempts"], 0);
+                assert_eq!(p["controlRevision"], if first { 1 } else { 2 });
+                assert_eq!(p["status"], if first { "warming" } else { "stopped" });
+                assert!(sqlx::query_scalar::<_, bool>("select native_activation is null from adaptive_profiles where id=$1")
+                    .bind(slot).fetch_one(&pool).await.unwrap());
+                if first {
+                    let stop = ProfileCommand {
+                        expected_revision: 1,
+                        expected_generation_id: g,
+                        request_id: format!("handoff-stop-profile-{slot}"),
+                    };
+                    let CommandOutcome::Applied(receipt) = profiles::command(&pool, OWNER, slot, false, &stop).await.unwrap() else {
+                        panic!("Stop rejected for {id}");
+                    };
+                    assert_eq!(receipt.get("nativeActivation").is_some(), id == NATIVE);
+                    if id == NATIVE {
+                        assert_eq!(receipt["nativeActivation"]["kind"], "stop");
+                    }
+                    profiles::acknowledge_stops(&pool, OWNER).await.unwrap();
+                    assert!(matches!(profiles::command(&pool, OWNER, slot, false, &stop).await.unwrap(),
+                        CommandOutcome::Applied(replay) if replay == receipt));
+                    continue;
+                }
+                let play = ProfileCommand {
+                    expected_revision: 2,
+                    expected_generation_id: g,
+                    request_id: format!("handoff-play-profile-{slot}"),
+                };
+                if id == NATIVE {
+                    assert!(matches!(profiles::command(&pool, OWNER, slot, true, &play).await.unwrap(),
+                        CommandOutcome::Conflict("native_activation_authority_cut_closed")));
+                    assert_eq!(profiles::list(&pool, OWNER, Some(id), 0, 1).await.unwrap(), page);
+                    continue;
+                }
+                sqlx::query("update continuous_generations set live_init_attempts=3,live_init_attempt_limit=3,live_init_status='exhausted' where id=$1")
+                    .bind(g).execute(&pool).await.unwrap();
+                let CommandOutcome::Applied(receipt) = profiles::command(&pool, OWNER, slot, true, &play).await.unwrap() else {
+                    panic!("Play rejected for {id}");
+                };
+                assert_eq!(receipt["grantedAttempts"], 3);
+                assert!(receipt.get("nativeActivation").is_none());
+                let resumed = profiles::list(&pool, OWNER, Some(id), 0, 1).await.unwrap();
+                let p = &resumed["profiles"][0];
+                assert_eq!(p["controlRevision"], 3);
+                assert_eq!(p["pendingGenerationId"], g);
+                assert_eq!(p["pendingAttempts"], 3);
+                assert_eq!(p["attemptLimit"], 6);
+                assert!(matches!(profiles::command(&pool, OWNER, slot, true, &play).await.unwrap(),
+                    CommandOutcome::Applied(replay) if replay == receipt));
+                assert_eq!(profiles::list(&pool, OWNER, Some(id), 0, 1).await.unwrap(), resumed);
+            }
+        }
+    }).await;
+}
+
 #[tokio::test]
 #[ignore = "requires isolated TEST_DATABASE_URL ending in _test"]
 async fn n8_handoff_negative_outcomes_sticky_stop_ordering_and_configured_limits() {
@@ -672,13 +835,6 @@ async fn n8_handoff_negative_outcomes_sticky_stop_ordering_and_configured_limits
         setups_db::migrate::ensure_migrations(&pool).await.unwrap();
         profiles::configure_default_limits(&pool,ProfileLimits{total_profiles:2,running_profiles:1}).await.unwrap();
         let active=accepted(&pool).await;
-        async fn handoff(pool:&PgPool,slot:i64)->i64 {
-            let generation=generation(pool,OWNER,ALGORITHM,slot,"completed").await;
-            let study=study(pool,OWNER,ALGORITHM,"completed",Some(generation),Some(slot)).await;
-            sqlx::query("update continuous_generations set accepted=true,study_id=$2,result=$3 where id=$1").bind(generation).bind(study)
-                .bind(json!({"meanExpectancy":0.2,"selectedCell":{"tpPct":14,"slPct":4},"best":{"params":SpikeParams::default(),"analytics":{"clusterEnabled":true,"clusterGapMinutes":480}}})).execute(pool).await.unwrap();
-            sqlx::query("insert into adaptive_profile_handoffs(generation_id,owner_id,slot_id) values($1,'admin',$2)").bind(generation).bind(slot).execute(pool).await.unwrap();generation
-        }
         let old=handoff(&pool,active.slot_id).await;let latest=handoff(&pool,active.slot_id).await;
         assert_eq!(profiles::accept_handoffs(&pool,OWNER).await.unwrap(),2);
         assert_eq!(profiles::detail(&pool,OWNER,active.slot_id).await.unwrap().unwrap()["acceptedGenerationId"],latest);
@@ -1003,48 +1159,105 @@ async fn telegram_fixed_independent_enqueue_raw_bytes_fences_capacity_expiry_and
     }).await;
 }
 
+fn profile_write(active: &db::ActiveAdaptiveSlot, open: i64) -> db::AdaptiveSetupWrite {
+    let mut row = adaptive_write(open);
+    row.recommendation["ownerId"] = json!(active.owner_id);
+    row.recommendation["slotId"] = json!(active.slot_id);
+    row.recommendation["generationId"] = json!(active.generation_id);
+    row.recommendation["studyId"] = json!(active.study_id);
+    row
+}
+
 #[tokio::test]
 #[ignore = "requires isolated TEST_DATABASE_URL ending in _test"]
-async fn telegram_adaptive_atomic_checkpoint_promotion_stop_and_confirmed_cleanup_preserve_publication()
- {
+async fn telegram_adaptive_atomic_checkpoint_promotion_stop_and_blocked_cleanup_preserve_publication() {
     isolated(|pool|async move {
         use setups_db::telegram as tg;
+        use db::profiles::{self, CommandOutcome, ProfileCommand};
         setups_db::migrate::ensure_migrations(&pool).await.unwrap();tg::set_config(&pool,0,true,"https://relay.example").await.unwrap();
         let fixture=purge_fixture(&pool).await;
         let rows=tg::claim(&pool,"tg",2).await.unwrap();assert_eq!(rows.len(),2,"both fixed and adaptive new writes registered independently");
         let adaptive=rows.iter().find(|job|job.slot_id.is_some()).unwrap();
-        let output:Value=sqlx::query_scalar("select jsonb_build_object('id',id,'params',params,'details',details,'close_time',close_time,'external_name',external_name) from live_setups where id::bigint=$1").bind(fixture.signal).fetch_one(&pool).await.unwrap();
-        assert!(!tg::permitted(&pool,"tg",adaptive).await.unwrap(),"Stop blocks delivery");
-        let preview=db::cleanup::preview(&pool,OWNER).await.unwrap();assert!(!preview.eligible,"active Telegram lease must block research purge");
-        assert!(tg::finish(&pool,"tg",adaptive,tg::TelegramOutcome::Retry {delay_seconds:1,reason:tg::TelegramReason::new("stopped","Stopped")}).await.unwrap());
-        let preview=db::cleanup::preview(&pool,OWNER).await.unwrap();assert!(preview.eligible);
-        assert!(matches!(db::cleanup::purge(&pool,OWNER,&preview.fingerprint).await.unwrap(),db::cleanup::Outcome::Deleted(_)));
-        assert_eq!(sqlx::query_scalar::<_,Value>("select jsonb_build_object('id',id,'params',params,'details',details,'close_time',close_time,'external_name',external_name) from live_setups where id::bigint=$1").bind(fixture.signal).fetch_one(&pool).await.unwrap(),output);
+        let fixed=rows.iter().find(|job|job.slot_id.is_none()).unwrap();
+        let active = &fixture.active;
+        assert_eq!(adaptive.setup_id, fixture.signal);
+        assert_eq!(adaptive.payload["recommendation"]["studyId"], active.study_id);
+        let publication = "select to_jsonb(l)-'telegram_delivery_status'-'telegram_delivery_error'-'telegram_delivery_updated_at' from live_setups l where id::bigint=$1";
+        let output:Value=sqlx::query_scalar(publication).bind(fixture.signal).fetch_one(&pool).await.unwrap();
+        assert!(tg::permitted(&pool,"tg",adaptive).await.unwrap(),"research Stop leaves live delivery enabled");
+        let stop = ProfileCommand {
+            expected_revision: active.config_revision,
+            expected_generation_id: active.generation_id,
+            request_id: "telegram-stop-profile".into(),
+        };
+        assert!(matches!(profiles::command(&pool, OWNER, active.slot_id, false, &stop).await.unwrap(), CommandOutcome::Applied(_)));
+        assert!(!tg::permitted(&pool,"tg",adaptive).await.unwrap(),"profile Stop blocks delivery");
+        assert!(!db::cleanup::preview(&pool, OWNER).await.unwrap().eligible, "no purge during an active delivery lease");
+        assert!(tg::finish(&pool,"tg",adaptive,tg::TelegramOutcome::Disabled {reason:tg::TelegramReason::new("stopped","Stopped")}).await.unwrap());
+        profiles::acknowledge_stops(&pool, OWNER).await.unwrap();
+        let preview=db::cleanup::preview(&pool,OWNER).await.unwrap();
+        assert!(!preview.eligible && preview.blockers.iter().any(|b| b == "accepted_profile_references"));
+        assert!(matches!(db::cleanup::purge(&pool,OWNER,&preview.fingerprint).await.unwrap(),db::cleanup::Outcome::Blocked(_)));
+        assert_eq!(sqlx::query_scalar::<_,Value>(publication).bind(fixture.signal).fetch_one(&pool).await.unwrap(),output);
         assert_eq!(sqlx::query_scalar::<_,String>("select telegram_delivery_status from live_setups where id::bigint=$1").bind(fixture.signal).fetch_one(&pool).await.unwrap(),"disabled");
-        assert_eq!(sqlx::query_scalar::<_,i64>("select pending_jobs from telegram_delivery_budget").fetch_one(&pool).await.unwrap(),1,"fixed Telegram job survives adaptive cleanup");
+        assert!(tg::permitted(&pool,"tg",fixed).await.unwrap());
+        assert_eq!(sqlx::query_scalar::<_,i64>("select pending_jobs from telegram_delivery_budget").fetch_one(&pool).await.unwrap(),1,"only the fixed Telegram job remains");
     }).await;
 }
 
 #[tokio::test]
 #[ignore = "requires isolated TEST_DATABASE_URL ending in _test"]
-async fn telegram_pre_promotion_source_remains_deliverable_but_nonpass_and_stop_block() {
+async fn telegram_pre_promotion_source_remains_deliverable_after_promotion_and_nonpass() {
     isolated(|pool|async move {
         use setups_db::telegram as tg;
+        use db::live::*;
         setups_db::migrate::ensure_migrations(&pool).await.unwrap();tg::set_config(&pool,0,true,"https://relay.example").await.unwrap();
         let active=accepted(&pool).await;let now=chrono::Utc::now().timestamp().div_euclid(60)*60;
-        let saved=db::commit_adaptive_scan_cas(&pool,&active,INSTRUMENT,None,&promotion_state(active.generation_id,now),&[adaptive_write(now-60)]).await.unwrap();assert_eq!(saved.inserted.len(),1);
+        let state = promotion_state(active.generation_id, now);
+        let missing = db::commit_adaptive_scan_cas(&pool,&active,INSTRUMENT,None,&state,&[adaptive_write(now-60)]).await.unwrap_err();
+        assert!(matches!(missing, setups_db::DbError::Json(code) if code == "study_presentation_missing_study"));
+        let saved=db::commit_adaptive_scan_cas(&pool,&active,INSTRUMENT,None,&state,&[profile_write(&active, now-60)]).await.unwrap();assert_eq!(saved.inserted.len(),1);
         let new=tg::claim(&pool,"new",1).await.unwrap().remove(0);assert!(tg::permitted(&pool,"new",&new).await.unwrap());
-        let counts="select jsonb_build_array((select count(*) from live_setups),(select count(*) from adaptive_live_checkpoints),(select count(*) from adaptive_notification_outbox),(select pending_jobs from telegram_delivery_budget),(select pending_bytes from telegram_delivery_budget))";
-        let before:Value=sqlx::query_scalar(counts).fetch_one(&pool).await.unwrap();
-        sqlx::raw_sql("create function telegram_fault() returns trigger language plpgsql as $$ begin raise exception 'injected Telegram failure after checkpoint/setup'; end $$;create trigger zz_telegram_fault before insert on telegram_delivery_outbox for each row execute function telegram_fault()").execute(&pool).await.unwrap();
-        let mut second=adaptive_write(now-60);second.symbol="ETHUSDT".into();
-        assert!(db::commit_adaptive_scan_cas(&pool,&active,"bybit/linear/ETHUSDT",None,&promotion_state(active.generation_id,now),&[second]).await.is_err());
-        assert_eq!(sqlx::query_scalar::<_,Value>(counts).fetch_one(&pool).await.unwrap(),before,"checkpoint/setup and both queues roll back atomically");
+        assert_eq!(new.setup_id, saved.inserted[0].id);
+        assert_eq!(new.generation_id, Some(active.generation_id));
+        assert_eq!(new.payload["recommendation"]["studyId"], active.study_id);
+        assert_eq!(new.payload["studyPresentation"], setups_db::study_presentation::unavailable("study_presentation_unavailable"));
+        let telegram="select jsonb_build_array((select jsonb_agg(to_jsonb(o) order by id) from telegram_delivery_outbox o),(select to_jsonb(b) from telegram_delivery_budget b))";
+        let before:Value=sqlx::query_scalar(telegram).fetch_one(&pool).await.unwrap();
+        let batch = adaptive_batch_state(&pool).await;
+        sqlx::raw_sql("create function telegram_fault() returns trigger language plpgsql as $$ begin raise exception 'injected Telegram enqueue failure'; end $$;create trigger zz_telegram_fault before insert on telegram_delivery_outbox for each row execute function telegram_fault()").execute(&pool).await.unwrap();
+        let mut second=profile_write(&active, now-60);second.symbol="ETHUSDT".into();
+        let error = db::commit_adaptive_scan_cas(&pool,&active,"bybit/linear/ETHUSDT",None,&state,&[second]).await.unwrap_err();
+        assert!(error.to_string().contains("injected Telegram enqueue failure"), "{error}");
+        assert_eq!(adaptive_batch_state(&pool).await, batch, "checkpoint, setup and Web Push roll back");
+        assert_eq!(sqlx::query_scalar::<_,Value>(telegram).fetch_one(&pool).await.unwrap(),before,"Telegram queue and budget roll back");
         sqlx::raw_sql("drop trigger zz_telegram_fault on telegram_delivery_outbox;drop function telegram_fault()").execute(&pool).await.unwrap();
-        let replacement=generation(&pool,OWNER,ALGORITHM,active.slot_id,"completed").await;
-        sqlx::query("update continuous_slots set active_generation_id=$2 where id=$1").bind(active.slot_id).bind(replacement).execute(&pool).await.unwrap();
+        let replacement = handoff(&pool, active.slot_id).await;
+        assert_eq!(db::profiles::accept_handoffs(&pool, OWNER).await.unwrap(), 1);
+        let pending = pending_adaptive_slots(&pool, OWNER).await.unwrap().remove(0);
+        assert_ne!(pending.profile.study_id, active.study_id);
+        let fence = claim_pending_warmup_at(&pool, &pending, "telegram-promotion", now).await.unwrap().unwrap();
+        assert!(report_warmup(&pool,&fence,"ready",Some(now),None).await.unwrap());
+        let expected = [CheckpointExpectation {
+            instrument_key: INSTRUMENT.into(),
+            checkpoint: db::get_adaptive_checkpoint(&pool, active.slot_id, INSTRUMENT).await.unwrap(),
+        }];
+        let initial = [InitialAdaptiveCheckpoint {
+            instrument_key: INSTRUMENT.into(),
+            state: promotion_state(replacement, now),
+        }];
+        assert!(promote_pending(&pool,&fence,Some(active.generation_id),&expected,now,&initial).await.unwrap());
         assert!(tg::permitted(&pool,"new",&new).await.unwrap(),"pre-normal-promotion committed work remains deliverable");
-        sqlx::query("update continuous_slots set active_generation_id=null where id=$1").bind(active.slot_id).execute(&pool).await.unwrap();assert!(!tg::permitted(&pool,"new",&new).await.unwrap(),"nonpass disables delivery");
+        let lease = scheduler::claim_owner(&pool, "telegram-nonpass").await.unwrap().unwrap();
+        let nonpass = scheduler::prepare_next(&pool, &lease).await.unwrap().unwrap();
+        assert_eq!(nonpass.slot_id, active.slot_id);
+        scheduler::finish_search(&pool, &nonpass, &json!({"progress":{}}), true).await.unwrap();
+        let result = json!({"best":{},"meanExpectancy":0.01,"reason":"quality_gate_nonpass"});
+        assert!(scheduler::finalize(&pool, &nonpass, &result, false, None, None).await.unwrap());
+        assert_eq!(db::profiles::accept_handoffs(&pool, OWNER).await.unwrap(), 0);
+        assert_eq!(db::active_adaptive_slots(&pool, OWNER).await.unwrap()[0].generation_id, replacement);
+        assert!(tg::permitted(&pool,"new",&new).await.unwrap());
+        assert_eq!(sqlx::query_scalar::<_,Value>(telegram).fetch_one(&pool).await.unwrap(),before,"promotion and nonpass must not rewrite the original delivery");
     }).await;
 }
 
@@ -1178,7 +1391,7 @@ async fn purge_fixture(pool: &PgPool) -> PurgeFixture {
         INSTRUMENT,
         None,
         &promotion_state(active.generation_id, now),
-        &[adaptive_write(now - 60)],
+        &[profile_write(&active, now - 60)],
     )
     .await
     .unwrap()
@@ -1401,18 +1614,31 @@ async fn history_purge_nonpass_archives_exact_effective_analytics_once_without_l
 
 #[tokio::test]
 #[ignore = "requires isolated TEST_DATABASE_URL ending in _test with CREATEDB"]
-async fn migration_preserves_fixed_manual_history_and_separates_active_lanes() {
+async fn migration_preserves_fixed_manual_history_and_manual_fifo_during_continuous() {
     isolated(|pool| async move {
         let fixed = fixed_setup(&pool, CUTOFF-60).await;
         let manual: i64 = sqlx::query_scalar("insert into optimization_studies(algorithm_id,spec,progress) values($1,$2,$3) returning id")
             .bind(ALGORITHM).bind(json!({"legacy":"spec untouched"})).bind(json!({"phase":"queued","bestScore":null}))
             .fetch_one(&pool).await.unwrap();
-        let fixed_before: Value = sqlx::query_scalar("select to_jsonb(s) from live_setups s where id=$1")
+        let mut fixed_before: Value = sqlx::query_scalar("select to_jsonb(s) from live_setups s where id=$1")
             .bind(fixed).fetch_one(&pool).await.unwrap();
-        let manual_before: Value = sqlx::query_scalar("select to_jsonb(s) from optimization_studies s where id=$1")
+        let mut manual_before: Value = sqlx::query_scalar("select to_jsonb(s) from optimization_studies s where id=$1")
             .bind(manual).fetch_one(&pool).await.unwrap();
+        // Only the additive defaults may differ from the original rows. This is
+        // the sole study when 0031 assigns the first durable FIFO position.
+        fixed_before["trade_outcome"] = Value::Null;
+        manual_before["execution_started_at"] = Value::Null;
+        manual_before["manual_format_version"] = Value::Null;
+        manual_before["manual_control_revision"] = json!(1);
+        manual_before["manual_queue_sequence"] = json!(1);
+        manual_before["manual_execution_epoch"] = json!(0);
+        manual_before["manual_execution_reserved"] = json!(false);
+        manual_before["manual_spent_ms"] = json!(0);
+        manual_before["manual_segment_started_at"] = Value::Null;
+        manual_before["manual_limits"] = Value::Null;
+        manual_before["manual_idempotency_key"] = Value::Null;
         setups_db::migrate::ensure_migrations(&pool).await.unwrap();
-        assert_eq!(setups_db::migrate::ensure_migrations(&pool).await.unwrap(), "0 applied, 13 up to date");
+        assert!(setups_db::migrate::ensure_migrations(&pool).await.unwrap().starts_with("0 applied,"));
         let fixed_after: Value = sqlx::query_scalar("select to_jsonb(s)-array['adaptive_slot_id','adaptive_generation_id','recommendation','external_name','notification_delivery_status','notification_delivery_error','notification_delivery_updated_at','telegram_delivery_status','telegram_delivery_error','telegram_delivery_updated_at','adaptive_generation_archive','expectancy_artifact_id'] from live_setups s where id=$1")
             .bind(fixed).fetch_one(&pool).await.unwrap();
         let manual_after: Value = sqlx::query_scalar("select to_jsonb(s)-array['origin','owner_id','continuous_generation_id','continuous_slot_id'] from optimization_studies s where id=$1")
@@ -1428,7 +1654,13 @@ async fn migration_preserves_fixed_manual_history_and_separates_active_lanes() {
         assert_eq!(optimization::get(&pool, continuous).await.unwrap().unwrap().origin, "continuous");
         assert_eq!(sqlx::query_scalar::<_,i64>("select count(*) from optimization_studies where status in ('queued','running')")
             .fetch_one(&pool).await.unwrap(), 2);
-        assert!(matches!(optimization::create(&pool, ALGORITHM, &spec(ALGORITHM), &json!({})).await.unwrap(), optimization::Admission::Busy(id) if id==manual));
+        let optimization::Admission::Created(next) = optimization::create(&pool, ALGORITHM, &spec(ALGORITHM), &json!({})).await.unwrap() else {
+            panic!("a running continuous chain must allow manual queueing");
+        };
+        assert!(optimization::manual::claim(&pool, None).await.unwrap().is_none());
+        let queued: Vec<i64> = sqlx::query_scalar("select id from optimization_studies where owner_id=$1 and origin='manual' and status='queued' order by manual_queue_sequence")
+            .bind(OWNER).fetch_all(&pool).await.unwrap();
+        assert_eq!(queued, vec![manual, next.id]);
         let error = sqlx::query("insert into continuous_slots(owner_id,algorithm_id,min_setups_per_day) values($1,$2,-1)")
             .bind(OWNER).bind(ALGORITHM).execute(&pool).await.unwrap_err();
         assert_eq!(error.as_database_error().unwrap().code().as_deref(), Some("23514"));
@@ -1439,6 +1671,54 @@ async fn migration_preserves_fixed_manual_history_and_separates_active_lanes() {
             .bind(OWNER).bind(ALGORITHM).bind(slot).bind(CUTOFF as f64).bind(CUTOFF+60)
             .execute(&pool).await.unwrap_err();
         assert_eq!(error.as_database_error().unwrap().code().as_deref(), Some("23514"));
+    }).await;
+}
+
+#[tokio::test]
+#[ignore = "requires isolated TEST_DATABASE_URL ending in _test with CREATEDB"]
+async fn live_permissions_are_independent_and_preserve_profile_choices() {
+    use db::profiles::{self, PermissionOutcome};
+    use setups_domain::resistance::RESISTANCE_SHORT_ALGORITHM_ID as NATIVE;
+    isolated(|pool| async move {
+        setups_db::migrate::ensure_migrations(&pool).await.unwrap();
+        let algorithms = [ALGORITHM, OTHER_ALGORITHM, NATIVE];
+        for id in algorithms {
+            let slot = configured(&pool, OWNER, id).await;
+            let g = generation(&pool, OWNER, id, slot, "completed").await;
+            sqlx::query("update continuous_generations set accepted=true where id=$1")
+                .bind(g).execute(&pool).await.unwrap();
+            sqlx::query("insert into adaptive_profiles(id,owner_id,algorithm_id,min_setups_per_day,accepted_generation_id,desired_running) select id,owner_id,algorithm_id,min_setups_per_day,$2,$3 from continuous_slots where id=$1")
+                .bind(slot).bind(g).bind(id != OTHER_ALGORITHM).execute(&pool).await.unwrap();
+        }
+        // Simulate an existing grant without opening native activation.
+        sqlx::query("update adaptive_live_permissions set enabled=true where owner_id=$1 and algorithm_id=$2")
+            .bind(OWNER).bind(NATIVE).execute(&pool).await.unwrap();
+        assert!(profiles::permission(&pool, OWNER, NATIVE).await.unwrap());
+        let before = maintenance_live_snapshot(&pool).await;
+        assert_eq!(before["profiles"].as_array().unwrap().len(), 3);
+        for (id, enabled, expected) in [
+            (NATIVE, false, [true, true, false]),
+            (ALGORITHM, false, [false, true, false]),
+            (NATIVE, true, [false, true, false]),
+            (OTHER_ALGORITHM, false, [false, false, false]),
+            (ALGORITHM, true, [true, false, false]),
+            (OTHER_ALGORITHM, true, [true, true, false]),
+        ] {
+            let outcome = profiles::set_permission(&pool, OWNER, id, enabled).await.unwrap();
+            if id == NATIVE && enabled {
+                assert!(matches!(outcome, PermissionOutcome::Conflict("native_activation_authority_cut_closed")));
+            } else {
+                assert!(matches!(outcome, PermissionOutcome::Saved));
+            }
+            for (algorithm, allowed) in algorithms.into_iter().zip(expected) {
+                assert_eq!(profiles::permission(&pool, OWNER, algorithm).await.unwrap(), allowed, "{algorithm}");
+                let process = db::get(&pool, OWNER, algorithm).await.unwrap().unwrap();
+                assert_eq!(process.config["adaptiveEnabled"], allowed, "{algorithm}");
+            }
+            let after = maintenance_live_snapshot(&pool).await;
+            assert_eq!(after["profiles"], before["profiles"]);
+            assert_eq!(after["generations"], before["generations"]);
+        }
     }).await;
 }
 
@@ -2084,6 +2364,166 @@ async fn pending_fixture(
 
 #[tokio::test]
 #[ignore = "requires isolated TEST_DATABASE_URL ending in _test with CREATEDB"]
+async fn spike_drop_warmup_uses_winning_window_and_reuses_saved_boundaries() {
+    use db::live::{claim_pending_warmup_at, pending_adaptive_slots, release_pending_warmup};
+    use setups_domain::SpikeDropParams;
+    isolated(|pool| async move {
+        setups_db::migrate::ensure_migrations(&pool).await.unwrap();
+        let slot = configured(&pool, OWNER, OTHER_ALGORITHM).await;
+        setups_db::settings_set(&pool, "live", &json!({"enabled":true})).await.unwrap();
+        let id = generation(&pool, OWNER, OTHER_ALGORITHM, slot, "completed").await;
+        let study = study(&pool, OWNER, OTHER_ALGORITHM, "completed", Some(id), Some(slot)).await;
+        let mut baseline = spec(OTHER_ALGORITHM);
+        baseline["algorithmParams"] = json!(SpikeDropParams::default());
+        let winner = SpikeDropParams {
+            baseline_long_days: 14,
+            window_minutes: 15,
+            cooldown_minutes: 90,
+            ..Default::default()
+        };
+        let result = json!({"meanExpectancy":0.21,"selectedCell":{"tpPct":14,"slPct":4},
+            "best":{"params":winner,"analytics":{"clusterEnabled":false,"clusterGapMinutes":480}}});
+        sqlx::query("update continuous_generations set accepted=true,study_id=$2,spec=$3,result=$4 where id=$1")
+            .bind(id).bind(study).bind(baseline).bind(result).execute(&pool).await.unwrap();
+        sqlx::query("insert into adaptive_profile_handoffs(generation_id,owner_id,slot_id) values($1,$2,$3)")
+            .bind(id).bind(OWNER).bind(slot).execute(&pool).await.unwrap();
+        assert_eq!(db::profiles::accept_handoffs(&pool, OWNER).await.unwrap(), 1);
+        let expected = db::live::LiveInitialization {
+            version: 1,
+            anchor_close_unix: CUTOFF,
+            detector_from_open_unix: CUTOFF - 14 * 86400 - (15 + 90 + 1) * 60,
+            emit_from_close_unix: CUTOFF + 60,
+        };
+        for anchor in [CUTOFF, CUTOFF + 86400] {
+            let pending = pending_adaptive_slots(&pool, OWNER).await.unwrap().remove(0);
+            assert_eq!(pending.profile.live_initialization.as_ref(), (anchor != CUTOFF).then_some(&expected));
+            let lease = claim_pending_warmup_at(&pool, &pending, "drop", anchor).await.unwrap().unwrap();
+            assert_eq!(lease.initialization, expected);
+            assert_eq!(lease.attempt, 1);
+            assert!(release_pending_warmup(&pool, &lease).await.unwrap());
+        }
+        let pending = pending_adaptive_slots(&pool, OWNER).await.unwrap().remove(0);
+        let lease = claim_pending_warmup_at(&pool, &pending, "drop", CUTOFF).await.unwrap().unwrap();
+        let frontier = CUTOFF + 600;
+        assert!(db::live::report_warmup(&pool, &lease, "ready", Some(frontier), None).await.unwrap());
+        let absent = db::live::CheckpointExpectation { instrument_key: INSTRUMENT.into(), checkpoint: None };
+        let initial = db::live::InitialAdaptiveCheckpoint {
+            instrument_key: INSTRUMENT.into(), state: promotion_state(id, frontier),
+        };
+        assert!(db::live::promote_pending(&pool, &lease, None, &[absent], frontier, &[initial]).await.unwrap());
+        let active = db::active_adaptive_slots(&pool, OWNER).await.unwrap().remove(0);
+        assert_eq!(active.live_initialization, Some(expected));
+        assert_eq!(active.live_readiness[0].publication_floor_close_unix, frontier);
+        let projection: (i64, f64, Value) = sqlx::query_as("select live_watermark,mean_expectancy,selected_cell from continuous_slots where id=$1")
+            .bind(slot).fetch_one(&pool).await.unwrap();
+        assert_eq!(projection, (frontier, 0.21, json!({"tpPct":14,"slPct":4})));
+    }).await;
+}
+
+#[tokio::test]
+#[ignore = "requires isolated TEST_DATABASE_URL ending in _test with CREATEDB"]
+async fn adaptive_projections_separate_native_before_pending_limit_and_keep_unknown_visible() {
+    use db::live::{claim_pending_warmup_at, pending_adaptive_slots};
+    use setups_domain::resistance::RESISTANCE_SHORT_ALGORITHM_ID as NATIVE;
+    const UNKNOWN: &str = "unregistered-live-fixture";
+    isolated(|pool| async move {
+        setups_db::migrate::ensure_migrations(&pool).await.unwrap();
+        let spike = accepted(&pool).await;
+        let mut expected = vec![(ALGORITHM, spike.slot_id, spike.generation_id)];
+        for id in [NATIVE, UNKNOWN, OTHER_ALGORITHM] {
+            let slot = configured(&pool, OWNER, id).await;
+            let generation = generation(&pool, OWNER, id, slot, "completed").await;
+            let study = study(&pool, OWNER, id, "completed", Some(generation), Some(slot)).await;
+            let mut result = spike.result.clone();
+            if id == NATIVE {
+                // Simulate an already enabled typed row, not a new live admission.
+                sqlx::query("update adaptive_live_permissions set enabled=true where owner_id=$1 and algorithm_id=$2")
+                    .bind(OWNER).bind(id).execute(&pool).await.unwrap();
+                result = json!({"format":"resistance-continuous-v1"});
+            } else {
+                if id == OTHER_ALGORITHM {
+                    result["best"]["params"] = json!(setups_domain::SpikeDropParams::default());
+                }
+                expected.push((id, slot, generation));
+            }
+            sqlx::query("update continuous_generations set accepted=true,study_id=$2,result=$3 where id=$1")
+                .bind(generation).bind(study).bind(result).execute(&pool).await.unwrap();
+            sqlx::query("update continuous_slots set active_generation_id=$2,mean_expectancy=0.21 where id=$1")
+                .bind(slot).bind(generation).execute(&pool).await.unwrap();
+            sqlx::query("insert into adaptive_profiles(id,owner_id,algorithm_id,min_setups_per_day,accepted_generation_id) select id,owner_id,algorithm_id,min_setups_per_day,$2 from continuous_slots where id=$1")
+                .bind(slot).bind(generation).execute(&pool).await.unwrap();
+        }
+        let active = db::active_adaptive_slots(&pool, OWNER).await.unwrap();
+        let key = |p: &db::ActiveAdaptiveSlot| (p.algorithm_id.clone(), p.slot_id, p.generation_id);
+        assert_eq!(active.iter().map(key).collect::<Vec<_>>(), expected.iter().map(|&(id,s,g)| (id.to_owned(),s,g)).collect::<Vec<_>>());
+        sqlx::query("update continuous_slots set pending_generation_id=active_generation_id,active_generation_id=null,pending_status='warming' where owner_id=$1")
+            .bind(OWNER).execute(&pool).await.unwrap();
+        let pending = pending_adaptive_slots(&pool, OWNER).await.unwrap();
+        assert_eq!(pending.iter().map(|p| key(&p.profile)).collect::<Vec<_>>(), active.iter().map(key).collect::<Vec<_>>());
+        assert!(claim_pending_warmup_at(&pool, &pending[1], "unknown", CUTOFF).await.unwrap().is_none());
+
+        // Fill the numeric roster to 256, with the native row before the last slot.
+        for frequency in 5..=258 {
+            let slot = sqlx::query_scalar("insert into continuous_slots(owner_id,algorithm_id,min_setups_per_day) values($1,$2,$3) returning id")
+                .bind(OWNER).bind(ALGORITHM).bind(frequency).fetch_one(&pool).await.unwrap();
+            let generation = handoff(&pool, slot).await;
+            sqlx::query("insert into adaptive_profiles(id,owner_id,algorithm_id,min_setups_per_day,accepted_generation_id) select id,owner_id,algorithm_id,min_setups_per_day,$2 from continuous_slots where id=$1")
+                .bind(slot).bind(generation).execute(&pool).await.unwrap();
+            sqlx::query("update continuous_slots set pending_generation_id=$2,pending_status='warming' where id=$1")
+                .bind(slot).bind(generation).execute(&pool).await.unwrap();
+            if frequency == 257 {
+                let full = pending_adaptive_slots(&pool, OWNER).await.unwrap();
+                assert_eq!(full.len(), 256);
+                assert_eq!(full.last().unwrap().profile.slot_id, slot);
+            }
+        }
+        assert!(matches!(pending_adaptive_slots(&pool, OWNER).await,
+            Err(setups_db::DbError::Json(message)) if message == "pending live slot admission exceeds 256 profiles"));
+    }).await;
+}
+
+#[tokio::test]
+#[ignore = "requires isolated TEST_DATABASE_URL ending in _test with CREATEDB"]
+async fn unsupported_warmup_identity_skips_fresh_and_saved_attempts_without_blocking_next_slot() {
+    use db::live::{claim_pending_warmup_at, pending_adaptive_slots, release_pending_warmup};
+    isolated(|pool| async move {
+        setups_db::migrate::ensure_migrations(&pool).await.unwrap();
+        let active = accepted(&pool).await;
+        let first = handoff(&pool, active.slot_id).await;
+        let other: i64 = sqlx::query_scalar("insert into continuous_slots(owner_id,algorithm_id,min_setups_per_day) values($1,$2,8) returning id")
+            .bind(OWNER).bind(ALGORITHM).fetch_one(&pool).await.unwrap();
+        let second = handoff(&pool, other).await;
+        assert_eq!(db::profiles::accept_handoffs(&pool, OWNER).await.unwrap(), 2);
+
+        for saved in [false, true] {
+            if saved {
+                let pending = pending_adaptive_slots(&pool, OWNER).await.unwrap();
+                let lease = claim_pending_warmup_at(&pool, &pending[0], "seed", CUTOFF).await.unwrap().unwrap();
+                assert!(release_pending_warmup(&pool, &lease).await.unwrap());
+            }
+            let mut unsupported = spec(ALGORITHM);
+            unsupported["algorithmVersion"] = json!("unsupported");
+            for bad in [unsupported, spec(OTHER_ALGORITHM)] {
+                sqlx::query("update continuous_generations set spec=$2 where id=$1")
+                    .bind(first).bind(bad).execute(&pool).await.unwrap();
+                let pending = pending_adaptive_slots(&pool, OWNER).await.unwrap();
+                assert_eq!(pending[0].profile.generation_id, first);
+                assert_eq!(pending[0].profile.live_initialization.is_some(), saved);
+                let before = readmission_snapshot(&pool).await;
+                assert!(claim_pending_warmup_at(&pool, &pending[0], "skip", CUTOFF + 60).await.unwrap().is_none());
+                assert_eq!(readmission_snapshot(&pool).await, before, "no attempt, initialization or lane change");
+                let lease = claim_pending_warmup_at(&pool, &pending[1], "next", CUTOFF + 60).await.unwrap().unwrap();
+                assert_eq!((lease.generation_id, lease.attempt), (second, 1));
+                assert!(release_pending_warmup(&pool, &lease).await.unwrap());
+            }
+            sqlx::query("update continuous_generations set spec=$2 where id=$1")
+                .bind(first).bind(spec(ALGORITHM)).execute(&pool).await.unwrap();
+        }
+    }).await;
+}
+
+#[tokio::test]
+#[ignore = "requires isolated TEST_DATABASE_URL ending in _test with CREATEDB"]
 async fn independent_heartbeat_survives_slow_tick_owner_row_locks_and_saturated_data_pool() {
     use db::live::*;
     isolated(|pool|async move {
@@ -2351,7 +2791,7 @@ async fn independent_initialization_retries_keep_anchor_bound_attempts_and_recov
         let first=claim_pending_warmup_at(&pool,&pending,"first",CUTOFF).await.unwrap().unwrap();
         assert_eq!(first.attempt,1);
         assert_eq!(first.initialization.anchor_close_unix,CUTOFF);
-        assert!(first.initialization.detector_from_open_unix<CUTOFF-30*86400);
+        assert_eq!(first.initialization.detector_from_open_unix, CUTOFF - 30 * 86400 - (5 + 480 + 1) * 60);
         assert_eq!(first.initialization.emit_from_close_unix,CUTOFF+60);
         let remaining=first.attempt_deadline_unix-chrono::Utc::now().timestamp();
         assert!((21590..=21601).contains(&remaining),"default must cover full cold universe, not a lease TTL");
@@ -2560,14 +3000,11 @@ async fn live_readmission_guards_stale_controls_pending_lane_and_slot_scoped_aut
         assert!(matches!(db::readmission::grant(&pool,"foreign",ALGORITHM,old.slot_id,&request).await.unwrap(),db::readmission::LiveReadmissionOutcome::NotFound));
         let mut stale=request.clone();stale.expected_config_revision+=1;
         assert!(matches!(db::readmission::grant(&pool,OWNER,ALGORITHM,old.slot_id,&stale).await.unwrap(),db::readmission::LiveReadmissionOutcome::Conflict(_)));
-        for (disable,restore) in [
-            ("update continuous_processes set desired_running=false","update continuous_processes set desired_running=true"),
-            ("update continuous_processes set config_revision=config_revision+1","update continuous_processes set config_revision=config_revision-1"),
-            ("update continuous_processes set config=jsonb_set(config,'{adaptiveEnabled}','false')","update continuous_processes set config=jsonb_set(config,'{adaptiveEnabled}','true')"),
-            ("update continuous_slots set enabled=false","update continuous_slots set enabled=true"),
-            ("update settings set value='{}' where key='live'","update settings set value='{\"enabled\":true}' where key='live'"),
+        for (disable,restore,reason) in [
+            ("update adaptive_live_permissions set enabled=false","update adaptive_live_permissions set enabled=true","live_readmission_stale_process"),
+            ("update settings set value='{}' where key='live'","update settings set value='{\"enabled\":true}' where key='live'","live_readmission_disabled"),
         ] {sqlx::query(disable).execute(&pool).await.unwrap();let before=readmission_snapshot(&pool).await;
-            assert!(matches!(db::readmission::grant(&pool,OWNER,ALGORITHM,old.slot_id,&request).await.unwrap(),db::readmission::LiveReadmissionOutcome::Conflict(_)));
+            assert!(matches!(db::readmission::grant(&pool,OWNER,ALGORITHM,old.slot_id,&request).await.unwrap(),db::readmission::LiveReadmissionOutcome::Conflict(code) if code == reason));
             assert_eq!(readmission_snapshot(&pool).await,before);sqlx::query(restore).execute(&pool).await.unwrap();}
         sqlx::query("update continuous_slots set pending_generation_id=$2 where id=$1").bind(old.slot_id).bind(old.generation_id).execute(&pool).await.unwrap();
         assert!(matches!(db::readmission::grant(&pool,OWNER,ALGORITHM,old.slot_id,&request).await.unwrap(),db::readmission::LiveReadmissionOutcome::Conflict("live_readmission_pending_conflict")));
@@ -2575,48 +3012,105 @@ async fn live_readmission_guards_stale_controls_pending_lane_and_slot_scoped_aut
         sqlx::query("update adaptive_live_warmup_lane set slot_id=$1,generation_id=$2,lease_owner='competing-worker',lease_until=clock_timestamp()+interval '30 seconds'").bind(old.slot_id).bind(old.generation_id).execute(&pool).await.unwrap();
         assert!(matches!(db::readmission::grant(&pool,OWNER,ALGORITHM,old.slot_id,&request).await.unwrap(),db::readmission::LiveReadmissionOutcome::Conflict("live_readmission_lane_busy")));
         sqlx::query("update adaptive_live_warmup_lane set slot_id=null,generation_id=null,lease_owner=null,lease_until=null").execute(&pool).await.unwrap();
-        for accepted in [Some(true),Some(false),None] {
-            let newer=generation(&pool,OWNER,ALGORITHM,old.slot_id,"completed").await;
-            sqlx::query("update continuous_generations set accepted=$2 where id=$1").bind(newer).bind(accepted).execute(&pool).await.unwrap();
-            assert!(matches!(db::readmission::grant(&pool,OWNER,ALGORITHM,old.slot_id,&request).await.unwrap(),db::readmission::LiveReadmissionOutcome::Conflict("live_readmission_superseded")));
-            sqlx::query("delete from continuous_generations where id=$1").bind(newer).execute(&pool).await.unwrap();
-        }
         sqlx::query("update continuous_generations set live_init_status='superseded' where id=$1").bind(id).execute(&pool).await.unwrap();
         assert!(matches!(db::readmission::grant(&pool,OWNER,ALGORITHM,old.slot_id,&request).await.unwrap(),db::readmission::LiveReadmissionOutcome::Conflict("live_readmission_ineligible")));
         sqlx::query("update continuous_generations set live_init_status='exhausted' where id=$1").bind(id).execute(&pool).await.unwrap();
+        // Research Stop and removal from the research queue do not revoke the live profile.
+        assert!(db::stop(&pool,OWNER,ALGORITHM).await.unwrap());
+        let owner=scheduler::claim_owner(&pool,"readmission-cleanup").await.unwrap().unwrap();
+        scheduler::drain_stops(&pool,&owner).await.unwrap();
+        scheduler::release(&pool,&owner).await.unwrap();
+        let mut next=config(ALGORITHM);next["minSetupsPerDay"]=json!([8]);
+        assert!(db::configure(&pool,OWNER,ALGORITHM,&next,&[8.0]).await.unwrap());
+        assert!(!sqlx::query_scalar::<_,bool>("select enabled from continuous_slots where id=$1").bind(old.slot_id).fetch_one(&pool).await.unwrap());
         let receipt=granted_live(&pool,old.slot_id,&request).await;
+        assert!(!receipt.duplicate);
         let mut changed=request.clone();changed.expected_generation_id=old.generation_id;
         assert!(matches!(db::readmission::grant(&pool,OWNER,ALGORITHM,old.slot_id,&changed).await.unwrap(),db::readmission::LiveReadmissionOutcome::Conflict("live_readmission_key_conflict")));
-        assert!(db::stop(&pool,OWNER,ALGORITHM).await.unwrap());let stopped=readmission_snapshot(&pool).await;
+        stop_readmitted_profile(&pool, &pending).await;
+        let stopped=readmission_snapshot(&pool).await;
         let replay=granted_live(&pool,old.slot_id,&request).await;assert!(replay.duplicate);assert_eq!(replay.grant_id,receipt.grant_id);
         assert_eq!(readmission_snapshot(&pool).await,stopped,"a receipt replay after Stop is evidence, not resurrection");
         let fresh=live_readmission_request(id,"after-stop-new-operation");
         assert!(matches!(db::readmission::grant(&pool,OWNER,ALGORITHM,old.slot_id,&fresh).await.unwrap(),db::readmission::LiveReadmissionOutcome::Conflict("live_readmission_stale_process")));
+        assert_eq!(readmission_snapshot(&pool).await,stopped);
+    }).await;
+}
+
+async fn stop_readmitted_profile(pool: &PgPool, pending: &db::live::PendingAdaptiveSlot) {
+    let profile = &pending.profile;
+    let stop = db::profiles::ProfileCommand {
+        expected_revision: profile.config_revision,
+        expected_generation_id: profile.generation_id,
+        request_id: "readmission-profile-stop".into(),
+    };
+    assert!(matches!(
+        db::profiles::command(pool, OWNER, profile.slot_id, false, &stop).await.unwrap(),
+        db::profiles::CommandOutcome::Applied(receipt) if receipt["desiredRunning"] == false
+    ));
+}
+
+#[tokio::test]
+#[ignore = "requires isolated TEST_DATABASE_URL ending in _test with CREATEDB"]
+async fn live_readmission_ordinary_claim_and_promotion_ignore_unaccepted_research_results() {
+    isolated(|pool|async move {
+        let (old,pending,_)=exhausted_live_candidate(&pool).await;let id=pending.profile.generation_id;
+        let other_slot:i64=sqlx::query_scalar("insert into continuous_slots(owner_id,algorithm_id,min_setups_per_day) values($1,$2,5) returning id").bind(OWNER).bind(ALGORITHM).fetch_one(&pool).await.unwrap();
+        handoff(&pool,other_slot).await;
+        assert_eq!(db::profiles::accept_handoffs(&pool,OWNER).await.unwrap(),1);
+        let newer=generation(&pool,OWNER,ALGORITHM,old.slot_id,"completed").await;
+        sqlx::query("update continuous_generations set accepted=false where id=$1").bind(newer).execute(&pool).await.unwrap();
+        granted_live(&pool,old.slot_id,&live_readmission_request(id,"slot-scoped-readmission")).await;
+        generation(&pool,OWNER,ALGORITHM,old.slot_id,"completed").await;
+        let fence=db::live::claim_pending_warmup_at(&pool,&pending,"ordinary-claim",CUTOFF).await.unwrap().unwrap();
+        assert!(db::live::report_warmup(&pool,&fence,"ready",Some(CUTOFF+600),None).await.unwrap());
+        // The handoff exists but live has not accepted it yet.
+        handoff(&pool,old.slot_id).await;
+        let expected=[db::live::CheckpointExpectation {instrument_key:INSTRUMENT.into(),checkpoint:None}];
+        let initial=[db::live::InitialAdaptiveCheckpoint {instrument_key:INSTRUMENT.into(),state:promotion_state(id,CUTOFF+600)}];
+        assert!(db::live::promote_pending(&pool,&fence,Some(old.generation_id),&expected,CUTOFF+600,&initial).await.unwrap());
+        assert_eq!(db::active_adaptive_slots(&pool,OWNER).await.unwrap()[0].generation_id,id);
     }).await;
 }
 
 #[tokio::test]
 #[ignore = "requires isolated TEST_DATABASE_URL ending in _test with CREATEDB"]
-async fn live_readmission_ordinary_claim_and_promotion_reject_newer_same_slot_but_not_other_slot_outcomes()
- {
-    isolated(|pool|async move {
-        let (old,pending,_)=exhausted_live_candidate(&pool).await;let id=pending.profile.generation_id;
-        let other_slot:i64=sqlx::query_scalar("insert into continuous_slots(owner_id,algorithm_id,min_setups_per_day) values($1,$2,5) returning id").bind(OWNER).bind(ALGORITHM).fetch_one(&pool).await.unwrap();
-        let other=generation(&pool,OWNER,ALGORITHM,other_slot,"completed").await;
-        sqlx::query("update continuous_generations set accepted=true where id=$1").bind(other).execute(&pool).await.unwrap();
-        granted_live(&pool,old.slot_id,&live_readmission_request(id,"slot-scoped-readmission")).await;
-        let newer=generation(&pool,OWNER,ALGORITHM,old.slot_id,"completed").await;
-        assert!(db::live::claim_pending_warmup_at(&pool,&pending,"fenced-claim",CUTOFF).await.unwrap().is_none());
-        sqlx::query("delete from continuous_generations where id=$1").bind(newer).execute(&pool).await.unwrap();
-        let fence=db::live::claim_pending_warmup_at(&pool,&pending,"ordinary-claim",CUTOFF).await.unwrap().unwrap();
-        assert!(db::live::report_warmup(&pool,&fence,"ready",Some(CUTOFF+600),None).await.unwrap());
-        let newer=generation(&pool,OWNER,ALGORITHM,old.slot_id,"completed").await;
-        let expected=[db::live::CheckpointExpectation {instrument_key:INSTRUMENT.into(),checkpoint:None}];
-        let initial=[db::live::InitialAdaptiveCheckpoint {instrument_key:INSTRUMENT.into(),state:promotion_state(id,CUTOFF+600)}];
-        assert!(!db::live::promote_pending(&pool,&fence,Some(old.generation_id),&expected,CUTOFF+600,&initial).await.unwrap());
-        sqlx::query("delete from continuous_generations where id=$1").bind(newer).execute(&pool).await.unwrap();
-        assert!(db::live::promote_pending(&pool,&fence,Some(old.generation_id),&expected,CUTOFF+600,&initial).await.unwrap());
-    }).await;
+async fn live_readmission_profile_stop_or_accepted_replacement_fences_old_work() {
+    use db::live::*;
+    for stop in [false, true] {
+        isolated(move |pool| async move {
+            let (old, pending, _) = exhausted_live_candidate(&pool).await;
+            let id = pending.profile.generation_id;
+            granted_live(&pool, old.slot_id, &live_readmission_request(id, "grant-before-change")).await;
+            let fence = claim_pending_warmup_at(&pool, &pending, "before-change", CUTOFF).await.unwrap().unwrap();
+            let frontier = CUTOFF + 600;
+            assert!(report_warmup(&pool, &fence, "ready", Some(frontier), None).await.unwrap());
+            if stop {
+                stop_readmitted_profile(&pool, &pending).await;
+            } else {
+                let replacement = handoff(&pool, old.slot_id).await;
+                assert_eq!(db::profiles::accept_handoffs(&pool, OWNER).await.unwrap(), 1);
+                let next = pending_adaptive_slots(&pool, OWNER).await.unwrap().remove(0);
+                assert_eq!(next.profile.generation_id, replacement);
+                assert_eq!(next.profile.config_revision, pending.profile.config_revision);
+            }
+            let before = readmission_snapshot(&pool).await;
+            let expected = [CheckpointExpectation { instrument_key: INSTRUMENT.into(), checkpoint: None }];
+            let initial = [InitialAdaptiveCheckpoint { instrument_key: INSTRUMENT.into(), state: promotion_state(id, frontier) }];
+            assert!(!promote_pending(&pool, &fence, Some(old.generation_id), &expected, frontier, &initial).await.unwrap());
+            let fresh = live_readmission_request(id, "grant-after-change");
+            assert!(matches!(db::readmission::grant(&pool, OWNER, ALGORITHM, old.slot_id, &fresh).await.unwrap(),
+                db::readmission::LiveReadmissionOutcome::Conflict("live_readmission_stale_process")));
+            assert_eq!(readmission_snapshot(&pool).await, before);
+
+            // A busy lane must not be the reason the stale claim is rejected.
+            sqlx::query("update adaptive_live_warmup_lane set lease_until=clock_timestamp()-interval '1 second'")
+                .execute(&pool).await.unwrap();
+            let before = readmission_snapshot(&pool).await;
+            assert!(claim_pending_warmup_at(&pool, &pending, "late", CUTOFF).await.unwrap().is_none());
+            assert_eq!(readmission_snapshot(&pool).await, before);
+        }).await;
+    }
 }
 
 #[tokio::test]
@@ -2626,7 +3120,11 @@ async fn live_readmission_additive_migration_and_failed_pending_write_preserve_p
         let (old,pending,origin)=exhausted_live_candidate(&pool).await;let id=pending.profile.generation_id;
         let before=readmission_snapshot(&pool).await;
         sqlx::raw_sql("drop table continuous_live_readmissions; drop index continuous_generations_completed_slot; alter table continuous_generations drop constraint continuous_generations_live_init_budget_check,drop column live_init_attempt_limit; alter table continuous_generations add constraint continuous_generations_live_init_attempts_check check(live_init_attempts between 0 and 3); delete from kysely_migration where name='0018_live_readmission.sql';").execute(&pool).await.unwrap();
-        assert_eq!(setups_db::migrate::ensure_migrations(&pool).await.unwrap(),"1 applied, 12 up to date");assert_eq!(readmission_snapshot(&pool).await,before);
+        let applied = setups_db::migrate::ensure_migrations(&pool).await.unwrap();
+        assert!(applied.starts_with("1 applied,"), "{applied}");
+        assert!(sqlx::query_scalar::<_, bool>("select exists(select 1 from kysely_migration where name='0018_live_readmission.sql')")
+            .fetch_one(&pool).await.unwrap());
+        assert_eq!(readmission_snapshot(&pool).await,before);
         sqlx::raw_sql("create function fixture_reject_readmission() returns trigger language plpgsql as $$begin raise exception 'readmission_rollback_sentinel'; end$$; create trigger fixture_reject_readmission before update on continuous_slots for each row execute function fixture_reject_readmission();").execute(&pool).await.unwrap();
         let request=live_readmission_request(id,"readmission-rollback-key");
         assert!(db::readmission::grant(&pool,OWNER,ALGORITHM,old.slot_id,&request).await.err().unwrap().to_string().contains("readmission_rollback_sentinel"));
@@ -2656,7 +3154,10 @@ async fn independent_live_migration_keeps_legacy_anchor_and_immutable_research_a
         // Emulate the actual pre-0016 schema in this disposable child database.
         sqlx::raw_sql("alter table continuous_generations drop column live_initialization,drop column live_readiness,drop column live_init_attempts,drop column live_init_status,drop column live_init_deadline,drop column live_init_next_attempt_at,drop column live_init_error; delete from kysely_migration where name='0016_independent_live_initialization.sql';")
             .execute(&pool).await.unwrap();
-        assert_eq!(setups_db::migrate::ensure_migrations(&pool).await.unwrap(),"1 applied, 12 up to date");
+        let applied = setups_db::migrate::ensure_migrations(&pool).await.unwrap();
+        assert!(applied.starts_with("1 applied,"), "{applied}");
+        assert!(sqlx::query_scalar::<_, bool>("select exists(select 1 from kysely_migration where name='0016_independent_live_initialization.sql')")
+            .fetch_one(&pool).await.unwrap());
         let active=db::active_adaptive_slots(&pool,OWNER).await.unwrap().remove(0);
         let anchor=active.live_initialization.unwrap();
         assert_eq!(active.live_readiness.len(),2,"legacy full scope needs explicit disposition");
@@ -2669,8 +3170,10 @@ async fn independent_live_migration_keeps_legacy_anchor_and_immutable_research_a
         assert_eq!(anchor.anchor_close_unix,CUTOFF);
         assert_eq!(anchor.detector_from_open_unix,CUTOFF-45*86400);
         assert_eq!(anchor.emit_from_close_unix,CUTOFF+60);
-        setups_db::migrate::ensure_migrations(&pool).await.unwrap();
-        assert_eq!(db::active_adaptive_slots(&pool,OWNER).await.unwrap()[0].live_initialization.as_ref(),Some(&anchor));
+        assert!(setups_db::migrate::ensure_migrations(&pool).await.unwrap().starts_with("0 applied,"));
+        let restarted = db::active_adaptive_slots(&pool, OWNER).await.unwrap().remove(0);
+        assert_eq!(restarted.live_initialization.as_ref(), Some(&anchor));
+        assert_eq!(restarted.live_readiness, active.live_readiness);
         assert_eq!(db::get_adaptive_checkpoint(&pool,old.slot_id,INSTRUMENT).await.unwrap().unwrap().state,cursor);
         assert_eq!(sqlx::query_scalar::<_,Value>("select jsonb_build_object('spec',spec,'result',result,'accepted',accepted,'status',status,'updatedAt',updated_at) from continuous_generations where id=$1")
             .bind(old.generation_id).fetch_one(&pool).await.unwrap(),immutable);
@@ -2873,10 +3376,20 @@ async fn activate_after_retirement(
     key: &str,
     frontier: i64,
 ) {
-    use db::live::*;
     let pending = pending_fixture(pool, old).await;
+    promote_after_retirement(pool, old, &pending, key, frontier).await;
+}
+
+async fn promote_after_retirement(
+    pool: &PgPool,
+    old: &db::ActiveAdaptiveSlot,
+    pending: &db::live::PendingAdaptiveSlot,
+    key: &str,
+    frontier: i64,
+) {
+    use db::live::*;
     assert_eq!(pending.expected_active_generation_id, None);
-    let fence = claim_pending_warmup(pool, &pending, "fresh-after-retirement")
+    let fence = claim_pending_warmup(pool, pending, "fresh-after-retirement")
         .await
         .unwrap()
         .unwrap();
@@ -2937,27 +3450,61 @@ async fn activate_after_retirement(
 #[tokio::test]
 #[ignore = "requires isolated TEST_DATABASE_URL ending in _test with CREATEDB"]
 async fn retired_cursors_stop_restart_can_promote_without_rewriting_history() {
+    use db::profiles::{self, CommandOutcome, ProfileCommand};
     isolated(|pool| async move {
         let (old, frontier) = retirement_fixture(&pool).await;
         let history = retained_history(&pool, &old).await;
+        let cursor = db::get_adaptive_checkpoint(&pool, old.slot_id, INSTRUMENT)
+            .await.unwrap().unwrap();
         let lease = scheduler::claim_owner(&pool, "retirement-stop")
             .await
             .unwrap()
             .unwrap();
         assert!(db::stop(&pool, OWNER, ALGORITHM).await.unwrap());
-        assert!(
-            db::get_adaptive_checkpoint(&pool, old.slot_id, INSTRUMENT)
-                .await
-                .unwrap()
-                .is_none()
-        );
+        assert!(db::adaptive_notification_allowed(&pool, &old).await.unwrap());
+        assert_eq!(db::get_adaptive_checkpoint(&pool, old.slot_id, INSTRUMENT).await.unwrap().as_ref(), Some(&cursor));
         assert!(
             !db::start(&pool, OWNER, ALGORITHM).await.unwrap(),
             "Stop must drain before restart"
         );
         cleanup_owned(&pool, &lease, ALGORITHM).await.unwrap();
+        let advanced = promotion_state(old.generation_id, frontier + 60);
+        assert!(db::commit_adaptive_scan_cas(&pool, &old, INSTRUMENT, Some(&cursor), &advanced, &[])
+            .await.unwrap().applied, "live continues while research is stopped");
         assert!(db::start(&pool, OWNER, ALGORITHM).await.unwrap());
-        activate_after_retirement(&pool, &old, INSTRUMENT, frontier + 600).await;
+        assert_eq!(retained_history(&pool, &old).await, history);
+
+        // Stop fences the incumbent but retains its cursor. Play warms the latest
+        // accepted generation, without manufacturing another research result.
+        let candidate = pending_fixture(&pool, &old).await;
+        assert_eq!(candidate.expected_active_generation_id, Some(old.generation_id));
+        let stop = ProfileCommand {
+            expected_revision: old.config_revision,
+            expected_generation_id: candidate.profile.generation_id,
+            request_id: "retirement-stop-01".into(),
+        };
+        let CommandOutcome::Applied(receipt) = profiles::command(&pool, OWNER, old.slot_id, false, &stop).await.unwrap() else {
+            panic!("profile Stop rejected");
+        };
+        assert!(!db::adaptive_notification_allowed(&pool, &old).await.unwrap());
+        profiles::acknowledge_stops(&pool, OWNER).await.unwrap();
+        let stopped = db::get_adaptive_checkpoint(&pool, old.slot_id, INSTRUMENT).await.unwrap().unwrap();
+        assert_eq!(stopped.state, advanced);
+        assert!(!db::commit_adaptive_scan_cas(&pool, &old, INSTRUMENT, Some(&stopped),
+            &promotion_state(old.generation_id, frontier + 120), &[]).await.unwrap().applied);
+        let play = ProfileCommand {
+            expected_revision: receipt["controlRevision"].as_i64().unwrap(),
+            request_id: "retirement-play-01".into(),
+            ..stop
+        };
+        assert!(matches!(profiles::command(&pool, OWNER, old.slot_id, true, &play).await.unwrap(), CommandOutcome::Applied(_)));
+        assert!(db::get_adaptive_checkpoint(&pool, old.slot_id, INSTRUMENT).await.unwrap().is_none());
+        let archived: (i64, Value) = sqlx::query_as("select generation_id,state from adaptive_profile_stopped_checkpoints where profile_id=$1 and instrument_key=$2")
+            .bind(old.slot_id).bind(INSTRUMENT).fetch_one(&pool).await.unwrap();
+        assert_eq!(archived, (old.generation_id, advanced));
+        let pending = db::live::pending_adaptive_slots(&pool, OWNER).await.unwrap().remove(0);
+        assert_eq!(pending.profile.generation_id, candidate.profile.generation_id);
+        promote_after_retirement(&pool, &old, &pending, INSTRUMENT, frontier + 600).await;
         // Durable slot-level signal dedup survives retirement of detector cursors.
         let new = db::active_adaptive_slots(&pool, OWNER)
             .await
@@ -3257,6 +3804,16 @@ async fn pending_promotion_cas_compares_absent_and_all_old_cursors_and_survives_
             instrument_key: INSTRUMENT.into(),
             checkpoint: Some(previous.clone()),
         }];
+        // A valid lease cannot authorize a different saved module after warmup.
+        for mismatch in [json!({"algorithmId":OTHER_ALGORITHM}), json!({"algorithmVersion":"unknown"})] {
+            sqlx::query("update continuous_generations set spec=$2::jsonb || $3::jsonb where id=$1")
+                .bind(fence.generation_id).bind(&pending.profile.spec).bind(mismatch).execute(&pool).await.unwrap();
+            assert!(!promote_pending(&pool, &fence, Some(old.generation_id), &expected, CUTOFF, &initial).await.unwrap());
+            assert_eq!(db::active_adaptive_slots(&pool, OWNER).await.unwrap()[0].generation_id, old.generation_id);
+            assert_eq!(db::get_adaptive_checkpoint(&pool, old.slot_id, INSTRUMENT).await.unwrap().as_ref(), Some(&previous));
+        }
+        sqlx::query("update continuous_generations set spec=$2 where id=$1")
+            .bind(fence.generation_id).bind(&pending.profile.spec).execute(&pool).await.unwrap();
         assert!(
             promote_pending(
                 &pool,

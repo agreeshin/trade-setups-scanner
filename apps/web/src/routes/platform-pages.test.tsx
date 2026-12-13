@@ -18,6 +18,7 @@ const instruments = [
 ];
 
 const algorithm = {
+  studyDirections: ["short", "long"],
   id: "price_volume_spike", name: "Рост цены и объёма", version: "1", description: "Общие настройки", enabled: true,
   params: { priceGrowthPct: "12", windowMinutes: 5, volumeMultiplier: "3" },
   fields: [
@@ -27,6 +28,7 @@ const algorithm = {
   ],
 };
 const dropAlgorithm = {
+  studyDirections: ["short", "long"],
   id: "price_drop_volume_spike", name: "Падение цены и всплеск оборота", version: "1.1.1", description: "Нейтральный WATCH: падение цены и оборот выше короткой или длинной базы. Общая конфигурация для истории и live.", enabled: true,
   params: { priceDropPct: "12", windowMinutes: 5, volumeMultiplier: "3" },
   fields: [

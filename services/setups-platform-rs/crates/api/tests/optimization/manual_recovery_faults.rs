@@ -65,7 +65,7 @@ async fn blocked_chunk_reader(pool: &PgPool, database: &str, lock_pid: i32, id: 
     tokio::time::timeout(Duration::from_secs(8), async {
         loop {
             if let Some(pid) = sqlx::query_scalar::<_, i32>(
-                "select pid from pg_stat_activity where datname=$1 and pid<>pg_backend_pid() and ($3::integer is null or pid<>$3) and wait_event_type='Lock' and query like 'select c.payload,c.checksum from manual_frozen_chunks%' and $2=any(pg_blocking_pids(pid)) order by pid limit 1"
+                "select pid from pg_stat_activity where datname=$1 and pid<>pg_backend_pid() and ($3::integer is null or pid<>$3) and wait_event_type='Lock' and query like 'select %c.payload,c.checksum from manual_frozen_chunks c join manual_runtime_artifacts%' and $2=any(pg_blocking_pids(pid)) order by pid limit 1"
             ).bind(database).bind(lock_pid).bind(exclude).fetch_optional(pool).await.unwrap() {
                 return pid;
             }
@@ -115,7 +115,7 @@ async fn manual_play_retries_terminated_frozen_chunk_read_without_losing_immutab
         assert_ne!(first_reader, lock_pid);
         // Scope the destructive injection to a currently blocked chunk SELECT
         // in THIS freshly created database, blocked by OUR lock transaction.
-        let killed: Option<bool> = sqlx::query_scalar("select pg_terminate_backend(pid) from pg_stat_activity where datname=$1 and pid=$2 and pid<>pg_backend_pid() and wait_event_type='Lock' and query like 'select c.payload,c.checksum from manual_frozen_chunks%' and $3=any(pg_blocking_pids(pid))")
+        let killed: Option<bool> = sqlx::query_scalar("select pg_terminate_backend(pid) from pg_stat_activity where datname=$1 and pid=$2 and pid<>pg_backend_pid() and wait_event_type='Lock' and query like 'select %c.payload,c.checksum from manual_frozen_chunks c join manual_runtime_artifacts%' and $3=any(pg_blocking_pids(pid))")
             .bind(&database.name).bind(first_reader).bind(lock_pid)
             .fetch_optional(&database.pool).await.unwrap();
         assert_eq!(killed, Some(true), "the targeted frozen read must actually receive transport termination");
@@ -143,7 +143,13 @@ async fn manual_play_retries_terminated_frozen_chunk_read_without_losing_immutab
         assert!(outcome["progress"]["evaluatedCandidates"].as_u64().unwrap()
             > paused.progress["evaluatedCandidates"].as_u64().unwrap(), "the saved frontier must actually continue");
         assert_eq!(requests.load(Ordering::SeqCst), calls);
-        assert!(runtime.available.load(Ordering::SeqCst));
+        // The committed row can be observed before post-commit presentation and
+        // the runtime's availability update have finished.
+        tokio::time::timeout(Duration::from_secs(8), async {
+            while !runtime.available.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }).await.expect("runtime must become available again after terminal publication");
         assert!(chunks.is_array() && !chunks.as_array().unwrap().is_empty());
         assert_eq!(sqlx::query_scalar::<_, i64>("select count(*) from manual_runtime_artifacts where study_id=$1")
             .bind(id).fetch_one(&database.pool).await.unwrap(), 0, "normal terminal completion performs cleanup, not transient load failure");

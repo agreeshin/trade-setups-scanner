@@ -693,9 +693,22 @@ pub(super) async fn exercise(
         .is_none()
     );
     tx.rollback().await.unwrap();
-    continuous::profiles::set_permission(pool, "admin", "resistance_short", true)
+    let reopen = continuous::profiles::set_permission(pool, "admin", "resistance_short", true)
         .await
         .unwrap();
+    assert!(matches!(
+        reopen,
+        continuous::profiles::PermissionOutcome::Conflict("native_activation_authority_cut_closed")
+    ));
+    assert!(read(pool, &current, ready, false).await.unwrap().is_none());
+    // Restore the previously admitted state in this disposable database only.
+    let changed = sqlx::query(
+        "update adaptive_live_permissions set enabled=true where owner_id='admin' and algorithm_id='resistance_short' and not enabled",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    assert_eq!(changed.rows_affected(), 1);
     let mut next = epoch.clone();
     next["epochRevision"] = json!(2);
     sqlx::query("update adaptive_profiles set native_activation=$2 where id=$1")

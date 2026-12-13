@@ -8,7 +8,7 @@ import { fetchPlatform } from "../lib/platform-api";
 import { canDeleteStudy, getOptimizationDraft, isActiveStudy, type OptimizationStudyAction } from "../lib/optimization-api";
 import type { CatalogInstrument } from "./instrument-picker";
 import { algorithmDisplayName, errorText, localDateInput, type Algorithm } from "./platform-controls";
-import { ANALYTICS_BASELINE, ANALYTICS_SEARCH_FIELDS, buildOptimizationSpec, initialDomains, initialScope, type ScopeDraft } from "./optimization-form";
+import { ANALYTICS_BASELINE, ANALYTICS_SEARCH_FIELDS, buildOptimizationSpec, initialDomains, initialScope, restoreStudyDirection, type ScopeDraft } from "./optimization-form";
 import { OptimizationFields } from "./optimization-fields";
 import { OptimizationResults, StudyStatusBadges } from "./optimization-results";
 import { OptimizationTrashIcon } from "./optimization-history";
@@ -44,6 +44,7 @@ function OptimizerForm({ algorithm, controller, onStarted }: { algorithm: Algori
       const items = instruments.data.instruments.filter((item) => item.exchange === "bybit" && item.category === "linear");
       const saved = preferences.data.value.replay;
       const fallbackScope = { ...initialScope(),
+        direction: restoreStudyDirection(algorithm.studyDirections, "short"),
         symbols: typeof saved?.symbols === "string" ? saved.symbols : (saved?.instruments ?? items).filter((item) => item.exchange === "bybit" && item.category === "linear").map((item) => item.symbol).join("\n"),
         from: typeof saved?.fromUnix === "number" ? localDateInput(saved.fromUnix) : saved?.from ?? "",
         to: typeof saved?.toUnix === "number" ? localDateInput(saved.toUnix) : saved?.to ?? "",
@@ -53,7 +54,7 @@ function OptimizerForm({ algorithm, controller, onStarted }: { algorithm: Algori
       const restored = restoreOptimizationDraft(rawDraft, algorithm.fields, ANALYTICS_SEARCH_FIELDS, fallbackScope, fallbackAlgorithmDomains, fallbackAnalyticsDomains);
       storedDraft.current = restored;
       setCatalog(items);
-      setScope(restored ? applyOptimizationDraftScope(fallbackScope, restored, "manual", algorithm.id) : fallbackScope);
+      setScope(restored ? applyOptimizationDraftScope(fallbackScope, restored, "manual", algorithm.studyDirections) : fallbackScope);
       setAlgorithmDomains(restored?.shared.algorithmDomains ?? fallbackAlgorithmDomains);
       setAnalyticsDomains(restored?.shared.analyticsDomains ?? fallbackAnalyticsDomains);
       setLoadError(null); setReady(true);

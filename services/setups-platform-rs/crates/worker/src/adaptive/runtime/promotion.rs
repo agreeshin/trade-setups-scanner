@@ -129,7 +129,8 @@ mod tests {
         let mut generations=Vec::new();
         for _ in 0..2 {
             let generation:i64=sqlx::query_scalar("insert into continuous_generations(owner_id,algorithm_id,slot_id,config_revision,lease_token,status,phase,spec,result,accepted,execution_started_at,observation_cutoff) values('admin','price_volume_spike',$1,1,1,'completed','completed',$2,$3,true,now(),180) returning id")
-                .bind(slot).bind(json!({"instruments":[{"exchange":"test","category":"linear","symbol":"TESTUSDT"},{"exchange":"test","category":"linear","symbol":"WAITUSDT"}]}))
+                .bind(slot).bind(json!({"algorithmId":setups_domain::SPIKE_ALGORITHM_ID,"algorithmVersion":setups_domain::SPIKE_ALGORITHM_VERSION,
+                    "instruments":[{"exchange":"test","category":"linear","symbol":"TESTUSDT"},{"exchange":"test","category":"linear","symbol":"WAITUSDT"}]}))
                 .bind(json!({"meanExpectancy":0.21,"selectedCell":{}})).fetch_one(&pool).await.unwrap();generations.push(generation);
         }
         sqlx::query("insert into adaptive_profiles(id,owner_id,algorithm_id,min_setups_per_day,accepted_generation_id) select id,owner_id,algorithm_id,min_setups_per_day,$2 from continuous_slots where id=$1")

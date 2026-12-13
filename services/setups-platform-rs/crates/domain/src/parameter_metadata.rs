@@ -1,24 +1,124 @@
 //! The module-owned parameter definitions used by both controls and optimizer.
-use crate::{SPIKE_ALGORITHM_ID, SPIKE_DROP_ALGORITHM_ID};
+use crate::{
+    AlgorithmParams, SPIKE_ALGORITHM_ID, SPIKE_ALGORITHM_VERSION, SPIKE_DROP_ALGORITHM_ID,
+    SPIKE_DROP_ALGORITHM_VERSION,
+    resistance::{RESISTANCE_SHORT_ALGORITHM_ID, RESISTANCE_SHORT_ALGORITHM_VERSION},
+};
 use serde_json::{Value, json};
 
-pub fn algorithm_fields(id: &str) -> Option<Value> {
-    let (price_key, price_label, price_max, window_label) = match id {
-        SPIKE_ALGORITHM_ID => (
+#[derive(Clone, Copy)]
+pub enum FixedLivePath {
+    Numeric { checkpoint_suffix: &'static str },
+    Native,
+}
+
+#[derive(Clone, Copy)]
+pub enum AdaptiveLivePath {
+    Numeric,
+    Native,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AlgorithmIdentity {
+    pub algorithm_id: &'static str,
+    pub version: &'static str,
+}
+
+pub const SPIKE_IDENTITY: AlgorithmIdentity = AlgorithmIdentity {
+    algorithm_id: SPIKE_ALGORITHM_ID,
+    version: SPIKE_ALGORITHM_VERSION,
+};
+pub const SPIKE_DROP_IDENTITY: AlgorithmIdentity = AlgorithmIdentity {
+    algorithm_id: SPIKE_DROP_ALGORITHM_ID,
+    version: SPIKE_DROP_ALGORITHM_VERSION,
+};
+pub const RESISTANCE_SHORT_IDENTITY: AlgorithmIdentity = AlgorithmIdentity {
+    algorithm_id: RESISTANCE_SHORT_ALGORITHM_ID,
+    version: RESISTANCE_SHORT_ALGORITHM_VERSION,
+};
+
+pub struct AlgorithmRegistration {
+    pub identity: AlgorithmIdentity,
+    pub numeric: Option<NumericParameters>,
+    pub fixed: FixedLivePath,
+    pub adaptive: AdaptiveLivePath,
+}
+
+/// Module capabilities do not grant permission to start live.
+pub const ALGORITHMS: &[AlgorithmRegistration] = &[
+    AlgorithmRegistration {
+        identity: SPIKE_IDENTITY,
+        numeric: Some(SPIKE_PARAMETERS),
+        fixed: FixedLivePath::Numeric { checkpoint_suffix: "" },
+        adaptive: AdaptiveLivePath::Numeric,
+    },
+    AlgorithmRegistration {
+        identity: SPIKE_DROP_IDENTITY,
+        numeric: Some(SPIKE_DROP_PARAMETERS),
+        fixed: FixedLivePath::Numeric {
+            checkpoint_suffix: ":price_drop_volume_spike",
+        },
+        adaptive: AdaptiveLivePath::Numeric,
+    },
+    AlgorithmRegistration {
+        identity: RESISTANCE_SHORT_IDENTITY,
+        numeric: None,
+        fixed: FixedLivePath::Native,
+        adaptive: AdaptiveLivePath::Native,
+    },
+];
+
+pub type ParameterDecoder = fn(Value) -> serde_json::Result<AlgorithmParams>;
+
+#[derive(Clone, Copy)]
+pub struct NumericParameters {
+    pub version: &'static str,
+    pub service_replay: bool,
+    pub fields: fn() -> Value,
+    pub defaults: fn() -> AlgorithmParams,
+    pub decode: ParameterDecoder,
+}
+
+pub const SPIKE_PARAMETERS: NumericParameters = NumericParameters {
+    version: SPIKE_IDENTITY.version,
+    service_replay: true,
+    fields: || fields(
             "priceGrowthPct",
             "Рост цены",
             1000,
             "Окно роста цены и оборота",
-        ),
-        SPIKE_DROP_ALGORITHM_ID => (
+    ),
+    defaults: AlgorithmParams::default,
+    decode: |value| serde_json::from_value(value).map(AlgorithmParams::Spike),
+};
+
+pub const SPIKE_DROP_PARAMETERS: NumericParameters = NumericParameters {
+    version: SPIKE_DROP_IDENTITY.version,
+    service_replay: true,
+    fields: || fields(
             "priceDropPct",
             "Падение цены",
             100,
             "Окно падения цены и оборота",
-        ),
-        _ => return None,
-    };
-    Some(json!([
+    ),
+    defaults: || AlgorithmParams::SpikeDrop(crate::SpikeDropParams::default()),
+    decode: |value| serde_json::from_value(value).map(AlgorithmParams::SpikeDrop),
+};
+
+pub fn numeric_parameters(id: &str) -> Option<NumericParameters> {
+    algorithm_registration(id)?.numeric
+}
+
+pub fn algorithm_registration(id: &str) -> Option<&'static AlgorithmRegistration> {
+    ALGORITHMS.iter().find(|entry| entry.identity.algorithm_id == id)
+}
+
+pub fn algorithm_fields(id: &str) -> Option<Value> {
+    Some((numeric_parameters(id)?.fields)())
+}
+
+fn fields(price_key: &str, price_label: &str, price_max: i32, window_label: &str) -> Value {
+    json!([
         { "key": price_key, "label": price_label, "type": "decimal", "min": 0, "max": price_max, "unit": "%",
           "optimization": {"enabledByDefault":true,"values":["4","8","12","16","20"]} },
         { "key": "windowMinutes", "label": window_label, "type": "integer", "min": 1, "max": 1440, "unit": "мин",
@@ -37,7 +137,7 @@ pub fn algorithm_fields(id: &str) -> Option<Value> {
           "optimization": {"enabledByDefault":false,"values":[0,5,10]} },
         { "key": "requiredRecentMinutes", "label": "Последние минуты без пропусков", "type": "integer", "min": 0, "max": 1440, "unit": "мин",
           "optimization": {"enabledByDefault":false,"values":[5,10,30]} }
-    ]))
+    ])
 }
 
 #[cfg(test)]
@@ -45,6 +145,46 @@ mod tests {
     use super::*;
     use crate::{SpikeDropParams, SpikeParams};
     use std::collections::BTreeSet;
+
+    #[test]
+    fn registrations_preserve_live_paths_and_numeric_identity() {
+        let expected = [
+            (SPIKE_IDENTITY, Some("")),
+            (SPIKE_DROP_IDENTITY, Some(":price_drop_volume_spike")),
+            (RESISTANCE_SHORT_IDENTITY, None),
+        ];
+        assert_eq!(ALGORITHMS.len(), expected.len());
+        for (entry, (identity, suffix)) in ALGORITHMS.iter().zip(expected) {
+            assert_eq!(entry.identity, identity);
+            let id = identity.algorithm_id;
+            match (entry.fixed, entry.adaptive, entry.numeric, suffix) {
+                (FixedLivePath::Numeric { checkpoint_suffix }, AdaptiveLivePath::Numeric, Some(numeric), Some(expected)) => {
+                    assert_eq!(checkpoint_suffix, expected);
+                    let params = (numeric.defaults)();
+                    assert_eq!(params.algorithm_id(), id);
+                    assert_eq!(params.algorithm_version(), numeric.version);
+                    assert_eq!(numeric.version, identity.version);
+                }
+                (FixedLivePath::Native, AdaptiveLivePath::Native, None, None) => {}
+                _ => panic!("inconsistent registration for {id}"),
+            }
+        }
+        assert!(algorithm_registration("unknown-algorithm").is_none());
+    }
+
+    #[test]
+    fn parameter_decoder_preserves_the_registered_wire_shape() {
+        for expected in [AlgorithmParams::Spike(SpikeParams::default()), AlgorithmParams::SpikeDrop(SpikeDropParams::default())] {
+            let value = serde_json::to_value(&expected).unwrap();
+            let registration = numeric_parameters(expected.algorithm_id()).unwrap();
+            assert_eq!((registration.defaults)(), expected);
+            let decoded = (registration.decode)(value.clone()).unwrap();
+            assert_eq!(decoded, expected);
+            assert_eq!(serde_json::to_value(decoded).unwrap(), value);
+        }
+        assert!(numeric_parameters("unknown-algorithm").is_none());
+        assert!(numeric_parameters(crate::resistance::RESISTANCE_SHORT_ALGORITHM_ID).is_none());
+    }
 
     #[test]
     fn metadata_matches_the_actual_serialized_parameters_of_each_module() {

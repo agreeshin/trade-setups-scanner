@@ -85,22 +85,29 @@ where
 }
 
 async fn seed(pool: &PgPool, start: i64) -> i64 {
-    let mut params = json!(setups_domain::SpikeParams::default());
+    seed_numeric(pool, start, setups_domain::AlgorithmParams::default()).await
+}
+
+async fn seed_numeric(pool: &PgPool, start: i64, params: setups_domain::AlgorithmParams) -> i64 {
+    let id = params.algorithm_id();
+    let version = params.algorithm_version();
+    let mut params = json!(params);
     params["baselineLongDays"] = json!(1);
     params["baselineShortDays"] = json!(1);
     let analytics = json!({"clusterEnabled":false,"clusterGapMinutes":480,"timeShiftMinutes":1,"priceChangePct":null});
-    let spec = json!({"algorithmId":"price_volume_spike","algorithmVersion":"1.1.1","algorithmParams":params,"analyticsParams":analytics,
+    let spec = json!({"algorithmId":id,"algorithmVersion":version,"algorithmParams":params,"analyticsParams":analytics,
         "instruments":[{"exchange":"fixture","category":"linear","symbol":"FIX"}],"fromUnix":start-86400*7,"toUnix":start-60,"direction":"short","seed":7,"tpLevels":[10.0],"slLevels":[10.0],"minClosedPerCell":1});
     let result = json!({"best":{"score":1.0,"partial":false,"params":params,"analytics":{"clusterEnabled":false,"clusterGapMinutes":null,"timeShiftMinutes":1,"priceChangePct":null,"setupMaturity":null,"horizonMinutes":10080},
         "matrix":[{"tpPct":10.0,"slPct":10.0,"riskExpectancy":1.0,"avgMovePct":10.0,"closedCount":1,"tpCount":1,"slCount":0,"unclosedCount":0,"noDataCount":0,"priceChangeFilteredCount":0}],
         "provenance":{"optimizerVersion":"plan-a-3","seed":7,"snapshotHash":"immutable-fixture","capturedAt":"2026-11-20T00:00:00Z"},"conclusions":[],
         "support":{"score":1.0,"setupCount":1,"selectedSetupCount":1,"evaluatedMinutes":1000,"warmupMinutes":1440},"trialIndex":0}});
-    sqlx::query_scalar("insert into optimization_studies(algorithm_id,status,spec,progress,result,execution_started_at) values('price_volume_spike','completed',$1,'{}',$2,to_timestamp($3)) returning id")
-        .bind(spec).bind(result).bind(start as f64).fetch_one(pool).await.unwrap()
+    sqlx::query_scalar("insert into optimization_studies(algorithm_id,status,spec,progress,result,execution_started_at) values($1,'completed',$2,'{}',$3,to_timestamp($4)) returning id")
+        .bind(id).bind(spec).bind(result).bind(start as f64).fetch_one(pool).await.unwrap()
 }
 
 struct Market {
     start: i64,
+    spike_drop: bool,
     ready: AtomicBool,
     ready_calls: AtomicUsize,
     hold: AtomicBool,
@@ -132,7 +139,15 @@ async fn candles(
         if open < from || open >= to || after.is_some_and(|last| open <= last) {
             continue;
         }
-        let (o, c, h, l, quote) = if open == m.start + 120 {
+        let (o, c, h, l, quote) = if m.spike_drop {
+            if open == m.start + 120 {
+                ("100", "80", "100", "80", "10000")
+            } else if open > m.start + 120 {
+                ("80", "80", "81", "79", "100")
+            } else {
+                ("100", "100", "101", "99", "100")
+            }
+        } else if open == m.start + 120 {
             ("100", "120", "120", "100", "10000")
         } else if open == m.start + 480 {
             ("120", "120", "121", "100", "100")
@@ -148,6 +163,19 @@ async fn candles(
 async fn fixture(
     pool: &PgPool,
     start: i64,
+) -> (
+    Router,
+    Arc<ReplayState>,
+    Arc<Market>,
+    tokio::task::JoinHandle<()>,
+) {
+    numeric_fixture(pool, start, false).await
+}
+
+async fn numeric_fixture(
+    pool: &PgPool,
+    start: i64,
+    spike_drop: bool,
 ) -> (
     Router,
     Arc<ReplayState>,
@@ -174,6 +202,7 @@ async fn fixture(
     }
     let market = Arc::new(Market {
         start,
+        spike_drop,
         ready: AtomicBool::new(true),
         ready_calls: AtomicUsize::new(0),
         hold: AtomicBool::new(false),
@@ -560,6 +589,8 @@ async fn headless_default_automatic_runtime_skips_invalid_source_and_reports_can
     sqlx::query("delete from study_actual_continuous").execute(&pool).await.unwrap();
     let runtime=start_actual_runtime(state,2).await.unwrap();let completed=wait(&pool,valid,"completed").await;
     assert_eq!(completed["request_origin"],"automatic");assert!(db::get(&pool,"admin",invalid).await.unwrap().is_none(),"invalid source never admits or cleans an actual revision");
+    assert_eq!(completed["observed_through_unix"], completed["last_automatic_cutoff"]);
+    assert_eq!(completed["observed_through_unix"].as_i64().unwrap() % 60, 0);
     let (_,detail)=http(&app,"GET",&format!("/v1/optimization-studies/{valid}/actual")).await;canonical(&detail,valid);assert_eq!(detail["requestOrigin"],"automatic");
     assert_eq!(detail["fromUnix"], start - 60);
     assert_eq!(detail["report"]["researchPeriodEndUnix"], start - 60);
@@ -785,10 +816,222 @@ async fn wait(pool: &PgPool, id: i64, status: &str) -> Value {
 #[tokio::test]
 #[ignore = "requires isolated local TEST_DATABASE_URL ending _test with CREATEDB"]
 async fn real_history_http_is_canonical_before_first_refresh_queued_and_completed() {
+    numeric_history_roundtrip(setups_domain::AlgorithmParams::default()).await;
+}
+
+#[tokio::test]
+#[ignore = "requires isolated local TEST_DATABASE_URL ending _test with CREATEDB"]
+async fn real_history_http_spike_drop_preserves_identity_and_publishes_actual() {
+    numeric_history_roundtrip(setups_domain::AlgorithmParams::SpikeDrop(Default::default())).await;
+}
+
+#[cfg(feature = "replay-test-support")]
+#[tokio::test]
+#[ignore = "requires isolated local TEST_DATABASE_URL ending _test with CREATEDB"]
+async fn independent_replay_provider_preserves_queued_actual_output() {
+    use setups_api::study_actual::start_actual_runtime_with_fixture;
+    use setups_domain::{PushStatus, SetupDetails, SkipReason, SpikeSetup};
+    use setups_replay::{ReplayObservation, ReplayRunResult, ReplayWindow, replay_with_detector_bounded};
+
+    #[derive(serde::Serialize)]
+    struct FixtureEvent {
+        open_unix: i64,
+        price: String,
+    }
+
     isolated(|pool| async move {
         let start = chrono::Utc::now().timestamp().div_euclid(60) * 60 - 600;
-        let id = seed(&pool, start).await;
+        let signal_open = start + 120;
+        let mut legacy_id = seed(&pool, start).await;
+        let mut fixture_id = seed(&pool, start).await;
         let (app, state, market, server) = fixture(&pool, start).await;
+        let enqueue = |id| {
+            let app = app.clone();
+            async move {
+                let (status, body) = http(&app, "POST", &format!("/v1/optimization-studies/{id}/actual/refresh")).await;
+                assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+                body
+            }
+        };
+        let mut legacy = enqueue(legacy_id).await;
+        let mut independent = enqueue(fixture_id).await;
+        if legacy["observedThroughUnix"] != independent["observedThroughUnix"] {
+            // Both refreshes use the real clock; select a pair from the same closed minute.
+            legacy_id = fixture_id;
+            legacy = independent;
+            fixture_id = seed(&pool, start).await;
+            independent = enqueue(fixture_id).await;
+        }
+        assert_eq!(legacy["observedThroughUnix"], independent["observedThroughUnix"]);
+        let snapshot = |id| {
+            let pool = pool.clone();
+            async move {
+                sqlx::query_scalar::<_, Value>("select to_jsonb(a) from study_actualizations a where owner_id='admin' and study_id=$1")
+                    .bind(id).fetch_one(&pool).await.unwrap()
+            }
+        };
+        let (legacy_before, fixture_before) = (snapshot(legacy_id).await, snapshot(fixture_id).await);
+        assert_eq!(legacy_before["source"], fixture_before["source"]);
+        sqlx::query("update study_actualizations set source=source-'researchPeriodEndUnix' where study_id=$1")
+            .bind(legacy_id).execute(&pool).await.unwrap();
+        let legacy_before = snapshot(legacy_id).await;
+        assert!(legacy_before["source"].get("researchPeriodEndUnix").is_none());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let observed = calls.clone();
+        let runtime = start_actual_runtime_with_fixture(state, 2, fixture_before["job_id"].as_str().unwrap().into(), Arc::new(move |options, count, bytes| {
+            observed.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move {
+                let warmup_unix = options.warmup_unix.unwrap();
+                let result = replay_with_detector_bounded(options.source, ReplayWindow {
+                    from_unix: options.from_unix, to_unix: options.to_unix, warmup_unix,
+                    required_history_minutes: 1440, cancel: options.cancel,
+                }, count, bytes, |bar| {
+                    let warmup = bar.open_time_unix < warmup_unix + 1439 * 60;
+                    Ok(ReplayObservation {
+                        status: if warmup { PushStatus::Warmup } else { PushStatus::Evaluated },
+                        setup: (bar.open_time_unix == signal_open && bar.close == "120" && bar.quote_turnover == "10000")
+                            .then(|| FixtureEvent { open_unix: bar.open_time_unix, price: bar.close.clone() }),
+                        skip_reason: warmup.then_some(SkipReason::InsufficientWarmup),
+                        missing_minutes: None,
+                    })
+                }).await?;
+                let params = options.params.unwrap();
+                Ok(ReplayRunResult {
+                    quality: result.quality,
+                    setups: result.setups.into_iter().map(|event| SpikeSetup {
+                        algorithm_id: params.algorithm_id().into(), algorithm_version: params.algorithm_version().into(),
+                        open_time_unix: event.open_unix, close_time_unix: event.open_unix + 60,
+                        close_price: event.price, params: params.clone(),
+                        details: Some(SetupDetails {
+                            growth_pct: Some("20.0000".into()), volume_long_ratio: Some("19.4619".into()),
+                            volume_short_ratio: Some("19.4619".into()), over_long: true, over_short: true, missing_minutes: 0,
+                        }),
+                    }).collect(),
+                    processed_minutes: result.processed_minutes, warmup_minutes: result.warmup_minutes,
+                    last_processed_unix: result.last_processed_unix, cancelled: result.cancelled, last_status: result.last_status,
+                })
+            })
+        })).await.unwrap();
+
+        wait(&pool, legacy_id, "completed").await;
+        wait(&pool, fixture_id, "completed").await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let (legacy_after, fixture_after) = (snapshot(legacy_id).await, snapshot(fixture_id).await);
+        for (before, after) in [(&legacy_before, &legacy_after), (&fixture_before, &fixture_after)] {
+            for key in ["study_id", "job_id", "revision", "source", "source_identity", "observed_through_unix", "request_origin"] {
+                assert_eq!(before[key], after[key], "changed {key}");
+            }
+            assert_eq!(after["token"].as_i64().unwrap(), before["token"].as_i64().unwrap() + 1);
+        }
+        assert_eq!(legacy_after["totals"], fixture_after["totals"]);
+        assert_eq!(fixture_after["totals"]["meanR"], 1.0);
+        let read_output = |id| {
+            let pool = pool.clone();
+            async move {
+                sqlx::query_as::<_, (Value, Value, Value)>("select r.setups,r.quality,(select jsonb_agg(s.row_data-'studyId'-'evaluatedAtUnix' order by s.signal_close_unix,s.id) from study_actual_setups s where s.run_id=r.id) from replay_runs r where r.actual_study_id=$1 and r.origin='study_actual'")
+                    .bind(id).fetch_one(&pool).await.unwrap()
+            }
+        };
+        let output = read_output(fixture_id).await;
+        assert_eq!(output, read_output(legacy_id).await);
+        assert_eq!(output.0.as_array().unwrap().len(), 1);
+        assert_eq!(output.2[0]["status"], "tp");
+        runtime.stop().await;
+        market.stop.cancel();
+        server.abort();
+        let _ = server.await;
+    }).await;
+}
+
+#[cfg(feature = "replay-test-support")]
+#[tokio::test]
+#[ignore = "requires isolated local TEST_DATABASE_URL ending _test with CREATEDB"]
+async fn actual_module_selected_by_saved_identity() {
+    use setups_api::study_actual::{admit_actual_fixture, start_actual_runtime_with_modules};
+    use setups_detector::replay_test_support::SECOND_FIXTURE;
+    use setups_domain::parameter_metadata::AlgorithmIdentity;
+    const ALLOWED: &[AlgorithmIdentity] = &[SECOND_FIXTURE.identity];
+
+    isolated(|pool| async move {
+        let cutoff = chrono::Utc::now().timestamp().div_euclid(60) * 60;
+        let start = cutoff - 600;
+        let (app, state, market, server) = fixture(&pool, start).await;
+        let study = seed(&pool, start).await;
+        let params = json!({"history":{"minutes":4},"label":"saved-not-default"});
+        let id = SECOND_FIXTURE.identity.algorithm_id;
+        let update_identity = |study, algorithm: &'static str, version: &'static str, params: Value| {
+            let pool = pool.clone();
+            async move {
+                sqlx::query("update optimization_studies set algorithm_id=$2, spec=spec||jsonb_build_object('algorithmId',$2,'algorithmVersion',$3::text,'algorithmParams',$4::jsonb),result=jsonb_set(result,'{best,params}',$4) where id=$1")
+                    .bind(study).bind(algorithm).bind(version).bind(params).execute(&pool).await.unwrap();
+            }
+        };
+        update_identity(study, id, "wrong-version", params.clone()).await;
+        assert_eq!(admit_actual_fixture(&state,"admin",study,cutoff,ALLOWED).await.unwrap_err(), "algorithm_version_unavailable");
+        update_identity(study, id, SECOND_FIXTURE.identity.version, json!({"history":{"minutes":1441}})).await;
+        assert_eq!(admit_actual_fixture(&state,"admin",study,cutoff,ALLOWED).await.unwrap_err(), "winning_parameters_unavailable");
+        assert!(db::get(&pool,"admin",study).await.unwrap().is_none());
+        update_identity(study, id, SECOND_FIXTURE.identity.version, params.clone()).await;
+        let short = seed(&pool,start).await;
+        update_identity(short, "resistance_short", "unused", json!({})).await;
+        for (study, algorithm, automatic_status) in [(study,id,StatusCode::BAD_REQUEST),(short,"resistance_short",StatusCode::CONFLICT)] {
+            assert_eq!(http(&app,"POST",&format!("/v1/optimization-studies/{study}/actual/refresh")).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+            assert_eq!(http_body(&app,"PUT",&format!("/v1/optimization-studies/actual/continuous?algorithmId={algorithm}"),
+                json!({"enabled":true,"revision":1,"fromDate":"2026-11-22","timeZone":"UTC"})).await.0,automatic_status);
+            assert!(db::get(&pool,"admin",study).await.unwrap().is_none());
+        }
+
+        let mut limited = ReplayState {
+            pool: pool.clone(), auth: state.auth.clone(), market_url: state.market_url.clone(),
+            market_key: state.market_key.clone(), limits: state.limits,
+        };
+        limited.limits.max_work_minutes = 15;
+        assert!(matches!(admit_actual_fixture(&limited,"admin",study,cutoff,ALLOWED).await.unwrap(), db::Admission::Resource));
+        assert!(db::get(&pool,"admin",study).await.unwrap().is_none());
+        limited.limits.max_work_minutes = 16;
+        let db::Admission::Created(queued) = admit_actual_fixture(&limited,"admin",study,cutoff,ALLOWED).await.unwrap()
+            else { panic!("fixture admission did not create a queued row") };
+        assert_eq!(queued["sourceFacts"]["params"], params);
+        assert_eq!(queued["sourceFacts"]["selectionFromOpenUnix"], start-120);
+        assert_eq!(queued["work_minutes"], 16);
+        let runtime = start_actual_runtime_with_modules(state.clone(), 2, ALLOWED).await.unwrap();
+        let done = wait(&pool,study,"completed").await;
+        for key in ["sourceFacts","source_identity","job_id","revision","observed_through_unix"] {
+            assert_eq!(done[key],queued[key], "changed {key}");
+        }
+        assert_eq!(done["report"]["provenance"]["manifest"][0]["readFromUnix"], cutoff-16*60);
+        let exported:Value=sqlx::query_scalar("select setups from replay_runs where actual_study_id=$1").bind(study).fetch_one(&pool).await.unwrap();
+        assert_eq!(exported.as_array().unwrap().len(),1);
+        assert_eq!(exported[0]["algorithmId"],id);
+        assert_eq!(exported[0]["algorithmVersion"],SECOND_FIXTURE.identity.version);
+        assert_eq!(exported[0]["label"],"saved-not-default");
+        assert_eq!(exported[0]["closeTimeUnix"],start);
+        assert_eq!(done["totals"]["total"],1);
+        runtime.stop().await;
+
+        let db::Admission::Created(_) = admit_actual_fixture(&state,"admin",study,cutoff,ALLOWED).await.unwrap()
+            else { panic!("fixture re-admission failed") };
+        sqlx::query("update study_actualizations set source=jsonb_set(source,'{algorithmVersion}',to_jsonb('wrong-version'::text)) where study_id=$1")
+            .bind(study).execute(&pool).await.unwrap();
+        let reads = market.calls.load(Ordering::SeqCst);
+        let runtime = start_actual_runtime_with_modules(state,2,ALLOWED).await.unwrap();
+        let failed = wait(&pool,study,"failed").await;
+        assert_eq!(failed["error"]["code"], "study_actual_algorithm_version_unavailable");
+        assert!(failed["batch_id"].is_null());
+        assert_eq!(market.calls.load(Ordering::SeqCst),reads);
+        runtime.stop().await;
+        market.stop.cancel();server.abort();let _ = server.await;
+    }).await;
+}
+
+async fn numeric_history_roundtrip(params: setups_domain::AlgorithmParams) {
+    isolated(move |pool| async move {
+        let start = chrono::Utc::now().timestamp().div_euclid(60) * 60 - 600;
+        let algorithm = params.algorithm_id();
+        let version = params.algorithm_version();
+        let spike_drop = matches!(&params, setups_domain::AlgorithmParams::SpikeDrop(_));
+        let id = seed_numeric(&pool, start, params).await;
+        let (app, state, market, server) = numeric_fixture(&pool, start, spike_drop).await;
         let original: String = sqlx::query_scalar(
             "select md5(to_jsonb(s)::text) from optimization_studies s where id=$1",
         )
@@ -810,6 +1053,9 @@ async fn real_history_http_is_canonical_before_first_refresh_queued_and_complete
         let (status, queued) = http(&app, "POST", &format!("{actual}/refresh")).await;
         assert_eq!(status, StatusCode::ACCEPTED, "{queued}");
         canonical(&queued, id);
+        let queued_head = db::get(&pool, "admin", id).await.unwrap().unwrap();
+        assert_eq!(queued_head["sourceFacts"]["algorithmId"], algorithm);
+        assert_eq!(queued_head["sourceFacts"]["algorithmVersion"], version);
         let (_, pending) = http(&app, "GET", &history).await;
         assert_eq!(
             pending["studies"][0]["actual"],
@@ -821,7 +1067,13 @@ async fn real_history_http_is_canonical_before_first_refresh_queued_and_complete
         canonical(&pending["studies"][0]["actual"], id);
         let runtime = start_actual_runtime(state, 2).await.unwrap();
         let completed = wait(&pool, id, "completed").await;
+        for key in ["job_id", "revision", "sourceFacts"] {
+            assert_eq!(completed[key], queued_head[key], "changed {key}");
+        }
         let (status, detail) = http(&app, "GET", &actual).await;
+        assert_eq!(completed["observed_through_unix"], queued["observedThroughUnix"]);
+        assert_eq!(detail["observedThroughUnix"], queued["observedThroughUnix"]);
+        assert_eq!(queued["observedThroughUnix"].as_i64().unwrap() % 60, 0);
         assert_eq!(status, StatusCode::OK);
         canonical(&detail, id);
         assert_eq!(

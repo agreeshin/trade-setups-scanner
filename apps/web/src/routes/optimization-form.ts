@@ -80,6 +80,10 @@ export interface ScopeDraft {
 }
 export const initialScope = (): ScopeDraft => ({ from: "", to: "", symbols: "", direction: "short", setupMaturity: "0", horizonMinutes: "10080", tpLevels: DEFAULT_AXIS, slLevels: DEFAULT_AXIS, minClosedPerCell: "1", minSetupsPerDay: "4", seed: "42", maxTrials: "256", maxSeconds: "3600", trendMode: "mean", trendBendDays: "linear", trendBlendLambda: "0.7", minForecastExpectancy: "0", forecast: initialForecastRecipeDraft() });
 
+export function restoreStudyDirection(directions: Algorithm["studyDirections"], direction: ScopeDraft["direction"]): ScopeDraft["direction"] {
+  return directions.includes(direction) ? direction : directions[0];
+}
+
 export function restoreDomains(fields: SearchField[], baseline: AlgorithmParams, search: Record<string, ParameterValue[]>): DomainDrafts {
   return Object.fromEntries(fields.map((field) => [field.key, {
     baseline: parameterText(getParameter(baseline, field)), search: Object.hasOwn(search, field.key),
@@ -88,7 +92,7 @@ export function restoreDomains(fields: SearchField[], baseline: AlgorithmParams,
 }
 
 function buildStudyParameters(algorithm: Algorithm, scope: ScopeDraft, catalog: CatalogInstrument[], params: DomainDrafts, analytics: DomainDrafts): ContinuousStudySpec {
-  if (algorithm.id === "resistance_short" && scope.direction !== "short") throw new Error("resistance_short поддерживает только SHORT.");
+  if (!algorithm.studyDirections.includes(scope.direction)) throw new Error(`Допустимые направления: только ${algorithm.studyDirections.join(", ").toUpperCase()}.`);
   if (scope.forecast?.method === "trend_sum_r") throw new Error("Тренд сумм в рисках доступен только для ручной Аналитики и графика Сетапов, не для исследований.");
   const trendMode = scope.trendMode ?? "mean";
   const trendBendDays = scope.forecast?.method === "trend" ? scope.forecast.bendDays : scope.trendBendDays ?? "linear";

@@ -475,6 +475,7 @@ fn shared_error(error:impl std::fmt::Display)->WorkerError {invalid(&error.to_st
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use setups_detector::PriceVolumeSpikeDetector;
     use setups_domain::SpikeParams;
 
     pub(crate) struct Fixture {

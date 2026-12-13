@@ -486,8 +486,8 @@ async fn postgres_fixed_batch_rolls_back_errors_stop_config_and_checkpoint_confl
     settings_set(&db.pool, "notifications", &json!({"maxAgeSeconds":3600}))
         .await
         .unwrap();
-    let algorithms = algorithms();
-    for a in &algorithms {
+    let expected = algorithms();
+    for a in &expected {
         settings_set(
             &db.pool,
             &format!("algorithm:{}", a.params.algorithm_id()),
@@ -497,6 +497,13 @@ async fn postgres_fixed_batch_rolls_back_errors_stop_config_and_checkpoint_confl
         .unwrap();
     }
     let item = item(41);
+    let algorithms = active_live_algorithms(&db.pool).await.unwrap();
+    assert_eq!(algorithms.len(), expected.len());
+    for (actual, expected) in algorithms.iter().zip(&expected) {
+        assert_eq!(actual.params.algorithm_id(), expected.params.algorithm_id());
+        assert_eq!(actual.config_hash, expected.config_hash);
+        assert_eq!(checkpoint_key(item.id, actual), checkpoint_key(item.id, expected));
+    }
     let now = chrono::Utc::now().timestamp().div_euclid(60) * 60;
     let mut symbol = Symbol::load(&db.pool, &item, &algorithms, now, now)
         .await

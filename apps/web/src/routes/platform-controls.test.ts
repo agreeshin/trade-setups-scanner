@@ -108,6 +108,15 @@ describe("picked date defaults", () => {
 });
 
 describe("platform mutation errors", () => {
+  it("distinguishes unavailable fixed live from invalid settings", async () => {
+    vi.stubGlobal("fetch", vi.fn()
+      .mockResolvedValueOnce(Response.json({ error: "native_live_unavailable" }, { status: 400 }))
+      .mockResolvedValueOnce(Response.json({ error: "invalid_body" }, { status: 400 })));
+    const save = () => writePlatform("/v1/algorithms/resistance_short", { enabled: true });
+    await expect(save()).rejects.toThrow("Для этого алгоритма нельзя включить сканирование с постоянными параметрами.");
+    await expect(save()).rejects.toThrow("Не удалось сохранить: HTTP 400");
+  });
+
   it("shows actionable resource admission details", async () => {
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(JSON.stringify({
       error: "resource_limit_exceeded:work_minutes:120:60",

@@ -22,6 +22,30 @@ it("distinguishes complete assessment with tolerated gaps from zero-gap input", 
   expect(screen.getByText(/На 100 пригодных оценённых минутах сигналы не найдены/)).toBeVisible();
   expect(fetcher).not.toHaveBeenCalled();
 });
+const prefix = { source: { canonicalStart: 0 } };
+const native = { ...prefix, kind: "resistance_short/replay-v1", evaluatedMinutes: 10, unavailableMinutes: 0, complete: true } as const;
+it("renders canonical history without numeric warmup fields and labels readiness intervals", async () => {
+  vi.stubGlobal("fetch", vi.fn(() => Promise.resolve(new Response(JSON.stringify({ available: true, offset: 0, limit: 50, total: 2,
+    intervals: [{ fromUnix: 0, toUnix: 60, reason: "historical_gap" }, { fromUnix: 60, toUnix: 660, reason: "ready" }] })))));
+  render(<Harness cacheHit value={{ ...native, status: "partial", unavailableMinutes: 1 }} />);
+  expect(screen.getByRole("heading", { name: /Частично пригодные данные/ })).toBeVisible();
+  expect(screen.getByText("Недоступно минут").nextElementSibling).toHaveTextContent("1");
+  expect(screen.getByText(/Начало канонического префикса/).nextElementSibling).not.toBeEmptyDOMElement();
+  expect(screen.getByText(/На 10 пригодных/)).toHaveTextContent(/не охватывает весь/);
+  await userEvent.click(screen.getByRole("button", { name: "Показать интервалы качества" }));
+  expect(await screen.findByText("Пропуск в истории")).toBeVisible();
+  expect(screen.getByText("Пригодно для оценки")).toBeVisible();
+});
+it("does not infer full coverage from a reservation, progress or termination alone", () => {
+  const { rerender } = render(<Harness value={prefix} />);
+  expect(screen.getByText(/качество и пригодность данных этого запуска неизвестны/)).toBeVisible();
+  rerender(<Harness value={{ ...native, complete: false }} />);
+  expect(screen.getByRole("heading", { name: /только обработанная часть/ })).toBeVisible();
+  rerender(<Harness value={{ ...native, status: "no_usable_data", evaluatedMinutes: 0, unavailableMinutes: 10 }} />);
+  expect(screen.getByText(/Это не успешный поиск/)).toBeVisible();
+  rerender(<Harness value={{ ...native, status: "complete" }} />);
+  expect(screen.getByText(/На 10 пригодных/)).not.toHaveTextContent(/не охватывает весь/);
+});
 it.each([null, undefined])("never turns unknown legacy quality %s into complete", (value) => {
   render(<><ReplayQualitySummary run={{ id: 7, cacheHit: false, ...(value === null ? { quality: null } : {}) }} panel={{ open: false, offset: 0 }} onPanel={() => undefined} revision={0} /><EmptyReplayResult quality={value} /></>);
   expect(screen.getByText("Качество не сохранено для этого запуска. Нулевое число сетапов не доказывает полноту анализа или пригодность данных.")).toBeVisible();

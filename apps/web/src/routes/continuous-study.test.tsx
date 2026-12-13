@@ -13,7 +13,7 @@ import type { Algorithm } from "./platform-controls";
 import { actualContinuousFixture } from "../../test/study-actual-fixture";
 import { resistanceAlgorithm } from "../../test/resistance-algorithm-fixture";
 
-const algorithm: Algorithm = { id: "future", name: "Stable service name", externalName: "Мой алгоритм", version: "1", description: "Metadata", enabled: false,
+const algorithm: Algorithm = { id: "future", name: "Stable service name", externalName: "Мой алгоритм", version: "1", description: "Metadata", enabled: false, studyDirections: ["short", "long"],
   params: { futureThreshold: "2.5", opaqueFixed: "kept" }, fields: [{ key: "futureThreshold", label: "Новый порог", type: "decimal", min: 0, max: 100, unit: "%", optimization: { enabledByDefault: true, values: ["1.5", "2.5"] } }] };
 const spec: OptimizationSpec = { algorithmId: "future", algorithmVersion: "1", algorithmParams: algorithm.params, algorithmSearch: {}, analyticsParams: { clusterEnabled: true, clusterGapMinutes: 480, timeShiftMinutes: 3, priceChangePct: 1 }, analyticsSearch: {}, instruments: [{ exchange: "bybit", category: "linear", symbol: "OLDUSDT" }], fromUnix: 1793491200, toUnix: 1794096000, direction: "short", setupMaturity: 0, horizonMinutes: 10080, tpLevels: [4], slLevels: [2], minClosedPerCell: 1, seed: 42, maxTrials: 256, maxSeconds: 3600 };
 function study(id: number, origin: "manual" | "continuous", status: OptimizationStudy["status"]): OptimizationStudy {
@@ -111,7 +111,7 @@ async function configure() {
 it("restores native resistance config and saves its nested baseline, subset domains and separate profiles unchanged", async () => {
   const original = globalThis.fetch;
   const config: ContinuousConfig = { lookbackDays: 30, minSetupsPerDay: [0, 0.6, 4], minMeanExpectancy: 0.15, adaptiveEnabled: false,
-    study: { ...spec, algorithmId: resistanceAlgorithm.id, algorithmVersion: resistanceAlgorithm.version, algorithmParams: { ...resistanceAlgorithm.params, requireDivergence: false },
+    study: { ...spec, direction: "long", algorithmId: resistanceAlgorithm.id, algorithmVersion: resistanceAlgorithm.version, algorithmParams: { ...resistanceAlgorithm.params, requireDivergence: false },
       algorithmSearch: { requireDivergence: [false, true], "pivot.leftMinutes": [360, 720], "imbalance.timeframes": [["15m", "2h"], ["1w"]], divergenceTimeframes: [["2m", "1M"], ["1h"]] } } };
   let current: ContinuousProcess = { algorithmId: resistanceAlgorithm.id, status: "stopped", configRevision: 1, config, activeStudyId: null, phase: null, error: null, slots: [] };
   vi.stubGlobal("fetch", vi.fn((path: string, init?: RequestInit) => {
@@ -141,6 +141,7 @@ it("restores native resistance config and saves its nested baseline, subset doma
   expect(controls.getByLabelText("Baseline: Требовать медвежью RSI-дивергенцию")).toHaveValue("false");
   expect(controls.getByLabelText("Baseline: Период RSI")).toHaveValue("14");
   expect(controls.getByLabelText("Направление сделки")).toBeDisabled();
+  expect(controls.getByLabelText("Направление сделки")).toHaveValue("short");
   expect(controls.getByLabelText("Зрелость (фиксирована)")).toBeDisabled();
   expect(controls.getByLabelText("Подбирать: Периоды RSI-дивергенции (ANY)")).toBeChecked();
   expect(controls.getByRole("checkbox", { name: "Значения: Периоды RSI-дивергенции (ANY), набор 1: 2m" })).toBeChecked();
@@ -149,6 +150,7 @@ it("restores native resistance config and saves its nested baseline, subset doma
   await waitFor(() => expect(requests.some((request) => request.path === "/v1/continuous-studies/resistance_short" && request.method === "PUT")).toBe(true));
   const payload = requests.find((request) => request.path === "/v1/continuous-studies/resistance_short" && request.method === "PUT")!.body as ContinuousConfig;
   expect(payload.study.algorithmParams).toEqual(config.study.algorithmParams);
+  expect(payload.study.direction).toBe("short");
   expect(payload.study.algorithmSearch).toEqual(config.study.algorithmSearch);
   expect(payload.minSetupsPerDay).toEqual([0, 0.6, 4]);
   expect(payload.study).not.toHaveProperty("minSetupsPerDay");

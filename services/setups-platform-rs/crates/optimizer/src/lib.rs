@@ -22,6 +22,7 @@ pub use checkpoint::{
 pub use continuous::*;
 pub use evaluation::{canonical_candidate_key, evaluate_candidate, score_matrix, snapshot_bytes};
 pub use evaluation::manual_forecast_observation_cutoff;
+pub use evaluation::{DetectorEvent, InputStats, PrepareDetector, PreparedDetector};
 mod trend;
 pub use trend::score_period_mean;
 pub use input_codec::{
@@ -31,9 +32,10 @@ pub use search::run_study;
 pub use search::run_study_with_original_minutes;
 pub use search::search_continuous_resumable;
 pub use search::{search_manual_resumable, export_manual_checkpoint_partial};
+pub use search::{ManualNumericModule, export_registered_manual_partial, search_registered_manual};
 pub use setups_replay::CancelToken;
 pub use types::*;
-pub use validation::{default_parameter_descriptors, required_input_bounds, validate_request};
+pub use validation::{ManualParameterContract, default_parameter_descriptors, required_input_bounds, validate_registered_manual_request, validate_request};
 pub use validation::parse_params as saved_algorithm_params;
 
 pub const OPTIMIZER_VERSION: &str = "plan-a-3";

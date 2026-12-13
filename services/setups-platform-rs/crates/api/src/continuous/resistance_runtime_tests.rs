@@ -151,6 +151,7 @@ fn lost_ack(stage: &'static str) -> (Persistence, Arc<AtomicUsize>) {
                 }
                 Ok(())
             })),
+            ..Persistence::default()
         },
         calls,
     )
@@ -458,7 +459,26 @@ async fn native_handoff_explicit_bridge_preserves_accepted_science_and_profile_c
         assert!(!storage::queue_handoff_after_native_consumer_ready(&pool, "other-owner", job.generation_id).await.unwrap());
         assert_eq!(profiles::accept_handoffs(&pool, "admin").await.unwrap(), 1);
         assert_eq!(profiles::accept_handoffs(&pool, "admin").await.unwrap(), 0);
-        profiles::set_permission(&pool, "admin", "resistance_short", true).await.unwrap();
+        assert!(matches!(profiles::set_permission(&pool, "admin", "resistance_short", true).await.unwrap(),
+            profiles::PermissionOutcome::Conflict("native_activation_authority_cut_closed")));
+        let listed = profiles::list(&pool, "admin", Some("resistance_short"), 0, 100).await.unwrap();
+        let profile = &listed["profiles"][0];
+        assert_eq!(profile["id"], job.slot_id);
+        assert_eq!(profile["acceptedGenerationId"], job.generation_id);
+        assert_eq!(profile["pendingGenerationId"], job.generation_id);
+        assert_eq!(profile["pendingStatus"], "warming");
+        assert_eq!(profile["desiredRunning"], true);
+        assert_eq!(profile["adaptiveEnabled"], false);
+        assert_eq!(profile["blockingReason"], "adaptive_permission_disabled");
+        assert_eq!(profile["selectedCell"], before["result"]["analytics"]["winner"]["recommendation"]);
+        assert_eq!(profile["meanExpectancy"].as_f64(), before["result"]["analytics"]["winner"]["mean_score"].as_f64());
+        let blocked = live::resistance::slot_projections(&pool, "admin").await.unwrap();
+        assert!(blocked.active.is_empty() && blocked.pending.is_empty());
+
+        // Model a previously admitted profile only in this disposable database.
+        let changed = sqlx::query("update adaptive_live_permissions set enabled=true where owner_id='admin' and algorithm_id='resistance_short' and not enabled")
+            .execute(&pool).await.unwrap();
+        assert_eq!(changed.rows_affected(), 1);
         let projected = live::resistance::slot_projections(&pool, "admin").await.unwrap();
         assert!(projected.active.is_empty());
         assert_eq!(projected.pending.len(), 1);
@@ -470,17 +490,26 @@ async fn native_handoff_explicit_bridge_preserves_accepted_science_and_profile_c
         assert_eq!(pending.profile.slot.selected_cell, before["result"]["analytics"]["winner"]["recommendation"]);
         assert_eq!(pending.profile.slot.min_setups_per_day, job.spec["minSetupsPerDay"].as_f64().unwrap());
         setups_worker::adaptive::resistance::Profile::parse(pending.profile.slot.clone()).unwrap();
-        let listed = profiles::list(&pool, "admin", Some("resistance_short"), 0, 100).await.unwrap();
-        assert_eq!(listed["profiles"][0]["selectedCell"], before["result"]["analytics"]["winner"]["recommendation"]);
-        assert_eq!(listed["profiles"][0]["meanExpectancy"].as_f64(), before["result"]["analytics"]["winner"]["mean_score"].as_f64());
+        assert!(matches!(profiles::set_permission(&pool, "admin", "resistance_short", false).await.unwrap(),
+            profiles::PermissionOutcome::Saved));
+
         let stop = profiles::ProfileCommand {expected_revision:1,expected_generation_id:job.generation_id,request_id:"native-handoff-stop-0001".into()};
         assert!(matches!(profiles::command(&pool, "admin", job.slot_id, false, &stop).await.unwrap(), profiles::CommandOutcome::Applied(_)));
         assert!(!storage::queue_handoff_after_native_consumer_ready(&pool, "admin", job.generation_id).await.unwrap());
         assert!(live::resistance::slot_projections(&pool, "admin").await.unwrap().pending.is_empty());
         profiles::acknowledge_stops(&pool, "admin").await.unwrap();
         let play = profiles::ProfileCommand {expected_revision:2,request_id:"native-handoff-play-0001".into(),..stop};
-        assert!(matches!(profiles::command(&pool, "admin", job.slot_id, true, &play).await.unwrap(), profiles::CommandOutcome::Applied(_)));
-        assert_eq!(live::resistance::slot_projections(&pool, "admin").await.unwrap().pending.len(), 1);
+        assert!(matches!(profiles::command(&pool, "admin", job.slot_id, true, &play).await.unwrap(),
+            profiles::CommandOutcome::Conflict("native_activation_authority_cut_closed")));
+        let listed = profiles::list(&pool, "admin", Some("resistance_short"), 0, 100).await.unwrap();
+        let stopped = &listed["profiles"][0];
+        assert_eq!(stopped["status"], "stopped");
+        assert_eq!(stopped["controlRevision"], 2);
+        assert_eq!(stopped["acceptedGenerationId"], job.generation_id);
+        assert_eq!(stopped["adaptiveEnabled"], false);
+        assert!(stopped["pendingGenerationId"].is_null());
+        let projected = live::resistance::slot_projections(&pool, "admin").await.unwrap();
+        assert!(projected.active.is_empty() && projected.pending.is_empty());
         let after: Value = sqlx::query_scalar("select jsonb_build_object('spec',spec,'result',result,'start',execution_started_at,'deadline',research_deadline,'cutoff',observation_cutoff) from continuous_generations where id=$1")
             .bind(job.generation_id).fetch_one(&pool).await.unwrap();
         assert_eq!(after, before, "handoff and controls cannot rewrite accepted science/start provenance");
@@ -527,12 +556,14 @@ async fn native_continuous_owner_dispatch_preserves_frozen_input_monitor_and_pol
         let (job, config, identity) = fixture(&pool, 120, mapped).await;
         setups_db::continuous::pause(&pool, "admin", "resistance_short").await.unwrap();
         setups_db::continuous::maintenance::set_paused(&pool, "admin", true).await.unwrap();
+        let job = recover(&pool, &job).await;
+        assert_eq!(mapped(&job).identity(&job).unwrap(), identity);
         let observed = Arc::new(AtomicUsize::new(0)); let seen = observed.clone();
         let persistence = Persistence { after_success: Some(Arc::new(move |stage| {
             assert_ne!(stage, "load", "native dispatch must precede legacy recovery/DTO decoding");
             if stage == "native_load" {seen.fetch_add(1, Ordering::SeqCst);}
             Ok(())
-        })) };
+        })), ..Persistence::default() };
         let shutdown = CancellationToken::new();
         super::super::run_owner(&pool, &job.lease, "http://127.0.0.1:1", "unused", &config, &shutdown, LeaseInstant::now(), &persistence).await.unwrap();
         assert_eq!(observed.load(Ordering::SeqCst), 1);
@@ -592,6 +623,7 @@ async fn native_checkpoint_committed_ack_retry_reuses_compact_store_for_next_pac
                 }
                 _ => Ok(()),
             })),
+            ..Persistence::default()
         };
         let error = run(
             &pool,

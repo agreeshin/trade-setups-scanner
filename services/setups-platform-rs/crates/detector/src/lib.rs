@@ -2,6 +2,115 @@ pub mod quality;
 pub mod resistance;
 pub mod shared;
 
+#[cfg(feature = "replay-test-support")]
+pub mod replay_test_support {
+    use serde_json::{Value, json};
+    use setups_domain::{DetectorBar, PushStatus, parameter_metadata::AlgorithmIdentity};
+
+    pub type ModuleReplayDetector = Box<dyn FnMut(&DetectorBar) -> (PushStatus, Option<Value>) + Send>;
+
+    pub struct ReplayModule {
+        pub identity: AlgorithmIdentity,
+        pub defaults: fn() -> Value,
+        pub warmup_minutes: fn(&Value) -> Result<i64, &'static str>,
+        factory: fn(AlgorithmIdentity, &Value, u64) -> ModuleReplayDetector,
+    }
+
+    impl ReplayModule {
+        pub fn prepare<'a>(&'a self, params: &'a Value) -> Result<(impl Fn() -> ModuleReplayDetector + use<'a>, u64), &'static str> {
+            let warmup = (self.warmup_minutes)(params)? as u64;
+            Ok((move || (self.factory)(self.identity, params, warmup), warmup))
+        }
+
+        pub fn detector(&self, params: &Value) -> Result<(ModuleReplayDetector, u64), &'static str> {
+            let (factory, warmup) = self.prepare(params)?;
+            Ok((factory(), warmup))
+        }
+    }
+
+    pub static FIXTURE: ReplayModule = ReplayModule {
+        identity: AlgorithmIdentity { algorithm_id: "replay-reservation-fixture", version: "1" },
+        defaults: || json!({"warmupMinutes": 7, "shape": {"values": ["a,b"], "enabled": true}}),
+        warmup_minutes: |params| params.get("warmupMinutes").and_then(Value::as_u64)
+            .filter(|value| *value <= 1440).map(|value| value as i64)
+            .ok_or("invalid_fixture_warmup"),
+        factory: |id, params, warmup| {
+            let params = params.clone();
+            let mut observed = 0;
+            Box::new(move |bar| {
+                observed += 1;
+                if observed <= warmup {
+                    return (PushStatus::Warmup, None);
+                }
+                let setup = (observed == warmup + 1).then(|| json!({
+                    "algorithmId": id.algorithm_id, "algorithmVersion": id.version,
+                    "openTimeUnix": bar.open_time_unix, "closeTimeUnix": bar.open_time_unix + 60,
+                    "closePrice": bar.close, "params": params,
+                }));
+                (PushStatus::Evaluated, setup)
+            })
+        },
+    };
+
+    pub static SECOND_FIXTURE: ReplayModule = ReplayModule {
+        identity: AlgorithmIdentity { algorithm_id: "replay-second-fixture", version: "2" },
+        defaults: || json!({"history": {"minutes": 3}, "label": "second"}),
+        warmup_minutes: |params| params.pointer("/history/minutes").and_then(Value::as_u64)
+            .filter(|value| *value <= 1440).map(|value| value as i64)
+            .ok_or("invalid_second_fixture_history"),
+        factory: |id, params, warmup| {
+            let params = params.clone();
+            let mut observed = 0;
+            Box::new(move |bar| {
+                observed += 1;
+                if observed <= warmup {
+                    return (PushStatus::Warmup, None);
+                }
+                let setup = (observed == warmup + 2).then(|| json!({
+                    "algorithmId": id.algorithm_id, "algorithmVersion": id.version,
+                    "openTimeUnix": bar.open_time_unix, "closeTimeUnix": bar.open_time_unix + 60,
+                    "closePrice": bar.close, "params": params, "label": params["label"],
+                }));
+                (PushStatus::Evaluated, setup)
+            })
+        },
+    };
+
+    pub fn replay_module(algorithm_id: &str, version: &str) -> Option<&'static ReplayModule> {
+        [&FIXTURE, &SECOND_FIXTURE, &CONTINUOUS_FIXTURE].into_iter().find(|module| {
+            (module.identity.algorithm_id, module.identity.version) == (algorithm_id, version)
+        })
+    }
+
+    pub static CONTINUOUS_FIXTURE: ReplayModule = ReplayModule {
+        identity: AlgorithmIdentity { algorithm_id: "replay-continuous-fixture", version: "1" },
+        defaults: || json!({"history": {"minutes": 1}, "trigger": {"close": "120"}}),
+        warmup_minutes: |params| {
+            let exact_shape = params.as_object().is_some_and(|obj| obj.len() == 2)
+                && ["history", "trigger"].iter().all(|key| params[key].as_object().is_some_and(|obj| obj.len() == 1));
+            let valid_trigger = params.pointer("/trigger/close").and_then(Value::as_str)
+                .is_some_and(|price| exact_shape && matches!(price, "110" | "120"));
+            params.pointer("/history/minutes").and_then(Value::as_u64)
+                .filter(|value| (1..=1440).contains(value) && valid_trigger)
+                .map(|value| value as i64).ok_or("invalid_continuous_fixture_parameters")
+        },
+        factory: |id, params, warmup| {
+            let params = params.clone();
+            let mut observed = 0;
+            Box::new(move |bar| {
+                observed += 1;
+                if observed <= warmup { return (PushStatus::Warmup, None); }
+                let event = (params["trigger"]["close"] == bar.close).then(|| json!({
+                    "algorithmId": id.algorithm_id, "algorithmVersion": id.version,
+                    "openTimeUnix": bar.open_time_unix, "closeTimeUnix": bar.open_time_unix + 60,
+                    "closePrice": bar.close, "params": params, "eventKind": "fixture_threshold",
+                }));
+                (PushStatus::Evaluated, event)
+            })
+        },
+    };
+}
+
 pub use resistance::{ResistanceShortDetector, ResistanceDetectorIdentity, ResistanceBootstrap,
     ResistanceDecision, ResistancePushResult, ResistanceShortSetup, ResistanceShortDirection,
     ResistanceDetectorError};
@@ -13,13 +122,19 @@ use setups_domain::decimal::{
     Decimal, DecimalError, ZERO, add, compare_scaled, mul_by_i128, ratio, sub,
 };
 use setups_domain::{
-    AlgorithmParams, DetectorBar, PushResult, PushStatus, SPIKE_ALGORITHM_ID,
-    SPIKE_ALGORITHM_VERSION, SPIKE_DROP_ALGORITHM_ID, SPIKE_DROP_ALGORITHM_VERSION, SetupDetails,
-    SkipReason, SpikeDropParams, SpikeParams, SpikeSetup,
+    AlgorithmParams, DetectorBar, PushResult, PushStatus, SetupDetails, SkipReason,
+    SpikeDropParams, SpikeParams, SpikeSetup,
 };
 
 const MINUTE_SECONDS: i64 = 60;
 const HUNDRED: Decimal = Decimal { int: 100, scale: 0 };
+
+fn price_threshold(params: &AlgorithmParams, pct: Decimal) -> Result<(bool, Decimal), DecimalError> {
+    match params {
+        AlgorithmParams::Spike(_) => Ok((false, add(HUNDRED, pct)?)),
+        AlgorithmParams::SpikeDrop(_) => Ok((true, sub(HUNDRED, pct)?)),
+    }
+}
 
 struct CloseEntry {
     time: i64,
@@ -52,6 +167,17 @@ pub struct PriceVolumeSpikeDetector {
     last_setup_time: Option<i64>,
 }
 
+/// Numeric detector registration keyed by the decoded parameter variant.
+pub fn create_numeric_detector(
+    params: AlgorithmParams,
+    last_setup_time: Option<i64>,
+) -> Result<PriceVolumeSpikeDetector, DecimalError> {
+    match params {
+        AlgorithmParams::Spike(params) => PriceVolumeSpikeDetector::new(params, last_setup_time),
+        AlgorithmParams::SpikeDrop(params) => PriceVolumeSpikeDetector::new_drop(params, last_setup_time),
+    }
+}
+
 impl PriceVolumeSpikeDetector {
     pub fn new(params: SpikeParams, last_setup_time: Option<i64>) -> Result<Self, DecimalError> {
         Self::with_params(AlgorithmParams::Spike(params), last_setup_time)
@@ -82,20 +208,9 @@ impl PriceVolumeSpikeDetector {
             / gap_divisor) as usize;
 
         let pct = Decimal::parse(params.price_pct())?;
-        let (algorithm_id, algorithm_version, price_drop, price_bound) = match &params {
-            AlgorithmParams::Spike(_) => (
-                SPIKE_ALGORITHM_ID,
-                SPIKE_ALGORITHM_VERSION,
-                false,
-                add(HUNDRED, pct)?,
-            ),
-            AlgorithmParams::SpikeDrop(_) => (
-                SPIKE_DROP_ALGORITHM_ID,
-                SPIKE_DROP_ALGORITHM_VERSION,
-                true,
-                sub(HUNDRED, pct)?,
-            ),
-        };
+        let (price_drop, price_bound) = price_threshold(&params, pct)?;
+        let algorithm_id = params.algorithm_id();
+        let algorithm_version = params.algorithm_version();
         let price_numerator = price_bound.int;
         let price_denominator = 100i128
             .checked_mul(10i128.pow(price_bound.scale))
@@ -438,6 +553,24 @@ mod tests {
             last = Some(detector.push(entry).expect("push succeeds"));
         }
         last.expect("at least one bar")
+    }
+
+    #[test]
+    fn registered_numeric_detectors_match_legacy_replay_output() {
+        for (params, close) in [
+            (AlgorithmParams::Spike(spike_params()), "112"),
+            (AlgorithmParams::SpikeDrop(drop_params()), "88"),
+        ] {
+            let mut registered = create_numeric_detector(params.clone(), None).unwrap();
+            let mut legacy = PriceVolumeSpikeDetector::with_params(params, None).unwrap();
+            let mut emitted = false;
+            for entry in series(close, "10", "3000") {
+                let result = registered.push(&entry).unwrap();
+                emitted |= result.setup.is_some();
+                assert_eq!(result, legacy.push(&entry).unwrap());
+            }
+            assert!(emitted);
+        }
     }
 
     #[test]

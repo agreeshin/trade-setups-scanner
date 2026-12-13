@@ -8,8 +8,8 @@ use setups_db::push::{
 use setups_db::runs::{get_algorithm_params, insert_live_setup, last_live_setup_open_time};
 use setups_db::{settings_get, settings_set};
 use setups_domain::{
-    AlgorithmParams, PushStatus, SPIKE_ALGORITHM_ID, SPIKE_ALGORITHM_VERSION,
-    SPIKE_DROP_ALGORITHM_ID, SPIKE_DROP_ALGORITHM_VERSION, SpikeSetup,
+    AlgorithmParams, PushStatus, SpikeSetup,
+    parameter_metadata::{ALGORITHMS, FixedLivePath},
 };
 use setups_mdclient::{CatalogInstrument, MarketDataClient};
 use setups_replay::{CandleSource, ReplayRunOptions, replay_run};
@@ -47,14 +47,14 @@ fn live_config_hash(version: &str, params_value: &Value) -> String {
 
 async fn active_live_algorithms(pool: &PgPool) -> Result<Vec<LiveAlgorithm>, WorkerError> {
     let mut algorithms = Vec::new();
-    for (algorithm_id, version, checkpoint_suffix) in [
-        (SPIKE_ALGORITHM_ID, SPIKE_ALGORITHM_VERSION, ""),
-        (
-            SPIKE_DROP_ALGORITHM_ID,
-            SPIKE_DROP_ALGORITHM_VERSION,
-            ":price_drop_volume_spike",
-        ),
-    ] {
+    for live in ALGORITHMS {
+        let FixedLivePath::Numeric { checkpoint_suffix } = live.fixed else {
+            continue;
+        };
+        let algorithm_id = live.identity.algorithm_id;
+        let registration = live.numeric.ok_or_else(|| {
+            WorkerError::Source(format!("fixed live algorithm is not registered: {algorithm_id}"))
+        })?;
         let stored = settings_get(pool, &format!("algorithm:{algorithm_id}")).await?;
         if stored.as_ref().and_then(|value| value.get("enabled")) == Some(&Value::Bool(false)) {
             continue;
@@ -64,7 +64,7 @@ async fn active_live_algorithms(pool: &PgPool) -> Result<Vec<LiveAlgorithm>, Wor
             return Err(WorkerError::Source("fixed live configuration changed during read".into()));
         }
         let params_value = serde_json::to_value(&params).unwrap_or(Value::Null);
-        let config_hash = live_config_hash(version, &params_value);
+        let config_hash = live_config_hash(registration.version, &params_value);
         algorithms.push(LiveAlgorithm {
             params,
             config_hash,

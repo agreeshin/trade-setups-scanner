@@ -5,6 +5,7 @@ use crate::DbError;
 use crate::diagnostics::{self, Level};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use setups_domain::parameter_metadata::{AdaptiveLivePath, algorithm_registration};
 use sqlx::{PgPool, Postgres, Row, Transaction};
 
 pub mod native_activation;
@@ -69,10 +70,7 @@ pub async fn set_permission(
     algorithm: &str,
     enabled: bool,
 ) -> Result<PermissionOutcome, DbError> {
-    if enabled
-        && algorithm == setups_domain::resistance::RESISTANCE_SHORT_ALGORITHM_ID
-        && !native_activation::AUTHORITY_CUT_READY
-    {
+    if enabled && is_native_adaptive(algorithm) && !native_activation::AUTHORITY_CUT_READY {
         return Ok(PermissionOutcome::Conflict(
             "native_activation_authority_cut_closed",
         ));
@@ -182,6 +180,14 @@ pub async fn accept_handoffs(pool: &PgPool, owner: &str) -> Result<usize, DbErro
     }
     result
 }
+
+fn is_native_adaptive(algorithm: &str) -> bool {
+    matches!(
+        algorithm_registration(algorithm).map(|entry| entry.adaptive),
+        Some(AdaptiveLivePath::Native)
+    )
+}
+
 async fn accept_handoffs_inner(
     pool: &PgPool,
     owner: &str,
@@ -214,12 +220,8 @@ async fn accept_handoffs_inner(
     for row in rows {
         let id: i64 = row.try_get("slot_id")?;
         let generation: i64 = row.try_get("generation_id")?;
-        let mut fields = handoff_diagnostics(
-            generation,
-            id,
-            row.try_get("study_id")?,
-            &row.try_get::<String, _>("algorithm_id")?,
-        );
+        let algorithm: &str = row.try_get("algorithm_id")?;
+        let mut fields = handoff_diagnostics(generation, id, row.try_get("study_id")?, algorithm);
         fields["config_revision"] = row.try_get::<i64, _>("config_revision")?.into();
         fields["attempt"] = row.try_get::<i32, _>("live_init_attempts")?.into();
         fields["attempt_limit"] = row.try_get::<i32, _>("live_init_attempt_limit")?.into();
@@ -281,9 +283,9 @@ async fn accept_handoffs_inner(
                     Some(json!({"code":"profile_running_limit","limit":limits.running_profiles}));
             }
             sqlx::query("insert into adaptive_profiles(id,owner_id,algorithm_id,min_setups_per_day,desired_running,accepted_generation_id,error) values($1,$2,$3,$4::text::numeric,$5,$6,$7)")
-                .bind(id).bind(owner).bind(row.try_get::<String,_>("algorithm_id")?).bind(row.try_get::<String,_>("frequency")?)
+                .bind(id).bind(owner).bind(algorithm).bind(row.try_get::<String,_>("frequency")?)
                 .bind(running).bind(generation).bind(&error).execute(&mut *tx).await?;
-            if running && row.try_get::<String,_>("algorithm_id")?=="resistance_short" {
+            if running && is_native_adaptive(algorithm) {
                 native_activation::initial_handoff_epoch_in(&mut tx,owner,id,generation).await?;
             }
         } else {
@@ -342,8 +344,8 @@ pub async fn list(
       'direction',coalesce(g.spec->'direction',c.spec->'direction'),
       'blockingReason',case when not a.enabled then 'adaptive_permission_disabled' when not exists(select 1 from settings where key='live' and value->'enabled'='true'::jsonb) then 'global_live_disabled' else null end,
       'studyId',c.study_id,'activeStudyId',g.study_id,'pendingStudyId',n.study_id,
-      'meanExpectancy',case when c.algorithm_id='resistance_short' then (case when g.id is not null then g.result else c.result end#>>'{analytics,winner,mean_score}')::double precision else case when g.id is not null then coalesce((g.result->>'meanExpectancy')::double precision,s.mean_expectancy) else (c.result->>'meanExpectancy')::double precision end end,
-      'selectedCell',case when c.algorithm_id='resistance_short' then case when g.id is not null then g.result else c.result end#>'{analytics,winner,recommendation}' else case when g.id is not null then g.result->'selectedCell' else c.result->'selectedCell' end end,
+      'meanExpectancy',case when c.algorithm_id = any($5::text[]) then (case when g.id is not null then g.result else c.result end#>>'{analytics,winner,mean_score}')::double precision else case when g.id is not null then coalesce((g.result->>'meanExpectancy')::double precision,s.mean_expectancy) else (c.result->>'meanExpectancy')::double precision end end,
+      'selectedCell',case when c.algorithm_id = any($5::text[]) then case when g.id is not null then g.result else c.result end#>'{analytics,winner,recommendation}' else case when g.id is not null then g.result->'selectedCell' else c.result->'selectedCell' end end,
       'trendMode',case when g.id is not null then coalesce(g.spec->'trendMode','"mean"'::jsonb) else coalesce(c.spec->'trendMode','"mean"'::jsonb) end,
       'trendBlendLambda',case when (case when g.id is not null then g.spec else c.spec end)->>'trendMode'='blend' then coalesce((case when g.id is not null then g.spec else c.spec end)->'trendBlendLambda','0.7'::jsonb) else null end,
       'pendingAttempts',coalesce(n.live_init_attempts,c.live_init_attempts),
@@ -355,7 +357,8 @@ pub async fn list(
       left join continuous_generations g on g.id=s.active_generation_id
       left join continuous_generations n on n.id=s.pending_generation_id
       where p.owner_id=$1 and ($2::text is null or p.algorithm_id=$2) order by p.id offset $3 limit $4"#)
-        .bind(owner).bind(algorithm).bind(offset).bind(limit).fetch_all(&mut *tx).await?;
+        .bind(owner).bind(algorithm).bind(offset).bind(limit)
+        .bind(live::native_adaptive_ids()).fetch_all(&mut *tx).await?;
     for value in &mut rows {
         let spec = value
             .as_object_mut()
@@ -440,7 +443,7 @@ pub async fn command(
         return Ok(CommandOutcome::Conflict("profile_stopping"));
     }
     let was_running: bool = row.try_get("desired_running")?;
-    let is_native=row.try_get::<String,_>("algorithm_id")?=="resistance_short";
+    let is_native = is_native_adaptive(row.try_get("algorithm_id")?);
     // Receipt replay above remains exact; Stop below remains available.
     if is_native && play && !native_activation::AUTHORITY_CUT_READY {
         return Ok(CommandOutcome::Conflict("native_activation_authority_cut_closed"));

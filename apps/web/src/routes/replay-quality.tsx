@@ -14,7 +14,16 @@ export const qualityReasonLabels = {
   price_reference_missing: "Нет опорной цены для расчёта роста",
   gap_tolerance_exceeded: "Превышен допуск пропусков",
 };
-export interface ReplayQuality {
+const intervalLabels = {
+  ...qualityReasonLabels,
+  evaluated: "Пригодно для оценки",
+  ready: "Пригодно для оценки",
+  insufficient_history: "Недостаточно сохранённой истории",
+  warmup: "Прогрев индикаторов",
+  historical_gap: "Пропуск в истории",
+};
+
+interface WindowQuality {
   version: 1;
   state: "complete" | "partial" | "no_eligible_data" | "in_progress";
   requiredHistoryMinutes: number;
@@ -26,15 +35,39 @@ export interface ReplayQuality {
   assessedThroughUnix: number;
   reasonCounts: Record<keyof typeof qualityReasonLabels, number>;
 }
-export const qualityLabel = (quality: ReplayQuality | null | undefined): string => quality ? {
+// Before the first worker page the reservation contains only the source boundary.
+interface PrefixQuality {
+  source: { canonicalStart: number | null };
+  kind: "resistance_short/replay-v1";
+  complete: boolean;
+  status?: "complete" | "partial" | "no_usable_data";
+  evaluatedMinutes: number;
+  unavailableMinutes: number;
+}
+type PrefixReservation = Pick<PrefixQuality, "source"> & { kind?: never };
+export type ReplayQuality = WindowQuality | PrefixReservation | PrefixQuality;
+
+function qualityState(quality: ReplayQuality | null | undefined): WindowQuality["state"] | undefined {
+  if (!quality) return undefined;
+  if ("state" in quality) return quality.state;
+  if (!("kind" in quality) || quality.kind !== "resistance_short/replay-v1") return undefined;
+  if (!quality.complete || !quality.status) return "in_progress";
+  return quality.status === "no_usable_data" ? "no_eligible_data" : quality.status;
+}
+
+const qualityLabels = {
   complete: "Полностью оценён по настроенным допускам",
   partial: "Частично пригодные данные",
   no_eligible_data: "Нет пригодных данных",
   in_progress: "Оценена только обработанная часть",
-}[quality.state] : "Качество не сохранено";
+};
+export function qualityLabel(quality: ReplayQuality | null | undefined): string {
+  const state = qualityState(quality);
+  return state ? qualityLabels[state] : "Качество не сохранено";
+}
 
 interface QualityIntervalPage {
-  intervals: { fromUnix: number; toUnix: number; reason: "evaluated" | keyof typeof qualityReasonLabels }[];
+  intervals: { fromUnix: number; toUnix: number; reason: keyof typeof intervalLabels }[];
   offset: number;
   limit: number;
   total: number;
@@ -53,7 +86,7 @@ function QualityIntervals({ id, offset, revision, onPage }: { id: number; offset
       <TableBody>{state.data.intervals.slice(0, 50).map((interval, index) => <TableRow key={`${interval.fromUnix}-${index}`}>
         <TableCell>{localTime(interval.fromUnix)}</TableCell>
         <TableCell>{localTime(interval.toUnix)}</TableCell>
-        <TableCell>{interval.reason === "evaluated" ? "Пригодно для оценки" : qualityReasonLabels[interval.reason]}</TableCell>
+        <TableCell>{intervalLabels[interval.reason] ?? interval.reason}</TableCell>
       </TableRow>)}</TableBody>
     </Table></div>
     {state.data.total === 0 && <p>Сохранённых интервалов пока нет.</p>}
@@ -83,23 +116,30 @@ export function ReplayQualitySummary({ run, panel, onPanel, revision }: {
     {quality && <InfoNote>Качество данных и статус выполнения различаются. Полная оценка означает пригодность всех минут по настроенным допускам, а не отсутствие любых пропусков входных данных.</InfoNote>}</div>
     <p className="text-sm">{run.cacheHit ? "Из кеша" : "Результат этого запуска"}. Исходное вычисление завершено: {run.qualityComputedAt ? formatIsoDateTime(run.qualityComputedAt) : "время не сохранено или расчёт не завершён"}.{run.qualitySourceRunId != null && ` Исходный запуск: #${run.qualitySourceRunId}.`}</p>
     {run.cacheHit && <p className="text-xs text-muted-foreground">Качество относится к исходным данным кешированного расчёта. Последующая дозагрузка истории не обновляет эту сводку.</p>}
-    {quality ? <>
+    {quality && "state" in quality ? <>
       <dl className="grid gap-2 text-sm sm:grid-cols-2">
         {[["Запрошено минут", quality.requestedMinutes], ["Рассмотрено минут", quality.evaluatedMinutes + quality.skippedMinutes], ["Оценено пригодных минут", quality.evaluatedMinutes], ["Из них с допустимыми пропусками окна", quality.evaluatedWithGapsMinutes], ["Пропущено непригодных минут", quality.skippedMinutes], ["Ещё не рассмотрено минут", quality.unassessedMinutes], ["Требуемая история (минут)", quality.requiredHistoryMinutes]].map(([label, value]) => <div key={label}><dt className="text-muted-foreground">{label}</dt><dd>{value}</dd></div>)}
         <div><dt className="text-muted-foreground">Граница рассмотренной части ({localTimezoneLabel()})</dt><dd>{localTime(quality.assessedThroughUnix)}</dd></div>
       </dl>
       {quality.unassessedMinutes > 0 && <p className="text-sm">Нерассмотренный остаток не является пропуском данных. Для отменённого или ошибочного запуска показан только сохранённый результат обработанной части.</p>}
       <details><summary className="cursor-pointer font-medium">Причины пропуска минут ({quality.skippedMinutes})</summary><dl className="mt-2 grid gap-2 text-sm sm:grid-cols-2">{(Object.keys(qualityReasonLabels) as (keyof typeof qualityReasonLabels)[]).map((reason) => <div key={reason}><dt className="text-muted-foreground">{qualityReasonLabels[reason]}</dt><dd>{quality.reasonCounts[reason]}</dd></div>)}</dl></details>
-    </> : <p>Качество не сохранено для этого запуска. Нулевое число сетапов не доказывает полноту анализа или пригодность данных.</p>}
+    </> : quality && "kind" in quality && quality.kind === "resistance_short/replay-v1" ? (
+      <dl className="grid gap-2 text-sm sm:grid-cols-2">
+        <div><dt className="text-muted-foreground">Оценено пригодных минут</dt><dd>{quality.evaluatedMinutes}</dd></div>
+        <div><dt className="text-muted-foreground">Недоступно минут</dt><dd>{quality.unavailableMinutes}</dd></div>
+        <div><dt className="text-muted-foreground">Начало канонического префикса ({localTimezoneLabel()})</dt><dd>{quality.source.canonicalStart == null ? "Неизвестно" : localTime(quality.source.canonicalStart)}</dd></div>
+      </dl>
+    ) : <p>Качество не сохранено для этого запуска. Нулевое число сетапов не доказывает полноту анализа или пригодность данных.</p>}
     <div><Button variant="outline" size="sm" aria-expanded={panel.open} onClick={() => onPanel({ ...panel, open: !panel.open })}>{panel.open ? "Скрыть интервалы качества" : "Показать интервалы качества"}</Button></div>
     {panel.open && <QualityIntervals key={`${run.id}-${panel.offset}`} id={run.id} offset={panel.offset} revision={revision} onPage={(offset) => onPanel({ open: true, offset })} />}
   </section></Card>;
 }
 
 export function EmptyReplayResult({ quality }: { quality: ReplayQuality | null | undefined }) {
-  if (!quality) return <p className="mt-3 text-muted-foreground">Сетапов нет; качество и пригодность данных этого запуска неизвестны.</p>;
-  if (quality.state === "no_eligible_data") return <p className="mt-3 text-muted-foreground">Нет пригодных данных для оценки. Это не успешный поиск с нулём сигналов.</p>;
+  const state = qualityState(quality);
+  if (!state || !quality || !("evaluatedMinutes" in quality)) return <p className="mt-3 text-muted-foreground">Сетапов нет; качество и пригодность данных этого запуска неизвестны.</p>;
+  if (state === "no_eligible_data") return <p className="mt-3 text-muted-foreground">Нет пригодных данных для оценки. Это не успешный поиск с нулём сигналов.</p>;
   if (quality.evaluatedMinutes === 0) return <p className="mt-3 text-muted-foreground">В сохранённой обработанной части нет оценённых пригодных минут; отсутствие сигналов пока не является результатом полного анализа.</p>;
-  return <p className="mt-3 text-muted-foreground">На {quality.evaluatedMinutes} пригодных оценённых минутах сигналы не найдены.{quality.state !== "complete" && " Результат не охватывает весь запрошенный диапазон."}</p>;
+  return <p className="mt-3 text-muted-foreground">На {quality.evaluatedMinutes} пригодных оценённых минутах сигналы не найдены.{state !== "complete" && " Результат не охватывает весь запрошенный диапазон."}</p>;
 }
 import { InfoNote } from "../components/ui/info-note";

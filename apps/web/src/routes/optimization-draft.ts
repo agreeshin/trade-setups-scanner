@@ -1,7 +1,8 @@
 import { useRef, useState } from "react";
 import { putOptimizationDraft } from "../lib/optimization-api";
 import { restoreForecastRecipeDraft } from "../lib/forecast-recipe";
-import type { DomainDrafts, ScopeDraft, SearchField } from "./optimization-form";
+import { restoreStudyDirection, type DomainDrafts, type ScopeDraft, type SearchField } from "./optimization-form";
+import type { Algorithm } from "./platform-controls";
 
 interface SharedScopeDraft {
   symbols: string;
@@ -151,13 +152,13 @@ export function createOptimizationDraft(
   return "manual" in mode ? { ...next, manual: mode.manual } : { ...next, continuous: mode.continuous };
 }
 
-export function applyOptimizationDraftScope(scope: ScopeDraft, draft: OptimizationFormDraft, mode: "manual" | "continuous", algorithmId?: string): ScopeDraft {
+export function applyOptimizationDraftScope(scope: ScopeDraft, draft: OptimizationFormDraft, mode: "manual" | "continuous", directions: Algorithm["studyDirections"]): ScopeDraft {
   return {
     ...scope,
     ...draft.shared.scope,
     forecast: draft.shared.scope.forecast,
     ...(mode === "manual" ? draft.manual : { setupMaturity: "0" }),
-    ...(algorithmId === "resistance_short" ? { direction: "short" as const } : {}),
+    direction: restoreStudyDirection(directions, draft.shared.scope.direction),
   };
 }
 

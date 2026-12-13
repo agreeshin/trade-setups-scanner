@@ -13,6 +13,7 @@ const subset = (key: string, label: string, value: string[], values: string[][])
 });
 
 export const resistanceAlgorithm: Algorithm = {
+  studyDirections: ["short"],
   id: "resistance_short", name: "Resistance short", externalName: "Resistance short", description: "SHORT resistance detector", version: "1.0.0", enabled: false,
   params: {
     approachDistancePct: 1, minScore: 3, cooldownMinutes: 5, requireDivergence: true,

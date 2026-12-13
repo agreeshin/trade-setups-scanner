@@ -494,27 +494,35 @@ pub fn trade_levels(entry_price: f64, tp_pct: f64, sl_pct: f64, direction: Trade
     }
 }
 
+#[inline]
+pub fn touches_tp(candle: &OhlcCandle, price: f64, direction: TradeDirection) -> bool {
+    match direction {
+        TradeDirection::Short => candle.low <= price,
+        TradeDirection::Long => candle.high >= price,
+    }
+}
+
+#[inline]
+pub fn touches_sl(candle: &OhlcCandle, price: f64, direction: TradeDirection) -> bool {
+    match direction {
+        TradeDirection::Short => candle.high >= price,
+        TradeDirection::Long => candle.low <= price,
+    }
+}
+
 /// Shared scanner; callers retain their distinct entry policy and scan origin.
 fn scan_limit(candles: &[OhlcCandle], direction: TradeDirection, tp_pct: f64, sl_pct: f64,
     entry_price: f64, entry_time_unix: i64, horizon_minutes: i64) -> LimitEvaluation {
     let scan_end_unix = entry_time_unix + horizon_minutes * MINUTE_SECONDS;
     let (tp_price, sl_price) = trade_levels(entry_price, tp_pct, sl_pct, direction);
-    let touches_tp = |candle: &OhlcCandle| match direction {
-        TradeDirection::Short => candle.low <= tp_price,
-        TradeDirection::Long => candle.high >= tp_price,
-    };
-    let touches_sl = |candle: &OhlcCandle| match direction {
-        TradeDirection::Short => candle.high >= sl_price,
-        TradeDirection::Long => candle.low <= sl_price,
-    };
     let mut start = lower_bound(candles, entry_time_unix);
     while start < candles.len() {
         let candle = &candles[start];
         if candle.open_time_unix >= scan_end_unix {
             break;
         }
-        let hit_sl = touches_sl(candle);
-        if hit_sl || touches_tp(candle) {
+        let hit_sl = touches_sl(candle, sl_price, direction);
+        if hit_sl || touches_tp(candle, tp_price, direction) {
             let close_time_unix = candle.open_time_unix;
             return LimitEvaluation {
                 status: if hit_sl {

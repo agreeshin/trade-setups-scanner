@@ -126,12 +126,28 @@ pub fn canonical_cache_key(query: &CacheQuery) -> String {
     )
 }
 
+/// Key for a module with normalized JSON parameters. Legacy runs must use
+/// `canonical_cache_key` even if their detector is no longer available.
+pub fn module_replay_cache_key(
+    identity: (&str, &str),
+    instrument: (&str, &str, &str),
+    range: (i64, i64),
+    mut effective_params: Value,
+) -> String {
+    use sha2::{Digest, Sha256};
+
+    effective_params.sort_all_objects();
+    let payload = serde_json::to_vec(&(identity, instrument, range, effective_params))
+        .expect("JSON replay key payload serializes");
+    format!("replay-json-v1:{:x}", Sha256::digest(payload))
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct CachedReplayResult {
     pub cache_key: String,
     pub quality: Option<ReplayQuality>,
     pub quality_source_run_id: Option<i64>,
-    pub setups: Vec<SpikeSetup>,
+    pub setups: Value,
     pub warmup_minutes: i64,
     pub processed_minutes: i64,
     pub computed_at: DateTime<Utc>,
@@ -158,7 +174,7 @@ pub struct ReplayRun {
     pub to_ts: DateTime<Utc>,
     pub algorithm_id: String,
     pub algorithm_version: String,
-    pub params: AlgorithmParams,
+    pub params: Value,
     pub status: String,
     pub cache_hit: bool,
 }
@@ -201,6 +217,9 @@ pub async fn cache_lookup(
     };
     let quality: Option<Value> = row.try_get("quality")?;
     let setups: Value = row.try_get("setups")?;
+    if !setups.as_array().is_some_and(|items| items.iter().all(Value::is_object)) {
+        return Err(DbError::Json("expected an array of replay setup objects".into()));
+    }
     Ok(Some(CachedReplayResult {
         cache_key: row.try_get("cache_key")?,
         quality: quality
@@ -210,7 +229,7 @@ pub async fn cache_lookup(
         quality_source_run_id: row
             .try_get::<Option<i32>, _>("quality_source_run_id")?
             .map(i64::from),
-        setups: serde_json::from_value(setups).map_err(json_error)?,
+        setups,
         warmup_minutes: i64::from(row.try_get::<i32, _>("warmup_minutes")?),
         processed_minutes: i64::from(row.try_get::<i32, _>("processed_minutes")?),
         computed_at: row.try_get("computed_at")?,
@@ -299,7 +318,7 @@ pub(crate) fn replay_run_from_row(row: &sqlx::postgres::PgRow) -> Result<ReplayR
         to_ts: row.try_get("to_ts")?,
         algorithm_id: row.try_get("algorithm_id")?,
         algorithm_version: row.try_get("algorithm_version")?,
-        params: serde_json::from_value(params).map_err(json_error)?,
+        params,
         status: row.try_get("status")?,
         cache_hit: row.try_get("cache_hit")?,
     })
@@ -343,17 +362,18 @@ pub async fn fail_interrupted_runs(pool: &PgPool) -> Result<u64, DbError> {
     Ok(result.rows_affected())
 }
 
-pub fn run_query(run: &ReplayRun) -> CacheQuery {
-    CacheQuery {
+pub fn run_query(run: &ReplayRun) -> Result<CacheQuery, DbError> {
+    // Keep the legacy key normalization even when the execution version was retired.
+    Ok(CacheQuery {
         exchange_code: run.exchange_code.clone(),
         category: run.category.clone(),
         symbol: run.symbol.clone(),
         algorithm_id: run.algorithm_id.clone(),
         algorithm_version: run.algorithm_version.clone(),
-        params: run.params.clone(),
+        params: serde_json::from_value(run.params.clone()).map_err(json_error)?,
         from_unix: ts_to_unix(run.from_ts),
         to_unix: ts_to_unix(run.to_ts),
-    }
+    })
 }
 
 #[cfg(test)]
@@ -377,6 +397,17 @@ mod tests {
             replay_name(Some("Мой запуск"), setups_domain::SPIKE_ALGORITHM_ID),
             "Мой запуск"
         );
+    }
+
+    #[test]
+    fn module_key_preserves_json_boundaries_and_sorts_nested_objects() {
+        let key = |params| module_replay_cache_key(("fixture", "1"), ("bybit", "linear", "TEST"), (60, 120), params);
+        let left = serde_json::json!({"nested":{"b":2,"a":1},"values":["a,b"]});
+        let reordered = serde_json::json!({"values":["a,b"],"nested":{"a":1,"b":2}});
+        let right = serde_json::json!({"values":["a","b"],"nested":{"a":1,"b":2}});
+        assert_eq!(canonical_params(&left), canonical_params(&right));
+        assert_eq!(key(left.clone()), key(reordered));
+        assert_ne!(key(left), key(right));
     }
 
     #[test]

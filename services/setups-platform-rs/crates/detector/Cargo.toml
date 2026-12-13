@@ -3,6 +3,9 @@ name = "setups-detector"
 version.workspace = true
 edition.workspace = true
 
+[features]
+replay-test-support = []
+
 [dependencies]
 setups-domain = { path = "../domain" }
 setups-indicators.workspace = true

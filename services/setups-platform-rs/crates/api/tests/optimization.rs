@@ -1206,7 +1206,13 @@ async fn candles(
     let start = query.after_unix.map_or(query.from_unix, |after| after + 60);
     let mut candles = Vec::new();
     for time in (start..query.to_unix).step_by(60).take(query.limit) {
-        let close = if time < 172800 { 100 } else { 110 };
+        let close = if time < 172800 {
+            100
+        } else if market.mode == 6 && time >= 173100 {
+            90 // Reverse the initial spike halfway through the signal window.
+        } else {
+            110
+        };
         candles.push(json!({"instrumentId":if market.mode==3 {43}else{42},"openTimeUnix":time,"open":close.to_string(),"high":(close+5).to_string(),"low":(close-5).to_string(),"close":close.to_string(),"volume":"100","quoteTurnover":"1000"}));
     }
     let last = candles.last().and_then(|c| c["openTimeUnix"].as_i64());
@@ -1254,6 +1260,87 @@ async fn market(
         axum::serve(listener, app).await.unwrap();
     });
     (url, requests, task)
+}
+
+#[tokio::test]
+#[ignore = "requires isolated TEST_DATABASE_URL ending in _test with CREATEDB"]
+async fn manual_spikes_preserve_winners_and_separate_history_after_execution() {
+    let db = TestDb::new().await;
+    let (url, requests, server) = market(Duration::ZERO, 6).await;
+    let runtime = start_optimization_runtime(db.pool.clone(), url, "key".into(), Default::default())
+        .await.unwrap();
+    let router = app(db.pool.clone(), Default::default());
+    let mut studies = Vec::new();
+    for (algorithm, threshold, direction, tp) in [
+        ("price_volume_spike", "priceGrowthPct", "long", 2),
+        ("price_drop_volume_spike", "priceDropPct", "short", 3),
+    ] {
+        let mut body = spec();
+        body["algorithmId"] = json!(algorithm);
+        body["direction"] = json!(direction);
+        body["tpLevels"] = json!([tp]);
+        body["slLevels"] = json!([8]);
+        // The baseline cannot fire. The winning parameters must come from the search.
+        body["algorithmParams"].as_object_mut().unwrap().remove("priceGrowthPct");
+        body["algorithmParams"][threshold] = json!("40");
+        body["algorithmSearch"][threshold] = json!(["40", "6"]);
+        body["maxTrials"] = json!(2);
+        let (status, created) = request(&router, "POST", "/v1/optimization-studies", body.clone()).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{created}");
+        let id = created["id"].as_i64().unwrap();
+        let row = wait_for(&db.pool, id, |s| !s.active()).await;
+        assert_eq!(row.status, "completed", "{algorithm}: {:?}", row.error);
+        studies.push((id, body, threshold, tp, row.result.unwrap()));
+    }
+    runtime.stop().await;
+    server.abort();
+    assert!(requests.load(Ordering::SeqCst) >= 2);
+    assert_ne!(studies[0].0, studies[1].0);
+    let reloaded = app(db.pool.clone(), Default::default());
+    for (id, body, threshold, tp, saved) in studies {
+        let algorithm = body["algorithmId"].as_str().unwrap();
+        let path = format!("/v1/optimization-studies?algorithmId={algorithm}");
+        let (status, page) = request(&reloaded, "GET", &path, Value::Null).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(page["total"], 1);
+        let summary = &page["studies"][0];
+        let (status, detail) = request(&reloaded, "GET", &format!("/v1/optimization-studies/{id}"), Value::Null).await;
+        assert_eq!(status, StatusCode::OK);
+        for record in [summary, &detail] {
+            assert_eq!(record["id"], id);
+            assert_eq!(record["status"], "completed");
+            assert_eq!(record["origin"], "manual");
+            for key in ["algorithmId", "algorithmVersion", "direction", "algorithmParams", "algorithmSearch"] {
+                assert_eq!(record["spec"][key], body[key], "{algorithm}: {key}");
+            }
+        }
+        assert_eq!(detail["result"], saved);
+        assert_eq!(saved["progress"]["evaluatedCandidates"], 2);
+        assert_eq!(saved["baseline"]["setupCount"], 0);
+        let best = &saved["best"];
+        let mut expected = body["algorithmParams"].clone();
+        expected[threshold] = json!("6");
+        assert_eq!(best["params"], expected, "{algorithm}: {saved}");
+        assert_eq!(best["partial"], false);
+        let cell = &best["matrix"][0];
+        assert_eq!(cell["tpPct"], tp as f64);
+        assert_eq!(cell["slPct"], 8.0);
+        assert_eq!(cell["tpCount"], 1);
+        assert_eq!(cell["slCount"], 0);
+        assert_eq!(cell["riskExpectancy"], tp as f64 / 8.0);
+        assert_eq!(best["score"], cell["riskExpectancy"]);
+        assert_eq!(summary["bestScore"], best["score"]);
+        assert_eq!(summary["currentPresentation"], detail["currentPresentation"]);
+        assert_eq!(detail["currentPresentation"]["status"], "available");
+        let snapshot = &detail["currentPresentation"]["snapshot"];
+        assert_eq!(snapshot["studyId"], id);
+        assert_eq!(snapshot["observationCutoff"], 173400 + 59 * 60);
+        for key in ["tpPct", "slPct", "tpCount", "slCount"] {
+            assert_eq!(snapshot[key], cell[key], "{algorithm}: {key}");
+        }
+        assert_eq!(snapshot["meanR"], best["score"]);
+    }
+    db.cleanup().await;
 }
 
 #[tokio::test]

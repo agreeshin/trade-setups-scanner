@@ -1,6 +1,6 @@
 //! Native manual orchestration. Terminal projection is intentionally returned to
 //! the caller: a native winner matrix is not the original minute-outcome ledger.
-use super::{Job, JobError, OptimizationConfig, database, resistance};
+use super::{Job, JobError, OptimizationConfig, PauseConfirmation, PauseRetryPolicy, confirm_pause, database, remaining_budget, resistance, wait_for_storage_retry};
 use crate::optimization::manual_frozen::resistance as frozen;
 use crate::optimization::snapshot::resistance::ResistanceSnapshotBounds;
 use serde_json::{Value, json};
@@ -249,7 +249,9 @@ async fn prepare(
             Ok(prepared) => return Ok(Preparation::Ready(prepared)),
             Err(error) if error.code == "persistence_unconfirmed" => {
                 available.store(false, Ordering::SeqCst);
-                tokio::select! { _ = stop.cancelled() => return Ok(Preparation::Interrupted(Interruption::Shutdown)), _ = tokio::time::sleep(Duration::from_millis(500)) => {} }
+                if !wait_for_storage_retry(stop).await {
+                    return Ok(Preparation::Interrupted(Interruption::Shutdown));
+                }
                 // Retry the same job/context. The fixed acquisition deadline
                 // and guarded committed frozen input are not reset.
             }
@@ -283,8 +285,7 @@ pub(super) async fn execute(
         .as_u64()
         .filter(|v| (1..=86400).contains(v))
         .ok_or_else(|| invalid("admitted native maxSeconds missing/invalid"))?;
-    let remaining = (seconds * 1000).saturating_sub(job.elapsed_ms().max(0) as u64);
-    let deadline = tokio::time::Instant::now() + Duration::from_millis(remaining);
+    let deadline = tokio::time::Instant::now() + remaining_budget(seconds, job.elapsed_ms());
     let mut events = events(job);
     let mut prepared = match prepare(
         pool, job, fallback, context, url, key, stop, available, deadline,
@@ -345,26 +346,11 @@ pub(super) async fn execute(
                     "Native research paused after committed boundary and joined cleanup",
                 );
                 let events = json!(events);
-                loop {
-                    if stop.is_cancelled() {
-                        return Ok(Exit::Deferred);
-                    }
-                    match storage::pause_ack(pool, job, &progress, &events).await {
-                        Ok(true) => {
-                            available.store(true, Ordering::SeqCst);
-                            return Ok(Exit::Paused);
-                        }
-                        Ok(false) => {
-                            return settle_stop(pool, job, fallback, context, stop, available)
-                                .await;
-                        }
-                        Err(error) if setups_db::continuous::recovery::is_transient(&error) => {
-                            available.store(false, Ordering::SeqCst);
-                            tokio::time::sleep(Duration::from_millis(500)).await;
-                        }
-                        Err(error) => return Err(database(error)),
-                    }
-                }
+                return match confirm_pause(pool, job, &progress, &events, stop, available, PauseRetryPolicy::TransientOnly).await.map_err(database)? {
+                    PauseConfirmation::Paused => Ok(Exit::Paused),
+                    PauseConfirmation::Deferred => Ok(Exit::Deferred),
+                    PauseConfirmation::Lost => settle_stop(pool, job, fallback, context, stop, available).await,
+                };
             }
             resistance::BoundaryAction::Stop => {
                 let result = prepared.into_stopped_result()?;
@@ -493,7 +479,9 @@ pub(super) async fn settle_stop(
             }
             Err(error) if error.code == "persistence_unconfirmed" => {
                 available.store(false, Ordering::SeqCst);
-                tokio::select! { _ = stop.cancelled() => return Ok(Exit::Deferred), _ = tokio::time::sleep(Duration::from_millis(500)) => {} }
+                if !wait_for_storage_retry(stop).await {
+                    return Ok(Exit::Deferred);
+                }
             }
             Err(error) => return Err(error),
         }

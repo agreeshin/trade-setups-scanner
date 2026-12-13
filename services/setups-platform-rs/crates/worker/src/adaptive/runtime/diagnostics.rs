@@ -31,6 +31,7 @@ pub(super) fn error_code(error: &WorkerError) -> &'static str {
             "source_decode"
         }
         WorkerError::Source(_) => "source_validation",
+        WorkerError::UnsupportedReplayAlgorithm => "unsupported_algorithm_version",
     }
 }
 

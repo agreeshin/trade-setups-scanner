@@ -71,12 +71,12 @@ it.each(["manual", "continuous"] as const)("restores an old %s draft as legacy d
   draft.shared.scope.trendBendDays = "30";
   const restored = restoreOptimizationDraft(JSON.parse(JSON.stringify(draft)), [], [], scope, {}, {});
   expect(restored).not.toBeNull();
-  const result = applyOptimizationDraftScope(scope, restored!, mode);
+  const result = applyOptimizationDraftScope(scope, restored!, mode, ["short", "long"]);
   expect(result.forecast).toBeUndefined();
   expect(result.trendMode).toBe("forecast");
   expect(result.trendBendDays).toBe("30");
   // Even applying a raw old draft must overwrite the new initial recipe.
-  expect(applyOptimizationDraftScope(scope, draft, mode).forecast).toBeUndefined();
+  expect(applyOptimizationDraftScope(scope, draft, mode, ["short", "long"]).forecast).toBeUndefined();
 });
 
 it("round-trips one shared custom probability draft across manual and continuous forms", () => {
@@ -84,7 +84,7 @@ it("round-trips one shared custom probability draft across manual and continuous
     forecast: { method: "decayed_probability", version: 1, halfLifeDays: "28", kappa: "5", priorPolicy: "gross_break_even" } as const };
   const draft = createOptimizationDraft(scope, {}, {}, null, { manual: { from: "", to: "", setupMaturity: "0", minSetupsPerDay: "4" } });
   const restored = restoreOptimizationDraft(JSON.parse(JSON.stringify(draft)), [], [], initialScope(), {}, {})!;
-  for (const mode of ["manual", "continuous"] as const) expect(applyOptimizationDraftScope(initialScope(), restored, mode).forecast).toEqual(scope.forecast);
+  for (const mode of ["manual", "continuous"] as const) expect(applyOptimizationDraftScope(initialScope(), restored, mode, ["short", "long"]).forecast).toEqual(scope.forecast);
   expect(draft.shared.scope.forecast).not.toBe(scope.forecast);
   expect(forecastRecipeLabel(buildForecastRecipe(scope.forecast), "7")).toContain("H 28 дней · κ 5");
 });

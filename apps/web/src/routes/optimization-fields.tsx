@@ -5,7 +5,7 @@ import { Field } from "../components/ui/field";
 import { Input } from "../components/ui/input";
 import { Select } from "../components/ui/select";
 import { InstrumentPicker, type CatalogInstrument } from "./instrument-picker";
-import { ANALYTICS_SEARCH_FIELDS, type DomainDrafts, type ScopeDraft, type SearchField } from "./optimization-form";
+import { ANALYTICS_SEARCH_FIELDS, restoreStudyDirection, type DomainDrafts, type ScopeDraft, type SearchField } from "./optimization-form";
 import { localTimezoneLabel, nowOnTodayDateChange, type Algorithm } from "./platform-controls";
 import { algorithmParameterLabel, formatParameter, groupIndicatorParameters, unlistedParameters } from "../lib/algorithm-parameters";
 import { ParameterInput, TimeframeChoices } from "../components/algorithm-parameter-input";
@@ -66,7 +66,7 @@ export function OptimizationFields({ algorithm, scope, onScopeChange, catalog, r
         <Field label="Начало периода сигналов">{(control) => <Input {...control} type="datetime-local" step={60} value={scope.from} onChange={(event) => onScopeChange({ from: event.target.value })} />}</Field>
         <Field label="Конец периода сигналов">{(control) => <Input {...control} type="datetime-local" step={60} value={scope.to} onChange={(event) => onScopeChange({ to: nowOnTodayDateChange(scope.to, event.target.value) })} />}</Field>
       </>}
-      <Field label="Направление сделки">{(control) => <Select {...control} disabled={algorithm.id === "resistance_short"} value={algorithm.id === "resistance_short" ? "short" : scope.direction} onChange={(event) => onScopeChange({ direction: event.target.value === "long" ? "long" : "short" })}><option value="short">SHORT</option>{algorithm.id !== "resistance_short" && <option value="long">LONG</option>}</Select>}</Field>
+      <Field label="Направление сделки">{(control) => <Select {...control} disabled={algorithm.studyDirections.length === 1} value={restoreStudyDirection(algorithm.studyDirections, scope.direction)} onChange={(event) => onScopeChange({ direction: event.target.value === "long" ? "long" : "short" })}>{algorithm.studyDirections.map((direction) => <option key={direction} value={direction}>{direction.toUpperCase()}</option>)}</Select>}</Field>
     </div>
     <InstrumentPicker catalog={catalog} symbols={scope.symbols} onChange={(symbols) => onScopeChange({ symbols })} disabled={!ready || disabled} limit={null} />
     <div className="grid gap-3 sm:grid-cols-2">

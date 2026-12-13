@@ -9,7 +9,7 @@ import { AlgorithmOptimizer, OptimizationStudyDialog } from "./algorithm-optimiz
 import { StudyActualSection } from "./study-actual-section";
 import type { OptimizationController } from "./use-optimization-studies";
 
-const algorithm = { id: "spike", version: "1", name: "Всплеск", description: "", fields: [], params: {}, enabled: false };
+const algorithm = { id: "spike", version: "1", name: "Всплеск", description: "", fields: [], params: {}, enabled: false, studyDirections: ["short", "long"] as const };
 const progress = { phase: "done", evaluatedCandidates: 2, scorableCandidates: 2, maxTrials: 10, elapsedSeconds: 60, bestScore: 0.5 };
 const study: OptimizationStudy = { id: 49, status: "completed", origin: "continuous", spec: { algorithmId: "spike", algorithmVersion: "1", algorithmParams: {}, algorithmSearch: {},
   analyticsParams: { clusterEnabled: true, clusterGapMinutes: 480, timeShiftMinutes: 0, priceChangePct: null }, analyticsSearch: {}, instruments: [], fromUnix: 1794000000, toUnix: 1794086400,

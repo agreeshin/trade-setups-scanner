@@ -12,6 +12,7 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use setups_db::continuous::{self as db, ADMIN_OWNER};
+use setups_domain::parameter_metadata::{AdaptiveLivePath, algorithm_registration, numeric_parameters};
 use setups_optimizer::{ContinuousContext, StudyRequest};
 use std::{
     sync::{
@@ -130,11 +131,11 @@ fn default_mean() -> f64 {
 }
 
 pub fn registered(id: &str) -> bool {
-    setups_optimizer::default_parameter_descriptors(id).is_ok()
+    numeric_parameters(id).is_some()
 }
 
 fn research_algorithm(id: &str) -> bool {
-    crate::controls::ALGORITHM_IDS.contains(&id)
+    crate::controls::continuous_adapter(id).is_some()
 }
 
 // HTTP research admission is separate from the legacy numeric optimizer registry.
@@ -143,11 +144,14 @@ fn normalize_config_with_runtime(
     algorithm: &str,
     runtime: &ContinuousRuntimeConfig,
 ) -> Result<ContinuousConfig, String> {
-    if algorithm == setups_domain::resistance::RESISTANCE_SHORT_ALGORITHM_ID {
-        return runtime::resistance_admission::normalize(config, runtime, &runtime::resistance_resources(runtime))
-            .map_err(|error| error.message);
+    match crate::controls::continuous_adapter(algorithm) {
+        Some(crate::controls::ContinuousAdapter::Resistance) => {
+            runtime::resistance_admission::normalize(config, runtime, &runtime::resistance_resources(runtime))
+                .map_err(|error| error.message)
+        }
+        Some(crate::controls::ContinuousAdapter::Legacy) => normalize_config(config, algorithm, &runtime.optimizer),
+        None => Err("unknown_algorithm".into()),
     }
-    normalize_config(config, algorithm, &runtime.optimizer)
 }
 
 pub fn normalize_config(
@@ -286,9 +290,6 @@ async fn save_live_permission(State(state):State<Arc<ContinuousState>>,headers:H
     if let Err(error)=guard_auth(&state.auth,&headers,true) {return error;}
     if !research_algorithm(&id) {return response(StatusCode::BAD_REQUEST,json!({"error":"invalid_algorithm_id"}));}
     let Ok(request)=serde_json::from_str::<LivePermissionRequest>(&body) else {return response(StatusCode::BAD_REQUEST,json!({"error":"invalid_live_permission"}));};
-    if id==setups_domain::resistance::RESISTANCE_SHORT_ALGORITHM_ID && request.enabled && !db::profiles::native_activation::AUTHORITY_CUT_READY {
-        return response(StatusCode::CONFLICT,json!({"error":"native_activation_authority_cut_closed"}));
-    }
     match db::profiles::set_permission(&state.pool,ADMIN_OWNER,&id,request.enabled).await {
         Ok(db::profiles::PermissionOutcome::Saved)=>response(StatusCode::OK,json!({"algorithmId":id,"enabled":request.enabled})),
         Ok(db::profiles::PermissionOutcome::Conflict(code))=>response(StatusCode::CONFLICT,json!({"error":code})),
@@ -360,9 +361,11 @@ pub async fn configure_profile_limits_from_env(pool:&sqlx::PgPool)->Result<(),St
 async fn live_readmission(State(state):State<Arc<ContinuousState>>,headers:HeaderMap,Path((algorithm,slot)):Path<(String,String)>,body:String)->Response {
     if let Err(error)=guard_auth(&state.auth,&headers,true) {return error;}
     let Ok(slot)=slot.parse::<i64>() else {return response(StatusCode::BAD_REQUEST,json!({"error":"invalid_live_readmission"}));};
+    let numeric = algorithm_registration(&algorithm)
+        .is_some_and(|entry| matches!(entry.adaptive, AdaptiveLivePath::Numeric));
     let parsed=serde_json::from_str::<db::readmission::LiveReadmissionRequest>(&body);
     let request=match parsed {
-        Ok(request) if registered(&algorithm) && slot>0 && request.validate().is_ok()=>request,
+        Ok(request) if numeric && slot>0 && request.validate().is_ok()=>request,
         _=>return response(StatusCode::BAD_REQUEST,json!({"error":"invalid_live_readmission"})),
     };
     match db::readmission::grant(&state.pool,ADMIN_OWNER,&algorithm,slot,&request).await {
@@ -620,6 +623,9 @@ mod tests {
             assert!(actual.study.get(field).is_none(), "{field} stays server-owned");
         }
         assert!(super::research_algorithm("resistance_short"));
+        assert!(super::research_algorithm(setups_domain::SPIKE_ALGORITHM_ID));
+        assert!(super::research_algorithm(setups_domain::SPIKE_DROP_ALGORITHM_ID));
+        assert!(!super::research_algorithm("missing"));
         assert!(!super::registered("resistance_short"));
         assert!(!super::registered("missing"));
         assert!(setups_optimizer::default_parameter_descriptors("resistance_short").is_err());

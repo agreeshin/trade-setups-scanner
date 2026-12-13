@@ -58,19 +58,88 @@ fn archive(archive:Option<core::ManualOriginalArchive>)->Option<setups_db::study
 }
 enum Exit {Completed(StudyOutcome,Option<core::ManualOriginalArchive>),Suspended,Deferred}
 
-pub(super) async fn execute(pool:&PgPool,job:Job,url:&str,key:&str,fallback:&OptimizationConfig,stop:&CancellationToken,available:&AtomicBool) {
-    if job.study.spec["algorithmId"]=="resistance_short" {
-        native_caller::execute(pool,&job,url,key,fallback,stop,available).await;
-        return;
+const STORAGE_RETRY_DELAY: Duration = Duration::from_millis(500);
+
+async fn wait_for_storage_retry(stop: &CancellationToken) -> bool {
+    tokio::select! {
+        _ = stop.cancelled() => false,
+        _ = tokio::time::sleep(STORAGE_RETRY_DELAY) => true,
     }
-    let _=execute_with_native(pool,job,url,key,fallback,stop,available,None).await;
+}
+
+fn remaining_budget(max_seconds: u64, elapsed_ms: i64) -> Duration {
+    Duration::from_millis(max_seconds.saturating_mul(1000).saturating_sub(elapsed_ms.max(0) as u64))
+}
+
+#[test]
+fn remaining_budget_counts_saved_elapsed_and_saturates_at_zero() {
+    assert_eq!(remaining_budget(5, 1250), Duration::from_millis(3750));
+    assert_eq!(remaining_budget(5, 5000), Duration::ZERO);
+    assert_eq!(remaining_budget(5, 6000), Duration::ZERO);
+}
+
+fn study_format(job: &Job) -> Option<ManualStudyFormat> {
+    job.study.spec["algorithmId"].as_str().and_then(manual_study_format)
+}
+
+pub(crate) enum ManualOperation<'a> {
+    Execute { url: &'a str, key: &'a str },
+    Stop,
+}
+
+type Execution<'a> = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>>;
+pub(crate) type ManualExecutor = for<'a> fn(
+    &'a PgPool, Job, ManualOperation<'a>, &'a OptimizationConfig, &'a CancellationToken, &'a AtomicBool,
+) -> Execution<'a>;
+
+pub(crate) fn numeric<'a>(pool: &'a PgPool, job: Job, operation: ManualOperation<'a>, fallback: &'a OptimizationConfig, stop: &'a CancellationToken, available: &'a AtomicBool) -> Execution<'a> {
+    Box::pin(async move {
+        match operation {
+            ManualOperation::Execute { url, key } => { let _ = execute_with_native(pool, job, url, key, fallback, stop, available, None).await; }
+            ManualOperation::Stop => { let _ = settle_stop_with_native(pool, job, fallback, stop, available, None).await; }
+        }
+    })
+}
+
+pub(crate) fn resistance_executor<'a>(pool: &'a PgPool, job: Job, operation: ManualOperation<'a>, fallback: &'a OptimizationConfig, stop: &'a CancellationToken, available: &'a AtomicBool) -> Execution<'a> {
+    Box::pin(async move {
+        match operation {
+            ManualOperation::Execute { url, key } => native_caller::execute(pool, &job, url, key, fallback, stop, available).await,
+            ManualOperation::Stop => native_caller::settle_stop(pool, &job, fallback, stop, available).await,
+        }
+    })
+}
+
+fn executor(job: &Job) -> ManualExecutor {
+    job.study.spec["algorithmId"].as_str().and_then(crate::controls::manual_executor).unwrap_or(numeric)
+}
+
+#[cfg(test)]
+pub(crate) fn dispatch_fixture<'a>(pool: &'a PgPool, job: Job, operation: ManualOperation<'a>, _: &'a OptimizationConfig, stop: &'a CancellationToken, available: &'a AtomicBool) -> Execution<'a> {
+    Box::pin(async move {
+        assert!(matches!(operation, ManualOperation::Stop | ManualOperation::Execute { url: "fixture-url", key: "fixture-key" }));
+        let execute = matches!(operation, ManualOperation::Execute { .. });
+        if pool.is_closed() {
+            available.store(execute, Ordering::SeqCst);
+            return;
+        }
+        terminal(pool, &job, TerminalPayload {
+            id: job.study.id, status: if execute { "completed" } else { "cancelled" },
+            progress: job.study.progress.clone(), events: job.study.events.clone(),
+            result: Some(json!({"fixture": "manual-registry", "best": null})), error: None, archive: None,
+        }, stop, available).await;
+    })
+}
+
+pub(super) async fn execute(pool:&PgPool,job:Job,url:&str,key:&str,fallback:&OptimizationConfig,stop:&CancellationToken,available:&AtomicBool) {
+    executor(&job)(pool, job, ManualOperation::Execute { url, key }, fallback, stop, available).await;
 }
 
 // Explicit test/caller seam. The actual caller above owns trusted context and
 // typed finalization; None continues to preserve the legacy executor below.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn execute_with_native(pool:&PgPool,job:Job,url:&str,key:&str,fallback:&OptimizationConfig,stop:&CancellationToken,available:&AtomicBool,native:Option<&native_orchestration::Context>)->Option<Result<native_orchestration::Exit,JobError>> {
-    if job.study.spec["algorithmId"]=="resistance_short" && let Some(context)=native {
+    if study_format(&job) == Some(ManualStudyFormat::ResistanceV1) && let Some(context)=native {
         return Some(native_orchestration::execute(pool,&job,url,key,fallback,stop,available,context).await);
     }
     let spec:Result<StudyRequest,_>=serde_json::from_value(job.study.spec.clone());
@@ -83,7 +152,7 @@ pub(super) async fn execute_with_native(pool:&PgPool,job:Job,url:&str,key:&str,f
             if stop.is_cancelled() {break Ok(Exit::Deferred);}
             if result.as_ref().is_err_and(|error|error.code=="persistence_unconfirmed") {
                 available.store(false,Ordering::SeqCst);
-                tokio::time::sleep(Duration::from_millis(500)).await;continue;
+                tokio::time::sleep(STORAGE_RETRY_DELAY).await;continue;
             }
             break result;
         },
@@ -94,22 +163,16 @@ pub(super) async fn execute_with_native(pool:&PgPool,job:Job,url:&str,key:&str,f
         Ok(Exit::Deferred)=>{},
         Ok(Exit::Suspended)=>{
             latest.event("paused","Исследование приостановлено; рабочая память освобождена");
-            loop {match storage::pause_ack(pool,&job,&json!(latest.progress),&json!(latest.events)).await {
-                Ok(true)=>{available.store(true,Ordering::SeqCst);break;},
-                Ok(false)=>{ // Stop committed after the checkpoint but before pause ACK.
+            match confirm_pause(pool,&job,&json!(latest.progress),&json!(latest.events),stop,available,PauseRetryPolicy::Legacy).await {
+                Ok(PauseConfirmation::Paused | PauseConfirmation::Deferred)=>{},
+                Ok(PauseConfirmation::Lost)=>{ // Stop committed after the checkpoint but before pause ACK.
                     settle_stop(pool,job,fallback,stop,available).await;
-                    break;
                 },
                 Err(error)=>{
-                    available.store(false,Ordering::SeqCst);
-                    if stop.is_cancelled(){break;}
-                    if !setups_db::continuous::recovery::is_transient(&error) && !matches!(error,setups_db::DbError::Sqlx(_)) {
-                        let payload=TerminalPayload{id:job.study.id,status:"failed",progress:json!(latest.progress),result:None,archive:None,error:Some(json!({"code":"manual_pause_invalid","message":bounded_text(&error.to_string(),400)})),events:json!(latest.events)};
-                        terminal(pool,&job,payload,stop,available).await;break;
-                    }
-                    tokio::time::sleep(Duration::from_millis(500)).await;
+                    let payload=TerminalPayload{id:job.study.id,status:"failed",progress:json!(latest.progress),result:None,archive:None,error:Some(json!({"code":"manual_pause_invalid","message":bounded_text(&error.to_string(),400)})),events:json!(latest.events)};
+                    terminal(pool,&job,payload,stop,available).await;
                 },
-            }}
+            }
         },
         result=>{
             let(status,result,error,original)=match result {
@@ -145,9 +208,9 @@ async fn inner(pool:&PgPool,job:&Job,spec:StudyRequest,url:&str,key:&str,fallbac
     }else {
         // Reserve checkpoint replacement headroom BEFORE any search can begin.
         storage::reserve(pool,job,&expected_identity,config.max_snapshot_bytes.saturating_mul(3),&config.manual).await.map_err(database)?;
-        let budget_ms=(spec.max_seconds.saturating_mul(1000) as i64).saturating_sub(job.elapsed_ms()).max(0) as u64;
-        if budget_ms==0 {return Ok(Exit::Completed(empty_outcome(latest,TerminationReason::TimeBudget),None));}
-        let deadline=tokio::time::Instant::now()+Duration::from_millis(budget_ms);
+        let remaining=remaining_budget(spec.max_seconds,job.elapsed_ms());
+        if remaining.is_zero() {return Ok(Exit::Completed(empty_outcome(latest,TerminationReason::TimeBudget),None));}
+        let deadline=tokio::time::Instant::now()+remaining;
         let acquiring=snapshot::acquire(&spec,url,key,&config);tokio::pin!(acquiring);
         let input=loop {
             tokio::select!{biased;
@@ -174,17 +237,16 @@ async fn inner(pool:&PgPool,job:&Job,spec:StudyRequest,url:&str,key:&str,fallbac
     let cancel=Arc::new(CancelToken::new());let pause=Arc::new(CancelToken::new());
     let state=storage::status(pool,job).await.map_err(database)?;
     if state=="cancel_requested" {cancel.cancel();}else if state=="pausing" || stop.is_cancelled(){pause.cancel();}
-    let budget_ms=(spec.max_seconds.saturating_mul(1000) as i64).saturating_sub(job.elapsed_ms()).max(0) as u64;
-    let remaining=Duration::from_millis(budget_ms);
+    let remaining=remaining_budget(spec.max_seconds,job.elapsed_ms());
     let runtime=tokio::runtime::Handle::current();let db_pool=pool.clone();let db_job=job.clone();
     let callback_cancel=cancel.clone();let callback_pause=pause.clone();let cpu_cancel=cancel.clone();let cpu_pause=pause.clone();
     let limits=config.study_limits();let storage_limits=config.manual.clone();let max_checkpoint_bytes=config.manual.max_checkpoint_bytes as usize;
     let mut progress_state=latest.clone();let progress_job=job.clone();let(sender,receiver)=watch::channel(progress_state.clone());
     let shutdown=stop.clone();
     let mut cpu=tokio::task::spawn_blocking(move|| {
-        core::search_manual_resumable(&spec,&input,&limits,ManualSearchControl{cancel:&cpu_cancel,pause:&cpu_pause,remaining_budget:remaining,resume_checkpoint:checkpoint.as_deref(),max_checkpoint_bytes},
-            move|update|{progress_state.merge(update,0.0);progress_state.progress.elapsed_seconds=progress_job.elapsed_ms() as f64/1000.0;sender.send_replace(progress_state.clone());},
-            |info,bytes|{
+        let control=ManualSearchControl{cancel:&cpu_cancel,pause:&cpu_pause,remaining_budget:remaining,resume_checkpoint:checkpoint.as_deref(),max_checkpoint_bytes};
+        let progress=move|update|{progress_state.merge(update,0.0);progress_state.progress.elapsed_seconds=progress_job.elapsed_ms() as f64/1000.0;sender.send_replace(progress_state.clone());};
+        let checkpoint=|info: &core::ManualCheckpointInfo,bytes: &[u8]|{
                 let saved=loop {
                     match runtime.block_on(storage::checkpoint(&db_pool,&db_job,info.sequence,bytes,&storage_limits)) {
                         Ok(status)=>break status,
@@ -197,7 +259,11 @@ async fn inner(pool:&PgPool,job:&Job,spec:StudyRequest,url:&str,key:&str,fallbac
                 };
                 match saved.as_str(){"cancel_requested"=>callback_cancel.cancel(),"pausing"=>callback_pause.cancel(),_=>{}}
                 Ok(if callback_pause.is_cancelled(){CheckpointAction::Suspend}else{CheckpointAction::Continue})
-            })
+            };
+        match crate::controls::manual_numeric_module(&spec.algorithm_id) {
+            Some(module) => core::search_registered_manual(&spec,&input,&limits,control,progress,checkpoint,module),
+            None => core::search_manual_resumable(&spec,&input,&limits,control,progress,checkpoint),
+        }
     });
     let mut polling=tokio::time::interval(POLL);polling.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut persistence_error=None;
@@ -237,17 +303,13 @@ pub(super) async fn settle_stops(pool:&PgPool,config:&OptimizationConfig,stop:&C
     }
 }
 async fn settle_stop(pool:&PgPool,job:Job,fallback:&OptimizationConfig,stop:&CancellationToken,available:&AtomicBool) {
-    if job.study.spec["algorithmId"]=="resistance_short" {
-        native_caller::settle_stop(pool,&job,fallback,stop,available).await;
-        return;
-    }
-    let _=settle_stop_with_native(pool,job,fallback,stop,available,None).await;
+    executor(&job)(pool, job, ManualOperation::Stop, fallback, stop, available).await;
 }
 
 // Explicit opt-in settlement also dispatches BEFORE the v1 request/artifact
 // reader. A caller receives native output and owns its fenced finalization.
 pub(super) async fn settle_stop_with_native(pool:&PgPool,job:Job,fallback:&OptimizationConfig,stop:&CancellationToken,available:&AtomicBool,native:Option<&native_orchestration::Context>)->Option<Result<native_orchestration::Exit,JobError>> {
-    if job.study.spec["algorithmId"]=="resistance_short" && let Some(context)=native {
+    if study_format(&job) == Some(ManualStudyFormat::ResistanceV1) && let Some(context)=native {
         return Some(native_orchestration::settle_stop(pool,&job,fallback,context,stop,available).await);
     }
     // The joined executor remains responsible when Stop beats pause ACK. In
@@ -261,7 +323,8 @@ pub(super) async fn settle_stop_with_native(pool:&PgPool,job:Job,fallback:&Optim
             if state.identity!=identity(&job,&config){return Err(JobError::new("manual_identity_incompatible","Private identity changed"));}
             if let (Some(bytes),Some(manifest),Some(cutoff))=(state.checkpoint,state.manifest,state.observation_cutoff) {
                 let limits=config.study_limits();let max=config.manual.max_checkpoint_bytes as usize;
-                return tokio::task::spawn_blocking(move||core::export_manual_checkpoint_partial(&spec,core::ManualCheckpointIdentity{snapshot_hash:&manifest.snapshot_hash,captured_at:&manifest.captured_at,observation_cutoff:cutoff},&limits,&bytes,max))
+                let module=crate::controls::manual_numeric_module(&spec.algorithm_id);
+                return tokio::task::spawn_blocking(move||core::export_registered_manual_partial(&spec,core::ManualCheckpointIdentity{snapshot_hash:&manifest.snapshot_hash,captured_at:&manifest.captured_at,observation_cutoff:cutoff},&limits,&bytes,max,module))
                     .await.map_err(|e|JobError::new("manual_partial_join",e.to_string()))?.map_err(engine);
             }
         }
@@ -272,7 +335,7 @@ pub(super) async fn settle_stop_with_native(pool:&PgPool,job:Job,fallback:&Optim
         Ok((mut outcome,original))=>{outcome.progress.elapsed_seconds=job.elapsed_ms() as f64/1000.0;("cancelled",Some(json!(outcome)),None,archive(original))},
         Err(error) if error.code=="persistence_unconfirmed"=>{
             if stop.is_cancelled(){return None;}
-            tokio::time::sleep(Duration::from_millis(500)).await;continue;
+            tokio::time::sleep(STORAGE_RETRY_DELAY).await;continue;
         },
         Err(error)=>("failed",None,Some(json!({"code":error.code,"message":error.message})),None),
     };
@@ -281,31 +344,114 @@ pub(super) async fn settle_stop_with_native(pool:&PgPool,job:Job,fallback:&Optim
     return None;
     }
 }
+enum PauseConfirmation { Paused, Lost, Deferred }
+enum PauseRetryPolicy { Legacy, TransientOnly }
+
+async fn confirm_pause(pool: &PgPool, job: &Job, progress: &Value, events: &Value, stop: &CancellationToken, available: &AtomicBool, policy: PauseRetryPolicy) -> Result<PauseConfirmation, setups_db::DbError> {
+    let legacy = matches!(policy, PauseRetryPolicy::Legacy);
+    loop {
+        if !legacy && stop.is_cancelled() {
+            return Ok(PauseConfirmation::Deferred);
+        }
+        match storage::pause_ack(pool, job, progress, events).await {
+            Ok(true) => {
+                available.store(true, Ordering::SeqCst);
+                return Ok(PauseConfirmation::Paused);
+            }
+            Ok(false) => return Ok(PauseConfirmation::Lost),
+            Err(error) => {
+                let retry = setups_db::continuous::recovery::is_transient(&error)
+                    || (legacy && matches!(error, setups_db::DbError::Sqlx(_)));
+                if legacy {
+                    available.store(false, Ordering::SeqCst);
+                    if stop.is_cancelled() { return Ok(PauseConfirmation::Deferred); }
+                }
+                if !retry { return Err(error); }
+                TerminalRetry::backoff(available).await;
+            }
+        }
+    }
+}
+
 async fn terminal(pool:&PgPool,job:&Job,mut payload:TerminalPayload,stop:&CancellationToken,available:&AtomicBool) {
     if payload.result.as_ref().is_some_and(|v|serde_json::to_vec(v).map_or(true,|b|b.len()>8*1024*1024)){
         payload.status="failed";payload.result=None;payload.archive=None;payload.error=Some(json!({"code":"resource_limit","message":"Manual result exceeds byte cap"}));
     }
-    let mut attempt=0u64;let mut shutdown_deadline=None;
-    loop {
-        if stop.is_cancelled(){shutdown_deadline.get_or_insert_with(||tokio::time::Instant::now()+Duration::from_secs(2));}
-        if shutdown_deadline.is_some_and(|deadline|tokio::time::Instant::now()>=deadline){return;}
+    let failure = write_terminal(pool, job, stop, available, (payload, 0u64), |(mut payload, mut attempt)| async move {
         let result=db::finish_fenced(pool,payload.id,Some(job.epoch),payload.status,&payload.progress,payload.result.as_ref(),payload.error.as_ref(),&payload.events,payload.archive.as_ref()).await;
-        match result {
-            Ok(())=>{
-                if payload.status=="completed" && payload.archive.is_some() {
-                    initialize_presentation(pool,&job.study.owner_id,payload.id).await;
-                }
-                available.store(true,Ordering::SeqCst);return;
-            },
+        let step = match result {
+            Ok(())=>TerminalStep::Committed { status: payload.status, has_archive: payload.archive.is_some() },
             Err(error)=>{
-                if error.to_string().contains("execution epoch lost"){return;}
-                if settle_archive_failure(&mut payload,&error){continue;}
-                available.store(false,Ordering::SeqCst);
-                if attempt.is_multiple_of(60){eprintln!("manual finalization retry: id={} attempt={} {error}",payload.id,attempt+1);}
+                if error.to_string().contains("execution epoch lost") { TerminalStep::Fenced }
+                else if settle_archive_failure(&mut payload,&error) { TerminalStep::RetryNow }
+                else {
+                    if attempt.is_multiple_of(60){eprintln!("manual finalization retry: id={} attempt={} {error}",payload.id,attempt+1);}
+                    attempt=attempt.saturating_add(1);
+                    TerminalStep::Retry
+                }
             }
+        };
+        ((payload, attempt), step)
+    }).await;
+    debug_assert!(failure.is_none(), "legacy terminal writes handle failures in place");
+}
+
+enum TerminalStep {
+    Committed { status: &'static str, has_archive: bool },
+    Retry,
+    RetryNow,
+    Fenced,
+    Failed(JobError),
+}
+
+async fn write_terminal<S, F>(
+    pool: &PgPool, job: &Job, stop: &CancellationToken, available: &AtomicBool,
+    mut state: S, mut write: impl FnMut(S) -> F,
+) -> Option<JobError>
+where F: std::future::Future<Output = (S, TerminalStep)> {
+    let mut retry = TerminalRetry::default();
+    while retry.can_write(stop) {
+        let (next, step) = write(state).await;
+        state = next;
+        match step {
+            TerminalStep::Committed { status, has_archive } => {
+                terminal_committed(pool, job, status, has_archive, available).await;
+                return None;
+            }
+            TerminalStep::Retry => TerminalRetry::backoff(available).await,
+            TerminalStep::RetryNow => continue,
+            TerminalStep::Fenced => return None,
+            TerminalStep::Failed(error) => return Some(error),
         }
-        attempt=attempt.saturating_add(1);tokio::time::sleep(Duration::from_millis(500)).await;
     }
+    None
+}
+
+#[derive(Default)]
+struct TerminalRetry {
+    shutdown_deadline: Option<tokio::time::Instant>,
+}
+
+impl TerminalRetry {
+    fn can_write(&mut self, stop: &CancellationToken) -> bool {
+        let now = tokio::time::Instant::now();
+        if stop.is_cancelled() {
+            self.shutdown_deadline.get_or_insert(now + Duration::from_secs(2));
+        }
+        self.shutdown_deadline.is_none_or(|deadline| now < deadline)
+    }
+
+    async fn backoff(available: &AtomicBool) {
+        available.store(false, Ordering::SeqCst);
+        tokio::time::sleep(STORAGE_RETRY_DELAY).await;
+    }
+}
+
+async fn terminal_committed(pool: &PgPool, job: &Job, status: &str, has_archive: bool, available: &AtomicBool) {
+    if status == "completed" && has_archive {
+        initialize_presentation(pool, &job.study.owner_id, job.study.id).await;
+    }
+    available.store(true, Ordering::SeqCst);
 }
 
 async fn initialize_presentation(pool:&PgPool,owner:&str,id:i64) {

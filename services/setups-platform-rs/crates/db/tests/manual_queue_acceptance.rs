@@ -272,7 +272,11 @@ async fn pause_releases_lane_play_appends_same_id_once_and_preserves_active_budg
         assert_eq!(sqlx::query_scalar::<_,Value>("select to_jsonb(execution_started_at) from optimization_studies where id=$1")
             .bind(a.id).fetch_one(&pool).await.unwrap(),started,"Play preserves original actual start");
         let artifact = manual::artifact(&pool,&resumed_a,&manual::Limits::default()).await.unwrap().unwrap();
+        let manifest = artifact.manifest.unwrap();
         assert_eq!(artifact.checkpoint.unwrap(),b"DB-only-acknowledged-boundary");
+        let stale_read = manual::read_chunk(&pool,&first_a,&manifest,0).await.unwrap_err();
+        assert!(stale_read.to_string().contains("execution epoch lost"),"unexpected stale read error: {stale_read}");
+        assert_eq!(manual::read_chunk(&pool,&resumed_a,&manifest,0).await.unwrap(),b"snapshot");
         assert!(manual::save_progress(&pool,&first_a,&progress(0.0),&json!([])).await.is_err(),"stale callback is fenced");
         finish(&pool,&resumed_a,"completed").await;
         assert_eq!(sqlx::query_scalar::<_,i64>("select count(*) from manual_runtime_artifacts").fetch_one(&pool).await.unwrap(),0);
