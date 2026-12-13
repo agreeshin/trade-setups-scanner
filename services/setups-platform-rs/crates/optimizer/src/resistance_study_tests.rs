@@ -163,6 +163,87 @@ fn manual_setup_reservation_fits_four_slot_budget_with_or_without_diagnostics() 
 }
 
 #[test]
+#[ignore = "dense Manual SHORT release regression"]
+fn manual_dense_bitmap_matches_full_setups_and_original() {
+    let mut input = analytics_input();
+    let row = &mut input.instruments[0];
+    for i in 52..2100 {
+        let mut bar = row.bars[2].clone();
+        bar.open_time_unix = i * 60;
+        row.bars.push(bar);
+        row.candles.push(setups_analytics::OhlcCandle {
+            open_time_unix: i * 60,
+            ..row.candles[2].clone()
+        });
+    }
+    row.source.through_unix = 2100 * 60;
+    row.source.observation_cutoff = 2100 * 60;
+    for i in 1..16 {
+        let mut next = input.instruments[0].clone();
+        next.source.instrument_id += i;
+        next.source.instrument.symbol.push_str(&i.to_string());
+        input.instruments.push(next);
+    }
+    let mut spec = spec();
+    spec.plan.base = super::super::tests::candidates()[12].params.clone();
+    spec.max_trials = 1;
+    spec.options.to_unix = 2100 * 60 + 1;
+    spec.profile.duration_seconds = (spec.options.to_unix - spec.options.from_unix) as u64;
+    spec.objective.observation_cutoff = Some(2100 * 60);
+    // The short price excursion before the flat tail must close every cell.
+    spec.research.tp_levels = (1..=9).map(|i| f64::from(i) / 10.0).collect();
+    spec.research.sl_levels = spec.research.tp_levels.clone();
+    spec.research.horizon_minutes = 10080;
+    let cancel = CancelToken::new();
+    let run = |limits: &ResistanceStudyLimits| {
+        let mut evaluator = ResistanceManualStudyEvaluator {
+            detector_observer: None,
+            input: &input,
+            limits: &limits.research,
+            archives: ResistanceOperationArchives::new(&std::env::temp_dir(), Default::default()).unwrap(),
+            output_budget_failure: None,
+            visit_failure: None,
+        };
+        let result = run_resistance_study_with_evaluator(
+            &spec, &input, limits, &cancel, None, None, || 1000, &mut evaluator, |_| {},
+        );
+        evaluator.archives.close().unwrap();
+        result
+    };
+    let mut limits = ResistanceStudyLimits::default();
+    assert_eq!(limits.research.detector.max_output_bytes, 16 << 20);
+    assert!(matches!(run(&limits), Err(ResistanceStudyError::Evaluation(
+        ResistanceEvaluationError::ResourceLimit {
+            resource: "matrix_updates", requested: 1_164_618, limit: 1_000_000,
+        }
+    ))));
+    // Both passes share the same update budget. Only the reference needs more output space.
+    limits.research.max_matrix_updates = 32_864 * 82;
+    let best = finished(run(&limits).unwrap()).best.unwrap();
+    limits.research.detector.max_output_bytes = 32 << 20;
+    let full = research::evaluate_resistance_research_archived_with_output_budget(
+        &input, &spec.plan, &[ResistanceBatchCandidate {
+            id: best.trial.candidate_id.clone(), params: spec.plan.base.clone(),
+        }], &spec.options, &spec.research, &spec.objective, &limits.research, &cancel,
+        &mut ResistanceOperationArchives::new(&std::env::temp_dir(), Default::default()).unwrap(),
+        SetupReservation::Manual, None, |_| {},
+    ).unwrap();
+    assert_eq!(full.progress.detector.setups, 32_864);
+    assert!(full.reserved_output_bytes > 16 << 20);
+    assert_eq!(best.matrix, full.scores[0].matrix);
+    assert_eq!(best.diagnostics, full.scores[0].diagnostics);
+    let pair = crate::select_robust_cell_for_mode(
+        &best.matrix, &spec.research.tp_levels, &spec.research.sl_levels,
+        spec.research.min_closed_per_cell, spec.objective.trend_mode,
+    ).unwrap().unwrap();
+    let original = capture_resistance_manual_original(
+        &input, &spec.plan, &spec.options, &spec.research, &spec.objective,
+        &limits.research, &cancel, full, pair,
+    ).unwrap();
+    assert_eq!(best.original.unwrap(), original);
+}
+
+#[test]
 fn manual_short_fractional_gap_preserves_original_across_word_boundaries() {
     let mut input = analytics_input();
     let row = &mut input.instruments[0];
