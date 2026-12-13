@@ -694,6 +694,7 @@ fn evaluate_research_with_output_budget_impl(
             cancel,
             storage.as_mut().map(|storage| match storage {
                 ResistanceBatchStorage::Archived(store) => ResistanceBatchStorage::Archived(store),
+                ResistanceBatchStorage::ColdParallel(n) => ResistanceBatchStorage::ColdParallel(*n),
                 ResistanceBatchStorage::Compact(store, scope) => {
                     ResistanceBatchStorage::Compact(store, *scope)
                 }
@@ -750,6 +751,7 @@ fn evaluate_research_with_output_budget_impl(
     let retained_archive = storage.as_ref().map_or(0, |storage| match storage {
         ResistanceBatchStorage::Archived(store) => store.metadata_bytes().saturating_add(store.binding_bytes()),
         ResistanceBatchStorage::Compact(store, _) => store.stats().retained_bytes,
+        ResistanceBatchStorage::ColdParallel(_) => 0,
     });
     let mut peak = detector
         .peak_working_bytes

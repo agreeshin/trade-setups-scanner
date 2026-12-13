@@ -125,6 +125,46 @@ fn evaluate(
 }
 
 #[test]
+fn cold_parallel_visits_preserve_order_and_shared_caps() {
+    let mut input = input();
+    for i in 1..5 {
+        let mut data = input.instruments[0].clone();
+        data.source.instrument_id += i;
+        data.source.instrument.symbol.push_str(&i.to_string());
+        input.instruments.push(data);
+    }
+    let plan = plan();
+    let options = options(ResistanceBootstrap::IndependentReplay { emission_floor: 2820 });
+    let candidates = candidates();
+    let candidates = &candidates[12..13];
+    let mut limits = ResistanceBatchLimits::default();
+    limits.max_working_bytes = 256 << 20;
+    let cancel = CancelToken::new();
+    let serial = evaluate_resistance_batch(&input, &plan, candidates, &options, &limits, &cancel, |_| {}).unwrap();
+    let mut updates = 0;
+    let parallel = evaluate_resistance_batch_parallel(&input, &plan, candidates, &options, &limits,
+        &cancel, 2, |_| updates += 1).unwrap();
+    assert!(updates < serial.progress.core_steps as usize);
+    assert!(serial.progress.setups > 0);
+    assert_eq!(serial.progress, parallel.progress);
+    assert_eq!(serial.reserved_output_bytes, parallel.reserved_output_bytes);
+    assert_eq!(serde_json::to_vec(&serial.candidates).unwrap(), serde_json::to_vec(&parallel.candidates).unwrap());
+    assert!(parallel.peak_working_bytes <= limits.max_working_bytes);
+    limits.max_output_bytes = serial.reserved_output_bytes;
+    let mut bounded_updates = 0;
+    let bounded = evaluate_resistance_batch_parallel(&input, &plan, candidates, &options, &limits,
+        &cancel, 2, |_| bounded_updates += 1).unwrap();
+    assert!(bounded_updates > updates);
+    assert_eq!(bounded.reserved_output_bytes, serial.reserved_output_bytes);
+    assert_eq!(bounded.progress, serial.progress);
+    limits.max_output_bytes -= 1;
+    assert!(evaluate_resistance_batch_parallel(&input, &plan, candidates, &options, &limits, &cancel, 2, |_| {}).is_err());
+    limits.max_output_bytes = ResistanceBatchLimits::default().max_output_bytes;
+    limits.max_core_steps = serial.progress.core_steps - 1;
+    assert!(evaluate_resistance_batch_parallel(&input, &plan, candidates, &options, &limits, &cancel, 2, |_| {}).is_err());
+}
+
+#[test]
 fn manual_setup_reservation_accounts_actual_capacity_and_shrinks_at_byte_boundary() {
     let input = input();
     let plan = plan();

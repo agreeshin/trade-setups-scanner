@@ -43,6 +43,7 @@ pub use compact::{
 };
 
 enum ResistanceBatchStorage<'a> {
+    ColdParallel(usize),
     Archived(&'a mut ResistanceOperationArchives),
     Compact(&'a mut ResistanceCompactStudyStore, compact::Scope<'a>),
 }
@@ -614,6 +615,23 @@ pub fn evaluate_resistance_batch(
 }
 
 #[allow(clippy::too_many_arguments)]
+pub fn evaluate_resistance_batch_parallel(
+    input: &ResistanceStudyInput,
+    plan: &ResistanceBatchPlan,
+    candidates: &[ResistanceBatchCandidate],
+    options: &ResistanceBatchOptions,
+    limits: &ResistanceBatchLimits,
+    cancel: &CancelToken,
+    threads: usize,
+    mut progress: impl FnMut(ResistanceBatchProgress),
+) -> Result<ResistanceBatchResult> {
+    evaluate_resistance_batch_impl(
+        input, plan, candidates, options, limits, cancel,
+        Some(ResistanceBatchStorage::ColdParallel(threads)), &mut progress,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn evaluate_resistance_batch_with_archives(
     input: &ResistanceStudyInput,
     plan: &ResistanceBatchPlan,
@@ -712,7 +730,7 @@ fn evaluate_resistance_batch_with_output_budget_impl(
             .saturating_add(frame_budget)
             .saturating_add(storage.as_ref().map_or(0, |storage| match storage {
                 ResistanceBatchStorage::Archived(store) => store.working_reservation(),
-                ResistanceBatchStorage::Compact(..) => 0,
+                ResistanceBatchStorage::Compact(..) | ResistanceBatchStorage::ColdParallel(_) => 0,
             }));
     cap(
         "working_bytes",
@@ -747,7 +765,7 @@ fn evaluate_resistance_batch_with_output_budget_impl(
             };
             (ids, Vec::new())
         }
-        None => (validate_sources(input, limits, cancel)?, Vec::new()),
+        None | Some(ResistanceBatchStorage::ColdParallel(_)) => (validate_sources(input, limits, cancel)?, Vec::new()),
     };
     if let Some(ResistanceBatchStorage::Compact(store, _)) = storage.as_mut() {
         working = working.saturating_add(store.reserve_groups(
@@ -788,7 +806,11 @@ fn evaluate_resistance_batch_with_output_budget_impl(
         )
         .ok_or_else(|| request("step count overflow"))
     })?;
-    if storage.is_none() {
+    let threads = match &storage {
+        Some(ResistanceBatchStorage::ColdParallel(n)) => (*n).min(input.instruments.len()),
+        _ => 1,
+    };
+    if storage.is_none() || matches!(storage, Some(ResistanceBatchStorage::ColdParallel(_))) {
         cap(
             "core_steps",
             u128::from(planned_steps),
@@ -846,6 +868,7 @@ fn evaluate_resistance_batch_with_output_budget_impl(
     // A visit owns its minute stream and consumers, never the output order.
     let evaluate_visit = |source_index: usize,
                           group_index: usize,
+                          limits: &ResistanceBatchLimits,
                           storage: &mut Option<ResistanceBatchStorage<'_>>,
                           mut counters: ResistanceBatchProgress,
                           mut output_bytes: usize,
@@ -1101,7 +1124,54 @@ fn evaluate_resistance_batch_with_output_budget_impl(
         }
         Ok((members, counters, output_bytes, visit_peak))
     };
-    for visit in 0..input.instruments.len() * groups.len() {
+    let visits = input.instruments.len() * groups.len();
+    let per_worker = working.saturating_add(limits.core.max_retained_bytes.saturating_mul(2));
+    let threads = threads.min(limits.max_working_bytes / per_worker);
+    let pool = if threads > 1 {
+        Some(rayon::ThreadPoolBuilder::new().num_threads(threads).build()
+            .map_err(|error| ResistanceEvaluationError::InvalidInput(error.to_string()))?)
+    } else { None };
+    let mut visit = 0;
+    while visit < visits {
+        // Only launch independent cold streams when worst-case emissions fit
+        // the remaining shared budget. Otherwise retain serial cap semantics.
+        let width = threads.min(visits - visit);
+        let slots = ((options.to_unix - options.from_unix) / 60 + 1) as usize;
+        let slots = slots.saturating_mul(candidates.len());
+        let bytes = slots.saturating_mul(4096 + size_of::<ResistanceShortSetup>())
+            .saturating_add(candidates.len().saturating_mul(64 * size_of::<ResistanceShortSetup>()));
+        if let Some(pool) = &pool
+            && width > 1
+            && slots.saturating_mul(width).saturating_add(64) <= limits.max_setups - counters.setups
+            && bytes.saturating_mul(width) <= limits.max_output_bytes - output_bytes
+        {
+            use rayon::prelude::*;
+            let mut lane = *limits;
+            lane.max_working_bytes /= width;
+            lane.max_output_bytes = (limits.max_output_bytes - output_bytes) / width;
+            let results = pool.install(|| (visit..visit + width).into_par_iter().map(|i| {
+                evaluate_visit(i / groups.len(), i % groups.len(), &lane, &mut None,
+                    ResistanceBatchProgress::default(), 0, None, &mut |_| {})
+            }).collect::<Vec<_>>());
+            let mut wave_peak = 0;
+            for result in results {
+                let (members, delta, used, visit_peak) = result?;
+                counters.core_steps += delta.core_steps;
+                counters.assessments += delta.assessments;
+                counters.setups += delta.setups;
+                output_bytes += used;
+                wave_peak += visit_peak;
+                for (index, consumer, mut result) in members {
+                    result.next_open_at = consumer.next_open_at();
+                    result.last_signal_at = consumer.last_signal_at();
+                    outputs[index].instruments.push(result);
+                }
+                progress(counters);
+            }
+            peak = peak.max(wave_peak);
+            visit += width;
+            continue;
+        }
         let (source_index, group_index) = if compact_order {
             (
                 visit % input.instruments.len(),
@@ -1113,6 +1183,7 @@ fn evaluate_resistance_batch_with_output_budget_impl(
         let (members, next, bytes, visit_peak) = evaluate_visit(
             source_index,
             group_index,
+            limits,
             &mut storage,
             counters,
             output_bytes,
@@ -1120,6 +1191,7 @@ fn evaluate_resistance_batch_with_output_budget_impl(
             progress,
         )?;
         counters = next;
+        visit += 1;
         output_bytes = bytes;
         peak = peak.max(visit_peak);
         for (index, consumer, mut result) in members {
