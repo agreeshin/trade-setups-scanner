@@ -8,6 +8,7 @@ use setups_indicators::{
 use std::{
     fs::{self, File, OpenOptions},
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -62,6 +63,7 @@ pub struct ResistanceOperationArchives {
     entries: Vec<Entry>,
     sequence: u64,
     stats: ResistanceOperationArchiveStats,
+    replayed: AtomicU64,
 }
 pub(super) fn identity_bytes(ids: &[Identity]) -> usize {
     std::mem::size_of_val(ids) + ids.iter().map(|id| {
@@ -113,6 +115,7 @@ impl ResistanceOperationArchives {
                         entries: Vec::new(),
                         sequence: 0,
                         stats: Default::default(),
+                        replayed: AtomicU64::new(0),
                     });
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
@@ -124,7 +127,10 @@ impl ResistanceOperationArchives {
         ))
     }
     pub fn stats(&self) -> ResistanceOperationArchiveStats {
-        self.stats
+        ResistanceOperationArchiveStats {
+            replayed_frames: self.replayed.load(Ordering::Relaxed),
+            ..self.stats
+        }
     }
     pub fn directory(&self) -> &Path {
         &self.directory
@@ -172,6 +178,19 @@ impl ResistanceOperationArchives {
         self.stats.evictions += 1;
         Ok(())
     }
+    // Admission updates LRU in visit order. Readers borrow immutable seals, so
+    // eviction cannot run until every reader in the admitted wave has joined.
+    fn open_reader(&self, index: usize, binding: &ResistanceArchiveBinding) -> Result<FrameStream<'_>> {
+        let entry = &self.entries[index];
+        let file = File::open(&entry.file.0).map_err(ResistanceEvaluationError::Io)?;
+        let reader = ResistanceArchiveReader::new(file, &entry.seal, binding, self.limits.codec)
+            .map_err(ResistanceEvaluationError::Archive)?;
+        Ok(FrameStream::Read {
+            reader,
+            replay: ReplayCount { total: &self.replayed, frames: 0 },
+            frame_bytes: entry.frame_bytes,
+        })
+    }
     pub(crate) fn frames<'a>(
         &'a mut self,
         identity: Identity,
@@ -192,16 +211,7 @@ impl ResistanceOperationArchives {
         {
             self.entries[index].used = self.sequence;
             self.stats.hits += 1;
-            let entry = &self.entries[index];
-            let file = File::open(&entry.file.0).map_err(ResistanceEvaluationError::Io)?;
-            let reader =
-                ResistanceArchiveReader::new(file, &entry.seal, &binding, self.limits.codec)
-                    .map_err(ResistanceEvaluationError::Archive)?;
-            return Ok(FrameStream::Read {
-                reader,
-                stats: &mut self.stats,
-                frame_bytes: entry.frame_bytes,
-            });
+            return self.open_reader(index, &binding);
         }
         // Reserve a complete entry before production, not a partially written
         // spool followed by a second, unaccounted producer replay.
@@ -268,10 +278,20 @@ impl Drop for ResistanceOperationArchives {
     }
 }
 
+pub(crate) struct ReplayCount<'a> {
+    total: &'a AtomicU64,
+    frames: u64,
+}
+impl Drop for ReplayCount<'_> {
+    fn drop(&mut self) {
+        self.total.fetch_add(self.frames, Ordering::Relaxed);
+    }
+}
+
 pub(crate) enum FrameStream<'a> {
     Read {
         reader: ResistanceArchiveReader<'a, File>,
-        stats: &'a mut ResistanceOperationArchiveStats,
+        replay: ReplayCount<'a>,
         frame_bytes: usize,
     },
     Write {
@@ -298,7 +318,7 @@ impl FrameStream<'_> {
         value: Option<ResistanceHlc>,
     ) -> Result<ResistancePreparedFrame> {
         match self {
-            Self::Read { reader, stats, .. } => {
+            Self::Read { reader, replay, .. } => {
                 let frame = reader
                     .next_frame()
                     .map_err(ResistanceEvaluationError::Archive)?
@@ -310,7 +330,7 @@ impl FrameStream<'_> {
                         "sealed archive cursor mismatch".into(),
                     ));
                 }
-                stats.replayed_frames += 1;
+                replay.frames += 1;
                 Ok(frame)
             }
             Self::Write {

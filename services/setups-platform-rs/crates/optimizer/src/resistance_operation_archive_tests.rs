@@ -306,6 +306,21 @@ fn operation_archives_reuse_two_instruments_and_late_queries_with_exact_native_c
     }
     assert_eq!(archives.stats().core_steps, 104);
     assert_eq!(archives.resident_archives(), 2);
+    let before = archives.stats();
+    std::thread::scope(|scope| {
+        let mut first = archives.open_reader(0, archives.entries[0].seal.binding()).unwrap();
+        let mut second = archives.open_reader(1, archives.entries[1].seal.binding()).unwrap();
+        scope.spawn(move || {
+            first.next(0, None).unwrap();
+            // Early drop still charges the one successfully replayed frame.
+        });
+        for i in 0..52 {
+            second.next(i * 60, None).unwrap();
+        }
+        second.finish().unwrap();
+    });
+    assert_eq!(archives.stats().replayed_frames, before.replayed_frames + 53);
+    assert_eq!(archives.stats().core_steps, before.core_steps);
     assert!(archives.metadata_bytes() <= archives.limits.max_metadata_bytes);
     assert_eq!(
         archives.metadata_bytes(),
