@@ -194,6 +194,51 @@ impl ComputeBudget {
 // Not exposed to clients until the colocated worker handshake fences old epochs.
 #[allow(dead_code)]
 impl ComputeBudget {
+    #[cfg(target_os = "linux")]
+    fn history_request(
+        &self,
+        reader: &mut impl std::io::BufRead,
+        owner: &std::fs::File,
+        host_free: impl FnOnce() -> Option<u64>,
+    ) -> std::io::Result<serde_json::Value> {
+        use serde_json::{Value, json};
+        use std::io::{BufRead, Error, ErrorKind, Read};
+        let invalid = || Error::new(ErrorKind::InvalidData, "invalid history request");
+        // The socket owner supplies I/O deadlines and closes on framing errors.
+        let mut frame = Vec::new();
+        reader.take(256).read_until(b'\n', &mut frame)?;
+        if frame.last() != Some(&b'\n') {
+            return Err(invalid());
+        }
+        let args: Vec<Value> = serde_json::from_slice(&frame).map_err(|_| invalid())?;
+        let number = |v: &Value| v.as_u64().ok_or_else(invalid);
+        let epoch = |v: &Value| {
+            let text = v.as_str().ok_or_else(invalid)?;
+            let id = text.parse::<u128>().map_err(|_| invalid())?;
+            (id.to_string() == text).then_some(id).ok_or_else(invalid)
+        };
+        match args.as_slice() {
+            [Value::String(op)] if op == "epoch" => {
+                let id = self.usage.lock().expect("compute budget poisoned").history_epoch;
+                Ok(json!(id.to_string()))
+            }
+            [Value::String(op), id] if op == "rotate" => {
+                Ok(json!(self.rotate_history(epoch(id)?, owner)?.map(|e| e.to_string())))
+            }
+            [Value::String(op), id, seq, bytes] if op == "sync" => {
+                let active = if bytes.is_null() { None } else { Some(number(bytes)?) };
+                Ok(json!(self.sync_history(epoch(id)?, number(seq)?, active)))
+            }
+            [Value::String(op), id, seq, bytes] if op == "reserve" => {
+                Ok(json!(self.reserve_history(epoch(id)?, number(seq)?, number(bytes)?, host_free)))
+            }
+            [Value::String(op), id, seq] if op == "release" => {
+                Ok(json!(self.release_history(epoch(id)?, number(seq)?)))
+            }
+            _ => Err(invalid()),
+        }
+    }
+
     // Reopen the pinned inode: a cloned descriptor would share the same flock.
     #[cfg(target_os = "linux")]
     fn rotate_history(&self, epoch: u128, owner: &std::fs::File) -> std::io::Result<Option<u128>> {
@@ -356,32 +401,18 @@ mod tests {
         let result = (|| -> std::io::Result<()> {
             let mut line = String::new();
             for step in ["epoch", "rotate", "sync", "reserve", "work", "release"] {
-                line.clear();
-                channel.read_line(&mut line)?;
-                let msg: serde_json::Value = serde_json::from_str(&line)?;
-                assert_eq!(msg[0], step);
-                let epoch = pool.usage.lock().unwrap().history_epoch;
-                if step != "epoch" { assert_eq!(msg[1], epoch.to_string()); }
-                let reply = match step {
-                    "epoch" => serde_json::json!(epoch.to_string()),
-                    "rotate" => serde_json::json!(pool.rotate_history(epoch, &owner)?.unwrap().to_string()),
-                    "sync" => {
-                        assert!(pool.rotate_history(epoch, &owner)?.is_none());
-                        assert!(msg[3].is_null());
-                        serde_json::json!(pool.sync_history(epoch, msg[2].as_u64().unwrap(), None))
-                    }
-                    "reserve" => {
-                        assert_eq!(threads(), 2);
-                        serde_json::json!(pool.reserve_history(epoch, msg[2].as_u64().unwrap(),
-                            msg[3].as_u64().unwrap(), || Some(820 << 20)))
-                    }
-                    "work" => {
-                        assert_eq!(pool.usage.lock().unwrap().history.reserved(), 133 << 20);
-                        assert_eq!(threads(), 1);
-                        serde_json::json!(true)
-                    }
-                    "release" => serde_json::json!(pool.release_history(epoch, msg[2].as_u64().unwrap())),
-                    _ => unreachable!(),
+                let reply = if step == "work" {
+                    use std::io::Read;
+                    (&mut channel).take(256).read_line(&mut line)?;
+                    let epoch = pool.usage.lock().unwrap().history_epoch;
+                    assert_eq!(serde_json::from_str::<serde_json::Value>(&line)?, serde_json::json!(["work", epoch.to_string()]));
+                    assert!(pool.rotate_history(epoch, &owner)?.is_none());
+                    assert_eq!(pool.usage.lock().unwrap().history.reserved(), 133 << 20);
+                    assert_eq!(threads(), 1);
+                    serde_json::json!(true)
+                } else {
+                    if step == "reserve" { assert_eq!(threads(), 2); }
+                    pool.history_request(&mut channel, &owner, || Some(820 << 20))?
                 };
                 writeln!(channel.get_mut(), "{reply}")?;
             }
@@ -395,6 +426,47 @@ mod tests {
         assert_eq!(threads(), 2);
         owner.try_lock().unwrap();
         Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn history_frames_are_bounded_and_do_not_hold_budget_while_reading() {
+        use std::io::{BufReader, ErrorKind, Write};
+        use std::os::unix::net::UnixStream;
+        let pool = ComputeBudget::new(1, 512 << 20, u64::MAX);
+        let owner = std::fs::File::open("/dev/null").unwrap();
+        let epoch = pool.usage.lock().unwrap().history_epoch;
+        let request = |mut data: &[u8]| pool.history_request(&mut data, &owner, || None);
+        for bad in ["[\"epoch\"]", "[\"epoch\",0]\n", "[\"work\"]\n", "[\"sync\",1,0,null]\n",
+            "[\"release\",\"01\",1]\n", "[\"reserve\",\"1\",1,-1]\n", "{\n"] {
+            assert_eq!(request(bad.as_bytes()).unwrap_err().kind(), ErrorKind::InvalidData);
+        }
+        assert_eq!(request(format!("{}[\"epoch\"]\n", " ".repeat(256)).as_bytes()).unwrap_err().kind(), ErrorKind::InvalidData);
+        assert!(pool.sync_history(epoch, 0, None));
+        assert_eq!(request(format!("[\"reserve\",\"{epoch}\",1,1]\n").as_bytes()).unwrap(), false);
+        assert_eq!(pool.usage.lock().unwrap().history.reserved(), 0);
+        let (socket, mut peer) = UnixStream::pair().unwrap();
+        socket.set_read_timeout(Some(std::time::Duration::from_secs(2))).unwrap();
+        struct Delayed(UnixStream, std::sync::mpsc::Sender<()>);
+        impl std::io::Read for Delayed {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                self.1.send(()).unwrap();
+                self.0.read(buf)
+            }
+        }
+        let (ready, waiting) = std::sync::mpsc::channel();
+        let mut reader = BufReader::new(Delayed(socket, ready));
+        std::thread::scope(|scope| {
+            let task = scope.spawn(|| {
+                pool.history_request(&mut reader, &owner, || None).unwrap()
+            });
+            waiting.recv_timeout(std::time::Duration::from_secs(1)).unwrap();
+            peer.write_all(b"[\"epoch\"]").unwrap();
+            waiting.recv_timeout(std::time::Duration::from_secs(1)).unwrap();
+            assert!(pool.acquire_with(1, 1, 0, |_| capacity(820 << 20)).is_some());
+            peer.write_all(b"\n").unwrap();
+            assert_eq!(task.join().unwrap(), epoch.to_string());
+        });
     }
 
     fn capacity(free: u64) -> HostCapacity {
