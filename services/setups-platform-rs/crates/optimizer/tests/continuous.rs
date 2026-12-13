@@ -278,7 +278,34 @@ fn spike_scope_preserves_order_and_shares_candidate_limits() {
         assert!(!rows[0].setups.is_empty());
         assert_eq!(rows[0].setups, rows[1].setups);
         let total = rows[0].setups.len() * 2;
+        let cancel = CancelToken::new();
+        let lease = std::sync::Arc::new(());
+        let run_search = |grant: bool, limits: &StudyLimits| {
+            let requests = std::sync::atomic::AtomicUsize::new(0);
+            let exit = search_continuous_budgeted(
+                &spec, &data, context(&spec), limits,
+                ContinuousSearchControl {
+                    cancel: &cancel, pause: &cancel, remaining_budget: std::time::Duration::from_secs(30),
+                    resume_checkpoint: None, max_checkpoint_bytes: 4 << 20,
+                },
+                &|bytes| {
+                    assert!(bytes > 0 && bytes <= limits.max_working_bytes);
+                    requests.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    grant.then(|| Box::new(lease.clone()) as Box<dyn Send>)
+                },
+                |_| {}, |_, _| {
+                    assert_eq!(std::sync::Arc::strong_count(&lease), 1);
+                    Ok(CheckpointAction::Continue)
+                },
+            ).unwrap();
+            assert!(requests.into_inner() > 0);
+            let ContinuousSearchExit::Completed(mut outcome) = exit else { panic!("unexpected suspension") };
+            outcome.progress.elapsed_seconds = 0.0;
+            outcome
+        };
+        assert_eq!(run_search(true, &limits), run_search(false, &limits));
         limits.max_setups_per_candidate = total - 1;
+        assert_eq!(run_search(true, &limits), run_search(false, &limits));
         assert!(matches!(run(&limits), Err(StudyError::ResourceLimit { resource, requested, .. })
             if resource == "setups_per_candidate" && requested == total));
         limits.max_setups_per_candidate = total;
@@ -310,12 +337,12 @@ fn spike_scope_preserves_order_and_shares_candidate_limits() {
         #[cfg(feature = "replay-test-support")]
         {
             let cancel = CancelToken::new();
-            let passes = std::cell::Cell::new(0);
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            let passes = AtomicUsize::new(0);
             let result = materialize_continuous_fixture(
                 &spec, &data, &candidate(&spec), context(&spec), &StudyLimits::default(), &cancel,
                 (&spec.algorithm_id, &spec.algorithm_version), |params| {
-                    passes.set(passes.get() + 1);
-                    if passes.get() == 2 { cancel.cancel(); }
+                    if passes.fetch_add(1, Ordering::Relaxed) == 1 { cancel.cancel(); }
                     let mut detector = PriceVolumeSpikeDetector::with_params(params.clone(), None).unwrap();
                     Ok(move |bar: &DetectorBar| {
                         let pushed = detector.push(bar).unwrap();
@@ -323,7 +350,7 @@ fn spike_scope_preserves_order_and_shares_candidate_limits() {
                     })
                 },
             ).unwrap();
-            assert_eq!(passes.get(), 2);
+            assert_eq!(passes.load(Ordering::Relaxed), 2);
             assert!(result.is_none());
         }
     }

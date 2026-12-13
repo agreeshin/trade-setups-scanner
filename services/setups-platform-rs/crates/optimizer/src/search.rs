@@ -658,6 +658,7 @@ pub(crate) fn run_study_mode(
 type CheckpointCallback<'a> =
     dyn FnMut(&ContinuousCheckpointInfo, &[u8]) -> Result<CheckpointAction, StudyError> + 'a;
 struct ResumeHooks<'a> {
+    pair: Option<&'a crate::continuous::PairAdmission<'a>>,
     control: ResumeControl<'a>,
     checkpoint: &'a mut CheckpointCallback<'a>,
 }
@@ -702,7 +703,17 @@ pub fn search_continuous_resumable(
     progress: impl FnMut(StudyUpdate),
     checkpoint: impl FnMut(&ContinuousCheckpointInfo, &[u8]) -> Result<CheckpointAction, StudyError>,
 ) -> Result<ContinuousSearchExit, StudyError> {
-    search_continuous_with_parameters(spec, input, context, limits, control, progress, checkpoint, SearchParameters::Numeric(None))
+    search_continuous_with_parameters(spec, input, context, limits, control, progress, checkpoint, SearchParameters::Numeric(None), None)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn search_continuous_budgeted(
+    spec: &StudyRequest, input: &StudyInput, context: ContinuousContext, limits: &StudyLimits,
+    control: ContinuousSearchControl<'_>, pair: &crate::continuous::PairAdmission<'_>,
+    progress: impl FnMut(StudyUpdate),
+    checkpoint: impl FnMut(&ContinuousCheckpointInfo, &[u8]) -> Result<CheckpointAction, StudyError>,
+) -> Result<ContinuousSearchExit, StudyError> {
+    search_continuous_with_parameters(spec, input, context, limits, control, progress, checkpoint, SearchParameters::Numeric(None), Some(pair))
 }
 
 #[cfg(feature = "replay-test-support")]
@@ -715,7 +726,7 @@ pub(crate) fn search_fixture_resumable(
     progress: impl FnMut(StudyUpdate),
     checkpoint: impl FnMut(&ContinuousCheckpointInfo, &[u8]) -> Result<CheckpointAction, StudyError>,
 ) -> Result<ContinuousSearchExit, StudyError> {
-    search_continuous_with_parameters(spec, input, context, limits, control, progress, checkpoint, SearchParameters::Fixture)
+    search_continuous_with_parameters(spec, input, context, limits, control, progress, checkpoint, SearchParameters::Fixture, None)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -728,6 +739,7 @@ fn search_continuous_with_parameters(
     progress: impl FnMut(StudyUpdate),
     mut checkpoint: impl FnMut(&ContinuousCheckpointInfo, &[u8]) -> Result<CheckpointAction, StudyError>,
     parameters: SearchParameters<'_>,
+    pair: Option<&crate::continuous::PairAdmission<'_>>,
 ) -> Result<ContinuousSearchExit, StudyError> {
     let cancel = control.cancel;
     run_engine(
@@ -743,6 +755,7 @@ fn search_continuous_with_parameters(
             manual_minutes:None,
             #[cfg(test)] manual_capture_observer:None,
             resume: Some(ResumeHooks {
+                pair,
                 control: control.into(),
                 checkpoint: &mut checkpoint,
             }),
@@ -820,7 +833,7 @@ fn search_manual_with_detector(
         continuous: None,
         prepare_detector,
         parameters: SearchParameters::Numeric(parameters),
-        resume: Some(ResumeHooks { control: control.into(), checkpoint: &mut checkpoint }),
+        resume: Some(ResumeHooks { pair: None, control: control.into(), checkpoint: &mut checkpoint }),
         manual_minutes: Some(&mut minutes),
         #[cfg(test)] manual_capture_observer: None,
     })?;
@@ -1109,6 +1122,7 @@ fn run_engine(
         let mut worker_limits = limits.clone();
         worker_limits.max_working_bytes =
             (limits.max_working_bytes - search_bytes) / groups.len().min(limits.cpu_threads).max(1);
+        let pair = mode.resume.as_ref().and_then(|hooks| hooks.pair);
         let results: Vec<PacketEvaluation> = pool.install(|| {
             groups
                 .par_iter()
@@ -1129,7 +1143,7 @@ fn run_engine(
                         let raw = match match parameters {
                             SearchParameters::Numeric(_) => crate::continuous::materialize_inner(
                                 spec, input, candidates[0], context, &continuous_limits,
-                                stats.as_ref().expect("validated stats"), &control,
+                                stats.as_ref().expect("validated stats"), &control, pair,
                             ).map(|result| result.map(ContinuousBatch::Numeric)),
                             #[cfg(feature = "replay-test-support")]
                             SearchParameters::Fixture => crate::continuous::fixture::search_materialize(
@@ -2040,7 +2054,7 @@ mod tests {
                 let exit = run_engine(&spec,&input,&limits,&cancel,|_| {},EngineMode {
                     continuous:Some(context), prepare_detector:prepare_spike,parameters:SearchParameters::Fixture,
                     manual_minutes:None,manual_capture_observer:None,
-                    resume:Some(ResumeHooks { control:ResumeControl {
+                    resume:Some(ResumeHooks { pair: None, control:ResumeControl {
                         pause:&pause,remaining_budget:Duration::from_secs(30),resume_checkpoint:committed.as_deref(),
                         max_checkpoint_bytes:4*1024*1024,
                     },checkpoint:&mut checkpoint }),
@@ -2057,7 +2071,7 @@ mod tests {
                             let mut no_commit = |_: &ContinuousCheckpointInfo, _: &[u8]| panic!("incompatible checkpoint reached evaluation");
                             let error = run_engine(wrong,&input,&limits,&cancel, |_| panic!("incompatible checkpoint entered search"),EngineMode {
                                 continuous:Some(context), prepare_detector:prepare_spike, parameters:SearchParameters::Fixture,
-                                manual_minutes:None,manual_capture_observer:None,resume:Some(ResumeHooks { control:ResumeControl {
+                                manual_minutes:None,manual_capture_observer:None,resume:Some(ResumeHooks { pair: None, control:ResumeControl {
                                     pause:&pause,remaining_budget:Duration::from_secs(30),resume_checkpoint:Some(&bytes),
                                     max_checkpoint_bytes:4*1024*1024,
                                 },checkpoint:&mut no_commit }),

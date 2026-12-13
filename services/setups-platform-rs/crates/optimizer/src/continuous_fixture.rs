@@ -214,7 +214,7 @@ fn materialize(
                 }
                 Ok((status, event))
             })
-        }, |event| event_close(spec, params, event))?;
+        }, |event| event_close(spec, params, event), None)?;
     if control.stopped() { return Ok(None); }
     Ok(result)
 }

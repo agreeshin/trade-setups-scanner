@@ -708,8 +708,10 @@ async fn search_resumable(pool:&PgPool,job:&ChainJob,spec:&StudyRequest,input:Ar
     // seam without string-parsing or a process-wide registry. Read after join.
     let checkpoint_error=Arc::new(std::sync::Mutex::new(None));let saved_error=checkpoint_error.clone();
     let checkpoint_persistence=persistence.clone();
-    let mut search=tokio::task::spawn_blocking(move||core::search_continuous_resumable(&cpu_spec,&input,context,&limits,
+    let mut search=tokio::task::spawn_blocking(move||core::search_continuous_budgeted(&cpu_spec,&input,context,&limits,
         core::ContinuousSearchControl {cancel:&cpu_cancel,pause:&cpu_pause,remaining_budget:deadline.signed_duration_since(chrono::Utc::now()).to_std().unwrap_or(Duration::ZERO),resume_checkpoint:checkpoint.as_deref(),max_checkpoint_bytes:recovery::MAX_CHECKPOINT_BYTES},
+        &|bytes| crate::resources::ComputeBudget::process().try_acquire(2, bytes as u64, 0)
+            .filter(|lease| lease.threads() == 2).map(|lease| Box::new(lease) as Box<dyn Send>),
         move|update|{sender.send_replace(json!(update.progress));},
         |info,bytes| {
             let operation=if info.progress.evaluated_candidates==0 {"initial_checkpoint"}else{"checkpoint"};

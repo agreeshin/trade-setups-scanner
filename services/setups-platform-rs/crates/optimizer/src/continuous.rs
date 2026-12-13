@@ -746,6 +746,10 @@ const SPIKE_SETUP_BYTES: usize = size_of::<SpikeSetup>() * 3 + 4096;
 #[path = "continuous_fixture.rs"]
 pub mod fixture;
 
+/// A non-blocking grant for two detector workers, held until both have joined.
+pub type PairAdmission<'a> = dyn Fn(usize) -> Option<Box<dyn Send>> + Sync + 'a;
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn materialize_inner(
     spec: &StudyRequest,
     input: &StudyInput,
@@ -754,8 +758,9 @@ pub(crate) fn materialize_inner(
     limits: &StudyLimits,
     stats: &InputStats,
     control: &Control<'_>,
+    pair: Option<&PairAdmission<'_>>,
 ) -> Result<Option<ContinuousReplay>, StudyError> {
-    materialize_with_factory(spec, input, candidate, context, limits, stats, control, numeric_pass)
+    materialize_with_factory(spec, input, candidate, context, limits, stats, control, numeric_pass, pair)
 }
 
 fn numeric_pass(params: &AlgorithmParams) -> Result<impl FnMut(&DetectorBar) -> Result<(PushStatus, Option<SpikeSetup>), StudyError> + use<>, StudyError> {
@@ -776,10 +781,10 @@ fn materialize_with_factory<F, D>(
     limits: &StudyLimits,
     stats: &InputStats,
     control: &Control<'_>,
-    factory: F,
+    factory: F, pair: Option<&PairAdmission<'_>>,
 ) -> Result<Option<ContinuousReplay>, StudyError>
 where
-    F: Fn(&AlgorithmParams) -> Result<D, StudyError>,
+    F: Fn(&AlgorithmParams) -> Result<D, StudyError> + Sync,
     D: FnMut(&DetectorBar) -> Result<(PushStatus, Option<SpikeSetup>), StudyError>,
 {
     let params = parse_params(&spec.algorithm_id, &candidate.params)?;
@@ -789,7 +794,7 @@ where
         (required as usize + 1) * 128 + (params.window_minutes() as usize + 1) * 128;
     materialize_detector_pass(spec, input, candidate, context, limits, control,
         detector_warmup_from(spec, required), detector_bytes, SPIKE_SETUP_BYTES,
-        || factory(&params), |setup| Ok(setup.close_time_unix))
+        || factory(&params), |setup| Ok(setup.close_time_unix), pair)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -797,9 +802,10 @@ fn materialize_detector_pass<S, D>(
     spec: &StudyRequest, input: &StudyInput, candidate: &StudyCandidate,
     context: ContinuousContext, limits: &StudyLimits, control: &Control<'_>,
     warmup_from: i64, detector_bytes: usize, setup_bytes: usize,
-    factory: impl Fn() -> Result<D, StudyError>, close_time: impl Fn(&S) -> Result<i64, StudyError>,
+    factory: impl Fn() -> Result<D, StudyError> + Sync, close_time: impl Fn(&S) -> Result<i64, StudyError> + Sync,
+    pair: Option<&PairAdmission<'_>>,
 ) -> Result<Option<ContinuousReplay<S>>, StudyError>
-where D: FnMut(&DetectorBar) -> Result<(PushStatus, Option<S>), StudyError>,
+where S: Send, D: FnMut(&DetectorBar) -> Result<(PushStatus, Option<S>), StudyError>,
 {
     let matrix_bytes = spec.tp_levels.len() * spec.sl_levels.len() * 256;
     limit(
@@ -829,7 +835,6 @@ where D: FnMut(&DetectorBar) -> Result<(PushStatus, Option<S>), StudyError>,
         if control.stopped() {
             return Ok(None);
         }
-        control.detector_passes.fetch_add(1, Ordering::Relaxed);
         let data = input
             .instruments
             .iter()
@@ -894,8 +899,44 @@ where D: FnMut(&DetectorBar) -> Result<(PushStatus, Option<S>), StudyError>,
     // Completed buffers no longer grow. Account for their capacity once in scope order.
     let mut retained = replay_bytes(&replay, setup_bytes);
     let mut setup_count = 0;
-    for identity in &spec.instruments {
+    let mut remaining = spec.instruments.as_slice();
+    while let Some((identity, rest)) = remaining.split_first() {
+        if control.stopped() { return Ok(None); }
+        // Split only unspent scratch. A skewed pair retries in original order
+        // without committing speculative rows or changing checkpoint counters.
+        let free = limits.max_working_bytes.saturating_sub(retained.saturating_add(matrix_bytes));
+        if let Some((second, tail)) = rest.split_first()
+            && free / 2 >= detector_bytes
+            && let Some(_grant) = pair.and_then(|acquire| acquire(limits.max_working_bytes))
+        {
+            let reserved = retained + free.div_ceil(2);
+            let reserved_setups = setup_count + (limits.max_setups_per_candidate - setup_count).div_ceil(2);
+            let results = std::thread::scope(|scope| {
+                let worker = std::thread::Builder::new().spawn_scoped(scope, || evaluate(second, reserved_setups, reserved)).ok()?;
+                let first = evaluate(identity, reserved_setups, reserved);
+                Some((first, worker.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))))
+            });
+            match results {
+                Some((Ok(Some(left)), Ok(Some(right)))) => {
+                    control.detector_passes.fetch_add(2, Ordering::Relaxed);
+                    for row in [left, right] {
+                        setup_count += row.setups.len();
+                        retained = retained.saturating_add(row.setups.capacity().saturating_mul(setup_bytes));
+                        replay.instruments.push(row);
+                    }
+                    remaining = tail;
+                    continue;
+                }
+                None | Some((Err(StudyError::ResourceLimit { .. }), _))
+                    | Some((Ok(Some(_)), Err(StudyError::ResourceLimit { .. }))) => {}
+                Some((Err(error), _)) | Some((Ok(Some(_)), Err(error))) => return Err(error),
+                _ => return Ok(None),
+            }
+        }
+        if control.stopped() { return Ok(None); }
+        control.detector_passes.fetch_add(1, Ordering::Relaxed);
         let Some(result) = evaluate(identity, setup_count, retained)? else { return Ok(None) };
+        remaining = rest;
         setup_count += result.setups.len();
         retained = retained.saturating_add(result.setups.capacity().saturating_mul(setup_bytes));
         replay.instruments.push(result);
@@ -922,7 +963,7 @@ pub fn materialize_continuous_fixture<F, D>(
     limits: &StudyLimits, cancel: &CancelToken, identity: (&str, &str), factory: F,
 ) -> Result<Option<ContinuousReplay>, StudyError>
 where
-    F: Fn(&AlgorithmParams) -> Result<D, StudyError>,
+    F: Fn(&AlgorithmParams) -> Result<D, StudyError> + Sync,
     D: FnMut(&DetectorBar) -> Result<(PushStatus, Option<SpikeSetup>), StudyError>,
 {
     if identity != (spec.algorithm_id.as_str(), spec.algorithm_version.as_str()) {
@@ -936,7 +977,7 @@ fn materialize_continuous_with_factory<F, D>(
     limits: &StudyLimits, cancel: &CancelToken, factory: F,
 ) -> Result<Option<ContinuousReplay>, StudyError>
 where
-    F: Fn(&AlgorithmParams) -> Result<D, StudyError>,
+    F: Fn(&AlgorithmParams) -> Result<D, StudyError> + Sync,
     D: FnMut(&DetectorBar) -> Result<(PushStatus, Option<SpikeSetup>), StudyError>,
 {
     validate_continuous_request(spec, context)?;
@@ -953,7 +994,7 @@ where
         deadline: Instant::now() + Duration::from_secs(spec.max_seconds),
         detector_passes: &passes,
     };
-    materialize_with_factory(spec, input, candidate, context, limits, &stats, &control, factory)
+    materialize_with_factory(spec, input, candidate, context, limits, &stats, &control, factory, None)
 }
 
 // Contiguous evidence is required up to a touch. A later observed TP must not
