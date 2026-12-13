@@ -1428,6 +1428,29 @@ fn cancellation_and_deadline_discard_incomplete_packets_but_keep_the_previous_co
 }
 
 #[test]
+fn deadline_during_fifth_evaluation_keeps_only_complete_packets() {
+    let input = analytics_input();
+    let limits = ResistanceStudyLimits::default();
+    for (packet_size, committed) in [(1, 4), (4, 1)] {
+        let mut spec = spec();
+        spec.packet_size = packet_size;
+        let clock = Rc::new(Cell::new(1000));
+        let mut evaluator = Fake {
+            expire_at: Some(5),
+            clock: Some(clock.clone()),
+            ..Default::default()
+        };
+        let outcome = finished(run_resistance_study_with_evaluator(
+            &spec, &input, &limits, &CancelToken::new(), None, None,
+            || clock.get(), &mut evaluator, |_| {},
+        ).unwrap());
+        assert_eq!(evaluator.calls.len(), 5);
+        assert_eq!(outcome.reason, TerminationReason::TimeBudget);
+        assert_eq!(outcome.progress.committed_trials, committed);
+    }
+}
+
+#[test]
 fn checkpoint_digest_cursor_input_profile_and_original_deadline_are_strict() {
     let spec = spec();
     let input = analytics_input();
@@ -1448,13 +1471,14 @@ fn checkpoint_digest_cursor_input_profile_and_original_deadline_are_strict() {
     );
     let (bytes, hash) = checkpoint.encode(&limits).unwrap();
     assert!(ResistanceStudyCheckpoint::decode(&bytes, "wrong", &limits).is_err());
-    for variant in 0..4 {
+    for variant in 0..5 {
         let mut changed = spec.clone();
         let mut data = input.clone();
         match variant {
             0 => changed.seed += 1,
             1 => changed.profile.profile_id = "other-profile".into(),
             2 => changed.deadline_unix_ms += 1,
+            3 => changed.packet_size = 1,
             _ => data.instruments[0].bars[0].high = "100.00000001".into(),
         }
         let restored = ResistanceStudyCheckpoint::decode(&bytes, &hash, &limits).unwrap();
