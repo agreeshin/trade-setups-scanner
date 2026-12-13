@@ -518,7 +518,7 @@ fn analyze_resistance_winner_inner(
             let (captured, capture_work) = research::capture_resistance_original_with_budget(input,
                 &spec.plan, &spec.options, &origin.research, &origin.objective,
                 &limits.study.research, cancel, research, pair, max_bytes - metadata_bytes,
-                super::SetupReservation::Standard)?;
+                super::SetupReservation::Standard, None)?;
             // Full-cell equality is checked inside the shared CLOSE capture,
             // after the full winning-matrix equality above. No science changes.
             let original = ResistanceContinuousOriginal {

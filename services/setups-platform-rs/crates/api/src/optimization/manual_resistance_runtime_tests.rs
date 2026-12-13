@@ -810,6 +810,27 @@ fn native_manual_cancelled_error_is_distinct_from_strict_resource_failure() {
     ));
     assert_eq!(resource.code, "resource_limit");
     assert!(resource.manual_output_budget_failure.is_none());
+    assert!(resource.manual_visit_failure.is_none());
+}
+
+#[tokio::test]
+async fn native_manual_visit_failure_survives_packet_join() {
+    let mut prepared = winning_uncommitted();
+    prepared.limits.research.max_reserved_candle_visits = 0;
+    let mut prepared = prepared.initialize().unwrap();
+    prepared.confirm(Ok("running".into())).unwrap();
+    let Err(error) = prepared
+        .run_packet(Arc::new(core::CancelToken::new()), watch::channel(Default::default()).0)
+        .await
+    else {
+        panic!("the first candle must exceed its budget");
+    };
+    assert_eq!(error.code, "resource_limit");
+    assert!(error.message.contains("reserved_candle_visits"));
+    assert!(error.manual_output_budget_failure.is_none());
+    let v = error.manual_visit_failure.unwrap();
+    assert!(!v.in_original);
+    assert_eq!((v.matrix.rows_started, v.matrix.paid, v.matrix.distinct), (1, 0, 0));
 }
 
 #[tokio::test]
@@ -824,6 +845,7 @@ async fn native_manual_output_budget_failure_survives_packet_join() {
     else {
         panic!("the first packet must exceed its output budget");
     };
+    assert!(error.manual_visit_failure.is_none());
     let budget = error.manual_output_budget_failure.as_deref().unwrap();
     assert_eq!(budget.stage, "output_bytes_initial");
     assert_eq!(budget.resource, "output_bytes");

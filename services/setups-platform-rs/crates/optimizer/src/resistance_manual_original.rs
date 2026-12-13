@@ -241,7 +241,7 @@ pub fn capture_resistance_manual_original(
 ) -> Result<ResistanceManualOriginal> {
     capture_resistance_original_with_budget(input, plan, options, spec, objective, limits,
         cancel, result, pair, limits.detector.max_output_bytes.min(limits.detector.max_working_bytes),
-        SetupReservation::Manual)
+        SetupReservation::Manual, None)
         .map(|(original, _)| original)
 }
 
@@ -260,6 +260,7 @@ pub(in super::super) fn capture_resistance_original_with_budget(
     pair: RobustCell,
     max_bytes: usize,
     reservation: SetupReservation,
+    accounting: Option<&mut OutputBudgetAccounting>,
 ) -> Result<(ResistanceManualOriginal, ResistanceResearchProgress)> {
     if result.scores.len() != 1 || result.detector.candidates.len() != 1 {
         return Err(request(
@@ -329,7 +330,7 @@ pub(in super::super) fn capture_resistance_original_with_budget(
         Some(result.detector),
         Some(&mut capture),
         reservation,
-        None,
+        accounting,
         &mut |_| {},
     )?;
     if repeated.scores[0].matrix[0] != expected {

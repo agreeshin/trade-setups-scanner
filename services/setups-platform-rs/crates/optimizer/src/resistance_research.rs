@@ -234,6 +234,7 @@ struct ObservedPrefix {
 }
 
 struct ShortTouches {
+    start_index: usize,
     tp: Vec<(f64, Option<i64>)>,
     sl: Vec<(f64, Option<i64>)>,
 }
@@ -242,6 +243,7 @@ impl ShortTouches {
     fn new(entry: f64, spec: &ResistanceResearchSpec) -> Self {
         use setups_analytics::trade_levels;
         Self {
+            start_index: 0,
             tp: spec
                 .tp_levels
                 .iter()
@@ -296,6 +298,9 @@ fn observed_prefix(
     let mut expected = entry_open + 60;
     let end = expected + horizon * 60;
     let mut index = candles.partition_point(|bar| bar.open_time_unix < expected);
+    if let Some((hits, _, _)) = &mut shared {
+        hits.start_index = index;
+    }
     let mut gap = false;
     while index < candles.len() && expected < end {
         if index % 128 == 0 || expected == entry_open + 60 {
@@ -758,6 +763,8 @@ fn evaluate_research_with_output_budget_impl(
                 raw
             };
             cluster_count += rows.len();
+            // Shifted entries are chronological within this instrument and pass.
+            let mut right = 0;
             for setup in &rows {
                 cancelled(cancel, state.detector.core_steps)?;
                 let next = state
@@ -770,6 +777,13 @@ fn evaluate_research_with_output_budget_impl(
                     limits.max_matrix_updates as u128,
                 )?;
                 state.matrix_updates = next;
+                if let Some(a) = accounting.as_deref_mut() {
+                    if original.is_some() {
+                        a.visits.original.rows_started += 1;
+                    } else {
+                        a.visits.matrix.rows_started += 1;
+                    }
+                }
                 let Some((entry, entry_candle)) =
                     resolve_entry(&data.candles, setup, spec.analytics.time_shift_minutes)
                 else {
@@ -832,7 +846,8 @@ fn evaluate_research_with_output_budget_impl(
                     state.reserved_candle_visits = reserved;
                 }
                 let observation = if let Some(cutoff) = objective.observation_cutoff {
-                    Some(observed_prefix(
+                    let before = state.reserved_candle_visits;
+                    let prefix = observed_prefix(
                         &data.candles,
                         entry_candle.open_time_unix,
                         spec.horizon_minutes,
@@ -846,7 +861,26 @@ fn evaluate_research_with_output_budget_impl(
                                 limits.max_reserved_candle_visits,
                             )
                         }),
-                    )?)
+                    );
+                    if let (Some(h), Some(a)) = (&hits, accounting.as_deref_mut()) {
+                        // The gap probe is paid even though it does not advance end_index.
+                        let paid = state.reserved_candle_visits - before;
+                        let start = h.start_index as u64;
+                        let end = start + paid;
+                        let v = &mut a.visits;
+                        if let Err(ResistanceEvaluationError::ResourceLimit {
+                            resource: "reserved_candle_visits", ..
+                        }) = &prefix {
+                            a.visit_failed = true;
+                            v.in_original = original.is_some();
+                            v.failed_window_paid = paid;
+                        }
+                        let pass = if original.is_some() { &mut v.original } else { &mut v.matrix };
+                        pass.paid = state.reserved_candle_visits;
+                        pass.distinct += end.saturating_sub(start.max(right));
+                        right = right.max(end);
+                    }
+                    Some(prefix?)
                 } else {
                     None
                 };

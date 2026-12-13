@@ -41,6 +41,7 @@ fn manual_setup_reservation_fits_four_slot_budget_with_or_without_diagnostics() 
             archives: ResistanceOperationArchives::new(&std::env::temp_dir(), Default::default())
                 .unwrap(),
             output_budget_failure: observe.then_some(&mut failure),
+            visit_failure: None,
         };
         let outcome = finished(
             run_resistance_study_with_evaluator(
@@ -85,7 +86,7 @@ fn manual_short_grid_and_original_share_exact_visit_budget() {
     spec.objective.observation_cutoff = Some(3120);
     spec.research.tp_levels = (1..=9).map(|i| f64::from(i) / 10.0).collect();
     spec.research.sl_levels = spec.research.tp_levels.clone();
-    let run = |budget| {
+    let run = |budget, spec: &ResistanceNativeStudySpec| {
         let mut limits = ResistanceStudyLimits::default();
         limits.research.max_reserved_candle_visits = budget;
         let mut evaluator = ResistanceManualStudyEvaluator {
@@ -94,6 +95,7 @@ fn manual_short_grid_and_original_share_exact_visit_budget() {
             archives: ResistanceOperationArchives::new(&std::env::temp_dir(), Default::default())
                 .unwrap(),
             output_budget_failure: None,
+            visit_failure: None,
         };
         let result = run_resistance_study_with_evaluator(
             &spec,
@@ -107,10 +109,12 @@ fn manual_short_grid_and_original_share_exact_visit_budget() {
             |_| {},
         );
         evaluator.archives.close().unwrap();
-        result
+        (result, evaluator.visit_failure)
     };
     // Minute 46 closes at the emission floor (47). Entries 46..50 each need one bar.
-    let best = finished(run(10).unwrap()).best.unwrap();
+    let (result, diagnostic) = run(10, &spec);
+    assert!(diagnostic.is_none());
+    let best = finished(result.unwrap()).best.unwrap();
     assert_eq!(best.matrix.len(), 81);
     assert!(best.matrix.iter().all(|cell| cell.closed_count == 5));
     assert_eq!(
@@ -122,8 +126,13 @@ fn manual_short_grid_and_original_share_exact_visit_budget() {
             .sum::<u64>(),
         5
     );
+    let (result, diagnostic) = run(9, &spec);
+    let d = diagnostic.unwrap();
+    assert!(d.in_original);
+    assert_eq!((d.matrix.paid, d.matrix.distinct), (5, 5));
+    assert_eq!((d.original.paid, d.original.distinct, d.failed_window_paid), (4, 4, 0));
     assert!(matches!(
-        run(9),
+        result,
         Err(ResistanceStudyError::Evaluation(
             ResistanceEvaluationError::ResourceLimit {
                 resource: "reserved_candle_visits",
@@ -132,6 +141,14 @@ fn manual_short_grid_and_original_share_exact_visit_budget() {
             }
         ))
     ));
+    spec.research.tp_levels = vec![50.0];
+    spec.research.sl_levels = vec![50.0];
+    let (result, diagnostic) = run(7, &spec);
+    assert!(result.is_err());
+    let d = diagnostic.unwrap();
+    assert!(!d.in_original);
+    assert_eq!((d.matrix.paid, d.matrix.distinct, d.failed_window_paid), (7, 5, 2));
+    assert_eq!(d.original, VisitPrefix::default());
 }
 
 #[test]
@@ -184,6 +201,7 @@ fn manual_output_budget_sidecar_is_optional_and_checkpoint_neutral() {
         limits: &failure_limits.research,
         archives: make_archive(),
         output_budget_failure: None,
+        visit_failure: None,
     };
     let expected = budget_error(
         run_resistance_study_with_evaluator(
@@ -207,6 +225,7 @@ fn manual_output_budget_sidecar_is_optional_and_checkpoint_neutral() {
         limits: &failure_limits.research,
         archives: make_archive(),
         output_budget_failure: Some(&mut sidecar),
+        visit_failure: None,
     };
     let actual = budget_error(
         run_resistance_study_with_evaluator(
@@ -314,6 +333,7 @@ fn manual_output_budget_sidecar_is_optional_and_checkpoint_neutral() {
             limits: &limits.research,
             archives: make_archive(),
             output_budget_failure: observe.then_some(&mut sidecar),
+            visit_failure: None,
         };
         let directory = evaluator.archives.directory().to_owned();
         let calls = Cell::new(0);
@@ -376,6 +396,7 @@ fn manual_output_budget_sidecar_is_optional_and_checkpoint_neutral() {
         limits: &setup_limits.research,
         archives: make_archive(),
         output_budget_failure: Some(&mut sidecar),
+        visit_failure: None,
     };
     let error = budget_error(
         run_resistance_study_with_evaluator(
@@ -2533,6 +2554,7 @@ fn post_chain_native_raw_effective_counts_matrix_and_robust_winner_match_all_obj
                 original.selection,
                 1024 * 1024,
                 SetupReservation::Standard,
+                None,
             )
             .is_err(),
             "capture must compare the complete cell, not merely TP/SL counts"

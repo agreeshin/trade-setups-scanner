@@ -439,6 +439,22 @@ pub struct ResistanceManualOutputBudgetFailure {
     pub pending_failed_charge_bytes: usize,
 }
 
+/// Paid prefix only. Distinct indices are counted separately per instrument and pass.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ResistanceManualVisitFailure {
+    pub matrix: VisitPrefix,
+    pub original: VisitPrefix,
+    pub failed_window_paid: u64,
+    pub in_original: bool,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct VisitPrefix {
+    pub rows_started: u64,
+    pub paid: u64,
+    pub distinct: u64,
+}
+
 /// Manual-only evaluator: genuine winning-pair minutes travel with each
 /// evaluable candidate, then only the committed incumbent survives a packet.
 pub struct ResistanceManualStudyEvaluator<'a> {
@@ -447,6 +463,7 @@ pub struct ResistanceManualStudyEvaluator<'a> {
     pub archives: ResistanceOperationArchives,
     /// One operation-local failure, cleared on every evaluation. Never persisted.
     pub output_budget_failure: Option<&'a mut Option<ResistanceManualOutputBudgetFailure>>,
+    pub visit_failure: Option<ResistanceManualVisitFailure>,
 }
 impl ResistanceStudyEvaluator for ResistanceManualStudyEvaluator<'_> {
     fn evaluate(
@@ -455,6 +472,7 @@ impl ResistanceStudyEvaluator for ResistanceManualStudyEvaluator<'_> {
         trial: &ResistanceStudyTrial,
         control: &ResistanceStudyEvaluationControl<'_>,
     ) -> StudyResult<ResistanceStudyTrialEvaluation> {
+        self.visit_failure = None;
         if let Some(failure) = self.output_budget_failure.as_deref_mut() {
             *failure = None;
         }
@@ -477,9 +495,7 @@ impl ResistanceStudyEvaluator for ResistanceManualStudyEvaluator<'_> {
             control.cancel_token(),
             &mut self.archives,
             SetupReservation::Manual,
-            self.output_budget_failure
-                .is_some()
-                .then_some(&mut accounting),
+            Some(&mut accounting),
             |p| {
                 control.observe_detector_progress(p.detector);
                 control.stopped();
@@ -488,6 +504,7 @@ impl ResistanceStudyEvaluator for ResistanceManualStudyEvaluator<'_> {
         let result = match result {
             Ok(result) => result,
             Err(error) => {
+                self.visit_failure = accounting.visit_failed.then_some(accounting.visits);
                 if let Some(failure) = self.output_budget_failure.as_deref_mut() {
                     *failure = accounting.failure;
                 }
@@ -524,7 +541,7 @@ impl ResistanceStudyEvaluator for ResistanceManualStudyEvaluator<'_> {
             .ok_or(ResistanceStudyError::EvaluatorContract(
                 "scorable native manual matrix has no selected pair",
             ))?;
-            evaluated.original = Some(capture_resistance_manual_original(
+            let (original, _) = research::capture_resistance_original_with_budget(
                 self.input,
                 &spec.plan,
                 &spec.options,
@@ -534,7 +551,13 @@ impl ResistanceStudyEvaluator for ResistanceManualStudyEvaluator<'_> {
                 control.cancel_token(),
                 result,
                 pair,
-            )?);
+                self.limits.detector.max_output_bytes.min(self.limits.detector.max_working_bytes),
+                SetupReservation::Manual,
+                Some(&mut accounting),
+            ).inspect_err(|_| {
+                self.visit_failure = accounting.visit_failed.then_some(accounting.visits);
+            })?;
+            evaluated.original = Some(original);
         }
         Ok(evaluated)
     }

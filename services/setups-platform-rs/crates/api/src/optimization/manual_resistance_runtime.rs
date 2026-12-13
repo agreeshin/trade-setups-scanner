@@ -332,6 +332,7 @@ impl Prepared {
                 limits: &limits.research,
                 archives,
                 output_budget_failure: Some(&mut output_budget_failure),
+                visit_failure: None,
             };
             let exit = core::run_resistance_study_with_evaluator(
                 &spec,
@@ -349,6 +350,7 @@ impl Prepared {
             )
             .map_err(|error| {
                 let mut error = engine(error);
+                error.manual_visit_failure = evaluator.visit_failure.take().map(Box::new);
                 error.manual_output_budget_failure = evaluator
                     .output_budget_failure
                     .as_deref_mut()

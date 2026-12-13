@@ -135,6 +135,14 @@ fn failure_log(id: i64, error: &JobError) -> String {
     use std::fmt::Write as _;
 
     let mut line = format!("manual native caller failed: id={id} code={} cause={}", error.code, bounded_text(&error.message, 400));
+    if let Some(v) = error.manual_visit_failure.as_deref() {
+        let stage = if v.in_original { "original" } else { "matrix" };
+        let _ = write!(line, concat!(
+            " visit_stage={} matrix_rows_started={} matrix_paid={} matrix_distinct={}",
+            " original_rows_started={} original_paid={} original_distinct={} failed_window_paid={}"
+        ), stage, v.matrix.rows_started, v.matrix.paid, v.matrix.distinct,
+            v.original.rows_started, v.original.paid, v.original.distinct, v.failed_window_paid);
+    }
     if let Some(budget) = error.manual_output_budget_failure.as_deref() {
         let _ = write!(line, concat!(
             " resource={} stage={} requested={} limit={} setups={} nonempty_vectors={}",
@@ -173,6 +181,24 @@ async fn fail(pool:&PgPool,job:&Job,error:JobError,stop:&CancellationToken,avail
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_manual_visit_log_preserves_error_and_separates_passes() {
+        let mut error = JobError::new("resource_limit", "original error");
+        let original = failure_log(7, &error);
+        error.manual_visit_failure = Some(Box::new(core::ResistanceManualVisitFailure {
+            in_original: true,
+            matrix: core::VisitPrefix { rows_started: 5, paid: 12, distinct: 7 },
+            original: core::VisitPrefix { rows_started: 2, paid: 4, distinct: 3 },
+            failed_window_paid: 1,
+        }));
+        let line = failure_log(7, &error);
+        assert!(line.starts_with(&original));
+        assert!(line.contains("visit_stage=original matrix_rows_started=5 matrix_paid=12 matrix_distinct=7"));
+        assert!(line.ends_with("original_rows_started=2 original_paid=4 original_distinct=3 failed_window_paid=1"));
+        assert_eq!(line.lines().count(), 1);
+        assert_eq!(error.message, "original error");
+    }
 
     #[test]
     fn native_manual_output_budget_log_is_single_line_and_correlated() {

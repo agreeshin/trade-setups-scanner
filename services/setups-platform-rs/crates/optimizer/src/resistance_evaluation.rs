@@ -526,6 +526,8 @@ enum SetupReservation {
 // logger or references survive the call; other adapters pass None.
 #[derive(Default)]
 struct OutputBudgetAccounting {
+    visits: ResistanceManualVisitFailure,
+    visit_failed: bool,
     emitted_setups: usize,
     nonempty_vectors: usize,
     fixed_overhead_bytes: usize,

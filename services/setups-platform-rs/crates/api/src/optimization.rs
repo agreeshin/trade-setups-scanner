@@ -950,6 +950,7 @@ pub(crate) struct JobError {
     pub(crate) code: &'static str,
     pub(crate) message: String,
     manual_output_budget_failure: Option<Box<setups_optimizer::ResistanceManualOutputBudgetFailure>>,
+    manual_visit_failure: Option<Box<setups_optimizer::ResistanceManualVisitFailure>>,
 }
 impl JobError {
     pub(crate) fn new(code: &'static str, message: impl Into<String>) -> Self {
@@ -957,6 +958,7 @@ impl JobError {
             code,
             message: message.into().chars().take(500).collect(),
             manual_output_budget_failure: None,
+            manual_visit_failure: None,
         }
     }
 }
