@@ -1136,13 +1136,11 @@ fn evaluate_resistance_batch_with_output_budget_impl(
             progress(counters);
             cancelled(cancel, counters.core_steps)?;
         }
-        if let Some(feed) = stream {
-            feed.finish()?;
-        }
         if let Some(feed) = compact_stream {
             feed.finish(cancel)?;
         }
-        Ok((members, counters, output_bytes, visit_peak))
+        let sealed = stream.map(archive::FrameStream::finish).transpose()?.flatten();
+        Ok((members, counters, output_bytes, visit_peak, sealed))
     };
     let visits = input.instruments.len() * groups.len();
     let per_worker = working.saturating_add(limits.core.max_retained_bytes.saturating_mul(2));
@@ -1175,7 +1173,8 @@ fn evaluate_resistance_batch_with_output_budget_impl(
             }).collect::<Vec<_>>());
             let mut wave_peak = 0;
             for result in results {
-                let (members, delta, used, visit_peak) = result?;
+                let (members, delta, used, visit_peak, sealed) = result?;
+                debug_assert!(sealed.is_none());
                 counters.core_steps += delta.core_steps;
                 counters.assessments += delta.assessments;
                 counters.setups += delta.setups;
@@ -1227,8 +1226,9 @@ fn evaluate_resistance_batch_with_output_budget_impl(
                             counters, output_bytes, accounting.as_deref_mut(), progress);
                         (result, right.join().expect("archive reader panicked"))
                     });
-                    let (left_members, mut next, left_bytes, _) = left_result?;
-                    let (right_members, delta, right_bytes, _) = right_result?;
+                    let (left_members, mut next, left_bytes, _, left_entry) = left_result?;
+                    let (right_members, delta, right_bytes, _, right_entry) = right_result?;
+                    debug_assert!(left_entry.is_none() && right_entry.is_none());
                     next.assessments += delta.assessments;
                     next.setups += delta.setups;
                     counters = next;
@@ -1259,7 +1259,7 @@ fn evaluate_resistance_batch_with_output_budget_impl(
         } else {
             (visit / groups.len(), visit % groups.len())
         };
-        let (members, next, bytes, visit_peak) = evaluate_visit(
+        let (members, next, bytes, visit_peak, sealed) = evaluate_visit(
             source_index,
             group_index,
             limits,
@@ -1270,6 +1270,12 @@ fn evaluate_resistance_batch_with_output_budget_impl(
             accounting.as_deref_mut(),
             progress,
         )?;
+        if let Some(entry) = sealed {
+            let Some(ResistanceBatchStorage::Archived(store)) = storage.as_mut() else {
+                unreachable!("archive writer without owner");
+            };
+            store.publish(entry)?;
+        }
         counters = next;
         visit += 1;
         output_bytes = bytes;

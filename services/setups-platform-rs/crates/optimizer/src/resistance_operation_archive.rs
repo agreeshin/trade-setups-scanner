@@ -49,7 +49,7 @@ impl Drop for OwnedFile {
         let _ = fs::remove_file(&self.0);
     }
 }
-struct Entry {
+pub(super) struct Entry {
     file: OwnedFile,
     seal: ResistanceArchiveSeal,
     used: u64,
@@ -65,6 +65,7 @@ pub struct ResistanceOperationArchives {
     sequence: u64,
     stats: ResistanceOperationArchiveStats,
     replayed: AtomicU64,
+    produced: AtomicU64,
 }
 pub(super) fn identity_bytes(ids: &[Identity]) -> usize {
     std::mem::size_of_val(ids) + ids.iter().map(|id| {
@@ -121,6 +122,7 @@ impl ResistanceOperationArchives {
                         sequence: 0,
                         stats: Default::default(),
                         replayed: AtomicU64::new(0),
+                        produced: AtomicU64::new(0),
                     });
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
@@ -134,6 +136,7 @@ impl ResistanceOperationArchives {
     pub fn stats(&self) -> ResistanceOperationArchiveStats {
         ResistanceOperationArchiveStats {
             replayed_frames: self.replayed.load(Ordering::Relaxed),
+            core_steps: self.produced.load(Ordering::Relaxed),
             ..self.stats
         }
     }
@@ -223,7 +226,7 @@ impl ResistanceOperationArchives {
             .map_err(ResistanceEvaluationError::Archive)?;
         Ok(FrameStream::Read {
             reader,
-            replay: ReplayCount { total: &self.replayed, frames: 0 },
+            replay: FrameCount { total: &self.replayed, frames: 0 },
             frame_bytes: entry.frame_bytes,
         })
     }
@@ -288,8 +291,23 @@ impl ResistanceOperationArchives {
             writer,
             guard,
             core_limits,
-            store: self,
+            produced: FrameCount { total: &self.produced, frames: 0 },
+            sequence: self.sequence,
         })
+    }
+    pub(super) fn publish(&mut self, entry: Entry) -> Result<()> {
+        cap(
+            "archive_metadata_bytes",
+            (self.metadata_bytes() + entry.seal.metadata_capacity_bytes() + entry.file.0.capacity()) as u128,
+            self.limits.max_metadata_bytes as u128,
+        )?;
+        cap(
+            "archive_disk_bytes",
+            u128::from(self.disk_bytes()) + u128::from(entry.seal.disk_bytes()),
+            u128::from(self.limits.max_disk_bytes),
+        )?;
+        self.entries.push(entry);
+        Ok(())
     }
     /// Observe cleanup errors at the operation boundary. Drop is best effort on
     /// unwind; it never broadens deletion outside this newly owned directory.
@@ -308,11 +326,11 @@ impl Drop for ResistanceOperationArchives {
     }
 }
 
-pub(crate) struct ReplayCount<'a> {
+pub(crate) struct FrameCount<'a> {
     total: &'a AtomicU64,
     frames: u64,
 }
-impl Drop for ReplayCount<'_> {
+impl Drop for FrameCount<'_> {
     fn drop(&mut self) {
         self.total.fetch_add(self.frames, Ordering::Relaxed);
     }
@@ -321,7 +339,7 @@ impl Drop for ReplayCount<'_> {
 pub(crate) enum FrameStream<'a> {
     Read {
         reader: ResistanceArchiveReader<'a, File>,
-        replay: ReplayCount<'a>,
+        replay: FrameCount<'a>,
         frame_bytes: usize,
     },
     Write {
@@ -329,7 +347,8 @@ pub(crate) enum FrameStream<'a> {
         writer: ResistanceArchiveWriter<File>,
         guard: OwnedFile,
         core_limits: ResistanceLimits,
-        store: &'a mut ResistanceOperationArchives,
+        produced: FrameCount<'a>,
+        sequence: u64,
     },
 }
 impl FrameStream<'_> {
@@ -366,13 +385,13 @@ impl FrameStream<'_> {
             Self::Write {
                 core,
                 writer,
-                store,
+                produced,
                 ..
             } => {
                 let frame = core
                     .step_shared(at, value)
                     .map_err(ResistanceEvaluationError::Core)?;
-                store.stats.core_steps += 1;
+                produced.frames += 1;
                 writer
                     .push(&frame)
                     .map_err(ResistanceEvaluationError::Archive)?;
@@ -380,7 +399,7 @@ impl FrameStream<'_> {
             }
         }
     }
-    pub fn finish(self) -> Result<()> {
+    pub(super) fn finish(self) -> Result<Option<Entry>> {
         match self {
             Self::Read { mut reader, .. } => {
                 if reader
@@ -392,34 +411,28 @@ impl FrameStream<'_> {
                         "sealed archive has unconsumed frames".into(),
                     ));
                 }
-                Ok(())
+                Ok(None)
             }
             Self::Write {
                 writer,
                 guard,
-                store,
+                sequence,
                 core,
                 core_limits,
+                ..
             } => {
                 let frame_bytes = core.reserved_capacity_bytes();
                 let (file, seal) = writer
                     .finish()
                     .map_err(ResistanceEvaluationError::Archive)?;
                 drop(file);
-                cap(
-                    "archive_metadata_bytes",
-                    (store.metadata_bytes() + seal.metadata_capacity_bytes() + guard.0.capacity())
-                        as u128,
-                    store.limits.max_metadata_bytes as u128,
-                )?;
-                store.entries.push(Entry {
+                Ok(Some(Entry {
                     file: guard,
                     seal,
-                    used: store.sequence,
+                    used: sequence,
                     frame_bytes,
                     core_limits,
-                });
-                Ok(())
+                }))
             }
         }
     }
