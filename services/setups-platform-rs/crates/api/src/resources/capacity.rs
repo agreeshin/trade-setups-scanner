@@ -13,10 +13,11 @@ impl HostCapacity {
     pub fn detect() -> Self {
         // On Linux the standard library accounts for affinity and cpuset.
         let threads = std::thread::available_parallelism().map_or(1, usize::from);
-        Self::sample(threads, |path| std::fs::read_to_string(path).ok())
+        let colocated = std::env::var_os("MARKET_DATA_COLOCATED").as_deref() == Some("1".as_ref());
+        Self::sample(threads, colocated, |path| std::fs::read_to_string(path).ok())
     }
 
-    fn sample(threads: usize, read: impl Fn(&Path) -> Option<String>) -> Self {
+    fn sample(threads: usize, colocated: bool, read: impl Fn(&Path) -> Option<String>) -> Self {
         let mut capacity = Self {
             cpu_threads: threads.max(1),
             available_bytes: None,
@@ -44,6 +45,11 @@ impl HostCapacity {
                     .checked_mul(1024)
             })
         });
+        if colocated {
+            // One market-data history page (5000 rows, 11 frames). Protect
+            // host headroom, not the sibling container's private quota.
+            capacity.available_bytes = capacity.available_bytes.map(|free| free.saturating_sub(149 << 20));
+        }
         let root = Path::new("/sys/fs/cgroup");
         // A parent may be constrained even when the leaf reports `max`.
         for dir in root
@@ -98,8 +104,8 @@ mod tests {
 
     #[test]
     fn respects_affinity_and_parent_limits_without_multiplying_ram() {
-        let sample = |threads, cpu: &str, current: Option<&str>| {
-            HostCapacity::sample(threads, |p| {
+        let sample = |threads, cpu: &str, current: Option<&str>, colocated| {
+            HostCapacity::sample(threads, colocated, |p| {
                 Some(
                     match p.to_str()? {
                         "/proc/self/cgroup" => "0::/jobs/manual\n",
@@ -117,22 +123,24 @@ mod tests {
             })
         };
         for threads in [8, 56] {
-            let full = sample(threads, "max 100000", Some("0"));
+            let full = sample(threads, "max 100000", Some("0"), false);
             assert_eq!(full.cpu_threads, threads);
             assert_eq!(full.available_bytes, Some(1 << 30));
-            let limited = sample(threads, "250000 100000", Some("1610612736"));
+            let shared = sample(threads, "max 100000", Some("0"), true);
+            assert_eq!(shared.available_bytes, Some(875 << 20));
+            let limited = sample(threads, "250000 100000", Some("1610612736"), true);
             assert_eq!(limited.cpu_threads, 2);
             assert_eq!(limited.available_bytes, Some(1 << 29));
         }
         assert_eq!(
-            sample(8, "50000 100000", Some("2147483649")),
+            sample(8, "50000 100000", Some("2147483649"), true),
             HostCapacity {
                 cpu_threads: 1,
                 available_bytes: Some(0)
             }
         );
         assert_eq!(
-            sample(56, "invalid", None),
+            sample(56, "invalid", None, true),
             HostCapacity {
                 cpu_threads: 1,
                 available_bytes: None

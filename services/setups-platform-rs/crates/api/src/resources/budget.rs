@@ -243,6 +243,21 @@ mod tests {
     }
 
     #[test]
+    fn colocated_history_headroom_survives_either_start_order() {
+        let pool = ComputeBudget::new(1, 512 << 20, u64::MAX);
+        // 1 GiB host less 149 MiB protected for the next page. If history
+        // started first its resident bytes are already absent from MemAvailable.
+        for resident in [0, 149 << 20] {
+            let sample = || capacity((875 << 20) - resident);
+            let max = (363 << 20) - resident;
+            assert!(pool.acquire_with(1, max + 1, 0, sample).is_none());
+            let lease = pool.acquire_with(1, max, 0, sample).unwrap();
+            assert!(pool.acquire_with(1, 1, 0, sample).is_none());
+            drop(lease);
+        }
+    }
+
+    #[test]
     fn missing_telemetry_allows_only_one_bounded_worker() {
         let pool = ComputeBudget::new(1, 100, u64::MAX);
         let unknown = || HostCapacity {

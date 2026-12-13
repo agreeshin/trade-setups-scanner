@@ -14,6 +14,8 @@ describe("aggregation page memory estimate", () => {
   });
 
   it("charges source only once and caps calendar output independently", () => {
+    // Must fit the colocated Rust dispatcher's host reserve.
+    expect(aggregationPageBudget(5000, TIMEFRAMES.length).estimatedBytes).toBeLessThanOrEqual(149 * 1024 * 1024);
     const all = aggregationPageBudget(1000, TIMEFRAMES.length);
     expect(all.projections).toBe(11011);
     expect(all.estimatedBytes - aggregationPageBudget(1000, 1).estimatedBytes).toBe(10010 * 12288);

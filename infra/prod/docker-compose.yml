@@ -66,6 +66,7 @@ services:
       DATABASE_URL: postgres://trade_setups:${POSTGRES_PASSWORD}@postgres:5432/signals
       API_KEYS: ${PLATFORM_API_KEY:?set PLATFORM_API_KEY in .env}
       MARKET_DATA_URL: http://market-data:8080
+      MARKET_DATA_COLOCATED: "1"
       MARKET_DATA_API_KEY: ${MARKET_DATA_API_KEY}
       PORT: 8082
       HOST: 0.0.0.0
