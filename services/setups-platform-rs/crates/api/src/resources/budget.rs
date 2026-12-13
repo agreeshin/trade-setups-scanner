@@ -1,8 +1,10 @@
 use super::HostCapacity;
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 #[derive(Default)]
 struct Usage {
+    last_pressure: Option<Instant>,
     threads: usize,
     bytes: u64,
     pending: u64,
@@ -82,14 +84,38 @@ impl ComputeBudget {
         per_thread: u64,
         sample: impl FnOnce() -> HostCapacity,
     ) -> Option<ComputeLease> {
+        self.admit(wanted, shared, per_thread, || {
+            (sample(), self.fresh_pressure.overloaded(), Instant::now())
+        })
+    }
+
+    fn admit(
+        self: &Arc<Self>,
+        wanted: usize,
+        shared: u64,
+        per_thread: u64,
+        sample: impl FnOnce() -> (HostCapacity, Option<bool>, Instant),
+    ) -> Option<ComputeLease> {
         // Serialize sampling with reservations and transitions to resident memory.
         let mut usage = self.usage.lock().expect("compute budget poisoned");
-        let host = sample();
-        let mut cpu = host
-            .cpu_threads
-            .saturating_sub(self.cpu_reserve)
-            .max(1)
-            .saturating_sub(usage.threads);
+        let (host, pressure, now) = sample();
+        let mut ceiling = host.cpu_threads.saturating_sub(self.cpu_reserve).max(1);
+        if pressure == Some(true) {
+            usage.last_pressure = Some(now);
+        } else if pressure.is_none() {
+            // Missing live samples are common during offline studies. Keep
+            // headroom without indefinitely serializing the whole host.
+            ceiling = ceiling.min((host.cpu_threads - host.cpu_threads.div_ceil(8)).max(1));
+        }
+        if let Some(last) = usage.last_pressure {
+            // Restore one eighth per second, independent of polling frequency.
+            let seconds = now.saturating_duration_since(last).as_secs().min(8) as usize;
+            ceiling = ceiling.min(2 + seconds * host.cpu_threads.div_ceil(8));
+        }
+        let mut cpu = ceiling.saturating_sub(usage.threads);
+        if pressure == Some(true) {
+            cpu = cpu.min(1);
+        }
         let free = match host.available_bytes {
             Some(bytes) => bytes
                 .checked_sub(self.memory_reserve)?
@@ -162,6 +188,37 @@ mod tests {
         HostCapacity {
             cpu_threads: 8,
             available_bytes: Some(free),
+        }
+    }
+
+    #[test]
+    fn fresh_pressure_limits_new_grants_and_recovers_by_time() {
+        for cores in [8usize, 56] {
+            let pool = ComputeBudget::new(1, 0, u64::MAX);
+            let start = Instant::now();
+            let grant = |pressure, seconds| {
+                pool.admit(cores, 0, 1, || (
+                    HostCapacity { cpu_threads: cores, available_bytes: Some(1024) },
+                    pressure, start + std::time::Duration::from_secs(seconds),
+                ))
+            };
+            let active = grant(Some(false), 0).unwrap();
+            assert!(grant(Some(true), 1).is_none());
+            assert_eq!(active.threads(), cores - 1);
+            drop(active);
+            let manual = grant(Some(true), 1).unwrap();
+            let continuous = grant(Some(true), 1).unwrap();
+            assert_eq!((manual.threads(), continuous.threads()), (1, 1));
+            assert!(grant(Some(true), 1).is_none());
+            drop((manual, continuous));
+            for _ in 0..10 {
+                assert_eq!(grant(Some(false), 1).unwrap().threads(), 2);
+            }
+            assert_eq!(grant(Some(false), 2).unwrap().threads(), 2 + cores / 8);
+            assert_eq!(grant(Some(false), 9).unwrap().threads(), cores - 1);
+            assert_eq!(grant(Some(true), 10).unwrap().threads(), 1);
+            assert_eq!(grant(None, 11).unwrap().threads(), 2 + cores / 8);
+            assert_eq!(grant(None, 18).unwrap().threads(), cores - cores / 8);
         }
     }
 
