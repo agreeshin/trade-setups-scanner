@@ -163,6 +163,50 @@ fn manual_setup_reservation_fits_four_slot_budget_with_or_without_diagnostics() 
 }
 
 #[test]
+fn manual_short_multi_instrument_original_shares_matrix_budget() {
+    let mut input = analytics_input();
+    for i in 1..4 {
+        let mut row = input.instruments[0].clone();
+        row.source.instrument_id += i;
+        row.source.instrument.symbol.push_str(&i.to_string());
+        input.instruments.push(row);
+    }
+    let mut spec = spec();
+    spec.max_trials = 1;
+    spec.objective.observation_cutoff = Some(3120);
+    spec.research.tp_levels = (1..=9).map(|i| f64::from(i) / 10.0).collect();
+    spec.research.sl_levels = spec.research.tp_levels.clone();
+    let run = |updates| {
+        let mut limits = ResistanceStudyLimits::default();
+        limits.research.max_matrix_updates = updates;
+        let mut evaluator = ResistanceManualStudyEvaluator {
+            detector_observer: None,
+            input: &input,
+            limits: &limits.research,
+            archives: ResistanceOperationArchives::new(&std::env::temp_dir(), Default::default()).unwrap(),
+            output_budget_failure: None,
+            visit_failure: None,
+        };
+        let result = run_resistance_study_with_evaluator(
+            &spec, &input, &limits, &CancelToken::new(), None, None, || 1000, &mut evaluator, |_| {},
+        );
+        evaluator.archives.close().unwrap();
+        result
+    };
+    // Six raw signals per instrument, including the final unclosed minute.
+    let updates = 4 * 6 * (81 + 1);
+    let best = finished(run(updates).unwrap()).best.unwrap();
+    assert_eq!(best.matrix.len(), 81);
+    assert!(best.matrix.iter().all(|cell| cell.closed_count == 20));
+    let original = best.original.unwrap();
+    assert_eq!(original.minutes.len(), 5);
+    assert!(original.minutes.iter().all(|minute| minute.closed_count == 4));
+    assert!(matches!(run(updates - 1), Err(ResistanceStudyError::Evaluation(
+        ResistanceEvaluationError::ResourceLimit { resource: "matrix_updates", requested: 24, limit: 23 }
+    ))));
+}
+
+#[test]
 fn manual_short_grid_and_original_share_exact_visit_budget() {
     let input = analytics_input();
     let mut spec = spec();
