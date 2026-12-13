@@ -24,6 +24,8 @@ pub struct PlatformConfig {
     pub resources: crate::resources::RuntimeResources,
 }
 
+const MANUAL_RESISTANCE_MATRIX_UPDATES: u64 = 8_200_000;
+
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct OptimizationConfig {
     pub cpu_threads: usize,
@@ -40,6 +42,8 @@ pub struct OptimizationConfig {
     pub manual_resistance_max_core_steps_per_trial: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub manual_resistance_max_committed_core_steps: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manual_resistance_max_matrix_updates: Option<u64>,
 }
 
 impl Default for OptimizationConfig {
@@ -58,6 +62,7 @@ impl Default for OptimizationConfig {
             manual: Default::default(),
             manual_resistance_max_core_steps_per_trial: None,
             manual_resistance_max_committed_core_steps: None,
+            manual_resistance_max_matrix_updates: Some(MANUAL_RESISTANCE_MATRIX_UPDATES),
         }
     }
 }
@@ -114,9 +119,10 @@ impl OptimizationConfig {
             },
             manual_resistance_max_core_steps_per_trial: optional_u64(get, MANUAL_RESISTANCE_TRIAL_STEPS_ENV)?,
             manual_resistance_max_committed_core_steps: optional_u64(get, MANUAL_RESISTANCE_COMMITTED_STEPS_ENV)?,
+            manual_resistance_max_matrix_updates: defaults.manual_resistance_max_matrix_updates,
         };
         if !config.manual.validate() {return Err("invalid manual execution storage limits".into());}
-        config.validate_manual_resistance_core_steps()?;
+        config.validate_manual_resistance_limits()?;
         Ok(config)
     }
 
@@ -135,6 +141,8 @@ impl OptimizationConfig {
         let mut limits = setups_optimizer::ResistanceStudyLimits::default();
         // The server's configured snapshot budget owns native manual admission.
         limits.research.detector.max_input_bytes = self.max_snapshot_bytes;
+        // Pins written before the matrix budget was explicit retain their original cap.
+        limits.research.max_matrix_updates = self.manual_resistance_max_matrix_updates.unwrap_or(1_000_000);
         if let Some(steps) = self.manual_resistance_max_core_steps_per_trial {
             limits.research.detector.max_core_steps = steps;
         }
@@ -144,8 +152,11 @@ impl OptimizationConfig {
         limits
     }
 
-    pub(crate) fn validate_manual_resistance_core_steps(&self) -> Result<(), String> {
+    pub(crate) fn validate_manual_resistance_limits(&self) -> Result<(), String> {
         let limits = self.manual_resistance_limits();
+        if !(1..=MANUAL_RESISTANCE_MATRIX_UPDATES).contains(&limits.research.max_matrix_updates) {
+            return Err("invalid manual resistance matrix update limit".into());
+        }
         let trial = limits.research.detector.max_core_steps;
         let committed = limits.max_committed_core_steps;
         for (key, value, max) in [
@@ -419,6 +430,8 @@ mod tests {
         assert!(pin.get("manual_resistance_max_core_steps_per_trial").is_none());
         assert!(pin.get("manual_resistance_max_committed_core_steps").is_none());
         let defaults = unset.manual_resistance_limits();
+        assert_eq!(pin["manual_resistance_max_matrix_updates"], 8_200_000);
+        assert_eq!(defaults.research.max_matrix_updates, 8_200_000);
         assert_eq!(defaults.research.detector.max_core_steps, 5_000_000);
         assert_eq!(defaults.max_committed_core_steps, 100_000_000);
 

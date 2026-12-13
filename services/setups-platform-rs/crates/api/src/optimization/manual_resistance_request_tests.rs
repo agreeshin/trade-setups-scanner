@@ -705,6 +705,9 @@ fn manual_resistance_snapshot_budget_survives_admission_and_execution_binding() 
         .bind_execution(execution())
         .unwrap();
         assert_eq!(rebound.limits.research.detector.max_input_bytes, cap);
+        assert_eq!(rebound.limits.research.max_matrix_updates, 8_200_000);
+        assert_eq!(rebound.limits.research.max_reserved_candle_visits, 50_000_000);
+        assert_eq!(rebound.limits.research.detector.max_setups, 100_000);
     }
 }
 

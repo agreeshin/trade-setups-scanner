@@ -31,7 +31,7 @@ fn config(job:&Job,fallback:&OptimizationConfig)->Result<OptimizationConfig,JobE
         .map_err(|e|JobError::new("manual_limits_incompatible",e.to_string()))?
         .unwrap_or_else(||fallback.clone());
     if job.study.spec["algorithmId"]=="resistance_short" {
-        config.validate_manual_resistance_core_steps().map_err(|e|JobError::new("manual_limits_incompatible",e))?;
+        config.validate_manual_resistance_limits().map_err(|e|JobError::new("manual_limits_incompatible",e))?;
     }
     Ok(config)
 }
@@ -41,6 +41,7 @@ fn identity(job:&Job,config:&OptimizationConfig)->Value {
         json!(OptimizationConfig {
             manual_resistance_max_core_steps_per_trial: None,
             manual_resistance_max_committed_core_steps: None,
+            manual_resistance_max_matrix_updates: None,
             ..config.clone()
         })
     };
@@ -476,6 +477,7 @@ mod tests {
         let active = OptimizationConfig {
             manual_resistance_max_core_steps_per_trial: Some(300_000_000),
             manual_resistance_max_committed_core_steps: Some(2_700_000_000),
+            manual_resistance_max_matrix_updates: Some(8_200_000),
             ..old.clone()
         };
         let now = chrono::Utc::now();
@@ -490,13 +492,18 @@ mod tests {
         };
         let decoded = config(&job, &active).unwrap();
         assert_eq!(json!(decoded), old_pin);
+        assert_eq!(decoded.manual_resistance_limits().research.max_matrix_updates, 1_000_000);
         assert_eq!(decoded.manual_resistance_limits().research.detector.max_core_steps, 5_000_000);
         assert_eq!(decoded.manual_resistance_limits().max_committed_core_steps, 100_000_000);
         assert_eq!(identity(&job, &decoded)["limits"], old_pin);
         assert_eq!(identity(&job, &decoded), identity(&job, &old));
 
-        job.limits = Some(json!(active));
+        job.limits = None;
+        let fresh = config(&job, &active).unwrap();
+        assert_eq!(fresh.manual_resistance_limits().research.max_matrix_updates, 8_200_000);
+        job.limits = Some(json!(fresh));
         let resumed = config(&job, &old).unwrap();
+        assert_eq!(resumed.manual_resistance_limits().research.max_matrix_updates, 8_200_000);
         assert_eq!(resumed.manual_resistance_limits().research.detector.max_core_steps, 300_000_000);
         assert_eq!(resumed.manual_resistance_limits().max_committed_core_steps, 2_700_000_000);
         let native_identity = identity(&job, &resumed);
@@ -509,6 +516,11 @@ mod tests {
         assert_eq!(identity(&job, &resumed)["limits"], old_pin);
 
         job.study.spec["algorithmId"] = json!("resistance_short");
+        for invalid in [0, 8_200_001] {
+            job.limits.as_mut().unwrap()["manual_resistance_max_matrix_updates"] = json!(invalid);
+            assert!(config(&job, &old).is_err());
+        }
+        job.limits = Some(json!(active));
         job.limits.as_mut().unwrap()["manual_resistance_max_committed_core_steps"] = json!(100_000_000);
         assert!(config(&job, &old).is_err());
     }
