@@ -1912,6 +1912,21 @@ impl TrendRequest {
     }
 }
 
+fn trend_permit(
+    budget: &Arc<crate::resources::ComputeBudget>,
+    forecast: &Arc<tokio::sync::Semaphore>,
+) -> Option<impl Send + 'static> {
+    // Reserve solver scratch and both JSON curves for up to 3661 days.
+    // Leave the interactive forecast lane free unless shared capacity is busy.
+    let shared = budget.try_acquire(1, 16 << 20, 0);
+    let interactive = if shared.is_none() {
+        Some(forecast.clone().try_acquire_owned().ok()?)
+    } else {
+        None
+    };
+    Some((shared, interactive))
+}
+
 /// One domain solver for matrix forecasts and UI curves; no market or DB access.
 async fn analytics_trend(
     State(state): State<Arc<AnalyticsState>>,
@@ -1925,7 +1940,13 @@ async fn analytics_trend(
     if request.points.len() > setups_analytics::manual_trend::MAX_TREND_DAYS {
         return error_response(StatusCode::BAD_REQUEST, "trend: TooManyDays");
     }
-    match tokio::task::spawn_blocking(move || request.evaluate()).await {
+    let Some(permit) = trend_permit(crate::resources::ComputeBudget::process(), &state.forecast_cpu) else {
+        return error_response(StatusCode::TOO_MANY_REQUESTS, "forecast_busy");
+    };
+    match tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        request.evaluate()
+    }).await {
         Ok(Ok(response)) => Json(response).into_response(),
         Ok(Err(error)) => error_response(StatusCode::BAD_REQUEST, &error.to_string()),
         Err(error) => {
@@ -2007,6 +2028,27 @@ pub fn analytics_router(state: Arc<AnalyticsState>) -> Router {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn trend_permit_survives_cancelled_waiter_and_releases_after_work() {
+        let budget = crate::resources::ComputeBudget::new(0, 0, 0);
+        let lane = Arc::new(tokio::sync::Semaphore::new(1));
+        let permit = trend_permit(&budget, &lane).unwrap();
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        let worker = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            started.send(()).unwrap();
+            wait.recv().unwrap();
+        });
+        ready.await.unwrap();
+        worker.abort();
+        assert!(trend_permit(&budget, &lane).is_none());
+        release.send(()).unwrap();
+        worker.await.unwrap();
+        assert!(trend_permit(&budget, &lane).is_some());
+        assert_eq!(lane.available_permits(), 1);
+    }
 
     fn raw(set: &str) -> RawAnalyticsQuery {
         RawAnalyticsQuery {
