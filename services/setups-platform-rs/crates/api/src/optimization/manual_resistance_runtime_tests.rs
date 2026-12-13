@@ -271,6 +271,9 @@ async fn private_native_manual_actual_caller_lifecycle_confirmed_progress_and_co
         ] {
         let mut config = config.clone();
         if legacy { config.manual_resistance_max_matrix_updates = None; }
+        let auto_wave = Some((8, 512 << 20));
+        let pinned_wave = if legacy { None } else { auto_wave };
+        config.manual_resistance_wave = pinned_wave;
         let(job,instruments,bounds)=actual_caller_fixture(&pool,owner,&config,true).await;
         assert_eq!(job.limits, Some(json!(config)));
         let scope=frozen::Scope{instruments:&instruments,bounds};
@@ -293,11 +296,13 @@ async fn private_native_manual_actual_caller_lifecycle_confirmed_progress_and_co
             assert!(matches!(storage::control(&pool,&job.study.owner_id,job.study.id,revision+1,true).await.unwrap(),storage::Control::Changed(_)));
             // A different server default must not replace the first claim's budget.
             config.manual_resistance_max_matrix_updates = if legacy { Some(8_200_000) } else { None };
+            config.manual_resistance_wave = if legacy { auto_wave } else { None };
             let resumed=storage::claim(&pool,Some(&json!(config))).await.unwrap().unwrap();
             assert_eq!(resumed.study.id,job.study.id);
             assert!(resumed.epoch>job.epoch);
             assert_eq!(resumed.limits, job.limits);
             let saved = super::super::config(&resumed, &config).unwrap();
+            assert_eq!(saved.manual_resistance_wave, pinned_wave);
             let bound = bind_admitted(&pool, &resumed, &saved, scope, saved.manual_resistance_limits()).await.unwrap();
             assert_eq!(bound.limits.research.max_matrix_updates, if legacy { 1_000_000 } else { 8_200_000 });
             assert_eq!(bound.spec.deadline_unix_ms, deadline);
