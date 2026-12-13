@@ -467,6 +467,20 @@ async fn blocking<T:Send+'static>(cancel:&CancellationToken,deadline:Option<toki
     Ok((value,timed_out))
 }
 
+async fn post_lease(
+    budget: &Arc<crate::resources::ComputeBudget>, working_bytes: usize, wait_limit: Duration,
+    cancel: &CancellationToken, shutdown: &CancellationToken,
+) -> Result<crate::resources::ComputeLease, JobError> {
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Err(interrupted()),
+        _ = shutdown.cancelled() => Err(suspended()),
+        lease = budget.acquire_packet(1, 0, working_bytes as u64) => Ok(lease),
+        _ = tokio::time::sleep(wait_limit) =>
+            Err(JobError::new("resource_limit", "No CPU or memory available for continuous post-processing")),
+    }
+}
+
 async fn change_phase(pool:&PgPool,job:&ChainJob,phase:&str,persistence:&Persistence)->Result<(),JobError> {
     if persistence.call("phase",||db::phase(pool,job,phase,None)).await? {
         println!("continuous chain phase: generation={} study={} phase={phase}",job.generation_id,job.study_id);
@@ -554,7 +568,10 @@ async fn run_chain(pool:&PgPool,job:&ChainJob,url:&str,key:&str,config:&Continuo
     if !state.replay_committed {
         change_phase(pool,job,"replay",persistence).await?;
         let cpu_spec=spec.clone();let cpu_input=input.clone();let cpu_candidate=candidate.clone();let limits=config.optimizer.study_limits();
+        let lease = post_lease(crate::resources::ComputeBudget::process(), limits.max_working_bytes,
+            Duration::from_secs(30), cancel, shutdown).await?;
         let (prepared,_)=blocking(cancel,None,move|token| {
+            let _lease = lease;
             let materialize = core::materialize_continuous;
             #[cfg(test)]
             let materialize: &dyn Fn(&StudyRequest, &core::StudyInput, &StudyCandidate,
@@ -589,7 +606,12 @@ async fn run_chain(pool:&PgPool,job:&ChainJob,url:&str,key:&str,config:&Continuo
     } else {core::select_robust_cell(&best.matrix,&spec.tp_levels,&spec.sl_levels,spec.min_closed_per_cell)}.map_err(compute_error)?;
     let capture=expected_selected.map(|cell|core::ContinuousCaptureCell{tp_pct:cell.tp_pct,sl_pct:cell.sl_pct});
     let cpu_spec=spec.clone();let cpu_input=input.clone();let cpu_candidate=candidate.clone();let limits=config.optimizer.study_limits();
-    let (captured,_)=blocking(cancel,None,move|token|core::analyze_continuous_with_daily(&cpu_spec,&cpu_input,&persisted,&cpu_candidate,&limits,&token,capture)).await?;
+    let lease = post_lease(crate::resources::ComputeBudget::process(), limits.max_working_bytes,
+        Duration::from_secs(30), cancel, shutdown).await?;
+    let (captured,_)=blocking(cancel,None,move|token| {
+        let _lease = lease;
+        core::analyze_continuous_with_daily(&cpu_spec,&cpu_input,&persisted,&cpu_candidate,&limits,&token,capture)
+    }).await?;
     let captured=captured.ok_or_else(interrupted)?;
     drop(input); // Native outcome serialization retains no frozen input owner.
     let evaluation=captured.evaluation;

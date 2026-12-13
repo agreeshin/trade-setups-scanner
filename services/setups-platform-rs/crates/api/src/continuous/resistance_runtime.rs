@@ -221,14 +221,7 @@ async fn post_cpu<T: Send + 'static>(
     shutdown: &CancellationToken,
     run: impl FnOnce(Arc<CancelToken>) -> Result<T, JobError> + Send + 'static,
 ) -> Result<T, JobError> {
-    let lease = tokio::select! {
-        biased;
-        _ = cancel.cancelled() => return Err(interrupted()),
-        _ = shutdown.cancelled() => return Err(suspended()),
-        lease = budget.acquire_packet(1, 0, working_bytes as u64) => lease,
-        _ = tokio::time::sleep(wait_limit) =>
-            return Err(JobError::new("resource_limit", "No CPU or memory available for continuous SHORT post-processing")),
-    };
+    let lease = super::post_lease(budget, working_bytes, wait_limit, cancel, shutdown).await?;
     cpu(cancel, move |token| {
         let _lease = lease;
         run(token)
