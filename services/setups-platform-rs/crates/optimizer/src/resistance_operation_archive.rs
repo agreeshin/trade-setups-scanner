@@ -63,6 +63,11 @@ pub struct ResistanceOperationArchives {
     sequence: u64,
     stats: ResistanceOperationArchiveStats,
 }
+pub(super) fn identity_bytes(ids: &[Identity]) -> usize {
+    std::mem::size_of_val(ids) + ids.iter().map(|id| {
+        id.venue.len() + id.instrument.len() + id.source.len() + id.snapshot.len()
+    }).sum::<usize>()
+}
 impl ResistanceOperationArchives {
     /// root must exist. Only a fresh private child directory is ever removed.
     pub fn new(root: &Path, limits: ResistanceOperationArchiveLimits) -> Result<Self> {
@@ -130,6 +135,11 @@ impl ResistanceOperationArchives {
     pub fn disk_bytes(&self) -> u64 {
         self.entries.iter().map(|e| e.seal.disk_bytes()).sum()
     }
+    pub(super) fn binding_bytes(&self) -> usize {
+        let Some(proof) = &self.verified else { return 0 };
+        let identities = proof.identities.as_deref().map_or(0, identity_bytes);
+        identities + proof.research.as_ref().map_or(0, |(_, hash)| hash.capacity())
+    }
     pub fn metadata_bytes(&self) -> usize {
         self.entries
             .iter()
@@ -144,6 +154,7 @@ impl ResistanceOperationArchives {
     pub fn working_reservation(&self) -> usize {
         self.limits
             .max_metadata_bytes
+            .saturating_add(self.binding_bytes())
             .saturating_add(self.limits.codec.max_seal_metadata_bytes)
             .saturating_add(self.limits.codec.working_buffer_bytes())
             .saturating_add(self.limits.max_entries * size_of::<Entry>())

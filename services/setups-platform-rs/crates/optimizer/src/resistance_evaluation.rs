@@ -726,7 +726,28 @@ fn evaluate_resistance_batch_with_output_budget_impl(
             store.sources(input, *scope, limits, cancel)?;
             (store.identities(), queries)
         }
-        _ => (validate_sources(input, limits, cancel)?, Vec::new()),
+        Some(ResistanceBatchStorage::Archived(store)) => {
+            let ids = match store.verified.as_mut().filter(|proof| proof.matches(input))
+                .and_then(|proof| Some((proof.research.as_ref()?.0, &mut proof.identities))) {
+                Some((bytes, cached)) => {
+                    cancelled(cancel, 0)?;
+                    cap("snapshot_bytes", bytes as u128, limits.max_input_bytes as u128)?;
+                    if let Some(ids) = cached {
+                        ids.clone()
+                    } else {
+                        let ids = validate_sources(input, limits, cancel)?;
+                        working = working.saturating_add(archive::identity_bytes(&ids));
+                        cap("working_bytes", working.saturating_add(2 * size_of::<ResistanceCore>()) as u128,
+                            limits.max_working_bytes as u128)?;
+                        *cached = Some(ids.clone());
+                        ids
+                    }
+                }
+                _ => validate_sources(input, limits, cancel)?,
+            };
+            (ids, Vec::new())
+        }
+        None => (validate_sources(input, limits, cancel)?, Vec::new()),
     };
     if let Some(ResistanceBatchStorage::Compact(store, _)) = storage.as_mut() {
         working = working.saturating_add(store.reserve_groups(

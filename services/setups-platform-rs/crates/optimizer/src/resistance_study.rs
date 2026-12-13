@@ -212,11 +212,16 @@ pub struct ResistanceVerifiedInput {
     input: std::sync::Weak<ResistanceStudyInput>,
     hash: String,
     max_input_bytes: usize,
+    pub(super) research: Option<(usize, String)>,
+    pub(super) identities: Option<Vec<Identity>>,
 }
 impl ResistanceVerifiedInput {
+    pub(super) fn matches(&self, input: &ResistanceStudyInput) -> bool {
+        self.input.upgrade().is_some_and(|owner| std::ptr::eq(owner.as_ref(), input))
+    }
+
     fn matching_hash(&self, input: &ResistanceStudyInput, limits: &ResistanceStudyLimits) -> Option<String> {
-        let owner = self.input.upgrade()?;
-        (std::ptr::eq(owner.as_ref(), input)
+        (self.matches(input)
             && self.max_input_bytes <= limits.research.detector.max_input_bytes)
             .then(|| self.hash.clone())
     }
@@ -836,6 +841,8 @@ impl ResistanceStudyCheckpoint {
             input: std::sync::Arc::downgrade(input),
             hash: checkpoint.input_hash().to_owned(),
             max_input_bytes: limits.research.detector.max_input_bytes,
+            research: None,
+            identities: None,
         });
         Ok(checkpoint)
     }

@@ -653,14 +653,28 @@ fn evaluate_research_with_output_budget_impl(
             store.sources(input, *scope, &limits.detector, cancel)?;
             store.research_binding()
         }
-        _ => {
-            let bytes = resistance_snapshot_bytes(input);
+        storage => {
+            let proof = match storage {
+                Some(ResistanceBatchStorage::Archived(store)) =>
+                    store.verified.as_mut().filter(|proof| proof.matches(input)),
+                _ => None,
+            };
+            let cached = proof.as_ref().and_then(|proof| proof.research.clone());
+            let bytes = cached.as_ref().map_or_else(|| resistance_snapshot_bytes(input), |v| v.0);
             cap(
                 "snapshot_bytes",
                 bytes as u128,
                 limits.detector.max_input_bytes as u128,
             )?;
-            (bytes, candle_hash(input, cancel)?)
+            if let Some(binding) = cached {
+                binding
+            } else {
+                let binding = (bytes, candle_hash(input, cancel)?);
+                if let Some(proof) = proof {
+                    proof.research = Some(binding.clone());
+                }
+                binding
+            }
         }
     };
     cap(
@@ -734,7 +748,7 @@ fn evaluate_research_with_output_budget_impl(
     let mut scores = Vec::<ResistanceResearchScore>::with_capacity(candidates.len());
     let mut best = None;
     let retained_archive = storage.as_ref().map_or(0, |storage| match storage {
-        ResistanceBatchStorage::Archived(store) => store.metadata_bytes(),
+        ResistanceBatchStorage::Archived(store) => store.metadata_bytes().saturating_add(store.binding_bytes()),
         ResistanceBatchStorage::Compact(store, _) => store.stats().retained_bytes,
     });
     let mut peak = detector

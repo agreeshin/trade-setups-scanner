@@ -4,6 +4,37 @@ use serde_json::json;
 use std::{cell::Cell, rc::Rc};
 
 #[test]
+fn manual_archived_candidates_reuse_only_the_verified_input() {
+    use std::sync::Arc;
+    let mut input = Arc::new(analytics_input());
+    let spec = spec();
+    let limits = ResistanceStudyLimits::default();
+    let cancel = CancelToken::new();
+    let mut store = ResistanceOperationArchives::new(&std::env::temp_dir(), Default::default()).unwrap();
+    ResistanceStudyCheckpoint::initial_manual(&spec, &input, &limits, &cancel, 1, &mut store).unwrap();
+    let run = |input: &ResistanceStudyInput, store: &mut ResistanceOperationArchives, limits: &ResistanceResearchLimits| {
+        evaluate_resistance_research_batch_with_archives(
+            input, &spec.plan, &[ResistanceBatchCandidate {
+                id: "cached".into(), params: spec.plan.base.clone(),
+            }], &spec.options, &spec.research, &spec.objective, limits, &cancel, store, |_| {},
+        )
+    };
+    let cold = run(&input, &mut store, &limits.research).unwrap();
+    let bytes = store.binding_bytes();
+    assert!(bytes > 64);
+    let warm = run(&input, &mut store, &limits.research).unwrap();
+    assert_eq!(cold.research_hash, warm.research_hash);
+    assert_eq!(format!("{:?}", cold.scores), format!("{:?}", warm.scores));
+    assert_eq!(store.binding_bytes(), bytes);
+    let mut tighter = limits.research;
+    tighter.detector.max_input_bytes = 1;
+    assert!(run(&input, &mut store, &tighter).is_err());
+    Arc::make_mut(&mut input).instruments[0].source.instrument_id += 1;
+    assert_ne!(run(&input, &mut store, &limits.research).unwrap().research_hash, cold.research_hash);
+    store.close().unwrap();
+}
+
+#[test]
 fn manual_verified_hash_is_bound_to_the_live_snapshot_and_admitted_limit() {
     use std::sync::Arc;
     let mut input = Arc::new(analytics_input());
