@@ -277,8 +277,8 @@ pub(super) async fn prepare(
     let archives = core::ResistanceOperationArchives::new(archive_root, archive_limits)
         .map_err(|error| engine(error.into()))?;
     let prepared = Prepared {
-        cpu_threads: config.cpu_threads,
-        max_wave_bytes: config.max_working_bytes,
+        cpu_threads: config.manual_resistance_wave.map_or(config.cpu_threads, |wave| wave.0),
+        max_wave_bytes: config.manual_resistance_wave.map_or(config.max_working_bytes, |wave| wave.1),
         identity: expected,
         input_hash: String::new(),
         spec: Arc::new(spec),

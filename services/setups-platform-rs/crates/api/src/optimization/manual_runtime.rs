@@ -42,6 +42,7 @@ fn identity(job:&Job,config:&OptimizationConfig)->Value {
             manual_resistance_max_core_steps_per_trial: None,
             manual_resistance_max_committed_core_steps: None,
             manual_resistance_max_matrix_updates: None,
+            manual_resistance_wave: None,
             ..config.clone()
         })
     };

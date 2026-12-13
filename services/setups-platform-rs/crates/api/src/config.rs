@@ -44,6 +44,8 @@ pub struct OptimizationConfig {
     pub manual_resistance_max_committed_core_steps: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub manual_resistance_max_matrix_updates: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manual_resistance_wave: Option<(usize, usize)>,
 }
 
 impl Default for OptimizationConfig {
@@ -63,6 +65,7 @@ impl Default for OptimizationConfig {
             manual_resistance_max_core_steps_per_trial: None,
             manual_resistance_max_committed_core_steps: None,
             manual_resistance_max_matrix_updates: Some(MANUAL_RESISTANCE_MATRIX_UPDATES),
+            manual_resistance_wave: None,
         }
     }
 }
@@ -70,6 +73,20 @@ impl Default for OptimizationConfig {
 impl OptimizationConfig {
     fn from_lookup(get: &mut dyn FnMut(&str) -> Option<String>) -> Result<Self, String> {
         let defaults = Self::default();
+        // Compose auto preserves the existing non-SHORT defaults. The dispatcher
+        // grants actual resources per wave; these are only upper bounds.
+        let cpu = get("OPTIMIZATION_CPU_THREADS");
+        let memory = get("OPTIMIZATION_MAX_WORKING_BYTES");
+        let auto_cpu = cpu.as_deref() == Some("auto");
+        let auto_memory = memory.as_deref() == Some("auto");
+        let mut lookup = |key: &str| match key {
+            "OPTIMIZATION_CPU_THREADS" if auto_cpu => Some("2".into()),
+            "OPTIMIZATION_CPU_THREADS" => cpu.clone(),
+            "OPTIMIZATION_MAX_WORKING_BYTES" if auto_memory => None,
+            "OPTIMIZATION_MAX_WORKING_BYTES" => memory.clone(),
+            _ => get(key),
+        };
+        let get = &mut lookup;
         let mut bounded = |key, fallback: usize, max: usize| -> Result<usize, String> {
             let value = positive_integer(get, key, fallback as i64)?;
             if value > max as i64 {
@@ -77,7 +94,7 @@ impl OptimizationConfig {
             }
             Ok(value as usize)
         };
-        let config = Self {
+        let mut config = Self {
             cpu_threads: bounded("OPTIMIZATION_CPU_THREADS", defaults.cpu_threads, 64)?,
             batch_size: bounded("OPTIMIZATION_BATCH_SIZE", defaults.batch_size, 64)?,
             max_snapshot_bytes: bounded(
@@ -120,7 +137,14 @@ impl OptimizationConfig {
             manual_resistance_max_core_steps_per_trial: optional_u64(get, MANUAL_RESISTANCE_TRIAL_STEPS_ENV)?,
             manual_resistance_max_committed_core_steps: optional_u64(get, MANUAL_RESISTANCE_COMMITTED_STEPS_ENV)?,
             manual_resistance_max_matrix_updates: defaults.manual_resistance_max_matrix_updates,
+            manual_resistance_wave: None,
         };
+        if auto_cpu || auto_memory {
+            config.manual_resistance_wave = Some((
+                if auto_cpu { 8 } else { config.cpu_threads },
+                if auto_memory { 512 << 20 } else { config.max_working_bytes },
+            ));
+        }
         if !config.manual.validate() {return Err("invalid manual execution storage limits".into());}
         config.validate_manual_resistance_limits()?;
         Ok(config)
@@ -153,6 +177,11 @@ impl OptimizationConfig {
     }
 
     pub(crate) fn validate_manual_resistance_limits(&self) -> Result<(), String> {
+        if let Some((threads, bytes)) = self.manual_resistance_wave
+            && (!(1..=64).contains(&threads) || !(1..=4usize << 30).contains(&bytes))
+        {
+            return Err("invalid manual SHORT wave limits".into());
+        }
         let limits = self.manual_resistance_limits();
         if !(1..=MANUAL_RESISTANCE_MATRIX_UPDATES).contains(&limits.research.max_matrix_updates) {
             return Err("invalid manual resistance matrix update limit".into());
@@ -362,6 +391,27 @@ mod tests {
             error,
             "REPLAY_MAX_PENDING_RUNS must be a positive safe integer"
         );
+    }
+
+    #[test]
+    fn manual_wave_auto_keeps_other_limits_and_explicit_caps() {
+        for (cpu, memory, expected) in [
+            ("auto", "auto", Some((8, 512 << 20))),
+            ("1", "auto", Some((1, 512 << 20))),
+            ("auto", "134217728", Some((8, 128 << 20))),
+            ("2", "268435456", None),
+        ] {
+            let mut values = BASE.to_vec();
+            values.extend([("OPTIMIZATION_CPU_THREADS", cpu), ("OPTIMIZATION_MAX_WORKING_BYTES", memory), ("OPTIMIZATION_BATCH_SIZE", "4")]);
+            let config = PlatformConfig::from_lookup(env(&values)).unwrap().optimization;
+            assert_eq!(config.manual_resistance_wave, expected);
+            assert_eq!(config.batch_size, 4);
+            assert_eq!(config.cpu_threads, if cpu == "1" { 1 } else { 2 });
+            assert_eq!(config.max_working_bytes, if memory == "134217728" { 128 << 20 } else { 256 << 20 });
+            let pin = serde_json::to_value(&config).unwrap();
+            assert_eq!(pin.get("manual_resistance_wave").is_some(), expected.is_some());
+            assert_eq!(serde_json::from_value::<OptimizationConfig>(pin).unwrap(), config);
+        }
     }
 
     #[test]
