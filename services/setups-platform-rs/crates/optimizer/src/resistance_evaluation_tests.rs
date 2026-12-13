@@ -365,13 +365,19 @@ fn manual_archive_pair_cancel_and_shared_step_limit() {
         assert_eq!(store.reader_demand(&input, &opts, &ResistanceBatchLimits::default()), 2);
         store.set_reader_threads(2);
         let cancel = CancelToken::new();
+        let mut reported = 0;
         let error = evaluate_resistance_batch_with_archives(
             &input, &plan(), &candidates()[12..13], &opts,
             &ResistanceBatchLimits { max_core_steps: budget, ..Default::default() },
-            &cancel, &mut store, |p| if stop && p.core_steps == 3 { cancel.cancel(); },
+            &cancel, &mut store, |p| {
+                reported = p.core_steps;
+                if stop && p.core_steps == 40 { cancel.cancel(); }
+            },
         ).unwrap_err();
         if stop {
-            assert!(matches!(error, ResistanceEvaluationError::Cancelled { core_steps: 3 }));
+            let actual = store.stats().core_steps;
+            assert_eq!(reported, actual);
+            assert!(matches!(error, ResistanceEvaluationError::Cancelled { core_steps } if core_steps == actual));
             assert_eq!(store.stats().builds, 2);
             assert_eq!(store.resident_archives(), 0);
             assert_eq!(std::fs::read_dir(store.directory()).unwrap().count(), 0);

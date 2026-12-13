@@ -1241,6 +1241,7 @@ fn evaluate_resistance_batch_with_output_budget_impl(
                 .saturating_add(store.extra_stream_bytes());
             let frame_budget = limits.max_working_bytes.saturating_sub(pair_working) / 2;
             let pair_steps = keys[0].record_count() + keys[1].record_count();
+            let steps_before = store.stats().core_steps;
             let streams = if let Some([a, b]) = store.admit_readers([&keys[0], &keys[1]], core_limits, frame_budget)? {
                 Some([store.open_reader(a, &keys[0])?, store.open_reader(b, &keys[1])?])
             } else if pair_steps <= limits.max_core_steps.saturating_sub(counters.core_steps)
@@ -1253,6 +1254,8 @@ fn evaluate_resistance_batch_with_output_budget_impl(
                 None
             };
             let mut right_account = OutputBudgetAccounting::default();
+            let mut latest = counters;
+            let mut right_latest = ResistanceBatchProgress::default();
             let completed = streams.map(|[first, second]| {
                 let pair_peak = pair_working
                     .saturating_add(2 * first.core_bytes()).saturating_add(2 * second.core_bytes());
@@ -1263,9 +1266,9 @@ fn evaluate_resistance_batch_with_output_budget_impl(
                     let right = scope.spawn(|| {
                         let _finished = finished;
                         evaluate_visit(visit + 1, 0, limits, &mut None,
-                            Some(second), Default::default(), 0, Some(receive), Some(&mut right_account), &mut |_| {})
+                            Some(second), Default::default(), 0, Some(receive), Some(&mut right_account),
+                            &mut |p| right_latest = p)
                     });
-                    let mut latest = counters;
                     let result = evaluate_visit(visit, 0, limits, &mut None, Some(first),
                         counters, output_bytes, None, accounting.as_deref_mut(), &mut |p| {
                             latest = p;
@@ -1282,7 +1285,21 @@ fn evaluate_resistance_batch_with_output_budget_impl(
                 (left_result, right_result, pair_peak)
             });
             if let Some((left_result, right_result, pair_peak)) = completed {
-                    let (left_members, mut next, left_bytes, _, left_entry) = left_result?;
+                    // Dropping both streams flushes successful steps even when a
+                    // worker stopped before its next progress callback.
+                    let actual = counters.core_steps + (store.stats().core_steps - steps_before);
+                    if left_result.is_err() || right_result.is_err() || cancel.is_cancelled() {
+                        latest.core_steps = actual;
+                        latest.assessments += right_latest.assessments;
+                        latest.setups = latest.setups.max(right_latest.setups);
+                        progress(latest);
+                    }
+                    let reconcile = |error| match error {
+                        ResistanceEvaluationError::Cancelled { .. } =>
+                            ResistanceEvaluationError::Cancelled { core_steps: actual },
+                        other => other,
+                    };
+                    let (left_members, mut next, left_bytes, _, left_entry) = left_result.map_err(reconcile)?;
                     if let Some(total) = accounting.as_deref_mut() {
                         total.reserved_setup_slots += right_account.reserved_setup_slots;
                         total.accepted_setup_heap_bytes += right_account.accepted_setup_heap_bytes;
@@ -1292,8 +1309,9 @@ fn evaluate_resistance_batch_with_output_budget_impl(
                             total.check(failure.resource, failure.stage, failure.requested as usize, limits.max_output_bytes);
                         }
                     }
-                    let (right_members, delta, right_bytes, _, right_entry) = right_result?;
+                    let (right_members, delta, right_bytes, _, right_entry) = right_result.map_err(reconcile)?;
                     next.core_steps += delta.core_steps;
+                    debug_assert_eq!(next.core_steps, actual);
                     cancelled(cancel, next.core_steps)?;
                     next.assessments += delta.assessments;
                     next.setups += delta.setups;
