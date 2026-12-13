@@ -487,25 +487,25 @@ fn writer_pair_reserves_before_open_and_releases_unpublished_files() {
     let codec = archives.limits.codec;
     let ram = archives.working_reservation() + codec.working_buffer_bytes() + codec.max_seal_metadata_bytes;
     archives.limits.max_disk_bytes = 2 * codec.max_disk_bytes - 1;
-    assert!(archives.writer_pair(keys.clone(), core, ram).unwrap().is_none());
+    assert!(archives.writer_wave(keys.clone(), core, ram).unwrap().is_none());
     archives.limits.max_disk_bytes += 1;
-    assert!(archives.writer_pair(keys.clone(), core, ram - 1).unwrap().is_none());
+    assert!(archives.writer_wave(keys.clone(), core, ram - 1).unwrap().is_none());
     let metadata = archives.limits.max_metadata_bytes;
     archives.limits.max_metadata_bytes = 2 * codec.max_seal_metadata_bytes;
-    assert!(archives.writer_pair(keys.clone(), core, ram).unwrap().is_none());
+    assert!(archives.writer_wave(keys.clone(), core, ram).unwrap().is_none());
     archives.limits.max_metadata_bytes = metadata;
     assert_eq!(archives.sequence, 0);
     assert_eq!(archives.stats().builds, 0);
     let directory = archives.directory().to_owned();
     assert_eq!(fs::read_dir(&directory).unwrap().count(), 0);
     {
-        let mut pair = archives.writer_pair(keys.clone(), core, ram).unwrap().unwrap();
+        let mut pair = archives.writer_wave(keys.clone(), core, ram).unwrap().unwrap();
         assert_eq!(fs::read_dir(&directory).unwrap().count(), 2);
         pair[0].next(0, None).unwrap();
     }
     assert_eq!(archives.stats().core_steps, 1);
     assert_eq!(fs::read_dir(&directory).unwrap().count(), 0);
-    let [mut left, mut right] = archives.writer_pair(keys.clone(), core, ram).unwrap().unwrap();
+    let [mut left, mut right] = archives.writer_wave(keys.clone(), core, ram).unwrap().unwrap();
     for bar in &input.instruments[0].bars {
         left.next(bar.open_time_unix, Some(hlc(bar).unwrap())).unwrap();
         right.next(bar.open_time_unix, Some(hlc(bar).unwrap())).unwrap();
@@ -522,15 +522,35 @@ fn writer_pair_reserves_before_open_and_releases_unpublished_files() {
         id.instrument.push('3');
         ResistanceArchiveBinding::new(id, key.params().clone(), key.through_at()).unwrap()
     });
+    let four = std::array::from_fn::<_, 4, _>(|i| {
+        let mut id = next[0].identity().clone();
+        id.instrument.push_str(&i.to_string());
+        ResistanceArchiveBinding::new(id, next[0].params().clone(), next[0].through_at()).unwrap()
+    });
+    let mut wide = store();
+    let wide_ram = wide.working_reservation() + 3 * wide.extra_stream_bytes();
+    wide.limits.max_disk_bytes = 4 * codec.max_disk_bytes - 1;
+    assert!(wide.writer_wave(four.clone(), core, wide_ram).unwrap().is_none());
+    assert_eq!(wide.sequence, 0);
+    drop(wide.writer_wave(next.clone(), core, ram).unwrap().unwrap());
+    wide.limits.max_disk_bytes += 1;
+    assert!(wide.writer_wave(four.clone(), core, wide_ram - 1).unwrap().is_none());
+    assert_eq!(wide.sequence, 2);
+    let dir = wide.directory().to_owned();
+    let streams = wide.writer_wave(four, core, wide_ram).unwrap().unwrap();
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 4);
+    drop(streams);
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+    wide.close().unwrap();
     archives.limits.max_entries = 3;
     let ram = archives.working_reservation() + archives.extra_stream_bytes();
     let before = archives.stats();
-    assert!(archives.writer_pair(next.clone(), core, ram).unwrap().is_none());
+    assert!(archives.writer_wave(next.clone(), core, ram).unwrap().is_none());
     assert_eq!(archives.stats(), before);
     archives.limits.max_disk_bytes = 2 * codec.max_disk_bytes + archives.disk_bytes() - 1;
-    assert!(archives.writer_pair(next.clone(), core, ram - 1).unwrap().is_none());
+    assert!(archives.writer_wave(next.clone(), core, ram - 1).unwrap().is_none());
     assert_eq!(archives.stats(), before);
-    drop(archives.writer_pair(next, core, ram).unwrap().expect("mandatory eviction frees space"));
+    drop(archives.writer_wave(next, core, ram).unwrap().expect("mandatory eviction frees space"));
     assert_eq!(archives.stats().evictions, before.evictions + 1);
     assert_eq!(archives.resident_archives(), 1);
     assert_eq!(archives.entries[0].seal.binding(), &keys[1]);

@@ -1249,7 +1249,7 @@ fn evaluate_resistance_batch_with_output_budget_impl(
                     .is_ok_and(|required| required <= frame_budget / 2)
             {
                 let archive_bytes = store.working_reservation().saturating_add(store.extra_stream_bytes());
-                store.writer_pair(keys, core_limits, archive_bytes)?
+                store.writer_wave(keys, core_limits, archive_bytes)?
             } else {
                 None
             };

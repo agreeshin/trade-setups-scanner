@@ -283,24 +283,23 @@ impl ResistanceOperationArchives {
             .saturating_add(self.limits.codec.max_seal_metadata_bytes)
     }
 
-    // Check both spools before evicting any entry for the two cold misses.
-    pub(super) fn writer_pair(
+    // Reserve the entire cold wave before evicting any existing entry.
+    pub(super) fn writer_wave<const N: usize>(
         &mut self,
-        keys: [ResistanceArchiveBinding; 2],
+        keys: [ResistanceArchiveBinding; N],
         core_limits: ResistanceLimits,
         archive_bytes: usize,
-    ) -> Result<Option<[FrameStream<'_>; 2]>> {
+    ) -> Result<Option<[FrameStream<'_>; N]>> {
         let codec = self.limits.codec;
-        if self.limits.max_entries < 2
-            || self.working_reservation().saturating_add(codec.working_buffer_bytes())
-                .saturating_add(codec.max_seal_metadata_bytes) > archive_bytes
-            || keys[0] == keys[1]
+        if N < 2 || self.limits.max_entries < N
+            || self.working_reservation().saturating_add(self.extra_stream_bytes().saturating_mul(N - 1)) > archive_bytes
+            || keys.iter().enumerate().any(|(i, key)| keys[..i].contains(key))
             || self.entries.iter().any(|e| e.core_limits == core_limits && keys.contains(e.seal.binding()))
         {
             return Ok(None);
         }
-        // Credit only the LRU entries that must leave to make two slots.
-        let victims = (self.entries.len() + 2).saturating_sub(self.limits.max_entries);
+        // Credit only the LRU entries that must leave to make room.
+        let victims = (self.entries.len() + N).saturating_sub(self.limits.max_entries);
         let mut free = self.limits.max_disk_bytes - self.disk_bytes();
         let mut last = 0;
         for _ in 0..victims {
@@ -309,15 +308,18 @@ impl ResistanceOperationArchives {
             free += oldest.seal.disk_bytes();
             last = oldest.used;
         }
-        if codec.max_disk_bytes > free / 2 {
+        if codec.max_disk_bytes > free / N as u64 {
             return Ok(None);
         }
-        let end = self.sequence.checked_add(2)
+        let end = self.sequence.checked_add(N as u64)
             .ok_or_else(|| request("archive operation sequence overflow"))?;
-        let paths = [end - 1, end].map(|n| self.directory.join(format!("{n}.frames")));
-        let extra = codec.max_seal_metadata_bytes.saturating_mul(2)
-            .saturating_add(paths[0].capacity()).saturating_add(paths[1].capacity());
-        let growth = (self.entries.len() + 2 - victims).saturating_sub(self.entries.capacity());
+        let paths: [_; N] = std::array::from_fn(|i| {
+            let n = self.sequence + i as u64 + 1;
+            self.directory.join(format!("{n}.frames"))
+        });
+        let extra = paths.iter().fold(codec.max_seal_metadata_bytes.saturating_mul(N),
+            |bytes, path| bytes.saturating_add(path.capacity()));
+        let growth = (self.entries.len() + N - victims).saturating_sub(self.entries.capacity());
         if self.metadata_bytes().saturating_add(extra).saturating_add(growth * size_of::<Entry>())
             > self.limits.max_metadata_bytes
         {
@@ -326,21 +328,20 @@ impl ResistanceOperationArchives {
         for _ in 0..victims {
             self.evict()?;
         }
-        self.entries.try_reserve_exact(2).map_err(ResistanceEvaluationError::Allocation)?;
+        self.entries.try_reserve_exact(N).map_err(ResistanceEvaluationError::Allocation)?;
         if self.metadata_bytes().saturating_add(extra) > self.limits.max_metadata_bytes {
             return Ok(None);
         }
-        let [a, b] = keys;
-        let [first, second] = paths;
-        let open = |path, sequence, key: ResistanceArchiveBinding| {
+        let mut streams = [const { None }; N];
+        for (i, (path, key)) in paths.into_iter().zip(keys).enumerate() {
             let identity = key.identity().clone();
             let params = key.params().clone();
-            Self::new_writer(path, sequence, key, identity, params, core_limits, codec, &self.produced)
-        };
-        let pair = [open(first, end - 1, a)?, open(second, end, b)?];
+            streams[i] = Some(Self::new_writer(path, self.sequence + i as u64 + 1, key,
+                identity, params, core_limits, codec, &self.produced)?);
+        }
         self.sequence = end;
-        self.stats.builds += 2;
-        Ok(Some(pair))
+        self.stats.builds += N as u64;
+        Ok(Some(streams.map(Option::unwrap)))
     }
 
     #[allow(clippy::too_many_arguments)]
