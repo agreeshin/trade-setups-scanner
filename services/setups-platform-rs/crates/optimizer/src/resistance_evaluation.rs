@@ -870,6 +870,7 @@ fn evaluate_resistance_batch_with_output_budget_impl(
                           group_index: usize,
                           limits: &ResistanceBatchLimits,
                           storage: &mut Option<ResistanceBatchStorage<'_>>,
+                          reader: Option<archive::FrameStream<'_>>,
                           mut counters: ResistanceBatchProgress,
                           mut output_bytes: usize,
                           mut accounting: Option<&mut OutputBudgetAccounting>,
@@ -886,7 +887,9 @@ fn evaluate_resistance_batch_with_output_budget_impl(
             .max_retained_bytes
             .min((limits.max_working_bytes - working) / 2);
         let end = end_open(&data.source, options);
-        let (mut stream, mut compact_stream) = if end > identity.canonical_start {
+        let (mut stream, mut compact_stream) = if let Some(reader) = reader {
+            (Some(reader), None)
+        } else if end > identity.canonical_start {
             match storage.as_mut() {
                 Some(ResistanceBatchStorage::Archived(store)) => (
                     Some(store.frames(identity.clone(), group.params.clone(), end, core_limits)?),
@@ -1150,7 +1153,7 @@ fn evaluate_resistance_batch_with_output_budget_impl(
             lane.max_working_bytes /= width;
             lane.max_output_bytes = (limits.max_output_bytes - output_bytes) / width;
             let results = pool.install(|| (visit..visit + width).into_par_iter().map(|i| {
-                evaluate_visit(i / groups.len(), i % groups.len(), &lane, &mut None,
+                evaluate_visit(i / groups.len(), i % groups.len(), &lane, &mut None, None,
                     ResistanceBatchProgress::default(), 0, None, &mut |_| {})
             }).collect::<Vec<_>>());
             let mut wave_peak = 0;
@@ -1172,6 +1175,68 @@ fn evaluate_resistance_batch_with_output_budget_impl(
             visit += width;
             continue;
         }
+        // Keep the first reader on the caller for deadline/progress checks.
+        // Only pair short, already sealed streams; writers remain exclusive.
+        if let Some(ResistanceBatchStorage::Archived(store)) = storage.as_mut()
+            && store.reader_threads == 2 && groups.len() == 1 && candidates.len() == 1
+            && visit + 1 < visits && store.resident_archives() >= 2
+            && slots.saturating_mul(2).saturating_add(64) <= limits.max_setups - counters.setups
+            && bytes.saturating_mul(2) <= limits.max_output_bytes - output_bytes
+            && (visit..visit + 2).all(|i| {
+                let span = end_open(&input.instruments[i].source, options) - identities[i].canonical_start;
+                (1..=4096 * 60).contains(&span)
+            })
+        {
+            let binding = |i: usize| setups_indicators::ResistanceArchiveBinding::new(
+                identities[i].clone(), groups[0].params.clone(), end_open(&input.instruments[i].source, options),
+            ).map_err(ResistanceEvaluationError::Archive);
+            let keys = [binding(visit)?, binding(visit + 1)?];
+            let mut core_limits = limits.core;
+            core_limits.max_retained_bytes = core_limits.max_retained_bytes.min((limits.max_working_bytes - working) / 2);
+            let frame_budget = (limits.max_working_bytes / 2).saturating_sub(working);
+            if let Some([a, b]) = store.admit_readers([&keys[0], &keys[1]], core_limits, frame_budget)? {
+                let first = store.open_reader(a, &keys[0])?;
+                let second = store.open_reader(b, &keys[1])?;
+                let pair_peak = working.saturating_mul(2)
+                    .saturating_add(2 * first.core_bytes()).saturating_add(2 * second.core_bytes());
+                debug_assert!(pair_peak <= limits.max_working_bytes);
+                {
+                    let mut right_account = OutputBudgetAccounting::default();
+                    let mut lane = *limits;
+                    lane.max_output_bytes = (limits.max_output_bytes - output_bytes) / 2;
+                    let mut left = lane;
+                    left.max_output_bytes += output_bytes;
+                    let (left_result, right_result) = std::thread::scope(|scope| {
+                        let right = scope.spawn(|| evaluate_visit(visit + 1, 0, &lane, &mut None,
+                            Some(second), Default::default(), 0, Some(&mut right_account), &mut |_| {}));
+                        let result = evaluate_visit(visit, 0, &left, &mut None, Some(first),
+                            counters, output_bytes, accounting.as_deref_mut(), progress);
+                        (result, right.join().expect("archive reader panicked"))
+                    });
+                    let (left_members, mut next, left_bytes, _) = left_result?;
+                    let (right_members, delta, right_bytes, _) = right_result?;
+                    next.assessments += delta.assessments;
+                    next.setups += delta.setups;
+                    counters = next;
+                    output_bytes = left_bytes + right_bytes;
+                    peak = peak.max(pair_peak);
+                    if let Some(total) = accounting.as_deref_mut() {
+                        total.reserved_setup_slots += right_account.reserved_setup_slots;
+                        total.accepted_setup_heap_bytes += right_account.accepted_setup_heap_bytes;
+                        total.emitted_setups += right_account.emitted_setups;
+                        total.nonempty_vectors += right_account.nonempty_vectors;
+                    }
+                    for (index, consumer, mut result) in left_members.into_iter().chain(right_members) {
+                        result.next_open_at = consumer.next_open_at();
+                        result.last_signal_at = consumer.last_signal_at();
+                        outputs[index].instruments.push(result);
+                    }
+                    progress(counters);
+                    visit += 2;
+                    continue;
+                }
+            }
+        }
         let (source_index, group_index) = if compact_order {
             (
                 visit % input.instruments.len(),
@@ -1185,6 +1250,7 @@ fn evaluate_resistance_batch_with_output_budget_impl(
             group_index,
             limits,
             &mut storage,
+            None,
             counters,
             output_bytes,
             accounting.as_deref_mut(),

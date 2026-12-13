@@ -59,6 +59,7 @@ fn uncommitted_fixture() -> Prepared {
         seed:42,max_trials:3,packet_size:1,started_at_unix_ms:1000,deadline_unix_ms:61000,
     };
     Prepared {
+        cpu_threads: 2,
         identity: json!({}),
         input_hash: String::new(),
         spec: Arc::new(spec),

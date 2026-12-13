@@ -314,12 +314,14 @@ fn operation_archives_reuse_two_instruments_and_late_queries_with_exact_native_c
     let used = archives.entries[1].used;
     let original = archives.entries[0].core_limits;
     archives.entries[0].core_limits.max_retained_bytes -= 1;
-    assert!(archives.admit_readers([&second_key, &first_key], core_limits).unwrap().is_none());
+    assert!(archives.admit_readers([&second_key, &first_key], core_limits, usize::MAX).unwrap().is_none());
     assert_eq!(archives.sequence, sequence);
     assert_eq!(archives.entries[1].used, used);
     assert_eq!(archives.stats(), before);
     archives.entries[0].core_limits = original;
-    let [a, b] = archives.admit_readers([&second_key, &first_key], core_limits).unwrap().unwrap();
+    assert!(archives.admit_readers([&second_key, &first_key], core_limits, 0).unwrap().is_none());
+    assert_eq!(archives.stats(), before);
+    let [a, b] = archives.admit_readers([&second_key, &first_key], core_limits, usize::MAX).unwrap().unwrap();
     assert_eq!([a, b], [1, 0]);
     assert_eq!(archives.entries[a].used, sequence + 1);
     assert_eq!(archives.entries[b].used, sequence + 2);

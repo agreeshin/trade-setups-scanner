@@ -125,6 +125,39 @@ fn evaluate(
 }
 
 #[test]
+fn manual_archive_pair_matches_serial_replay() {
+    let mut input = input();
+    let mut other = input.instruments[0].clone();
+    other.source.instrument_id += 1;
+    other.source.instrument.symbol.push('2');
+    input.instruments.push(other);
+    let mut store = ResistanceOperationArchives::new(&std::env::temp_dir(), Default::default()).unwrap();
+    let mut run = |threads| {
+        store.set_reader_threads(threads);
+        let mut updates = 0;
+        let mut accounting = OutputBudgetAccounting::default();
+        let result = evaluate_resistance_batch_with_output_budget_impl(
+            &input, &plan(), &candidates()[12..13],
+            &options(ResistanceBootstrap::IndependentReplay { emission_floor: 2820 }),
+            &ResistanceBatchLimits { max_working_bytes: 256 << 20, ..Default::default() },
+            &CancelToken::new(), Some(ResistanceBatchStorage::Archived(&mut store)),
+            SetupReservation::Manual, Some(&mut accounting), &mut |_| updates += 1,
+        ).unwrap();
+        assert_eq!(accounting.emitted_setups, result.progress.setups);
+        (result, updates)
+    };
+    assert_eq!(run(2).0.progress.core_steps, 104);
+    let (serial, full) = run(1);
+    let (pair, updates) = run(2);
+    assert!(updates < full);
+    assert_eq!(pair.progress, serial.progress);
+    assert_eq!(pair.reserved_output_bytes, serial.reserved_output_bytes);
+    assert_eq!(serde_json::to_vec(&pair.candidates).unwrap(), serde_json::to_vec(&serial.candidates).unwrap());
+    assert_eq!(store.stats().hits, 4);
+    store.close().unwrap();
+}
+
+#[test]
 fn cold_parallel_visits_preserve_order_and_shared_caps() {
     let mut input = input();
     for i in 1..5 {

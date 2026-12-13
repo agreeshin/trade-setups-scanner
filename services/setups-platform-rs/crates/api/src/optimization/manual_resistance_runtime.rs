@@ -138,6 +138,7 @@ pub(super) enum PacketExit {
 /// No registry dispatch, terminal write or pause ACK is hidden in this object.
 /// The caller controls packet admission and owns its final typed result/archive.
 pub(super) struct Prepared {
+    cpu_threads: usize,
     identity: serde_json::Value,
     input_hash: String,
     spec: Arc<ResistanceNativeStudySpec>,
@@ -250,6 +251,7 @@ pub(super) async fn prepare(
     let archives = core::ResistanceOperationArchives::new(archive_root, archive_limits)
         .map_err(|error| engine(error.into()))?;
     let prepared = Prepared {
+        cpu_threads: config.cpu_threads,
         identity: expected,
         input_hash: String::new(),
         spec: Arc::new(spec),
@@ -323,7 +325,9 @@ impl Prepared {
         let lease = tokio::time::timeout(
             std::time::Duration::from_secs(2),
             crate::resources::ComputeBudget::process().acquire_packet(
-                1,
+                if self.archives.as_ref().is_some_and(|a| a.resident_archives() >= 2) {
+                    self.cpu_threads.min(2)
+                } else { 1 },
                 limits.max_retained_bytes as u64 + limits.max_checkpoint_bytes as u64,
                 limits.research.detector.max_working_bytes as u64,
             ),
@@ -331,10 +335,11 @@ impl Prepared {
             "resource_limit",
             "Недостаточно CPU или памяти для пакета ручного SHORT".to_owned(),
         ))?;
-        let archives = self
+        let mut archives = self
             .archives
             .take()
             .ok_or_else(|| invalid("native operation archive released; resume through prepare"))?;
+        archives.set_reader_threads(lease.threads());
         let State::Ready(resume) = std::mem::replace(&mut self.state, State::Running) else {
             unreachable!()
         };

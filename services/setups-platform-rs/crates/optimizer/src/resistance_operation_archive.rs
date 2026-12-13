@@ -57,6 +57,7 @@ struct Entry {
     core_limits: ResistanceLimits,
 }
 pub struct ResistanceOperationArchives {
+    pub(super) reader_threads: usize,
     pub(super) verified: Option<ResistanceVerifiedInput>,
     directory: PathBuf,
     limits: ResistanceOperationArchiveLimits,
@@ -71,6 +72,9 @@ pub(super) fn identity_bytes(ids: &[Identity]) -> usize {
     }).sum::<usize>()
 }
 impl ResistanceOperationArchives {
+    pub fn set_reader_threads(&mut self, granted: usize) {
+        self.reader_threads = granted.clamp(1, 2);
+    }
     /// root must exist. Only a fresh private child directory is ever removed.
     pub fn new(root: &Path, limits: ResistanceOperationArchiveLimits) -> Result<Self> {
         if !(1..=64).contains(&limits.max_entries)
@@ -109,6 +113,7 @@ impl ResistanceOperationArchives {
             match builder.create(&directory) {
                 Ok(()) => {
                     return Ok(Self {
+                        reader_threads: 1,
                         verified: None,
                         directory,
                         limits,
@@ -183,6 +188,7 @@ impl ResistanceOperationArchives {
         &mut self,
         bindings: [&ResistanceArchiveBinding; N],
         core_limits: ResistanceLimits,
+        frame_budget: usize,
     ) -> Result<Option<[usize; N]>> {
         if N == 0 || N > self.limits.max_entries {
             return Ok(None);
@@ -195,6 +201,9 @@ impl ResistanceOperationArchives {
                 return Ok(None);
             };
             *index = found;
+        }
+        if indices.iter().map(|&i| self.entries[i].frame_bytes).sum::<usize>() > frame_budget {
+            return Ok(None);
         }
         let end = self.sequence.checked_add(N as u64)
             .ok_or_else(|| request("archive operation sequence overflow"))?;
@@ -227,7 +236,7 @@ impl ResistanceOperationArchives {
     ) -> Result<FrameStream<'a>> {
         let binding = ResistanceArchiveBinding::new(identity.clone(), params.clone(), through)
             .map_err(ResistanceEvaluationError::Archive)?;
-        if let Some([index]) = self.admit_readers([&binding], core_limits)? {
+        if let Some([index]) = self.admit_readers([&binding], core_limits, usize::MAX)? {
             return self.open_reader(index, &binding);
         }
         self.sequence = self
