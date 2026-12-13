@@ -139,15 +139,19 @@ fn manual_archive_pair_matches_serial_replay() {
         let result = evaluate_resistance_batch_with_output_budget_impl(
             &input, &plan(), &candidates()[12..13],
             &options(ResistanceBootstrap::IndependentReplay { emission_floor: 2820 }),
-            &ResistanceBatchLimits { max_working_bytes: 256 << 20, ..Default::default() },
+            &ResistanceBatchLimits::default(),
             &CancelToken::new(), Some(ResistanceBatchStorage::Archived(&mut store)),
             SetupReservation::Manual, Some(&mut accounting), &mut |_| updates += 1,
         ).unwrap();
         assert_eq!(accounting.emitted_setups, result.progress.setups);
         (result, updates)
     };
-    assert_eq!(run(2).0.progress.core_steps, 104);
+    let (built, build_updates) = run(2);
+    assert_eq!(built.progress.core_steps, 104);
     let (serial, full) = run(1);
+    assert!(build_updates < full);
+    assert_eq!(built.reserved_output_bytes, serial.reserved_output_bytes);
+    assert_eq!(serde_json::to_vec(&built.candidates).unwrap(), serde_json::to_vec(&serial.candidates).unwrap());
     let (pair, updates) = run(2);
     assert!(updates < full);
     assert_eq!(pair.progress, serial.progress);
@@ -166,6 +170,38 @@ fn manual_archive_pair_matches_serial_replay() {
     input.instruments[1].source.through_unix = 4096 * 60;
     assert_eq!(store.reader_demand(&input, &opts), 2);
     store.close().unwrap();
+}
+
+#[test]
+fn manual_archive_pair_cancel_and_shared_step_limit() {
+    let mut input = input();
+    let mut other = input.instruments[0].clone();
+    other.source.instrument_id += 1;
+    other.source.instrument.symbol.push('2');
+    input.instruments.push(other);
+    let opts = options(ResistanceBootstrap::IndependentReplay { emission_floor: 2820 });
+    for (budget, stop) in [(104, true), (103, false)] {
+        let mut store = ResistanceOperationArchives::new(&std::env::temp_dir(), Default::default()).unwrap();
+        assert_eq!(store.reader_demand(&input, &opts), 2);
+        store.set_reader_threads(2);
+        let cancel = CancelToken::new();
+        let error = evaluate_resistance_batch_with_archives(
+            &input, &plan(), &candidates()[12..13], &opts,
+            &ResistanceBatchLimits { max_core_steps: budget, ..Default::default() },
+            &cancel, &mut store, |p| if stop && p.core_steps == 3 { cancel.cancel(); },
+        ).unwrap_err();
+        if stop {
+            assert!(matches!(error, ResistanceEvaluationError::Cancelled { core_steps: 3 }));
+            assert_eq!(store.stats().builds, 2);
+            assert_eq!(store.resident_archives(), 0);
+            assert_eq!(std::fs::read_dir(store.directory()).unwrap().count(), 0);
+        } else {
+            assert!(matches!(error, ResistanceEvaluationError::ResourceLimit { resource: "core_steps", .. }));
+            assert_eq!(store.stats().core_steps, budget);
+            assert_eq!(store.resident_archives(), 1);
+        }
+        store.close().unwrap();
+    }
 }
 
 #[test]

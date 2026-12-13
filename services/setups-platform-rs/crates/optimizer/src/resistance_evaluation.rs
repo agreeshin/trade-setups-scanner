@@ -531,7 +531,7 @@ fn short_pair(pair: &[crate::ResistanceInstrumentInput], options: &ResistanceBat
 
 impl ResistanceOperationArchives {
     pub fn reader_demand(&self, input: &ResistanceStudyInput, options: &ResistanceBatchOptions) -> usize {
-        if self.resident_archives() >= 2 && input.instruments.windows(2).any(|p| short_pair(p, options)) {
+        if input.instruments.windows(2).any(|p| short_pair(p, options)) {
             2
         } else {
             1
@@ -1191,11 +1191,10 @@ fn evaluate_resistance_batch_with_output_budget_impl(
             visit += width;
             continue;
         }
-        // Keep the first reader on the caller for deadline/progress checks.
-        // Only pair short, already sealed streams; writers remain exclusive.
+        // Keep the first stream on the caller for deadline/progress checks.
         if let Some(ResistanceBatchStorage::Archived(store)) = storage.as_mut()
             && store.reader_threads == 2 && groups.len() == 1 && candidates.len() == 1
-            && visit + 1 < visits && store.resident_archives() >= 2
+            && visit + 1 < visits
             && slots.saturating_mul(2).saturating_add(64) <= limits.max_setups - counters.setups
             && bytes.saturating_mul(2) <= limits.max_output_bytes - output_bytes
             && short_pair(&input.instruments[visit..visit + 2], options)
@@ -1207,14 +1206,24 @@ fn evaluate_resistance_batch_with_output_budget_impl(
             let mut core_limits = limits.core;
             core_limits.max_retained_bytes = core_limits.max_retained_bytes.min((limits.max_working_bytes - working) / 2);
             let frame_budget = (limits.max_working_bytes / 2).saturating_sub(working);
-            if let Some([a, b]) = store.admit_readers([&keys[0], &keys[1]], core_limits, frame_budget)? {
-                let first = store.open_reader(a, &keys[0])?;
-                let second = store.open_reader(b, &keys[1])?;
+            let pair_steps = keys[0].record_count() + keys[1].record_count();
+            let streams = if let Some([a, b]) = store.admit_readers([&keys[0], &keys[1]], core_limits, frame_budget)? {
+                Some([store.open_reader(a, &keys[0])?, store.open_reader(b, &keys[1])?])
+            } else if pair_steps <= limits.max_core_steps.saturating_sub(counters.core_steps)
+                && ResistanceCore::required_capacity_bytes(keys[0].params(), core_limits)
+                    .is_ok_and(|required| required <= frame_budget / 2)
+            {
+                // Each copy of working includes one full archive reservation.
+                let archive_bytes = store.working_reservation().saturating_mul(2);
+                store.writer_pair(keys, core_limits, archive_bytes)?
+            } else {
+                None
+            };
+            let mut right_account = OutputBudgetAccounting::default();
+            let completed = streams.map(|[first, second]| {
                 let pair_peak = working.saturating_mul(2)
                     .saturating_add(2 * first.core_bytes()).saturating_add(2 * second.core_bytes());
                 debug_assert!(pair_peak <= limits.max_working_bytes);
-                {
-                    let mut right_account = OutputBudgetAccounting::default();
                     let mut lane = *limits;
                     lane.max_output_bytes = (limits.max_output_bytes - output_bytes) / 2;
                     let mut left = lane;
@@ -1224,11 +1233,14 @@ fn evaluate_resistance_batch_with_output_budget_impl(
                             Some(second), Default::default(), 0, Some(&mut right_account), &mut |_| {}));
                         let result = evaluate_visit(visit, 0, &left, &mut None, Some(first),
                             counters, output_bytes, accounting.as_deref_mut(), progress);
-                        (result, right.join().expect("archive reader panicked"))
+                        (result, right.join().expect("archive worker panicked"))
                     });
+                (left_result, right_result, pair_peak)
+            });
+            if let Some((left_result, right_result, pair_peak)) = completed {
                     let (left_members, mut next, left_bytes, _, left_entry) = left_result?;
                     let (right_members, delta, right_bytes, _, right_entry) = right_result?;
-                    debug_assert!(left_entry.is_none() && right_entry.is_none());
+                    next.core_steps += delta.core_steps;
                     next.assessments += delta.assessments;
                     next.setups += delta.setups;
                     counters = next;
@@ -1245,10 +1257,13 @@ fn evaluate_resistance_batch_with_output_budget_impl(
                         result.last_signal_at = consumer.last_signal_at();
                         outputs[index].instruments.push(result);
                     }
+                    for entry in left_entry.into_iter().chain(right_entry) {
+                        store.publish(entry)?;
+                    }
                     progress(counters);
+                    cancelled(cancel, counters.core_steps)?;
                     visit += 2;
                     continue;
-                }
             }
         }
         let (source_index, group_index) = if compact_order {

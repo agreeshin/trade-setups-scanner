@@ -1039,6 +1039,16 @@ impl ResistanceCore {
         }
         let params = params.normalize();
         let identity = identity.bound_allocations();
+        let capacities = Self::capacities(&params, limits)?;
+        Self::new_reserved(identity, params, limits, capacities)
+    }
+
+    pub fn required_capacity_bytes(params: &ResistanceParams, limits: ResistanceLimits) -> Result<usize, ResistanceError> {
+        params.validate()?;
+        Self::capacities(&params.clone().normalize(), limits).map(|c| c.0)
+    }
+
+    fn capacities(params: &ResistanceParams, limits: ResistanceLimits) -> Result<(usize, usize, usize), ResistanceError> {
         let low_count = (params.pivot.right_minutes + params.pivot_confirmation_minutes) as usize;
         let ray_cap = limits.pivot.capacity()?;
         let window = params.pivot.window()?;
@@ -1066,6 +1076,10 @@ impl ResistanceCore {
                 allowed: limits.max_retained_bytes,
             });
         }
+        Ok((reserved, low_count, ray_cap))
+    }
+
+    fn new_reserved(identity: Identity, params: ResistanceParams, limits: ResistanceLimits, (reserved, low_count, ray_cap): (usize, usize, usize)) -> Result<Self, ResistanceError> {
         let divergences = if params.require_divergence {
             params
                 .divergence_timeframes
