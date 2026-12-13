@@ -477,13 +477,13 @@ impl Prepared {
         self.initialize_with_threads(1)
     }
     fn initialize_with_threads(mut self, threads: usize) -> Result<Self, JobError> {
-        let genesis = core::ResistanceStudyCheckpoint::initial_with_threads(
+        let genesis = core::ResistanceStudyCheckpoint::initial_manual(
             &self.spec,
             &self.input,
             &self.limits,
             &core::CancelToken::new(),
-            core::ResistanceStudyFailurePolicy::FailFast,
             threads,
+            self.archives.as_mut().ok_or_else(|| invalid("missing native operation archives"))?,
         )
         .map_err(engine)?;
         self.input_hash = genesis.input_hash().to_owned();

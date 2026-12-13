@@ -56,6 +56,7 @@ struct Entry {
     core_limits: ResistanceLimits,
 }
 pub struct ResistanceOperationArchives {
+    pub(super) verified: Option<ResistanceVerifiedInput>,
     directory: PathBuf,
     limits: ResistanceOperationArchiveLimits,
     entries: Vec<Entry>,
@@ -101,6 +102,7 @@ impl ResistanceOperationArchives {
             match builder.create(&directory) {
                 Ok(()) => {
                     return Ok(Self {
+                        verified: None,
                         directory,
                         limits,
                         entries: Vec::new(),

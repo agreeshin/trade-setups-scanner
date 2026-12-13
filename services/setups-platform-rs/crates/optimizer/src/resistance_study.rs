@@ -206,7 +206,26 @@ pub struct ResistanceStudyTrialEvaluation {
     pub core_steps: u64,
     pub assessments: u64,
 }
+/// Operation-local proof. A Weak prevents in-place mutation without keeping
+/// the snapshot alive; Arc::make_mut detaches it before changing the data.
+pub struct ResistanceVerifiedInput {
+    input: std::sync::Weak<ResistanceStudyInput>,
+    hash: String,
+    max_input_bytes: usize,
+}
+impl ResistanceVerifiedInput {
+    fn matching_hash(&self, input: &ResistanceStudyInput, limits: &ResistanceStudyLimits) -> Option<String> {
+        let owner = self.input.upgrade()?;
+        (std::ptr::eq(owner.as_ref(), input)
+            && self.max_input_bytes <= limits.research.detector.max_input_bytes)
+            .then(|| self.hash.clone())
+    }
+}
+
 pub trait ResistanceStudyEvaluator {
+    fn verified_input(&self) -> Option<&ResistanceVerifiedInput> {
+        None
+    }
     fn evaluate(
         &mut self,
         spec: &ResistanceNativeStudySpec,
@@ -466,6 +485,9 @@ pub struct ResistanceManualStudyEvaluator<'a> {
     pub visit_failure: Option<ResistanceManualVisitFailure>,
 }
 impl ResistanceStudyEvaluator for ResistanceManualStudyEvaluator<'_> {
+    fn verified_input(&self) -> Option<&ResistanceVerifiedInput> {
+        self.archives.verified.as_ref()
+    }
     fn evaluate(
         &mut self,
         spec: &ResistanceNativeStudySpec,
@@ -799,6 +821,24 @@ pub enum ResistanceNativeStudyExit {
     Suspended(ResistanceStudyCheckpoint),
 }
 impl ResistanceStudyCheckpoint {
+    pub fn initial_manual(
+        spec: &ResistanceNativeStudySpec,
+        input: &std::sync::Arc<ResistanceStudyInput>,
+        limits: &ResistanceStudyLimits,
+        cancel: &CancelToken,
+        threads: usize,
+        archives: &mut ResistanceOperationArchives,
+    ) -> StudyResult<Self> {
+        let checkpoint = Self::initial_with_threads(
+            spec, input, limits, cancel, ResistanceStudyFailurePolicy::FailFast, threads,
+        )?;
+        archives.verified = Some(ResistanceVerifiedInput {
+            input: std::sync::Arc::downgrade(input),
+            hash: checkpoint.input_hash().to_owned(),
+            max_input_bytes: limits.research.detector.max_input_bytes,
+        });
+        Ok(checkpoint)
+    }
     /// Mint a genesis cursor only after validating the exact original spec and
     /// frozen HLC/OHLC universe. No evaluator, clock reset or proposal is run.
     pub fn initial(
@@ -833,7 +873,7 @@ impl ResistanceStudyCheckpoint {
         threads: usize,
     ) -> StudyResult<Self> {
         validate_resistance_study_spec_with_policy(spec, limits, failure_policy)?;
-        let (_, input_hash) = frozen_scope(spec, input, limits, cancel, threads)?;
+        let (_, input_hash) = frozen_scope(spec, input, limits, cancel, threads, None)?;
         let candidate_setup_cap = setup_cap_for_policy(failure_policy, limits);
         let study_hash = policy_scope_hash(spec, &input_hash, failure_policy, candidate_setup_cap)?;
         let checkpoint = Self {
@@ -1132,8 +1172,15 @@ fn frozen_scope(
     limits: &ResistanceStudyLimits,
     cancel: &CancelToken,
     threads: usize,
+    verified: Option<&ResistanceVerifiedInput>,
 ) -> StudyResult<(String, String)> {
-    let input_hash = input_hash_with_threads(input, limits, cancel, threads)?;
+    let input_hash = match verified.and_then(|proof| proof.matching_hash(input, limits)) {
+        Some(hash) => {
+            cancelled(cancel, 0)?;
+            hash
+        }
+        None => input_hash_with_threads(input, limits, cancel, threads)?,
+    };
     let last_close = (spec.options.to_unix - 1).div_euclid(60) * 60;
     if input.instruments.iter().any(|data| {
         data.source.canonical_start_unix < last_close && data.source.through_unix < last_close
@@ -1847,7 +1894,7 @@ pub fn run_resistance_study_with_evaluator_and_policy(
         return Err(invalid("runtime clock before Unix epoch"));
     }
     let mut scheduler = validated_scheduler(spec, limits)?;
-    let (_, input_hash) = frozen_scope(spec, input, limits, cancel, 1)?;
+    let (_, input_hash) = frozen_scope(spec, input, limits, cancel, 1, evaluator.verified_input())?;
     let candidate_setup_cap = setup_cap_for_policy(failure_policy, limits);
     let scope = policy_scope_hash(spec, &input_hash, failure_policy, candidate_setup_cap)?;
     let mut cap_groups = BTreeMap::new();

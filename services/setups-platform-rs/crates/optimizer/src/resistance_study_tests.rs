@@ -4,6 +4,31 @@ use serde_json::json;
 use std::{cell::Cell, rc::Rc};
 
 #[test]
+fn manual_verified_hash_is_bound_to_the_live_snapshot_and_admitted_limit() {
+    use std::sync::Arc;
+    let mut input = Arc::new(analytics_input());
+    let spec = spec();
+    let limits = ResistanceStudyLimits::default();
+    let cancel = CancelToken::new();
+    let mut archives = ResistanceOperationArchives::new(&std::env::temp_dir(), Default::default()).unwrap();
+    let initial = ResistanceStudyCheckpoint::initial_manual(
+        &spec, &input, &limits, &cancel, 1, &mut archives,
+    ).unwrap();
+    let proof = archives.verified.as_ref().unwrap();
+    assert_eq!(proof.matching_hash(&input, &limits).as_deref(), Some(initial.input_hash()));
+    assert_eq!(Arc::strong_count(&input), 1);
+    let mut tighter = limits;
+    tighter.research.detector.max_input_bytes = 1;
+    assert!(frozen_scope(&spec, &input, &tighter, &cancel, 1, Some(proof)).is_err());
+    assert!(proof.matching_hash(&input.as_ref().clone(), &limits).is_none());
+    Arc::make_mut(&mut input).instruments[0].source.instrument_id += 1;
+    assert!(proof.matching_hash(&input, &limits).is_none());
+    assert_ne!(frozen_scope(&spec, &input, &limits, &cancel, 1, Some(proof)).unwrap().1,
+        initial.input_hash());
+    archives.close().unwrap();
+}
+
+#[test]
 fn parallel_genesis_preserves_frozen_bytes_and_first_source_error() {
     let mut input = analytics_input();
     for i in 1..8 {
