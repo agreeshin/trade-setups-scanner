@@ -471,6 +471,7 @@ fn projection_identity(
 
 pub(super) async fn handle(
     State(state): State<Arc<AnalyticsState>>,
+    axum::Extension(workspace): axum::Extension<Arc<tokio::sync::Semaphore>>,
     headers: HeaderMap,
     Query(params): Query<HashMap<String, String>>,
     Json(request): Json<ForecastViewRequest>,
@@ -497,7 +498,8 @@ pub(super) async fn handle(
             "setups_forecast_period_limit_exceeded",
         );
     }
-    let Ok(permit) = state.forecast_cpu.clone().try_acquire_owned() else {
+    // Keep only one row set resident, without occupying a CPU during either DB read.
+    let Ok(rows_permit) = workspace.try_acquire_owned() else {
         return error_response(StatusCode::TOO_MANY_REQUESTS, "forecast_busy");
     };
     let rows = match load_setup_rows(
@@ -549,8 +551,13 @@ pub(super) async fn handle(
         Err(response) => return response,
     };
     let identity = projection_identity(&request, &filter);
+    let Some(permit) = crate::analytics::graph_permit(
+        crate::resources::ComputeBudget::process(), &state.forecast_cpu,
+    ) else {
+        return error_response(StatusCode::TOO_MANY_REQUESTS, "forecast_busy");
+    };
     match tokio::task::spawn_blocking(move || {
-        let _permit = permit;
+        let _permits = (rows_permit, permit);
         compute(request, &parsed, &outcomes, &calendar, now, identity)
     })
     .await

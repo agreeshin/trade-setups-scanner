@@ -1912,7 +1912,7 @@ impl TrendRequest {
     }
 }
 
-fn graph_permit(
+pub(crate) fn graph_permit(
     budget: &Arc<crate::resources::ComputeBudget>,
     forecast: &Arc<tokio::sync::Semaphore>,
 ) -> Option<impl Send + 'static> {

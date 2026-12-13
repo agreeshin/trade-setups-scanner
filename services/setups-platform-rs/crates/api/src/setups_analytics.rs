@@ -1396,7 +1396,7 @@ pub fn setups_analytics_router(state: Arc<AnalyticsState>) -> Router {
         .route("/v1/setups/outcomes/refresh", post(refresh_outcomes))
         .route(
             "/v1/setups/analytics/forecast-view",
-            post(forecast_view::handle),
+            post(forecast_view::handle).layer(axum::Extension(Arc::new(tokio::sync::Semaphore::new(1)))),
         )
         .route(
             "/v1/setups/analytics/studies",

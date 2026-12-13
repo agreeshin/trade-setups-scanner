@@ -65,6 +65,31 @@ async fn request(app: &Router, method: &str, uri: &str, body: Value) -> (StatusC
 }
 
 #[tokio::test]
+async fn forecast_view_waiting_for_db_limits_rows_not_cpu() {
+    let pool = PgPoolOptions::new()
+        .connect_lazy("postgres://unused:unused@127.0.0.1:1/unused_test")
+        .unwrap();
+    let state = state(pool, "http://127.0.0.1:1");
+    let app = setups_api::setups_analytics::setups_analytics_router(state.clone());
+    let uri = "/v1/setups/analytics/forecast-view?algorithmId=price_volume_spike&fromUnix=60&toUnix=120";
+    let body = json!({"snapshot":{"snapshotId":1,"observationCutoff":120,"fingerprint":"a".repeat(64)},
+        "forecast":{"method":"trend","version":1,"bendDays":"linear"},"timeZone":"UTC"});
+    for _ in 0..2 {
+        // Poll once, then leave the first request suspended in SQLx until dropped.
+        let mut first = Box::pin(request(&app, "POST", uri, body.clone()));
+        tokio::select! {
+            biased;
+            result = &mut first => panic!("expected pending DB read: {result:?}"),
+            _ = std::future::ready(()) => {}
+        }
+        assert_eq!(state.forecast_cpu.available_permits(), 1);
+        let (status, error) = request(&app, "POST", uri, body.clone()).await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(error["error"], "forecast_busy");
+    }
+}
+
+#[tokio::test]
 async fn forecast_http_auth_validation_busy_lane_and_cleanup_do_not_need_database() {
     let pool = PgPoolOptions::new()
         .connect_lazy("postgres://unused:unused@127.0.0.1:1/unused_test")
