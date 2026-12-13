@@ -4,6 +4,33 @@ use serde_json::json;
 use std::{cell::Cell, rc::Rc};
 
 #[test]
+fn parallel_genesis_preserves_frozen_bytes_and_first_source_error() {
+    let mut input = analytics_input();
+    for i in 1..8 {
+        let mut next = input.instruments[0].clone();
+        next.source.instrument_id += i;
+        next.source.instrument.symbol.push_str(&i.to_string());
+        input.instruments.push(next);
+    }
+    let spec = spec();
+    let limits = ResistanceStudyLimits::default();
+    let cancel = CancelToken::new();
+    let genesis = |input: &ResistanceStudyInput, threads| {
+        ResistanceStudyCheckpoint::initial_with_threads(
+            &spec, input, &limits, &cancel, ResistanceStudyFailurePolicy::FailFast, threads,
+        ).and_then(|checkpoint| checkpoint.encode(&limits))
+    };
+    let serial = genesis(&input, 1).unwrap();
+    for threads in [2, 8, 56] {
+        assert_eq!(genesis(&input, threads).unwrap(), serial);
+    }
+    input.instruments[1].source.instrument_id = input.instruments[0].source.instrument_id;
+    input.instruments[2].source.instrument.symbol.clear();
+    assert_eq!(format!("{:?}", genesis(&input, 8).unwrap_err()),
+        format!("{:?}", genesis(&input, 1).unwrap_err()));
+}
+
+#[test]
 fn manual_setup_reservation_fits_four_slot_budget_with_or_without_diagnostics() {
     let input = analytics_input();
     let mut spec = spec();

@@ -286,6 +286,15 @@ fn validate_sources(
     limits: &ResistanceBatchLimits,
     cancel: &CancelToken,
 ) -> Result<Vec<Identity>> {
+    validate_sources_with_threads(input, limits, cancel, 1)
+}
+
+fn validate_sources_with_threads(
+    input: &ResistanceStudyInput,
+    limits: &ResistanceBatchLimits,
+    cancel: &CancelToken,
+    threads: usize,
+) -> Result<Vec<Identity>> {
     cap(
         "snapshot_bytes",
         resistance_snapshot_bytes(input) as u128,
@@ -294,8 +303,8 @@ fn validate_sources(
     crate::types::resistance_input::header_valid(&input.snapshot_hash, &input.captured_at)
         .map_err(ResistanceEvaluationError::FrozenInput)?;
     cap("instruments", input.instruments.len() as u128, 1000)?;
-    let mut identities = Vec::with_capacity(input.instruments.len());
-    for (index, data) in input.instruments.iter().enumerate() {
+    let validate = |index: usize| -> Result<Identity> {
+        let data = &input.instruments[index];
         cancelled(cancel, 0)?;
         data.source
             .validate()
@@ -345,16 +354,26 @@ fn validate_sources(
             }
             previous = Some(candle.open_time_unix);
         }
-        identities.push(Identity {
+        Ok(Identity {
             venue: data.source.instrument.exchange.clone(),
             instrument: data.source.instrument.symbol.clone(),
             source: data.source.source.clone(),
             snapshot: format!("{:x}", hash.finalize()),
             timeframe: Timeframe::MINUTE,
             canonical_start: data.source.canonical_start_unix,
-        });
+        })
+    };
+    let count = input.instruments.len();
+    let threads = threads.min(count);
+    if threads <= 1 {
+        return (0..count).map(validate).collect();
     }
-    Ok(identities)
+    use rayon::prelude::*;
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build()
+        .map_err(|error| ResistanceEvaluationError::InvalidInput(error.to_string()))?;
+    // Indexed collection preserves source order, including the first error.
+    let ordered = pool.install(|| (0..count).into_par_iter().map(validate).collect::<Vec<_>>());
+    ordered.into_iter().collect()
 }
 
 struct QueryMembers {

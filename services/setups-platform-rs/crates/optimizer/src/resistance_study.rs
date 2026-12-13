@@ -822,8 +822,18 @@ impl ResistanceStudyCheckpoint {
         cancel: &CancelToken,
         failure_policy: ResistanceStudyFailurePolicy,
     ) -> StudyResult<Self> {
+        Self::initial_with_threads(spec, input, limits, cancel, failure_policy, 1)
+    }
+    pub fn initial_with_threads(
+        spec: &ResistanceNativeStudySpec,
+        input: &ResistanceStudyInput,
+        limits: &ResistanceStudyLimits,
+        cancel: &CancelToken,
+        failure_policy: ResistanceStudyFailurePolicy,
+        threads: usize,
+    ) -> StudyResult<Self> {
         validate_resistance_study_spec_with_policy(spec, limits, failure_policy)?;
-        let (_, input_hash) = frozen_scope(spec, input, limits, cancel)?;
+        let (_, input_hash) = frozen_scope(spec, input, limits, cancel, threads)?;
         let candidate_setup_cap = setup_cap_for_policy(failure_policy, limits);
         let study_hash = policy_scope_hash(spec, &input_hash, failure_policy, candidate_setup_cap)?;
         let checkpoint = Self {
@@ -978,7 +988,16 @@ fn input_hash(
     limits: &ResistanceStudyLimits,
     cancel: &CancelToken,
 ) -> StudyResult<String> {
-    let identities = validate_sources(input, &limits.research.detector, cancel)?;
+    input_hash_with_threads(input, limits, cancel, 1)
+}
+
+fn input_hash_with_threads(
+    input: &ResistanceStudyInput,
+    limits: &ResistanceStudyLimits,
+    cancel: &CancelToken,
+    threads: usize,
+) -> StudyResult<String> {
+    let identities = super::validate_sources_with_threads(input, &limits.research.detector, cancel, threads)?;
     if identities.is_empty() {
         return Err(invalid("study needs a nonempty frozen universe"));
     }
@@ -1112,8 +1131,9 @@ fn frozen_scope(
     input: &ResistanceStudyInput,
     limits: &ResistanceStudyLimits,
     cancel: &CancelToken,
+    threads: usize,
 ) -> StudyResult<(String, String)> {
-    let input_hash = input_hash(input, limits, cancel)?;
+    let input_hash = input_hash_with_threads(input, limits, cancel, threads)?;
     let last_close = (spec.options.to_unix - 1).div_euclid(60) * 60;
     if input.instruments.iter().any(|data| {
         data.source.canonical_start_unix < last_close && data.source.through_unix < last_close
@@ -1827,7 +1847,7 @@ pub fn run_resistance_study_with_evaluator_and_policy(
         return Err(invalid("runtime clock before Unix epoch"));
     }
     let mut scheduler = validated_scheduler(spec, limits)?;
-    let (_, input_hash) = frozen_scope(spec, input, limits, cancel)?;
+    let (_, input_hash) = frozen_scope(spec, input, limits, cancel, 1)?;
     let candidate_setup_cap = setup_cap_for_policy(failure_policy, limits);
     let scope = policy_scope_hash(spec, &input_hash, failure_policy, candidate_setup_cap)?;
     let mut cap_groups = BTreeMap::new();

@@ -265,7 +265,17 @@ pub(super) async fn prepare(
         archives: Some(archives),
         archive_stats: Default::default(),
     };
-    tokio::task::spawn_blocking(move || prepared.initialize())
+    let lease = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        crate::resources::ComputeBudget::process().acquire_packet(
+            config.cpu_threads.min(prepared.input.instruments.len()).max(1),
+            limits.max_retained_bytes as u64 + limits.max_checkpoint_bytes as u64,
+            4 << 20, // worker stack and validation scratch; frozen rows are shared
+        ),
+    ).await.map_err(|_| JobError::new("resource_limit", "Недостаточно ресурсов для проверки снимка SHORT".to_owned()))?;
+    tokio::task::spawn_blocking(move || {
+        prepared.initialize_with_threads(lease.threads())
+    })
         .await
         .map_err(|e| JobError::new("manual_native_genesis_join", e.to_string()))?
 }
@@ -313,6 +323,7 @@ impl Prepared {
         let lease = tokio::time::timeout(
             std::time::Duration::from_secs(2),
             crate::resources::ComputeBudget::process().acquire_packet(
+                1,
                 limits.max_retained_bytes as u64 + limits.max_checkpoint_bytes as u64,
                 limits.research.detector.max_working_bytes as u64,
             ),
@@ -461,12 +472,18 @@ enum PacketResult {
 /// Genesis is the first persisted boundary (sequence zero), not trial zero.
 /// Resume verifies the same frozen input and cursor without admitting a trial.
 impl Prepared {
-    fn initialize(mut self) -> Result<Self, JobError> {
-        let genesis = core::ResistanceStudyCheckpoint::initial(
+    #[cfg(test)]
+    fn initialize(self) -> Result<Self, JobError> {
+        self.initialize_with_threads(1)
+    }
+    fn initialize_with_threads(mut self, threads: usize) -> Result<Self, JobError> {
+        let genesis = core::ResistanceStudyCheckpoint::initial_with_threads(
             &self.spec,
             &self.input,
             &self.limits,
             &core::CancelToken::new(),
+            core::ResistanceStudyFailurePolicy::FailFast,
+            threads,
         )
         .map_err(engine)?;
         self.input_hash = genesis.input_hash().to_owned();

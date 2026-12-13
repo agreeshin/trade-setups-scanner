@@ -45,12 +45,13 @@ impl ComputeBudget {
 
     pub(crate) async fn acquire_packet(
         self: &Arc<Self>,
+        wanted: usize,
         shared: u64,
         scratch: u64,
     ) -> ComputeLease {
         loop {
             let released = self.released.notified();
-            if let Some(lease) = self.try_acquire(1, shared, scratch) {
+            if let Some(lease) = self.try_acquire(wanted, shared, scratch) {
                 return lease;
             }
             // External memory pressure can subside without a local release.
