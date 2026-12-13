@@ -37,6 +37,7 @@ describe.skipIf(!DATABASE_URL)("persisted HTF no-trade and missing gap coverage"
   let root: Kysely<MarketDataDB> | undefined;
   let db: Kysely<MarketDataDB>;
   let instrumentId: number;
+  let liveId: number | undefined;
   let schemaCreated = false;
   const workers: AggregationWorker[] = [];
   const errors: unknown[] = [];
@@ -64,13 +65,15 @@ describe.skipIf(!DATABASE_URL)("persisted HTF no-trade and missing gap coverage"
       await Promise.all(workers.splice(0).map((worker) => worker.stop()));
     } finally {
       vi.restoreAllMocks();
-      if (db && instrumentId !== undefined) {
+      for (const id of [instrumentId, liveId]) {
+        if (!db || id === undefined) continue;
         for (const table of ["aggregation_jobs", "aggregation_heads", "aggregated_candles", "aggregation_targets", "aggregation_dirty", "collection_targets",
           "gap_verifications", "candle_conflicts", "candles"] as const) {
-          await db.deleteFrom(table).where("instrument_id", "=", instrumentId).execute();
+          await db.deleteFrom(table).where("instrument_id", "=", id).execute();
         }
-        await db.deleteFrom("instruments").where("id", "=", instrumentId).execute();
+        await db.deleteFrom("instruments").where("id", "=", id).execute();
       }
+      liveId = undefined;
     }
   });
 
@@ -399,6 +402,18 @@ describe.skipIf(!DATABASE_URL)("persisted HTF no-trade and missing gap coverage"
   it("bounds a sparse gap page, checkpoints its retained dependency, and publishes all remaining coverage after restart", async () => {
     const concurrent = process.env.HISTORY_TEST_CONCURRENT === "1";
     const span = concurrent ? 3200 : 400;
+    let now = BASE + span * 60;
+    if (concurrent) {
+      liveId = await ensureInstrument(db, {
+        exchangeCode: "bybit", category: "linear", symbol: `LIVE${randomUUID().replaceAll("-", "").toUpperCase()}USDT`,
+      });
+      await insertCandles(db, liveId, [candle(span - 1)]);
+      await setCollectionTarget(db, liveId, true);
+      const initial = new AggregationWorker(db, LIMITS, () => now, error => errors.push(error));
+      workers.push(initial);
+      await initial.pollOnce(1);
+      await initial.stop();
+    }
     await insertCandles(db, instrumentId, [candle(0), candle(span - 1)]);
     await mark(1, span - 2);
     const measured = process.env.HISTORY_TEST_MEMORY === "measured";
@@ -406,8 +421,9 @@ describe.skipIf(!DATABASE_URL)("persisted HTF no-trade and missing gap coverage"
     if (measured) expect(owner).toBeDefined();
     const admission = owner && vi.spyOn(owner, "runPage");
     const makeWorker = (dispatcher?: HistoryOwner, resume?: typeof saved) => {
-      const instance = new AggregationWorker(db, LIMITS, () => BASE + span * 60, (error) => errors.push(error), {
+      const instance = new AggregationWorker(db, LIMITS, () => now, (error) => errors.push(error), {
         afterRead: async current => {
+          if (current.kind === "live") return;
           if (dispatcher && process.env.HISTORY_TEST_BARRIER) {
             const socket = createConnection(process.env.HISTORY_TEST_BARRIER);
             socket.setTimeout(4000, () => socket.destroy(new Error("SHORT barrier timeout")));
@@ -445,6 +461,17 @@ describe.skipIf(!DATABASE_URL)("persisted HTF no-trade and missing gap coverage"
     await first.stop();
 
     const resumed = makeWorker(concurrent ? owner : undefined, saved);
+    if (liveId !== undefined) {
+      const liveQuery = db.selectFrom("aggregation_jobs").select("cursor_unix")
+        .where("instrument_id", "=", liveId).where("kind", "=", "live");
+      const live = () => liveQuery.executeTakeFirstOrThrow();
+      expect(Number((await live()).cursor_unix)).toBe(now);
+      await insertCandles(db, liveId, [candle(span)]);
+      now += 60;
+      await resumed.pollOnce(1);
+      expect(Number((await live()).cursor_unix)).toBe(now);
+      expect((await getAggregationJob(db, job.id)).cursorUnix).toBe(Number(saved.cursor_unix));
+    }
     for (let page = 0; page < 20 && (await getAggregationJob(db, job.id)).status !== "done"; page += 1) {
       await resumed.pollOnce(1);
     }
