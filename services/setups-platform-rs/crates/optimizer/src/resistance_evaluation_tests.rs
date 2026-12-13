@@ -159,17 +159,50 @@ fn manual_archive_pair_matches_serial_replay() {
     assert_eq!(serde_json::to_vec(&pair.candidates).unwrap(), serde_json::to_vec(&serial.candidates).unwrap());
     assert_eq!(store.stats().hits, 4);
     let mut opts = options(ResistanceBootstrap::IndependentReplay { emission_floor: 2820 });
-    assert_eq!(store.reader_demand(&input, &opts), 2);
+    let demand = |input: &ResistanceStudyInput, opts: &ResistanceBatchOptions| {
+        let mut p = plan();
+        p.base.cooldown_minutes = 60;
+        store.reader_demand(input, opts, &p, &ResistanceBatchLimits::default())
+    };
+    assert_eq!(demand(&input, &opts), 2);
     opts.to_unix = 10_487 * 60 + 1;
     for data in &mut input.instruments {
         data.source.through_unix = opts.to_unix - 1;
     }
-    assert_eq!(store.reader_demand(&input, &opts), 2);
+    assert_eq!(demand(&input, &opts), 2);
     input.instruments[1].source.through_unix = 0;
     input.instruments[0].source.through_unix = 4096 * 60;
-    assert_eq!(store.reader_demand(&input, &opts), 1);
+    assert_eq!(demand(&input, &opts), 1);
     input.instruments[1].source.through_unix = 4096 * 60;
-    assert_eq!(store.reader_demand(&input, &opts), 2);
+    assert_eq!(demand(&input, &opts), 2);
+    store.close().unwrap();
+}
+
+#[test]
+fn manual_packet_demand_checks_full_window_before_reserving_cpu() {
+    let mut input = input();
+    let mut opts = options(ResistanceBootstrap::IndependentReplay { emission_floor: 2820 });
+    opts.to_unix = opts.from_unix + 22_740 * 60;
+    input.instruments[0].source.through_unix = opts.to_unix - 60;
+    input.instruments.resize(848, input.instruments[0].clone());
+    let store = ResistanceOperationArchives::new(&std::env::temp_dir(), Default::default()).unwrap();
+    let mut p = plan();
+    p.search = Default::default();
+    let limits = ResistanceBatchLimits::default();
+    for (cooldown, expected) in [(0, 1), (5, 1), (15, 1), (60, 2)] {
+        p.base.cooldown_minutes = cooldown;
+        let (_, bytes) = stream_output_bound(&opts, cooldown as usize);
+        let required = initial_output_bytes(848, 1) + 2 * bytes;
+        assert_eq!(store.reader_demand(&input, &opts, &p, &limits), expected);
+        let mut exact = limits;
+        exact.max_output_bytes = required;
+        assert_eq!(store.reader_demand(&input, &opts, &p, &exact), 2);
+        exact.max_output_bytes -= 1;
+        assert_eq!(store.reader_demand(&input, &opts, &p, &exact), 1);
+    }
+    p.base.cooldown_minutes = 0;
+    p.search = serde_json::from_value(json!({"cooldownMinutes":[0,60]})).unwrap();
+    assert_eq!(store.reader_demand(&input, &opts, &p, &limits), 2);
     store.close().unwrap();
 }
 
@@ -235,7 +268,7 @@ fn manual_archive_pair_cancel_and_shared_step_limit() {
     let opts = options(ResistanceBootstrap::IndependentReplay { emission_floor: 2820 });
     for (budget, stop) in [(104, true), (103, false)] {
         let mut store = ResistanceOperationArchives::new(&std::env::temp_dir(), Default::default()).unwrap();
-        assert_eq!(store.reader_demand(&input, &opts), 2);
+        assert_eq!(store.reader_demand(&input, &opts, &plan(), &ResistanceBatchLimits::default()), 2);
         store.set_reader_threads(2);
         let cancel = CancelToken::new();
         let error = evaluate_resistance_batch_with_archives(

@@ -540,9 +540,34 @@ fn archive_pair(pair: &[crate::ResistanceInstrumentInput], options: &ResistanceB
     pair.iter().all(|data| end_open(&data.source, options) > data.source.canonical_start_unix)
 }
 
+fn initial_output_bytes(instruments: usize, candidates: usize) -> usize {
+    size_of::<ResistanceBatchResult>() + 64 // hex SHA-256
+        + candidates.saturating_mul(size_of::<ResistanceCandidateResult>() + 1024)
+        + instruments.saturating_mul(candidates).saturating_mul(size_of::<ResistanceInstrumentResult>() + 4096)
+}
+
+fn stream_output_bound(options: &ResistanceBatchOptions, cooldown: usize) -> (usize, usize) {
+    let minutes = ((options.to_unix - options.from_unix) / 60 + 1) as usize;
+    let slots = minutes.div_ceil(cooldown.max(1));
+    let bytes = slots.saturating_mul(4096 + size_of::<ResistanceShortSetup>())
+        .saturating_add(64 * size_of::<ResistanceShortSetup>());
+    (slots, bytes)
+}
+
 impl ResistanceOperationArchives {
-    pub fn reader_demand(&self, input: &ResistanceStudyInput, options: &ResistanceBatchOptions) -> usize {
-        if input.instruments.windows(2).any(|p| archive_pair(p, options)) {
+    pub fn reader_demand(&self, input: &ResistanceStudyInput, options: &ResistanceBatchOptions,
+        plan: &ResistanceBatchPlan, limits: &ResistanceBatchLimits) -> usize {
+        // A packet can include the baseline and search trials. Only rule out
+        // a second worker if even the sparsest allowed trial cannot fit.
+        let cooldown = plan.search.dimensions()
+            .filter(|(key, _)| *key == ResistanceCoordinate::CooldownMinutes)
+            .flat_map(|(_, values)| values.iter().filter_map(|v| v.as_u64()))
+            .fold(plan.base.cooldown_minutes as u64, u64::max);
+        let (slots, bytes) = stream_output_bound(options, cooldown as usize);
+        let remaining = limits.max_output_bytes.saturating_sub(initial_output_bytes(input.instruments.len(), 1));
+        if slots.saturating_mul(2).saturating_add(64) <= limits.max_setups
+            && bytes <= remaining / 2
+            && input.instruments.windows(2).any(|p| archive_pair(p, options)) {
             2
         } else {
             1
@@ -856,16 +881,7 @@ fn evaluate_resistance_batch_with_output_budget_impl(
         .iter()
         .map(|c| digest(&(&plan_hash, &c.id, &c.params)))
         .collect::<Result<Vec<_>>>()?;
-    let mut output_bytes = size_of::<ResistanceBatchResult>()
-        + plan_hash.len()
-        + candidates
-            .len()
-            .saturating_mul(size_of::<ResistanceCandidateResult>() + 1024)
-        + input
-            .instruments
-            .len()
-            .saturating_mul(candidates.len())
-            .saturating_mul(size_of::<ResistanceInstrumentResult>() + 4096);
+    let mut output_bytes = initial_output_bytes(input.instruments.len(), candidates.len());
     if let Some(accounting) = accounting.as_deref_mut() {
         accounting.check(
             "output_bytes",
@@ -1161,12 +1177,10 @@ fn evaluate_resistance_batch_with_output_budget_impl(
             .map_err(|error| ResistanceEvaluationError::InvalidInput(error.to_string()))?)
     } else { None };
     // Warmup cannot export setups. A consumer emits at most once per cooldown.
-    let minutes = ((options.to_unix - options.from_unix) / 60 + 1) as usize;
-    let slots = candidates.iter().fold(0usize, |total, candidate| {
-        total.saturating_add(minutes.div_ceil((candidate.params.cooldown_minutes as usize).max(1)))
+    let (slots, bytes) = candidates.iter().fold((0usize, 0usize), |(slots, bytes), candidate| {
+        let (n, b) = stream_output_bound(options, candidate.params.cooldown_minutes as usize);
+        (slots.saturating_add(n), bytes.saturating_add(b))
     });
-    let bytes = slots.saturating_mul(4096 + size_of::<ResistanceShortSetup>())
-        .saturating_add(candidates.len().saturating_mul(64 * size_of::<ResistanceShortSetup>()));
     let mut visit = 0;
     while visit < visits {
         let width = threads.min(visits - visit);
