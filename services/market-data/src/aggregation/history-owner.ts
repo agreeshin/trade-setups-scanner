@@ -3,6 +3,19 @@ export interface HistoryHandshake {
   rotate(observed: string): Promise<string | undefined>;
   tryLock(): Promise<(() => Promise<void>) | undefined>;
   sync(epoch: string, sequence: number, activeBytes: number | null): Promise<boolean>;
+  reserve(epoch: string, sequence: number, bytes: number): Promise<boolean>;
+  release(epoch: string, sequence: number): Promise<boolean>;
+}
+
+export class HistoryAckLost extends Error {}
+
+async function confirmed(request: () => Promise<boolean>) {
+  try {
+    return await request();
+  } catch (error) {
+    if (!(error instanceof HistoryAckLost)) throw error;
+    return request();
+  }
 }
 
 // Epochs are opaque: the Rust u128 must never round-trip through a JS number.
@@ -10,6 +23,34 @@ export class HistoryOwner {
   private busy = false;
 
   constructor(private readonly io: HistoryHandshake) {}
+
+  // One page per ownership scope: sync starts at zero in a newly fenced epoch.
+  async runPage(bytes: number, work: () => Promise<void>): Promise<boolean> {
+    if (!Number.isSafeInteger(bytes) || bytes < 1 || bytes > (149 << 20)) {
+      throw new RangeError("Invalid history page size");
+    }
+    let admitted = false;
+    await this.run(async (epoch) => {
+      admitted = await confirmed(() => this.io.reserve(epoch, 1, bytes));
+      if (!admitted) return;
+      let failure: { cause: unknown } | undefined;
+      try {
+        await work();
+      } catch (cause) {
+        failure = { cause };
+      }
+      try {
+        if (!await confirmed(() => this.io.release(epoch, 1))) {
+          throw new Error("History page release not confirmed");
+        }
+      } catch (error) {
+        if (failure) throw new AggregateError([failure.cause, error], "History page and release failed");
+        throw error;
+      }
+      if (failure) throw failure.cause;
+    });
+    return admitted;
+  }
 
   /** One non-blocking admission attempt. Only the history lane awaits this scope. */
   async run(work: (epoch: string, reconcile: (sequence: number, activeBytes: number | null) => Promise<string | undefined>) => Promise<void>): Promise<boolean> {
