@@ -9,7 +9,7 @@ RUN npm run build --workspace services/market-data
 RUN npm prune --omit=dev
 
 FROM node:24-alpine3.22
-RUN apk add --no-cache postgresql17-client
+RUN apk add --no-cache postgresql17-client flock
 ENV NODE_ENV=production
 WORKDIR /app
 COPY --from=build /app /app

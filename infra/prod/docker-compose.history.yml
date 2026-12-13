@@ -1,0 +1,20 @@
+# Opt in only on a coordinated replacement of both services after the old Rust
+# process has exited. Use a dedicated, pre-created 0700 directory on the host.
+x-history-mount: &history-mount
+  type: bind
+  source: ${HISTORY_DISPATCH_HOST_DIR:?Set a private history dispatch directory}
+  target: /run/history-dispatch
+  bind:
+    create_host_path: false
+
+services:
+  market-data:
+    environment:
+      HISTORY_DISPATCH_DIR: /run/history-dispatch
+    volumes:
+      - *history-mount
+  signals-rust:
+    environment:
+      HISTORY_DISPATCH_DIR: /run/history-dispatch
+    volumes:
+      - *history-mount
