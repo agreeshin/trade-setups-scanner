@@ -194,6 +194,37 @@ async fn native_replay_wait_is_interruptible_and_releases_before_persistence() {
 }
 
 #[tokio::test]
+async fn search_blocks_replay_but_leaves_one_interactive_graph_slot() {
+    let mut limits = core::ResistanceStudyLimits::default();
+    limits.max_retained_bytes = 12 << 20;
+    limits.max_checkpoint_bytes = 4 << 20;
+    let budget = crate::resources::ComputeBudget::new(0, 0, 20 << 20);
+    let lane = Arc::new(tokio::sync::Semaphore::new(1));
+    let cancel = CancellationToken::new();
+    let shutdown = CancellationToken::new();
+    let search = search_slot(&budget, &limits, SearchWork::Initial { threads: 1 }, &cancel, &shutdown, 0)
+        .await.unwrap();
+    let replay = post_cpu(&budget, 20 << 20, Duration::from_secs(2), &cancel, &shutdown, |_| Ok(()));
+    tokio::pin!(replay);
+    tokio::select! {
+        biased;
+        result = &mut replay => panic!("replay did not wait for search: {result:?}"),
+        _ = std::future::ready(()) => {}
+    }
+    let graph = crate::analytics::graph_permit(&budget, &lane).unwrap();
+    assert_eq!(lane.available_permits(), 0);
+    assert!(crate::analytics::graph_permit(&budget, &lane).is_none());
+    drop(search);
+    replay.await.unwrap();
+    // The first graph still owns the fallback; a new one must use shared capacity.
+    let shared = crate::analytics::graph_permit(&budget, &lane).unwrap();
+    assert!(budget.try_acquire(1, 20 << 20, 0).is_none());
+    drop((shared, graph));
+    assert_eq!(lane.available_permits(), 1);
+    assert!(budget.try_acquire(1, 20 << 20, 0).is_some());
+}
+
+#[tokio::test]
 async fn native_initial_slot_respects_shared_memory_and_shutdown_before_checkpoint() {
     let limits = core::ResistanceStudyLimits::default();
     let bytes = (limits.max_retained_bytes + limits.max_checkpoint_bytes) as u64 + (4 << 20);
