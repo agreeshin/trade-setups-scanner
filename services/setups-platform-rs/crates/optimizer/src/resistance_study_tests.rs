@@ -163,6 +163,53 @@ fn manual_setup_reservation_fits_four_slot_budget_with_or_without_diagnostics() 
 }
 
 #[test]
+fn manual_short_fractional_gap_preserves_original_across_word_boundaries() {
+    let mut input = analytics_input();
+    let row = &mut input.instruments[0];
+    for i in 52..175 {
+        let mut b = row.bars[2].clone();
+        b.open_time_unix = i * 60;
+        b.high = "102.12500".into();
+        b.low = "98.12500".into();
+        b.close = "100.12500".into();
+        row.bars.push(b);
+        row.candles.push(setups_analytics::OhlcCandle {open_time_unix:i*60,open:100.125,high:102.125,low:98.125,close:100.125});
+    }
+    row.source.through_unix = 175*60;
+    row.source.observation_cutoff = 175*60;
+    let mut other = row.clone();
+    other.source.instrument_id += 1;
+    other.source.instrument.symbol.push('2');
+    other.bars.remove(112);
+    other.candles.remove(112);
+    input.instruments.push(other);
+    let mut spec = spec();
+    spec.max_trials = 1;
+    spec.options.to_unix = 175*60+1;
+    spec.profile.duration_seconds = (spec.options.to_unix-spec.options.from_unix) as u64;
+    spec.objective.observation_cutoff = Some(175*60);
+    spec.research.tp_levels = (1..=9).map(|i| f64::from(i)/10.).collect();
+    spec.research.sl_levels = spec.research.tp_levels.clone();
+    let limits = ResistanceStudyLimits::default();
+    let mut evaluator = ResistanceManualStudyEvaluator {
+        detector_observer: None, input: &input, limits: &limits.research,
+        archives: ResistanceOperationArchives::new(&std::env::temp_dir(), Default::default()).unwrap(),
+        output_budget_failure: None, visit_failure: None,
+    };
+    let result = run_resistance_study_with_evaluator(&spec,&input,&limits,&CancelToken::new(),None,None,||1000,&mut evaluator,|_|{}).unwrap();
+    evaluator.archives.close().unwrap();
+    let best = finished(result).best.unwrap();
+    // Recorded with full detector setups, including the selected Original ledger.
+    assert_eq!(format!("{:x}", Sha256::digest(serde_json::to_vec(&best).unwrap())),
+        "801243695f6bca38d3be4fa55f35289844c458e5990e6d5610a409c8e7f3453a");
+    assert_eq!(best.matrix.len(),81);
+    let original = best.original.unwrap();
+    assert!(original.minutes.iter().any(|m| m.signal_close_unix > (47 + 64) * 60));
+    assert!(original.minutes.iter().any(|m| m.closed_count == 2));
+    assert!(original.minutes.iter().filter(|m| m.signal_close_unix > 112 * 60).all(|m| m.closed_count == 1));
+}
+
+#[test]
 fn manual_short_multi_instrument_original_shares_matrix_budget() {
     let mut input = analytics_input();
     for i in 1..4 {
@@ -331,8 +378,8 @@ fn manual_output_budget_sidecar_is_optional_and_checkpoint_neutral() {
     let fixed = baseline.detector.reserved_output_bytes
         - setups.capacity() * slot_bytes
         - setups.iter().map(super::super::setup_heap).sum::<usize>();
-    failure_limits.research.detector.max_output_bytes =
-        fixed + slot_bytes + super::super::setup_heap(&setups[0]) - 1;
+    failure_limits.research.detector.max_output_bytes = fixed
+        + size_of::<super::super::ManualSignals>() + size_of::<(usize, usize)>() + 8 - 1;
     let mut plain = ResistanceManualStudyEvaluator {
         detector_observer: None,
         input: &input,
@@ -388,7 +435,7 @@ fn manual_output_budget_sidecar_is_optional_and_checkpoint_neutral() {
         (failure.resource, failure.requested, failure.limit),
         expected
     );
-    assert_eq!(failure.stage, "output_bytes_heap");
+    assert_eq!(failure.stage, "output_bytes_initial");
     assert_eq!(failure.emitted_setups, 0);
     assert_eq!(
         (failure.accepted_prefix_budget_bytes + failure.pending_failed_charge_bytes) as u128,

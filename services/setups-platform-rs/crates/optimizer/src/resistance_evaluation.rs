@@ -587,9 +587,65 @@ fn setup_heap(setup: &ResistanceShortSetup) -> usize {
 }
 
 #[derive(Clone, Copy)]
-enum SetupReservation {
+enum SetupReservation<'a> {
     Standard,
     Manual,
+    Bitmap(&'a ManualSignals),
+}
+
+// One candidate, one writer per instrument. Readers start only after all lanes join.
+struct ManualSignals {
+    offsets: Vec<(usize, usize)>,
+    words: Vec<std::sync::atomic::AtomicU64>,
+}
+
+impl ManualSignals {
+    fn new(input: &ResistanceStudyInput, options: &ResistanceBatchOptions, limit: usize,
+        accounting: &mut OutputBudgetAccounting) -> Result<Self> {
+        let span = |data: &crate::ResistanceInstrumentInput| {
+            let first = data.bars.partition_point(|b| b.open_time_unix < options.from_unix.saturating_sub(60));
+            let end = data.bars.partition_point(|b| b.open_time_unix < options.to_unix.saturating_sub(60));
+            (first, end.saturating_sub(first).div_ceil(64))
+        };
+        let count = input.instruments.len();
+        let words = input.instruments.iter().map(|d| span(d).1).sum::<usize>();
+        let bytes = initial_output_bytes(count, 1).saturating_add(size_of::<Self>())
+            .saturating_add(count.saturating_mul(size_of::<(usize, usize)>()))
+            .saturating_add(words.saturating_mul(size_of::<std::sync::atomic::AtomicU64>()));
+        accounting.check("output_bytes", "output_bytes_initial", bytes, limit);
+        cap("output_bytes", bytes as u128, limit as u128)?;
+        let mut offsets = Vec::with_capacity(count);
+        let mut offset = 0;
+        for data in &input.instruments {
+            let (first, len) = span(data);
+            offsets.push((first, offset));
+            offset += len;
+        }
+        Ok(Self { offsets, words: (0..words).map(|_| 0.into()).collect() })
+    }
+
+    fn bytes(&self) -> usize {
+        size_of::<Self>() + self.offsets.capacity() * size_of::<(usize, usize)>()
+            + self.words.capacity() * size_of::<std::sync::atomic::AtomicU64>()
+    }
+
+    fn words(&self, index: usize) -> &[std::sync::atomic::AtomicU64] {
+        let end = self.offsets.get(index + 1).map_or(self.words.len(), |p| p.1);
+        &self.words[self.offsets[index].1..end]
+    }
+
+    fn indices(&self, index: usize) -> impl Iterator<Item = usize> + '_ {
+        let first = self.offsets[index].0;
+        self.words(index).iter().enumerate().flat_map(move |(word, value)| {
+            let mut mask = value.load(std::sync::atomic::Ordering::Relaxed);
+            std::iter::from_fn(move || {
+                if mask == 0 { return None; }
+                let bit = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                Some(first + word * 64 + bit)
+            })
+        })
+    }
 }
 
 // Stack-owned by one Manual evaluation. No payloads, per-vector collection,
@@ -879,6 +935,10 @@ fn evaluate_resistance_batch_with_output_budget_impl(
         .map(|c| digest(&(&plan_hash, &c.id, &c.params)))
         .collect::<Result<Vec<_>>>()?;
     let mut output_bytes = initial_output_bytes(input.instruments.len(), candidates.len());
+    if let SetupReservation::Bitmap(signals) = reservation {
+        assert_eq!(candidates.len(), 1);
+        output_bytes = output_bytes.saturating_add(signals.bytes());
+    }
     if let Some(accounting) = accounting.as_deref_mut() {
         accounting.check(
             "output_bytes",
@@ -1095,12 +1155,32 @@ fn evaluate_resistance_batch_with_output_budget_impl(
                             (counters.setups as u128) + 1,
                             limits.max_setups as u128,
                         )?;
+                        if let SetupReservation::Bitmap(signals) = reservation {
+                            let index = row.checked_sub(1).ok_or_else(|| request("missing signal bar"))?;
+                            if data.bars[index].open_time_unix != setup.open_time_unix || setup.close_time_unix != close {
+                                return Err(request("signal bar mismatch"));
+                            }
+                            let bit = index.checked_sub(signals.offsets[source_index].0)
+                                .ok_or_else(|| request("signal before export"))?;
+                            let word = signals.words(source_index).get(bit / 64)
+                                .ok_or_else(|| request("signal past export"))?;
+                            let mask = 1u64 << (bit % 64);
+                            if word.fetch_or(mask, std::sync::atomic::Ordering::Relaxed) & mask != 0 {
+                                return Err(request("duplicate manual signal"));
+                            }
+                            counters.setups += 1;
+                            if let Some(accounting) = accounting.as_deref_mut() {
+                                accounting.emitted_setups += 1;
+                            }
+                            continue;
+                        }
                         let heap_bytes = setup_heap(&setup);
                         if result.setups.len() == result.setups.capacity() {
                             let extra = match reservation {
                                 SetupReservation::Standard => {
                                     (limits.max_setups - counters.setups).min(64)
                                 }
+                                SetupReservation::Bitmap(_) => unreachable!(),
                                 SetupReservation::Manual => {
                                     // Leave room for this setup's heap, and allow a
                                     // smaller final block without relaxing the cap.
@@ -1230,7 +1310,7 @@ fn evaluate_resistance_batch_with_output_budget_impl(
         if let Some(ResistanceBatchStorage::Archived(store)) = storage.as_mut()
             && store.reader_threads >= 2 && groups.len() == 1 && candidates.len() == 1
             && visit + 1 < visits
-            && (matches!(reservation, SetupReservation::Manual)
+            && (matches!(reservation, SetupReservation::Manual | SetupReservation::Bitmap(_))
                 || (slots.saturating_mul(2).saturating_add(64) <= limits.max_setups - counters.setups
                     && bytes.saturating_mul(2) <= limits.max_output_bytes - output_bytes))
             && archive_pair(&input.instruments[visit..visit + 2], options)
@@ -1244,7 +1324,7 @@ fn evaluate_resistance_batch_with_output_budget_impl(
                 if (width > store.reader_threads && store.extra_pair.is_none())
                     || visit + width > visits
                     || !archive_pair(&input.instruments[visit..visit + width], options)
-                    || (width > 2 && !matches!(reservation, SetupReservation::Manual))
+                    || (width > 2 && matches!(reservation, SetupReservation::Standard))
                 {
                     continue;
                 }
@@ -1253,7 +1333,11 @@ fn evaluate_resistance_batch_with_output_budget_impl(
                 let shares = |n: usize| {
                     let share = (limits.max_output_bytes - output_bytes) / n;
                     let setup_share = (limits.max_setups - counters.setups) / n;
-                    let fits = matches!(reservation, SetupReservation::Manual)
+                    // All bitmap words were charged before starting any lane.
+                    if matches!(reservation, SetupReservation::Bitmap(_)) {
+                        return (slots <= setup_share).then_some((share, setup_share));
+                    }
+                    let fits = !matches!(reservation, SetupReservation::Standard)
                         && slots.saturating_add(3) <= setup_share
                         && identities[visit..visit + n].iter().all(|id| {
                             // Detector clones the identity and emits a hex SHA-256 ID.

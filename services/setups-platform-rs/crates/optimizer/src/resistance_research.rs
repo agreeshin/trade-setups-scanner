@@ -789,12 +789,14 @@ fn evaluate_research_with_output_budget_impl(
         let mut raw_count = 0;
         let mut cluster_count = 0;
         let mut eligible = 0;
-        for report in &candidate.instruments {
+        for (index, report) in candidate.instruments.iter().enumerate() {
+            let count = match reservation {
+                SetupReservation::Bitmap(signals) => signals.indices(index).count(),
+                _ => report.setups.len(),
+            };
             // Native maturity selection can transiently own several copies of
             // one instrument's rows. This conservative reservation includes them.
-            let working = report
-                .setups
-                .len()
+            let working = count
                 .saturating_mul(8192)
                 .saturating_add(cells * size_of::<MatrixCell>())
                 .saturating_add(forecast_bytes)
@@ -807,7 +809,7 @@ fn evaluate_research_with_output_budget_impl(
                 limits.detector.max_working_bytes as u128,
             )?;
             peak = peak.max(working);
-            raw_count += report.setups.len();
+            raw_count += count;
             let data = input
                 .instruments
                 .iter()
@@ -817,7 +819,26 @@ fn evaluate_research_with_output_budget_impl(
                         "research frozen source mismatch".into(),
                     )
                 })?;
-            let raw = report.analytics_setups().collect::<Vec<_>>();
+            let raw = if let SetupReservation::Bitmap(signals) = reservation {
+                if data.source != input.instruments[index].source {
+                    return Err(request("manual signal instrument order mismatch"));
+                }
+                let mut rows = Vec::with_capacity(count);
+                for i in signals.indices(index) {
+                    let bar = &data.bars[i];
+                    rows.push(AnalyticsSetup {
+                        exchange_code: data.source.instrument.exchange.clone(),
+                        category: data.source.instrument.category.clone(),
+                        symbol: data.source.instrument.symbol.clone(),
+                        open_time_unix: bar.open_time_unix,
+                        close_time_unix: bar.open_time_unix + 60,
+                        close_price: fixed(&bar.close)?.to_string(),
+                    });
+                }
+                rows
+            } else {
+                report.analytics_setups().collect::<Vec<_>>()
+            };
             let rows = if matches!(options.bootstrap, ResistanceBootstrap::CausalWarmup { .. }) {
                 let mut cluster = CausalCluster::new(
                     spec.analytics.cluster_gap_minutes * 60,
@@ -877,7 +898,7 @@ fn evaluate_research_with_output_budget_impl(
             };
             let manual_cutoff = objective
                 .observation_cutoff
-                .filter(|_| matches!(reservation, SetupReservation::Manual));
+                .filter(|_| !matches!(reservation, SetupReservation::Standard));
             let mut prepared = Vec::new();
             let mut scanned = Vec::new().into_iter();
             if let Some(cutoff) = manual_cutoff {

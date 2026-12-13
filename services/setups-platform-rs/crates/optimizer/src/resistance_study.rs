@@ -509,6 +509,12 @@ impl ResistanceStudyEvaluator for ResistanceManualStudyEvaluator<'_> {
         research.analytics = trial.analytics.clone();
         research.required_setup_count = 0;
         let mut accounting = OutputBudgetAccounting::default();
+        let signals = super::ManualSignals::new(self.input, &spec.options,
+            self.limits.detector.max_output_bytes, &mut accounting).inspect_err(|_| {
+                if let Some(failure) = self.output_budget_failure.as_deref_mut() {
+                    *failure = accounting.failure;
+                }
+            })?;
         let result = research::evaluate_resistance_research_archived_with_output_budget(
             self.input,
             &spec.plan,
@@ -522,7 +528,7 @@ impl ResistanceStudyEvaluator for ResistanceManualStudyEvaluator<'_> {
             self.limits,
             control.cancel_token(),
             &mut self.archives,
-            SetupReservation::Manual,
+            SetupReservation::Bitmap(&signals),
             Some(&mut accounting),
             |p| {
                 control.observe_detector_progress(p.detector);
@@ -583,7 +589,7 @@ impl ResistanceStudyEvaluator for ResistanceManualStudyEvaluator<'_> {
                 result,
                 pair,
                 self.limits.detector.max_output_bytes.min(self.limits.detector.max_working_bytes),
-                SetupReservation::Manual,
+                SetupReservation::Bitmap(&signals),
                 Some(&mut accounting),
             ).inspect_err(|_| {
                 self.visit_failure = accounting.visit_failed.then_some(accounting.visits);
