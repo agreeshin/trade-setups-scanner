@@ -662,6 +662,55 @@ impl LiveFixture {
     async fn close(self) {self.server.abort();let _=self.server.await;self.db.close().await;}
 }
 
+#[tokio::test]
+#[ignore = "requires isolated TEST_DATABASE_URL ending in _test with CREATEDB"]
+async fn fresh_live_cursor_advances_while_replay_saves_a_page() {
+    use setups_replay::{ArrayCandleSource, CandleBarDto};
+    let mut f = LiveFixture::new("live_replay", false).await.unwrap();
+    let pool = f.db.pool.clone();
+    let stopped = AtomicBool::new(false);
+    f.runtime.tick_at(&pool, &f.client, &stopped, f.now).await.unwrap();
+    let before = f.durable().await;
+    assert_eq!(before.1.unwrap().state["nextOpenUnix"], f.now);
+    sqlx::query("insert into replay_runs (exchange_code, category, symbol, algorithm_id, algorithm_version, params, from_ts, to_ts, status)
+        values ('bybit','linear','BTCUSDT','price_volume_spike','1.1.1',$1,to_timestamp($2),to_timestamp($3),'queued')")
+        .bind(json!(params())).bind((f.now - 600) as f64).bind(f.now as f64).execute(&pool).await.unwrap();
+    let run = setups_db::claim_next_queued_run(&pool).await.unwrap().unwrap();
+    let source = ArrayCandleSource::new((f.now - 86400 - 600..f.now).step_by(60).map(|open_time_unix| CandleBarDto {
+        open_time_unix, close: "100".into(), volume: "1".into(), quote_turnover: "1".into(),
+    }).collect());
+    let mut lock = pool.begin().await.unwrap();
+    // Let interval FK checks take KEY SHARE before blocking the page UPDATE.
+    let pid: i32 = sqlx::query_scalar("select pg_backend_pid() from replay_runs where id=$1 for no key update")
+        .bind(run.id as i32).fetch_one(&mut *lock).await.unwrap();
+    let replay = setups_worker::run_one(&pool, &run, &source);
+    tokio::pin!(replay);
+    let live = async {
+        // Require an actual page write waiting on our row, not just a claimed run.
+        while !sqlx::query_scalar::<_, bool>("select exists(select 1 from pg_stat_activity where datname=current_database()
+            and query like 'update replay_runs set setups%' and $1=any(pg_blocking_pids(pid)))")
+            .bind(pid).fetch_one(&pool).await.unwrap() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let target = f.now + 60;
+        f.market.journal.lock().unwrap().available_through = Some(target);
+        f.runtime.tick_at(&pool, &f.client, &stopped, target + 5).await.unwrap();
+        let (signals, checkpoint) = f.durable().await;
+        let saved = checkpoint.unwrap();
+        assert_eq!(saved.generation_id, f.generation);
+        assert_eq!(saved.state["nextOpenUnix"], target);
+        assert_eq!(signals.len(), before.0.len() + 1);
+        assert_eq!(signals.last().unwrap()["rawSignalAt"], target);
+    };
+    tokio::select! {
+        result = &mut replay => panic!("replay exited before lock release: {result:?}"),
+        result = tokio::time::timeout(std::time::Duration::from_secs(5), live) => result.unwrap(),
+    }
+    lock.rollback().await.unwrap();
+    assert_eq!(tokio::time::timeout(std::time::Duration::from_secs(5), replay).await.unwrap().unwrap(), setups_worker::RunOutcome::Completed);
+    f.close().await;
+}
+
 async fn assert_cold_start_restores_live(maintenance_paused: bool) {
     use futures::FutureExt;
 
