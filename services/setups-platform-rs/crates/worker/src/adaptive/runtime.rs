@@ -116,6 +116,7 @@ struct Warmup {
     progress_reported_at:Instant,
 }
 pub struct AdaptiveLiveRuntime {
+    warm_pairs: u64,
     try_extra: Option<crate::live::TryLiveExtra>,
     state:AdaptiveRuntime,
     native:native::Active,
@@ -131,10 +132,15 @@ pub struct AdaptiveLiveRuntime {
 }
 impl AdaptiveLiveRuntime {
     pub fn new(limits:AdaptiveRuntimeLimits)->Self {
-        Self {try_extra:None,state:AdaptiveRuntime::new(limits),native:Default::default(),warmup:None,
+        Self {warm_pairs:0,try_extra:None,state:AdaptiveRuntime::new(limits),native:Default::default(),warmup:None,
             worker:format!("adaptive-live-{}-{:016x}",std::process::id(),rand::random::<u64>()),next_pending:0,cold_schedule:schedule::ColdSchedule::default(),join_cursor:0,peak_staging_epochs:0,preparation:Default::default(),diagnostic_summary_at:Instant::now(),admission_wait_reported:false}
     }
     pub fn peak_staging_epochs(&self)->usize {self.peak_staging_epochs}
+    pub fn warm_pairs(&self) -> u64 { self.warm_pairs }
+    pub fn with_extra_workers(mut self, acquire: crate::live::TryLiveExtra) -> Self {
+        self.try_extra = Some(acquire);
+        self
+    }
     /// The caller already owns the live lane. Keep the extra lease only through the CPU wave.
     pub fn try_extra_workers(&self, epochs: usize, scratch_per_epoch: u64) -> Option<(usize, Box<dyn Send>)> {
         if epochs < 2 || scratch_per_epoch == 0 { return None; }
@@ -421,6 +427,7 @@ impl AdaptiveLiveRuntime {
         let results = self.state.warm_pair([
             (&a.epoch, &a.instrument, &left.bars), (&b.epoch, &b.instrument, &right.bars),
         ], target, || permit.map_or(Ok(()), |p| p.check()))?;
+        self.warm_pairs = self.warm_pairs.saturating_add(1);
         for (i, plan) in [a, b].into_iter().enumerate() {
             if results[i].is_ok() { self.candidate_progress(plan, previous[i]); }
         }
@@ -1036,8 +1043,7 @@ pub async fn adaptive_live_tick(pool:&PgPool,market_url:&str,market_key:&str,sto
 pub(crate) async fn adaptive_live_loop(data_pool:PgPool,control_pool:PgPool,client:MarketDataClient,stopped:Arc<AtomicBool>,notify:Arc<tokio::sync::Notify>,try_extra:crate::live::TryLiveExtra) {
     let scan_pool=control_pool;let scan_data_pool=data_pool.clone();let scan_stopped=stopped.clone();let scan_notify=notify.clone();
     let scan=async move {
-        let mut owner=AdaptiveLiveRuntime::new(AdaptiveRuntimeLimits::default());
-        owner.try_extra=Some(try_extra);
+        let mut owner=AdaptiveLiveRuntime::new(AdaptiveRuntimeLimits::default()).with_extra_workers(try_extra);
         lifecycle::emit(Level::Info,"adaptive_runtime_started",json!({"runtime_instance":owner.worker}));
         while !scan_stopped.load(Ordering::SeqCst) {
             let tick=owner.tick_with_delay(&scan_data_pool,&scan_pool,&client,&scan_stopped,chrono::Utc::now().timestamp()).await;

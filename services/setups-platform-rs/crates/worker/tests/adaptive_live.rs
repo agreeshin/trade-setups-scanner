@@ -313,9 +313,12 @@ async fn tail(State(state):State<Market>,Json(request):Json<Value>)->Json<Value>
     Json(json!({"checkedAt":chrono::Utc::now().to_rfc3339(),"instruments":instruments}))
 }
 async fn spawn_market(state:Market)->(String,tokio::task::JoinHandle<()>) {
+    spawn_market_with_routes(state, Router::new()).await
+}
+async fn spawn_market_with_routes(state:Market, routes:Router<Market>)->(String,tokio::task::JoinHandle<()>) {
     let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url=format!("http://{}",listener.local_addr().unwrap());
-    let app=Router::new().route("/v1/instruments",get(catalog)).route("/v1/candles",get(candles))
+    let app=routes.route("/v1/instruments",get(catalog)).route("/v1/candles",get(candles))
         .route("/v1/candles/tail-batch",post(tail)).with_state(state);
     let server=tokio::spawn(async move {axum::serve(listener,app).await.unwrap();});
     (url,server)
@@ -1572,6 +1575,52 @@ async fn replacement_preserves_a_waiting_sibling_and_does_not_publish_its_warmup
     assert_eq!(sqlx::query_scalar::<_,i64>("select adaptive_generation_id from live_setups where adaptive_slot_id=$1 and extract(epoch from close_time)::bigint=$2").bind(f.slot).bind(f.now+60).fetch_one(&f.db.pool).await.unwrap(),candidate);
     assert_eq!(f.runtime.retained_history_epochs(),1);
     f.close().await;
+}
+
+pub async fn compare_cold(acquire: setups_worker::live::TryLiveExtra) {
+    let now = chrono::Utc::now().timestamp().div_euclid(60)*60;
+    let scope: Vec<_> = (4..20).map(|id| format!("EXTRA{id}USDT")).collect();
+    let names: Vec<_> = scope.iter().map(String::as_str).collect();
+    let (spec, result) = scoped_profile(now, &names);
+    let mut baseline = None;
+    for parallel in [false,true,true,false,false,true] {
+        let db = Database::new("cold_probe").await.unwrap();
+        configure(&db.pool).await;
+        let slot:i64=sqlx::query_scalar("select min(id) from continuous_slots").fetch_one(&db.pool).await.unwrap();
+        activate(&db.pool,slot,&spec,&result).await;
+        let market = Market::new(now);
+        market.journal.lock().unwrap().history_page_limits.extend((4..20).map(|id|(id,512)));
+        let routes = Router::new().route("/v1/collection-targets", get(|| async {
+            Json(json!({"onlyMissingSupported":true,"nextAfterInstrumentId":null,
+                "targets":(4..20).map(|id|json!({"instrumentId":id,"enabled":true})).collect::<Vec<_>>()}))
+        }));
+        let (url,server)=spawn_market_with_routes(market.clone(), routes).await;
+        let client=setups_mdclient::MarketDataClient::new(url,"fixture");
+        let mut runtime=AdaptiveLiveRuntime::new(AdaptiveRuntimeLimits::default());
+        if parallel { runtime=runtime.with_extra_workers(acquire); }
+        let stopped=AtomicBool::new(false);
+        let start=std::time::Instant::now();
+        for _ in 0..16 {
+            runtime.tick_at(&db.pool,&client,&stopped,now+5).await.unwrap();
+            if sqlx::query_scalar::<_,i64>("select count(*) from adaptive_live_checkpoints").fetch_one(&db.pool).await.unwrap()==16 {break;}
+        }
+        let cold=start.elapsed().as_millis();
+        assert_eq!(sqlx::query_scalar::<_,i64>("select count(*) from adaptive_live_checkpoints").fetch_one(&db.pool).await.unwrap(),16);
+        let reads=market.reads.lock().unwrap().len();
+        assert_eq!(reads, 96);
+        market.journal.lock().unwrap().available_through=Some(now+60);
+        let start=std::time::Instant::now();
+        runtime.tick_at(&db.pool,&client,&stopped,now+65).await.unwrap();
+        let hot=start.elapsed().as_millis();
+        let cursors:Value=sqlx::query_scalar("select jsonb_object_agg(instrument_key,state) from adaptive_live_checkpoints").fetch_one(&db.pool).await.unwrap();
+        let signals:Vec<Value>=sqlx::query_scalar("select jsonb_build_array(symbol,close_time,close_price,recommendation) from live_setups where adaptive_slot_id=$1 and extract(epoch from close_time)::bigint=$2 order by symbol").bind(slot).bind(now+60).fetch_all(&db.pool).await.unwrap();
+        assert_eq!(signals.len(),16);
+        assert_eq!(cursors.as_object().unwrap().len(),16);
+        let snapshot=(cursors,signals);
+        assert_eq!(&snapshot,baseline.get_or_insert_with(||snapshot.clone()));
+        eprintln!("COLD_PROBE parallel={parallel} reads={reads} cold_ms={cold} hot_ms={hot} pairs={}",runtime.warm_pairs());
+        server.abort();let _=server.await;db.close().await;
+    }
 }
 
 #[tokio::test]
