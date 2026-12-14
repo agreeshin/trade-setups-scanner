@@ -1123,12 +1123,36 @@ mod persistence_tests {
                 (http, sql)
             };
             probe().await;
+            #[cfg(target_os = "linux")]
+            let history = if std::env::var_os("AGGREGATION_GAPS_TEST_DATABASE_URL").is_some() {
+                use std::os::unix::fs::DirBuilderExt;
+                let root = std::env::temp_dir().join(format!("mixed-{:x}", rand::random::<u128>()));
+                std::fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+                let ready = tokio::net::UnixListener::bind(root.join("ready")).unwrap();
+                let stop = CancellationToken::new();
+                let budget = crate::resources::ComputeBudget::process();
+                let listener = budget.start_history_listener(Some(&root), true, stop.clone()).unwrap().unwrap();
+                let node = tokio::process::Command::new("npm")
+                    .args(["test", "--", "test/integration/aggregation-gaps.test.ts", "-t", "bounds a sparse gap page", "--silent=false", "--reporter=verbose"])
+                    .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../market-data"))
+                    .env("HISTORY_DISPATCH_DIR", &root).env("HISTORY_TEST_MEMORY", "measured")
+                    .env("HISTORY_TEST_CONCURRENT", "1").env("HISTORY_TEST_BARRIER", root.join("ready"))
+                    .kill_on_drop(true).spawn().unwrap();
+                let (page, _) = tokio::time::timeout(Duration::from_secs(30), ready.accept()).await.unwrap().unwrap();
+                Some((root, stop, listener, node, page))
+            } else { None };
             let (mut api_us, mut db_us) = (Vec::new(), Vec::new());
             let peak_kib = || std::fs::read_to_string("/proc/self/status").ok().and_then(|status| {
                 status.lines().find_map(|line| line.strip_prefix("VmHWM:")?.split_whitespace().next()?.parse::<u64>().ok())
             });
             let before = peak_kib();
             let started = std::time::Instant::now();
+            #[cfg(target_os = "linux")]
+            let mut history = if let Some((root, stop, listener, node, mut page)) = history {
+                use tokio::io::AsyncWriteExt;
+                page.write_all(b"R").await.unwrap();
+                Some((root, stop, listener, node, 0, 0))
+            } else { None };
             let rounds = 10;
             for _ in 0..rounds {
                 let work = async { tokio::join!(search(rise.clone(), true), search(fall.clone(), true),
@@ -1152,9 +1176,25 @@ mod persistence_tests {
                 assert_eq!(short, short_ref);
                 assert_eq!(played, *replay_ref);
                 assert_eq!(analyzed, analytics_ref);
+                #[cfg(target_os = "linux")]
+                if let Some((_, _, _, _, previous, concurrent)) = &mut history {
+                    let releases = crate::resources::ComputeBudget::process().history_releases();
+                    if releases > *previous { *concurrent += 1; }
+                    *previous = releases;
+                }
             }
             let seconds = started.elapsed().as_secs_f64();
             server.abort();
+            #[cfg(target_os = "linux")]
+            if let Some((root, stop, listener, mut node, releases, concurrent)) = history {
+                let status = tokio::time::timeout(Duration::from_secs(30), node.wait()).await;
+                stop.cancel();
+                listener.await.unwrap();
+                std::fs::remove_dir_all(root).unwrap();
+                assert!(status.unwrap().unwrap().success());
+                eprintln!("history releases during load={releases} rounds with releases={concurrent}");
+                assert!(concurrent >= 2);
+            }
             for (name, mut samples) in [("http", api_us), ("db", db_us)] {
                 samples.sort_unstable();
                 let n = samples.len();

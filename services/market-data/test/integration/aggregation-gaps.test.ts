@@ -424,7 +424,7 @@ describe.skipIf(!DATABASE_URL)("persisted HTF no-trade and missing gap coverage"
       const instance = new AggregationWorker(db, LIMITS, () => now, (error) => errors.push(error), {
         afterRead: async current => {
           if (current.kind === "live") return;
-          if (dispatcher && process.env.HISTORY_TEST_BARRIER) {
+          if (dispatcher && process.env.HISTORY_TEST_BARRIER && (!concurrent || instance === first)) {
             const socket = createConnection(process.env.HISTORY_TEST_BARRIER);
             socket.setTimeout(4000, () => socket.destroy(new Error("SHORT barrier timeout")));
             let reply = "";
@@ -466,10 +466,12 @@ describe.skipIf(!DATABASE_URL)("persisted HTF no-trade and missing gap coverage"
         .where("instrument_id", "=", liveId).where("kind", "=", "live");
       const live = () => liveQuery.executeTakeFirstOrThrow();
       expect(Number((await live()).cursor_unix)).toBe(now);
+      const started = performance.now();
       await insertCandles(db, liveId, [candle(span)]);
       now += 60;
       await resumed.pollOnce(1);
       expect(Number((await live()).cursor_unix)).toBe(now);
+      console.log("Live insert to committed cursor ms", (performance.now() - started).toFixed(2));
       expect((await getAggregationJob(db, job.id)).cursorUnix).toBe(Number(saved.cursor_unix));
     }
     for (let page = 0; page < 20 && (await getAggregationJob(db, job.id)).status !== "done"; page += 1) {
