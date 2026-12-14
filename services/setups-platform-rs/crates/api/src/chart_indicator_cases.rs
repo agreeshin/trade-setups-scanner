@@ -270,6 +270,27 @@ async fn pivot_uses_one_minute_source_and_retains_active_left_edge_without_futur
 }
 
 #[tokio::test]
+async fn minute_rsi_and_divergence_keep_warmup_outside_single_visible_bar() {
+    let boundary = MAX_INPUTS as i64 * 60;
+    let rows = vec![
+        candle(0, "9", "9"),
+        candle(boundary - 120, "10", "10"),
+        candle(boundary - 60, "12", "12"),
+        candle(boundary, "11", "11"),
+    ];
+    let f = fixture(rows, vec![], 0).await;
+    let query = body("1m", boundary, boundary + 60, boundary + 60, vec![rsi("r"), divergence()]);
+    let (status, result) = request(&f, query).await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert_eq!(result["manifests"][0]["canonicalStart"], 0);
+    let values = result["instances"][0]["values"].as_array().unwrap();
+    assert_eq!(values.len(), 1);
+    assert_eq!(values[0]["openAt"], boundary);
+    assert_eq!(values[0]["value"], "66.66666667");
+    assert_eq!(result["instances"][1]["zones"], json!([]));
+}
+
+#[tokio::test]
 async fn long_aggregate_prefix_preserves_rsi_across_chunk_boundary() {
     let boundary = MAX_INPUTS as i64 * 120;
     let rows = [(boundary - 240, "10"), (boundary - 120, "12"), (boundary, "11")]
