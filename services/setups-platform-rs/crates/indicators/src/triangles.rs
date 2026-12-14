@@ -289,6 +289,32 @@ impl Line {
 }
 
 impl Stream {
+    // Pivots alternate. A pullback can separate two independent touches without
+    // reaching its own boundary. Try only the deepest such interior deviation.
+    fn pullback(points: &[TriangleTouch], wave: f64, tolerance: f64) -> Option<usize> {
+        let mut best = None;
+        let mut depth = tolerance;
+        for (i, w) in points.windows(5).enumerate() {
+            let [a, left, mid, right, b] = w else { unreachable!() };
+            // Odd input: only removing a pivot on the majority side keeps equal counts.
+            if points.len() % 2 == 1 && mid.side != points[0].side {
+                continue;
+            }
+            let sign = if mid.side == Lower { 1. } else { -1. };
+            let delta = |t: &TriangleTouch| sign * (t.price.units() - mid.price.units()) as f64;
+            if delta(left).min(delta(right)) < wave {
+                continue;
+            }
+            let fraction = (mid.at - a.at) as f64 / (b.at - a.at) as f64;
+            let inward = -(delta(a) * (1. - fraction) + delta(b) * fraction);
+            if inward > depth {
+                depth = inward;
+                best = Some(i + 2);
+            }
+        }
+        best
+    }
+
     fn pivot(&mut self, p: &TriangleParams, atr: f64) -> bool {
         let first = self.bars[self.bars.len().saturating_sub(p.max_bars)].open_at;
         while self.pivots.front().is_some_and(|t| t.at < first) {
@@ -358,7 +384,11 @@ impl Stream {
             .range(self.pivots.len() - count..)
             .copied()
             .collect();
-        for offset in 0..=count - p.min_touches {
+        let mut selected = Vec::new();
+        let tolerance = atr * p.touch_atr + 0.5;
+        let extra = count - p.min_touches;
+        let candidates = (0..=extra).map(|i| (i, false)).chain((0..extra).map(|i| (i, true)));
+        for (offset, fallback) in candidates {
             let points = &pivots[offset..];
             let start = points[0].at;
             if start < floor {
@@ -367,13 +397,33 @@ impl Stream {
             let first = self.bars.partition_point(|b| b.open_at < start);
             let length = self.bars.len() - first;
             if length < p.min_bars {
-                break;
+                continue;
             }
             if length >= p.max_bars {
                 continue;
             }
+            let mut skipped = None;
+            let points = if fallback {
+                let Some(i) = Self::pullback(points, atr * p.min_wave_atr, tolerance) else {
+                    continue;
+                };
+                skipped = Some(points[i]);
+                selected.clear();
+                selected.extend_from_slice(&points[..i]);
+                selected.extend_from_slice(&points[i + 1..]);
+                selected.as_slice()
+            } else {
+                points
+            };
             let upper = Line::fit(points, Upper, start)?;
             let lower = Line::fit(points, Lower, start)?;
+            if let Some(t) = skipped {
+                let x = t.at - start;
+                let y = t.price.units() as f64;
+                if y <= lower.at(x) + tolerance || y >= upper.at(x) - tolerance {
+                    continue;
+                }
+            }
             let height = upper.base - lower.base;
             let width = upper.at(end - start) - lower.at(end - start);
             if height < atr * p.min_height_atr || width <= 0. || width >= height {
@@ -395,7 +445,7 @@ impl Stream {
             };
             if points.iter().any(|t| {
                 let line = if t.side == Upper { upper } else { lower };
-                (line.at(t.at - start) - t.price.units() as f64).abs() > atr * p.touch_atr + 0.5
+                (line.at(t.at - start) - t.price.units() as f64).abs() > tolerance
             }) {
                 continue;
             }

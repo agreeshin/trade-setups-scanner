@@ -166,6 +166,65 @@ fn geometry_recognition_is_causal_and_checkpoint_continues() {
     }
 }
 #[test]
+fn internal_pullback_separates_two_resistance_touches() {
+    // Bybit linear PORTALUSDT, 2026-12-08 02:00..16:30 UTC, 15m HLC in 1e-6.
+    // Volume filters are off; the first 33 bars warm ATR and the pole window.
+    let hlc = [
+        (11194,11094,11120), (11130,11034,11120), (11255,11108,11230), (11232,10977,11001),
+        (12694,10996,12338), (12539,11777,12081), (12154,11766,11838), (11895,11715,11715),
+        (11770,11651,11658), (11741,11593,11646), (11974,11088,11266), (11409,11059,11205),
+        (11231,11040,11086), (11107,10905,11033), (11056,10945,11011), (11242,10966,11232),
+        (11280,11145,11172), (11270,11124,11226), (11230,11011,11070), (11094,11012,11042),
+        (11154,11038,11145), (11166,11070,11102), (11112,10912,10970), (11045,10920,11034),
+        (11076,10972,11048), (11086,10984,11017), (11122,11017,11059), (11088,11017,11060),
+        (11156,11053,11151), (11241,11063,11074), (12275,11017,11681), (12390,11490,12239),
+        (13400,12168,13082), (13423,12752,13032), (13144,12662,12806), (12808,12378,12433),
+        (12486,12081,12138), (12353,12087,12137), (13341,12125,13217), (13280,13075,13132),
+        (13254,13052,13137), (13233,13034,13206), (13224,13107,13119), (13186,12927,13173),
+        (13266,12972,13091), (13299,13084,13150), (13237,13126,13181), (13326,13134,13142),
+        (13213,12648,12846), (12956,12689,12697), (12807,12587,12596), (12701,12478,12660),
+        (13207,12590,13026), (13173,12954,13066), (13143,12889,12942), (13104,12866,12965),
+        (13137,12950,13137), (13162,12794,12805), (14534,12737,14456),
+    ];
+    let at = |i: i64| 1_796_695_200 + i * 900;
+    let price = |v: i128| Fixed::from_units(v * 100).unwrap();
+    let mut engine = TriangleEngine::new(TriangleParams {
+        timeframes: vec!["15m".into()], ..Default::default()
+    }).unwrap();
+    for (i, (h, l, c)) in (0..).zip(hlc) {
+        let b = TriangleBar { open_at: at(i), high: price(h), low: price(l), close: price(c), volume: f(1) };
+        let out = engine.step("15m", at(i + 1), Some(b)).unwrap();
+        if i < 53 {
+            assert!(out.is_empty());
+            continue;
+        }
+        assert_eq!(out.len(), 1, "bar {i}");
+        let t = &out[0];
+        assert_eq!((t.kind, t.direction, t.available_at), (Ascending, Bullish, at(54)));
+        assert_eq!(t.pole.as_ref().map(|p| (p.start_at, p.end_at)), Some((at(23), at(33))));
+        assert!((t.pole_ratio - 1.506804461560922).abs() < 1e-9);
+        assert_eq!(t.touches.iter().map(|t| t.at).collect::<Vec<_>>(), [33, 36, 38, 47, 51].map(at));
+        assert_eq!(t.state, if i == 58 { BreakoutUp } else { Active });
+        assert_eq!(t.end_at, at(i + 1));
+    }
+}
+
+#[test]
+fn pullback_must_be_inward_and_separate_both_touches() {
+    let mut points = [80, 120, 100, 115, 90].map(|v| TriangleTouch { at: 0, side: Lower, price: f(v) });
+    for (i, t) in points.iter_mut().enumerate() {
+        t.at = i as i64 * 60;
+        if i % 2 == 1 { t.side = Upper; }
+    }
+    let candidate = |p: &[TriangleTouch]| Stream::pullback(p, f(10).units() as f64, f(2).units() as f64);
+    assert_eq!(candidate(&points), Some(2));
+    points[2].price = f(108); // Only seven units back to the second high.
+    assert_eq!(candidate(&points), None);
+    points[2].price = f(70); // Outside support, never discard as an interior wave.
+    assert_eq!(candidate(&points), None);
+}
+
+#[test]
 fn parallel_channel_and_rising_wedge_are_not_triangles() {
     for wedge in [false, true] {
         let mut engine = TriangleEngine::new(params()).unwrap();
