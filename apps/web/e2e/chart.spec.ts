@@ -739,7 +739,7 @@ for (const buckets of [1, 20]) test(`direct chart explicitly accepts ${buckets} 
   // Ordinary personal indicators read one saved raw close as metadata only; it must not replace the exact viewport.
   expect(fixture.reads.slice(reads).map(({ query }) => Object.fromEntries(query))).toEqual([{ instrumentId: "2", timeframe: "5m", from: String(from), to: String(to) }, { instrumentId: "2", timeframe: "1m", limit: "1" }]); expect(fixture.reads.slice(reads).every(({ authenticated }) => authenticated)).toBe(true);
   await expect(page.getByLabel("Состояние индикаторов")).toContainText("готов"); await expect(nativeSeparators(page)).toHaveCount(2); await expect.poll(() => renderedRsiRatio(page)).toBeCloseTo(0.37, 2);
-  await expect(page.getByLabel("Цвет флажка BTCUSDT")).toHaveValue("#cc3366"); await expect(page.getByLabel("Цвет флажка ETHUSDT")).toHaveValue("#123456"); await expect(page.getByRole("button", { name: "Открыть ETHUSDT, other" })).toHaveAttribute("aria-current", "true");
+  await expect(page.getByLabel("Цвет флажка BTCUSDT").locator("svg")).toHaveAttribute("fill", "#cc3366"); await expect(page.getByLabel("Цвет флажка ETHUSDT").locator("svg")).toHaveAttribute("fill", "#123456"); await expect(page.getByRole("button", { name: "Открыть ETHUSDT, other" })).toHaveAttribute("aria-current", "true");
   expect(fixture.writes).toEqual([{ revision: 11, operation }]); expect(fixture.workspace().views[1]).toEqual(initial.views[1]); expect(fixture.workspace().views[3]).toEqual(initial.views[3]); expect(fixture.workspace().indicators).toEqual(initial.indicators); expect(fixture.workspace().rsiPanelRatio).toBe(initial.rsiPanelRatio); expect(fixture.errors).toEqual([]);
 });
 
@@ -859,7 +859,7 @@ test("saved setup and direct chart Back/Forward isolate fresh personal snapshots
   await page.goBack(); await expect(page.getByRole("heading", { name: "Сохранённый сетап #41" })).toBeVisible(); await personal(3, backSetup); expect(fixture.workspaceReadRevisions.slice(beforeBack)).toEqual([19]);
   const ordinary = { ...setup, revision: 23, indicators: [savedRsi("ordinary-only", 29, "#ffff00")], rsiPanelRatio: 0.25 }; fixture.replaceWorkspace(ordinary);
   const beforeOrdinary = fixture.workspaceReadRevisions.length;
-  await page.getByRole("link", { name: "Обычное рабочее место" }).click(); await expect(plot(page)).toHaveAttribute("aria-label", /BTCUSDT, bybit, 1m$/); await personal(4, ordinary); await expect(page.getByLabel("Цвет флажка BTCUSDT")).toHaveValue("#123456"); expect(fixture.workspace()).toEqual(ordinary);
+  await page.getByRole("link", { name: "Обычное рабочее место" }).click(); await expect(plot(page)).toHaveAttribute("aria-label", /BTCUSDT, bybit, 1m$/); await personal(4, ordinary); await expect(page.getByLabel("Цвет флажка BTCUSDT").locator("svg")).toHaveAttribute("fill", "#123456"); expect(fixture.workspace()).toEqual(ordinary);
   // Ordinary workspace owns its existing refresh/StrictMode lifecycle, not the one-read contextual contract.
   expect(fixture.workspaceReadRevisions.slice(beforeOrdinary).every((revision) => revision === 23)).toBe(true);
   const returned = { ...setup, revision: 29, indicators: [savedRsi("setup-returned", 53, "#aa77bb")], rsiPanelRatio: 0.37 }; fixture.replaceWorkspace(returned);
@@ -869,7 +869,7 @@ test("saved setup and direct chart Back/Forward isolate fresh personal snapshots
    expect(fixture.indicatorRequests.slice(0, 3).every(({ scope }, index) => scope.instrumentId === 2 && scope.timeframe === "5m" && scope.from === (index === 1 ? directChartRange : savedSetupRange).from && scope.to === (index === 1 ? directChartRange : savedSetupRange).to)).toBe(true);
   const beforeForward = fixture.workspaceReadRevisions.length;
   await page.goForward(); await expect(plot(page)).toHaveAttribute("aria-label", /BTCUSDT, bybit, 1m$/); await personal(6, returned);
-  expect(fixture.workspaceReadRevisions.slice(beforeForward).every((revision) => revision === 29)).toBe(true); await expect(page).toHaveURL(/\/chart$/); await expect(page.getByRole("button", { name: "Открыть BTCUSDT, bybit" })).toHaveAttribute("aria-current", "true"); await expect(page.getByLabel("Цвет флажка BTCUSDT")).toHaveValue("#123456"); expect(fixture.writes).toHaveLength(0); expect(fixture.workspace()).toEqual(returned); expect(fixture.errors).toEqual([]);
+  expect(fixture.workspaceReadRevisions.slice(beforeForward).every((revision) => revision === 29)).toBe(true); await expect(page).toHaveURL(/\/chart$/); await expect(page.getByRole("button", { name: "Открыть BTCUSDT, bybit" })).toHaveAttribute("aria-current", "true"); await expect(page.getByLabel("Цвет флажка BTCUSDT").locator("svg")).toHaveAttribute("fill", "#123456"); expect(fixture.writes).toHaveLength(0); expect(fixture.workspace()).toEqual(returned); expect(fixture.errors).toEqual([]);
 });
 
 test("saved setup history chart action opens saved entry and Back/Forward restores ordinary workspace without PATCH or live-follow", async ({ page }) => {
@@ -1063,13 +1063,27 @@ test("viewport layout and saved workspace restore per-instrument timeframe, UTC 
   const bounds = (await plot(page).boundingBox())!;
   expect(900 - bounds.y - bounds.height).toBeLessThanOrEqual(24); expect(bounds.height).toBeGreaterThan(700);
   const sidebar = page.getByRole("complementary", { name: "Закреплённые инструменты" });
-  await sidebar.getByRole("button", { name: "Ниже BTCUSDT" }).click();
+  const btc = sidebar.getByRole("button", { name: "Открыть BTCUSDT, bybit" });
+  const eth = sidebar.getByRole("button", { name: "Открыть ETHUSDT, other" });
+  await expect(sidebar.getByRole("button", { name: /^(Выше|Ниже)/ })).toHaveCount(0);
+  const symbol = (await btc.getByText("BTCUSDT").boundingBox())!;
+  const exchange = (await btc.getByText("bybit").boundingBox())!;
+  expect(exchange.x).toBeGreaterThan(symbol.x + symbol.width);
+  expect(Math.abs(exchange.y + exchange.height / 2 - symbol.y - symbol.height / 2)).toBeLessThan(2);
+  await eth.dragTo(btc);
   await expect.poll(() => fixture.workspace().pins.map((pin) => pin.instrumentId)).toEqual([2, 1]);
-  await sidebar.getByLabel("Цвет флажка BTCUSDT").evaluate((node) => {
+  await expect(btc).toHaveAttribute("aria-current", "true");
+  const flag = sidebar.getByLabel("Цвет флажка BTCUSDT");
+  await flag.click();
+  await page.getByRole("button", { name: "Снять флажок" }).click();
+  await expect(flag.locator("svg")).toHaveAttribute("fill", "none");
+  await flag.click();
+  await page.getByLabel("Другой цвет").evaluate((node) => {
     Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(node, "#123456");
     node.dispatchEvent(new Event("input", { bubbles: true })); node.dispatchEvent(new Event("change", { bubbles: true }));
   });
   await expect.poll(() => fixture.workspace().pins.find((pin) => pin.instrumentId === 1)?.color).toBe("#123456");
+  await page.keyboard.press("Escape");
   await sidebar.getByRole("button", { name: "Убрать закрепление BTCUSDT" }).click();
   await expect.poll(() => fixture.workspace().pins.map((pin) => pin.instrumentId)).toEqual([2]);
   expect(fixture.workspace().views[1]?.priceRange).toEqual({ min: 90, max: 150 });
@@ -1172,6 +1186,9 @@ test("visible save retry, conflict reload without stale replay, and mobile watch
   await page.getByRole("button", { name: "Закреплённые инструменты", exact: true }).click();
   const dialog = page.getByRole("dialog", { name: "Закреплённые инструменты" });
   await expect(dialog.getByRole("button", { name: "Открыть BTCUSDT, bybit" })).toBeVisible();
+  await dialog.getByLabel("Цвет флажка BTCUSDT").click();
+  await page.getByRole("button", { name: "#2962ff" }).click();
+  await expect.poll(() => fixture.workspace().pins[0]?.color).toBe("#2962ff");
   await dialog.getByRole("button", { name: "Закрыть", exact: true }).click();
   fixture.conflictWrite(); const writesBefore = fixture.writes.length;
   const priorView = structuredClone(fixture.workspace().views[1]);

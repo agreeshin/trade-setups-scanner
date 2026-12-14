@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type RefObject } from "react";
 import { Link, useLocation } from "react-router";
-import { ArrowDown, ArrowUp, ChevronDown, Flag, List, Pin, Plus, RotateCcw, Search, X, ZoomIn } from "lucide-react";
+import { ChevronDown, Flag, List, Pin, Plus, RotateCcw, Search, X, ZoomIn } from "lucide-react";
+import { ColorPicker } from "../components/ui/color-picker";
 import { DrawingPalette, DrawingStyleBar } from "./chart-drawing-tools";
 import { Alert } from "../components/ui/alert";
 import { Button } from "../components/ui/button";
@@ -45,10 +46,17 @@ function ChartInstrumentPicker({ instruments, selected, onSelect, add = false }:
 }
 
 function ChartWatchlist({ instruments, selectedId, pins, onPins, onSelect }: { instruments: CatalogInstrument[]; selectedId: number | undefined; pins: ChartPin[]; onPins: (pins: ChartPin[]) => void; onSelect: (instrument: CatalogInstrument) => void }) {
-  function reorder(index: number, direction: number) {
-    const next = [...pins]; const target = index + direction;
-    if (target < 0 || target >= next.length) return;
-    [next[index], next[target]] = [next[target]!, next[index]!]; onPins(next);
+  const drag = useRef<{ pointer: number; y: number; moved: boolean } | null>(null);
+  const [target, setTarget] = useState<number | null>(null);
+  function reorder(index: number, to: number) {
+    if (to < 0 || to >= pins.length || index === to) return;
+    const next = [...pins];
+    next.splice(to, 0, next.splice(index, 1)[0]!);
+    onPins(next);
+  }
+  function dropIndex(button: HTMLElement, x: number, y: number) {
+    const row = document.elementFromPoint(x, y)?.closest("li");
+    return row && row.parentElement === button.closest("ol") ? Array.from(row.parentElement!.children).indexOf(row) : -1;
   }
   return <div className="flex min-h-0 min-w-0 flex-1 flex-col gap-2">
     <div className="flex shrink-0 items-center justify-between gap-1"><h2 className="text-xs font-medium">Закреплённые</h2><ChartInstrumentPicker instruments={instruments} selected={undefined} add onSelect={(instrument) => { if (!pins.some((pin) => pin.instrumentId === instrument.id)) onPins([...pins, { instrumentId: instrument.id, color: null }]); }} /></div>
@@ -56,20 +64,40 @@ function ChartWatchlist({ instruments, selectedId, pins, onPins, onSelect }: { i
       {pins.map((pin, index) => {
         const instrument = instruments.find((item) => item.id === pin.instrumentId);
         const name = instrument?.symbol ?? `#${pin.instrumentId}`;
-        return <li key={pin.instrumentId} className="rounded-md border border-input/40 p-1.5">
-          <div className="flex min-w-0 items-center gap-1.5">
-            <Flag aria-hidden="true" className="size-3.5 shrink-0" fill={pin.color ?? "none"} stroke={pin.color ?? "currentColor"} />
-            <Button variant="navigation" size="sm" className="h-auto min-w-0 flex-1 flex-col items-start gap-0 px-1 py-1 text-left" aria-current={selectedId === pin.instrumentId ? "true" : undefined} aria-label={`Открыть ${name}, ${instrument?.exchange ?? "недоступен"}`} disabled={!instrument} onClick={() => { if (instrument) onSelect(instrument); }}>
-              <span className="max-w-full truncate text-xs font-semibold">{name}</span><span className="text-[10px] text-muted-foreground">{instrument ? `${instrument.exchange} · ${instrument.category}` : "Нет в каталоге"}{selectedId === pin.instrumentId ? " · выбран" : ""}</span>
-            </Button>
-            <Button variant="ghost" size="icon" className="size-6" aria-label={`Убрать закрепление ${name}`} onClick={() => onPins(pins.filter((item) => item.instrumentId !== pin.instrumentId))}><X aria-hidden="true" className="size-3" /></Button>
-          </div>
-          <div className="flex items-center justify-end gap-1">
-            <Input type="color" aria-label={`Цвет флажка ${name}`} title={`Цвет флажка ${name}`} value={pin.color?.length === 4 ? `#${pin.color.slice(1).split("").map((part) => part + part).join("")}` : pin.color ?? "#888888"} className="h-6 w-7 cursor-pointer p-0.5" onChange={(event) => onPins(pins.map((item) => item.instrumentId === pin.instrumentId ? { ...item, color: event.target.value } : item))} />
-            <Button variant="ghost" size="sm" className="h-6 px-1 text-[10px]" disabled={pin.color === null} aria-label={`Снять флажок ${name}`} onClick={() => onPins(pins.map((item) => item.instrumentId === pin.instrumentId ? { ...item, color: null } : item))}>Без цвета</Button>
-            <Button variant="ghost" size="icon" className="size-6" disabled={index === 0} aria-label={`Выше ${name}`} onClick={() => reorder(index, -1)}><ArrowUp aria-hidden="true" className="size-3" /></Button>
-            <Button variant="ghost" size="icon" className="size-6" disabled={index === pins.length - 1} aria-label={`Ниже ${name}`} onClick={() => reorder(index, 1)}><ArrowDown aria-hidden="true" className="size-3" /></Button>
-          </div>
+        const setColor = (color: string | null) => onPins(pins.map(item => item === pin ? { ...item, color } : item));
+        return <li key={pin.instrumentId} data-drop={target === index} className="flex items-center rounded-md border border-transparent px-0.5 data-[drop=true]:border-ring data-[drop=true]:bg-accent">
+          <ColorPicker defaultValue={pin.color ?? ""} onColorChange={setColor} onClear={pin.color ? () => setColor(null) : undefined}
+            trigger={<Button variant="ghost" size="icon" className="size-7" aria-label={`Цвет флажка ${name}`} title={`Цвет флажка ${name}`}>
+              <Flag aria-hidden="true" className="size-3.5" fill={pin.color ?? "none"} stroke={pin.color ?? "currentColor"} />
+            </Button>} />
+          <Button variant="navigation" size="sm" className="h-8 min-w-0 flex-1 cursor-grab touch-none select-none justify-start gap-1.5 px-1 active:cursor-grabbing aria-[current=true]:bg-primary/10 aria-[current=true]:text-primary"
+            aria-current={selectedId === pin.instrumentId ? "true" : undefined} aria-label={`Открыть ${name}, ${instrument?.exchange ?? "недоступен"}`}
+            title={`${name} · ${instrument?.category ?? "Нет в каталоге"}. Перетащите или нажмите Alt + ↑/↓`} aria-keyshortcuts="Alt+ArrowUp Alt+ArrowDown"
+            onKeyDown={event => {
+              if (!event.altKey || !["ArrowUp", "ArrowDown"].includes(event.key)) return;
+              event.preventDefault(); reorder(index, index + (event.key === "ArrowUp" ? -1 : 1));
+            }}
+            onPointerDown={event => {
+              if (!event.isPrimary || event.button !== 0) return;
+              event.currentTarget.setPointerCapture(event.pointerId);
+              drag.current = { pointer: event.pointerId, y: event.clientY, moved: false };
+            }}
+            onPointerMove={event => {
+              const start = drag.current;
+              if (!event.buttons || !start || start.pointer !== event.pointerId || (!start.moved && Math.abs(event.clientY - start.y) < 5)) return;
+              start.moved = true;
+              setTarget(dropIndex(event.currentTarget, event.clientX, event.clientY));
+            }}
+            onPointerUp={event => {
+              if (drag.current?.pointer === event.pointerId && drag.current.moved) reorder(index, dropIndex(event.currentTarget, event.clientX, event.clientY));
+              setTarget(null);
+            }}
+            onPointerCancel={() => { drag.current = null; setTarget(null); }}
+            onLostPointerCapture={() => setTarget(null)}
+            onClick={event => { if (instrument && (!event.detail || !drag.current?.moved)) onSelect(instrument); drag.current = null; }}>
+            <span className="truncate text-xs font-semibold">{name}</span><span className="max-w-[45%] shrink-0 truncate text-[10px] text-muted-foreground">{instrument?.exchange ?? "Нет в каталоге"}</span>
+          </Button>
+          <Button variant="ghost" size="icon" className="size-7" aria-label={`Убрать закрепление ${name}`} onClick={() => onPins(pins.filter((item) => item.instrumentId !== pin.instrumentId))}><X aria-hidden="true" className="size-3" /></Button>
         </li>;
       })}
     </ol>

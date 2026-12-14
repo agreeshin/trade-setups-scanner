@@ -1,5 +1,5 @@
 import * as Popover from "@radix-ui/react-popover";
-import { useState, type InputHTMLAttributes } from "react";
+import { useState, type InputHTMLAttributes, type ReactElement } from "react";
 import { Check, ChevronDown } from "lucide-react";
 import { Input } from "./input";
 
@@ -17,26 +17,30 @@ const expanded = (value: string) => value.length === 4 ? `#${[...value.slice(1)]
 export interface ColorPickerProps extends Omit<InputHTMLAttributes<HTMLInputElement>, "type" | "value" | "defaultValue" | "onChange"> {
   defaultValue: string;
   onColorChange?: (color: string) => void;
+  trigger?: ReactElement;
+  onClear?: (() => void) | undefined;
 }
 
 /** Native form value stays HEX; the palette and custom chooser edit the same draft. */
-export function ColorPicker({ defaultValue, onColorChange, disabled, ...props }: ColorPickerProps) {
+export function ColorPicker({ defaultValue, onColorChange, disabled, trigger, onClear, ...props }: ColorPickerProps) {
   const [value, setValue] = useState(defaultValue);
   const [open, setOpen] = useState(false);
-  const color = valid(value) ? expanded(value).toLowerCase() : "#888888";
+  const current = trigger ? defaultValue : value;
+  const color = valid(current) ? expanded(current).toLowerCase() : "#888888";
   const change = (next: string) => { setValue(next); if (valid(next)) onColorChange?.(next); };
   return <div data-slot="color-picker" className="flex min-w-0 items-center gap-2">
     <Popover.Root open={open} onOpenChange={setOpen}>
-      <Popover.Trigger asChild><button type="button" disabled={disabled} aria-label="Выбрать цвет" className="inline-flex h-9 shrink-0 items-center gap-1 rounded-lg border border-input bg-background px-1.5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
+      <Popover.Trigger asChild>{trigger ?? <button type="button" disabled={disabled} aria-label="Выбрать цвет" className="inline-flex h-9 shrink-0 items-center gap-1 rounded-lg border border-input bg-background px-1.5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
         <span data-slot="color-swatch" className="size-6 rounded border border-black/15" style={{ backgroundColor: color }} /><ChevronDown aria-hidden="true" className="size-3 text-muted-foreground" />
-      </button></Popover.Trigger>
+      </button>}</Popover.Trigger>
       <Popover.Portal><Popover.Content align="start" sideOffset={6} collisionPadding={8} className="z-[100] w-[264px] rounded-lg border border-input bg-popover p-3 text-popover-foreground shadow-lg">
         <div className="grid grid-cols-10 gap-1" aria-label="Палитра цветов">{palette.map((entry) => <button key={entry} type="button" aria-label={entry} aria-pressed={color === entry} title={entry} onClick={() => { change(entry); setOpen(false); }} className="flex aspect-square items-center justify-center rounded-sm border border-black/10 hover:ring-2 hover:ring-ring focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring" style={{ backgroundColor: entry }}>
           {color === entry && <Check className="size-3 text-white drop-shadow-[0_1px_1px_black]" aria-hidden="true" />}
         </button>)}</div>
         <label className="mt-3 flex items-center justify-between gap-2 border-t border-input pt-2 text-xs">Другой цвет<Input type="color" value={color} onChange={(event) => change(event.target.value)} className="h-8 w-12 cursor-pointer p-0.5" /></label>
+        {onClear && <Popover.Close asChild><button type="button" className="mt-2 w-full rounded py-1 text-xs hover:bg-accent" onClick={onClear}>Снять флажок</button></Popover.Close>}
       </Popover.Content></Popover.Portal>
     </Popover.Root>
-    <Input {...props} disabled={disabled} value={value} onChange={(event) => change(event.target.value)} type="text" spellCheck={false} />
+    {!trigger && <Input {...props} disabled={disabled} value={value} onChange={(event) => change(event.target.value)} type="text" spellCheck={false} />}
   </div>;
 }
