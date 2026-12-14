@@ -1058,11 +1058,42 @@ mod persistence_tests {
             let rise_ref = search(rise.clone(), false).await.unwrap();
             let fall_ref = search(fall.clone(), false).await.unwrap();
             let short_ref = reader_checkpoints(1, 128, &[0], 1, 8).await;
-            let (a, b, short) = tokio::join!(search(rise, true), search(fall, true),
-                reader_checkpoints(4, 256, &[0, 2, 4], 1, 8));
-            assert_eq!(a.unwrap(), rise_ref);
-            assert_eq!(b.unwrap(), fall_ref);
-            assert_eq!(short, short_ref);
+            let best = rise_ref.best.as_ref().unwrap();
+            let winner = StudyCandidate { params: best.params.clone(), analytics: core::AnalyticsParams {
+                cluster_enabled: best.analytics.cluster_enabled,
+                cluster_gap_minutes: best.analytics.cluster_gap_minutes.unwrap_or(rise.analytics_params.cluster_gap_minutes),
+                time_shift_minutes: best.analytics.time_shift_minutes, price_change_pct: best.analytics.price_change_pct,
+            }};
+            let replay = || async {
+                let limits = config.optimizer.study_limits();
+                let token = CancellationToken::new();
+                let lease = post_lease(crate::resources::ComputeBudget::process(), limits.max_working_bytes,
+                    Duration::from_secs(30), &token, &token).await.unwrap();
+                let (spec, data, candidate) = (rise.clone(), input.clone(), winner.clone());
+                let context = ContinuousContext { observation_cutoff: job.observation_cutoff };
+                tokio::task::spawn_blocking(move || {
+                    let _lease = lease;
+                    core::materialize_continuous(&spec, &data, &candidate, context, &limits, &CancelToken::new()).unwrap().unwrap()
+                }).await.unwrap()
+            };
+            let replay_ref = replay().await;
+            let peak_kib = || std::fs::read_to_string("/proc/self/status").ok().and_then(|status| {
+                status.lines().find_map(|line| line.strip_prefix("VmHWM:")?.split_whitespace().next()?.parse::<u64>().ok())
+            });
+            let before = peak_kib();
+            let started = std::time::Instant::now();
+            let rounds = 10;
+            for _ in 0..rounds {
+                let (a, b, short, played) = tokio::join!(search(rise.clone(), true), search(fall.clone(), true),
+                    reader_checkpoints(4, 256, &[0, 2, 4], 1, 8), replay());
+                assert_eq!(a.unwrap(), rise_ref);
+                assert_eq!(b.unwrap(), fall_ref);
+                assert_eq!(short, short_ref);
+                assert_eq!(played, replay_ref);
+            }
+            let seconds = started.elapsed().as_secs_f64();
+            eprintln!("mixed rounds={rounds} seconds={seconds:.3} rounds_per_sec={:.2} hwm_kib_before={before:?} hwm_kib_after={:?}",
+                f64::from(rounds) / seconds, peak_kib());
         }).await;
     }
 
