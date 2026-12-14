@@ -1001,6 +1001,10 @@ mod persistence_tests {
         }).await;
     }
 
+    mod actual_seed {
+        include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/actual_seed.rs"));
+    }
+
     #[tokio::test]
     #[ignore = "requires disposable TEST_DATABASE_URL; run alone with two and four CPUs"]
     async fn mixed_spike_searches_and_short_match_serial_results() {
@@ -1019,7 +1023,9 @@ mod persistence_tests {
             let threshold = fall.algorithm_params.remove("priceGrowthPct").unwrap();
             fall.algorithm_params.insert("priceDropPct".into(), threshold);
             let input = Arc::new(input);
+            let (search_started, gate) = tokio::sync::watch::channel(false);
             let search = |spec: StudyRequest, mixed: bool, start: std::time::Instant| {
+                let search_started = search_started.clone();
                 let input = input.clone();
                 let limits = config.optimizer.study_limits();
                 let observation_cutoff = job.observation_cutoff;
@@ -1034,7 +1040,11 @@ mod persistence_tests {
                         core::ContinuousSearchControl { cancel: &cancel, pause: &cancel,
                             remaining_budget: Duration::from_secs(30), resume_checkpoint: None,
                             max_checkpoint_bytes: recovery::MAX_CHECKPOINT_BYTES },
-                        &|wanted, bytes, until| budget.search_packet(if mixed { wanted } else { 1 }, bytes, until, || false),
+                        &|wanted, bytes, until| {
+                            let grant = budget.search_packet(if mixed { wanted } else { 1 }, bytes, until, || false);
+                            if mixed && grant.is_some() { search_started.send_if_modified(|v| !std::mem::replace(v,true)); }
+                            grant
+                        },
                         &|_| {
                             if !mixed { return None; }
                             attempts.fetch_add(1, Ordering::Relaxed);
@@ -1116,19 +1126,45 @@ mod persistence_tests {
             let url = format!("http://{}/v1/continuous-studies/maintenance", listener.local_addr().unwrap());
             let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
             let client = reqwest::Client::builder().timeout(Duration::from_secs(3)).build().unwrap();
-            let probe = || async {
+            let probe = async |paused: bool| {
                 let start = std::time::Instant::now();
                 let status: Value = client.get(&url).header("x-api-key", "fixture").send().await.unwrap()
                     .error_for_status().unwrap().json().await.unwrap();
                 let http = start.elapsed().as_micros();
-                assert_eq!(status["admissionPaused"], true);
+                assert_eq!(status["admissionPaused"], paused);
                 let start = std::time::Instant::now();
                 let direct = setups_db::continuous::maintenance::status(&pool, "admin").await.unwrap();
                 let sql = start.elapsed().as_micros();
-                assert_eq!(json!(direct)["admissionPaused"], true);
+                assert_eq!(json!(direct)["admissionPaused"], paused);
                 (http, sql)
             };
-            probe().await;
+            probe(true).await;
+            setups_db::continuous::maintenance::set_paused(&pool,"admin",false).await.unwrap();
+            // Hold the automatic refresh at its first market read until a mixed search owns CPU.
+            use axum::{Json, Router, routing::get};
+            let from = chrono::Utc::now().timestamp().div_euclid(60)*60-600;
+            let study = actual_seed::seed_numeric(&pool, from, Default::default()).await;
+            let settings = setups_db::study_actual::continuous::ensure(&pool,"admin","price_volume_spike").await.unwrap();
+            setups_db::study_actual::continuous::configure(&pool,"admin","price_volume_spike",settings.revision,true,"1970-01-01","UTC").await.unwrap();
+            let reading = Arc::new(tokio::sync::Notify::new());
+            let entered = reading.clone();
+            let market = Router::new().route("/ready",get(|| async { "ok" }))
+                .route("/v1/instruments",get(|| async { Json(json!({"instruments":[{"id":1,"exchange":"fixture","category":"linear","symbol":"FIX","status":"trading"}]})) }))
+                .route("/v1/candles",get(move |axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String,i64>>| {
+                    let mut gate = gate.clone();
+                    entered.notify_one();
+                    async move {
+                        gate.wait_for(|v| *v).await.unwrap();
+                        let bars:Vec<_> = (q["fromUnix"]..q["toUnix"]).step_by(60).map(|t| {
+                            let spike = t == from+120;
+                            json!({"openTimeUnix":t,"open":"100","high":"120","low":"100","close":if t>=from+120 {"120"} else {"100"},"volume":"1","quoteTurnover":if spike {"10000"} else {"100"}})
+                        }).collect();
+                        Json(json!({"candles":bars,"nextCursorUnix":null}))
+                    }
+                }));
+            let md = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let market_url = format!("http://{}",md.local_addr().unwrap());
+            let md_server = tokio::spawn(async move { axum::serve(md,market).await.unwrap() });
             #[cfg(target_os = "linux")]
             let history = if std::env::var_os("AGGREGATION_GAPS_TEST_DATABASE_URL").is_some() {
                 use std::os::unix::fs::DirBuilderExt;
@@ -1160,6 +1196,11 @@ mod persistence_tests {
                 status.lines().find_map(|line| line.strip_prefix("VmHWM:")?.split_whitespace().next()?.parse::<u64>().ok())
             });
             let before = peak_kib();
+            let actual = crate::study_actual::start_actual_runtime(Arc::new(crate::replay::ReplayState {
+                pool:pool.clone(), auth:Arc::new(crate::auth::SessionAuth::new(&["fixture".into()])),
+                market_url, market_key:"fixture".into(), limits:Default::default(),
+            }),1).await.unwrap();
+            tokio::time::timeout(Duration::from_secs(3),reading.notified()).await.expect("automatic refresh did not read input");
             let started = std::time::Instant::now();
             #[cfg(target_os = "linux")]
             let mut history = if let Some((root, stop, listener, node, mut page, live)) = history {
@@ -1168,7 +1209,8 @@ mod persistence_tests {
                 Some((root, stop, listener, node, 0, 0, live, Vec::new()))
             } else { None };
             let rounds = 10;
-            for _ in 0..rounds {
+            let mut completed_at = None;
+            for round in 1..=rounds {
                 #[cfg(target_os = "linux")]
                 if let Some((_, _, _, _, _, _, Some((_, stream)), _)) = &mut history {
                     use tokio::io::AsyncWriteExt;
@@ -1184,7 +1226,7 @@ mod persistence_tests {
                 tokio::pin!(work);
                 let (a, b, short, played, analyzed) = loop {
                     if api_us.len() >= 1000 { break work.await; }
-                    let pending = probe();
+                    let pending = probe(false);
                     tokio::pin!(pending);
                     let (result, (http, sql)) = tokio::select! {
                         biased;
@@ -1204,6 +1246,15 @@ mod persistence_tests {
                 eprintln!("first_checkpoint_us rise={rise_us} fall={fall_us} short={short_us} counts={rise_count}/{fall_count}/1");
                 assert_eq!(played, *replay_ref);
                 assert_eq!(analyzed, analytics_ref);
+                if completed_at.is_none() {
+                    let row = setups_db::study_actual::get(&pool,"admin",study).await.unwrap().unwrap();
+                    assert_eq!(row["request_origin"],"automatic");
+                    if row["status"] == "completed" {
+                        assert_eq!(row["totals"]["total"],1);
+                        assert_eq!(row["observed_through_unix"],row["last_automatic_cutoff"]);
+                        completed_at = Some(round);
+                    } else { assert_eq!(row["status"],"running", "{:?}",row["error"]); }
+                }
                 #[cfg(target_os = "linux")]
                 if let Some((_, _, _, _, previous, concurrent, live, samples)) = &mut history {
                     if let Some((_, stream)) = live {
@@ -1216,6 +1267,11 @@ mod persistence_tests {
                 }
             }
             let seconds = started.elapsed().as_secs_f64();
+            actual.stop().await;
+            md_server.abort();
+            assert!(completed_at.is_some_and(|round| round < rounds));
+            eprintln!("automatic expectancy completed at round {completed_at:?}");
+            crate::resources::ComputeBudget::process().assert_compute_released();
             server.abort();
             #[cfg(target_os = "linux")]
             if let Some((root, stop, listener, mut node, releases, concurrent, live, mut samples)) = history {
