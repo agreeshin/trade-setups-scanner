@@ -93,7 +93,7 @@ fn params() -> AlgorithmParams {
     })
 }
 
-fn profile(now: i64) -> (Value, Value) {profile_with_gap(now,None)}
+pub fn profile(now: i64) -> (Value, Value) {profile_with_gap(now,None)}
 fn profile_with_gap(now:i64,gap:Option<i64>)->(Value,Value) {
     let params = params();
     let params = serde_json::to_value(params).unwrap();
@@ -1672,10 +1672,10 @@ pub async fn live_during_cold(acquire: setups_worker::live::TryLiveExtra) {
 }
 
 pub async fn compare_cold(acquire: setups_worker::live::TryLiveExtra) {
-    cold_runs(acquire, &[false,true,true,false,false,true], |_| ()).await;
+    cold_runs(acquire, &[false,true,true,false,false,true], |_, _| ()).await;
 }
 
-pub async fn cold_runs<T>(acquire: setups_worker::live::TryLiveExtra, modes: &[bool], mut reserve: impl FnMut(usize) -> T) -> Vec<usize> {
+pub async fn cold_runs<T>(acquire: setups_worker::live::TryLiveExtra, modes: &[bool], mut reserve: impl FnMut(usize, Arc<Mutex<Vec<i64>>>) -> T) -> Vec<usize> {
     let mut pairs = Vec::new();
     let now = chrono::Utc::now().timestamp().div_euclid(60)*60;
     let scope: Vec<_> = (4..20).map(|id| format!("EXTRA{id}USDT")).collect();
@@ -1698,7 +1698,7 @@ pub async fn cold_runs<T>(acquire: setups_worker::live::TryLiveExtra, modes: &[b
         let mut runtime=AdaptiveLiveRuntime::new(AdaptiveRuntimeLimits::default());
         if parallel { runtime=runtime.with_extra_workers(acquire); }
         let stopped=AtomicBool::new(false);
-        let reservation = reserve(run);
+        let reservation = reserve(run, market.reads.clone());
         let start=std::time::Instant::now();
         for _ in 0..16 {
             runtime.tick_at(&db.pool,&client,&stopped,now+5).await.unwrap();
