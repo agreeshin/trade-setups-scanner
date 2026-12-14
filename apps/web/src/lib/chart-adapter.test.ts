@@ -882,6 +882,36 @@ describe("indicators share the committed navigation plan but not candle failures
     expect(requests.filter((request) => request.instances[0]?.definitionId === "rsi-wilder").at(-1)?.scope.to).toBe(60_000);
     expect(layer.update.mock.calls.at(-1)![1]?.instances.some((entry) => entry.instance.definitionId === "rsi-wilder" && entry.values.length >= 4)).toBe(true);
   });
+  it.each([["15m", 900], ["1h", 3600]] as const)("keeps 15m triangles and their markers when panning %s back across loaded pages", async (tf, step) => {
+    const from = 36_000;
+    const setting = indicatorSetting("triangles");
+    if (setting.computation.definitionId !== "triangles") throw new Error("Expected triangles");
+    setting.computation.params.timeframes = ["15m"];
+    const requests = indicatorTransport(({ scope, instances }) => {
+      const response = chartIndicatorResponseFixture(scope, instances);
+      const result = response.instances[0]!;
+      const figure = result.triangles![0]!;
+      const crossing = { ...figure, id: "crossing", startAt: from - 900, endAt: from + 900, availableAt: from + 300, pole: null,
+        touches: figure.touches.map((touch) => ({ ...touch, at: from - 900 + touch.at - scope.from })) };
+      result.triangles = scope.from < from - 2 * step ? [] : [crossing, { ...figure, id: `triangle-${scope.from}` }];
+      return Promise.resolve(new Response(JSON.stringify(response)));
+    });
+    remount({ initialView: { from, to: from + 4 * step, priceRange: null } }, tf);
+    adapter.setIndicators([setting]); await tick(0);
+    const ids = () => layer.update.mock.calls.at(-1)![1]?.instances[0]?.triangles?.map((t) => t.id).sort();
+    const pan = async (left: number) => {
+      down(); engine.move({ from: left, to: left + 3 }); window.dispatchEvent(new MouseEvent("pointerup")); await tick(0);
+    };
+    expect(ids()).toEqual(["crossing", `triangle-${from}`]);
+    await pan(-2);
+    const merged = ["crossing", `triangle-${from - 2 * step}`, `triangle-${from}`];
+    expect(ids()).toEqual(merged);
+    await pan(-2); // Empty page before the two figures.
+    expect(ids()).toEqual(merged);
+    await pan(4);
+    expect(requests).toHaveLength(3);
+    expect(ids()).toEqual(merged);
+  });
   it("merges RSI-divergence zones across paged indicator windows", async () => {
     const requests = indicatorTransport(); remount({ initialView: { from: 60_000, to: 60_000 + 1100 * 60, priceRange: null } });
     adapter.setIndicators([indicatorSetting("rsi-divergence")]); await tick(0);

@@ -816,6 +816,11 @@ export class ChartAdapter {
               entry.imbalanceSegments = [...new Map([...(old.imbalanceSegments ?? []), ...(entry.imbalanceSegments ?? [])].map((segment) => [imbalanceSegmentKey(segment), segment])).values()]
                 .filter((segment) => segment.startAt < domain.to && (segment.endAt === null || segment.endAt > domain.from));
               if (entry.imbalanceSegments.length > MAX_INDICATOR_ITEMS) throw new Error("Слишком много объектов индикатора для текущего окна.");
+            } else if (instance.definitionId === "triangles") {
+              entry.triangles = [...new Map([...(old.triangles ?? []), ...(entry.triangles ?? [])].map((triangle) => [triangle.id, triangle])).values()]
+                .filter((triangle) => triangle.startAt < domain.to && triangle.endAt > domain.from);
+              const items = entry.triangles.reduce((count, triangle) => count + 1 + triangle.touches.length + (triangle.pole ? 1 : 0), 0);
+              if (items > MAX_INDICATOR_ITEMS) throw new Error("Слишком много объектов индикатора для текущего окна.");
             } else {
               entry.objects = [...new Map([...old.objects, ...entry.objects].map((ray) => [ray.id, ray])).values()].filter((ray) => ray.anchorAt < domain.to && (ray.endedAt === null || ray.endedAt > domain.from));
               if (entry.objects.length > 32768) throw new Error("Слишком много объектов индикатора для текущего окна.");
