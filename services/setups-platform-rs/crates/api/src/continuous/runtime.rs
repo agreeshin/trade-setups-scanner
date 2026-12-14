@@ -1210,6 +1210,7 @@ mod persistence_tests {
                     eprintln!("live signal us={samples:?}");
                 }
                 let status = tokio::time::timeout(Duration::from_secs(30), node.wait()).await;
+                crate::resources::ComputeBudget::process().assert_manual_released(false);
                 stop.cancel();
                 listener.await.unwrap();
                 std::fs::remove_dir_all(root).unwrap();

@@ -34,7 +34,7 @@ impl HostCapacity {
     }
 
     fn mem_available(text: &str) -> Option<u64> {
-        text.lines().find_map(|line| {
+        let available = text.lines().find_map(|line| {
             line.strip_prefix("MemAvailable:")?
                 .trim()
                 .strip_suffix("kB")?
@@ -42,7 +42,13 @@ impl HostCapacity {
                 .parse::<u64>()
                 .ok()?
                 .checked_mul(1024)
-        })
+        })?;
+        #[cfg(test)]
+        if let Some(cap) = std::env::var_os("MIXED_TEST_AVAILABLE_MIB") {
+            let mib = cap.to_str().unwrap().parse::<u64>().unwrap();
+            return Some(available.min(mib.checked_mul(1 << 20).unwrap()));
+        }
+        Some(available)
     }
 
     fn sample(threads: usize, history: u64, read: impl Fn(&Path) -> Option<String>) -> Self {
