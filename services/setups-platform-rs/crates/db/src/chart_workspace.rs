@@ -36,6 +36,8 @@ pub struct Workspace {
     pub zoom_timeframe: String,
     #[serde(default)]
     pub drawings_by_instrument: BTreeMap<String, Vec<Drawing>>,
+    #[serde(default)]
+    pub drawing_defaults: DrawingDefaults,
 }
 
 fn default_zoom_timeframe() -> String { "1m".into() }
@@ -46,12 +48,32 @@ pub struct Drawing {
     pub id: String,
     pub kind: DrawingKind,
     pub points: Vec<DrawingPoint>,
-    pub color: String,
+    #[serde(flatten)]
+    pub style: DrawingStyle,
 }
 
+pub type DrawingDefaults = BTreeMap<DrawingKind, DrawingStyle>;
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum DrawingKind { Horizontal, Trend, Ray, Rectangle }
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DrawingStyle {
+    pub color: String,
+    pub width: u8,
+    pub line_style: IndicatorLineStyle,
+    pub stop_color: String,
+    pub target_color: String,
+}
+
+impl DrawingStyle {
+    fn valid(&self) -> bool {
+        (1..=5).contains(&self.width) && [&self.color, &self.stop_color, &self.target_color]
+            .iter().all(|c| c.len() == 7 && valid_color(c))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum DrawingKind { Horizontal, HorizontalRay, Trend, ShortPosition, LongPosition, PriceRange, DateRange }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -63,14 +85,29 @@ fn validate_drawings(drawings: &[Drawing]) -> Result<(), Error> {
     }
     let mut ids = BTreeSet::new();
     for drawing in drawings {
-        let count = if drawing.kind == DrawingKind::Horizontal { 1 } else { 2 };
+        use DrawingKind::*;
+        let count = match drawing.kind {
+            Horizontal | HorizontalRay => 1,
+            ShortPosition | LongPosition => 3,
+            Trend | PriceRange | DateRange => 2,
+        };
         if drawing.id.is_empty() || drawing.id.len() > 128
             || !drawing.id.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.:-".contains(&b))
-            || !ids.insert(&drawing.id) || drawing.color.len() != 7 || !valid_color(&drawing.color)
+            || !ids.insert(&drawing.id) || !drawing.style.valid()
             || drawing.points.len() != count
             || drawing.points.iter().any(|p| !(0..=MAX_UNIX).contains(&p.time) || !p.price.is_finite())
         {
             return Err(Error::Invalid(INVALID_DRAWINGS));
+        }
+        if let [entry, target, stop] = drawing.points.as_slice() {
+            let ordered = if drawing.kind == LongPosition {
+                stop.price < entry.price && entry.price < target.price
+            } else {
+                target.price < entry.price && entry.price < stop.price
+            };
+            if !ordered || stop.time != entry.time || target.time <= entry.time {
+                return Err(Error::Invalid(INVALID_DRAWINGS));
+            }
         }
     }
     Ok(())
@@ -95,6 +132,7 @@ impl Default for Workspace {
             rsi_panel_ratio: DEFAULT_RSI_PANEL_RATIO,
             zoom_timeframe: default_zoom_timeframe(),
             drawings_by_instrument: BTreeMap::new(),
+            drawing_defaults: DrawingDefaults::new(),
         }
     }
 }
@@ -344,7 +382,7 @@ pub enum Operation {
     Indicators { indicators: Vec<Indicator> },
     RsiPanelRatio { rsi_panel_ratio: f64 },
     ZoomTimeframe { zoom_timeframe: String },
-    Drawings { instrument_id: i64, drawings: Vec<Drawing> },
+    Drawings { instrument_id: i64, drawings: Vec<Drawing>, defaults: DrawingDefaults },
 }
 
 impl<'de> Deserialize<'de> for Operation {
@@ -381,7 +419,12 @@ impl<'de> Deserialize<'de> for Operation {
         struct ZoomBody { zoom_timeframe: String }
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase", deny_unknown_fields)]
-        struct DrawingsBody { instrument_id: i64, drawings: Vec<Drawing> }
+        struct DrawingsBody {
+            instrument_id: i64,
+            drawings: Vec<Drawing>,
+            #[serde(default)]
+            defaults: DrawingDefaults,
+        }
 
         // Internally tagged enums use Serde's generic Content buffer, which
         // cannot decode fractional f64 fields with serde_json/arbitrary_precision.
@@ -397,7 +440,7 @@ impl<'de> Deserialize<'de> for Operation {
             }
             Some("drawings") => {
                 let body: DrawingsBody = serde_json::from_value(body).map_err(D::Error::custom)?;
-                Ok(Self::Drawings { instrument_id: body.instrument_id, drawings: body.drawings })
+                Ok(Self::Drawings { instrument_id: body.instrument_id, drawings: body.drawings, defaults: body.defaults })
             }
             Some("select") => {
                 let body: SelectBody = serde_json::from_value(body).map_err(D::Error::custom)?;
@@ -537,7 +580,10 @@ impl Patch {
             }
             Operation::Pins { pins } => validate_pins(pins),
             Operation::ZoomTimeframe { zoom_timeframe } => validate_zoom(zoom_timeframe),
-            Operation::Drawings { drawings, .. } => validate_drawings(drawings),
+            Operation::Drawings { drawings, defaults, .. } => {
+                if !defaults.values().all(DrawingStyle::valid) { return Err(Error::Invalid(INVALID_DRAWINGS)); }
+                validate_drawings(drawings)
+            }
             Operation::Indicators { indicators } => validate_indicators(indicators),
             Operation::RsiPanelRatio { rsi_panel_ratio } => validate_rsi_ratio(*rsi_panel_ratio),
             Operation::Select { .. } => Ok(()),
@@ -557,6 +603,7 @@ impl Workspace {
         validate_indicators(&self.indicators)?;
         validate_rsi_ratio(self.rsi_panel_ratio)?;
         validate_zoom(&self.zoom_timeframe)?;
+        if !self.drawing_defaults.values().all(DrawingStyle::valid) { return Err(Error::Invalid(INVALID_DRAWINGS)); }
         let mut total = 0;
         for (key, drawings) in &self.drawings_by_instrument {
             total += drawings.len();
@@ -584,13 +631,14 @@ impl Workspace {
             }
             Operation::Pins { pins } => self.pins = pins,
             Operation::ZoomTimeframe { zoom_timeframe } => self.zoom_timeframe = zoom_timeframe,
-            Operation::Drawings { instrument_id, drawings } => {
+            Operation::Drawings { instrument_id, drawings, defaults } => {
                 let key = instrument_id.to_string();
                 let others: usize = self.drawings_by_instrument.iter()
                     .filter(|(k, _)| **k != key).map(|(_, v)| v.len()).sum();
                 if others + drawings.len() > MAX_DRAWINGS {
                     return Err(Error::Invalid("chart_drawings_limit"));
                 }
+                self.drawing_defaults.extend(defaults);
                 if drawings.is_empty() {
                     self.drawings_by_instrument.remove(&key);
                 } else {
@@ -655,6 +703,8 @@ fn decode(row: PgRow) -> Result<Workspace, Error> {
         zoom_timeframe: row.try_get("zoom_timeframe")?,
         drawings_by_instrument: serde_json::from_value(row.try_get("drawings_by_instrument")?)
             .map_err(|_| Error::Database(DbError::Json("invalid stored chart drawings".into())))?,
+        drawing_defaults: serde_json::from_value(row.try_get("drawing_defaults")?)
+            .map_err(|_| Error::Database(DbError::Json("invalid stored drawing defaults".into())))?,
     };
     workspace
         .validate()
@@ -665,7 +715,7 @@ fn decode(row: PgRow) -> Result<Workspace, Error> {
 pub async fn get(pool: &PgPool, owner: &str) -> Result<Workspace, Error> {
     validate_owner(owner)?;
     sqlx::query(
-        "select revision,selected_instrument_id,pins,views,indicators,rsi_panel_ratio,zoom_timeframe,drawings_by_instrument from chart_workspaces where owner_id=$1",
+        "select revision,selected_instrument_id,pins,views,indicators,rsi_panel_ratio,zoom_timeframe,drawings_by_instrument,drawing_defaults from chart_workspaces where owner_id=$1",
     )
     .bind(owner)
     .fetch_optional(pool)
@@ -687,7 +737,7 @@ pub async fn patch(pool: &PgPool, owner: &str, patch: Patch) -> Result<Workspace
     .bind(owner)
     .execute(&mut *tx)
     .await?;
-    let row = sqlx::query("select revision,selected_instrument_id,pins,views,indicators,rsi_panel_ratio,zoom_timeframe,drawings_by_instrument from chart_workspaces where owner_id=$1 for update")
+    let row = sqlx::query("select revision,selected_instrument_id,pins,views,indicators,rsi_panel_ratio,zoom_timeframe,drawings_by_instrument,drawing_defaults from chart_workspaces where owner_id=$1 for update")
         .bind(owner).fetch_one(&mut *tx).await?;
     let mut workspace = decode(row)?;
     if workspace.revision != patch.revision {
@@ -695,7 +745,7 @@ pub async fn patch(pool: &PgPool, owner: &str, patch: Patch) -> Result<Workspace
     }
     workspace.apply(patch.operation)?;
     workspace.revision += 1;
-    sqlx::query("update chart_workspaces set revision=$2,selected_instrument_id=$3,pins=$4,views=$5,indicators=$6,rsi_panel_ratio=$7,zoom_timeframe=$8,drawings_by_instrument=$9 where owner_id=$1")
+    sqlx::query("update chart_workspaces set revision=$2,selected_instrument_id=$3,pins=$4,views=$5,indicators=$6,rsi_panel_ratio=$7,zoom_timeframe=$8,drawings_by_instrument=$9,drawing_defaults=$10 where owner_id=$1")
         .bind(owner)
         .bind(workspace.revision)
         .bind(workspace.selected_instrument_id)
@@ -705,6 +755,7 @@ pub async fn patch(pool: &PgPool, owner: &str, patch: Patch) -> Result<Workspace
         .bind(workspace.rsi_panel_ratio)
         .bind(&workspace.zoom_timeframe)
         .bind(sqlx::types::Json(&workspace.drawings_by_instrument))
+        .bind(sqlx::types::Json(&workspace.drawing_defaults))
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;
@@ -720,19 +771,32 @@ mod tests {
         use serde_json::json;
         let parse = |op| Patch::parse(json!({"revision": 0, "operation": op}));
         let point = json!({"time": MAX_UNIX, "price": -0.5});
-        let line = json!({"id":"a", "kind":"horizontal", "points":[point], "color":"#123AbC"});
+        let line = json!({"id":"a", "kind":"horizontal", "points":[point], "color":"#123AbC", "width":5,
+            "lineStyle":"dotted", "stopColor":"#ee1122", "targetColor":"#00aa11"});
         let draw = |id: i64, drawings| parse(json!({"kind":"drawings", "instrumentId":id, "drawings":drawings}));
         assert!(parse(json!({"kind":"zoomTimeframe", "zoomTimeframe":"3m"})).is_err());
         assert!(draw(0, json!([])).is_err());
         assert!(draw(1, json!([line,line])).is_err());
-        for kind in ["ray", "trend", "rectangle"] {
+        for kind in ["trend", "priceRange", "dateRange"] {
             let mut item = line.clone();
             item["kind"] = json!(kind);
             assert!(draw(1, json!([item])).is_err());
             item["points"] = json!([point, {"time":0,"price":3}]);
             assert!(draw(1, json!([item])).is_ok());
         }
+        for (kind, target, stop) in [("longPosition", 3, 1), ("shortPosition", 1, 3)] {
+            let mut item = line.clone();
+            item["kind"] = json!(kind);
+            item["points"] = json!([{"time":1,"price":2},{"time":2,"price":target},{"time":1,"price":stop}]);
+            assert!(draw(1, json!([item])).is_ok());
+            item["points"][2]["time"] = json!(2);
+            assert!(draw(1, json!([item])).is_err());
+            item["points"][2] = json!({"time":1,"price":target});
+            assert!(draw(1, json!([item])).is_err());
+        }
         for (field, value) in [("color", json!("#123")), ("id", json!("")), ("kind", json!("position")),
+            ("width",json!(0)), ("width",json!(6)), ("stopColor",json!("#123")), ("lineStyle",json!("other")),
+            ("extra",json!(1)), ("kind",json!("ray")), ("kind",json!("rectangle")),
             ("points", json!([{"time":1.5,"price":0}])), ("points", json!([{"time":MAX_UNIX+1,"price":0}]))] {
             let mut item = line.clone();
             item[field] = value;
@@ -748,7 +812,9 @@ mod tests {
         batch.push(line.clone());
         assert!(draw(1, json!(batch)).is_err());
         let before = workspace.clone();
-        assert!(matches!(workspace.apply(draw(6, json!([line])).unwrap().operation), Err(Error::Invalid("chart_drawings_limit"))));
+        let style = json!({"color":"#123456","width":1,"lineStyle":"solid","stopColor":"#112233","targetColor":"#445566"});
+        let overflow = parse(json!({"kind":"drawings","instrumentId":6,"drawings":[line],"defaults":{"trend":style}})).unwrap();
+        assert!(matches!(workspace.apply(overflow.operation), Err(Error::Invalid("chart_drawings_limit"))));
         assert_eq!(workspace, before);
         workspace.apply(draw(1, json!([])).unwrap().operation).unwrap();
         workspace.apply(draw(6, json!([line])).unwrap().operation).unwrap();

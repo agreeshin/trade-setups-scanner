@@ -15,8 +15,8 @@ import { MAX_CHART_INDICATORS, MAX_INDICATOR_ITEMS, computationKey, imbalanceSeg
 import { ChartLiveClient, MAX_LIVE_CANDLES, type ChartLiveCandle, type ChartLiveStatus, type ChartLiveTransport } from "./chart-live";
 import { ChartSavedPositionPrimitive, type ChartSavedPosition } from "./chart-saved-position";
 import { ChartSavedCausesPrimitive, type ChartSavedCause } from "./chart-saved-causes";
-import { ChartDrawingsPrimitive, type ChartDrawingDraft } from "./chart-drawings";
-import type { ChartDrawing, ChartViewport } from "./chart-workspace";
+import { ChartDrawingsPrimitive } from "./chart-drawings";
+import { defaultDrawingStyle, type ChartDrawing, type ChartDrawingDefaults, type ChartDrawingKind, type ChartViewport } from "./chart-workspace";
 
 export type { ChartView } from "./chart-navigation";
 export type ChartTool = "cursor" | "zoom" | "erase" | ChartDrawing["kind"];
@@ -115,9 +115,13 @@ export class ChartAdapter {
   private tool: ChartTool = "cursor";
   private drawings: ChartDrawing[] = [];
   private drawingAnchor: ChartDrawing["points"][number] | undefined;
+  private drawingDefaults: ChartDrawingDefaults = {};
+  private selectedDrawingId: string | null = null;
+  private drawingDrag: { id: string; index: number; before: ChartDrawing[] } | undefined;
   private onZoom: ((time: number, price: number, viewport: ChartViewport) => void) | undefined;
   private onDrawings: ((drawings: ChartDrawing[]) => void) | undefined;
   private onToolDone: (() => void) | undefined;
+  private onDrawingSelect: ((id: string | null) => void) | undefined;
   private readonly options: Omit<ChartAdapterOptions, "savedPosition" | "savedCauses">;
 
   constructor(
@@ -257,12 +261,14 @@ export class ChartAdapter {
   }
   setIndicatorRatio(ratio: number): void { this.indicatorRatio = ratio; this.indicatorRenderer?.setRatio(ratio); }
   setTools(tool: ChartTool, drawings: ChartDrawing[], onZoom: (time: number, price: number, viewport: ChartViewport) => void,
-    onDrawings: (drawings: ChartDrawing[]) => void, onDone: () => void): void {
+    onDrawings: (drawings: ChartDrawing[]) => void, onDone: () => void, defaults: ChartDrawingDefaults = {}, selectedId: string | null = null,
+    onSelect?: (id: string | null) => void): void {
     if (this.disposed) return;
     const changed = tool !== this.tool;
-    this.tool = tool; this.drawings = drawings.map((drawing) => ({ ...drawing, points: drawing.points.map((point) => ({ ...point })) }));
-    this.onZoom = onZoom; this.onDrawings = onDrawings; this.onToolDone = onDone;
-    this.drawingsRenderer.setDrawings(this.drawings);
+    this.tool = tool; this.drawingDefaults = structuredClone(defaults); this.selectedDrawingId = selectedId;
+    this.onZoom = onZoom; this.onDrawings = onDrawings; this.onToolDone = onDone; this.onDrawingSelect = onSelect;
+    if (!this.drawingDrag) { this.drawings = structuredClone(drawings); this.drawingsRenderer.setDrawings(this.drawings); }
+    this.drawingsRenderer.setSelected(selectedId);
     // Effects routinely refresh callbacks and server ACKs. Only a real tool change cancels an anchor.
     if (changed) { this.drawingAnchor = undefined; this.drawingsRenderer.setDraft(undefined); }
   }
@@ -453,11 +459,53 @@ export class ChartAdapter {
     const view = this.view ?? logicalToView(this.chart.timeScale().getVisibleLogicalRange() ?? { from: logical - 1, to: logical + 1 }, this.domain.from, this.timeframe);
     return { time, price, viewport: { from: Math.floor(view.from), to: Math.ceil(view.to), priceRange: { min: visible.from, max: visible.to } } };
   }
+  private makeDrawing(kind: ChartDrawingKind, first: ChartDrawing["points"][number], second = first, id = randomRequestId()): ChartDrawing {
+    const style = structuredClone(this.drawingDefaults[kind] ?? defaultDrawingStyle(kind));
+    let points = kind === "horizontal" || kind === "horizontalRay" ? [first] : [first, second];
+    if (kind === "shortPosition" || kind === "longPosition") {
+      const distance = Math.max(Math.abs(second.price - first.price), Math.max(Math.abs(first.price) * 1e-8, 1e-8));
+      const direction = kind === "shortPosition" ? -1 : 1;
+      points = [first, { time: Math.min(4_102_444_800, Math.max(first.time + 1, second.time)), price: first.price + direction * distance }, { time: first.time, price: first.price - direction * distance }];
+    }
+    return { id, kind, points, ...style };
+  }
+  private drawingHit(event: MouseEvent): { id: string; handle?: number } | undefined {
+    const bounds = this.host.getBoundingClientRect(); const hit = this.drawingsRenderer.hitTest(event.clientX - bounds.left, event.clientY - bounds.top);
+    if (!hit?.externalId?.startsWith("drawing:")) return;
+    const payload = hit.externalId.slice("drawing:".length); const marker = payload.lastIndexOf(":handle:");
+    if (marker < 0) return { id: payload };
+    const handle = Number(payload.slice(marker + ":handle:".length));
+    return Number.isSafeInteger(handle) ? { id: payload.slice(0, marker), handle } : { id: payload };
+  }
+  private selectDrawing(id: string | null): void {
+    this.selectedDrawingId = id; this.drawingsRenderer.setSelected(id); this.onDrawingSelect?.(id);
+  }
+  private publishDrawings(drawings: ChartDrawing[]): void {
+    this.drawings = structuredClone(drawings); this.drawingsRenderer.setDrawings(this.drawings); this.onDrawings?.(structuredClone(this.drawings));
+  }
+  private moveDrawingAnchor(drawing: ChartDrawing, index: number, point: ChartDrawing["points"][number]): ChartDrawing {
+    const next = structuredClone(drawing); const [oldEntry, oldTarget, oldStop] = next.points;
+    if ((next.kind === "shortPosition" || next.kind === "longPosition") && oldEntry && oldTarget && oldStop) {
+      const direction = next.kind === "shortPosition" ? -1 : 1;
+      if (index === 0) {
+        const targetDistance = Math.abs(oldTarget.price - oldEntry.price); const stopDistance = Math.abs(oldStop.price - oldEntry.price);
+        next.points[0] = point; next.points[1] = { time: Math.min(4_102_444_800, Math.max(point.time + 1, oldTarget.time)), price: point.price + direction * targetDistance }; next.points[2] = { time: point.time, price: point.price - direction * stopDistance };
+      } else if (index === 1) {
+        const distance = Math.max(Math.abs(point.price - oldEntry.price), Math.max(Math.abs(oldEntry.price) * 1e-8, 1e-8));
+        next.points[1] = { time: Math.min(4_102_444_800, Math.max(oldEntry.time + 1, point.time)), price: oldEntry.price + direction * distance };
+      } else if (index === 2) {
+        const distance = Math.max(Math.abs(point.price - oldEntry.price), Math.max(Math.abs(oldEntry.price) * 1e-8, 1e-8));
+        next.points[2] = { time: oldEntry.time, price: oldEntry.price - direction * distance };
+      }
+      return next;
+    }
+    if (index >= 0 && index < next.points.length) next.points[index] = point;
+    return next;
+  }
   private readonly toolPointerMove = (event: PointerEvent) => {
-    if (!this.drawingAnchor || this.tool === "cursor" || this.tool === "zoom" || this.tool === "erase" || this.tool === "horizontal") return;
+    if (!this.drawingAnchor || this.tool === "cursor" || this.tool === "zoom" || this.tool === "erase" || this.tool === "horizontal" || this.tool === "horizontalRay") return;
     const point = this.toolPoint(event); if (!point) return;
-    const draft: ChartDrawingDraft = { kind: this.tool, color: "#3b82f6", anchor: this.drawingAnchor, pointer: { time: point.time, price: point.price } };
-    this.drawingsRenderer.setDraft(draft);
+    this.drawingsRenderer.setDraft(this.makeDrawing(this.tool, this.drawingAnchor, { time: point.time, price: point.price }, "preview"));
   };
   private readonly pointerDown = (event: PointerEvent) => {
     if (event.button !== 0 || this.dragging || !this.canLoad()) return;
@@ -466,24 +514,32 @@ export class ChartAdapter {
       event.preventDefault(); event.stopPropagation();
       if (this.tool === "zoom") { this.onZoom?.(point.time, point.price, point.viewport); this.onToolDone?.(); return; }
       if (this.tool === "erase") {
-        const bounds = this.host.getBoundingClientRect(); const hit = this.drawingsRenderer.hitTest(event.clientX - bounds.left, event.clientY - bounds.top);
-        if (hit?.externalId?.startsWith("drawing:")) {
-          const id = hit.externalId.slice("drawing:".length); const next = this.drawings.filter((drawing) => drawing.id !== id);
-          if (next.length !== this.drawings.length) { this.drawings = next; this.drawingsRenderer.setDrawings(next); this.onDrawings?.(next.map((drawing) => ({ ...drawing, points: drawing.points.map((value) => ({ ...value })) }))); this.onToolDone?.(); }
+        const hit = this.drawingHit(event);
+        if (hit) {
+          const next = this.drawings.filter((drawing) => drawing.id !== hit.id);
+          if (next.length !== this.drawings.length) { this.publishDrawings(next); if (this.selectedDrawingId === hit.id) this.selectDrawing(null); this.onToolDone?.(); }
         }
         return;
       }
       const anchor = { time: point.time, price: point.price };
-      if (this.tool === "horizontal") {
-        const next = [...this.drawings, { id: randomRequestId(), kind: this.tool, points: [anchor], color: "#3b82f6" } satisfies ChartDrawing];
-        this.drawings = next; this.drawingsRenderer.setDrawings(next); this.onDrawings?.(next.map((drawing) => ({ ...drawing, points: drawing.points.map((value) => ({ ...value })) })));
-        this.onToolDone?.(); return;
+      if (this.tool === "horizontal" || this.tool === "horizontalRay") {
+        const drawing = this.makeDrawing(this.tool, anchor); this.publishDrawings([...this.drawings, drawing]); this.selectDrawing(drawing.id); this.onToolDone?.(); return;
       }
-      if (!this.drawingAnchor) { this.drawingAnchor = anchor; this.drawingsRenderer.setDraft({ kind: this.tool, color: "#3b82f6", anchor, pointer: anchor }); return; }
-      const next = [...this.drawings, { id: randomRequestId(), kind: this.tool, points: [this.drawingAnchor, anchor], color: "#3b82f6" } satisfies ChartDrawing];
-      this.drawingAnchor = undefined; this.drawingsRenderer.setDraft(undefined); this.drawings = next; this.drawingsRenderer.setDrawings(next);
-      this.onDrawings?.(next.map((drawing) => ({ ...drawing, points: drawing.points.map((value) => ({ ...value })) }))); this.onToolDone?.(); return;
+      if (!this.drawingAnchor) { this.drawingAnchor = anchor; this.drawingsRenderer.setDraft(this.makeDrawing(this.tool, anchor, anchor, "preview")); return; }
+      const drawing = this.makeDrawing(this.tool, this.drawingAnchor, anchor); this.drawingAnchor = undefined; this.drawingsRenderer.setDraft(undefined);
+      this.publishDrawings([...this.drawings, drawing]); this.selectDrawing(drawing.id); this.onToolDone?.(); return;
     }
+    const drawingHit = this.drawingHit(event);
+    if (drawingHit) {
+      event.preventDefault(); event.stopPropagation(); this.selectDrawing(drawingHit.id);
+      if (drawingHit.handle !== undefined) {
+        this.drawingDrag = { id: drawingHit.id, index: drawingHit.handle, before: structuredClone(this.drawings) };
+        this.dragging = true; this.pointerId = event.pointerId; this.wheelPending = false; this.clearTimer();
+        if (Number.isInteger(event.pointerId) && this.host.setPointerCapture) this.host.setPointerCapture(event.pointerId);
+      }
+      return;
+    }
+    if (this.selectedDrawingId !== null) this.selectDrawing(null);
     const region = this.indicatorRenderer?.region(event.clientY);
     if (region === "blocked-resize" || (this.overPriceAxis(event) && region && region !== "price" && region !== "resize")) { event.preventDefault(); event.stopPropagation(); return; }
     this.indicatorController?.abort();
@@ -511,6 +567,12 @@ export class ChartAdapter {
     }
   };
   private readonly pointerMove = (event: PointerEvent) => {
+    if (this.drawingDrag && this.dragging && this.canLoad() && (this.pointerId === undefined || event.pointerId === this.pointerId)) {
+      const point = this.toolPoint(event); if (!point) return;
+      const index = this.drawings.findIndex((drawing) => drawing.id === this.drawingDrag!.id); if (index < 0) return;
+      const next = structuredClone(this.drawings); next[index] = this.moveDrawingAnchor(next[index]!, this.drawingDrag.index, { time: point.time, price: point.price });
+      this.drawings = next; this.drawingsRenderer.setDrawings(next); event.preventDefault(); event.stopPropagation(); return;
+    }
     if (!this.dragging || !this.priceStart || !this.canLoad() || (this.pointerId !== undefined && event.pointerId !== this.pointerId)) return;
     const delta = event.clientY - this.priceStart.y;
     if (this.priceGesture) { event.preventDefault(); event.stopPropagation(); }
@@ -526,6 +588,9 @@ export class ChartAdapter {
   }
   private readonly pointerUp = (event: PointerEvent) => {
     if (!this.dragging || (this.pointerId !== undefined && event.pointerId !== this.pointerId)) return;
+    if (this.drawingDrag) {
+      this.drawingDrag = undefined; this.dragging = false; this.releasePointer(); this.onDrawings?.(structuredClone(this.drawings)); return;
+    }
     if (this.indicatorResize) {
       this.indicatorResize = false; this.dragging = false; this.releasePointer();
       this.indicatorRenderer?.finishResize(); return; // Divider is not a time/view gesture.
@@ -546,6 +611,9 @@ export class ChartAdapter {
   };
   private cancelGesture(): void {
     if (!this.dragging) return;
+    if (this.drawingDrag) {
+      this.drawings = this.drawingDrag.before; this.drawingsRenderer.setDrawings(this.drawings); this.drawingDrag = undefined; this.dragging = false; this.releasePointer(); return;
+    }
     if (this.indicatorResize) {
       this.indicatorResize = false; this.dragging = false; this.releasePointer(); this.indicatorRenderer?.cancelResize(); return;
     }
@@ -562,10 +630,10 @@ export class ChartAdapter {
     // A normal release also emits lostpointercapture, after pointerUp committed its plan.
     if (event.type === "lostpointercapture" && !this.dragging) return;
     if ("pointerId" in event && this.pointerId !== undefined && event.pointerId !== this.pointerId) return;
-    const wasResize = this.indicatorResize;
+    const wasResize = this.indicatorResize; const wasDrawing = this.drawingDrag !== undefined;
     this.clearTimer(); this.wheelPending = false; this.cancelGesture();
     // Resume the previously committed target, not the cancelled drag's intermediate window.
-    if (this.canLoad() && !wasResize) this.schedule(0, false);
+    if (this.canLoad() && !wasResize && !wasDrawing) this.schedule(0, false);
   };
   private readonly wheel = (event: WheelEvent) => {
     if (!this.canLoad() || this.dragging || this.overPriceAxis(event) || event.deltaY === 0) return;

@@ -8,7 +8,7 @@ import type { ChartLiveCandle, ChartLiveEvent, ChartLiveTransport } from "./char
 import { ChartSavedCausesPrimitive, type ChartSavedCause } from "./chart-saved-causes";
 import { applyInterfaceSettings, DEFAULT_INTERFACE_SETTINGS } from "./datetime-format";
 import { ChartDrawingsPrimitive } from "./chart-drawings";
-import type { ChartDrawing } from "./chart-workspace";
+import { defaultDrawingStyle, type ChartDrawing } from "./chart-workspace";
 
 const layer = vi.hoisted(() => ({ update: vi.fn<(settings: readonly ChartIndicator[], response: IndicatorResponse | undefined) => void>(), dispose: vi.fn(), finishResize: vi.fn(), hasRsi: false }));
 vi.mock("./chart-indicator-renderer", () => ({ ChartIndicatorRenderer: class {
@@ -542,40 +542,74 @@ describe("one-shot drawing and zoom tools", () => {
     expect(done).toHaveBeenCalledOnce(); expect(reads).toHaveLength(1);
   });
 
-  it("keeps the first anchor across callback rerenders, previews and commits two-point geometry once", async () => {
+  it("keeps the first anchor across callback rerenders, previews and commits inherited style once", async () => {
     await tick(0); const saved = vi.fn<(drawings: ChartDrawing[]) => void>(); const done = vi.fn();
-    adapter.setTools("trend", [], vi.fn(), saved, done);
+    const selected = vi.fn(); const defaults = { trend: { ...defaultDrawingStyle("trend"), color: "#123456", width: 4 as const, lineStyle: "dashed" as const } };
+    adapter.setTools("trend", [], vi.fn(), saved, done, defaults, null, selected);
     host.dispatchEvent(pointer("pointerdown", 7, 100, 25));
     const primitive = engine.candles.attachPrimitive.mock.calls.map(([value]) => value).find((value) => value instanceof ChartDrawingsPrimitive);
     if (!(primitive instanceof ChartDrawingsPrimitive)) throw new Error("drawings primitive not attached");
-    const state = primitive as unknown as { draft: { anchor: { time: number; price: number }; pointer: { time: number; price: number } } | undefined };
-    expect(state.draft?.anchor.price).toBe(25);
+    const state = primitive as unknown as { draft: ChartDrawing | undefined };
+    expect(state.draft?.points[0]?.price).toBe(25);
     // The page effect refreshes all callbacks after every workspace render.
-    adapter.setTools("trend", [], vi.fn(), saved, done);
-    host.dispatchEvent(pointer("pointermove", 7, 300, 40)); expect(state.draft?.pointer.price).toBe(40);
+    adapter.setTools("trend", [], vi.fn(), saved, done, defaults, null, selected);
+    host.dispatchEvent(pointer("pointermove", 7, 300, 40)); expect(state.draft?.points[1]?.price).toBe(40);
     host.dispatchEvent(pointer("pointerdown", 7, 300, 40));
     expect(saved).toHaveBeenCalledOnce(); expect(saved.mock.calls[0]![0]).toHaveLength(1);
-    expect(saved.mock.calls[0]![0][0]).toMatchObject({ kind: "trend", color: "#3b82f6", points: [{ price: 25 }, { price: 40 }] });
+    expect(saved.mock.calls[0]![0][0]).toMatchObject({ kind: "trend", color: "#123456", width: 4, lineStyle: "dashed", stopColor: "#ef5350", targetColor: "#26a69a", points: [{ price: 25 }, { price: 40 }] });
     expect(saved.mock.calls[0]![0][0]!.points.every((point) => Number.isSafeInteger(point.time))).toBe(true);
-    expect(state.draft).toBeUndefined(); expect(done).toHaveBeenCalledOnce(); expect(reads).toHaveLength(1);
+    expect(selected).toHaveBeenCalledWith(saved.mock.calls[0]![0][0]!.id); expect(state.draft).toBeUndefined(); expect(done).toHaveBeenCalledOnce(); expect(reads).toHaveLength(1);
   });
 
-  it("creates a one-point level and erases only the hit figure", async () => {
+  it("creates both one-point tools and erases only the hit figure", async () => {
     await tick(0); const saved = vi.fn<(drawings: ChartDrawing[]) => void>(); const done = vi.fn();
     adapter.setTools("horizontal", [], vi.fn(), saved, done); host.dispatchEvent(pointer("pointerdown", 7, 200, 50));
-    const level = saved.mock.calls[0]![0][0]!; expect(level).toMatchObject({ kind: "horizontal", color: "#3b82f6", points: [{ price: 50 }] }); expect(level.points).toHaveLength(1);
+    const level = saved.mock.calls[0]![0][0]!; expect(level).toMatchObject({ kind: "horizontal", color: "#2962ff", points: [{ price: 50 }] }); expect(level.points).toHaveLength(1);
+    saved.mockClear(); adapter.setTools("horizontalRay", [level], vi.fn(), saved, done); host.dispatchEvent(pointer("pointerdown", 8, 300, 75));
+    const right = saved.mock.calls[0]![0][1]!; expect(right).toMatchObject({ kind: "horizontalRay", points: [{ price: 75 }] }); expect(right.points).toHaveLength(1);
     saved.mockClear(); done.mockClear();
-    const untouched: ChartDrawing = { id: "other", kind: "horizontal", points: [{ time: level.points[0]!.time, price: 75 }], color: "#abcdef" };
-    adapter.setTools("erase", [level, untouched], vi.fn(), saved, done); host.dispatchEvent(pointer("pointerdown", 8, 200, 50));
-    expect(saved).toHaveBeenCalledWith([untouched]); expect(done).toHaveBeenCalledOnce();
+    adapter.setTools("erase", [level, right], vi.fn(), saved, done); host.dispatchEvent(pointer("pointerdown", 9, 200, 50));
+    expect(saved).toHaveBeenCalledWith([right]); expect(done).toHaveBeenCalledOnce();
     saved.mockClear(); done.mockClear(); host.dispatchEvent(pointer("pointerdown", 9, 200, 120));
     expect(saved).not.toHaveBeenCalled(); expect(done).not.toHaveBeenCalled();
   });
 
+  it("normalizes two-click long and short positions even when price and time move opposite", async () => {
+    await tick(0); const saved = vi.fn<(drawings: ChartDrawing[]) => void>();
+    adapter.setTools("shortPosition", [], vi.fn(), saved, vi.fn()); host.dispatchEvent(pointer("pointerdown", 1, 300, 50)); host.dispatchEvent(pointer("pointerdown", 2, 100, 70));
+    const short = saved.mock.calls[0]![0][0]!; expect(short.points).toHaveLength(3);
+    expect(short.points[1]!.time).toBeGreaterThan(short.points[0]!.time); expect(short.points[1]!.price).toBeLessThan(short.points[0]!.price); expect(short.points[2]!.price).toBeGreaterThan(short.points[0]!.price); expect(short.points[2]!.time).toBe(short.points[0]!.time);
+    saved.mockClear(); adapter.setTools("longPosition", [], vi.fn(), saved, vi.fn()); host.dispatchEvent(pointer("pointerdown", 3, 300, 50)); host.dispatchEvent(pointer("pointerdown", 4, 100, 30));
+    const long = saved.mock.calls[0]![0][0]!; expect(long.points[1]!.time).toBeGreaterThan(long.points[0]!.time); expect(long.points[1]!.price).toBeGreaterThan(long.points[0]!.price); expect(long.points[2]!.price).toBeLessThan(long.points[0]!.price);
+  });
+
+  it("selects a body without starting pan and persists only a completed selected-handle drag", async () => {
+    await tick(0); const saved = vi.fn<(drawings: ChartDrawing[]) => void>();
+    adapter.setTools("trend", [], vi.fn(), saved, vi.fn()); host.dispatchEvent(pointer("pointerdown", 1, 100, 25)); host.dispatchEvent(pointer("pointerdown", 2, 300, 45));
+    const trend = saved.mock.calls[0]![0][0]!; const selected = vi.fn(); saved.mockClear();
+    adapter.setTools("cursor", [trend], vi.fn(), saved, vi.fn(), {}, null, selected);
+    expect(host.dispatchEvent(pointer("pointerdown", 3, 200, 35))).toBe(false); expect(selected).toHaveBeenCalledWith(trend.id);
+    window.dispatchEvent(pointer("pointerup", 3)); expect(saved).not.toHaveBeenCalled();
+    adapter.setTools("cursor", [trend], vi.fn(), saved, vi.fn(), {}, trend.id, selected);
+    host.dispatchEvent(pointer("pointerdown", 4, 100, 25)); window.dispatchEvent(pointer("pointermove", 4, 150, 30)); expect(saved).not.toHaveBeenCalled();
+    window.dispatchEvent(pointer("pointerup", 4, 150, 30)); expect(saved).toHaveBeenCalledOnce(); expect(saved.mock.calls[0]![0][0]!.points[0]!.price).toBe(30);
+    const empty = host.dispatchEvent(pointer("pointerdown", 5, 700, 300)); expect(empty).toBe(true); expect(selected).toHaveBeenLastCalledWith(null);
+  });
+
+  it("keeps position target and stop independent and on their valid sides while dragging", async () => {
+    await tick(0); const style = defaultDrawingStyle("longPosition");
+    const position: ChartDrawing = { id: "position", kind: "longPosition", points: [{ time: 60_000, price: 50 }, { time: 60_300, price: 70 }, { time: 60_000, price: 40 }], ...style };
+    const saved = vi.fn<(drawings: ChartDrawing[]) => void>(); adapter.setTools("cursor", [position], vi.fn(), saved, vi.fn(), {}, position.id);
+    const primitive = engine.candles.attachPrimitive.mock.calls.map(([value]) => value).find((value) => value instanceof ChartDrawingsPrimitive) as ChartDrawingsPrimitive;
+    const geometry = (primitive as unknown as { coordinates: () => { points: { x: number; y: number }[] }[] }).coordinates()[0]!.points;
+    host.dispatchEvent(pointer("pointerdown", 1, geometry[1]!.x, geometry[1]!.y)); window.dispatchEvent(pointer("pointermove", 1, geometry[1]!.x + 20, 20)); window.dispatchEvent(pointer("pointerup", 1));
+    const moved = saved.mock.calls[0]![0][0]!; expect(moved.points[1]!.price).toBeGreaterThan(moved.points[0]!.price); expect(moved.points[2]).toEqual(position.points[2]);
+  });
+
   it("cancels an unfinished anchor only when the tool actually changes", async () => {
     await tick(0); const saved = vi.fn();
-    adapter.setTools("rectangle", [], vi.fn(), saved, vi.fn()); host.dispatchEvent(pointer("pointerdown", 7, 100, 25));
-    adapter.setTools("cursor", [], vi.fn(), saved, vi.fn()); adapter.setTools("rectangle", [], vi.fn(), saved, vi.fn());
+    adapter.setTools("dateRange", [], vi.fn(), saved, vi.fn()); host.dispatchEvent(pointer("pointerdown", 7, 100, 25));
+    adapter.setTools("cursor", [], vi.fn(), saved, vi.fn()); adapter.setTools("dateRange", [], vi.fn(), saved, vi.fn());
     host.dispatchEvent(pointer("pointerdown", 8, 300, 40)); expect(saved).not.toHaveBeenCalled();
   });
 });

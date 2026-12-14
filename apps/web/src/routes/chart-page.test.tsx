@@ -7,7 +7,7 @@ import { RouteActiveContext } from "./route-active";
 import { chartSetupContextFixture } from "../../test/chart-setup-context-fixture";
 import type { ChartAdapter, ChartAdapterOptions, ChartStatus } from "../lib/chart-adapter";
 import type { ChartIndicator } from "../lib/chart-indicators";
-import { DEFAULT_RSI_PANEL_RATIO, MAX_WORKSPACE_RESPONSE_BYTES, type ChartWorkspace, type ChartWorkspaceOperation } from "../lib/chart-workspace";
+import { DEFAULT_RSI_PANEL_RATIO, MAX_WORKSPACE_RESPONSE_BYTES, defaultDrawingStyle, type ChartWorkspace, type ChartWorkspaceOperation } from "../lib/chart-workspace";
 import { SetupTable } from "./setup-table";
 import { bucketAt } from "../lib/chart-api";
 import { setupChartNavigation } from "../lib/chart-setup-context";
@@ -67,7 +67,7 @@ const acceptedWorkspace = (revision = 8): ChartWorkspace => ({ ...workspace, rev
 const personalReadSettled = () => waitFor(() => expect(screen.queryByRole("status", { name: "Чтение личных индикаторов" })).toBeNull());
 
 it("centers the magnifier even on the current timeframe and restores cursor without losing drawings", async () => {
-  const drawings = [{ id: "level1", kind: "horizontal" as const, color: "#123456", points: [{ time: 1796028123, price: 99 }] }];
+  const drawings = [{ ...defaultDrawingStyle("horizontal"), id: "level1", kind: "horizontal" as const, color: "#123456", points: [{ time: 1796028123, price: 99 }] }];
   const server = { ...workspace, drawingsByInstrument: { 1: drawings } };
   workspaceResponse = (init) => {
     if (init?.method !== "PATCH") return json(server);
@@ -78,11 +78,13 @@ it("centers the magnifier even on the current timeframe and restores cursor with
   mount("/chart"); await screen.findByRole("img", { name: /BTCUSDT/ });
   const item = engine.instances.at(-1)!;
   expect(screen.getByLabelText("Таймфрейм лупы")).toHaveValue("1m");
-  fireEvent.click(screen.getByRole("button", { name: "Луч" }));
-  expect(item.tools?.[0]).toBe("ray");
+  fireEvent.click(screen.getByRole("button", { name: "Линии" }));
+  fireEvent.click(screen.getByRole("button", { name: "Горизонтальный луч" }));
+  expect(item.tools?.[0]).toBe("horizontalRay");
   fireEvent.keyDown(window, { key: "Escape" });
   expect(item.tools?.[0]).toBe("cursor");
-  fireEvent.click(screen.getByRole("button", { name: "Трендовая линия" }));
+  fireEvent.click(screen.getByRole("button", { name: "Линии" }));
+  fireEvent.click(screen.getByRole("button", { name: "Отрезок" }));
   fireEvent.click(screen.getByRole("button", { name: "Лупа" }));
   expect(item.tools?.[0]).toBe("zoom"); expect(mutations()).toHaveLength(0);
   act(() => { item.tools![2](1796028123, 104, { from: 1796028000, to: 1796040000, priceRange: { min: 90, max: 110 } }); item.tools![4](); });
@@ -110,8 +112,9 @@ it("persists the separate zoom target and completed drawings only for the curren
   await waitFor(() => expect(server.zoomTimeframe).toBe("5m"));
   expect(screen.getByLabelText("Таймфрейм")).toHaveValue("1m");
   const item = engine.instances.at(-1)!;
-  const drawings = [{ id: "line1", kind: "trend" as const, color: "#abcdef", points: [{ time: 1796028123, price: 90 }, { time: 1796028200, price: 93 }] }];
-  fireEvent.click(screen.getByRole("button", { name: "Трендовая линия" }));
+  const drawings = [{ ...defaultDrawingStyle("trend"), id: "line1", kind: "trend" as const, color: "#abcdef", points: [{ time: 1796028123, price: 90 }, { time: 1796028200, price: 93 }] }];
+  fireEvent.click(screen.getByRole("button", { name: "Линии" }));
+  fireEvent.click(screen.getByRole("button", { name: "Отрезок" }));
   act(() => { item.tools![3](drawings); item.tools![4](); });
   await waitFor(() => expect(server.drawingsByInstrument).toEqual({ 1: drawings }));
   expect(engine.instances).toHaveLength(1);
@@ -120,6 +123,57 @@ it("persists the separate zoom target and completed drawings only for the curren
   await waitFor(() => expect(server.views[1]?.timeframe).toBe("5m"));
   expect(engine.instances.at(-1)?.tools?.[1]).toEqual(drawings);
   expect(server.views[1]).toEqual({ timeframe: "5m", from: 1795998273, to: 1796058273, priceRange: { min: 94, max: 114 } });
+});
+
+it("offers only seven drawing tools in three groups, each mutually exclusive with zoom", async () => {
+  mount("/chart"); await screen.findByRole("img", { name: /BTCUSDT/ });
+  for (const [group, tools] of [
+    ["Линии", [["Отрезок", "trend"], ["Горизонтальная линия", "horizontal"], ["Горизонтальный луч", "horizontalRay"]]],
+    ["Позиции", [["Short Position", "shortPosition"], ["Long Position", "longPosition"]]],
+    ["Измерения", [["Price Range", "priceRange"], ["Date Range", "dateRange"]]],
+  ] as const) {
+    for (const [name, kind] of tools) {
+      fireEvent.click(screen.getByRole("button", { name: "Лупа" }));
+      fireEvent.click(screen.getByRole("button", { name: group }));
+      expect(screen.getByRole("dialog", { name: group }).querySelectorAll("button")).toHaveLength(tools.length);
+      fireEvent.click(screen.getByRole("button", { name }));
+      expect(engine.instances.at(-1)?.tools?.[0]).toBe(kind);
+      expect(screen.getByRole("button", { name: "Лупа" })).toHaveAttribute("aria-pressed", "false");
+    }
+  }
+  expect(mutations()).toHaveLength(0);
+});
+
+it("updates only the selected drawing and its kind defaults; selection and deletion do not replace defaults", async () => {
+  const initial = defaultDrawingStyle("horizontal");
+  const drawings = [90, 100].map((price) => ({ ...initial, id: `level${price}`, kind: "horizontal" as const, points: [{ time: 1796028123, price }] }));
+  let server: ChartWorkspace = { ...workspace, drawingsByInstrument: { 1: drawings }, drawingDefaults: { trend: defaultDrawingStyle("trend") } };
+  workspaceResponse = (init) => {
+    if (init?.method === "PATCH") {
+      const { operation } = JSON.parse(init.body as string) as { operation: ChartWorkspaceOperation };
+      if (operation.kind !== "drawings") throw new Error("Unexpected operation");
+      server = { ...server, revision: server.revision + 1, drawingsByInstrument: { 1: operation.drawings }, drawingDefaults: { ...server.drawingDefaults, ...operation.defaults } };
+    }
+    return json(server);
+  };
+  mount("/chart"); await screen.findByRole("img", { name: /BTCUSDT/ });
+  const item = engine.instances.at(-1)!;
+  act(() => { item.tools![7]!("level100"); });
+  expect(screen.queryByLabelText("Цвет зоны цели")).toBeNull();
+  expect(mutations()).toHaveLength(0);
+  fireEvent.change(screen.getByLabelText("Цвет линии"), { target: { value: "#ca1234" } });
+  fireEvent.change(screen.getByLabelText("Толщина линии"), { target: { value: "5" } });
+  fireEvent.change(screen.getByLabelText("Тип линии"), { target: { value: "dotted" } });
+  const style = { ...initial, color: "#ca1234", width: 5, lineStyle: "dotted" };
+  await waitFor(() => expect(server.drawingDefaults).toEqual({ trend: defaultDrawingStyle("trend"), horizontal: style }));
+  expect(server.drawingsByInstrument?.[1]).toEqual([drawings[0], { ...drawings[1], ...style }]);
+  const count = mutations().length;
+  act(() => { item.tools![7]!("level90"); });
+  expect(screen.getByLabelText("Цвет линии")).toHaveValue(initial.color);
+  expect(item.tools![5]?.horizontal).toEqual(style); expect(mutations()).toHaveLength(count);
+  fireEvent.click(screen.getByRole("button", { name: "Удалить выбранную фигуру" }));
+  await waitFor(() => expect(server.drawingsByInstrument?.[1]).toEqual([{ ...drawings[1], ...style }]));
+  expect(server.drawingDefaults?.horizontal).toEqual(style); expect(screen.queryByLabelText("Стиль фигуры")).toBeNull();
 });
 
 it.each(["/chart?setupId=41", `/chart${directSearch()}`])("does not bind editing tools to context %s", async (url) => {
