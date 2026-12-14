@@ -11,6 +11,7 @@ playwright-report/
 test-results/
 
 # Local runtime and test configuration.
+/.triangles/
 .secrets/
 infra/prod/secrets/
 infra/telegram-relay/secrets/

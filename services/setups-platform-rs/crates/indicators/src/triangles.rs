@@ -1,0 +1,735 @@
+use crate::{Error, Fixed, Identity, Timeframe, atr::AtrState, checkpoint, resistance::bucket};
+use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub struct TriangleParams {
+    pub timeframes: Vec<String>,
+    pub bullish: bool,
+    pub bearish: bool,
+    pub bullish_ascending: bool,
+    pub bullish_descending: bool,
+    pub bullish_symmetrical: bool,
+    pub bearish_ascending: bool,
+    pub bearish_descending: bool,
+    pub bearish_symmetrical: bool,
+    pub require_pole: bool,
+    pub min_pole_ratio: f64,
+    pub max_pole_bars: usize,
+    pub atr_period: u32,
+    pub left_bars: usize,
+    pub right_bars: usize,
+    pub min_wave_atr: f64,
+    pub min_bars: usize,
+    pub max_bars: usize,
+    pub min_height_atr: f64,
+    pub touch_atr: f64,
+    pub min_touches: usize,
+    pub min_compression_pct: f64,
+    pub flat_pct: f64,
+    pub min_inside_pct: f64,
+    pub gap_left_minutes: u32,
+    pub gap_right_minutes: u32,
+    pub breakout_atr: f64,
+    pub breakout_bars: usize,
+    pub require_volume_fade: bool,
+    pub require_volume_spike: bool,
+    pub volume_multiplier: f64,
+}
+impl Default for TriangleParams {
+    fn default() -> Self {
+        Self {
+            timeframes: ["5m", "15m", "30m", "1h", "4h"].map(str::to_owned).to_vec(),
+            bullish: true,
+            bearish: true,
+            bullish_ascending: true,
+            bullish_descending: true,
+            bullish_symmetrical: true,
+            bearish_ascending: true,
+            bearish_descending: true,
+            bearish_symmetrical: true,
+            require_pole: false,
+            min_pole_ratio: 1.5,
+            max_pole_bars: 30,
+            atr_period: 14,
+            left_bars: 2,
+            right_bars: 2,
+            min_wave_atr: 0.7,
+            min_bars: 8,
+            max_bars: 180,
+            min_height_atr: 1.5,
+            touch_atr: 0.2,
+            min_touches: 5,
+            min_compression_pct: 25.,
+            flat_pct: 10.,
+            min_inside_pct: 90.,
+            gap_left_minutes: 60,
+            gap_right_minutes: 60,
+            breakout_atr: 0.2,
+            breakout_bars: 1,
+            require_volume_fade: false,
+            require_volume_spike: false,
+            volume_multiplier: 1.5,
+        }
+    }
+}
+fn timeframe(tf: &str) -> Result<Timeframe, Error> {
+    let seconds = match tf {
+        "1m" => 60,
+        "2m" => 120,
+        "5m" => 300,
+        "10m" => 600,
+        "15m" => 900,
+        "30m" => 1800,
+        "1h" => 3600,
+        "2h" => 7200,
+        "4h" => 14400,
+        "1d" => 86400,
+        "1w" => return Ok(Timeframe::MONDAY_WEEK),
+        "1M" => return Ok(Timeframe::UtcCalendarMonth),
+        _ => return Err(Error::InvalidParams),
+    };
+    Ok(Timeframe::Fixed {
+        seconds,
+        alignment_offset_seconds: 0,
+    })
+}
+impl TriangleParams {
+    /// Internally tagged serde enums buffer arbitrary-precision JSON decimals
+    /// as maps. Reconstitute numbers before decoding the typed parameter set.
+    pub fn from_tagged<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        serde_json::from_value(serde_json::Value::deserialize(d)?).map_err(serde::de::Error::custom)
+    }
+    pub fn validate(&self) -> Result<(), Error> {
+        if !(1..=12).contains(&self.timeframes.len())
+            || self
+                .timeframes
+                .iter()
+                .enumerate()
+                .any(|(i, t)| timeframe(t).is_err() || self.timeframes[..i].contains(t))
+            || !(1..=crate::MAX_WINDOW).contains(&self.atr_period)
+            || !(1..=2048).contains(&self.max_bars)
+            || !(1..=self.max_bars).contains(&self.min_bars)
+            || !(4..=512).contains(&self.min_touches)
+            || !(1..=2048).contains(&self.max_pole_bars)
+            || !(1..=2048).contains(&self.breakout_bars)
+            || [self.left_bars, self.right_bars]
+                .iter()
+                .any(|x| !(1..=256).contains(x))
+            || [
+                self.min_pole_ratio,
+                self.min_wave_atr,
+                self.min_height_atr,
+                self.touch_atr,
+                self.breakout_atr,
+                self.volume_multiplier,
+            ]
+            .iter()
+            .any(|x| !(0.0..=10000.).contains(x))
+            || [self.min_compression_pct, self.flat_pct, self.min_inside_pct]
+                .iter()
+                .any(|x| !(0.0..=100.).contains(x))
+        {
+            return Err(Error::InvalidParams);
+        }
+        Ok(())
+    }
+    fn allowed(&self, k: TriangleKind, d: TriangleDirection) -> bool {
+        let up = self.bullish
+            && match k {
+                Ascending => self.bullish_ascending,
+                Descending => self.bullish_descending,
+                Symmetrical => self.bullish_symmetrical,
+            };
+        let down = self.bearish
+            && match k {
+                Ascending => self.bearish_ascending,
+                Descending => self.bearish_descending,
+                Symmetrical => self.bearish_symmetrical,
+            };
+        match d {
+            Bullish => up,
+            Bearish => down,
+            Neutral => up || down,
+        }
+    }
+}
+
+macro_rules! variants {($name:ident,$($v:ident),+) => {
+    #[derive(Debug,Clone,Copy,PartialEq,Eq,Serialize,Deserialize)]
+    #[serde(rename_all="camelCase")]
+    pub enum $name {$($v),+}
+    use $name::*;
+}}
+variants!(TriangleKind, Ascending, Descending, Symmetrical);
+variants!(TriangleDirection, Bullish, Bearish, Neutral);
+variants!(
+    TriangleState,
+    Active,
+    BreakoutUp,
+    BreakoutDown,
+    Invalidated,
+    Expired
+);
+variants!(TriangleSide, Upper, Lower);
+
+#[derive(Debug, Copy, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TriangleBar {
+    pub open_at: i64,
+    pub high: Fixed,
+    pub low: Fixed,
+    pub close: Fixed,
+    pub volume: Fixed,
+}
+#[derive(Debug, Copy, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TriangleTouch {
+    pub at: i64,
+    pub price: Fixed,
+    pub side: TriangleSide,
+}
+#[derive(Debug, Copy, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TrianglePole {
+    pub start_at: i64,
+    pub end_at: i64,
+    pub start_price: Fixed,
+    pub end_price: Fixed,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Triangle {
+    pub id: String,
+    pub timeframe: String,
+    pub kind: TriangleKind,
+    pub direction: TriangleDirection,
+    pub state: TriangleState,
+    pub start_at: i64,
+    pub available_at: i64,
+    pub end_at: i64,
+    pub upper_start: Fixed,
+    pub upper_end: Fixed,
+    pub lower_start: Fixed,
+    pub lower_end: Fixed,
+    pub touches: Vec<TriangleTouch>,
+    pub compression_pct: f64,
+    pub pole_ratio: f64,
+    pub pole: Option<TrianglePole>,
+    pub retest_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Tracking {
+    figure: Triangle,
+    initial_upper: Fixed,
+    initial_lower: Fixed,
+    length: usize,
+    volume: f64,
+    streak: i32,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Stream {
+    frame: Timeframe,
+    through: Option<i64>,
+    atr: AtrState,
+    bars: VecDeque<TriangleBar>,
+    pivots: VecDeque<TriangleTouch>,
+    tracking: Option<Tracking>,
+    reserved_to: Option<i64>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Run {
+    params: TriangleParams,
+    streams: Vec<Stream>,
+    last: Option<(i64, usize)>,
+}
+#[derive(Debug, Clone)]
+pub struct TriangleEngine(Run);
+
+#[cfg(test)]
+#[path = "triangle_tests.rs"]
+mod tests;
+
+fn price(v: f64) -> Option<Fixed> {
+    (v.is_finite() && v >= 0.5 && v < i128::MAX as f64)
+        .then(|| Fixed::from_units(v.round() as i128).ok())
+        .flatten()
+}
+
+#[derive(Clone, Copy)]
+struct Line {
+    base: f64,
+    slope: f64,
+}
+impl Line {
+    fn at(self, x: i64) -> f64 {
+        self.base + self.slope * x as f64
+    }
+    fn fit(points: &[TriangleTouch], side: TriangleSide, start: i64) -> Option<Self> {
+        let (mut n, mut sx, mut sy, mut xx, mut xy) = (0., 0., 0., 0., 0.);
+        for t in points.iter().filter(|t| t.side == side) {
+            let x = (t.at - start) as f64;
+            let y = t.price.units() as f64;
+            n += 1.;
+            sx += x;
+            sy += y;
+            xx += x * x;
+            xy += x * y;
+        }
+        let det = n * xx - sx * sx;
+        if det <= 0. {
+            return None;
+        }
+        let slope = (n * xy - sx * sy) / det;
+        Some(Self {
+            base: (sy - slope * sx) / n,
+            slope,
+        })
+    }
+}
+
+impl Stream {
+    fn pivot(&mut self, p: &TriangleParams, atr: f64) -> bool {
+        let first = self.bars[self.bars.len().saturating_sub(p.max_bars)].open_at;
+        while self.pivots.front().is_some_and(|t| t.at < first) {
+            self.pivots.pop_front();
+        }
+        if self.bars.len() <= p.left_bars + p.right_bars || p.right_bars >= p.max_bars {
+            return false;
+        }
+        let index = self.bars.len() - 1 - p.right_bars;
+        let b = self.bars[index];
+        let mut high = true;
+        let mut low = true;
+        for j in index - p.left_bars..self.bars.len() {
+            if j != index {
+                high &= b.high > self.bars[j].high;
+                low &= b.low < self.bars[j].low;
+                if !high && !low {
+                    return false;
+                }
+            }
+        }
+        // Outside bars have no known intrabar ordering, never count both extrema.
+        if high == low {
+            return false;
+        }
+        let t = TriangleTouch {
+            at: b.open_at,
+            side: if high { Upper } else { Lower },
+            price: if high { b.high } else { b.low },
+        };
+        if let Some(prev) = self.pivots.back() {
+            if prev.side == t.side {
+                if (high && prev.price >= t.price) || (!high && prev.price <= t.price) {
+                    return false;
+                }
+                self.pivots.pop_back();
+            } else {
+                let delta = if high {
+                    t.price.units() - prev.price.units()
+                } else {
+                    prev.price.units() - t.price.units()
+                };
+                if delta <= 0 || (delta as f64) < atr * p.min_wave_atr {
+                    return false;
+                }
+            }
+        }
+        self.pivots.push_back(t);
+        true
+    }
+
+    fn detect(
+        &self,
+        p: &TriangleParams,
+        tf: &str,
+        end: i64,
+        atr: f64,
+        floor: i64,
+    ) -> Option<Tracking> {
+        if self.pivots.len() < p.min_touches {
+            return None;
+        }
+        // Evaluate a bounded set of alternating suffixes, longer support first.
+        let count = self.pivots.len().min((p.min_touches + 12).min(512));
+        let pivots: Vec<_> = self
+            .pivots
+            .range(self.pivots.len() - count..)
+            .copied()
+            .collect();
+        for offset in 0..=count - p.min_touches {
+            let points = &pivots[offset..];
+            let start = points[0].at;
+            if start < floor {
+                continue;
+            }
+            let first = self.bars.partition_point(|b| b.open_at < start);
+            let length = self.bars.len() - first;
+            if length < p.min_bars {
+                break;
+            }
+            if length >= p.max_bars {
+                continue;
+            }
+            let upper = Line::fit(points, Upper, start)?;
+            let lower = Line::fit(points, Lower, start)?;
+            let height = upper.base - lower.base;
+            let width = upper.at(end - start) - lower.at(end - start);
+            if height < atr * p.min_height_atr || width <= 0. || width >= height {
+                continue;
+            }
+            let compression = 100. * (1. - width / height);
+            if compression + 1e-9 < p.min_compression_pct {
+                continue;
+            }
+            let flat = p.flat_pct * height / 100. / (end - start) as f64;
+            let kind = if upper.slope.abs() <= flat && lower.slope > flat {
+                Ascending
+            } else if lower.slope.abs() <= flat && upper.slope < -flat {
+                Descending
+            } else if upper.slope < -flat && lower.slope > flat {
+                Symmetrical
+            } else {
+                continue;
+            };
+            if points.iter().any(|t| {
+                let line = if t.side == Upper { upper } else { lower };
+                (line.at(t.at - start) - t.price.units() as f64).abs() > atr * p.touch_atr + 0.5
+            }) {
+                continue;
+            }
+            let mut inside = 0;
+            let mut volumes = [0., 0.];
+            let mut broken = false;
+            for (j, b) in self.bars.range(first..).enumerate() {
+                let x = b.open_at - start;
+                let close = b.close.units() as f64;
+                let within = close >= lower.at(x) - 0.5 && close <= upper.at(x) + 0.5;
+                inside += usize::from(within);
+                if !within && b.open_at >= points.last()?.at {
+                    broken = true;
+                    break;
+                }
+                volumes[usize::from(j >= length / 2)] += b.volume.units() as f64;
+            }
+            if broken
+                || (inside as f64) * 100. < p.min_inside_pct * length as f64
+                || (p.require_volume_fade
+                    && volumes[1] / (length - length / 2) as f64
+                        >= volumes[0] / (length / 2) as f64)
+            {
+                continue;
+            }
+            let mut direction = Neutral;
+            let mut pole = None;
+            let mut ratio = 0.;
+            if first > 1 {
+                let last = self.bars[first - 1].close;
+                let base = first.saturating_sub(p.max_pole_bars + 1);
+                let mut origin = base;
+                for j in base..first - 1 {
+                    if (last.units() - self.bars[j].close.units()).abs()
+                        > (last.units() - self.bars[origin].close.units()).abs()
+                    {
+                        origin = j
+                    }
+                }
+                let delta = last.units() - self.bars[origin].close.units();
+                ratio = delta.abs() as f64 / height;
+                if delta != 0 && delta.abs() as f64 >= atr * p.min_wave_atr {
+                    direction = if delta > 0 { Bullish } else { Bearish };
+                    if ratio >= p.min_pole_ratio {
+                        pole = Some(TrianglePole {
+                            start_at: self.bars[origin + 1].open_at,
+                            end_at: start,
+                            start_price: self.bars[origin].close,
+                            end_price: last,
+                        })
+                    }
+                }
+            }
+            if (p.require_pole && pole.is_none()) || !p.allowed(kind, direction) {
+                continue;
+            }
+            let (Some(us), Some(ls), Some(ue), Some(le)) = (
+                price(upper.base),
+                price(lower.base),
+                price(upper.at(end - start)),
+                price(lower.at(end - start)),
+            ) else {
+                continue;
+            };
+            if us <= ls || ue <= le {
+                continue;
+            }
+            let figure = Triangle {
+                id: format!("tri:v1:{tf}:{start}:{end}"),
+                timeframe: tf.to_owned(),
+                kind,
+                direction,
+                state: Active,
+                start_at: start,
+                available_at: end,
+                end_at: end,
+                upper_start: us,
+                lower_start: ls,
+                upper_end: ue,
+                lower_end: le,
+                touches: points.to_vec(),
+                compression_pct: compression,
+                pole_ratio: ratio,
+                pole,
+                retest_at: None,
+            };
+            return Some(Tracking {
+                figure,
+                initial_upper: ue,
+                initial_lower: le,
+                length,
+                volume: (volumes[0] + volumes[1]) / length as f64,
+                streak: 0,
+            });
+        }
+        None
+    }
+}
+
+impl Tracking {
+    fn advance(&mut self, p: &TriangleParams, b: TriangleBar, end: i64, atr: f64) -> bool {
+        let t = &mut self.figure;
+        let elapsed = (end - t.start_at) as f64 / (t.available_at - t.start_at) as f64;
+        let project =
+            |a: Fixed, b: Fixed| price(a.units() as f64 + (b.units() - a.units()) as f64 * elapsed);
+        self.length += 1;
+        let edges = project(t.upper_start, self.initial_upper)
+            .zip(project(t.lower_start, self.initial_lower))
+            .filter(|(u, l)| u > l);
+        let Some((upper, lower)) = edges else {
+            if t.state == Active {
+                t.state = Expired
+            }
+            return false;
+        };
+        let up = (b.close.units() - upper.units()) as f64;
+        let down = (lower.units() - b.close.units()) as f64;
+        if t.state != Active {
+            let retest = match t.state {
+                BreakoutUp => {
+                    up > 0. && (b.low.units() - upper.units()) as f64 <= p.touch_atr * atr
+                }
+                BreakoutDown => {
+                    down > 0. && (lower.units() - b.high.units()) as f64 <= p.touch_atr * atr
+                }
+                _ => false,
+            };
+            if !retest {
+                return self.length < p.max_bars;
+            }
+            t.retest_at = Some(end);
+            return false;
+        }
+        t.end_at = end;
+        t.upper_end = upper;
+        t.lower_end = lower;
+        if self.length >= p.max_bars {
+            t.state = Expired;
+            return false;
+        }
+        let side = if up > atr * p.breakout_atr {
+            1
+        } else if down > atr * p.breakout_atr {
+            -1
+        } else {
+            0
+        };
+        self.streak = if side != 0 && side == self.streak.signum() {
+            self.streak + side
+        } else {
+            side
+        };
+        if self.streak.unsigned_abs() as usize >= p.breakout_bars {
+            let direction = if side == 1 { Bullish } else { Bearish };
+            if (t.direction != Neutral && t.direction != direction)
+                || !p.allowed(t.kind, direction)
+                || (p.require_volume_spike
+                    && (b.volume.units() as f64) < self.volume * p.volume_multiplier)
+            {
+                t.state = Invalidated;
+                return false;
+            }
+            t.direction = direction;
+            t.state = if side == 1 { BreakoutUp } else { BreakoutDown };
+        }
+        true
+    }
+}
+
+impl TriangleEngine {
+    pub fn new(params: TriangleParams) -> Result<Self, Error> {
+        params.validate()?;
+        let mut streams = Vec::new();
+        for tf in &params.timeframes {
+            streams.push(Stream {
+                frame: timeframe(tf)?,
+                through: None,
+                atr: AtrState::new(params.atr_period)?,
+                bars: VecDeque::new(),
+                pivots: VecDeque::new(),
+                tracking: None,
+                reserved_to: None,
+            });
+        }
+        Ok(Self(Run {
+            params,
+            streams,
+            last: None,
+        }))
+    }
+    pub fn encode_checkpoint(&self, source: &Identity) -> Result<Vec<u8>, Error> {
+        source.validate()?;
+        checkpoint::encode("triangles", (source, &self.0))
+    }
+    pub fn from_checkpoint(
+        bytes: &[u8],
+        source: &Identity,
+        params: &TriangleParams,
+    ) -> Result<Self, Error> {
+        source.validate()?;
+        params.validate()?;
+        let (identity, run): (Identity, Run) = checkpoint::decode(bytes, "triangles")?;
+        if identity != *source || run.params != *params {
+            return Err(Error::IncompatibleCheckpoint);
+        }
+        if run.streams.len() != params.timeframes.len()
+            || run.last
+                != run
+                    .streams
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, s)| s.through.map(|at| (at, i)))
+                    .max()
+        {
+            return Err(Error::InvalidCheckpoint);
+        }
+        for (s, tf) in run.streams.iter().zip(&params.timeframes) {
+            if s.frame != timeframe(tf)?
+                || !s.atr.valid(params.atr_period)
+                || s.bars.len() > params.max_bars + params.max_pole_bars
+                || s.pivots.len() > params.max_bars
+                || s.tracking.as_ref().is_some_and(|t| {
+                    t.figure.timeframe != *tf
+                        || t.figure.touches.len() > 512
+                        || t.figure.available_at <= t.figure.start_at
+                        || t.length > params.max_bars
+                })
+            {
+                return Err(Error::InvalidCheckpoint);
+            }
+        }
+        Ok(Self(run))
+    }
+    pub fn step(
+        &mut self,
+        tf: &str,
+        close_at: i64,
+        bar: Option<TriangleBar>,
+    ) -> Result<Vec<Triangle>, Error> {
+        let Run {
+            params: p,
+            streams,
+            last,
+        } = &mut self.0;
+        let i = p
+            .timeframes
+            .iter()
+            .position(|v| v == tf)
+            .ok_or(Error::InvalidParams)?;
+        if close_at <= 0 || last.is_some_and(|prev| prev >= (close_at, i)) {
+            return Err(Error::InvalidTimestamp);
+        }
+        let (open, end) = bucket(streams[i].frame, close_at - 1)?;
+        if end != close_at || bar.is_some_and(|b| b.open_at != open) {
+            return Err(Error::InvalidTimestamp);
+        }
+        if let Some(expected) = streams[i].through
+            && expected != open
+        {
+            return Err(Error::NonContiguous {
+                expected,
+                actual: open,
+            });
+        }
+        let blocked = streams.iter().enumerate().any(|(j, s)| {
+            j != i
+                && s.tracking
+                    .as_ref()
+                    .is_some_and(|t| t.figure.state == Active)
+        });
+        // All earlier reservations start before this close. Only the rightmost
+        // padded end can intersect a newly discovered interval ending now.
+        let floor = streams
+            .iter()
+            .enumerate()
+            .filter_map(|(j, s)| {
+                s.reserved_to.map(|end| {
+                    end + if i == j {
+                        0
+                    } else {
+                        60 * (i64::from(p.gap_left_minutes) + i64::from(p.gap_right_minutes))
+                    }
+                })
+            })
+            .max()
+            .unwrap_or(i64::MIN);
+        let s = &mut streams[i];
+        let atr = s.atr.update(bar.map(|b| (b.high, b.low, b.close)))?;
+        *last = Some((close_at, i));
+        s.through = Some(close_at);
+        let mut output = Vec::new();
+        let Some(bar) = bar else {
+            s.bars.clear();
+            s.pivots.clear();
+            if let Some(mut tracked) = s.tracking.take()
+                && tracked.figure.state == Active
+            {
+                tracked.figure.state = Invalidated;
+                output.push(tracked.figure)
+            }
+            return Ok(output);
+        };
+        s.bars.push_back(bar);
+        if s.bars.len() > p.max_bars + p.max_pole_bars {
+            s.bars.pop_front();
+        }
+        let Some(atr) = atr else { return Ok(output) };
+        let atr = atr.units() as f64;
+        let pivot = s.pivot(p, atr);
+        if let Some(mut t) = s.tracking.take() {
+            let active = t.figure.state == Active;
+            let keep = t.advance(p, bar, close_at, atr);
+            if active {
+                s.reserved_to = Some(t.figure.end_at);
+            }
+            if active || t.figure.retest_at.is_some() {
+                output.push(t.figure.clone());
+            }
+            if keep {
+                s.tracking = Some(t);
+            }
+            if active {
+                return Ok(output);
+            }
+        }
+        if !blocked
+            && pivot
+            && atr > 0.
+            && let Some(t) = s.detect(p, tf, close_at, atr, floor)
+        {
+            s.reserved_to = Some(close_at);
+            output.push(t.figure.clone());
+            s.tracking = Some(t);
+        }
+        Ok(output)
+    }
+}
