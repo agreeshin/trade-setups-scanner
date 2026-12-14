@@ -1,5 +1,5 @@
 import { LineSeries, LineStyle, version, type IChartApi, type IPriceLine, type IPrimitivePaneRenderer, type ISeriesApi, type ISeriesPrimitive, type Logical, type PrimitiveHoveredItem, type SeriesAttachedParameter, type UTCTimestamp } from "lightweight-charts";
-import type { ChartRange, ChartTimeframe } from "./chart-api";
+import { shiftBucket, type ChartRange, type ChartTimeframe } from "./chart-api";
 import { computationKey, defaultImbalanceStyles, imbalanceSegmentKey, indicatorLineDash, indicatorName, qualityLabel, type ChartIndicator, type ImbalanceStyle, type IndicatorDivergence, type IndicatorImbalanceSegment, type IndicatorPresentation, type IndicatorRay, type IndicatorResponse, type IndicatorResult, type IndicatorValue } from "./chart-indicators";
 import { logicalAtTime } from "./chart-navigation";
 import { formatUnix } from "./datetime-format";
@@ -30,7 +30,7 @@ interface RenderDivergence { id: string; zone: IndicatorDivergence; style: Chart
 interface DivergenceGeometry extends RenderDivergence { left: number; right: number }
 interface RenderImbalance { id: string; segment: IndicatorImbalanceSegment; style: ImbalanceStyle }
 interface ImbalancePaint { fill: string; stroke: string; width: number; dash: number[] }
-interface PreparedImbalance extends RenderImbalance { paint: ImbalancePaint }
+interface PreparedImbalance extends RenderImbalance { paint: ImbalancePaint; anchorAt: number }
 interface ImbalanceGeometry extends PreparedImbalance { left: number; right: number; top: number; bottom: number }
 
 /** Server-owned segment rectangles, one bounded primitive/cache for all timeframes and instances.
@@ -58,7 +58,8 @@ export class ChartImbalancePrimitive implements ISeriesPrimitive, IPrimitivePane
           width, dash: indicatorLineDash({ lineStyle: style.lineStyle, width }) };
         widths.set(width, paint);
       }
-      return { ...entry, paint };
+      // The server timestamps confirmation at C's close; draw from A's open.
+      return { ...entry, paint, anchorAt: shiftBucket(segment.startAt, segment.timeframe, -3) };
     });
     this.geometry = undefined; this.requestUpdate?.();
   }
@@ -71,7 +72,7 @@ export class ChartImbalancePrimitive implements ISeriesPrimitive, IPrimitivePane
     for (const entry of this.segments) {
       const right = entry.segment.endAt === null ? width : x.at(entry.segment.endAt);
       if (right <= 0) continue;
-      const left = x.at(entry.segment.startAt);
+      const left = x.at(entry.anchorAt);
       if (right <= left || left >= width) continue;
       const top = this.candles.priceToCoordinate(Number(entry.segment.upper)); const bottom = this.candles.priceToCoordinate(Number(entry.segment.lower));
       if (top === null || bottom === null || bottom <= 0 || top >= height || bottom <= top) continue;
@@ -466,8 +467,10 @@ export class ChartIndicatorRenderer {
     const segments: RenderImbalance[] = [];
     for (const item of this.settings) if (item.visible && item.computation.definitionId === "imbalance") {
       const styles = item.presentation.imbalanceStyles ?? defaultImbalanceStyles();
-      for (const segment of this.result(item)?.imbalanceSegments ?? []) segments.push({ id: `${item.computation.instanceId}/${imbalanceSegmentKey(segment)}`, segment,
-        style: styles[`${segment.direction}${segment.endAt === null ? "Open" : "Filled"}`] });
+      for (const segment of this.result(item)?.imbalanceSegments ?? []) {
+        const style = styles[`${segment.direction}${segment.endAt === null ? "Open" : "Filled"}`];
+        if (style.visible !== false) segments.push({ id: `${item.computation.instanceId}/${imbalanceSegmentKey(segment)}`, segment, style });
+      }
     }
     this.imbalances.setSegments(segments);
   }
