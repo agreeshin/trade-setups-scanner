@@ -1126,12 +1126,18 @@ mod persistence_tests {
             let url = format!("http://{}/v1/continuous-studies/maintenance", listener.local_addr().unwrap());
             let trend_url = format!("http://{}/v1/analytics/trend", listener.local_addr().unwrap());
             let forecast_cpu = Arc::new(tokio::sync::Semaphore::new(1));
-            let app = app.merge(crate::analytics::analytics_router(Arc::new(crate::analytics::AnalyticsState {
+            let md = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let market_url = format!("http://{}",md.local_addr().unwrap());
+            let outcome_url = format!("http://{}/v1/setups/analytics", listener.local_addr().unwrap());
+            let outcome_compute = Arc::new(tokio::sync::Semaphore::new(1));
+            let analytics_state = Arc::new(crate::analytics::AnalyticsState {
                 pool: pool.clone(), auth: Arc::new(crate::auth::SessionAuth::new(&["fixture".into()])),
-                market_url: url.clone(), market_key: "fixture".into(),
-                reader: crate::analytics::AnalyticsCandleReader::new(&url, "fixture"),
-                forecast_cpu: forecast_cpu.clone(), outcome_compute: Arc::new(tokio::sync::Semaphore::new(1)),
-            })));
+                market_url: market_url.clone(), market_key: "fixture".into(),
+                reader: crate::analytics::AnalyticsCandleReader::new(&market_url, "fixture"),
+                forecast_cpu: forecast_cpu.clone(), outcome_compute: outcome_compute.clone(),
+            });
+            let app = app.merge(crate::analytics::analytics_router(analytics_state.clone()))
+                .merge(crate::setups_analytics::setups_analytics_router(analytics_state));
             let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
             let client = reqwest::Client::builder().timeout(Duration::from_secs(3)).build().unwrap();
             let points: Vec<_> = (0..90).map(|day| json!({"day":day,"value":day%11-5,"weight":1+day%3})).collect();
@@ -1167,23 +1173,37 @@ mod persistence_tests {
             setups_db::study_actual::continuous::configure(&pool,"admin","price_volume_spike",settings.revision,true,"1970-01-01","UTC").await.unwrap();
             let reading = Arc::new(tokio::sync::Notify::new());
             let entered = reading.clone();
+            let outcome_reads = Arc::new(AtomicUsize::new(0));
+            let reads = outcome_reads.clone();
             let market = Router::new().route("/ready",get(|| async { "ok" }))
-                .route("/v1/instruments",get(|| async { Json(json!({"instruments":[{"id":1,"exchange":"fixture","category":"linear","symbol":"FIX","status":"trading"}]})) }))
+                .route("/v1/instruments",get(|| async { Json(json!({"instruments":[{"id":1,"exchange":"fixture","category":"linear","symbol":"FIX","status":"trading"},
+                    {"id":7,"exchange":"bybit","category":"linear","symbol":"TESTUSDT","status":"active"}]})) }))
                 .route("/v1/candles",get(move |axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String,i64>>| {
                     let mut gate = gate.clone();
-                    entered.notify_one();
+                    let outcome = q["instrumentId"] == 7;
+                    if outcome { reads.fetch_add(1, Ordering::SeqCst); } else { entered.notify_one(); }
                     async move {
                         gate.wait_for(|v| *v).await.unwrap();
                         let bars:Vec<_> = (q["fromUnix"]..q["toUnix"]).step_by(60).map(|t| {
+                            if outcome {
+                                return json!({"openTimeUnix":t,"open":"100","high":"107","low":"99","close":"100","volume":"1","quoteTurnover":"100"});
+                            }
                             let spike = t == from+120;
                             json!({"openTimeUnix":t,"open":"100","high":"120","low":"100","close":if t>=from+120 {"120"} else {"100"},"volume":"1","quoteTurnover":if spike {"10000"} else {"100"}})
                         }).collect();
                         Json(json!({"candles":bars,"nextCursorUnix":null}))
                     }
                 }));
-            let md = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let market_url = format!("http://{}",md.local_addr().unwrap());
             let md_server = tokio::spawn(async move { axum::serve(md,market).await.unwrap() });
+            let rounds = 10;
+            sqlx::query("with prior as (insert into continuous_generations(owner_id,algorithm_id,slot_id,config_revision,lease_token,status,spec,execution_started_at,observation_cutoff,accepted)
+                values('admin','price_volume_spike',$1,1,0,'completed','{}',clock_timestamp(),0,true) returning id)
+                insert into adaptive_profiles(id,owner_id,algorithm_id,min_setups_per_day,accepted_generation_id) select $1,'admin','price_volume_spike',0,id from prior")
+                .bind(job.slot_id).execute(&pool).await.unwrap();
+            let terms = json!({"direction":"short","tpPct":20.0,"slPct":6.0,"meanR":0.32,"timeShiftMinutes":5,"priceChangePct":null,"studyId":study});
+            sqlx::query("insert into live_setups(exchange_code,category,symbol,algorithm_id,algorithm_version,params,open_time,close_time,close_price,adaptive_slot_id,recommendation)
+                select 'bybit','linear','TESTUSDT','price_volume_spike','1.1.1','{}',to_timestamp($1::float8-120*i-60),to_timestamp($1::float8-120*i),'100',$2,$3 from generate_series(1,$4::int) i")
+                .bind(from as f64).bind(job.slot_id).bind(terms).bind(rounds).execute(&pool).await.unwrap();
             #[cfg(target_os = "linux")]
             let history = if std::env::var_os("AGGREGATION_GAPS_TEST_DATABASE_URL").is_some() {
                 use std::os::unix::fs::DirBuilderExt;
@@ -1227,7 +1247,7 @@ mod persistence_tests {
                 page.write_all(b"R").await.unwrap();
                 Some((root, stop, listener, node, 0, 0, live, Vec::new()))
             } else { None };
-            let rounds = 10;
+            let mut outcome_us = Vec::new();
             let mut completed_at = None;
             for round in 1..=rounds {
                 #[cfg(target_os = "linux")]
@@ -1240,12 +1260,24 @@ mod persistence_tests {
                     let checkpoint = reader_checkpoints(4, 256, &[0, 2, 4], 1, 8).await;
                     (checkpoint, start.elapsed().as_micros())
                 };
+                let mut raw = Some(from - i64::from(round)*120);
                 let work = async { tokio::join!(search(rise.clone(), true, start), search(fall.clone(), true, start),
                     short_packet, replay(), analytics()) };
                 tokio::pin!(work);
                 let (a, b, short, played, analyzed) = loop {
                     if api_us.len() >= 1000 { break work.await; }
                     let pending = async {
+                        if let Some(at) = raw.take() {
+                            let before = outcome_reads.load(Ordering::SeqCst);
+                            let begin = std::time::Instant::now();
+                            let result: Value = client.post(&outcome_url).header("x-api-key", "fixture")
+                                .query(&[("algorithmId","price_volume_spike".to_owned()),("fromUnix",at.to_string()),("toUnix",(at+60).to_string())])
+                                .json(&json!({})).send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+                            outcome_us.push(begin.elapsed().as_micros());
+                            assert!(outcome_reads.load(Ordering::SeqCst) > before);
+                            assert_eq!(result["totals"],json!({"selected":1,"gatePassed":1,"closed":1,"meanR":-1.0}));
+                            assert_eq!(result["setups"][0]["closePrice"],106.0);
+                        }
                         let (response, elapsed) = trend().await;
                         assert_eq!(response, trend_ref);
                         trend_us.push(elapsed);
@@ -1291,6 +1323,13 @@ mod persistence_tests {
                 }
             }
             let seconds = started.elapsed().as_secs_f64();
+            assert_eq!(outcome_us.len(), rounds as usize);
+            let saved:i64 = sqlx::query_scalar("select count(*) from live_setups where adaptive_slot_id=$1 and trade_outcome->>'status'='sl' and (trade_outcome->>'closePrice')::numeric=106")
+                .bind(job.slot_id).fetch_one(&pool).await.unwrap();
+            assert_eq!(saved, i64::from(rounds));
+            assert_eq!(outcome_compute.available_permits(),1);
+            outcome_us.sort_unstable();
+            eprintln!("outcome saved={saved} us={outcome_us:?}");
             actual.stop().await;
             md_server.abort();
             assert!(completed_at.is_some_and(|round| round < rounds));
