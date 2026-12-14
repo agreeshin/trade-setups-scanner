@@ -1129,6 +1129,14 @@ mod persistence_tests {
                 let root = std::env::temp_dir().join(format!("mixed-{:x}", rand::random::<u128>()));
                 std::fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
                 let ready = tokio::net::UnixListener::bind(root.join("ready")).unwrap();
+                let live = if let Some(binary) = std::env::var_os("MIXED_LIVE_TEST_BIN") {
+                    let socket = tokio::net::UnixListener::bind(root.join("live")).unwrap();
+                    let worker = tokio::process::Command::new(binary)
+                        .args(["--exact", "mixed_live_signal_probe", "--ignored", "--nocapture"])
+                        .env("MIXED_LIVE_SOCKET", root.join("live")).kill_on_drop(true).spawn().unwrap();
+                    let (stream, _) = tokio::time::timeout(Duration::from_secs(15), socket.accept()).await.unwrap().unwrap();
+                    Some((worker, stream))
+                } else { None };
                 let stop = CancellationToken::new();
                 let budget = crate::resources::ComputeBudget::process();
                 let listener = budget.start_history_listener(Some(&root), true, stop.clone()).unwrap().unwrap();
@@ -1139,7 +1147,7 @@ mod persistence_tests {
                     .env("HISTORY_TEST_CONCURRENT", "1").env("HISTORY_TEST_BARRIER", root.join("ready"))
                     .kill_on_drop(true).spawn().unwrap();
                 let (page, _) = tokio::time::timeout(Duration::from_secs(30), ready.accept()).await.unwrap().unwrap();
-                Some((root, stop, listener, node, page))
+                Some((root, stop, listener, node, page, live))
             } else { None };
             let (mut api_us, mut db_us) = (Vec::new(), Vec::new());
             let peak_kib = || std::fs::read_to_string("/proc/self/status").ok().and_then(|status| {
@@ -1148,13 +1156,18 @@ mod persistence_tests {
             let before = peak_kib();
             let started = std::time::Instant::now();
             #[cfg(target_os = "linux")]
-            let mut history = if let Some((root, stop, listener, node, mut page)) = history {
+            let mut history = if let Some((root, stop, listener, node, mut page, live)) = history {
                 use tokio::io::AsyncWriteExt;
                 page.write_all(b"R").await.unwrap();
-                Some((root, stop, listener, node, 0, 0))
+                Some((root, stop, listener, node, 0, 0, live, Vec::new()))
             } else { None };
             let rounds = 10;
             for _ in 0..rounds {
+                #[cfg(target_os = "linux")]
+                if let Some((_, _, _, _, _, _, Some((_, stream)), _)) = &mut history {
+                    use tokio::io::AsyncWriteExt;
+                    stream.write_u8(b'L').await.unwrap();
+                }
                 let work = async { tokio::join!(search(rise.clone(), true), search(fall.clone(), true),
                     reader_checkpoints(4, 256, &[0, 2, 4], 1, 8), replay(), analytics()) };
                 tokio::pin!(work);
@@ -1177,7 +1190,11 @@ mod persistence_tests {
                 assert_eq!(played, *replay_ref);
                 assert_eq!(analyzed, analytics_ref);
                 #[cfg(target_os = "linux")]
-                if let Some((_, _, _, _, previous, concurrent)) = &mut history {
+                if let Some((_, _, _, _, previous, concurrent, live, samples)) = &mut history {
+                    if let Some((_, stream)) = live {
+                        use tokio::io::AsyncReadExt;
+                        samples.push(tokio::time::timeout(Duration::from_secs(5), stream.read_u64()).await.unwrap().unwrap());
+                    }
                     let releases = crate::resources::ComputeBudget::process().history_releases();
                     if releases > *previous { *concurrent += 1; }
                     *previous = releases;
@@ -1186,7 +1203,12 @@ mod persistence_tests {
             let seconds = started.elapsed().as_secs_f64();
             server.abort();
             #[cfg(target_os = "linux")]
-            if let Some((root, stop, listener, mut node, releases, concurrent)) = history {
+            if let Some((root, stop, listener, mut node, releases, concurrent, live, mut samples)) = history {
+                if let Some((mut worker, _)) = live {
+                    assert!(tokio::time::timeout(Duration::from_secs(10), worker.wait()).await.unwrap().unwrap().success());
+                    samples.sort_unstable();
+                    eprintln!("live signal us={samples:?}");
+                }
                 let status = tokio::time::timeout(Duration::from_secs(30), node.wait()).await;
                 stop.cancel();
                 listener.await.unwrap();

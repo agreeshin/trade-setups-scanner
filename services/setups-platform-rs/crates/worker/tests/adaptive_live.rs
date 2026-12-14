@@ -711,6 +711,36 @@ async fn fresh_live_cursor_advances_while_replay_saves_a_page() {
     f.close().await;
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "started by mixed_spike_searches_and_short with a disposable DB and a Unix socket"]
+async fn mixed_live_signal_probe() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let path = std::env::var_os("MIXED_LIVE_SOCKET").unwrap();
+    let mut f = LiveFixture::new("mixed_signal", false).await.unwrap();
+    let stopped = AtomicBool::new(false);
+    f.runtime.tick_at(&f.db.pool, &f.client, &stopped, f.now).await.unwrap();
+    let (initial, cursor) = f.durable().await;
+    assert_eq!(cursor.unwrap().state["nextOpenUnix"], f.now);
+    let mut stream = tokio::net::UnixStream::connect(path).await.unwrap();
+    for i in 1..=10 {
+        assert_eq!(stream.read_u8().await.unwrap(), b'L');
+        let target = f.now + i * 60;
+        let start = std::time::Instant::now();
+        f.market.journal.lock().unwrap().available_through = Some(target);
+        f.runtime.tick_at(&f.db.pool, &f.client, &stopped, target + 5).await.unwrap();
+        let (signals, cursor) = f.durable().await;
+        let elapsed = start.elapsed().as_micros() as u64;
+        let cursor = cursor.unwrap();
+        assert_eq!(cursor.generation_id, f.generation);
+        assert_eq!(cursor.state["nextOpenUnix"], target);
+        assert_eq!(signals.len(), initial.len() + i as usize);
+        assert_eq!(signals.last().unwrap()["rawSignalAt"], target);
+        stream.write_u64(elapsed).await.unwrap();
+    }
+    f.close().await;
+}
+
 async fn assert_cold_start_restores_live(maintenance_paused: bool) {
     use futures::FutureExt;
 
