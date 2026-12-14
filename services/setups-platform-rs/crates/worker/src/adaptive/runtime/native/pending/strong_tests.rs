@@ -46,6 +46,15 @@ async fn short_active_without_extra_workers() {
     Box::pin(fixture("active_serial")).await;
 }
 
+#[tokio::test]
+#[ignore = "run alone with disposable TEST_DATABASE_URL and two CPUs"]
+async fn short_active_during_search() {
+    Box::pin(fixture("active_search")).await;
+}
+
+#[path = "strong_tests/search_probe.rs"]
+mod search_probe;
+
 struct TimedSource<'a> {
     market: engine::MarketSource<'a>,
     elapsed: std::sync::Mutex<[std::time::Duration; 2]>,
@@ -184,7 +193,7 @@ async fn fixture(case: &str) {
         sqlx::query("update adaptive_profiles set native_activation=$2 where id=$1").bind(slot)
             .bind(json!({"version":1,"epochRevision":1,"admissionCloseUnix":f,"publicationFloorCloseUnix":f})).execute(&pool).await.unwrap();
         super::recovery_tests::referenced_tests::fixture_markers(&pool,old.generation_id).await;
-        if matches!(case, "active_sweep" | "active_serial") {
+        if matches!(case, "active_sweep" | "active_serial" | "active_search") {
             let minute = if case == "active_sweep" {
                 Box::pin(sweep(&pool, md, old.generation_id, base)).await;
                 65
@@ -196,14 +205,19 @@ async fn fixture(case: &str) {
             md.source.append(minute);
             md.waiting_source.append(minute);
             let target = base + minute * 60;
+            let search = if case == "active_search" {
+                owner.try_extra = Some(|n, bytes| setups_api::resources::ComputeBudget::process().try_live_extra(n, bytes));
+                Some(search_probe::start().await)
+            } else { None };
             let start = std::time::Instant::now();
+            let mut first = start;
             for turn in 1..=2 {
                 let delay = owner.tick_with_delay(&pool, &pool, &md.client, &stopped, target + 5).await.unwrap();
                 eprintln!("SHORT_SCAN turn={turn} elapsed_us={} requested_delay_ms={}",
                     start.elapsed().as_micros(), delay.as_millis());
                 if turn == 1 {
                     assert!(delay.is_zero());
-                    if case == "active_serial" {
+                    if case != "active_sweep" {
                         let mut cursors = Vec::new();
                         for ready in &active.live_readiness {
                             let progress = native_store::load_progress(&pool, old.generation_id, &ready.instrument_key).await.unwrap().unwrap();
@@ -211,9 +225,17 @@ async fn fixture(case: &str) {
                         }
                         cursors.sort_unstable();
                         assert_eq!(cursors, [target - 60, target]);
+                        first = std::time::Instant::now();
                     }
                     tokio::time::sleep(delay).await;
                 } else { assert_eq!(delay, SCAN_DELAY); }
+            }
+            let second = std::time::Instant::now();
+            if let Some(search) = search {
+                let checkpoints = search.await.unwrap();
+                let during = checkpoints.iter().filter(|(n, t)| *n < 128 && first < *t && *t < second).count();
+                eprintln!("SHORT_SEARCH checkpoints_between_cursors={during}");
+                assert!(during > 0);
             }
             for ready in &active.live_readiness {
                 let progress = native_store::load_progress(&pool, old.generation_id, &ready.instrument_key).await.unwrap().unwrap();

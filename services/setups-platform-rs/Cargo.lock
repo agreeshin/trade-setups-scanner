@@ -2863,6 +2863,7 @@ dependencies = [
  "serde",
  "serde_json",
  "setups-analytics",
+ "setups-api",
  "setups-db",
  "setups-detector",
  "setups-domain",

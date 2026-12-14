@@ -30,3 +30,4 @@ base64.workspace = true
 
 [dev-dependencies]
 axum.workspace = true
+setups-api = { path = "../api" }
