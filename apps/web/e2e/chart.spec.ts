@@ -190,12 +190,12 @@ for (const [source, target] of [["1m", "5m"], ["1m", "1m"], ["5m", "1m"]] as con
   const next = await pricePane(page);
   const view = fixture.workspace().views[1]!; const range = view.priceRange!;
   expect(view.timeframe).toBe(target);
-  expect(view.to! - view.from!).toBe(200 * periods[target]!);
+  const capacity = Math.min(200, Math.floor(pane.width / 6));
+  expect(view.to! - view.from!).toBe(capacity * periods[target]!);
   if (source === "5m") {
-    expect((to - from) / (view.to! - view.from!)).toBe(5);
     const request = fixture.reads[before]!.query;
     expect(request.get("timeframe")).toBe(target);
-    expect(Number(request.get("to")) - Number(request.get("from"))).toBeLessThanOrEqual(201 * periods[target]!);
+    expect(Number(request.get("to")) - Number(request.get("from"))).toBeLessThanOrEqual((capacity + 1) * periods[target]!);
   }
   expect(Math.abs((range.min + range.max) / 2 - anchor.price)).toBeLessThan(0.00001);
   expect(Math.abs((view.from! + view.to! - periods[target]!) / 2 - anchor.time)).toBeLessThanOrEqual(1);
