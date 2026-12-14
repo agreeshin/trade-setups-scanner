@@ -540,6 +540,68 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn parallel_epochs_match_serial_and_isolate_partial_page_failure() {
+        let mut f = fixture();
+        let mut serial = fixture().runtime;
+        let other = AdaptiveInstrument { symbol: "OTHERUSDT".into(), ..f.instrument.clone() };
+        let instruments = [&f.instrument, &other];
+        let keys = instruments.map(|instrument| AdaptiveRuntime::epoch_key(instrument, None));
+        for runtime in [&mut f.runtime, &mut serial] {
+            for (key, instrument) in keys.iter().zip(instruments) {
+                runtime.install(key, std::slice::from_ref(&f.spec)).unwrap();
+                feed(runtime, key, instrument, &f.bars, f.frontier).unwrap();
+            }
+        }
+        for round in 0..2 {
+            let start = f.frontier + round * 120;
+            let target = start + 120;
+            let mut pages = ["110", "120"].map(|price| [
+                DetectorBar { open_time_unix: start, close: price.into(), quote_turnover: "100".into() },
+                DetectorBar { open_time_unix: start + 60, close: "100".into(), quote_turnover: "1".into() },
+            ]);
+            if round == 1 { pages[1][1].close = "9".repeat(129); }
+            assert_eq!(f.runtime.symbols.len(), keys.len());
+            assert!(keys.iter().all(|key| f.runtime.symbols.contains_key(key)));
+            let barrier = std::sync::Barrier::new(keys.len());
+            let results = std::thread::scope(|scope| {
+                let workers: Vec<_> = f.runtime.symbols.iter_mut().map(|(key, symbol)| {
+                    let i = keys.iter().position(|k| k == key).unwrap();
+                    let page = &pages[i];
+                    let ready = &barrier;
+                    scope.spawn(move || {
+                        ready.wait();
+                        (i, AdaptiveRuntime::prepare_epoch(symbol, key, instruments[i], page,
+                            target, true, std::time::Instant::now()))
+                    })
+                }).collect();
+                workers.into_iter().map(|w| w.join().unwrap()).collect::<Vec<_>>()
+            });
+            assert_eq!(results.len(), 2);
+            for (i, result) in results {
+                let key = &keys[i];
+                if round == 1 && i == 1 {
+                    assert!(result.err().unwrap().to_string().contains("source decimal exceeds byte budget"));
+                    assert_eq!(f.runtime.symbols[key].history.end_position().0, (start / 60 + 1) as u64);
+                    f.runtime.invalidate(key, None);
+                    assert!(f.runtime.profile_epoch(instruments[i], &f.spec.key()).is_none());
+                    continue;
+                }
+                let expected = feed(&mut serial, key, instruments[i], &pages[i], target).unwrap();
+                assert!(!expected.is_empty());
+                let mut prepared = result.unwrap();
+                assert_eq!(prepared.len(), 1);
+                let profile = prepared.pop().unwrap();
+                assert_eq!(profile.setups, expected);
+                assert!(profile.should_commit());
+                f.runtime.accept(key, profile, true);
+                assert_eq!(f.runtime.checkpoint_for(key, &f.spec.key()), serial.checkpoint_for(key, &f.spec.key()));
+                assert_eq!(history_snapshot(&f.runtime.symbols[key].history), history_snapshot(&serial.symbols[key].history));
+            }
+        }
+        assert!(f.runtime.ready(&keys[0], &f.spec.key(), f.frontier + 240));
+    }
+
+    #[test]
     fn history_failure_records_keep_real_epoch_anchor_owner_and_bounds_within_sink_budget() {
         let mut f=fixture();f.instrument.symbol="10000SATSUSDT".into();
         f.epoch=AdaptiveRuntime::epoch_key(&f.instrument,Some(30));
