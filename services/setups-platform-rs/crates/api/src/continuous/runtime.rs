@@ -1002,7 +1002,7 @@ mod persistence_tests {
     }
 
     #[tokio::test]
-    #[ignore = "requires disposable TEST_DATABASE_URL; run alone with two and eight CPUs"]
+    #[ignore = "requires disposable TEST_DATABASE_URL; run alone with two and four CPUs"]
     async fn mixed_spike_searches_and_short_match_serial_results() {
         use crate::optimization::manual_runtime::reader_checkpoints;
         isolated(|pool| async move {
@@ -1077,6 +1077,30 @@ mod persistence_tests {
                 }).await.unwrap()
             };
             let replay_ref = replay().await;
+            let app = crate::continuous::continuous_router(Arc::new(crate::continuous::ContinuousState {
+                pool: pool.clone(), config: config.clone(),
+                auth: Arc::new(crate::auth::SessionAuth::new(&["fixture".into()])),
+                notify: Arc::new(tokio::sync::Notify::new()),
+                available: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            }));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}/v1/continuous-studies/maintenance", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let client = reqwest::Client::builder().timeout(Duration::from_secs(3)).build().unwrap();
+            let probe = || async {
+                let start = std::time::Instant::now();
+                let status: Value = client.get(&url).header("x-api-key", "fixture").send().await.unwrap()
+                    .error_for_status().unwrap().json().await.unwrap();
+                let http = start.elapsed().as_micros();
+                assert_eq!(status["admissionPaused"], true);
+                let start = std::time::Instant::now();
+                let direct = setups_db::continuous::maintenance::status(&pool, "admin").await.unwrap();
+                let sql = start.elapsed().as_micros();
+                assert_eq!(json!(direct)["admissionPaused"], true);
+                (http, sql)
+            };
+            probe().await;
+            let (mut api_us, mut db_us) = (Vec::new(), Vec::new());
             let peak_kib = || std::fs::read_to_string("/proc/self/status").ok().and_then(|status| {
                 status.lines().find_map(|line| line.strip_prefix("VmHWM:")?.split_whitespace().next()?.parse::<u64>().ok())
             });
@@ -1084,14 +1108,36 @@ mod persistence_tests {
             let started = std::time::Instant::now();
             let rounds = 10;
             for _ in 0..rounds {
-                let (a, b, short, played) = tokio::join!(search(rise.clone(), true), search(fall.clone(), true),
-                    reader_checkpoints(4, 256, &[0, 2, 4], 1, 8), replay());
+                let work = async { tokio::join!(search(rise.clone(), true), search(fall.clone(), true),
+                    reader_checkpoints(4, 256, &[0, 2, 4], 1, 8), replay()) };
+                tokio::pin!(work);
+                let (a, b, short, played) = loop {
+                    if api_us.len() >= 1000 { break work.await; }
+                    let pending = probe();
+                    tokio::pin!(pending);
+                    let (result, (http, sql)) = tokio::select! {
+                        biased;
+                        result = &mut work => (Some(result), pending.await),
+                        sample = &mut pending => (None, sample),
+                    };
+                    api_us.push(http);
+                    db_us.push(sql);
+                    if let Some(result) = result { break result; }
+                };
                 assert_eq!(a.unwrap(), rise_ref);
                 assert_eq!(b.unwrap(), fall_ref);
                 assert_eq!(short, short_ref);
                 assert_eq!(played, replay_ref);
             }
             let seconds = started.elapsed().as_secs_f64();
+            server.abort();
+            for (name, mut samples) in [("http", api_us), ("db", db_us)] {
+                samples.sort_unstable();
+                let n = samples.len();
+                assert!(n >= 20, "too few completed probes: {n}");
+                eprintln!("{name} n={n} p50_us={} p95_us={} max_us={}",
+                    samples[n.div_ceil(2)-1], samples[(95*n).div_ceil(100)-1], samples[n-1]);
+            }
             eprintln!("mixed rounds={rounds} seconds={seconds:.3} rounds_per_sec={:.2} hwm_kib_before={before:?} hwm_kib_after={:?}",
                 f64::from(rounds) / seconds, peak_kib());
         }).await;
