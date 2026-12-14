@@ -1672,12 +1672,17 @@ pub async fn live_during_cold(acquire: setups_worker::live::TryLiveExtra) {
 }
 
 pub async fn compare_cold(acquire: setups_worker::live::TryLiveExtra) {
+    cold_runs(acquire, &[false,true,true,false,false,true], |_| ()).await;
+}
+
+pub async fn cold_runs<T>(acquire: setups_worker::live::TryLiveExtra, modes: &[bool], mut reserve: impl FnMut(usize) -> T) -> Vec<usize> {
+    let mut pairs = Vec::new();
     let now = chrono::Utc::now().timestamp().div_euclid(60)*60;
     let scope: Vec<_> = (4..20).map(|id| format!("EXTRA{id}USDT")).collect();
     let names: Vec<_> = scope.iter().map(String::as_str).collect();
     let (spec, result) = scoped_profile(now, &names);
     let mut baseline = None;
-    for parallel in [false,true,true,false,false,true] {
+    for (run, &parallel) in modes.iter().enumerate() {
         let db = Database::new("cold_probe").await.unwrap();
         configure(&db.pool).await;
         let slot:i64=sqlx::query_scalar("select min(id) from continuous_slots").fetch_one(&db.pool).await.unwrap();
@@ -1693,6 +1698,7 @@ pub async fn compare_cold(acquire: setups_worker::live::TryLiveExtra) {
         let mut runtime=AdaptiveLiveRuntime::new(AdaptiveRuntimeLimits::default());
         if parallel { runtime=runtime.with_extra_workers(acquire); }
         let stopped=AtomicBool::new(false);
+        let reservation = reserve(run);
         let start=std::time::Instant::now();
         for _ in 0..16 {
             runtime.tick_at(&db.pool,&client,&stopped,now+5).await.unwrap();
@@ -1713,8 +1719,11 @@ pub async fn compare_cold(acquire: setups_worker::live::TryLiveExtra) {
         let snapshot=(cursors,signals);
         assert_eq!(&snapshot,baseline.get_or_insert_with(||snapshot.clone()));
         eprintln!("COLD_PROBE parallel={parallel} reads={reads} cold_ms={cold} hot_ms={hot} pairs={}",runtime.warm_pairs());
+        pairs.push(runtime.warm_pairs() as usize);
+        drop(reservation);
         server.abort();let _=server.await;db.close().await;
     }
+    pairs
 }
 
 #[tokio::test]
