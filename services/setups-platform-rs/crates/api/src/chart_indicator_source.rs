@@ -19,6 +19,7 @@ type Chunk = Arc<(Vec<Option<SourceBar>>, String)>;
 
 pub struct Prepared {
     pub manifest: Manifest,
+    aggregate_ranges: Vec<(i64, i64, TailReadToken)>,
     inputs: Vec<Chunk>,
     skip: usize,
 }
@@ -238,6 +239,7 @@ pub async fn prepare(
     // canonical history can already exceed the original per-chunk budget.
     let raw_count = ((end - from) / 60) as usize;
     if timeframe == "1m" && raw_count > 2_000_000 { return Err(limit()); }
+    let mut aggregate_ranges = Vec::new();
     let (chunks, source_token, digest) = if timeframe == "1m" {
         if raw_count <= 16_384 {
             budget.reserve(raw_count)?;
@@ -294,25 +296,31 @@ pub async fn prepare(
             (inputs, token.clone(), hex(digest.finalize()))
         }
     } else {
-        // Keep one aggregate snapshot across chunks. Months always fit in one
+        // Revision is max(revision) over exactly [start, stop). Months fit in one
         // chunk under MAX_RANGE; all other periods have constant duration.
         let span = (bounds(timeframe, from)?.1 - from) * (RAW_CHUNK / 60);
         let mut start = from;
-        let mut snapshot = None;
+        let token_epoch = token.epoch.clone();
+        let mut max_revision = 0_i64;
         let mut chunks = Vec::new();
         let mut digest = Sha256::new();
         while start < end {
             let stop = end.min(start + span);
             let mut chunk_budget = Budget::default();
             let limits = if start == from { &mut *budget } else { &mut chunk_budget };
-            let (rows, token, hash) = aggregate::read(state, scope, timeframe, start, stop, limits, snapshot).await?;
-            snapshot = Some(token);
+            let (rows, token, hash) = aggregate::read(state, scope, timeframe, start, stop, limits).await?;
+            if token.epoch != token_epoch {
+                return Err(ChartError::changed());
+            }
+            // The manifest covers the union; retain every local fence for revalidation.
+            max_revision = max_revision.max(token.revision.parse().map_err(|_| ChartError::source())?);
+            aggregate_ranges.push((start, stop, token));
             digest.update(hash.as_bytes());
             chunks.push(Arc::new((rows, hash)));
             start = stop;
         }
         let hash = if chunks.len() == 1 { chunks[0].1.clone() } else { hex(digest.finalize()) };
-        (chunks, snapshot.ok_or_else(unavailable)?, hash)
+        (chunks, TailReadToken { epoch: token_epoch, revision: max_revision.to_string() }, hash)
     };
     let start = chunks.iter().flat_map(|chunk| chunk.0.iter())
         .position(Option::is_some)
@@ -350,7 +358,7 @@ pub async fn prepare(
     manifest.id = hex(Sha256::digest(
         serde_json::to_vec(&manifest).map_err(|_| ChartError::source())?,
     ));
-    Ok(Prepared { manifest, inputs: chunks, skip: start })
+    Ok(Prepared { manifest, aggregate_ranges, inputs: chunks, skip: start })
 }
 
 pub async fn validate_aggregate(

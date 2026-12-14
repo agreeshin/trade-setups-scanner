@@ -65,13 +65,12 @@ pub async fn read(
     from: i64,
     end: i64,
     budget: &mut Budget,
-    snapshot: Option<TailReadToken>,
 ) -> Result<(Vec<Option<SourceBar>>, TailReadToken, String), ChartError> {
     let buckets = intervals(timeframe, from, end)?;
     budget.reserve(buckets.len())?;
     let mut rows = vec![None; buckets.len()];
     let mut digest = Sha256::new();
-    let mut token = snapshot;
+    let mut token = None;
     let mut after = None;
     let mut previous = from - 1;
     loop {
@@ -135,32 +134,45 @@ pub async fn validate(
     scope: &Scope,
     prepared: &Prepared,
 ) -> Result<(), ChartError> {
-    let m = &prepared.manifest;
+    for (from, to, token) in &prepared.aggregate_ranges {
+        validate_range(state, scope, &prepared.manifest.timeframe, *from, *to, token).await?;
+    }
+    Ok(())
+}
+
+async fn validate_range(
+    state: &ChartState,
+    scope: &Scope,
+    timeframe: &str,
+    from: i64,
+    to: i64,
+    token: &TailReadToken,
+) -> Result<(), ChartError> {
     let page = state
         .market
         .chart_aggregate_page(&AggregateChartQuery {
             instrument_id: scope.instrument_id,
-            timeframe: &m.timeframe,
-            from_unix: m.read_from,
-            to_unix: m.read_to,
+            timeframe,
+            from_unix: from,
+            to_unix: to,
             limit: 1,
             after_unix: None,
-            snapshot: Some(&m.token),
+            snapshot: Some(token),
             cutoff_unix: Some(scope.as_of),
         })
         .await?;
-    valid_page(&page, Some(&m.token))?;
+    valid_page(&page, Some(token))?;
     if page.candles.len() > 1 {
         return Err(ChartError::source());
     }
     for row in &page.candles {
-        valid_row(row, scope, &m.timeframe, m.read_from, m.read_to)?;
+        valid_row(row, scope, timeframe, from, to)?;
     }
     cursor(
         page.next_cursor_unix,
         page.candles.last().map(|row| row.open_time_unix),
         None,
-        m.read_to,
+        to,
     )?;
     Ok(())
 }

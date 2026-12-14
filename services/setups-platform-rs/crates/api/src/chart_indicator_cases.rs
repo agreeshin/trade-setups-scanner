@@ -293,13 +293,31 @@ async fn minute_rsi_and_divergence_keep_warmup_outside_single_visible_bar() {
 #[tokio::test]
 async fn long_aggregate_prefix_preserves_rsi_across_chunk_boundary() {
     let boundary = MAX_INPUTS as i64 * 120;
-    let rows = [(boundary - 240, "10"), (boundary - 120, "12"), (boundary, "11")]
-        .into_iter().map(|(at, price)| aggregate(at, at + 120, "2m", price)).collect();
+    let rows = [(boundary - 240, "10", 10), (boundary - 120, "12", 1), (boundary, "11", 9)]
+        .into_iter().map(|(at, price, revision)| {
+            let mut row = aggregate(at, at + 120, "2m", price);
+            row["revision"] = json!(revision);
+            row
+        }).collect();
     let f = fixture(vec![candle(0, "1", "1")], rows, 0).await;
     let query = body("2m", boundary, boundary + 120, boundary + 120, vec![rsi("r"), divergence()]);
     let (status, result) = request(&f, query.clone()).await;
     assert_eq!(status, StatusCode::OK, "{result}");
     assert_eq!(result["manifests"][0]["canonicalStart"], boundary - 240);
+    assert_eq!(result["manifests"][0]["token"]["revision"], "10");
+    {
+        let calls = f.source.requests.lock().unwrap();
+        let pages: Vec<_> = calls.iter().filter(|(kind, _)| kind == "aggregate").collect();
+        assert_eq!(pages.len(), 10);
+        for ((_, read), (_, check)) in pages[..5].iter().zip(&pages[5..]) {
+            assert!(read.get("snapshotRevision").is_none());
+            assert_eq!(check["fromUnix"], read["fromUnix"]);
+            assert_eq!(check["toUnix"], read["toUnix"]);
+            assert_eq!(check["cutoffUnix"], read["cutoffUnix"]);
+            assert_eq!(check["limit"], "1");
+            assert!(check["snapshotRevision"].is_string());
+        }
+    }
     assert_eq!(result["instances"][0]["values"][0]["value"], "66.66666667");
     assert_eq!(result["instances"][1]["zones"], json!([]));
     f.source.aggregate_changed.store(true, Ordering::SeqCst);

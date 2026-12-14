@@ -129,11 +129,16 @@ async fn saved(
     if source.incomplete.load(Ordering::SeqCst) && !rows.is_empty() {
         rows[0]["realComplete"] = json!(false);
     }
-    let changed =
-        q.contains_key("snapshotEpoch") && source.aggregate_changed.load(Ordering::SeqCst);
+    // market-data computes max(revision) on the requested range BEFORE pagination.
+    let mut revision = source.aggregates.iter().filter(|row| {
+        (from..to).contains(&row["openTimeUnix"].as_i64().unwrap())
+    }).map(|row| row["revision"].as_u64().unwrap_or(1)).max().unwrap_or(0);
+    if q.contains_key("snapshotEpoch") && source.aggregate_changed.load(Ordering::SeqCst) {
+        revision += 1;
+    }
     Json(
         json!({"candles":rows,"heads":if source.heads.load(Ordering::SeqCst) {vec![json!({})]} else {vec![]},
-        "snapshot":{"epoch":"fixture-epoch","revision":if changed {"2"} else {"1"}},
+        "snapshot":{"epoch":"fixture-epoch","revision":revision.to_string()},
         "nextCursorUnix":next,"checkedAt":"2026-11-30T00:00:00Z"}),
     )
 }
