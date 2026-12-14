@@ -2261,7 +2261,9 @@ mod tests {
         let limits = StudyLimits { cpu_threads: 1, batch_size: 1, ..Default::default() };
         let cancel = CancelToken::new();
         let pause = CancelToken::new();
-        let run = |split: bool| {
+        let run = |split: bool, budgeted: bool| {
+            let held = std::sync::Arc::new(());
+            let grants = std::cell::Cell::new(0);
             let mut snapshots = Vec::new();
             let mut committed = None;
             let mut resumed = false;
@@ -2271,7 +2273,9 @@ mod tests {
                     cancel: &cancel, pause: &pause, resume_checkpoint: committed.as_deref(),
                     remaining_budget: Duration::from_secs(30), max_checkpoint_bytes: 4 * 1024 * 1024,
                 };
-                let exit = search_registered_manual(&spec, &input, &limits, control, |_| {}, |info, bytes| {
+                let before = grants.get();
+                let checkpoint = |info: &ManualCheckpointInfo, bytes: &[u8]| {
+                    assert_eq!(std::sync::Arc::strong_count(&held), 1, "slot held during checkpoint");
                     let mut state: ManualCheckpoint<Search, Option<ManualOriginalArchive>> = ciborium::de::from_reader(bytes).unwrap();
                     state.state.elapsed_nanos = 0;
                     state.state.progress.elapsed_seconds = 0.0;
@@ -2284,7 +2288,22 @@ mod tests {
                     } else {
                         Ok(CheckpointAction::Continue)
                     }
-                }, &module).unwrap();
+                };
+                let exit = if budgeted {
+                    search_manual_budgeted(&spec, &input, &limits, control, |_| {}, checkpoint, Some(&module),
+                        &|wanted, bytes, _| {
+                            assert_eq!((wanted, bytes), (1, limits.max_working_bytes));
+                            assert_eq!(std::sync::Arc::strong_count(&held), 1);
+                            grants.set(grants.get() + 1);
+                            Some((1, Box::new(held.clone())))
+                        })
+                } else {
+                    search_registered_manual(&spec, &input, &limits, control, |_| {}, checkpoint, &module)
+                }.unwrap();
+                if budgeted {
+                    assert!(grants.get() > before, "missing admission on start or resume");
+                    assert_eq!(std::sync::Arc::strong_count(&held), 1);
+                }
                 match exit {
                     ManualSearchExit::Suspended(info) => {
                         assert_eq!(info.sequence, 1);
@@ -2308,12 +2327,13 @@ mod tests {
                 }
             }
         };
-        let reference = run(false);
+        let reference = run(false, false);
         assert_eq!(reference.0.progress.evaluated_candidates, 2);
         assert!(reference.0.best.as_ref().unwrap().score > 0.0);
         assert_eq!(reference.0.baseline.as_ref().unwrap().setup_count, 1);
         assert_eq!(reference.1.minutes.points.len(), 1);
-        assert_eq!(run(true), reference, "frontier, outcome, and ledger after a real resume");
+        assert_eq!(run(true, false), reference, "frontier, outcome, and ledger after a real resume");
+        assert_eq!(run(true, true), reference, "budgeted module must preserve the same resume and archive");
     }
 
     #[test]
