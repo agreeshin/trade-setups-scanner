@@ -22,6 +22,7 @@ struct Source {
     aggregates: Vec<Value>,
     earliest: i64,
     requests: Mutex<Vec<(String, Value)>>,
+    second_page: tokio::sync::Notify,
     changed: AtomicBool,
     repaired: AtomicBool,
     aggregate_changed: AtomicBool,
@@ -84,6 +85,9 @@ async fn saved(
     let from: i64 = q["fromUnix"].parse().unwrap();
     let to: i64 = q["toUnix"].parse().unwrap();
     let after = q.get("afterUnix").map(|s| s.parse::<i64>().unwrap());
+    if !agg && from == 0 && after == Some(4999 * 60) {
+        source.second_page.notify_one();
+    }
     let limit: usize = q["limit"].parse::<usize>().unwrap().min(if source.raw.len() > MAX_INPUTS { 5000 } else { 2 });
     let rows = if agg { &source.aggregates } else { &source.raw };
     // The fixture is ordered, except deliberately malformed small test cases.
@@ -423,6 +427,102 @@ async fn triangles_reuse_canonical_prefix_beyond_input_page_limit() {
     assert_eq!(status, StatusCode::OK, "{second}");
     assert!(Arc::ptr_eq(&cached, f.state.indicator_triangles.lock().await.as_ref().unwrap()));
     assert!(!f.source.requests.lock().unwrap().iter().any(|(kind, _)| kind == "raw"));
+}
+
+#[tokio::test]
+#[ignore = "mixed cold reads; run alone with --ignored --exact --nocapture"]
+async fn triangles_mixed_load_and_permit_recovery() {
+    use std::time::Instant;
+    let count = 66_572_i64;
+    let rows = (0..count).map(|i| {
+        let high = if matches!(i % 256, 2 | 6 | 10) { "120" } else { "102" };
+        let low = match i % 256 { 4 => "80", 8 => "88", _ => "98" };
+        candle_low(i * 60, low, high, "100")
+    }).collect();
+    let f = fixture(rows, vec![], 0).await;
+    let permits = &f.state.requests;
+    let capacity = permits.available_permits();
+    let check_recovery = || {
+        assert_eq!(permits.available_permits(), capacity);
+        let all = permits.try_acquire_many(capacity as u32).unwrap();
+        assert_eq!(permits.available_permits(), 0);
+        drop(all);
+        assert_eq!(permits.available_permits(), capacity);
+    };
+    let mut node = triangles(json!(["1m"]));
+    node["params"] = json!({"timeframes":["1m","15m","1h"],"leftBars":1,"rightBars":1,
+        "atrPeriod":2,"minWaveAtr":0.2,"minHeightAtr":1.0,"minCompressionPct":20.0});
+    let end = count * 60;
+    let heavy = |at| body("5m", end - 86400, end, at, vec![node.clone()]);
+    let short = body("1m", 0, 3600, 3600, vec![rsi("short")]);
+    // Drop the actual handler future only after the first page was consumed.
+    {
+        let cancelled = request(&f, heavy(end));
+        tokio::pin!(cancelled);
+        tokio::select! {
+            _ = f.source.second_page.notified() => assert_eq!(permits.available_permits(), capacity - 1),
+            _ = &mut cancelled => panic!("request ended before cancellation"),
+        }
+    }
+    check_recovery();
+    assert!(f.state.indicator_triangles.lock().await.is_none());
+    f.source.requests.lock().unwrap().clear();
+
+    let shared = &f;
+    let timed = |label: &'static str, payload| async move {
+        let start = Instant::now();
+        let (status, result) = request(shared, payload).await;
+        eprintln!("{label}: {:?}", start.elapsed());
+        assert_eq!(status, StatusCode::OK, "{label}: {}", result["error"]);
+        result
+    };
+    let a = timed("cold A", heavy(end - 60));
+    let b = timed("cold B", heavy(end));
+    tokio::pin!(a, b);
+    // Each reader can signal only once. Keep polling both during the light requests.
+    let light = async {
+        let cursor = (4999 * 60).to_string();
+        loop {
+            f.source.second_page.notified().await;
+            let calls = f.source.requests.lock().unwrap();
+            if calls.iter().filter(|(k, q)| k == "raw" && q["afterUnix"] == cursor).count() == 2 {
+                break;
+            }
+        }
+        assert_eq!(permits.available_permits(), capacity - 2);
+        let (result, ()) = tokio::join!(timed("RSI", short.clone()), async {
+            let start = Instant::now();
+            let (status, _) = http(&f.app, "GET", "/v1/chart/indicators", Value::Null, Some("test-key"), None, false).await;
+            eprintln!("catalog: {:?}", start.elapsed());
+            assert_eq!(status, StatusCode::OK);
+        });
+        assert_eq!(permits.available_permits(), capacity - 2);
+        result
+    };
+    let r = tokio::select! {
+        result = light => result,
+        _ = &mut a => panic!("A completed before light requests"),
+        _ = &mut b => panic!("B completed before light requests"),
+    };
+    let (a, b) = tokio::join!(a, b);
+    check_recovery();
+    assert_eq!(a["instances"][0]["triangles"].as_array().unwrap().len(), 5);
+    assert_eq!(b["instances"][0]["triangles"].as_array().unwrap().len(), 6);
+    for (payload, result) in [(heavy(end - 60), a), (heavy(end), b), (short, r)] {
+        let fresh = super::super::chart_router(Arc::new(ChartState::new(
+            f.state.auth.clone(), f.state.market.clone(), f.state.pool.clone(),
+        )));
+        let (status, reference) = http(&fresh, "POST", "/v1/chart/indicator-requests", payload, Some("test-key"), None, false).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(result["manifests"], reference["manifests"]);
+        assert_eq!(result["instances"], reference["instances"]);
+    }
+    eprintln!("permits={capacity} recovered after cancellation and completion; parity=3/3");
+    if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
+        if let Some(peak) = status.lines().find(|line| line.starts_with("VmHWM:")) {
+            eprintln!("test process {peak}");
+        }
+    }
 }
 
 #[tokio::test]
