@@ -103,12 +103,22 @@ pub async fn detail(pool: &PgPool, owner: &str, study: i64, zone: &str) -> Resul
             DisplaySource::available("persisted_post_study",format!("{}:{}:{}",study,value["revision"],value["jobId"]),true)
         };
         let combined=match (&source,metadata) {
-            (Ok(source),Some(metadata))=>{
-                let artifact=source.artifact.clone();let objective=source.objective;
+            (Ok(_),Some(Err(reason)))=>projection::CombinedProjection::unavailable(reason),
+            (Ok(source),Some(Ok((cutoff,revision,job_id))))=>'compute: {
+                let Some(artifact) = &source.artifact else {
+                    break 'compute projection::CombinedProjection::unavailable("original_model_unavailable");
+                };
+                let Some(permit) = crate::resources::ComputeBudget::process().try_acquire(1, 32 << 20, 0) else {
+                    break 'compute projection::CombinedProjection::unavailable("forecast_busy");
+                };
+                let artifact=artifact.clone();let objective=source.objective;
                 let daily=snapshot.actual_utc_daily;
                 // Numerical work owns bounded inputs off the async I/O executor.
-                match tokio::task::spawn_blocking(move||projection::project(artifact.as_ref(),objective,
-                    metadata.as_ref().map(|(cutoff,revision,job_id)|PublishedActual{daily:&daily,cutoff:*cutoff,revision:*revision,job_id}).map_err(|reason|*reason))).await {
+                match tokio::task::spawn_blocking(move|| {
+                    let _permit = permit;
+                    projection::project(Some(&artifact),objective,
+                        Ok(PublishedActual{daily:&daily,cutoff,revision,job_id:&job_id}))
+                }).await {
                     Ok(model)=>model,
                     Err(_)=>{
                         setups_db::diagnostics::emit(setups_db::diagnostics::Level::Error,"study_combined_projection_failed",json!({"studyId":study,"code":"combined_evaluation_failed"}));

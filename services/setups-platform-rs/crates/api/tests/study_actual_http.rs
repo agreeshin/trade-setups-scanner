@@ -1398,6 +1398,16 @@ async fn combined_display_canonical_golden_and_repeatable_revision_snapshot() {
                     TrendMode::Blend => "blend",
                 });
                 publish_combined_fixture(&pool,id,&g,&source,&identity,&job_id,&g.actual_rows,&report).await;
+                if recipe_index == 0 && mode == TrendMode::Mean {
+                    let budget = setups_api::resources::ComputeBudget::process();
+                    let held = budget.try_acquire(std::thread::available_parallelism().unwrap().get(), 32 << 20, 0).unwrap();
+                    let (status, busy) = http(&app,"GET",&path).await;
+                    assert_eq!(status, StatusCode::OK);
+                    assert_eq!(busy["originalReport"], before["originalReport"]);
+                    assert_eq!(busy["report"]["combinedProjection"]["availability"]["reason"], "forecast_busy");
+                    assert_eq!(busy["report"]["display"]["actual"]["availability"]["status"], "available");
+                    drop(held);
+                }
                 let immutable: Value = sqlx::query_scalar("select jsonb_build_object('study',to_jsonb(s),'artifact',to_jsonb(a),'actual',to_jsonb(h)) from optimization_studies s join study_expectancy_artifacts a on a.source_study_id=s.id join study_actualizations h on h.study_id=s.id where s.id=$1").bind(id).fetch_one(&pool).await.unwrap();
                 let (status,completed) = http(&app,"GET",&path).await; assert_eq!(status,StatusCode::OK,"{completed}");
                 let model = &completed["report"]["combinedProjection"];
