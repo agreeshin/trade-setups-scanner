@@ -108,6 +108,7 @@ async fn prepare(state: &ChartState, request: Request) -> Result<contract::Respo
                     timeframe,
                     &before,
                     &mut budget,
+                    request.instances.iter().any(|i| matches!(i, Instance::Triangles { .. })),
                 )
                 .await?,
             );

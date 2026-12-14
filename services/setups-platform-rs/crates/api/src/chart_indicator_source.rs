@@ -15,9 +15,11 @@ mod aggregate;
 #[path = "chart_indicator_raw.rs"]
 mod raw;
 
+type Chunk = Arc<(Vec<Option<SourceBar>>, String)>;
+
 pub struct Prepared {
     pub manifest: Manifest,
-    inputs: Vec<Arc<(Vec<Option<SourceBar>>, String)>>,
+    inputs: Vec<Chunk>,
     skip: usize,
 }
 
@@ -29,7 +31,7 @@ pub struct SourceBar {
 }
 
 // One instrument's complete fixed-size chunks, at most 32 chunks (524288 rows).
-// The incomplete last chunk is request-owned and never retained.
+// Triangles may additionally retain one contiguous partial chunk, shared with Prepared.
 const RAW_CHUNK: i64 = 16_384 * 60;
 const CHUNK_ROWS: usize = (RAW_CHUNK / 60) as usize;
 const MAX_CACHED_CHUNKS: usize = 32;
@@ -38,14 +40,15 @@ pub struct RawPrefix {
     instrument_id: i64,
     from: i64,
     token: Option<TailReadToken>,
-    chunks: Vec<Arc<(Vec<Option<SourceBar>>, String)>>,
+    chunks: Vec<Chunk>,
+    tail: Option<raw::Tail>,
 }
 
 // For an already guarded Prepared: a growing last chunk cannot be compared
 // by digest, so retain just its computational inputs, including missing rows.
 pub(super) struct MinutePrefix {
     hashes: Vec<String>,
-    tail: Option<Arc<(Vec<Option<SourceBar>>, String)>>,
+    tail: Option<Chunk>,
 }
 
 impl Prepared {
@@ -226,6 +229,7 @@ pub async fn prepare(
     timeframe: &str,
     token: &TailReadToken,
     budget: &mut Budget,
+    reuse_tail: bool,
 ) -> Result<Prepared, ChartError> {
     let end = bounds(timeframe, scope.as_of)?.0;
     let from = bounds(timeframe, earliest)?.0;
@@ -239,33 +243,45 @@ pub async fn prepare(
     let (chunks, source_token, digest) = if timeframe == "1m" {
         if raw_count <= 16_384 {
             budget.reserve(raw_count)?;
-            let (rows, token, digest) = raw::read(state, scope, from, end, budget).await?.with_token(token.clone());
-            (vec![Arc::new((rows, digest.clone()))], token, digest)
+            let chunk = raw::read(state, scope, from, end, budget, None).await?.chunk;
+            let hash = chunk.1.clone();
+            (vec![chunk], token.clone(), hash)
         } else {
-            let (old_token, mut chunks) = {
+            let (old_token, mut chunks, mut tail) = {
                 let cached = state.indicator_raw_prefix.lock().await;
                 if cached.instrument_id == scope.instrument_id && cached.from == from {
-                    (cached.token.clone(), cached.chunks.clone())
-                } else { (None, Vec::new()) }
+                    let tail = cached.tail.as_ref().filter(|t| reuse_tail
+                        && cached.chunks.len() * CHUNK_ROWS + t.chunk.0.len() <= raw_count);
+                    (cached.token.clone(), cached.chunks.clone(), tail.cloned())
+                } else { (None, Vec::new(), None) }
             };
-            chunks.truncate(raw_count / (RAW_CHUNK / 60) as usize);
-            let cached_end = from + chunks.len() as i64 * RAW_CHUNK;
+            chunks.truncate(raw_count / CHUNK_ROWS);
+            let cached_end = from + chunks.len() as i64 * RAW_CHUNK
+                + tail.as_ref().map_or(0, |t| t.chunk.0.len() as i64 * 60);
             if !chunks.is_empty() {
                 let prefix_scope = Scope { as_of: cached_end, ..scope.clone() };
-                if !matches!(guard(&state.market, &prefix_scope, old_token).await, Ok((_, start)) if start == earliest) { chunks.clear(); }
+                if !matches!(guard(&state.market, &prefix_scope, old_token).await, Ok((_, start)) if start == earliest) {
+                    chunks.clear();
+                    tail = None;
+                }
             }
             let mut inputs = Vec::new();
             let mut digest = Sha256::new();
             let mut start = from;
             let mut retained = Vec::new();
+            let mut retained_tail = None;
             while start < end {
                 let stop = end.min(start + RAW_CHUNK);
                 let index = ((start - from) / RAW_CHUNK) as usize;
                 let chunk = if stop - start == RAW_CHUNK && index < chunks.len() {
                     chunks[index].clone()
                 } else {
-                    let (rows, _, hash) = raw::read(state, scope, start, stop, &mut Budget::default()).await?.with_token(token.clone());
-                    Arc::new((rows, hash))
+                    let read = raw::read(state, scope, start, stop, &mut Budget::default(), tail.take()).await?;
+                    let chunk = read.chunk.clone();
+                    if reuse_tail && index == retained.len() && stop - start < RAW_CHUNK {
+                        retained_tail = Some(read);
+                    }
+                    chunk
                 };
                 digest.update(chunk.1.as_bytes());
                 if stop - start == RAW_CHUNK && retained.len() < MAX_CACHED_CHUNKS { retained.push(chunk.clone()); }
@@ -276,7 +292,7 @@ pub async fn prepare(
             // this request's causal source snapshot.
             let (_, verified_start) = guard(&state.market, scope, Some(token.clone())).await?;
             if verified_start != earliest { return Err(ChartError::changed()); }
-            *state.indicator_raw_prefix.lock().await = RawPrefix { instrument_id: scope.instrument_id, from, token: Some(token.clone()), chunks: retained };
+            *state.indicator_raw_prefix.lock().await = RawPrefix { instrument_id: scope.instrument_id, from, token: Some(token.clone()), chunks: retained, tail: retained_tail };
             (inputs, token.clone(), hex(digest.finalize()))
         }
     } else {
