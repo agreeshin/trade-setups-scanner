@@ -1064,8 +1064,25 @@ async fn actual_module_selected_by_saved_identity() {
         assert_eq!(queued["sourceFacts"]["params"], params);
         assert_eq!(queued["sourceFacts"]["selectionFromOpenUnix"], start-120);
         assert_eq!(queued["work_minutes"], 16);
+        let budget = setups_api::resources::ComputeBudget::process();
+        let cpus = std::thread::available_parallelism().unwrap().get();
+        let held = budget.try_acquire(cpus, 0, 0).unwrap();
+        let slots = held.threads();
+        let before = market.calls.load(Ordering::SeqCst);
         let runtime = start_actual_runtime_with_modules(state.clone(), 2, ALLOWED).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while market.calls.load(Ordering::SeqCst) == before {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.expect("module input must not wait for CPU admission");
+        // Hold all slots across a full admission turn, including for non-built-in detectors.
+        assert!(tokio::time::timeout(Duration::from_millis(500), wait(&pool, study, "completed")).await.is_err());
+        assert_eq!(db::get(&pool,"admin",study).await.unwrap().unwrap()["status"], "running");
+        assert!(!sqlx::query_scalar::<_,bool>("select exists(select 1 from replay_runs where actual_study_id=$1)")
+            .bind(study).fetch_one(&pool).await.unwrap());
+        drop(held);
         let done = wait(&pool,study,"completed").await;
+        assert_eq!(budget.try_acquire(cpus, 0, 0).unwrap().threads(), slots);
         for key in ["sourceFacts","source_identity","job_id","revision","observed_through_unix"] {
             assert_eq!(done[key],queued[key], "changed {key}");
         }
