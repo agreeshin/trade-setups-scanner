@@ -1,6 +1,6 @@
 import { LineSeries, LineStyle, version, type IChartApi, type IPriceLine, type IPrimitivePaneRenderer, type ISeriesApi, type ISeriesPrimitive, type Logical, type PrimitiveHoveredItem, type SeriesAttachedParameter, type UTCTimestamp } from "lightweight-charts";
-import type { ChartRange, ChartTimeframe } from "./chart-api";
-import { computationKey, defaultImbalanceStyles, imbalanceSegmentKey, indicatorLineDash, indicatorName, qualityLabel, type ChartIndicator, type ImbalanceStyle, type IndicatorDivergence, type IndicatorImbalanceSegment, type IndicatorPresentation, type IndicatorRay, type IndicatorResponse, type IndicatorResult, type IndicatorValue } from "./chart-indicators";
+import { bucketAt, type ChartRange, type ChartTimeframe } from "./chart-api";
+import { TRIANGLE_TIMEFRAMES, computationKey, defaultImbalanceStyles, defaultTriangleStyle, imbalanceSegmentKey, indicatorLineDash, indicatorName, qualityLabel, type ChartIndicator, type ImbalanceStyle, type IndicatorDivergence, type IndicatorImbalanceSegment, type IndicatorPresentation, type IndicatorRay, type IndicatorResponse, type IndicatorResult, type IndicatorTriangle, type IndicatorValue, type TrianglePresentation } from "./chart-indicators";
 import { logicalAtTime } from "./chart-navigation";
 import { formatUnix } from "./datetime-format";
 
@@ -30,6 +30,96 @@ interface RenderDivergence { id: string; zone: IndicatorDivergence; style: Chart
 interface DivergenceGeometry extends RenderDivergence { left: number; right: number }
 interface RenderImbalance { id: string; segment: IndicatorImbalanceSegment; style: ImbalanceStyle }
 interface ImbalanceGeometry extends RenderImbalance { left: number; right: number; top: number; bottom: number }
+interface RenderTriangle { id: string; triangle: IndicatorTriangle; style: TrianglePresentation }
+interface TriangleGeometry extends RenderTriangle { startX: number; endX: number; upperStartY: number; upperEndY: number; lowerStartY: number; lowerEndY: number; marker?: { x: number; y: number } }
+
+/** Server-owned frozen triangle geometry. Same/lower chart periods show both boundaries;
+ * coarser periods show one bounded marker at the temporal center without client detection. */
+export class ChartTrianglePrimitive implements ISeriesPrimitive, IPrimitivePaneRenderer {
+  private triangles: RenderTriangle[] = [];
+  private geometry: TriangleGeometry[] | undefined;
+  private requestUpdate: (() => void) | undefined;
+  private readonly views = [{ renderer: () => this }];
+  constructor(private readonly chart: IChartApi, private readonly candles: ISeriesApi<"Candlestick">, private readonly timeframe: ChartTimeframe, private readonly domain: () => ChartRange | undefined) {}
+  attached({ requestUpdate }: SeriesAttachedParameter): void { this.requestUpdate = requestUpdate; }
+  detached(): void { this.requestUpdate = undefined; this.triangles = []; this.geometry = undefined; }
+  paneViews() { return this.views; }
+  updateAllViews(): void { this.geometry = undefined; }
+  setTriangles(triangles: RenderTriangle[]): void { this.triangles = triangles; this.geometry = undefined; this.requestUpdate?.(); }
+  private coordinates(): TriangleGeometry[] {
+    if (this.geometry) return this.geometry;
+    if (!this.triangles.length) return [];
+    this.geometry = []; const domain = this.domain(); if (!domain) return this.geometry;
+    const x = indicatorCoordinateTransform(this.chart, domain.from, this.timeframe); if (!x) return this.geometry;
+    const chartRank = TRIANGLE_TIMEFRAMES.indexOf(this.timeframe);
+    const bars = new Map<number, { high?: number; low?: number }>();
+    for (const bar of this.candles.data() as readonly { time: unknown; high?: number; low?: number }[]) if (typeof bar.time === "number") bars.set(bar.time, bar);
+    for (const entry of this.triangles) {
+      const triangle = entry.triangle; const values = [triangle.upperStart, triangle.upperEnd, triangle.lowerStart, triangle.lowerEnd].map(Number);
+      const ys = values.map((price) => this.candles.priceToCoordinate(price)); if (ys.some((value) => value === null)) continue;
+      const geometry: TriangleGeometry = { ...entry, startX: x.at(triangle.startAt), endX: x.at(triangle.endAt), upperStartY: ys[0]!, upperEndY: ys[1]!, lowerStartY: ys[2]!, lowerEndY: ys[3]! };
+      if (chartRank > TRIANGLE_TIMEFRAMES.indexOf(triangle.timeframe)) {
+        const center = triangle.startAt + Math.floor((triangle.endAt - triangle.startAt) / 2);
+        const bucket = bucketAt(center, this.timeframe); const bar = bars.get(bucket);
+        const price = triangle.direction === "bearish" ? bar?.low : bar?.high; if (price === undefined) continue;
+        const y = this.candles.priceToCoordinate(price); if (y === null) continue;
+        geometry.marker = { x: x.at(bucket), y: y + (triangle.direction === "bearish" ? entry.style.arrowSize : -entry.style.arrowSize) };
+      }
+      this.geometry.push(geometry);
+    }
+    return this.geometry;
+  }
+  draw(target: Parameters<IPrimitivePaneRenderer["draw"]>[0]): void {
+    target.useMediaCoordinateSpace(({ context, mediaSize }) => {
+      context.save(); context.beginPath(); context.rect(0, 0, mediaSize.width, mediaSize.height); context.clip();
+      for (const item of this.coordinates()) {
+        const { triangle, style } = item;
+        const directionStyle = triangle.direction === "bearish"
+          ? { color: style.bearishColor, width: style.bearishWidth, lineStyle: style.bearishLineStyle, textColor: style.bearishTextColor }
+          : triangle.direction === "bullish"
+            ? { color: style.bullishColor, width: style.bullishWidth, lineStyle: style.bullishLineStyle, textColor: style.bullishTextColor }
+            : { color: style.neutralArrowColor, width: style.bullishWidth, lineStyle: style.bullishLineStyle, textColor: style.neutralArrowColor };
+        if (item.marker) {
+          const color = triangle.direction === "bullish" ? style.bullishArrowColor : triangle.direction === "bearish" ? style.bearishArrowColor : style.neutralArrowColor;
+          context.fillStyle = color; context.textAlign = "center"; context.textBaseline = "middle"; context.font = `${style.arrowSize}px sans-serif`;
+          context.fillText(triangle.direction === "bullish" ? "▼" : triangle.direction === "bearish" ? "▲" : "◆", item.marker.x, item.marker.y);
+          const offset = (style.arrowSize + style.textSize) / 2 + 3;
+          context.fillStyle = directionStyle.textColor; context.font = `${style.textSize}px sans-serif`;
+          context.fillText(`▷ ${triangle.timeframe}`, item.marker.x, item.marker.y + (triangle.direction === "bearish" ? offset : -offset)); continue;
+        }
+        context.strokeStyle = directionStyle.color; context.lineWidth = directionStyle.width; context.setLineDash(indicatorLineDash({ width: directionStyle.width, lineStyle: directionStyle.lineStyle }));
+        context.beginPath(); context.moveTo(item.startX, item.upperStartY); context.lineTo(item.endX, item.upperEndY); context.stroke();
+        context.strokeStyle = directionStyle.color; context.lineWidth = directionStyle.width; context.setLineDash(indicatorLineDash({ width: directionStyle.width, lineStyle: directionStyle.lineStyle }));
+        context.beginPath(); context.moveTo(item.startX, item.lowerStartY); context.lineTo(item.endX, item.lowerEndY); context.stroke();
+        if (style.showTouches) for (const touch of triangle.touches) {
+          const y = this.candles.priceToCoordinate(Number(touch.price)); if (y === null) continue;
+          context.fillStyle = directionStyle.color; context.beginPath(); context.arc(indicatorTimeCoordinate(this.chart, touch.at, this.domain()!.from, this.timeframe)!, y, 3, 0, Math.PI * 2); context.fill();
+        }
+        if (style.showPole && triangle.pole) {
+          const y0 = this.candles.priceToCoordinate(Number(triangle.pole.startPrice)); const y1 = this.candles.priceToCoordinate(Number(triangle.pole.endPrice));
+          if (y0 !== null && y1 !== null) { context.strokeStyle = directionStyle.textColor; context.lineWidth = 1; context.setLineDash([4, 3]); context.beginPath(); context.moveTo(indicatorTimeCoordinate(this.chart, triangle.pole.startAt, this.domain()!.from, this.timeframe)!, y0); context.lineTo(indicatorTimeCoordinate(this.chart, triangle.pole.endAt, this.domain()!.from, this.timeframe)!, y1); context.stroke(); }
+        }
+        if (style.showAvailableAt) {
+          const ratio = (triangle.availableAt - triangle.startAt) / (triangle.endAt - triangle.startAt); const markerX = item.startX + (item.endX - item.startX) * ratio;
+          context.strokeStyle = directionStyle.textColor; context.lineWidth = 1; context.setLineDash([2, 2]); context.beginPath(); context.moveTo(markerX, item.upperStartY + (item.upperEndY - item.upperStartY) * ratio); context.lineTo(markerX, item.lowerStartY + (item.lowerEndY - item.lowerStartY) * ratio); context.stroke();
+        }
+      }
+      context.restore();
+    });
+  }
+  hitTest(x: number, y: number): PrimitiveHoveredItem | null {
+    const item = this.coordinates().findLast((entry) => entry.marker ? Math.hypot(x - entry.marker.x, y - entry.marker.y) <= entry.style.arrowSize
+      : x >= Math.min(entry.startX, entry.endX) - 4 && x <= Math.max(entry.startX, entry.endX) + 4 && y >= Math.min(entry.upperStartY, entry.upperEndY, entry.lowerStartY, entry.lowerEndY) - 6 && y <= Math.max(entry.upperStartY, entry.upperEndY, entry.lowerStartY, entry.lowerEndY) + 6);
+    return item ? { externalId: item.id, zOrder: "normal", distance: 0, cursorStyle: "crosshair" } : null;
+  }
+  describe(id: string): string | undefined {
+    const item = this.triangles.find((entry) => entry.id === id); if (!item) return undefined;
+    const triangle = item.triangle; const kind = triangle.kind === "ascending" ? "восходящий" : triangle.kind === "descending" ? "нисходящий" : "симметричный";
+    const direction = triangle.direction === "bullish" ? "бычий" : triangle.direction === "bearish" ? "медвежий" : "нейтральный";
+    const state = { active: "активен", breakoutUp: "пробой вверх", breakoutDown: "пробой вниз", invalidated: "разрушен", expired: "истёк" }[triangle.state];
+    return `Треугольник ${triangle.timeframe} · ${kind}, ${direction} · ${state} · сжатие ${triangle.compressionPct}% · касаний ${triangle.touches.length} · флагшток ${triangle.poleRatio} · распознан ${formatUnix(triangle.availableAt)}${triangle.retestAt === null ? "" : ` · ретест ${formatUnix(triangle.retestAt)}`}`;
+  }
+}
 
 /** Server-owned segment rectangles, one bounded primitive/cache for all timeframes and instances.
  * Clip the original border, not a viewport-sized surrogate (which invents edges while panning). */
@@ -368,6 +458,7 @@ export class ChartIndicatorRenderer {
   private readonly rays: ChartRayPrimitive;
   private readonly divergences: ChartDivergencePrimitive;
   private readonly imbalances: ChartImbalancePrimitive;
+  private readonly triangles: ChartTrianglePrimitive;
   private rsi: RsiLayer | undefined;
   private settings: readonly ChartIndicator[] = [];
   private response: IndicatorResponse | undefined;
@@ -378,6 +469,7 @@ export class ChartIndicatorRenderer {
     this.rays = new ChartRayPrimitive(chart, candles, timeframe, domain); candles.attachPrimitive(this.rays);
     this.divergences = new ChartDivergencePrimitive(chart, candles, timeframe, domain); candles.attachPrimitive(this.divergences);
     this.imbalances = new ChartImbalancePrimitive(chart, candles, timeframe, domain); candles.attachPrimitive(this.imbalances);
+    this.triangles = new ChartTrianglePrimitive(chart, candles, timeframe, domain); candles.attachPrimitive(this.triangles);
   }
   update(settings: readonly ChartIndicator[], response: IndicatorResponse | undefined): void {
     this.settings = settings; this.response = response;
@@ -447,11 +539,20 @@ export class ChartIndicatorRenderer {
         style: styles[`${segment.direction}${segment.endAt === null ? "Open" : "Filled"}`] });
     }
     this.imbalances.setSegments(segments);
+    const triangles: RenderTriangle[] = [];
+    for (const item of this.settings) if (item.visible && item.computation.definitionId === "triangles") {
+      const style = item.presentation.triangleStyle ?? defaultTriangleStyle();
+      for (const triangle of this.result(item)?.triangles ?? []) {
+        if (triangle.state === "invalidated" ? !style.showInvalidated : triangle.state !== "active" && !style.showCompleted) continue;
+        triangles.push({ id: `${item.computation.instanceId}/${triangle.id}`, triangle, style });
+      }
+    }
+    this.triangles.setTriangles(triangles);
   }
   tooltip(at: number, hoveredId: string | undefined): string {
     const labels: string[] = [];
     if (hoveredId) {
-      const description = this.rays.describe(hoveredId) || (this.divergences.describe(hoveredId) ?? this.imbalances.describe(hoveredId));
+      const description = this.rays.describe(hoveredId) || (this.divergences.describe(hoveredId) ?? this.imbalances.describe(hoveredId) ?? this.triangles.describe(hoveredId));
       if (description) labels.push(description);
     }
     for (const item of this.settings) if (item.visible && item.computation.definitionId === "rsi-wilder") {
@@ -487,5 +588,5 @@ export class ChartIndicatorRenderer {
     this.ratio = next; this.applyRatio(); this.onRatio(next);
   }
   cancelResize(): void { if (this.resizing) { this.resizing = false; this.applyRatio(); } }
-  dispose(): void { this.candles.detachPrimitive(this.rays); this.candles.detachPrimitive(this.divergences); this.candles.detachPrimitive(this.imbalances); this.removeRsi(); this.settings = []; this.response = undefined; this.resizing = false; }
+  dispose(): void { this.candles.detachPrimitive(this.rays); this.candles.detachPrimitive(this.divergences); this.candles.detachPrimitive(this.imbalances); this.candles.detachPrimitive(this.triangles); this.removeRsi(); this.settings = []; this.response = undefined; this.resizing = false; }
 }

@@ -7,6 +7,8 @@ pub(super) mod compute;
 mod contract;
 #[path = "chart_indicator_imbalance.rs"]
 mod imbalance;
+#[path = "chart_indicator_triangles.rs"]
+pub(super) mod triangles;
 #[path = "chart_indicator_source.rs"]
 pub(super) mod source;
 use super::{ChartError, ChartState};
@@ -170,6 +172,10 @@ async fn prepare(state: &ChartState, request: Request) -> Result<contract::Respo
                 name: "zones",
                 quality: result.quality.clone(),
             }],
+            Instance::Triangles { .. } => vec![OutputReadiness {
+                name: "triangles",
+                quality: result.quality.clone(),
+            }],
             Instance::Imbalance { .. } => vec![OutputReadiness {
                 name: "imbalance-segments",
                 quality: result.quality.clone(),
@@ -178,6 +184,7 @@ async fn prepare(state: &ChartState, request: Request) -> Result<contract::Respo
         output_items += result.values.len()
             + result.events.len()
             + result.objects.len()
+            + result.triangles.iter().flatten().map(|t| 1 + t.touches.len() + usize::from(t.pole.is_some())).sum::<usize>()
             + result.zones.as_ref().map_or(0, Vec::len)
             + result.imbalance_segments.as_ref().map_or(0, Vec::len);
         if output_items > MAX_OUTPUT_ITEMS {

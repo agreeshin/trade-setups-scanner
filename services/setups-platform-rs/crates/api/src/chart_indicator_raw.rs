@@ -63,13 +63,10 @@ pub async fn read(
                 return Err(ChartError::source());
             }
             budget.digest(&mut digest, row)?;
-            rows[((at - from) / 60) as usize] = Some(bar(
-                at,
-                at + 60,
-                &c.high,
-                &c.low,
-                &c.close,
-            )?);
+            let mut minute = bar(at, at + 60, &c.high, &c.low, &c.close)?;
+            // Only volume consumers require exact Fixed precision.
+            minute.volume = c.volume.parse().ok();
+            rows[((at - from) / 60) as usize] = Some(minute);
             previous = at;
         }
         let next = cursor(

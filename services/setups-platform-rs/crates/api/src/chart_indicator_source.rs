@@ -21,15 +21,17 @@ pub struct Prepared {
     skip: usize,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub struct SourceBar {
     pub bar: Bar,
     pub low: Fixed,
+    pub volume: Option<Fixed>,
 }
 
 // One instrument's complete fixed-size chunks, at most 32 chunks (524288 rows).
 // The incomplete last chunk is request-owned and never retained.
 const RAW_CHUNK: i64 = 16_384 * 60;
+const CHUNK_ROWS: usize = (RAW_CHUNK / 60) as usize;
 const MAX_CACHED_CHUNKS: usize = 32;
 #[derive(Default)]
 pub struct RawPrefix {
@@ -38,7 +40,40 @@ pub struct RawPrefix {
     token: Option<TailReadToken>,
     chunks: Vec<Arc<(Vec<Option<SourceBar>>, String)>>,
 }
+
+// For an already guarded Prepared: a growing last chunk cannot be compared
+// by digest, so retain just its computational inputs, including missing rows.
+pub(super) struct MinutePrefix {
+    hashes: Vec<String>,
+    tail: Option<Arc<(Vec<Option<SourceBar>>, String)>>,
+}
+
 impl Prepared {
+    pub(super) fn minute_prefix(&self) -> MinutePrefix {
+        let full = self.manifest.input_count / CHUNK_ROWS;
+        MinutePrefix {
+            hashes: self.inputs[..full].iter().map(|chunk| chunk.1.clone()).collect(),
+            tail: self.inputs.get(full).cloned(),
+        }
+    }
+
+    pub(super) fn extends_minutes(&self, old: &Manifest, proof: &MinutePrefix) -> bool {
+        let m = &self.manifest;
+        self.skip == 0 && m.timeframe == "1m" && old.timeframe == m.timeframe
+            && old.instrument_id == m.instrument_id && old.venue == m.venue
+            && old.category == m.category && old.symbol == m.symbol && old.source == m.source
+            && old.canonical_start == m.canonical_start && old.canonical_end < m.canonical_end
+            && old.input_count < m.input_count
+            && proof.hashes.iter().eq(self.inputs.iter().take(proof.hashes.len()).map(|c| &c.1))
+            && proof.tail.as_ref().is_none_or(|tail| {
+                self.inputs.get(proof.hashes.len()).is_some_and(|chunk| chunk.0.starts_with(&tail.0))
+            })
+    }
+
+    pub(super) fn minutes_from(&self, offset: usize) -> impl Iterator<Item = &Option<SourceBar>> {
+        self.inputs[offset / CHUNK_ROWS..].iter().flat_map(|chunk| chunk.0.iter()).skip(offset % CHUNK_ROWS)
+    }
+
     pub fn inputs(&self) -> impl Iterator<Item = &Option<SourceBar>> {
         self.inputs.iter().flat_map(|chunk| chunk.0.iter()).skip(self.skip)
     }
@@ -336,6 +371,7 @@ pub fn bar(
             close,
         },
         low,
+        volume: None,
     })
 }
 

@@ -1,9 +1,45 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { chartIndicatorCatalogFixture, chartIndicatorResponseFixture, divergenceComputation, imbalanceComputation, pivotComputation, rsiComputation } from "../../test/chart-indicator-fixture";
+import { chartIndicatorCatalogFixture, chartIndicatorResponseFixture, divergenceComputation, imbalanceComputation, pivotComputation, rsiComputation, triangleComputation } from "../../test/chart-indicator-fixture";
 import { IMBALANCE_TIMEFRAMES, MAX_INDICATOR_ITEMS, computationKey, createChartIndicator, getIndicatorCatalog, imbalanceSegmentKey, parseIndicatorCatalog, parseIndicatorResponse, requestChartIndicators, type IndicatorScope } from "./chart-indicators";
 const scope: IndicatorScope = { instrumentId: 7, timeframe: "1m", from: 60_000, to: 72_000, asOf: 73_200 };
 afterEach(() => vi.unstubAllGlobals());
 describe("server-only indicator wire", () => {
+  it("creates triangles v1 with every PRD default, explicit styles and order-sensitive timeframes", () => {
+    const definition = parseIndicatorCatalog(chartIndicatorCatalogFixture).definitions.find((item) => item.id === "triangles")!;
+    const indicator = createChartIndicator(definition, "triangle-1"); expect(indicator.computation).toEqual(triangleComputation);
+    expect(indicator.presentation.triangleStyle).toEqual({ bullishColor: "#22c55e", bullishWidth: 2, bullishLineStyle: "solid", bearishColor: "#ef4444", bearishWidth: 2, bearishLineStyle: "solid", bullishArrowColor: "#22c55e", bearishArrowColor: "#ef4444", neutralArrowColor: "#eab308", arrowSize: 12, bullishTextColor: "#22c55e", bearishTextColor: "#ef4444", textSize: 11, showTouches: true, showPole: true, showAvailableAt: true, showCompleted: true, showInvalidated: true });
+    expect(computationKey({ ...triangleComputation, params: { ...triangleComputation.params, timeframes: ["15m", "5m", "30m", "1h", "4h"] } })).not.toBe(computationKey(triangleComputation));
+    expect(() => parseIndicatorCatalog({ ...chartIndicatorCatalogFixture, definitions: [{ ...definition, parameters: definition.parameters.filter((parameter) => parameter.name !== "touchAtr") }] })).toThrow("Некорректное");
+  });
+  it("parses frozen triangle geometry and rejects future, duplicate, malformed and unselected output", () => {
+    const response = chartIndicatorResponseFixture(scope, [triangleComputation]); const triangle = response.instances[0]!.triangles![0]!;
+    expect(parseIndicatorResponse(response, scope, [triangleComputation]).instances[0]!.triangles![0]).toEqual(triangle);
+    for (const change of [{ availableAt: scope.asOf + 1 }, { timeframe: "2m" }, { upperEnd: "99" }, { compressionPct: 101 }, { state: "forming" }]) {
+      const copy = structuredClone(response); Object.assign(copy.instances[0]!.triangles![0]!, change); expect(() => parseIndicatorResponse(copy, scope, [triangleComputation])).toThrow("несовместимый");
+    }
+    const duplicate = structuredClone(response); duplicate.instances[0]!.triangles!.push(structuredClone(triangle)); expect(() => parseIndicatorResponse(duplicate, scope, [triangleComputation])).toThrow();
+    const missing = structuredClone(response); delete missing.instances[0]!.triangles; expect(() => parseIndicatorResponse(missing, scope, [triangleComputation])).toThrow();
+    const foreign = chartIndicatorResponseFixture(scope, [rsiComputation]); foreign.instances[0]!.triangles = [triangle]; expect(() => parseIndicatorResponse(foreign, scope, [rsiComputation])).toThrow();
+  });
+  it("keeps the breakout geometry when a later retest becomes known", () => {
+    const response = chartIndicatorResponseFixture(scope, [triangleComputation]);
+    const triangle = response.instances[0]!.triangles![0]!;
+    const parse = () => parseIndicatorResponse(response, scope, [triangleComputation]);
+    const endAt = triangle.endAt;
+    for (const state of ["breakoutUp", "breakoutDown"] as const) {
+      triangle.state = state;
+      triangle.direction = state === "breakoutUp" ? "bullish" : "bearish";
+      triangle.retestAt = scope.asOf;
+      expect(parse().instances[0]!.triangles![0]).toMatchObject({ endAt, retestAt: scope.asOf });
+      for (const at of [endAt - 1, endAt, scope.asOf + 1]) {
+        triangle.retestAt = at;
+        expect(parse).toThrow("несовместимый");
+      }
+    }
+    triangle.state = "active";
+    triangle.retestAt = scope.asOf;
+    expect(parse).toThrow("несовместимый");
+  });
   it("creates multi-timeframe imbalance v1 defaults and keeps all four independent styles out of computation identity", () => {
     const definition = parseIndicatorCatalog(chartIndicatorCatalogFixture).definitions.find((item) => item.id === "imbalance")!;
     const indicator = createChartIndicator(definition, "imbalance-1");

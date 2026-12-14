@@ -86,7 +86,8 @@ async fn saved(
     // The fixture is ordered, except deliberately malformed small test cases.
     let candidates = if source.raw.len() > MAX_INPUTS && !agg {
         let start = rows.partition_point(|r| r["openTimeUnix"].as_i64().unwrap() < from.max(after.map_or(from, |at| at + 1)));
-        &rows[start..]
+        let stop = rows.partition_point(|r| r["openTimeUnix"].as_i64().unwrap() < to);
+        &rows[start..stop]
     } else { rows.as_slice() };
     let mut rows: Vec<Value> = candidates
         .iter()
@@ -111,7 +112,9 @@ async fn saved(
         rows.push(rows[0].clone());
     }
     if !agg {
-        return Json(json!({"candles":rows,"nextCursorUnix":next}));
+        let mut response = json!({"nextCursorUnix":next});
+        response["candles"] = Value::Array(rows);
+        return Json(response);
     }
     assert_eq!(q["includeCurrent"], "false");
     assert_eq!(q["includePartial"], "false");
@@ -216,6 +219,200 @@ fn pivot() -> Value {
 }
 fn divergence() -> Value {
     json!({"definitionId":"rsi-divergence","version":1,"instanceId":"div","params":{"length":2,"leftBars":1,"rightBars":1,"maxLag":0,"maxDistance":10,"minMultiplicity":1}})
+}
+
+fn triangles(tfs: Value) -> Value {
+    json!({"definitionId":"triangles","version":1,"instanceId":"tri","params":{"timeframes":tfs}})
+}
+
+#[test]
+fn triangle_contract_preserves_priority_and_rejects_bad_periods() {
+    let normalize = |tfs| serde_json::from_value::<Request>(body("1m", 0, 60, 60, vec![triangles(tfs)])).unwrap().normalize();
+    for bad in [json!([]), json!(["3m"]), json!(["3h"]), json!(["1h","1h"])] {
+        assert!(normalize(bad).is_err());
+    }
+    let tfs = json!(["1M","1w","1d","4h","2h","1h","30m","15m","10m","5m","2m","1m"]);
+    let req = normalize(tfs.clone()).unwrap();
+    assert_eq!(json!(req.instances[0])["params"]["timeframes"], tfs);
+    let defs = json!(catalog::catalog());
+    let def = defs["definitions"].as_array().unwrap().iter().find(|d| d["id"] == "triangles").unwrap();
+    assert_eq!(def["outputs"][0]["name"], "triangles");
+    assert_eq!(def["parameters"].as_array().unwrap().len(), json!(setups_indicators::TriangleParams::default()).as_object().unwrap().len());
+}
+
+#[tokio::test]
+async fn triangle_http_decimal_params_and_exact_recognition_boundary() {
+    let rows = (0..12).map(|i| {
+        let high = if matches!(i, 2 | 6 | 10) { "120" } else { "102" };
+        let low = match i { 4 => "80", 8 => "88", _ => "98" };
+        candle_low(i * 60, low, high, "100")
+    }).collect();
+    let f = fixture(rows, vec![], 0).await;
+    let mut node = triangles(json!(["1m"]));
+    node["params"] = json!({"timeframes":["1m"],"leftBars":1,"rightBars":1,"atrPeriod":2,
+        "minWaveAtr":0.2,"minHeightAtr":1.0,"minCompressionPct":20.0});
+    let (status, before) = request(&f, body("1h", 0, 3600, 719, vec![node.clone()])).await;
+    assert_eq!(status, StatusCode::OK, "{before}");
+    assert_eq!(before["instances"][0]["triangles"], json!([]));
+    let (status, after) = request(&f, body("1h", 0, 3600, 720, vec![node])).await;
+    assert_eq!(status, StatusCode::OK, "{after}");
+    let t = &after["instances"][0]["triangles"][0];
+    assert_eq!(t["kind"], "ascending");
+    assert_eq!(t["availableAt"], 720);
+    assert_eq!(t["upperStart"], "120.00000000");
+    assert_eq!(t["touches"].as_array().unwrap().len(), 5);
+}
+
+#[tokio::test]
+async fn triangle_gap_only_applies_after_close_and_restarts_atr() {
+    let f = fixture((0..8).filter(|i| *i != 2).map(|i| candle(i * 60, "4", "2")).collect(), vec![], 0).await;
+    for (as_of, status, observed) in [(239,"warmup",Some(1)),(240,"unavailable",None),(360,"warmup",Some(1))] {
+        let (code, response) = request(&f, body("1h", 0, 3600, as_of, vec![triangles(json!(["2m"]))])).await;
+        assert_eq!(code, StatusCode::OK, "{response}");
+        let instance = &response["instances"][0];
+        assert_eq!(instance["quality"]["status"], status);
+        assert_eq!(instance["quality"]["observed"].as_u64(), observed);
+        assert_eq!(instance["triangles"], json!([]));
+        assert_eq!(response["manifests"][0]["canonicalEnd"], as_of / 60 * 60);
+    }
+}
+
+#[tokio::test]
+async fn triangles_continue_partial_bucket_only_on_identical_prefix() {
+    let rows: Vec<_> = (0..24).map(|i| {
+        let high = if matches!(i / 2, 2 | 6 | 10) { "120" } else { "102" };
+        let low = match i / 2 { 4 => "80", 8 => "88", _ => "98" };
+        candle_low(i * 60, low, high, "100")
+    }).collect();
+    let mut node = triangles(json!(["2m"]));
+    node["params"] = json!({"timeframes":["2m","5m"],"leftBars":1,"rightBars":1,
+        "atrPeriod":2,"minWaveAtr":0.2,"minHeightAtr":1.0,"minCompressionPct":20.0});
+    let query = |minutes: i64| body("1m", 0, 1440, minutes * 60, vec![node.clone()]);
+    let seed = fixture(rows.clone(), vec![], 0).await;
+    assert_eq!(request(&seed, query(23)).await.0, StatusCode::OK);
+    let prefix = seed.state.indicator_triangles.lock().await.clone().unwrap();
+    assert_eq!(prefix.processed_minutes, 23);
+    for (change, expected) in [("same", 1), ("volume", 24), ("gap", 24)] {
+        let mut input = rows.clone();
+        match change {
+            "volume" => input[4]["volume"] = json!("7"),
+            "gap" => { input.remove(4); }
+            _ => {}
+        }
+        let f = fixture(input, vec![], 0).await;
+        *f.state.indicator_triangles.lock().await = Some(prefix.clone());
+        let (status, extended) = request(&f, query(24)).await;
+        assert_eq!(status, StatusCode::OK);
+        let history = f.state.indicator_triangles.lock().await.take().unwrap();
+        assert_eq!(history.processed_minutes, expected, "{change}");
+        let (status, fresh) = request(&f, query(24)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(extended["instances"], fresh["instances"], "{change}");
+        let figures = extended["instances"][0]["triangles"].as_array().unwrap();
+        assert_eq!(figures.len(), usize::from(change != "gap"));
+    }
+}
+
+#[tokio::test]
+async fn triangles_reuse_canonical_prefix_beyond_input_page_limit() {
+    let count = MAX_INPUTS as i64 + 2;
+    let end = count * 60;
+    let f = fixture((0..count).map(|i| candle(i * 60, "4", "2")).collect(), vec![], 0).await;
+    let node = triangles(json!(["1h","15m"]));
+    for (minutes, expected) in [(16_383_i64, 16_383), (16_384, 1), (16_385, 1)] {
+        let at = minutes * 60;
+        let (status, _) = request(&f, body("1m", at - 600, at, at, vec![node.clone()])).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(f.state.indicator_triangles.lock().await.as_ref().unwrap().processed_minutes, expected);
+    }
+    let (status, first) = request(&f, body("1m", end - 600, end, end, vec![node.clone()])).await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    assert_eq!(first["manifests"][0]["inputCount"], count);
+    assert_eq!(first["instances"][0]["quality"]["status"], "ready");
+    let cached = f.state.indicator_triangles.lock().await.clone().unwrap();
+    f.source.requests.lock().unwrap().clear();
+    let (status, second) = request(&f, body("5m", end - 1200, end, end, vec![node])).await;
+    assert_eq!(status, StatusCode::OK, "{second}");
+    assert!(Arc::ptr_eq(&cached, f.state.indicator_triangles.lock().await.as_ref().unwrap()));
+    assert!(f.source.requests.lock().unwrap().iter().filter(|(kind, _)| kind == "raw").all(|(_, q)| q["fromUnix"] == (MAX_INPUTS * 60).to_string()));
+}
+
+#[tokio::test]
+#[ignore = "long synthetic history; run alone for process RSS"]
+async fn triangles_asof_resource_parity() {
+    use std::time::Instant;
+    // Five alternating pivots per 256 minutes. The very last minute confirms one more.
+    let count = 66_571_i64;
+    let rows = (0..=count).map(|i| {
+        let high = if matches!(i % 256, 2 | 6 | 10) { "120" } else { "102" };
+        let low = match i % 256 { 4 => "80", 8 => "88", _ => "98" };
+        candle_low(i * 60, low, high, "100")
+    }).collect();
+    let f = fixture(rows, vec![], 0).await;
+    let mut node = triangles(json!(["1m"]));
+    node["params"] = json!({"timeframes":["1m","15m","1h"],"leftBars":1,"rightBars":1,
+        "atrPeriod":2,"minWaveAtr":0.2,"minHeightAtr":1.0,"minCompressionPct":20.0});
+    let end = (count + 1) * 60;
+    let measure = |app: &axum::Router, phase: &'static str, as_of: i64| {
+        let app = app.clone();
+        let source = &f.source;
+        let payload = body("5m", end - 3600 * 24, end, as_of, vec![node.clone()]);
+        async move {
+            source.requests.lock().unwrap().clear();
+            let start = Instant::now();
+            let (status, response) = http(&app, "POST", "/v1/chart/indicator-requests", payload, Some("test-key"), None, false).await;
+            let elapsed = start.elapsed();
+            assert_eq!(status, StatusCode::OK, "{phase}: {}", response["error"]);
+            assert_eq!(response["manifests"][0]["inputCount"], as_of / 60);
+            let result = &response["instances"][0];
+            assert_eq!(result["quality"]["status"], "ready");
+            let figures = result["triangles"].as_array().unwrap();
+            assert!(!figures.is_empty());
+            // Dense fixture: count each paginated interval once, not once per cursor.
+            let requests = source.requests.lock().unwrap();
+            let mut minutes = 0;
+            let mut pages = 0;
+            for (_, q) in requests.iter().filter(|(kind, _)| kind == "raw") {
+                pages += 1;
+                if q.get("afterUnix").is_none() {
+                    minutes += (q["toUnix"].as_str().unwrap().parse::<i64>().unwrap()
+                        - q["fromUnix"].as_str().unwrap().parse::<i64>().unwrap()) / 60;
+                }
+            }
+            eprintln!("{phase}: {elapsed:?} raw_minutes={minutes} pages={pages} figures={}", figures.len());
+            (result.clone(), minutes)
+        }
+    };
+    let cold = measure(&f.app, "cold", end - 60);
+    tokio::pin!(cold);
+    tokio::select! {
+        biased;
+        _ = &mut cold => panic!("cold finished before catalog"),
+        response = http(&f.app, "GET", "/v1/chart/indicators", Value::Null, Some("test-key"), None, false) => {
+            assert_eq!(response.0, StatusCode::OK);
+        }
+    }
+    let (first, full) = cold.await;
+    let (repeat, reused) = measure(&f.app, "repeat", end - 60).await;
+    let (extended, tail) = measure(&f.app, "asOf+60", end).await;
+    let processed = f.state.indicator_triangles.lock().await.as_ref().unwrap().processed_minutes;
+    eprintln!("asOf+60 adapter_minutes={processed}");
+    assert_eq!(processed, 1);
+    let fresh = super::super::chart_router(Arc::new(ChartState::new(
+        f.state.auth.clone(), f.state.market.clone(), f.state.pool.clone(),
+    )));
+    let (reference, reread) = measure(&fresh, "fresh", end).await;
+    assert_eq!((full, reread), (count, count + 1));
+    assert!(reused <= count % 16_384 && tail <= (count + 1) % 16_384);
+    assert_eq!(first, repeat);
+    assert_eq!(extended, reference);
+    assert_eq!(extended["triangles"].as_array().unwrap().last().unwrap()["availableAt"], end);
+    assert_ne!(first["triangles"], extended["triangles"]);
+    if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
+        if let Some(peak) = status.lines().find(|line| line.starts_with("VmHWM:")) {
+            eprintln!("test process {peak}");
+        }
+    }
 }
 
 #[tokio::test]
