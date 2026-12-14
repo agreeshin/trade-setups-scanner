@@ -1007,7 +1007,7 @@ mod persistence_tests {
         use crate::optimization::manual_runtime::reader_checkpoints;
         isolated(|pool| async move {
             let (job, input, config) = committed_input(&pool).await;
-            let mut rise: StudyRequest = serde_json::from_value(job.spec).unwrap();
+            let mut rise: StudyRequest = serde_json::from_value(job.spec.clone()).unwrap();
             let mut input = Arc::unwrap_or_clone(input);
             let mut second = input.instruments[0].clone();
             second.instrument.symbol = "ETHUSDT".into();
@@ -1076,7 +1076,30 @@ mod persistence_tests {
                     core::materialize_continuous(&spec, &data, &candidate, context, &limits, &CancelToken::new()).unwrap().unwrap()
                 }).await.unwrap()
             };
-            let replay_ref = replay().await;
+            let replay_ref = Arc::new(replay().await);
+            let selected = core::select_robust_cell(&best.matrix, &rise.tp_levels, &rise.sl_levels,
+                rise.min_closed_per_cell).unwrap().expect("fixture needs a selected cell");
+            let capture = core::ContinuousCaptureCell { tp_pct: selected.tp_pct, sl_pct: selected.sl_pct };
+            // Analyze the previous winner while another replay and all three searches run.
+            let analytics = || async {
+                let limits = config.optimizer.study_limits();
+                let token = CancellationToken::new();
+                let lease = post_lease(crate::resources::ComputeBudget::process(), limits.max_working_bytes,
+                    Duration::from_secs(30), &token, &token).await.unwrap();
+                let (spec, data, candidate, saved) = (rise.clone(), input.clone(), winner.clone(), replay_ref.clone());
+                let result = tokio::task::spawn_blocking(move || {
+                    let _lease = lease;
+                    core::analyze_continuous_with_daily(&spec, &data, &saved, &candidate, &limits,
+                        &CancelToken::new(), Some(capture)).unwrap().unwrap()
+                }).await.unwrap();
+                assert_eq!(result.evaluation.evaluation.matrix, best.matrix);
+                let daily = result.selected_daily.unwrap();
+                assert!(!daily.points.is_empty());
+                let (_, artifact) = post_chain_expectancy(&job, &rise, best, &result.evaluation,
+                    Some(&selected), Some(daily.clone())).unwrap().unwrap();
+                (json!(result.evaluation), daily, artifact)
+            };
+            let analytics_ref = analytics().await;
             let app = crate::continuous::continuous_router(Arc::new(crate::continuous::ContinuousState {
                 pool: pool.clone(), config: config.clone(),
                 auth: Arc::new(crate::auth::SessionAuth::new(&["fixture".into()])),
@@ -1109,9 +1132,9 @@ mod persistence_tests {
             let rounds = 10;
             for _ in 0..rounds {
                 let work = async { tokio::join!(search(rise.clone(), true), search(fall.clone(), true),
-                    reader_checkpoints(4, 256, &[0, 2, 4], 1, 8), replay()) };
+                    reader_checkpoints(4, 256, &[0, 2, 4], 1, 8), replay(), analytics()) };
                 tokio::pin!(work);
-                let (a, b, short, played) = loop {
+                let (a, b, short, played, analyzed) = loop {
                     if api_us.len() >= 1000 { break work.await; }
                     let pending = probe();
                     tokio::pin!(pending);
@@ -1127,7 +1150,8 @@ mod persistence_tests {
                 assert_eq!(a.unwrap(), rise_ref);
                 assert_eq!(b.unwrap(), fall_ref);
                 assert_eq!(short, short_ref);
-                assert_eq!(played, replay_ref);
+                assert_eq!(played, *replay_ref);
+                assert_eq!(analyzed, analytics_ref);
             }
             let seconds = started.elapsed().as_secs_f64();
             server.abort();
