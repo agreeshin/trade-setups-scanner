@@ -290,13 +290,14 @@ async fn workspace_postgres_cas_persistence_isolation_and_addressed_updates() {
         sqlx::raw_sql(include_str!("../../db/migrations/0033_chart_workspace.sql")).execute(&child).await.unwrap();
         sqlx::query("insert into chart_workspaces(owner_id,revision,selected_instrument_id) values('legacy',8,7)").execute(&child).await.unwrap();
         sqlx::raw_sql(include_str!("../../db/migrations/0045_chart_drawings.sql")).execute(&child).await.unwrap();
+        sqlx::raw_sql(include_str!("../../db/migrations/0046_chart_drawing_defaults.sql")).execute(&child).await.unwrap();
         assert_eq!(db::get(&child,"legacy").await.unwrap(), db::Workspace { revision:8, selected_instrument_id:Some(7), ..Default::default() });
         sqlx::query("delete from chart_workspaces where owner_id='legacy'").execute(&child).await.unwrap();
         sqlx::raw_sql("create table settings(key text primary key,value jsonb); insert into settings values('cart','[7]')").execute(&child).await.unwrap();
         let f = fixture_with_pool(child.clone()).await;
         let (status, initial) = request(&f.app, "/v1/chart/workspace", true).await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(initial, json!({"revision":0,"selectedInstrumentId":null,"pins":[],"views":{},"indicators":[],"rsiPanelRatio":0.25,"zoomTimeframe":"1m","drawingsByInstrument":{}}));
+        assert_eq!(initial, json!({"revision":0,"selectedInstrumentId":null,"pins":[],"views":{},"indicators":[],"rsiPanelRatio":0.25,"zoomTimeframe":"1m","drawingsByInstrument":{},"drawingDefaults":{}}));
         assert_eq!(sqlx::query_scalar::<_,i64>("select count(*) from chart_workspaces").fetch_one(&child).await.unwrap(), 0, "GET must not create state");
         let (first, second) = tokio::join!(
             send(&f.app, select(0, 7), true, None, None),
@@ -414,10 +415,13 @@ async fn workspace_postgres_cas_persistence_isolation_and_addressed_updates() {
             assert_eq!(instance["presentation"]["oversold"].as_f64().unwrap().to_bits(),oversold.to_bits());
             assert_eq!(instance["presentation"]["overbought"].as_f64().unwrap().to_bits(),overbought.to_bits());
         }
-        let figure = json!({"id":"a","kind":"horizontal","points":[{"time":123,"price":0.125}],"color":"#AB12ef"});
+        let style = json!({"color":"#AB12ef","width":2,"lineStyle":"dashed","stopColor":"#dd1122","targetColor":"#22cc33"});
+        let mut figure = style.clone();
+        figure["id"]=json!("a"); figure["kind"]=json!("horizontalRay"); figure["points"]=json!([{"time":123,"price":0.125}]);
         let draw = |revision:i64, id:i64, drawings:Value| json!({"revision":revision,"operation":{"kind":"drawings","instrumentId":id,"drawings":drawings}}).to_string();
-        assert_eq!(send(&f.app,draw(11,7,json!([figure])),true,None,None).await.0, StatusCode::OK);
-        assert_eq!(send(&f.app,draw(11,7,json!([])),true,None,None).await.0, StatusCode::CONFLICT);
+        let change = |revision:i64, drawings:Value, defaults:Value| json!({"revision":revision,"operation":{"kind":"drawings","instrumentId":7,"drawings":drawings,"defaults":defaults}}).to_string();
+        assert_eq!(send(&f.app,change(11,json!([figure]),json!({"horizontalRay":style})),true,None,None).await.0, StatusCode::OK);
+        assert_eq!(send(&f.app,change(11,json!([]),json!({"trend":style})),true,None,None).await.0, StatusCode::CONFLICT);
         let zoom = json!({"revision":12,"operation":{"kind":"zoomTimeframe","zoomTimeframe":"1M"}});
         assert_eq!(send(&f.app,zoom.to_string(),true,None,None).await.0, StatusCode::OK);
         assert_eq!(send(&f.app,draw(13,8,json!([figure])),true,None,None).await.0, StatusCode::OK);
@@ -426,7 +430,31 @@ async fn workspace_postgres_cas_persistence_isolation_and_addressed_updates() {
         expected["revision"] = json!(15);
         expected["zoomTimeframe"] = json!("1M");
         expected["drawingsByInstrument"] = json!({"7":[figure]});
+        expected["drawingDefaults"] = json!({"horizontalRay":style});
         assert_eq!(request(&f.app,"/v1/chart/workspace",true).await.1, expected);
+        let mut bad = style.clone(); bad["width"] = json!(6);
+        for defaults in [json!({"trend":bad}),json!({"ray":style}),json!(null),json!({"trend":figure})] {
+            assert_eq!(send(&f.app,change(15,json!([]),defaults),true,None,None).await.0, StatusCode::BAD_REQUEST);
+        }
+        assert_eq!(request(&f.app,"/v1/chart/workspace",true).await.1, expected);
+        assert_eq!(send(&f.app,change(15,json!([]),json!({"priceRange":style})),true,None,None).await.0, StatusCode::OK);
+        expected["revision"]=json!(16); expected["drawingsByInstrument"]=json!({}); expected["drawingDefaults"]["priceRange"]=style;
+        assert_eq!(request(&reloaded.app,"/v1/chart/workspace",true).await.1, expected);
+        let mut trend = expected["drawingDefaults"]["priceRange"].clone();
+        trend["width"] = json!(4);
+        let indicators = saved_indicators();
+        assert_eq!(indicators[3]["presentation"]["triangleStyle"].as_object().unwrap().len(), 18);
+        let update = json!({"revision":17,"operation":{"kind":"indicators","indicators":indicators}});
+        for patch in [change(16,json!([figure]),json!({"trend":trend})), update.to_string(), draw(18,8,json!([figure]))] {
+            assert_eq!(send(&f.app,patch,true,None,None).await.0, StatusCode::OK);
+        }
+        expected["revision"] = json!(19);
+        expected["drawingDefaults"]["trend"] = trend;
+        expected["drawingsByInstrument"] = json!({"7":[figure],"8":[figure]});
+        expected["indicators"] = indicators;
+        let fresh = fixture_with_pool(child.clone()).await;
+        assert_eq!(request(&fresh.app,"/v1/chart/workspace",true).await, (StatusCode::OK, expected));
+        eprintln!("workspace joint reload revision=19 drawings=2 defaults=3 triangle_style=18");
         assert_eq!(db::get(&child,"other-owner").await.unwrap(), other);
         let mut unsupported=saved_indicators();unsupported[0]["computation"]["version"]=json!(2);
         sqlx::query("update chart_workspaces set indicators=$1 where owner_id='admin'").bind(&unsupported).execute(&child).await.unwrap();

@@ -1,18 +1,85 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { waitFor } from "@testing-library/react";
-import { ChartWorkspaceClient, DEFAULT_RSI_PANEL_RATIO, MAX_WORKSPACE_RESPONSE_BYTES, acceptChartWorkspaceView, getChartWorkspace, patchChartWorkspace, parseChartWorkspace, type ChartAcceptedView, type ChartWorkspace, type ChartWorkspaceOperation } from "./chart-workspace";
+import { ChartWorkspaceClient, DEFAULT_RSI_PANEL_RATIO, MAX_WORKSPACE_RESPONSE_BYTES, acceptChartWorkspaceView, defaultDrawingStyle, getChartWorkspace, patchChartWorkspace, parseChartWorkspace, type ChartAcceptedView, type ChartWorkspace, type ChartWorkspaceOperation } from "./chart-workspace";
 import { computationKey, createChartIndicator, parseIndicatorCatalog, type ChartIndicator } from "./chart-indicators";
 import { chartIndicatorCatalogFixture } from "../../test/chart-indicator-fixture";
 
-const fresh = (): ChartWorkspace => ({ revision: 0, selectedInstrumentId: 1, pins: [], views: {}, indicators: [], rsiPanelRatio: DEFAULT_RSI_PANEL_RATIO, zoomTimeframe: "1m", drawingsByInstrument: {} });
+const fresh = (): ChartWorkspace => ({ revision: 0, selectedInstrumentId: 1, pins: [], views: {}, indicators: [], rsiPanelRatio: DEFAULT_RSI_PANEL_RATIO, zoomTimeframe: "1m", drawingsByInstrument: {}, drawingDefaults: {} });
 const rsi = (length = 14, instanceId = "rsi:one"): ChartIndicator => ({ computation: { instanceId, definitionId: "rsi-wilder", version: 1, params: { length } }, visible: true, presentation: { color: "#aBc", width: 2, lineStyle: "dashed", overbought: 70.5, oversold: 29.25 } });
 const json = (value: unknown, status = 200) => new Response(JSON.stringify(value), { status });
 let client: ChartWorkspaceClient | undefined;
 afterEach(() => { client?.stop(); client = undefined; vi.unstubAllGlobals(); });
 
 describe("zoom and per-instrument drawings", () => {
-  const line = () => ({ id: "line-1", kind: "horizontal" as const, color: "#11aAbB", points: [{ time: 123, price: 1.25 }] });
+  const line = () => ({ ...defaultDrawingStyle("horizontal"), id: "line-1", kind: "horizontal" as const, color: "#11aAbB", points: [{ time: 123, price: 1.25 }] });
+  it("keeps the last global style per kind across pairs and deletion of unsent figures", async () => {
+    let finish!: (response: Response) => void;
+    let server = fresh();
+    const writes: ChartWorkspaceOperation[] = [];
+    vi.stubGlobal("fetch", vi.fn((_url: string, init?: RequestInit) => {
+      if (!init?.body) return Promise.resolve(json(server));
+      const { operation } = JSON.parse(init.body as string) as { operation: ChartWorkspaceOperation };
+      writes.push(operation);
+      if (operation.kind !== "drawings") return new Promise<Response>(resolve => { finish = resolve; });
+      server = { ...server, revision: server.revision + 1, drawingDefaults: { ...server.drawingDefaults, ...operation.defaults } };
+      return Promise.resolve(json(server));
+    }));
+    client = new ChartWorkspaceClient(); client.start();
+    await waitFor(() => expect(client!.snapshot().kind).toBe("ready"));
+    client.update({ kind: "zoomTimeframe", zoomTimeframe: "5m" });
+    const trend = defaultDrawingStyle("trend"); const horizontal = defaultDrawingStyle("horizontal");
+    client.update({ kind: "drawings", instrumentId: 1, drawings: [line()], defaults: { horizontal, trend } });
+    const latest = { ...horizontal, width: 4 };
+    client.update({ kind: "drawings", instrumentId: 2, drawings: [], defaults: { horizontal: latest } });
+    client.update({ kind: "drawings", instrumentId: 1, drawings: [] });
+    latest.width = 3;
+    const expected = { trend, horizontal: { ...horizontal, width: 4 } };
+    expect(client.snapshot().workspace?.drawingDefaults).toEqual(expected);
+    server = { ...server, revision: 1, zoomTimeframe: "5m" }; finish(json(server));
+    await waitFor(() => expect(client!.snapshot().saving).toBe(false));
+    expect(server.drawingDefaults).toEqual(expected); expect(writes).toHaveLength(3);
+    expect(client.snapshot().workspace?.drawingsByInstrument).toEqual({});
+  });
+  it("reloads ordered triangle settings alongside drawings and independent tool defaults", async () => {
+    const definition = parseIndicatorCatalog(chartIndicatorCatalogFixture).definitions.find(d => d.id === "triangles")!;
+    const tri = createChartIndicator(definition, "tri:one");
+    if (tri.computation.definitionId !== "triangles") throw new Error("fixture");
+    tri.computation.params = { ...tri.computation.params, timeframes: ["1M", "2m", "1m", "1w"], minPoleRatio: 1.375, touchAtr: 0.225 };
+    Object.assign(tri.presentation.triangleStyle!, { bearishWidth: 5, showPole: false, bullishTextColor: "#64748b" });
+    expect(Object.keys(tri.presentation.triangleStyle!)).toHaveLength(18);
+    const horizontal = { ...defaultDrawingStyle("horizontal"), width: 3 };
+    const trend = { ...defaultDrawingStyle("trend"), width: 4 };
+    let server = fresh();
+    vi.stubGlobal("fetch", vi.fn((_url: string, init?: RequestInit) => {
+      if (init?.body) {
+        const { revision, operation: op } = JSON.parse(String(init.body)) as { revision: number; operation: ChartWorkspaceOperation };
+        expect(revision).toBe(server.revision);
+        if (op.kind === "indicators") server.indicators = op.indicators;
+        else if (op.kind === "drawings") {
+          server.drawingsByInstrument = { ...server.drawingsByInstrument, [op.instrumentId]: op.drawings };
+          server.drawingDefaults = { ...server.drawingDefaults, ...op.defaults };
+        } else throw new Error("unexpected address");
+        server.revision++;
+      }
+      return Promise.resolve(json(server));
+    }));
+    client = new ChartWorkspaceClient(); client.start();
+    await waitFor(() => expect(client!.snapshot().kind).toBe("ready"));
+    client.update({ kind: "drawings", instrumentId: 1, drawings: [line()], defaults: { horizontal } });
+    client.update({ kind: "indicators", indicators: [tri] });
+    client.update({ kind: "drawings", instrumentId: 2, drawings: [line()], defaults: { trend } });
+    await waitFor(() => expect(client!.snapshot().workspace?.revision).toBe(3));
+    expect(await getChartWorkspace(new AbortController().signal)).toEqual({ ...fresh(), revision: 3,
+      indicators: [tri], drawingsByInstrument: { 1: [line()], 2: [line()] }, drawingDefaults: { horizontal, trend } });
+  });
   it("rejects malformed or oversized figures before saving", () => {
+    const style = defaultDrawingStyle("longPosition");
+    for (const drawingDefaults of [null, { rectangle: style }, { trend: { ...style, width: 6 } }, { horizontal: line() }]) {
+      expect(() => parseChartWorkspace({ ...fresh(), drawingDefaults })).toThrow();
+    }
+    const position = { ...line(), kind: "longPosition", points: [{ time: 1, price: 2 }, { time: 2, price: 3 }, { time: 1, price: 1 }] };
+    expect(parseChartWorkspace({ ...fresh(), drawingsByInstrument: { 1: [position] } }).drawingsByInstrument).toEqual({ 1: [position] });
+    expect(() => parseChartWorkspace({ ...fresh(), drawingsByInstrument: { 1: [{ ...position, kind: "shortPosition" }] } })).toThrow();
     for (const bad of [{ color: "#abc" }, { kind: "ray" }, { points: [{ time: 1.5, price: 1 }] },
       { points: [{ time: 1, price: NaN }] }, { id: "" }, { extra: true }]) {
       expect(() => parseChartWorkspace({ ...fresh(), drawingsByInstrument: { 1: [{ ...line(), ...bad }] } })).toThrow();
@@ -33,7 +100,7 @@ describe("zoom and per-instrument drawings", () => {
     await waitFor(() => expect(client!.snapshot().kind).toBe("ready"));
     client.update({ kind: "zoomTimeframe", zoomTimeframe: "5m" });
     const drawing = line();
-    client.update({ kind: "drawings", instrumentId: 1, drawings: [drawing] });
+    client.update({ kind: "drawings", instrumentId: 1, drawings: [drawing], defaults: { horizontal: defaultDrawingStyle("horizontal") } });
     drawing.points[0]!.price = 8;
     client.update({ kind: "drawings", instrumentId: 2, drawings: [drawing] });
     expect(client.snapshot().workspace?.drawingsByInstrument).toEqual({ 1: [line()], 2: [drawing] });
@@ -164,7 +231,7 @@ describe("chart workspace addressed revision writer", () => {
   });
   it("restores explicit v1 indicator shapes and old workspace defaults without introducing style into computation", () => {
     const legacy = { revision: 1, selectedInstrumentId: null, pins: [], views: {} };
-    expect(parseChartWorkspace(legacy)).toEqual({ ...legacy, indicators: [], rsiPanelRatio: 0.25, zoomTimeframe: "1m", drawingsByInstrument: {} });
+    expect(parseChartWorkspace(legacy)).toEqual({ ...legacy, indicators: [], rsiPanelRatio: 0.25, zoomTimeframe: "1m", drawingsByInstrument: {}, drawingDefaults: {} });
     const indicators: ChartIndicator[] = [rsi(), { ...rsi(), computation: { instanceId: "pivot:one", definitionId: "pivot-high-ray", version: 1, params: { leftMinutes: 720, rightMinutes: 720 } }, visible: false }];
     const parsed = parseChartWorkspace({ ...fresh(), indicators, rsiPanelRatio: 0.375 });
     expect(parsed.indicators).toEqual(indicators); expect(parsed.rsiPanelRatio).toBe(0.375);

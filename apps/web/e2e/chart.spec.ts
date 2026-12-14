@@ -62,7 +62,12 @@ async function chartFixture(page: Page, initial?: ChartWorkspace, prepareIndicat
         const operation = body.operation;
         if (operation.kind === "select") workspace = { ...workspace, selectedInstrumentId: operation.instrumentId };
         if (operation.kind === "zoomTimeframe") workspace = { ...workspace, zoomTimeframe: operation.zoomTimeframe };
-        if (operation.kind === "drawings") workspace = { ...workspace, drawingsByInstrument: { ...workspace.drawingsByInstrument, [operation.instrumentId]: operation.drawings } };
+        if (operation.kind === "drawings") {
+          const drawingsByInstrument = { ...workspace.drawingsByInstrument };
+          if (operation.drawings.length) drawingsByInstrument[operation.instrumentId] = operation.drawings;
+          else delete drawingsByInstrument[operation.instrumentId];
+          workspace = { ...workspace, drawingsByInstrument, drawingDefaults: { ...workspace.drawingDefaults, ...operation.defaults } };
+        }
         if (operation.kind === "pins") workspace = { ...workspace, pins: operation.pins };
         if (operation.kind === "view") workspace = { ...workspace, views: { ...workspace.views, [operation.instrumentId]: operation.view } };
         if (operation.kind === "acceptView") workspace = { ...workspace, selectedInstrumentId: operation.instrumentId, views: { ...workspace.views, [operation.instrumentId]: operation.view } };
@@ -149,6 +154,11 @@ async function divergenceBands(page: Page) {
 }
 const plot = (page: Page) => page.getByRole("img", { name: /Свечи и объёмы/ });
 
+async function chooseDrawing(page: Page, group: string, name: string) {
+  await page.getByRole("button", { name: group, exact: true }).click();
+  await page.getByRole("button", { name, exact: true }).click();
+}
+
 async function pricePane(page: Page) {
   await expect(plot(page).locator("..")).toHaveAttribute("aria-busy", "false");
   await expect.poll(async () => (await canvasPixels(page)).green).toBeGreaterThan(100);
@@ -166,10 +176,10 @@ for (const [source, target] of [["1m", "5m"], ["1m", "1m"], ["5m", "1m"]] as con
   await targetSelect.selectOption(target);
   if (target !== "1m") await expect.poll(() => fixture.workspace().zoomTimeframe).toBe(target);
   await expect(page.getByLabel("Таймфрейм", { exact: true })).toHaveValue(source);
-  const level = page.getByRole("button", { name: "Горизонтальный уровень" });
+  const level = () => chooseDrawing(page, "Линии", "Горизонтальная линия");
   const x = Math.round(pane.x + pane.width * 0.27); const y = Math.round(pane.y + pane.height * 0.32);
   const points = () => fixture.workspace().drawingsByInstrument?.[1]?.map((drawing) => drawing.points[0]!);
-  await level.click(); await page.mouse.click(x, y);
+  await level(); await page.mouse.click(x, y);
   await expect.poll(() => points()?.length).toBe(1);
   const anchor = points()![0]!;
   const before = fixture.reads.length;
@@ -189,7 +199,7 @@ for (const [source, target] of [["1m", "5m"], ["1m", "1m"], ["5m", "1m"]] as con
   }
   expect(Math.abs((range.min + range.max) / 2 - anchor.price)).toBeLessThan(0.00001);
   expect(Math.abs((view.from! + view.to! - periods[target]!) / 2 - anchor.time)).toBeLessThanOrEqual(1);
-  await level.click(); await page.mouse.click(next.x + next.width / 2, next.y + next.height / 2);
+  await level(); await page.mouse.click(next.x + next.width / 2, next.y + next.height / 2);
   await expect.poll(() => points()?.length).toBe(2);
   const center = points()![1]!;
   expect(Math.abs(center.time - anchor.time)).toBeLessThanOrEqual((view.to! - view.from!) * 2 / next.width + 1);
@@ -209,19 +219,19 @@ test("chart tools: Escape cancels a preview; saved trend survives reload and pai
     } });
   await page.goto("/chart");
   const pane = await pricePane(page); const x = pane.x + 180; const y = pane.y + 140;
-  const trend = page.getByRole("button", { name: "Трендовая линия" });
+  const trend = () => chooseDrawing(page, "Линии", "Отрезок");
   const edits = () => fixture.writes.filter(({ operation }) => operation.kind === "drawings");
-  await trend.click(); await page.mouse.click(x, y); await page.mouse.move(x + 120, y + 80); await page.keyboard.press("Escape");
+  await trend(); await page.mouse.click(x, y); await page.mouse.move(x + 120, y + 80); await page.keyboard.press("Escape");
   await expect(page.getByRole("button", { name: "Курсор", exact: true })).toHaveAttribute("aria-pressed", "true");
   await page.mouse.click(x + 120, y + 80); expect(edits()).toHaveLength(0);
-  await trend.click(); await page.mouse.click(x, y); await page.mouse.click(x + 240, y + 120);
+  await trend(); await page.mouse.click(x, y); await page.mouse.click(x + 240, y + 120);
   await expect.poll(() => fixture.workspace().drawingsByInstrument?.[1]?.length).toBe(1);
   const saved = fixture.workspace().drawingsByInstrument![1]![0]!;
   expect(saved.kind).toBe("trend"); expect(saved.points).toHaveLength(2);
   await page.reload(); await pricePane(page);
   await page.getByRole("button", { name: "Открыть ETHUSDT, other" }).click();
   await expect(plot(page)).toHaveAttribute("aria-label", /ETHUSDT/); await pricePane(page);
-  await page.getByRole("button", { name: "Горизонтальный уровень" }).click(); await page.mouse.click(x, y);
+  await chooseDrawing(page, "Линии", "Горизонтальная линия"); await page.mouse.click(x, y);
   await expect.poll(() => fixture.workspace().drawingsByInstrument?.[2]?.map((item) => item.kind)).toEqual(["horizontal"]);
   await page.getByRole("button", { name: "Открыть BTCUSDT, bybit" }).click();
   await expect(plot(page)).toHaveAttribute("aria-label", /BTCUSDT/); await pricePane(page);
@@ -230,6 +240,64 @@ test("chart tools: Escape cancels a preview; saved trend survives reload and pai
   await expect.poll(() => edits().length).toBe(3);
   expect(fixture.workspace().drawingsByInstrument?.[1] ?? []).toEqual([]);
   expect(fixture.workspace().drawingsByInstrument?.[2]).toHaveLength(1); expect(edits()).toHaveLength(3);
+  expect(fixture.errors).toEqual([]);
+});
+
+test("chart tools: seven grouped drawings and independent position zone styles", async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 900 });
+  const fixture = await chartFixture(page); await page.goto("/chart");
+  const pane = await pricePane(page); const x = pane.x + 150; const y = pane.y + pane.height / 2;
+  const tools = [
+    ["Линии", "Отрезок", "trend", 2], ["Линии", "Горизонтальная линия", "horizontal", 1], ["Линии", "Горизонтальный луч", "horizontalRay", 1],
+    ["Позиции", "Short Position", "shortPosition", 3], ["Позиции", "Long Position", "longPosition", 3],
+    ["Измерения", "Price Range", "priceRange", 2], ["Измерения", "Date Range", "dateRange", 2],
+  ] as const;
+  const bar = page.getByRole("group", { name: "Стиль фигуры" });
+  const saved = () => fixture.workspace().drawingsByInstrument?.[1] ?? [];
+  for (const [index, [group, label, kind, count]] of tools.entries()) {
+    await chooseDrawing(page, group, label); await page.mouse.click(x + index * 40, y);
+    if (count > 1) await page.mouse.click(x + index * 40 + 180, y + (kind === "shortPosition" ? 90 : -90));
+    await expect.poll(() => saved()[index]?.kind).toBe(kind);
+    const points = saved()[index]!.points; expect(points).toHaveLength(count);
+    await expect(bar).toBeVisible(); await expect(bar.getByLabel("Цвет зоны риска")).toHaveCount(count === 3 ? 1 : 0);
+    if (count === 3) {
+      const direction = kind === "shortPosition" ? -1 : 1;
+      expect((points[1]!.price - points[0]!.price) * direction).toBeGreaterThan(0);
+      expect((points[0]!.price - points[2]!.price) * direction).toBeGreaterThan(0);
+      expect(points[2]!.time).toBe(points[0]!.time);
+      const stopColor = direction === 1 ? "#ef1234" : "#ab1234";
+      await bar.getByLabel("Цвет зоны риска").fill(stopColor); await bar.getByLabel("Цвет зоны цели").fill("#34aa78");
+      await expect.poll(() => fixture.workspace().drawingDefaults?.[kind]).toMatchObject({ stopColor, targetColor: "#34aa78" });
+      expect(saved()[index]).toMatchObject({ stopColor, targetColor: "#34aa78", points });
+    }
+  }
+  expect(saved()[3]?.stopColor).toBe("#ab1234"); expect(saved()[4]?.stopColor).toBe("#ef1234");
+  expect(saved()).toHaveLength(7); expect(fixture.errors).toEqual([]);
+});
+
+test("chart tools: editing one level preserves its sibling and defaults survive selection, deletion, reload and pair switch", async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 900 });
+  const fixture = await chartFixture(page, { revision: 1, selectedInstrumentId: 1, pins: [{ instrumentId: 2, color: null }], indicators: [], rsiPanelRatio: 0.25, views: {} });
+  await page.goto("/chart"); const pane = await pricePane(page);
+  const draw = async (offset: number) => { await chooseDrawing(page, "Линии", "Горизонтальная линия"); await page.mouse.click(pane.x + 200, pane.y + offset); };
+  const bar = page.getByRole("group", { name: "Стиль фигуры" });
+  await draw(170); await expect(bar).toBeVisible();
+  await expect.poll(() => fixture.workspace().drawingsByInstrument?.[1]?.length).toBe(1);
+  const original = fixture.workspace().drawingsByInstrument![1]![0]!;
+  await draw(300); await bar.getByLabel("Цвет линии").fill("#aabbcc");
+  await bar.getByLabel("Толщина линии").selectOption("5"); await bar.getByLabel("Тип линии").selectOption("dashed");
+  const style = { color: "#aabbcc", lineStyle: "dashed", width: 5 };
+  await expect.poll(() => fixture.workspace().drawingDefaults?.horizontal).toMatchObject(style);
+  expect(fixture.workspace().drawingsByInstrument?.[1]?.[0]).toEqual(original);
+  expect(fixture.workspace().drawingsByInstrument?.[1]?.[1]).toMatchObject(style);
+  await page.mouse.click(pane.x + 260, pane.y + 170); await expect(bar.getByLabel("Цвет линии")).toHaveValue(original.color);
+  const remove = bar.getByRole("button", { name: "Удалить выбранную фигуру" });
+  await remove.click(); await page.mouse.click(pane.x + 260, pane.y + 300); await remove.click();
+  await expect.poll(() => fixture.workspace().drawingsByInstrument?.[1]).toBeUndefined();
+  expect(fixture.workspace().drawingDefaults?.horizontal).toMatchObject(style);
+  await page.reload(); await pricePane(page); await page.getByRole("button", { name: "Открыть ETHUSDT, other" }).click();
+  await expect(plot(page)).toHaveAttribute("aria-label", /ETHUSDT/); await pricePane(page);
+  await draw(250); await expect.poll(() => fixture.workspace().drawingsByInstrument?.[2]?.[0]).toMatchObject(style);
   expect(fixture.errors).toEqual([]);
 });
 
@@ -249,6 +317,13 @@ test("chart tools: compact borderless controls and no narrow viewport overflow",
     expect(metrics.padding).toEqual(["0px", "0px"]); expect(metrics.height).toBeLessThanOrEqual(width < 768 ? 73 : 37);
     expect(metrics.overflow).toBeLessThanOrEqual(0);
     await expect(page.getByRole("button", { name: "Удалить фигуру" })).toBeInViewport();
+    if (width === 320) {
+      const pane = await pricePane(page); await chooseDrawing(page, "Позиции", "Long Position");
+      await page.mouse.click(pane.x + 40, pane.y + 240); await page.mouse.click(pane.x + 135, pane.y + 160);
+      await expect(page.getByLabel("Цвет зоны цели")).toBeInViewport();
+      await expect(page.getByRole("button", { name: "Удалить выбранную фигуру" })).toBeInViewport();
+      expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+    }
   }
   expect(fixture.errors).toEqual([]);
 });

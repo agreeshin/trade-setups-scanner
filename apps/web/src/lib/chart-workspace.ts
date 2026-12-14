@@ -8,10 +8,17 @@ export interface ChartViewport { from: number; to: number; priceRange: ChartPric
 export interface ChartWorkspaceView { timeframe: ChartTimeframe; from: number | null; to: number | null; priceRange: ChartPriceRange | null }
 export interface ChartAcceptedView { timeframe: ChartTimeframe; from: number; to: number; priceRange: null }
 export interface ChartPin { instrumentId: number; color: string | null }
-export interface ChartDrawing { id: string; kind: "horizontal" | "trend" | "ray" | "rectangle"; points: { time: number; price: number }[]; color: string }
-export interface ChartWorkspace { revision: number; selectedInstrumentId: number | null; pins: ChartPin[]; views: Record<string, ChartWorkspaceView>; indicators: ChartIndicator[]; rsiPanelRatio: number; zoomTimeframe?: ChartTimeframe; drawingsByInstrument?: Record<string, ChartDrawing[]> }
+const drawingKinds = ["trend", "horizontal", "horizontalRay", "shortPosition", "longPosition", "priceRange", "dateRange"] as const;
+export type ChartDrawingKind = typeof drawingKinds[number];
+export interface ChartDrawingStyle { color: string; width: number; lineStyle: "solid" | "dashed" | "dotted"; stopColor: string; targetColor: string }
+export type ChartDrawing = ChartDrawingStyle & { id: string; kind: ChartDrawingKind; points: { time: number; price: number }[] };
+export type ChartDrawingDefaults = Partial<Record<ChartDrawingKind, ChartDrawingStyle>>;
+export function defaultDrawingStyle(kind: ChartDrawingKind): ChartDrawingStyle {
+  return { color: "#2962ff", width: kind === "trend" ? 2 : 1, lineStyle: "solid", stopColor: "#ef5350", targetColor: "#26a69a" };
+}
+export interface ChartWorkspace { revision: number; selectedInstrumentId: number | null; pins: ChartPin[]; views: Record<string, ChartWorkspaceView>; indicators: ChartIndicator[]; rsiPanelRatio: number; zoomTimeframe?: ChartTimeframe; drawingsByInstrument?: Record<string, ChartDrawing[]>; drawingDefaults?: ChartDrawingDefaults }
 export type ChartWorkspaceOperation = { kind: "select"; instrumentId: number } | { kind: "view"; instrumentId: number; view: ChartWorkspaceView } | { kind: "pins"; pins: ChartPin[] }
-  | { kind: "zoomTimeframe"; zoomTimeframe: ChartTimeframe } | { kind: "drawings"; instrumentId: number; drawings: ChartDrawing[] }
+  | { kind: "zoomTimeframe"; zoomTimeframe: ChartTimeframe } | { kind: "drawings"; instrumentId: number; drawings: ChartDrawing[]; defaults?: ChartDrawingDefaults }
   | { kind: "indicators"; indicators: ChartIndicator[] } | { kind: "rsiPanelRatio"; rsiPanelRatio: number } | { kind: "acceptView"; instrumentId: number; view: ChartAcceptedView };
 interface WorkspaceState { kind: "loading" | "ready" | "error"; workspace: ChartWorkspace | null; error: string | null; saveError: string | null; notice: string | null; saving: boolean; generation: number }
 export const MAX_CHART_PINS = 100;
@@ -23,7 +30,7 @@ export const DEFAULT_RSI_PANEL_RATIO = 0.25;
 export const MIN_RSI_PANEL_RATIO = 0.15;
 export const MAX_RSI_PANEL_RATIO = 0.5;
 export const MAX_WORKSPACE_INDICATORS_BYTES = 8192;
-// DB ceilings: views 256 KiB + pins 16 KiB + indicators 32 KiB + drawings 512 KiB + envelope.
+// Compact wire JSON: <=500 drawings with 3 points and 128-byte IDs; seven styles.
 // The compact application/client indicator payload remains limited to 8 KiB.
 export const MAX_WORKSPACE_RESPONSE_BYTES = 1024 * 1024;
 const identity = (id: unknown): id is number => typeof id === "number" && Number.isSafeInteger(id) && id > 0;
@@ -79,18 +86,36 @@ function parseRsiPanelRatio(value: unknown): number {
   return value;
 }
 const invalidDrawings = () => new Error("Некорректные рисунки графика · invalid_chart_drawings.");
+const styleKeys = ["color", "width", "lineStyle", "stopColor", "targetColor"];
+function validStyle(style: Record<string, unknown>): boolean {
+  return integer(style.width, 1, 5) && typeof style.lineStyle === "string" && ["solid", "dashed", "dotted"].includes(style.lineStyle)
+    && [style.color, style.stopColor, style.targetColor].every(color => typeof color === "string" && /^#[0-9a-f]{6}$/i.test(color));
+}
+function parseDefaults(value: unknown): ChartDrawingDefaults {
+  if (!record(value)) throw invalidDrawings();
+  for (const [kind, style] of Object.entries(value)) {
+    if (!drawingKinds.includes(kind as ChartDrawingKind) || !record(style) || !keys(style, styleKeys) || !validStyle(style)) throw invalidDrawings();
+  }
+  return structuredClone(value);
+}
 function parseDrawings(value: unknown): ChartDrawing[] {
   if (!Array.isArray(value) || value.length > MAX_CHART_DRAWINGS_PER_INSTRUMENT) throw invalidDrawings();
   const ids = new Set<string>();
   for (const item of value as unknown[]) {
-    if (!record(item) || !keys(item, ["id", "kind", "points", "color"])
+    if (!record(item) || !keys(item, ["id", "kind", "points", ...styleKeys]) || !validStyle(item)
       || typeof item.id !== "string" || !/^[A-Za-z0-9_.:-]{1,128}$/.test(item.id) || ids.has(item.id)
-      || typeof item.kind !== "string" || !["horizontal", "trend", "ray", "rectangle"].includes(item.kind)
-      || typeof item.color !== "string" || !/^#[0-9a-f]{6}$/i.test(item.color)
-      || !Array.isArray(item.points) || item.points.length !== (item.kind === "horizontal" ? 1 : 2)) throw invalidDrawings();
+      || !drawingKinds.includes(item.kind as ChartDrawingKind) || !Array.isArray(item.points)) throw invalidDrawings();
+    const position = item.kind === "longPosition" || item.kind === "shortPosition";
+    if (item.points.length !== (position ? 3 : item.kind === "horizontal" || item.kind === "horizontalRay" ? 1 : 2)) throw invalidDrawings();
     for (const point of item.points as unknown[]) {
       if (!record(point) || !keys(point, ["time", "price"]) || !integer(point.time, 0, 4_102_444_800)
         || typeof point.price !== "number" || !Number.isFinite(point.price)) throw invalidDrawings();
+    }
+    if (position) {
+      const points = item.points as ChartDrawing["points"];
+      const entry = points[0]!; const target = points[1]!; const stop = points[2]!;
+      if (stop.time !== entry.time || target.time <= entry.time || !(item.kind === "longPosition"
+        ? stop.price < entry.price && entry.price < target.price : target.price < entry.price && entry.price < stop.price)) throw invalidDrawings();
     }
     ids.add(item.id);
   }
@@ -106,8 +131,9 @@ function checkedOperation(operation: ChartWorkspaceOperation): ChartWorkspaceOpe
     return { kind: operation.kind, zoomTimeframe: parseZoom(operation.zoomTimeframe) };
   }
   if (operation.kind === "drawings") {
-    if (!keys(operation, ["kind", "instrumentId", "drawings"]) || !identity(operation.instrumentId)) throw invalidDrawings();
-    return { kind: operation.kind, instrumentId: operation.instrumentId, drawings: parseDrawings(operation.drawings) };
+    const defaults = Object.hasOwn(operation, "defaults") ? { defaults: parseDefaults(operation.defaults) } : {};
+    if (!keys(operation, ["kind", "instrumentId", "drawings", ...Object.keys(defaults)]) || !identity(operation.instrumentId)) throw invalidDrawings();
+    return { kind: operation.kind, instrumentId: operation.instrumentId, drawings: parseDrawings(operation.drawings), ...defaults };
   }
   if (operation.kind === "acceptView") {
     const view = operation.view;
@@ -158,7 +184,8 @@ export function parseChartWorkspace(value: unknown): ChartWorkspace {
     if (total > MAX_CHART_DRAWINGS) throw invalidDrawings();
     drawingsByInstrument[key] = parseDrawings(items);
   }
-  return { ...value, indicators, rsiPanelRatio, zoomTimeframe, drawingsByInstrument } as unknown as ChartWorkspace;
+  const drawingDefaults = Object.hasOwn(value, "drawingDefaults") ? parseDefaults(value.drawingDefaults) : {};
+  return { ...value, indicators, rsiPanelRatio, zoomTimeframe, drawingsByInstrument, drawingDefaults } as unknown as ChartWorkspace;
 }
 class WorkspaceConflict extends Error {}
 async function boundedWorkspaceJson(response: Response, maxBytes: number, signal: AbortSignal): Promise<unknown> {
@@ -219,7 +246,7 @@ function applyOperation(workspace: ChartWorkspace, operation: ChartWorkspaceOper
     const drawingsByInstrument = { ...workspace.drawingsByInstrument };
     if (operation.drawings.length) drawingsByInstrument[operation.instrumentId] = operation.drawings;
     else delete drawingsByInstrument[operation.instrumentId];
-    return { ...workspace, drawingsByInstrument };
+    return { ...workspace, drawingsByInstrument, drawingDefaults: { ...workspace.drawingDefaults, ...operation.defaults } };
   }
   if (operation.kind === "select") return { ...workspace, selectedInstrumentId: operation.instrumentId };
   if (operation.kind === "pins") return { ...workspace, pins: operation.pins };
@@ -232,7 +259,8 @@ const address = (operation: ChartWorkspaceOperation) => operation.kind === "view
 const message = (error: unknown) => error instanceof Error ? error.message : "Не удалось сохранить рабочее место.";
 
 /** Page-owned document and serialized revision writer. Pending changes are coalesced per address
- * Drawing addresses cover only server or optimistic keys (500 each) and an in-flight predecessor.
+ * Drawing addresses cover server or optimistic keys (500 each), up to seven
+ * defaults-only writes and an in-flight predecessor.
  * Views are capped at 500, pins at 100, indicators at 8 and 8 KiB. Stop aborts reads/writes
  * and releases the queue; a later start reads authoritative state after an uncertain PATCH. */
 export class ChartWorkspaceClient {
@@ -271,7 +299,7 @@ export class ChartWorkspaceClient {
     if (operation.kind === "zoomTimeframe" && current.zoomTimeframe === operation.zoomTimeframe) return;
     if (operation.kind === "drawings") {
       const previous = current.drawingsByInstrument?.[operation.instrumentId] ?? [];
-      if (JSON.stringify(previous) === JSON.stringify(operation.drawings)) return;
+      if (!Object.keys(operation.defaults ?? {}).length && JSON.stringify(previous) === JSON.stringify(operation.drawings)) return;
       const total = Object.values(current.drawingsByInstrument ?? {}).reduce((n, items) => n + items.length, 0);
       if (total - previous.length + operation.drawings.length > MAX_CHART_DRAWINGS) {
         this.publish({ saveError: "Достигнут лимит 500 рисунков рабочего места." }); return;
@@ -291,11 +319,24 @@ export class ChartWorkspaceClient {
     if (operation.kind === "drawings") {
       // Keep removals before additions that use the freed capacity. An unsent
       // create followed by delete must not accumulate empty instrument keys.
-      const pending = this.queue.slice(firstPending).filter(item => address(item) !== operationAddress);
       const base = this.writing ? applyOperation(this.server, this.queue[0]!) : this.server;
+      // Only the latest pending writer owns each global style, even when a
+      // deletion moves ahead of a different instrument to free capacity.
+      const defaults: ChartDrawingDefaults = {};
+      const pending: ChartWorkspaceOperation[] = [];
+      for (const item of this.queue.slice(firstPending)) {
+        if (item.kind !== "drawings") { pending.push(item); continue; }
+        if (item.instrumentId === operation.instrumentId) { Object.assign(defaults, item.defaults); continue; }
+        const remaining = { ...item.defaults };
+        for (const kind of drawingKinds) if (operation.defaults?.[kind]) delete remaining[kind];
+        if (Object.keys(remaining).length) pending.push({ ...item, defaults: remaining });
+        else if (item.drawings.length || base.drawingsByInstrument?.[item.instrumentId]) pending.push({ kind: "drawings", instrumentId: item.instrumentId, drawings: item.drawings });
+      }
+      Object.assign(defaults, operation.defaults);
+      if (Object.keys(defaults).length) operation = { ...operation, defaults };
       const savedCount = base.drawingsByInstrument?.[operation.instrumentId]?.length ?? 0;
       if (operation.drawings.length < savedCount) pending.unshift(operation);
-      else if (operation.drawings.length) pending.push(operation);
+      else if (operation.drawings.length || Object.keys(defaults).length) pending.push(operation);
       this.queue = [...this.queue.slice(0, firstPending), ...pending];
     } else if (index >= 0) {
       this.queue[index] = operation;
