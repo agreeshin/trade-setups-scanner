@@ -154,6 +154,26 @@ impl ComputeBudget {
         }
     }
 
+    pub fn try_live_extra(self: &Arc<Self>, wanted: usize, scratch: u64) -> Option<(usize, Box<dyn Send>)> {
+        self.live_extra_with(wanted, scratch, HostCapacity::detect_with_history)
+    }
+
+    fn live_extra_with(self: &Arc<Self>, wanted: usize, scratch: u64,
+        sample: impl FnOnce(u64) -> HostCapacity) -> Option<(usize, Box<dyn Send>)> {
+        if wanted == 0 || scratch == 0 { return None; }
+        let _turn = self.admission.try_lock().ok()?;
+        let lease = self.acquire_with(wanted, 0, scratch, |history| {
+            let mut host = sample(history);
+            // The serial lane already uses the reserved CPU. Never borrow the
+            // last compute slot on a single CPU or without memory telemetry.
+            if host.cpu_threads <= self.cpu_reserve || host.available_bytes.is_none() {
+                host.available_bytes = Some(0);
+            }
+            host
+        })?;
+        Some((lease.threads(), Box::new(lease)))
+    }
+
     /// Grant up to `wanted` workers and charge shared data only once.
     pub fn try_acquire(
         self: &Arc<Self>,
@@ -1315,6 +1335,30 @@ mod tests {
         drop(oversized);
         drop(small);
         assert!(pool.try_acquire(1, 800, 0).is_some());
+    }
+
+    #[test]
+    fn live_extra_never_waits_or_multiplies_the_shared_budget() {
+        let pool = ComputeBudget::new(1, 0, 96 << 20);
+        let host = |_| HostCapacity { cpu_threads: 4, available_bytes: Some(96 << 20) };
+        let extra = || pool.live_extra_with(3, 32 << 20, host);
+        for (cpu_threads, available_bytes) in [(1, Some(96 << 20)), (4, None), (4, Some(31 << 20))] {
+            assert!(pool.live_extra_with(1, 32 << 20, |_| HostCapacity { cpu_threads, available_bytes }).is_none());
+        }
+        let turn = pool.admission.try_lock().unwrap();
+        assert!(extra().is_none());
+        drop(turn);
+        for _ in 0..16 {
+            let search = pool.acquire_with(1, 48 << 20, 0, host).unwrap();
+            let (width, lease) = extra().unwrap();
+            assert_eq!(width, 1);
+            assert!(extra().is_none());
+            drop(lease);
+            drop(search);
+            assert_eq!(extra().unwrap().0, 3);
+            let usage = pool.usage.lock().unwrap();
+            assert_eq!((usage.threads, usage.bytes, usage.pending), (0, 0, 0));
+        }
     }
 
     #[test]

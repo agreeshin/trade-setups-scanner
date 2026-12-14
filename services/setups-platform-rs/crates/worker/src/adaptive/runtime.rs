@@ -116,6 +116,7 @@ struct Warmup {
     progress_reported_at:Instant,
 }
 pub struct AdaptiveLiveRuntime {
+    try_extra: Option<crate::live::TryLiveExtra>,
     state:AdaptiveRuntime,
     native:native::Active,
     warmup:Option<Warmup>,
@@ -130,10 +131,15 @@ pub struct AdaptiveLiveRuntime {
 }
 impl AdaptiveLiveRuntime {
     pub fn new(limits:AdaptiveRuntimeLimits)->Self {
-        Self {state:AdaptiveRuntime::new(limits),native:Default::default(),warmup:None,
+        Self {try_extra:None,state:AdaptiveRuntime::new(limits),native:Default::default(),warmup:None,
             worker:format!("adaptive-live-{}-{:016x}",std::process::id(),rand::random::<u64>()),next_pending:0,cold_schedule:schedule::ColdSchedule::default(),join_cursor:0,peak_staging_epochs:0,preparation:Default::default(),diagnostic_summary_at:Instant::now(),admission_wait_reported:false}
     }
     pub fn peak_staging_epochs(&self)->usize {self.peak_staging_epochs}
+    /// The caller already owns the live lane. Keep the extra lease only through the CPU wave.
+    pub fn try_extra_workers(&self, epochs: usize, scratch_per_epoch: u64) -> Option<(usize, Box<dyn Send>)> {
+        if epochs < 2 || scratch_per_epoch == 0 { return None; }
+        (self.try_extra?)(epochs - 1, scratch_per_epoch)
+    }
     pub fn retained_history_epochs(&self)->usize {self.state.retained_history_epochs()}
     pub fn retained_history_bytes(&self)->usize {self.state.retained_history_bytes()}
     pub fn retained_profile_bytes(&self)->usize {self.state.retained_profile_bytes()}
@@ -989,10 +995,11 @@ pub async fn adaptive_live_tick(pool:&PgPool,market_url:&str,market_key:&str,sto
     Ok(())
 }
 
-pub(crate) async fn adaptive_live_loop(data_pool:PgPool,control_pool:PgPool,client:MarketDataClient,stopped:Arc<AtomicBool>,notify:Arc<tokio::sync::Notify>) {
+pub(crate) async fn adaptive_live_loop(data_pool:PgPool,control_pool:PgPool,client:MarketDataClient,stopped:Arc<AtomicBool>,notify:Arc<tokio::sync::Notify>,try_extra:crate::live::TryLiveExtra) {
     let scan_pool=control_pool;let scan_data_pool=data_pool.clone();let scan_stopped=stopped.clone();let scan_notify=notify.clone();
     let scan=async move {
         let mut owner=AdaptiveLiveRuntime::new(AdaptiveRuntimeLimits::default());
+        owner.try_extra=Some(try_extra);
         lifecycle::emit(Level::Info,"adaptive_runtime_started",json!({"runtime_instance":owner.worker}));
         while !scan_stopped.load(Ordering::SeqCst) {
             let tick=owner.tick_with_delay(&scan_data_pool,&scan_pool,&client,&scan_stopped,chrono::Utc::now().timestamp()).await;
@@ -1034,6 +1041,21 @@ mod tests {
     }
     use super::*;
     use crate::adaptive::state::tests::{fixture,feed};
+    #[test]
+    fn live_extra_only_requests_independent_work_beyond_the_serial_lane() {
+        let mut owner = AdaptiveLiveRuntime::new(AdaptiveRuntimeLimits::default());
+        assert!(owner.try_extra_workers(4, 1024).is_none());
+        owner.try_extra = Some(|wanted, scratch| {
+            assert_eq!((wanted, scratch), (3, 1024));
+            Some((1, Box::new(())))
+        });
+        assert!(owner.try_extra_workers(1, 1024).is_none());
+        assert!(owner.try_extra_workers(4, 0).is_none());
+        assert_eq!(owner.try_extra_workers(4, 1024).unwrap().0, 1);
+        owner.try_extra = Some(|_, _| None);
+        assert!(owner.try_extra_workers(4, 1024).is_none());
+    }
+
     #[test]
     fn candidate_failure_takes_priority_over_an_unrelated_neutral_failure() {
         let mut first=Some(shared_control("settings",invalid("shared")));

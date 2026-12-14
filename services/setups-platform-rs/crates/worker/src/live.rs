@@ -192,8 +192,10 @@ impl LiveHandle {
 }
 
 /// Data producers never receive the dedicated serial adaptive control pool.
+pub type TryLiveExtra = fn(usize, u64) -> Option<(usize, Box<dyn Send>)>;
+
 pub fn start_live_runtime(data_pool: PgPool, control_pool: PgPool, market_url: String, market_key: String,
-    pressure: setups_mdclient::FreshPressure) -> LiveHandle {
+    pressure: setups_mdclient::FreshPressure, try_extra: TryLiveExtra) -> LiveHandle {
     let stopped = Arc::new(AtomicBool::new(false));
     let notify = Arc::new(Notify::new());
     let task_stopped = stopped.clone();
@@ -213,7 +215,8 @@ pub fn start_live_runtime(data_pool: PgPool, control_pool: PgPool, market_url: S
                 control_pool,
                 setups_mdclient::MarketDataClient::new(market_url, market_key).with_fresh_pressure(pressure),
                 task_stopped.clone(),
-                task_notify.clone()
+                task_notify.clone(),
+                try_extra
             ),
             crate::telegram::run(data_pool, task_stopped, task_notify),
         );
