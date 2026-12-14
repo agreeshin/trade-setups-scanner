@@ -189,12 +189,16 @@ async fn fixture(case: &str) {
                 let delay = owner.tick_with_delay(&pool, &pool, &md.client, &stopped, target + 5).await.unwrap();
                 eprintln!("SHORT_SCAN turn={turn} elapsed_us={} requested_delay_ms={}",
                     start.elapsed().as_micros(), delay.as_millis());
-                if turn == 1 { tokio::time::sleep(delay).await; }
+                if turn == 1 {
+                    assert!(delay.is_zero());
+                    tokio::time::sleep(delay).await;
+                } else { assert_eq!(delay, SCAN_DELAY); }
             }
             for ready in &active.live_readiness {
                 let progress = native_store::load_progress(&pool, old.generation_id, &ready.instrument_key).await.unwrap().unwrap();
                 assert_eq!(progress.head.next_open_unix, target);
             }
+            assert_eq!(owner.tick_with_delay(&pool, &pool, &md.client, &stopped, target + 5).await.unwrap(), SCAN_DELAY);
             return;
         }
         let candidate = accepted(&pool,slot,"NEW",false,base).await;
