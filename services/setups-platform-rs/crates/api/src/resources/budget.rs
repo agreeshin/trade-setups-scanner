@@ -65,10 +65,16 @@ impl ComputeBudget {
         self.usage.lock().unwrap().history_releases
     }
 
-    #[cfg(all(test, target_os = "linux"))]
-    pub(crate) fn assert_manual_released(&self, history_active: bool) {
+    #[cfg(test)]
+    pub(crate) fn assert_compute_released(&self) {
         let usage = self.usage.lock().unwrap();
         assert_eq!((usage.threads, usage.bytes, usage.pending), (0, 0, 0));
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn assert_manual_released(&self, history_active: bool) {
+        self.assert_compute_released();
+        let usage = self.usage.lock().unwrap();
         if history_active {
             assert!(matches!(usage.history, HistoryPage::Active { bytes: 1.., .. }));
         } else {

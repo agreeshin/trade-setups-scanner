@@ -451,6 +451,55 @@ async fn native_manual_four_reader_lease_preserves_checkpoint() {
     }
 }
 
+#[tokio::test]
+#[ignore = "run alone with at least four compute slots and sufficient RAM"]
+async fn short_distinct_keys_share_one_packet_budget() {
+    let budget = crate::resources::ComputeBudget::process();
+    let slots = budget.try_acquire(usize::MAX, 0, 0).unwrap().threads();
+    assert!(slots >= 4);
+    let mut reference = None;
+    for (threads, occupied, expected) in [(1, 0, 0), (4, slots-1, 0), (4, slots-2, 2), (4, 0, 4)] {
+        let mut prepared = uncommitted_fixture();
+        let spec = Arc::get_mut(&mut prepared.spec).unwrap();
+        spec.packet_size = 3;
+        spec.max_trials = 5;
+        spec.plan.search = serde_json::from_value(json!({"pivot.rightMinutes":[1,2,3,4,5]})).unwrap();
+        prepared.cpu_threads = 1;
+        let input = Arc::get_mut(&mut prepared.input).unwrap();
+        for i in 1..4 {
+            let mut row = input.instruments[0].clone();
+            row.source.instrument_id += i;
+            row.source.instrument.symbol.push_str(&i.to_string());
+            input.instruments.push(row);
+        }
+        let mut prepared = prepared.initialize().unwrap();
+        prepared.confirm(Ok("running".into())).unwrap();
+        // The scheduler emits the baseline alone. Keep it serial so it cannot inflate widest_wave.
+        prepared.run_packet(Arc::new(core::CancelToken::new()), watch::channel(Default::default()).0).await.unwrap();
+        let baseline = prepared.archive_stats().builds;
+        prepared.confirm(Ok("running".into())).unwrap();
+        prepared.cpu_threads = threads;
+        let competitor = (occupied > 0).then(|| budget.try_acquire(occupied, 0, 0).unwrap());
+        prepared.run_packet(Arc::new(core::CancelToken::new()), watch::channel(Default::default()).0).await.unwrap();
+        let stats = prepared.archive_stats();
+        assert_eq!(stats.builds - baseline, 12, "three detector keys across four instruments");
+        assert_eq!(stats.widest_wave, expected);
+        assert_eq!(prepared.progress().native.committed_trials, 4);
+        let State::AwaitingAck(pending) = &prepared.state else { panic!("missing packet checkpoint") };
+        assert_eq!(pending.sequence, 2);
+        // Waiting for durability must not retain the packet's compute slots.
+        assert_eq!(budget.try_acquire(slots, 0, 0).unwrap().threads(), slots-occupied);
+        drop(competitor);
+        budget.assert_compute_released();
+        assert_eq!(budget.try_acquire(slots, 0, 0).unwrap().threads(), slots);
+        let saved = &pending.checkpoint;
+        core::ResistanceStudyCheckpoint::decode(&saved.bytes, &saved.sha256, &prepared.limits).unwrap();
+        let mut wire: serde_json::Value = serde_json::from_slice(&saved.bytes).unwrap();
+        assert!(wire["progress"].as_object_mut().unwrap().remove("elapsed_ms").unwrap().is_u64());
+        assert_eq!(reference.get_or_insert_with(|| wire.clone()), &wire);
+    }
+}
+
 const MIXED_PROFILES: &[(usize, usize, &[usize])] = &[
     (1, 128, &[0]), (4, 128, &[2]), (4, 256, &[4]), (8, 512, &[4, 8]),
 ];
