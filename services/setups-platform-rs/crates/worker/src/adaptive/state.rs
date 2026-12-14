@@ -378,6 +378,14 @@ impl AdaptiveRuntime {
         let started=std::time::Instant::now();
         if bars.len()>ADAPTIVE_PAGE_LIMIT {return Err(WorkerError::PageLimitExceeded(bars.len()));}
         let symbol=self.symbols.get_mut(key).ok_or_else(||invalid("missing history owner"))?;
+        Self::prepare_epoch(symbol,key,instrument,bars,target,complete,started)
+    }
+
+    // Only the selected epoch is borrowed; acceptance and invalidation stay with the runtime.
+    fn prepare_epoch(
+        symbol: &mut SymbolState, key: &str, instrument: &AdaptiveInstrument,
+        bars: &[DetectorBar], target: i64, complete: bool, started: std::time::Instant,
+    ) -> Result<Vec<PreparedProfile>, WorkerError> {
         // Source completion can advance a consumer through trailing holes
         // beyond the ring's last REAL bar. Core sees a later fill as an append,
         // but that consumer has already accounted for the minute as missing.
