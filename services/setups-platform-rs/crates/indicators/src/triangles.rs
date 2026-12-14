@@ -29,6 +29,10 @@ pub struct TriangleParams {
     pub min_compression_pct: f64,
     pub flat_pct: f64,
     pub min_inside_pct: f64,
+    pub require_oscillations: bool,
+    pub min_upper_third_pct: f64,
+    pub min_lower_third_pct: f64,
+    pub min_transitions: usize,
     pub gap_left_minutes: u32,
     pub gap_right_minutes: u32,
     pub breakout_atr: f64,
@@ -64,6 +68,10 @@ impl Default for TriangleParams {
             min_compression_pct: 25.,
             flat_pct: 10.,
             min_inside_pct: 90.,
+            require_oscillations: false,
+            min_upper_third_pct: 20.,
+            min_lower_third_pct: 20.,
+            min_transitions: 3,
             gap_left_minutes: 60,
             gap_right_minutes: 60,
             breakout_atr: 0.2,
@@ -127,7 +135,10 @@ impl TriangleParams {
             ]
             .iter()
             .any(|x| !(0.0..=10000.).contains(x))
-            || [self.min_compression_pct, self.flat_pct, self.min_inside_pct]
+            || self.min_transitions > 511
+            || self.min_upper_third_pct + self.min_lower_third_pct > 100.
+            || [self.min_compression_pct, self.flat_pct, self.min_inside_pct,
+                self.min_lower_third_pct, self.min_upper_third_pct]
                 .iter()
                 .any(|x| !(0.0..=100.).contains(x))
         {
@@ -177,6 +188,7 @@ variants!(TriangleSide, Upper, Lower);
 #[derive(Debug, Copy, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TriangleBar {
     pub open_at: i64,
+    pub open: Fixed,
     pub high: Fixed,
     pub low: Fixed,
     pub close: Fixed,
@@ -450,12 +462,33 @@ impl Stream {
                 continue;
             }
             let mut inside = 0;
+            let (mut lows, mut highs, mut transitions) = (0usize, 0usize, 0usize);
+            let mut last_side = None;
             let mut volumes = [0., 0.];
             let mut broken = false;
             for (j, b) in self.bars.range(first..).enumerate() {
                 let x = b.open_at - start;
                 let close = b.close.units() as f64;
-                let within = close >= lower.at(x) - 0.5 && close <= upper.at(x) + 0.5;
+                let (lo, hi) = (lower.at(x), upper.at(x));
+                let within = close >= lo - 0.5 && close <= hi + 0.5;
+                if p.require_oscillations {
+                    let center = (b.open.units() as f64 + close) / 2.;
+                    let third = (hi - lo) / 3.;
+                    // The middle third does not interrupt a crossing between extremes.
+                    let side = if (lo..=lo + third).contains(&center) {
+                        lows += 1;
+                        Some(Lower)
+                    } else if (hi - third..=hi).contains(&center) {
+                        highs += 1;
+                        Some(Upper)
+                    } else {
+                        None
+                    };
+                    if let Some(side) = side {
+                        transitions += usize::from(last_side.is_some_and(|prev| prev != side));
+                        last_side = Some(side);
+                    }
+                }
                 inside += usize::from(within);
                 if !within && b.open_at >= points.last()?.at {
                     broken = true;
@@ -465,6 +498,10 @@ impl Stream {
             }
             if broken
                 || (inside as f64) * 100. < p.min_inside_pct * length as f64
+                || (p.require_oscillations
+                    && (transitions < p.min_transitions
+                        || (lows as f64) * 100. < p.min_lower_third_pct * length as f64
+                        || (highs as f64) * 100. < p.min_upper_third_pct * length as f64))
                 || (p.require_volume_fade
                     && volumes[1] / (length - length / 2) as f64
                         >= volumes[0] / (length / 2) as f64)

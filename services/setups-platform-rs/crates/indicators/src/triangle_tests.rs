@@ -79,6 +79,7 @@ fn bar(i: i64, kind: TriangleKind) -> TriangleBar {
     }
     TriangleBar {
         open_at: i * 60,
+        open: f(100),
         high: f(h.into()),
         low: f(l.into()),
         close: f(100),
@@ -88,6 +89,48 @@ fn bar(i: i64, kind: TriangleKind) -> TriangleBar {
 fn feed(e: &mut TriangleEngine, i: i64, b: TriangleBar) -> Vec<Triangle> {
     e.step("1m", (i + 1) * 60, Some(b)).unwrap()
 }
+#[test]
+fn oscillations_count_body_centers_not_wicks_and_resume_at_recognition() {
+    let detect = |p: TriangleParams, swings: &[i64]| {
+        let mut engine = TriangleEngine::new(p.clone()).unwrap();
+        for i in 0..11 {
+            let mut candle = bar(i, Symmetrical);
+            if swings.contains(&i) {
+                candle.open = if i == 4 || i == 8 { candle.low } else { candle.high };
+            }
+            assert!(feed(&mut engine, i, candle).is_empty());
+        }
+        let bytes = engine.encode_checkpoint(&identity()).unwrap();
+        let mut restored = TriangleEngine::from_checkpoint(&bytes, &identity(), &p).unwrap();
+        let mut last = bar(11, Symmetrical);
+        last.close = f(101);
+        let output = feed(&mut engine, 11, last);
+        assert_eq!(feed(&mut restored, 11, last), output);
+        output
+    };
+    let enabled = TriangleParams { require_oscillations: true, ..params() };
+    let original = detect(params(), &[]);
+    assert_eq!(original.len(), 1);
+    assert!(detect(enabled.clone(), &[]).is_empty());
+    assert!(detect(enabled.clone(), &[4, 8]).is_empty());
+    // Two visits per side in ten candles, with middle candles between visits.
+    let swings = [2, 4, 6, 8];
+    assert_eq!(detect(enabled.clone(), &swings), original);
+    assert!(detect(TriangleParams { min_transitions: 4, ..enabled.clone() }, &swings).is_empty());
+    assert!(detect(TriangleParams { min_lower_third_pct: 20.1, ..enabled.clone() }, &swings).is_empty());
+    assert!(detect(TriangleParams { min_upper_third_pct: 20.1, ..enabled }, &swings).is_empty());
+}
+
+#[test]
+fn oscillation_defaults_and_limits() {
+    let legacy: TriangleParams = serde_json::from_str(r#"{"minTouches":6}"#).unwrap();
+    assert_eq!(legacy, TriangleParams { min_touches: 6, ..Default::default() });
+    assert!(!legacy.require_oscillations);
+    assert_eq!((legacy.min_upper_third_pct, legacy.min_lower_third_pct, legacy.min_transitions), (20., 20., 3));
+    assert!(TriangleParams { min_lower_third_pct: 81., ..params() }.validate().is_err());
+    assert!(TriangleParams { min_transitions: 512, ..params() }.validate().is_err());
+}
+
 #[test]
 fn geometry_recognition_is_causal_and_checkpoint_continues() {
     for kind in [Ascending, Descending, Symmetrical] {
@@ -192,7 +235,7 @@ fn internal_pullback_separates_two_resistance_touches() {
         timeframes: vec!["15m".into()], ..Default::default()
     }).unwrap();
     for (i, (h, l, c)) in (0..).zip(hlc) {
-        let b = TriangleBar { open_at: at(i), high: price(h), low: price(l), close: price(c), volume: f(1) };
+        let b = TriangleBar { open_at: at(i), open: price(c), high: price(h), low: price(l), close: price(c), volume: f(1) };
         let out = engine.step("15m", at(i + 1), Some(b)).unwrap();
         if i < 53 {
             assert!(out.is_empty());

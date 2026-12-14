@@ -60,7 +60,7 @@ function parseWorkspaceIndicators(value: unknown): ChartIndicator[] {
     } else if (computation.definitionId === "imbalance") {
       if (!keys(params, ["timeframes", "minWidthPercent"]) || !validImbalanceTimeframes(params.timeframes) || typeof params.minWidthPercent !== "number" || !Number.isFinite(params.minWidthPercent) || params.minWidthPercent < 0) throw invalidIndicators();
     } else if (computation.definitionId === "triangles") {
-      if (!validTriangleParams(params)) throw invalidIndicators();
+      if (!validTriangleParams({ ...oscillationDefaults, ...params })) throw invalidIndicators();
     } else throw invalidIndicators();
     if (typeof style.color !== "string" || !indicatorColor(style.color) || !integer(style.width, 1, 5) || typeof style.lineStyle !== "string" || !["solid", "dashed", "dotted"].includes(style.lineStyle)
       || typeof style.oversold !== "number" || typeof style.overbought !== "number" || !Number.isFinite(style.oversold) || !Number.isFinite(style.overbought)
@@ -78,9 +78,15 @@ function parseWorkspaceIndicators(value: unknown): ChartIndicator[] {
   if (new TextEncoder().encode(JSON.stringify(value)).byteLength > MAX_WORKSPACE_INDICATORS_BYTES) throw invalidIndicators();
   // Keep the queued/fetched bounded snapshot independent of dialog mutations.
   const snapshot = structuredClone(value) as ChartIndicator[];
-  for (const { computation } of snapshot) if (computation.definitionId === "rsi-divergence") computation.version = 2;
+  for (const { computation } of snapshot) {
+    if (computation.definitionId === "rsi-divergence") computation.version = 2;
+    if (computation.definitionId === "triangles") computation.params = { ...oscillationDefaults, ...computation.params };
+  }
   return snapshot;
 }
+
+// Saved triangles v1 may predate the optional filter.
+const oscillationDefaults = { requireOscillations: false, minUpperThirdPct: 20, minLowerThirdPct: 20, minTransitions: 3 };
 function parseRsiPanelRatio(value: unknown): number {
   if (typeof value !== "number" || !Number.isFinite(value) || value < MIN_RSI_PANEL_RATIO || value > MAX_RSI_PANEL_RATIO) throw new Error("Некорректная высота панели RSI · invalid_chart_rsi_panel_ratio.");
   return value;

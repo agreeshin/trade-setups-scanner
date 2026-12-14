@@ -43,8 +43,16 @@ impl Bucket {
             "indicator_input_precision_unsupported",
         ))?;
         if at == self.open {
+            let open = row.open_price.ok_or(ChartError(
+                axum::http::StatusCode::UNPROCESSABLE_ENTITY,
+                "indicator_input_precision_unsupported",
+            ))?;
+            if open < row.low || open > row.bar.high {
+                return Err(ChartError::source());
+            }
             self.bar = Some(TriangleBar {
                 open_at: at,
+                open,
                 high: row.bar.high,
                 low: row.low,
                 close: row.bar.close,
@@ -248,6 +256,7 @@ mod tests {
             let mut minute =
                 source::bar(at, at + 60, "4", "1", if at == 300 { "3" } else { "2" }).unwrap();
             minute.volume = Some("1.25".parse().unwrap());
+            minute.open_price = Some(if at == 240 { "1.5" } else { "2" }.parse().unwrap());
             merge_minute(
                 &mut buckets,
                 at,
@@ -282,6 +291,7 @@ mod tests {
         assert!(closes[0].2.is_none() && closes[2].2.is_none() && closes[3].2.is_none());
         let bar = closes[6].2.as_ref().unwrap();
         assert_eq!(bar.open_at, 240);
+        assert_eq!(bar.open, "1.5".parse::<Fixed>().unwrap());
         assert_eq!(bar.close, "3".parse::<Fixed>().unwrap());
         assert_eq!(bar.volume, "2.5".parse::<Fixed>().unwrap());
         assert_eq!(buckets[0].observed, 2);

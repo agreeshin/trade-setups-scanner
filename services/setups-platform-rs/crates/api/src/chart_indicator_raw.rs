@@ -74,6 +74,7 @@ pub(super) async fn read(
             }
             budget.digest(&mut digest, row)?;
             let mut minute = bar(at, at + 60, &c.high, &c.low, &c.close)?;
+            minute.open_price = c.open.parse().ok();
             // Only volume consumers require exact Fixed precision.
             minute.volume = c.volume.parse().ok();
             rows[((at - from) / 60) as usize] = Some(minute);

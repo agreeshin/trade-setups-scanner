@@ -99,6 +99,15 @@ it("adds triangles v1, preserves ordered periods, expands presets and persists a
   await user.selectOptions(within(first).getByLabelText("Пресет касаний / сжатия"), "6:35");
   await user.click(within(first).getByText("Расширенные параметры расчёта", { selector: "summary" }));
   await user.click(within(first).getByRole("checkbox", { name: "Искать медвежьи" })); await user.click(within(first).getByRole("checkbox", { name: "Требовать флагшток" }));
+  const filter = within(first).getByRole("checkbox", { name: "Полноценные колебания" });
+  expect(filter).not.toBeChecked();
+  await user.click(filter);
+  const upper = within(first).getByLabelText("Мин. свечей в верхней трети, %");
+  expect(upper).toHaveValue(20);
+  await user.clear(upper); await user.type(upper, "85");
+  await user.click(within(first).getByRole("button", { name: "Применить Треугольники 1" }));
+  expect(within(first).getByText(/Сумма долей свечей/)).toBeInTheDocument();
+  await user.clear(upper); await user.type(upper, "22.5");
   await user.clear(within(first).getByLabelText("Мин. касаний")); await user.type(within(first).getByLabelText("Мин. касаний"), "10");
   await user.clear(within(first).getByLabelText("Мин. сжатие, %")); await user.type(within(first).getByLabelText("Мин. сжатие, %"), "40");
   await user.clear(within(first).getByLabelText("Отступ слева, минут")); await user.type(within(first).getByLabelText("Отступ слева, минут"), "0");
@@ -108,6 +117,7 @@ it("adds triangles v1, preserves ordered periods, expands presets and persists a
   await user.click(within(first).getByRole("checkbox", { name: "Показывать разрушенные" }));
   await user.click(within(first).getByRole("button", { name: "Применить Треугольники 1" }));
   const applied = settings()[0]!; expect(applied.computation.params).toMatchObject({ timeframes: ["15m", "5m", "1h", "4h", "1m"], bearish: false, requirePole: true, minTouches: 10, minCompressionPct: 40, gapLeftMinutes: 0 });
+  expect(applied.computation.params).toMatchObject({ requireOscillations: true, minUpperThirdPct: 22.5, minLowerThirdPct: 20, minTransitions: 3 });
   expect(applied.presentation.triangleStyle).toMatchObject({ bullishColor: "#123456", arrowSize: 18, showInvalidated: false });
   expect(parseChartWorkspace({ revision: 1, selectedInstrumentId: 7, pins: [], views: {}, indicators: [applied], rsiPanelRatio: 0.25 }).indicators[0]).toEqual(applied);
 });

@@ -40,11 +40,28 @@ describe("zoom and per-instrument drawings", () => {
     expect(server.drawingDefaults).toEqual(expected); expect(writes).toHaveLength(3);
     expect(client.snapshot().workspace?.drawingsByInstrument).toEqual({});
   });
+  it("loads legacy triangles with oscillations off and keys each filter change independently", () => {
+    const definition = parseIndicatorCatalog(chartIndicatorCatalogFixture).definitions.find(d => d.id === "triangles")!;
+    const tri = createChartIndicator(definition, "tri:one");
+    if (tri.computation.definitionId !== "triangles") throw new Error("fixture");
+    const legacy: Record<string, unknown> = { ...tri.computation.params };
+    const before = computationKey(tri.computation);
+    for (const [key, value] of Object.entries({ requireOscillations: true, minUpperThirdPct: 21, minLowerThirdPct: 18, minTransitions: 4 })) {
+      delete legacy[key];
+      expect(computationKey({ ...tri.computation, params: { ...tri.computation.params, [key]: value } })).not.toBe(before);
+    }
+    const read = (params: unknown) => parseChartWorkspace({ ...fresh(), indicators: [{ ...tri, computation: { ...tri.computation, params } }] });
+    expect(read(legacy).indicators).toEqual([tri]);
+    expect(legacy).not.toHaveProperty("requireOscillations");
+    expect(() => read({ ...legacy, minTransitions: 1.5 })).toThrow();
+    expect(() => read({ ...legacy, minLowerThirdPct: 81 })).toThrow();
+  });
   it("reloads ordered triangle settings alongside drawings and independent tool defaults", async () => {
     const definition = parseIndicatorCatalog(chartIndicatorCatalogFixture).definitions.find(d => d.id === "triangles")!;
     const tri = createChartIndicator(definition, "tri:one");
     if (tri.computation.definitionId !== "triangles") throw new Error("fixture");
-    tri.computation.params = { ...tri.computation.params, timeframes: ["1M", "2m", "1m", "1w"], minPoleRatio: 1.375, touchAtr: 0.225 };
+    tri.computation.params = { ...tri.computation.params, timeframes: ["1M", "2m", "1m", "1w"], minPoleRatio: 1.375, touchAtr: 0.225,
+      requireOscillations: true, minUpperThirdPct: 19.5, minLowerThirdPct: 25, minTransitions: 4 };
     Object.assign(tri.presentation.triangleStyle!, { bearishWidth: 5, showPole: false, bullishTextColor: "#64748b" });
     expect(Object.keys(tri.presentation.triangleStyle!)).toHaveLength(18);
     const horizontal = { ...defaultDrawingStyle("horizontal"), width: 3 };

@@ -27,6 +27,7 @@ pub struct Prepared {
 #[derive(Clone, Copy, PartialEq)]
 pub struct SourceBar {
     pub bar: Bar,
+    pub open_price: Option<Fixed>,
     pub low: Fixed,
     pub volume: Option<Fixed>,
 }
@@ -411,6 +412,7 @@ pub fn bar(
             close,
         },
         low,
+        open_price: None,
         volume: None,
     })
 }

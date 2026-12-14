@@ -58,20 +58,24 @@ const triangleBooleanLabels: Record<typeof TRIANGLE_BOOLEAN_KEYS[number], string
   bullish: "Искать бычьи", bearish: "Искать медвежьи", bullishAscending: "Бычий восходящий", bullishDescending: "Бычий нисходящий", bullishSymmetrical: "Бычий симметричный",
   bearishAscending: "Медвежий восходящий", bearishDescending: "Медвежий нисходящий", bearishSymmetrical: "Медвежий симметричный", requirePole: "Требовать флагшток",
   requireVolumeFade: "Требовать затухание объёма", requireVolumeSpike: "Требовать рост объёма на пробое",
+  requireOscillations: "Полноценные колебания",
 };
 const triangleNumberLabels: Record<typeof TRIANGLE_NUMBER_KEYS[number], string> = {
+  minUpperThirdPct: "Мин. свечей в верхней трети, %", minLowerThirdPct: "Мин. свечей в нижней трети, %", minTransitions: "Мин. переходов между третями",
   minPoleRatio: "Мин. импульс / высота", maxPoleBars: "Макс. длина флагштока", atrPeriod: "Период ATR", leftBars: "Опор слева", rightBars: "Опор справа",
   minWaveAtr: "Мин. волна, ATR", minBars: "Мин. длина, свечей", maxBars: "Макс. длина, свечей", minHeightAtr: "Мин. высота, ATR", touchAtr: "Допуск касания, ATR",
   minTouches: "Мин. касаний", minCompressionPct: "Мин. сжатие, %", flatPct: "Горизонтальность, %", minInsidePct: "Закрытий внутри, %",
   gapLeftMinutes: "Отступ слева, минут", gapRightMinutes: "Отступ справа, минут", breakoutAtr: "Запас пробоя, ATR", breakoutBars: "Закрытий для пробоя", volumeMultiplier: "Множитель объёма",
 };
-const triangleIntegerKeys = new Set<typeof TRIANGLE_NUMBER_KEYS[number]>(["maxPoleBars", "atrPeriod", "leftBars", "rightBars", "minBars", "maxBars", "minTouches", "gapLeftMinutes", "gapRightMinutes", "breakoutBars"]);
+const triangleIntegerKeys = new Set<typeof TRIANGLE_NUMBER_KEYS[number]>(["minTransitions", "maxPoleBars", "atrPeriod", "leftBars", "rightBars", "minBars", "maxBars", "minTouches", "gapLeftMinutes", "gapRightMinutes", "breakoutBars"]);
 const trianglePresets = [[4, 10], [4, 20], [5, 25], [6, 35], [8, 45]] as const;
 function triangleRange(key: typeof TRIANGLE_NUMBER_KEYS[number]): { min: number; max: number } {
   if (key === "atrPeriod") return { min: 1, max: 10_080 };
   if (["minBars", "maxBars", "maxPoleBars", "breakoutBars"].includes(key)) return { min: 1, max: 2048 };
   if (key === "leftBars" || key === "rightBars") return { min: 1, max: 256 };
   if (key === "minTouches") return { min: 4, max: 512 };
+  if (key === "minTransitions") return { min: 0, max: 511 };
+  if (key === "minUpperThirdPct" || key === "minLowerThirdPct") return { min: 0, max: 100 };
   if (key === "gapLeftMinutes" || key === "gapRightMinutes") return { min: 0, max: 0xffff_ffff };
   if (key === "minCompressionPct" || key === "flatPct" || key === "minInsidePct") return { min: 0, max: 100 };
   return { min: 0, max: 10_000 };
@@ -87,6 +91,9 @@ function TriangleSettings({ indicator, definition, name, onChange }: { indicator
   function apply(event: FormEvent<HTMLFormElement>) {
     event.preventDefault(); const data = new FormData(event.currentTarget); const numeric = Object.fromEntries(TRIANGLE_NUMBER_KEYS.map((key) => [key, key === "minTouches" ? minTouches : key === "minCompressionPct" ? minCompressionPct : Number(data.get(key))]));
     const params = { timeframes, ...Object.fromEntries(TRIANGLE_BOOLEAN_KEYS.map((key) => [key, data.has(key)])), ...numeric };
+    if (numeric.minUpperThirdPct! + numeric.minLowerThirdPct! > 100) {
+      setError("Сумма долей свечей в верхней и нижней третях не должна превышать 100%."); return;
+    }
     const text = (field: string) => { const value = data.get(field); return typeof value === "string" ? value.trim() : ""; };
     const nextStyle = { bullishColor: text("bullishColor"), bullishWidth: Number(data.get("bullishWidth")), bullishLineStyle: text("bullishLineStyle"), bearishColor: text("bearishColor"), bearishWidth: Number(data.get("bearishWidth")), bearishLineStyle: text("bearishLineStyle"),
       bullishArrowColor: text("bullishArrowColor"), bearishArrowColor: text("bearishArrowColor"), neutralArrowColor: text("neutralArrowColor"), arrowSize: Number(data.get("arrowSize")), bullishTextColor: text("bullishTextColor"), bearishTextColor: text("bearishTextColor"), textSize: Number(data.get("textSize")),
@@ -103,6 +110,7 @@ function TriangleSettings({ indicator, definition, name, onChange }: { indicator
     <Field label="Пресет касаний / сжатия">{(control) => <Select {...control} value={preset ? `${preset[0]}:${preset[1]}` : "custom"} onChange={(event) => { if (event.target.value === "custom") return; const [touches, compression] = event.target.value.split(":").map(Number); setMinTouches(touches!); setMinCompressionPct(compression!); }}><option value="4:10">4 / 10%</option><option value="4:20">4 / 20%</option><option value="5:25">5 / 25% (по умолчанию)</option><option value="6:35">6 / 35%</option><option value="8:45">8 / 45%</option><option value="custom">Расширенный</option></Select>}</Field>
     <details className="rounded border border-input p-2"><summary className="cursor-pointer text-xs font-semibold">Расширенные параметры расчёта</summary><div className="mt-3 grid grid-cols-2 gap-3">
       {TRIANGLE_BOOLEAN_KEYS.slice(8).map((key) => <label key={key} className="col-span-2 flex items-center gap-2 text-xs"><Checkbox name={key} defaultChecked={computation.params[key]} />{triangleBooleanLabels[key]}</label>)}
+      <p className="col-span-2 text-xs text-muted-foreground">При включении учитываются центры тел свечей без теней. Переход засчитывается из одной крайней трети треугольника в другую, в том числе через середину.</p>
       {TRIANGLE_NUMBER_KEYS.map((key) => { const range = triangleRange(key); return <Field key={key} label={triangleNumberLabels[key]}>{(control) => <Input {...control} name={key} type="number" required min={range.min} max={range.max} step={triangleIntegerKeys.has(key) ? 1 : "any"} value={key === "minTouches" ? minTouches : key === "minCompressionPct" ? minCompressionPct : undefined} defaultValue={key === "minTouches" || key === "minCompressionPct" ? undefined : computation.params[key]} onChange={key === "minTouches" ? (event) => setMinTouches(Number(event.target.value)) : key === "minCompressionPct" ? (event) => setMinCompressionPct(Number(event.target.value)) : undefined} />}</Field>; })}
     </div></details>
     <details className="rounded border border-input p-2"><summary className="cursor-pointer text-xs font-semibold">Оформление линий и меток</summary><div className="mt-3 grid grid-cols-2 gap-3">
