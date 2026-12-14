@@ -22,6 +22,23 @@ export function logicalToView(range: ChartRange, origin: number, timeframe: Char
   return { from: timeAtLogical(range.from, origin, timeframe), to: timeAtLogical(range.to + 1, origin, timeframe) };
 }
 
+/** Preserve visible bar count and price span. Center the inclusive engine range, not the API window. */
+export function magnifiedView(view: ChartView, source: ChartTimeframe, target: ChartTimeframe, time: number, price: number): ChartView | undefined {
+  if (!view.priceRange || !Number.isFinite(time) || !Number.isFinite(price)) return;
+  const visible = viewToLogical(view, bucketAt(view.from, source), source);
+  const origin = bucketAt(time, target);
+  const center = logicalAtTime(time, origin, target);
+  const radius = Math.min(Math.max(0.5, (visible.to - visible.from) / 2),
+    center - logicalAtTime(0, origin, target), logicalAtTime(4_102_444_800, origin, target) - 1 - center);
+  if (!Number.isFinite(radius) || radius < 0.5) return;
+  const range = logicalToView({ from: center - radius, to: center + radius }, origin, target);
+  const half = view.priceRange.max / 2 - view.priceRange.min / 2;
+  const min = price - half; const max = price + half;
+  if (!Number.isFinite(min) || !Number.isFinite(max) || min >= max) return;
+  // Round outward on opposite sides at half seconds to preserve an integer anchor.
+  return { from: -Math.round(-range.from), to: Math.round(range.to), priceRange: { min, max } };
+}
+
 /** Scale the full (inclusive) logical span, retaining a fractional, not snapped, anchor. */
 export function zoomLogicalRange(range: ChartRange, factor: number, anchor = range.to): ChartRange {
   const count = range.to - range.from + 1;

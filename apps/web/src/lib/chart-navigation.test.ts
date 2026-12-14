@@ -1,8 +1,20 @@
 import { describe, expect, it } from "vitest";
 import { shiftBucket } from "./chart-api";
-import { centeredPriceRange, chartRequestRange, logicalAtTime, logicalToView, timeAtLogical, viewToLogical, zoomLogicalRange } from "./chart-navigation";
+import { centeredPriceRange, chartRequestRange, logicalAtTime, logicalToView, magnifiedView, timeAtLogical, viewToLogical, zoomLogicalRange } from "./chart-navigation";
 
 describe("chart navigation coordinates", () => {
+  it("centers a fractional February anchor across unequal calendar months and bounds very wide windows", () => {
+    const origin = Date.UTC(2024, 1, 1) / 1000;
+    const time = origin + 14.5 * 86400;
+    const viewport = { from: origin, to: origin + 5 * 60, priceRange: { min: 10, max: 20 } };
+    const view = magnifiedView(viewport, "1m", "1M", time, 30)!;
+    expect(viewToLogical(view, origin, "1M")).toEqual({ from: -1.5, to: 2.5 });
+    expect(view.priceRange).toEqual({ min: 25, max: 35 });
+    const wide = magnifiedView({ ...viewport, from: 0 }, "1m", "1M", time, 30)!;
+    expect(wide.from).toBeGreaterThanOrEqual(0); expect(wide.to).toBeLessThanOrEqual(4102444800);
+    const range = viewToLogical(wide, origin, "1M");
+    expect((range.from + range.to) / 2).toBeCloseTo(0.5);
+  });
   it("round-trips inclusive fractional logical endpoints through an exclusive UTC window", () => {
     const logical = { from: -24.375, to: 199.125 };
     const view = logicalToView(logical, 120_000, "1m");
