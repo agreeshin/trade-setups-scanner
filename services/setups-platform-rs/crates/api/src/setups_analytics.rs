@@ -579,7 +579,10 @@ async fn calculate_at(
                 }
                 _ => Vec::new(),
             };
-            for index in window.indexes {
+            let permit = crate::analytics::graph_permit(
+                crate::resources::ComputeBudget::process(), &state.forecast_cpu,
+            ).ok_or_else(|| error_response(StatusCode::CONFLICT, "setups_outcomes_busy"))?;
+            let jobs = window.indexes.into_iter().map(|index| {
                 let (row, recommendation) = &parsed[index];
                 let fabric = AnalyticsSetup {
                     exchange_code: row.exchange_code.clone(),
@@ -589,13 +592,21 @@ async fn calculate_at(
                     close_time_unix: row.close_unix,
                     close_price: row.close_price.clone(),
                 };
-                let outcome = live_outcomes::evaluate(
-                    &fabric,
-                    recommendation.terms(),
-                    &candles,
-                    cutoff,
-                    chrono::Utc::now().timestamp(),
-                );
+                (index, fabric, recommendation.terms())
+            }).collect::<Vec<_>>();
+            let results = tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                jobs.into_iter().map(|(index, fabric, terms)| {
+                    let outcome = live_outcomes::evaluate(
+                        &fabric, terms, &candles, cutoff, chrono::Utc::now().timestamp(),
+                    );
+                    (index, outcome)
+                }).collect::<Vec<_>>()
+            }).await.map_err(|error| {
+                eprintln!("setup outcome calculation failed: {error}");
+                read_error()
+            })?;
+            for (index, outcome) in results {
                 if [
                     &outcome.entry_price,
                     &outcome.gate_threshold,
@@ -793,7 +804,8 @@ async fn materialize_outcomes(
     if missing.is_empty() {
         return Ok((result, 0, 0));
     }
-    let _permit = state
+    // Serialize the read/refresh operation, not a CPU reservation across I/O.
+    let _operation = state
         .outcome_compute
         .clone()
         .try_acquire_owned()
@@ -1838,6 +1850,29 @@ mod tests {
             outcome_compute: Arc::new(tokio::sync::Semaphore::new(1)),
         };
         (state, market, task)
+    }
+
+    #[tokio::test]
+    #[ignore = "run alone: saturates the process compute budget"]
+    async fn outcome_window_admission_after_read_and_recovery() {
+        let (state, market, server) = market_fixture().await;
+        let parsed = vec![(analytics_setup_row(1, fabric().close_time_unix,
+            recommendation_json(), None, None), recommendation(None))];
+        let budget = crate::resources::ComputeBudget::process();
+        let shared = budget.try_acquire(std::thread::available_parallelism().unwrap().get(), 16 << 20, 0).unwrap();
+        let busy = state.forecast_cpu.try_acquire().unwrap();
+        let response = calculate_outcomes(&state, &parsed).await.err().unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert_eq!(market.reads.load(Ordering::SeqCst), 1);
+        drop(busy);
+        let fallback = calculated_payload(&state).await;
+        let _busy = state.forecast_cpu.try_acquire().unwrap();
+        drop(shared);
+        let shared_result = calculated_payload(&state).await;
+        assert_eq!(fallback["setups"][0]["status"], "no_data");
+        assert_eq!(shared_result["setups"][0]["status"], fallback["setups"][0]["status"]);
+        assert_eq!(shared_result["totals"], fallback["totals"]);
+        server.abort();
     }
 
     async fn calculated_payload(state: &AnalyticsState) -> Value {
