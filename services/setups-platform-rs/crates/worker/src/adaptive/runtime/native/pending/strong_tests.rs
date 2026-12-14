@@ -180,6 +180,21 @@ async fn fixture(case: &str) {
         super::recovery_tests::referenced_tests::fixture_markers(&pool,old.generation_id).await;
         if case == "active_sweep" {
             Box::pin(sweep(&pool, md, old.generation_id, base)).await;
+            // Exercise the real scan policy as well as the stage breakdown above.
+            md.source.append(65);
+            md.waiting_source.append(65);
+            let target = base + 65 * 60;
+            let start = std::time::Instant::now();
+            for turn in 1..=2 {
+                let delay = owner.tick_with_delay(&pool, &pool, &md.client, &stopped, target + 5).await.unwrap();
+                eprintln!("SHORT_SCAN turn={turn} elapsed_us={} requested_delay_ms={}",
+                    start.elapsed().as_micros(), delay.as_millis());
+                if turn == 1 { tokio::time::sleep(delay).await; }
+            }
+            for ready in &active.live_readiness {
+                let progress = native_store::load_progress(&pool, old.generation_id, &ready.instrument_key).await.unwrap().unwrap();
+                assert_eq!(progress.head.next_open_unix, target);
+            }
             return;
         }
         let candidate = accepted(&pool,slot,"NEW",false,base).await;
