@@ -1579,6 +1579,9 @@ mod persistence_tests {
             assert!(recovered.win_rate_pct.as_ref().is_some());
             assert!(matches!(artifact.daily,MetricAvailability::Unavailable {reason:ExpectancyUnavailableReason::MissingFrozenOutcomes}));
             assert!(artifact.trend.is_none());
+            if let Some(binary) = std::env::var_os("EXPECTANCY_TEST_BIN") {
+                check_historical_cli(&pool, job.generation_id, binary).await;
+            }
             let again=enrich_active_expectancy(&pool,&CancellationToken::new()).await.unwrap();
             assert_eq!((again.attempted,again.enriched,again.failed),(0,0,0));
             let cancelled=CancellationToken::new();cancelled.cancel();
@@ -1589,6 +1592,50 @@ mod persistence_tests {
             assert_eq!(sqlx::query_scalar::<_,i64>("select count(*) from study_expectancy_artifacts").fetch_one(&pool).await.unwrap(),1);
             assert_eq!(sqlx::query_scalar::<_,i64>("select count(*) from continuous_frozen_chunks").fetch_one(&pool).await.unwrap(),0);
         }).await;
+    }
+
+    async fn check_historical_cli(pool: &PgPool, generation: i64, binary: std::ffi::OsString) {
+        use axum::{Json, Router, extract::Query, routing::{get, post}};
+        use std::collections::BTreeMap;
+        let mut url = reqwest::Url::parse(&std::env::var("TEST_DATABASE_URL").unwrap()).unwrap();
+        assert!(matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]")));
+        let name: String = sqlx::query_scalar("select current_database()").fetch_one(pool).await.unwrap();
+        assert!(name.starts_with("persistence_") && name.ends_with("_test"));
+        setups_db::continuous::profiles::set_permission(pool, "admin", "price_volume_spike", true).await.unwrap();
+        assert!(setups_db::expectancy::admit_historical_recalculation(pool, "admin", generation).await.unwrap().is_some());
+        url.set_path(&name);
+        url.query_pairs_mut().append_pair("options", "-c default_transaction_read_only=on");
+        let app = Router::new()
+            .route("/v1/instruments", get(|| async { Json(json!({"instruments":[{"id":1,"exchange":"bybit","category":"linear","symbol":"BTCUSDT","status":"active"}]})) }))
+            .route("/v1/candles/tail-batch", post(|Json(body): Json<Value>| async move {
+                Json(json!({"checkedAt":"2026-11-15T12:00:00Z","instruments":[{"instrumentId":1,"status":"known",
+                    "latestStoredOpenTimeUnix":null,"contiguousThroughOpenTimeUnix":null,"candles":[],
+                    "missingRanges":[{"fromUnix":body["fromUnix"],"toUnix":body["toUnix"]}],
+                    "readGuard":{"status":"valid","token":{"epoch":"fixture","revision":"1"}}}]}))
+            }))
+            .route("/v1/candles", get(|Query(q): Query<BTreeMap<String,i64>>| async move {
+                let candles = (q["fromUnix"]..q["toUnix"]).step_by(60).map(|t| json!({
+                    "openTimeUnix":t,"open":"100","high":"100","low":"98","close":"100","volume":"1","quoteTurnover":"1000"
+                })).collect::<Vec<_>>();
+                Json(json!({"candles":candles,"nextCursorUnix":null}))
+            }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let dir = std::env::temp_dir().join(format!("expectancy-{:x}", rand::random::<u128>()));
+        std::fs::create_dir(&dir).unwrap();
+        let output = tokio::time::timeout(Duration::from_secs(30), tokio::process::Command::new(binary)
+            .args(["compute", "admin", &generation.to_string()]).arg(&dir)
+            .env("DATABASE_URL", url.as_str()).env("MARKET_DATA_API_BASE_URL", format!("http://{address}"))
+            .env("MARKET_DATA_API_KEY", "fixture").kill_on_drop(true).output()).await;
+        server.abort();
+        std::fs::remove_dir_all(dir).unwrap();
+        let output = output.unwrap().unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        let summary: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(summary["status"], "computed_matched");
+        assert!(summary["candleCount"].as_u64().unwrap() > 0);
+        assert_eq!(summary["missingMinutes"], 0);
     }
     #[tokio::test]
     #[ignore="requires isolated TEST_DATABASE_URL ending _test with CREATEDB"]
