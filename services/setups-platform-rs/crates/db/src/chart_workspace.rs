@@ -154,6 +154,13 @@ pub struct Indicator {
     deny_unknown_fields
 )]
 pub enum IndicatorComputation {
+    #[serde(rename = "triangles")]
+    Triangles {
+        instance_id: String,
+        version: u16,
+        #[serde(deserialize_with = "setups_indicators::TriangleParams::from_tagged")]
+        params: setups_indicators::TriangleParams,
+    },
     #[serde(rename = "pivot-high-ray")]
     PivotHighRay {
         instance_id: String,
@@ -252,6 +259,41 @@ pub struct IndicatorPresentation {
     pub bearish_opacity: Option<u8>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub imbalance_styles: Option<BTreeMap<String, ImbalanceStyle>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub triangle_style: Option<TriangleStyle>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TriangleStyle {
+    pub bullish_color: String,
+    pub bullish_width: u8,
+    pub bullish_line_style: IndicatorLineStyle,
+    pub bearish_color: String,
+    pub bearish_width: u8,
+    pub bearish_line_style: IndicatorLineStyle,
+    pub bullish_arrow_color: String,
+    pub bearish_arrow_color: String,
+    pub neutral_arrow_color: String,
+    pub arrow_size: u8,
+    pub bullish_text_color: String,
+    pub bearish_text_color: String,
+    pub text_size: u8,
+    pub show_touches: bool,
+    pub show_pole: bool,
+    pub show_available_at: bool,
+    pub show_completed: bool,
+    pub show_invalidated: bool,
+}
+
+impl TriangleStyle {
+    fn valid(&self) -> bool {
+        [&self.bullish_color, &self.bearish_color, &self.bullish_arrow_color,
+         &self.bearish_arrow_color, &self.neutral_arrow_color, &self.bullish_text_color, &self.bearish_text_color]
+            .into_iter().all(|color| valid_color(color))
+            && (1..=5).contains(&self.bullish_width) && (1..=5).contains(&self.bearish_width)
+            && (8..=32).contains(&self.arrow_size) && (8..=24).contains(&self.text_size)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -269,6 +311,9 @@ fn validate_indicators(indicators: &[Indicator]) -> Result<(), Error> {
     let mut ids = BTreeSet::new();
     for indicator in indicators {
         let (id, params_valid) = match &indicator.computation {
+            IndicatorComputation::Triangles { instance_id, version, params } => (instance_id,
+                *version == 1 && instance_id.len() <= 64 && params.validate().is_ok()
+                    && indicator.presentation.triangle_style.as_ref().is_some_and(TriangleStyle::valid)),
             IndicatorComputation::Imbalance { instance_id, version, params } => (instance_id,
                 *version == 1 && params.min_width_percent.is_finite() && params.min_width_percent >= 0.0
                     && !params.timeframes.is_empty() && params.timeframes.len() <= IMBALANCE_TFS.len()
@@ -312,6 +357,7 @@ fn validate_indicators(indicators: &[Indicator]) -> Result<(), Error> {
                 .all(|byte| byte.is_ascii_alphanumeric() || b"_.:-".contains(&byte))
             || !ids.insert(id)
             || !params_valid
+            || (style.triangle_style.is_some() && !matches!(indicator.computation, IndicatorComputation::Triangles { .. }))
             || style.imbalance_styles.as_ref().is_some_and(|styles|
                 !matches!(indicator.computation, IndicatorComputation::Imbalance { .. }) || styles.len() != 4
                     || !["bearishOpen", "bullishOpen", "bearishFilled", "bullishFilled"].iter()
@@ -1030,6 +1076,53 @@ mod tests {
         Patch::parse(
             serde_json::json!({"revision":0,"operation":{"kind":"indicators","indicators":indicators}}),
         )
+    }
+
+    #[test]
+    fn chart_workspace_triangles_order_and_style_roundtrip() {
+        use serde_json::json;
+        let mut item = indicator("triangles", "t");
+        item["computation"]["params"] = json!(setups_indicators::TriangleParams::default());
+        item["computation"]["params"]["timeframes"] = json!(["1M","2m","1m","1w"]);
+        item["computation"]["params"]["gapRightMinutes"] = json!(0);
+        item["computation"]["params"]["minPoleRatio"] = json!(1.375);
+        item["presentation"]["triangleStyle"] = json!({
+            "bullishColor":"#2962ff","bullishWidth":2,"bullishLineStyle":"dashed",
+            "bearishColor":"#ff6d00","bearishWidth":5,"bearishLineStyle":"dotted",
+            "bullishArrowColor":"#22c55e","bearishArrowColor":"#ef4444","neutralArrowColor":"#eab308",
+            "arrowSize":32,"bullishTextColor":"#64748b","bearishTextColor":"#abcdef","textSize":8,"showTouches":true,"showPole":false,
+            "showAvailableAt":true,"showCompleted":false,"showInvalidated":true
+        });
+        let mut workspace = Workspace::default();
+        workspace.apply(indicator_patch(json!([item])).unwrap().operation).unwrap();
+        let restored: Workspace = serde_json::from_slice(&serde_json::to_vec(&workspace).unwrap()).unwrap();
+        restored.validate().unwrap();
+        assert_eq!(json!(restored.indicators), json!([item]));
+        assert_eq!(item["presentation"]["triangleStyle"].as_object().unwrap().len(), 18);
+        for key in ["upperColor", "lowerColor", "textColor"] {
+            let mut bad = item.clone();
+            bad["presentation"]["triangleStyle"][key] = json!("#123456");
+            assert!(indicator_patch(json!([bad])).is_err());
+        }
+        for (path, value) in [
+            ("/computation/params/timeframes", json!(["1m","1m"])),
+            ("/computation/params/timeframes", json!(["3h"])),
+            ("/computation/params/atrPeriod", json!(0)),
+            ("/computation/version", json!(2)),
+            ("/presentation/triangleStyle/bullishWidth", json!(6)),
+            ("/presentation/triangleStyle/bearishLineStyle", json!("broken")),
+            ("/presentation/triangleStyle/bullishTextColor", json!("invalid")),
+            ("/presentation/triangleStyle/bearishTextColor", json!("invalid")),
+            ("/presentation/triangleStyle/neutralArrowColor", json!("invalid")),
+            ("/presentation/triangleStyle/textSize", json!(25)),
+            ("/presentation/triangleStyle/arrowSize", json!(7)),
+        ] {
+            let mut bad = item.clone();
+            *bad.pointer_mut(path).unwrap() = value;
+            assert!(indicator_patch(json!([bad])).is_err(), "{path}");
+        }
+        item["computation"] = indicator("rsi-wilder", "rsi")["computation"].clone();
+        assert!(indicator_patch(json!([item])).is_err());
     }
 
     #[test]

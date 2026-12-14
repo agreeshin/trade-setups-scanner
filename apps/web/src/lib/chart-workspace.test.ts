@@ -40,6 +40,38 @@ describe("zoom and per-instrument drawings", () => {
     expect(server.drawingDefaults).toEqual(expected); expect(writes).toHaveLength(3);
     expect(client.snapshot().workspace?.drawingsByInstrument).toEqual({});
   });
+  it("reloads ordered triangle settings alongside drawings and independent tool defaults", async () => {
+    const definition = parseIndicatorCatalog(chartIndicatorCatalogFixture).definitions.find(d => d.id === "triangles")!;
+    const tri = createChartIndicator(definition, "tri:one");
+    if (tri.computation.definitionId !== "triangles") throw new Error("fixture");
+    tri.computation.params = { ...tri.computation.params, timeframes: ["1M", "2m", "1m", "1w"], minPoleRatio: 1.375, touchAtr: 0.225 };
+    Object.assign(tri.presentation.triangleStyle!, { bearishWidth: 5, showPole: false, bullishTextColor: "#64748b" });
+    expect(Object.keys(tri.presentation.triangleStyle!)).toHaveLength(18);
+    const horizontal = { ...defaultDrawingStyle("horizontal"), width: 3 };
+    const trend = { ...defaultDrawingStyle("trend"), width: 4 };
+    let server = fresh();
+    vi.stubGlobal("fetch", vi.fn((_url: string, init?: RequestInit) => {
+      if (init?.body) {
+        const { revision, operation: op } = JSON.parse(String(init.body)) as { revision: number; operation: ChartWorkspaceOperation };
+        expect(revision).toBe(server.revision);
+        if (op.kind === "indicators") server.indicators = op.indicators;
+        else if (op.kind === "drawings") {
+          server.drawingsByInstrument = { ...server.drawingsByInstrument, [op.instrumentId]: op.drawings };
+          server.drawingDefaults = { ...server.drawingDefaults, ...op.defaults };
+        } else throw new Error("unexpected address");
+        server.revision++;
+      }
+      return Promise.resolve(json(server));
+    }));
+    client = new ChartWorkspaceClient(); client.start();
+    await waitFor(() => expect(client!.snapshot().kind).toBe("ready"));
+    client.update({ kind: "drawings", instrumentId: 1, drawings: [line()], defaults: { horizontal } });
+    client.update({ kind: "indicators", indicators: [tri] });
+    client.update({ kind: "drawings", instrumentId: 2, drawings: [line()], defaults: { trend } });
+    await waitFor(() => expect(client!.snapshot().workspace?.revision).toBe(3));
+    expect(await getChartWorkspace(new AbortController().signal)).toEqual({ ...fresh(), revision: 3,
+      indicators: [tri], drawingsByInstrument: { 1: [line()], 2: [line()] }, drawingDefaults: { horizontal, trend } });
+  });
   it("rejects malformed or oversized figures before saving", () => {
     const style = defaultDrawingStyle("longPosition");
     for (const drawingDefaults of [null, { rectangle: style }, { trend: { ...style, width: 6 } }, { horizontal: line() }]) {

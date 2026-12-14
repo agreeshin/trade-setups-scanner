@@ -30,9 +30,17 @@ pub struct Scope {
     pub as_of: i64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(tag = "definitionId", deny_unknown_fields)]
 pub enum Instance {
+    #[serde(rename = "triangles")]
+    Triangles {
+        #[serde(rename = "instanceId")]
+        instance_id: String,
+        version: u16,
+        #[serde(default, deserialize_with = "setups_indicators::TriangleParams::from_tagged")]
+        params: setups_indicators::TriangleParams,
+    },
     #[serde(rename = "pivot-high-ray")]
     Pivot {
         #[serde(rename = "instanceId")]
@@ -156,12 +164,13 @@ impl Instance {
             Self::Pivot { instance_id, .. }
             | Self::Rsi { instance_id, .. }
             | Self::Divergence { instance_id, .. }
+            | Self::Triangles { instance_id, .. }
             | Self::Imbalance { instance_id, .. } => instance_id,
         }
     }
     pub fn input_timeframe<'a>(&self, chart: &'a str) -> &'a str {
         match self {
-            Self::Pivot { .. } | Self::Imbalance { .. } => "1m",
+            Self::Pivot { .. } | Self::Imbalance { .. } | Self::Triangles { .. } => "1m",
             Self::Rsi { .. } | Self::Divergence { .. } => chart,
         }
     }
@@ -182,6 +191,7 @@ impl Instance {
                 },
             ) => a == b && av == bv,
             (Self::Imbalance { params: a, .. }, Self::Imbalance { params: b, .. }) => a == b,
+            (Self::Triangles { params: a, version: av, .. }, Self::Triangles { params: b, version: bv, .. }) => av == bv && a == b,
             _ => false,
         }
     }
@@ -242,6 +252,12 @@ impl Request {
                         && params.max_lag <= 8
                         && (1..=10_080).contains(&params.max_distance)
                         && (1..=32).contains(&params.min_multiplicity)
+                }
+                Instance::Triangles { version, params, .. } => {
+                    *version == 1 && params.validate().is_ok()
+                        && params.timeframes.iter().all(|tf| TIMEFRAMES.contains(&tf.as_str()))
+                        && params.timeframes.iter().collect::<BTreeSet<_>>().len() == params.timeframes.len()
+                        && !params.timeframes.is_empty()
                 }
                 Instance::Imbalance { version, params, .. } => {
                     let unique: BTreeSet<_> = params.timeframes.iter().map(String::as_str).collect();
@@ -356,6 +372,8 @@ pub struct ResultInstance {
     pub zones: Option<Vec<setups_indicators::DivergenceZone>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub imbalance_segments: Option<Vec<setups_indicators::ImbalanceSegment>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub triangles: Option<Vec<setups_indicators::Triangle>>,
 }
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]

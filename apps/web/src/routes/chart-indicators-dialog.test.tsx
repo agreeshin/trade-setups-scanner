@@ -89,6 +89,28 @@ it("applies and persists independent imbalance source periods, fractional thresh
   fireEvent.submit(first.querySelector("form")!);
   expect(within(first).getByRole("alert")).toHaveTextContent("хотя бы один период"); expect(settings()[0]!.computation.params).toEqual(applied.computation.params);
 });
+it("adds triangles v1, preserves ordered periods, expands presets and persists all advanced computation/style settings", async () => {
+  const { user, dialog } = await open(); await user.click(within(dialog).getByRole("button", { name: "Добавить Треугольники" }));
+  const first = within(dialog).getByRole("region", { name: "Треугольники 1" }); const initial = settings()[0]!;
+  expect(initial.computation).toMatchObject({ definitionId: "triangles", version: 1, params: { timeframes: ["5m", "15m", "30m", "1h", "4h"], minTouches: 5, minCompressionPct: 25, atrPeriod: 14, requirePole: false, requireVolumeFade: false, requireVolumeSpike: false } });
+  expect(initial.presentation.triangleStyle).toMatchObject({ bullishColor: "#22c55e", bearishColor: "#ef4444", bullishArrowColor: "#22c55e", bullishTextColor: "#22c55e", bearishTextColor: "#ef4444", showTouches: true, showCompleted: true });
+  await user.click(within(first).getByRole("button", { name: "Выше 15m" })); await user.click(within(first).getByRole("button", { name: "Удалить период 30m" }));
+  await user.selectOptions(within(first).getByLabelText("Добавить период"), "1m"); await user.click(within(first).getByRole("button", { name: "Добавить период" }));
+  await user.selectOptions(within(first).getByLabelText("Пресет касаний / сжатия"), "6:35");
+  await user.click(within(first).getByText("Расширенные параметры расчёта", { selector: "summary" }));
+  await user.click(within(first).getByRole("checkbox", { name: "Искать медвежьи" })); await user.click(within(first).getByRole("checkbox", { name: "Требовать флагшток" }));
+  await user.clear(within(first).getByLabelText("Мин. касаний")); await user.type(within(first).getByLabelText("Мин. касаний"), "10");
+  await user.clear(within(first).getByLabelText("Мин. сжатие, %")); await user.type(within(first).getByLabelText("Мин. сжатие, %"), "40");
+  await user.clear(within(first).getByLabelText("Отступ слева, минут")); await user.type(within(first).getByLabelText("Отступ слева, минут"), "0");
+  await user.click(within(first).getByText("Оформление линий и меток", { selector: "summary" }));
+  await user.clear(within(first).getByLabelText("Бычье: цвет линий")); await user.type(within(first).getByLabelText("Бычье: цвет линий"), "#123456");
+  await user.clear(within(first).getByLabelText("Размер стрелки, px")); await user.type(within(first).getByLabelText("Размер стрелки, px"), "18");
+  await user.click(within(first).getByRole("checkbox", { name: "Показывать разрушенные" }));
+  await user.click(within(first).getByRole("button", { name: "Применить Треугольники 1" }));
+  const applied = settings()[0]!; expect(applied.computation.params).toMatchObject({ timeframes: ["15m", "5m", "1h", "4h", "1m"], bearish: false, requirePole: true, minTouches: 10, minCompressionPct: 40, gapLeftMinutes: 0 });
+  expect(applied.presentation.triangleStyle).toMatchObject({ bullishColor: "#123456", arrowSize: 18, showInvalidated: false });
+  expect(parseChartWorkspace({ revision: 1, selectedInstrumentId: 7, pins: [], views: {}, indicators: [applied], rsiPanelRatio: 0.25 }).indicators[0]).toEqual(applied);
+});
 it("previews a palette color and saves it only when the indicator form is applied", async () => {
   const { user, dialog } = await open();
   await user.click(within(dialog).getByRole("button", { name: "Добавить RSI" }));

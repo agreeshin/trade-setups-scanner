@@ -1822,7 +1822,7 @@ fn timeframe_index(tf: Timeframe) -> Option<usize> {
         _ => None,
     }
 }
-fn bucket(tf: Timeframe, at: i64) -> Result<(i64, i64), Error> {
+pub(crate) fn bucket(tf: Timeframe, at: i64) -> Result<(i64, i64), Error> {
     let open = match tf {
         Timeframe::Fixed {
             seconds,

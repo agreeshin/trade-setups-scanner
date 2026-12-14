@@ -38,6 +38,7 @@ pub struct ChartState {
     requests: Semaphore,
     live_requests: Arc<Semaphore>,
     indicator_raw_prefix: tokio::sync::Mutex<indicators::source::RawPrefix>,
+    indicator_triangles: tokio::sync::Mutex<Option<Arc<indicators::triangles::History>>>,
     indicator_pivot_history: tokio::sync::Mutex<Option<Arc<indicators::compute::PivotHistory>>>,
     indicator_divergence_history: tokio::sync::Mutex<Option<Arc<indicators::compute::DivergenceHistory>>>,
 }
@@ -51,6 +52,7 @@ impl ChartState {
             requests: Semaphore::new(4),
             live_requests: Arc::new(Semaphore::new(32)),
             indicator_raw_prefix: Default::default(),
+            indicator_triangles: Default::default(),
             indicator_pivot_history: Default::default(),
             indicator_divergence_history: Default::default(),
         }

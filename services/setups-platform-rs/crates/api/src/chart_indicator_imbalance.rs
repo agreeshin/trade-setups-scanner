@@ -20,5 +20,5 @@ pub async fn calculate(instance: Instance, params: &ImbalanceParameters, scope: 
     }
     segments.extend(engine.active().into_iter().filter(|segment| segment.start_at < scope.to && at >= scope.from));
     if segments.len() > MAX_OUTPUT_ITEMS { return Err(limit()); }
-    Ok(ResultInstance { instance, outputs: Vec::new(), source_manifest_id: Some(input.manifest.id.clone()), quality: engine.quality().into(), values: Vec::new(), events: Vec::new(), objects: Vec::new(), zones: None, imbalance_segments: Some(segments) })
+    Ok(ResultInstance { instance, outputs: Vec::new(), source_manifest_id: Some(input.manifest.id.clone()), quality: engine.quality().into(), values: Vec::new(), events: Vec::new(), objects: Vec::new(), zones: None, imbalance_segments: Some(segments), triangles: None })
 }

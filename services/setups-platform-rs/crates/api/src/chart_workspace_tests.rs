@@ -45,6 +45,11 @@ fn saved_view() -> Value {
 }
 
 fn saved_indicators() -> Value {
+    let mut params = json!(setups_indicators::TriangleParams::default());
+    params["timeframes"] = json!(["1M", "2m", "1m", "1w"]);
+    params["gapRightMinutes"] = json!(0);
+    params["minPoleRatio"] = json!(1.375);
+    params["touchAtr"] = json!(0.2);
     json!([
         {"computation":{"instanceId":"pivot:one","definitionId":"pivot-high-ray","version":1,"params":{"leftMinutes":720,"rightMinutes":720}},"visible":false,
             "presentation":{"color":"#abc","width":2,"lineStyle":"dashed","overbought":70.5,"oversold":29.25}},
@@ -53,7 +58,16 @@ fn saved_indicators() -> Value {
         ,{"computation":{"instanceId":"div:one","definitionId":"rsi-divergence","version":1,
             "params":{"length":14,"leftBars":3,"rightBars":2,"maxLag":1,"maxDistance":60,"minMultiplicity":2}},
             "visible":true,"presentation":{"color":"#123456","width":1,"lineStyle":"solid","overbought":70.0,"oversold":30.0,
-                "bullishColor":"#26a69a","bearishColor":"#ef5350","bullishOpacity":20,"bearishOpacity":80}}
+                "bullishColor":"#26a69a","bearishColor":"#ef5350","bullishOpacity":20,"bearishOpacity":80}},
+        {"computation":{"instanceId":"tri:one","definitionId":"triangles","version":1,"params":params},
+            "visible":true,"presentation":{"color":"#123456","width":2,"lineStyle":"solid","overbought":70.0,"oversold":30.0,
+                "triangleStyle":{
+                    "bullishColor":"#2962ff","bullishWidth":2,"bullishLineStyle":"dashed",
+                    "bearishColor":"#ff6d00","bearishWidth":5,"bearishLineStyle":"dotted",
+                    "bullishArrowColor":"#22c55e","bearishArrowColor":"#ef4444","neutralArrowColor":"#eab308",
+                    "arrowSize":16,"bullishTextColor":"#64748b","bearishTextColor":"#abcdef","textSize":11,
+                    "showTouches":true,"showPole":false,"showAvailableAt":true,"showCompleted":false,"showInvalidated":true
+                }}}
     ])
 }
 
@@ -339,6 +353,9 @@ async fn workspace_postgres_cas_persistence_isolation_and_addressed_updates() {
         let other = db::patch(&child, "other-owner", db::Patch { revision: 0, operation: db::Operation::Select { instrument_id: 99 } }).await.unwrap();
         assert_eq!(other.revision, 1);
         assert_eq!(other.selected_instrument_id, Some(99));
+        let stored: Value = sqlx::query_scalar("select indicators from chart_workspaces where owner_id='admin'")
+            .fetch_one(&child).await.unwrap();
+        assert_eq!(stored, saved_indicators());
         assert_eq!(db::get(&child, "unseen-owner").await.unwrap(), db::Workspace::default());
         // Fresh chart state and a fresh browser login still see the DB owner,
         // never a particular session nonce or a caller-supplied owner header.
@@ -350,6 +367,7 @@ async fn workspace_postgres_cas_persistence_isolation_and_addressed_updates() {
         assert_eq!(response.status(), StatusCode::OK);
         let loaded: Value = serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
         assert_eq!(loaded, persisted);
+        assert_eq!(loaded["indicators"], stored);
         reloaded.auth.logout(Some(&cookie));
         assert_eq!(send(&reloaded.app, select(4, 7), false, Some(&cookie), Some("https://platform.test")).await.0, StatusCode::UNAUTHORIZED);
         assert_eq!(sqlx::query_scalar::<_,Value>("select value from settings where key='cart'").fetch_one(&child).await.unwrap(), json!([7]));
@@ -422,6 +440,21 @@ async fn workspace_postgres_cas_persistence_isolation_and_addressed_updates() {
         assert_eq!(send(&f.app,change(15,json!([]),json!({"priceRange":style})),true,None,None).await.0, StatusCode::OK);
         expected["revision"]=json!(16); expected["drawingsByInstrument"]=json!({}); expected["drawingDefaults"]["priceRange"]=style;
         assert_eq!(request(&reloaded.app,"/v1/chart/workspace",true).await.1, expected);
+        let mut trend = expected["drawingDefaults"]["priceRange"].clone();
+        trend["width"] = json!(4);
+        let indicators = saved_indicators();
+        assert_eq!(indicators[3]["presentation"]["triangleStyle"].as_object().unwrap().len(), 18);
+        let update = json!({"revision":17,"operation":{"kind":"indicators","indicators":indicators}});
+        for patch in [change(16,json!([figure]),json!({"trend":trend})), update.to_string(), draw(18,8,json!([figure]))] {
+            assert_eq!(send(&f.app,patch,true,None,None).await.0, StatusCode::OK);
+        }
+        expected["revision"] = json!(19);
+        expected["drawingDefaults"]["trend"] = trend;
+        expected["drawingsByInstrument"] = json!({"7":[figure],"8":[figure]});
+        expected["indicators"] = indicators;
+        let fresh = fixture_with_pool(child.clone()).await;
+        assert_eq!(request(&fresh.app,"/v1/chart/workspace",true).await, (StatusCode::OK, expected));
+        eprintln!("workspace joint reload revision=19 drawings=2 defaults=3 triangle_style=18");
         assert_eq!(db::get(&child,"other-owner").await.unwrap(), other);
         let mut unsupported=saved_indicators();unsupported[0]["computation"]["version"]=json!(2);
         sqlx::query("update chart_workspaces set indicators=$1 where owner_id='admin'").bind(&unsupported).execute(&child).await.unwrap();

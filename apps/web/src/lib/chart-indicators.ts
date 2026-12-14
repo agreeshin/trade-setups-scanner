@@ -10,18 +10,30 @@ export const IMBALANCE_STYLE_KEYS = ["bearishOpen", "bullishOpen", "bearishFille
 export type ImbalanceStyleKey = typeof IMBALANCE_STYLE_KEYS[number];
 export interface ImbalanceStyle { visible?: boolean; borderColor: string; fillColor: string; borderOpacity: number; fillOpacity: number; lineStyle: IndicatorLineStyle; widths: Record<ImbalanceTimeframe, number> }
 export type ImbalanceStyles = Record<ImbalanceStyleKey, ImbalanceStyle>;
-export type IndicatorId = "pivot-high-ray" | "rsi-wilder" | "rsi-divergence" | "imbalance";
+export const TRIANGLE_TIMEFRAMES = CHART_TIMEFRAMES;
+export const TRIANGLE_BOOLEAN_KEYS = ["bullish", "bearish", "bullishAscending", "bullishDescending", "bullishSymmetrical", "bearishAscending", "bearishDescending", "bearishSymmetrical", "requirePole", "requireVolumeFade", "requireVolumeSpike"] as const;
+export const TRIANGLE_NUMBER_KEYS = ["minPoleRatio", "maxPoleBars", "atrPeriod", "leftBars", "rightBars", "minWaveAtr", "minBars", "maxBars", "minHeightAtr", "touchAtr", "minTouches", "minCompressionPct", "flatPct", "minInsidePct", "gapLeftMinutes", "gapRightMinutes", "breakoutAtr", "breakoutBars", "volumeMultiplier"] as const;
+export type TriangleParams = { timeframes: ChartTimeframe[] } & Record<typeof TRIANGLE_BOOLEAN_KEYS[number], boolean> & Record<typeof TRIANGLE_NUMBER_KEYS[number], number>;
+export interface TrianglePresentation {
+  bullishColor: string; bullishWidth: number; bullishLineStyle: IndicatorLineStyle;
+  bearishColor: string; bearishWidth: number; bearishLineStyle: IndicatorLineStyle;
+  bullishArrowColor: string; bearishArrowColor: string; neutralArrowColor: string; arrowSize: number;
+  bullishTextColor: string; bearishTextColor: string; textSize: number; showTouches: boolean; showPole: boolean; showAvailableAt: boolean; showCompleted: boolean; showInvalidated: boolean;
+}
+export type IndicatorId = "pivot-high-ray" | "rsi-wilder" | "rsi-divergence" | "imbalance" | "triangles";
 export type IndicatorLineStyle = "solid" | "dashed" | "dotted";
 export type IndicatorComputation = { instanceId: string; definitionId: "pivot-high-ray"; version: 1 | 2; params: { leftMinutes: number; rightMinutes: number; confirmationMinutes?: number } }
   | { instanceId: string; definitionId: "rsi-wilder"; version: 1; params: { length: number } }
   | { instanceId: string; definitionId: "rsi-divergence"; version: 1 | 2; params: DivergenceParams }
-  | { instanceId: string; definitionId: "imbalance"; version: 1; params: { timeframes: ImbalanceTimeframe[]; minWidthPercent: number } };
+  | { instanceId: string; definitionId: "imbalance"; version: 1; params: { timeframes: ImbalanceTimeframe[]; minWidthPercent: number } }
+  | { instanceId: string; definitionId: "triangles"; version: 1; params: TriangleParams };
 export type DivergenceParams = Record<"length" | "leftBars" | "rightBars" | "maxLag" | "maxDistance" | "minMultiplicity", number>;
-export interface IndicatorPresentation extends Partial<DivergencePresentation> { color: string; width: number; lineStyle: IndicatorLineStyle; overbought: number; oversold: number; imbalanceStyles?: ImbalanceStyles }
+export interface IndicatorPresentation extends Partial<DivergencePresentation> { color: string; width: number; lineStyle: IndicatorLineStyle; overbought: number; oversold: number; imbalanceStyles?: ImbalanceStyles; triangleStyle?: TrianglePresentation }
 export interface DivergencePresentation { bullishColor: string; bearishColor: string; bullishOpacity: number; bearishOpacity: number }
 export interface ChartIndicator { computation: IndicatorComputation; visible: boolean; presentation: IndicatorPresentation }
 export type IndicatorParameter = { name: string; kind: "integer" | "number"; default: number; minimum: number; maximum: number }
-  | { name: "timeframes"; kind: "timeframes"; default: ImbalanceTimeframe[] };
+  | { name: "timeframes"; kind: "timeframes"; default: ChartTimeframe[]; choices?: ChartTimeframe[] }
+  | { name: string; kind: "boolean"; default: boolean };
 export interface IndicatorDefinition {
   id: IndicatorId; version: 1 | 2; parameters: IndicatorParameter[];
   input: { timeframe: string; chartTimeframes: ChartTimeframe[] };
@@ -43,6 +55,14 @@ export interface IndicatorImbalanceSegment {
   id: string; timeframe: ImbalanceTimeframe; direction: "bearish" | "bullish";
   lower: string; upper: string; originalLower: string; originalUpper: string; startAt: number; endAt: number | null;
 }
+export interface IndicatorTriangleTouch { at: number; price: string; side: "upper" | "lower" }
+export interface IndicatorTrianglePole { startAt: number; endAt: number; startPrice: string; endPrice: string }
+export interface IndicatorTriangle {
+  id: string; timeframe: ChartTimeframe; kind: "ascending" | "descending" | "symmetrical"; direction: "bullish" | "bearish" | "neutral";
+  state: "active" | "breakoutUp" | "breakoutDown" | "invalidated" | "expired"; startAt: number; availableAt: number; endAt: number;
+  upperStart: string; upperEnd: string; lowerStart: string; lowerEnd: string; touches: IndicatorTriangleTouch[];
+  compressionPct: number; poleRatio: number; pole: IndicatorTrianglePole | null; retestAt: number | null;
+}
 export interface IndicatorResult {
   instance: IndicatorComputation; quality: IndicatorQuality; outputs: { name: string; quality: IndicatorQuality }[];
   sourceManifestId?: string | null;
@@ -50,6 +70,7 @@ export interface IndicatorResult {
   /** v1 compatibility key: absent for older backend revisions; required for rsi-divergence. */
   zones?: IndicatorDivergence[];
   imbalanceSegments?: IndicatorImbalanceSegment[];
+  triangles?: IndicatorTriangle[];
 }
 export interface IndicatorResponse { scope: IndicatorScope; instances: IndicatorResult[] }
 export interface IndicatorStatus { kind: "idle" | "loading" | "ready" | "error"; error?: string; summaries?: string[] }
@@ -58,9 +79,10 @@ const integer = (value: unknown, min: number, max: number): value is number => t
 const stamp = (value: unknown): value is number => integer(value, 0, 4_102_444_800);
 const identifier = (value: unknown): value is string => typeof value === "string" && /^[a-zA-Z0-9_.:-]{1,128}$/.test(value);
 const decimal = (value: unknown): value is string => typeof value === "string" && value.length <= 64 && /^-?\d+(?:\.\d+)?$/.test(value) && Number.isFinite(Number(value));
+const positiveDecimal = (value: unknown): value is string => decimal(value) && /^\d+(?:\.\d+)?$/.test(value) && /[1-9]/.test(value);
 export const indicatorColor = (value: string): boolean => /^#(?:[\da-f]{3}|[\da-f]{6})$/i.test(value);
 export const indicatorLineDash = ({ width, lineStyle }: Pick<IndicatorPresentation, "width" | "lineStyle">): number[] => lineStyle === "solid" ? [] : lineStyle === "dashed" ? [width * 4, width * 3] : [width, width * 2];
-export const indicatorName = (id: IndicatorId): string => id === "pivot-high-ray" ? "Экстремум" : id === "rsi-divergence" ? "RSI-дивергенция" : id === "imbalance" ? "Имбаланс" : "RSI";
+export const indicatorName = (id: IndicatorId): string => id === "pivot-high-ray" ? "Экстремум" : id === "rsi-divergence" ? "RSI-дивергенция" : id === "imbalance" ? "Имбаланс" : id === "triangles" ? "Треугольники" : "RSI";
 export const validImbalanceTimeframes = (value: unknown): value is ImbalanceTimeframe[] => Array.isArray(value) && value.length > 0 && value.length <= IMBALANCE_TIMEFRAMES.length
   && new Set(value).size === value.length && value.every((tf: unknown) => IMBALANCE_TIMEFRAMES.includes(tf as ImbalanceTimeframe));
 export function defaultImbalanceStyles(): ImbalanceStyles {
@@ -78,12 +100,38 @@ export function validImbalanceStyles(value: unknown): value is ImbalanceStyles {
       && IMBALANCE_TIMEFRAMES.every((tf) => record(style.widths) && integer(style.widths[tf], 1, 5));
   });
 }
+export const validTriangleTimeframes = (value: unknown): value is ChartTimeframe[] => Array.isArray(value) && value.length > 0 && value.length <= TRIANGLE_TIMEFRAMES.length
+  && new Set(value).size === value.length && value.every((tf: unknown) => TRIANGLE_TIMEFRAMES.includes(tf as ChartTimeframe));
+export function validTriangleParams(value: unknown): value is TriangleParams {
+  if (!record(value) || Object.keys(value).length !== 1 + TRIANGLE_BOOLEAN_KEYS.length + TRIANGLE_NUMBER_KEYS.length || !validTriangleTimeframes(value.timeframes)
+    || !TRIANGLE_BOOLEAN_KEYS.every((key) => typeof value[key] === "boolean") || !TRIANGLE_NUMBER_KEYS.every((key) => typeof value[key] === "number" && Number.isFinite(value[key]))) return false;
+  const params = value as unknown as TriangleParams;
+  return Number.isSafeInteger(params.atrPeriod) && params.atrPeriod >= 1 && params.atrPeriod <= 10_080
+    && [params.minBars, params.maxBars, params.maxPoleBars, params.breakoutBars].every((item) => Number.isSafeInteger(item) && item >= 1 && item <= 2048) && params.minBars <= params.maxBars
+    && [params.leftBars, params.rightBars].every((item) => Number.isSafeInteger(item) && item >= 1 && item <= 256)
+    && Number.isSafeInteger(params.minTouches) && params.minTouches >= 4 && params.minTouches <= 512
+    && [params.gapLeftMinutes, params.gapRightMinutes].every((item) => Number.isSafeInteger(item) && item >= 0 && item <= 0xffff_ffff)
+    && [params.minPoleRatio, params.minWaveAtr, params.minHeightAtr, params.touchAtr, params.breakoutAtr, params.volumeMultiplier].every((item) => item >= 0 && item <= 10_000)
+    && [params.minCompressionPct, params.flatPct, params.minInsidePct].every((item) => item >= 0 && item <= 100);
+}
+export function defaultTriangleStyle(): TrianglePresentation {
+  return { bullishColor: "#22c55e", bullishWidth: 2, bullishLineStyle: "solid", bearishColor: "#ef4444", bearishWidth: 2, bearishLineStyle: "solid",
+    bullishArrowColor: "#22c55e", bearishArrowColor: "#ef4444", neutralArrowColor: "#eab308", arrowSize: 12, bullishTextColor: "#22c55e", bearishTextColor: "#ef4444", textSize: 11,
+    showTouches: true, showPole: true, showAvailableAt: true, showCompleted: true, showInvalidated: true };
+}
+export function validTriangleStyle(value: unknown): value is TrianglePresentation {
+  if (!record(value) || Object.keys(value).length !== 18) return false;
+  return [value.bullishColor, value.bearishColor, value.bullishArrowColor, value.bearishArrowColor, value.neutralArrowColor, value.bullishTextColor, value.bearishTextColor].every((color) => typeof color === "string" && indicatorColor(color))
+    && integer(value.bullishWidth, 1, 5) && integer(value.bearishWidth, 1, 5) && [value.bullishLineStyle, value.bearishLineStyle].every((style) => ["solid", "dashed", "dotted"].includes(String(style)))
+    && integer(value.arrowSize, 8, 32) && integer(value.textSize, 8, 24) && [value.showTouches, value.showPole, value.showAvailableAt, value.showCompleted, value.showInvalidated].every((item) => typeof item === "boolean");
+}
 // One zone may be split into several closed/open rectangles with the same stable source ID.
 export const imbalanceSegmentKey = (segment: IndicatorImbalanceSegment): string => JSON.stringify([segment.id, segment.timeframe, segment.direction, segment.lower, segment.upper, segment.startAt, segment.endAt]);
 export function computationKey(instance: IndicatorComputation): string {
   return JSON.stringify(instance.definitionId === "pivot-high-ray" ? [instance.instanceId, instance.definitionId, instance.version, instance.params.leftMinutes, instance.params.rightMinutes, instance.params.confirmationMinutes]
     : instance.definitionId === "rsi-wilder" ? [instance.instanceId, instance.definitionId, instance.version, instance.params.length]
     : instance.definitionId === "imbalance" ? [instance.instanceId, instance.definitionId, instance.version, [...instance.params.timeframes].sort(), instance.params.minWidthPercent]
+    : instance.definitionId === "triangles" ? [instance.instanceId, instance.definitionId, instance.version, instance.params.timeframes, ...TRIANGLE_BOOLEAN_KEYS.map((key) => instance.params[key]), ...TRIANGLE_NUMBER_KEYS.map((key) => instance.params[key])]
     : [instance.instanceId, instance.definitionId, instance.version, instance.params.length, instance.params.leftBars, instance.params.rightBars, instance.params.maxLag, instance.params.maxDistance, instance.params.minMultiplicity]);
 }
 export function scopeKey(scope: IndicatorScope): string { return JSON.stringify([scope.instrumentId, scope.timeframe, scope.from, scope.to, scope.asOf]); }
@@ -125,17 +173,26 @@ export function parseIndicatorCatalog(raw: unknown): IndicatorCatalog {
     || !integer(raw.limits.maxInstances, 1, MAX_CHART_INDICATORS) || !integer(raw.limits.maxViewportBuckets, 1, 1000)) throw new Error("Неподдерживаемый каталог индикаторов.");
   const definitions: IndicatorDefinition[] = [];
   for (const value of raw.definitions) {
-    if (!record(value) || !["pivot-high-ray", "rsi-wilder", "rsi-divergence", "imbalance"].includes(String(value.id)) || (value.version !== 1 && !(["pivot-high-ray", "rsi-divergence"].includes(String(value.id)) && value.version === 2))) continue;
+    if (!record(value) || !["pivot-high-ray", "rsi-wilder", "rsi-divergence", "imbalance", "triangles"].includes(String(value.id)) || (value.version !== 1 && !(["pivot-high-ray", "rsi-divergence"].includes(String(value.id)) && value.version === 2))) continue;
     if (definitions.some((item) => item.id === value.id)) throw new Error("Повтор определения в каталоге индикаторов.");
-    const expected = value.id === "imbalance" ? ["timeframes", "minWidthPercent"] : value.id === "pivot-high-ray" ? ["leftMinutes", "rightMinutes", ...(value.version === 2 ? ["confirmationMinutes"] : [])] : value.id === "rsi-wilder" ? ["length"] : ["length", "leftBars", "rightBars", "maxLag", "maxDistance", "minMultiplicity"];
-    if (!Array.isArray(value.parameters) || value.parameters.length !== expected.length || !expected.every((name) => Array.isArray(value.parameters) && value.parameters.some((p: unknown) => record(p) && p.name === name))
-      || !value.parameters.every((p: unknown) => record(p) && (value.id === "imbalance"
-        ? p.name === "timeframes" ? p.kind === "timeframes" && validImbalanceTimeframes(p.default)
-          : p.kind === "number" && typeof p.minimum === "number" && p.minimum >= 0 && typeof p.maximum === "number" && Number.isFinite(p.maximum) && p.maximum >= p.minimum && typeof p.default === "number" && Number.isFinite(p.default) && p.default >= p.minimum && p.default <= p.maximum
-        : p.kind === "integer" && integer(p.minimum, p.name === "maxLag" ? 0 : 1, 10_080) && integer(p.maximum, p.minimum, 10_080) && integer(p.default, p.minimum, p.maximum)))
+    const parameters = Array.isArray(value.parameters) ? value.parameters : [];
+    const expected = value.id === "triangles" ? ["timeframes", ...TRIANGLE_BOOLEAN_KEYS, ...TRIANGLE_NUMBER_KEYS] : value.id === "imbalance" ? ["timeframes", "minWidthPercent"] : value.id === "pivot-high-ray" ? ["leftMinutes", "rightMinutes", ...(value.version === 2 ? ["confirmationMinutes"] : [])] : value.id === "rsi-wilder" ? ["length"] : ["length", "leftBars", "rightBars", "maxLag", "maxDistance", "minMultiplicity"];
+    const triangleDefaults = value.id === "triangles" ? Object.fromEntries(parameters.filter(record).map((parameter) => [String(parameter.name), parameter.default])) : undefined;
+    const validParameters = value.id === "triangles"
+      ? parameters.length === expected.length && expected.every((name) => parameters.some((parameter: unknown) => record(parameter) && parameter.name === name))
+        && parameters.every((parameter: unknown) => record(parameter) && (parameter.name === "timeframes" ? parameter.kind === "timeframes" && validTriangleTimeframes(parameter.default) && validTriangleTimeframes(parameter.choices) && parameter.choices.length === TRIANGLE_TIMEFRAMES.length
+          : TRIANGLE_BOOLEAN_KEYS.includes(parameter.name as typeof TRIANGLE_BOOLEAN_KEYS[number]) ? parameter.kind === "boolean" && typeof parameter.default === "boolean"
+            : TRIANGLE_NUMBER_KEYS.includes(parameter.name as typeof TRIANGLE_NUMBER_KEYS[number]) && ["integer", "number"].includes(String(parameter.kind)) && typeof parameter.default === "number" && Number.isFinite(parameter.default)))
+        && validTriangleParams(triangleDefaults)
+      : parameters.length === expected.length && expected.every((name) => parameters.some((p: unknown) => record(p) && p.name === name))
+        && parameters.every((p: unknown) => record(p) && (value.id === "imbalance"
+          ? p.name === "timeframes" ? p.kind === "timeframes" && validImbalanceTimeframes(p.default)
+            : p.kind === "number" && typeof p.minimum === "number" && p.minimum >= 0 && typeof p.maximum === "number" && Number.isFinite(p.maximum) && p.maximum >= p.minimum && typeof p.default === "number" && Number.isFinite(p.default) && p.default >= p.minimum && p.default <= p.maximum
+          : p.kind === "integer" && integer(p.minimum, p.name === "maxLag" ? 0 : 1, 10_080) && integer(p.maximum, p.minimum, 10_080) && integer(p.default, p.minimum, p.maximum)));
+    if (!validParameters
       || !record(value.input) || !Array.isArray(value.input.chartTimeframes) || value.input.chartTimeframes.length > CHART_TIMEFRAMES.length
       || !value.input.chartTimeframes.every((tf: unknown) => CHART_TIMEFRAMES.includes(tf as ChartTimeframe))
-      || value.input.timeframe !== (value.id === "pivot-high-ray" || value.id === "imbalance" ? "1m" : "chart_timeframe") || !Array.isArray(value.outputs) || value.outputs.length > 8
+      || value.input.timeframe !== (["pivot-high-ray", "imbalance", "triangles"].includes(String(value.id)) ? "1m" : "chart_timeframe") || !Array.isArray(value.outputs) || value.outputs.length > 8
       || !value.outputs.every((output: unknown) => record(output) && identifier(output.name) && ["implemented", "unavailable"].includes(String(output.availability)) && (output.reason === null || (typeof output.reason === "string" && output.reason.length <= 80)))
       || !record(value.presentationDefaults)) throw new Error("Некорректное определение индикатора.");
     const style = value.presentationDefaults;
@@ -153,16 +210,19 @@ export async function getIndicatorCatalog(signal: AbortSignal): Promise<Indicato
   return parseIndicatorCatalog(await boundedJson(response, 128 * 1024));
 }
 export function createChartIndicator(definition: IndicatorDefinition, instanceId: string): ChartIndicator {
-  const parameter = (name: string) => { const p = definition.parameters.find((p) => p.name === name)!; if (p.kind === "timeframes") throw new Error("Ожидался числовой параметр индикатора."); return p.default; };
+  const parameter = (name: string) => { const p = definition.parameters.find((p) => p.name === name)!; if (p.kind === "timeframes" || p.kind === "boolean") throw new Error("Ожидался числовой параметр индикатора."); return p.default; };
+  const triangleParams = definition.id === "triangles" ? Object.fromEntries(definition.parameters.map((item) => [item.name, item.kind === "timeframes" ? [...item.default] : item.default])) : undefined;
+  if (definition.id === "triangles" && !validTriangleParams(triangleParams)) throw new Error("Некорректные параметры треугольников в каталоге.");
   const computation: IndicatorComputation = definition.id === "pivot-high-ray"
     ? { instanceId, definitionId: definition.id, version: definition.version, params: { leftMinutes: parameter("leftMinutes"), rightMinutes: parameter("rightMinutes"), ...(definition.version === 2 ? { confirmationMinutes: parameter("confirmationMinutes") } : {}) } }
     : definition.id === "rsi-wilder"
       ? { instanceId, definitionId: definition.id, version: 1, params: { length: parameter("length") } }
-      : definition.id === "imbalance" ? { instanceId, definitionId: "imbalance", version: 1, params: { timeframes: [...definition.parameters.find((p) => p.kind === "timeframes")!.default], minWidthPercent: parameter("minWidthPercent") } }
+      : definition.id === "imbalance" ? { instanceId, definitionId: "imbalance", version: 1, params: { timeframes: [...definition.parameters.find((p) => p.kind === "timeframes")!.default] as ImbalanceTimeframe[], minWidthPercent: parameter("minWidthPercent") } }
+      : definition.id === "triangles" ? { instanceId, definitionId: "triangles", version: 1, params: triangleParams as TriangleParams }
       : { instanceId, definitionId: definition.id, version: definition.version, params: { length: parameter("length"), leftBars: parameter("leftBars"), rightBars: parameter("rightBars"), maxLag: parameter("maxLag"), maxDistance: parameter("maxDistance"), minMultiplicity: parameter("minMultiplicity") } };
   const { color, width, lineStyle, overbought, oversold } = definition.presentationDefaults;
   const presentation = { color, width, lineStyle, overbought: Number(overbought ?? 70), oversold: Number(oversold ?? 30) };
-  return { computation, visible: true, presentation: { ...presentation, ...(definition.id === "rsi-divergence" ? { bullishColor: "#22c55e", bearishColor: "#ef4444", bullishOpacity: 16, bearishOpacity: 16 } satisfies DivergencePresentation : {}), ...(definition.id === "imbalance" ? { imbalanceStyles: defaultImbalanceStyles() } : {}) } };
+  return { computation, visible: true, presentation: { ...presentation, ...(definition.id === "rsi-divergence" ? { bullishColor: "#22c55e", bearishColor: "#ef4444", bullishOpacity: 16, bearishOpacity: 16 } satisfies DivergencePresentation : {}), ...(definition.id === "imbalance" ? { imbalanceStyles: defaultImbalanceStyles() } : {}), ...(definition.id === "triangles" ? { triangleStyle: defaultTriangleStyle() } : {}) } };
 }
 export function parseIndicatorResponse(raw: unknown, scope: IndicatorScope, requested: readonly IndicatorComputation[]): IndicatorResponse {
   const invalid = () => new Error("Сервер вернул некорректный или несовместимый результат индикаторов.");
@@ -176,17 +236,19 @@ export function parseIndicatorResponse(raw: unknown, scope: IndicatorScope, requ
     if (!instance || computationKey(result.instance as unknown as IndicatorComputation) !== computationKey(instance) || !quality(result.quality)
       || !Array.isArray(result.outputs) || !Array.isArray(result.values) || !Array.isArray(result.objects) || !Array.isArray(result.events)) throw invalid();
     seen.add(instance.instanceId);
-    const outputs = instance.definitionId === "pivot-high-ray" ? ["rays", "ray-events"] : instance.definitionId === "rsi-divergence" ? ["zones"] : instance.definitionId === "imbalance" ? ["imbalance-segments"] : ["rsi", "divergences", "bollinger-bands"];
+    const outputs = instance.definitionId === "pivot-high-ray" ? ["rays", "ray-events"] : instance.definitionId === "rsi-divergence" ? ["zones"] : instance.definitionId === "imbalance" ? ["imbalance-segments"] : instance.definitionId === "triangles" ? ["triangles"] : ["rsi", "divergences", "bollinger-bands"];
     if (result.outputs.length !== outputs.length || !outputs.every((name) => Array.isArray(result.outputs) && result.outputs.some((o: unknown) => record(o) && o.name === name && quality(o.quality)))
       || result.outputs.some((o: unknown) => record(o) && ["divergences", "bollinger-bands"].includes(String(o.name)) && (!record(o.quality) || o.quality.status !== "unavailable" || o.quality.reason !== "not_implemented"))) throw invalid();
     const zones = result.zones ?? [];
     const segments = result.imbalanceSegments ?? [];
+    const triangles = result.triangles ?? [];
     if (!Array.isArray(segments) || (instance.definitionId === "imbalance" && !Array.isArray(result.imbalanceSegments))) throw invalid();
     if (!Array.isArray(zones) || (instance.definitionId === "rsi-divergence" && !Array.isArray(result.zones))) throw invalid();
-    items += result.values.length + result.objects.length + result.events.length + zones.length + segments.length;
+    if (!Array.isArray(triangles) || (instance.definitionId === "triangles" && !Array.isArray(result.triangles))) throw invalid();
+    items += result.values.length + result.objects.length + result.events.length + zones.length + segments.length + triangles.length;
     if (items > MAX_INDICATOR_ITEMS || result.values.length > 1000 || (instance.definitionId === "pivot-high-ray" && result.values.length > 0)
       || (instance.definitionId === "rsi-wilder" && (result.objects.length > 0 || result.events.length > 0))
-      || (["rsi-divergence", "imbalance"].includes(instance.definitionId) && (result.values.length > 0 || result.events.length > 0 || result.objects.length > 0))) throw invalid();
+      || (["rsi-divergence", "imbalance", "triangles"].includes(instance.definitionId) && (result.values.length > 0 || result.events.length > 0 || result.objects.length > 0))) throw invalid();
     let previous = -1;
     for (const point of result.values) {
       if (!record(point) || !stamp(point.openAt) || !stamp(point.closeAt) || !stamp(point.availableAt) || point.openAt <= previous
@@ -216,15 +278,31 @@ export function parseIndicatorResponse(raw: unknown, scope: IndicatorScope, requ
     } else if (zones.length > 0) throw invalid();
     const segmentIds = new Set<string>();
     if (instance.definitionId === "imbalance") for (const segment of segments) {
-      const positive = (value: unknown): value is string => decimal(value) && /^\d+(?:\.\d+)?$/.test(value) && /[1-9]/.test(value);
       if (!record(segment) || !identifier(segment.id) || !instance.params.timeframes.includes(segment.timeframe as ImbalanceTimeframe) || !["bullish", "bearish"].includes(String(segment.direction))
-        || !positive(segment.lower) || !positive(segment.upper) || !positive(segment.originalLower) || !positive(segment.originalUpper)
+        || !positiveDecimal(segment.lower) || !positiveDecimal(segment.upper) || !positiveDecimal(segment.originalLower) || !positiveDecimal(segment.originalUpper)
         || compareDecimal(segment.lower, segment.upper) >= 0 || compareDecimal(segment.originalLower, segment.lower) > 0 || compareDecimal(segment.upper, segment.originalUpper) > 0
         || !stamp(segment.startAt) || segment.startAt >= scope.to || segment.startAt > scope.asOf
         || (segment.endAt !== null && (!stamp(segment.endAt) || segment.endAt <= segment.startAt || segment.endAt <= scope.from || segment.endAt > scope.asOf))) throw invalid();
       const key = imbalanceSegmentKey(segment as unknown as IndicatorImbalanceSegment);
       if (segmentIds.has(key)) throw invalid(); segmentIds.add(key);
     } else if (segments.length > 0) throw invalid();
+    const triangleIds = new Set<string>();
+    if (instance.definitionId === "triangles") for (const triangle of triangles) {
+      if (!record(triangle) || !identifier(triangle.id) || triangleIds.has(triangle.id) || !instance.params.timeframes.includes(triangle.timeframe as ChartTimeframe)
+        || !["ascending", "descending", "symmetrical"].includes(String(triangle.kind)) || !["bullish", "bearish", "neutral"].includes(String(triangle.direction))
+        || !["active", "breakoutUp", "breakoutDown", "invalidated", "expired"].includes(String(triangle.state))
+        || !stamp(triangle.startAt) || !stamp(triangle.availableAt) || !stamp(triangle.endAt) || triangle.startAt >= triangle.endAt || triangle.availableAt < triangle.startAt || triangle.availableAt > triangle.endAt || triangle.endAt > scope.asOf
+        || triangle.startAt >= scope.to || triangle.endAt <= scope.from || !decimal(triangle.upperStart) || !decimal(triangle.upperEnd) || !decimal(triangle.lowerStart) || !decimal(triangle.lowerEnd)
+        || compareDecimal(triangle.lowerStart, triangle.upperStart) >= 0 || compareDecimal(triangle.lowerEnd, triangle.upperEnd) >= 0
+        || !Array.isArray(triangle.touches) || triangle.touches.length < 4 || triangle.touches.length > 512
+        || typeof triangle.compressionPct !== "number" || !Number.isFinite(triangle.compressionPct) || triangle.compressionPct < 0 || triangle.compressionPct > 100
+        || typeof triangle.poleRatio !== "number" || !Number.isFinite(triangle.poleRatio) || triangle.poleRatio < 0
+        || !(triangle.retestAt === null || ((triangle.state === "breakoutUp" || triangle.state === "breakoutDown")
+          && stamp(triangle.retestAt) && triangle.retestAt > triangle.endAt && triangle.retestAt <= scope.asOf))) throw invalid();
+      for (const touch of triangle.touches) if (!record(touch) || !stamp(touch.at) || touch.at < triangle.startAt || touch.at > triangle.endAt || !decimal(touch.price) || !["upper", "lower"].includes(String(touch.side))) throw invalid();
+      if (!(triangle.pole === null || (record(triangle.pole) && stamp(triangle.pole.startAt) && stamp(triangle.pole.endAt) && triangle.pole.startAt < triangle.pole.endAt && triangle.pole.endAt <= triangle.startAt && decimal(triangle.pole.startPrice) && decimal(triangle.pole.endPrice)))) throw invalid();
+      items += triangle.touches.length + (triangle.pole === null ? 0 : 1); if (items > MAX_INDICATOR_ITEMS) throw invalid(); triangleIds.add(triangle.id);
+    } else if (triangles.length > 0) throw invalid();
     for (const event of result.events) {
       if (!record(event) || !["confirmed", "ended"].includes(String(event.kind)) || !identifier(event.objectId) || !stamp(event.anchorAt) || !stamp(event.availableAt)
         || event.availableAt <= event.anchorAt || event.availableAt < scope.from || event.availableAt >= scope.to || event.availableAt > scope.asOf) throw invalid();

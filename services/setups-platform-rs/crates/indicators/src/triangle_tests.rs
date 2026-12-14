@@ -1,0 +1,377 @@
+use super::*;
+use crate::{AtrWilder, GapReason, Quality};
+
+fn f(n: i128) -> Fixed {
+    Fixed::from_units(n * Fixed::SCALE).unwrap()
+}
+fn identity() -> Identity {
+    Identity {
+        venue: "test".into(),
+        instrument: "abc".into(),
+        source: "saved".into(),
+        snapshot: "a".into(),
+        timeframe: Timeframe::MINUTE,
+        canonical_start: 0,
+    }
+}
+#[test]
+fn atr_seed_price_jump_smoothing_gap_and_restore() {
+    let id = identity();
+    let mut atr = AtrWilder::new(id.clone(), 2).unwrap();
+    assert_eq!(atr.step(0, 60, Some((f(10), f(8), f(9)))).unwrap(), None);
+    assert_eq!(
+        atr.quality(),
+        Quality::Warmup {
+            observed: 1,
+            required: 2
+        }
+    );
+    let mut atr = AtrWilder::from_checkpoint(&atr.encode_checkpoint().unwrap(), &id, 2).unwrap();
+    assert_eq!(
+        atr.step(60, 120, Some((f(15), f(14), f(14)))).unwrap(),
+        Some(f(4))
+    );
+    assert_eq!(
+        atr.step(120, 180, Some((f(9), f(8), f(9)))).unwrap(),
+        Some(f(5))
+    );
+    assert!(atr.step(240, 300, None).is_err());
+    assert_eq!(atr.step(180, 240, None).unwrap(), None);
+    assert_eq!(atr.quality(), Quality::Unavailable(GapReason::Missing));
+    assert_eq!(
+        atr.step(240, 300, Some((f(51), f(49), f(50)))).unwrap(),
+        None
+    );
+    assert_eq!(
+        atr.step(300, 360, Some((f(51), f(49), f(50)))).unwrap(),
+        Some(f(2))
+    );
+    assert!(AtrWilder::from_checkpoint(&atr.encode_checkpoint().unwrap(), &id, 3).is_err());
+}
+fn params() -> TriangleParams {
+    TriangleParams {
+        timeframes: vec!["1m".into()],
+        atr_period: 2,
+        left_bars: 1,
+        right_bars: 1,
+        min_height_atr: 1.,
+        min_wave_atr: 0.2,
+        breakout_atr: 0.,
+        ..Default::default()
+    }
+}
+fn bar(i: i64, kind: TriangleKind) -> TriangleBar {
+    let mut h = 102;
+    let mut l = 98;
+    if [2, 6, 10].contains(&i) {
+        h = if kind == Ascending {
+            120
+        } else {
+            120 - (i - 2)
+        }
+    }
+    if [4, 8].contains(&i) {
+        l = if kind == Descending {
+            80
+        } else {
+            80 + (i - 4) * 2
+        }
+    }
+    TriangleBar {
+        open_at: i * 60,
+        high: f(h.into()),
+        low: f(l.into()),
+        close: f(100),
+        volume: f(1),
+    }
+}
+fn feed(e: &mut TriangleEngine, i: i64, b: TriangleBar) -> Vec<Triangle> {
+    e.step("1m", (i + 1) * 60, Some(b)).unwrap()
+}
+#[test]
+fn geometry_recognition_is_causal_and_checkpoint_continues() {
+    for kind in [Ascending, Descending, Symmetrical] {
+        let p = TriangleParams {
+            min_compression_pct: 20.,
+            ..params()
+        };
+        let mut engine = TriangleEngine::new(p.clone()).unwrap();
+        for i in 0..11 {
+            assert!(feed(&mut engine, i, bar(i, kind)).is_empty())
+        }
+        let mut restored = TriangleEngine::from_checkpoint(
+            &engine.encode_checkpoint(&identity()).unwrap(),
+            &identity(),
+            &p,
+        )
+        .unwrap();
+        let output = feed(&mut engine, 11, bar(11, kind));
+        assert_eq!(output, feed(&mut restored, 11, bar(11, kind)));
+        let first = &output[0];
+        assert_eq!(first.kind, kind);
+        assert_eq!(first.touches.len(), 5);
+        assert_eq!(
+            (
+                first.available_at,
+                first.start_at,
+                first.state,
+                first.direction
+            ),
+            (720, 120, Active, Neutral)
+        );
+        let bytes = engine.encode_checkpoint(&identity()).unwrap();
+        let mut resumed = TriangleEngine::from_checkpoint(&bytes, &identity(), &p).unwrap();
+        let wick = TriangleBar {
+            high: f(145),
+            ..bar(12, kind)
+        };
+        let next = feed(&mut engine, 12, wick);
+        assert_eq!(next, feed(&mut resumed, 12, wick));
+        assert_eq!(next[0].state, Active);
+        let breakout = TriangleBar {
+            high: f(145),
+            close: f(140),
+            ..bar(13, kind)
+        };
+        let after = feed(&mut engine, 13, breakout);
+        assert_eq!(after[0].state, BreakoutUp);
+        assert_eq!(after[0].direction, Bullish);
+        assert_eq!(after[0].id, first.id);
+        assert_eq!(after[0].touches, first.touches);
+        assert_eq!(first.state, Active);
+        assert_eq!(after[0].end_at, 840);
+        assert_eq!(after[0].retest_at, None);
+        let mut restored = TriangleEngine::from_checkpoint(
+            &engine.encode_checkpoint(&identity()).unwrap(), &identity(), &p,
+        ).unwrap();
+        let away = TriangleBar { low: f(139), open_at: 840, ..breakout };
+        let touch = TriangleBar { low: f(90), open_at: 900, ..breakout };
+        let mut expected = after[0].clone();
+        expected.retest_at = Some(960);
+        for run in [&mut engine, &mut restored] {
+            assert!(feed(run, 14, away).is_empty());
+            assert_eq!(feed(run, 15, touch), [expected.clone()], "{kind:?}");
+        }
+        assert!(
+            TriangleEngine::from_checkpoint(
+                &bytes,
+                &Identity {
+                    snapshot: "b".into(),
+                    ..identity()
+                },
+                &p
+            )
+            .is_err()
+        );
+    }
+}
+#[test]
+fn internal_pullback_separates_two_resistance_touches() {
+    // Bybit linear PORTALUSDT, 2026-12-08 02:00..16:30 UTC, 15m HLC in 1e-6.
+    // Volume filters are off; the first 33 bars warm ATR and the pole window.
+    let hlc = [
+        (11194,11094,11120), (11130,11034,11120), (11255,11108,11230), (11232,10977,11001),
+        (12694,10996,12338), (12539,11777,12081), (12154,11766,11838), (11895,11715,11715),
+        (11770,11651,11658), (11741,11593,11646), (11974,11088,11266), (11409,11059,11205),
+        (11231,11040,11086), (11107,10905,11033), (11056,10945,11011), (11242,10966,11232),
+        (11280,11145,11172), (11270,11124,11226), (11230,11011,11070), (11094,11012,11042),
+        (11154,11038,11145), (11166,11070,11102), (11112,10912,10970), (11045,10920,11034),
+        (11076,10972,11048), (11086,10984,11017), (11122,11017,11059), (11088,11017,11060),
+        (11156,11053,11151), (11241,11063,11074), (12275,11017,11681), (12390,11490,12239),
+        (13400,12168,13082), (13423,12752,13032), (13144,12662,12806), (12808,12378,12433),
+        (12486,12081,12138), (12353,12087,12137), (13341,12125,13217), (13280,13075,13132),
+        (13254,13052,13137), (13233,13034,13206), (13224,13107,13119), (13186,12927,13173),
+        (13266,12972,13091), (13299,13084,13150), (13237,13126,13181), (13326,13134,13142),
+        (13213,12648,12846), (12956,12689,12697), (12807,12587,12596), (12701,12478,12660),
+        (13207,12590,13026), (13173,12954,13066), (13143,12889,12942), (13104,12866,12965),
+        (13137,12950,13137), (13162,12794,12805), (14534,12737,14456),
+    ];
+    let at = |i: i64| 1_796_695_200 + i * 900;
+    let price = |v: i128| Fixed::from_units(v * 100).unwrap();
+    let mut engine = TriangleEngine::new(TriangleParams {
+        timeframes: vec!["15m".into()], ..Default::default()
+    }).unwrap();
+    for (i, (h, l, c)) in (0..).zip(hlc) {
+        let b = TriangleBar { open_at: at(i), high: price(h), low: price(l), close: price(c), volume: f(1) };
+        let out = engine.step("15m", at(i + 1), Some(b)).unwrap();
+        if i < 53 {
+            assert!(out.is_empty());
+            continue;
+        }
+        assert_eq!(out.len(), 1, "bar {i}");
+        let t = &out[0];
+        assert_eq!((t.kind, t.direction, t.available_at), (Ascending, Bullish, at(54)));
+        assert_eq!(t.pole.as_ref().map(|p| (p.start_at, p.end_at)), Some((at(23), at(33))));
+        assert!((t.pole_ratio - 1.506804461560922).abs() < 1e-9);
+        assert_eq!(t.touches.iter().map(|t| t.at).collect::<Vec<_>>(), [33, 36, 38, 47, 51].map(at));
+        assert_eq!(t.state, if i == 58 { BreakoutUp } else { Active });
+        assert_eq!(t.end_at, at(i + 1));
+    }
+}
+
+#[test]
+fn pullback_must_be_inward_and_separate_both_touches() {
+    let mut points = [80, 120, 100, 115, 90].map(|v| TriangleTouch { at: 0, side: Lower, price: f(v) });
+    for (i, t) in points.iter_mut().enumerate() {
+        t.at = i as i64 * 60;
+        if i % 2 == 1 { t.side = Upper; }
+    }
+    let candidate = |p: &[TriangleTouch]| Stream::pullback(p, f(10).units() as f64, f(2).units() as f64);
+    assert_eq!(candidate(&points), Some(2));
+    points[2].price = f(108); // Only seven units back to the second high.
+    assert_eq!(candidate(&points), None);
+    points[2].price = f(70); // Outside support, never discard as an interior wave.
+    assert_eq!(candidate(&points), None);
+}
+
+#[test]
+fn parallel_channel_and_rising_wedge_are_not_triangles() {
+    for wedge in [false, true] {
+        let mut engine = TriangleEngine::new(params()).unwrap();
+        for i in 0..12 {
+            let mut b = bar(i, Ascending);
+            // Same five alternating pivots. The wedge rises on both sides,
+            // narrowing from 56 to 36 (36%), above the 25% threshold.
+            if wedge && matches!(i, 2 | 6 | 10) {
+                b.high = f(i128::from(120 + i - 2));
+            }
+            if matches!(i, 4 | 8) {
+                b.low = f(if wedge { i128::from(70 + 3 * (i - 4)) } else { 80 });
+            }
+            assert!(feed(&mut engine, i, b).is_empty());
+        }
+        assert_eq!(engine.0.streams[0].pivots.len(), 5);
+    }
+}
+#[test]
+fn pole_direction_filters_and_missing_data() {
+    for (enabled, gap) in [(true, false), (false, false), (true, true)] {
+        let mut e = TriangleEngine::new(TriangleParams {
+            require_pole: true,
+            bullish: enabled,
+            ..params()
+        })
+        .unwrap();
+        let mut all = vec![];
+        for i in 0..12 {
+            let b = if i == 0 {
+                TriangleBar {
+                    high: f(21),
+                    low: f(19),
+                    close: f(20),
+                    ..bar(i, Ascending)
+                }
+            } else {
+                bar(i, Ascending)
+            };
+            all.extend(
+                e.step("1m", (i + 1) * 60, (!(gap && i == 7)).then_some(b))
+                    .unwrap(),
+            );
+        }
+        assert_eq!(all.len(), usize::from(enabled && !gap));
+        if let Some(t) = all.first() {
+            assert_eq!(t.direction, Bullish);
+            assert!(t.pole.is_some());
+        }
+    }
+}
+#[test]
+fn retained_capacity_plateaus_with_active_tracking() {
+    use std::mem::size_of;
+
+    let frames = [("1m", 1), ("15m", 15), ("1h", 60)];
+    let p = TriangleParams {
+        timeframes: frames.map(|(tf, _)| tf.to_owned()).to_vec(),
+        min_compression_pct: 20.,
+        ..params()
+    };
+    let mut engine = TriangleEngine::new(p.clone()).unwrap();
+    let mut resumed: Option<TriangleEngine> = None;
+    let mut figures = 0;
+    let mut previous = 0;
+    let mut baseline = None;
+    // Same phase on every TF, 12 minutes into a new 1m pattern.
+    for cycles in [2, 10, 20] {
+        let horizon = cycles * 256 * 60 + 12;
+        let before = figures;
+        for minute in previous + 1..=horizon {
+            for (tf, scale) in frames {
+                if minute % scale != 0 { continue; }
+                let i = minute / scale - 1;
+                let mut b = bar(i % 256, Ascending);
+                b.open_at = i * scale * 60;
+                let out = engine.step(tf, minute * 60, Some(b)).unwrap();
+                figures += out.iter().filter(|t| t.available_at == minute * 60).count();
+                if let Some(other) = &mut resumed {
+                    assert_eq!(out, other.step(tf, minute * 60, Some(b)).unwrap());
+                }
+            }
+        }
+        previous = horizon;
+        assert!(figures > before);
+        let run = &engine.0;
+        let inline = size_of::<TriangleEngine>();
+        let streams = run.streams.capacity() * size_of::<Stream>();
+        let params = run.params.timeframes.capacity() * size_of::<String>()
+            + run.params.timeframes.iter().map(String::capacity).sum::<usize>();
+        let (mut bars, mut pivots, mut tracking) = (0, 0, 0);
+        for s in &run.streams {
+            assert_eq!(s.bars.len(), p.max_bars + p.max_pole_bars);
+            bars += s.bars.capacity() * size_of::<TriangleBar>();
+            pivots += s.pivots.capacity() * size_of::<TriangleTouch>();
+            // Tracking itself is inline in Stream; count only its owned buffers.
+            if let Some(t) = &s.tracking {
+                let f = &t.figure;
+                tracking += f.id.capacity() + f.timeframe.capacity()
+                    + f.touches.capacity() * size_of::<TriangleTouch>();
+            }
+        }
+        assert!(tracking > 0 && run.streams[0].pivots.len() >= 5);
+        let heap = streams + params + bars + pivots + tracking;
+        eprintln!("minutes={horizon} figures={figures} inline={inline} streams={streams} params={params} bars={bars} pivots={pivots} tracking={tracking} heap_capacity={heap}");
+        let fixed = (streams, params, bars, pivots);
+        assert_eq!(*baseline.get_or_insert(fixed), fixed);
+        // Decimal timestamps in IDs may gain digits as the series advances.
+        assert!(tracking <= frames.len() * (5 * size_of::<TriangleTouch>() + 128));
+        if cycles == 10 {
+            let bytes = engine.encode_checkpoint(&identity()).unwrap();
+            resumed = Some(TriangleEngine::from_checkpoint(&bytes, &identity(), &p).unwrap());
+        }
+    }
+    assert_eq!(engine.encode_checkpoint(&identity()).unwrap(),
+        resumed.unwrap().encode_checkpoint(&identity()).unwrap());
+}
+
+#[test]
+fn ordered_tie_break_and_bounded_streams() {
+    for order in [["2m", "1m"], ["1m", "2m"]] {
+        let mut e = TriangleEngine::new(TriangleParams {
+            timeframes: order.map(str::to_owned).to_vec(),
+            ..params()
+        })
+        .unwrap();
+        let mut all = vec![];
+        for minute in 1..=24 {
+            for tf in order {
+                let scale = if tf == "1m" { 1 } else { 2 };
+                if minute % scale != 0 {
+                    continue;
+                }
+                let i = minute / scale - 1;
+                let mut b = bar(if scale == 1 { i - 12 } else { i }, Ascending);
+                b.open_at = i * scale * 60;
+                all.extend(e.step(tf, minute * 60, Some(b)).unwrap());
+            }
+        }
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].timeframe, order[0]);
+        assert!(e.step(order[0], 1440, None).is_err());
+    }
+    let mut e = TriangleEngine::new(params()).unwrap();
+    for i in 0..10_000 {
+        feed(&mut e, i, bar(i, Ascending));
+    }
+    assert!(e.0.streams[0].bars.len() <= 210);
+    assert!(e.0.streams[0].pivots.len() <= 180);
+}

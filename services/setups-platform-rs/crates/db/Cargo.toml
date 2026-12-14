@@ -8,6 +8,7 @@ replay-test-support = ["setups-detector/replay-test-support"]
 
 [dependencies]
 setups-domain.workspace = true
+setups-indicators.workspace = true
 setups-detector.workspace = true
 serde.workspace = true
 serde_json = { workspace = true, features = ["float_roundtrip"] }

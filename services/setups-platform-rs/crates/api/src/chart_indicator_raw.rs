@@ -3,34 +3,44 @@ use setups_mdclient::CandlesQuery;
 
 const RAW_PAGE_SIZE: u32 = 5000;
 
-pub struct Read {
-    rows: Vec<Option<SourceBar>>,
-    digest: String,
-}
-impl Read {
-    pub fn with_token(self, token: TailReadToken) -> (Vec<Option<SourceBar>>, TailReadToken, String) {
-        (self.rows, token, self.digest)
-    }
+#[derive(Clone)]
+pub(super) struct Tail {
+    pub chunk: Chunk,
+    digest: Sha256,
+    bytes: usize,
 }
 
-pub async fn read(
+pub(super) async fn read(
     state: &ChartState,
     scope: &Scope,
     from: i64,
     end: i64,
     budget: &mut Budget,
-) -> Result<Read, ChartError> {
-    let mut rows = vec![None; ((end - from) / 60) as usize];
+    prefix: Option<Tail>,
+) -> Result<Tail, ChartError> {
+    let count = ((end - from) / 60) as usize;
+    let prefix = match prefix {
+        Some(old) if old.chunk.0.len() == count => return Ok(old),
+        other => other,
+    };
+    let mut rows = Vec::with_capacity(count);
     let mut digest = Sha256::new();
+    if let Some(old) = prefix {
+        rows.extend_from_slice(&old.chunk.0);
+        digest = old.digest;
+        budget.bytes = old.bytes;
+    }
+    let read_from = from + rows.len() as i64 * 60;
+    rows.resize(count, None);
     let mut after = None;
-    let mut previous = from - 60;
+    let mut previous = read_from - 60;
     loop {
         budget.page()?;
         let page = state
             .market
             .chart_canonical_page(&CandlesQuery {
                 instrument_id: scope.instrument_id,
-                from_unix: from,
+                from_unix: read_from,
                 to_unix: end,
                 after_unix: after,
                 limit: Some(RAW_PAGE_SIZE),
@@ -46,7 +56,7 @@ pub async fn read(
                 || row.source.is_empty()
                 || row.source.len() > 128
                 || at <= previous
-                || at < from
+                || at < read_from
                 || at >= end
                 || at % 60 != 0
                 || [
@@ -63,13 +73,10 @@ pub async fn read(
                 return Err(ChartError::source());
             }
             budget.digest(&mut digest, row)?;
-            rows[((at - from) / 60) as usize] = Some(bar(
-                at,
-                at + 60,
-                &c.high,
-                &c.low,
-                &c.close,
-            )?);
+            let mut minute = bar(at, at + 60, &c.high, &c.low, &c.close)?;
+            // Only volume consumers require exact Fixed precision.
+            minute.volume = c.volume.parse().ok();
+            rows[((at - from) / 60) as usize] = Some(minute);
             previous = at;
         }
         let next = cursor(
@@ -84,6 +91,9 @@ pub async fn read(
         after = Some(next);
         tokio::task::yield_now().await;
     }
+    // Resume only the real rows: every missing marker follows ALL real rows.
+    let seed = digest.clone();
+    let bytes = budget.bytes;
     // Include every missing bucket and its position in the identity as well as
     // exact source rows. Missing is unknown, never synthetic OHLCV/no-trade.
     for (i, row) in rows.iter().enumerate() {
@@ -91,8 +101,9 @@ pub async fn read(
             budget.digest(&mut digest, &("missing", from + i as i64 * 60))?;
         }
     }
-    Ok(Read {
-        rows,
-        digest: hex(digest.finalize()),
+    Ok(Tail {
+        chunk: Arc::new((rows, hex(digest.finalize()))),
+        digest: seed,
+        bytes,
     })
 }

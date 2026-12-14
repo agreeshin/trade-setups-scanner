@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import type { IChartApi, ISeriesApi, ISeriesPrimitive, SeriesAttachedParameter } from "lightweight-charts";
-import { chartIndicatorCatalogFixture, chartIndicatorResponseFixture, divergenceComputation, imbalanceComputation, pivotComputation, rsiComputation } from "../../test/chart-indicator-fixture";
-import { ChartDivergencePrimitive, ChartImbalancePrimitive, ChartIndicatorRenderer, ChartRayPrimitive, ChartRsiPrimitive, indicatorTimeCoordinate } from "./chart-indicator-renderer";
+import { chartIndicatorCatalogFixture, chartIndicatorResponseFixture, divergenceComputation, imbalanceComputation, pivotComputation, rsiComputation, triangleComputation } from "../../test/chart-indicator-fixture";
+import { ChartDivergencePrimitive, ChartImbalancePrimitive, ChartIndicatorRenderer, ChartRayPrimitive, ChartRsiPrimitive, ChartTrianglePrimitive, indicatorTimeCoordinate } from "./chart-indicator-renderer";
 import { createChartIndicator, imbalanceSegmentKey, parseIndicatorCatalog, type IndicatorId, type IndicatorScope, type IndicatorValue } from "./chart-indicators";
 
 function fixture() {
@@ -15,8 +15,8 @@ function fixture() {
   }
   panes.push(pane("price"), pane("volume"));
   function series(name: string) {
-    const primitives: ISeriesPrimitive[] = []; let hasValues = false;
-    return { name, primitives, setData: vi.fn((data: readonly { value?: number }[]) => { hasValues = data.some((point) => point.value !== undefined); }), applyOptions: vi.fn(), priceToCoordinate: (price: number) => name === "candles" ? (150 - price) * 2 : hasValues ? 100 - price : null,
+    const primitives: ISeriesPrimitive[] = []; let hasValues = false; let stored: readonly { time?: number; value?: number; high?: number; low?: number }[] = [];
+    return { name, primitives, setData: vi.fn((data: readonly { time?: number; value?: number; high?: number; low?: number }[]) => { stored = data; hasValues = data.some((point) => point.value !== undefined); }), data: () => stored, applyOptions: vi.fn(), priceToCoordinate: (price: number) => name === "candles" ? (150 - price) * 2 : hasValues ? 100 - price : null,
       priceScale: () => ({ applyOptions: vi.fn() }), createPriceLine: vi.fn(() => ({})), removePriceLine: vi.fn(), moveToPane: vi.fn(() => { const previous = panes.find((entry) => entry.name === "volume"); if (previous) previous.name = "rsi"; panes.push(pane("volume")); }),
       attachPrimitive: (primitive: ISeriesPrimitive) => { primitives.push(primitive); primitive.attached?.({ requestUpdate: vi.fn() } as unknown as SeriesAttachedParameter); },
       detachPrimitive: (primitive: ISeriesPrimitive) => { primitives.splice(primitives.indexOf(primitive), 1); primitive.detached?.(); } };
@@ -32,7 +32,7 @@ function fixture() {
   return { chart: chart as unknown as IChartApi, candles: candles as unknown as ISeriesApi<"Candlestick">, volumes: volumes as unknown as ISeriesApi<"Histogram">, actualChart: chart, actualCandles: candles, panes, added, scale };
 }
 function canvasTarget(mediaSize = { width: 400, height: 200 }) {
-  const context = { save: vi.fn(), restore: vi.fn(), beginPath: vi.fn(), rect: vi.fn(), clip: vi.fn(), setLineDash: vi.fn(), moveTo: vi.fn(), lineTo: vi.fn(), stroke: vi.fn(), arc: vi.fn(), fill: vi.fn(), fillRect: vi.fn(), strokeStyle: "", fillStyle: "", lineWidth: 0 };
+  const context = { save: vi.fn(), restore: vi.fn(), beginPath: vi.fn(), rect: vi.fn(), clip: vi.fn(), setLineDash: vi.fn(), moveTo: vi.fn(), lineTo: vi.fn(), stroke: vi.fn(), arc: vi.fn(), fill: vi.fn(), fillRect: vi.fn(), fillText: vi.fn(), strokeStyle: "", fillStyle: "", lineWidth: 0, textAlign: "start", textBaseline: "alphabetic", font: "" };
   const target = { useMediaCoordinateSpace: (draw: (scope: unknown) => void) => draw({ context, mediaSize }) } as unknown as Parameters<ChartRayPrimitive["draw"]>[0];
   return { context, target };
 }
@@ -52,6 +52,36 @@ const scope: IndicatorScope = { instrumentId: 7, timeframe: "5m", from: 60_000, 
 const config = (id: IndicatorId, instanceId: string) => createChartIndicator(parseIndicatorCatalog(chartIndicatorCatalogFixture).definitions.find((item) => item.id === id)!, instanceId);
 
 describe("bounded indicator Canvas primitives", () => {
+  it("draws both frozen triangle boundaries on same/lower TF with touches, pole, knowledge marker and tooltip", () => {
+    const f = fixture(); const layer = new ChartIndicatorRenderer(f.chart, f.candles, "5m", () => scope, 0.25, vi.fn(), f.volumes);
+    const setting = config("triangles", "triangle-1"); const response = chartIndicatorResponseFixture(scope, [triangleComputation]); layer.update([setting], response);
+    const primitive = f.actualCandles.primitives.find((item) => item instanceof ChartTrianglePrimitive)!; const { target, context } = canvasTarget(); primitive.draw(target);
+    expect(context.moveTo.mock.calls).toContainEqual([10, 60]); expect(context.lineTo.mock.calls).toContainEqual([40, 80]);
+    expect(context.moveTo.mock.calls).toContainEqual([10, 120]); expect(context.lineTo.mock.calls).toContainEqual([40, 100]);
+    expect(context.arc).toHaveBeenCalledTimes(4); expect(context.setLineDash).toHaveBeenCalledWith([4, 3]); expect(context.setLineDash).toHaveBeenCalledWith([2, 2]);
+    expect(primitive.hitTest(20, 90)?.externalId).toBe("triangle-1/triangle-a");
+    expect(layer.tooltip(scope.from, "triangle-1/triangle-a")).toContain("Треугольник 5m · симметричный, бычий"); expect(layer.tooltip(scope.from, "triangle-1/triangle-a")).toContain("распознан");
+    layer.dispose(); expect(f.actualCandles.primitives).toHaveLength(0);
+  });
+  it.each(["bullish", "bearish", "neutral"] as const)("renders only a directional arrow and actual source-TF label on coarser chart periods: %s", (direction) => {
+    const f = fixture(); const next = { time: 61_200, high: 140, low: 60 };
+    f.actualCandles.setData([{ time: 57_600, high: 130, low: 80 }, next]);
+    const layer = new ChartIndicatorRenderer(f.chart, f.candles, "1h", () => ({ from: 57_600, to: 64_800 }), 0.25, vi.fn(), f.volumes);
+    const response = chartIndicatorResponseFixture(scope, [triangleComputation]);
+    response.instances[0]!.triangles![0]!.direction = direction;
+    layer.update([config("triangles", "triangle-1")], response);
+    const primitive = f.actualCandles.primitives.find((item) => item instanceof ChartTrianglePrimitive)!; const { target, context } = canvasTarget(); primitive.draw(target);
+    const y = direction === "bearish" ? 152 : 28;
+    expect(context.lineTo).not.toHaveBeenCalled();
+    expect(context.fillText).toHaveBeenCalledWith(direction === "bullish" ? "▼" : direction === "bearish" ? "▲" : "◆", 10, y);
+    expect(context.fillText).toHaveBeenCalledWith("▷ 5m", 10, expect.any(Number));
+    const labelY = context.fillText.mock.calls.find(([text]) => text === "▷ 5m")![2];
+    expect((labelY - y) * (direction === "bearish" ? 1 : -1)).toBeGreaterThan((12 + 11) / 2);
+    expect(context.textAlign).toBe("center");
+    expect(primitive.hitTest(10, y)?.externalId).toBe("triangle-1/triangle-a");
+    f.actualCandles.setData([next]); primitive.updateAllViews(); context.fillText.mockClear(); primitive.draw(target);
+    expect(context.fillText).not.toHaveBeenCalled();
+  });
   it("draws server-only imbalance price rectangles on one chart axis with per-TF widths and four independent side/state styles", () => {
     const f = fixture(); const layer = new ChartIndicatorRenderer(f.chart, f.candles, "5m", () => scope, 0.25, vi.fn(), f.volumes);
     const setting = config("imbalance", "imbalance-1");

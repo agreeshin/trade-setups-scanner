@@ -27,7 +27,7 @@ pub struct DivergenceHistory {
     zones: Vec<setups_indicators::DivergenceZone>,
 }
 
-fn core_error(error: setups_indicators::Error) -> ChartError {
+pub(super) fn core_error(error: setups_indicators::Error) -> ChartError {
     match error {
         setups_indicators::Error::ActiveLimit { .. } => limit(),
         setups_indicators::Error::ArithmeticOverflow => ChartError(
@@ -48,7 +48,7 @@ fn object(ray: Ray, end: Option<i64>, from: i64) -> RayObject {
         active_at_from: ray.available_at <= from && end.is_none_or(|end| end > from),
     }
 }
-fn empty(instance: Instance, input: &Prepared) -> ResultInstance {
+pub(super) fn empty(instance: Instance, input: &Prepared) -> ResultInstance {
     ResultInstance {
         instance,
         outputs: Vec::new(),
@@ -61,6 +61,7 @@ fn empty(instance: Instance, input: &Prepared) -> ResultInstance {
         objects: Vec::new(),
         zones: None,
         imbalance_segments: None,
+        triangles: None,
     }
 }
 
@@ -71,6 +72,9 @@ pub async fn calculate(
     input: &Prepared,
 ) -> Result<ResultInstance, ChartError> {
     match instance {
+        Instance::Triangles { params, .. } => {
+            super::triangles::calculate(state, instance, params, scope, input).await
+        }
         Instance::Rsi { params, .. } => rsi(instance.clone(), *params, scope, input).await,
         Instance::Pivot { params, .. } => pivot(state, instance.clone(), *params, scope, input).await,
         Instance::Divergence { params, version, .. } => {

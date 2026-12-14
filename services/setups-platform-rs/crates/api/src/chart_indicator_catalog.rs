@@ -110,6 +110,17 @@ fn output(
         decimal_places: ready.then_some(8),
     }
 }
+fn triangle_parameters() -> Vec<serde_json::Value> {
+    let defaults = serde_json::json!(setups_indicators::TriangleParams::default());
+    defaults.as_object().expect("triangle parameters are an object").iter().map(|(name, value)| {
+        if name == "timeframes" {
+            return serde_json::json!({"name":name,"kind":"timeframes","default":value,"choices":TIMEFRAMES});
+        }
+        let kind = if value.is_boolean() { "boolean" } else if value.is_u64() { "integer" } else { "number" };
+        serde_json::json!({"name":name,"kind":kind,"default":value})
+    }).collect()
+}
+
 pub fn catalog() -> Catalog {
     let parameter = |name, default| serde_json::json!(Parameter {
         name,
@@ -231,6 +242,13 @@ pub fn catalog() -> Catalog {
                 input: input("1m", "explicit_gap_then_new_warmup"),
                 outputs: vec![output("imbalance-segments", "objects", "quote", "price_overlay", true)],
                 presentation_defaults: Presentation { color: "#ef4444", width: 1, line_style: "dashed", overbought: None, oversold: None, scale_min: None, scale_max: None, show_divergences: false, based_on_price_extrema: false, show_bollinger_bands: false, multiplier: None, bullish_color: None, bearish_color: None, bullish_opacity: None, bearish_opacity: None },
+            },
+            Definition {
+                id: "triangles", version: 1,
+                parameters: triangle_parameters(),
+                input: input("1m", "explicit_gap_then_new_warmup"),
+                outputs: vec![output("triangles", "objects", "quote", "price_overlay", true)],
+                presentation_defaults: Presentation { color: "#22c55e", width: 2, line_style: "solid", overbought: None, oversold: None, scale_min: None, scale_max: None, show_divergences: false, based_on_price_extrema: false, show_bollinger_bands: false, multiplier: None, bullish_color: Some("#22c55e"), bearish_color: Some("#ef4444"), bullish_opacity: None, bearish_opacity: None },
             },
         ],
         limits: Limits {

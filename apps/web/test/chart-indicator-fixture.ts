@@ -31,12 +31,26 @@ export const chartIndicatorCatalogFixture = {
       { name: "minWidthPercent", kind: "number", default: 1, minimum: 0, maximum: 10000 },
     ], input: { timeframe: "1m", chartTimeframes: CHART_TIMEFRAMES }, outputs: [{ name: "imbalance-segments", availability: "implemented", reason: null }],
       presentationDefaults: { color: "#ef4444", width: 2, lineStyle: "dashed", overbought: null, oversold: null } },
+    { id: "triangles", version: 1, parameters: [
+      { name: "timeframes", kind: "timeframes", default: ["5m", "15m", "30m", "1h", "4h"], choices: CHART_TIMEFRAMES },
+      ...["bullish", "bearish", "bullishAscending", "bullishDescending", "bullishSymmetrical", "bearishAscending", "bearishDescending", "bearishSymmetrical"].map((name) => ({ name, kind: "boolean", default: true })),
+      { name: "requirePole", kind: "boolean", default: false }, { name: "minPoleRatio", kind: "number", default: 1.5 }, { name: "maxPoleBars", kind: "integer", default: 30 },
+      { name: "atrPeriod", kind: "integer", default: 14 }, { name: "leftBars", kind: "integer", default: 2 }, { name: "rightBars", kind: "integer", default: 2 },
+      { name: "minWaveAtr", kind: "number", default: 0.7 }, { name: "minBars", kind: "integer", default: 8 }, { name: "maxBars", kind: "integer", default: 180 },
+      { name: "minHeightAtr", kind: "number", default: 1.5 }, { name: "touchAtr", kind: "number", default: 0.2 }, { name: "minTouches", kind: "integer", default: 5 },
+      { name: "minCompressionPct", kind: "number", default: 25 }, { name: "flatPct", kind: "number", default: 10 }, { name: "minInsidePct", kind: "number", default: 90 },
+      { name: "gapLeftMinutes", kind: "integer", default: 60 }, { name: "gapRightMinutes", kind: "integer", default: 60 }, { name: "breakoutAtr", kind: "number", default: 0.2 },
+      { name: "breakoutBars", kind: "integer", default: 1 }, { name: "requireVolumeFade", kind: "boolean", default: false }, { name: "requireVolumeSpike", kind: "boolean", default: false },
+      { name: "volumeMultiplier", kind: "number", default: 1.5 },
+    ], input: { timeframe: "1m", chartTimeframes: CHART_TIMEFRAMES }, outputs: [{ name: "triangles", availability: "implemented", reason: null }],
+      presentationDefaults: { color: "#22c55e", width: 2, lineStyle: "solid", overbought: null, oversold: null } },
   ], limits: { maxInstances: 8, maxViewportBuckets: 1000 },
 };
 export const pivotComputation = { instanceId: "pivot-1", definitionId: "pivot-high-ray", version: 1, params: { leftMinutes: 720, rightMinutes: 720 } } satisfies IndicatorComputation;
 export const rsiComputation = { instanceId: "rsi-1", definitionId: "rsi-wilder", version: 1, params: { length: 14 } } satisfies IndicatorComputation;
 export const divergenceComputation = { instanceId: "divergence-1", definitionId: "rsi-divergence", version: 2, params: { length: 14, leftBars: 3, rightBars: 2, maxLag: 1, maxDistance: 60, minMultiplicity: 2 } } satisfies IndicatorComputation;
 export const imbalanceComputation = { instanceId: "imbalance-1", definitionId: "imbalance", version: 1, params: { timeframes: ["1h", "4h", "1d", "1w"], minWidthPercent: 1 } } satisfies IndicatorComputation;
+export const triangleComputation = { instanceId: "triangle-1", definitionId: "triangles", version: 1, params: { timeframes: ["5m", "15m", "30m", "1h", "4h"], bullish: true, bearish: true, bullishAscending: true, bullishDescending: true, bullishSymmetrical: true, bearishAscending: true, bearishDescending: true, bearishSymmetrical: true, requirePole: false, minPoleRatio: 1.5, maxPoleBars: 30, atrPeriod: 14, leftBars: 2, rightBars: 2, minWaveAtr: 0.7, minBars: 8, maxBars: 180, minHeightAtr: 1.5, touchAtr: 0.2, minTouches: 5, minCompressionPct: 25, flatPct: 10, minInsidePct: 90, gapLeftMinutes: 60, gapRightMinutes: 60, breakoutAtr: 0.2, breakoutBars: 1, requireVolumeFade: false, requireVolumeSpike: false, volumeMultiplier: 1.5 } } satisfies IndicatorComputation;
 /** Literal server-output fixture. No RSI formula or ray-end detector in browser fixtures. */
 export function chartIndicatorResponseFixture(scope: IndicatorScope, instances: readonly IndicatorComputation[]): IndicatorResponse & { status: "complete"; nextCursor: null } {
   return { status: "complete", nextCursor: null, scope, instances: instances.map((instance): IndicatorResult => {
@@ -51,6 +65,11 @@ export function chartIndicatorResponseFixture(scope: IndicatorScope, instances: 
       result.zones = ([{ id: "saved-zone-1", direction: "bearish", startAt: scope.from, endAt: scope.from + 120, throughAt: scope.from + 60, price: "120.12345678", rsi: "75.12345678", multiplicity: 2, endReason: "broken", anchor: { priceAt: scope.from, rsiAt: scope.from, price: "118.12345678", rsi: "80.12345678" } },
         { id: "saved-zone-2", direction: "bullish", startAt: scope.from + 240, endAt: null, throughAt: Math.min(scope.to - 60, scope.asOf), price: "90.12345678", rsi: "30.12345678", multiplicity: 3, endReason: null, anchor: { priceAt: scope.from + 240, rsiAt: scope.from + 240, price: "92.12345678", rsi: "25.12345678" } }] satisfies NonNullable<IndicatorResult["zones"]>)
         .filter((zone) => zone.startAt < scope.to && zone.throughAt <= scope.asOf);
+    } else if (instance.definitionId === "triangles") {
+      result.outputs = [{ name: "triangles", quality: { status: "ready" } }];
+      result.triangles = [{ id: "triangle-a", timeframe: instance.params.timeframes[0]!, kind: "symmetrical", direction: "bullish", state: "active", startAt: scope.from, availableAt: scope.from + 300, endAt: Math.min(scope.from + 900, scope.asOf), upperStart: "120", upperEnd: "110", lowerStart: "90", lowerEnd: "100", touches: [
+        { at: scope.from, price: "120", side: "upper" }, { at: scope.from + 120, price: "92", side: "lower" }, { at: scope.from + 240, price: "116", side: "upper" }, { at: scope.from + 300, price: "95", side: "lower" },
+      ], compressionPct: 66.67, poleRatio: 1.8, pole: { startAt: scope.from - 600, endAt: scope.from, startPrice: "80", endPrice: "105" }, retestAt: null }];
     } else if (instance.definitionId === "imbalance") {
       result.outputs = [{ name: "imbalance-segments", quality: { status: "ready" } }];
       result.imbalanceSegments = [
