@@ -127,8 +127,12 @@ async fn seed(pool: &PgPool, slot: i64, f: &fixture::Fixture) -> (i64, i32) {
     artifact.source.study_id = study.to_string();
     artifact.source.generation_id = Some(generation.to_string());
     artifact.source.derived_snapshot_id = format!("{study:064x}");
-    sqlx::query("insert into study_expectancy_artifacts(artifact_key,owner_id,source_generation_id,source_study_id,source_slot_id,calculation_version,tp_pct,sl_pct,identity,numerical_snapshot) values($1,'admin',$2,$3,$4,$5,10,5,'{}',$6)")
-        .bind(&artifact.source.derived_snapshot_id).bind(generation).bind(study).bind(slot).bind(artifact.calculation_version.to_string()).bind(json!(artifact)).execute(pool).await.unwrap();
+    let identity = json!({"ownerId":"admin", "generationId":generation, "studyId":study, "slotId":slot,
+        "calculationVersion":artifact.calculation_version.to_string(), "tpPct":10, "slPct":5,
+        "fromUnix":artifact.origin_unix, "toUnix":f.golden.cutoff, "observationCutoff":f.golden.cutoff,
+        "provenance":artifact.source.provenance, "effectiveAnalytics":{}});
+    sqlx::query("insert into study_expectancy_artifacts(artifact_key,owner_id,source_generation_id,source_study_id,source_slot_id,calculation_version,tp_pct,sl_pct,identity,numerical_snapshot) values($1,'admin',$2,$3,$4,$5,10,5,$7,$6)")
+        .bind(&artifact.source.derived_snapshot_id).bind(generation).bind(study).bind(slot).bind(artifact.calculation_version.to_string()).bind(json!(artifact)).bind(identity).execute(pool).await.unwrap();
     // A later non-original artifact must never be substituted for sealed science.
     sqlx::query("insert into study_expectancy_artifacts(artifact_key,owner_id,source_generation_id,source_study_id,source_slot_id,calculation_version,tp_pct,sl_pct,identity,numerical_snapshot,revision_key) values($1,'admin',$2,$3,$4,$5,10,5,'{}',$6,repeat('f',64))")
         .bind(format!("{:064x}",study+10000)).bind(generation).bind(study).bind(slot).bind(artifact.calculation_version.to_string()).bind(json!(artifact)).execute(pool).await.unwrap();
@@ -145,6 +149,51 @@ async fn seed(pool: &PgPool, slot: i64, f: &fixture::Fixture) -> (i64, i32) {
     }
     (study, first)
 }
+#[tokio::test]
+#[ignore = "requires isolated local TEST_DATABASE_URL; run alone to saturate process budget"]
+async fn expectancy_admission_keeps_cached_png_available() {
+    isolated(|pool| async move {
+        let (study, _) = seed(&pool, slot(&pool).await, &fixture::issued(TrendMode::Mean, None)).await;
+        let artifact: i64 = sqlx::query_scalar("select min(id) from study_expectancy_artifacts where source_study_id=$1")
+            .bind(study).fetch_one(&pool).await.unwrap();
+        let lane = Arc::new(tokio::sync::Semaphore::new(1));
+        let url = "http://127.0.0.1:1";
+        let app = setups_analytics_router(Arc::new(AnalyticsState {
+            pool: pool.clone(), auth: Arc::new(SessionAuth::new(&["fixture-key".into()])),
+            reader: AnalyticsCandleReader::new(url, "fixture"), market_url: url.into(), market_key: "fixture".into(),
+            forecast_cpu: lane.clone(), outcome_compute: Arc::new(tokio::sync::Semaphore::new(1)),
+        }));
+        let request = |png: bool| {
+            let (method, path) = if png {
+                ("GET", format!("/v1/setups/analytics/expectancy-png/{artifact}"))
+            } else {
+                ("POST", format!("/v1/setups/analytics/study-expectancy/{study}"))
+            };
+            app.clone().oneshot(Request::builder().method(method).uri(path)
+                .header("x-api-key", "fixture-key").header("content-type", "application/json")
+                .body(Body::from("{}")).unwrap())
+        };
+        let budget = setups_api::resources::ComputeBudget::process();
+        let _shared = budget.try_acquire(std::thread::available_parallelism().unwrap().get(), 16 << 20, 0).unwrap();
+        let busy = lane.try_acquire().unwrap();
+        for png in [false, true] {
+            assert_eq!(request(png).await.unwrap().status(), StatusCode::TOO_MANY_REQUESTS, "png={png}");
+        }
+        drop(busy);
+        assert_eq!(request(false).await.unwrap().status(), StatusCode::OK);
+        let rendered = request(true).await.unwrap();
+        assert_eq!(rendered.status(), StatusCode::OK);
+        let bytes = rendered.into_body().collect().await.unwrap().to_bytes();
+        assert!(bytes.starts_with(b"\x89PNG"));
+        sqlx::query("insert into study_expectancy_pngs(artifact_id,rendering_version,image_key,png,sha256) values($1,'test','{}',$2,repeat('a',64))")
+            .bind(artifact).bind(bytes.as_ref()).execute(&pool).await.unwrap();
+        let _busy = lane.try_acquire().unwrap();
+        let cached = request(true).await.unwrap();
+        assert_eq!(cached.status(), StatusCode::OK);
+        assert_eq!(cached.into_body().collect().await.unwrap().to_bytes(), bytes);
+    }).await;
+}
+
 async fn immutable(pool: &PgPool) -> Value {
     sqlx::query_scalar("select jsonb_build_object('studies',(select jsonb_agg(to_jsonb(s) order by id) from optimization_studies s),'artifacts',(select jsonb_agg(to_jsonb(a) order by id) from study_expectancy_artifacts a),'setups',(select jsonb_agg(to_jsonb(l) order by id) from live_setups l),'generations',(select jsonb_agg(to_jsonb(g) order by id) from continuous_generations g),'profiles',(select jsonb_agg(to_jsonb(p) order by id) from adaptive_profiles p),'actualCount',(select count(*) from fixture_actualizations),'replayCount',(select count(*) from fixture_replay_batches),'outboxCount',(select count(*) from telegram_delivery_outbox))")
         .fetch_one(pool).await.unwrap()

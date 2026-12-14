@@ -1210,7 +1210,7 @@ async fn setups_analytics_expectancy_png(
     .await;
     let bytes = match png {
         Ok(Some(bytes)) => Ok(bytes),
-        Ok(None) => render_expectancy_png(&state.pool, artifact_id).await,
+        Ok(None) => render_expectancy_png(&state, artifact_id).await,
         Err(_) => Err(error_response(
             StatusCode::INTERNAL_SERVER_ERROR,
             "expectancy_png_unavailable",
@@ -1231,12 +1231,18 @@ async fn setups_analytics_expectancy_png(
     }
 }
 
-async fn render_expectancy_png(pool: &sqlx::PgPool, artifact_id: i64) -> Result<Vec<u8>, Response> {
+fn expectancy_permit(state: &AnalyticsState) -> Option<impl Send + 'static> {
+    crate::analytics::graph_permit(crate::resources::ComputeBudget::process(), &state.forecast_cpu)
+}
+
+async fn render_expectancy_png(state: &AnalyticsState, artifact_id: i64) -> Result<Vec<u8>, Response> {
     let unavailable = |status: StatusCode| error_response(status, "expectancy_png_unavailable");
-    let mut artifact = setups_db::expectancy::get(pool, "admin", artifact_id)
+    let mut artifact = setups_db::expectancy::get(&state.pool, "admin", artifact_id)
         .await
         .map_err(|_| unavailable(StatusCode::INTERNAL_SERVER_ERROR))?
         .ok_or_else(|| unavailable(StatusCode::NOT_FOUND))?;
+    let permit = expectancy_permit(state)
+        .ok_or_else(|| error_response(StatusCode::TOO_MANY_REQUESTS, "forecast_busy"))?;
     let numerical: setups_domain::expectancy::ExpectancyArtifact =
         serde_json::from_value(std::mem::take(&mut artifact.numerical_snapshot))
             .map_err(|_| unavailable(StatusCode::INTERNAL_SERVER_ERROR))?;
@@ -1247,6 +1253,7 @@ async fn render_expectancy_png(pool: &sqlx::PgPool, artifact_id: i64) -> Result<
         .and_then(|model| model.trend.as_ref())
         .map(|trend| trend.end.value);
     tokio::task::spawn_blocking(move || {
+        let _permit = permit;
         if let (Some(_), Some(value)) = (recipe, saved) {
             setups_analytics::expectancy_chart::render_png_with_model(
                 &numerical,
@@ -1343,6 +1350,9 @@ async fn setups_analytics_study_expectancy(
                 .unwrap_or_default(),
             _ => setups_analytics::expectancy_chart::StudyTrend::default(),
         };
+    let Some(permit) = expectancy_permit(&state) else {
+        return error_response(StatusCode::TOO_MANY_REQUESTS, "forecast_busy");
+    };
     let cutoff = artifact.source.provenance.observation_cutoff;
     let origin_unix = artifact.origin_unix;
     let daily = match &artifact.daily {
@@ -1360,6 +1370,7 @@ async fn setups_analytics_study_expectancy(
         _ => Vec::new(),
     };
     let series = match tokio::task::spawn_blocking(move || {
+        let _permit = permit;
         setups_analytics::expectancy_chart::study_series(&artifact, trend, &live)
     })
     .await
