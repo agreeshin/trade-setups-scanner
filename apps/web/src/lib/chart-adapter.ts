@@ -8,14 +8,18 @@ import {
   mergeChartRanges, missingChartRanges, shiftBucket, describeChartBarQuality, type ChartBar, type ChartCoverage, type ChartRange, type ChartTimeframe,
 } from "./chart-api";
 import { effectiveTimezone, formatUnix, subscribeInterfaceSettings } from "./datetime-format";
-import { centeredPriceRange, chartRequestRange, logicalToView, viewToLogical, zoomLogicalRange, type ChartPriceRange, type ChartView } from "./chart-navigation";
+import { randomRequestId } from "./utils";
+import { centeredPriceRange, chartRequestRange, logicalToView, timeAtLogical, viewToLogical, zoomLogicalRange, type ChartPriceRange, type ChartView } from "./chart-navigation";
 import { ChartIndicatorRenderer } from "./chart-indicator-renderer";
 import { MAX_CHART_INDICATORS, MAX_INDICATOR_ITEMS, computationKey, imbalanceSegmentKey, indicatorName, qualityLabel, requestChartIndicators, type ChartIndicator, type IndicatorResponse, type IndicatorStatus } from "./chart-indicators";
 import { ChartLiveClient, MAX_LIVE_CANDLES, type ChartLiveCandle, type ChartLiveStatus, type ChartLiveTransport } from "./chart-live";
 import { ChartSavedPositionPrimitive, type ChartSavedPosition } from "./chart-saved-position";
 import { ChartSavedCausesPrimitive, type ChartSavedCause } from "./chart-saved-causes";
+import { ChartDrawingsPrimitive, type ChartDrawingDraft } from "./chart-drawings";
+import type { ChartDrawing, ChartViewport } from "./chart-workspace";
 
 export type { ChartView } from "./chart-navigation";
+export type ChartTool = "cursor" | "zoom" | "erase" | ChartDrawing["kind"];
 export interface ChartAdapterOptions {
   initialView?: ChartView;
   /** Already-validated direct context: preserve even a single bucket instead of navigation padding. */
@@ -107,6 +111,13 @@ export class ChartAdapter {
   private precision = 2;
   private savedPositionRenderer: ChartSavedPositionPrimitive | undefined;
   private savedCausesRenderer: ChartSavedCausesPrimitive | undefined;
+  private drawingsRenderer: ChartDrawingsPrimitive;
+  private tool: ChartTool = "cursor";
+  private drawings: ChartDrawing[] = [];
+  private drawingAnchor: ChartDrawing["points"][number] | undefined;
+  private onZoom: ((time: number, price: number, viewport: ChartViewport) => void) | undefined;
+  private onDrawings: ((drawings: ChartDrawing[]) => void) | undefined;
+  private onToolDone: (() => void) | undefined;
   private readonly options: Omit<ChartAdapterOptions, "savedPosition" | "savedCauses">;
 
   constructor(
@@ -144,6 +155,8 @@ export class ChartAdapter {
     });
     this.candles = this.chart.addSeries(CandlestickSeries);
     this.volumes = this.chart.addSeries(HistogramSeries, { priceFormat: { type: "volume" }, priceLineVisible: false, lastValueVisible: false }, 1);
+    this.drawingsRenderer = new ChartDrawingsPrimitive(this.chart, this.candles, timeframe, () => this.domain, []);
+    this.candles.attachPrimitive(this.drawingsRenderer);
     if (savedPosition) {
       const colors = chartColors(host);
       this.savedPositionRenderer = new ChartSavedPositionPrimitive(this.chart, this.candles, timeframe, () => this.domain, savedPosition, { target: colors.up, stop: colors.down, text: colors.text });
@@ -156,6 +169,7 @@ export class ChartAdapter {
     }
     this.chart.panes()[0]!.setStretchFactor(9);
     this.chart.panes()[1]!.setStretchFactor(1);
+    this.candles.priceScale().applyOptions({ scaleMargins: { top: 0.15, bottom: 0.15 } });
     this.volumes.priceScale().applyOptions({ scaleMargins: { top: 0.05, bottom: 0 }, autoScale: true });
     this.refreshTheme(); this.refreshTimezone();
     const themeChanged = () => { if (this.canLoad()) this.refreshTheme(); else this.themeDirty = true; };
@@ -186,6 +200,7 @@ export class ChartAdapter {
       this.tooltip.textContent = [bar ? `${formatUnix(bar.openAt)} · O ${bar.open}  H ${bar.high}  L ${bar.low}  C ${bar.close} · Объём ${bar.volume}` : "", savedQuality, preliminary && !preliminary.confirmed ? "Предварительная свеча" : "", preliminary && !preliminary.complete ? "Неполный период" : "", cause, position, extra].filter(Boolean).join(" · ");
     });
     host.addEventListener("pointerdown", this.pointerDown, true);
+    host.addEventListener("pointermove", this.toolPointerMove, true);
     host.addEventListener("mousedown", this.priceMouseDown, true);
     host.addEventListener("dblclick", this.doubleClick, true);
     host.addEventListener("wheel", this.wheel, { passive: false });
@@ -197,6 +212,7 @@ export class ChartAdapter {
     document.addEventListener("visibilitychange", this.visibilityChanged);
     this.cleanup.push(() => {
       host.removeEventListener("pointerdown", this.pointerDown, true);
+      host.removeEventListener("pointermove", this.toolPointerMove, true);
       host.removeEventListener("mousedown", this.priceMouseDown, true);
       host.removeEventListener("dblclick", this.doubleClick, true);
       host.removeEventListener("wheel", this.wheel);
@@ -240,6 +256,16 @@ export class ChartAdapter {
     if (changed) { this.emit(); this.schedule(0, false); }
   }
   setIndicatorRatio(ratio: number): void { this.indicatorRatio = ratio; this.indicatorRenderer?.setRatio(ratio); }
+  setTools(tool: ChartTool, drawings: ChartDrawing[], onZoom: (time: number, price: number, viewport: ChartViewport) => void,
+    onDrawings: (drawings: ChartDrawing[]) => void, onDone: () => void): void {
+    if (this.disposed) return;
+    const changed = tool !== this.tool;
+    this.tool = tool; this.drawings = drawings.map((drawing) => ({ ...drawing, points: drawing.points.map((point) => ({ ...point })) }));
+    this.onZoom = onZoom; this.onDrawings = onDrawings; this.onToolDone = onDone;
+    this.drawingsRenderer.setDrawings(this.drawings);
+    // Effects routinely refresh callbacks and server ACKs. Only a real tool change cancels an anchor.
+    if (changed) { this.drawingAnchor = undefined; this.drawingsRenderer.setDraft(undefined); }
+  }
   private renderIndicators(response: IndicatorResponse | undefined): void {
     if (!this.indicatorRenderer && this.indicators.some((item) => item.visible)) this.indicatorRenderer = new ChartIndicatorRenderer(this.chart, this.candles, this.timeframe, () => this.domain, this.indicatorRatio, (ratio) => { this.indicatorRatio = ratio; this.options.onIndicatorRatioChange?.(ratio); }, this.volumes);
     this.applying = true;
@@ -259,6 +285,7 @@ export class ChartAdapter {
     for (const cleanup of this.cleanup) cleanup();
     if (this.savedPositionRenderer) { this.candles.detachPrimitive(this.savedPositionRenderer); this.savedPositionRenderer = undefined; }
     if (this.savedCausesRenderer) { this.candles.detachPrimitive(this.savedCausesRenderer); this.savedCausesRenderer = undefined; }
+    this.candles.detachPrimitive(this.drawingsRenderer);
     this.indicatorRenderer?.dispose(); this.indicatorRenderer = undefined; this.indicatorResponse = undefined; this.indicatorCoverage.clear(); this.indicators = [];
     this.chart.remove(); this.bars.clear(); this.covered = []; this.coverages = []; this.tooltip.textContent = "";
   }
@@ -410,8 +437,53 @@ export class ChartAdapter {
       if (!this.indicatorRenderer || this.indicatorRenderer.region(event.clientY) === "price") this.resetPriceScale();
     }
   };
+  private toolPoint(event: MouseEvent): { time: number; price: number; viewport: ChartViewport } | undefined {
+    if (!this.domain || this.overPriceAxis(event)) return;
+    const bounds = this.host.getBoundingClientRect(); const x = event.clientX - bounds.left; const y = event.clientY - bounds.top;
+    if (x < 0 || y < 0 || x >= this.chart.timeScale().width() || y >= this.chart.panes()[0]!.getHeight()) return;
+    // v5.3 coordinateToLogical snaps to a bar. Interpolate between two public exact
+    // coordinates so clicks retain their sub-candle UTC anchor, including 1w/1M buckets.
+    const scale = this.chart.timeScale(); const x0 = scale.logicalToCoordinate(0 as Logical); const x1 = scale.logicalToCoordinate(1 as Logical);
+    const logical = x0 === null || x1 === null || x0 === x1 ? null : (x - x0) / (x1 - x0);
+    const price = this.candles.coordinateToPrice(y);
+    const visible = this.candles.priceScale().getVisibleRange();
+    if (logical === null || price === null || !visible || !Number.isFinite(logical) || !Number.isFinite(price)) return;
+    const time = Math.round(timeAtLogical(logical, this.domain.from, this.timeframe));
+    if (!Number.isSafeInteger(time) || time < 0 || time > 4_102_444_800 || !Number.isFinite(visible.from) || !Number.isFinite(visible.to) || visible.from >= visible.to) return;
+    const view = this.view ?? logicalToView(this.chart.timeScale().getVisibleLogicalRange() ?? { from: logical - 1, to: logical + 1 }, this.domain.from, this.timeframe);
+    return { time, price, viewport: { from: Math.floor(view.from), to: Math.ceil(view.to), priceRange: { min: visible.from, max: visible.to } } };
+  }
+  private readonly toolPointerMove = (event: PointerEvent) => {
+    if (!this.drawingAnchor || this.tool === "cursor" || this.tool === "zoom" || this.tool === "erase" || this.tool === "horizontal") return;
+    const point = this.toolPoint(event); if (!point) return;
+    const draft: ChartDrawingDraft = { kind: this.tool, color: "#3b82f6", anchor: this.drawingAnchor, pointer: { time: point.time, price: point.price } };
+    this.drawingsRenderer.setDraft(draft);
+  };
   private readonly pointerDown = (event: PointerEvent) => {
     if (event.button !== 0 || this.dragging || !this.canLoad()) return;
+    if (this.tool !== "cursor") {
+      const point = this.toolPoint(event); if (!point) return;
+      event.preventDefault(); event.stopPropagation();
+      if (this.tool === "zoom") { this.onZoom?.(point.time, point.price, point.viewport); this.onToolDone?.(); return; }
+      if (this.tool === "erase") {
+        const bounds = this.host.getBoundingClientRect(); const hit = this.drawingsRenderer.hitTest(event.clientX - bounds.left, event.clientY - bounds.top);
+        if (hit?.externalId?.startsWith("drawing:")) {
+          const id = hit.externalId.slice("drawing:".length); const next = this.drawings.filter((drawing) => drawing.id !== id);
+          if (next.length !== this.drawings.length) { this.drawings = next; this.drawingsRenderer.setDrawings(next); this.onDrawings?.(next.map((drawing) => ({ ...drawing, points: drawing.points.map((value) => ({ ...value })) }))); this.onToolDone?.(); }
+        }
+        return;
+      }
+      const anchor = { time: point.time, price: point.price };
+      if (this.tool === "horizontal") {
+        const next = [...this.drawings, { id: randomRequestId(), kind: this.tool, points: [anchor], color: "#3b82f6" } satisfies ChartDrawing];
+        this.drawings = next; this.drawingsRenderer.setDrawings(next); this.onDrawings?.(next.map((drawing) => ({ ...drawing, points: drawing.points.map((value) => ({ ...value })) })));
+        this.onToolDone?.(); return;
+      }
+      if (!this.drawingAnchor) { this.drawingAnchor = anchor; this.drawingsRenderer.setDraft({ kind: this.tool, color: "#3b82f6", anchor, pointer: anchor }); return; }
+      const next = [...this.drawings, { id: randomRequestId(), kind: this.tool, points: [this.drawingAnchor, anchor], color: "#3b82f6" } satisfies ChartDrawing];
+      this.drawingAnchor = undefined; this.drawingsRenderer.setDraft(undefined); this.drawings = next; this.drawingsRenderer.setDrawings(next);
+      this.onDrawings?.(next.map((drawing) => ({ ...drawing, points: drawing.points.map((value) => ({ ...value })) }))); this.onToolDone?.(); return;
+    }
     const region = this.indicatorRenderer?.region(event.clientY);
     if (region === "blocked-resize" || (this.overPriceAxis(event) && region && region !== "price" && region !== "resize")) { event.preventDefault(); event.stopPropagation(); return; }
     this.indicatorController?.abort();

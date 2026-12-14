@@ -5,14 +5,15 @@ import { Link, MemoryRouter, Route, Routes, useLocation, useNavigate } from "rea
 import { ChartPage } from "./chart-page";
 import { RouteActiveContext } from "./route-active";
 import { chartSetupContextFixture } from "../../test/chart-setup-context-fixture";
-import type { ChartAdapterOptions, ChartStatus } from "../lib/chart-adapter";
+import type { ChartAdapter, ChartAdapterOptions, ChartStatus } from "../lib/chart-adapter";
 import type { ChartIndicator } from "../lib/chart-indicators";
 import { DEFAULT_RSI_PANEL_RATIO, MAX_WORKSPACE_RESPONSE_BYTES, type ChartWorkspace, type ChartWorkspaceOperation } from "../lib/chart-workspace";
 import { SetupTable } from "./setup-table";
 import { bucketAt } from "../lib/chart-api";
 import { setupChartNavigation } from "../lib/chart-setup-context";
 
-const engine = vi.hoisted(() => ({ indicatorRetries: 0, instances: [] as { instrumentId: number; timeframe: string; options: ChartAdapterOptions; disposed: boolean; active: boolean; indicators: readonly ChartIndicator[]; indicatorRatio: number; report: (status: ChartStatus) => void }[] }));
+type Tools = Parameters<ChartAdapter["setTools"]>;
+const engine = vi.hoisted(() => ({ indicatorRetries: 0, instances: [] as { tools?: Tools; instrumentId: number; timeframe: string; options: ChartAdapterOptions; disposed: boolean; active: boolean; indicators: readonly ChartIndicator[]; indicatorRatio: number; report: (status: ChartStatus) => void }[] }));
 vi.mock("../lib/chart-adapter", () => ({ ChartAdapter: class {
   private readonly item: typeof engine.instances[number];
   constructor(_host: HTMLElement, _tooltip: HTMLElement, instrumentId: number, timeframe: string, report: (status: ChartStatus) => void, options: ChartAdapterOptions) {
@@ -20,6 +21,7 @@ vi.mock("../lib/chart-adapter", () => ({ ChartAdapter: class {
   }
   setActive(active: boolean) { this.item.active = active; if (active && this.item.options.initialView) this.item.options.onViewChange?.(this.item.options.initialView); }
   setIndicators(indicators: readonly ChartIndicator[]) { this.item.indicators = indicators; }
+  setTools(...tools: Tools) { this.item.tools = tools; }
   setIndicatorRatio(ratio: number) { this.item.indicatorRatio = ratio; }
   retryIndicators() { engine.indicatorRetries += 1; }
   dispose() { this.item.disposed = true; }
@@ -63,6 +65,68 @@ const mutations = () => calls.filter(({ init }) => init?.method === "PATCH");
 const workspaceCalls = () => calls.filter(({ path }) => path === "/v1/chart/workspace");
 const acceptedWorkspace = (revision = 8): ChartWorkspace => ({ ...workspace, revision, selectedInstrumentId: 2, views: { ...workspace.views, 2: { timeframe: "5m", ...directView } } });
 const personalReadSettled = () => waitFor(() => expect(screen.queryByRole("status", { name: "Чтение личных индикаторов" })).toBeNull());
+
+it("centers the magnifier even on the current timeframe and restores cursor without losing drawings", async () => {
+  const drawings = [{ id: "level1", kind: "horizontal" as const, color: "#123456", points: [{ time: 1796028123, price: 99 }] }];
+  const server = { ...workspace, drawingsByInstrument: { 1: drawings } };
+  workspaceResponse = (init) => {
+    if (init?.method !== "PATCH") return json(server);
+    const { operation } = JSON.parse(init.body as string) as { operation: ChartWorkspaceOperation };
+    if (operation.kind !== "view") throw new Error("Unexpected operation");
+    return json({ ...server, revision: 8, views: { 1: operation.view } });
+  };
+  mount("/chart"); await screen.findByRole("img", { name: /BTCUSDT/ });
+  const item = engine.instances.at(-1)!;
+  expect(screen.getByLabelText("Таймфрейм лупы")).toHaveValue("1m");
+  fireEvent.click(screen.getByRole("button", { name: "Луч" }));
+  expect(item.tools?.[0]).toBe("ray");
+  fireEvent.keyDown(window, { key: "Escape" });
+  expect(item.tools?.[0]).toBe("cursor");
+  fireEvent.click(screen.getByRole("button", { name: "Трендовая линия" }));
+  fireEvent.click(screen.getByRole("button", { name: "Лупа" }));
+  expect(item.tools?.[0]).toBe("zoom"); expect(mutations()).toHaveLength(0);
+  act(() => { item.tools![2](1796028123, 104, { from: 1796028000, to: 1796040000, priceRange: { min: 90, max: 110 } }); item.tools![4](); });
+  await waitFor(() => expect(item.disposed).toBe(true));
+  const next = engine.instances.at(-1)!;
+  expect(next.options.initialView).toEqual({ from: 1796022153, to: 1796034153, priceRange: { min: 94, max: 114 } });
+  expect(next.tools?.slice(0, 2)).toEqual(["cursor", drawings]); expect(mutations()).toHaveLength(1);
+});
+
+it("persists the separate zoom target and completed drawings only for the current instrument", async () => {
+  let server = workspace;
+  workspaceResponse = (init) => {
+    if (init?.method === "PATCH") {
+      const { operation } = JSON.parse(init.body as string) as { operation: ChartWorkspaceOperation };
+      if (operation.kind === "zoomTimeframe") server = { ...server, zoomTimeframe: operation.zoomTimeframe };
+      else if (operation.kind === "drawings") server = { ...server, drawingsByInstrument: { [operation.instrumentId]: operation.drawings } };
+      else if (operation.kind === "view") server = { ...server, views: { [operation.instrumentId]: operation.view } };
+      else throw new Error("Unexpected operation");
+      server = { ...server, revision: server.revision + 1 };
+    }
+    return json(server);
+  };
+  mount("/chart"); await screen.findByRole("img", { name: /BTCUSDT/ });
+  fireEvent.change(screen.getByLabelText("Таймфрейм лупы"), { target: { value: "5m" } });
+  await waitFor(() => expect(server.zoomTimeframe).toBe("5m"));
+  expect(screen.getByLabelText("Таймфрейм")).toHaveValue("1m");
+  const item = engine.instances.at(-1)!;
+  const drawings = [{ id: "line1", kind: "trend" as const, color: "#abcdef", points: [{ time: 1796028123, price: 90 }, { time: 1796028200, price: 93 }] }];
+  fireEvent.click(screen.getByRole("button", { name: "Трендовая линия" }));
+  act(() => { item.tools![3](drawings); item.tools![4](); });
+  await waitFor(() => expect(server.drawingsByInstrument).toEqual({ 1: drawings }));
+  expect(engine.instances).toHaveLength(1);
+  fireEvent.click(screen.getByRole("button", { name: "Лупа" }));
+  act(() => { item.tools![2](1796028123, 104, { from: 1796028000, to: 1796040000, priceRange: { min: 90, max: 110 } }); item.tools![4](); });
+  await waitFor(() => expect(server.views[1]?.timeframe).toBe("5m"));
+  expect(engine.instances.at(-1)?.tools?.[1]).toEqual(drawings);
+  expect(server.views[1]).toEqual({ timeframe: "5m", from: 1795998273, to: 1796058273, priceRange: { min: 94, max: 114 } });
+});
+
+it.each(["/chart?setupId=41", `/chart${directSearch()}`])("does not bind editing tools to context %s", async (url) => {
+  mount(url); await screen.findByRole("img");
+  expect(screen.queryByLabelText("Инструменты рисования")).toBeNull(); expect(screen.queryByLabelText("Лупа")).toBeNull();
+  expect(engine.instances.at(-1)?.tools).toBeUndefined(); expect(mutations()).toHaveLength(0);
+});
 
 it("shows historical progress beside already available candles, then removes it", async () => {
   mount(`/chart${directSearch()}`); await screen.findByRole("img", { name: /ETHUSDT/ });

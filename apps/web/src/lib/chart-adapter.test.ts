@@ -1,12 +1,14 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ChartAdapter, type ChartAdapterOptions, type ChartStatus } from "./chart-adapter";
 import { MAX_CACHED_BUCKETS, bucketDistance, shiftBucket, type ChartBar, type ChartTimeframe } from "./chart-api";
-import { logicalToView, viewToLogical, type ChartView } from "./chart-navigation";
+import { logicalToView, timeAtLogical, viewToLogical, type ChartView } from "./chart-navigation";
 import { chartIndicatorCatalogFixture, chartIndicatorResponseFixture } from "../../test/chart-indicator-fixture";
 import { createChartIndicator, imbalanceSegmentKey, parseIndicatorCatalog, type ChartIndicator, type IndicatorComputation, type IndicatorId, type IndicatorResponse, type IndicatorScope } from "./chart-indicators";
 import type { ChartLiveCandle, ChartLiveEvent, ChartLiveTransport } from "./chart-live";
 import { ChartSavedCausesPrimitive, type ChartSavedCause } from "./chart-saved-causes";
 import { applyInterfaceSettings, DEFAULT_INTERFACE_SETTINGS } from "./datetime-format";
+import { ChartDrawingsPrimitive } from "./chart-drawings";
+import type { ChartDrawing } from "./chart-workspace";
 
 const layer = vi.hoisted(() => ({ update: vi.fn<(settings: readonly ChartIndicator[], response: IndicatorResponse | undefined) => void>(), dispose: vi.fn(), finishResize: vi.fn(), hasRsi: false }));
 vi.mock("./chart-indicator-renderer", () => ({ ChartIndicatorRenderer: class {
@@ -36,7 +38,7 @@ const engine = vi.hoisted(() => {
     };
     const attachPrimitive = vi.fn((primitive: { attached?: (parameter: { requestUpdate: () => void }) => void }) => primitive.attached?.({ requestUpdate: vi.fn() }));
     const detachPrimitive = vi.fn((primitive: { detached?: () => void }) => primitive.detached?.());
-    return { setData: vi.fn((data: Point[]) => { points = data; }), update: vi.fn((point: Point) => { const index = points.findIndex((entry) => entry.time === point.time); if (index >= 0) points[index] = point; else { points.push(point); points.sort((a, b) => a.time - b.time); } }), data: () => points, applyOptions: vi.fn(), priceScale: () => priceScale, priceToCoordinate: (value: number) => value,
+    return { setData: vi.fn((data: Point[]) => { points = data; }), update: vi.fn((point: Point) => { const index = points.findIndex((entry) => entry.time === point.time); if (index >= 0) points[index] = point; else { points.push(point); points.sort((a, b) => a.time - b.time); } }), data: () => points, applyOptions: vi.fn(), priceScale: () => priceScale, priceToCoordinate: (value: number) => value, coordinateToPrice: (value: number) => value,
       attachPrimitive, detachPrimitive, reset: () => { points = []; price = { from: 8, to: 14 }; autoScale = true; attachPrimitive.mockReset(); detachPrimitive.mockReset(); } };
   };
   const candles = series(); const volumes = series();
@@ -47,6 +49,8 @@ const engine = vi.hoisted(() => {
   const scale = {
     width: () => width, getVisibleLogicalRange: () => visible, applyOptions: vi.fn(),
     logicalToCoordinate: (logical: number) => visible ? width - 1 - (visible.to - logical + 0.5) * width / (visible.to - visible.from + 1) : null,
+    // The real v5.3 API rounds this value; tool clicks must interpolate logicalToCoordinate instead.
+    coordinateToLogical: (x: number) => visible ? Math.round(visible.to + 0.5 - (width - 1 - x) * (visible.to - visible.from + 1) / width) : null,
     setVisibleLogicalRange: vi.fn((range: Range) => { visible = range; listener?.(range); }),
     subscribeVisibleLogicalRangeChange: (next: typeof listener) => { listener = next; },
     unsubscribeVisibleLogicalRangeChange: vi.fn(),
@@ -178,7 +182,7 @@ it("keeps a saved-cause tooltip available without a candle timestamp and detache
   if (!listener) throw new Error("crosshair listener not installed");
   listener({ point: { x: 100, y: 100 }, hoveredObjectId: "saved-cause:cause" });
   expect(tooltip.textContent).toContain("Причина · unknown-saved v7"); expect(tooltip.textContent).toContain("доступна");
-  expect(engine.candles.attachPrimitive).toHaveBeenCalledOnce(); adapter.dispose(); expect(engine.candles.detachPrimitive).toHaveBeenCalledOnce();
+  expect(engine.candles.attachPrimitive).toHaveBeenCalledTimes(2); adapter.dispose(); expect(engine.candles.detachPrimitive).toHaveBeenCalledTimes(2);
 });
 
 describe("restored UTC windows and stable navigation", () => {
@@ -513,6 +517,69 @@ describe("pointer capture ownership and outside release", () => {
   });
 });
 
+describe("one-shot drawing and zoom tools", () => {
+  it("keeps a half-candle click as fractional UTC instead of snapping coordinateToLogical", async () => {
+    remount({ initialView: { from: 60_000, to: 60_600, priceRange: null }, live: false }, "5m"); await tick(0);
+    const x0 = engine.scale.logicalToCoordinate(0)!; const x1 = engine.scale.logicalToCoordinate(1)!; const x = (x0 + x1) / 2;
+    const logical = (x - x0) / (x1 - x0); const expected = Math.round(timeAtLogical(logical, engine.candles.data()[0]!.time, "5m"));
+    const zoom = vi.fn(); adapter.setTools("zoom", [], zoom, vi.fn(), vi.fn()); host.dispatchEvent(pointer("pointerdown", 7, x, 100));
+    expect(expected).toBe(60_150); expect(zoom.mock.calls[0]![0]).toBe(expected);
+  });
+
+  it("uses symmetric main-price margins without changing the volume scale", () => {
+    expect(engine.candles.priceScale().applyOptions).toHaveBeenCalledWith({ scaleMargins: { top: 0.15, bottom: 0.15 } });
+    expect(engine.volumes.priceScale().applyOptions).toHaveBeenCalledWith({ scaleMargins: { top: 0.05, bottom: 0 }, autoScale: true });
+  });
+
+  it("reports an integer UTC/price click and the actual auto-price viewport for zoom", async () => {
+    await tick(0); const zoom = vi.fn(); const done = vi.fn();
+    adapter.setTools("zoom", [], zoom, vi.fn(), done);
+    host.dispatchEvent(pointer("pointerdown", 7, 200, 100));
+    expect(zoom).toHaveBeenCalledOnce();
+    expect(zoom.mock.calls[0]![0]).toEqual(expect.any(Number)); expect(Number.isSafeInteger(zoom.mock.calls[0]![0])).toBe(true);
+    expect(zoom.mock.calls[0]![1]).toBe(100);
+    expect(zoom.mock.calls[0]![2]).toMatchObject({ priceRange: { min: 8, max: 14 } });
+    expect(done).toHaveBeenCalledOnce(); expect(reads).toHaveLength(1);
+  });
+
+  it("keeps the first anchor across callback rerenders, previews and commits two-point geometry once", async () => {
+    await tick(0); const saved = vi.fn<(drawings: ChartDrawing[]) => void>(); const done = vi.fn();
+    adapter.setTools("trend", [], vi.fn(), saved, done);
+    host.dispatchEvent(pointer("pointerdown", 7, 100, 25));
+    const primitive = engine.candles.attachPrimitive.mock.calls.map(([value]) => value).find((value) => value instanceof ChartDrawingsPrimitive);
+    if (!(primitive instanceof ChartDrawingsPrimitive)) throw new Error("drawings primitive not attached");
+    const state = primitive as unknown as { draft: { anchor: { time: number; price: number }; pointer: { time: number; price: number } } | undefined };
+    expect(state.draft?.anchor.price).toBe(25);
+    // The page effect refreshes all callbacks after every workspace render.
+    adapter.setTools("trend", [], vi.fn(), saved, done);
+    host.dispatchEvent(pointer("pointermove", 7, 300, 40)); expect(state.draft?.pointer.price).toBe(40);
+    host.dispatchEvent(pointer("pointerdown", 7, 300, 40));
+    expect(saved).toHaveBeenCalledOnce(); expect(saved.mock.calls[0]![0]).toHaveLength(1);
+    expect(saved.mock.calls[0]![0][0]).toMatchObject({ kind: "trend", color: "#3b82f6", points: [{ price: 25 }, { price: 40 }] });
+    expect(saved.mock.calls[0]![0][0]!.points.every((point) => Number.isSafeInteger(point.time))).toBe(true);
+    expect(state.draft).toBeUndefined(); expect(done).toHaveBeenCalledOnce(); expect(reads).toHaveLength(1);
+  });
+
+  it("creates a one-point level and erases only the hit figure", async () => {
+    await tick(0); const saved = vi.fn<(drawings: ChartDrawing[]) => void>(); const done = vi.fn();
+    adapter.setTools("horizontal", [], vi.fn(), saved, done); host.dispatchEvent(pointer("pointerdown", 7, 200, 50));
+    const level = saved.mock.calls[0]![0][0]!; expect(level).toMatchObject({ kind: "horizontal", color: "#3b82f6", points: [{ price: 50 }] }); expect(level.points).toHaveLength(1);
+    saved.mockClear(); done.mockClear();
+    const untouched: ChartDrawing = { id: "other", kind: "horizontal", points: [{ time: level.points[0]!.time, price: 75 }], color: "#abcdef" };
+    adapter.setTools("erase", [level, untouched], vi.fn(), saved, done); host.dispatchEvent(pointer("pointerdown", 8, 200, 50));
+    expect(saved).toHaveBeenCalledWith([untouched]); expect(done).toHaveBeenCalledOnce();
+    saved.mockClear(); done.mockClear(); host.dispatchEvent(pointer("pointerdown", 9, 200, 120));
+    expect(saved).not.toHaveBeenCalled(); expect(done).not.toHaveBeenCalled();
+  });
+
+  it("cancels an unfinished anchor only when the tool actually changes", async () => {
+    await tick(0); const saved = vi.fn();
+    adapter.setTools("rectangle", [], vi.fn(), saved, vi.fn()); host.dispatchEvent(pointer("pointerdown", 7, 100, 25));
+    adapter.setTools("cursor", [], vi.fn(), saved, vi.fn()); adapter.setTools("rectangle", [], vi.fn(), saved, vi.fn());
+    host.dispatchEvent(pointer("pointerdown", 8, 300, 40)); expect(saved).not.toHaveBeenCalled();
+  });
+});
+
 describe("bounded chart adapter scheduling", () => {
   it("loads authenticated latest once and inserts real whitespace, not fake candles", async () => {
     await tick(0);
@@ -622,16 +689,16 @@ describe("indicators share the committed navigation plan but not candle failures
     const requests = indicatorTransport(); const setting = indicatorSetting("pivot-high-ray"); const hidden = { ...indicatorSetting("rsi-wilder"), visible: false };
     const cause: ChartSavedCause = { id: "saved-highlight", label: "Сохранённый факт", anchorAt: 60_001, availableAt: 60_061, price: "011.2500", indicatorId: "pivot-high-ray", indicatorVersion: 1, indicatorParams: setting.computation.params, end: { at: 60_030, price: "011.7500" } };
     const bytes = JSON.stringify(cause); const tooltip = remount({ live: false, initialView: { from: 60_000, to: 60_240, priceRange: null }, exactInitialView: true, savedCauses: [cause] });
-    const primitive = engine.candles.attachPrimitive.mock.calls[0]![0]; if (!(primitive instanceof ChartSavedCausesPrimitive)) throw new Error("saved cause primitive not attached"); const setPresentation = vi.spyOn(primitive, "setIndicators");
+    const primitive = engine.candles.attachPrimitive.mock.calls.map(([value]) => value).find((value) => value instanceof ChartSavedCausesPrimitive); if (!(primitive instanceof ChartSavedCausesPrimitive)) throw new Error("saved cause primitive not attached"); const setPresentation = vi.spyOn(primitive, "setIndicators");
     expect(primitive.describe("saved-cause:saved-highlight")).toContain("нейтральное оформление"); adapter.setIndicators([setting, hidden]); await tick(0);
     expect(setPresentation).toHaveBeenLastCalledWith([setting, hidden]); expect(primitive.describe("saved-cause:saved-highlight")).toContain("текущий пользовательский слой (точное совпадение)");
     expect(requests).toHaveLength(1); expect(requests[0]!.instances).toEqual([setting.computation]); expect(requests[0]!.scope).toMatchObject({ instrumentId: 7, timeframe: "1m", from: 60_000, to: 60_240 });
     const styled: ChartIndicator = { ...setting, presentation: { ...setting.presentation, color: "#AbC", width: 5, lineStyle: "dotted" } };
-    adapter.setIndicators([styled, hidden]); await tick(100); expect(setPresentation).toHaveBeenLastCalledWith([styled, hidden]); expect(requests).toHaveLength(1); expect(engine.createOptions).toHaveLength(1); expect(engine.candles.attachPrimitive).toHaveBeenCalledOnce(); expect(JSON.stringify(cause)).toBe(bytes);
+    adapter.setIndicators([styled, hidden]); await tick(100); expect(setPresentation).toHaveBeenLastCalledWith([styled, hidden]); expect(requests).toHaveLength(1); expect(engine.createOptions).toHaveLength(1); expect(engine.candles.attachPrimitive).toHaveBeenCalledTimes(2); expect(JSON.stringify(cause)).toBe(bytes);
     const listener = engine.chart.subscribeCrosshairMove.mock.calls.at(-1)?.[0] as (event: { point: { x: number; y: number }; hoveredObjectId: string }) => void;
     listener({ point: { x: 100, y: 100 }, hoveredObjectId: "saved-cause:saved-highlight" }); expect(tooltip.textContent).toContain("011.2500"); expect(tooltip.textContent).toContain("сохранённый факт"); expect(tooltip.textContent).toContain("текущий пользовательский слой");
     adapter.setIndicators([{ ...styled, visible: false }, hidden]); await tick(0); expect(primitive.describe("saved-cause:saved-highlight")).toContain("нейтральное оформление");
-    adapter.dispose(); expect(engine.candles.detachPrimitive).toHaveBeenCalledOnce(); expect(primitive.describe("saved-cause:saved-highlight")).toBe("");
+    adapter.dispose(); expect(engine.candles.detachPrimitive).toHaveBeenCalledTimes(2); expect(primitive.describe("saved-cause:saved-highlight")).toBe("");
     expect((adapter as unknown as { options: Record<string, unknown> }).options).not.toHaveProperty("savedCauses"); expect((adapter as unknown as { options: Record<string, unknown> }).options).not.toHaveProperty("savedPosition");
     const state = primitive as unknown as { causes: ChartSavedCause[]; presentations: Map<string, unknown>; geometry: unknown }; expect(state.causes).toEqual([]); expect(state.presentations.size).toBe(0); expect(state.geometry).toBeUndefined(); expect(vi.getTimerCount()).toBe(0);
   });

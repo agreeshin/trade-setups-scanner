@@ -61,6 +61,8 @@ async function chartFixture(page: Page, initial?: ChartWorkspace, prepareIndicat
         if (body.revision !== workspace.revision) return route.fulfill({ status: 409, json: { error: "chart_workspace_conflict" } });
         const operation = body.operation;
         if (operation.kind === "select") workspace = { ...workspace, selectedInstrumentId: operation.instrumentId };
+        if (operation.kind === "zoomTimeframe") workspace = { ...workspace, zoomTimeframe: operation.zoomTimeframe };
+        if (operation.kind === "drawings") workspace = { ...workspace, drawingsByInstrument: { ...workspace.drawingsByInstrument, [operation.instrumentId]: operation.drawings } };
         if (operation.kind === "pins") workspace = { ...workspace, pins: operation.pins };
         if (operation.kind === "view") workspace = { ...workspace, views: { ...workspace.views, [operation.instrumentId]: operation.view } };
         if (operation.kind === "acceptView") workspace = { ...workspace, selectedInstrumentId: operation.instrumentId, views: { ...workspace.views, [operation.instrumentId]: operation.view } };
@@ -146,6 +148,110 @@ async function divergenceBands(page: Page) {
   }, { x: box.x });
 }
 const plot = (page: Page) => page.getByRole("img", { name: /Свечи и объёмы/ });
+
+async function pricePane(page: Page) {
+  await expect(plot(page).locator("..")).toHaveAttribute("aria-busy", "false");
+  await expect.poll(async () => (await canvasPixels(page)).green).toBeGreaterThan(100);
+  return (await plot(page).locator("tr").first().locator("td").nth(1).locator("canvas").first().boundingBox())!;
+}
+
+for (const [source, target] of [["1m", "5m"], ["1m", "1m"], ["5m", "1m"]] as const) test(`chart tools: off-center magnifier ${source} to ${target} restores target and centers both axes`, async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 900 });
+  const to = 1796040000; const from = to - 200 * periods[source]!;
+  const fixture = await chartFixture(page, { revision: 1, selectedInstrumentId: 1, pins: [], indicators: [], rsiPanelRatio: 0.25,
+    views: { 1: { timeframe: source, from, to, priceRange: source === target ? { min: 90, max: 140 } : null } } });
+  await page.goto("/chart");
+  const pane = await pricePane(page);
+  const targetSelect = page.getByLabel("Таймфрейм лупы");
+  await targetSelect.selectOption(target);
+  if (target !== "1m") await expect.poll(() => fixture.workspace().zoomTimeframe).toBe(target);
+  await expect(page.getByLabel("Таймфрейм", { exact: true })).toHaveValue(source);
+  const level = page.getByRole("button", { name: "Горизонтальный уровень" });
+  const x = Math.round(pane.x + pane.width * 0.27); const y = Math.round(pane.y + pane.height * 0.32);
+  const points = () => fixture.workspace().drawingsByInstrument?.[1]?.map((drawing) => drawing.points[0]!);
+  await level.click(); await page.mouse.click(x, y);
+  await expect.poll(() => points()?.length).toBe(1);
+  const anchor = points()![0]!;
+  const before = fixture.reads.length;
+  await page.getByRole("button", { name: "Лупа" }).click(); await page.mouse.click(x, y);
+  await expect.poll(() => fixture.reads.length).toBeGreaterThan(before);
+  await expect.poll(() => fixture.workspace().views[1]?.priceRange?.min).not.toBeNull();
+  await expect(page.getByRole("button", { name: "Курсор", exact: true })).toHaveAttribute("aria-pressed", "true");
+  const next = await pricePane(page);
+  const view = fixture.workspace().views[1]!; const range = view.priceRange!;
+  expect(view.timeframe).toBe(target);
+  expect(view.to! - view.from!).toBe(200 * periods[target]!);
+  if (source === "5m") {
+    expect((to - from) / (view.to! - view.from!)).toBe(5);
+    const request = fixture.reads[before]!.query;
+    expect(request.get("timeframe")).toBe(target);
+    expect(Number(request.get("to")) - Number(request.get("from"))).toBeLessThanOrEqual(201 * periods[target]!);
+  }
+  expect(Math.abs((range.min + range.max) / 2 - anchor.price)).toBeLessThan(0.00001);
+  expect(Math.abs((view.from! + view.to! - periods[target]!) / 2 - anchor.time)).toBeLessThanOrEqual(1);
+  await level.click(); await page.mouse.click(next.x + next.width / 2, next.y + next.height / 2);
+  await expect.poll(() => points()?.length).toBe(2);
+  const center = points()![1]!;
+  expect(Math.abs(center.time - anchor.time)).toBeLessThanOrEqual((view.to! - view.from!) * 2 / next.width + 1);
+  expect.soft(Math.abs(center.price - anchor.price)).toBeLessThanOrEqual((range.max - range.min) * 2 / next.height);
+  // Canvas pixel centers: x = width - 1 - (lastLogical - logical + 0.5) * spacing.
+  const clickedTime = from + ((x - pane.x + 1) / pane.width * 200 - 0.5) * periods[source]!;
+  expect.soft(Math.abs(anchor.time - clickedTime)).toBeLessThanOrEqual(1);
+  await page.reload(); await pricePane(page); await expect(targetSelect).toHaveValue(target);
+  expect(fixture.errors).toEqual([]);
+});
+
+test("chart tools: Escape cancels a preview; saved trend survives reload and pair switch until erased", async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 900 });
+  const fixture = await chartFixture(page, { revision: 1, selectedInstrumentId: 1, indicators: [], rsiPanelRatio: 0.25,
+    pins: [1, 2].map((instrumentId) => ({ instrumentId, color: null })), views: {
+      1: { timeframe: "1m", from: 1796028000, to: 1796040000, priceRange: { min: 90, max: 140 } },
+    } });
+  await page.goto("/chart");
+  const pane = await pricePane(page); const x = pane.x + 180; const y = pane.y + 140;
+  const trend = page.getByRole("button", { name: "Трендовая линия" });
+  const edits = () => fixture.writes.filter(({ operation }) => operation.kind === "drawings");
+  await trend.click(); await page.mouse.click(x, y); await page.mouse.move(x + 120, y + 80); await page.keyboard.press("Escape");
+  await expect(page.getByRole("button", { name: "Курсор", exact: true })).toHaveAttribute("aria-pressed", "true");
+  await page.mouse.click(x + 120, y + 80); expect(edits()).toHaveLength(0);
+  await trend.click(); await page.mouse.click(x, y); await page.mouse.click(x + 240, y + 120);
+  await expect.poll(() => fixture.workspace().drawingsByInstrument?.[1]?.length).toBe(1);
+  const saved = fixture.workspace().drawingsByInstrument![1]![0]!;
+  expect(saved.kind).toBe("trend"); expect(saved.points).toHaveLength(2);
+  await page.reload(); await pricePane(page);
+  await page.getByRole("button", { name: "Открыть ETHUSDT, other" }).click();
+  await expect(plot(page)).toHaveAttribute("aria-label", /ETHUSDT/); await pricePane(page);
+  await page.getByRole("button", { name: "Горизонтальный уровень" }).click(); await page.mouse.click(x, y);
+  await expect.poll(() => fixture.workspace().drawingsByInstrument?.[2]?.map((item) => item.kind)).toEqual(["horizontal"]);
+  await page.getByRole("button", { name: "Открыть BTCUSDT, bybit" }).click();
+  await expect(plot(page)).toHaveAttribute("aria-label", /BTCUSDT/); await pricePane(page);
+  expect(fixture.workspace().drawingsByInstrument?.[1]).toEqual([saved]);
+  await page.getByRole("button", { name: "Удалить фигуру" }).click(); await page.mouse.click(x + 120, y + 60);
+  await expect.poll(() => edits().length).toBe(3);
+  expect(fixture.workspace().drawingsByInstrument?.[1] ?? []).toEqual([]);
+  expect(fixture.workspace().drawingsByInstrument?.[2]).toHaveLength(1); expect(edits()).toHaveLength(3);
+  expect(fixture.errors).toEqual([]);
+});
+
+test("chart tools: compact borderless controls and no narrow viewport overflow", async ({ page }) => {
+  const fixture = await chartFixture(page); await page.goto("/chart");
+  for (const width of [1280, 375, 320]) {
+    await page.setViewportSize({ width, height: 812 }); await pricePane(page);
+    const toolbar = page.getByRole("button", { name: "Лупа" }).locator("../..");
+    const metrics = await toolbar.evaluate((row) => {
+      const style = getComputedStyle(row);
+      return { height: row.getBoundingClientRect().height, padding: [style.paddingTop, style.paddingBottom],
+        controls: Array.from(row.querySelectorAll('[data-slot="select-trigger"], :scope > button[aria-label^="Выбрать инструмент"]'), (control) => {
+          const css = getComputedStyle(control); return [css.paddingTop, css.paddingBottom, css.borderTopWidth];
+        }), overflow: document.documentElement.scrollWidth - innerWidth };
+    });
+    expect(metrics.controls).toEqual(Array.from({ length: 3 }, () => ["0px", "0px", "0px"]));
+    expect(metrics.padding).toEqual(["0px", "0px"]); expect(metrics.height).toBeLessThanOrEqual(width < 768 ? 73 : 37);
+    expect(metrics.overflow).toBeLessThanOrEqual(0);
+    await expect(page.getByRole("button", { name: "Удалить фигуру" })).toBeInViewport();
+  }
+  expect(fixture.errors).toEqual([]);
+});
 test("vertical field release preserves the last rendered candle position", async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 900 }); await chartFixture(page); await page.goto("/chart");
   await expect.poll(async () => (await canvasPixels(page)).green).toBeGreaterThan(100);

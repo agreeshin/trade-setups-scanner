@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type RefObject } from "react";
 import { Link, useLocation } from "react-router";
-import { ArrowDown, ArrowUp, ChevronDown, Flag, List, Pin, Plus, RotateCcw, Search, X } from "lucide-react";
+import { ArrowDown, ArrowUp, ArrowUpRight, ChevronDown, Eraser, Flag, List, Minus, MousePointer2, Pin, Plus, RectangleHorizontal, RotateCcw, Search, Slash, X, ZoomIn } from "lucide-react";
 import { Alert } from "../components/ui/alert";
 import { Button } from "../components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, DialogTrigger } from "../components/ui/dialog";
@@ -8,7 +8,8 @@ import { EmptyState } from "../components/ui/empty-state";
 import { Field } from "../components/ui/field";
 import { Input } from "../components/ui/input";
 import { Select } from "../components/ui/select";
-import { ChartAdapter, type ChartStatus } from "../lib/chart-adapter";
+import { ChartAdapter, type ChartStatus, type ChartTool } from "../lib/chart-adapter";
+import { magnifiedView } from "../lib/chart-navigation";
 import { CHART_TIMEFRAMES, bucketAt, describeChartCoverage, shiftBucket, type ChartTimeframe } from "../lib/chart-api";
 import type { ChartIndicator } from "../lib/chart-indicators";
 import { DEFAULT_RSI_PANEL_RATIO, acceptChartWorkspaceView, getChartWorkspace, useChartWorkspace, type ChartPin, type ChartViewport, type ChartWorkspaceView } from "../lib/chart-workspace";
@@ -25,7 +26,7 @@ function ChartInstrumentPicker({ instruments, selected, onSelect, add = false }:
   const query = search.trim().toLocaleLowerCase();
   const matches = instruments.filter((instrument) => `${instrument.symbol} ${instrument.exchange} ${instrument.category}`.toLocaleLowerCase().includes(query));
   return <Dialog open={open} onOpenChange={(next) => { setOpen(next); if (!next) setSearch(""); }}>
-    <DialogTrigger asChild><Button variant={add ? "ghost" : "outline"} size="sm" className="max-w-full min-w-0 shrink gap-1.5 px-2" aria-label={add ? "Добавить инструмент в закреплённые" : `Выбрать инструмент: ${selected?.symbol ?? "не выбран"}, ${selected?.exchange ?? ""}`}>
+    <DialogTrigger asChild><Button variant="ghost" size="sm" className="max-w-full min-w-0 shrink gap-1.5 px-2 py-0" aria-label={add ? "Добавить инструмент в закреплённые" : `Выбрать инструмент: ${selected?.symbol ?? "не выбран"}, ${selected?.exchange ?? ""}`}>
       {add ? <><Plus className="size-3.5" aria-hidden="true" />Добавить</> : <><span className="min-w-0 truncate font-semibold">{selected?.symbol ?? "Инструмент"}</span><span className="text-xs text-muted-foreground">{selected?.exchange}</span><ChevronDown className="size-3 shrink-0" aria-hidden="true" /></>}
     </Button></DialogTrigger>
     <DialogContent>
@@ -118,12 +119,20 @@ function CandleChart({ instrument, timeframe, savedView, controlsRef, onViewChan
   </div>;
 }
 
+const drawingTools = [
+  ["cursor", "Курсор", MousePointer2], ["horizontal", "Горизонтальный уровень", Minus],
+  ["trend", "Трендовая линия", Slash], ["ray", "Луч", ArrowUpRight],
+  ["rectangle", "Прямоугольная зона", RectangleHorizontal], ["erase", "Удалить фигуру", Eraser],
+] as const;
+
 function WorkspaceChartPage() {
   const active = useRouteActive();
   const workspace = useChartWorkspace();
   const [catalog, setCatalog] = useState<PlatformState<{ instruments: CatalogInstrument[] }>>({ kind: "loading" });
   const [revision, setRevision] = useState(0);
   const [watchlistOpen, setWatchlistOpen] = useState(false);
+  const [tool, setTool] = useState<ChartTool>("cursor");
+  const [zoomRevision, setZoomRevision] = useState(0);
   const controlsRef = useRef<ChartAdapter | null>(null);
   const needsCatalog = catalog.kind !== "ready";
   useEffect(() => {
@@ -143,6 +152,9 @@ function WorkspaceChartPage() {
     ?? pins.map((pin) => instruments.find((instrument) => instrument.id === pin.instrumentId)).find((instrument) => instrument !== undefined) ?? instruments[0];
   const savedView = selected ? document?.views[selected.id] : undefined;
   const timeframe = savedView?.timeframe ?? "1m";
+  const zoomTimeframe = document?.zoomTimeframe ?? "1m";
+  const instrumentId = selected?.id;
+  const drawings = instrumentId ? document?.drawingsByInstrument?.[instrumentId] : undefined;
   // An accepted single bucket must survive ordinary workspace restoration without navigation padding.
   const exactInitialView = savedView?.from !== undefined && savedView.from !== null && bucketAt(savedView.from, timeframe) === savedView.from && savedView.to === shiftBucket(savedView.from, timeframe, 1);
   const pinned = pins.some((pin) => pin.instrumentId === selected?.id);
@@ -151,16 +163,37 @@ function WorkspaceChartPage() {
   const saveIndicators = useCallback((indicators: ChartIndicator[]) => client.update({ kind: "indicators", indicators }), [client]);
   const saveIndicatorRatio = useCallback((rsiPanelRatio: number) => client.update({ kind: "rsiPanelRatio", rsiPanelRatio }), [client]);
   useEffect(() => {
+    if (!active || tool === "cursor") return;
+    const cancel = (event: KeyboardEvent) => { if (event.key === "Escape") setTool("cursor"); };
+    window.addEventListener("keydown", cancel);
+    return () => window.removeEventListener("keydown", cancel);
+  }, [active, tool]);
+  useEffect(() => {
+    const adapter = controlsRef.current;
+    if (!adapter || !instrumentId || workspace.kind !== "ready") return;
+    adapter.setTools(active ? tool : "cursor", drawings ?? [], (time, price, viewport) => {
+      const view = magnifiedView(viewport, timeframe, zoomTimeframe, time, price);
+      if (!view) return;
+      saveView(instrumentId, zoomTimeframe, view);
+      // Initial viewport is consumed only on mount, even when the target TF is unchanged.
+      if (timeframe === zoomTimeframe) setZoomRevision((value) => value + 1);
+    }, (next) => client.update({ kind: "drawings", instrumentId, drawings: next }), () => setTool("cursor"));
+  }, [active, client, drawings, instrumentId, saveView, timeframe, tool, workspace.kind, workspace.generation, zoomRevision, zoomTimeframe]);
+  useEffect(() => {
     if (workspace.kind === "ready" && selected && document?.selectedInstrumentId === null) client.update({ kind: "select", instrumentId: selected.id });
   }, [workspace.kind, selected, document?.selectedInstrumentId, client]);
-  const select = (instrument: CatalogInstrument) => { client.update({ kind: "select", instrumentId: instrument.id }); setWatchlistOpen(false); };
+  const select = (instrument: CatalogInstrument) => { setTool("cursor"); client.update({ kind: "select", instrumentId: instrument.id }); setWatchlistOpen(false); };
   const changePins = (next: ChartPin[]) => client.update({ kind: "pins", pins: next });
   const watchlist = <ChartWatchlist instruments={instruments} selectedId={selected?.id} pins={pins} onPins={changePins} onSelect={select} />;
   return <section aria-label="График" className="flex h-full min-h-0 min-w-0 flex-1 flex-col">
     <h1 className="sr-only">График</h1>
-    <div className="flex min-w-0 shrink-0 flex-wrap items-center gap-1.5 border-b border-input/60 px-2 py-1">
+    <div className="flex min-w-0 shrink-0 flex-wrap items-center gap-x-1 border-b border-input/60 px-1 py-0">
       {selected && <ChartInstrumentPicker instruments={instruments} selected={selected} onSelect={select} />}
-      <Select aria-label="Таймфрейм" className="h-8 w-20 px-2 text-xs" disabled={workspace.kind !== "ready" || !selected} value={timeframe} onChange={(event) => { if (selected) client.update({ kind: "view", instrumentId: selected.id, view: { from: null, to: null, priceRange: null, timeframe: event.target.value as ChartTimeframe } }); }}>{CHART_TIMEFRAMES.map((value) => <option key={value} value={value}>{value}</option>)}</Select>
+      <Select aria-label="Таймфрейм" className="h-8 w-16 border-0 bg-transparent px-1 py-0 text-xs shadow-none" disabled={workspace.kind !== "ready" || !selected} value={timeframe} onChange={(event) => { setTool("cursor"); if (selected) client.update({ kind: "view", instrumentId: selected.id, view: { from: null, to: null, priceRange: null, timeframe: event.target.value as ChartTimeframe } }); }}>{CHART_TIMEFRAMES.map((value) => <option key={value} value={value}>{value}</option>)}</Select>
+      <div className="flex shrink-0 items-center">
+        <Button variant="ghost" size="icon" className="size-8 aria-pressed:bg-primary/15 aria-pressed:text-primary" aria-label="Лупа" title="Лупа: выберите точку на графике (Esc для отмены)" aria-pressed={tool === "zoom"} disabled={workspace.kind !== "ready" || !selected} onClick={() => setTool(tool === "zoom" ? "cursor" : "zoom")}><ZoomIn aria-hidden="true" className="size-4" /></Button>
+        <Select aria-label="Таймфрейм лупы" className="h-8 w-16 border-0 bg-transparent px-1 py-0 text-xs shadow-none" disabled={workspace.kind !== "ready"} value={zoomTimeframe} onChange={(event) => client.update({ kind: "zoomTimeframe", zoomTimeframe: event.target.value as ChartTimeframe })}>{CHART_TIMEFRAMES.map((value) => <option key={value} value={value}>{value}</option>)}</Select>
+      </div>
       {document && workspace.kind === "ready" && <ChartIndicatorsDialog key={workspace.generation} indicators={document.indicators} onChange={saveIndicators} timeframe={timeframe} />}
       {selected && <Button variant="ghost" size="icon" className="size-8" title={pinned ? "Убрать закрепление" : "Закрепить инструмент"} aria-label={`${pinned ? "Убрать закрепление" : "Закрепить"} ${selected.symbol}`} aria-pressed={pinned} disabled={workspace.kind !== "ready"} onClick={() => changePins(pinned ? pins.filter((pin) => pin.instrumentId !== selected.id) : [...pins, { instrumentId: selected.id, color: null }])}><Pin aria-hidden="true" className="size-3.5" fill={pinned ? "currentColor" : "none"} /></Button>}
       <Button variant="ghost" size="icon" className="size-8" aria-label="Автошкала цены" title="Автошкала цены" onClick={() => controlsRef.current?.resetPriceScale()}><RotateCcw aria-hidden="true" className="size-3.5" /></Button>
@@ -173,7 +206,12 @@ function WorkspaceChartPage() {
     {catalog.kind === "unreachable" && <Alert variant="destructive" role="alert" className="flex shrink-0 flex-wrap items-center gap-2">Каталог недоступен: {catalog.detail}<Button size="sm" variant="outline" onClick={() => setRevision((value) => value + 1)}>Повторить</Button></Alert>}
     {catalog.kind === "ready" && !selected && <EmptyState title="Нет доступных инструментов" description="В каталоге платформы пока нет инструментов." />}
     <div className="flex min-h-0 min-w-0 flex-1">
-      {selected && document && workspace.kind === "ready" && <CandleChart key={`${selected.id}:${timeframe}:${workspace.generation}`} instrument={selected} timeframe={timeframe} savedView={savedView} controlsRef={controlsRef} onViewChange={saveView} indicators={document.indicators} indicatorRatio={document.rsiPanelRatio} onIndicatorRatioChange={saveIndicatorRatio} exactInitialView={exactInitialView} />}
+      {selected && document && workspace.kind === "ready" && <>
+        <div role="group" aria-label="Инструменты рисования" className="flex min-h-0 shrink-0 flex-col gap-1 overflow-y-auto border-r border-input/60 bg-card p-1">
+          {drawingTools.map(([mode, label, Icon]) => <Button key={mode} variant="ghost" size="icon" aria-label={label} title={label} aria-pressed={tool === mode} className="size-10 aria-pressed:bg-primary/15 aria-pressed:text-primary md:size-8" onClick={() => setTool(tool === mode ? "cursor" : mode)}><Icon aria-hidden="true" className="size-4" /></Button>)}
+        </div>
+        <CandleChart key={`${selected.id}:${timeframe}:${workspace.generation}:${zoomRevision}`} instrument={selected} timeframe={timeframe} savedView={savedView} controlsRef={controlsRef} onViewChange={saveView} indicators={document.indicators} indicatorRatio={document.rsiPanelRatio} onIndicatorRatioChange={saveIndicatorRatio} exactInitialView={exactInitialView} />
+      </>}
       <aside aria-label="Закреплённые инструменты" className="hidden min-h-0 w-60 shrink-0 flex-col border-l border-input/60 bg-card p-2 md:flex">{watchlist}</aside>
     </div>
   </section>;
