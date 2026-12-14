@@ -238,6 +238,8 @@ struct Journal {
     // A truthful smaller source page keeps one instrument unresolved across
     // turns while another has already joined canonical shared history.
     history_page_limits:std::collections::BTreeMap<i64,usize>,
+    cold_arrival: Option<(i64, Option<std::time::Instant>)>,
+    full_pages: usize,
 }
 impl Journal {
     fn repair(&mut self,open:i64) {
@@ -260,6 +262,10 @@ async fn candles(State(state): State<Market>, Query(query): Query<CandleQuery>) 
     state.reads.lock().unwrap().push(query.instrument_id);
     let mut journal=state.journal.lock().unwrap();
     if journal.history_error {return Err(axum::http::StatusCode::GATEWAY_TIMEOUT);}
+    if query.instrument_id >= 4 && let Some((close, None)) = journal.cold_arrival {
+        journal.available_through = Some(close);
+        journal.cold_arrival = Some((close, Some(std::time::Instant::now())));
+    }
     let start=query.from_unix.max(state.now-3*86400).max(journal.starts.get(&query.instrument_id).copied().unwrap_or(0));
     let end=query.to_unix.min(journal.ends.get(&query.instrument_id).copied().unwrap_or(journal.available_through.unwrap_or(state.now)));
     let limit=query.limit.unwrap_or(256).min(journal.history_page_limits.get(&query.instrument_id).copied().unwrap_or(usize::MAX));
@@ -270,6 +276,7 @@ async fn candles(State(state): State<Market>, Query(query): Query<CandleQuery>) 
         candles.pop();
     }
     let next = more.then(|| candles.last().unwrap()["openTimeUnix"].as_i64().unwrap());
+    if candles.len() == 5000 { journal.full_pages += 1; }
     // The legacy page is an earlier snapshot; mutate canonical history before
     // its post-read guard response to reproduce a warmup epoch race exactly.
     if let Some(open)=journal.repair_during_history.take() {journal.repair(open);}
@@ -1575,6 +1582,71 @@ async fn replacement_preserves_a_waiting_sibling_and_does_not_publish_its_warmup
     assert_eq!(sqlx::query_scalar::<_,i64>("select adaptive_generation_id from live_setups where adaptive_slot_id=$1 and extract(epoch from close_time)::bigint=$2").bind(f.slot).bind(f.now+60).fetch_one(&f.db.pool).await.unwrap(),candidate);
     assert_eq!(f.runtime.retained_history_epochs(),1);
     f.close().await;
+}
+
+pub async fn live_during_cold(acquire: setups_worker::live::TryLiveExtra) {
+    let now = chrono::Utc::now().timestamp().div_euclid(60)*60;
+    let scope: Vec<_> = (4..12).map(|id| format!("EXTRA{id}USDT")).collect();
+    let names: Vec<_> = scope.iter().map(String::as_str).collect();
+    let mut baseline = None;
+    for parallel in [false, true, true, false] {
+        let db = Database::new("busy_live").await.unwrap();
+        configure(&db.pool).await;
+        let (hot,cold):(i64,i64) = sqlx::query_as("select min(id),max(id) from continuous_slots").fetch_one(&db.pool).await.unwrap();
+        let (spec,result) = scoped_profile(now, &["BTCUSDT"]);
+        activate(&db.pool,hot,&spec,&result).await;
+        let market = Market::new(now - 6*86400);
+        market.journal.lock().unwrap().available_through = Some(now);
+        let routes = Router::new().route("/v1/collection-targets", get(|| async {
+            Json(json!({"onlyMissingSupported":true,"nextAfterInstrumentId":null,
+                "targets":(1..12).map(|id|json!({"instrumentId":id,"enabled":true})).collect::<Vec<_>>()}))
+        }));
+        let (url,server) = spawn_market_with_routes(market.clone(), routes).await;
+        let client = setups_mdclient::MarketDataClient::new(url,"fixture");
+        let mut runtime = AdaptiveLiveRuntime::new(AdaptiveRuntimeLimits::default());
+        if parallel { runtime = runtime.with_extra_workers(acquire); }
+        let stopped = AtomicBool::new(false);
+        runtime.tick_at(&db.pool,&client,&stopped,now+5).await.unwrap();
+        assert_eq!(continuous::get_adaptive_checkpoint(&db.pool,hot,"bybit/linear/BTCUSDT").await.unwrap().unwrap().state["nextOpenUnix"],now);
+        let (mut spec,mut result) = scoped_profile(now,&names);
+        let mut long = params();
+        if let AlgorithmParams::Spike(p) = &mut long { p.baseline_long_days = 8; }
+        spec["algorithmParams"] = json!(long);
+        result["best"]["params"] = json!(long);
+        activate(&db.pool,cold,&spec,&result).await;
+        sqlx::query("update continuous_generations set live_initialization=jsonb_set(live_initialization,'{detectorFromOpenUnix}',to_jsonb($2::bigint)) where id=(select active_generation_id from continuous_slots where id=$1)")
+            .bind(cold).bind(now-8*86400-3600).execute(&db.pool).await.unwrap();
+        market.journal.lock().unwrap().cold_arrival = Some((now+60,None));
+        let start = std::time::Instant::now();
+        let scan = async {
+            runtime.tick_at(&db.pool,&client,&stopped,now+5).await.unwrap();
+            for _ in 0..12 {
+                runtime.tick_at(&db.pool,&client,&stopped,now+65).await.unwrap();
+                let n:i64 = sqlx::query_scalar("select count(*) from adaptive_live_checkpoints where slot_id=$1 and (state->>'nextOpenUnix')::bigint=$2").bind(cold).bind(now+60).fetch_one(&db.pool).await.unwrap();
+                if n == 8 { return start.elapsed().as_millis(); }
+            }
+            panic!("cold cohort did not advance");
+        };
+        let reader = db.pool.clone();
+        let observed_market = market.clone();
+        let observe = tokio::spawn(async move {
+            loop {
+                if sqlx::query_scalar::<_,bool>("select exists(select 1 from live_setups where adaptive_slot_id=$1 and close_time=to_timestamp($2))").bind(hot).bind((now+60) as f64).fetch_one(&reader).await.unwrap() {
+                    return observed_market.journal.lock().unwrap().cold_arrival.unwrap().1.unwrap().elapsed().as_millis();
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        });
+        let (total,lag) = tokio::time::timeout(std::time::Duration::from_secs(40),async { tokio::join!(scan,observe) }).await.unwrap();
+        let lag = lag.unwrap();
+        let full = market.journal.lock().unwrap().full_pages;
+        assert_eq!(full,16);
+        let signals:Vec<Value> = sqlx::query_scalar("select jsonb_build_array(symbol,close_time,close_price,recommendation) from live_setups where close_time=to_timestamp($1) order by symbol").bind((now+60) as f64).fetch_all(&db.pool).await.unwrap();
+        assert_eq!(signals.len(),9);
+        assert_eq!(&signals,baseline.get_or_insert_with(||signals.clone()));
+        eprintln!("BUSY_PROBE parallel={parallel} full={full} pairs={} total_ms={total} lag_ms={lag}",runtime.warm_pairs());
+        server.abort();let _=server.await;db.close().await;
+    }
 }
 
 pub async fn compare_cold(acquire: setups_worker::live::TryLiveExtra) {
