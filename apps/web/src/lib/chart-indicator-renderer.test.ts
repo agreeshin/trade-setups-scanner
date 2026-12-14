@@ -90,7 +90,9 @@ describe("bounded indicator Canvas primitives", () => {
     response.instances[0]!.imbalanceSegments = [crossing, { ...crossing, id: "left", startAt: 50_000, endAt: 58_000 }, { ...crossing, id: "above", lower: "160", upper: "170" }, { ...crossing, id: "right", startAt: 73_000, endAt: 74_000 }];
     layer.update([setting], response);
     const primitive = f.actualCandles.primitives.find((item) => item instanceof ChartImbalancePrimitive)!;
+    const projectPrice = vi.spyOn(f.actualCandles, "priceToCoordinate");
     const first = canvasTarget(); primitive.draw(first.target);
+    expect(projectPrice).toHaveBeenCalledTimes(4); // Only the two time-overlapping zones need vertical projection.
     expect(first.context.clip).toHaveBeenCalledOnce(); expect(first.context.rect.mock.calls).toEqual([[0, 0, 400, 200], [-10, -20, 420, 260]]);
     expect(first.context.fillRect.mock.calls).toEqual([[-10, -20, 420, 260]]);
     expect(primitive.hitTest(399, 199)).not.toBeNull(); expect(primitive.hitTest(401, 199)).toBeNull(); expect(primitive.hitTest(10, -1)).toBeNull();

@@ -29,12 +29,14 @@ interface RayGeometry extends RenderRay { left: number; right: number; y: number
 interface RenderDivergence { id: string; zone: IndicatorDivergence; style: ChartIndicator["presentation"] }
 interface DivergenceGeometry extends RenderDivergence { left: number; right: number }
 interface RenderImbalance { id: string; segment: IndicatorImbalanceSegment; style: ImbalanceStyle }
-interface ImbalanceGeometry extends RenderImbalance { left: number; right: number; top: number; bottom: number }
+interface ImbalancePaint { fill: string; stroke: string; width: number; dash: number[] }
+interface PreparedImbalance extends RenderImbalance { paint: ImbalancePaint }
+interface ImbalanceGeometry extends PreparedImbalance { left: number; right: number; top: number; bottom: number }
 
 /** Server-owned segment rectangles, one bounded primitive/cache for all timeframes and instances.
  * Clip the original border, not a viewport-sized surrogate (which invents edges while panning). */
 export class ChartImbalancePrimitive implements ISeriesPrimitive, IPrimitivePaneRenderer {
-  private segments: RenderImbalance[] = [];
+  private segments: PreparedImbalance[] = [];
   private geometry: ImbalanceGeometry[] | undefined;
   private requestUpdate: (() => void) | undefined;
   private readonly views = [{ renderer: () => this }];
@@ -43,7 +45,23 @@ export class ChartImbalancePrimitive implements ISeriesPrimitive, IPrimitivePane
   detached(): void { this.requestUpdate = undefined; this.segments = []; this.geometry = undefined; }
   paneViews() { return this.views; }
   updateAllViews(): void { this.geometry = undefined; }
-  setSegments(segments: RenderImbalance[]): void { this.segments = segments; this.geometry = undefined; this.requestUpdate?.(); }
+  setSegments(segments: RenderImbalance[]): void {
+    const paints = new Map<ImbalanceStyle, Map<number, ImbalancePaint>>();
+    this.segments = segments.map((entry) => {
+      const { style, segment } = entry;
+      const width = style.widths[segment.timeframe];
+      let widths = paints.get(style);
+      if (!widths) { widths = new Map(); paints.set(style, widths); }
+      let paint = widths.get(width);
+      if (!paint) {
+        paint = { fill: withOpacity(style.fillColor, style.fillOpacity), stroke: withOpacity(style.borderColor, style.borderOpacity),
+          width, dash: indicatorLineDash({ lineStyle: style.lineStyle, width }) };
+        widths.set(width, paint);
+      }
+      return { ...entry, paint };
+    });
+    this.geometry = undefined; this.requestUpdate?.();
+  }
   private coordinates(): ImbalanceGeometry[] {
     if (this.geometry) return this.geometry;
     this.geometry = [];
@@ -51,9 +69,12 @@ export class ChartImbalancePrimitive implements ISeriesPrimitive, IPrimitivePane
     const x = indicatorCoordinateTransform(this.chart, domain.from, this.timeframe); if (!x) return this.geometry;
     const width = this.chart.timeScale().width(); const height = this.chart.panes()[0]!.getHeight();
     for (const entry of this.segments) {
-      const left = x.at(entry.segment.startAt); const right = entry.segment.endAt === null ? width : x.at(entry.segment.endAt);
+      const right = entry.segment.endAt === null ? width : x.at(entry.segment.endAt);
+      if (right <= 0) continue;
+      const left = x.at(entry.segment.startAt);
+      if (right <= left || left >= width) continue;
       const top = this.candles.priceToCoordinate(Number(entry.segment.upper)); const bottom = this.candles.priceToCoordinate(Number(entry.segment.lower));
-      if (top === null || bottom === null || right <= left || right <= 0 || left >= width || bottom <= 0 || top >= height || bottom <= top) continue;
+      if (top === null || bottom === null || bottom <= 0 || top >= height || bottom <= top) continue;
       this.geometry.push({ ...entry, left, right, top, bottom });
     }
     return this.geometry;
@@ -61,12 +82,14 @@ export class ChartImbalancePrimitive implements ISeriesPrimitive, IPrimitivePane
   draw(target: Parameters<IPrimitivePaneRenderer["draw"]>[0]): void {
     target.useMediaCoordinateSpace(({ context, mediaSize }) => {
       context.save(); context.beginPath(); context.rect(0, 0, mediaSize.width, mediaSize.height); context.clip();
+      let previous: ImbalancePaint | undefined;
       for (const item of this.coordinates()) {
-        const width = item.style.widths[item.segment.timeframe];
-        context.fillStyle = withOpacity(item.style.fillColor, item.style.fillOpacity);
+        if (previous !== item.paint) {
+          previous = item.paint;
+          context.fillStyle = previous.fill; context.strokeStyle = previous.stroke;
+          context.lineWidth = previous.width; context.setLineDash(previous.dash);
+        }
         context.fillRect(item.left, item.top, item.right - item.left, item.bottom - item.top);
-        context.strokeStyle = withOpacity(item.style.borderColor, item.style.borderOpacity); context.lineWidth = width;
-        context.setLineDash(indicatorLineDash({ lineStyle: item.style.lineStyle, width }));
         context.beginPath(); context.rect(item.left, item.top, item.right - item.left, item.bottom - item.top); context.stroke();
       }
       context.restore();
