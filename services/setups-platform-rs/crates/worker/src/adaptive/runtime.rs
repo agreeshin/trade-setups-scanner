@@ -666,10 +666,12 @@ impl AdaptiveLiveRuntime {
         trace.enter("cold_history");
         let mut completed=BTreeSet::new();
         let mut cold=self.cold_plans(&active,target,&completed);
+        let serving_live = active.iter().any(|plan| self.state.is_current(&plan.epoch, target-1800));
         let started=Instant::now();
         let mut pages=0;
         let mut cold_progress=false;
         while !cold.is_empty() && pages<self.state.limits.warmup_pages_per_turn && started.elapsed()<WARMUP_TIME_SLICE && !stopped.load(Ordering::SeqCst) {
+            let wave_started = Instant::now();
             self.check_supervision()?;
             let count=IO_CONCURRENCY.min(self.state.limits.warmup_pages_per_turn-pages).min(cold.len());
             let mut reads=tokio::task::JoinSet::new();
@@ -756,6 +758,11 @@ impl AdaptiveLiveRuntime {
             self.adopt_ready_staging(pool,target).await?;
             cold=self.cold_plans(&active,target,&completed);
             tokio::task::yield_now().await;
+            // A started wave must drain. Leave time for the next hot poll instead
+            // of admitting another wave unlikely to fit the remaining slice.
+            if serving_live && wave_started.elapsed() >= WARMUP_TIME_SLICE.saturating_sub(started.elapsed()) {
+                break;
+            }
         }
         trace.enter("waiting_join");
         self.check_supervision()?;
