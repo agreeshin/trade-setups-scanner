@@ -270,6 +270,22 @@ async fn pivot_uses_one_minute_source_and_retains_active_left_edge_without_futur
 }
 
 #[tokio::test]
+async fn long_aggregate_prefix_preserves_rsi_across_chunk_boundary() {
+    let boundary = MAX_INPUTS as i64 * 120;
+    let rows = [(boundary - 240, "10"), (boundary - 120, "12"), (boundary, "11")]
+        .into_iter().map(|(at, price)| aggregate(at, at + 120, "2m", price)).collect();
+    let f = fixture(vec![candle(0, "1", "1")], rows, 0).await;
+    let query = body("2m", boundary, boundary + 120, boundary + 120, vec![rsi("r"), divergence()]);
+    let (status, result) = request(&f, query.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert_eq!(result["manifests"][0]["canonicalStart"], boundary - 240);
+    assert_eq!(result["instances"][0]["values"][0]["value"], "66.66666667");
+    assert_eq!(result["instances"][1]["zones"], json!([]));
+    f.source.aggregate_changed.store(true, Ordering::SeqCst);
+    assert_eq!(request(&f, query).await.0, StatusCode::CONFLICT);
+}
+
+#[tokio::test]
 async fn aggregate_pages_pin_range_snapshot_cutoff_and_skip_only_leading_missing_buckets() {
     let rows = [(300, "10"), (600, "12"), (900, "11"), (1500, "14")]
         .iter()
