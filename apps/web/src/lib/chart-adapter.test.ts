@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ChartAdapter, type ChartAdapterOptions, type ChartStatus } from "./chart-adapter";
 import { MAX_CACHED_BUCKETS, bucketDistance, shiftBucket, type ChartBar, type ChartTimeframe } from "./chart-api";
-import { logicalToView, timeAtLogical, viewToLogical, type ChartView } from "./chart-navigation";
+import { logicalToView, magnifiedView, timeAtLogical, viewToLogical, type ChartView } from "./chart-navigation";
 import { chartIndicatorCatalogFixture, chartIndicatorResponseFixture } from "../../test/chart-indicator-fixture";
 import { createChartIndicator, imbalanceSegmentKey, parseIndicatorCatalog, type ChartIndicator, type IndicatorComputation, type IndicatorId, type IndicatorResponse, type IndicatorScope } from "./chart-indicators";
 import type { ChartLiveCandle, ChartLiveEvent, ChartLiveTransport } from "./chart-live";
@@ -617,7 +617,7 @@ describe("one-shot drawing and zoom tools", () => {
 describe("bounded chart adapter scheduling", () => {
   it("loads authenticated latest once and inserts real whitespace, not fake candles", async () => {
     await tick(0);
-    expect(reads).toHaveLength(1); expect(reads[0]!.url).toBe("/v1/chart/bars?instrumentId=7&timeframe=1m");
+    expect(reads).toHaveLength(1); expect(reads[0]!.url).toBe("/v1/chart/bars?instrumentId=7&timeframe=1m&limit=133");
     expect(reads[0]!.init?.credentials).toBe("same-origin");
     expect(new Headers(reads[0]!.init?.headers).get("x-platform-request")).toBe("1");
     expect(engine.candles.data()).toHaveLength(4); expect(engine.candles.data()[2]).toEqual({ time: 60_120 });
@@ -700,6 +700,77 @@ function indicatorTransport(post?: (body: { scope: IndicatorScope; instances: In
   return requests;
 }
 describe("indicators share the committed navigation plan but not candle failures", () => {
+  it("retries a changed candle page and metadata anchor without exposing a manual retry", async () => {
+    let attempts = 0;
+    const conflict = () => Promise.resolve(new Response(JSON.stringify({ error: "chart_source_changed" }), { status: 409 }));
+    historical = () => attempts++ ? Promise.resolve(json(initial)) : conflict();
+    const initialView = { from: 60_000, to: 60_240, priceRange: null };
+    remount({ initialView }); await tick(300); expect(attempts).toBe(2);
+    let anchors = 0;
+    const requests = indicatorTransport(undefined, () => anchors++ ? Promise.resolve(new Response(JSON.stringify({ bars: [], from: 60_540, to: 60_600, latestAnchor: { closeAt: 60_600 } }))) : conflict());
+    adapter.setIndicators([indicatorSetting("pivot-high-ray")]); await tick(300);
+    expect(anchors).toBe(2); expect(requests).toHaveLength(1);
+    expect(reports.mock.calls.some(([s]) => s.kind === "error" || s.indicators?.kind === "error")).toBe(false);
+  });
+  it("caps a wide hourly magnifier at one screen, preserves both anchors and loads only the uncovered edge", async () => {
+    engine.resize(360);
+    const time = 3_600_023;
+    const view = magnifiedView({ from: 0, to: 7_200_000, priceRange: { min: 20, max: 40 } }, "1h", "1m", time, 55, adapter.screenCapacity)!;
+    expect(view.to - view.from).toBe(60 * 60);
+    expect((view.from + view.to - 60) / 2).toBe(time);
+    remount({ initialView: view }); await tick(1000);
+    expect(engine.candles.priceScale().getVisibleRange()).toEqual({ from: 45, to: 65 });
+    expect(reads).toHaveLength(1);
+    const first = queryRange(reads[0]!.url);
+    expect(first.to - first.from).toBe(61 * 60);
+    engine.move({ from: 5, to: 65 }); await tick(1000);
+    expect(reads.map((read) => queryRange(read.url))).toEqual([first, { from: first.to, to: first.to + 300 }]);
+  });
+  it("bounds both RSI horizons to the visible close, but keeps full raw history for geometry", async () => {
+    const requests = indicatorTransport((body) => {
+      if (body.instances[0]!.definitionId.startsWith("rsi") && body.scope.asOf > 60_240) return Promise.resolve(new Response(JSON.stringify({ error: "indicator_resource_limit" }), { status: 422 }));
+      return Promise.resolve(new Response(JSON.stringify(chartIndicatorResponseFixture(body.scope, body.instances))));
+    });
+    remount({ initialView: { from: 60_000, to: 60_240, priceRange: null } });
+    adapter.setIndicators([indicatorSetting("rsi-wilder"), indicatorSetting("rsi-divergence"), indicatorSetting("pivot-high-ray"), indicatorSetting("imbalance")]); await tick(0);
+    expect(Object.fromEntries(requests.map(({ instances, scope }) => [instances[0]!.definitionId, scope.asOf]))).toEqual({ "rsi-wilder": 60_240, "rsi-divergence": 60_240, "pivot-high-ray": 60_600, imbalance: 60_600 });
+    expect(reports.mock.calls.at(-1)![0].indicators?.kind).toBe("ready");
+  });
+  it("publishes a fast layer while a slow one is pending and retries only a changed source", async () => {
+    let finish!: (response: Response) => void; let attempts = 0;
+    const requests = indicatorTransport((body) => {
+      if (body.instances[0]!.definitionId === "pivot-high-ray" && !attempts++) return new Promise((resolve) => { finish = resolve; });
+      return Promise.resolve(new Response(JSON.stringify(chartIndicatorResponseFixture(body.scope, body.instances))));
+    });
+    adapter.setIndicators([indicatorSetting("pivot-high-ray"), indicatorSetting("rsi-wilder")]); await tick(0);
+    expect(layer.update.mock.calls.at(-1)![1]!.instances.map((v) => v.instance.definitionId)).toEqual(["rsi-wilder"]);
+    finish(new Response(JSON.stringify({ error: "chart_source_changed" }), { status: 409 })); await tick(299);
+    expect(requests).toHaveLength(2); await tick(1);
+    expect(requests).toHaveLength(3); expect(requests[2]!.instances[0]!.definitionId).toBe("pivot-high-ray");
+    expect(layer.update.mock.calls.at(-1)![1]!.instances).toHaveLength(2);
+    expect(reports.mock.calls.some(([s]) => s.indicators?.kind === "error")).toBe(false);
+  });
+  it("discards mixed manifests even on the first cold fill and retries the whole affected window", async () => {
+    let calls = 0;
+    const requests = indicatorTransport((body) => {
+      const response = chartIndicatorResponseFixture(body.scope, body.instances);
+      response.instances[0]!.sourceManifestId = ++calls === 1 ? "old" : "new";
+      return Promise.resolve(new Response(JSON.stringify(response)));
+    });
+    remount({ initialView: { from: 60_000, to: 126_000, priceRange: null } });
+    adapter.setIndicators([indicatorSetting("imbalance")]); await tick(0);
+    expect(layer.update.mock.calls.at(-1)![1]!.instances).toHaveLength(0);
+    await tick(300); expect(requests).toHaveLength(4);
+    expect(requests[2]!.scope).toEqual(requests[0]!.scope);
+    expect(layer.update.mock.calls.at(-1)![1]!.instances[0]!.sourceManifestId).toBe("new");
+  });
+  it("caps history retries and cancels pending backoff on hide", async () => {
+    const requests = indicatorTransport(() => Promise.resolve(new Response(JSON.stringify({ error: "chart_source_changed" }), { status: 409 })));
+    adapter.setIndicators([indicatorSetting("imbalance")]); await tick(10_000);
+    expect(requests).toHaveLength(4); expect(reports.mock.calls.some(([s]) => s.indicators?.kind === "error")).toBe(false);
+    adapter.setIndicators([indicatorSetting("pivot-high-ray")]); await tick(0); adapter.setActive(false); await tick(5000);
+    expect(requests).toHaveLength(5); expect(vi.getTimerCount()).toBe(0);
+  });
   it("merges imbalance fragments across pages without overwriting shared zone IDs or repeating computation for presentation-only changes", async () => {
     const requests = indicatorTransport((body) => {
       const response = chartIndicatorResponseFixture(body.scope, body.instances);

@@ -9,7 +9,7 @@ import {
 } from "./chart-api";
 import { effectiveTimezone, formatUnix, subscribeInterfaceSettings } from "./datetime-format";
 import { randomRequestId } from "./utils";
-import { centeredPriceRange, chartRequestRange, logicalToView, timeAtLogical, viewToLogical, zoomLogicalRange, type ChartPriceRange, type ChartView } from "./chart-navigation";
+import { centeredPriceRange, chartRequestRange, logicalToView, screenBuckets, timeAtLogical, viewToLogical, zoomLogicalRange, type ChartPriceRange, type ChartView } from "./chart-navigation";
 import { ChartIndicatorRenderer } from "./chart-indicator-renderer";
 import { MAX_CHART_INDICATORS, MAX_INDICATOR_ITEMS, computationKey, imbalanceSegmentKey, indicatorName, qualityLabel, requestChartIndicators, type ChartIndicator, type IndicatorResponse, type IndicatorStatus } from "./chart-indicators";
 import { ChartLiveClient, MAX_LIVE_CANDLES, type ChartLiveCandle, type ChartLiveStatus, type ChartLiveTransport } from "./chart-live";
@@ -19,6 +19,18 @@ import { ChartDrawingsPrimitive } from "./chart-drawings";
 import { defaultDrawingStyle, type ChartDrawing, type ChartDrawingDefaults, type ChartDrawingKind, type ChartViewport } from "./chart-workspace";
 
 export type { ChartView } from "./chart-navigation";
+function historyChanged(error: unknown): boolean {
+  return error instanceof Error && (error.message === "chart_source_changed" || error.message.endsWith("HTTP 409 · chart_source_changed."));
+}
+
+function historyBackoff(attempt: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve) => {
+    const done = () => { clearTimeout(timer); signal.removeEventListener("abort", done); resolve(); };
+    const timer = setTimeout(done, 300 * 2 ** attempt);
+    signal.addEventListener("abort", done, { once: true });
+  });
+}
+
 export type ChartTool = "cursor" | "zoom" | "erase" | ChartDrawing["kind"];
 export interface ChartAdapterOptions {
   initialView?: ChartView;
@@ -98,6 +110,7 @@ export class ChartAdapter {
   private indicators: readonly ChartIndicator[] = [];
   private indicatorResponse: IndicatorResponse | undefined;
   private indicatorCoverage = new Map<string, ChartRange[]>();
+  private indicatorHorizons = new Map<string, number>();
   private indicatorStatus: IndicatorStatus = { kind: "idle" };
   private indicatorController: AbortController | undefined;
   private indicatorRenderer: ChartIndicatorRenderer | undefined;
@@ -243,7 +256,8 @@ export class ChartAdapter {
     this.schedule(0);
   }
   retry(): void { this.failure = undefined; this.schedule(0); }
-  retryIndicators(): void { this.indicatorCoverage.clear(); this.indicatorStatus = { kind: "idle" }; this.schedule(0); }
+  get screenCapacity(): number { return screenBuckets(this.chart.timeScale().width() || this.host.clientWidth); }
+  retryIndicators(): void { this.indicatorController?.abort(); this.indicatorCoverage.clear(); this.indicatorStatus = { kind: "idle" }; this.schedule(0); }
   retryLive(): void { this.stopLive(); this.ensureLive(); }
   setIndicators(indicators: readonly ChartIndicator[]): void {
     if (this.disposed) return;
@@ -252,6 +266,7 @@ export class ChartAdapter {
     const changed = key(indicators) !== key(this.indicators);
     this.indicators = [...indicators];
     for (const key of this.indicatorCoverage.keys()) if (!indicators.some((item) => computationKey(item.computation) === key)) this.indicatorCoverage.delete(key);
+    for (const key of this.indicatorHorizons.keys()) if (!indicators.some((item) => computationKey(item.computation) === key)) this.indicatorHorizons.delete(key);
     this.savedCausesRenderer?.setIndicators(indicators);
     // Deleted/reconfigured instances release their retained output; hidden instances may reuse it.
     if (this.indicatorResponse) this.indicatorResponse = { ...this.indicatorResponse, instances: this.indicatorResponse.instances.filter((entry) => indicators.some((item) => computationKey(item.computation) === computationKey(entry.instance))) };
@@ -292,7 +307,7 @@ export class ChartAdapter {
     if (this.savedPositionRenderer) { this.candles.detachPrimitive(this.savedPositionRenderer); this.savedPositionRenderer = undefined; }
     if (this.savedCausesRenderer) { this.candles.detachPrimitive(this.savedCausesRenderer); this.savedCausesRenderer = undefined; }
     this.candles.detachPrimitive(this.drawingsRenderer);
-    this.indicatorRenderer?.dispose(); this.indicatorRenderer = undefined; this.indicatorResponse = undefined; this.indicatorCoverage.clear(); this.indicators = [];
+    this.indicatorRenderer?.dispose(); this.indicatorRenderer = undefined; this.indicatorResponse = undefined; this.indicatorCoverage.clear(); this.indicatorHorizons.clear(); this.indicators = [];
     this.chart.remove(); this.bars.clear(); this.covered = []; this.coverages = []; this.tooltip.textContent = "";
   }
   private canLoad(): boolean { return this.active && !this.disposed && !document.hidden; }
@@ -542,13 +557,13 @@ export class ChartAdapter {
     if (this.selectedDrawingId !== null) this.selectDrawing(null);
     const region = this.indicatorRenderer?.region(event.clientY);
     if (region === "blocked-resize" || (this.overPriceAxis(event) && region && region !== "price" && region !== "resize")) { event.preventDefault(); event.stopPropagation(); return; }
-    this.indicatorController?.abort();
     if (region === "resize") {
       this.dragging = true; this.indicatorResize = true; this.pointerId = event.pointerId;
       this.wheelPending = false; this.clearTimer(); this.indicatorRenderer?.beginResize(); return;
     }
     this.gestureView = this.view ? { ...this.view } : undefined;
     this.priceGesture = this.overPriceAxis(event);
+    if (!this.priceGesture) this.indicatorController?.abort();
     if (this.options.exactInitialView && !this.priceGesture) this.exactRangeLocked = false;
     this.dragging = true; this.wheelPending = false; this.clearTimer();
     this.pointerId = event.pointerId;
@@ -664,6 +679,7 @@ export class ChartAdapter {
     // Exact contexts own their current UTC range across passive engine layout callbacks. A real
     // field/axis gesture unlocks native navigation; resize/reactivation lock the resulting view, not the initial one.
     if (this.options.exactInitialView && this.exactRangeLocked && wanted) { this.restoreView(); return; }
+    this.indicatorController?.abort();
     this.view = logicalToView(range, this.domain.from, this.timeframe);
     this.schedule();
   };
@@ -681,8 +697,8 @@ export class ChartAdapter {
     const controller = new AbortController(); this.controller = controller;
     try {
       if (!this.initialized && !this.view) {
-        const page = await getChartBars(this.instrumentId, this.timeframe, undefined, controller.signal);
-        if (controller.signal.aborted || !this.canLoad()) return;
+        const page = await this.readBars(this.timeframe, undefined, controller.signal, this.screenCapacity);
+        if (!page || controller.signal.aborted || !this.canLoad()) return;
         this.latestCloseAt = page.latestCloseAt;
         this.initialized = true;
         this.emptyReason = page.coverage.status === "no_closed_bucket" ? "Для этого таймфрейма ещё нет закрытой свечи." : page.coverage.status === "no_saved_history" ? "У инструмента нет сохранённой истории." : undefined;
@@ -690,6 +706,10 @@ export class ChartAdapter {
         if (page.range) {
           this.covered = [page.range]; this.target = page.range;
           this.applyBars(page.bars, page.range, true); this.notifyView();
+          if (this.view) {
+            const visible = chartRequestRange(this.view, this.timeframe);
+            if (visible) this.target = { from: Math.max(page.range.from, visible.from), to: Math.min(page.range.to, visible.to) };
+          }
         }
       } else if (!this.initialized) {
         // A restored UTC window is the first target: never fetch latest and then jump back.
@@ -704,15 +724,15 @@ export class ChartAdapter {
         if (!missing) break;
         const pageSize = this.timeframe === "1M" ? 50 : CHART_PAGE_BUCKETS;
         const page = { from: missing.from, to: Math.min(missing.to, shiftBucket(missing.from, this.timeframe, pageSize)) };
-        const result = await getChartBars(this.instrumentId, this.timeframe, page, controller.signal);
-        if (controller.signal.aborted || !this.canLoad()) return;
+        const result = await this.readBars(this.timeframe, page, controller.signal);
+        if (!result || controller.signal.aborted || !this.canLoad()) return;
         if (result.range?.from !== page.from || result.range.to !== page.to) throw new Error("Сервер не подтвердил полное запрошенное окно графика.");
         this.covered = mergeChartRanges([...this.covered, result.range]);
         this.coverages.push({ range: result.range, coverage: result.coverage });
         this.applyBars(result.bars, result.range, false); this.emit();
       }
       this.ensureLive();
-      if (this.target && !missingChartRanges(this.target, this.covered).length && !this.dragging && !this.wheelPending && this.canLoad() && !controller.signal.aborted) await this.loadIndicators(controller.signal);
+      if (!this.loadAgain && this.target && !missingChartRanges(this.target, this.covered).length && !this.dragging && !this.wheelPending && this.canLoad() && !controller.signal.aborted) void this.loadIndicators(controller.signal);
     } catch (error) {
       if (!controller.signal.aborted) this.failure = error instanceof Error ? error.message : "Не удалось загрузить график.";
     } finally {
@@ -722,20 +742,33 @@ export class ChartAdapter {
       if ((this.loadAgain || controller.signal.aborted) && this.canLoad() && !this.dragging && !this.wheelPending && !this.failure) this.schedule(0);
     }
   }
+  private async readBars(timeframe: ChartTimeframe, range: ChartRange | undefined, signal: AbortSignal, limit?: number) {
+    const target = this.target;
+    for (let attempt = 0; ; attempt++) {
+      try { return await getChartBars(this.instrumentId, timeframe, range, signal, limit); }
+      catch (error) {
+        if (!historyChanged(error)) throw error;
+        if (signal.aborted || attempt >= 3) return;
+        await historyBackoff(attempt, signal);
+        if (signal.aborted || !this.canLoad() || this.dragging || this.wheelPending || this.target !== target) return;
+      }
+    }
+  }
   private async loadIndicators(parentSignal: AbortSignal): Promise<void> {
     const requested = this.indicators.filter((item) => item.visible).map((item) => item.computation);
     if (!requested.length || !this.target) { this.indicatorStatus = { kind: "idle" }; return; }
     const target = { ...this.target };
     const controller = new AbortController(); this.indicatorController?.abort(); this.indicatorController = controller;
     const signal = AbortSignal.any([controller.signal, parentSignal]);
-    const current = () => this.indicatorController === controller && !signal.aborted && this.canLoad() && !this.dragging && !this.wheelPending;
+    const current = () => this.indicatorController === controller && !signal.aborted && this.canLoad() && !this.wheelPending;
     try {
       if (this.latestCloseAt === undefined) {
         this.indicatorStatus = { kind: "loading" }; this.emit();
         // Historical views have no latestAnchor. Read one saved raw close as metadata only:
         // never apply its bars or move the viewport, and never manufacture a wall-clock tail.
-        const latest = await getChartBars(this.instrumentId, "1m", undefined, signal, 1);
+        const latest = await this.readBars("1m", undefined, signal, 1);
         if (!current()) return;
+        if (!latest) { this.indicatorStatus = { kind: "idle" }; return; }
         if (latest.latestCloseAt === undefined) throw new Error("Нет подтверждённого горизонта сохранённых минут для индикаторов.");
         this.latestCloseAt = latest.latestCloseAt;
       }
@@ -747,27 +780,38 @@ export class ChartAdapter {
       const missing = requested.filter((instance) => missingChartRanges(target, this.indicatorCoverage.get(computationKey(instance)) ?? []).length);
       const errors: string[] = [];
       if (missing.length) { this.indicatorStatus = { kind: "loading" }; this.emit(); }
-      // Independent requests: an unavailable pivot must not discard a ready RSI.
-      for (const instance of missing.sort((a, b) => Number(a.definitionId === "pivot-high-ray") - Number(b.definitionId === "pivot-high-ray"))) {
-        try {
-          const key = computationKey(instance);
-          const previous = this.indicatorCoverage.get(key) ?? [];
-          const windows = missingChartRanges(target, previous);
-          for (const window of windows) for (let from = window.from; from < window.to;) {
+      const publish = () => {
+        this.indicatorResponse = { scope, instances: [...results] };
+        this.renderIndicators(this.indicatorResponse);
+      };
+      const loadLayer = async (instance: typeof requested[number]): Promise<void> => {
+        const key = computationKey(instance);
+        const local = instance.definitionId === "rsi-wilder" || instance.definitionId === "rsi-divergence";
+        // Keep the canonical warmup on the server. Only the right edge is bounded;
+        // rays and imbalances still need confirmations beyond the visible window.
+        const asOf = local ? Math.min(scope.asOf, target.to) : scope.asOf;
+        // asOf participates in the manifest hash. Keep the old display until the
+        // first new page arrives, but never combine pages across different horizons.
+        const replacing = this.indicatorHorizons.get(key) !== asOf && results.some((value) => computationKey(value.instance) === key && value.sourceManifestId);
+        const previous = replacing ? [] : this.indicatorCoverage.get(key) ?? [];
+        const windows = missingChartRanges(target, previous);
+        for (const window of windows) for (let from = window.from; from < window.to;) {
           const to = Math.min(window.to, shiftBucket(from, this.timeframe, this.timeframe === "1M" ? 50 : 1000));
-          const response = await requestChartIndicators({ ...scope, from, to }, [instance], signal);
+          const response = await requestChartIndicators({ ...scope, asOf, from, to }, [instance], signal);
           if (!current()) return;
           const entry = response.instances[0]!;
           const index = results.findIndex((value) => computationKey(value.instance) === key);
           const old = results[index];
-          if (old && old.sourceManifestId === entry.sourceManifestId) {
+          if (old && replacing && from === target.from) {
+            this.indicatorCoverage.delete(key);
+          } else if (old && old.sourceManifestId === entry.sourceManifestId) {
             const domain = this.domain ?? target;
-          if (instance.definitionId === "rsi-wilder") {
+            if (instance.definitionId === "rsi-wilder") {
               entry.values = [...old.values.filter((point) => point.openAt < from || point.openAt >= to), ...entry.values].filter((point) => point.openAt >= domain.from && point.openAt < domain.to).sort((a, b) => a.openAt - b.openAt);
-          } else if (instance.definitionId === "rsi-divergence") {
-            entry.zones = [...new Map([...(old.zones ?? []), ...(entry.zones ?? [])].map((zone) => [zone.id, zone])).values()]
-              .filter((zone) => zone.throughAt >= domain.from && zone.startAt < domain.to);
-            if (entry.zones.length > 32768) throw new Error("Слишком много объектов индикатора для текущего окна.");
+            } else if (instance.definitionId === "rsi-divergence") {
+              entry.zones = [...new Map([...(old.zones ?? []), ...(entry.zones ?? [])].map((zone) => [zone.id, zone])).values()]
+                .filter((zone) => zone.throughAt >= domain.from && zone.startAt < domain.to);
+              if (entry.zones.length > MAX_INDICATOR_ITEMS) throw new Error("Слишком много объектов индикатора для текущего окна.");
             } else if (instance.definitionId === "imbalance") {
               entry.imbalanceSegments = [...new Map([...(old.imbalanceSegments ?? []), ...(entry.imbalanceSegments ?? [])].map((segment) => [imbalanceSegmentKey(segment), segment])).values()]
                 .filter((segment) => segment.startAt < domain.to && (segment.endAt === null || segment.endAt > domain.from));
@@ -776,34 +820,48 @@ export class ChartAdapter {
               entry.objects = [...new Map([...old.objects, ...entry.objects].map((ray) => [ray.id, ray])).values()].filter((ray) => ray.anchorAt < domain.to && (ray.endedAt === null || ray.endedAt > domain.from));
               if (entry.objects.length > 32768) throw new Error("Слишком много объектов индикатора для текущего окна.");
             }
-          } else if (old) {
-            this.indicatorCoverage.delete(key);
-            if (previous.length) {
-              results.splice(index, 1);
-              this.indicatorResponse = { scope, instances: [...results] };
-              this.renderIndicators(this.indicatorResponse);
-              throw new Error("История индикатора изменилась. Повторите расчёт.");
-            }
-          }
+          } else if (old) throw new Error("chart_source_changed");
+          this.indicatorHorizons.set(key, asOf);
           if (index < 0) results.push(entry); else results[index] = entry;
           const domain = this.domain ?? target;
           this.indicatorCoverage.set(key, mergeChartRanges([...(this.indicatorCoverage.get(key) ?? []), { from, to }]).map((range) => ({ from: Math.max(domain.from, range.from), to: Math.min(domain.to, range.to) })).filter((range) => range.from < range.to));
-          this.indicatorResponse = { scope, instances: [...results] };
-          this.renderIndicators(this.indicatorResponse);
+          publish();
           from = to;
-          }
-        } catch (error) {
-          if (!current()) return;
-          errors.push(`${indicatorName(instance.definitionId)}: ${error instanceof Error ? error.message : "Не удалось прочитать индикатор."}`);
         }
-      }
+      };
+      // The server shares four permits with candles. Publish each page immediately,
+      // reserving at least one permit for navigation rather than awaiting a batch.
+      let waiting = false;
+      const worker = async () => {
+        while (current()) {
+          const instance = missing.shift(); if (!instance) return;
+          const key = computationKey(instance);
+          for (let attempt = 0; current(); attempt++) {
+            try { await loadLayer(instance); break; }
+            catch (error) {
+              if (!current()) return;
+              if (!historyChanged(error)) {
+                errors.push(`${indicatorName(instance.definitionId)}: ${error instanceof Error ? error.message : "Не удалось прочитать индикатор."}`);
+                break;
+              }
+              this.indicatorCoverage.delete(key);
+              const index = results.findIndex((value) => computationKey(value.instance) === key);
+              if (index >= 0) { results.splice(index, 1); publish(); }
+              if (attempt >= 3) { waiting = true; break; }
+              await historyBackoff(attempt, signal);
+            }
+          }
+        }
+      };
+      await Promise.all(Array.from({ length: Math.min(3, missing.length) }, worker));
+      if (!current()) return;
       const summaries = results.filter((entry) => requested.some((instance) => computationKey(entry.instance) === computationKey(instance))).map((entry) => `${indicatorName(entry.instance.definitionId)}: ${qualityLabel(entry.quality)}`);
-      this.indicatorStatus = errors.length ? { kind: "error", error: errors.join(" · "), summaries } : { kind: "ready", summaries };
+      this.indicatorStatus = errors.length ? { kind: "error", error: errors.join(" · "), summaries } : { kind: waiting ? "idle" : "ready", summaries };
     } catch (error) {
       if (current()) {
         this.indicatorStatus = { kind: "error", error: error instanceof Error ? error.message : "Не удалось прочитать индикаторы." };
       }
-    } finally { if (this.indicatorController === controller) this.indicatorController = undefined; }
+    } finally { if (this.indicatorController === controller) { this.indicatorController = undefined; this.emit(); } }
   }
   private applyBars(incoming: ChartBar[], page: ChartRange, initial: boolean): void {
     const oldDomain = this.domain;
@@ -852,7 +910,7 @@ export class ChartAdapter {
       if (initial) {
         const last = incoming.at(-1);
         const right = last ? bucketDistance(from, last.openAt, this.timeframe) + 4 : candleData.length - 1;
-        this.view = logicalToView({ from: Math.max(0, right - 199), to: right }, from, this.timeframe);
+        this.view = logicalToView({ from: Math.max(0, right - this.screenCapacity + 1), to: right }, from, this.timeframe);
       }
       if (this.view) this.chart.timeScale().setVisibleLogicalRange(viewToLogical(this.view, from, this.timeframe));
       this.restorePrice();

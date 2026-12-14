@@ -238,8 +238,6 @@ pub async fn prepare(
     // canonical history can already exceed the original per-chunk budget.
     let raw_count = ((end - from) / 60) as usize;
     if timeframe == "1m" && raw_count > 2_000_000 { return Err(limit()); }
-    let buckets = if timeframe == "1m" { Vec::new() } else { intervals(timeframe, from, end)? };
-    if timeframe != "1m" { budget.reserve(buckets.len())?; }
     let (chunks, source_token, digest) = if timeframe == "1m" {
         if raw_count <= 16_384 {
             budget.reserve(raw_count)?;
@@ -296,8 +294,25 @@ pub async fn prepare(
             (inputs, token.clone(), hex(digest.finalize()))
         }
     } else {
-        let (rows, token, digest) = aggregate::read(state, scope, timeframe, from, end, budget).await?;
-        (vec![Arc::new((rows, digest.clone()))], token, digest)
+        // Keep one aggregate snapshot across chunks. Months always fit in one
+        // chunk under MAX_RANGE; all other periods have constant duration.
+        let span = (bounds(timeframe, from)?.1 - from) * (RAW_CHUNK / 60);
+        let mut start = from;
+        let mut snapshot = None;
+        let mut chunks = Vec::new();
+        let mut digest = Sha256::new();
+        while start < end {
+            let stop = end.min(start + span);
+            let mut chunk_budget = Budget::default();
+            let limits = if start == from { &mut *budget } else { &mut chunk_budget };
+            let (rows, token, hash) = aggregate::read(state, scope, timeframe, start, stop, limits, snapshot).await?;
+            snapshot = Some(token);
+            digest.update(hash.as_bytes());
+            chunks.push(Arc::new((rows, hash)));
+            start = stop;
+        }
+        let hash = if chunks.len() == 1 { chunks[0].1.clone() } else { hex(digest.finalize()) };
+        (chunks, snapshot.ok_or_else(unavailable)?, hash)
     };
     let start = chunks.iter().flat_map(|chunk| chunk.0.iter())
         .position(Option::is_some)
@@ -308,7 +323,8 @@ pub async fn prepare(
     }
     let input_count = chunks.iter().map(|chunk| chunk.0.len()).sum::<usize>() - start;
     let missing_buckets = chunks.iter().flat_map(|chunk| chunk.0.iter()).skip(start).filter(|row| row.is_none()).count();
-    let canonical_start = if timeframe == "1m" { from } else { buckets[start].0 };
+    let canonical_start = chunks.iter().flat_map(|chunk| chunk.0.iter()).nth(start)
+        .and_then(Option::as_ref).ok_or_else(unavailable)?.bar.open_at;
     let mut manifest = Manifest {
         id: String::new(),
         instrument_id: scope.instrument_id,

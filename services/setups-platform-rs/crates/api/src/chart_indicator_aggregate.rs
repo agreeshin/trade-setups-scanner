@@ -65,11 +65,13 @@ pub async fn read(
     from: i64,
     end: i64,
     budget: &mut Budget,
+    snapshot: Option<TailReadToken>,
 ) -> Result<(Vec<Option<SourceBar>>, TailReadToken, String), ChartError> {
     let buckets = intervals(timeframe, from, end)?;
+    budget.reserve(buckets.len())?;
     let mut rows = vec![None; buckets.len()];
     let mut digest = Sha256::new();
-    let mut token = None;
+    let mut token = snapshot;
     let mut after = None;
     let mut previous = from - 1;
     loop {

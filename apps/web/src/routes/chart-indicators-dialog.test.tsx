@@ -66,6 +66,10 @@ it("applies and persists independent imbalance source periods, fractional thresh
   await user.clear(within(first).getByLabelText("Минимальная ширина, %")); await user.type(within(first).getByLabelText("Минимальная ширина, %"), "0.125");
   await user.click(within(first).getByText("Медвежьи открытые", { selector: "summary" }));
   const bearish = within(first).getByRole("group", { name: "Медвежьи открытые" });
+  const visibility = within(first).getAllByLabelText("Показывать на графике");
+  expect(visibility).toHaveLength(4);
+  for (const control of visibility) expect(control).toBeChecked();
+  await user.click(within(bearish).getByLabelText("Показывать на графике"));
   await user.clear(within(bearish).getByLabelText("Цвет границы")); await user.type(within(bearish).getByLabelText("Цвет границы"), "#abc");
   await user.clear(within(bearish).getByLabelText("Цвет заливки")); await user.type(within(bearish).getByLabelText("Цвет заливки"), "#123456");
   await user.clear(within(bearish).getByLabelText("Непрозрачность заливки, %")); await user.type(within(bearish).getByLabelText("Непрозрачность заливки, %"), "37");
@@ -75,6 +79,7 @@ it("applies and persists independent imbalance source periods, fractional thresh
   await user.click(within(first).getByRole("button", { name: "Применить Имбаланс 1" }));
   const applied = settings()[0]!;
   expect(applied.computation.params).toEqual({ timeframes: ["15m", "1h", "4h", "1w"], minWidthPercent: 0.125 });
+  expect(applied.presentation.imbalanceStyles).toMatchObject({ bearishOpen: { visible: false }, bullishOpen: { visible: true }, bearishFilled: { visible: true }, bullishFilled: { visible: true } });
   expect(applied.presentation.imbalanceStyles!.bearishOpen).toMatchObject({ borderColor: "#abc", fillColor: "#123456", fillOpacity: 37, borderOpacity: 60, lineStyle: "solid", widths: { "15m": 5, "1w": 4 } });
   expect(applied.presentation.imbalanceStyles!.bearishFilled).toMatchObject({ fillColor: "#eab308", lineStyle: "dotted", widths: { "15m": 1 } });
   await user.click(within(first).getByRole("button", { name: "Скрыть Имбаланс 1" }));

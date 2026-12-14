@@ -8,7 +8,7 @@ export const IMBALANCE_TIMEFRAMES = ["15m", "30m", "1h", "2h", "4h", "1d", "1w"]
 export type ImbalanceTimeframe = typeof IMBALANCE_TIMEFRAMES[number];
 export const IMBALANCE_STYLE_KEYS = ["bearishOpen", "bullishOpen", "bearishFilled", "bullishFilled"] as const;
 export type ImbalanceStyleKey = typeof IMBALANCE_STYLE_KEYS[number];
-export interface ImbalanceStyle { borderColor: string; fillColor: string; borderOpacity: number; fillOpacity: number; lineStyle: IndicatorLineStyle; widths: Record<ImbalanceTimeframe, number> }
+export interface ImbalanceStyle { visible?: boolean; borderColor: string; fillColor: string; borderOpacity: number; fillOpacity: number; lineStyle: IndicatorLineStyle; widths: Record<ImbalanceTimeframe, number> }
 export type ImbalanceStyles = Record<ImbalanceStyleKey, ImbalanceStyle>;
 export const TRIANGLE_TIMEFRAMES = CHART_TIMEFRAMES;
 export const TRIANGLE_BOOLEAN_KEYS = ["bullish", "bearish", "bullishAscending", "bullishDescending", "bullishSymmetrical", "bearishAscending", "bearishDescending", "bearishSymmetrical", "requirePole", "requireVolumeFade", "requireVolumeSpike"] as const;
@@ -86,14 +86,15 @@ export const indicatorName = (id: IndicatorId): string => id === "pivot-high-ray
 export const validImbalanceTimeframes = (value: unknown): value is ImbalanceTimeframe[] => Array.isArray(value) && value.length > 0 && value.length <= IMBALANCE_TIMEFRAMES.length
   && new Set(value).size === value.length && value.every((tf: unknown) => IMBALANCE_TIMEFRAMES.includes(tf as ImbalanceTimeframe));
 export function defaultImbalanceStyles(): ImbalanceStyles {
-  const style = (color: string, filled: boolean): ImbalanceStyle => ({ borderColor: color, fillColor: color, borderOpacity: filled ? 50 : 60, fillOpacity: filled ? 10 : 15,
+  const style = (color: string, filled: boolean): ImbalanceStyle => ({ visible: true, borderColor: color, fillColor: color, borderOpacity: filled ? 50 : 60, fillOpacity: filled ? 10 : 15,
     lineStyle: filled ? "dotted" : "dashed", widths: { "15m": 1, "30m": 1, "1h": 2, "2h": 2, "4h": 3, "1d": 3, "1w": 4 } });
   return { bearishOpen: style("#ef4444", false), bullishOpen: style("#22c55e", false), bearishFilled: style("#eab308", true), bullishFilled: style("#38bdf8", true) };
 }
 export function validImbalanceStyles(value: unknown): value is ImbalanceStyles {
   return record(value) && Object.keys(value).length === 4 && IMBALANCE_STYLE_KEYS.every((key) => {
     const style = value[key];
-    return record(style) && Object.keys(style).length === 6 && typeof style.borderColor === "string" && indicatorColor(style.borderColor)
+    return record(style) && Object.keys(style).length === ("visible" in style ? 7 : 6)
+      && (!("visible" in style) || typeof style.visible === "boolean") && typeof style.borderColor === "string" && indicatorColor(style.borderColor)
       && typeof style.fillColor === "string" && indicatorColor(style.fillColor) && integer(style.borderOpacity, 0, 100) && integer(style.fillOpacity, 0, 100)
       && ["solid", "dashed", "dotted"].includes(String(style.lineStyle)) && record(style.widths) && Object.keys(style.widths).length === IMBALANCE_TIMEFRAMES.length
       && IMBALANCE_TIMEFRAMES.every((tf) => record(style.widths) && integer(style.widths[tf], 1, 5));

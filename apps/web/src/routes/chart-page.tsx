@@ -171,7 +171,7 @@ function WorkspaceChartPage() {
     const adapter = controlsRef.current;
     if (!adapter || !instrumentId || workspace.kind !== "ready") return;
     adapter.setTools(active ? tool : "cursor", drawings ?? [], (time, price, viewport) => {
-      const view = magnifiedView(viewport, timeframe, zoomTimeframe, time, price);
+      const view = magnifiedView(viewport, timeframe, zoomTimeframe, time, price, adapter.screenCapacity);
       if (!view) return;
       saveView(instrumentId, zoomTimeframe, view);
       // Initial viewport is consumed only on mount, even when the target TF is unchanged.

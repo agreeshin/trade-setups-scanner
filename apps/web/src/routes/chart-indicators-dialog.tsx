@@ -28,6 +28,7 @@ function ImbalanceSettings({ indicator, definition, name, onChange }: { indicato
     const text = (name: string) => { const value = data.get(name); return typeof value === "string" ? value.trim() : ""; };
     const timeframes = data.getAll("timeframes"); const minWidthPercent = Number(data.get("minWidthPercent"));
     const nextStyles = Object.fromEntries(IMBALANCE_STYLE_KEYS.map((key) => [key, {
+      visible: data.has(`${key}.visible`),
       borderColor: text(`${key}.borderColor`), fillColor: text(`${key}.fillColor`),
       borderOpacity: Number(data.get(`${key}.borderOpacity`)), fillOpacity: Number(data.get(`${key}.fillOpacity`)), lineStyle: data.get(`${key}.lineStyle`),
       widths: Object.fromEntries(IMBALANCE_TIMEFRAMES.map((tf) => [tf, Number(data.get(`${key}.width.${tf}`))])),
@@ -42,6 +43,7 @@ function ImbalanceSettings({ indicator, definition, name, onChange }: { indicato
     <fieldset className="flex flex-wrap gap-3"><legend className="mb-1 text-xs font-medium">{indicatorParameterLabel("imbalance", "timeframes")}</legend>{IMBALANCE_TIMEFRAMES.map((tf) => <label key={tf} className="flex items-center gap-1.5 text-xs"><Checkbox name="timeframes" value={tf} defaultChecked={computation.params.timeframes.includes(tf)} />{tf}</label>)}</fieldset>
     <Field label={indicatorParameterLabel("imbalance", "minWidthPercent")} hint="От исходной зоны; к остаткам повторно не применяется">{(control) => <Input {...control} name="minWidthPercent" type="number" required min={0} step="any" defaultValue={computation.params.minWidthPercent} />}</Field>
     {IMBALANCE_STYLE_KEYS.map((key) => <details key={key} className="rounded border border-input p-2"><summary className="cursor-pointer text-xs font-semibold">{imbalanceStyleLabels[key]}</summary><div role="group" aria-label={imbalanceStyleLabels[key]} className="mt-3 grid grid-cols-2 gap-3">
+      <label className="col-span-2 flex items-center gap-1.5 text-xs"><Checkbox name={`${key}.visible`} defaultChecked={styles[key].visible !== false} />Показывать на графике</label>
       {([ ["borderColor", "Цвет границы"], ["fillColor", "Цвет заливки"] ] as const).map(([field, label]) => <Field key={field} label={label}>{(control) => <ColorPicker {...control} name={`${key}.${field}`} required maxLength={7} pattern="#[0-9a-fA-F]{3}([0-9a-fA-F]{3})?" defaultValue={styles[key][field]} />}</Field>)}
       {([ ["borderOpacity", "Непрозрачность границы, %"], ["fillOpacity", "Непрозрачность заливки, %"] ] as const).map(([field, label]) => <Field key={field} label={label}>{(control) => <Input {...control} name={`${key}.${field}`} type="number" required min={0} max={100} step={1} defaultValue={styles[key][field]} />}</Field>)}
       <Field label="Тип границы">{(control) => <Select {...control} name={`${key}.lineStyle`} defaultValue={styles[key].lineStyle}><option value="solid">Сплошная</option><option value="dashed">Штриховая</option><option value="dotted">Пунктирная</option></Select>}</Field>

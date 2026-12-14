@@ -100,7 +100,7 @@ describe("bounded indicator Canvas primitives", () => {
     const { target, context } = canvasTarget();
     const paints: unknown[] = []; context.stroke.mockImplementation(() => { paints.push([context.fillStyle, context.strokeStyle, context.lineWidth]); });
     primitive.draw(target);
-    expect(context.fillRect.mock.calls).toEqual([[8, 60, 392, 20], [8, 80, 4, 20], [12, 110, 388, 10], [10, 140, 20, 20]]);
+    expect(context.fillRect.mock.calls).toEqual([[-352, 60, 752, 20], [-352, 80, 364, 20], [-1428, 110, 1828, 10], [-60470, 140, 60500, 20]]);
     expect(context.setLineDash.mock.calls).toEqual([[[8, 6]], [[2, 4]], [[12, 9]], [[5, 10]]]);
     expect(paints).toEqual([["rgba(68, 85, 102, 0.37)", "rgba(17, 34, 51, 0.83)", 2], ["rgba(234, 179, 8, 0.1)", "rgba(234, 179, 8, 0.5)", 2],
       ["rgba(34, 197, 94, 0.15)", "rgba(34, 197, 94, 0.6)", 3], ["rgba(56, 189, 248, 0.1)", "rgba(56, 189, 248, 0.5)", 5]]);
@@ -109,6 +109,13 @@ describe("bounded indicator Canvas primitives", () => {
     expect(primitive.hitTest(13, 90)).toBeNull(); expect(primitive.hitTest(399, 100)).toBeNull();
     expect(layer.tooltip(60_000, openId)).toContain("Имбаланс 1h · медвежий · 110–120");
     expect(layer.tooltip(60_000, filledId)).toContain("перекрыт");
+    styles.bearishOpen.visible = false; styles.bullishFilled.visible = false;
+    delete styles.bearishFilled.visible;
+    layer.update([setting], response);
+    const filtered = canvasTarget(); primitive.draw(filtered.target);
+    expect(filtered.context.fillRect.mock.calls).toEqual([context.fillRect.mock.calls[1], context.fillRect.mock.calls[2]]);
+    expect(primitive.hitTest(399, 70)).toBeNull(); expect(primitive.describe(openId)).toBeUndefined();
+    expect(primitive.hitTest(10, 90)?.externalId).toBe(filledId);
     expect(f.actualCandles.setData).not.toHaveBeenCalled(); expect(f.actualChart.addSeries).not.toHaveBeenCalled();
     layer.dispose(); expect(f.actualCandles.primitives).toHaveLength(0);
   });
@@ -116,11 +123,13 @@ describe("bounded indicator Canvas primitives", () => {
     const f = fixture(); const layer = new ChartIndicatorRenderer(f.chart, f.candles, "5m", () => scope, 0.25, vi.fn(), f.volumes);
     const setting = config("imbalance", "imbalance-1");
     const response = chartIndicatorResponseFixture({ ...scope, asOf: 80_000 }, [imbalanceComputation]);
-    const crossing = { id: "cross", timeframe: "1h" as const, direction: "bearish" as const, lower: "30", upper: "160", originalLower: "30", originalUpper: "160", startAt: 59_400, endAt: 72_000 };
-    response.instances[0]!.imbalanceSegments = [crossing, { ...crossing, id: "left", startAt: 50_000, endAt: 58_000 }, { ...crossing, id: "above", lower: "160", upper: "170" }, { ...crossing, id: "right", startAt: 73_000, endAt: 74_000 }];
+    const crossing = { id: "cross", timeframe: "15m" as const, direction: "bearish" as const, lower: "30", upper: "160", originalLower: "30", originalUpper: "160", startAt: 62_100, endAt: 72_000 };
+    response.instances[0]!.imbalanceSegments = [crossing, { ...crossing, id: "left", startAt: 50_000, endAt: 58_000 }, { ...crossing, id: "above", lower: "160", upper: "170" }, { ...crossing, id: "right", startAt: 76_000, endAt: 77_000 }];
     layer.update([setting], response);
     const primitive = f.actualCandles.primitives.find((item) => item instanceof ChartImbalancePrimitive)!;
+    const projectPrice = vi.spyOn(f.actualCandles, "priceToCoordinate");
     const first = canvasTarget(); primitive.draw(first.target);
+    expect(projectPrice).toHaveBeenCalledTimes(4); // Only the two time-overlapping zones need vertical projection.
     expect(first.context.clip).toHaveBeenCalledOnce(); expect(first.context.rect.mock.calls).toEqual([[0, 0, 400, 200], [-10, -20, 420, 260]]);
     expect(first.context.fillRect.mock.calls).toEqual([[-10, -20, 420, 260]]);
     expect(primitive.hitTest(399, 199)).not.toBeNull(); expect(primitive.hitTest(401, 199)).toBeNull(); expect(primitive.hitTest(10, -1)).toBeNull();

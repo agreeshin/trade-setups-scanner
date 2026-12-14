@@ -22,13 +22,18 @@ export function logicalToView(range: ChartRange, origin: number, timeframe: Char
   return { from: timeAtLogical(range.from, origin, timeframe), to: timeAtLogical(range.to + 1, origin, timeframe) };
 }
 
-/** Preserve visible bar count and price span. Center the inclusive engine range, not the API window. */
-export function magnifiedView(view: ChartView, source: ChartTimeframe, target: ChartTimeframe, time: number, price: number): ChartView | undefined {
+/** Use the chart's default six-pixel spacing for a fresh screen, not the cache capacity. */
+export function screenBuckets(width: number): number {
+  return Math.max(2, Math.min(1000, Math.floor(width / 6)));
+}
+
+/** Preserve price span and center the inclusive engine range, not the API window. */
+export function magnifiedView(view: ChartView, source: ChartTimeframe, target: ChartTimeframe, time: number, price: number, capacity = Infinity): ChartView | undefined {
   if (!view.priceRange || !Number.isFinite(time) || !Number.isFinite(price)) return;
   const visible = viewToLogical(view, bucketAt(view.from, source), source);
   const origin = bucketAt(time, target);
   const center = logicalAtTime(time, origin, target);
-  const radius = Math.min(Math.max(0.5, (visible.to - visible.from) / 2),
+  const radius = Math.min(Math.max(0.5, (visible.to - visible.from) / 2), (capacity - 1) / 2,
     center - logicalAtTime(0, origin, target), logicalAtTime(4_102_444_800, origin, target) - 1 - center);
   if (!Number.isFinite(radius) || radius < 0.5) return;
   const range = logicalToView({ from: center - radius, to: center + radius }, origin, target);
