@@ -1104,6 +1104,12 @@ async fn compute(
         } else {
             candles(job, index, &client, matches[0].id, read_from, job.cutoff).await?
         };
+        // Input is already resident. Reserve the replay copy, OHLC and output scratch.
+        let scratch = MAX_INPUT_BYTES + input.len() * std::mem::size_of::<OhlcCandle>()
+            + 2 * MAX_INSTRUMENT_OUTPUT;
+        let (lease, admission_ms) = observe_stage(job, index, "compute_admission",
+            crate::resources::ComputeBudget::process().acquire_packet(1, scratch as u64, 0),
+        ).await;
         let bars = ohlc(&input)?;
         present_minutes += input
             .iter()
@@ -1186,6 +1192,7 @@ async fn compute(
         )
         .await;
         let rows = evaluation_result?;
+        drop(bars);
         let emitted = json!(exported);
         let quality = json!(quality);
         if serde_json::to_vec(&emitted)
@@ -1198,6 +1205,7 @@ async fn compute(
         {
             return Err("study_actual_output_budget_exceeded");
         }
+        drop(lease);
         let (append_result, append_ms) = observe_stage(
             job,
             index,
@@ -1235,7 +1243,7 @@ async fn compute(
         };
         total_timings += timings;
         eprintln!(
-            "study_actual event=instrument_timing study_id={} revision={} instrument_index={index} candles={} pages={} retries={} read_ms={} max_page_ms={} replay_ms={} evaluate_ms={} append_ms={} progress_ms={progress_ms}",
+            "study_actual event=instrument_timing study_id={} revision={} instrument_index={index} candles={} pages={} retries={} read_ms={} max_page_ms={} admission_ms={admission_ms} replay_ms={} evaluate_ms={} append_ms={} progress_ms={progress_ms}",
             job.study,
             job.revision,
             input.len(),

@@ -798,6 +798,76 @@ fn canonical(value: &Value, id: i64) {
         }
     }
 }
+#[tokio::test]
+#[ignore = "requires isolated local TEST_DATABASE_URL; run alone with two CPUs"]
+async fn actual_releases_compute_before_blocked_append() {
+    isolated(|pool| async move {
+        let start = chrono::Utc::now().timestamp().div_euclid(60)*60-600;
+        let id = seed(&pool, start).await;
+        let (app, state, market, server) = fixture(&pool, start).await;
+        let budget = setups_api::resources::ComputeBudget::process();
+        let cpus = std::thread::available_parallelism().unwrap().get();
+        let held = budget.try_acquire(cpus, 0, 0).unwrap();
+        let slots = held.threads();
+        let (status, _) = http(&app,"POST",&format!("/v1/optimization-studies/{id}/actual/refresh")).await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        let mut barrier = pool.begin().await.unwrap();
+        sqlx::query("lock table replay_runs in share mode").execute(&mut *barrier).await.unwrap();
+        let runtime = start_actual_runtime(state, 1).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while market.calls.load(Ordering::SeqCst) == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.expect("market read must not need a compute slot");
+        drop(held);
+        tokio::time::timeout(Duration::from_secs(4), async {
+            while !sqlx::query_scalar::<_, bool>("select exists(select 1 from pg_locks where database=(select oid from pg_database where datname=current_database()) and relation='replay_runs'::regclass and mode='RowExclusiveLock' and not granted)")
+                .fetch_one(&pool).await.unwrap() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.expect("append did not reach replay_runs");
+        let available = budget.try_acquire(cpus, 0, 0).unwrap();
+        assert_eq!(available.threads(), slots);
+        drop(available);
+        barrier.rollback().await.unwrap();
+        wait(&pool, id, "completed").await;
+        runtime.stop().await;
+        market.stop.cancel();
+        server.abort();
+    }).await;
+}
+
+#[tokio::test]
+#[ignore = "requires isolated local TEST_DATABASE_URL; run alone with two CPUs"]
+async fn actual_shutdown_cancels_compute_wait() {
+    isolated(|pool| async move {
+        let start = chrono::Utc::now().timestamp().div_euclid(60)*60-600;
+        let id = seed(&pool, start).await;
+        let (app, state, market, server) = fixture(&pool, start).await;
+        let budget = setups_api::resources::ComputeBudget::process();
+        let cpus = std::thread::available_parallelism().unwrap().get();
+        let held = budget.try_acquire(cpus, 0, 0).unwrap();
+        let (status, _) = http(&app,"POST",&format!("/v1/optimization-studies/{id}/actual/refresh")).await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        let runtime = start_actual_runtime(state, 1).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while market.calls.load(Ordering::SeqCst) == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.unwrap();
+        // Keep the budget occupied beyond a full admission turn after the market read.
+        assert!(tokio::time::timeout(Duration::from_millis(500), wait(&pool, id, "completed")).await.is_err());
+        assert_eq!(db::get(&pool, "admin", id).await.unwrap().unwrap()["status"], "running");
+        tokio::time::timeout(Duration::from_secs(2), runtime.stop()).await.unwrap();
+        let failed = wait(&pool, id, "failed").await;
+        assert_eq!(failed["error"]["code"], "study_actual_interrupted_by_shutdown");
+        drop(held);
+        assert!(budget.try_acquire(1, 0, 0).is_some());
+        market.stop.cancel();
+        server.abort();
+    }).await;
+}
+
 async fn wait(pool: &PgPool, id: i64, status: &str) -> Value {
     tokio::time::timeout(Duration::from_secs(15), async {
         loop {
