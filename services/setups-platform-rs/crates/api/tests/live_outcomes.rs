@@ -168,6 +168,11 @@ async fn app(
     tokio::task::JoinHandle<()>,
     Arc<SessionAuth>,
 ) {
+    app_with_lane(pool, Arc::new(tokio::sync::Semaphore::new(1))).await
+}
+
+async fn app_with_lane(pool: PgPool, forecast_cpu: Arc<tokio::sync::Semaphore>)
+    -> (Router, Arc<Market>, tokio::task::JoinHandle<()>, Arc<SessionAuth>) {
     let market = Arc::new(Market::default());
     let server = Router::new().route("/v1/instruments", get(|State(market): State<Arc<Market>>| async move {
         market.calls.fetch_add(1, Ordering::SeqCst);
@@ -183,7 +188,7 @@ async fn app(
         market_url: url.clone(),
         market_key: "fixture".into(),
         reader: AnalyticsCandleReader::new(&url, "fixture"),
-        forecast_cpu: Arc::new(tokio::sync::Semaphore::new(1)),
+        forecast_cpu,
         outcome_compute: Arc::new(tokio::sync::Semaphore::new(1)),
     });
     let feed = Arc::new(ReplayState {
@@ -483,6 +488,51 @@ async fn postgres_feed_gate_filter_preserves_unknown_outcomes_counts_search_and_
         assert_eq!(market.calls.load(Ordering::SeqCst), 0, "feed filtering cannot recalculate outcomes");
         server.abort(); let _ = server.await;
     }).await;
+}
+
+#[tokio::test]
+#[ignore = "requires isolated TEST_DATABASE_URL ending _test with CREATEDB; run alone"]
+async fn outcome_http_under_compute_pressure() {
+    for (occupied, busy) in [(false, false), (true, false), (true, true)] {
+        isolated(move |pool| async move {
+            let slot = profile(&pool, "admin").await;
+            let id = setup(&pool, slot, RAW).await;
+            let lane = Arc::new(tokio::sync::Semaphore::new(1));
+            let (app, market, server, _) = app_with_lane(pool.clone(), lane.clone()).await;
+            *market.candles.lock().unwrap() = vec![bar(ENTRY, "101", "99"), bar(ENTRY+60, "107", "79")];
+            let budget = setups_api::resources::ComputeBudget::process();
+            let cpus = std::thread::available_parallelism().unwrap().get();
+            let slots = budget.try_acquire(cpus, 0, 0).unwrap().threads();
+            let held = occupied.then(|| budget.try_acquire(cpus, 0, 0).unwrap());
+            let interactive = busy.then(|| lane.try_acquire().unwrap());
+            let uri = format!("/v1/setups/analytics?algorithmId=price_volume_spike&fromUnix={RAW}&toUnix={}", RAW+3600);
+            let start = std::time::Instant::now();
+            let (status, body) = request(&app, "POST", &uri, json!({})).await;
+            eprintln!("outcome occupied={occupied} busy={busy} status={status} us={}", start.elapsed().as_micros());
+            assert!(market.calls.load(Ordering::SeqCst) >= 2, "expected catalog and fresh candle reads");
+            let saved: Option<Value> = sqlx::query_scalar("select trade_outcome from live_setups where id=$1")
+                .bind(id as i32).fetch_one(&pool).await.unwrap();
+            if busy {
+                assert_eq!(status, StatusCode::CONFLICT);
+                assert_eq!(body["error"], "setups_outcomes_busy");
+                assert!(saved.is_none());
+            } else {
+                assert_eq!(status, StatusCode::OK);
+                assert_eq!(body["totals"], json!({"selected":1,"gatePassed":1,"closed":1,"meanR":-1.0}));
+                let saved = saved.unwrap();
+                for outcome in [&body["setups"][0], &saved] {
+                    assert_eq!(outcome["status"], "sl");
+                    assert_eq!(outcome["closeTimeUnix"], ENTRY+60);
+                    assert_eq!(outcome["closePrice"], 106.0);
+                }
+            }
+            drop((held, interactive));
+            assert_eq!(lane.available_permits(), 1);
+            assert_eq!(budget.try_acquire(cpus, 0, 0).unwrap().threads(), slots);
+            server.abort();
+            let _ = server.await;
+        }).await;
+    }
 }
 
 #[tokio::test]
