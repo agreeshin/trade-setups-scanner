@@ -40,6 +40,12 @@ async fn short_active_sweep_probe() {
     Box::pin(fixture("active_sweep")).await;
 }
 
+#[tokio::test]
+#[ignore = "requires disposable local TEST_DATABASE_URL with CREATEDB"]
+async fn short_active_without_extra_workers() {
+    Box::pin(fixture("active_serial")).await;
+}
+
 struct TimedSource<'a> {
     market: engine::MarketSource<'a>,
     elapsed: std::sync::Mutex<[std::time::Duration; 2]>,
@@ -178,12 +184,18 @@ async fn fixture(case: &str) {
         sqlx::query("update adaptive_profiles set native_activation=$2 where id=$1").bind(slot)
             .bind(json!({"version":1,"epochRevision":1,"admissionCloseUnix":f,"publicationFloorCloseUnix":f})).execute(&pool).await.unwrap();
         super::recovery_tests::referenced_tests::fixture_markers(&pool,old.generation_id).await;
-        if case == "active_sweep" {
-            Box::pin(sweep(&pool, md, old.generation_id, base)).await;
-            // Exercise the real scan policy as well as the stage breakdown above.
-            md.source.append(65);
-            md.waiting_source.append(65);
-            let target = base + 65 * 60;
+        if matches!(case, "active_sweep" | "active_serial") {
+            let minute = if case == "active_sweep" {
+                Box::pin(sweep(&pool, md, old.generation_id, base)).await;
+                65
+            } else {
+                owner.try_extra = Some(|_, _| None);
+                61
+            };
+            assert_eq!(active.live_readiness.len(), 2);
+            md.source.append(minute);
+            md.waiting_source.append(minute);
+            let target = base + minute * 60;
             let start = std::time::Instant::now();
             for turn in 1..=2 {
                 let delay = owner.tick_with_delay(&pool, &pool, &md.client, &stopped, target + 5).await.unwrap();
@@ -191,6 +203,15 @@ async fn fixture(case: &str) {
                     start.elapsed().as_micros(), delay.as_millis());
                 if turn == 1 {
                     assert!(delay.is_zero());
+                    if case == "active_serial" {
+                        let mut cursors = Vec::new();
+                        for ready in &active.live_readiness {
+                            let progress = native_store::load_progress(&pool, old.generation_id, &ready.instrument_key).await.unwrap().unwrap();
+                            cursors.push(progress.head.next_open_unix);
+                        }
+                        cursors.sort_unstable();
+                        assert_eq!(cursors, [target - 60, target]);
+                    }
                     tokio::time::sleep(delay).await;
                 } else { assert_eq!(delay, SCAN_DELAY); }
             }
