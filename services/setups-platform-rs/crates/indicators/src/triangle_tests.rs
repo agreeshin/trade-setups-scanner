@@ -218,6 +218,73 @@ fn pole_direction_filters_and_missing_data() {
     }
 }
 #[test]
+fn retained_capacity_plateaus_with_active_tracking() {
+    use std::mem::size_of;
+
+    let frames = [("1m", 1), ("15m", 15), ("1h", 60)];
+    let p = TriangleParams {
+        timeframes: frames.map(|(tf, _)| tf.to_owned()).to_vec(),
+        min_compression_pct: 20.,
+        ..params()
+    };
+    let mut engine = TriangleEngine::new(p.clone()).unwrap();
+    let mut resumed: Option<TriangleEngine> = None;
+    let mut figures = 0;
+    let mut previous = 0;
+    let mut baseline = None;
+    // Same phase on every TF, 12 minutes into a new 1m pattern.
+    for cycles in [2, 10, 20] {
+        let horizon = cycles * 256 * 60 + 12;
+        let before = figures;
+        for minute in previous + 1..=horizon {
+            for (tf, scale) in frames {
+                if minute % scale != 0 { continue; }
+                let i = minute / scale - 1;
+                let mut b = bar(i % 256, Ascending);
+                b.open_at = i * scale * 60;
+                let out = engine.step(tf, minute * 60, Some(b)).unwrap();
+                figures += out.iter().filter(|t| t.available_at == minute * 60).count();
+                if let Some(other) = &mut resumed {
+                    assert_eq!(out, other.step(tf, minute * 60, Some(b)).unwrap());
+                }
+            }
+        }
+        previous = horizon;
+        assert!(figures > before);
+        let run = &engine.0;
+        let inline = size_of::<TriangleEngine>();
+        let streams = run.streams.capacity() * size_of::<Stream>();
+        let params = run.params.timeframes.capacity() * size_of::<String>()
+            + run.params.timeframes.iter().map(String::capacity).sum::<usize>();
+        let (mut bars, mut pivots, mut tracking) = (0, 0, 0);
+        for s in &run.streams {
+            assert_eq!(s.bars.len(), p.max_bars + p.max_pole_bars);
+            bars += s.bars.capacity() * size_of::<TriangleBar>();
+            pivots += s.pivots.capacity() * size_of::<TriangleTouch>();
+            // Tracking itself is inline in Stream; count only its owned buffers.
+            if let Some(t) = &s.tracking {
+                let f = &t.figure;
+                tracking += f.id.capacity() + f.timeframe.capacity()
+                    + f.touches.capacity() * size_of::<TriangleTouch>();
+            }
+        }
+        assert!(tracking > 0 && run.streams[0].pivots.len() >= 5);
+        let heap = streams + params + bars + pivots + tracking;
+        eprintln!("minutes={horizon} figures={figures} inline={inline} streams={streams} params={params} bars={bars} pivots={pivots} tracking={tracking} heap_capacity={heap}");
+        let fixed = (streams, params, bars, pivots);
+        assert_eq!(*baseline.get_or_insert(fixed), fixed);
+        // Decimal timestamps in IDs may gain digits as the series advances.
+        assert!(tracking <= frames.len() * (5 * size_of::<TriangleTouch>() + 128));
+        if cycles == 10 {
+            let bytes = engine.encode_checkpoint(&identity()).unwrap();
+            resumed = Some(TriangleEngine::from_checkpoint(&bytes, &identity(), &p).unwrap());
+        }
+    }
+    assert_eq!(engine.encode_checkpoint(&identity()).unwrap(),
+        resumed.unwrap().encode_checkpoint(&identity()).unwrap());
+}
+
+#[test]
 fn ordered_tie_break_and_bounded_streams() {
     for order in [["2m", "1m"], ["1m", "2m"]] {
         let mut e = TriangleEngine::new(TriangleParams {
