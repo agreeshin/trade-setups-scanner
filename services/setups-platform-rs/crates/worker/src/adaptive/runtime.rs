@@ -1094,7 +1094,22 @@ mod tests {
     use crate::adaptive::state::tests::{fixture,feed};
     #[test]
     fn cold_pair_budget_fallback_parity_and_failed_sibling() {
-        let f = fixture();
+        check_cold_pair(fixture(), "110");
+    }
+
+    #[test]
+    fn drop_spike_cold_pair_budget_fallback_parity_and_failed_sibling() {
+        let mut f = fixture();
+        f.spec.params = setups_domain::AlgorithmParams::SpikeDrop(setups_domain::SpikeDropParams {
+            baseline_long_days: 1, baseline_short_days: 1, window_minutes: 1,
+            price_drop_pct: "5".into(), volume_multiplier: "2".into(), cooldown_minutes: 1,
+            required_recent_minutes: 0, ..Default::default()
+        });
+        f.spec.fence.algorithm_id = f.spec.params.algorithm_id().into();
+        check_cold_pair(f, "90");
+    }
+
+    fn check_cold_pair(f: crate::adaptive::state::tests::Fixture, signal_close: &str) {
         let mut owner = AdaptiveLiveRuntime::new(f.runtime.limits.clone());
         let mut serial = f.runtime;
         let stopped = AtomicBool::new(false);
@@ -1135,7 +1150,7 @@ mod tests {
         let mut effects = Vec::new();
         for (state, from) in [(&mut serial, 512), (&mut owner.state, 1024)] {
             feed(state, &plan.epoch, &plan.instrument, &f.bars[from..], f.frontier).unwrap();
-            let bar = DetectorBar { open_time_unix: f.frontier, close: "110".into(), quote_turnover: "100".into() };
+            let bar = DetectorBar { open_time_unix: f.frontier, close: signal_close.into(), quote_turnover: "100".into() };
             effects.push(feed(state, &plan.epoch, &plan.instrument, &[bar], f.frontier + 60).unwrap());
         }
         assert!(!effects[0].is_empty());
