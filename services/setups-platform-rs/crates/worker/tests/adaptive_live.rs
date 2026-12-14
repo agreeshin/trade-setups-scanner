@@ -646,6 +646,9 @@ struct LiveFixture {
 }
 impl LiveFixture {
     async fn new(label:&str,original_gap:bool)->Option<Self> {
+        Self::with_routes(label, original_gap, Router::new()).await
+    }
+    async fn with_routes(label:&str,original_gap:bool,routes:Router<Market>)->Option<Self> {
         let db=Database::new(label).await?;configure(&db.pool).await;
         let now=chrono::Utc::now().timestamp().div_euclid(60)*60;
         let (_,initial)=profile(now);
@@ -657,7 +660,7 @@ impl LiveFixture {
         let generation=continuous::active_adaptive_slots(&db.pool,"admin").await.unwrap()[0].generation_id;
         let market=Market::new(now);
         if let Some(gap)=gap {market.journal.lock().unwrap().gaps.insert(gap);}
-        let (url,server)=spawn_market(market.clone()).await;
+        let (url,server)=spawn_market_with_routes(market.clone(), routes).await;
         Some(Self {db,market,runtime:AdaptiveLiveRuntime::new(AdaptiveRuntimeLimits {max_history_bytes:32*1024*1024,
             max_symbols:10,max_profile_bytes:4*1024*1024,..AdaptiveRuntimeLimits::default()}),
             client:setups_mdclient::MarketDataClient::new(url,"fixture"),server,slot,generation,anchor,now})
@@ -727,7 +730,13 @@ async fn fresh_live_cursor_advances_while_replay_saves_a_page() {
 async fn mixed_live_signal_probe() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let path = std::env::var_os("MIXED_LIVE_SOCKET").unwrap();
-    let mut f = LiveFixture::new("mixed_signal", false).await.unwrap();
+    let routes = Router::new().route("/v1/collection-targets", get(|| async {
+        Json(json!({"onlyMissingSupported":true,"nextAfterInstrumentId":null,
+            "targets":(1..8).map(|id|json!({"instrumentId":id,"enabled":true})).collect::<Vec<_>>()}))
+    }));
+    let mut f = LiveFixture::with_routes("mixed_signal", false, routes).await.unwrap();
+    let cold:i64 = sqlx::query_scalar("select max(id) from continuous_slots").fetch_one(&f.db.pool).await.unwrap();
+    assert_ne!(cold, f.slot);
     let stopped = AtomicBool::new(false);
     f.runtime.tick_at(&f.db.pool, &f.client, &stopped, f.now).await.unwrap();
     let (initial, cursor) = f.durable().await;
@@ -735,11 +744,18 @@ async fn mixed_live_signal_probe() {
     let mut stream = tokio::net::UnixStream::connect(path).await.unwrap();
     for i in 1..=10 {
         assert_eq!(stream.read_u8().await.unwrap(), b'L');
+        if i == 3 {
+            let (spec,result) = scoped_profile(f.now, &["EXTRA4USDT","EXTRA5USDT","EXTRA6USDT","EXTRA7USDT"]);
+            f.market.journal.lock().unwrap().history_page_limits.extend((4..8).map(|id|(id,512)));
+            activate(&f.db.pool,cold,&spec,&result).await;
+        }
         let target = f.now + i * 60;
         let start = std::time::Instant::now();
         f.market.journal.lock().unwrap().available_through = Some(target);
         f.runtime.tick_at(&f.db.pool, &f.client, &stopped, target + 5).await.unwrap();
-        let (signals, cursor) = f.durable().await;
+        let cursor = continuous::get_adaptive_checkpoint(&f.db.pool,f.slot,"bybit/linear/BTCUSDT").await.unwrap();
+        let signals:Vec<Value> = sqlx::query_scalar("select recommendation from live_setups where adaptive_slot_id=$1 order by id")
+            .bind(f.slot).fetch_all(&f.db.pool).await.unwrap();
         let elapsed = start.elapsed().as_micros() as u64;
         let cursor = cursor.unwrap();
         assert_eq!(cursor.generation_id, f.generation);
@@ -748,6 +764,12 @@ async fn mixed_live_signal_probe() {
         assert_eq!(signals.last().unwrap()["rawSignalAt"], target);
         stream.write_u64(elapsed).await.unwrap();
     }
+    let caught_up:i64 = sqlx::query_scalar("select count(*) from adaptive_live_checkpoints where slot_id=$1 and (state->>'nextOpenUnix')::bigint=$2")
+        .bind(cold).bind(f.now+600).fetch_one(&f.db.pool).await.unwrap();
+    assert_eq!(caught_up,4);
+    let pages = f.market.reads.lock().unwrap().iter().filter(|&&id| (4..8).contains(&id)).count();
+    assert!(pages >= 24);
+    eprintln!("mixed cold pages={pages} caught_up={caught_up}");
     f.close().await;
 }
 
