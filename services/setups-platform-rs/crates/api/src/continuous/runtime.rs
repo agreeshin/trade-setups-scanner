@@ -1124,8 +1124,27 @@ mod persistence_tests {
             }));
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let url = format!("http://{}/v1/continuous-studies/maintenance", listener.local_addr().unwrap());
+            let trend_url = format!("http://{}/v1/analytics/trend", listener.local_addr().unwrap());
+            let forecast_cpu = Arc::new(tokio::sync::Semaphore::new(1));
+            let app = app.merge(crate::analytics::analytics_router(Arc::new(crate::analytics::AnalyticsState {
+                pool: pool.clone(), auth: Arc::new(crate::auth::SessionAuth::new(&["fixture".into()])),
+                market_url: url.clone(), market_key: "fixture".into(),
+                reader: crate::analytics::AnalyticsCandleReader::new(&url, "fixture"),
+                forecast_cpu: forecast_cpu.clone(), outcome_compute: Arc::new(tokio::sync::Semaphore::new(1)),
+            })));
             let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
             let client = reqwest::Client::builder().timeout(Duration::from_secs(3)).build().unwrap();
+            let points: Vec<_> = (0..90).map(|day| json!({"day":day,"value":day%11-5,"weight":1+day%3})).collect();
+            let trend_body = json!({"trendBendDays":"14","points":points});
+            let trend = async || {
+                let start = std::time::Instant::now();
+                let result: Value = client.post(&trend_url).header("x-api-key", "fixture").json(&trend_body)
+                    .send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+                (result, start.elapsed().as_micros())
+            };
+            let (trend_ref, _) = trend().await;
+            assert_eq!(trend_ref["trend"]["end"]["day"].as_f64(), Some(89.0));
+            let mut trend_us = Vec::new();
             let probe = async |paused: bool| {
                 let start = std::time::Instant::now();
                 let status: Value = client.get(&url).header("x-api-key", "fixture").send().await.unwrap()
@@ -1226,7 +1245,12 @@ mod persistence_tests {
                 tokio::pin!(work);
                 let (a, b, short, played, analyzed) = loop {
                     if api_us.len() >= 1000 { break work.await; }
-                    let pending = probe(false);
+                    let pending = async {
+                        let (response, elapsed) = trend().await;
+                        assert_eq!(response, trend_ref);
+                        trend_us.push(elapsed);
+                        probe(false).await
+                    };
                     tokio::pin!(pending);
                     let (result, (http, sql)) = tokio::select! {
                         biased;
@@ -1289,7 +1313,8 @@ mod persistence_tests {
                 eprintln!("history releases during load={releases} rounds with releases={concurrent}");
                 assert!(concurrent >= 2);
             }
-            for (name, mut samples) in [("http", api_us), ("db", db_us)] {
+            assert_eq!(forecast_cpu.available_permits(), 1);
+            for (name, mut samples) in [("http", api_us), ("db", db_us), ("trend", trend_us)] {
                 samples.sort_unstable();
                 let n = samples.len();
                 assert!(n >= 20, "too few completed probes: {n}");
