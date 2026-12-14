@@ -1,5 +1,5 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import type { Kysely } from "kysely";
+import { sql, type Kysely } from "kysely";
 import { createDb } from "../../src/db/db.js";
 import { createMigrator } from "../../src/db/migrator.js";
 import type { MarketDataDB } from "../../src/db/schema.js";
@@ -159,6 +159,33 @@ describe.skipIf(!TEST_DATABASE_URL)("independent fresh collector", () => {
     await insertCandles(db, id, [candle(0)]);
     const state = await db.selectFrom("instrument_watermarks").where("instrument_id", "=", id).selectAll().executeTakeFirstOrThrow();
     expect(state.latest_open_time).toEqual(minute(9));
+  });
+  it("defers history at 1000 ms behind one blocked fresh write and resumes after commit", async () => {
+    const id = await target();
+    const fresh = make(empty);
+    await fresh.pollOnce(); await fresh.idle();
+    const job = await db.insertInto("backfill_jobs").values({ instrument_id: id, from_ts: minute(9), to_ts: minute(9),
+      status: "queued", requested_by: ["history"] }).returning("id").executeTakeFirstOrThrow();
+    const status = async () => (await db.selectFrom("backfill_jobs").where("id", "=", job.id).select("status").executeTakeFirstOrThrow()).status;
+    const run = () => runBackfillJobOnce({ db, client: client!, canRunHistory: () => fresh.canRunHistory() });
+    await db.transaction().execute(async (tx) => {
+      await tx.selectFrom("instrument_watermarks").where("instrument_id", "=", id).select("instrument_id").forUpdate().executeTakeFirstOrThrow();
+      expect(fresh.enqueue("FRESHUSDT", candle(9))).toBe(true);
+      await expect.poll(async () => (await sql`select 1 from pg_stat_activity where datname = current_database()
+        and pg_backend_pid() = any(pg_blocking_pids(pid))`.execute(tx)).rows.length).toBe(1);
+      expect(fresh.diagnostics()).toMatchObject({ queued: 0, inFlight: 1 });
+      await clock.sleep(999);
+      expect(fresh.canRunHistory()).toBe(true);
+      await clock.sleep(1);
+      expect(fresh.canRunHistory()).toBe(false);
+      expect(await run()).toBe(false);
+      expect(await status()).toBe("queued");
+    });
+    await fresh.idle();
+    expect(fresh.diagnostics()).toMatchObject({ committed: 1, pending: 0, bufferedBytes: 0, retries: 0 });
+    expect(fresh.canRunHistory()).toBe(true);
+    expect(await run()).toBe(true);
+    expect(await status()).toBe("done");
   });
   it("commits a full 819-instrument WS burst in 13 real multi-instrument transactions", async () => {
     const rows = await ensureInstruments(db, { exchangeCode: "bybit", category: "linear" },
