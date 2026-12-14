@@ -1167,6 +1167,45 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "run alone with at least two CPUs and memory telemetry"]
+    fn independent_live_work_reuses_compute_budget_after_error() {
+        use setups_api::resources::ComputeBudget;
+        let budget = ComputeBudget::process();
+        let owner = AdaptiveLiveRuntime::new(AdaptiveRuntimeLimits::default())
+            .with_extra_workers(|n, bytes| ComputeBudget::process().try_live_extra(n, bytes));
+        let cpus = std::thread::available_parallelism().unwrap().get();
+        let held = budget.try_acquire(cpus, 0, 0).unwrap();
+        let slots = held.threads();
+        let input: Vec<u64> = (1..=slots + 2).map(|i| i as u64).collect();
+        let expected: Vec<_> = input.iter().map(|x| x * x).collect();
+        let run = |fail: bool, extra: usize| {
+            let grant = owner.try_extra_workers(input.len(), 1 << 20);
+            assert_eq!(grant.as_ref().map_or(0, |g| g.0), extra);
+            assert!(budget.try_acquire(1, 0, 0).is_none());
+            std::thread::scope(|scope| {
+                let mut output = Vec::new();
+                for chunk in input.chunks(extra + 1) {
+                    let workers: Vec<_> = chunk[1..].iter().map(|&x| {
+                        scope.spawn(move || if fail { Err(x) } else { Ok(x * x) })
+                    }).collect();
+                    output.push(chunk[0] * chunk[0]);
+                    for worker in workers {
+                        output.push(worker.join().unwrap()?);
+                    }
+                }
+                Ok(output)
+            })
+        };
+        assert_eq!(run(false, 0).unwrap(), expected);
+        drop(held);
+        assert!(owner.try_extra_workers(2, u64::MAX).is_none());
+        assert_eq!(run(true, slots), Err(2_u64));
+        assert_eq!(run(false, slots).unwrap(), expected);
+        assert_eq!(budget.try_acquire(cpus, 0, 0).unwrap().threads(), slots);
+        eprintln!("live requested={} granted={slots}", input.len() - 1);
+    }
+
+    #[test]
     fn live_extra_only_requests_independent_work_beyond_the_serial_lane() {
         let mut owner = AdaptiveLiveRuntime::new(AdaptiveRuntimeLimits::default());
         assert!(owner.try_extra_workers(4, 1024).is_none());
