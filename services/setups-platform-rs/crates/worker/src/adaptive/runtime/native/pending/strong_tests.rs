@@ -34,6 +34,90 @@ case!(strong_runtime_source_race_held);
 case!(strong_runtime_lost_after_stop);
 case!(strong_runtime_cancel_cleanup);
 
+#[tokio::test]
+#[ignore = "requires disposable local TEST_DATABASE_URL with CREATEDB"]
+async fn short_active_sweep_probe() {
+    Box::pin(fixture("active_sweep")).await;
+}
+
+struct TimedSource<'a> {
+    market: engine::MarketSource<'a>,
+    elapsed: std::sync::Mutex<[std::time::Duration; 2]>,
+}
+
+impl OhlcSource for TimedSource<'_> {
+    async fn read(&self, query: &OhlcSourceQuery) -> Result<setups_replay::OhlcPage, String> {
+        let start = std::time::Instant::now();
+        let page = self.market.read(query).await;
+        self.elapsed.lock().unwrap()[0] += start.elapsed();
+        page
+    }
+}
+
+impl VerifiedSource for TimedSource<'_> {
+    async fn observe(&self, query: &TailReadGuardQuery, cutoff: i64) -> Result<engine::Observation, engine::Error> {
+        let start = std::time::Instant::now();
+        let observation = self.market.observe(query, cutoff).await;
+        self.elapsed.lock().unwrap()[1] += start.elapsed();
+        observation
+    }
+}
+
+// Measure the same stages as Active::tick, excluding the outer scan delay and catalog refresh.
+async fn sweep(pool: &PgPool, md: &MdFixture, generation: i64, base: i64) {
+    use std::time::{Duration, Instant};
+    let catalog = md.client.instruments().await.unwrap();
+    let mut active = super::super::super::Active::default();
+    let stopped = AtomicBool::new(false);
+    for minute in 61..=64 {
+        md.source.append(minute);
+        md.waiting_source.append(minute);
+        let target = base + minute * 60;
+        let mut keys = std::collections::BTreeSet::new();
+        let mut timings = [Duration::ZERO; 7];
+        let start = Instant::now();
+        for _ in 0..2 {
+            let t = Instant::now();
+            let mut slots = native_store::slot_projections(pool,"admin").await.unwrap().active;
+            timings[0] += t.elapsed();
+            assert_eq!(slots.len(), 1);
+            let key = active.choose(&slots).unwrap();
+            assert_eq!(key.generation, generation);
+            assert!(keys.insert(key.instrument.clone()));
+            let profile = engine::Profile::parse(slots.remove(0).slot).unwrap();
+            let item = catalog.iter().find(|i| format!("{}/{}/{}",i.exchange,i.category,i.symbol)==key.instrument).unwrap();
+            let instrument = setups_db::continuous::outbox::resistance::Instrument {
+                exchange:item.exchange.clone(), category:item.category.clone(), symbol:item.symbol.clone(),
+            };
+            let t = Instant::now();
+            let progress = native_store::load_progress(pool,generation,&key.instrument).await.unwrap().unwrap();
+            let saved = setups_db::resistance_live::load_head(pool,&progress.head).await.unwrap();
+            timings[1] += t.elapsed();
+            assert_eq!(progress.head.next_open_unix, target-60);
+            assert_eq!(progress.instrument_id, item.id);
+            let source = TimedSource { market:engine::MarketSource { client:&md.client, instrument_id:item.id }, elapsed:Default::default() };
+            let t = Instant::now();
+            let run = engine::Run::restore(profile,instrument,progress,saved).unwrap();
+            timings[4] += t.elapsed();
+            let t = Instant::now();
+            let prepared = run.prepare(&source,target,None).await.unwrap();
+            let proof = prepared.revalidate(&source,None).await.unwrap();
+            let [pages, guards] = *source.elapsed.lock().unwrap();
+            timings[2] += pages;
+            timings[3] += guards;
+            timings[5] += t.elapsed()-pages-guards;
+            let t = Instant::now();
+            let result = super::super::super::commit(pool,&prepared,&proof,&stopped).await.unwrap();
+            timings[6] += t.elapsed();
+            assert!(matches!(result, super::super::super::Outcome::Committed {next_open_unix,..} if next_open_unix==target));
+        }
+        eprintln!("SHORT_SWEEP minute={minute} total_us={} projection/load/pages/guards/restore/prepare/commit_us={:?}",start.elapsed().as_micros(),timings.map(|d| d.as_micros()));
+        for key in keys {
+            assert_eq!(native_store::load_progress(pool,generation,&key).await.unwrap().unwrap().head.next_open_unix,target);
+        }
+    }
+}
+
 async fn fixture(case: &str) {
     let options: sqlx::postgres::PgConnectOptions = std::env::var("TEST_DATABASE_URL")
         .expect("explicit private TEST_DATABASE_URL required")
@@ -94,6 +178,10 @@ async fn fixture(case: &str) {
         sqlx::query("update adaptive_profiles set native_activation=$2 where id=$1").bind(slot)
             .bind(json!({"version":1,"epochRevision":1,"admissionCloseUnix":f,"publicationFloorCloseUnix":f})).execute(&pool).await.unwrap();
         super::recovery_tests::referenced_tests::fixture_markers(&pool,old.generation_id).await;
+        if case == "active_sweep" {
+            Box::pin(sweep(&pool, md, old.generation_id, base)).await;
+            return;
+        }
         let candidate = accepted(&pool,slot,"NEW",false,base).await;
         md.catalog_fault.store(5,Ordering::SeqCst);
         let catalog = md.client.instruments().await.unwrap();
