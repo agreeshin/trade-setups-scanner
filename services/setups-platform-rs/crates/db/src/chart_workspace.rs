@@ -185,6 +185,8 @@ pub struct ImbalanceParams { pub timeframes: Vec<String>, pub min_width_percent:
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ImbalanceStyle {
+    #[serde(default, deserialize_with = "ImbalanceStyle::parse_visible", skip_serializing_if = "Option::is_none")]
+    pub visible: Option<bool>,
     pub border_color: String,
     pub fill_color: String,
     pub border_opacity: u8,
@@ -194,6 +196,10 @@ pub struct ImbalanceStyle {
 }
 
 impl ImbalanceStyle {
+    fn parse_visible<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
+        bool::deserialize(d).map(Some)
+    }
+
     fn valid(&self) -> bool {
         valid_color(&self.border_color) && valid_color(&self.fill_color)
             && self.border_opacity <= 100 && self.fill_opacity <= 100
@@ -1037,6 +1043,16 @@ mod tests {
         let mut workspace = Workspace::default();
         workspace.apply(indicator_patch(json!([item])).unwrap().operation).unwrap();
         assert_eq!(serde_json::to_value(workspace.indicators).unwrap(), json!([item]));
+        item["presentation"]["imbalanceStyles"]["bearishOpen"]["visible"] = json!(false);
+        item["presentation"]["imbalanceStyles"]["bullishFilled"]["visible"] = json!(true);
+        let mut saved = Workspace::default();
+        saved.apply(indicator_patch(json!([item])).unwrap().operation).unwrap();
+        assert_eq!(serde_json::to_value(saved.indicators).unwrap(), json!([item]));
+        for invalid in [json!(null), json!(0), json!("false")] {
+            let mut bad = item.clone();
+            bad["presentation"]["imbalanceStyles"]["bullishOpen"]["visible"] = invalid;
+            assert!(indicator_patch(json!([bad])).is_err());
+        }
         item["presentation"]["imbalanceStyles"]["bullishOpen"]["widths"]["1w"] = json!(0);
         assert!(indicator_patch(json!([item])).is_err());
     }

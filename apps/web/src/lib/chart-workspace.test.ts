@@ -166,6 +166,12 @@ describe("chart workspace addressed revision writer", () => {
     indicator.computation.params = { timeframes: ["15m", "2h", "1w"], minWidthPercent: 0.125 }; indicator.visible = false;
     indicator.presentation.imbalanceStyles!.bearishOpen = { borderColor: "#123", fillColor: "#abcdef", borderOpacity: 83, fillOpacity: 0, lineStyle: "solid", widths: { "15m": 5, "30m": 4, "1h": 3, "2h": 2, "4h": 1, "1d": 4, "1w": 5 } };
     indicator.presentation.imbalanceStyles!.bullishFilled.fillOpacity = 37;
+    indicator.presentation.imbalanceStyles!.bullishFilled.visible = false;
+    for (const visible of [null, 0, "false"]) {
+      const bad = structuredClone(indicator);
+      Object.assign(bad.presentation.imbalanceStyles!.bullishFilled, { visible });
+      expect(() => parseChartWorkspace({ ...fresh(), indicators: [bad] })).toThrow();
+    }
     let server = fresh(); const writes: unknown[] = [];
     vi.stubGlobal("fetch", vi.fn((_url: string, init?: RequestInit) => {
       if (init?.method === "PATCH") {
