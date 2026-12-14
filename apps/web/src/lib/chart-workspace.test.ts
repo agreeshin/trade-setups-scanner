@@ -4,11 +4,47 @@ import { ChartWorkspaceClient, DEFAULT_RSI_PANEL_RATIO, MAX_WORKSPACE_RESPONSE_B
 import { computationKey, createChartIndicator, parseIndicatorCatalog, type ChartIndicator } from "./chart-indicators";
 import { chartIndicatorCatalogFixture } from "../../test/chart-indicator-fixture";
 
-const fresh = (): ChartWorkspace => ({ revision: 0, selectedInstrumentId: 1, pins: [], views: {}, indicators: [], rsiPanelRatio: DEFAULT_RSI_PANEL_RATIO });
+const fresh = (): ChartWorkspace => ({ revision: 0, selectedInstrumentId: 1, pins: [], views: {}, indicators: [], rsiPanelRatio: DEFAULT_RSI_PANEL_RATIO, zoomTimeframe: "1m", drawingsByInstrument: {} });
 const rsi = (length = 14, instanceId = "rsi:one"): ChartIndicator => ({ computation: { instanceId, definitionId: "rsi-wilder", version: 1, params: { length } }, visible: true, presentation: { color: "#aBc", width: 2, lineStyle: "dashed", overbought: 70.5, oversold: 29.25 } });
 const json = (value: unknown, status = 200) => new Response(JSON.stringify(value), { status });
 let client: ChartWorkspaceClient | undefined;
 afterEach(() => { client?.stop(); client = undefined; vi.unstubAllGlobals(); });
+
+describe("zoom and per-instrument drawings", () => {
+  const line = () => ({ id: "line-1", kind: "horizontal" as const, color: "#11aAbB", points: [{ time: 123, price: 1.25 }] });
+  it("rejects malformed or oversized figures before saving", () => {
+    for (const bad of [{ color: "#abc" }, { kind: "ray" }, { points: [{ time: 1.5, price: 1 }] },
+      { points: [{ time: 1, price: NaN }] }, { id: "" }, { extra: true }]) {
+      expect(() => parseChartWorkspace({ ...fresh(), drawingsByInstrument: { 1: [{ ...line(), ...bad }] } })).toThrow();
+    }
+    for (const drawingsByInstrument of [{ "01": [line()] }, { 1: [line(), line()] },
+      { 1: Array.from({ length: 101 }, (_, i) => ({ ...line(), id: String(i) })) }]) {
+      expect(() => parseChartWorkspace({ ...fresh(), drawingsByInstrument })).toThrow();
+    }
+    expect(() => parseChartWorkspace({ ...fresh(), zoomTimeframe: "3m" })).toThrow();
+  });
+  it("snapshots edits, keeps separate instrument addresses and discards stale changes after 409", async () => {
+    let finish!: (response: Response) => void;
+    const remote = { ...fresh(), revision: 3, zoomTimeframe: "1h", drawingsByInstrument: { 1: [{ ...line(), id: "remote" }] } };
+    const fetch = vi.fn().mockResolvedValueOnce(json(fresh())).mockReturnValueOnce(new Promise<Response>(resolve => { finish = resolve; }))
+      .mockResolvedValueOnce(json({}, 409)).mockResolvedValueOnce(json(remote));
+    vi.stubGlobal("fetch", fetch);
+    client = new ChartWorkspaceClient(); client.start();
+    await waitFor(() => expect(client!.snapshot().kind).toBe("ready"));
+    client.update({ kind: "zoomTimeframe", zoomTimeframe: "5m" });
+    const drawing = line();
+    client.update({ kind: "drawings", instrumentId: 1, drawings: [drawing] });
+    drawing.points[0]!.price = 8;
+    client.update({ kind: "drawings", instrumentId: 2, drawings: [drawing] });
+    expect(client.snapshot().workspace?.drawingsByInstrument).toEqual({ 1: [line()], 2: [drawing] });
+    client.update({ kind: "drawings", instrumentId: 2, drawings: [] });
+    expect(client.snapshot().workspace?.drawingsByInstrument).toEqual({ 1: [line()] });
+    finish(json({ ...fresh(), revision: 1, zoomTimeframe: "5m" }));
+    await waitFor(() => expect(client!.snapshot().workspace).toEqual(remote));
+    expect(fetch).toHaveBeenCalledTimes(4);
+    expect(client.snapshot().notice).toContain("другой вкладке");
+  });
+});
 
 describe("explicit one-shot direct view acceptance", () => {
   const view = (): ChartAcceptedView => ({ timeframe: "5m", from: 120_000, to: 120_600, priceRange: null });
@@ -128,7 +164,7 @@ describe("chart workspace addressed revision writer", () => {
   });
   it("restores explicit v1 indicator shapes and old workspace defaults without introducing style into computation", () => {
     const legacy = { revision: 1, selectedInstrumentId: null, pins: [], views: {} };
-    expect(parseChartWorkspace(legacy)).toEqual({ ...legacy, indicators: [], rsiPanelRatio: 0.25 });
+    expect(parseChartWorkspace(legacy)).toEqual({ ...legacy, indicators: [], rsiPanelRatio: 0.25, zoomTimeframe: "1m", drawingsByInstrument: {} });
     const indicators: ChartIndicator[] = [rsi(), { ...rsi(), computation: { instanceId: "pivot:one", definitionId: "pivot-high-ray", version: 1, params: { leftMinutes: 720, rightMinutes: 720 } }, visible: false }];
     const parsed = parseChartWorkspace({ ...fresh(), indicators, rsiPanelRatio: 0.375 });
     expect(parsed.indicators).toEqual(indicators); expect(parsed.rsiPanelRatio).toBe(0.375);

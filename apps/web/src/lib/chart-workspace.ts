@@ -8,20 +8,24 @@ export interface ChartViewport { from: number; to: number; priceRange: ChartPric
 export interface ChartWorkspaceView { timeframe: ChartTimeframe; from: number | null; to: number | null; priceRange: ChartPriceRange | null }
 export interface ChartAcceptedView { timeframe: ChartTimeframe; from: number; to: number; priceRange: null }
 export interface ChartPin { instrumentId: number; color: string | null }
-export interface ChartWorkspace { revision: number; selectedInstrumentId: number | null; pins: ChartPin[]; views: Record<string, ChartWorkspaceView>; indicators: ChartIndicator[]; rsiPanelRatio: number }
+export interface ChartDrawing { id: string; kind: "horizontal" | "trend" | "ray" | "rectangle"; points: { time: number; price: number }[]; color: string }
+export interface ChartWorkspace { revision: number; selectedInstrumentId: number | null; pins: ChartPin[]; views: Record<string, ChartWorkspaceView>; indicators: ChartIndicator[]; rsiPanelRatio: number; zoomTimeframe?: ChartTimeframe; drawingsByInstrument?: Record<string, ChartDrawing[]> }
 export type ChartWorkspaceOperation = { kind: "select"; instrumentId: number } | { kind: "view"; instrumentId: number; view: ChartWorkspaceView } | { kind: "pins"; pins: ChartPin[] }
+  | { kind: "zoomTimeframe"; zoomTimeframe: ChartTimeframe } | { kind: "drawings"; instrumentId: number; drawings: ChartDrawing[] }
   | { kind: "indicators"; indicators: ChartIndicator[] } | { kind: "rsiPanelRatio"; rsiPanelRatio: number } | { kind: "acceptView"; instrumentId: number; view: ChartAcceptedView };
 interface WorkspaceState { kind: "loading" | "ready" | "error"; workspace: ChartWorkspace | null; error: string | null; saveError: string | null; notice: string | null; saving: boolean; generation: number }
 export const MAX_CHART_PINS = 100;
 export const MAX_CHART_VIEWS = 500;
+export const MAX_CHART_DRAWINGS = 500;
+export const MAX_CHART_DRAWINGS_PER_INSTRUMENT = 100;
 /** v1 default: RSI occupies one quarter of the chart, matching the renderer. */
 export const DEFAULT_RSI_PANEL_RATIO = 0.25;
 export const MIN_RSI_PANEL_RATIO = 0.15;
 export const MAX_RSI_PANEL_RATIO = 0.5;
 export const MAX_WORKSPACE_INDICATORS_BYTES = 8192;
-// DB ceilings: views 256 KiB + pins 16 KiB + canonical indicator text 32 KiB + envelope.
+// DB ceilings: views 256 KiB + pins 16 KiB + indicators 32 KiB + drawings 512 KiB + envelope.
 // The compact application/client indicator payload remains limited to 8 KiB.
-export const MAX_WORKSPACE_RESPONSE_BYTES = 512 * 1024;
+export const MAX_WORKSPACE_RESPONSE_BYTES = 1024 * 1024;
 const identity = (id: unknown): id is number => typeof id === "number" && Number.isSafeInteger(id) && id > 0;
 const record = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === "object" && !Array.isArray(value);
 const integer = (value: unknown, min: number, max: number): value is number => typeof value === "number" && Number.isSafeInteger(value) && value >= min && value <= max;
@@ -70,7 +74,37 @@ function parseRsiPanelRatio(value: unknown): number {
   if (typeof value !== "number" || !Number.isFinite(value) || value < MIN_RSI_PANEL_RATIO || value > MAX_RSI_PANEL_RATIO) throw new Error("Некорректная высота панели RSI · invalid_chart_rsi_panel_ratio.");
   return value;
 }
+const invalidDrawings = () => new Error("Некорректные рисунки графика · invalid_chart_drawings.");
+function parseDrawings(value: unknown): ChartDrawing[] {
+  if (!Array.isArray(value) || value.length > MAX_CHART_DRAWINGS_PER_INSTRUMENT) throw invalidDrawings();
+  const ids = new Set<string>();
+  for (const item of value as unknown[]) {
+    if (!record(item) || !keys(item, ["id", "kind", "points", "color"])
+      || typeof item.id !== "string" || !/^[A-Za-z0-9_.:-]{1,128}$/.test(item.id) || ids.has(item.id)
+      || typeof item.kind !== "string" || !["horizontal", "trend", "ray", "rectangle"].includes(item.kind)
+      || typeof item.color !== "string" || !/^#[0-9a-f]{6}$/i.test(item.color)
+      || !Array.isArray(item.points) || item.points.length !== (item.kind === "horizontal" ? 1 : 2)) throw invalidDrawings();
+    for (const point of item.points as unknown[]) {
+      if (!record(point) || !keys(point, ["time", "price"]) || !integer(point.time, 0, 4_102_444_800)
+        || typeof point.price !== "number" || !Number.isFinite(point.price)) throw invalidDrawings();
+    }
+    ids.add(item.id);
+  }
+  return structuredClone(value) as ChartDrawing[];
+}
+function parseZoom(value: unknown): ChartTimeframe {
+  if (!CHART_TIMEFRAMES.includes(value as ChartTimeframe)) throw new Error("Некорректный период лупы · unsupported_timeframe.");
+  return value as ChartTimeframe;
+}
 function checkedOperation(operation: ChartWorkspaceOperation): ChartWorkspaceOperation {
+  if (operation.kind === "zoomTimeframe") {
+    if (!keys(operation, ["kind", "zoomTimeframe"])) throw new Error("Некорректные настройки лупы.");
+    return { kind: operation.kind, zoomTimeframe: parseZoom(operation.zoomTimeframe) };
+  }
+  if (operation.kind === "drawings") {
+    if (!keys(operation, ["kind", "instrumentId", "drawings"]) || !identity(operation.instrumentId)) throw invalidDrawings();
+    return { kind: operation.kind, instrumentId: operation.instrumentId, drawings: parseDrawings(operation.drawings) };
+  }
   if (operation.kind === "acceptView") {
     const view = operation.view;
     const invalid = () => new Error("Некорректный прямой вид для принятия · invalid_chart_accept_view.");
@@ -109,7 +143,18 @@ export function parseChartWorkspace(value: unknown): ChartWorkspace {
   for (const [key, view] of Object.entries(value.views)) if (!/^[1-9]\d*$/.test(key) || !isView(view)) throw new Error("Некорректный сохранённый вид графика.");
   const indicators = Object.hasOwn(value, "indicators") ? parseWorkspaceIndicators(value.indicators) : [];
   const rsiPanelRatio = Object.hasOwn(value, "rsiPanelRatio") ? parseRsiPanelRatio(value.rsiPanelRatio) : DEFAULT_RSI_PANEL_RATIO;
-  return { ...value, indicators, rsiPanelRatio } as unknown as ChartWorkspace;
+  const zoomTimeframe = Object.hasOwn(value, "zoomTimeframe") ? parseZoom(value.zoomTimeframe) : "1m";
+  const stored = Object.hasOwn(value, "drawingsByInstrument") ? value.drawingsByInstrument : {};
+  if (!record(stored)) throw invalidDrawings();
+  const drawingsByInstrument: Record<string, ChartDrawing[]> = {};
+  let total = 0;
+  for (const [key, items] of Object.entries(stored)) {
+    if (!identity(Number(key)) || String(Number(key)) !== key || !Array.isArray(items) || !items.length) throw invalidDrawings();
+    total += items.length;
+    if (total > MAX_CHART_DRAWINGS) throw invalidDrawings();
+    drawingsByInstrument[key] = parseDrawings(items);
+  }
+  return { ...value, indicators, rsiPanelRatio, zoomTimeframe, drawingsByInstrument } as unknown as ChartWorkspace;
 }
 class WorkspaceConflict extends Error {}
 async function boundedWorkspaceJson(response: Response, maxBytes: number, signal: AbortSignal): Promise<unknown> {
@@ -165,6 +210,13 @@ export async function acceptChartWorkspaceView(instrumentId: number, view: Chart
   return patchChartWorkspace(workspace.revision, operation, signal);
 }
 function applyOperation(workspace: ChartWorkspace, operation: ChartWorkspaceOperation): ChartWorkspace {
+  if (operation.kind === "zoomTimeframe") return { ...workspace, zoomTimeframe: operation.zoomTimeframe };
+  if (operation.kind === "drawings") {
+    const drawingsByInstrument = { ...workspace.drawingsByInstrument };
+    if (operation.drawings.length) drawingsByInstrument[operation.instrumentId] = operation.drawings;
+    else delete drawingsByInstrument[operation.instrumentId];
+    return { ...workspace, drawingsByInstrument };
+  }
   if (operation.kind === "select") return { ...workspace, selectedInstrumentId: operation.instrumentId };
   if (operation.kind === "pins") return { ...workspace, pins: operation.pins };
   if (operation.kind === "indicators") return { ...workspace, indicators: operation.indicators };
@@ -172,11 +224,11 @@ function applyOperation(workspace: ChartWorkspace, operation: ChartWorkspaceOper
   if (operation.kind === "acceptView") return { ...workspace, selectedInstrumentId: operation.instrumentId, views: { ...workspace.views, [operation.instrumentId]: operation.view } };
   return { ...workspace, views: { ...workspace.views, [operation.instrumentId]: operation.view } };
 }
-const address = (operation: ChartWorkspaceOperation) => operation.kind === "view" ? `view:${operation.instrumentId}` : operation.kind;
+const address = (operation: ChartWorkspaceOperation) => operation.kind === "view" || operation.kind === "drawings" ? `${operation.kind}:${operation.instrumentId}` : operation.kind;
 const message = (error: unknown) => error instanceof Error ? error.message : "Не удалось сохранить рабочее место.";
 
 /** Page-owned document and serialized revision writer. Pending changes are coalesced per address
- * (at most 506 operations: 500 views + select/pins/indicators/ratio/acceptView + one in-flight predecessor).
+ * Drawing addresses cover only server or optimistic keys (500 each) and an in-flight predecessor.
  * Views are capped at 500, pins at 100, indicators at 8 and 8 KiB. Stop aborts reads/writes
  * and releases the queue; a later start reads authoritative state after an uncertain PATCH. */
 export class ChartWorkspaceClient {
@@ -212,6 +264,15 @@ export class ChartWorkspaceClient {
     if (this.state.kind !== "ready" || !this.server) return;
     try { operation = checkedOperation(operation); } catch (error) { this.publish({ saveError: message(error) }); return; }
     const current = this.state.workspace!;
+    if (operation.kind === "zoomTimeframe" && current.zoomTimeframe === operation.zoomTimeframe) return;
+    if (operation.kind === "drawings") {
+      const previous = current.drawingsByInstrument?.[operation.instrumentId] ?? [];
+      if (JSON.stringify(previous) === JSON.stringify(operation.drawings)) return;
+      const total = Object.values(current.drawingsByInstrument ?? {}).reduce((n, items) => n + items.length, 0);
+      if (total - previous.length + operation.drawings.length > MAX_CHART_DRAWINGS) {
+        this.publish({ saveError: "Достигнут лимит 500 рисунков рабочего места." }); return;
+      }
+    }
     if (operation.kind === "view" && JSON.stringify(current.views[operation.instrumentId]) === JSON.stringify(operation.view)) return;
     if (operation.kind === "select" && current.selectedInstrumentId === operation.instrumentId) return;
     if (operation.kind === "acceptView" && current.selectedInstrumentId === operation.instrumentId && JSON.stringify(current.views[operation.instrumentId]) === JSON.stringify(operation.view)) return;
@@ -223,7 +284,16 @@ export class ChartWorkspaceClient {
     const firstPending = this.writing ? 1 : 0;
     const operationAddress = address(operation);
     const index = this.queue.findIndex((pending, i) => i >= firstPending && address(pending) === operationAddress);
-    if (index >= 0) {
+    if (operation.kind === "drawings") {
+      // Keep removals before additions that use the freed capacity. An unsent
+      // create followed by delete must not accumulate empty instrument keys.
+      const pending = this.queue.slice(firstPending).filter(item => address(item) !== operationAddress);
+      const base = this.writing ? applyOperation(this.server, this.queue[0]!) : this.server;
+      const savedCount = base.drawingsByInstrument?.[operation.instrumentId]?.length ?? 0;
+      if (operation.drawings.length < savedCount) pending.unshift(operation);
+      else if (operation.drawings.length) pending.push(operation);
+      this.queue = [...this.queue.slice(0, firstPending), ...pending];
+    } else if (index >= 0) {
       this.queue[index] = operation;
       // A failed predecessor is mutable again. Replace its first slot and
       // remove every older duplicate, preserving the in-flight slot and the

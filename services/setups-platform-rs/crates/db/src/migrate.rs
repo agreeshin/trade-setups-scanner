@@ -36,6 +36,7 @@ const NATIVE_HOT_COMMIT_IDENTITY: &str = "0041_native_hot_commit_identity.sql";
 const RESISTANCE_CONTINUOUS_ORIGINAL: &str = "0042_resistance_continuous_original.sql";
 const STUDY_ACTUAL_NATIVE_DISABLED: &str = "0043_study_actual_native_disabled.sql";
 const REPLAY_QUEUE_INDEXES: &str = "0044_replay_queue_indexes.sql";
+const CHART_DRAWINGS: &str = "0045_chart_drawings.sql";
 #[cfg(test)]
 #[path = "native_hot_schema_tests.rs"]
 mod native_hot_schema_tests;
@@ -75,6 +76,7 @@ const MIGRATIONS: &[&str] = &[
     RESISTANCE_CONTINUOUS_ORIGINAL,
     STUDY_ACTUAL_NATIVE_DISABLED,
     REPLAY_QUEUE_INDEXES,
+    CHART_DRAWINGS,
 ];
 
 fn migration_source(name: &str) -> &'static str {
@@ -120,6 +122,7 @@ fn migration_source(name: &str) -> &'static str {
         RESISTANCE_CONTINUOUS_ORIGINAL => include_str!("../migrations/0042_resistance_continuous_original.sql"),
         STUDY_ACTUAL_NATIVE_DISABLED => include_str!("../migrations/0043_study_actual_native_disabled.sql"),
         REPLAY_QUEUE_INDEXES => include_str!("../migrations/0044_replay_queue_indexes.sql"),
+        CHART_DRAWINGS => include_str!("../migrations/0045_chart_drawings.sql"),
         other => unreachable!("unknown migration {other}"),
     }
 }
@@ -241,6 +244,7 @@ mod tests {
                 RESISTANCE_CONTINUOUS_ORIGINAL,
                 STUDY_ACTUAL_NATIVE_DISABLED,
                 REPLAY_QUEUE_INDEXES,
+                CHART_DRAWINGS,
             ]
         );
         let source = migration_source(RUN_NAMES);
@@ -331,7 +335,7 @@ mod tests {
         let mut tx = pool.begin().await.unwrap();
         sqlx::raw_sql(&format!("{baseline}\nset search_path=public;create table kysely_migration(name varchar(255) primary key,timestamp varchar(255) not null);"))
             .execute(&mut *tx).await.unwrap();
-        for migration in &MIGRATIONS[..MIGRATIONS.len() - 1] {
+        for migration in MIGRATIONS.iter().take_while(|m| **m != REPLAY_QUEUE_INDEXES) {
             if *migration != BASELINE {
                 sqlx::raw_sql(migration_source(migration)).execute(&mut *tx).await.unwrap();
             }
@@ -349,7 +353,7 @@ mod tests {
         let history: Vec<(String,String)> = sqlx::query_as("select name,timestamp from kysely_migration order by name")
             .fetch_all(&pool).await.unwrap();
         assert_eq!(history.last().unwrap().0, STUDY_ACTUAL_NATIVE_DISABLED);
-        assert_eq!(ensure_migrations(&pool).await.unwrap(), format!("1 applied, {} up to date", MIGRATIONS.len()-1));
+        assert_eq!(ensure_migrations(&pool).await.unwrap(), format!("{} applied, {} up to date", MIGRATIONS.len()-history.len(), history.len()));
         let indexes: Vec<(String, bool, bool)> = sqlx::query_as("select indexrelid::regclass::text,indisvalid,indisready from pg_index where indrelid='replay_runs'::regclass and indexrelid::regclass::text in ('replay_runs_manual_active','replay_runs_manual_queued') order by 1")
             .fetch_all(&pool).await.unwrap();
         assert_eq!(indexes, vec![("replay_runs_manual_active".into(),true,true),("replay_runs_manual_queued".into(),true,true)]);
@@ -368,7 +372,8 @@ mod tests {
         let after: Vec<(String,String)> = sqlx::query_as("select name,timestamp from kysely_migration order by name")
             .fetch_all(&pool).await.unwrap();
         assert_eq!(&after[..history.len()], &history);
-        assert_eq!(after.last().unwrap().0, REPLAY_QUEUE_INDEXES);
+        assert_eq!(after[history.len()].0, REPLAY_QUEUE_INDEXES);
+        assert_eq!(after.last().unwrap().0, CHART_DRAWINGS);
         assert_eq!(snapshot().await, before);
         pool.close().await;
         sqlx::query(&format!("drop database {name} with (force)"))
