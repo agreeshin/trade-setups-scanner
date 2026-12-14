@@ -373,6 +373,52 @@ impl AdaptiveRuntime {
     }
     /// Build owned effects and speculative scalar clones. History borrows end
     /// here, BEFORE the caller performs persistence or promotion IO.
+    pub(super) fn cold_scratch(&self, key: &str, last_open: i64) -> Option<u64> {
+        let symbol = self.symbols.get(key)?;
+        // Thread stack plus cloned scalar profiles and temporary maps. No effects before warmup.
+        symbol.profiles.iter().try_fold(2 << 20, |bytes: u64, (id, p)| {
+            if p.initialized || last_open + 60 >= p.spec.warmup_through { return None; }
+            bytes.checked_add((p.retained_bytes(id.len()) * 2 + 4096) as u64)
+        })
+    }
+
+    pub(super) fn warm_pair(&mut self, work: [(&str, &AdaptiveInstrument, &[DetectorBar]); 2],
+        target: i64, check: impl Fn() -> Result<(), WorkerError> + Sync,
+    ) -> Option<[Result<(), WorkerError>; 2]> {
+        let run = |symbol: &mut SymbolState, (key, instrument, bars): (&str, &AdaptiveInstrument, &[DetectorBar])| {
+            let mut resized = false;
+            for chunk in bars.chunks(ADAPTIVE_PAGE_LIMIT) {
+                check()?;
+                let profiles = Self::prepare_epoch(symbol, key, instrument, chunk, target, false, std::time::Instant::now())?;
+                for profile in profiles {
+                    if profile.should_commit() || !profile.setups.is_empty() {
+                        return Err(invalid("unexpected effect during cold warmup"));
+                    }
+                    resized |= symbol.profiles[&profile.key].retained_bytes(profile.key.len())
+                        != profile.next.retained_bytes(profile.key.len());
+                    symbol.profiles.insert(profile.key, profile.next);
+                }
+            }
+            Ok(resized)
+        };
+        let mut pair = self.symbols.iter_mut().filter(|(k, _)| k.as_str() == work[0].0 || k.as_str() == work[1].0);
+        let (key, a) = pair.next()?;
+        let (_, b) = pair.next()?;
+        let (first, second) = if key == work[0].0 { (a, b) } else { (b, a) };
+        let results = std::thread::scope(|scope| {
+            let worker = std::thread::Builder::new().stack_size(2 << 20)
+                .spawn_scoped(scope, || run(second, work[1])).ok()?;
+            let local = run(first, work[0]);
+            Some([local, worker.join().unwrap_or_else(|_| Err(invalid("cold warmup thread panicked")))])
+        })?;
+        for (i, result) in results.iter().enumerate() {
+            if result.is_err() { self.invalidate(work[i].0, None); }
+        }
+        Some(results.map(|result| result.map(|resized| {
+            if resized { self.profile_budget_validated_at_limit = None; }
+        })))
+    }
+
     pub(crate) fn prepare(&mut self,key:&str,instrument:&AdaptiveInstrument,bars:&[DetectorBar],target:i64,complete:bool)
         ->Result<Vec<PreparedProfile>,WorkerError> {
         let started=std::time::Instant::now();

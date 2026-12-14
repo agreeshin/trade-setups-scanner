@@ -405,6 +405,28 @@ impl AdaptiveLiveRuntime {
             lifecycle::emit(Level::Info,"adaptive_warmup_progress",fields);
         }
     }
+    fn try_warm_pair(&mut self, ready: &[(SymbolPlan, Result<source::ValidatedPage, source::ReadFailure>)],
+        target: i64, stopped: &AtomicBool,
+    ) -> Option<[Result<(), WorkerError>; 2]> {
+        let [(a, Ok(left)), (b, Ok(right))] = ready else { return None; };
+        if a.catalog_id == b.catalog_id || stopped.load(Ordering::SeqCst) { return None; }
+        let mut scratch = 0;
+        for (plan, page) in [(a, left), (b, right)] {
+            if page.complete || page.bars.len() < ADAPTIVE_PAGE_LIMIT || page.token.validate().is_err() { return None; }
+            scratch = scratch.max(self.state.cold_scratch(&plan.epoch, page.bars.last()?.open_time_unix)?);
+        }
+        let (_, _lease) = self.try_extra_workers(2, scratch)?;
+        let permit = self.warmup.as_ref().map(|w| w.supervisor.permit());
+        let previous = [self.candidate_cursor(a), self.candidate_cursor(b)];
+        let results = self.state.warm_pair([
+            (&a.epoch, &a.instrument, &left.bars), (&b.epoch, &b.instrument, &right.bars),
+        ], target, || permit.map_or(Ok(()), |p| p.check()))?;
+        for (i, plan) in [a, b].into_iter().enumerate() {
+            if results[i].is_ok() { self.candidate_progress(plan, previous[i]); }
+        }
+        Some(results)
+    }
+
     fn cold_plans(&self,active:&[SymbolPlan],target:i64,completed:&BTreeSet<String>)->Vec<SymbolPlan> {
         let mut cold:BTreeMap<String,SymbolPlan>=active.iter().filter(|p|!self.state.is_current(&p.epoch,target-1800) && !completed.contains(&p.epoch))
             .map(|p|(p.epoch.clone(),p.clone())).collect();
@@ -667,8 +689,18 @@ impl AdaptiveLiveRuntime {
                 });
             }
             while let Some(result)=reads.join_next().await {
-                let (plan,response)=result.map_err(|e|invalid(&e.to_string()))?;
-                if let Err(error)=self.check_supervision() {keep_tick_error(&mut first_error,error);continue;}
+                let mut ready = vec![result.map_err(|e|invalid(&e.to_string()))?];
+                // Never delay an available page for a slower source.
+                if self.try_extra.is_some() && let Some(next) = reads.try_join_next() {
+                    ready.push(next.map_err(|e|invalid(&e.to_string()))?);
+                }
+                let mut parallel = self.try_warm_pair(&ready, target, stopped).map(IntoIterator::into_iter);
+                for (plan,response) in ready {
+                let warmed = parallel.as_mut().and_then(Iterator::next);
+                if let Err(error)=self.check_supervision() {
+                    if warmed.is_some() { self.state.invalidate(&plan.epoch, None); }
+                    keep_tick_error(&mut first_error,error);continue;
+                }
                 let page=match response {
                     Ok(page)=>page,
                     Err(failure)=>{
@@ -683,10 +715,15 @@ impl AdaptiveLiveRuntime {
                 };
                 let source_empty=page.missing_source;
                 trace.pages+=1;trace.bars+=page.bars.len();
-                self.state.acknowledge_source(&plan.epoch,page.token)?;
-                let progress=self.warmup.as_ref().filter(|w|plan.specs.iter().any(|s|s.key()==w.candidate_key))
-                    .map(|w|(w.supervisor.permit(),w.candidate_key.as_str()));
-                if let Err(error)=process_page(&mut self.state,data_pool,&plan,&page.bars,target,page.complete,progress).await {
+                let processed = if let Some(result) = warmed {
+                    result.and_then(|()| self.state.acknowledge_source(&plan.epoch,page.token))
+                } else {
+                    self.state.acknowledge_source(&plan.epoch,page.token)?;
+                    let progress=self.warmup.as_ref().filter(|w|plan.specs.iter().any(|s|s.key()==w.candidate_key))
+                        .map(|w|(w.supervisor.permit(),w.candidate_key.as_str()));
+                    process_page(&mut self.state,data_pool,&plan,&page.bars,target,page.complete,progress).await
+                };
+                if let Err(error)=processed {
                     keep_tick_error(&mut first_error,owned_work_error(self.warmup.as_ref().map(|w|w.candidate_key.as_str()),std::slice::from_ref(&plan),"incumbent_persistence",error));continue;
                 }
                 cold_progress |= !page.bars.is_empty();
@@ -706,6 +743,7 @@ impl AdaptiveLiveRuntime {
                     self.park_waiting(&plan,target);
                 }
                 pages+=1;
+                }
             }
             if let Some(error)=first_error {return Err(error);}
             self.adopt_ready_staging(pool,target).await?;
@@ -1041,6 +1079,56 @@ mod tests {
     }
     use super::*;
     use crate::adaptive::state::tests::{fixture,feed};
+    #[test]
+    fn cold_pair_budget_fallback_parity_and_failed_sibling() {
+        let f = fixture();
+        let mut owner = AdaptiveLiveRuntime::new(f.runtime.limits.clone());
+        let mut serial = f.runtime;
+        let stopped = AtomicBool::new(false);
+        let mut ready = [1, 2].map(|catalog_id| {
+            let instrument = AdaptiveInstrument { symbol: format!("TEST{catalog_id}"), ..f.instrument.clone() };
+            let epoch = AdaptiveRuntime::epoch_key(&instrument, None);
+            for state in [&mut serial, &mut owner.state] {
+                state.install(&epoch, std::slice::from_ref(&f.spec)).unwrap();
+            }
+            let plan = SymbolPlan { epoch, instrument, catalog_id, specs: vec![f.spec.clone()], slots: BTreeMap::new() };
+            let page = source::ValidatedPage { bars: f.bars[..512].to_vec(), complete: false,
+                token: setups_mdclient::TailReadToken { epoch: "fixture".into(), revision: "1".into() }, missing_source: false };
+            (plan, Ok(page))
+        });
+        owner.try_extra = Some(|_, _| None);
+        assert!(owner.try_warm_pair(&ready, f.frontier, &stopped).is_none());
+        owner.try_extra = Some(|n, bytes| {
+            assert_eq!(n, 1);
+            assert!(bytes > 2 << 20);
+            Some((1, Box::new(())))
+        });
+        ready[0].1.as_mut().unwrap().complete = true;
+        assert!(owner.try_warm_pair(&ready, f.frontier, &stopped).is_none());
+        ready[0].1.as_mut().unwrap().complete = false;
+        for result in owner.try_warm_pair(&ready, f.frontier, &stopped).unwrap() { result.unwrap(); }
+        for (plan, page) in &mut ready {
+            let page = page.as_mut().unwrap();
+            feed(&mut serial, &plan.epoch, &plan.instrument, &page.bars, 512*60).unwrap();
+            assert_eq!(serial.checkpoint_for(&plan.epoch, &f.spec.key()), owner.state.checkpoint_for(&plan.epoch, &f.spec.key()));
+            page.bars = f.bars[512..1024].to_vec();
+        }
+        ready[1].1.as_mut().unwrap().bars[300].close = "9".repeat(129);
+        let [good, bad] = owner.try_warm_pair(&ready, f.frontier, &stopped).unwrap();
+        good.unwrap();
+        assert!(bad.is_err());
+        assert!(!owner.state.has_epoch(&ready[1].0.epoch));
+        let plan = &ready[0].0;
+        let mut effects = Vec::new();
+        for (state, from) in [(&mut serial, 512), (&mut owner.state, 1024)] {
+            feed(state, &plan.epoch, &plan.instrument, &f.bars[from..], f.frontier).unwrap();
+            let bar = DetectorBar { open_time_unix: f.frontier, close: "110".into(), quote_turnover: "100".into() };
+            effects.push(feed(state, &plan.epoch, &plan.instrument, &[bar], f.frontier + 60).unwrap());
+        }
+        assert!(!effects[0].is_empty());
+        assert_eq!(effects[0], effects[1]);
+    }
+
     #[test]
     fn live_extra_only_requests_independent_work_beyond_the_serial_lane() {
         let mut owner = AdaptiveLiveRuntime::new(AdaptiveRuntimeLimits::default());
