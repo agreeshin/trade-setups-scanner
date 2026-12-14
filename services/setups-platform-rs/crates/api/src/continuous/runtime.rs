@@ -1019,7 +1019,7 @@ mod persistence_tests {
             let threshold = fall.algorithm_params.remove("priceGrowthPct").unwrap();
             fall.algorithm_params.insert("priceDropPct".into(), threshold);
             let input = Arc::new(input);
-            let search = |spec: StudyRequest, mixed: bool| {
+            let search = |spec: StudyRequest, mixed: bool, start: std::time::Instant| {
                 let input = input.clone();
                 let limits = config.optimizer.study_limits();
                 let observation_cutoff = job.observation_cutoff;
@@ -1028,6 +1028,7 @@ mod persistence_tests {
                     let grants = AtomicUsize::new(0);
                     let attempts = AtomicUsize::new(0);
                     let budget = crate::resources::ComputeBudget::process();
+                    let mut first = None;
                     let exit = core::search_continuous_packets(
                         &spec, &input, ContinuousContext { observation_cutoff }, &limits,
                         core::ContinuousSearchControl { cancel: &cancel, pause: &cancel,
@@ -1040,7 +1041,12 @@ mod persistence_tests {
                             let lease = extra_spike_worker(budget)?;
                             grants.fetch_add(1, Ordering::Relaxed);
                             Some(lease)
-                        }, |_| {}, |_, _| Ok(core::CheckpointAction::Continue),
+                        }, |_| {}, |info, _| {
+                            if info.progress.evaluated_candidates > 0 && first.is_none() {
+                                first = Some((start.elapsed().as_micros(), info.progress.evaluated_candidates));
+                            }
+                            Ok(core::CheckpointAction::Continue)
+                        },
                     ).unwrap();
                     let core::ContinuousSearchExit::Completed(mut outcome) = exit else { panic!("paused") };
                     assert!(outcome.progress.evaluated_candidates > 0);
@@ -1052,11 +1058,11 @@ mod persistence_tests {
                         eprintln!("{}: {grants}/{attempts} pairs", spec.algorithm_id);
                     }
                     outcome.progress.elapsed_seconds = 0.0;
-                    outcome
+                    (outcome, first.expect("missing evaluated checkpoint"))
                 })
             };
-            let rise_ref = search(rise.clone(), false).await.unwrap();
-            let fall_ref = search(fall.clone(), false).await.unwrap();
+            let rise_ref = search(rise.clone(), false, std::time::Instant::now()).await.unwrap().0;
+            let fall_ref = search(fall.clone(), false, std::time::Instant::now()).await.unwrap().0;
             let short_ref = reader_checkpoints(1, 128, &[0], 1, 8).await;
             let best = rise_ref.best.as_ref().unwrap();
             let winner = StudyCandidate { params: best.params.clone(), analytics: core::AnalyticsParams {
@@ -1168,8 +1174,13 @@ mod persistence_tests {
                     use tokio::io::AsyncWriteExt;
                     stream.write_u8(b'L').await.unwrap();
                 }
-                let work = async { tokio::join!(search(rise.clone(), true), search(fall.clone(), true),
-                    reader_checkpoints(4, 256, &[0, 2, 4], 1, 8), replay(), analytics()) };
+                let start = std::time::Instant::now();
+                let short_packet = async {
+                    let checkpoint = reader_checkpoints(4, 256, &[0, 2, 4], 1, 8).await;
+                    (checkpoint, start.elapsed().as_micros())
+                };
+                let work = async { tokio::join!(search(rise.clone(), true, start), search(fall.clone(), true, start),
+                    short_packet, replay(), analytics()) };
                 tokio::pin!(work);
                 let (a, b, short, played, analyzed) = loop {
                     if api_us.len() >= 1000 { break work.await; }
@@ -1184,9 +1195,13 @@ mod persistence_tests {
                     db_us.push(sql);
                     if let Some(result) = result { break result; }
                 };
-                assert_eq!(a.unwrap(), rise_ref);
-                assert_eq!(b.unwrap(), fall_ref);
+                let (a, (rise_us, rise_count)) = a.unwrap();
+                let (b, (fall_us, fall_count)) = b.unwrap();
+                let (short, short_us) = short;
+                assert_eq!(a, rise_ref);
+                assert_eq!(b, fall_ref);
                 assert_eq!(short, short_ref);
+                eprintln!("first_checkpoint_us rise={rise_us} fall={fall_us} short={short_us} counts={rise_count}/{fall_count}/1");
                 assert_eq!(played, *replay_ref);
                 assert_eq!(analyzed, analytics_ref);
                 #[cfg(target_os = "linux")]
