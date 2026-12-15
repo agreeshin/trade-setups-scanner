@@ -3006,7 +3006,15 @@ mod evaluation_tests {
         checkpoint_handoff(Handoff::Directional(setups_analytics::TradeDirection::Short));
     }
 
-    enum Handoff { PauseAck, Restart, Directional(setups_analytics::TradeDirection), BadManifest, BadIdentity, Runtime, Stop, StopExhausted }
+    #[test]
+    #[ignore = "requires disposable resistance-manifest Unix-socket TEST_DATABASE_URL"]
+    fn triangle_directional_pg_checkpoint_stop() {
+        use setups_analytics::TradeDirection::{Long, Short};
+        checkpoint_handoff(Handoff::DirectionalStop(Long));
+        checkpoint_handoff(Handoff::DirectionalStop(Short));
+    }
+
+    enum Handoff { PauseAck, Restart, Directional(setups_analytics::TradeDirection), DirectionalStop(setups_analytics::TradeDirection), BadManifest, BadIdentity, Runtime, Stop, StopExhausted }
 
     fn checkpoint_handoff(mode:Handoff) {
         tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(isolated_pg::isolated(move |pool|async move {
@@ -3014,7 +3022,7 @@ mod evaluation_tests {
             use setups_db::optimization::manual as db;
             use setups_optimizer::{ManualSearchControl,ManualSearchExit,CheckpointAction};
             let ([a,mut b],mut spec)=mixed_market();
-            if let Handoff::Directional(side)=mode {
+            if let Handoff::Directional(side)|Handoff::DirectionalStop(side)=mode {
                 use setups_analytics::TradeDirection::{Long, Short};
                 spec.direction=side;
                 spec.algorithm_id=match side {Long=>"triangles_bullish",Short=>"triangles_bearish"}.into();
@@ -3053,7 +3061,8 @@ mod evaluation_tests {
             assert_eq!(pin.save(&pool,&job,seq,&bytes,&limits).await.unwrap(),"pausing");
             assert!(pin.save(&pool,&job,seq+2,&bytes,&limits).await.is_err());
             assert!(pin.save(&pool,&job,seq,b"conflict",&limits).await.is_err());
-            if matches!(mode,Handoff::Runtime|Handoff::Stop|Handoff::StopExhausted) {
+            let stopping=matches!(mode,Handoff::Stop|Handoff::StopExhausted|Handoff::DirectionalStop(_));
+            if stopping || matches!(mode,Handoff::Runtime) {
                 use crate::optimization::manual_runtime;
                 let fallback=crate::config::OptimizationConfig{batch_size:1,max_snapshot_bytes:1,..Default::default()};
                 let available=std::sync::atomic::AtomicBool::new(true);
@@ -3069,8 +3078,10 @@ mod evaluation_tests {
                 if matches!(mode,Handoff::StopExhausted) {
                     sqlx::query("update optimization_studies set manual_spent_ms=$2 where id=$1 and status='paused'").bind(id).bind(spent).execute(&pool).await.unwrap();
                 }
-                let (expected,trials)=if matches!(mode,Handoff::Stop|Handoff::StopExhausted) {
-                    db::cancel(&pool,id).await.unwrap();
+                let (expected,trials)=if stopping {
+                    assert!(sqlx::query_scalar::<_,bool>("select exists(select 1 from manual_frozen_chunks where study_id=$1)").bind(id).fetch_one(&pool).await.unwrap());
+                    let (requested,changed)=db::cancel(&pool,id).await.unwrap().unwrap();
+                    assert!(changed && requested.status=="cancel_requested");
                     manual_runtime::settle_one_stop(&pool,&fallback,&stop,&available).await;
                     ("cancelled",2)
                 } else {
@@ -3088,16 +3099,26 @@ mod evaluation_tests {
                 if matches!(mode,Handoff::StopExhausted) {
                     assert_eq!(result["progress"]["elapsedSeconds"],spent as f64/1000.);
                     assert_eq!(sqlx::query_scalar::<_,i64>("select manual_spent_ms from optimization_studies where id=$1").bind(id).fetch_one(&pool).await.unwrap(),spent);
+                }
+                if stopping {
                     assert_eq!(result["best"]["score"],progress["bestScore"]);
                     assert_eq!(result["best"]["partial"],true);
                     let ManualSearchExit::Completed{outcome,original_archive:Some(original)}=
                         setups_optimizer::export_triangle_partial(&spec,ExactSnapshot::catalog_rows(&input.1),
                             ExactSnapshot::prefixes(&input.0),&compute,&bytes,limits.max_checkpoint_bytes as usize,||false)
                             .unwrap().unwrap() else {panic!("checkpoint winner missing")};
+                    assert_eq!(result["progress"]["evaluatedCandidates"],outcome.progress.evaluated_candidates);
                     assert_eq!(result["detectorPasses"],outcome.detector_passes);
-                    let same:bool=sqlx::query_scalar("select s.result->'best'=$2 and o.minutes=$3 and o.source->'modelDaily'=$4 and o.source->'observationCutoff'=$5 from optimization_studies s join study_manual_original_outcomes o on o.study_id=s.id where s.id=$1")
-                        .bind(id).bind(json!(outcome.best)).bind(json!(original.minutes.points)).bind(json!(original.minutes.model_daily)).bind(json!(original.observation_cutoff)).fetch_one(&pool).await.unwrap();
+                    let same:bool=sqlx::query_scalar("select s.result->'best'=$2 and o.minutes=$3 and o.source->'modelDaily'=$4 and o.source->'observationCutoff'=$5 and o.source @> $6 from optimization_studies s join study_manual_original_outcomes o on o.study_id=s.id where s.id=$1")
+                        .bind(id).bind(json!(outcome.best)).bind(json!(original.minutes.points)).bind(json!(original.minutes.model_daily)).bind(json!(original.observation_cutoff))
+                        .bind(json!({"tpPct":original.minutes.tp_pct,"slPct":original.minutes.sl_pct,"kernel":original.minutes.evaluator})).fetch_one(&pool).await.unwrap();
                     assert!(same);
+                    assert!(!sqlx::query_scalar::<_,bool>("select exists(select 1 from manual_frozen_chunks where study_id=$1)").bind(id).fetch_one(&pool).await.unwrap());
+                    assert!(db::pending_stop(&pool).await.unwrap().is_none());
+                    assert!(db::claim(&pool,Some(&json!(config))).await.unwrap().is_none());
+                    eprintln!("{} study={id} seq={seq} {status} evaluated={} passes={} winner={} score={} shift={} original_minutes={}",
+                        spec.algorithm_id,outcome.progress.evaluated_candidates,outcome.detector_passes,result["best"]["trialIndex"],
+                        result["best"]["score"],result["best"]["analytics"]["timeShiftMinutes"],original.minutes.points.len());
                 }
                 assert_eq!(result["progress"]["evaluatedCandidates"],trials);
                 assert!(result["best"].is_object() && !private);
