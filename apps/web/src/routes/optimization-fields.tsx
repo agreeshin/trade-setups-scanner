@@ -8,23 +8,36 @@ import { InstrumentPicker, type CatalogInstrument } from "./instrument-picker";
 import { ANALYTICS_SEARCH_FIELDS, restoreStudyDirection, type DomainDrafts, type ScopeDraft, type SearchField } from "./optimization-form";
 import { localTimezoneLabel, nowOnTodayDateChange, type Algorithm } from "./platform-controls";
 import { algorithmParameterLabel, formatParameter, groupIndicatorParameters, unlistedParameters } from "../lib/algorithm-parameters";
-import { ParameterInput, TimeframeChoices } from "../components/algorithm-parameter-input";
+import { EnumChoices, ParameterInput, TimeframeChoices } from "../components/algorithm-parameter-input";
+
+function baselineHint(field: SearchField) {
+  switch (field.type) {
+    case "enum": return "Выберите один вариант.";
+    case "timeframe_list": return "Первый таймфрейм имеет наивысший приоритет. Добавляйте периоды и меняйте порядок стрелками.";
+    case "timeframe_set": return "Непустой набор различных допустимых TF.";
+    case "boolean": return "Включите или выключите параметр.";
+    case "nullable": return "null — гейт отключён; 0 — отдельный числовой порог";
+    default: return [field.min !== undefined ? `от ${field.min}` : "", field.max !== undefined ? `до ${field.max}` : "", field.type === "integer" ? "целое число" : "десятичная точка"].filter(Boolean).join(" ");
+  }
+}
 
 function DomainControls({ fields, value, onChange }: { fields: SearchField[]; value: DomainDrafts; onChange: (next: DomainDrafts) => void }) {
   const renderField = (field: SearchField) => {
     const label = algorithmParameterLabel(field);
     const draft = value[field.key]!;
+    const Choices = field.type === "enum" ? EnumChoices : field.type === "timeframe_set" || field.type === "timeframe_list" ? TimeframeChoices : null;
+    const hint = field.type === "enum" ? "Отметьте один или несколько вариантов" : field.type === "timeframe_list" ? "Каждый порядок таймфреймов — отдельный вариант" : field.type === "timeframe_set" ? "Каждый набор TF — отдельный вариант" : "Через запятую";
     const update = (patch: Partial<typeof draft>) => onChange({ ...value, [field.key]: { ...draft, ...patch } });
     return <fieldset key={field.key} className="grid min-w-0 gap-3 rounded-md border border-input p-3 sm:grid-cols-2">
-      <legend className="px-1 font-medium">{label}{field.unit && label === field.label ? ` (${field.unit})` : ""}</legend>
-      <Field label={`Baseline: ${label}`} hint={field.type === "timeframe_set" ? "Непустой набор различных допустимых TF." : field.type === "boolean" ? "true / false" : field.type === "nullable" ? "null — гейт отключён; 0 — отдельный числовой порог" : `${field.min}..${field.max}${field.type === "integer" ? ", целое" : ", десятичная точка"}`}>
+      <legend className="max-w-full px-1 font-medium">{label}{field.unit && label === field.label ? ` (${field.unit})` : ""}</legend>
+      <Field className="min-w-0 content-start" label={`Baseline: ${label}`} hint={baselineHint(field)}>
         {(control) => <ParameterInput {...control} field={field} label={`Baseline: ${label}`} value={draft.baseline} onChange={(baseline) => update({ baseline })} />}
       </Field>
-      <div className="grid gap-2">
+      <div className="grid min-w-0 content-start gap-2">
         <label className="flex items-center gap-2 text-sm"><Checkbox checked={draft.search} onCheckedChange={(checked) => update({ search: checked === true })} />Подбирать: {label}</label>
-        <fieldset disabled={!draft.search}>
-          <Field label={`Значения: ${label}`} hint={`${field.type === "timeframe_set" ? "Каждый набор TF — отдельный вариант" : "Через запятую"}, до ${field.optimization?.maxChoices ?? 256} значений. Выключенный подбор фиксирует baseline.`}>
-            {(control) => field.type === "timeframe_set" ? <TimeframeChoices {...control} field={field} label={`Значения: ${label}`} value={draft.values} onChange={(values) => update({ values })} />
+        <fieldset className="min-w-0" disabled={!draft.search}>
+          <Field label={`Значения: ${label}`} hint={`${hint}, до ${field.optimization?.maxChoices ?? 256} значений. При выключенном подборе используется исходное значение.`}>
+            {(control) => Choices ? <Choices {...control} field={field} label={`Значения: ${label}`} value={draft.values} onChange={(values) => update({ values })} />
               : <Input {...control} maxLength={8192} value={draft.values} onChange={(event) => update({ values: event.target.value })} />}
           </Field>
         </fieldset>
