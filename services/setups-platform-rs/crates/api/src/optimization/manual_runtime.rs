@@ -200,7 +200,7 @@ pub(super) async fn execute_with_native(pool:&PgPool,job:Job,url:&str,key:&str,f
 #[allow(clippy::too_many_arguments)]
 async fn inner(pool:&PgPool,job:&Job,spec:StudyRequest,url:&str,key:&str,fallback:&OptimizationConfig,stop:&CancellationToken,latest:&mut Latest)->Result<Exit,JobError> {
     let config=config(job,fallback)?;
-    if spec.algorithm_id=="triangles" {
+    if setups_domain::triangles::manual_triangle_identity(&spec.algorithm_id).is_some() {
         return frozen_triangles(pool,job,&spec,&config,stop,latest,Some((url,key))).await;
     }
     let expected_identity=identity(job,&config);
@@ -321,7 +321,7 @@ async fn frozen_triangles(pool:&PgPool,job:&Job,spec:&StudyRequest,config:&Optim
         if spec.instruments.len()>config.max_instruments || !config.manual.validate() {
             return Err(JobError::new("resource_limit","Triangle scope or storage limit"));
         }
-        let start:chrono::DateTime<chrono::Utc>=sqlx::query_scalar("select execution_started_at from optimization_studies where id=$1 and owner_id=$2 and manual_execution_epoch=$3 and manual_execution_reserved and algorithm_id='triangles' and spec=$4 and manual_limits=$5")
+        let start:chrono::DateTime<chrono::Utc>=sqlx::query_scalar("select execution_started_at from optimization_studies where id=$1 and owner_id=$2 and manual_execution_epoch=$3 and manual_execution_reserved and algorithm_id=spec->>'algorithmId' and spec=$4 and manual_limits=$5")
             .bind(job.study.id).bind(&job.study.owner_id).bind(job.epoch).bind(&job.study.spec).bind(&job.limits)
             .fetch_one(pool).await.map_err(setups_db::DbError::from).map_err(database)?;
         let closed=start.timestamp().div_euclid(60)*60;
@@ -423,7 +423,7 @@ pub(super) async fn settle_stop_with_native(pool:&PgPool,job:Job,fallback:&Optim
     loop {
     let result=async {
         let config=config(&job,fallback)?;let spec:StudyRequest=serde_json::from_value(job.study.spec.clone()).map_err(|e|JobError::new("invalid_persisted_spec",e.to_string()))?;
-        if spec.algorithm_id=="triangles" {
+        if setups_domain::triangles::manual_triangle_identity(&spec.algorithm_id).is_some() {
             let mut stopped=job.clone();
             stopped.study.status="cancel_requested".into();
             let mut latest=Latest{progress:initial_progress(&spec),events:VecDeque::new()};

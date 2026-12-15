@@ -96,7 +96,8 @@ pub fn prepare_directional_triangle_search(spec: &mut StudyRequest) -> Result<()
 pub fn admit_manual_triangles(spec: &mut StudyRequest) -> Result<(), StudyError> {
     validate_triangle_scope(spec)?;
     // Expand baseline defaults but preserve the submitted lists in the receipt.
-    spec.algorithm_params = triangle_axes(spec, None)?.0;
+    let side = (spec.algorithm_id != TRIANGLES_IDENTITY.algorithm_id).then_some(spec.direction);
+    spec.algorithm_params = triangle_axes(spec, side)?.0;
     Ok(())
 }
 
@@ -2367,7 +2368,8 @@ mod tests {
             assert!(Search::with_rng(&spec,true,p).is_ok());
             assert!(Search::with_rng(&spec,true,SearchParameters::Directional(other)).is_err());
             assert!(Search::with_rng(&spec,true,SearchParameters::Triangles).is_err());
-            assert!(admit_manual_triangles(&mut spec.clone()).is_err());
+            assert!(admit_manual_triangles(&mut spec.clone()).is_ok());
+            assert!(admit_manual_triangles(&mut StudyRequest { direction: other, ..spec.clone() }).is_err());
             assert!(request_hash(&spec,p).is_ok());
             assert!(request_hash(&spec,SearchParameters::Directional(other)).is_err());
             assert!(request_hash(&spec,SearchParameters::Triangles).is_err());

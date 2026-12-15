@@ -2,12 +2,23 @@ use super::*;
 
 pub const CODEC: &str = "triangles@1/precise-1m-cbor-2";
 
+fn validate_spec(job: &Job) -> Result<(),DbError> {
+    let spec = &job.study.spec;
+    let identity = spec["algorithmId"].as_str().and_then(setups_domain::triangles::manual_triangle_identity)
+        .ok_or_else(||invalid("triangle study identity mismatch"))?;
+    if spec["algorithmVersion"] != identity.version {
+        return Err(invalid("triangle study version mismatch"));
+    }
+    Ok(())
+}
+
 // reserve holds the study fence and artifact lock. Only discard an intact
 // staging prefix from a prior claim, never a damaged seal or a Play input.
 pub(super) async fn check_unsealed(tx:&mut Transaction<'_,Postgres>,job:&Job,desired:usize,limits:&Limits)->Result<(),DbError> {
+    validate_spec(job)?;
     let valid:bool=sqlx::query_scalar("select exists(
         select 1 from optimization_studies s join manual_runtime_artifacts a on a.study_id=s.id
-        where s.id=$1 and s.algorithm_id='triangles' and s.spec=$2 and s.manual_limits=$3
+        where s.id=$1 and s.algorithm_id=s.spec->>'algorithmId' and s.spec=$2 and s.manual_limits=$3
           and s.manual_execution_reserved and s.manual_execution_epoch>1
           and ((s.status='running' and s.manual_control_revision=1) or (s.status='pausing' and s.manual_control_revision=2))
           and a.snapshot_manifest is null and a.observation_cutoff is null
@@ -38,7 +49,8 @@ impl Pin {
             || row.get::<Option<i64>,_>("observation_cutoff")!=Some(self.observed) {
             return Err(invalid("triangle checkpoint manifest mismatch"));
         }
-        let valid:bool=sqlx::query_scalar("select algorithm_id='triangles' and spec=$2 and manual_limits is not distinct from $3 from optimization_studies where id=$1")
+        validate_spec(job)?;
+        let valid:bool=sqlx::query_scalar("select algorithm_id=spec->>'algorithmId' and spec=$2 and manual_limits is not distinct from $3 from optimization_studies where id=$1")
             .bind(job.study.id).bind(&job.study.spec).bind(&job.limits).fetch_one(&mut **tx).await?;
         if !valid {return Err(invalid("triangle checkpoint study mismatch"));}
         Ok(())
@@ -73,8 +85,8 @@ pub(super) fn recovery_manifest(job: &Job, id: &Value, value: Value, observed: O
     // The full typed request digest and stream are verified on load, before resume.
     let limits: Limits = serde_json::from_value(id["limits"].clone()).map_err(crate::json_error)?;
     let decoded = id["maxDecoded"].as_u64().unwrap_or(0);
-    if job.study.spec["algorithmId"] != "triangles" || job.study.spec["algorithmVersion"] != "1"
-        || id["codec"] != CODEC || id["studyId"] != job.study.id || id["ownerId"] != job.study.owner_id
+    validate_spec(job)?;
+    if id["codec"] != CODEC || id["studyId"] != job.study.id || id["ownerId"] != job.study.owner_id
         || id.get("pins") != Some(job.limits.as_ref().unwrap_or(&Value::Null))
         || serde_json::from_value::<[u8; 32]>(id["request"].clone()).is_err()
         || !matches!((id["cutoff"].as_i64(), observed), (Some(end), Some(at)) if end % 60 == 0 && at <= end)
@@ -105,7 +117,8 @@ async fn check_read(tx:&mut Transaction<'_,Postgres>,job:&Job)->Result<(),DbErro
 pub async fn check_job(pool: &PgPool, job: &Job) -> Result<(), DbError> {
     let mut tx = pool.begin().await?;
     check_read(&mut tx,job).await?;
-    let ok: bool = sqlx::query_scalar("select algorithm_id='triangles' and spec=$2 and spec->>'algorithmId'='triangles' and spec->>'algorithmVersion'='1' from optimization_studies where id=$1")
+    validate_spec(job)?;
+    let ok: bool = sqlx::query_scalar("select algorithm_id=spec->>'algorithmId' and spec=$2 from optimization_studies where id=$1")
         .bind(job.study.id).bind(&job.study.spec).fetch_one(&mut *tx).await?;
     if !ok {return Err(invalid("triangle study identity mismatch"));}
     tx.commit().await?;

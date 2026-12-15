@@ -297,7 +297,7 @@ async fn triangle_catalog_pg_manual_and_drafts() {
             assert_eq!(triangle["id"], id);
             assert_eq!(triangle["version"], "1");
             assert_eq!(triangle["manualOnly"], true);
-            assert_eq!(triangle["manualSupported"], false);
+            assert_eq!(triangle["manualSupported"], true);
             assert_eq!(triangle["draftSupported"], true);
             assert_eq!(triangle["enabled"], false);
             assert_eq!(triangle["liveSupport"], json!({"fixed":false,"adaptive":false}));
@@ -326,8 +326,8 @@ async fn triangle_catalog_pg_manual_and_drafts() {
             spec["algorithmVersion"] = json!("1");
             spec["algorithmParams"] = params;
             spec["algorithmSearch"] = json!({});
-            spec["direction"] = json!(direction);
-            assert_eq!(send(reqwest::Method::POST, "/v1/optimization-studies", spec, StatusCode::BAD_REQUEST).await["error"], "unknown_algorithm");
+            spec["direction"] = json!(opposite);
+            assert_eq!(send(reqwest::Method::POST, "/v1/optimization-studies", spec, StatusCode::BAD_REQUEST).await["error"], "invalid_request");
         }
         assert!(send(GET, draft, Value::Null, StatusCode::OK).await["value"].is_null());
         let value = json!({"version":1,"shared":{"algorithmDomains":{

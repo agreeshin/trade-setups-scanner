@@ -7,6 +7,11 @@ use setups_indicators::{DirectionalTriangles, TriangleParams};
 mod search;
 pub use search::{MAX_COORDINATE_CHOICES, TriangleSearchDomains, triangles_fields};
 
+pub fn manual_triangle_identity(id: &str) -> Option<AlgorithmIdentity> {
+    [TRIANGLES_IDENTITY, DirectionalTrianglesParams::<true>::IDENTITY, DirectionalTrianglesParams::<false>::IDENTITY]
+        .into_iter().find(|identity| identity.algorithm_id == id)
+}
+
 pub const TRIANGLES_IDENTITY: AlgorithmIdentity = AlgorithmIdentity {
     algorithm_id: "triangles",
     version: "1",

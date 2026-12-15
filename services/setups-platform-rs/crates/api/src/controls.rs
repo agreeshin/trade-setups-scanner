@@ -21,7 +21,7 @@ use setups_domain::resistance::{
     RESISTANCE_SHORT_ALGORITHM_ID, resistance_short_fields,
 };
 use setups_optimizer::ManualNumericModule;
-use setups_domain::triangles::{DirectionalTrianglesParams, TRIANGLES_IDENTITY};
+use setups_domain::triangles::DirectionalTrianglesParams;
 use setups_indicators::DirectionalTriangles;
 use setups_mdclient::MarketDataClient;
 use sqlx::postgres::PgPool;
@@ -158,7 +158,7 @@ pub(crate) fn algorithm_version(id: &str) -> Option<&'static str> {
 }
 
 pub(crate) fn manual_algorithm_version(id: &str) -> Option<&'static str> {
-    if id == TRIANGLES_IDENTITY.algorithm_id { Some(TRIANGLES_IDENTITY.version) } else { algorithm_version(id) }
+    setups_domain::triangles::manual_triangle_identity(id).map(|identity| identity.version).or_else(|| algorithm_version(id))
 }
 
 pub(crate) fn replay_adapter(id: &str) -> Option<(AlgorithmIdentity, crate::replay::ReplayAdapter)> {
@@ -343,7 +343,7 @@ fn triangle_card<const B: bool>() -> Option<Value> {
         "id": id, "version": identity.version, "name": name, "externalName": name,
         "description": "Поиск треугольников и вымпелов при распознавании, пробое или ретесте.",
         "studyDirections": [direction], "params": schema.defaults(), "fields": (schema.fields)(),
-        "draftSupported": true, "manualSupported": false, "manualOnly": true, "enabled": false, "liveSupport": catalog_live_support(id),
+        "draftSupported": true, "manualSupported": true, "manualOnly": true, "enabled": false, "liveSupport": catalog_live_support(id),
     }))
 }
 
@@ -1532,7 +1532,7 @@ mod tests {
     }
 
     #[test]
-    fn directional_cards_are_metadata_only() {
+    fn directional_cards_support_manual_only() {
         for (card, id, name, direction) in [
             (triangle_card::<true>().unwrap(), "triangles_bullish", "Бычьи треугольники", "long"),
             (triangle_card::<false>().unwrap(), "triangles_bearish", "Медвежьи треугольники", "short"),
@@ -1542,13 +1542,13 @@ mod tests {
             assert_eq!(card["externalName"], name);
             assert_eq!(card["studyDirections"], json!([direction]));
             assert_eq!(card["manualOnly"], true);
-            assert_eq!(card["manualSupported"], false);
+            assert_eq!(card["manualSupported"], true);
             assert_eq!(card["draftSupported"], true);
             assert_eq!(card["enabled"], false);
             assert_eq!(card["liveSupport"], json!({"fixed":false,"adaptive":false}));
             assert!(!algorithm_ids().any(|entry| entry == id));
             assert!(algorithm_registration(id).is_none());
-            assert!(manual_algorithm_version(id).is_none());
+            assert_eq!(manual_algorithm_version(id), Some("1"));
             assert!(manual_executor(id).is_none());
             assert!(replay_adapter(id).is_none());
             assert!(continuous_adapter(id).is_none());

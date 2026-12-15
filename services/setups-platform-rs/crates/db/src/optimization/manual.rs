@@ -187,11 +187,14 @@ pub async fn recover(pool:&PgPool)->Result<u64,DbError> {
             let row=sqlx::query("select * from optimization_studies where owner_id=$1 and origin='manual' and status='pausing' and id>$2 order by id limit 1")
                 .bind(&owner).bind(cursor).fetch_optional(&mut *tx).await?;
             let Some(row)=row else {break;};
-            let triangle=row.try_get::<&str,_>("algorithm_id")?=="triangles";
+            let algorithm=row.try_get::<String,_>("algorithm_id")?;
+            let triangle=setups_domain::triangles::manual_triangle_identity(&algorithm).is_some();
             let head=job(row)?;cursor=head.study.id;
             let valid=match artifact_manifest::<Value>(pool,&head,&Limits::default()).await {
                 Ok(Some(a))=>if let (Some(manifest),Some(_))=(a.manifest,a.checkpoint) {
-                    let checked=if triangle {
+                    let checked=if triangle && head.study.spec["algorithmId"] != algorithm {
+                        Err(invalid("triangle recovery algorithm mismatch"))
+                    } else if triangle {
                         triangles::recovery_manifest(&head,&a.identity,manifest,a.observation_cutoff)
                     } else {
                         crate::continuous::frozen::resistance::recovery_manifest(&a.identity,manifest,Limits::default().max_runtime_bytes as usize)

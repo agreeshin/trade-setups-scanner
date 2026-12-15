@@ -184,7 +184,7 @@ fn valid_directional_draft(direction: &str, value: &Value) -> bool {
 #[cfg(test)]
 mod native_readside_history_tests {
     #[test]
-    fn directional_drafts_and_history_do_not_admit_execution() {
+    fn directional_drafts_and_history_match_manual_versions() {
         use serde_json::json;
         for (id, direction, own, other) in [
             ("triangles_bullish", "long", "bullishAscending", "bearishAscending"),
@@ -192,7 +192,7 @@ mod native_readside_history_tests {
         ] {
             assert_eq!(super::triangle_direction(id), Some(direction));
             assert!(super::history_algorithm(id));
-            assert!(super::manual_algorithm_version(id).is_none());
+            assert_eq!(super::manual_algorithm_version(id), Some("1"));
             let valid = |d: &str, key: &str| super::valid_directional_draft(direction, &json!({"shared":{
                 "scope":{"direction":d}, "algorithmDomains":{key:{"baseline":"false"},"touchAtr":{"baseline":"0."}}
             }}));
@@ -377,7 +377,7 @@ async fn create_study(
         Err(_) => return response(StatusCode::BAD_REQUEST, json!({"error":"invalid_body"})),
     };
     // Manual creation only: do not advertise other executable adapters.
-    let exact = spec.algorithm_id == setups_domain::triangles::TRIANGLES_IDENTITY.algorithm_id;
+    let exact = setups_domain::triangles::manual_triangle_identity(&spec.algorithm_id).is_some();
     let Some(current) = manual_algorithm_version(&spec.algorithm_id) else {
         return response(
             StatusCode::BAD_REQUEST,

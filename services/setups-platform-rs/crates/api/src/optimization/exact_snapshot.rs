@@ -2653,6 +2653,59 @@ mod evaluation_tests {
             };
             assert!(setups_db::study_display::original_observed(&pool,"admin",id,None,"UTC").await.unwrap().is_some());
             assert_eq!(sqlx::query_scalar::<_,i64>("select count(*) from optimization_studies").fetch_one(&pool).await.unwrap(),1);
+            if !browser {
+                let client=reqwest::Client::builder().no_proxy().build().unwrap();
+                for (algorithm,side,other,symbol,frames,own,foreign,baseline,shift) in [
+                    ("triangles_bullish","long","short","ABC",["2m","1m"],"bullishAscending","bearishAscending",1.125,0),
+                    ("triangles_bearish","short","long","DEF",["1m","2m"],"bearishAscending","bullishAscending",-1.0,1),
+                ] {
+                    let mut body=json!(fixture().1);
+                    body["algorithmId"]=json!(algorithm);
+                    body["direction"]=json!(side);
+                    body["instruments"][0]["symbol"]=json!(symbol);
+                    body["algorithmParams"]["timeframes"]=json!(frames);
+                    body["maxTrials"]=json!(2);
+                    body["analyticsSearch"]=json!({"timeShiftMinutes":[0,1]});
+                    assert_eq!(client.post(&url).json(&body).send().await.unwrap().status().as_u16(),401);
+                    let post=async |request:&Value| client.post(&url).header("x-api-key","fixture").json(request).send().await.unwrap();
+                    let response=post(&body).await;
+                    let status=response.status();
+                    let queued=response.json::<Value>().await.unwrap();
+                    assert_eq!(status.as_u16(),202,"{queued}");
+                    assert_eq!(queued["status"],"queued");
+                    let id=queued["id"].as_i64().unwrap();
+                    let mut invalid=body.clone();
+                    invalid["direction"]=json!(other);
+                    assert_eq!(post(&invalid).await.status().as_u16(),400);
+                    let detail=loop {
+                        let detail=client.get(format!("{url}/{id}")).header("x-api-key","fixture").send().await.unwrap()
+                            .error_for_status().unwrap().json::<Value>().await.unwrap();
+                        match detail["status"].as_str() {
+                            Some("queued"|"running")=>tokio::time::sleep(Duration::from_millis(25)).await,
+                            Some("completed")=>break detail,
+                            _=>panic!("{algorithm}: {} {}",detail["status"],detail["error"]),
+                        }
+                    };
+                    let saved=setups_db::optimization::get(&pool,id).await.unwrap().unwrap();
+                    assert_eq!(detail["spec"],saved.spec);
+                    assert_eq!(saved.spec["algorithmId"],algorithm);
+                    assert_eq!(saved.spec["direction"],side);
+                    assert_eq!(saved.spec["algorithmParams"]["timeframes"],json!(frames));
+                    let best=&detail["result"]["best"];
+                    assert_eq!(best,&saved.result.unwrap()["best"]);
+                    assert_eq!(best["params"]["timeframes"],json!(frames),"{algorithm}: {best}");
+                    assert!(best["params"][own].is_boolean() && best["params"].get(foreign).is_none());
+                    assert_eq!(best["support"]["setupCount"],1);
+                    let matrix=best["matrix"].as_array().unwrap();
+                    assert_eq!(matrix.len(),4);
+                    assert_eq!(detail["result"]["progress"]["evaluatedCandidates"],2);
+                    assert_eq!(detail["result"]["baseline"]["score"],baseline);
+                    assert_eq!(best["analytics"]["timeShiftMinutes"],shift);
+                    assert!(matrix.iter().all(|cell|cell["tpCount"]==1 && cell["slCount"]==0),"{matrix:?}");
+                    eprintln!("{algorithm} study={id} queued -> completed {side} {frames:?} baseline={baseline} winning shift={shift}");
+                }
+                assert_eq!(sqlx::query_scalar::<_,i64>("select count(*) from optimization_studies").fetch_one(&pool).await.unwrap(),3);
+            }
         })).catch_unwind().await;
         server.abort();
         let shutdown=timeout(bound,async {
@@ -2690,12 +2743,14 @@ mod evaluation_tests {
                 async move {
                     let source=query["instrumentId"];
                     assert_eq!(query["toUnix"],900);
+                    let directional_short=source==43 && pause.is_none();
                     if let Some((connection,id,rev,reading))=pause {
                         if source==42 && !reading.load(std::sync::atomic::Ordering::SeqCst) {
                             assert!(matches!(db::control(&connection,"admin",id,rev,false).await.unwrap(),db::Control::Changed(_)));
                         }
                     }
-                    let rows:Vec<_>=fixture().0.rows.into_iter().filter(|(at,_)|*at<900).map(|(at,r)|json!({
+                    let snapshot=if directional_short { mixed_market().0.into_iter().nth(1).unwrap() } else { fixture().0 };
+                    let rows:Vec<_>=snapshot.rows.into_iter().filter(|(at,_)|*at<900).map(|(at,r)|json!({
                         "instrumentId":source,"openTimeUnix":at,"open":r.open.to_string(),"high":r.high.to_string(),
                         "low":r.low.to_string(),"close":r.close.to_string(),"volume":r.volume.to_string(),"quoteTurnover":"2.00"
                     })).collect();
