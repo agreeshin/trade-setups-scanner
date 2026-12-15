@@ -3,19 +3,20 @@ import { cleanup, fireEvent, render, screen, within } from "@testing-library/rea
 import userEvent from "@testing-library/user-event";
 import { afterEach, expect, it, vi } from "vitest";
 import { chartIndicatorCatalogFixture } from "../../test/chart-indicator-fixture";
-import { TRIANGLE_BOOLEAN_KEYS, TRIANGLE_NUMBER_KEYS, type ChartIndicator } from "../lib/chart-indicators";
+import { createChartIndicator, parseIndicatorCatalog, triangleBooleanKeys, TRIANGLE_NUMBER_KEYS, type ChartIndicator } from "../lib/chart-indicators";
 import { ChartIndicatorsDialog } from "./chart-indicators-dialog";
 import { parseChartWorkspace } from "../lib/chart-workspace";
 
 afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
-function Harness() {
-  const [settings, setSettings] = useState<ChartIndicator[]>([]);
+function Harness({ initial = [] }: { initial?: ChartIndicator[] }) {
+  const [settings, setSettings] = useState<ChartIndicator[]>(initial);
   return <><output data-testid="settings">{JSON.stringify(settings)}</output><ChartIndicatorsDialog indicators={settings} onChange={setSettings} timeframe="5m" /></>;
 }
 const settings = () => JSON.parse(screen.getByTestId("settings").textContent) as ChartIndicator[];
-async function open() {
-  const fetch = vi.fn(() => Promise.resolve(new Response(JSON.stringify(chartIndicatorCatalogFixture)))); vi.stubGlobal("fetch", fetch);
-  const user = userEvent.setup(); render(<Harness />); await user.click(screen.getByRole("button", { name: "Индикаторы" }));
+async function open(initial: ChartIndicator[] = []) {
+  const catalog = { ...chartIndicatorCatalogFixture, definitions: chartIndicatorCatalogFixture.definitions.filter(d => d.id !== "triangles") };
+  const fetch = vi.fn(() => Promise.resolve(new Response(JSON.stringify(catalog)))); vi.stubGlobal("fetch", fetch);
+  const user = userEvent.setup(); render(<Harness initial={initial} />); await user.click(screen.getByRole("button", { name: "Индикаторы" }));
   await screen.findByRole("button", { name: "Добавить RSI" }); return { user, fetch, dialog: screen.getByRole("dialog", { name: "Индикаторы" }) };
 }
 it("adds independent instances, validates final settings, hides without losing them, and removes only the addressed instance", async () => {
@@ -89,14 +90,49 @@ it("applies and persists independent imbalance source periods, fractional thresh
   fireEvent.submit(first.querySelector("form")!);
   expect(within(first).getByRole("alert")).toHaveTextContent("хотя бы один период"); expect(settings()[0]!.computation.params).toEqual(applied.computation.params);
 });
+it("keeps legacy visible without a catalog entry and isolates directional forms and hidden style", async () => {
+  const defs = parseIndicatorCatalog(chartIndicatorCatalogFixture).definitions;
+  const legacy = createChartIndicator(defs.find(d => d.id === "triangles")!, "old");
+  const bear = createChartIndicator(defs.find(d => d.id === "triangles_bearish")!, "bear");
+  Object.assign(bear.presentation.triangleStyle!, { bullishColor: "#123456", neutralArrowColor: "#345678" });
+  const { user, dialog } = await open([legacy, bear]);
+  const ui = within(dialog);
+  expect(ui.queryByRole("button", { name: "Добавить Треугольники" })).toBeNull();
+  await user.click(ui.getByRole("button", { name: "Добавить Бычьи треугольники" }));
+  const bull = settings()[2]!;
+  for (const [name, prefix] of [["Медвежьи треугольники 2", "Медвежий"], ["Бычьи треугольники 3", "Бычий"]] as const) {
+    const region = within(ui.getByRole("region", { name }));
+    const group = within(region.getByRole("group", { name: "Направления и формы" }));
+    const forms = group.getAllByRole("checkbox");
+    expect(forms).toHaveLength(3);
+    ["восходящий", "симметричный", "нисходящий"].forEach((shape, index) => {
+      expect(forms[index]).toHaveAccessibleName(`${prefix} ${shape}`);
+      expect(forms[index]).toBeChecked();
+    });
+    expect(region.queryByText(/^Искать /)).toBeNull();
+  }
+  const region = within(ui.getByRole("region", { name: "Медвежьи треугольники 2" }));
+  await user.click(region.getByRole("checkbox", { name: "Медвежий нисходящий" }));
+  await user.click(region.getByText("Оформление линий и меток"));
+  expect(region.queryByLabelText("Бычье: цвет линий")).toBeNull();
+  expect(region.queryByLabelText("Нейтральная метка и линии")).toBeNull();
+  fireEvent.change(region.getByLabelText("Медвежье: толщина линий"), { target: { value: "4" } });
+  await user.click(region.getByRole("button", { name: "Применить Медвежьи треугольники 2" }));
+  expect(settings()[1]!.presentation.triangleStyle).toEqual({ ...bear.presentation.triangleStyle, bearishWidth: 4 });
+  expect(settings()[1]!.computation.params).toEqual({ ...bear.computation.params, bearishDescending: false });
+  await user.click(ui.getByRole("button", { name: "Скрыть Треугольники 1" }));
+  expect(settings()[0]).toEqual({ ...legacy, visible: false });
+  await user.click(ui.getByRole("button", { name: "Удалить Треугольники 1" }));
+  expect(settings()).toHaveLength(2); expect(settings()[1]).toEqual(bull);
+});
 it("keeps triangle filters with their thresholds and opens help without applying changes", async () => {
   const { user, dialog } = await open();
-  await user.click(within(dialog).getByRole("button", { name: "Добавить Треугольники" }));
-  const region = within(dialog).getByRole("region", { name: "Треугольники 1" });
+  await user.click(within(dialog).getByRole("button", { name: "Добавить Медвежьи треугольники" }));
+  const region = within(dialog).getByRole("region", { name: "Медвежьи треугольники 1" });
   const ui = within(region);
   await user.click(ui.getByText("Расширенные параметры расчёта", { selector: "summary" }));
   const flags = ui.getAllByRole("checkbox").filter((flag) => flag.closest("fieldset"));
-  expect(flags).toHaveLength(TRIANGLE_BOOLEAN_KEYS.length);
+  expect(flags).toHaveLength(triangleBooleanKeys("triangles_bearish").length);
   for (const flag of flags) {
     const label = flag.closest("label")!;
     expect(within(label.parentElement!).getByRole("button", { name: `Пояснение: ${label.textContent}` })).toHaveAttribute("type", "button");
@@ -122,14 +158,14 @@ it("keeps triangle filters with their thresholds and opens help without applying
 });
 it("applies either triangle retracement filter independently without changing requirePole", async () => {
   const { user, dialog } = await open();
-  await user.click(within(dialog).getByRole("button", { name: "Добавить Треугольники" }));
-  const ui = within(within(dialog).getByRole("region", { name: "Треугольники 1" }));
+  await user.click(within(dialog).getByRole("button", { name: "Добавить Медвежьи треугольники" }));
+  const ui = within(within(dialog).getByRole("region", { name: "Медвежьи треугольники 1" }));
   await user.click(ui.getByText("Расширенные параметры расчёта", { selector: "summary" }));
   expect(ui.getByText(/нужен валидный флагшток/)).toBeInTheDocument();
   expect(settings()[0]!.computation.params).toMatchObject({ requirePoleCorrection: false, maxPoleCorrectionPct: 50, requireCounterCandle: false, maxCounterCandlePct: 40 });
   const correction = ui.getByRole("checkbox", { name: "Ограничить глубину коррекции флагштока" });
   const counter = ui.getByRole("checkbox", { name: "Ограничить откат одной свечой" });
-  const apply = ui.getByRole("button", { name: "Применить Треугольники 1" });
+  const apply = ui.getByRole("button", { name: "Применить Медвежьи треугольники 1" });
   for (const [label, value] of [["Максимальная глубина коррекции флагштока, %", "52.5"], ["Максимальный откат одной свечой, %", "48.25"]] as const) {
     const input = ui.getByLabelText(label);
     expect(input).toHaveAttribute("min", "0"); expect(input).toHaveAttribute("max", "100"); expect(input).toHaveAttribute("step", "any");
@@ -141,22 +177,22 @@ it("applies either triangle retracement filter independently without changing re
   expect(settings()[0]!.computation.params).toMatchObject({ requirePole: false, requirePoleCorrection: false, requireCounterCandle: true });
 });
 it("adds triangles v1, preserves ordered periods, expands presets and persists all advanced computation/style settings", async () => {
-  const { user, dialog } = await open(); await user.click(within(dialog).getByRole("button", { name: "Добавить Треугольники" }));
-  const first = within(dialog).getByRole("region", { name: "Треугольники 1" }); const initial = settings()[0]!;
-  expect(initial.computation).toMatchObject({ definitionId: "triangles", version: 1, params: { timeframes: ["5m", "15m", "30m", "1h", "4h"], minTouches: 5, minCompressionPct: 25, atrPeriod: 14, requirePole: false, requireVolumeFade: false, requireVolumeSpike: false } });
+  const { user, dialog } = await open(); await user.click(within(dialog).getByRole("button", { name: "Добавить Бычьи треугольники" }));
+  const first = within(dialog).getByRole("region", { name: "Бычьи треугольники 1" }); const initial = settings()[0]!;
+  expect(initial.computation).toMatchObject({ definitionId: "triangles_bullish", version: 1, params: { timeframes: ["5m", "15m", "30m", "1h", "4h"], minTouches: 5, minCompressionPct: 25, atrPeriod: 14, requirePole: false, requireVolumeFade: false, requireVolumeSpike: false } });
   expect(initial.presentation.triangleStyle).toMatchObject({ bullishColor: "#22c55e", bearishColor: "#ef4444", bullishArrowColor: "#22c55e", bullishTextColor: "#22c55e", bearishTextColor: "#ef4444", showTouches: true, showCompleted: true });
   await user.click(within(first).getByRole("button", { name: "Выше 15m" })); await user.click(within(first).getByRole("button", { name: "Удалить период 30m" }));
   await user.selectOptions(within(first).getByLabelText("Добавить период"), "1m"); await user.click(within(first).getByRole("button", { name: "Добавить период" }));
   await user.selectOptions(within(first).getByLabelText("Пресет касаний / сжатия"), "6:35");
   await user.click(within(first).getByText("Расширенные параметры расчёта", { selector: "summary" }));
-  await user.click(within(first).getByRole("checkbox", { name: "Искать медвежьи" })); await user.click(within(first).getByRole("checkbox", { name: "Требовать флагшток" }));
+  await user.click(within(first).getByRole("checkbox", { name: "Бычий восходящий" })); await user.click(within(first).getByRole("checkbox", { name: "Требовать флагшток" }));
   const filter = within(first).getByRole("checkbox", { name: "Полноценные колебания" });
   expect(filter).not.toBeChecked();
   await user.click(filter);
   const upper = within(first).getByLabelText("Мин. свечей в верхней трети, %");
   expect(upper).toHaveValue(20);
   await user.clear(upper); await user.type(upper, "85");
-  await user.click(within(first).getByRole("button", { name: "Применить Треугольники 1" }));
+  await user.click(within(first).getByRole("button", { name: "Применить Бычьи треугольники 1" }));
   expect(within(first).getByText(/Сумма долей свечей/)).toBeInTheDocument();
   await user.clear(upper); await user.type(upper, "22.5");
   await user.clear(within(first).getByLabelText("Мин. касаний")); await user.type(within(first).getByLabelText("Мин. касаний"), "10");
@@ -166,8 +202,8 @@ it("adds triangles v1, preserves ordered periods, expands presets and persists a
   await user.clear(within(first).getByLabelText("Бычье: цвет линий")); await user.type(within(first).getByLabelText("Бычье: цвет линий"), "#123456");
   await user.clear(within(first).getByLabelText("Размер стрелки, px")); await user.type(within(first).getByLabelText("Размер стрелки, px"), "18");
   await user.click(within(first).getByRole("checkbox", { name: "Показывать разрушенные" }));
-  await user.click(within(first).getByRole("button", { name: "Применить Треугольники 1" }));
-  const applied = settings()[0]!; expect(applied.computation.params).toMatchObject({ timeframes: ["15m", "5m", "1h", "4h", "1m"], bearish: false, requirePole: true, minTouches: 10, minCompressionPct: 40, gapLeftMinutes: 0 });
+  await user.click(within(first).getByRole("button", { name: "Применить Бычьи треугольники 1" }));
+  const applied = settings()[0]!; expect(applied.computation.params).toMatchObject({ timeframes: ["15m", "5m", "1h", "4h", "1m"], bullishAscending: false, requirePole: true, minTouches: 10, minCompressionPct: 40, gapLeftMinutes: 0 });
   expect(applied.computation.params).toMatchObject({ requireOscillations: true, minUpperThirdPct: 22.5, minLowerThirdPct: 20, minTransitions: 3 });
   expect(applied.presentation.triangleStyle).toMatchObject({ bullishColor: "#123456", arrowSize: 18, showInvalidated: false });
   expect(parseChartWorkspace({ revision: 1, selectedInstrumentId: 7, pins: [], views: {}, indicators: [applied], rsiPanelRatio: 0.25 }).indicators[0]).toEqual(applied);

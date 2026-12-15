@@ -11,7 +11,7 @@ import { effectiveTimezone, formatUnix, subscribeInterfaceSettings } from "./dat
 import { randomRequestId } from "./utils";
 import { centeredPriceRange, chartRequestRange, logicalToView, screenBuckets, timeAtLogical, viewToLogical, zoomLogicalRange, type ChartPriceRange, type ChartView } from "./chart-navigation";
 import { ChartIndicatorRenderer } from "./chart-indicator-renderer";
-import { MAX_CHART_INDICATORS, MAX_INDICATOR_ITEMS, computationKey, imbalanceSegmentKey, indicatorName, qualityLabel, requestChartIndicators, type ChartIndicator, type IndicatorResponse, type IndicatorStatus } from "./chart-indicators";
+import { MAX_CHART_INDICATORS, MAX_INDICATOR_ITEMS, computationKey, imbalanceSegmentKey, indicatorName, isTriangleId, qualityLabel, requestChartIndicators, type ChartIndicator, type IndicatorResponse, type IndicatorStatus } from "./chart-indicators";
 import { ChartLiveClient, MAX_LIVE_CANDLES, type ChartLiveCandle, type ChartLiveStatus, type ChartLiveTransport } from "./chart-live";
 import { ChartSavedPositionPrimitive, type ChartSavedPosition } from "./chart-saved-position";
 import { ChartSavedCausesPrimitive, type ChartSavedCause } from "./chart-saved-causes";
@@ -816,7 +816,7 @@ export class ChartAdapter {
               entry.imbalanceSegments = [...new Map([...(old.imbalanceSegments ?? []), ...(entry.imbalanceSegments ?? [])].map((segment) => [imbalanceSegmentKey(segment), segment])).values()]
                 .filter((segment) => segment.startAt < domain.to && (segment.endAt === null || segment.endAt > domain.from));
               if (entry.imbalanceSegments.length > MAX_INDICATOR_ITEMS) throw new Error("Слишком много объектов индикатора для текущего окна.");
-            } else if (instance.definitionId === "triangles") {
+            } else if (isTriangleId(instance.definitionId)) {
               entry.triangles = [...new Map([...(old.triangles ?? []), ...(entry.triangles ?? [])].map((triangle) => [triangle.id, triangle])).values()]
                 .filter((triangle) => triangle.startAt < domain.to && triangle.endAt > domain.from);
               const items = entry.triangles.reduce((count, triangle) => count + 1 + triangle.touches.length + (triangle.pole ? 1 : 0), 0);

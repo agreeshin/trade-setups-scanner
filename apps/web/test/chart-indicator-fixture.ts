@@ -8,7 +8,7 @@ function shiftBucket(at: number, timeframe: ChartTimeframe, count: number): numb
   const date = new Date(at * 1000); return Date.UTC(date.getUTCFullYear(), date.getUTCMonth() + count, 1) / 1000;
 }
 
-export const chartIndicatorCatalogFixture = {
+const baseCatalog = {
   schemaVersion: 1,
   definitions: [
     { id: "pivot-high-ray", version: 1, parameters: [{ name: "leftMinutes", kind: "integer", default: 720, minimum: 1, maximum: 10080 }, { name: "rightMinutes", kind: "integer", default: 720, minimum: 1, maximum: 10080 }],
@@ -50,6 +50,14 @@ export const chartIndicatorCatalogFixture = {
       presentationDefaults: { color: "#22c55e", width: 2, lineStyle: "solid", overbought: null, oversold: null } },
   ], limits: { maxInstances: 8, maxViewportBuckets: 1000 },
 };
+const legacy = baseCatalog.definitions.find(d => d.id === "triangles")!;
+export const chartIndicatorCatalogFixture = { ...baseCatalog, definitions: [...baseCatalog.definitions,
+  ...(["bullish", "bearish"] as const).map(side => ({
+    ...structuredClone(legacy), id: `triangles_${side}`, name: side === "bullish" ? "Бычьи треугольники" : "Медвежьи треугольники",
+    parameters: structuredClone(legacy.parameters.filter(p => p.name !== side && !p.name.startsWith(side === "bullish" ? "bearish" : "bullish"))),
+    presentationDefaults: { ...legacy.presentationDefaults, color: side === "bullish" ? "#22c55e" : "#ef4444" },
+  })),
+] };
 export const pivotComputation = { instanceId: "pivot-1", definitionId: "pivot-high-ray", version: 1, params: { leftMinutes: 720, rightMinutes: 720 } } satisfies IndicatorComputation;
 export const rsiComputation = { instanceId: "rsi-1", definitionId: "rsi-wilder", version: 1, params: { length: 14 } } satisfies IndicatorComputation;
 export const divergenceComputation = { instanceId: "divergence-1", definitionId: "rsi-divergence", version: 2, params: { length: 14, leftBars: 3, rightBars: 2, maxLag: 1, maxDistance: 60, minMultiplicity: 2 } } satisfies IndicatorComputation;
@@ -71,11 +79,15 @@ export function chartIndicatorResponseFixture(scope: IndicatorScope, instances: 
       result.zones = ([{ id: "saved-zone-1", direction: "bearish", startAt: scope.from, endAt: scope.from + 120, throughAt: scope.from + 60, price: "120.12345678", rsi: "75.12345678", multiplicity: 2, endReason: "broken", anchor: { priceAt: scope.from, rsiAt: scope.from, price: "118.12345678", rsi: "80.12345678" } },
         { id: "saved-zone-2", direction: "bullish", startAt: scope.from + 240, endAt: null, throughAt: Math.min(scope.to - 60, scope.asOf), price: "90.12345678", rsi: "30.12345678", multiplicity: 3, endReason: null, anchor: { priceAt: scope.from + 240, rsiAt: scope.from + 240, price: "92.12345678", rsi: "25.12345678" } }] satisfies NonNullable<IndicatorResult["zones"]>)
         .filter((zone) => zone.startAt < scope.to && zone.throughAt <= scope.asOf);
-    } else if (instance.definitionId === "triangles") {
+    } else if (instance.definitionId === "triangles" || instance.definitionId === "triangles_bullish" || instance.definitionId === "triangles_bearish") {
       result.outputs = [{ name: "triangles", quality: { status: "ready" } }];
       result.triangles = [{ id: "triangle-a", timeframe: instance.params.timeframes[0]!, kind: "symmetrical", direction: "bullish", state: "active", startAt: scope.from, availableAt: scope.from + 300, endAt: Math.min(scope.from + 900, scope.asOf), upperStart: "120", upperEnd: "110", lowerStart: "90", lowerEnd: "100", touches: [
         { at: scope.from, price: "120", side: "upper" }, { at: scope.from + 120, price: "92", side: "lower" }, { at: scope.from + 240, price: "116", side: "upper" }, { at: scope.from + 300, price: "95", side: "lower" },
       ], compressionPct: 66.67, poleRatio: 1.8, pole: { startAt: scope.from - 600, endAt: scope.from, startPrice: "80", endPrice: "105" }, retestAt: null }];
+      if (instance.definitionId === "triangles_bearish") {
+        result.triangles[0]!.direction = "bearish";
+        result.triangles[0]!.pole!.startPrice = "130";
+      }
     } else if (instance.definitionId === "imbalance") {
       result.outputs = [{ name: "imbalance-segments", quality: { status: "ready" } }];
       result.imbalanceSegments = [

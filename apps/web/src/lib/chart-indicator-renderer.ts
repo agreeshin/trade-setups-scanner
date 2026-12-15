@@ -1,6 +1,6 @@
 import { LineSeries, LineStyle, version, type IChartApi, type IPriceLine, type IPrimitivePaneRenderer, type ISeriesApi, type ISeriesPrimitive, type Logical, type PrimitiveHoveredItem, type SeriesAttachedParameter, type UTCTimestamp } from "lightweight-charts";
 import { bucketAt, shiftBucket, type ChartRange, type ChartTimeframe } from "./chart-api";
-import { TRIANGLE_TIMEFRAMES, computationKey, defaultImbalanceStyles, defaultTriangleStyle, imbalanceSegmentKey, indicatorLineDash, indicatorName, qualityLabel, type ChartIndicator, type ImbalanceStyle, type IndicatorDivergence, type IndicatorImbalanceSegment, type IndicatorPresentation, type IndicatorRay, type IndicatorResponse, type IndicatorResult, type IndicatorTriangle, type IndicatorValue, type TrianglePresentation } from "./chart-indicators";
+import { TRIANGLE_TIMEFRAMES, computationKey, defaultImbalanceStyles, defaultTriangleStyle, imbalanceSegmentKey, indicatorLineDash, indicatorName, isTriangleId, qualityLabel, type ChartIndicator, type ImbalanceStyle, type IndicatorDivergence, type IndicatorImbalanceSegment, type IndicatorPresentation, type IndicatorRay, type IndicatorResponse, type IndicatorResult, type IndicatorTriangle, type IndicatorValue, type TrianglePresentation } from "./chart-indicators";
 import { logicalAtTime } from "./chart-navigation";
 import { formatUnix } from "./datetime-format";
 
@@ -566,7 +566,7 @@ export class ChartIndicatorRenderer {
     }
     this.imbalances.setSegments(segments);
     const triangles: RenderTriangle[] = [];
-    for (const item of this.settings) if (item.visible && item.computation.definitionId === "triangles") {
+    for (const item of this.settings) if (item.visible && isTriangleId(item.computation.definitionId)) {
       const style = item.presentation.triangleStyle ?? defaultTriangleStyle();
       for (const triangle of this.result(item)?.triangles ?? []) {
         if (triangle.state === "invalidated" ? !style.showInvalidated : triangle.state !== "active" && !style.showCompleted) continue;

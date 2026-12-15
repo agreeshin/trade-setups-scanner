@@ -1316,6 +1316,47 @@ test("same saved history renders the Rust oracle RSI and independent pivot rays"
   expect(fixture.errors).toEqual([]);
 });
 
+test("directional triangles restore independent layers and visibility after reload", async ({ page }) => {
+  const fixture = await chartFixture(page);
+  await page.route("**/v1/chart/indicators", route => route.fulfill({ json: { ...chartIndicatorCatalogFixture,
+    definitions: chartIndicatorCatalogFixture.definitions.filter(d => d.id !== "triangles") } }));
+  await page.goto("/chart"); await pricePane(page);
+  const open = page.getByRole("button", { name: "Индикаторы", exact: true });
+  const dialog = page.getByRole("dialog", { name: "Индикаторы" });
+  await open.click();
+  await expect(dialog.getByRole("button", { name: "Добавить Треугольники", exact: true })).toHaveCount(0);
+  for (const name of ["Бычьи треугольники", "Медвежьи треугольники"]) {
+    await dialog.getByRole("button", { name: `Добавить ${name}` }).click();
+    await expect(page.getByLabel("Состояние индикаторов")).toContainText(`${name}: готов`);
+  }
+  await expect.poll(() => fixture.workspace().indicators.length).toBe(2);
+  const bear = fixture.workspace().indicators[1]!;
+  const bull = dialog.getByRole("region", { name: "Бычьи треугольники 1" });
+  const shape = bull.getByRole("checkbox", { name: "Бычий восходящий" });
+  await shape.click(); await bull.getByRole("button", { name: "Применить Бычьи треугольники 1" }).click();
+  await expect.poll(() => fixture.workspace().indicators[0]?.computation.params).toMatchObject({ bullishAscending: false, bullishSymmetrical: true });
+  const saved = fixture.workspace().indicators;
+  expect(saved[1]).toEqual(bear);
+  expect(saved.map(i => i.computation.definitionId)).toEqual(["triangles_bullish", "triangles_bearish"]);
+  expect(saved[0]!.computation.instanceId).not.toBe(bear.computation.instanceId);
+  await expect.poll(() => fixture.indicatorRequests.at(-1)?.instances).toEqual([saved[0]!.computation]);
+  const reload = async (visible: ChartIndicator[]) => {
+    const before = fixture.indicatorRequests.length;
+    await page.reload(); await pricePane(page);
+    await expect(page.getByLabel("Состояние индикаторов")).toContainText("Медвежьи треугольники: готов");
+    const calls = fixture.indicatorRequests.slice(before).map(r => r.instances);
+    expect(calls).toHaveLength(visible.length);
+    for (const item of visible) expect(calls).toContainEqual([item.computation]);
+    await open.click(); await expect(shape).not.toBeChecked();
+  };
+  await reload(saved);
+  await bull.getByRole("button", { name: "Скрыть Бычьи треугольники 1" }).click();
+  await expect.poll(() => fixture.workspace().indicators).toEqual([{ ...saved[0], visible: false }, bear]);
+  await reload([bear]);
+  await expect(bull.getByRole("button", { name: "Показать Бычьи треугольники 1" })).toBeVisible();
+  expect(fixture.errors).toEqual([]);
+});
+
 test("server rays, real RSI gap/width 5, native price-RSI resize and style changes preserve loaded navigation", async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 900 }); const fixture = await chartFixture(page);
   await page.route("**/v1/chart/indicators", (route) => route.fulfill({ json: { ...chartIndicatorCatalogFixture, definitions: chartIndicatorCatalogFixture.definitions.map((definition) => definition.id === "pivot-high-ray" ? { ...definition, version: 2, parameters: [...definition.parameters, { name: "confirmationMinutes", kind: "integer", default: 60, minimum: 1, maximum: 1440 }] } : definition) } }));
@@ -1369,7 +1410,7 @@ test("indicator failures are visible and retryable without blocking candle navig
   await page.setViewportSize({ width: 1280, height: 900 }); const fixture = await chartFixture(page); fixture.failIndicators(true);
   await page.goto("/chart"); await expect.poll(async () => (await canvasPixels(page)).green).toBeGreaterThan(100);
   await page.getByRole("button", { name: "Индикаторы", exact: true }).click(); const dialog = page.getByRole("dialog", { name: "Индикаторы", exact: true });
-  await dialog.getByRole("button", { name: "Добавить RSI" }).click(); await dialog.getByRole("button", { name: "Закрыть", exact: true }).click();
+  await dialog.getByRole("button", { name: "Добавить RSI", exact: true }).click(); await dialog.getByRole("button", { name: "Закрыть", exact: true }).click();
   await expect(page.getByRole("alert")).toContainText("indicator_resource_limit");
   const count = fixture.reads.length; const rect = (await plot(page).boundingBox())!;
   await page.mouse.move(rect.x + 150, rect.y + 100); await page.mouse.down(); await page.mouse.move(rect.x + 650, rect.y + 100, { steps: 8 }); await page.waitForTimeout(250); expect(fixture.reads).toHaveLength(count);

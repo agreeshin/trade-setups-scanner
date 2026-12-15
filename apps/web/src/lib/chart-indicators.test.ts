@@ -4,6 +4,38 @@ import { IMBALANCE_TIMEFRAMES, MAX_INDICATOR_ITEMS, computationKey, createChartI
 const scope: IndicatorScope = { instrumentId: 7, timeframe: "1m", from: 60_000, to: 72_000, asOf: 73_200 };
 afterEach(() => vi.unstubAllGlobals());
 describe("server-only indicator wire", () => {
+  it("keeps directional identities, ordered periods and server geometry separate from legacy", () => {
+    const catalog = parseIndicatorCatalog(chartIndicatorCatalogFixture);
+    const pair = (["triangles_bullish", "triangles_bearish"] as const).map(id => {
+      const def = catalog.definitions.find(d => d.id === id)!;
+      const { computation } = createChartIndicator(def, id);
+      if (computation.definitionId !== id) throw new Error("fixture");
+      const other = id === "triangles_bullish" ? "bearish" : "bullish";
+      expect(Object.keys(computation.params).filter(k => /^(bullish|bearish)/.test(k))).toHaveLength(3);
+      expect(computationKey(computation)).not.toBe(computationKey({ ...computation, params: { ...computation.params, timeframes: [...computation.params.timeframes].reverse() } }));
+      expect(() => parseIndicatorCatalog({ ...catalog, definitions: [{ ...def, parameters: [...def.parameters, { name: other, kind: "boolean", default: false }] }] })).toThrow();
+      for (const change of [{ direction: other }, { direction: "neutral" }, { state: other === "bearish" ? "breakoutDown" : "breakoutUp" }]) {
+        const bad = chartIndicatorResponseFixture(scope, [computation]);
+        Object.assign(bad.instances[0]!.triangles![0]!, change);
+        expect(() => parseIndicatorResponse(bad, scope, [computation])).toThrow();
+      }
+      for (const change of [{ [other]: false }, { [`${other}Ascending`]: false }, { atrPeriod: 52 }]) {
+        const bad = structuredClone(chartIndicatorResponseFixture(scope, [computation]));
+        Object.assign(bad.instances[0]!.instance.params, change);
+        expect(() => parseIndicatorResponse(bad, scope, [computation])).toThrow();
+      }
+      const disabled = structuredClone(computation);
+      Object.assign(disabled.params, { [other === "bearish" ? "bullishAscending" : "bearishAscending"]: false });
+      const wrong = chartIndicatorResponseFixture(scope, [disabled]);
+      wrong.instances[0]!.triangles![0]!.kind = "ascending";
+      expect(() => parseIndicatorResponse(wrong, scope, [disabled])).toThrow();
+      return computation;
+    });
+    expect(new Set(pair.map(c => computationKey({ ...c, instanceId: "same" }))).size).toBe(2);
+    const all = [...pair, triangleComputation];
+    const response = chartIndicatorResponseFixture(scope, all);
+    expect(parseIndicatorResponse(response, scope, all).instances).toEqual(response.instances);
+  });
   it("creates triangles v1 with every PRD default, explicit styles and order-sensitive timeframes", () => {
     const definition = parseIndicatorCatalog(chartIndicatorCatalogFixture).definitions.find((item) => item.id === "triangles")!;
     const indicator = createChartIndicator(definition, "triangle-1"); expect(indicator.computation).toEqual(triangleComputation);

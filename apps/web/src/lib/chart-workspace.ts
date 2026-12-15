@@ -1,6 +1,6 @@
 import { useEffect, useState, useSyncExternalStore } from "react";
 import { CHART_TIMEFRAMES, bucketAt, bucketDistance, type ChartTimeframe } from "./chart-api";
-import { MAX_CHART_INDICATORS, indicatorColor, validImbalanceStyles, validImbalanceTimeframes, validTriangleParams, validTriangleStyle, type ChartIndicator } from "./chart-indicators";
+import { MAX_CHART_INDICATORS, indicatorColor, isTriangleId, validImbalanceStyles, validImbalanceTimeframes, validTriangleParams, validTriangleStyle, type ChartIndicator } from "./chart-indicators";
 import { apiFetch } from "./platform-api";
 
 export interface ChartPriceRange { min: number; max: number }
@@ -59,8 +59,9 @@ function parseWorkspaceIndicators(value: unknown): ChartIndicator[] {
         || !integer(params.maxLag, 0, 8) || !integer(params.maxDistance, 1, 10080) || !integer(params.minMultiplicity, 1, 32)) throw invalidIndicators();
     } else if (computation.definitionId === "imbalance") {
       if (!keys(params, ["timeframes", "minWidthPercent"]) || !validImbalanceTimeframes(params.timeframes) || typeof params.minWidthPercent !== "number" || !Number.isFinite(params.minWidthPercent) || params.minWidthPercent < 0) throw invalidIndicators();
-    } else if (computation.definitionId === "triangles") {
-      if (!validTriangleParams({ ...triangleFilterDefaults, ...params })) throw invalidIndicators();
+    } else if (isTriangleId(computation.definitionId)) {
+      const effective = computation.definitionId === "triangles" ? { ...triangleFilterDefaults, ...params } : params;
+      if (computation.instanceId.length > 64 || !validTriangleParams(effective, computation.definitionId)) throw invalidIndicators();
     } else throw invalidIndicators();
     if (typeof style.color !== "string" || !indicatorColor(style.color) || !integer(style.width, 1, 5) || typeof style.lineStyle !== "string" || !["solid", "dashed", "dotted"].includes(style.lineStyle)
       || typeof style.oversold !== "number" || typeof style.overbought !== "number" || !Number.isFinite(style.oversold) || !Number.isFinite(style.overbought)
@@ -70,7 +71,7 @@ function parseWorkspaceIndicators(value: unknown): ChartIndicator[] {
         || typeof style.bullishColor !== "string" || typeof style.bearishColor !== "string" || !indicatorColor(style.bullishColor) || !indicatorColor(style.bearishColor) || !integer(style.bullishOpacity, 0, 100) || !integer(style.bearishOpacity, 0, 100)) throw invalidIndicators();
     } else if (computation.definitionId === "imbalance") {
       if (!keys(style, ["color", "width", "lineStyle", "overbought", "oversold", "imbalanceStyles"]) || !validImbalanceStyles(style.imbalanceStyles)) throw invalidIndicators();
-    } else if (computation.definitionId === "triangles") {
+    } else if (isTriangleId(computation.definitionId)) {
       if (!keys(style, ["color", "width", "lineStyle", "overbought", "oversold", "triangleStyle"]) || !validTriangleStyle(style.triangleStyle)) throw invalidIndicators();
     } else if (!keys(style, ["color", "width", "lineStyle", "overbought", "oversold"])) throw invalidIndicators();
     ids.add(computation.instanceId);

@@ -52,6 +52,22 @@ const scope: IndicatorScope = { instrumentId: 7, timeframe: "5m", from: 60_000, 
 const config = (id: IndicatorId, instanceId: string) => createChartIndicator(parseIndicatorCatalog(chartIndicatorCatalogFixture).definitions.find((item) => item.id === id)!, instanceId);
 
 describe("bounded indicator Canvas primitives", () => {
+  it("isolates equal figure ids, styles and visibility by directional instance", () => {
+    const f = fixture(); const layer = new ChartIndicatorRenderer(f.chart, f.candles, "5m", () => scope, 0.25, vi.fn(), f.volumes);
+    const bull = config("triangles_bullish", "bull"); const bear = config("triangles_bearish", "bear");
+    bear.presentation.triangleStyle!.showTouches = false;
+    const response = chartIndicatorResponseFixture(scope, [bull.computation, bear.computation]);
+    const primitive = f.actualCandles.primitives.find(item => item instanceof ChartTrianglePrimitive)!;
+    for (const visible of [true, false]) {
+      layer.update([{ ...bull, visible }, bear], response);
+      const { target, context } = canvasTarget(); primitive.draw(target);
+      expect(context.arc).toHaveBeenCalledTimes(visible ? 4 : 0);
+      expect(primitive.describe("bear/triangle-a")).toContain("медвежий");
+      if (visible) expect(primitive.describe("bull/triangle-a")).toContain("бычий");
+      else expect(primitive.describe("bull/triangle-a")).toBeUndefined();
+    }
+    layer.dispose();
+  });
   it("draws both frozen triangle boundaries on same/lower TF with touches, pole, knowledge marker and tooltip", () => {
     const f = fixture(); const layer = new ChartIndicatorRenderer(f.chart, f.candles, "5m", () => scope, 0.25, vi.fn(), f.volumes);
     const setting = config("triangles", "triangle-1"); const response = chartIndicatorResponseFixture(scope, [triangleComputation]); layer.update([setting], response);
@@ -75,7 +91,8 @@ describe("bounded indicator Canvas primitives", () => {
     expect(context.lineTo).not.toHaveBeenCalled();
     expect(context.fillText).toHaveBeenCalledWith(direction === "bullish" ? "▼" : direction === "bearish" ? "▲" : "◆", 10, y);
     expect(context.fillText).toHaveBeenCalledWith("▷ 5m", 10, expect.any(Number));
-    const labelY = context.fillText.mock.calls.find(([text]) => text === "▷ 5m")![2];
+    const labelY: unknown = context.fillText.mock.calls.find(([text]) => text === "▷ 5m")![2];
+    if (typeof labelY !== "number") throw new Error("Missing triangle label coordinate");
     expect((labelY - y) * (direction === "bearish" ? 1 : -1)).toBeGreaterThan((12 + 11) / 2);
     expect(context.textAlign).toBe("center");
     expect(primitive.hitTest(10, y)?.externalId).toBe("triangle-1/triangle-a");

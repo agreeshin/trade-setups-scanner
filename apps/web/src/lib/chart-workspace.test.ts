@@ -11,6 +11,22 @@ let client: ChartWorkspaceClient | undefined;
 afterEach(() => { client?.stop(); client = undefined; vi.unstubAllGlobals(); });
 
 describe("zoom and per-instrument drawings", () => {
+  it("roundtrips legacy and independent directional settings without injecting hidden flags", () => {
+    const catalog = parseIndicatorCatalog(chartIndicatorCatalogFixture);
+    const indicators = ["triangles_bullish", "triangles_bearish", "triangles"].map(id => createChartIndicator(catalog.definitions.find(d => d.id === id)!, id));
+    indicators[1]!.visible = false;
+    indicators[1]!.presentation.triangleStyle!.textSize = 14;
+    Object.assign(indicators[0]!.computation.params, { timeframes: ["1M", "2m"], bullishDescending: false });
+    const workspace = { ...fresh(), indicators };
+    expect(parseChartWorkspace(JSON.parse(JSON.stringify(workspace)))).toEqual(workspace);
+    for (const i of [0, 1]) {
+      for (const patch of [{ bullish: true }, { bearish: false }, { [i ? "bullishDescending" : "bearishAscending"]: false }, { requirePoleCorrection: undefined }]) {
+        const bad = structuredClone(workspace);
+        Object.assign(bad.indicators[i]!.computation.params, patch);
+        expect(() => parseChartWorkspace(JSON.parse(JSON.stringify(bad)))).toThrow();
+      }
+    }
+  });
   const line = () => ({ ...defaultDrawingStyle("horizontal"), id: "line-1", kind: "horizontal" as const, color: "#11aAbB", points: [{ time: 123, price: 1.25 }] });
   it("keeps the last global style per kind across pairs and deletion of unsent figures", async () => {
     let finish!: (response: Response) => void;
@@ -77,10 +93,11 @@ describe("zoom and per-instrument drawings", () => {
     expect(Object.keys(tri.presentation.triangleStyle!)).toHaveLength(18);
     const horizontal = { ...defaultDrawingStyle("horizontal"), width: 3 };
     const trend = { ...defaultDrawingStyle("trend"), width: 4 };
-    let server = fresh();
+    const server = fresh();
     vi.stubGlobal("fetch", vi.fn((_url: string, init?: RequestInit) => {
       if (init?.body) {
-        const { revision, operation: op } = JSON.parse(String(init.body)) as { revision: number; operation: ChartWorkspaceOperation };
+        if (typeof init.body !== "string") throw new Error("Expected JSON body");
+        const { revision, operation: op } = JSON.parse(init.body) as { revision: number; operation: ChartWorkspaceOperation };
         expect(revision).toBe(server.revision);
         if (op.kind === "indicators") server.indicators = op.indicators;
         else if (op.kind === "drawings") {

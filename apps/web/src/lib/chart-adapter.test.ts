@@ -882,10 +882,10 @@ describe("indicators share the committed navigation plan but not candle failures
     expect(requests.filter((request) => request.instances[0]?.definitionId === "rsi-wilder").at(-1)?.scope.to).toBe(60_000);
     expect(layer.update.mock.calls.at(-1)![1]?.instances.some((entry) => entry.instance.definitionId === "rsi-wilder" && entry.values.length >= 4)).toBe(true);
   });
-  it.each([["15m", 900], ["1h", 3600]] as const)("keeps 15m triangles and their markers when panning %s back across loaded pages", async (tf, step) => {
+  it.each([["15m", 900, "triangles"], ["1h", 3600, "triangles"], ["15m", 900, "triangles_bullish"], ["1h", 3600, "triangles_bearish"]] as const)("keeps 15m triangles and their markers when panning %s by %i across pages for %s", async (tf, step, id) => {
     const from = 36_000;
-    const setting = indicatorSetting("triangles");
-    if (setting.computation.definitionId !== "triangles") throw new Error("Expected triangles");
+    const setting = indicatorSetting(id);
+    if (setting.computation.definitionId !== id) throw new Error("Expected triangles");
     setting.computation.params.timeframes = ["15m"];
     const requests = indicatorTransport(({ scope, instances }) => {
       const response = chartIndicatorResponseFixture(scope, instances);
