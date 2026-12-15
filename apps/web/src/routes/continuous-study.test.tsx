@@ -49,7 +49,7 @@ beforeEach(() => {
     const body: unknown = typeof init?.body === "string" ? JSON.parse(init.body) : null;
     requests.push({ path, method, body });
     const json = (data: unknown, status = 200) => Promise.resolve(new Response(JSON.stringify(data), { status }));
-    if (path === "/v1/algorithms") return json({ algorithms: [algorithm] });
+    if (path === "/v1/algorithms?scope=manual") return json({ algorithms: [algorithm] });
     if (path.startsWith("/v1/optimization-studies/actual/continuous?")) return json(actualContinuousFixture(new URL(path, "http://localhost").searchParams.get("algorithmId")!));
     if (path === "/v1/instruments") return json({ instruments: [{ id: 1, exchange: "bybit", category: "linear", symbol: "OLDUSDT", status: "Delisted" }] });
     if (path === "/v1/settings/ui") return json({ value: { replay: { symbols: "OLDUSDT" } } });
@@ -116,7 +116,7 @@ it("restores native resistance config and saves its nested baseline, subset doma
   let current: ContinuousProcess = { algorithmId: resistanceAlgorithm.id, status: "stopped", configRevision: 1, config, activeStudyId: null, phase: null, error: null, slots: [] };
   vi.stubGlobal("fetch", vi.fn((path: string, init?: RequestInit) => {
     const json = (body: unknown) => Promise.resolve(new Response(JSON.stringify(body)));
-    if (path === "/v1/algorithms") return json({ algorithms: [resistanceAlgorithm] });
+    if (path === "/v1/algorithms?scope=manual") return json({ algorithms: [resistanceAlgorithm] });
     if (path.startsWith("/v1/continuous-studies?")) return json({ processes: [current] });
     if (path.startsWith("/v1/adaptive-profiles?")) return json({ profiles: [], total: 0, offset: 0, limit: 50, limits: { totalProfiles: 50, runningProfiles: 30 }, blockedHandoffs: [] });
     if (path === "/v1/adaptive-live/resistance_short/permission") return json({ algorithmId: resistanceAlgorithm.id, enabled: false });
@@ -179,7 +179,7 @@ it("shows retained studies and standalone profiles when selecting the algorithm 
       requests.push({ path, method: init?.method ?? "GET", body: null });
       return Promise.resolve(new Response(JSON.stringify(body)));
     };
-    if (path === "/v1/algorithms") return json({ algorithms: [growth, drop] });
+    if (path === "/v1/algorithms?scope=manual") return json({ algorithms: [growth, drop] });
     if (path.startsWith("/v1/continuous-studies?")) return json({ processes: query.get("algorithmId") === drop.id ? [savedProcess] : [] });
     if (path.startsWith("/v1/adaptive-profiles?")) {
       const profiles = query.get("algorithmId") === drop.id ? savedProfiles : [];

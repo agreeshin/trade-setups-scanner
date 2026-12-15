@@ -30,6 +30,10 @@ const groups = [
   { title: "Качество данных и повторные сигналы", keys: ["cooldownMinutes", "maxGapPercent", "maxConsecutiveGapMinutes", "requiredRecentMinutes"] },
 ];
 
+function AlgorithmHeading({ algorithm }: { algorithm: Algorithm }) {
+  return <div className="flex min-w-0 items-center justify-center gap-2 text-center"><h3 className="min-w-0 text-lg font-semibold">{algorithmDisplayName(algorithm)} · {algorithm.version}</h3><InfoNote label="Описание алгоритма">{algorithm.description}</InfoNote></div>;
+}
+
 type SavedAlgorithm = Partial<Pick<Algorithm, "enabled" | "externalName">> & { adaptiveEnabled?: boolean };
 function AlgorithmForm({ algorithm, optimization, onSaved, onActivity, continuousRevision, cleanupRevision, selected, onCleanup, refreshStates }: { algorithm: Algorithm; optimization: OptimizationController; onSaved: (id: string, patch: SavedAlgorithm) => void; onActivity: (id: string, active: boolean) => void; continuousRevision: number; cleanupRevision: number; selected: boolean; onCleanup: () => void; refreshStates: () => void }) {
   const [liveMode, setLiveMode] = useState("flexible");
@@ -50,14 +54,7 @@ function AlgorithmForm({ algorithm, optimization, onSaved, onActivity, continuou
   const [params, setParams] = useState(() => Object.fromEntries(algorithm.fields.map((field) => [field.key, parameterText(getParameter(algorithm.params, field))])));
   const [baseline, setBaseline] = useState(algorithm.params);
   const optimizerAlgorithm = useMemo(() => ({ ...algorithm, params: baseline }), [algorithm, baseline]);
-  const [optimizationOpen, setOptimizationOpen] = useState(false);
-  const [optimizationIntent, setOptimizationIntent] = useState(0);
-  const [historySelection, setHistorySelection] = useState<{ id: number; open: boolean; triggerId: string; continuous: boolean; cleanupRevision: number } | null>(null);
-  const [deleteTarget, setDeleteTarget] = useState<(OptimizationStudyAction & { cleanupRevision: number }) | null>(null);
-  const selectedHistory = historySelection?.continuous && historySelection.cleanupRevision !== cleanupRevision ? null : historySelection;
-  const selectedDeleteTarget = deleteTarget?.origin === "continuous" && deleteTarget.cleanupRevision !== cleanupRevision ? null : deleteTarget;
-  const optimizerTriggerId = useId();
-  const historyRegionId = useId();
+  const { history, dialogs, optimizerTriggerId } = useResearchPanel(algorithm, optimization, selected && liveMode === "flexible", cleanupRevision, optimizerAlgorithm);
   const [enabled, setEnabled] = useState(algorithm.enabled);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -73,12 +70,6 @@ function AlgorithmForm({ algorithm, optimization, onSaved, onActivity, continuou
       onChange: (value: string) => { setParams({ ...params, [field.key]: value }); setSaved(false); } };
     if (triangles && field.type === "boolean") return <TriangleFlag key={field.key} {...props} />;
     return <Field key={field.key} label={props.label}>{(control) => <ParameterInput {...control} {...props} numeric />}</Field>;
-  };
-  const requestDelete = (study: OptimizationStudyAction) => {
-    optimization.clearError(); setDeleteTarget({ id: study.id, status: study.status, ...(study.origin ? { origin: study.origin } : {}), cleanupRevision });
-  };
-  const selectHistory = (id: number, triggerId: string, continuous: boolean) => {
-    setOptimizationOpen(false); setHistorySelection({ id, open: true, triggerId, continuous, cleanupRevision });
   };
   async function save(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -116,7 +107,7 @@ function AlgorithmForm({ algorithm, optimization, onSaved, onActivity, continuou
     { id: "constant", label: "Live-сканирование с постоянными параметрами", enabled: algorithm.enabled },
   ];
   return <><form onSubmit={(event) => { void save(event); }} className="grid min-w-0 gap-4">
-    <div className="flex min-w-0 items-center justify-center gap-2 text-center"><h3 className="min-w-0 text-lg font-semibold">{displayName} · {algorithm.version}</h3><InfoNote label="Описание алгоритма">{algorithm.description}</InfoNote></div>
+    <AlgorithmHeading algorithm={algorithm} />
     <Field label="Внешнее название алгоритма" hint="До 120 символов. Сохраняется при потере фокуса. Отдельная пользовательская подпись; служебное имя, ID, версия и старые сетапы не меняются.">{(control) => <Input {...control} maxLength={240} disabled={nameBusy} value={externalName} onChange={(event) => { setExternalName(event.target.value); setNameSaved(false); setNameError(null); }} onBlur={() => { void saveName(); }} onKeyDown={(event) => { if (event.key === "Enter") { event.preventDefault(); event.stopPropagation(); event.currentTarget.blur(); } }} />}</Field>
     {nameBusy && <p role="status" className="text-sm">Сохранение названия…</p>}
     {nameError && <Alert variant="destructive" role="alert">{nameError}</Alert>}
@@ -162,16 +153,44 @@ function AlgorithmForm({ algorithm, optimization, onSaved, onActivity, continuou
       </ContinuousControls>
     </ContinuousResearch>
     <Separator />
-    <section aria-labelledby={`${optimizerTriggerId}-optimizations`} className="grid min-w-0 gap-4">
-    <h4 id={`${optimizerTriggerId}-optimizations`} className="text-center font-semibold">Список проведённых исследований</h4>
-    {optimization.error && <Alert variant="destructive" role="alert">{optimization.error}<Button type="button" variant="outline" onClick={optimization.refresh}>Обновить статус оптимизации</Button></Alert>}
-    <OptimizationHistory id={historyRegionId} algorithmId={algorithm.id} algorithmName={displayName} controller={optimization} active={selected && liveMode === "flexible" && selectedHistory?.open !== true && selectedDeleteTarget === null} onSelect={selectHistory} onDelete={requestDelete} actions={<div className="flex flex-wrap gap-2">
-      <Button id={optimizerTriggerId} type="button" variant="outline" aria-label={`Запустить новое исследование ${displayName}`} onClick={() => { setHistorySelection((previous) => previous ? { ...previous, open: false } : null); setOptimizationIntent((value) => value + 1); setOptimizationOpen(true); }}>Запустить новое исследование</Button>
-    </div>} />
-    </section>
+    {history}
     </TabsContent>
     </Tabs>
   </form>
+    {dialogs}
+  </>;
+}
+
+function ManualResearch({ algorithm, optimization, selected }: { algorithm: Algorithm; optimization: OptimizationController; selected: boolean }) {
+  const { history, dialogs } = useResearchPanel(algorithm, optimization, selected);
+  return <div className="grid min-w-0 gap-4"><AlgorithmHeading algorithm={algorithm} />{history}{dialogs}</div>;
+}
+
+// Keep dialog submissions outside the live settings form, with focus targets inside its history.
+function useResearchPanel(algorithm: Algorithm, optimization: OptimizationController, active: boolean, cleanupRevision = 0, optimizerAlgorithm = algorithm) {
+  const displayName = algorithmDisplayName(algorithm);
+  const [optimizationOpen, setOptimizationOpen] = useState(false);
+  const [optimizationIntent, setOptimizationIntent] = useState(0);
+  const [historySelection, setHistorySelection] = useState<{ id: number; open: boolean; triggerId: string; continuous: boolean; cleanupRevision: number } | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<(OptimizationStudyAction & { cleanupRevision: number }) | null>(null);
+  const selectedHistory = historySelection?.continuous && historySelection.cleanupRevision !== cleanupRevision ? null : historySelection;
+  const selectedDeleteTarget = deleteTarget?.origin === "continuous" && deleteTarget.cleanupRevision !== cleanupRevision ? null : deleteTarget;
+  const optimizerTriggerId = useId();
+  const historyRegionId = useId();
+  const requestDelete = (study: OptimizationStudyAction) => {
+    optimization.clearError(); setDeleteTarget({ id: study.id, status: study.status, ...(study.origin ? { origin: study.origin } : {}), cleanupRevision });
+  };
+  const selectHistory = (id: number, triggerId: string, continuous: boolean) => {
+    setOptimizationOpen(false); setHistorySelection({ id, open: true, triggerId, continuous, cleanupRevision });
+  };
+  const history = <section aria-labelledby={`${optimizerTriggerId}-optimizations`} className="grid min-w-0 gap-4">
+    <h4 id={`${optimizerTriggerId}-optimizations`} className="text-center font-semibold">Список проведённых исследований</h4>
+    {optimization.error && <Alert variant="destructive" role="alert">{optimization.error}<Button type="button" variant="outline" onClick={optimization.refresh}>Обновить статус оптимизации</Button></Alert>}
+    <OptimizationHistory id={historyRegionId} algorithmId={algorithm.id} algorithmName={displayName} manualOnly={algorithm.manualOnly === true} controller={optimization} active={active && selectedHistory?.open !== true && selectedDeleteTarget === null} onSelect={selectHistory} onDelete={requestDelete} actions={<div className="flex flex-wrap gap-2">
+      <Button id={optimizerTriggerId} type="button" variant="outline" aria-label={`Запустить новое исследование ${displayName}`} onClick={() => { setHistorySelection((previous) => previous ? { ...previous, open: false } : null); setOptimizationIntent((value) => value + 1); setOptimizationOpen(true); }}>Запустить новое исследование</Button>
+    </div>} />
+    </section>;
+  const dialogs = <>
     <AlgorithmOptimizer key={optimizationIntent} createNew algorithm={optimizerAlgorithm} controller={optimization} open={optimizationOpen} onOpenChange={setOptimizationOpen} returnFocusId={optimizerTriggerId} onDelete={requestDelete} />
     <OptimizationStudyDialog id={selectedHistory?.id} algorithm={algorithm} controller={optimization} open={selectedHistory?.open === true} onOpenChange={(open) => setHistorySelection((previous) => previous ? { ...previous, open } : null)} returnFocusId={selectedHistory?.triggerId ?? historyRegionId} fallbackFocusId={historyRegionId} onDelete={requestDelete} />
     <OptimizationDeleteDialog target={selectedDeleteTarget} controller={optimization} fallbackFocusId={historyRegionId} onClose={() => setDeleteTarget(null)} onDeleted={(id) => {
@@ -180,6 +199,7 @@ function AlgorithmForm({ algorithm, optimization, onSaved, onActivity, continuou
       setDeleteTarget(null);
     }} />
   </>;
+  return { history, dialogs, optimizerTriggerId };
 }
 
 function hasEnabledLiveMode(algorithm: Pick<Algorithm, "enabled"> & { adaptiveEnabled?: boolean }): boolean {
@@ -197,15 +217,16 @@ function AlgorithmForms({ algorithms }: { algorithms: Algorithm[] }) {
   const [saved, setSaved] = useState<Record<string, SavedAlgorithm>>({});
   const onSaved = useCallback((id: string, patch: SavedAlgorithm) => setSaved((previous) => ({ ...previous, [id]: { ...previous[id], ...patch } })), []);
   // Keep metadata identity stable during refresh: open forms must not restore their draft over local edits.
-  const displayAlgorithms = useMemo(() => algorithms.map((algorithm) => ({ ...algorithm, enabled: saved[algorithm.id]?.enabled ?? algorithm.enabled, externalName: saved[algorithm.id]?.externalName ?? algorithmDisplayName(algorithm) })), [algorithms, saved]);
+  const displayAlgorithms = useMemo(() => algorithms.map((algorithm) => algorithm.manualOnly ? algorithm : ({ ...algorithm, enabled: saved[algorithm.id]?.enabled ?? algorithm.enabled, externalName: saved[algorithm.id]?.externalName ?? algorithmDisplayName(algorithm) })), [algorithms, saved]);
   const refreshStates = () => { optimization.refresh(); setContinuousRevision((value) => value + 1); };
   const items = algorithms.map((algorithm) => ({ id: algorithm.id, label: saved[algorithm.id]?.externalName ?? algorithmDisplayName(algorithm),
-    ...(hasEnabledLiveMode({ enabled: saved[algorithm.id]?.enabled ?? algorithm.enabled, adaptiveEnabled: saved[algorithm.id]?.adaptiveEnabled ?? false }) ? { status: "Live-сканирование включено" } : {}),
+    ...(!algorithm.manualOnly && hasEnabledLiveMode({ enabled: saved[algorithm.id]?.enabled ?? algorithm.enabled, adaptiveEnabled: saved[algorithm.id]?.adaptiveEnabled ?? false }) ? { status: "Live-сканирование включено" } : {}),
   }));
   return <>
     <PageSidebar label="Алгоритмы" items={items} value={selected} onValueChange={setSelected}>
     {displayAlgorithms.map((algorithm) => <PageSidebarPanel key={algorithm.id} value={algorithm.id}>
-      <AlgorithmForm algorithm={algorithm} optimization={optimization} onSaved={onSaved} onActivity={onActivity} continuousRevision={continuousRevision} cleanupRevision={cleanupRevision} selected={selected === algorithm.id} refreshStates={refreshStates} onCleanup={() => { refreshStates(); setCleanupRevision((value) => value + 1); }} />
+      {algorithm.manualOnly ? <ManualResearch algorithm={algorithm} optimization={optimization} selected={selected === algorithm.id} />
+        : <AlgorithmForm algorithm={algorithm} optimization={optimization} onSaved={onSaved} onActivity={onActivity} continuousRevision={continuousRevision} cleanupRevision={cleanupRevision} selected={selected === algorithm.id} refreshStates={refreshStates} onCleanup={() => { refreshStates(); setCleanupRevision((value) => value + 1); }} />}
     </PageSidebarPanel>)}
     {algorithms.length === 0 && <p className="text-sm text-muted-foreground">Алгоритмов пока нет.</p>}
   </PageSidebar></>;
@@ -215,7 +236,7 @@ export function AlgorithmSettings() {
   const [state, setState] = useState<PlatformState<{ algorithms: Algorithm[] }>>({ kind: "loading" });
   useEffect(() => {
     let cancelled = false;
-    void fetchPlatform<{ algorithms: Algorithm[] }>("/v1/algorithms").then((result) => { if (!cancelled) setState(result); });
+    void fetchPlatform<{ algorithms: Algorithm[] }>("/v1/algorithms?scope=manual").then((result) => { if (!cancelled) setState(result); });
     return () => { cancelled = true; };
   }, []);
   return <div className="grid gap-4">

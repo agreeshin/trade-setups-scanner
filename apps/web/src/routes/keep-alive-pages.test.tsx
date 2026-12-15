@@ -33,7 +33,7 @@ beforeEach(() => {
     if (path === "/v1/status") data = { platform: "ready", marketData: "ready" };
     if (path === "/v1/settings/ui") data = { value: {} };
     if (path.startsWith("/v1/optimization-studies/actual/continuous?")) data = actualContinuousFixture(new URL(path, "http://localhost").searchParams.get("algorithmId")!);
-    if (path === "/v1/algorithms") data = { algorithms: [{
+    if (path === "/v1/algorithms" || path === "/v1/algorithms?scope=manual") data = { algorithms: [{
       studyDirections: ["short", "long"],
       id: "price_volume_spike", name: "Рост цены и объёма", version: "1", description: "Общие настройки", enabled: true,
       params: { priceGrowthPct: "12" },
@@ -150,6 +150,7 @@ describe("keep-alive navigation tabs", () => {
     const algorithmsLink = navigation.getByRole("link", { name: "Алгоритмы" });
     expect(algorithmsLink).toHaveAttribute("href", "/algorithms");
     expect(requests.filter((path) => path === "/v1/algorithms")).toHaveLength(0);
+    expect(requests.filter((path) => path === "/v1/algorithms?scope=manual")).toHaveLength(0);
 
     await user.click(algorithmsLink);
     expect(screen.getByRole("heading", { level: 1, name: "Алгоритмы" })).toHaveClass("sr-only");
@@ -186,7 +187,8 @@ describe("keep-alive navigation tabs", () => {
     expect(fixedPanel.scrollTop).toBe(240);
     expect(growth).toHaveValue(15);
     expect(screen.getByRole("checkbox", { name: "Включён для live-сканирования" })).not.toBeChecked();
-    expect(requests.filter((path) => path === "/v1/algorithms")).toHaveLength(1);
+    expect(requests.filter((path) => path === "/v1/algorithms?scope=manual")).toHaveLength(1);
+    expect(requests.filter((path) => path === "/v1/algorithms")).toHaveLength(0);
     expect(mutations).toHaveLength(0);
   });
 

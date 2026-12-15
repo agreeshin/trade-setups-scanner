@@ -10,6 +10,7 @@ export interface Algorithm {
   id: string;
   name: string;
   externalName?: string;
+  manualOnly?: boolean;
   version: string;
   description: string;
   studyDirections: readonly [StudyDirection, ...StudyDirection[]];

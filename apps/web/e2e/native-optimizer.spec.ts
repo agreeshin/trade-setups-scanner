@@ -1,4 +1,5 @@
 import { expect, test, type Locator, type Page } from "@playwright/test";
+import { algorithmParameterLabel } from "../src/lib/algorithm-parameters";
 import { resistanceAlgorithm } from "../test/resistance-algorithm-fixture";
 import { resistanceManualStudy } from "../test/resistance-manual-result-fixture";
 import { resistanceContinuousStudy } from "../test/resistance-continuous-result-fixture";
@@ -88,10 +89,10 @@ function valueAt(params: OptimizationSpec["algorithmParams"], pointer: string): 
 }
 
 async function restoredCoordinates(dialog: Locator) {
-  for (const field of resistanceAlgorithm.fields) await expect(dialog.getByRole("checkbox", { name: `Подбирать: ${field.label}`, exact: true })).toBeChecked();
-  await expect(dialog.getByLabel("Baseline: Require bearish divergence", { exact: true })).toHaveValue("false");
-  await expect(dialog.getByRole("checkbox", { name: "Baseline: Divergence timeframes (ANY): 1M", exact: true })).toBeChecked();
-  await expect(dialog.getByRole("checkbox", { name: "Значения: Imbalance timeframes, набор 2: 1w", exact: true })).toBeChecked();
+  for (const field of resistanceAlgorithm.fields) await expect(dialog.getByRole("checkbox", { name: `Подбирать: ${algorithmParameterLabel(field)}`, exact: true })).toBeChecked();
+  await expect(dialog.getByLabel("Baseline: Требовать медвежью RSI-дивергенцию", { exact: true })).toHaveValue("false");
+  await expect(dialog.getByRole("checkbox", { name: "Baseline: Периоды RSI-дивергенции (ANY): 1M", exact: true })).toBeChecked();
+  await expect(dialog.getByRole("checkbox", { name: "Значения: Исходные периоды зон, набор 2: 1w", exact: true })).toBeChecked();
 }
 
 for (const viewport of [{ width: 1440, height: 960 }, { width: 375, height: 812 }]) {
@@ -107,19 +108,20 @@ for (const viewport of [{ width: 1440, height: 960 }, { width: 375, height: 812 
     const expectedBaseline: Record<string, unknown> = {};
     const expectedSearch: Record<string, unknown> = {};
     for (const field of resistanceAlgorithm.fields) {
-      await dialog.getByRole("checkbox", { name: `Подбирать: ${field.label}`, exact: true }).check();
+      const label = algorithmParameterLabel(field);
+      await dialog.getByRole("checkbox", { name: `Подбирать: ${label}`, exact: true }).check();
       if (field.type === "timeframe_set") {
         const baseline = field.key === "imbalance.timeframes" ? ["15m", "2h"] : ["2m", "1M"];
         const choices = field.key === "imbalance.timeframes" ? [["15m", "2h"], ["1w"]] : [["2m", "1M"], ["1h"]];
-        await subsets(dialog, `Baseline: ${field.label}`, baseline);
-        await dialog.getByRole("button", { name: `Удалить: Значения: ${field.label}, набор 3`, exact: true }).click();
-        for (const [index, choice] of choices.entries()) await subsets(dialog, `Значения: ${field.label}, набор ${index + 1}`, choice);
+        await subsets(dialog, `Baseline: ${label}`, baseline);
+        await dialog.getByRole("button", { name: `Удалить: Значения: ${label}, набор 3`, exact: true }).click();
+        for (const [index, choice] of choices.entries()) await subsets(dialog, `Значения: ${label}, набор ${index + 1}`, choice);
         expectedBaseline[field.key] = baseline; expectedSearch[field.key] = choices;
       } else {
         const baseline = field.type === "boolean" ? false : field.optimization!.values[1]!;
-        if (field.type === "boolean") await dialog.getByLabel(`Baseline: ${field.label}`, { exact: true }).selectOption("false");
-        else await dialog.getByLabel(`Baseline: ${field.label}`, { exact: true }).fill(String(baseline));
-        await dialog.getByLabel(`Значения: ${field.label}`, { exact: true }).fill(field.optimization!.values.map(String).join(", "));
+        if (field.type === "boolean") await dialog.getByLabel(`Baseline: ${label}`, { exact: true }).selectOption("false");
+        else await dialog.getByLabel(`Baseline: ${label}`, { exact: true }).fill(String(baseline));
+        await dialog.getByLabel(`Значения: ${label}`, { exact: true }).fill(field.optimization!.values.map(String).join(", "));
         expectedBaseline[field.key] = baseline; expectedSearch[field.key] = field.optimization!.values;
       }
     }

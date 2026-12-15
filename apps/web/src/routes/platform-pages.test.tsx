@@ -51,7 +51,7 @@ beforeEach(() => {
     const method = init?.method ?? "GET";
     requests.push({ path, method, body: typeof init?.body === "string" ? JSON.parse(init.body) as unknown : null });
     let data: unknown = {};
-    if (path === "/v1/algorithms") data = { algorithms: [algorithm, dropAlgorithm] };
+    if (path === "/v1/algorithms" || path === "/v1/algorithms?scope=manual") data = { algorithms: [algorithm, dropAlgorithm] };
     if (path === "/v1/instruments") data = { instruments };
     if (path === "/v1/instrument-lists/live") data = { configured: false, instruments: [] };
     if (path === "/v1/history/backfill-jobs") data = { jobs: [{ id: 9, instrumentId: 1, fromUnix: 100, toUnix: 200, checkpointUnix: 150, status: "running", error: null }], counts: { queued: 0, running: 1, done: 0, cancel_requested: 0, cancelled: 0, failed: 0 } };
@@ -388,6 +388,7 @@ describe("platform screens", () => {
     expect(screen.queryByRole("tab", { name: "Алгоритмы" })).not.toBeInTheDocument();
     expect(screen.queryByLabelText("Рост цены (%)")).not.toBeInTheDocument();
     expect(requests.some((request) => request.path === "/v1/algorithms")).toBe(false);
+    expect(requests.some((request) => request.path === "/v1/algorithms?scope=manual")).toBe(false);
     expect(requests.some((request) => request.path === "/v1/continuous-studies/maintenance")).toBe(false);
     expect(requests.some((request) => request.path === "/v1/telegram-relay")).toBe(false);
     await userEvent.click(screen.getByRole("tab", { name: "Уведомления" }));

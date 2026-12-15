@@ -97,6 +97,50 @@ const triangles: Algorithm = {
   })),
 };
 
+it("keeps manual-only triangles isolated while restoring drafts, submitting and reopening history", async () => {
+  const manual: Algorithm = {
+    ...triangles, name: "Треугольники и вымпелы", manualOnly: true,
+    params: { signalMode: "recognition", timeframes: ["15m", "1h"] },
+    fields: [
+      { key: "signalMode", label: "Режим выдачи сигнала", unit: "", type: "enum", options: ["recognition", "breakout", "retest"] },
+      { key: "timeframes", label: "Приоритет", unit: "", type: "timeframe_list", options: ["15m", "1h"], ordered: true,
+        optimization: { enabledByDefault: false, values: [["15m", "1h"], ["1h", "15m"]] } },
+    ],
+  };
+  listedAlgorithms = [algorithm, manual];
+  render(<AlgorithmsPage />);
+  await userEvent.click(await screen.findByRole("tab", { name: manual.name }));
+  expect(screen.queryByRole("tab", { name: /Live-сканирование/ })).toBeNull();
+  expect(screen.queryByRole("textbox", { name: "Внешнее название алгоритма" })).toBeNull();
+  const open = async () => {
+    fireEvent.click(await historyButton(`Запустить новое исследование ${manual.name}`));
+    const dialog = within(await screen.findByRole("dialog", { name: `Оптимизация · ${manual.name}` }));
+    await waitFor(() => expect(dialog.getByRole("button", { name: "Начать исследование" })).toBeEnabled());
+    return dialog;
+  };
+  let dialog = await open();
+  enterDates();
+  fireEvent.change(dialog.getByLabelText("Направление сделки"), { target: { value: "long" } });
+  fireEvent.change(dialog.getByLabelText("Baseline: Режим выдачи сигнала"), { target: { value: "retest" } });
+  fireEvent.click(dialog.getByLabelText("Baseline: Приоритет: 1h выше"));
+  fireEvent.click(dialog.getByLabelText("Подбирать: Приоритет"));
+  fireEvent.blur(dialog.getByLabelText("Направление сделки"));
+  await waitFor(() => expect(drafts.triangles).toMatchObject({ shared: { algorithmDomains: { timeframes: { search: true } } } }));
+  fireEvent.click(dialog.getByRole("button", { name: "Закрыть" }));
+  dialog = await open();
+  expect(dialog.getByLabelText("Baseline: Режим выдачи сигнала")).toHaveValue("retest");
+  expect(requests.some(({ method }) => method === "POST")).toBe(false);
+  fireEvent.click(dialog.getByRole("button", { name: "Начать исследование" }));
+  await dialog.findByText("Исследование #17");
+  expect(studies[0]?.spec).toMatchObject({ algorithmId: "triangles", algorithmVersion: "1", direction: "long",
+    algorithmParams: { signalMode: "retest", timeframes: ["1h", "15m"] }, algorithmSearch: { timeframes: [["15m", "1h"], ["1h", "15m"]] } });
+  fireEvent.click(dialog.getByRole("button", { name: "Закрыть" }));
+  fireEvent.click(await historyButton("Результат исследования 17"));
+  expect(await screen.findByRole("dialog", { name: `Исследование #17 · ${manual.name}` })).toBeVisible();
+  expect(requests.some(({ path }) => path.startsWith("/v1/optimization-studies?") && path.includes("algorithmId=triangles"))).toBe(true);
+  expect(requests.filter(({ path }) => path.includes("triangles") && !path.startsWith("/v1/optimization-studies?") && path !== "/v1/optimization-drafts/triangles")).toEqual([]);
+}, 15000);
+
 it.each([false, true])("groups triangle flags, explains them and saves independent values (research: %s)", async (research) => {
   listedAlgorithms = [triangles];
   render(<AlgorithmsPage />);
@@ -245,7 +289,7 @@ beforeEach(() => {
     const body: unknown = typeof init?.body === "string" ? JSON.parse(init.body) : null;
     requests.push({ path, method, body, key: new Headers(init?.headers).get("Idempotency-Key"), ...(init?.signal ? { signal: init.signal } : {}) });
     const json = (value: unknown, status = 200) => Promise.resolve(new Response(JSON.stringify(value), { status }));
-    if (path === "/v1/algorithms") return json({ algorithms: listedAlgorithms });
+    if (path === "/v1/algorithms?scope=manual") return json({ algorithms: listedAlgorithms });
     if (path.startsWith("/v1/optimization-studies/actual/continuous?")) return json(actualContinuousFixture(new URL(path, "http://localhost").searchParams.get("algorithmId")!));
     if (path === "/v1/instruments") return json({ instruments });
     if (path === "/v1/continuous-studies/cleanup") {
@@ -406,7 +450,7 @@ it("shows one retained algorithm panel and derives live dots from saved enabled 
   await userEvent.click(screen.getByRole("button", { name: "Сохранить алгоритм" }));
   await waitFor(() => expect(secondTab).toHaveAccessibleDescription("Live-сканирование включено"));
   expect(secondTab.querySelector('[data-slot="sidebar-status-dot"]')).toHaveClass("bg-success");
-  expect(requests.filter((request) => request.path === "/v1/algorithms")).toHaveLength(1);
+  expect(requests.filter((request) => request.path === "/v1/algorithms?scope=manual")).toHaveLength(1);
   expect(requests.filter((request) => request.method !== "GET").map((request) => request.method)).toEqual(["PUT", "PUT"]);
 });
 
