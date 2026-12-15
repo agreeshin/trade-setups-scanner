@@ -1138,22 +1138,25 @@ async fn confirm_directional_replay(
 }
 
 async fn directional_preflight<const B: bool>(state: &ReplayState, body: &ReplayRequestBody) -> Response {
-    use crate::optimization::snapshot::resistance::exact::{DirectionalPreflight, ExactSnapshot};
+    use crate::optimization::snapshot::resistance::exact::ExactSnapshot;
     use setups_analytics::TradeDirection::{Long, Short};
 
     let AlgorithmIdentity { algorithm_id, version } = DirectionalTrianglesParams::<B>::IDENTITY;
     let bad = |code| error_response(StatusCode::BAD_REQUEST, code);
-    let [input] = body.instruments.as_slice() else { return bad("invalid_body"); };
+    if !(1..=1000).contains(&body.instruments.len()) { return bad("invalid_body"); }
     if body.algorithm_version.as_deref().is_some_and(|v| v != version) {
         return bad("algorithm_version_changed_repeat_preflight");
     }
-    if !valid_directional_instrument(input) {
-        return bad("invalid_instrument");
+    let mut seen = std::collections::HashSet::new();
+    let mut instruments = Vec::with_capacity(body.instruments.len());
+    for input in &body.instruments {
+        if !valid_directional_instrument(input) { return bad("invalid_instrument"); }
+        if !seen.insert((&input.exchange, &input.category, &input.symbol)) { return bad("invalid_body"); }
+        instruments.push(setups_optimizer::StudyInstrument {
+            exchange: input.exchange.clone(), category: input.category.clone(), symbol: input.symbol.clone(),
+        });
     }
     let (from, to) = (body.from_unix, body.to_unix);
-    let instrument = setups_optimizer::StudyInstrument {
-        exchange: input.exchange.clone(), category: input.category.clone(), symbol: input.symbol.clone(),
-    };
     let mut params = json!(DirectionalTrianglesParams::<B>::default());
     let Ok(stored) = settings_get(&state.pool, &format!("algorithm:{algorithm_id}")).await else {
         return internal_error();
@@ -1166,14 +1169,36 @@ async fn directional_preflight<const B: bool>(state: &ReplayState, body: &Replay
         return bad("invalid_params");
     };
     let params = json!(typed);
+    let outcomes = match ExactSnapshot::directional_preflights(
+        &state.pool, (algorithm_id, version, if B { Long } else { Short }), &params, &instruments,
+        from..to, &state.market_url, &state.market_key, &tokio_util::sync::CancellationToken::new(),
+    ).await {
+        Ok(items) => items,
+        Err(e) if e.code == "invalid_request" => return bad("invalid_request"),
+        Err(_) => return internal_error(),
+    };
+    let mut results = Vec::with_capacity(instruments.len());
+    for (instrument, outcome) in instruments.iter().zip(outcomes) {
+        results.push(directional_item(instrument, outcome));
+    }
+    let can_run = results.len() == 1 && matches!(results[0]["status"].as_str(), Some("cached" | "ready"));
+    Json(json!({
+        "checkedAt": iso8601(&Utc::now()), "algorithmId": algorithm_id, "algorithmVersion": version,
+        "params": params, "fromUnix": from, "toUnix": to, "requiredHistoryMinutes": null,
+        "requiredHistory": "canonical_saved_prefix", "canRun": can_run, "results": results,
+        "request": {"instruments": instruments, "algorithmId": algorithm_id, "algorithmVersion": version,
+            "params": params, "fromUnix": from, "toUnix": to, "async": true}
+    })).into_response()
+}
+
+fn directional_item(instrument: &setups_optimizer::StudyInstrument,
+    outcome: Result<crate::optimization::snapshot::resistance::exact::DirectionalPreflight, crate::optimization::JobError>) -> Value {
+    use crate::optimization::snapshot::resistance::exact::DirectionalPreflight;
     let mut item = json!(instrument);
     item["cacheHit"] = json!(false);
     item["coverage"] = Value::Null;
     item["error"] = Value::Null;
-    match ExactSnapshot::directional_preflight(
-        &state.pool, (algorithm_id, version, if B { Long } else { Short }), &params, &instrument,
-        from..to, &state.market_url, &state.market_key, &tokio_util::sync::CancellationToken::new(),
-    ).await {
+    match outcome {
         Ok(DirectionalPreflight::Cached(hit)) => {
             item["cacheHit"] = json!(true);
             item["status"] = json!("cached");
@@ -1189,23 +1214,12 @@ async fn directional_preflight<const B: bool>(state: &ReplayState, body: &Replay
             item["workMinutes"] = json!(work_minutes);
         }
         Ok(DirectionalPreflight::NoUsableData) => item["status"] = json!("no_usable_data"),
-        Err(e) => match e.code {
-            "invalid_request" => return bad(e.code),
-            "cache_unavailable" => return internal_error(),
-            code => {
-                item["status"] = json!(if code == "instrument_not_found" { "not_found" } else { "unavailable" });
-                item["error"] = json!(code);
-            }
-        },
+        Err(e) => {
+            item["status"] = json!(if e.code == "instrument_not_found" { "not_found" } else { "unavailable" });
+            item["error"] = json!(e.code);
+        }
     }
-    let can_run = matches!(item["status"].as_str(), Some("cached" | "ready"));
-    Json(json!({
-        "checkedAt": iso8601(&Utc::now()), "algorithmId": algorithm_id, "algorithmVersion": version,
-        "params": params, "fromUnix": from, "toUnix": to, "requiredHistoryMinutes": null,
-        "requiredHistory": "canonical_saved_prefix", "canRun": can_run, "results": [item],
-        "request": {"instruments": [instrument], "algorithmId": algorithm_id, "algorithmVersion": version,
-            "params": params, "fromUnix": from, "toUnix": to, "async": true}
-    })).into_response()
+    item
 }
 
 async fn preflight_replay(
@@ -1221,7 +1235,7 @@ async fn preflight_replay(
         Ok(value) => value,
         Err(_) => return error_response(StatusCode::BAD_REQUEST, "invalid_body"),
     };
-    // Directional replay has its own single-instrument confirmation contract.
+    // Directional preflight accepts multiple instruments, confirmation still requires one.
     if parsed.algorithm_id.as_deref() == Some(DirectionalTrianglesParams::<true>::IDENTITY.algorithm_id) {
         return directional_preflight::<true>(&state, &parsed).await;
     }

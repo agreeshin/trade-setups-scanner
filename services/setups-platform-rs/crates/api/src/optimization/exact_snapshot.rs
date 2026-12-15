@@ -49,18 +49,32 @@ impl ExactSnapshot {
         params: &serde_json::Value, instrument: &setups_optimizer::StudyInstrument,
         opens: std::ops::Range<i64>, url: &str, key: &str, cancel: &CancellationToken,
     ) -> Result<DirectionalPreflight, JobError> {
+        Self::directional_preflights(pool, identity, params, std::slice::from_ref(instrument), opens, url, key, cancel)
+            .await?.pop().expect("one preflight result")
+    }
+
+    pub(crate) async fn directional_preflights(
+        pool: &sqlx::PgPool, identity: (&str, &str, setups_analytics::TradeDirection),
+        params: &serde_json::Value, instruments: &[setups_optimizer::StudyInstrument],
+        opens: std::ops::Range<i64>, url: &str, key: &str, cancel: &CancellationToken,
+    ) -> Result<Vec<Result<DirectionalPreflight, JobError>>, JobError> {
+        use futures::{stream, StreamExt};
         let (from, to) = (opens.start, opens.end);
         if from < 0 || from >= to || from % 60 != 0 || to % 60 != 0
             || to > chrono::Utc::now().timestamp() || (to-from)/60 > i32::MAX as i64
-            || [&instrument.exchange, &instrument.category, &instrument.symbol].iter().any(|v| v.trim().is_empty())
+            || instruments.is_empty() || instruments.iter().any(|i| [&i.exchange, &i.category, &i.symbol].iter().any(|v| v.trim().is_empty()))
         { return Err(JobError::new("invalid_request", "Invalid replay range or instrument")); }
         Self::directional_params(identity, params)
             .map_err(|_| JobError::new("invalid_request", "Invalid directional replay parameters"))?;
-        let cache_key = setups_db::module_replay_cache_key((identity.0, identity.1),
-            (&instrument.exchange, &instrument.category, &instrument.symbol), (from, to), params.clone());
-        if let Some(hit) = setups_db::runs::preflight_cache_metadata(pool, &[cache_key]).await
-            .map_err(|_| JobError::new("cache_unavailable", "Cannot read replay metadata"))?.pop()
-        { return Ok(DirectionalPreflight::Cached(hit)); }
+        let keys: Vec<_> = instruments.iter().map(|i| setups_db::module_replay_cache_key((identity.0, identity.1),
+            (&i.exchange, &i.category, &i.symbol), (from, to), params.clone())).collect();
+        let mut hits: std::collections::HashMap<_,_> = setups_db::runs::preflight_cache_metadata(pool, &keys).await
+            .map_err(|_| JobError::new("cache_unavailable", "Cannot read replay metadata"))?
+            .into_iter().map(|hit| (hit.cache_key.clone(), hit)).collect();
+        let cached: Vec<_> = keys.into_iter().map(|key| hits.remove(&key)).collect();
+        if cached.iter().all(Option::is_some) {
+            return Ok(cached.into_iter().flatten().map(|hit| Ok(DirectionalPreflight::Cached(hit))).collect());
+        }
 
         let reader = Reader {
             client: reqwest::Client::builder().timeout(std::time::Duration::from_secs(15)).build()
@@ -68,17 +82,30 @@ impl ExactSnapshot {
             url: url.trim_end_matches('/'), key, cancel,
             budget: SnapshotBudget { limit: 32 << 20, setting: "preflight_metadata_bytes" },
         };
-        let (catalog, _) = resolved_catalog(&reader, std::slice::from_ref(instrument)).await?;
-        let id = catalog.instruments[0].id;
+        let catalog = reader.fetch::<InstrumentsResponse>(
+            reader.client.get(format!("{}/v1/instruments", reader.url)).header("x-api-key", key), CONTROL_BYTES,
+        ).await;
+        let client = setups_mdclient::MarketDataClient::new(reader.url, key);
+        let check = async |index: usize, hit: Option<setups_db::runs::PreflightCacheEntry>| {
+            if let Some(hit) = hit { return Ok(DirectionalPreflight::Cached(hit)); }
+            let rows = catalog.as_ref().map_err(|e| JobError::new(e.code, "Cannot resolve market catalog"))?;
+            let id = catalog_id(rows, &instruments[index])?;
+            Self::directional_coverage(&reader, &client, id, from, to).await
+        };
+        Ok(stream::iter(cached.into_iter().enumerate().map(|(i, hit)| check(i, hit)))
+            .buffered(4).collect().await)
+    }
+
+    async fn directional_coverage(reader: &Reader<'_>, client: &setups_mdclient::MarketDataClient,
+        id: i64, from: i64, to: i64) -> Result<DirectionalPreflight, JobError> {
         if !(1..=i64::from(i32::MAX)).contains(&id) { return Err(invalid()); }
         let (origin, capture) = reader.guard(id, to, None, CONTROL_BYTES).await?;
         if origin >= to { return Ok(DirectionalPreflight::NoUsableData); }
         let start = origin.min(from);
         let work_minutes = setups_db::runs::resistance::work_minutes(origin, to);
         if work_minutes > i32::MAX as i64 { return Err(invalid()); }
-        let client = setups_mdclient::MarketDataClient::new(reader.url, key);
         let coverage = tokio::select! {
-            _ = cancel.cancelled() => return Err(super::cancelled()),
+            _ = reader.cancel.cancelled() => return Err(super::cancelled()),
             result = client.coverage_range(id, start, to, from, 0, 50) =>
                 result.map_err(|_| JobError::new("market_data_unavailable", "Cannot read replay coverage"))?,
         };
@@ -551,6 +578,16 @@ async fn acquire_instruments(
     Ok((snapshots,catalog))
 }
 
+fn catalog_id(catalog: &InstrumentsResponse, instrument: &setups_optimizer::StudyInstrument) -> Result<i64, JobError> {
+    let mut matches=catalog.instruments.iter().filter(|row| row.exchange==instrument.exchange
+        && row.category==instrument.category && row.symbol==instrument.symbol);
+    let row=matches.next().ok_or_else(|| JobError::new("instrument_not_found","Missing triangle instrument"))?;
+    if matches.next().is_some() || catalog.instruments.iter().filter(|other|other.id==row.id).count()!=1 {
+        return Err(invalid());
+    }
+    Ok(row.id)
+}
+
 async fn resolved_catalog(reader: &Reader<'_>, instruments: &[setups_optimizer::StudyInstrument])
     -> Result<(InstrumentsResponse, usize), JobError> {
     let mut catalog: InstrumentsResponse = reader.fetch(
@@ -567,12 +604,7 @@ async fn resolved_catalog(reader: &Reader<'_>, instruments: &[setups_optimizer::
     // Keep only requested identities, including delisted rows. Reject ID aliases
     // before discarding unrelated catalog entries.
     for instrument in instruments {
-        let mut matches=catalog.instruments.iter().filter(|row| row.exchange==instrument.exchange
-            && row.category==instrument.category && row.symbol==instrument.symbol);
-        let row=matches.next().ok_or_else(|| JobError::new("instrument_not_found","Missing triangle instrument"))?;
-        if matches.next().is_some() || catalog.instruments.iter().filter(|other|other.id==row.id).count()!=1 {
-            return Err(invalid());
-        }
+        catalog_id(&catalog, instrument)?;
     }
     catalog.instruments.retain(|row| {
         if instruments.iter().any(|i|i.exchange==row.exchange && i.category==row.category && i.symbol==row.symbol) {return true;}
@@ -888,12 +920,14 @@ mod evaluation_tests {
         setups_db::settings_set(&pool, &format!("algorithm:{}", sides[0].1.0),
             &json!({"params":sides[0].1.1})).await.unwrap();
         for (index, (_, (id, params, setups))) in sides.iter().enumerate() {
-            let key = setups_db::module_replay_cache_key((id,"1"),("test","linear","ABC"),(300,600),params.clone());
-            sqlx::query("insert into replay_cache(cache_key,exchange_code,category,symbol,algorithm_id,algorithm_version,
-                params,from_ts,to_ts,setups,warmup_minutes,processed_minutes,quality,computed_at)
-                values ($1,'test','linear','ABC',$2,'1',$3,to_timestamp(300),to_timestamp(600),$4,3,5,$5,to_timestamp($6))")
-                .bind(key).bind(id).bind(params).bind(setups).bind(json!({"evaluatedMinutes":index+3}))
-                .bind(600_f64+index as f64).execute(&pool).await.unwrap();
+            for (symbol,offset) in [("ABC",0),("OFFLINE",60)] {
+                let key = setups_db::module_replay_cache_key((id,"1"),("test","linear",symbol),(300,600),params.clone());
+                sqlx::query("insert into replay_cache(cache_key,exchange_code,category,symbol,algorithm_id,algorithm_version,
+                    params,from_ts,to_ts,setups,warmup_minutes,processed_minutes,quality,computed_at)
+                    values ($1,'test','linear',$7,$2,'1',$3,to_timestamp(300),to_timestamp(600),$4,3,5,$5,to_timestamp($6))")
+                    .bind(key).bind(id).bind(params).bind(setups).bind(json!({"evaluatedMinutes":index+3}))
+                    .bind(600_f64+index as f64+offset as f64).bind(symbol).execute(&pool).await.unwrap();
+            }
         }
         let writer = pool;
         let pool = sqlx::postgres::PgPoolOptions::new().after_connect(|conn,_| Box::pin(async move {
@@ -912,7 +946,13 @@ mod evaluation_tests {
                 assert!(sqlx::query_scalar::<_,bool>("select pg_try_advisory_xact_lock(72423412) and pg_try_advisory_xact_lock(72423411)")
                     .fetch_one(&mut *tx).await.unwrap());
                 tx.rollback().await.unwrap();
-                catalogs[0].fetch_add(1,SeqCst); Json(catalog())
+                catalogs[0].fetch_add(1,SeqCst);
+                let mut rows = catalog();
+                for (id,symbol) in [(44,"EMPTY"),(45,"ERROR"),(46,"XYZ")] {
+                    rows.instruments.push(serde_json::from_value(json!({"id":id,"exchange":"test","category":"linear",
+                        "symbol":symbol,"status":"active"})).unwrap());
+                }
+                Json(rows)
             }))
             .route("/v1/candles", get(move |Query(q): Query<std::collections::HashMap<String,i64>>| async move {
                 pages[3].fetch_add(1,SeqCst);
@@ -925,30 +965,32 @@ mod evaluation_tests {
             .route("/v1/candles/tail-batch", post(move |Json(body): Json<serde_json::Value>| async move {
                 guards[1].fetch_add(1,SeqCst);
                 let guard = &body["readGuards"][0];
-                assert_eq!(guard["instrumentId"],42);
+                let id = guard["instrumentId"].as_i64().unwrap();
                 assert_eq!(guard["fromUnix"],0);
                 let origin = match guard["toUnix"].as_i64().unwrap() {
+                    _ if id == 44 => 600,
                     780 if !guard["previous"].is_null() => 180,
                     840 => 121,
                     _ => guard_start.load(SeqCst),
                 };
                 Json(json!({"checkedAt":"2026-12-15T00:00:00Z","instruments":[{
-                    "instrumentId":42,"status":"known","earliestStoredOpenTimeUnix":origin,
+                    "instrumentId":id,"status":"known","earliestStoredOpenTimeUnix":origin,
                     "readGuard":{"status":"valid","token":{"epoch":"fixture","revision":"1"}}}]}))
             }))
-            .route("/v1/instruments/42/coverage-range", get(move |Query(q): Query<std::collections::HashMap<String,i64>>| async move {
+            .route("/v1/instruments/{id}/coverage-range", get(move |axum::extract::Path(id): axum::extract::Path<i64>, Query(q): Query<std::collections::HashMap<String,i64>>| async move {
                 ranges[2].fetch_add(1,SeqCst);
+                if id == 45 { return Err(axum::http::StatusCode::SERVICE_UNAVAILABLE); }
                 let (from,to,split) = (q["fromUnix"],q["toUnix"],q["splitUnix"]);
                 assert_eq!((from,q["offset"],q["limit"]),((range_start.load(SeqCst) as i64).min(split),0,50));
                 let gap = if split < 120 { (split,120) } else if to == 900 { (split,to) } else { (360,420) };
                 let missing = (gap.1-gap.0)/60;
-                Json(json!({"instrumentId":42,"fromUnix":from,"toUnix":to,"splitUnix":split,
+                Ok(Json(json!({"instrumentId":id,"fromUnix":from,"toUnix":to,"splitUnix":split,
                     "expectedMinutes":(to-from)/60,"presentMinutes":(to-from)/60-missing,
                     "missingMinutes":if to == 720 { 999 } else { missing },"verifiedMinutes":0,
                     "warmupExpectedMinutes":(split-from)/60,"warmupPresentMinutes":(split-from)/60,
                     "signalExpectedMinutes":(to-split)/60,"signalPresentMinutes":(to-split)/60-missing,
                     "gaps":[{"fromUnix":gap.0,"toUnix":gap.1}],"gapCount":1,"offset":0,"limit":50,
-                    "checkedAt":"2026-12-15T00:00:00Z"}))
+                    "checkedAt":"2026-12-15T00:00:00Z"})))
             }));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
@@ -981,6 +1023,8 @@ mod evaluation_tests {
             let mut batch = form.clone();
             batch["instruments"] = json!([instrument,instrument]);
             assert_eq!(post_json(path,&batch,true,400).await["error"],"invalid_body");
+            batch["instruments"] = json!([]);
+            post_json(path,&batch,true,400).await;
             for (field, invalid) in [("algorithmVersion",json!("2")),("params",sides[1-index].1.1.clone()),
                 ("params",json!({"direction":"long"})),("fromUnix",json!(301))] {
                 let mut bad = form.clone();
@@ -1074,10 +1118,40 @@ mod evaluation_tests {
             unknown.symbol = "UNKNOWN".into();
             assert_eq!(ExactSnapshot::directional_preflight(&pool,(id,"1",*side),params,&unknown,300..600,&url,"fixture",&cancel)
                 .await.err().unwrap().code,"instrument_not_found");
+            for (symbols,statuses,delta) in [
+                (vec!["OFFLINE","ABC"],vec!["cached","cached"],[0,0,0,0]),
+                (vec!["ERROR","ABC","UNKNOWN","DEF","EMPTY","OFFLINE","XYZ"],
+                 vec!["unavailable","cached","not_found","ready","no_usable_data","cached","ready"],[1,6,3,0]),
+                (vec!["XYZ","DEF"],vec!["ready","ready"],[1,4,2,0]),
+            ] {
+                let mut frozen = json!({"algorithmId":id,"algorithmVersion":"1","async":true,"params":params,
+                    "fromUnix":300,"toUnix":600});
+                frozen["instruments"] = json!(symbols.iter().map(|symbol| json!({"exchange":"test","category":"linear",
+                    "symbol":symbol})).collect::<Vec<_>>());
+                let start = calls();
+                let response = post_json(path,&frozen,true,200).await;
+                assert_eq!(response["request"],frozen);
+                assert_eq!(response["canRun"],false);
+                let results = response["results"].as_array().unwrap();
+                assert_eq!(results.len(),symbols.len());
+                for ((item,symbol),status) in results.iter().zip(&symbols).zip(statuses) {
+                    assert_eq!(item["symbol"],*symbol);
+                    assert_eq!(item["status"],status,"{item}");
+                    assert_eq!(item["cacheHit"],status=="cached");
+                    if status=="cached" {
+                        let minute = if *symbol=="ABC" {10} else {11};
+                        assert_eq!(item["computedAt"],format!("1970-01-01T00:{minute}:0{index}.000Z"));
+                    }
+                    if status=="ready" { assert_eq!(item["coverage"]["instrumentId"],if *symbol=="DEF" {43} else {46}); }
+                }
+                post_json("/v1/replay-runs",&response["request"],true,400).await;
+                assert_eq!(calls(),std::array::from_fn(|i| start[i]+delta[i]));
+                eprintln!("{id} {symbols:?} market={delta:?}");
+            }
         }
         assert_eq!(calls()[3],0);
         assert_eq!(sqlx::query_as::<_,(i64,i64)>("select (select count(*) from replay_runs),(select count(*) from replay_cache)")
-            .fetch_one(&pool).await.unwrap(),(0,2));
+            .fetch_one(&pool).await.unwrap(),(0,4));
         eprintln!("preflight catalog/guards/coverage/pages={:?}",calls());
         use setups_db::admission::ReplayAdmissionLimits;
         use serde_json::Value;
