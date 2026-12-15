@@ -1753,6 +1753,106 @@ mod evaluation_tests {
     }
 
     #[test]
+    fn triangle_directional_resume_preserves_frontier_and_original() {
+        use setups_analytics::TradeDirection::{Long, Short};
+        use setups_optimizer::{CheckpointAction, FrozenInputCodecLimits, ManualSearchControl, ManualSearchExit};
+        let (snapshots, mut spec) = mixed_market();
+        spec.max_trials = 12;
+        spec.max_seconds = 60;
+        spec.algorithm_search = serde_json::from_value(json!({
+            "signalMode":["recognition","breakout","retest"],
+            "timeframes":[["2m","1m"],["1m","2m"]]
+        })).unwrap();
+        spec.analytics_search.insert("timeShiftMinutes".into(), vec![json!(0), json!(1)]);
+        let codec = FrozenInputCodecLimits {
+            max_encoded_bytes: 65536, max_decoded_bytes: 131072, max_records: 64, max_record_bytes: 1024,
+        };
+        let limits = StudyLimits { cpu_threads: 2, batch_size: 2, ..Default::default() };
+        let cancel = CancelToken::new();
+        let pause = CancelToken::new();
+        let control = || ManualSearchControl {
+            cancel: &cancel, pause: &pause, remaining_budget: std::time::Duration::from_secs(60),
+            resume_checkpoint: None, max_checkpoint_bytes: 1 << 20,
+        };
+        for (id, direction, other, winning_shift) in [
+            ("triangles_bullish", Long, ("triangles_bearish", Short), 0),
+            ("triangles_bearish", Short, ("triangles_bullish", Long), 1),
+        ] {
+            spec.algorithm_id = id.into();
+            spec.direction = direction;
+            let mut bytes = Vec::new();
+            let digest = ExactSnapshot::write_frozen(&snapshots, &catalog(), &spec, &mut bytes, &codec).unwrap();
+            let mut reference = Vec::new();
+            let full = ExactSnapshot::search_triangles_resumable(
+                &snapshots, &catalog(), &spec, &limits, control(), |_| {}, |info, data| {
+                    reference.push((info.sequence, setups_optimizer::triangle_checkpoint_frontier(data)?));
+                    Ok(CheckpointAction::Continue)
+                },
+            ).unwrap().unwrap();
+            let ManualSearchExit::Completed { outcome: mut expected, original_archive } = full else { panic!() };
+            let mut saved = Vec::new();
+            let mut actual = Vec::new();
+            let first = ExactSnapshot::search_triangles_resumable(
+                &snapshots, &catalog(), &spec, &limits, control(), |_| {}, |info, data| {
+                    actual.push((info.sequence, setups_optimizer::triangle_checkpoint_frontier(data)?));
+                    if info.sequence == 1 {
+                        saved.extend_from_slice(data);
+                        return Ok(CheckpointAction::Suspend);
+                    }
+                    Ok(CheckpointAction::Continue)
+                },
+            ).unwrap().unwrap();
+            let ManualSearchExit::Suspended(info) = first else { panic!() };
+            assert_eq!(info.progress.evaluated_candidates, 2);
+            assert!(info.progress.best_score.is_some());
+            let (mut restored, cat) = ExactSnapshot::read_frozen(&mut bytes.as_slice(), &spec, &digest, &codec).unwrap();
+            let resume = || ManualSearchControl { resume_checkpoint: Some(&saved), ..control() };
+            let resumed = setups_optimizer::search_triangles_budgeted(
+                &spec, ExactSnapshot::catalog_rows(&cat), ExactSnapshot::prefixes(&restored),
+                &limits, resume(), |_| {}, |info, data| {
+                    actual.push((info.sequence, setups_optimizer::triangle_checkpoint_frontier(data)?));
+                    Ok(CheckpointAction::Continue)
+                }, &|_, _, _| Some((1, Box::new(()))),
+            ).unwrap().unwrap();
+            let ManualSearchExit::Completed { outcome, original_archive: Some(archive) } = resumed else { panic!() };
+            assert_eq!(actual, reference);
+            assert_eq!(outcome.progress.evaluated_candidates, 12);
+            expected.progress.elapsed_seconds = outcome.progress.elapsed_seconds;
+            assert_eq!(outcome, expected);
+            assert_eq!(archive.minutes.points.len(), 1);
+            let point = &archive.minutes.points[0];
+            let best = outcome.best.as_ref().unwrap();
+            assert_eq!(best.analytics.time_shift_minutes, winning_shift);
+            let cell = best.matrix.iter().find(|cell| {
+                cell.tp_pct == archive.minutes.tp_pct && cell.sl_pct == archive.minutes.sl_pct
+            }).unwrap();
+            assert_eq!((cell.tp_count, cell.sl_count), (1, 0));
+            assert_eq!((point.tp_count, point.sl_count), (cell.tp_count as u64, cell.sl_count as u64));
+            assert_eq!(Some(archive), original_archive);
+            let reject = |rows: &[ExactSnapshot], request: &StudyRequest| {
+                assert!(ExactSnapshot::search_triangles_resumable(
+                    rows, &cat, request, &limits, resume(), |_| panic!("foreign checkpoint entered search"),
+                    |_, _| panic!(),
+                ).is_err());
+            };
+            let mut changed = spec.clone();
+            changed.algorithm_id = other.0.into();
+            changed.direction = other.1;
+            assert!(ExactSnapshot::read_frozen(&mut bytes.as_slice(), &changed, &digest, &codec).is_err());
+            reject(&restored, &changed);
+            changed.algorithm_id = "triangles".into();
+            changed.direction = direction;
+            reject(&restored, &changed);
+            changed = spec.clone();
+            changed.algorithm_params.insert("timeframes".into(), json!(["1m","2m"]));
+            assert!(ExactSnapshot::read_frozen(&mut bytes.as_slice(), &changed, &digest, &codec).is_err());
+            reject(&restored, &changed);
+            restored[0].rows.last_mut().unwrap().1.volume = Fixed::ZERO;
+            reject(&restored, &spec);
+        }
+    }
+
+    #[test]
     fn triangle_resume_frozen_joint_search() {
         use setups_optimizer::{ManualSearchControl,ManualSearchExit,CheckpointAction,FrozenInputCodecLimits,ManualCheckpointInfo};
         use std::time::Duration;

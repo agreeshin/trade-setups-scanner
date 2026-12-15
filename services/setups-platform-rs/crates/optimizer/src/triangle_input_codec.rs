@@ -15,14 +15,16 @@ pub fn acquisition_cutoff(spec: &crate::StudyRequest, closed: i64) -> Result<i64
 pub fn request_hash(spec: &crate::StudyRequest) -> Result<[u8; 32], StudyError> {
     use setups_domain::triangles::{TRIANGLES_IDENTITY, TrianglesParams};
     use sha2::{Digest, Sha256};
-    if spec.algorithm_id != TRIANGLES_IDENTITY.algorithm_id
-        || spec.algorithm_version != TRIANGLES_IDENTITY.version
-    {
-        return Err(error("expected triangles@1"));
+    if spec.algorithm_id == TRIANGLES_IDENTITY.algorithm_id {
+        if spec.algorithm_version != TRIANGLES_IDENTITY.version {
+            return Err(error("expected triangles@1"));
+        }
+        crate::validation::validate_study_coordinates(spec, false)?;
+        let _: TrianglesParams =
+            serde_json::from_value(serde_json::json!(spec.algorithm_params)).map_err(error)?;
+    } else {
+        crate::search::validate_directional_search(spec)?;
     }
-    crate::validation::validate_study_coordinates(spec, false)?;
-    let _: TrianglesParams =
-        serde_json::from_value(serde_json::json!(spec.algorithm_params)).map_err(error)?;
     let mut hash = Sha256::new();
     serde_json::to_writer(&mut hash, spec).map_err(error)?;
     Ok(hash.finalize().into())

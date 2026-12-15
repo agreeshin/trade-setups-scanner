@@ -989,10 +989,8 @@ pub(crate) fn run_triangles(
     let cancel = control.cancel;
     let parameters = if spec.algorithm_id == TRIANGLES_IDENTITY.algorithm_id {
         SearchParameters::Triangles
-    } else if checkpoint.is_none() && packet.is_none() && control.resume_checkpoint.is_none() {
-        SearchParameters::Directional(spec.direction)
     } else {
-        return Err(invalid("directional triangle checkpoints unavailable"));
+        SearchParameters::Directional(spec.direction)
     };
     let resume = checkpoint.map(|checkpoint| ResumeHooks { packet, pair: None, control: control.into(), checkpoint });
     let mut minutes = None;
@@ -1034,7 +1032,7 @@ fn run_engine(
     }
     match (continuous, parameters) {
         (None, SearchParameters::Directional(side)) if matches!(prepare_detector, Evaluator::Triangles(..))
-            && mode.resume.is_none() && mode.manual_minutes.is_none() && side == spec.direction => (),
+            && mode.resume.is_some() == mode.manual_minutes.is_some() && side == spec.direction => (),
         #[cfg(feature = "replay-test-support")]
         (Some(context), SearchParameters::Fixture) => crate::continuous::fixture::validate_search(spec, context, input)?,
         (None, SearchParameters::Triangles) if matches!(prepare_detector, Evaluator::Triangles(..))
@@ -1494,7 +1492,7 @@ fn run_engine(
                         )? else {interrupted=true;continue;};
                         if verified!=evaluation {return Err(StudyError::Execution("manual incumbent capture differs from completed candidate".into()));}
                         Some(minutes)
-                    }else if matches!(parameters,SearchParameters::Triangles) {
+                    }else if matches!(prepare_detector,Evaluator::Triangles(..)) {
                         return Err(StudyError::Execution("triangle winner missing selected cell".into()));
                     }else{None};
                     if control.stopped() {interrupted=true;continue;}
@@ -1663,11 +1661,19 @@ fn execution_limits(limits: &StudyLimits) -> [usize; 6] {
 }
 fn request_hash(spec: &StudyRequest, parameters: SearchParameters<'_>) -> Result<String, StudyError> {
     use sha2::{Digest, Sha256};
-    reject_directional_execution(spec)?;
     let bytes = match parameters {
-        SearchParameters::Directional(_) => return Err(invalid("directional triangle checkpoints unavailable")),
+        SearchParameters::Directional(side) => {
+            let identity = triangle_contract(Some(side)).0;
+            if spec.direction != side || spec.algorithm_id != identity.algorithm_id || spec.algorithm_version != identity.version {
+                return Err(invalid("incompatible directional triangle checkpoint identity"));
+            }
+            serde_json::to_vec(&(manual_kind(parameters), spec))
+        }
         SearchParameters::Triangles if spec.algorithm_id != TRIANGLES_IDENTITY.algorithm_id || spec.algorithm_version != TRIANGLES_IDENTITY.version => return Err(invalid("expected triangles@1")),
-        SearchParameters::Numeric(_) | SearchParameters::Triangles => serde_json::to_vec(spec),
+        SearchParameters::Numeric(_) | SearchParameters::Triangles => {
+            reject_directional_execution(spec)?;
+            serde_json::to_vec(spec)
+        }
         #[cfg(feature = "replay-test-support")]
         SearchParameters::Fixture => {
             let mut value = serde_json::to_value(spec).map_err(checkpoint_error)?;
@@ -1812,7 +1818,12 @@ fn decode_checkpoint(
 }
 
 fn manual_kind(parameters: SearchParameters<'_>) -> &'static str {
-    if matches!(parameters, SearchParameters::Triangles) { "manual/triangles@1/exact-v2/original-v1" } else { "manual" }
+    match parameters {
+        SearchParameters::Triangles => "manual/triangles@1/exact-v2/original-v1",
+        SearchParameters::Directional(TradeDirection::Long) => "manual/triangles_bullish@1/exact-v2/original-v1",
+        SearchParameters::Directional(TradeDirection::Short) => "manual/triangles_bearish@1/exact-v2/original-v1",
+        _ => "manual",
+    }
 }
 
 /// Compare the storage cursor before run_engine restores and validates the full state.
@@ -1854,7 +1865,7 @@ fn decode_manual_checkpoint(bytes: &[u8], spec: &StudyRequest,
         return Err(checkpoint_error("incompatible manual envelope/version/trailing bytes"));
     }
     validate_checkpoint(&checkpoint.state, spec, identity, OPTIMIZER_VERSION, limits, parameters)?;
-    validate_manual_checkpoint(&checkpoint, spec, identity, limits, matches!(parameters, SearchParameters::Triangles))?;
+    validate_manual_checkpoint(&checkpoint, spec, identity, limits, matches!(parameters, SearchParameters::Triangles | SearchParameters::Directional(_)))?;
     Ok(checkpoint)
 }
 
@@ -2353,7 +2364,8 @@ mod tests {
             assert!(Search::with_rng(&spec,true,SearchParameters::Directional(other)).is_err());
             assert!(Search::with_rng(&spec,true,SearchParameters::Triangles).is_err());
             assert!(admit_manual_triangles(&mut spec.clone()).is_err());
-            assert!(request_hash(&spec,p).is_err());
+            assert!(request_hash(&spec,p).is_ok());
+            assert!(request_hash(&spec,SearchParameters::Directional(other)).is_err());
             assert!(request_hash(&spec,SearchParameters::Triangles).is_err());
             assert!(request_hash(&spec,SearchParameters::Numeric(None)).is_err());
             for (key,value) in [(foreign,json!(true)),("bullish",json!(true)),("bearish",json!(false)),

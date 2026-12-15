@@ -224,9 +224,6 @@ fn search_inner<'a, I: Iterator<Item = (i64, Option<ExactOhlcv>)> + Clone + Sync
             }
         }
     } else {
-        if checkpoint.is_some() || packet.is_some() || manual.resume_checkpoint.is_some() {
-            return Err(invalid("directional triangle checkpoints unavailable"));
-        }
         crate::search::validate_directional_search(spec)?;
     }
     if manual.remaining_budget > std::time::Duration::from_secs(spec.max_seconds) {return Err(invalid("invalid remaining budget"));}
@@ -657,6 +654,94 @@ mod tests {
     }
 
     #[test]
+    fn directional_triangle_manual_resume_preserves_winner_and_original() {
+        let limits = StudyLimits { cpu_threads: 1, batch_size: 1, ..Default::default() };
+        let token = CancelToken::new();
+        let catalog = || std::iter::once((42,"test","linear","ABC"));
+        let mut previous = None;
+        for (bearish, id, direction) in [(false,"triangles_bullish","long"),(true,"triangles_bearish","short")] {
+            let (_, rows) = fixture(bearish);
+            let spec: StudyRequest = serde_json::from_value(json!({
+                "algorithmId":id,"algorithmVersion":"1","direction":direction,
+                "algorithmParams":{"timeframes":["2m","1m"],"atrPeriod":2,"leftBars":1,"rightBars":1,
+                    "minHeightAtr":1,"minWaveAtr":0.2,"breakoutAtr":0,"minCompressionPct":20},
+                "algorithmSearch":{"signalMode":["recognition","breakout"],"timeframes":[["1m","2m"],["2m","1m"]]},
+                "analyticsParams":AnalyticsParams::default(),"fromUnix":720,"toUnix":780,
+                "instruments":[{"exchange":"test","category":"linear","symbol":"ABC"}],
+                "horizonMinutes":2,"tpLevels":[5],"slLevels":[5],"minClosedPerCell":1,"minSetupsPerDay":0,
+                "seed":1,"maxTrials":4,"maxSeconds":30
+            })).unwrap();
+            let prefixes = || std::iter::once(prefix(rows.iter().copied()));
+            let control = ManualSearchControl { cancel:&token, pause:&token, resume_checkpoint:None,
+                remaining_budget:std::time::Duration::from_secs(30), max_checkpoint_bytes:4*1024*1024 };
+            let complete = |exit| {
+                let Some(ManualSearchExit::Completed { mut outcome, original_archive:Some(archive) }) = exit else { panic!("missing winner archive") };
+                assert_eq!(outcome.progress.evaluated_candidates,4);
+                assert_eq!(outcome.best.as_ref().unwrap().trial_index,0);
+                assert_eq!(archive.minutes.points.len(),1);
+                assert_eq!(archive.minutes.points[0].signal_close_unix,720);
+                outcome.progress.elapsed_seconds = 0.;
+                (outcome,archive)
+            };
+            let reference = complete(search_triangles_resumable(&spec,catalog(),prefixes(),&limits,
+                ManualSearchControl { ..control }, |_|{}, |_,_|Ok(CheckpointAction::Continue)).unwrap());
+            let mut saved = Vec::new();
+            let paused = search_triangles_resumable(&spec,catalog(),prefixes(),&limits,
+                ManualSearchControl { ..control }, |_|{}, |info,bytes| {
+                    if info.sequence != 1 { return Ok(CheckpointAction::Continue); }
+                    assert!(info.progress.best_score.is_some());
+                    saved = bytes.to_vec();
+                    Ok(CheckpointAction::Suspend)
+                }).unwrap();
+            assert!(matches!(paused,Some(ManualSearchExit::Suspended(_))));
+            assert_eq!(crate::triangle_checkpoint_sequence(&saved).unwrap(),1);
+            let grants = std::cell::Cell::new(0);
+            let mut sequences = Vec::new();
+            let resumed = search_triangles_budgeted(&spec,catalog(),prefixes(),&limits,
+                ManualSearchControl { resume_checkpoint:Some(&saved), ..control }, |_|{}, |info,_| {
+                    sequences.push(info.sequence);
+                    Ok(CheckpointAction::Continue)
+                }, &|wanted,bytes,_| {
+                    assert_eq!(wanted,1);
+                    assert!(bytes > 0 && bytes < limits.max_working_bytes);
+                    grants.set(grants.get()+1);
+                    Some((1,Box::new(())))
+                }).unwrap();
+            assert_eq!(complete(resumed),reference);
+            assert_eq!(sequences,[2,3,4]);
+            assert_eq!(grants.get(),3);
+
+            let reject = |request:&StudyRequest, bytes:&[u8], changed:bool| {
+                let mut input = rows.clone();
+                if changed { input[0].1.as_mut().unwrap().volume = Fixed::from_units(2).unwrap(); }
+                assert!(search_triangles_resumable(request,catalog(),std::iter::once(prefix(input.into_iter())),&limits,
+                    ManualSearchControl { resume_checkpoint:Some(bytes), ..control }, |_|panic!(), |_,_|panic!()).is_err());
+            };
+            reject(&spec,&saved,true);
+            let frozen_hash = crate::triangle_input_codec::request_hash(&spec).unwrap();
+            let mut wrong = spec.clone();
+            wrong.algorithm_params.insert("timeframes".into(),json!(["1m","2m"]));
+            assert_ne!(crate::triangle_input_codec::request_hash(&wrong).unwrap(),frozen_hash);
+            reject(&wrong,&saved,false);
+            wrong = spec.clone();
+            wrong.direction = if bearish { TradeDirection::Long } else { TradeDirection::Short };
+            assert!(crate::triangle_input_codec::request_hash(&wrong).is_err());
+            reject(&wrong,&saved,false);
+            wrong = spec.clone();
+            wrong.algorithm_version = "2".into();
+            reject(&wrong,&saved,false);
+            wrong = spec.clone();
+            wrong.algorithm_id = "triangles".into();
+            let legacy_hash: [u8;32] = Sha256::digest(serde_json::to_vec(&wrong).unwrap()).into();
+            assert_eq!(crate::triangle_input_codec::request_hash(&wrong).unwrap(),legacy_hash);
+            reject(&wrong,&saved,false);
+            if let Some(bytes) = previous.as_deref() { reject(&spec,bytes,false); }
+            assert!(export_triangle_partial(&spec,catalog(),prefixes(),&limits,&saved,control.max_checkpoint_bytes,||false).is_err());
+            previous = Some(saved);
+        }
+    }
+
+    #[test]
     fn directional_triangle_fixed_admission_precedes_input_and_excludes_search() {
         let (_,rows) = fixture(false);
         let catalog = || std::iter::once((42,"test","linear","ABC"));
@@ -672,8 +757,10 @@ mod tests {
             let spec: StudyRequest = serde_json::from_value(value.clone()).unwrap();
             let manual = || ManualSearchControl { cancel:&token, pause:&token, remaining_budget:std::time::Duration::from_secs(1),
                 resume_checkpoint:None, max_checkpoint_bytes:4096 };
-            assert!(search_triangles_resumable(&spec,catalog(),unread(),&limits,manual(),|_|panic!(),|_,_|panic!()).is_err());
-            assert!(search_triangles_budgeted(&spec,catalog(),unread(),&limits,manual(),|_|panic!(),|_,_|panic!(),&|_,_,_|panic!()).is_err());
+            let mut wrong = spec.clone();
+            wrong.algorithm_version = "2".into();
+            assert!(search_triangles_resumable(&wrong,catalog(),unread(),&limits,manual(),|_|panic!(),|_,_|panic!()).is_err());
+            assert!(search_triangles_budgeted(&wrong,catalog(),unread(),&limits,manual(),|_|panic!(),|_,_|panic!(),&|_,_,_|panic!()).is_err());
             assert!(export_triangle_partial(&spec,catalog(),unread(),&limits,b"legacy",4096,||false).is_err());
             for (key,bad) in [("algorithmSearch",json!({foreign:[true]})),("algorithmSearch",json!({"direction":[side]})),
                 ("algorithmSearch",json!({"timeframes":[["1m","1m"]]})),("analyticsSearch",json!({"clusterEnabled":[2]}))] {
