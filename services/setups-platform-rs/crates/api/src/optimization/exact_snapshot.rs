@@ -392,7 +392,31 @@ mod evaluation_tests {
     #[test]
     #[ignore = "requires disposable resistance-manifest Unix-socket TEST_DATABASE_URL"]
     fn triangle_checkpoint_pg_handoff() {
-        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(isolated_pg::isolated(|pool|async move {
+        checkpoint_handoff(Handoff::PauseAck);
+    }
+
+    #[test]
+    #[ignore = "requires disposable resistance-manifest Unix-socket TEST_DATABASE_URL"]
+    fn triangle_checkpoint_pg_restart() {
+        checkpoint_handoff(Handoff::Restart);
+    }
+
+    #[test]
+    #[ignore = "requires disposable resistance-manifest Unix-socket TEST_DATABASE_URL"]
+    fn triangle_checkpoint_pg_restart_bad_manifest() {
+        checkpoint_handoff(Handoff::BadManifest);
+    }
+
+    #[test]
+    #[ignore = "requires disposable resistance-manifest Unix-socket TEST_DATABASE_URL"]
+    fn triangle_checkpoint_pg_restart_bad_identity() {
+        checkpoint_handoff(Handoff::BadIdentity);
+    }
+
+    enum Handoff { PauseAck, Restart, BadManifest, BadIdentity }
+
+    fn checkpoint_handoff(mode:Handoff) {
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(isolated_pg::isolated(move |pool|async move {
             use crate::optimization::manual_frozen::triangles as storage;
             use setups_db::optimization::manual as db;
             use setups_optimizer::{ManualSearchControl,ManualSearchExit,CheckpointAction};
@@ -433,11 +457,29 @@ mod evaluation_tests {
             assert_eq!(pin.save(&pool,&job,seq,&bytes,&limits).await.unwrap(),"pausing");
             assert!(pin.save(&pool,&job,seq+2,&bytes,&limits).await.is_err());
             assert!(pin.save(&pool,&job,seq,b"conflict",&limits).await.is_err());
-            assert!(db::pause_ack(&pool,&job,&json!(info.progress),&json!([])).await.unwrap());
+            if !matches!(mode,Handoff::PauseAck) {
+                if matches!(mode,Handoff::BadManifest) {
+                    sqlx::query("update manual_runtime_artifacts set snapshot_manifest=jsonb_set(snapshot_manifest,'{version}','1') where study_id=$1").bind(id).execute(&pool).await.unwrap();
+                } else if matches!(mode,Handoff::BadIdentity) {
+                    sqlx::query("update manual_runtime_artifacts set identity=jsonb_set(identity,'{studyId}','-1') where study_id=$1").bind(id).execute(&pool).await.unwrap();
+                }
+                assert_eq!(db::recover(&pool).await.unwrap(),1);
+                let (status,code):(String,Option<String>)=sqlx::query_as("select status,error->>'code' from optimization_studies where id=$1").bind(id).fetch_one(&pool).await.unwrap();
+                if !matches!(mode,Handoff::Restart) {
+                    assert_eq!((status.as_str(),code.as_deref()),("failed",Some("manual_pause_checkpoint_incomplete")));
+                    return;
+                }
+                assert_eq!(status,"paused");
+            } else {
+                assert!(db::pause_ack(&pool,&job,&json!(info.progress),&json!([])).await.unwrap());
+            }
             assert!(matches!(db::control(&pool,"admin",id,rev+1,true).await.unwrap(),db::Control::Changed(_)));
             let next=db::claim(&pool,None).await.unwrap().unwrap();
             assert_eq!(next.study.id,id);
             assert!(next.epoch>job.epoch && next.spent_ms>0);
+            let restored=pin.restore(&pool,&next,&limits).await.unwrap().unwrap();
+            assert_eq!(restored.0,seq);
+            assert_eq!(restored.1,bytes);
             assert!(pin.restore(&pool,&job,&limits).await.is_err());
             assert!(pin.save(&pool,&job,seq,&bytes,&limits).await.is_err());
             let bad=StudyLimits{batch_size:1,..compute.clone()};

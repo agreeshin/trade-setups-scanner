@@ -47,6 +47,23 @@ impl Pin {
 #[serde(transparent)]
 struct Exact(SnapshotManifest);
 
+pub(super) fn recovery_manifest(job: &Job, id: &Value, value: Value, observed: Option<i64>) -> Result<(u32, u64), DbError> {
+    // The full typed request digest and stream are verified on load, before resume.
+    let limits: Limits = serde_json::from_value(id["limits"].clone()).map_err(crate::json_error)?;
+    let decoded = id["maxDecoded"].as_u64().unwrap_or(0);
+    if job.study.spec["algorithmId"] != "triangles" || job.study.spec["algorithmVersion"] != "1"
+        || id["codec"] != CODEC || id["studyId"] != job.study.id || id["ownerId"] != job.study.owner_id
+        || id.get("pins") != Some(job.limits.as_ref().unwrap_or(&Value::Null))
+        || serde_json::from_value::<[u8; 32]>(id["request"].clone()).is_err()
+        || !matches!((id["cutoff"].as_i64(), observed), (Some(end), Some(at)) if end % 60 == 0 && at <= end)
+        || !limits.validate() || decoded == 0 {
+        return Err(invalid("triangle recovery identity mismatch"));
+    }
+    let manifest: Exact = serde_json::from_value(value).map_err(crate::json_error)?;
+    manifest.validate(decoded.saturating_mul(3).min(limits.max_runtime_bytes as u64) as usize)?;
+    Ok((manifest.chunks(), manifest.encoded_bytes()))
+}
+
 impl StoredManifest for Exact {
     fn validate(&self, limit: usize) -> Result<(), DbError> {
         self.0.validate_format(limit, 2, CODEC)

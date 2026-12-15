@@ -186,10 +186,17 @@ pub async fn recover(pool:&PgPool)->Result<u64,DbError> {
         loop {
             let row=sqlx::query("select * from optimization_studies where owner_id=$1 and origin='manual' and status='pausing' and id>$2 order by id limit 1")
                 .bind(&owner).bind(cursor).fetch_optional(&mut *tx).await?;
-            let Some(row)=row else {break;};let head=job(row)?;cursor=head.study.id;
+            let Some(row)=row else {break;};
+            let triangle=row.try_get::<&str,_>("algorithm_id")?=="triangles";
+            let head=job(row)?;cursor=head.study.id;
             let valid=match artifact_manifest::<Value>(pool,&head,&Limits::default()).await {
                 Ok(Some(a))=>if let (Some(manifest),Some(_))=(a.manifest,a.checkpoint) {
-                    if let Ok((chunks,encoded_bytes))=crate::continuous::frozen::resistance::recovery_manifest(&a.identity,manifest,Limits::default().max_runtime_bytes as usize) {
+                    let checked=if triangle {
+                        triangles::recovery_manifest(&head,&a.identity,manifest,a.observation_cutoff)
+                    } else {
+                        crate::continuous::frozen::resistance::recovery_manifest(&a.identity,manifest,Limits::default().max_runtime_bytes as usize)
+                    };
+                    if let Ok((chunks,encoded_bytes))=checked {
                         let (count,bytes):(i64,i64)=sqlx::query_as("select count(*),coalesce(sum(octet_length(payload)),0)::bigint from manual_frozen_chunks where study_id=$1")
                             .bind(cursor).fetch_one(&mut *tx).await?;
                         count==i64::from(chunks) && bytes==encoded_bytes as i64
