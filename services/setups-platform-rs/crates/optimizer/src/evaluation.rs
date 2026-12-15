@@ -657,11 +657,43 @@ fn evaluate_group_inner(
 #[allow(clippy::too_many_arguments)]
 fn evaluate_prepared_group<D>(
     spec: &StudyRequest, input: &StudyInput, candidates: &[&StudyCandidate], limits: &StudyLimits,
-    control: &Control<'_>, mut minutes: Option<&mut crate::continuous::SelectedMinuteCapture>,
+    control: &Control<'_>, minutes: Option<&mut crate::continuous::SelectedMinuteCapture>,
     warmup_minutes: usize, working_bytes: usize, mut create: impl FnMut() -> Result<D, StudyError>,
-    #[cfg(test)] mut on_closed: Option<&mut dyn FnMut()>,
+    #[cfg(test)] on_closed: Option<&mut dyn FnMut()>,
 ) -> Result<Vec<Option<CandidateEvaluation>>, StudyError>
 where D: FnMut(&DetectorBar) -> Result<DetectorObservation, StudyError> {
+    let from_open = spec.from_unix - 60;
+    let warmup_from = from_open - warmup_minutes as i64 * 60;
+    let to_open = spec.to_unix - 60;
+    evaluate_event_group(spec, input, candidates, limits, control, minutes, working_bytes,
+        |data, summary, emit| {
+            let mut detector = create()?;
+            let start = data.detector_bars.partition_point(|bar| bar.open_time_unix < warmup_from);
+            for (offset, bar) in data.detector_bars[start..].iter().enumerate() {
+                if offset % 64 == 0 && control.stopped() { return Ok(false); }
+                if bar.open_time_unix >= to_open { break; }
+                let (status, setup) = detector(bar)?;
+                if status == PushStatus::Warmup { summary.warmup_minutes += 1; }
+                if bar.open_time_unix >= from_open && status == PushStatus::Evaluated {
+                    summary.evaluated_minutes += 1;
+                }
+                if let Some(setup) = setup { emit(setup)?; }
+            }
+            Ok(true)
+        },
+        #[cfg(test)] on_closed,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_event_group(
+    spec: &StudyRequest, input: &StudyInput, candidates: &[&StudyCandidate], limits: &StudyLimits,
+    control: &Control<'_>, mut minutes: Option<&mut crate::continuous::SelectedMinuteCapture>,
+    working_bytes: usize,
+    mut collect: impl FnMut(&InstrumentInput, &mut TrialSummary,
+        &mut dyn FnMut(DetectorEvent) -> Result<(), StudyError>) -> Result<bool, StudyError>,
+    #[cfg(test)] mut on_closed: Option<&mut dyn FnMut()>,
+) -> Result<Vec<Option<CandidateEvaluation>>, StudyError> {
     let frequency_gate = FrequencyGate::new(spec)?;
     let matrix_bytes =
         spec.tp_levels.len() * spec.sl_levels.len() * size_of::<MatrixCell>() * candidates.len();
@@ -675,9 +707,6 @@ where D: FnMut(&DetectorBar) -> Result<DetectorObservation, StudyError> {
         base_bytes,
         limits.max_working_bytes,
     )?;
-    let from_open = spec.from_unix - 60;
-    let warmup_from = from_open - warmup_minutes as i64 * 60;
-    let to_open = spec.to_unix - 60;
     let mut matrices: Vec<_> = candidates.iter().map(|_| empty_matrix(spec)).collect();
     let mut dailies = if !spec.trend_mode.is_mean() {
         let cutoff=if spec.forecast.is_some() {manual_forecast_observation_cutoff(spec,input)?} else {spec.to_unix};
@@ -707,34 +736,15 @@ where D: FnMut(&DetectorBar) -> Result<DetectorObservation, StudyError> {
             .iter()
             .find(|data| &data.instrument == instrument)
             .expect("validated input scope");
-        let mut detector = create()?;
         let mut setups = Vec::new();
         let mut setup_bytes = 0usize;
-        let start = data
-            .detector_bars
-            .partition_point(|bar| bar.open_time_unix < warmup_from);
-        for (offset, bar) in data.detector_bars[start..].iter().enumerate() {
-            if offset % 64 == 0 && control.stopped() {
-                return Ok(interrupted());
-            }
-            if bar.open_time_unix >= to_open {
-                break;
-            }
-            let (status, setup) = detector(bar)?;
-            if status == PushStatus::Warmup {
-                summary.warmup_minutes += 1;
-            }
-            if bar.open_time_unix >= from_open && status == PushStatus::Evaluated {
-                summary.evaluated_minutes += 1;
-            }
-            if let Some(setup) = setup
-                && setup.close_time_unix >= spec.from_unix
-                && setup.close_time_unix < spec.to_unix
-            {
-                summary.setup_count += 1;
+        let mut count = summary.setup_count;
+        let complete = collect(data, &mut summary, &mut |setup| {
+            if setup.close_time_unix >= spec.from_unix && setup.close_time_unix < spec.to_unix {
+                count += 1;
                 limit(
                     "setups_per_candidate",
-                    summary.setup_count,
+                    count,
                     limits.max_setups_per_candidate,
                 )?;
                 setup_bytes = setup_bytes.saturating_add(
@@ -758,8 +768,10 @@ where D: FnMut(&DetectorBar) -> Result<DetectorObservation, StudyError> {
                     close_price: setup.close_price,
                 });
             }
-        }
-        drop(detector);
+            Ok(())
+        })?;
+        if !complete { return Ok(interrupted()); }
+        summary.setup_count = count;
         for (candidate_index, candidate) in candidates.iter().enumerate() {
             let Some(indexes) =
                 selected_indexes(&setups, &candidate.analytics, spec.setup_maturity, control)
@@ -831,6 +843,9 @@ where D: FnMut(&DetectorBar) -> Result<DetectorObservation, StudyError> {
     }
     Ok(evaluations)
 }
+
+#[path = "triangle_evaluation.rs"]
+pub mod triangles;
 
 /// A cancelled or time-interrupted candidate returns None, never a partial
 /// matrix. run_study validates frozen input once before parallel evaluations.

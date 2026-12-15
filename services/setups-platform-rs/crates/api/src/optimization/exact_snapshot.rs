@@ -20,7 +20,24 @@ impl ExactSnapshot {
             + self.rows.capacity() * size_of::<(i64, ExactOhlcv)>()
     }
 
-    pub fn minutes(&self) -> impl Iterator<Item = (i64, Option<ExactOhlcv>)> + '_ {
+    pub fn evaluate_triangle_candidate(
+        &self,
+        spec: &setups_optimizer::StudyRequest,
+        limits: &setups_optimizer::StudyLimits,
+        cancel: &setups_optimizer::CancelToken,
+    ) -> Result<Option<setups_optimizer::CandidateEvaluation>, setups_optimizer::StudyError> {
+        setups_optimizer::evaluate_triangle_candidate(
+            spec,
+            self.canonical_start,
+            self.cutoff,
+            self.retained_bytes(),
+            self.minutes(),
+            limits,
+            cancel,
+        )
+    }
+
+    pub fn minutes(&self) -> impl Iterator<Item = (i64, Option<ExactOhlcv>)> + Clone + '_ {
         let mut rows = self.rows.iter().peekable();
         (self.canonical_start..self.cutoff)
             .step_by(60)
@@ -138,4 +155,177 @@ pub(crate) async fn acquire(
     snapshot.token = token;
     reader.check()?;
     Ok(snapshot)
+}
+
+#[cfg(test)]
+mod evaluation_tests {
+    use super::*;
+    use serde_json::json;
+    use setups_detector::triangles::TriangleDetector;
+    use setups_indicators::Fixed;
+    use setups_optimizer::{AnalyticsParams, CancelToken, StudyError, StudyLimits, StudyRequest};
+
+    fn fixture() -> (ExactSnapshot, StudyRequest) {
+        let spec = serde_json::from_value(json!({
+            "algorithmId":"triangles","algorithmVersion":"1","algorithmParams":{
+                "timeframes":["2m","1m"],"signalMode":"recognition","atrPeriod":2,
+                "leftBars":1,"rightBars":1,"minHeightAtr":1,"minWaveAtr":0.2,
+                "breakoutAtr":0,"minCompressionPct":20},
+            "analyticsParams":AnalyticsParams::default(),"fromUnix":720,"toUnix":780,
+            "instruments":[{"exchange":"test","category":"linear","symbol":"ABC"}],
+            "direction":"long","horizonMinutes":2,"tpLevels":[5,10],"slLevels":[5,10],
+            "minClosedPerCell":1,"minSetupsPerDay":0,"seed":1
+        }))
+        .unwrap();
+        let f = |n| Fixed::from_units(n * Fixed::SCALE).unwrap();
+        let rows = (0..16)
+            .map(|i| {
+                let (h, l, c) = match i {
+                    0 => (72, 68, 70),
+                    2 | 6 | 10 => (120, 98, 100),
+                    4 => (102, 80, 100),
+                    8 => (102, 88, 100),
+                    12 => (145, 98, 100),
+                    13 => (145, 98, 140),
+                    14 => (160, 139, 140),
+                    15 => (145, 90, 135),
+                    _ => (102, 98, 100),
+                };
+                (
+                    i * 60,
+                    ExactOhlcv {
+                        open: f(c),
+                        high: f(h),
+                        low: f(l),
+                        close: f(c),
+                        volume: f(1),
+                    },
+                )
+            })
+            .collect();
+        (
+            ExactSnapshot {
+                instrument_id: 42,
+                canonical_start: 0,
+                cutoff: 960,
+                token: TailReadToken {
+                    epoch: "fixture".into(),
+                    revision: "1".into(),
+                },
+                rows,
+            },
+            spec,
+        )
+    }
+
+    #[test]
+    fn triangle_candidate_snapshot_matches_detector_and_matrix_boundaries() {
+        let (snapshot, mut spec) = fixture();
+        let evaluate = |s: &StudyRequest| {
+            snapshot
+                .evaluate_triangle_candidate(s, &StudyLimits::default(), &CancelToken::new())
+                .unwrap()
+                .unwrap()
+        };
+        for (mode, at) in [("recognition", 720), ("breakout", 840)] {
+            spec.algorithm_params
+                .insert("signalMode".into(), json!(mode));
+            let mut detector = TriangleDetector::new(
+                serde_json::from_value(json!(spec.algorithm_params)).unwrap(),
+                0,
+            )
+            .unwrap();
+            let signals: Vec<_> = snapshot
+                .minutes()
+                .flat_map(|(t, row)| detector.step(t, row.map(Into::into)).unwrap())
+                .collect();
+            assert_eq!(
+                signals
+                    .iter()
+                    .map(|s| s.close_time_unix)
+                    .collect::<Vec<_>>(),
+                [at]
+            );
+            spec.from_unix = at;
+            spec.to_unix = at + 60;
+            let result = evaluate(&spec);
+            assert_eq!(result.summary.setup_count, signals.len());
+            assert_eq!(result.summary.evaluated_minutes, 1);
+            assert_eq!(result.summary.warmup_minutes, (at / 60 - 1) as u64);
+            assert_eq!(result.matrix.len(), 4);
+            assert!(
+                result
+                    .matrix
+                    .iter()
+                    .all(|cell| cell.tp_count == 1 && cell.sl_count == 0)
+            );
+            assert!(result.summary.score.unwrap() > 0.);
+            spec.from_unix = at - 60;
+            spec.to_unix = at;
+            assert_eq!(evaluate(&spec).summary.setup_count, 0);
+            spec.from_unix = at + 60;
+            spec.to_unix = at + 120;
+            assert_eq!(evaluate(&spec).summary.setup_count, 0);
+        }
+        spec.direction = setups_analytics::TradeDirection::Short;
+        spec.from_unix = 840;
+        spec.to_unix = 900;
+        assert_eq!(evaluate(&spec).summary.setup_count, 0);
+        let (mut mirrored, _) = fixture();
+        let mirror = |price: Fixed| Fixed::from_units(200 * Fixed::SCALE - price.units()).unwrap();
+        for (_, row) in &mut mirrored.rows {
+            (row.open, row.high, row.low, row.close) =
+                (mirror(row.open), mirror(row.low), mirror(row.high), mirror(row.close));
+        }
+        let short = mirrored.evaluate_triangle_candidate(&spec, &StudyLimits::default(), &CancelToken::new())
+            .unwrap().unwrap();
+        assert_eq!(short.summary.setup_count, 1);
+        assert!(short.matrix.iter().all(|cell| cell.tp_count == 1 && cell.sl_count == 0));
+    }
+
+    #[test]
+    fn triangle_candidate_refuses_substitution_limits_and_cancellation() {
+        let (snapshot, mut spec) = fixture();
+        let token = CancelToken::new();
+        for limits in [
+            StudyLimits {
+                max_snapshot_bytes: 1,
+                ..Default::default()
+            },
+            StudyLimits {
+                max_working_bytes: 1,
+                ..Default::default()
+            },
+            StudyLimits {
+                max_setups_per_candidate: 0,
+                ..Default::default()
+            },
+        ] {
+            assert!(matches!(
+                snapshot.evaluate_triangle_candidate(&spec, &limits, &token),
+                Err(StudyError::ResourceLimit { .. })
+            ));
+        }
+        let limits = StudyLimits::default();
+        spec.algorithm_version = "2".into();
+        assert!(matches!(
+            snapshot.evaluate_triangle_candidate(&spec, &limits, &token),
+            Err(StudyError::InvalidRequest(_))
+        ));
+        spec.algorithm_version = "1".into();
+        spec.algorithm_params
+            .insert("signalMode".into(), json!("bad"));
+        assert!(matches!(
+            snapshot.evaluate_triangle_candidate(&spec, &limits, &token),
+            Err(StudyError::InvalidRequest(_))
+        ));
+        spec.algorithm_params.remove("signalMode");
+        token.cancel();
+        assert_eq!(
+            snapshot
+                .evaluate_triangle_candidate(&spec, &limits, &token)
+                .unwrap(),
+            None
+        );
+    }
 }
