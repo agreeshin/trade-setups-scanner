@@ -1,9 +1,10 @@
 export type ParameterValue = string | number | boolean | null | string[];
 export interface AlgorithmParams { [key: string]: ParameterValue | AlgorithmParams }
 export interface ParameterField {
-  key: string; label: string; type: "decimal" | "integer" | "boolean" | "timeframe_set" | "nullable";
+  key: string; label: string; type: "decimal" | "integer" | "boolean" | "enum" | "timeframe_set" | "timeframe_list" | "nullable";
   unit: string; min?: number; max?: number; step?: number;
-  pointer?: string; wireType?: "number" | "boolean" | "array"; default?: ParameterValue;
+  pointer?: string; wireType?: "number" | "boolean" | "string" | "array"; default?: ParameterValue;
+  optionLabels?: string[]; ordered?: boolean;
   options?: (string | boolean)[]; minItems?: number; maxItems?: number; uniqueItems?: boolean;
   optimization?: { enabledByDefault: boolean; values: ParameterValue[]; maxChoices?: number };
 }
@@ -96,15 +97,22 @@ export function unlistedParameters(params: AlgorithmParams, fields: ParameterFie
   return Object.entries(params).filter(([key]) => !roots.has(key));
 }
 
+const isTimeframes = (field: ParameterField) => field.type === "timeframe_set" || field.type === "timeframe_list";
+
 export function parseParameter(field: ParameterField, raw: string, algorithm = true): ParameterValue {
   const text = raw.trim();
   const invalid = (reason: string): never => { throw new Error(`Проверьте «${field.label}»: ${reason}.`); };
-  if (field.type === "timeframe_set") {
+  if (field.type === "enum") {
+    if (!text || !field.options?.includes(text)) return invalid("выберите допустимый вариант");
+    return text;
+  }
+  if (isTimeframes(field)) {
     let value: unknown;
     try { value = JSON.parse(text); } catch { return invalid("выберите набор TF"); }
     const options = field.options?.filter((item): item is string => typeof item === "string") ?? [];
     if (!Array.isArray(value) || value.length < (field.minItems ?? 1) || value.length > (field.maxItems ?? options.length)
       || value.some((tf) => typeof tf !== "string" || !options.includes(tf)) || new Set(value).size !== value.length) return invalid("нужны различные допустимые TF");
+    if (field.type === "timeframe_list") return value as string[];
     return (value as string[]).slice().sort((a, b) => options.indexOf(a) - options.indexOf(b));
   }
   if (field.type === "boolean") {
@@ -136,24 +144,27 @@ export function parseParameter(field: ParameterField, raw: string, algorithm = t
 }
 
 export function parameterChoicesText(field: ParameterField, values: ParameterValue[]): string {
-  return field.type === "timeframe_set" ? JSON.stringify(values) : values.map(String).join(", ");
+  return isTimeframes(field) ? JSON.stringify(values) : values.map(String).join(", ");
 }
 
 export function parseParameterChoices(field: ParameterField, raw: string, algorithm = true): ParameterValue[] {
   const limit = field.optimization?.maxChoices ?? 256;
   if (raw.length > 8192) throw new Error(`«${field.label}»: домен слишком длинный.`);
   let parts: unknown[];
-  if (field.type === "timeframe_set") {
+  if (isTimeframes(field)) {
     const value: unknown = JSON.parse(raw);
     if (!Array.isArray(value) || value.some((item) => !Array.isArray(item))) throw new Error(`«${field.label}»: нужен список наборов TF.`);
     parts = value;
   } else parts = raw.split(",");
   if (!parts.length || parts.length > limit) throw new Error(`«${field.label}»: от 1 до ${limit} значений в домене.`);
   const seen = new Set<string>();
-  return parts.map((part) => parseParameter(field, field.type === "timeframe_set" ? JSON.stringify(part) : String(part), algorithm)).filter((value) => {
+  return parts.map((part) => parseParameter(field, isTimeframes(field) ? JSON.stringify(part) : String(part), algorithm)).filter((value) => {
     // Keep legacy decimal strings exact; TF-set equality uses canonical option order.
     const key = `${typeof value}:${parameterText(value)}`;
-    if (seen.has(key)) return false;
+    if (seen.has(key)) {
+      if (field.type === "enum" || field.type === "timeframe_list") throw new Error(`«${field.label}»: повтор варианта перебора.`);
+      return false;
+    }
     seen.add(key); return true;
   });
 }

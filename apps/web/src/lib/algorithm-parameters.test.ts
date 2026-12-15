@@ -1,6 +1,6 @@
 import { expect, it } from "vitest";
 import { resistanceAlgorithm } from "../../test/resistance-algorithm-fixture";
-import { algorithmParameterDisplayLabel, algorithmParameterLabel, formatParameter, getParameter, groupIndicatorParameters, parameterText, parseParameter, parseParameterChoices, setParameter, unlistedParameters, type ParameterField } from "./algorithm-parameters";
+import { algorithmParameterDisplayLabel, algorithmParameterLabel, formatParameter, getParameter, groupIndicatorParameters, parameterChoicesText, parameterText, parseParameter, parseParameterChoices, setParameter, unlistedParameters, type ParameterField } from "./algorithm-parameters";
 
 const field = (key: string): ParameterField => resistanceAlgorithm.fields.find((item) => item.key === key)!;
 it("groups child indicators and shares exact chart labels without changing parameter keys", () => {
@@ -62,6 +62,39 @@ it("validates each native TF subset against its own producer options and canonic
   expect(parseParameterChoices(imbalance, '[["4h","1h"],["1h","4h"]]')).toEqual([["1h", "4h"]]);
   for (const raw of ['[]', '["1m"]', '["1h","1h"]', '["1M"]', '[true]', '"1h"']) expect(() => parseParameter(imbalance, raw)).toThrow();
   for (const raw of ['[]', '["1h","4h"]', '[["1h"],[]]']) expect(() => parseParameterChoices(imbalance, raw)).toThrow();
+});
+it("keeps each ordered triangle timeframe list as one distinct choice", () => {
+  const choices = [["15m", "1h"], ["1h", "15m"]];
+  const frames: ParameterField = {
+    key: "timeframes", pointer: "/timeframes", label: "Таймфреймы в порядке приоритета", unit: "", type: "timeframe_list", wireType: "array",
+    options: ["1m", "2m", "5m", "10m", "15m", "30m", "1h", "2h", "4h", "1d", "1w", "1M"],
+    ordered: true, uniqueItems: true, minItems: 1, maxItems: 12, optimization: { enabledByDefault: false, values: choices, maxChoices: 64 },
+  };
+  for (const list of choices) {
+    const saved = setParameter({}, frames, parseParameter(frames, parameterText(list)));
+    expect(getParameter(saved, frames)).toEqual(list);
+  }
+  expect(parseParameterChoices(frames, parameterChoicesText(frames, choices))).toEqual(choices);
+  for (const raw of ['[]', '["1m","1m"]', '["10h"]', '[1]', 'null', 'broken']) expect(() => parseParameter(frames, raw)).toThrow();
+  for (const raw of ['[]', '["1m"]', '[["1h"],[]]', '[["1m"],["1m"]]']) expect(() => parseParameterChoices(frames, raw)).toThrow();
+  expect(() => parseParameterChoices(frames, JSON.stringify(Array(65).fill(["1h"])))).toThrow("64");
+});
+it("round-trips signal mode wire strings, not labels or numeric coercions", () => {
+  const modes = ["recognition", "breakout", "retest"];
+  const mode: ParameterField = {
+    key: "signalMode", pointer: "/signalMode", label: "Режим выдачи сигнала", unit: "", type: "enum", wireType: "string",
+    options: modes, optionLabels: ["Распознавание", "Подтверждённый пробой", "Ретест"], default: "recognition",
+    optimization: { enabledByDefault: false, values: modes, maxChoices: 64 },
+  };
+  expect(getParameter({}, mode)).toBe("recognition");
+  for (const value of modes) expect(parseParameter(mode, parameterText(value))).toBe(value);
+  expect(parseParameterChoices(mode, parameterChoicesText(mode, modes))).toEqual(modes);
+  for (const raw of ["", "Ретест", "1", "RETEST", "unknown"]) expect(() => parseParameter(mode, raw)).toThrow();
+  for (const raw of ["retest, retest", "breakout,", "recognition, other"]) expect(() => parseParameterChoices(mode, raw)).toThrow();
+});
+it("preserves nullable analytics choices", () => {
+  const price: ParameterField = { key: "priceChangePct", label: "Цена", unit: "%", type: "nullable", min: -100, max: 1000 };
+  expect(parseParameterChoices(price, "null, 0, -1.5", false)).toEqual([null, 0, -1.5]);
 });
 it("applies producer per-axis budgets without limiting the product to64", () => {
   expect(parseParameterChoices(field("minScore"), Array.from({ length: 64 }, (_, index) => String(index + 1)).join(","))).toHaveLength(64);
