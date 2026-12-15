@@ -4,6 +4,9 @@ use setups_optimizer::{ExactOhlcv, TrianglePrefix, exact_minutes};
 use std::mem::size_of;
 use tokio_util::sync::CancellationToken;
 
+#[path = "exact_snapshot_codec.rs"]
+mod codec;
+
 /// A guarded prefix for one resolved instrument. Only real minutes are retained.
 pub(crate) struct ExactSnapshot {
     pub instrument_id: i64,
@@ -363,6 +366,152 @@ mod evaluation_tests {
                 .iter()
                 .all(|cell| cell.tp_count == 1 && cell.sl_count == 0)
         );
+    }
+
+    #[test]
+    fn triangle_frozen_roundtrip_offline_search() {
+        let (mut a, mut spec) = fixture();
+        let (mut b, _) = fixture();
+        b.instrument_id = 43;
+        b.token.revision = "9007199254740994".into();
+        a.rows[1].1.volume = "9007199254740993.00000001".parse().unwrap();
+        a.rows[2].1.open = "100.00000001".parse().unwrap();
+        a.rows.remove(13);
+        b.rows.pop();
+        let mut second = spec.instruments[0].clone();
+        second.symbol = "DEF".into();
+        spec.instruments.push(second);
+        spec.min_closed_per_cell = 2;
+        spec.algorithm_search =
+            serde_json::from_value(json!({"signalMode":["recognition","breakout","retest"]}))
+                .unwrap();
+        let snapshots = [b, a];
+        let run = |s: &[ExactSnapshot], c: &InstrumentsResponse| {
+            ExactSnapshot::search_triangles(
+                s,
+                c,
+                &spec,
+                &StudyLimits::default(),
+                &CancelToken::new(),
+                |_| {},
+            )
+            .unwrap()
+            .unwrap()
+        };
+        let before = run(&snapshots, &catalog());
+        let mut bytes = Vec::new();
+        let limits = setups_optimizer::FrozenInputCodecLimits {
+            max_encoded_bytes: 65536,
+            max_decoded_bytes: 65536,
+            max_records: 64,
+            max_record_bytes: 1024,
+        };
+        let digest =
+            ExactSnapshot::write_frozen(&snapshots, &catalog(), &spec, &mut bytes, &limits)
+                .unwrap();
+        assert_eq!(digest.encoded_bytes, bytes.len() as u64);
+        let (restored, offline) =
+            ExactSnapshot::read_frozen(&mut bytes.as_slice(), &spec, &digest, &limits).unwrap();
+        assert_eq!(offline, catalog());
+        for (original, decoded) in snapshots.iter().rev().zip(&restored) {
+            assert_eq!(original.token, decoded.token);
+            assert_eq!(original.rows, decoded.rows);
+            assert!(original.minutes().eq(decoded.minutes()));
+        }
+        let mut after = run(&restored, &offline);
+        assert!(before.best.as_ref().unwrap().score > 0.);
+        // The existing search reports the time of this run, not the guard timestamp.
+        after.progress.elapsed_seconds = before.progress.elapsed_seconds;
+        after.best.as_mut().unwrap().provenance.captured_at =
+            before.best.as_ref().unwrap().provenance.captured_at.clone();
+        assert_eq!(after, before);
+        assert_eq!(
+            ExactSnapshot::write_frozen(&restored, &offline, &spec, &mut std::io::sink(), &limits)
+                .unwrap(),
+            digest
+        );
+    }
+
+    #[test]
+    fn triangle_frozen_rejects_corruption_identity_eof_and_limits() {
+        use setups_optimizer::FrozenInputCodecLimits;
+        let (s, spec) = fixture();
+        let snapshots = [s];
+        let limits = FrozenInputCodecLimits {
+            max_encoded_bytes: 65536,
+            max_decoded_bytes: 65536,
+            max_records: 64,
+            max_record_bytes: 1024,
+        };
+        let mut bytes = Vec::new();
+        let digest =
+            ExactSnapshot::write_frozen(&snapshots, &catalog(), &spec, &mut bytes, &limits)
+                .unwrap();
+        let reject = |mut data: &[u8], request: &StudyRequest| {
+            assert!(ExactSnapshot::read_frozen(&mut data, request, &digest, &limits).is_err())
+        };
+        reject(&bytes[..bytes.len() - 1], &spec);
+        let mut changed = bytes.clone();
+        let pos = changed
+            .windows(10)
+            .position(|w| w == b"1.00000000")
+            .unwrap();
+        changed[pos] = b'2';
+        reject(&changed, &spec);
+        changed[..8].copy_from_slice(&u64::MAX.to_le_bytes());
+        reject(&changed, &spec);
+        let mut wrong = spec.clone();
+        wrong.seed += 1;
+        reject(&bytes, &wrong);
+        wrong = spec.clone();
+        wrong.algorithm_version = "2".into();
+        reject(&bytes, &wrong);
+        let mut bad_catalog = catalog();
+        bad_catalog.instruments[0].id = 17;
+        assert!(
+            ExactSnapshot::write_frozen(
+                &snapshots,
+                &bad_catalog,
+                &spec,
+                &mut std::io::sink(),
+                &limits
+            )
+            .is_err()
+        );
+        for cap in [
+            FrozenInputCodecLimits {
+                max_records: 3,
+                ..limits.clone()
+            },
+            FrozenInputCodecLimits {
+                max_record_bytes: 8,
+                ..limits.clone()
+            },
+            FrozenInputCodecLimits {
+                max_decoded_bytes: 512,
+                ..limits.clone()
+            },
+            FrozenInputCodecLimits {
+                max_encoded_bytes: digest.encoded_bytes - 1,
+                ..limits.clone()
+            },
+        ] {
+            assert!(
+                ExactSnapshot::write_frozen(
+                    &snapshots,
+                    &catalog(),
+                    &spec,
+                    &mut std::io::sink(),
+                    &cap
+                )
+                .is_err()
+            );
+            assert!(
+                ExactSnapshot::read_frozen(&mut bytes.as_slice(), &spec, &digest, &cap).is_err()
+            );
+        }
+        bytes.push(0);
+        reject(&bytes, &spec);
     }
 
     #[test]

@@ -1,6 +1,8 @@
 //! Framed CBOR stream: one bounded record buffer, no second full snapshot.
 #[path = "resistance_input_codec.rs"]
 pub(crate) mod resistance;
+#[path = "triangle_input_codec.rs"]
+pub mod triangles;
 
 use crate::{checkpoint::BoundedBytes, *};
 use serde::{Deserialize, Serialize};

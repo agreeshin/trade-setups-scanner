@@ -6,6 +6,7 @@ mod exact_minutes;
 pub use exact_minutes::{ExactOhlcv, SnapshotCandle, exact_minutes};
 mod frequency;
 mod input_codec;
+pub use input_codec::triangles as triangle_input_codec;
 mod search;
 mod types;
 mod validation;
