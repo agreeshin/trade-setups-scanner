@@ -1403,6 +1403,8 @@ mod evaluation_tests {
     #[ignore = "requires fresh triangle_market_test on private native-http-admission Unix socket"]
     async fn triangle_directional_pg_market_miss() {
         use crate::optimization::native_http_admission_tests::isolated_pool;
+        use axum::{body::{Body, to_bytes}, http::Request};
+        use tower::ServiceExt;
         use axum::{Json, Router, extract::Query, routing::{get, post}};
         use serde_json::Value;
         use setups_worker::RunOutcome;
@@ -1578,6 +1580,39 @@ mod evaluation_tests {
         }
         setups_db::runs::cache_clear_all(&pool).await.unwrap();
         let limits = setups_db::admission::ReplayAdmissionLimits { max_work_minutes: 216, ..Default::default() };
+        let state = Arc::new(crate::replay::ReplayState {
+            pool: pool.clone(), auth: Arc::new(crate::SessionAuth::new(&["fixture".into()])),
+            market_url: url.clone(), market_key: "fixture".into(), limits,
+        });
+        let history = crate::replay::replay_router(state.clone()).merge(crate::batches::batches_router(state));
+        let http = async |path: &str, auth: bool| {
+            let mut req = if path.ends_with("/cancel") { Request::post(path) } else { Request::get(path) };
+            if auth { req = req.header("x-api-key", "fixture"); }
+            let response = history.clone().oneshot(req.body(Body::empty()).unwrap()).await.unwrap();
+            assert_eq!(response.status(), if auth { 200 } else { 401 }, "{path}");
+            serde_json::from_slice::<Value>(&to_bytes(response.into_body(), 1 << 20).await.unwrap()).unwrap()
+        };
+        let aggregate = async |parent: i64, active: usize, done: usize, cancelled: usize| {
+            let list = http("/v1/replay-runs",true).await;
+            let mut rows = list["runs"].as_array().unwrap().iter()
+                .filter(|r| r["isBatch"] == true && r["id"] == parent);
+            let summary = rows.next().unwrap();
+            assert!(rows.next().is_none());
+            let page = http(&format!("/v1/replay-batches/{parent}"),true).await;
+            assert_eq!(&page["run"],summary);
+            let status = if active > 0 { "running" } else if cancelled > 0 { "partial" } else { "done" };
+            assert_eq!(summary["status"],status);
+            eprintln!("history batch={parent} list/detail={status} done={done} active={active} cancelled={cancelled} total={}",page["total"]);
+            assert_eq!(summary["instrumentCount"],active+done+cancelled);
+            assert_eq!(summary["activeInstruments"],active);
+            assert_eq!(summary["doneInstruments"],done);
+            assert_eq!(summary["cancelledInstruments"],cancelled);
+            assert_eq!(summary["failedInstruments"],0);
+            assert_eq!(summary["setupCount"],done);
+            assert_eq!(page["total"],done);
+            assert_eq!(page["setups"].as_array().unwrap().len(),done);
+            page
+        };
         let executor = crate::replay::directional_replay_executor(&config, limits);
         let jobs = setups_worker::start_replay_jobs_with_routes(pool.clone(), url.clone(), "fixture".into(),
             1, Duration::from_millis(20), None, Some(executor.clone())).await.unwrap();
@@ -1657,10 +1692,43 @@ mod evaluation_tests {
                     let miss = runs[1].id as i32;
                     assert_eq!(terminal(hit).await,"done");
                     let resume = reading.recv().await.unwrap();
+                    let cancel_path = format!("/v1/replay-batches/{parent}/cancel");
+                    http("/v1/replay-runs",false).await;
+                    http(&format!("/v1/replay-batches/{parent}"),false).await;
+                    http(&cancel_path,false).await;
+                    let pending = aggregate(parent,runs.len()-1,1,0).await;
+                    assert_eq!(pending["run"]["algorithmId"],*id);
+                    assert_eq!(pending["run"]["params"],*params);
+                    assert_eq!(pending["setups"][0]["symbol"],"ABC");
+                    assert_eq!(pending["setups"][0]["details"],expected[0]["details"]);
+                    let hit_path = format!("/v1/replay-runs/{hit}");
+                    let completed = http(&hit_path,true).await;
+                    assert_eq!(completed["setups"],pending["setups"]);
+                    assert_eq!(completed["run"]["quality"]["evaluatedMinutes"],21);
+                    assert_eq!(completed["run"]["quality"]["skippedMinutes"],184);
+                    assert_eq!(completed["run"]["quality"]["unassessedMinutes"],0);
                     if cancel {
-                        assert_eq!(setups_db::runs::cancel_replay_batch(&pool,parent).await.unwrap(),Some((1,1)));
+                        assert_eq!(http(&cancel_path,true).await,json!({"cancelled":1,"cancelRequested":1}));
                         drop(resume);
                         assert_eq!(terminal(miss).await,"cancelled");
+                        let page = aggregate(parent,0,1,2).await;
+                        assert_eq!(setups_db::runs::get_replay_batch(&pool,parent).await.unwrap().unwrap().status,"done");
+                        assert_eq!(page["setups"],pending["setups"]);
+                        for child in &runs[1..] {
+                            let detail = http(&format!("/v1/replay-runs/{}",child.id),true).await;
+                            assert_eq!(detail["total"],0);
+                            assert_eq!(detail["setups"],json!([]));
+                            let run = &detail["run"];
+                            assert_eq!(run["status"],"cancelled");
+                            assert_eq!(run["qualitySourceRunId"],child.id);
+                            let q = &run["quality"];
+                            assert_eq!(q["assessedThroughUnix"],660);
+                            assert_eq!(q["requestedMinutes"],205);
+                            assert_eq!(q["unassessedMinutes"],205);
+                            assert_eq!(q["evaluatedMinutes"],0);
+                            assert_eq!(q["skippedMinutes"],0);
+                            assert_eq!(q["reasonCounts"]["missing_candle"],0);
+                        }
                         assert_eq!(sqlx::query_scalar::<_,i64>("select count(*) from replay_runs r where batch_id=$1
                             and status='cancelled' and setups is null and quality_source_run_id=id and processed_minutes=0
                             and quality->>'assessedThroughUnix'='660' and quality->>'unassessedMinutes'='205'
@@ -1669,12 +1737,19 @@ mod evaluation_tests {
                     } else {
                         resume.send(()).unwrap();
                         assert_eq!(terminal(miss).await,"done");
+                        let page = aggregate(parent,0,2,0).await;
+                        assert_eq!(page["setups"][0],pending["setups"][0]);
+                        let calculated = http(&format!("/v1/replay-runs/{miss}"),true).await;
+                        assert_eq!(calculated["run"]["quality"],completed["run"]["quality"]);
+                        assert_eq!(page["setups"][1],calculated["setups"][0]);
+                        assert_eq!(page["setups"][1]["symbol"],"DEF");
                         assert!(sqlx::query_scalar::<_,bool>("select r.setups=$2 and not r.cache_hit and r.quality=c.quality
                             and r.setups=c.setups and r.symbol=c.symbol and c.symbol='DEF' and r.quality->>'unassessedMinutes'='0'
                             from replay_runs r join replay_cache c on c.quality_source_run_id=r.id where r.id=$1")
                             .bind(miss).bind(expected).fetch_one(&pool).await.unwrap());
                         sqlx::query("delete from replay_cache where quality_source_run_id=$1").bind(miss).execute(&pool).await.unwrap();
                     }
+                    assert_eq!(http(&hit_path,true).await,completed);
                     assert!(sqlx::query_scalar::<_,bool>("select status='done' and cache_hit and setups=$2
                         and quality->>'unassessedMinutes'='0' from replay_runs where id=$1")
                         .bind(hit).bind(expected).fetch_one(&pool).await.unwrap());

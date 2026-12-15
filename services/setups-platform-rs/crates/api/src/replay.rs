@@ -141,13 +141,18 @@ fn run_dto(run: &ReplayRunFull) -> Value {
 }
 
 pub(crate) fn batch_dto(batch: &BatchSummary) -> Value {
+    // History distinguishes incomplete batches without changing analytics eligibility.
+    let partial = batch.origin == "manual" && batch.active_instruments == 0 && batch.done_instruments > 0
+        && (batch.cancelled_instruments > 0 || batch.failed_instruments > 0)
+        && [DirectionalTrianglesParams::<true>::IDENTITY, DirectionalTrianglesParams::<false>::IDENTITY]
+            .iter().any(|id| id.algorithm_id == batch.algorithm_id);
     json!({
         "id": batch.id,
         "name": batch.name,
         "exchange": batch.exchange_code,
         "category": batch.category,
         "symbol": format!("{} инструментов", batch.instrument_count),
-        "status": batch.status,
+        "status": if partial { "partial" } else { batch.status.as_str() },
         "cacheHit": batch.cache_hit,
         "setupCount": batch.setup_count,
         "warmupMinutes": Value::Null,
