@@ -783,16 +783,19 @@ describe("platform screens", () => {
   });
 
   it.each([
-    ["triangles_bullish", "long", 2, 0],
-    ["triangles_bearish", "short", 0, 2],
-  ] as const)("opens completed setups in a partial %s batch", async (algorithmId, direction, cancelled, failed) => {
-    const run = { ...runFixture, algorithmId, algorithmVersion: "1", name: "Треугольники", isBatch: true, status: "partial",
+    ["triangles_bullish", "long", "batches", 2, 0],
+    ["triangles_bearish", "short", "batches", 0, 2],
+    ["triangles_bullish", "long", "runs", 0, 0],
+    ["triangles_bearish", "short", "runs", 0, 0],
+  ] as const)("opens completed setups for %s %s in replay-%s", async (algorithmId, direction, route, cancelled, failed) => {
+    const single = { ...runFixture, algorithmId, algorithmVersion: "1", name: "Треугольники", symbol: "AAAUSDT", setupCount: 1 };
+    const run = route === "runs" ? single : { ...single, isBatch: true, status: "partial",
       symbol: "3 инструментов", instrumentCount: 3, activeInstruments: 0, doneInstruments: 1, cancelledInstruments: cancelled,
-      failedInstruments: failed, error: failed ? `Инструментов с ошибкой: ${failed}` : null, setupCount: 1 };
+      failedInstruments: failed, error: failed ? `Инструментов с ошибкой: ${failed}` : null };
     replayRunsResponse = { runs: [run] };
     const original = globalThis.fetch;
     vi.stubGlobal("fetch", vi.fn((path: string, init?: RequestInit) => {
-      if (path === "/v1/replay-batches/7?offset=0&limit=100") return Promise.resolve(new Response(JSON.stringify({
+      if (path === `/v1/replay-${route}/7?offset=0&limit=100`) return Promise.resolve(new Response(JSON.stringify({
         run, offset: 0, limit: 100, total: 1, setups: [{ exchange: "bybit", category: "linear", symbol: "AAAUSDT",
           algorithmId, openTimeUnix: 100, closeTimeUnix: 160, closePrice: "3", details: { direction } }],
       })));
@@ -800,18 +803,25 @@ describe("platform screens", () => {
     }));
     render(<MemoryRouter><RunsPage /></MemoryRouter>);
     const counts = `Инструменты: готово 1, отменено ${cancelled}, с ошибкой ${failed}`;
-    expect(await screen.findByText("Частично выполнено")).toBeVisible();
-    expect(screen.getByText(counts)).toBeVisible();
+    const open = await screen.findByRole("button", { name: "Результаты запуска 7" });
+    if (route === "batches") {
+      expect(screen.getByText("Частично выполнено")).toBeVisible();
+      expect(screen.getByText(counts)).toBeVisible();
+    }
     expect(screen.queryByText("Частично пригодные данные")).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Отменить запуск 7" })).not.toBeInTheDocument();
-    await userEvent.click(screen.getByRole("button", { name: "Результаты запуска 7" }));
+    await userEvent.click(open);
     const dialog = within(await screen.findByRole("dialog"));
-    expect(await dialog.findByText(/· Частично выполнено$/)).toBeVisible();
-    expect(dialog.getByText(counts)).toBeVisible();
-    expect(dialog.getByText(/Всего сетапов: 1/)).toBeVisible();
+    expect(await dialog.findByText(/Всего сетапов: 1/)).toBeVisible();
+    if (route === "batches") {
+      expect(dialog.getByText(/· Частично выполнено$/)).toBeVisible();
+      expect(dialog.getByText(counts)).toBeVisible();
+    }
     expect(dialog.getByText("bybit · AAAUSDT")).toBeVisible();
+    expect(dialog.queryByText("WATCH")).not.toBeInTheDocument();
+    expect(dialog.getByLabelText(`Исходный сетап ${direction.toUpperCase()}`)).toHaveTextContent(direction.toUpperCase());
     await userEvent.click(dialog.getByText("Подробности AAAUSDT"));
-    expect(dialog.getByText(direction.toUpperCase())).toBeVisible();
+    expect(dialog.getByText(direction.toUpperCase(), { selector: "dd" })).toBeVisible();
   });
 
   it("shows a multi-instrument launch as one row with unified detail and batch cancel", async () => {

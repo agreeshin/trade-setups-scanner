@@ -14,11 +14,24 @@ import { SetupRecommendationDialog, SetupRecommendationPreview, type SelectedSet
 const riskText = (value: number | null): string => value === null ? "—" : `${value >= 0 ? "+" : ""}${value.toFixed(2)} R`;
 const riskClass = (value: number | null): string => value === null || value === 0 ? "text-muted-foreground" : value > 0 ? "text-success" : "text-danger";
 
+function directionalTriangleSide(algorithmId: ReplaySetupRow["algorithmId"]) {
+  return algorithmId === "triangles_bullish" ? "LONG" : algorithmId === "triangles_bearish" ? "SHORT" : null;
+}
+
+function DetectorBadge({ setup }: { setup: ReplaySetupRow }) {
+  const side = directionalTriangleSide(setup.algorithmId);
+  if (side) return <Badge variant={side === "LONG" ? "success" : "danger"} title={`Исходный ${side}-сетап детектора`} aria-label={`Исходный сетап ${side}`}>{side}</Badge>;
+  if (setup.algorithmId === "resistance_short") return setup.direction === "short"
+    ? <Badge variant="danger" title="Исходный SHORT-сетап детектора" aria-label="Исходный сетап SHORT">SHORT</Badge>
+    : <Badge title="Исходное направление не сохранено или не поддерживается">Направление недоступно</Badge>;
+  return <Badge title="Исходное нейтральное событие детектора">WATCH</Badge>;
+}
+
 export function SetupSavedDetails({ setup, showOutcome }: { setup: ReplaySetupRow; showOutcome: boolean }) {
   const metrics = setup.details;
   const outcome = setup.tradeOutcome;
   const native = setup.algorithmId === "resistance_short";
-  const triangleSide = setup.algorithmId === "triangles_bullish" ? "LONG" : setup.algorithmId === "triangles_bearish" ? "SHORT" : null;
+  const triangleSide = directionalTriangleSide(setup.algorithmId);
   const ratio = (value: string | null): string => value !== null && value.trim() !== "" && Number.isFinite(Number(value)) ? `${Number(value).toFixed(4)}×` : "нет базы/не определено";
   return <div className="min-w-0 text-sm">
     <dl className="mt-2 grid gap-2 text-xs">
@@ -76,10 +89,7 @@ export function SetupTable({ setups, showOutcomes = false }: { setups: ReplaySet
       <TableBody>{setups.map((setup, index) => <TableRow key={setup.id ?? `${setup.exchange}-${setup.symbol}-${setup.algorithmId}-${setup.closeTimeUnix}-${index}`}>
         <TableCell className="font-medium">{setup.exchange} · {setup.symbol}</TableCell>
         <TableCell><div className="flex flex-wrap gap-1">
-          {setup.algorithmId === "resistance_short" ? setup.direction === "short"
-            ? <Badge variant="danger" title="Исходный SHORT-сетап детектора" aria-label="Исходный сетап SHORT">SHORT</Badge>
-            : <Badge title="Исходное направление не сохранено или не поддерживается">Направление недоступно</Badge>
-            : <Badge title="Исходное нейтральное событие детектора">WATCH</Badge>}
+          <DetectorBadge setup={setup} />
           {setup.recommendation && formatSetupRecommendation(setup)?.kind === "ready" && <Badge variant={setup.recommendation.direction === "short" ? "danger" : "success"} aria-label={`Рекомендация ${setup.recommendation.direction.toUpperCase()}`}>{setup.recommendation.direction.toUpperCase()}</Badge>}
         </div></TableCell>
         <TableCell className="whitespace-nowrap tabular-nums">{localTime(setup.openTimeUnix)}</TableCell>
