@@ -727,7 +727,13 @@ impl TriangleEngine {
         source.validate()?;
         params.validate()?;
         let (identity, run): (Identity, Run) = checkpoint::decode(bytes, "triangles")?;
-        if identity != *source || run.params != *params {
+        if identity != *source {
+            return Err(Error::IncompatibleCheckpoint);
+        }
+        Self::restore_run(run, params)
+    }
+    fn restore_run(run: Run, params: &TriangleParams) -> Result<Self, Error> {
+        if run.params != *params {
             return Err(Error::IncompatibleCheckpoint);
         }
         if run.streams.len() != params.timeframes.len()

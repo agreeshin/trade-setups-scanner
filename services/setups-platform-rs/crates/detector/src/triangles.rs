@@ -4,7 +4,8 @@ use setups_domain::{
     triangles::{SignalMode, TrianglesParams},
 };
 use setups_indicators::{
-    Error, Fixed, Triangle, TriangleDirection, TriangleMinute, TriangleState, TriangleStream,
+    Error, Fixed, Identity, Triangle, TriangleDirection, TriangleMinute, TriangleState,
+    TriangleStream,
 };
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -60,6 +61,41 @@ pub struct TriangleDetector {
 }
 
 impl TriangleDetector {
+    fn context(mode: SignalMode) -> &'static str {
+        match mode {
+            SignalMode::Recognition => "triangles/v1/recognition",
+            SignalMode::Breakout => "triangles/v1/breakout",
+            SignalMode::Retest => "triangles/v1/retest",
+        }
+    }
+
+    pub fn next_open_at(&self) -> i64 {
+        self.stream.next_open_at()
+    }
+
+    pub fn encode_checkpoint(&self, source: &Identity) -> Result<Vec<u8>, Error> {
+        self.stream
+            .encode_checkpoint_for(source, Self::context(self.mode))
+    }
+
+    pub fn from_checkpoint(
+        bytes: &[u8],
+        source: &Identity,
+        params: &TrianglesParams,
+        expected_next_open_at: i64,
+    ) -> Result<Self, Error> {
+        Ok(Self {
+            stream: TriangleStream::from_checkpoint_for(
+                bytes,
+                source,
+                &params.indicator,
+                expected_next_open_at,
+                Self::context(params.signal_mode),
+            )?,
+            mode: params.signal_mode,
+        })
+    }
+
     pub fn new(params: TrianglesParams, canonical_start: i64) -> Result<Self, Error> {
         Ok(Self {
             stream: TriangleStream::new(params.indicator, canonical_start)?,
@@ -92,25 +128,72 @@ mod tests {
     use SignalMode::*;
     use setups_indicators::TriangleParams;
 
-    fn detector(signal_mode: SignalMode) -> TriangleDetector {
-        TriangleDetector::new(
-            TrianglesParams {
-                signal_mode,
-                indicator: TriangleParams {
-                    timeframes: vec!["2m".into(), "1m".into()],
-                    atr_period: 2,
-                    left_bars: 1,
-                    right_bars: 1,
-                    min_height_atr: 1.,
-                    min_wave_atr: 0.2,
-                    breakout_atr: 0.,
-                    min_compression_pct: 20.,
-                    ..Default::default()
-                },
+    fn params(signal_mode: SignalMode) -> TrianglesParams {
+        TrianglesParams {
+            signal_mode,
+            indicator: TriangleParams {
+                timeframes: vec!["2m".into(), "1m".into()],
+                atr_period: 2,
+                left_bars: 1,
+                right_bars: 1,
+                min_height_atr: 1.,
+                min_wave_atr: 0.2,
+                breakout_atr: 0.,
+                min_compression_pct: 20.,
+                ..Default::default()
             },
-            0,
-        )
-        .unwrap()
+        }
+    }
+
+    fn detector(signal_mode: SignalMode) -> TriangleDetector {
+        TriangleDetector::new(params(signal_mode), 0).unwrap()
+    }
+
+    #[test]
+    fn checkpoint_continues_each_mode_without_reissuing_signals() {
+        let id = Identity {
+            venue: "test".into(),
+            instrument: "abc".into(),
+            source: "saved".into(),
+            snapshot: "v1".into(),
+            timeframe: setups_indicators::Timeframe::MINUTE,
+            canonical_start: 0,
+        };
+        for (mode, expected, other) in [
+            (Recognition, 720, Breakout),
+            (Breakout, 840, Retest),
+            (Retest, 960, Recognition),
+        ] {
+            let p = params(mode);
+            let mut reference = detector(mode);
+            let mut resumed = detector(mode);
+            let mut times = Vec::new();
+            for i in 0..22 {
+                let at = i * 60;
+                let bytes = resumed.encode_checkpoint(&id).unwrap();
+                assert!(matches!(
+                    TriangleDetector::from_checkpoint(&bytes, &id, &params(other), at),
+                    Err(Error::IncompatibleCheckpoint)
+                ));
+                assert!(matches!(
+                    TriangleStream::from_checkpoint(&bytes, &id, &p.indicator, at),
+                    Err(Error::IncompatibleCheckpoint)
+                ));
+                resumed = TriangleDetector::from_checkpoint(&bytes, &id, &p, at).unwrap();
+                assert_eq!(resumed.next_open_at(), at);
+                let row = (i != 18).then(|| minute(i, false, false));
+                let out = resumed.step(at, row).unwrap();
+                assert_eq!(out, reference.step(at, row).unwrap());
+                times.extend(out.iter().map(|s| s.close_time_unix));
+            }
+            assert_eq!(times, [expected]);
+            let bytes = resumed.encode_checkpoint(&id).unwrap();
+            let mut restored = TriangleDetector::from_checkpoint(&bytes, &id, &p, 22 * 60).unwrap();
+            assert!(matches!(
+                restored.step(21 * 60, None),
+                Err(Error::NonContiguous { .. })
+            ));
+        }
     }
 
     fn f(n: i128) -> Fixed {

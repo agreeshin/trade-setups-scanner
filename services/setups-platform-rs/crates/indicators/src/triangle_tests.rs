@@ -15,6 +15,62 @@ fn identity() -> Identity {
     }
 }
 #[test]
+fn stream_checkpoint_preserves_partial_frames_gaps_and_every_prefix() {
+    let id = Identity { canonical_start: 60, ..identity() };
+    let p = TriangleParams { timeframes: vec!["2m".into(), "1m".into(), "1M".into()], ..params() };
+    let mut reference = TriangleStream::new(p.clone(), 60).unwrap();
+    let mut resumed = reference.clone();
+    for i in 0..36 {
+        let at = (i + 1) * 60;
+        let bytes = resumed.encode_checkpoint(&id).unwrap();
+        resumed = TriangleStream::from_checkpoint(&bytes, &id, &p, at).unwrap();
+        assert_eq!(resumed.next_open_at(), at);
+        assert_eq!(resumed.encode_checkpoint(&id).unwrap(), reference.encode_checkpoint(&id).unwrap());
+        let b = bar(i, Ascending);
+        let row = (i != 17).then_some(TriangleMinute {
+            open: Some(b.open), high: b.high, low: b.low, close: b.close, volume: b.volume,
+        });
+        assert_eq!(resumed.step(at,row).unwrap(), reference.step(at,row).unwrap());
+        assert_eq!(resumed.has_gap(),reference.has_gap());
+        assert_eq!(resumed.observed(),reference.observed());
+    }
+}
+
+#[test]
+fn stream_checkpoint_checks_binding_integrity_and_size() {
+    let p = TriangleParams { timeframes: vec!["2m".into(),"1m".into()], ..params() };
+    let id = identity();
+    let mut run = TriangleStream::new(p.clone(), 0).unwrap();
+    run.step(0,None).unwrap();
+    let bytes = run.encode_checkpoint(&id).unwrap();
+    let restore = |data: &[u8], source: &Identity, params: &TriangleParams, at| {
+        TriangleStream::from_checkpoint(data,source,params,at).err()
+    };
+    let wrong_start = Identity {canonical_start:60,..id.clone()};
+    assert_eq!(run.encode_checkpoint(&wrong_start),Err(Error::IncompatibleCheckpoint));
+    for source in [wrong_start,Identity {snapshot:"later".into(),..id.clone()},Identity {instrument:"other".into(),..id.clone()}] {
+        assert_eq!(restore(&bytes,&source,&p,60),Some(Error::IncompatibleCheckpoint));
+    }
+    let mut reordered = p.clone();
+    reordered.timeframes.reverse();
+    for other in [reordered,TriangleParams {atr_period:3,..p.clone()}] {
+        assert_eq!(restore(&bytes,&id,&other,60),Some(Error::IncompatibleCheckpoint));
+    }
+    for at in [0,120] {
+        assert_eq!(restore(&bytes,&id,&p,at),Some(Error::IncompatibleCheckpoint));
+    }
+    let mut corrupt = bytes.clone();
+    let pos = corrupt.windows(15).position(|w| w == b"triangle-stream").unwrap();
+    corrupt[pos] = b'T';
+    assert_eq!(restore(&corrupt,&id,&p,60),Some(Error::ChecksumMismatch));
+    assert_eq!(restore(&bytes[..bytes.len()-1],&id,&p,60),Some(Error::InvalidCheckpoint));
+    assert_eq!(restore(&vec![0;crate::MAX_CHECKPOINT_BYTES+1],&id,&p,60),Some(Error::CheckpointTooLarge));
+    assert!(TriangleEngine::from_checkpoint(&bytes,&id,&p).is_err());
+    let legacy = TriangleEngine::new(p.clone()).unwrap().encode_checkpoint(&id).unwrap();
+    assert!(restore(&legacy,&id,&p,0).is_some());
+}
+
+#[test]
 fn minute_stream_matches_closed_frames_on_every_prefix() {
     let p = TriangleParams { timeframes: vec!["2m".into(), "1m".into()], ..params() };
     let mut stream = TriangleStream::new(p.clone(), 0).unwrap();

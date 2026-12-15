@@ -1,6 +1,53 @@
 use super::*;
 
 #[test]
+fn rejects_inconsistent_stream_state_even_with_valid_checksum() {
+    let id = Identity {
+        venue: "test".into(),
+        instrument: "abc".into(),
+        source: "saved".into(),
+        snapshot: "v1".into(),
+        timeframe: Timeframe::MINUTE,
+        canonical_start: 0,
+    };
+    let params = TriangleParams {
+        timeframes: vec!["2m".into()],
+        ..Default::default()
+    };
+    let mut stream = TriangleStream::new(params.clone(), 0).unwrap();
+    let price = "1".parse().unwrap();
+    for at in [0, 60, 120] {
+        stream
+            .step(
+                at,
+                Some(TriangleMinute {
+                    open: Some(price),
+                    high: price,
+                    low: price,
+                    close: price,
+                    volume: price,
+                }),
+            )
+            .unwrap();
+    }
+    let reject = |mut run: TriangleStream, change: fn(&mut TriangleStream)| {
+        change(&mut run);
+        let bytes = run.encode_checkpoint(&id).unwrap();
+        assert!(matches!(
+            TriangleStream::from_checkpoint(&bytes, &id, &params, 180),
+            Err(Error::InvalidCheckpoint)
+        ));
+    };
+    reject(stream.clone(), |run| run.buckets[0].end += 60);
+    reject(stream.clone(), |run| {
+        run.buckets[0].bar.as_mut().unwrap().open_at = 0
+    });
+    reject(stream.clone(), |run| run.buckets[0].observed = 2);
+    reject(stream.clone(), |run| run.buckets[0].gap = true);
+    reject(stream, |run| run.engine.0.last = None);
+}
+
+#[test]
 fn aggregate_preserves_first_open_last_close_and_summed_volume() {
     let mut stream = TriangleStream::new(
         TriangleParams {
@@ -41,7 +88,8 @@ pub struct TriangleMinute {
     pub volume: Fixed,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Bucket {
     frame: Timeframe,
     open: i64,
@@ -91,6 +139,7 @@ impl Bucket {
 pub struct TriangleStream {
     engine: TriangleEngine,
     buckets: Vec<Bucket>,
+    start: i64,
     next: i64,
 }
 
@@ -115,6 +164,7 @@ impl TriangleStream {
         Ok(Self {
             engine,
             buckets,
+            start,
             next: start,
         })
     }
@@ -129,6 +179,111 @@ impl TriangleStream {
 
     pub fn has_gap(&self) -> bool {
         self.buckets.iter().any(|b| b.gap)
+    }
+
+    pub fn next_open_at(&self) -> i64 {
+        self.next
+    }
+
+    pub fn encode_checkpoint(&self, source: &Identity) -> Result<Vec<u8>, Error> {
+        self.encode_checkpoint_for(source, "stream")
+    }
+
+    /// Bind a stateless consumer's version and policy in the same checksummed envelope.
+    pub fn encode_checkpoint_for(
+        &self,
+        source: &Identity,
+        context: &'static str,
+    ) -> Result<Vec<u8>, Error> {
+        source.validate()?;
+        if source.timeframe != Timeframe::MINUTE || source.canonical_start != self.start {
+            return Err(Error::IncompatibleCheckpoint);
+        }
+        checkpoint::encode(
+            &format!("triangle-stream/v1/{context}"),
+            (source, &self.engine.0, &self.buckets, self.next),
+        )
+    }
+
+    pub fn from_checkpoint(
+        bytes: &[u8],
+        source: &Identity,
+        params: &TriangleParams,
+        expected_next_open_at: i64,
+    ) -> Result<Self, Error> {
+        Self::from_checkpoint_for(bytes, source, params, expected_next_open_at, "stream")
+    }
+
+    pub fn from_checkpoint_for(
+        bytes: &[u8],
+        source: &Identity,
+        params: &TriangleParams,
+        expected_next_open_at: i64,
+        context: &'static str,
+    ) -> Result<Self, Error> {
+        source.validate()?;
+        params.validate()?;
+        let (identity, run, buckets, next): (Identity, Run, Vec<Bucket>, i64) =
+            checkpoint::decode(bytes, &format!("triangle-stream/v1/{context}"))?;
+        if identity != *source
+            || source.timeframe != Timeframe::MINUTE
+            || next != expected_next_open_at
+        {
+            return Err(Error::IncompatibleCheckpoint);
+        }
+        let engine = TriangleEngine::restore_run(run, params)?;
+        let start = source.canonical_start;
+        if next < start || next % 60 != 0 || buckets.len() != engine.0.streams.len() {
+            return Err(Error::InvalidCheckpoint);
+        }
+        for (b, s) in buckets.iter().zip(&engine.0.streams) {
+            let (open, end) = bucket(s.frame, next)?;
+            // Before the first boundary, even a mid-bucket canonical start has no closed frame.
+            let through = (open > start).then_some(open);
+            let quality = if b.gap {
+                crate::Quality::Unavailable(crate::GapReason::Missing)
+            } else if b.observed < params.atr_period {
+                crate::Quality::Warmup {
+                    observed: b.observed,
+                    required: params.atr_period,
+                }
+            } else {
+                crate::Quality::Ready
+            };
+            if (b.frame, b.open, b.end) != (s.frame, open, end)
+                || s.through != through
+                || (through.is_none() && b.observed != 0)
+                || b.gap != (through.is_some() && b.observed == 0)
+                || quality != s.atr.quality()
+                || s.bars.len() != (b.observed as usize).min(params.max_bars + params.max_pole_bars)
+                || s.bars
+                    .back()
+                    .is_some_and(|last| s.frame.boundary_after(last.open_at, 1) != Ok(open))
+                || b.bar.is_some_and(|bar| {
+                    open < start
+                        || next == open
+                        || bar.open_at != open
+                        || bar.low == Fixed::ZERO
+                        || bar.low > bar.open
+                        || bar.open > bar.high
+                        || bar.low > bar.close
+                        || bar.close > bar.high
+                })
+                || s.tracking.as_ref().is_some_and(|t| {
+                    t.figure.available_at > open
+                        || t.figure.end_at > open
+                        || t.figure.retest_at.is_some()
+                })
+            {
+                return Err(Error::InvalidCheckpoint);
+            }
+        }
+        Ok(Self {
+            engine,
+            buckets,
+            start,
+            next,
+        })
     }
 
     /// Feed every minute, including explicit gaps. Discard the stream on error.
