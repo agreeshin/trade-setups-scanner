@@ -1,0 +1,316 @@
+use serde::{Deserialize, Serialize};
+use setups_domain::{
+    MINUTE_SECONDS, RecommendationDirection,
+    triangles::{SignalMode, TrianglesParams},
+};
+use setups_indicators::{
+    Error, Fixed, Triangle, TriangleDirection, TriangleMinute, TriangleState, TriangleStream,
+};
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TriangleSetup {
+    pub open_time_unix: i64,
+    pub close_time_unix: i64,
+    pub close_price: Fixed,
+    pub direction: RecommendationDirection,
+    pub signal_mode: SignalMode,
+    pub figure: Triangle,
+}
+
+/// Project a single update from a shared stream, not a final historical snapshot.
+/// A contiguous stream crosses each confirmation boundary only once.
+pub fn signal_at_close(
+    mode: SignalMode,
+    close_at: i64,
+    close_price: Fixed,
+    figure: &Triangle,
+) -> Option<TriangleSetup> {
+    let (direction, breakout) = match figure.direction {
+        TriangleDirection::Bullish => (RecommendationDirection::Long, TriangleState::BreakoutUp),
+        TriangleDirection::Bearish => (RecommendationDirection::Short, TriangleState::BreakoutDown),
+        TriangleDirection::Neutral => return None,
+    };
+    let confirmed = match mode {
+        SignalMode::Recognition => {
+            figure.state == TriangleState::Active && figure.available_at == close_at
+        }
+        SignalMode::Breakout => {
+            figure.state == breakout && figure.end_at == close_at && figure.retest_at.is_none()
+        }
+        SignalMode::Retest => {
+            figure.state == breakout
+                && figure.retest_at == Some(close_at)
+                && figure.end_at < close_at
+        }
+    };
+    confirmed.then(|| TriangleSetup {
+        open_time_unix: close_at - MINUTE_SECONDS,
+        close_time_unix: close_at,
+        close_price,
+        direction,
+        signal_mode: mode,
+        figure: figure.clone(),
+    })
+}
+
+pub struct TriangleDetector {
+    stream: TriangleStream,
+    mode: SignalMode,
+}
+
+impl TriangleDetector {
+    pub fn new(params: TrianglesParams, canonical_start: i64) -> Result<Self, Error> {
+        Ok(Self {
+            stream: TriangleStream::new(params.indicator, canonical_start)?,
+            mode: params.signal_mode,
+        })
+    }
+
+    /// Push each closed minute in order, including gaps (`None`). Discard on error.
+    pub fn step(
+        &mut self,
+        open_at: i64,
+        row: Option<TriangleMinute>,
+    ) -> Result<Vec<TriangleSetup>, Error> {
+        let updates = self.stream.step(open_at, row)?;
+        let Some(row) = row else {
+            return Ok(Vec::new());
+        };
+        Ok(updates
+            .iter()
+            .filter_map(|figure| {
+                signal_at_close(self.mode, open_at + MINUTE_SECONDS, row.close, figure)
+            })
+            .collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use SignalMode::*;
+    use setups_indicators::TriangleParams;
+
+    fn detector(signal_mode: SignalMode) -> TriangleDetector {
+        TriangleDetector::new(
+            TrianglesParams {
+                signal_mode,
+                indicator: TriangleParams {
+                    timeframes: vec!["2m".into(), "1m".into()],
+                    atr_period: 2,
+                    left_bars: 1,
+                    right_bars: 1,
+                    min_height_atr: 1.,
+                    min_wave_atr: 0.2,
+                    breakout_atr: 0.,
+                    min_compression_pct: 20.,
+                    ..Default::default()
+                },
+            },
+            0,
+        )
+        .unwrap()
+    }
+
+    fn f(n: i128) -> Fixed {
+        Fixed::from_units(n * Fixed::SCALE).unwrap()
+    }
+
+    // Five alternating pivots, a wick, a close outside, then a later retest.
+    fn minute(i: i64, bearish: bool, neutral: bool) -> TriangleMinute {
+        let (h, l, c) = match i {
+            0 if !neutral => (72, 68, 70),
+            2 | 6 | 10 => (120, 98, 100),
+            4 => (102, 80, 100),
+            8 => (102, 88, 100),
+            12 => (145, 98, 100),
+            13 => (145, 98, 140),
+            14 => (145, 139, 140),
+            15.. => (145, 90, 135),
+            _ => (102, 98, 100),
+        };
+        let (h, l, c) = if bearish {
+            (200 - l, 200 - h, 200 - c)
+        } else {
+            (h, l, c)
+        };
+        TriangleMinute {
+            open: Some(f(c)),
+            high: f(h),
+            low: f(l),
+            close: f(c),
+            volume: f(1),
+        }
+    }
+
+    #[test]
+    fn portalusdt_historical_closes_and_followup_retest() {
+        // Bybit PORTALUSDT 2026-12-08, indicator regression HLC in 1e-6.
+        // Reconstruct minute input preserving 15m HLC; volume filters are off.
+        let hlc = [
+            (11194, 11094, 11120),
+            (11130, 11034, 11120),
+            (11255, 11108, 11230),
+            (11232, 10977, 11001),
+            (12694, 10996, 12338),
+            (12539, 11777, 12081),
+            (12154, 11766, 11838),
+            (11895, 11715, 11715),
+            (11770, 11651, 11658),
+            (11741, 11593, 11646),
+            (11974, 11088, 11266),
+            (11409, 11059, 11205),
+            (11231, 11040, 11086),
+            (11107, 10905, 11033),
+            (11056, 10945, 11011),
+            (11242, 10966, 11232),
+            (11280, 11145, 11172),
+            (11270, 11124, 11226),
+            (11230, 11011, 11070),
+            (11094, 11012, 11042),
+            (11154, 11038, 11145),
+            (11166, 11070, 11102),
+            (11112, 10912, 10970),
+            (11045, 10920, 11034),
+            (11076, 10972, 11048),
+            (11086, 10984, 11017),
+            (11122, 11017, 11059),
+            (11088, 11017, 11060),
+            (11156, 11053, 11151),
+            (11241, 11063, 11074),
+            (12275, 11017, 11681),
+            (12390, 11490, 12239),
+            (13400, 12168, 13082),
+            (13423, 12752, 13032),
+            (13144, 12662, 12806),
+            (12808, 12378, 12433),
+            (12486, 12081, 12138),
+            (12353, 12087, 12137),
+            (13341, 12125, 13217),
+            (13280, 13075, 13132),
+            (13254, 13052, 13137),
+            (13233, 13034, 13206),
+            (13224, 13107, 13119),
+            (13186, 12927, 13173),
+            (13266, 12972, 13091),
+            (13299, 13084, 13150),
+            (13237, 13126, 13181),
+            (13326, 13134, 13142),
+            (13213, 12648, 12846),
+            (12956, 12689, 12697),
+            (12807, 12587, 12596),
+            (12701, 12478, 12660),
+            (13207, 12590, 13026),
+            (13173, 12954, 13066),
+            (13143, 12889, 12942),
+            (13104, 12866, 12965),
+            (13137, 12950, 13137),
+            (13162, 12794, 12805),
+            (14534, 12737, 14456),
+            (14500, 13000, 14000), // synthetic retest after the historical breakout
+        ];
+        let start = 1_796_695_200;
+        let price = |v| Fixed::from_units(v * 100i128).unwrap();
+        for (signal_mode, frame) in [(Recognition, 54), (Breakout, 59), (Retest, 60)] {
+            let mut run = TriangleDetector::new(
+                TrianglesParams {
+                    signal_mode,
+                    indicator: TriangleParams {
+                        timeframes: vec!["15m".into()],
+                        ..Default::default()
+                    },
+                },
+                start,
+            )
+            .unwrap();
+            let mut signals = Vec::new();
+            for (i, (h, l, c)) in (0..).zip(hlc) {
+                for j in 0..15 {
+                    let row = TriangleMinute {
+                        open: Some(price(c)),
+                        high: price(h),
+                        low: price(l),
+                        close: price(c),
+                        volume: f(1),
+                    };
+                    signals.extend(run.step(start + i * 900 + j * 60, Some(row)).unwrap());
+                }
+            }
+            assert_eq!(signals.len(), 1, "{signal_mode:?}");
+            assert_eq!(signals[0].close_time_unix, start + frame * 900);
+            assert_eq!(signals[0].direction, RecommendationDirection::Long);
+            assert_eq!(signals[0].close_price, price(hlc[frame as usize - 1].2));
+        }
+    }
+
+    #[test]
+    fn directional_confirmations_only_on_their_own_close() {
+        for bearish in [false, true] {
+            let mut ids = Vec::new();
+            for (mode, expected) in [(Recognition, 11), (Breakout, 13), (Retest, 15)] {
+                let mut run = detector(mode);
+                for i in 0..19 {
+                    let row = minute(i, bearish, false);
+                    let out = run.step(i * 60, Some(row)).unwrap();
+                    assert_eq!(
+                        out.len(),
+                        usize::from(i == expected),
+                        "{mode:?} {bearish} {i}"
+                    );
+                    if let Some(s) = out.first() {
+                        assert_eq!(
+                            s.direction,
+                            if bearish {
+                                RecommendationDirection::Short
+                            } else {
+                                RecommendationDirection::Long
+                            }
+                        );
+                        assert_eq!(
+                            (s.open_time_unix, s.close_time_unix, s.close_price),
+                            (i * 60, i * 60 + 60, row.close)
+                        );
+                        assert_eq!(s.figure.available_at, 720);
+                        assert_eq!(s.figure.retest_at, (mode == Retest).then_some(960));
+                        assert_eq!(s.figure.timeframe, "1m");
+                        assert_eq!(s.figure.touches.len(), 5);
+                        ids.push(s.figure.id.clone());
+                    }
+                }
+            }
+            assert!(ids.windows(2).all(|pair| pair[0] == pair[1]));
+        }
+    }
+
+    #[test]
+    fn neutral_recognition_is_not_backdated_by_a_later_breakout() {
+        let mut recognition = detector(Recognition);
+        let mut breakout = detector(Breakout);
+        for i in 0..17 {
+            let row = Some(minute(i, false, true));
+            assert!(recognition.step(i * 60, row).unwrap().is_empty());
+            let out = breakout.step(i * 60, row).unwrap();
+            assert_eq!(out.len(), usize::from(i == 13));
+            if let Some(s) = out.first() {
+                assert_eq!((s.figure.available_at, s.close_time_unix), (720, 840));
+            }
+        }
+    }
+
+    #[test]
+    fn explicit_gap_does_not_cancel_or_reissue_recognition() {
+        let mut run = detector(Recognition);
+        let mut signals = Vec::new();
+        for i in 0..17 {
+            let row = (i != 12).then(|| minute(i, false, false));
+            signals.extend(run.step(i * 60, row).unwrap());
+        }
+        assert_eq!(signals.len(), 1);
+        assert_eq!(signals[0].figure.state, TriangleState::Active);
+        assert!(matches!(
+            run.step(18 * 60, None),
+            Err(Error::NonContiguous { .. })
+        ));
+    }
+}

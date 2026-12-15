@@ -1,6 +1,7 @@
 pub mod quality;
 pub mod resistance;
 pub mod shared;
+pub mod triangles;
 
 #[cfg(feature = "replay-test-support")]
 pub mod replay_test_support {
