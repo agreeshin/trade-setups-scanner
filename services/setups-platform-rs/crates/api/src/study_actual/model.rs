@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 use setups_domain::{
     AlgorithmParams,
     expectancy::{ExpectancyArtifact, ExpectancyObjective, MetricAvailability},
-    triangles::{TRIANGLES_IDENTITY, TrianglesParams},
+    triangles::{DirectionalTrianglesParams, TRIANGLES_IDENTITY, TrianglesParams},
 };
 use setups_optimizer::{EffectiveAnalytics, StudyBest, StudyInstrument, StudyRequest};
 use sqlx::{PgPool, Row};
@@ -210,11 +210,30 @@ pub(super) fn validate_replay_params(
     Ok(())
 }
 
-fn validate_triangle_winner(row_id: &str, spec_id: &str, version: &str, params: &Value) -> Result<(), &'static str> {
-    if row_id != spec_id || (spec_id, version) != (TRIANGLES_IDENTITY.algorithm_id, TRIANGLES_IDENTITY.version) {
+fn triangle_id(id: &str) -> bool {
+    [TRIANGLES_IDENTITY, DirectionalTrianglesParams::<true>::IDENTITY, DirectionalTrianglesParams::<false>::IDENTITY]
+        .iter().any(|identity| id == identity.algorithm_id)
+}
+
+fn validate_triangle_winner(row_id: &str, spec_id: &str, version: &str, direction: setups_analytics::TradeDirection, params: &Value) -> Result<(), &'static str> {
+    use setups_analytics::TradeDirection::{Long, Short};
+    if row_id != spec_id {
         return Err("algorithm_version_unavailable");
     }
-    let winner: TrianglesParams = serde_json::from_value(params.clone()).map_err(|_| "winning_parameters_unavailable")?;
+    let matches = |id: setups_domain::parameter_metadata::AlgorithmIdentity| (spec_id, version) == (id.algorithm_id, id.version);
+    if matches(TRIANGLES_IDENTITY) {
+        complete_winner::<TrianglesParams>(params)
+    } else if matches(DirectionalTrianglesParams::<true>::IDENTITY) && direction == Long {
+        complete_winner::<DirectionalTrianglesParams<true>>(params)
+    } else if matches(DirectionalTrianglesParams::<false>::IDENTITY) && direction == Short {
+        complete_winner::<DirectionalTrianglesParams<false>>(params)
+    } else {
+        Err("algorithm_version_unavailable")
+    }
+}
+
+fn complete_winner<T: serde::de::DeserializeOwned + Serialize>(params: &Value) -> Result<(), &'static str> {
+    let winner: T = serde_json::from_value(params.clone()).map_err(|_| "winning_parameters_unavailable")?;
     // Admission may fill defaults, but a saved winner must contain every effective field.
     if json!(winner).as_object().unwrap().keys().any(|key| params.get(key).is_none()) {
         return Err("winning_parameters_unavailable");
@@ -282,9 +301,9 @@ async fn load_source(
         }
         (module.warmup_minutes)(&json!(best.params)).map_err(|_| "winning_parameters_unavailable")?;
     }
-    let params = if view_only && origin == "manual" && (spec.algorithm_id == TRIANGLES_IDENTITY.algorithm_id
-        || row.get::<&str, _>("algorithm_id") == TRIANGLES_IDENTITY.algorithm_id) {
-        validate_triangle_winner(row.get("algorithm_id"), &spec.algorithm_id, &spec.algorithm_version, &result["best"]["params"])?;
+    let row_id: &str = row.get("algorithm_id");
+    let params = if view_only && origin == "manual" && (triangle_id(&spec.algorithm_id) || triangle_id(row_id)) {
+        validate_triangle_winner(row_id, &spec.algorithm_id, &spec.algorithm_version, spec.direction, &result["best"]["params"])?;
         None
     } else if fixture.is_some() { None } else { match setups_optimizer::saved_algorithm_params(&spec.algorithm_id, &best.params) {
         Ok(params) => {
@@ -561,9 +580,9 @@ mod tests {
     fn triangle_original_requires_exact_identity_and_complete_valid_winner() {
         let valid = json!(TrianglesParams::default());
         for (row, spec, version) in [("other", "triangles", "1"), ("triangles", "other", "1"), ("triangles", "triangles", "2")] {
-            assert_eq!(validate_triangle_winner(row, spec, version, &valid), Err("algorithm_version_unavailable"));
+            assert_eq!(validate_triangle_winner(row, spec, version, setups_analytics::TradeDirection::Long, &valid), Err("algorithm_version_unavailable"));
         }
-        let check = |params: &Value| validate_triangle_winner("triangles", "triangles", "1", params);
+        let check = |params: &Value| validate_triangle_winner("triangles", "triangles", "1", setups_analytics::TradeDirection::Short, params);
         assert_eq!(check(&valid), Ok(()));
         for (key, value) in [("signalMode", json!("late")), ("timeframes", json!(["1m", "1m"])),
             ("atrPeriod", json!(0)), ("minBars", json!(2049)), ("extra", json!(true))] {
@@ -574,6 +593,33 @@ mod tests {
         let mut incomplete = valid;
         incomplete.as_object_mut().unwrap().remove("signalMode");
         assert_eq!(check(&incomplete), Err("winning_parameters_unavailable"));
+    }
+
+    #[test]
+    fn directional_triangle_original_requires_own_complete_winner() {
+        use setups_analytics::TradeDirection::{Long, Short};
+        for (id, side, opposite, valid, foreign) in [
+            ("triangles_bullish", Long, Short, json!(DirectionalTrianglesParams::<true>::default()), "bearishAscending"),
+            ("triangles_bearish", Short, Long, json!(DirectionalTrianglesParams::<false>::default()), "bullishDescending"),
+        ] {
+            let check = |params: &Value| validate_triangle_winner(id,id,"1",side,params);
+            assert_eq!(check(&valid),Ok(()));
+            for (row,spec,version,direction) in [("triangles",id,"1",side),(id,"other","1",side),(id,id,"2",side),(id,id,"1",opposite)] {
+                assert_eq!(validate_triangle_winner(row,spec,version,direction,&valid),Err("algorithm_version_unavailable"));
+            }
+            for key in valid.as_object().unwrap().keys() {
+                let mut missing = valid.clone();
+                missing.as_object_mut().unwrap().remove(key);
+                assert_eq!(check(&missing),Err("winning_parameters_unavailable"),"{key}");
+            }
+            for (key,value) in [(foreign,json!(true)),("bullish",json!(true)),("bearish",json!(true)),
+                ("timeframes",json!(["1m","1m"])),("atrPeriod",json!(0)),("signalMode",json!("bad"))] {
+                let mut invalid = valid.clone();
+                invalid[key] = value;
+                assert_eq!(check(&invalid),Err("winning_parameters_unavailable"),"{key}");
+            }
+            assert!(check(&json!(TrianglesParams::default())).is_err());
+        }
     }
 
     #[test]

@@ -144,6 +144,67 @@ pub(super) async fn isolated_pool(database: &str) -> PgPool {
 }
 
 #[tokio::test]
+#[ignore = "requires fresh triangle_original_test on native-http-admission Unix socket"]
+async fn triangle_original_pg_http_read_only() {
+    use crate::study_actual::model;
+    use setups_domain::triangles::{DirectionalTrianglesParams, TrianglesParams};
+    let pool = isolated_pool("triangle_original_test").await;
+    let app = router(pool.clone(), Arc::new(AtomicBool::new(false)), Default::default());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}/v1/optimization-studies", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let client = reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(5)).build().unwrap();
+    let result = std::panic::AssertUnwindSafe(async {
+        for (algorithm,side,params,score) in [
+            ("triangles_bullish","long",json!(DirectionalTrianglesParams::<true>::default()),1.0),
+            ("triangles_bearish","short",json!(DirectionalTrianglesParams::<false>::default()),-1.0),
+            ("triangles","short",json!(TrianglesParams::default()),1.0),
+        ] {
+            for case in ["valid","row","version","direction","missing","foreign"] {
+                if algorithm == "triangles" && case != "valid" { continue; }
+                let mut spec = request();
+                spec["algorithmId"] = json!(algorithm);
+                spec["algorithmVersion"] = json!(if case == "version" { "2" } else { "1" });
+                spec["algorithmParams"] = params.clone();
+                spec["algorithmSearch"] = json!({});
+                spec["direction"] = json!(if case != "direction" { side } else if side == "long" { "short" } else { "long" });
+                let mut winner = params.clone();
+                if case == "missing" { winner.as_object_mut().unwrap().remove("signalMode"); }
+                if case == "foreign" { winner[if side == "long" { "bearishAscending" } else { "bullishAscending" }] = json!(true); }
+                let best = json!({"score":score,"partial":false,"params":winner,"trialIndex":0,"conclusions":[],
+                    "analytics":{"clusterEnabled":false,"timeShiftMinutes":0,"horizonMinutes":60},
+                    "matrix":[{"tpPct":4,"slPct":4,"riskExpectancy":score,"closedCount":1,
+                        "tpCount":usize::from(score>0.),"slCount":usize::from(score<0.),"unclosedCount":0,"noDataCount":0,"priceChangeFilteredCount":0}],
+                    "provenance":{"optimizerVersion":"fixture","seed":42,"snapshotHash":"fixture","capturedAt":"2026-10-02T00:00:00Z"},
+                    "support":{"score":score,"setupCount":1,"selectedSetupCount":1,"evaluatedMinutes":1440,"warmupMinutes":0}});
+                let id:i64 = sqlx::query_scalar("insert into optimization_studies (algorithm_id,status,spec,progress,result,execution_started_at) values ($1,'completed',$2,'{}',$3,now()) returning id")
+                    .bind(if case == "row" { "triangles" } else { algorithm }).bind(&spec).bind(json!({"best":best})).fetch_one(&pool).await.unwrap();
+                let data:Value = client.get(format!("{base}/{id}/actual?timeZone=UTC")).header("x-api-key",KEY)
+                    .send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+                assert_eq!(data["eligibility"]["eligible"],false);
+                assert!(model::original_source(&pool,id,"admin").await.is_err());
+                if case == "valid" {
+                    let source = model::original_view(&pool,id,"admin").await.unwrap();
+                    assert_eq!(source.algorithm_id,algorithm);
+                    assert_eq!(json!(source.direction),side);
+                    assert_eq!(data["originalReport"]["originalEndpoint"]["decisionR"]["value"],score,"{data}");
+                    assert_eq!(data["originalReport"]["researchPeriodEndUnix"],spec["toUnix"]);
+                } else {
+                    assert!(data["originalReport"].is_null());
+                    assert_eq!(data["originalReportUnavailableReason"],if matches!(case,"missing"|"foreign") {
+                        "winning_parameters_unavailable"
+                    } else { "algorithm_version_unavailable" },"{algorithm} {case}");
+                }
+            }
+        }
+    }).catch_unwind().await;
+    server.abort();
+    let _ = server.await;
+    pool.close().await;
+    if let Err(error) = result { std::panic::resume_unwind(error); }
+}
+
+#[tokio::test]
 #[ignore = "requires fresh triangle_catalog_test on native-http-admission Unix socket"]
 async fn triangle_catalog_pg_manual_and_drafts() {
     const GET: reqwest::Method = reqwest::Method::GET;
