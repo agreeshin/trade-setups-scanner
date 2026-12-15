@@ -862,7 +862,33 @@ pub struct TriangleRun<'a> {
 
 impl<'a> TriangleRun<'a> {
     pub async fn begin(pool: &PgPool, run: &'a ReplayRun, owner: &'a str) -> Result<Self, WorkerError> {
-        let identity = setups_domain::triangles::TRIANGLES_IDENTITY;
+        Self::begin_bound(pool, run, owner, setups_domain::triangles::TRIANGLES_IDENTITY).await
+    }
+
+    pub async fn begin_directional(pool: &PgPool, run: &'a ReplayRun, owner: &'a str) -> Result<Self, WorkerError> {
+        use setups_domain::triangles::DirectionalTrianglesParams;
+        fn canonical<const B: bool>(run: &ReplayRun) -> bool {
+            serde_json::from_value::<DirectionalTrianglesParams<B>>(run.params.clone())
+                .and_then(serde_json::to_value).is_ok_and(|value| value == run.params)
+        }
+        let long = DirectionalTrianglesParams::<true>::IDENTITY;
+        let short = DirectionalTrianglesParams::<false>::IDENTITY;
+        let identity = if run.algorithm_id == long.algorithm_id && canonical::<true>(run) { long }
+            else if run.algorithm_id == short.algorithm_id && canonical::<false>(run) { short }
+            else { return Err(WorkerError::UnsupportedReplayAlgorithm); };
+        let (from, to) = (run.from_ts.timestamp(), run.to_ts.timestamp());
+        if from < 0 || from >= to || from % 60 != 0 || to % 60 != 0 || (to-from)/60 > i32::MAX as i64
+            || run.from_ts.timestamp_subsec_nanos() != 0 || run.to_ts.timestamp_subsec_nanos() != 0
+            || to > chrono::Utc::now().timestamp()
+        {
+            return Err(WorkerError::Source("invalid directional replay range".into()));
+        }
+        Self::begin_bound(pool, run, owner, identity).await
+    }
+
+    pub fn binding(&self) -> &'a ReplayRun { self.run }
+
+    async fn begin_bound(pool: &PgPool, run: &'a ReplayRun, owner: &'a str, identity: AlgorithmIdentity) -> Result<Self, WorkerError> {
         if !(1..=i32::MAX as i64).contains(&run.id) || run.batch_id.is_some() || run.cache_hit
             || run.algorithm_id != identity.algorithm_id || run.algorithm_version != identity.version
             || !matches!(run.status.as_str(), "queued" | "running") || owner.is_empty()
@@ -901,6 +927,9 @@ impl<'a> TriangleRun<'a> {
         let mut failure = None;
         if !cancel {
             match result {
+                Ok(Some((setups, tracker))) if !self.matches_result(&setups, tracker.quality()) => {
+                    failure = Some(WorkerError::Source("triangle replay result binding mismatch".into()));
+                }
                 Ok(Some((setups, mut tracker))) => {
                     let quality = *tracker.quality();
                     let warmup = quality.required_history_minutes as i64;
@@ -924,6 +953,22 @@ impl<'a> TriangleRun<'a> {
             .execute(&mut *tx).await?;
         tx.commit().await?;
         failure.map_or(Ok(RunOutcome::Cancelled), Err)
+    }
+
+    fn matches_result(&self, setups: &[Value], quality: &ReplayQuality) -> bool {
+        use setups_domain::triangles::{DirectionalTrianglesParams, TRIANGLES_IDENTITY};
+        let run = self.run;
+        if run.algorithm_id == TRIANGLES_IDENTITY.algorithm_id { return true; }
+        let side = if run.algorithm_id == DirectionalTrianglesParams::<true>::IDENTITY.algorithm_id { "long" } else { "short" };
+        let (from, to) = (run.from_ts.timestamp(), run.to_ts.timestamp());
+        quality.requested_minutes == ((to - from) / 60) as u64 && quality.assessed_through_unix == to
+            && quality.required_history_minutes <= i32::MAX as u64 && setups.iter().all(|setup| {
+                setup["algorithmId"] == run.algorithm_id && setup["algorithmVersion"] == run.algorithm_version
+                    && setup["params"] == run.params && setup["details"]["direction"] == side
+                    && setup["details"]["signalMode"] == run.params["signalMode"]
+                    && setup["openTimeUnix"].as_i64().is_some_and(|at| (from..to).contains(&at)
+                        && at % 60 == 0 && setup["closeTimeUnix"] == at + 60)
+            })
     }
 }
 

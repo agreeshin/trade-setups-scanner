@@ -20,10 +20,15 @@ pub(crate) struct ExactSnapshot {
 
 #[derive(serde::Serialize)]
 #[serde(untagged)]
-enum TriangleReplay<'a> {
-    Legacy(&'a TrianglesParams),
+enum TriangleReplay {
+    Legacy(TrianglesParams),
     Long(DirectionalTrianglesParams<true>),
     Short(DirectionalTrianglesParams<false>),
+}
+
+enum ReplaySource<'a> {
+    Ready(ExactSnapshot, &'a InstrumentsResponse),
+    LegacyMarket(&'a str, &'a str, usize),
 }
 
 impl ExactSnapshot {
@@ -33,16 +38,50 @@ impl ExactSnapshot {
         budget: &std::sync::Arc<crate::resources::ComputeBudget>, max_snapshot_bytes: usize,
         max_setups: usize, max_bytes: usize, cancel: &CancellationToken,
     ) -> Result<setups_worker::RunOutcome, setups_worker::WorkerError> {
-        use setups_worker::{TriangleRun, WorkerError};
-        let claim = TriangleRun::begin(pool, run, owner).await?;
+        let claim = setups_worker::TriangleRun::begin(pool, run, owner).await?;
+        Self::run_triangle_miss(pool, claim, ReplaySource::LegacyMarket(url, key, max_snapshot_bytes), budget, max_setups, max_bytes, cancel).await
+    }
+
+    /// Begin the directional claim before capturing the prefix (cache generation fence).
+    pub(crate) async fn execute_directional_triangle_replay(
+        self, pool: &sqlx::PgPool, claim: setups_worker::TriangleRun<'_>, catalog: &InstrumentsResponse,
+        budget: &std::sync::Arc<crate::resources::ComputeBudget>, max_setups: usize, max_bytes: usize,
+        cancel: &CancellationToken,
+    ) -> Result<setups_worker::RunOutcome, setups_worker::WorkerError> {
+        Self::run_triangle_miss(pool, claim, ReplaySource::Ready(self, catalog), budget, max_setups, max_bytes, cancel).await
+    }
+
+    async fn run_triangle_miss(
+        pool: &sqlx::PgPool, claim: setups_worker::TriangleRun<'_>,
+        source: ReplaySource<'_>,
+        budget: &std::sync::Arc<crate::resources::ComputeBudget>, max_setups: usize, max_bytes: usize,
+        cancel: &CancellationToken,
+    ) -> Result<setups_worker::RunOutcome, setups_worker::WorkerError> {
+        use setups_worker::WorkerError;
+        use setups_analytics::TradeDirection::{Long, Short};
+        let run = claim.binding();
         let stopped = || cancel.is_cancelled();
         if claim.cancellation_requested(pool).await? || stopped() {
             return claim.finish(pool, Ok(None), stopped).await;
         }
         let from = run.from_ts.timestamp();
         let to = run.to_ts.timestamp();
-        let params = serde_json::from_value::<TrianglesParams>(run.params.clone()).ok()
-            .filter(|p| serde_json::to_value(p).is_ok_and(|value| value == run.params));
+        let (params, max_snapshot_bytes) = match &source {
+            ReplaySource::Ready(snapshot, catalog) => {
+                let mut instruments = Self::catalog_rows(catalog).filter(|(_, exchange, category, symbol)|
+                    *exchange == run.exchange_code && *category == run.category && *symbol == run.symbol);
+                if snapshot.cutoff != to || snapshot.canonical_start < 0 || snapshot.canonical_start % 60 != 0
+                    || snapshot.canonical_start >= to || instruments.next().map(|i| i.0) != Some(snapshot.instrument_id)
+                    || instruments.next().is_some() || snapshot.rows.last().is_some_and(|r| r.0 >= to)
+                {
+                    return claim.finish(pool, Err(WorkerError::Source("triangle snapshot binding mismatch".into())), stopped).await;
+                }
+                let side = if run.algorithm_id == DirectionalTrianglesParams::<true>::IDENTITY.algorithm_id { Long } else { Short };
+                (Self::directional_params((&run.algorithm_id, &run.algorithm_version, side), &run.params).ok(), snapshot.retained_bytes())
+            }
+            ReplaySource::LegacyMarket(_, _, limit) => (serde_json::from_value::<TrianglesParams>(run.params.clone()).ok()
+                .filter(|p| serde_json::to_value(p).is_ok_and(|value| value == run.params)).map(TriangleReplay::Legacy), *limit),
+        };
         let Some(params) = params.filter(|_| !(from < 0 || from >= to || from % 60 != 0 || to % 60 != 0
             || to > chrono::Utc::now().timestamp().div_euclid(60) * 60
             || run.from_ts.timestamp_subsec_nanos() != 0 || run.to_ts.timestamp_subsec_nanos() != 0
@@ -55,9 +94,14 @@ impl ExactSnapshot {
         // Reserve both phases before I/O. Intervals cannot outnumber the requested
         // minutes or twice the number of retained rows plus one.
         let intervals = |rows: usize| ((to - from) as u64 / 60).min(2 * rows as u64 + 1);
+        let frames = match &params {
+            TriangleReplay::Legacy(p) => p.indicator.timeframes.len(),
+            TriangleReplay::Long(p) => p.indicator.params().timeframes.len(),
+            TriangleReplay::Short(p) => p.indicator.params().timeframes.len(),
+        };
         let scratch = |rows| (max_bytes as u64).saturating_mul(16)
             .saturating_add(intervals(rows) * 128)
-            .saturating_add((params.indicator.timeframes.len() as u64 + 1) << 21);
+            .saturating_add((frames as u64 + 1) << 21);
         let peak = (max_snapshot_bytes as u64)
             .checked_add(scratch(max_snapshot_bytes / size_of::<(i64, ExactOhlcv)>()));
         let Some(peak) = peak.filter(|n| *n < u64::MAX) else {
@@ -85,23 +129,28 @@ impl ExactSnapshot {
         if claim.cancellation_requested(pool).await? || stopped() {
             return claim.finish(pool, Ok(None), stopped).await;
         }
-        let acquired = tokio::select! {
-            result = acquire_instruments(&scope, to, url, key, max_snapshot_bytes, cancel) => Some(result),
-            _ = cancel.cancelled() => None,
-            result = async {
-                loop {
-                    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-                    if claim.cancellation_requested(pool).await? { break Ok::<_, WorkerError>(()); }
+        let snapshot = match source {
+            ReplaySource::Ready(snapshot, _) => snapshot,
+            ReplaySource::LegacyMarket(url, key, _) => {
+                let acquired = tokio::select! {
+                    result = acquire_instruments(&scope, to, url, key, max_snapshot_bytes, cancel) => Some(result),
+                    _ = cancel.cancelled() => None,
+                    result = async {
+                        loop {
+                            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                            if claim.cancellation_requested(pool).await? { break Ok::<_, WorkerError>(()); }
+                        }
+                    } => { result?; None },
+                };
+                match acquired {
+                    None => return claim.finish(pool, Ok(None), stopped).await,
+                    Some(Err(error)) => {
+                        // Only expose the static error code, never request URLs or response text.
+                        return claim.finish(pool, Err(WorkerError::Source(error.code.into())), stopped).await;
+                    }
+                    Some(Ok((mut snapshots, _))) => snapshots.pop().expect("one resolved instrument"),
                 }
-            } => { result?; None },
-        };
-        let snapshot = match acquired {
-            None => return claim.finish(pool, Ok(None), stopped).await,
-            Some(Err(error)) => {
-                // Only expose the static error code, never request URLs or response text.
-                return claim.finish(pool, Err(WorkerError::Source(error.code.into())), stopped).await;
             }
-            Some(Ok((mut snapshots, _))) => snapshots.pop().expect("one resolved instrument"),
         };
         if (to - snapshot.canonical_start) / 60 > i32::MAX as i64 {
             return claim.finish(pool, Err(WorkerError::Source("triangle replay history overflow".into())), stopped).await;
@@ -112,7 +161,7 @@ impl ExactSnapshot {
 
     async fn execute_triangle_replay(
         self, pool: &sqlx::PgPool, claim: setups_worker::TriangleRun<'_>,
-        params: TrianglesParams, from: i64, memory: crate::resources::ComputeLease,
+        params: TriangleReplay, from: i64, memory: crate::resources::ComputeLease,
         max_setups: usize, max_bytes: usize, cancel: &CancellationToken,
     ) -> Result<setups_worker::RunOutcome, setups_worker::WorkerError> {
         use setups_worker::{ReplayQualityTracker, WorkerError};
@@ -143,7 +192,7 @@ impl ExactSnapshot {
         let _guard = token.clone().drop_guard();
         let mut task = tokio::task::spawn_blocking(move || {
             let result = (|| {
-                let Some(setups) = self.triangle_replay_setups(&params, from..to, max_setups, max_bytes,
+                let Some(setups) = self.replay_setups(params, from..to, max_setups, max_bytes,
                     || worker_token.is_cancelled()).map_err(|e| WorkerError::Source(e.to_string()))? else { return Ok(None); };
                 // As in optimizer, explicit gaps advance warmup, but only real in-window rows are evaluated.
                 let warmup = (from - self.canonical_start).max(0) as u64 / 60;
@@ -185,7 +234,7 @@ impl ExactSnapshot {
         max_bytes: usize,
         stopped: impl FnMut() -> bool,
     ) -> Result<Option<Vec<serde_json::Value>>, setups_optimizer::StudyError> {
-        self.replay_setups(TriangleReplay::Legacy(params), opens, max_setups, max_bytes, stopped)
+        self.replay_setups(TriangleReplay::Legacy(params.clone()), opens, max_setups, max_bytes, stopped)
     }
 
     pub(crate) fn directional_triangle_replay_setups(
@@ -197,6 +246,11 @@ impl ExactSnapshot {
         max_bytes: usize,
         stopped: impl FnMut() -> bool,
     ) -> Result<Option<Vec<serde_json::Value>>, setups_optimizer::StudyError> {
+        self.replay_setups(Self::directional_params(identity, params)?, opens, max_setups, max_bytes, stopped)
+    }
+
+    fn directional_params(identity: (&str, &str, setups_analytics::TradeDirection), params: &serde_json::Value)
+        -> Result<TriangleReplay, setups_optimizer::StudyError> {
         use setups_analytics::TradeDirection::{Long, Short};
         let (id, version, side) = identity;
         let expected = match side {
@@ -210,11 +264,11 @@ impl ExactSnapshot {
             Short => TriangleReplay::Short(serde_json::from_value(params.clone()).map_err(|_| invalid())?),
         };
         if serde_json::json!(replay) != *params { return Err(invalid()); }
-        self.replay_setups(replay, opens, max_setups, max_bytes, stopped)
+        Ok(replay)
     }
 
     fn replay_setups(
-        &self, replay: TriangleReplay<'_>, opens: std::ops::Range<i64>,
+        &self, replay: TriangleReplay, opens: std::ops::Range<i64>,
         max_setups: usize, max_bytes: usize, stopped: impl FnMut() -> bool,
     ) -> Result<Option<Vec<serde_json::Value>>, setups_optimizer::StudyError> {
         use setups_optimizer::{StudyError, replay_triangle_prefix, replay_directional_triangle_prefix};
@@ -271,7 +325,7 @@ impl ExactSnapshot {
             };
         }
         let complete = match &replay {
-            TriangleReplay::Legacy(p) => collect!(replay_triangle_prefix, *p),
+            TriangleReplay::Legacy(p) => collect!(replay_triangle_prefix, p),
             TriangleReplay::Long(p) => collect!(replay_directional_triangle_prefix, p),
             TriangleReplay::Short(p) => collect!(replay_directional_triangle_prefix, p),
         }?;
@@ -631,15 +685,20 @@ mod evaluation_tests {
         (snapshot, serde_json::from_value(json!(spec.algorithm_params)).unwrap())
     }
 
-    #[test]
-    fn triangle_replay_directional_same_minutes_match_direct_detectors() {
-        use setups_analytics::TradeDirection::{Long, Short};
+    fn directional_replay_fixture() -> (ExactSnapshot, StudyRequest) {
         let ([mut snapshot, bear], spec) = mixed_market();
         snapshot.rows.extend(bear.rows.into_iter().map(|(at,row)| (at+12000,row)));
         snapshot.cutoff += 12000;
         for (index,units) in [(11,1),(27,-1)] {
             snapshot.rows[index].1.close = Fixed::from_units(100*Fixed::SCALE+units).unwrap();
         }
+        (snapshot, spec)
+    }
+
+    #[test]
+    fn triangle_replay_directional_same_minutes_match_direct_detectors() {
+        use setups_analytics::TradeDirection::{Long, Short};
+        let (snapshot, spec) = directional_replay_fixture();
         fn check<const B: bool>(snapshot: &ExactSnapshot, spec: &StudyRequest, open: i64) {
             let params: DirectionalTrianglesParams<B> = serde_json::from_value(json!(spec.algorithm_params)).unwrap();
             let id = DirectionalTrianglesParams::<B>::IDENTITY.algorithm_id;
@@ -678,6 +737,106 @@ mod evaluation_tests {
         }
         check::<true>(&snapshot,&spec,660);
         check::<false>(&snapshot,&spec,12660);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires fresh triangle_directional_test on private native-http-admission Unix socket"]
+    async fn triangle_directional_pg_claimed_snapshot() {
+        use crate::optimization::native_http_admission_tests::isolated_pool;
+        use setups_worker::{TriangleRun, RunOutcome, ReplayQualityTracker};
+        use serde_json::Value;
+        let pool = isolated_pool("triangle_directional_test").await;
+        let budget = crate::resources::ComputeBudget::new(0, 0, 32 << 20);
+        let catalog = catalog();
+        let cancel = CancellationToken::new();
+        let claim = async |id: &str, params: &Value| {
+            sqlx::query("insert into replay_runs
+                (name,exchange_code,category,symbol,from_ts,to_ts,algorithm_id,algorithm_version,params,status)
+                values ('fixture','test','linear','ABC',to_timestamp(660),to_timestamp(12960),$1,'1',$2,'queued')")
+                .bind(id).bind(params).execute(&pool).await.unwrap();
+            setups_db::claim_next_queued_run(&pool).await.unwrap().unwrap()
+        };
+        fn expected<const B: bool>() -> (&'static str, Value, Value) {
+            let (snapshot, spec) = directional_replay_fixture();
+            let params: DirectionalTrianglesParams<B> = serde_json::from_value(json!(spec.algorithm_params)).unwrap();
+            let id = DirectionalTrianglesParams::<B>::IDENTITY.algorithm_id;
+            let mut detector = TriangleDetector::new_directional(params.clone(), snapshot.canonical_start).unwrap();
+            let signals: Vec<_> = snapshot.minutes().flat_map(|(at,row)| detector.step(at,row.map(Into::into)).unwrap()).collect();
+            assert_eq!(signals.len(), 1);
+            let s = &signals[0];
+            (id, json!(params), json!([{"algorithmId":id,"algorithmVersion":"1","params":params,
+                "openTimeUnix":s.open_time_unix,"closeTimeUnix":s.close_time_unix,"closePrice":s.close_price.to_string(),
+                "details":{"direction":s.direction,"signalMode":s.signal_mode,"figure":s.figure}}]))
+        }
+        let long = expected::<true>();
+        let short = expected::<false>();
+        let execute = async |run: &setups_db::ReplayRun, snapshot: ExactSnapshot, count: usize| {
+            let bound = TriangleRun::begin_directional(&pool, run, "admin").await.unwrap();
+            let result = snapshot.execute_directional_triangle_replay(&pool, bound, &catalog, &budget, count, 65536, &cancel).await;
+            budget.assert_compute_released();
+            result
+        };
+        for case in ["cutoff", "instrument", "limit", "opposite", "legacy", "cancel"] {
+            let run = claim(long.0, &long.1).await;
+            let mut snapshot = directional_replay_fixture().0;
+            match case {
+                "cutoff" => snapshot.cutoff += 60,
+                "instrument" => snapshot.instrument_id += 1,
+                "cancel" => { setups_db::admission::cancel_replay_run(&pool, run.id).await.unwrap(); }
+                _ => ()
+            }
+            let result = if matches!(case, "opposite" | "legacy") {
+                let bound = TriangleRun::begin_directional(&pool, &run, "admin").await.unwrap();
+                let mut tracker = ReplayQualityTracker::new(660, 12960, 11);
+                tracker.finish();
+                let mut forged = long.2[0].clone();
+                if case == "opposite" { forged["details"]["direction"] = json!("short"); }
+                else { forged["algorithmId"] = json!("triangles"); }
+                bound.finish(&pool, Ok(Some((vec![forged],tracker))), || false).await
+            } else { execute(&run, snapshot, usize::from(case != "limit")).await };
+            let status = if case == "cancel" {
+                assert_eq!(result.unwrap(), RunOutcome::Cancelled); "cancelled"
+            } else { assert!(result.is_err(), "{case}"); "failed" };
+            let actual: String = sqlx::query_scalar("select status from replay_runs where id=$1 and setups is null
+                and quality is null and not exists(select 1 from replay_cache)
+                and not exists(select 1 from replay_quality_intervals where run_id=$1)")
+                .bind(run.id as i32).fetch_one(&pool).await.unwrap();
+            assert_eq!(actual, status);
+        }
+        let mut results = Vec::new();
+        for (id, params, setups) in [long, short] {
+            let run = claim(id, &params).await;
+            assert!(TriangleRun::begin(&pool, &run, "admin").await.is_err());
+            let foreign = TriangleRun::begin_directional(&pool, &run, "other").await.unwrap();
+            assert!(foreign.cancellation_requested(&pool).await.is_err());
+            let mut wrong = run.clone();
+            wrong.algorithm_version = "2".into();
+            assert!(TriangleRun::begin_directional(&pool, &wrong, "admin").await.is_err());
+            wrong = run.clone();
+            wrong.params["timeframes"] = json!(["1m","2m"]);
+            assert!(execute(&wrong, directional_replay_fixture().0, 1).await.is_err());
+            wrong = run.clone();
+            wrong.from_ts += chrono::Duration::minutes(1);
+            assert!(execute(&wrong, directional_replay_fixture().0, 1).await.is_err());
+            assert_eq!(execute(&run, directional_replay_fixture().0, 1).await.unwrap(), RunOutcome::Completed);
+            results.push((run, setups));
+        }
+        for (run, expected) in results {
+            let key = setups_db::module_replay_cache_key((&run.algorithm_id,"1"),("test","linear","ABC"),(660,12960),run.params.clone());
+            let (history,cached,quality): (Value,Value,Value) = sqlx::query_as("select r.setups,c.setups,r.quality
+                from replay_runs r join replay_cache c on c.quality_source_run_id=r.id where r.id=$1 and c.cache_key=$2
+                and r.status='done' and not r.cache_hit and r.error is null and r.quality_source_run_id=r.id
+                and r.quality=c.quality and r.algorithm_id=c.algorithm_id and r.algorithm_version=c.algorithm_version
+                and r.params=c.params and r.from_ts=c.from_ts and r.to_ts=c.to_ts and r.warmup_minutes=11
+                and r.processed_minutes=21 and c.warmup_minutes=11 and c.processed_minutes=21")
+                .bind(run.id as i32).bind(key).fetch_one(&pool).await.unwrap();
+            assert_eq!(history, expected);
+            assert_eq!(cached, expected);
+            assert_eq!(quality["requestedMinutes"], 205);
+            eprintln!("{} run={} open={} price={} quality={quality}",run.algorithm_id,run.id,history[0]["openTimeUnix"],history[0]["closePrice"]);
+        }
+        budget.assert_compute_released();
+        pool.close().await;
     }
 
     #[test]
