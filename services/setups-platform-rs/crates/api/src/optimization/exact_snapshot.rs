@@ -863,9 +863,7 @@ mod evaluation_tests {
         pool.close().await;
     }
 
-    #[test]
-    fn triangle_directional_candidate_selects_own_snapshot_in_mixed_market() {
-        use setups_analytics::TradeDirection::{Long, Short};
+    fn mixed_market() -> ([ExactSnapshot; 2], StudyRequest) {
         let (bull, mut spec) = fixture();
         let (mut bear, _) = fixture();
         bear.instrument_id = 43;
@@ -880,7 +878,13 @@ mod evaluation_tests {
         let mut second = spec.instruments[0].clone();
         second.symbol = "DEF".into();
         spec.instruments.push(second);
-        let mut snapshots = [bull, bear];
+        ([bull, bear], spec)
+    }
+
+    #[test]
+    fn triangle_directional_candidate_selects_own_snapshot_in_mixed_market() {
+        use setups_analytics::TradeDirection::{Long, Short};
+        let (mut snapshots, mut spec) = mixed_market();
         let limits = StudyLimits::default();
         let token = CancelToken::new();
         for (index, id, direction, counts) in [
@@ -1903,6 +1907,69 @@ mod evaluation_tests {
         assert_eq!(competitor.threads(),1);
         drop(competitor);
         budget.assert_compute_released();
+    }
+
+    #[test]
+    fn triangle_directional_search_matches_exhaustive_single_evaluations() {
+        use setups_analytics::TradeDirection::{Long, Short};
+        let (snapshots, mut spec) = mixed_market();
+        let limits = StudyLimits::default();
+        let token = CancelToken::new();
+        let catalog = catalog();
+        spec.max_trials = 24;
+        spec.algorithm_params.insert("signalMode".into(), json!("retest"));
+        spec.algorithm_search = serde_json::from_value(json!({
+            "signalMode":["recognition","breakout","retest"],
+            "timeframes":[["2m","1m"],["1m","2m"]]
+        })).unwrap();
+        spec.analytics_search.insert("timeShiftMinutes".into(), vec![json!(0), json!(1)]);
+        for (id, direction, start, winning_mode) in [
+            ("triangles_bullish", Long, 720, "recognition"),
+            ("triangles_bearish", Short, 840, "breakout"),
+        ] {
+            spec.algorithm_id = id.into();
+            spec.direction = direction;
+            spec.from_unix = start;
+            spec.to_unix = start + 60;
+            let bounded = StudyLimits { max_working_bytes: 4096, ..limits.clone() };
+            assert!(matches!(
+                ExactSnapshot::search_triangles(&snapshots, &catalog, &spec, &bounded, &token, |_| {}),
+                Err(StudyError::ResourceLimit { .. })
+            ));
+            let mut fixed = spec.clone();
+            fixed.algorithm_search.clear();
+            fixed.analytics_search.clear();
+            let mut direct = Vec::new();
+            for mode in &spec.algorithm_search["signalMode"] {
+                for frames in &spec.algorithm_search["timeframes"] {
+                    for shift in [0, 1] {
+                        fixed.algorithm_params.insert("signalMode".into(), mode.clone());
+                        fixed.algorithm_params.insert("timeframes".into(), frames.clone());
+                        fixed.analytics_params.time_shift_minutes = shift;
+                        let result = ExactSnapshot::evaluate_triangle_candidate(
+                            &snapshots, &catalog, &fixed, &limits, &token,
+                        ).unwrap().unwrap();
+                        direct.push((mode, frames, shift, result));
+                    }
+                }
+            }
+            let maximum = direct.iter().filter_map(|(_, _, _, r)| r.summary.score).reduce(f64::max).unwrap();
+            for batch_size in [1, 12] {
+                let result = ExactSnapshot::search_triangles(&snapshots, &catalog, &spec,
+                    &StudyLimits { batch_size, ..limits.clone() }, &token, |_| {}).unwrap().unwrap();
+                assert_eq!(result.reason, setups_optimizer::TerminationReason::SpaceExhausted);
+                assert_eq!(result.progress.evaluated_candidates, direct.len());
+                assert_eq!(result.baseline.unwrap().setup_count, 0);
+                let best = result.best.unwrap();
+                assert_eq!(best.score, maximum);
+                assert_eq!(best.params["signalMode"], winning_mode);
+                let (_, _, _, expected) = direct.iter().find(|(mode, frames, shift, _)|
+                    **mode == best.params["signalMode"] && **frames == best.params["timeframes"]
+                        && *shift == best.analytics.time_shift_minutes).unwrap();
+                assert_eq!(best.support, expected.summary);
+                assert_eq!(best.matrix, expected.matrix);
+            }
+        }
     }
 
     #[test]

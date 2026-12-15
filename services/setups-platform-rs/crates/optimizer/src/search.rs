@@ -79,6 +79,11 @@ fn validate_triangle_scope(spec: &StudyRequest) -> Result<(), StudyError> {
     Ok(())
 }
 
+pub(crate) fn validate_directional_search(spec: &StudyRequest) -> Result<(), StudyError> {
+    validate_triangle_scope(spec)?;
+    triangle_axes(spec, Some(spec.direction)).map(drop)
+}
+
 /// Prepare the directional search space only. No evaluator or checkpoint admission.
 pub fn prepare_directional_triangle_search(spec: &mut StudyRequest) -> Result<(), StudyError> {
     let space = Search::with_rng(spec, true, SearchParameters::Directional(spec.direction))?;
@@ -982,12 +987,19 @@ pub(crate) fn run_triangles(
     progress: impl FnMut(StudyUpdate), start: Instant, evaluate: &crate::evaluation::triangles::ExactGroup<'_>,
 ) -> Result<ManualSearchExit, StudyError> {
     let cancel = control.cancel;
+    let parameters = if spec.algorithm_id == TRIANGLES_IDENTITY.algorithm_id {
+        SearchParameters::Triangles
+    } else if checkpoint.is_none() && packet.is_none() && control.resume_checkpoint.is_none() {
+        SearchParameters::Directional(spec.direction)
+    } else {
+        return Err(invalid("directional triangle checkpoints unavailable"));
+    };
     let resume = checkpoint.map(|checkpoint| ResumeHooks { packet, pair: None, control: control.into(), checkpoint });
     let mut minutes = None;
     let cutoff = if resume.is_some() { Some(manual_forecast_observation_cutoff(spec,input)?) } else { None };
     match run_engine(spec,input,limits,cancel,progress,EngineMode {
         continuous: None, resume, manual_minutes: cutoff.map(|_| &mut minutes),
-        prepare_detector: Evaluator::Triangles(start,evaluate), parameters: SearchParameters::Triangles,
+        prepare_detector: Evaluator::Triangles(start,evaluate), parameters,
         #[cfg(test)] manual_capture_observer: None,
     })? {
         ContinuousSearchExit::Completed(outcome) => Ok(ManualSearchExit::Completed {
@@ -1014,11 +1026,15 @@ fn run_engine(
     mut progress: impl FnMut(StudyUpdate),
     mut mode: EngineMode<'_>,
 ) -> Result<ContinuousSearchExit, StudyError> {
-    reject_directional_execution(spec)?;
     let continuous = mode.continuous;
     let prepare_detector = mode.prepare_detector;
     let parameters = mode.parameters;
+    if !matches!(parameters, SearchParameters::Directional(_)) {
+        reject_directional_execution(spec)?;
+    }
     match (continuous, parameters) {
+        (None, SearchParameters::Directional(side)) if matches!(prepare_detector, Evaluator::Triangles(..))
+            && mode.resume.is_none() && mode.manual_minutes.is_none() && side == spec.direction => (),
         #[cfg(feature = "replay-test-support")]
         (Some(context), SearchParameters::Fixture) => crate::continuous::fixture::validate_search(spec, context, input)?,
         (None, SearchParameters::Triangles) if matches!(prepare_detector, Evaluator::Triangles(..))
@@ -1131,7 +1147,7 @@ fn run_engine(
             state.detector_passes,
         ),
         None => (
-            Search::with_rng(spec, mode.resume.is_some() || matches!(parameters, SearchParameters::Triangles), parameters)?,
+            Search::with_rng(spec, mode.resume.is_some() || matches!(prepare_detector, Evaluator::Triangles(..)), parameters)?,
             StudyProgress {
                 phase: StudyPhase::Initial,
                 evaluated_candidates: 0,
