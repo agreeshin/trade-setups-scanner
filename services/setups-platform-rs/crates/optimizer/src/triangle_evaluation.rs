@@ -7,14 +7,21 @@ use setups_domain::{
 };
 use setups_indicators::{Fixed, TriangleBar, TriangleTouch};
 
-/// One resolved instrument and one fixed candidate. The same guarded prefix is
-/// read twice, never copied: only the outcome window gets an analytics projection.
-pub fn evaluate_triangle_candidate(
+use std::collections::BTreeMap;
+
+/// A borrowed guarded prefix. Only the outcome window gets an analytics projection.
+pub struct TrianglePrefix<I> {
+    pub instrument_id: i64,
+    pub canonical_start: i64,
+    pub cutoff: i64,
+    pub retained_bytes: usize,
+    pub minutes: I,
+}
+
+pub fn evaluate_triangle_candidate<'a, I: Iterator<Item = (i64, Option<ExactOhlcv>)> + Clone>(
     spec: &StudyRequest,
-    canonical_start: i64,
-    cutoff: i64,
-    retained_bytes: usize,
-    minutes: impl Iterator<Item = (i64, Option<ExactOhlcv>)> + Clone,
+    catalog: impl Iterator<Item = (i64, &'a str, &'a str, &'a str)>,
+    prefixes: impl ExactSizeIterator<Item = TrianglePrefix<I>>,
     limits: &StudyLimits,
     cancel: &CancelToken,
 ) -> Result<Option<CandidateEvaluation>, StudyError> {
@@ -23,27 +30,13 @@ pub fn evaluate_triangle_candidate(
     }
     if spec.algorithm_id != TRIANGLES_IDENTITY.algorithm_id
         || spec.algorithm_version != TRIANGLES_IDENTITY.version
-        || spec.instruments.len() != 1
         || !spec.algorithm_search.is_empty()
         || !spec.analytics_search.is_empty()
     {
-        return Err(invalid(
-            "expected one fixed triangles@1 candidate and instrument",
-        ));
+        return Err(invalid("expected one fixed triangles@1 candidate"));
     }
     validation::validate_study_coordinates(spec, false)?;
     let bounds = validation::input_bounds_with_warmup(spec, 0)?;
-    if canonical_start < 0
-        || canonical_start % 60 != 0
-        || cutoff % 60 != 0
-        || canonical_start >= cutoff
-        || cutoff < bounds.detector_to_unix
-    {
-        return Err(StudyError::InvalidInput(
-            "invalid triangle prefix bounds".into(),
-        ));
-    }
-    limit("snapshot_bytes", retained_bytes, limits.max_snapshot_bytes)?;
     let params: TrianglesParams = serde_json::from_value(
         serde_json::to_value(&spec.algorithm_params).map_err(|e| invalid(e.to_string()))?,
     )
@@ -60,60 +53,120 @@ pub fn evaluate_triangle_candidate(
         * (4096
             + 2 * (p.max_bars + p.max_pole_bars) * size_of::<TriangleBar>()
             + (2 * p.max_bars + 4 * 512) * size_of::<TriangleTouch>());
-    limit(
-        "candidate_working_bytes",
-        detector_bytes,
-        limits.max_working_bytes,
-    )?;
-    let end = cutoff.min(bounds.candles_to_unix);
-    let mut candles = Vec::new();
-    let mut next = canonical_start;
-    for (at, row) in minutes.clone().take_while(|(at, _)| *at < end) {
+    let mismatch =
+        || StudyError::InvalidInput("ambiguous or incomplete triangle instrument scope".into());
+    if prefixes.len() != spec.instruments.len() {
+        return Err(mismatch());
+    }
+    // Both indexes only cover the requested scope, never the entire market catalog.
+    let mut working = detector_bytes
+        + prefixes.len()
+            * (size_of::<TrianglePrefix<I>>() * 2 + size_of::<InstrumentInput>() + 1024);
+    limit("candidate_working_bytes", working, limits.max_working_bytes)?;
+    let mut by_id = BTreeMap::new();
+    let mut retained = 0usize;
+    let mut common_cutoff = None;
+    for prefix in prefixes {
         if control.stopped() {
             return Ok(None);
         }
-        if at != next {
-            return Err(StudyError::InvalidInput(
-                "noncontiguous exact minutes".into(),
-            ));
+        retained = retained.saturating_add(prefix.retained_bytes);
+        limit("snapshot_bytes", retained, limits.max_snapshot_bytes)?;
+        if !(1..=i64::from(i32::MAX)).contains(&prefix.instrument_id)
+            || prefix.canonical_start < 0
+            || prefix.canonical_start % 60 != 0
+            || prefix.cutoff % 60 != 0
+            || prefix.canonical_start >= prefix.cutoff
+            || prefix.cutoff < bounds.detector_to_unix
+            || common_cutoff
+                .replace(prefix.cutoff)
+                .is_some_and(|old| old != prefix.cutoff)
+            || by_id.insert(prefix.instrument_id, prefix).is_some()
+        {
+            return Err(mismatch());
         }
-        next += 60;
-        if at < bounds.candles_from_unix {
-            continue;
+    }
+    fn key(i: &StudyInstrument) -> (&str, &str, &str) {
+        (&i.exchange, &i.category, &i.symbol)
+    }
+    let mut bindings = BTreeMap::new();
+    for i in &spec.instruments {
+        bindings.insert(key(i), None);
+    }
+    for (id, exchange, category, symbol) in catalog {
+        if control.stopped() {
+            return Ok(None);
         }
-        if let Some(row) = row {
-            if candles.len() == candles.capacity() {
-                let more = candles.len().max(16).min(((end - at) / 60) as usize);
-                limit(
-                    "candidate_working_bytes",
-                    detector_bytes + (candles.len() + more) * size_of::<OhlcCandle>(),
-                    limits.max_working_bytes,
-                )?;
-                candles.try_reserve_exact(more).map_err(|_| {
-                    StudyError::Execution("triangle outcome allocation failed".into())
-                })?;
+        let prefix = by_id.get(&id);
+        match (bindings.get_mut(&(exchange, category, symbol)), prefix) {
+            (Some(slot), Some(prefix)) if slot.is_none() => *slot = Some(prefix),
+            (None, None) => (),
+            _ => return Err(mismatch()),
+        }
+    }
+    let mut used = BTreeSet::new();
+    for binding in bindings.values() {
+        if !used.insert(binding.ok_or_else(mismatch)?.instrument_id) {
+            return Err(mismatch());
+        }
+    }
+    let mut instruments = Vec::with_capacity(spec.instruments.len());
+    for instrument in &spec.instruments {
+        let prefix = bindings[&key(instrument)].ok_or_else(mismatch)?;
+        let canonical_start = prefix.canonical_start;
+        let cutoff = prefix.cutoff;
+        let end = cutoff.min(bounds.candles_to_unix);
+        let mut candles = Vec::new();
+        let mut next = canonical_start;
+        for (at, row) in prefix.minutes.clone().take_while(|(at, _)| *at < end) {
+            if control.stopped() {
+                return Ok(None);
             }
-            // Match the existing decimal-string -> f64 analytics boundary only.
-            let price = |v: Fixed| v.to_string().parse::<f64>().expect("fixed decimal");
-            candles.push(OhlcCandle {
-                open_time_unix: at,
-                open: price(row.open),
-                high: price(row.high),
-                low: price(row.low),
-                close: price(row.close),
-            });
+            if at != next {
+                return Err(StudyError::InvalidInput(
+                    "noncontiguous exact minutes".into(),
+                ));
+            }
+            next += 60;
+            if at < bounds.candles_from_unix {
+                continue;
+            }
+            if let Some(row) = row {
+                if candles.len() == candles.capacity() {
+                    let more = candles.len().max(16).min(((end - at) / 60) as usize);
+                    limit(
+                        "candidate_working_bytes",
+                        working
+                            + (candles.capacity() + candles.len() + more) * size_of::<OhlcCandle>(),
+                        limits.max_working_bytes,
+                    )?;
+                    candles.try_reserve_exact(more).map_err(|_| {
+                        StudyError::Execution("triangle outcome allocation failed".into())
+                    })?;
+                }
+                // Match the existing decimal-string -> f64 analytics boundary only.
+                let price = |v: Fixed| v.to_string().parse::<f64>().expect("fixed decimal");
+                candles.push(OhlcCandle {
+                    open_time_unix: at,
+                    open: price(row.open),
+                    high: price(row.high),
+                    low: price(row.low),
+                    close: price(row.close),
+                });
+            }
         }
-    }
-    if next < end {
-        return Err(StudyError::InvalidInput("incomplete exact minutes".into()));
-    }
-    let working = detector_bytes + candles.capacity() * size_of::<OhlcCandle>();
-    let input = StudyInput {
-        instruments: vec![InstrumentInput {
-            instrument: spec.instruments[0].clone(),
+        if next < end {
+            return Err(StudyError::InvalidInput("incomplete exact minutes".into()));
+        }
+        working += candles.capacity() * size_of::<OhlcCandle>();
+        instruments.push(InstrumentInput {
+            instrument: instrument.clone(),
             detector_bars: vec![],
             candles,
-        }],
+        });
+    }
+    let input = StudyInput {
+        instruments,
         snapshot_hash: String::new(),
         captured_at: String::new(),
     };
@@ -129,10 +182,12 @@ pub fn evaluate_triangle_candidate(
         &control,
         None,
         working,
-        |_, summary, emit| {
-            let mut detector = TriangleDetector::new(params.clone(), canonical_start)
+        |data, summary, emit| {
+            let prefix = bindings[&key(&data.instrument)].ok_or_else(mismatch)?;
+            let mut detector = TriangleDetector::new(params.clone(), prefix.canonical_start)
                 .map_err(|e| StudyError::Detector(e.to_string()))?;
-            for (at, row) in minutes
+            for (at, row) in prefix
+                .minutes
                 .clone()
                 .take_while(|(at, _)| *at < bounds.detector_to_unix)
             {

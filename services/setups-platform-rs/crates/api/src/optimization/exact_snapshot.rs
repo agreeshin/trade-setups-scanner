@@ -1,5 +1,6 @@
 use super::{CONTROL_BYTES, JobError, Reader, SnapshotBudget, TailReadToken, invalid};
-use setups_optimizer::{ExactOhlcv, exact_minutes};
+use setups_mdclient::InstrumentsResponse;
+use setups_optimizer::{ExactOhlcv, TrianglePrefix, exact_minutes};
 use std::mem::size_of;
 use tokio_util::sync::CancellationToken;
 
@@ -21,17 +22,29 @@ impl ExactSnapshot {
     }
 
     pub fn evaluate_triangle_candidate(
-        &self,
+        snapshots: &[Self],
+        catalog: &InstrumentsResponse,
         spec: &setups_optimizer::StudyRequest,
         limits: &setups_optimizer::StudyLimits,
         cancel: &setups_optimizer::CancelToken,
     ) -> Result<Option<setups_optimizer::CandidateEvaluation>, setups_optimizer::StudyError> {
         setups_optimizer::evaluate_triangle_candidate(
             spec,
-            self.canonical_start,
-            self.cutoff,
-            self.retained_bytes(),
-            self.minutes(),
+            catalog.instruments.iter().map(|i| {
+                (
+                    i.id,
+                    i.exchange.as_str(),
+                    i.category.as_str(),
+                    i.symbol.as_str(),
+                )
+            }),
+            snapshots.iter().map(|s| TrianglePrefix {
+                instrument_id: s.instrument_id,
+                canonical_start: s.canonical_start,
+                cutoff: s.cutoff,
+                retained_bytes: s.retained_bytes(),
+                minutes: s.minutes(),
+            }),
             limits,
             cancel,
         )
@@ -165,6 +178,29 @@ mod evaluation_tests {
     use setups_indicators::Fixed;
     use setups_optimizer::{AnalyticsParams, CancelToken, StudyError, StudyLimits, StudyRequest};
 
+    fn catalog() -> InstrumentsResponse {
+        serde_json::from_value(json!({"instruments":[
+            {"id":42,"exchange":"test","category":"linear","symbol":"ABC","status":"active"},
+            {"id":43,"exchange":"test","category":"linear","symbol":"DEF","status":"delisted"}
+        ]}))
+        .unwrap()
+    }
+
+    fn single(
+        snapshot: &ExactSnapshot,
+        spec: &StudyRequest,
+        limits: &StudyLimits,
+        token: &CancelToken,
+    ) -> Result<Option<setups_optimizer::CandidateEvaluation>, StudyError> {
+        ExactSnapshot::evaluate_triangle_candidate(
+            std::slice::from_ref(snapshot),
+            &catalog(),
+            spec,
+            limits,
+            token,
+        )
+    }
+
     fn fixture() -> (ExactSnapshot, StudyRequest) {
         let spec = serde_json::from_value(json!({
             "algorithmId":"triangles","algorithmVersion":"1","algorithmParams":{
@@ -222,8 +258,7 @@ mod evaluation_tests {
     fn triangle_candidate_snapshot_matches_detector_and_matrix_boundaries() {
         let (snapshot, mut spec) = fixture();
         let evaluate = |s: &StudyRequest| {
-            snapshot
-                .evaluate_triangle_candidate(s, &StudyLimits::default(), &CancelToken::new())
+            single(&snapshot, s, &StudyLimits::default(), &CancelToken::new())
                 .unwrap()
                 .unwrap()
         };
@@ -274,13 +309,163 @@ mod evaluation_tests {
         let (mut mirrored, _) = fixture();
         let mirror = |price: Fixed| Fixed::from_units(200 * Fixed::SCALE - price.units()).unwrap();
         for (_, row) in &mut mirrored.rows {
-            (row.open, row.high, row.low, row.close) =
-                (mirror(row.open), mirror(row.low), mirror(row.high), mirror(row.close));
+            (row.open, row.high, row.low, row.close) = (
+                mirror(row.open),
+                mirror(row.low),
+                mirror(row.high),
+                mirror(row.close),
+            );
         }
-        let short = mirrored.evaluate_triangle_candidate(&spec, &StudyLimits::default(), &CancelToken::new())
-            .unwrap().unwrap();
+        let short = single(
+            &mirrored,
+            &spec,
+            &StudyLimits::default(),
+            &CancelToken::new(),
+        )
+        .unwrap()
+        .unwrap();
         assert_eq!(short.summary.setup_count, 1);
-        assert!(short.matrix.iter().all(|cell| cell.tp_count == 1 && cell.sl_count == 0));
+        assert!(
+            short
+                .matrix
+                .iter()
+                .all(|cell| cell.tp_count == 1 && cell.sl_count == 0)
+        );
+    }
+
+    #[test]
+    fn triangle_candidate_joint_threshold_order_and_limits() {
+        let (a, mut spec) = fixture();
+        let (mut b, _) = fixture();
+        b.instrument_id = 43;
+        // The second outcome hits SL, not TP. Detection still uses its own prefix.
+        b.rows[12].1.high = "101".parse().unwrap();
+        b.rows[12].1.low = "80".parse().unwrap();
+        spec.min_setups_per_day = 2000.;
+        spec.min_closed_per_cell = 2;
+        let mut catalog = catalog();
+        let token = CancelToken::new();
+        let limits = StudyLimits::default();
+        let mut second = spec.instruments[0].clone();
+        second.symbol = "DEF".into();
+        for (snapshot, instrument) in [(&a, spec.instruments[0].clone()), (&b, second.clone())] {
+            let mut one = spec.clone();
+            one.instruments = vec![instrument];
+            let result = single(snapshot, &one, &limits, &token).unwrap().unwrap();
+            assert_eq!(result.summary.selected_setup_count, 1);
+            assert_eq!(result.summary.score, None);
+        }
+        spec.instruments.push(second);
+        let mut snapshots = [a, b];
+        let result = ExactSnapshot::evaluate_triangle_candidate(
+            &snapshots, &catalog, &spec, &limits, &token,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(result.summary.required_setup_count, Some(2));
+        assert_eq!(result.summary.selected_setup_count, 2);
+        assert_eq!(result.summary.avg_setups_per_day, Some(2880.));
+        assert!(result.summary.score.is_some());
+        assert!(
+            result
+                .matrix
+                .iter()
+                .all(|cell| (cell.tp_count, cell.sl_count) == (1, 1))
+        );
+        snapshots.reverse();
+        assert_eq!(
+            ExactSnapshot::evaluate_triangle_candidate(
+                &snapshots, &catalog, &spec, &limits, &token
+            )
+            .unwrap(),
+            Some(result.clone())
+        );
+        catalog.instruments.reverse();
+        assert_eq!(
+            ExactSnapshot::evaluate_triangle_candidate(
+                &snapshots, &catalog, &spec, &limits, &token
+            )
+            .unwrap(),
+            Some(result)
+        );
+        let retained: usize = snapshots.iter().map(ExactSnapshot::retained_bytes).sum();
+        for bounded in [
+            StudyLimits {
+                max_snapshot_bytes: retained - 1,
+                ..limits.clone()
+            },
+            StudyLimits {
+                max_setups_per_candidate: 1,
+                ..limits.clone()
+            },
+        ] {
+            assert!(matches!(
+                ExactSnapshot::evaluate_triangle_candidate(
+                    &snapshots, &catalog, &spec, &bounded, &token
+                ),
+                Err(StudyError::ResourceLimit { .. })
+            ));
+        }
+        token.cancel();
+        assert_eq!(
+            ExactSnapshot::evaluate_triangle_candidate(
+                &snapshots, &catalog, &spec, &limits, &token
+            )
+            .unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn triangle_candidate_rejects_missing_duplicate_or_misbound_sources() {
+        let (a, mut spec) = fixture();
+        let (mut b, _) = fixture();
+        b.instrument_id = 43;
+        let token = CancelToken::new();
+        let limits = StudyLimits::default();
+        assert!(matches!(
+            single(&b, &spec, &limits, &token),
+            Err(StudyError::InvalidInput(_))
+        ));
+        let mut second = spec.instruments[0].clone();
+        second.symbol = "DEF".into();
+        spec.instruments.push(second);
+        let mut snapshots = [a, b];
+        let reject = |rows: &[ExactSnapshot], cat: &InstrumentsResponse| {
+            assert!(matches!(
+                ExactSnapshot::evaluate_triangle_candidate(rows, cat, &spec, &limits, &token),
+                Err(StudyError::InvalidInput(_))
+            ));
+        };
+        reject(&snapshots[..1], &catalog());
+        let mut missing = catalog();
+        missing.instruments.pop();
+        reject(&snapshots, &missing);
+        for (id, symbol) in [(42, "ABC"), (42, "OTHER"), (99, "ABC")] {
+            let mut ambiguous = catalog();
+            let mut extra = ambiguous.instruments[0].clone();
+            extra.id = id;
+            extra.symbol = symbol.into();
+            ambiguous.instruments.push(extra);
+            reject(&snapshots, &ambiguous);
+        }
+        snapshots[1].instrument_id = 42;
+        reject(&snapshots, &catalog());
+        snapshots[1].instrument_id = 43;
+        snapshots[1].cutoff -= 60;
+        reject(&snapshots, &catalog());
+        snapshots[1].cutoff += 60;
+        spec.instruments[1] = spec.instruments[0].clone();
+        assert!(matches!(
+            ExactSnapshot::evaluate_triangle_candidate(
+                &snapshots,
+                &catalog(),
+                &spec,
+                &limits,
+                &token
+            ),
+            Err(StudyError::InvalidRequest(_))
+        ));
     }
 
     #[test]
@@ -302,30 +487,25 @@ mod evaluation_tests {
             },
         ] {
             assert!(matches!(
-                snapshot.evaluate_triangle_candidate(&spec, &limits, &token),
+                single(&snapshot, &spec, &limits, &token),
                 Err(StudyError::ResourceLimit { .. })
             ));
         }
         let limits = StudyLimits::default();
         spec.algorithm_version = "2".into();
         assert!(matches!(
-            snapshot.evaluate_triangle_candidate(&spec, &limits, &token),
+            single(&snapshot, &spec, &limits, &token),
             Err(StudyError::InvalidRequest(_))
         ));
         spec.algorithm_version = "1".into();
         spec.algorithm_params
             .insert("signalMode".into(), json!("bad"));
         assert!(matches!(
-            snapshot.evaluate_triangle_candidate(&spec, &limits, &token),
+            single(&snapshot, &spec, &limits, &token),
             Err(StudyError::InvalidRequest(_))
         ));
         spec.algorithm_params.remove("signalMode");
         token.cancel();
-        assert_eq!(
-            snapshot
-                .evaluate_triangle_candidate(&spec, &limits, &token)
-                .unwrap(),
-            None
-        );
+        assert_eq!(single(&snapshot, &spec, &limits, &token).unwrap(), None);
     }
 }
