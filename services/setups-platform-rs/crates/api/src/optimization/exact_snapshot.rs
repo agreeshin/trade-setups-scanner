@@ -44,9 +44,41 @@ impl ExactSnapshot {
         let scope = [setups_optimizer::StudyInstrument {
             exchange: run.exchange_code.clone(), category: run.category.clone(), symbol: run.symbol.clone(),
         }];
-        let limit = max_snapshot_bytes.min(budget.memory_ceiling() as usize);
+        // Reserve both phases before I/O. Intervals cannot outnumber the requested
+        // minutes or twice the number of retained rows plus one.
+        let intervals = |rows: usize| ((to - from) as u64 / 60).min(2 * rows as u64 + 1);
+        let scratch = |rows| (max_bytes as u64).saturating_mul(16)
+            .saturating_add(intervals(rows) * 128)
+            .saturating_add((params.indicator.timeframes.len() as u64 + 1) << 21);
+        let peak = (max_snapshot_bytes as u64)
+            .checked_add(scratch(max_snapshot_bytes / size_of::<(i64, ExactOhlcv)>()));
+        let Some(peak) = peak.filter(|n| *n < u64::MAX) else {
+            return claim.finish(pool, Err(WorkerError::Source("triangle replay reservation overflow".into())), stopped).await;
+        };
+        let grant = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => None,
+            result = budget.reserve_replay(peak) => Some(result),
+            result = async {
+                loop {
+                    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                    if claim.cancellation_requested(pool).await? { break Ok::<_, WorkerError>(()); }
+                }
+            } => { result?; None },
+        };
+        let mut memory = match grant {
+            None => return claim.finish(pool, Ok(None), stopped).await,
+            Some(Err(limit)) => {
+                let error = WorkerError::Source(format!("triangle replay requires {peak} bytes, limit {limit}"));
+                return claim.finish(pool, Err(error), stopped).await;
+            }
+            Some(Ok(lease)) => lease,
+        };
+        if claim.cancellation_requested(pool).await? || stopped() {
+            return claim.finish(pool, Ok(None), stopped).await;
+        }
         let acquired = tokio::select! {
-            result = acquire_instruments(&scope, to, url, key, limit, cancel) => Some(result),
+            result = acquire_instruments(&scope, to, url, key, max_snapshot_bytes, cancel) => Some(result),
             _ = cancel.cancelled() => None,
             result = async {
                 loop {
@@ -66,12 +98,13 @@ impl ExactSnapshot {
         if (to - snapshot.canonical_start) / 60 > i32::MAX as i64 {
             return claim.finish(pool, Err(WorkerError::Source("triangle replay history overflow".into())), stopped).await;
         }
-        std::sync::Arc::new(snapshot).execute_triangle_replay(pool, claim, params, from, budget, max_setups, max_bytes, cancel).await
+        memory.trim_replay(snapshot.retained_bytes() as u64, scratch(snapshot.rows.len()));
+        snapshot.execute_triangle_replay(pool, claim, params, from, memory, max_setups, max_bytes, cancel).await
     }
 
     async fn execute_triangle_replay(
-        self: std::sync::Arc<Self>, pool: &sqlx::PgPool, claim: setups_worker::TriangleRun<'_>,
-        params: TrianglesParams, from: i64, budget: &std::sync::Arc<crate::resources::ComputeBudget>,
+        self, pool: &sqlx::PgPool, claim: setups_worker::TriangleRun<'_>,
+        params: TrianglesParams, from: i64, memory: crate::resources::ComputeLease,
         max_setups: usize, max_bytes: usize, cancel: &CancellationToken,
     ) -> Result<setups_worker::RunOutcome, setups_worker::WorkerError> {
         use setups_worker::{ReplayQualityTracker, WorkerError};
@@ -81,20 +114,11 @@ impl ExactSnapshot {
         if claim.cancellation_requested(pool).await? || stopped() {
             return claim.finish(pool, Ok(None), stopped).await;
         }
-        // JSON tree + SQL encoding, interval/decomposition buffers, detector state per TF.
-        let resident = self.retained_bytes() as u64;
-        let bytes = resident.saturating_add((max_bytes as u64).saturating_mul(16))
-            .saturating_add((self.rows.len() as u64 + 1) * 256)
-            .saturating_add((params.indicator.timeframes.len() as u64 + 1) << 21);
-        if bytes > budget.memory_ceiling() {
-            let error = WorkerError::Source(format!("triangle replay requires {bytes} bytes, limit {}", budget.memory_ceiling()));
-            return claim.finish(pool, Err(error), stopped).await;
-        }
         let mut poll = tokio::time::interval(Duration::from_millis(250));
         poll.tick().await;
         // Drop the admission future (including its FIFO turn) before settling cancellation.
         let grant = tokio::select! {
-            lease = budget.acquire_packet(1, bytes, 0) => Some(lease),
+            lease = memory.acquire_reserved_cpu() => Some(lease),
             _ = cancel.cancelled() => None,
             result = async {
                 loop {
@@ -103,10 +127,9 @@ impl ExactSnapshot {
                 }
             } => { result?; None },
         };
-        let Some(mut lease) = grant else {
+        let Some(cpu) = grant else {
             return claim.finish(pool, Ok(None), stopped).await;
         };
-        lease.mark_resident(resident);
         let token = cancel.child_token();
         let worker_token = token.clone();
         let _guard = token.clone().drop_guard();
@@ -125,8 +148,9 @@ impl ExactSnapshot {
                 tracker.finish();
                 Ok(Some((setups, tracker)))
             })();
-            lease.release_compute_threads();
-            (result, lease)
+            drop(self);
+            drop(cpu);
+            (result, memory)
         });
         let joined = loop {
             tokio::select! {
@@ -667,7 +691,7 @@ mod evaluation_tests {
                     _ = reading.notified() => (),
                     result = &mut work => panic!("expected pending acquisition, got {result:?}"),
                 }
-                budget.assert_compute_released();
+                assert!(budget.io_reservation() > 0);
                 if scenario == 3 { token.cancel(); } else {
                     setups_db::admission::cancel_replay_run(&pool, run.id).await.unwrap();
                 }
@@ -749,12 +773,58 @@ mod evaluation_tests {
         let before = requests.load(SeqCst);
         assert!(execute(&run, "admin", 2).await.is_err());
         assert_eq!(requests.load(SeqCst), before);
-        server.abort();
-        let _ = server.await;
         let cached: i64 = sqlx::query_scalar("select count(*) from replay_cache c join replay_runs r
             on c.quality_source_run_id=r.id where r.id=$1 and c.setups=r.setups and c.quality=r.quality")
             .bind(id as i32).fetch_one(&pool).await.unwrap();
         assert_eq!(cached, 1);
+        // Keep both futures live against the same blocked market and the same budget.
+        for parallel in [false, true] {
+            mode.store(3, SeqCst);
+            let shared = crate::resources::ComputeBudget::new(0, 0, if parallel { 32 << 20 } else { 12 << 20 });
+            let a = claim().await;
+            let b = claim().await;
+            let first_cancel = CancellationToken::new();
+            let start = async |r: &setups_db::ReplayRun, token: &CancellationToken| {
+                ExactSnapshot::acquire_and_execute_triangle_replay(&pool, "admin", r, &url,
+                    "fixture-secret", &shared, 1 << 20, 2, 65536, token).await
+            };
+            let first = start(&a, &first_cancel);
+            let second = start(&b, &cancel);
+            tokio::pin!(first, second);
+            let baseline = requests.load(SeqCst);
+            tokio::select! {
+                _ = reading.notified() => (),
+                result = &mut first => panic!("first acquisition returned {result:?}"),
+            }
+            let one = shared.io_reservation();
+            assert!(one > 6 << 20);
+            if !parallel {
+                assert!(tokio::time::timeout(std::time::Duration::from_millis(350), &mut second).await.is_err());
+                assert_eq!(requests.load(SeqCst), baseline + 1);
+                assert_eq!(shared.io_reservation(), one);
+                first_cancel.cancel();
+                assert_eq!((&mut first).await.unwrap(), setups_worker::RunOutcome::Cancelled);
+                shared.assert_compute_released();
+            }
+            tokio::select! {
+                _ = reading.notified() => (),
+                result = &mut second => panic!("second acquisition returned {result:?}"),
+                _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => panic!("second acquisition stalled"),
+            }
+            assert_eq!(requests.load(SeqCst), baseline + 2);
+            assert_eq!(shared.io_reservation(), if parallel { 2 * one } else { one });
+            resume.notify_waiters();
+            if parallel {
+                let (left, right) = tokio::join!(first, second);
+                assert_eq!(left.unwrap(), setups_worker::RunOutcome::Completed);
+                assert_eq!(right.unwrap(), setups_worker::RunOutcome::Completed);
+            } else {
+                assert_eq!(second.await.unwrap(), setups_worker::RunOutcome::Completed);
+            }
+            shared.assert_compute_released();
+        }
+        server.abort();
+        let _ = server.await;
         let router = replay_router(Arc::new(ReplayState {
             pool: pool.clone(), auth: Arc::new(crate::SessionAuth::new(&["fixture".into()])),
             market_url: String::new(), market_key: String::new(), limits: Default::default(),

@@ -59,6 +59,13 @@ pub struct ComputeLease {
     pending: u64,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Admission {
+    Packet,
+    Memory,
+    ReservedCpu,
+}
+
 impl ComputeBudget {
     #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn history_releases(&self) -> u64 {
@@ -69,6 +76,14 @@ impl ComputeBudget {
     pub(crate) fn assert_compute_released(&self) {
         let usage = self.usage.lock().unwrap();
         assert_eq!((usage.threads, usage.bytes, usage.pending), (0, 0, 0));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn io_reservation(&self) -> u64 {
+        let usage = self.usage.lock().unwrap();
+        assert_eq!(usage.threads, 0);
+        assert_eq!(usage.bytes, usage.pending);
+        usage.bytes
     }
 
     #[cfg(all(test, target_os = "linux"))]
@@ -127,10 +142,6 @@ impl ComputeBudget {
         Box::new(Self::process().acquire_packet(1, (bars as u64) * 4096, 0).await)
     }
 
-    pub(crate) fn memory_ceiling(&self) -> u64 {
-        self.memory_ceiling
-    }
-
     pub(crate) async fn acquire_packet(
         self: &Arc<Self>,
         wanted: usize,
@@ -147,6 +158,23 @@ impl ComputeBudget {
         scratch: u64,
         sample: impl Fn(u64) -> HostCapacity,
     ) -> ComputeLease {
+        self.wait_for(|| self.acquire_with(wanted, shared, scratch, &sample)).await
+    }
+
+    pub(crate) async fn reserve_replay(self: &Arc<Self>, bytes: u64) -> Result<ComputeLease, u64> {
+        if bytes > self.memory_ceiling { return Err(self.memory_ceiling); }
+        self.wait_for(|| {
+            let mut limit = self.memory_ceiling;
+            let lease = self.admit_kind(Admission::Memory, 0, bytes, 0, |history| {
+                let host = HostCapacity::detect_with_history(history);
+                if host.available_bytes.is_none() { limit = limit.min(512 << 20); }
+                (host, self.fresh_pressure.overloaded(), Instant::now())
+            });
+            if bytes > limit { Some(Err(limit)) } else { lease.map(Ok) }
+        }).await
+    }
+
+    async fn wait_for<T>(&self, mut attempt: impl FnMut() -> Option<T>) -> T {
         loop {
             // Hold FIFO priority across releases, never during computation.
             // Rotate after a bounded turn if the requested memory cannot fit.
@@ -154,7 +182,7 @@ impl ComputeBudget {
             let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(250);
             loop {
                 let released = self.released.notified();
-                if let Some(lease) = self.acquire_with(wanted, shared, scratch, &sample) {
+                if let Some(lease) = attempt() {
                     return lease;
                 }
                 if tokio::time::timeout_at(deadline, released).await.is_err() {
@@ -214,6 +242,13 @@ impl ComputeBudget {
         per_thread: u64,
         sample: impl FnOnce(u64) -> (HostCapacity, Option<bool>, Instant),
     ) -> Option<ComputeLease> {
+        self.admit_kind(Admission::Packet, wanted, shared, per_thread, sample)
+    }
+
+    fn admit_kind(
+        self: &Arc<Self>, kind: Admission, wanted: usize, shared: u64, per_thread: u64,
+        sample: impl FnOnce(u64) -> (HostCapacity, Option<bool>, Instant),
+    ) -> Option<ComputeLease> {
         // Serialize sampling with reservations and transitions to resident memory.
         let mut usage = self.usage.lock().expect("compute budget poisoned");
         let history = usage.history.reserved();
@@ -244,11 +279,17 @@ impl ComputeBudget {
             cpu = cpu.min(1);
         }
         let free = match host.available_bytes {
+            // No new memory: even a fully reserved host must be able to drain its work.
+            _ if kind == Admission::ReservedCpu => {
+                if host.available_bytes.is_none() { cpu = cpu.min(1usize.saturating_sub(usage.threads)); }
+                0
+            }
             Some(bytes) => bytes
                 .checked_sub(self.memory_reserve)?
                 .checked_sub(usage.pending)?,
             // Without telemetry allow only one bounded serial working set.
             None => {
+                if usage.bytes != 0 || usage.threads != 0 { return None; }
                 cpu = cpu.min(1usize.saturating_sub(usage.threads));
                 512 << 20
             }
@@ -259,7 +300,7 @@ impl ComputeBudget {
         if per_thread != 0 {
             threads = threads.min(usize::try_from(scratch / per_thread).unwrap_or(usize::MAX));
         }
-        if threads == 0 {
+        if threads == 0 && kind != Admission::Memory {
             return None;
         }
         let bytes = shared + per_thread * threads as u64;
@@ -445,11 +486,25 @@ impl ComputeBudget {
 }
 
 impl ComputeLease {
-    /// Keep the result's memory reservation during publication, not its CPU slot.
-    pub(crate) fn release_compute_threads(&mut self) {
-        self.owner.usage.lock().expect("compute budget poisoned").threads -= self.threads;
-        self.threads = 0;
+    pub(crate) fn trim_replay(&mut self, resident: u64, scratch: u64) {
+        assert_eq!(self.threads, 0);
+        assert_eq!(self.pending, self.bytes);
+        let bytes = resident.checked_add(scratch).expect("replay reservation overflow");
+        assert!(bytes <= self.bytes);
+        let mut usage = self.owner.usage.lock().expect("compute budget poisoned");
+        usage.bytes -= self.bytes - bytes;
+        usage.pending -= self.pending - scratch;
+        self.bytes = bytes;
+        self.pending = scratch;
+        drop(usage);
         self.owner.released.notify_waiters();
+    }
+
+    pub(crate) async fn acquire_reserved_cpu(&self) -> ComputeLease {
+        assert_eq!(self.threads, 0);
+        self.owner.wait_for(|| self.owner.admit_kind(Admission::ReservedCpu, 1, 0, 0, |history| {
+            (HostCapacity::detect_with_history(history), self.owner.fresh_pressure.overloaded(), Instant::now())
+        })).await
     }
 
     pub fn threads(&self) -> usize {
@@ -1259,6 +1314,30 @@ mod tests {
             assert!(pool.acquire_with(1, 1, 0, sample).is_none());
             drop(lease);
         }
+    }
+
+    #[test]
+    fn replay_peak_drains_without_new_memory_and_unknown_capacity_stays_serial() {
+        let pool = ComputeBudget::new(0, 0, 512 << 20);
+        let unknown = |_| (HostCapacity { cpu_threads: 4, available_bytes: None }, None, Instant::now());
+        let mut memory = pool.admit_kind(Admission::Memory, 0, 256 << 20, 0, unknown).unwrap();
+        assert_eq!(pool.io_reservation(), 256 << 20);
+        assert!(pool.admit_kind(Admission::Memory, 0, 1, 0, unknown).is_none());
+        assert!(pool.admit(1, 1, 0, unknown).is_none());
+        memory.trim_replay(64 << 20, 64 << 20);
+        let cpu = pool.admit_kind(Admission::ReservedCpu, 1, 0, 0, unknown).unwrap();
+        assert_eq!(cpu.threads(), 1);
+        assert!(pool.admit_kind(Admission::ReservedCpu, 1, 0, 0, unknown).is_none());
+        drop(cpu);
+        let second = pool.admit_kind(Admission::Memory, 0, 384 << 20, 0,
+            |_| (capacity(512 << 20), None, Instant::now())).unwrap();
+        let cpu = pool.admit_kind(Admission::ReservedCpu, 1, 0, 0,
+            |_| (capacity(0), None, Instant::now())).unwrap();
+        let usage = pool.usage.lock().unwrap();
+        assert_eq!((usage.threads, usage.bytes, usage.pending), (1, 512 << 20, 448 << 20));
+        drop(usage);
+        drop((cpu, memory, second));
+        pool.assert_compute_released();
     }
 
     #[test]
