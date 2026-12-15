@@ -69,7 +69,7 @@ impl ExactSnapshot {
         setups_optimizer::search_triangles_resumable(spec, Self::catalog_rows(catalog), Self::prefixes(snapshots), limits, control, progress, checkpoint)
     }
 
-    fn catalog_rows(
+    pub(crate) fn catalog_rows(
         catalog: &InstrumentsResponse,
     ) -> impl Iterator<Item = (i64, &str, &str, &str)> {
         catalog.instruments.iter().map(|i| {
@@ -421,7 +421,11 @@ mod evaluation_tests {
     #[ignore = "requires disposable resistance-manifest Unix-socket TEST_DATABASE_URL"]
     fn triangle_checkpoint_pg_runtime_stop() { checkpoint_handoff(Handoff::Stop); }
 
-    enum Handoff { PauseAck, Restart, BadManifest, BadIdentity, Runtime, Stop }
+    #[test]
+    #[ignore = "requires disposable resistance-manifest Unix-socket TEST_DATABASE_URL"]
+    fn triangle_checkpoint_pg_runtime_stop_exhausted() { checkpoint_handoff(Handoff::StopExhausted); }
+
+    enum Handoff { PauseAck, Restart, BadManifest, BadIdentity, Runtime, Stop, StopExhausted }
 
     fn checkpoint_handoff(mode:Handoff) {
         tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(isolated_pg::isolated(move |pool|async move {
@@ -466,7 +470,7 @@ mod evaluation_tests {
             assert_eq!(pin.save(&pool,&job,seq,&bytes,&limits).await.unwrap(),"pausing");
             assert!(pin.save(&pool,&job,seq+2,&bytes,&limits).await.is_err());
             assert!(pin.save(&pool,&job,seq,b"conflict",&limits).await.is_err());
-            if matches!(mode,Handoff::Runtime|Handoff::Stop) {
+            if matches!(mode,Handoff::Runtime|Handoff::Stop|Handoff::StopExhausted) {
                 use crate::optimization::manual_runtime;
                 let fallback=crate::config::OptimizationConfig{batch_size:1,max_snapshot_bytes:1,..Default::default()};
                 let available=std::sync::atomic::AtomicBool::new(true);
@@ -478,7 +482,11 @@ mod evaluation_tests {
                 let (status,progress,error):(String,serde_json::Value,Option<serde_json::Value>)=sqlx::query_as("select status,progress,error from optimization_studies where id=$1 and not manual_execution_reserved").bind(id).fetch_one(&pool).await.unwrap();
                 assert_eq!(status,"paused","{error:?}");
                 assert_eq!(progress["evaluatedCandidates"],2);
-                let (expected,trials)=if matches!(mode,Handoff::Stop) {
+                let spent=spec.max_seconds as i64*1000+125;
+                if matches!(mode,Handoff::StopExhausted) {
+                    sqlx::query("update optimization_studies set manual_spent_ms=$2 where id=$1 and status='paused'").bind(id).bind(spent).execute(&pool).await.unwrap();
+                }
+                let (expected,trials)=if matches!(mode,Handoff::Stop|Handoff::StopExhausted) {
                     db::cancel(&pool,id).await.unwrap();
                     manual_runtime::settle_one_stop(&pool,&fallback,&stop,&available).await;
                     ("cancelled",2)
@@ -494,6 +502,20 @@ mod evaluation_tests {
                 let (status,result,error,private):(String,Option<serde_json::Value>,Option<serde_json::Value>,bool)=sqlx::query_as("select status,result,error,exists(select 1 from manual_runtime_artifacts where study_id=$1) from optimization_studies where id=$1 and not manual_execution_reserved").bind(id).fetch_one(&pool).await.unwrap();
                 assert_eq!(status,expected,"{error:?}");
                 let result=result.unwrap();
+                if matches!(mode,Handoff::StopExhausted) {
+                    assert_eq!(result["progress"]["elapsedSeconds"],spent as f64/1000.);
+                    assert_eq!(sqlx::query_scalar::<_,i64>("select manual_spent_ms from optimization_studies where id=$1").bind(id).fetch_one(&pool).await.unwrap(),spent);
+                    assert_eq!(result["best"]["score"],progress["bestScore"]);
+                    assert_eq!(result["best"]["partial"],true);
+                    let ManualSearchExit::Completed{outcome,original_archive:Some(original)}=
+                        setups_optimizer::export_triangle_partial(&spec,ExactSnapshot::catalog_rows(&input.1),
+                            ExactSnapshot::prefixes(&input.0),&compute,&bytes,limits.max_checkpoint_bytes as usize,||false)
+                            .unwrap().unwrap() else {panic!("checkpoint winner missing")};
+                    assert_eq!(result["detectorPasses"],outcome.detector_passes);
+                    let same:bool=sqlx::query_scalar("select s.result->'best'=$2 and o.minutes=$3 and o.source->'modelDaily'=$4 and o.source->'observationCutoff'=$5 from optimization_studies s join study_manual_original_outcomes o on o.study_id=s.id where s.id=$1")
+                        .bind(id).bind(json!(outcome.best)).bind(json!(original.minutes.points)).bind(json!(original.minutes.model_daily)).bind(json!(original.observation_cutoff)).fetch_one(&pool).await.unwrap();
+                    assert!(same);
+                }
                 assert_eq!(result["progress"]["evaluatedCandidates"],trials);
                 assert!(result["best"].is_object() && !private);
                 assert!(setups_db::study_display::original_observed(&pool,"admin",id,None,"UTC").await.unwrap().is_some());

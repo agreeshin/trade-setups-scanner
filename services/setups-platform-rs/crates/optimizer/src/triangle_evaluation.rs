@@ -54,7 +54,7 @@ pub fn evaluate_triangle_candidate<'a, I: Iterator<Item = (i64, Option<ExactOhlc
         catalog,
         prefixes,
         limits,
-        &control,
+        || control.stopped(),
         |input, working, bindings| {
             let mut available = limits.clone();
             available.max_working_bytes -= working;
@@ -132,7 +132,7 @@ fn search_inner<'a, I: Iterator<Item = (i64, Option<ExactOhlcv>)> + Clone + Sync
         catalog,
         prefixes,
         limits,
-        &control,
+        || control.stopped(),
         |input, working, bindings| {
             let mut available = limits.clone();
             available.max_working_bytes -= working;
@@ -151,6 +151,22 @@ fn search_inner<'a, I: Iterator<Item = (i64, Option<ExactOhlcv>)> + Clone + Sync
     )
 }
 
+/// Stop validates the same frozen projection and effective memory limit as resume.
+/// This is settlement, not another timed search or detector pass.
+pub fn export_triangle_partial<'a, I: Iterator<Item = (i64, Option<ExactOhlcv>)> + Clone>(
+    spec: &StudyRequest,
+    catalog: impl Iterator<Item = (i64, &'a str, &'a str, &'a str)>,
+    prefixes: impl ExactSizeIterator<Item = TrianglePrefix<I>>,
+    limits: &StudyLimits, checkpoint: &[u8], max_bytes: usize, shutdown: impl Fn() -> bool,
+) -> Result<Option<ManualSearchExit>, StudyError> {
+    validation::validate_study_coordinates(spec, false)?;
+    with_input(spec, catalog, prefixes, limits, shutdown, |input, working, _| {
+        let mut available = limits.clone();
+        available.max_working_bytes -= working;
+        crate::search::triangle_partial(spec, input, &available, checkpoint, max_bytes).map(Some)
+    })
+}
+
 type Bindings<'a, I> = BTreeMap<(&'a str, &'a str, &'a str), Option<&'a TrianglePrefix<I>>>;
 
 fn key(i: &StudyInstrument) -> (&str, &str, &str) {
@@ -162,7 +178,7 @@ fn with_input<'a, I: Iterator<Item = (i64, Option<ExactOhlcv>)> + Clone, R>(
     catalog: impl Iterator<Item = (i64, &'a str, &'a str, &'a str)>,
     prefixes: impl ExactSizeIterator<Item = TrianglePrefix<I>>,
     limits: &StudyLimits,
-    control: &Control<'_>,
+    stopped: impl Fn() -> bool,
     run: impl FnOnce(&StudyInput, usize, &Bindings<'_, I>) -> Result<Option<R>, StudyError>,
 ) -> Result<Option<R>, StudyError> {
     let bounds = validation::input_bounds_with_warmup(spec, 0)?;
@@ -179,7 +195,7 @@ fn with_input<'a, I: Iterator<Item = (i64, Option<ExactOhlcv>)> + Clone, R>(
     let mut retained = 0usize;
     let mut common_cutoff = None;
     for prefix in prefixes {
-        if control.stopped() {
+        if stopped() {
             return Ok(None);
         }
         retained = retained.saturating_add(prefix.retained_bytes);
@@ -203,7 +219,7 @@ fn with_input<'a, I: Iterator<Item = (i64, Option<ExactOhlcv>)> + Clone, R>(
         bindings.insert(key(i), None);
     }
     for (id, exchange, category, symbol) in catalog {
-        if control.stopped() {
+        if stopped() {
             return Ok(None);
         }
         let prefix = by_id.get(&id);
@@ -231,7 +247,7 @@ fn with_input<'a, I: Iterator<Item = (i64, Option<ExactOhlcv>)> + Clone, R>(
         let mut candles = Vec::new();
         let mut next = canonical_start;
         for (at, row) in prefix.minutes.clone().take_while(|(at, _)| *at < cutoff) {
-            if control.stopped() {
+            if stopped() {
                 return Ok(None);
             }
             if at != next {

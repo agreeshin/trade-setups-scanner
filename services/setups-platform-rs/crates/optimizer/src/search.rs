@@ -1797,17 +1797,34 @@ pub fn export_registered_manual_partial(
     }
     validate_limits(limits)?;
     let checkpoint = decode_manual_checkpoint(checkpoint, spec, identity, limits, max_checkpoint_bytes, SearchParameters::Numeric(parameters))?;
+    Ok(cancelled_partial(spec, checkpoint))
+}
+
+pub(crate) fn triangle_partial(spec: &StudyRequest, input: &StudyInput, limits: &StudyLimits,
+    bytes: &[u8], max_bytes: usize) -> Result<ManualSearchExit, StudyError> {
+    validate_limits(limits)?;
+    let identity = ManualCheckpointIdentity {
+        snapshot_hash: &input.snapshot_hash, captured_at: &input.captured_at,
+        observation_cutoff: manual_forecast_observation_cutoff(spec, input)?,
+    };
+    let checkpoint = decode_manual_checkpoint(bytes, spec, identity, limits, max_bytes, SearchParameters::Triangles)?;
+    let (outcome, original_archive) = cancelled_partial(spec, checkpoint);
+    Ok(ManualSearchExit::Completed { outcome, original_archive })
+}
+
+fn cancelled_partial(spec: &StudyRequest, checkpoint: ManualCheckpoint<Search, Option<ManualOriginalArchive>>)
+    -> (StudyOutcome, Option<ManualOriginalArchive>) {
     let mut state = checkpoint.state;
     state.progress.phase = StudyPhase::Cleanup;
     finalize_best(spec, &state.search, &state.progress, &mut state.best, TerminationReason::Cancelled);
-    Ok((StudyOutcome {
+    (StudyOutcome {
         progress: state.progress,
         best: state.best,
         reason: TerminationReason::Cancelled,
         baseline: state.baseline,
         invalid_proposals: state.search.invalid,
         detector_passes: state.detector_passes,
-    }, checkpoint.original_archive))
+    }, checkpoint.original_archive)
 }
 
 fn validate_manual_checkpoint(checkpoint: &ManualCheckpoint<Search, Option<ManualOriginalArchive>>,

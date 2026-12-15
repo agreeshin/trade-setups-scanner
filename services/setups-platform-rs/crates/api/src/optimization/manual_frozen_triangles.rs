@@ -90,16 +90,17 @@ pub(crate) async fn search_claimed(pool:&PgPool,job:&Job,cutoff:i64,compute:&cor
         let cancel=core::CancelToken::new();
         let pause=core::CancelToken::new();
         let status=runtime.block_on(db::status(&pool,&job)).map_err(database)?;
-        // with_input checks cancellation before decoding the checkpoint. Stop at
-        // the first restored progress notification, before admitting any trial.
-        let settling=status=="cancel_requested";
-        if settling && restored.is_none(){return Ok(None);}
+        if status=="cancel_requested" {
+            let Some((_,bytes))=restored else {return Ok(None)};
+            return core::export_triangle_partial(&spec,ExactSnapshot::catalog_rows(&input.1),
+                ExactSnapshot::prefixes(&input.0),&compute,&bytes,limits.max_checkpoint_bytes as usize,
+                ||stop.is_cancelled()).map_err(error);
+        }
         if status=="pausing" || stop.is_cancelled() { pause.cancel(); }
         let control=core::ManualSearchControl{cancel:&cancel,pause:&pause,
             remaining_budget:crate::optimization::manual_runtime::remaining_budget(spec.max_seconds,job.elapsed_ms()),
             resume_checkpoint:restored.as_ref().map(|(_,bytes)|bytes.as_slice()),max_checkpoint_bytes:limits.max_checkpoint_bytes as usize};
         let progress=|update| {
-            if settling {cancel.cancel();}
             if stop.is_cancelled(){pause.cancel();}
             progress(update);
         };
