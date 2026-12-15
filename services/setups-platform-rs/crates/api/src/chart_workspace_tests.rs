@@ -453,8 +453,51 @@ async fn workspace_postgres_cas_persistence_isolation_and_addressed_updates() {
         expected["drawingsByInstrument"] = json!({"7":[figure],"8":[figure]});
         expected["indicators"] = indicators;
         let fresh = fixture_with_pool(child.clone()).await;
-        assert_eq!(request(&fresh.app,"/v1/chart/workspace",true).await, (StatusCode::OK, expected));
+        assert_eq!(request(&fresh.app,"/v1/chart/workspace",true).await, (StatusCode::OK, expected.clone()));
         eprintln!("workspace joint reload revision=19 drawings=2 defaults=3 triangle_style=18");
+        let mut bull = expected["indicators"][3].clone();
+        let mut bear = bull.clone();
+        bull["computation"] = json!({"definitionId":"triangles_bullish","version":1,"instanceId":"tri:bull",
+            "params":setups_indicators::DirectionalTriangles::<true>::default()});
+        bear["computation"] = json!({"definitionId":"triangles_bearish","version":1,"instanceId":"tri:bear",
+            "params":setups_indicators::DirectionalTriangles::<false>::default()});
+        bull["computation"]["params"]["timeframes"] = json!(["5m","1m"]);
+        bear["computation"]["params"]["timeframes"] = json!(["1m","5m"]);
+        bear["computation"]["params"]["bearishDescending"] = json!(false);
+        bear["computation"]["params"]["touchAtr"] = json!(0.375);
+        bear["visible"] = json!(false);
+        bear["presentation"]["triangleStyle"]["textSize"] = json!(14);
+        let patch = |revision: i64, list: &Value| json!({"revision":revision,
+            "operation":{"kind":"indicators","indicators":list}}).to_string();
+        expected["indicators"].as_array_mut().unwrap().extend([bull, bear]);
+        for revision in [19, 20] {
+            if revision == 20 {
+                let bull = &mut expected["indicators"][4];
+                bull["visible"] = json!(false);
+                bull["computation"]["params"]["bullishAscending"] = json!(false);
+                bull["presentation"]["triangleStyle"]["showPole"] = json!(true);
+            }
+            assert_eq!(send(&f.app,patch(revision,&expected["indicators"]),true,None,None).await.0, StatusCode::OK);
+            expected["revision"] = json!(revision + 1);
+            assert_eq!(request(&fresh.app,"/v1/chart/workspace",true).await, (StatusCode::OK, expected.clone()));
+        }
+        let stored = async || sqlx::query_scalar::<_,String>("select indicators::text from chart_workspaces where owner_id='admin'")
+            .fetch_one(&child).await.unwrap();
+        let before = stored().await;
+        assert_eq!(send(&f.app,select(21,42),true,None,None).await.0, StatusCode::OK);
+        expected["revision"] = json!(22);
+        expected["selectedInstrumentId"] = json!(42);
+        assert_eq!(stored().await, before);
+        assert_eq!(request(&fresh.app,"/v1/chart/workspace",true).await, (StatusCode::OK, expected.clone()));
+        for (i, wrong) in [(4,"triangles_bearish"),(5,"triangles_bullish")] {
+            let mut bad = expected["indicators"].clone();
+            bad[i]["computation"]["definitionId"] = json!(wrong);
+            assert_eq!(send(&f.app,patch(22,&bad),true,None,None).await,
+                (StatusCode::BAD_REQUEST,json!({"error":"invalid_chart_workspace_indicators"})));
+            assert_eq!(request(&fresh.app,"/v1/chart/workspace",true).await, (StatusCode::OK, expected.clone()));
+        }
+        assert_eq!(stored().await, before);
+        eprintln!("workspace directional reload revision=22 legacy+bull+bear select unchanged, both swaps rejected");
         assert_eq!(db::get(&child,"other-owner").await.unwrap(), other);
         let mut unsupported=saved_indicators();unsupported[0]["computation"]["version"]=json!(2);
         sqlx::query("update chart_workspaces set indicators=$1 where owner_id='admin'").bind(&unsupported).execute(&child).await.unwrap();

@@ -154,6 +154,18 @@ pub struct Indicator {
     deny_unknown_fields
 )]
 pub enum IndicatorComputation {
+    #[serde(rename = "triangles_bullish")]
+    TrianglesBullish {
+        instance_id: String,
+        version: u16,
+        params: setups_indicators::DirectionalTriangles<true>,
+    },
+    #[serde(rename = "triangles_bearish")]
+    TrianglesBearish {
+        instance_id: String,
+        version: u16,
+        params: setups_indicators::DirectionalTriangles<false>,
+    },
     #[serde(rename = "triangles")]
     Triangles {
         instance_id: String,
@@ -310,10 +322,18 @@ fn validate_indicators(indicators: &[Indicator]) -> Result<(), Error> {
     }
     let mut ids = BTreeSet::new();
     for indicator in indicators {
+        let style = &indicator.presentation;
+        let valid_triangle = |id: &str, version: u16, params: &setups_indicators::TriangleParams| {
+            version == 1 && id.len() <= 64 && params.validate().is_ok()
+                && style.triangle_style.as_ref().is_some_and(TriangleStyle::valid)
+        };
         let (id, params_valid) = match &indicator.computation {
-            IndicatorComputation::Triangles { instance_id, version, params } => (instance_id,
-                *version == 1 && instance_id.len() <= 64 && params.validate().is_ok()
-                    && indicator.presentation.triangle_style.as_ref().is_some_and(TriangleStyle::valid)),
+            IndicatorComputation::Triangles { instance_id, version, params } =>
+                (instance_id, valid_triangle(instance_id, *version, params)),
+            IndicatorComputation::TrianglesBullish { instance_id, version, params } =>
+                (instance_id, valid_triangle(instance_id, *version, params.params())),
+            IndicatorComputation::TrianglesBearish { instance_id, version, params } =>
+                (instance_id, valid_triangle(instance_id, *version, params.params())),
             IndicatorComputation::Imbalance { instance_id, version, params } => (instance_id,
                 *version == 1 && params.min_width_percent.is_finite() && params.min_width_percent >= 0.0
                     && !params.timeframes.is_empty() && params.timeframes.len() <= IMBALANCE_TFS.len()
@@ -349,7 +369,6 @@ fn validate_indicators(indicators: &[Indicator]) -> Result<(), Error> {
                     && (1..=32).contains(&params.min_multiplicity),
             ),
         };
-        let style = &indicator.presentation;
         if id.is_empty()
             || id.len() > 128
             || !id
@@ -357,7 +376,9 @@ fn validate_indicators(indicators: &[Indicator]) -> Result<(), Error> {
                 .all(|byte| byte.is_ascii_alphanumeric() || b"_.:-".contains(&byte))
             || !ids.insert(id)
             || !params_valid
-            || (style.triangle_style.is_some() && !matches!(indicator.computation, IndicatorComputation::Triangles { .. }))
+            || (style.triangle_style.is_some() && !matches!(indicator.computation,
+                IndicatorComputation::Triangles { .. } | IndicatorComputation::TrianglesBullish { .. }
+                | IndicatorComputation::TrianglesBearish { .. }))
             || style.imbalance_styles.as_ref().is_some_and(|styles|
                 !matches!(indicator.computation, IndicatorComputation::Imbalance { .. }) || styles.len() != 4
                     || !["bearishOpen", "bullishOpen", "bearishFilled", "bullishFilled"].iter()
@@ -1099,6 +1120,27 @@ mod tests {
         restored.validate().unwrap();
         assert_eq!(json!(restored.indicators), json!([item]));
         assert_eq!(item["presentation"]["triangleStyle"].as_object().unwrap().len(), 18);
+        for (side, other) in [("bullish", "bearish"), ("bearish", "bullish")] {
+            let mut directed = item.clone();
+            directed["computation"]["definitionId"] = json!(format!("triangles_{side}"));
+            directed["computation"]["params"] = json!({"timeframes":["2m","1m"],"touchAtr":0.125});
+            indicator_patch(json!([directed])).unwrap();
+            for key in ["bullish".into(), "bearish".into(), "direction".into(), format!("{other}Ascending"),
+                format!("{other}Descending"), format!("{other}Symmetrical")] {
+                let mut bad = directed.clone();
+                bad["computation"]["params"][key] = json!(false);
+                assert!(indicator_patch(json!([bad])).is_err());
+            }
+            for (path, value) in [
+                ("/computation/version", json!(2)), ("/computation/instanceId", json!("x".repeat(65))),
+                ("/computation/params/timeframes", json!(["1m","1m"])), ("/computation/params/touchAtr", json!(-1)),
+                ("/presentation/triangleStyle", json!(null)), ("/presentation/triangleStyle/arrowSize", json!(7)),
+            ] {
+                let mut bad = directed.clone();
+                *bad.pointer_mut(path).unwrap() = value;
+                assert!(indicator_patch(json!([bad])).is_err(), "{side} {path}");
+            }
+        }
         for key in ["upperColor", "lowerColor", "textColor"] {
             let mut bad = item.clone();
             bad["presentation"]["triangleStyle"][key] = json!("#123456");
