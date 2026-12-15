@@ -103,6 +103,17 @@ pub async fn list_recent_runs(pool: &PgPool, limit: i64) -> Result<Vec<ReplayRun
         .collect::<Result<Vec<_>, _>>()
 }
 
+pub async fn get_admitted_runs(pool: &PgPool, ids: &[i32]) -> Result<Vec<ReplayRunFull>, DbError> {
+    // A worker may already have copied a large cache hit; creation only returns metadata.
+    let columns = RUN_COLUMNS.replace("setups,", "null::jsonb as setups,");
+    let rows = sqlx::query(&format!(
+        "select {columns}, coalesce(jsonb_array_length(setups), 0) as setup_count
+         from replay_runs join unnest($1::int[]) with ordinality as requested(run_id,position)
+         on replay_runs.id=requested.run_id where {RUN_VISIBLE} order by requested.position"
+    )).bind(ids).fetch_all(pool).await?;
+    rows.iter().map(run_full_from_row).collect()
+}
+
 pub async fn get_run_full(pool: &PgPool, run_id: i64) -> Result<Option<ReplayRunFull>, DbError> {
     let row = sqlx::query(&format!(
         "select {RUN_COLUMNS}, coalesce(jsonb_array_length(setups), 0) as setup_count \

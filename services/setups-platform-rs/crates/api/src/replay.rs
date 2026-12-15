@@ -417,11 +417,8 @@ async fn create_replay_runs(
     if parsed.algorithm_id.as_deref().is_some_and(|id| id == DirectionalTrianglesParams::<true>::IDENTITY.algorithm_id
         || id == DirectionalTrianglesParams::<false>::IDENTITY.algorithm_id)
     {
-        if parsed.instruments.len() != 1 {
-            return error_response(StatusCode::BAD_REQUEST, "invalid_directional_confirmation");
-        }
-        let run = match confirm_directional_replay(&state, parsed).await {
-            Ok(mut runs) => runs.pop().expect("one confirmed instrument"),
+        let admitted = match confirm_directional_replay(&state, parsed).await {
+            Ok(runs) => runs,
             Err(QueueError::Admission(error)) => return admission_error(error),
             Err(QueueError::Json(code)) => {
                 let status = match code.as_str() {
@@ -435,8 +432,12 @@ async fn create_replay_runs(
             }
             Err(_) => return internal_error(),
         };
-        return match get_run_full(&state.pool, run.id).await {
-            Ok(Some(full)) => (StatusCode::ACCEPTED, Json(json!({"runs":[run_dto(&full)]}))).into_response(),
+        let ids: Vec<_> = admitted.iter().map(|run| run.id as i32).collect();
+        return match setups_db::runs::get_admitted_runs(&state.pool, &ids).await {
+            Ok(rows) if rows.len() == ids.len() => {
+                let runs: Vec<_> = rows.iter().map(run_dto).collect();
+                (StatusCode::ACCEPTED, Json(json!({"runs":runs}))).into_response()
+            }
             _ => internal_error(),
         };
     }
@@ -1195,7 +1196,9 @@ async fn directional_preflight<const B: bool>(state: &ReplayState, body: &Replay
     for (instrument, outcome) in instruments.iter().zip(outcomes) {
         results.push(directional_item(instrument, outcome));
     }
-    let can_run = results.len() == 1 && matches!(results[0]["status"].as_str(), Some("cached" | "ready"));
+    let first = &instruments[0];
+    let can_run = instruments.iter().all(|i| i.exchange == first.exchange && i.category == first.category)
+        && results.iter().all(|item| matches!(item["status"].as_str(), Some("cached" | "ready")));
     Json(json!({
         "checkedAt": iso8601(&Utc::now()), "algorithmId": algorithm_id, "algorithmVersion": version,
         "params": params, "fromUnix": from, "toUnix": to, "requiredHistoryMinutes": null,
@@ -1249,7 +1252,6 @@ async fn preflight_replay(
         Ok(value) => value,
         Err(_) => return error_response(StatusCode::BAD_REQUEST, "invalid_body"),
     };
-    // Directional preflight accepts multiple instruments, confirmation still requires one.
     if parsed.algorithm_id.as_deref() == Some(DirectionalTrianglesParams::<true>::IDENTITY.algorithm_id) {
         return directional_preflight::<true>(&state, &parsed).await;
     }

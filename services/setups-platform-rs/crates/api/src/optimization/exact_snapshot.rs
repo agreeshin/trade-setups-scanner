@@ -944,8 +944,11 @@ mod evaluation_tests {
         let market = Router::new()
             .route("/v1/instruments", get(move || async move {
                 let mut tx = probe.begin().await.unwrap();
-                assert!(sqlx::query_scalar::<_,bool>("select pg_try_advisory_xact_lock(72423412) and pg_try_advisory_xact_lock(72423411)")
-                    .fetch_one(&mut *tx).await.unwrap());
+                // Allow a concurrent queue poll, but not a lock held across this HTTP request.
+                sqlx::query("set local lock_timeout='1s'").execute(&mut *tx).await.unwrap();
+                for lock in [72423412_i64,72423411] {
+                    sqlx::query("select pg_advisory_xact_lock($1)").bind(lock).execute(&mut *tx).await.unwrap();
+                }
                 tx.rollback().await.unwrap();
                 catalogs[0].fetch_add(1,SeqCst);
                 let mut rows = catalog();
@@ -959,7 +962,7 @@ mod evaluation_tests {
                 pages[3].fetch_add(1,SeqCst);
                 assert_eq!((q["fromUnix"],q["toUnix"]),(60,600));
                 let candles: Vec<_> = (60..600).step_by(60).filter(|at| *at != 360).map(|at| json!({
-                    "instrumentId":42,"openTimeUnix":at,"open":"1","high":"1","low":"1","close":"1",
+                    "instrumentId":q["instrumentId"],"openTimeUnix":at,"open":"1","high":"1","low":"1","close":"1",
                     "volume":"1","quoteTurnover":"1"})).collect();
                 Json(json!({"candles":candles,"nextCursorUnix":null}))
             }))
@@ -1134,7 +1137,7 @@ mod evaluation_tests {
                 let start = calls();
                 let response = post_json(path,&frozen,true,200).await;
                 assert_eq!(response["request"],frozen);
-                assert_eq!(response["canRun"],false);
+                assert_eq!(response["canRun"],statuses.iter().all(|s| matches!(*s,"ready"|"cached")));
                 let results = response["results"].as_array().unwrap();
                 assert_eq!(results.len(),symbols.len());
                 for ((item,symbol),status) in results.iter().zip(&symbols).zip(statuses) {
@@ -1147,7 +1150,7 @@ mod evaluation_tests {
                     }
                     if status=="ready" { assert_eq!(item["coverage"]["instrumentId"],if *symbol=="DEF" {43} else {46}); }
                 }
-                post_json("/v1/replay-runs",&response["request"],true,400).await;
+                post_json("/v1/replay-runs",&response["request"],false,401).await;
                 assert_eq!(calls(),std::array::from_fn(|i| start[i]+delta[i]));
                 eprintln!("{id} {symbols:?} market={delta:?}");
             }
@@ -1255,6 +1258,74 @@ mod evaluation_tests {
             assert_eq!(calls(),before);
             setups_db::admission::cancel_replay_run(&writer,latest["id"].as_i64().unwrap()).await.unwrap();
             eprintln!("{id} hit={} rejected=9/8 expanded={queued} completed={} new_hit={}",hit["id"],accepted["id"],latest["id"]);
+        }
+        let public = replay_router(Arc::new(ReplayState { pool:writer.clone(),auth:Arc::new(crate::SessionAuth::new(&["fixture".into()])),
+            market_url:url.clone(),market_key:"fixture".into(),limits:Default::default() }));
+        let create = async |body: &Value, status: u16| {
+            let req = Request::post("/v1/replay-runs").header("content-type","application/json").header("x-api-key","fixture")
+                .body(Body::from(body.to_string())).unwrap();
+            let res = public.clone().oneshot(req).await.unwrap();
+            let code = res.status();
+            let value: Value = serde_json::from_slice(&to_bytes(res.into_body(),65536).await.unwrap()).unwrap();
+            assert_eq!(code,status,"{value}");
+            value
+        };
+        for (_, (id,params,_)) in &sides {
+            first.store(60,SeqCst);
+            let mut body = json!({"algorithmId":id,"algorithmVersion":"1","async":true,"params":params,
+                "fromUnix":300,"toUnix":600,"instruments":[instrument,instrument]});
+            let before = count().await;
+            let parents = async || sqlx::query_scalar::<_,i64>("select count(*) from replay_batches").fetch_one(&writer).await.unwrap();
+            let n = parents().await;
+            create(&body,400).await;
+            body["instruments"][1]["symbol"] = json!("DEF");
+            for field in ["exchange","category"] {
+                let mut bad = body.clone();
+                bad["instruments"][1][field] = json!("other");
+                assert_eq!(post_json(path,&bad,true,200).await["canRun"],false);
+                create(&bad,400).await;
+            }
+            let mut bad = body.clone();
+            bad["instruments"][1]["symbol"] = json!("UNKNOWN");
+            create(&bad,409).await;
+            let preview = post_json(path,&body,true,200).await;
+            assert_eq!(preview["canRun"],true);
+            assert_eq!(preview["request"],body);
+            assert_eq!(preview["results"][0]["status"],"cached");
+            assert_eq!(preview["results"][1]["status"],"ready");
+            post_json("/v1/replay-runs",&preview["request"],false,401).await;
+            assert_eq!(submit(ReplayAdmissionLimits {max_work_minutes:8,..Default::default()},&body,429).await["requested"],9);
+            assert_eq!(count().await,before);
+            assert_eq!(parents().await,n);
+            // Startup recovery retires queued work from a previous process.
+            let jobs = setups_worker::start_replay_jobs_with_routes(writer.clone(),url.clone(),"fixture".into(),1,
+                std::time::Duration::from_millis(250),None,Some(crate::replay::directional_replay_executor(&config,Default::default())))
+                .await.unwrap();
+            let pages = calls()[3];
+            let accepted = create(&preview["request"],202).await;
+            let runs = accepted["runs"].as_array().unwrap();
+            assert_eq!(runs.len(),2);
+            assert_eq!(parents().await,n+1);
+            tokio::time::timeout(std::time::Duration::from_secs(10),async {
+                for (i,run) in runs.iter().enumerate() {
+                    assert_eq!(run["symbol"],body["instruments"][i]["symbol"]);
+                    assert_eq!(run["params"],*params);
+                    assert_eq!(run["cacheHit"],i==0);
+                    let child = run["id"].as_i64().unwrap();
+                    while sqlx::query_scalar::<_,bool>("select status in ('queued','running') from replay_runs where id=$1")
+                        .bind(child as i32).fetch_one(&writer).await.unwrap() {
+                        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                    }
+                    let page = result(child,&body,i==0).await;
+                    assert_eq!(page["total"],if i==0 {1} else {0});
+                    assert_eq!(page["run"]["symbol"],run["symbol"]);
+                }
+            }).await.unwrap();
+            jobs.stop().await;
+            assert_eq!(calls()[3],pages+1);
+            eprintln!("{id} HTTP 202 mixed ABC/DEF done pages=1 rejected inserts=0");
+            sqlx::query("delete from replay_cache where quality_source_run_id=$1")
+                .bind(runs[1]["id"].as_i64().unwrap() as i32).execute(&writer).await.unwrap();
         }
         let confirm = async |limits: ReplayAdmissionLimits, frozen: &Value| {
             let state = ReplayState { pool: writer.clone(), auth: Arc::new(crate::SessionAuth::new(&["fixture".into()])),
