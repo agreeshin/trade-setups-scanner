@@ -236,7 +236,9 @@ pub async fn reserve(pool:&PgPool,job:&Job,identity:&Value,desired_encoded:usize
 }
 async fn reserve_for(pool:&PgPool,job:&Job,identity:&Value,desired_encoded:usize,limits:&Limits,resistance:bool)->Result<usize,DbError> {
     if !limits.validate() || serde_json::to_vec(identity).map_err(crate::json_error)?.len()>4096 {return Err(invalid("identity/storage limits"));}
-    let mut tx=pool.begin().await?;fence(&mut tx,job).await?;
+    let mut tx=pool.begin().await?;let status=fence(&mut tx,job).await?;
+    let triangle=identity["codec"]==triangles::CODEC;
+    if triangle && status=="cancel_requested" {return Err(invalid("manual_snapshot_cancelled"));}
     sqlx::query("select pg_advisory_xact_lock(72423412)").execute(&mut *tx).await?;
     if let Some(row)=sqlx::query("select identity,snapshot_manifest,reserved_bytes from manual_runtime_artifacts where study_id=$1 for update").bind(job.study.id).fetch_optional(&mut *tx).await? {
         if row.get::<Value,_>("identity")!=*identity {return Err(invalid("identity incompatible"));}
@@ -247,6 +249,9 @@ async fn reserve_for(pool:&PgPool,job:&Job,identity:&Value,desired_encoded:usize
                 manifest.validate(usize::try_from(cap).map_err(|_|invalid("negative snapshot reservation"))?)?;
             }
             tx.commit().await?;return Ok(cap as usize);
+        }
+        if triangle {
+            triangles::check_unsealed(&mut tx,job,desired_encoded,limits).await?;
         }
         sqlx::query("delete from manual_runtime_artifacts where study_id=$1").bind(job.study.id).execute(&mut *tx).await?;
     }

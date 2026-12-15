@@ -2,6 +2,28 @@ use super::*;
 
 pub const CODEC: &str = "triangles@1/precise-1m-cbor-2";
 
+// reserve holds the study fence and artifact lock. Only discard an intact
+// staging prefix from a prior claim, never a damaged seal or a Play input.
+pub(super) async fn check_unsealed(tx:&mut Transaction<'_,Postgres>,job:&Job,desired:usize,limits:&Limits)->Result<(),DbError> {
+    let valid:bool=sqlx::query_scalar("select exists(
+        select 1 from optimization_studies s join manual_runtime_artifacts a on a.study_id=s.id
+        where s.id=$1 and s.algorithm_id='triangles' and s.spec=$2 and s.manual_limits=$3
+          and s.manual_execution_reserved and s.manual_execution_epoch>1
+          and ((s.status='running' and s.manual_control_revision=1) or (s.status='pausing' and s.manual_control_revision=2))
+          and a.snapshot_manifest is null and a.observation_cutoff is null
+          and a.checkpoint is null and a.checkpoint_hash is null and a.checkpoint_sequence=0
+          and a.reserved_bytes>$4 and a.reserved_bytes<=$5 and a.snapshot_bytes<=a.reserved_bytes-$4
+          and (select count(*) from manual_frozen_chunks where study_id=s.id)=(a.snapshot_bytes+$6-1)/$6
+          and not exists(select 1 from manual_frozen_chunks c where c.study_id=s.id and
+              (octet_length(c.payload)<>least($6,a.snapshot_bytes-c.chunk_index*$6)
+               or c.checksum<>encode(sha256(c.payload),'hex'))))")
+        .bind(job.study.id).bind(&job.study.spec).bind(&job.limits).bind(limits.headroom())
+        .bind((desired.min(limits.max_runtime_bytes as usize) as i64).saturating_add(limits.headroom()).min(limits.max_runtime_bytes))
+        .bind(CHUNK_BYTES as i64).fetch_one(&mut **tx).await?;
+    if !valid {return Err(invalid("invalid triangle staging prefix"));}
+    Ok(())
+}
+
 pub struct Pin {
     pub identity: Value,
     pub manifest: SnapshotManifest,

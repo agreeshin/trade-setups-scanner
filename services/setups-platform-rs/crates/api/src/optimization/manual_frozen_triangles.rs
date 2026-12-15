@@ -6,7 +6,7 @@ use tokio_util::sync::CancellationToken;
 
 pub(crate) type Input = (Vec<ExactSnapshot>, InstrumentsResponse);
 
-fn identity(job:&Job, spec:&core::StudyRequest, cutoff:i64, max_decoded:usize, limits:&Limits)->Result<Value,JobError>{
+pub(crate) fn identity(job:&Job, spec:&core::StudyRequest, cutoff:i64, max_decoded:usize, limits:&Limits)->Result<Value,JobError>{
     if !limits.validate() || max_decoded==0 || cutoff%60!=0 || serde_json::from_value::<core::StudyRequest>(job.study.spec.clone()).map_err(error)? != *spec {
         return Err(error("incompatible triangle study/limits"));
     }

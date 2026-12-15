@@ -4,6 +4,14 @@ use crate::{FrozenInputCodecLimits, FrozenInputDigest, StudyError};
 use serde::{Serialize, de::DeserializeOwned};
 use std::io::{Cursor, Read, Write};
 
+pub fn acquisition_cutoff(spec: &crate::StudyRequest, closed: i64) -> Result<i64, StudyError> {
+    let bounds = crate::validation::input_bounds_with_warmup(spec, 0)?;
+    if bounds.detector_to_unix > closed {
+        return Err(StudyError::InvalidRequest("Invalid triangle input bounds".into()));
+    }
+    Ok(bounds.candles_to_unix.min(closed))
+}
+
 pub fn request_hash(spec: &crate::StudyRequest) -> Result<[u8; 32], StudyError> {
     use setups_domain::triangles::{TRIANGLES_IDENTITY, TrianglesParams};
     use sha2::{Digest, Sha256};

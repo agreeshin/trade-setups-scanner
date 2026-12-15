@@ -309,7 +309,8 @@ async fn frozen_triangles(pool:&PgPool,job:&Job,spec:&StudyRequest,config:&Optim
         return Ok(Exit::Completed(empty_outcome(latest,TerminationReason::Cancelled),None));
     }
     // The full input cutoff need not equal the last observed outcome minute.
-    let cutoff=if let Some(state)=state {
+    let cutoff=if state.as_ref().is_some_and(|a|a.manifest.is_some()) {
+        let state=state.unwrap();
         state.identity["cutoff"].as_i64().ok_or_else(||JobError::new("manual_frozen_input","Missing triangle cutoff"))?
     } else {
         // A Play claim has already committed an input and a checkpoint.
@@ -317,7 +318,6 @@ async fn frozen_triangles(pool:&PgPool,job:&Job,spec:&StudyRequest,config:&Optim
             return Err(JobError::new("manual_frozen_input","Missing saved triangle input after Play"));
         }
         let (url,key)=source.ok_or_else(||JobError::new("manual_frozen_input","Missing triangle source"))?;
-        core::triangle_input_codec::request_hash(spec).map_err(engine)?;
         if spec.instruments.len()>config.max_instruments || !config.manual.validate() {
             return Err(JobError::new("resource_limit","Triangle scope or storage limit"));
         }
@@ -325,13 +325,11 @@ async fn frozen_triangles(pool:&PgPool,job:&Job,spec:&StudyRequest,config:&Optim
             .bind(job.study.id).bind(&job.study.owner_id).bind(job.epoch).bind(&job.study.spec).bind(&job.limits)
             .fetch_one(pool).await.map_err(setups_db::DbError::from).map_err(database)?;
         let closed=start.timestamp().div_euclid(60)*60;
-        let invalid=||JobError::new("invalid_request","Invalid triangle input bounds");
-        let shift=spec.analytics_search.get("timeShiftMinutes").into_iter().flatten()
-            .try_fold(spec.analytics_params.time_shift_minutes,|n,v|v.as_i64().map(|m|m.max(n))).ok_or_else(invalid)?;
-        let through=spec.to_unix-60;
-        if through>closed {return Err(invalid());}
-        let cutoff=shift.checked_add(spec.horizon_minutes).and_then(|n|n.checked_mul(60))
-            .and_then(|n|through.checked_add(n)).ok_or_else(invalid)?.min(closed);
+        let cutoff=core::triangle_input_codec::acquisition_cutoff(spec,closed).map_err(engine)?;
+        let expected=super::manual_frozen::triangles::identity(job,spec,cutoff,config.max_snapshot_bytes,&config.manual)?;
+        if state.is_some_and(|a|job.epoch<=1 || a.identity!=expected || a.checkpoint.is_some() || a.observation_cutoff.is_some()) {
+            return Err(JobError::new("manual_frozen_input","Incompatible unfinished triangle input"));
+        }
         let deadline=tokio::time::Instant::now()+remaining_budget(spec.max_seconds,job.elapsed_ms());
         let input={
             let acquiring=snapshot::exact::acquire_scope(spec,cutoff,url,key,config.max_snapshot_bytes,stop);

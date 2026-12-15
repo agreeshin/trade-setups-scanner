@@ -436,16 +436,27 @@ mod evaluation_tests {
     #[test]
     #[ignore = "requires disposable resistance-manifest Unix-socket TEST_DATABASE_URL"]
     fn triangle_checkpoint_pg_acquire_then_offline_play() {
-        acquire_then_play(false);
+        acquire_then_play(Acquisition::Fresh);
     }
 
     #[test]
     #[ignore = "requires disposable resistance-manifest Unix-socket TEST_DATABASE_URL"]
     fn triangle_checkpoint_pg_missing_play_input() {
-        acquire_then_play(true);
+        acquire_then_play(Acquisition::Missing);
     }
 
-    fn acquire_then_play(missing:bool) {
+    #[test]
+    #[ignore = "requires disposable resistance-manifest Unix-socket TEST_DATABASE_URL"]
+    fn triangle_checkpoint_pg_preseal_reclaim() { acquire_then_play(Acquisition::Interrupted); }
+
+    #[test]
+    #[ignore = "requires disposable resistance-manifest Unix-socket TEST_DATABASE_URL"]
+    fn triangle_checkpoint_pg_preseal_mismatch() { acquire_then_play(Acquisition::Mismatch); }
+
+    #[derive(Clone,Copy)]
+    enum Acquisition { Fresh, Missing, Interrupted, Mismatch }
+
+    fn acquire_then_play(mode:Acquisition) {
         tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(isolated_pg::isolated(move |pool|async move {
             use crate::optimization::{manual_runtime,manual_frozen::triangles as storage};
             use setups_db::optimization::manual as db;
@@ -459,6 +470,7 @@ mod evaluation_tests {
             spec.max_seconds=60;
             spec.min_closed_per_cell=2;
             spec.analytics_search=serde_json::from_value(json!({"timeShiftMinutes":[0,1]})).unwrap();
+            if matches!(mode,Acquisition::Interrupted|Acquisition::Mismatch) {spec.horizon_minutes=3;}
             let config=crate::config::OptimizationConfig{batch_size:2,max_snapshot_bytes:8<<20,..Default::default()};
             let fallback=crate::config::OptimizationConfig{max_snapshot_bytes:1,..Default::default()};
             db::create(&pool,"admin","triangles",&json!(spec),&json!({}),None,&config.manual).await.unwrap();
@@ -466,6 +478,9 @@ mod evaluation_tests {
             let id=job.study.id;
             let rev=job.study.manual_control.as_ref().unwrap().revision;
             assert!(db::artifact(&pool,&job,&config.manual).await.unwrap().is_none());
+            let interrupted=matches!(mode,Acquisition::Interrupted|Acquisition::Mismatch);
+            let first_read=std::sync::Arc::new(std::sync::atomic::AtomicBool::new(interrupted));
+            let reading=first_read.clone();
             let connection=pool.clone();
             let app=Router::new()
                 .route("/v1/instruments",get(||async {Json(catalog())}))
@@ -478,10 +493,11 @@ mod evaluation_tests {
                 }))
                 .route("/v1/candles",get(move|Query(query):Query<std::collections::HashMap<String,i64>>| {
                     let connection=connection.clone();
+                    let reading=reading.clone();
                     async move {
                         let source=query["instrumentId"];
                         assert_eq!(query["toUnix"],900);
-                        if source==42 {
+                        if source==42 && !reading.load(std::sync::atomic::Ordering::SeqCst) {
                             assert!(matches!(db::control(&connection,"admin",id,rev,false).await.unwrap(),db::Control::Changed(_)));
                         }
                         let rows:Vec<_>=fixture().0.rows.into_iter().filter(|(at,_)|*at<900).map(|(at,r)|json!({
@@ -496,10 +512,40 @@ mod evaluation_tests {
             let server=tokio::spawn(async move {axum::serve(listener,app).await.unwrap()});
             let stop=CancellationToken::new();
             let available=std::sync::atomic::AtomicBool::new(true);
+            let job=if interrupted {
+                sqlx::query("update optimization_studies set execution_started_at=to_timestamp(939), manual_spent_ms=1200 where id=$1").bind(id).execute(&pool).await.unwrap();
+                let input=acquire_scope(&spec,900,&url,"fixture",config.max_snapshot_bytes,&stop).await.unwrap();
+                sqlx::raw_sql("create function interrupt_seal() returns trigger language plpgsql as $$begin raise exception 'test preseal interruption'; end$$; create trigger before_seal before update of snapshot_manifest on manual_runtime_artifacts for each row execute function interrupt_seal()")
+                    .execute(&pool).await.unwrap();
+                let err=storage::persist(&pool,&job,std::sync::Arc::new(input),&spec,config.max_snapshot_bytes,&config.manual,&stop).await.unwrap_err();
+                assert!(err.message.contains("test preseal interruption"),"{}",err.message);
+                sqlx::query("drop trigger before_seal on manual_runtime_artifacts").execute(&pool).await.unwrap();
+                let identity:Value=sqlx::query_scalar("select identity from manual_runtime_artifacts where study_id=$1 and snapshot_bytes>0 and snapshot_manifest is null and checkpoint is null").bind(id).fetch_one(&pool).await.unwrap();
+                assert_eq!(db::recover(&pool).await.unwrap(),1);
+                let next=db::claim(&pool,Some(&json!(fallback))).await.unwrap().unwrap();
+                assert!(next.study.id==id && next.epoch>job.epoch && next.spent_ms>=1200);
+                let stale=db::triangles::write(&pool,&job,&identity,1,b"stale",&config.manual).await.unwrap_err();
+                assert!(stale.to_string().contains("epoch lost"));
+                if matches!(mode,Acquisition::Mismatch) {
+                    sqlx::query("update manual_frozen_chunks set checksum=repeat('0',64) where study_id=$1").bind(id).execute(&pool).await.unwrap();
+                    let bad=db::reserve(&pool,&next,&identity,config.max_snapshot_bytes*3,&config.manual).await.unwrap_err();
+                    assert!(bad.to_string().contains("invalid triangle staging prefix"),"{bad}");
+                    assert_eq!(sqlx::query_scalar::<_,i64>("select count(*) from manual_frozen_chunks where study_id=$1").bind(id).fetch_one(&pool).await.unwrap(),1);
+                    sqlx::query("update manual_frozen_chunks set checksum=encode(sha256(payload),'hex') where study_id=$1").bind(id).execute(&pool).await.unwrap();
+                    sqlx::query("update manual_runtime_artifacts set identity=jsonb_set(identity,'{cutoff}','960') where study_id=$1").bind(id).execute(&pool).await.unwrap();
+                }
+                first_read.store(false,std::sync::atomic::Ordering::SeqCst);
+                next
+            } else {job};
             manual_runtime::execute(&pool,job.clone(),&url,"fixture",&fallback,&stop,&available).await;
             server.abort();
             assert!(server.await.unwrap_err().is_cancelled());
             let (status,error):(String,Option<Value>)=sqlx::query_as("select status,error from optimization_studies where id=$1 and not manual_execution_reserved").bind(id).fetch_one(&pool).await.unwrap();
+            if matches!(mode,Acquisition::Mismatch) {
+                assert_eq!(status,"failed");
+                assert_eq!(error.unwrap()["code"],"manual_frozen_input");
+                return;
+            }
             assert_eq!(status,"paused","{error:?}");
             let artifact=db::artifact(&pool,&job,&config.manual).await.unwrap().unwrap();
             assert_eq!(artifact.identity["cutoff"],900);
@@ -511,7 +557,7 @@ mod evaluation_tests {
             let (rows,_)=storage::load(&pool,&next,&spec,900,config.max_snapshot_bytes,&config.manual,&stop).await.unwrap();
             assert_eq!(rows.len(),2);
             for row in rows {assert_eq!(row.rows,sample.rows[..15]);}
-            if missing {
+            if matches!(mode,Acquisition::Missing) {
                 sqlx::query("delete from manual_runtime_artifacts where study_id=$1").bind(id).execute(&pool).await.unwrap();
                 manual_runtime::execute(&pool,next,"","",&fallback,&stop,&available).await;
                 let code:String=sqlx::query_scalar("select error->>'code' from optimization_studies where id=$1 and status='failed'").bind(id).fetch_one(&pool).await.unwrap();
