@@ -391,6 +391,81 @@ mod evaluation_tests {
 
     #[test]
     #[ignore = "requires disposable resistance-manifest Unix-socket TEST_DATABASE_URL"]
+    fn triangle_checkpoint_pg_handoff() {
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(isolated_pg::isolated(|pool|async move {
+            use crate::optimization::manual_frozen::triangles as storage;
+            use setups_db::optimization::manual as db;
+            use setups_optimizer::{ManualSearchControl,ManualSearchExit,CheckpointAction};
+            let (a,mut spec)=fixture();
+            let (mut b,_)=fixture();
+            b.instrument_id=43;
+            let mut second=spec.instruments[0].clone();
+            second.symbol="DEF".into();
+            spec.instruments.push(second);
+            spec.max_trials=12;
+            spec.max_seconds=60;
+            spec.min_closed_per_cell=2;
+            spec.algorithm_search=serde_json::from_value(json!({"signalMode":["recognition","breakout","retest"],"timeframes":[["2m","1m"],["1m","2m"]]})).unwrap();
+            spec.analytics_search=serde_json::from_value(json!({"timeShiftMinutes":[0,1]})).unwrap();
+            let input=std::sync::Arc::new((vec![b,a],catalog()));
+            let compute=StudyLimits{batch_size:2,max_snapshot_bytes:8<<20,..Default::default()};
+            let limits=db::Limits::default();
+            let stop=CancellationToken::new();
+            db::create(&pool,"admin","triangles",&json!(spec),&json!({}),None,&limits).await.unwrap();
+            let job=db::claim(&pool,Some(&json!({"fixture":1}))).await.unwrap().unwrap();
+            let id=job.study.id;
+            let manifest=storage::persist(&pool,&job,input.clone(),&spec,compute.max_snapshot_bytes,&limits,&stop).await.unwrap();
+            let runtime=tokio::runtime::Handle::current();
+            let connection=pool.clone();
+            let rev=job.study.manual_control.as_ref().unwrap().revision;
+            let first=storage::search_claimed(&pool,&job,960,&compute,&limits,&stop,move|update| {
+                if update.progress.evaluated_candidates==1 {
+                    assert!(matches!(runtime.block_on(db::control(&connection,"admin",id,rev,false)).unwrap(),db::Control::Changed(_)));
+                }
+            }).await.unwrap().unwrap();
+            let ManualSearchExit::Suspended(info)=first else {panic!("missing pause")};
+            assert_eq!((info.sequence,info.progress.evaluated_candidates),(1,2));
+            assert!(info.progress.best_score.is_some());
+            let artifact=db::artifact(&pool,&job,&limits).await.unwrap().unwrap();
+            let pin=db::triangles::Pin{identity:artifact.identity,manifest,observed:artifact.observation_cutoff.unwrap()};
+            let (seq,bytes)=pin.restore(&pool,&job,&limits).await.unwrap().unwrap();
+            assert_eq!(seq,1);
+            assert_eq!(pin.save(&pool,&job,seq,&bytes,&limits).await.unwrap(),"pausing");
+            assert!(pin.save(&pool,&job,seq+2,&bytes,&limits).await.is_err());
+            assert!(pin.save(&pool,&job,seq,b"conflict",&limits).await.is_err());
+            assert!(db::pause_ack(&pool,&job,&json!(info.progress),&json!([])).await.unwrap());
+            assert!(matches!(db::control(&pool,"admin",id,rev+1,true).await.unwrap(),db::Control::Changed(_)));
+            let next=db::claim(&pool,None).await.unwrap().unwrap();
+            assert_eq!(next.study.id,id);
+            assert!(next.epoch>job.epoch && next.spent_ms>0);
+            assert!(pin.restore(&pool,&job,&limits).await.is_err());
+            assert!(pin.save(&pool,&job,seq,&bytes,&limits).await.is_err());
+            let bad=StudyLimits{batch_size:1,..compute.clone()};
+            assert!(storage::search_claimed(&pool,&next,960,&bad,&limits,&stop,|_|panic!()).await.is_err());
+            let mut counters=Vec::new();
+            let resumed=storage::search_claimed(&pool,&next,960,&compute,&limits,&stop,move|update| {
+                if counters.is_empty(){assert_eq!(update.progress.evaluated_candidates,2);}
+                counters.push(update.progress.evaluated_candidates);
+            }).await.unwrap().unwrap();
+            let ManualSearchExit::Completed{outcome,original_archive:Some(archive)}=resumed else {panic!("missing restored Original")};
+            assert!(outcome.progress.elapsed_seconds>=next.spent_ms as f64/1000.);
+            assert_eq!(pin.restore(&pool,&next,&limits).await.unwrap().unwrap().0,6);
+            let cancel=CancelToken::new();let pause=CancelToken::new();
+            let control=ManualSearchControl{cancel:&cancel,pause:&pause,remaining_budget:std::time::Duration::from_secs(60),resume_checkpoint:None,max_checkpoint_bytes:limits.max_checkpoint_bytes as usize};
+            let full=ExactSnapshot::search_triangles_resumable(&input.0,&input.1,&spec,&compute,control,|_|{},|_,_|Ok(CheckpointAction::Continue)).unwrap().unwrap();
+            let ManualSearchExit::Completed{outcome:mut reference,original_archive}=full else {panic!("unexpected pause")};
+            reference.progress.elapsed_seconds=outcome.progress.elapsed_seconds;
+            assert_eq!(outcome,reference);
+            assert_eq!(original_archive,Some(archive));
+            sqlx::query("update manual_runtime_artifacts set checkpoint_sequence=9 where study_id=$1").bind(id).execute(&pool).await.unwrap();
+            assert!(storage::search_claimed(&pool,&next,960,&compute,&limits,&stop,|_|panic!()).await.is_err());
+            sqlx::query("update manual_runtime_artifacts set checkpoint_sequence=6,checkpoint=set_byte(checkpoint,0,0) where study_id=$1").bind(id).execute(&pool).await.unwrap();
+            assert!(pin.restore(&pool,&next,&limits).await.is_err());
+        }));
+    }
+
+    #[test]
+    #[ignore = "requires disposable resistance-manifest Unix-socket TEST_DATABASE_URL"]
     fn triangle_frozen_pg_roundtrip() {
         tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(isolated_pg::isolated(|pool|async move {
             use crate::optimization::manual_frozen::triangles as storage;

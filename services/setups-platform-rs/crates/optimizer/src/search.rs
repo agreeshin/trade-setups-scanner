@@ -1728,6 +1728,16 @@ fn manual_kind(parameters: SearchParameters<'_>) -> &'static str {
     if matches!(parameters, SearchParameters::Triangles) { "manual/triangles@1/exact-v2/original-v1" } else { "manual" }
 }
 
+/// Compare the storage cursor before run_engine restores and validates the full state.
+pub fn triangle_checkpoint_sequence(bytes: &[u8]) -> Result<u64, StudyError> {
+    #[derive(Deserialize)]
+    struct Envelope { state: Cursor }
+    #[derive(Deserialize)]
+    struct Cursor { sequence: u64 }
+    let envelope: Envelope = ciborium::de::from_reader(bytes).map_err(checkpoint_error)?;
+    Ok(envelope.state.sequence)
+}
+
 #[cfg(feature = "replay-test-support")]
 pub fn triangle_checkpoint_frontier(bytes: &[u8]) -> Result<[u8;32], StudyError> {
     use sha2::{Digest,Sha256};

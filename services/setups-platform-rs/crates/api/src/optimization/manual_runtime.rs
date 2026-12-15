@@ -71,7 +71,7 @@ async fn wait_for_storage_retry(stop: &CancellationToken) -> bool {
     }
 }
 
-fn remaining_budget(max_seconds: u64, elapsed_ms: i64) -> Duration {
+pub(super) fn remaining_budget(max_seconds: u64, elapsed_ms: i64) -> Duration {
     Duration::from_millis(max_seconds.saturating_mul(1000).saturating_sub(elapsed_ms.max(0) as u64))
 }
 

@@ -322,12 +322,28 @@ async fn read_chunk_manifest<M:StoredManifest>(pool:&PgPool,job:&Job,identity:Op
     tx.commit().await?;Ok(bytes)
 }
 pub async fn checkpoint(pool:&PgPool,job:&Job,sequence:u64,bytes:&[u8],limits:&Limits)->Result<String,DbError> {
+    checkpoint_for(pool,job,sequence,bytes,limits,None).await
+}
+async fn checkpoint_for(pool:&PgPool,job:&Job,sequence:u64,bytes:&[u8],limits:&Limits,pin:Option<&triangles::Pin>)->Result<String,DbError> {
     if bytes.is_empty() || bytes.len()>limits.max_checkpoint_bytes as usize || sequence>i64::MAX as u64 {return Err(invalid("checkpoint resource_limit"));}
     let mut tx=pool.begin().await?;let status=fence(&mut tx,job).await?;
-    let row=sqlx::query("select snapshot_manifest,checkpoint_sequence,checkpoint_hash from manual_runtime_artifacts where study_id=$1 for update").bind(job.study.id).fetch_one(&mut *tx).await?;
+    let row=sqlx::query("select identity,snapshot_manifest,observation_cutoff,checkpoint_sequence,checkpoint_hash,checkpoint is not null as present from manual_runtime_artifacts where study_id=$1 for update").bind(job.study.id).fetch_one(&mut *tx).await?;
     if row.get::<Option<Value>,_>("snapshot_manifest").is_none() {return Err(invalid("checkpoint before snapshot"));}
     let old:i64=row.get("checkpoint_sequence");let hash=checksum(bytes);
     let old_hash:Option<String>=row.get("checkpoint_hash");
+    if let Some(pin)=pin {
+        pin.verify(&mut tx,job,&row).await?;
+        if old_hash.is_some()!=row.get::<bool,_>("present") || old<0
+            || (old_hash.is_none() && (old!=0 || sequence!=0)) || sequence as i64>old.saturating_add(1) {
+            return Err(invalid("triangle checkpoint sequence conflict"));
+        }
+        if sequence as i64==old && old_hash.is_some() {
+            let same:bool=sqlx::query_scalar("select checkpoint=$2 from manual_runtime_artifacts where study_id=$1").bind(job.study.id).bind(bytes).fetch_one(&mut *tx).await?;
+            if !same {return Err(invalid("triangle checkpoint ACK payload conflict"));}
+        }
+    } else if row.get::<Value,_>("snapshot_manifest")["codec"]==triangles::CODEC {
+        return Err(invalid("triangle checkpoint requires sealed identity"));
+    }
     if (sequence as i64)<old || ((sequence as i64)==old && old_hash.as_ref().is_some_and(|old|*old!=hash)) {return Err(invalid("checkpoint sequence/hash conflict"));}
     if sequence as i64==old && old_hash.as_ref()==Some(&hash) {tx.commit().await?;return Ok(status);}
     sqlx::query("update manual_runtime_artifacts set checkpoint=$2,checkpoint_hash=$3,checkpoint_sequence=$4 where study_id=$1").bind(job.study.id).bind(bytes).bind(hash).bind(sequence as i64).execute(&mut *tx).await?;

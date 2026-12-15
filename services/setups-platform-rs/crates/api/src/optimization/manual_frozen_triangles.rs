@@ -52,6 +52,10 @@ pub(crate) async fn persist(pool:&PgPool,job:&Job,input:Arc<Input>,spec:&core::S
 }
 
 pub(crate) async fn load(pool:&PgPool,job:&Job,spec:&core::StudyRequest,cutoff:i64,max_decoded:usize,limits:&Limits,stop:&CancellationToken)->Result<Input,JobError>{
+    Ok(load_pinned(pool,job,spec,cutoff,max_decoded,limits,stop).await?.0)
+}
+
+async fn load_pinned(pool:&PgPool,job:&Job,spec:&core::StudyRequest,cutoff:i64,max_decoded:usize,limits:&Limits,stop:&CancellationToken)->Result<(Input,store::Pin),JobError>{
     let id=identity(job,spec,cutoff,max_decoded,limits)?;
     store::check_job(pool,job).await.map_err(database)?;
     let (manifest,observed)=store::manifest(pool,job,&id,max_decoded.saturating_mul(3),limits).await.map_err(database)?;
@@ -67,5 +71,36 @@ pub(crate) async fn load(pool:&PgPool,job:&Job,spec:&core::StudyRequest,cutoff:i
     }).await?;
     if actual!=observed || input.0.iter().any(|s|s.cutoff!=cutoff) || hash!=manifest.snapshot_hash || captured_at!=manifest.captured_at {return Err(error("triangle manifest provenance mismatch"));}
     store::check_job(pool,job).await.map_err(database)?;
-    Ok(input)
+    Ok((input,store::Pin{identity:id,manifest,observed}))
+}
+
+/// Internal claimed-job bridge. The caller owns pause_ack and terminal publication.
+pub(crate) async fn search_claimed(pool:&PgPool,job:&Job,cutoff:i64,compute:&core::StudyLimits,
+    limits:&Limits,stop:&CancellationToken,progress:impl FnMut(core::StudyUpdate)+Send+'static,
+)->Result<Option<core::ManualSearchExit>,JobError>{
+    let spec:core::StudyRequest=serde_json::from_value(job.study.spec.clone()).map_err(error)?;
+    let (input,pin)=load_pinned(pool,job,&spec,cutoff,compute.max_snapshot_bytes,limits,stop).await?;
+    let restored=pin.restore(pool,job,limits).await.map_err(database)?;
+    let (pool,job,compute,limits,stop)=(pool.clone(),job.clone(),compute.clone(),limits.clone(),stop.clone());
+    let runtime=tokio::runtime::Handle::current();
+    tokio::task::spawn_blocking(move|| {
+        if let Some((sequence,bytes))=&restored {
+            if core::triangle_checkpoint_sequence(bytes).map_err(error)? != *sequence {return Err(error("checkpoint sequence mismatch"));}
+        }
+        let cancel=core::CancelToken::new();
+        let pause=core::CancelToken::new();
+        let status=runtime.block_on(db::status(&pool,&job)).map_err(database)?;
+        if status=="cancel_requested" { cancel.cancel(); }
+        if status=="pausing" || stop.is_cancelled() { pause.cancel(); }
+        let control=core::ManualSearchControl{cancel:&cancel,pause:&pause,
+            remaining_budget:crate::optimization::manual_runtime::remaining_budget(spec.max_seconds,job.elapsed_ms()),
+            resume_checkpoint:restored.as_ref().map(|(_,bytes)|bytes.as_slice()),max_checkpoint_bytes:limits.max_checkpoint_bytes as usize};
+        ExactSnapshot::search_triangles_resumable(&input.0,&input.1,&spec,&compute,control,progress,|info,bytes| {
+            let status=runtime.block_on(pin.save(&pool,&job,info.sequence,bytes,&limits))
+                .map_err(|e|core::StudyError::Execution(format!("manual checkpoint not acknowledged: {e}")))?;
+            if status=="cancel_requested" {cancel.cancel();}
+            if status=="pausing" || stop.is_cancelled(){pause.cancel();}
+            Ok(if pause.is_cancelled(){core::CheckpointAction::Suspend}else{core::CheckpointAction::Continue})
+        }).map_err(error)
+    }).await.map_err(error)?
 }
