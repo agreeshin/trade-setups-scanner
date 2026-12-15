@@ -2,6 +2,8 @@
 mod checkpoint;
 mod continuous;
 mod evaluation;
+mod exact_minutes;
+pub use exact_minutes::{ExactOhlcv, SnapshotCandle, exact_minutes};
 mod frequency;
 mod input_codec;
 mod search;

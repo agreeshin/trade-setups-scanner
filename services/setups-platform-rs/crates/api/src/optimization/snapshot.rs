@@ -6,11 +6,11 @@ pub(crate) mod resistance;
 use super::JobError;
 use crate::config::OptimizationConfig;
 use futures::StreamExt;
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde::{Deserialize, de::DeserializeOwned};
 use setups_analytics::OhlcCandle;
 use setups_domain::DetectorBar;
 use setups_mdclient::InstrumentsResponse;
-use setups_optimizer::{ContinuousContext, InputBounds, InstrumentInput, StudyInput, StudyRequest};
+use setups_optimizer::{ContinuousContext, InputBounds, InstrumentInput, SnapshotCandle, StudyInput, StudyRequest};
 use sha2::{Digest, Sha256};
 use std::{mem::size_of, time::Duration};
 
@@ -29,19 +29,6 @@ fn required_cursor<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<i64>, D::Error> {
     Option::<i64>::deserialize(deserializer)
-}
-
-#[derive(Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct SnapshotCandle {
-    instrument_id: i64,
-    open_time_unix: i64,
-    open: String,
-    high: String,
-    low: String,
-    close: String,
-    volume: String,
-    quote_turnover: String,
 }
 
 #[derive(Clone, Copy)]
@@ -512,6 +499,17 @@ mod tests {
         assert!(error.message.contains("ошибка подключения"));
         assert!(error.message.contains("endpoint=/v1/candles"));
         assert!(!error.message.contains("must-not-be-exposed"));
+    }
+
+    #[test]
+    fn exact_minutes_preserve_snapshot_wire_hash_input() {
+        let raw = r#"{"instrumentId":7,"openTimeUnix":60,"open":"1.23","high":"2","low":"1","close":"1.45","volume":"0.00000001","quoteTurnover":"888"}"#;
+        let page: SnapshotPage = serde_json::from_str(&format!(r#"{{"candles":[{raw}],"nextCursorUnix":null}}"#)).unwrap();
+        let mut rows = setups_optimizer::exact_minutes(7, 0, 120, &page.candles).unwrap();
+        assert_eq!(rows.next().unwrap().unwrap(), (0, None));
+        let row = rows.next().unwrap().unwrap().1.unwrap();
+        assert_eq!((row.open.units(), row.close.units(), row.volume.units()), (123000000, 145000000, 1));
+        assert_eq!(serde_json::to_string(&page.candles[0]).unwrap(), raw);
     }
 
     #[test]
