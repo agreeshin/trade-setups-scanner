@@ -1,5 +1,5 @@
 use super::{CONTROL_BYTES, JobError, Reader, SnapshotBudget, TailReadToken, invalid};
-use setups_domain::triangles::{TRIANGLES_IDENTITY, TrianglesParams};
+use setups_domain::triangles::{DirectionalTrianglesParams, TRIANGLES_IDENTITY, TrianglesParams};
 use setups_mdclient::InstrumentsResponse;
 use setups_optimizer::{ExactOhlcv, TrianglePrefix, exact_minutes};
 use std::mem::size_of;
@@ -16,6 +16,14 @@ pub(crate) struct ExactSnapshot {
     pub cutoff: i64,
     pub token: TailReadToken,
     rows: Vec<(i64, ExactOhlcv)>,
+}
+
+#[derive(serde::Serialize)]
+#[serde(untagged)]
+enum TriangleReplay<'a> {
+    Legacy(&'a TrianglesParams),
+    Long(DirectionalTrianglesParams<true>),
+    Short(DirectionalTrianglesParams<false>),
 }
 
 impl ExactSnapshot {
@@ -177,7 +185,44 @@ impl ExactSnapshot {
         max_bytes: usize,
         stopped: impl FnMut() -> bool,
     ) -> Result<Option<Vec<serde_json::Value>>, setups_optimizer::StudyError> {
-        use setups_optimizer::{StudyError, replay_triangle_prefix};
+        self.replay_setups(TriangleReplay::Legacy(params), opens, max_setups, max_bytes, stopped)
+    }
+
+    pub(crate) fn directional_triangle_replay_setups(
+        &self,
+        identity: (&str, &str, setups_analytics::TradeDirection),
+        params: &serde_json::Value,
+        opens: std::ops::Range<i64>,
+        max_setups: usize,
+        max_bytes: usize,
+        stopped: impl FnMut() -> bool,
+    ) -> Result<Option<Vec<serde_json::Value>>, setups_optimizer::StudyError> {
+        use setups_analytics::TradeDirection::{Long, Short};
+        let (id, version, side) = identity;
+        let expected = match side {
+            Long => DirectionalTrianglesParams::<true>::IDENTITY,
+            Short => DirectionalTrianglesParams::<false>::IDENTITY,
+        };
+        let invalid = || setups_optimizer::StudyError::InvalidInput("invalid directional triangle replay binding".into());
+        if (id, version) != (expected.algorithm_id, expected.version) { return Err(invalid()); }
+        let replay = match side {
+            Long => TriangleReplay::Long(serde_json::from_value(params.clone()).map_err(|_| invalid())?),
+            Short => TriangleReplay::Short(serde_json::from_value(params.clone()).map_err(|_| invalid())?),
+        };
+        if serde_json::json!(replay) != *params { return Err(invalid()); }
+        self.replay_setups(replay, opens, max_setups, max_bytes, stopped)
+    }
+
+    fn replay_setups(
+        &self, replay: TriangleReplay<'_>, opens: std::ops::Range<i64>,
+        max_setups: usize, max_bytes: usize, stopped: impl FnMut() -> bool,
+    ) -> Result<Option<Vec<serde_json::Value>>, setups_optimizer::StudyError> {
+        use setups_optimizer::{StudyError, replay_triangle_prefix, replay_directional_triangle_prefix};
+        let identity = match replay {
+            TriangleReplay::Legacy(_) => TRIANGLES_IDENTITY,
+            TriangleReplay::Long(_) => DirectionalTrianglesParams::<true>::IDENTITY,
+            TriangleReplay::Short(_) => DirectionalTrianglesParams::<false>::IDENTITY,
+        };
 
         // Replay runs select minute opens, whereas the detector selects signal closes.
         let close = |at: i64| at.checked_add(60).filter(|_| at >= 0)
@@ -195,31 +240,41 @@ impl ExactSnapshot {
         let mut bytes = 2usize; // []
         check_bytes(bytes)?;
         let mut setups = Vec::new();
-        let complete = replay_triangle_prefix(&prefix, params, closes, stopped, |signal| {
-            if setups.len() >= max_setups {
-                return Err(StudyError::ResourceLimit {
-                    resource: "triangle_replay_setups".into(), limit: max_setups, requested: setups.len() + 1,
-                });
-            }
-            let setup = serde_json::json!({
-                "algorithmId": TRIANGLES_IDENTITY.algorithm_id,
-                "algorithmVersion": TRIANGLES_IDENTITY.version,
-                "params": params,
-                "openTimeUnix": signal.open_time_unix,
-                "closeTimeUnix": signal.close_time_unix,
-                "closePrice": signal.close_price.to_string(),
-                "details": {
-                    "direction": signal.direction,
-                    "signalMode": signal.signal_mode,
-                    "figure": signal.figure,
-                },
-            });
-            let len = serde_json::to_vec(&setup).map_err(|e| StudyError::Execution(e.to_string()))?.len();
-            bytes = bytes.saturating_add(usize::from(!setups.is_empty())).saturating_add(len);
-            check_bytes(bytes)?;
-            setups.push(setup);
-            Ok(())
-        })?;
+        // Let each optimizer entry point infer its detector callback type.
+        macro_rules! collect {
+            ($run:ident, $params:expr) => {
+                $run(&prefix, $params, closes, stopped, |signal| {
+                    if setups.len() >= max_setups {
+                        return Err(StudyError::ResourceLimit {
+                            resource: "triangle_replay_setups".into(), limit: max_setups, requested: setups.len() + 1,
+                        });
+                    }
+                    let setup = serde_json::json!({
+                        "algorithmId": identity.algorithm_id,
+                        "algorithmVersion": identity.version,
+                        "params": replay,
+                        "openTimeUnix": signal.open_time_unix,
+                        "closeTimeUnix": signal.close_time_unix,
+                        "closePrice": signal.close_price.to_string(),
+                        "details": {
+                            "direction": signal.direction,
+                            "signalMode": signal.signal_mode,
+                            "figure": signal.figure,
+                        },
+                    });
+                    let len = serde_json::to_vec(&setup).map_err(|e| StudyError::Execution(e.to_string()))?.len();
+                    bytes = bytes.saturating_add(usize::from(!setups.is_empty())).saturating_add(len);
+                    check_bytes(bytes)?;
+                    setups.push(setup);
+                    Ok(())
+                })
+            };
+        }
+        let complete = match &replay {
+            TriangleReplay::Legacy(p) => collect!(replay_triangle_prefix, *p),
+            TriangleReplay::Long(p) => collect!(replay_directional_triangle_prefix, p),
+            TriangleReplay::Short(p) => collect!(replay_directional_triangle_prefix, p),
+        }?;
         Ok(complete.map(|_| setups))
     }
 
@@ -574,6 +629,55 @@ mod evaluation_tests {
         snapshot.rows.extend(second.into_iter().map(|(at, row)| (at + 12000, row)));
         snapshot.cutoff += 12000;
         (snapshot, serde_json::from_value(json!(spec.algorithm_params)).unwrap())
+    }
+
+    #[test]
+    fn triangle_replay_directional_same_minutes_match_direct_detectors() {
+        use setups_analytics::TradeDirection::{Long, Short};
+        let ([mut snapshot, bear], spec) = mixed_market();
+        snapshot.rows.extend(bear.rows.into_iter().map(|(at,row)| (at+12000,row)));
+        snapshot.cutoff += 12000;
+        for (index,units) in [(11,1),(27,-1)] {
+            snapshot.rows[index].1.close = Fixed::from_units(100*Fixed::SCALE+units).unwrap();
+        }
+        fn check<const B: bool>(snapshot: &ExactSnapshot, spec: &StudyRequest, open: i64) {
+            let params: DirectionalTrianglesParams<B> = serde_json::from_value(json!(spec.algorithm_params)).unwrap();
+            let id = DirectionalTrianglesParams::<B>::IDENTITY.algorithm_id;
+            let (side,other) = if B { (Long,Short) } else { (Short,Long) };
+            let binding = (id,"1",side);
+            let mut detector = TriangleDetector::new_directional(params.clone(),snapshot.canonical_start).unwrap();
+            let direct: Vec<_> = snapshot.minutes().flat_map(|(at,row)| detector.step(at,row.map(Into::into)).unwrap()).collect();
+            assert_eq!(direct.len(),1);
+            let signal = &direct[0];
+            assert_eq!((signal.open_time_unix,signal.close_time_unix),(open,open+60));
+            assert_eq!(json!(signal.direction),json!(side));
+            let value = json!(params);
+            let run = |opens,count,bytes| snapshot.directional_triangle_replay_setups(binding,&value,opens,count,bytes,||false);
+            let all = run(660..12720,1,65536).unwrap().unwrap();
+            assert_eq!(all,vec![json!({"algorithmId":id,"algorithmVersion":"1","params":params,
+                "openTimeUnix":open,"closeTimeUnix":open+60,"closePrice":signal.close_price.to_string(),
+                "details":{"direction":signal.direction,"signalMode":signal.signal_mode,"figure":signal.figure}})]);
+            eprintln!("{id} {open}..{} close={}",open+60,signal.close_price);
+            let bytes = serde_json::to_vec(&all).unwrap().len();
+            assert_eq!(run(open..open+60,1,bytes).unwrap().unwrap(),all);
+            assert!(run(open-60..open,1,bytes).unwrap().unwrap().is_empty());
+            assert!(run(open+60..open+120,1,bytes).unwrap().unwrap().is_empty());
+            assert!(matches!(run(open..open+60,0,bytes),Err(StudyError::ResourceLimit{..})));
+            assert!(matches!(run(open..open+60,1,bytes-1),Err(StudyError::ResourceLimit{..})));
+            assert!(run(660..snapshot.cutoff+60,1,bytes).is_err());
+            let mut checks = 0;
+            assert!(snapshot.directional_triangle_replay_setups(binding,&value,660..12720,1,bytes,|| {
+                checks += 1; checks > 100
+            }).unwrap().is_none());
+            let mut foreign = value.clone();
+            foreign[if B {"bearishAscending"} else {"bullishAscending"}] = json!(true);
+            for (key,bad) in [((id,"1",other),&value),((id,"2",side),&value),(("triangles","1",side),&value),
+                (binding,&foreign),(binding,&json!({})),(binding,&json!(TrianglesParams::default()))] {
+                assert!(matches!(snapshot.directional_triangle_replay_setups(key,bad,660..12720,1,bytes,||panic!()),Err(StudyError::InvalidInput(_))));
+            }
+        }
+        check::<true>(&snapshot,&spec,660);
+        check::<false>(&snapshot,&spec,12660);
     }
 
     #[test]
