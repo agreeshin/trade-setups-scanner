@@ -122,6 +122,66 @@ it("keeps discovery on three supported algorithms and shows two catalog-only car
   expect(requests.filter(({ path }) => path.includes("triangles_"))).toEqual([]);
 });
 
+it("saves directional triangle drafts independently on blur and close without study access", async () => {
+  const sides = [
+    ["bullish", "Бычий", "long", "retest"], ["bearish", "Медвежий", "short", "breakout"],
+  ] as const;
+  listedAlgorithms = sides.map(([side, name, direction]) => {
+    const fields = triangles.fields.filter(({ key }) => !/^(bullish|bearish)/.test(key) || (key.startsWith(side) && key !== side));
+    return { ...triangles, id: `triangles_${side}`, name, studyDirections: [direction], manualOnly: true, manualSupported: false, draftSupported: true,
+      params: { ...Object.fromEntries(fields.map(({ key }) => [key, key.startsWith(side) || triangles.params[key]!])), signalMode: "recognition", timeframes: ["15m", "1h"] },
+      fields: [...fields, { key: "signalMode", label: "Режим", unit: "", type: "enum", options: ["recognition", "breakout", "retest"] },
+        { key: "timeframes", label: "Приоритет", unit: "", type: "timeframe_list", options: ["15m", "1h"], ordered: true }],
+    };
+  });
+  for (const restored of [false, true]) {
+    const page = render(<AlgorithmsPage />);
+    for (const [side, name, direction, mode] of sides) {
+      const id = `triangles_${side}`;
+      await userEvent.click(await screen.findByRole("tab", { name }));
+      expect(requests.some(({ path }) => path.endsWith(`/${id}`))).toBe(restored);
+      fireEvent.click(screen.getByRole("button", { name: "Настроить исследование" }));
+      const modal = await screen.findByRole("dialog", { name: `Настроить исследование · ${name}` });
+      const dialog = within(modal);
+      const signal = dialog.getByLabelText("Baseline: Режим");
+      await waitFor(() => expect(signal).toBeEnabled());
+      expect(dialog.getByLabelText("Направление сделки")).toBeDisabled();
+      expect(dialog.getByLabelText("Направление сделки")).toHaveValue(direction);
+      expect(dialog.queryByText("Начать исследование")).toBeNull();
+      const shapes = within(dialog.getByLabelText("Настройки индикатора Направления и формы"));
+      expect(shapes.getAllByRole("checkbox", { name: /^Baseline:/ }).map((node) => node.closest("label")?.textContent))
+        .toEqual(["восходящий", "симметричный", "нисходящий"].map((s) => `Baseline: ${name} ${s}`));
+      const shape = shapes.getByLabelText(`Baseline: ${name} симметричный`);
+      const up = dialog.getByLabelText("Baseline: Приоритет: 1h выше");
+      if (!restored) {
+        fireEvent.change(signal, { target: { value: mode } });
+        fireEvent.blur(signal);
+        await waitFor(() => expect(drafts[id]).toMatchObject({ shared: { scope: { direction }, algorithmDomains: { signalMode: { baseline: mode } } } }));
+        if (side === "bullish") fireEvent.click(up);
+        fireEvent.click(shape);
+        fireEvent.submit(signal.closest("form")!);
+      } else {
+        expect(signal).toHaveValue(mode);
+        expect(shape).not.toBeChecked();
+        expect(up.hasAttribute("disabled")).toBe(side === "bullish");
+      }
+      if (!restored && side === "bullish") {
+        draftStatus = 500;
+        fireEvent.click(dialog.getByRole("button", { name: "Закрыть" }));
+        expect(await dialog.findByRole("button", { name: "Закрыть без сохранения" })).toBeVisible();
+        draftStatus = 200;
+      }
+      fireEvent.click(dialog.getByRole("button", { name: "Закрыть" }));
+      await waitFor(() => expect(modal).not.toBeInTheDocument());
+      expect(drafts[id]).toMatchObject({ shared: { algorithmDomains: { [`${side}Symmetrical`]: { baseline: "false" },
+        timeframes: { baseline: side === "bullish" ? '["1h","15m"]' : '["15m","1h"]' } } } });
+    }
+    page.unmount();
+  }
+  expect(Object.keys(drafts).sort()).toEqual(["triangles_bearish", "triangles_bullish"]);
+  expect(requests.filter(({ method, path }) => method === "POST" || (path.includes("triangles") && !path.startsWith("/v1/optimization-drafts/triangles_")))).toEqual([]);
+}, 15000);
+
 it("keeps manual-only triangles isolated while restoring drafts, submitting and reopening history", async () => {
   const manual: Algorithm = {
     ...triangles, name: "Треугольники и вымпелы", manualOnly: true,

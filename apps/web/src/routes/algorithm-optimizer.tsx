@@ -17,8 +17,20 @@ import { StudyActualSection } from "./study-actual-section";
 import type { OptimizationController } from "./use-optimization-studies";
 import { applyOptimizationDraftScope, createOptimizationDraft, restoreOptimizationDraft, useOptimizationDraftSave, type OptimizationFormDraft } from "./optimization-draft";
 
-function OptimizerForm({ algorithm, controller, onStarted }: { algorithm: Algorithm; controller: OptimizationController; onStarted: () => void }) {
-  const mutationBusy = controller.creating || controller.cancelling !== null || controller.deleting !== null || controller.controlling != null;
+export function OptimizationDraftButton({ algorithm }: { algorithm: Algorithm }) {
+  const [open, setOpen] = useState(false);
+  return <div>
+    <Button type="button" variant="outline" onClick={() => setOpen(true)}>Настроить исследование</Button>
+    {open && <OptimizerForm algorithm={algorithm} onClose={() => setOpen(false)} />}
+  </div>;
+}
+
+function OptimizerForm({ algorithm, controller, onStarted, onClose }: { algorithm: Algorithm } & (
+  { controller: OptimizationController; onStarted: () => void; onClose?: never } |
+  { controller?: never; onStarted?: never; onClose: () => void }
+)) {
+  const [closing, setClosing] = useState(false);
+  const mutationBusy = controller && (controller.creating || controller.cancelling !== null || controller.deleting !== null || controller.controlling != null);
   const [algorithmDomains, setAlgorithmDomains] = useState(() => initialDomains(algorithm.fields, algorithm.params));
   const [analyticsDomains, setAnalyticsDomains] = useState(() => initialDomains(ANALYTICS_SEARCH_FIELDS, { ...ANALYTICS_BASELINE }));
   const [scope, setScope] = useState<ScopeDraft>(initialScope);
@@ -66,28 +78,45 @@ function OptimizerForm({ algorithm, controller, onStarted }: { algorithm: Algori
   const change = (patch: Partial<ScopeDraft>) => { setScope({ ...scope, ...patch }); setError(null); };
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!ready || mutationBusy || !controller.ready) return;
+    if (!controller || !ready || mutationBusy || !controller.ready) return;
     setError(null);
     try {
       const spec = buildOptimizationSpec(algorithm, scope, catalog, algorithmDomains, analyticsDomains);
       if (await controller.start(spec)) onStarted();
     } catch (cause) { setError(errorText(cause)); }
   }
-  function saveDraft(): void {
-    if (!ready || controller.creating) return;
+  function saveDraft() {
+    if (!ready || controller?.creating || closing) return;
     const next = createOptimizationDraft(scope, algorithmDomains, analyticsDomains, storedDraft.current, {
       manual: { from: scope.from, to: scope.to, setupMaturity: scope.setupMaturity, minSetupsPerDay: scope.minSetupsPerDay },
     });
     storedDraft.current = next;
-    draftSave.save(next);
+    return draftSave.saveAndWait(next);
   }
-  return <form noValidate onSubmit={(event) => { void submit(event); }} onBlur={saveDraft} className="grid min-w-0 gap-5">
+  const form = <form noValidate onSubmit={(event) => { void submit(event); }} onBlur={() => { void saveDraft(); }} className="grid min-w-0 gap-5">
     {!ready && !loadError && <Spinner label="Загрузка historical-списка" />}
     {loadError && <Alert variant="destructive" role="alert">{loadError}<Button type="button" variant="outline" onClick={() => setRevision((value) => value + 1)}>Повторить загрузку</Button></Alert>}
-    <OptimizationFields algorithm={algorithm} scope={scope} onScopeChange={change} catalog={catalog} ready={ready} disabled={controller.creating} algorithmDomains={algorithmDomains} onAlgorithmDomainsChange={setAlgorithmDomains} analyticsDomains={analyticsDomains} onAnalyticsDomainsChange={setAnalyticsDomains} />
+    <OptimizationFields algorithm={algorithm} scope={scope} onScopeChange={change} catalog={catalog} ready={ready} disabled={controller?.creating ?? (closing || !ready)} algorithmDomains={algorithmDomains} onAlgorithmDomainsChange={setAlgorithmDomains} analyticsDomains={analyticsDomains} onAnalyticsDomainsChange={setAnalyticsDomains} />
     {(error ?? draftSave.saveError) && <Alert variant="destructive" role="alert">{error ?? draftSave.saveError}</Alert>}
-    <div><Button type="submit" disabled={!ready || !controller.ready || mutationBusy}>{controller.creating ? "Создание исследования…" : "Начать исследование"}</Button></div>
+    {controller && <div><Button type="submit" disabled={!ready || !controller.ready || mutationBusy}>{controller.creating ? "Создание исследования…" : "Начать исследование"}</Button></div>}
   </form>;
+  if (!onClose) return form;
+  return <Dialog open onOpenChange={(open) => {
+    if (open || closing) return;
+    const saved = saveDraft();
+    if (!saved) return onClose();
+    setClosing(true);
+    void saved.then((ok) => { if (ok) onClose(); else setClosing(false); });
+  }}>
+    <DialogContent className="max-w-4xl">
+      <DialogHeader>
+        <DialogTitle>Настроить исследование · {algorithmDisplayName(algorithm)}</DialogTitle>
+        <DialogDescription>Черновик сохраняется при выходе из поля и закрытии окна. Запуск исследования пока недоступен.</DialogDescription>
+      </DialogHeader>
+      {form}
+      {draftSave.saveError && <Button type="button" variant="outline" disabled={closing} onClick={onClose}>Закрыть без сохранения</Button>}
+    </DialogContent>
+  </Dialog>;
 }
 
 function StudyDetail({ detail, algorithm, controller, onDelete, onNew }: {

@@ -165,13 +165,13 @@ export function applyOptimizationDraftScope(scope: ScopeDraft, draft: Optimizati
 export function useOptimizationDraftSave(algorithmId: string) {
   const queue = useRef<Promise<void>>(Promise.resolve());
   const [saveError, setSaveError] = useState<string | null>(null);
-  function save(value: OptimizationFormDraft): void {
+  function saveAndWait(value: OptimizationFormDraft): Promise<boolean> {
     setSaveError(null);
-    queue.current = queue.current.catch(() => undefined).then(async () => {
-      await putOptimizationDraft(algorithmId, value);
-    }).catch((cause: unknown) => {
+    const pending = queue.current.then(() => putOptimizationDraft(algorithmId, value));
+    queue.current = pending.catch((cause: unknown) => {
       setSaveError(cause instanceof Error ? cause.message : "Не удалось сохранить настройки оптимизации.");
     });
+    return pending.then(() => true, () => false);
   }
-  return { save, saveError };
+  return { save: (value: OptimizationFormDraft) => { void saveAndWait(value); }, saveAndWait, saveError };
 }

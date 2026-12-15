@@ -178,6 +178,7 @@ async fn triangle_catalog_pg_manual_and_drafts() {
         let cards = catalog["algorithms"].as_array().unwrap();
         assert_eq!(cards.len(), 5);
         assert_eq!(&cards[..3], rows.as_slice());
+        let mut saved_drafts = Vec::new();
         for (triangle, id, direction, params, fields) in [
             (&cards[3], "triangles_bullish", "long", json!(DirectionalTrianglesParams::<true>::default()), DirectionalTrianglesParams::<true>::fields()),
             (&cards[4], "triangles_bearish", "short", json!(DirectionalTrianglesParams::<false>::default()), DirectionalTrianglesParams::<false>::fields()),
@@ -186,15 +187,36 @@ async fn triangle_catalog_pg_manual_and_drafts() {
             assert_eq!(triangle["version"], "1");
             assert_eq!(triangle["manualOnly"], true);
             assert_eq!(triangle["manualSupported"], false);
+            assert_eq!(triangle["draftSupported"], true);
             assert_eq!(triangle["enabled"], false);
             assert_eq!(triangle["liveSupport"], json!({"fixed":false,"adaptive":false}));
             assert_eq!(triangle["studyDirections"], json!([direction]));
             assert_eq!(triangle["params"], params);
             assert_eq!(triangle["fields"], fields);
             send(PUT, &format!("/v1/algorithms/{id}"), json!({"enabled":false}), StatusCode::NOT_FOUND).await;
-            for method in [GET, PUT] {
-                send(method, &format!("/v1/optimization-drafts/{id}"), json!({"value":{}}), StatusCode::BAD_REQUEST).await;
+            let path = format!("/v1/optimization-drafts/{id}");
+            assert!(send(GET, &path, Value::Null, StatusCode::OK).await["value"].is_null());
+            let (own, foreign, opposite, frames) = if direction == "long" {
+                ("bullishAscending", "bearishAscending", "short", r#"["15m","1h"]"#)
+            } else {
+                ("bearishDescending", "bullishDescending", "long", r#"["1h","15m"]"#)
+            };
+            let value = json!({"version":1,"shared":{"scope":{"direction":direction},"algorithmDomains":{
+                own:{"baseline":"false"},"timeframes":{"baseline":frames},"touchAtr":{"baseline":"0."}
+            }}});
+            let expected = json!({"algorithmId":id,"value":value});
+            assert_eq!(send(PUT, &path, json!({"value":value}), StatusCode::OK).await, expected);
+            for invalid in [json!({"scope":{"direction":opposite}}),json!({"algorithmDomains":{foreign:{}}}),json!({"algorithmDomains":{"bullish":{}}})] {
+                assert_eq!(send(PUT, &path, json!({"value":{"shared":invalid}}), StatusCode::BAD_REQUEST).await["error"], "invalid_directional_draft");
             }
+            saved_drafts.push((path, expected));
+            let mut spec = request();
+            spec["algorithmId"] = json!(id);
+            spec["algorithmVersion"] = json!("1");
+            spec["algorithmParams"] = params;
+            spec["algorithmSearch"] = json!({});
+            spec["direction"] = json!(direction);
+            assert_eq!(send(reqwest::Method::POST, "/v1/optimization-studies", spec, StatusCode::BAD_REQUEST).await["error"], "unknown_algorithm");
         }
         assert!(send(GET, draft, Value::Null, StatusCode::OK).await["value"].is_null());
         let value = json!({"version":1,"shared":{"algorithmDomains":{
@@ -204,6 +226,9 @@ async fn triangle_catalog_pg_manual_and_drafts() {
         for method in [PUT, GET] {
             let saved = send(method, draft, json!({"value":value}), StatusCode::OK).await;
             assert_eq!(saved, json!({"algorithmId":"triangles","value":value}));
+        }
+        for (path, expected) in saved_drafts {
+            assert_eq!(send(GET, &path, Value::Null, StatusCode::OK).await, expected);
         }
         for method in [GET, PUT] {
             assert_eq!(send(method, "/v1/optimization-drafts/unknown", json!({"value":{}}), StatusCode::BAD_REQUEST).await["error"], "unknown_algorithm");

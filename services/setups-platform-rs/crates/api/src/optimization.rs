@@ -153,8 +153,57 @@ fn history_algorithm(id: &str) -> bool {
     manual_algorithm_version(id).is_some()
 }
 
+fn draft_direction(id: &str) -> Option<&'static str> {
+    use setups_domain::triangles::DirectionalTrianglesParams;
+    if id == DirectionalTrianglesParams::<true>::IDENTITY.algorithm_id {
+        Some("long")
+    } else if id == DirectionalTrianglesParams::<false>::IDENTITY.algorithm_id {
+        Some("short")
+    } else {
+        None
+    }
+}
+
+fn valid_directional_draft(direction: &str, value: &Value) -> bool {
+    use setups_domain::triangles::DirectionalTrianglesParams;
+    let Some(shared) = value.get("shared") else { return true };
+    if !shared.is_object() || shared.get("scope").is_some_and(|scope| {
+        !scope.is_object() || scope.get("direction").is_some_and(|d| d != direction)
+    }) {
+        return false;
+    }
+    let Some(domains) = shared.get("algorithmDomains") else { return true };
+    let defaults = if direction == "long" {
+        json!(DirectionalTrianglesParams::<true>::default())
+    } else {
+        json!(DirectionalTrianglesParams::<false>::default())
+    };
+    domains.as_object().is_some_and(|map| map.keys().all(|key| defaults.get(key).is_some()))
+}
+
 #[cfg(test)]
 mod native_readside_history_tests {
+    #[test]
+    fn directional_drafts_do_not_admit_history_or_execution() {
+        use serde_json::json;
+        for (id, direction, own, other) in [
+            ("triangles_bullish", "long", "bullishAscending", "bearishAscending"),
+            ("triangles_bearish", "short", "bearishAscending", "bullishAscending"),
+        ] {
+            assert_eq!(super::draft_direction(id), Some(direction));
+            assert!(!super::history_algorithm(id));
+            assert!(super::manual_algorithm_version(id).is_none());
+            let valid = |d: &str, key: &str| super::valid_directional_draft(direction, &json!({"shared":{
+                "scope":{"direction":d}, "algorithmDomains":{key:{"baseline":"false"},"touchAtr":{"baseline":"0."}}
+            }}));
+            assert!(valid(direction, own));
+            assert!(!valid(if direction == "long" { "short" } else { "long" }, own));
+            for key in [other, "bullish", "bearish", "direction"] { assert!(!valid(direction, key)); }
+        }
+        assert!(super::draft_direction("triangles").is_none());
+        assert!(super::draft_direction("triangles_bullish@1").is_none());
+    }
+
     #[test]
     fn history_accepts_manual_triangles_without_global_registration() {
         assert!(super::history_algorithm("triangles"));
@@ -194,7 +243,7 @@ async fn get_draft(
     if let Err(error) = guard_auth(&state.auth, &headers, false) {
         return error;
     }
-    if manual_algorithm_version(&algorithm).is_none() {
+    if draft_direction(&algorithm).is_none() && manual_algorithm_version(&algorithm).is_none() {
         return response(
             StatusCode::BAD_REQUEST,
             json!({"error":"unknown_algorithm"}),
@@ -219,7 +268,8 @@ async fn put_draft(
     if let Err(error) = guard_auth(&state.auth, &headers, true) {
         return error;
     }
-    if manual_algorithm_version(&algorithm).is_none() {
+    let direction = draft_direction(&algorithm);
+    if direction.is_none() && manual_algorithm_version(&algorithm).is_none() {
         return response(
             StatusCode::BAD_REQUEST,
             json!({"error":"unknown_algorithm"}),
@@ -235,6 +285,9 @@ async fn put_draft(
         }
         Err(_) => return response(StatusCode::BAD_REQUEST, json!({"error":"invalid_body"})),
     };
+    if direction.is_some_and(|d| !valid_directional_draft(d, &value)) {
+        return response(StatusCode::BAD_REQUEST, json!({"error":"invalid_directional_draft"}));
+    }
     // Drafts carry string-valued form numbers (not the submitted recipe DTO).
     // Reject unknown/new methods at both supported shape boundaries without
     // rewriting old saved draft bytes or coercing draft values to a study.

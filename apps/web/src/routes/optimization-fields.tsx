@@ -22,7 +22,7 @@ function baselineHint(field: SearchField) {
   }
 }
 
-function DomainControls({ fields, value, onChange, triangles = false, analytics = false }: { fields: SearchField[]; value: DomainDrafts; onChange: (next: DomainDrafts) => void; triangles?: boolean; analytics?: boolean }) {
+function DomainControls({ fields, value, onChange, triangles = false, analytics = false }: { fields: SearchField[]; value: DomainDrafts; onChange: (next: DomainDrafts) => void; triangles?: boolean | "bullish" | "bearish"; analytics?: boolean }) {
   const triangleParameters = triangles && !analytics;
   const renderField = (field: SearchField) => {
     const label = algorithmParameterLabel(field);
@@ -48,7 +48,7 @@ function DomainControls({ fields, value, onChange, triangles = false, analytics 
       </div>
     </fieldset>;
   };
-  const { ungrouped, groups } = triangleParameters ? groupTriangleParameters(fields) : groupIndicatorParameters(fields);
+  const { ungrouped, groups } = triangleParameters ? groupTriangleParameters(fields, typeof triangles === "string" ? triangles : undefined) : groupIndicatorParameters(fields);
   return <div className="grid gap-3">
     {ungrouped.map(renderField)}
     {groups.map((group) => <section key={group.id} role="group" aria-label={`Настройки индикатора ${group.title}`} className="grid min-w-0 gap-3 rounded-lg border border-input p-3">
@@ -66,6 +66,7 @@ export function OptimizationFields({ algorithm, scope, onScopeChange, catalog, r
   analyticsDomains: DomainDrafts; onAnalyticsDomainsChange: (next: DomainDrafts) => void; continuous?: boolean; expectationControls?: ReactNode;
 }) {
   const expectationId = useId();
+  const triangles = algorithm.id === "triangles_bullish" ? "bullish" : algorithm.id === "triangles_bearish" ? "bearish" : algorithm.id === "triangles";
   const numericFields: { key: "setupMaturity" | "horizonMinutes" | "minClosedPerCell" | "minSetupsPerDay" | "seed" | "maxTrials" | "maxSeconds"; label: string; min: number; max?: number; step?: number; hint?: string }[] = [
     { key: "setupMaturity", label: "Зрелость (фиксирована)", min: 0, max: 1, step: 0.1 },
     { key: "horizonMinutes", label: "Горизонт сделки, мин (фиксирован)", min: 1, max: 43200 },
@@ -93,10 +94,10 @@ export function OptimizationFields({ algorithm, scope, onScopeChange, catalog, r
     </div>
     <div className="flex items-center gap-2"><h3 className="font-semibold">Параметры алгоритма · {algorithm.version}</h3>
     <InfoNote>Baseline скопирован из сохранённой конфигурации, а не из несохранённых правок карточки. Изменения здесь относятся только к исследованию. Составные ограничения проверяет сервер.</InfoNote></div>
-    <DomainControls fields={algorithm.fields} value={algorithmDomains} onChange={onAlgorithmDomainsChange} triangles={algorithm.id === "triangles"} />
+    <DomainControls fields={algorithm.fields} value={algorithmDomains} onChange={onAlgorithmDomainsChange} triangles={triangles} />
     {unlistedParameters(algorithm.params, algorithm.fields).map(([key, value]) => <p key={key} className="text-sm">{key}: {formatParameter(value)} (фиксирован)</p>)}
     <h3 className="font-semibold">Параметры аналитики</h3>
-    <DomainControls analytics fields={ANALYTICS_SEARCH_FIELDS} value={analyticsDomains} onChange={onAnalyticsDomainsChange} triangles={algorithm.id === "triangles"} />
+    <DomainControls analytics fields={ANALYTICS_SEARCH_FIELDS} value={analyticsDomains} onChange={onAnalyticsDomainsChange} triangles={triangles} />
     <section aria-labelledby={expectationId} className="grid min-w-0 gap-3">
       <div className="flex items-center gap-2"><h3 id={expectationId} className="font-semibold">Оптимизируемое матожидание</h3>
       <InfoNote>Фиксированная метрика всего исследования, не поисковый параметр. Среднее за период, чистый прогноз выбранного метода и decisionR смеси различаются. H, κ, prior и λ не подбираются по той же обучающей выборке. Если ячейка неоценима, она не заменяется нулём и не исчезает из матрицы.</InfoNote></div>

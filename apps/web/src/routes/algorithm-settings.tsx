@@ -13,7 +13,7 @@ import { fetchPlatform, type PlatformState } from "../lib/platform-api";
 import type { OptimizationStudyAction } from "../lib/optimization-api";
 import { isContinuousWorkActive } from "../lib/continuous-api";
 import { algorithmDisplayName, errorText, writePlatform, type Algorithm } from "./platform-controls";
-import { AlgorithmOptimizer, OptimizationStudyDialog } from "./algorithm-optimizer";
+import { AlgorithmOptimizer, OptimizationDraftButton, OptimizationStudyDialog } from "./algorithm-optimizer";
 import { OptimizationDeleteDialog, OptimizationHistory } from "./optimization-history";
 import { useOptimizationStudies, type OptimizationController } from "./use-optimization-studies";
 import { useContinuousStudy } from "./use-continuous-study";
@@ -233,6 +233,7 @@ function AlgorithmForms({ algorithms }: { algorithms: Algorithm[] }) {
       {catalogOnly(algorithm) ? <section className="grid gap-3 text-center">
         <h3 className="text-lg font-semibold">{algorithmDisplayName(algorithm)} · {algorithm.version}</h3>
         <p>{algorithm.description}</p>
+        {algorithm.draftSupported && <OptimizationDraftButton algorithm={algorithm} />}
         <p className="text-sm text-muted-foreground">Запуск исследования пока недоступен.</p>
       </section> : algorithm.manualOnly ? <ManualResearch algorithm={algorithm} optimization={optimization} selected={selected === algorithm.id} />
         : <AlgorithmForm algorithm={algorithm} optimization={optimization} onSaved={onSaved} onActivity={onActivity} continuousRevision={continuousRevision} cleanupRevision={cleanupRevision} selected={selected === algorithm.id} refreshStates={refreshStates} onCleanup={() => { refreshStates(); setCleanupRevision((value) => value + 1); }} />}

@@ -343,7 +343,7 @@ fn triangle_card<const B: bool>() -> Option<Value> {
         "id": id, "version": identity.version, "name": name, "externalName": name,
         "description": "Поиск треугольников и вымпелов при распознавании, пробое или ретесте.",
         "studyDirections": [direction], "params": schema.defaults(), "fields": (schema.fields)(),
-        "manualSupported": false, "manualOnly": true, "enabled": false, "liveSupport": catalog_live_support(id),
+        "draftSupported": true, "manualSupported": false, "manualOnly": true, "enabled": false, "liveSupport": catalog_live_support(id),
     }))
 }
 
@@ -1543,6 +1543,7 @@ mod tests {
             assert_eq!(card["studyDirections"], json!([direction]));
             assert_eq!(card["manualOnly"], true);
             assert_eq!(card["manualSupported"], false);
+            assert_eq!(card["draftSupported"], true);
             assert_eq!(card["enabled"], false);
             assert_eq!(card["liveSupport"], json!({"fixed":false,"adaptive":false}));
             assert!(!algorithm_ids().any(|entry| entry == id));

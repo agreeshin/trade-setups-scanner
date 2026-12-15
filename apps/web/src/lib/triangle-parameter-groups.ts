@@ -32,8 +32,19 @@ export const triangleHints = {
   requireVolumeSpike: "Требовать роста объёма торгов при пробое в заданное число раз.",
 } as const;
 
-export function groupTriangleParameters<T extends { key: string }>(fields: T[]) {
+export function groupTriangleParameters<T extends { key: string }>(fields: T[], side?: "bullish" | "bearish") {
   const remaining = new Map(fields.map((field) => [field.key, field]));
+  const shapes: T[] = [];
+  if (side) {
+    const prefix = side === "bullish" ? "Бычий" : "Медвежий";
+    for (const [suffix, label] of [["Ascending", "восходящий"], ["Symmetrical", "симметричный"], ["Descending", "нисходящий"]] as const) {
+      const field = remaining.get(`${side}${suffix}`);
+      if (field) shapes.push({ ...field, label: `${prefix} ${label}` });
+    }
+    for (const key of remaining.keys()) {
+      if (key.startsWith("bullish") || key.startsWith("bearish")) remaining.delete(key);
+    }
+  }
   const groups = triangleParameterGroups.map(({ title, keys }) => ({
     id: keys[0], title, fields: keys.flatMap((key) => {
       const field = remaining.get(key);
@@ -41,5 +52,5 @@ export function groupTriangleParameters<T extends { key: string }>(fields: T[]) 
       return field ? [field] : [];
     }),
   })).filter((group) => group.fields.length > 0);
-  return { groups, ungrouped: [...remaining.values()] };
+  return { groups: side ? [{ id: side, title: "Направления и формы", fields: shapes }, ...groups] : groups, ungrouped: [...remaining.values()] };
 }
