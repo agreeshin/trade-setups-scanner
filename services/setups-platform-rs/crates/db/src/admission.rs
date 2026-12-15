@@ -562,6 +562,15 @@ pub async fn cancel_replay_run(
     } else {
         "cancel_requested"
     };
+    if new_status == "cancelled" && run.batch_id.is_none()
+        && [DirectionalTrianglesParams::<true>::IDENTITY, DirectionalTrianglesParams::<false>::IDENTITY]
+            .iter().any(|id| id.algorithm_id == run.algorithm_id && id.version == run.algorithm_version)
+    {
+        let empty = setups_detector::quality::ReplayQualityTracker::new(run.from_ts.timestamp(), run.to_ts.timestamp(), 0);
+        sqlx::query("update replay_runs set quality=$2,quality_source_run_id=id,processed_minutes=0,warmup_minutes=0
+            where id=$1 and origin='manual' and status='queued'")
+            .bind(run.id as i32).bind(serde_json::to_value(empty.quality())?).execute(&mut *tx).await?;
+    }
     let updated = sqlx::query(
         "update replay_runs set status = $2, updated_at = now() where id = $1 \
          returning id, batch_id, exchange_code, category, symbol, from_ts, to_ts, algorithm_id, algorithm_version, params, status, cache_hit",

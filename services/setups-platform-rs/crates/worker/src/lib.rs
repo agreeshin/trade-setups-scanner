@@ -994,20 +994,35 @@ impl<'a> TriangleRun<'a> {
         self, pool: &PgPool, result: Result<Option<(Vec<Value>, ReplayQualityTracker)>, WorkerError>,
         stopped: impl Fn() -> bool,
     ) -> Result<RunOutcome, WorkerError> {
+        let mut progress = None;
+        let result = result.map(|out| out.map(|(setups, tracker)| {
+            progress = Some(tracker);
+            setups
+        }));
+        self.finish_observed(pool, result, progress, stopped).await
+    }
+
+    pub async fn finish_observed(
+        self, pool: &PgPool, result: Result<Option<Vec<Value>>, WorkerError>,
+        progress: Option<ReplayQualityTracker>, stopped: impl Fn() -> bool,
+    ) -> Result<RunOutcome, WorkerError> {
         let mut tx = pool.begin().await?;
         let cancel = self.locked_state(&mut tx).await?.0 || stopped();
+        let mut tracker = progress.unwrap_or_else(|| ReplayQualityTracker::new(
+            self.run.from_ts.timestamp(), self.run.to_ts.timestamp(), 0));
+        let quality = *tracker.quality();
+        let intervals = tracker.drain();
+        let warmup = quality.required_history_minutes as i64;
+        let processed = quality.evaluated_minutes as i64;
         let mut failure = None;
         if !cancel {
             match result {
-                Ok(Some((setups, tracker))) if !self.matches_result(&setups, tracker.quality()) => {
+                Ok(Some(setups)) if !self.matches_result(&setups, &quality) => {
                     failure = Some(WorkerError::Source("triangle replay result binding mismatch".into()));
                 }
-                Ok(Some((setups, mut tracker))) => {
-                    let quality = *tracker.quality();
-                    let warmup = quality.required_history_minutes as i64;
-                    let processed = quality.evaluated_minutes as i64;
+                Ok(Some(setups)) => {
                     sqlx::query("savepoint triangle_result").execute(&mut *tx).await?;
-                    save_page_tx(&mut tx, self.run.id, &setups, &tracker.drain(), warmup, processed, &quality).await?;
+                    save_page_tx(&mut tx, self.run.id, &setups, &intervals, warmup, processed, &quality).await?;
                     publish_locked(&mut tx, self.run, &self.generation, &quality, warmup, processed, &replay_cache_key(self.run)?).await?;
                     if !stopped() {
                         tx.commit().await?;
@@ -1018,6 +1033,15 @@ impl<'a> TriangleRun<'a> {
                 Ok(None) => (),
                 Err(error) => failure = Some(error),
             }
+        }
+        if directional_id(&self.run.algorithm_id) && self.run.batch_id.is_none() && self.run.algorithm_version == "1" {
+            for page in intervals.chunks(1024) {
+                insert_intervals_merged(&mut tx, self.run.id, page).await?;
+            }
+            sqlx::query("update replay_runs set quality=$2,quality_source_run_id=id,warmup_minutes=$3,
+                processed_minutes=$4 where id=$1")
+                .bind(self.run.id as i32).bind(serde_json::to_value(quality)?)
+                .bind(warmup as i32).bind(processed as i32).execute(&mut *tx).await?;
         }
         sqlx::query("update replay_runs set status=$2, error=$3, updated_at=now() where id=$1")
             .bind(self.run.id as i32).bind(if failure.is_some() { "failed" } else { "cancelled" })

@@ -37,7 +37,7 @@ pub fn replay_triangle_prefix<I: Iterator<Item = (i64, Option<ExactOhlcv>)> + Cl
     stopped: impl FnMut() -> bool,
     emit: impl FnMut(TriangleSetup) -> Result<(), StudyError>,
 ) -> Result<Option<TriangleReplayStats>, StudyError> {
-    replay(prefix, closes, stopped, emit, |start| TriangleDetector::new(params.clone(), start))
+    replay(prefix, closes, stopped, emit, |start| TriangleDetector::new(params.clone(), start), |_, _| {})
 }
 
 /// Same close window and cancellation contract as `replay_triangle_prefix`.
@@ -48,7 +48,15 @@ pub fn replay_directional_triangle_prefix<const B: bool, I: Iterator<Item = (i64
     stopped: impl FnMut() -> bool,
     emit: impl FnMut(TriangleSetup) -> Result<(), StudyError>,
 ) -> Result<Option<TriangleReplayStats>, StudyError> {
-    replay(prefix, closes, stopped, emit, |start| TriangleDetector::new_directional(params.clone(), start))
+    replay_directional_observed(prefix, params, closes, stopped, emit, |_, _| {})
+}
+
+pub fn replay_directional_observed<const B: bool, I: Iterator<Item = (i64, Option<ExactOhlcv>)> + Clone>(
+    prefix: &TrianglePrefix<I>, params: &DirectionalTrianglesParams<B>, closes: std::ops::Range<i64>,
+    stopped: impl FnMut() -> bool, emit: impl FnMut(TriangleSetup) -> Result<(), StudyError>,
+    assessed: impl FnMut(i64, bool),
+) -> Result<Option<TriangleReplayStats>, StudyError> {
+    replay(prefix, closes, stopped, emit, |start| TriangleDetector::new_directional(params.clone(), start), assessed)
 }
 
 fn replay<I: Iterator<Item = (i64, Option<ExactOhlcv>)> + Clone>(
@@ -57,6 +65,7 @@ fn replay<I: Iterator<Item = (i64, Option<ExactOhlcv>)> + Clone>(
     mut stopped: impl FnMut() -> bool,
     mut emit: impl FnMut(TriangleSetup) -> Result<(), StudyError>,
     detector: impl FnOnce(i64) -> Result<TriangleDetector, setups_indicators::Error>,
+    mut assessed: impl FnMut(i64, bool),
 ) -> Result<Option<TriangleReplayStats>, StudyError> {
     if stopped() { return Ok(None); }
     if closes.start < 0 || closes.is_empty() || closes.start % 60 != 0 || closes.end % 60 != 0
@@ -81,6 +90,7 @@ fn replay<I: Iterator<Item = (i64, Option<ExactOhlcv>)> + Clone>(
             continue;
         }
         stats.evaluated_minutes += u64::from(row.is_some());
+        assessed(at, row.is_some());
         for signal in signals {
             if stopped() { return Ok(None); }
             emit(signal)?;

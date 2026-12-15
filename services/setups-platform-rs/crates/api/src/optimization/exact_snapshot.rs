@@ -253,13 +253,15 @@ impl ExactSnapshot {
             return claim.finish(pool, Err(WorkerError::Source("triangle replay snapshot exceeds reservation".into())), stopped).await;
         }
         memory.trim_replay(snapshot.retained_bytes() as u64, scratch(snapshot.rows.len()));
-        snapshot.execute_triangle_replay(pool, claim, params, from, memory, max_setups, max_bytes, cancel).await
+        snapshot.execute_triangle_replay(pool, claim, params, from, memory, max_setups, max_bytes, cancel,
+            #[cfg(test)] None).await
     }
 
     async fn execute_triangle_replay(
         self, pool: &sqlx::PgPool, claim: setups_worker::TriangleRun<'_>,
         params: TriangleReplay, from: i64, memory: crate::resources::ComputeLease,
         max_setups: usize, max_bytes: usize, cancel: &CancellationToken,
+        #[cfg(test)] on_minute: Option<Box<dyn Fn(i64, &CancellationToken) + Send>>,
     ) -> Result<setups_worker::RunOutcome, setups_worker::WorkerError> {
         use setups_worker::{ReplayQualityTracker, WorkerError};
         use std::time::Duration;
@@ -288,23 +290,27 @@ impl ExactSnapshot {
         let worker_token = token.clone();
         let _guard = token.clone().drop_guard();
         let mut task = tokio::task::spawn_blocking(move || {
-            let result = (|| {
-                let Some(setups) = self.replay_setups(params, from..to, max_setups, max_bytes,
-                    || worker_token.is_cancelled()).map_err(|e| WorkerError::Source(e.to_string()))? else { return Ok(None); };
-                // As in optimizer, explicit gaps advance warmup, but only real in-window rows are evaluated.
-                let warmup = (from - self.canonical_start).max(0) as u64 / 60;
-                let mut tracker = ReplayQualityTracker::new(from, to, warmup);
+            let warmup = (from - self.canonical_start).max(0) as u64 / 60;
+            let mut tracker = ReplayQualityTracker::new(from, to, warmup);
+            let legacy = matches!(params, TriangleReplay::Legacy(_));
+            let mut result = self.replay_setups(params, from..to, max_setups, max_bytes,
+                || worker_token.is_cancelled(), |at, present| {
+                    if present { tracker.observe_status(at, setups_domain::PushStatus::Evaluated, None, None); }
+                    else { tracker.observe_missing(at); }
+                    #[cfg(test)]
+                    if let Some(hook) = &on_minute { hook(at, &worker_token); }
+                }).map_err(|e| WorkerError::Source(e.to_string()));
+            if legacy && matches!(result, Ok(Some(_))) {
                 for &(at, _) in &self.rows[self.rows.partition_point(|(at, _)| *at < from)..] {
                     if at >= to { break; }
-                    if worker_token.is_cancelled() { return Ok(None); }
+                    if worker_token.is_cancelled() { result = Ok(None); break; }
                     tracker.observe_status(at, setups_domain::PushStatus::Evaluated, None, None);
                 }
-                tracker.finish();
-                Ok(Some((setups, tracker)))
-            })();
+            }
+            if matches!(result, Ok(Some(_))) { tracker.finish(); }
             drop(self);
             drop(cpu);
-            (result, memory)
+            (result, tracker, memory)
         });
         let joined = loop {
             tokio::select! {
@@ -315,11 +321,11 @@ impl ExactSnapshot {
                 },
             }
         };
-        let (result, _lease) = match joined {
-            Ok((result, lease)) => (result, Some(lease)),
-            Err(error) => (Err(WorkerError::Source(error.to_string())), None),
+        let (result, progress, _lease) = match joined {
+            Ok((result, tracker, lease)) => (result, Some(tracker), Some(lease)),
+            Err(error) => (Err(WorkerError::Source(error.to_string())), None, None),
         };
-        claim.finish(pool, result, stopped).await
+        claim.finish_observed(pool, result, progress, stopped).await
     }
 
     /// Build replay_runs.setups without publishing. The byte limit covers the compact JSON array.
@@ -331,7 +337,7 @@ impl ExactSnapshot {
         max_bytes: usize,
         stopped: impl FnMut() -> bool,
     ) -> Result<Option<Vec<serde_json::Value>>, setups_optimizer::StudyError> {
-        self.replay_setups(TriangleReplay::Legacy(params.clone()), opens, max_setups, max_bytes, stopped)
+        self.replay_setups(TriangleReplay::Legacy(params.clone()), opens, max_setups, max_bytes, stopped, |_, _| {})
     }
 
     pub(crate) fn directional_triangle_replay_setups(
@@ -343,7 +349,7 @@ impl ExactSnapshot {
         max_bytes: usize,
         stopped: impl FnMut() -> bool,
     ) -> Result<Option<Vec<serde_json::Value>>, setups_optimizer::StudyError> {
-        self.replay_setups(Self::directional_params(identity, params)?, opens, max_setups, max_bytes, stopped)
+        self.replay_setups(Self::directional_params(identity, params)?, opens, max_setups, max_bytes, stopped, |_, _| {})
     }
 
     fn directional_params(identity: (&str, &str, setups_analytics::TradeDirection), params: &serde_json::Value)
@@ -367,8 +373,9 @@ impl ExactSnapshot {
     fn replay_setups(
         &self, replay: TriangleReplay, opens: std::ops::Range<i64>,
         max_setups: usize, max_bytes: usize, stopped: impl FnMut() -> bool,
+        assessed: impl FnMut(i64, bool),
     ) -> Result<Option<Vec<serde_json::Value>>, setups_optimizer::StudyError> {
-        use setups_optimizer::{StudyError, replay_triangle_prefix, replay_directional_triangle_prefix};
+        use setups_optimizer::{StudyError, replay_triangle_prefix, replay_directional_observed};
         let identity = match replay {
             TriangleReplay::Legacy(_) => TRIANGLES_IDENTITY,
             TriangleReplay::Long(_) => DirectionalTrianglesParams::<true>::IDENTITY,
@@ -393,7 +400,7 @@ impl ExactSnapshot {
         let mut setups = Vec::new();
         // Let each optimizer entry point infer its detector callback type.
         macro_rules! collect {
-            ($run:ident, $params:expr) => {
+            ($run:ident, $params:expr $(, $observer:expr)?) => {
                 $run(&prefix, $params, closes, stopped, |signal| {
                     if setups.len() >= max_setups {
                         return Err(StudyError::ResourceLimit {
@@ -418,13 +425,13 @@ impl ExactSnapshot {
                     check_bytes(bytes)?;
                     setups.push(setup);
                     Ok(())
-                })
+                } $(, $observer)?)
             };
         }
         let complete = match &replay {
             TriangleReplay::Legacy(p) => collect!(replay_triangle_prefix, p),
-            TriangleReplay::Long(p) => collect!(replay_directional_triangle_prefix, p),
-            TriangleReplay::Short(p) => collect!(replay_directional_triangle_prefix, p),
+            TriangleReplay::Long(p) => collect!(replay_directional_observed, p, assessed),
+            TriangleReplay::Short(p) => collect!(replay_directional_observed, p, assessed),
         }?;
         Ok(complete.map(|_| setups))
     }
@@ -1343,7 +1350,7 @@ mod evaluation_tests {
                     let key = setups_db::module_replay_cache_key((&run.algorithm_id,"1"),("test","linear","ABC"),
                         (660,12960),run.params.clone());
                     let valid: bool = sqlx::query_scalar("select case when $3 then r.status='cancelled' and r.setups is null
-                        and r.quality is null and r.quality_source_run_id is null and c.cache_key is null
+                        and r.quality->>'unassessedMinutes'='205' and r.quality_source_run_id=r.id and c.cache_key is null
                         and not exists(select 1 from replay_quality_intervals where run_id=r.id)
                         and not exists(select 1 from replay_cache where quality_source_run_id=r.id)
                         else r.status='done' and not r.cache_hit and r.error is null and r.setups=$4 and c.setups=r.setups
@@ -1438,7 +1445,7 @@ mod evaluation_tests {
                     } else {
                         assert_eq!(terminal(retry).await,"failed");
                         let error: String = sqlx::query_scalar("select error from replay_runs where id=$1 and cache_hit
-                            and setups is null and quality is null and not exists(select 1 from replay_cache where cache_key=$2)")
+                            and setups is null and quality->>'unassessedMinutes'='205' and not exists(select 1 from replay_cache where cache_key=$2)")
                             .bind(retry).bind(&key).fetch_one(&pool).await.unwrap();
                         assert!(error.contains("requested 216, limit 215"),"{error}");
                     }
@@ -1459,7 +1466,7 @@ mod evaluation_tests {
         assert!(route(&stale,"admin").await.is_err());
         setups_db::admission::cancel_replay_run(&pool,run.id).await.unwrap();
         assert_eq!(route(&run,"admin").await.unwrap(),RunOutcome::Cancelled);
-        assert!(sqlx::query_scalar::<_,bool>("select status='cancelled' and setups is null and quality is null
+        assert!(sqlx::query_scalar::<_,bool>("select status='cancelled' and setups is null and quality->>'unassessedMinutes'='205'
             from replay_runs where id=$1").bind(run.id as i32).fetch_one(&pool).await.unwrap());
         assert_eq!(requests.load(SeqCst),before);
         setups_db::runs::cache_clear_all(&pool).await.unwrap();
@@ -1524,10 +1531,82 @@ mod evaluation_tests {
                 assert_eq!(result.unwrap(), RunOutcome::Cancelled); "cancelled"
             } else { assert!(result.is_err(), "{case}"); "failed" };
             let actual: String = sqlx::query_scalar("select status from replay_runs where id=$1 and setups is null
-                and quality is null and not exists(select 1 from replay_cache)
-                and not exists(select 1 from replay_quality_intervals where run_id=$1)")
+                and quality_source_run_id=id and not exists(select 1 from replay_cache)")
                 .bind(run.id as i32).fetch_one(&pool).await.unwrap();
             assert_eq!(actual, status);
+        }
+        use axum::{body::{Body,to_bytes},http::Request};
+        use tower::ServiceExt;
+        let app = crate::replay::replay_router(std::sync::Arc::new(crate::replay::ReplayState {
+            pool:pool.clone(),auth:std::sync::Arc::new(crate::SessionAuth::new(&["fixture".into()])),
+            market_url:String::new(),market_key:String::new(),limits:Default::default(),
+        }));
+        let http = async |id:i64, suffix:&str| {
+            let request = Request::builder().method(if suffix=="/cancel" {"POST"} else {"GET"})
+                .uri(format!("/v1/replay-runs/{id}{suffix}")).header("x-api-key","fixture").body(Body::empty()).unwrap();
+            let response = app.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(),200);
+            serde_json::from_slice::<Value>(&to_bytes(response.into_body(),65536).await.unwrap()).unwrap()
+        };
+        for (id,params,_) in [&long,&short] {
+            for case in ["queued","running","mid","failure"] {
+                let run = if case=="queued" {
+                    let identity = if *id==long.0 { DirectionalTrianglesParams::<true>::IDENTITY }
+                        else { DirectionalTrianglesParams::<false>::IDENTITY };
+                    setups_db::admission::reserve_directional_replay(&pool,identity,&setups_db::admission::AdmissionInstrument {
+                        exchange:"test".into(),category:"linear".into(),symbol:"ABC".into(),
+                    },(660,12960),params,Some(0),&Default::default()).await.unwrap().unwrap()
+                } else { claim(id,params).await };
+                if case=="queued" {
+                    http(run.id,"/cancel").await;
+                } else if case=="running" {
+                    http(run.id,"/cancel").await;
+                    assert_eq!(execute(&run,directional_replay_fixture().0,1).await.unwrap(),RunOutcome::Cancelled);
+                } else if case=="failure" {
+                    assert!(execute(&run,directional_replay_fixture().0,0).await.is_err());
+                } else {
+                    let bound = TriangleRun::begin_directional(&pool,&run,"admin").await.unwrap();
+                    let snapshot = directional_replay_fixture().0;
+                    let mut memory = budget.reserve_replay(12<<20).await.unwrap();
+                    memory.trim_replay(snapshot.retained_bytes() as u64,8<<20);
+                    let side = if *id==long.0 { setups_analytics::TradeDirection::Long } else { setups_analytics::TradeDirection::Short };
+                    let parsed = ExactSnapshot::directional_params((id,"1",side),params).unwrap();
+                    let (tx,mut rx) = tokio::sync::mpsc::channel(1);
+                    let task = snapshot.execute_triangle_replay(&pool,bound,parsed,660,memory,1,65536,&cancel,
+                        Some(Box::new(move |at,token| if at==1020 {
+                            tx.blocking_send(()).unwrap();
+                            tokio::runtime::Handle::current().block_on(tokio::time::timeout(std::time::Duration::from_secs(5),token.cancelled())).unwrap();
+                        })));
+                    let (out,_) = tokio::join!(task,async { rx.recv().await.unwrap(); http(run.id,"/cancel").await });
+                    assert_eq!(out.unwrap(),RunOutcome::Cancelled);
+                }
+                budget.assert_compute_released();
+                let page = http(run.id,"").await;
+                let q = &page["run"]["quality"];
+                let intervals = http(run.id,"/quality-intervals").await;
+                assert_eq!(page["run"]["status"],if case=="failure" {"failed"} else {"cancelled"});
+                assert_eq!(q["state"],"in_progress");
+                assert_eq!(q["requestedMinutes"],205);
+                assert_eq!(intervals["available"],true);
+                let (through,evaluated,missing) = match case {
+                    "mid" => (1080,5,2),
+                    "failure" if *id==long.0 => (720,1,0),
+                    "failure" => (12720,17,184),
+                    _ => (660,0,0),
+                };
+                assert_eq!(q["assessedThroughUnix"],through,"{case}: {q}");
+                assert_eq!(q["evaluatedMinutes"],evaluated);
+                assert_eq!(q["reasonCounts"]["missing_candle"],missing);
+                assert_eq!(q["unassessedMinutes"],205-evaluated-missing);
+                let ranges = intervals["intervals"].as_array().unwrap();
+                assert_eq!(ranges.last().map(|r| r["toUnix"].as_i64().unwrap()).unwrap_or(660),through);
+                if case=="mid" {
+                    assert_eq!(ranges,&vec![json!({"fromUnix":660,"toUnix":960,"reason":"evaluated"}),
+                        json!({"fromUnix":960,"toUnix":1080,"reason":"missing_candle"})]);
+                }
+                assert_eq!(sqlx::query_scalar::<_,i64>("select count(*) from replay_cache").fetch_one(&pool).await.unwrap(),0);
+                eprintln!("{id} {case} through={through} evaluated={evaluated} missing={missing}");
+            }
         }
         let mut results = Vec::new();
         for (id, params, setups) in [long, short] {

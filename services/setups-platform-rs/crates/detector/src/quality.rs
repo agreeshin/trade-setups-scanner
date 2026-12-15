@@ -134,6 +134,13 @@ impl ReplayQualityTracker {
         }
     }
 
+    /// A confirmed gap in an exact minute stream, not exhaustion of the source.
+    pub fn observe_missing(&mut self, open_time_unix: i64) {
+        if open_time_unix < self.end {
+            self.append(open_time_unix + 60, QualityReason::MissingCandle);
+        }
+    }
+
     pub fn finish(&mut self) {
         self.append(self.end, QualityReason::MissingCandle);
         self.quality.state = if self.quality.evaluated_minutes == 0 {
