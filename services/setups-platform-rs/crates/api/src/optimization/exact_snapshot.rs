@@ -2900,7 +2900,7 @@ mod evaluation_tests {
                     assert_eq!(json!(actual.events),json!(ordinary));
                     drop(actual);
                     cancel.cancel();
-                    assert_eq!(source.directional_setups(0,12720,&market_url,"fixture",&cancel).await.err(),Some("study_actual_cancelled"));
+                    assert_eq!(source.clone().directional_setups(0,12720,&market_url,"fixture",&cancel).await.err(),Some("study_actual_cancelled"));
                     assert_eq!(data["eligibility"]["eligible"],false);
                     let denied=client.post(format!("{url}/{id}/actual/refresh")).header("x-api-key","fixture")
                         .json(&json!({})).send().await.unwrap();
@@ -2934,6 +2934,58 @@ mod evaluation_tests {
                     eprintln!("{algorithm} study={id} queued -> completed {side} {frames:?} baseline={baseline} winning shift={shift} TP/SL={}/{} mean={mean} cutoff={} png={} sha256={digest}",
                         cell["tpPct"],cell["slPct"],snapshot["observationCutoff"],png.len());
                     assert!(png_hashes.insert(digest));
+                    // Private staging only: real claimed jobs, no refresh endpoint or publication.
+                    use setups_db::study_actual as actual_db;
+                    use crate::study_actual::model::Source;
+                    let stop=CancellationToken::new();
+                    for cutoff in [900,48720,48840] {
+                        let name=format!("stage-{id}-{cutoff}");
+                        let admission=actual_db::admit(&pool,actual_db::Request {
+                            owner:"admin",study:id,job:&name,start:source.execution_started_at,cutoff,
+                            source:&json!(&*source),identity:&source.source_identity,work:cutoff/60,limits:&Default::default(),
+                        }).await.unwrap();
+                        assert!(matches!(admission,actual_db::Admission::Created(_)),"{admission:?}");
+                        let job=actual_db::claim(&pool,1).await.unwrap().unwrap();
+                        let stage=async |j:&actual_db::Job| Source::stage_directional(&pool,j,&market_url,"fixture",&stop).await;
+                        let mut wrong=job.clone();
+                        wrong.source["tpPct"]=json!(99);
+                        assert_eq!(stage(&wrong).await.unwrap_err(),"study_actual_source_invalid");
+                        for mut stale in [job.clone(),job.clone(),job.clone(),job.clone()].into_iter().enumerate() {
+                            match stale.0 {0=>stale.1.token+=1,1=>stale.1.revision+=1,2=>stale.1.cutoff+=60,_=>stale.1.job_id.push('x')}
+                            assert_eq!(stage(&stale.1).await.unwrap_err(),"study_actual_fence_lost");
+                        }
+                        let result=stage(&job).await.unwrap();
+                        budget.assert_compute_released();
+                        assert_eq!(stage(&job).await.unwrap_err(),"study_actual_fence_lost");
+                        let (batch,run,events,rows):(i32,i32,Value,Value)=sqlx::query_as("select r.batch_id,r.id,r.setups,
+                            coalesce((select jsonb_agg(s.row_data) from study_actual_setups s where s.run_id=r.id and s.revision=$2),'[]'::jsonb)
+                            from replay_runs r where actual_study_id=$1 and actual_revision=$2 and actual_job_id=$3 and symbol=$4 and origin='study_actual'")
+                            .bind(id).bind(job.revision).bind(&name).bind(symbol).fetch_one(&pool).await.unwrap();
+                        let n=usize::from(cutoff>=48720);
+                        assert_eq!(events.as_array().unwrap().len(),n);
+                        assert_eq!(rows.as_array().unwrap().len(),n);
+                        assert_eq!(result["totals"]["total"],n);
+                        assert!(!actual_db::directional_stage_matches(&pool,&job,batch,1,n as i64+1).await.unwrap());
+                        if n>0 {
+                            assert_eq!(events[0]["algorithmId"],algorithm);
+                            assert_eq!(events[0]["closeTimeUnix"],48720);
+                            assert_eq!(rows[0]["setupTimeUnix"],48720);
+                            assert_eq!(rows[0]["direction"],side);
+                            assert_eq!(rows[0]["observedThroughUnix"],cutoff);
+                            assert_eq!(rows[0]["status"],if cutoff==48720 {"no_data"} else if side=="long" {"tp"} else {"sl"});
+                            assert_eq!(rows[0]["riskReturn"],result["totals"]["meanR"]);
+                        }
+                        assert!(actual_db::page(&pool,"admin",id,job.revision,0,20).await.unwrap().is_none());
+                        assert!(setups_db::runs::get_replay_batch(&pool,batch.into()).await.unwrap().is_none());
+                        assert!(setups_db::runs::get_run_full(&pool,run.into()).await.unwrap().is_none());
+                        let head=actual_db::get(&pool,"admin",id).await.unwrap().unwrap();
+                        assert_eq!(head["status"],"running");
+                        assert!(head["totals"].is_null() && head["report"].is_null() && head["last_setup_close_unix"].is_null());
+                        eprintln!("{algorithm} staged revision={} cutoff={cutoff} hidden rows={n} totals={}",job.revision,result["totals"]);
+                        actual_db::fail(&pool,&job,"fixture_cleanup").await.unwrap();
+                    }
+                    assert_eq!(sqlx::query("delete from study_actualizations where study_id=$1 and status='failed' and batch_id is null")
+                        .bind(id).execute(&pool).await.unwrap().rows_affected(),1);
                 }
                 assert_eq!(sqlx::query_scalar::<_,i64>("select count(*) from optimization_studies").fetch_one(&pool).await.unwrap(),3);
                 assert_eq!(sqlx::query_scalar::<_,i64>("select count(*) from study_actualizations").fetch_one(&pool).await.unwrap(),0);

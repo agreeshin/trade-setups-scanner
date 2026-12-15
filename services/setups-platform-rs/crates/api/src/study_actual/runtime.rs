@@ -1124,6 +1124,27 @@ impl Source {
     pub(crate) async fn directional_result(
         self: &Arc<Self>, cutoff: i64, url: &str, key: &str, cancel: &CancellationToken,
     ) -> Result<Value, &'static str> {
+        self.collect_directional(cutoff, url, key, cancel, None).await
+    }
+
+    pub(crate) async fn stage_directional(
+        pool: &sqlx::PgPool, job: &Job, url: &str, key: &str, cancel: &CancellationToken,
+    ) -> Result<Value, &'static str> {
+        if cancel.is_cancelled() { return Err("study_actual_cancelled"); }
+        let source = Arc::new(super::model::original_source(pool, job.study, &job.owner).await?);
+        if source.source_identity != job.identity || json!(&*source) != job.source || source.continuous
+            || job.cutoff % 60 != 0 || job.cutoff < source.replay_start()?.timestamp()
+            || ExactSnapshot::directional_params((&source.algorithm_id, &source.algorithm_version, source.direction), &source.params).is_err()
+        { return Err("study_actual_source_invalid"); }
+        let batch = db::create_directional_stage(pool, job).await.map_err(|_| "study_actual_storage_unavailable")?
+            .ok_or("study_actual_fence_lost")?;
+        source.collect_directional(job.cutoff, url, key, cancel, Some((pool, job, batch))).await
+    }
+
+    async fn collect_directional(
+        self: &Arc<Self>, cutoff: i64, url: &str, key: &str, cancel: &CancellationToken,
+        stage: Option<(&sqlx::PgPool, &Job, i32)>,
+    ) -> Result<Value, &'static str> {
         if self.instruments.is_empty() { return Err("study_actual_instrument_unavailable"); }
         let first = first_signal_open(self.replay_start()?);
         let mut summary = self.directional_aggregate(cutoff);
@@ -1135,8 +1156,8 @@ impl Source {
         for (index, instrument) in self.instruments.iter().enumerate() {
             if cancel.is_cancelled() { return Err("study_actual_cancelled"); }
             let batch = self.clone().directional_setups(index, cutoff, url, key, cancel).await?;
-            let (id, mut item) = if let Some(batch) = batch {
-                summary = summary.add(&batch)?;
+            let (id, mut item) = if let Some(batch) = &batch {
+                summary = summary.add(batch)?;
                 present += batch.quality.quality().evaluated_minutes;
                 let snapshot = &batch.snapshot;
                 (snapshot.instrument_id, json!({"readFromUnix":snapshot.canonical_start,
@@ -1169,9 +1190,41 @@ impl Source {
             item["observedThroughUnix"] = json!(cutoff);
             bytes += serde_json::to_vec(&item).map_err(|_| "study_actual_manifest_invalid")?.len();
             if bytes > 1024 * 1024 { return Err("study_actual_manifest_budget_exceeded"); }
+            if let Some((pool, job, batch_id)) = stage {
+                let batch = batch.as_ref().ok_or("study_actual_source_invalid")?;
+                let mut rows = Vec::with_capacity(batch.outcomes.len());
+                for (event, outcome) in batch.events.iter().zip(&batch.outcomes) {
+                    let (open, close, _) = event.signal()?;
+                    if open < first || open.checked_add(60) != Some(close) || close > cutoff
+                        || outcome.entry_time_unix.into_iter().chain(outcome.close_time_unix).any(|t| t > cutoff - 60)
+                    { return Err("study_actual_output_invalid"); }
+                    let mut row = json!(outcome);
+                    row["symbol"] = json!(instrument.symbol);
+                    row["exchange"] = json!(instrument.exchange);
+                    row["category"] = json!(instrument.category);
+                    row["studyId"] = json!(job.study);
+                    row["slotId"] = Value::Null;
+                    row["direction"] = json!(self.direction);
+                    row["setupTimeUnix"] = json!(close);
+                    rows.push(row);
+                }
+                let emitted = json!(batch.events);
+                if serde_json::to_vec(&emitted).map_err(|_| "study_actual_output_invalid")?.len()
+                    + serde_json::to_vec(&rows).map_err(|_| "study_actual_output_invalid")?.len() > MAX_INSTRUMENT_OUTPUT
+                { return Err("study_actual_output_budget_exceeded"); }
+                if cancel.is_cancelled() { return Err("study_actual_cancelled"); }
+                if !db::append(pool, job, batch_id, db::InstrumentOutput {
+                    exchange: &instrument.exchange, category: &instrument.category, symbol: &instrument.symbol,
+                    emitted: &emitted, rows: &rows, quality: &item["quality"],
+                }).await.map_err(|_| "study_actual_storage_or_output_budget")? { return Err("study_actual_fence_lost"); }
+            }
             manifest.push(item);
         }
         if summary.seen.len() != self.instruments.len() { return Err("study_actual_instrument_unavailable"); }
+        if let Some((pool, job, batch)) = stage {
+            if !db::directional_stage_matches(pool, job, batch, manifest.len() as i64, summary.period.total as i64)
+                .await.map_err(|_| "study_actual_storage_unavailable")? { return Err("study_actual_stage_mismatch"); }
+        }
         let daily: Vec<_> = summary.daily().map(|(day, mut counts)| {
             counts["dayUnix"] = json!(day);
             counts["plotAtUnix"] = json!((day as f64).max(self.start_unix).min(cutoff as f64));

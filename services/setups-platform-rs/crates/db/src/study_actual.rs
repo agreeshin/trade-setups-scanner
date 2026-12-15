@@ -360,7 +360,36 @@ pub async fn progress(
         .bind(&job.owner).bind(job.study).bind(job.revision).bind(job.token).bind(stage).bind(progress).execute(pool).await?.rows_affected()==1)
 }
 
+/// A directional attempt starts with no batch and must account for every staged run before handoff.
+pub async fn directional_stage_matches(pool: &PgPool, job: &Job, batch: i32, runs: i64, rows: i64) -> Result<bool, DbError> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("select 1 from study_actualizations where owner_id=$1 and study_id=$2 for update")
+        .bind(&job.owner).bind(job.study).execute(&mut *tx).await?;
+    if !fence(&mut tx, job).await? { return Ok(false); }
+    let matches: bool = sqlx::query_scalar("select exists(select 1 from study_actualizations a
+        where owner_id=$1 and study_id=$2 and job_id=$3 and observed_through_unix=$4 and source=$5
+        and batch_id=$6 and (
+            (select count(*) from replay_runs r where r.batch_id=$6 and r.owner_id=a.owner_id
+                and r.actual_study_id=a.study_id and r.actual_revision=a.revision and r.actual_job_id=a.job_id
+                and r.origin='study_actual' and r.status='done')=$7
+            and (select coalesce(sum(jsonb_array_length(setups)),0) from replay_runs where batch_id=$6)=$8
+            and (select count(*) from study_actual_setups s join replay_runs r on r.id=s.run_id
+                where r.batch_id=$6 and s.owner_id=a.owner_id and s.study_id=a.study_id and s.revision=a.revision)=$8))")
+        .bind(&job.owner).bind(job.study).bind(&job.job_id).bind(job.cutoff).bind(&job.source)
+        .bind(batch).bind(runs).bind(rows).fetch_one(&mut *tx).await?;
+    tx.commit().await?;
+    Ok(matches)
+}
+
 pub async fn create_batch(pool: &PgPool, job: &Job) -> Result<Option<i32>, DbError> {
+    create_batch_inner(pool, job, false).await
+}
+
+pub async fn create_directional_stage(pool: &PgPool, job: &Job) -> Result<Option<i32>, DbError> {
+    create_batch_inner(pool, job, true).await
+}
+
+async fn create_batch_inner(pool: &PgPool, job: &Job, fresh: bool) -> Result<Option<i32>, DbError> {
     let mut tx = pool.begin().await?;
     sqlx::query("select 1 from study_actualizations where owner_id=$1 and study_id=$2 for update")
         .bind(&job.owner)
@@ -368,6 +397,11 @@ pub async fn create_batch(pool: &PgPool, job: &Job) -> Result<Option<i32>, DbErr
         .execute(&mut *tx)
         .await?;
     if !fence(&mut tx, job).await? {
+        return Ok(None);
+    }
+    if fresh && !sqlx::query_scalar::<_,bool>("select exists(select 1 from study_actualizations where owner_id=$1 and study_id=$2
+        and job_id=$3 and observed_through_unix=$4 and source=$5 and batch_id is null)")
+        .bind(&job.owner).bind(job.study).bind(&job.job_id).bind(job.cutoff).bind(&job.source).fetch_one(&mut *tx).await? {
         return Ok(None);
     }
     let existing: Option<i32> = sqlx::query_scalar(
