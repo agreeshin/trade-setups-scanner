@@ -321,7 +321,10 @@ pub fn canonical_candidate_key(candidate: &StudyCandidate) -> Result<String, Stu
             *text = normalized_decimal(text)?;
         }
     }
-    let analytics = &candidate.analytics;
+    candidate_key_with_analytics(params, &candidate.analytics)
+}
+
+pub(crate) fn candidate_key_with_analytics(params: impl serde::Serialize, analytics: &AnalyticsParams) -> Result<String, StudyError> {
     let price_change = if analytics.time_shift_minutes == 0 {
         // Entry is the same close, so nonpositive gates always pass. Preserve
         // every positive threshold: the scalar f64 kernel can round a tiny

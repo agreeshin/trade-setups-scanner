@@ -6,6 +6,7 @@ use rand::{Rng, seq::SliceRandom};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use setups_domain::triangles::{TRIANGLES_IDENTITY, TriangleSearchDomains, TrianglesParams};
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -27,8 +28,25 @@ enum ContinuousBatch {
 #[derive(Clone, Copy)]
 enum SearchParameters<'a> {
     Numeric(Option<&'a ManualParameterContract>),
+    Triangles,
     #[cfg(feature = "replay-test-support")]
     Fixture,
+}
+
+fn triangle_params(params: &ParamMap) -> Result<ParamMap, StudyError> {
+    let typed: TrianglesParams = serde_json::from_value(serde_json::json!(params))
+        .map_err(|e| invalid(e.to_string()))?;
+    let mut effective: ParamMap = serde_json::from_value(serde_json::json!(typed))
+        .map_err(|e| invalid(e.to_string()))?;
+    for value in effective.values_mut() {
+        if value.is_f64() && value.as_f64() == Some(0.0) { *value = serde_json::json!(0.0); }
+    }
+    Ok(effective)
+}
+
+/// Candidate identity only, not a numeric search or execution registration.
+pub fn canonical_triangle_candidate_key(candidate: &StudyCandidate) -> Result<String, StudyError> {
+    SearchParameters::Triangles.key(candidate)
 }
 
 impl SearchParameters<'_> {
@@ -37,6 +55,8 @@ impl SearchParameters<'_> {
             Self::Numeric(_) => {
                 if let Value::String(text) = value { *text = normalized_decimal(text)?; }
             }
+            // Typed baseline and domains are normalized before dimension construction.
+            Self::Triangles => (),
             #[cfg(feature = "replay-test-support")]
             Self::Fixture => value.sort_all_objects(),
         }
@@ -46,6 +66,13 @@ impl SearchParameters<'_> {
     fn key(self, candidate: &StudyCandidate) -> Result<String, StudyError> {
         match self {
             Self::Numeric(_) => canonical_candidate_key(candidate),
+            Self::Triangles => {
+                crate::validation::validate_analytics(&candidate.analytics)?;
+                crate::evaluation::candidate_key_with_analytics(
+                    (TRIANGLES_IDENTITY.algorithm_id, TRIANGLES_IDENTITY.version, triangle_params(&candidate.params)?),
+                    &candidate.analytics,
+                )
+            }
             #[cfg(feature = "replay-test-support")]
             Self::Fixture => {
                 let mut value = serde_json::json!(candidate);
@@ -59,6 +86,8 @@ impl SearchParameters<'_> {
         match self {
             Self::Numeric(Some(module)) => module.validate_params(params),
             Self::Numeric(None) => parse_params(id, params).map(|_| ()),
+            Self::Triangles if id == TRIANGLES_IDENTITY.algorithm_id => triangle_params(params).map(drop),
+            Self::Triangles => Err(invalid("unknown_algorithm")),
             #[cfg(feature = "replay-test-support")]
             Self::Fixture => crate::continuous::fixture::candidate_warmup(&serde_json::json!(params)).map(|_| ()),
         }
@@ -130,13 +159,25 @@ impl Search {
     }
 
     fn with_rng(spec: &StudyRequest, durable: bool, parameters: SearchParameters<'_>) -> Result<Self, StudyError> {
+        let normalized_domains;
+        let (params, algorithm_search) = if matches!(parameters, SearchParameters::Triangles) {
+            if (spec.algorithm_id.as_str(),spec.algorithm_version.as_str()) !=
+                (TRIANGLES_IDENTITY.algorithm_id,TRIANGLES_IDENTITY.version) {
+                return Err(invalid("expected triangles@1"));
+            }
+            let domains = TriangleSearchDomains::new(spec.algorithm_search.clone()).map_err(invalid)?;
+            normalized_domains = domains.dimensions().map(|(key, values)| (key.to_owned(), values.to_vec())).collect();
+            (triangle_params(&spec.algorithm_params)?, &normalized_domains)
+        } else {
+            (spec.algorithm_params.clone(), &spec.algorithm_search)
+        };
         let baseline = StudyCandidate {
-            params: spec.algorithm_params.clone(),
+            params,
             analytics: spec.analytics_params.clone(),
         };
         let mut dimensions = Vec::new();
         for (algorithm, domains) in [
-            (true, &spec.algorithm_search),
+            (true, algorithm_search),
             (false, &spec.analytics_search),
         ] {
             for (key, domain) in domains {
@@ -887,6 +928,7 @@ fn run_engine(
     match (continuous, parameters) {
         #[cfg(feature = "replay-test-support")]
         (Some(context), SearchParameters::Fixture) => crate::continuous::fixture::validate_search(spec, context, input)?,
+        (_, SearchParameters::Triangles) => return Err(invalid("triangle search execution unavailable")),
         (Some(context), SearchParameters::Numeric(_)) => validate_continuous_request(spec, context)?,
         (None, SearchParameters::Numeric(Some(module))) => { module.required_input_bounds(spec)?; }
         (None, SearchParameters::Numeric(None)) => validate_request(spec, &default_parameter_descriptors(&spec.algorithm_id)?)?,
@@ -1183,6 +1225,7 @@ fn run_engine(
                             .max_working_bytes
                             .saturating_sub(retained_matrices);
                         let raw = match match parameters {
+                            SearchParameters::Triangles => Err(invalid("triangle search execution unavailable")),
                             SearchParameters::Numeric(_) => crate::continuous::materialize_inner(
                                 spec, input, candidates[0], context, &continuous_limits,
                                 stats.as_ref().expect("validated stats"), &control, pair,
@@ -1492,7 +1535,7 @@ fn execution_limits(limits: &StudyLimits) -> [usize; 6] {
 fn request_hash(spec: &StudyRequest, parameters: SearchParameters<'_>) -> Result<String, StudyError> {
     use sha2::{Digest, Sha256};
     let bytes = match parameters {
-        SearchParameters::Numeric(_) => serde_json::to_vec(spec),
+        SearchParameters::Numeric(_) | SearchParameters::Triangles => serde_json::to_vec(spec),
         #[cfg(feature = "replay-test-support")]
         SearchParameters::Fixture => {
             let mut value = serde_json::to_value(spec).map_err(checkpoint_error)?;
@@ -2027,6 +2070,79 @@ mod tests {
     use super::*;
     use rand::{SeedableRng, rngs::StdRng};
     use serde_json::json;
+
+    #[test]
+    fn triangle_key_defaults_order_modes_and_legacy_bytes() {
+        let candidate = |params| StudyCandidate {
+            params: serde_json::from_value(params).unwrap(),
+            analytics: AnalyticsParams::default(),
+        };
+        let key = |params| canonical_triangle_candidate_key(&candidate(params)).unwrap();
+        assert_eq!(key(json!({})), key(json!(TrianglesParams::default())));
+        assert_eq!(key(json!({"touchAtr":-0.0})), key(json!({"touchAtr":0})));
+        let mut keys = BTreeSet::new();
+        for mode in ["recognition", "breakout", "retest"] {
+            for frames in [["1m","2h"],["2h","1m"]] {
+                assert!(keys.insert(key(json!({"timeframes":frames,"signalMode":mode}))));
+            }
+        }
+        for value in [json!({"signalMode":"bad"}), json!({"timeframes":["1m","1m"]}),
+            json!({"minBars":200}), json!({"minUpperThirdPct":90}), json!({"touchAtr":"0.2"})] {
+            assert!(canonical_triangle_candidate_key(&candidate(value)).is_err());
+        }
+        let mut a = candidate(json!({}));
+        a.analytics.cluster_enabled = false;
+        let original = canonical_triangle_candidate_key(&a).unwrap();
+        a.analytics.cluster_gap_minutes = 2;
+        a.analytics.price_change_pct = Some(-1.0);
+        assert_eq!(canonical_triangle_candidate_key(&a).unwrap(), original);
+        a.analytics.time_shift_minutes = 1;
+        assert_ne!(canonical_triangle_candidate_key(&a).unwrap(), original);
+        let numeric = SearchParameters::Numeric(None);
+        assert_eq!(numeric.key(&candidate(json!({"windowMinutes":5,"priceGrowthPct":"4.00"}))).unwrap(),
+            r#"[{"priceGrowthPct":"4","windowMinutes":5},true,480,0,null]"#);
+        assert!(numeric.key(&candidate(json!({"signalMode":"recognition"}))).is_err());
+    }
+
+    #[test]
+    fn triangle_key_proposals_skip_invalid_pairs_and_restore_seen() {
+        let mut spec = toy_spec();
+        spec.algorithm_id = "triangles".into();
+        spec.algorithm_version = "1".into();
+        spec.algorithm_params = serde_json::from_value(json!({"timeframes":["1m","2h"]})).unwrap();
+        spec.algorithm_search = serde_json::from_value(json!({
+            "signalMode":["recognition","breakout","retest"],"timeframes":[["1m","2h"],["2h","1m"]],
+            "minBars":[8,200],"maxBars":[180,200],"minUpperThirdPct":[20,90],"minLowerThirdPct":[20,10]
+        })).unwrap();
+        let parameters = SearchParameters::Triangles;
+        let mut search = Search::with_rng(&spec,true,parameters).unwrap();
+        assert!(search.baseline_coordinates.is_some());
+        let mut keys = HashSet::new();
+        while let Some(p) = search.next_controlled(||false,parameters).unwrap() {
+            let key = canonical_triangle_candidate_key(&p.candidate).unwrap();
+            assert!(keys.insert(key));
+            search.observe(&p,None,keys.len()-1);
+        }
+        assert!(search.invalid > 0);
+        assert_eq!(keys.len(), 3*2*3*3);
+        assert_eq!(search.seen,keys);
+        let identity = ManualCheckpointIdentity {snapshot_hash:"frozen",captured_at:"test",observation_cutoff:180};
+        let limits = StudyLimits::default();
+        let info = ContinuousCheckpointInfo {sequence:1,progress:StudyProgress {
+            phase:StudyPhase::Refinement,evaluated_candidates:keys.len(),scorable_candidates:0,
+            max_trials:spec.max_trials,elapsed_seconds:1.,best_score:None,
+        }};
+        let state = checkpoint_state(&search,&spec,parameters,identity,OPTIMIZER_VERSION,&limits,
+            &info,&None,&None,true,keys.len(),Duration::from_secs(1),keys.len()).unwrap();
+        let mut restored: Checkpoint<Search> = serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
+        let check = |state: &Checkpoint<Search>| validate_checkpoint(state,&spec,identity,OPTIMIZER_VERSION,&limits,parameters);
+        check(&restored).unwrap();
+        restored.search.seen.remove(&parameters.key(&search.baseline).unwrap());
+        restored.search.seen.insert("wrong-key".into());
+        assert!(check(&restored).is_err());
+        spec.algorithm_version = "2".into();
+        assert!(Search::with_rng(&spec,true,parameters).is_err());
+    }
 
     #[cfg(feature = "replay-test-support")]
     #[test]

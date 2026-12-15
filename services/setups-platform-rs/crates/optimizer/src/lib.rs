@@ -32,6 +32,7 @@ pub use input_codec::{
     FrozenInputCodecLimits, FrozenInputDigest, read_frozen_input, write_frozen_input,
 };
 pub use search::run_study;
+pub use search::canonical_triangle_candidate_key;
 pub use search::run_study_with_original_minutes;
 pub use search::{search_continuous_resumable, search_continuous_budgeted, search_continuous_packets};
 pub use search::{search_manual_resumable, search_manual_budgeted, export_manual_checkpoint_partial};
