@@ -12,6 +12,8 @@ use tokio::sync::{mpsc,oneshot};
 // Both owners use the same v2 codec lifecycle; legacy functions below are unchanged.
 #[allow(unused_imports)]
 pub(super) use crate::continuous::frozen::resistance;
+#[path = "manual_frozen_triangles.rs"]
+pub(super) mod triangles;
 
 fn error(error:impl std::fmt::Display)->JobError {JobError::new("manual_frozen_input",error.to_string())}
 fn database(error:setups_db::DbError)->JobError {
@@ -43,25 +45,32 @@ impl Write for Writer {
 pub(super) async fn persist(pool:&PgPool,job:&Job,input:Arc<StudyInput>,identity:&Value,observation_cutoff:i64,max_decoded:usize,limits:&Limits,stop:&tokio_util::sync::CancellationToken)->Result<(),JobError> {
     let cap=db::reserve(pool,job,identity,max_decoded.saturating_mul(3),limits).await.map_err(database)?;
     let hash=input.snapshot_hash.clone();let captured_at=input.captured_at.clone();
+    let (digest,chunks)=encode(pool,job,max_decoded,cap,limits,stop,None,move|writer,codec|core::write_frozen_input(&input,writer,codec)).await?;
+    let snapshot=SnapshotManifest{version:1,codec:"framed-cbor-1".into(),chunks,encoded_bytes:digest.encoded_bytes,
+        sha256:digest.sha256.iter().map(|b|format!("{b:02x}")).collect(),snapshot_hash:hash,captured_at};
+    db::seal(pool,job,&snapshot,observation_cutoff,limits).await.map_err(database)
+}
+async fn encode<T:Send+'static>(pool:&PgPool,job:&Job,max_decoded:usize,cap:usize,limits:&Limits,stop:&tokio_util::sync::CancellationToken,exact:Option<&Value>,
+    codec_fn:impl FnOnce(&mut Writer,&FrozenInputCodecLimits)->Result<T,core::StudyError>+Send+'static)->Result<(T,u32),JobError> {
     let codec=codec_limits(max_decoded,cap);let(sender,mut receiver)=mpsc::channel::<Chunk>(1);
     let worker=tokio::task::spawn_blocking(move|| {
         let mut writer=Writer{sender,buffer:Vec::with_capacity(CHUNK_BYTES),next:0};
-        let digest=core::write_frozen_input(&input,&mut writer,&codec)?;
+        let digest=codec_fn(&mut writer,&codec)?;
         writer.flush().map_err(|e|core::StudyError::Execution(e.to_string()))?;
         Ok::<_,core::StudyError>((digest,writer.next))
     });
     let pumped=async {
         loop {
             let chunk=tokio::select!{biased;_=stop.cancelled()=>return Err(error("manual_shutdown_deferred")),chunk=receiver.recv()=>match chunk{Some(chunk)=>chunk,None=>break}};
-            db::write_chunk(pool,job,chunk.index,&chunk.bytes,limits).await.map_err(database)?;
+            match exact {
+                Some(id)=>db::triangles::write(pool,job,id,chunk.index,&chunk.bytes,limits).await,
+                None=>db::write_chunk(pool,job,chunk.index,&chunk.bytes,limits).await,
+            }.map_err(database)?;
             let _=chunk.ack.send(());
         }Ok::<_,JobError>(())
     }.await;
     drop(receiver);let encoded=worker.await.map_err(error);pumped?;
-    let(digest,chunks)=encoded?.map_err(error)?;
-    let snapshot=SnapshotManifest{version:1,codec:"framed-cbor-1".into(),chunks,encoded_bytes:digest.encoded_bytes,
-        sha256:digest.sha256.iter().map(|b|format!("{b:02x}")).collect(),snapshot_hash:hash,captured_at};
-    db::seal(pool,job,&snapshot,observation_cutoff,limits).await.map_err(database)
+    encoded?.map_err(error)
 }
 struct Reader {receiver:mpsc::Receiver<Chunk>,current:Option<Chunk>,position:usize}
 impl Read for Reader {
@@ -75,19 +84,27 @@ impl Read for Reader {
     }
 }
 pub(super) async fn load(pool:&PgPool,job:&Job,snapshot:&SnapshotManifest,max_decoded:usize,stop:&tokio_util::sync::CancellationToken)->Result<StudyInput,JobError> {
-    let encoded=usize::try_from(snapshot.encoded_bytes).map_err(error)?;snapshot.validate(max_decoded.saturating_mul(3)).map_err(error)?;
+    snapshot.validate(max_decoded.saturating_mul(3)).map_err(error)?;
+    let(input,digest)=decode(pool,job,snapshot,max_decoded,stop,None,|reader,codec|core::read_frozen_input(reader,codec)).await?;
+    let hash:String=digest.sha256.iter().map(|b|format!("{b:02x}")).collect();
+    if digest.encoded_bytes!=snapshot.encoded_bytes || hash!=snapshot.sha256 || input.snapshot_hash!=snapshot.snapshot_hash || input.captured_at!=snapshot.captured_at {return Err(error("snapshot checksum/provenance mismatch"));}
+    db::status(pool,job).await.map_err(database)?;Ok(input)
+}
+async fn decode<T:Send+'static>(pool:&PgPool,job:&Job,snapshot:&SnapshotManifest,max_decoded:usize,stop:&tokio_util::sync::CancellationToken,exact:Option<&Value>,
+    codec_fn:impl FnOnce(&mut Reader,&FrozenInputCodecLimits)->Result<T,core::StudyError>+Send+'static)->Result<T,JobError> {
+    let encoded=usize::try_from(snapshot.encoded_bytes).map_err(error)?;
     let codec=codec_limits(max_decoded,encoded);let(sender,receiver)=mpsc::channel::<Chunk>(1);
-    let worker=tokio::task::spawn_blocking(move||core::read_frozen_input(&mut Reader{receiver,current:None,position:0},&codec));
+    let worker=tokio::task::spawn_blocking(move||codec_fn(&mut Reader{receiver,current:None,position:0},&codec));
     let pumped=async {
         for index in 0..snapshot.chunks {
             if stop.is_cancelled(){return Err(error("manual_shutdown_deferred"));}
-            let bytes=db::read_chunk(pool,job,snapshot,index).await.map_err(database)?;let(ack,received)=oneshot::channel();
+            let bytes=match exact {
+                Some(id)=>db::triangles::read(pool,job,id,snapshot,index).await,
+                None=>db::read_chunk(pool,job,snapshot,index).await,
+            }.map_err(database)?;let(ack,received)=oneshot::channel();
             sender.send(Chunk{index,bytes,ack}).await.map_err(error)?;received.await.map_err(error)?;
         }Ok::<_,JobError>(())
     }.await;
     drop(sender);let decoded=worker.await.map_err(error);pumped?;
-    let(input,digest)=decoded?.map_err(error)?;
-    let hash:String=digest.sha256.iter().map(|b|format!("{b:02x}")).collect();
-    if digest.encoded_bytes!=snapshot.encoded_bytes || hash!=snapshot.sha256 || input.snapshot_hash!=snapshot.snapshot_hash || input.captured_at!=snapshot.captured_at {return Err(error("snapshot checksum/provenance mismatch"));}
-    db::status(pool,job).await.map_err(database)?;Ok(input)
+    decoded?.map_err(error)
 }

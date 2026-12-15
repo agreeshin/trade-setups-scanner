@@ -219,9 +219,7 @@ fn with_input<'a, I: Iterator<Item = (i64, Option<ExactOhlcv>)> + Clone, R>(
             return Err(mismatch());
         }
     }
-    use sha2::{Digest, Sha256};
-    let mut hash = Sha256::new();
-    hash.update(b"triangles@1/exact-v2");
+    let mut hash = TriangleInputHash::new(spec)?;
     let captured_at = by_id.values().map(|p|&p.captured_at).max().ok_or_else(mismatch)?.clone();
     let mut instruments = Vec::with_capacity(spec.instruments.len());
     for instrument in &spec.instruments {
@@ -229,14 +227,7 @@ fn with_input<'a, I: Iterator<Item = (i64, Option<ExactOhlcv>)> + Clone, R>(
         let canonical_start = prefix.canonical_start;
         let cutoff = prefix.cutoff;
         let end = cutoff.min(bounds.candles_to_unix);
-        hash.update(prefix.instrument_id.to_le_bytes());
-        for field in [&prefix.captured_at,&prefix.epoch,&prefix.revision] {
-            hash.update((field.len() as u64).to_le_bytes());
-            hash.update(field.as_bytes());
-        }
-        hash.update(cutoff.to_le_bytes());
-        hash.update(canonical_start.to_le_bytes());
-        hash.update(end.to_le_bytes());
+        hash.source(prefix);
         let mut candles = Vec::new();
         let mut next = canonical_start;
         for (at, row) in prefix.minutes.clone().take_while(|(at, _)| *at < cutoff) {
@@ -249,13 +240,7 @@ fn with_input<'a, I: Iterator<Item = (i64, Option<ExactOhlcv>)> + Clone, R>(
                 ));
             }
             next += 60;
-            hash.update([u8::from(row.is_some())]);
-            if let Some(bar) = row {
-                hash.update(at.to_le_bytes());
-                for v in [bar.open, bar.high, bar.low, bar.close, bar.volume] {
-                    hash.update(v.units().to_le_bytes());
-                }
-            }
+            hash.minute(at,row);
             if at < bounds.candles_from_unix || at >= end {
                 continue;
             }
@@ -295,11 +280,44 @@ fn with_input<'a, I: Iterator<Item = (i64, Option<ExactOhlcv>)> + Clone, R>(
     }
     let input = StudyInput {
         instruments,
-        snapshot_hash: format!("{:x}", hash.finalize()),
+        snapshot_hash: hash.finish().0,
         captured_at,
     };
     limit("candidate_working_bytes", working, limits.max_working_bytes)?;
     run(&input, working, &bindings)
+}
+
+use sha2::{Digest,Sha256};
+
+pub struct TriangleInputHash {
+    hash: Sha256, from:i64, end:i64, observed:Option<i64>, fallback:i64,
+}
+impl TriangleInputHash {
+    pub fn new(spec:&StudyRequest)->Result<Self,StudyError>{
+        let bounds=validation::input_bounds_with_warmup(spec,0)?;
+        let mut hash=Sha256::new();
+        hash.update(b"triangles@1/exact-v2");
+        Ok(Self{hash,from:bounds.candles_from_unix,end:bounds.candles_to_unix,observed:None,fallback:spec.to_unix})
+    }
+    pub fn source<I>(&mut self,prefix:&TrianglePrefix<I>){
+        self.hash.update(prefix.instrument_id.to_le_bytes());
+        for field in [&prefix.captured_at,&prefix.epoch,&prefix.revision] {
+            self.hash.update((field.len() as u64).to_le_bytes());
+            self.hash.update(field.as_bytes());
+        }
+        self.hash.update(prefix.cutoff.to_le_bytes());
+        self.hash.update(prefix.canonical_start.to_le_bytes());
+        self.hash.update(prefix.cutoff.min(self.end).to_le_bytes());
+    }
+    pub fn minute(&mut self,at:i64,row:Option<ExactOhlcv>){
+        self.hash.update([u8::from(row.is_some())]);
+        if let Some(bar)=row {
+            self.hash.update(at.to_le_bytes());
+            for v in [bar.open,bar.high,bar.low,bar.close,bar.volume] {self.hash.update(v.units().to_le_bytes());}
+            if at>=self.from && at<self.end {self.observed=Some(self.observed.map_or(at+60,|v|v.max(at+60)));}
+        }
+    }
+    pub fn finish(self)->(String,i64){(format!("{:x}",self.hash.finalize()),self.observed.unwrap_or(self.fallback).min(self.end))}
 }
 
 fn evaluate<I: Iterator<Item = (i64, Option<ExactOhlcv>)> + Clone>(

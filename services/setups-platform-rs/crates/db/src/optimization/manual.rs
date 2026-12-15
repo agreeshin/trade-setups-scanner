@@ -10,6 +10,8 @@ use crate::continuous::frozen::StoredManifest;
 
 #[path = "manual_resistance.rs"]
 pub mod resistance;
+#[path = "manual_triangles.rs"]
+pub mod triangles;
 
 pub const MAX_RUNTIME_BYTES: i64 = 64 * 1024 * 1024 * 1024;
 

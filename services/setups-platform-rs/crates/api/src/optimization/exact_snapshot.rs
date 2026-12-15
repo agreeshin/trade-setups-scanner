@@ -82,7 +82,7 @@ impl ExactSnapshot {
         })
     }
 
-    fn prefixes(
+    pub(crate) fn prefixes(
         snapshots: &[Self],
     ) -> impl ExactSizeIterator<
         Item = TrianglePrefix<impl Iterator<Item = (i64, Option<ExactOhlcv>)> + Clone + Sync + '_>,
@@ -219,6 +219,11 @@ pub(crate) async fn acquire(
     reader.check()?;
     Ok(snapshot)
 }
+
+#[cfg(test)]
+#[allow(dead_code)]
+#[path = "../../../db/tests/resistance_manifest_support/mod.rs"]
+mod isolated_pg;
 
 #[cfg(test)]
 mod evaluation_tests {
@@ -382,6 +387,50 @@ mod evaluation_tests {
                 .iter()
                 .all(|cell| cell.tp_count == 1 && cell.sl_count == 0)
         );
+    }
+
+    #[test]
+    #[ignore = "requires disposable resistance-manifest Unix-socket TEST_DATABASE_URL"]
+    fn triangle_frozen_pg_roundtrip() {
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(isolated_pg::isolated(|pool|async move {
+            use crate::optimization::manual_frozen::triangles as storage;
+            use setups_db::optimization::manual as db;
+            use std::sync::Arc;
+            let (mut a,mut spec)=fixture();
+            let (mut b,_)=fixture();
+            b.instrument_id=43;
+            let mut second=spec.instruments[0].clone();
+            second.symbol="DEF".into();
+            spec.instruments.push(second);
+            spec.min_closed_per_cell=2;
+            let cutoff=600000;
+            for s in [&mut a,&mut b] {
+                s.cutoff=cutoff;
+                let bar=s.rows[1].1;
+                s.rows.extend((100..10000).map(|i|(i*60,bar)));
+            }
+            a.rows[1].1.volume="9007199254740993.00000001".parse().unwrap();
+            let input=Arc::new((vec![b,a],catalog()));
+            let limits=db::Limits::default();
+            db::create(&pool,"admin","triangles",&json!(spec),&json!({}),None,&limits).await.unwrap();
+            let job=db::claim(&pool,None).await.unwrap().unwrap();
+            let stop=CancellationToken::new();
+            let max=8<<20;
+            let manifest=storage::persist(&pool,&job,input.clone(),&spec,max,&limits,&stop).await.unwrap();
+            assert!(manifest.chunks>1);
+            let run=|data:&storage::Input|ExactSnapshot::search_triangles(&data.0,&data.1,&spec,&StudyLimits::default(),&CancelToken::new(),|_|{}).unwrap().unwrap();
+            let before=run(&input);
+            assert_eq!(manifest.snapshot_hash,before.best.as_ref().unwrap().provenance.snapshot_hash);
+            let restored=storage::load(&pool,&job,&spec,cutoff,max,&limits,&stop).await.unwrap();
+            assert_eq!(restored.0[0].rows,input.0[1].rows);
+            assert_eq!(restored.0[1].rows,input.0[0].rows);
+            let mut after=run(&restored);
+            after.progress.elapsed_seconds=before.progress.elapsed_seconds;
+            assert_eq!(before,after);
+            assert!(storage::load(&pool,&job,&spec,cutoff-60,max,&limits,&stop).await.is_err());
+            sqlx::query("update manual_runtime_artifacts set snapshot_manifest=jsonb_set(snapshot_manifest,'{sha256}',to_jsonb(repeat('0',64))) where study_id=$1").bind(job.study.id).execute(&pool).await.unwrap();
+            assert!(storage::load(&pool,&job,&spec,cutoff,max,&limits,&stop).await.is_err());
+        }));
     }
 
     #[test]

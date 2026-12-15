@@ -55,8 +55,11 @@ pub fn checksum(bytes: &[u8]) -> String {
 
 impl SnapshotManifest {
     pub fn validate(&self, max_encoded_bytes: usize) -> Result<(), DbError> {
-        if self.version != FORMAT_VERSION
-            || self.codec != "framed-cbor-1"
+        self.validate_format(max_encoded_bytes, FORMAT_VERSION, "framed-cbor-1")
+    }
+    pub(crate) fn validate_format(&self, max_encoded_bytes: usize, version: u32, codec: &str) -> Result<(), DbError> {
+        if self.version != version
+            || self.codec != codec
             || self.encoded_bytes == 0
             || self.encoded_bytes > max_encoded_bytes as u64
             || self.chunks > i32::MAX as u32
