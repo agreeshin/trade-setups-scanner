@@ -76,7 +76,7 @@ async fn load_pinned(pool:&PgPool,job:&Job,spec:&core::StudyRequest,cutoff:i64,m
 
 /// Internal claimed-job bridge. The caller owns pause_ack and terminal publication.
 pub(crate) async fn search_claimed(pool:&PgPool,job:&Job,cutoff:i64,compute:&core::StudyLimits,
-    limits:&Limits,stop:&CancellationToken,progress:impl FnMut(core::StudyUpdate)+Send+'static,
+    limits:&Limits,stop:&CancellationToken,mut progress:impl FnMut(core::StudyUpdate)+Send+'static,
 )->Result<Option<core::ManualSearchExit>,JobError>{
     let spec:core::StudyRequest=serde_json::from_value(job.study.spec.clone()).map_err(error)?;
     let (input,pin)=load_pinned(pool,job,&spec,cutoff,compute.max_snapshot_bytes,limits,stop).await?;
@@ -90,14 +90,27 @@ pub(crate) async fn search_claimed(pool:&PgPool,job:&Job,cutoff:i64,compute:&cor
         let cancel=core::CancelToken::new();
         let pause=core::CancelToken::new();
         let status=runtime.block_on(db::status(&pool,&job)).map_err(database)?;
-        if status=="cancel_requested" { cancel.cancel(); }
+        // with_input checks cancellation before decoding the checkpoint. Stop at
+        // the first restored progress notification, before admitting any trial.
+        let settling=status=="cancel_requested";
+        if settling && restored.is_none(){return Ok(None);}
         if status=="pausing" || stop.is_cancelled() { pause.cancel(); }
         let control=core::ManualSearchControl{cancel:&cancel,pause:&pause,
             remaining_budget:crate::optimization::manual_runtime::remaining_budget(spec.max_seconds,job.elapsed_ms()),
             resume_checkpoint:restored.as_ref().map(|(_,bytes)|bytes.as_slice()),max_checkpoint_bytes:limits.max_checkpoint_bytes as usize};
+        let progress=|update| {
+            if settling {cancel.cancel();}
+            if stop.is_cancelled(){pause.cancel();}
+            progress(update);
+        };
         ExactSnapshot::search_triangles_resumable(&input.0,&input.1,&spec,&compute,control,progress,|info,bytes| {
-            let status=runtime.block_on(pin.save(&pool,&job,info.sequence,bytes,&limits))
-                .map_err(|e|core::StudyError::Execution(format!("manual checkpoint not acknowledged: {e}")))?;
+            let status=loop {
+                match runtime.block_on(pin.save(&pool,&job,info.sequence,bytes,&limits)) {
+                    Ok(status)=>break status,
+                    Err(e) if setups_db::continuous::recovery::is_transient(&e) && !stop.is_cancelled()=>std::thread::sleep(std::time::Duration::from_millis(500)),
+                    Err(e)=>return Err(core::StudyError::Execution(format!("manual checkpoint not acknowledged: {e}"))),
+                }
+            };
             if status=="cancel_requested" {cancel.cancel();}
             if status=="pausing" || stop.is_cancelled(){pause.cancel();}
             Ok(if pause.is_cancelled(){core::CheckpointAction::Suspend}else{core::CheckpointAction::Continue})

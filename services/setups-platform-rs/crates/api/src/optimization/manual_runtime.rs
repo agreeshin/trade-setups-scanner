@@ -199,7 +199,11 @@ pub(super) async fn execute_with_native(pool:&PgPool,job:Job,url:&str,key:&str,f
 
 #[allow(clippy::too_many_arguments)]
 async fn inner(pool:&PgPool,job:&Job,spec:StudyRequest,url:&str,key:&str,fallback:&OptimizationConfig,stop:&CancellationToken,latest:&mut Latest)->Result<Exit,JobError> {
-    let config=config(job,fallback)?;let expected_identity=identity(job,&config);
+    let config=config(job,fallback)?;
+    if spec.algorithm_id=="triangles" {
+        return frozen_triangles(pool,job,&spec,&config,stop,latest).await;
+    }
+    let expected_identity=identity(job,&config);
     let mut existing=storage::artifact(pool,job,&config.manual).await.map_err(database)?;
     if existing.as_ref().is_some_and(|a|a.identity!=expected_identity) {return Err(JobError::new("manual_identity_incompatible","Private execution identity changed"));}
     let checkpoint=existing.as_mut().and_then(|a|a.checkpoint.take());
@@ -294,6 +298,56 @@ async fn inner(pool:&PgPool,job:&Job,spec:StudyRequest,url:&str,key:&str,fallbac
     }
 }
 
+async fn frozen_triangles(pool:&PgPool,job:&Job,spec:&StudyRequest,config:&OptimizationConfig,stop:&CancellationToken,latest:&mut Latest)->Result<Exit,JobError> {
+    if job.limits.is_none() || spec.algorithm_version!="1" {
+        return Err(JobError::new("manual_limits_incompatible","Expected pinned triangles@1 configuration"));
+    }
+    if stop.is_cancelled(){return Ok(Exit::Deferred);}
+    let state=storage::artifact(pool,job,&config.manual).await.map_err(database)?;
+    let settling=job.study.status=="cancel_requested";
+    if settling && state.as_ref().is_none_or(|a|a.checkpoint.is_none()) {
+        return Ok(Exit::Completed(empty_outcome(latest,TerminationReason::Cancelled),None));
+    }
+    // The full input cutoff need not equal the last observed outcome minute.
+    let cutoff=state.and_then(|a|a.identity["cutoff"].as_i64())
+        .ok_or_else(||JobError::new("manual_frozen_input","Missing sealed triangle input"))?;
+    let compute=config.study_limits();
+    let mut progress=latest.clone();
+    let (sender,receiver)=watch::channel(progress.clone());
+    let search=super::manual_frozen::triangles::search_claimed(pool,job,cutoff,&compute,&config.manual,stop,move|update| {
+        progress.merge(update,0.0);
+        sender.send_replace(progress.clone());
+    });
+    tokio::pin!(search);
+    let result=loop {
+        tokio::select! {
+            result=&mut search=>break result,
+            _=tokio::time::sleep(POLL), if !settling && !stop.is_cancelled()=>{
+                *latest=receiver.borrow().clone();
+                latest.progress.elapsed_seconds=job.elapsed_ms() as f64/1000.;
+                if let Err(e)=storage::save_progress(pool,job,&json!(latest.progress),&json!(latest.events)).await {
+                    eprintln!("manual progress write failed: id={} {e}",job.study.id);
+                }
+            }
+        }
+    };
+    if stop.is_cancelled(){return Ok(Exit::Deferred);}
+    *latest=receiver.borrow().clone();
+    match result {
+        Err(e) if e.code=="manual_snapshot_cancelled" && !settling=>Ok(Exit::Suspended),
+        Err(e)=>Err(e),
+        Ok(Some(ManualSearchExit::Completed{outcome,original_archive}))=>{
+            latest.progress=outcome.progress.clone();
+            Ok(Exit::Completed(outcome,original_archive))
+        }
+        Ok(Some(ManualSearchExit::Suspended(info)))=>{latest.progress=info.progress;Ok(Exit::Suspended)}
+        Ok(None)=>{
+            let reason=if storage::status(pool,job).await.map_err(database)?=="cancel_requested" {TerminationReason::Cancelled}else{TerminationReason::TimeBudget};
+            Ok(Exit::Completed(empty_outcome(latest,reason),None))
+        }
+    }
+}
+
 pub(super) async fn settle_one_stop(pool:&PgPool,config:&OptimizationConfig,stop:&CancellationToken,available:&AtomicBool) {
     match storage::pending_stop(pool).await {
         Ok(Some(job))=>settle_stop(pool,job,config,stop,available).await,
@@ -322,6 +376,16 @@ pub(super) async fn settle_stop_with_native(pool:&PgPool,job:Job,fallback:&Optim
     loop {
     let result=async {
         let config=config(&job,fallback)?;let spec:StudyRequest=serde_json::from_value(job.study.spec.clone()).map_err(|e|JobError::new("invalid_persisted_spec",e.to_string()))?;
+        if spec.algorithm_id=="triangles" {
+            let mut stopped=job.clone();
+            stopped.study.status="cancel_requested".into();
+            let mut latest=Latest{progress:initial_progress(&spec),events:VecDeque::new()};
+            return match frozen_triangles(pool,&stopped,&spec,&config,stop,&mut latest).await? {
+                Exit::Completed(outcome,archive)=>Ok((outcome,archive)),
+                Exit::Deferred=>Err(JobError::new("persistence_unconfirmed","Shutdown during Stop")),
+                Exit::Suspended=>Err(JobError::new("manual_stop_invalid","Unexpected suspension during Stop")),
+            };
+        }
         let state=storage::artifact(pool,&job,&config.manual).await.map_err(database)?;
         if let Some(state)=state {
             if state.identity!=identity(&job,&config){return Err(JobError::new("manual_identity_incompatible","Private identity changed"));}

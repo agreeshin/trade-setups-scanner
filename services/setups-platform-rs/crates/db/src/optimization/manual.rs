@@ -318,9 +318,12 @@ pub async fn read_chunk(pool:&PgPool,job:&Job,manifest:&SnapshotManifest,index:u
     read_chunk_manifest(pool,job,None,manifest,index).await
 }
 async fn read_chunk_manifest<M:StoredManifest>(pool:&PgPool,job:&Job,identity:Option<&Value>,manifest:&M,index:u32)->Result<Vec<u8>,DbError> {
+    read_chunk_for(pool,job,identity,manifest,index,false).await
+}
+async fn read_chunk_for<M:StoredManifest>(pool:&PgPool,job:&Job,identity:Option<&Value>,manifest:&M,index:u32,settling:bool)->Result<Vec<u8>,DbError> {
     if index>=manifest.chunks() {return Err(invalid("chunk outside manifest"));}
     let mut tx=pool.begin().await?;
-    if fence(&mut tx,job).await?=="cancel_requested" {return Err(invalid("manual_snapshot_cancelled"));}
+    if (fence(&mut tx,job).await?=="cancel_requested")!=settling {return Err(invalid("manual_snapshot_cancelled"));}
     let row=sqlx::query("select a.identity,c.payload,c.checksum from manual_frozen_chunks c join manual_runtime_artifacts a using(study_id) where c.study_id=$1 and c.chunk_index=$2 and a.snapshot_manifest=$3")
         .bind(job.study.id).bind(index as i32).bind(serde_json::to_value(manifest).map_err(crate::json_error)?).fetch_optional(&mut *tx).await?.ok_or_else(||invalid("missing chunk/changed manifest"))?;
     if identity.is_some_and(|expected|row.get::<Value,_>("identity")!=*expected) {return Err(invalid("read identity mismatch"));}

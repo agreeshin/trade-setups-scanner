@@ -413,7 +413,15 @@ mod evaluation_tests {
         checkpoint_handoff(Handoff::BadIdentity);
     }
 
-    enum Handoff { PauseAck, Restart, BadManifest, BadIdentity }
+    #[test]
+    #[ignore = "requires disposable resistance-manifest Unix-socket TEST_DATABASE_URL"]
+    fn triangle_checkpoint_pg_runtime() { checkpoint_handoff(Handoff::Runtime); }
+
+    #[test]
+    #[ignore = "requires disposable resistance-manifest Unix-socket TEST_DATABASE_URL"]
+    fn triangle_checkpoint_pg_runtime_stop() { checkpoint_handoff(Handoff::Stop); }
+
+    enum Handoff { PauseAck, Restart, BadManifest, BadIdentity, Runtime, Stop }
 
     fn checkpoint_handoff(mode:Handoff) {
         tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(isolated_pg::isolated(move |pool|async move {
@@ -432,11 +440,12 @@ mod evaluation_tests {
             spec.algorithm_search=serde_json::from_value(json!({"signalMode":["recognition","breakout","retest"],"timeframes":[["2m","1m"],["1m","2m"]]})).unwrap();
             spec.analytics_search=serde_json::from_value(json!({"timeShiftMinutes":[0,1]})).unwrap();
             let input=std::sync::Arc::new((vec![b,a],catalog()));
-            let compute=StudyLimits{batch_size:2,max_snapshot_bytes:8<<20,..Default::default()};
+            let config=crate::config::OptimizationConfig{batch_size:2,max_snapshot_bytes:8<<20,..Default::default()};
+            let compute=config.study_limits();
             let limits=db::Limits::default();
             let stop=CancellationToken::new();
             db::create(&pool,"admin","triangles",&json!(spec),&json!({}),None,&limits).await.unwrap();
-            let job=db::claim(&pool,Some(&json!({"fixture":1}))).await.unwrap().unwrap();
+            let job=db::claim(&pool,Some(&json!(config))).await.unwrap().unwrap();
             let id=job.study.id;
             let manifest=storage::persist(&pool,&job,input.clone(),&spec,compute.max_snapshot_bytes,&limits,&stop).await.unwrap();
             let runtime=tokio::runtime::Handle::current();
@@ -457,6 +466,39 @@ mod evaluation_tests {
             assert_eq!(pin.save(&pool,&job,seq,&bytes,&limits).await.unwrap(),"pausing");
             assert!(pin.save(&pool,&job,seq+2,&bytes,&limits).await.is_err());
             assert!(pin.save(&pool,&job,seq,b"conflict",&limits).await.is_err());
+            if matches!(mode,Handoff::Runtime|Handoff::Stop) {
+                use crate::optimization::manual_runtime;
+                let fallback=crate::config::OptimizationConfig{batch_size:1,max_snapshot_bytes:1,..Default::default()};
+                let available=std::sync::atomic::AtomicBool::new(true);
+                let shutdown=CancellationToken::new();
+                shutdown.cancel();
+                manual_runtime::execute(&pool,job.clone(),"","",&fallback,&shutdown,&available).await;
+                assert_eq!(db::status(&pool,&job).await.unwrap(),"pausing");
+                manual_runtime::execute(&pool,job.clone(),"","",&fallback,&stop,&available).await;
+                let (status,progress,error):(String,serde_json::Value,Option<serde_json::Value>)=sqlx::query_as("select status,progress,error from optimization_studies where id=$1 and not manual_execution_reserved").bind(id).fetch_one(&pool).await.unwrap();
+                assert_eq!(status,"paused","{error:?}");
+                assert_eq!(progress["evaluatedCandidates"],2);
+                let (expected,trials)=if matches!(mode,Handoff::Stop) {
+                    db::cancel(&pool,id).await.unwrap();
+                    manual_runtime::settle_one_stop(&pool,&fallback,&stop,&available).await;
+                    ("cancelled",2)
+                } else {
+                    assert!(matches!(db::control(&pool,"admin",id,rev+1,true).await.unwrap(),db::Control::Changed(_)));
+                    let next=db::claim(&pool,Some(&json!(fallback))).await.unwrap().unwrap();
+                    assert_eq!(next.study.id,id);
+                    assert!(next.epoch>job.epoch && next.spent_ms>0);
+                    assert_eq!(pin.restore(&pool,&next,&limits).await.unwrap().unwrap().1,bytes);
+                    manual_runtime::execute(&pool,next,"","",&fallback,&stop,&available).await;
+                    ("completed",12)
+                };
+                let (status,result,error,private):(String,Option<serde_json::Value>,Option<serde_json::Value>,bool)=sqlx::query_as("select status,result,error,exists(select 1 from manual_runtime_artifacts where study_id=$1) from optimization_studies where id=$1 and not manual_execution_reserved").bind(id).fetch_one(&pool).await.unwrap();
+                assert_eq!(status,expected,"{error:?}");
+                let result=result.unwrap();
+                assert_eq!(result["progress"]["evaluatedCandidates"],trials);
+                assert!(result["best"].is_object() && !private);
+                assert!(setups_db::study_display::original_observed(&pool,"admin",id,None,"UTC").await.unwrap().is_some());
+                return;
+            }
             if !matches!(mode,Handoff::PauseAck) {
                 if matches!(mode,Handoff::BadManifest) {
                     sqlx::query("update manual_runtime_artifacts set snapshot_manifest=jsonb_set(snapshot_manifest,'{version}','1') where study_id=$1").bind(id).execute(&pool).await.unwrap();

@@ -28,7 +28,7 @@ impl Pin {
 
     pub async fn restore(&self,pool:&PgPool,job:&Job,limits:&Limits)->Result<Option<(u64,Vec<u8>)>,DbError>{
         let mut tx=pool.begin().await?;
-        if fence(&mut tx,job).await?=="cancel_requested" {return Err(invalid("manual_snapshot_cancelled"));}
+        check_read(&mut tx,job).await?;
         let row=sqlx::query("select identity,snapshot_manifest,observation_cutoff,checkpoint_sequence,checkpoint_hash,checkpoint from manual_runtime_artifacts where study_id=$1 and (checkpoint is null or octet_length(checkpoint)<=$2) for update")
             .bind(job.study.id).bind(limits.max_checkpoint_bytes).fetch_one(&mut *tx).await?;
         self.verify(&mut tx,job,&row).await?;
@@ -73,9 +73,16 @@ impl StoredManifest for Exact {
     fn full_sha256(&self) -> Option<&str> { Some(&self.0.sha256) }
 }
 
+async fn check_read(tx:&mut Transaction<'_,Postgres>,job:&Job)->Result<(),DbError>{
+    if (fence(tx,job).await?=="cancel_requested")!=(job.study.status=="cancel_requested") {
+        return Err(invalid("manual_snapshot_cancelled"));
+    }
+    Ok(())
+}
+
 pub async fn check_job(pool: &PgPool, job: &Job) -> Result<(), DbError> {
     let mut tx = pool.begin().await?;
-    if fence(&mut tx,job).await? == "cancel_requested" {return Err(invalid("manual_snapshot_cancelled"));}
+    check_read(&mut tx,job).await?;
     let ok: bool = sqlx::query_scalar("select algorithm_id='triangles' and spec=$2 and spec->>'algorithmId'='triangles' and spec->>'algorithmVersion'='1' from optimization_studies where id=$1")
         .bind(job.study.id).bind(&job.study.spec).fetch_one(&mut *tx).await?;
     if !ok {return Err(invalid("triangle study identity mismatch"));}
@@ -105,5 +112,5 @@ pub async fn manifest(pool:&PgPool,job:&Job,identity:&Value,cap:usize,limits:&Li
 pub async fn read(pool:&PgPool,job:&Job,identity:&Value,manifest:&SnapshotManifest,index:u32)->Result<Vec<u8>,DbError> {
     let exact=Exact(manifest.clone());
     exact.validate(usize::MAX)?;
-    read_chunk_manifest(pool,job,Some(identity),&exact,index).await
+    read_chunk_for(pool,job,Some(identity),&exact,index,job.study.status=="cancel_requested").await
 }
