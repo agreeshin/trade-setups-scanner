@@ -2,7 +2,7 @@
 mod checkpoint;
 mod continuous;
 mod evaluation;
-pub use evaluation::triangles::{TriangleInputHash, TriangleReplayStats, export_triangle_partial, replay_triangle_prefix};
+pub use evaluation::triangles::{TriangleInputHash, TriangleReplayStats, export_triangle_partial, replay_directional_triangle_prefix, replay_triangle_prefix};
 mod exact_minutes;
 pub use exact_minutes::{ExactOhlcv, SnapshotCandle, exact_minutes};
 mod frequency;

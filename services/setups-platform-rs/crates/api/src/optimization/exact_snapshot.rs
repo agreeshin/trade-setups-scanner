@@ -864,6 +864,51 @@ mod evaluation_tests {
     }
 
     #[test]
+    fn triangle_directional_candidate_selects_own_snapshot_in_mixed_market() {
+        use setups_analytics::TradeDirection::{Long, Short};
+        let (bull, mut spec) = fixture();
+        let (mut bear, _) = fixture();
+        bear.instrument_id = 43;
+        let mirror = |v: Fixed| Fixed::from_units(200 * Fixed::SCALE - v.units()).unwrap();
+        for (_, row) in &mut bear.rows {
+            (row.open, row.high, row.low, row.close) =
+                (mirror(row.open), mirror(row.low), mirror(row.high), mirror(row.close));
+        }
+        // Distinct outcomes expose a swapped binding even when both sides find one setup.
+        bear.rows[12].1.low = "99".parse().unwrap();
+        bear.rows[12].1.high = "120".parse().unwrap();
+        let mut second = spec.instruments[0].clone();
+        second.symbol = "DEF".into();
+        spec.instruments.push(second);
+        let mut snapshots = [bull, bear];
+        let limits = StudyLimits::default();
+        let token = CancelToken::new();
+        for (index, id, direction, counts) in [
+            (0, "triangles_bullish", Long, (1, 0)),
+            (1, "triangles_bearish", Short, (0, 1)),
+        ] {
+            spec.algorithm_id = id.into();
+            spec.direction = direction;
+            let mut solo = spec.clone();
+            solo.instruments = vec![spec.instruments[index].clone()];
+            let one = single(&snapshots[index], &solo, &limits, &token).unwrap().unwrap();
+            assert_eq!(one.summary.setup_count, 1);
+            assert_eq!(one.matrix.len(), 4);
+            assert!(one.matrix.iter().all(|cell| (cell.tp_count, cell.sl_count) == counts));
+            for _ in 0..2 {
+                snapshots.reverse();
+                let both = ExactSnapshot::evaluate_triangle_candidate(
+                    &snapshots, &catalog(), &spec, &limits, &token,
+                ).unwrap().unwrap();
+                assert_eq!(both.summary.setup_count, 1);
+                assert_eq!(both.summary.evaluated_minutes, 2);
+                assert_eq!(both.matrix, one.matrix);
+                assert_eq!(both.summary.score, one.summary.score);
+            }
+        }
+    }
+
+    #[test]
     fn triangle_candidate_snapshot_matches_detector_and_matrix_boundaries() {
         let (snapshot, mut spec) = fixture();
         let evaluate = |s: &StudyRequest| {

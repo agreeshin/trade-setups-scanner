@@ -3,7 +3,7 @@ use setups_analytics::OhlcCandle;
 use setups_detector::triangles::{TriangleDetector, TriangleSetup};
 use setups_domain::{
     RecommendationDirection,
-    triangles::{TRIANGLES_IDENTITY, TrianglesParams},
+    triangles::{DirectionalTrianglesParams, TRIANGLES_IDENTITY, TrianglesParams},
 };
 use setups_indicators::{Fixed, TriangleBar, TriangleTouch};
 
@@ -34,8 +34,29 @@ pub fn replay_triangle_prefix<I: Iterator<Item = (i64, Option<ExactOhlcv>)> + Cl
     prefix: &TrianglePrefix<I>,
     params: &TrianglesParams,
     closes: std::ops::Range<i64>,
+    stopped: impl FnMut() -> bool,
+    emit: impl FnMut(TriangleSetup) -> Result<(), StudyError>,
+) -> Result<Option<TriangleReplayStats>, StudyError> {
+    replay(prefix, closes, stopped, emit, |start| TriangleDetector::new(params.clone(), start))
+}
+
+/// Same close window and cancellation contract as `replay_triangle_prefix`.
+pub fn replay_directional_triangle_prefix<const B: bool, I: Iterator<Item = (i64, Option<ExactOhlcv>)> + Clone>(
+    prefix: &TrianglePrefix<I>,
+    params: &DirectionalTrianglesParams<B>,
+    closes: std::ops::Range<i64>,
+    stopped: impl FnMut() -> bool,
+    emit: impl FnMut(TriangleSetup) -> Result<(), StudyError>,
+) -> Result<Option<TriangleReplayStats>, StudyError> {
+    replay(prefix, closes, stopped, emit, |start| TriangleDetector::new_directional(params.clone(), start))
+}
+
+fn replay<I: Iterator<Item = (i64, Option<ExactOhlcv>)> + Clone>(
+    prefix: &TrianglePrefix<I>,
+    closes: std::ops::Range<i64>,
     mut stopped: impl FnMut() -> bool,
     mut emit: impl FnMut(TriangleSetup) -> Result<(), StudyError>,
+    detector: impl FnOnce(i64) -> Result<TriangleDetector, setups_indicators::Error>,
 ) -> Result<Option<TriangleReplayStats>, StudyError> {
     if stopped() { return Ok(None); }
     if closes.start < 0 || closes.is_empty() || closes.start % 60 != 0 || closes.end % 60 != 0
@@ -45,7 +66,7 @@ pub fn replay_triangle_prefix<I: Iterator<Item = (i64, Option<ExactOhlcv>)> + Cl
     {
         return Err(StudyError::InvalidInput("invalid triangle replay bounds".into()));
     }
-    let mut detector = TriangleDetector::new(params.clone(), prefix.canonical_start)
+    let mut detector = detector(prefix.canonical_start)
         .map_err(|e| StudyError::Detector(e.to_string()))?;
     let mut stats = TriangleReplayStats::default();
     let mut minutes = prefix.minutes.clone();
@@ -68,6 +89,30 @@ pub fn replay_triangle_prefix<I: Iterator<Item = (i64, Option<ExactOhlcv>)> + Cl
     Ok((!stopped()).then_some(stats))
 }
 
+enum DetectorParams {
+    Legacy(TrianglesParams),
+    Long(DirectionalTrianglesParams<true>),
+    Short(DirectionalTrianglesParams<false>),
+}
+
+impl DetectorParams {
+    fn fixed(spec: &StudyRequest) -> Result<Self, StudyError> {
+        let matches = |id: setups_domain::parameter_metadata::AlgorithmIdentity| {
+            spec.algorithm_id == id.algorithm_id && spec.algorithm_version == id.version
+        };
+        let params = serde_json::json!(spec.algorithm_params);
+        if matches(TRIANGLES_IDENTITY) {
+            serde_json::from_value(params).map(Self::Legacy)
+        } else if matches(DirectionalTrianglesParams::<true>::IDENTITY) && spec.direction == TradeDirection::Long {
+            serde_json::from_value(params).map(Self::Long)
+        } else if matches(DirectionalTrianglesParams::<false>::IDENTITY) && spec.direction == TradeDirection::Short {
+            serde_json::from_value(params).map(Self::Short)
+        } else {
+            return Err(invalid("invalid triangle identity or direction"));
+        }.map_err(|e| invalid(e.to_string()))
+    }
+}
+
 pub fn evaluate_triangle_candidate<'a, I: Iterator<Item = (i64, Option<ExactOhlcv>)> + Clone>(
     spec: &StudyRequest,
     catalog: impl Iterator<Item = (i64, &'a str, &'a str, &'a str)>,
@@ -78,14 +123,11 @@ pub fn evaluate_triangle_candidate<'a, I: Iterator<Item = (i64, Option<ExactOhlc
     if cancel.is_cancelled() {
         return Ok(None);
     }
-    if spec.algorithm_id != TRIANGLES_IDENTITY.algorithm_id
-        || spec.algorithm_version != TRIANGLES_IDENTITY.version
-        || !spec.algorithm_search.is_empty()
-        || !spec.analytics_search.is_empty()
-    {
-        return Err(invalid("expected one fixed triangles@1 candidate"));
+    if !spec.algorithm_search.is_empty() || !spec.analytics_search.is_empty() {
+        return Err(invalid("expected one fixed triangle candidate"));
     }
     validation::validate_study_coordinates(spec, false)?;
+    let params = DetectorParams::fixed(spec)?;
     let passes = std::sync::atomic::AtomicUsize::new(0);
     let control = Control {
         cancel,
@@ -106,7 +148,7 @@ pub fn evaluate_triangle_candidate<'a, I: Iterator<Item = (i64, Option<ExactOhlc
             let mut available = limits.clone();
             available.max_working_bytes -= working;
             Ok(
-                evaluate(spec, input, bindings, &[&candidate], &available, &control, None)?
+                evaluate(spec, input, bindings, &[&candidate], &available, &control, None, &params)?
                     .pop()
                     .flatten(),
             )
@@ -170,6 +212,9 @@ fn search_inner<'a, I: Iterator<Item = (i64, Option<ExactOhlcv>)> + Clone + Sync
     packet: Option<&crate::search::PacketAdmission<'_>>,
 ) -> Result<Option<ManualSearchExit>, StudyError> {
     let start = Instant::now();
+    if spec.algorithm_id != TRIANGLES_IDENTITY.algorithm_id || spec.algorithm_version != TRIANGLES_IDENTITY.version {
+        return Err(invalid("expected triangles@1"));
+    }
     validation::validate_study_coordinates(spec, false)?;
     if manual.remaining_budget > std::time::Duration::from_secs(spec.max_seconds) {return Err(invalid("invalid remaining budget"));}
     for (key, values) in &spec.analytics_search {
@@ -204,7 +249,11 @@ fn search_inner<'a, I: Iterator<Item = (i64, Option<ExactOhlcv>)> + Clone + Sync
                 packet,
                 progress,
                 start,
-                &|group, limits, control, minutes| evaluate(spec, input, bindings, group, limits, control, minutes),
+                &|group, limits, control, minutes| {
+                    let params = serde_json::from_value(serde_json::json!(group[0].params))
+                        .map_err(|e| invalid(e.to_string()))?;
+                    evaluate(spec, input, bindings, group, limits, control, minutes, &DetectorParams::Legacy(params))
+                },
             )
             .map(Some)
         },
@@ -396,6 +445,7 @@ impl TriangleInputHash {
     pub fn finish(self)->(String,i64){(format!("{:x}",self.hash.finalize()),self.observed.unwrap_or(self.fallback).min(self.end))}
 }
 
+#[allow(clippy::too_many_arguments)]
 fn evaluate<I: Iterator<Item = (i64, Option<ExactOhlcv>)> + Clone>(
     spec: &StudyRequest,
     input: &StudyInput,
@@ -404,10 +454,13 @@ fn evaluate<I: Iterator<Item = (i64, Option<ExactOhlcv>)> + Clone>(
     limits: &StudyLimits,
     control: &Control<'_>,
     minutes: Option<&mut crate::continuous::SelectedMinuteCapture>,
+    params: &DetectorParams,
 ) -> Result<Vec<Option<CandidateEvaluation>>, StudyError> {
-    let params: TrianglesParams = serde_json::from_value(serde_json::json!(candidates[0].params))
-        .map_err(|e| invalid(e.to_string()))?;
-    let p = &params.indicator;
+    let p = match params {
+        DetectorParams::Legacy(p) => &p.indicator,
+        DetectorParams::Long(p) => p.indicator.params(),
+        DetectorParams::Short(p) => p.indicator.params(),
+    };
     let detector_bytes = p.timeframes.len()
         * (4096
             + 2 * (p.max_bars + p.max_pole_bars) * size_of::<TriangleBar>()
@@ -422,22 +475,25 @@ fn evaluate<I: Iterator<Item = (i64, Option<ExactOhlcv>)> + Clone>(
         detector_bytes,
         |data, summary, emit| {
             let prefix = bindings[&key(&data.instrument)].expect("validated triangle binding");
-            let Some(stats) = replay_triangle_prefix(
-                prefix, &params, spec.from_unix..spec.to_unix, || control.stopped(), |signal| {
-                    if matches!(
-                        (spec.direction, signal.direction),
+            let closes = spec.from_unix..spec.to_unix;
+            let stopped = || control.stopped();
+            let mut forward = |signal: TriangleSetup| emit(DetectorEvent {
+                open_time_unix: signal.open_time_unix,
+                close_time_unix: signal.close_time_unix,
+                close_price: signal.close_price.to_string(),
+            });
+            let result = match params {
+                DetectorParams::Long(p) => replay_directional_triangle_prefix(prefix, p, closes, stopped, forward),
+                DetectorParams::Short(p) => replay_directional_triangle_prefix(prefix, p, closes, stopped, forward),
+                DetectorParams::Legacy(p) => replay_triangle_prefix(prefix, p, closes, stopped, |signal| {
+                    match (spec.direction, signal.direction) {
                         (TradeDirection::Long, RecommendationDirection::Long)
-                            | (TradeDirection::Short, RecommendationDirection::Short)
-                    ) {
-                        emit(DetectorEvent {
-                            open_time_unix: signal.open_time_unix,
-                            close_time_unix: signal.close_time_unix,
-                            close_price: signal.close_price.to_string(),
-                        })?;
+                        | (TradeDirection::Short, RecommendationDirection::Short) => forward(signal),
+                        _ => Ok(()),
                     }
-                    Ok(())
-                },
-            )? else { return Ok(false); };
+                }),
+            };
+            let Some(stats) = result? else { return Ok(false); };
             summary.warmup_minutes += stats.warmup_minutes;
             summary.evaluated_minutes += stats.evaluated_minutes;
             Ok(true)
@@ -481,6 +537,109 @@ mod tests {
     fn prefix<I>(minutes: I) -> TrianglePrefix<I> {
         TrianglePrefix { captured_at: "2026-12-15T00:00:00Z".into(), epoch: "fixture".into(), revision: "1".into(),
             instrument_id: 42, canonical_start: 0, cutoff: 1080, retained_bytes: 0, minutes }
+    }
+
+    #[test]
+    fn directional_triangle_prefix_and_fixed_matrix_match_direct_detector() {
+        fn check<const B: bool>() {
+            let (legacy, rows) = fixture(!B);
+            let mut fields = json!(legacy);
+            let defaults = json!(DirectionalTrianglesParams::<B>::default());
+            fields.as_object_mut().unwrap().retain(|k, _| defaults.get(k).is_some());
+            let mut params: DirectionalTrianglesParams<B> = serde_json::from_value(fields).unwrap();
+            let id = DirectionalTrianglesParams::<B>::IDENTITY;
+            let catalog = || std::iter::once((42,"test","linear","ABC"));
+            let prefixes = || std::iter::once(prefix(rows.iter().copied()));
+            let limits = StudyLimits::default();
+            let token = CancelToken::new();
+            for (mode, close) in [(Recognition,720), (Breakout,840), (Retest,960)] {
+                params.signal_mode = mode;
+                let mut detector = TriangleDetector::new_directional(params.clone(), 0).unwrap();
+                let expected: Vec<_> = rows.iter().flat_map(|&(at,row)| detector.step(at,row.map(Into::into)).unwrap()).collect();
+                assert_eq!(expected.len(), 1);
+                let signal = &expected[0];
+                assert_eq!(signal.close_time_unix, close);
+                assert_eq!(signal.direction, if B { RecommendationDirection::Long } else { RecommendationDirection::Short });
+                for start in [close-60, close, close+60] {
+                    let mut input = prefix(rows.iter().copied().inspect(|(at,_)| assert!(*at < start)));
+                    input.cutoff = start;
+                    let mut actual = Vec::new();
+                    let stats = replay_directional_triangle_prefix(&input,&params,start..start+60,||false,|s| {
+                        actual.push(s);
+                        Ok(())
+                    }).unwrap().unwrap();
+                    assert_eq!(actual.as_slice(), if start == close { expected.as_slice() } else { &[] });
+                    assert_eq!(stats.warmup_minutes, (start/60 - 1) as u64);
+                    assert_eq!(stats.evaluated_minutes, 1);
+                    input.cutoff -= 60;
+                    assert!(replay_directional_triangle_prefix(&input,&params,start..start+60,||false,|_|Ok(())).is_err());
+                }
+                let spec: StudyRequest = serde_json::from_value(json!({
+                    "algorithmId":id.algorithm_id,"algorithmVersion":id.version,"algorithmParams":params,
+                    "analyticsParams":AnalyticsParams::default(),"fromUnix":close,"toUnix":close+60,
+                    "instruments":[{"exchange":"test","category":"linear","symbol":"ABC"}],
+                    "direction":if B {"long"} else {"short"},"horizonMinutes":2,"tpLevels":[5,10],"slLevels":[5,10],
+                    "minClosedPerCell":1,"minSetupsPerDay":0,"seed":1
+                })).unwrap();
+                let actual = evaluate_triangle_candidate(&spec,catalog(),prefixes(),&limits,&token).unwrap().unwrap();
+                assert_eq!(actual.summary.setup_count,1);
+                assert_eq!(actual.matrix.len(),4);
+                let passes = std::sync::atomic::AtomicUsize::new(0);
+                let control = Control { cancel:&token, deadline:Instant::now()+std::time::Duration::from_secs(5), detector_passes:&passes };
+                let candidate = StudyCandidate { params:spec.algorithm_params.clone(), analytics:spec.analytics_params.clone() };
+                let direct = with_input(&spec,catalog(),prefixes(),&limits,||false,|input,_,_| {
+                    Ok(evaluate_event_group(&spec,input,&[&candidate],&limits,&control,None,0,|_,summary,emit| {
+                        summary.warmup_minutes = (close/60-1) as _;
+                        summary.evaluated_minutes = 1;
+                        emit(DetectorEvent { open_time_unix:signal.open_time_unix, close_time_unix:signal.close_time_unix,
+                            close_price:signal.close_price.to_string() })?;
+                        Ok(true)
+                    },None)?.pop().flatten())
+                }).unwrap().unwrap();
+                assert_eq!(actual,direct);
+            }
+            let cancel = CancelToken::new();
+            let input = prefix(rows.iter().copied().inspect(|(at,_)| assert!(*at < 960)));
+            assert_eq!(replay_directional_triangle_prefix(&input,&params,0..1080,||cancel.is_cancelled(),|_| {
+                cancel.cancel(); Ok(())
+            }).unwrap(),None);
+        }
+        check::<true>();
+        check::<false>();
+    }
+
+    #[test]
+    fn directional_triangle_fixed_admission_precedes_input_and_excludes_search() {
+        let (_,rows) = fixture(false);
+        let catalog = || std::iter::once((42,"test","linear","ABC"));
+        let unread = || std::iter::once(prefix(rows.iter().copied().inspect(|_| panic!("unexpected minute read"))));
+        let limits = StudyLimits::default();
+        let token = CancelToken::new();
+        for (id,side,other,foreign) in [("triangles_bullish","long","short","bearishAscending"),
+            ("triangles_bearish","short","long","bullishDescending")] {
+            let value = json!({"algorithmId":id,"algorithmVersion":"1","algorithmParams":{},
+                "analyticsParams":AnalyticsParams::default(),"fromUnix":720,"toUnix":780,
+                "instruments":[{"exchange":"test","category":"linear","symbol":"ABC"}],
+                "direction":side,"horizonMinutes":2,"tpLevels":[5],"slLevels":[5],"seed":1});
+            let spec: StudyRequest = serde_json::from_value(value.clone()).unwrap();
+            assert!(search_triangles(&spec,catalog(),unread(),&limits,&token,|_|panic!()).is_err());
+            for (key,bad) in [("algorithmId",json!("triangles_unknown")),("algorithmVersion",json!("2")),
+                ("direction",json!(other)),("algorithmParams",json!({foreign:true})),
+                ("algorithmParams",json!({"bullish":true})),("algorithmParams",json!({"timeframes":["1m","1m"]})),
+                ("algorithmParams",json!({"minBars":200,"maxBars":100})),("algorithmSearch",json!({"atrPeriod":[5]})),
+                ("analyticsSearch",json!({"clusterEnabled":[false]}))] {
+                let mut changed = value.clone();
+                changed[key] = bad;
+                let bad = serde_json::from_value(changed).unwrap();
+                assert!(evaluate_triangle_candidate(&bad,catalog(),unread(),&limits,&token).is_err());
+            }
+            let cancel = CancelToken::new();
+            cancel.cancel();
+            assert_eq!(evaluate_triangle_candidate(&spec,catalog(),unread(),&limits,&cancel).unwrap(),None);
+            assert!(matches!(evaluate_triangle_candidate(&spec,std::iter::empty(),unread(),&limits,&token),Err(StudyError::InvalidInput(_))));
+            let tiny = StudyLimits { max_working_bytes:1, ..StudyLimits::default() };
+            assert!(matches!(evaluate_triangle_candidate(&spec,catalog(),unread(),&tiny,&token),Err(StudyError::ResourceLimit{..})));
+        }
     }
 
     #[test]
