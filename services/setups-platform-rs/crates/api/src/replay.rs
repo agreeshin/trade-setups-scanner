@@ -34,7 +34,7 @@ use std::sync::Arc;
 
 mod resistance;
 
-/// Internal worker bridge only. Public replay admission remains registry-driven.
+/// Configuration supplies ceilings; each directional claim sizes its own bounded prefix.
 pub fn directional_replay_executor(config: &crate::config::OptimizationConfig, limits: ReplayAdmissionLimits) -> setups_worker::DirectionalReplay {
     use crate::optimization::snapshot::resistance::exact::ExactSnapshot;
     use crate::resources::ComputeBudget;

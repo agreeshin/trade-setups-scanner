@@ -168,16 +168,36 @@ impl ExactSnapshot {
         // Reserve both phases before I/O. Intervals cannot outnumber the requested
         // minutes or twice the number of retained rows plus one.
         let intervals = |rows: usize| ((to - from) as u64 / 60).min(2 * rows as u64 + 1);
-        let frames = match &params {
-            TriangleReplay::Legacy(p) => p.indicator.timeframes.len(),
-            TriangleReplay::Long(p) => p.indicator.params().timeframes.len(),
-            TriangleReplay::Short(p) => p.indicator.params().timeframes.len(),
+        let indicator = match &params {
+            TriangleReplay::Legacy(p) => &p.indicator,
+            TriangleReplay::Long(p) => p.indicator.params(),
+            TriangleReplay::Short(p) => p.indicator.params(),
         };
+        let frames = indicator.timeframes.len();
+        let mut resident = max_snapshot_bytes;
+        let mut io_limit = max_snapshot_bytes;
+        let mut max_bytes = max_bytes;
+        if matches!(source, ReplaySource::Market(..)) && !matches!(params, TriangleReplay::Legacy(_)) {
+            // A guarded prefix has at most one row per minute, including warmup. Vec growth
+            // can retain twice that many slots. The HTTP/catalog phase ends before compute.
+            let rows = ((to - reserved_start) / 60) as usize;
+            resident = resident.min(rows.saturating_mul(2 * size_of::<(i64, ExactOhlcv)>()).saturating_add(CONTROL_BYTES));
+            io_limit = io_limit.min(resident.saturating_mul(2).saturating_add(8 << 20));
+            // step_index fences new figures across all TFs at reserved_to. Each consumes
+            // min_touches distinct minutes. Allow one pre-window tracking slot per TF.
+            let touches = indicator.min_touches;
+            let figures = max_setups.min(rows / touches).min(frames + ((to - from) / 60) as usize / touches);
+            // Fixed schema (IDs, prices, timestamps, pole) plus detect's bounded pivot suffix.
+            // The collector enforces this serialized ceiling before retaining each setup.
+            let per_setup = serde_json::to_vec(&run.params).expect("JSON parameters").len()
+                + 2048 + 128 * (touches + 12).min(512);
+            max_bytes = max_bytes.min(2usize.saturating_add(figures.saturating_mul(per_setup)));
+        }
         let scratch = |rows| (max_bytes as u64).saturating_mul(16)
             .saturating_add(intervals(rows) * 128)
             .saturating_add((frames as u64 + 1) << 21);
-        let peak = (max_snapshot_bytes as u64)
-            .checked_add(scratch(max_snapshot_bytes / size_of::<(i64, ExactOhlcv)>()));
+        let peak = (resident as u64).checked_add(scratch(resident / size_of::<(i64, ExactOhlcv)>()))
+            .map(|compute| compute.max(io_limit as u64));
         let Some(peak) = peak.filter(|n| *n < u64::MAX) else {
             return claim.finish(pool, Err(WorkerError::Source("triangle replay reservation overflow".into())), stopped).await;
         };
@@ -207,7 +227,7 @@ impl ExactSnapshot {
             ReplaySource::Ready(snapshot, _) => snapshot,
             ReplaySource::Market(url, key, _) => {
                 let acquired = tokio::select! {
-                    result = acquire_instruments(&scope, to, url, key, max_snapshot_bytes, cancel, reserved_start) => Some(result),
+                    result = acquire_instruments(&scope, to, url, key, io_limit, cancel, reserved_start) => Some(result),
                     _ = cancel.cancelled() => None,
                     result = async {
                         loop {
@@ -228,6 +248,9 @@ impl ExactSnapshot {
         };
         if (to - snapshot.canonical_start) / 60 > i32::MAX as i64 {
             return claim.finish(pool, Err(WorkerError::Source("triangle replay history overflow".into())), stopped).await;
+        }
+        if snapshot.retained_bytes() > resident {
+            return claim.finish(pool, Err(WorkerError::Source("triangle replay snapshot exceeds reservation".into())), stopped).await;
         }
         memory.trim_replay(snapshot.retained_bytes() as u64, scratch(snapshot.rows.len()));
         snapshot.execute_triangle_replay(pool, claim, params, from, memory, max_setups, max_bytes, cancel).await
@@ -1083,8 +1106,10 @@ mod evaluation_tests {
             value
         };
         let budget = crate::resources::ComputeBudget::new(0,0,12 << 20);
+        let config = crate::config::OptimizationConfig::default();
         let execute = async |run: &setups_db::ReplayRun| ExactSnapshot::acquire_and_execute_triangle_replay(
-            &writer,"admin",run,&url,"fixture",&budget,1 << 20,2,65536,Default::default(),&cancel).await;
+            &writer,"admin",run,&url,"fixture",&budget,config.max_snapshot_bytes.min(config.max_working_bytes),
+            config.max_setups_per_candidate,config.max_working_bytes/16,Default::default(),&cancel).await;
         let count = async || sqlx::query_scalar::<_,i64>("select count(*) from replay_runs").fetch_one(&writer).await.unwrap();
         for (_, (id,params,setups)) in &sides {
             first.store(120,SeqCst);
@@ -1201,7 +1226,11 @@ mod evaluation_tests {
                 .bind(id).bind(params).execute(&pool).await.unwrap();
             setups_db::claim_next_queued_run(&pool).await.unwrap().unwrap()
         };
-        let one = (8 << 20) + 205 * 128;
+        let config = crate::config::OptimizationConfig::default();
+        let snapshot_limit = config.max_snapshot_bytes.min(config.max_working_bytes);
+        let output_limit = config.max_working_bytes / 16;
+        let old_peak = snapshot_limit + output_limit * 16 + (6 << 20) + 205 * 128;
+        let mut peaks = std::collections::HashMap::new();
         for (case, (id, params, expected)) in [
             ("cancel", directional_expected::<false>()), ("long", directional_expected::<true>()),
             ("clear", directional_expected::<false>()), ("short", directional_expected::<false>()),
@@ -1209,14 +1238,17 @@ mod evaluation_tests {
             let run = claim(id, &params).await;
             let cancel = CancellationToken::new();
             let work = ExactSnapshot::acquire_and_execute_triangle_replay(&pool, "admin", &run, &url,
-                "fixture", &budget, 1 << 20, 1, 65536, Default::default(), &cancel);
+                "fixture", &budget, snapshot_limit, config.max_setups_per_candidate, output_limit, Default::default(), &cancel);
             tokio::pin!(work);
             let resume = tokio::select! {
                 page = reading.recv() => page.unwrap(),
                 result = &mut work => panic!("expected pending market read: {result:?}"),
                 _ = tokio::time::sleep(Duration::from_secs(5)) => panic!("market read timed out"),
             };
-            assert_eq!(budget.io_reservation(), one);
+            let peak = budget.io_reservation();
+            assert!((8 << 20..=12 << 20).contains(&peak));
+            eprintln!("{id} default replay reservation before={old_peak} after={peak}");
+            peaks.insert(id,peak);
             match case {
                 "cancel" => { setups_db::admission::cancel_replay_run(&pool, run.id).await.unwrap(); }
                 "clear" => { assert_eq!(setups_db::runs::cache_clear_all(&pool).await.unwrap(), 1); }
@@ -1241,6 +1273,8 @@ mod evaluation_tests {
         }
         let long = directional_expected::<true>();
         let short = directional_expected::<false>();
+        let one = peaks[long.0];
+        let other = peaks[short.0];
         for (mib, cancel_active, cancel_waiter) in [(32, false, false), (12, false, true), (12, true, false)] {
             tokio::time::timeout(Duration::from_secs(10), async {
                 setups_db::runs::cache_clear_all(&pool).await.unwrap();
@@ -1250,7 +1284,8 @@ mod evaluation_tests {
                 let baseline = requests.load(SeqCst);
                 let start = async |run: &setups_db::ReplayRun| {
                     ExactSnapshot::acquire_and_execute_triangle_replay(&pool, "admin", run, &url,
-                        "fixture", &shared, 1 << 20, 1, 65536, Default::default(), &CancellationToken::new()).await.unwrap()
+                        "fixture", &shared, snapshot_limit, config.max_setups_per_candidate, output_limit,
+                        Default::default(), &CancellationToken::new()).await.unwrap()
                 };
                 let first = start(&a);
                 let second = start(&b);
@@ -1266,7 +1301,7 @@ mod evaluation_tests {
                         result = &mut first => panic!("LONG ended while blocked: {result:?}"),
                         result = &mut second => panic!("SHORT ended before market read: {result:?}"),
                     };
-                    assert_eq!(shared.io_reservation(), 2 * one);
+                    assert_eq!(shared.io_reservation(), one + other);
                     release_a.send(()).unwrap();
                     release_b.send(()).unwrap();
                     assert_eq!(tokio::join!(first, second), (RunOutcome::Completed, RunOutcome::Completed));
@@ -1289,7 +1324,7 @@ mod evaluation_tests {
                             }
                         });
                         assert_eq!(outcome, RunOutcome::Cancelled);
-                        assert_eq!(shared.io_reservation(), one);
+                        assert_eq!(shared.io_reservation(), other);
                         release_b.send(()).unwrap();
                         assert_eq!(second.await, RunOutcome::Completed);
                     } else {
@@ -1320,10 +1355,6 @@ mod evaluation_tests {
             }).await.expect("concurrent directional market replay timed out");
         }
         setups_db::runs::cache_clear_all(&pool).await.unwrap();
-        let config = crate::config::OptimizationConfig {
-            max_snapshot_bytes: 1 << 20, max_working_bytes: 1 << 20, max_setups_per_candidate: 2,
-            ..Default::default()
-        };
         let limits = setups_db::admission::ReplayAdmissionLimits { max_work_minutes: 216, ..Default::default() };
         let executor = crate::replay::directional_replay_executor(&config, limits);
         let jobs = setups_worker::start_replay_jobs_with_routes(pool.clone(), url.clone(), "fixture".into(),
@@ -1431,6 +1462,16 @@ mod evaluation_tests {
         assert!(sqlx::query_scalar::<_,bool>("select status='cancelled' and setups is null and quality is null
             from replay_runs where id=$1").bind(run.id as i32).fetch_one(&pool).await.unwrap());
         assert_eq!(requests.load(SeqCst),before);
+        setups_db::runs::cache_clear_all(&pool).await.unwrap();
+        for (id, params, _) in [&long,&short] {
+            let tiny = crate::resources::ComputeBudget::new(0,0,peaks[id]-1);
+            let rejected = claim(id,params).await;
+            let err = ExactSnapshot::acquire_and_execute_triangle_replay(&pool,"admin",&rejected,&url,"fixture",
+                &tiny,snapshot_limit,config.max_setups_per_candidate,output_limit,limits,&cancel).await.unwrap_err();
+            assert!(err.to_string().contains(&format!("requires {} bytes",peaks[id])));
+            tiny.assert_compute_released();
+            assert_eq!(requests.load(SeqCst),before);
+        }
         server.abort();
         let _ = server.await;
         pool.close().await;
