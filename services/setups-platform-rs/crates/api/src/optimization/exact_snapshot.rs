@@ -2774,6 +2774,28 @@ mod evaluation_tests {
                         assert_eq!(json!(actual.events),json!(&ordinary[2..]));
                         assert_eq!((actual.raw_count,actual.excluded),((ordinary.len()-1) as u64,1));
                         assert_eq!(actual.outcomes.len(),actual.events.len());
+                        let summary=source.directional_aggregate(cutoff).add(&actual).unwrap();
+                        let totals=summary.totals();
+                        let selected=cutoff>=48720;
+                        let closed=cutoff>=48780+shift*60;
+                        assert_eq!(totals["rawDetectedCount"],actual.raw_count);
+                        assert_eq!(totals["clusterExcludedCount"],1);
+                        assert_eq!(totals["total"],u64::from(selected));
+                        assert_eq!(totals["closed"],u64::from(closed));
+                        assert_eq!(totals["noData"],u64::from(selected && !closed));
+                        assert_eq!(totals["tp"],u64::from(closed && side=="long"));
+                        assert_eq!(totals["sl"],u64::from(closed && side=="short"));
+                        assert_eq!(totals["meanR"],if !closed {Value::Null} else if side=="long" {json!(1.8)} else {json!(-1.0)});
+                        let days:Vec<_>=summary.daily().collect();
+                        assert_eq!(days.len(),usize::from(selected));
+                        if selected {
+                            assert_eq!(days[0].0,0);
+                            for key in ["total","closed","tp","sl","gateFailed","unclosed","noData","meanR"] {
+                                assert_eq!(days[0].1[key],totals[key]);
+                            }
+                        }
+                        assert!(summary.add(&actual).is_err());
+                        assert!(source.directional_aggregate(cutoff+60).add(&actual).is_err());
                         if let Some(out)=actual.outcomes.first() {
                             let entry=48720+shift*60;
                             assert_eq!(out.observed_through_unix,cutoff);

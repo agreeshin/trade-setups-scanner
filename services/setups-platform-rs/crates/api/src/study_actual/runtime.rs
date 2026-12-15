@@ -65,6 +65,8 @@ impl ActualEvent {
 }
 
 pub(crate) struct DirectionalSetups {
+    source: Arc<Source>,
+    index: usize,
     pub snapshot: ExactSnapshot,
     pub events: Vec<ActualEvent>,
     pub outcomes: Vec<TradeOutcome>,
@@ -116,7 +118,7 @@ impl Source {
             let (selected, events, raw_count, excluded) = select_events(&self, index, events, cutoff)?;
             let outcomes = directional_outcomes(&self, &selected, snapshot.retained_rows(), snapshot.cutoff, &token)?;
             if token.is_cancelled() { return Err("study_actual_cancelled"); }
-            Ok(Some(DirectionalSetups { snapshot, events, outcomes, raw_count, excluded, _memory: memory }))
+            Ok(Some(DirectionalSetups { source: self, index, snapshot, events, outcomes, raw_count, excluded, _memory: memory }))
         }).await.map_err(|_| "study_actual_replay_failed")?
     }
 }
@@ -1041,6 +1043,13 @@ struct Aggregate {
     sum: f64,
 }
 impl Aggregate {
+    fn observe_signal(&mut self, days: &mut BTreeMap<i64, Aggregate>, close: i64, outcome: &TradeOutcome) -> Result<(), &'static str> {
+        self.observe(outcome)?;
+        days.entry(close.div_euclid(86400) * 86400).or_default().observe(outcome)?;
+        if days.len() > 3661 { return Err("study_actual_daily_budget_exceeded"); }
+        Ok(())
+    }
+
     fn observe(&mut self, out: &TradeOutcome) -> Result<(), &'static str> {
         self.total += 1;
         match out.status.as_str() {
@@ -1072,6 +1081,62 @@ impl Aggregate {
     }
 }
 
+pub(crate) struct DirectionalAggregate {
+    source: Arc<Source>,
+    cutoff: i64,
+    seen: BTreeSet<usize>,
+    raw: u64,
+    excluded: u64,
+    period: Aggregate,
+    days: BTreeMap<i64, Aggregate>,
+}
+
+impl Source {
+    pub(crate) fn directional_aggregate(self: &Arc<Self>, cutoff: i64) -> DirectionalAggregate {
+        DirectionalAggregate { source: self.clone(), cutoff, seen: BTreeSet::new(), raw: 0, excluded: 0,
+            period: Aggregate::default(), days: BTreeMap::new() }
+    }
+}
+
+impl DirectionalAggregate {
+    // Consume the accumulator so a failed instrument cannot leave a usable partial sum.
+    pub(crate) fn add(self, batch: &DirectionalSetups) -> Result<Self, &'static str> {
+        if batch.snapshot.cutoff != self.cutoff || batch.events.len() != batch.outcomes.len() {
+            return Err("study_actual_output_invalid");
+        }
+        let rows = batch.events.iter().zip(&batch.outcomes).map(|(event, out)| Ok((event.signal()?.1, out)));
+        self.add_rows(&batch.source, batch.index, batch.raw_count, batch.excluded, rows)
+    }
+
+    fn add_rows<'a>(mut self, source: &Arc<Source>, index: usize, raw: u64, excluded: u64,
+        rows: impl ExactSizeIterator<Item = Result<(i64, &'a TradeOutcome), &'static str>>,
+    ) -> Result<Self, &'static str> {
+        if !Arc::ptr_eq(&self.source, source) || index >= source.instruments.len() || !self.seen.insert(index) {
+            return Err("study_actual_source_invalid");
+        }
+        if raw.checked_sub(excluded) != Some(rows.len() as u64) { return Err("study_actual_selection_counts_invalid"); }
+        for row in rows {
+            let (close, out) = row?;
+            if close > self.cutoff || out.observed_through_unix != self.cutoff { return Err("study_actual_output_invalid"); }
+            self.period.observe_signal(&mut self.days, close, out)?;
+        }
+        self.raw += raw;
+        self.excluded += excluded;
+        Ok(self)
+    }
+
+    pub(crate) fn totals(&self) -> Value {
+        let mut totals = self.period.value();
+        totals["rawDetectedCount"] = json!(self.raw);
+        totals["clusterExcludedCount"] = json!(self.excluded);
+        totals
+    }
+
+    pub(crate) fn daily(&self) -> impl Iterator<Item = (i64, Value)> + '_ {
+        self.days.iter().map(|(&day, counts)| (day, counts.value()))
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn evaluate_selected(
     selected: Vec<AnalyticsSetup>,
@@ -1093,12 +1158,7 @@ async fn evaluate_selected(
             return Err("study_actual_cancelled");
         }
         let outcome = evaluate(&s, source, bars, job.cutoff, chrono::Utc::now().timestamp());
-        aggregate.observe(&outcome)?;
-        let day = s.close_time_unix.div_euclid(86400) * 86400;
-        days.entry(day).or_default().observe(&outcome)?;
-        if days.len() > 3661 {
-            return Err("study_actual_daily_budget_exceeded");
-        }
+        aggregate.observe_signal(days, s.close_time_unix, &outcome)?;
         let mut row = serde_json::to_value(&outcome).map_err(|_| "study_actual_output_invalid")?;
         let object = row.as_object_mut().unwrap();
         for (key, value) in [
@@ -1623,6 +1683,41 @@ mod tests {
         assert_eq!((raw, excluded), (2, 1));
         assert_eq!(selected[0].close_time_unix, 180);
     }
+    #[test]
+    fn directional_aggregate_weights_trades_across_instruments_by_signal_utc_day() {
+        let mut recipe = source();
+        let mut second = recipe.instruments[0].clone();
+        second.symbol = "SECOND".into();
+        recipe.instruments.push(second);
+        let source = Arc::new(recipe);
+        let cutoff = 259200;
+        let outcome = |status: &str, risk_return: Option<f64>| TradeOutcome {
+            status: status.into(), risk_return, close_time_unix: risk_return.map(|_| 86580),
+            ..evaluate(&setup(120), &source, &[], cutoff, cutoff)
+        };
+        let tp = outcome("tp", Some(1.0));
+        let sl = outcome("sl", Some(-1.0));
+        let gate = outcome("gate_failed", None);
+        let open = outcome("unclosed", None);
+        let missing = outcome("no_data", None);
+        let first = [Ok((86340,&tp)), Ok((86400,&sl)), Ok((172800,&gate))];
+        let second = [Ok((86460,&sl)), Ok((86520,&sl)), Ok((172860,&open)), Ok((172920,&missing))];
+        let summary = source.directional_aggregate(cutoff)
+            .add_rows(&source, 0, 5, 2, first.into_iter()).unwrap()
+            .add_rows(&source, 1, 5, 1, second.into_iter()).unwrap();
+        let totals = summary.totals();
+        for (key, count) in [("rawDetectedCount",10), ("clusterExcludedCount",3), ("total",7), ("closed",4),
+            ("tp",1), ("sl",3), ("gateFailed",1), ("unclosed",1), ("noData",1)] {
+            assert_eq!(totals[key], count, "{key}");
+        }
+        assert_eq!(totals["meanR"], -0.5);
+        let days: Vec<_> = summary.daily().map(|(day, d)| json!([day,d["total"],d["closed"],d["meanR"]])).collect();
+        assert_eq!(json!(days), json!([[0,1,1,1.0],[86400,3,3,-1.0],[172800,3,0,null]]));
+        let mut other = (*source).clone();
+        other.direction = setups_analytics::TradeDirection::Long;
+        assert!(source.directional_aggregate(cutoff).add_rows(&Arc::new(other), 0, 5, 2, first.into_iter()).is_err());
+    }
+
     #[test]
     fn denominator_includes_every_emitted_status_without_a_fake_mean() {
         let source = source();
