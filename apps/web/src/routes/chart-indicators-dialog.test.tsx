@@ -89,6 +89,26 @@ it("applies and persists independent imbalance source periods, fractional thresh
   fireEvent.submit(first.querySelector("form")!);
   expect(within(first).getByRole("alert")).toHaveTextContent("хотя бы один период"); expect(settings()[0]!.computation.params).toEqual(applied.computation.params);
 });
+it("applies either triangle retracement filter independently without changing requirePole", async () => {
+  const { user, dialog } = await open();
+  await user.click(within(dialog).getByRole("button", { name: "Добавить Треугольники" }));
+  const ui = within(within(dialog).getByRole("region", { name: "Треугольники 1" }));
+  await user.click(ui.getByText("Расширенные параметры расчёта", { selector: "summary" }));
+  expect(ui.getByText(/нужен валидный флагшток/)).toBeInTheDocument();
+  expect(settings()[0]!.computation.params).toMatchObject({ requirePoleCorrection: false, maxPoleCorrectionPct: 50, requireCounterCandle: false, maxCounterCandlePct: 40 });
+  const correction = ui.getByRole("checkbox", { name: "Ограничить глубину коррекции флагштока" });
+  const counter = ui.getByRole("checkbox", { name: "Ограничить откат одной свечой" });
+  const apply = ui.getByRole("button", { name: "Применить Треугольники 1" });
+  for (const [label, value] of [["Максимальная глубина коррекции флагштока, %", "52.5"], ["Максимальный откат одной свечой, %", "48.25"]] as const) {
+    const input = ui.getByLabelText(label);
+    expect(input).toHaveAttribute("min", "0"); expect(input).toHaveAttribute("max", "100"); expect(input).toHaveAttribute("step", "any");
+    await user.clear(input); await user.type(input, value);
+  }
+  await user.click(correction); await user.click(apply);
+  expect(settings()[0]!.computation.params).toMatchObject({ requirePole: false, requirePoleCorrection: true, maxPoleCorrectionPct: 52.5, requireCounterCandle: false, maxCounterCandlePct: 48.25 });
+  await user.click(correction); await user.click(counter); await user.click(apply);
+  expect(settings()[0]!.computation.params).toMatchObject({ requirePole: false, requirePoleCorrection: false, requireCounterCandle: true });
+});
 it("adds triangles v1, preserves ordered periods, expands presets and persists all advanced computation/style settings", async () => {
   const { user, dialog } = await open(); await user.click(within(dialog).getByRole("button", { name: "Добавить Треугольники" }));
   const first = within(dialog).getByRole("region", { name: "Треугольники 1" }); const initial = settings()[0]!;

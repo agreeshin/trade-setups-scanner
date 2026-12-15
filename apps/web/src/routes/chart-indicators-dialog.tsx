@@ -59,8 +59,10 @@ const triangleBooleanLabels: Record<typeof TRIANGLE_BOOLEAN_KEYS[number], string
   bearishAscending: "Медвежий восходящий", bearishDescending: "Медвежий нисходящий", bearishSymmetrical: "Медвежий симметричный", requirePole: "Требовать флагшток",
   requireVolumeFade: "Требовать затухание объёма", requireVolumeSpike: "Требовать рост объёма на пробое",
   requireOscillations: "Полноценные колебания",
+  requirePoleCorrection: "Ограничить глубину коррекции флагштока", requireCounterCandle: "Ограничить откат одной свечой",
 };
 const triangleNumberLabels: Record<typeof TRIANGLE_NUMBER_KEYS[number], string> = {
+  maxPoleCorrectionPct: "Максимальная глубина коррекции флагштока, %", maxCounterCandlePct: "Максимальный откат одной свечой, %",
   minUpperThirdPct: "Мин. свечей в верхней трети, %", minLowerThirdPct: "Мин. свечей в нижней трети, %", minTransitions: "Мин. переходов между третями",
   minPoleRatio: "Мин. импульс / высота", maxPoleBars: "Макс. длина флагштока", atrPeriod: "Период ATR", leftBars: "Опор слева", rightBars: "Опор справа",
   minWaveAtr: "Мин. волна, ATR", minBars: "Мин. длина, свечей", maxBars: "Макс. длина, свечей", minHeightAtr: "Мин. высота, ATR", touchAtr: "Допуск касания, ATR",
@@ -75,9 +77,8 @@ function triangleRange(key: typeof TRIANGLE_NUMBER_KEYS[number]): { min: number;
   if (key === "leftBars" || key === "rightBars") return { min: 1, max: 256 };
   if (key === "minTouches") return { min: 4, max: 512 };
   if (key === "minTransitions") return { min: 0, max: 511 };
-  if (key === "minUpperThirdPct" || key === "minLowerThirdPct") return { min: 0, max: 100 };
+  if (key.endsWith("Pct")) return { min: 0, max: 100 };
   if (key === "gapLeftMinutes" || key === "gapRightMinutes") return { min: 0, max: 0xffff_ffff };
-  if (key === "minCompressionPct" || key === "flatPct" || key === "minInsidePct") return { min: 0, max: 100 };
   return { min: 0, max: 10_000 };
 }
 
@@ -110,6 +111,7 @@ function TriangleSettings({ indicator, definition, name, onChange }: { indicator
     <Field label="Пресет касаний / сжатия">{(control) => <Select {...control} value={preset ? `${preset[0]}:${preset[1]}` : "custom"} onChange={(event) => { if (event.target.value === "custom") return; const [touches, compression] = event.target.value.split(":").map(Number); setMinTouches(touches!); setMinCompressionPct(compression!); }}><option value="4:10">4 / 10%</option><option value="4:20">4 / 20%</option><option value="5:25">5 / 25% (по умолчанию)</option><option value="6:35">6 / 35%</option><option value="8:45">8 / 45%</option><option value="custom">Расширенный</option></Select>}</Field>
     <details className="rounded border border-input p-2"><summary className="cursor-pointer text-xs font-semibold">Расширенные параметры расчёта</summary><div className="mt-3 grid grid-cols-2 gap-3">
       {TRIANGLE_BOOLEAN_KEYS.slice(8).map((key) => <label key={key} className="col-span-2 flex items-center gap-2 text-xs"><Checkbox name={key} defaultChecked={computation.params[key]} />{triangleBooleanLabels[key]}</label>)}
+      <p className="col-span-2 text-xs text-muted-foreground">Для каждого ограничения коррекции или отката нужен валидный флагшток, даже если «Требовать флагшток» выключено. Оба порога заданы в процентах от высоты импульса.</p>
       <p className="col-span-2 text-xs text-muted-foreground">При включении учитываются центры тел свечей без теней. Переход засчитывается из одной крайней трети треугольника в другую, в том числе через середину.</p>
       {TRIANGLE_NUMBER_KEYS.map((key) => { const range = triangleRange(key); return <Field key={key} label={triangleNumberLabels[key]}>{(control) => <Input {...control} name={key} type="number" required min={range.min} max={range.max} step={triangleIntegerKeys.has(key) ? 1 : "any"} value={key === "minTouches" ? minTouches : key === "minCompressionPct" ? minCompressionPct : undefined} defaultValue={key === "minTouches" || key === "minCompressionPct" ? undefined : computation.params[key]} onChange={key === "minTouches" ? (event) => setMinTouches(Number(event.target.value)) : key === "minCompressionPct" ? (event) => setMinCompressionPct(Number(event.target.value)) : undefined} />}</Field>; })}
     </div></details>

@@ -11,8 +11,8 @@ export type ImbalanceStyleKey = typeof IMBALANCE_STYLE_KEYS[number];
 export interface ImbalanceStyle { visible?: boolean; borderColor: string; fillColor: string; borderOpacity: number; fillOpacity: number; lineStyle: IndicatorLineStyle; widths: Record<ImbalanceTimeframe, number> }
 export type ImbalanceStyles = Record<ImbalanceStyleKey, ImbalanceStyle>;
 export const TRIANGLE_TIMEFRAMES = CHART_TIMEFRAMES;
-export const TRIANGLE_BOOLEAN_KEYS = ["bullish", "bearish", "bullishAscending", "bullishDescending", "bullishSymmetrical", "bearishAscending", "bearishDescending", "bearishSymmetrical", "requirePole", "requireVolumeFade", "requireVolumeSpike", "requireOscillations"] as const;
-export const TRIANGLE_NUMBER_KEYS = ["minUpperThirdPct", "minLowerThirdPct", "minTransitions", "minPoleRatio", "maxPoleBars", "atrPeriod", "leftBars", "rightBars", "minWaveAtr", "minBars", "maxBars", "minHeightAtr", "touchAtr", "minTouches", "minCompressionPct", "flatPct", "minInsidePct", "gapLeftMinutes", "gapRightMinutes", "breakoutAtr", "breakoutBars", "volumeMultiplier"] as const;
+export const TRIANGLE_BOOLEAN_KEYS = ["bullish", "bearish", "bullishAscending", "bullishDescending", "bullishSymmetrical", "bearishAscending", "bearishDescending", "bearishSymmetrical", "requirePole", "requirePoleCorrection", "requireCounterCandle", "requireVolumeFade", "requireVolumeSpike", "requireOscillations"] as const;
+export const TRIANGLE_NUMBER_KEYS = ["minUpperThirdPct", "minLowerThirdPct", "minTransitions", "minPoleRatio", "maxPoleBars", "maxPoleCorrectionPct", "maxCounterCandlePct", "atrPeriod", "leftBars", "rightBars", "minWaveAtr", "minBars", "maxBars", "minHeightAtr", "touchAtr", "minTouches", "minCompressionPct", "flatPct", "minInsidePct", "gapLeftMinutes", "gapRightMinutes", "breakoutAtr", "breakoutBars", "volumeMultiplier"] as const;
 export type TriangleParams = { timeframes: ChartTimeframe[] } & Record<typeof TRIANGLE_BOOLEAN_KEYS[number], boolean> & Record<typeof TRIANGLE_NUMBER_KEYS[number], number>;
 export interface TrianglePresentation {
   bullishColor: string; bullishWidth: number; bullishLineStyle: IndicatorLineStyle;
@@ -113,7 +113,7 @@ export function validTriangleParams(value: unknown): value is TriangleParams {
     && [params.gapLeftMinutes, params.gapRightMinutes].every((item) => Number.isSafeInteger(item) && item >= 0 && item <= 0xffff_ffff)
     && [params.minPoleRatio, params.minWaveAtr, params.minHeightAtr, params.touchAtr, params.breakoutAtr, params.volumeMultiplier].every((item) => item >= 0 && item <= 10_000)
     && integer(params.minTransitions, 0, 511) && params.minUpperThirdPct + params.minLowerThirdPct <= 100
-    && [params.minCompressionPct, params.flatPct, params.minInsidePct, params.minUpperThirdPct, params.minLowerThirdPct].every((item) => item >= 0 && item <= 100);
+    && [params.minCompressionPct, params.flatPct, params.minInsidePct, params.minUpperThirdPct, params.minLowerThirdPct, params.maxPoleCorrectionPct, params.maxCounterCandlePct].every((item) => item >= 0 && item <= 100);
 }
 export function defaultTriangleStyle(): TrianglePresentation {
   return { bullishColor: "#22c55e", bullishWidth: 2, bullishLineStyle: "solid", bearishColor: "#ef4444", bearishWidth: 2, bearishLineStyle: "solid",

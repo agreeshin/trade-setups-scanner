@@ -287,6 +287,49 @@ fn parallel_channel_and_rising_wedge_are_not_triangles() {
     }
 }
 #[test]
+fn pole_filters_are_independent_mirrored_and_use_first_figure_body() {
+    for bearish in [false, true] {
+        let run = |p: TriangleParams, first_open, has_pole: bool| {
+            let mut engine = TriangleEngine::new(p.clone()).unwrap();
+            for i in 0..12 {
+                let mut b = bar(i, Ascending);
+                if i == 0 && has_pole {
+                    b.open = f(20);
+                    b.close = f(20);
+                    b.low = f(19);
+                    b.high = f(21);
+                } else if i == 1 {
+                    b.high = f(110);
+                } else if i == 2 {
+                    b.open = f(first_open);
+                }
+                if bearish {
+                    let mirror = |v: Fixed| Fixed::from_units(f(200).units() - v.units()).unwrap();
+                    (b.open, b.high, b.low, b.close) = (mirror(b.open), mirror(b.low), mirror(b.high), mirror(b.close));
+                }
+                if i == 10 {
+                    engine = TriangleEngine::from_checkpoint(&engine.encode_checkpoint(&identity()).unwrap(), &identity(), &p).unwrap();
+                }
+                let out = feed(&mut engine, i, b);
+                if i == 11 { return out.len(); }
+                assert!(out.is_empty());
+            }
+            unreachable!()
+        };
+        // Height 110 - 20 = 90, initial midpoint (120 + 76) / 2 = 98.
+        let depth = TriangleParams { require_pole_correction: true, max_pole_correction_pct: 13., ..params() };
+        let body = TriangleParams { require_counter_candle: true, max_counter_candle_pct: 20., ..params() };
+        assert_eq!(run(params(), 119, true), 1);
+        assert_eq!(run(depth.clone(), 100, true), 0);
+        assert_eq!(run(TriangleParams { max_pole_correction_pct: 14., ..depth.clone() }, 119, true), 1);
+        assert_eq!(run(body.clone(), 118, true), 1);
+        assert_eq!(run(body.clone(), 119, true), 0);
+        assert_eq!(run(body, 100, false), 0);
+        assert_eq!(run(depth, 100, false), 0);
+    }
+}
+
+#[test]
 fn pole_direction_filters_and_missing_data() {
     for (enabled, gap) in [(true, false), (false, false), (true, true)] {
         let mut e = TriangleEngine::new(TriangleParams {

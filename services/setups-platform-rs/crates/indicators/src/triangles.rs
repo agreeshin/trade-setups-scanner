@@ -15,6 +15,10 @@ pub struct TriangleParams {
     pub bearish_descending: bool,
     pub bearish_symmetrical: bool,
     pub require_pole: bool,
+    pub require_pole_correction: bool,
+    pub max_pole_correction_pct: f64,
+    pub require_counter_candle: bool,
+    pub max_counter_candle_pct: f64,
     pub min_pole_ratio: f64,
     pub max_pole_bars: usize,
     pub atr_period: u32,
@@ -54,6 +58,10 @@ impl Default for TriangleParams {
             bearish_descending: true,
             bearish_symmetrical: true,
             require_pole: false,
+            require_pole_correction: false,
+            max_pole_correction_pct: 50.,
+            require_counter_candle: false,
+            max_counter_candle_pct: 40.,
             min_pole_ratio: 1.5,
             max_pole_bars: 30,
             atr_period: 14,
@@ -138,7 +146,8 @@ impl TriangleParams {
             || self.min_transitions > 511
             || self.min_upper_third_pct + self.min_lower_third_pct > 100.
             || [self.min_compression_pct, self.flat_pct, self.min_inside_pct,
-                self.min_lower_third_pct, self.min_upper_third_pct]
+                self.min_lower_third_pct, self.min_upper_third_pct,
+                self.max_pole_correction_pct, self.max_counter_candle_pct]
                 .iter()
                 .any(|x| !(0.0..=100.).contains(x))
         {
@@ -538,6 +547,35 @@ impl Stream {
             }
             if (p.require_pole && pole.is_none()) || !p.allowed(kind, direction) {
                 continue;
+            }
+            if p.require_pole_correction || p.require_counter_candle {
+                let Some(impulse) = &pole else { continue };
+                let sign = if direction == Bullish { 1. } else { -1. };
+                let base = sign * impulse.start_price.units() as f64;
+                let mut extreme = base;
+                let mut largest_body = 0.0_f64;
+                // A new extreme starts a new pullback. Equal highs/lows keep the first one.
+                let begin = self.bars.partition_point(|b| b.open_at < impulse.start_at);
+                for b in self.bars.range(begin..) {
+                    if b.open_at < start {
+                        let price = if direction == Bullish { b.high } else { b.low };
+                        let level = sign * price.units() as f64;
+                        if level > extreme {
+                            extreme = level;
+                            largest_body = 0.;
+                        }
+                    }
+                    let body = sign * (b.open.units() - b.close.units()) as f64;
+                    largest_body = largest_body.max(body);
+                }
+                let size = extreme - base;
+                let correction = extreme - sign * (upper.base + lower.base) / 2.;
+                if size <= 0.
+                    || (p.require_pole_correction && correction > size * p.max_pole_correction_pct / 100.)
+                    || (p.require_counter_candle && largest_body > size * p.max_counter_candle_pct / 100.)
+                {
+                    continue;
+                }
             }
             let (Some(us), Some(ls), Some(ue), Some(le)) = (
                 price(upper.base),

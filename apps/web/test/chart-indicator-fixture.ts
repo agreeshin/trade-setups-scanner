@@ -35,6 +35,8 @@ export const chartIndicatorCatalogFixture = {
       { name: "timeframes", kind: "timeframes", default: ["5m", "15m", "30m", "1h", "4h"], choices: CHART_TIMEFRAMES },
       ...["bullish", "bearish", "bullishAscending", "bullishDescending", "bullishSymmetrical", "bearishAscending", "bearishDescending", "bearishSymmetrical"].map((name) => ({ name, kind: "boolean", default: true })),
       { name: "requirePole", kind: "boolean", default: false }, { name: "minPoleRatio", kind: "number", default: 1.5 }, { name: "maxPoleBars", kind: "integer", default: 30 },
+      { name: "requirePoleCorrection", kind: "boolean", default: false }, { name: "maxPoleCorrectionPct", kind: "number", default: 50 },
+      { name: "requireCounterCandle", kind: "boolean", default: false }, { name: "maxCounterCandlePct", kind: "number", default: 40 },
       { name: "atrPeriod", kind: "integer", default: 14 }, { name: "leftBars", kind: "integer", default: 2 }, { name: "rightBars", kind: "integer", default: 2 },
       { name: "minWaveAtr", kind: "number", default: 0.7 }, { name: "minBars", kind: "integer", default: 8 }, { name: "maxBars", kind: "integer", default: 180 },
       { name: "minHeightAtr", kind: "number", default: 1.5 }, { name: "touchAtr", kind: "number", default: 0.2 }, { name: "minTouches", kind: "integer", default: 5 },
@@ -53,7 +55,8 @@ export const rsiComputation = { instanceId: "rsi-1", definitionId: "rsi-wilder",
 export const divergenceComputation = { instanceId: "divergence-1", definitionId: "rsi-divergence", version: 2, params: { length: 14, leftBars: 3, rightBars: 2, maxLag: 1, maxDistance: 60, minMultiplicity: 2 } } satisfies IndicatorComputation;
 export const imbalanceComputation = { instanceId: "imbalance-1", definitionId: "imbalance", version: 1, params: { timeframes: ["1h", "4h", "1d", "1w"], minWidthPercent: 1 } } satisfies IndicatorComputation;
 export const triangleComputation = { instanceId: "triangle-1", definitionId: "triangles", version: 1, params: { timeframes: ["5m", "15m", "30m", "1h", "4h"], bullish: true, bearish: true, bullishAscending: true, bullishDescending: true, bullishSymmetrical: true, bearishAscending: true, bearishDescending: true, bearishSymmetrical: true, requirePole: false, minPoleRatio: 1.5, maxPoleBars: 30, atrPeriod: 14, leftBars: 2, rightBars: 2, minWaveAtr: 0.7, minBars: 8, maxBars: 180, minHeightAtr: 1.5, touchAtr: 0.2, minTouches: 5, minCompressionPct: 25, flatPct: 10, minInsidePct: 90, gapLeftMinutes: 60, gapRightMinutes: 60, breakoutAtr: 0.2, breakoutBars: 1, requireVolumeFade: false, requireVolumeSpike: false, volumeMultiplier: 1.5,
-  requireOscillations: false, minUpperThirdPct: 20, minLowerThirdPct: 20, minTransitions: 3 } } satisfies IndicatorComputation;
+  requireOscillations: false, minUpperThirdPct: 20, minLowerThirdPct: 20, minTransitions: 3,
+  requirePoleCorrection: false, maxPoleCorrectionPct: 50, requireCounterCandle: false, maxCounterCandlePct: 40 } } satisfies IndicatorComputation;
 /** Literal server-output fixture. No RSI formula or ray-end detector in browser fixtures. */
 export function chartIndicatorResponseFixture(scope: IndicatorScope, instances: readonly IndicatorComputation[]): IndicatorResponse & { status: "complete"; nextCursor: null } {
   return { status: "complete", nextCursor: null, scope, instances: instances.map((instance): IndicatorResult => {
