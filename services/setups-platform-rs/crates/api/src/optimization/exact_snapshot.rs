@@ -44,6 +44,7 @@ pub(crate) enum DirectionalPreflight {
 
 impl ExactSnapshot {
     /// Advisory only: neither a queue reservation nor a reusable source snapshot.
+    #[cfg(test)]
     pub(crate) async fn directional_preflight(
         pool: &sqlx::PgPool, identity: (&str, &str, setups_analytics::TradeDirection),
         params: &serde_json::Value, instrument: &setups_optimizer::StudyInstrument,
@@ -969,6 +970,7 @@ mod evaluation_tests {
                 assert_eq!(guard["fromUnix"],0);
                 let origin = match guard["toUnix"].as_i64().unwrap() {
                     _ if id == 44 => 600,
+                    _ if id == 46 => 180,
                     780 if !guard["previous"].is_null() => 180,
                     840 => 121,
                     _ => guard_start.load(SeqCst),
@@ -981,7 +983,8 @@ mod evaluation_tests {
                 ranges[2].fetch_add(1,SeqCst);
                 if id == 45 { return Err(axum::http::StatusCode::SERVICE_UNAVAILABLE); }
                 let (from,to,split) = (q["fromUnix"],q["toUnix"],q["splitUnix"]);
-                assert_eq!((from,q["offset"],q["limit"]),((range_start.load(SeqCst) as i64).min(split),0,50));
+                let expected = if id == 46 { 180 } else { range_start.load(SeqCst) as i64 };
+                assert_eq!((from,q["offset"],q["limit"]),(expected.min(split),0,50));
                 let gap = if split < 120 { (split,120) } else if to == 900 { (split,to) } else { (360,420) };
                 let missing = (gap.1-gap.0)/60;
                 Ok(Json(json!({"instrumentId":id,"fromUnix":from,"toUnix":to,"splitUnix":split,
@@ -1252,6 +1255,72 @@ mod evaluation_tests {
             assert_eq!(calls(),before);
             setups_db::admission::cancel_replay_run(&writer,latest["id"].as_i64().unwrap()).await.unwrap();
             eprintln!("{id} hit={} rejected=9/8 expanded={queued} completed={} new_hit={}",hit["id"],accepted["id"],latest["id"]);
+        }
+        let confirm = async |limits: ReplayAdmissionLimits, frozen: &Value| {
+            let state = ReplayState { pool: writer.clone(), auth: Arc::new(crate::SessionAuth::new(&["fixture".into()])),
+                market_url: url.clone(), market_key: "fixture".into(), limits };
+            crate::replay::confirm_directional_replay(&state,serde_json::from_value(frozen.clone()).unwrap()).await
+        };
+        let totals = async || sqlx::query_as::<_,(i64,i64)>("select (select count(*) from replay_batches),
+            (select count(*) from replay_runs)").fetch_one(&writer).await.unwrap();
+        first.store(120,SeqCst);
+        for (_, (id,params,_)) in &sides {
+            let request = |symbols: &[&str]| json!({"algorithmId":id,"algorithmVersion":"1","async":true,
+                "fromUnix":300,"toUnix":600,"params":params,"instruments":symbols.iter().map(|symbol|
+                    json!({"exchange":"test","category":"linear","symbol":symbol})).collect::<Vec<_>>()});
+            let mixed = request(&["DEF","ABC","XYZ"]);
+            let limits = ReplayAdmissionLimits { max_work_minutes:15, ..Default::default() };
+            let before = totals().await;
+            let initial = calls();
+            for field in ["exchange","category","symbol"] {
+                let mut bad = mixed.clone();
+                bad["instruments"][1][field] = json!(if field=="symbol" {"DEF"} else {"other"});
+                assert!(confirm(limits,&bad).await.unwrap_err().to_string().contains("invalid_directional_confirmation"));
+            }
+            assert_eq!(calls(),initial);
+            let pending = sqlx::query_scalar::<_,i64>("select count(*) from replay_runs where status='queued'")
+                .fetch_one(&writer).await.unwrap();
+            for (cap,resource) in [
+                (ReplayAdmissionLimits {max_work_minutes:14,..limits},"work_minutes"),
+                (ReplayAdmissionLimits {max_pending_runs:pending+2,..limits},"queue_jobs"),
+                (ReplayAdmissionLimits {max_database_bytes:1,..limits},"database_bytes"),
+            ] {
+                let Err(setups_db::admission::QueueError::Admission(error)) = confirm(cap,&mixed).await else { panic!("expected {resource}") };
+                assert_eq!(error.resource.as_str(),resource);
+                if resource=="work_minutes" { assert_eq!(error.requested,15); }
+                if resource=="queue_jobs" { assert_eq!(error.requested,pending+3); }
+                assert_eq!(totals().await,before);
+            }
+            sqlx::query("alter table replay_runs add constraint reject_last_child check(symbol <> 'XYZ') not valid")
+                .execute(&writer).await.unwrap();
+            let failure = confirm(limits,&mixed).await.unwrap_err();
+            assert!(failure.to_string().contains("reject_last_child"),"{failure}");
+            assert_eq!(totals().await,before);
+            sqlx::query("alter table replay_runs drop constraint reject_last_child").execute(&writer).await.unwrap();
+            let start = calls();
+            let runs = confirm(limits,&mixed).await.unwrap();
+            assert_eq!(calls(),[start[0]+1,start[1]+4,start[2]+2,start[3]]);
+            let parent = runs[0].batch_id.unwrap();
+            assert_eq!(runs.len(),3);
+            for (run,(symbol,origin)) in runs.iter().zip([("DEF",Some(120)),("ABC",None),("XYZ",Some(180))]) {
+                assert_eq!(run.batch_id,Some(parent));
+                assert_eq!(run.symbol,symbol);
+                assert_eq!(run.params,*params);
+                assert_eq!(run.cache_hit,origin.is_none());
+                assert_eq!(sqlx::query_scalar::<_,Option<i64>>("select (quality #>> '{source,canonicalStart}')::bigint
+                    from replay_runs where id=$1").bind(run.id as i32).fetch_one(&writer).await.unwrap(),origin);
+            }
+            assert!(sqlx::query_scalar::<_,bool>("select instrument_count=3 and params=$2 and algorithm_id=$3
+                and exchange_code='test' and category='linear' from replay_batches where id=$1")
+                .bind(parent as i32).bind(params).bind(id).fetch_one(&writer).await.unwrap());
+            let start = calls();
+            let cached = confirm(ReplayAdmissionLimits {max_work_minutes:0,..limits},&request(&["OFFLINE","ABC"])).await.unwrap();
+            assert_eq!(calls(),start);
+            assert_eq!(cached.len(),2);
+            assert!(cached.iter().all(|r| r.cache_hit && r.batch_id==cached[0].batch_id));
+            assert_ne!(cached[0].batch_id.unwrap(),parent);
+            assert_eq!(totals().await,(before.0+2,before.1+5));
+            eprintln!("{id} mixed={parent} origins=120/hit/180 work=8+0+7 rollback=ok cached={:?} market=0",cached[0].batch_id);
         }
         writer.close().await;
         server.abort();
@@ -1627,9 +1696,9 @@ mod evaluation_tests {
                 let run = if case=="queued" {
                     let identity = if *id==long.0 { DirectionalTrianglesParams::<true>::IDENTITY }
                         else { DirectionalTrianglesParams::<false>::IDENTITY };
-                    setups_db::admission::reserve_directional_replay(&pool,identity,&setups_db::admission::AdmissionInstrument {
+                    setups_db::admission::reserve_directional_replay(&pool,identity,&[setups_db::admission::AdmissionInstrument {
                         exchange:"test".into(),category:"linear".into(),symbol:"ABC".into(),
-                    },(660,12960),params,Some(0),&Default::default()).await.unwrap().unwrap()
+                    }],(660,12960),params,&[Some(0)],&Default::default()).await.unwrap().unwrap().pop().unwrap()
                 } else { claim(id,params).await };
                 if case=="queued" {
                     http(run.id,"/cancel").await;

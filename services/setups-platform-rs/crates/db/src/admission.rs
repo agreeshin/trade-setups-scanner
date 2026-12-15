@@ -231,41 +231,63 @@ fn work_minutes_of(row: &PgRow) -> Result<i64, QueueError> {
 
 /// None means a prospective hit vanished: release both locks before resolving the market.
 pub async fn reserve_directional_replay(
-    pool: &PgPool, identity: AlgorithmIdentity, instrument: &AdmissionInstrument,
-    (from, to): (i64, i64), params: &serde_json::Value, measured_start: Option<i64>,
+    pool: &PgPool, identity: AlgorithmIdentity, instruments: &[AdmissionInstrument],
+    (from, to): (i64, i64), params: &serde_json::Value, starts: &[Option<i64>],
     limits: &ReplayAdmissionLimits,
-) -> Result<Option<ReplayRun>, QueueError> {
+) -> Result<Option<Vec<ReplayRun>>, QueueError> {
     use crate::runs::resistance::{budget, reservation_quality, reservation_work_minutes};
+    let first = instruments.first().ok_or_else(|| QueueError::Json("invalid_directional_confirmation".into()))?;
+    let mut seen = HashSet::new();
     if ![DirectionalTrianglesParams::<true>::IDENTITY, DirectionalTrianglesParams::<false>::IDENTITY].contains(&identity)
-        || measured_start.is_some_and(|s| s < 0 || s >= to || s % 60 != 0)
+        || instruments.len() > 1000 || starts.len() != instruments.len()
+        || instruments.iter().any(|i| i.exchange != first.exchange || i.category != first.category
+            || !seen.insert(&i.symbol) || [&i.exchange,&i.category,&i.symbol].iter().any(|s|
+                s.trim().is_empty() || s.len()>128 || s.chars().any(|c| c.is_control() || c=='/')))
+        || starts.iter().flatten().any(|&s| s < 0 || s >= to || s % 60 != 0)
     { return Err(QueueError::Json("invalid_directional_replay_binding".into())); }
     let AlgorithmIdentity { algorithm_id, version } = identity;
     saved_replay_work_minutes(algorithm_id, version, from, to, params)?;
-    let key = crate::module_replay_cache_key((algorithm_id, version),
-        (&instrument.exchange, &instrument.category, &instrument.symbol), (from, to), params.clone());
+    let keys: Vec<_> = instruments.iter().map(|i| crate::module_replay_cache_key((algorithm_id, version),
+        (&i.exchange, &i.category, &i.symbol), (from, to), params.clone())).collect();
+    let symbols: Vec<_> = instruments.iter().map(|i| i.symbol.as_str()).collect();
     let mut tx = begin_replay_readmission(pool).await?;
     sqlx::query("select pg_advisory_xact_lock($1)").bind(crate::runs::CACHE_LOCK_KEY).execute(&mut *tx).await?;
-    let hit: bool = sqlx::query_scalar("select exists(select 1 from replay_cache where cache_key=$1
-        and exchange_code=$2 and category=$3 and symbol=$4 and algorithm_id=$5 and algorithm_version=$6
-        and params=$7 and from_ts=$8 and to_ts=$9)")
-        .bind(key).bind(&instrument.exchange).bind(&instrument.category).bind(&instrument.symbol)
+    let hits: HashSet<String> = sqlx::query_scalar("select c.symbol from replay_cache c
+        join unnest($1::text[], $4::text[]) k(key,symbol) on c.cache_key=k.key and c.symbol=k.symbol
+        where c.exchange_code=$2 and c.category=$3 and c.algorithm_id=$5 and c.algorithm_version=$6
+        and c.params=$7 and c.from_ts=$8 and c.to_ts=$9")
+        .bind(&keys).bind(&first.exchange).bind(&first.category).bind(&symbols)
         .bind(algorithm_id).bind(version).bind(params).bind(unix_to_ts(from)).bind(unix_to_ts(to))
-        .fetch_one(&mut *tx).await?;
-    if !hit && measured_start.is_none() {
-        tx.rollback().await?;
-        return Ok(None);
+        .fetch_all(&mut *tx).await?.into_iter().collect();
+    let mut work = 0i64;
+    for (i, &start) in instruments.iter().zip(starts) {
+        if hits.contains(&i.symbol) { continue; }
+        if start.is_none() {
+            tx.rollback().await?;
+            return Ok(None);
+        }
+        work = work.saturating_add(reservation_work_minutes(start, to));
     }
-    let work = if hit { 0 } else { reservation_work_minutes(measured_start, to) };
-    budget(&mut tx, limits, 1, work, None).await?;
-    let row = sqlx::query("insert into replay_runs
-        (exchange_code,category,symbol,from_ts,to_ts,algorithm_id,algorithm_version,params,status,cache_hit,quality)
-        values ($1,$2,$3,$4,$5,$6,$7,$8,'queued',$9,$10) returning *")
-        .bind(&instrument.exchange).bind(&instrument.category).bind(&instrument.symbol)
-        .bind(unix_to_ts(from)).bind(unix_to_ts(to)).bind(algorithm_id).bind(version).bind(params)
-        .bind(hit).bind((!hit).then(|| reservation_quality(measured_start))).fetch_one(&mut *tx).await?;
-    let run = replay_run_from_row(&row)?;
+    budget(&mut tx, limits, instruments.len() as i64, work, None).await?;
+    let batch: Option<i32> = if instruments.len() > 1 {
+        Some(sqlx::query_scalar("insert into replay_batches(exchange_code,category,algorithm_id,algorithm_version,
+            params,from_ts,to_ts,instrument_count) values($1,$2,$3,$4,$5,$6,$7,$8) returning id")
+            .bind(&first.exchange).bind(&first.category).bind(algorithm_id).bind(version).bind(params)
+            .bind(unix_to_ts(from)).bind(unix_to_ts(to)).bind(instruments.len() as i32).fetch_one(&mut *tx).await?)
+    } else { None };
+    let mut runs = Vec::with_capacity(instruments.len());
+    for (i, &start) in instruments.iter().zip(starts) {
+        let hit = hits.contains(&i.symbol);
+        let row = sqlx::query("insert into replay_runs
+            (exchange_code,category,symbol,from_ts,to_ts,algorithm_id,algorithm_version,params,status,cache_hit,quality,batch_id)
+            values ($1,$2,$3,$4,$5,$6,$7,$8,'queued',$9,$10,$11) returning *")
+            .bind(&i.exchange).bind(&i.category).bind(&i.symbol)
+            .bind(unix_to_ts(from)).bind(unix_to_ts(to)).bind(algorithm_id).bind(version).bind(params)
+            .bind(hit).bind((!hit).then(|| reservation_quality(start))).bind(batch).fetch_one(&mut *tx).await?;
+        runs.push(replay_run_from_row(&row)?);
+    }
     tx.commit().await?;
-    Ok(Some(run))
+    Ok(Some(runs))
 }
 
 pub(crate) async fn active_reservation_bytes(

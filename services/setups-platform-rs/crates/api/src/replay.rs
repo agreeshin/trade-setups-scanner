@@ -261,7 +261,7 @@ struct InstrumentBody {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct ReplayRequestBody {
+pub(crate) struct ReplayRequestBody {
     instruments: Vec<InstrumentBody>,
     from_unix: i64,
     to_unix: i64,
@@ -417,8 +417,11 @@ async fn create_replay_runs(
     if parsed.algorithm_id.as_deref().is_some_and(|id| id == DirectionalTrianglesParams::<true>::IDENTITY.algorithm_id
         || id == DirectionalTrianglesParams::<false>::IDENTITY.algorithm_id)
     {
+        if parsed.instruments.len() != 1 {
+            return error_response(StatusCode::BAD_REQUEST, "invalid_directional_confirmation");
+        }
         let run = match confirm_directional_replay(&state, parsed).await {
-            Ok(run) => run,
+            Ok(mut runs) => runs.pop().expect("one confirmed instrument"),
             Err(QueueError::Admission(error)) => return admission_error(error),
             Err(QueueError::Json(code)) => {
                 let status = match code.as_str() {
@@ -1100,38 +1103,49 @@ fn valid_directional_instrument(input: &InstrumentBody) -> bool {
 }
 
 /// Never overlay current settings or accept a client work estimate.
-async fn confirm_directional_replay(
+pub(crate) async fn confirm_directional_replay(
     state: &ReplayState, body: ReplayRequestBody,
-) -> Result<setups_db::ReplayRun, QueueError> {
+) -> Result<Vec<setups_db::ReplayRun>, QueueError> {
     use crate::optimization::snapshot::resistance::exact::{DirectionalPreflight, ExactSnapshot};
     use setups_analytics::TradeDirection::{Long, Short};
     let invalid = || QueueError::Json("invalid_directional_confirmation".into());
-    let [input] = body.instruments.as_slice() else { return Err(invalid()); };
+    let first = body.instruments.first().ok_or_else(invalid)?;
     let (identity, side) = [(DirectionalTrianglesParams::<true>::IDENTITY, Long),
         (DirectionalTrianglesParams::<false>::IDENTITY, Short)].into_iter()
         .find(|(id, _)| body.algorithm_id.as_deref() == Some(id.algorithm_id)
             && body.algorithm_version.as_deref() == Some(id.version)).ok_or_else(invalid)?;
-    if body.async_run != Some(true) || !valid_directional_instrument(input) { return Err(invalid()); }
+    if body.async_run != Some(true) || body.instruments.len() > 1000 { return Err(invalid()); }
     let params = body.params.ok_or_else(invalid)?;
-    let instrument = setups_optimizer::StudyInstrument {
-        exchange: input.exchange.clone(), category: input.category.clone(), symbol: input.symbol.clone(),
-    };
-    let target = AdmissionInstrument {
-        exchange: instrument.exchange.clone(), category: instrument.category.clone(), symbol: instrument.symbol.clone(),
-    };
+    let mut seen = std::collections::HashSet::new();
+    let mut instruments = Vec::with_capacity(body.instruments.len());
+    let mut targets = Vec::with_capacity(body.instruments.len());
+    for input in &body.instruments {
+        if !valid_directional_instrument(input) || input.exchange != first.exchange || input.category != first.category
+            || !seen.insert(&input.symbol) { return Err(invalid()); }
+        instruments.push(setups_optimizer::StudyInstrument {
+            exchange: input.exchange.clone(), category: input.category.clone(), symbol: input.symbol.clone(),
+        });
+        targets.push(AdmissionInstrument {
+            exchange: input.exchange.clone(), category: input.category.clone(), symbol: input.symbol.clone(),
+        });
+    }
     // Retry once if the hit disappeared before the locked recheck. HTTP never owns a queue lock.
     for _ in 0..2 {
-        let start = match ExactSnapshot::directional_preflight(&state.pool,
-            (identity.algorithm_id, identity.version, side), &params, &instrument, body.from_unix..body.to_unix,
+        let outcomes = ExactSnapshot::directional_preflights(&state.pool,
+            (identity.algorithm_id, identity.version, side), &params, &instruments, body.from_unix..body.to_unix,
             &state.market_url, &state.market_key, &tokio_util::sync::CancellationToken::new())
-            .await.map_err(|e| QueueError::Json(e.code.into()))? {
-            DirectionalPreflight::Cached(_) => None,
-            DirectionalPreflight::Ready { canonical_start, .. } => Some(canonical_start),
-            DirectionalPreflight::NoUsableData => return Err(QueueError::Json("no_usable_data".into())),
-        };
-        if let Some(run) = setups_db::admission::reserve_directional_replay(&state.pool, identity, &target,
-            (body.from_unix, body.to_unix), &params, start, &state.limits).await? {
-            return Ok(run);
+            .await.map_err(|e| QueueError::Json(e.code.into()))?;
+        let mut starts = Vec::with_capacity(outcomes.len());
+        for outcome in outcomes {
+            starts.push(match outcome.map_err(|e| QueueError::Json(e.code.into()))? {
+                DirectionalPreflight::Cached(_) => None,
+                DirectionalPreflight::Ready { canonical_start, .. } => Some(canonical_start),
+                DirectionalPreflight::NoUsableData => return Err(QueueError::Json("no_usable_data".into())),
+            });
+        }
+        if let Some(runs) = setups_db::admission::reserve_directional_replay(&state.pool, identity, &targets,
+            (body.from_unix, body.to_unix), &params, &starts, &state.limits).await? {
+            return Ok(runs);
         }
     }
     Err(QueueError::Json("replay_cache_changed_repeat_preflight".into()))
