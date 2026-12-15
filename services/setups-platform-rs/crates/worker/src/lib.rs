@@ -176,6 +176,47 @@ mod replay_factory_tests {
     }
 
     #[test]
+    fn triangle_replay_cache_keys_match_admission_and_isolate_identity_and_tf_order() {
+        use serde_json::json;
+        use setups_domain::triangles::{DirectionalTrianglesParams, TRIANGLES_IDENTITY, TrianglesParams};
+        use std::collections::BTreeSet;
+
+        let mut keys = BTreeSet::new();
+        for frames in [["15m", "1h"], ["1h", "15m"]] {
+            let input = json!({"timeframes": frames});
+            let legacy = json!(serde_json::from_value::<TrianglesParams>(input.clone()).unwrap());
+            let mut same_json = BTreeSet::new();
+            for (identity, params) in [
+                (TRIANGLES_IDENTITY, legacy.clone()),
+                (DirectionalTrianglesParams::<true>::IDENTITY, json!(serde_json::from_value::<DirectionalTrianglesParams<true>>(input.clone()).unwrap())),
+                (DirectionalTrianglesParams::<false>::IDENTITY, json!(serde_json::from_value::<DirectionalTrianglesParams<false>>(input).unwrap())),
+            ] {
+                assert_eq!(params["timeframes"], json!(frames));
+                let expected = module_replay_cache_key((identity.algorithm_id, identity.version),
+                    ("fixture", "linear", "TEST"), (120, 240), params.clone());
+                let mut run = ReplayRun {
+                    id: 1, batch_id: None, exchange_code: "fixture".into(), category: "linear".into(), symbol: "TEST".into(),
+                    from_ts: chrono::DateTime::from_timestamp(120, 0).unwrap(), to_ts: chrono::DateTime::from_timestamp(240, 0).unwrap(),
+                    algorithm_id: identity.algorithm_id.into(), algorithm_version: identity.version.into(),
+                    params, status: "running".into(), cache_hit: false,
+                };
+                assert_eq!(replay_cache_key(&run).unwrap(), expected);
+                run.id += 1;
+                assert_eq!(replay_cache_key(&run).unwrap(), expected);
+                run.algorithm_version = "2".into();
+                assert_ne!(replay_cache_key(&run).unwrap(), expected);
+                keys.insert(expected);
+                // Hold JSON and version fixed to isolate the ID from schema differences.
+                run.algorithm_version = "1".into();
+                run.params = legacy.clone();
+                same_json.insert(replay_cache_key(&run).unwrap());
+            }
+            assert_eq!(same_json.len(), 3);
+        }
+        assert_eq!(keys.len(), 6);
+    }
+
+    #[test]
     fn legacy_replay_projection_keeps_setup_and_quality_fields() {
         for params in [AlgorithmParams::default(), AlgorithmParams::SpikeDrop(setups_domain::SpikeDropParams::default())] {
             let setup = SpikeSetup {
