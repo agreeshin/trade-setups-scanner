@@ -6,9 +6,11 @@ import { Checkbox } from "../components/ui/checkbox";
 import { ColorPicker } from "../components/ui/color-picker";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, DialogTrigger } from "../components/ui/dialog";
 import { Field } from "../components/ui/field";
+import { InfoNote } from "../components/ui/info-note";
 import { Input } from "../components/ui/input";
 import { Select } from "../components/ui/select";
 import { indicatorParameterLabel } from "../lib/algorithm-parameters";
+import { triangleHints, triangleParameterGroups } from "../lib/triangle-parameter-groups";
 import { IMBALANCE_STYLE_KEYS, IMBALANCE_TIMEFRAMES, MAX_CHART_INDICATORS, TRIANGLE_BOOLEAN_KEYS, TRIANGLE_NUMBER_KEYS, TRIANGLE_TIMEFRAMES, createChartIndicator, defaultImbalanceStyles, defaultTriangleStyle, getIndicatorCatalog, indicatorColor, indicatorName, validImbalanceStyles, validImbalanceTimeframes, validTriangleParams, validTriangleStyle, type ChartIndicator, type ImbalanceStyles, type IndicatorCatalog, type IndicatorDefinition, type IndicatorLineStyle, type IndicatorParameter } from "../lib/chart-indicators";
 import type { ChartTimeframe } from "../lib/chart-api";
 import { randomRequestId } from "../lib/utils";
@@ -71,6 +73,9 @@ const triangleNumberLabels: Record<typeof TRIANGLE_NUMBER_KEYS[number], string> 
 };
 const triangleIntegerKeys = new Set<typeof TRIANGLE_NUMBER_KEYS[number]>(["minTransitions", "maxPoleBars", "atrPeriod", "leftBars", "rightBars", "minBars", "maxBars", "minTouches", "gapLeftMinutes", "gapRightMinutes", "breakoutBars"]);
 const trianglePresets = [[4, 10], [4, 20], [5, 25], [6, 35], [8, 45]] as const;
+const groupedTriangleKeys = new Set<string>(triangleParameterGroups.flatMap(({ keys }) => [...keys]));
+const isDirectionGroup = ({ keys }: typeof triangleParameterGroups[number]) => keys[0] === "bullish" || keys[0] === "bearish";
+const isTriangleFlag = (key: string): key is typeof TRIANGLE_BOOLEAN_KEYS[number] => Object.hasOwn(triangleBooleanLabels, key);
 function triangleRange(key: typeof TRIANGLE_NUMBER_KEYS[number]): { min: number; max: number } {
   if (key === "atrPeriod") return { min: 1, max: 10_080 };
   if (["minBars", "maxBars", "maxPoleBars", "breakoutBars"].includes(key)) return { min: 1, max: 2048 };
@@ -103,17 +108,35 @@ function TriangleSettings({ indicator, definition, name, onChange }: { indicator
     setError(null); onChange({ ...indicator, computation: { instanceId: computation.instanceId, definitionId: "triangles", version: 1, params }, presentation: { ...indicator.presentation, triangleStyle: nextStyle } });
   }
   const preset = trianglePresets.find(([touches, compression]) => touches === minTouches && compression === minCompressionPct);
+  function numberField(key: typeof TRIANGLE_NUMBER_KEYS[number]) {
+    const range = triangleRange(key);
+    const presetValue = key === "minTouches" ? minTouches : key === "minCompressionPct" ? minCompressionPct : undefined;
+    return <Field key={key} label={triangleNumberLabels[key]} className="min-w-0">{(control) => <Input {...control} name={key} type="number" required {...range}
+      step={triangleIntegerKeys.has(key) ? 1 : "any"} value={presetValue} defaultValue={presetValue === undefined ? computation.params[key] : undefined}
+      onChange={key === "minTouches" ? (event) => setMinTouches(Number(event.target.value)) : key === "minCompressionPct" ? (event) => setMinCompressionPct(Number(event.target.value)) : undefined} />}</Field>;
+  }
+  function parameterGroup({ title, keys }: typeof triangleParameterGroups[number]) {
+    return <fieldset key={title} className="grid min-w-0 gap-2 rounded-md border border-input p-3 sm:grid-cols-2">
+      <legend className="px-1 text-xs font-semibold">{title}</legend>
+      {keys.map((key) => isTriangleFlag(key) ? <div key={key} className="col-span-full flex items-center justify-between gap-2">
+        <label className="flex items-center gap-2 text-xs"><Checkbox name={key} defaultChecked={computation.params[key]} />{triangleBooleanLabels[key]}</label>
+        <InfoNote label={`Пояснение: ${triangleBooleanLabels[key]}`}>{triangleHints[key]}</InfoNote>
+      </div> : numberField(key))}
+    </fieldset>;
+  }
   return <form onSubmit={apply} className="space-y-3">
     <fieldset className="space-y-2"><legend className="text-xs font-medium">Периоды поиска, в приоритетном порядке</legend><ol className="space-y-1">{timeframes.map((tf, index) => <li key={tf} className="flex items-center gap-1 text-xs"><span className="w-10 font-medium">{tf}</span><Button type="button" variant="outline" size="sm" disabled={index === 0} onClick={() => move(index, -1)} aria-label={`Выше ${tf}`}>Выше</Button><Button type="button" variant="outline" size="sm" disabled={index === timeframes.length - 1} onClick={() => move(index, 1)} aria-label={`Ниже ${tf}`}>Ниже</Button><Button type="button" variant="ghost" size="sm" disabled={timeframes.length === 1} onClick={() => setTimeframes((current) => current.filter((value) => value !== tf))} aria-label={`Удалить период ${tf}`}>Удалить</Button></li>)}</ol>
       <div className="flex gap-2"><Select aria-label="Добавить период" value={candidate} onChange={(event) => setCandidate(event.target.value as ChartTimeframe)}>{TRIANGLE_TIMEFRAMES.filter((tf) => !timeframes.includes(tf)).map((tf) => <option key={tf} value={tf}>{tf}</option>)}</Select><Button type="button" variant="outline" size="sm" disabled={timeframes.includes(candidate) || timeframes.length === TRIANGLE_TIMEFRAMES.length} onClick={() => { if (!timeframes.includes(candidate)) { const next = [...timeframes, candidate]; setTimeframes(next); setCandidate(TRIANGLE_TIMEFRAMES.find((tf) => !next.includes(tf)) ?? candidate); } }}>Добавить период</Button></div>
     </fieldset>
-    <fieldset className="grid grid-cols-2 gap-2"><legend className="col-span-2 text-xs font-medium">Направления и формы</legend>{TRIANGLE_BOOLEAN_KEYS.slice(0, 8).map((key) => <label key={key} className="flex items-center gap-2 text-xs"><Checkbox name={key} defaultChecked={computation.params[key]} />{triangleBooleanLabels[key]}</label>)}</fieldset>
+    <div className="grid gap-2 sm:grid-cols-2">{triangleParameterGroups.filter(isDirectionGroup).map(parameterGroup)}</div>
     <Field label="Пресет касаний / сжатия">{(control) => <Select {...control} value={preset ? `${preset[0]}:${preset[1]}` : "custom"} onChange={(event) => { if (event.target.value === "custom") return; const [touches, compression] = event.target.value.split(":").map(Number); setMinTouches(touches!); setMinCompressionPct(compression!); }}><option value="4:10">4 / 10%</option><option value="4:20">4 / 20%</option><option value="5:25">5 / 25% (по умолчанию)</option><option value="6:35">6 / 35%</option><option value="8:45">8 / 45%</option><option value="custom">Расширенный</option></Select>}</Field>
-    <details className="rounded border border-input p-2"><summary className="cursor-pointer text-xs font-semibold">Расширенные параметры расчёта</summary><div className="mt-3 grid grid-cols-2 gap-3">
-      {TRIANGLE_BOOLEAN_KEYS.slice(8).map((key) => <label key={key} className="col-span-2 flex items-center gap-2 text-xs"><Checkbox name={key} defaultChecked={computation.params[key]} />{triangleBooleanLabels[key]}</label>)}
-      <p className="col-span-2 text-xs text-muted-foreground">Для каждого ограничения коррекции или отката нужен валидный флагшток, даже если «Требовать флагшток» выключено. Оба порога заданы в процентах от высоты импульса.</p>
-      <p className="col-span-2 text-xs text-muted-foreground">При включении учитываются центры тел свечей без теней. Переход засчитывается из одной крайней трети треугольника в другую, в том числе через середину.</p>
-      {TRIANGLE_NUMBER_KEYS.map((key) => { const range = triangleRange(key); return <Field key={key} label={triangleNumberLabels[key]}>{(control) => <Input {...control} name={key} type="number" required min={range.min} max={range.max} step={triangleIntegerKeys.has(key) ? 1 : "any"} value={key === "minTouches" ? minTouches : key === "minCompressionPct" ? minCompressionPct : undefined} defaultValue={key === "minTouches" || key === "minCompressionPct" ? undefined : computation.params[key]} onChange={key === "minTouches" ? (event) => setMinTouches(Number(event.target.value)) : key === "minCompressionPct" ? (event) => setMinCompressionPct(Number(event.target.value)) : undefined} />}</Field>; })}
+    <details className="rounded border border-input p-2"><summary className="cursor-pointer text-xs font-semibold">Расширенные параметры расчёта</summary><div className="mt-3 grid gap-3">
+      <p className="text-xs text-muted-foreground">Для каждого ограничения коррекции или отката нужен валидный флагшток, даже если «Требовать флагшток» выключено. Оба порога заданы в процентах от высоты импульса.</p>
+      {triangleParameterGroups.filter((group) => !isDirectionGroup(group)).map(parameterGroup)}
+      <fieldset className="grid min-w-0 gap-3 rounded-md border border-input p-3 sm:grid-cols-2">
+        <legend className="px-1 text-xs font-semibold">Общие параметры поиска и пробоя</legend>
+        {TRIANGLE_NUMBER_KEYS.filter((key) => !groupedTriangleKeys.has(key)).map(numberField)}
+      </fieldset>
     </div></details>
     <details className="rounded border border-input p-2"><summary className="cursor-pointer text-xs font-semibold">Оформление линий и меток</summary><div className="mt-3 grid grid-cols-2 gap-3">
       {([ ["bullish", "Бычье"], ["bearish", "Медвежье"] ] as const).flatMap(([prefix, label]) => [<Field key={`${prefix}Color`} label={`${label}: цвет линий`}>{(control) => <ColorPicker {...control} name={`${prefix}Color`} defaultValue={style[`${prefix}Color`]} required />}</Field>, <Field key={`${prefix}Width`} label={`${label}: толщина линий`}>{(control) => <Input {...control} name={`${prefix}Width`} type="number" min={1} max={5} step={1} defaultValue={style[`${prefix}Width`]} required />}</Field>, <Field key={`${prefix}LineStyle`} label={`${label}: тип линий`}>{(control) => <Select {...control} name={`${prefix}LineStyle`} defaultValue={style[`${prefix}LineStyle`]}><option value="solid">Сплошная</option><option value="dashed">Штриховая</option><option value="dotted">Пунктирная</option></Select>}</Field>])}

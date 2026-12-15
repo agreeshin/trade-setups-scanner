@@ -8,7 +8,8 @@ import { InstrumentPicker, type CatalogInstrument } from "./instrument-picker";
 import { ANALYTICS_SEARCH_FIELDS, restoreStudyDirection, type DomainDrafts, type ScopeDraft, type SearchField } from "./optimization-form";
 import { localTimezoneLabel, nowOnTodayDateChange, type Algorithm } from "./platform-controls";
 import { algorithmParameterLabel, formatParameter, groupIndicatorParameters, unlistedParameters } from "../lib/algorithm-parameters";
-import { EnumChoices, ParameterInput, TimeframeChoices } from "../components/algorithm-parameter-input";
+import { EnumChoices, ParameterInput, TimeframeChoices, TriangleCheckbox, TriangleFlag } from "../components/algorithm-parameter-input";
+import { groupTriangleParameters } from "../lib/triangle-parameter-groups";
 
 function baselineHint(field: SearchField) {
   switch (field.type) {
@@ -21,7 +22,8 @@ function baselineHint(field: SearchField) {
   }
 }
 
-function DomainControls({ fields, value, onChange }: { fields: SearchField[]; value: DomainDrafts; onChange: (next: DomainDrafts) => void }) {
+function DomainControls({ fields, value, onChange, triangles = false, analytics = false }: { fields: SearchField[]; value: DomainDrafts; onChange: (next: DomainDrafts) => void; triangles?: boolean; analytics?: boolean }) {
+  const triangleParameters = triangles && !analytics;
   const renderField = (field: SearchField) => {
     const label = algorithmParameterLabel(field);
     const draft = value[field.key]!;
@@ -30,11 +32,13 @@ function DomainControls({ fields, value, onChange }: { fields: SearchField[]; va
     const update = (patch: Partial<typeof draft>) => onChange({ ...value, [field.key]: { ...draft, ...patch } });
     return <fieldset key={field.key} className="grid min-w-0 gap-3 rounded-md border border-input p-3 sm:grid-cols-2">
       <legend className="max-w-full px-1 font-medium">{label}{field.unit && label === field.label ? ` (${field.unit})` : ""}</legend>
-      <Field className="min-w-0 content-start" label={`Baseline: ${label}`} hint={baselineHint(field)}>
+      {triangleParameters && field.type === "boolean" ? <TriangleFlag field={field} label={`Baseline: ${label}`} value={draft.baseline} onChange={(baseline) => update({ baseline })} /> : <Field className="min-w-0 content-start" label={`Baseline: ${label}`} hint={baselineHint(field)}>
         {(control) => <ParameterInput {...control} field={field} label={`Baseline: ${label}`} value={draft.baseline} onChange={(baseline) => update({ baseline })} />}
-      </Field>
+      </Field>}
       <div className="grid min-w-0 content-start gap-2">
-        <label className="flex items-center gap-2 text-sm"><Checkbox checked={draft.search} onCheckedChange={(checked) => update({ search: checked === true })} />Подбирать: {label}</label>
+        {triangles ? <TriangleCheckbox label={`Подбирать: ${label}`} checked={draft.search} onChange={(search) => update({ search })}
+          hint="Сравнить указанные варианты этого параметра. Если выключить, во всех расчётах останется исходное значение." />
+          : <label className="flex items-center gap-2 text-sm"><Checkbox checked={draft.search} onCheckedChange={(checked) => update({ search: checked === true })} />Подбирать: {label}</label>}
         <fieldset className="min-w-0" disabled={!draft.search}>
           <Field label={`Значения: ${label}`} hint={`${hint}, до ${field.optimization?.maxChoices ?? 256} значений. При выключенном подборе используется исходное значение.`}>
             {(control) => Choices ? <Choices {...control} field={field} label={`Значения: ${label}`} value={draft.values} onChange={(values) => update({ values })} />
@@ -44,7 +48,7 @@ function DomainControls({ fields, value, onChange }: { fields: SearchField[]; va
       </div>
     </fieldset>;
   };
-  const { ungrouped, groups } = groupIndicatorParameters(fields);
+  const { ungrouped, groups } = triangleParameters ? groupTriangleParameters(fields) : groupIndicatorParameters(fields);
   return <div className="grid gap-3">
     {ungrouped.map(renderField)}
     {groups.map((group) => <section key={group.id} role="group" aria-label={`Настройки индикатора ${group.title}`} className="grid min-w-0 gap-3 rounded-lg border border-input p-3">
@@ -89,10 +93,10 @@ export function OptimizationFields({ algorithm, scope, onScopeChange, catalog, r
     </div>
     <div className="flex items-center gap-2"><h3 className="font-semibold">Параметры алгоритма · {algorithm.version}</h3>
     <InfoNote>Baseline скопирован из сохранённой конфигурации, а не из несохранённых правок карточки. Изменения здесь относятся только к исследованию. Составные ограничения проверяет сервер.</InfoNote></div>
-    <DomainControls fields={algorithm.fields} value={algorithmDomains} onChange={onAlgorithmDomainsChange} />
+    <DomainControls fields={algorithm.fields} value={algorithmDomains} onChange={onAlgorithmDomainsChange} triangles={algorithm.id === "triangles"} />
     {unlistedParameters(algorithm.params, algorithm.fields).map(([key, value]) => <p key={key} className="text-sm">{key}: {formatParameter(value)} (фиксирован)</p>)}
     <h3 className="font-semibold">Параметры аналитики</h3>
-    <DomainControls fields={ANALYTICS_SEARCH_FIELDS} value={analyticsDomains} onChange={onAnalyticsDomainsChange} />
+    <DomainControls analytics fields={ANALYTICS_SEARCH_FIELDS} value={analyticsDomains} onChange={onAnalyticsDomainsChange} triangles={algorithm.id === "triangles"} />
     <section aria-labelledby={expectationId} className="grid min-w-0 gap-3">
       <div className="flex items-center gap-2"><h3 id={expectationId} className="font-semibold">Оптимизируемое матожидание</h3>
       <InfoNote>Фиксированная метрика всего исследования, не поисковый параметр. Среднее за период, чистый прогноз выбранного метода и decisionR смеси различаются. H, κ, prior и λ не подбираются по той же обучающей выборке. Если ячейка неоценима, она не заменяется нулём и не исчезает из матрицы.</InfoNote></div>

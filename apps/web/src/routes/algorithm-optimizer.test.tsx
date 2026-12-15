@@ -7,6 +7,7 @@ import { applyInterfaceSettings, formatUnix, interfaceSettings } from "../lib/da
 import { AlgorithmsPage } from "./algorithms-page";
 import type { Algorithm } from "./platform-controls";
 import { resistanceAlgorithm } from "../../test/resistance-algorithm-fixture";
+import { triangleHints, triangleParameterGroups } from "../lib/triangle-parameter-groups";
 import { algorithmParameterDisplayLabel, algorithmParameterLabel, getParameter, parameterText, parseParameter } from "../lib/algorithm-parameters";
 
 const algorithm: Algorithm = {
@@ -83,6 +84,65 @@ let cleanupPreview = cleanupFixture;
 let cleanupStatus = 200;
 const requests: { path: string; method: string; body: unknown; signal?: AbortSignal | null; key?: string | null }[] = [];
 const initialInterfaceSettings = interfaceSettings();
+
+const triangleFlags = ["bullish", "bearish", "bullishAscending", "bullishDescending", "bullishSymmetrical", "bearishAscending", "bearishDescending", "bearishSymmetrical",
+  "requirePole", "requirePoleCorrection", "requireCounterCandle", "requireOscillations", "requireVolumeFade", "requireVolumeSpike"];
+const triangleNumbers = ["minPoleRatio", "maxPoleBars", "maxPoleCorrectionPct", "maxCounterCandlePct", "minUpperThirdPct", "minLowerThirdPct", "minTransitions", "volumeMultiplier", "atrPeriod"];
+const triangles: Algorithm = {
+  ...algorithm, id: "triangles", version: "1", name: "Треугольники", enabled: false,
+  params: Object.fromEntries([...triangleFlags, ...triangleNumbers].map((key) => [key, triangleFlags.includes(key) ? false : 3])),
+  fields: [...triangleFlags, ...triangleNumbers].map((key) => ({
+    key, label: key, unit: "", type: triangleFlags.includes(key) ? "boolean" : "integer",
+    optimization: { enabledByDefault: false, values: triangleFlags.includes(key) ? [false, true] : [3, 5] },
+  })),
+};
+
+it.each([false, true])("groups triangle flags, explains them and saves independent values (research: %s)", async (research) => {
+  listedAlgorithms = [triangles];
+  render(<AlgorithmsPage />);
+  const form = (await screen.findByText("Треугольники · 1")).closest("form")!;
+  if (research) fireEvent.click(await screen.findByRole("button", { name: "Запустить новое исследование Треугольники" }));
+  else fireEvent.mouseDown(within(form).getByRole("tab", { name: "Live-сканирование с постоянными параметрами" }), { button: 0, ctrlKey: false });
+  const root = research ? await screen.findByRole("dialog", { name: "Оптимизация · Треугольники" }) : form;
+  const controls = within(root);
+  const prefix = research ? "Baseline: " : "";
+  expect(Object.keys(triangleHints).sort()).toEqual([...triangleFlags].sort());
+  expect(triangleParameterGroups.flatMap((group) => [...group.keys]).sort()).toEqual([...triangleFlags, ...triangleNumbers.slice(0, -1)].sort());
+  for (const { title, keys } of triangleParameterGroups) {
+    const group = controls.getByLabelText(`Настройки индикатора ${title}`);
+    for (const key of keys) {
+      const input = controls.getByLabelText(prefix + key);
+      expect(group).toContainElement(input);
+      if (triangleFlags.includes(key)) {
+        expect(input).toHaveRole("checkbox");
+        expect(within(group).getByLabelText(`Пояснение: ${prefix}${key}`)).toHaveAttribute("type", "button");
+      }
+      if (research) expect(within(group).getByLabelText(`Пояснение: Подбирать: ${key}`)).toBeEnabled();
+    }
+  }
+  expect(controls.getByLabelText(prefix + "atrPeriod")).toBeEnabled();
+  const note = controls.getByLabelText(`Пояснение: ${prefix}requirePole`);
+  act(() => note.focus());
+  expect(note).toHaveAccessibleDescription(triangleHints.requirePole);
+  fireEvent.keyDown(note, { key: "Escape" });
+  fireEvent.click(controls.getByLabelText(prefix + "requireVolumeFade"));
+  fireEvent.change(controls.getByLabelText(prefix + "maxPoleBars"), { target: { value: "5" } });
+  const expected = { ...triangles.params, requireVolumeFade: true, maxPoleBars: 5 };
+  if (research) {
+    fireEvent.click(controls.getByLabelText("Подбирать: maxPoleBars"));
+    fireEvent.click(controls.getByLabelText("Подбирать: requireVolumeSpike"));
+    expect(controls.getByLabelText("Подбирать: requirePole")).not.toBeChecked();
+    enterDates();
+    fireEvent.click(controls.getByRole("button", { name: "Начать исследование" }));
+    await waitFor(() => expect(requests.find((r) => r.method === "POST" && r.path === "/v1/optimization-studies")?.body).toMatchObject({
+      algorithmParams: expected, algorithmSearch: { maxPoleBars: [3, 5], requireVolumeSpike: [false, true] },
+    }));
+  } else {
+    fireEvent.click(controls.getByRole("button", { name: "Сохранить алгоритм" }));
+    await controls.findByText("Настройки алгоритма сохранены.");
+    expect(requests.find((r) => r.path === "/v1/algorithms/triangles" && r.method === "PUT")?.body).toEqual({ params: expected, enabled: false });
+  }
+}, 15000);
 
 it("saves all16 resistance fixed fields through pointers with native false and numeric JSON", async () => {
   listedAlgorithms = [resistanceAlgorithm];

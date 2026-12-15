@@ -1,5 +1,7 @@
 import type { FieldControlProps } from "./ui/field";
 import { Checkbox } from "./ui/checkbox";
+import { InfoNote } from "./ui/info-note";
+import { signalModeHints, triangleHints } from "../lib/triangle-parameter-groups";
 import { Input } from "./ui/input";
 import { Select } from "./ui/select";
 import { Button } from "./ui/button";
@@ -8,6 +10,22 @@ import { parameterChoicesText, type ParameterField } from "../lib/algorithm-para
 
 function arrayValue(raw: string): unknown[] | null {
   try { const value: unknown = JSON.parse(raw); return Array.isArray(value) ? value : null; } catch { return null; }
+}
+
+export function TriangleCheckbox({ label, hint, checked, onChange }: {
+  label: string; hint: string; checked: boolean; onChange: (checked: boolean) => void;
+}) {
+  return <div className="flex min-w-0 items-center gap-1 text-sm">
+    <label className="flex min-w-0 items-center gap-2"><Checkbox type="button" checked={checked} onCheckedChange={(next) => onChange(next === true)} />{label}</label>
+    <InfoNote label={`Пояснение: ${label}`}>{hint}</InfoNote>
+  </div>;
+}
+
+export function TriangleFlag({ field, label, value, onChange }: {
+  field: ParameterField; label: string; value: string; onChange: (value: string) => void;
+}) {
+  return <TriangleCheckbox label={label} hint={triangleHints[field.key as keyof typeof triangleHints] ?? field.label}
+    checked={value === "true"} onChange={(checked) => onChange(String(checked))} />;
 }
 
 export function ParameterInput({ field, value, onChange, label, numeric = false, ...control }: Partial<FieldControlProps> & {
@@ -59,11 +77,19 @@ export function EnumChoices({ field, value, onChange, label, ...control }: Field
 }) {
   const selected = value.split(",").map((item) => item.trim()).filter(Boolean);
   return <div {...control} role="group" aria-label={label} className="grid min-w-0 gap-2">
-    {field.options?.map((option, index) => typeof option === "string" && <label key={option} className="flex items-center gap-2 text-sm">
-      <Checkbox type="button" checked={selected.includes(option)} disabled={!selected.includes(option) && selected.length >= (field.optimization?.maxChoices ?? 256)}
-        onCheckedChange={(checked) => onChange(parameterChoicesText(field, checked === true ? [...selected, option] : selected.filter((item) => item !== option)))} />
-      {field.optionLabels?.[index] ?? option}
-    </label>)}
+    {field.options?.map((option, index) => {
+      if (typeof option !== "string") return null;
+      const title = field.optionLabels?.[index] ?? option;
+      const hint = field.key === "signalMode" ? signalModeHints[option] : undefined;
+      return <div key={option} className="flex items-center gap-1">
+        <label className="flex items-center gap-2 text-sm">
+          <Checkbox type="button" checked={selected.includes(option)} disabled={!selected.includes(option) && selected.length >= (field.optimization?.maxChoices ?? 256)}
+            onCheckedChange={(checked) => onChange(parameterChoicesText(field, checked === true ? [...selected, option] : selected.filter((item) => item !== option)))} />
+          {title}
+        </label>
+        {hint && <InfoNote label={`Пояснение: ${title}`}>{hint}</InfoNote>}
+      </div>;
+    })}
   </div>;
 }
 

@@ -3,7 +3,7 @@ import { cleanup, fireEvent, render, screen, within } from "@testing-library/rea
 import userEvent from "@testing-library/user-event";
 import { afterEach, expect, it, vi } from "vitest";
 import { chartIndicatorCatalogFixture } from "../../test/chart-indicator-fixture";
-import type { ChartIndicator } from "../lib/chart-indicators";
+import { TRIANGLE_BOOLEAN_KEYS, TRIANGLE_NUMBER_KEYS, type ChartIndicator } from "../lib/chart-indicators";
 import { ChartIndicatorsDialog } from "./chart-indicators-dialog";
 import { parseChartWorkspace } from "../lib/chart-workspace";
 
@@ -88,6 +88,37 @@ it("applies and persists independent imbalance source periods, fractional thresh
   for (const checkbox of within(first).getAllByRole("checkbox")) if ((checkbox as HTMLButtonElement).getAttribute("aria-checked") === "true") await user.click(checkbox);
   fireEvent.submit(first.querySelector("form")!);
   expect(within(first).getByRole("alert")).toHaveTextContent("хотя бы один период"); expect(settings()[0]!.computation.params).toEqual(applied.computation.params);
+});
+it("keeps triangle filters with their thresholds and opens help without applying changes", async () => {
+  const { user, dialog } = await open();
+  await user.click(within(dialog).getByRole("button", { name: "Добавить Треугольники" }));
+  const region = within(dialog).getByRole("region", { name: "Треугольники 1" });
+  const ui = within(region);
+  await user.click(ui.getByText("Расширенные параметры расчёта", { selector: "summary" }));
+  const flags = ui.getAllByRole("checkbox").filter((flag) => flag.closest("fieldset"));
+  expect(flags).toHaveLength(TRIANGLE_BOOLEAN_KEYS.length);
+  for (const flag of flags) {
+    const label = flag.closest("label")!;
+    expect(within(label.parentElement!).getByRole("button", { name: `Пояснение: ${label.textContent}` })).toHaveAttribute("type", "button");
+  }
+  for (const key of TRIANGLE_NUMBER_KEYS) expect(region.querySelectorAll(`input[name="${key}"]`)).toHaveLength(1);
+  for (const [label, keys] of [
+    ["Полноценные колебания", ["minUpperThirdPct", "minLowerThirdPct", "minTransitions"]],
+    ["Требовать флагшток", ["maxPoleBars", "minPoleRatio"]],
+    ["Ограничить глубину коррекции флагштока", ["maxPoleCorrectionPct"]],
+    ["Ограничить откат одной свечой", ["maxCounterCandlePct"]],
+    ["Требовать рост объёма на пробое", ["volumeMultiplier"]],
+    ["Требовать затухание объёма", []],
+  ] as const) {
+    const group = ui.getByRole("checkbox", { name: label }).closest("fieldset")!;
+    expect(Array.from(group.querySelectorAll<HTMLInputElement>('input[type="number"]'), (input) => input.name)).toEqual(keys);
+  }
+  const filter = ui.getByRole("checkbox", { name: "Полноценные колебания" });
+  await user.click(ui.getByRole("button", { name: "Пояснение: Полноценные колебания" }));
+  expect(screen.getByRole("tooltip")).toHaveTextContent(/трет/);
+  expect(filter).not.toBeChecked();
+  await user.keyboard("{Escape}");
+  expect(dialog).toBeVisible();
 });
 it("applies either triangle retracement filter independently without changing requirePole", async () => {
   const { user, dialog } = await open();

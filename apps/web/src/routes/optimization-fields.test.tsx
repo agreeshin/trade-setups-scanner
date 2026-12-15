@@ -55,6 +55,9 @@ it("selects a labelled signal mode by keyboard and submits multiple wire values"
   const breakout = options.getByRole("checkbox", { name: "Подтверждённый пробой" });
   expect(breakout).toBeDisabled();
   await user.click(screen.getByLabelText(`Подбирать: ${mode}`));
+  await user.click(options.getByRole("button", { name: "Пояснение: Ретест" }));
+  expect(screen.getByRole("tooltip")).toHaveTextContent("вернулась к пробитой границе");
+  await user.keyboard("{Escape}");
   await user.click(breakout);
   expect(submit).not.toHaveBeenCalled();
   await user.click(screen.getByText("Проверить"));
