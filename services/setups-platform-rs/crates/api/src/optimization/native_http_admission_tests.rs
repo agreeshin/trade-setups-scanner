@@ -198,7 +198,15 @@ async fn triangle_original_pg_http_read_only() {
                 let data:Value = client.get(format!("{base}/{id}/actual?timeZone=UTC")).header("x-api-key",KEY)
                     .send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
                 assert_eq!(data["eligibility"]["eligible"],false);
-                assert!(model::original_source(&pool,id,"admin").await.is_err());
+                let winner = model::original_source(&pool,id,"admin").await;
+                if case == "valid" && algorithm != "triangles" {
+                    assert_eq!(winner.unwrap().params,best["params"]);
+                } else {
+                    assert_eq!(winner.unwrap_err(),match case {
+                        "row" | "version" | "direction" => "algorithm_version_unavailable",
+                        _ => "winning_parameters_unavailable",
+                    });
+                }
                 if case == "valid" {
                     let source = model::original_view(&pool,id,"admin").await.unwrap();
                     assert_eq!(source.algorithm_id,algorithm);

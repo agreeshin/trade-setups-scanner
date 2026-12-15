@@ -2733,6 +2733,27 @@ mod evaluation_tests {
                     let data=client.get(format!("{url}/{id}/actual?timeZone=UTC")).header("x-api-key","fixture")
                         .send().await.unwrap().error_for_status().unwrap().json::<Value>().await.unwrap();
                     assert_eq!(data["studyId"],id);
+                    let source=crate::study_actual::model::original_source(&pool,id,"admin").await.unwrap();
+                    assert_eq!(source.algorithm_id,algorithm);
+                    assert_eq!(source.algorithm_version,"1");
+                    assert_eq!(json!(source.direction),side);
+                    assert_eq!(source.params,best["params"]);
+                    assert_eq!(source.params["timeframes"],json!(frames));
+                    assert_eq!(json!(source.instruments),saved.spec["instruments"]);
+                    assert_eq!(json!(source.research_period_end_unix),saved.spec["toUnix"]);
+                    assert_eq!(json!(source.analytics.time_shift_minutes),shift);
+                    assert_eq!(json!(source.tp_pct),cell["tpPct"]);
+                    assert_eq!(json!(source.sl_pct),cell["slPct"]);
+                    assert_eq!(source.source_identity,snapshot["sourceIdentity"]);
+                    assert_eq!(data["eligibility"]["eligible"],false);
+                    let denied=client.post(format!("{url}/{id}/actual/refresh")).header("x-api-key","fixture")
+                        .json(&json!({})).send().await.unwrap();
+                    assert_eq!(denied.status(),422);
+                    assert_eq!(denied.json::<Value>().await.unwrap()["reason"],"study_actual_native_refresh_unsupported");
+                    let auto=client.put(format!("{url}/actual/continuous?algorithmId={algorithm}")).header("x-api-key","fixture")
+                        .json(&json!({"enabled":true,"fromDate":"2026-12-01","timeZone":"UTC","revision":1})).send().await.unwrap();
+                    assert_eq!(auto.status(),400);
+                    assert_eq!(auto.json::<Value>().await.unwrap()["error"],"invalid_algorithm_id");
                     let report=&data["originalReport"];
                     assert_eq!(report["researchPeriodEndUnix"],saved.spec["toUnix"],"{algorithm}: {}",data["originalReportUnavailableReason"]);
                     let days=report["display"]["daily"].as_array().unwrap();
@@ -2759,6 +2780,8 @@ mod evaluation_tests {
                     assert!(png_hashes.insert(digest));
                 }
                 assert_eq!(sqlx::query_scalar::<_,i64>("select count(*) from optimization_studies").fetch_one(&pool).await.unwrap(),3);
+                assert_eq!(sqlx::query_scalar::<_,i64>("select count(*) from study_actualizations").fetch_one(&pool).await.unwrap(),0);
+                assert!(setups_db::study_actual::continuous::next(&pool).await.unwrap().is_none());
             }
         })).catch_unwind().await;
         server.abort();

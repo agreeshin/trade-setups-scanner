@@ -302,8 +302,12 @@ async fn load_source(
         (module.warmup_minutes)(&json!(best.params)).map_err(|_| "winning_parameters_unavailable")?;
     }
     let row_id: &str = row.get("algorithm_id");
-    let params = if view_only && origin == "manual" && (triangle_id(&spec.algorithm_id) || triangle_id(row_id)) {
+    let triangle = origin == "manual" && (triangle_id(&spec.algorithm_id) || triangle_id(row_id));
+    let params = if triangle {
         validate_triangle_winner(row_id, &spec.algorithm_id, &spec.algorithm_version, spec.direction, &result["best"]["params"])?;
+        if !view_only && spec.algorithm_id == TRIANGLES_IDENTITY.algorithm_id {
+            return Err("winning_parameters_unavailable");
+        }
         None
     } else if fixture.is_some() { None } else { match setups_optimizer::saved_algorithm_params(&spec.algorithm_id, &best.params) {
         Ok(params) => {
@@ -416,11 +420,14 @@ async fn load_source(
     } else { None };
     #[cfg(not(feature = "replay-test-support"))]
     let fixture_recipe = None;
-    let (params, warmup_minutes, cooldown_minutes) = if let Some(recipe) = fixture_recipe {
-        recipe
+    let (params, warmup_minutes, cooldown_minutes) = if triangle {
+        // Keep the exact validated winner (including TF order). No numeric replay adapter.
+        (result["best"]["params"].clone(), None, 0)
+    } else if let Some((params, minutes, cooldown)) = fixture_recipe {
+        (params, Some(minutes), cooldown)
     } else {
         let params = params.ok_or("winning_parameters_unavailable")?;
-        (json!(params), i64::from(params.baseline_long_days()) * 1440, i64::from(params.cooldown_minutes()))
+        (json!(params), Some(i64::from(params.baseline_long_days()) * 1440), i64::from(params.cooldown_minutes()))
     };
     let analytics = &original.analytics;
     let context_open = first_signal_open(period_end)
@@ -457,7 +464,7 @@ async fn load_source(
         selection_from_open_unix,
     };
     let work = match refresh_cutoff {
-        Some(cutoff) => value.refresh_eligibility(cutoff, warmup_minutes, fixture.is_some())?,
+        Some(cutoff) => value.refresh_eligibility(cutoff, warmup_minutes.ok_or("study_actual_native_refresh_unsupported")?, fixture.is_some())?,
         None => 0,
     };
     Ok(LoadedSource::Replay(value, work))
