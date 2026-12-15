@@ -510,6 +510,14 @@ pub async fn finish_with_presentation(
     if !fence(&mut tx, job).await? {
         return Ok(false);
     }
+    if matches!(job.source["algorithmId"].as_str(), Some("triangles_bullish" | "triangles_bearish")) {
+        // The same head lock serializes append, cleanup and publication. Recheck the
+        // owned rows here, not just before the potentially long PNG render.
+        let Some(bundle) = presentation else { return Ok(false); };
+        if bundle.snapshot["tpPct"] != job.source["tpPct"] || bundle.snapshot["slPct"] != job.source["slPct"]
+            || report["observedThroughUnix"] != job.cutoff || report["provenance"]["artifactSetupCount"] != totals["total"]
+            || !directional_ready(&mut tx, job, report, totals).await? { return Ok(false); }
+    }
     if let Some(presentation)=presentation {
         if presentation.owner!=job.owner || presentation.study!=job.study || presentation.source_identity!=job.identity
             || presentation.snapshot["source"]!="actual" || presentation.snapshot["sourceRevision"].as_i64()!=Some(job.revision)
@@ -523,6 +531,57 @@ pub async fn finish_with_presentation(
     continuous::terminal(&mut tx, job).await?;
     tx.commit().await?;
     Ok(true)
+}
+
+async fn directional_ready(tx: &mut Transaction<'_, Postgres>, job: &Job, report: &Value, totals: &Value) -> Result<bool, DbError> {
+    let batch = report["provenance"]["replayBatchId"].as_i64().and_then(|n|i32::try_from(n).ok());
+    let valid: bool = sqlx::query_scalar("with owned as (
+        select a.*,b.instrument_count from study_actualizations a join replay_batches b on b.id=a.batch_id
+        where a.owner_id=$1 and a.study_id=$2 and a.job_id=$3 and a.observed_through_unix=$4 and a.source=$5 and a.batch_id=$6
+          and b.origin='study_actual' and b.owner_id=a.owner_id and b.actual_study_id=a.study_id and b.actual_revision=a.revision
+          and b.actual_job_id=a.job_id and b.algorithm_id=a.source->>'algorithmId' and b.algorithm_version=a.source->>'algorithmVersion'
+          and b.params=a.source->'params' and b.to_ts=to_timestamp($4::bigint) and b.from_ts=to_timestamp((a.source->>'startUnix')::float8)
+          and b.instrument_count=jsonb_array_length(a.source->'instruments')
+    ), actual as (
+        select s.run_id,s.signal_close_unix,s.row_data from study_actual_setups s where s.owner_id=$1 and s.study_id=$2 and s.revision=$7
+    ), signals as (
+        select run_id,array_agg(signal_close_unix order by id) as closes from study_actual_setups
+        where owner_id=$1 and study_id=$2 and revision=$7 group by run_id
+    ), days as (
+        select signal_close_unix/86400*86400 as day, count(*) as n,
+          count(*) filter(where row_data->>'status'='tp') as tp,count(*) filter(where row_data->>'status'='sl') as sl,
+          count(*) filter(where row_data->>'status'='no_data') as missing,count(*) filter(where row_data->>'status'='unclosed') as pending,
+          count(*) filter(where row_data->>'status'='gate_failed') as gated,max(signal_close_unix) as last_at
+        from actual group by 1
+    ) select exists(select 1 from owned a where
+        (select count(*) from replay_runs where batch_id=$6)=a.instrument_count
+        and (select count(distinct (r.exchange_code,r.category,r.symbol)) from jsonb_array_elements(a.source->'instruments') i join replay_runs r
+             on r.exchange_code=i->>'exchange' and r.category=i->>'category' and r.symbol=i->>'symbol'
+             left join signals g on g.run_id=r.id
+             where r.batch_id=$6 and r.owner_id=$1 and r.actual_study_id=$2 and r.actual_job_id=$3 and r.actual_revision=$7
+               and r.origin='study_actual' and r.status='done' and r.params=a.source->'params' and r.algorithm_id=a.source->>'algorithmId'
+               and r.algorithm_version=a.source->>'algorithmVersion' and r.to_ts=to_timestamp($4::bigint)
+               and r.from_ts=to_timestamp((a.source->>'startUnix')::float8)
+               and jsonb_typeof(r.setups)='array' and coalesce(g.closes,'{}'::bigint[])=array(
+                   select (e->>'closeTimeUnix')::bigint from jsonb_array_elements(r.setups) e))=a.instrument_count
+        and not exists(select 1 from actual s join replay_runs r on r.id=s.run_id where r.batch_id is distinct from $6
+             or s.row_data->'observedThroughUnix' is distinct from to_jsonb($4::bigint)
+             or s.row_data->'setupTimeUnix' is distinct from to_jsonb(s.signal_close_unix)
+             or s.row_data->'direction' is distinct from a.source->'direction'
+             or s.row_data->>'symbol' is distinct from r.symbol or s.row_data->>'category' is distinct from r.category
+             or s.row_data->>'exchange' is distinct from r.exchange_code or s.row_data->'studyId' is distinct from to_jsonb($2::bigint)
+             or (s.row_data->>'riskReturn')::float8 is distinct from case s.row_data->>'status'
+                when 'tp' then (a.source->>'tpPct')::float8/(a.source->>'slPct')::float8 when 'sl' then -1.0 end)
+        and (select count(*) from actual)=($8::jsonb->>'total')::bigint
+        and (select max(last_at) from days) is not distinct from $9
+        and (select count(*) from days)=jsonb_array_length($10)
+        and not exists(select 1 from days d left join jsonb_array_elements($10) j on (j->>'dayUnix')::bigint=d.day
+             where jsonb_build_array(d.n,d.tp,d.sl,d.missing,d.pending,d.gated) is distinct from
+                 jsonb_build_array(j->'total',j->'tp',j->'sl',j->'noData',j->'unclosed',j->'gateFailed')))")
+        .bind(&job.owner).bind(job.study).bind(&job.job_id).bind(job.cutoff).bind(&job.source).bind(batch).bind(job.revision)
+        .bind(totals).bind(report["lastSetupAt"].as_str().and_then(|v|DateTime::parse_from_rfc3339(v).ok()).map(|v|v.timestamp()))
+        .bind(&report["actual"]["daily"]).fetch_one(&mut **tx).await?;
+    Ok(valid)
 }
 
 pub async fn fail(pool: &PgPool, job: &Job, code: &str) -> Result<(), DbError> {

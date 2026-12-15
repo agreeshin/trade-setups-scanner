@@ -1055,7 +1055,7 @@ fn directional_outcomes(
     Ok(outcomes)
 }
 
-#[derive(Default)]
+#[derive(Default, Debug)]
 struct Aggregate {
     total: u64,
     tp: u64,
@@ -1124,12 +1124,12 @@ impl Source {
     pub(crate) async fn directional_result(
         self: &Arc<Self>, cutoff: i64, url: &str, key: &str, cancel: &CancellationToken,
     ) -> Result<Value, &'static str> {
-        self.collect_directional(cutoff, url, key, cancel, None).await
+        Ok(self.collect_directional(cutoff, url, key, cancel, None).await?.0)
     }
 
     pub(crate) async fn stage_directional(
         pool: &sqlx::PgPool, job: &Job, url: &str, key: &str, cancel: &CancellationToken,
-    ) -> Result<Value, &'static str> {
+    ) -> Result<DirectionalStage, &'static str> {
         if cancel.is_cancelled() { return Err("study_actual_cancelled"); }
         let source = Arc::new(super::model::original_source(pool, job.study, &job.owner).await?);
         if source.source_identity != job.identity || json!(&*source) != job.source || source.continuous
@@ -1138,13 +1138,14 @@ impl Source {
         { return Err("study_actual_source_invalid"); }
         let batch = db::create_directional_stage(pool, job).await.map_err(|_| "study_actual_storage_unavailable")?
             .ok_or("study_actual_fence_lost")?;
-        source.collect_directional(job.cutoff, url, key, cancel, Some((pool, job, batch))).await
+        let (result, days) = source.collect_directional(job.cutoff, url, key, cancel, Some((pool, job, batch))).await?;
+        Ok(DirectionalStage { result, days, source, job: job.clone(), batch })
     }
 
     async fn collect_directional(
         self: &Arc<Self>, cutoff: i64, url: &str, key: &str, cancel: &CancellationToken,
         stage: Option<(&sqlx::PgPool, &Job, i32)>,
-    ) -> Result<Value, &'static str> {
+    ) -> Result<(Value, BTreeMap<i64, Aggregate>), &'static str> {
         if self.instruments.is_empty() { return Err("study_actual_instrument_unavailable"); }
         let first = first_signal_open(self.replay_start()?);
         let mut summary = self.directional_aggregate(cutoff);
@@ -1238,7 +1239,44 @@ impl Source {
             "provenance":{"manifest":manifest,"rawDetectedCount":summary.raw,"clusterExcludedCount":summary.excluded,
                 "artifactSetupCount":summary.period.total,"retrospective":true,"pointInTimeMarketSnapshot":false}});
         if cancel.is_cancelled() { return Err("study_actual_cancelled"); }
-        Ok(result)
+        Ok((result, summary.days))
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct DirectionalStage {
+    result: Value,
+    days: BTreeMap<i64, Aggregate>,
+    source: Arc<Source>,
+    job: Job,
+    batch: i32,
+}
+
+impl DirectionalStage {
+    #[cfg(test)]
+    pub(crate) fn result(&self) -> &Value { &self.result }
+
+    pub(crate) async fn publish(self, pool: &sqlx::PgPool, cancel: &CancellationToken) -> Result<(), &'static str> {
+        let Self { mut result, days, source, job, batch } = self;
+        let totals = result["totals"].take();
+        let daily = serde_json::from_value(result["daily"].take()).map_err(|_| "study_actual_daily_invalid")?;
+        let mut report = chart(&super::model::OriginalSource::from(&*source), job.cutoff, daily);
+        report["coverage"] = result["coverage"].take();
+        report["provenance"] = result["provenance"].take();
+        report["provenance"]["replayBatchId"] = json!(batch);
+        report["lastSetupAt"] = result["lastSetupAt"].take();
+        let permit = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err("study_actual_cancelled"),
+            lease = crate::resources::ComputeBudget::process().acquire_packet(1, 32 << 20, 0) => lease,
+        };
+        let presentation = prepare_actual(pool, &job, &source, &days, &totals).await?
+            .ok_or("study_presentation_source_unavailable")?;
+        drop(permit);
+        if cancel.is_cancelled() { return Err("study_actual_cancelled"); }
+        if !db::finish_with_presentation(pool, &job, &report, &totals, Some(&presentation)).await
+            .map_err(|_| "study_actual_storage_unavailable")? { return Err("study_actual_fence_lost"); }
+        Ok(())
     }
 }
 
@@ -1583,24 +1621,7 @@ async fn compute(
     );
     let actual_counts=aggregate.value();
     let original_source=super::model::OriginalSource::from(&source);
-    let presentation=match crate::study_presentation::original(&state.pool,&job.owner,job.study,&original_source).await {
-        Ok((original,observed,_))=>{
-            let include_gate=source.objective.trend_mode.is_mean() && source.objective.forecast.is_none();
-            let actual=days.iter().filter_map(|(&day,a)| {
-                let row_count=a.total-if include_gate {0}else{a.gate};
-                (row_count>0).then(||setups_domain::expectancy::UtcDailyInput{day_start_unix:day,row_count,tp_count:a.tp,sl_count:a.sl,mean_r:if a.tp+a.sl>0 {Some(a.sum/(a.tp+a.sl) as f64)}else{None}})
-            }).collect::<Vec<_>>();
-            let actual_observed=days.iter().map(|(&day,a)|Ok(setups_db::study_display::DisplayDay{day_unix:day,
-                date:setups_domain::expectancy::utc_date(day).map_err(|_|"study_actual_daily_invalid")?,sum_r:a.sum,
-                mean_r:if a.tp+a.sl>0{Some(a.sum/(a.tp+a.sl) as f64)}else{None},closed_count:a.tp+a.sl,tp_count:a.tp,sl_count:a.sl})).collect::<Result<Vec<_>,&'static str>>()?;
-            Some(crate::study_presentation::render_owned(&state.pool,||crate::study_presentation::prepare(
-                &job.owner,job.study,&original_source,&original,observed,&actual,actual_observed,job.cutoff,Some(job.revision),Some(&actual_counts))).await?)
-        },
-        // Expected legacy absence keeps the original post-only diagnostics
-        // usable. Corruption/transient storage failures never count as absence.
-        Err("original_outcomes_not_persisted"|"original_series_unavailable")=>None,
-        Err(code)=>return Err(code),
-    };
+    let presentation=prepare_actual(&state.pool,job,&source,&days,&actual_counts).await?;
     let daily=days.into_iter().map(|(day,a)|json!({"dayUnix":day,"plotAtUnix":(day as f64).max(source.start_unix).min(job.cutoff as f64),"meanR":a.value()["meanR"],"closedCount":a.tp+a.sl,"tpCount":a.tp,"slCount":a.sl})).collect();
     let mut report = chart(&original_source, job.cutoff, daily);
     let expected_minutes = ((job.cutoff - first_open).max(0)
@@ -1619,6 +1640,29 @@ async fn compute(
         return Err("study_actual_fence_lost");
     }
     Ok(())
+}
+
+async fn prepare_actual(pool: &sqlx::PgPool, job: &Job, source: &Source, days: &BTreeMap<i64, Aggregate>, actual_counts: &Value)
+    -> Result<Option<setups_db::study_presentation::Prepared>, &'static str> {
+    let original_source=super::model::OriginalSource::from(source);
+    Ok(match crate::study_presentation::original(pool,&job.owner,job.study,&original_source).await {
+        Ok((original,observed,_))=>{
+            let include_gate=source.objective.trend_mode.is_mean() && source.objective.forecast.is_none();
+            let actual=days.iter().filter_map(|(&day,a)| {
+                let row_count=a.total-if include_gate {0}else{a.gate};
+                (row_count>0).then(||setups_domain::expectancy::UtcDailyInput{day_start_unix:day,row_count,tp_count:a.tp,sl_count:a.sl,mean_r:if a.tp+a.sl>0 {Some(a.sum/(a.tp+a.sl) as f64)}else{None}})
+            }).collect::<Vec<_>>();
+            let actual_observed=days.iter().map(|(&day,a)|Ok(setups_db::study_display::DisplayDay{day_unix:day,
+                date:setups_domain::expectancy::utc_date(day).map_err(|_|"study_actual_daily_invalid")?,sum_r:a.sum,
+                mean_r:if a.tp+a.sl>0{Some(a.sum/(a.tp+a.sl) as f64)}else{None},closed_count:a.tp+a.sl,tp_count:a.tp,sl_count:a.sl})).collect::<Result<Vec<_>,&'static str>>()?;
+            Some(crate::study_presentation::render_owned(pool,||crate::study_presentation::prepare(
+                &job.owner,job.study,&original_source,&original,observed,&actual,actual_observed,job.cutoff,Some(job.revision),Some(actual_counts))).await?)
+        },
+        // Expected legacy absence keeps the original post-only diagnostics
+        // usable. Corruption/transient storage failures never count as absence.
+        Err("original_outcomes_not_persisted"|"original_series_unavailable")=>None,
+        Err(code)=>return Err(code),
+    })
 }
 
 #[cfg(test)]

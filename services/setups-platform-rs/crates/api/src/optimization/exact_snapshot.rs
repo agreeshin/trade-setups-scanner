@@ -2954,7 +2954,8 @@ mod evaluation_tests {
                             match stale.0 {0=>stale.1.token+=1,1=>stale.1.revision+=1,2=>stale.1.cutoff+=60,_=>stale.1.job_id.push('x')}
                             assert_eq!(stage(&stale.1).await.unwrap_err(),"study_actual_fence_lost");
                         }
-                        let result=stage(&job).await.unwrap();
+                        let staged=stage(&job).await.unwrap();
+                        let result=staged.result();
                         budget.assert_compute_released();
                         assert_eq!(stage(&job).await.unwrap_err(),"study_actual_fence_lost");
                         let (batch,run,events,rows):(i32,i32,Value,Value)=sqlx::query_as("select r.batch_id,r.id,r.setups,
@@ -3002,6 +3003,7 @@ mod evaluation_tests {
                         }
                     }
                     interrupted_directional_stage(&pool,pair_id,symbol,side).await;
+                    publish_directional_stage(&pool,pair_id,side,&url,&market_url).await;
                 }
                 assert_eq!(sqlx::query_scalar::<_,i64>("select count(*) from optimization_studies").fetch_one(&pool).await.unwrap(),5);
                 assert_eq!(sqlx::query_scalar::<_,i64>("select count(*) from study_actualizations").fetch_one(&pool).await.unwrap(),0);
@@ -3020,6 +3022,114 @@ mod evaluation_tests {
         timeout(bound,pool.close()).await.unwrap();
         shutdown.expect("runtime did not release its advisory lock");
         outcome.unwrap_or_else(|e|std::panic::resume_unwind(e)).expect("automatic triangle execution timed out");
+    }
+
+    async fn publish_directional_stage(pool: &sqlx::PgPool, id: i64, side: &str, url: &str, market: &str) {
+        use crate::study_actual::model::{original_source,Source};
+        use setups_db::{runs,study_actual as db};
+        use serde_json::Value;
+        use sha2::{Digest,Sha256};
+        let client=reqwest::Client::new();
+        let get=async |suffix:&str| client.get(format!("{url}/{id}{suffix}")).header("x-api-key","fixture").send().await.unwrap();
+        let read=async |suffix:&str| get(suffix).await.error_for_status().unwrap().json::<Value>().await.unwrap();
+        let original=async || sqlx::query_scalar::<_,String>("select jsonb_build_array(s.spec,s.result,to_jsonb(o))::text
+            from optimization_studies s join study_manual_original_outcomes o on s.id=o.study_id where s.id=$1")
+            .bind(id).fetch_one(pool).await.unwrap();
+        let saved=original().await;
+        let source=original_source(pool,id,"admin").await.unwrap();
+        let stop=CancellationToken::new();
+        let initial=read("").await["currentPresentation"]["snapshot"].clone();
+        let mut previous=initial.clone();
+        for (case,cutoff) in [("commit",48840),("rollback",48900),("mismatch",48900),("fence",48900)] {
+            let name=format!("publish-{id}-{case}");
+            assert!(matches!(db::admit(pool,db::Request {owner:"admin",study:id,job:&name,start:source.execution_started_at,
+                cutoff,source:&json!(source),identity:&source.source_identity,work:1628,limits:&Default::default()}).await.unwrap(),db::Admission::Created(_)));
+            let job=db::claim(pool,1).await.unwrap().unwrap();
+            let stage=Source::stage_directional(pool,&job,market,"fixture",&stop).await.unwrap();
+            let expected=stage.result().clone();
+            let batch=sqlx::query_scalar::<_,i32>("select batch_id from study_actualizations where study_id=$1").bind(id).fetch_one(pool).await.unwrap();
+            let ids=sqlx::query_scalar::<_,i32>("select id from replay_runs where batch_id=$1 order by id").bind(batch).fetch_all(pool).await.unwrap();
+            assert_eq!(ids.len(),2);
+            let page=format!("/actual/setups?revision={}&hideGateFailed=false",job.revision);
+            let hidden=async || {
+                let detail=read("/actual").await;
+                for key in ["report","counts","lastSetupAt","replayBatchId"] {assert!(detail[key].is_null(),"{key}");}
+                assert_eq!(get(&page).await.status(),409);
+                assert!(runs::get_replay_batch(pool,batch.into()).await.unwrap().is_none());
+                for &run in &ids {assert!(runs::get_run_full(pool,run.into()).await.unwrap().is_none());}
+            };
+            hidden().await;
+            assert_eq!(read("").await["currentPresentation"]["snapshot"],previous);
+            if case=="rollback" {
+                sqlx::raw_sql("create function reject_actual_commit() returns trigger language plpgsql as $$begin
+                    if new.status='completed' and exists(select 1 from study_current_presentations where study_id=new.study_id and (snapshot->>'sourceRevision')::bigint=new.revision) then
+                    raise exception 'rollback after presentation'; end if; return new; end$$;
+                    create trigger reject_actual_commit before update on study_actualizations for each row execute function reject_actual_commit()")
+                    .execute(pool).await.unwrap();
+            } else if case=="mismatch" {
+                assert_eq!(sqlx::query("update study_actual_setups set row_data=jsonb_set(row_data,'{riskReturn}','99') where study_id=$1 and revision=$2")
+                    .bind(id).bind(job.revision).execute(pool).await.unwrap().rows_affected(),1);
+            } else if case=="fence" {db::fail(pool,&job,"fixture_fence").await.unwrap();}
+            let outcome=stage.publish(pool,&stop).await;
+            crate::resources::ComputeBudget::process().assert_compute_released();
+            if case=="commit" {
+                outcome.unwrap();
+                let detail=read("/actual?timeZone=UTC").await;
+                assert_eq!(detail["status"],"completed");
+                assert_eq!(detail["counts"],expected["totals"]);
+                assert_eq!(detail["lastSetupAt"],expected["lastSetupAt"]);
+                assert_eq!(detail["replayBatchId"],batch);
+                assert_eq!(detail["report"]["actual"]["daily"],expected["daily"]);
+                assert_eq!(detail["report"]["observedThroughUnix"],cutoff);
+                assert_eq!(detail["report"]["coverage"],expected["coverage"]);
+                assert_eq!(detail["report"]["provenance"]["manifest"],expected["provenance"]["manifest"]);
+                let rows=read(&page).await;
+                assert_eq!(rows["total"],1);
+                assert_eq!(rows["setups"][0]["riskReturn"],detail["meanR"]);
+                assert_eq!(rows["setups"][0]["setupTimeUnix"],48720);
+                assert_eq!(runs::get_replay_batch(pool,batch.into()).await.unwrap().unwrap().setup_count,1);
+                for (i,&run) in ids.iter().enumerate() {
+                    let r=runs::get_run_full(pool,run.into()).await.unwrap().unwrap();
+                    assert_eq!(r.setup_count,i64::from(i==0));
+                    assert_eq!(r.params,source.params);
+                    assert_eq!(r.to_ts.timestamp(),cutoff);
+                    assert_eq!(r.actual_revision,Some(job.revision));
+                }
+                previous=read("").await["currentPresentation"]["snapshot"].clone();
+                assert_eq!(previous["sourceRevision"],job.revision);
+                assert_eq!(previous["revision"],2);
+                assert_eq!(previous["observationCutoff"],cutoff);
+                for key in ["sourceIdentity","originalSnapshotHash","tpPct","slPct"] {assert_eq!(previous[key],initial[key]);}
+                assert_eq!(previous["closedCount"],2);
+                assert!((previous["meanR"].as_f64().unwrap()-if side=="long" {1.8} else {0.3}).abs()<1e-12);
+                assert_eq!(previous["tpCount"],if side=="long" {2} else {1});
+                assert_eq!(previous["slCount"],if side=="long" {0} else {1});
+            } else {
+                if case=="rollback" {
+                    sqlx::raw_sql("drop trigger reject_actual_commit on study_actualizations; drop function reject_actual_commit()")
+                        .execute(pool).await.unwrap();
+                    assert_eq!(outcome.unwrap_err(),"study_actual_storage_unavailable");
+                    assert_eq!(read("/actual").await["status"],"running");
+                    hidden().await;
+                    db::fail(pool,&job,"fixture_cleanup").await.unwrap();
+                } else {
+                    assert_eq!(outcome.unwrap_err(),"study_actual_fence_lost");
+                    if case=="mismatch" {
+                        hidden().await;
+                        db::fail(pool,&job,"fixture_mismatch").await.unwrap();
+                    }
+                }
+                hidden().await;
+                assert_eq!(read("").await["currentPresentation"]["snapshot"],previous);
+            }
+            let png=get("/presentation.png?revision=2").await.error_for_status().unwrap().bytes().await.unwrap();
+            assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+            assert_eq!(format!("{:x}",Sha256::digest(&png)),previous["pngSha256"]);
+            assert!(original().await==saved);
+            eprintln!("{side} {case} rev={} actual={} combined={} png={}",job.revision,expected["totals"]["meanR"],previous["meanR"],previous["pngSha256"]);
+        }
+        assert_eq!(sqlx::query("delete from study_actualizations where study_id=$1 and status='failed' and batch_id is null")
+            .bind(id).execute(pool).await.unwrap().rows_affected(),1);
     }
 
     async fn interrupted_directional_stage(pool: &sqlx::PgPool, id: i64, symbol: &str, side: &str) {
@@ -3227,7 +3337,7 @@ mod evaluation_tests {
             }))
             .route("/v1/candles/tail-batch",post(|Json(body):Json<Value>|async move {
                 let guard=&body["readGuards"][0];
-                assert!(matches!(guard["toUnix"].as_i64(),Some(900|12720|48660|48720|48780|48840)));
+                assert!(matches!(guard["toUnix"].as_i64(),Some(900|12720|48660|48720|48780|48840|48900)));
                 Json(json!({"checkedAt":"2026-12-04T00:00:00Z","instruments":[{
                     "instrumentId":guard["instrumentId"],"status":"known","earliestStoredOpenTimeUnix":0,
                     "readGuard":{"status":"valid","token":{"epoch":"fixture","revision":"1"}}}]}))
@@ -3243,7 +3353,7 @@ mod evaluation_tests {
                     }
                     let source=query["instrumentId"];
                     let to=query["toUnix"];
-                    assert!(matches!(to,900|12720|48660|48720|48780|48840));
+                    assert!(matches!(to,900|12720|48660|48720|48780|48840|48900));
                     assert_eq!(query["fromUnix"],0);
                     let directional_short=source==43 && pause.is_none();
                     if let Some((connection,id,rev,reading))=pause {
