@@ -97,6 +97,31 @@ const triangles: Algorithm = {
   })),
 };
 
+it("keeps discovery on three supported algorithms and shows two catalog-only cards without actions", async () => {
+  const supported = [...metadataAlgorithms, resistanceAlgorithm];
+  const unavailable: Algorithm[] = [
+    { ...triangles, id: "triangles_bullish", name: "Бычьи треугольники", studyDirections: ["long"], manualOnly: true, manualSupported: false },
+    { ...triangles, id: "triangles_bearish", name: "Медвежьи треугольники", studyDirections: ["short"], manualOnly: true, manualSupported: false },
+  ];
+  listedAlgorithms = [...supported, ...unavailable];
+  render(<AlgorithmsPage />);
+  await waitFor(() => {
+    for (const { id } of supported) {
+      expect(requests.some(({ path }) => path.startsWith("/v1/optimization-studies?") && path.includes(`algorithmId=${id}`))).toBe(true);
+    }
+  });
+  for (const card of unavailable) {
+    await userEvent.click(screen.getByRole("tab", { name: card.name }));
+    const heading = screen.getByRole("heading", { name: `${card.name} · ${card.version}` });
+    const panel = within(heading.closest("section")!);
+    expect(panel.getByText(card.description)).toBeVisible();
+    expect(panel.getByText("Запуск исследования пока недоступен.")).toBeVisible();
+    expect(panel.queryByRole("button")).toBeNull();
+    expect(screen.queryByRole("button", { name: /Запустить новое исследование/ })).toBeNull();
+  }
+  expect(requests.filter(({ path }) => path.includes("triangles_"))).toEqual([]);
+});
+
 it("keeps manual-only triangles isolated while restoring drafts, submitting and reopening history", async () => {
   const manual: Algorithm = {
     ...triangles, name: "Треугольники и вымпелы", manualOnly: true,

@@ -21,7 +21,8 @@ use setups_domain::resistance::{
     RESISTANCE_SHORT_ALGORITHM_ID, resistance_short_fields,
 };
 use setups_optimizer::ManualNumericModule;
-use setups_domain::triangles::TRIANGLES_IDENTITY;
+use setups_domain::triangles::{DirectionalTrianglesParams, TRIANGLES_IDENTITY};
+use setups_indicators::DirectionalTriangles;
 use setups_mdclient::MarketDataClient;
 use sqlx::postgres::PgPool;
 use std::collections::{HashMap, HashSet};
@@ -331,6 +332,21 @@ fn catalog_live_support(id: &str) -> Value {
 #[derive(serde::Deserialize)]
 struct CatalogQuery { scope: Option<String> }
 
+fn triangle_card<const B: bool>() -> Option<Value> {
+    use setups_domain::RecommendationDirection::{Long, Short};
+    let identity = DirectionalTrianglesParams::<B>::IDENTITY;
+    let id = identity.algorithm_id;
+    let schema = parameter_metadata::algorithm_description(id, identity.version)?;
+    let name = DirectionalTriangles::<B>::NAME;
+    let direction = if B { Long } else { Short };
+    Some(json!({
+        "id": id, "version": identity.version, "name": name, "externalName": name,
+        "description": "Поиск треугольников и вымпелов при распознавании, пробое или ретесте.",
+        "studyDirections": [direction], "params": schema.defaults(), "fields": (schema.fields)(),
+        "manualSupported": false, "manualOnly": true, "enabled": false, "liveSupport": catalog_live_support(id),
+    }))
+}
+
 async fn list_algorithms(State(state): State<Arc<ControlsState>>, headers: HeaderMap,
     query: Result<axum::extract::Query<CatalogQuery>, axum::extract::rejection::QueryRejection>) -> Response {
     if let Err(response) = guard(&state, &headers, false) {
@@ -352,17 +368,10 @@ async fn list_algorithms(State(state): State<Arc<ControlsState>>, headers: Heade
         }
     }
     if query.scope.is_some() {
-        let id = TRIANGLES_IDENTITY.algorithm_id;
-        let Some(schema) = manual_algorithm_version(id).and_then(|v| parameter_metadata::algorithm_description(id, v)) else {
+        let (Some(bull), Some(bear)) = (triangle_card::<true>(), triangle_card::<false>()) else {
             return internal_error();
         };
-        let name = "Треугольники и вымпелы";
-        algorithms.push(json!({
-            "id": id, "version": schema.identity.version, "name": name, "externalName": name,
-            "description": "Поиск треугольников и вымпелов при распознавании, пробое или ретесте.",
-            "studyDirections": BOTH_STUDY_DIRECTIONS, "params": schema.defaults(), "fields": (schema.fields)(),
-            "manualOnly": true, "enabled": false, "liveSupport": catalog_live_support(id),
-        }));
+        algorithms.extend([bull, bear]);
     }
     Json(json!({ "algorithms": algorithms })).into_response()
 }
@@ -1520,6 +1529,30 @@ mod tests {
         assert_eq!(body["job"]["id"], "saved-job");
         fixture_task.abort();
         pool.close().await;
+    }
+
+    #[test]
+    fn directional_cards_are_metadata_only() {
+        for (card, id, name, direction) in [
+            (triangle_card::<true>().unwrap(), "triangles_bullish", "Бычьи треугольники", "long"),
+            (triangle_card::<false>().unwrap(), "triangles_bearish", "Медвежьи треугольники", "short"),
+        ] {
+            assert_eq!(card["id"], id);
+            assert_eq!(card["name"], name);
+            assert_eq!(card["externalName"], name);
+            assert_eq!(card["studyDirections"], json!([direction]));
+            assert_eq!(card["manualOnly"], true);
+            assert_eq!(card["manualSupported"], false);
+            assert_eq!(card["enabled"], false);
+            assert_eq!(card["liveSupport"], json!({"fixed":false,"adaptive":false}));
+            assert!(!algorithm_ids().any(|entry| entry == id));
+            assert!(algorithm_registration(id).is_none());
+            assert!(manual_algorithm_version(id).is_none());
+            assert!(manual_executor(id).is_none());
+            assert!(replay_adapter(id).is_none());
+            assert!(continuous_adapter(id).is_none());
+            assert!(actual_refresh_supported(id).is_none());
+        }
     }
 
     #[test]

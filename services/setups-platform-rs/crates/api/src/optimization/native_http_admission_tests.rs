@@ -148,7 +148,7 @@ pub(super) async fn isolated_pool(database: &str) -> PgPool {
 async fn triangle_catalog_pg_manual_and_drafts() {
     const GET: reqwest::Method = reqwest::Method::GET;
     const PUT: reqwest::Method = reqwest::Method::PUT;
-    use setups_domain::triangles::{TrianglesParams, triangles_fields};
+    use setups_domain::triangles::DirectionalTrianglesParams;
     let pool = isolated_pool("triangle_catalog_test").await;
     let app = router(pool.clone(), Arc::new(AtomicBool::new(false)), Default::default());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -175,16 +175,27 @@ async fn triangle_catalog_pg_manual_and_drafts() {
         let rows = default["algorithms"].as_array().unwrap();
         assert_eq!(rows.iter().map(|r| r["id"].as_str().unwrap()).collect::<Vec<_>>(), [SPIKE_ALGORITHM_ID, SPIKE_DROP_ALGORITHM_ID, RESISTANCE_SHORT_ALGORITHM_ID]);
         let catalog = send(GET, manual, Value::Null, StatusCode::OK).await;
-        let (triangle, previous) = catalog["algorithms"].as_array().unwrap().split_last().unwrap();
-        assert_eq!(previous, rows.as_slice());
-        assert_eq!(triangle["id"], "triangles");
-        assert_eq!(triangle["version"], "1");
-        assert_eq!(triangle["manualOnly"], true);
-        assert_eq!(triangle["enabled"], false);
-        assert_eq!(triangle["liveSupport"], json!({"fixed":false,"adaptive":false}));
-        assert_eq!(triangle["studyDirections"], json!(["short","long"]));
-        assert_eq!(triangle["params"], json!(TrianglesParams::default()));
-        assert_eq!(triangle["fields"], triangles_fields());
+        let cards = catalog["algorithms"].as_array().unwrap();
+        assert_eq!(cards.len(), 5);
+        assert_eq!(&cards[..3], rows.as_slice());
+        for (triangle, id, direction, params, fields) in [
+            (&cards[3], "triangles_bullish", "long", json!(DirectionalTrianglesParams::<true>::default()), DirectionalTrianglesParams::<true>::fields()),
+            (&cards[4], "triangles_bearish", "short", json!(DirectionalTrianglesParams::<false>::default()), DirectionalTrianglesParams::<false>::fields()),
+        ] {
+            assert_eq!(triangle["id"], id);
+            assert_eq!(triangle["version"], "1");
+            assert_eq!(triangle["manualOnly"], true);
+            assert_eq!(triangle["manualSupported"], false);
+            assert_eq!(triangle["enabled"], false);
+            assert_eq!(triangle["liveSupport"], json!({"fixed":false,"adaptive":false}));
+            assert_eq!(triangle["studyDirections"], json!([direction]));
+            assert_eq!(triangle["params"], params);
+            assert_eq!(triangle["fields"], fields);
+            send(PUT, &format!("/v1/algorithms/{id}"), json!({"enabled":false}), StatusCode::NOT_FOUND).await;
+            for method in [GET, PUT] {
+                send(method, &format!("/v1/optimization-drafts/{id}"), json!({"value":{}}), StatusCode::BAD_REQUEST).await;
+            }
+        }
         assert!(send(GET, draft, Value::Null, StatusCode::OK).await["value"].is_null());
         let value = json!({"version":1,"shared":{"algorithmDomains":{
             "timeframes":{"baseline":r#"["1h","15m"]"#,"search":true,"values":r#"[["15m","1h"],["1h","15m"]]"#},

@@ -3,7 +3,7 @@ use crate::{
     AlgorithmParams, SPIKE_ALGORITHM_ID, SPIKE_ALGORITHM_VERSION, SPIKE_DROP_ALGORITHM_ID,
     SPIKE_DROP_ALGORITHM_VERSION,
     resistance::{RESISTANCE_SHORT_ALGORITHM_ID, RESISTANCE_SHORT_ALGORITHM_VERSION},
-    triangles::{TRIANGLES_IDENTITY, TrianglesParams, triangles_fields},
+    triangles::{DirectionalTrianglesParams, TRIANGLES_IDENTITY, TrianglesParams, triangles_fields},
 };
 use serde_json::{Value, json};
 
@@ -126,6 +126,10 @@ enum ParameterSchema {
     Numeric(NumericParameters),
     Resistance,
     Triangles,
+    Directional {
+        defaults: fn() -> Value,
+        decode: fn(Value) -> serde_json::Result<Value>,
+    },
 }
 
 impl AlgorithmDescription {
@@ -134,6 +138,7 @@ impl AlgorithmDescription {
             ParameterSchema::Numeric(module) => json!((module.defaults)()),
             ParameterSchema::Resistance => json!(crate::ResistanceShortParams::default()),
             ParameterSchema::Triangles => json!(TrianglesParams::default()),
+            ParameterSchema::Directional { defaults, .. } => defaults(),
         }
     }
 
@@ -142,11 +147,27 @@ impl AlgorithmDescription {
             ParameterSchema::Numeric(module) => serde_json::to_value((module.decode)(value)?),
             ParameterSchema::Resistance => serde_json::to_value(serde_json::from_value::<crate::ResistanceShortParams>(value)?),
             ParameterSchema::Triangles => serde_json::to_value(serde_json::from_value::<TrianglesParams>(value)?),
+            ParameterSchema::Directional { decode, .. } => decode(value),
         }
     }
 }
 
 pub fn algorithm_description(id: &str, version: &str) -> Option<AlgorithmDescription> {
+    fn directional<const B: bool>() -> AlgorithmDescription {
+        AlgorithmDescription {
+            identity: DirectionalTrianglesParams::<B>::IDENTITY,
+            fields: DirectionalTrianglesParams::<B>::fields,
+            parameters: ParameterSchema::Directional {
+                defaults: || json!(DirectionalTrianglesParams::<B>::default()),
+                decode: |v| serde_json::to_value(serde_json::from_value::<DirectionalTrianglesParams<B>>(v)?),
+            },
+        }
+    }
+    for schema in [directional::<true>(), directional::<false>()] {
+        if (id, version) == (schema.identity.algorithm_id, schema.identity.version) {
+            return Some(schema);
+        }
+    }
     if (id, version) == (TRIANGLES_IDENTITY.algorithm_id, TRIANGLES_IDENTITY.version) {
         return Some(AlgorithmDescription {
             identity: TRIANGLES_IDENTITY,
@@ -202,6 +223,55 @@ mod tests {
     use super::*;
     use crate::{SpikeDropParams, SpikeParams};
     use std::collections::BTreeSet;
+
+    #[test]
+    fn directional_descriptions_match_wire_and_search_coordinates() {
+        use crate::triangles::TriangleSearchDomains;
+        fn check<const B: bool>(own: &str, other: &str) -> Vec<Value> {
+            let identity = DirectionalTrianglesParams::<B>::IDENTITY;
+            let id = identity.algorithm_id;
+            assert!(algorithm_registration(id).is_none());
+            assert!(algorithm_description(id, "2").is_none());
+            let schema = algorithm_description(id, "1").unwrap();
+            assert_eq!(schema.identity, identity);
+            let defaults = schema.defaults();
+            assert_eq!(defaults, json!(DirectionalTrianglesParams::<B>::default()));
+            assert_eq!(schema.decode(json!({})).unwrap(), defaults);
+            let fields = (schema.fields)();
+            let fields = fields.as_array().unwrap();
+            assert_eq!(fields.len(), defaults.as_object().unwrap().len());
+            let mut forms = Vec::new();
+            let mut common = Vec::new();
+            for field in fields {
+                let key = field["key"].as_str().unwrap();
+                assert_eq!(defaults.get(key), Some(&field["default"]));
+                let axes: TriangleSearchDomains = serde_json::from_value(json!({key:field["optimization"]["values"]})).unwrap();
+                DirectionalTrianglesParams::<B>::validate_domains(&axes).unwrap();
+                if let Some(shape) = key.strip_prefix(own) {
+                    assert_eq!(field["default"], true);
+                    forms.push(shape);
+                } else {
+                    common.push(field.clone());
+                }
+            }
+            assert_eq!(forms, ["Ascending", "Symmetrical", "Descending"]);
+            for key in ["bullish", "bearish", &format!("{other}Ascending"), &format!("{other}Symmetrical"), &format!("{other}Descending")] {
+                assert!(defaults.get(key).is_none());
+                assert!(schema.decode(json!({key:true})).is_err());
+                let axes = serde_json::from_value(json!({key:[true]})).unwrap();
+                assert!(DirectionalTrianglesParams::<B>::validate_domains(&axes).is_err());
+            }
+            for frames in [json!(["1h","15m"]), json!(["15m","1h"])] {
+                let decoded = schema.decode(json!({"timeframes":frames,"signalMode":"retest"})).unwrap();
+                assert_eq!(decoded["timeframes"], frames);
+                assert_eq!(decoded["signalMode"], "retest");
+            }
+            assert!(schema.decode(json!({"timeframes":["1m","1m"]})).is_err());
+            assert!(schema.decode(json!({"minBars":200,"maxBars":100})).is_err());
+            common
+        }
+        assert_eq!(check::<true>("bullish", "bearish"), check::<false>("bearish", "bullish"));
+    }
 
     #[test]
     fn triangle_description_is_versioned_and_not_executable() {

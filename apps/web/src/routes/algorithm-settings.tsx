@@ -206,11 +206,16 @@ function hasEnabledLiveMode(algorithm: Pick<Algorithm, "enabled"> & { adaptiveEn
   return algorithm.enabled || algorithm.adaptiveEnabled === true;
 }
 
+function catalogOnly(algorithm: Algorithm) {
+  return algorithm.manualOnly === true && algorithm.manualSupported === false;
+}
+
 function AlgorithmForms({ algorithms }: { algorithms: Algorithm[] }) {
   // One boolean per registered algorithm; hidden panels remain mounted and report their own work.
   const [continuousActivity, setContinuousActivity] = useState<Record<string, boolean>>({});
   const onActivity = useCallback((id: string, active: boolean) => setContinuousActivity((previous) => (previous[id] ?? false) === active ? previous : { ...previous, [id]: active }), []);
-  const optimization = useOptimizationStudies(algorithms.map((algorithm) => algorithm.id), algorithms.some((algorithm) => continuousActivity[algorithm.id]));
+  const supported = algorithms.filter((algorithm) => !catalogOnly(algorithm));
+  const optimization = useOptimizationStudies(supported.map((algorithm) => algorithm.id), supported.some((algorithm) => continuousActivity[algorithm.id]));
   const [continuousRevision, setContinuousRevision] = useState(0);
   const [cleanupRevision, setCleanupRevision] = useState(0);
   const [selected, setSelected] = useState(algorithms[0]?.id ?? "");
@@ -225,7 +230,11 @@ function AlgorithmForms({ algorithms }: { algorithms: Algorithm[] }) {
   return <>
     <PageSidebar label="Алгоритмы" items={items} value={selected} onValueChange={setSelected}>
     {displayAlgorithms.map((algorithm) => <PageSidebarPanel key={algorithm.id} value={algorithm.id}>
-      {algorithm.manualOnly ? <ManualResearch algorithm={algorithm} optimization={optimization} selected={selected === algorithm.id} />
+      {catalogOnly(algorithm) ? <section className="grid gap-3 text-center">
+        <h3 className="text-lg font-semibold">{algorithmDisplayName(algorithm)} · {algorithm.version}</h3>
+        <p>{algorithm.description}</p>
+        <p className="text-sm text-muted-foreground">Запуск исследования пока недоступен.</p>
+      </section> : algorithm.manualOnly ? <ManualResearch algorithm={algorithm} optimization={optimization} selected={selected === algorithm.id} />
         : <AlgorithmForm algorithm={algorithm} optimization={optimization} onSaved={onSaved} onActivity={onActivity} continuousRevision={continuousRevision} cleanupRevision={cleanupRevision} selected={selected === algorithm.id} refreshStates={refreshStates} onCleanup={() => { refreshStates(); setCleanupRevision((value) => value + 1); }} />}
     </PageSidebarPanel>)}
     {algorithms.length === 0 && <p className="text-sm text-muted-foreground">Алгоритмов пока нет.</p>}

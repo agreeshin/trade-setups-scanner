@@ -1,4 +1,4 @@
-use super::{SignalMode, TrianglesParams};
+use super::{DirectionalTrianglesParams, SignalMode, TrianglesParams};
 use serde::{
     Deserialize, Deserializer, Serialize,
     de::{self, MapAccess, SeqAccess, Visitor},
@@ -137,8 +137,34 @@ const FIELDS: &[(&str, &str, &str, Kind)] = &[
 ];
 
 pub fn triangles_fields() -> Value {
-    let defaults = json!(TrianglesParams::default());
-    Value::Array(FIELDS.iter().map(|&(key,label,unit,kind)| {
+    fields(json!(TrianglesParams::default()))
+}
+
+impl<const B: bool> DirectionalTrianglesParams<B> {
+    pub fn fields() -> Value {
+        let mut result = fields(json!(Self::default()));
+        // Keep the legacy descriptor order unchanged.
+        result.as_array_mut().unwrap().sort_by_key(|field| match field["key"].as_str() {
+            Some("signalMode" | "timeframes") => 0,
+            Some(key) if key.ends_with("Ascending") => 1,
+            Some(key) if key.ends_with("Symmetrical") => 2,
+            Some(key) if key.ends_with("Descending") => 3,
+            _ => 4,
+        });
+        result
+    }
+
+    pub fn validate_domains(domains: &TriangleSearchDomains) -> Result<(), &'static str> {
+        let defaults = json!(Self::default());
+        if domains.dimensions().any(|(key, _)| defaults.get(key).is_none()) {
+            return Err("unknown_triangle_coordinate");
+        }
+        Ok(())
+    }
+}
+
+fn fields(defaults: Value) -> Value {
+    Value::Array(FIELDS.iter().filter(|f| defaults.get(f.0).is_some()).map(|&(key,label,unit,kind)| {
         let mut field = match kind {
             Mode => json!({"type":"enum","wireType":"string","options":[SignalMode::Recognition,SignalMode::Breakout,SignalMode::Retest],
                 "optionLabels":["Распознавание","Подтверждённый пробой","Ретест"]}),
