@@ -779,7 +779,7 @@ mod evaluation_tests {
         let codec=FrozenInputCodecLimits{max_encoded_bytes:65536,max_decoded_bytes:131072,max_records:64,max_record_bytes:1024};
         let mut bytes=Vec::new();
         let digest=ExactSnapshot::write_frozen(&snapshots,&catalog(),&spec,&mut bytes,&codec).unwrap();
-        let limits=StudyLimits{batch_size:2,..Default::default()};
+        let limits=StudyLimits{cpu_threads:2,batch_size:2,..Default::default()};
         let cancel=CancelToken::new();
         let pause=CancelToken::new();
         let mut uninterrupted=ExactSnapshot::search_triangles(&snapshots,&catalog(),&spec,&limits,&cancel,|_|{}).unwrap().unwrap();
@@ -830,6 +830,30 @@ mod evaluation_tests {
         assert_eq!(commits,reference);
         assert_eq!(outcome.progress.evaluated_candidates,12);
         assert_eq!(commits.len(),7);
+        // Change only the grant, never the pinned search width or packet size.
+        let calls=std::cell::Cell::new(0usize);
+        let held=std::sync::Arc::new(());
+        let deadline=std::cell::Cell::new(None);
+        let mut adaptive=Vec::new();
+        let changed=setups_optimizer::search_triangles_budgeted(&spec,ExactSnapshot::catalog_rows(&cat),
+            ExactSnapshot::prefixes(&restored),&limits,control(),|_|{},|info,data| {
+                assert_eq!(std::sync::Arc::strong_count(&held),1);
+                adaptive.push(record(info,data));
+                Ok(CheckpointAction::Continue)
+            },&|wanted,bytes,end| {
+                assert_eq!(wanted,2);
+                assert!(bytes>0 && bytes<limits.max_working_bytes);
+                assert!(deadline.replace(Some(end)).is_none_or(|old|old==end));
+                let width=1+calls.get()%2;
+                calls.set(calls.get()+1);
+                Some((width,Box::new(held.clone())))
+            }).unwrap().unwrap();
+        let ManualSearchExit::Completed{outcome:mut changed,original_archive:changed_archive}=changed else {panic!("unexpected pause")};
+        changed.progress.elapsed_seconds=outcome.progress.elapsed_seconds;
+        assert_eq!(changed,outcome);
+        assert_eq!(changed_archive,original_archive);
+        assert_eq!(adaptive,reference);
+        assert_eq!((calls.get(),std::sync::Arc::strong_count(&held)),(6,1));
         let reject=|rows:&[ExactSnapshot],s:&StudyRequest,l:&StudyLimits,data:&[u8]| {
             let result=ExactSnapshot::search_triangles_resumable(rows,&cat,s,l,ManualSearchControl{cancel:&cancel,pause:&pause,remaining_budget:Duration::from_secs(60),resume_checkpoint:Some(data),max_checkpoint_bytes:1<<20},|_|panic!("invalid checkpoint entered search"),|_,_|panic!());
             assert!(result.is_err());
@@ -857,6 +881,38 @@ mod evaluation_tests {
             if info.sequence==1 {Err(StudyError::Execution("commit failed".into()))} else {Ok(CheckpointAction::Continue)}
         });
         assert_eq!(failed,Err(StudyError::Execution("commit failed".into())));
+    }
+
+    #[tokio::test]
+    async fn triangle_packet_interruption_releases_budget_to_competitor() {
+        use setups_optimizer::{ManualSearchControl,ManualSearchExit,CheckpointAction,TerminationReason};
+        let (snapshot,mut spec)=fixture();
+        spec.max_seconds=30;
+        let limits=StudyLimits{cpu_threads:1,batch_size:1,max_working_bytes:128<<20,..Default::default()};
+        let budget=crate::resources::ComputeBudget::new(0,0,limits.max_working_bytes as u64);
+        let competitor=std::cell::RefCell::new(Box::pin(budget.acquire_packet(1,limits.max_working_bytes as u64,0)));
+        let cancel=CancelToken::new();
+        let pause=CancelToken::new();
+        let control=ManualSearchControl{cancel:&cancel,pause:&pause,remaining_budget:std::time::Duration::from_secs(30),resume_checkpoint:None,max_checkpoint_bytes:1<<20};
+        let cat=catalog();
+        let result=setups_optimizer::search_triangles_budgeted(&spec,ExactSnapshot::catalog_rows(&cat),
+            ExactSnapshot::prefixes(&[snapshot]),&limits,control,|_|{},|info,_| {
+                assert_eq!(info.sequence,0);
+                Ok(CheckpointAction::Continue)
+            },&|wanted,bytes,_| {
+                let grant=budget.try_acquire(wanted,bytes as u64,0).unwrap();
+                use std::task::{Context, Waker};
+                assert!(competitor.borrow_mut().as_mut().poll(&mut Context::from_waker(Waker::noop())).is_pending());
+                cancel.cancel();
+                Some((grant.threads(),Box::new(grant)))
+            }).unwrap().unwrap();
+        let ManualSearchExit::Completed{outcome,..}=result else {panic!("unexpected suspension")};
+        assert_eq!((outcome.reason,outcome.progress.evaluated_candidates),(TerminationReason::Cancelled,0));
+        budget.assert_compute_released();
+        let competitor=tokio::time::timeout(std::time::Duration::from_secs(2),competitor.into_inner()).await.unwrap();
+        assert_eq!(competitor.threads(),1);
+        drop(competitor);
+        budget.assert_compute_released();
     }
 
     #[test]

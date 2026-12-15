@@ -27,7 +27,7 @@ pub use continuous::*;
 pub use evaluation::{canonical_candidate_key, evaluate_candidate, score_matrix, snapshot_bytes};
 pub use evaluation::manual_forecast_observation_cutoff;
 pub use evaluation::{DetectorEvent, InputStats, PrepareDetector, PreparedDetector};
-pub use evaluation::triangles::{TrianglePrefix, evaluate_triangle_candidate, search_triangles, search_triangles_resumable};
+pub use evaluation::triangles::{TrianglePrefix, evaluate_triangle_candidate, search_triangles, search_triangles_resumable, search_triangles_budgeted};
 mod trend;
 pub use trend::score_period_mean;
 pub use input_codec::{

@@ -81,14 +81,18 @@ pub(crate) async fn search_claimed(pool:&PgPool,job:&Job,cutoff:i64,compute:&cor
     let spec:core::StudyRequest=serde_json::from_value(job.study.spec.clone()).map_err(error)?;
     let (input,pin)=load_pinned(pool,job,&spec,cutoff,compute.max_snapshot_bytes,limits,stop).await?;
     let restored=pin.restore(pool,job,limits).await.map_err(database)?;
+    let cancel=Arc::new(core::CancelToken::new());
+    let pause=Arc::new(core::CancelToken::new());
+    let waiting=Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (cpu_cancel,cpu_pause,cpu_waiting)=(cancel.clone(),pause.clone(),waiting.clone());
+    let (status_pool,status_job)=(pool,job);
     let (pool,job,compute,limits,stop)=(pool.clone(),job.clone(),compute.clone(),limits.clone(),stop.clone());
     let runtime=tokio::runtime::Handle::current();
-    tokio::task::spawn_blocking(move|| {
+    let mut cpu=tokio::task::spawn_blocking(move|| {
         if let Some((sequence,bytes))=&restored {
             if core::triangle_checkpoint_sequence(bytes).map_err(error)? != *sequence {return Err(error("checkpoint sequence mismatch"));}
         }
-        let cancel=core::CancelToken::new();
-        let pause=core::CancelToken::new();
+        let (cancel,pause)=(cpu_cancel,cpu_pause);
         let status=runtime.block_on(db::status(&pool,&job)).map_err(database)?;
         if status=="cancel_requested" {
             let Some((_,bytes))=restored else {return Ok(None)};
@@ -104,7 +108,17 @@ pub(crate) async fn search_claimed(pool:&PgPool,job:&Job,cutoff:i64,compute:&cor
             if stop.is_cancelled(){pause.cancel();}
             progress(update);
         };
-        ExactSnapshot::search_triangles_resumable(&input.0,&input.1,&spec,&compute,control,progress,|info,bytes| {
+        let admit=|wanted,bytes,deadline| {
+            cpu_waiting.store(true,std::sync::atomic::Ordering::Release);
+            let grant=crate::resources::ComputeBudget::process().search_packet(wanted,bytes,deadline,|| {
+                if stop.is_cancelled(){pause.cancel();}
+                cancel.is_cancelled() || pause.is_cancelled()
+            });
+            cpu_waiting.store(false,std::sync::atomic::Ordering::Release);
+            grant
+        };
+        core::search_triangles_budgeted(&spec,ExactSnapshot::catalog_rows(&input.1),
+            ExactSnapshot::prefixes(&input.0),&compute,control,progress,|info,bytes| {
             let status=loop {
                 match runtime.block_on(pin.save(&pool,&job,info.sequence,bytes,&limits)) {
                     Ok(status)=>break status,
@@ -115,6 +129,22 @@ pub(crate) async fn search_claimed(pool:&PgPool,job:&Job,cutoff:i64,compute:&cor
             if status=="cancel_requested" {cancel.cancel();}
             if status=="pausing" || stop.is_cancelled(){pause.cancel();}
             Ok(if pause.is_cancelled(){core::CheckpointAction::Suspend}else{core::CheckpointAction::Continue})
-        }).map_err(error)
-    }).await.map_err(error)?
+        },&admit).map_err(error)
+    });
+    // While queued there is no checkpoint ACK to deliver Pause/Stop.
+    let mut failure=None;
+    loop {
+        tokio::select! {
+            result=&mut cpu=>return failure.map_or_else(||result.map_err(error)?,Err),
+            _=tokio::time::sleep(crate::optimization::POLL), if failure.is_none()=>{
+                if !waiting.load(std::sync::atomic::Ordering::Acquire){continue;}
+                match db::status(status_pool,status_job).await {
+                    Ok(s) if s=="cancel_requested"=>cancel.cancel(),
+                    Ok(s) if s=="pausing"=>pause.cancel(),
+                    Err(e) if !setups_db::continuous::recovery::is_transient(&e)=>{failure=Some(database(e));cancel.cancel();}
+                    _=>{}
+                }
+            }
+        }
+    }
 }

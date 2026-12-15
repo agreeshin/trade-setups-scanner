@@ -86,7 +86,7 @@ pub fn search_triangles<'a, I: Iterator<Item = (i64, Option<ExactOhlcv>)> + Clon
 ) -> Result<Option<StudyOutcome>, StudyError> {
     let pause = CancelToken::new();
     let control = ManualSearchControl { cancel, pause: &pause, remaining_budget: std::time::Duration::from_secs(spec.max_seconds), resume_checkpoint: None, max_checkpoint_bytes: 0 };
-    match search_inner(spec,catalog,prefixes,limits,control,progress,None)? {
+    match search_inner(spec,catalog,prefixes,limits,control,progress,None,None)? {
         Some(ManualSearchExit::Completed { outcome, .. }) => Ok(Some(outcome)),
         Some(ManualSearchExit::Suspended(_)) => Err(StudyError::Execution("unexpected triangle suspension".into())),
         None => Ok(None),
@@ -100,7 +100,18 @@ pub fn search_triangles_resumable<'a, I: Iterator<Item = (i64, Option<ExactOhlcv
     limits: &StudyLimits, control: ManualSearchControl<'_>, progress: impl FnMut(StudyUpdate),
     mut checkpoint: impl FnMut(&ManualCheckpointInfo,&[u8])->Result<CheckpointAction,StudyError>,
 ) -> Result<Option<ManualSearchExit>, StudyError> {
-    search_inner(spec,catalog,prefixes,limits,control,progress,Some(&mut checkpoint))
+    search_inner(spec,catalog,prefixes,limits,control,progress,Some(&mut checkpoint),None)
+}
+
+pub fn search_triangles_budgeted<'a, I: Iterator<Item = (i64, Option<ExactOhlcv>)> + Clone + Sync>(
+    spec: &StudyRequest,
+    catalog: impl Iterator<Item = (i64, &'a str, &'a str, &'a str)>,
+    prefixes: impl ExactSizeIterator<Item = TrianglePrefix<I>>,
+    limits: &StudyLimits, control: ManualSearchControl<'_>, progress: impl FnMut(StudyUpdate),
+    mut checkpoint: impl FnMut(&ManualCheckpointInfo,&[u8])->Result<CheckpointAction,StudyError>,
+    packet: &crate::search::PacketAdmission<'_>,
+) -> Result<Option<ManualSearchExit>, StudyError> {
+    search_inner(spec,catalog,prefixes,limits,control,progress,Some(&mut checkpoint),Some(packet))
 }
 
 fn search_inner<'a, I: Iterator<Item = (i64, Option<ExactOhlcv>)> + Clone + Sync>(
@@ -109,6 +120,7 @@ fn search_inner<'a, I: Iterator<Item = (i64, Option<ExactOhlcv>)> + Clone + Sync
     prefixes: impl ExactSizeIterator<Item = TrianglePrefix<I>>,
     limits: &StudyLimits, manual: ManualSearchControl<'_>, progress: impl FnMut(StudyUpdate),
     checkpoint: Option<&mut crate::search::CheckpointCallback<'_>>,
+    packet: Option<&crate::search::PacketAdmission<'_>>,
 ) -> Result<Option<ManualSearchExit>, StudyError> {
     let start = Instant::now();
     validation::validate_study_coordinates(spec, false)?;
@@ -142,6 +154,7 @@ fn search_inner<'a, I: Iterator<Item = (i64, Option<ExactOhlcv>)> + Clone + Sync
                 &available,
                 manual,
                 checkpoint,
+                packet,
                 progress,
                 start,
                 &|group, limits, control, minutes| evaluate(spec, input, bindings, group, limits, control, minutes),

@@ -698,7 +698,7 @@ pub(crate) fn run_study_mode(
 
 pub(crate) type CheckpointCallback<'a> =
     dyn FnMut(&ContinuousCheckpointInfo, &[u8]) -> Result<CheckpointAction, StudyError> + 'a;
-type PacketAdmission<'a> = dyn Fn(usize, usize, Instant) -> Option<(usize, Box<dyn Send>)> + 'a;
+pub(crate) type PacketAdmission<'a> = dyn Fn(usize, usize, Instant) -> Option<(usize, Box<dyn Send>)> + 'a;
 struct ResumeHooks<'a> {
     packet: Option<&'a PacketAdmission<'a>>,
     pair: Option<&'a crate::continuous::PairAdmission<'a>>,
@@ -921,11 +921,11 @@ fn search_manual_with_detector(
 
 pub(crate) fn run_triangles(
     spec: &StudyRequest, input: &StudyInput, limits: &StudyLimits, control: ManualSearchControl<'_>,
-    checkpoint: Option<&mut CheckpointCallback<'_>>,
+    checkpoint: Option<&mut CheckpointCallback<'_>>, packet: Option<&PacketAdmission<'_>>,
     progress: impl FnMut(StudyUpdate), start: Instant, evaluate: &crate::evaluation::triangles::ExactGroup<'_>,
 ) -> Result<ManualSearchExit, StudyError> {
     let cancel = control.cancel;
-    let resume = checkpoint.map(|checkpoint| ResumeHooks { packet: None, pair: None, control: control.into(), checkpoint });
+    let resume = checkpoint.map(|checkpoint| ResumeHooks { packet, pair: None, control: control.into(), checkpoint });
     let mut minutes = None;
     let cutoff = if resume.is_some() { Some(manual_forecast_observation_cutoff(spec,input)?) } else { None };
     match run_engine(spec,input,limits,cancel,progress,EngineMode {
