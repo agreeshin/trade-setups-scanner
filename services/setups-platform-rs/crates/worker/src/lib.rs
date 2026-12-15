@@ -235,9 +235,7 @@ mod replay_factory_tests {
         }
     }
 
-    #[tokio::test]
-    #[ignore = "requires a fresh disposable PostgreSQL database on a local socket"]
-    async fn registered_detector_drives_historical_replay() {
+    async fn replay_fixture_pool() -> PgPool {
         let options: PgConnectOptions = std::env::var("TEST_DATABASE_URL").unwrap().parse().unwrap();
         assert!(options.get_socket().is_some());
         assert!(options.get_database().is_some_and(|name| {
@@ -249,7 +247,7 @@ mod replay_factory_tests {
             .filter(|line| {
                 !line.starts_with('\\')
                     && !line.starts_with("SET transaction_timeout")
-                    && !line.starts_with("SELECT pg_catalog.set_config('search_path'")
+                    && !line.contains("set_config('search_path'")
             })
             .collect::<Vec<_>>()
             .join("\n");
@@ -258,6 +256,82 @@ mod replay_factory_tests {
         sqlx::raw_sql("create table kysely_migration(name varchar(255) primary key,timestamp varchar(255) not null); insert into kysely_migration values('0009_legacy','fixture')")
             .execute(&pool).await.unwrap();
         setups_db::migrate::ensure_migrations(&pool).await.unwrap();
+        pool
+    }
+
+    #[tokio::test]
+    #[ignore = "requires fresh replay_factory_triangle_test on private PG16 socket"]
+    async fn triangle_replay_cache_pg_isolates_results_and_quality() {
+        use serde_json::json;
+        use setups_domain::triangles::{DirectionalTrianglesParams, TRIANGLES_IDENTITY, TrianglesParams};
+        let options: PgConnectOptions = std::env::var("TEST_DATABASE_URL").unwrap().parse().unwrap();
+        assert_eq!(options.get_database(), Some("replay_factory_triangle_test"));
+        let socket = options.get_socket().unwrap();
+        assert_eq!(socket.parent(), Some(std::path::Path::new("/tmp/opencode")));
+        assert!(socket.file_name().unwrap().to_str().unwrap().starts_with("triangle-cache."));
+        let pool = replay_fixture_pool().await;
+        let generation = current_generation(&pool).await.unwrap();
+        let input = json!({"timeframes":["15m","1h"]});
+        let mut published: Vec<(ReplayRun, Value, Value, i32)> = Vec::new();
+        for (identity, params, side) in [
+            (DirectionalTrianglesParams::<true>::IDENTITY, json!(serde_json::from_value::<DirectionalTrianglesParams<true>>(input.clone()).unwrap()), "long"),
+            (DirectionalTrianglesParams::<false>::IDENTITY, json!(serde_json::from_value::<DirectionalTrianglesParams<false>>(input.clone()).unwrap()), "short"),
+            (TRIANGLES_IDENTITY, json!(serde_json::from_value::<TrianglesParams>(input).unwrap()), "long"),
+        ] {
+            let id: i32 = sqlx::query_scalar("insert into replay_runs (exchange_code, category, symbol, algorithm_id, algorithm_version, params, from_ts, to_ts, status) \
+                values ('fixture','linear','TEST',$1,$2,$3,to_timestamp(600),to_timestamp(780),'queued') returning id")
+                .bind(identity.algorithm_id).bind(identity.version).bind(&params).fetch_one(&pool).await.unwrap();
+            let run = setups_db::claim_next_queued_run(&pool).await.unwrap().unwrap();
+            assert_eq!(run.id, i64::from(id));
+            let key = replay_cache_key(&run).unwrap();
+            assert!(!complete_run_from_cache_by_key(&pool,run.id,&key).await.unwrap());
+            for (prior, _, _, _) in &published {
+                let foreign = module_replay_cache_key((identity.algorithm_id,identity.version),
+                    ("fixture","linear","TEST"),(600,780),prior.params.clone());
+                assert!(setups_db::runs::preflight_cache_metadata(&pool,&[foreign]).await.unwrap().is_empty());
+            }
+            let warmup = published.len() as i64 + 1;
+            let mut tracker = ReplayQualityTracker::new(600,780,warmup as u64);
+            for at in [600,660,720] { tracker.observe_status(at,PushStatus::Evaluated,None,None); }
+            tracker.finish();
+            let quality = *tracker.quality();
+            let setups = [json!({"algorithmId":identity.algorithm_id,"algorithmVersion":identity.version,
+                "params":params,"openTimeUnix":540+60*warmup,"closeTimeUnix":600+60*warmup,
+                "closePrice":(100+warmup).to_string(),"details":{"direction":side,"signalMode":"recognition"}})];
+            let mut tx = pool.begin().await.unwrap();
+            save_page_tx(&mut tx,run.id,&setups,&tracker.drain(),warmup,3,&quality).await.unwrap();
+            publish_locked(&mut tx,&run,&generation,&quality,warmup,3,&key).await.unwrap();
+            tx.commit().await.unwrap();
+            published.push((run,json!(setups),json!(quality),warmup as i32));
+        }
+        assert_eq!(sqlx::query_scalar::<_,i64>("select count(*) from replay_cache").fetch_one(&pool).await.unwrap(),3);
+        for (run,setups,quality,warmup) in published {
+            let mut wrong_version = run.clone();
+            wrong_version.algorithm_version = "2".into();
+            let mut reversed = run.clone();
+            reversed.params["timeframes"].as_array_mut().unwrap().reverse();
+            for candidate in [wrong_version,reversed] {
+                assert!(!complete_run_from_cache_by_key(&pool,run.id,&replay_cache_key(&candidate).unwrap()).await.unwrap());
+            }
+            let key = module_replay_cache_key((&run.algorithm_id,&run.algorithm_version),
+                ("fixture","linear","TEST"),(600,780),run.params.clone());
+            for _ in 0..2 {
+                let repeat: i32 = sqlx::query_scalar("insert into replay_runs (exchange_code,category,symbol,algorithm_id,algorithm_version,params,from_ts,to_ts,status) \
+                    select exchange_code,category,symbol,algorithm_id,algorithm_version,params,from_ts,to_ts,'running' from replay_runs where id=$1 returning id")
+                    .bind(run.id as i32).fetch_one(&pool).await.unwrap();
+                assert!(complete_run_from_cache_by_key(&pool,i64::from(repeat),&key).await.unwrap());
+                let row: (Value,Value,i32,i32,i32) = sqlx::query_as("select setups,quality,quality_source_run_id,warmup_minutes,processed_minutes \
+                    from replay_runs where id=$1 and cache_hit and status='done'").bind(repeat).fetch_one(&pool).await.unwrap();
+                assert_eq!(row,(setups.clone(),quality.clone(),run.id as i32,warmup,3));
+            }
+        }
+        pool.close().await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a fresh disposable PostgreSQL database on a local socket"]
+    async fn registered_detector_drives_historical_replay() {
+        let pool = replay_fixture_pool().await;
 
         let identity = AlgorithmIdentity { algorithm_id: "replay-reservation-fixture", version: "1" };
         let params = serde_json::json!({"warmupMinutes": 1, "shape": {"values": ["a,b"], "enabled": true}});
