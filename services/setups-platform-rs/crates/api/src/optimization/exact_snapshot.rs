@@ -835,11 +835,17 @@ mod evaluation_tests {
     #[ignore = "requires fresh triangle_preflight_test on private native-http-admission Unix socket"]
     async fn triangle_directional_pg_preflight() {
         use crate::optimization::native_http_admission_tests::isolated_pool;
+        use crate::replay::{ReplayState, replay_router};
+        use axum::{body::{Body, to_bytes}, http::Request};
+        use tower::ServiceExt;
         use axum::{Json, Router, extract::Query, routing::{get, post}};
         use setups_analytics::TradeDirection::{Long, Short};
         use std::sync::{Arc, atomic::{AtomicUsize, Ordering::SeqCst}};
         let pool = isolated_pool("triangle_preflight_test").await;
         let sides = [(Long, directional_expected::<true>()), (Short, directional_expected::<false>())];
+        // Only LONG has saved settings. The SHORT form must use its own defaults.
+        setups_db::settings_set(&pool, &format!("algorithm:{}", sides[0].1.0),
+            &json!({"params":sides[0].1.1})).await.unwrap();
         for (index, (_, (id, params, setups))) in sides.iter().enumerate() {
             let key = setups_db::module_replay_cache_key((id,"1"),("test","linear","ABC"),(300,600),params.clone());
             sqlx::query("insert into replay_cache(cache_key,exchange_code,category,symbol,algorithm_id,algorithm_version,
@@ -894,7 +900,87 @@ mod evaluation_tests {
         let instrument = &fixture().1.instruments[0];
         let cancel = CancellationToken::new();
         let calls = || std::array::from_fn::<_,4,_>(|i| counts[i].load(SeqCst));
+        let router = replay_router(Arc::new(ReplayState {
+            pool: pool.clone(), auth: Arc::new(crate::SessionAuth::new(&["fixture".into()])),
+            market_url: url.clone(), market_key: "fixture".into(), limits: Default::default(),
+        }));
+        let post_json = async |path: &str, body: &serde_json::Value, auth: bool, expected: u16| {
+            let mut req = Request::post(path).header("content-type", "application/json");
+            if auth { req = req.header("x-api-key", "fixture"); }
+            let response = router.clone().oneshot(req.body(Body::from(body.to_string())).unwrap()).await.unwrap();
+            let status = response.status();
+            let value: serde_json::Value = serde_json::from_slice(&to_bytes(response.into_body(), 65536).await.unwrap()).unwrap();
+            assert_eq!(status, expected, "{value}");
+            value
+        };
+        let path = "/v1/replay-preflight";
         for (index,(side,(id,params,_))) in sides.iter().enumerate() {
+            let form = json!({"algorithmId":id,"instruments":[instrument],"fromUnix":300,"toUnix":600});
+            let mut request = form.clone();
+            request["params"] = params.clone();
+            request["algorithmVersion"] = json!("1");
+            request["async"] = json!(true);
+            let initial = calls();
+            assert_eq!(post_json(path,&form,false,401).await["error"],"unauthorized");
+            let mut batch = form.clone();
+            batch["instruments"] = json!([instrument,instrument]);
+            assert_eq!(post_json(path,&batch,true,400).await["error"],"invalid_body");
+            for (field, invalid) in [("algorithmVersion",json!("2")),("params",sides[1-index].1.1.clone()),
+                ("params",json!({"direction":"long"})),("fromUnix",json!(301))] {
+                let mut bad = form.clone();
+                bad[field] = invalid;
+                post_json(path,&bad,true,400).await;
+            }
+            let cached = post_json(path,&request,true,200).await;
+            assert_eq!(cached["canRun"],false);
+            assert_eq!(cached["request"],request);
+            assert_eq!(cached["params"],*params);
+            let hit = &cached["results"][0];
+            assert_eq!(hit["status"],"cached");
+            assert_eq!(hit["cacheHit"],true);
+            assert_eq!(hit["computedAt"],format!("1970-01-01T00:10:0{index}.000Z"));
+            assert_eq!(hit["quality"],json!({"evaluatedMinutes":index+3}));
+            assert_eq!(hit["setupCount"],1);
+            assert_eq!(post_json("/v1/replay-runs",&cached["request"],true,400).await["error"],"unknown_algorithm");
+            assert_eq!(calls(),initial);
+            let preview = post_json(path,&form,true,200).await;
+            assert_eq!(preview["canRun"],false);
+            assert_eq!(preview["request"]["algorithmVersion"],"1");
+            if index == 0 {
+                assert_eq!(preview["request"],request);
+                assert_eq!(calls(),initial);
+            } else {
+                assert_eq!(preview["request"]["params"],json!(DirectionalTrianglesParams::<false>::default()));
+            }
+            request["params"]["timeframes"].as_array_mut().unwrap().reverse();
+            let start = calls();
+            let ready = post_json(path,&request,true,200).await;
+            assert_eq!(ready["canRun"],false);
+            assert_eq!(ready["request"],request);
+            assert_eq!(ready["requiredHistory"],"canonical_saved_prefix");
+            assert!(ready["requiredHistoryMinutes"].is_null());
+            let item = &ready["results"][0];
+            assert_eq!(item["status"],"ready");
+            assert_eq!(item["cacheHit"],false);
+            assert_eq!(item["warmupMinutes"],3);
+            assert_eq!(item["workMinutes"],8);
+            assert_eq!(item["coverage"]["canonicalStart"],120);
+            assert_eq!(item["coverage"]["signalPresentMinutes"],4);
+            assert_eq!(item["coverage"]["gapCount"],1);
+            post_json("/v1/replay-runs",&ready["request"],true,400).await;
+            assert_eq!(calls(),[start[0]+1,start[1]+2,start[2]+1,0]);
+            let mut long_range = form.clone();
+            long_range["toUnix"] = json!(300 + 367 * 86400);
+            long_range["instruments"][0]["symbol"] = json!("UNKNOWN");
+            let missing = post_json(path,&long_range,true,200).await;
+            assert_eq!(missing["results"][0]["status"],"not_found");
+            assert_eq!(missing["canRun"],false);
+            for (end,status) in [(720,"unavailable"),(900,"no_usable_data")] {
+                request["toUnix"] = json!(end);
+                let response = post_json(path,&request,true,200).await;
+                assert_eq!(response["canRun"],false);
+                assert_eq!(response["results"][0]["status"],status);
+            }
             let check = async |opens, p: &serde_json::Value| ExactSnapshot::directional_preflight(
                 &pool,(id,"1",*side),p,instrument,opens,&url,"fixture",&cancel).await;
             let before = calls();

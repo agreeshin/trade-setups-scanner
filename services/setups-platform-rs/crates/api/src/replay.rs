@@ -22,6 +22,7 @@ use setups_db::{DbError, cache_lookup, run_query, settings_get, settings_set};
 #[cfg(feature = "replay-test-support")]
 use setups_detector::replay_test_support::ReplayModule;
 use setups_domain::parameter_metadata::AlgorithmIdentity;
+use setups_domain::triangles::DirectionalTrianglesParams;
 use setups_domain::{
     AlgorithmParams, SPIKE_ALGORITHM_ID, SpikeDropParams, SpikeParams,
 };
@@ -1074,6 +1075,79 @@ enum PreflightOutcome {
     Unavailable,
 }
 
+async fn directional_preflight<const B: bool>(state: &ReplayState, body: &ReplayRequestBody) -> Response {
+    use crate::optimization::snapshot::resistance::exact::{DirectionalPreflight, ExactSnapshot};
+    use setups_analytics::TradeDirection::{Long, Short};
+
+    let AlgorithmIdentity { algorithm_id, version } = DirectionalTrianglesParams::<B>::IDENTITY;
+    let bad = |code| error_response(StatusCode::BAD_REQUEST, code);
+    let [input] = body.instruments.as_slice() else { return bad("invalid_body"); };
+    if body.algorithm_version.as_deref().is_some_and(|v| v != version) {
+        return bad("algorithm_version_changed_repeat_preflight");
+    }
+    if [&input.exchange, &input.category, &input.symbol].iter().any(|s| {
+        s.trim().is_empty() || s.len() > 128 || s.chars().any(|c| c.is_control() || c == '/')
+    }) {
+        return bad("invalid_instrument");
+    }
+    let (from, to) = (body.from_unix, body.to_unix);
+    let instrument = setups_optimizer::StudyInstrument {
+        exchange: input.exchange.clone(), category: input.category.clone(), symbol: input.symbol.clone(),
+    };
+    let mut params = json!(DirectionalTrianglesParams::<B>::default());
+    let Ok(stored) = settings_get(&state.pool, &format!("algorithm:{algorithm_id}")).await else {
+        return internal_error();
+    };
+    for overlay in [stored.as_ref().and_then(|v| v.get("params")), body.params.as_ref()].into_iter().flatten() {
+        if !overlay.is_object() { return bad("invalid_params"); }
+        merge_objects(&mut params, overlay);
+    }
+    let Ok(typed) = serde_json::from_value::<DirectionalTrianglesParams<B>>(params) else {
+        return bad("invalid_params");
+    };
+    let params = json!(typed);
+    let mut item = json!(instrument);
+    item["cacheHit"] = json!(false);
+    item["coverage"] = Value::Null;
+    item["error"] = Value::Null;
+    match ExactSnapshot::directional_preflight(
+        &state.pool, (algorithm_id, version, if B { Long } else { Short }), &params, &instrument,
+        from..to, &state.market_url, &state.market_key, &tokio_util::sync::CancellationToken::new(),
+    ).await {
+        Ok(DirectionalPreflight::Cached(hit)) => {
+            item["cacheHit"] = json!(true);
+            item["status"] = json!("cached");
+            item["computedAt"] = json!(iso8601(&hit.computed_at));
+            item["quality"] = hit.quality.unwrap_or(Value::Null);
+            item["setupCount"] = json!(hit.setup_count);
+        }
+        Ok(DirectionalPreflight::Ready { canonical_start, warmup_minutes, work_minutes, coverage }) => {
+            item["status"] = json!("ready");
+            item["coverage"] = json!(coverage);
+            item["coverage"]["canonicalStart"] = json!(canonical_start);
+            item["warmupMinutes"] = json!(warmup_minutes);
+            item["workMinutes"] = json!(work_minutes);
+        }
+        Ok(DirectionalPreflight::NoUsableData) => item["status"] = json!("no_usable_data"),
+        Err(e) => match e.code {
+            "invalid_request" => return bad(e.code),
+            "cache_unavailable" => return internal_error(),
+            code => {
+                item["status"] = json!(if code == "instrument_not_found" { "not_found" } else { "unavailable" });
+                item["error"] = json!(code);
+            }
+        },
+    }
+    // The runs page treats canRun as permission to submit, not just data availability.
+    Json(json!({
+        "checkedAt": iso8601(&Utc::now()), "algorithmId": algorithm_id, "algorithmVersion": version,
+        "params": params, "fromUnix": from, "toUnix": to, "requiredHistoryMinutes": null,
+        "requiredHistory": "canonical_saved_prefix", "canRun": false, "results": [item],
+        "request": {"instruments": [instrument], "algorithmId": algorithm_id, "algorithmVersion": version,
+            "params": params, "fromUnix": from, "toUnix": to, "async": true}
+    })).into_response()
+}
+
 async fn preflight_replay(
     State(state): State<Arc<ReplayState>>,
     headers: HeaderMap,
@@ -1087,6 +1161,13 @@ async fn preflight_replay(
         Ok(value) => value,
         Err(_) => return error_response(StatusCode::BAD_REQUEST, "invalid_body"),
     };
+    // Preflight only: do not register these IDs in the shared launch selector.
+    if parsed.algorithm_id.as_deref() == Some(DirectionalTrianglesParams::<true>::IDENTITY.algorithm_id) {
+        return directional_preflight::<true>(&state, &parsed).await;
+    }
+    if parsed.algorithm_id.as_deref() == Some(DirectionalTrianglesParams::<false>::IDENTITY.algorithm_id) {
+        return directional_preflight::<false>(&state, &parsed).await;
+    }
     let prepared = match select(&parsed) {
         Err(code) => return error_response(StatusCode::BAD_REQUEST, code),
         Ok((_, ReplayAdapter::Resistance)) => return resistance::preflight(&state, &parsed).await,
