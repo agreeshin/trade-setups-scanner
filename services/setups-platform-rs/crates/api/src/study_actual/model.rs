@@ -4,6 +4,7 @@ use serde_json::{Value, json};
 use setups_domain::{
     AlgorithmParams,
     expectancy::{ExpectancyArtifact, ExpectancyObjective, MetricAvailability},
+    triangles::{TRIANGLES_IDENTITY, TrianglesParams},
 };
 use setups_optimizer::{EffectiveAnalytics, StudyBest, StudyInstrument, StudyRequest};
 use sqlx::{PgPool, Row};
@@ -209,6 +210,18 @@ pub(super) fn validate_replay_params(
     Ok(())
 }
 
+fn validate_triangle_winner(row_id: &str, spec_id: &str, version: &str, params: &Value) -> Result<(), &'static str> {
+    if row_id != spec_id || (spec_id, version) != (TRIANGLES_IDENTITY.algorithm_id, TRIANGLES_IDENTITY.version) {
+        return Err("algorithm_version_unavailable");
+    }
+    let winner: TrianglesParams = serde_json::from_value(params.clone()).map_err(|_| "winning_parameters_unavailable")?;
+    // Admission may fill defaults, but a saved winner must contain every effective field.
+    if json!(winner).as_object().unwrap().keys().any(|key| params.get(key).is_none()) {
+        return Err("winning_parameters_unavailable");
+    }
+    Ok(())
+}
+
 async fn replay_source(pool: &PgPool, study: i64, owner: &str, cutoff: Option<i64>, allowed: ActualFixtures) -> Result<(Source, i64), &'static str> {
     match load_source(pool, study, owner, cutoff, false, allowed).await? {
         LoadedSource::Replay(source, work) => Ok((source, work)),
@@ -269,7 +282,11 @@ async fn load_source(
         }
         (module.warmup_minutes)(&json!(best.params)).map_err(|_| "winning_parameters_unavailable")?;
     }
-    let params = if fixture.is_some() { None } else { match setups_optimizer::saved_algorithm_params(&spec.algorithm_id, &best.params) {
+    let params = if view_only && origin == "manual" && (spec.algorithm_id == TRIANGLES_IDENTITY.algorithm_id
+        || row.get::<&str, _>("algorithm_id") == TRIANGLES_IDENTITY.algorithm_id) {
+        validate_triangle_winner(row.get("algorithm_id"), &spec.algorithm_id, &spec.algorithm_version, &result["best"]["params"])?;
+        None
+    } else if fixture.is_some() { None } else { match setups_optimizer::saved_algorithm_params(&spec.algorithm_id, &best.params) {
         Ok(params) => {
             validate_replay_params(&spec.algorithm_id, &spec.algorithm_version, &params)?;
             Some(params)
@@ -539,6 +556,25 @@ mod tests {
         forecast::ForecastRecipe,
         trend::{TrendBendDays, TrendBlendLambda, TrendMode},
     };
+
+    #[test]
+    fn triangle_original_requires_exact_identity_and_complete_valid_winner() {
+        let valid = json!(TrianglesParams::default());
+        for (row, spec, version) in [("other", "triangles", "1"), ("triangles", "other", "1"), ("triangles", "triangles", "2")] {
+            assert_eq!(validate_triangle_winner(row, spec, version, &valid), Err("algorithm_version_unavailable"));
+        }
+        let check = |params: &Value| validate_triangle_winner("triangles", "triangles", "1", params);
+        assert_eq!(check(&valid), Ok(()));
+        for (key, value) in [("signalMode", json!("late")), ("timeframes", json!(["1m", "1m"])),
+            ("atrPeriod", json!(0)), ("minBars", json!(2049)), ("extra", json!(true))] {
+            let mut bad = valid.clone();
+            bad[key] = value;
+            assert_eq!(check(&bad), Err("winning_parameters_unavailable"), "{key}");
+        }
+        let mut incomplete = valid;
+        incomplete.as_object_mut().unwrap().remove("signalMode");
+        assert_eq!(check(&incomplete), Err("winning_parameters_unavailable"));
+    }
 
     #[test]
     fn service_replay_preserves_numeric_validation_errors() {

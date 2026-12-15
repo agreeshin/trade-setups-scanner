@@ -15,6 +15,7 @@ try {
   page.setDefaultTimeout(10000);
   const errors = [];
   let posts = 0;
+  let pngPath;
   page.on("pageerror", (error) => errors.push(error.message));
   await page.route("**/*", async (route) => {
     const request = route.request();
@@ -33,7 +34,7 @@ try {
     const create = path === "/v1/optimization-studies" && method === "POST";
     if (create) posts++;
     if (create || (path === "/v1/optimization-drafts/triangles" && ["GET", "PUT"].includes(method))
-      || (method === "GET" && (path === "/v1/algorithms" || /^\/v1\/optimization-studies(?:\/\d+)?$/.test(path)))) {
+      || (method === "GET" && (path + url.search === pngPath || path === "/v1/algorithms" || /^\/v1\/optimization-studies(?:\/\d+)?$/.test(path)))) {
       const response = await route.fetch({ url: api + path + url.search, headers: { ...request.headers(), "x-api-key": "fixture" }, maxRedirects: 0 });
       if (!response.ok()) errors.push(`${method} ${path}: ${response.status()}`);
       return route.fulfill({ response });
@@ -107,9 +108,29 @@ try {
   await expect(dialog.getByText("Завершено", { exact: true })).toBeVisible();
   await expect(score).toHaveText(winner);
   await expect(dialog.getByRole("region", { name: "Полные параметры результата" })).toContainText('["2m","1m"]');
+  // Closing the detail reactivates history. Wait for publication before that read.
+  const detailPath = `/v1/optimization-studies/${queued.id}`;
+  await expect.poll(() => page.evaluate(async (path) => {
+    const { currentPresentation } = await (await fetch(path)).json();
+    return currentPresentation.snapshot?.source ?? currentPresentation.reason;
+  }, detailPath), { timeout: 10000 }).toBe("initial");
+  await button("Закрыть").click();
+  pngPath = `${detailPath}/presentation.png?revision=1`;
+  const [png] = await Promise.all([
+    page.waitForResponse(`${origin}${pngPath}`),
+    button(`График PNG исследования ${queued.id}`).click(),
+  ]);
+  assert.equal(png.status(), 200);
+  assert.equal(png.headers()["content-type"], "image/png");
+  await expect(dialog.getByText("Исходные данные исследования", { exact: true })).toBeVisible();
+  const image = dialog.getByRole("img", { name: `Сохранённый график матожидания исследования ${queued.id}, ревизия 1`, exact: true });
+  assert.deepEqual(await image.evaluate(async (img) => {
+    await img.decode();
+    return [img.naturalWidth, img.naturalHeight];
+  }), [900, 320]);
   assert.equal(posts, 1);
   assert.deepEqual(errors, []);
-  console.log(`triangles: 40 fields, restored draft, study #${queued.id}, ${winner}, history OK`);
+  console.log(`triangles: 40 fields, restored draft, study #${queued.id}, ${winner}, history OK, initial PNG 900x320`);
 } finally {
   await browser?.close();
   await web.close();

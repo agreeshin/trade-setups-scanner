@@ -635,6 +635,41 @@ mod evaluation_tests {
                     Some("completed")=>{
                         assert!(detail["result"]["best"].is_object());
                         assert_eq!(detail["result"]["progress"]["evaluatedCandidates"],2);
+                        let presentation = &detail["currentPresentation"];
+                        if presentation["reason"] == "study_presentation_not_initialized" {
+                            tokio::time::sleep(Duration::from_millis(25)).await;
+                            continue;
+                        }
+                        assert_eq!(presentation["status"], "available", "{presentation}");
+                        let snapshot = &presentation["snapshot"];
+                        let original: Value = sqlx::query_scalar("select source from study_manual_original_outcomes where study_id=$1 and owner_id='admin'")
+                            .bind(id).fetch_one(&pool).await.unwrap();
+                        assert_eq!(snapshot["source"], "initial");
+                        assert_eq!(snapshot["revision"], 1);
+                        for key in ["tpPct", "slPct", "observationCutoff"] {
+                            assert_eq!(snapshot[key], original[key], "{key}");
+                        }
+                        let best = &detail["result"]["best"];
+                        assert_eq!(snapshot["originalSnapshotHash"], best["provenance"]["snapshotHash"]);
+                        let cell = best["matrix"].as_array().unwrap().iter().find(|cell|
+                            cell["tpPct"] == original["tpPct"] && cell["slPct"] == original["slPct"]).unwrap();
+                        for key in ["tpCount", "slCount", "closedCount"] {
+                            assert_eq!(snapshot[key], cell[key], "{key}");
+                        }
+                        assert_eq!(snapshot["meanR"].as_f64().unwrap(), cell["riskExpectancy"].as_f64().unwrap());
+                        assert_eq!(snapshot["decisionR"], snapshot["meanR"]);
+                        let response = client.get(format!("{url}/{id}/presentation.png?revision=1"))
+                            .header("x-api-key", "fixture").send().await.unwrap().error_for_status().unwrap();
+                        assert_eq!(response.headers()["content-type"], "image/png");
+                        let png = response.bytes().await.unwrap();
+                        assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+                        assert_eq!(&png[16..24], &[0,0,3,132,0,0,1,64]);
+                        assert!(png.ends_with(b"IEND\xaeB`\x82"));
+                        use crate::study_actual::model;
+                        assert!(crate::controls::replay_adapter("triangles").is_none());
+                        assert!(crate::controls::actual_refresh_supported("triangles").is_none());
+                        assert_eq!(model::original_source(&pool, id, "admin").await.err(), Some("winning_parameters_unavailable"));
+                        assert_eq!(model::source(&pool, id, "admin", 960).await.err(), Some("winning_parameters_unavailable"));
                         break;
                     }
                     _=>panic!("unexpected status: {}, {}",detail["status"],detail["error"]),

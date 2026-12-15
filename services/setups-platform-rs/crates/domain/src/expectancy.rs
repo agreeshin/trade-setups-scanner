@@ -387,15 +387,17 @@ fn validate_source(source: &ExpectancySource) -> Result<(i64, f64), ExpectancyEr
 
 // The manual archive includes the outcome horizon after the last signal.
 // This presentation-only source must never authorize a live forecast.
-fn numeric_manual_tail(source: &ExpectancySource) -> bool {
+fn manual_presentation_tail(source: &ExpectancySource) -> bool {
     let p = &source.provenance;
+    let triangles = crate::triangles::TRIANGLES_IDENTITY;
     source.forecast.is_none()
         && p.observation_cutoff > p.to_unix
         && source.generation_id.is_none()
         && source.profile_id.is_none()
         && source.derived_snapshot_id.starts_with("current-manual-")
-        && crate::parameter_metadata::numeric_parameters(&p.algorithm_id)
-            .is_some_and(|params| params.version == p.algorithm_version)
+        && ((p.algorithm_id == triangles.algorithm_id && p.algorithm_version == triangles.version)
+            || crate::parameter_metadata::numeric_parameters(&p.algorithm_id)
+                .is_some_and(|params| params.version == p.algorithm_version))
 }
 
 fn validate_source_scope(source: &ExpectancySource, native_manual_original: bool) -> Result<(i64, f64), ExpectancyError> {
@@ -416,7 +418,7 @@ fn validate_source_scope(source: &ExpectancySource, native_manual_original: bool
         utc_date(source.provenance.observation_cutoff)?;
         if source.provenance.observation_cutoff < source.provenance.from_unix { return Err(ExpectancyError::InvalidSource); }
     } else if !native_manual_original && source.provenance.observation_cutoff > source.provenance.to_unix {
-        if !numeric_manual_tail(source) {
+        if !manual_presentation_tail(source) {
             return Err(ExpectancyError::InvalidSource);
         }
         utc_date(source.provenance.observation_cutoff)?;
@@ -855,7 +857,7 @@ impl ExpectancyArtifact {
         &self,
         raw_signal_at_unix: i64,
     ) -> Result<MetricAvailability<f64>, ExpectancyError> {
-        if self.native_manual_original || numeric_manual_tail(&self.source) {
+        if self.native_manual_original || manual_presentation_tail(&self.source) {
             return Err(ExpectancyError::InvalidSource);
         }
         self.validate()?;
@@ -956,6 +958,32 @@ mod tests {
     }
     fn close(a: f64, b: f64) {
         assert!((a - b).abs() < 1e-12, "{a} != {b}");
+    }
+
+    #[test]
+    fn triangle_manual_tail_requires_exact_version_and_stays_read_only() {
+        let (mut input, _) = fixture();
+        let source = &mut input.source;
+        source.provenance.algorithm_id = "triangles".into();
+        source.provenance.algorithm_version = "1".into();
+        source.provenance.observation_cutoff = source.provenance.to_unix + 120;
+        source.forecast = None;
+        source.generation_id = None;
+        source.profile_id = None;
+        source.derived_snapshot_id = "current-manual-triangle".into();
+        let artifact = build_expectancy_artifact(input.clone()).unwrap();
+        artifact.validate().unwrap();
+        assert_eq!(artifact.source, input.source);
+        assert_eq!(artifact.forecast_at_raw_signal(input.source.provenance.observation_cutoff), Err(ExpectancyError::InvalidSource));
+        let reject = |change: fn(&mut ExpectancySource)| {
+            let mut invalid = input.clone();
+            change(&mut invalid.source);
+            assert_eq!(build_expectancy_artifact(invalid), Err(ExpectancyError::InvalidSource));
+        };
+        reject(|s| s.provenance.algorithm_version = "2".into());
+        reject(|s| s.generation_id = Some("generation".into()));
+        reject(|s| s.profile_id = Some("profile".into()));
+        reject(|s| s.derived_snapshot_id = "other".into());
     }
 
     #[test]
