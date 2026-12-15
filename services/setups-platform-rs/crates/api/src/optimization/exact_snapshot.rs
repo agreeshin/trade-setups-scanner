@@ -569,15 +569,34 @@ mod evaluation_tests {
         let resumed=ExactSnapshot::search_triangles_resumable(&restored,&cat,&spec,&limits,ManualSearchControl{remaining_budget:Duration::from_secs(60),resume_checkpoint:Some(&saved),..control()},|_|{},|info,data| {
             commits.push(record(info,data)); Ok(CheckpointAction::Continue)
         }).unwrap().unwrap();
-        let ManualSearchExit::Completed{outcome,original_archive:None}=resumed else {panic!("missing completion")};
+        let ManualSearchExit::Completed{outcome,original_archive:Some(archive)}=resumed else {panic!("missing Original")};
+        let best=outcome.best.as_ref().unwrap();
+        let pair=setups_optimizer::select_robust_cell(&best.matrix,&spec.tp_levels,&spec.sl_levels,spec.min_closed_per_cell).unwrap().unwrap();
+        let cell=best.matrix.iter().find(|c|c.tp_pct==pair.tp_pct && c.sl_pct==pair.sl_pct).unwrap();
+        let minutes=&archive.minutes;
+        assert_eq!((minutes.tp_pct,minutes.sl_pct),(pair.tp_pct,pair.sl_pct));
+        assert_eq!(minutes.points.len(),1);
+        let point=&minutes.points[0];
+        assert_eq!(point.signal_close_unix,720);
+        assert_eq!((point.tp_count,point.sl_count,point.closed_count),(cell.tp_count as u64,cell.sl_count as u64,cell.closed_count as u64));
+        assert_eq!(point.closed_count,2);
+        assert_eq!(point.sum_r,2.0*pair.tp_pct/pair.sl_pct);
+        assert!(minutes.model_daily.is_some());
         assert!(outcome.progress.elapsed_seconds>=20.);
         assert_eq!(outcome.best.as_ref().unwrap().provenance.captured_at,snapshots[0].captured_at);
         uninterrupted.progress.elapsed_seconds=outcome.progress.elapsed_seconds;
+        // One extra verification pass per instrument for the baseline winner.
+        assert_eq!(outcome.detector_passes,uninterrupted.detector_passes+2);
+        uninterrupted.detector_passes=outcome.detector_passes;
         assert_eq!(outcome,uninterrupted);
         let mut reference=Vec::new();
-        ExactSnapshot::search_triangles_resumable(&snapshots,&catalog(),&spec,&limits,control(),|_|{},|info,data| {
+        let full=ExactSnapshot::search_triangles_resumable(&snapshots,&catalog(),&spec,&limits,control(),|_|{},|info,data| {
             reference.push(record(info,data)); Ok(CheckpointAction::Continue)
-        }).unwrap();
+        }).unwrap().unwrap();
+        let ManualSearchExit::Completed{outcome:mut full,original_archive}=full else {panic!("unexpected pause")};
+        assert_eq!(original_archive,Some(archive));
+        full.progress.elapsed_seconds=outcome.progress.elapsed_seconds;
+        assert_eq!(full,outcome);
         assert_eq!(commits,reference);
         assert_eq!(outcome.progress.evaluated_candidates,12);
         assert_eq!(commits.len(),7);
@@ -586,6 +605,16 @@ mod evaluation_tests {
             assert!(result.is_err());
         };
         reject(&restored,&spec,&limits,&saved[..saved.len()-1]);
+        let mut damaged=saved.clone();
+        let marker=setups_optimizer::MANUAL_SELECTED_MINUTES_EVALUATOR.as_bytes();
+        let pos=damaged.windows(marker.len()).position(|v|v==marker).unwrap();
+        damaged[pos]=b'X';
+        reject(&restored,&spec,&limits,&damaged);
+        let mut no_winner=spec.clone();
+        no_winner.min_closed_per_cell=3;
+        let empty=ExactSnapshot::search_triangles_resumable(&restored,&cat,&no_winner,&limits,control(),|_|{},|_,_|Ok(CheckpointAction::Continue)).unwrap().unwrap();
+        let ManualSearchExit::Completed{outcome:empty,original_archive:None}=empty else {panic!("unexpected archive")};
+        assert!(empty.best.is_none());
         reject(&restored,&spec,&StudyLimits{batch_size:1,..limits.clone()},&saved);
         let mut changed=spec.clone();changed.seed+=1;
         reject(&restored,&changed,&limits,&saved);

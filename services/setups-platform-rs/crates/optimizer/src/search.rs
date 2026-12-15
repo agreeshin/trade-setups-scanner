@@ -926,12 +926,16 @@ pub(crate) fn run_triangles(
 ) -> Result<ManualSearchExit, StudyError> {
     let cancel = control.cancel;
     let resume = checkpoint.map(|checkpoint| ResumeHooks { packet: None, pair: None, control: control.into(), checkpoint });
+    let mut minutes = None;
+    let cutoff = if resume.is_some() { Some(manual_forecast_observation_cutoff(spec,input)?) } else { None };
     match run_engine(spec,input,limits,cancel,progress,EngineMode {
-        continuous: None, resume, manual_minutes: None,
+        continuous: None, resume, manual_minutes: cutoff.map(|_| &mut minutes),
         prepare_detector: Evaluator::Triangles(start,evaluate), parameters: SearchParameters::Triangles,
         #[cfg(test)] manual_capture_observer: None,
     })? {
-        ContinuousSearchExit::Completed(outcome) => Ok(ManualSearchExit::Completed { outcome, original_archive: None }),
+        ContinuousSearchExit::Completed(outcome) => Ok(ManualSearchExit::Completed {
+            outcome, original_archive: cutoff.zip(minutes).map(|(observation_cutoff, minutes)| ManualOriginalArchive { observation_cutoff, minutes }),
+        }),
         ContinuousSearchExit::Suspended(info) => Ok(ManualSearchExit::Suspended(info)),
     }
 }
@@ -951,7 +955,7 @@ fn run_engine(
         #[cfg(feature = "replay-test-support")]
         (Some(context), SearchParameters::Fixture) => crate::continuous::fixture::validate_search(spec, context, input)?,
         (None, SearchParameters::Triangles) if matches!(prepare_detector, Evaluator::Triangles(..))
-            && mode.manual_minutes.is_none() => (),
+            && mode.manual_minutes.is_some() == mode.resume.is_some() => (),
         (_, SearchParameters::Triangles) => return Err(invalid("triangle search execution unavailable")),
         (Some(context), SearchParameters::Numeric(_)) => validate_continuous_request(spec, context)?,
         (None, SearchParameters::Numeric(Some(module))) => { module.required_input_bounds(spec)?; }
@@ -1308,7 +1312,7 @@ fn run_engine(
                         )?
                     } else {
                         let Evaluator::Triangles(_, evaluate) = prepare_detector else { unreachable!() };
-                        match evaluate(&candidates,&worker_limits,&control) {
+                        match evaluate(&candidates,&worker_limits,&control,None) {
                             Err(StudyError::ResourceLimit { resource, limit, requested }) if resource == "setups_per_candidate" => {
                                 return Ok(indexes.iter().map(|&index| (index,TrialEvaluation::SetupLimitExceeded {limit,requested})).collect());
                             }
@@ -1369,7 +1373,6 @@ fn run_engine(
                     && best.as_ref().is_none_or(|old| score > old.score));
             let incumbent = if improves {
                 if let Some(archive)=mode.manual_minutes.as_deref_mut() {
-                    let Evaluator::Bars(prepare_detector) = prepare_detector else { return Err(invalid("unsupported triangle archive")); };
                     let pair=if spec.forecast.is_some() {
                         select_robust_cell_for_mode(&evaluation.matrix,&spec.tp_levels,&spec.sl_levels,spec.min_closed_per_cell,spec.trend_mode)
                     }else{select_robust_cell(&evaluation.matrix,&spec.tp_levels,&spec.sl_levels,spec.min_closed_per_cell)}?;
@@ -1392,13 +1395,23 @@ fn run_engine(
                             }
                         };
                         let Some((verified,minutes))=crate::evaluation::evaluate_manual_with_minutes(
-                            spec,input,&batch[index].candidate,ContinuousCaptureCell{tp_pct:pair.tp_pct,sl_pct:pair.sl_pct},
-                            evaluation.summary.setup_count,&promotion_limits,stats.as_ref().expect("validated stats"),&control,
-                            prepare_detector,
-                            #[cfg(test)] Some(&mut observe),
+                            spec,ContinuousCaptureCell{tp_pct:pair.tp_pct,sl_pct:pair.sl_pct},
+                            evaluation.summary.setup_count,&promotion_limits,&control,
+                            |minutes| match prepare_detector {
+                                Evaluator::Bars(prepare) => crate::evaluation::evaluate_group_inner(
+                                    spec,input,&[&batch[index].candidate],&promotion_limits,stats.as_ref().expect("validated stats"),
+                                    &control,Some(minutes),prepare,
+                                    #[cfg(test)] Some(&mut observe),
+                                ),
+                                Evaluator::Triangles(_, evaluate) => evaluate(
+                                    &[&batch[index].candidate],&promotion_limits,&control,Some(minutes),
+                                ),
+                            },
                         )? else {interrupted=true;continue;};
                         if verified!=evaluation {return Err(StudyError::Execution("manual incumbent capture differs from completed candidate".into()));}
                         Some(minutes)
+                    }else if matches!(parameters,SearchParameters::Triangles) {
+                        return Err(StudyError::Execution("triangle winner missing selected cell".into()));
                     }else{None};
                     if control.stopped() {interrupted=true;continue;}
                     *archive=captured;
@@ -1712,7 +1725,7 @@ fn decode_checkpoint(
 }
 
 fn manual_kind(parameters: SearchParameters<'_>) -> &'static str {
-    if matches!(parameters, SearchParameters::Triangles) { "manual/triangles@1/exact-v2" } else { "manual" }
+    if matches!(parameters, SearchParameters::Triangles) { "manual/triangles@1/exact-v2/original-v1" } else { "manual" }
 }
 
 #[cfg(feature = "replay-test-support")]
@@ -1797,7 +1810,7 @@ fn validate_manual_checkpoint(checkpoint: &ManualCheckpoint<Search, Option<Manua
         || identity.captured_at.is_empty() || identity.captured_at.len() > 64
         || identity.observation_cutoff % 60 != 0
         || identity.observation_cutoff > crate::validation::input_bounds_with_warmup(spec, 0)?.candles_to_unix
-        || (!triangles && state.best.is_some()) != checkpoint.original_archive.is_some()
+        || state.best.is_some() != checkpoint.original_archive.is_some()
     {
         return Err(checkpoint_error("invalid manual budget/identity/incumbent-archive pair"));
     }
@@ -1850,7 +1863,6 @@ fn validate_manual_checkpoint(checkpoint: &ManualCheckpoint<Search, Option<Manua
                 || cell.closed_count > best.support.selected_setup_count
         })
     { return Err(checkpoint_error("manual incumbent differs from original candidate/maturity/matrix")); }
-    if triangles { return Ok(()); }
     let archive = checkpoint.original_archive.as_ref().unwrap();
     let minutes = &archive.minutes;
     let selected = if spec.forecast.is_some() {

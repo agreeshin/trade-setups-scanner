@@ -59,7 +59,7 @@ pub fn evaluate_triangle_candidate<'a, I: Iterator<Item = (i64, Option<ExactOhlc
             let mut available = limits.clone();
             available.max_working_bytes -= working;
             Ok(
-                evaluate(spec, input, bindings, &[&candidate], &available, &control)?
+                evaluate(spec, input, bindings, &[&candidate], &available, &control, None)?
                     .pop()
                     .flatten(),
             )
@@ -71,6 +71,7 @@ pub(crate) type ExactGroup<'a> = dyn Fn(
         &[&StudyCandidate],
         &StudyLimits,
         &Control<'_>,
+        Option<&mut crate::continuous::SelectedMinuteCapture>,
     ) -> Result<Vec<Option<CandidateEvaluation>>, StudyError>
     + Sync
     + 'a;
@@ -143,7 +144,7 @@ fn search_inner<'a, I: Iterator<Item = (i64, Option<ExactOhlcv>)> + Clone + Sync
                 checkpoint,
                 progress,
                 start,
-                &|group, limits, control| evaluate(spec, input, bindings, group, limits, control),
+                &|group, limits, control, minutes| evaluate(spec, input, bindings, group, limits, control, minutes),
             )
             .map(Some)
         },
@@ -308,6 +309,7 @@ fn evaluate<I: Iterator<Item = (i64, Option<ExactOhlcv>)> + Clone>(
     candidates: &[&StudyCandidate],
     limits: &StudyLimits,
     control: &Control<'_>,
+    minutes: Option<&mut crate::continuous::SelectedMinuteCapture>,
 ) -> Result<Vec<Option<CandidateEvaluation>>, StudyError> {
     let bounds = validation::input_bounds_with_warmup(spec, 0)?;
     let params: TrianglesParams = serde_json::from_value(serde_json::json!(candidates[0].params))
@@ -323,7 +325,7 @@ fn evaluate<I: Iterator<Item = (i64, Option<ExactOhlcv>)> + Clone>(
         candidates,
         limits,
         control,
-        None,
+        minutes,
         detector_bytes,
         |data, summary, emit| {
             let prefix = bindings[&key(&data.instrument)].expect("validated triangle binding");

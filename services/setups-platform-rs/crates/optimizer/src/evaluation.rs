@@ -618,22 +618,19 @@ pub(crate) fn evaluate_group(
 /// manual classifier supplies counter deltas; no continuous trade semantics or
 /// per-trial archives are introduced. None means interrupted, never partial.
 pub(crate) fn evaluate_manual_with_minutes(
-    spec:&StudyRequest,input:&StudyInput,candidate:&StudyCandidate,pair:ContinuousCaptureCell,
-    capacity:usize,limits:&StudyLimits,stats:&InputStats,control:&Control<'_>,
-    prepare: PrepareDetector,
-    #[cfg(test)] on_closed:Option<&mut dyn FnMut()>,
+    spec:&StudyRequest,pair:ContinuousCaptureCell,
+    capacity:usize,limits:&StudyLimits,control:&Control<'_>,
+    evaluate: impl FnOnce(&mut crate::continuous::SelectedMinuteCapture) -> Result<Vec<Option<CandidateEvaluation>>,StudyError>,
 )->Result<Option<(CandidateEvaluation,ContinuousSelectedMinutes)>,StudyError> {
     if control.stopped() {return Ok(None);}
     let mut minutes=crate::continuous::SelectedMinuteCapture::manual(spec,pair,capacity,limits)?;
-    let Some(evaluation)=evaluate_group_inner(spec,input,&[candidate],limits,stats,control,Some(&mut minutes),prepare,
-        #[cfg(test)] on_closed,
-    )?
+    let Some(evaluation)=evaluate(&mut minutes)?
         .into_iter().next().flatten() else {return Ok(None);};
     let Some(minutes)=minutes.finish(&evaluation.matrix,control)? else {return Ok(None);};
     Ok(Some((evaluation,minutes)))
 }
 
-fn evaluate_group_inner(
+pub(crate) fn evaluate_group_inner(
     spec:&StudyRequest,input:&StudyInput,candidates:&[&StudyCandidate],limits:&StudyLimits,
     stats:&InputStats,control:&Control<'_>,minutes:Option<&mut crate::continuous::SelectedMinuteCapture>,
     prepare: PrepareDetector,
