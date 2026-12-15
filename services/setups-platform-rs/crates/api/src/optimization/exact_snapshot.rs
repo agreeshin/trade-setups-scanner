@@ -958,7 +958,7 @@ mod evaluation_tests {
                 post_json(path,&bad,true,400).await;
             }
             let cached = post_json(path,&request,true,200).await;
-            assert_eq!(cached["canRun"],false);
+            assert_eq!(cached["canRun"],true);
             assert_eq!(cached["request"],request);
             assert_eq!(cached["params"],*params);
             let hit = &cached["results"][0];
@@ -967,10 +967,16 @@ mod evaluation_tests {
             assert_eq!(hit["computedAt"],format!("1970-01-01T00:10:0{index}.000Z"));
             assert_eq!(hit["quality"],json!({"evaluatedMinutes":index+3}));
             assert_eq!(hit["setupCount"],1);
-            assert_eq!(post_json("/v1/replay-runs",&cached["request"],true,400).await["error"],"unknown_algorithm");
+            assert_eq!(post_json("/v1/replay-runs",&cached["request"],false,401).await["error"],"unauthorized");
+            for (field, invalid) in [("instruments",json!([instrument,instrument])), ("params",json!({})),
+                ("params",sides[1-index].1.1.clone()), ("algorithmVersion",json!("2")), ("async",json!(false))] {
+                let mut bad = request.clone();
+                bad[field] = invalid;
+                post_json("/v1/replay-runs",&bad,true,400).await;
+            }
             assert_eq!(calls(),initial);
             let preview = post_json(path,&form,true,200).await;
-            assert_eq!(preview["canRun"],false);
+            assert_eq!(preview["canRun"],true);
             assert_eq!(preview["request"]["algorithmVersion"],"1");
             if index == 0 {
                 assert_eq!(preview["request"],request);
@@ -981,7 +987,7 @@ mod evaluation_tests {
             request["params"]["timeframes"].as_array_mut().unwrap().reverse();
             let start = calls();
             let ready = post_json(path,&request,true,200).await;
-            assert_eq!(ready["canRun"],false);
+            assert_eq!(ready["canRun"],true);
             assert_eq!(ready["request"],request);
             assert_eq!(ready["requiredHistory"],"canonical_saved_prefix");
             assert!(ready["requiredHistoryMinutes"].is_null());
@@ -993,7 +999,6 @@ mod evaluation_tests {
             assert_eq!(item["coverage"]["canonicalStart"],120);
             assert_eq!(item["coverage"]["signalPresentMinutes"],4);
             assert_eq!(item["coverage"]["gapCount"],1);
-            post_json("/v1/replay-runs",&ready["request"],true,400).await;
             assert_eq!(calls(),[start[0]+1,start[1]+2,start[2]+1,0]);
             let mut long_range = form.clone();
             long_range["toUnix"] = json!(300 + 367 * 86400);
@@ -1044,25 +1049,57 @@ mod evaluation_tests {
         assert_eq!(sqlx::query_as::<_,(i64,i64)>("select (select count(*) from replay_runs),(select count(*) from replay_cache)")
             .fetch_one(&pool).await.unwrap(),(0,2));
         eprintln!("preflight catalog/guards/coverage/pages={:?}",calls());
-        use crate::replay::confirm_directional_replay;
-        use setups_db::admission::{AdmissionResource, QueueError};
-        let mut state = ReplayState { pool: writer.clone(), auth: Arc::new(crate::SessionAuth::new(&["fixture".into()])),
-            market_url: url.clone(), market_key: "fixture".into(), limits: Default::default() };
+        use setups_db::admission::ReplayAdmissionLimits;
+        use serde_json::Value;
+        let submit = async |limits: ReplayAdmissionLimits, frozen: &Value, expected: u16| {
+            let app = replay_router(Arc::new(ReplayState { pool: writer.clone(), auth: Arc::new(crate::SessionAuth::new(&["fixture".into()])),
+                market_url: url.clone(), market_key: "fixture".into(), limits }));
+            let req = Request::post("/v1/replay-runs").header("content-type","application/json").header("x-api-key","fixture")
+                .body(Body::from(frozen.to_string())).unwrap();
+            let response = app.oneshot(req).await.unwrap();
+            let status = response.status();
+            let value: Value = serde_json::from_slice(&to_bytes(response.into_body(),65536).await.unwrap()).unwrap();
+            assert_eq!(status,expected,"{value}");
+            if expected == 429 { return value; }
+            assert_eq!(value["runs"].as_array().unwrap().len(),1);
+            let run = &value["runs"][0];
+            assert_eq!(run["status"],"queued");
+            for field in ["params","algorithmId","algorithmVersion","fromUnix","toUnix"] {
+                assert_eq!(run[field],frozen[field]);
+            }
+            run.clone()
+        };
+        let result = async |id: i64, frozen: &Value, hit: bool| {
+            let req = Request::get(format!("/v1/replay-runs/{id}")).header("x-api-key","fixture").body(Body::empty()).unwrap();
+            let response = router.clone().oneshot(req).await.unwrap();
+            assert_eq!(response.status(),200);
+            let value: Value = serde_json::from_slice(&to_bytes(response.into_body(),65536).await.unwrap()).unwrap();
+            let run = &value["run"];
+            assert_eq!(run["id"],id);
+            assert_eq!(run["status"],"done");
+            assert_eq!(run["cacheHit"],hit);
+            assert_eq!(run["params"],frozen["params"]);
+            assert_eq!(run["algorithmId"],frozen["algorithmId"]);
+            value
+        };
         let budget = crate::resources::ComputeBudget::new(0,0,12 << 20);
         let execute = async |run: &setups_db::ReplayRun| ExactSnapshot::acquire_and_execute_triangle_replay(
             &writer,"admin",run,&url,"fixture",&budget,1 << 20,2,65536,Default::default(),&cancel).await;
         let count = async || sqlx::query_scalar::<_,i64>("select count(*) from replay_runs").fetch_one(&writer).await.unwrap();
-        for (_, (id,params,_)) in &sides {
+        for (_, (id,params,setups)) in &sides {
             first.store(120,SeqCst);
             let mut body = json!({"algorithmId":id,"instruments":[instrument],"fromUnix":300,"toUnix":600,"params":params});
             let cached = post_json(path,&body,true,200).await;
             let before = calls();
-            state.limits.max_work_minutes = 0;
-            let hit = confirm_directional_replay(&state,&cached["request"]).await.unwrap();
-            assert!(hit.cache_hit);
+            let mut limits = ReplayAdmissionLimits { max_work_minutes: 0, ..Default::default() };
+            let hit = submit(limits,&cached["request"],202).await;
+            assert_eq!(hit["cacheHit"],true);
             let run = setups_db::claim_next_queued_run(&writer).await.unwrap().unwrap();
-            assert_eq!(hit.id,run.id);
+            assert_eq!(hit["id"],run.id);
             assert!(matches!(execute(&run).await.unwrap(),setups_worker::RunOutcome::Completed));
+            let page = result(run.id,&cached["request"],true).await;
+            assert_eq!(page["total"],1);
+            assert_eq!(page["setups"][0]["details"],setups[0]["details"]);
             assert_eq!(calls(),before);
 
             body["params"]["timeframes"].as_array_mut().unwrap().reverse();
@@ -1073,38 +1110,42 @@ mod evaluation_tests {
             setups_db::settings_set(&writer,&format!("algorithm:{id}"),&json!({"params":{"signalMode":"retest"}})).await.unwrap();
             first.store(60,SeqCst);
             let n = count().await;
-            state.limits.max_work_minutes = 8;
-            let Err(QueueError::Admission(error)) = confirm_directional_replay(&state,&frozen).await else { panic!() };
-            assert_eq!((error.resource,error.requested,error.limit),(AdmissionResource::WorkMinutes,9,8));
-            state.limits.max_work_minutes = 9;
-            state.limits.max_database_bytes = 1;
-            assert!(matches!(confirm_directional_replay(&state,&frozen).await,Err(QueueError::Admission(e)) if e.resource==AdmissionResource::DatabaseBytes));
-            state.limits.max_database_bytes = i64::MAX;
+            limits.max_work_minutes = 8;
+            assert_eq!(submit(limits,&frozen,429).await,json!({"error":"resource_limit_exceeded:work_minutes:9:8",
+                "resource":"work_minutes","requested":9,"limit":8}));
+            limits.max_work_minutes = 9;
+            assert_eq!(submit(ReplayAdmissionLimits { max_database_bytes: 1, ..limits },&frozen,429).await["resource"],"database_bytes");
+            assert_eq!(submit(ReplayAdmissionLimits { max_pending_runs: 0, ..limits },&frozen,429).await["resource"],"queue_jobs");
             assert_eq!(count().await,n);
-            let queued = confirm_directional_replay(&state,&frozen).await.unwrap();
-            assert!(!queued.cache_hit && queued.batch_id.is_none());
-            assert_eq!(queued.params,frozen["params"]);
+            let queued = submit(limits,&frozen,202).await;
+            assert_eq!(queued["cacheHit"],false);
+            let queued = queued["id"].as_i64().unwrap() as i32;
             assert_eq!(sqlx::query_scalar::<_,String>("select quality #>> '{source,canonicalStart}' from replay_runs where id=$1")
-                .bind(queued.id as i32).fetch_one(&writer).await.unwrap(),"60");
+                .bind(queued).fetch_one(&writer).await.unwrap(),"60");
             let run = setups_db::claim_next_queued_run(&writer).await.unwrap().unwrap();
+            assert!(run.batch_id.is_none());
             first.store(0,SeqCst);
             let pages = calls()[3];
             assert!(execute(&run).await.unwrap_err().to_string().contains("replay_reservation_exceeded"));
             assert_eq!(calls()[3],pages);
-            assert_eq!(sqlx::query_scalar::<_,String>("select status from replay_runs where id=$1").bind(queued.id as i32)
+            assert_eq!(sqlx::query_scalar::<_,String>("select status from replay_runs where id=$1").bind(queued)
                 .fetch_one(&writer).await.unwrap(),"failed");
             first.store(60,SeqCst);
-            let accepted = confirm_directional_replay(&state,&frozen).await.unwrap();
+            let accepted = submit(limits,&ready["request"],202).await;
             let run = setups_db::claim_next_queued_run(&writer).await.unwrap().unwrap();
-            assert_eq!(run.id,accepted.id);
+            assert_eq!(accepted["id"],run.id);
             assert!(matches!(execute(&run).await.unwrap(),setups_worker::RunOutcome::Completed));
+            let page = result(run.id,&ready["request"],false).await;
+            assert_eq!(page["run"]["warmupMinutes"],4);
+            assert_eq!(page["run"]["processedMinutes"],4);
+            assert_eq!(page["setups"],json!([]));
             assert_eq!(calls()[3],pages+1);
             let before = calls();
-            let latest = confirm_directional_replay(&state,&frozen).await.unwrap();
-            assert!(latest.cache_hit);
+            let latest = submit(limits,&frozen,202).await;
+            assert_eq!(latest["cacheHit"],true);
             assert_eq!(calls(),before);
-            setups_db::admission::cancel_replay_run(&writer,latest.id).await.unwrap();
-            eprintln!("{id} hit={} rejected=9/8 expanded={} completed={} new_hit={}",hit.id,queued.id,accepted.id,latest.id);
+            setups_db::admission::cancel_replay_run(&writer,latest["id"].as_i64().unwrap()).await.unwrap();
+            eprintln!("{id} hit={} rejected=9/8 expanded={queued} completed={} new_hit={}",hit["id"],accepted["id"],latest["id"]);
         }
         writer.close().await;
         server.abort();

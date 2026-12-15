@@ -393,6 +393,14 @@ fn internal_error() -> Response {
     error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal_error")
 }
 
+fn admission_error(error: setups_db::admission::ReplayAdmissionError) -> Response {
+    let resource = error.resource.as_str();
+    (StatusCode::TOO_MANY_REQUESTS, Json(json!({
+        "error": format!("resource_limit_exceeded:{resource}:{}:{}", error.requested, error.limit),
+        "resource": resource, "requested": error.requested, "limit": error.limit,
+    }))).into_response()
+}
+
 async fn create_replay_runs(
     State(state): State<Arc<ReplayState>>,
     headers: HeaderMap,
@@ -406,6 +414,29 @@ async fn create_replay_runs(
         Ok(value) => value,
         Err(_) => return error_response(StatusCode::BAD_REQUEST, "invalid_body"),
     };
+    if parsed.algorithm_id.as_deref().is_some_and(|id| id == DirectionalTrianglesParams::<true>::IDENTITY.algorithm_id
+        || id == DirectionalTrianglesParams::<false>::IDENTITY.algorithm_id)
+    {
+        let run = match confirm_directional_replay(&state, parsed).await {
+            Ok(run) => run,
+            Err(QueueError::Admission(error)) => return admission_error(error),
+            Err(QueueError::Json(code)) => {
+                let status = match code.as_str() {
+                    "invalid_directional_confirmation" | "invalid_request" => StatusCode::BAD_REQUEST,
+                    "instrument_not_found" | "no_usable_data" | "replay_cache_changed_repeat_preflight"
+                        | "source_changed_or_unproven" => StatusCode::CONFLICT,
+                    "cache_unavailable" => return internal_error(),
+                    _ => return error_response(StatusCode::BAD_GATEWAY, "market_data_unavailable"),
+                };
+                return error_response(status, &code);
+            }
+            Err(_) => return internal_error(),
+        };
+        return match get_run_full(&state.pool, run.id).await {
+            Ok(Some(full)) => (StatusCode::ACCEPTED, Json(json!({"runs":[run_dto(&full)]}))).into_response(),
+            _ => internal_error(),
+        };
+    }
     let prepared = match select(&parsed) {
         Err(code) => return error_response(StatusCode::BAD_REQUEST, code),
         Ok((_, ReplayAdapter::Resistance)) => return resistance::create(&state, &parsed).await,
@@ -437,20 +468,7 @@ async fn create_replay_runs(
     };
     let admitted = match reservation {
             Ok(runs) => runs,
-            Err(QueueError::Admission(error)) => {
-                let payload = json!({
-                    "error": format!(
-                        "resource_limit_exceeded:{}:{}:{}",
-                        error.resource.as_str(),
-                        error.requested,
-                        error.limit
-                    ),
-                    "resource": error.resource.as_str(),
-                    "requested": error.requested,
-                    "limit": error.limit,
-                });
-                return (StatusCode::TOO_MANY_REQUESTS, Json(payload)).into_response();
-            }
+            Err(QueueError::Admission(error)) => return admission_error(error),
             Err(_) => return internal_error(),
         };
     if prepared.async_run {
@@ -1081,14 +1099,13 @@ fn valid_directional_instrument(input: &InstrumentBody) -> bool {
     })
 }
 
-/// Internal confirmation only. Never overlay current settings or accept a client work estimate.
-pub(crate) async fn confirm_directional_replay(
-    state: &ReplayState, request: &Value,
+/// Never overlay current settings or accept a client work estimate.
+async fn confirm_directional_replay(
+    state: &ReplayState, body: ReplayRequestBody,
 ) -> Result<setups_db::ReplayRun, QueueError> {
     use crate::optimization::snapshot::resistance::exact::{DirectionalPreflight, ExactSnapshot};
     use setups_analytics::TradeDirection::{Long, Short};
     let invalid = || QueueError::Json("invalid_directional_confirmation".into());
-    let body: ReplayRequestBody = serde_json::from_value(request.clone())?;
     let [input] = body.instruments.as_slice() else { return Err(invalid()); };
     let (identity, side) = [(DirectionalTrianglesParams::<true>::IDENTITY, Long),
         (DirectionalTrianglesParams::<false>::IDENTITY, Short)].into_iter()
@@ -1181,11 +1198,11 @@ async fn directional_preflight<const B: bool>(state: &ReplayState, body: &Replay
             }
         },
     }
-    // The runs page treats canRun as permission to submit, not just data availability.
+    let can_run = matches!(item["status"].as_str(), Some("cached" | "ready"));
     Json(json!({
         "checkedAt": iso8601(&Utc::now()), "algorithmId": algorithm_id, "algorithmVersion": version,
         "params": params, "fromUnix": from, "toUnix": to, "requiredHistoryMinutes": null,
-        "requiredHistory": "canonical_saved_prefix", "canRun": false, "results": [item],
+        "requiredHistory": "canonical_saved_prefix", "canRun": can_run, "results": [item],
         "request": {"instruments": [instrument], "algorithmId": algorithm_id, "algorithmVersion": version,
             "params": params, "fromUnix": from, "toUnix": to, "async": true}
     })).into_response()
@@ -1204,7 +1221,7 @@ async fn preflight_replay(
         Ok(value) => value,
         Err(_) => return error_response(StatusCode::BAD_REQUEST, "invalid_body"),
     };
-    // Preflight only: do not register these IDs in the shared launch selector.
+    // Directional replay has its own single-instrument confirmation contract.
     if parsed.algorithm_id.as_deref() == Some(DirectionalTrianglesParams::<true>::IDENTITY.algorithm_id) {
         return directional_preflight::<true>(&state, &parsed).await;
     }
