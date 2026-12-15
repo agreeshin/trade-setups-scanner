@@ -987,11 +987,7 @@ pub(crate) fn run_triangles(
     progress: impl FnMut(StudyUpdate), start: Instant, evaluate: &crate::evaluation::triangles::ExactGroup<'_>,
 ) -> Result<ManualSearchExit, StudyError> {
     let cancel = control.cancel;
-    let parameters = if spec.algorithm_id == TRIANGLES_IDENTITY.algorithm_id {
-        SearchParameters::Triangles
-    } else {
-        SearchParameters::Directional(spec.direction)
-    };
+    let parameters = triangle_parameters(spec);
     let resume = checkpoint.map(|checkpoint| ResumeHooks { packet, pair: None, control: control.into(), checkpoint });
     let mut minutes = None;
     let cutoff = if resume.is_some() { Some(manual_forecast_observation_cutoff(spec,input)?) } else { None };
@@ -1898,6 +1894,14 @@ pub fn export_registered_manual_partial(
     Ok(cancelled_partial(spec, checkpoint))
 }
 
+fn triangle_parameters(spec: &StudyRequest) -> SearchParameters<'static> {
+    if spec.algorithm_id == TRIANGLES_IDENTITY.algorithm_id {
+        SearchParameters::Triangles
+    } else {
+        SearchParameters::Directional(spec.direction)
+    }
+}
+
 pub(crate) fn triangle_partial(spec: &StudyRequest, input: &StudyInput, limits: &StudyLimits,
     bytes: &[u8], max_bytes: usize) -> Result<ManualSearchExit, StudyError> {
     validate_limits(limits)?;
@@ -1905,7 +1909,7 @@ pub(crate) fn triangle_partial(spec: &StudyRequest, input: &StudyInput, limits: 
         snapshot_hash: &input.snapshot_hash, captured_at: &input.captured_at,
         observation_cutoff: manual_forecast_observation_cutoff(spec, input)?,
     };
-    let checkpoint = decode_manual_checkpoint(bytes, spec, identity, limits, max_bytes, SearchParameters::Triangles)?;
+    let checkpoint = decode_manual_checkpoint(bytes, spec, identity, limits, max_bytes, triangle_parameters(spec))?;
     let (outcome, original_archive) = cancelled_partial(spec, checkpoint);
     Ok(ManualSearchExit::Completed { outcome, original_archive })
 }

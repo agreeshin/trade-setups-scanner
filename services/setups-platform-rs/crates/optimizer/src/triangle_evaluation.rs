@@ -269,10 +269,12 @@ pub fn export_triangle_partial<'a, I: Iterator<Item = (i64, Option<ExactOhlcv>)>
     prefixes: impl ExactSizeIterator<Item = TrianglePrefix<I>>,
     limits: &StudyLimits, checkpoint: &[u8], max_bytes: usize, shutdown: impl Fn() -> bool,
 ) -> Result<Option<ManualSearchExit>, StudyError> {
-    if spec.algorithm_id != TRIANGLES_IDENTITY.algorithm_id || spec.algorithm_version != TRIANGLES_IDENTITY.version {
-        return Err(invalid("expected triangles@1"));
+    if spec.algorithm_id == TRIANGLES_IDENTITY.algorithm_id {
+        if spec.algorithm_version != TRIANGLES_IDENTITY.version { return Err(invalid("expected triangles@1")); }
+        validation::validate_study_coordinates(spec, false)?;
+    } else {
+        crate::search::validate_directional_search(spec)?;
     }
-    validation::validate_study_coordinates(spec, false)?;
     with_input(spec, catalog, prefixes, limits, shutdown, |input, working, _| {
         let mut available = limits.clone();
         available.max_working_bytes -= working;
@@ -654,7 +656,7 @@ mod tests {
     }
 
     #[test]
-    fn directional_triangle_manual_resume_preserves_winner_and_original() {
+    fn directional_triangle_manual_resume_and_partial_preserve_winner_and_original() {
         let limits = StudyLimits { cpu_threads: 1, batch_size: 1, ..Default::default() };
         let token = CancelToken::new();
         let catalog = || std::iter::once((42,"test","linear","ABC"));
@@ -685,16 +687,41 @@ mod tests {
             };
             let reference = complete(search_triangles_resumable(&spec,catalog(),prefixes(),&limits,
                 ManualSearchControl { ..control }, |_|{}, |_,_|Ok(CheckpointAction::Continue)).unwrap());
+            let mut initial = Vec::new();
             let mut saved = Vec::new();
             let paused = search_triangles_resumable(&spec,catalog(),prefixes(),&limits,
                 ManualSearchControl { ..control }, |_|{}, |info,bytes| {
-                    if info.sequence != 1 { return Ok(CheckpointAction::Continue); }
+                    if info.sequence == 0 {
+                        initial = bytes.to_vec();
+                        return Ok(CheckpointAction::Continue);
+                    }
+                    assert_eq!(info.sequence,1);
                     assert!(info.progress.best_score.is_some());
                     saved = bytes.to_vec();
                     Ok(CheckpointAction::Suspend)
                 }).unwrap();
             assert!(matches!(paused,Some(ManualSearchExit::Suspended(_))));
             assert_eq!(crate::triangle_checkpoint_sequence(&saved).unwrap(),1);
+            let partial = |bytes:&[u8]| {
+                let Some(ManualSearchExit::Completed { outcome, original_archive }) =
+                    export_triangle_partial(&spec,catalog(),prefixes(),&limits,bytes,control.max_checkpoint_bytes,||false).unwrap()
+                    else { panic!("expected terminal partial") };
+                assert_eq!(outcome.reason,TerminationReason::Cancelled);
+                assert_eq!(outcome.progress.phase,StudyPhase::Cleanup);
+                (outcome,original_archive)
+            };
+            let (empty,archive) = partial(&initial);
+            assert_eq!((empty.progress.evaluated_candidates,empty.detector_passes),(0,0));
+            assert!(empty.best.is_none() && empty.baseline.is_none() && archive.is_none());
+            let (stopped,archive) = partial(&saved);
+            assert_eq!((stopped.progress.evaluated_candidates,stopped.detector_passes),(1,2));
+            assert_eq!(stopped.baseline,reference.0.baseline);
+            let best = stopped.best.unwrap();
+            assert!(best.partial);
+            assert_eq!(best.matrix,reference.0.best.as_ref().unwrap().matrix);
+            assert_eq!(archive.as_ref(),Some(&reference.1));
+            assert!(export_triangle_partial(&spec,catalog(),prefixes(),&limits,&saved,saved.len()-1,||false).is_err());
+            assert!(export_triangle_partial(&spec,catalog(),prefixes(),&limits,&saved,control.max_checkpoint_bytes,||true).unwrap().is_none());
             let grants = std::cell::Cell::new(0);
             let mut sequences = Vec::new();
             let resumed = search_triangles_budgeted(&spec,catalog(),prefixes(),&limits,
@@ -714,6 +741,8 @@ mod tests {
             let reject = |request:&StudyRequest, bytes:&[u8], changed:bool| {
                 let mut input = rows.clone();
                 if changed { input[0].1.as_mut().unwrap().volume = Fixed::from_units(2).unwrap(); }
+                assert!(export_triangle_partial(request,catalog(),std::iter::once(prefix(input.iter().copied())),&limits,
+                    bytes,control.max_checkpoint_bytes,||false).is_err());
                 assert!(search_triangles_resumable(request,catalog(),std::iter::once(prefix(input.into_iter())),&limits,
                     ManualSearchControl { resume_checkpoint:Some(bytes), ..control }, |_|panic!(), |_,_|panic!()).is_err());
             };
@@ -736,7 +765,10 @@ mod tests {
             assert_eq!(crate::triangle_input_codec::request_hash(&wrong).unwrap(),legacy_hash);
             reject(&wrong,&saved,false);
             if let Some(bytes) = previous.as_deref() { reject(&spec,bytes,false); }
-            assert!(export_triangle_partial(&spec,catalog(),prefixes(),&limits,&saved,control.max_checkpoint_bytes,||false).is_err());
+            reject(&spec,&saved[..saved.len()-1],false);
+            let mut trailing = saved.clone();
+            trailing.push(0);
+            reject(&spec,&trailing,false);
             previous = Some(saved);
         }
     }
@@ -761,7 +793,7 @@ mod tests {
             wrong.algorithm_version = "2".into();
             assert!(search_triangles_resumable(&wrong,catalog(),unread(),&limits,manual(),|_|panic!(),|_,_|panic!()).is_err());
             assert!(search_triangles_budgeted(&wrong,catalog(),unread(),&limits,manual(),|_|panic!(),|_,_|panic!(),&|_,_,_|panic!()).is_err());
-            assert!(export_triangle_partial(&spec,catalog(),unread(),&limits,b"legacy",4096,||false).is_err());
+            assert!(export_triangle_partial(&wrong,catalog(),unread(),&limits,b"legacy",4096,||false).is_err());
             for (key,bad) in [("algorithmSearch",json!({foreign:[true]})),("algorithmSearch",json!({"direction":[side]})),
                 ("algorithmSearch",json!({"timeframes":[["1m","1m"]]})),("analyticsSearch",json!({"clusterEnabled":[2]}))] {
                 let mut changed = value.clone();

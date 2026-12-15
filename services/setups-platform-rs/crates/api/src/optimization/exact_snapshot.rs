@@ -1753,6 +1753,61 @@ mod evaluation_tests {
     }
 
     #[test]
+    fn triangle_directional_partial_matches_stop_at_first_candidate() {
+        use setups_analytics::TradeDirection::{Long, Short};
+        use setups_optimizer::{CheckpointAction, ManualSearchControl, ManualSearchExit, TerminationReason};
+        let (snapshots, mut spec) = mixed_market();
+        let cat = catalog();
+        let limits = StudyLimits { batch_size: 1, ..Default::default() };
+        spec.analytics_search.insert("timeShiftMinutes".into(), vec![json!(0), json!(1)]);
+        for (id, direction, counts) in [
+            ("triangles_bullish", Long, (1, 0)),
+            ("triangles_bearish", Short, (0, 1)),
+        ] {
+            spec.algorithm_id = id.into();
+            spec.direction = direction;
+            let cancel = CancelToken::new();
+            let mut saved = Vec::new();
+            let control = ManualSearchControl {
+                cancel: &cancel, pause: &CancelToken::new(), resume_checkpoint: None,
+                remaining_budget: std::time::Duration::from_secs(spec.max_seconds),
+                max_checkpoint_bytes: 1 << 20,
+            };
+            let stopped = ExactSnapshot::search_triangles_resumable(
+                &snapshots, &cat, &spec, &limits, control, |_| {}, |info, data| {
+                    if info.sequence == 1 {
+                        saved.extend_from_slice(data);
+                        cancel.cancel();
+                    }
+                    Ok(CheckpointAction::Continue)
+                },
+            ).unwrap().unwrap();
+            let ManualSearchExit::Completed { outcome: mut expected, original_archive } = stopped else { panic!() };
+            let export = |rows: &[ExactSnapshot], request: &StudyRequest| {
+                setups_optimizer::export_triangle_partial(
+                    request, ExactSnapshot::catalog_rows(&cat), ExactSnapshot::prefixes(rows),
+                    &limits, &saved, 1 << 20, || false,
+                )
+            };
+            let ManualSearchExit::Completed { outcome, original_archive: Some(archive) } =
+                export(&snapshots, &spec).unwrap().unwrap() else { panic!("missing partial result") };
+            assert_eq!(outcome.reason, TerminationReason::Cancelled);
+            assert_eq!(outcome.progress.evaluated_candidates, 1);
+            let best = outcome.best.as_ref().unwrap();
+            assert!(best.partial);
+            assert_eq!(best.analytics.time_shift_minutes, 0);
+            let point = &archive.minutes.points[0];
+            assert_eq!((point.tp_count, point.sl_count), counts);
+            expected.progress.elapsed_seconds = outcome.progress.elapsed_seconds;
+            assert_eq!(outcome, expected);
+            assert_eq!(Some(archive), original_archive);
+            let mut changed = spec.clone();
+            changed.analytics_search.clear();
+            assert!(export(&snapshots, &changed).is_err());
+        }
+    }
+
+    #[test]
     fn triangle_directional_resume_preserves_frontier_and_original() {
         use setups_analytics::TradeDirection::{Long, Short};
         use setups_optimizer::{CheckpointAction, FrozenInputCodecLimits, ManualSearchControl, ManualSearchExit};
