@@ -3,6 +3,10 @@ use serde::{Deserialize, Deserializer, Serialize, de::Error};
 use serde_json::{Map, Value};
 use setups_indicators::TriangleParams;
 
+#[path = "triangle_search.rs"]
+mod search;
+pub use search::{MAX_COORDINATE_CHOICES, TriangleSearchDomains, triangles_fields};
+
 pub const TRIANGLES_IDENTITY: AlgorithmIdentity = AlgorithmIdentity {
     algorithm_id: "triangles",
     version: "1",
