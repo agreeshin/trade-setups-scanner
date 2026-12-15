@@ -126,7 +126,7 @@ async fn native_http_admission_uses_trusted_server_resource_ceilings_before_data
     pool.close().await;
 }
 
-async fn isolated_pool(database: &str) -> PgPool {
+pub(super) async fn isolated_pool(database: &str) -> PgPool {
     use sqlx::postgres::{PgConnectOptions,PgPoolOptions};
     let options:PgConnectOptions=std::env::var("TEST_DATABASE_URL").expect("isolated TEST_DATABASE_URL required").parse().unwrap();
     assert_eq!(options.get_database(),Some(database));

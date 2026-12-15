@@ -533,11 +533,107 @@ mod evaluation_tests {
         server.abort(); assert!(server.await.unwrap_err().is_cancelled());
     }
 
+    #[tokio::test]
+    #[ignore = "requires fresh triangle_runtime_test on native-http-admission Unix socket"]
+    async fn triangle_runtime_pg_http_auto_runtime() {
+        use crate::optimization::{OptimizationState, native_http_admission_tests::isolated_pool, optimization_router, start_optimization_runtime};
+        use futures::FutureExt;
+        use serde_json::Value;
+        use std::{sync::Arc, time::Duration};
+        use tokio::time::timeout;
+        let pool=isolated_pool("triangle_runtime_test").await;
+        let config=crate::config::OptimizationConfig{batch_size:2,max_snapshot_bytes:8<<20,..Default::default()};
+        let (market_url,market)=mock_market(None).await;
+        let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url=format!("http://{}/v1/optimization-studies",listener.local_addr().unwrap());
+        let bound=Duration::from_secs(10);
+        let runtime=timeout(bound,start_optimization_runtime(pool.clone(),market_url,"fixture".into(),config.clone())).await.unwrap().unwrap();
+        let app=optimization_router(Arc::new(OptimizationState {
+            pool:pool.clone(), auth:Arc::new(crate::auth::SessionAuth::new(&["fixture".into()])), config,
+            notify:runtime.notify.clone(),available:runtime.available.clone(),
+        }));
+        let server=tokio::spawn(async move {axum::serve(listener,app).await.unwrap()});
+        let outcome=std::panic::AssertUnwindSafe(timeout(bound,async {
+            assert!(setups_db::optimization::runtime_owned(&pool).await.unwrap());
+            let mut body=json!(fixture().1);
+            body["maxTrials"]=json!(2);
+            body["analyticsSearch"]=json!({"timeShiftMinutes":[0,1]});
+            let client=reqwest::Client::builder().no_proxy().build().unwrap();
+            let response=client.post(&url).header("x-api-key","fixture").json(&body).send().await.unwrap();
+            assert_eq!(response.status().as_u16(),202);
+            let queued=response.json::<Value>().await.unwrap();
+            assert_eq!(queued["status"],"queued");
+            let id=queued["id"].as_i64().unwrap();
+            loop {
+                let detail=client.get(format!("{url}/{id}")).header("x-api-key","fixture").send().await.unwrap()
+                    .error_for_status().unwrap().json::<Value>().await.unwrap();
+                assert_eq!(detail["id"],id);
+                match detail["status"].as_str() {
+                    Some("queued"|"running")=>tokio::time::sleep(Duration::from_millis(25)).await,
+                    Some("completed")=>{
+                        assert!(detail["result"]["best"].is_object());
+                        assert_eq!(detail["result"]["progress"]["evaluatedCandidates"],2);
+                        break;
+                    }
+                    _=>panic!("unexpected status: {}, {}",detail["status"],detail["error"]),
+                }
+            }
+            assert!(setups_db::study_display::original_observed(&pool,"admin",id,None,"UTC").await.unwrap().is_some());
+            assert_eq!(sqlx::query_scalar::<_,i64>("select count(*) from optimization_studies").fetch_one(&pool).await.unwrap(),1);
+        })).catch_unwind().await;
+        server.abort();
+        let shutdown=timeout(bound,async {
+            runtime.stop().await;
+            while setups_db::optimization::runtime_owned(&pool).await.unwrap() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }).await;
+        market.abort();
+        let _=tokio::join!(server,market);
+        timeout(bound,pool.close()).await.unwrap();
+        shutdown.expect("runtime did not release its advisory lock");
+        outcome.unwrap_or_else(|e|std::panic::resume_unwind(e)).expect("automatic triangle execution timed out");
+    }
+
+    async fn mock_market(pause:Option<(sqlx::PgPool,i64,i64,std::sync::Arc<std::sync::atomic::AtomicBool>)>) -> (String,tokio::task::JoinHandle<()>) {
+        use axum::{Json,Router,extract::Query,routing::{get,post}};
+        use setups_db::optimization::manual as db;
+        use serde_json::Value;
+        let app=Router::new()
+            .route("/v1/instruments",get(||async {Json(catalog())}))
+            .route("/v1/candles/tail-batch",post(|Json(body):Json<Value>|async move {
+                let guard=&body["readGuards"][0];
+                assert_eq!(guard["toUnix"],900);
+                Json(json!({"checkedAt":"2026-12-04T00:00:00Z","instruments":[{
+                    "instrumentId":guard["instrumentId"],"status":"known","earliestStoredOpenTimeUnix":0,
+                    "readGuard":{"status":"valid","token":{"epoch":"fixture","revision":"1"}}}]}))
+            }))
+            .route("/v1/candles",get(move|Query(query):Query<std::collections::HashMap<String,i64>>| {
+                let pause=pause.clone();
+                async move {
+                    let source=query["instrumentId"];
+                    assert_eq!(query["toUnix"],900);
+                    if let Some((connection,id,rev,reading))=pause {
+                        if source==42 && !reading.load(std::sync::atomic::Ordering::SeqCst) {
+                            assert!(matches!(db::control(&connection,"admin",id,rev,false).await.unwrap(),db::Control::Changed(_)));
+                        }
+                    }
+                    let rows:Vec<_>=fixture().0.rows.into_iter().filter(|(at,_)|*at<900).map(|(at,r)|json!({
+                        "instrumentId":source,"openTimeUnix":at,"open":r.open.to_string(),"high":r.high.to_string(),
+                        "low":r.low.to_string(),"close":r.close.to_string(),"volume":r.volume.to_string(),"quoteTurnover":"2.00"
+                    })).collect();
+                    Json(json!({"candles":rows,"nextCursorUnix":null}))
+                }
+            }));
+        let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url=format!("http://{}",listener.local_addr().unwrap());
+        (url,tokio::spawn(async move {axum::serve(listener,app).await.unwrap()}))
+    }
+
     fn acquire_then_play(mode:Acquisition) {
         tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(isolated_pg::isolated(move |pool|async move {
             use crate::optimization::{manual_runtime,manual_frozen::triangles as storage};
             use setups_db::optimization::manual as db;
-            use axum::{Json,Router,extract::Query,routing::{get,post}};
             use serde_json::Value;
             let (sample,mut spec)=fixture();
             let mut second=spec.instruments[0].clone();
@@ -561,36 +657,7 @@ mod evaluation_tests {
             assert!(db::artifact(&pool,&job,&config.manual).await.unwrap().is_none());
             let interrupted=matches!(mode,Acquisition::Interrupted|Acquisition::Mismatch);
             let first_read=std::sync::Arc::new(std::sync::atomic::AtomicBool::new(interrupted));
-            let reading=first_read.clone();
-            let connection=pool.clone();
-            let app=Router::new()
-                .route("/v1/instruments",get(||async {Json(catalog())}))
-                .route("/v1/candles/tail-batch",post(|Json(body):Json<Value>|async move {
-                    let guard=&body["readGuards"][0];
-                    assert_eq!(guard["toUnix"],900);
-                    Json(json!({"checkedAt":"2026-12-04T00:00:00Z","instruments":[{
-                        "instrumentId":guard["instrumentId"],"status":"known","earliestStoredOpenTimeUnix":0,
-                        "readGuard":{"status":"valid","token":{"epoch":"fixture","revision":"1"}}}]}))
-                }))
-                .route("/v1/candles",get(move|Query(query):Query<std::collections::HashMap<String,i64>>| {
-                    let connection=connection.clone();
-                    let reading=reading.clone();
-                    async move {
-                        let source=query["instrumentId"];
-                        assert_eq!(query["toUnix"],900);
-                        if source==42 && !reading.load(std::sync::atomic::Ordering::SeqCst) {
-                            assert!(matches!(db::control(&connection,"admin",id,rev,false).await.unwrap(),db::Control::Changed(_)));
-                        }
-                        let rows:Vec<_>=fixture().0.rows.into_iter().filter(|(at,_)|*at<900).map(|(at,r)|json!({
-                            "instrumentId":source,"openTimeUnix":at,"open":r.open.to_string(),"high":r.high.to_string(),
-                            "low":r.low.to_string(),"close":r.close.to_string(),"volume":r.volume.to_string(),"quoteTurnover":"2.00"
-                        })).collect();
-                        Json(json!({"candles":rows,"nextCursorUnix":null}))
-                    }
-                }));
-            let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let url=format!("http://{}",listener.local_addr().unwrap());
-            let server=tokio::spawn(async move {axum::serve(listener,app).await.unwrap()});
+            let (url,server)=mock_market(Some((pool.clone(),id,rev,first_read.clone()))).await;
             let stop=CancellationToken::new();
             let available=std::sync::atomic::AtomicBool::new(true);
             let job=if interrupted {
