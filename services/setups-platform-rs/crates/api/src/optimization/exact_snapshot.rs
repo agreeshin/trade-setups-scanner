@@ -2563,6 +2563,10 @@ mod evaluation_tests {
             app=app.merge(crate::controls::controls_router(Arc::new(crate::controls::ControlsState {
                 pool:pool.clone(), auth, market_url, market_key:"fixture".into(),
             })));
+        } else {
+            app=app.merge(crate::study_actual::study_actual_router(Arc::new(crate::replay::ReplayState {
+                pool:pool.clone(), auth, market_url, market_key:"fixture".into(), limits:Default::default(),
+            })));
         }
         let server=tokio::spawn(async move {axum::serve(listener,app).await.unwrap()});
         let deadline=if browser { Duration::from_secs(120) } else { bound };
@@ -2654,6 +2658,10 @@ mod evaluation_tests {
             assert!(setups_db::study_display::original_observed(&pool,"admin",id,None,"UTC").await.unwrap().is_some());
             assert_eq!(sqlx::query_scalar::<_,i64>("select count(*) from optimization_studies").fetch_one(&pool).await.unwrap(),1);
             if !browser {
+                use sha2::{Digest, Sha256};
+                let legacy_hash:String=sqlx::query_scalar("select png_sha256 from study_current_presentations where study_id=$1 and owner_id='admin'")
+                    .bind(id).fetch_one(&pool).await.unwrap();
+                let mut png_hashes=std::collections::BTreeSet::from([legacy_hash]);
                 let client=reqwest::Client::builder().no_proxy().build().unwrap();
                 for (algorithm,side,other,symbol,frames,own,foreign,baseline,shift) in [
                     ("triangles_bullish","long","short","ABC",["2m","1m"],"bullishAscending","bearishAscending",1.125,0),
@@ -2663,6 +2671,8 @@ mod evaluation_tests {
                     body["algorithmId"]=json!(algorithm);
                     body["direction"]=json!(side);
                     body["instruments"][0]["symbol"]=json!(symbol);
+                    // Distinguish all three PNGs while retaining the LONG baseline mean TP of 7.5.
+                    body["tpLevels"]=if side=="short" {json!([4,8])} else {json!([6,9])};
                     body["algorithmParams"]["timeframes"]=json!(frames);
                     body["maxTrials"]=json!(2);
                     body["analyticsSearch"]=json!({"timeShiftMinutes":[0,1]});
@@ -2682,6 +2692,8 @@ mod evaluation_tests {
                             .error_for_status().unwrap().json::<Value>().await.unwrap();
                         match detail["status"].as_str() {
                             Some("queued"|"running")=>tokio::time::sleep(Duration::from_millis(25)).await,
+                            Some("completed") if detail["currentPresentation"]["reason"]=="study_presentation_not_initialized"=>
+                                tokio::time::sleep(Duration::from_millis(25)).await,
                             Some("completed")=>break detail,
                             _=>panic!("{algorithm}: {} {}",detail["status"],detail["error"]),
                         }
@@ -2702,7 +2714,49 @@ mod evaluation_tests {
                     assert_eq!(detail["result"]["baseline"]["score"],baseline);
                     assert_eq!(best["analytics"]["timeShiftMinutes"],shift);
                     assert!(matrix.iter().all(|cell|cell["tpCount"]==1 && cell["slCount"]==0),"{matrix:?}");
-                    eprintln!("{algorithm} study={id} queued -> completed {side} {frames:?} baseline={baseline} winning shift={shift}");
+                    assert_eq!(detail["id"],id);
+                    let presentation=&detail["currentPresentation"];
+                    assert_eq!(presentation["status"],"available","{algorithm}: {presentation}");
+                    let snapshot=&presentation["snapshot"];
+                    assert_eq!(snapshot["studyId"],id);
+                    assert_eq!(snapshot["source"],"initial");
+                    assert_eq!(snapshot["revision"],1);
+                    let original:Value=sqlx::query_scalar("select source from study_manual_original_outcomes where study_id=$1 and owner_id='admin'")
+                        .bind(id).fetch_one(&pool).await.unwrap();
+                    assert_eq!(original["studyId"],id);
+                    assert_eq!(original["provenance"],best["provenance"]);
+                    assert_eq!(original["analytics"],best["analytics"]);
+                    assert_eq!(snapshot["sourceIdentity"],original["studyIdentity"]);
+                    assert_eq!(snapshot["originalSnapshotHash"],best["provenance"]["snapshotHash"]);
+                    for key in ["tpPct","slPct","observationCutoff"] {assert_eq!(snapshot[key],original[key]);}
+                    let cell=matrix.iter().find(|c|c["tpPct"]==original["tpPct"] && c["slPct"]==original["slPct"]).unwrap();
+                    let data=client.get(format!("{url}/{id}/actual?timeZone=UTC")).header("x-api-key","fixture")
+                        .send().await.unwrap().error_for_status().unwrap().json::<Value>().await.unwrap();
+                    assert_eq!(data["studyId"],id);
+                    let report=&data["originalReport"];
+                    assert_eq!(report["researchPeriodEndUnix"],saved.spec["toUnix"],"{algorithm}: {}",data["originalReportUnavailableReason"]);
+                    let days=report["display"]["daily"].as_array().unwrap();
+                    assert_eq!(days.len(),1);
+                    for key in ["closedCount","tpCount","slCount"] {
+                        assert_eq!(days[0][key],cell[key]);
+                        assert_eq!(snapshot[key],cell[key]);
+                    }
+                    let mean=&cell["riskExpectancy"];
+                    assert_eq!(&days[0]["meanR"],mean);
+                    assert_eq!(&report["originalEndpoint"]["decisionR"]["value"],mean);
+                    for key in ["meanR","decisionR","selectedObjectiveR"] {assert_eq!(&snapshot[key],mean);}
+                    let response=client.get(format!("{url}/{id}/presentation.png?revision=1")).header("x-api-key","fixture")
+                        .send().await.unwrap().error_for_status().unwrap();
+                    assert_eq!(response.headers()["content-type"],"image/png");
+                    let png=response.bytes().await.unwrap();
+                    assert!(png.starts_with(b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR"));
+                    assert_eq!(&png[16..24],&[0,0,3,132,0,0,1,64]);
+                    assert!(png.ends_with(b"IEND\xaeB`\x82"));
+                    let digest=format!("{:x}",Sha256::digest(&png));
+                    assert_eq!(snapshot["pngSha256"],digest);
+                    eprintln!("{algorithm} study={id} queued -> completed {side} {frames:?} baseline={baseline} winning shift={shift} TP/SL={}/{} mean={mean} cutoff={} png={} sha256={digest}",
+                        cell["tpPct"],cell["slPct"],snapshot["observationCutoff"],png.len());
+                    assert!(png_hashes.insert(digest));
                 }
                 assert_eq!(sqlx::query_scalar::<_,i64>("select count(*) from optimization_studies").fetch_one(&pool).await.unwrap(),3);
             }
