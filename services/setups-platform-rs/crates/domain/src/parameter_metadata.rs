@@ -3,6 +3,7 @@ use crate::{
     AlgorithmParams, SPIKE_ALGORITHM_ID, SPIKE_ALGORITHM_VERSION, SPIKE_DROP_ALGORITHM_ID,
     SPIKE_DROP_ALGORITHM_VERSION,
     resistance::{RESISTANCE_SHORT_ALGORITHM_ID, RESISTANCE_SHORT_ALGORITHM_VERSION},
+    triangles::{TRIANGLES_IDENTITY, TrianglesParams, triangles_fields},
 };
 use serde_json::{Value, json};
 
@@ -113,6 +114,62 @@ pub fn algorithm_registration(id: &str) -> Option<&'static AlgorithmRegistration
     ALGORITHMS.iter().find(|entry| entry.identity.algorithm_id == id)
 }
 
+/// Internal wire schema only. Decoding applies the module's serde validation,
+/// not scenario admission or the additional legacy numeric execution checks.
+pub struct AlgorithmDescription {
+    pub identity: AlgorithmIdentity,
+    pub fields: fn() -> Value,
+    parameters: ParameterSchema,
+}
+
+enum ParameterSchema {
+    Numeric(NumericParameters),
+    Resistance,
+    Triangles,
+}
+
+impl AlgorithmDescription {
+    pub fn defaults(&self) -> Value {
+        match &self.parameters {
+            ParameterSchema::Numeric(module) => json!((module.defaults)()),
+            ParameterSchema::Resistance => json!(crate::ResistanceShortParams::default()),
+            ParameterSchema::Triangles => json!(TrianglesParams::default()),
+        }
+    }
+
+    pub fn decode(&self, value: Value) -> serde_json::Result<Value> {
+        match &self.parameters {
+            ParameterSchema::Numeric(module) => serde_json::to_value((module.decode)(value)?),
+            ParameterSchema::Resistance => serde_json::to_value(serde_json::from_value::<crate::ResistanceShortParams>(value)?),
+            ParameterSchema::Triangles => serde_json::to_value(serde_json::from_value::<TrianglesParams>(value)?),
+        }
+    }
+}
+
+pub fn algorithm_description(id: &str, version: &str) -> Option<AlgorithmDescription> {
+    if (id, version) == (TRIANGLES_IDENTITY.algorithm_id, TRIANGLES_IDENTITY.version) {
+        return Some(AlgorithmDescription {
+            identity: TRIANGLES_IDENTITY,
+            fields: triangles_fields,
+            parameters: ParameterSchema::Triangles,
+        });
+    }
+    let entry = algorithm_registration(id).filter(|entry| entry.identity.version == version)?;
+    if entry.identity == RESISTANCE_SHORT_IDENTITY {
+        return Some(AlgorithmDescription {
+            identity: entry.identity,
+            fields: crate::resistance_short_fields,
+            parameters: ParameterSchema::Resistance,
+        });
+    }
+    let numeric = entry.numeric?;
+    Some(AlgorithmDescription {
+        identity: entry.identity,
+        fields: numeric.fields,
+        parameters: ParameterSchema::Numeric(numeric),
+    })
+}
+
 pub fn algorithm_fields(id: &str) -> Option<Value> {
     Some((numeric_parameters(id)?.fields)())
 }
@@ -145,6 +202,42 @@ mod tests {
     use super::*;
     use crate::{SpikeDropParams, SpikeParams};
     use std::collections::BTreeSet;
+
+    #[test]
+    fn triangle_description_is_versioned_and_not_executable() {
+        let id = TRIANGLES_IDENTITY.algorithm_id;
+        let schema = algorithm_description(id, "1").unwrap();
+        assert_eq!(schema.identity, TRIANGLES_IDENTITY);
+        assert!(algorithm_description(id, "1.0.0").is_none());
+        assert!(algorithm_description("unknown", "1").is_none());
+        assert!(algorithm_registration(id).is_none());
+        assert!(numeric_parameters(id).is_none());
+        assert!(algorithm_fields(id).is_none());
+        let defaults = schema.defaults();
+        assert_eq!(defaults, json!(TrianglesParams::default()));
+        assert_eq!(schema.decode(json!({})).unwrap(), defaults);
+        assert_eq!(defaults["signalMode"], "recognition");
+        let fields = (schema.fields)();
+        let fields = fields.as_array().unwrap();
+        assert_eq!(fields.len(), 40);
+        assert_eq!(fields.iter().map(|f| f["key"].as_str().unwrap()).collect::<BTreeSet<_>>(),
+            defaults.as_object().unwrap().keys().map(String::as_str).collect());
+        let params = schema.decode(json!({"signalMode":"retest","timeframes":["2h","1m"],"touchAtr":0.125})).unwrap();
+        assert_eq!(params["signalMode"], "retest");
+        assert_eq!(params["timeframes"], json!(["2h","1m"]));
+        assert_eq!(params["touchAtr"], json!(0.125));
+        for invalid in [json!({"signalMode":"late"}), json!({"timeframes":["1m","1m"]}),
+            json!({"triangleStyle":{}}), json!({"minBars":200,"maxBars":100})] {
+            assert!(schema.decode(invalid).is_err());
+        }
+        for entry in ALGORITHMS {
+            let identity = entry.identity;
+            let old = algorithm_description(identity.algorithm_id, identity.version).unwrap();
+            assert_eq!(old.identity, identity);
+            assert_eq!(old.decode(old.defaults()).unwrap(), old.defaults());
+            assert!(algorithm_description(identity.algorithm_id, "unknown").is_none());
+        }
+    }
 
     #[test]
     fn registrations_preserve_live_paths_and_numeric_identity() {

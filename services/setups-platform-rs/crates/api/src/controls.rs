@@ -1497,6 +1497,23 @@ mod tests {
     }
 
     #[test]
+    fn triangle_description_does_not_admit_api_operations() {
+        let identity = setups_domain::triangles::TRIANGLES_IDENTITY;
+        let id = identity.algorithm_id;
+        assert!(parameter_metadata::algorithm_description(id, identity.version).is_some());
+        assert!(!algorithm_ids().any(|entry| entry == id));
+        assert!(algorithm_registration(id).is_none());
+        assert!(algorithm_version(id).is_none());
+        assert!(replay_adapter(id).is_none());
+        assert!(manual_study_format(id).is_none());
+        assert!(manual_numeric_module(id).is_none());
+        assert!(manual_executor(id).is_none());
+        assert!(continuous_adapter(id).is_none());
+        assert!(actual_refresh_supported(id).is_none());
+        assert_eq!(catalog_live_support(id), json!({"fixed":false,"adaptive":false}));
+    }
+
+    #[test]
     fn catalog_and_replay_use_domain_identities_in_existing_order() {
         let expected = [SPIKE_IDENTITY, SPIKE_DROP_IDENTITY, RESISTANCE_SHORT_IDENTITY];
         assert!(algorithm_ids().eq(expected.map(|identity| identity.algorithm_id)));

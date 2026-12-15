@@ -164,6 +164,17 @@ mod replay_factory_tests {
     use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 
     #[test]
+    fn triangle_description_has_no_replay_factory_or_live_path() {
+        use setups_domain::{parameter_metadata, triangles::TRIANGLES_IDENTITY};
+        let id = TRIANGLES_IDENTITY.algorithm_id;
+        assert!(parameter_metadata::algorithm_description(id, TRIANGLES_IDENTITY.version).is_some());
+        assert!(parameter_metadata::algorithm_registration(id).is_none());
+        assert!(NUMERIC_REPLAY_FACTORIES.iter().all(|(identity, _)| identity.algorithm_id != id));
+        assert!(NUMERIC_REPLAY_FACTORIES.iter().map(|(identity, _)| *identity)
+            .eq([SPIKE_IDENTITY, SPIKE_DROP_IDENTITY]));
+    }
+
+    #[test]
     fn legacy_replay_projection_keeps_setup_and_quality_fields() {
         for params in [AlgorithmParams::default(), AlgorithmParams::SpikeDrop(setups_domain::SpikeDropParams::default())] {
             let setup = SpikeSetup {
