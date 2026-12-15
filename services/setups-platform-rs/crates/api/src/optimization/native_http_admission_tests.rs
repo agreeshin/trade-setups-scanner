@@ -243,6 +243,35 @@ async fn triangle_catalog_pg_manual_and_drafts() {
         assert!(crate::controls::replay_adapter("triangles").is_none());
         assert!(crate::controls::actual_refresh_supported("triangles").is_none());
         assert_eq!(send(GET, "/v1/algorithms", Value::Null, StatusCode::OK).await, default);
+
+        let history = "/v1/optimization-studies";
+        let mut records = Vec::new();
+        for (id, direction) in [
+            (SPIKE_ALGORITHM_ID,"short"), ("triangles_bullish","long"), ("triangles","short"),
+            (SPIKE_DROP_ALGORITHM_ID,"long"), ("triangles_bearish","short"),
+            (RESISTANCE_SHORT_ALGORITHM_ID,"short"), ("triangles","long"), ("triangles_bullish","long"),
+        ] {
+            let version = manual_algorithm_version(id).unwrap_or("1");
+            let spec = json!({"algorithmId":id,"algorithmVersion":version,"direction":direction});
+            let study: i64 = sqlx::query_scalar("insert into optimization_studies (algorithm_id,status,spec,progress) values ($1,'completed',$2,'{}') returning id")
+                .bind(id).bind(&spec).fetch_one(&pool).await.unwrap();
+            records.push((study,spec));
+        }
+        records.reverse();
+        for filter in [None, Some("triangles"), Some("triangles_bullish"), Some("triangles_bearish"),
+            Some(SPIKE_ALGORITHM_ID), Some(SPIKE_DROP_ALGORITHM_ID), Some(RESISTANCE_SHORT_ALGORITHM_ID)] {
+            let expected: Vec<_> = records.iter().filter(|(_,spec)| filter.is_none_or(|id| spec["algorithmId"] == id)).collect();
+            for (limit,offset) in [(20,0),(1,1)] {
+                let mut path = format!("{history}?limit={limit}&offset={offset}");
+                if let Some(id) = filter { path.push_str(&format!("&algorithmId={id}")); }
+                let page = send(GET,&path,Value::Null,StatusCode::OK).await;
+                assert_eq!(page["total"],expected.len(),"{path}");
+                let actual: Vec<_> = page["studies"].as_array().unwrap().iter()
+                    .map(|row| (row["id"].as_i64().unwrap(),row["spec"].clone())).collect();
+                assert_eq!(actual,expected.iter().copied().skip(offset).take(limit).cloned().collect::<Vec<_>>(),"{path}");
+            }
+        }
+        assert_eq!(send(GET,&format!("{history}?algorithmId=unknown"),Value::Null,StatusCode::BAD_REQUEST).await["error"],"invalid_query");
     }).catch_unwind().await;
     server.abort();
     let _ = server.await;
