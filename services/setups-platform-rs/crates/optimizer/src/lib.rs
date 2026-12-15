@@ -26,7 +26,7 @@ pub use continuous::*;
 pub use evaluation::{canonical_candidate_key, evaluate_candidate, score_matrix, snapshot_bytes};
 pub use evaluation::manual_forecast_observation_cutoff;
 pub use evaluation::{DetectorEvent, InputStats, PrepareDetector, PreparedDetector};
-pub use evaluation::triangles::{TrianglePrefix, evaluate_triangle_candidate, search_triangles};
+pub use evaluation::triangles::{TrianglePrefix, evaluate_triangle_candidate, search_triangles, search_triangles_resumable};
 mod trend;
 pub use trend::score_period_mean;
 pub use input_codec::{
@@ -34,6 +34,8 @@ pub use input_codec::{
 };
 pub use search::run_study;
 pub use search::canonical_triangle_candidate_key;
+#[cfg(feature = "replay-test-support")]
+pub use search::triangle_checkpoint_frontier;
 pub use search::run_study_with_original_minutes;
 pub use search::{search_continuous_resumable, search_continuous_budgeted, search_continuous_packets};
 pub use search::{search_manual_resumable, search_manual_budgeted, export_manual_checkpoint_partial};

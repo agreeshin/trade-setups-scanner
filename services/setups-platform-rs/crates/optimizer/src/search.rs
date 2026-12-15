@@ -696,7 +696,7 @@ pub(crate) fn run_study_mode(
     }
 }
 
-type CheckpointCallback<'a> =
+pub(crate) type CheckpointCallback<'a> =
     dyn FnMut(&ContinuousCheckpointInfo, &[u8]) -> Result<CheckpointAction, StudyError> + 'a;
 type PacketAdmission<'a> = dyn Fn(usize, usize, Instant) -> Option<(usize, Box<dyn Send>)> + 'a;
 struct ResumeHooks<'a> {
@@ -920,16 +920,19 @@ fn search_manual_with_detector(
 }
 
 pub(crate) fn run_triangles(
-    spec: &StudyRequest, input: &StudyInput, limits: &StudyLimits, cancel: &CancelToken,
+    spec: &StudyRequest, input: &StudyInput, limits: &StudyLimits, control: ManualSearchControl<'_>,
+    checkpoint: Option<&mut CheckpointCallback<'_>>,
     progress: impl FnMut(StudyUpdate), start: Instant, evaluate: &crate::evaluation::triangles::ExactGroup<'_>,
-) -> Result<StudyOutcome, StudyError> {
+) -> Result<ManualSearchExit, StudyError> {
+    let cancel = control.cancel;
+    let resume = checkpoint.map(|checkpoint| ResumeHooks { packet: None, pair: None, control: control.into(), checkpoint });
     match run_engine(spec,input,limits,cancel,progress,EngineMode {
-        continuous: None, resume: None, manual_minutes: None,
+        continuous: None, resume, manual_minutes: None,
         prepare_detector: Evaluator::Triangles(start,evaluate), parameters: SearchParameters::Triangles,
         #[cfg(test)] manual_capture_observer: None,
     })? {
-        ContinuousSearchExit::Completed(outcome) => Ok(outcome),
-        ContinuousSearchExit::Suspended(_) => Err(StudyError::Execution("unexpected triangle suspension".into())),
+        ContinuousSearchExit::Completed(outcome) => Ok(ManualSearchExit::Completed { outcome, original_archive: None }),
+        ContinuousSearchExit::Suspended(info) => Ok(ManualSearchExit::Suspended(info)),
     }
 }
 
@@ -948,7 +951,7 @@ fn run_engine(
         #[cfg(feature = "replay-test-support")]
         (Some(context), SearchParameters::Fixture) => crate::continuous::fixture::validate_search(spec, context, input)?,
         (None, SearchParameters::Triangles) if matches!(prepare_detector, Evaluator::Triangles(..))
-            && mode.resume.is_none() && mode.manual_minutes.is_none() => (),
+            && mode.manual_minutes.is_none() => (),
         (_, SearchParameters::Triangles) => return Err(invalid("triangle search execution unavailable")),
         (Some(context), SearchParameters::Numeric(_)) => validate_continuous_request(spec, context)?,
         (None, SearchParameters::Numeric(Some(module))) => { module.required_input_bounds(spec)?; }
@@ -1056,7 +1059,7 @@ fn run_engine(
             state.detector_passes,
         ),
         None => (
-            Search::with_rng(spec, mode.resume.is_some(), parameters)?,
+            Search::with_rng(spec, mode.resume.is_some() || matches!(parameters, SearchParameters::Triangles), parameters)?,
             StudyProgress {
                 phase: StudyPhase::Initial,
                 evaluated_candidates: 0,
@@ -1610,7 +1613,7 @@ fn encode_engine_checkpoint(
     let identity = manual.ok_or_else(|| checkpoint_error("missing manual identity"))?;
     let checkpoint = ManualCheckpoint {
         version: crate::checkpoint::MANUAL_FORMAT_VERSION,
-        kind: "manual".into(),
+        kind: manual_kind(parameters).into(),
         state: checkpoint_state(search, spec, parameters, identity, OPTIMIZER_VERSION, limits, info,
             best, baseline, baseline_infeasible, submitted, elapsed, detector_passes)?,
         original_archive: minutes.map(|minutes| ManualArchiveRef {
@@ -1708,6 +1711,21 @@ fn decode_checkpoint(
     Ok(state)
 }
 
+fn manual_kind(parameters: SearchParameters<'_>) -> &'static str {
+    if matches!(parameters, SearchParameters::Triangles) { "manual/triangles@1/exact-v2" } else { "manual" }
+}
+
+#[cfg(feature = "replay-test-support")]
+pub fn triangle_checkpoint_frontier(bytes: &[u8]) -> Result<[u8;32], StudyError> {
+    use sha2::{Digest,Sha256};
+    let checkpoint: ManualCheckpoint<Search, Option<ManualOriginalArchive>> =
+        ciborium::de::from_reader(bytes).map_err(checkpoint_error)?;
+    // Includes ordered trial coordinates, pending proposals, seen keys and RNG cursor.
+    let mut hash = Sha256::new();
+    ciborium::ser::into_writer(&checkpoint.state.search,&mut hash).map_err(checkpoint_error)?;
+    Ok(hash.finalize().into())
+}
+
 fn decode_manual_checkpoint(bytes: &[u8], spec: &StudyRequest,
     identity: ManualCheckpointIdentity<'_>, limits: &StudyLimits, max_bytes: usize,
     parameters: SearchParameters<'_>,
@@ -1721,12 +1739,12 @@ fn decode_manual_checkpoint(bytes: &[u8], spec: &StudyRequest,
         ciborium::de::from_reader(&mut reader).map_err(checkpoint_error)?;
     if reader.position() != bytes.len() as u64
         || checkpoint.version != crate::checkpoint::MANUAL_FORMAT_VERSION
-        || checkpoint.kind != "manual"
+        || checkpoint.kind != manual_kind(parameters)
     {
         return Err(checkpoint_error("incompatible manual envelope/version/trailing bytes"));
     }
     validate_checkpoint(&checkpoint.state, spec, identity, OPTIMIZER_VERSION, limits, parameters)?;
-    validate_manual_checkpoint(&checkpoint, spec, identity, limits)?;
+    validate_manual_checkpoint(&checkpoint, spec, identity, limits, matches!(parameters, SearchParameters::Triangles))?;
     Ok(checkpoint)
 }
 
@@ -1770,16 +1788,16 @@ pub fn export_registered_manual_partial(
 }
 
 fn validate_manual_checkpoint(checkpoint: &ManualCheckpoint<Search, Option<ManualOriginalArchive>>,
-    spec: &StudyRequest, identity: ManualCheckpointIdentity<'_>, limits: &StudyLimits,
+    spec: &StudyRequest, identity: ManualCheckpointIdentity<'_>, limits: &StudyLimits, triangles: bool,
 ) -> Result<(), StudyError> {
     let state = &checkpoint.state;
-    if state.baseline_infeasible
+    if (!triangles && state.baseline_infeasible)
         || state.progress.elapsed_seconds > Duration::from_nanos(state.elapsed_nanos).as_secs_f64()
         || identity.snapshot_hash.is_empty() || identity.snapshot_hash.len() > 256
         || identity.captured_at.is_empty() || identity.captured_at.len() > 64
         || identity.observation_cutoff % 60 != 0
         || identity.observation_cutoff > crate::validation::input_bounds_with_warmup(spec, 0)?.candles_to_unix
-        || state.best.is_some() != checkpoint.original_archive.is_some()
+        || (!triangles && state.best.is_some()) != checkpoint.original_archive.is_some()
     {
         return Err(checkpoint_error("invalid manual budget/identity/incumbent-archive pair"));
     }
@@ -1832,6 +1850,7 @@ fn validate_manual_checkpoint(checkpoint: &ManualCheckpoint<Search, Option<Manua
                 || cell.closed_count > best.support.selected_setup_count
         })
     { return Err(checkpoint_error("manual incumbent differs from original candidate/maturity/matrix")); }
+    if triangles { return Ok(()); }
     let archive = checkpoint.original_archive.as_ref().unwrap();
     let minutes = &archive.minutes;
     let selected = if spec.forecast.is_some() {

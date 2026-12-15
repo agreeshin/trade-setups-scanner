@@ -21,6 +21,7 @@ enum Record {
         instruments: usize,
     },
     Source {
+        captured_at: String,
         instrument: CatalogInstrument,
         start: i64,
         token: TailReadToken,
@@ -99,7 +100,7 @@ impl ExactSnapshot {
         frames.write(
             writer,
             &Record::TrianglesExact1m {
-                version: 1,
+                version: 2,
                 request,
                 cutoff,
                 instruments: snapshots.len(),
@@ -132,9 +133,11 @@ impl ExactSnapshot {
                 s.rows.len(),
             )?)?;
             frames.charge(s.rows.capacity() * size_of::<(i64, ExactOhlcv)>())?;
+            frames.charge(s.captured_at.capacity())?;
             frames.write(
                 writer,
                 &Record::Source {
+                    captured_at: s.captured_at.clone(),
                     instrument: i.clone(),
                     start: s.canonical_start,
                     token: s.token.clone(),
@@ -168,7 +171,7 @@ impl ExactSnapshot {
         };
         let mut frames = Frames::new(&limits)?;
         let Record::TrianglesExact1m {
-            version: 1,
+            version: 2,
             request,
             cutoff,
             instruments,
@@ -186,6 +189,7 @@ impl ExactSnapshot {
         let mut catalog = frames.reserve::<CatalogInstrument>(instruments)?;
         for identity in &spec.instruments {
             let Record::Source {
+                captured_at,
                 instrument: i,
                 start,
                 token,
@@ -194,7 +198,8 @@ impl ExactSnapshot {
             else {
                 return Err(invalid());
             };
-            if i.exchange != identity.exchange
+            if captured_at.len()>64 || chrono::DateTime::parse_from_rfc3339(&captured_at).is_err()
+                || i.exchange != identity.exchange
                 || i.category != identity.category
                 || i.symbol != identity.symbol
                 || catalog.iter().any(|old| old.id == i.id)
@@ -202,6 +207,7 @@ impl ExactSnapshot {
                 return Err(invalid());
             }
             frames.charge(source(&i, start, cutoff, &token, rows)?)?;
+            frames.charge(captured_at.capacity())?;
             let mut data = frames.reserve(rows)?;
             let mut previous = None;
             for _ in 0..rows {
@@ -213,6 +219,7 @@ impl ExactSnapshot {
                 previous = Some(at);
             }
             snapshots.push(Self {
+                captured_at,
                 instrument_id: i.id,
                 canonical_start: start,
                 cutoff,

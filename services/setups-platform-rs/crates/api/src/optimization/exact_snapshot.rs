@@ -9,6 +9,7 @@ mod codec;
 
 /// A guarded prefix for one resolved instrument. Only real minutes are retained.
 pub(crate) struct ExactSnapshot {
+    captured_at: String,
     pub instrument_id: i64,
     pub canonical_start: i64,
     pub cutoff: i64,
@@ -19,6 +20,7 @@ pub(crate) struct ExactSnapshot {
 impl ExactSnapshot {
     pub fn retained_bytes(&self) -> usize {
         size_of::<Self>()
+            + self.captured_at.capacity()
             + self.token.epoch.capacity()
             + self.token.revision.capacity()
             + self.rows.capacity() * size_of::<(i64, ExactOhlcv)>()
@@ -58,6 +60,15 @@ impl ExactSnapshot {
         )
     }
 
+    pub fn search_triangles_resumable(
+        snapshots: &[Self], catalog: &InstrumentsResponse, spec: &setups_optimizer::StudyRequest,
+        limits: &setups_optimizer::StudyLimits, control: setups_optimizer::ManualSearchControl<'_>,
+        progress: impl FnMut(setups_optimizer::StudyUpdate),
+        checkpoint: impl FnMut(&setups_optimizer::ManualCheckpointInfo, &[u8]) -> Result<setups_optimizer::CheckpointAction, setups_optimizer::StudyError>,
+    ) -> Result<Option<setups_optimizer::ManualSearchExit>, setups_optimizer::StudyError> {
+        setups_optimizer::search_triangles_resumable(spec, Self::catalog_rows(catalog), Self::prefixes(snapshots), limits, control, progress, checkpoint)
+    }
+
     fn catalog_rows(
         catalog: &InstrumentsResponse,
     ) -> impl Iterator<Item = (i64, &str, &str, &str)> {
@@ -77,6 +88,9 @@ impl ExactSnapshot {
         Item = TrianglePrefix<impl Iterator<Item = (i64, Option<ExactOhlcv>)> + Clone + Sync + '_>,
     > {
         snapshots.iter().map(|s| TrianglePrefix {
+            captured_at: s.captured_at.clone(),
+            epoch: s.token.epoch.clone(),
+            revision: s.token.revision.clone(),
             instrument_id: s.instrument_id,
             canonical_start: s.canonical_start,
             cutoff: s.cutoff,
@@ -128,6 +142,7 @@ pub(crate) async fn acquire(
         ));
     }
     let mut snapshot = ExactSnapshot {
+        captured_at: chrono::Utc::now().to_rfc3339(),
         instrument_id,
         canonical_start: origin,
         cutoff,
@@ -276,6 +291,7 @@ mod evaluation_tests {
             .collect();
         (
             ExactSnapshot {
+                captured_at: "2026-12-15T00:00:00Z".into(),
                 instrument_id: 42,
                 canonical_start: 0,
                 cutoff: 960,
@@ -420,10 +436,8 @@ mod evaluation_tests {
         }
         let mut after = run(&restored, &offline);
         assert!(before.best.as_ref().unwrap().score > 0.);
-        // The existing search reports the time of this run, not the guard timestamp.
+        // Only elapsed compute time changes on replay.
         after.progress.elapsed_seconds = before.progress.elapsed_seconds;
-        after.best.as_mut().unwrap().provenance.captured_at =
-            before.best.as_ref().unwrap().provenance.captured_at.clone();
         assert_eq!(after, before);
         assert_eq!(
             ExactSnapshot::write_frozen(&restored, &offline, &spec, &mut std::io::sink(), &limits)
@@ -512,6 +526,78 @@ mod evaluation_tests {
         }
         bytes.push(0);
         reject(&bytes, &spec);
+    }
+
+    #[test]
+    fn triangle_resume_frozen_joint_search() {
+        use setups_optimizer::{ManualSearchControl,ManualSearchExit,CheckpointAction,FrozenInputCodecLimits,ManualCheckpointInfo};
+        use std::time::Duration;
+        let (mut a,mut spec)=fixture();
+        let (mut b,_)=fixture();
+        b.instrument_id=43;
+        b.captured_at="2026-12-15T00:01:00Z".into();
+        a.rows.reserve(500);
+        let snapshots=[b,a];
+        let mut second=spec.instruments[0].clone();
+        second.symbol="DEF".into();
+        spec.instruments.push(second);
+        spec.max_trials=12;
+        spec.max_seconds=60;
+        spec.min_closed_per_cell=2;
+        spec.algorithm_search=serde_json::from_value(json!({"signalMode":["recognition","breakout","retest"],"timeframes":[["2m","1m"],["1m","2m"]]})).unwrap();
+        spec.analytics_search=serde_json::from_value(json!({"timeShiftMinutes":[0,1]})).unwrap();
+        let codec=FrozenInputCodecLimits{max_encoded_bytes:65536,max_decoded_bytes:131072,max_records:64,max_record_bytes:1024};
+        let mut bytes=Vec::new();
+        let digest=ExactSnapshot::write_frozen(&snapshots,&catalog(),&spec,&mut bytes,&codec).unwrap();
+        let limits=StudyLimits{batch_size:2,..Default::default()};
+        let cancel=CancelToken::new();
+        let pause=CancelToken::new();
+        let mut uninterrupted=ExactSnapshot::search_triangles(&snapshots,&catalog(),&spec,&limits,&cancel,|_|{}).unwrap().unwrap();
+        let mut saved=Vec::new();
+        let mut commits=Vec::new();
+        let control=|| ManualSearchControl{cancel:&cancel,pause:&pause,remaining_budget:Duration::from_secs(40),resume_checkpoint:None,max_checkpoint_bytes:1<<20};
+        let record=|info:&ManualCheckpointInfo,data:&[u8]| (info.sequence,info.progress.evaluated_candidates,info.progress.best_score,setups_optimizer::triangle_checkpoint_frontier(data).unwrap());
+        let first=ExactSnapshot::search_triangles_resumable(&snapshots,&catalog(),&spec,&limits,control(),|_|{},|info,data| {
+            commits.push(record(info,data));
+            if info.sequence==1 {saved=data.to_vec(); Ok(CheckpointAction::Suspend)} else {Ok(CheckpointAction::Continue)}
+        }).unwrap().unwrap();
+        let ManualSearchExit::Suspended(info)=first else {panic!("missing suspension")};
+        assert_eq!(info.progress.evaluated_candidates,2);
+        assert!(info.progress.best_score.is_some());
+        let (mut restored,cat)=ExactSnapshot::read_frozen(&mut bytes.as_slice(),&spec,&digest,&codec).unwrap();
+        assert_ne!(restored[0].rows.capacity(),snapshots[1].rows.capacity());
+        let resumed=ExactSnapshot::search_triangles_resumable(&restored,&cat,&spec,&limits,ManualSearchControl{remaining_budget:Duration::from_secs(60),resume_checkpoint:Some(&saved),..control()},|_|{},|info,data| {
+            commits.push(record(info,data)); Ok(CheckpointAction::Continue)
+        }).unwrap().unwrap();
+        let ManualSearchExit::Completed{outcome,original_archive:None}=resumed else {panic!("missing completion")};
+        assert!(outcome.progress.elapsed_seconds>=20.);
+        assert_eq!(outcome.best.as_ref().unwrap().provenance.captured_at,snapshots[0].captured_at);
+        uninterrupted.progress.elapsed_seconds=outcome.progress.elapsed_seconds;
+        assert_eq!(outcome,uninterrupted);
+        let mut reference=Vec::new();
+        ExactSnapshot::search_triangles_resumable(&snapshots,&catalog(),&spec,&limits,control(),|_|{},|info,data| {
+            reference.push(record(info,data)); Ok(CheckpointAction::Continue)
+        }).unwrap();
+        assert_eq!(commits,reference);
+        assert_eq!(outcome.progress.evaluated_candidates,12);
+        assert_eq!(commits.len(),7);
+        let reject=|rows:&[ExactSnapshot],s:&StudyRequest,l:&StudyLimits,data:&[u8]| {
+            let result=ExactSnapshot::search_triangles_resumable(rows,&cat,s,l,ManualSearchControl{cancel:&cancel,pause:&pause,remaining_budget:Duration::from_secs(60),resume_checkpoint:Some(data),max_checkpoint_bytes:1<<20},|_|panic!("invalid checkpoint entered search"),|_,_|panic!());
+            assert!(result.is_err());
+        };
+        reject(&restored,&spec,&limits,&saved[..saved.len()-1]);
+        reject(&restored,&spec,&StudyLimits{batch_size:1,..limits.clone()},&saved);
+        let mut changed=spec.clone();changed.seed+=1;
+        reject(&restored,&changed,&limits,&saved);
+        for s in &mut restored {s.cutoff+=60;}
+        reject(&restored,&spec,&limits,&saved);
+        for s in &mut restored {s.cutoff-=60;}
+        restored[0].rows.last_mut().unwrap().1.volume=Fixed::ZERO;
+        reject(&restored,&spec,&limits,&saved);
+        let failed=ExactSnapshot::search_triangles_resumable(&snapshots,&catalog(),&spec,&limits,control(),|_|{},|info,_| {
+            if info.sequence==1 {Err(StudyError::Execution("commit failed".into()))} else {Ok(CheckpointAction::Continue)}
+        });
+        assert_eq!(failed,Err(StudyError::Execution("commit failed".into())));
     }
 
     #[test]

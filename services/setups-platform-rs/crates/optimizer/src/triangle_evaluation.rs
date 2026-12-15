@@ -11,6 +11,9 @@ use std::collections::BTreeMap;
 
 /// A borrowed guarded prefix. Only the outcome window gets an analytics projection.
 pub struct TrianglePrefix<I> {
+    pub captured_at: String,
+    pub epoch: String,
+    pub revision: String,
     pub instrument_id: i64,
     pub canonical_start: i64,
     pub cutoff: i64,
@@ -80,8 +83,35 @@ pub fn search_triangles<'a, I: Iterator<Item = (i64, Option<ExactOhlcv>)> + Clon
     cancel: &CancelToken,
     progress: impl FnMut(StudyUpdate),
 ) -> Result<Option<StudyOutcome>, StudyError> {
+    let pause = CancelToken::new();
+    let control = ManualSearchControl { cancel, pause: &pause, remaining_budget: std::time::Duration::from_secs(spec.max_seconds), resume_checkpoint: None, max_checkpoint_bytes: 0 };
+    match search_inner(spec,catalog,prefixes,limits,control,progress,None)? {
+        Some(ManualSearchExit::Completed { outcome, .. }) => Ok(Some(outcome)),
+        Some(ManualSearchExit::Suspended(_)) => Err(StudyError::Execution("unexpected triangle suspension".into())),
+        None => Ok(None),
+    }
+}
+
+pub fn search_triangles_resumable<'a, I: Iterator<Item = (i64, Option<ExactOhlcv>)> + Clone + Sync>(
+    spec: &StudyRequest,
+    catalog: impl Iterator<Item = (i64, &'a str, &'a str, &'a str)>,
+    prefixes: impl ExactSizeIterator<Item = TrianglePrefix<I>>,
+    limits: &StudyLimits, control: ManualSearchControl<'_>, progress: impl FnMut(StudyUpdate),
+    mut checkpoint: impl FnMut(&ManualCheckpointInfo,&[u8])->Result<CheckpointAction,StudyError>,
+) -> Result<Option<ManualSearchExit>, StudyError> {
+    search_inner(spec,catalog,prefixes,limits,control,progress,Some(&mut checkpoint))
+}
+
+fn search_inner<'a, I: Iterator<Item = (i64, Option<ExactOhlcv>)> + Clone + Sync>(
+    spec: &StudyRequest,
+    catalog: impl Iterator<Item = (i64, &'a str, &'a str, &'a str)>,
+    prefixes: impl ExactSizeIterator<Item = TrianglePrefix<I>>,
+    limits: &StudyLimits, manual: ManualSearchControl<'_>, progress: impl FnMut(StudyUpdate),
+    checkpoint: Option<&mut crate::search::CheckpointCallback<'_>>,
+) -> Result<Option<ManualSearchExit>, StudyError> {
     let start = Instant::now();
     validation::validate_study_coordinates(spec, false)?;
+    if manual.remaining_budget > std::time::Duration::from_secs(spec.max_seconds) {return Err(invalid("invalid remaining budget"));}
     for (key, values) in &spec.analytics_search {
         if values.is_empty() || values.len() > 4096 {
             return Err(invalid("invalid analytics domain size"));
@@ -92,8 +122,8 @@ pub fn search_triangles<'a, I: Iterator<Item = (i64, Option<ExactOhlcv>)> + Clon
     }
     let passes = std::sync::atomic::AtomicUsize::new(0);
     let control = Control {
-        cancel,
-        deadline: start + std::time::Duration::from_secs(spec.max_seconds),
+        cancel:manual.cancel,
+        deadline: start + manual.remaining_budget,
         detector_passes: &passes,
     };
     with_input(
@@ -109,7 +139,8 @@ pub fn search_triangles<'a, I: Iterator<Item = (i64, Option<ExactOhlcv>)> + Clon
                 spec,
                 input,
                 &available,
-                cancel,
+                manual,
+                checkpoint,
                 progress,
                 start,
                 &|group, limits, control| evaluate(spec, input, bindings, group, limits, control),
@@ -189,7 +220,8 @@ fn with_input<'a, I: Iterator<Item = (i64, Option<ExactOhlcv>)> + Clone, R>(
     }
     use sha2::{Digest, Sha256};
     let mut hash = Sha256::new();
-    let captured_at = chrono::Utc::now().to_rfc3339();
+    hash.update(b"triangles@1/exact-v2");
+    let captured_at = by_id.values().map(|p|&p.captured_at).max().ok_or_else(mismatch)?.clone();
     let mut instruments = Vec::with_capacity(spec.instruments.len());
     for instrument in &spec.instruments {
         let prefix = bindings[&key(instrument)].ok_or_else(mismatch)?;
@@ -197,11 +229,16 @@ fn with_input<'a, I: Iterator<Item = (i64, Option<ExactOhlcv>)> + Clone, R>(
         let cutoff = prefix.cutoff;
         let end = cutoff.min(bounds.candles_to_unix);
         hash.update(prefix.instrument_id.to_le_bytes());
+        for field in [&prefix.captured_at,&prefix.epoch,&prefix.revision] {
+            hash.update((field.len() as u64).to_le_bytes());
+            hash.update(field.as_bytes());
+        }
+        hash.update(cutoff.to_le_bytes());
         hash.update(canonical_start.to_le_bytes());
         hash.update(end.to_le_bytes());
         let mut candles = Vec::new();
         let mut next = canonical_start;
-        for (at, row) in prefix.minutes.clone().take_while(|(at, _)| *at < end) {
+        for (at, row) in prefix.minutes.clone().take_while(|(at, _)| *at < cutoff) {
             if control.stopped() {
                 return Ok(None);
             }
@@ -211,13 +248,14 @@ fn with_input<'a, I: Iterator<Item = (i64, Option<ExactOhlcv>)> + Clone, R>(
                 ));
             }
             next += 60;
+            hash.update([u8::from(row.is_some())]);
             if let Some(bar) = row {
                 hash.update(at.to_le_bytes());
                 for v in [bar.open, bar.high, bar.low, bar.close, bar.volume] {
                     hash.update(v.units().to_le_bytes());
                 }
             }
-            if at < bounds.candles_from_unix {
+            if at < bounds.candles_from_unix || at >= end {
                 continue;
             }
             if let Some(row) = row {
@@ -244,7 +282,7 @@ fn with_input<'a, I: Iterator<Item = (i64, Option<ExactOhlcv>)> + Clone, R>(
                 });
             }
         }
-        if next < end {
+        if next < cutoff {
             return Err(StudyError::InvalidInput("incomplete exact minutes".into()));
         }
         working += candles.capacity() * size_of::<OhlcCandle>();
