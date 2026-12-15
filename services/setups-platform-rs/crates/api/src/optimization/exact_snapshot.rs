@@ -31,7 +31,68 @@ enum ReplaySource<'a> {
     Market(&'a str, &'a str, usize),
 }
 
+pub(crate) enum DirectionalPreflight {
+    Cached(setups_db::runs::PreflightCacheEntry),
+    NoUsableData,
+    Ready {
+        canonical_start: i64,
+        warmup_minutes: i64,
+        work_minutes: i64,
+        coverage: setups_mdclient::CoverageRangeDto,
+    },
+}
+
 impl ExactSnapshot {
+    /// Advisory only: neither a queue reservation nor a reusable source snapshot.
+    pub(crate) async fn directional_preflight(
+        pool: &sqlx::PgPool, identity: (&str, &str, setups_analytics::TradeDirection),
+        params: &serde_json::Value, instrument: &setups_optimizer::StudyInstrument,
+        opens: std::ops::Range<i64>, url: &str, key: &str, cancel: &CancellationToken,
+    ) -> Result<DirectionalPreflight, JobError> {
+        let (from, to) = (opens.start, opens.end);
+        if from < 0 || from >= to || from % 60 != 0 || to % 60 != 0
+            || to > chrono::Utc::now().timestamp() || (to-from)/60 > i32::MAX as i64
+            || [&instrument.exchange, &instrument.category, &instrument.symbol].iter().any(|v| v.trim().is_empty())
+        { return Err(JobError::new("invalid_request", "Invalid replay range or instrument")); }
+        Self::directional_params(identity, params)
+            .map_err(|_| JobError::new("invalid_request", "Invalid directional replay parameters"))?;
+        let cache_key = setups_db::module_replay_cache_key((identity.0, identity.1),
+            (&instrument.exchange, &instrument.category, &instrument.symbol), (from, to), params.clone());
+        if let Some(hit) = setups_db::runs::preflight_cache_metadata(pool, &[cache_key]).await
+            .map_err(|_| JobError::new("cache_unavailable", "Cannot read replay metadata"))?.pop()
+        { return Ok(DirectionalPreflight::Cached(hit)); }
+
+        let reader = Reader {
+            client: reqwest::Client::builder().timeout(std::time::Duration::from_secs(15)).build()
+                .map_err(|_| JobError::new("market_data_unavailable", "Cannot initialize market client"))?,
+            url: url.trim_end_matches('/'), key, cancel,
+            budget: SnapshotBudget { limit: 32 << 20, setting: "preflight_metadata_bytes" },
+        };
+        let (catalog, _) = resolved_catalog(&reader, std::slice::from_ref(instrument)).await?;
+        let id = catalog.instruments[0].id;
+        if !(1..=i64::from(i32::MAX)).contains(&id) { return Err(invalid()); }
+        let (origin, capture) = reader.guard(id, to, None, CONTROL_BYTES).await?;
+        if origin >= to { return Ok(DirectionalPreflight::NoUsableData); }
+        let start = origin.min(from);
+        let work_minutes = setups_db::runs::resistance::work_minutes(origin, to);
+        if work_minutes > i32::MAX as i64 { return Err(invalid()); }
+        let client = setups_mdclient::MarketDataClient::new(reader.url, key);
+        let coverage = tokio::select! {
+            _ = cancel.cancelled() => return Err(super::cancelled()),
+            result = client.coverage_range(id, start, to, from, 0, 50) =>
+                result.map_err(|_| JobError::new("market_data_unavailable", "Cannot read replay coverage"))?,
+        };
+        let (confirmed, _) = reader.guard(id, to, Some(capture), CONTROL_BYTES).await?;
+        if confirmed != origin { return Err(JobError::new("source_changed_or_unproven", "Canonical origin changed")); }
+        if !crate::replay::validate_coverage(&coverage, id, start, to, from)
+            || coverage.gaps.iter().any(|gap| gap.from_unix <= origin && origin < gap.to_unix)
+            || (origin > from && !coverage.gaps.first().is_some_and(|gap| gap.from_unix == from && gap.to_unix == origin))
+        { return Err(JobError::new("invalid_coverage_response", "Inconsistent replay coverage")); }
+        if coverage.signal_present_minutes == 0 { return Ok(DirectionalPreflight::NoUsableData); }
+        Ok(DirectionalPreflight::Ready { canonical_start: origin, warmup_minutes: (from-origin).max(0)/60,
+            work_minutes, coverage })
+    }
+
     /// One claimed manual miss. Capture the cache generation before any source I/O.
     pub(crate) async fn acquire_and_execute_triangle_replay(
         pool: &sqlx::PgPool, owner: &str, run: &setups_db::ReplayRun, url: &str, key: &str,
@@ -448,15 +509,28 @@ async fn acquire_instruments(
         client: reqwest::Client::new(), url: url.trim_end_matches('/'), key,
         budget: SnapshotBudget { limit, setting: "max_snapshot_bytes" }, cancel,
     };
+    let (catalog, mut retained) = resolved_catalog(&reader, instruments).await?;
+    let mut snapshots=Vec::with_capacity(instruments.len());
+    retained+=snapshots.capacity()*size_of::<ExactSnapshot>();
+    for row in &catalog.instruments {
+        let snapshot=acquire(row.id,cutoff,url,key,limit.saturating_sub(retained),cancel).await?;
+        retained+=snapshot.retained_bytes()-size_of::<ExactSnapshot>();
+        snapshots.push(snapshot);
+    }
+    Ok((snapshots,catalog))
+}
+
+async fn resolved_catalog(reader: &Reader<'_>, instruments: &[setups_optimizer::StudyInstrument])
+    -> Result<(InstrumentsResponse, usize), JobError> {
     let mut catalog: InstrumentsResponse = reader.fetch(
-        reader.client.get(format!("{}/v1/instruments", reader.url)).header("x-api-key", key),
+        reader.client.get(format!("{}/v1/instruments", reader.url)).header("x-api-key", reader.key),
         CONTROL_BYTES,
     ).await?;
     let mut retained = catalog.instruments.capacity() * size_of::<setups_mdclient::CatalogInstrument>();
     for row in &catalog.instruments {
         retained += row.exchange.capacity()+row.category.capacity()+row.symbol.capacity()+row.status.capacity();
     }
-    if retained + CONTROL_BYTES + instruments.len()*size_of::<ExactSnapshot>() > limit {
+    if retained + CONTROL_BYTES + instruments.len()*size_of::<ExactSnapshot>() > reader.budget.limit {
         return Err(reader.budget.error());
     }
     // Keep only requested identities, including delisted rows. Reject ID aliases
@@ -474,14 +548,7 @@ async fn acquire_instruments(
         retained-=row.exchange.capacity()+row.category.capacity()+row.symbol.capacity()+row.status.capacity();
         false
     });
-    let mut snapshots=Vec::with_capacity(instruments.len());
-    retained+=snapshots.capacity()*size_of::<ExactSnapshot>();
-    for row in &catalog.instruments {
-        let snapshot=acquire(row.id,cutoff,url,key,limit.saturating_sub(retained),cancel).await?;
-        retained+=snapshot.retained_bytes()-size_of::<ExactSnapshot>();
-        snapshots.push(snapshot);
-    }
-    Ok((snapshots,catalog))
+    Ok((catalog, retained))
 }
 
 /// Caller supplies the instrument's share of the available snapshot budget.
@@ -762,6 +829,112 @@ mod evaluation_tests {
         (id, json!(params), json!([{"algorithmId":id,"algorithmVersion":"1","params":params,
             "openTimeUnix":s.open_time_unix,"closeTimeUnix":s.close_time_unix,"closePrice":s.close_price.to_string(),
             "details":{"direction":s.direction,"signalMode":s.signal_mode,"figure":s.figure}}]))
+    }
+
+    #[tokio::test]
+    #[ignore = "requires fresh triangle_preflight_test on private native-http-admission Unix socket"]
+    async fn triangle_directional_pg_preflight() {
+        use crate::optimization::native_http_admission_tests::isolated_pool;
+        use axum::{Json, Router, extract::Query, routing::{get, post}};
+        use setups_analytics::TradeDirection::{Long, Short};
+        use std::sync::{Arc, atomic::{AtomicUsize, Ordering::SeqCst}};
+        let pool = isolated_pool("triangle_preflight_test").await;
+        let sides = [(Long, directional_expected::<true>()), (Short, directional_expected::<false>())];
+        for (index, (_, (id, params, setups))) in sides.iter().enumerate() {
+            let key = setups_db::module_replay_cache_key((id,"1"),("test","linear","ABC"),(300,600),params.clone());
+            sqlx::query("insert into replay_cache(cache_key,exchange_code,category,symbol,algorithm_id,algorithm_version,
+                params,from_ts,to_ts,setups,warmup_minutes,processed_minutes,quality,computed_at)
+                values ($1,'test','linear','ABC',$2,'1',$3,to_timestamp(300),to_timestamp(600),$4,3,5,$5,to_timestamp($6))")
+                .bind(key).bind(id).bind(params).bind(setups).bind(json!({"evaluatedMinutes":index+3}))
+                .bind(600_f64+index as f64).execute(&pool).await.unwrap();
+        }
+        pool.close().await;
+        let pool = sqlx::postgres::PgPoolOptions::new().after_connect(|conn,_| Box::pin(async move {
+            sqlx::query("set default_transaction_read_only=on").execute(conn).await?;
+            Ok(())
+        })).connect(&std::env::var("TEST_DATABASE_URL").unwrap()).await.unwrap();
+        let counts = Arc::new([const { AtomicUsize::new(0) }; 4]);
+        let [catalogs, guards, ranges, pages] = std::array::from_fn(|_| counts.clone());
+        let market = Router::new()
+            .route("/v1/instruments", get(move || async move {
+                catalogs[0].fetch_add(1,SeqCst); Json(catalog())
+            }))
+            .route("/v1/candles", get(move || async move { pages[3].fetch_add(1,SeqCst); "unexpected page" }))
+            .route("/v1/candles/tail-batch", post(move |Json(body): Json<serde_json::Value>| async move {
+                guards[1].fetch_add(1,SeqCst);
+                let guard = &body["readGuards"][0];
+                assert_eq!(guard["instrumentId"],42);
+                assert_eq!(guard["fromUnix"],0);
+                let origin = match guard["toUnix"].as_i64().unwrap() {
+                    780 if !guard["previous"].is_null() => 180,
+                    840 => 121,
+                    _ => 120,
+                };
+                Json(json!({"checkedAt":"2026-12-15T00:00:00Z","instruments":[{
+                    "instrumentId":42,"status":"known","earliestStoredOpenTimeUnix":origin,
+                    "readGuard":{"status":"valid","token":{"epoch":"fixture","revision":"1"}}}]}))
+            }))
+            .route("/v1/instruments/42/coverage-range", get(move |Query(q): Query<std::collections::HashMap<String,i64>>| async move {
+                ranges[2].fetch_add(1,SeqCst);
+                let (from,to,split) = (q["fromUnix"],q["toUnix"],q["splitUnix"]);
+                assert_eq!((from,q["offset"],q["limit"]),(120.min(split),0,50));
+                let gap = if split < 120 { (split,120) } else if to == 900 { (split,to) } else { (360,420) };
+                let missing = (gap.1-gap.0)/60;
+                Json(json!({"instrumentId":42,"fromUnix":from,"toUnix":to,"splitUnix":split,
+                    "expectedMinutes":(to-from)/60,"presentMinutes":(to-from)/60-missing,
+                    "missingMinutes":if to == 720 { 999 } else { missing },"verifiedMinutes":0,
+                    "warmupExpectedMinutes":(split-from)/60,"warmupPresentMinutes":(split-from)/60,
+                    "signalExpectedMinutes":(to-split)/60,"signalPresentMinutes":(to-split)/60-missing,
+                    "gaps":[{"fromUnix":gap.0,"toUnix":gap.1}],"gapCount":1,"offset":0,"limit":50,
+                    "checkedAt":"2026-12-15T00:00:00Z"}))
+            }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, market).await.unwrap() });
+        let instrument = &fixture().1.instruments[0];
+        let cancel = CancellationToken::new();
+        let calls = || std::array::from_fn::<_,4,_>(|i| counts[i].load(SeqCst));
+        for (index,(side,(id,params,_))) in sides.iter().enumerate() {
+            let check = async |opens, p: &serde_json::Value| ExactSnapshot::directional_preflight(
+                &pool,(id,"1",*side),p,instrument,opens,&url,"fixture",&cancel).await;
+            let before = calls();
+            let DirectionalPreflight::Cached(hit) = check(300..600,params).await.unwrap() else { panic!() };
+            assert_eq!(hit.computed_at.timestamp(),600+index as i64);
+            assert_eq!(hit.quality,Some(json!({"evaluatedMinutes":index+3})));
+            assert_eq!(hit.setup_count,1);
+            for opens in [301..600,300..601,600..600,-60..600,300..i64::MAX] {
+                assert!(check(opens,params).await.is_err());
+            }
+            assert!(check(300..600,&sides[1-index].1.1).await.is_err());
+            assert!(ExactSnapshot::directional_preflight(&pool,(id,"2",*side),params,instrument,300..600,&url,"fixture",&cancel).await.is_err());
+            assert_eq!(calls(),before);
+            let mut reversed = params.clone();
+            reversed["timeframes"].as_array_mut().unwrap().reverse();
+            let DirectionalPreflight::Ready {canonical_start,warmup_minutes,work_minutes,coverage} =
+                check(300..600,&reversed).await.unwrap() else { panic!() };
+            assert_eq!((canonical_start,warmup_minutes,work_minutes),(120,3,8));
+            assert_eq!((coverage.signal_present_minutes,coverage.gap_count),(4,1));
+            assert_eq!(calls(),[before[0]+1,before[1]+2,before[2]+1,0]);
+            let DirectionalPreflight::Ready {warmup_minutes,work_minutes,coverage,..} =
+                check(60..600,params).await.unwrap() else { panic!() };
+            assert_eq!((warmup_minutes,work_minutes,coverage.signal_expected_minutes),(0,8,9));
+            assert!(matches!(check(60..120,params).await.unwrap(),DirectionalPreflight::NoUsableData));
+            assert!(matches!(check(300..900,params).await.unwrap(),DirectionalPreflight::NoUsableData));
+            assert_eq!(check(300..720,params).await.err().unwrap().code,"invalid_coverage_response");
+            assert_eq!(check(300..780,params).await.err().unwrap().code,"source_changed_or_unproven");
+            assert!(check(300..840,params).await.is_err());
+            let mut unknown = instrument.clone();
+            unknown.symbol = "UNKNOWN".into();
+            assert_eq!(ExactSnapshot::directional_preflight(&pool,(id,"1",*side),params,&unknown,300..600,&url,"fixture",&cancel)
+                .await.err().unwrap().code,"instrument_not_found");
+        }
+        assert_eq!(calls()[3],0);
+        assert_eq!(sqlx::query_as::<_,(i64,i64)>("select (select count(*) from replay_runs),(select count(*) from replay_cache)")
+            .fetch_one(&pool).await.unwrap(),(0,2));
+        eprintln!("preflight catalog/guards/coverage/pages={:?}",calls());
+        server.abort();
+        let _ = server.await;
+        pool.close().await;
     }
 
     #[tokio::test]

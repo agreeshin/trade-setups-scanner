@@ -963,7 +963,7 @@ fn ceil_to_minute(value: i64) -> Option<i64> {
     value.checked_add((60 - value.rem_euclid(60)) % 60)
 }
 
-fn validate_coverage(
+pub(crate) fn validate_coverage(
     coverage: &setups_mdclient::CoverageRangeDto,
     instrument_id: i64,
     from_unix: i64,
