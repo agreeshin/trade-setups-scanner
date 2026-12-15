@@ -2999,22 +2999,31 @@ mod evaluation_tests {
     #[ignore = "requires disposable resistance-manifest Unix-socket TEST_DATABASE_URL"]
     fn triangle_checkpoint_pg_runtime_stop_exhausted() { checkpoint_handoff(Handoff::StopExhausted); }
 
-    enum Handoff { PauseAck, Restart, BadManifest, BadIdentity, Runtime, Stop, StopExhausted }
+    #[test]
+    #[ignore = "requires disposable resistance-manifest Unix-socket TEST_DATABASE_URL"]
+    fn triangle_directional_pg_checkpoint_handoff() {
+        checkpoint_handoff(Handoff::Directional(setups_analytics::TradeDirection::Long));
+        checkpoint_handoff(Handoff::Directional(setups_analytics::TradeDirection::Short));
+    }
+
+    enum Handoff { PauseAck, Restart, Directional(setups_analytics::TradeDirection), BadManifest, BadIdentity, Runtime, Stop, StopExhausted }
 
     fn checkpoint_handoff(mode:Handoff) {
         tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(isolated_pg::isolated(move |pool|async move {
             use crate::optimization::manual_frozen::triangles as storage;
             use setups_db::optimization::manual as db;
             use setups_optimizer::{ManualSearchControl,ManualSearchExit,CheckpointAction};
-            let (a,mut spec)=fixture();
-            let (mut b,_)=fixture();
-            b.instrument_id=43;
-            let mut second=spec.instruments[0].clone();
-            second.symbol="DEF".into();
-            spec.instruments.push(second);
+            let ([a,mut b],mut spec)=mixed_market();
+            if let Handoff::Directional(side)=mode {
+                use setups_analytics::TradeDirection::{Long, Short};
+                spec.direction=side;
+                spec.algorithm_id=match side {Long=>"triangles_bullish",Short=>"triangles_bearish"}.into();
+            } else {
+                b.rows=a.rows.clone();
+                spec.min_closed_per_cell=2;
+            }
             spec.max_trials=12;
             spec.max_seconds=60;
-            spec.min_closed_per_cell=2;
             spec.algorithm_search=serde_json::from_value(json!({"signalMode":["recognition","breakout","retest"],"timeframes":[["2m","1m"],["1m","2m"]]})).unwrap();
             spec.analytics_search=serde_json::from_value(json!({"timeShiftMinutes":[0,1]})).unwrap();
             let input=std::sync::Arc::new((vec![b,a],catalog()));
@@ -3022,7 +3031,7 @@ mod evaluation_tests {
             let compute=config.study_limits();
             let limits=db::Limits::default();
             let stop=CancellationToken::new();
-            db::create(&pool,"admin","triangles",&json!(spec),&json!({}),None,&limits).await.unwrap();
+            db::create(&pool,"admin",&spec.algorithm_id,&json!(spec),&json!({}),None,&limits).await.unwrap();
             let job=db::claim(&pool,Some(&json!(config))).await.unwrap().unwrap();
             let id=job.study.id;
             let manifest=storage::persist(&pool,&job,input.clone(),&spec,compute.max_snapshot_bytes,&limits,&stop).await.unwrap();
@@ -3103,7 +3112,7 @@ mod evaluation_tests {
                 }
                 assert_eq!(db::recover(&pool).await.unwrap(),1);
                 let (status,code):(String,Option<String>)=sqlx::query_as("select status,error->>'code' from optimization_studies where id=$1").bind(id).fetch_one(&pool).await.unwrap();
-                if !matches!(mode,Handoff::Restart) {
+                if !matches!(mode,Handoff::Restart|Handoff::Directional(_)) {
                     assert_eq!((status.as_str(),code.as_deref()),("failed",Some("manual_pause_checkpoint_incomplete")));
                     return;
                 }
@@ -3122,21 +3131,49 @@ mod evaluation_tests {
             assert!(pin.save(&pool,&job,seq,&bytes,&limits).await.is_err());
             let bad=StudyLimits{batch_size:1,..compute.clone()};
             assert!(storage::search_claimed(&pool,&next,960,&bad,&limits,&stop,|_|panic!()).await.is_err());
-            let mut counters=Vec::new();
+            assert_eq!(next.study.spec,json!(spec));
+            let (updates,trace)=std::sync::mpsc::sync_channel(2*spec.max_trials+2);
             let resumed=storage::search_claimed(&pool,&next,960,&compute,&limits,&stop,move|update| {
-                if counters.is_empty(){assert_eq!(update.progress.evaluated_candidates,2);}
-                counters.push(update.progress.evaluated_candidates);
+                let p=update.progress;
+                updates.try_send((p.evaluated_candidates,p.scorable_candidates,p.best_score,update.incumbent)).unwrap();
             }).await.unwrap().unwrap();
             let ManualSearchExit::Completed{outcome,original_archive:Some(archive)}=resumed else {panic!("missing restored Original")};
             assert!(outcome.progress.elapsed_seconds>=next.spent_ms as f64/1000.);
             assert_eq!(pin.restore(&pool,&next,&limits).await.unwrap().unwrap().0,6);
             let cancel=CancelToken::new();let pause=CancelToken::new();
             let control=ManualSearchControl{cancel:&cancel,pause:&pause,remaining_budget:std::time::Duration::from_secs(60),resume_checkpoint:None,max_checkpoint_bytes:limits.max_checkpoint_bytes as usize};
-            let full=ExactSnapshot::search_triangles_resumable(&input.0,&input.1,&spec,&compute,control,|_|{},|_,_|Ok(CheckpointAction::Continue)).unwrap().unwrap();
+            let mut expected=Vec::new();
+            let full=ExactSnapshot::search_triangles_resumable(&input.0,&input.1,&spec,&compute,control,|update| {
+                let p=update.progress;
+                expected.push((p.evaluated_candidates,p.scorable_candidates,p.best_score,update.incumbent));
+            },|_,_|Ok(CheckpointAction::Continue)).unwrap().unwrap();
             let ManualSearchExit::Completed{outcome:mut reference,original_archive}=full else {panic!("unexpected pause")};
+            // Restore emits the saved counters once, then exactly the uninterrupted suffix.
+            let mut trace=trace.into_iter();
+            assert_eq!(trace.next(),Some((2,info.progress.scorable_candidates,info.progress.best_score,None)));
+            let boundary=expected.iter().position(|u|u.0==2).unwrap();
+            assert_eq!(expected[boundary].2,info.progress.best_score);
+            assert_eq!(trace.collect::<Vec<_>>(),expected[boundary+1..]);
             reference.progress.elapsed_seconds=outcome.progress.elapsed_seconds;
             assert_eq!(outcome,reference);
             assert_eq!(original_archive,Some(archive));
+            if matches!(mode,Handoff::Directional(_)) {
+                let winner=outcome.best.as_ref().unwrap();
+                assert_eq!(outcome.progress.evaluated_candidates,12);
+                // Publish the final sealed checkpoint through the normal fenced runtime.
+                crate::optimization::manual_runtime::execute(&pool,next,"","",&config,&stop,&std::sync::atomic::AtomicBool::new(true)).await;
+                let saved=setups_db::optimization::get(&pool,id).await.unwrap().unwrap();
+                assert_eq!(saved.status,"completed","{:?}",saved.error);
+                assert_eq!(saved.spec,json!(spec));
+                let result=saved.result.unwrap();
+                assert_eq!(result["best"],json!(winner));
+                assert_eq!(result["progress"]["evaluatedCandidates"],12);
+                assert_eq!(result["detectorPasses"],reference.detector_passes);
+                eprintln!("{} study={id} sequence={seq}->6 incumbent={:?} evaluated=2->12 scorable={} passes={} winner={} score={} shift={}",
+                    spec.algorithm_id,info.progress.best_score,outcome.progress.scorable_candidates,outcome.detector_passes,
+                    winner.trial_index,winner.score,result["best"]["analytics"]["timeShiftMinutes"]);
+                return;
+            }
             sqlx::query("update manual_runtime_artifacts set checkpoint_sequence=9 where study_id=$1").bind(id).execute(&pool).await.unwrap();
             assert!(storage::search_claimed(&pool,&next,960,&compute,&limits,&stop,|_|panic!()).await.is_err());
             sqlx::query("update manual_runtime_artifacts set checkpoint_sequence=6,checkpoint=set_byte(checkpoint,0,0) where study_id=$1").bind(id).execute(&pool).await.unwrap();
