@@ -584,7 +584,7 @@ pub async fn cancel_replay_run(
     } else {
         "cancel_requested"
     };
-    if new_status == "cancelled" && run.batch_id.is_none()
+    if new_status == "cancelled"
         && [DirectionalTrianglesParams::<true>::IDENTITY, DirectionalTrianglesParams::<false>::IDENTITY]
             .iter().any(|id| id.algorithm_id == run.algorithm_id && id.version == run.algorithm_version)
     {

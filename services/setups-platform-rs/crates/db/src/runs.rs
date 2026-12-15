@@ -576,16 +576,42 @@ pub async fn cancel_replay_batch(
         .bind(QUEUE_LOCK_KEY)
         .execute(&mut *tx)
         .await?;
-    let batch = sqlx::query("select id,origin from replay_batches where id = $1")
+    let batch = sqlx::query("select id,origin,algorithm_id,algorithm_version,from_ts,to_ts from replay_batches where id = $1 for share")
         .bind(batch_id as i32)
         .fetch_optional(&mut *tx)
         .await?;
-    if batch.is_none() {
+    let Some(batch) = batch else {
         tx.commit().await?;
         return Ok(None);
-    }
-    if batch.as_ref().unwrap().try_get::<String, _>("origin")? == "continuous" {
+    };
+    if batch.try_get::<String, _>("origin")? == "continuous" {
         return Ok(Some((0, 0)));
+    }
+    use setups_domain::triangles::DirectionalTrianglesParams;
+    let algorithm = batch.try_get::<&str,_>("algorithm_id")?;
+    if [DirectionalTrianglesParams::<true>::IDENTITY, DirectionalTrianglesParams::<false>::IDENTITY]
+        .iter().any(|id| id.algorithm_id == algorithm) {
+        let from = batch.try_get::<DateTime<Utc>,_>("from_ts")?.timestamp();
+        let to = batch.try_get::<DateTime<Utc>,_>("to_ts")?.timestamp();
+        if from < 0 || from >= to || from % 60 != 0 || to % 60 != 0 { return Ok(Some((0,0))); }
+        let empty = setups_detector::quality::ReplayQualityTracker::new(from,to,0);
+        let (queued,running) = sqlx::query_as::<_,(i64,i64)>("with changed as (
+            update replay_runs r set status=case when r.status='queued' then 'cancelled' else 'cancel_requested' end,
+                quality=case when r.status='queued' then $2 else r.quality end,
+                quality_source_run_id=case when r.status='queued' then r.id else r.quality_source_run_id end,
+                processed_minutes=case when r.status='queued' then 0 else r.processed_minutes end,
+                warmup_minutes=case when r.status='queued' then 0 else r.warmup_minutes end,updated_at=now()
+            from replay_batches b where b.id=$1 and r.batch_id=b.id and r.status in ('queued','running')
+                and b.origin='manual' and r.origin=b.origin and b.owner_id='admin' and r.owner_id=b.owner_id
+                and b.instrument_count between 2 and 1000 and b.algorithm_id=r.algorithm_id
+                and b.algorithm_version='1' and r.algorithm_version=b.algorithm_version and b.params=r.params
+                and b.exchange_code=r.exchange_code and b.category=r.category and b.from_ts=r.from_ts and b.to_ts=r.to_ts
+            returning r.status)
+            select count(*) filter(where status='cancelled'),count(*) filter(where status='cancel_requested') from changed")
+            .bind(batch_id as i32).bind(serde_json::to_value(empty.quality()).map_err(crate::json_error)?)
+            .fetch_one(&mut *tx).await?;
+        tx.commit().await?;
+        return Ok(Some((queued as u64,running as u64)));
     }
     let cancelled = sqlx::query(
         "update replay_runs set status = 'cancelled', updated_at = now() \

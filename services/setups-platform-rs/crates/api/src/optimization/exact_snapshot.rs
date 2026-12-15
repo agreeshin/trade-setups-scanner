@@ -1349,20 +1349,21 @@ mod evaluation_tests {
             }))
             .route("/v1/candles/tail-batch", post(|Json(body): Json<Value>| async move {
                 let guard = &body["readGuards"][0];
-                assert_eq!(guard["instrumentId"], 42);
+                assert!(matches!(guard["instrumentId"].as_i64(),Some(42 | 43)));
                 assert_eq!(guard["fromUnix"], 0);
                 assert_eq!(guard["toUnix"], 12960);
                 Json(json!({"checkedAt":"2026-12-15T00:00:00Z","instruments":[{
-                    "instrumentId":42,"status":"known","earliestStoredOpenTimeUnix":0,
+                    "instrumentId":guard["instrumentId"],"status":"known","earliestStoredOpenTimeUnix":0,
                     "readGuard":{"status":"valid","token":{"epoch":"fixture","revision":"1"}}}]}))
             }))
             .route("/v1/candles", get(move |Query(q): Query<std::collections::HashMap<String,i64>>| async move {
-                assert_eq!((q["instrumentId"], q["fromUnix"], q["toUnix"]), (42, 0, 12960));
+                assert!(matches!(q["instrumentId"],42 | 43));
+                assert_eq!((q["fromUnix"], q["toUnix"]), (0, 12960));
                 let (resume, wait) = tokio::sync::oneshot::channel();
                 pages.send(resume).await.unwrap();
                 let _ = wait.await;
                 let candles: Vec<_> = directional_replay_fixture().0.rows.into_iter()
-                    .map(|(at,r)| json!({"instrumentId":42,"openTimeUnix":at,"open":r.open,"high":r.high,
+                    .map(|(at,r)| json!({"instrumentId":q["instrumentId"],"openTimeUnix":at,"open":r.open,"high":r.high,
                         "low":r.low,"close":r.close,"volume":r.volume,"quoteTurnover":"2.00"})).collect();
                 Json(json!({"candles":candles,"nextCursorUnix":null}))
             }));
@@ -1553,6 +1554,64 @@ mod evaluation_tests {
             }
             assert_eq!(requests.load(SeqCst),before+2);
         }).await.expect("directional worker queue timed out");
+        tokio::time::timeout(Duration::from_secs(30), async {
+            for (identity,(id,params,expected)) in [(DirectionalTrianglesParams::<true>::IDENTITY,&long),
+                (DirectionalTrianglesParams::<false>::IDENTITY,&short)] {
+                let before = requests.load(SeqCst);
+                for change in ["owner_id='other'", "origin='continuous'", "params='{}'", "from_ts=to_timestamp(720)",
+                    "algorithm_id='triangles'", "algorithm_version='2'", "category='other'", "exchange_code='other'"] {
+                    let parent: i32 = sqlx::query_scalar("insert into replay_batches(exchange_code,category,algorithm_id,
+                        algorithm_version,params,from_ts,to_ts,instrument_count) values('test','linear',$1,'1',$2,
+                        to_timestamp(660),to_timestamp(12960),2) returning id")
+                        .bind(id).bind(params).fetch_one(&pool).await.unwrap();
+                    sqlx::query(&format!("update replay_batches set {change} where id=$1"))
+                        .bind(parent).execute(&pool).await.unwrap();
+                    let rejected = enqueue(id,"1",params,true,Some(parent)).await;
+                    assert_eq!(terminal(rejected).await,"failed","{change}");
+                    assert!(sqlx::query_scalar::<_,bool>("select setups is null and error like '%invalid directional replay parent%'
+                        from replay_runs where id=$1").bind(rejected).fetch_one(&pool).await.unwrap());
+                }
+                assert_eq!(requests.load(SeqCst),before);
+                for cancel in [true,false] {
+                    let mut instruments = vec!["ABC","DEF"];
+                    if cancel { instruments.push("WAIT"); }
+                    let targets: Vec<_> = instruments.iter().map(|symbol| setups_db::admission::AdmissionInstrument {
+                        exchange:"test".into(),category:"linear".into(),symbol:symbol.to_string(),
+                    }).collect();
+                    let starts = [None,Some(0),Some(0)];
+                    let runs = setups_db::admission::reserve_directional_replay(&pool,identity,&targets,(660,12960),params,
+                        &starts[..targets.len()],&Default::default()).await.unwrap().unwrap();
+                    let parent = runs[0].batch_id.unwrap();
+                    let hit = runs[0].id as i32;
+                    let miss = runs[1].id as i32;
+                    assert_eq!(terminal(hit).await,"done");
+                    let resume = reading.recv().await.unwrap();
+                    if cancel {
+                        assert_eq!(setups_db::runs::cancel_replay_batch(&pool,parent).await.unwrap(),Some((1,1)));
+                        drop(resume);
+                        assert_eq!(terminal(miss).await,"cancelled");
+                        assert_eq!(sqlx::query_scalar::<_,i64>("select count(*) from replay_runs r where batch_id=$1
+                            and status='cancelled' and setups is null and quality_source_run_id=id and processed_minutes=0
+                            and quality->>'assessedThroughUnix'='660' and quality->>'unassessedMinutes'='205'
+                            and not exists(select 1 from replay_cache c where c.quality_source_run_id=r.id)")
+                            .bind(parent as i32).fetch_one(&pool).await.unwrap(),2);
+                    } else {
+                        resume.send(()).unwrap();
+                        assert_eq!(terminal(miss).await,"done");
+                        assert!(sqlx::query_scalar::<_,bool>("select r.setups=$2 and not r.cache_hit and r.quality=c.quality
+                            and r.setups=c.setups and r.symbol=c.symbol and c.symbol='DEF' and r.quality->>'unassessedMinutes'='0'
+                            from replay_runs r join replay_cache c on c.quality_source_run_id=r.id where r.id=$1")
+                            .bind(miss).bind(expected).fetch_one(&pool).await.unwrap());
+                        sqlx::query("delete from replay_cache where quality_source_run_id=$1").bind(miss).execute(&pool).await.unwrap();
+                    }
+                    assert!(sqlx::query_scalar::<_,bool>("select status='done' and cache_hit and setups=$2
+                        and quality->>'unassessedMinutes'='0' from replay_runs where id=$1")
+                        .bind(hit).bind(expected).fetch_one(&pool).await.unwrap());
+                    eprintln!("{id} batch={parent} hit={hit} miss={miss} cancel={cancel} completed hit preserved");
+                }
+                assert_eq!(requests.load(SeqCst),before+2);
+            }
+        }).await.expect("directional batch queue timed out");
         jobs.stop().await;
         for allowed in [true, false] {
             let policy = setups_db::admission::ReplayAdmissionLimits {

@@ -950,7 +950,8 @@ impl<'a> TriangleRun<'a> {
     pub fn binding(&self) -> &'a ReplayRun { self.run }
 
     fn valid_binding(run: &ReplayRun, owner: &str) -> bool {
-        (1..=i32::MAX as i64).contains(&run.id) && run.batch_id.is_none()
+        (1..=i32::MAX as i64).contains(&run.id) && run.batch_id.is_none_or(|id|
+            directional_id(&run.algorithm_id) && (1..=i32::MAX as i64).contains(&id))
             && matches!(run.status.as_str(), "queued" | "running") && !owner.is_empty()
     }
 
@@ -964,6 +965,20 @@ impl<'a> TriangleRun<'a> {
     }
 
     async fn locked_state(&self, tx: &mut sqlx::Transaction<'_, sqlx::Postgres>) -> Result<(bool, Option<Value>), WorkerError> {
+        if let Some(batch) = self.run.batch_id {
+            let valid = sqlx::query_scalar::<_, bool>("select true from replay_batches where id=$1
+                and owner_id=$2 and origin='manual' and algorithm_id=$3 and algorithm_version=$4
+                and params=$5 and from_ts=$6 and to_ts=$7 and exchange_code=$8 and category=$9
+                and instrument_count between 2 and 1000 for share")
+                .bind(batch as i32).bind(self.owner).bind(&self.run.algorithm_id).bind(&self.run.algorithm_version)
+                .bind(&self.run.params).bind(self.run.from_ts).bind(self.run.to_ts)
+                .bind(&self.run.exchange_code).bind(&self.run.category).fetch_optional(&mut **tx).await?;
+            if valid.is_none() { return Err(WorkerError::Source("invalid directional replay parent".into())); }
+        }
+        self.locked_child(tx).await
+    }
+
+    async fn locked_child(&self, tx: &mut sqlx::Transaction<'_, sqlx::Postgres>) -> Result<(bool, Option<Value>), WorkerError> {
         let run = self.run;
         sqlx::query_as("select status='cancel_requested',quality #> '{source,canonicalStart}' from replay_runs where id=$1 and owner_id=$2
             and origin='manual' and batch_id is not distinct from $12 and cache_hit=$11 and status in ('running','cancel_requested')
@@ -1007,7 +1022,12 @@ impl<'a> TriangleRun<'a> {
         progress: Option<ReplayQualityTracker>, stopped: impl Fn() -> bool,
     ) -> Result<RunOutcome, WorkerError> {
         let mut tx = pool.begin().await?;
-        let cancel = self.locked_state(&mut tx).await?.0 || stopped();
+        // A rejected claim may only settle its own child, never read or publish a result.
+        let cancel = if result.is_err() && progress.is_none() {
+            self.locked_child(&mut tx).await?.0
+        } else {
+            self.locked_state(&mut tx).await?.0
+        } || stopped();
         let mut tracker = progress.unwrap_or_else(|| ReplayQualityTracker::new(
             self.run.from_ts.timestamp(), self.run.to_ts.timestamp(), 0));
         let quality = *tracker.quality();
@@ -1034,7 +1054,7 @@ impl<'a> TriangleRun<'a> {
                 Err(error) => failure = Some(error),
             }
         }
-        if directional_id(&self.run.algorithm_id) && self.run.batch_id.is_none() && self.run.algorithm_version == "1" {
+        if directional_id(&self.run.algorithm_id) && self.run.algorithm_version == "1" {
             for page in intervals.chunks(1024) {
                 insert_intervals_merged(&mut tx, self.run.id, page).await?;
             }
