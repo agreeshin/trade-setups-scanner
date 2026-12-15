@@ -852,6 +852,17 @@ async fn publish_locked(
     Ok(())
 }
 
+fn directional_id(id: &str) -> bool {
+    use setups_domain::triangles::DirectionalTrianglesParams;
+    id == DirectionalTrianglesParams::<true>::IDENTITY.algorithm_id
+        || id == DirectionalTrianglesParams::<false>::IDENTITY.algorithm_id
+}
+
+pub enum TriangleRoute<'a> {
+    Miss(TriangleRun<'a>),
+    Finished(RunOutcome),
+}
+
 /// A single claimed manual cache miss. The queue returns a pre-update (queued)
 /// snapshot; the locked database row, not that snapshot, owns the lifecycle.
 pub struct TriangleRun<'a> {
@@ -866,6 +877,11 @@ impl<'a> TriangleRun<'a> {
     }
 
     pub async fn begin_directional(pool: &PgPool, run: &'a ReplayRun, owner: &'a str) -> Result<Self, WorkerError> {
+        if run.cache_hit || !Self::valid_binding(run, owner) { return Err(WorkerError::UnsupportedReplayAlgorithm); }
+        Self::directional_claim(pool, run, owner).await
+    }
+
+    async fn directional_claim(pool: &PgPool, run: &'a ReplayRun, owner: &'a str) -> Result<Self, WorkerError> {
         use setups_domain::triangles::DirectionalTrianglesParams;
         fn canonical<const B: bool>(run: &ReplayRun) -> bool {
             serde_json::from_value::<DirectionalTrianglesParams<B>>(run.params.clone())
@@ -883,15 +899,53 @@ impl<'a> TriangleRun<'a> {
         {
             return Err(WorkerError::Source("invalid directional replay range".into()));
         }
-        Self::begin_bound(pool, run, owner, identity).await
+        if run.algorithm_version != identity.version { return Err(WorkerError::UnsupportedReplayAlgorithm); }
+        Ok(Self { run, owner, generation: current_generation(pool).await? })
+    }
+
+    /// Resolve hits under the same row fence as publication. Only an admitted miss can read the market.
+    pub async fn route_directional(pool: &PgPool, run: &'a ReplayRun, owner: &'a str, stopped: impl Fn() -> bool)
+        -> Result<TriangleRoute<'a>, WorkerError> {
+        if !Self::valid_binding(run, owner) || !directional_id(&run.algorithm_id) {
+            return Err(WorkerError::UnsupportedReplayAlgorithm);
+        }
+        let claim = Self::directional_claim(pool, run, owner).await?;
+        let mut tx = pool.begin().await?;
+        if claim.locked_cancel(&mut tx).await? || stopped() {
+            tx.rollback().await?;
+            return claim.finish(pool, Ok(None), stopped).await.map(TriangleRoute::Finished);
+        }
+        sqlx::query("select pg_advisory_xact_lock($1)").bind(CACHE_LOCK_KEY).execute(&mut *tx).await?;
+        let hit = sqlx::query("update replay_runs r set status='done',cache_hit=true,setups=c.setups,
+            quality=c.quality,quality_source_run_id=c.quality_source_run_id,quality_computed_at=c.computed_at,
+            warmup_minutes=c.warmup_minutes,processed_minutes=c.processed_minutes,updated_at=now()
+            from replay_cache c where r.id=$1 and c.cache_key=$2 and c.algorithm_id=r.algorithm_id
+            and c.algorithm_version=r.algorithm_version and c.params=r.params and c.from_ts=r.from_ts and c.to_ts=r.to_ts
+            and c.exchange_code=r.exchange_code and c.category=r.category and c.symbol=r.symbol")
+            .bind(run.id as i32).bind(replay_cache_key(run)?).execute(&mut *tx).await?.rows_affected() == 1;
+        if stopped() {
+            tx.rollback().await?;
+            return claim.finish(pool, Ok(None), stopped).await.map(TriangleRoute::Finished);
+        }
+        tx.commit().await?;
+        if hit { return Ok(TriangleRoute::Finished(RunOutcome::Completed)); }
+        if run.cache_hit {
+            // A preflight hit has no work reservation. Never silently turn it into a market read.
+            return claim.finish(pool, Err(WorkerError::Source("triangle cache miss requires readmission".into())), stopped).await.map(TriangleRoute::Finished);
+        }
+        Ok(TriangleRoute::Miss(claim))
     }
 
     pub fn binding(&self) -> &'a ReplayRun { self.run }
 
+    fn valid_binding(run: &ReplayRun, owner: &str) -> bool {
+        (1..=i32::MAX as i64).contains(&run.id) && run.batch_id.is_none()
+            && matches!(run.status.as_str(), "queued" | "running") && !owner.is_empty()
+    }
+
     async fn begin_bound(pool: &PgPool, run: &'a ReplayRun, owner: &'a str, identity: AlgorithmIdentity) -> Result<Self, WorkerError> {
-        if !(1..=i32::MAX as i64).contains(&run.id) || run.batch_id.is_some() || run.cache_hit
+        if !Self::valid_binding(run, owner) || run.cache_hit
             || run.algorithm_id != identity.algorithm_id || run.algorithm_version != identity.version
-            || !matches!(run.status.as_str(), "queued" | "running") || owner.is_empty()
         {
             return Err(WorkerError::UnsupportedReplayAlgorithm);
         }
@@ -901,13 +955,14 @@ impl<'a> TriangleRun<'a> {
     async fn locked_cancel(&self, tx: &mut sqlx::Transaction<'_, sqlx::Postgres>) -> Result<bool, WorkerError> {
         let run = self.run;
         sqlx::query_scalar("select status='cancel_requested' from replay_runs where id=$1 and owner_id=$2
-            and origin='manual' and batch_id is null and not cache_hit and status in ('running','cancel_requested')
+            and origin='manual' and batch_id is not distinct from $12 and cache_hit=$11 and status in ('running','cancel_requested')
             and algorithm_id=$3 and algorithm_version=$4 and params=$5 and from_ts=$6 and to_ts=$7
             and exchange_code=$8 and category=$9 and symbol=$10 and coalesce(setups,'[]'::jsonb)='[]'::jsonb
             and quality_source_run_id is null and not exists(select 1 from replay_quality_intervals where run_id=$1)
             for update")
             .bind(run.id as i32).bind(self.owner).bind(&run.algorithm_id).bind(&run.algorithm_version)
-            .bind(&run.params).bind(run.from_ts).bind(run.to_ts).bind(&run.exchange_code).bind(&run.category).bind(&run.symbol)
+            .bind(&run.params).bind(run.from_ts).bind(run.to_ts).bind(&run.exchange_code).bind(&run.category).bind(&run.symbol).bind(run.cache_hit)
+            .bind(run.batch_id.map(|id| id as i32))
             .fetch_optional(&mut **tx).await?.ok_or_else(|| WorkerError::Source("stale or foreign triangle run".into()))
     }
 
@@ -1028,6 +1083,16 @@ pub async fn start_replay_jobs_with_admission(
     pool: PgPool, market_url: String, market_key: String, workers: usize, poll: Duration,
     admission: Option<ReplayAdmission>,
 ) -> Result<JobsHandle, WorkerError> {
+    start_replay_jobs_with_routes(pool, market_url, market_key, workers, poll, admission, None).await
+}
+
+pub type DirectionalReplay = Arc<dyn for<'a> Fn(&'a PgPool, &'a ReplayRun, &'a str, &'a str, &'a AtomicBool)
+    -> futures::future::BoxFuture<'a, Result<RunOutcome, WorkerError>> + Send + Sync>;
+
+pub async fn start_replay_jobs_with_routes(
+    pool: PgPool, market_url: String, market_key: String, workers: usize, poll: Duration,
+    admission: Option<ReplayAdmission>, directional: Option<DirectionalReplay>,
+) -> Result<JobsHandle, WorkerError> {
     if workers == 0 {
         // Shadow mode: serve the API without claiming replay work or
         // mutating run state during startup recovery.
@@ -1056,6 +1121,7 @@ pub async fn start_replay_jobs_with_admission(
         let worker_market_key = market_key.clone();
         let worker_stopped = stopped.clone();
         let worker_notify = notify.clone();
+        let directional = directional.clone();
         tasks.push(tokio::spawn(async move {
             worker_loop(
                 worker_pool,
@@ -1066,6 +1132,7 @@ pub async fn start_replay_jobs_with_admission(
                 poll,
                 admission,
                 workers,
+                directional,
             )
             .await;
         }));
@@ -1086,6 +1153,7 @@ async fn worker_loop(
     poll: Duration,
     admission: Option<ReplayAdmission>,
     capacity: usize,
+    directional: Option<DirectionalReplay>,
 ) {
     loop {
         if stopped.load(Ordering::SeqCst) {
@@ -1099,6 +1167,20 @@ async fn worker_loop(
         };
         if let Some(run) = claimed {
             match run {
+                setups_db::runs::resistance::Claimed::Legacy(run) if directional_id(&run.algorithm_id) => {
+                    let result = match &directional {
+                        Some(execute) => execute(&pool, &run, &market_url, &market_key, &stopped).await,
+                        None => Err(WorkerError::UnsupportedReplayAlgorithm),
+                    };
+                    if let Err(error) = result {
+                        // Only the queue owns terminal failure for rejected claims (including batches).
+                        // finish re-locks the complete binding; terminal, foreign and stale rows are untouched.
+                        let rejected = TriangleRun { run: &run, owner: "admin", generation: String::new() };
+                        if let Err(error) = rejected.finish(&pool, Err(error), || false).await {
+                            eprintln!("directional replay failed run_id={} error={error}", run.id);
+                        }
+                    }
+                }
                 setups_db::runs::resistance::Claimed::Legacy(run)=>execute_admitted(&pool,&run,&market_url,&market_key,&stopped,admission).await,
                 setups_db::runs::resistance::Claimed::Native(run)=>{let _=resistance_replay::execute_market_admitted(&pool,&run,&market_url,&market_key,&stopped,admission).await;}
             }
@@ -1161,6 +1243,7 @@ async fn execute_inner(
     market_key: &str,
     admission: Option<(ReplayAdmission, &AtomicBool)>,
 ) -> Result<(), String> {
+    if directional_id(&run.algorithm_id) { return Err(UNSUPPORTED_ALGORITHM.into()); }
     let cache_key = replay_cache_key(run).map_err(|error| error.to_string())?;
     if complete_run_from_cache_by_key(pool, run.id, &cache_key)
         .await

@@ -41,7 +41,10 @@ impl ExactSnapshot {
         let claim = if run.algorithm_id == TRIANGLES_IDENTITY.algorithm_id {
             setups_worker::TriangleRun::begin(pool, run, owner).await?
         } else {
-            setups_worker::TriangleRun::begin_directional(pool, run, owner).await?
+            match setups_worker::TriangleRun::route_directional(pool, run, owner, || cancel.is_cancelled()).await? {
+                setups_worker::TriangleRoute::Finished(outcome) => return Ok(outcome),
+                setups_worker::TriangleRoute::Miss(claim) => claim,
+            }
         };
         Self::run_triangle_miss(pool, claim, ReplaySource::Market(url, key, max_snapshot_bytes), budget, max_setups, max_bytes, cancel).await
     }
@@ -927,6 +930,73 @@ mod evaluation_tests {
                 }
             }).await.expect("concurrent directional market replay timed out");
         }
+        setups_db::runs::cache_clear_all(&pool).await.unwrap();
+        let config = crate::config::OptimizationConfig {
+            max_snapshot_bytes: 1 << 20, max_working_bytes: 1 << 20, max_setups_per_candidate: 2,
+            ..Default::default()
+        };
+        let executor = crate::replay::directional_replay_executor(&config);
+        let jobs = setups_worker::start_replay_jobs_with_routes(pool.clone(), url.clone(), "fixture".into(),
+            1, Duration::from_millis(20), None, Some(executor.clone())).await.unwrap();
+        let enqueue = async |id: &str, version: &str, params: &Value, hit: bool, batch: Option<i32>| {
+            sqlx::query_scalar::<_,i32>("insert into replay_runs
+                (exchange_code,category,symbol,from_ts,to_ts,algorithm_id,algorithm_version,params,status,cache_hit,batch_id)
+                values ('test','linear','ABC',to_timestamp(660),to_timestamp(12960),$1,$2,$3,'queued',$4,$5) returning id")
+                .bind(id).bind(version).bind(params).bind(hit).bind(batch).fetch_one(&pool).await.unwrap()
+        };
+        let terminal = async |id: i32| {
+            loop {
+                let status: String = sqlx::query_scalar("select status from replay_runs where id=$1")
+                    .bind(id).fetch_one(&pool).await.unwrap();
+                if matches!(status.as_str(), "done" | "cancelled" | "failed") { break status; }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(20), async {
+            let before = requests.load(SeqCst);
+            let batch: i32 = sqlx::query_scalar("insert into replay_batches(exchange_code,category,algorithm_id,
+                algorithm_version,params,from_ts,to_ts,instrument_count) values('test','linear',$1,'1',$2,
+                to_timestamp(660),to_timestamp(12960),1) returning id")
+                .bind(long.0).bind(&long.1).fetch_one(&pool).await.unwrap();
+            let unsupported = enqueue(long.0,"1",&long.1,false,Some(batch)).await;
+            let version = enqueue(short.0,"2",&short.1,false,None).await;
+            assert_eq!(terminal(unsupported).await,"failed");
+            assert_eq!(terminal(version).await,"failed");
+            assert_eq!(requests.load(SeqCst), before);
+            for (id, params, expected) in [&long, &short] {
+                let miss = enqueue(id,"1",params,false,None).await;
+                reading.recv().await.unwrap().send(()).unwrap();
+                assert_eq!(terminal(miss).await,"done");
+                let after = requests.load(SeqCst);
+                for hint in [true,false] {
+                    let hit = enqueue(id,"1",params,hint,None).await;
+                    assert_eq!(terminal(hit).await,"done");
+                    let row: (Value,i32) = sqlx::query_as("select h.setups,h.quality_source_run_id from replay_runs h
+                        join replay_runs m on h.quality_source_run_id=m.id where h.id=$1 and h.cache_hit and not m.cache_hit
+                        and h.quality=m.quality and h.setups=m.setups and h.quality_computed_at is not null
+                        and h.warmup_minutes=m.warmup_minutes and h.processed_minutes=m.processed_minutes")
+                        .bind(hit).fetch_one(&pool).await.unwrap();
+                    assert_eq!(row,(expected.clone(),miss));
+                    assert_eq!(requests.load(SeqCst),after);
+                }
+            }
+            assert_eq!(requests.load(SeqCst),before+2);
+        }).await.expect("directional worker queue timed out");
+        jobs.stop().await;
+        let before = requests.load(SeqCst);
+        let run = claim(long.0,&long.1).await;
+        let cancel = CancellationToken::new();
+        let route = async |run: &setups_db::ReplayRun, owner: &str| ExactSnapshot::acquire_and_execute_triangle_replay(
+            &pool, owner, run, &url, "fixture", &budget, 1 << 20, 1, 65536, &cancel).await;
+        assert!(route(&run,"other").await.is_err());
+        let mut stale = run.clone();
+        stale.from_ts += chrono::Duration::minutes(1);
+        assert!(route(&stale,"admin").await.is_err());
+        setups_db::admission::cancel_replay_run(&pool,run.id).await.unwrap();
+        assert_eq!(route(&run,"admin").await.unwrap(),RunOutcome::Cancelled);
+        assert!(sqlx::query_scalar::<_,bool>("select status='cancelled' and setups is null and quality is null
+            from replay_runs where id=$1").bind(run.id as i32).fetch_one(&pool).await.unwrap());
+        assert_eq!(requests.load(SeqCst),before);
         server.abort();
         let _ = server.await;
         pool.close().await;

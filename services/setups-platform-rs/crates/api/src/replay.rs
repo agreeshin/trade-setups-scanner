@@ -33,6 +33,31 @@ use std::sync::Arc;
 
 mod resistance;
 
+/// Internal worker bridge only. Public replay admission remains registry-driven.
+pub fn directional_replay_executor(config: &crate::config::OptimizationConfig) -> setups_worker::DirectionalReplay {
+    use crate::optimization::snapshot::resistance::exact::ExactSnapshot;
+    use crate::resources::ComputeBudget;
+    use std::sync::atomic::Ordering;
+    let snapshot = config.max_snapshot_bytes.min(config.max_working_bytes);
+    let setups = config.max_setups_per_candidate;
+    let bytes = config.max_working_bytes / 16;
+    Arc::new(move |pool, run, url, key, stopped| Box::pin(async move {
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let work = ExactSnapshot::acquire_and_execute_triangle_replay(pool, "admin", run, url, key,
+            ComputeBudget::process(), snapshot, setups, bytes, &cancel);
+        tokio::pin!(work);
+        tokio::select! {
+            biased;
+            _ = async {
+                while !stopped.load(Ordering::SeqCst) {
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                }
+            } => { cancel.cancel(); work.await }
+            outcome = &mut work => outcome,
+        }
+    }))
+}
+
 pub struct ReplayState {
     pub pool: PgPool,
     pub auth: Arc<SessionAuth>,
