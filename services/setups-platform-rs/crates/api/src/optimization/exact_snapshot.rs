@@ -1,4 +1,5 @@
 use super::{CONTROL_BYTES, JobError, Reader, SnapshotBudget, TailReadToken, invalid};
+use setups_domain::triangles::{TRIANGLES_IDENTITY, TrianglesParams};
 use setups_mdclient::InstrumentsResponse;
 use setups_optimizer::{ExactOhlcv, TrianglePrefix, exact_minutes};
 use std::mem::size_of;
@@ -18,6 +19,61 @@ pub(crate) struct ExactSnapshot {
 }
 
 impl ExactSnapshot {
+    /// Build replay_runs.setups without publishing. The byte limit covers the compact JSON array.
+    pub(crate) fn triangle_replay_setups(
+        &self,
+        params: &TrianglesParams,
+        opens: std::ops::Range<i64>,
+        max_setups: usize,
+        max_bytes: usize,
+        stopped: impl FnMut() -> bool,
+    ) -> Result<Option<Vec<serde_json::Value>>, setups_optimizer::StudyError> {
+        use setups_optimizer::{StudyError, replay_triangle_prefix};
+
+        // Replay runs select minute opens, whereas the detector selects signal closes.
+        let close = |at: i64| at.checked_add(60).filter(|_| at >= 0)
+            .ok_or_else(|| StudyError::InvalidInput("invalid triangle replay open".into()));
+        let closes = close(opens.start)?..close(opens.end)?;
+        let prefix = Self::prefixes(std::slice::from_ref(self)).next().unwrap();
+        let check_bytes = |requested| {
+            if requested > max_bytes {
+                return Err(StudyError::ResourceLimit {
+                    resource: "triangle_replay_bytes".into(), limit: max_bytes, requested,
+                });
+            }
+            Ok(())
+        };
+        let mut bytes = 2usize; // []
+        check_bytes(bytes)?;
+        let mut setups = Vec::new();
+        let complete = replay_triangle_prefix(&prefix, params, closes, stopped, |signal| {
+            if setups.len() >= max_setups {
+                return Err(StudyError::ResourceLimit {
+                    resource: "triangle_replay_setups".into(), limit: max_setups, requested: setups.len() + 1,
+                });
+            }
+            let setup = serde_json::json!({
+                "algorithmId": TRIANGLES_IDENTITY.algorithm_id,
+                "algorithmVersion": TRIANGLES_IDENTITY.version,
+                "params": params,
+                "openTimeUnix": signal.open_time_unix,
+                "closeTimeUnix": signal.close_time_unix,
+                "closePrice": signal.close_price.to_string(),
+                "details": {
+                    "direction": signal.direction,
+                    "signalMode": signal.signal_mode,
+                    "figure": signal.figure,
+                },
+            });
+            let len = serde_json::to_vec(&setup).map_err(|e| StudyError::Execution(e.to_string()))?.len();
+            bytes = bytes.saturating_add(usize::from(!setups.is_empty())).saturating_add(len);
+            check_bytes(bytes)?;
+            setups.push(setup);
+            Ok(())
+        })?;
+        Ok(complete.map(|_| setups))
+    }
+
     pub fn retained_bytes(&self) -> usize {
         size_of::<Self>()
             + self.captured_at.capacity()
@@ -352,6 +408,89 @@ mod evaluation_tests {
             },
             spec,
         )
+    }
+
+    fn replay_fixture() -> (ExactSnapshot, TrianglesParams) {
+        let (mut snapshot, spec) = fixture();
+        snapshot.rows[11].1.close = Fixed::from_units(100 * Fixed::SCALE + 1).unwrap();
+        // A second independent figure after a gap, beyond the cross-TF exclusion window.
+        let second = snapshot.rows.clone();
+        snapshot.rows.extend(second.into_iter().map(|(at, row)| (at + 12000, row)));
+        snapshot.cutoff += 12000;
+        (snapshot, serde_json::from_value(json!(spec.algorithm_params)).unwrap())
+    }
+
+    #[test]
+    fn triangle_replay_setups_open_bounds_limits_and_cancel() {
+        let (snapshot, params) = replay_fixture();
+        let run = |opens, count, bytes| snapshot.triangle_replay_setups(&params, opens, count, bytes, || false);
+        let all = run(660..12720, 2, 65536).unwrap().unwrap();
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0]["openTimeUnix"], 660);
+        assert_eq!(all[1]["openTimeUnix"], 12660);
+        assert_eq!(run(720..12660, 2, 65536).unwrap().unwrap(), vec![] as Vec<serde_json::Value>);
+        let bytes = serde_json::to_vec(&all).unwrap().len();
+        assert_eq!(run(660..12720, 2, bytes).unwrap().unwrap(), all);
+        assert!(matches!(run(660..12720, 1, bytes), Err(StudyError::ResourceLimit { requested: 2, .. })));
+        assert!(matches!(run(660..12720, 2, bytes - 1), Err(StudyError::ResourceLimit { requested, .. }) if requested == bytes));
+        let mut checks = 0;
+        let cancelled = snapshot.triangle_replay_setups(&params, 660..12720, 2, bytes, || {
+            checks += 1;
+            checks > 100
+        });
+        assert!(cancelled.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    #[ignore = "requires fresh triangle_replay_test on private native-http-admission Unix socket"]
+    async fn triangle_replay_pg_http_history() {
+        use crate::optimization::native_http_admission_tests::isolated_pool;
+        use crate::replay::{ReplayState, replay_router};
+        use axum::{body::{Body, to_bytes}, http::Request};
+        use std::sync::Arc;
+        use tower::ServiceExt;
+
+        let (snapshot, params) = replay_fixture();
+        let setups = snapshot.triangle_replay_setups(&params, 660..12720, 2, 65536, || false).unwrap().unwrap();
+        let mut detector = TriangleDetector::new(params.clone(), snapshot.canonical_start).unwrap();
+        let expected: Vec<_> = snapshot.minutes().take_while(|(at, _)| *at < 12720)
+            .flat_map(|(at, row)| detector.step(at, row.map(Into::into)).unwrap()).collect();
+        assert_eq!(expected.len(), 2);
+        let pool = isolated_pool("triangle_replay_test").await;
+        let id: i32 = sqlx::query_scalar("insert into replay_runs
+            (name,exchange_code,category,symbol,from_ts,to_ts,algorithm_id,algorithm_version,params,status,setups)
+            values ('fixture','test','linear','ABC',to_timestamp(660),to_timestamp(12720),'triangles','1',$1,'done',$2) returning id")
+            .bind(json!(params)).bind(serde_json::Value::Array(setups)).fetch_one(&pool).await.unwrap();
+        let router = replay_router(Arc::new(ReplayState {
+            pool: pool.clone(), auth: Arc::new(crate::SessionAuth::new(&["fixture".into()])),
+            market_url: String::new(), market_key: String::new(), limits: Default::default(),
+        }));
+        for (offset, signal) in expected.iter().enumerate() {
+            let request = Request::builder().uri(format!("/v1/replay-runs/{id}?offset={offset}&limit=1"))
+                .header("x-api-key", "fixture").body(Body::empty()).unwrap();
+            let response = router.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), 200);
+            let page: serde_json::Value = serde_json::from_slice(&to_bytes(response.into_body(), 65536).await.unwrap()).unwrap();
+            assert_eq!(page["total"], 2);
+            assert_eq!(page["run"]["id"], id);
+            assert_eq!(page["run"]["fromUnix"], 660);
+            assert_eq!(page["run"]["toUnix"], 12720);
+            assert_eq!(page["setups"].as_array().unwrap().len(), 1);
+            let setup = &page["setups"][0];
+            for item in [&page["run"], setup] {
+                assert_eq!(item["algorithmId"], "triangles");
+                assert_eq!(item["algorithmVersion"], "1");
+                assert_eq!(item["symbol"], "ABC");
+                assert_eq!(item["params"], json!(params));
+            }
+            assert_eq!(setup["openTimeUnix"], signal.open_time_unix);
+            assert_eq!(setup["closeTimeUnix"], signal.close_time_unix);
+            assert_eq!(setup["closePrice"], signal.close_price.to_string());
+            assert_eq!(setup["details"], json!({
+                "direction": signal.direction, "signalMode": signal.signal_mode, "figure": signal.figure,
+            }));
+        }
+        pool.close().await;
     }
 
     #[test]
