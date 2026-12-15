@@ -2548,7 +2548,7 @@ mod evaluation_tests {
         use tokio::time::timeout;
         let pool=isolated_pool(if browser { "triangle_browser_test" } else { "triangle_runtime_test" }).await;
         let config=crate::config::OptimizationConfig{batch_size:2,max_snapshot_bytes:8<<20,..Default::default()};
-        let (market_url,market)=mock_market(None, browser).await;
+        let (market_url,market)=mock_market(None, browser, None).await;
         let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base=format!("http://{}",listener.local_addr().unwrap());
         let url=format!("{base}/v1/optimization-studies");
@@ -2721,7 +2721,110 @@ mod evaluation_tests {
         outcome.unwrap_or_else(|e|std::panic::resume_unwind(e)).expect("automatic triangle execution timed out");
     }
 
-    async fn mock_market(pause:Option<(sqlx::PgPool,i64,i64,std::sync::Arc<std::sync::atomic::AtomicBool>)>, bybit: bool) -> (String,tokio::task::JoinHandle<()>) {
+    #[tokio::test]
+    #[ignore = "requires fresh triangle_pause_test on native-http-admission Unix socket"]
+    async fn triangle_directional_pg_pause_restart_play() {
+        use crate::optimization::{OptimizationHandle, OptimizationState, native_http_admission_tests::isolated_pool, optimization_router, start_optimization_runtime};
+        use axum::{body::{Body, to_bytes}, http::Request};
+        use serde_json::Value;
+        use setups_db::optimization::{get, runtime_owned};
+        use std::{sync::Arc, time::Duration};
+        use tower::ServiceExt;
+
+        let pool = isolated_pool("triangle_pause_test").await;
+        let config = crate::config::OptimizationConfig { batch_size: 2, max_snapshot_bytes: 8 << 20, ..Default::default() };
+        let (gate, mut reads) = tokio::sync::mpsc::channel(1);
+        let (url, market) = mock_market(None, false, Some(gate)).await;
+        let start = async || start_optimization_runtime(pool.clone(), url.clone(), "fixture".into(), config.clone()).await.unwrap();
+        let post = async |runtime: &OptimizationHandle, path: &str, body: Value| {
+            let app = optimization_router(Arc::new(OptimizationState {
+                pool: pool.clone(), auth: Arc::new(crate::auth::SessionAuth::new(&["fixture".into()])),
+                config: config.clone(), notify: runtime.notify.clone(), available: runtime.available.clone(),
+            }));
+            let req = Request::post(format!("/v1/optimization-studies{path}"))
+                .header("x-api-key", "fixture").header("content-type", "application/json")
+                .body(Body::from(body.to_string())).unwrap();
+            let response = app.oneshot(req).await.unwrap();
+            let status = response.status();
+            let record: Value = serde_json::from_slice(&to_bytes(response.into_body(), 65536).await.unwrap()).unwrap();
+            assert_eq!(status, 202, "{record}");
+            record
+        };
+        let wait = async |id: i64, target: &str| loop {
+            let record = get(&pool, id).await.unwrap().unwrap();
+            if record.status == target { break record; }
+            assert!(matches!(record.status.as_str(), "queued" | "running" | "pausing"), "{id}: {} {:?}", record.status, record.error);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        let checkpoint = async |id: i64| sqlx::query_as::<_, (i64, i64, Value, Vec<u8>)>(
+            "select manual_execution_epoch, manual_spent_ms, snapshot_manifest, checkpoint from optimization_studies s
+             join manual_runtime_artifacts a on a.study_id=s.id where s.id=$1 and status='paused' and not manual_execution_reserved
+             and checkpoint_sequence=0 and checkpoint_hash=encode(sha256(checkpoint),'hex')")
+            .bind(id).fetch_one(&pool).await.unwrap();
+
+        tokio::time::timeout(Duration::from_secs(20), async {
+            let first = start().await;
+            let mut paused = Vec::new();
+            for (algorithm, side, symbol, frames) in [
+                ("triangles_bullish", "long", "ABC", ["2m", "1m"]),
+                ("triangles_bearish", "short", "DEF", ["1m", "2m"]),
+            ] {
+                let mut body = json!(fixture().1);
+                body["algorithmId"] = json!(algorithm);
+                body["direction"] = json!(side);
+                body["instruments"][0]["symbol"] = json!(symbol);
+                body["algorithmParams"]["timeframes"] = json!(frames);
+                body["maxTrials"] = json!(2);
+                body["analyticsSearch"] = json!({"timeShiftMinutes":[0,1]});
+                let queued = post(&first, "", body).await;
+                assert_eq!(queued["status"], "queued");
+                let id = queued["id"].as_i64().unwrap();
+                // Hold acquisition until Pause commits, before the first evaluation batch.
+                let release = reads.recv().await.unwrap();
+                let running = get(&pool, id).await.unwrap().unwrap();
+                assert_eq!(running.status, "running");
+                let rev = running.manual_control.unwrap().revision;
+                let ack = post(&first, &format!("/{id}/pause"), json!({"expectedControlRevision":rev})).await;
+                assert_eq!(ack["status"], "pausing");
+                release.send(()).unwrap();
+                let record = wait(id, "paused").await;
+                assert_eq!(record.spec, running.spec);
+                assert_eq!(record.spec["algorithmId"], algorithm);
+                assert_eq!(record.spec["direction"], side);
+                assert_eq!(record.spec["algorithmParams"]["timeframes"], json!(frames));
+                let saved = checkpoint(id).await;
+                assert_eq!(setups_optimizer::triangle_checkpoint_sequence(&saved.3).unwrap(), 0);
+                paused.push((id, record.spec, rev + 1, saved));
+            }
+            first.stop().await;
+            while runtime_owned(&pool).await.unwrap() { tokio::time::sleep(Duration::from_millis(20)).await; }
+            market.abort();
+            assert!(market.await.unwrap_err().is_cancelled());
+            let second = start().await;
+            for (id, spec, rev, saved) in paused {
+                assert_eq!(checkpoint(id).await, saved);
+                let ack = post(&second, &format!("/{id}/play"), json!({"expectedControlRevision":rev})).await;
+                assert_eq!(ack["id"], id);
+                assert_eq!(ack["status"], "queued");
+                let done = wait(id, "completed").await;
+                assert_eq!(done.spec, spec);
+                let result = done.result.unwrap();
+                assert_eq!(result["progress"]["evaluatedCandidates"], 2);
+                assert_eq!(result["best"]["params"]["timeframes"], spec["algorithmParams"]["timeframes"]);
+                let (epoch, spent): (i64, i64) = sqlx::query_as("select manual_execution_epoch, manual_spent_ms from optimization_studies where id=$1")
+                    .bind(id).fetch_one(&pool).await.unwrap();
+                assert_eq!(epoch, saved.0 + 1);
+                assert!(spent >= saved.1);
+                eprintln!("{} study={id} paused -> restart -> queued -> completed epoch={epoch} market offline", spec["algorithmId"]);
+            }
+            assert_eq!(sqlx::query_scalar::<_, i64>("select count(*) from optimization_studies").fetch_one(&pool).await.unwrap(), 2);
+            second.stop().await;
+        }).await.expect("directional pause/restart/play timed out");
+        pool.close().await;
+    }
+
+    async fn mock_market(pause:Option<(sqlx::PgPool,i64,i64,std::sync::Arc<std::sync::atomic::AtomicBool>)>, bybit: bool,
+        gate: Option<tokio::sync::mpsc::Sender<tokio::sync::oneshot::Sender<()>>>) -> (String,tokio::task::JoinHandle<()>) {
         use axum::{Json,Router,extract::Query,routing::{get,post}};
         use setups_db::optimization::manual as db;
         use serde_json::Value;
@@ -2740,7 +2843,13 @@ mod evaluation_tests {
             }))
             .route("/v1/candles",get(move|Query(query):Query<std::collections::HashMap<String,i64>>| {
                 let pause=pause.clone();
+                let gate=gate.clone();
                 async move {
+                    if let Some(gate) = gate {
+                        let (release, wait) = tokio::sync::oneshot::channel();
+                        gate.send(release).await.unwrap();
+                        wait.await.unwrap();
+                    }
                     let source=query["instrumentId"];
                     assert_eq!(query["toUnix"],900);
                     let directional_short=source==43 && pause.is_none();
@@ -2789,7 +2898,7 @@ mod evaluation_tests {
             assert!(db::artifact(&pool,&job,&config.manual).await.unwrap().is_none());
             let interrupted=matches!(mode,Acquisition::Interrupted|Acquisition::Mismatch);
             let first_read=std::sync::Arc::new(std::sync::atomic::AtomicBool::new(interrupted));
-            let (url,server)=mock_market(Some((pool.clone(),id,rev,first_read.clone())),false).await;
+            let (url,server)=mock_market(Some((pool.clone(),id,rev,first_read.clone())),false,None).await;
             let stop=CancellationToken::new();
             let available=std::sync::atomic::AtomicBool::new(true);
             let job=if interrupted {
