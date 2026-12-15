@@ -20,10 +20,26 @@ pub(crate) struct ExactSnapshot {
 
 #[derive(serde::Serialize)]
 #[serde(untagged)]
-enum TriangleReplay {
+pub(crate) enum TriangleReplay {
     Legacy(TrianglesParams),
     Long(DirectionalTrianglesParams<true>),
     Short(DirectionalTrianglesParams<false>),
+}
+
+impl TriangleReplay {
+    fn indicator(&self) -> &setups_indicators::TriangleParams {
+        match self {
+            Self::Legacy(p) => &p.indicator,
+            Self::Long(p) => p.indicator.params(),
+            Self::Short(p) => p.indicator.params(),
+        }
+    }
+
+    pub(crate) fn scratch_bytes(&self, output: usize, intervals: u64) -> u64 {
+        (output as u64).saturating_mul(16)
+            .saturating_add(intervals * 128)
+            .saturating_add((self.indicator().timeframes.len() as u64 + 1) << 21)
+    }
 }
 
 enum ReplaySource<'a> {
@@ -196,11 +212,7 @@ impl ExactSnapshot {
         // Reserve both phases before I/O. Intervals cannot outnumber the requested
         // minutes or twice the number of retained rows plus one.
         let intervals = |rows: usize| ((to - from) as u64 / 60).min(2 * rows as u64 + 1);
-        let indicator = match &params {
-            TriangleReplay::Legacy(p) => &p.indicator,
-            TriangleReplay::Long(p) => p.indicator.params(),
-            TriangleReplay::Short(p) => p.indicator.params(),
-        };
+        let indicator = params.indicator();
         let frames = indicator.timeframes.len();
         let mut resident = max_snapshot_bytes;
         let mut io_limit = max_snapshot_bytes;
@@ -221,9 +233,7 @@ impl ExactSnapshot {
                 + 2048 + 128 * (touches + 12).min(512);
             max_bytes = max_bytes.min(2usize.saturating_add(figures.saturating_mul(per_setup)));
         }
-        let scratch = |rows| (max_bytes as u64).saturating_mul(16)
-            .saturating_add(intervals(rows) * 128)
-            .saturating_add((frames as u64 + 1) << 21);
+        let scratch = |rows| params.scratch_bytes(max_bytes, intervals(rows));
         let peak = (resident as u64).checked_add(scratch(resident / size_of::<(i64, ExactOhlcv)>()))
             .map(|compute| compute.max(io_limit as u64));
         let Some(peak) = peak.filter(|n| *n < u64::MAX) else {
@@ -380,7 +390,7 @@ impl ExactSnapshot {
         self.replay_setups(Self::directional_params(identity, params)?, opens, max_setups, max_bytes, stopped, |_, _| {})
     }
 
-    fn directional_params(identity: (&str, &str, setups_analytics::TradeDirection), params: &serde_json::Value)
+    pub(crate) fn directional_params(identity: (&str, &str, setups_analytics::TradeDirection), params: &serde_json::Value)
         -> Result<TriangleReplay, setups_optimizer::StudyError> {
         use setups_analytics::TradeDirection::{Long, Short};
         let (id, version, side) = identity;
@@ -398,7 +408,7 @@ impl ExactSnapshot {
         Ok(replay)
     }
 
-    fn replay_setups(
+    pub(crate) fn replay_setups(
         &self, replay: TriangleReplay, opens: std::ops::Range<i64>,
         max_setups: usize, max_bytes: usize, stopped: impl FnMut() -> bool,
         assessed: impl FnMut(i64, bool),
@@ -560,7 +570,7 @@ pub(crate) async fn acquire_scope(
     acquire_instruments(&spec.instruments, cutoff, url, key, limit, cancel, 0).await
 }
 
-async fn acquire_instruments(
+pub(crate) async fn acquire_instruments(
     instruments: &[setups_optimizer::StudyInstrument], cutoff: i64, url: &str, key: &str,
     limit: usize, cancel: &CancellationToken, reserved_start: i64,
 ) -> Result<(Vec<ExactSnapshot>, InstrumentsResponse), JobError> {
@@ -2561,11 +2571,11 @@ mod evaluation_tests {
         }));
         if browser {
             app=app.merge(crate::controls::controls_router(Arc::new(crate::controls::ControlsState {
-                pool:pool.clone(), auth, market_url, market_key:"fixture".into(),
+                pool:pool.clone(), auth, market_url:market_url.clone(), market_key:"fixture".into(),
             })));
         } else {
             app=app.merge(crate::study_actual::study_actual_router(Arc::new(crate::replay::ReplayState {
-                pool:pool.clone(), auth, market_url, market_key:"fixture".into(), limits:Default::default(),
+                pool:pool.clone(), auth, market_url:market_url.clone(), market_key:"fixture".into(), limits:Default::default(),
             })));
         }
         let server=tokio::spawn(async move {axum::serve(listener,app).await.unwrap()});
@@ -2745,6 +2755,38 @@ mod evaluation_tests {
                     assert_eq!(json!(source.tp_pct),cell["tpPct"]);
                     assert_eq!(json!(source.sl_pct),cell["slPct"]);
                     assert_eq!(source.source_identity,snapshot["sourceIdentity"]);
+                    let source=Arc::new(source);
+                    let cancel=CancellationToken::new();
+                    // The pre-S signal seeds a 480-minute cluster. The next close is
+                    // excluded (+200 min); the third starts a new cluster (+600 min).
+                    assert_eq!(source.analytics.cluster_gap_minutes,Some(480));
+                    for cutoff in [12720,48660,48720] {
+                        let actual=source.clone().directional_setups(0,cutoff,&market_url,"fixture",&cancel).await.unwrap().unwrap();
+                        assert_eq!((actual.snapshot.canonical_start,actual.snapshot.cutoff),(0,cutoff));
+                        let ordinary=actual.snapshot.directional_triangle_replay_setups(
+                            (algorithm,"1",source.direction),&source.params,0..cutoff,50_000,8<<20,||false).unwrap().unwrap();
+                        let closes:Vec<_>=ordinary.iter().map(|s|s["closeTimeUnix"].as_i64().unwrap()).collect();
+                        assert_eq!(closes,if cutoff<48720 {vec![720,12720]} else {vec![720,12720,48720]});
+                        assert_eq!(json!(actual.events),json!(&ordinary[2..]));
+                        assert_eq!((actual.raw_count,actual.excluded),((ordinary.len()-1) as u64,1));
+                        eprintln!("{algorithm} cutoff={cutoff} replay={closes:?} actual={} excluded={}",actual.raw_count,actual.excluded);
+                    }
+                    // With no selection context the one-minute window still needs the entire detector prefix.
+                    let mut edge=(*source).clone();
+                    edge.research_period_end_unix=Some(12720);
+                    edge.start_unix=12720.0;
+                    edge.selection_from_open_unix=12660;
+                    edge.analytics.cluster_enabled=false;
+                    let edge=Arc::new(edge);
+                    assert!(edge.clone().directional_setups(0,12660,&market_url,"fixture",&cancel).await.unwrap().is_none());
+                    let actual=edge.directional_setups(0,12720,&market_url,"fixture",&cancel).await.unwrap().unwrap();
+                    assert_eq!((actual.snapshot.canonical_start,actual.raw_count,actual.excluded),(0,1,0));
+                    let ordinary=actual.snapshot.directional_triangle_replay_setups(
+                        (algorithm,"1",source.direction),&source.params,12660..12720,50_000,8<<20,||false).unwrap().unwrap();
+                    assert_eq!(json!(actual.events),json!(ordinary));
+                    drop(actual);
+                    cancel.cancel();
+                    assert_eq!(source.directional_setups(0,12720,&market_url,"fixture",&cancel).await.err(),Some("study_actual_cancelled"));
                     assert_eq!(data["eligibility"]["eligible"],false);
                     let denied=client.post(format!("{url}/{id}/actual/refresh")).header("x-api-key","fixture")
                         .json(&json!({})).send().await.unwrap();
@@ -2913,7 +2955,7 @@ mod evaluation_tests {
             }))
             .route("/v1/candles/tail-batch",post(|Json(body):Json<Value>|async move {
                 let guard=&body["readGuards"][0];
-                assert_eq!(guard["toUnix"],900);
+                assert!(matches!(guard["toUnix"].as_i64(),Some(900|12720|48660|48720)));
                 Json(json!({"checkedAt":"2026-12-04T00:00:00Z","instruments":[{
                     "instrumentId":guard["instrumentId"],"status":"known","earliestStoredOpenTimeUnix":0,
                     "readGuard":{"status":"valid","token":{"epoch":"fixture","revision":"1"}}}]}))
@@ -2928,7 +2970,9 @@ mod evaluation_tests {
                         wait.await.unwrap();
                     }
                     let source=query["instrumentId"];
-                    assert_eq!(query["toUnix"],900);
+                    let to=query["toUnix"];
+                    assert!(matches!(to,900|12720|48660|48720));
+                    assert_eq!(query["fromUnix"],0);
                     let directional_short=source==43 && pause.is_none();
                     if let Some((connection,id,rev,reading))=pause {
                         if source==42 && !reading.load(std::sync::atomic::Ordering::SeqCst) {
@@ -2936,7 +2980,8 @@ mod evaluation_tests {
                         }
                     }
                     let snapshot=if directional_short { mixed_market().0.into_iter().nth(1).unwrap() } else { fixture().0 };
-                    let rows:Vec<_>=snapshot.rows.into_iter().filter(|(at,_)|*at<900).map(|(at,r)|json!({
+                    let rows:Vec<_>=[0,12000,48000].into_iter().flat_map(|offset|snapshot.rows.iter().map(move |(at,r)|(at+offset,r)))
+                        .filter(|(at,_)|*at<to).map(|(at,r)|json!({
                         "instrumentId":source,"openTimeUnix":at,"open":r.open.to_string(),"high":r.high.to_string(),
                         "low":r.low.to_string(),"close":r.close.to_string(),"volume":r.volume.to_string(),"quoteTurnover":"2.00"
                     })).collect();

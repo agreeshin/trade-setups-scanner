@@ -1,4 +1,5 @@
 use super::model::{Source, chart, first_signal_open};
+use crate::optimization::snapshot::exact::{ExactSnapshot, acquire_instruments};
 use crate::replay::ReplayState;
 use futures::FutureExt;
 use serde_json::{Value, json};
@@ -45,9 +46,8 @@ enum ActualReplay {
 
 #[derive(serde::Serialize)]
 #[serde(untagged)]
-enum ActualEvent {
+pub(crate) enum ActualEvent {
     Legacy(setups_domain::SpikeSetup),
-    #[cfg(feature = "replay-test-support")]
     Module(Value),
 }
 
@@ -55,13 +55,67 @@ impl ActualEvent {
     fn signal(&self) -> Result<(i64, i64, &str), &'static str> {
         match self {
             Self::Legacy(setup) => Ok((setup.open_time_unix, setup.close_time_unix, &setup.close_price)),
-            #[cfg(feature = "replay-test-support")]
             Self::Module(event) => Ok((
                 event["openTimeUnix"].as_i64().ok_or("study_actual_output_invalid")?,
                 event["closeTimeUnix"].as_i64().ok_or("study_actual_output_invalid")?,
                 event["closePrice"].as_str().ok_or("study_actual_output_invalid")?,
             )),
         }
+    }
+}
+
+pub(crate) struct DirectionalSetups {
+    pub snapshot: ExactSnapshot,
+    pub events: Vec<ActualEvent>,
+    pub raw_count: u64,
+    pub excluded: u64,
+    // The frozen bars and retained events remain charged until their consumer drops them.
+    _memory: crate::resources::ComputeLease,
+}
+
+impl Source {
+    /// Internal per-instrument replay only. No actual job, cache publication or outcome calculation.
+    pub(crate) async fn directional_setups(
+        self: Arc<Self>, index: usize, cutoff: i64, url: &str, key: &str, cancel: &CancellationToken,
+    ) -> Result<Option<DirectionalSetups>, &'static str> {
+        let instrument = self.instruments.get(index).ok_or("study_actual_instrument_unavailable")?;
+        let params = ExactSnapshot::directional_params((&self.algorithm_id, &self.algorithm_version, self.direction), &self.params)
+            .map_err(|_| "study_actual_source_invalid")?;
+        let first = first_signal_open(self.replay_start()?);
+        let from = self.selection_from_open_unix.max(0);
+        if self.continuous || cutoff <= 0 || cutoff % 60 != 0 || from % 60 != 0 || from > first.max(0) {
+            return Err("study_actual_source_invalid");
+        }
+        if first >= cutoff { return Ok(None); }
+        let scratch = params.scratch_bytes(MAX_INSTRUMENT_OUTPUT, 0);
+        let budget = crate::resources::ComputeBudget::process();
+        let mut memory = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err("study_actual_cancelled"),
+            lease = budget.reserve_replay(MAX_INPUT_BYTES as u64 + scratch) => lease.map_err(|_| "study_actual_input_budget_exceeded")?,
+        };
+        let (mut inputs, _) = acquire_instruments(std::slice::from_ref(instrument), cutoff, url, key, MAX_INPUT_BYTES, cancel, 0)
+            .await.map_err(|e| if cancel.is_cancelled() { "study_actual_cancelled" } else { e.code })?;
+        let snapshot = inputs.pop().expect("one resolved triangle instrument");
+        if (cutoff - snapshot.canonical_start) / 60 > i32::MAX as i64 { return Err("study_actual_period_budget_exceeded"); }
+        memory.trim_replay(snapshot.retained_bytes() as u64, scratch);
+        let cpu = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err("study_actual_cancelled"),
+            lease = memory.acquire_reserved_cpu() => lease,
+        };
+        let token = cancel.child_token();
+        let _guard = token.clone().drop_guard();
+        tokio::task::spawn_blocking(move || {
+            let _cpu = cpu;
+            let events = snapshot.replay_setups(params, from..cutoff, 50_000, MAX_INSTRUMENT_OUTPUT,
+                || token.is_cancelled(), |_, _| {}).map_err(|_| "study_actual_replay_failed")?
+                .ok_or("study_actual_cancelled")?;
+            let events = events.into_iter().map(ActualEvent::Module).collect();
+            let (_, events, raw_count, excluded) = select_events(&self, index, events, cutoff)?;
+            if token.is_cancelled() { return Err("study_actual_cancelled"); }
+            Ok(Some(DirectionalSetups { snapshot, events, raw_count, excluded, _memory: memory }))
+        }).await.map_err(|_| "study_actual_replay_failed")?
     }
 }
 
@@ -846,6 +900,24 @@ fn ohlc(rows: &[CandleDto]) -> Result<Vec<OhlcCandle>, &'static str> {
         .collect()
 }
 
+fn select_events(source: &Source, index: usize, setups: Vec<ActualEvent>, cutoff: i64)
+    -> Result<(Vec<AnalyticsSetup>, Vec<ActualEvent>, u64, u64), &'static str> {
+    let instrument = &source.instruments[index];
+    let raw = setups.iter().map(|event| {
+        let (open_time_unix, close_time_unix, price) = event.signal()?;
+        Ok(AnalyticsSetup {
+            exchange_code: instrument.exchange.clone(), category: instrument.category.clone(),
+            symbol: instrument.symbol.clone(), open_time_unix, close_time_unix, close_price: price.to_owned(),
+        })
+    }).collect::<Result<Vec<_>, &'static str>>()?;
+    let (selected, raw_count, excluded) = emitted(source, &raw, cutoff)?;
+    let selected_times: BTreeSet<_> = selected.iter().map(|s| s.close_time_unix).collect();
+    let exported = setups.into_iter().zip(raw)
+        .filter_map(|(event, setup)| selected_times.contains(&setup.close_time_unix).then_some(event))
+        .collect();
+    Ok((selected, exported, raw_count, excluded))
+}
+
 pub(crate) fn emitted(
     source: &Source,
     all: &[AnalyticsSetup],
@@ -1159,23 +1231,9 @@ async fn compute(
             return Err("study_actual_cancelled");
         }
         drop(data);
-        let raw: Vec<_> = setups
-            .iter()
-            .map(|event| {
-                let (open_time_unix, close_time_unix, price) = event.signal()?;
-                Ok(AnalyticsSetup {
-                    exchange_code: instrument.exchange.clone(), category: instrument.category.clone(),
-                    symbol: instrument.symbol.clone(), open_time_unix, close_time_unix, close_price: price.to_owned(),
-                })
-            })
-            .collect::<Result<_, &'static str>>()?;
-        let (selected, raw_count, excluded) = emitted(&source, &raw, job.cutoff)?;
+        let (selected, exported, raw_count, excluded) = select_events(&source, index, setups, job.cutoff)?;
         raw_total += raw_count;
         excluded_total += excluded;
-        let selected_times: BTreeSet<_> = selected.iter().map(|s| s.close_time_unix).collect();
-        let exported: Vec<_> = setups.into_iter().zip(raw)
-            .filter_map(|(event, setup)| selected_times.contains(&setup.close_time_unix).then_some(event))
-            .collect();
         let (evaluation_result, evaluate_ms) = observe_stage(
             job,
             index,
