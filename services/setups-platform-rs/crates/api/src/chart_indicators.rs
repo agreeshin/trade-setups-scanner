@@ -108,7 +108,7 @@ async fn prepare(state: &ChartState, request: Request) -> Result<contract::Respo
                     timeframe,
                     &before,
                     &mut budget,
-                    request.instances.iter().any(|i| matches!(i, Instance::Triangles { .. })),
+                    request.instances.iter().any(|i| matches!(i, Instance::Triangles { .. } | Instance::Bullish { .. } | Instance::Bearish { .. })),
                 )
                 .await?,
             );
@@ -173,7 +173,7 @@ async fn prepare(state: &ChartState, request: Request) -> Result<contract::Respo
                 name: "zones",
                 quality: result.quality.clone(),
             }],
-            Instance::Triangles { .. } => vec![OutputReadiness {
+            Instance::Triangles { .. } | Instance::Bullish { .. } | Instance::Bearish { .. } => vec![OutputReadiness {
                 name: "triangles",
                 quality: result.quality.clone(),
             }],

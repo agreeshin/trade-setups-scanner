@@ -33,6 +33,22 @@ pub struct Scope {
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(tag = "definitionId", deny_unknown_fields)]
 pub enum Instance {
+    #[serde(rename = "triangles_bullish")]
+    Bullish {
+        #[serde(rename = "instanceId")]
+        instance_id: String,
+        version: u16,
+        #[serde(default)]
+        params: setups_indicators::DirectionalTriangles<true>,
+    },
+    #[serde(rename = "triangles_bearish")]
+    Bearish {
+        #[serde(rename = "instanceId")]
+        instance_id: String,
+        version: u16,
+        #[serde(default)]
+        params: setups_indicators::DirectionalTriangles<false>,
+    },
     #[serde(rename = "triangles")]
     Triangles {
         #[serde(rename = "instanceId")]
@@ -165,12 +181,14 @@ impl Instance {
             | Self::Rsi { instance_id, .. }
             | Self::Divergence { instance_id, .. }
             | Self::Triangles { instance_id, .. }
+            | Self::Bullish { instance_id, .. } | Self::Bearish { instance_id, .. }
             | Self::Imbalance { instance_id, .. } => instance_id,
         }
     }
     pub fn input_timeframe<'a>(&self, chart: &'a str) -> &'a str {
         match self {
-            Self::Pivot { .. } | Self::Imbalance { .. } | Self::Triangles { .. } => "1m",
+            Self::Pivot { .. } | Self::Imbalance { .. } | Self::Triangles { .. }
+            | Self::Bullish { .. } | Self::Bearish { .. } => "1m",
             Self::Rsi { .. } | Self::Divergence { .. } => chart,
         }
     }
@@ -192,6 +210,8 @@ impl Instance {
             ) => a == b && av == bv,
             (Self::Imbalance { params: a, .. }, Self::Imbalance { params: b, .. }) => a == b,
             (Self::Triangles { params: a, version: av, .. }, Self::Triangles { params: b, version: bv, .. }) => av == bv && a == b,
+            (Self::Bullish { params: a, version: av, .. }, Self::Bullish { params: b, version: bv, .. }) => av == bv && a == b,
+            (Self::Bearish { params: a, version: av, .. }, Self::Bearish { params: b, version: bv, .. }) => av == bv && a == b,
             _ => false,
         }
     }
@@ -253,6 +273,8 @@ impl Request {
                         && (1..=10_080).contains(&params.max_distance)
                         && (1..=32).contains(&params.min_multiplicity)
                 }
+                Instance::Bullish { version, params, .. } => *version == 1 && params.params().validate().is_ok(),
+                Instance::Bearish { version, params, .. } => *version == 1 && params.params().validate().is_ok(),
                 Instance::Triangles { version, params, .. } => {
                     *version == 1 && params.validate().is_ok()
                         && params.timeframes.iter().all(|tf| TIMEFRAMES.contains(&tf.as_str()))

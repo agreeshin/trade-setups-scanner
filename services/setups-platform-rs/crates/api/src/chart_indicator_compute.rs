@@ -72,8 +72,8 @@ pub async fn calculate(
     input: &Prepared,
 ) -> Result<ResultInstance, ChartError> {
     match instance {
-        Instance::Triangles { params, .. } => {
-            super::triangles::calculate(state, instance, params, scope, input).await
+        Instance::Triangles { .. } | Instance::Bullish { .. } | Instance::Bearish { .. } => {
+            super::triangles::calculate(state, instance, scope, input).await
         }
         Instance::Rsi { params, .. } => rsi(instance.clone(), *params, scope, input).await,
         Instance::Pivot { params, .. } => pivot(state, instance.clone(), *params, scope, input).await,

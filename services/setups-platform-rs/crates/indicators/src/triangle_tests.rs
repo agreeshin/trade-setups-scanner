@@ -514,6 +514,40 @@ fn retained_capacity_plateaus_with_active_tracking() {
 }
 
 #[test]
+fn directional_selection_precedes_cross_frame_reservations() {
+    for (bull, expected) in [(true, Bullish), (false, Bearish)] {
+        for earlier in ["neutral", "opposite", "disabled", "enabled"] {
+            let p = TriangleParams {
+                timeframes: vec!["2m".into(), "1m".into()],
+                bullish: bull, bearish: !bull,
+                bullish_descending: false, bearish_descending: false,
+                min_compression_pct: 20., ..params()
+            };
+            let mut e = TriangleEngine::new(p).unwrap();
+            e.1 = Some(vec![None; 2]);
+            let mut events = Vec::new();
+            for minute in 1..=24 {
+                for (tf, scale) in [("2m", 2), ("1m", 1)] {
+                    if minute % scale != 0 { continue; }
+                    let i = minute / scale - 1;
+                    let j = if scale == 1 { i - 12 } else { i };
+                    let mut b = bar(j, if scale == 2 && earlier == "disabled" { Descending } else { Ascending });
+                    b.open_at = i * scale * 60;
+                    if i == 0 && (scale == 1 || earlier != "neutral") {
+                        let price = if bull ^ (scale == 2 && earlier == "opposite") { f(20) } else { f(180) };
+                        b.open = price; b.high = price; b.low = price; b.close = price;
+                    }
+                    events.extend(e.step(tf, minute * 60, Some(b)).unwrap());
+                }
+            }
+            assert_eq!(events.len(), 1, "{expected:?} {earlier}: {events:?}");
+            assert_eq!(events[0].direction, expected);
+            assert_eq!(events[0].timeframe, if earlier == "enabled" { "2m" } else { "1m" });
+        }
+    }
+}
+
+#[test]
 fn ordered_tie_break_and_bounded_streams() {
     for order in [["2m", "1m"], ["1m", "2m"]] {
         let mut e = TriangleEngine::new(TriangleParams {

@@ -247,9 +247,115 @@ fn triangle_contract_preserves_priority_and_rejects_bad_periods() {
     let req = normalize(tfs.clone()).unwrap();
     assert_eq!(json!(req.instances[0])["params"]["timeframes"], tfs);
     let defs = json!(catalog::catalog());
-    let def = defs["definitions"].as_array().unwrap().iter().find(|d| d["id"] == "triangles").unwrap();
-    assert_eq!(def["outputs"][0]["name"], "triangles");
-    assert_eq!(def["parameters"].as_array().unwrap().len(), json!(setups_indicators::TriangleParams::default()).as_object().unwrap().len());
+    let defs = defs["definitions"].as_array().unwrap();
+    assert!(!defs.iter().any(|d| d["id"] == "triangles"));
+    for (side, other, label) in [("bullish", "bearish", "Бычьи треугольники"), ("bearish", "bullish", "Медвежьи треугольники")] {
+        let id = format!("triangles_{side}");
+        let def = defs.iter().find(|d| d["id"] == id).unwrap();
+        assert_eq!(def["name"], label);
+        assert_eq!(def["outputs"][0]["name"], "triangles");
+        let mut node = triangles(json!(["1m"]));
+        node["definitionId"] = json!(id);
+        let parsed = serde_json::from_value::<Instance>(node.clone()).unwrap();
+        let params = &json!(parsed)["params"];
+        assert_eq!(def["parameters"].as_array().unwrap().len(), params.as_object().unwrap().len());
+        for suffix in ["Ascending", "Descending", "Symmetrical"] {
+            assert_eq!(params[format!("{side}{suffix}")], true);
+        }
+        for field in ["bullish".into(), "bearish".into(), "direction".into(), format!("{other}Ascending"), format!("{other}Descending"), format!("{other}Symmetrical")] {
+            assert!(params.get(&field).is_none());
+            let mut bad = node.clone();
+            bad["params"][field] = json!(false);
+            assert!(serde_json::from_value::<Instance>(bad).is_err());
+        }
+        node["version"] = json!(2);
+        assert!(serde_json::from_value::<Request>(body("1m", 0, 60, 60, vec![node])).unwrap().normalize().is_err());
+    }
+}
+
+#[tokio::test]
+async fn triangle_joint_cache_reuses_both_streams_and_only_steps_the_tail() {
+    let mut rows = vec![];
+    for (start, initial) in [(0, "20"), (13, "180")] {
+        for i in 0..12 {
+            let at = (start + i) * 60;
+            rows.push(if i == 0 { candle_low(at, initial, initial, initial) } else {
+                candle_low(at, match i { 4 => "80", 8 => "88", _ => "98" },
+                    if matches!(i, 2 | 6 | 10) { "120" } else { "102" }, "100")
+            });
+        }
+    }
+    rows.push(candle_low(1500, "98", "102", "100"));
+    let f = fixture(rows, vec![], 0).await;
+    let nodes = ["triangles_bullish", "triangles_bearish"].map(|id| json!({
+        "definitionId":id,"instanceId":id,"version":1,"params":{"timeframes":["1m"],
+        "leftBars":1,"rightBars":1,"atrPeriod":2,"minWaveAtr":0.2,"minHeightAtr":1.0,"minCompressionPct":20.0}}));
+    let get = async |at| {
+        let (code, response) = request(&f, body("1h", 0, 3600, at, nodes.to_vec())).await;
+        assert_eq!(code, StatusCode::OK, "{response}");
+        response["instances"].clone()
+    };
+    let first = get(1500).await;
+    for i in [0, 1] {
+        assert_eq!(first[i]["triangles"][0]["direction"], ["bullish", "bearish"][i], "{first}");
+        assert_eq!(first[i]["triangles"][0]["availableAt"], [720, 1500][i]);
+    }
+    let cache = &f.state.indicator_triangles;
+    assert_eq!(cache.lock().await.steps, 50);
+    assert_eq!(get(1500).await, first);
+    assert_eq!(cache.lock().await.steps, 50);
+    let extended = get(1560).await;
+    {
+        let mut c = cache.lock().await;
+        assert_eq!(c.steps, 52);
+        assert_eq!(c.entries.len(), 2);
+        assert!(c.entries.iter().all(|h| h.processed_minutes == 1));
+        c.check_joint_limits();
+        c.entries.clear();
+    }
+    assert_eq!(get(1560).await, extended);
+    assert_eq!(cache.lock().await.steps, 104);
+}
+
+#[tokio::test]
+async fn triangle_directional_joint_matches_solo_and_legacy_stays_neutral() {
+    for (winner, price) in [(0, "140"), (1, "60")] {
+        let mut rows: Vec<_> = (0..12).map(|i| {
+            let high = if matches!(i, 2 | 6 | 10) { "120" } else { "102" };
+            let low = match i { 4 => "80", 8 => "88", _ => "98" };
+            candle_low(i * 60, low, high, "100")
+        }).collect();
+        rows.push(candle_low(720, "55", "145", price));
+        let f = fixture(rows, vec![], 0).await;
+        let nodes = ["triangles_bullish", "triangles_bearish", "triangles"].map(|id| json!({
+            "definitionId":id,"instanceId":id,"version":1,"params":{"timeframes":["1m"],
+            "leftBars":1,"rightBars":1,"atrPeriod":2,"minWaveAtr":0.2,"breakoutAtr":0.0,
+            "minHeightAtr":1.0,"minCompressionPct":20.0}}));
+        let get = async |at, instances| {
+            let (code, response) = request(&f, body("1h", 0, 3600, at, instances)).await;
+            assert_eq!(code, StatusCode::OK, "{response}");
+            response["instances"].clone()
+        };
+        let mut legacy = nodes[2].clone();
+        legacy["params"][if winner == 0 { "bearish" } else { "bullish" }] = json!(false);
+        assert_eq!(get(720, vec![legacy]).await[0]["triangles"][0]["direction"], "neutral");
+        assert_eq!(get(720, vec![nodes[winner].clone()]).await[0]["triangles"], json!([]));
+        let joint = get(780, nodes.to_vec()).await;
+        assert_eq!(joint[winner]["triangles"][0]["direction"], ["bullish", "bearish"][winner]);
+        assert_eq!(joint[winner]["triangles"][0]["availableAt"], 780);
+        assert_eq!(joint[1 - winner]["triangles"], json!([]));
+        assert_eq!(joint[2]["triangles"][0]["availableAt"], 720);
+        for i in [0, 1] {
+            assert_eq!(get(780, vec![nodes[i].clone()]).await[0], joint[i]);
+        }
+        let mut disabled = nodes[winner].clone();
+        disabled["params"][if winner == 0 { "bullishAscending" } else { "bearishAscending" }] = json!(false);
+        assert_eq!(get(780, vec![disabled]).await[0]["triangles"], json!([]));
+        let prefix = get(779, nodes.to_vec()).await;
+        assert_eq!(prefix[0]["triangles"], json!([]));
+        assert_eq!(prefix[1]["triangles"], json!([]));
+        assert_eq!(prefix[2]["triangles"][0]["direction"], "neutral");
+    }
 }
 
 #[tokio::test]
@@ -302,7 +408,7 @@ async fn triangles_continue_partial_bucket_only_on_identical_prefix() {
     let query = |minutes: i64| body("1m", 0, 1440, minutes * 60, vec![node.clone()]);
     let seed = fixture(rows.clone(), vec![], 0).await;
     assert_eq!(request(&seed, query(23)).await.0, StatusCode::OK);
-    let prefix = seed.state.indicator_triangles.lock().await.clone().unwrap();
+    let prefix = seed.state.indicator_triangles.lock().await.entries.back().unwrap().clone();
     assert_eq!(prefix.processed_minutes, 23);
     for (change, expected) in [("same", 1), ("volume", 24), ("gap", 24)] {
         let mut input = rows.clone();
@@ -312,10 +418,11 @@ async fn triangles_continue_partial_bucket_only_on_identical_prefix() {
             _ => {}
         }
         let f = fixture(input, vec![], 0).await;
-        *f.state.indicator_triangles.lock().await = Some(prefix.clone());
+        f.state.indicator_triangles.lock().await.entries.push_back(prefix.clone());
         let (status, extended) = request(&f, query(24)).await;
         assert_eq!(status, StatusCode::OK);
-        let history = f.state.indicator_triangles.lock().await.take().unwrap();
+        let history = f.state.indicator_triangles.lock().await.entries.pop_back().unwrap();
+        assert!(f.state.indicator_triangles.lock().await.entries.is_empty());
         assert_eq!(history.processed_minutes, expected, "{change}");
         let (status, fresh) = request(&f, query(24)).await;
         assert_eq!(status, StatusCode::OK);
@@ -420,17 +527,17 @@ async fn triangles_reuse_canonical_prefix_beyond_input_page_limit() {
         let at = minutes * 60;
         let (status, _) = request(&f, body("1m", at - 600, at, at, vec![node.clone()])).await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(f.state.indicator_triangles.lock().await.as_ref().unwrap().processed_minutes, expected);
+        assert_eq!(f.state.indicator_triangles.lock().await.entries.back().unwrap().processed_minutes, expected);
     }
     let (status, first) = request(&f, body("1m", end - 600, end, end, vec![node.clone()])).await;
     assert_eq!(status, StatusCode::OK, "{first}");
     assert_eq!(first["manifests"][0]["inputCount"], count);
     assert_eq!(first["instances"][0]["quality"]["status"], "ready");
-    let cached = f.state.indicator_triangles.lock().await.clone().unwrap();
+    let cached = f.state.indicator_triangles.lock().await.entries.back().unwrap().clone();
     f.source.requests.lock().unwrap().clear();
     let (status, second) = request(&f, body("5m", end - 1200, end, end, vec![node])).await;
     assert_eq!(status, StatusCode::OK, "{second}");
-    assert!(Arc::ptr_eq(&cached, f.state.indicator_triangles.lock().await.as_ref().unwrap()));
+    assert!(Arc::ptr_eq(&cached, f.state.indicator_triangles.lock().await.entries.back().unwrap()));
     assert!(!f.source.requests.lock().unwrap().iter().any(|(kind, _)| kind == "raw"));
 }
 
@@ -470,7 +577,7 @@ async fn triangles_mixed_load_and_permit_recovery() {
         }
     }
     check_recovery();
-    assert!(f.state.indicator_triangles.lock().await.is_none());
+    assert!(f.state.indicator_triangles.lock().await.entries.is_empty());
     f.source.requests.lock().unwrap().clear();
 
     let shared = &f;
@@ -588,7 +695,7 @@ async fn triangles_asof_resource_parity() {
     let (first, full) = cold.await;
     let (repeat, reused) = measure(&f.app, "repeat", end - 60).await;
     let (extended, tail) = measure(&f.app, "asOf+60", end).await;
-    let processed = f.state.indicator_triangles.lock().await.as_ref().unwrap().processed_minutes;
+    let processed = f.state.indicator_triangles.lock().await.entries.back().unwrap().processed_minutes;
     eprintln!("asOf+60 adapter_minutes={processed}");
     assert_eq!(processed, 1);
     let fresh = super::super::chart_router(Arc::new(ChartState::new(

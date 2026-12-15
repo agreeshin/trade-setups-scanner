@@ -144,6 +144,12 @@ pub struct TriangleStream {
 }
 
 impl TriangleStream {
+    pub(super) fn directional(params: TriangleParams, start: i64) -> Result<Self, Error> {
+        let mut stream = Self::new(params, start)?;
+        stream.engine.1 = Some(vec![None; stream.buckets.len()]);
+        Ok(stream)
+    }
+
     pub fn new(params: TriangleParams, start: i64) -> Result<Self, Error> {
         if start % 60 != 0 {
             return Err(Error::InvalidTimestamp);
@@ -196,7 +202,7 @@ impl TriangleStream {
         context: &'static str,
     ) -> Result<Vec<u8>, Error> {
         source.validate()?;
-        if source.timeframe != Timeframe::MINUTE || source.canonical_start != self.start {
+        if self.engine.1.is_some() || source.timeframe != Timeframe::MINUTE || source.canonical_start != self.start {
             return Err(Error::IncompatibleCheckpoint);
         }
         checkpoint::encode(

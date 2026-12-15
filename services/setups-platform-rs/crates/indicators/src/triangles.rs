@@ -176,6 +176,53 @@ impl TriangleParams {
     }
 }
 
+/// Direction belongs to the definition, never to the editable parameter map.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DirectionalTriangles<const BULLISH: bool>(TriangleParams);
+
+impl<const B: bool> DirectionalTriangles<B> {
+    pub const ID: &'static str = if B { "triangles_bullish" } else { "triangles_bearish" };
+    pub const NAME: &'static str = if B { "Бычьи треугольники" } else { "Медвежьи треугольники" };
+
+    fn editable(key: &str) -> bool {
+        !matches!(key, "bullish" | "bearish") && !key.starts_with(if B { "bearish" } else { "bullish" })
+    }
+
+    pub fn params(&self) -> &TriangleParams { &self.0 }
+
+    pub fn stream(&self, start: i64) -> Result<TriangleStream, Error> {
+        TriangleStream::directional(self.0.clone(), start)
+    }
+}
+
+impl<const B: bool> Default for DirectionalTriangles<B> {
+    fn default() -> Self {
+        Self(TriangleParams { bullish: B, bearish: !B, ..Default::default() })
+    }
+}
+
+impl<const B: bool> Serialize for DirectionalTriangles<B> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut value = serde_json::to_value(&self.0).map_err(serde::ser::Error::custom)?;
+        value.as_object_mut().expect("triangle parameters").retain(|k, _| Self::editable(k));
+        value.serialize(serializer)
+    }
+}
+
+impl<'de, const B: bool> Deserialize<'de> for DirectionalTriangles<B> {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        use serde::de::Error as _;
+        let value = serde_json::Value::deserialize(d)?;
+        if !value.as_object().is_some_and(|map| map.keys().all(|k| Self::editable(k))) {
+            return Err(D::Error::custom("invalid directional triangle parameters"));
+        }
+        let mut params: TriangleParams = serde_json::from_value(value).map_err(D::Error::custom)?;
+        params.bullish = B;
+        params.bearish = !B;
+        Ok(Self(params))
+    }
+}
+
 macro_rules! variants {($name:ident,$($v:ident),+) => {
     #[derive(Debug,Clone,Copy,PartialEq,Eq,Serialize,Deserialize)]
     #[serde(rename_all="camelCase")]
@@ -241,6 +288,9 @@ pub struct Triangle {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Tracking {
+    // Directional streams only: retain the original slope after delayed disclosure.
+    #[serde(skip)]
+    projection_at: Option<i64>,
     figure: Triangle,
     initial_upper: Fixed,
     initial_lower: Fixed,
@@ -265,7 +315,7 @@ struct Run {
     last: Option<(i64, usize)>,
 }
 #[derive(Debug, Clone)]
-pub struct TriangleEngine(Run);
+pub struct TriangleEngine(Run, Option<Vec<Option<Tracking>>>);
 
 #[path = "triangle_stream.rs"]
 mod minute_stream;
@@ -398,6 +448,7 @@ impl Stream {
         end: i64,
         atr: f64,
         floor: i64,
+        mut pending: Option<&mut Option<Tracking>>,
     ) -> Option<Tracking> {
         if self.pivots.len() < p.min_touches {
             return None;
@@ -611,14 +662,21 @@ impl Stream {
                 pole,
                 retest_at: None,
             };
-            return Some(Tracking {
+            let tracking = Tracking {
+                projection_at: None,
                 figure,
                 initial_upper: ue,
                 initial_lower: le,
                 length,
                 volume: (volumes[0] + volumes[1]) / length as f64,
                 streak: 0,
-            });
+            };
+            // A neutral suffix cannot win over an already directional shorter suffix.
+            if direction == Neutral && let Some(slot) = pending.as_deref_mut() {
+                if slot.is_none() { *slot = Some(tracking); }
+                continue;
+            }
+            return Some(tracking);
         }
         None
     }
@@ -627,7 +685,7 @@ impl Stream {
 impl Tracking {
     fn advance(&mut self, p: &TriangleParams, b: TriangleBar, end: i64, atr: f64) -> bool {
         let t = &mut self.figure;
-        let elapsed = (end - t.start_at) as f64 / (t.available_at - t.start_at) as f64;
+        let elapsed = (end - t.start_at) as f64 / (self.projection_at.unwrap_or(t.available_at) - t.start_at) as f64;
         let project =
             |a: Fixed, b: Fixed| price(a.units() as f64 + (b.units() - a.units()) as f64 * elapsed);
         self.length += 1;
@@ -713,9 +771,10 @@ impl TriangleEngine {
             params,
             streams,
             last: None,
-        }))
+        }, None))
     }
     pub fn encode_checkpoint(&self, source: &Identity) -> Result<Vec<u8>, Error> {
+        if self.1.is_some() { return Err(Error::IncompatibleCheckpoint); }
         source.validate()?;
         checkpoint::encode("triangles", (source, &self.0))
     }
@@ -762,7 +821,7 @@ impl TriangleEngine {
                 return Err(Error::InvalidCheckpoint);
             }
         }
-        Ok(Self(run))
+        Ok(Self(run, None))
     }
     pub fn step(
         &mut self,
@@ -819,11 +878,13 @@ impl TriangleEngine {
             .max()
             .unwrap_or(i64::MIN);
         let s = &mut streams[i];
+        let mut pending = self.1.as_mut().map(|slots| &mut slots[i]);
         let atr = s.atr.update(bar.map(|b| (b.high, b.low, b.close)))?;
         *last = Some((close_at, i));
         s.through = Some(close_at);
         let mut output = Vec::new();
         let Some(bar) = bar else {
+            if let Some(slot) = pending { *slot = None; }
             s.bars.clear();
             s.pivots.clear();
             if let Some(mut tracked) = s.tracking.take()
@@ -857,11 +918,31 @@ impl TriangleEngine {
                 return Ok(output);
             }
         }
+        // Only a confirmed side can reserve. Keep the original projection origin
+        // internally for retests, but never backdate public availability.
+        if let Some(slot) = pending.as_deref_mut()
+            && let Some(mut t) = slot.take()
+            && !blocked && t.figure.start_at >= floor
+            && t.advance(p, bar, close_at, atr)
+        {
+            if t.figure.direction == Neutral {
+                *slot = Some(t);
+            } else {
+                t.figure.id = format!("tri:confirmed:v1:{tf}:{}:{close_at}", t.figure.start_at);
+                t.projection_at = Some(t.figure.available_at);
+                t.figure.available_at = close_at;
+                output.push(t.figure.clone());
+                s.reserved_to = Some(close_at);
+                s.tracking = Some(t);
+                return Ok(output);
+            }
+        }
         if !blocked
             && pivot
             && atr > 0.
-            && let Some(t) = s.detect(p, tf, close_at, atr, floor)
+            && let Some(t) = s.detect(p, tf, close_at, atr, floor, pending.as_deref_mut())
         {
+            if let Some(slot) = pending { *slot = None; }
             s.reserved_to = Some(close_at);
             output.push(t.figure.clone());
             s.tracking = Some(t);

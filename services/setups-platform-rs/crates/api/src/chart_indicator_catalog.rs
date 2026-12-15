@@ -3,6 +3,7 @@
 use super::super::TIMEFRAMES;
 use super::contract::*;
 use serde::Serialize;
+use setups_indicators::DirectionalTriangles;
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -14,6 +15,8 @@ pub struct Catalog {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Definition {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    name: Option<&'static str>,
     id: &'static str,
     version: u16,
     parameters: Vec<serde_json::Value>,
@@ -110,8 +113,7 @@ fn output(
         decimal_places: ready.then_some(8),
     }
 }
-fn triangle_parameters() -> Vec<serde_json::Value> {
-    let defaults = serde_json::json!(setups_indicators::TriangleParams::default());
+fn triangle_parameters(defaults: serde_json::Value) -> Vec<serde_json::Value> {
     defaults.as_object().expect("triangle parameters are an object").iter().map(|(name, value)| {
         if name == "timeframes" {
             return serde_json::json!({"name":name,"kind":"timeframes","default":value,"choices":TIMEFRAMES});
@@ -137,11 +139,20 @@ pub fn catalog() -> Catalog {
         canonical_start: "first_compatible_closed_bar_from_raw_earliest",
         gaps,
     };
+    let triangles = |id, name, defaults, color| Definition {
+        id, name: Some(name), version: 1,
+        parameters: triangle_parameters(defaults),
+        input: input("1m", "explicit_gap_then_new_warmup"),
+        outputs: vec![output("triangles", "objects", "quote", "price_overlay", true)],
+        presentation_defaults: Presentation { color, width: 2, line_style: "solid", overbought: None, oversold: None, scale_min: None, scale_max: None, show_divergences: false, based_on_price_extrema: false, show_bollinger_bands: false, multiplier: None, bullish_color: Some("#22c55e"), bearish_color: Some("#ef4444"), bullish_opacity: None, bearish_opacity: None },
+    };
+    type Bull = DirectionalTriangles<true>;
+    type Bear = DirectionalTriangles<false>;
     Catalog {
         schema_version: 1,
         definitions: vec![
             Definition {
-                id: "pivot-high-ray",
+                id: "pivot-high-ray", name: None,
                 version: 2,
                 parameters: vec![
                     parameter("leftMinutes", 720),
@@ -172,7 +183,7 @@ pub fn catalog() -> Catalog {
                 },
             },
             Definition {
-                id: "rsi-wilder",
+                id: "rsi-wilder", name: None,
                 version: 1,
                 parameters: vec![parameter("length", 14)],
                 input: input("chart_timeframe", "explicit_gap_then_new_warmup"),
@@ -200,7 +211,7 @@ pub fn catalog() -> Catalog {
                 },
             },
             Definition {
-                id: "rsi-divergence",
+                id: "rsi-divergence", name: None,
                 version: 2,
                 parameters: vec![
                     parameter("length", 14),
@@ -237,19 +248,14 @@ pub fn catalog() -> Catalog {
                 },
             },
             Definition {
-                id: "imbalance", version: 1,
+                id: "imbalance", version: 1, name: None,
                 parameters: vec![serde_json::json!({"name":"timeframes","kind":"timeframes","default":["1h","4h","1d","1w"],"choices":IMBALANCE_TIMEFRAMES}), serde_json::json!({"name":"minWidthPercent","kind":"number","default":1,"minimum":0,"maximum":10000})],
                 input: input("1m", "explicit_gap_then_new_warmup"),
                 outputs: vec![output("imbalance-segments", "objects", "quote", "price_overlay", true)],
                 presentation_defaults: Presentation { color: "#ef4444", width: 1, line_style: "dashed", overbought: None, oversold: None, scale_min: None, scale_max: None, show_divergences: false, based_on_price_extrema: false, show_bollinger_bands: false, multiplier: None, bullish_color: None, bearish_color: None, bullish_opacity: None, bearish_opacity: None },
             },
-            Definition {
-                id: "triangles", version: 1,
-                parameters: triangle_parameters(),
-                input: input("1m", "explicit_gap_then_new_warmup"),
-                outputs: vec![output("triangles", "objects", "quote", "price_overlay", true)],
-                presentation_defaults: Presentation { color: "#22c55e", width: 2, line_style: "solid", overbought: None, oversold: None, scale_min: None, scale_max: None, show_divergences: false, based_on_price_extrema: false, show_bollinger_bands: false, multiplier: None, bullish_color: Some("#22c55e"), bearish_color: Some("#ef4444"), bullish_opacity: None, bearish_opacity: None },
-            },
+            triangles(Bull::ID, Bull::NAME, serde_json::json!(Bull::default()), "#22c55e"),
+            triangles(Bear::ID, Bear::NAME, serde_json::json!(Bear::default()), "#ef4444"),
         ],
         limits: Limits {
             max_instances: 8,
