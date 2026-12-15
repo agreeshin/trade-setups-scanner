@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use setups_domain::{
     MINUTE_SECONDS, RecommendationDirection,
-    triangles::{SignalMode, TrianglesParams},
+    triangles::{DirectionalTrianglesParams, SignalMode, TrianglesParams},
 };
 use setups_indicators::{
     Error, Fixed, Identity, Triangle, TriangleDirection, TriangleMinute, TriangleState,
@@ -61,6 +61,19 @@ pub struct TriangleDetector {
 }
 
 impl TriangleDetector {
+    pub fn new_directional<const B: bool>(params: DirectionalTrianglesParams<B>, canonical_start: i64) -> Result<Self, Error> {
+        Ok(Self { stream: params.indicator.stream(canonical_start)?, mode: params.signal_mode })
+    }
+
+    pub fn from_directional_checkpoint<const B: bool>(
+        bytes: &[u8], source: &Identity, params: &DirectionalTrianglesParams<B>, expected_next_open_at: i64,
+    ) -> Result<Self, Error> {
+        let stream = TriangleStream::from_directional_checkpoint_for(
+            bytes, source, &params.indicator, expected_next_open_at, Self::context(params.signal_mode),
+        )?;
+        Ok(Self { stream, mode: params.signal_mode })
+    }
+
     fn context(mode: SignalMode) -> &'static str {
         match mode {
             SignalMode::Recognition => "triangles/v1/recognition",
@@ -224,6 +237,62 @@ mod tests {
             low: f(l),
             close: f(c),
             volume: f(1),
+        }
+    }
+
+    #[test]
+    fn directional_pair_matches_solo_and_indicator_across_every_resume() {
+        fn config<const B: bool>(mode: SignalMode) -> DirectionalTrianglesParams<B> {
+            serde_json::from_value(serde_json::json!({"signalMode":mode,"timeframes":["2m","1m"],
+                "atrPeriod":2,"leftBars":1,"rightBars":1,"minHeightAtr":1.0,"minWaveAtr":0.2,
+                "breakoutAtr":0.0,"minCompressionPct":20.0})).unwrap()
+        }
+        let id = Identity { venue:"test".into(), instrument:"abc".into(), source:"saved".into(),
+            snapshot:"v1".into(), timeframe:setups_indicators::Timeframe::MINUTE, canonical_start:0 };
+        for (mode, expected, other) in [(Recognition,720,Breakout),(Breakout,840,Retest),(Retest,960,Recognition)] {
+            let bull = config::<true>(mode);
+            let bear = config::<false>(mode);
+            let legacy = detector(mode).encode_checkpoint(&id).unwrap();
+            assert!(TriangleDetector::from_directional_checkpoint(&legacy, &id, &bull, 0).is_err());
+            for neutral in [true, false] {
+                let mut pair = [TriangleDetector::new_directional(bull.clone(), 0).unwrap(),
+                    TriangleDetector::new_directional(bear.clone(), 0).unwrap()];
+                let mut charts = [bull.indicator.stream(0).unwrap(), bear.indicator.stream(0).unwrap()];
+                let mut signals = [vec![],vec![]];
+                let rows = (0..40).map(|i| (i % 20 < 18).then(|| minute(i % 20, i >= 20, neutral)));
+                for (i, row) in rows.clone().enumerate() {
+                    let at = i as i64 * 60;
+                    for side in 0..2 {
+                        let bytes = pair[side].encode_checkpoint(&id).unwrap();
+                        if side == 0 {
+                            assert!(TriangleDetector::from_directional_checkpoint(&bytes, &id, &bear, at).is_err());
+                            assert!(TriangleDetector::from_directional_checkpoint(&bytes, &id, &config::<true>(other), at).is_err());
+                            assert!(TriangleDetector::from_checkpoint(&bytes, &id, &params(mode), at).is_err());
+                            pair[side] = TriangleDetector::from_directional_checkpoint(&bytes, &id, &bull, at).unwrap();
+                        } else {
+                            assert!(TriangleDetector::from_directional_checkpoint(&bytes, &id, &bull, at).is_err());
+                            pair[side] = TriangleDetector::from_directional_checkpoint(&bytes, &id, &bear, at).unwrap();
+                        }
+                        assert_eq!(pair[side].encode_checkpoint(&id).unwrap(), bytes);
+                        let out = pair[side].step(at, row).unwrap();
+                        let figures = charts[side].step(at, row).unwrap();
+                        let projected: Vec<_> = figures.iter().filter_map(|f| signal_at_close(mode, at + 60, row?.close, f)).collect();
+                        assert_eq!(out, projected);
+                        signals[side].extend(out);
+                    }
+                }
+                for (side, mut solo) in [TriangleDetector::new_directional(bull.clone(), 0).unwrap(),
+                    TriangleDetector::new_directional(bear.clone(), 0).unwrap()].into_iter().enumerate() {
+                    let all: Vec<_> = rows.clone().enumerate().flat_map(|(i,row)| solo.step(i as i64 * 60,row).unwrap()).collect();
+                    assert_eq!(signals[side], all);
+                    assert_eq!(all.len(), usize::from(!neutral || mode != Recognition));
+                    if let Some(s) = all.first() {
+                        assert_eq!(s.direction, [RecommendationDirection::Long, RecommendationDirection::Short][side]);
+                        assert_eq!(s.close_time_unix, expected + side as i64 * 1200);
+                        assert_eq!(s.figure.available_at, (if neutral { 840 } else { 720 }) + side as i64 * 1200);
+                    }
+                }
+            }
         }
     }
 

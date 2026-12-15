@@ -1,6 +1,50 @@
 use super::*;
 
 #[test]
+fn directional_restore_rejects_misbound_and_impossible_slots() {
+    let source = Identity { venue: "test".into(), instrument: "abc".into(), source: "saved".into(),
+        snapshot: "v1".into(), timeframe: Timeframe::MINUTE, canonical_start: 0 };
+    let p: DirectionalTriangles<true> = serde_json::from_str(r#"{"timeframes":["1m","2m"],
+        "atrPeriod":2,"leftBars":1,"rightBars":1,"minHeightAtr":1.0,"minWaveAtr":0.2,
+        "breakoutAtr":0.0,"minCompressionPct":20.0}"#).unwrap();
+    let mut stream = p.stream(0).unwrap();
+    let price = |n| Fixed::from_units(n * Fixed::SCALE).unwrap();
+    let reject = |mut run: TriangleStream, change: fn(&mut TriangleStream)| {
+        change(&mut run);
+        let bytes = run.encode_checkpoint(&source).unwrap();
+        assert!(matches!(TriangleStream::from_directional_checkpoint_for::<true>(
+            &bytes, &source, &p, run.next, "stream"), Err(Error::InvalidCheckpoint)));
+    };
+    for i in 0..=13 {
+        let high = match i { 2|6|10 => 120, 12|13 => 145, _ => 102 };
+        let low = match i { 4 => 80, 8 => 88, _ => 98 };
+        stream.step(i*60, Some(TriangleMinute { open: Some(price(100)), high: price(high), low: price(low),
+            close: price(if i == 13 {140} else {100}), volume: price(1) })).unwrap();
+        if i == 11 {
+            reject(stream.clone(), |r| r.engine.1.as_mut().unwrap().clear());
+            reject(stream.clone(), |r| r.engine.1.as_mut().unwrap().push(None));
+            reject(stream.clone(), |r| r.engine.1.as_mut().unwrap().swap(0, 1));
+            reject(stream.clone(), |r| r.engine.1.as_mut().unwrap()[0].as_mut().unwrap().length = usize::MAX);
+            reject(stream.clone(), |r| r.engine.1.as_mut().unwrap()[0].as_mut().unwrap().figure.direction = Bullish);
+            reject(stream.clone(), |r| r.engine.1.as_mut().unwrap()[0].as_mut().unwrap().figure.state = Expired);
+            reject(stream.clone(), |r| r.engine.0.streams[0].reserved_to = Some(720));
+        }
+    }
+    let bytes = stream.encode_checkpoint(&source).unwrap();
+    let restore = |id, params, at| TriangleStream::from_directional_checkpoint_for::<true>(&bytes, id, params, at, "stream");
+    let resumed = restore(&source, &p, 840).unwrap();
+    assert_eq!(resumed.engine.0.streams[0].tracking.as_ref().unwrap().projection_at, Some(720));
+    let mut changed = p.clone();
+    changed.0.timeframes.reverse();
+    assert!(restore(&source, &changed, 840).is_err());
+    assert!(restore(&source, &p, 780).is_err());
+    assert!(restore(&Identity { snapshot:"other".into(), ..source.clone() }, &p, 840).is_err());
+    reject(stream.clone(), |r| r.engine.0.streams[0].tracking.as_mut().unwrap().projection_at = None);
+    reject(stream.clone(), |r| r.engine.0.streams[0].tracking.as_mut().unwrap().projection_at = Some(840));
+    reject(stream, |r| r.engine.0.streams[0].tracking.as_mut().unwrap().figure.state = BreakoutDown);
+}
+
+#[test]
 fn rejects_inconsistent_stream_state_even_with_valid_checksum() {
     let id = Identity {
         venue: "test".into(),
@@ -202,8 +246,15 @@ impl TriangleStream {
         context: &'static str,
     ) -> Result<Vec<u8>, Error> {
         source.validate()?;
-        if self.engine.1.is_some() || source.timeframe != Timeframe::MINUTE || source.canonical_start != self.start {
+        if source.timeframe != Timeframe::MINUTE || source.canonical_start != self.start {
             return Err(Error::IncompatibleCheckpoint);
+        }
+        if let Some(pending) = &self.engine.1 {
+            let id = if self.engine.0.params.bullish { DirectionalTriangles::<true>::ID } else { DirectionalTriangles::<false>::ID };
+            return checkpoint::encode(
+                &format!("directional-triangle-stream/v1/{id}/{context}"),
+                (source, &self.engine.0, &self.buckets, self.next, pending),
+            );
         }
         checkpoint::encode(
             &format!("triangle-stream/v1/{context}"),
@@ -231,13 +282,32 @@ impl TriangleStream {
         params.validate()?;
         let (identity, run, buckets, next): (Identity, Run, Vec<Bucket>, i64) =
             checkpoint::decode(bytes, &format!("triangle-stream/v1/{context}"))?;
+        Self::restore(source, params, expected_next_open_at, (identity, run, buckets, next), None)
+    }
+
+    pub fn from_directional_checkpoint_for<const B: bool>(
+        bytes: &[u8], source: &Identity, params: &DirectionalTriangles<B>,
+        expected_next_open_at: i64, context: &'static str,
+    ) -> Result<Self, Error> {
+        source.validate()?;
+        params.params().validate()?;
+        let definition = format!("directional-triangle-stream/v1/{}/{context}", DirectionalTriangles::<B>::ID);
+        let (identity, run, buckets, next, pending) = checkpoint::decode(bytes, &definition)?;
+        Self::restore(source, params.params(), expected_next_open_at, (identity, run, buckets, next), Some(pending))
+    }
+
+    fn restore(
+        source: &Identity, params: &TriangleParams, expected_next_open_at: i64,
+        (identity, run, buckets, next): (Identity, Run, Vec<Bucket>, i64),
+        pending: Option<Vec<Option<Tracking>>>,
+    ) -> Result<Self, Error> {
         if identity != *source
             || source.timeframe != Timeframe::MINUTE
             || next != expected_next_open_at
         {
             return Err(Error::IncompatibleCheckpoint);
         }
-        let engine = TriangleEngine::restore_run(run, params)?;
+        let engine = TriangleEngine::restore_run(run, params, pending)?;
         let start = source.canonical_start;
         if next < start || next % 60 != 0 || buckets.len() != engine.0.streams.len() {
             return Err(Error::InvalidCheckpoint);

@@ -289,7 +289,7 @@ pub struct Triangle {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Tracking {
     // Directional streams only: retain the original slope after delayed disclosure.
-    #[serde(skip)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     projection_at: Option<i64>,
     figure: Triangle,
     initial_upper: Fixed,
@@ -789,13 +789,14 @@ impl TriangleEngine {
         if identity != *source {
             return Err(Error::IncompatibleCheckpoint);
         }
-        Self::restore_run(run, params)
+        Self::restore_run(run, params, None)
     }
-    fn restore_run(run: Run, params: &TriangleParams) -> Result<Self, Error> {
+    fn restore_run(run: Run, params: &TriangleParams, pending: Option<Vec<Option<Tracking>>>) -> Result<Self, Error> {
         if run.params != *params {
             return Err(Error::IncompatibleCheckpoint);
         }
-        if run.streams.len() != params.timeframes.len()
+        if pending.as_ref().is_some_and(|slots| slots.len() != run.streams.len())
+            || run.streams.len() != params.timeframes.len()
             || run.last
                 != run
                     .streams
@@ -806,13 +807,14 @@ impl TriangleEngine {
         {
             return Err(Error::InvalidCheckpoint);
         }
-        for (s, tf) in run.streams.iter().zip(&params.timeframes) {
+        for (i, (s, tf)) in run.streams.iter().zip(&params.timeframes).enumerate() {
             if s.frame != timeframe(tf)?
                 || !s.atr.valid(params.atr_period)
                 || s.bars.len() > params.max_bars + params.max_pole_bars
                 || s.pivots.len() > params.max_bars
                 || s.tracking.as_ref().is_some_and(|t| {
-                    t.figure.timeframe != *tf
+                    (pending.is_none() && t.projection_at.is_some())
+                        || t.figure.timeframe != *tf
                         || t.figure.touches.len() > 512
                         || t.figure.available_at <= t.figure.start_at
                         || t.length > params.max_bars
@@ -820,8 +822,47 @@ impl TriangleEngine {
             {
                 return Err(Error::InvalidCheckpoint);
             }
+            if let Some(slots) = &pending {
+                let waiting = slots[i].as_ref();
+                if s.reserved_to.is_some_and(|end| end <= 0 || s.through.is_none_or(|at| end > at)
+                    || !bucket(s.frame, end - 1).is_ok_and(|(_, close)| close == end))
+                    || (waiting.is_some() && s.tracking.as_ref().is_some_and(|t| t.figure.state == Active)) {
+                    return Err(Error::InvalidCheckpoint);
+                }
+                for (tracked, neutral) in [(waiting, true), (s.tracking.as_ref(), false)] {
+                    let Some(t) = tracked else { continue };
+                    let f = &t.figure;
+                    let origin = t.projection_at.unwrap_or(f.available_at);
+                    let breakout = if params.bullish { BreakoutUp } else { BreakoutDown };
+                    let id = if t.projection_at.is_some() { "tri:confirmed:v1" } else { "tri:v1" };
+                    if f.timeframe != *tf || f.id != format!("{id}:{tf}:{}:{}", f.start_at, f.available_at)
+                        || !params.allowed(f.kind, f.direction) || (f.direction == Neutral) != neutral
+                        || (neutral && (f.pole.is_some() || params.require_pole || params.require_pole_correction || params.require_counter_candle))
+                        || (f.state != Active && (neutral || f.state != breakout))
+                        || f.retest_at.is_some() || f.available_at > f.end_at || origin <= f.start_at
+                        || t.projection_at.is_some_and(|at| at >= f.available_at || f.available_at != f.end_at || f.state != breakout)
+                        || !(params.min_bars..params.max_bars).contains(&t.length) || t.length > s.bars.len()
+                        || s.bars[s.bars.len() - t.length].open_at != f.start_at
+                        || s.frame.boundary_after(f.start_at, t.length as u64).ok() != s.through
+                        || !s.bars.iter().skip(s.bars.len() - t.length + params.min_bars - 1)
+                            .any(|b| s.frame.boundary_after(b.open_at, 1) == Ok(origin))
+                        || !s.bars.iter().any(|b| s.frame.boundary_after(b.open_at, 1) == Ok(f.end_at))
+                        || !s.through.is_some_and(|at| f.end_at <= at && (f.state != Active || f.end_at == at))
+                        || (!neutral && s.reserved_to != Some(f.end_at))
+                        || (neutral && s.reserved_to.is_some_and(|at| at > f.start_at))
+                        || !(params.min_touches..=512).contains(&f.touches.len())
+                        || f.touches.first().is_none_or(|pt| pt.at != f.start_at)
+                        || f.touches.iter().any(|pt| pt.at < f.start_at || pt.at >= origin)
+                        || f.touches.windows(2).any(|w| w[0].at >= w[1].at)
+                        || t.initial_upper <= t.initial_lower || f.upper_start <= f.lower_start || f.upper_end <= f.lower_end
+                        || t.streak.unsigned_abs() as usize > params.breakout_bars
+                        || (f.state == Active && t.streak.unsigned_abs() as usize == params.breakout_bars)
+                        || (f.state == breakout && t.streak != if params.bullish { params.breakout_bars as i32 } else { -(params.breakout_bars as i32) })
+                    { return Err(Error::InvalidCheckpoint); }
+                }
+            }
         }
-        Ok(Self(run, None))
+        Ok(Self(run, pending))
     }
     pub fn step(
         &mut self,
