@@ -7,7 +7,7 @@ use sqlx::postgres::{PgPool, PgRow};
 
 pub mod resistance;
 
-const CACHE_LOCK_KEY: i64 = 72_423_411;
+pub(crate) const CACHE_LOCK_KEY: i64 = 72_423_411;
 // Instrument children are durable but private until the complete pair is published.
 pub(crate) const RUN_VISIBLE:&str="(replay_runs.origin<>'study_actual' or exists(select 1 from study_actualizations a where a.owner_id=replay_runs.owner_id and a.study_id=replay_runs.actual_study_id and a.revision=replay_runs.actual_revision and a.job_id=replay_runs.actual_job_id and a.batch_id=replay_runs.batch_id and a.status='completed'))";
 const BATCH_VISIBLE:&str="(b.origin<>'study_actual' or exists(select 1 from study_actualizations a where a.owner_id=b.owner_id and a.study_id=b.actual_study_id and a.revision=b.actual_revision and a.job_id=b.actual_job_id and a.batch_id=b.id and a.status='completed'))";

@@ -104,11 +104,11 @@ fn reserve_work_minutes(entries: impl IntoIterator<Item = (Option<i64>, bool)>, 
         })
 }
 
-fn reservation_quality(canonical_start: Option<i64>) -> Value {
+pub(crate) fn reservation_quality(canonical_start: Option<i64>) -> Value {
     json!({"source":{"canonicalStart":canonical_start}})
 }
 
-async fn budget(
+pub(crate) async fn budget(
     tx: &mut Transaction<'_, Postgres>,
     limits: &ReplayAdmissionLimits,
     jobs: i64,

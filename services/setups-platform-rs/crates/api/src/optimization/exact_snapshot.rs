@@ -129,7 +129,8 @@ impl ExactSnapshot {
         use setups_analytics::TradeDirection::{Long, Short};
         let run = claim.binding();
         let stopped = || cancel.is_cancelled();
-        if claim.cancellation_requested(pool).await? || stopped() {
+        let (cancelled, reserved_start) = claim.reservation_state(pool).await?;
+        if cancelled || stopped() {
             return claim.finish(pool, Ok(None), stopped).await;
         }
         let from = run.from_ts.timestamp();
@@ -138,7 +139,7 @@ impl ExactSnapshot {
             ReplaySource::Ready(snapshot, catalog) => {
                 let mut instruments = Self::catalog_rows(catalog).filter(|(_, exchange, category, symbol)|
                     *exchange == run.exchange_code && *category == run.category && *symbol == run.symbol);
-                if snapshot.cutoff != to || snapshot.canonical_start < 0 || snapshot.canonical_start % 60 != 0
+                if snapshot.cutoff != to || snapshot.canonical_start < reserved_start || snapshot.canonical_start % 60 != 0
                     || snapshot.canonical_start >= to || instruments.next().map(|i| i.0) != Some(snapshot.instrument_id)
                     || instruments.next().is_some() || snapshot.rows.last().is_some_and(|r| r.0 >= to)
                 {
@@ -206,7 +207,7 @@ impl ExactSnapshot {
             ReplaySource::Ready(snapshot, _) => snapshot,
             ReplaySource::Market(url, key, _) => {
                 let acquired = tokio::select! {
-                    result = acquire_instruments(&scope, to, url, key, max_snapshot_bytes, cancel) => Some(result),
+                    result = acquire_instruments(&scope, to, url, key, max_snapshot_bytes, cancel, reserved_start) => Some(result),
                     _ = cancel.cancelled() => None,
                     result = async {
                         loop {
@@ -498,12 +499,12 @@ pub(crate) async fn acquire_scope(
     spec: &setups_optimizer::StudyRequest, cutoff: i64, url: &str, key: &str,
     limit: usize, cancel: &CancellationToken,
 ) -> Result<(Vec<ExactSnapshot>, InstrumentsResponse), JobError> {
-    acquire_instruments(&spec.instruments, cutoff, url, key, limit, cancel).await
+    acquire_instruments(&spec.instruments, cutoff, url, key, limit, cancel, 0).await
 }
 
 async fn acquire_instruments(
     instruments: &[setups_optimizer::StudyInstrument], cutoff: i64, url: &str, key: &str,
-    limit: usize, cancel: &CancellationToken,
+    limit: usize, cancel: &CancellationToken, reserved_start: i64,
 ) -> Result<(Vec<ExactSnapshot>, InstrumentsResponse), JobError> {
     let reader = Reader {
         client: reqwest::Client::new(), url: url.trim_end_matches('/'), key,
@@ -513,7 +514,7 @@ async fn acquire_instruments(
     let mut snapshots=Vec::with_capacity(instruments.len());
     retained+=snapshots.capacity()*size_of::<ExactSnapshot>();
     for row in &catalog.instruments {
-        let snapshot=acquire(row.id,cutoff,url,key,limit.saturating_sub(retained),cancel).await?;
+        let snapshot=acquire_reserved(row.id,cutoff,url,key,limit.saturating_sub(retained),cancel,reserved_start).await?;
         retained+=snapshot.retained_bytes()-size_of::<ExactSnapshot>();
         snapshots.push(snapshot);
     }
@@ -560,6 +561,13 @@ pub(crate) async fn acquire(
     max_snapshot_bytes: usize,
     cancel: &CancellationToken,
 ) -> Result<ExactSnapshot, JobError> {
+    acquire_reserved(instrument_id, cutoff, url, key, max_snapshot_bytes, cancel, 0).await
+}
+
+async fn acquire_reserved(
+    instrument_id: i64, cutoff: i64, url: &str, key: &str, max_snapshot_bytes: usize,
+    cancel: &CancellationToken, reserved_start: i64,
+) -> Result<ExactSnapshot, JobError> {
     if !(1..=i64::from(i32::MAX)).contains(&instrument_id) || cutoff <= 0 || cutoff % 60 != 0 {
         return Err(JobError::new(
             "invalid_request",
@@ -579,6 +587,9 @@ pub(crate) async fn acquire(
     let (origin, capture) = reader
         .guard(instrument_id, cutoff, None, CONTROL_BYTES)
         .await?;
+    if origin < reserved_start {
+        return Err(JobError::new("replay_reservation_exceeded", "Earlier history requires fresh admission"));
+    }
     if origin >= cutoff {
         return Err(JobError::new(
             "canonical_origin_unavailable",
@@ -854,18 +865,33 @@ mod evaluation_tests {
                 .bind(key).bind(id).bind(params).bind(setups).bind(json!({"evaluatedMinutes":index+3}))
                 .bind(600_f64+index as f64).execute(&pool).await.unwrap();
         }
-        pool.close().await;
+        let writer = pool;
         let pool = sqlx::postgres::PgPoolOptions::new().after_connect(|conn,_| Box::pin(async move {
             sqlx::query("set default_transaction_read_only=on").execute(conn).await?;
             Ok(())
         })).connect(&std::env::var("TEST_DATABASE_URL").unwrap()).await.unwrap();
         let counts = Arc::new([const { AtomicUsize::new(0) }; 4]);
         let [catalogs, guards, ranges, pages] = std::array::from_fn(|_| counts.clone());
+        let first = Arc::new(AtomicUsize::new(120));
+        let guard_start = first.clone();
+        let range_start = first.clone();
+        let probe = writer.clone();
         let market = Router::new()
             .route("/v1/instruments", get(move || async move {
+                let mut tx = probe.begin().await.unwrap();
+                assert!(sqlx::query_scalar::<_,bool>("select pg_try_advisory_xact_lock(72423412) and pg_try_advisory_xact_lock(72423411)")
+                    .fetch_one(&mut *tx).await.unwrap());
+                tx.rollback().await.unwrap();
                 catalogs[0].fetch_add(1,SeqCst); Json(catalog())
             }))
-            .route("/v1/candles", get(move || async move { pages[3].fetch_add(1,SeqCst); "unexpected page" }))
+            .route("/v1/candles", get(move |Query(q): Query<std::collections::HashMap<String,i64>>| async move {
+                pages[3].fetch_add(1,SeqCst);
+                assert_eq!((q["fromUnix"],q["toUnix"]),(60,600));
+                let candles: Vec<_> = (60..600).step_by(60).filter(|at| *at != 360).map(|at| json!({
+                    "instrumentId":42,"openTimeUnix":at,"open":"1","high":"1","low":"1","close":"1",
+                    "volume":"1","quoteTurnover":"1"})).collect();
+                Json(json!({"candles":candles,"nextCursorUnix":null}))
+            }))
             .route("/v1/candles/tail-batch", post(move |Json(body): Json<serde_json::Value>| async move {
                 guards[1].fetch_add(1,SeqCst);
                 let guard = &body["readGuards"][0];
@@ -874,7 +900,7 @@ mod evaluation_tests {
                 let origin = match guard["toUnix"].as_i64().unwrap() {
                     780 if !guard["previous"].is_null() => 180,
                     840 => 121,
-                    _ => 120,
+                    _ => guard_start.load(SeqCst),
                 };
                 Json(json!({"checkedAt":"2026-12-15T00:00:00Z","instruments":[{
                     "instrumentId":42,"status":"known","earliestStoredOpenTimeUnix":origin,
@@ -883,7 +909,7 @@ mod evaluation_tests {
             .route("/v1/instruments/42/coverage-range", get(move |Query(q): Query<std::collections::HashMap<String,i64>>| async move {
                 ranges[2].fetch_add(1,SeqCst);
                 let (from,to,split) = (q["fromUnix"],q["toUnix"],q["splitUnix"]);
-                assert_eq!((from,q["offset"],q["limit"]),(120.min(split),0,50));
+                assert_eq!((from,q["offset"],q["limit"]),((range_start.load(SeqCst) as i64).min(split),0,50));
                 let gap = if split < 120 { (split,120) } else if to == 900 { (split,to) } else { (360,420) };
                 let missing = (gap.1-gap.0)/60;
                 Json(json!({"instrumentId":42,"fromUnix":from,"toUnix":to,"splitUnix":split,
@@ -1018,6 +1044,69 @@ mod evaluation_tests {
         assert_eq!(sqlx::query_as::<_,(i64,i64)>("select (select count(*) from replay_runs),(select count(*) from replay_cache)")
             .fetch_one(&pool).await.unwrap(),(0,2));
         eprintln!("preflight catalog/guards/coverage/pages={:?}",calls());
+        use crate::replay::confirm_directional_replay;
+        use setups_db::admission::{AdmissionResource, QueueError};
+        let mut state = ReplayState { pool: writer.clone(), auth: Arc::new(crate::SessionAuth::new(&["fixture".into()])),
+            market_url: url.clone(), market_key: "fixture".into(), limits: Default::default() };
+        let budget = crate::resources::ComputeBudget::new(0,0,12 << 20);
+        let execute = async |run: &setups_db::ReplayRun| ExactSnapshot::acquire_and_execute_triangle_replay(
+            &writer,"admin",run,&url,"fixture",&budget,1 << 20,2,65536,Default::default(),&cancel).await;
+        let count = async || sqlx::query_scalar::<_,i64>("select count(*) from replay_runs").fetch_one(&writer).await.unwrap();
+        for (_, (id,params,_)) in &sides {
+            first.store(120,SeqCst);
+            let mut body = json!({"algorithmId":id,"instruments":[instrument],"fromUnix":300,"toUnix":600,"params":params});
+            let cached = post_json(path,&body,true,200).await;
+            let before = calls();
+            state.limits.max_work_minutes = 0;
+            let hit = confirm_directional_replay(&state,&cached["request"]).await.unwrap();
+            assert!(hit.cache_hit);
+            let run = setups_db::claim_next_queued_run(&writer).await.unwrap().unwrap();
+            assert_eq!(hit.id,run.id);
+            assert!(matches!(execute(&run).await.unwrap(),setups_worker::RunOutcome::Completed));
+            assert_eq!(calls(),before);
+
+            body["params"]["timeframes"].as_array_mut().unwrap().reverse();
+            let ready = post_json(path,&body,true,200).await;
+            assert_eq!(ready["results"][0]["workMinutes"],8);
+            let mut frozen = ready["request"].clone();
+            frozen["canonicalStart"] = json!(540);
+            setups_db::settings_set(&writer,&format!("algorithm:{id}"),&json!({"params":{"signalMode":"retest"}})).await.unwrap();
+            first.store(60,SeqCst);
+            let n = count().await;
+            state.limits.max_work_minutes = 8;
+            let Err(QueueError::Admission(error)) = confirm_directional_replay(&state,&frozen).await else { panic!() };
+            assert_eq!((error.resource,error.requested,error.limit),(AdmissionResource::WorkMinutes,9,8));
+            state.limits.max_work_minutes = 9;
+            state.limits.max_database_bytes = 1;
+            assert!(matches!(confirm_directional_replay(&state,&frozen).await,Err(QueueError::Admission(e)) if e.resource==AdmissionResource::DatabaseBytes));
+            state.limits.max_database_bytes = i64::MAX;
+            assert_eq!(count().await,n);
+            let queued = confirm_directional_replay(&state,&frozen).await.unwrap();
+            assert!(!queued.cache_hit && queued.batch_id.is_none());
+            assert_eq!(queued.params,frozen["params"]);
+            assert_eq!(sqlx::query_scalar::<_,String>("select quality #>> '{source,canonicalStart}' from replay_runs where id=$1")
+                .bind(queued.id as i32).fetch_one(&writer).await.unwrap(),"60");
+            let run = setups_db::claim_next_queued_run(&writer).await.unwrap().unwrap();
+            first.store(0,SeqCst);
+            let pages = calls()[3];
+            assert!(execute(&run).await.unwrap_err().to_string().contains("replay_reservation_exceeded"));
+            assert_eq!(calls()[3],pages);
+            assert_eq!(sqlx::query_scalar::<_,String>("select status from replay_runs where id=$1").bind(queued.id as i32)
+                .fetch_one(&writer).await.unwrap(),"failed");
+            first.store(60,SeqCst);
+            let accepted = confirm_directional_replay(&state,&frozen).await.unwrap();
+            let run = setups_db::claim_next_queued_run(&writer).await.unwrap().unwrap();
+            assert_eq!(run.id,accepted.id);
+            assert!(matches!(execute(&run).await.unwrap(),setups_worker::RunOutcome::Completed));
+            assert_eq!(calls()[3],pages+1);
+            let before = calls();
+            let latest = confirm_directional_replay(&state,&frozen).await.unwrap();
+            assert!(latest.cache_hit);
+            assert_eq!(calls(),before);
+            setups_db::admission::cancel_replay_run(&writer,latest.id).await.unwrap();
+            eprintln!("{id} hit={} rejected=9/8 expanded={} completed={} new_hit={}",hit.id,queued.id,accepted.id,latest.id);
+        }
+        writer.close().await;
         server.abort();
         let _ = server.await;
         pool.close().await;

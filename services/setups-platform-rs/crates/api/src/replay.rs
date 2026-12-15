@@ -1075,6 +1075,51 @@ enum PreflightOutcome {
     Unavailable,
 }
 
+fn valid_directional_instrument(input: &InstrumentBody) -> bool {
+    [&input.exchange, &input.category, &input.symbol].iter().all(|s| {
+        !s.trim().is_empty() && s.len() <= 128 && !s.chars().any(|c| c.is_control() || c == '/')
+    })
+}
+
+/// Internal confirmation only. Never overlay current settings or accept a client work estimate.
+pub(crate) async fn confirm_directional_replay(
+    state: &ReplayState, request: &Value,
+) -> Result<setups_db::ReplayRun, QueueError> {
+    use crate::optimization::snapshot::resistance::exact::{DirectionalPreflight, ExactSnapshot};
+    use setups_analytics::TradeDirection::{Long, Short};
+    let invalid = || QueueError::Json("invalid_directional_confirmation".into());
+    let body: ReplayRequestBody = serde_json::from_value(request.clone())?;
+    let [input] = body.instruments.as_slice() else { return Err(invalid()); };
+    let (identity, side) = [(DirectionalTrianglesParams::<true>::IDENTITY, Long),
+        (DirectionalTrianglesParams::<false>::IDENTITY, Short)].into_iter()
+        .find(|(id, _)| body.algorithm_id.as_deref() == Some(id.algorithm_id)
+            && body.algorithm_version.as_deref() == Some(id.version)).ok_or_else(invalid)?;
+    if body.async_run != Some(true) || !valid_directional_instrument(input) { return Err(invalid()); }
+    let params = body.params.ok_or_else(invalid)?;
+    let instrument = setups_optimizer::StudyInstrument {
+        exchange: input.exchange.clone(), category: input.category.clone(), symbol: input.symbol.clone(),
+    };
+    let target = AdmissionInstrument {
+        exchange: instrument.exchange.clone(), category: instrument.category.clone(), symbol: instrument.symbol.clone(),
+    };
+    // Retry once if the hit disappeared before the locked recheck. HTTP never owns a queue lock.
+    for _ in 0..2 {
+        let start = match ExactSnapshot::directional_preflight(&state.pool,
+            (identity.algorithm_id, identity.version, side), &params, &instrument, body.from_unix..body.to_unix,
+            &state.market_url, &state.market_key, &tokio_util::sync::CancellationToken::new())
+            .await.map_err(|e| QueueError::Json(e.code.into()))? {
+            DirectionalPreflight::Cached(_) => None,
+            DirectionalPreflight::Ready { canonical_start, .. } => Some(canonical_start),
+            DirectionalPreflight::NoUsableData => return Err(QueueError::Json("no_usable_data".into())),
+        };
+        if let Some(run) = setups_db::admission::reserve_directional_replay(&state.pool, identity, &target,
+            (body.from_unix, body.to_unix), &params, start, &state.limits).await? {
+            return Ok(run);
+        }
+    }
+    Err(QueueError::Json("replay_cache_changed_repeat_preflight".into()))
+}
+
 async fn directional_preflight<const B: bool>(state: &ReplayState, body: &ReplayRequestBody) -> Response {
     use crate::optimization::snapshot::resistance::exact::{DirectionalPreflight, ExactSnapshot};
     use setups_analytics::TradeDirection::{Long, Short};
@@ -1085,9 +1130,7 @@ async fn directional_preflight<const B: bool>(state: &ReplayState, body: &Replay
     if body.algorithm_version.as_deref().is_some_and(|v| v != version) {
         return bad("algorithm_version_changed_repeat_preflight");
     }
-    if [&input.exchange, &input.category, &input.symbol].iter().any(|s| {
-        s.trim().is_empty() || s.len() > 128 || s.chars().any(|c| c.is_control() || c == '/')
-    }) {
+    if !valid_directional_instrument(input) {
         return bad("invalid_instrument");
     }
     let (from, to) = (body.from_unix, body.to_unix);

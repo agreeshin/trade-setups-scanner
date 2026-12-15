@@ -914,7 +914,7 @@ impl<'a> TriangleRun<'a> {
         let mut claim = Self::directional_claim(pool, run, owner).await?;
         let mut tx = if run.cache_hit { setups_db::admission::begin_replay_readmission(pool).await? }
             else { pool.begin().await? };
-        if claim.locked_cancel(&mut tx).await? || stopped() {
+        if claim.locked_state(&mut tx).await?.0 || stopped() {
             tx.rollback().await?;
             return claim.finish(pool, Ok(None), stopped).await.map(TriangleRoute::Finished);
         }
@@ -963,9 +963,9 @@ impl<'a> TriangleRun<'a> {
         Ok(Self { run, owner, generation: current_generation(pool).await?, expected_hit: run.cache_hit })
     }
 
-    async fn locked_cancel(&self, tx: &mut sqlx::Transaction<'_, sqlx::Postgres>) -> Result<bool, WorkerError> {
+    async fn locked_state(&self, tx: &mut sqlx::Transaction<'_, sqlx::Postgres>) -> Result<(bool, Option<Value>), WorkerError> {
         let run = self.run;
-        sqlx::query_scalar("select status='cancel_requested' from replay_runs where id=$1 and owner_id=$2
+        sqlx::query_as("select status='cancel_requested',quality #> '{source,canonicalStart}' from replay_runs where id=$1 and owner_id=$2
             and origin='manual' and batch_id is not distinct from $12 and cache_hit=$11 and status in ('running','cancel_requested')
             and algorithm_id=$3 and algorithm_version=$4 and params=$5 and from_ts=$6 and to_ts=$7
             and exchange_code=$8 and category=$9 and symbol=$10 and coalesce(setups,'[]'::jsonb)='[]'::jsonb
@@ -978,10 +978,16 @@ impl<'a> TriangleRun<'a> {
     }
 
     pub async fn cancellation_requested(&self, pool: &PgPool) -> Result<bool, WorkerError> {
+        Ok(self.reservation_state(pool).await?.0)
+    }
+
+    pub async fn reservation_state(&self, pool: &PgPool) -> Result<(bool, i64), WorkerError> {
         let mut tx = pool.begin().await?;
-        let cancel = self.locked_cancel(&mut tx).await?;
+        let (cancel, start) = self.locked_state(&mut tx).await?;
         tx.commit().await?;
-        Ok(cancel)
+        let floor = start.and_then(|v| v.as_i64()).filter(|s| directional_id(&self.run.algorithm_id)
+            && (0..self.run.to_ts.timestamp()).contains(s) && s % 60 == 0).unwrap_or(0);
+        Ok((cancel, floor))
     }
 
     pub async fn finish(
@@ -989,7 +995,7 @@ impl<'a> TriangleRun<'a> {
         stopped: impl Fn() -> bool,
     ) -> Result<RunOutcome, WorkerError> {
         let mut tx = pool.begin().await?;
-        let cancel = self.locked_cancel(&mut tx).await? || stopped();
+        let cancel = self.locked_state(&mut tx).await?.0 || stopped();
         let mut failure = None;
         if !cancel {
             match result {

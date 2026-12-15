@@ -2,6 +2,7 @@ use crate::{CacheQuery, DbError, ReplayRun, canonical_cache_key, replay_run_from
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use setups_domain::{AlgorithmParams, SPIKE_ALGORITHM_ID, SPIKE_DROP_ALGORITHM_ID, parameter_metadata::AlgorithmIdentity};
+use setups_domain::triangles::DirectionalTrianglesParams;
 use sqlx::postgres::{PgPool, PgRow};
 use sqlx::{PgConnection, Row};
 use std::collections::HashSet;
@@ -150,7 +151,6 @@ fn saved_replay_work_minutes(
     to_unix: i64,
     params: &serde_json::Value,
 ) -> Result<i64, QueueError> {
-    use setups_domain::triangles::DirectionalTrianglesParams;
     fn canonical<const B: bool>(params: &serde_json::Value) -> bool {
         serde_json::from_value::<DirectionalTrianglesParams<B>>(params.clone())
             .and_then(serde_json::to_value).is_ok_and(|value| value == *params)
@@ -218,7 +218,54 @@ fn work_minutes_of(row: &PgRow) -> Result<i64, QueueError> {
     }
     let params: serde_json::Value = row.try_get("params")?;
     let version: String = row.try_get("algorithm_version")?;
-    saved_replay_work_minutes(&algorithm, &version, from, to, &params)
+    let conservative = saved_replay_work_minutes(&algorithm, &version, from, to, &params)?;
+    if algorithm == DirectionalTrianglesParams::<true>::IDENTITY.algorithm_id
+        || algorithm == DirectionalTrianglesParams::<false>::IDENTITY.algorithm_id
+    {
+        let quality: Option<serde_json::Value> = row.try_get("quality")?;
+        let start = quality.and_then(|q| q["source"]["canonicalStart"].as_i64());
+        return Ok(crate::runs::resistance::reservation_work_minutes(start, to));
+    }
+    Ok(conservative)
+}
+
+/// None means a prospective hit vanished: release both locks before resolving the market.
+pub async fn reserve_directional_replay(
+    pool: &PgPool, identity: AlgorithmIdentity, instrument: &AdmissionInstrument,
+    (from, to): (i64, i64), params: &serde_json::Value, measured_start: Option<i64>,
+    limits: &ReplayAdmissionLimits,
+) -> Result<Option<ReplayRun>, QueueError> {
+    use crate::runs::resistance::{budget, reservation_quality, reservation_work_minutes};
+    if ![DirectionalTrianglesParams::<true>::IDENTITY, DirectionalTrianglesParams::<false>::IDENTITY].contains(&identity)
+        || measured_start.is_some_and(|s| s < 0 || s >= to || s % 60 != 0)
+    { return Err(QueueError::Json("invalid_directional_replay_binding".into())); }
+    let AlgorithmIdentity { algorithm_id, version } = identity;
+    saved_replay_work_minutes(algorithm_id, version, from, to, params)?;
+    let key = crate::module_replay_cache_key((algorithm_id, version),
+        (&instrument.exchange, &instrument.category, &instrument.symbol), (from, to), params.clone());
+    let mut tx = begin_replay_readmission(pool).await?;
+    sqlx::query("select pg_advisory_xact_lock($1)").bind(crate::runs::CACHE_LOCK_KEY).execute(&mut *tx).await?;
+    let hit: bool = sqlx::query_scalar("select exists(select 1 from replay_cache where cache_key=$1
+        and exchange_code=$2 and category=$3 and symbol=$4 and algorithm_id=$5 and algorithm_version=$6
+        and params=$7 and from_ts=$8 and to_ts=$9)")
+        .bind(key).bind(&instrument.exchange).bind(&instrument.category).bind(&instrument.symbol)
+        .bind(algorithm_id).bind(version).bind(params).bind(unix_to_ts(from)).bind(unix_to_ts(to))
+        .fetch_one(&mut *tx).await?;
+    if !hit && measured_start.is_none() {
+        tx.rollback().await?;
+        return Ok(None);
+    }
+    let work = if hit { 0 } else { reservation_work_minutes(measured_start, to) };
+    budget(&mut tx, limits, 1, work, None).await?;
+    let row = sqlx::query("insert into replay_runs
+        (exchange_code,category,symbol,from_ts,to_ts,algorithm_id,algorithm_version,params,status,cache_hit,quality)
+        values ($1,$2,$3,$4,$5,$6,$7,$8,'queued',$9,$10) returning *")
+        .bind(&instrument.exchange).bind(&instrument.category).bind(&instrument.symbol)
+        .bind(unix_to_ts(from)).bind(unix_to_ts(to)).bind(algorithm_id).bind(version).bind(params)
+        .bind(hit).bind((!hit).then(|| reservation_quality(measured_start))).fetch_one(&mut *tx).await?;
+    let run = replay_run_from_row(&row)?;
+    tx.commit().await?;
+    Ok(Some(run))
 }
 
 pub(crate) async fn active_reservation_bytes(
