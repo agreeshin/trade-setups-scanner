@@ -782,6 +782,38 @@ describe("platform screens", () => {
     expect(requests.some((request) => request.method === "PUT")).toBe(false);
   });
 
+  it.each([
+    ["triangles_bullish", "long", 2, 0],
+    ["triangles_bearish", "short", 0, 2],
+  ] as const)("opens completed setups in a partial %s batch", async (algorithmId, direction, cancelled, failed) => {
+    const run = { ...runFixture, algorithmId, algorithmVersion: "1", name: "Треугольники", isBatch: true, status: "partial",
+      symbol: "3 инструментов", instrumentCount: 3, activeInstruments: 0, doneInstruments: 1, cancelledInstruments: cancelled,
+      failedInstruments: failed, error: failed ? `Инструментов с ошибкой: ${failed}` : null, setupCount: 1 };
+    replayRunsResponse = { runs: [run] };
+    const original = globalThis.fetch;
+    vi.stubGlobal("fetch", vi.fn((path: string, init?: RequestInit) => {
+      if (path === "/v1/replay-batches/7?offset=0&limit=100") return Promise.resolve(new Response(JSON.stringify({
+        run, offset: 0, limit: 100, total: 1, setups: [{ exchange: "bybit", category: "linear", symbol: "AAAUSDT",
+          algorithmId, openTimeUnix: 100, closeTimeUnix: 160, closePrice: "3", details: { direction } }],
+      })));
+      return original(path, init);
+    }));
+    render(<MemoryRouter><RunsPage /></MemoryRouter>);
+    const counts = `Инструменты: готово 1, отменено ${cancelled}, с ошибкой ${failed}`;
+    expect(await screen.findByText("Частично выполнено")).toBeVisible();
+    expect(screen.getByText(counts)).toBeVisible();
+    expect(screen.queryByText("Частично пригодные данные")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Отменить запуск 7" })).not.toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "Результаты запуска 7" }));
+    const dialog = within(await screen.findByRole("dialog"));
+    expect(await dialog.findByText(/· Частично выполнено$/)).toBeVisible();
+    expect(dialog.getByText(counts)).toBeVisible();
+    expect(dialog.getByText(/Всего сетапов: 1/)).toBeVisible();
+    expect(dialog.getByText("bybit · AAAUSDT")).toBeVisible();
+    await userEvent.click(dialog.getByText("Подробности AAAUSDT"));
+    expect(dialog.getByText(direction.toUpperCase())).toBeVisible();
+  });
+
   it("shows a multi-instrument launch as one row with unified detail and batch cancel", async () => {
     replayRunsResponse = { runs: [{ id: 7, name: "Пакетный прогон", isBatch: true, symbol: "2 инструментов", status: "running", cacheHit: false, setupCount: 3, error: null, algorithmId: "price_volume_spike", algorithmVersion: "1.1.1", fromUnix: 100, toUnix: 200, createdAt: "2026-01-01T00:00:00.000Z", instrumentCount: 2, doneInstruments: 1, activeInstruments: 1, failedInstruments: 0 }] };
     render(<MemoryRouter><RunsPage /></MemoryRouter>);

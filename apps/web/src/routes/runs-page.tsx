@@ -42,6 +42,7 @@ interface RunRow {
   instrumentCount?: number;
   activeInstruments?: number;
   doneInstruments?: number;
+  cancelledInstruments?: number;
   failedInstruments?: number;
   origin?: string;
   continuousStudyId?: number | null;
@@ -52,6 +53,14 @@ interface RunRow {
 interface ReplayForm { symbols: string; from: string; to: string; algorithmId: string }
 interface RunDetail { run: RunRow; setups: ReplaySetupRow[]; offset: number; limit: number; total: number }
 const RUN_STATUS_LABELS: Record<string, string> = { queued: "В очереди", running: "Выполняется", cancel_requested: "Отмена запрошена" };
+
+function partialBatchStatus(run: RunRow) {
+  if (!run.isBatch || run.status !== "partial") return null;
+  return {
+    label: "Частично выполнено",
+    counts: `Инструменты: готово ${run.doneInstruments ?? 0}, отменено ${run.cancelledInstruments ?? 0}, с ошибкой ${run.failedInstruments ?? 0}`,
+  };
+}
 
 /** Original research provenance survives archiving; never persist this display-only name. */
 function RunName({ run, onSaved }: { run: RunRow; onSaved: () => void }) {
@@ -65,11 +74,13 @@ function RunName({ run, onSaved }: { run: RunRow; onSaved: () => void }) {
 
 function RunResultPage({ id, isBatch, offset, revision, onPage, qualityPanel, onQualityPanel }: { id: number; isBatch: boolean; offset: number; revision: number; onPage: (offset: number) => void; qualityPanel: QualityPanelState; onQualityPanel: (value: QualityPanelState) => void }) {
   const state = usePlatformPoll<RunDetail>(`${isBatch ? `/v1/replay-batches/${id}` : `/v1/replay-runs/${id}`}?offset=${offset}&limit=100`, revision);
+  const partial = state.kind === "ready" ? partialBatchStatus(state.data.run) : null;
   return <>
     {state.kind === "loading" && <p role="status">Загрузка результатов…</p>}
     {state.kind === "unreachable" && <Alert variant="destructive" role="alert">Не удалось загрузить результаты ({state.detail})</Alert>}
     {state.kind === "ready" && <>
-      <p className="mt-2 break-words text-sm">{state.data.run.name} · {state.data.run.symbol} · {state.data.run.algorithmId} · {state.data.run.algorithmVersion} · {state.data.run.status}</p>
+      <p className="mt-2 break-words text-sm">{state.data.run.name} · {state.data.run.symbol} · {state.data.run.algorithmId} · {state.data.run.algorithmVersion} · {partial?.label ?? state.data.run.status}</p>
+      {partial && <p className="text-sm text-muted-foreground">{partial.counts}</p>}
       <p className="text-sm text-muted-foreground">{localTime(state.data.run.fromUnix)} – {localTime(state.data.run.toUnix)} ({localTimezoneLabel()})</p>
       <details className="mt-3"><summary className="cursor-pointer font-medium">Снимок параметров запуска</summary><dl className="mt-2 grid gap-2 text-sm sm:grid-cols-2">{Object.entries(state.data.run.params).map(([key, value]) => <div key={key} className="break-words"><dt className="text-muted-foreground">{parameterLabels[key] ?? key}</dt><dd>{formatParameter(value)}</dd></div>)}</dl></details>
       {state.data.run.error && <Alert variant="destructive" role="alert">{state.data.run.error}</Alert>}
@@ -375,12 +386,18 @@ export function RunsPage() {
       <Table>
         <caption className="text-left text-muted-foreground">До 200 последних запусков. Время: {localTimezoneLabel()}</caption>
         <TableHeader><TableRow><TableHead>ID</TableHead><TableHead>Имя</TableHead><TableHead>Алгоритм</TableHead><TableHead>Инструмент</TableHead><TableHead>Статус</TableHead><TableHead className="text-center">Сетапов</TableHead><TableHead className="text-center">Действие</TableHead></TableRow></TableHeader>
-        <TableBody>{runs.data.runs.slice(0, 200).map((run) => <TableRow key={`${run.isBatch === true ? "batch" : "run"}-${run.id}`}>
+        <TableBody>{runs.data.runs.slice(0, 200).map((run) => {
+          const partial = partialBatchStatus(run);
+          return <TableRow key={`${run.isBatch === true ? "batch" : "run"}-${run.id}`}>
           <TableCell><Button variant="outline" size="sm" onClick={(event) => { resultTrigger.current = event.currentTarget; setSelected({ id: run.id, isBatch: run.isBatch === true }); }} aria-label={`Результаты запуска ${run.id}`}>#{run.id}</Button></TableCell>
           <TableCell><RunName run={run} onSaved={() => setReload((value) => value + 1)} /></TableCell>
           <TableCell className="text-muted-foreground">{run.algorithmId} · {run.algorithmVersion}</TableCell>
           <TableCell className="font-medium">{run.symbol}</TableCell>
-          <TableCell><Badge variant={runStatusVariant(run.status)}>{RUN_STATUS_LABELS[run.status] ?? run.status}{run.isBatch === true && run.status === "running" ? ` (${run.doneInstruments ?? 0}/${run.instrumentCount ?? 0})` : ""}</Badge><p className="mt-1 text-xs text-muted-foreground">{qualityLabel(run.quality)}</p></TableCell>
+          <TableCell>
+            <Badge variant={runStatusVariant(run.status)}>{partial?.label ?? RUN_STATUS_LABELS[run.status] ?? run.status}{run.isBatch === true && run.status === "running" ? ` (${run.doneInstruments ?? 0}/${run.instrumentCount ?? 0})` : ""}</Badge>
+            {partial && <p className="mt-1 text-xs text-muted-foreground">{partial.counts}</p>}
+            <p className="mt-1 text-xs text-muted-foreground">{qualityLabel(run.quality)}</p>
+          </TableCell>
           <TableCell numeric className="text-center">{run.setupCount}</TableCell>
               <TableCell>
                 <div className="flex items-center justify-center gap-1">
@@ -388,7 +405,8 @@ export function RunsPage() {
                   {!["queued", "running", "cancel_requested"].includes(run.status) && <Button variant="outline" size="sm" disabled={deleting} aria-label={`Удалить запуск ${run.id}`} onClick={() => { setDeleteError(null); setDeleteTarget({ id: run.id, symbol: run.symbol, isBatch: run.isBatch === true }); }}><TrashIcon /></Button>}
                 </div>
               </TableCell>
-        </TableRow>)}</TableBody>
+        </TableRow>;
+        })}</TableBody>
       </Table>
       {runs.data.runs.length === 0 && <p className="mt-2 text-sm text-muted-foreground">Запусков пока нет.</p>}
     </div>}

@@ -18,6 +18,7 @@ export function SetupSavedDetails({ setup, showOutcome }: { setup: ReplaySetupRo
   const metrics = setup.details;
   const outcome = setup.tradeOutcome;
   const native = setup.algorithmId === "resistance_short";
+  const triangleSide = setup.algorithmId === "triangles_bullish" ? "LONG" : setup.algorithmId === "triangles_bearish" ? "SHORT" : null;
   const ratio = (value: string | null): string => value !== null && value.trim() !== "" && Number.isFinite(Number(value)) ? `${Number(value).toFixed(4)}×` : "нет базы/не определено";
   return <div className="min-w-0 text-sm">
     <dl className="mt-2 grid gap-2 text-xs">
@@ -25,7 +26,7 @@ export function SetupSavedDetails({ setup, showOutcome }: { setup: ReplaySetupRo
       {native ? <>
         <div><dt className="text-muted-foreground">Направление raw-сетапа</dt><dd>{setup.direction === "short" ? "SHORT" : "Недоступно"}</dd></div>
         <div><dt className="text-muted-foreground">Score сопротивлений</dt><dd className="tabular-nums">{typeof setup.score === "number" && Number.isSafeInteger(setup.score) && setup.score >= 0 ? setup.score : "Недоступно"}</dd></div>
-      </> : metrics ? <>
+      </> : triangleSide ? <div><dt className="text-muted-foreground">Направление сетапа</dt><dd>{triangleSide}</dd></div> : metrics ? <>
         <div><dt className="text-muted-foreground">Изменение цены (%)</dt><dd className="tabular-nums">{metrics.growthPct === null ? "не определено" : `${metrics.growthPct}%`}</dd></div>
         <div><dt className="text-muted-foreground">Оборот к длинной базе</dt><dd className="tabular-nums">{ratio(metrics.volumeLongRatio)}</dd></div>
         <div><dt className="text-muted-foreground">Оборот к короткой базе</dt><dd className="tabular-nums">{ratio(metrics.volumeShortRatio)}</dd></div>
