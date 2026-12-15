@@ -107,6 +107,50 @@ impl ExactSnapshot {
     }
 }
 
+pub(crate) async fn acquire_scope(
+    spec: &setups_optimizer::StudyRequest, cutoff: i64, url: &str, key: &str,
+    limit: usize, cancel: &CancellationToken,
+) -> Result<(Vec<ExactSnapshot>, InstrumentsResponse), JobError> {
+    let reader = Reader {
+        client: reqwest::Client::new(), url: url.trim_end_matches('/'), key,
+        budget: SnapshotBudget { limit, setting: "max_snapshot_bytes" }, cancel,
+    };
+    let mut catalog: InstrumentsResponse = reader.fetch(
+        reader.client.get(format!("{}/v1/instruments", reader.url)).header("x-api-key", key),
+        CONTROL_BYTES,
+    ).await?;
+    let mut retained = catalog.instruments.capacity() * size_of::<setups_mdclient::CatalogInstrument>();
+    for row in &catalog.instruments {
+        retained += row.exchange.capacity()+row.category.capacity()+row.symbol.capacity()+row.status.capacity();
+    }
+    if retained + CONTROL_BYTES + spec.instruments.len()*size_of::<ExactSnapshot>() > limit {
+        return Err(reader.budget.error());
+    }
+    // Keep only requested identities, including delisted rows. Reject ID aliases
+    // before discarding unrelated catalog entries.
+    for instrument in &spec.instruments {
+        let mut matches=catalog.instruments.iter().filter(|row| row.exchange==instrument.exchange
+            && row.category==instrument.category && row.symbol==instrument.symbol);
+        let row=matches.next().ok_or_else(|| JobError::new("instrument_not_found","Missing triangle instrument"))?;
+        if matches.next().is_some() || catalog.instruments.iter().filter(|other|other.id==row.id).count()!=1 {
+            return Err(invalid());
+        }
+    }
+    catalog.instruments.retain(|row| {
+        if spec.instruments.iter().any(|i|i.exchange==row.exchange && i.category==row.category && i.symbol==row.symbol) {return true;}
+        retained-=row.exchange.capacity()+row.category.capacity()+row.symbol.capacity()+row.status.capacity();
+        false
+    });
+    let mut snapshots=Vec::with_capacity(spec.instruments.len());
+    retained+=snapshots.capacity()*size_of::<ExactSnapshot>();
+    for row in &catalog.instruments {
+        let snapshot=acquire(row.id,cutoff,url,key,limit.saturating_sub(retained),cancel).await?;
+        retained+=snapshot.retained_bytes()-size_of::<ExactSnapshot>();
+        snapshots.push(snapshot);
+    }
+    Ok((snapshots,catalog))
+}
+
 /// Caller supplies the instrument's share of the available snapshot budget.
 pub(crate) async fn acquire(
     instrument_id: i64,
@@ -387,6 +431,101 @@ mod evaluation_tests {
                 .iter()
                 .all(|cell| cell.tp_count == 1 && cell.sl_count == 0)
         );
+    }
+
+    #[test]
+    #[ignore = "requires disposable resistance-manifest Unix-socket TEST_DATABASE_URL"]
+    fn triangle_checkpoint_pg_acquire_then_offline_play() {
+        acquire_then_play(false);
+    }
+
+    #[test]
+    #[ignore = "requires disposable resistance-manifest Unix-socket TEST_DATABASE_URL"]
+    fn triangle_checkpoint_pg_missing_play_input() {
+        acquire_then_play(true);
+    }
+
+    fn acquire_then_play(missing:bool) {
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(isolated_pg::isolated(move |pool|async move {
+            use crate::optimization::{manual_runtime,manual_frozen::triangles as storage};
+            use setups_db::optimization::manual as db;
+            use axum::{Json,Router,extract::Query,routing::{get,post}};
+            use serde_json::Value;
+            let (sample,mut spec)=fixture();
+            let mut second=spec.instruments[0].clone();
+            second.symbol="DEF".into();
+            spec.instruments.push(second);
+            spec.max_trials=2;
+            spec.max_seconds=60;
+            spec.min_closed_per_cell=2;
+            spec.analytics_search=serde_json::from_value(json!({"timeShiftMinutes":[0,1]})).unwrap();
+            let config=crate::config::OptimizationConfig{batch_size:2,max_snapshot_bytes:8<<20,..Default::default()};
+            let fallback=crate::config::OptimizationConfig{max_snapshot_bytes:1,..Default::default()};
+            db::create(&pool,"admin","triangles",&json!(spec),&json!({}),None,&config.manual).await.unwrap();
+            let job=db::claim(&pool,Some(&json!(config))).await.unwrap().unwrap();
+            let id=job.study.id;
+            let rev=job.study.manual_control.as_ref().unwrap().revision;
+            assert!(db::artifact(&pool,&job,&config.manual).await.unwrap().is_none());
+            let connection=pool.clone();
+            let app=Router::new()
+                .route("/v1/instruments",get(||async {Json(catalog())}))
+                .route("/v1/candles/tail-batch",post(|Json(body):Json<Value>|async move {
+                    let guard=&body["readGuards"][0];
+                    assert_eq!(guard["toUnix"],900);
+                    Json(json!({"checkedAt":"2026-12-04T00:00:00Z","instruments":[{
+                        "instrumentId":guard["instrumentId"],"status":"known","earliestStoredOpenTimeUnix":0,
+                        "readGuard":{"status":"valid","token":{"epoch":"fixture","revision":"1"}}}]}))
+                }))
+                .route("/v1/candles",get(move|Query(query):Query<std::collections::HashMap<String,i64>>| {
+                    let connection=connection.clone();
+                    async move {
+                        let source=query["instrumentId"];
+                        assert_eq!(query["toUnix"],900);
+                        if source==42 {
+                            assert!(matches!(db::control(&connection,"admin",id,rev,false).await.unwrap(),db::Control::Changed(_)));
+                        }
+                        let rows:Vec<_>=fixture().0.rows.into_iter().filter(|(at,_)|*at<900).map(|(at,r)|json!({
+                            "instrumentId":source,"openTimeUnix":at,"open":r.open.to_string(),"high":r.high.to_string(),
+                            "low":r.low.to_string(),"close":r.close.to_string(),"volume":r.volume.to_string(),"quoteTurnover":"2.00"
+                        })).collect();
+                        Json(json!({"candles":rows,"nextCursorUnix":null}))
+                    }
+                }));
+            let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url=format!("http://{}",listener.local_addr().unwrap());
+            let server=tokio::spawn(async move {axum::serve(listener,app).await.unwrap()});
+            let stop=CancellationToken::new();
+            let available=std::sync::atomic::AtomicBool::new(true);
+            manual_runtime::execute(&pool,job.clone(),&url,"fixture",&fallback,&stop,&available).await;
+            server.abort();
+            assert!(server.await.unwrap_err().is_cancelled());
+            let (status,error):(String,Option<Value>)=sqlx::query_as("select status,error from optimization_studies where id=$1 and not manual_execution_reserved").bind(id).fetch_one(&pool).await.unwrap();
+            assert_eq!(status,"paused","{error:?}");
+            let artifact=db::artifact(&pool,&job,&config.manual).await.unwrap().unwrap();
+            assert_eq!(artifact.identity["cutoff"],900);
+            assert_eq!(setups_optimizer::triangle_checkpoint_sequence(&artifact.checkpoint.unwrap()).unwrap(),0);
+            assert!(matches!(db::control(&pool,"admin",id,rev+1,true).await.unwrap(),db::Control::Changed(_)));
+            let next=db::claim(&pool,Some(&json!(fallback))).await.unwrap().unwrap();
+            assert_eq!(next.study.id,id);
+            assert!(next.epoch>job.epoch && next.spent_ms>0);
+            let (rows,_)=storage::load(&pool,&next,&spec,900,config.max_snapshot_bytes,&config.manual,&stop).await.unwrap();
+            assert_eq!(rows.len(),2);
+            for row in rows {assert_eq!(row.rows,sample.rows[..15]);}
+            if missing {
+                sqlx::query("delete from manual_runtime_artifacts where study_id=$1").bind(id).execute(&pool).await.unwrap();
+                manual_runtime::execute(&pool,next,"","",&fallback,&stop,&available).await;
+                let code:String=sqlx::query_scalar("select error->>'code' from optimization_studies where id=$1 and status='failed'").bind(id).fetch_one(&pool).await.unwrap();
+                assert_eq!(code,"manual_frozen_input");
+                return;
+            }
+            manual_runtime::execute(&pool,next,"","",&fallback,&stop,&available).await;
+            let (status,result,error,private):(String,Option<Value>,Option<Value>,bool)=sqlx::query_as("select status,result,error,exists(select 1 from manual_runtime_artifacts where study_id=$1) from optimization_studies where id=$1 and not manual_execution_reserved").bind(id).fetch_one(&pool).await.unwrap();
+            assert_eq!(status,"completed","{error:?}");
+            let result=result.unwrap();
+            assert_eq!(result["progress"]["evaluatedCandidates"],2);
+            assert!(result["best"].is_object() && !private);
+            assert!(setups_db::study_display::original_observed(&pool,"admin",id,None,"UTC").await.unwrap().is_some());
+        }));
     }
 
     #[test]

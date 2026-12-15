@@ -201,7 +201,7 @@ pub(super) async fn execute_with_native(pool:&PgPool,job:Job,url:&str,key:&str,f
 async fn inner(pool:&PgPool,job:&Job,spec:StudyRequest,url:&str,key:&str,fallback:&OptimizationConfig,stop:&CancellationToken,latest:&mut Latest)->Result<Exit,JobError> {
     let config=config(job,fallback)?;
     if spec.algorithm_id=="triangles" {
-        return frozen_triangles(pool,job,&spec,&config,stop,latest).await;
+        return frozen_triangles(pool,job,&spec,&config,stop,latest,Some((url,key))).await;
     }
     let expected_identity=identity(job,&config);
     let mut existing=storage::artifact(pool,job,&config.manual).await.map_err(database)?;
@@ -298,7 +298,7 @@ async fn inner(pool:&PgPool,job:&Job,spec:StudyRequest,url:&str,key:&str,fallbac
     }
 }
 
-async fn frozen_triangles(pool:&PgPool,job:&Job,spec:&StudyRequest,config:&OptimizationConfig,stop:&CancellationToken,latest:&mut Latest)->Result<Exit,JobError> {
+async fn frozen_triangles(pool:&PgPool,job:&Job,spec:&StudyRequest,config:&OptimizationConfig,stop:&CancellationToken,latest:&mut Latest,source:Option<(&str,&str)>)->Result<Exit,JobError> {
     if job.limits.is_none() || spec.algorithm_version!="1" {
         return Err(JobError::new("manual_limits_incompatible","Expected pinned triangles@1 configuration"));
     }
@@ -309,8 +309,57 @@ async fn frozen_triangles(pool:&PgPool,job:&Job,spec:&StudyRequest,config:&Optim
         return Ok(Exit::Completed(empty_outcome(latest,TerminationReason::Cancelled),None));
     }
     // The full input cutoff need not equal the last observed outcome minute.
-    let cutoff=state.and_then(|a|a.identity["cutoff"].as_i64())
-        .ok_or_else(||JobError::new("manual_frozen_input","Missing sealed triangle input"))?;
+    let cutoff=if let Some(state)=state {
+        state.identity["cutoff"].as_i64().ok_or_else(||JobError::new("manual_frozen_input","Missing triangle cutoff"))?
+    } else {
+        // A Play claim has already committed an input and a checkpoint.
+        if job.study.manual_control.as_ref().is_none_or(|control|control.revision!=1) {
+            return Err(JobError::new("manual_frozen_input","Missing saved triangle input after Play"));
+        }
+        let (url,key)=source.ok_or_else(||JobError::new("manual_frozen_input","Missing triangle source"))?;
+        core::triangle_input_codec::request_hash(spec).map_err(engine)?;
+        if spec.instruments.len()>config.max_instruments || !config.manual.validate() {
+            return Err(JobError::new("resource_limit","Triangle scope or storage limit"));
+        }
+        let start:chrono::DateTime<chrono::Utc>=sqlx::query_scalar("select execution_started_at from optimization_studies where id=$1 and owner_id=$2 and manual_execution_epoch=$3 and manual_execution_reserved and algorithm_id='triangles' and spec=$4 and manual_limits=$5")
+            .bind(job.study.id).bind(&job.study.owner_id).bind(job.epoch).bind(&job.study.spec).bind(&job.limits)
+            .fetch_one(pool).await.map_err(setups_db::DbError::from).map_err(database)?;
+        let closed=start.timestamp().div_euclid(60)*60;
+        let invalid=||JobError::new("invalid_request","Invalid triangle input bounds");
+        let shift=spec.analytics_search.get("timeShiftMinutes").into_iter().flatten()
+            .try_fold(spec.analytics_params.time_shift_minutes,|n,v|v.as_i64().map(|m|m.max(n))).ok_or_else(invalid)?;
+        let through=spec.to_unix-60;
+        if through>closed {return Err(invalid());}
+        let cutoff=shift.checked_add(spec.horizon_minutes).and_then(|n|n.checked_mul(60))
+            .and_then(|n|through.checked_add(n)).ok_or_else(invalid)?.min(closed);
+        let deadline=tokio::time::Instant::now()+remaining_budget(spec.max_seconds,job.elapsed_ms());
+        let input={
+            let acquiring=snapshot::exact::acquire_scope(spec,cutoff,url,key,config.max_snapshot_bytes,stop);
+            tokio::pin!(acquiring);
+            let mut poll=tokio::time::interval(POLL);
+            poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {biased;
+                    _=stop.cancelled()=>return Ok(Exit::Deferred),
+                    _=tokio::time::sleep_until(deadline)=>return Ok(Exit::Completed(empty_outcome(latest,TerminationReason::TimeBudget),None)),
+                    result=&mut acquiring=>break result?,
+                    _=poll.tick()=>{
+                        if storage::status(pool,job).await.map_err(database)?=="cancel_requested" {
+                            return Ok(Exit::Completed(empty_outcome(latest,TerminationReason::Cancelled),None));
+                        }
+                        latest.progress.elapsed_seconds=job.elapsed_ms() as f64/1000.;
+                    }
+                }
+            }
+        };
+        // Move the sole input into the joined encoder before reloading the sealed stream.
+        if let Err(e)=super::manual_frozen::triangles::persist(pool,job,Arc::new(input),spec,config.max_snapshot_bytes,&config.manual,stop).await {
+            if e.code=="manual_snapshot_cancelled" {return Ok(Exit::Completed(empty_outcome(latest,TerminationReason::Cancelled),None));}
+            return Err(e);
+        }
+        latest.event("snapshot_ready","Неизменный снимок подтверждён; продолжение поиска");
+        cutoff
+    };
     let compute=config.study_limits();
     let mut progress=latest.clone();
     let (sender,receiver)=watch::channel(progress.clone());
@@ -380,7 +429,7 @@ pub(super) async fn settle_stop_with_native(pool:&PgPool,job:Job,fallback:&Optim
             let mut stopped=job.clone();
             stopped.study.status="cancel_requested".into();
             let mut latest=Latest{progress:initial_progress(&spec),events:VecDeque::new()};
-            return match frozen_triangles(pool,&stopped,&spec,&config,stop,&mut latest).await? {
+            return match frozen_triangles(pool,&stopped,&spec,&config,stop,&mut latest,None).await? {
                 Exit::Completed(outcome,archive)=>Ok((outcome,archive)),
                 Exit::Deferred=>Err(JobError::new("persistence_unconfirmed","Shutdown during Stop")),
                 Exit::Suspended=>Err(JobError::new("manual_stop_invalid","Unexpected suspension during Stop")),
