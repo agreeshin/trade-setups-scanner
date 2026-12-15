@@ -4,7 +4,8 @@ use setups_db::runs::complete_run_from_cache_by_key;
 use setups_db::{DbError, ReplayRun, settings_get};
 use setups_db::{canonical_cache_key, fail_interrupted_runs, module_replay_cache_key, run_query};
 use setups_detector::PriceVolumeSpikeDetector;
-use setups_detector::quality::{QualityInterval, ReplayQuality, ReplayQualityTracker};
+use setups_detector::quality::{QualityInterval, ReplayQuality};
+pub use setups_detector::quality::ReplayQualityTracker;
 use setups_domain::decimal::DecimalError;
 use setups_domain::{
     AlgorithmParams, DetectorBar, PushResult, PushStatus, SkipReason,
@@ -625,10 +626,18 @@ async fn save_page(
     processed_minutes: i64,
     quality: &ReplayQuality,
 ) -> Result<(), WorkerError> {
-    let setups_json = Value::Array(setups.to_vec());
-    let quality_json = serde_json::to_value(quality)?;
     let mut tx = pool.begin().await?;
-    insert_intervals_merged(&mut tx, run_id, intervals).await?;
+    save_page_tx(&mut tx, run_id, setups, intervals, warmup_minutes, processed_minutes, quality).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+async fn save_page_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>, run_id: i64, setups: &[Value],
+    intervals: &[QualityInterval], warmup_minutes: i64, processed_minutes: i64, quality: &ReplayQuality,
+) -> Result<(), WorkerError> {
+    let quality_json = serde_json::to_value(quality)?;
+    insert_intervals_merged(tx, run_id, intervals).await?;
     sqlx::query(
         "update replay_runs set setups = coalesce(setups, '[]'::jsonb) || $2::jsonb, \
          warmup_minutes = $3, processed_minutes = $4, quality = $5, \
@@ -636,13 +645,12 @@ async fn save_page(
          where id = $1 and status in ('running', 'cancel_requested')",
     )
     .bind(run_id as i32)
-    .bind(&setups_json)
+    .bind(sqlx::types::Json(setups))
     .bind(warmup_minutes as i32)
     .bind(processed_minutes as i32)
     .bind(&quality_json)
-    .execute(&mut *tx)
+    .execute(&mut **tx)
     .await?;
-    tx.commit().await?;
     Ok(())
 }
 
@@ -656,7 +664,6 @@ async fn publish_run(
     intervals: &[QualityInterval],
     cache_key: &str,
 ) -> Result<(), WorkerError> {
-    let quality_json = serde_json::to_value(quality)?;
     let mut tx = pool.begin().await?;
     let row = sqlx::query("select status from replay_runs where id = $1 for update")
         .bind(run.id as i32)
@@ -667,26 +674,36 @@ async fn publish_run(
         return Ok(());
     }
     insert_intervals_merged(&mut tx, run.id, intervals).await?;
+    publish_locked(&mut tx, run, generation, quality, warmup_minutes, processed_minutes, cache_key).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+async fn publish_locked(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>, run: &ReplayRun, generation: &str,
+    quality: &ReplayQuality, warmup_minutes: i64, processed_minutes: i64, cache_key: &str,
+) -> Result<(), WorkerError> {
+    let quality_json = serde_json::to_value(quality)?;
     sqlx::query(
         "update replay_runs set status = 'done', quality = $2, quality_source_run_id = id, \
          quality_computed_at = now(), updated_at = now() where id = $1",
     )
     .bind(run.id as i32)
     .bind(&quality_json)
-    .execute(&mut *tx)
+    .execute(&mut **tx)
     .await?;
     sqlx::query("select pg_advisory_xact_lock($1)")
         .bind(CACHE_LOCK_KEY)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
-    let settings_row = settings_get_tx(&mut tx).await?;
+    let settings_row = settings_get_tx(tx).await?;
     let current = settings_row
         .as_ref()
         .and_then(|value| value.get("generation").and_then(Value::as_str))
         .unwrap_or("initial");
     if current == generation {
         sqlx::query("savepoint replay_cache_publish")
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await?;
         let publish = sqlx::query(
             "insert into replay_cache \
@@ -703,22 +720,96 @@ async fn publish_run(
         .bind(cache_key)
         .bind(warmup_minutes as i32)
         .bind(processed_minutes as i32)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await;
         if let Err(error) = publish {
             sqlx::query("rollback to savepoint replay_cache_publish")
-                .execute(&mut *tx)
+                .execute(&mut **tx)
                 .await?;
             let message: String = error.to_string().chars().take(300).collect();
             sqlx::query("update replay_runs set error = $2 where id = $1")
                 .bind(run.id as i32)
                 .bind(&message)
-                .execute(&mut *tx)
+                .execute(&mut **tx)
                 .await?;
         }
     }
-    tx.commit().await?;
     Ok(())
+}
+
+/// A single claimed manual cache miss. The queue returns a pre-update (queued)
+/// snapshot; the locked database row, not that snapshot, owns the lifecycle.
+pub struct TriangleRun<'a> {
+    run: &'a ReplayRun,
+    owner: &'a str,
+    generation: String,
+}
+
+impl<'a> TriangleRun<'a> {
+    pub async fn begin(pool: &PgPool, run: &'a ReplayRun, owner: &'a str) -> Result<Self, WorkerError> {
+        let identity = setups_domain::triangles::TRIANGLES_IDENTITY;
+        if !(1..=i32::MAX as i64).contains(&run.id) || run.batch_id.is_some() || run.cache_hit
+            || run.algorithm_id != identity.algorithm_id || run.algorithm_version != identity.version
+            || !matches!(run.status.as_str(), "queued" | "running") || owner.is_empty()
+        {
+            return Err(WorkerError::UnsupportedReplayAlgorithm);
+        }
+        Ok(Self { run, owner, generation: current_generation(pool).await? })
+    }
+
+    async fn locked_cancel(&self, tx: &mut sqlx::Transaction<'_, sqlx::Postgres>) -> Result<bool, WorkerError> {
+        let run = self.run;
+        sqlx::query_scalar("select status='cancel_requested' from replay_runs where id=$1 and owner_id=$2
+            and origin='manual' and batch_id is null and not cache_hit and status in ('running','cancel_requested')
+            and algorithm_id=$3 and algorithm_version=$4 and params=$5 and from_ts=$6 and to_ts=$7
+            and exchange_code=$8 and category=$9 and symbol=$10 and coalesce(setups,'[]'::jsonb)='[]'::jsonb
+            and quality_source_run_id is null and not exists(select 1 from replay_quality_intervals where run_id=$1)
+            for update")
+            .bind(run.id as i32).bind(self.owner).bind(&run.algorithm_id).bind(&run.algorithm_version)
+            .bind(&run.params).bind(run.from_ts).bind(run.to_ts).bind(&run.exchange_code).bind(&run.category).bind(&run.symbol)
+            .fetch_optional(&mut **tx).await?.ok_or_else(|| WorkerError::Source("stale or foreign triangle run".into()))
+    }
+
+    pub async fn cancellation_requested(&self, pool: &PgPool) -> Result<bool, WorkerError> {
+        let mut tx = pool.begin().await?;
+        let cancel = self.locked_cancel(&mut tx).await?;
+        tx.commit().await?;
+        Ok(cancel)
+    }
+
+    pub async fn finish(
+        self, pool: &PgPool, result: Result<Option<(Vec<Value>, ReplayQualityTracker)>, WorkerError>,
+        stopped: impl Fn() -> bool,
+    ) -> Result<RunOutcome, WorkerError> {
+        let mut tx = pool.begin().await?;
+        let cancel = self.locked_cancel(&mut tx).await? || stopped();
+        let mut failure = None;
+        if !cancel {
+            match result {
+                Ok(Some((setups, mut tracker))) => {
+                    let quality = *tracker.quality();
+                    let warmup = quality.required_history_minutes as i64;
+                    let processed = quality.evaluated_minutes as i64;
+                    sqlx::query("savepoint triangle_result").execute(&mut *tx).await?;
+                    save_page_tx(&mut tx, self.run.id, &setups, &tracker.drain(), warmup, processed, &quality).await?;
+                    publish_locked(&mut tx, self.run, &self.generation, &quality, warmup, processed, &replay_cache_key(self.run)?).await?;
+                    if !stopped() {
+                        tx.commit().await?;
+                        return Ok(RunOutcome::Completed);
+                    }
+                    sqlx::query("rollback to savepoint triangle_result").execute(&mut *tx).await?;
+                }
+                Ok(None) => (),
+                Err(error) => failure = Some(error),
+            }
+        }
+        sqlx::query("update replay_runs set status=$2, error=$3, updated_at=now() where id=$1")
+            .bind(self.run.id as i32).bind(if failure.is_some() { "failed" } else { "cancelled" })
+            .bind(failure.as_ref().map(|e| e.to_string().chars().take(300).collect::<String>()))
+            .execute(&mut *tx).await?;
+        tx.commit().await?;
+        failure.map_or(Ok(RunOutcome::Cancelled), Err)
+    }
 }
 
 async fn settings_get_tx(

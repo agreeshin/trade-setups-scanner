@@ -127,6 +127,10 @@ impl ComputeBudget {
         Box::new(Self::process().acquire_packet(1, (bars as u64) * 4096, 0).await)
     }
 
+    pub(crate) fn memory_ceiling(&self) -> u64 {
+        self.memory_ceiling
+    }
+
     pub(crate) async fn acquire_packet(
         self: &Arc<Self>,
         wanted: usize,
@@ -441,6 +445,13 @@ impl ComputeBudget {
 }
 
 impl ComputeLease {
+    /// Keep the result's memory reservation during publication, not its CPU slot.
+    pub(crate) fn release_compute_threads(&mut self) {
+        self.owner.usage.lock().expect("compute budget poisoned").threads -= self.threads;
+        self.threads = 0;
+        self.owner.released.notify_waiters();
+    }
+
     pub fn threads(&self) -> usize {
         self.threads
     }
