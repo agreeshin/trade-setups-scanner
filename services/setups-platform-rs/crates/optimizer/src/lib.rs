@@ -34,7 +34,7 @@ pub use input_codec::{
     FrozenInputCodecLimits, FrozenInputDigest, read_frozen_input, write_frozen_input,
 };
 pub use search::run_study;
-pub use search::{admit_manual_triangles, canonical_triangle_candidate_key};
+pub use search::{admit_manual_triangles, canonical_triangle_candidate_key, prepare_directional_triangle_search};
 pub use search::triangle_checkpoint_sequence;
 #[cfg(feature = "replay-test-support")]
 pub use search::triangle_checkpoint_frontier;
