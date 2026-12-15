@@ -34,7 +34,7 @@ use std::sync::Arc;
 mod resistance;
 
 /// Internal worker bridge only. Public replay admission remains registry-driven.
-pub fn directional_replay_executor(config: &crate::config::OptimizationConfig) -> setups_worker::DirectionalReplay {
+pub fn directional_replay_executor(config: &crate::config::OptimizationConfig, limits: ReplayAdmissionLimits) -> setups_worker::DirectionalReplay {
     use crate::optimization::snapshot::resistance::exact::ExactSnapshot;
     use crate::resources::ComputeBudget;
     use std::sync::atomic::Ordering;
@@ -44,7 +44,7 @@ pub fn directional_replay_executor(config: &crate::config::OptimizationConfig) -
     Arc::new(move |pool, run, url, key, stopped| Box::pin(async move {
         let cancel = tokio_util::sync::CancellationToken::new();
         let work = ExactSnapshot::acquire_and_execute_triangle_replay(pool, "admin", run, url, key,
-            ComputeBudget::process(), snapshot, setups, bytes, &cancel);
+            ComputeBudget::process(), snapshot, setups, bytes, limits, &cancel);
         tokio::pin!(work);
         tokio::select! {
             biased;

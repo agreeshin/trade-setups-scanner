@@ -36,12 +36,12 @@ impl ExactSnapshot {
     pub(crate) async fn acquire_and_execute_triangle_replay(
         pool: &sqlx::PgPool, owner: &str, run: &setups_db::ReplayRun, url: &str, key: &str,
         budget: &std::sync::Arc<crate::resources::ComputeBudget>, max_snapshot_bytes: usize,
-        max_setups: usize, max_bytes: usize, cancel: &CancellationToken,
+        max_setups: usize, max_bytes: usize, limits: setups_db::admission::ReplayAdmissionLimits, cancel: &CancellationToken,
     ) -> Result<setups_worker::RunOutcome, setups_worker::WorkerError> {
         let claim = if run.algorithm_id == TRIANGLES_IDENTITY.algorithm_id {
             setups_worker::TriangleRun::begin(pool, run, owner).await?
         } else {
-            match setups_worker::TriangleRun::route_directional(pool, run, owner, || cancel.is_cancelled()).await? {
+            match setups_worker::TriangleRun::route_directional(pool, run, owner, &limits, || cancel.is_cancelled()).await? {
                 setups_worker::TriangleRoute::Finished(outcome) => return Ok(outcome),
                 setups_worker::TriangleRoute::Miss(claim) => claim,
             }
@@ -820,7 +820,7 @@ mod evaluation_tests {
             let run = claim(id, &params).await;
             let cancel = CancellationToken::new();
             let work = ExactSnapshot::acquire_and_execute_triangle_replay(&pool, "admin", &run, &url,
-                "fixture", &budget, 1 << 20, 1, 65536, &cancel);
+                "fixture", &budget, 1 << 20, 1, 65536, Default::default(), &cancel);
             tokio::pin!(work);
             let resume = tokio::select! {
                 page = reading.recv() => page.unwrap(),
@@ -861,7 +861,7 @@ mod evaluation_tests {
                 let baseline = requests.load(SeqCst);
                 let start = async |run: &setups_db::ReplayRun| {
                     ExactSnapshot::acquire_and_execute_triangle_replay(&pool, "admin", run, &url,
-                        "fixture", &shared, 1 << 20, 1, 65536, &CancellationToken::new()).await.unwrap()
+                        "fixture", &shared, 1 << 20, 1, 65536, Default::default(), &CancellationToken::new()).await.unwrap()
                 };
                 let first = start(&a);
                 let second = start(&b);
@@ -935,7 +935,8 @@ mod evaluation_tests {
             max_snapshot_bytes: 1 << 20, max_working_bytes: 1 << 20, max_setups_per_candidate: 2,
             ..Default::default()
         };
-        let executor = crate::replay::directional_replay_executor(&config);
+        let limits = setups_db::admission::ReplayAdmissionLimits { max_work_minutes: 216, ..Default::default() };
+        let executor = crate::replay::directional_replay_executor(&config, limits);
         let jobs = setups_worker::start_replay_jobs_with_routes(pool.clone(), url.clone(), "fixture".into(),
             1, Duration::from_millis(20), None, Some(executor.clone())).await.unwrap();
         let enqueue = async |id: &str, version: &str, params: &Value, hit: bool, batch: Option<i32>| {
@@ -983,11 +984,55 @@ mod evaluation_tests {
             assert_eq!(requests.load(SeqCst),before+2);
         }).await.expect("directional worker queue timed out");
         jobs.stop().await;
+        for allowed in [true, false] {
+            let policy = setups_db::admission::ReplayAdmissionLimits {
+                max_work_minutes: if allowed { 216 } else { 215 }, ..limits
+            };
+            let jobs = setups_worker::start_replay_jobs_with_routes(pool.clone(), url.clone(), "fixture".into(),
+                1, Duration::from_millis(20), None, Some(crate::replay::directional_replay_executor(&config, policy))).await.unwrap();
+            tokio::time::timeout(Duration::from_secs(15), async {
+                // Keep the worker behind the queue lock until both promised entries have vanished.
+                let gate = setups_db::admission::begin_replay_readmission(&pool).await.unwrap();
+                let mut retries = Vec::new();
+                for (id, params, expected) in [&long, &short] {
+                    let key = setups_db::module_replay_cache_key((id,"1"),("test","linear","ABC"),(660,12960),params.clone());
+                    assert_eq!(setups_db::runs::preflight_cache_metadata(&pool,&[key.clone()]).await.unwrap().len(),1);
+                    let retry = enqueue(id,"1",params,true,None).await;
+                    retries.push((retry,key,expected));
+                }
+                let before = requests.load(SeqCst);
+                assert_eq!(setups_db::runs::cache_clear_all(&pool).await.unwrap(),2);
+                gate.commit().await.unwrap();
+                for (retry,key,expected) in retries {
+                    if allowed {
+                        let resume = reading.recv().await.unwrap();
+                        assert!(sqlx::query_scalar::<_,bool>("select status='running' and not cache_hit from replay_runs where id=$1")
+                            .bind(retry).fetch_one(&pool).await.unwrap());
+                        resume.send(()).unwrap();
+                        assert_eq!(terminal(retry).await,"done");
+                        let saved: Value = sqlx::query_scalar("select r.setups from replay_runs r join replay_cache c
+                            on c.cache_key=$2 and c.quality_source_run_id=r.id where r.id=$1 and not r.cache_hit
+                            and r.quality_source_run_id=r.id and r.quality=c.quality and r.setups=c.setups")
+                            .bind(retry).bind(&key).fetch_one(&pool).await.unwrap();
+                        assert_eq!(&saved,expected);
+                    } else {
+                        assert_eq!(terminal(retry).await,"failed");
+                        let error: String = sqlx::query_scalar("select error from replay_runs where id=$1 and cache_hit
+                            and setups is null and quality is null and not exists(select 1 from replay_cache where cache_key=$2)")
+                            .bind(retry).bind(&key).fetch_one(&pool).await.unwrap();
+                        assert!(error.contains("requested 216, limit 215"),"{error}");
+                    }
+                }
+                assert_eq!(requests.load(SeqCst),before+if allowed { 2 } else { 0 });
+            }).await.expect("directional readmission timed out");
+            jobs.stop().await;
+        }
         let before = requests.load(SeqCst);
-        let run = claim(long.0,&long.1).await;
+        enqueue(long.0,"1",&long.1,true,None).await;
+        let run = setups_db::claim_next_queued_run(&pool).await.unwrap().unwrap();
         let cancel = CancellationToken::new();
         let route = async |run: &setups_db::ReplayRun, owner: &str| ExactSnapshot::acquire_and_execute_triangle_replay(
-            &pool, owner, run, &url, "fixture", &budget, 1 << 20, 1, 65536, &cancel).await;
+            &pool, owner, run, &url, "fixture", &budget, 1 << 20, 1, 65536, limits, &cancel).await;
         assert!(route(&run,"other").await.is_err());
         let mut stale = run.clone();
         stale.from_ts += chrono::Duration::minutes(1);
@@ -1183,7 +1228,7 @@ mod evaluation_tests {
             setups_db::claim_next_queued_run(&pool).await.unwrap().unwrap()
         };
         let execute = async |run: &setups_db::ReplayRun, owner: &str, count| ExactSnapshot::acquire_and_execute_triangle_replay(
-            &pool, owner, run, &url, "fixture-secret", &budget, 1 << 20, count, 65536, &cancel).await;
+            &pool, owner, run, &url, "fixture-secret", &budget, 1 << 20, count, 65536, Default::default(), &cancel).await;
         let mut rejected = claim().await;
         assert!(execute(&rejected, "other", 2).await.is_err());
         let mut wrong = rejected.clone();
@@ -1198,7 +1243,7 @@ mod evaluation_tests {
             mode.store(scenario.min(3), SeqCst);
             let token = CancellationToken::new();
             let work = ExactSnapshot::acquire_and_execute_triangle_replay(
-                &pool, "admin", &run, &url, "fixture-secret", &budget, 1 << 20, 2, 65536, &token);
+                &pool, "admin", &run, &url, "fixture-secret", &budget, 1 << 20, 2, 65536, Default::default(), &token);
             tokio::pin!(work);
             if scenario >= 3 {
                 tokio::select! {
@@ -1249,7 +1294,7 @@ mod evaluation_tests {
         budget.assert_compute_released();
         let oversized = claim().await;
         let impossible = ExactSnapshot::acquire_and_execute_triangle_replay(
-            &pool, "admin", &oversized, &url, "fixture-secret", &budget, 1 << 20, 2, 32 << 20, &cancel);
+            &pool, "admin", &oversized, &url, "fixture-secret", &budget, 1 << 20, 2, 32 << 20, Default::default(), &cancel);
         let error = tokio::time::timeout(std::time::Duration::from_secs(2), impossible).await.unwrap().unwrap_err();
         assert!(error.to_string().contains("limit 33554432"));
         budget.assert_compute_released();
@@ -1300,7 +1345,7 @@ mod evaluation_tests {
             let first_cancel = CancellationToken::new();
             let start = async |r: &setups_db::ReplayRun, token: &CancellationToken| {
                 ExactSnapshot::acquire_and_execute_triangle_replay(&pool, "admin", r, &url,
-                    "fixture-secret", &shared, 1 << 20, 2, 65536, token).await
+                    "fixture-secret", &shared, 1 << 20, 2, 65536, Default::default(), token).await
             };
             let first = start(&a, &first_cancel);
             let second = start(&b, &cancel);

@@ -123,7 +123,7 @@ async fn main() {
         config.replay_workers,
         REPLAY_POLL,
         Some(|bars| Box::pin(setups_api::resources::ComputeBudget::acquire_replay_page(bars))),
-        Some(setups_api::replay::directional_replay_executor(&config.optimization)),
+        Some(setups_api::replay::directional_replay_executor(&config.optimization, config.replay_limits)),
     )
     .await
     {

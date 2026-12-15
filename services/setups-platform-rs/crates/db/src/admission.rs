@@ -150,6 +150,24 @@ fn saved_replay_work_minutes(
     to_unix: i64,
     params: &serde_json::Value,
 ) -> Result<i64, QueueError> {
+    use setups_domain::triangles::DirectionalTrianglesParams;
+    fn canonical<const B: bool>(params: &serde_json::Value) -> bool {
+        serde_json::from_value::<DirectionalTrianglesParams<B>>(params.clone())
+            .and_then(serde_json::to_value).is_ok_and(|value| value == *params)
+    }
+    let long = DirectionalTrianglesParams::<true>::IDENTITY;
+    let short = DirectionalTrianglesParams::<false>::IDENTITY;
+    if algorithm_id == long.algorithm_id || algorithm_id == short.algorithm_id {
+        let identity = (algorithm_id, algorithm_version);
+        if from_unix < 0 || from_unix >= to_unix || from_unix % 60 != 0 || to_unix % 60 != 0
+            || !((identity == (long.algorithm_id, long.version) && canonical::<true>(params))
+                || (identity == (short.algorithm_id, short.version) && canonical::<false>(params)))
+        {
+            return Err(QueueError::Json("invalid_directional_replay_binding".into()));
+        }
+        // Before market I/O the first saved candle is unknown. Reserve the prefix once, across all TFs.
+        return Ok(crate::runs::resistance::reservation_work_minutes(None, to_unix));
+    }
     #[cfg(any(test, feature = "replay-test-support"))]
     {
         if let Some(module) = setups_detector::replay_test_support::replay_module(algorithm_id, algorithm_version) {
@@ -218,8 +236,8 @@ pub(crate) async fn active_reservation_bytes(
     .await?;
     let mut total: i64 = 0;
     for row in rows {
-        total = total
-            .saturating_add(work_minutes_of(&row)? * limits.estimated_bytes_per_work_minute + 4096);
+        total = total.saturating_add(work_minutes_of(&row)?
+            .saturating_mul(limits.estimated_bytes_per_work_minute).saturating_add(4096));
     }
     let continuous:i64=sqlx::query_scalar("select coalesce(sum(g.reserved_bytes),0)::bigint + coalesce(sum(greatest(coalesce(a.reserved_bytes,0)-coalesce(a.snapshot_bytes,0)-coalesce(octet_length(a.checkpoint),0),0)),0)::bigint from continuous_generations g left join continuous_runtime_artifacts a on a.generation_id=g.id where g.status='running'").fetch_one(&mut *tx).await?;
     let actual:i64=sqlx::query_scalar("select coalesce(sum(reserved_bytes),0)::bigint from study_actualizations where status in ('queued','running')").fetch_one(&mut *tx).await?;
@@ -404,16 +422,21 @@ pub async fn enqueue_replay_runs(
     reserve_replay_runs(pool, input, limits, ReserveStatus::Queued).await
 }
 
-pub async fn admit_replay_cache_miss(
-    pool: &PgPool,
-    run: &ReplayRun,
-    limits: &ReplayAdmissionLimits,
-) -> Result<(), QueueError> {
+pub async fn begin_replay_readmission(pool: &PgPool) -> Result<sqlx::Transaction<'_, sqlx::Postgres>, DbError> {
     let mut tx = pool.begin().await?;
     sqlx::query("select pg_advisory_xact_lock($1)")
         .bind(QUEUE_LOCK_KEY)
         .execute(&mut *tx)
         .await?;
+    Ok(tx)
+}
+
+pub async fn admit_replay_cache_miss(
+    pool: &PgPool,
+    run: &ReplayRun,
+    limits: &ReplayAdmissionLimits,
+) -> Result<(), QueueError> {
+    let mut tx = begin_replay_readmission(pool).await?;
     let row = sqlx::query("select cache_hit, status from replay_runs where id = $1 for update")
         .bind(run.id as i32)
         .fetch_one(&mut *tx)
@@ -424,6 +447,15 @@ pub async fn admit_replay_cache_miss(
         tx.commit().await?;
         return Ok(());
     }
+    admit_locked_replay_miss(&mut tx, run, limits).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Caller holds the queue lock and has checked the claimed row under FOR UPDATE.
+pub async fn admit_locked_replay_miss(
+    tx: &mut PgConnection, run: &ReplayRun, limits: &ReplayAdmissionLimits,
+) -> Result<(), QueueError> {
     let work_minutes = saved_replay_work_minutes(
         &run.algorithm_id, &run.algorithm_version, run.from_ts.timestamp(), run.to_ts.timestamp(), &run.params,
     )?;
@@ -434,9 +466,9 @@ pub async fn admit_replay_cache_miss(
             work_minutes,
         ));
     }
-    let database_bytes_now = database_bytes(&mut tx).await?;
-    let reserved_bytes = active_reservation_bytes(&mut tx, limits, Some(run.id)).await?;
-    let estimated_bytes = work_minutes * limits.estimated_bytes_per_work_minute + 4096;
+    let database_bytes_now = database_bytes(tx).await?;
+    let reserved_bytes = active_reservation_bytes(tx, limits, Some(run.id)).await?;
+    let estimated_bytes = work_minutes.saturating_mul(limits.estimated_bytes_per_work_minute).saturating_add(4096);
     let requested_bytes = database_bytes_now
         .saturating_add(reserved_bytes)
         .saturating_add(estimated_bytes);
@@ -449,9 +481,8 @@ pub async fn admit_replay_cache_miss(
     }
     sqlx::query("update replay_runs set cache_hit = false, updated_at = now() where id = $1")
         .bind(run.id as i32)
-        .execute(&mut *tx)
+        .execute(tx)
         .await?;
-    tx.commit().await?;
     Ok(())
 }
 
@@ -730,6 +761,23 @@ mod tests {
             serde_json::json!({"baselineLongDays": u64::from(u32::MAX) + 1})] {
             assert!(matches!(saved_replay_work_minutes(SPIKE_ALGORITHM_ID, "1.0.0", 0, 61, &params),
                 Err(QueueError::Json(message)) if message == "invalid_historical_spike_baseline_long_days"));
+        }
+    }
+
+    #[test]
+    fn saved_replay_directional_prefix_is_shared_and_identity_bound() {
+        use setups_domain::triangles::{DirectionalTrianglesParams, TrianglesParams};
+        use serde_json::json;
+        let input = json!({"timeframes":["15m","1h"]});
+        let bull = json!(serde_json::from_value::<DirectionalTrianglesParams<true>>(input.clone()).unwrap());
+        let bear = json!(serde_json::from_value::<DirectionalTrianglesParams<false>>(input).unwrap());
+        for (id, params, other) in [("triangles_bullish",&bull,&bear),("triangles_bearish",&bear,&bull)] {
+            let work = |version, p| saved_replay_work_minutes(id,version,660,12960,p);
+            assert_eq!(work("1",params).unwrap(),216);
+            assert!(work("2",params).is_err());
+            for bad in [other, &json!(TrianglesParams::default()), &json!({})] {
+                assert!(work("1",bad).is_err());
+            }
         }
     }
 
