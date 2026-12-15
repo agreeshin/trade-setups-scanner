@@ -771,9 +771,15 @@ mod evaluation_tests {
         use std::time::Duration;
         let pool = isolated_pool("triangle_market_test").await;
         let budget = crate::resources::ComputeBudget::new(0, 0, 12 << 20);
+        use std::sync::{Arc, atomic::{AtomicUsize, Ordering::SeqCst}};
+        let requests = Arc::new(AtomicUsize::new(0));
+        let catalogs = requests.clone();
         let (pages, mut reading) = tokio::sync::mpsc::channel(1);
         let market = Router::new()
-            .route("/v1/instruments", get(|| async { Json(catalog()) }))
+            .route("/v1/instruments", get(move || {
+                catalogs.fetch_add(1, SeqCst);
+                async { Json(catalog()) }
+            }))
             .route("/v1/candles/tail-batch", post(|Json(body): Json<Value>| async move {
                 let guard = &body["readGuards"][0];
                 assert_eq!(guard["instrumentId"], 42);
@@ -796,15 +802,19 @@ mod evaluation_tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move { axum::serve(listener, market).await.unwrap() });
+        let claim = async |id: &str, params: &Value| {
+            sqlx::query("insert into replay_runs
+                (name,exchange_code,category,symbol,from_ts,to_ts,algorithm_id,algorithm_version,params,status)
+                values ('fixture','test','linear','ABC',to_timestamp(660),to_timestamp(12960),$1,'1',$2,'queued')")
+                .bind(id).bind(params).execute(&pool).await.unwrap();
+            setups_db::claim_next_queued_run(&pool).await.unwrap().unwrap()
+        };
+        let one = (8 << 20) + 205 * 128;
         for (case, (id, params, expected)) in [
             ("cancel", directional_expected::<false>()), ("long", directional_expected::<true>()),
             ("clear", directional_expected::<false>()), ("short", directional_expected::<false>()),
         ] {
-            sqlx::query("insert into replay_runs
-                (name,exchange_code,category,symbol,from_ts,to_ts,algorithm_id,algorithm_version,params,status)
-                values ('fixture','test','linear','ABC',to_timestamp(660),to_timestamp(12960),$1,'1',$2,'queued')")
-                .bind(id).bind(&params).execute(&pool).await.unwrap();
-            let run = setups_db::claim_next_queued_run(&pool).await.unwrap().unwrap();
+            let run = claim(id, &params).await;
             let cancel = CancellationToken::new();
             let work = ExactSnapshot::acquire_and_execute_triangle_replay(&pool, "admin", &run, &url,
                 "fixture", &budget, 1 << 20, 1, 65536, &cancel);
@@ -814,7 +824,7 @@ mod evaluation_tests {
                 result = &mut work => panic!("expected pending market read: {result:?}"),
                 _ = tokio::time::sleep(Duration::from_secs(5)) => panic!("market read timed out"),
             };
-            assert_eq!(budget.io_reservation(), (8 << 20) + 205 * 128);
+            assert_eq!(budget.io_reservation(), one);
             match case {
                 "cancel" => { setups_db::admission::cancel_replay_run(&pool, run.id).await.unwrap(); }
                 "clear" => { assert_eq!(setups_db::runs::cache_clear_all(&pool).await.unwrap(), 1); }
@@ -836,6 +846,86 @@ mod evaluation_tests {
                 assert_eq!(history.as_ref(),Some(&expected));
                 assert_eq!(cached.as_ref(), (case != "clear").then_some(&expected));
             }
+        }
+        let long = directional_expected::<true>();
+        let short = directional_expected::<false>();
+        for (mib, cancel_active, cancel_waiter) in [(32, false, false), (12, false, true), (12, true, false)] {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                setups_db::runs::cache_clear_all(&pool).await.unwrap();
+                let shared = crate::resources::ComputeBudget::new(0, 0, mib << 20);
+                let a = claim(long.0, &long.1).await;
+                let b = claim(short.0, &short.1).await;
+                let baseline = requests.load(SeqCst);
+                let start = async |run: &setups_db::ReplayRun| {
+                    ExactSnapshot::acquire_and_execute_triangle_replay(&pool, "admin", run, &url,
+                        "fixture", &shared, 1 << 20, 1, 65536, &CancellationToken::new()).await.unwrap()
+                };
+                let first = start(&a);
+                let second = start(&b);
+                tokio::pin!(first, second);
+                let release_a = tokio::select! {
+                    page = reading.recv() => page.unwrap(),
+                    result = &mut first => panic!("LONG ended before market read: {result:?}"),
+                };
+                assert_eq!(shared.io_reservation(), one);
+                if mib == 32 {
+                    let release_b = tokio::select! {
+                        page = reading.recv() => page.unwrap(),
+                        result = &mut first => panic!("LONG ended while blocked: {result:?}"),
+                        result = &mut second => panic!("SHORT ended before market read: {result:?}"),
+                    };
+                    assert_eq!(shared.io_reservation(), 2 * one);
+                    release_a.send(()).unwrap();
+                    release_b.send(()).unwrap();
+                    assert_eq!(tokio::join!(first, second), (RunOutcome::Completed, RunOutcome::Completed));
+                } else {
+                    tokio::select! {
+                        _ = tokio::time::sleep(Duration::from_millis(350)) => (),
+                        _ = reading.recv() => panic!("SHORT bypassed the shared memory limit"),
+                        result = &mut first => panic!("LONG ended while blocked: {result:?}"),
+                        result = &mut second => panic!("SHORT did not wait: {result:?}"),
+                    }
+                    assert_eq!(requests.load(SeqCst), baseline + 1);
+                    assert_eq!(shared.io_reservation(), one);
+                    let cancelled = if cancel_active { a.id } else { b.id };
+                    setups_db::admission::cancel_replay_run(&pool, cancelled).await.unwrap();
+                    if cancel_active {
+                        let (outcome, release_b) = tokio::join!(first, async {
+                            tokio::select! {
+                                page = reading.recv() => page.unwrap(),
+                                result = &mut second => panic!("SHORT ended before handoff: {result:?}"),
+                            }
+                        });
+                        assert_eq!(outcome, RunOutcome::Cancelled);
+                        assert_eq!(shared.io_reservation(), one);
+                        release_b.send(()).unwrap();
+                        assert_eq!(second.await, RunOutcome::Completed);
+                    } else {
+                        tokio::select! {
+                            result = &mut first => panic!("waiter cancellation interrupted LONG: {result:?}"),
+                            result = &mut second => assert_eq!(result, RunOutcome::Cancelled),
+                        }
+                        assert_eq!(shared.io_reservation(), one);
+                        release_a.send(()).unwrap();
+                        assert_eq!(first.await, RunOutcome::Completed);
+                    }
+                }
+                shared.assert_compute_released();
+                assert_eq!(requests.load(SeqCst), baseline + 2 - usize::from(cancel_waiter));
+                for (run, expected, cancelled) in [(&a, &long.2, cancel_active), (&b, &short.2, cancel_waiter)] {
+                    let key = setups_db::module_replay_cache_key((&run.algorithm_id,"1"),("test","linear","ABC"),
+                        (660,12960),run.params.clone());
+                    let valid: bool = sqlx::query_scalar("select case when $3 then r.status='cancelled' and r.setups is null
+                        and r.quality is null and r.quality_source_run_id is null and c.cache_key is null
+                        and not exists(select 1 from replay_quality_intervals where run_id=r.id)
+                        and not exists(select 1 from replay_cache where quality_source_run_id=r.id)
+                        else r.status='done' and not r.cache_hit and r.error is null and r.setups=$4 and c.setups=r.setups
+                        and c.quality=r.quality and c.quality_source_run_id=r.id and r.quality_source_run_id=r.id end
+                        from replay_runs r left join replay_cache c on c.cache_key=$2 where r.id=$1")
+                        .bind(run.id as i32).bind(key).bind(cancelled).bind(expected).fetch_one(&pool).await.unwrap();
+                    assert!(valid, "{mib} MiB {} cancelled={cancelled}",run.algorithm_id);
+                }
+            }).await.expect("concurrent directional market replay timed out");
         }
         server.abort();
         let _ = server.await;
