@@ -15,6 +15,10 @@ use axum::{
     routing::{get, post},
 };
 pub use runtime::{ActualHandle, start_actual_runtime};
+#[cfg(test)]
+pub(crate) async fn fixture_actual_owner(state: &ReplayState) -> sqlx::PgConnection {
+    runtime::connect_owner(state).await.unwrap().unwrap()
+}
 #[cfg(feature = "replay-test-support")]
 pub use runtime::{start_actual_runtime_with_fixture, start_actual_runtime_with_modules};
 use serde::Deserialize;

@@ -2581,7 +2581,7 @@ mod evaluation_tests {
             })));
         }
         let server=tokio::spawn(async move {axum::serve(listener,app).await.unwrap()});
-        let deadline=if browser { Duration::from_secs(120) } else { bound };
+        let deadline=if browser { Duration::from_secs(120) } else { Duration::from_secs(30) };
         let outcome=std::panic::AssertUnwindSafe(timeout(deadline,async {
             assert!(setups_db::optimization::runtime_owned(&pool).await.unwrap());
             let id = if browser {
@@ -2986,8 +2986,24 @@ mod evaluation_tests {
                     }
                     assert_eq!(sqlx::query("delete from study_actualizations where study_id=$1 and status='failed' and batch_id is null")
                         .bind(id).execute(&pool).await.unwrap().rows_affected(),1);
+                    let mut pair=body.clone();
+                    let mut second=pair["instruments"][0].clone();
+                    second["symbol"]=json!(if side=="long" {"DEF"} else {"ABC"});
+                    pair["instruments"].as_array_mut().unwrap().push(second);
+                    let queued=post(&pair).await.error_for_status().unwrap().json::<Value>().await.unwrap();
+                    let pair_id=queued["id"].as_i64().unwrap();
+                    loop {
+                        let detail=client.get(format!("{url}/{pair_id}")).header("x-api-key","fixture").send().await.unwrap()
+                            .error_for_status().unwrap().json::<Value>().await.unwrap();
+                        match detail["status"].as_str() {
+                            Some("completed") if detail["currentPresentation"]["status"]=="available" => break,
+                            Some("queued"|"running"|"completed") => tokio::time::sleep(Duration::from_millis(25)).await,
+                            _=>panic!("pair {algorithm}: {}",detail["error"]),
+                        }
+                    }
+                    interrupted_directional_stage(&pool,pair_id,symbol,side).await;
                 }
-                assert_eq!(sqlx::query_scalar::<_,i64>("select count(*) from optimization_studies").fetch_one(&pool).await.unwrap(),3);
+                assert_eq!(sqlx::query_scalar::<_,i64>("select count(*) from optimization_studies").fetch_one(&pool).await.unwrap(),5);
                 assert_eq!(sqlx::query_scalar::<_,i64>("select count(*) from study_actualizations").fetch_one(&pool).await.unwrap(),0);
                 assert!(setups_db::study_actual::continuous::next(&pool).await.unwrap().is_none());
             }
@@ -3004,6 +3020,96 @@ mod evaluation_tests {
         timeout(bound,pool.close()).await.unwrap();
         shutdown.expect("runtime did not release its advisory lock");
         outcome.unwrap_or_else(|e|std::panic::resume_unwind(e)).expect("automatic triangle execution timed out");
+    }
+
+    async fn interrupted_directional_stage(pool: &sqlx::PgPool, id: i64, symbol: &str, side: &str) {
+        use crate::study_actual::{fixture_actual_owner, model, start_actual_runtime};
+        use setups_db::{runs, study_actual as db};
+        use sqlx::Connection;
+        use std::sync::Arc;
+        let source=model::original_source(pool,id,"admin").await.unwrap();
+        assert_eq!(source.instruments.len(),2);
+        assert_eq!(source.instruments[0].symbol,symbol);
+        let original=async || sqlx::query_scalar::<_,String>("select jsonb_build_array(s.spec,s.result,to_jsonb(o),to_jsonb(p))::text
+            from optimization_studies s join study_manual_original_outcomes o on o.study_id=s.id
+            join study_current_presentations p on p.study_id=s.id where s.id=$1 and s.owner_id='admin'")
+            .bind(id).fetch_one(pool).await.unwrap();
+        let before=original().await;
+        let (tx,mut rx)=tokio::sync::mpsc::channel(1);
+        let (url,server)=mock_market(None,false,Some(tx)).await;
+        let state=Arc::new(crate::replay::ReplayState {pool:pool.clone(),market_url:url.clone(),market_key:"fixture".into(),
+            auth:Arc::new(crate::auth::SessionAuth::new(&["fixture".into()])),limits:Default::default()});
+        let mut owner=fixture_actual_owner(&state).await;
+        let pid=async || sqlx::query_scalar::<_,i32>("select pid from pg_locks where locktype='advisory' and classid=0
+            and objid=$1::bigint::oid and objsubid=1 and granted and database=(select oid from pg_database where datname=current_database())")
+            .bind(db::RUNTIME_LOCK).fetch_optional(pool).await.unwrap();
+        let old=pid().await.unwrap();
+        let name=format!("interrupted-{id}");
+        assert!(matches!(db::admit(pool,db::Request {owner:"admin",study:id,job:&name,start:source.execution_started_at,
+            cutoff:48840,source:&json!(source),identity:&source.source_identity,work:1628,limits:&Default::default()}).await.unwrap(),db::Admission::Created(_)));
+        let job=db::claim_owned(&mut owner,1).await.unwrap().unwrap();
+        assert_eq!(job.study,id);
+        let cancel=CancellationToken::new();
+        let budget=crate::resources::ComputeBudget::process();
+        let writer=model::Source::stage_directional(pool,&job,&url,"fixture",&cancel);
+        let restart=async {
+            let first=rx.recv().await.unwrap();
+            let bytes=budget.io_reservation();
+            assert!(bytes>0);
+            first.send(()).unwrap();
+            let second=rx.recv().await.unwrap();
+            assert_eq!(budget.io_reservation(),bytes);
+            // Independent pool read while the original writer is blocked in instrument two.
+            let (batch,run,status):(i32,i32,String)=sqlx::query_as("select b.id,r.id,s.row_data->>'status'
+                from replay_batches b join replay_runs r on r.batch_id=b.id join study_actual_setups s on s.run_id=r.id
+                where b.actual_study_id=$1 and b.actual_revision=$2 and b.actual_job_id=$3 and b.instrument_count=2
+                and r.symbol=$4 and jsonb_array_length(r.setups)=1 and s.signal_close_unix=48720 and s.row_data->>'direction'=$5")
+                .bind(id).bind(job.revision).bind(&name).bind(symbol).bind(side).fetch_one(pool).await.unwrap();
+            assert_eq!(status,if side=="long" {"tp"} else {"sl"});
+            let hidden=async || {
+                assert!(db::page(pool,"admin",id,job.revision,0,20).await.unwrap().is_none());
+                assert!(runs::get_replay_batch(pool,batch.into()).await.unwrap().is_none());
+                assert!(runs::get_run_full(pool,run.into()).await.unwrap().is_none());
+                let head=db::get(pool,"admin",id).await.unwrap().unwrap();
+                assert!(head["report"].is_null() && head["totals"].is_null() && head["last_setup_close_unix"].is_null());
+                head
+            };
+            let running=hidden().await;
+            assert_eq!(running["status"],"running");
+            assert_eq!(running["reserved_bytes"],db::RESERVED_BYTES);
+            assert!(db::directional_stage_matches(pool,&job,batch,1,1).await.unwrap());
+            owner.close().await.unwrap();
+            while pid().await.is_some() { tokio::task::yield_now().await; }
+            let next=start_actual_runtime(state,1).await.unwrap();
+            let new=pid().await.unwrap();
+            assert_ne!(old,new);
+            let failed=hidden().await;
+            assert_eq!(failed["status"],"failed");
+            assert_eq!(failed["error"]["code"],"study_actual_interrupted_by_restart");
+            assert_eq!(failed["revision"],job.revision);
+            assert_eq!(failed["job_id"],name);
+            assert_eq!(failed["token"],job.token+1);
+            assert_eq!(failed["reserved_bytes"],0);
+            assert!(failed["batch_id"].is_null());
+            assert!(!db::directional_stage_matches(pool,&job,batch,0,0).await.unwrap());
+            eprintln!("{side} study={id} owner={old}->{new} token={}->{} first={symbol}/{status} pending={bytes} reserved={}->0",job.token,job.token+1,db::RESERVED_BYTES);
+            second.send(()).unwrap();
+            (next,failed)
+        };
+        let (result,(next,failed))=tokio::join!(writer,restart);
+        assert_eq!(result.unwrap_err(),"study_actual_fence_lost");
+        budget.assert_compute_released();
+        assert_eq!(db::get(pool,"admin",id).await.unwrap().unwrap(),failed);
+        assert_eq!(sqlx::query_as::<_,(i64,i64,i64)>("select (select count(*) from replay_batches where actual_study_id=$1),
+            (select count(*) from replay_runs where actual_study_id=$1),(select count(*) from study_actual_setups where study_id=$1)")
+            .bind(id).fetch_one(pool).await.unwrap(),(0,0,0));
+        assert!(original().await==before,"Original or presentation changed");
+        next.stop().await;
+        while pid().await.is_some() { tokio::task::yield_now().await; }
+        server.abort();
+        let _=server.await;
+        assert_eq!(sqlx::query("delete from study_actualizations where study_id=$1 and status='failed' and batch_id is null")
+            .bind(id).execute(pool).await.unwrap().rows_affected(),1);
     }
 
     #[tokio::test]

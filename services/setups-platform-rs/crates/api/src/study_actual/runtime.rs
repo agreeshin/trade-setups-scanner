@@ -256,7 +256,7 @@ impl ActualHandle {
     }
 }
 
-async fn connect_owner(
+pub(super) async fn connect_owner(
     state: &ReplayState,
 ) -> Result<Option<sqlx::PgConnection>, setups_db::DbError> {
     let mut owner = state.pool.acquire().await?.detach();
