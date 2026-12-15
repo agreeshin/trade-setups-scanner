@@ -584,6 +584,24 @@ async fn directional_ready(tx: &mut Transaction<'_, Postgres>, job: &Job, report
     Ok(valid)
 }
 
+/// Serialize with an in-flight COMMIT. fail_transaction cleans only a still-running
+/// attempt and keeps the head locked for the acknowledgement readback.
+pub async fn settle_directional(pool: &PgPool, job: &Job, code: &str) -> Result<bool, DbError> {
+    let mut tx = pool.begin().await?;
+    fail_transaction(&mut tx, job, code).await?;
+    let published = sqlx::query_scalar("select exists(select 1 from study_actualizations a
+        join study_current_presentations p using(owner_id,study_id,source_identity)
+        where a.owner_id=$1 and a.study_id=$2 and a.revision=$3 and a.token=$4 and a.job_id=$5
+          and a.source_identity=$6 and a.observed_through_unix=$7 and a.status='completed'
+          and a.batch_id=(a.report#>>'{provenance,replayBatchId}')::int
+          and p.snapshot->>'source'='actual' and (p.snapshot->>'sourceRevision')::bigint=$3
+          and (p.snapshot->>'observationCutoff')::bigint=$7)")
+        .bind(&job.owner).bind(job.study).bind(job.revision).bind(job.token).bind(&job.job_id)
+        .bind(&job.identity).bind(job.cutoff).fetch_one(&mut *tx).await?;
+    tx.commit().await?;
+    Ok(published)
+}
+
 pub async fn fail(pool: &PgPool, job: &Job, code: &str) -> Result<(), DbError> {
     let mut tx = pool.begin().await?;
     fail_transaction(&mut tx, job, code).await?;

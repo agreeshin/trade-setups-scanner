@@ -38,6 +38,8 @@ type FixtureReplay = dyn for<'a> Fn(
 enum ActualReplay {
     #[default]
     Legacy,
+    #[cfg(test)]
+    LostAck { job_id: String, confirmed: tokio::sync::mpsc::Sender<Job> },
     #[cfg(feature = "replay-test-support")]
     Fixture { job_id: String, replay: Arc<FixtureReplay> },
     #[cfg(feature = "replay-test-support")]
@@ -78,10 +80,15 @@ pub(crate) struct DirectionalSetups {
     _memory: crate::resources::ComputeLease,
 }
 
+// The dispatcher drains this single outstanding blocking task even if the
+// enclosing future is dropped by the deadline or ownership select.
+type ReplayTasks = tokio::task::JoinSet<Result<Option<DirectionalSetups>, &'static str>>;
+
 impl Source {
     /// Internal per-instrument replay and outcomes only. No actual job or publication.
     pub(crate) async fn directional_setups(
         self: Arc<Self>, index: usize, cutoff: i64, url: &str, key: &str, cancel: &CancellationToken,
+        tasks: &mut ReplayTasks,
     ) -> Result<Option<DirectionalSetups>, &'static str> {
         let instrument = self.instruments.get(index).ok_or("study_actual_instrument_unavailable")?;
         let params = ExactSnapshot::directional_params((&self.algorithm_id, &self.algorithm_version, self.direction), &self.params)
@@ -111,7 +118,7 @@ impl Source {
         };
         let token = cancel.child_token();
         let _guard = token.clone().drop_guard();
-        tokio::task::spawn_blocking(move || {
+        tasks.spawn_blocking(move || {
             let _cpu = cpu;
             let mut tracker = setups_worker::ReplayQualityTracker::new(first, cutoff,
                 ((first - snapshot.canonical_start).max(0) / 60) as u64);
@@ -142,7 +149,8 @@ impl Source {
             let outcomes = directional_outcomes(&self, &selected, snapshot.retained_rows(), snapshot.cutoff, &token)?;
             if token.is_cancelled() { return Err("study_actual_cancelled"); }
             Ok(Some(DirectionalSetups { source: self, index, snapshot, events, outcomes, raw_count, excluded, fingerprint, quality: tracker, _memory: memory }))
-        }).await.map_err(|_| "study_actual_replay_failed")?
+        });
+        tasks.join_next().await.expect("one directional replay").map_err(|_| "study_actual_replay_failed")?
     }
 }
 
@@ -323,12 +331,24 @@ async fn run_job(
 ) {
     let started = std::time::Instant::now();
     let cancel = setups_replay::CancelToken::new();
+    let directional = matches!(job.source["algorithmId"].as_str(), Some("triangles_bullish" | "triangles_bearish"));
+    let stop = CancellationToken::new();
+    let mut tasks = ReplayTasks::new();
     eprintln!(
         "study_actual event=started study_id={} revision={}",
         job.study, job.revision
     );
     let outcome = {
-        let compute = AssertUnwindSafe(compute(&state, &job, &cancel, &replay)).catch_unwind();
+        let compute = AssertUnwindSafe(async {
+            if !directional { return compute(&state, &job, &cancel, &replay).await; }
+            let stage = Source::stage_directional(&state.pool, &job, &state.market_url, &state.market_key, &stop, &mut tasks).await?;
+            stage.publish(&state.pool, &stop).await?;
+            #[cfg(test)]
+            if matches!(&replay, ActualReplay::LostAck { job_id, .. } if job_id == &job.job_id) {
+                return Err("study_actual_storage_unavailable");
+            }
+            Ok(())
+        }).catch_unwind();
         tokio::select! {
             biased;
             _=root.cancelled()=>Err("study_actual_interrupted_by_shutdown"),
@@ -337,10 +357,22 @@ async fn run_job(
                 Ok(Ok(result))=>result,Ok(Err(_))=>Err("study_actual_compute_panicked"),Err(_)=>Err("study_actual_deadline_exceeded"),
             }
         }
-    }; // Dropped compute has no spawned CPU tasks; settlement cannot race it.
+    };
     cancel.cancel();
+    stop.cancel();
+    while tasks.join_next().await.is_some() {}
     if let Err(code) = outcome {
-        let confirmed = settle_until(&job, &root, || db::fail(&state.pool, &job, code)).await;
+        let confirmed = settle_until(&job, &root, || async {
+            if !directional { return db::fail(&state.pool, &job, code).await; }
+            if db::settle_directional(&state.pool, &job, code).await? {
+                eprintln!("study_actual event=publication_confirmed study_id={} revision={} cutoff={}",job.study,job.revision,job.cutoff);
+                #[cfg(test)]
+                if let ActualReplay::LostAck { job_id, confirmed } = &replay && job_id == &job.job_id {
+                    confirmed.try_send(job.clone()).unwrap();
+                }
+            }
+            Ok(())
+        }).await;
         // A lost acknowledgement of completed publication remains completed;
         // settlement is confirmed without falsely logging that job as failed.
         eprintln!(
@@ -545,6 +577,11 @@ pub async fn start_actual_runtime(
     workers: usize,
 ) -> Result<ActualHandle, String> {
     start_with_replay(state, workers, ActualReplay::Legacy).await
+}
+
+#[cfg(test)]
+pub(crate) async fn start_lost_ack_fixture(state: Arc<ReplayState>, job_id: String, confirmed: tokio::sync::mpsc::Sender<Job>) -> Result<ActualHandle, String> {
+    start_with_replay(state, 1, ActualReplay::LostAck { job_id, confirmed }).await
 }
 
 #[cfg(feature = "replay-test-support")]
@@ -1124,11 +1161,12 @@ impl Source {
     pub(crate) async fn directional_result(
         self: &Arc<Self>, cutoff: i64, url: &str, key: &str, cancel: &CancellationToken,
     ) -> Result<Value, &'static str> {
-        Ok(self.collect_directional(cutoff, url, key, cancel, None).await?.0)
+        Ok(self.collect_directional(cutoff, url, key, cancel, None, &mut ReplayTasks::new()).await?.0)
     }
 
     pub(crate) async fn stage_directional(
         pool: &sqlx::PgPool, job: &Job, url: &str, key: &str, cancel: &CancellationToken,
+        tasks: &mut ReplayTasks,
     ) -> Result<DirectionalStage, &'static str> {
         if cancel.is_cancelled() { return Err("study_actual_cancelled"); }
         let source = Arc::new(super::model::original_source(pool, job.study, &job.owner).await?);
@@ -1138,13 +1176,14 @@ impl Source {
         { return Err("study_actual_source_invalid"); }
         let batch = db::create_directional_stage(pool, job).await.map_err(|_| "study_actual_storage_unavailable")?
             .ok_or("study_actual_fence_lost")?;
-        let (result, days) = source.collect_directional(job.cutoff, url, key, cancel, Some((pool, job, batch))).await?;
+        let (result, days) = source.collect_directional(job.cutoff, url, key, cancel, Some((pool, job, batch)), tasks).await?;
         Ok(DirectionalStage { result, days, source, job: job.clone(), batch })
     }
 
     async fn collect_directional(
         self: &Arc<Self>, cutoff: i64, url: &str, key: &str, cancel: &CancellationToken,
         stage: Option<(&sqlx::PgPool, &Job, i32)>,
+        tasks: &mut ReplayTasks,
     ) -> Result<(Value, BTreeMap<i64, Aggregate>), &'static str> {
         if self.instruments.is_empty() { return Err("study_actual_instrument_unavailable"); }
         let first = first_signal_open(self.replay_start()?);
@@ -1156,7 +1195,10 @@ impl Source {
         let mut empty_catalog = None;
         for (index, instrument) in self.instruments.iter().enumerate() {
             if cancel.is_cancelled() { return Err("study_actual_cancelled"); }
-            let batch = self.clone().directional_setups(index, cutoff, url, key, cancel).await?;
+            if let Some((pool, job, _)) = stage {
+                summary.progress(pool, job, "acquiring").await?;
+            }
+            let batch = self.clone().directional_setups(index, cutoff, url, key, cancel, tasks).await?;
             let (id, mut item) = if let Some(batch) = &batch {
                 summary = summary.add(batch)?;
                 present += batch.quality.quality().evaluated_minutes;
@@ -1225,6 +1267,7 @@ impl Source {
         if let Some((pool, job, batch)) = stage {
             if !db::directional_stage_matches(pool, job, batch, manifest.len() as i64, summary.period.total as i64)
                 .await.map_err(|_| "study_actual_storage_unavailable")? { return Err("study_actual_stage_mismatch"); }
+            summary.progress(pool, job, "publishing").await?;
         }
         let daily: Vec<_> = summary.daily().map(|(day, mut counts)| {
             counts["dayUnix"] = json!(day);
@@ -1287,6 +1330,15 @@ fn coverage(instruments: usize, expected: u64, present: u64) -> Value {
 }
 
 impl DirectionalAggregate {
+    async fn progress(&self, pool: &sqlx::PgPool, job: &Job, stage: &str) -> Result<(), &'static str> {
+        let value = json!({"instrumentsTotal":self.source.instruments.len(),"instrumentsDone":self.seen.len(),
+            "rawDetectedCount":self.raw,"clusterExcludedCount":self.excluded,"evaluatedSetups":self.period.total});
+        if !db::progress(pool, job, stage, &value).await.map_err(|_| "study_actual_storage_unavailable")? {
+            return Err("study_actual_fence_lost");
+        }
+        Ok(())
+    }
+
     // Consume the accumulator so a failed instrument cannot leave a usable partial sum.
     pub(crate) fn add(self, batch: &DirectionalSetups) -> Result<Self, &'static str> {
         if batch.snapshot.cutoff != self.cutoff || batch.events.len() != batch.outcomes.len() {

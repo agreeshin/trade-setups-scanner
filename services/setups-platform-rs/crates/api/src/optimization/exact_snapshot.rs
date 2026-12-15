@@ -2765,7 +2765,7 @@ mod evaluation_tests {
                     assert_eq!(source.analytics.horizon_minutes,2);
                     assert_eq!(source.analytics.price_change_pct,None);
                     for cutoff in [12720,48660,48720,48780,48840] {
-                        let actual=source.clone().directional_setups(0,cutoff,&market_url,"fixture",&cancel).await.unwrap().unwrap();
+                        let actual=source.clone().directional_setups(0,cutoff,&market_url,"fixture",&cancel,&mut Default::default()).await.unwrap().unwrap();
                         assert_eq!((actual.snapshot.canonical_start,actual.snapshot.cutoff),(0,cutoff));
                         let ordinary=actual.snapshot.directional_triangle_replay_setups(
                             (algorithm,"1",source.direction),&source.params,0..cutoff,50_000,8<<20,||false).unwrap().unwrap();
@@ -2892,15 +2892,15 @@ mod evaluation_tests {
                     edge.selection_from_open_unix=12660;
                     edge.analytics.cluster_enabled=false;
                     let edge=Arc::new(edge);
-                    assert!(edge.clone().directional_setups(0,12660,&market_url,"fixture",&cancel).await.unwrap().is_none());
-                    let actual=edge.directional_setups(0,12720,&market_url,"fixture",&cancel).await.unwrap().unwrap();
+                    assert!(edge.clone().directional_setups(0,12660,&market_url,"fixture",&cancel,&mut Default::default()).await.unwrap().is_none());
+                    let actual=edge.directional_setups(0,12720,&market_url,"fixture",&cancel,&mut Default::default()).await.unwrap().unwrap();
                     assert_eq!((actual.snapshot.canonical_start,actual.raw_count,actual.excluded),(0,1,0));
                     let ordinary=actual.snapshot.directional_triangle_replay_setups(
                         (algorithm,"1",source.direction),&source.params,12660..12720,50_000,8<<20,||false).unwrap().unwrap();
                     assert_eq!(json!(actual.events),json!(ordinary));
                     drop(actual);
                     cancel.cancel();
-                    assert_eq!(source.clone().directional_setups(0,12720,&market_url,"fixture",&cancel).await.err(),Some("study_actual_cancelled"));
+                    assert_eq!(source.clone().directional_setups(0,12720,&market_url,"fixture",&cancel,&mut Default::default()).await.err(),Some("study_actual_cancelled"));
                     assert_eq!(data["eligibility"]["eligible"],false);
                     let denied=client.post(format!("{url}/{id}/actual/refresh")).header("x-api-key","fixture")
                         .json(&json!({})).send().await.unwrap();
@@ -2946,7 +2946,7 @@ mod evaluation_tests {
                         }).await.unwrap();
                         assert!(matches!(admission,actual_db::Admission::Created(_)),"{admission:?}");
                         let job=actual_db::claim(&pool,1).await.unwrap().unwrap();
-                        let stage=async |j:&actual_db::Job| Source::stage_directional(&pool,j,&market_url,"fixture",&stop).await;
+                        let stage=async |j:&actual_db::Job| Source::stage_directional(&pool,j,&market_url,"fixture",&stop,&mut Default::default()).await;
                         let mut wrong=job.clone();
                         wrong.source["tpPct"]=json!(99);
                         assert_eq!(stage(&wrong).await.unwrap_err(),"study_actual_source_invalid");
@@ -3045,7 +3045,7 @@ mod evaluation_tests {
             assert!(matches!(db::admit(pool,db::Request {owner:"admin",study:id,job:&name,start:source.execution_started_at,
                 cutoff,source:&json!(source),identity:&source.source_identity,work:1628,limits:&Default::default()}).await.unwrap(),db::Admission::Created(_)));
             let job=db::claim(pool,1).await.unwrap().unwrap();
-            let stage=Source::stage_directional(pool,&job,market,"fixture",&stop).await.unwrap();
+            let stage=Source::stage_directional(pool,&job,market,"fixture",&stop,&mut Default::default()).await.unwrap();
             let expected=stage.result().clone();
             let batch=sqlx::query_scalar::<_,i32>("select batch_id from study_actualizations where study_id=$1").bind(id).fetch_one(pool).await.unwrap();
             let ids=sqlx::query_scalar::<_,i32>("select id from replay_runs where batch_id=$1 order by id").bind(batch).fetch_all(pool).await.unwrap();
@@ -3128,6 +3128,84 @@ mod evaluation_tests {
             assert!(original().await==saved);
             eprintln!("{side} {case} rev={} actual={} combined={} png={}",job.revision,expected["totals"]["meanR"],previous["meanR"],previous["pngSha256"]);
         }
+        use crate::study_actual::{start_actual_runtime,start_lost_ack_fixture};
+        use std::sync::Arc;
+        let (tx,mut requests)=tokio::sync::mpsc::channel(1);
+        let (market_url,server)=mock_market(None,false,Some(tx)).await;
+        let state=Arc::new(crate::replay::ReplayState {pool:pool.clone(),market_url,market_key:"fixture".into(),
+            auth:Arc::new(crate::auth::SessionAuth::new(&["fixture".into()])),limits:Default::default()});
+        for (case,revision) in [("normal",5),("lost_ack",6),("drop",7)] {
+            let name=format!("dispatcher-{case}-{id}");
+            assert!(matches!(db::admit(pool,db::Request {owner:"admin",study:id,job:&name,start:source.execution_started_at,
+                cutoff:48900,source:&json!(source),identity:&source.source_identity,work:1630,limits:&Default::default()}).await.unwrap(),db::Admission::Created(_)));
+            let (confirmed,mut ack)=tokio::sync::mpsc::channel(1);
+            let runtime=if case=="lost_ack" {start_lost_ack_fixture(state.clone(),name.clone(),confirmed).await.unwrap()}
+                else {start_actual_runtime(state.clone(),1).await.unwrap()};
+            requests.recv().await.unwrap().send(()).unwrap();
+            let second=requests.recv().await.unwrap();
+            let running=read("/actual").await;
+            assert_eq!(running["jobId"],name);
+            assert_eq!(running["revision"],revision);
+            assert_eq!(running["status"],"running");
+            assert_eq!(running["stage"],"acquiring");
+            assert_eq!(running["progress"]["instrumentsDone"],1);
+            assert_eq!(running["progress"]["evaluatedSetups"],1);
+            assert!(running["report"].is_null());
+            assert_eq!(read("").await["currentPresentation"]["snapshot"],previous);
+            if case=="drop" {
+                assert!(crate::resources::ComputeBudget::process().io_reservation()>0);
+                drop(runtime);
+            } else {
+                second.send(()).unwrap();
+                if case=="lost_ack" {
+                    let job=ack.recv().await.unwrap();
+                    assert_eq!((job.study,job.revision,job.cutoff),(id,revision,48900));
+                    assert_eq!(job.identity,source.source_identity);
+                    assert_eq!(job.job_id,name);
+                    let mut wrong=job.clone();
+                    wrong.identity.push('x');
+                    assert!(!db::settle_directional(pool,&wrong,"stale").await.unwrap());
+                }
+                loop {
+                    let head=read("/actual").await;
+                    if head["status"]!="running" {
+                        assert_eq!(head["status"],"completed","{}",head["error"]);
+                        assert_eq!(head["progress"]["instrumentsDone"],2);
+                        assert_eq!(head["meanR"],if side=="long" {json!(1.8)} else {json!(-1.0)});
+                        assert_eq!(head["observedThroughUnix"],48900);
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+                runtime.stop().await;
+            }
+            while sqlx::query_scalar::<_,bool>("select exists(select 1 from pg_locks where locktype='advisory' and objid=$1::bigint::oid and granted)")
+                .bind(db::RUNTIME_LOCK).fetch_one(pool).await.unwrap() {tokio::task::yield_now().await;}
+            crate::resources::ComputeBudget::process().assert_compute_released();
+            assert!(requests.try_recv().is_err());
+            let head=db::get(pool,"admin",id).await.unwrap().unwrap();
+            assert_eq!(head["reserved_bytes"],0);
+            assert_eq!(head["revision"],revision);
+            assert_eq!(head["source_identity"],source.source_identity);
+            let current=read("").await["currentPresentation"]["snapshot"].clone();
+            if case=="drop" {
+                assert_eq!(head["error"]["code"],"study_actual_interrupted_by_shutdown");
+                assert_eq!(current,previous);
+                assert_eq!(sqlx::query_as::<_,(i64,i64,i64)>("select (select count(*) from replay_batches where actual_study_id=$1),
+                    (select count(*) from replay_runs where actual_study_id=$1),(select count(*) from study_actual_setups where study_id=$1)")
+                    .bind(id).fetch_one(pool).await.unwrap(),(0,0,0));
+            } else {
+                assert_eq!(current["sourceRevision"],revision);
+                assert_eq!(current["revision"],revision-2);
+                assert_eq!(current["observationCutoff"],48900);
+                assert_eq!(current["sourceIdentity"],source.source_identity);
+                previous=current;
+            }
+            assert!(original().await==saved);
+            eprintln!("dispatcher {side} {case} revision={revision} status={} progress={} presentation={}",head["status"],head["progress"],previous["revision"]);
+        }
+        server.abort();
+        let _=server.await;
         assert_eq!(sqlx::query("delete from study_actualizations where study_id=$1 and status='failed' and batch_id is null")
             .bind(id).execute(pool).await.unwrap().rows_affected(),1);
     }
@@ -3161,7 +3239,8 @@ mod evaluation_tests {
         assert_eq!(job.study,id);
         let cancel=CancellationToken::new();
         let budget=crate::resources::ComputeBudget::process();
-        let writer=model::Source::stage_directional(pool,&job,&url,"fixture",&cancel);
+        let mut tasks=Default::default();
+        let writer=model::Source::stage_directional(pool,&job,&url,"fixture",&cancel,&mut tasks);
         let restart=async {
             let first=rx.recv().await.unwrap();
             let bytes=budget.io_reservation();
@@ -3330,6 +3409,7 @@ mod evaluation_tests {
         use setups_db::optimization::manual as db;
         use serde_json::Value;
         let app=Router::new()
+            .route("/ready",get(||async {"ok"}))
             .route("/v1/instruments",get(move ||async move {
                 let mut data = catalog();
                 if bybit { data.instruments[0].exchange = "bybit".into(); }
@@ -3349,7 +3429,7 @@ mod evaluation_tests {
                     if let Some(gate) = gate {
                         let (release, wait) = tokio::sync::oneshot::channel();
                         gate.send(release).await.unwrap();
-                        wait.await.unwrap();
+                        if wait.await.is_err() {return Json(json!({"cancelled":true}));}
                     }
                     let source=query["instrumentId"];
                     let to=query["toUnix"];

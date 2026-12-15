@@ -16,6 +16,8 @@ use axum::{
 };
 pub use runtime::{ActualHandle, start_actual_runtime};
 #[cfg(test)]
+pub(crate) use runtime::start_lost_ack_fixture;
+#[cfg(test)]
 pub(crate) async fn fixture_actual_owner(state: &ReplayState) -> sqlx::PgConnection {
     runtime::connect_owner(state).await.unwrap().unwrap()
 }
