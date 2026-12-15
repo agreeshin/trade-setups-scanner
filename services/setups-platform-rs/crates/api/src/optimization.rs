@@ -150,11 +150,17 @@ fn internal_error(operation: &str, error: impl std::fmt::Display) -> Response {
 }
 
 fn history_algorithm(id: &str) -> bool {
-    version(id).is_some()
+    manual_algorithm_version(id).is_some()
 }
 
 #[cfg(test)]
 mod native_readside_history_tests {
+    #[test]
+    fn history_accepts_manual_triangles_without_global_registration() {
+        assert!(super::history_algorithm("triangles"));
+        assert!(super::version("triangles").is_none());
+    }
+
     #[test]
     fn native_http_admission_uses_catalog_version_without_numeric_registry() {
         let native = setups_domain::resistance::RESISTANCE_SHORT_ALGORITHM_ID;

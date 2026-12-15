@@ -528,8 +528,29 @@ mod evaluation_tests {
             let status=response.status();
             let queued=response.json::<Value>().await.unwrap();
             assert_eq!(status.as_u16(),202,"{id}: {queued}");
+            let triangle_id = record["id"].as_i64().unwrap();
+            let legacy_id = queued["id"].as_i64().unwrap();
+            for (filter, mut expected) in [
+                (Some("triangles"), vec![triangle_id]),
+                (Some(id), vec![legacy_id]),
+                (None, vec![triangle_id, legacy_id]),
+            ] {
+                let mut request = client.get(&url).header("x-api-key", "fixture");
+                if let Some(name) = filter { request = request.query(&[("algorithmId", name)]); }
+                let response = request.send().await.unwrap();
+                assert_eq!(response.status(), 200, "{filter:?}");
+                let page = response.json::<Value>().await.unwrap();
+                assert_eq!(page["total"], expected.len(), "{filter:?}");
+                let mut ids: Vec<_> = page["studies"].as_array().unwrap().iter().map(|row| row["id"].as_i64().unwrap()).collect();
+                ids.sort_unstable();
+                expected.sort_unstable();
+                assert_eq!(ids, expected, "{filter:?}");
+            }
             sqlx::query("delete from optimization_studies where id=$1 and status='queued'").bind(queued["id"].as_i64().unwrap()).execute(pool).await.unwrap();
         }
+        let unknown = client.get(&url).header("x-api-key", "fixture").query(&[("algorithmId", "unknown")]).send().await.unwrap();
+        assert_eq!(unknown.status(), 400);
+        assert_eq!(unknown.json::<Value>().await.unwrap()["error"], "invalid_query");
         server.abort(); assert!(server.await.unwrap_err().is_cancelled());
     }
 
