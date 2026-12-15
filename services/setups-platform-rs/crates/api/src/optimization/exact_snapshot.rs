@@ -19,30 +19,64 @@ pub(crate) struct ExactSnapshot {
 }
 
 impl ExactSnapshot {
-    /// Execute an already claimed single-instrument manual miss. No dispatch or source acquisition.
-    pub(crate) async fn execute_triangle_replay(
-        self: std::sync::Arc<Self>, pool: &sqlx::PgPool, owner: &str, run: &setups_db::ReplayRun,
-        catalog: &InstrumentsResponse, budget: &std::sync::Arc<crate::resources::ComputeBudget>,
+    /// One claimed manual miss. Capture the cache generation before any source I/O.
+    pub(crate) async fn acquire_and_execute_triangle_replay(
+        pool: &sqlx::PgPool, owner: &str, run: &setups_db::ReplayRun, url: &str, key: &str,
+        budget: &std::sync::Arc<crate::resources::ComputeBudget>, max_snapshot_bytes: usize,
         max_setups: usize, max_bytes: usize, cancel: &CancellationToken,
     ) -> Result<setups_worker::RunOutcome, setups_worker::WorkerError> {
-        use setups_worker::{ReplayQualityTracker, TriangleRun, WorkerError};
-        use std::time::Duration;
-
+        use setups_worker::{TriangleRun, WorkerError};
+        let claim = TriangleRun::begin(pool, run, owner).await?;
+        let stopped = || cancel.is_cancelled();
+        if claim.cancellation_requested(pool).await? || stopped() {
+            return claim.finish(pool, Ok(None), stopped).await;
+        }
         let from = run.from_ts.timestamp();
         let to = run.to_ts.timestamp();
-        let params: TrianglesParams = serde_json::from_value(run.params.clone())?;
-        let mut matches = Self::catalog_rows(catalog).filter(|(id, e, c, s)| {
-            *id == self.instrument_id || (*e, *c, *s) == (&run.exchange_code, &run.category, &run.symbol)
-        });
-        if self.instrument_id <= 0 || matches.next() != Some((self.instrument_id, &run.exchange_code, &run.category, &run.symbol))
-            || matches.next().is_some() || serde_json::to_value(&params)? != run.params
-            || from < 0 || from >= to || from % 60 != 0 || to % 60 != 0 || to > self.cutoff
+        let params = serde_json::from_value::<TrianglesParams>(run.params.clone()).ok()
+            .filter(|p| serde_json::to_value(p).is_ok_and(|value| value == run.params));
+        let Some(params) = params.filter(|_| !(from < 0 || from >= to || from % 60 != 0 || to % 60 != 0
+            || to > chrono::Utc::now().timestamp().div_euclid(60) * 60
             || run.from_ts.timestamp_subsec_nanos() != 0 || run.to_ts.timestamp_subsec_nanos() != 0
-            || self.canonical_start < 0 || (to - self.canonical_start).max(to - from) / 60 > i32::MAX as i64
-        {
-            return Err(WorkerError::Source("invalid triangle replay binding".into()));
+            || (to - from) / 60 > i32::MAX as i64)) else {
+            return claim.finish(pool, Err(WorkerError::Source("invalid triangle replay binding".into())), stopped).await;
+        };
+        let scope = [setups_optimizer::StudyInstrument {
+            exchange: run.exchange_code.clone(), category: run.category.clone(), symbol: run.symbol.clone(),
+        }];
+        let limit = max_snapshot_bytes.min(budget.memory_ceiling() as usize);
+        let acquired = tokio::select! {
+            result = acquire_instruments(&scope, to, url, key, limit, cancel) => Some(result),
+            _ = cancel.cancelled() => None,
+            result = async {
+                loop {
+                    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                    if claim.cancellation_requested(pool).await? { break Ok::<_, WorkerError>(()); }
+                }
+            } => { result?; None },
+        };
+        let snapshot = match acquired {
+            None => return claim.finish(pool, Ok(None), stopped).await,
+            Some(Err(error)) => {
+                // Only expose the static error code, never request URLs or response text.
+                return claim.finish(pool, Err(WorkerError::Source(error.code.into())), stopped).await;
+            }
+            Some(Ok((mut snapshots, _))) => snapshots.pop().expect("one resolved instrument"),
+        };
+        if (to - snapshot.canonical_start) / 60 > i32::MAX as i64 {
+            return claim.finish(pool, Err(WorkerError::Source("triangle replay history overflow".into())), stopped).await;
         }
-        let claim = TriangleRun::begin(pool, run, owner).await?;
+        std::sync::Arc::new(snapshot).execute_triangle_replay(pool, claim, params, from, budget, max_setups, max_bytes, cancel).await
+    }
+
+    async fn execute_triangle_replay(
+        self: std::sync::Arc<Self>, pool: &sqlx::PgPool, claim: setups_worker::TriangleRun<'_>,
+        params: TrianglesParams, from: i64, budget: &std::sync::Arc<crate::resources::ComputeBudget>,
+        max_setups: usize, max_bytes: usize, cancel: &CancellationToken,
+    ) -> Result<setups_worker::RunOutcome, setups_worker::WorkerError> {
+        use setups_worker::{ReplayQualityTracker, WorkerError};
+        use std::time::Duration;
+        let to = self.cutoff;
         let stopped = || cancel.is_cancelled();
         if claim.cancellation_requested(pool).await? || stopped() {
             return claim.finish(pool, Ok(None), stopped).await;
@@ -258,6 +292,13 @@ pub(crate) async fn acquire_scope(
     spec: &setups_optimizer::StudyRequest, cutoff: i64, url: &str, key: &str,
     limit: usize, cancel: &CancellationToken,
 ) -> Result<(Vec<ExactSnapshot>, InstrumentsResponse), JobError> {
+    acquire_instruments(&spec.instruments, cutoff, url, key, limit, cancel).await
+}
+
+async fn acquire_instruments(
+    instruments: &[setups_optimizer::StudyInstrument], cutoff: i64, url: &str, key: &str,
+    limit: usize, cancel: &CancellationToken,
+) -> Result<(Vec<ExactSnapshot>, InstrumentsResponse), JobError> {
     let reader = Reader {
         client: reqwest::Client::new(), url: url.trim_end_matches('/'), key,
         budget: SnapshotBudget { limit, setting: "max_snapshot_bytes" }, cancel,
@@ -270,12 +311,12 @@ pub(crate) async fn acquire_scope(
     for row in &catalog.instruments {
         retained += row.exchange.capacity()+row.category.capacity()+row.symbol.capacity()+row.status.capacity();
     }
-    if retained + CONTROL_BYTES + spec.instruments.len()*size_of::<ExactSnapshot>() > limit {
+    if retained + CONTROL_BYTES + instruments.len()*size_of::<ExactSnapshot>() > limit {
         return Err(reader.budget.error());
     }
     // Keep only requested identities, including delisted rows. Reject ID aliases
     // before discarding unrelated catalog entries.
-    for instrument in &spec.instruments {
+    for instrument in instruments {
         let mut matches=catalog.instruments.iter().filter(|row| row.exchange==instrument.exchange
             && row.category==instrument.category && row.symbol==instrument.symbol);
         let row=matches.next().ok_or_else(|| JobError::new("instrument_not_found","Missing triangle instrument"))?;
@@ -284,11 +325,11 @@ pub(crate) async fn acquire_scope(
         }
     }
     catalog.instruments.retain(|row| {
-        if spec.instruments.iter().any(|i|i.exchange==row.exchange && i.category==row.category && i.symbol==row.symbol) {return true;}
+        if instruments.iter().any(|i|i.exchange==row.exchange && i.category==row.category && i.symbol==row.symbol) {return true;}
         retained-=row.exchange.capacity()+row.category.capacity()+row.symbol.capacity()+row.status.capacity();
         false
     });
-    let mut snapshots=Vec::with_capacity(spec.instruments.len());
+    let mut snapshots=Vec::with_capacity(instruments.len());
     retained+=snapshots.capacity()*size_of::<ExactSnapshot>();
     for row in &catalog.instruments {
         let snapshot=acquire(row.id,cutoff,url,key,limit.saturating_sub(retained),cancel).await?;
@@ -549,7 +590,52 @@ mod evaluation_tests {
         assert_eq!(expected.len(), 2);
         let pool = isolated_pool("triangle_replay_test").await;
         let budget = crate::resources::ComputeBudget::new(0, 0, 32 << 20);
-        let cat = catalog();
+        use axum::{Json, Router, extract::Query, routing::{get, post}};
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        let requests = Arc::new(AtomicUsize::new(0));
+        let catalogs = requests.clone();
+        let guards = Arc::new(AtomicUsize::new(0));
+        let proofs = guards.clone();
+        let mode = Arc::new(AtomicUsize::new(0));
+        let proof_mode = mode.clone();
+        let page_mode = mode.clone();
+        let reading = Arc::new(tokio::sync::Notify::new());
+        let notify = reading.clone();
+        let resume = Arc::new(tokio::sync::Notify::new());
+        let wait = resume.clone();
+        let market = Router::new()
+            .route("/v1/instruments", get(move || {
+                catalogs.fetch_add(1, SeqCst);
+                async { Json(catalog()) }
+            }))
+            .route("/v1/candles/tail-batch", post(move |Json(body): Json<serde_json::Value>| {
+                let guard = &body["readGuards"][0];
+                assert_eq!(guard["instrumentId"], 42);
+                assert_eq!(guard["fromUnix"], 0);
+                assert_eq!(guard["toUnix"], 12720);
+                proofs.fetch_add(1, SeqCst);
+                let verify = !guard["previous"].is_null();
+                if verify { assert_eq!(guard["previous"]["revision"], "1"); }
+                let epoch = if verify && proof_mode.load(SeqCst) == 1 { "changed" } else { "fixture" };
+                async move { Json(json!({"checkedAt":"2026-12-15T00:00:00Z","instruments":[{
+                    "instrumentId":42,"status":"known","earliestStoredOpenTimeUnix":0,
+                    "readGuard":{"status":"valid","token":{"epoch":epoch,"revision":"1"}}}]})) }
+            }))
+            .route("/v1/candles", get(move |Query(q): Query<std::collections::HashMap<String,i64>>| async move {
+                assert_eq!((q["instrumentId"], q["fromUnix"], q["toUnix"]), (42, 0, 12720));
+                match page_mode.load(SeqCst) {
+                    2 => return Err((axum::http::StatusCode::BAD_GATEWAY, "private upstream text")),
+                    3 => { notify.notify_one(); wait.notified().await; }
+                    _ => (),
+                }
+                let candles: Vec<_> = replay_fixture().0.rows.into_iter().filter(|(at,_)| *at < 12720)
+                    .map(|(at,r)| json!({"instrumentId":42,"openTimeUnix":at,"open":r.open,"high":r.high,
+                        "low":r.low,"close":r.close,"volume":r.volume,"quoteTurnover":"2.00"})).collect();
+                Ok(Json(json!({"candles":candles,"nextCursorUnix":null})))
+            }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, market).await.unwrap() });
         let cancel = CancellationToken::new();
         let claim = || async {
             sqlx::query("insert into replay_runs
@@ -558,8 +644,8 @@ mod evaluation_tests {
                 .bind(json!(params)).execute(&pool).await.unwrap();
             setups_db::claim_next_queued_run(&pool).await.unwrap().unwrap()
         };
-        let execute = async |run: &setups_db::ReplayRun, owner: &str, count| snapshot.clone().execute_triangle_replay(
-            &pool, owner, run, &cat, &budget, count, 65536, &cancel).await;
+        let execute = async |run: &setups_db::ReplayRun, owner: &str, count| ExactSnapshot::acquire_and_execute_triangle_replay(
+            &pool, owner, run, &url, "fixture-secret", &budget, 1 << 20, count, 65536, &cancel).await;
         let mut rejected = claim().await;
         assert!(execute(&rejected, "other", 2).await.is_err());
         let mut wrong = rejected.clone();
@@ -568,6 +654,53 @@ mod evaluation_tests {
         rejected.symbol = "DEF".into();
         assert!(execute(&rejected, "admin", 2).await.is_err());
         rejected.symbol = "ABC".into();
+        assert_eq!(requests.load(SeqCst), 0);
+        for scenario in [1, 2, 3, 4] {
+            let run = claim().await;
+            mode.store(scenario.min(3), SeqCst);
+            let token = CancellationToken::new();
+            let work = ExactSnapshot::acquire_and_execute_triangle_replay(
+                &pool, "admin", &run, &url, "fixture-secret", &budget, 1 << 20, 2, 65536, &token);
+            tokio::pin!(work);
+            if scenario >= 3 {
+                tokio::select! {
+                    _ = reading.notified() => (),
+                    result = &mut work => panic!("expected pending acquisition, got {result:?}"),
+                }
+                budget.assert_compute_released();
+                if scenario == 3 { token.cancel(); } else {
+                    setups_db::admission::cancel_replay_run(&pool, run.id).await.unwrap();
+                }
+            }
+            let outcome = tokio::time::timeout(std::time::Duration::from_secs(5), work).await.unwrap();
+            let status = if scenario >= 3 {
+                resume.notify_waiters();
+                assert_eq!(outcome.unwrap(), setups_worker::RunOutcome::Cancelled);
+                "cancelled"
+            } else {
+                let error = outcome.unwrap_err().to_string();
+                if scenario == 1 { assert!(error.contains("source_changed_or_unproven"), "{error}"); }
+                assert!(!error.contains(&url) && !error.contains("fixture-secret") && !error.contains("private upstream"));
+                "failed"
+            };
+            let actual: String = sqlx::query_scalar("select status from replay_runs where id=$1 and setups is null
+                and quality is null and not exists(select 1 from replay_cache)")
+                .bind(run.id as i32).fetch_one(&pool).await.unwrap();
+            assert_eq!(actual, status);
+            budget.assert_compute_released();
+        }
+        let fenced = claim().await;
+        let pending = execute(&fenced, "admin", 2);
+        tokio::pin!(pending);
+        tokio::select! {
+            _ = reading.notified() => (),
+            result = &mut pending => panic!("expected pending acquisition, got {result:?}"),
+        }
+        setups_db::runs::cache_clear_all(&pool).await.unwrap();
+        resume.notify_waiters();
+        assert_eq!(pending.await.unwrap(), setups_worker::RunOutcome::Completed);
+        assert_eq!(sqlx::query_scalar::<_, i64>("select count(*) from replay_cache").fetch_one(&pool).await.unwrap(), 0);
+        mode.store(0, SeqCst);
         let held = budget.acquire_packet(1, 32 << 20, 0).await;
         let pending = execute(&rejected, "admin", 2);
         tokio::pin!(pending);
@@ -577,8 +710,8 @@ mod evaluation_tests {
         drop(held);
         budget.assert_compute_released();
         let oversized = claim().await;
-        let impossible = snapshot.clone().execute_triangle_replay(
-            &pool, "admin", &oversized, &cat, &budget, 2, 32 << 20, &cancel);
+        let impossible = ExactSnapshot::acquire_and_execute_triangle_replay(
+            &pool, "admin", &oversized, &url, "fixture-secret", &budget, 1 << 20, 2, 32 << 20, &cancel);
         let error = tokio::time::timeout(std::time::Duration::from_secs(2), impossible).await.unwrap().unwrap_err();
         assert!(error.to_string().contains("limit 33554432"));
         budget.assert_compute_released();
@@ -603,6 +736,7 @@ mod evaluation_tests {
         }
         let run = claim().await;
         let id = run.id;
+        let before = guards.load(SeqCst);
         let held = budget.acquire_packet(1, 32 << 20, 0).await;
         let waiting = execute(&run, "admin", 2);
         tokio::pin!(waiting);
@@ -611,7 +745,12 @@ mod evaluation_tests {
         assert_eq!(tokio::time::timeout(std::time::Duration::from_secs(5), waiting).await.unwrap().unwrap(),
             setups_worker::RunOutcome::Completed);
         budget.assert_compute_released();
+        assert_eq!(guards.load(SeqCst), before + 2);
+        let before = requests.load(SeqCst);
         assert!(execute(&run, "admin", 2).await.is_err());
+        assert_eq!(requests.load(SeqCst), before);
+        server.abort();
+        let _ = server.await;
         let cached: i64 = sqlx::query_scalar("select count(*) from replay_cache c join replay_runs r
             on c.quality_source_run_id=r.id where r.id=$1 and c.setups=r.setups and c.quality=r.quality")
             .bind(id as i32).fetch_one(&pool).await.unwrap();
