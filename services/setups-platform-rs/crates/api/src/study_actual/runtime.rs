@@ -67,6 +67,7 @@ impl ActualEvent {
 pub(crate) struct DirectionalSetups {
     pub snapshot: ExactSnapshot,
     pub events: Vec<ActualEvent>,
+    pub outcomes: Vec<TradeOutcome>,
     pub raw_count: u64,
     pub excluded: u64,
     // The frozen bars and retained events remain charged until their consumer drops them.
@@ -74,7 +75,7 @@ pub(crate) struct DirectionalSetups {
 }
 
 impl Source {
-    /// Internal per-instrument replay only. No actual job, cache publication or outcome calculation.
+    /// Internal per-instrument replay and outcomes only. No actual job or publication.
     pub(crate) async fn directional_setups(
         self: Arc<Self>, index: usize, cutoff: i64, url: &str, key: &str, cancel: &CancellationToken,
     ) -> Result<Option<DirectionalSetups>, &'static str> {
@@ -112,9 +113,10 @@ impl Source {
                 || token.is_cancelled(), |_, _| {}).map_err(|_| "study_actual_replay_failed")?
                 .ok_or("study_actual_cancelled")?;
             let events = events.into_iter().map(ActualEvent::Module).collect();
-            let (_, events, raw_count, excluded) = select_events(&self, index, events, cutoff)?;
+            let (selected, events, raw_count, excluded) = select_events(&self, index, events, cutoff)?;
+            let outcomes = directional_outcomes(&self, &selected, snapshot.retained_rows(), snapshot.cutoff, &token)?;
             if token.is_cancelled() { return Err("study_actual_cancelled"); }
-            Ok(Some(DirectionalSetups { snapshot, events, raw_count, excluded, _memory: memory }))
+            Ok(Some(DirectionalSetups { snapshot, events, outcomes, raw_count, excluded, _memory: memory }))
         }).await.map_err(|_| "study_actual_replay_failed")?
     }
 }
@@ -1002,6 +1004,32 @@ pub(crate) fn evaluate(
     )
 }
 
+fn directional_outcomes(
+    source: &Source, selected: &[AnalyticsSetup], rows: &[(i64, setups_optimizer::ExactOhlcv)],
+    cutoff: i64, cancel: &CancellationToken,
+) -> Result<Vec<TradeOutcome>, &'static str> {
+    let Some(first) = selected.first() else { return Ok(Vec::new()); };
+    // Selection preserves signal order. Skip the canonical detector prefix, but retain negative shifts.
+    let shift = source.analytics.time_shift_minutes * 60;
+    let from = first.close_time_unix + shift;
+    let until = cutoff.min(selected.last().unwrap().close_time_unix + shift + source.analytics.horizon_minutes * 60);
+    let start = rows.partition_point(|(at, _)| *at < from);
+    let rows = &rows[start..];
+    let end = rows.partition_point(|(at, _)| *at < until);
+    let mut bars = Vec::with_capacity(end);
+    for (i, &(at, row)) in rows[..end].iter().enumerate() {
+        if i % 512 == 0 && cancel.is_cancelled() { return Err("study_actual_cancelled"); }
+        bars.push(row.analytics_candle(at));
+    }
+    let now = chrono::Utc::now().timestamp();
+    let mut outcomes = Vec::with_capacity(selected.len());
+    for setup in selected {
+        if cancel.is_cancelled() { return Err("study_actual_cancelled"); }
+        outcomes.push(evaluate(setup, source, &bars, cutoff, now));
+    }
+    Ok(outcomes)
+}
+
 #[derive(Default)]
 struct Aggregate {
     total: u64,
@@ -1412,6 +1440,41 @@ mod tests {
             close_price: "100".into(),
         }
     }
+    #[test]
+    fn directional_outcomes_respect_shift_cutoff_horizon_and_signed_gate() {
+        use setups_analytics::TradeDirection::{Long, Short};
+        use setups_optimizer::ExactOhlcv;
+        let cancel = CancellationToken::new();
+        for (direction, price, high, low) in [(Long, "101", "112", "100"), (Short, "99", "100", "89")] {
+            let mut recipe = source();
+            recipe.direction = direction;
+            recipe.tp_pct = 10.0;
+            recipe.sl_pct = 5.0;
+            recipe.analytics.time_shift_minutes = -1;
+            recipe.analytics.horizon_minutes = 2;
+            let entry = price.parse().unwrap();
+            let flat = ExactOhlcv { open: entry, high: entry, low: entry, close: entry, volume: "1".parse().unwrap() };
+            let hit = ExactOhlcv { high: high.parse().unwrap(), low: low.parse().unwrap(), ..flat };
+            let rows = [(120, flat), (180, hit)];
+            let run = |s: &Source, cutoff| directional_outcomes(s, &[setup(180)], &rows, cutoff, &cancel).unwrap().pop().unwrap();
+            let early = run(&recipe, 180);
+            assert_eq!(early.status, "unclosed");
+            assert_eq!((early.entry_time_unix, early.close_time_unix, early.risk_return), (Some(120), None, None));
+            let closed = run(&recipe, 240);
+            assert_eq!(closed.status, "tp");
+            assert_eq!((closed.close_time_unix, closed.risk_return), (Some(180), Some(2.0)));
+            recipe.analytics.horizon_minutes = 1;
+            assert_eq!(run(&recipe, 240).status, "unclosed");
+            recipe.analytics.horizon_minutes = 2;
+            recipe.analytics.price_change_pct = Some(0.0);
+            let gated = run(&recipe, 240);
+            assert_eq!(gated.status, "gate_failed");
+            assert_eq!((gated.gate_threshold, gated.close_time_unix, gated.risk_return), (Some(100.0), None, None));
+            recipe.analytics.price_change_pct = Some(-2.0);
+            assert_eq!(run(&recipe, 240).status, "tp");
+        }
+    }
+
     #[tokio::test]
     async fn independent_service_replay_events_match_actual_outcomes() {
         use setups_replay::{ReplayObservation, ReplayWindow, replay_with_detector_bounded};

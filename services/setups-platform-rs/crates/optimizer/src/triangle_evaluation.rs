@@ -9,6 +9,15 @@ use setups_indicators::{Fixed, TriangleBar, TriangleTouch};
 
 use std::collections::BTreeMap;
 
+impl ExactOhlcv {
+    /// Keep the decimal-string -> f64 boundary identical for research and actual outcomes.
+    pub fn analytics_candle(self, open_time_unix: i64) -> OhlcCandle {
+        let price = |v: Fixed| v.to_string().parse::<f64>().expect("fixed decimal");
+        OhlcCandle { open_time_unix, open: price(self.open), high: price(self.high),
+            low: price(self.low), close: price(self.close) }
+    }
+}
+
 /// A borrowed guarded prefix. Only the outcome window gets an analytics projection.
 pub struct TrianglePrefix<I> {
     pub captured_at: String,
@@ -401,15 +410,7 @@ fn with_input<'a, I: Iterator<Item = (i64, Option<ExactOhlcv>)> + Clone, R>(
                         StudyError::Execution("triangle outcome allocation failed".into())
                     })?;
                 }
-                // Match the existing decimal-string -> f64 analytics boundary only.
-                let price = |v: Fixed| v.to_string().parse::<f64>().expect("fixed decimal");
-                candles.push(OhlcCandle {
-                    open_time_unix: at,
-                    open: price(row.open),
-                    high: price(row.high),
-                    low: price(row.low),
-                    close: price(row.close),
-                });
+                candles.push(row.analytics_candle(at));
             }
         }
         working += candles.capacity() * size_of::<OhlcCandle>();

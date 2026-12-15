@@ -555,6 +555,8 @@ impl ExactSnapshot {
         })
     }
 
+    pub(crate) fn retained_rows(&self) -> &[(i64, ExactOhlcv)] { &self.rows }
+
     pub fn minutes(&self) -> impl Iterator<Item = (i64, Option<ExactOhlcv>)> + Clone + '_ {
         let mut rows = self.rows.iter().peekable();
         (self.canonical_start..self.cutoff)
@@ -2760,7 +2762,9 @@ mod evaluation_tests {
                     // The pre-S signal seeds a 480-minute cluster. The next close is
                     // excluded (+200 min); the third starts a new cluster (+600 min).
                     assert_eq!(source.analytics.cluster_gap_minutes,Some(480));
-                    for cutoff in [12720,48660,48720] {
+                    assert_eq!(source.analytics.horizon_minutes,2);
+                    assert_eq!(source.analytics.price_change_pct,None);
+                    for cutoff in [12720,48660,48720,48780,48840] {
                         let actual=source.clone().directional_setups(0,cutoff,&market_url,"fixture",&cancel).await.unwrap().unwrap();
                         assert_eq!((actual.snapshot.canonical_start,actual.snapshot.cutoff),(0,cutoff));
                         let ordinary=actual.snapshot.directional_triangle_replay_setups(
@@ -2769,6 +2773,25 @@ mod evaluation_tests {
                         assert_eq!(closes,if cutoff<48720 {vec![720,12720]} else {vec![720,12720,48720]});
                         assert_eq!(json!(actual.events),json!(&ordinary[2..]));
                         assert_eq!((actual.raw_count,actual.excluded),((ordinary.len()-1) as u64,1));
+                        assert_eq!(actual.outcomes.len(),actual.events.len());
+                        if let Some(out)=actual.outcomes.first() {
+                            let entry=48720+shift*60;
+                            assert_eq!(out.observed_through_unix,cutoff);
+                            assert_eq!(out.is_final,cutoff>=entry+60);
+                            if cutoff<entry+60 {
+                                assert_eq!(out.status,"no_data");
+                                assert_eq!((out.entry_time_unix,out.close_time_unix,out.risk_return),(None,None,None));
+                            } else {
+                                assert_eq!((out.entry_time_unix,out.close_time_unix),(Some(entry),Some(entry)));
+                                if side=="long" {
+                                    assert_eq!((out.status.as_str(),out.entry_price,out.risk_return),("tp",Some(100.0),Some(1.8)));
+                                } else {
+                                    // The shifted open is 60; both 55.2 and 63 are touched. SL wins.
+                                    assert_eq!((out.status.as_str(),out.entry_price,out.risk_return),("sl",Some(60.0),Some(-1.0)));
+                                }
+                            }
+                            eprintln!("{algorithm} cutoff={cutoff} outcome={out:?}");
+                        }
                         eprintln!("{algorithm} cutoff={cutoff} replay={closes:?} actual={} excluded={}",actual.raw_count,actual.excluded);
                     }
                     // With no selection context the one-minute window still needs the entire detector prefix.
@@ -2955,7 +2978,7 @@ mod evaluation_tests {
             }))
             .route("/v1/candles/tail-batch",post(|Json(body):Json<Value>|async move {
                 let guard=&body["readGuards"][0];
-                assert!(matches!(guard["toUnix"].as_i64(),Some(900|12720|48660|48720)));
+                assert!(matches!(guard["toUnix"].as_i64(),Some(900|12720|48660|48720|48780|48840)));
                 Json(json!({"checkedAt":"2026-12-04T00:00:00Z","instruments":[{
                     "instrumentId":guard["instrumentId"],"status":"known","earliestStoredOpenTimeUnix":0,
                     "readGuard":{"status":"valid","token":{"epoch":"fixture","revision":"1"}}}]}))
@@ -2971,7 +2994,7 @@ mod evaluation_tests {
                     }
                     let source=query["instrumentId"];
                     let to=query["toUnix"];
-                    assert!(matches!(to,900|12720|48660|48720));
+                    assert!(matches!(to,900|12720|48660|48720|48780|48840));
                     assert_eq!(query["fromUnix"],0);
                     let directional_short=source==43 && pause.is_none();
                     if let Some((connection,id,rev,reading))=pause {
