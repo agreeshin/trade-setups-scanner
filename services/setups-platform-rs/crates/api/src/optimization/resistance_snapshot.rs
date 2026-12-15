@@ -98,6 +98,62 @@ struct GuardRequest<'a> {
     read_guards: &'a [TailReadGuardQuery],
 }
 impl Reader<'_> {
+    async fn page(
+        &self,
+        id: i64,
+        origin: i64,
+        end: i64,
+        cursor: Option<i64>,
+        retained: usize,
+    ) -> Result<(SnapshotPage, usize), JobError> {
+        self.check()?;
+        let remaining = self.budget.limit.saturating_sub(retained);
+        if remaining < CONTROL_BYTES {
+            return Err(self.budget.error());
+        }
+        let page_size = PAGE_SIZE.min(remaining / 2048).max(1);
+        let mut request = self
+            .client
+            .get(format!("{}/v1/candles", self.url))
+            .header("x-api-key", self.key)
+            .query(&[
+                ("instrumentId", id.to_string()),
+                ("fromUnix", origin.to_string()),
+                ("toUnix", end.to_string()),
+                ("limit", page_size.to_string()),
+            ]);
+        if let Some(after) = cursor {
+            request = request.query(&[("afterUnix", after)]);
+        }
+        let page: SnapshotPage = self.fetch(request, retained).await?;
+        if page.candles.len() > page_size
+            || (page.candles.is_empty() && page.next_cursor_unix.is_some())
+        {
+            return Err(invalid());
+        }
+        let bytes = page
+            .candles
+            .capacity()
+            .saturating_mul(size_of::<super::SnapshotCandle>())
+            .saturating_add(
+                page.candles
+                    .iter()
+                    .map(|c| {
+                        c.open.capacity()
+                            + c.high.capacity()
+                            + c.low.capacity()
+                            + c.close.capacity()
+                            + c.volume.capacity()
+                            + c.quote_turnover.capacity()
+                    })
+                    .sum::<usize>(),
+            );
+        if bytes > remaining {
+            return Err(self.budget.error());
+        }
+        Ok((page, bytes))
+    }
+
     fn check(&self) -> Result<(), JobError> {
         if self.cancel.is_cancelled() {
             Err(cancelled())
@@ -376,48 +432,9 @@ pub(crate) async fn acquire_resistance(
         }
         let mut cursor = None;
         while origin < bounds.read_end() {
-            reader.check()?;
-            let remaining = max_snapshot_bytes.saturating_sub(retained);
-            if remaining < CONTROL_BYTES {
-                return Err(reader.budget.error());
-            }
-            let page_size = PAGE_SIZE.min(remaining / 2048).max(1);
-            let mut request = reader
-                .client
-                .get(format!("{}/v1/candles", reader.url))
-                .header("x-api-key", key)
-                .query(&[
-                    ("instrumentId", id.to_string()),
-                    ("fromUnix", origin.to_string()),
-                    ("toUnix", bounds.read_end().to_string()),
-                    ("limit", page_size.to_string()),
-                ]);
-            if let Some(after) = cursor {
-                request = request.query(&[("afterUnix", after)]);
-            }
-            let page: SnapshotPage = reader.fetch(request, retained).await?;
-            if page.candles.len() > page_size
-                || (page.candles.is_empty() && page.next_cursor_unix.is_some())
-            {
-                return Err(invalid());
-            }
-            let page_bytes = page
-                .candles
-                .capacity()
-                .saturating_mul(size_of::<super::SnapshotCandle>())
-                .saturating_add(
-                    page.candles
-                        .iter()
-                        .map(|c| {
-                            c.open.capacity()
-                                + c.high.capacity()
-                                + c.low.capacity()
-                                + c.close.capacity()
-                                + c.volume.capacity()
-                                + c.quote_turnover.capacity()
-                        })
-                        .sum::<usize>(),
-                );
+            let (page, page_bytes) = reader
+                .page(id, origin, bounds.read_end(), cursor, retained)
+                .await?;
             let n_bars = page
                 .candles
                 .iter()
@@ -559,3 +576,6 @@ pub(crate) async fn acquire_resistance(
 #[cfg(test)]
 #[path = "resistance_snapshot_tests.rs"]
 mod tests;
+
+#[path = "exact_snapshot.rs"]
+pub(crate) mod exact;

@@ -21,6 +21,8 @@ enum Mode {
     DifferentWick,
     Oversize,
     CancelSecondPage,
+    FailSecondPage,
+    BadCursor,
     Hang,
     ManyPages,
 }
@@ -131,7 +133,7 @@ async fn guard(State(state): State<Arc<MockState>>, Json(body): Json<ProbeBody>)
 async fn candles(
     State(state): State<Arc<MockState>>,
     Query(query): Query<CandleQuery>,
-) -> Json<Value> {
+) -> Result<Json<Value>, axum::http::StatusCode> {
     let times: Vec<_> = if state.mode == Mode::ManyPages {
         (query
             .after_unix
@@ -157,7 +159,9 @@ async fn candles(
         .take(take)
         .map(|at| row(*at, state.mode))
         .collect();
-    let next = if more {
+    let next = if state.mode == Mode::BadCursor {
+        Some(120)
+    } else if more {
         Some(*times.get(take - 1).unwrap())
     } else {
         None
@@ -171,11 +175,14 @@ async fn candles(
     if state.mode == Mode::CancelSecondPage && page_count == 2 {
         state.cancel.cancel();
     }
+    if state.mode == Mode::FailSecondPage && page_count == 2 {
+        return Err(axum::http::StatusCode::BAD_GATEWAY);
+    }
     if state.mode == Mode::Hang {
         state.started.notify_one();
         state.close.cancelled().await;
     }
-    Json(json!({"candles":rows,"nextCursorUnix":next}))
+    Ok(Json(json!({"candles":rows,"nextCursorUnix":next})))
 }
 async fn mock(mode: Mode) -> Mock {
     let state = Arc::new(MockState {
@@ -206,6 +213,152 @@ async fn acquire(mock: &Mock) -> Result<ResistanceStudyInput, JobError> {
         &mock.state.cancel,
     )
     .await
+}
+
+#[tokio::test]
+async fn exact_http_two_pages_to_triangle_stream() {
+    use setups_indicators::{TriangleParams, TriangleStream};
+    let server = mock(Mode::Good).await;
+    let snapshot = exact::acquire(
+        42,
+        420,
+        &server.url,
+        "fixture-key",
+        100_000,
+        &server.state.cancel,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        (
+            snapshot.instrument_id,
+            snapshot.canonical_start,
+            snapshot.cutoff
+        ),
+        (42, 60, 420)
+    );
+    assert_eq!(snapshot.token.revision, "9007199254740994");
+    assert!(snapshot.retained_bytes() < 100_000);
+    let pages = server.state.pages.lock().unwrap();
+    assert_eq!(pages.len(), 2);
+    assert_eq!(
+        (pages[0].after_unix, pages[1].after_unix),
+        (None, Some(180))
+    );
+    assert!(pages.iter().all(|p| p.from_unix == 60 && p.to_unix == 420));
+    let guards = server.state.guards.lock().unwrap();
+    assert_eq!(guards.len(), 2);
+    assert!(guards.iter().all(|g| g.from_unix == 0 && g.to_unix == 420));
+    assert_eq!(
+        guards[1].previous.as_ref().unwrap().revision,
+        "9007199254740993"
+    );
+    let mut stream = TriangleStream::new(
+        TriangleParams {
+            timeframes: vec!["1m".into()],
+            ..Default::default()
+        },
+        snapshot.canonical_start,
+    )
+    .unwrap();
+    let mut states = Vec::new();
+    for (at, row) in snapshot.minutes() {
+        if let Some(bar) = row {
+            assert_eq!(bar.open.to_string(), "9007199254740993.00000001");
+            assert_eq!(bar.high.units() - bar.open.units(), 1);
+            assert_eq!(bar.volume.to_string(), "1.00000000"); // turnover is 2.00
+        }
+        stream.step(at, row.map(Into::into)).unwrap();
+        states.push((at, stream.observed(), stream.has_gap()));
+    }
+    assert_eq!(
+        states,
+        [
+            (60, 1, false),
+            (120, 0, true),
+            (180, 1, false),
+            (240, 2, false),
+            (300, 3, false),
+            (360, 0, true)
+        ]
+    );
+    assert_eq!(stream.next_open_at(), 420);
+    assert_eq!(snapshot.minutes().filter(|(_, r)| r.is_some()).count(), 4);
+}
+
+#[tokio::test]
+async fn exact_http_errors_never_return_partial_input() {
+    for (mode, budget, code, pages, guards) in [
+        (
+            Mode::FailSecondPage,
+            100_000,
+            "market_data_unavailable",
+            2,
+            1,
+        ),
+        (Mode::BadCursor, 100_000, "invalid_market_data", 1, 1),
+        (Mode::CancelSecondPage, 100_000, "cancelled", 2, 1),
+        (
+            Mode::EpochChanged,
+            100_000,
+            "source_changed_or_unproven",
+            2,
+            2,
+        ),
+        (
+            Mode::OriginChanged,
+            100_000,
+            "source_changed_or_unproven",
+            2,
+            2,
+        ),
+        (
+            Mode::UnknownFinal,
+            100_000,
+            "source_changed_or_unproven",
+            2,
+            2,
+        ),
+        (
+            Mode::MissingOrigin,
+            100_000,
+            "canonical_origin_unavailable",
+            0,
+            1,
+        ),
+        (Mode::Good, 4096, "resource_limit", 0, 0),
+    ] {
+        let server = mock(mode).await;
+        let error = exact::acquire(
+            42,
+            420,
+            &server.url,
+            "fixture-key",
+            budget,
+            &server.state.cancel,
+        )
+        .await
+        .err()
+        .unwrap();
+        assert_eq!(error.code, code);
+        assert_eq!(server.state.pages.lock().unwrap().len(), pages);
+        assert_eq!(server.state.guards.lock().unwrap().len(), guards);
+    }
+    let server = mock(Mode::ManyPages).await;
+    let error = exact::acquire(
+        42,
+        60 * 400,
+        &server.url,
+        "fixture-key",
+        16_384,
+        &server.state.cancel,
+    )
+    .await
+    .err()
+    .unwrap();
+    assert_eq!(error.code, "resource_limit");
+    assert!(server.state.pages.lock().unwrap().len() > 1);
+    assert_eq!(server.state.guards.lock().unwrap().len(), 1);
 }
 
 #[tokio::test]

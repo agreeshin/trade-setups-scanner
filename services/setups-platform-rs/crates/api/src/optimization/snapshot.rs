@@ -2,6 +2,8 @@
 #[allow(dead_code)]
 #[path = "resistance_snapshot.rs"]
 pub(crate) mod resistance;
+#[allow(unused_imports)]
+pub(crate) use resistance::exact;
 
 use super::JobError;
 use crate::config::OptimizationConfig;
