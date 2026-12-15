@@ -30,24 +30,56 @@ impl ExactSnapshot {
     ) -> Result<Option<setups_optimizer::CandidateEvaluation>, setups_optimizer::StudyError> {
         setups_optimizer::evaluate_triangle_candidate(
             spec,
-            catalog.instruments.iter().map(|i| {
-                (
-                    i.id,
-                    i.exchange.as_str(),
-                    i.category.as_str(),
-                    i.symbol.as_str(),
-                )
-            }),
-            snapshots.iter().map(|s| TrianglePrefix {
-                instrument_id: s.instrument_id,
-                canonical_start: s.canonical_start,
-                cutoff: s.cutoff,
-                retained_bytes: s.retained_bytes(),
-                minutes: s.minutes(),
-            }),
+            Self::catalog_rows(catalog),
+            Self::prefixes(snapshots),
             limits,
             cancel,
         )
+    }
+
+    pub fn search_triangles(
+        snapshots: &[Self],
+        catalog: &InstrumentsResponse,
+        spec: &setups_optimizer::StudyRequest,
+        limits: &setups_optimizer::StudyLimits,
+        cancel: &setups_optimizer::CancelToken,
+        progress: impl FnMut(setups_optimizer::StudyUpdate),
+    ) -> Result<Option<setups_optimizer::StudyOutcome>, setups_optimizer::StudyError> {
+        setups_optimizer::search_triangles(
+            spec,
+            Self::catalog_rows(catalog),
+            Self::prefixes(snapshots),
+            limits,
+            cancel,
+            progress,
+        )
+    }
+
+    fn catalog_rows(
+        catalog: &InstrumentsResponse,
+    ) -> impl Iterator<Item = (i64, &str, &str, &str)> {
+        catalog.instruments.iter().map(|i| {
+            (
+                i.id,
+                i.exchange.as_str(),
+                i.category.as_str(),
+                i.symbol.as_str(),
+            )
+        })
+    }
+
+    fn prefixes(
+        snapshots: &[Self],
+    ) -> impl ExactSizeIterator<
+        Item = TrianglePrefix<impl Iterator<Item = (i64, Option<ExactOhlcv>)> + Clone + Sync + '_>,
+    > {
+        snapshots.iter().map(|s| TrianglePrefix {
+            instrument_id: s.instrument_id,
+            canonical_start: s.canonical_start,
+            cutoff: s.cutoff,
+            retained_bytes: s.retained_bytes(),
+            minutes: s.minutes(),
+        })
     }
 
     pub fn minutes(&self) -> impl Iterator<Item = (i64, Option<ExactOhlcv>)> + Clone + '_ {
@@ -331,6 +363,128 @@ mod evaluation_tests {
                 .iter()
                 .all(|cell| cell.tp_count == 1 && cell.sl_count == 0)
         );
+    }
+
+    #[test]
+    fn triangle_search_joint_winner_matches_direct_evaluation() {
+        use setups_optimizer::TerminationReason;
+        let (a, mut spec) = fixture();
+        let (mut b, _) = fixture();
+        b.instrument_id = 43;
+        let snapshots = [b, a];
+        let mut second = spec.instruments[0].clone();
+        second.symbol = "DEF".into();
+        spec.instruments.push(second);
+        spec.min_closed_per_cell = 2;
+        spec.min_setups_per_day = 2000.;
+        let limits = StudyLimits::default();
+        let cancel = CancelToken::new();
+        let direct = ExactSnapshot::evaluate_triangle_candidate(
+            &snapshots,
+            &catalog(),
+            &spec,
+            &limits,
+            &cancel,
+        )
+        .unwrap()
+        .unwrap();
+        spec.algorithm_params
+            .insert("signalMode".into(), json!("breakout"));
+        spec.algorithm_search = serde_json::from_value(
+            json!({"signalMode":["recognition","breakout","retest"],"minBars":[8,200]}),
+        )
+        .unwrap();
+        spec.analytics_search = serde_json::from_value(json!({"timeShiftMinutes":[0,1]})).unwrap();
+        spec.max_trials = 32;
+        let run = |s: &StudyRequest, l: &StudyLimits| {
+            ExactSnapshot::search_triangles(&snapshots, &catalog(), s, l, &cancel, |_| {})
+        };
+        let outcome = run(&spec, &limits).unwrap().unwrap();
+        assert_eq!(outcome.reason, TerminationReason::SpaceExhausted);
+        assert_eq!(outcome.progress.evaluated_candidates, 6);
+        assert!(outcome.invalid_proposals > 0);
+        assert_eq!(outcome.baseline.unwrap().setup_count, 0);
+        let best = outcome.best.unwrap();
+        assert_eq!(best.params["signalMode"], json!("recognition"));
+        assert_eq!(best.params["timeframes"], json!(["2m", "1m"]));
+        assert_eq!(best.support, direct.summary);
+        assert_eq!(best.matrix, direct.matrix);
+        assert_eq!(Some(best.score), direct.summary.score);
+        assert!(!best.provenance.snapshot_hash.is_empty());
+        for bounded in [
+            StudyLimits {
+                max_working_bytes: 4096,
+                ..limits.clone()
+            },
+            StudyLimits {
+                max_domain_values: 1,
+                ..limits.clone()
+            },
+        ] {
+            assert!(matches!(
+                run(&spec, &bounded),
+                Err(StudyError::ResourceLimit { .. })
+            ));
+        }
+        let infeasible = run(
+            &spec,
+            &StudyLimits {
+                max_setups_per_candidate: 1,
+                ..limits.clone()
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert!(infeasible.best.is_none());
+        assert_eq!(infeasible.progress.evaluated_candidates, 6);
+        spec.max_trials = 1;
+        let baseline = run(&spec, &limits).unwrap().unwrap();
+        assert_eq!(baseline.reason, TerminationReason::TrialBudget);
+        assert_eq!(baseline.progress.evaluated_candidates, 1);
+        assert!(baseline.best.is_none());
+        spec.max_trials = 32;
+        spec.max_seconds = 1;
+        let timed = ExactSnapshot::search_triangles(
+            &snapshots,
+            &catalog(),
+            &spec,
+            &StudyLimits {
+                batch_size: 1,
+                ..limits.clone()
+            },
+            &cancel,
+            |update| {
+                if update.progress.evaluated_candidates == 1
+                    && update.progress.phase != setups_optimizer::StudyPhase::Cleanup
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(1010));
+                }
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(timed.reason, TerminationReason::TimeBudget);
+        assert_eq!(timed.progress.evaluated_candidates, 1);
+        let stopped = ExactSnapshot::search_triangles(
+            &snapshots,
+            &catalog(),
+            &spec,
+            &StudyLimits {
+                batch_size: 1,
+                ..limits
+            },
+            &cancel,
+            |update| {
+                if update.progress.evaluated_candidates == 1 {
+                    cancel.cancel();
+                }
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(stopped.reason, TerminationReason::Cancelled);
+        assert_eq!(stopped.progress.evaluated_candidates, 1);
+        assert!(stopped.best.is_none());
     }
 
     #[test]

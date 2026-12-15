@@ -36,32 +36,112 @@ pub fn evaluate_triangle_candidate<'a, I: Iterator<Item = (i64, Option<ExactOhlc
         return Err(invalid("expected one fixed triangles@1 candidate"));
     }
     validation::validate_study_coordinates(spec, false)?;
-    let bounds = validation::input_bounds_with_warmup(spec, 0)?;
-    let params: TrianglesParams = serde_json::from_value(
-        serde_json::to_value(&spec.algorithm_params).map_err(|e| invalid(e.to_string()))?,
-    )
-    .map_err(|e| invalid(e.to_string()))?;
     let passes = std::sync::atomic::AtomicUsize::new(0);
     let control = Control {
         cancel,
         deadline: Instant::now() + std::time::Duration::from_secs(spec.max_seconds),
         detector_passes: &passes,
     };
-    let p = &params.indicator;
-    // Allow deque growth and simultaneous tracking/update copies per frame.
-    let detector_bytes = p.timeframes.len()
-        * (4096
-            + 2 * (p.max_bars + p.max_pole_bars) * size_of::<TriangleBar>()
-            + (2 * p.max_bars + 4 * 512) * size_of::<TriangleTouch>());
+    let candidate = StudyCandidate {
+        params: spec.algorithm_params.clone(),
+        analytics: spec.analytics_params.clone(),
+    };
+    with_input(
+        spec,
+        catalog,
+        prefixes,
+        limits,
+        &control,
+        |input, working, bindings| {
+            let mut available = limits.clone();
+            available.max_working_bytes -= working;
+            Ok(
+                evaluate(spec, input, bindings, &[&candidate], &available, &control)?
+                    .pop()
+                    .flatten(),
+            )
+        },
+    )
+}
+
+pub(crate) type ExactGroup<'a> = dyn Fn(
+        &[&StudyCandidate],
+        &StudyLimits,
+        &Control<'_>,
+    ) -> Result<Vec<Option<CandidateEvaluation>>, StudyError>
+    + Sync
+    + 'a;
+
+pub fn search_triangles<'a, I: Iterator<Item = (i64, Option<ExactOhlcv>)> + Clone + Sync>(
+    spec: &StudyRequest,
+    catalog: impl Iterator<Item = (i64, &'a str, &'a str, &'a str)>,
+    prefixes: impl ExactSizeIterator<Item = TrianglePrefix<I>>,
+    limits: &StudyLimits,
+    cancel: &CancelToken,
+    progress: impl FnMut(StudyUpdate),
+) -> Result<Option<StudyOutcome>, StudyError> {
+    let start = Instant::now();
+    validation::validate_study_coordinates(spec, false)?;
+    for (key, values) in &spec.analytics_search {
+        if values.is_empty() || values.len() > 4096 {
+            return Err(invalid("invalid analytics domain size"));
+        }
+        for value in values {
+            validation::analytics_with_value(&mut spec.analytics_params.clone(), key, value)?;
+        }
+    }
+    let passes = std::sync::atomic::AtomicUsize::new(0);
+    let control = Control {
+        cancel,
+        deadline: start + std::time::Duration::from_secs(spec.max_seconds),
+        detector_passes: &passes,
+    };
+    with_input(
+        spec,
+        catalog,
+        prefixes,
+        limits,
+        &control,
+        |input, working, bindings| {
+            let mut available = limits.clone();
+            available.max_working_bytes -= working;
+            crate::search::run_triangles(
+                spec,
+                input,
+                &available,
+                cancel,
+                progress,
+                start,
+                &|group, limits, control| evaluate(spec, input, bindings, group, limits, control),
+            )
+            .map(Some)
+        },
+    )
+}
+
+type Bindings<'a, I> = BTreeMap<(&'a str, &'a str, &'a str), Option<&'a TrianglePrefix<I>>>;
+
+fn key(i: &StudyInstrument) -> (&str, &str, &str) {
+    (&i.exchange, &i.category, &i.symbol)
+}
+
+fn with_input<'a, I: Iterator<Item = (i64, Option<ExactOhlcv>)> + Clone, R>(
+    spec: &StudyRequest,
+    catalog: impl Iterator<Item = (i64, &'a str, &'a str, &'a str)>,
+    prefixes: impl ExactSizeIterator<Item = TrianglePrefix<I>>,
+    limits: &StudyLimits,
+    control: &Control<'_>,
+    run: impl FnOnce(&StudyInput, usize, &Bindings<'_, I>) -> Result<Option<R>, StudyError>,
+) -> Result<Option<R>, StudyError> {
+    let bounds = validation::input_bounds_with_warmup(spec, 0)?;
     let mismatch =
         || StudyError::InvalidInput("ambiguous or incomplete triangle instrument scope".into());
     if prefixes.len() != spec.instruments.len() {
         return Err(mismatch());
     }
     // Both indexes only cover the requested scope, never the entire market catalog.
-    let mut working = detector_bytes
-        + prefixes.len()
-            * (size_of::<TrianglePrefix<I>>() * 2 + size_of::<InstrumentInput>() + 1024);
+    let mut working =
+        prefixes.len() * (size_of::<TrianglePrefix<I>>() * 2 + size_of::<InstrumentInput>() + 1024);
     limit("candidate_working_bytes", working, limits.max_working_bytes)?;
     let mut by_id = BTreeMap::new();
     let mut retained = 0usize;
@@ -86,9 +166,6 @@ pub fn evaluate_triangle_candidate<'a, I: Iterator<Item = (i64, Option<ExactOhlc
             return Err(mismatch());
         }
     }
-    fn key(i: &StudyInstrument) -> (&str, &str, &str) {
-        (&i.exchange, &i.category, &i.symbol)
-    }
     let mut bindings = BTreeMap::new();
     for i in &spec.instruments {
         bindings.insert(key(i), None);
@@ -110,12 +187,18 @@ pub fn evaluate_triangle_candidate<'a, I: Iterator<Item = (i64, Option<ExactOhlc
             return Err(mismatch());
         }
     }
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    let captured_at = chrono::Utc::now().to_rfc3339();
     let mut instruments = Vec::with_capacity(spec.instruments.len());
     for instrument in &spec.instruments {
         let prefix = bindings[&key(instrument)].ok_or_else(mismatch)?;
         let canonical_start = prefix.canonical_start;
         let cutoff = prefix.cutoff;
         let end = cutoff.min(bounds.candles_to_unix);
+        hash.update(prefix.instrument_id.to_le_bytes());
+        hash.update(canonical_start.to_le_bytes());
+        hash.update(end.to_le_bytes());
         let mut candles = Vec::new();
         let mut next = canonical_start;
         for (at, row) in prefix.minutes.clone().take_while(|(at, _)| *at < end) {
@@ -128,6 +211,12 @@ pub fn evaluate_triangle_candidate<'a, I: Iterator<Item = (i64, Option<ExactOhlc
                 ));
             }
             next += 60;
+            if let Some(bar) = row {
+                hash.update(at.to_le_bytes());
+                for v in [bar.open, bar.high, bar.low, bar.close, bar.volume] {
+                    hash.update(v.units().to_le_bytes());
+                }
+            }
             if at < bounds.candles_from_unix {
                 continue;
             }
@@ -167,23 +256,39 @@ pub fn evaluate_triangle_candidate<'a, I: Iterator<Item = (i64, Option<ExactOhlc
     }
     let input = StudyInput {
         instruments,
-        snapshot_hash: String::new(),
-        captured_at: String::new(),
+        snapshot_hash: format!("{:x}", hash.finalize()),
+        captured_at,
     };
-    let candidate = StudyCandidate {
-        params: spec.algorithm_params.clone(),
-        analytics: spec.analytics_params.clone(),
-    };
-    let mut results = evaluate_event_group(
+    limit("candidate_working_bytes", working, limits.max_working_bytes)?;
+    run(&input, working, &bindings)
+}
+
+fn evaluate<I: Iterator<Item = (i64, Option<ExactOhlcv>)> + Clone>(
+    spec: &StudyRequest,
+    input: &StudyInput,
+    bindings: &Bindings<'_, I>,
+    candidates: &[&StudyCandidate],
+    limits: &StudyLimits,
+    control: &Control<'_>,
+) -> Result<Vec<Option<CandidateEvaluation>>, StudyError> {
+    let bounds = validation::input_bounds_with_warmup(spec, 0)?;
+    let params: TrianglesParams = serde_json::from_value(serde_json::json!(candidates[0].params))
+        .map_err(|e| invalid(e.to_string()))?;
+    let p = &params.indicator;
+    let detector_bytes = p.timeframes.len()
+        * (4096
+            + 2 * (p.max_bars + p.max_pole_bars) * size_of::<TriangleBar>()
+            + (2 * p.max_bars + 4 * 512) * size_of::<TriangleTouch>());
+    evaluate_event_group(
         spec,
-        &input,
-        &[&candidate],
+        input,
+        candidates,
         limits,
-        &control,
+        control,
         None,
-        working,
+        detector_bytes,
         |data, summary, emit| {
-            let prefix = bindings[&key(&data.instrument)].ok_or_else(mismatch)?;
+            let prefix = bindings[&key(&data.instrument)].expect("validated triangle binding");
             let mut detector = TriangleDetector::new(params.clone(), prefix.canonical_start)
                 .map_err(|e| StudyError::Detector(e.to_string()))?;
             for (at, row) in prefix
@@ -222,8 +327,7 @@ pub fn evaluate_triangle_candidate<'a, I: Iterator<Item = (i64, Option<ExactOhlc
         },
         #[cfg(test)]
         None,
-    )?;
-    Ok(results.pop().flatten())
+    )
 }
 
 #[cfg(test)]

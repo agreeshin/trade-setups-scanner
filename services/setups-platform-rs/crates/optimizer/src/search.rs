@@ -656,7 +656,7 @@ pub fn run_study_with_original_minutes(
     let mut minutes=None;
     let exit=run_engine(spec,input,limits,cancel,progress,EngineMode{
         continuous:None,resume:None,manual_minutes:Some(&mut minutes),
-        prepare_detector:prepare_spike,
+        prepare_detector:Evaluator::Bars(prepare_spike),
         parameters:SearchParameters::Numeric(None),
         #[cfg(test)] manual_capture_observer:None,
     })?;
@@ -682,7 +682,7 @@ pub(crate) fn run_study_mode(
         progress,
         EngineMode {
             continuous,
-            prepare_detector: prepare_spike,
+            prepare_detector: Evaluator::Bars(prepare_spike),
             parameters: SearchParameters::Numeric(None),
             resume: None,
             manual_minutes:None,
@@ -723,9 +723,14 @@ impl<'a> From<ManualSearchControl<'a>> for ResumeControl<'a> {
             resume_checkpoint: c.resume_checkpoint, max_checkpoint_bytes: c.max_checkpoint_bytes }
     }
 }
+#[derive(Clone, Copy)]
+enum Evaluator<'a> {
+    Bars(PrepareDetector),
+    Triangles(Instant, &'a crate::evaluation::triangles::ExactGroup<'a>),
+}
 struct EngineMode<'a> {
     continuous: Option<ContinuousContext>,
-    prepare_detector: PrepareDetector,
+    prepare_detector: Evaluator<'a>,
     parameters: SearchParameters<'a>,
     resume: Option<ResumeHooks<'a>>,
     manual_minutes:Option<&'a mut Option<ContinuousSelectedMinutes>>,
@@ -805,7 +810,7 @@ fn search_continuous_with_parameters(
         progress,
         EngineMode {
             continuous: Some(context),
-            prepare_detector: prepare_spike,
+            prepare_detector: Evaluator::Bars(prepare_spike),
             parameters,
             manual_minutes:None,
             #[cfg(test)] manual_capture_observer:None,
@@ -899,7 +904,7 @@ fn search_manual_with_detector(
     let mut minutes = None;
     let exit = run_engine(spec, input, limits, cancel, progress, EngineMode {
         continuous: None,
-        prepare_detector,
+        prepare_detector: Evaluator::Bars(prepare_detector),
         parameters: SearchParameters::Numeric(parameters),
         resume: Some(ResumeHooks { packet, pair: None, control: control.into(), checkpoint: &mut checkpoint }),
         manual_minutes: Some(&mut minutes),
@@ -912,6 +917,20 @@ fn search_manual_with_detector(
         },
         ContinuousSearchExit::Suspended(info) => ManualSearchExit::Suspended(info),
     })
+}
+
+pub(crate) fn run_triangles(
+    spec: &StudyRequest, input: &StudyInput, limits: &StudyLimits, cancel: &CancelToken,
+    progress: impl FnMut(StudyUpdate), start: Instant, evaluate: &crate::evaluation::triangles::ExactGroup<'_>,
+) -> Result<StudyOutcome, StudyError> {
+    match run_engine(spec,input,limits,cancel,progress,EngineMode {
+        continuous: None, resume: None, manual_minutes: None,
+        prepare_detector: Evaluator::Triangles(start,evaluate), parameters: SearchParameters::Triangles,
+        #[cfg(test)] manual_capture_observer: None,
+    })? {
+        ContinuousSearchExit::Completed(outcome) => Ok(outcome),
+        ContinuousSearchExit::Suspended(_) => Err(StudyError::Execution("unexpected triangle suspension".into())),
+    }
 }
 
 fn run_engine(
@@ -928,6 +947,8 @@ fn run_engine(
     match (continuous, parameters) {
         #[cfg(feature = "replay-test-support")]
         (Some(context), SearchParameters::Fixture) => crate::continuous::fixture::validate_search(spec, context, input)?,
+        (None, SearchParameters::Triangles) if matches!(prepare_detector, Evaluator::Triangles(..))
+            && mode.resume.is_none() && mode.manual_minutes.is_none() => (),
         (_, SearchParameters::Triangles) => return Err(invalid("triangle search execution unavailable")),
         (Some(context), SearchParameters::Numeric(_)) => validate_continuous_request(spec, context)?,
         (None, SearchParameters::Numeric(Some(module))) => { module.required_input_bounds(spec)?; }
@@ -977,7 +998,10 @@ fn run_engine(
         search_bytes,
         limits.max_working_bytes,
     )?;
-    let start = Instant::now();
+    let start = match prepare_detector {
+        Evaluator::Triangles(start, _) => start,
+        Evaluator::Bars(_) => Instant::now(),
+    };
     let manual_identity = if continuous.is_none() && mode.resume.is_some() {
         Some(ManualCheckpointIdentity {
             snapshot_hash: &input.snapshot_hash,
@@ -1032,11 +1056,7 @@ fn run_engine(
             state.detector_passes,
         ),
         None => (
-            if mode.resume.is_some() {
-                Search::with_rng(spec, true, parameters)?
-            } else {
-                Search::new(spec)?
-            },
+            Search::with_rng(spec, mode.resume.is_some(), parameters)?,
             StudyProgress {
                 phase: StudyPhase::Initial,
                 evaluated_candidates: 0,
@@ -1079,7 +1099,7 @@ fn run_engine(
         incumbent: None,
         event: None,
     });
-    let stats = if mode.resume.is_some() && control.stopped() {
+    let stats = if matches!(prepare_detector,Evaluator::Triangles(..)) || mode.resume.is_some() && control.stopped() {
         None
     } else {
         validate_input(spec, input, limits, cancel)?
@@ -1132,7 +1152,7 @@ fn run_engine(
         if cancel.is_cancelled() {
             break TerminationReason::Cancelled;
         }
-        if control.stopped() || stats.is_none() {
+        if control.stopped() || stats.is_none() && matches!(prepare_detector,Evaluator::Bars(_)) {
             break TerminationReason::TimeBudget;
         }
         if snapshot.evaluated_candidates >= spec.max_trials {
@@ -1273,7 +1293,7 @@ fn run_engine(
                                 evaluations
                             }
                         }
-                    } else {
+                    } else if let Evaluator::Bars(prepare_detector) = prepare_detector {
                         evaluate_group(
                             spec,
                             input,
@@ -1283,6 +1303,14 @@ fn run_engine(
                             &control,
                             prepare_detector,
                         )?
+                    } else {
+                        let Evaluator::Triangles(_, evaluate) = prepare_detector else { unreachable!() };
+                        match evaluate(&candidates,&worker_limits,&control) {
+                            Err(StudyError::ResourceLimit { resource, limit, requested }) if resource == "setups_per_candidate" => {
+                                return Ok(indexes.iter().map(|&index| (index,TrialEvaluation::SetupLimitExceeded {limit,requested})).collect());
+                            }
+                            result => result?,
+                        }
                     };
                     Ok(indexes.iter().copied().zip(evaluated).map(|(index, value)| {
                         (index, value.map_or(TrialEvaluation::Interrupted, TrialEvaluation::Evaluated))
@@ -1338,6 +1366,7 @@ fn run_engine(
                     && best.as_ref().is_none_or(|old| score > old.score));
             let incumbent = if improves {
                 if let Some(archive)=mode.manual_minutes.as_deref_mut() {
+                    let Evaluator::Bars(prepare_detector) = prepare_detector else { return Err(invalid("unsupported triangle archive")); };
                     let pair=if spec.forecast.is_some() {
                         select_robust_cell_for_mode(&evaluation.matrix,&spec.tp_levels,&spec.sl_levels,spec.min_closed_per_cell,spec.trend_mode)
                     }else{select_robust_cell(&evaluation.matrix,&spec.tp_levels,&spec.sl_levels,spec.min_closed_per_cell)}?;
@@ -2211,7 +2240,7 @@ mod tests {
                     } else { Ok(CheckpointAction::Continue) }
                 };
                 let exit = run_engine(&spec,&input,&limits,&cancel,|_| {},EngineMode {
-                    continuous:Some(context), prepare_detector:prepare_spike,parameters:SearchParameters::Fixture,
+                    continuous:Some(context), prepare_detector:Evaluator::Bars(prepare_spike),parameters:SearchParameters::Fixture,
                     manual_minutes:None,manual_capture_observer:None,
                     resume:Some(ResumeHooks { packet: None, pair: None, control:ResumeControl {
                         pause:&pause,remaining_budget:Duration::from_secs(30),resume_checkpoint:committed.as_deref(),
@@ -2229,7 +2258,7 @@ mod tests {
                         for (wrong,expected) in [(&wrong_version,"fixture version unavailable"),(&wrong_domain,"incompatible version/request/input/context/limits")] {
                             let mut no_commit = |_: &ContinuousCheckpointInfo, _: &[u8]| panic!("incompatible checkpoint reached evaluation");
                             let error = run_engine(wrong,&input,&limits,&cancel, |_| panic!("incompatible checkpoint entered search"),EngineMode {
-                                continuous:Some(context), prepare_detector:prepare_spike, parameters:SearchParameters::Fixture,
+                                continuous:Some(context), prepare_detector:Evaluator::Bars(prepare_spike), parameters:SearchParameters::Fixture,
                                 manual_minutes:None,manual_capture_observer:None,resume:Some(ResumeHooks { packet: None, pair: None, control:ResumeControl {
                                     pause:&pause,remaining_budget:Duration::from_secs(30),resume_checkpoint:Some(&bytes),
                                     max_checkpoint_bytes:4*1024*1024,
@@ -2477,7 +2506,7 @@ mod tests {
             };
             let exit=run_engine(&request,&input,&limits,&token,|update| {
                 if let Some(best)=update.incumbent {promotions.push(best.trial_index);}
-            },EngineMode{continuous:None,resume:None,manual_minutes:Some(&mut archive),prepare_detector:prepare_spike,parameters:SearchParameters::Numeric(None),manual_capture_observer:Some(&mut observer)}).unwrap();
+            },EngineMode{continuous:None,resume:None,manual_minutes:Some(&mut archive),prepare_detector:Evaluator::Bars(prepare_spike),parameters:SearchParameters::Numeric(None),manual_capture_observer:Some(&mut observer)}).unwrap();
             let ContinuousSearchExit::Completed(outcome)=exit else {panic!("manual study cannot suspend");};
             assert_eq!(reached,Some((1,1)),"interruption is inside the real newer capture");
             assert_eq!(outcome.reason,if timeout {TerminationReason::TimeBudget} else {TerminationReason::Cancelled});
