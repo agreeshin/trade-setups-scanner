@@ -44,6 +44,23 @@ fn triangle_params(params: &ParamMap) -> Result<ParamMap, StudyError> {
     Ok(effective)
 }
 
+fn triangle_axes(spec: &StudyRequest) -> Result<(ParamMap, TriangleSearchDomains), StudyError> {
+    if (spec.algorithm_id.as_str(),spec.algorithm_version.as_str()) !=
+        (TRIANGLES_IDENTITY.algorithm_id,TRIANGLES_IDENTITY.version) {
+        return Err(invalid("expected triangles@1"));
+    }
+    Ok((triangle_params(&spec.algorithm_params)?, TriangleSearchDomains::new(spec.algorithm_search.clone()).map_err(invalid)?))
+}
+
+pub fn admit_manual_triangles(spec: &mut StudyRequest) -> Result<(), StudyError> {
+    validation::validate_study_coordinates(spec, false)?;
+    validation::validate_analytics_domains(spec, spec.algorithm_search.values().map(Vec::len).sum())?;
+    validation::input_bounds_with_warmup(spec, 0)?;
+    // Expand baseline defaults but preserve the submitted lists in the receipt.
+    spec.algorithm_params = triangle_axes(spec)?.0;
+    Ok(())
+}
+
 /// Candidate identity only, not a numeric search or execution registration.
 pub fn canonical_triangle_candidate_key(candidate: &StudyCandidate) -> Result<String, StudyError> {
     SearchParameters::Triangles.key(candidate)
@@ -161,13 +178,9 @@ impl Search {
     fn with_rng(spec: &StudyRequest, durable: bool, parameters: SearchParameters<'_>) -> Result<Self, StudyError> {
         let normalized_domains;
         let (params, algorithm_search) = if matches!(parameters, SearchParameters::Triangles) {
-            if (spec.algorithm_id.as_str(),spec.algorithm_version.as_str()) !=
-                (TRIANGLES_IDENTITY.algorithm_id,TRIANGLES_IDENTITY.version) {
-                return Err(invalid("expected triangles@1"));
-            }
-            let domains = TriangleSearchDomains::new(spec.algorithm_search.clone()).map_err(invalid)?;
+            let (params, domains) = triangle_axes(spec)?;
             normalized_domains = domains.dimensions().map(|(key, values)| (key.to_owned(), values.to_vec())).collect();
-            (triangle_params(&spec.algorithm_params)?, &normalized_domains)
+            (params, &normalized_domains)
         } else {
             (spec.algorithm_params.clone(), &spec.algorithm_search)
         };

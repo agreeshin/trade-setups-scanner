@@ -453,8 +453,85 @@ mod evaluation_tests {
     #[ignore = "requires disposable resistance-manifest Unix-socket TEST_DATABASE_URL"]
     fn triangle_checkpoint_pg_preseal_mismatch() { acquire_then_play(Acquisition::Mismatch); }
 
+    #[test]
+    #[ignore = "requires disposable resistance-manifest Unix-socket TEST_DATABASE_URL"]
+    fn triangle_checkpoint_pg_http_manual() { acquire_then_play(Acquisition::Http); }
+
     #[derive(Clone,Copy)]
-    enum Acquisition { Fresh, Missing, Interrupted, Mismatch }
+    enum Acquisition { Fresh, Missing, Interrupted, Mismatch, Http }
+
+    async fn http_admit(pool:&sqlx::PgPool, config:&crate::config::OptimizationConfig, spec:&mut StudyRequest) {
+        use crate::optimization::{OptimizationState,optimization_router};
+        use std::sync::{Arc,atomic::AtomicBool};
+        use serde_json::Value;
+        use setups_domain::{SPIKE_ALGORITHM_ID,SPIKE_DROP_ALGORITHM_ID,SpikeParams,SpikeDropParams,ResistanceShortParams};
+        let mut limits=config.clone();
+        limits.max_domain_values=6;
+        let app=optimization_router(Arc::new(OptimizationState {
+            pool:pool.clone(), auth:Arc::new(crate::auth::SessionAuth::new(&["fixture".into()])),
+            config:limits,notify:Default::default(),available:Arc::new(AtomicBool::new(true)),
+        }));
+        let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url=format!("http://{}/v1/optimization-studies",listener.local_addr().unwrap());
+        let server=tokio::spawn(async move {axum::serve(listener,app).await.unwrap()});
+        let client=reqwest::Client::builder().no_proxy().timeout(std::time::Duration::from_secs(5)).build().unwrap();
+        let post=|body:Value| {
+            let request=client.post(&url).header("x-api-key","fixture").header("idempotency-key","triangle-http").json(&body);
+            async move {
+                let response=request.send().await.unwrap();
+                (response.status().as_u16(),response.json::<Value>().await.unwrap())
+            }
+        };
+        let mut body=json!(spec);
+        body["algorithmSearch"]=json!({"signalMode":["recognition","breakout"],"timeframes":[["2m","1m"],["1m","2m"]]});
+        for (field,value,status) in [
+            ("algorithmVersion",json!("2"),409),
+            ("algorithmParams",json!({"signalMode":"late"}),400),
+            ("algorithmParams",json!({"atrPeriod":0}),400),
+            ("algorithmSearch",json!({"signalMode":["invalid"]}),400),
+            ("algorithmSearch",json!({"timeframes":[["1m","1m"]]}),400),
+            ("algorithmSearch",json!({"timeframes":["1m"]}),400),
+            ("algorithmSearch",json!({"unknown":[1]}),400),
+            ("analyticsSearch",json!({"timeShiftMinutes":[-1]}),400),
+            ("analyticsSearch",json!({"timeShiftMinutes":[0,1,2]}),429),
+        ] {
+            let mut bad=body.clone(); bad[field]=value;
+            let (actual,error)=post(bad).await;
+            assert_eq!(actual,status,"{field}: {error}");
+        }
+        assert_eq!(sqlx::query_scalar::<_,i64>("select count(*) from optimization_studies").fetch_one(pool).await.unwrap(),0);
+        let (status,record)=post(body.clone()).await;
+        assert_eq!(status,202,"{record}");
+        assert_eq!(record["status"],"queued");
+        assert_eq!(record["spec"]["algorithmParams"]["timeframes"],json!(["2m","1m"]));
+        assert_eq!(record["spec"]["algorithmSearch"],body["algorithmSearch"]);
+        *spec=serde_json::from_value(record["spec"].clone()).unwrap();
+        let (status,repeat)=post(body.clone()).await;
+        assert_eq!(status,202); assert_eq!(repeat["id"],record["id"]);
+        body["algorithmParams"]["timeframes"]=json!(["1m","2m"]);
+        assert_eq!(post(body).await.1["error"],"idempotency_key_conflict");
+        assert_eq!(sqlx::query_scalar::<_,i64>("select count(*) from optimization_studies").fetch_one(pool).await.unwrap(),1);
+        for (id,params) in [
+            (SPIKE_ALGORITHM_ID,json!(SpikeParams::default())),
+            (SPIKE_DROP_ALGORITHM_ID,json!(SpikeDropParams::default())),
+            ("resistance_short",json!(ResistanceShortParams::default())),
+        ] {
+            let mut legacy=json!(spec);
+            legacy["algorithmId"]=json!(id);
+            legacy["algorithmVersion"]=json!(crate::controls::algorithm_version(id).unwrap());
+            legacy["algorithmParams"]=params;
+            legacy["algorithmSearch"]=json!({});
+            legacy["direction"]=json!("short");
+            legacy["fromUnix"]=json!(1790812800_i64);
+            legacy["toUnix"]=json!(1790899200_i64);
+            let response=client.post(&url).header("x-api-key","fixture").json(&legacy).send().await.unwrap();
+            let status=response.status();
+            let queued=response.json::<Value>().await.unwrap();
+            assert_eq!(status.as_u16(),202,"{id}: {queued}");
+            sqlx::query("delete from optimization_studies where id=$1 and status='queued'").bind(queued["id"].as_i64().unwrap()).execute(pool).await.unwrap();
+        }
+        server.abort(); assert!(server.await.unwrap_err().is_cancelled());
+    }
 
     fn acquire_then_play(mode:Acquisition) {
         tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(isolated_pg::isolated(move |pool|async move {
@@ -473,7 +550,11 @@ mod evaluation_tests {
             if matches!(mode,Acquisition::Interrupted|Acquisition::Mismatch) {spec.horizon_minutes=3;}
             let config=crate::config::OptimizationConfig{batch_size:2,max_snapshot_bytes:8<<20,..Default::default()};
             let fallback=crate::config::OptimizationConfig{max_snapshot_bytes:1,..Default::default()};
-            db::create(&pool,"admin","triangles",&json!(spec),&json!({}),None,&config.manual).await.unwrap();
+            if matches!(mode,Acquisition::Http) {
+                http_admit(&pool,&config,&mut spec).await;
+            } else {
+                db::create(&pool,"admin","triangles",&json!(spec),&json!({}),None,&config.manual).await.unwrap();
+            }
             let job=db::claim(&pool,Some(&json!(config))).await.unwrap().unwrap();
             let id=job.study.id;
             let rev=job.study.manual_control.as_ref().unwrap().revision;

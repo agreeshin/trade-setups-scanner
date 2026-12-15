@@ -426,6 +426,10 @@ fn validate_search_fields(
             validate_field(key, value, &builtin[key])?;
         }
     }
+    validate_analytics_domains(spec, total_values)
+}
+
+pub(crate) fn validate_analytics_domains(spec: &StudyRequest, mut total_values: usize) -> Result<(), StudyError> {
     for (key, values) in &spec.analytics_search {
         if values.is_empty() || values.len() > 4096 {
             return Err(invalid("domains require 1..4096 values"));

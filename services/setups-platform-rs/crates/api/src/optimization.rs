@@ -313,11 +313,14 @@ async fn create_study(
         };
         (identity.algorithm_id, normalized, json!(progress))
     } else {
-    let spec: StudyRequest = match serde_json::from_str(&body) {
+    let mut spec: StudyRequest = match serde_json::from_str(&body) {
         Ok(spec) => spec,
         Err(_) => return response(StatusCode::BAD_REQUEST, json!({"error":"invalid_body"})),
     };
-    let Some(current) = version(&spec.algorithm_id) else {
+    // Manual creation only: do not advertise other executable adapters.
+    let triangles = setups_domain::triangles::TRIANGLES_IDENTITY;
+    let exact = spec.algorithm_id == triangles.algorithm_id;
+    let Some(current) = (if exact { Some(triangles.version) } else { version(&spec.algorithm_id) }) else {
         return response(
             StatusCode::BAD_REQUEST,
             json!({"error":"unknown_algorithm"}),
@@ -349,10 +352,14 @@ async fn create_study(
             domain_values,
         );
     }
-    let Some(module) = crate::controls::manual_numeric_module(&spec.algorithm_id) else {
+    let validation = if exact {
+        setups_optimizer::admit_manual_triangles(&mut spec)
+    } else if let Some(module) = crate::controls::manual_numeric_module(&spec.algorithm_id) {
+        module.parameters.validate(&spec)
+    } else {
         return response(StatusCode::BAD_REQUEST, json!({"error":"unsupported_manual_algorithm"}));
     };
-    if let Err(error) = module.parameters.validate(&spec) {
+    if let Err(error) = validation {
         return response(
             StatusCode::BAD_REQUEST,
             json!({"error":"invalid_request","message":error.to_string()}),
