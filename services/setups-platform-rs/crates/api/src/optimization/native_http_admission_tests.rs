@@ -144,6 +144,77 @@ pub(super) async fn isolated_pool(database: &str) -> PgPool {
 }
 
 #[tokio::test]
+#[ignore = "requires fresh triangle_catalog_test on native-http-admission Unix socket"]
+async fn triangle_catalog_pg_manual_and_drafts() {
+    const GET: reqwest::Method = reqwest::Method::GET;
+    const PUT: reqwest::Method = reqwest::Method::PUT;
+    use setups_domain::triangles::{TrianglesParams, triangles_fields};
+    let pool = isolated_pool("triangle_catalog_test").await;
+    let app = router(pool.clone(), Arc::new(AtomicBool::new(false)), Default::default());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let result = std::panic::AssertUnwindSafe(async {
+        let client = reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(5)).build().unwrap();
+        let send = |method, path: &str, body: Value, status: StatusCode| {
+            let request = client.request(method, format!("{base}{path}")).header("x-api-key", KEY);
+            async move {
+                let response = request.json(&body).send().await.unwrap();
+                let actual = response.status();
+                let data = response.json::<Value>().await.unwrap();
+                assert_eq!(actual, status, "{data}");
+                data
+            }
+        };
+        let manual = "/v1/algorithms?scope=manual";
+        let draft = "/v1/optimization-drafts/triangles";
+        for path in [manual, draft] {
+            assert_eq!(client.get(format!("{base}{path}")).send().await.unwrap().status(), StatusCode::UNAUTHORIZED);
+        }
+        let default = send(GET, "/v1/algorithms", Value::Null, StatusCode::OK).await;
+        let rows = default["algorithms"].as_array().unwrap();
+        assert_eq!(rows.iter().map(|r| r["id"].as_str().unwrap()).collect::<Vec<_>>(), [SPIKE_ALGORITHM_ID, SPIKE_DROP_ALGORITHM_ID, RESISTANCE_SHORT_ALGORITHM_ID]);
+        let catalog = send(GET, manual, Value::Null, StatusCode::OK).await;
+        let (triangle, previous) = catalog["algorithms"].as_array().unwrap().split_last().unwrap();
+        assert_eq!(previous, rows.as_slice());
+        assert_eq!(triangle["id"], "triangles");
+        assert_eq!(triangle["version"], "1");
+        assert_eq!(triangle["manualOnly"], true);
+        assert_eq!(triangle["enabled"], false);
+        assert_eq!(triangle["liveSupport"], json!({"fixed":false,"adaptive":false}));
+        assert_eq!(triangle["studyDirections"], json!(["short","long"]));
+        assert_eq!(triangle["params"], json!(TrianglesParams::default()));
+        assert_eq!(triangle["fields"], triangles_fields());
+        assert!(send(GET, draft, Value::Null, StatusCode::OK).await["value"].is_null());
+        let value = json!({"version":1,"shared":{"algorithmDomains":{
+            "timeframes":{"baseline":r#"["1h","15m"]"#,"search":true,"values":r#"[["15m","1h"],["1h","15m"]]"#},
+            "signalMode":{"baseline":"retest","search":true,"values":"recognition, breakout, retest"}
+        }}});
+        for method in [PUT, GET] {
+            let saved = send(method, draft, json!({"value":value}), StatusCode::OK).await;
+            assert_eq!(saved, json!({"algorithmId":"triangles","value":value}));
+        }
+        for method in [GET, PUT] {
+            assert_eq!(send(method, "/v1/optimization-drafts/unknown", json!({"value":{}}), StatusCode::BAD_REQUEST).await["error"], "unknown_algorithm");
+        }
+        for row in rows {
+            let path = format!("/v1/optimization-drafts/{}", row["id"].as_str().unwrap());
+            assert!(send(GET, &path, Value::Null, StatusCode::OK).await["value"].is_null());
+        }
+        send(PUT, "/v1/algorithms/triangles", json!({"enabled":false}), StatusCode::NOT_FOUND).await;
+        send(GET, "/v1/continuous-studies/triangles", Value::Null, StatusCode::BAD_REQUEST).await;
+        send(GET, "/v1/adaptive-profiles?algorithmId=triangles", Value::Null, StatusCode::BAD_REQUEST).await;
+        assert!(crate::controls::replay_adapter("triangles").is_none());
+        assert!(crate::controls::actual_refresh_supported("triangles").is_none());
+        assert_eq!(send(GET, "/v1/algorithms", Value::Null, StatusCode::OK).await, default);
+    }).catch_unwind().await;
+    server.abort();
+    let _ = server.await;
+    pool.close().await;
+    if let Err(error) = result { std::panic::resume_unwind(error); }
+}
+
+#[tokio::test]
 #[ignore = "requires isolated Unix-socket TEST_DATABASE_URL and loopback HTTP"]
 async fn manual_registry_http_queue_and_history_roundtrip() {
     let pool = isolated_pool("manual_registry_test").await;

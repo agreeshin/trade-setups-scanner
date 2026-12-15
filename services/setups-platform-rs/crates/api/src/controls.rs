@@ -21,6 +21,7 @@ use setups_domain::resistance::{
     RESISTANCE_SHORT_ALGORITHM_ID, resistance_short_fields,
 };
 use setups_optimizer::ManualNumericModule;
+use setups_domain::triangles::TRIANGLES_IDENTITY;
 use setups_mdclient::MarketDataClient;
 use sqlx::postgres::PgPool;
 use std::collections::{HashMap, HashSet};
@@ -153,6 +154,10 @@ fn algorithm_registration(id: &str) -> Option<&'static AlgorithmRegistration> {
 
 pub(crate) fn algorithm_version(id: &str) -> Option<&'static str> {
     algorithm_registration(id).map(|registration| registration.identity.version)
+}
+
+pub(crate) fn manual_algorithm_version(id: &str) -> Option<&'static str> {
+    if id == TRIANGLES_IDENTITY.algorithm_id { Some(TRIANGLES_IDENTITY.version) } else { algorithm_version(id) }
 }
 
 pub(crate) fn replay_adapter(id: &str) -> Option<(AlgorithmIdentity, crate::replay::ReplayAdapter)> {
@@ -323,9 +328,17 @@ fn catalog_live_support(id: &str) -> Value {
     })
 }
 
-async fn list_algorithms(State(state): State<Arc<ControlsState>>, headers: HeaderMap) -> Response {
+#[derive(serde::Deserialize)]
+struct CatalogQuery { scope: Option<String> }
+
+async fn list_algorithms(State(state): State<Arc<ControlsState>>, headers: HeaderMap,
+    query: Result<axum::extract::Query<CatalogQuery>, axum::extract::rejection::QueryRejection>) -> Response {
     if let Err(response) = guard(&state, &headers, false) {
         return response;
+    }
+    let Ok(axum::extract::Query(query)) = query else { return error_response(StatusCode::BAD_REQUEST, "invalid_query"); };
+    if !matches!(query.scope.as_deref(), None | Some("manual")) {
+        return error_response(StatusCode::BAD_REQUEST, "invalid_query");
     }
     let mut algorithms: Vec<Value> = Vec::new();
     for id in algorithm_ids() {
@@ -337,6 +350,19 @@ async fn list_algorithms(State(state): State<Arc<ControlsState>>, headers: Heade
             Ok(None) => {}
             Err(_) => return internal_error(),
         }
+    }
+    if query.scope.is_some() {
+        let id = TRIANGLES_IDENTITY.algorithm_id;
+        let Some(schema) = manual_algorithm_version(id).and_then(|v| parameter_metadata::algorithm_description(id, v)) else {
+            return internal_error();
+        };
+        let name = "Треугольники и вымпелы";
+        algorithms.push(json!({
+            "id": id, "version": schema.identity.version, "name": name, "externalName": name,
+            "description": "Поиск треугольников и вымпелов при распознавании, пробое или ретесте.",
+            "studyDirections": BOTH_STUDY_DIRECTIONS, "params": schema.defaults(), "fields": (schema.fields)(),
+            "manualOnly": true, "enabled": false, "liveSupport": catalog_live_support(id),
+        }));
     }
     Json(json!({ "algorithms": algorithms })).into_response()
 }

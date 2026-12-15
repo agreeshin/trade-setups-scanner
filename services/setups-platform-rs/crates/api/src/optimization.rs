@@ -6,7 +6,7 @@ pub mod manual_resistance_request;
 
 use crate::{
     auth::SessionAuth, config::OptimizationConfig,
-    controls::{ManualStudyFormat, algorithm_version as version, manual_study_format, optimization_descriptors},
+    controls::{ManualStudyFormat, algorithm_version as version, manual_algorithm_version, manual_study_format, optimization_descriptors},
     replay::guard_auth,
 };
 use axum::{
@@ -188,7 +188,7 @@ async fn get_draft(
     if let Err(error) = guard_auth(&state.auth, &headers, false) {
         return error;
     }
-    if version(&algorithm).is_none() {
+    if manual_algorithm_version(&algorithm).is_none() {
         return response(
             StatusCode::BAD_REQUEST,
             json!({"error":"unknown_algorithm"}),
@@ -213,7 +213,7 @@ async fn put_draft(
     if let Err(error) = guard_auth(&state.auth, &headers, true) {
         return error;
     }
-    if version(&algorithm).is_none() {
+    if manual_algorithm_version(&algorithm).is_none() {
         return response(
             StatusCode::BAD_REQUEST,
             json!({"error":"unknown_algorithm"}),
@@ -318,9 +318,8 @@ async fn create_study(
         Err(_) => return response(StatusCode::BAD_REQUEST, json!({"error":"invalid_body"})),
     };
     // Manual creation only: do not advertise other executable adapters.
-    let triangles = setups_domain::triangles::TRIANGLES_IDENTITY;
-    let exact = spec.algorithm_id == triangles.algorithm_id;
-    let Some(current) = (if exact { Some(triangles.version) } else { version(&spec.algorithm_id) }) else {
+    let exact = spec.algorithm_id == setups_domain::triangles::TRIANGLES_IDENTITY.algorithm_id;
+    let Some(current) = manual_algorithm_version(&spec.algorithm_id) else {
         return response(
             StatusCode::BAD_REQUEST,
             json!({"error":"unknown_algorithm"}),
