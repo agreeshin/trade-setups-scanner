@@ -557,25 +557,66 @@ mod evaluation_tests {
     #[tokio::test]
     #[ignore = "requires fresh triangle_runtime_test on native-http-admission Unix socket"]
     async fn triangle_runtime_pg_http_auto_runtime() {
+        run_triangle_http(false).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires fresh triangle_browser_test on native-http-admission Unix socket and Chromium"]
+    async fn triangle_browser_pg_http_manual() {
+        run_triangle_http(true).await;
+    }
+
+    async fn run_triangle_http(browser: bool) {
         use crate::optimization::{OptimizationState, native_http_admission_tests::isolated_pool, optimization_router, start_optimization_runtime};
         use futures::FutureExt;
         use serde_json::Value;
         use std::{sync::Arc, time::Duration};
         use tokio::time::timeout;
-        let pool=isolated_pool("triangle_runtime_test").await;
+        let pool=isolated_pool(if browser { "triangle_browser_test" } else { "triangle_runtime_test" }).await;
         let config=crate::config::OptimizationConfig{batch_size:2,max_snapshot_bytes:8<<20,..Default::default()};
-        let (market_url,market)=mock_market(None).await;
+        let (market_url,market)=mock_market(None, browser).await;
         let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url=format!("http://{}/v1/optimization-studies",listener.local_addr().unwrap());
+        let base=format!("http://{}",listener.local_addr().unwrap());
+        let url=format!("{base}/v1/optimization-studies");
         let bound=Duration::from_secs(10);
-        let runtime=timeout(bound,start_optimization_runtime(pool.clone(),market_url,"fixture".into(),config.clone())).await.unwrap().unwrap();
-        let app=optimization_router(Arc::new(OptimizationState {
-            pool:pool.clone(), auth:Arc::new(crate::auth::SessionAuth::new(&["fixture".into()])), config,
+        let runtime=timeout(bound,start_optimization_runtime(pool.clone(),market_url.clone(),"fixture".into(),config.clone())).await.unwrap().unwrap();
+        let auth=Arc::new(crate::auth::SessionAuth::new(&["fixture".into()]));
+        let mut app=optimization_router(Arc::new(OptimizationState {
+            pool:pool.clone(), auth:auth.clone(), config,
             notify:runtime.notify.clone(),available:runtime.available.clone(),
         }));
+        if browser {
+            app=app.merge(crate::controls::controls_router(Arc::new(crate::controls::ControlsState {
+                pool:pool.clone(), auth, market_url, market_key:"fixture".into(),
+            })));
+        }
         let server=tokio::spawn(async move {axum::serve(listener,app).await.unwrap()});
-        let outcome=std::panic::AssertUnwindSafe(timeout(bound,async {
+        let deadline=if browser { Duration::from_secs(120) } else { bound };
+        let outcome=std::panic::AssertUnwindSafe(timeout(deadline,async {
             assert!(setups_db::optimization::runtime_owned(&pool).await.unwrap());
+            let id = if browser {
+                let mut child = tokio::process::Command::new("node")
+                    .current_dir(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../apps/web"))
+                    .args(["test/triangle-browser.mjs", &base])
+                    .env_remove("TEST_DATABASE_URL")
+                    .kill_on_drop(true).spawn().expect("spawn triangle-browser.mjs");
+                let status = match timeout(Duration::from_secs(110), child.wait()).await {
+                    Ok(status) => status.unwrap(),
+                    Err(_) => {
+                        child.kill().await.unwrap();
+                        panic!("triangle-browser.mjs timed out");
+                    }
+                };
+                assert!(status.success(), "triangle-browser.mjs: {status}");
+                let id = sqlx::query_scalar::<_,i64>("select id from optimization_studies").fetch_one(&pool).await.unwrap();
+                let study = setups_db::optimization::get(&pool,id).await.unwrap().unwrap();
+                assert_eq!(study.spec["algorithmId"], "triangles");
+                assert_eq!(study.status, "completed", "{:?}", study.error);
+                let result = study.result.unwrap();
+                assert!(result["best"].is_object());
+                assert_eq!(result["progress"]["evaluatedCandidates"], 2);
+                id
+            } else {
             let mut body=json!(fixture().1);
             body["maxTrials"]=json!(2);
             body["analyticsSearch"]=json!({"timeShiftMinutes":[0,1]});
@@ -599,6 +640,8 @@ mod evaluation_tests {
                     _=>panic!("unexpected status: {}, {}",detail["status"],detail["error"]),
                 }
             }
+            id
+            };
             assert!(setups_db::study_display::original_observed(&pool,"admin",id,None,"UTC").await.unwrap().is_some());
             assert_eq!(sqlx::query_scalar::<_,i64>("select count(*) from optimization_studies").fetch_one(&pool).await.unwrap(),1);
         })).catch_unwind().await;
@@ -616,12 +659,16 @@ mod evaluation_tests {
         outcome.unwrap_or_else(|e|std::panic::resume_unwind(e)).expect("automatic triangle execution timed out");
     }
 
-    async fn mock_market(pause:Option<(sqlx::PgPool,i64,i64,std::sync::Arc<std::sync::atomic::AtomicBool>)>) -> (String,tokio::task::JoinHandle<()>) {
+    async fn mock_market(pause:Option<(sqlx::PgPool,i64,i64,std::sync::Arc<std::sync::atomic::AtomicBool>)>, bybit: bool) -> (String,tokio::task::JoinHandle<()>) {
         use axum::{Json,Router,extract::Query,routing::{get,post}};
         use setups_db::optimization::manual as db;
         use serde_json::Value;
         let app=Router::new()
-            .route("/v1/instruments",get(||async {Json(catalog())}))
+            .route("/v1/instruments",get(move ||async move {
+                let mut data = catalog();
+                if bybit { data.instruments[0].exchange = "bybit".into(); }
+                Json(data)
+            }))
             .route("/v1/candles/tail-batch",post(|Json(body):Json<Value>|async move {
                 let guard=&body["readGuards"][0];
                 assert_eq!(guard["toUnix"],900);
@@ -678,7 +725,7 @@ mod evaluation_tests {
             assert!(db::artifact(&pool,&job,&config.manual).await.unwrap().is_none());
             let interrupted=matches!(mode,Acquisition::Interrupted|Acquisition::Mismatch);
             let first_read=std::sync::Arc::new(std::sync::atomic::AtomicBool::new(interrupted));
-            let (url,server)=mock_market(Some((pool.clone(),id,rev,first_read.clone()))).await;
+            let (url,server)=mock_market(Some((pool.clone(),id,rev,first_read.clone())),false).await;
             let stop=CancellationToken::new();
             let available=std::sync::atomic::AtomicBool::new(true);
             let job=if interrupted {
