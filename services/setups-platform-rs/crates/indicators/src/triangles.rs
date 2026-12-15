@@ -267,6 +267,10 @@ struct Run {
 #[derive(Debug, Clone)]
 pub struct TriangleEngine(Run);
 
+#[path = "triangle_stream.rs"]
+mod minute_stream;
+pub use minute_stream::{TriangleMinute, TriangleStream};
+
 #[cfg(test)]
 #[path = "triangle_tests.rs"]
 mod tests;
@@ -760,16 +764,17 @@ impl TriangleEngine {
         close_at: i64,
         bar: Option<TriangleBar>,
     ) -> Result<Vec<Triangle>, Error> {
-        let Run {
-            params: p,
-            streams,
-            last,
-        } = &mut self.0;
-        let i = p
+        let i = self.0.params
             .timeframes
             .iter()
             .position(|v| v == tf)
             .ok_or(Error::InvalidParams)?;
+        self.step_index(i, close_at, bar)
+    }
+
+    fn step_index(&mut self, i: usize, close_at: i64, bar: Option<TriangleBar>) -> Result<Vec<Triangle>, Error> {
+        let Run { params: p, streams, last } = &mut self.0;
+        let tf = &p.timeframes[i];
         if close_at <= 0 || last.is_some_and(|prev| prev >= (close_at, i)) {
             return Err(Error::InvalidTimestamp);
         }

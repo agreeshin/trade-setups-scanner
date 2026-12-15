@@ -15,6 +15,34 @@ fn identity() -> Identity {
     }
 }
 #[test]
+fn minute_stream_matches_closed_frames_on_every_prefix() {
+    let p = TriangleParams { timeframes: vec!["2m".into(), "1m".into()], ..params() };
+    let mut stream = TriangleStream::new(p.clone(), 0).unwrap();
+    let mut direct = TriangleEngine::new(p).unwrap();
+    let mut detected = false;
+    for i in 0..32 {
+        let b = bar(i, Ascending);
+        let at = i * 60;
+        let minute = TriangleMinute { open: Some(b.open), high: b.high, low: b.low, close: b.close, volume: b.volume };
+        let mut expected = Vec::new();
+        if i % 2 == 1 {
+            let a = bar(i - 1, Ascending);
+            let pair = TriangleBar {
+                open_at: at - 60, open: a.open, high: a.high.max(b.high), low: a.low.min(b.low),
+                close: b.close, volume: Fixed::from_units(a.volume.units() + b.volume.units()).unwrap(),
+            };
+            expected.extend(direct.step("2m", at + 60, (i != 17).then_some(pair)).unwrap());
+        }
+        expected.extend(direct.step("1m", at + 60, (i != 17).then_some(b)).unwrap());
+        let actual = stream.step(at, (i != 17).then_some(minute)).unwrap();
+        assert_eq!(actual, expected);
+        detected |= !actual.is_empty();
+        if i == 17 { assert!(stream.has_gap()); }
+    }
+    assert!(detected);
+}
+
+#[test]
 fn atr_seed_price_jump_smoothing_gap_and_restore() {
     let id = identity();
     let mut atr = AtrWilder::new(id.clone(), 2).unwrap();
