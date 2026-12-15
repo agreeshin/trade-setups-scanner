@@ -388,14 +388,20 @@ fn validate_source(source: &ExpectancySource) -> Result<(i64, f64), ExpectancyEr
 // The manual archive includes the outcome horizon after the last signal.
 // This presentation-only source must never authorize a live forecast.
 fn manual_presentation_tail(source: &ExpectancySource) -> bool {
+    use crate::triangles::DirectionalTrianglesParams;
     let p = &source.provenance;
     let triangles = crate::triangles::TRIANGLES_IDENTITY;
+    let directional = match source.direction {
+        RecommendationDirection::Long => DirectionalTrianglesParams::<true>::IDENTITY,
+        RecommendationDirection::Short => DirectionalTrianglesParams::<false>::IDENTITY,
+    };
     source.forecast.is_none()
         && p.observation_cutoff > p.to_unix
         && source.generation_id.is_none()
         && source.profile_id.is_none()
         && source.derived_snapshot_id.starts_with("current-manual-")
         && ((p.algorithm_id == triangles.algorithm_id && p.algorithm_version == triangles.version)
+            || (p.algorithm_id == directional.algorithm_id && p.algorithm_version == directional.version)
             || crate::parameter_metadata::numeric_parameters(&p.algorithm_id)
                 .is_some_and(|params| params.version == p.algorithm_version))
 }
@@ -984,6 +990,28 @@ mod tests {
         reject(|s| s.generation_id = Some("generation".into()));
         reject(|s| s.profile_id = Some("profile".into()));
         reject(|s| s.derived_snapshot_id = "other".into());
+        use RecommendationDirection::{Long, Short};
+        for (id, side, opposite) in [("triangles_bullish", Long, Short), ("triangles_bearish", Short, Long)] {
+            let mut directed = input.clone();
+            directed.source.provenance.algorithm_id = id.into();
+            directed.source.direction = side;
+            let artifact = build_expectancy_artifact(directed.clone()).unwrap();
+            artifact.validate().unwrap();
+            assert_eq!(artifact.forecast_at_raw_signal(directed.source.provenance.observation_cutoff), Err(ExpectancyError::InvalidSource));
+            let mut wrong = directed.clone();
+            wrong.source.direction = opposite;
+            assert_eq!(build_expectancy_artifact(wrong), Err(ExpectancyError::InvalidSource));
+            for change in [
+                (|s: &mut ExpectancySource| s.provenance.algorithm_version = "2".into()) as fn(&mut ExpectancySource),
+                |s| s.generation_id = Some("generation".into()),
+                |s| s.profile_id = Some("profile".into()),
+                |s| s.derived_snapshot_id = "other".into(),
+            ] {
+                let mut wrong = directed.clone();
+                change(&mut wrong.source);
+                assert_eq!(build_expectancy_artifact(wrong), Err(ExpectancyError::InvalidSource));
+            }
+        }
     }
 
     #[test]

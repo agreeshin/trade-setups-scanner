@@ -147,6 +147,8 @@ pub(super) async fn isolated_pool(database: &str) -> PgPool {
 #[ignore = "requires fresh triangle_original_test on native-http-admission Unix socket"]
 async fn triangle_original_pg_http_read_only() {
     use crate::study_actual::model;
+    use setups_db::study_display::{ManualArchive, OriginalMinute};
+    use sha2::{Digest, Sha256};
     use setups_domain::triangles::{DirectionalTrianglesParams, TrianglesParams};
     let pool = isolated_pool("triangle_original_test").await;
     let app = router(pool.clone(), Arc::new(AtomicBool::new(false)), Default::default());
@@ -155,14 +157,20 @@ async fn triangle_original_pg_http_read_only() {
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let client = reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(5)).build().unwrap();
     let result = std::panic::AssertUnwindSafe(async {
-        for (algorithm,side,params,score) in [
-            ("triangles_bullish","long",json!(DirectionalTrianglesParams::<true>::default()),1.0),
-            ("triangles_bearish","short",json!(DirectionalTrianglesParams::<false>::default()),-1.0),
-            ("triangles","short",json!(TrianglesParams::default()),1.0),
+        let mut hashes = std::collections::BTreeSet::new();
+        for (algorithm,side,params,tp,sl,wins,losses,score,tail) in [
+            ("triangles_bullish","long",json!(DirectionalTrianglesParams::<true>::default()),4.,4.,2,0,1.0,60),
+            ("triangles_bearish","short",json!(DirectionalTrianglesParams::<false>::default()),6.,3.,0,1,-1.0,120),
+            ("triangles","short",json!(TrianglesParams::default()),3.,3.,1,1,0.0,180),
         ] {
+            let hash = format!("{:x}",Sha256::digest(algorithm.as_bytes()));
+            let closed = wins + losses;
             for case in ["valid","row","version","direction","missing","foreign"] {
                 if algorithm == "triangles" && case != "valid" { continue; }
                 let mut spec = request();
+                spec["tpLevels"] = json!([tp]);
+                spec["slLevels"] = json!([sl]);
+                let cutoff = spec["toUnix"].as_i64().unwrap() + tail;
                 spec["algorithmId"] = json!(algorithm);
                 spec["algorithmVersion"] = json!(if case == "version" { "2" } else { "1" });
                 spec["algorithmParams"] = params.clone();
@@ -173,12 +181,20 @@ async fn triangle_original_pg_http_read_only() {
                 if case == "foreign" { winner[if side == "long" { "bearishAscending" } else { "bullishAscending" }] = json!(true); }
                 let best = json!({"score":score,"partial":false,"params":winner,"trialIndex":0,"conclusions":[],
                     "analytics":{"clusterEnabled":false,"timeShiftMinutes":0,"horizonMinutes":60},
-                    "matrix":[{"tpPct":4,"slPct":4,"riskExpectancy":score,"closedCount":1,
-                        "tpCount":usize::from(score>0.),"slCount":usize::from(score<0.),"unclosedCount":0,"noDataCount":0,"priceChangeFilteredCount":0}],
-                    "provenance":{"optimizerVersion":"fixture","seed":42,"snapshotHash":"fixture","capturedAt":"2026-10-02T00:00:00Z"},
-                    "support":{"score":score,"setupCount":1,"selectedSetupCount":1,"evaluatedMinutes":1440,"warmupMinutes":0}});
-                let id:i64 = sqlx::query_scalar("insert into optimization_studies (algorithm_id,status,spec,progress,result,execution_started_at) values ($1,'completed',$2,'{}',$3,now()) returning id")
-                    .bind(if case == "row" { "triangles" } else { algorithm }).bind(&spec).bind(json!({"best":best})).fetch_one(&pool).await.unwrap();
+                    "matrix":[{"tpPct":tp,"slPct":sl,"riskExpectancy":score,"closedCount":closed,
+                        "tpCount":wins,"slCount":losses,"unclosedCount":0,"noDataCount":0,"priceChangeFilteredCount":0}],
+                    "provenance":{"optimizerVersion":"fixture","seed":42,"snapshotHash":hash,"capturedAt":"2026-10-02T01:00:00Z"},
+                    "support":{"score":score,"setupCount":closed,"selectedSetupCount":closed,"evaluatedMinutes":1440,"warmupMinutes":0}});
+                let id:i64 = sqlx::query_scalar("insert into optimization_studies (algorithm_id,status,spec,progress,execution_started_at,manual_execution_reserved) values ($1,'running',$2,'{}',now(),true) returning id")
+                    .bind(if case == "row" { "triangles" } else { algorithm }).bind(&spec).fetch_one(&pool).await.unwrap();
+                let archive = (case == "valid").then(|| ManualArchive {
+                    observation_cutoff:cutoff, tp_pct:tp, sl_pct:sl, kernel:"original-manual-close-1".into(), model_daily:None,
+                    minutes:(0..closed).map(|i| OriginalMinute {
+                        signal_close_unix:spec["fromUnix"].as_i64().unwrap()+60*(i+1), closed_count:1,
+                        tp_count:u64::from(i<wins), sl_count:u64::from(i>=wins), sum_r:if i<wins {tp/sl} else {-1.},
+                    }).collect(),
+                });
+                db::finish_with_original_archive(&pool,id,"completed",&json!({}),Some(&json!({"best":best})),None,&json!([]),archive.as_ref()).await.unwrap();
                 let data:Value = client.get(format!("{base}/{id}/actual?timeZone=UTC")).header("x-api-key",KEY)
                     .send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
                 assert_eq!(data["eligibility"]["eligible"],false);
@@ -189,6 +205,40 @@ async fn triangle_original_pg_http_read_only() {
                     assert_eq!(json!(source.direction),side);
                     assert_eq!(data["originalReport"]["originalEndpoint"]["decisionR"]["value"],score,"{data}");
                     assert_eq!(data["originalReport"]["researchPeriodEndUnix"],spec["toUnix"]);
+                    let days = data["originalReport"]["display"]["daily"].as_array().unwrap();
+                    assert_eq!(days.len(),1);
+                    assert_eq!(days[0]["meanR"],score);
+                    assert_eq!(days[0]["sumR"],score*closed as f64);
+                    crate::study_presentation::initialize_study(&pool,"admin",id,&source.source_identity).await.unwrap();
+                    let detail:Value = client.get(format!("{base}/{id}")).header("x-api-key",KEY).send().await.unwrap()
+                        .error_for_status().unwrap().json().await.unwrap();
+                    let presentation = &detail["currentPresentation"];
+                    assert_eq!(presentation["status"],"available","{algorithm}: {presentation}");
+                    let snapshot = &presentation["snapshot"];
+                    assert_eq!(snapshot["source"],"initial");
+                    assert_eq!(snapshot["revision"],1);
+                    assert_eq!(snapshot["studyId"],id);
+                    assert_eq!(snapshot["originalSnapshotHash"],hash);
+                    assert_eq!(snapshot["observationCutoff"],cutoff);
+                    assert!(snapshot["objective"]["forecast"].is_null());
+                    assert_eq!(snapshot["tpPct"],tp);
+                    assert_eq!(snapshot["slPct"],sl);
+                    for (key,n) in [("closedCount",closed),("tpCount",wins),("slCount",losses)] {
+                        assert_eq!(days[0][key],n);
+                        assert_eq!(snapshot[key],n);
+                    }
+                    for key in ["meanR","decisionR","selectedObjectiveR"] { assert_eq!(snapshot[key],score); }
+                    let response = client.get(format!("{base}/{id}/presentation.png?revision=1")).header("x-api-key",KEY)
+                        .send().await.unwrap().error_for_status().unwrap();
+                    assert_eq!(response.headers()["content-type"],"image/png");
+                    let png = response.bytes().await.unwrap();
+                    assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+                    assert_eq!(&png[16..24], &[0,0,3,132,0,0,1,64]);
+                    assert!(png.ends_with(b"IEND\xaeB`\x82"));
+                    let digest = format!("{:x}",Sha256::digest(&png));
+                    assert_eq!(snapshot["pngSha256"],digest);
+                    eprintln!("{algorithm} cutoff={cutoff} png={} sha256={digest}",png.len());
+                    assert!(hashes.insert(digest));
                 } else {
                     assert!(data["originalReport"].is_null());
                     assert_eq!(data["originalReportUnavailableReason"],if matches!(case,"missing"|"foreign") {
