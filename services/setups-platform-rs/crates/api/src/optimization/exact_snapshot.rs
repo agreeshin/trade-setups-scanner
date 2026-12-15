@@ -10,7 +10,7 @@ mod codec;
 
 /// A guarded prefix for one resolved instrument. Only real minutes are retained.
 pub(crate) struct ExactSnapshot {
-    captured_at: String,
+    pub(crate) captured_at: String,
     pub instrument_id: i64,
     pub canonical_start: i64,
     pub cutoff: i64,
@@ -591,7 +591,7 @@ pub(crate) async fn acquire_instruments(
     Ok((snapshots,catalog))
 }
 
-fn catalog_id(catalog: &InstrumentsResponse, instrument: &setups_optimizer::StudyInstrument) -> Result<i64, JobError> {
+pub(crate) fn catalog_id(catalog: &InstrumentsResponse, instrument: &setups_optimizer::StudyInstrument) -> Result<i64, JobError> {
     let mut matches=catalog.instruments.iter().filter(|row| row.exchange==instrument.exchange
         && row.category==instrument.category && row.symbol==instrument.symbol);
     let row=matches.next().ok_or_else(|| JobError::new("instrument_not_found","Missing triangle instrument"))?;
@@ -2816,6 +2816,75 @@ mod evaluation_tests {
                         }
                         eprintln!("{algorithm} cutoff={cutoff} replay={closes:?} actual={} excluded={}",actual.raw_count,actual.excluded);
                     }
+                    let mut both=(*source).clone();
+                    both.instruments=mixed_market().1.instruments;
+                    let both=Arc::new(both);
+                    let budget=crate::resources::ComputeBudget::process();
+                    for cutoff in [720,900,48660,48720,48840] {
+                        let result=both.directional_result(cutoff,&market_url,"fixture",&cancel).await.unwrap();
+                        budget.assert_compute_released();
+                        let selected=cutoff>=48720;
+                        let closed=cutoff==48840;
+                        let totals=&result["totals"];
+                        assert_eq!(totals["total"],u64::from(selected));
+                        assert_eq!(totals["closed"],u64::from(closed));
+                        assert_eq!(totals["noData"],u64::from(selected&&!closed));
+                        assert_eq!(totals["meanR"],if !closed {Value::Null} else if side=="long" {json!(1.8)} else {json!(-1.0)});
+                        assert_eq!(result["lastSetupAt"],if selected {json!("1970-01-01T13:32:00Z")} else {Value::Null});
+                        assert_eq!(result["daily"].as_array().unwrap().len(),usize::from(selected));
+                        if selected {
+                            assert_eq!(result["daily"][0]["dayUnix"],0);
+                            assert_eq!(result["daily"][0]["meanR"],totals["meanR"]);
+                        }
+                        let expected=(cutoff-720)/60;
+                        let present=match cutoff {720=>0,900=>3,48660=>31,48720=>32,_=>34};
+                        let coverage=&result["coverage"];
+                        assert_eq!(coverage["instrumentsRead"],2);
+                        assert_eq!(coverage["instrumentsExpected"],2);
+                        assert_eq!(coverage["expectedMinutes"],2*expected);
+                        assert_eq!(coverage["presentMinutes"],2*present);
+                        assert_eq!(coverage["missingMinutes"],2*(expected-present));
+                        assert_eq!(coverage["status"],if cutoff==720 {"empty"} else if cutoff==900 {"complete"} else {"partial"});
+                        let proof=&result["provenance"];
+                        assert_eq!(proof["artifactSetupCount"],totals["total"]);
+                        assert_eq!(proof["rawDetectedCount"],totals["rawDetectedCount"]);
+                        assert_eq!(proof["clusterExcludedCount"],totals["clusterExcludedCount"]);
+                        let manifest=proof["manifest"].as_array().unwrap();
+                        assert_eq!(manifest.len(),2);
+                        for (i,item) in manifest.iter().enumerate() {
+                            assert_eq!(item["instrumentId"],42+i);
+                            assert_eq!(item["observedThroughUnix"],cutoff);
+                            assert_eq!(item["quality"]["evaluatedMinutes"],present);
+                            assert_eq!(item["quality"]["unassessedMinutes"],0);
+                            assert_eq!(item["inputSha256"].as_str().unwrap().len(),64);
+                            assert_eq!(item["artifactSetupCount"],u64::from(selected && item["symbol"]==symbol));
+                        }
+                        eprintln!("{algorithm} study cutoff={cutoff} coverage={coverage} totals={totals}");
+                    }
+                    let mut incomplete=(*both).clone();
+                    incomplete.instruments[1].symbol="MISSING".into();
+                    assert_eq!(Arc::new(incomplete).directional_result(48840,&market_url,"fixture",&cancel).await.unwrap_err(),"instrument_not_found");
+                    budget.assert_compute_released();
+                    // Interrupt the second acquisition. Only its pending reservation may remain.
+                    let (tx,mut rx)=tokio::sync::mpsc::channel(1);
+                    let (gated,server)=mock_market(None,false,Some(tx)).await;
+                    let stop=CancellationToken::new();
+                    let run=both.directional_result(48840,&gated,"fixture",&stop);
+                    let interrupt=async {
+                        let first=rx.recv().await.unwrap();
+                        let bytes=budget.io_reservation();
+                        assert!(bytes>0);
+                        first.send(()).unwrap();
+                        let second=rx.recv().await.unwrap();
+                        assert_eq!(budget.io_reservation(),bytes);
+                        stop.cancel();
+                        let _=second.send(());
+                    };
+                    let (failed,())=timeout(bound,async {tokio::join!(run,interrupt)}).await.unwrap();
+                    server.abort();
+                    let _=server.await;
+                    assert_eq!(failed.unwrap_err(),"study_actual_cancelled");
+                    budget.assert_compute_released();
                     // With no selection context the one-minute window still needs the entire detector prefix.
                     let mut edge=(*source).clone();
                     edge.research_period_end_unix=Some(12720);

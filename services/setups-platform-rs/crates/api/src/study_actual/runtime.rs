@@ -65,6 +65,8 @@ impl ActualEvent {
 }
 
 pub(crate) struct DirectionalSetups {
+    fingerprint: String,
+    quality: setups_worker::ReplayQualityTracker,
     source: Arc<Source>,
     index: usize,
     pub snapshot: ExactSnapshot,
@@ -111,14 +113,35 @@ impl Source {
         let _guard = token.clone().drop_guard();
         tokio::task::spawn_blocking(move || {
             let _cpu = cpu;
+            let mut tracker = setups_worker::ReplayQualityTracker::new(first, cutoff,
+                ((first - snapshot.canonical_start).max(0) / 60) as u64);
             let events = snapshot.replay_setups(params, from..cutoff, 50_000, MAX_INSTRUMENT_OUTPUT,
-                || token.is_cancelled(), |_, _| {}).map_err(|_| "study_actual_replay_failed")?
+                || token.is_cancelled(), |at, present| {
+                    if at < first { return; }
+                    if present { tracker.observe_status(at, setups_domain::PushStatus::Evaluated, None, None); }
+                    else { tracker.observe_missing(at); }
+                    // This report needs counts, not a retained interval history.
+                    if at.rem_euclid(60 * 1024) == 0 { drop(tracker.drain()); }
+                }).map_err(|_| "study_actual_replay_failed")?
                 .ok_or("study_actual_cancelled")?;
+            tracker.finish();
+            drop(tracker.drain());
+            let mut hash = Sha256::new();
+            hash.update(b"triangle-exact-ohlcv-v1");
+            for v in [snapshot.instrument_id, snapshot.canonical_start, cutoff] { hash.update(v.to_le_bytes()); }
+            for chunk in snapshot.retained_rows().chunks(1024) {
+                if token.is_cancelled() { return Err("study_actual_cancelled"); }
+                for (at, row) in chunk {
+                    hash.update(at.to_le_bytes());
+                    for v in [row.open, row.high, row.low, row.close, row.volume] { hash.update(v.units().to_le_bytes()); }
+                }
+            }
+            let fingerprint = format!("{:x}", hash.finalize());
             let events = events.into_iter().map(ActualEvent::Module).collect();
             let (selected, events, raw_count, excluded) = select_events(&self, index, events, cutoff)?;
             let outcomes = directional_outcomes(&self, &selected, snapshot.retained_rows(), snapshot.cutoff, &token)?;
             if token.is_cancelled() { return Err("study_actual_cancelled"); }
-            Ok(Some(DirectionalSetups { source: self, index, snapshot, events, outcomes, raw_count, excluded, _memory: memory }))
+            Ok(Some(DirectionalSetups { source: self, index, snapshot, events, outcomes, raw_count, excluded, fingerprint, quality: tracker, _memory: memory }))
         }).await.map_err(|_| "study_actual_replay_failed")?
     }
 }
@@ -1082,6 +1105,7 @@ impl Aggregate {
 }
 
 pub(crate) struct DirectionalAggregate {
+    last_setup: Option<i64>,
     source: Arc<Source>,
     cutoff: i64,
     seen: BTreeSet<usize>,
@@ -1093,9 +1117,82 @@ pub(crate) struct DirectionalAggregate {
 
 impl Source {
     pub(crate) fn directional_aggregate(self: &Arc<Self>, cutoff: i64) -> DirectionalAggregate {
-        DirectionalAggregate { source: self.clone(), cutoff, seen: BTreeSet::new(), raw: 0, excluded: 0,
+        DirectionalAggregate { source: self.clone(), cutoff, seen: BTreeSet::new(), raw: 0, excluded: 0, last_setup: None,
             period: Aggregate::default(), days: BTreeMap::new() }
     }
+
+    pub(crate) async fn directional_result(
+        self: &Arc<Self>, cutoff: i64, url: &str, key: &str, cancel: &CancellationToken,
+    ) -> Result<Value, &'static str> {
+        if self.instruments.is_empty() { return Err("study_actual_instrument_unavailable"); }
+        let first = first_signal_open(self.replay_start()?);
+        let mut summary = self.directional_aggregate(cutoff);
+        let mut manifest = Vec::new();
+        let mut bytes = 0usize;
+        let mut ids = BTreeSet::new();
+        let mut present = 0u64;
+        let mut empty_catalog = None;
+        for (index, instrument) in self.instruments.iter().enumerate() {
+            if cancel.is_cancelled() { return Err("study_actual_cancelled"); }
+            let batch = self.clone().directional_setups(index, cutoff, url, key, cancel).await?;
+            let (id, mut item) = if let Some(batch) = batch {
+                summary = summary.add(&batch)?;
+                present += batch.quality.quality().evaluated_minutes;
+                let snapshot = &batch.snapshot;
+                (snapshot.instrument_id, json!({"readFromUnix":snapshot.canonical_start,
+                    "capturedAt":snapshot.captured_at,"inputSha256":batch.fingerprint,
+                    "candles":snapshot.retained_rows().len(),"quality":batch.quality.quality(),
+                    "rawDetectedCount":batch.raw_count,"clusterExcludedCount":batch.excluded,
+                    "artifactSetupCount":batch.outcomes.len()}))
+            } else {
+                // No eligible minute: resolve identity once without reading a candle prefix.
+                if empty_catalog.is_none() {
+                    let client = MarketDataClient::new(url, key);
+                    empty_catalog = Some(tokio::select! {
+                        _ = cancel.cancelled() => return Err("study_actual_cancelled"),
+                        catalog = market_request(|| client.instruments(), None) => setups_mdclient::InstrumentsResponse { instruments: catalog? },
+                    });
+                }
+                let id = crate::optimization::snapshot::exact::catalog_id(empty_catalog.as_ref().unwrap(), instrument)
+                    .map_err(|e| e.code)?;
+                summary = summary.add_rows(self, index, 0, 0, std::iter::empty())?;
+                let mut tracker = setups_worker::ReplayQualityTracker::new(cutoff, cutoff, 0);
+                tracker.finish();
+                (id, json!({"readFromUnix":cutoff,"capturedAt":chrono::Utc::now(),"inputSha256":format!("{:x}",Sha256::digest([])),
+                    "candles":0,"quality":tracker.quality(),"rawDetectedCount":0,"clusterExcludedCount":0,"artifactSetupCount":0}))
+            };
+            if !ids.insert(id) { return Err("study_actual_instrument_unavailable"); }
+            item["instrumentId"] = json!(id);
+            item["exchange"] = json!(instrument.exchange);
+            item["category"] = json!(instrument.category);
+            item["symbol"] = json!(instrument.symbol);
+            item["observedThroughUnix"] = json!(cutoff);
+            bytes += serde_json::to_vec(&item).map_err(|_| "study_actual_manifest_invalid")?.len();
+            if bytes > 1024 * 1024 { return Err("study_actual_manifest_budget_exceeded"); }
+            manifest.push(item);
+        }
+        if summary.seen.len() != self.instruments.len() { return Err("study_actual_instrument_unavailable"); }
+        let daily: Vec<_> = summary.daily().map(|(day, mut counts)| {
+            counts["dayUnix"] = json!(day);
+            counts["plotAtUnix"] = json!((day as f64).max(self.start_unix).min(cutoff as f64));
+            counts["closedCount"] = counts["closed"].clone();
+            counts
+        }).collect();
+        let expected = ((cutoff - first).max(0) / 60) as u64 * self.instruments.len() as u64;
+        let last = summary.last_setup.map(|at| chrono::DateTime::from_timestamp(at, 0).ok_or("study_actual_output_invalid")).transpose()?;
+        let result = json!({"totals":summary.totals(),"daily":daily,"lastSetupAt":last,
+            "coverage":coverage(self.instruments.len(), expected, present),
+            "provenance":{"manifest":manifest,"rawDetectedCount":summary.raw,"clusterExcludedCount":summary.excluded,
+                "artifactSetupCount":summary.period.total,"retrospective":true,"pointInTimeMarketSnapshot":false}});
+        if cancel.is_cancelled() { return Err("study_actual_cancelled"); }
+        Ok(result)
+    }
+}
+
+fn coverage(instruments: usize, expected: u64, present: u64) -> Value {
+    json!({"status":if present==0{"empty"}else if present<expected{"partial"}else{"complete"},
+        "instrumentsExpected":instruments,"instrumentsRead":instruments,"expectedMinutes":expected,
+        "presentMinutes":present,"missingMinutes":expected.saturating_sub(present),"pointInTimeMarketSnapshot":false})
 }
 
 impl DirectionalAggregate {
@@ -1119,6 +1216,7 @@ impl DirectionalAggregate {
             let (close, out) = row?;
             if close > self.cutoff || out.observed_through_unix != self.cutoff { return Err("study_actual_output_invalid"); }
             self.period.observe_signal(&mut self.days, close, out)?;
+            self.last_setup = self.last_setup.max(Some(close));
         }
         self.raw += raw;
         self.excluded += excluded;
@@ -1455,7 +1553,7 @@ async fn compute(
     let expected_minutes = ((job.cutoff - first_open).max(0)
         / 60) as u64
         * source.instruments.len() as u64;
-    report["coverage"] = json!({"status":if present_minutes==0{"empty"}else if present_minutes<expected_minutes{"partial"}else{"complete"},"instrumentsExpected":source.instruments.len(),"instrumentsRead":source.instruments.len(),"expectedMinutes":expected_minutes,"presentMinutes":present_minutes,"missingMinutes":expected_minutes.saturating_sub(present_minutes),"pointInTimeMarketSnapshot":false});
+    report["coverage"] = coverage(source.instruments.len(), expected_minutes, present_minutes);
     report["provenance"] = json!({"manifest":manifest,"rawDetectedCount":raw_total,"clusterExcludedCount":excluded_total,"artifactSetupCount":aggregate.total,"retrospective":true,"pointInTimeMarketSnapshot":false});
     let mut totals = aggregate.value();
     totals["rawDetectedCount"] = json!(raw_total);
@@ -1701,6 +1799,12 @@ mod tests {
         let open = outcome("unclosed", None);
         let missing = outcome("no_data", None);
         let first = [Ok((86340,&tp)), Ok((86400,&sl)), Ok((172800,&gate))];
+        for last in [&gate, &open, &missing] {
+            let summary = source.directional_aggregate(cutoff)
+                .add_rows(&source, 0, 1, 0, [Ok((172800,last))].into_iter()).unwrap()
+                .add_rows(&source, 1, 1, 0, [Ok((86340,&tp))].into_iter()).unwrap();
+            assert_eq!(summary.last_setup, Some(172800));
+        }
         let second = [Ok((86460,&sl)), Ok((86520,&sl)), Ok((172860,&open)), Ok((172920,&missing))];
         let summary = source.directional_aggregate(cutoff)
             .add_rows(&source, 0, 5, 2, first.into_iter()).unwrap()
