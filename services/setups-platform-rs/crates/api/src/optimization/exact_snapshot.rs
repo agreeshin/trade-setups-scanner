@@ -572,6 +572,22 @@ pub(crate) async fn acquire_scope(
     acquire_instruments(&spec.instruments, cutoff, url, key, limit, cancel, 0).await
 }
 
+/// Admission reads identity and prefix bounds only. The worker captures a fresh guarded snapshot.
+pub(crate) async fn actual_prefixes(instruments: &[setups_optimizer::StudyInstrument], cutoff: i64, url: &str, key: &str)
+    -> Result<Vec<(i64,i64)>, JobError> {
+    use futures::{stream, StreamExt, TryStreamExt};
+    let reader=Reader {client:reqwest::Client::new(),url:url.trim_end_matches('/'),key,
+        budget:SnapshotBudget {limit:32<<20,setting:"preflight_metadata_bytes"},cancel:&CancellationToken::new()};
+    let (catalog,_)=resolved_catalog(&reader,instruments).await?;
+    let check=async |index:usize| {
+        let id=catalog_id(&catalog,&instruments[index])?;
+        let (start,_)=reader.guard(id,cutoff,None,CONTROL_BYTES).await?;
+        if start>=cutoff || !(1..=i32::MAX as i64).contains(&id) {return Err(invalid());}
+        Ok((id,start))
+    };
+    stream::iter((0..instruments.len()).map(|i|check(i))).buffered(4).try_collect().await
+}
+
 pub(crate) async fn acquire_instruments(
     instruments: &[setups_optimizer::StudyInstrument], cutoff: i64, url: &str, key: &str,
     limit: usize, cancel: &CancellationToken, reserved_start: i64,
@@ -2576,9 +2592,12 @@ mod evaluation_tests {
                 pool:pool.clone(), auth, market_url:market_url.clone(), market_key:"fixture".into(),
             })));
         } else {
-            app=app.merge(crate::study_actual::study_actual_router(Arc::new(crate::replay::ReplayState {
-                pool:pool.clone(), auth, market_url:market_url.clone(), market_key:"fixture".into(), limits:Default::default(),
-            })));
+            let actual=|minutes,at| crate::study_actual::study_actual_router(Arc::new(crate::replay::ReplayState {
+                pool:pool.clone(), auth:auth.clone(), market_url:market_url.clone(), market_key:"fixture".into(),
+                limits:setups_db::admission::ReplayAdmissionLimits{max_work_minutes:minutes,..Default::default()},
+            })).layer(axum::Extension(chrono::DateTime::<chrono::Utc>::from_timestamp(at,0).unwrap()));
+            app=app.merge(actual(1630,48959)).nest("/limited",actual(1629,48959))
+                .nest("/expired",actual(1630,60*210000));
         }
         let server=tokio::spawn(async move {axum::serve(listener,app).await.unwrap()});
         let deadline=if browser { Duration::from_secs(120) } else { Duration::from_secs(30) };
@@ -2902,10 +2921,7 @@ mod evaluation_tests {
                     cancel.cancel();
                     assert_eq!(source.clone().directional_setups(0,12720,&market_url,"fixture",&cancel,&mut Default::default()).await.err(),Some("study_actual_cancelled"));
                     assert_eq!(data["eligibility"]["eligible"],false);
-                    let denied=client.post(format!("{url}/{id}/actual/refresh")).header("x-api-key","fixture")
-                        .json(&json!({})).send().await.unwrap();
-                    assert_eq!(denied.status(),422);
-                    assert_eq!(denied.json::<Value>().await.unwrap()["reason"],"study_actual_native_refresh_unsupported");
+                    crate::study_actual::model::source(&pool,id,"admin",48900).await.unwrap();
                     let auto=client.put(format!("{url}/actual/continuous?algorithmId={algorithm}")).header("x-api-key","fixture")
                         .json(&json!({"enabled":true,"fromDate":"2026-12-01","timeZone":"UTC","revision":1})).send().await.unwrap();
                     assert_eq!(auto.status(),400);
@@ -3135,15 +3151,49 @@ mod evaluation_tests {
         let state=Arc::new(crate::replay::ReplayState {pool:pool.clone(),market_url,market_key:"fixture".into(),
             auth:Arc::new(crate::auth::SessionAuth::new(&["fixture".into()])),limits:Default::default()});
         for (case,revision) in [("normal",5),("lost_ack",6),("drop",7)] {
-            let name=format!("dispatcher-{case}-{id}");
-            assert!(matches!(db::admit(pool,db::Request {owner:"admin",study:id,job:&name,start:source.execution_started_at,
-                cutoff:48900,source:&json!(source),identity:&source.source_identity,work:1630,limits:&Default::default()}).await.unwrap(),db::Admission::Created(_)));
+            let refresh=async |prefix:&str,body:Value,status:u16| {
+                let base=url.strip_suffix("/v1/optimization-studies").unwrap();
+                let response=client.post(format!("{base}{prefix}/v1/optimization-studies/{id}/actual/refresh"))
+                    .header("x-api-key","fixture").json(&body).send().await.unwrap();
+                let code=response.status();
+                let dto=response.json::<Value>().await.unwrap();
+                assert_eq!(code,status,"{dto}");
+                dto
+            };
+            if case=="lost_ack" {
+                let prior=read("/actual").await;
+                let rows=read("/actual/setups?revision=5").await;
+                assert_eq!(refresh("/limited",json!({}),429).await["error"],"resource_limit");
+                assert_eq!(refresh("/expired",json!({}),422).await["reason"],"study_actual_period_budget_exceeded");
+                assert_eq!(refresh("",json!({"direction":"long"}),400).await["error"],"invalid_body");
+                let winner=sqlx::query_scalar::<_,String>("select result::text from optimization_studies where id=$1").bind(id).fetch_one(pool).await.unwrap();
+                sqlx::query("update optimization_studies set result=result #- '{best,params,timeframes}' where id=$1").bind(id).execute(pool).await.unwrap();
+                assert_eq!(refresh("",json!({}),422).await["reason"],"winning_parameters_unavailable");
+                sqlx::query("update optimization_studies set result=$2::text::jsonb where id=$1").bind(id).bind(winner).execute(pool).await.unwrap();
+                assert_eq!(read("/actual").await,prior);
+                assert_eq!(read("/actual/setups?revision=5").await,rows);
+                assert_eq!(read("").await["currentPresentation"]["snapshot"],previous);
+            }
+            let accepted=refresh("",json!({}),202).await;
+            assert_eq!(accepted["revision"],revision);
+            assert_eq!(accepted["status"],"queued");
+            assert_eq!(accepted["observedThroughUnix"],48900);
+            let name=accepted["jobId"].as_str().unwrap().to_owned();
+            let (work,inputs,origin):(i64,Value,String)=sqlx::query_as("select work_minutes,source->'canonicalInputs',request_origin from study_actualizations where study_id=$1").bind(id).fetch_one(pool).await.unwrap();
+            assert_eq!(work,1630);
+            assert_eq!(origin,"manual");
+            assert_eq!(inputs,if side=="long" {json!([[42,0],[43,0]])} else {json!([[43,0],[42,0]])});
+            assert_eq!(refresh("",json!({}),409).await["actual"]["jobId"],name);
             let (confirmed,mut ack)=tokio::sync::mpsc::channel(1);
             let runtime=if case=="lost_ack" {start_lost_ack_fixture(state.clone(),name.clone(),confirmed).await.unwrap()}
                 else {start_actual_runtime(state.clone(),1).await.unwrap()};
             requests.recv().await.unwrap().send(()).unwrap();
             let second=requests.recv().await.unwrap();
             let running=read("/actual").await;
+            let busy=refresh("",json!({}),409).await;
+            assert_eq!(busy["error"],"study_actual_busy");
+            assert_eq!(busy["actual"]["jobId"],name);
+            assert_eq!(busy["actual"]["revision"],revision);
             assert_eq!(running["jobId"],name);
             assert_eq!(running["revision"],revision);
             assert_eq!(running["status"],"running");

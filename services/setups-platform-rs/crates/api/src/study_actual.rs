@@ -375,6 +375,7 @@ async fn refresh(
     State(state): State<Arc<ReplayState>>,
     headers: HeaderMap,
     Path(id): Path<i64>,
+    #[cfg(test)] clock: Option<axum::Extension<chrono::DateTime<chrono::Utc>>>,
     body: Result<Json<Empty>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
     if let Err(e) = guard_auth(&state.auth, &headers, true) {
@@ -395,8 +396,11 @@ async fn refresh(
             );
         }
     }
-    let cutoff = chrono::Utc::now().timestamp().div_euclid(60) * 60;
-    let (source, work) = match model::source_with_work(&state.pool, id, "admin", cutoff).await {
+    let now = chrono::Utc::now();
+    #[cfg(test)]
+    let now = clock.map_or(now, |at|at.0);
+    let cutoff = now.timestamp().div_euclid(60) * 60;
+    let (mut source, mut work) = match model::source_with_work(&state.pool, id, "admin", cutoff, true).await {
         Ok(v) => v,
         Err(reason) => {
             return reply(
@@ -405,6 +409,33 @@ async fn refresh(
             );
         }
     };
+    if matches!(source.algorithm_id.as_str(),"triangles_bullish"|"triangles_bearish") {
+        let unavailable = |reason:&str| reply(StatusCode::UNPROCESSABLE_ENTITY,
+            json!({"error":"study_actual_ineligible","reason":reason}));
+        let Some(_permit)=crate::resources::ComputeBudget::process().try_acquire(1, 64<<20, 0) else {
+            return error(StatusCode::TOO_MANY_REQUESTS,"resource_limit");
+        };
+        match crate::study_presentation::original(&state.pool,"admin",id,&model::OriginalSource::from(&source)).await {
+            Ok((artifact,_,_)) if artifact.source.provenance.observation_cutoff<=cutoff=>{},
+            Ok(_)=>return unavailable("combined_cutoff_invalid"),
+            Err(reason)=>return unavailable(reason),
+        }
+        let inputs=crate::optimization::snapshot::exact::actual_prefixes(&source.instruments,cutoff,&state.market_url,&state.market_key);
+        source.canonical_inputs=match tokio::time::timeout(std::time::Duration::from_secs(15),inputs).await {
+            Ok(Ok(inputs))=>inputs,
+            Ok(Err(e))=>return unavailable(e.code),
+            Err(_)=>return error(StatusCode::SERVICE_UNAVAILABLE,"market_data_unavailable"),
+        };
+        work=0;
+        for &(_,start) in &source.canonical_inputs {
+            let minutes=setups_db::runs::resistance::work_minutes(start,cutoff);
+            if minutes>model::MAX_CANDLES {return unavailable("study_actual_period_budget_exceeded");}
+            work+=minutes;
+        }
+        if serde_json::to_vec(&source).map_or(true,|bytes|bytes.len()>1024*1024) {
+            return unavailable("study_actual_source_budget_exceeded");
+        }
+    }
     let job = format!("{:032x}", rand::random::<u128>());
     let value = json!(source);
     match db::admit(

@@ -106,9 +106,13 @@ impl Source {
             _ = cancel.cancelled() => return Err("study_actual_cancelled"),
             lease = budget.reserve_replay(MAX_INPUT_BYTES as u64 + scratch) => lease.map_err(|_| "study_actual_input_budget_exceeded")?,
         };
-        let (mut inputs, _) = acquire_instruments(std::slice::from_ref(instrument), cutoff, url, key, MAX_INPUT_BYTES, cancel, 0)
+        let reserved = self.canonical_inputs.get(index).copied();
+        let (mut inputs, _) = acquire_instruments(std::slice::from_ref(instrument), cutoff, url, key, MAX_INPUT_BYTES, cancel, reserved.map_or(0, |v| v.1))
             .await.map_err(|e| if cancel.is_cancelled() { "study_actual_cancelled" } else { e.code })?;
         let snapshot = inputs.pop().expect("one resolved triangle instrument");
+        if reserved.is_some_and(|pair|pair!=(snapshot.instrument_id,snapshot.canonical_start)) {
+            return Err("study_actual_source_changed");
+        }
         if (cutoff - snapshot.canonical_start) / 60 > i32::MAX as i64 { return Err("study_actual_period_budget_exceeded"); }
         memory.trim_replay(snapshot.retained_bytes() as u64, scratch);
         let cpu = tokio::select! {
@@ -517,6 +521,7 @@ async fn schedule_automatic(state: &ReplayState) -> Result<(), setups_db::DbErro
             candidate.study,
             &ticket.settings.owner_id,
             ticket.cutoff,
+            false,
         )
         .await
         {
@@ -1169,7 +1174,12 @@ impl Source {
         tasks: &mut ReplayTasks,
     ) -> Result<DirectionalStage, &'static str> {
         if cancel.is_cancelled() { return Err("study_actual_cancelled"); }
-        let source = Arc::new(super::model::original_source(pool, job.study, &job.owner).await?);
+        let mut source = super::model::original_source(pool, job.study, &job.owner).await?;
+        if let Some(inputs)=job.source.get("canonicalInputs") {
+            source.canonical_inputs=serde_json::from_value(inputs.clone()).map_err(|_|"study_actual_source_invalid")?;
+            if source.canonical_inputs.len()!=source.instruments.len() {return Err("study_actual_source_invalid");}
+        }
+        let source = Arc::new(source);
         if source.source_identity != job.identity || json!(&*source) != job.source || source.continuous
             || job.cutoff % 60 != 0 || job.cutoff < source.replay_start()?.timestamp()
             || ExactSnapshot::directional_params((&source.algorithm_id, &source.algorithm_version, source.direction), &source.params).is_err()

@@ -37,6 +37,8 @@ pub struct Source {
     pub artifact: Option<ExpectancyArtifact>,
     pub source_identity: String,
     pub selection_from_open_unix: i64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub canonical_inputs: Vec<(i64, i64)>,
 }
 
 /// Saved presentation facts only. Never serialized as an executable actual job.
@@ -120,11 +122,11 @@ pub async fn source(
     owner: &str,
     cutoff: i64,
 ) -> Result<Source, &'static str> {
-    source_with_work(pool, study, owner, cutoff).await.map(|(source, _)| source)
+    source_with_work(pool, study, owner, cutoff, true).await.map(|(source, _)| source)
 }
 
 pub(super) async fn source_with_work(
-    pool: &PgPool, study: i64, owner: &str, cutoff: i64,
+    pool: &PgPool, study: i64, owner: &str, cutoff: i64, manual: bool,
 ) -> Result<(Source, i64), &'static str> {
     let (row_id, spec_id): (String, Option<String>) = sqlx::query_as(
         "select algorithm_id, spec->>'algorithmId' from optimization_studies where id=$1 and owner_id=$2",
@@ -135,6 +137,19 @@ pub(super) async fn source_with_work(
     .await
     .map_err(|_| "study_actual_storage_unavailable")?
     .ok_or("study_not_found")?;
+    if matches!(row_id.as_str(), "triangles_bullish" | "triangles_bearish") || matches!(spec_id.as_deref(),Some("triangles_bullish" | "triangles_bearish")) {
+        if !manual || spec_id.as_deref()!=Some(row_id.as_str()) { return Err("study_actual_native_refresh_unsupported"); }
+        let value=original_source(pool,study,owner).await?;
+        let cutoff=cutoff.div_euclid(60)*60;
+        if value.continuous || value.algorithm_id!=row_id || cutoff < value.replay_start()?.timestamp() {
+            return Err("study_actual_source_invalid");
+        }
+        crate::optimization::snapshot::exact::ExactSnapshot::directional_params(
+            (&value.algorithm_id,&value.algorithm_version,value.direction),&value.params)
+            .map_err(|_|"winning_parameters_unavailable")?;
+        let work=value.refresh_eligibility(cutoff,0,true)?;
+        return Ok((value,work));
+    }
     // Unknown legacy IDs retain the errors from the normal source validation.
     if [Some(row_id.as_str()), spec_id.as_deref()]
         .into_iter()
@@ -305,6 +320,10 @@ async fn load_source(
     let triangle = origin == "manual" && (triangle_id(&spec.algorithm_id) || triangle_id(row_id));
     let params = if triangle {
         validate_triangle_winner(row_id, &spec.algorithm_id, &spec.algorithm_version, spec.direction, &result["best"]["params"])?;
+        if !view_only && spec.algorithm_id != TRIANGLES_IDENTITY.algorithm_id
+            && (row.get::<&str,_>("status")!="completed" || result["best"]["partial"]==true) {
+            return Err("study_actual_source_invalid");
+        }
         if !view_only && spec.algorithm_id == TRIANGLES_IDENTITY.algorithm_id {
             return Err("winning_parameters_unavailable");
         }
@@ -462,6 +481,7 @@ async fn load_source(
         artifact: original.artifact,
         source_identity: original.source_identity,
         selection_from_open_unix,
+        canonical_inputs: Vec::new(),
     };
     let work = match refresh_cutoff {
         Some(cutoff) => value.refresh_eligibility(cutoff, warmup_minutes.ok_or("study_actual_native_refresh_unsupported")?, fixture.is_some())?,
