@@ -3657,6 +3657,7 @@ mod evaluation_tests {
                         and s.result->'best'='null'::jsonb and g.replay_batch_id is null and g.replay_manifest is null
                         and p.active_generation_id is null and p.active_study_id is null and p.phase='queued'
                         and not exists(select 1 from adaptive_profile_handoffs where generation_id=g.id)
+                        and g.expectancy_artifact_id is null and not exists(select 1 from study_expectancy_artifacts where source_study_id=s.id)
                         and not exists(select 1 from continuous_runtime_artifacts where generation_id=g.id)
                         and not exists(select 1 from continuous_frozen_chunks where generation_id=g.id)
                         and not exists(select 1 from replay_batches where continuous_generation_id=g.id)
@@ -3690,6 +3691,7 @@ mod evaluation_tests {
                         join continuous_runtime_artifacts a on a.generation_id=g.id where g.id=$1 and g.status='running'
                         and g.result is null and g.accepted is null and g.replay_batch_id is null and g.replay_manifest is null
                         and a.gate_result is null and a.gate_accepted is null and s.status='completed' and s.result=$2 and g.research_deadline=$3
+                        and g.expectancy_artifact_id is null and not exists(select 1 from study_expectancy_artifacts where source_study_id=s.id)
                         and not exists(select 1 from replay_batches where continuous_generation_id=g.id)
                         and not exists(select 1 from replay_runs where continuous_generation_id=g.id)")
                         .bind(j.generation_id).bind(json!(empty)).bind(deadline).fetch_one(&pool).await.unwrap();
@@ -3971,9 +3973,12 @@ mod evaluation_tests {
             // Observe the actual committed tuple before losing each ACK. xmin catches identical rewrites.
             let generation = job.generation_id;
             let gate_row = async move |pool: &sqlx::PgPool| sqlx::query_as::<_,(String,String)>(
-                "select xmin::text, jsonb_build_array(gate_result,gate_mean,gate_selected,gate_accepted,
-                 gate_expectancy_required,checkpoint_sequence,checkpoint_hash)::text
-                 from continuous_runtime_artifacts where generation_id=$1 and gate_result is not null")
+                "select a.xmin::text, jsonb_build_array(gate_result,gate_mean,gate_selected,gate_accepted,
+                 gate_expectancy_required,checkpoint_sequence,checkpoint_hash,e.id,e.xmin::text,o.xmin::text,o.payload_sha256)::text
+                 from continuous_runtime_artifacts a join continuous_generations g on g.id=a.generation_id
+                 join study_expectancy_artifacts e on e.id=g.expectancy_artifact_id and e.source_generation_id=g.id
+                 join study_original_outcomes o on o.artifact_id=e.id and o.source_key=e.artifact_key
+                 where a.generation_id=$1 and gate_result is not null and gate_expectancy_required")
                 .bind(generation).fetch_all(pool).await;
             let recommend = async |j: &scheduler::ChainJob| crate::continuous::runtime::directional_recommendation(
                 &pool,j,&runtime,&budget,&cancel).await;
@@ -4022,6 +4027,35 @@ mod evaluation_tests {
             assert_eq!(analysis.evaluation.matrix.iter().map(|cell| cell.risk_expectancy.unwrap()).collect::<Vec<_>>(),[1.,0.5,2.,1.]);
             assert_eq!((selected.tp_pct,selected.sl_pct,selected.raw_r,selected.mean_r),(10.,5.,2.,1.125));
             assert_eq!(accepted,threshold == 1.125, "{id} threshold={threshold}");
+            let (artifact,minutes) = sqlx::query_as::<_,(i64,serde_json::Value)>("select e.id,o.minutes
+                from study_expectancy_artifacts e join study_original_outcomes o on o.artifact_id=e.id
+                join replay_batches b on b.expectancy_artifact_id=e.id where e.source_study_id=$1
+                and e.revision_key='original' and b.id=$2 and o.kernel='original-historical-close-1'")
+                .bind(job.study_id).bind(saved_batch.0).fetch_one(&pool).await.unwrap();
+            assert_eq!(minutes,json!([{"signalCloseUnix":48720,"tpCount":1,"slCount":0,"closedCount":1,"sumR":2.0}]));
+            let saved = setups_db::expectancy::get(&pool,&job.lease.owner_id,artifact).await.unwrap().unwrap();
+            let source = &saved.identity;
+            assert_eq!(source.owner_id,job.lease.owner_id);
+            assert_eq!((source.generation_id,source.study_id,source.slot_id),(generation,job.study_id,job.slot_id));
+            assert_eq!((source.from_unix,source.to_unix,source.observation_cutoff),(47587,48937,48900));
+            assert_eq!((source.tp_pct,source.sl_pct),(10.,5.));
+            assert_eq!(source.provenance,json!(best.provenance));
+            assert_eq!(source.effective_analytics,json!(best.analytics));
+            assert_eq!(saved.key,setups_db::expectancy::artifact_key(source).unwrap());
+            let numeric: setups_domain::expectancy::ExpectancyArtifact = serde_json::from_value(saved.numerical_snapshot).unwrap();
+            assert_eq!(numeric.source.provenance.algorithm_id,id);
+            assert_eq!(json!(numeric.source.direction),json!(side));
+            assert_eq!(numeric.selected_cell.as_ref().unwrap().raw_r.as_ref().copied(),Some(2.));
+            assert_eq!(numeric.matrix_mean_r.as_ref().copied(),Some(1.125));
+            let read_original = async |owner: &str, study| setups_db::study_display::original_observed(
+                &pool,owner,study,Some(artifact),"UTC").await.unwrap();
+            assert!(read_original("other",job.study_id).await.is_none());
+            assert!(read_original(&job.lease.owner_id,job.study_id+1).await.is_none());
+            let original_day = read_original(&job.lease.owner_id,job.study_id).await.unwrap();
+            assert_eq!(original_day.fidelity,"native_original");
+            assert_eq!(original_day.daily.len(),1);
+            let day = &original_day.daily[0];
+            assert_eq!((day.day_unix,day.tp_count,day.sl_count,day.closed_count,day.sum_r,day.mean_r),(0,1,0,1,2.,Some(2.)));
             let recommendation = recommend(&resumed).await.unwrap();
             assert_eq!(recommendation.is_some(),accepted);
             let expected_result = json!({"best":best,"analytics":analysis,"selectedCell":selected,
@@ -4061,6 +4095,7 @@ mod evaluation_tests {
             let resumed = recovery::active_job(&pool,&next).await.unwrap().unwrap();
             assert_eq!(identity(&resumed),identity(&job));
             let verify_gate = async || {
+                assert_eq!(read_original(&job.lease.owner_id,job.study_id).await.unwrap().source_identity,original_day.source_identity);
                 assert_eq!(recommend(&resumed).await.unwrap(),recommendation);
                 verify_outcome(&resumed).await;
                 let saved = analyze(&resumed).await.unwrap();

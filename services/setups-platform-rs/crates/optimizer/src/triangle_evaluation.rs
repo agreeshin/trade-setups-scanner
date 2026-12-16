@@ -544,7 +544,7 @@ pub fn analyze_directional_replay<'a, I: Iterator<Item = (i64, Option<ExactOhlcv
     catalog: impl Iterator<Item = (i64, &'a str, &'a str, &'a str)>,
     prefixes: impl ExactSizeIterator<Item = TrianglePrefix<I>>,
     limits: &StudyLimits, cancel: &CancelToken,
-) -> Result<Option<(ContinuousEvaluation, RobustCell, bool)>, StudyError> {
+) -> Result<Option<(continuous::CapturedContinuousAnalysis, RobustCell, bool)>, StudyError> {
     let candidate = directional_candidate(spec, context, best)?;
     if raw.context != context || raw.from_unix != spec.from_unix || raw.to_unix != spec.to_unix
         || raw.provenance != best.provenance || raw.params != best.params
@@ -563,29 +563,29 @@ pub fn analyze_directional_replay<'a, I: Iterator<Item = (i64, Option<ExactOhlcv
         let details = raw.instruments.iter().flat_map(|row| &row.setups).map(|s| s.figure.id.capacity()
             + s.figure.timeframe.capacity() + s.figure.touches.capacity() * size_of::<TriangleTouch>()).sum::<usize>();
         available.max_working_bytes = available.max_working_bytes.saturating_sub(working + details);
+        let selected = if spec.forecast.is_some() {
+            select_robust_cell_for_mode(&best.matrix, &spec.tp_levels, &spec.sl_levels, spec.min_closed_per_cell, spec.trend_mode)
+        } else {
+            select_robust_cell(&best.matrix, &spec.tp_levels, &spec.sl_levels, spec.min_closed_per_cell)
+        }?.ok_or_else(|| invalid("directional winner has no robust cell"))?;
+        let capture = continuous::ContinuousCaptureCell { tp_pct: selected.tp_pct, sl_pct: selected.sl_pct };
         let Some(result) = continuous::analyze_projected(spec, input, raw, &candidate, &available, &control,
-            None, size_of::<TriangleSetup>(), |id, event| Ok(AnalyticsSetup {
+            Some(capture), size_of::<TriangleSetup>(), |id, event| Ok(AnalyticsSetup {
                 exchange_code: id.exchange.clone(), category: id.category.clone(), symbol: id.symbol.clone(),
                 open_time_unix: event.open_time_unix, close_time_unix: event.close_time_unix,
                 close_price: event.close_price.to_string(),
             }))? else { return Ok(None) };
-        let evaluation = result.evaluation;
+        let evaluation = &result.evaluation;
         if evaluation.evaluation.summary != best.support || evaluation.evaluation.summary.score != Some(best.score)
             || evaluation.evaluation.matrix != best.matrix {
             return Err(StudyError::InvalidInput("directional analytics differs from winner".into()));
         }
-        let matrix = &evaluation.evaluation.matrix;
-        let selected = if spec.forecast.is_some() {
-            select_robust_cell_for_mode(matrix, &spec.tp_levels, &spec.sl_levels, spec.min_closed_per_cell, spec.trend_mode)
-        } else {
-            select_robust_cell(matrix, &spec.tp_levels, &spec.sl_levels, spec.min_closed_per_cell)
-        }?.ok_or_else(|| invalid("directional winner has no robust cell"))?;
-        let accepted = match continuous::evaluate_gate(spec, &evaluation, minimum_mean_r)? {
+        let accepted = match continuous::evaluate_gate(spec, evaluation, minimum_mean_r)? {
             None => false,
             Some(cell) if cell == selected => true,
             Some(_) => return Err(StudyError::InvalidInput("directional gate selected a different cell".into())),
         };
-        Ok(Some((evaluation, selected, accepted)))
+        Ok(Some((result, selected, accepted)))
     })
 }
 

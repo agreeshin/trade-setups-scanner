@@ -272,13 +272,17 @@ pub(crate) async fn directional_gate(
         return Ok(gate);
     }
     drop(grant);
-    let (analysis, selected, accepted) = analyze_directional_replay(pool, job, config, budget, cancel, &spec, &best).await?;
-    let _grant = reserve()?;
+    let (captured, selected, accepted, _grant) = analyze_directional_replay(pool, job, config, budget, cancel, &spec, &best).await?;
+    let analysis = captured.evaluation;
+    let minutes = post_chain_minutes(Some(&selected), captured.selected_minutes)?;
+    let derived = post_chain_expectancy(job, &spec, &best, &analysis, Some(&selected), captured.selected_daily)?;
     let gate = recovery::Gate {
         result: json!({"analysis":analysis,"sha256":gate_digest(&id, &best, &analysis, selected, accepted)?}),
         accepted, mean: Some(selected.mean_r), selected: Some(json!(selected)),
     };
-    if cancel.is_cancelled() || !persistence.call("gate", || recovery::save_gate(pool, job, &id, &gate)).await? {
+    if cancel.is_cancelled() || !persistence.call("gate", || recovery::save_gate_with_expectancy_minutes(
+        pool, job, &id, &gate, derived.as_ref().map(|(source, numerical)| (source, numerical)), minutes.as_deref(),
+    )).await? {
         return Err(interrupted());
     }
     Ok(gate)
@@ -288,7 +292,7 @@ async fn analyze_directional_replay(
     pool: &PgPool, job: &ChainJob, config: &ContinuousRuntimeConfig,
     budget: &Arc<crate::resources::ComputeBudget>, cancel: &CancellationToken,
     spec: &StudyRequest, winner: &core::StudyBest,
-) -> Result<(core::ContinuousEvaluation, core::RobustCell, bool), JobError> {
+) -> Result<(core::CapturedContinuousAnalysis, core::RobustCell, bool, crate::resources::ComputeLease), JobError> {
     use snapshot::exact::ExactSnapshot;
     if cancel.is_cancelled() { return Err(interrupted()); }
     let minimum_mean_r = job.config["minMeanExpectancy"].as_f64()
@@ -306,9 +310,9 @@ async fn analyze_directional_replay(
         .ok_or_else(|| JobError::new("resource_limit", "Directional analytics exceeds available budget"))?;
     let raw = load_directional_replay(pool, job, spec, input.context, &best, &limits, &persistence).await?;
     let (output, _) = blocking(cancel, None, move |token| {
-        let _grant = grant;
-        core::analyze_directional_replay(&input.spec, input.context, &best, &raw, minimum_mean_r,
+        Ok(core::analyze_directional_replay(&input.spec, input.context, &best, &raw, minimum_mean_r,
             ExactSnapshot::catalog_rows(&input.catalog), ExactSnapshot::prefixes(&input.snapshots), &limits, &token)
+            ?.map(|(captured, selected, accepted)| (captured, selected, accepted, grant)))
     }).await?;
     if cancel.is_cancelled() { return Err(interrupted()); }
     super::frozen::directional::validate(pool, job, config).await?;
