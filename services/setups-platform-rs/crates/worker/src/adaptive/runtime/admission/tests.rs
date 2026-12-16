@@ -211,7 +211,7 @@ async fn migrate_claim_database(pool: &PgPool) {
 
 #[cfg(feature = "replay-test-support")]
 async fn check_directional_prefix<const B: bool>(pool: &PgPool, candidate: &live::PendingAdaptiveSlot,
-    lease: &live::WarmupLease, ack_db: Option<&str>) -> live::WarmupLease {
+    lease: &live::WarmupLease, race: Option<(&str,bool)>) -> live::WarmupLease {
     use axum::{Json, Router, extract::Query, routing::{get,post}};
     use crate::live::VerifiedHistory;
     use setups_mdclient::{CandlesQuery, CatalogInstrument, MarketDataClient};
@@ -525,8 +525,8 @@ async fn check_directional_prefix<const B: bool>(pool: &PgPool, candidate: &live
             assert_eq!(resumed.encode_checkpoint(&source).unwrap(),body);
             assert_pending("ready",Some(anchor)).await;
             assert_eq!(load(&retry,id).await.unwrap(),original);
-            if let Some(name) = ack_db {
-                let durable = live::lost_triangle_ack_fixture(pool,name,&retry,p,&active,&advanced,&saved,&signal).await.unwrap();
+            if let Some((name,rollback_first)) = race {
+                let durable = live::lost_triangle_ack_fixture(pool,name,rollback_first,&retry,p,&active,&advanced,&saved,&signal).await.unwrap();
                 let restored = VerifiedHistory::restore_active_triangle::<B>(&market,&instrument,&durable).await.unwrap();
                 assert_eq!(restored.encode_checkpoint(&source).unwrap(),body);
             }
@@ -540,14 +540,15 @@ async fn check_directional_prefix<const B: bool>(pool: &PgPool, candidate: &live
 #[tokio::test]
 #[ignore = "requires isolated TEST_DATABASE_URL ending _test with CREATEDB"]
 async fn directional_claim_shared_lane_pg() {
-    for ack in [false,true] {
-        directional_lane(false,ack).await;
-        directional_lane(true,ack).await;
+    // None keeps the original rollback-only lane; the races differ only in who commits.
+    for rollback_first in [None,Some(false),Some(true)] {
+        directional_lane(false,rollback_first).await;
+        directional_lane(true,rollback_first).await;
     }
 }
 
 #[cfg(feature = "replay-test-support")]
-async fn directional_lane(fresh: bool, ack: bool) {
+async fn directional_lane(fresh: bool, rollback_first: Option<bool>) {
     use futures::FutureExt;
     use setups_domain::triangles::DirectionalTrianglesParams;
     use sqlx::Connection;
@@ -633,17 +634,17 @@ async fn directional_lane(fresh: bool, ack: bool) {
             assert_eq!(lease.attempt,1);
             let before = snapshot(&pool,peer.profile.generation_id).await;
             // A committed first activation consumes its attempt; neutral release refunds it.
-            assert_eq!(before["attempt"],if ack && i == 1 { 1 } else { 0 });
+            assert_eq!(before["attempt"],if rollback_first.is_some() && i == 1 { 1 } else { 0 });
             assert_eq!(before["generation"],p.generation_id);
             assert!(live::claim_directional_fixture(&pool,peer,"contender",anchor).await.unwrap().is_none());
             assert_eq!(snapshot(&pool,peer.profile.generation_id).await,before);
-            let ack_db = ack.then_some(name.as_str());
+            let race = rollback_first.map(|rollback| (name.as_str(),rollback));
             let retry = match p.direction.as_str() {
-                "long" => check_directional_prefix::<true>(&pool,&candidates[i],&lease,ack_db).await,
-                "short" => check_directional_prefix::<false>(&pool,&candidates[i],&lease,ack_db).await,
+                "long" => check_directional_prefix::<true>(&pool,&candidates[i],&lease,race).await,
+                "short" => check_directional_prefix::<false>(&pool,&candidates[i],&lease,race).await,
                 other => panic!("unexpected direction: {other}"),
             };
-            if !ack {
+            if race.is_none() {
                 assert!(live::release_pending_warmup(&pool,&retry).await.unwrap());
                 let released = snapshot(&pool,p.generation_id).await;
                 assert_eq!(released["attempt"],0);

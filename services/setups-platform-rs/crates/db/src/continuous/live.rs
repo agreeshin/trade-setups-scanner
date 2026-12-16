@@ -1380,7 +1380,7 @@ pub async fn rollback_triangle_publication(pool: &PgPool, fence: &WarmupLease, p
 }
 
 #[cfg(feature = "replay-test-support")]
-pub async fn lost_triangle_ack_fixture(pool: &PgPool, database: &str, fence: &WarmupLease,
+pub async fn lost_triangle_ack_fixture(pool: &PgPool, database: &str, rollback_first: bool, fence: &WarmupLease,
     profile: &ActiveAdaptiveSlot, anchor: &ActiveTriangleCheckpoint, old: &ActiveTriangleCheckpoint,
     expected: &ActiveTriangleCheckpoint, signal: &setups_detector::triangles::TriangleSetup)
     -> Result<ActiveTriangleCheckpoint,DbError> {
@@ -1462,14 +1462,15 @@ pub async fn lost_triangle_ack_fixture(pool: &PgPool, database: &str, fence: &Wa
         Ok::<_,DbError>(())
     };
     tokio::select! {
-        early = &mut competing => panic!("second writer finished before first commit: {early:?}"),
+        early = &mut competing => panic!("second writer finished before lock release: {early:?}"),
         proof = tokio::time::timeout(std::time::Duration::from_millis(750),blocked) =>
             proof.expect("no observed writer lock dependency")?,
     }
     // Withhold the COMMIT result from recovery; check the harness itself only after reconciliation.
-    let ack = tx.commit().await;
-    assert!(!tokio::time::timeout(std::time::Duration::from_secs(3),competing).await
-        .expect("second writer did not finish after lock release")?);
+    let ack = if rollback_first { tx.rollback().await } else { tx.commit().await };
+    let second_won = tokio::time::timeout(std::time::Duration::from_secs(3),competing).await
+        .expect("second writer did not finish after lock release")?;
+    assert_eq!(second_won,rollback_first);
     let mut check = reader.begin().await?;
     sqlx::query(snapshot).execute(&mut *check).await?;
     assert_eq!(reconcile(&mut check).await?,Outcome::Confirmed);
