@@ -62,7 +62,8 @@ impl<'a> Startup<'a> {
         let mut ids = HashSet::new();
         let mut keys = HashSet::new();
         let active = catalog.iter().filter(|item| item.status == "active");
-        let mut pending = stream::iter(active).map(|item| {
+        let window = super::IO_WORKERS / 2;
+        let mut windows = stream::iter(active).map(|item| {
             // Claim both identities in catalog order, regardless of completion order.
             let key = (&item.exchange, &item.category, &item.symbol);
             let duplicate = ids.contains(&item.id) || keys.contains(&key);
@@ -70,20 +71,57 @@ impl<'a> Startup<'a> {
                 ids.insert(item.id);
                 keys.insert(key);
             }
-            async move {
-                let pass = if duplicate {
+            (item, duplicate)
+        }).chunks(window);
+        while let Some(items) = windows.next().await {
+            let attempts = items.into_iter().map(|(item, duplicate)| async move {
+                if duplicate {
                     let error = || Err(super::invalid("duplicate fixed triangle instrument"));
-                    Pass { long: error(), short: error() }
-                } else {
-                    self.settings_pass(item, known_at, long_emit_from, short_emit_from).await
-                };
-                (item, pass)
+                    return (item, Pass { long: error(), short: error() }, false, false);
+                }
+                let ((long, retry_long), (short, retry_short)) = tokio::join!(
+                    self.catalog_attempt::<true>(item, known_at, long_emit_from),
+                    self.catalog_attempt::<false>(item, known_at, short_emit_from),
+                );
+                (item, Pass { long, short }, retry_long, retry_short)
+            });
+            // Release every lease in this window before retrying one lane at a time.
+            for (item, mut pass, retry_long, retry_short) in futures::future::join_all(attempts).await {
+                if retry_long {
+                    pass.long = self.settings_page::<true>(item, known_at, long_emit_from).await;
+                }
+                if retry_short {
+                    pass.short = self.settings_page::<false>(item, known_at, short_emit_from).await;
+                }
+                report(item, pass);
             }
-        }).buffer_unordered(super::IO_WORKERS / 2);
-        while let Some((item, pass)) = pending.next().await {
-            report(item, pass);
         }
         Ok(())
+    }
+
+    async fn catalog_attempt<const B: bool>(&self, item: &CatalogInstrument, known_at: i64, emit_from: i64)
+        -> (Result<PageOutcome, WorkerError>, bool) {
+        use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+        // Both admission callbacks propagate None immediately, before the page commit.
+        // Track the local denial, never infer retryability from a WorkerError message.
+        let denied = Arc::new(AtomicBool::new(false));
+        let flag = denied.clone();
+        let reserve = self.reserve.clone();
+        let attempt = Startup::new(self.pool, self.market, Arc::new(move |bytes| {
+            let Some(lease) = reserve(bytes) else {
+                flag.store(true, Ordering::Relaxed);
+                return None;
+            };
+            let flag = flag.clone();
+            Some(Box::new(move || {
+                let grant = lease();
+                if grant.is_none() { flag.store(true, Ordering::Relaxed); }
+                grant
+            }))
+        }));
+        let result = attempt.settings_page::<B>(item, known_at, emit_from).await;
+        let retry = result.is_err() && denied.load(Ordering::Relaxed);
+        (result, retry)
     }
 
     pub(super) async fn settings_pass(&self, instrument: &CatalogInstrument, known_at: i64,
@@ -877,7 +915,8 @@ mod tests {
         let market = MarketDataClient::new(format!("http://{}", listener.local_addr().unwrap()), "fixture");
         let verify = async {
             let lane = serde_json::from_value::<DirectionalTrianglesParams<true>>(params).unwrap();
-            let capacity = (retained(&lane) + SCRATCH) * super::super::IO_WORKERS as u64;
+            let single = retained(&lane) + SCRATCH;
+            let capacity = single * super::super::IO_WORKERS as u64;
             let budget = ComputeBudget::new(usize::MAX, 0, capacity);
             let startup = Startup::new(pool, &market, budget.fixed_reserve());
             let mut catalog: Vec<_> = (1..=6).map(|id| CatalogInstrument { id, exchange:"fixture".into(),
@@ -888,7 +927,8 @@ mod tests {
             catalog.push(CatalogInstrument { symbol:"ALIAS".into(), ..first.clone() });
             catalog.resize(10_001, CatalogInstrument { id:8, symbol:"OFF".into(), status:"inactive".into(), ..first });
             assert!(startup.catalog_pass(&catalog, 600, 0, 60, |_, _| panic!("oversized catalog ran")).await.is_err());
-            for next in [60,120] {
+            for (next, available) in [(60,single), (120,single), (180,1 << 30), (240,capacity)] {
+                let pressure = (available < capacity).then(|| budget.try_reserve_memory(capacity - available).unwrap());
                 let mut advanced = Vec::new();
                 let mut duplicates = 0;
                 let mut failed = 0;
@@ -907,11 +947,33 @@ mod tests {
                 advanced.sort_unstable();
                 assert_eq!(advanced, [1,3,4,5,6]);
                 assert_eq!((duplicates, failed), (3,1));
+                drop(pressure);
                 assert!(budget.try_acquire(1, capacity, 0).is_some());
                 let cursors = sqlx::query_scalar::<_,i64>("select next_open from triangle_fixed_checkpoints")
                     .fetch_all(pool).await.unwrap();
                 assert_eq!(cursors, vec![next; 10]);
             }
+            let pressure = budget.try_reserve_memory(capacity - single + 1).unwrap();
+            let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let counter = calls.clone();
+            let reserve = budget.fixed_reserve();
+            let limited = Startup::new(pool, &market, std::sync::Arc::new(move |bytes| {
+                if bytes == SCRATCH { counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
+                reserve(bytes)
+            }));
+            let mut reports = 0;
+            limited.catalog_pass(&catalog[..1], 600, 0, 60, |_, pass| {
+                reports += 1;
+                for result in [pass.long, pass.short] {
+                    assert!(matches!(result, Err(WorkerError::Source(s)) if s == "fixed triangle memory budget exhausted"));
+                }
+            }).await.unwrap();
+            assert_eq!(reports, 1);
+            assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 4);
+            drop(pressure);
+            assert!(budget.try_acquire(1, capacity, 0).is_some());
+            assert_eq!(sqlx::query_scalar::<_,i64>("select next_open from triangle_fixed_checkpoints")
+                .fetch_all(pool).await.unwrap(), vec![240; 10]);
         };
         tokio::select! {
             result = tokio::time::timeout(std::time::Duration::from_secs(15), verify) => result.expect("catalog timed out"),
