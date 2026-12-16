@@ -5,8 +5,55 @@ use setups_indicators::{Error, Identity, Timeframe, TriangleMinute};
 use sha2::{Digest, Sha256};
 use sqlx::{PgPool, Postgres, Transaction};
 use crate::WorkerError;
-use setups_mdclient::{CandlesQuery, CatalogInstrument, MarketDataClient};
+use setups_mdclient::{CandlesQuery, CatalogInstrument, MarketDataClient, TailReadGuardQuery, TailReadToken};
 use setups_optimizer::{SnapshotCandle, exact_minutes};
+
+/// Trusted caller certifies completeness, including absences, for this exact
+/// original snapshot. A journal token alone does not establish completeness.
+pub(crate) struct VerifiedHistory<'a> {
+    pub source: &'a Identity,
+    pub instrument: &'a CatalogInstrument,
+    pub through: i64,
+}
+
+impl VerifiedHistory<'_> {
+    pub(crate) fn snapshot(id: i64, token: &TailReadToken) -> Result<String, WorkerError> {
+        token.validate().map_err(super::detector)?;
+        let key = format!("ft:{id}:{}:{}", token.epoch, token.revision);
+        if id <= 0 || key.len() + 20 > 128 { return Err(super::invalid("invalid triangle snapshot")); }
+        Ok(key)
+    }
+
+    fn token(&self, saved: &Identity) -> Result<TailReadToken, WorkerError> {
+        let invalid = || super::invalid("foreign triangle history snapshot");
+        let (epoch, original) = self.source.snapshot.strip_prefix(&format!("ft:{}:", self.instrument.id))
+            .and_then(|s| s.rsplit_once(':')).ok_or_else(invalid)?;
+        let mut token = TailReadToken { epoch: epoch.into(), revision: original.into() };
+        if Self::snapshot(self.instrument.id, &token)? != self.source.snapshot { return Err(invalid()); }
+        if saved.snapshot != self.source.snapshot {
+            let revision = saved.snapshot.strip_prefix(&self.source.snapshot).and_then(|s| s.strip_prefix('/')).ok_or_else(invalid)?;
+            token.revision = revision.into();
+            token.validate().map_err(super::detector)?;
+            if revision.parse::<i64>().unwrap() < original.parse::<i64>().unwrap() { return Err(invalid()); }
+        }
+        Ok(token)
+    }
+
+    async fn verify(&self, market: &MarketDataClient, previous: TailReadToken, end: i64, cutoff: i64)
+        -> Result<TailReadToken, WorkerError> {
+        use super::resistance::{MarketSource, VerifiedSource};
+        let instrument_id = self.instrument.id;
+        let query = TailReadGuardQuery { instrument_id, from_unix: self.source.canonical_start,
+            to_unix: end, previous: Some(previous) };
+        let reader = MarketSource { client: market, instrument_id };
+        let seen = tokio::time::timeout(super::READ_TIMEOUT, reader.observe(&query, cutoff)).await
+            .map_err(|_| super::invalid("triangle guard timeout"))?.map_err(super::detector)?;
+        if seen.earliest_open != Some(self.source.canonical_start) {
+            return Err(super::invalid("triangle history origin changed"));
+        }
+        query.validated_token(Some(&seen.guard)).ok_or_else(|| super::invalid("triangle history changed or unproven"))
+    }
+}
 
 /// One caller-driven lane. No page is retained across calls; after a failed or
 /// cancelled commit the next call must read the authoritative cursor again.
@@ -37,19 +84,22 @@ impl<const B: bool> Controller<B> {
     /// snapshot up to exclusive verified_through. Neither wall time nor EOF is
     /// such proof. A nonterminal page covers only through its last actual row.
     pub(crate) async fn advance_history(
-        &mut self, market: &MarketDataClient, instrument: &CatalogInstrument, known_at: i64,
-        verified_through: i64,
+        &mut self, market: &MarketDataClient, history: &VerifiedHistory<'_>, known_at: i64,
     ) -> Result<Option<i64>, WorkerError> {
-        if instrument.id <= 0 || instrument.exchange != self.source.venue
+        let instrument = history.instrument;
+        if history.source != &self.source || instrument.id <= 0 || instrument.exchange != self.source.venue
             || self.source.instrument.split_once(':') != Some((&instrument.category, &instrument.symbol)) {
             return Err(super::invalid("fixed triangle history instrument mismatch"));
         }
         let from = self.next_open_at().await?;
-        let bound = known_at.min(verified_through);
+        let previous = history.token(&self.head.as_ref().unwrap().run.source)?;
+        let bound = known_at.min(history.through);
         let cutoff = bound.checked_sub(bound.rem_euclid(MINUTE_SECONDS))
             .ok_or_else(|| super::invalid("invalid triangle history cutoff"))?;
         if from >= cutoff { return Ok(Some(from)); }
         let to = cutoff.min(from.saturating_add(super::PAGE_BARS as i64 * MINUTE_SECONDS));
+        // Appends in [from,to) are legal before the read, not during it.
+        let captured = history.verify(market, previous, from, to).await?;
         let limit = ((to - from) / MINUTE_SECONDS) as u32;
         let query = CandlesQuery { instrument_id: instrument.id, from_unix: from, to_unix: to,
             after_unix: None, limit: Some(limit) };
@@ -82,11 +132,17 @@ impl<const B: bool> Controller<B> {
             rows.push((at, row.map(Into::into)));
         }
         drop(candles);
-        self.advance(&self.source.clone(), &rows).await
+        let confirmed = history.verify(market, captured, end, to).await?;
+        let mut head = self.head.take().unwrap();
+        head.run.source.snapshot = format!("{}/{}", self.source.snapshot, confirmed.revision);
+        let source = head.run.source.clone();
+        self.head = head.commit_page(&source, &rows).await?;
+        Ok(self.head.as_ref().map(ClaimedTriangles::next_open_at))
     }
 
     /// Return the committed next open (possibly a short page), or None on fence loss.
-    pub(crate) async fn advance(
+    #[cfg(test)]
+    async fn advance(
         &mut self, source: &Identity, rows: &[(i64, Option<TriangleMinute>)],
     ) -> Result<Option<i64>, WorkerError> {
         if source != &self.source || rows.is_empty() {
@@ -133,7 +189,23 @@ impl<const B: bool> ClaimedTriangles<B> {
              do update set generation=c.generation+1 returning generation,next_open,checkpoint")
             .bind(id.algorithm_id).bind(id.version).bind(&source.venue).bind(&source.instrument)
             .bind(source.canonical_start).bind(initial).fetch_one(&mut *tx).await?;
-        let run = FixedTriangles::restore(source, params, next, emit_from, &bytes)
+        let mut expected = source.clone();
+        if source.snapshot.starts_with("ft:") && next > source.canonical_start {
+            // Read only the revision hint; full FTv1 and detector validation below
+            // must authenticate the bytes against the caller's original identity.
+            #[derive(serde::Deserialize)]
+            struct Envelope { payload: String }
+            #[derive(serde::Deserialize)]
+            struct Payload { state: (Identity, serde::de::IgnoredAny, serde::de::IgnoredAny, serde::de::IgnoredAny, serde::de::IgnoredAny) }
+            let invalid = || super::detector(Error::InvalidCheckpoint);
+            let inner = bytes.get(..bytes.len().saturating_sub(TRAILER)).ok_or_else(invalid)?;
+            let envelope: Envelope = serde_json::from_slice(inner).map_err(|_| invalid())?;
+            let saved: Payload = serde_json::from_str(&envelope.payload).map_err(|_| invalid())?;
+            let (base, revision) = saved.state.0.snapshot.rsplit_once('/').ok_or_else(invalid)?;
+            if base != source.snapshot || revision.parse::<i64>().is_err() { return Err(invalid()); }
+            expected.snapshot = saved.state.0.snapshot;
+        }
+        let run = FixedTriangles::restore(&expected, params, next, emit_from, &bytes)
             .map_err(super::detector)?;
         let frames = params.indicator.params().timeframes.len();
         let params = serde_json::to_value(params).map_err(|e| WorkerError::Json(e.to_string()))?;
@@ -481,7 +553,8 @@ mod tests {
         use std::{collections::HashMap, sync::{Arc, Mutex}};
         let db = database().await;
         let source = Identity { venue: "fixture".into(), instrument: "linear:ABC".into(), source: "closed".into(),
-            snapshot: "v1".into(), timeframe: Timeframe::MINUTE, canonical_start: 0 };
+            snapshot: VerifiedHistory::snapshot(42, &TailReadToken { epoch:"fixture".into(), revision:"1".into() }).unwrap(),
+            timeframe: Timeframe::MINUTE, canonical_start: 0 };
         let item = CatalogInstrument { id: 42, exchange: "fixture".into(), category: "linear".into(),
             symbol: "ABC".into(), status: "active".into() };
         let rows: Vec<_> = (0..3600).map(|i| (i*60, match i {
@@ -490,6 +563,8 @@ mod tests {
         })).collect();
         let reads = Arc::new(Mutex::new(Vec::new()));
         let (received, available) = tokio::sync::watch::channel(false);
+        let appended = available.clone();
+        let (fault, guard_fault) = tokio::sync::watch::channel("valid");
         let requests = reads.clone();
         let data = Arc::new(rows.clone());
         let app = Router::new().route("/v1/candles", get(move |Query(q): Query<HashMap<String,i64>>| {
@@ -521,6 +596,30 @@ mod tests {
                 }
                 Json(serde_json::json!({"candles":candles,"nextCursorUnix":cursor}))
             }
+        })).route("/v1/candles/tail-batch", axum::routing::post(move |Json(body): Json<serde_json::Value>| {
+            let revision = if *appended.borrow() { 2 } else { 1 };
+            let failure = *guard_fault.borrow();
+            async move {
+                let guard = &body["readGuards"][0];
+                assert_eq!(guard["instrumentId"], 42);
+                assert_eq!(guard["fromUnix"], 0);
+                assert_eq!(guard["previous"]["epoch"], "fixture");
+                let prev = guard["previous"]["revision"].as_str().unwrap().parse::<i32>().unwrap();
+                let end = guard["toUnix"].as_i64().unwrap();
+                let status = match failure {
+                    "unknown" => "unknown",
+                    "during" if end > 660 => "invalid",
+                    "repair" if end > 0 && prev < 3 => "invalid",
+                    _ if prev < revision && end > 660 => "invalid",
+                    _ => "valid",
+                };
+                let current = if failure == "repair" { 3 } else { revision };
+                Json(serde_json::json!({"checkedAt":"fixture","instruments":[{
+                    "instrumentId":42,"status":"known","earliestStoredOpenTimeUnix":0,
+                    "candles":[],"missingRanges":[{"fromUnix":body["fromUnix"],"toUnix":body["toUnix"]}],
+                    "readGuard":{"status":status,"token":{"epoch":"fixture","revision":current.to_string()}}
+                }]}))
+            }
         }));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let market = MarketDataClient::new(format!("http://{}", listener.local_addr().unwrap()), "fixture");
@@ -532,28 +631,42 @@ mod tests {
             let bear: DirectionalTrianglesParams<false> = serde_json::from_value(params).unwrap();
             let mut long = Controller::start(&db.pool, &source, &bull, 0).await.unwrap();
             let wrong = CatalogInstrument { symbol: "DEF".into(), ..item.clone() };
-            assert!(long.advance_history(&market, &wrong, 719, 720).await.is_err());
-            assert_eq!(long.advance_history(&market, &item, 59, 720).await.unwrap(), Some(0));
+            let history = |through| VerifiedHistory { source: &source, instrument: &item, through };
+            assert!(long.advance_history(&market, &VerifiedHistory { instrument: &wrong, ..history(720) }, 719).await.is_err());
+            let wrong_id = CatalogInstrument { id:43, ..item.clone() };
+            assert!(long.advance_history(&market, &VerifiedHistory { instrument: &wrong_id, ..history(720) }, 719).await.is_err());
+            assert_eq!(long.advance_history(&market, &history(720), 59).await.unwrap(), Some(0));
             assert!(reads.lock().unwrap().is_empty());
             for _ in 0..4 {
-                assert!(long.advance_history(&market, &item, 719, 660).await.is_err());
+                assert!(long.advance_history(&market, &history(660), 719).await.is_err());
                 assert_eq!(long.next_open_at().await.unwrap(), 0);
             }
-            assert_eq!(long.advance_history(&market, &item, 719, 660).await.unwrap(), Some(240));
-            assert_eq!(long.advance_history(&market, &item, 719, 660).await.unwrap(), Some(660));
+            assert_eq!(long.advance_history(&market, &history(660), 719).await.unwrap(), Some(240));
+            assert_eq!(long.advance_history(&market, &history(660), 719).await.unwrap(), Some(660));
             let count = async || sqlx::query_scalar::<_,i64>("select count(*) from live_setups").fetch_one(&db.pool).await.unwrap();
             assert_eq!(count().await, 0);
-            assert_eq!(long.advance_history(&market, &item, 720, 660).await.unwrap(), Some(660));
+            assert_eq!(long.advance_history(&market, &history(660), 720).await.unwrap(), Some(660));
             received.send(true).unwrap();
-            assert_eq!(long.advance_history(&market, &item, 720, 780).await.unwrap(), Some(720));
+            let before = long.head.as_ref().unwrap().run.checkpoint().unwrap();
+            for case in ["unknown", "during"] {
+                fault.send(case).unwrap();
+                assert!(long.advance_history(&market, &history(780), 720).await.is_err());
+                assert_eq!(count().await, 0);
+                long = Controller::start(&db.pool, &source, &bull, 0).await.unwrap();
+                assert_eq!(long.head.as_ref().unwrap().run.checkpoint().unwrap(), before);
+            }
+            fault.send("valid").unwrap();
+            assert_eq!(long.advance_history(&market, &history(780), 720).await.unwrap(), Some(720));
             assert_eq!(count().await, 1);
-            assert_eq!(&reads.lock().unwrap()[4..], &[(0,660),(240,660),(660,720)]);
-            async fn finish<const B: bool>(lane: &mut Controller<B>, market: &MarketDataClient, item: &CatalogInstrument,
+            assert_eq!(&reads.lock().unwrap()[4..], &[(0,660),(240,660),(660,720),(660,720)]);
+            long = Controller::start(&db.pool, &source, &bull, 0).await.unwrap();
+            assert_eq!(long.head.as_ref().unwrap().run.source.snapshot, "ft:42:fixture:1/2");
+            async fn finish<const B: bool>(lane: &mut Controller<B>, market: &MarketDataClient, history: &VerifiedHistory<'_>,
                 reads: &Mutex<Vec<(i64,i64)>>) {
                 let mut at = lane.next_open_at().await.unwrap();
                 let mut empty_page = false;
                 while at < 216000 {
-                    let next = lane.advance_history(market, item, 216000, 216000).await.unwrap().unwrap();
+                    let next = lane.advance_history(market, history, 216000).await.unwrap().unwrap();
                     assert_eq!(reads.lock().unwrap().last(), Some(&(at, (at+60000).min(216000))));
                     empty_page |= at >= 48000 && at+60000 <= 168000;
                     assert!(next > at && next <= 216000);
@@ -561,9 +674,19 @@ mod tests {
                 }
                 assert!(empty_page);
             }
-            finish(&mut long, &market, &item, &reads).await;
+            finish(&mut long, &market, &history(216000), &reads).await;
             let mut short = Controller::start(&db.pool, &source, &bear, 0).await.unwrap();
-            finish(&mut short, &market, &item, &reads).await;
+            finish(&mut short, &market, &history(216000), &reads).await;
+            fault.send("repair").unwrap();
+            let fresh = Identity { snapshot: "ft:42:fixture:3".into(), ..source.clone() };
+            assert!(Controller::start(&db.pool, &fresh, &bull, 0).await.is_err());
+            let n = reads.lock().unwrap().len();
+            for _ in 0..2 {
+                assert!(long.advance_history(&market, &history(216060), 216060).await.is_err());
+                long = Controller::start(&db.pool, &source, &bull, 0).await.unwrap();
+                assert_eq!(long.next_open_at().await.unwrap(), 216000);
+            }
+            assert_eq!(reads.lock().unwrap().len(), n);
             eprintln!("history windows: {:?}", reads.lock().unwrap());
             for (mut detector, id) in [(TriangleDetector::new_directional(bull, 0).unwrap(), "triangles_bullish"),
                 (TriangleDetector::new_directional(bear, 0).unwrap(), "triangles_bearish")] {
