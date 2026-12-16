@@ -427,13 +427,19 @@ impl<const B: bool> Controller<B> {
             .fetch_optional(pool).await?;
         check_stop(stopped)?;
         let Some((generation, next, bytes, stored)) = saved else {
-            let emit_from = match requested {
-                EmitFrom::Initial(value) | EmitFrom::Strict(value) => value,
+            let floor = match requested {
+                EmitFrom::Initial(value) if value < 0 || value % MINUTE_SECONDS != 0 => {
+                    return Err(super::invalid("invalid fixed triangle admission floor"));
+                }
                 EmitFrom::Restore => return Err(super::invalid("fixed triangle admission floor required")),
+                EmitFrom::Strict(value) | EmitFrom::Initial(value) => value,
             };
             let source = VerifiedHistory::capture(market, instrument, known_at).await?;
             check_stop(stopped)?;
             let Some(source) = source else { return Ok(None) };
+            let emit_from = if matches!(requested, EmitFrom::Initial(_)) {
+                floor.max(source.canonical_start)
+            } else { floor };
             let head = ClaimedTriangles::claim_inner(pool, &source, params, emit_from, true, &scratch,
                 stopped.map(|flag| (instrument, flag))).await?;
             return Ok(Some(Self { pool: pool.clone(), source, params: params.clone(), emit_from, head: Some(head),
@@ -1031,6 +1037,7 @@ mod tests {
         let reads = Arc::new(AtomicUsize::new(0));
         let requests = catalogs.clone();
         let pages = reads.clone();
+        let (late_send, mut late_reads) = tokio::sync::mpsc::channel(4);
         let app = Router::new().route("/v1/instruments", get(move || {
             requests.fetch_add(1, Ordering::SeqCst);
             let list = instruments.borrow().clone();
@@ -1038,12 +1045,13 @@ mod tests {
         })).route("/v1/candles/tail-batch", post(|Json(body): Json<serde_json::Value>| async move {
             let id = &body["readGuards"][0]["instrumentId"];
             Json(json!({"checkedAt":"fixture","instruments":[{
-                "instrumentId":id,"status":"known","earliestStoredOpenTimeUnix":if id == 2 { 1 } else { 0 },
+                "instrumentId":id,"status":"known","earliestStoredOpenTimeUnix":if id == 2 { 1 } else if id == 15 { 300 } else { 0 },
                 "candles":[],"missingRanges":[{"fromUnix":body["fromUnix"],"toUnix":body["toUnix"]}],
                 "readGuard":{"status":"valid","token":{"epoch":"fixture","revision":"1"}}
             }]}))
         })).route("/v1/candles", get(move |Query(q): Query<HashMap<String,i64>>| {
             pages.fetch_add(1, Ordering::SeqCst);
+            if q["instrumentId"] == 15 { late_send.try_send(q["fromUnix"]).unwrap(); }
             async move {
             Json(json!({"candles":[{"instrumentId":q["instrumentId"],"source":"fixture","openTimeUnix":q["fromUnix"],
                 "open":"70","high":"72","low":"68","close":"70","volume":"1","quoteTurnover":"0"}],
@@ -1281,6 +1289,27 @@ mod tests {
             }).await.unwrap();
             assert_eq!(reports, 6);
             assert_eq!(saved().await, before);
+            let late = [CatalogInstrument { id:15, symbol:"LATE".into(), ..a.clone() }];
+            let stored = async || sqlx::query_as::<_, (i64,i64)>("select emit_from_open,next_open
+                from triangle_fixed_checkpoints where instrument='linear:LATE' order by algorithm_id desc")
+                .fetch_all(pool).await.unwrap();
+            for (long, short) in [(Initial(-60), Initial(121)), (Strict(120), Restore)] {
+                mixed.catalog_pass(&late, 900, long, short, &stopped, |_, pass| {
+                    assert!(pass.long.is_err() && pass.short.is_err());
+                }).await.unwrap();
+                assert!(stored().await.is_empty());
+                assert!(late_reads.try_recv().is_err());
+            }
+            for (long, short, from) in [(120,540,300), (600,660,360)] {
+                mixed.catalog_pass(&late, 900, Initial(long), Initial(short), &stopped, |_, pass| {
+                    assert_eq!(pass.long.unwrap(), PageOutcome::Advanced(from + 60));
+                    assert_eq!(pass.short.unwrap(), PageOutcome::Advanced(from + 60));
+                }).await.unwrap();
+                assert_eq!(late_reads.try_recv().unwrap(), from);
+                assert_eq!(late_reads.try_recv().unwrap(), from);
+                assert!(late_reads.try_recv().is_err());
+                assert_eq!(stored().await, [(300,from + 60), (540,from + 60)]);
+            }
             assert!(budget.try_acquire(1, capacity, 0).is_some());
         };
         tokio::select! {
