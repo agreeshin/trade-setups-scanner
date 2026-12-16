@@ -1341,11 +1341,13 @@ mod tests {
         let numeric_end = chrono::Utc::now().timestamp().div_euclid(60) * 60 - 300;
         let numeric_start = numeric_end - 600;
         let origin = numeric_start - 86400;
-        let (append, appended) = tokio::sync::watch::channel(false);
+        let (append, appended) = tokio::sync::watch::channel(numeric_end);
+        let (tails, mut resumed) = tokio::sync::watch::channel([false; 2]);
+        let reset_tails = tails.clone();
         let page_appended = appended.clone();
         let candle = move |id: i64, at: i64| {
             let i = (at - (numeric_end - 720)) / 60;
-            let c = minute(i.max(0), id == 2).unwrap();
+            let c = minute(if i == 13 { 11 } else { i.max(0) }, id == 2).unwrap();
             let spike = id == 1 && at == numeric_end - 60;
             json!({"instrumentId":id,"source":"fixture","openTimeUnix":at,
                 "open":c.open.unwrap().to_string(),"high":c.high.to_string(),"low":c.low.to_string(),
@@ -1360,7 +1362,7 @@ mod tests {
                 {"id":2,"exchange":"fixture","category":"linear","symbol":"DOWN","status":"active"}
             ]}))
         })).route("/v1/candles/tail-batch", post(move |Json(body): Json<serde_json::Value>| {
-            let extra = *appended.borrow();
+            let end = *appended.borrow();
             let from = body["fromUnix"].as_i64().unwrap();
             let to = body["toUnix"].as_i64().unwrap();
             let rows = body["readGuards"].as_array().unwrap().iter().map(|guard| {
@@ -1370,7 +1372,9 @@ mod tests {
                 "readGuard":{"status":"valid","token":{"epoch":"fixture","revision":"1"}}
                 });
                 if from >= origin {
-                    let end = numeric_end + if extra { 60 } else { 0 };
+                    if from == numeric_end + 60 && to > from + 60 {
+                        tails.send_modify(|seen| seen[id.as_u64().unwrap() as usize - 1] = true);
+                    }
                     row["earliestStoredOpenTimeUnix"] = json!(origin);
                     row["latestStoredOpenTimeUnix"] = json!(end - 60);
                     if from < end {
@@ -1389,7 +1393,7 @@ mod tests {
             trace.lock().unwrap().push((id, from));
             if q["toUnix"] >= origin {
                 let begin = from.max(origin).max(q.get("afterUnix").map_or(0, |after| after + 60));
-                let end = q["toUnix"].min(numeric_end + if *page_appended.borrow() { 60 } else { 0 });
+                let end = q["toUnix"].min(*page_appended.borrow());
                 let page_end = end.min(begin + q["limit"] * 60);
                 let candles: Vec<_> = (begin..page_end).step_by(60).map(|at| candle(id, at)).collect();
                 return std::future::ready(Json(json!({"candles":candles,"nextCursorUnix":(page_end < end).then_some(page_end-60)})));
@@ -1542,6 +1546,7 @@ mod tests {
                     }
                 }
                 let _cleanup = Cleanup(stopped.clone(), notify.clone(), fixed.abort_handle());
+                let mut ids = Vec::new();
                 let drive = async {
                     if recovery.is_none() {
                         // Enabled direction settings alone must not admit triangle work.
@@ -1559,7 +1564,6 @@ mod tests {
                         notify.notify_waiters();
                         return;
                     }
-                    let mut ids = Vec::new();
                     if mixed {
                         for id in [1,2] {
                             let (actual, long, short) = received.recv().await.unwrap();
@@ -1659,7 +1663,7 @@ mod tests {
                             assert_eq!((*open,*close), (numeric_end - 60,numeric_end));
                             if round == 1 {
                                 ids.push(*id);
-                                append.send(true).unwrap();
+                                append.send(numeric_end + 60).unwrap();
                             } else {
                                 assert_eq!(*id, ids[2]);
                                 let mut persisted = sqlx::query_scalar::<_,i32>("select id from live_setups")
@@ -1694,6 +1698,56 @@ mod tests {
                 }
                 assert!(received.try_recv().is_err());
                 assert_eq!(budget.try_acquire(slots, 1 << 30, 0).unwrap().threads(), slots);
+                if mixed {
+                    // The first worker consumed the extra minute only on the numeric side.
+                    let restored = numeric_end + 60;
+                    let stopped = Arc::new(AtomicBool::new(false));
+                    let notify = Arc::new(tokio::sync::Notify::new());
+                    let (tick, clock) = tokio::sync::watch::channel(restored);
+                    let (send, mut received) = tokio::sync::mpsc::channel(2);
+                    reads.lock().unwrap().clear();
+                    reset_tails.send([false; 2]).unwrap();
+                    let mut fixed = tokio::spawn(super::super::run(pool.clone(), market.clone(), stopped.clone(),
+                        notify.clone(), budget.fixed_reserve(), Some(super::super::TriangleTestAdmission {
+                            now_ms: Box::new(move || *clock.borrow() * 1000),
+                            report: Box::new(move |item, pass| send.try_send((item.id, pass.long, pass.short)).unwrap()),
+                        })));
+                    let _cleanup = Cleanup(stopped.clone(), notify.clone(), fixed.abort_handle());
+                    for target in [restored, restored + 60] {
+                        if target == restored {
+                            // A hot poll from both symbols proves reconstruction completed, not just stale DB rows.
+                            resumed.wait_for(|seen| *seen == [true; 2]).await.unwrap();
+                        } else {
+                            append.send(target).unwrap();
+                            tick.send(target).unwrap();
+                            notify.notify_waiters();
+                        }
+                        for id in [1,2] {
+                            let (actual, long, short) = received.recv().await.unwrap();
+                            assert_eq!((actual,long.unwrap(),short.unwrap()), (id,Advanced(target),Advanced(target)));
+                            assert_eq!(reads.lock().unwrap().iter().filter(|&&r| r == (id,target-60)).count(), 2);
+                            let key = format!("live-checkpoint:{id}");
+                            loop {
+                                let cp = setups_db::settings_get(pool, &key).await.unwrap().unwrap();
+                                assert_eq!(cp["warmupFromUnix"], origin);
+                                if cp["nextUnix"] == target {
+                                    assert_eq!(cp["consumedThroughUnix"], target);
+                                    break;
+                                }
+                                assert_eq!(cp["nextUnix"], target - 60);
+                                tokio::time::sleep(Duration::from_millis(20)).await;
+                            }
+                        }
+                        assert_eq!(sqlx::query_as::<_,(i64,i64)>("select emit_from_open,next_open from triangle_fixed_checkpoints")
+                            .fetch_all(pool).await.unwrap(), [(open_at,target); 4]);
+                        assert_eq!(sqlx::query_scalar::<_,i32>("select id from live_setups order by id")
+                            .fetch_all(pool).await.unwrap(), ids);
+                    }
+                    stopped.store(true, Ordering::SeqCst);
+                    notify.notify_waiters();
+                    tokio::time::timeout(Duration::from_secs(3), &mut fixed).await.unwrap().unwrap();
+                    assert_eq!(budget.try_acquire(slots, 1 << 30, 0).unwrap().threads(), slots);
+                }
                 db.close().await;
             }
             for (long, short, symbol, algorithm) in [(660,720,"UP","triangles_bullish"), (720,660,"DOWN","triangles_bearish")] {
@@ -1865,7 +1919,7 @@ mod tests {
             }
         };
         tokio::select! {
-            result = tokio::time::timeout(std::time::Duration::from_secs(25), verify) => result.expect("minute passes timed out"),
+            result = tokio::time::timeout(std::time::Duration::from_secs(40), verify) => result.expect("minute passes timed out"),
             result = axum::serve(listener, app) => panic!("fixture stopped: {result:?}"),
         }
     }
