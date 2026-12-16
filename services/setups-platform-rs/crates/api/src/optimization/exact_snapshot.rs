@@ -5027,6 +5027,35 @@ mod evaluation_tests {
         }
         assert_eq!(profiles().await,jobs);
 
+        // Exercise the worker's pending projection only; never claim a warmup lease.
+        assert!(db::live::pending_adaptive_slots(pool,owner).await.unwrap().is_empty());
+        for (index,enabled,visible) in [(0,true,0..1),(1,true,0..2),(0,false,1..2),(1,false,0..0)] {
+            assert!(matches!(db::profiles::set_permission(pool,owner,&jobs[index].2,enabled).await.unwrap(),
+                db::profiles::PermissionOutcome::Saved));
+            let pending = db::live::pending_adaptive_slots(pool,owner).await.unwrap();
+            assert_eq!(pending.len(),visible.len());
+            for i in visible {
+                let (generation,study,algorithm) = &jobs[i];
+                let (slot,winner) = &winners[i];
+                let candidate = pending.iter().find(|p|p.profile.slot_id==*slot).unwrap();
+                assert_eq!(candidate.expected_active_generation_id,None);
+                assert_eq!(candidate.warmup_status,"warming");
+                let profile = &candidate.profile;
+                assert_eq!(profile.owner_id,owner);
+                assert_eq!(&profile.algorithm_id,algorithm);
+                assert_eq!(profile.generation_id,*generation);
+                assert_eq!(profile.study_id,*study);
+                assert_eq!(profile.direction,if algorithm=="triangles_bullish" {"long"} else {"short"});
+                assert_eq!(profile.spec,winner["spec"]);
+                assert_eq!(profile.result,winner["result"]);
+                assert!(profile.params.is_object() && profile.analytics.is_object());
+                assert_eq!(profile.params,winner["result"]["best"]["params"]);
+                assert_eq!(profile.analytics,winner["result"]["best"]["analytics"]);
+                assert_eq!(profile.selected_cell,winner["result"]["selectedCell"]);
+            }
+        }
+        assert_eq!(profiles().await,jobs);
+
         let post_profile = async |path:&str,action:&str,body:&serde_json::Value| {
             let request = Request::post(format!("{path}/{action}"))
                 .header("x-api-key","fixture-key").header("content-type","application/json")
