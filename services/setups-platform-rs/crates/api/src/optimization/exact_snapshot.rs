@@ -2064,19 +2064,32 @@ mod evaluation_tests {
         let sides = [directional_expected::<true>(),directional_expected::<false>()];
         let mut baseline = [None,None];
         let mut sources = [0;2];
-        for order in [[0,1],[1,0]] {
-            for (index,hit) in [(order[0],false),(order[1],false),(0,true),(1,true),(0,true),(1,true)] {
-                let (id,params,expected) = &sides[index];
+        let running = async |index:usize| {
+                let (id,params,_) = &sides[index];
                 // Bind only our own fixture row. No queue consumer, market service or cache hint.
                 let row: i32 = sqlx::query_scalar("insert into replay_runs
                     (exchange_code,category,symbol,from_ts,to_ts,algorithm_id,algorithm_version,params,status,cache_hit)
                     values ('test','linear','ABC',to_timestamp(660),to_timestamp(12960),$1,'1',$2,'running',false) returning id")
                     .bind(id).bind(params).fetch_one(&pool).await.unwrap();
-                let run = setups_db::ReplayRun {
+                setups_db::ReplayRun {
                     id: row.into(), batch_id: None, exchange_code: "test".into(), category: "linear".into(), symbol: "ABC".into(),
                     from_ts: chrono::DateTime::from_timestamp(660,0).unwrap(), to_ts: chrono::DateTime::from_timestamp(12960,0).unwrap(),
                     algorithm_id: (*id).into(), algorithm_version: "1".into(), params: params.clone(), status: "running".into(), cache_hit: false,
-                };
+                }
+        };
+        for order in [[0,1],[1,0]] {
+            // A concurrent miss must not overwrite a later publication when cancelled.
+            let pending = running(order[0]).await;
+            let TriangleRoute::Miss(claim) = TriangleRun::route_directional(&pool,&pending,"admin",&Default::default(),||false)
+                .await.unwrap() else { panic!("expected cold cache") };
+            let mut claim = Some(claim);
+            for (index,hit) in [(order[0],false),(order[1],false),(0,true),(1,true),(0,true),(1,true)] {
+                if hit && let Some(claim) = claim.take() {
+                    cancel_directional_miss(&pool,&budget,claim).await;
+                }
+                let (id,_,expected) = &sides[index];
+                let run = running(index).await;
+                let row = run.id as i32;
                 match TriangleRun::route_directional(&pool,&run,"admin",&Default::default(),||false).await.unwrap() {
                     TriangleRoute::Miss(claim) => {
                         assert!(!hit,"unexpected miss: {id}");
@@ -2106,6 +2119,56 @@ mod evaluation_tests {
             assert_eq!(setups_db::runs::cache_clear_all(&pool).await.unwrap(),2);
         }
         pool.close().await;
+    }
+
+    async fn cancel_directional_miss(pool:&sqlx::PgPool,budget:&std::sync::Arc<crate::resources::ComputeBudget>,
+        claim:setups_worker::TriangleRun<'_>) {
+        use axum::{body::Body,http::Request};
+        use tower::ServiceExt;
+        use std::{sync::Arc,time::Duration};
+        let published = async || sqlx::query_scalar::<_,serde_json::Value>("select jsonb_build_array(to_jsonb(c),to_jsonb(r))
+            from replay_cache c join replay_runs r on r.id=c.quality_source_run_id where r.status='done' order by c.algorithm_id")
+            .fetch_all(pool).await.unwrap();
+        let before = published().await;
+        assert_eq!(before.len(),2);
+        let run = claim.binding();
+        let id = run.id as i32;
+        let side = if run.algorithm_id == DirectionalTrianglesParams::<true>::IDENTITY.algorithm_id {
+            setups_analytics::TradeDirection::Long
+        } else { setups_analytics::TradeDirection::Short };
+        let params = ExactSnapshot::directional_params((&run.algorithm_id,"1",side),&run.params).unwrap();
+        let snapshot = directional_replay_fixture().0;
+        let mut memory = budget.reserve_replay(12<<20).await.unwrap();
+        memory.trim_replay(snapshot.retained_bytes() as u64,8<<20);
+        let app = crate::replay::replay_router(Arc::new(crate::replay::ReplayState {
+            pool:pool.clone(),auth:Arc::new(crate::SessionAuth::new(&["fixture".into()])),
+            market_url:String::new(),market_key:String::new(),limits:Default::default(),
+        }));
+        let (tx,mut rx) = tokio::sync::mpsc::channel(1);
+        let cancel = CancellationToken::new();
+        let work = snapshot.execute_triangle_replay(pool,claim,params,660,memory,1,65536,&cancel,
+            Some(Box::new(move |at,token| if at==1020 {
+                tx.blocking_send(()).unwrap();
+                tokio::runtime::Handle::current().block_on(tokio::time::timeout(Duration::from_secs(5),token.cancelled())).unwrap();
+            })));
+        let (result,()) = tokio::join!(work,async {
+            rx.recv().await.unwrap();
+            let request = Request::post(format!("/v1/replay-runs/{id}/cancel")).header("x-api-key","fixture").body(Body::empty()).unwrap();
+            assert_eq!(app.oneshot(request).await.unwrap().status(),200);
+        });
+        assert_eq!(result.unwrap(),setups_worker::RunOutcome::Cancelled);
+        assert!(!cancel.is_cancelled());
+        budget.assert_compute_released();
+        let quality = sqlx::query_scalar::<_,serde_json::Value>("select quality from replay_runs where id=$1 and status='cancelled'
+            and not cache_hit and quality_source_run_id=id and not exists(select 1 from replay_cache where quality_source_run_id=$1)")
+            .bind(id).fetch_one(pool).await.unwrap();
+        assert_eq!(quality["state"],"in_progress");
+        assert_eq!(quality["assessedThroughUnix"],1080);
+        assert_eq!(quality["evaluatedMinutes"],5);
+        assert_eq!(quality["reasonCounts"]["missing_candle"],2);
+        assert_eq!(quality["unassessedMinutes"],198);
+        assert_eq!(published().await,before);
+        eprintln!("{side:?} cancelled={id} evaluated=5 missing=2 unassessed=198 unchanged_sources=2");
     }
 
     #[test]
