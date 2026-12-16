@@ -5,6 +5,8 @@ use setups_indicators::{Error, Identity, Timeframe, TriangleMinute};
 use sha2::{Digest, Sha256};
 use sqlx::{PgPool, Postgres, Transaction};
 use crate::WorkerError;
+use setups_mdclient::{CandlesQuery, CatalogInstrument, MarketDataClient};
+use setups_optimizer::{SnapshotCandle, exact_minutes};
 
 /// One caller-driven lane. No page is retained across calls; after a failed or
 /// cancelled commit the next call must read the authoritative cursor again.
@@ -29,6 +31,58 @@ impl<const B: bool> Controller<B> {
             self.head = Some(ClaimedTriangles::claim(&self.pool, &self.source, &self.params, self.emit_from).await?);
         }
         Ok(self.head.as_ref().unwrap().next_open_at())
+    }
+
+    /// Caller certifies immutable history (including absences) for this source
+    /// snapshot up to exclusive verified_through. Neither wall time nor EOF is
+    /// such proof. A nonterminal page covers only through its last actual row.
+    pub(crate) async fn advance_history(
+        &mut self, market: &MarketDataClient, instrument: &CatalogInstrument, known_at: i64,
+        verified_through: i64,
+    ) -> Result<Option<i64>, WorkerError> {
+        if instrument.id <= 0 || instrument.exchange != self.source.venue
+            || self.source.instrument.split_once(':') != Some((&instrument.category, &instrument.symbol)) {
+            return Err(super::invalid("fixed triangle history instrument mismatch"));
+        }
+        let from = self.next_open_at().await?;
+        let bound = known_at.min(verified_through);
+        let cutoff = bound.checked_sub(bound.rem_euclid(MINUTE_SECONDS))
+            .ok_or_else(|| super::invalid("invalid triangle history cutoff"))?;
+        if from >= cutoff { return Ok(Some(from)); }
+        let to = cutoff.min(from.saturating_add(super::PAGE_BARS as i64 * MINUTE_SECONDS));
+        let limit = ((to - from) / MINUTE_SECONDS) as u32;
+        let query = CandlesQuery { instrument_id: instrument.id, from_unix: from, to_unix: to,
+            after_unix: None, limit: Some(limit) };
+        let page = tokio::time::timeout(super::READ_TIMEOUT, market.chart_canonical_page(&query)).await
+            .map_err(|_| super::invalid("fixed triangle history timeout"))?
+            .map_err(|e| super::invalid(e.to_string()))?;
+        if page.candles.len() > limit as usize {
+            return Err(super::invalid("oversized fixed triangle history page"));
+        }
+        let end = match page.next_cursor_unix {
+            None => to,
+            Some(last) if (from..to).contains(&last) && last % MINUTE_SECONDS == 0
+                && page.candles.last().map(|r| r.candle.open_time_unix) == Some(last) => last + MINUTE_SECONDS,
+            Some(_) => return Err(super::invalid("invalid fixed triangle history cursor")),
+        };
+        let mut candles = Vec::with_capacity(page.candles.len());
+        for row in page.candles {
+            if row.source.is_empty() || row.source.len() > 128 {
+                return Err(super::invalid("invalid fixed triangle candle provenance"));
+            }
+            let c = row.candle;
+            candles.push(SnapshotCandle { instrument_id: row.instrument_id, open_time_unix: c.open_time_unix,
+                open: c.open, high: c.high, low: c.low, close: c.close, volume: c.volume,
+                quote_turnover: c.quote_turnover });
+        }
+        let invalid = |_| super::invalid("invalid fixed triangle history OHLCV or minute");
+        let mut rows = Vec::with_capacity(limit as usize);
+        for item in exact_minutes(instrument.id, from, end, &candles).map_err(invalid)? {
+            let (at, row) = item.map_err(invalid)?;
+            rows.push((at, row.map(Into::into)));
+        }
+        drop(candles);
+        self.advance(&self.source.clone(), &rows).await
     }
 
     /// Return the committed next open (possibly a short page), or None on fence loss.
@@ -416,6 +470,114 @@ mod tests {
             assert_eq!(setup.figure.timeframe, frame);
             assert_eq!(setup.direction, if B {Long} else {Short});
             assert_eq!((setup.open_time_unix,setup.close_time_unix), (5040,5100));
+        }
+        db.close().await;
+    }
+
+    #[tokio::test]
+    #[ignore = "isolated PG16 and loopback candle fixture"]
+    async fn fixed_triangles_pg_history() {
+        use axum::{Json, Router, extract::Query, routing::get};
+        use std::{collections::HashMap, sync::{Arc, Mutex}};
+        let db = database().await;
+        let source = Identity { venue: "fixture".into(), instrument: "linear:ABC".into(), source: "closed".into(),
+            snapshot: "v1".into(), timeframe: Timeframe::MINUTE, canonical_start: 0 };
+        let item = CatalogInstrument { id: 42, exchange: "fixture".into(), category: "linear".into(),
+            symbol: "ABC".into(), status: "active".into() };
+        let rows: Vec<_> = (0..3600).map(|i| (i*60, match i {
+            800..2800 => None,
+            _ => minute(i%20, i >= 2800),
+        })).collect();
+        let reads = Arc::new(Mutex::new(Vec::new()));
+        let (received, available) = tokio::sync::watch::channel(false);
+        let requests = reads.clone();
+        let data = Arc::new(rows.clone());
+        let app = Router::new().route("/v1/candles", get(move |Query(q): Query<HashMap<String,i64>>| {
+            let data = data.clone();
+            let requests = requests.clone();
+            let late_received = *available.borrow();
+            async move {
+                let (from,to) = (q["fromUnix"], q["toUnix"]);
+                assert_eq!(q["instrumentId"], 42);
+                assert_eq!(q["limit"]*60, to-from);
+                assert!(q["limit"] <= 1000 && !q.contains_key("afterUnix"));
+                let n = { let mut log = requests.lock().unwrap(); log.push((from,to)); log.len() };
+                let mut candles = Vec::new();
+                for &(at, row) in &data[(from/60) as usize..(to/60) as usize] {
+                    if at == 660 && !late_received { continue; }
+                    let Some(c) = row else { continue };
+                    candles.push(serde_json::json!({"instrumentId":42,"source":"fixture","openTimeUnix":at,
+                        "open":c.open.unwrap().to_string(),"high":c.high.to_string(),"low":c.low.to_string(),
+                        "close":c.close.to_string(),"volume":c.volume.to_string(),"quoteTurnover":"0"}));
+                }
+                let mut cursor = None;
+                match n {
+                    1 => candles[0]["instrumentId"] = 43.into(),
+                    2 => candles[0]["high"] = "1".into(),
+                    3 => candles[0]["volume"] = "invalid".into(),
+                    4 => candles[0]["openTimeUnix"] = to.into(),
+                    5 => { candles.truncate(4); cursor = Some(180); }
+                    _ => {}
+                }
+                Json(serde_json::json!({"candles":candles,"nextCursorUnix":cursor}))
+            }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let market = MarketDataClient::new(format!("http://{}", listener.local_addr().unwrap()), "fixture");
+        let verify = async {
+            let params = serde_json::json!({"signalMode":"recognition","timeframes":["1m"],
+                "atrPeriod":2,"leftBars":1,"rightBars":1,"minHeightAtr":1.0,"minWaveAtr":0.2,
+                "breakoutAtr":0.0,"minCompressionPct":20.0});
+            let bull: DirectionalTrianglesParams<true> = serde_json::from_value(params.clone()).unwrap();
+            let bear: DirectionalTrianglesParams<false> = serde_json::from_value(params).unwrap();
+            let mut long = Controller::start(&db.pool, &source, &bull, 0).await.unwrap();
+            let wrong = CatalogInstrument { symbol: "DEF".into(), ..item.clone() };
+            assert!(long.advance_history(&market, &wrong, 719, 720).await.is_err());
+            assert_eq!(long.advance_history(&market, &item, 59, 720).await.unwrap(), Some(0));
+            assert!(reads.lock().unwrap().is_empty());
+            for _ in 0..4 {
+                assert!(long.advance_history(&market, &item, 719, 660).await.is_err());
+                assert_eq!(long.next_open_at().await.unwrap(), 0);
+            }
+            assert_eq!(long.advance_history(&market, &item, 719, 660).await.unwrap(), Some(240));
+            assert_eq!(long.advance_history(&market, &item, 719, 660).await.unwrap(), Some(660));
+            let count = async || sqlx::query_scalar::<_,i64>("select count(*) from live_setups").fetch_one(&db.pool).await.unwrap();
+            assert_eq!(count().await, 0);
+            assert_eq!(long.advance_history(&market, &item, 720, 660).await.unwrap(), Some(660));
+            received.send(true).unwrap();
+            assert_eq!(long.advance_history(&market, &item, 720, 780).await.unwrap(), Some(720));
+            assert_eq!(count().await, 1);
+            assert_eq!(&reads.lock().unwrap()[4..], &[(0,660),(240,660),(660,720)]);
+            async fn finish<const B: bool>(lane: &mut Controller<B>, market: &MarketDataClient, item: &CatalogInstrument,
+                reads: &Mutex<Vec<(i64,i64)>>) {
+                let mut at = lane.next_open_at().await.unwrap();
+                let mut empty_page = false;
+                while at < 216000 {
+                    let next = lane.advance_history(market, item, 216000, 216000).await.unwrap().unwrap();
+                    assert_eq!(reads.lock().unwrap().last(), Some(&(at, (at+60000).min(216000))));
+                    empty_page |= at >= 48000 && at+60000 <= 168000;
+                    assert!(next > at && next <= 216000);
+                    at = next;
+                }
+                assert!(empty_page);
+            }
+            finish(&mut long, &market, &item, &reads).await;
+            let mut short = Controller::start(&db.pool, &source, &bear, 0).await.unwrap();
+            finish(&mut short, &market, &item, &reads).await;
+            eprintln!("history windows: {:?}", reads.lock().unwrap());
+            for (mut detector, id) in [(TriangleDetector::new_directional(bull, 0).unwrap(), "triangles_bullish"),
+                (TriangleDetector::new_directional(bear, 0).unwrap(), "triangles_bearish")] {
+                let expected: Vec<_> = rows.iter().flat_map(|&(at,row)| detector.step(at,row).unwrap()).collect();
+                assert_eq!(expected.len(), 40);
+                let saved = sqlx::query_scalar::<_,sqlx::types::Json<TriangleSetup>>(
+                    "select details from live_setups where algorithm_id=$1 order by open_time")
+                    .bind(id).fetch_all(&db.pool).await.unwrap();
+                assert_eq!(saved.into_iter().map(|s| s.0).collect::<Vec<_>>(), expected);
+            }
+        };
+        tokio::select! {
+            _ = verify => (),
+            result = axum::serve(listener, app) => panic!("fixture stopped: {result:?}"),
         }
         db.close().await;
     }
