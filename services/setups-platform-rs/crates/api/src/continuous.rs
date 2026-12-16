@@ -142,6 +142,10 @@ fn research_algorithm(id: &str) -> bool {
     crate::controls::continuous_adapter(id).is_some()
 }
 
+fn configuration_algorithm(id: &str) -> bool {
+    research_algorithm(id) || crate::optimization::triangle_direction(id).is_some()
+}
+
 // HTTP research admission is separate from the legacy numeric optimizer registry.
 fn normalize_config_with_runtime(
     config: ContinuousConfig,
@@ -154,6 +158,7 @@ fn normalize_config_with_runtime(
                 .map_err(|error| error.message)
         }
         Some(crate::controls::ContinuousAdapter::Legacy) => normalize_config(config, algorithm, &runtime.optimizer),
+        None if crate::optimization::triangle_direction(algorithm).is_some() => normalize_config(config, algorithm, &runtime.optimizer),
         None => Err("unknown_algorithm".into()),
     }
 }
@@ -504,7 +509,7 @@ async fn detail(
     if let Err(e) = guard_auth(&state.auth, &headers, false) {
         return e;
     }
-    if !research_algorithm(&id) {
+    if !configuration_algorithm(&id) {
         return response(
             StatusCode::BAD_REQUEST,
             json!({"error":"unknown_algorithm"}),
@@ -524,7 +529,7 @@ async fn configure(
     let config = serde_json::from_str::<ContinuousConfig>(&body)
         .map_err(|e| e.to_string())
         .and_then(|c| {
-            if !research_algorithm(&id) {
+            if !configuration_algorithm(&id) {
                 return Err("algorithmId differs from process identity".into());
             }
             normalize_config_with_runtime(c, &id, &state.config)
@@ -686,8 +691,12 @@ mod tests {
     }
 
     fn test_router() -> axum::Router {
+        router_with_pool(sqlx::postgres::PgPoolOptions::new().connect_lazy("postgres://invalid:invalid@127.0.0.1:1/never_connect_test").unwrap())
+    }
+
+    fn router_with_pool(pool: sqlx::PgPool) -> axum::Router {
         let state = std::sync::Arc::new(super::ContinuousState {
-            pool:sqlx::postgres::PgPoolOptions::new().connect_lazy("postgres://invalid:invalid@127.0.0.1:1/never_connect_test").unwrap(),
+            pool,
             auth:std::sync::Arc::new(crate::auth::SessionAuth::new(&["fixture-key".into()])),config:ContinuousRuntimeConfig::default(),
             notify:std::sync::Arc::new(tokio::sync::Notify::new()),available:std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
         });
@@ -753,7 +762,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn directional_continuous_config_is_typed_isolated_and_not_public() {
+    async fn directional_continuous_config_is_typed_and_configuration_only() {
         use serde_json::json;
         use tower::ServiceExt;
         let runtime = ContinuousRuntimeConfig::default();
@@ -797,8 +806,8 @@ mod tests {
                 assert!(normalize(invalid).is_err(), "{id} {field}");
             }
             assert!(!super::registered(id) && !super::research_algorithm(id));
-            assert_eq!(super::normalize_config_with_runtime(config.clone(), id, &runtime).unwrap_err(), "unknown_algorithm");
-            for (method, suffix, error) in [("PUT", "", "invalid_config"), ("POST", "/start", "unknown_algorithm")] {
+            assert_eq!(super::normalize_config_with_runtime(config.clone(), id, &runtime).unwrap(), normalized);
+            for (method, suffix, error) in [("POST", "/pause", "unknown_algorithm"), ("POST", "/start", "unknown_algorithm")] {
                 let request = axum::http::Request::builder().method(method).uri(format!("/v1/continuous-studies/{id}{suffix}"))
                     .header("x-api-key", "fixture-key").body(axum::body::Body::from(serde_json::to_string(&config).unwrap())).unwrap();
                 let result = app.clone().oneshot(request).await.unwrap();
@@ -807,6 +816,77 @@ mod tests {
                 assert_eq!(serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["error"], error);
             }
         }
+    }
+
+    #[tokio::test]
+    #[ignore = "isolated PG16 TEST_DATABASE_URL"]
+    async fn directional_continuous_config_http_pg() {
+        use serde_json::{Value, json};
+        use tower::ServiceExt;
+        async fn call(app: &axum::Router, method: &str, path: &str, body: &Value, status: u16) -> Value {
+            let request = axum::http::Request::builder().method(method).uri(path)
+                .header("x-api-key", "fixture-key").header("content-type", "application/json")
+                .body(axum::body::Body::from(body.to_string())).unwrap();
+            let result = app.clone().oneshot(request).await.unwrap();
+            let code = result.status();
+            let bytes = axum::body::to_bytes(result.into_body(), 128 * 1024).await.unwrap();
+            let value: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(code.as_u16(), status, "{method} {path}: {value}");
+            value
+        }
+        super::runtime::persistence_tests::isolated(|pool| async move {
+            let app = router_with_pool(pool.clone());
+            let mut saved = Vec::new();
+            for (id, direction, axis, timeframe) in [
+                ("triangles_bullish", "long", "bullishAscending", "1m"),
+                ("triangles_bearish", "short", "bearishDescending", "5m"),
+            ] {
+                let path = format!("/v1/continuous-studies/{id}");
+                assert_eq!(call(&app,"GET",&path,&Value::Null,200).await, super::unconfigured(id));
+                let mut config = native_config();
+                config.study["algorithmId"] = json!(id);
+                config.study["algorithmVersion"] = json!("1");
+                config.study["direction"] = json!(direction);
+                config.study["algorithmParams"] = json!({"timeframes":[timeframe],(axis):false});
+                config.study["algorithmSearch"] = json!({(axis):[true,false]});
+                let result = call(&app,"PUT",&path,&json!(config),200).await;
+                let mut expected = super::normalize_config(config,id,&ContinuousRuntimeConfig::default().optimizer).unwrap();
+                expected.adaptive_enabled = false;
+                assert_eq!(result["config"], json!(expected));
+                assert_eq!(result["status"], "stopped");
+                assert_eq!(result["desiredRunning"], false);
+                assert_eq!(result["algorithmId"], id);
+                assert_eq!(call(&app,"POST",&format!("{path}/start"),&Value::Null,400).await["error"],"unknown_algorithm");
+                for url in [format!("/v1/adaptive-profiles?algorithmId={id}"), format!("/v1/adaptive-live/{id}/permission")] {
+                    call(&app,"GET",&url,&Value::Null,400).await;
+                }
+                saved.push((path,result));
+            }
+            for (index,(path, result)) in saved.iter().enumerate() {
+                let other = &saved[1-index].1["config"];
+                call(&app,"PUT",path,other,400).await;
+                for key in ["direction", "algorithmParams", "algorithmSearch"] {
+                    let mut invalid = result["config"].clone();
+                    invalid["study"][key] = other["study"][key].clone();
+                    assert_eq!(call(&app,"PUT",path,&invalid,400).await["error"],"invalid_config");
+                }
+            }
+            for method in ["GET","PUT"] {
+                call(&app,method,"/v1/continuous-studies/triangles",&saved[0].1["config"],400).await;
+            }
+            for (path,result) in saved {
+                assert_eq!(call(&app,"GET",&path,&Value::Null,200).await,result);
+            }
+            for id in ["price_volume_spike","price_drop_volume_spike","resistance_short"] {
+                assert_eq!(call(&app,"GET",&format!("/v1/continuous-studies/{id}"),&Value::Null,200).await,super::unconfigured(id));
+            }
+            assert!(sqlx::query_scalar::<_,bool>("select (select count(*) from continuous_processes)=2
+                and not exists(select from continuous_processes where desired_running or active_generation_id is not null or active_study_id is not null)
+                and not exists(select from adaptive_live_permissions where enabled)
+                and not exists(select from continuous_generations) and not exists(select from optimization_studies)
+                and not exists(select from adaptive_profiles) and not exists(select from replay_runs)
+                and not exists(select from live_setups)").fetch_one(&pool).await.unwrap());
+        }).await;
     }
 
     #[tokio::test]

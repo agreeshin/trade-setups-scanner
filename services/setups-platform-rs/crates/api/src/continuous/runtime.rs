@@ -1614,12 +1614,12 @@ mod monitor_tests {
 }
 
 #[cfg(test)]
-mod persistence_tests {
+pub(super) mod persistence_tests {
     use super::*;
     use sqlx::{Row,postgres::{PgConnectOptions,PgPoolOptions}};
     use std::{str::FromStr,sync::atomic::AtomicUsize};
 
-    pub(super) async fn isolated<F,Fut>(body:F) where F:FnOnce(PgPool)->Fut+'static,Fut:std::future::Future<Output=()>+'static {
+    pub(in crate::continuous) async fn isolated<F,Fut>(body:F) where F:FnOnce(PgPool)->Fut+'static,Fut:std::future::Future<Output=()>+'static {
         let options=PgConnectOptions::from_str(&std::env::var("TEST_DATABASE_URL").expect("isolated TEST_DATABASE_URL required")).unwrap();
         assert!(options.get_database().is_some_and(|name|name.ends_with("_test")));
         let admin=PgPoolOptions::new().max_connections(2).connect_with(options.clone()).await.unwrap();
