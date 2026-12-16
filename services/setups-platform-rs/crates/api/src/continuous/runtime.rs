@@ -165,6 +165,47 @@ pub(crate) async fn directional_outcome(
     })
 }
 
+fn validate_no_winner(result: &core::StudyOutcome, spec: &StudyRequest) -> Result<(), JobError> {
+    let progress = &result.progress;
+    if result.best.is_some() || progress.phase != core::StudyPhase::Cleanup || progress.scorable_candidates != 0
+        || progress.elapsed_seconds < 0.0 || result.baseline.as_ref().is_some_and(|b| b.score.is_some())
+        || (progress.evaluated_candidates == 0 && (result.baseline.is_some() || result.reason != TerminationReason::TimeBudget))
+        || (result.reason == TerminationReason::TrialBudget && progress.evaluated_candidates != spec.max_trials) {
+        return Err(JobError::new("resume_search_result_invalid", "Inconsistent directional no-winner result"));
+    }
+    Ok(())
+}
+
+/// Explicit opt-in only. Never accept a caller-provided outcome as authority to advance a slot.
+#[allow(dead_code)]
+pub(crate) async fn finalize_directional_no_winner(
+    pool: &PgPool, job: &ChainJob, config: &ContinuousRuntimeConfig,
+    budget: &Arc<crate::resources::ComputeBudget>, cancel: &CancellationToken,
+) -> Result<(), JobError> {
+    if cancel.is_cancelled() { return Err(interrupted()); }
+    let (spec, _) = super::directional_study_request(job, &config.optimizer)
+        .map_err(|e| JobError::new("invalid_persisted_spec", e))?;
+    let persistence = Persistence::default();
+    {
+        let _grant = budget.try_acquire(1, config.optimizer.max_working_bytes as u64, 0)
+            .ok_or_else(|| JobError::new("resource_limit", "Directional finalization exceeds available budget"))?;
+        if let Some(value) = persistence.call("completed", || recovery::completed_directional_no_winner(pool,job)).await? {
+            let result = decode_directional_result(value.clone(), &spec)?;
+            validate_no_winner(&result, &spec)?;
+            if json!(result) != value { return Err(invalid_gate()); }
+            return Ok(());
+        }
+    }
+    let gate = directional_outcome(pool,job,config,budget,cancel).await?;
+    if gate.accepted || gate.mean.is_some() || gate.selected.is_some() || gate.result != json!({"best":null,"reason":"no_winner"}) {
+        return Err(JobError::new("directional_winner_present", "Only a confirmed no-winner search can be finalized"));
+    }
+    if cancel.is_cancelled() || !persistence.call("finalize", || db::finalize(pool,job,&gate.result,false,None,None)).await? {
+        return Err(interrupted());
+    }
+    Ok(())
+}
+
 /// Read only: a missing decision must not trigger the analytics path.
 async fn read_directional_decision(
     pool: &PgPool, job: &ChainJob, config: &ContinuousRuntimeConfig,
@@ -178,17 +219,12 @@ async fn read_directional_decision(
     let state = Persistence::default().call("load", || recovery::load(pool, job, &id)).await?;
     if cancel.is_cancelled() { return Err(interrupted()); }
     let value = state.search_result.ok_or_else(|| JobError::new("search_result_missing", "Directional search not completed"))?;
-    // Missing Option fields deserialize as None, but only explicit null is a completed nonpass.
-    let empty = value.get("best").is_some_and(Value::is_null);
+    if value.get("best").is_none() {
+        return Err(JobError::new("resume_search_result_invalid", "Missing directional best field"));
+    }
     let result = decode_directional_result(value, &spec)?;
     let Some(best) = result.best else {
-        let progress = &result.progress;
-        if !empty || progress.phase != core::StudyPhase::Cleanup || progress.scorable_candidates != 0
-            || progress.elapsed_seconds < 0.0 || result.baseline.as_ref().is_some_and(|b| b.score.is_some())
-            || (progress.evaluated_candidates == 0 && (result.baseline.is_some() || result.reason != TerminationReason::TimeBudget))
-            || (result.reason == TerminationReason::TrialBudget && progress.evaluated_candidates != spec.max_trials) {
-            return Err(JobError::new("resume_search_result_invalid", "Inconsistent directional no-winner result"));
-        }
+        validate_no_winner(&result, &spec)?;
         let saved = json!(result);
         if !state.snapshot_committed || state.replay_committed || state.gate.is_some()
             || !Persistence::default().call("no_winner", || recovery::directional_no_winner(pool, job, &saved)).await? {

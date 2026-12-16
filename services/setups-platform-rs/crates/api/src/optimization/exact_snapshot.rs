@@ -3593,6 +3593,9 @@ mod evaluation_tests {
                 crate::continuous::runtime::run_directional_chain(&pool,j,&runtime,&budget,cancel,shutdown,now,None).await;
             if integrated && !interrupt_search {
                 drop(restored);
+                let finalize = async |j: &scheduler::ChainJob| crate::continuous::runtime::finalize_directional_no_winner(
+                    &pool,j,&runtime,&budget,&cancel).await;
+                assert_eq!(finalize(&resumed).await.unwrap_err().code,"search_result_missing");
                 let now = deadline - chrono::Duration::seconds(5);
                 let stopped = CancellationToken::new();
                 stopped.cancel();
@@ -3635,11 +3638,37 @@ mod evaluation_tests {
                 let next = scheduler::claim_owner(&pool,"integrated").await.unwrap().unwrap();
                 scheduler::recover_owner(&pool,&next).await.unwrap();
                 assert!(chain(&resumed,now,&cancel,&shutdown).await.is_err());
+                let stale = resumed.clone();
+                assert!(finalize(&stale).await.is_err());
                 let resumed = recovery::active_job(&pool,&next).await.unwrap().unwrap();
                 assert_eq!(identity(&resumed),identity(&job));
                 let again = chain(&resumed,deadline+chrono::Duration::hours(1),&cancel,&shutdown).await.unwrap();
                 assert_eq!((again.result,again.accepted,again.mean,again.selected),(first.result,first.accepted,first.mean,first.selected));
                 assert_eq!(rows().await,saved);
+                if winner {
+                    assert_eq!(finalize(&resumed).await.unwrap_err().code,"directional_winner_present");
+                    assert_eq!(rows().await,saved);
+                } else {
+                    let completed = async || sqlx::query_as::<_,(String,String,String,i32)>(r#"select g.xmin::text,s.xmin::text,p.xmin::text,p.next_slot
+                        from continuous_generations g join optimization_studies s on s.id=g.study_id
+                        join continuous_processes p on p.owner_id=g.owner_id and p.algorithm_id=g.algorithm_id
+                        where g.id=$1 and g.status='completed' and g.phase='completed' and g.accepted=false
+                        and g.result='{"best":null,"reason":"no_winner"}'::jsonb and s.status='completed'
+                        and s.result->'best'='null'::jsonb and g.replay_batch_id is null and g.replay_manifest is null
+                        and p.active_generation_id is null and p.active_study_id is null and p.phase='queued'
+                        and not exists(select 1 from adaptive_profile_handoffs where generation_id=g.id)
+                        and not exists(select 1 from continuous_runtime_artifacts where generation_id=g.id)
+                        and not exists(select 1 from continuous_frozen_chunks where generation_id=g.id)
+                        and not exists(select 1 from replay_batches where continuous_generation_id=g.id)
+                        and not exists(select 1 from replay_runs where continuous_generation_id=g.id)"#)
+                        .bind(job.generation_id).fetch_one(&pool).await.unwrap();
+                    finalize(&resumed).await.unwrap();
+                    let committed = completed().await;
+                    assert_eq!(committed.1,saved.5);
+                    assert!(finalize(&stale).await.is_err());
+                    finalize(&resumed).await.unwrap();
+                    assert_eq!(completed().await,committed);
+                }
                 budget.assert_compute_released();
                 assert!(db::stop(&pool,id,id).await.unwrap());
                 scheduler::drain_stops(&pool,&next).await.unwrap();

@@ -268,20 +268,47 @@ pub async fn save_checkpoint(
 pub async fn directional_no_winner(pool: &PgPool, job: &ChainJob, result: &Value) -> Result<bool, DbError> {
     let mut tx = pool.begin().await?;
     if !scheduler::fenced(&mut tx, job).await? { return Ok(false); }
-    let valid = sqlx::query_scalar(r#"select exists(
+    let valid = directional_no_winner_in(&mut tx, job, Some(result)).await?;
+    tx.commit().await?;
+    Ok(valid)
+}
+
+pub(super) async fn directional_no_winner_in(tx: &mut Transaction<'_, Postgres>, job: &ChainJob, result: Option<&Value>) -> Result<bool, DbError> {
+    Ok(sqlx::query_scalar(r#"select exists(
         select 1 from continuous_generations g join optimization_studies s on s.id=g.study_id
         join continuous_runtime_artifacts a on a.generation_id=g.id
         where g.id=$1 and s.id=$2 and s.continuous_generation_id=g.id and s.origin='continuous'
-        and s.status='completed' and s.result=$3 and s.progress=s.result->'progress'
+        and s.status='completed' and ($3::jsonb is null or s.result=$3) and s.progress=s.result->'progress'
+        and s.result->'best'='null'::jsonb and s.result->>'reason' in ('time_budget','trial_budget','space_exhausted')
+        and a.snapshot_manifest is not null
         and g.result is null and g.accepted is null and g.expectancy_artifact_id is null
         and g.replay_manifest is null and g.replay_batch_id is null
         and a.gate_result is null and a.gate_accepted is null and a.gate_selected is null
         and a.gate_mean is null and not coalesce(a.gate_expectancy_required,false)
         and not exists(select 1 from replay_batches where continuous_generation_id=g.id)
         and not exists(select 1 from replay_runs where continuous_generation_id=g.id))"#)
-        .bind(job.generation_id).bind(job.study_id).bind(result).fetch_one(&mut *tx).await?;
+        .bind(job.generation_id).bind(job.study_id).bind(result).fetch_one(&mut **tx).await?)
+}
+
+/// A completed generation no longer has a runtime identity or an active process head.
+pub async fn completed_directional_no_winner(pool: &PgPool, job: &ChainJob) -> Result<Option<Value>, DbError> {
+    let mut tx = pool.begin().await?;
+    if !scheduler::owns(&mut tx, &job.lease).await? { return Err(DbError::Json("directional lease lost".into())); }
+    let saved = sqlx::query_scalar::<_,Value>(r#"select s.result from continuous_generations g
+        join optimization_studies s on s.id=g.study_id and s.continuous_generation_id=g.id
+        where g.id=$1 and g.owner_id=$2 and g.algorithm_id=$3 and g.config_revision=$4 and g.slot_id=$5
+        and g.study_id=$6 and g.lease_token=$7 and g.spec=$8 and g.observation_cutoff=$9
+        and g.execution_started_at=$10 and g.research_deadline=$11 and g.status='completed' and g.accepted=false
+        and g.result='{"best":null,"reason":"no_winner"}'::jsonb and s.status='completed' and s.origin='continuous'
+        and s.progress=s.result->'progress' and g.replay_batch_id is null and g.replay_manifest is null
+        and not exists(select 1 from adaptive_profile_handoffs where generation_id=g.id)
+        and not exists(select 1 from replay_batches where continuous_generation_id=g.id)
+        and not exists(select 1 from replay_runs where continuous_generation_id=g.id)"#)
+        .bind(job.generation_id).bind(&job.lease.owner_id).bind(&job.algorithm_id).bind(job.config_revision)
+        .bind(job.slot_id).bind(job.study_id).bind(job.lease.token).bind(&job.spec).bind(job.observation_cutoff)
+        .bind(job.execution_started_at).bind(job.research_deadline).fetch_optional(&mut *tx).await?;
     tx.commit().await?;
-    Ok(valid)
+    Ok(saved)
 }
 
 pub async fn save_gate(

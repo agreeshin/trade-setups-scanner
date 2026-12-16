@@ -690,6 +690,11 @@ async fn finalize_inner(
     // Process -> slot, like scan commit and promotion. No market/CPU work here.
     sqlx::query("select owner_id from continuous_processes where owner_id=$1 and algorithm_id=$2 for update")
         .bind(&job.lease.owner_id).bind(&job.algorithm_id).execute(&mut *tx).await?;
+    if reason == "no_winner" && matches!(job.algorithm_id.as_str(), "triangles_bullish" | "triangles_bearish")
+        && (result != &json!({"best":null,"reason":"no_winner"}) || mean.is_some() || selected.is_some()
+            || !super::recovery::directional_no_winner_in(&mut tx, job, None).await?) {
+        return Err(DbError::Json("directional no-winner state changed".into()));
+    }
     let ready: bool=sqlx::query_scalar("select exists(select 1 from continuous_generations g join optimization_studies s on s.id=g.study_id where g.id=$1 and s.status='completed' and not exists(select 1 from continuous_runtime_artifacts a where a.generation_id=g.id and a.gate_expectancy_required and g.expectancy_artifact_id is null) and (not $2 or (g.replay_batch_id is not null and g.replay_manifest is not null and exists(select 1 from replay_runs r where r.batch_id=g.replay_batch_id) and not exists(select 1 from replay_runs r where r.batch_id=g.replay_batch_id and r.status<>'done'))))")
         .bind(job.generation_id).bind(accepted).fetch_one(&mut *tx).await?;
     if !ready
