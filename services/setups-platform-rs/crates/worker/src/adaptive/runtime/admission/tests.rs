@@ -253,12 +253,28 @@ async fn directional_claim_shared_lane_pg() {
             let before = snapshot(&pool,generation).await;
             assert_eq!(before["attempt"],0);
             assert!(live::claim_pending_warmup_at(&pool,candidate,"ordinary",3600).await.unwrap().is_none());
+            for anchor in [-60,3601,i64::MAX/60*60] {
+                assert!(live::claim_directional_fixture(&pool,candidate,"invalid",anchor).await.is_err());
+            }
+            for key in ["algorithmId","algorithmVersion","direction"] {
+                let mut wrong = candidate.clone();
+                wrong.profile.spec[key] = json!("wrong");
+                assert!(live::claim_directional_fixture(&pool,&wrong,"invalid",3600).await.unwrap().is_none());
+            }
+            let mut wrong = candidate.clone();
+            wrong.profile.params["atrPeriod"] = json!(0);
+            assert!(live::claim_directional_fixture(&pool,&wrong,"invalid",3600).await.unwrap().is_none());
+            wrong.profile.result["best"]["params"] = wrong.profile.params.clone();
+            assert!(live::claim_directional_fixture(&pool,&wrong,"invalid",3600).await.is_err());
+            wrong.profile.params = json!({"signalMode":"retest"});
+            wrong.profile.result["best"]["params"] = wrong.profile.params.clone();
+            assert!(live::claim_directional_fixture(&pool,&wrong,"invalid",3600).await.unwrap().is_none());
             assert_eq!(snapshot(&pool,generation).await,before);
         }
         for i in 0..2 {
             let p = &candidates[i].profile;
             let peer = &candidates[1-i];
-            let lease = live::claim_directional_fixture(&pool,&candidates[i],"holder",init.clone()).await.unwrap().unwrap();
+            let lease = live::claim_directional_fixture(&pool,&candidates[i],"holder",3600).await.unwrap().unwrap();
             assert_eq!((lease.slot_id,lease.generation_id,lease.config_revision),(p.slot_id,p.generation_id,p.config_revision));
             assert_eq!(lease.algorithm_id,p.algorithm_id);
             assert_eq!(lease.initialization,init);
@@ -266,9 +282,14 @@ async fn directional_claim_shared_lane_pg() {
             let before = snapshot(&pool,peer.profile.generation_id).await;
             assert_eq!(before["attempt"],0);
             assert_eq!(before["generation"],p.generation_id);
-            assert!(live::claim_directional_fixture(&pool,peer,"contender",init.clone()).await.unwrap().is_none());
+            assert!(live::claim_directional_fixture(&pool,peer,"contender",3600).await.unwrap().is_none());
             assert_eq!(snapshot(&pool,peer.profile.generation_id).await,before);
             assert!(live::release_pending_warmup(&pool,&lease).await.unwrap());
+            // Reuse stale metadata so only the durable initializer can preserve the first anchor.
+            let retry = live::claim_directional_fixture(&pool,&candidates[i],"retry",7200).await.unwrap().unwrap();
+            assert_eq!(retry.initialization,init);
+            assert!(retry.token > lease.token);
+            assert!(live::release_pending_warmup(&pool,&retry).await.unwrap());
             let released = snapshot(&pool,p.generation_id).await;
             assert_eq!(released["attempt"],0);
             assert!(released["deadline"].is_null() && released["owner"].is_null() && released["generation"].is_null());

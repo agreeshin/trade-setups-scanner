@@ -518,10 +518,21 @@ pub async fn claim_directional_fixture(
     pool: &PgPool,
     pending: &PendingAdaptiveSlot,
     worker: &str,
-    initialization: LiveInitialization,
+    anchor: i64,
 ) -> Result<Option<WarmupLease>, DbError> {
     use setups_domain::triangles::DirectionalTrianglesParams;
     valid_worker(worker)?;
+    if anchor < 0 || anchor % 60 != 0 {
+        return Err(DbError::Json("invalid directional live anchor".into()));
+    }
+    let initialization = LiveInitialization {
+        version: 1,
+        anchor_close_unix: anchor,
+        // As for native admission, the instrument owns its canonical history origin.
+        detector_from_open_unix: 0,
+        emit_from_close_unix: anchor.checked_add(60)
+            .ok_or_else(|| DbError::Json("directional live anchor overflow".into()))?,
+    };
     let p = &pending.profile;
     let identity = match p.direction.as_str() {
         "long" => DirectionalTrianglesParams::<true>::IDENTITY,
@@ -531,6 +542,23 @@ pub async fn claim_directional_fixture(
     if p.algorithm_id != identity.algorithm_id || p.spec["algorithmId"] != identity.algorithm_id
         || p.spec["algorithmVersion"] != identity.version || p.spec["direction"] != p.direction
     {
+        return Ok(None);
+    }
+    let winner = &p.result["best"]["params"];
+    if winner != &p.params {
+        return Ok(None);
+    }
+    if p.direction == "long" {
+        serde_json::from_value::<DirectionalTrianglesParams<true>>(winner.clone()).map_err(crate::json_error)?;
+    } else {
+        serde_json::from_value::<DirectionalTrianglesParams<false>>(winner.clone()).map_err(crate::json_error)?;
+    }
+    let matches: bool = sqlx::query_scalar("select exists(select 1 from continuous_generations
+        where id=$1 and slot_id=$2 and study_id=$3 and owner_id=$4 and algorithm_id=$5 and accepted
+        and spec=$6 and result=$7)")
+        .bind(p.generation_id).bind(p.slot_id).bind(p.study_id).bind(&p.owner_id)
+        .bind(&p.algorithm_id).bind(&p.spec).bind(&p.result).fetch_one(pool).await?;
+    if !matches {
         return Ok(None);
     }
     recover_pending_warmups(pool, &p.owner_id).await?;
