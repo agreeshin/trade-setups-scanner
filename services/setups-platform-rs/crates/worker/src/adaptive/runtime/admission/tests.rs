@@ -421,35 +421,48 @@ async fn check_directional_prefix<const B: bool>(pool: &PgPool, candidate: &live
             fault.send(true).unwrap();
             assert!(prepare(&retry,p).await.unwrap_err().to_string().contains("triangle history changed or unproven"));
             fault.send(false).unwrap();
-            assert!(!prepare(lease,p).await.unwrap());
+            assert!(prepare(lease,p).await.unwrap().is_none());
             let mut stale = p.clone();
             stale.study_id += 1;
-            assert!(!prepare(&retry,&stale).await.unwrap());
+            assert!(prepare(&retry,&stale).await.unwrap().is_none());
             let mut multiple = p.clone();
             multiple.spec["instruments"].as_array_mut().unwrap().push(json!({"exchange":"test","category":"linear","symbol":"OTHER"}));
-            assert!(!prepare(&retry,&multiple).await.unwrap());
+            assert!(prepare(&retry,&multiple).await.unwrap().is_none());
             let mut shifted = retry.clone();
             shifted.initialization.emit_from_close_unix += 60;
-            assert!(!prepare(&shifted,p).await.unwrap());
-            assert!(!live::rollback_first_triangle(pool,&retry,p,id,&saved,&changed).await.unwrap());
-            assert!(!live::rollback_first_triangle(pool,&retry,p,id,&foreign,&foreign_bytes).await.unwrap());
+            assert!(prepare(&shifted,p).await.unwrap().is_none());
+            assert!(live::rollback_first_triangle(pool,&retry,p,id,&saved,&changed).await.unwrap().is_none());
+            assert!(live::rollback_first_triangle(pool,&retry,p,id,&foreign,&foreign_bytes).await.unwrap().is_none());
             setups_db::settings_set(pool,"live",&json!({"enabled":false})).await.unwrap();
-            assert!(!live::rollback_first_triangle(pool,&retry,p,id,&saved,&body).await.unwrap());
+            assert!(live::rollback_first_triangle(pool,&retry,p,id,&saved,&body).await.unwrap().is_none());
             setups_db::settings_set(pool,"live",&json!({"enabled":true})).await.unwrap();
             sqlx::query("insert into adaptive_live_checkpoints(slot_id,instrument_key,generation_id,state)
                 values($1,'test/linear/EXISTING',$2,'{}')").bind(retry.slot_id).bind(retry.generation_id)
                 .execute(pool).await.unwrap();
-            assert!(!prepare(&retry,p).await.unwrap());
+            assert!(prepare(&retry,p).await.unwrap().is_none());
             assert_eq!(sqlx::query("delete from adaptive_live_checkpoints where slot_id=$1 and instrument_key='test/linear/EXISTING'
                 and generation_id=$2 and state='{}'").bind(retry.slot_id).bind(retry.generation_id)
                 .execute(pool).await.unwrap().rows_affected(),1);
             assert_pending("ready",Some(3600)).await;
-            assert!(prepare(&retry,p).await.unwrap());
+            let mut active = prepare(&retry,p).await.unwrap().unwrap();
             assert_pending("ready",Some(3600)).await;
             assert!(!sqlx::query_scalar::<_,bool>("select exists(select 1 from triangle_active_checkpoints where slot_id=$1)")
                 .bind(retry.slot_id).fetch_one(pool).await.unwrap());
             assert_eq!(load(&retry,id).await.unwrap(),original);
-            restored
+            assert_eq!((active.cursor,active.emit_from),(3600,3660));
+            assert_eq!(active.winner,p.params);
+            drop(restored);
+            fault.send(true).unwrap();
+            let err = VerifiedHistory::restore_active_triangle::<B>(&market,&instrument,&active).await.err().unwrap();
+            assert!(err.to_string().contains("triangle history changed or unproven"));
+            fault.send(false).unwrap();
+            let winner = active.winner.clone();
+            active.winner["signalMode"] = json!("retest");
+            assert!(VerifiedHistory::restore_active_triangle::<B>(&market,&instrument,&active).await.is_err());
+            active.winner = winner;
+            let detector = VerifiedHistory::restore_active_triangle::<B>(&market,&instrument,&active).await.unwrap();
+            assert_eq!(detector.encode_checkpoint(&active.source).unwrap(),reference.encode_checkpoint(&source).unwrap());
+            detector
         } => result,
         result = &mut server => panic!("loopback stopped: {result:?}"),
     };

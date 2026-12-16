@@ -319,6 +319,26 @@ pub(crate) struct VerifiedHistory<'a> {
 }
 
 impl VerifiedHistory<'_> {
+    /// Detached first-activation payload: no SQL transaction is needed for market I/O.
+    pub(crate) async fn restore_active_triangle<const B: bool>(market: &MarketDataClient,
+        instrument: &CatalogInstrument, active: &setups_db::continuous::live::ActiveTriangleCheckpoint)
+        -> Result<TriangleDetector, WorkerError> {
+        let source = &active.source;
+        if active.algorithm_id != DirectionalTrianglesParams::<B>::IDENTITY.algorithm_id
+            || active.instrument_id != instrument.id || source.venue != instrument.exchange
+            || source.instrument != format!("{}:{}",instrument.category,instrument.symbol)
+            || source.source != "closed" || source.timeframe != Timeframe::MINUTE
+            || source.canonical_start < 0 || source.canonical_start >= active.cursor
+            || active.cursor.checked_add(MINUTE_SECONDS) != Some(active.emit_from) {
+            return Err(super::detector(Error::IncompatibleCheckpoint));
+        }
+        let history = VerifiedHistory { source, instrument };
+        history.verify(market,history.token(source)?,active.cursor,active.cursor).await?;
+        let params: DirectionalTrianglesParams<B> = serde_json::from_value(active.winner.clone())
+            .map_err(|_| super::invalid("invalid active triangle winner"))?;
+        TriangleDetector::from_directional_checkpoint(&active.body,source,&params,active.cursor).map_err(super::detector)
+    }
+
     #[cfg(all(test, feature = "replay-test-support"))]
     pub(crate) async fn verify_fixture(market: &MarketDataClient, instrument: &CatalogInstrument,
         source: &Identity, previous: Option<TailReadToken>, end: i64, cutoff: i64)
