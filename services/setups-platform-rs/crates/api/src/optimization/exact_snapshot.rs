@@ -3518,10 +3518,10 @@ mod evaluation_tests {
         let cancel = CancellationToken::new();
         let mut previous_gate = None;
         let mut previous_batch = None;
-        for (id, side, losses, threshold, min_closed) in [("triangles_bullish", "long"), ("triangles_bearish", "short")]
+        for (id, side, losses, threshold, min_closed, expired) in [("triangles_bullish", "long"), ("triangles_bearish", "short")]
             .into_iter().flat_map(|(id, side)| [(0,1.125), (0,1.5), (1,1.125), (3,1.125), (1,1.5), (3,1.5)]
-                .map(|(losses,threshold)| (id, side, losses, threshold, 1)).into_iter()
-                .chain([(id, side, 0, 1.125, 2)])) {
+                .map(|(losses,threshold)| (id, side, losses, threshold, 1, false)).into_iter()
+                .chain([(id, side, 0, 1.125, 2, false), (id, side, 0, 1.125, 1, true)])) {
             let market = mixed_market().1;
             let config = serde_json::from_value(json!({
                 "minMeanExpectancy":threshold,
@@ -3587,23 +3587,28 @@ mod evaluation_tests {
                 &pool,j,&runtime,&budget,&cancel,&shutdown,now).await;
             let outcome = async |j: &scheduler::ChainJob| crate::continuous::runtime::directional_outcome(
                 &pool,j,&runtime,&budget,&cancel).await;
-            if min_closed == 2 {
+            if min_closed == 2 || expired {
                 drop(restored);
                 assert_eq!(outcome(&resumed).await.err().unwrap().code,"search_result_missing");
-                let Completed(empty) = finish(&resumed,deadline-chrono::Duration::seconds(5)).await.unwrap() else { panic!() };
-                assert_eq!(empty.reason,TerminationReason::TrialBudget);
-                assert_eq!((empty.progress.evaluated_candidates,empty.progress.scorable_candidates,empty.detector_passes),(2,0,4));
+                let now = if expired { deadline + chrono::Duration::microseconds(1) } else { deadline - chrono::Duration::seconds(5) };
+                let Completed(empty) = finish(&resumed,now).await.unwrap() else { panic!() };
+                assert_eq!((empty.reason,empty.progress.evaluated_candidates,empty.progress.scorable_candidates,empty.detector_passes),
+                    if expired { (TerminationReason::TimeBudget,0,0,0) } else { (TerminationReason::TrialBudget,2,0,4) });
+                if expired { assert!(empty.baseline.is_none() && empty.progress.best_score.is_none()); }
                 assert!(empty.best.is_none());
                 let verify = async |j: &scheduler::ChainJob| {
                     let row = async || sqlx::query_as::<_,(String,String,String)>("select g.xmin::text,s.xmin::text,a.xmin::text
                         from continuous_generations g join optimization_studies s on s.id=g.study_id
                         join continuous_runtime_artifacts a on a.generation_id=g.id where g.id=$1 and g.status='running'
                         and g.result is null and g.accepted is null and g.replay_batch_id is null and g.replay_manifest is null
-                        and a.gate_result is null and a.gate_accepted is null and s.status='completed' and s.result=$2
+                        and a.gate_result is null and a.gate_accepted is null and s.status='completed' and s.result=$2 and g.research_deadline=$3
                         and not exists(select 1 from replay_batches where continuous_generation_id=g.id)
                         and not exists(select 1 from replay_runs where continuous_generation_id=g.id)")
-                        .bind(j.generation_id).bind(json!(empty)).fetch_one(&pool).await.unwrap();
+                        .bind(j.generation_id).bind(json!(empty)).bind(deadline).fetch_one(&pool).await.unwrap();
                     let before = row().await;
+                    assert_eq!(j.research_deadline,Some(deadline));
+                    assert_eq!(finish(j,deadline+chrono::Duration::hours(1)).await.unwrap(),Completed(empty.clone()));
+                    assert!(crate::continuous::runtime::directional_recommendation(&pool,j,&runtime,&budget,&cancel).await.unwrap().is_none());
                     let result = outcome(j).await.unwrap();
                     assert_eq!(result.result,json!({"best":null,"reason":"no_winner"}));
                     assert_eq!((result.accepted,result.mean,result.selected),(false,None,None));
@@ -3611,14 +3616,18 @@ mod evaluation_tests {
                     budget.assert_compute_released();
                 };
                 verify(&resumed).await;
+                sqlx::query("update continuous_frozen_chunks set checksum=repeat('0',64) where generation_id=$1")
+                    .bind(job.generation_id).execute(&pool).await.unwrap();
+                assert!(restore(&resumed).await.is_err());
+                verify(&resumed).await;
                 scheduler::release(&pool,&next).await.unwrap();
                 let next = scheduler::claim_owner(&pool,"empty").await.unwrap().unwrap();
                 scheduler::recover_owner(&pool,&next).await.unwrap();
+                assert!(next.token > resumed.lease.token);
+                assert!(finish(&resumed,now).await.is_err());
                 assert!(outcome(&resumed).await.is_err());
                 let resumed = recovery::active_job(&pool,&next).await.unwrap().unwrap();
                 assert_eq!(identity(&resumed),identity(&job));
-                sqlx::query("update continuous_frozen_chunks set checksum=repeat('0',64) where generation_id=$1")
-                    .bind(job.generation_id).execute(&pool).await.unwrap();
                 assert!(restore(&resumed).await.is_err());
                 verify(&resumed).await;
                 let replace = async |value: serde_json::Value| sqlx::query("update optimization_studies set result=$2 where id=$1")
