@@ -4472,6 +4472,52 @@ mod evaluation_tests {
             assert_eq!(catalog_id(&frozen.catalog, &frozen.spec.instruments[1]).unwrap(), 43);
             assert!(budget.try_acquire(1, 64 << 20, 0).is_none());
             assert!(budget.try_acquire(1, 1 << 20, 0).is_some());
+            let per_instrument = (CONTROL_BYTES + 812 * 4 * size_of::<(i64, ExactOhlcv)>()) as u64;
+            let (tx, mut pages) = tokio::sync::mpsc::channel(1);
+            let (paused, task) = mock_market(None, false, Some(tx)).await;
+            for count in 1..=2 {
+                let mut scope = job.clone();
+                let instruments = json!(&job.spec["instruments"].as_array().unwrap()[..count]);
+                scope.spec["instruments"] = instruments.clone();
+                scope.config["study"]["instruments"] = instruments;
+                let peak = (32 << 20) + count as u64 * per_instrument;
+                for (ceiling, reservation) in [(8 << 30, peak), (1 << 20, 1 << 20)] {
+                    let mut limits = runtime.clone();
+                    limits.optimizer.max_snapshot_bytes = ceiling;
+                    let exact = ComputeBudget::new(0,0,reservation);
+                    let read = acquire_directional_snapshot(&scope,&limits,&paused,"fixture",&exact,&cancel);
+                    let observe = async {
+                        for _ in 0..count {
+                            let release = pages.recv().await.unwrap();
+                            assert_eq!(exact.io_reservation(),reservation);
+                            release.send(()).unwrap();
+                        }
+                    };
+                    let (result,()) = tokio::time::timeout(std::time::Duration::from_secs(5),async {
+                        tokio::join!(read,observe)
+                    }).await.unwrap();
+                    let snapshot = result.unwrap();
+                    assert_eq!(snapshot.snapshots.len(),count);
+                    for (actual,reference) in snapshot.snapshots.iter().zip(&frozen.snapshots) {
+                        assert_eq!(actual.instrument_id,reference.instrument_id);
+                        assert_eq!(actual.rows,reference.rows);
+                    }
+                    let usage = exact.compute_usage();
+                    assert_eq!((usage.0,usage.2),(0,0));
+                    assert!(usage.1>0 && usage.1<reservation);
+                    eprintln!("{side} instruments={count} ceiling={ceiling} reserved={reservation} retained={}",usage.1);
+                    drop(snapshot);
+                    exact.assert_compute_released();
+                }
+                let short = ComputeBudget::new(0,0,peak-1);
+                let refused = acquire_directional_snapshot(&scope,&runtime,&url,"fixture",&short,&cancel).await;
+                assert_eq!(refused.err().unwrap().code,"resource_limit");
+                short.assert_compute_released();
+            }
+            let mut tiny = runtime.clone();
+            tiny.optimizer.max_snapshot_bytes = CONTROL_BYTES;
+            let refused = acquire_directional_snapshot(&job,&tiny,&url,"fixture",&budget,&cancel).await;
+            assert_eq!(refused.err().unwrap().code,"resource_limit");
             drop(frozen);
             budget.assert_compute_released();
             let too_small = ComputeBudget::new(0, 0, 32 << 20);
@@ -4483,12 +4529,10 @@ mod evaluation_tests {
             missing.config["study"]["instruments"][1]["symbol"] = json!("MISSING");
             assert_eq!(acquire(&missing, &url).await.err().unwrap().code, "instrument_not_found");
             budget.assert_compute_released();
-            let (tx, mut pages) = tokio::sync::mpsc::channel(1);
-            let (paused, task) = mock_market(None, false, Some(tx)).await;
             let interrupt = async {
                 pages.recv().await.unwrap().send(()).unwrap();
                 let _second = pages.recv().await.unwrap();
-                assert_eq!(budget.io_reservation(), (32 << 20) + 2 * (CONTROL_BYTES + 812 * 4 * size_of::<(i64, ExactOhlcv)>()) as u64);
+                assert_eq!(budget.io_reservation(), (32 << 20) + 2 * per_instrument);
                 cancel.cancel();
             };
             let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
