@@ -3512,6 +3512,7 @@ mod evaluation_tests {
         use std::sync::Arc;
         let pool = crate::optimization::native_http_admission_tests::isolated_pool("triangle_frozen_continuous_test").await;
         let mut runtime = ContinuousRuntimeConfig::default();
+        runtime.optimizer.max_working_bytes = 32 << 20;
         runtime.optimizer.max_snapshot_bytes = 8 << 30;
         let budget = ComputeBudget::new(0, 0, 64 << 20);
         let cancel = CancellationToken::new();
@@ -3520,6 +3521,7 @@ mod evaluation_tests {
             let config = serde_json::from_value(json!({
                 "lookbackDays":1.0/64.0,"minSetupsPerDay":[0.6],"adaptiveEnabled":false,
                 "study":{"algorithmId":id,"algorithmVersion":"1","direction":side,"seed":42,"maxSeconds":120,
+                    "maxTrials":2,"analyticsSearch":{"timeShiftMinutes":[0,1]},
                     "instruments":market.instruments,"algorithmParams":market.algorithm_params,"analyticsParams":market.analytics_params}
             })).unwrap();
             let config = normalize_config(config, id, &runtime.optimizer).unwrap();
@@ -3568,6 +3570,23 @@ mod evaluation_tests {
             assert_eq!((restored.spec.from_unix,restored.spec.to_unix,restored.context.observation_cutoff),(47407,48757,48720));
             assert_eq!(restored.spec.min_setups_per_day,0.6);
             assert_eq!(restored.snapshots.iter().map(|s| (s.instrument_id,s.rows.len())).collect::<Vec<_>>(),[(42,44),(43,44)]);
+            use crate::continuous::runtime::search_directional_snapshot;
+            use setups_optimizer::TerminationReason;
+            let restored = Arc::new(restored);
+            let deadline = resumed.research_deadline.unwrap();
+            assert_eq!(deadline, start + chrono::Duration::seconds(120));
+            let active = search_directional_snapshot(&resumed, restored.clone(), &runtime, &budget, &cancel,
+                deadline - chrono::Duration::seconds(10)).await.unwrap();
+            assert_eq!(active.reason, TerminationReason::TrialBudget);
+            assert_eq!(active.progress.evaluated_candidates, 2);
+            assert!(active.progress.elapsed_seconds >= 110.0);
+            assert_eq!(active.detector_passes, 4);
+            assert_eq!(active.baseline.as_ref().unwrap().evaluated_minutes, 24);
+            let expired = search_directional_snapshot(&resumed, restored.clone(), &runtime, &budget, &cancel,
+                deadline + chrono::Duration::microseconds(1)).await.unwrap();
+            assert_eq!(expired.reason, TerminationReason::TimeBudget);
+            assert_eq!((expired.progress.evaluated_candidates, expired.detector_passes), (0,0));
+            assert!(expired.baseline.is_none() && expired.best.is_none());
             drop(restored);
             budget.assert_compute_released();
             sqlx::query("update continuous_frozen_chunks set checksum=repeat('0',64) where generation_id=$1").bind(job.generation_id).execute(&pool).await.unwrap();

@@ -232,10 +232,14 @@ impl Search {
     }
 
     fn with_rng(spec: &StudyRequest, durable: bool, parameters: SearchParameters<'_>) -> Result<Self, StudyError> {
+        Self::with_scope(spec, durable, parameters, false)
+    }
+
+    fn with_scope(spec: &StudyRequest, durable: bool, parameters: SearchParameters<'_>, continuous: bool) -> Result<Self, StudyError> {
         let normalized_domains;
         let (params, algorithm_search) = if matches!(parameters, SearchParameters::Triangles | SearchParameters::Directional(_)) {
             let side = parameters.triangle_side();
-            if side.is_some() { validate_triangle_scope(spec, false)?; }
+            if side.is_some() { validate_triangle_scope(spec, continuous)?; }
             let (params, domains) = triangle_axes(spec, side)?;
             normalized_domains = domains.dimensions().map(|(key, values)| (key.to_owned(), values.to_vec())).collect();
             (params, &normalized_domains)
@@ -797,7 +801,7 @@ impl<'a> From<ManualSearchControl<'a>> for ResumeControl<'a> {
 #[derive(Clone, Copy)]
 enum Evaluator<'a> {
     Bars(PrepareDetector),
-    Triangles(Instant, &'a crate::evaluation::triangles::ExactGroup<'a>),
+    Triangles(Instant, &'a crate::evaluation::triangles::ExactGroup<'a>, Option<Instant>),
 }
 struct EngineMode<'a> {
     continuous: Option<ContinuousContext>,
@@ -1002,13 +1006,29 @@ pub(crate) fn run_triangles(
     let cutoff = if resume.is_some() { Some(manual_forecast_observation_cutoff(spec,input)?) } else { None };
     match run_engine(spec,input,limits,cancel,progress,EngineMode {
         continuous: None, resume, manual_minutes: cutoff.map(|_| &mut minutes),
-        prepare_detector: Evaluator::Triangles(start,evaluate), parameters,
+        prepare_detector: Evaluator::Triangles(start,evaluate,None), parameters,
         #[cfg(test)] manual_capture_observer: None,
     })? {
         ContinuousSearchExit::Completed(outcome) => Ok(ManualSearchExit::Completed {
             outcome, original_archive: cutoff.zip(minutes).map(|(observation_cutoff, minutes)| ManualOriginalArchive { observation_cutoff, minutes }),
         }),
         ContinuousSearchExit::Suspended(info) => Ok(ManualSearchExit::Suspended(info)),
+    }
+}
+
+pub(crate) fn run_directional_continuous(
+    spec: &StudyRequest, input: &StudyInput, limits: &StudyLimits, cancel: &CancelToken,
+    context: ContinuousContext, start: Instant, deadline: Instant,
+    evaluate: &crate::evaluation::triangles::ExactGroup<'_>,
+) -> Result<StudyOutcome, StudyError> {
+    match run_engine(spec, input, limits, cancel, |_| {}, EngineMode {
+        continuous: Some(context), resume: None, manual_minutes: None,
+        prepare_detector: Evaluator::Triangles(start, evaluate, Some(deadline)),
+        parameters: SearchParameters::Directional(spec.direction),
+        #[cfg(test)] manual_capture_observer: None,
+    })? {
+        ContinuousSearchExit::Completed(outcome) => Ok(outcome),
+        ContinuousSearchExit::Suspended(_) => Err(invalid("unexpected directional suspension")),
     }
 }
 
@@ -1036,6 +1056,10 @@ fn run_engine(
         reject_directional_execution(spec)?;
     }
     match (continuous, parameters) {
+        (Some(context), SearchParameters::Directional(side)) if side == spec.direction
+            && matches!(prepare_detector, Evaluator::Triangles(_, _, Some(_)))
+            && mode.resume.is_none() && mode.manual_minutes.is_none() =>
+                continuous::validate_continuous_context(spec, context)?,
         (None, SearchParameters::Directional(side)) if matches!(prepare_detector, Evaluator::Triangles(..))
             && mode.resume.is_some() == mode.manual_minutes.is_some() && side == spec.direction => (),
         #[cfg(feature = "replay-test-support")]
@@ -1093,7 +1117,7 @@ fn run_engine(
         limits.max_working_bytes,
     )?;
     let start = match prepare_detector {
-        Evaluator::Triangles(start, _) => start,
+        Evaluator::Triangles(start, ..) => start,
         Evaluator::Bars(_) => Instant::now(),
     };
     let manual_identity = if continuous.is_none() && mode.resume.is_some() {
@@ -1150,7 +1174,7 @@ fn run_engine(
             state.detector_passes,
         ),
         None => (
-            Search::with_rng(spec, mode.resume.is_some() || matches!(prepare_detector, Evaluator::Triangles(..)), parameters)?,
+            Search::with_scope(spec, mode.resume.is_some() || matches!(prepare_detector, Evaluator::Triangles(..)), parameters, continuous.is_some())?,
             StudyProgress {
                 phase: StudyPhase::Initial,
                 evaluated_candidates: 0,
@@ -1180,12 +1204,20 @@ fn run_engine(
             h.control.remaining_budget.min(Duration::from_secs(spec.max_seconds).saturating_sub(elapsed_before))
         } else { h.control.remaining_budget }
     });
+    // A frozen directional generation has a wall deadline even without resume hooks.
+    let deadline = match prepare_detector {
+        Evaluator::Triangles(_, _, Some(end)) => end.min(start + remaining_budget),
+        _ => start + remaining_budget,
+    };
+    let elapsed_before = if matches!(prepare_detector, Evaluator::Triangles(_, _, Some(_))) {
+        remaining_budget.saturating_sub(deadline.saturating_duration_since(start))
+    } else { elapsed_before };
     snapshot.elapsed_seconds = elapsed_before.as_secs_f64();
     let elapsed = || elapsed_before.saturating_add(start.elapsed());
     let passes = AtomicUsize::new(prior_passes);
     let control = Control {
         cancel,
-        deadline: start + remaining_budget,
+        deadline,
         detector_passes: &passes,
     };
     progress(StudyUpdate {
@@ -1329,7 +1361,7 @@ fn run_engine(
                         .iter()
                         .map(|&index| &batch[index].candidate)
                         .collect();
-                    let evaluated = if let Some(context) = continuous {
+                    let evaluated = if let Some(context) = continuous.filter(|_| matches!(prepare_detector, Evaluator::Bars(_))) {
                         let mut continuous_limits = worker_limits.clone();
                         let retained_matrices = candidates.len().saturating_sub(1)
                             * spec.tp_levels.len()
@@ -1398,7 +1430,7 @@ fn run_engine(
                             prepare_detector,
                         )?
                     } else {
-                        let Evaluator::Triangles(_, evaluate) = prepare_detector else { unreachable!() };
+                        let Evaluator::Triangles(_, evaluate, _) = prepare_detector else { unreachable!() };
                         match evaluate(&candidates,&worker_limits,&control,None) {
                             Err(StudyError::ResourceLimit { resource, limit, requested }) if resource == "setups_per_candidate" => {
                                 return Ok(indexes.iter().map(|&index| (index,TrialEvaluation::SetupLimitExceeded {limit,requested})).collect());
@@ -1490,7 +1522,7 @@ fn run_engine(
                                     &control,Some(minutes),prepare,
                                     #[cfg(test)] Some(&mut observe),
                                 ),
-                                Evaluator::Triangles(_, evaluate) => evaluate(
+                                Evaluator::Triangles(_, evaluate, _) => evaluate(
                                     &[&batch[index].candidate],&promotion_limits,&control,Some(minutes),
                                 ),
                             },

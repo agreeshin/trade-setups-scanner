@@ -47,6 +47,45 @@ pub(crate) async fn acquire_directional_snapshot(
     }
 }
 
+/// Internal only. Freeze the remaining wall budget before admission and blocking dispatch.
+#[allow(dead_code)]
+pub(crate) async fn search_directional_snapshot(
+    job: &ChainJob, input: Arc<DirectionalSnapshot>, config: &ContinuousRuntimeConfig,
+    budget: &Arc<crate::resources::ComputeBudget>, cancel: &CancellationToken,
+    #[cfg(test)] now: chrono::DateTime<chrono::Utc>,
+) -> Result<core::StudyOutcome, JobError> {
+    use snapshot::exact::ExactSnapshot;
+    let start = Instant::now();
+    #[cfg(not(test))]
+    let now = chrono::Utc::now();
+    let (spec, context) = super::directional_study_request(job, &config.optimizer)
+        .map_err(|message| JobError::new("invalid_persisted_spec", message))?;
+    if input.binding != super::frozen::directional::binding(job) || input.spec != spec || input.context != context {
+        return Err(JobError::new("frozen_input_corrupt", "Directional search identity mismatch"));
+    }
+    let remaining = job.research_deadline.expect("validated deadline").signed_duration_since(now)
+        .to_std().unwrap_or_default().min(Duration::from_secs(spec.max_seconds));
+    let deadline = start + remaining;
+    let expired = || core::StudyOutcome {
+        progress: core::StudyProgress { phase: core::StudyPhase::Cleanup, evaluated_candidates: 0,
+            scorable_candidates: 0, max_trials: spec.max_trials, elapsed_seconds: spec.max_seconds as f64, best_score: None },
+        best: None, reason: TerminationReason::TimeBudget, baseline: None, invalid_proposals: 0, detector_passes: 0,
+    };
+    if cancel.is_cancelled() { return Err(interrupted()); }
+    if Instant::now() >= deadline { return Ok(expired()); }
+    let mut limits = config.optimizer.study_limits();
+    let grant = budget.try_acquire(limits.cpu_threads.min(limits.batch_size), limits.max_working_bytes as u64, 0)
+        .ok_or_else(|| JobError::new("resource_limit", "Directional search exceeds available compute budget"))?;
+    limits.cpu_threads = grant.threads();
+    let (result, _) = blocking(cancel, None, move |token| {
+        let _grant = grant;
+        core::search_directional_continuous(&input.spec, context, ExactSnapshot::catalog_rows(&input.catalog),
+            ExactSnapshot::prefixes(&input.snapshots), &limits, &token, deadline)
+    }).await?;
+    if cancel.is_cancelled() { return Err(interrupted()); }
+    Ok(result.unwrap_or_else(expired))
+}
+
 // Continuous-only native dispatch; the optimizer registry remains unchanged.
 #[allow(dead_code)]
 #[path = "resistance_runtime.rs"]

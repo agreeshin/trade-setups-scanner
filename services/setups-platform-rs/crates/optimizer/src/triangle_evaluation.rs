@@ -46,7 +46,7 @@ pub fn replay_triangle_prefix<I: Iterator<Item = (i64, Option<ExactOhlcv>)> + Cl
     stopped: impl FnMut() -> bool,
     emit: impl FnMut(TriangleSetup) -> Result<(), StudyError>,
 ) -> Result<Option<TriangleReplayStats>, StudyError> {
-    replay(prefix, closes, stopped, emit, |start| TriangleDetector::new(params.clone(), start), |_, _| {})
+    replay(prefix, closes, stopped, emit, |start| TriangleDetector::new(params.clone(), start), |_, _| {}, None)
 }
 
 /// Same close window and cancellation contract as `replay_triangle_prefix`.
@@ -65,7 +65,7 @@ pub fn replay_directional_observed<const B: bool, I: Iterator<Item = (i64, Optio
     stopped: impl FnMut() -> bool, emit: impl FnMut(TriangleSetup) -> Result<(), StudyError>,
     assessed: impl FnMut(i64, bool),
 ) -> Result<Option<TriangleReplayStats>, StudyError> {
-    replay(prefix, closes, stopped, emit, |start| TriangleDetector::new_directional(params.clone(), start), assessed)
+    replay(prefix, closes, stopped, emit, |start| TriangleDetector::new_directional(params.clone(), start), assessed, None)
 }
 
 fn replay<I: Iterator<Item = (i64, Option<ExactOhlcv>)> + Clone>(
@@ -75,9 +75,10 @@ fn replay<I: Iterator<Item = (i64, Option<ExactOhlcv>)> + Clone>(
     mut emit: impl FnMut(TriangleSetup) -> Result<(), StudyError>,
     detector: impl FnOnce(i64) -> Result<TriangleDetector, setups_indicators::Error>,
     mut assessed: impl FnMut(i64, bool),
+    mut previous: Option<&mut Option<i64>>,
 ) -> Result<Option<TriangleReplayStats>, StudyError> {
     if stopped() { return Ok(None); }
-    if closes.start < 0 || closes.is_empty() || closes.start % 60 != 0 || closes.end % 60 != 0
+    if closes.start < 0 || closes.is_empty() || (previous.is_none() && (closes.start % 60 != 0 || closes.end % 60 != 0))
         || prefix.canonical_start < 0 || prefix.canonical_start % 60 != 0
         || prefix.canonical_start >= prefix.cutoff || prefix.cutoff % 60 != 0
         || prefix.cutoff < closes.end - 60
@@ -95,6 +96,9 @@ fn replay<I: Iterator<Item = (i64, Option<ExactOhlcv>)> + Clone>(
         let signals = detector.step(at, row.map(Into::into))
             .map_err(|e| StudyError::Detector(e.to_string()))?;
         if at < closes.start - 60 {
+            if let Some(seed) = previous.as_deref_mut() {
+                for signal in signals { *seed = Some(signal.close_time_unix); }
+            }
             stats.warmup_minutes += 1;
             continue;
         }
@@ -463,6 +467,89 @@ impl TriangleInputHash {
 }
 
 #[allow(clippy::too_many_arguments)]
+pub fn search_directional_continuous<'a, I: Iterator<Item = (i64, Option<ExactOhlcv>)> + Clone + Sync>(
+    spec: &StudyRequest, context: ContinuousContext,
+    catalog: impl Iterator<Item = (i64, &'a str, &'a str, &'a str)>,
+    prefixes: impl ExactSizeIterator<Item = TrianglePrefix<I>>,
+    limits: &StudyLimits, cancel: &CancelToken, deadline: Instant,
+) -> Result<Option<StudyOutcome>, StudyError> {
+    let start = Instant::now();
+    let mut normalized = spec.clone();
+    normalize_continuous_triangles(&mut normalized, context)?;
+    if context.observation_cutoff != spec.to_unix / 60 * 60 {
+        return Err(invalid("directional cutoff differs from actual start"));
+    }
+    with_input(spec, catalog, prefixes, limits, || cancel.is_cancelled() || Instant::now() >= deadline,
+        |input, working, bindings| {
+            if bindings.values().any(|v| v.is_none_or(|p| p.cutoff != context.observation_cutoff)) {
+                return Err(invalid("directional prefix cutoff mismatch"));
+            }
+            let mut available = limits.clone();
+            available.max_working_bytes -= working;
+            crate::search::run_directional_continuous(spec, input, &available, cancel, context, start, deadline,
+                &|group, limits, control, _| {
+                    let params = DetectorParams::decode(spec, &group[0].params)?;
+                    evaluate_continuous_group(spec, context, input, bindings, group, limits, control, &params)
+                }).map(Some)
+        })
+}
+
+fn evaluate_continuous_group<I: Iterator<Item = (i64, Option<ExactOhlcv>)> + Clone>(
+    spec: &StudyRequest, context: ContinuousContext, input: &StudyInput, bindings: &Bindings<'_, I>,
+    group: &[&StudyCandidate], limits: &StudyLimits, control: &Control<'_>, params: &DetectorParams,
+) -> Result<Vec<Option<CandidateEvaluation>>, StudyError> {
+    let mut raw = ContinuousReplay {
+        from_unix: spec.from_unix, to_unix: spec.to_unix, context, params: group[0].params.clone(),
+        provenance: Provenance { optimizer_version: CONTINUOUS_OPTIMIZER_VERSION.into(), seed: spec.seed,
+            snapshot_hash: input.snapshot_hash.clone(), captured_at: input.captured_at.clone() },
+        instruments: Vec::with_capacity(spec.instruments.len()),
+    };
+    let mut available = limits.clone();
+    let matrices = (group.len()-1) * spec.tp_levels.len() * spec.sl_levels.len() * size_of::<MatrixCell>();
+    available.max_working_bytes = available.max_working_bytes.saturating_sub(matrices);
+    let mut retained = detector_bytes(params) + spec.instruments.len() * (size_of::<ContinuousInstrumentReplay<DetectorEvent>>() + 720) + 4096;
+    limit("continuous_working_bytes", retained, available.max_working_bytes)?;
+    let mut count = 0;
+    let setup_bytes = size_of::<DetectorEvent>() + 64;
+    for instrument in &spec.instruments {
+        let prefix = bindings[&key(instrument)].expect("validated triangle binding");
+        let mut setups = Vec::new();
+        let mut previous = None;
+        control.detector_passes.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let stats = replay(prefix, spec.from_unix..spec.to_unix, || control.stopped(), |signal| {
+            count += 1;
+            limit("setups_per_candidate", count, limits.max_setups_per_candidate)?;
+            if setups.len() == setups.capacity() {
+                let extra = setups.len().max(4);
+                retained += extra * setup_bytes;
+                limit("continuous_working_bytes", retained, available.max_working_bytes)?;
+                setups.reserve_exact(extra);
+            }
+            setups.push(DetectorEvent { open_time_unix: signal.open_time_unix,
+                close_time_unix: signal.close_time_unix, close_price: signal.close_price.to_string() });
+            Ok(())
+        }, |start| match params {
+            DetectorParams::Long(p) => TriangleDetector::new_directional(p.clone(), start),
+            DetectorParams::Short(p) => TriangleDetector::new_directional(p.clone(), start),
+            DetectorParams::Legacy(_) => unreachable!("validated directional search"),
+        }, |_, _| {}, Some(&mut previous))?;
+        let Some(stats) = stats else { return Ok(vec![None; group.len()]); };
+        raw.instruments.push(ContinuousInstrumentReplay {
+            instrument: instrument.clone(), previous_raw_close_unix: previous,
+            last_raw_close_unix: setups.last().map(|s| s.close_time_unix).or(previous), setups,
+            evaluated_minutes: stats.evaluated_minutes, warmup_minutes: stats.warmup_minutes,
+        });
+    }
+    group.iter().map(|candidate| {
+        Ok(continuous::analyze_projected(spec, input, &raw, candidate, &available, control, None,
+            setup_bytes, |id, event| Ok(AnalyticsSetup {
+                exchange_code: id.exchange.clone(), category: id.category.clone(), symbol: id.symbol.clone(),
+                open_time_unix: event.open_time_unix, close_time_unix: event.close_time_unix,
+                close_price: event.close_price.clone(),
+            }))?.map(|result| result.evaluation.evaluation))
+    }).collect()
+}
+
 fn evaluate<I: Iterator<Item = (i64, Option<ExactOhlcv>)> + Clone>(
     spec: &StudyRequest,
     input: &StudyInput,
@@ -473,23 +560,9 @@ fn evaluate<I: Iterator<Item = (i64, Option<ExactOhlcv>)> + Clone>(
     minutes: Option<&mut crate::continuous::SelectedMinuteCapture>,
     params: &DetectorParams,
 ) -> Result<Vec<Option<CandidateEvaluation>>, StudyError> {
-    let p = match params {
-        DetectorParams::Legacy(p) => &p.indicator,
-        DetectorParams::Long(p) => p.indicator.params(),
-        DetectorParams::Short(p) => p.indicator.params(),
-    };
-    let detector_bytes = p.timeframes.len()
-        * (4096
-            + 2 * (p.max_bars + p.max_pole_bars) * size_of::<TriangleBar>()
-            + (2 * p.max_bars + 4 * 512) * size_of::<TriangleTouch>());
+    let detector_bytes = detector_bytes(params);
     evaluate_event_group(
-        spec,
-        input,
-        candidates,
-        limits,
-        control,
-        minutes,
-        detector_bytes,
+        spec, input, candidates, limits, control, minutes, detector_bytes,
         |data, summary, emit| {
             let prefix = bindings[&key(&data.instrument)].expect("validated triangle binding");
             let closes = spec.from_unix..spec.to_unix;
@@ -518,6 +591,18 @@ fn evaluate<I: Iterator<Item = (i64, Option<ExactOhlcv>)> + Clone>(
         #[cfg(test)]
         None,
     )
+}
+
+fn detector_bytes(params: &DetectorParams) -> usize {
+    let p = match params {
+        DetectorParams::Legacy(p) => &p.indicator,
+        DetectorParams::Long(p) => p.indicator.params(),
+        DetectorParams::Short(p) => p.indicator.params(),
+    };
+    p.timeframes.len()
+        * (4096
+            + 2 * (p.max_bars + p.max_pole_bars) * size_of::<TriangleBar>()
+            + (2 * p.max_bars + 4 * 512) * size_of::<TriangleTouch>())
 }
 
 #[cfg(test)]

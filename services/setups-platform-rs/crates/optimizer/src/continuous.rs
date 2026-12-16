@@ -1124,7 +1124,7 @@ fn analyze_inner_with_daily(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn analyze_projected<S>(
+pub(crate) fn analyze_projected<S>(
     spec: &StudyRequest, input: &StudyInput, replay: &ContinuousReplay<S>, candidate: &StudyCandidate,
     limits: &StudyLimits, control: &Control<'_>, capture: Option<ContinuousCaptureCell>, setup_bytes: usize,
     project: impl Fn(&StudyInstrument, &S) -> Result<AnalyticsSetup, StudyError>,
