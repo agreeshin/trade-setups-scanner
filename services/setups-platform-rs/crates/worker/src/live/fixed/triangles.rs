@@ -8,6 +8,14 @@ use crate::WorkerError;
 use setups_mdclient::{CandlesQuery, CatalogInstrument, MarketDataClient, TailReadGuardQuery, TailReadToken};
 use setups_optimizer::{SnapshotCandle, exact_minutes};
 use crate::live::{FixedMemory as Memory, FixedReserve as Reserve};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+fn check_stop(stopped: Option<&AtomicBool>) -> Result<(), WorkerError> {
+    if stopped.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+        return Err(super::invalid("fixed live stopped before persistence"));
+    }
+    Ok(())
+}
 
 // The CPU callback owns its memory lease. Both callbacks must use the same
 // platform budget; no implicit serial lane or worker-local pool.
@@ -52,7 +60,7 @@ impl<'a> Startup<'a> {
     }
 
     pub(super) async fn catalog_pass(&self, catalog: &[CatalogInstrument], known_at: i64,
-        long_emit_from: i64, short_emit_from: i64, mut report: impl FnMut(&CatalogInstrument, Pass),
+        long_emit_from: i64, short_emit_from: i64, stopped: &AtomicBool, mut report: impl FnMut(&CatalogInstrument, Pass),
     ) -> Result<(), WorkerError> {
         use futures::{StreamExt, stream};
         use std::collections::HashSet;
@@ -73,33 +81,34 @@ impl<'a> Startup<'a> {
             }
             (item, duplicate)
         }).chunks(window);
-        while let Some(items) = windows.next().await {
+        while !stopped.load(Ordering::SeqCst) {
+            let Some(items) = windows.next().await else { break };
             let attempts = items.into_iter().map(|(item, duplicate)| async move {
                 if duplicate {
                     let error = || Err(super::invalid("duplicate fixed triangle instrument"));
                     return (item, Pass { long: error(), short: error() }, false, false);
                 }
                 let ((long, retry_long), (short, retry_short)) = tokio::join!(
-                    self.catalog_attempt::<true>(item, known_at, long_emit_from),
-                    self.catalog_attempt::<false>(item, known_at, short_emit_from),
+                    self.catalog_attempt::<true>(item, known_at, long_emit_from, stopped),
+                    self.catalog_attempt::<false>(item, known_at, short_emit_from, stopped),
                 );
                 (item, Pass { long, short }, retry_long, retry_short)
             });
             // Release every lease in this window before retrying one lane at a time.
             for (item, mut pass, retry_long, retry_short) in futures::future::join_all(attempts).await {
                 if retry_long {
-                    pass.long = self.settings_page::<true>(item, known_at, long_emit_from).await;
+                    pass.long = self.settings_page::<true>(item, known_at, long_emit_from, stopped).await;
                 }
                 if retry_short {
-                    pass.short = self.settings_page::<false>(item, known_at, short_emit_from).await;
+                    pass.short = self.settings_page::<false>(item, known_at, short_emit_from, stopped).await;
                 }
                 report(item, pass);
             }
         }
-        Ok(())
+        check_stop(Some(stopped))
     }
 
-    async fn catalog_attempt<const B: bool>(&self, item: &CatalogInstrument, known_at: i64, emit_from: i64)
+    async fn catalog_attempt<const B: bool>(&self, item: &CatalogInstrument, known_at: i64, emit_from: i64, stopped: &AtomicBool)
         -> (Result<PageOutcome, WorkerError>, bool) {
         use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
         // Both admission callbacks propagate None immediately, before the page commit.
@@ -119,7 +128,7 @@ impl<'a> Startup<'a> {
                 grant
             }))
         }));
-        let result = attempt.settings_page::<B>(item, known_at, emit_from).await;
+        let result = attempt.settings_page::<B>(item, known_at, emit_from, stopped).await;
         let retry = result.is_err() && denied.load(Ordering::Relaxed);
         (result, retry)
     }
@@ -127,16 +136,18 @@ impl<'a> Startup<'a> {
     pub(super) async fn settings_pass(&self, instrument: &CatalogInstrument, known_at: i64,
         long_emit_from: i64, short_emit_from: i64,
     ) -> Pass {
+        let stopped = AtomicBool::new(false);
         let (long, short) = tokio::join!(
-            self.settings_page::<true>(instrument, known_at, long_emit_from),
-            self.settings_page::<false>(instrument, known_at, short_emit_from),
+            self.settings_page::<true>(instrument, known_at, long_emit_from, &stopped),
+            self.settings_page::<false>(instrument, known_at, short_emit_from, &stopped),
         );
         Pass { long, short }
     }
 
     async fn settings_page<const B: bool>(&self, instrument: &CatalogInstrument, known_at: i64,
-        emit_from: i64,
+        emit_from: i64, stopped: &AtomicBool,
     ) -> Result<PageOutcome, WorkerError> {
+        check_stop(Some(stopped))?;
         let mut tx = self.pool.begin().await?;
         let blocked = super::live_rejection(&mut tx, instrument).await?.is_some();
         tx.commit().await?;
@@ -156,21 +167,21 @@ impl<'a> Startup<'a> {
             .ok_or_else(|| super::invalid("missing or invalid triangle params"))?;
         self.page::<B>(instrument, known_at, Some(FixedInput {
             algorithm_id: id.algorithm_id, version: id.version, params, emit_from,
-        }), true).await
+        }), Some(stopped)).await
     }
 
     pub(super) async fn pass(&self, instrument: &CatalogInstrument, known_at: i64,
         long: Option<FixedInput<'_>>, short: Option<FixedInput<'_>>,
     ) -> Pass {
         let (long, short) = tokio::join!(
-            self.page::<true>(instrument, known_at, long, false),
-            self.page::<false>(instrument, known_at, short, false),
+            self.page::<true>(instrument, known_at, long, None),
+            self.page::<false>(instrument, known_at, short, None),
         );
         Pass { long, short }
     }
 
     async fn page<const B: bool>(&self, instrument: &CatalogInstrument, known_at: i64,
-        config: Option<FixedInput<'_>>, guard_settings: bool,
+        config: Option<FixedInput<'_>>, stopped: Option<&AtomicBool>,
     ) -> Result<PageOutcome, WorkerError> {
         let Some(input) = config else { return Ok(PageOutcome::Disabled) };
         let id = DirectionalTrianglesParams::<B>::IDENTITY;
@@ -180,11 +191,12 @@ impl<'a> Startup<'a> {
         let params = <DirectionalTrianglesParams<B> as serde::Deserialize>::deserialize(input.params)?;
         // A pass never retains a head across attempts, including uncertain commits.
         let Some(mut lane) = Controller::cold_claim(self.pool, self.market, instrument, &params,
-            input.emit_from, known_at, &self.reserve, guard_settings).await? else {
+            input.emit_from, known_at, &self.reserve, stopped).await? else {
             return Ok(PageOutcome::Waiting);
         };
+        check_stop(stopped)?;
         let from = lane.next_open_at().await?;
-        Ok(match lane.advance_page(self.market, instrument, known_at, guard_settings).await? {
+        Ok(match lane.advance_page(self.market, instrument, known_at, stopped).await? {
             None => PageOutcome::FenceLost,
             Some(next) if next == from => PageOutcome::Waiting,
             Some(next) => PageOutcome::Advanced(next),
@@ -311,13 +323,14 @@ impl<const B: bool> Controller<B> {
         pool: &PgPool, market: &MarketDataClient, instrument: &CatalogInstrument,
         params: &DirectionalTrianglesParams<B>, emit_from: i64, known_at: i64, reserve: &Reserve,
     ) -> Result<Option<Self>, WorkerError> {
-        Self::cold_claim(pool, market, instrument, params, emit_from, known_at, reserve, false).await
+        Self::cold_claim(pool, market, instrument, params, emit_from, known_at, reserve, None).await
     }
 
     async fn cold_claim(
         pool: &PgPool, market: &MarketDataClient, instrument: &CatalogInstrument,
-        params: &DirectionalTrianglesParams<B>, emit_from: i64, known_at: i64, reserve: &Reserve, guard_settings: bool,
+        params: &DirectionalTrianglesParams<B>, emit_from: i64, known_at: i64, reserve: &Reserve, stopped: Option<&AtomicBool>,
     ) -> Result<Option<Self>, WorkerError> {
+        check_stop(stopped)?;
         let resident = memory(reserve, retained(params))?;
         let scratch = memory(reserve, SCRATCH)?;
         drop(cpu(&scratch)?);
@@ -328,10 +341,13 @@ impl<const B: bool> Controller<B> {
              where algorithm_id=$1 and algorithm_version=$2 and venue=$3 and instrument=$4")
             .bind(id.algorithm_id).bind(id.version).bind(&instrument.exchange).bind(&key)
             .fetch_optional(pool).await?;
+        check_stop(stopped)?;
         let Some((generation, next, bytes)) = saved else {
-            let Some(source) = VerifiedHistory::capture(market, instrument, known_at).await? else { return Ok(None) };
+            let source = VerifiedHistory::capture(market, instrument, known_at).await?;
+            check_stop(stopped)?;
+            let Some(source) = source else { return Ok(None) };
             let head = ClaimedTriangles::claim_inner(pool, &source, params, emit_from, true, &scratch,
-                guard_settings.then_some(instrument)).await?;
+                stopped.map(|flag| (instrument, flag))).await?;
             return Ok(Some(Self { pool: pool.clone(), source, params: params.clone(), emit_from, head: Some(head),
                 reserve: reserve.clone(), _resident: resident }));
         };
@@ -355,9 +371,11 @@ impl<const B: bool> Controller<B> {
         let settings = serde_json::to_value(params).map_err(|e| WorkerError::Json(e.to_string()))?;
         drop(grant);
         history.verify(market, previous, next, known_at - known_at % MINUTE_SECONDS).await?;
+        check_stop(stopped)?;
         // No DB lock across HTTP. A concurrent claim or page invalidates the proof.
         let mut tx = pool.begin().await?;
-        if guard_settings { lock_settings(&mut tx, instrument, params).await?; }
+        if stopped.is_some() { lock_settings(&mut tx, instrument, params).await?; }
+        check_stop(stopped)?;
         let generation = sqlx::query_scalar::<_, i64>(
             "update triangle_fixed_checkpoints set generation=generation+1
              where algorithm_id=$1 and algorithm_version=$2 and venue=$3 and instrument=$4
@@ -365,6 +383,7 @@ impl<const B: bool> Controller<B> {
             .bind(id.algorithm_id).bind(id.version).bind(&source.venue).bind(&source.instrument)
             .bind(generation).bind(next).bind(bytes).fetch_optional(&mut *tx).await?
             .ok_or_else(|| super::invalid("triangle checkpoint changed during cold claim"))?;
+        check_stop(stopped)?;
         tx.commit().await?;
         let head = ClaimedTriangles { run, generation, pool: pool.clone(), params: settings, frames };
         Ok(Some(Self { pool: pool.clone(), source, params: params.clone(), emit_from, head: Some(head),
@@ -399,11 +418,11 @@ impl<const B: bool> Controller<B> {
     pub(crate) async fn advance_history(
         &mut self, market: &MarketDataClient, instrument: &CatalogInstrument, known_at: i64,
     ) -> Result<Option<i64>, WorkerError> {
-        self.advance_page(market, instrument, known_at, false).await
+        self.advance_page(market, instrument, known_at, None).await
     }
 
     async fn advance_page(
-        &mut self, market: &MarketDataClient, instrument: &CatalogInstrument, known_at: i64, guard_settings: bool,
+        &mut self, market: &MarketDataClient, instrument: &CatalogInstrument, known_at: i64, stopped: Option<&AtomicBool>,
     ) -> Result<Option<i64>, WorkerError> {
         if instrument.id <= 0 || instrument.exchange != self.source.venue
             || self.source.instrument.split_once(':') != Some((&instrument.category, &instrument.symbol)) {
@@ -412,6 +431,7 @@ impl<const B: bool> Controller<B> {
         let scratch = memory(&self.reserve, SCRATCH)?;
         drop(cpu(&scratch)?);
         let from = self.cursor(&scratch).await?;
+        check_stop(stopped)?;
         let history = VerifiedHistory { source: &self.source, instrument };
         let previous = history.token(&self.head.as_ref().unwrap().run.source)?;
         let cutoff = known_at.checked_sub(known_at.rem_euclid(MINUTE_SECONDS))
@@ -420,12 +440,14 @@ impl<const B: bool> Controller<B> {
         let to = cutoff.min(from.saturating_add(super::PAGE_BARS as i64 * MINUTE_SECONDS));
         // Appends in [from,to) are legal before the read, not during it.
         let captured = history.verify(market, previous, from, to).await?;
+        check_stop(stopped)?;
         let limit = ((to - from) / MINUTE_SECONDS) as u32;
         let query = CandlesQuery { instrument_id: instrument.id, from_unix: from, to_unix: cutoff,
             after_unix: None, limit: Some(limit) };
         let page = tokio::time::timeout(super::READ_TIMEOUT, market.chart_canonical_page(&query)).await
             .map_err(|_| super::invalid("fixed triangle history timeout"))?
             .map_err(|e| super::invalid(e.to_string()))?;
+        check_stop(stopped)?;
         let grant = cpu(&scratch)?;
         if page.candles.len() > limit as usize {
             return Err(super::invalid("oversized fixed triangle history page"));
@@ -466,12 +488,14 @@ impl<const B: bool> Controller<B> {
         }
         drop(candles);
         drop(grant);
+        check_stop(stopped)?;
         let confirmed = history.verify(market, captured, through, through).await?;
+        check_stop(stopped)?;
         let grant = cpu(&scratch)?;
         let mut head = self.head.take().unwrap();
         head.run.source.snapshot = format!("{}/{}", self.source.snapshot, confirmed.revision);
         let source = head.run.source.clone();
-        self.head = head.commit_reserved(&source, &rows, grant, guard_settings.then_some((instrument, &self.params))).await?;
+        self.head = head.commit_reserved(&source, &rows, grant, stopped.map(|flag| (instrument, &self.params, flag))).await?;
         Ok(self.head.as_ref().map(ClaimedTriangles::next_open_at))
     }
 
@@ -528,7 +552,7 @@ impl<const B: bool> ClaimedTriangles<B> {
 
     async fn claim_inner(
         pool: &PgPool, source: &Identity, params: &DirectionalTrianglesParams<B>, emit_from: i64, insert_only: bool,
-        scratch: &Memory, guarded: Option<&CatalogInstrument>,
+        scratch: &Memory, guarded: Option<(&CatalogInstrument, &AtomicBool)>,
     ) -> Result<Self, WorkerError> {
         let id = DirectionalTrianglesParams::<B>::IDENTITY;
         // Same source key as chart indicators: venue = exchange, instrument = category:symbol.
@@ -541,7 +565,10 @@ impl<const B: bool> ClaimedTriangles<B> {
             .and_then(|run| run.checkpoint()).map_err(super::detector)?;
         drop(grant);
         let mut tx = pool.begin().await?;
-        if let Some(item) = guarded { lock_settings(&mut tx, item, params).await?; }
+        if let Some((item, flag)) = guarded {
+            lock_settings(&mut tx, item, params).await?;
+            check_stop(Some(flag))?;
+        }
         let (generation, next, bytes): (i64, i64, Vec<u8>) = sqlx::query_as(
             "insert into triangle_fixed_checkpoints as c
              (algorithm_id,algorithm_version,venue,instrument,generation,next_open,checkpoint)
@@ -566,6 +593,7 @@ impl<const B: bool> ClaimedTriangles<B> {
         let frames = params.indicator.params().timeframes.len();
         let params = serde_json::to_value(params).map_err(|e| WorkerError::Json(e.to_string()))?;
         drop(grant);
+        check_stop(guarded.map(|(_, flag)| flag))?;
         tx.commit().await?;
         Ok(Self { run, generation, pool: pool.clone(), params, frames })
     }
@@ -584,7 +612,7 @@ impl<const B: bool> ClaimedTriangles<B> {
 
     async fn commit_reserved(
         mut self, source: &Identity, rows: &[(i64, Option<TriangleMinute>)], grant: Cpu,
-        expected_settings: Option<(&CatalogInstrument, &DirectionalTrianglesParams<B>)>,
+        expected_settings: Option<(&CatalogInstrument, &DirectionalTrianglesParams<B>, &AtomicBool)>,
     ) -> Result<Option<Self>, WorkerError> {
         if source != &self.run.source || rows.is_empty() || rows.len() > super::PAGE_BARS {
             return Err(super::invalid("invalid fixed triangle page"));
@@ -610,14 +638,17 @@ impl<const B: bool> ClaimedTriangles<B> {
         let bytes = self.run.checkpoint().map_err(super::detector)?;
         drop(grant);
         let mut tx = self.pool.begin().await?;
-        if let Some((item, expected)) = expected_settings {
+        let stopped = expected_settings.map(|(_, _, flag)| flag);
+        if let Some((item, expected, _)) = expected_settings {
             lock_settings(&mut tx, item, expected).await?;
         }
+        check_stop(stopped)?;
         if !self.save_bytes(&mut tx, expected_next, bytes).await? {
             tx.rollback().await?;
             return Ok(None);
         }
         for setup in setups {
+            check_stop(stopped)?;
             // A unique conflict is not proof of an identical figure. Never skip it.
             sqlx::query_scalar::<_, i32>(
                 "insert into live_setups(exchange_code,category,symbol,algorithm_id,algorithm_version,
@@ -632,6 +663,7 @@ impl<const B: bool> ClaimedTriangles<B> {
                 .bind(setup.close_price.to_string()).bind(sqlx::types::Json(&setup))
                 .fetch_one(&mut *tx).await?;
         }
+        check_stop(stopped)?;
         tx.commit().await?;
         Ok(Some(self))
     }
@@ -926,13 +958,16 @@ mod tests {
             catalog.push(CatalogInstrument { id:7, ..first.clone() });
             catalog.push(CatalogInstrument { symbol:"ALIAS".into(), ..first.clone() });
             catalog.resize(10_001, CatalogInstrument { id:8, symbol:"OFF".into(), status:"inactive".into(), ..first });
-            assert!(startup.catalog_pass(&catalog, 600, 0, 60, |_, _| panic!("oversized catalog ran")).await.is_err());
+            let stopped = AtomicBool::new(true);
+            assert!(startup.catalog_pass(&catalog[..6], 600, 0, 60, &stopped, |_, _| panic!("stopped catalog ran")).await.is_err());
+            stopped.store(false, Ordering::SeqCst);
+            assert!(startup.catalog_pass(&catalog, 600, 0, 60, &stopped, |_, _| panic!("oversized catalog ran")).await.is_err());
             for (next, available) in [(60,single), (120,single), (180,1 << 30), (240,capacity)] {
                 let pressure = (available < capacity).then(|| budget.try_reserve_memory(capacity - available).unwrap());
                 let mut advanced = Vec::new();
                 let mut duplicates = 0;
                 let mut failed = 0;
-                startup.catalog_pass(&catalog[..10_000], 600, 0, 60, |item, pass| {
+                startup.catalog_pass(&catalog[..10_000], 600, 0, 60, &stopped, |item, pass| {
                     match (pass.long, pass.short) {
                         (Err(_), Err(_)) if item.id == 2 => failed += 1,
                         (Err(WorkerError::Source(l)), Err(WorkerError::Source(s)))
@@ -962,7 +997,7 @@ mod tests {
                 reserve(bytes)
             }));
             let mut reports = 0;
-            limited.catalog_pass(&catalog[..1], 600, 0, 60, |_, pass| {
+            limited.catalog_pass(&catalog[..1], 600, 0, 60, &stopped, |_, pass| {
                 reports += 1;
                 for result in [pass.long, pass.short] {
                     assert!(matches!(result, Err(WorkerError::Source(s)) if s == "fixed triangle memory budget exhausted"));
@@ -974,6 +1009,34 @@ mod tests {
             assert!(budget.try_acquire(1, capacity, 0).is_some());
             assert_eq!(sqlx::query_scalar::<_,i64>("select next_open from triangle_fixed_checkpoints")
                 .fetch_all(pool).await.unwrap(), vec![240; 10]);
+            // Deny the first window, then stop after the first pair of serial retries.
+            let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let counter = calls.clone();
+            let reserve = budget.fixed_reserve();
+            let retry = Startup::new(pool, &market, std::sync::Arc::new(move |bytes| {
+                if bytes != SCRATCH && counter.fetch_add(1, Ordering::SeqCst) < 8 { return None; }
+                reserve(bytes)
+            }));
+            let mut reports = 0;
+            assert!(retry.catalog_pass(&catalog[..6], 600, 0, 60, &stopped, |item, pass| {
+                reports += 1;
+                for result in [pass.long, pass.short] {
+                    if item.id == 1 { assert_eq!(result.unwrap(), PageOutcome::Advanced(300)); }
+                    else { assert!(matches!(result, Err(WorkerError::Source(s)) if s.contains("live stopped"))); }
+                }
+                stopped.store(true, Ordering::SeqCst);
+            }).await.is_err());
+            assert_eq!(reports, 4);
+            assert_eq!(calls.load(Ordering::SeqCst), 10);
+            assert!(budget.try_acquire(1, capacity, 0).is_some());
+            let cursors = sqlx::query_scalar::<_,i64>("select next_open from triangle_fixed_checkpoints order by next_open")
+                .fetch_all(pool).await.unwrap();
+            assert_eq!(cursors, [240,240,240,240,240,240,240,240,300,300]);
+            stopped.store(false, Ordering::SeqCst);
+            startup.catalog_pass(&catalog[..1], 600, 0, 60, &stopped, |_, pass| {
+                assert_eq!(pass.long.unwrap(), PageOutcome::Advanced(360));
+                assert_eq!(pass.short.unwrap(), PageOutcome::Advanced(360));
+            }).await.unwrap();
         };
         tokio::select! {
             result = tokio::time::timeout(std::time::Duration::from_secs(15), verify) => result.expect("catalog timed out"),
@@ -1044,6 +1107,21 @@ mod tests {
                 let warm = startup.settings_pass(&item, 660, 0, 0).await;
                 assert_eq!(if bull { warm.long } else { warm.short }.unwrap(), PageOutcome::Advanced(660));
                 let before = saved().await;
+                let stopped = AtomicBool::new(false);
+                let mut reports = 0;
+                let (cancelled, ()) = tokio::join!(startup.catalog_pass(std::slice::from_ref(&item), 720, 0, 0, &stopped, |_, pass| {
+                    reports += 1;
+                    let target = if bull { pass.long } else { pass.short };
+                    assert!(matches!(target, Err(WorkerError::Source(s)) if s.contains("live stopped")));
+                }), async {
+                    let release = waiting.recv().await.unwrap();
+                    stopped.store(true, Ordering::SeqCst);
+                    release.send(()).unwrap();
+                });
+                assert!(cancelled.is_err());
+                assert_eq!(reports, 1);
+                assert_eq!(saved().await, before);
+                assert_eq!(count().await, 0);
                 for change in ["stop", "exclude"] {
                     let (pass, ()) = tokio::join!(startup.settings_pass(&item, 720, 0, 0), async {
                         let release = waiting.recv().await.unwrap();
@@ -1264,6 +1342,20 @@ mod tests {
                     let other = format!("algorithm:{peer}");
                     setups_db::settings_set(pool, &other, &serde_json::json!({"enabled":false})).await.unwrap();
                     setups_db::settings_set(pool, &key, &valid).await.unwrap();
+                    let stopped = AtomicBool::new(false);
+                    let (entered, waiting) = oneshot::channel();
+                    let (release, paused) = oneshot::channel();
+                    *gate.lock().unwrap() = Some((entered, paused));
+                    let (cancelled, ()) = tokio::join!(startup.catalog_pass(std::slice::from_ref(&item), 600, 0, 0, &stopped, |_, pass| {
+                        let target = if bull { pass.long } else { pass.short };
+                        assert!(matches!(target, Err(WorkerError::Source(s)) if s.contains("live stopped")));
+                    }), async {
+                        waiting.await.unwrap();
+                        stopped.store(true, Ordering::SeqCst);
+                        release.send(()).unwrap();
+                    });
+                    assert!(cancelled.is_err());
+                    assert_eq!(saved().await, before);
                     for change in ["stop", "exclude"] {
                         let (entered, waiting) = oneshot::channel();
                         let (release, paused) = oneshot::channel();
