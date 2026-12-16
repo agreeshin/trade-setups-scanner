@@ -3691,7 +3691,7 @@ mod evaluation_tests {
             assert!(state.search_result.is_some() && state.gate.is_none() && !state.replay_committed);
             assert_eq!(finish(&resumed,late).await.unwrap(),Completed(active.clone()));
             let best = active.best.as_ref().unwrap();
-            let analyze = async |j: &scheduler::ChainJob| crate::continuous::runtime::analyze_directional_replay(
+            let analyze = async |j: &scheduler::ChainJob| crate::continuous::runtime::directional_gate(
                 &pool,j,&runtime,&budget,&cancel).await;
             assert_eq!(analyze(&resumed).await.err().unwrap().code,"replay_missing");
             assert!(!recovery::load(&pool,&resumed,&identity(&resumed)).await.unwrap().replay_committed);
@@ -3737,7 +3737,11 @@ mod evaluation_tests {
             assert_eq!(recovered.evaluation.matrix,best.matrix);
             drop(recovered);
             assert_eq!(resumed.config["minMeanExpectancy"].as_f64(),Some(threshold));
-            let (analysis, selected, accepted) = analyze(&resumed).await.unwrap();
+            let decision = analyze(&resumed).await.unwrap();
+            let analysis: core::ContinuousEvaluation = serde_json::from_value(decision.result["analysis"].clone()).unwrap();
+            let selected: core::RobustCell = serde_json::from_value(decision.selected.clone().unwrap()).unwrap();
+            let accepted = decision.accepted;
+            assert_eq!(decision.mean,Some(1.125));
             assert_eq!(analysis.evaluation.matrix,best.matrix);
             assert_eq!(analysis.evaluation.summary,best.support);
             let expected_pair = core::select_robust_cell(&best.matrix,&[5.,10.],&[5.,10.],1).unwrap().unwrap();
@@ -3749,19 +3753,34 @@ mod evaluation_tests {
             let head = recovery::active_job(&pool,&next).await.unwrap().unwrap();
             assert_eq!(identity(&head),identity(&job));
             let state = recovery::load(&pool,&head,&identity(&head)).await.unwrap();
-            assert!(state.replay_committed && state.gate.is_none());
+            assert!(state.replay_committed && state.gate.is_some());
+            scheduler::release(&pool,&next).await.unwrap();
+            let next = scheduler::claim_owner(&pool,"sixth").await.unwrap().unwrap();
+            scheduler::recover_owner(&pool,&next).await.unwrap();
+            assert!(next.token > resumed.lease.token);
+            assert!(analyze(&resumed).await.is_err());
+            assert!(!recovery::save_gate(&pool,&resumed,&identity(&resumed),&decision).await.unwrap());
+            let resumed = recovery::active_job(&pool,&next).await.unwrap().unwrap();
+            assert_eq!(identity(&resumed),identity(&job));
+            let verify_gate = async || {
+                let saved = analyze(&resumed).await.unwrap();
+                assert_eq!((saved.accepted,saved.mean,saved.selected),(accepted,Some(1.125),decision.selected.clone()));
+                assert_eq!(saved.result["sha256"],decision.result["sha256"]);
+                assert_eq!(serde_json::from_value::<core::ContinuousEvaluation>(saved.result["analysis"].clone()).unwrap(),analysis);
+            };
+            verify_gate().await;
             budget.assert_compute_released();
             assert_eq!(batch().await,saved_batch);
             sqlx::query("update optimization_studies set result=jsonb_set(result,'{best,provenance,snapshotHash}',to_jsonb('wrong'::text)) where id=$1")
                 .bind(job.study_id).execute(&pool).await.unwrap();
             assert_eq!(replay(&resumed).await.err().unwrap().code,"invalid_persisted_replay");
-            assert_eq!(analyze(&resumed).await.err().unwrap().code,"invalid_persisted_replay");
+            assert_eq!(analyze(&resumed).await.err().unwrap().code,"invalid_directional_gate");
             sqlx::query("update optimization_studies set result=$2 where id=$1").bind(job.study_id).bind(json!(active)).execute(&pool).await.unwrap();
             assert_eq!(cursor(&resumed).await,end);
             budget.assert_compute_released();
             sqlx::query("update continuous_frozen_chunks set checksum=repeat('0',64) where generation_id=$1").bind(job.generation_id).execute(&pool).await.unwrap();
             assert_eq!(restore(&resumed).await.err().unwrap().code,"frozen_input_storage");
-            assert_eq!(analyze(&resumed).await.err().unwrap().code,"frozen_input_storage");
+            verify_gate().await;
             assert_eq!(replay(&resumed).await.unwrap().raw,original);
             // Even when the input cannot be decoded, reading the completed study never reruns it.
             assert_eq!(finish(&resumed,late).await.unwrap(),Completed(active));
@@ -3769,6 +3788,12 @@ mod evaluation_tests {
                 where continuous_generation_id=$1 and jsonb_array_length(setups)>0")
                 .bind(job.generation_id).execute(&pool).await.unwrap().rows_affected(),1);
             assert_eq!(replay(&resumed).await.err().unwrap().code,"invalid_persisted_replay");
+            verify_gate().await;
+            verify_gate().await;
+            sqlx::query("update continuous_runtime_artifacts set gate_accepted=not gate_accepted where generation_id=$1")
+                .bind(job.generation_id).execute(&pool).await.unwrap();
+            assert_eq!(analyze(&resumed).await.err().unwrap().code,"invalid_directional_gate");
+            assert_eq!(identity(&recovery::active_job(&pool,&next).await.unwrap().unwrap()),identity(&job));
             assert_eq!(batch().await,saved_batch);
             assert_eq!(cursor(&resumed).await,end);
             budget.assert_compute_released();

@@ -62,18 +62,65 @@ fn directional_digest(job: &ChainJob, best: &core::StudyBest, raw: &core::Direct
     Ok(format!("{:x}", hash.finalize()))
 }
 
+/// A committed quality decision is independent of the lifetime of the replay payload.
 #[allow(dead_code)]
-pub(crate) async fn analyze_directional_replay(
+pub(crate) async fn directional_gate(
     pool: &PgPool, job: &ChainJob, config: &ContinuousRuntimeConfig,
     budget: &Arc<crate::resources::ComputeBudget>, cancel: &CancellationToken,
+) -> Result<recovery::Gate, JobError> {
+    use sha2::{Digest, Sha256};
+    if cancel.is_cancelled() { return Err(interrupted()); }
+    let (spec, _) = super::frozen::directional::validate(pool, job, config).await?;
+    let id = super::frozen::identity(job);
+    let persistence = Persistence::default();
+    let reserve = || budget.try_acquire(1, config.optimizer.max_working_bytes as u64, 0)
+        .ok_or_else(|| JobError::new("resource_limit", "Directional gate exceeds available budget"));
+    let grant = reserve()?;
+    let state = persistence.call("load", || recovery::load(pool, job, &id)).await?;
+    if !state.replay_committed || !state.snapshot_committed {
+        return Err(JobError::new("replay_missing", "Directional gate requires committed replay"));
+    }
+    let invalid = || JobError::new("invalid_directional_gate", "Incompatible directional decision or winner");
+    let result = decode_directional_result(state.search_result.ok_or_else(invalid)?, &spec)?;
+    let best = result.best.ok_or_else(invalid)?;
+    let digest = |analysis: &core::ContinuousEvaluation, selected: core::RobustCell, accepted: bool| {
+        let mut hash = Sha256::new();
+        serde_json::to_writer(&mut hash, &("directional-gate-v1", &id, &best, analysis, selected, accepted))
+            .map_err(|_| invalid())?;
+        Ok::<_, JobError>(format!("{:x}", hash.finalize()))
+    };
+    if let Some(gate) = state.gate {
+        let analysis: core::ContinuousEvaluation = serde_json::from_value(gate.result["analysis"].clone()).map_err(|_| invalid())?;
+        let selected: core::RobustCell = serde_json::from_value(gate.selected.clone().ok_or_else(invalid)?).map_err(|_| invalid())?;
+        if gate.mean != Some(selected.mean_r) || analysis.evaluation.summary != best.support
+            || analysis.evaluation.matrix != best.matrix || gate.result["sha256"] != digest(&analysis, selected, gate.accepted)? {
+            return Err(invalid());
+        }
+        return Ok(gate);
+    }
+    drop(grant);
+    let (analysis, selected, accepted) = analyze_directional_replay(pool, job, config, budget, cancel, &spec, &best).await?;
+    let _grant = reserve()?;
+    let gate = recovery::Gate {
+        result: json!({"analysis":analysis,"sha256":digest(&analysis, selected, accepted)?}),
+        accepted, mean: Some(selected.mean_r), selected: Some(json!(selected)),
+    };
+    if cancel.is_cancelled() || !persistence.call("gate", || recovery::save_gate(pool, job, &id, &gate)).await? {
+        return Err(interrupted());
+    }
+    Ok(gate)
+}
+
+async fn analyze_directional_replay(
+    pool: &PgPool, job: &ChainJob, config: &ContinuousRuntimeConfig,
+    budget: &Arc<crate::resources::ComputeBudget>, cancel: &CancellationToken,
+    spec: &StudyRequest, winner: &core::StudyBest,
 ) -> Result<(core::ContinuousEvaluation, core::RobustCell, bool), JobError> {
     use snapshot::exact::ExactSnapshot;
     if cancel.is_cancelled() { return Err(interrupted()); }
-    let (spec, _) = super::frozen::directional::validate(pool, job, config).await?;
     let minimum_mean_r = job.config["minMeanExpectancy"].as_f64()
         .ok_or_else(|| JobError::new("invalid_persisted_config", "Missing directional mean threshold"))?;
-    let best = read_directional_result(pool, job, &spec, config, budget).await?
-        .and_then(|result| result.best).ok_or_else(|| JobError::new("winner_missing", "No completed directional winner"))?;
+    let best = winner.clone();
     let params = json!(best.params);
     let persistence = Persistence::default();
     if !persistence.call("replay_head", || db::directional_replay_committed(pool,job,&params)).await? {
@@ -84,7 +131,7 @@ pub(crate) async fn analyze_directional_replay(
     let limits = config.optimizer.study_limits();
     let grant = budget.try_acquire(1, limits.max_working_bytes as u64, 0)
         .ok_or_else(|| JobError::new("resource_limit", "Directional analytics exceeds available budget"))?;
-    let raw = load_directional_replay(pool, job, &spec, input.context, &best, &limits, &persistence).await?;
+    let raw = load_directional_replay(pool, job, spec, input.context, &best, &limits, &persistence).await?;
     let (output, _) = blocking(cancel, None, move |token| {
         let _grant = grant;
         core::analyze_directional_replay(&input.spec, input.context, &best, &raw, minimum_mean_r,
@@ -218,10 +265,14 @@ async fn read_directional_result(
         let _grant = budget.try_acquire(1, config.optimizer.max_working_bytes as u64, 0)
             .ok_or_else(|| JobError::new("resource_limit", "Directional result exceeds available budget"))?;
         let state = persistence.call("load", || recovery::load(pool, job, &id)).await?;
-        if !state.snapshot_committed || (state.replay_committed && state.search_result.is_none()) || state.gate.is_some() {
+        if !state.snapshot_committed || (state.replay_committed && state.search_result.is_none()) || (state.gate.is_some() && !state.replay_committed) {
             return Err(JobError::new("invalid_search_stage", "Expected frozen directional search"));
         }
         let Some(value) = state.search_result else { return Ok(None) };
+        decode_directional_result(value, spec).map(Some)
+}
+
+fn decode_directional_result(value: Value, spec: &StudyRequest) -> Result<core::StudyOutcome, JobError> {
         let result: core::StudyOutcome = serde_json::from_value(value)
             .map_err(|e| JobError::new("resume_search_result_invalid", e.to_string()))?;
         if result.reason == TerminationReason::Cancelled || result.progress.max_trials != spec.max_trials
@@ -232,7 +283,7 @@ async fn read_directional_result(
                 || best.matrix.len() != spec.tp_levels.len() * spec.sl_levels.len()) {
             return Err(JobError::new("resume_search_result_invalid", "Incompatible directional search result"));
         }
-        Ok(Some(result))
+        Ok(result)
 }
 
 /// Internal only. Freeze the remaining wall budget before admission and blocking dispatch.
