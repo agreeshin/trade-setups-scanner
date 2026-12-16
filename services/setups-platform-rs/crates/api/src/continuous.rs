@@ -844,6 +844,7 @@ mod tests {
                 let path = format!("/v1/continuous-studies/{id}");
                 assert_eq!(call(&app,"GET",&path,&Value::Null,200).await, super::unconfigured(id));
                 let mut config = native_config();
+                config.min_setups_per_day = vec![if direction == "long" { 0.3 } else { 0.6 }];
                 config.study["algorithmId"] = json!(id);
                 config.study["algorithmVersion"] = json!("1");
                 config.study["direction"] = json!(direction);
@@ -874,8 +875,8 @@ mod tests {
             for method in ["GET","PUT"] {
                 call(&app,method,"/v1/continuous-studies/triangles",&saved[0].1["config"],400).await;
             }
-            for (path,result) in saved {
-                assert_eq!(call(&app,"GET",&path,&Value::Null,200).await,result);
+            for (path,result) in &saved {
+                assert_eq!(call(&app,"GET",path,&Value::Null,200).await,*result);
             }
             for id in ["price_volume_spike","price_drop_volume_spike","resistance_short"] {
                 assert_eq!(call(&app,"GET",&format!("/v1/continuous-studies/{id}"),&Value::Null,200).await,super::unconfigured(id));
@@ -886,6 +887,69 @@ mod tests {
                 and not exists(select from continuous_generations) and not exists(select from optimization_studies)
                 and not exists(select from adaptive_profiles) and not exists(select from replay_runs)
                 and not exists(select from live_setups)").fetch_one(&pool).await.unwrap());
+
+            // Only the isolated fixture starts research. Flat candles exercise search without a winner.
+            use super::db::{self, scheduler};
+            use axum::{Json, Router, extract::Query, routing::{get, post}};
+            use tokio_util::sync::CancellationToken;
+            let market = Router::new()
+                .route("/v1/instruments", get(|| async { Json(json!({"instruments":[{
+                    "id":1,"exchange":"venue","category":"linear","symbol":"TEST","status":"active"}]})) }))
+                .route("/v1/candles/tail-batch", post(|Json(body): Json<Value>| async move {
+                    let cutoff = body["readGuards"][0]["toUnix"].as_i64().unwrap();
+                    Json(json!({"checkedAt":"2026-12-04T00:00:00Z","instruments":[{"instrumentId":1,
+                        "status":"known","earliestStoredOpenTimeUnix":cutoff-3600,
+                        "readGuard":{"status":"valid","token":{"epoch":"fixture","revision":"1"}}}]}))
+                }))
+                .route("/v1/candles", get(|Query(q): Query<std::collections::HashMap<String,i64>>| async move {
+                    assert_eq!(q["fromUnix"], q["toUnix"] - 3600);
+                    let rows = (q["fromUnix"]..q["toUnix"]).step_by(60).map(|at| json!({
+                        "instrumentId":1,"openTimeUnix":at,"open":"100","high":"101","low":"99",
+                        "close":"100","volume":"1","quoteTurnover":"100"})).collect::<Vec<_>>();
+                    Json(json!({"candles":rows,"nextCursorUnix":null}))
+                }));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let verify = async {
+                let runtime = ContinuousRuntimeConfig::default();
+                for (_, result) in saved {
+                    let id = result["algorithmId"].as_str().unwrap();
+                    assert!(db::start(&pool, super::ADMIN_OWNER, id).await.unwrap());
+                    let lease = scheduler::claim_owner(&pool,"config-fixture").await.unwrap().unwrap();
+                    let job = scheduler::prepare_next(&pool,&lease).await.unwrap().unwrap();
+                    assert_eq!(job.algorithm_id, id);
+                    assert_eq!(job.config, result["config"]);
+                    assert_eq!(job.config_revision, result["configRevision"].as_i64().unwrap());
+                    assert_eq!(job.slot_id, result["slots"][0]["id"].as_i64().unwrap());
+                    let (spec, context) = super::directional_study_request(&job,&runtime.optimizer).unwrap();
+                    let actual = json!(spec);
+                    for (key,value) in result["config"]["study"].as_object().unwrap() {
+                        assert_eq!(&actual[key], value, "{id} {key}");
+                    }
+                    assert_eq!(actual["minSetupsPerDay"], result["config"]["minSetupsPerDay"][0]);
+                    let start = job.execution_started_at;
+                    let to = start.timestamp();
+                    assert_eq!((spec.from_unix,spec.to_unix,context.observation_cutoff), (to-129600,to,to.div_euclid(60)*60));
+                    assert_eq!(job.research_deadline, Some(start + chrono::Duration::seconds(120)));
+                    super::runtime::run_chain_fixture(&pool,&job,&url,&runtime,&CancellationToken::new(),
+                        &CancellationToken::new(),start).await.unwrap();
+                    assert!(sqlx::query_scalar::<_,bool>("select exists(select from continuous_generations g
+                        join optimization_studies s on s.id=g.study_id and s.continuous_generation_id=g.id
+                        where g.id=$1 and s.id=$2 and g.slot_id=$3 and s.continuous_slot_id=g.slot_id
+                        and g.algorithm_id=$4 and s.algorithm_id=g.algorithm_id and g.spec=$5 and s.spec=g.spec
+                        and g.status='completed' and s.status='completed' and g.result->>'reason'='no_winner'
+                        and (s.result->>'detectorPasses')::int>0)")
+                        .bind(job.generation_id).bind(job.study_id).bind(job.slot_id).bind(id).bind(&job.spec)
+                        .fetch_one(&pool).await.unwrap(), "{id}");
+                    assert!(db::stop(&pool,super::ADMIN_OWNER,id).await.unwrap());
+                    scheduler::drain_stops(&pool,&lease).await.unwrap();
+                    scheduler::release(&pool,&lease).await.unwrap();
+                }
+            };
+            tokio::select! {
+                result = tokio::time::timeout(std::time::Duration::from_secs(30),verify) => result.unwrap(),
+                result = axum::serve(listener,market) => panic!("fixture stopped: {result:?}"),
+            }
         }).await;
     }
 
