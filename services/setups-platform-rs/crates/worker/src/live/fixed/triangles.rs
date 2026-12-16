@@ -75,16 +75,22 @@ impl<'a> Startup<'a> {
             let minute = now_ms().div_euclid(minute_ms);
             let cancelled = |err: &WorkerError| matches!(err, WorkerError::Source(s) if s == STOPPED)
                 && stopped.load(Ordering::SeqCst);
-            let result = self.live_catalog_pass(minute * MINUTE_SECONDS, long_emit_from, short_emit_from,
+            let cutoff = minute * MINUTE_SECONDS;
+            let mut catching_up = false;
+            let result = self.live_catalog_pass(cutoff, long_emit_from, short_emit_from,
                 stopped, |item, mut pass| {
                     for lane in [&mut pass.long, &mut pass.short] {
                         if lane.as_ref().is_err_and(cancelled) { *lane = Ok(PageOutcome::Stopped); }
+                        if matches!(lane, Ok(PageOutcome::Advanced(next)) if *next < cutoff) {
+                            catching_up = true;
+                        }
                     }
                     report(item, pass);
                 }).await;
             if let Err(err) = result {
                 return if cancelled(&err) { Ok(()) } else { Err(err) };
             }
+            if catching_up { continue; }
             let now = now_ms();
             if now.div_euclid(minute_ms) != minute { continue; }
             let remaining = minute_ms - now.rem_euclid(minute_ms);
@@ -1209,13 +1215,17 @@ mod tests {
             }]}))
         })).route("/v1/candles", get(|Query(q): Query<HashMap<String,i64>>| async move {
             let id = q["instrumentId"];
-            let candles: Vec<_> = (q["fromUnix"]..q["toUnix"]).step_by(60).map(|at| {
+            let from = q["fromUnix"];
+            let mut end = q["toUnix"].min(1020);
+            if id == 1 && from >= 840 { end = end.min(from + 60); }
+            let candles: Vec<_> = (from..end).step_by(60).map(|at| {
                 let c = minute(at/60, id == 2).unwrap();
                 json!({"instrumentId":id,"source":"fixture","openTimeUnix":at,
                     "open":c.open.unwrap().to_string(),"high":c.high.to_string(),"low":c.low.to_string(),
                     "close":c.close.to_string(),"volume":"1","quoteTurnover":"0"})
             }).collect();
-            Json(json!({"candles":candles,"nextCursorUnix":null}))
+            let next = (end > from && end < q["toUnix"]).then_some(end - 60);
+            Json(json!({"candles":candles,"nextCursorUnix":next}))
         }));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let market = MarketDataClient::new(format!("http://{}", listener.local_addr().unwrap()), "fixture");
@@ -1294,6 +1304,34 @@ mod tests {
                 assert!(budget.try_acquire(1, 1 << 30, 0).is_some());
                 assert_eq!(sqlx::query_scalar::<_,i64>("select next_open from triangle_fixed_checkpoints")
                     .fetch_all(pool).await.unwrap(), vec![840; 4]);
+                // Fixed clock, no wake until stop: first catch up, then probe an empty tail.
+                for cutoff in [1020, 1080] {
+                    stopped.store(false, Ordering::SeqCst);
+                    let (send, mut received) = tokio::sync::mpsc::channel(6);
+                    let worker = startup.run(long, short, &stopped, &notify, || cutoff * 1000, |item, pass| {
+                        let outcome = pass.long.unwrap();
+                        assert_eq!(outcome, pass.short.unwrap());
+                        send.try_send((item.id, outcome)).unwrap();
+                    });
+                    let drive = async {
+                        if cutoff == 1020 {
+                            for next in [900, 960, 1020] {
+                                assert_eq!(received.recv().await, Some((1, Advanced(next))));
+                                assert_eq!(received.recv().await, Some((2, if next == 900 { Advanced(1020) } else { Waiting })));
+                            }
+                        } else {
+                            for id in [1,2] { assert_eq!(received.recv().await, Some((id, Waiting))); }
+                        }
+                        assert!(tokio::time::timeout(std::time::Duration::from_millis(100), received.recv()).await.is_err());
+                        stopped.store(true, Ordering::SeqCst);
+                        notify.notify_waiters();
+                    };
+                    let (result, ()) = tokio::join!(worker, drive);
+                    result.unwrap();
+                    assert!(budget.try_acquire(1, 1 << 30, 0).is_some());
+                    assert_eq!(sqlx::query_scalar::<_,i64>("select next_open from triangle_fixed_checkpoints")
+                        .fetch_all(pool).await.unwrap(), vec![1020; 4]);
+                }
                 assert_eq!(sqlx::query_scalar::<_,i64>("select count(*) from live_setups").fetch_one(pool).await.unwrap(), 1);
                 db.close().await;
             }
