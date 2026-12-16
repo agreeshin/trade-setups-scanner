@@ -3523,13 +3523,15 @@ mod evaluation_tests {
         let cancel = CancellationToken::new();
         let mut previous_gate = None;
         let mut previous_batch = None;
-        for ((id, side, losses, threshold, min_closed, expired, integrated), interrupt_search, unified, via_owner) in [("triangles_bullish", "long"), ("triangles_bearish", "short")]
+        for ((id, side, losses, threshold, min_closed, expired, integrated), interrupt_search, unified, via_owner, acquisition) in [("triangles_bullish", "long"), ("triangles_bearish", "short")]
             .into_iter().flat_map(|(id, side)| [(0,1.125), (0,1.5), (1,1.125), (3,1.125), (1,1.5), (3,1.5)]
                 .map(|(losses,threshold)| (id, side, losses, threshold, 1, false, false)).into_iter()
                 .chain([(id, side, 0, 1.125, 2, false, false), (id, side, 0, 1.125, 1, true, false)])
                 .chain([(1.125,1),(1.5,1),(1.125,2)].map(|(t,m)| (id,side,0,t,m,false,true)))
                 .flat_map(|case| std::iter::once((case,false,false,false)).chain(case.6.then_some((case,false,true,false))))
-                .chain([(false,false),(true,false),(true,true)].map(|(unified,owner)| ((id,side,0,1.125,1,false,true),true,unified,owner)))) {
+                .chain([(false,false),(true,false),(true,true)].map(|(unified,owner)| ((id,side,0,1.125,1,false,true),true,unified,owner)))
+                .map(|(case,interrupt,unified,owner)| (case,interrupt,unified,owner,None))
+                .chain([false,true].map(|partial| ((id,side,0,1.125,1,false,false),false,false,false,Some(partial))))) {
             let market = mixed_market().1;
             let config = serde_json::from_value(json!({
                 "minMeanExpectancy":threshold,
@@ -3554,12 +3556,46 @@ mod evaluation_tests {
             sqlx::query("update optimization_studies set spec=$2 where id=$1").bind(job.study_id).bind(&job.spec).execute(&pool).await.unwrap();
             let job = recovery::active_job(&pool,&lease).await.unwrap().unwrap();
             let offline = async |j: &scheduler::ChainJob, at, cancel: &CancellationToken, shutdown: &CancellationToken|
-                crate::continuous::runtime::run_chain_offline(&pool,j,&runtime,cancel,shutdown,at).await;
+                crate::continuous::runtime::run_chain_fixture(&pool,j,"http://127.0.0.1:0",&runtime,cancel,shutdown,at).await;
             if interrupt_search && unified {
-                assert_eq!(offline(&job,start,&cancel,&CancellationToken::new()).await.unwrap_err().code,"invalid_search_stage");
+                assert_eq!(offline(&job,job.research_deadline.unwrap(),&cancel,&CancellationToken::new()).await.unwrap_err().code,"acquisition_timeout");
                 ComputeBudget::process().assert_compute_released();
             }
             let (url, server) = mock_market(None,false,None).await;
+            if let Some(partial) = acquisition {
+                let shutdown = CancellationToken::new();
+                let deadline = job.research_deadline.unwrap();
+                if partial {
+                    let binding = identity(&job);
+                    let cap = 8 << 20;
+                    assert!(db::frozen::reserve(&pool,&job,&binding,cap,runtime.max_runtime_bytes,runtime.max_database_bytes,
+                        &runtime.replay_admission).await.unwrap().is_none());
+                    db::frozen::write_chunk(&pool,&job,&binding,0,b"partial",cap).await.unwrap();
+                }
+                let mut stale = job.clone();
+                stale.lease.token += 1;
+                assert_eq!(offline(&stale,start,&cancel,&shutdown).await.unwrap_err().code,"frozen_input_storage");
+                crate::continuous::runtime::run_chain_fixture(&pool,&job,&url,&runtime,&cancel,&shutdown,start).await.unwrap();
+                server.abort(); let _ = server.await;
+                ComputeBudget::process().assert_compute_released();
+                let read = async || sqlx::query_as::<_,(String,String,String,i64)>("select g.xmin::text,s.xmin::text,h.xmin::text,g.expectancy_artifact_id
+                    from continuous_generations g join optimization_studies s on s.id=g.study_id
+                    join adaptive_profile_handoffs h on h.generation_id=g.id and h.status='pending'
+                    where g.id=$1 and s.id=$2 and g.research_deadline=$3 and g.status='completed' and g.accepted
+                    and g.result->'recommendation'->>'direction'=$4 and g.result->'best'=s.result->'best'
+                    and s.result->>'detectorPasses'='4' and s.result->'best'->>'trialIndex'=$5
+                    and not exists(select 1 from continuous_runtime_artifacts where generation_id=g.id)")
+                    .bind(job.generation_id).bind(job.study_id).bind(deadline).bind(side).bind(if side=="long" {"0"} else {"1"})
+                    .fetch_one(&pool).await.unwrap();
+                let saved = read().await;
+                offline(&job,deadline+chrono::Duration::hours(1),&cancel,&shutdown).await.unwrap();
+                assert_eq!(read().await,saved);
+                ComputeBudget::process().assert_compute_released();
+                assert!(db::stop(&pool,id,id).await.unwrap());
+                scheduler::drain_stops(&pool,&lease).await.unwrap();
+                scheduler::release(&pool,&lease).await.unwrap();
+                continue;
+            }
             let input = Arc::new(acquire_directional_snapshot(&job,&runtime,&url,"fixture",&budget,&cancel).await.unwrap());
             server.abort(); let _ = server.await;
             let weak = Arc::downgrade(&input);
@@ -3568,6 +3604,20 @@ mod evaluation_tests {
                 &setups_optimizer::FrozenInputCodecLimits { max_encoded_bytes: 8<<20, max_decoded_bytes: 8<<20, max_record_bytes:4096, max_records:10000 }).unwrap();
             let expected = digest(&input);
             directional::persist(&pool,&job,input,&runtime,&budget,&cancel).await.unwrap();
+            if interrupt_search && via_owner {
+                sqlx::query("update continuous_frozen_chunks set checksum=repeat('0',64) where generation_id=$1")
+                    .bind(job.generation_id).execute(&pool).await.unwrap();
+                let versions = async || sqlx::query_as::<_,(String,String,String)>("select a.xmin::text,c.xmin::text,c.checksum
+                    from continuous_runtime_artifacts a join continuous_frozen_chunks c using(generation_id) where generation_id=$1 order by c.xmin::text")
+                    .bind(job.generation_id).fetch_all(&pool).await.unwrap();
+                let before = versions().await;
+                assert!(!before.is_empty());
+                assert_eq!(offline(&job,start,&cancel,&CancellationToken::new()).await.unwrap_err().code,"frozen_input_storage");
+                assert_eq!(versions().await,before);
+                ComputeBudget::process().assert_compute_released();
+                sqlx::query("update continuous_frozen_chunks set checksum=encode(sha256(payload),'hex') where generation_id=$1")
+                    .bind(job.generation_id).execute(&pool).await.unwrap();
+            }
             assert!(weak.upgrade().is_none());
             budget.assert_compute_released();
             scheduler::release(&pool,&lease).await.unwrap();

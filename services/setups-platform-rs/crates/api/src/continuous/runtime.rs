@@ -22,7 +22,6 @@ pub(crate) struct DirectionalSnapshot {
     pub(super) _memory: crate::resources::ComputeLease,
 }
 
-#[allow(dead_code)]
 pub(crate) async fn acquire_directional_snapshot(
     job: &ChainJob, config: &ContinuousRuntimeConfig, url: &str, key: &str,
     budget: &Arc<crate::resources::ComputeBudget>, cancel: &CancellationToken,
@@ -1108,16 +1107,66 @@ pub(crate) async fn run_owner_offline(pool:&PgPool,lease:&OwnerLease,config:&Con
 }
 
 #[cfg(test)]
-pub(crate) async fn run_chain_offline(pool:&PgPool,job:&ChainJob,config:&ContinuousRuntimeConfig,cancel:&CancellationToken,
+pub(crate) async fn run_chain_fixture(pool:&PgPool,job:&ChainJob,url:&str,config:&ContinuousRuntimeConfig,cancel:&CancellationToken,
     shutdown:&CancellationToken,now:chrono::DateTime<chrono::Utc>)->Result<(),JobError> {
-    Box::pin(run_chain(pool,job,"http://127.0.0.1:0","unused",config,cancel,shutdown,&Persistence::default(),now)).await
+    let (pool,job,url,config) = (pool.clone(),job.clone(),url.to_owned(),config.clone());
+    let (cancel,shutdown) = (cancel.clone(),shutdown.clone());
+    tokio::spawn(async move {
+        run_chain(&pool,&job,&url,"fixture",&config,&cancel,&shutdown,&Persistence::default(),now).await
+    }).await.unwrap()
+}
+
+async fn ensure_directional_input(pool:&PgPool,job:&ChainJob,url:&str,key:&str,config:&ContinuousRuntimeConfig,
+    cancel:&CancellationToken,shutdown:&CancellationToken,#[cfg(test)] now:chrono::DateTime<chrono::Utc>)->Result<(),JobError> {
+    if cancel.is_cancelled() { return Err(interrupted()); }
+    check_shutdown(shutdown)?;
+    // Match frozen::reserve_manifest: only an unfinished initial acquisition can restart.
+    // A committed manifest (even malformed) must go through the durable reader.
+    let fresh: bool = sqlx::query_scalar(r#"select exists(select 1 from continuous_generations g
+        join optimization_studies s on s.id=g.study_id and s.continuous_generation_id=g.id and s.owner_id=g.owner_id
+        left join continuous_runtime_artifacts a on a.generation_id=g.id
+        where g.id=$1 and s.id=$2 and g.status='running' and g.phase='acquiring' and g.result is null and g.accepted is null
+        and s.status='running' and s.origin='continuous' and s.spec=g.spec and s.result is null
+        and s.progress->>'phase'='acquiring' and s.progress->>'evaluatedCandidates'='0'
+        and g.replay_batch_id is null and g.replay_manifest is null and g.expectancy_artifact_id is null
+        and (a.generation_id is null or (a.identity=$3 and a.snapshot_manifest is null and a.checkpoint is null
+            and a.checkpoint_hash is null and a.checkpoint_sequence=0 and a.gate_result is null and a.gate_accepted is null
+            and a.gate_mean is null and a.gate_selected is null and not coalesce(a.gate_expectancy_required,false)))
+        and not exists(select 1 from replay_batches where continuous_generation_id=g.id)
+        and not exists(select 1 from replay_runs where continuous_generation_id=g.id))"#)
+        .bind(job.generation_id).bind(job.study_id).bind(super::frozen::identity(job)).fetch_one(pool).await.map_err(database)?;
+    if !fresh { return Ok(()); }
+    super::frozen::directional::validate(pool,job,config).await?;
+    #[cfg(not(test))]
+    let now = chrono::Utc::now();
+    let timeout = || JobError::new("acquisition_timeout","Directional acquisition deadline elapsed");
+    let remaining = job.research_deadline.ok_or_else(timeout)?.signed_duration_since(now).to_std().map_err(|_|timeout())?;
+    if remaining.is_zero() { return Err(timeout()); }
+    let budget = crate::resources::ComputeBudget::process();
+    let io = cancel.child_token();
+    let input = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err(interrupted()),
+        _ = shutdown.cancelled() => return Err(suspended()),
+        _ = tokio::time::sleep(remaining) => return Err(timeout()),
+        result = acquire_directional_snapshot(job,config,url,key,budget,&io) => result?,
+    };
+    let save = super::frozen::directional::persist(pool,job,Arc::new(input),config,budget,&io);
+    tokio::pin!(save);
+    let result = tokio::select! {
+        result = &mut save => result,
+        _ = shutdown.cancelled() => { io.cancel(); save.await },
+    };
+    if cancel.is_cancelled() { return Err(interrupted()); }
+    check_shutdown(shutdown)?;
+    result
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn run_chain(pool:&PgPool,job:&ChainJob,url:&str,key:&str,config:&ContinuousRuntimeConfig,cancel:&CancellationToken,shutdown:&CancellationToken,persistence:&Persistence,
     #[cfg(test)] now:chrono::DateTime<chrono::Utc>)->Result<(),JobError> {
-    // Recovery only: the directional reader requires a committed manifest. Never acquire a replacement.
     if crate::optimization::triangle_direction(&job.algorithm_id).is_some() {
+        Box::pin(ensure_directional_input(pool,job,url,key,config,cancel,shutdown,#[cfg(test)] now)).await?;
         return Box::pin(run_and_finalize_directional_chain(pool,job,config,crate::resources::ComputeBudget::process(),
             cancel,shutdown,#[cfg(test)] now)).await;
     }
