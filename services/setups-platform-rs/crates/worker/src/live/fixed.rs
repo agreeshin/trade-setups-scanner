@@ -489,11 +489,10 @@ async fn persist(
     Ok(())
 }
 
-async fn fence(
+async fn live_rejection(
     tx: &mut Transaction<'_, Postgres>,
     item: &CatalogInstrument,
-    batch: &Prepared,
-) -> Result<(), WorkerError> {
+) -> Result<Option<&'static str>, WorkerError> {
     sqlx::query("set local statement_timeout='2000ms'")
         .execute(&mut **tx)
         .await?;
@@ -502,7 +501,7 @@ async fn fence(
             .fetch_optional(&mut **tx)
             .await?;
     if enabled.as_ref().and_then(|v| v.get("enabled")) != Some(&Value::Bool(true)) {
-        return Err(invalid("fixed live disabled before commit"));
+        return Ok(Some("fixed live disabled before commit"));
     }
     let selection: Option<Value> =
         sqlx::query_scalar("select value from settings where key='instrument-list:live' for share")
@@ -512,8 +511,19 @@ async fn fence(
         let selected: Option<i32> = sqlx::query_scalar("select id from instrument_lists where list_type='live' and exchange_code=$1 and category=$2 and symbol=$3 for share")
             .bind(&item.exchange).bind(&item.category).bind(&item.symbol).fetch_optional(&mut **tx).await?;
         if selected.is_none() {
-            return Err(invalid("fixed live instrument deselected before commit"));
+            return Ok(Some("fixed live instrument deselected before commit"));
         }
+    }
+    Ok(None)
+}
+
+async fn fence(
+    tx: &mut Transaction<'_, Postgres>,
+    item: &CatalogInstrument,
+    batch: &Prepared,
+) -> Result<(), WorkerError> {
+    if let Some(reason) = live_rejection(tx, item).await? {
+        return Err(invalid(reason));
     }
     for profile in &batch.profiles {
         let key = format!("algorithm:{}", profile.algorithm.params.algorithm_id());

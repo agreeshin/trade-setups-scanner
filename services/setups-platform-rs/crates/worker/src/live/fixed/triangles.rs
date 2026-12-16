@@ -64,6 +64,10 @@ impl<'a> Startup<'a> {
     async fn settings_page<const B: bool>(&self, instrument: &CatalogInstrument, known_at: i64,
         emit_from: i64,
     ) -> Result<PageOutcome, WorkerError> {
+        let mut tx = self.pool.begin().await?;
+        let blocked = super::live_rejection(&mut tx, instrument).await?.is_some();
+        tx.commit().await?;
+        if blocked { return Ok(PageOutcome::Disabled); }
         let id = DirectionalTrianglesParams::<B>::IDENTITY;
         let key = format!("algorithm:{}", id.algorithm_id);
         let Some(stored) = setups_db::settings_get(self.pool, &key).await? else {
@@ -210,8 +214,12 @@ pub(crate) struct Controller<const B: bool> {
 }
 
 // Lock only after HTTP. The caller holds this row through the claim or page commit.
-async fn lock_settings<const B: bool>(tx: &mut Transaction<'_, Postgres>, expected: &DirectionalTrianglesParams<B>)
+async fn lock_settings<const B: bool>(tx: &mut Transaction<'_, Postgres>, instrument: &CatalogInstrument,
+    expected: &DirectionalTrianglesParams<B>)
     -> Result<(), WorkerError> {
+    if let Some(reason) = super::live_rejection(tx, instrument).await? {
+        return Err(super::invalid(reason));
+    }
     let id = DirectionalTrianglesParams::<B>::IDENTITY;
     let stored = sqlx::query_scalar::<_, serde_json::Value>(
         "select value from settings where key=$1 for share")
@@ -249,7 +257,8 @@ impl<const B: bool> Controller<B> {
             .fetch_optional(pool).await?;
         let Some((generation, next, bytes)) = saved else {
             let Some(source) = VerifiedHistory::capture(market, instrument, known_at).await? else { return Ok(None) };
-            let head = ClaimedTriangles::claim_inner(pool, &source, params, emit_from, true, &scratch, guard_settings).await?;
+            let head = ClaimedTriangles::claim_inner(pool, &source, params, emit_from, true, &scratch,
+                guard_settings.then_some(instrument)).await?;
             return Ok(Some(Self { pool: pool.clone(), source, params: params.clone(), emit_from, head: Some(head),
                 reserve: reserve.clone(), _resident: resident }));
         };
@@ -275,7 +284,7 @@ impl<const B: bool> Controller<B> {
         history.verify(market, previous, next, known_at - known_at % MINUTE_SECONDS).await?;
         // No DB lock across HTTP. A concurrent claim or page invalidates the proof.
         let mut tx = pool.begin().await?;
-        if guard_settings { lock_settings(&mut tx, params).await?; }
+        if guard_settings { lock_settings(&mut tx, instrument, params).await?; }
         let generation = sqlx::query_scalar::<_, i64>(
             "update triangle_fixed_checkpoints set generation=generation+1
              where algorithm_id=$1 and algorithm_version=$2 and venue=$3 and instrument=$4
@@ -307,7 +316,7 @@ impl<const B: bool> Controller<B> {
 
     async fn cursor(&mut self, scratch: &Memory) -> Result<i64, WorkerError> {
         if self.head.is_none() {
-            self.head = Some(ClaimedTriangles::claim_inner(&self.pool, &self.source, &self.params, self.emit_from, false, scratch, false).await?);
+            self.head = Some(ClaimedTriangles::claim_inner(&self.pool, &self.source, &self.params, self.emit_from, false, scratch, None).await?);
         }
         Ok(self.head.as_ref().unwrap().next_open_at())
     }
@@ -389,7 +398,7 @@ impl<const B: bool> Controller<B> {
         let mut head = self.head.take().unwrap();
         head.run.source.snapshot = format!("{}/{}", self.source.snapshot, confirmed.revision);
         let source = head.run.source.clone();
-        self.head = head.commit_reserved(&source, &rows, grant, guard_settings.then_some(&self.params)).await?;
+        self.head = head.commit_reserved(&source, &rows, grant, guard_settings.then_some((instrument, &self.params))).await?;
         Ok(self.head.as_ref().map(ClaimedTriangles::next_open_at))
     }
 
@@ -441,12 +450,12 @@ impl<const B: bool> ClaimedTriangles<B> {
         pool: &PgPool, source: &Identity, params: &DirectionalTrianglesParams<B>, emit_from: i64, reserve: &Reserve,
     ) -> Result<Self, WorkerError> {
         let scratch = memory(reserve, SCRATCH)?;
-        Self::claim_inner(pool, source, params, emit_from, false, &scratch, false).await
+        Self::claim_inner(pool, source, params, emit_from, false, &scratch, None).await
     }
 
     async fn claim_inner(
         pool: &PgPool, source: &Identity, params: &DirectionalTrianglesParams<B>, emit_from: i64, insert_only: bool,
-        scratch: &Memory, guard_settings: bool,
+        scratch: &Memory, guarded: Option<&CatalogInstrument>,
     ) -> Result<Self, WorkerError> {
         let id = DirectionalTrianglesParams::<B>::IDENTITY;
         // Same source key as chart indicators: venue = exchange, instrument = category:symbol.
@@ -459,7 +468,7 @@ impl<const B: bool> ClaimedTriangles<B> {
             .and_then(|run| run.checkpoint()).map_err(super::detector)?;
         drop(grant);
         let mut tx = pool.begin().await?;
-        if guard_settings { lock_settings(&mut tx, params).await?; }
+        if let Some(item) = guarded { lock_settings(&mut tx, item, params).await?; }
         let (generation, next, bytes): (i64, i64, Vec<u8>) = sqlx::query_as(
             "insert into triangle_fixed_checkpoints as c
              (algorithm_id,algorithm_version,venue,instrument,generation,next_open,checkpoint)
@@ -502,7 +511,7 @@ impl<const B: bool> ClaimedTriangles<B> {
 
     async fn commit_reserved(
         mut self, source: &Identity, rows: &[(i64, Option<TriangleMinute>)], grant: Cpu,
-        expected_settings: Option<&DirectionalTrianglesParams<B>>,
+        expected_settings: Option<(&CatalogInstrument, &DirectionalTrianglesParams<B>)>,
     ) -> Result<Option<Self>, WorkerError> {
         if source != &self.run.source || rows.is_empty() || rows.len() > super::PAGE_BARS {
             return Err(super::invalid("invalid fixed triangle page"));
@@ -528,8 +537,8 @@ impl<const B: bool> ClaimedTriangles<B> {
         let bytes = self.run.checkpoint().map_err(super::detector)?;
         drop(grant);
         let mut tx = self.pool.begin().await?;
-        if let Some(expected) = expected_settings {
-            lock_settings(&mut tx, expected).await?;
+        if let Some((item, expected)) = expected_settings {
+            lock_settings(&mut tx, item, expected).await?;
         }
         if !self.save_bytes(&mut tx, expected_next, bytes).await? {
             tx.rollback().await?;
@@ -792,6 +801,17 @@ mod tests {
         super::super::tests::Database::create(options).await
     }
 
+    async fn live_control(pool: &PgPool, item: &CatalogInstrument, change: &str) {
+        use serde_json::json;
+        setups_db::settings_set(pool, "live", &json!({"enabled":change != "stop"})).await.unwrap();
+        setups_db::settings_set(pool, "instrument-list:live", &json!({"configured":true})).await.unwrap();
+        sqlx::query("delete from instrument_lists where list_type='live'").execute(pool).await.unwrap();
+        if change != "exclude" {
+            sqlx::query("insert into instrument_lists(list_type,exchange_code,category,symbol) values('live',$1,$2,$3)")
+                .bind(&item.exchange).bind(&item.category).bind(&item.symbol).execute(pool).await.unwrap();
+        }
+    }
+
     #[tokio::test]
     #[ignore = "isolated PG16 and loopback settings changes"]
     async fn fixed_triangles_pg_settings_commit() {
@@ -850,9 +870,22 @@ mod tests {
                     .bind(own).bind(&item.symbol).fetch_one(pool).await.unwrap();
                 setups_db::settings_set(pool, &key, &valid).await.unwrap();
                 setups_db::settings_set(pool, &other, &json!({"enabled":false})).await.unwrap();
+                live_control(pool, &item, "resume").await;
                 let warm = startup.settings_pass(&item, 660, 0, 0).await;
                 assert_eq!(if bull { warm.long } else { warm.short }.unwrap(), PageOutcome::Advanced(660));
                 let before = saved().await;
+                for change in ["stop", "exclude"] {
+                    let (pass, ()) = tokio::join!(startup.settings_pass(&item, 720, 0, 0), async {
+                        let release = waiting.recv().await.unwrap();
+                        live_control(pool, &item, change).await;
+                        release.send(()).unwrap();
+                    });
+                    let target = if bull { pass.long } else { pass.short };
+                    assert!(matches!(target, Err(WorkerError::Source(s)) if s.starts_with("fixed live ")));
+                    assert_eq!(saved().await, before);
+                    assert_eq!(count().await, 0);
+                    live_control(pool, &item, "resume").await;
+                }
                 setups_db::settings_set(pool, &other, &valid).await.unwrap();
                 for (change, next) in [("params",60), ("disable",120), ("delete",180), ("rename",240)] {
                     setups_db::settings_set(pool, &key, &valid).await.unwrap();
@@ -1032,6 +1065,7 @@ mod tests {
         let verify = async {
             race::<true,false>(&db.pool, &market, &gate).await;
             race::<false,true>(&db.pool, &market, &gate).await;
+            setups_db::settings_set(&db.pool, "live", &serde_json::json!({"enabled":true})).await.unwrap();
             for bull in [true, false] {
                 let pool = &db.pool;
                 let item = CatalogInstrument { id:42, exchange:"fixture".into(), category:"linear".into(),
@@ -1057,6 +1091,23 @@ mod tests {
                     filter.send(Some(from)).unwrap();
                     let before = saved().await;
                     assert_eq!(before.is_none(), from == 0);
+                    let other = format!("algorithm:{peer}");
+                    setups_db::settings_set(pool, &other, &serde_json::json!({"enabled":false})).await.unwrap();
+                    setups_db::settings_set(pool, &key, &valid).await.unwrap();
+                    for change in ["stop", "exclude"] {
+                        let (entered, waiting) = oneshot::channel();
+                        let (release, paused) = oneshot::channel();
+                        *gate.lock().unwrap() = Some((entered, paused));
+                        let ((result, _), ()) = tokio::join!(pass(), async {
+                            waiting.await.unwrap();
+                            live_control(pool, &item, change).await;
+                            release.send(()).unwrap();
+                        });
+                        assert!(matches!(result, Err(WorkerError::Source(s)) if s.starts_with("fixed live ")));
+                        assert_eq!(saved().await, before);
+                        live_control(pool, &item, "resume").await;
+                    }
+                    setups_db::settings_set(pool, &other, &valid).await.unwrap();
                     for change in ["disable", "params", "rename"] {
                         setups_db::settings_set(pool, &key, &valid).await.unwrap();
                         let (entered, waiting) = oneshot::channel();
@@ -1086,6 +1137,7 @@ mod tests {
                         }
                     }
                 }
+                setups_db::settings_set(pool, "instrument-list:live", &serde_json::json!({"configured":false})).await.unwrap();
             }
             filter.send(None).unwrap();
             for block_long in [true, false] {
@@ -1222,12 +1274,25 @@ mod tests {
                     assert_eq!(saved(!block_long).await.1, next);
                 }
                 setups_db::settings_set(&db.pool, &own_key, &stored(own)).await.unwrap();
+                let peer_before = saved(!block_long).await;
+                for change in ["stop", "exclude"] {
+                    live_control(&db.pool, &item, change).await;
+                    requests.lock().unwrap().clear();
+                    let Pass { long, short } = configured().await;
+                    assert_eq!(long.unwrap(), PageOutcome::Disabled);
+                    assert_eq!(short.unwrap(), PageOutcome::Disabled);
+                    assert!(requests.lock().unwrap().is_empty());
+                    assert_eq!(saved(block_long).await, unchanged);
+                    assert_eq!(saved(!block_long).await, peer_before);
+                }
+                live_control(&db.pool, &item, "resume").await;
                 let Pass { long, short } = configured().await;
                 let (resumed, peer) = if block_long { (long, short) } else { (short, long) };
                 assert_eq!(resumed.unwrap(), PageOutcome::Advanced(300));
                 assert_eq!(peer.unwrap(), PageOutcome::Advanced(1020));
                 assert_eq!(saved(block_long).await.1, 300);
                 assert_eq!(saved(!block_long).await.1, 1020);
+                setups_db::settings_set(&db.pool, "instrument-list:live", &serde_json::json!({"configured":false})).await.unwrap();
                 assert!(budget.try_acquire(1, capacity, 0).is_some());
             }
         };
