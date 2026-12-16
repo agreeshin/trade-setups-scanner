@@ -319,6 +319,14 @@ pub(crate) struct VerifiedHistory<'a> {
 }
 
 impl VerifiedHistory<'_> {
+    #[cfg(all(test, feature = "replay-test-support"))]
+    pub(crate) async fn verify_fixture(market: &MarketDataClient, instrument: &CatalogInstrument,
+        source: &Identity, previous: Option<TailReadToken>, end: i64, cutoff: i64)
+        -> Result<TailReadToken, WorkerError> {
+        let history = VerifiedHistory { source, instrument };
+        history.verify(market, previous.unwrap_or(history.token(source)?), end, cutoff).await
+    }
+
     /// Capture once for a new lane. Resume with the original identity, never
     /// with a replacement token obtained from a fresh observation.
     pub(crate) async fn capture(market: &MarketDataClient, instrument: &CatalogInstrument, known_at: i64)

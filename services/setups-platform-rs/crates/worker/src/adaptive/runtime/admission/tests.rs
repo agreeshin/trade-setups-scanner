@@ -210,34 +210,104 @@ async fn migrate_claim_database(pool: &PgPool) {
 }
 
 #[cfg(feature = "replay-test-support")]
-fn check_directional_prefix<const B: bool>(p: &ActiveAdaptiveSlot, lease: &live::WarmupLease) {
+async fn check_directional_prefix<const B: bool>(p: &ActiveAdaptiveSlot, lease: &live::WarmupLease) {
+    use axum::{Json, Router, extract::Query, routing::{get,post}};
+    use crate::live::VerifiedHistory;
+    use setups_mdclient::{CandlesQuery, CatalogInstrument, MarketDataClient};
+    use setups_optimizer::{SnapshotCandle, exact_minutes};
     use setups_detector::triangles::TriangleDetector;
     use setups_domain::{RecommendationDirection, triangles::DirectionalTrianglesParams};
-    use setups_indicators::{Fixed, Identity, Timeframe, TriangleMinute};
+    use setups_indicators::{Fixed, TriangleMinute};
 
     assert_eq!(lease.algorithm_id, DirectionalTrianglesParams::<B>::IDENTITY.algorithm_id);
     assert_eq!((lease.slot_id, lease.generation_id), (p.slot_id, p.generation_id));
     assert_eq!(p.params, p.result["best"]["params"]);
     assert_ne!(p.params, p.spec["algorithmParams"]);
     let params: DirectionalTrianglesParams<B> = serde_json::from_value(p.params.clone()).unwrap();
-    let source = Identity { venue:"test".into(), instrument:if B {"ABC"} else {"DEF"}.into(),
-        source:"saved".into(), snapshot:"v1".into(), timeframe:Timeframe::MINUTE, canonical_start:2880 };
     let init = &lease.initialization;
+    let instrument = CatalogInstrument { id:if B {42} else {43}, exchange:"test".into(),
+        category:"linear".into(), symbol:if B {"ABC"} else {"DEF"}.into(), status:"active".into() };
+    let id = instrument.id;
+    // Mirrored five-pivot fixture from the detector tests, with confirmation at the anchor.
+    let rows = [(72,68,70),(102,98,100),(120,98,100),(102,98,100),
+        (102,80,100),(102,98,100),(120,98,100),(102,98,100),(102,88,100),(102,98,100),
+        (120,98,100),(102,98,100),(145,98,100),(145,98,140),(145,139,140),(145,90,135)]
+        .map(|(h,l,c)| {
+        let (h,l,c) = if B {(h,l,c)} else {(200-l,200-h,200-c)};
+        let f = |n:i128| Fixed::from_units(n * Fixed::SCALE).unwrap();
+        TriangleMinute { open:Some(f(c)),high:f(h),low:f(l),close:f(c),volume:f(1) }
+    });
+    let (fault, invalid) = tokio::sync::watch::channel(false);
+    let app = Router::new().route("/v1/candles",get(move |Query(q):Query<std::collections::HashMap<String,i64>>| async move {
+        assert_eq!((q["instrumentId"],q["fromUnix"],q["toUnix"],q["limit"]),(id,2880,3600,12));
+        let candles:Vec<_> = rows[..12].iter().enumerate().map(|(i,c)| json!({"instrumentId":id,"source":"fixture",
+            "openTimeUnix":2880+i*60,"open":c.open.unwrap().to_string(),"high":c.high.to_string(),
+            "low":c.low.to_string(),"close":c.close.to_string(),"volume":"1","quoteTurnover":"0"})).collect();
+        Json(json!({"candles":candles,"nextCursorUnix":null}))
+    })).route("/v1/candles/tail-batch",post(move |Json(body):Json<Value>| {
+        let changed = *invalid.borrow();
+        async move {
+            let guard = &body["readGuards"][0];
+            assert_eq!(guard["instrumentId"],id);
+            let token = json!({"epoch":"fixture","revision":"1"});
+            if !guard["previous"].is_null() {
+                assert_eq!(guard["previous"],token);
+                assert_eq!(guard["fromUnix"],2880);
+            }
+            let reject = changed && guard["toUnix"]==3600;
+            Json(json!({"checkedAt":"fixture","instruments":[{"instrumentId":id,"status":"known",
+                "earliestStoredOpenTimeUnix":2880,"latestStoredOpenTimeUnix":3780,"candles":[],
+                "missingRanges":[{"fromUnix":body["fromUnix"],"toUnix":body["toUnix"]}],
+                "readGuard":{"status":if reject {"invalid"} else {"valid"},"token":token}}]}))
+        }
+    }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let market = MarketDataClient::new(format!("http://{}",listener.local_addr().unwrap()),"fixture");
+    let read = async {
+        let end = init.anchor_close_unix;
+        let source = VerifiedHistory::capture(&market,&instrument,end).await.unwrap().unwrap();
+        assert_eq!(source.canonical_start,2880);
+        let from = source.canonical_start;
+        let read_page = async || {
+            let token = VerifiedHistory::verify_fixture(&market,&instrument,&source,None,from,end).await?;
+            let page = market.chart_canonical_page(&CandlesQuery { instrument_id:id,from_unix:from,to_unix:end,
+                after_unix:None,limit:Some(((end-from)/60) as u32) }).await.unwrap();
+            assert!(page.next_cursor_unix.is_none());
+            let confirmed = VerifiedHistory::verify_fixture(&market,&instrument,&source,Some(token),end,end).await?;
+            assert_eq!(VerifiedHistory::snapshot(id,&confirmed).unwrap(),source.snapshot);
+            Ok::<_,crate::WorkerError>(page)
+        };
+        let page = read_page().await.unwrap();
+        fault.send(true).unwrap();
+        assert!(read_page().await.unwrap_err().to_string().contains("triangle history changed or unproven"));
+        let candles:Vec<_> = page.candles.into_iter().map(|r| {
+            assert_eq!(r.instrument_id,id);
+            let c = r.candle;
+            SnapshotCandle { instrument_id:id,open_time_unix:c.open_time_unix,open:c.open,high:c.high,
+                low:c.low,close:c.close,volume:c.volume,quote_turnover:c.quote_turnover }
+        }).collect();
+        let prefix:Vec<_> = exact_minutes(id,from,end,&candles).unwrap().map(|r| {
+            let (at,row) = r.unwrap();
+            (at,TriangleMinute::from(row.unwrap()))
+        }).collect();
+        assert_eq!(prefix.len(),12);
+        (source,prefix)
+    };
+    let (source,prefix) = tokio::select! {
+        result = read => result,
+        result = axum::serve(listener,app) => panic!("loopback stopped: {result:?}"),
+    };
     let start = source.canonical_start.max(init.detector_from_open_unix);
     let mut warm = TriangleDetector::new_directional(params.clone(), start).unwrap();
     let mut reference = TriangleDetector::new_directional(params.clone(), source.canonical_start).unwrap();
     let mut recognized = Vec::new();
-    // Mirrored five-pivot fixture from the detector tests, with confirmation at the anchor.
-    for (i,(h,l,c)) in [(72,68,70),(102,98,100),(120,98,100),(102,98,100),
-        (102,80,100),(102,98,100),(120,98,100),(102,98,100),(102,88,100),(102,98,100),
-        (120,98,100),(102,98,100),(145,98,100),(145,98,140),(145,139,140),(145,90,135)]
-        .into_iter().enumerate() {
-        let (h,l,c) = if B {(h,l,c)} else {(200-l,200-h,200-c)};
-        let f = |n:i128| Fixed::from_units(n * Fixed::SCALE).unwrap();
-        let row = Some(TriangleMinute { open:Some(f(c)),high:f(h),low:f(l),close:f(c),volume:f(1) });
+    for (i,candle) in rows.into_iter().enumerate() {
         let at = source.canonical_start + i as i64 * 60;
-        let expected = reference.step(at,row).unwrap();
-        let actual = warm.step(at,row).unwrap();
+        let expected = reference.step(at,Some(candle)).unwrap();
+        let (open,row) = if at < init.anchor_close_unix {prefix[i]} else {(at,candle)};
+        assert_eq!((open,row.open,row.high,row.low,row.close,row.volume),
+            (at,candle.open,candle.high,candle.low,candle.close,candle.volume));
+        let actual = warm.step(open,Some(row)).unwrap();
         assert_eq!(actual,expected);
         if at + 60 <= init.anchor_close_unix {
             assert!(!actual.iter().any(|s| s.close_time_unix >= init.emit_from_close_unix));
@@ -330,8 +400,8 @@ async fn directional_claim_shared_lane_pg() {
             assert_eq!(lease.initialization,init);
             assert_eq!(lease.attempt,1);
             match p.direction.as_str() {
-                "long" => check_directional_prefix::<true>(p,&lease),
-                "short" => check_directional_prefix::<false>(p,&lease),
+                "long" => check_directional_prefix::<true>(p,&lease).await,
+                "short" => check_directional_prefix::<false>(p,&lease).await,
                 other => panic!("unexpected direction: {other}"),
             }
             let before = snapshot(&pool,peer.profile.generation_id).await;
