@@ -690,7 +690,11 @@ async fn finalize_inner(
     // Process -> slot, like scan commit and promotion. No market/CPU work here.
     sqlx::query("select owner_id from continuous_processes where owner_id=$1 and algorithm_id=$2 for update")
         .bind(&job.lease.owner_id).bind(&job.algorithm_id).execute(&mut *tx).await?;
-    if reason == "no_winner" && matches!(job.algorithm_id.as_str(), "triangles_bullish" | "triangles_bearish")
+    let directional = matches!(job.algorithm_id.as_str(), "triangles_bullish" | "triangles_bearish");
+    if directional && reason == "quality_gate_nonpass" {
+        super::recovery::verify_rejected_original(&mut tx,job,result).await?;
+    }
+    if reason == "no_winner" && directional
         && (result != &json!({"best":null,"reason":"no_winner"}) || mean.is_some() || selected.is_some()
             || !super::recovery::directional_no_winner_in(&mut tx, job, None).await?) {
         return Err(DbError::Json("directional no-winner state changed".into()));

@@ -641,10 +641,14 @@ pub(crate) async fn seal_native_continuous_in(tx:&mut Transaction<'_,Postgres>,a
 /// Verify persisted bytes, not just row existence, before ACK/restart cleanup.
 /// One operation owns <=32 MiB/100k typed minute scalars plus <=3661 UTC days.
 pub(crate) async fn verify_native_continuous_in(tx:&mut Transaction<'_,Postgres>,artifact:i64,expected_hash:&str)->Result<(),DbError> {
+    verify_original_in(tx,artifact,expected_hash,crate::expectancy::resistance::KERNEL).await
+}
+
+pub(crate) async fn verify_original_in(tx:&mut Transaction<'_,Postgres>,artifact:i64,expected_hash:&str,kernel:&str)->Result<(),DbError> {
     let row=sqlx::query("select a.artifact_key,a.numerical_snapshot,o.source_key,o.kernel,o.fidelity,o.evidence,o.evidence_sha256,o.payload_sha256,o.utc_daily,o.utc_daily_sha256,o.utc_source_payload_sha256,case when o.payload_bytes between 0 and 33554432 and octet_length(o.minutes::text)<=33554432 and jsonb_array_length(o.minutes)<=100000 then o.minutes else null end minutes from study_expectancy_artifacts a join study_original_outcomes o on o.artifact_id=a.id where a.id=$1 and a.revision_key='original' and octet_length(a.numerical_snapshot::text)<=1048576")
         .bind(artifact).fetch_optional(&mut **tx).await?.ok_or_else(||invalid("native_original_archive_missing"))?;
     if row.try_get::<String,_>("source_key")?!=row.try_get::<String,_>("artifact_key")?
-        || row.try_get::<String,_>("kernel")?!=crate::expectancy::resistance::KERNEL
+        || row.try_get::<String,_>("kernel")?!=kernel
         || row.try_get::<String,_>("fidelity")?!="native_original" || row.try_get::<Value,_>("evidence")?!=json!({})
         || row.try_get::<Option<String>,_>("evidence_sha256")?.is_some()
         || row.try_get::<String,_>("payload_sha256")?!=expected_hash {

@@ -182,25 +182,59 @@ pub(crate) async fn finalize_directional_no_winner(
     pool: &PgPool, job: &ChainJob, config: &ContinuousRuntimeConfig,
     budget: &Arc<crate::resources::ComputeBudget>, cancel: &CancellationToken,
 ) -> Result<(), JobError> {
+    finalize_directional_nonpass(pool,job,config,budget,cancel,Nonpass::NoWinner).await
+}
+
+#[allow(dead_code)]
+pub(crate) async fn finalize_directional_rejected(
+    pool: &PgPool, job: &ChainJob, config: &ContinuousRuntimeConfig,
+    budget: &Arc<crate::resources::ComputeBudget>, cancel: &CancellationToken,
+) -> Result<(), JobError> {
+    finalize_directional_nonpass(pool,job,config,budget,cancel,Nonpass::Rejected).await
+}
+
+enum Nonpass { NoWinner, Rejected }
+
+async fn finalize_directional_nonpass(
+    pool: &PgPool, job: &ChainJob, config: &ContinuousRuntimeConfig,
+    budget: &Arc<crate::resources::ComputeBudget>, cancel: &CancellationToken, expected: Nonpass,
+) -> Result<(), JobError> {
     if cancel.is_cancelled() { return Err(interrupted()); }
-    let (spec, _) = super::directional_study_request(job, &config.optimizer)
+    let (spec, context) = super::directional_study_request(job, &config.optimizer)
         .map_err(|e| JobError::new("invalid_persisted_spec", e))?;
     let persistence = Persistence::default();
+    let reserve = || budget.try_acquire(1, config.optimizer.max_working_bytes as u64, 0)
+        .ok_or_else(|| JobError::new("resource_limit", "Directional finalization exceeds available budget"));
     {
-        let _grant = budget.try_acquire(1, config.optimizer.max_working_bytes as u64, 0)
-            .ok_or_else(|| JobError::new("resource_limit", "Directional finalization exceeds available budget"))?;
-        if let Some(value) = persistence.call("completed", || recovery::completed_directional_no_winner(pool,job)).await? {
+        let _grant = reserve()?;
+        if let Some((value,saved)) = persistence.call("completed", || recovery::completed_directional_nonpass(pool,job)).await? {
             let result = decode_directional_result(value.clone(), &spec)?;
-            validate_no_winner(&result, &spec)?;
             if json!(result) != value { return Err(invalid_gate()); }
+            match expected {
+                Nonpass::NoWinner if saved == json!({"best":null,"reason":"no_winner"}) => validate_no_winner(&result,&spec)?,
+                Nonpass::Rejected => {
+                    let best = result.best.ok_or_else(invalid_gate)?;
+                    let analysis = serde_json::from_value(saved["analytics"].clone()).map_err(|_|invalid_gate())?;
+                    let selected: core::RobustCell = serde_json::from_value(saved["selectedCell"].clone()).map_err(|_|invalid_gate())?;
+                    if saved["meanExpectancy"].as_f64() != Some(selected.mean_r) { return Err(invalid_gate()); }
+                    core::recommend_directional(&spec,context,&best,&analysis,selected,false,
+                        job.config["minMeanExpectancy"].as_f64().ok_or_else(invalid_gate)?).map_err(|_|invalid_gate())?;
+                }
+                _ => return Err(invalid_gate()),
+            }
             return Ok(());
         }
     }
     let gate = directional_outcome(pool,job,config,budget,cancel).await?;
-    if gate.accepted || gate.mean.is_some() || gate.selected.is_some() || gate.result != json!({"best":null,"reason":"no_winner"}) {
-        return Err(JobError::new("directional_winner_present", "Only a confirmed no-winner search can be finalized"));
+    match expected {
+        Nonpass::NoWinner if gate.accepted || gate.mean.is_some() || gate.selected.is_some() || gate.result != json!({"best":null,"reason":"no_winner"}) =>
+            return Err(JobError::new("directional_winner_present", "Only a confirmed no-winner search can be finalized")),
+        Nonpass::Rejected if gate.accepted || gate.mean.is_none() || gate.selected.is_none() || !gate.result["best"].is_object() =>
+            return Err(JobError::new("directional_not_rejected", "Expected a quality-rejected winner")),
+        _ => (),
     }
-    if cancel.is_cancelled() || !persistence.call("finalize", || db::finalize(pool,job,&gate.result,false,None,None)).await? {
+    let _grant = reserve()?;
+    if cancel.is_cancelled() || !persistence.call("finalize", || db::finalize(pool,job,&gate.result,false,gate.mean,gate.selected.as_ref())).await? {
         return Err(interrupted());
     }
     Ok(())
