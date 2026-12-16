@@ -3503,7 +3503,7 @@ mod evaluation_tests {
         pool.close().await;
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[ignore = "requires fresh triangle_frozen_continuous_test on native-http-admission socket"]
     async fn directional_continuous_frozen_pg_offline() {
         use crate::continuous::{ContinuousRuntimeConfig, frozen::{directional, identity}, normalize_config, runtime::acquire_directional_snapshot};
@@ -3518,7 +3518,7 @@ mod evaluation_tests {
         let cancel = CancellationToken::new();
         let mut previous_gate = None;
         for (id, side, losses, threshold) in [("triangles_bullish", "long"), ("triangles_bearish", "short")]
-            .into_iter().flat_map(|(id, side)| [(0,1.125), (0,1.5), (1,1.125), (3,1.125)]
+            .into_iter().flat_map(|(id, side)| [(0,1.125), (0,1.5), (1,1.125), (3,1.125), (1,1.5), (3,1.5)]
                 .map(|(losses,threshold)| (id, side, losses, threshold))) {
             let market = mixed_market().1;
             let config = serde_json::from_value(json!({
@@ -3693,7 +3693,7 @@ mod evaluation_tests {
             assert_eq!(finish(&resumed,late).await.unwrap(),Completed(active.clone()));
             let best = active.best.as_ref().unwrap();
             let analyze = async |j: &scheduler::ChainJob| crate::continuous::runtime::directional_gate(
-                &pool,j,&runtime,&budget,&cancel).await;
+                &pool,j,&runtime,&budget,&cancel,None).await;
             assert_eq!(analyze(&resumed).await.err().unwrap().code,"replay_missing");
             assert!(!recovery::load(&pool,&resumed,&identity(&resumed)).await.unwrap().replay_committed);
             let output = replay(&resumed).await.unwrap();
@@ -3738,7 +3738,44 @@ mod evaluation_tests {
             assert_eq!(recovered.evaluation.matrix,best.matrix);
             drop(recovered);
             assert_eq!(resumed.config["minMeanExpectancy"].as_f64(),Some(threshold));
+            // Observe the actual committed tuple before losing each ACK. xmin catches identical rewrites.
+            let generation = job.generation_id;
+            let gate_row = async move |pool: &sqlx::PgPool| sqlx::query_as::<_,(String,String)>(
+                "select xmin::text, jsonb_build_array(gate_result,gate_mean,gate_selected,gate_accepted,
+                 gate_expectancy_required,checkpoint_sequence,checkpoint_hash)::text
+                 from continuous_runtime_artifacts where generation_id=$1 and gate_result is not null")
+                .bind(generation).fetch_all(pool).await;
+            assert!(gate_row(&pool).await.unwrap().is_empty());
+            let observed = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let fault = {
+                let (pool, observed) = (pool.clone(), observed.clone());
+                let handle = tokio::runtime::Handle::current();
+                Arc::new(move |stage: &'static str| {
+                    if stage != "gate" { return Ok(()); }
+                    let rows = tokio::task::block_in_place(|| handle.block_on(gate_row(&pool)))?;
+                    assert_eq!(rows.len(),1);
+                    let mut attempts = observed.lock().unwrap();
+                    attempts.push(rows);
+                    if attempts.len() <= losses { return Err(sqlx::Error::PoolTimedOut.into()); }
+                    Ok(())
+                }) as crate::continuous::runtime::PersistenceFault
+            };
+            let first = crate::continuous::runtime::directional_gate(&pool,&resumed,&runtime,&budget,&cancel,Some(fault)).await;
+            let attempts = Arc::try_unwrap(observed).unwrap().into_inner().unwrap();
+            assert_eq!(attempts.len(),(losses+1).min(3));
+            assert!(attempts.iter().all(|row| row == &attempts[0]));
+            budget.assert_compute_released();
             let decision = analyze(&resumed).await.unwrap();
+            if losses == 3 {
+                assert_eq!(first.err().unwrap().code,"persistence_unconfirmed");
+            } else {
+                let first = first.unwrap();
+                assert_eq!((first.result,first.selected,first.mean,first.accepted),
+                    (decision.result.clone(),decision.selected.clone(),decision.mean,decision.accepted));
+            }
+            assert_eq!(gate_row(&pool).await.unwrap(),attempts[0]);
+            assert_eq!(cursor(&resumed).await,end);
+            assert_eq!(batch().await,saved_batch);
             let analysis: core::ContinuousEvaluation = serde_json::from_value(decision.result["analysis"].clone()).unwrap();
             let selected: core::RobustCell = serde_json::from_value(decision.selected.clone().unwrap()).unwrap();
             let accepted = decision.accepted;
@@ -3770,6 +3807,8 @@ mod evaluation_tests {
                 assert_eq!(serde_json::from_value::<core::ContinuousEvaluation>(saved.result["analysis"].clone()).unwrap(),analysis);
             };
             verify_gate().await;
+            assert_eq!(gate_row(&pool).await.unwrap(),attempts[0]);
+            assert_eq!(cursor(&resumed).await,end);
             budget.assert_compute_released();
             assert_eq!(batch().await,saved_batch);
             sqlx::query("update optimization_studies set result=jsonb_set(result,'{best,provenance,snapshotHash}',to_jsonb('wrong'::text)) where id=$1")
@@ -3793,7 +3832,7 @@ mod evaluation_tests {
             verify_gate().await;
             if threshold == 1.125 && losses == 0 {
                 previous_gate = Some((job.generation_id, decision.result.clone()));
-            } else if losses == 1 {
+            } else if threshold == 1.125 && losses == 1 {
                 let (generation, other) = previous_gate.take().unwrap();
                 assert_ne!(generation, job.generation_id);
                 assert_eq!(other["analysis"], decision.result["analysis"]);

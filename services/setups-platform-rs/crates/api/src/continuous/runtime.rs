@@ -67,12 +67,17 @@ fn directional_digest(job: &ChainJob, best: &core::StudyBest, raw: &core::Direct
 pub(crate) async fn directional_gate(
     pool: &PgPool, job: &ChainJob, config: &ContinuousRuntimeConfig,
     budget: &Arc<crate::resources::ComputeBudget>, cancel: &CancellationToken,
+    #[cfg(test)] after_success: Option<PersistenceFault>,
 ) -> Result<recovery::Gate, JobError> {
     use sha2::{Digest, Sha256};
     if cancel.is_cancelled() { return Err(interrupted()); }
     let (spec, _) = super::frozen::directional::validate(pool, job, config).await?;
     let id = super::frozen::identity(job);
-    let persistence = Persistence::default();
+    let persistence = Persistence {
+        #[cfg(test)]
+        after_success,
+        ..Default::default()
+    };
     let reserve = || budget.try_acquire(1, config.optimizer.max_working_bytes as u64, 0)
         .ok_or_else(|| JobError::new("resource_limit", "Directional gate exceeds available budget"));
     let grant = reserve()?;
