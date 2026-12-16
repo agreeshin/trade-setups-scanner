@@ -1337,11 +1337,21 @@ mod tests {
         use std::collections::HashMap;
         use PageOutcome::{Advanced, Waiting};
         let (publish, available) = tokio::sync::watch::channel(1020_i64);
-        // Numeric fixed uses UTC, while the triangle clock below exercises the epoch fixture.
+        // The mixed case shares one UTC series across both readers, including guard tails.
         let numeric_end = chrono::Utc::now().timestamp().div_euclid(60) * 60 - 300;
         let numeric_start = numeric_end - 600;
         let origin = numeric_start - 86400;
         let (append, appended) = tokio::sync::watch::channel(false);
+        let page_appended = appended.clone();
+        let candle = move |id: i64, at: i64| {
+            let i = (at - (numeric_end - 720)) / 60;
+            let c = minute(i.max(0), id == 2).unwrap();
+            let spike = id == 1 && at == numeric_end - 60;
+            json!({"instrumentId":id,"source":"fixture","openTimeUnix":at,
+                "open":c.open.unwrap().to_string(),"high":c.high.to_string(),"low":c.low.to_string(),
+                "close":c.close.to_string(),"volume":if spike { "10" } else { "1" },
+                "quoteTurnover":if spike { "1000".to_owned() } else { c.close.to_string() }})
+        };
         let reads = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let trace = reads.clone();
         let app = Router::new().route("/v1/instruments", get(|| async {
@@ -1359,12 +1369,16 @@ mod tests {
                 "candles":[],"missingRanges":[{"fromUnix":from,"toUnix":to}],
                 "readGuard":{"status":"valid","token":{"epoch":"fixture","revision":"1"}}
                 });
-                if extra && from == numeric_end {
-                    row["candles"] = json!([{"instrumentId":id,"openTimeUnix":from,"open":"100","high":"100",
-                        "low":"100","close":"100","volume":"1","quoteTurnover":"100"}]);
-                    row["latestStoredOpenTimeUnix"] = json!(from);
-                    row["contiguousThroughOpenTimeUnix"] = json!(from);
-                    row["missingRanges"] = json!([{"fromUnix":from+60,"toUnix":to}]);
+                if from >= origin {
+                    let end = numeric_end + if extra { 60 } else { 0 };
+                    row["earliestStoredOpenTimeUnix"] = json!(origin);
+                    row["latestStoredOpenTimeUnix"] = json!(end - 60);
+                    if from < end {
+                        let through = to.min(end);
+                        row["candles"] = json!((from..through).step_by(60).map(|at| candle(id.as_i64().unwrap(), at)).collect::<Vec<_>>());
+                        row["contiguousThroughOpenTimeUnix"] = json!(through - 60);
+                        row["missingRanges"] = if through < to { json!([{"fromUnix":through,"toUnix":to}]) } else { json!([]) };
+                    }
                 }
                 row
             }).collect::<Vec<_>>();
@@ -1373,15 +1387,11 @@ mod tests {
             let id = q["instrumentId"];
             let from = q["fromUnix"];
             trace.lock().unwrap().push((id, from));
-            if q["toUnix"] >= numeric_start {
+            if q["toUnix"] >= origin {
                 let begin = from.max(origin).max(q.get("afterUnix").map_or(0, |after| after + 60));
-                let end = q["toUnix"].min(numeric_end);
+                let end = q["toUnix"].min(numeric_end + if *page_appended.borrow() { 60 } else { 0 });
                 let page_end = end.min(begin + q["limit"] * 60);
-                let candles: Vec<_> = (begin..page_end).step_by(60).map(|at| {
-                    let turnover = if id == 1 && at == numeric_end - 60 { "1000" } else { "100" };
-                    json!({"instrumentId":id,"source":"fixture","openTimeUnix":at,
-                        "open":"100","high":"100","low":"100","close":"100","volume":"1","quoteTurnover":turnover})
-                }).collect();
+                let candles: Vec<_> = (begin..page_end).step_by(60).map(|at| candle(id, at)).collect();
                 return std::future::ready(Json(json!({"candles":candles,"nextCursorUnix":(page_end < end).then_some(page_end-60)})));
             }
             let mut end = q["toUnix"].min(*available.borrow());
@@ -1490,7 +1500,9 @@ mod tests {
                 let stopped = Arc::new(AtomicBool::new(false));
                 let notify = Arc::new(tokio::sync::Notify::new());
                 let slots = budget.try_acquire(usize::MAX, 0, 0).unwrap().threads();
-                let now = Arc::new(std::sync::atomic::AtomicI64::new(660_000));
+                let close = if mixed { numeric_end } else { 720 };
+                let open_at = close - 60;
+                let now = Arc::new(std::sync::atomic::AtomicI64::new(open_at * 1000));
                 let clock_time = now.clone();
                 let report_time = now.clone();
                 let (send, mut received) = tokio::sync::mpsc::channel(2);
@@ -1548,8 +1560,15 @@ mod tests {
                         return;
                     }
                     let mut ids = Vec::new();
-                    let recovered = if timer_recovery { 780 } else { 720 };
-                    for (round, expected) in [Advanced(660), Advanced(recovered), Waiting].into_iter().enumerate() {
+                    if mixed {
+                        for id in [1,2] {
+                            let (actual, long, short) = received.recv().await.unwrap();
+                            let next = origin + super::super::PAGE_BARS as i64 * 60;
+                            assert_eq!((actual,long.unwrap(),short.unwrap()), (id,Advanced(next),Advanced(next)));
+                        }
+                    }
+                    let recovered = if timer_recovery { 780 } else { close };
+                    for (round, expected) in [Advanced(open_at), Advanced(recovered), Waiting].into_iter().enumerate() {
                         for id in [1,2] {
                             let (actual, long, short) = received.recv().await.unwrap();
                             assert_eq!(actual, id);
@@ -1558,18 +1577,18 @@ mod tests {
                         }
                         let heads = sqlx::query_as::<_,(i64,i64)>("select emit_from_open,next_open from triangle_fixed_checkpoints")
                             .fetch_all(pool).await.unwrap();
-                        assert_eq!(heads, [(660, if round == 0 { 660 } else { recovered }); 4]);
+                        assert_eq!(heads, [(open_at, if round == 0 { open_at } else { recovered }); 4]);
                         let rows = sqlx::query_as::<_,(i32,String,String,String,i64,i64,sqlx::types::Json<TriangleSetup>)>(
                             "select id,exchange_code || '/' || category || '/' || symbol,algorithm_id,algorithm_version,
                              extract(epoch from open_time)::bigint,extract(epoch from close_time)::bigint,details
                              from live_setups where algorithm_id <> 'price_volume_spike' order by symbol desc").fetch_all(pool).await.unwrap();
                         assert_eq!(rows.len(), if round == 0 { 0 } else { 2 });
-                        for (index, (id, key, algorithm, version, open, close, setup)) in rows.into_iter().enumerate() {
+                        for (index, (id, key, algorithm, version, open, stored_close, setup)) in rows.into_iter().enumerate() {
                             let identity = if index == 0 { ("fixture/linear/UP", "triangles_bullish", Long) }
                                 else { ("fixture/linear/DOWN", "triangles_bearish", Short) };
                             assert_eq!((key.as_str(), algorithm.as_str(), setup.direction), identity);
-                            assert_eq!((version.as_str(), open, close), ("1", 660, 720));
-                            assert_eq!((setup.open_time_unix, setup.close_time_unix), (660, 720));
+                            assert_eq!((version.as_str(), open, stored_close), ("1", open_at, close));
+                            assert_eq!((setup.open_time_unix, setup.close_time_unix), (open_at, close));
                             if round == 1 { ids.push(id); } else { assert_eq!(id, ids[index]); }
                         }
                         if round == 0 {
@@ -1591,7 +1610,7 @@ mod tests {
                                 } else {
                                     budget.try_reserve_memory(1 << 30).unwrap()
                                 };
-                                now.store(720_000, Ordering::SeqCst);
+                                now.store(close * 1000, Ordering::SeqCst);
                                 notify.notify_waiters();
                                 let message = format!("fixed triangle {resource} budget exhausted");
                                 for id in [1,2] {
