@@ -21,6 +21,7 @@ pub(super) struct Startup<'a> {
 
 #[derive(Debug, PartialEq)]
 pub(super) enum PageOutcome {
+    Disabled,
     Waiting,
     Advanced(i64),
     FenceLost,
@@ -43,7 +44,7 @@ impl<'a> Startup<'a> {
     }
 
     pub(super) async fn pass(&self, instrument: &CatalogInstrument, known_at: i64,
-        long: (&DirectionalTrianglesParams<true>, i64), short: (&DirectionalTrianglesParams<false>, i64),
+        long: Option<(&DirectionalTrianglesParams<true>, i64)>, short: Option<(&DirectionalTrianglesParams<false>, i64)>,
     ) -> Pass {
         let (long, short) = tokio::join!(
             self.page(instrument, known_at, long),
@@ -53,8 +54,9 @@ impl<'a> Startup<'a> {
     }
 
     async fn page<const B: bool>(&self, instrument: &CatalogInstrument, known_at: i64,
-        (params, emit_from): (&DirectionalTrianglesParams<B>, i64),
+        config: Option<(&DirectionalTrianglesParams<B>, i64)>,
     ) -> Result<PageOutcome, WorkerError> {
+        let Some((params, emit_from)) = config else { return Ok(PageOutcome::Disabled) };
         // A pass never retains a head across attempts, including uncertain commits.
         let Some(mut lane) = self.cold_start(instrument, params, emit_from, known_at).await? else {
             return Ok(PageOutcome::Waiting);
@@ -854,8 +856,14 @@ mod tests {
                 let bear: DirectionalTrianglesParams<false> = serde_json::from_value(params(!block_long)).unwrap();
                 let capacity = retained(&bull) + retained(&bear) + 2 * SCRATCH;
                 let budget = ComputeBudget::new(usize::MAX, 0, capacity);
-                let startup = Startup::new(&db.pool, &market, budget.fixed_reserve());
-                let pass = || startup.pass(&item, 600, (&bull, 0), (&bear, 60));
+                let requests = Arc::new(Mutex::new(Vec::new()));
+                let log = requests.clone();
+                let reserve = budget.fixed_reserve();
+                let startup = Startup::new(&db.pool, &market, Arc::new(move |bytes| {
+                    log.lock().unwrap().push(bytes);
+                    reserve(bytes)
+                }));
+                let pass = || startup.pass(&item, 600, Some((&bull, 0)), Some((&bear, 60)));
                 let saved = async |long: bool| sqlx::query_as::<_, (i64,i64,Vec<u8>)>(
                     "select generation,next_open,checkpoint from triangle_fixed_checkpoints
                      where algorithm_id=$1 and instrument=$2")
@@ -881,6 +889,31 @@ mod tests {
                 assert_eq!(peer.unwrap(), PageOutcome::Advanced(180));
                 assert_eq!(saved(block_long).await.1, 120);
                 assert_eq!(saved(!block_long).await.1, 180);
+                let paused = saved(block_long).await;
+                requests.lock().unwrap().clear();
+                let Pass { long, short } = startup.pass(&item, 600,
+                    (!block_long).then_some((&bull, 0)), block_long.then_some((&bear, 60))).await;
+                let (disabled, peer) = if block_long { (long, short) } else { (short, long) };
+                assert_eq!(disabled.unwrap(), PageOutcome::Disabled);
+                assert_eq!(peer.unwrap(), PageOutcome::Advanced(240));
+                let peer_bytes = if block_long { retained(&bear) } else { retained(&bull) };
+                assert_eq!(*requests.lock().unwrap(), [peer_bytes, SCRATCH, SCRATCH]);
+                assert_eq!(saved(block_long).await, paused);
+                let active = saved(!block_long).await;
+                assert_eq!(active.1, 240);
+                requests.lock().unwrap().clear();
+                let idle = startup.pass(&item, 600, None, None).await;
+                assert_eq!(idle.long.unwrap(), PageOutcome::Disabled);
+                assert_eq!(idle.short.unwrap(), PageOutcome::Disabled);
+                assert!(requests.lock().unwrap().is_empty());
+                assert_eq!(saved(block_long).await, paused);
+                assert_eq!(saved(!block_long).await, active);
+                let Pass { long, short } = pass().await;
+                let (resumed, peer) = if block_long { (long, short) } else { (short, long) };
+                assert_eq!(resumed.unwrap(), PageOutcome::Advanced(180));
+                assert_eq!(peer.unwrap(), PageOutcome::Advanced(300));
+                assert_eq!(saved(block_long).await.1, 180);
+                assert_eq!(saved(!block_long).await.1, 300);
                 assert!(budget.try_acquire(1, capacity, 0).is_some());
             }
         };
