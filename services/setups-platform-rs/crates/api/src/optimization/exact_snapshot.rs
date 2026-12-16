@@ -4968,6 +4968,27 @@ mod evaluation_tests {
         assert_eq!(completed,jobs);
         assert_eq!(jobs.len(),2);
         assert_ne!(jobs[0].2,jobs[1].2);
+
+        // A pending warmup belongs to its own winner; it is not permission to go live.
+        let profiles = async || sqlx::query_as::<_,(i64,i64,String)>("select g.id,s.study_id,p.algorithm_id
+            from adaptive_profiles p join continuous_slots s on s.id=p.id and s.owner_id=p.owner_id
+                and s.algorithm_id=p.algorithm_id and s.min_setups_per_day=p.min_setups_per_day
+            join continuous_generations g on g.id=p.accepted_generation_id and g.slot_id=p.id
+                and g.owner_id=p.owner_id and g.algorithm_id=p.algorithm_id and g.study_id=s.study_id
+            join adaptive_profile_handoffs h on h.generation_id=g.id and h.owner_id=p.owner_id and h.slot_id=p.id
+            join adaptive_live_permissions a on a.owner_id=p.owner_id and a.algorithm_id=p.algorithm_id
+            where p.owner_id=$1 and h.status='accepted' and h.error is null and p.desired_running
+                and s.pending_generation_id=g.id and s.pending_status='warming' and s.active_generation_id is null
+                and not a.enabled and g.live_init_attempts=0
+                and g.spec->>'direction'=g.result->'recommendation'->>'direction' order by g.id")
+            .bind(owner).fetch_all(pool).await.unwrap();
+        for expected in [2,0] {
+            assert_eq!(db::profiles::accept_handoffs(pool,owner).await.unwrap(),expected);
+            assert_eq!(profiles().await,jobs);
+            assert_eq!(sqlx::query_scalar::<_,i64>("select count(*) from adaptive_profiles where owner_id=$1")
+                .bind(owner).fetch_one(pool).await.unwrap(),2);
+            assert_eq!(counts().await,(2,2,2));
+        }
     }
 
     async fn alternating_queued_studies(pool:&sqlx::PgPool,runtime:&crate::continuous::ContinuousRuntimeConfig,
