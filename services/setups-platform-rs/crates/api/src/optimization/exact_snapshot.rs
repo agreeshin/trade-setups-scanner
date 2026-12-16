@@ -3639,7 +3639,7 @@ mod evaluation_tests {
         let cancel = CancellationToken::new();
         let mut previous_gate = None;
         let mut previous_batch = None;
-        for ((id, side, losses, threshold, min_closed, expired, integrated), interrupt_search, unified, via_owner, acquisition) in [("triangles_bullish", "long"), ("triangles_bearish", "short")]
+        for ((id, side, losses, threshold, min_closed, expired, integrated), interrupt_search, unified, via_owner, acquisition, manual_retry) in [("triangles_bullish", "long"), ("triangles_bearish", "short")]
             .into_iter().flat_map(|(id, side)| [(0,1.125), (0,1.5), (1,1.125), (3,1.125), (1,1.5), (3,1.5)]
                 .map(|(losses,threshold)| (id, side, losses, threshold, 1, false, false)).into_iter()
                 .chain([(id, side, 0, 1.125, 2, false, false), (id, side, 0, 1.125, 1, true, false)])
@@ -3648,7 +3648,9 @@ mod evaluation_tests {
                 .chain([(false,false),(true,false),(true,true)].map(|(unified,owner)| ((id,side,0,1.125,1,false,true),true,unified,owner)))
                 .map(|(case,interrupt,unified,owner)| (case,interrupt,unified,owner,None))
                 .chain([false,true].map(|partial| ((id,side,0,1.125,1,false,false),false,false,false,Some(partial))))
-                .chain([((id,side,0,1.125,1,false,false),false,false,true,None)])) {
+                .chain([((id,side,0,1.125,1,false,false),false,false,true,None)])
+                .map(|(case,interrupt,unified,owner,acquisition)| (case,interrupt,unified,owner,acquisition,false))
+                .chain([((id,side,0,1.125,1,false,true),true,true,true,None,true)])) {
             let market = mixed_market().1;
             let config = serde_json::from_value(json!({
                 "minMeanExpectancy":threshold,
@@ -4107,16 +4109,49 @@ mod evaluation_tests {
                 assert_eq!(prefix.baseline,reference.baseline);
                 assert_eq!(prefix.best.unwrap().trial_index,0);
                 budget.assert_compute_released();
-                scheduler::release(&pool,&next).await.unwrap();
                 let ids = async || sqlx::query_as::<_,(Vec<i64>,Vec<i64>)>("select
                     array(select id from continuous_generations order by id),
                     array(select id from optimization_studies order by id)").fetch_one(&pool).await.unwrap();
                 let before = if via_owner { Some(ids().await) } else { None };
-                let next = scheduler::claim_owner(&pool,if via_owner {"resume-owner"} else {"resume-chain"}).await.unwrap().unwrap();
+                if manual_retry {
+                    // Fail before another durable boundary. Only skip the backoff, never set the retry count.
+                    let mut current = resumed.clone();
+                    for attempt in 1..=3 {
+                        assert!(recovery::defer(&pool,&current,&json!({"code":"persistence_unconfirmed"})).await.unwrap());
+                        scheduler::release(&pool,&current.lease).await.unwrap();
+                        sqlx::query("update continuous_processes set next_attempt_at=now() where active_generation_id=$1")
+                            .bind(job.generation_id).execute(&pool).await.unwrap();
+                        let lease = scheduler::claim_owner(&pool,"automatic-retry").await.unwrap().unwrap();
+                        scheduler::recover_owner(&pool,&lease).await.unwrap();
+                        current = recovery::active_job(&pool,&lease).await.unwrap().unwrap();
+                        assert_eq!(identity(&current),identity(&job));
+                        assert_eq!(sqlx::query_scalar::<_,i32>("select retry_count from continuous_processes where active_generation_id=$1")
+                            .bind(job.generation_id).fetch_one(&pool).await.unwrap(),attempt);
+                    }
+                    assert!(recovery::defer(&pool,&current,&json!({"code":"persistence_unconfirmed"})).await.unwrap());
+                    scheduler::release(&pool,&current.lease).await.unwrap();
+                    assert_eq!(db::get(&pool,id,id).await.unwrap().unwrap().error.unwrap()["code"],"durable_resume_retry_exhausted");
+                    assert!(db::retry_recovery(&pool,id,id).await.unwrap());
+                } else {
+                    scheduler::release(&pool,&next).await.unwrap();
+                }
+                let worker = if manual_retry {"manual-retry"} else if via_owner {"resume-owner"} else {"resume-chain"};
+                let next = scheduler::claim_owner(&pool,worker).await.unwrap().unwrap();
                 assert!(next.token > resumed.lease.token);
                 let now = deadline-chrono::Duration::seconds(5);
                 let resumed = if let Some(before) = before {
-                    // Give the new executor only its lease. It must discover and fence the interrupted head itself.
+                    if manual_retry {
+                        scheduler::recover_owner(&pool,&next).await.unwrap();
+                        let same = recovery::active_job(&pool,&next).await.unwrap().unwrap();
+                        assert_eq!(identity(&same),identity(&job));
+                        assert_eq!((same.generation_id,same.study_id,same.research_deadline),(job.generation_id,job.study_id,Some(deadline)));
+                        let retained = recovery::load(&pool,&same,&identity(&same)).await.unwrap();
+                        assert!(retained.snapshot_committed && retained.search_result.is_none());
+                        assert_eq!(retained.checkpoint_sequence,state.checkpoint_sequence);
+                        assert_eq!(retained.checkpoint.unwrap(),bytes);
+                        assert_eq!(digest(&restore(&same).await.unwrap()),expected);
+                    }
+                    // Pass only the lease, never the inspected checkpoint or snapshot.
                     crate::continuous::runtime::run_owner_offline(&pool,&next,&runtime,&shutdown,now).await.unwrap();
                     assert_eq!(ids().await,before);
                     let (other, prior) = paused.unwrap();
