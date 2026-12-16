@@ -108,10 +108,12 @@ pub(crate) async fn run_directional_chain(
     pool: &PgPool, job: &ChainJob, config: &ContinuousRuntimeConfig,
     budget: &Arc<crate::resources::ComputeBudget>, cancel: &CancellationToken, shutdown: &CancellationToken,
     #[cfg(test)] now: chrono::DateTime<chrono::Utc>,
+    #[cfg(test)] after_success: Option<PersistenceFault>,
 ) -> Result<recovery::Gate, JobError> {
     let boundary = || if cancel.is_cancelled() { Err(interrupted()) } else { check_shutdown(shutdown) };
     boundary()?;
-    let winner = match directional_search_result(pool, job, config, budget, cancel, shutdown, #[cfg(test)] now).await? {
+    let winner = match directional_search_result(pool, job, config, budget, cancel, shutdown,
+        #[cfg(test)] now, #[cfg(test)] after_success).await? {
         core::ContinuousSearchExit::Suspended(_) => return Err(suspended()),
         core::ContinuousSearchExit::Completed(result) => result.best.is_some(),
     };
@@ -368,6 +370,7 @@ pub(crate) async fn directional_search_result(
     pool: &PgPool, job: &ChainJob, config: &ContinuousRuntimeConfig,
     budget: &Arc<crate::resources::ComputeBudget>, cancel: &CancellationToken, shutdown: &CancellationToken,
     #[cfg(test)] now: chrono::DateTime<chrono::Utc>,
+    #[cfg(test)] after_success: Option<PersistenceFault>,
 ) -> Result<core::ContinuousSearchExit, JobError> {
     use super::frozen::directional;
     use core::ContinuousSearchExit::Completed;
@@ -378,7 +381,7 @@ pub(crate) async fn directional_search_result(
     if let Some(result) = read().await? { return Ok(Completed(result)); }
     let input = directional::load(pool, job, config, budget, cancel).await?;
     let exit = search_directional_snapshot(pool, job, Arc::new(input), config, budget, cancel, shutdown,
-        #[cfg(test)] now, #[cfg(test)] None, #[cfg(test)] None).await?;
+        #[cfg(test)] now, #[cfg(test)] None, #[cfg(test)] after_success).await?;
     let Completed(outcome) = &exit else { return Ok(exit) };
     if cancel.is_cancelled() || outcome.reason == TerminationReason::Cancelled { return Err(interrupted()); }
     let value = json!(outcome);

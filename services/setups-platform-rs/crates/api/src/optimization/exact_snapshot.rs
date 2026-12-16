@@ -3518,11 +3518,12 @@ mod evaluation_tests {
         let cancel = CancellationToken::new();
         let mut previous_gate = None;
         let mut previous_batch = None;
-        for (id, side, losses, threshold, min_closed, expired, integrated) in [("triangles_bullish", "long"), ("triangles_bearish", "short")]
+        for ((id, side, losses, threshold, min_closed, expired, integrated), interrupt_search) in [("triangles_bullish", "long"), ("triangles_bearish", "short")]
             .into_iter().flat_map(|(id, side)| [(0,1.125), (0,1.5), (1,1.125), (3,1.125), (1,1.5), (3,1.5)]
                 .map(|(losses,threshold)| (id, side, losses, threshold, 1, false, false)).into_iter()
                 .chain([(id, side, 0, 1.125, 2, false, false), (id, side, 0, 1.125, 1, true, false)])
-                .chain([(1.125,1),(1.5,1),(1.125,2)].map(|(t,m)| (id,side,0,t,m,false,true)))) {
+                .chain([(1.125,1),(1.5,1),(1.125,2)].map(|(t,m)| (id,side,0,t,m,false,true)))
+                .map(|case| (case,false)).chain([((id,side,0,1.125,1,false,true),true)])) {
             let market = mixed_market().1;
             let config = serde_json::from_value(json!({
                 "minMeanExpectancy":threshold,
@@ -3585,12 +3586,12 @@ mod evaluation_tests {
             assert_eq!(deadline, start + chrono::Duration::seconds(120));
             let shutdown = CancellationToken::new();
             let finish = async |j: &scheduler::ChainJob, now| crate::continuous::runtime::directional_search_result(
-                &pool,j,&runtime,&budget,&cancel,&shutdown,now).await;
+                &pool,j,&runtime,&budget,&cancel,&shutdown,now,None).await;
             let outcome = async |j: &scheduler::ChainJob| crate::continuous::runtime::directional_outcome(
                 &pool,j,&runtime,&budget,&cancel).await;
             let chain = async |j: &scheduler::ChainJob, now, cancel: &CancellationToken, shutdown: &CancellationToken|
-                crate::continuous::runtime::run_directional_chain(&pool,j,&runtime,&budget,cancel,shutdown,now).await;
-            if integrated {
+                crate::continuous::runtime::run_directional_chain(&pool,j,&runtime,&budget,cancel,shutdown,now,None).await;
+            if integrated && !interrupt_search {
                 drop(restored);
                 let now = deadline - chrono::Duration::seconds(5);
                 let stopped = CancellationToken::new();
@@ -3733,6 +3734,73 @@ mod evaluation_tests {
             let search = async |j: &scheduler::ChainJob, input, now, suspend, fault| search_directional_snapshot(
                 &pool,j,input,&runtime,&budget,&cancel,&shutdown,now,suspend,fault).await;
             let late = deadline + chrono::Duration::microseconds(1);
+            if interrupt_search {
+                use crate::continuous::runtime::run_directional_chain;
+                drop(restored);
+                let stop = CancellationToken::new();
+                let signal = stop.clone();
+                let hook = Arc::new(move |stage: &'static str| {
+                    if stage == "checkpoint" { signal.cancel(); }
+                    Ok(())
+                });
+                let suspended = run_directional_chain(&pool,&resumed,&runtime,&budget,&cancel,&stop,
+                    deadline-chrono::Duration::seconds(10),Some(hook)).await;
+                assert_eq!(suspended.err().unwrap().code,"chain_suspended");
+                assert!(stop.is_cancelled() && !cancel.is_cancelled());
+                budget.assert_compute_released();
+                let state = recovery::load(&pool,&resumed,&identity(&resumed)).await.unwrap();
+                assert!(state.snapshot_committed && state.search_result.is_none() && !state.replay_committed && state.gate.is_none());
+                let bytes = state.checkpoint.unwrap();
+                assert_eq!((state.checkpoint_sequence,core::directional_checkpoint_sequence(&bytes).unwrap()),(2,1));
+                assert!(sqlx::query_scalar::<_,bool>("select g.status='running' and g.result is null and g.accepted is null
+                    and s.status='running' and s.result is null and g.replay_batch_id is null
+                    and not exists(select 1 from replay_batches where continuous_generation_id=g.id)
+                    and not exists(select 1 from replay_runs where continuous_generation_id=g.id)
+                    from continuous_generations g join optimization_studies s on s.id=g.study_id where g.id=$1")
+                    .bind(job.generation_id).fetch_one(&pool).await.unwrap());
+                // Expired readback exposes the committed incumbent without evaluating or saving another trial.
+                let Completed(prefix) = search(&resumed,Arc::new(restore(&resumed).await.unwrap()),late,None,None).await.unwrap() else { panic!() };
+                assert_eq!((prefix.reason,prefix.progress.evaluated_candidates,prefix.detector_passes),(TerminationReason::TimeBudget,1,2));
+                assert_eq!(prefix.baseline,reference.baseline);
+                assert_eq!(prefix.best.unwrap().trial_index,0);
+                budget.assert_compute_released();
+                scheduler::release(&pool,&next).await.unwrap();
+                let next = scheduler::claim_owner(&pool,"resume-chain").await.unwrap().unwrap();
+                scheduler::recover_owner(&pool,&next).await.unwrap();
+                assert!(next.token > resumed.lease.token);
+                let now = deadline-chrono::Duration::seconds(5);
+                assert!(chain(&resumed,now,&cancel,&shutdown).await.is_err());
+                let resumed = recovery::active_job(&pool,&next).await.unwrap().unwrap();
+                assert_eq!(identity(&resumed),identity(&job));
+                assert_eq!(resumed.research_deadline,Some(deadline));
+                assert_eq!(recovery::load(&pool,&resumed,&identity(&resumed)).await.unwrap().checkpoint.unwrap(),bytes);
+                let saves = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                let count = saves.clone();
+                let hook = Arc::new(move |stage: &'static str| {
+                    assert_eq!(stage,"checkpoint");
+                    count.fetch_add(1,std::sync::atomic::Ordering::Relaxed);
+                    Ok(())
+                });
+                let gate = run_directional_chain(&pool,&resumed,&runtime,&budget,&cancel,&shutdown,now,Some(hook)).await.unwrap();
+                assert_eq!(saves.load(std::sync::atomic::Ordering::Relaxed),1);
+                assert!(gate.accepted);
+                assert_eq!(gate.result["best"],json!(reference.best));
+                let state = recovery::load(&pool,&resumed,&identity(&resumed)).await.unwrap();
+                assert!(state.replay_committed && state.gate.is_some());
+                assert_eq!((state.checkpoint_sequence,core::directional_checkpoint_sequence(&state.checkpoint.unwrap()).unwrap()),(3,2));
+                let result: core::StudyOutcome = serde_json::from_value(state.search_result.unwrap()).unwrap();
+                assert_eq!((result.progress.evaluated_candidates,result.detector_passes),(2,4));
+                assert!(result.progress.elapsed_seconds >= 115.0);
+                let mut reference = reference;
+                reference.progress.elapsed_seconds = result.progress.elapsed_seconds;
+                assert_eq!(result,reference);
+                assert_eq!(identity(&recovery::active_job(&pool,&next).await.unwrap().unwrap()),identity(&job));
+                budget.assert_compute_released();
+                assert!(db::stop(&pool,id,id).await.unwrap());
+                scheduler::drain_stops(&pool,&next).await.unwrap();
+                scheduler::release(&pool,&next).await.unwrap();
+                continue;
+            }
             let Completed(empty) = search(&resumed, restored.clone(), late, None, None).await.unwrap() else { panic!() };
             assert_eq!((empty.reason,empty.progress.evaluated_candidates,empty.detector_passes),(TerminationReason::TimeBudget,0,0));
             let observed = Arc::new(std::sync::Mutex::new(Vec::new()));
