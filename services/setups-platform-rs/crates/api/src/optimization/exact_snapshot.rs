@@ -5027,6 +5027,14 @@ mod evaluation_tests {
         }
         assert_eq!(profiles().await,jobs);
 
+        let post_profile = async |path:&str,action:&str,body:&serde_json::Value| {
+            let request = Request::post(format!("{path}/{action}"))
+                .header("x-api-key","fixture-key").header("content-type","application/json")
+                .body(Body::from(body.to_string())).unwrap();
+            let response = app.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(),StatusCode::OK,"{path}/{action}");
+            serde_json::from_slice::<serde_json::Value>(&to_bytes(response.into_body(),8192).await.unwrap()).unwrap()
+        };
         for (index,(slot,winner)) in winners.iter().enumerate() {
             let path = format!("/v1/adaptive-profiles/{slot}");
             let peer = format!("/v1/adaptive-profiles/{}",winners[1-index].0);
@@ -5035,14 +5043,7 @@ mod evaluation_tests {
             for (action,play,status) in [("stop",false,"stopping"),("play",true,"warming")] {
                 let body = json!({"requestId":format!("triangle-profile-{slot}-{action}"),
                     "expectedRevision":revision,"expectedGenerationId":winner["acceptedGenerationId"]});
-                let post = async || {
-                    let request = Request::post(format!("{path}/{action}"))
-                        .header("x-api-key","fixture-key").header("content-type","application/json")
-                        .body(Body::from(body.to_string())).unwrap();
-                    let response = app.clone().oneshot(request).await.unwrap();
-                    assert_eq!(response.status(),StatusCode::OK,"{path}/{action}");
-                    serde_json::from_slice::<serde_json::Value>(&to_bytes(response.into_body(),8192).await.unwrap()).unwrap()
-                };
+                let post = || post_profile(&path,action,&body);
                 let receipt = post().await;
                 assert_eq!(receipt["profileId"],*slot);
                 assert_eq!(receipt["action"],action);
@@ -5074,6 +5075,65 @@ mod evaluation_tests {
                 revision += 1;
             }
             assert_eq!(profiles().await,jobs);
+            assert_eq!(counts().await,(2,2,2));
+        }
+
+        // Model the exhausted generation and released pending pointer without claiming a live lane.
+        for (index,(slot,winner)) in winners.iter().enumerate() {
+            let path = format!("/v1/adaptive-profiles/{slot}");
+            let peer = format!("/v1/adaptive-profiles/{}",winners[1-index].0);
+            let unchanged = get_profile(peer.clone()).await;
+            let generation = winner["acceptedGenerationId"].as_i64().unwrap();
+            let exhaust = async |limit:i32| {
+                let error = json!({"code":"fixture_timeout","attempt":limit});
+                let next:serde_json::Value = sqlx::query_scalar("with exhausted as (
+                    update continuous_generations set live_init_attempts=live_init_attempt_limit,live_init_status='exhausted',
+                        live_init_error=$4,live_init_deadline=null,live_init_next_attempt_at=clock_timestamp()+interval '30 seconds'
+                    where id=$1 and slot_id=$2 and live_init_attempt_limit=$3 and live_init_attempts=$3-3 and accepted
+                    returning id,live_init_next_attempt_at)
+                    update continuous_slots s set pending_generation_id=null,pending_status='error',pending_error=$4,
+                        readiness_frontier=null,status='error',updated_at=now() from exhausted e
+                    where s.id=$2 and s.pending_generation_id=e.id and s.active_generation_id is null returning to_jsonb(e.live_init_next_attempt_at)")
+                    .bind(generation).bind(slot).bind(limit).bind(&error).fetch_one(pool).await.unwrap();
+                (error,next)
+            };
+            let (error,next) = exhaust(3).await;
+            let before = get_profile(path.clone()).await;
+            assert_eq!(before["initializationStatus"],"exhausted");
+            let revision = before["controlRevision"].as_i64().unwrap();
+            let body = json!({"requestId":format!("triangle-exhausted-{slot}"),"expectedRevision":revision,"expectedGenerationId":generation});
+            let play = || post_profile(&path,"play",&body);
+            let receipt = play().await;
+            assert_eq!(receipt["requestId"],body["requestId"]);
+            assert_eq!(receipt["profileId"],*slot);
+            assert_eq!(receipt["acceptedGenerationId"],generation);
+            assert_eq!(receipt["attemptsBefore"],3);
+            assert_eq!(receipt["limitBefore"],3);
+            assert_eq!(receipt["before"]["status"],"exhausted");
+            assert_eq!(receipt["before"]["error"],error);
+            assert_eq!(receipt["before"]["nextAttemptAt"],next);
+            assert_eq!(receipt["grantedAttempts"],3);
+            assert_eq!(receipt["attemptLimit"],6);
+            assert_eq!(receipt["controlRevision"],revision+1);
+            for spent in [3,6] {
+                if spent==6 { exhaust(6).await; }
+                let current = get_profile(path.clone()).await;
+                assert_eq!(current["controlRevision"],revision+1);
+                assert_eq!(current["attempts"],spent);
+                assert_eq!(current["attemptLimit"],6);
+                assert_eq!(current["initializationStatus"],if spent==3 {"retry"} else {"exhausted"});
+                assert_eq!(current["pendingGenerationId"],if spent==3 {json!(generation)} else {json!(null)});
+                for key in ["id","algorithmId","acceptedGenerationId","spec","result"] {
+                    assert_eq!(current[key],winner[key],"Q4: {key}");
+                }
+                assert_eq!(get_profile(peer.clone()).await,unchanged);
+                assert_eq!(play().await,receipt);
+                assert_eq!(get_profile(path.clone()).await,current);
+                assert_eq!(get_profile(peer.clone()).await,unchanged);
+                assert!(sqlx::query_scalar::<_,bool>("select count(*)=2 and bool_and(not a.enabled and s.active_generation_id is null)
+                    from adaptive_profiles p join adaptive_live_permissions a using(owner_id,algorithm_id)
+                    join continuous_slots s on s.id=p.id where p.owner_id=$1").bind(owner).fetch_one(pool).await.unwrap());
+            }
             assert_eq!(counts().await,(2,2,2));
         }
     }
