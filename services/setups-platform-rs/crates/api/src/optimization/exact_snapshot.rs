@@ -3517,6 +3517,7 @@ mod evaluation_tests {
         let budget = ComputeBudget::new(0, 0, 64 << 20);
         let cancel = CancellationToken::new();
         let mut previous_gate = None;
+        let mut previous_batch = None;
         for (id, side, losses, threshold) in [("triangles_bullish", "long"), ("triangles_bearish", "short")]
             .into_iter().flat_map(|(id, side)| [(0,1.125), (0,1.5), (1,1.125), (3,1.125), (1,1.5), (3,1.5)]
                 .map(|(losses,threshold)| (id, side, losses, threshold))) {
@@ -3747,6 +3748,9 @@ mod evaluation_tests {
                 .bind(generation).fetch_all(pool).await;
             let recommend = async |j: &scheduler::ChainJob| crate::continuous::runtime::directional_recommendation(
                 &pool,j,&runtime,&budget,&cancel).await;
+            let outcome = async |j: &scheduler::ChainJob| crate::continuous::runtime::directional_outcome(
+                &pool,j,&runtime,&budget,&cancel).await;
+            assert_eq!(outcome(&resumed).await.err().unwrap().code,"gate_missing");
             assert_eq!(recommend(&resumed).await.unwrap_err().code,"gate_missing");
             assert!(gate_row(&pool).await.unwrap().is_empty());
             let observed = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -3793,6 +3797,16 @@ mod evaluation_tests {
             assert_eq!(accepted,threshold == 1.125, "{id} threshold={threshold}");
             let recommendation = recommend(&resumed).await.unwrap();
             assert_eq!(recommendation.is_some(),accepted);
+            let expected_result = json!({"best":best,"analytics":analysis,"selectedCell":selected,
+                "meanExpectancy":1.125,"recommendation":recommendation,"setupSetId":format!("batch-{}",saved_batch.0)});
+            let verify_outcome = async |j: &scheduler::ChainJob| {
+                let result = outcome(j).await.unwrap();
+                assert_eq!(result.result,expected_result);
+                assert_eq!((result.accepted,result.mean,result.selected),(accepted,Some(1.125),decision.selected.clone()));
+                assert!(sqlx::query_scalar::<_,bool>("select status='running' and result is null and accepted is null
+                    from continuous_generations where id=$1").bind(j.generation_id).fetch_one(&pool).await.unwrap());
+            };
+            verify_outcome(&resumed).await;
             if let Some(rec) = &recommendation {
                 use setups_domain::{RecommendationDirection, RecommendationProvenance};
                 assert_eq!(rec.direction, if side == "long" { RecommendationDirection::Long } else { RecommendationDirection::Short });
@@ -3815,17 +3829,34 @@ mod evaluation_tests {
             assert!(next.token > resumed.lease.token);
             assert!(analyze(&resumed).await.is_err());
             assert!(recommend(&resumed).await.is_err());
+            assert!(outcome(&resumed).await.is_err());
             assert!(!recovery::save_gate(&pool,&resumed,&identity(&resumed),&decision).await.unwrap());
             let resumed = recovery::active_job(&pool,&next).await.unwrap().unwrap();
             assert_eq!(identity(&resumed),identity(&job));
             let verify_gate = async || {
                 assert_eq!(recommend(&resumed).await.unwrap(),recommendation);
+                verify_outcome(&resumed).await;
                 let saved = analyze(&resumed).await.unwrap();
                 assert_eq!((saved.accepted,saved.mean,saved.selected),(accepted,Some(1.125),decision.selected.clone()));
                 assert_eq!(saved.result["sha256"],decision.result["sha256"]);
                 assert_eq!(serde_json::from_value::<core::ContinuousEvaluation>(saved.result["analysis"].clone()).unwrap(),analysis);
             };
             verify_gate().await;
+            if losses == 0 && threshold == 1.125 {
+                previous_batch = Some(saved_batch.0);
+            } else {
+                let other = previous_batch.unwrap();
+                assert_ne!(other,saved_batch.0);
+                let replace_batch = async |batch_id: i32| {
+                    assert_eq!(sqlx::query("update continuous_generations set replay_batch_id=$2 where id=$1")
+                        .bind(generation).bind(batch_id).execute(&pool).await.unwrap().rows_affected(),1);
+                };
+                replace_batch(other).await;
+                assert_eq!(outcome(&resumed).await.err().unwrap().code,"database_error");
+                assert_eq!(recommend(&resumed).await.unwrap(),recommendation);
+                replace_batch(saved_batch.0).await;
+                verify_outcome(&resumed).await;
+            }
             assert_eq!(gate_row(&pool).await.unwrap(),attempts[0]);
             assert_eq!(cursor(&resumed).await,end);
             budget.assert_compute_released();
@@ -3876,6 +3907,7 @@ mod evaluation_tests {
             sqlx::query("update continuous_runtime_artifacts set gate_result=jsonb_set(gate_result,'{sha256}',to_jsonb($2::text)) where generation_id=$1")
                 .bind(job.generation_id).bind(checksum(!accepted)).execute(&pool).await.unwrap();
             assert_eq!(recommend(&resumed).await.unwrap_err().code,"invalid_directional_gate");
+            assert_eq!(outcome(&resumed).await.err().unwrap().code,"invalid_directional_gate");
             assert_eq!(identity(&recovery::active_job(&pool,&next).await.unwrap().unwrap()),identity(&job));
             assert_eq!(batch().await,saved_batch);
             assert_eq!(cursor(&resumed).await,end);

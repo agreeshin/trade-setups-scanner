@@ -86,12 +86,47 @@ fn verified_gate(id: &Value, best: &core::StudyBest, gate: &recovery::Gate)
     Ok((analysis, selected))
 }
 
-/// Read only: a missing decision must not trigger the analytics path.
+struct DirectionalDecision {
+    best: core::StudyBest,
+    analysis: core::ContinuousEvaluation,
+    selected: core::RobustCell,
+    recommendation: Option<setups_domain::AdaptiveRecommendationSnapshot>,
+    _grant: crate::resources::ComputeLease,
+}
+
 #[allow(dead_code)]
 pub(crate) async fn directional_recommendation(
     pool: &PgPool, job: &ChainJob, config: &ContinuousRuntimeConfig,
     budget: &Arc<crate::resources::ComputeBudget>, cancel: &CancellationToken,
 ) -> Result<Option<setups_domain::AdaptiveRecommendationSnapshot>, JobError> {
+    Ok(read_directional_decision(pool, job, config, budget, cancel).await?.recommendation)
+}
+
+/// Assemble the internal result without writing it to the generation or publishing a profile.
+#[allow(dead_code)]
+pub(crate) async fn directional_outcome(
+    pool: &PgPool, job: &ChainJob, config: &ContinuousRuntimeConfig,
+    budget: &Arc<crate::resources::ComputeBudget>, cancel: &CancellationToken,
+) -> Result<recovery::Gate, JobError> {
+    let decision = read_directional_decision(pool, job, config, budget, cancel).await?;
+    let params = json!(decision.best.params);
+    let batch = Persistence::default().call("replay_head", || db::directional_replay_batch(pool, job, &params)).await?
+        .ok_or_else(|| JobError::new("replay_missing", "Directional outcome requires a committed batch"))?;
+    if cancel.is_cancelled() { return Err(interrupted()); }
+    let selected = json!(decision.selected);
+    let mean = decision.selected.mean_r;
+    Ok(recovery::Gate {
+        result: json!({"best":decision.best,"analytics":decision.analysis,"selectedCell":selected,
+            "meanExpectancy":mean,"recommendation":decision.recommendation,"setupSetId":format!("batch-{batch}")}),
+        accepted: decision.recommendation.is_some(), mean: Some(mean), selected: Some(selected),
+    })
+}
+
+/// Read only: a missing decision must not trigger the analytics path.
+async fn read_directional_decision(
+    pool: &PgPool, job: &ChainJob, config: &ContinuousRuntimeConfig,
+    budget: &Arc<crate::resources::ComputeBudget>, cancel: &CancellationToken,
+) -> Result<DirectionalDecision, JobError> {
     if cancel.is_cancelled() { return Err(interrupted()); }
     let (spec, context) = super::frozen::directional::validate(pool, job, config).await?;
     let id = super::frozen::identity(job);
@@ -104,8 +139,9 @@ pub(crate) async fn directional_recommendation(
     let best = decode_directional_result(state.search_result.ok_or_else(invalid_gate)?, &spec)?.best.ok_or_else(invalid_gate)?;
     let (analysis, selected) = verified_gate(&id, &best, &gate)?;
     let threshold = job.config["minMeanExpectancy"].as_f64().ok_or_else(invalid_gate)?;
-    core::recommend_directional(&spec, context, &best, &analysis, selected, gate.accepted, threshold)
-        .map_err(|_| invalid_gate())
+    let recommendation = core::recommend_directional(&spec, context, &best, &analysis, selected, gate.accepted, threshold)
+        .map_err(|_| invalid_gate())?;
+    Ok(DirectionalDecision { best, analysis, selected, recommendation, _grant })
 }
 
 /// A committed quality decision is independent of the lifetime of the replay payload.

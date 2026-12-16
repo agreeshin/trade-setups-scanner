@@ -485,6 +485,11 @@ pub async fn persist_replay(
 
 /// A missing manifest is not a fresh replay if any part of the batch already exists.
 pub async fn directional_replay_committed(pool: &PgPool, job: &ChainJob, params: &Value) -> Result<bool, DbError> {
+    Ok(directional_replay_batch(pool, job, params).await?.is_some())
+}
+
+/// Return the ID from the same fenced statement that verifies the batch and its runs.
+pub async fn directional_replay_batch(pool: &PgPool, job: &ChainJob, params: &Value) -> Result<Option<i32>, DbError> {
     let mut tx = pool.begin().await?;
     if !fenced(&mut tx, job).await? { return Err(DbError::Json("directional replay fence lost".into())); }
     let status: i32 = sqlx::query_scalar(r#"
@@ -505,11 +510,11 @@ pub async fn directional_replay_committed(pool: &PgPool, job: &ChainJob, params:
                 and r.from_ts=b.from_ts and r.to_ts=b.to_ts and r.exchange_code=i#>>'{instrument,exchange}'
                 and r.category=i#>>'{instrument,category}' and r.symbol=i#>>'{instrument,symbol}'
                 and r.warmup_minutes=(i->>'warmupMinutes')::bigint and r.processed_minutes=(i->>'evaluatedMinutes')::bigint)
-        then 1 else -1 end from continuous_generations g left join replay_batches b on b.id=g.replay_batch_id where g.id=$1"#)
+        then b.id else -1 end from continuous_generations g left join replay_batches b on b.id=g.replay_batch_id where g.id=$1"#)
         .bind(job.generation_id).bind(params).fetch_one(&mut *tx).await?;
     tx.commit().await?;
     match status {
-        0 => Ok(false), 1 => Ok(true), _ => Err(DbError::Json("inconsistent directional replay batch".into())),
+        0 => Ok(None), id if id > 0 => Ok(Some(id)), _ => Err(DbError::Json("inconsistent directional replay batch".into())),
     }
 }
 
