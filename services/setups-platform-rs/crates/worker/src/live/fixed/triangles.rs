@@ -49,7 +49,7 @@ pub(super) struct FixedInput<'a> {
     pub algorithm_id: &'a str,
     pub version: &'a str,
     pub params: &'a serde_json::Value,
-    pub emit_from: i64,
+    pub emit_from: Option<i64>,
 }
 
 impl<'a> Startup<'a> {
@@ -63,7 +63,7 @@ impl<'a> Startup<'a> {
         Controller::cold_start(self.pool, self.market, instrument, params, emit_from, known_at, &self.reserve).await
     }
 
-    pub(super) async fn run(&mut self, long_emit_from: i64, short_emit_from: i64,
+    pub(super) async fn run(&mut self, long_emit_from: Option<i64>, short_emit_from: Option<i64>,
         stopped: &AtomicBool, notify: &tokio::sync::Notify, mut now_ms: impl FnMut() -> i64,
         mut report: impl FnMut(&CatalogInstrument, Pass),
     ) -> Result<(), WorkerError> {
@@ -101,7 +101,7 @@ impl<'a> Startup<'a> {
         }
     }
 
-    pub(super) async fn live_catalog_pass(&mut self, known_at: i64, long_emit_from: i64, short_emit_from: i64,
+    pub(super) async fn live_catalog_pass(&mut self, known_at: i64, long_emit_from: Option<i64>, short_emit_from: Option<i64>,
         stopped: &AtomicBool, report: impl FnMut(&CatalogInstrument, Pass),
     ) -> Result<(), WorkerError> {
         check_stop(Some(stopped))?;
@@ -131,7 +131,7 @@ impl<'a> Startup<'a> {
     }
 
     pub(super) async fn catalog_pass(&self, catalog: &[CatalogInstrument], known_at: i64,
-        long_emit_from: i64, short_emit_from: i64, stopped: &AtomicBool, report: impl FnMut(&CatalogInstrument, Pass),
+        long_emit_from: Option<i64>, short_emit_from: Option<i64>, stopped: &AtomicBool, report: impl FnMut(&CatalogInstrument, Pass),
     ) -> Result<(), WorkerError> {
         if catalog.len() > 10_000 {
             return Err(super::invalid("fixed instrument catalog exceeds budget"));
@@ -140,7 +140,7 @@ impl<'a> Startup<'a> {
     }
 
     async fn run_items<'i>(&self, items: impl Iterator<Item = &'i CatalogInstrument>, known_at: i64,
-        long_emit_from: i64, short_emit_from: i64, stopped: &AtomicBool, mut report: impl FnMut(&CatalogInstrument, Pass),
+        long_emit_from: Option<i64>, short_emit_from: Option<i64>, stopped: &AtomicBool, mut report: impl FnMut(&CatalogInstrument, Pass),
     ) -> Result<(), WorkerError> {
         use futures::{StreamExt, stream};
         use std::collections::HashSet;
@@ -185,7 +185,7 @@ impl<'a> Startup<'a> {
         check_stop(Some(stopped))
     }
 
-    async fn catalog_attempt<const B: bool>(&self, item: &CatalogInstrument, known_at: i64, emit_from: i64, stopped: &AtomicBool)
+    async fn catalog_attempt<const B: bool>(&self, item: &CatalogInstrument, known_at: i64, emit_from: Option<i64>, stopped: &AtomicBool)
         -> (Result<PageOutcome, WorkerError>, bool) {
         use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
         // Both admission callbacks propagate None immediately, before the page commit.
@@ -215,14 +215,14 @@ impl<'a> Startup<'a> {
     ) -> Pass {
         let stopped = AtomicBool::new(false);
         let (long, short) = tokio::join!(
-            self.settings_page::<true>(instrument, known_at, long_emit_from, &stopped),
-            self.settings_page::<false>(instrument, known_at, short_emit_from, &stopped),
+            self.settings_page::<true>(instrument, known_at, Some(long_emit_from), &stopped),
+            self.settings_page::<false>(instrument, known_at, Some(short_emit_from), &stopped),
         );
         Pass { long, short }
     }
 
     async fn settings_page<const B: bool>(&self, instrument: &CatalogInstrument, known_at: i64,
-        emit_from: i64, stopped: &AtomicBool,
+        emit_from: Option<i64>, stopped: &AtomicBool,
     ) -> Result<PageOutcome, WorkerError> {
         check_stop(Some(stopped))?;
         let mut tx = self.pool.begin().await?;
@@ -400,12 +400,12 @@ impl<const B: bool> Controller<B> {
         pool: &PgPool, market: &MarketDataClient, instrument: &CatalogInstrument,
         params: &DirectionalTrianglesParams<B>, emit_from: i64, known_at: i64, reserve: &Reserve,
     ) -> Result<Option<Self>, WorkerError> {
-        Self::cold_claim(pool, market, instrument, params, emit_from, known_at, reserve, None).await
+        Self::cold_claim(pool, market, instrument, params, Some(emit_from), known_at, reserve, None).await
     }
 
     async fn cold_claim(
         pool: &PgPool, market: &MarketDataClient, instrument: &CatalogInstrument,
-        params: &DirectionalTrianglesParams<B>, emit_from: i64, known_at: i64, reserve: &Reserve, stopped: Option<&AtomicBool>,
+        params: &DirectionalTrianglesParams<B>, requested: Option<i64>, known_at: i64, reserve: &Reserve, stopped: Option<&AtomicBool>,
     ) -> Result<Option<Self>, WorkerError> {
         check_stop(stopped)?;
         let resident = memory(reserve, retained(params))?;
@@ -413,13 +413,14 @@ impl<const B: bool> Controller<B> {
         drop(cpu(&scratch)?);
         let id = DirectionalTrianglesParams::<B>::IDENTITY;
         let key = format!("{}:{}", instrument.category, instrument.symbol);
-        let saved: Option<(i64, i64, Vec<u8>)> = sqlx::query_as(
-            "select generation,next_open,checkpoint from triangle_fixed_checkpoints
+        let saved: Option<(i64, i64, Vec<u8>, Option<i64>)> = sqlx::query_as(
+            "select generation,next_open,checkpoint,emit_from_open from triangle_fixed_checkpoints
              where algorithm_id=$1 and algorithm_version=$2 and venue=$3 and instrument=$4")
             .bind(id.algorithm_id).bind(id.version).bind(&instrument.exchange).bind(&key)
             .fetch_optional(pool).await?;
         check_stop(stopped)?;
-        let Some((generation, next, bytes)) = saved else {
+        let Some((generation, next, bytes, stored)) = saved else {
+            let emit_from = requested.ok_or_else(|| super::invalid("fixed triangle admission floor required"))?;
             let source = VerifiedHistory::capture(market, instrument, known_at).await?;
             check_stop(stopped)?;
             let Some(source) = source else { return Ok(None) };
@@ -428,6 +429,10 @@ impl<const B: bool> Controller<B> {
             return Ok(Some(Self { pool: pool.clone(), source, params: params.clone(), emit_from, head: Some(head),
                 reserve: reserve.clone(), _resident: resident }));
         };
+        let emit_from = stored.ok_or_else(|| super::invalid("missing fixed triangle admission floor"))?;
+        if requested.is_some_and(|value| value != emit_from) {
+            return Err(super::detector(Error::IncompatibleCheckpoint));
+        }
         // Only origin and snapshot are hints. Rebuild the remaining identity
         // independently, then validate the entire FTv1 before claiming ownership.
         let grant = cpu(&scratch)?;
@@ -456,9 +461,9 @@ impl<const B: bool> Controller<B> {
         let generation = sqlx::query_scalar::<_, i64>(
             "update triangle_fixed_checkpoints set generation=generation+1
              where algorithm_id=$1 and algorithm_version=$2 and venue=$3 and instrument=$4
-             and generation=$5 and next_open=$6 and checkpoint=$7 returning generation")
+             and generation=$5 and next_open=$6 and checkpoint=$7 and emit_from_open=$8 returning generation")
             .bind(id.algorithm_id).bind(id.version).bind(&source.venue).bind(&source.instrument)
-            .bind(generation).bind(next).bind(bytes).fetch_optional(&mut *tx).await?
+            .bind(generation).bind(next).bind(bytes).bind(emit_from).fetch_optional(&mut *tx).await?
             .ok_or_else(|| super::invalid("triangle checkpoint changed during cold claim"))?;
         check_stop(stopped)?;
         tx.commit().await?;
@@ -648,12 +653,13 @@ impl<const B: bool> ClaimedTriangles<B> {
         }
         let (generation, next, bytes): (i64, i64, Vec<u8>) = sqlx::query_as(
             "insert into triangle_fixed_checkpoints as c
-             (algorithm_id,algorithm_version,venue,instrument,generation,next_open,checkpoint)
-             values ($1,$2,$3,$4,1,$5,$6)
+             (algorithm_id,algorithm_version,venue,instrument,generation,next_open,checkpoint,emit_from_open)
+             values ($1,$2,$3,$4,1,$5,$6,$8)
              on conflict (algorithm_id,algorithm_version,venue,instrument)
-             do update set generation=c.generation+1 where not $7 returning generation,next_open,checkpoint")
+             do update set generation=c.generation+1 where not $7 and c.emit_from_open=excluded.emit_from_open
+             returning generation,next_open,checkpoint")
             .bind(id.algorithm_id).bind(id.version).bind(&source.venue).bind(&source.instrument)
-            .bind(source.canonical_start).bind(initial).bind(insert_only).fetch_one(&mut *tx).await?;
+            .bind(source.canonical_start).bind(initial).bind(insert_only).bind(emit_from).fetch_one(&mut *tx).await?;
         let grant = cpu(scratch)?;
         let mut expected = source.clone();
         if source.snapshot.starts_with("ft:") && next > source.canonical_start {
@@ -760,9 +766,9 @@ impl<const B: bool> ClaimedTriangles<B> {
         let updated = sqlx::query(
             "update triangle_fixed_checkpoints set next_open=$7, checkpoint=$8
              where algorithm_id=$1 and algorithm_version=$2 and venue=$3 and instrument=$4
-             and generation=$5 and next_open=$6 and next_open < $7")
+             and generation=$5 and next_open=$6 and next_open < $7 and emit_from_open=$9")
             .bind(id.algorithm_id).bind(id.version).bind(&source.venue).bind(&source.instrument)
-            .bind(self.generation).bind(expected_next).bind(self.next_open_at()).bind(bytes)
+            .bind(self.generation).bind(expected_next).bind(self.next_open_at()).bind(bytes).bind(self.run.emit_from)
             .execute(&mut **tx).await?;
         Ok(updated.rows_affected() == 1)
     }
@@ -1049,15 +1055,15 @@ mod tests {
             catalog.push(CatalogInstrument { symbol:"ALIAS".into(), ..first.clone() });
             catalog.resize(10_001, CatalogInstrument { id:8, symbol:"OFF".into(), status:"inactive".into(), ..first });
             let stopped = AtomicBool::new(true);
-            assert!(startup.catalog_pass(&catalog[..6], 600, 0, 60, &stopped, |_, _| panic!("stopped catalog ran")).await.is_err());
+            assert!(startup.catalog_pass(&catalog[..6], 600, Some(0), Some(60), &stopped, |_, _| panic!("stopped catalog ran")).await.is_err());
             stopped.store(false, Ordering::SeqCst);
-            assert!(startup.catalog_pass(&catalog, 600, 0, 60, &stopped, |_, _| panic!("oversized catalog ran")).await.is_err());
+            assert!(startup.catalog_pass(&catalog, 600, Some(0), Some(60), &stopped, |_, _| panic!("oversized catalog ran")).await.is_err());
             for (next, available) in [(60,single), (120,single), (180,1 << 30), (240,capacity)] {
                 let pressure = (available < capacity).then(|| budget.try_reserve_memory(capacity - available).unwrap());
                 let mut advanced = Vec::new();
                 let mut duplicates = 0;
                 let mut failed = 0;
-                startup.catalog_pass(&catalog[..10_000], 600, 0, 60, &stopped, |item, pass| {
+                startup.catalog_pass(&catalog[..10_000], 600, Some(0), Some(60), &stopped, |item, pass| {
                     match (pass.long, pass.short) {
                         (Err(_), Err(_)) if item.id == 2 => failed += 1,
                         (Err(WorkerError::Source(l)), Err(WorkerError::Source(s)))
@@ -1087,7 +1093,7 @@ mod tests {
                 reserve(bytes)
             }));
             let mut reports = 0;
-            limited.catalog_pass(&catalog[..1], 600, 0, 60, &stopped, |_, pass| {
+            limited.catalog_pass(&catalog[..1], 600, Some(0), Some(60), &stopped, |_, pass| {
                 reports += 1;
                 for result in [pass.long, pass.short] {
                     assert!(matches!(result, Err(WorkerError::Source(s)) if s == "fixed triangle memory budget exhausted"));
@@ -1108,7 +1114,7 @@ mod tests {
                 reserve(bytes)
             }));
             let mut reports = 0;
-            assert!(retry.catalog_pass(&catalog[..6], 600, 0, 60, &stopped, |item, pass| {
+            assert!(retry.catalog_pass(&catalog[..6], 600, Some(0), Some(60), &stopped, |item, pass| {
                 reports += 1;
                 for result in [pass.long, pass.short] {
                     if item.id == 1 { assert_eq!(result.unwrap(), PageOutcome::Advanced(300)); }
@@ -1123,7 +1129,7 @@ mod tests {
                 .fetch_all(pool).await.unwrap();
             assert_eq!(cursors, [240,240,240,240,240,240,240,240,300,300]);
             stopped.store(false, Ordering::SeqCst);
-            startup.catalog_pass(&catalog[..1], 600, 0, 60, &stopped, |_, pass| {
+            startup.catalog_pass(&catalog[..1], 600, Some(0), Some(60), &stopped, |_, pass| {
                 assert_eq!(pass.long.unwrap(), PageOutcome::Advanced(360));
                 assert_eq!(pass.short.unwrap(), PageOutcome::Advanced(360));
             }).await.unwrap();
@@ -1132,7 +1138,7 @@ mod tests {
             let run = async |startup: &mut Startup<'_>| {
                 let mut results = Vec::new();
                 reads.store(0, Ordering::SeqCst);
-                startup.live_catalog_pass(600, 0, 60, &stopped, |item, pass| {
+                startup.live_catalog_pass(600, Some(0), Some(60), &stopped, |item, pass| {
                     let long = pass.long.unwrap();
                     assert_eq!(pass.short.unwrap(), long);
                     results.push((item.id, long));
@@ -1187,6 +1193,42 @@ mod tests {
             startup.catalog.as_mut().unwrap().0 -= std::time::Duration::from_secs(30);
             assert_eq!(run(&mut startup).await.unwrap(), [(1, PageOutcome::Advanced(540)), (3, PageOutcome::Advanced(420))]);
             assert_eq!(catalogs.load(Ordering::SeqCst), 5);
+            let saved = async || sqlx::query_as::<_, (i64,i64,Vec<u8>,Option<i64>)>(
+                "select generation,next_open,checkpoint,emit_from_open from triangle_fixed_checkpoints
+                 where instrument='linear:T1' and algorithm_id='triangles_bullish'")
+                .fetch_one(pool).await.unwrap();
+            assert_eq!(saved().await.3, Some(0));
+            let fresh = CatalogInstrument { id:13, symbol:"NEW".into(), ..a.clone() };
+            for (index, (stored, requested)) in [(None, Some(0)), (Some(60), None), (Some(0), Some(60))].into_iter().enumerate() {
+                sqlx::query("update triangle_fixed_checkpoints set emit_from_open=$1
+                    where instrument='linear:T1' and algorithm_id='triangles_bullish'")
+                    .bind(stored).execute(pool).await.unwrap();
+                let before = saved().await;
+                let mut reports = 0;
+                startup.catalog_pass(&[a.clone(), b.clone(), fresh.clone()], 900, requested, None, &stopped, |item, pass| {
+                    reports += 1;
+                    match item.id {
+                        1 => {
+                            assert!(pass.long.is_err());
+                            assert_eq!(pass.short.unwrap(), PageOutcome::Advanced(600 + index as i64 * 60));
+                        }
+                        3 => {
+                            if index == 2 { assert!(pass.long.is_err()); }
+                            else { assert_eq!(pass.long.unwrap(), PageOutcome::Advanced(480 + index as i64 * 60)); }
+                            assert_eq!(pass.short.unwrap(), PageOutcome::Advanced(480 + index as i64 * 60));
+                        }
+                        13 => {
+                            assert!(matches!(pass.short, Err(WorkerError::Source(s)) if s == "fixed triangle admission floor required"));
+                            if index == 0 { assert_eq!(pass.long.unwrap(), PageOutcome::Advanced(60)); }
+                        }
+                        _ => unreachable!(),
+                    }
+                }).await.unwrap();
+                assert_eq!(reports, 3);
+                assert_eq!(saved().await, before);
+            }
+            assert_eq!(sqlx::query_scalar::<_,i64>("select emit_from_open from triangle_fixed_checkpoints
+                where instrument='linear:NEW'").fetch_all(pool).await.unwrap(), [0]);
         };
         tokio::select! {
             result = tokio::time::timeout(std::time::Duration::from_secs(15), verify) => result.expect("catalog timed out"),
@@ -1251,7 +1293,7 @@ mod tests {
                     (720,true,Waiting,660), (720,false,Advanced(720),720), (720,false,Waiting,720)] {
                     stopped.store(stop, Ordering::SeqCst);
                     let mut reports = 0;
-                    let result = startup.live_catalog_pass(known, long, short, &stopped, |_, pass| {
+                    let result = startup.live_catalog_pass(known, Some(long), Some(short), &stopped, |_, pass| {
                         reports += 1;
                         assert_eq!(pass.long.unwrap(), expected);
                         assert_eq!(pass.short.unwrap(), expected);
@@ -1272,7 +1314,7 @@ mod tests {
                 let now = std::sync::atomic::AtomicI64::new(720_000);
                 let (send, mut received) = tokio::sync::mpsc::channel(2);
                 let mut rounds = 0;
-                let worker = startup.run(long, short, &stopped, &notify, || now.load(Ordering::SeqCst), |item, pass| {
+                let worker = startup.run(Some(long), Some(short), &stopped, &notify, || now.load(Ordering::SeqCst), |item, pass| {
                     let outcome = pass.long.unwrap();
                     assert_eq!(outcome, pass.short.unwrap());
                     if item.id == 1 {
@@ -1312,7 +1354,7 @@ mod tests {
                 for cutoff in [1020, 1080] {
                     stopped.store(false, Ordering::SeqCst);
                     let (send, mut received) = tokio::sync::mpsc::channel(6);
-                    let worker = startup.run(long, short, &stopped, &notify, || cutoff * 1000, |item, pass| {
+                    let worker = startup.run(Some(long), Some(short), &stopped, &notify, || cutoff * 1000, |item, pass| {
                         let outcome = pass.long.unwrap();
                         assert_eq!(outcome, pass.short.unwrap());
                         send.try_send((item.id, outcome)).unwrap();
@@ -1339,13 +1381,14 @@ mod tests {
                 assert_eq!(sqlx::query_scalar::<_,i64>("select count(*) from live_setups").fetch_one(pool).await.unwrap(), 1);
                 db.close().await;
 
-                // Same closed minute throughout: only publication + Notify can expose the signal.
+                // A late restart must recover each floor even when the clock has moved on.
                 let session = async |pool: &PgPool, first: usize, last: usize| {
                     reads.lock().unwrap().clear();
                     let mut startup = Startup::new(pool, &market, budget.fixed_reserve());
                     stopped.store(false, Ordering::SeqCst);
                     let (send, mut received) = tokio::sync::mpsc::channel(4);
-                    let worker = startup.run(long, short, &stopped, &notify, || 720_000, |item, pass| {
+                    let (l, s, now) = if first == 1 { (None, None, 780_000) } else { (Some(long), Some(short), 720_000) };
+                    let worker = startup.run(l, s, &stopped, &notify, || now, |item, pass| {
                         assert_eq!(pass.long.as_ref().unwrap(), pass.short.as_ref().unwrap());
                         send.try_send((item.id, pass.long.unwrap())).unwrap();
                     });
@@ -1366,10 +1409,15 @@ mod tests {
                             assert_eq!(sqlx::query_scalar::<_,i64>("select next_open from triangle_fixed_checkpoints")
                                 .fetch_all(pool).await.unwrap(), vec![if round == 1 { 660 } else { 720 }; 4]);
                             if first == 1 {
+                                if round == 2 { continue; } // the next empty-tail read may already be in flight
                                 let mut actual = std::mem::take(&mut *reads.lock().unwrap());
                                 actual.sort_unstable();
-                                if round == 3 { assert!(actual.is_empty()); }
-                                else { assert_eq!(actual, [(1,660),(1,660),(2,660),(2,660)]); }
+                                let mut expected = Vec::new();
+                                for id in [1,2] {
+                                    if round <= 3 { expected.extend([(id,660); 2]); }
+                                    if round >= 3 { expected.extend([(id,720); 2]); }
+                                }
+                                assert_eq!(actual, expected);
                             }
                             if round == last { stopped.store(true, Ordering::SeqCst); }
                             else if round == 1 { publish.send(720).unwrap(); }
@@ -1391,7 +1439,7 @@ mod tests {
                     if restart {
                         session(&db.pool, 0, 1).await;
                         // Drop the first Startup before restoring the same four heads.
-                        session(&db.pool, 1, 3).await;
+                        session(&db.pool, 1, 4).await;
                     } else {
                         session(&db.pool, 0, 3).await;
                     }
@@ -1470,7 +1518,7 @@ mod tests {
                 let before = saved().await;
                 let stopped = AtomicBool::new(false);
                 let mut reports = 0;
-                let (cancelled, ()) = tokio::join!(startup.catalog_pass(std::slice::from_ref(&item), 720, 0, 0, &stopped, |_, pass| {
+                let (cancelled, ()) = tokio::join!(startup.catalog_pass(std::slice::from_ref(&item), 720, Some(0), Some(0), &stopped, |_, pass| {
                     reports += 1;
                     let target = if bull { pass.long } else { pass.short };
                     assert!(matches!(target, Err(WorkerError::Source(s)) if s.contains("live stopped")));
@@ -1707,7 +1755,7 @@ mod tests {
                     let (entered, waiting) = oneshot::channel();
                     let (release, paused) = oneshot::channel();
                     *gate.lock().unwrap() = Some((entered, paused));
-                    let (cancelled, ()) = tokio::join!(startup.catalog_pass(std::slice::from_ref(&item), 600, 0, 0, &stopped, |_, pass| {
+                    let (cancelled, ()) = tokio::join!(startup.catalog_pass(std::slice::from_ref(&item), 600, Some(0), Some(0), &stopped, |_, pass| {
                         let target = if bull { pass.long } else { pass.short };
                         assert!(matches!(target, Err(WorkerError::Source(s)) if s.contains("live stopped")));
                     }), async {
@@ -1784,9 +1832,9 @@ mod tests {
                 let long_id = DirectionalTrianglesParams::<true>::IDENTITY;
                 let short_id = DirectionalTrianglesParams::<false>::IDENTITY;
                 let long_input = FixedInput { algorithm_id: long_id.algorithm_id, version: long_id.version,
-                    params: &params(block_long), emit_from: 0 };
+                    params: &params(block_long), emit_from: Some(0) };
                 let short_input = FixedInput { algorithm_id: short_id.algorithm_id, version: short_id.version,
-                    params: &params(!block_long), emit_from: 60 };
+                    params: &params(!block_long), emit_from: Some(60) };
                 let pass = || startup.pass(&item, 600, Some(long_input), Some(short_input));
                 let saved = async |long: bool| sqlx::query_as::<_, (i64,i64,Vec<u8>)>(
                     "select generation,next_open,checkpoint from triangle_fixed_checkpoints
