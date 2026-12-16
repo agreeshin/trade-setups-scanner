@@ -6,11 +6,54 @@ use sha2::{Digest, Sha256};
 use sqlx::{PgPool, Postgres, Transaction};
 use crate::WorkerError;
 
+/// One caller-driven lane. No page is retained across calls; after a failed or
+/// cancelled commit the next call must read the authoritative cursor again.
+pub(crate) struct Controller<const B: bool> {
+    pool: PgPool,
+    source: Identity,
+    params: DirectionalTrianglesParams<B>,
+    emit_from: i64,
+    head: Option<ClaimedTriangles<B>>,
+}
+
+impl<const B: bool> Controller<B> {
+    pub(crate) async fn start(
+        pool: &PgPool, source: &Identity, params: &DirectionalTrianglesParams<B>, emit_from: i64,
+    ) -> Result<Self, WorkerError> {
+        let head = ClaimedTriangles::claim(pool, source, params, emit_from).await?;
+        Ok(Self { pool: pool.clone(), source: source.clone(), params: params.clone(), emit_from, head: Some(head) })
+    }
+
+    pub(crate) async fn next_open_at(&mut self) -> Result<i64, WorkerError> {
+        if self.head.is_none() {
+            self.head = Some(ClaimedTriangles::claim(&self.pool, &self.source, &self.params, self.emit_from).await?);
+        }
+        Ok(self.head.as_ref().unwrap().next_open_at())
+    }
+
+    /// Return the committed next open (possibly a short page), or None on fence loss.
+    pub(crate) async fn advance(
+        &mut self, source: &Identity, rows: &[(i64, Option<TriangleMinute>)],
+    ) -> Result<Option<i64>, WorkerError> {
+        if source != &self.source || rows.is_empty() {
+            return Err(super::invalid("invalid fixed triangle input"));
+        }
+        let next = self.next_open_at().await?;
+        if rows[0].0 != next {
+            return Err(super::invalid("fixed triangle page does not start at committed cursor"));
+        }
+        let head = self.head.take().unwrap();
+        self.head = head.commit_page(source, &rows[..rows.len().min(super::PAGE_BARS)]).await?;
+        Ok(self.head.as_ref().map(ClaimedTriangles::next_open_at))
+    }
+}
+
 pub(crate) struct ClaimedTriangles<const B: bool> {
     run: FixedTriangles<B>,
     generation: i64,
     pool: PgPool,
     params: serde_json::Value,
+    frames: usize,
 }
 
 impl<const B: bool> ClaimedTriangles<B> {
@@ -38,9 +81,10 @@ impl<const B: bool> ClaimedTriangles<B> {
             .bind(source.canonical_start).bind(initial).fetch_one(&mut *tx).await?;
         let run = FixedTriangles::restore(source, params, next, emit_from, &bytes)
             .map_err(super::detector)?;
+        let frames = params.indicator.params().timeframes.len();
         let params = serde_json::to_value(params).map_err(|e| WorkerError::Json(e.to_string()))?;
         tx.commit().await?;
-        Ok(Self { run, generation, pool: pool.clone(), params })
+        Ok(Self { run, generation, pool: pool.clone(), params, frames })
     }
 
     pub(crate) fn next_open_at(&self) -> i64 {
@@ -59,7 +103,14 @@ impl<const B: bool> ClaimedTriangles<B> {
         let id = DirectionalTrianglesParams::<B>::IDENTITY;
         let expected_next = self.next_open_at();
         let mut setups = Vec::new();
+        let started = std::time::Instant::now();
         for &(open, row) in rows {
+            // A single signal mode emits at most one setup per timeframe per close.
+            // Never split a minute (simultaneous retests) or advance past an unsaved setup.
+            if self.next_open_at() != expected_next && (setups.len() + self.frames > super::MAX_SETUP_COMMITS
+                || started.elapsed() >= super::SLICE_TIME) {
+                break;
+            }
             let signals = self.run.step(open, row).map_err(super::detector)?;
             if setups.len() + signals.len() > super::MAX_SETUP_COMMITS {
                 return Err(super::invalid("fixed triangle page exceeds setup limit; retry a shorter page"));
@@ -371,6 +422,75 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "isolated PG16"]
+    async fn fixed_triangles_pg_controller() {
+        let db = database().await;
+        let pool = &db.pool;
+        let source = Identity { venue: "fixture".into(), instrument: "linear:ABC".into(), source: "closed".into(),
+            snapshot: "v1".into(), timeframe: Timeframe::MINUTE, canonical_start: 0 };
+        let params = serde_json::json!({"signalMode":"recognition","timeframes":["1m"],
+            "atrPeriod":2,"leftBars":1,"rightBars":1,"minHeightAtr":1.0,"minWaveAtr":0.2,
+            "breakoutAtr":0.0,"minCompressionPct":20.0});
+        let bull: DirectionalTrianglesParams<true> = serde_json::from_value(params.clone()).unwrap();
+        let bear: DirectionalTrianglesParams<false> = serde_json::from_value(params).unwrap();
+        let rows: Vec<_> = (0..1600).map(|i| (i*60, minute(i%20, i >= 800))).collect();
+        let mut long = Controller::start(pool, &source, &bull, 0).await.unwrap();
+        let mut short = Controller::start(pool, &source, &bear, 0).await.unwrap();
+        let wrong = Identity { snapshot: "other".into(), ..source.clone() };
+        assert!(long.advance(&wrong, &rows).await.is_err());
+        let mut replacement = Controller::start(pool, &source, &bull, 0).await.unwrap();
+        assert_eq!(replacement.advance(&source, &rows[..10]).await.unwrap(), Some(600));
+        assert_eq!(long.advance(&source, &rows[..12]).await.unwrap(), None);
+        assert!(long.head.is_none());
+        assert_eq!(long.next_open_at().await.unwrap(), 600);
+        let generation = long.head.as_ref().unwrap().generation;
+        assert_eq!(generation, 3);
+        sqlx::query("alter table live_setups add constraint controller_fail check(open_time <> to_timestamp(660))")
+            .execute(pool).await.unwrap();
+        let failure = long.advance(&source, &rows[10..12]).await.unwrap_err();
+        assert!(failure.to_string().contains("controller_fail"), "{failure}");
+        assert!(long.head.is_none());
+        sqlx::query("alter table live_setups drop constraint controller_fail").execute(pool).await.unwrap();
+        assert_eq!(long.next_open_at().await.unwrap(), 600);
+        assert_eq!(long.head.as_ref().unwrap().generation, generation+1);
+        assert_eq!(short.next_open_at().await.unwrap(), 0);
+        async fn drain<const B: bool>(lane: &mut Controller<B>, source: &Identity, rows: &[(i64, Option<TriangleMinute>)]) {
+            let mut cursor = lane.next_open_at().await.unwrap();
+            let mut pages = 0;
+            while cursor < rows.len() as i64 * 60 {
+                let next = lane.advance(source, &rows[(cursor/60) as usize..]).await.unwrap().unwrap();
+                assert!(next > cursor && next - cursor <= super::super::PAGE_BARS as i64 * 60);
+                let count = sqlx::query_scalar::<_, i64>("select count(*) from live_setups where algorithm_id=$1
+                    and open_time>=to_timestamp($2) and open_time<to_timestamp($3)")
+                    .bind(DirectionalTrianglesParams::<B>::IDENTITY.algorithm_id).bind(cursor as f64).bind(next as f64)
+                    .fetch_one(&lane.pool).await.unwrap();
+                assert!(count <= super::super::MAX_SETUP_COMMITS as i64);
+                eprintln!("bull={B} cursor={cursor}->{next} setups={count}");
+                pages += 1;
+                cursor = next;
+            }
+            assert!(pages >= 2);
+        }
+        drain(&mut long, &source, &rows).await;
+        assert_eq!(short.next_open_at().await.unwrap(), 0);
+        drain(&mut short, &source, &rows).await;
+        assert_eq!(short.head.as_ref().unwrap().generation, 1);
+        for (mut detector, id) in [(TriangleDetector::new_directional(bull.clone(), 0).unwrap(), "triangles_bullish"),
+            (TriangleDetector::new_directional(bear.clone(), 0).unwrap(), "triangles_bearish")] {
+            let expected: Vec<_> = rows.iter().flat_map(|&(at,row)| detector.step(at,row).unwrap()).collect();
+            assert_eq!(expected.len(), 40);
+            let saved = sqlx::query_scalar::<_,sqlx::types::Json<TriangleSetup>>(
+                "select details from live_setups where algorithm_id=$1 order by open_time")
+                .bind(id).fetch_all(pool).await.unwrap();
+            assert_eq!(saved.into_iter().map(|s| s.0).collect::<Vec<_>>(), expected);
+        }
+        let mut restarted = Controller::start(pool, &source, &bull, 0).await.unwrap();
+        assert_eq!(restarted.next_open_at().await.unwrap(), 96000);
+        assert!(restarted.advance(&source, &rows).await.is_err());
+        db.close().await;
+    }
+
+    #[tokio::test]
+    #[ignore = "isolated PG16"]
     async fn fixed_triangles_pg_same_close_long() { same_close::<true>().await; }
 
     #[tokio::test]
@@ -406,7 +526,7 @@ mod tests {
         assert!(!long.save(&mut tx, 600).await.unwrap()); // equal cursor
         // Simulate a delayed earlier snapshot of the current generation.
         let earlier = ClaimedTriangles { generation: long.generation,
-            pool: pool.clone(), params: long.params.clone(),
+            pool: pool.clone(), params: long.params.clone(), frames: long.frames,
             run: FixedTriangles::new(&source, bull.clone(), 660).unwrap() };
         assert!(!earlier.save(&mut tx, 600).await.unwrap());
         tx.rollback().await.unwrap();
