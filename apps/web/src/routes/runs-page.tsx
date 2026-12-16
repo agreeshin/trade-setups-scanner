@@ -236,7 +236,7 @@ export function RunsPage() {
   useEffect(() => {
     let cancelled = false;
     void Promise.all([
-      fetchPlatform<{ algorithms: Algorithm[] }>("/v1/algorithms"),
+      fetchPlatform<{ algorithms: Algorithm[] }>("/v1/algorithms?scope=manual"),
       fetchPlatform<{ value: { replay?: Partial<ReplayForm> & { fromUnix?: number; toUnix?: number; instruments?: ReplayInstrument[] } } }>("/v1/settings/ui"),
       fetchPlatform<{ instruments: CatalogInstrument[] }>("/v1/instruments"),
     ]).then(([algorithmsResult, preferences, instrumentsResult]) => {

@@ -13,7 +13,7 @@ beforeEach(() => {
     requests.push({ path, method: init?.method ?? "GET" });
     const data = path === "/v1/replay-runs" ? { runs: [listedRun] }
       : path.startsWith("/v1/replay-runs/7?") || path.startsWith("/v1/replay-batches/7?") ? { run: listedRun, setups: [], offset: 0, limit: 100, total: 0 }
-      : path === "/v1/algorithms" ? { algorithms: [] }
+      : path === "/v1/algorithms?scope=manual" ? { algorithms: [] }
       : path === "/v1/instruments" ? { instruments: [] } : { value: {} };
     return Promise.resolve(new Response(JSON.stringify(data)));
   }));

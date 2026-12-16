@@ -3,6 +3,7 @@ import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router";
 import { afterEach, expect, it, vi } from "vitest";
 import { RunsPage } from "./runs-page";
+import { replayRange } from "./platform-controls";
 import { ReplayPreflight, type PreflightResponse } from "./replay-preflight";
 import { resistanceAlgorithm } from "../../test/resistance-algorithm-fixture";
 
@@ -36,7 +37,13 @@ function mockApi(options: { offline?: boolean; legacy?: boolean; native?: boolea
     if (init?.method === "POST") writes.push({ path, body: JSON.parse(typeof init.body === "string" ? init.body : "{}") as unknown });
     if (path === "/v1/replay-preflight") return options.check ? options.check(init?.signal) : Promise.resolve(new Response(JSON.stringify(options.native ? nativePreview : preview)));
     if (path === "/v1/replay-runs" && init?.method === "POST") return Promise.resolve(new Response("{}", { status: options.launchStatus ?? 200 }));
-    if (path === "/v1/algorithms") return Promise.resolve(new Response(JSON.stringify({ algorithms: [{ id: "price_volume_spike", name: "Алгоритм", version: "current-v1" }] })));
+    if (path === "/v1/algorithms?scope=manual") return Promise.resolve(Response.json({ algorithms: [
+      { id: "price_volume_spike", name: "Алгоритм", version: "current-v1" },
+      { id: "price_drop_volume_spike", name: "Падение цены", version: "1" },
+      resistanceAlgorithm,
+      { id: "triangles_bullish", name: "Бычьи треугольники", version: "1", manualOnly: true, enabled: false },
+      { id: "triangles_bearish", name: "Медвежьи треугольники", version: "1", manualOnly: true, enabled: false },
+    ] }));
     if (path === "/v1/instruments") return Promise.resolve(new Response(JSON.stringify({ instruments: [{ ...identity, id: 1, status: "active" }] }), { status: options.offline ? 503 : 200 }));
     if (path === "/v1/settings/ui") return Promise.resolve(new Response(JSON.stringify({ value: { replay: { symbols: "BTCUSDT", algorithmId: "price_volume_spike", from: "2026-11-01T12:00", to: "2026-11-01T13:00", ...(options.legacy ? {} : { instruments: [identity] }) } } })));
     return Promise.resolve(new Response(JSON.stringify({ runs: [] })));
@@ -48,6 +55,46 @@ async function openForm() {
   render(<MemoryRouter><RunsPage /></MemoryRouter>);
   await waitFor(() => expect(screen.getByRole("button", { name: "Проверить данные" })).toBeEnabled());
 }
+it.each(["bullish", "bearish"])("confirms only the exact allowed triangles_%s replay snapshot", async (side) => {
+  const algorithmId = `triangles_${side}`;
+  const range = replayRange("2026-11-01T12:00", "2026-11-01T13:00");
+  const input = { algorithmId, instruments: [identity], ...range };
+  const params = { timeframes: ["1m", "5m"], signalMode: "recognition", [`${side}Ascending`]: false };
+  const request = { ...input, algorithmVersion: "1", params, async: true };
+  const canonicalStart = range.fromUnix - 3600;
+  let canRun = false;
+  const { writes } = mockApi({ check: () => Promise.resolve(Response.json({
+    checkedAt: preview.checkedAt, algorithmId, algorithmVersion: "1", params, ...range, request, canRun,
+    requiredHistoryMinutes: null, requiredHistory: "canonical_saved_prefix",
+    results: [{ ...identity, cacheHit: false, error: null, ...(canRun ? {
+      status: "ready", warmupMinutes: 60, workMinutes: 120,
+      coverage: { ...nativePreview.results[0]!.coverage, canonicalStart, fromUnix: canonicalStart,
+        splitUnix: range.fromUnix, toUnix: range.toUnix, expectedMinutes: 120, presentMinutes: 120,
+        warmupExpectedMinutes: 60, warmupPresentMinutes: 60, signalExpectedMinutes: 60, signalPresentMinutes: 60 },
+    } : { status: "no_usable_data", coverage: null }) }],
+  })) });
+  await openForm();
+  const select = screen.getByRole<HTMLSelectElement>("combobox", { name: "Алгоритм" });
+  expect(Array.from(select.options, option => option.value).filter(Boolean).sort()).toEqual([
+    "price_drop_volume_spike", "price_volume_spike", "resistance_short", "triangles_bearish", "triangles_bullish",
+  ]);
+  await userEvent.selectOptions(select, algorithmId);
+  const check = screen.getByRole("button", { name: "Проверить данные" });
+  await userEvent.click(check);
+  const launch = await screen.findByRole("button", { name: "Запустить проверенный расчёт" });
+  expect(launch).toBeDisabled();
+  await userEvent.click(launch);
+  const preflight = { path: "/v1/replay-preflight", body: input };
+  expect(writes).toEqual([preflight]);
+  canRun = true;
+  await userEvent.click(check);
+  await userEvent.click(await screen.findByRole("button", { name: "Показать проверенные наборы свечей" }));
+  expect(await screen.findByText(/Начало канонического префикса/)).toBeVisible();
+  await userEvent.click(screen.getByRole("button", { name: "Закрыть" }));
+  await userEvent.click(screen.getByRole("button", { name: "Запустить проверенный расчёт" }));
+  await screen.findByText(/Запрос запуска принят/);
+  expect(writes).toEqual([preflight, preflight, { path: "/v1/replay-runs", body: request }]);
+});
 it("renders nested resistance preflight parameters without flattening native false or timeframe sets", async () => {
   const request: PreflightResponse["request"] = { ...preview.request, algorithmId: resistanceAlgorithm.id, params: { ...resistanceAlgorithm.params, requireDivergence: false } };
   render(<ReplayPreflight preview={{ ...preview, request }} />);
