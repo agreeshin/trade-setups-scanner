@@ -3516,7 +3516,8 @@ mod evaluation_tests {
         runtime.optimizer.max_snapshot_bytes = 8 << 30;
         let budget = ComputeBudget::new(0, 0, 64 << 20);
         let cancel = CancellationToken::new();
-        for (id, side) in [("triangles_bullish", "long"), ("triangles_bearish", "short")] {
+        for (id, side, losses) in [("triangles_bullish", "long"), ("triangles_bearish", "short")]
+            .into_iter().flat_map(|(id, side)| [0, 1, 3].map(|losses| (id, side, losses))) {
             let market = mixed_market().1;
             let config = serde_json::from_value(json!({
                 "lookbackDays":1.0/64.0,"minSetupsPerDay":[0.6],"adaptiveEnabled":false,
@@ -3591,14 +3592,40 @@ mod evaluation_tests {
                 let Completed(value) = result else { panic!("reference suspended") };
                 value
             };
-            let search = async |j: &scheduler::ChainJob, input, now, suspend| search_directional_snapshot(
-                &pool,j,input,&runtime,&budget,&cancel,&shutdown,now,suspend).await;
+            let search = async |j: &scheduler::ChainJob, input, now, suspend, fault| search_directional_snapshot(
+                &pool,j,input,&runtime,&budget,&cancel,&shutdown,now,suspend,fault).await;
             let late = deadline + chrono::Duration::microseconds(1);
-            let Completed(empty) = search(&resumed, restored.clone(), late, None).await.unwrap() else { panic!() };
+            let Completed(empty) = search(&resumed, restored.clone(), late, None, None).await.unwrap() else { panic!() };
             assert_eq!((empty.reason,empty.progress.evaluated_candidates,empty.detector_passes),(TerminationReason::TimeBudget,0,0));
-            let Suspended(first) = search(&resumed, restored, deadline-chrono::Duration::seconds(10), Some(1)).await.unwrap() else { panic!() };
-            assert_eq!((first.sequence, first.progress.evaluated_candidates),(1,1));
-            assert!(first.progress.best_score.is_some(), "{id}: {reference:?}");
+            let observed = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let fault = {
+                let (pool, owner, observed) = (pool.clone(), resumed.clone(), observed.clone());
+                let handle = tokio::runtime::Handle::current();
+                Arc::new(move |stage: &'static str| {
+                    if stage != "checkpoint" { return Ok(()); }
+                    // Read back the committed row independently before discarding its ACK.
+                    let state = std::thread::scope(|scope| scope.spawn(||
+                        handle.block_on(recovery::load(&pool, &owner, &identity(&owner)))
+                    ).join().unwrap())?;
+                    let mut attempts = observed.lock().unwrap();
+                    attempts.push((state.checkpoint_sequence, state.checkpoint.unwrap()));
+                    if attempts.len() <= losses { return Err(sqlx::Error::PoolTimedOut.into()); }
+                    Ok(())
+                }) as crate::continuous::runtime::PersistenceFault
+            };
+            let result = search(&resumed, restored, deadline-chrono::Duration::seconds(10), Some(1), Some(fault)).await;
+            let score = reference.baseline.as_ref().unwrap().score;
+            assert!(score.is_some(), "{id}: {reference:?}");
+            if losses == 3 {
+                assert_eq!(result.unwrap_err().code, "persistence_unconfirmed");
+            } else {
+                let Suspended(first) = result.unwrap() else { panic!() };
+                assert_eq!((first.sequence, first.progress.evaluated_candidates),(1,1));
+                assert_eq!(first.progress.best_score, score);
+            }
+            let attempts = Arc::try_unwrap(observed).unwrap().into_inner().unwrap();
+            assert_eq!(attempts.len(), (losses + 1).min(3));
+            assert!(attempts.iter().all(|row| row == &attempts[0] && row.0 == 2));
             budget.assert_compute_released();
             let cursor = async |j: &scheduler::ChainJob| {
                 let state = recovery::load(&pool,j,&identity(j)).await.unwrap();
@@ -3607,24 +3634,26 @@ mod evaluation_tests {
             };
             let saved = cursor(&resumed).await;
             assert_eq!((saved.0,saved.1),(2,1));
+            assert_eq!(saved.2, db::frozen::checksum(&attempts[0].1));
             scheduler::release(&pool,&next).await.unwrap();
             let next = scheduler::claim_owner(&pool,"third").await.unwrap().unwrap();
             scheduler::recover_owner(&pool,&next).await.unwrap();
             assert!(recovery::load(&pool,&resumed,&identity(&resumed)).await.is_err());
+            assert!(recovery::save_checkpoint(&pool,&resumed,&identity(&resumed),&attempts[0].1,runtime.max_runtime_bytes).await.is_err());
             let resumed = recovery::active_job(&pool,&next).await.unwrap().unwrap();
             assert_eq!(identity(&resumed),identity(&job));
             assert_eq!(cursor(&resumed).await,saved);
             let restored = Arc::new(restore(&resumed).await.unwrap());
             assert_eq!(digest(&restored),expected);
-            let Completed(expired) = search(&resumed, restored.clone(), late, None).await.unwrap() else { panic!() };
+            let Completed(expired) = search(&resumed, restored.clone(), late, None, None).await.unwrap() else { panic!() };
             assert_eq!(expired.reason, TerminationReason::TimeBudget);
             assert_eq!((expired.progress.evaluated_candidates, expired.detector_passes), (1,2));
             assert_eq!(expired.baseline, reference.baseline);
             let winner = expired.best.unwrap();
             assert_eq!(winner.trial_index,0);
-            assert_eq!(Some(winner.score),first.progress.best_score);
+            assert_eq!(Some(winner.score),score);
             assert_eq!(cursor(&resumed).await,saved);
-            let Completed(mut active) = search(&resumed, restored.clone(), deadline-chrono::Duration::seconds(5), None).await.unwrap() else { panic!() };
+            let Completed(mut active) = search(&resumed, restored.clone(), deadline-chrono::Duration::seconds(5), None, None).await.unwrap() else { panic!() };
             assert_eq!(active.reason, TerminationReason::TrialBudget);
             assert_eq!(active.progress.evaluated_candidates, 2);
             assert!(active.progress.elapsed_seconds >= 115.0);

@@ -55,6 +55,7 @@ pub(crate) async fn search_directional_snapshot(
     shutdown: &CancellationToken,
     #[cfg(test)] now: chrono::DateTime<chrono::Utc>,
     #[cfg(test)] suspend_after: Option<usize>,
+    #[cfg(test)] after_success: Option<PersistenceFault>,
 ) -> Result<core::ContinuousSearchExit, JobError> {
     use snapshot::exact::ExactSnapshot;
     let start = Instant::now();
@@ -93,6 +94,11 @@ pub(crate) async fn search_directional_snapshot(
     let handle = tokio::runtime::Handle::current();
     let (pool, job, shutdown) = (pool.clone(), job.clone(), shutdown.clone());
     let max_runtime = config.max_runtime_bytes;
+    let persistence = Persistence {
+        #[cfg(test)]
+        after_success,
+        ..Default::default()
+    };
     let (result, _) = blocking(cancel, None, move |token| {
         let mut failure = None;
         let pause = CancelToken::new();
@@ -102,11 +108,13 @@ pub(crate) async fn search_directional_snapshot(
                 cancel: &token, pause: &pause, remaining_budget: deadline.saturating_duration_since(Instant::now()),
                 resume_checkpoint: checkpoint.as_deref(), max_checkpoint_bytes: recovery::MAX_CHECKPOINT_BYTES,
             }, deadline, |info, bytes| {
-                match handle.block_on(recovery::save_checkpoint(&pool, &job, &identity, bytes, max_runtime)) {
+                let operation = if info.sequence == 0 { "initial_checkpoint" } else { "checkpoint" };
+                match handle.block_on(persistence.call(operation, ||
+                    recovery::save_checkpoint(&pool, &job, &identity, bytes, max_runtime))) {
                     Ok(seq) if u64::try_from(seq).ok() == info.sequence.checked_add(1) => (),
                     Ok(_) => return Err(core::StudyError::Execution("directional checkpoint sequence mismatch".into())),
                     Err(error) => {
-                        failure = Some(persistence_error(error));
+                        failure = Some(error);
                         return Err(core::StudyError::Execution("checkpoint_persistence_failed".into()));
                     }
                 }
@@ -319,7 +327,7 @@ fn persistence_error(error:setups_db::DbError)->JobError {
 /// state/history; every operation retries only typed transient errors, three
 /// times total, using its idempotent durable head as the acknowledgement.
 #[cfg(test)]
-type PersistenceFault=Arc<dyn Fn(&'static str)->Result<(),setups_db::DbError>+Send+Sync>;
+pub(crate) type PersistenceFault=Arc<dyn Fn(&'static str)->Result<(),setups_db::DbError>+Send+Sync>;
 #[cfg(test)]
 type WinnerReplayFixture = Arc<dyn Fn(&StudyRequest, &core::StudyInput, &StudyCandidate,
     ContinuousContext, &core::StudyLimits, &CancelToken) -> Result<Option<ContinuousReplay>, core::StudyError> + Send + Sync>;
