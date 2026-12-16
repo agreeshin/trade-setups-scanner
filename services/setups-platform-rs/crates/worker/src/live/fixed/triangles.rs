@@ -25,6 +25,7 @@ pub(super) struct Startup<'a> {
     pool: &'a PgPool,
     market: &'a MarketDataClient,
     reserve: Reserve,
+    catalog: Option<(std::time::Instant, Vec<CatalogInstrument>)>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -50,7 +51,7 @@ pub(super) struct FixedInput<'a> {
 
 impl<'a> Startup<'a> {
     pub(super) fn new(pool: &'a PgPool, market: &'a MarketDataClient, reserve: Reserve) -> Self {
-        Self { pool, market, reserve }
+        Self { pool, market, reserve, catalog: None }
     }
 
     pub(super) async fn cold_start<const B: bool>(&self, instrument: &CatalogInstrument,
@@ -59,41 +60,52 @@ impl<'a> Startup<'a> {
         Controller::cold_start(self.pool, self.market, instrument, params, emit_from, known_at, &self.reserve).await
     }
 
-    pub(super) async fn live_catalog_pass(&self, known_at: i64, long_emit_from: i64, short_emit_from: i64,
+    pub(super) async fn live_catalog_pass(&mut self, known_at: i64, long_emit_from: i64, short_emit_from: i64,
         stopped: &AtomicBool, report: impl FnMut(&CatalogInstrument, Pass),
     ) -> Result<(), WorkerError> {
         check_stop(Some(stopped))?;
         let live = setups_db::settings_get(self.pool, "live").await?;
         check_stop(Some(stopped))?;
         if !live.is_some_and(|v| v["enabled"] == true) { return Ok(()); }
-        let mut catalog = tokio::time::timeout(super::READ_TIMEOUT, self.market.instruments()).await
-            .map_err(|_| super::invalid("fixed triangle catalog timeout"))?.map_err(super::detector)?;
-        check_stop(Some(stopped))?;
-        if catalog.len() > 10_000 {
-            return Err(super::invalid("fixed instrument catalog exceeds budget"));
+        if self.catalog.as_ref().is_none_or(|(at, _)| at.elapsed() >= std::time::Duration::from_secs(30)) {
+            self.catalog = None;
+            let catalog = tokio::time::timeout(super::READ_TIMEOUT, self.market.chart_instruments()).await
+                .map_err(|_| super::invalid("fixed triangle catalog timeout"))?.map_err(super::detector)?;
+            check_stop(Some(stopped))?;
+            if catalog.len() > 10_000 {
+                return Err(super::invalid("fixed instrument catalog exceeds budget"));
+            }
+            self.catalog = Some((std::time::Instant::now(), catalog));
         }
+        let (_, catalog) = self.catalog.as_ref().expect("validated catalog");
         let selection = setups_db::settings_get(self.pool, "instrument-list:live").await?;
         if selection.is_some_and(|v| v["configured"] == true) {
             let rows = setups_db::controls::instrument_list_by_kind(self.pool, "live").await?;
             let selected: std::collections::HashSet<_> = rows.iter()
                 .map(|v| (&v.exchange_code, &v.category, &v.symbol)).collect();
-            catalog.retain(|v| selected.contains(&(&v.exchange, &v.category, &v.symbol)));
+            let items = catalog.iter().filter(|v| selected.contains(&(&v.exchange, &v.category, &v.symbol)));
+            return self.run_items(items, known_at, long_emit_from, short_emit_from, stopped, report).await;
         }
-        // catalog_pass filters inactive entries before deduplication and dispatch.
-        self.catalog_pass(&catalog, known_at, long_emit_from, short_emit_from, stopped, report).await
+        self.catalog_pass(catalog, known_at, long_emit_from, short_emit_from, stopped, report).await
     }
 
     pub(super) async fn catalog_pass(&self, catalog: &[CatalogInstrument], known_at: i64,
+        long_emit_from: i64, short_emit_from: i64, stopped: &AtomicBool, report: impl FnMut(&CatalogInstrument, Pass),
+    ) -> Result<(), WorkerError> {
+        if catalog.len() > 10_000 {
+            return Err(super::invalid("fixed instrument catalog exceeds budget"));
+        }
+        self.run_items(catalog.iter(), known_at, long_emit_from, short_emit_from, stopped, report).await
+    }
+
+    async fn run_items<'i>(&self, items: impl Iterator<Item = &'i CatalogInstrument>, known_at: i64,
         long_emit_from: i64, short_emit_from: i64, stopped: &AtomicBool, mut report: impl FnMut(&CatalogInstrument, Pass),
     ) -> Result<(), WorkerError> {
         use futures::{StreamExt, stream};
         use std::collections::HashSet;
-        if catalog.len() > 10_000 {
-            return Err(super::invalid("fixed instrument catalog exceeds budget"));
-        }
         let mut ids = HashSet::new();
         let mut keys = HashSet::new();
-        let active = catalog.iter().filter(|item| item.status == "active");
+        let active = items.filter(|item| item.status == "active");
         let window = super::IO_WORKERS / 2;
         let mut windows = stream::iter(active).map(|item| {
             // Claim both identities in catalog order, regardless of completion order.
@@ -987,7 +999,7 @@ mod tests {
             let single = retained(&lane) + SCRATCH;
             let capacity = single * super::super::IO_WORKERS as u64;
             let budget = ComputeBudget::new(usize::MAX, 0, capacity);
-            let startup = Startup::new(pool, &market, budget.fixed_reserve());
+            let mut startup = Startup::new(pool, &market, budget.fixed_reserve());
             let mut catalog: Vec<_> = (1..=6).map(|id| CatalogInstrument { id, exchange:"fixture".into(),
                 category:"linear".into(), symbol:format!("T{id}"), status:"active".into() }).collect();
             let first = catalog[0].clone();
@@ -1076,7 +1088,7 @@ mod tests {
             }).await.unwrap();
             let a = &catalog[0];
             let b = &catalog[2];
-            let run = async || {
+            let run = async |startup: &mut Startup<'_>| {
                 let mut results = Vec::new();
                 reads.store(0, Ordering::SeqCst);
                 startup.live_catalog_pass(600, 0, 60, &stopped, |item, pass| {
@@ -1089,35 +1101,51 @@ mod tests {
                 Ok::<_, WorkerError>(results)
             };
             live_control(pool, a, "stop").await;
-            assert!(run().await.unwrap().is_empty());
+            assert!(run(&mut startup).await.unwrap().is_empty());
             live_control(pool, a, "resume").await;
             stopped.store(true, Ordering::SeqCst);
-            assert!(run().await.is_err());
+            assert!(run(&mut startup).await.is_err());
             assert_eq!(catalogs.load(Ordering::SeqCst), 0);
             stopped.store(false, Ordering::SeqCst);
-            publish.send(catalog.clone()).unwrap();
-            assert!(matches!(run().await, Err(WorkerError::Source(s)) if s == "fixed instrument catalog exceeds budget"));
+            publish.send(vec![CatalogInstrument { status:"off".into(), ..a.clone() }; 10_001]).unwrap();
+            assert!(matches!(run(&mut startup).await, Err(WorkerError::Source(s)) if s == "fixed instrument catalog exceeds budget"));
             assert_eq!(reads.load(Ordering::SeqCst), 0);
             publish.send(vec![a.clone(), b.clone(), catalog[9].clone(),
                 CatalogInstrument { id:11, exchange:"other".into(), ..a.clone() },
                 CatalogInstrument { id:12, category:"spot".into(), ..a.clone() }]).unwrap();
-            assert_eq!(run().await.unwrap(), [(1, PageOutcome::Advanced(420))]);
+            assert_eq!(run(&mut startup).await.unwrap(), [(1, PageOutcome::Advanced(420))]);
             let saved = async || sqlx::query_as::<_, (i64,i64,Vec<u8>)>(
                 "select generation,next_open,checkpoint from triangle_fixed_checkpoints where instrument='linear:T1' order by algorithm_id")
                 .fetch_all(pool).await.unwrap();
             let before = saved().await;
             assert_eq!(before.len(), 2);
             live_control(pool, b, "resume").await;
-            assert_eq!(run().await.unwrap(), [(3, PageOutcome::Advanced(300))]);
+            assert_eq!(run(&mut startup).await.unwrap(), [(3, PageOutcome::Advanced(300))]);
             live_control(pool, a, "exclude").await;
-            assert!(run().await.unwrap().is_empty());
+            assert!(run(&mut startup).await.unwrap().is_empty());
             assert_eq!(saved().await, before);
+            live_control(pool, a, "stop").await;
+            assert!(run(&mut startup).await.unwrap().is_empty());
             live_control(pool, a, "resume").await;
-            assert_eq!(run().await.unwrap(), [(1, PageOutcome::Advanced(480))]);
+            assert_eq!(run(&mut startup).await.unwrap(), [(1, PageOutcome::Advanced(480))]);
+            assert_eq!(catalogs.load(Ordering::SeqCst), 2);
+            let before = saved().await;
+            startup.catalog.as_mut().unwrap().0 -= std::time::Duration::from_secs(30);
+            publish.send(vec![CatalogInstrument { symbol:"X".repeat(1 << 20), ..a.clone() }]).unwrap();
+            assert!(run(&mut startup).await.is_err());
+            assert!(startup.catalog.is_none());
+            assert_eq!(reads.load(Ordering::SeqCst), 0);
+            assert_eq!(saved().await, before);
+            publish.send(vec![b.clone()]).unwrap();
+            assert!(run(&mut startup).await.unwrap().is_empty());
+            assert_eq!(saved().await, before);
+            assert_eq!(catalogs.load(Ordering::SeqCst), 4);
             publish.send(vec![a.clone(), b.clone(), catalog[9].clone()]).unwrap();
             setups_db::settings_set(pool, "instrument-list:live", &json!({"configured":false})).await.unwrap();
-            assert_eq!(run().await.unwrap(), [(1, PageOutcome::Advanced(540)), (3, PageOutcome::Advanced(360))]);
-            assert_eq!(catalogs.load(Ordering::SeqCst), 6);
+            assert_eq!(run(&mut startup).await.unwrap(), [(3, PageOutcome::Advanced(360))]);
+            startup.catalog.as_mut().unwrap().0 -= std::time::Duration::from_secs(30);
+            assert_eq!(run(&mut startup).await.unwrap(), [(1, PageOutcome::Advanced(540)), (3, PageOutcome::Advanced(420))]);
+            assert_eq!(catalogs.load(Ordering::SeqCst), 5);
         };
         tokio::select! {
             result = tokio::time::timeout(std::time::Duration::from_secs(15), verify) => result.expect("catalog timed out"),
