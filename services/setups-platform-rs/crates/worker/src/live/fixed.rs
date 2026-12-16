@@ -1005,6 +1005,7 @@ pub(super) async fn run(
     client: MarketDataClient,
     stopped: Arc<AtomicBool>,
     notify: Arc<Notify>,
+    fixed_reserve: super::FixedReserve,
 ) {
     let max_bytes = match std::env::var("FIXED_LIVE_MAX_HISTORY_BYTES") {
         Ok(value) => {
@@ -1021,6 +1022,8 @@ pub(super) async fn run(
     let mut runtime = Runtime::default();
     let mut preparation = crate::preparation::Preparation::default();
     let client = Arc::new(client);
+    // Bind both directions without admitting a lane or reserving any resources.
+    let _triangles = triangles::Startup::new(&pool, &client, fixed_reserve);
     let native = tokio::spawn(resistance::controller::run(pool.clone(),client.clone(),stopped.clone(),notify.clone()));
     let mut catalog = Vec::new();
     let mut catalog_at = Instant::now() - Duration::from_secs(60);

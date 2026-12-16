@@ -172,6 +172,14 @@ impl ComputeBudget {
         self.wait_for(|| self.acquire_with(wanted, shared, scratch, &sample)).await
     }
 
+    pub fn fixed_reserve(self: &Arc<Self>) -> setups_worker::live::FixedReserve {
+        let budget = Arc::clone(self);
+        Arc::new(move |bytes| {
+            let lease = budget.try_reserve_memory(bytes)?;
+            Some(Box::new(move || lease.try_reserved_cpu().map(|grant| Box::new(grant) as Box<dyn Send>)))
+        })
+    }
+
     /// Nonblocking live I/O reservation. Do not jump an existing admission turn.
     pub fn try_reserve_memory(self: &Arc<Self>, bytes: u64) -> Option<ComputeLease> {
         if bytes == 0 { return None; }

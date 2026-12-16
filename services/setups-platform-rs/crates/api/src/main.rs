@@ -146,6 +146,7 @@ async fn main() {
         config.market_data_api_key.clone(),
         setups_api::resources::ComputeBudget::process().fresh_pressure().clone(),
         |wanted, scratch| setups_api::resources::ComputeBudget::process().try_live_extra(wanted, scratch),
+        setups_api::resources::ComputeBudget::process().fixed_reserve(),
     );
     let optimization_runtime = match setups_api::optimization::start_optimization_runtime(
         manual_pool.clone(),

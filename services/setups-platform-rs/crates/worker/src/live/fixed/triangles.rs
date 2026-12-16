@@ -7,13 +7,29 @@ use sqlx::{PgPool, Postgres, Transaction};
 use crate::WorkerError;
 use setups_mdclient::{CandlesQuery, CatalogInstrument, MarketDataClient, TailReadGuardQuery, TailReadToken};
 use setups_optimizer::{SnapshotCandle, exact_minutes};
-use std::sync::Arc;
+use crate::live::{FixedMemory as Memory, FixedReserve as Reserve};
 
 // The CPU callback owns its memory lease. Both callbacks must use the same
 // platform budget; no implicit serial lane or worker-local pool.
 type Cpu = Box<dyn Send>;
-pub(crate) type Memory = Box<dyn Fn() -> Option<Cpu> + Send + Sync>;
-pub(crate) type Reserve = Arc<dyn Fn(u64) -> Option<Memory> + Send + Sync>;
+
+pub(super) struct Startup<'a> {
+    pool: &'a PgPool,
+    market: &'a MarketDataClient,
+    reserve: Reserve,
+}
+
+impl<'a> Startup<'a> {
+    pub(super) fn new(pool: &'a PgPool, market: &'a MarketDataClient, reserve: Reserve) -> Self {
+        Self { pool, market, reserve }
+    }
+
+    pub(super) async fn cold_start<const B: bool>(&self, instrument: &CatalogInstrument,
+        params: &DirectionalTrianglesParams<B>, emit_from: i64, known_at: i64,
+    ) -> Result<Option<Controller<B>>, WorkerError> {
+        Controller::cold_start(self.pool, self.market, instrument, params, emit_from, known_at, &self.reserve).await
+    }
+}
 
 // Detector working set plus per-frame state (same allowance as triangle replay).
 // Keep growth pending. SQL bytes, codec payload/re-encode and page buffers are transient.
@@ -531,13 +547,6 @@ mod tests {
     use super::*;
     use setups_api::resources::ComputeBudget;
 
-    pub(super) fn platform(budget: &Arc<ComputeBudget>) -> Reserve {
-        let budget = budget.clone();
-        Arc::new(move |bytes| {
-            let lease = budget.try_reserve_memory(bytes)?;
-            Some(Box::new(move || lease.try_reserved_cpu().map(|grant| Box::new(grant) as Cpu)) as Memory)
-        })
-    }
     use setups_domain::RecommendationDirection::{Long, Short};
     use setups_indicators::Fixed;
 
@@ -704,9 +713,10 @@ mod tests {
             let other: DirectionalTrianglesParams<OTHER> = serde_json::from_value(params).unwrap();
             let capacity = retained(&own) * 4 + SCRATCH * 2;
             let budget = ComputeBudget::new(usize::MAX, 0, capacity);
-            let reserve = platform(&budget);
-            let start = || Controller::cold_start(pool, market, &item, &own, 0, 600, &reserve);
-            let mut peer = Controller::cold_start(pool, market, &item, &other, 0, 600, &reserve).await.unwrap().unwrap();
+            let startup = Startup::new(pool, market, budget.fixed_reserve());
+            assert!(budget.try_acquire(1, capacity, 0).is_some());
+            let start = || startup.cold_start(&item, &own, 0, 600);
+            let mut peer = startup.cold_start(&item, &other, 0, 600).await.unwrap().unwrap();
             let saved = async |id: &str| sqlx::query_as::<_, (i64,i64,Vec<u8>)>(
                 "select generation,next_open,checkpoint from triangle_fixed_checkpoints
                  where algorithm_id=$1 and instrument=$2")
@@ -824,7 +834,7 @@ mod tests {
             row.open = Some(row.close);
             rows.push(((70+i)*60, Some(row)));
         }
-        let reserve = platform(&ComputeBudget::new(1, 0, 1 << 30));
+        let reserve = ComputeBudget::new(1, 0, 1 << 30).fixed_reserve();
         let claim = async || ClaimedTriangles::claim(pool, &source, &params, 0, &reserve).await.unwrap();
         let head = claim().await.commit_page(&source, &rows[..84], &reserve).await.unwrap().unwrap();
         let before = head.run.checkpoint().unwrap();
@@ -944,9 +954,10 @@ mod tests {
                 "breakoutAtr":0.0,"minCompressionPct":20.0});
             let bull: DirectionalTrianglesParams<true> = serde_json::from_value(params.clone()).unwrap();
             let bear: DirectionalTrianglesParams<false> = serde_json::from_value(params).unwrap();
-            let reserve = platform(&ComputeBudget::new(1, 0, 1 << 30));
-            let start_long = || Controller::cold_start(&db.pool, &market, &item, &bull, 0, 216000, &reserve);
-            let start_short = || Controller::cold_start(&db.pool, &market, &item, &bear, 0, 216000, &reserve);
+            let reserve = ComputeBudget::new(1, 0, 1 << 30).fixed_reserve();
+            let startup = Startup::new(&db.pool, &market, reserve.clone());
+            let start_long = || startup.cold_start(&item, &bull, 0, 216000);
+            let start_short = || startup.cold_start(&item, &bear, 0, 216000);
             drop(start_long().await.unwrap().unwrap());
             drop(start_short().await.unwrap().unwrap());
             fault.send("unknown").unwrap();
@@ -1067,7 +1078,7 @@ mod tests {
         let bull: DirectionalTrianglesParams<true> = serde_json::from_value(params.clone()).unwrap();
         let bear: DirectionalTrianglesParams<false> = serde_json::from_value(params).unwrap();
         let rows: Vec<_> = (0..1600).map(|i| (i*60, minute(i%20, i >= 800))).collect();
-        let reserve = platform(&ComputeBudget::new(1, 0, 1 << 30));
+        let reserve = ComputeBudget::new(1, 0, 1 << 30).fixed_reserve();
         let mut long = Controller::start(pool, &source, &bull, 0, &reserve).await.unwrap();
         let mut short = Controller::start(pool, &source, &bear, 0, &reserve).await.unwrap();
         let wrong = Identity { snapshot: "other".into(), ..source.clone() };
@@ -1146,7 +1157,7 @@ mod tests {
         let bull: DirectionalTrianglesParams<true> = serde_json::from_value(params.clone()).unwrap();
         let bear: DirectionalTrianglesParams<false> = serde_json::from_value(params).unwrap();
         let rows: Vec<_> = (0..80).map(|i| (i*60, minute(i%20, i/20%2 == 1))).collect();
-        let reserve = platform(&ComputeBudget::new(1, 0, 1 << 30));
+        let reserve = ComputeBudget::new(1, 0, 1 << 30).fixed_reserve();
         let claim = || ClaimedTriangles::claim(&pool, &source, &bull, 660, &reserve);
         let old = claim().await.unwrap();
         let short = ClaimedTriangles::claim(&pool, &source, &bear, 660, &reserve).await.unwrap();
