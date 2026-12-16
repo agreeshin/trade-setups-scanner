@@ -3612,7 +3612,7 @@ mod evaluation_tests {
                 &input.snapshots,&input.catalog,&input.spec,[0;32],&mut std::io::sink(),
                 &setups_optimizer::FrozenInputCodecLimits { max_encoded_bytes: 8<<20, max_decoded_bytes: 8<<20, max_record_bytes:4096, max_records:10000 }).unwrap();
             let expected = digest(&input);
-            directional::persist(&pool,&job,input,&runtime,&budget,&cancel).await.unwrap();
+            directional::persist(&pool,&job,input,&runtime,&budget,&cancel,std::time::Duration::from_secs(5)).await.unwrap();
             if interrupt_search && via_owner {
                 sqlx::query("update continuous_frozen_chunks set checksum=repeat('0',64) where generation_id=$1")
                     .bind(job.generation_id).execute(&pool).await.unwrap();
@@ -3659,7 +3659,7 @@ mod evaluation_tests {
             let finish = async |j: &scheduler::ChainJob, now| crate::continuous::runtime::directional_search_result(
                 &pool,j,&runtime,&budget,&cancel,&shutdown,now,None).await;
             let outcome = async |j: &scheduler::ChainJob| crate::continuous::runtime::directional_outcome(
-                &pool,j,&runtime,&budget,&cancel).await;
+                &pool,j,&runtime,&budget,&cancel,&shutdown).await;
             let chain = async |j: &scheduler::ChainJob, now, cancel: &CancellationToken, shutdown: &CancellationToken|
                 crate::continuous::runtime::run_directional_chain(&pool,j,&runtime,&budget,cancel,shutdown,now,None).await;
             if integrated && !interrupt_search {
@@ -4112,7 +4112,7 @@ mod evaluation_tests {
             assert_eq!(identity(&resumed),identity(&job));
             assert_eq!(cursor(&resumed).await,saved);
             let replay = async |j: &scheduler::ChainJob| crate::continuous::runtime::replay_directional_winner(
-                &pool,j,&runtime,&budget,&cancel).await;
+                &pool,j,&runtime,&budget,&cancel,&shutdown).await;
             assert_eq!(replay(&resumed).await.err().unwrap().code,"search_result_missing");
             assert_eq!(cursor(&resumed).await,saved);
             let restored = Arc::new(restore(&resumed).await.unwrap());
@@ -4156,7 +4156,7 @@ mod evaluation_tests {
             assert_eq!(finish(&resumed,late).await.unwrap(),Completed(active.clone()));
             let best = active.best.as_ref().unwrap();
             let analyze = async |j: &scheduler::ChainJob| crate::continuous::runtime::directional_gate(
-                &pool,j,&runtime,&budget,&cancel,None).await;
+                &pool,j,&runtime,&budget,&cancel,&shutdown,None).await;
             assert_eq!(analyze(&resumed).await.err().unwrap().code,"replay_missing");
             assert!(!recovery::load(&pool,&resumed,&identity(&resumed)).await.unwrap().replay_committed);
             let output = replay(&resumed).await.unwrap();
@@ -4230,7 +4230,7 @@ mod evaluation_tests {
                     Ok(())
                 }) as crate::continuous::runtime::PersistenceFault
             };
-            let first = crate::continuous::runtime::directional_gate(&pool,&resumed,&runtime,&budget,&cancel,Some(fault)).await;
+            let first = crate::continuous::runtime::directional_gate(&pool,&resumed,&runtime,&budget,&cancel,&shutdown,Some(fault)).await;
             let attempts = Arc::try_unwrap(observed).unwrap().into_inner().unwrap();
             assert_eq!(attempts.len(),(losses+1).min(3));
             assert!(attempts.iter().all(|row| row == &attempts[0]));
@@ -4547,26 +4547,36 @@ mod evaluation_tests {
             let one = budget.compute_usage();
             assert_eq!(one.0,1);
             assert!(one.1>one.2 && one.2>=working+(32<<20));
-            // Never make a one-CPU host wait for a second CPU while the first grant is held.
-            let parallel = budget.try_acquire(1,working+(8<<20),0).is_some();
+            let parallel = budget.try_acquire(1,0,0).is_some();
             let finish = async |checkpoints:&mut tokio::sync::mpsc::Receiver<(u64,tokio::sync::oneshot::Sender<()>)>| {
                 let (seq,release) = checkpoints.recv().await.unwrap();
                 assert_eq!(seq,2);
                 release.send(()).unwrap();
             };
+            second.send(()).unwrap();
+            reads.recv().await.unwrap().send(()).unwrap();
             let mut held = Some(a);
             if !parallel {
+                // Both HTTP streams are free. The first worker still holds the sole CPU.
+                while !budget.admission_busy() || budget.compute_usage().2!=working {
+                    let failures = sqlx::query_as::<_,(String,String)>("select owner_id,error->>'code' from continuous_processes
+                        where owner_id in ('parallel-long','parallel-short') and error is not null").fetch_all(pool).await.unwrap();
+                    assert!(failures.is_empty(),"expected a CPU waiter, got {failures:?}");
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                assert_eq!(budget.compute_usage().0,1);
+                assert!(budget.compute_usage().1>one.1-one.2+working);
+                assert!(checkpoints.try_recv().is_err());
+                eprintln!("competing directional single CPU occupied with queued admission: {:?}",budget.compute_usage());
                 held.take().unwrap().send(()).unwrap();
                 finish(&mut checkpoints).await;
-                while sqlx::query_scalar::<_,i64>("select count(*) from continuous_generations where owner_id in ('parallel-long','parallel-short') and status='completed'")
-                    .fetch_one(pool).await.unwrap()==0 { tokio::time::sleep(Duration::from_millis(25)).await; }
             }
-            second.send(()).unwrap();
-            let b = advance(&mut reads,&mut checkpoints).await;
+            let (seq,b) = checkpoints.recv().await.unwrap();
+            assert_eq!(seq,1);
             let both = budget.compute_usage();
             let active = if parallel {2} else {1};
             assert_eq!(both.0,active);
-            assert_eq!(both.2,working*active as u64);
+            if parallel { assert_eq!(both.2,working*2); } else { assert!(both.2>=working); }
             assert!(both.1>both.2);
             let heads = sqlx::query_as::<_,(String,i64,i64,Vec<u8>)>("select g.owner_id,g.id,g.study_id,a.checkpoint
                 from continuous_generations g join continuous_runtime_artifacts a on a.generation_id=g.id

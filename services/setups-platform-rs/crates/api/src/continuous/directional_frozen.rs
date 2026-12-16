@@ -36,7 +36,7 @@ pub(in crate::continuous) async fn validate(pool: &PgPool, job: &ChainJob, confi
 
 pub(crate) async fn persist(
     pool: &PgPool, job: &ChainJob, input: Arc<DirectionalSnapshot>, config: &ContinuousRuntimeConfig,
-    budget: &Arc<ComputeBudget>, cancel: &CancellationToken,
+    budget: &Arc<ComputeBudget>, cancel: &CancellationToken, wait: std::time::Duration,
 ) -> Result<(), JobError> {
     let (spec, context) = validate(pool, job, config).await?;
     if input.binding != binding(job) || input.spec != spec || input.context.observation_cutoff != context.observation_cutoff
@@ -46,9 +46,8 @@ pub(crate) async fn persist(
     }
     let captured = input.snapshots.iter().map(|s| &s.captured_at).max().cloned()
         .ok_or_else(|| error("frozen_input_encode", "empty directional snapshot"))?;
-    // The input already owns memory: never wait for a second memory grant while holding it.
-    let _pipe = budget.try_acquire(1, PIPE_BYTES as u64, 0)
-        .ok_or_else(|| error("resource_limit", "no capacity for frozen encoder"))?;
+    // The acquisition owner cancels this I/O token on shutdown too.
+    let _pipe = crate::continuous::runtime::directional_lease(budget,1,PIPE_BYTES,cancel,cancel,wait).await?;
     let resident = input.snapshots.iter().map(ExactSnapshot::retained_bytes).sum::<usize>();
     let cap = resident.saturating_add(input.snapshots.len() * 4096).min(config.optimizer.max_snapshot_bytes);
     persist_stream(pool, job, cap, config.max_runtime_bytes, config.max_database_bytes,

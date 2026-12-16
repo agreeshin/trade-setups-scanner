@@ -73,6 +73,11 @@ impl ComputeBudget {
     }
 
     #[cfg(test)]
+    pub(crate) fn admission_busy(&self) -> bool {
+        self.admission.try_lock().is_err()
+    }
+
+    #[cfg(test)]
     pub(crate) fn compute_usage(&self) -> (usize,u64,u64) {
         let usage = self.usage.lock().unwrap();
         (usage.threads,usage.bytes,usage.pending)

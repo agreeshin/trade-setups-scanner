@@ -98,7 +98,48 @@ pub(crate) async fn directional_recommendation(
     pool: &PgPool, job: &ChainJob, config: &ContinuousRuntimeConfig,
     budget: &Arc<crate::resources::ComputeBudget>, cancel: &CancellationToken,
 ) -> Result<Option<setups_domain::AdaptiveRecommendationSnapshot>, JobError> {
-    Ok(read_directional_decision(pool, job, config, budget, cancel).await?.and_then(|d| d.recommendation))
+    Ok(read_directional_decision(pool, job, config, budget, cancel, cancel).await?.and_then(|d| d.recommendation))
+}
+
+// Match continuous post-processing's bounded admission. A resident snapshot can
+// prevent a working set from ever fitting, so never wait indefinitely for RAM.
+const DIRECTIONAL_WAIT: Duration = Duration::from_secs(30);
+
+pub(super) async fn directional_lease(
+    budget: &Arc<crate::resources::ComputeBudget>, threads: usize, bytes: usize,
+    cancel: &CancellationToken, shutdown: &CancellationToken, wait: Duration,
+) -> Result<crate::resources::ComputeLease, JobError> {
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Err(interrupted()),
+        _ = shutdown.cancelled() => Err(suspended()),
+        grant = budget.acquire_packet(threads, bytes as u64, 0) => Ok(grant),
+        _ = tokio::time::sleep(wait.min(DIRECTIONAL_WAIT)) =>
+            Err(JobError::new("resource_limit", "Directional CPU or memory unavailable within admission limit")),
+    }
+}
+
+#[tokio::test]
+async fn directional_admission_interrupts_and_bounds_wait() {
+    let budget = crate::resources::ComputeBudget::new(0,0,1024);
+    let busy = budget.try_acquire(usize::MAX,0,0).unwrap();
+    for stop in [false,true] {
+        let cancel = CancellationToken::new();
+        let shutdown = CancellationToken::new();
+        let request = directional_lease(&budget,1,1,&cancel,&shutdown,DIRECTIONAL_WAIT);
+        tokio::pin!(request);
+        assert!(futures::poll!(&mut request).is_pending());
+        assert!(budget.admission_busy());
+        if stop { shutdown.cancel(); } else { cancel.cancel(); }
+        let error = tokio::time::timeout(Duration::from_secs(1),request).await.unwrap().err().unwrap();
+        assert_eq!(error.code,if stop {"chain_suspended"} else {"chain_interrupted"});
+    }
+    drop(busy);
+    let token = CancellationToken::new();
+    let error = directional_lease(&budget,1,1025,&token,&token,Duration::from_millis(10)).await.err().unwrap();
+    assert_eq!(error.code,"resource_limit");
+    assert!(!budget.admission_busy());
+    budget.assert_compute_released();
 }
 
 /// Resume from the committed snapshot. Each stage releases its payload before the next grant.
@@ -119,8 +160,7 @@ pub(crate) async fn run_directional_chain(
     boundary()?;
     if winner {
         let (has_replay, has_gate) = {
-            let _grant = budget.try_acquire(1, config.optimizer.max_working_bytes as u64, 0)
-                .ok_or_else(|| JobError::new("resource_limit", "Directional state exceeds available budget"))?;
+            let _grant = directional_lease(budget,1,config.optimizer.max_working_bytes,cancel,shutdown,DIRECTIONAL_WAIT).await?;
             let id = super::frozen::identity(job);
             let state = Persistence::default().call("load", || recovery::load(pool, job, &id)).await?;
             (state.replay_committed, state.gate.is_some())
@@ -128,14 +168,14 @@ pub(crate) async fn run_directional_chain(
         boundary()?;
         if !has_gate {
             if !has_replay {
-                drop(replay_directional_winner(pool, job, config, budget, cancel).await?);
+                drop(replay_directional_winner(pool, job, config, budget, cancel, shutdown).await?);
                 boundary()?;
             }
-            drop(directional_gate(pool, job, config, budget, cancel, #[cfg(test)] None).await?);
+            drop(directional_gate(pool, job, config, budget, cancel, shutdown, #[cfg(test)] None).await?);
             boundary()?;
         }
     }
-    let outcome = directional_outcome(pool, job, config, budget, cancel).await?;
+    let outcome = directional_outcome(pool, job, config, budget, cancel, shutdown).await?;
     boundary()?;
     Ok(outcome)
 }
@@ -144,9 +184,9 @@ pub(crate) async fn run_directional_chain(
 #[allow(dead_code)]
 pub(crate) async fn directional_outcome(
     pool: &PgPool, job: &ChainJob, config: &ContinuousRuntimeConfig,
-    budget: &Arc<crate::resources::ComputeBudget>, cancel: &CancellationToken,
+    budget: &Arc<crate::resources::ComputeBudget>, cancel: &CancellationToken, shutdown: &CancellationToken,
 ) -> Result<recovery::Gate, JobError> {
-    let Some(decision) = read_directional_decision(pool, job, config, budget, cancel).await? else {
+    let Some(decision) = read_directional_decision(pool, job, config, budget, cancel, shutdown).await? else {
         return Ok(recovery::Gate {
             result: json!({"best":null,"reason":"no_winner"}), accepted: false, mean: None, selected: None,
         });
@@ -223,10 +263,16 @@ async fn finalize_directional(
     let (spec, context) = super::directional_study_request(job, &config.optimizer)
         .map_err(|e| JobError::new("invalid_persisted_spec", e))?;
     let persistence = Persistence::default();
-    let reserve = || budget.try_acquire(1, config.optimizer.max_working_bytes as u64, 0)
-        .ok_or_else(|| JobError::new("resource_limit", "Directional finalization exceeds available budget"));
+    let shutdown = match expected { DirectionalExit::Run { shutdown, .. } => shutdown, _ => cancel };
+    let reserve = |wait| directional_lease(budget,1,config.optimizer.max_working_bytes,cancel,shutdown,wait);
     {
-        let _grant = reserve()?;
+        #[cfg(not(test))]
+        let now = chrono::Utc::now();
+        #[cfg(test)]
+        let now = match expected { DirectionalExit::Run { now, .. } => now, _ => chrono::Utc::now() };
+        // An expired search may still need to restore a winner and finish replay.
+        let wait = job.research_deadline.and_then(|end| (end-now).to_std().ok()).unwrap_or(DIRECTIONAL_WAIT);
+        let _grant = reserve(wait).await?;
         if let Some((value,saved,accepted)) = persistence.call("completed", || recovery::completed_directional(pool,job)).await? {
             let result = decode_directional_result(value.clone(), &spec)?;
             if json!(result) != value { return Err(invalid_gate()); }
@@ -250,7 +296,7 @@ async fn finalize_directional(
     let gate = match expected {
         DirectionalExit::Run { shutdown, #[cfg(test)] now } =>
             run_directional_chain(pool,job,config,budget,cancel,shutdown,#[cfg(test)] now,#[cfg(test)] None).await?,
-        _ => directional_outcome(pool,job,config,budget,cancel).await?,
+        _ => directional_outcome(pool,job,config,budget,cancel,shutdown).await?,
     };
     match expected {
         DirectionalExit::NoWinner if gate.accepted || gate.mean.is_some() || gate.selected.is_some() || gate.result != json!({"best":null,"reason":"no_winner"}) =>
@@ -261,7 +307,7 @@ async fn finalize_directional(
             return Err(JobError::new("directional_not_accepted", "Expected an accepted winner")),
         _ => (),
     }
-    let _grant = reserve()?;
+    let _grant = reserve(DIRECTIONAL_WAIT).await?;
     if let DirectionalExit::Run { shutdown, .. } = expected { check_shutdown(shutdown)?; }
     if cancel.is_cancelled() || !persistence.call("finalize", || db::finalize(pool,job,&gate.result,gate.accepted,gate.mean,gate.selected.as_ref())).await? {
         return Err(interrupted());
@@ -272,13 +318,12 @@ async fn finalize_directional(
 /// Read only: a missing decision must not trigger the analytics path.
 async fn read_directional_decision(
     pool: &PgPool, job: &ChainJob, config: &ContinuousRuntimeConfig,
-    budget: &Arc<crate::resources::ComputeBudget>, cancel: &CancellationToken,
+    budget: &Arc<crate::resources::ComputeBudget>, cancel: &CancellationToken, shutdown: &CancellationToken,
 ) -> Result<Option<DirectionalDecision>, JobError> {
     if cancel.is_cancelled() { return Err(interrupted()); }
     let (spec, context) = super::frozen::directional::validate(pool, job, config).await?;
     let id = super::frozen::identity(job);
-    let _grant = budget.try_acquire(1, config.optimizer.max_working_bytes as u64, 0)
-        .ok_or_else(|| JobError::new("resource_limit", "Directional recommendation exceeds available budget"))?;
+    let _grant = directional_lease(budget,1,config.optimizer.max_working_bytes,cancel,shutdown,DIRECTIONAL_WAIT).await?;
     let state = Persistence::default().call("load", || recovery::load(pool, job, &id)).await?;
     if cancel.is_cancelled() { return Err(interrupted()); }
     let value = state.search_result.ok_or_else(|| JobError::new("search_result_missing", "Directional search not completed"))?;
@@ -309,7 +354,7 @@ async fn read_directional_decision(
 #[allow(dead_code)]
 pub(crate) async fn directional_gate(
     pool: &PgPool, job: &ChainJob, config: &ContinuousRuntimeConfig,
-    budget: &Arc<crate::resources::ComputeBudget>, cancel: &CancellationToken,
+    budget: &Arc<crate::resources::ComputeBudget>, cancel: &CancellationToken, shutdown: &CancellationToken,
     #[cfg(test)] after_success: Option<PersistenceFault>,
 ) -> Result<recovery::Gate, JobError> {
     if cancel.is_cancelled() { return Err(interrupted()); }
@@ -320,9 +365,7 @@ pub(crate) async fn directional_gate(
         after_success,
         ..Default::default()
     };
-    let reserve = || budget.try_acquire(1, config.optimizer.max_working_bytes as u64, 0)
-        .ok_or_else(|| JobError::new("resource_limit", "Directional gate exceeds available budget"));
-    let grant = reserve()?;
+    let grant = directional_lease(budget,1,config.optimizer.max_working_bytes,cancel,shutdown,DIRECTIONAL_WAIT).await?;
     let state = persistence.call("load", || recovery::load(pool, job, &id)).await?;
     drop(state.checkpoint);
     if !state.replay_committed || !state.snapshot_committed {
@@ -335,7 +378,7 @@ pub(crate) async fn directional_gate(
         return Ok(gate);
     }
     drop(grant);
-    let (captured, selected, accepted, _grant) = analyze_directional_replay(pool, job, config, budget, cancel, &spec, &best).await?;
+    let (captured, selected, accepted, _grant) = analyze_directional_replay(pool, job, config, budget, cancel, shutdown, &spec, &best).await?;
     let analysis = captured.evaluation;
     let minutes = post_chain_minutes(Some(&selected), captured.selected_minutes)?;
     let derived = post_chain_expectancy(job, &spec, &best, &analysis, Some(&selected), captured.selected_daily)?;
@@ -353,7 +396,7 @@ pub(crate) async fn directional_gate(
 
 async fn analyze_directional_replay(
     pool: &PgPool, job: &ChainJob, config: &ContinuousRuntimeConfig,
-    budget: &Arc<crate::resources::ComputeBudget>, cancel: &CancellationToken,
+    budget: &Arc<crate::resources::ComputeBudget>, cancel: &CancellationToken, shutdown: &CancellationToken,
     spec: &StudyRequest, winner: &core::StudyBest,
 ) -> Result<(core::CapturedContinuousAnalysis, core::RobustCell, bool, crate::resources::ComputeLease), JobError> {
     use snapshot::exact::ExactSnapshot;
@@ -369,8 +412,7 @@ async fn analyze_directional_replay(
     // Load the snapshot before taking the working grant; never wait for memory holding both.
     let input = super::frozen::directional::load(pool, job, config, budget, cancel).await?;
     let limits = config.optimizer.study_limits();
-    let grant = budget.try_acquire(1, limits.max_working_bytes as u64, 0)
-        .ok_or_else(|| JobError::new("resource_limit", "Directional analytics exceeds available budget"))?;
+    let grant = directional_lease(budget,1,limits.max_working_bytes,cancel,shutdown,DIRECTIONAL_WAIT).await?;
     let raw = load_directional_replay(pool, job, spec, input.context, &best, &limits, &persistence).await?;
     let (output, _) = blocking(cancel, None, move |token| {
         Ok(core::analyze_directional_replay(&input.spec, input.context, &best, &raw, minimum_mean_r,
@@ -413,12 +455,12 @@ async fn load_directional_replay(
 #[allow(dead_code)]
 pub(crate) async fn replay_directional_winner(
     pool: &PgPool, job: &ChainJob, config: &ContinuousRuntimeConfig,
-    budget: &Arc<crate::resources::ComputeBudget>, cancel: &CancellationToken,
+    budget: &Arc<crate::resources::ComputeBudget>, cancel: &CancellationToken, shutdown: &CancellationToken,
 ) -> Result<DirectionalReplay, JobError> {
     use snapshot::exact::ExactSnapshot;
     if cancel.is_cancelled() { return Err(interrupted()); }
     let (spec, context) = super::frozen::directional::validate(pool, job, config).await?;
-    let result = read_directional_result(pool, job, &spec, config, budget).await?
+    let result = read_directional_result(pool, job, &spec, config, budget, cancel, shutdown).await?
         .ok_or_else(|| JobError::new("search_result_missing", "Directional search not completed"))?;
     let best = result.best.ok_or_else(|| JobError::new("winner_missing", "No directional winner"))?;
     let limits = config.optimizer.study_limits();
@@ -427,16 +469,14 @@ pub(crate) async fn replay_directional_winner(
     let committed = async || persistence.call("replay_head", || db::directional_replay_committed(pool,job,&params)).await;
     let corrupt = || JobError::new("invalid_persisted_replay", "Directional replay differs from saved winner or scope");
     if committed().await? {
-        let grant = budget.try_acquire(1, limits.max_working_bytes as u64, 0)
-            .ok_or_else(|| JobError::new("resource_limit", "Directional replay restore exceeds available budget"))?;
+        let grant = directional_lease(budget,1,limits.max_working_bytes,cancel,shutdown,DIRECTIONAL_WAIT).await?;
         let raw = load_directional_replay(pool,job,&spec,context,&best,&limits,&persistence).await?;
         if cancel.is_cancelled() { return Err(interrupted()); }
         let evaluation = core::CandidateEvaluation { summary: best.support, matrix: best.matrix };
         return Ok(DirectionalReplay { raw, evaluation, _memory: grant });
     }
     let input = super::frozen::directional::load(pool, job, config, budget, cancel).await?;
-    let grant = budget.try_acquire(1, limits.max_working_bytes as u64, 0)
-        .ok_or_else(|| JobError::new("resource_limit", "Directional replay exceeds available budget"))?;
+    let grant = directional_lease(budget,1,limits.max_working_bytes,cancel,shutdown,DIRECTIONAL_WAIT).await?;
     let ((output,best), _) = blocking(cancel, None, move |token| {
         Ok((core::replay_directional_winner(&input.spec, input.context, &best,
             ExactSnapshot::catalog_rows(&input.catalog), ExactSnapshot::prefixes(&input.snapshots),
@@ -480,7 +520,7 @@ pub(crate) async fn directional_search_result(
     if cancel.is_cancelled() { return Err(interrupted()); }
     let (spec, _) = directional::validate(pool, job, config).await?;
     let persistence = Persistence::default();
-    let read = async || read_directional_result(pool, job, &spec, config, budget).await;
+    let read = async || read_directional_result(pool, job, &spec, config, budget, cancel, shutdown).await;
     if let Some(result) = read().await? { return Ok(Completed(result)); }
     let input = directional::load(pool, job, config, budget, cancel).await?;
     let exit = search_directional_snapshot(pool, job, Arc::new(input), config, budget, cancel, shutdown,
@@ -498,13 +538,12 @@ pub(crate) async fn directional_search_result(
 
 async fn read_directional_result(
     pool: &PgPool, job: &ChainJob, spec: &StudyRequest, config: &ContinuousRuntimeConfig,
-    budget: &Arc<crate::resources::ComputeBudget>,
+    budget: &Arc<crate::resources::ComputeBudget>, cancel: &CancellationToken, shutdown: &CancellationToken,
 ) -> Result<Option<core::StudyOutcome>, JobError> {
         let id = super::frozen::identity(job);
         let persistence = Persistence::default();
         // Release this grant before loading the exact input or scheduling CPU work.
-        let _grant = budget.try_acquire(1, config.optimizer.max_working_bytes as u64, 0)
-            .ok_or_else(|| JobError::new("resource_limit", "Directional result exceeds available budget"))?;
+        let _grant = directional_lease(budget,1,config.optimizer.max_working_bytes,cancel,shutdown,DIRECTIONAL_WAIT).await?;
         let state = persistence.call("load", || recovery::load(pool, job, &id)).await?;
         if !state.snapshot_committed || (state.replay_committed && state.search_result.is_none()) || (state.gate.is_some() && !state.replay_committed) {
             return Err(JobError::new("invalid_search_stage", "Expected frozen directional search"));
@@ -556,8 +595,8 @@ pub(crate) async fn search_directional_snapshot(
     };
     if cancel.is_cancelled() { return Err(interrupted()); }
     let limits = config.optimizer.study_limits();
-    let grant = budget.try_acquire(limits.cpu_threads.min(limits.batch_size), limits.max_working_bytes as u64, 0)
-        .ok_or_else(|| JobError::new("resource_limit", "Directional search exceeds available compute budget"))?;
+    let grant = directional_lease(budget,limits.cpu_threads.min(limits.batch_size),limits.max_working_bytes,
+        cancel,shutdown,deadline.saturating_duration_since(Instant::now())).await?;
     let identity = super::frozen::identity(job);
     let state = recovery::load(pool, job, &identity).await.map_err(persistence_error)?;
     if !state.snapshot_committed || state.search_result.is_some() || state.replay_committed || state.gate.is_some() {
@@ -1164,6 +1203,7 @@ async fn ensure_directional_input(pool:&PgPool,job:&ChainJob,url:&str,key:&str,c
     if remaining.is_zero() { return Err(timeout()); }
     let budget = crate::resources::ComputeBudget::process();
     let io = cancel.child_token();
+    let deadline = Instant::now()+remaining;
     let input = tokio::select! {
         biased;
         _ = cancel.cancelled() => return Err(interrupted()),
@@ -1171,7 +1211,7 @@ async fn ensure_directional_input(pool:&PgPool,job:&ChainJob,url:&str,key:&str,c
         _ = tokio::time::sleep(remaining) => return Err(timeout()),
         result = acquire_directional_snapshot(job,config,url,key,budget,&io) => result?,
     };
-    let save = super::frozen::directional::persist(pool,job,Arc::new(input),config,budget,&io);
+    let save = super::frozen::directional::persist(pool,job,Arc::new(input),config,budget,&io,deadline.saturating_duration_since(Instant::now()));
     tokio::pin!(save);
     let result = tokio::select! {
         result = &mut save => result,
