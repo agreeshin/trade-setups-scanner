@@ -86,6 +86,52 @@ pub(crate) struct Controller<const B: bool> {
 }
 
 impl<const B: bool> Controller<B> {
+    pub(crate) async fn cold_start(
+        pool: &PgPool, market: &MarketDataClient, instrument: &CatalogInstrument,
+        params: &DirectionalTrianglesParams<B>, emit_from: i64, known_at: i64,
+    ) -> Result<Option<Self>, WorkerError> {
+        let id = DirectionalTrianglesParams::<B>::IDENTITY;
+        let key = format!("{}:{}", instrument.category, instrument.symbol);
+        let saved: Option<(i64, i64, Vec<u8>)> = sqlx::query_as(
+            "select generation,next_open,checkpoint from triangle_fixed_checkpoints
+             where algorithm_id=$1 and algorithm_version=$2 and venue=$3 and instrument=$4")
+            .bind(id.algorithm_id).bind(id.version).bind(&instrument.exchange).bind(&key)
+            .fetch_optional(pool).await?;
+        let Some((generation, next, bytes)) = saved else {
+            let Some(source) = VerifiedHistory::capture(market, instrument, known_at).await? else { return Ok(None) };
+            let head = ClaimedTriangles::claim_inner(pool, &source, params, emit_from, true).await?;
+            return Ok(Some(Self { pool: pool.clone(), source, params: params.clone(), emit_from, head: Some(head) }));
+        };
+        // Only origin and snapshot are hints. Rebuild the remaining identity
+        // independently, then validate the entire FTv1 before claiming ownership.
+        let hint = checkpoint_identity(&bytes)?;
+        let expected = Identity { venue: instrument.exchange.clone(), instrument: key,
+            source: "closed".into(), timeframe: Timeframe::MINUTE, canonical_start: hint.canonical_start,
+            snapshot: hint.snapshot };
+        let mut source = expected.clone();
+        if next > source.canonical_start {
+            let (base, _) = source.snapshot.rsplit_once('/').ok_or_else(|| super::detector(Error::InvalidCheckpoint))?;
+            source.snapshot.truncate(base.len());
+        }
+        let run = FixedTriangles::restore(&expected, params, next, emit_from, &bytes).map_err(super::detector)?;
+        let history = VerifiedHistory { source: &source, instrument };
+        let previous = history.token(&run.source)?;
+        if known_at < MINUTE_SECONDS || next > known_at { return Err(super::invalid("triangle cursor beyond knowledge")); }
+        history.verify(market, previous, next, known_at - known_at % MINUTE_SECONDS).await?;
+        let frames = params.indicator.params().timeframes.len();
+        let settings = serde_json::to_value(params).map_err(|e| WorkerError::Json(e.to_string()))?;
+        // No DB lock across HTTP. A concurrent claim or page invalidates the proof.
+        let generation = sqlx::query_scalar::<_, i64>(
+            "update triangle_fixed_checkpoints set generation=generation+1
+             where algorithm_id=$1 and algorithm_version=$2 and venue=$3 and instrument=$4
+             and generation=$5 and next_open=$6 and checkpoint=$7 returning generation")
+            .bind(id.algorithm_id).bind(id.version).bind(&source.venue).bind(&source.instrument)
+            .bind(generation).bind(next).bind(bytes).fetch_optional(pool).await?
+            .ok_or_else(|| super::invalid("triangle checkpoint changed during cold claim"))?;
+        let head = ClaimedTriangles { run, generation, pool: pool.clone(), params: settings, frames };
+        Ok(Some(Self { pool: pool.clone(), source, params: params.clone(), emit_from, head: Some(head) }))
+    }
+
     pub(crate) async fn start(
         pool: &PgPool, source: &Identity, params: &DirectionalTrianglesParams<B>, emit_from: i64,
     ) -> Result<Self, WorkerError> {
@@ -196,11 +242,29 @@ pub(crate) struct ClaimedTriangles<const B: bool> {
     frames: usize,
 }
 
+fn checkpoint_identity(bytes: &[u8]) -> Result<Identity, WorkerError> {
+    #[derive(serde::Deserialize)]
+    struct Envelope { payload: String }
+    #[derive(serde::Deserialize)]
+    struct Payload { state: (Identity, serde::de::IgnoredAny, serde::de::IgnoredAny, serde::de::IgnoredAny, serde::de::IgnoredAny) }
+    let invalid = || super::detector(Error::InvalidCheckpoint);
+    if bytes.len() <= TRAILER || bytes.len() > MAX_BYTES { return Err(invalid()); }
+    let envelope: Envelope = serde_json::from_slice(&bytes[..bytes.len()-TRAILER]).map_err(|_| invalid())?;
+    let saved: Payload = serde_json::from_str(&envelope.payload).map_err(|_| invalid())?;
+    Ok(saved.state.0)
+}
+
 impl<const B: bool> ClaimedTriangles<B> {
     /// Take ownership only after validating the existing FTv1. A failed restore
     /// rolls back the fence change and never replaces an incompatible checkpoint.
     pub(crate) async fn claim(
         pool: &PgPool, source: &Identity, params: &DirectionalTrianglesParams<B>, emit_from: i64,
+    ) -> Result<Self, WorkerError> {
+        Self::claim_inner(pool, source, params, emit_from, false).await
+    }
+
+    async fn claim_inner(
+        pool: &PgPool, source: &Identity, params: &DirectionalTrianglesParams<B>, emit_from: i64, insert_only: bool,
     ) -> Result<Self, WorkerError> {
         let id = DirectionalTrianglesParams::<B>::IDENTITY;
         // Same source key as chart indicators: venue = exchange, instrument = category:symbol.
@@ -216,24 +280,18 @@ impl<const B: bool> ClaimedTriangles<B> {
              (algorithm_id,algorithm_version,venue,instrument,generation,next_open,checkpoint)
              values ($1,$2,$3,$4,1,$5,$6)
              on conflict (algorithm_id,algorithm_version,venue,instrument)
-             do update set generation=c.generation+1 returning generation,next_open,checkpoint")
+             do update set generation=c.generation+1 where not $7 returning generation,next_open,checkpoint")
             .bind(id.algorithm_id).bind(id.version).bind(&source.venue).bind(&source.instrument)
-            .bind(source.canonical_start).bind(initial).fetch_one(&mut *tx).await?;
+            .bind(source.canonical_start).bind(initial).bind(insert_only).fetch_one(&mut *tx).await?;
         let mut expected = source.clone();
         if source.snapshot.starts_with("ft:") && next > source.canonical_start {
             // Read only the revision hint; full FTv1 and detector validation below
             // must authenticate the bytes against the caller's original identity.
-            #[derive(serde::Deserialize)]
-            struct Envelope { payload: String }
-            #[derive(serde::Deserialize)]
-            struct Payload { state: (Identity, serde::de::IgnoredAny, serde::de::IgnoredAny, serde::de::IgnoredAny, serde::de::IgnoredAny) }
             let invalid = || super::detector(Error::InvalidCheckpoint);
-            let inner = bytes.get(..bytes.len().saturating_sub(TRAILER)).ok_or_else(invalid)?;
-            let envelope: Envelope = serde_json::from_slice(inner).map_err(|_| invalid())?;
-            let saved: Payload = serde_json::from_str(&envelope.payload).map_err(|_| invalid())?;
-            let (base, revision) = saved.state.0.snapshot.rsplit_once('/').ok_or_else(invalid)?;
+            let saved = checkpoint_identity(&bytes)?;
+            let (base, revision) = saved.snapshot.rsplit_once('/').ok_or_else(invalid)?;
             if base != source.snapshot || revision.parse::<i64>().is_err() { return Err(invalid()); }
-            expected.snapshot = saved.state.0.snapshot;
+            expected.snapshot = saved.snapshot;
         }
         let run = FixedTriangles::restore(&expected, params, next, emit_from, &bytes)
             .map_err(super::detector)?;
@@ -592,6 +650,8 @@ mod tests {
         let (received, available) = tokio::sync::watch::channel(false);
         let appended = available.clone();
         let (fault, guard_fault) = tokio::sync::watch::channel("valid");
+        let captures = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let observed = captures.clone();
         let requests = reads.clone();
         let data = Arc::new(rows.clone());
         let app = Router::new().route("/v1/candles", get(move |Query(q): Query<HashMap<String,i64>>| {
@@ -630,6 +690,9 @@ mod tests {
         })).route("/v1/candles/tail-batch", axum::routing::post(move |Json(body): Json<serde_json::Value>| {
             let revision = if *appended.borrow() { 2 } else { 1 };
             let failure = *guard_fault.borrow();
+            if body["readGuards"][0]["previous"].is_null() {
+                observed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
             async move {
                 let guard = &body["readGuards"][0];
                 assert_eq!(guard["instrumentId"], 42);
@@ -657,17 +720,27 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let market = MarketDataClient::new(format!("http://{}", listener.local_addr().unwrap()), "fixture");
         let verify = async {
-            let source = VerifiedHistory::capture(&market, &item, 719).await.unwrap().unwrap();
-            assert_eq!(source.snapshot, "ft:42:fixture:1");
             let params = serde_json::json!({"signalMode":"recognition","timeframes":["1m"],
                 "atrPeriod":2,"leftBars":1,"rightBars":1,"minHeightAtr":1.0,"minWaveAtr":0.2,
                 "breakoutAtr":0.0,"minCompressionPct":20.0});
             let bull: DirectionalTrianglesParams<true> = serde_json::from_value(params.clone()).unwrap();
             let bear: DirectionalTrianglesParams<false> = serde_json::from_value(params).unwrap();
-            let mut long = Controller::start(&db.pool, &source, &bull, 0).await.unwrap();
+            let start_long = || Controller::cold_start(&db.pool, &market, &item, &bull, 0, 216000);
+            let start_short = || Controller::cold_start(&db.pool, &market, &item, &bear, 0, 216000);
+            drop(start_long().await.unwrap().unwrap());
+            drop(start_short().await.unwrap().unwrap());
+            fault.send("unknown").unwrap();
+            assert!(start_long().await.is_err());
+            assert!(start_short().await.is_err());
+            fault.send("valid").unwrap();
+            let mut long = start_long().await.unwrap().unwrap();
+            assert_eq!(long.source.snapshot, "ft:42:fixture:1");
+            assert_eq!(long.next_open_at().await.unwrap(), 0);
+            assert!(Controller::cold_start(&db.pool, &market, &item, &bull, 60, 216000).await.is_err());
             let wrong = CatalogInstrument { symbol: "DEF".into(), ..item.clone() };
             assert!(long.advance_history(&market, &wrong, 719).await.is_err());
             let wrong_id = CatalogInstrument { id:43, ..item.clone() };
+            assert!(Controller::cold_start(&db.pool, &market, &wrong_id, &bull, 0, 216000).await.is_err());
             assert!(long.advance_history(&market, &wrong_id, 719).await.is_err());
             assert_eq!(long.advance_history(&market, &item, 59).await.unwrap(), Some(0));
             assert!(reads.lock().unwrap().is_empty());
@@ -680,20 +753,24 @@ mod tests {
             let count = async || sqlx::query_scalar::<_,i64>("select count(*) from live_setups").fetch_one(&db.pool).await.unwrap();
             assert_eq!(count().await, 0);
             assert_eq!(long.advance_history(&market, &item, 720).await.unwrap(), Some(660));
+            let mut short = start_short().await.unwrap().unwrap();
+            assert_eq!(short.advance_history(&market, &item, 720).await.unwrap(), Some(660));
+            drop(short);
             received.send(true).unwrap();
             let before = long.head.as_ref().unwrap().run.checkpoint().unwrap();
             for case in ["unknown", "during"] {
                 fault.send(case).unwrap();
                 assert!(long.advance_history(&market, &item, 720).await.is_err());
                 assert_eq!(count().await, 0);
-                long = Controller::start(&db.pool, &source, &bull, 0).await.unwrap();
+                fault.send("valid").unwrap();
+                long = start_long().await.unwrap().unwrap();
                 assert_eq!(long.head.as_ref().unwrap().run.checkpoint().unwrap(), before);
             }
             fault.send("valid").unwrap();
             assert_eq!(long.advance_history(&market, &item, 720).await.unwrap(), Some(720));
             assert_eq!(count().await, 1);
-            assert_eq!(&reads.lock().unwrap()[4..], &[(0,660),(240,660),(660,720),(660,720),(660,720)]);
-            long = Controller::start(&db.pool, &source, &bull, 0).await.unwrap();
+            assert_eq!(&reads.lock().unwrap()[4..], &[(0,660),(240,660),(660,720),(0,720),(660,720),(660,720)]);
+            long = start_long().await.unwrap().unwrap();
             assert_eq!(long.head.as_ref().unwrap().run.source.snapshot, "ft:42:fixture:1/2");
             async fn finish<const B: bool>(lane: &mut Controller<B>, market: &MarketDataClient, item: &CatalogInstrument,
                 reads: &Mutex<Vec<(i64,i64)>>) {
@@ -710,17 +787,34 @@ mod tests {
                 assert_eq!(lane.advance_history(market, item, 216000).await.unwrap(), Some(215880));
             }
             finish(&mut long, &market, &item, &reads).await;
-            let mut short = Controller::start(&db.pool, &source, &bear, 0).await.unwrap();
+            let mut short = start_short().await.unwrap().unwrap();
+            assert_eq!(short.next_open_at().await.unwrap(), 660);
+            assert_eq!(short.advance_history(&market, &item, 720).await.unwrap(), Some(720));
+            short = start_short().await.unwrap().unwrap();
+            assert_eq!(short.head.as_ref().unwrap().run.source.snapshot, "ft:42:fixture:1/2");
             finish(&mut short, &market, &item, &reads).await;
             fault.send("repair").unwrap();
-            let fresh = VerifiedHistory::capture(&market, &item, 216000).await.unwrap().unwrap();
+            let fresh = Identity { snapshot: "ft:42:fixture:3".into(), ..long.source.clone() };
             assert!(Controller::start(&db.pool, &fresh, &bull, 0).await.is_err());
             let n = reads.lock().unwrap().len();
             for _ in 0..2 {
                 assert!(long.advance_history(&market, &item, 216060).await.is_err());
-                long = Controller::start(&db.pool, &source, &bull, 0).await.unwrap();
+                assert!(start_long().await.is_err());
+                assert!(start_short().await.is_err());
                 assert_eq!(long.next_open_at().await.unwrap(), 215880);
             }
+            fault.send("valid").unwrap();
+            let saved = async || sqlx::query_as::<_, (i64,i64,Vec<u8>)>(
+                "select generation,next_open,checkpoint from triangle_fixed_checkpoints where algorithm_id='triangles_bullish'")
+                .fetch_one(&db.pool).await.unwrap();
+            let (generation, next, mut bytes) = saved().await;
+            assert_eq!(generation, long.head.as_ref().unwrap().generation);
+            *bytes.last_mut().unwrap() ^= 1;
+            sqlx::query("update triangle_fixed_checkpoints set checkpoint=$1 where algorithm_id='triangles_bullish'")
+                .bind(&bytes).execute(&db.pool).await.unwrap();
+            assert!(start_long().await.is_err());
+            assert_eq!(saved().await, (generation, next, bytes));
+            assert_eq!(captures.load(std::sync::atomic::Ordering::SeqCst), 2);
             assert_eq!(reads.lock().unwrap().len(), n);
             eprintln!("history windows: {:?}", reads.lock().unwrap());
             for (mut detector, id) in [(TriangleDetector::new_directional(bull, 0).unwrap(), "triangles_bullish"),
