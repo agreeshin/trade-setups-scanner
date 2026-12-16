@@ -102,7 +102,8 @@ impl<'a> Startup<'a> {
         }
         let params = <DirectionalTrianglesParams<B> as serde::Deserialize>::deserialize(input.params)?;
         // A pass never retains a head across attempts, including uncertain commits.
-        let Some(mut lane) = self.cold_start(instrument, &params, input.emit_from, known_at).await? else {
+        let Some(mut lane) = Controller::cold_claim(self.pool, self.market, instrument, &params,
+            input.emit_from, known_at, &self.reserve, guard_settings).await? else {
             return Ok(PageOutcome::Waiting);
         };
         let from = lane.next_open_at().await?;
@@ -208,10 +209,33 @@ pub(crate) struct Controller<const B: bool> {
     _resident: Memory,
 }
 
+// Lock only after HTTP. The caller holds this row through the claim or page commit.
+async fn lock_settings<const B: bool>(tx: &mut Transaction<'_, Postgres>, expected: &DirectionalTrianglesParams<B>)
+    -> Result<(), WorkerError> {
+    let id = DirectionalTrianglesParams::<B>::IDENTITY;
+    let stored = sqlx::query_scalar::<_, serde_json::Value>(
+        "select value from settings where key=$1 for share")
+        .bind(format!("algorithm:{}", id.algorithm_id)).fetch_optional(&mut **tx).await?;
+    let current = stored.as_ref().filter(|v| v["enabled"].as_bool() == Some(true))
+        .and_then(|v| v.get("params")).filter(|p| p.is_object())
+        .map(<DirectionalTrianglesParams<B> as serde::Deserialize>::deserialize).transpose()?;
+    if current.as_ref() != Some(expected) {
+        return Err(super::invalid("fixed triangle settings changed during page"));
+    }
+    Ok(())
+}
+
 impl<const B: bool> Controller<B> {
     pub(crate) async fn cold_start(
         pool: &PgPool, market: &MarketDataClient, instrument: &CatalogInstrument,
         params: &DirectionalTrianglesParams<B>, emit_from: i64, known_at: i64, reserve: &Reserve,
+    ) -> Result<Option<Self>, WorkerError> {
+        Self::cold_claim(pool, market, instrument, params, emit_from, known_at, reserve, false).await
+    }
+
+    async fn cold_claim(
+        pool: &PgPool, market: &MarketDataClient, instrument: &CatalogInstrument,
+        params: &DirectionalTrianglesParams<B>, emit_from: i64, known_at: i64, reserve: &Reserve, guard_settings: bool,
     ) -> Result<Option<Self>, WorkerError> {
         let resident = memory(reserve, retained(params))?;
         let scratch = memory(reserve, SCRATCH)?;
@@ -225,7 +249,7 @@ impl<const B: bool> Controller<B> {
             .fetch_optional(pool).await?;
         let Some((generation, next, bytes)) = saved else {
             let Some(source) = VerifiedHistory::capture(market, instrument, known_at).await? else { return Ok(None) };
-            let head = ClaimedTriangles::claim_inner(pool, &source, params, emit_from, true, &scratch).await?;
+            let head = ClaimedTriangles::claim_inner(pool, &source, params, emit_from, true, &scratch, guard_settings).await?;
             return Ok(Some(Self { pool: pool.clone(), source, params: params.clone(), emit_from, head: Some(head),
                 reserve: reserve.clone(), _resident: resident }));
         };
@@ -250,13 +274,16 @@ impl<const B: bool> Controller<B> {
         drop(grant);
         history.verify(market, previous, next, known_at - known_at % MINUTE_SECONDS).await?;
         // No DB lock across HTTP. A concurrent claim or page invalidates the proof.
+        let mut tx = pool.begin().await?;
+        if guard_settings { lock_settings(&mut tx, params).await?; }
         let generation = sqlx::query_scalar::<_, i64>(
             "update triangle_fixed_checkpoints set generation=generation+1
              where algorithm_id=$1 and algorithm_version=$2 and venue=$3 and instrument=$4
              and generation=$5 and next_open=$6 and checkpoint=$7 returning generation")
             .bind(id.algorithm_id).bind(id.version).bind(&source.venue).bind(&source.instrument)
-            .bind(generation).bind(next).bind(bytes).fetch_optional(pool).await?
+            .bind(generation).bind(next).bind(bytes).fetch_optional(&mut *tx).await?
             .ok_or_else(|| super::invalid("triangle checkpoint changed during cold claim"))?;
+        tx.commit().await?;
         let head = ClaimedTriangles { run, generation, pool: pool.clone(), params: settings, frames };
         Ok(Some(Self { pool: pool.clone(), source, params: params.clone(), emit_from, head: Some(head),
             reserve: reserve.clone(), _resident: resident }))
@@ -280,7 +307,7 @@ impl<const B: bool> Controller<B> {
 
     async fn cursor(&mut self, scratch: &Memory) -> Result<i64, WorkerError> {
         if self.head.is_none() {
-            self.head = Some(ClaimedTriangles::claim_inner(&self.pool, &self.source, &self.params, self.emit_from, false, scratch).await?);
+            self.head = Some(ClaimedTriangles::claim_inner(&self.pool, &self.source, &self.params, self.emit_from, false, scratch, false).await?);
         }
         Ok(self.head.as_ref().unwrap().next_open_at())
     }
@@ -414,12 +441,12 @@ impl<const B: bool> ClaimedTriangles<B> {
         pool: &PgPool, source: &Identity, params: &DirectionalTrianglesParams<B>, emit_from: i64, reserve: &Reserve,
     ) -> Result<Self, WorkerError> {
         let scratch = memory(reserve, SCRATCH)?;
-        Self::claim_inner(pool, source, params, emit_from, false, &scratch).await
+        Self::claim_inner(pool, source, params, emit_from, false, &scratch, false).await
     }
 
     async fn claim_inner(
         pool: &PgPool, source: &Identity, params: &DirectionalTrianglesParams<B>, emit_from: i64, insert_only: bool,
-        scratch: &Memory,
+        scratch: &Memory, guard_settings: bool,
     ) -> Result<Self, WorkerError> {
         let id = DirectionalTrianglesParams::<B>::IDENTITY;
         // Same source key as chart indicators: venue = exchange, instrument = category:symbol.
@@ -432,6 +459,7 @@ impl<const B: bool> ClaimedTriangles<B> {
             .and_then(|run| run.checkpoint()).map_err(super::detector)?;
         drop(grant);
         let mut tx = pool.begin().await?;
+        if guard_settings { lock_settings(&mut tx, params).await?; }
         let (generation, next, bytes): (i64, i64, Vec<u8>) = sqlx::query_as(
             "insert into triangle_fixed_checkpoints as c
              (algorithm_id,algorithm_version,venue,instrument,generation,next_open,checkpoint)
@@ -501,17 +529,7 @@ impl<const B: bool> ClaimedTriangles<B> {
         drop(grant);
         let mut tx = self.pool.begin().await?;
         if let Some(expected) = expected_settings {
-            // Hold the settings row through both the cursor CAS and setup inserts, never over HTTP.
-            let stored = sqlx::query_scalar::<_, serde_json::Value>(
-                "select value from settings where key=$1 for share")
-                .bind(format!("algorithm:{}", id.algorithm_id)).fetch_optional(&mut *tx).await?;
-            let current = stored.as_ref().filter(|v| v["enabled"].as_bool() == Some(true))
-                .and_then(|v| v.get("params")).filter(|p| p.is_object())
-                .map(<DirectionalTrianglesParams<B> as serde::Deserialize>::deserialize).transpose()?;
-            if current.as_ref() != Some(expected) {
-                tx.rollback().await?;
-                return Err(super::invalid("fixed triangle settings changed during page"));
-            }
+            lock_settings(&mut tx, expected).await?;
         }
         if !self.save_bytes(&mut tx, expected_next, bytes).await? {
             tx.rollback().await?;
@@ -886,9 +904,12 @@ mod tests {
         let db = database().await;
         let gate = Arc::new(Mutex::new(None::<Gate>));
         let pending = gate.clone();
+        let (filter, target) = tokio::sync::watch::channel(None::<i64>);
         let app = Router::new().route("/v1/candles/tail-batch", post(move |Json(body): Json<serde_json::Value>| {
             // Only the first request after arming pauses. The winner uses the same server.
-            let pause = pending.lock().unwrap().take();
+            let pause = if target.borrow().is_none_or(|end| body["readGuards"][0]["toUnix"] == end) {
+                pending.lock().unwrap().take()
+            } else { None };
             async move {
                 if let Some((entered, release)) = pause {
                     entered.send(body["readGuards"][0].clone()).unwrap();
@@ -1011,6 +1032,62 @@ mod tests {
         let verify = async {
             race::<true,false>(&db.pool, &market, &gate).await;
             race::<false,true>(&db.pool, &market, &gate).await;
+            for bull in [true, false] {
+                let pool = &db.pool;
+                let item = CatalogInstrument { id:42, exchange:"fixture".into(), category:"linear".into(),
+                    symbol:if bull { "UP" } else { "DOWN" }.into(), status:"active".into() };
+                let startup = Startup::new(pool, &market, ComputeBudget::new(1, 0, 1 << 30).fixed_reserve());
+                let (own, peer) = if bull { ("triangles_bullish", "triangles_bearish") }
+                    else { ("triangles_bearish", "triangles_bullish") };
+                let key = format!("algorithm:{own}");
+                let valid = serde_json::json!({"enabled":true,"params":{"timeframes":["1m"],"atrPeriod":2}});
+                let saved = async || sqlx::query_as::<_, (i64,i64,Vec<u8>)>(
+                    "select generation,next_open,checkpoint from triangle_fixed_checkpoints where algorithm_id=$1 and instrument=$2")
+                    .bind(own).bind(format!("linear:{}", item.symbol)).fetch_optional(pool).await.unwrap();
+                setups_db::settings_set(pool, &key, &serde_json::json!({"enabled":false})).await.unwrap();
+                setups_db::settings_set(pool, &format!("algorithm:{peer}"), &valid).await.unwrap();
+                let pass = async || {
+                    let Pass { long, short } = startup.settings_pass(&item, 600, 0, 0).await;
+                    if bull { (long, short) } else { (short, long) }
+                };
+                // Peer guards are now strictly beyond the target's capture/restore frontier.
+                for next in [60,120] { assert_eq!(pass().await.1.unwrap(), PageOutcome::Advanced(next)); }
+                let mut peer_next = 120;
+                for from in [0,60] {
+                    filter.send(Some(from)).unwrap();
+                    let before = saved().await;
+                    assert_eq!(before.is_none(), from == 0);
+                    for change in ["disable", "params", "rename"] {
+                        setups_db::settings_set(pool, &key, &valid).await.unwrap();
+                        let (entered, waiting) = oneshot::channel();
+                        let (release, paused) = oneshot::channel();
+                        *gate.lock().unwrap() = Some((entered, paused));
+                        let ((result, independent), ()) = tokio::join!(pass(), async {
+                            let guard = waiting.await.unwrap();
+                            assert_eq!(guard["previous"].is_null(), from == 0);
+                            let mut updated = valid.clone();
+                            match change {
+                                "disable" => updated["enabled"] = false.into(),
+                                "params" => updated["params"]["atrPeriod"] = 3.into(),
+                                _ => updated["externalName"] = "Renamed".into(),
+                            }
+                            setups_db::settings_set(pool, &key, &updated).await.unwrap();
+                            release.send(()).unwrap();
+                        });
+                        peer_next += 60;
+                        assert_eq!(independent.unwrap(), PageOutcome::Advanced(peer_next));
+                        if change == "rename" {
+                            assert_eq!(result.unwrap(), PageOutcome::Advanced(from+60));
+                            let (generation, next, _) = saved().await.unwrap();
+                            assert_eq!((generation, next), (from/60+1, from+60));
+                        } else {
+                            assert!(matches!(result, Err(WorkerError::Source(s)) if s == "fixed triangle settings changed during page"));
+                            assert_eq!(saved().await, before);
+                        }
+                    }
+                }
+            }
+            filter.send(None).unwrap();
             for block_long in [true, false] {
                 let item = CatalogInstrument { id:42, exchange:"fixture".into(), category:"linear".into(),
                     symbol:if block_long { "GHI" } else { "JKL" }.into(), status:"active".into() };
