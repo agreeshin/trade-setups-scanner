@@ -3653,7 +3653,11 @@ mod evaluation_tests {
             assert_eq!(winner.trial_index,0);
             assert_eq!(Some(winner.score),score);
             assert_eq!(cursor(&resumed).await,saved);
-            let Completed(mut active) = search(&resumed, restored.clone(), deadline-chrono::Duration::seconds(5), None, None).await.unwrap() else { panic!() };
+            drop(restored);
+            budget.assert_compute_released();
+            let finish = async |j: &scheduler::ChainJob, now| crate::continuous::runtime::directional_search_result(
+                &pool,j,&runtime,&budget,&cancel,&shutdown,now).await;
+            let Completed(active) = finish(&resumed, deadline-chrono::Duration::seconds(5)).await.unwrap() else { panic!() };
             assert_eq!(active.reason, TerminationReason::TrialBudget);
             assert_eq!(active.progress.evaluated_candidates, 2);
             assert!(active.progress.elapsed_seconds >= 115.0);
@@ -3661,12 +3665,31 @@ mod evaluation_tests {
             assert_eq!(active.baseline.as_ref().unwrap().evaluated_minutes, 30);
             let end = cursor(&resumed).await;
             assert_eq!((end.0,end.1),(3,2));
-            active.progress.elapsed_seconds = reference.progress.elapsed_seconds;
+            let mut reference = reference;
+            reference.progress.elapsed_seconds = active.progress.elapsed_seconds;
             assert_eq!(active,reference);
-            drop(restored);
+            assert_eq!(active.best.as_ref().unwrap().matrix.len(),1);
+            budget.assert_compute_released();
+            scheduler::release(&pool,&next).await.unwrap();
+            let next = scheduler::claim_owner(&pool,"fourth").await.unwrap().unwrap();
+            scheduler::recover_owner(&pool,&next).await.unwrap();
+            assert!(next.token > resumed.lease.token);
+            assert!(finish(&resumed,late).await.is_err());
+            assert!(scheduler::finish_search(&pool,&resumed,&json!(active),true).await.is_err());
+            let resumed = recovery::active_job(&pool,&next).await.unwrap().unwrap();
+            assert_eq!(identity(&resumed),identity(&job));
+            assert_eq!((resumed.study_id,resumed.generation_id,resumed.observation_cutoff,resumed.research_deadline),
+                (job.study_id,job.generation_id,48900,Some(deadline)));
+            let state = recovery::load(&pool,&resumed,&identity(&resumed)).await.unwrap();
+            assert!(state.search_result.is_some() && state.gate.is_none() && !state.replay_committed);
+            assert_eq!(finish(&resumed,late).await.unwrap(),Completed(active.clone()));
+            assert_eq!(cursor(&resumed).await,end);
             budget.assert_compute_released();
             sqlx::query("update continuous_frozen_chunks set checksum=repeat('0',64) where generation_id=$1").bind(job.generation_id).execute(&pool).await.unwrap();
             assert_eq!(restore(&resumed).await.err().unwrap().code,"frozen_input_storage");
+            // Even when the input cannot be decoded, reading the completed study never reruns it.
+            assert_eq!(finish(&resumed,late).await.unwrap(),Completed(active));
+            assert_eq!(cursor(&resumed).await,end);
             budget.assert_compute_released();
             assert!(db::stop(&pool,id,id).await.unwrap());
             scheduler::drain_stops(&pool,&next).await.unwrap();

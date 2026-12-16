@@ -11,7 +11,7 @@ pub(in crate::continuous) fn binding(job: &ChainJob) -> [u8; 32] {
     writer.0.finalize().into()
 }
 
-async fn validate(pool: &PgPool, job: &ChainJob, config: &ContinuousRuntimeConfig)
+pub(in crate::continuous) async fn validate(pool: &PgPool, job: &ChainJob, config: &ContinuousRuntimeConfig)
     -> Result<(core::StudyRequest, core::ContinuousContext), JobError> {
     let request = directional_study_request(job, &config.optimizer)
         .map_err(|e| error("invalid_persisted_spec", e))?;
