@@ -1425,16 +1425,27 @@ mod tests {
             }
             // Both mirrored signals open exactly at admission. Only close makes them visible.
             {
+                use setups_domain::parameter_metadata::{ALGORITHMS, FixedLivePath};
+                use std::{sync::Arc, time::Duration};
                 let db = database().await;
                 let pool = &db.pool;
                 setups_db::settings_set(pool, "live", &json!({"enabled":true})).await.unwrap();
+                // Exercise the real fixed catalog/status loop, not numeric history ingestion.
+                for entry in ALGORITHMS {
+                    if matches!(entry.fixed, FixedLivePath::Numeric { .. }) {
+                        setups_db::settings_set(pool, &format!("algorithm:{}", entry.identity.algorithm_id),
+                            &json!({"enabled":false})).await.unwrap();
+                    }
+                }
                 for id in ["triangles_bullish", "triangles_bearish"] {
                     setups_db::settings_set(pool, &format!("algorithm:{id}"), &valid).await.unwrap();
                 }
-                let mut startup = Startup::new(pool, &market, budget.fixed_reserve());
-                let stopped = AtomicBool::new(false);
-                let notify = tokio::sync::Notify::new();
-                let now = std::sync::atomic::AtomicI64::new(719_000);
+                let reserve = budget.fixed_reserve();
+                let mut startup = Startup::new(pool, &market, reserve.clone());
+                let stopped = Arc::new(AtomicBool::new(false));
+                let notify = Arc::new(tokio::sync::Notify::new());
+                let fixed = super::super::run(pool.clone(), market.clone(), stopped.clone(), notify.clone(), reserve);
+                let now = std::sync::atomic::AtomicI64::new(660_000);
                 let (send, mut received) = tokio::sync::mpsc::channel(2);
                 let worker = startup.run(CurrentCutoff, &stopped, &notify, || now.load(Ordering::SeqCst), |item, pass| {
                     send.try_send((item.id, pass.long.unwrap(), pass.short.unwrap())).unwrap();
@@ -1464,13 +1475,39 @@ mod tests {
                             assert_eq!((setup.open_time_unix, setup.close_time_unix), (660, 720));
                             if round == 1 { ids.push(id); } else { assert_eq!(id, ids[index]); }
                         }
-                        if round == 0 { now.store(720_000, Ordering::SeqCst); }
+                        if round == 0 {
+                            loop {
+                                if let Some(status) = setups_db::settings_get(pool, "live-status").await.unwrap() {
+                                    assert_eq!(status["lastError"], json!(null), "{status}");
+                                    assert!(status["lastScanAt"].is_string());
+                                    assert_eq!(status["scanned"], 0);
+                                    break;
+                                }
+                                tokio::time::sleep(Duration::from_millis(10)).await;
+                            }
+                            // No clock crossing while the first pass is busy. The worker must
+                            // already be asleep with 60s remaining before we advance and notify.
+                            assert!(tokio::time::timeout(Duration::from_millis(50), received.recv()).await.is_err());
+                            now.store(720_000, Ordering::SeqCst);
+                        }
                         if round == 2 { stopped.store(true, Ordering::SeqCst); }
                         notify.notify_waiters();
                     }
                 };
-                let (result, ()) = tokio::join!(worker, drive);
-                result.unwrap();
+                {
+                    tokio::pin!(fixed, worker);
+                    tokio::select! {
+                        () = &mut fixed => panic!("fixed exited before shared stop"),
+                        result = &mut worker => panic!("triangles exited before shared stop: {result:?}"),
+                        () = drive => (),
+                    }
+                    tokio::time::timeout(Duration::from_secs(3), async {
+                        let ((), result) = tokio::join!(&mut fixed, &mut worker);
+                        result.unwrap();
+                    }).await.expect("shared stop did not drain both loops");
+                }
+                assert_eq!(setups_db::settings_get(pool, "live-status").await.unwrap().unwrap(),
+                    json!({"running":false,"lastScanAt":null,"lastError":null}));
                 assert!(received.try_recv().is_err());
                 assert!(budget.try_acquire(1, 1 << 30, 0).is_some());
                 db.close().await;
