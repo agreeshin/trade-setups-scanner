@@ -586,6 +586,103 @@ mod tests {
         super::super::tests::Database::create(options).await
     }
 
+    #[tokio::test]
+    #[ignore = "isolated PG16 and loopback guarded cold claims"]
+    async fn fixed_triangles_pg_cold_races() {
+        use axum::{Json, Router, extract::Query, routing::{get, post}};
+        use std::{collections::HashMap, sync::{Arc, Mutex}, time::Duration};
+        use tokio::sync::oneshot;
+        type Gate = (oneshot::Sender<serde_json::Value>, oneshot::Receiver<()>);
+        let db = database().await;
+        let gate = Arc::new(Mutex::new(None::<Gate>));
+        let pending = gate.clone();
+        let app = Router::new().route("/v1/candles/tail-batch", post(move |Json(body): Json<serde_json::Value>| {
+            // Only the first request after arming pauses. The winner uses the same server.
+            let pause = pending.lock().unwrap().take();
+            async move {
+                if let Some((entered, release)) = pause {
+                    entered.send(body["readGuards"][0].clone()).unwrap();
+                    release.await.unwrap();
+                }
+                Json(serde_json::json!({"checkedAt":"fixture","instruments":[{
+                    "instrumentId":42,"status":"known","earliestStoredOpenTimeUnix":0,
+                    "candles":[],"missingRanges":[{"fromUnix":body["fromUnix"],"toUnix":body["toUnix"]}],
+                    "readGuard":{"status":"valid","token":{"epoch":"fixture","revision":"1"}}
+                }]}))
+            }
+        })).route("/v1/candles", get(|Query(q): Query<HashMap<String,i64>>| async move {
+            Json(serde_json::json!({"candles":[{"instrumentId":42,"source":"fixture","openTimeUnix":q["fromUnix"],
+                "open":"70","high":"72","low":"68","close":"70","volume":"1","quoteTurnover":"0"}],
+                "nextCursorUnix":null}))
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let market = MarketDataClient::new(format!("http://{}", listener.local_addr().unwrap()), "fixture");
+        async fn race<const B: bool, const OTHER: bool>(pool: &PgPool, market: &MarketDataClient,
+            gate: &Mutex<Option<Gate>>) {
+            let item = CatalogInstrument { id:42, exchange:"fixture".into(), category:"linear".into(),
+                symbol:if B { "ABC" } else { "DEF" }.into(), status:"active".into() };
+            let params = serde_json::json!({"signalMode":"recognition","timeframes":["1m"],
+                "atrPeriod":2,"leftBars":1,"rightBars":1,"minHeightAtr":1.0,"minWaveAtr":0.2,
+                "breakoutAtr":0.0,"minCompressionPct":20.0});
+            let own: DirectionalTrianglesParams<B> = serde_json::from_value(params.clone()).unwrap();
+            let other: DirectionalTrianglesParams<OTHER> = serde_json::from_value(params).unwrap();
+            let start = || Controller::cold_start(pool, market, &item, &own, 0, 600);
+            let mut peer = Controller::cold_start(pool, market, &item, &other, 0, 600).await.unwrap().unwrap();
+            let saved = async |id: &str| sqlx::query_as::<_, (i64,i64,Vec<u8>)>(
+                "select generation,next_open,checkpoint from triangle_fixed_checkpoints
+                 where algorithm_id=$1 and instrument=$2")
+                .bind(id).bind(format!("linear:{}", item.symbol)).fetch_one(pool).await.unwrap();
+            let id = DirectionalTrianglesParams::<B>::IDENTITY.algorithm_id;
+            let peer_id = DirectionalTrianglesParams::<OTHER>::IDENTITY.algorithm_id;
+            let untouched = saved(peer_id).await;
+            let mut winner = None::<Controller<B>>;
+            for case in ["insert", "generation", "page"] {
+                let (entered, waiting) = oneshot::channel();
+                let (release, paused) = oneshot::channel();
+                *gate.lock().unwrap() = Some((entered, paused));
+                let (loser, won) = tokio::join!(start(), async {
+                    let guard = waiting.await.unwrap();
+                    assert_eq!(guard["previous"].is_null(), case == "insert");
+                    assert_eq!(guard["toUnix"], if case == "page" { 60 } else { 0 });
+                    if case == "page" {
+                        assert_eq!(winner.as_mut().unwrap().advance_history(market, &item, 120).await.unwrap(), Some(120));
+                    } else {
+                        winner = Some(start().await.unwrap().unwrap());
+                    }
+                    let won = saved(id).await;
+                    release.send(()).unwrap();
+                    won
+                });
+                let error = loser.err().expect("stale cold claim succeeded");
+                if case == "insert" {
+                    assert!(matches!(error, WorkerError::Db(crate::DbError::Sqlx(sqlx::Error::RowNotFound))), "{error}");
+                } else {
+                    assert!(matches!(&error, WorkerError::Source(s) if s == "triangle checkpoint changed during cold claim"), "{error}");
+                }
+                assert_eq!((won.0, won.1), match case { "insert" => (1,0), "generation" => (2,0), _ => (2,120) });
+                assert_eq!(saved(id).await, won);
+                assert_eq!(saved(peer_id).await, untouched);
+                if case != "insert" {
+                    let next = won.1 + 60;
+                    assert_eq!(winner.as_mut().unwrap().advance_history(market, &item, next).await.unwrap(), Some(next));
+                }
+            }
+            let final_head = saved(id).await;
+            assert_eq!((final_head.0, final_head.1), (2,180));
+            assert_eq!(peer.advance_history(market, &item, 60).await.unwrap(), Some(60));
+            assert_eq!(saved(id).await, final_head);
+        }
+        let verify = async {
+            race::<true,false>(&db.pool, &market, &gate).await;
+            race::<false,true>(&db.pool, &market, &gate).await;
+        };
+        tokio::select! {
+            result = tokio::time::timeout(Duration::from_secs(15), verify) => result.expect("cold claim race timed out"),
+            result = axum::serve(listener, app) => panic!("fixture stopped: {result:?}"),
+        }
+        db.close().await;
+    }
+
     async fn same_close<const B: bool>() {
         let db = database().await;
         let pool = &db.pool;
