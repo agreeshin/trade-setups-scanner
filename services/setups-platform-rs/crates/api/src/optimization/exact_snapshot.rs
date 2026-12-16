@@ -3518,10 +3518,11 @@ mod evaluation_tests {
         let cancel = CancellationToken::new();
         let mut previous_gate = None;
         let mut previous_batch = None;
-        for (id, side, losses, threshold, min_closed, expired) in [("triangles_bullish", "long"), ("triangles_bearish", "short")]
+        for (id, side, losses, threshold, min_closed, expired, integrated) in [("triangles_bullish", "long"), ("triangles_bearish", "short")]
             .into_iter().flat_map(|(id, side)| [(0,1.125), (0,1.5), (1,1.125), (3,1.125), (1,1.5), (3,1.5)]
-                .map(|(losses,threshold)| (id, side, losses, threshold, 1, false)).into_iter()
-                .chain([(id, side, 0, 1.125, 2, false), (id, side, 0, 1.125, 1, true)])) {
+                .map(|(losses,threshold)| (id, side, losses, threshold, 1, false, false)).into_iter()
+                .chain([(id, side, 0, 1.125, 2, false, false), (id, side, 0, 1.125, 1, true, false)])
+                .chain([(1.125,1),(1.5,1),(1.125,2)].map(|(t,m)| (id,side,0,t,m,false,true)))) {
             let market = mixed_market().1;
             let config = serde_json::from_value(json!({
                 "minMeanExpectancy":threshold,
@@ -3587,6 +3588,63 @@ mod evaluation_tests {
                 &pool,j,&runtime,&budget,&cancel,&shutdown,now).await;
             let outcome = async |j: &scheduler::ChainJob| crate::continuous::runtime::directional_outcome(
                 &pool,j,&runtime,&budget,&cancel).await;
+            let chain = async |j: &scheduler::ChainJob, now, cancel: &CancellationToken, shutdown: &CancellationToken|
+                crate::continuous::runtime::run_directional_chain(&pool,j,&runtime,&budget,cancel,shutdown,now).await;
+            if integrated {
+                drop(restored);
+                let now = deadline - chrono::Duration::seconds(5);
+                let stopped = CancellationToken::new();
+                stopped.cancel();
+                assert_eq!(chain(&resumed,now,&stopped,&shutdown).await.err().unwrap().code,"chain_interrupted");
+                assert_eq!(chain(&resumed,now,&cancel,&stopped).await.err().unwrap().code,"chain_suspended");
+                let initial = recovery::load(&pool,&resumed,&identity(&resumed)).await.unwrap();
+                assert!(initial.snapshot_committed && initial.search_result.is_none() && initial.checkpoint.is_none()
+                    && !initial.replay_committed && initial.gate.is_none());
+                let first = chain(&resumed,now,&cancel,&shutdown).await.unwrap();
+                budget.assert_compute_released();
+                let winner = min_closed == 1;
+                assert_eq!(first.accepted,winner && threshold == 1.125);
+                assert_eq!(first.mean,winner.then_some(1.125));
+                assert_eq!(first.selected.is_some(),winner);
+                assert_eq!(first.result["recommendation"].is_object(),first.accepted);
+                if winner {
+                    assert_eq!(first.result["best"]["trialIndex"],if side == "long" { 0 } else { 1 });
+                    assert_eq!(first.result["analytics"]["evaluation"]["matrix"],first.result["best"]["matrix"]);
+                } else {
+                    assert_eq!(first.result,json!({"best":null,"reason":"no_winner"}));
+                }
+                let rows = async || sqlx::query_as::<_,(Option<i32>,i64,i64,bool,String,String)>("select g.replay_batch_id,
+                    (select count(*) from replay_batches where continuous_generation_id=g.id),
+                    (select count(*) from replay_runs where continuous_generation_id=g.id),
+                    a.gate_result is not null,a.xmin::text,s.xmin::text from continuous_generations g
+                    join continuous_runtime_artifacts a on a.generation_id=g.id join optimization_studies s on s.id=g.study_id
+                    where g.id=$1 and g.status='running' and g.accepted is null and g.result is null
+                    and s.status='completed' and g.research_deadline=$2")
+                    .bind(job.generation_id).bind(deadline).fetch_one(&pool).await.unwrap();
+                let saved = rows().await;
+                assert_eq!((saved.0.is_some(),saved.1,saved.2,saved.3),if winner {(true,1,2,true)} else {(false,0,0,false)});
+                if let Some(batch) = saved.0 {
+                    assert_eq!(first.result["setupSetId"],format!("batch-{batch}"));
+                    assert_eq!(sqlx::query("update replay_runs set setups='[]' where batch_id=$1 and jsonb_array_length(setups)>0")
+                        .bind(batch).execute(&pool).await.unwrap().rows_affected(),1);
+                }
+                sqlx::query("update continuous_frozen_chunks set checksum=repeat('0',64) where generation_id=$1")
+                    .bind(job.generation_id).execute(&pool).await.unwrap();
+                scheduler::release(&pool,&next).await.unwrap();
+                let next = scheduler::claim_owner(&pool,"integrated").await.unwrap().unwrap();
+                scheduler::recover_owner(&pool,&next).await.unwrap();
+                assert!(chain(&resumed,now,&cancel,&shutdown).await.is_err());
+                let resumed = recovery::active_job(&pool,&next).await.unwrap().unwrap();
+                assert_eq!(identity(&resumed),identity(&job));
+                let again = chain(&resumed,deadline+chrono::Duration::hours(1),&cancel,&shutdown).await.unwrap();
+                assert_eq!((again.result,again.accepted,again.mean,again.selected),(first.result,first.accepted,first.mean,first.selected));
+                assert_eq!(rows().await,saved);
+                budget.assert_compute_released();
+                assert!(db::stop(&pool,id,id).await.unwrap());
+                scheduler::drain_stops(&pool,&next).await.unwrap();
+                scheduler::release(&pool,&next).await.unwrap();
+                continue;
+            }
             if min_closed == 2 || expired {
                 drop(restored);
                 assert_eq!(outcome(&resumed).await.err().unwrap().code,"search_result_missing");
@@ -3980,6 +4038,7 @@ mod evaluation_tests {
                 .bind(job.generation_id).bind(checksum(!accepted)).execute(&pool).await.unwrap();
             assert_eq!(recommend(&resumed).await.unwrap_err().code,"invalid_directional_gate");
             assert_eq!(outcome(&resumed).await.err().unwrap().code,"invalid_directional_gate");
+            assert_eq!(chain(&resumed,late,&cancel,&shutdown).await.err().unwrap().code,"invalid_directional_gate");
             assert_eq!(identity(&recovery::active_job(&pool,&next).await.unwrap().unwrap()),identity(&job));
             assert_eq!(batch().await,saved_batch);
             assert_eq!(cursor(&resumed).await,end);

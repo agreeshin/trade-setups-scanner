@@ -102,6 +102,43 @@ pub(crate) async fn directional_recommendation(
     Ok(read_directional_decision(pool, job, config, budget, cancel).await?.and_then(|d| d.recommendation))
 }
 
+/// Resume from the committed snapshot. Each stage releases its payload before the next grant.
+#[allow(dead_code)]
+pub(crate) async fn run_directional_chain(
+    pool: &PgPool, job: &ChainJob, config: &ContinuousRuntimeConfig,
+    budget: &Arc<crate::resources::ComputeBudget>, cancel: &CancellationToken, shutdown: &CancellationToken,
+    #[cfg(test)] now: chrono::DateTime<chrono::Utc>,
+) -> Result<recovery::Gate, JobError> {
+    let boundary = || if cancel.is_cancelled() { Err(interrupted()) } else { check_shutdown(shutdown) };
+    boundary()?;
+    let winner = match directional_search_result(pool, job, config, budget, cancel, shutdown, #[cfg(test)] now).await? {
+        core::ContinuousSearchExit::Suspended(_) => return Err(suspended()),
+        core::ContinuousSearchExit::Completed(result) => result.best.is_some(),
+    };
+    boundary()?;
+    if winner {
+        let (has_replay, has_gate) = {
+            let _grant = budget.try_acquire(1, config.optimizer.max_working_bytes as u64, 0)
+                .ok_or_else(|| JobError::new("resource_limit", "Directional state exceeds available budget"))?;
+            let id = super::frozen::identity(job);
+            let state = Persistence::default().call("load", || recovery::load(pool, job, &id)).await?;
+            (state.replay_committed, state.gate.is_some())
+        };
+        boundary()?;
+        if !has_gate {
+            if !has_replay {
+                drop(replay_directional_winner(pool, job, config, budget, cancel).await?);
+                boundary()?;
+            }
+            drop(directional_gate(pool, job, config, budget, cancel, #[cfg(test)] None).await?);
+            boundary()?;
+        }
+    }
+    let outcome = directional_outcome(pool, job, config, budget, cancel).await?;
+    boundary()?;
+    Ok(outcome)
+}
+
 /// Assemble the internal result without writing it to the generation or publishing a profile.
 #[allow(dead_code)]
 pub(crate) async fn directional_outcome(
