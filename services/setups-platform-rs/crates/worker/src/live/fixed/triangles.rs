@@ -51,6 +51,37 @@ impl<'a> Startup<'a> {
         Controller::cold_start(self.pool, self.market, instrument, params, emit_from, known_at, &self.reserve).await
     }
 
+    pub(super) async fn settings_pass(&self, instrument: &CatalogInstrument, known_at: i64,
+        long_emit_from: i64, short_emit_from: i64,
+    ) -> Pass {
+        let (long, short) = tokio::join!(
+            self.settings_page::<true>(instrument, known_at, long_emit_from),
+            self.settings_page::<false>(instrument, known_at, short_emit_from),
+        );
+        Pass { long, short }
+    }
+
+    async fn settings_page<const B: bool>(&self, instrument: &CatalogInstrument, known_at: i64,
+        emit_from: i64,
+    ) -> Result<PageOutcome, WorkerError> {
+        let id = DirectionalTrianglesParams::<B>::IDENTITY;
+        let key = format!("algorithm:{}", id.algorithm_id);
+        let Some(stored) = setups_db::settings_get(self.pool, &key).await? else {
+            return Ok(PageOutcome::Disabled);
+        };
+        let fields = stored.as_object().ok_or_else(|| super::invalid("invalid triangle settings"))?;
+        match fields.get("enabled") {
+            None | Some(serde_json::Value::Bool(false)) => return Ok(PageOutcome::Disabled),
+            Some(serde_json::Value::Bool(true)) => (),
+            _ => return Err(super::invalid("invalid triangle enabled flag")),
+        }
+        let params = fields.get("params").filter(|p| p.is_object())
+            .ok_or_else(|| super::invalid("missing or invalid triangle params"))?;
+        self.page::<B>(instrument, known_at, Some(FixedInput {
+            algorithm_id: id.algorithm_id, version: id.version, params, emit_from,
+        })).await
+    }
+
     pub(super) async fn pass(&self, instrument: &CatalogInstrument, known_at: i64,
         long: Option<FixedInput<'_>>, short: Option<FixedInput<'_>>,
     ) -> Pass {
@@ -961,6 +992,43 @@ mod tests {
                 assert_eq!(resumed.unwrap(), PageOutcome::Advanced(240));
                 assert_eq!(saved(block_long).await.1, 240);
                 assert_eq!(peer.unwrap(), PageOutcome::Advanced(600));
+                let own_key = format!("algorithm:{}", own.algorithm_id);
+                let peer_key = format!("algorithm:{}", other.algorithm_id);
+                let stored = |input: FixedInput<'_>| serde_json::json!({
+                    "enabled":true,"params":input.params,"externalName":"Fixture"
+                });
+                let configured = || startup.settings_pass(&item, 1200, 0, 60);
+                let unchanged = saved(block_long).await;
+                setups_db::settings_set(&db.pool, &peer_key, &stored(other)).await.unwrap();
+                sqlx::query("delete from settings where key=$1").bind(&own_key).execute(&db.pool).await.unwrap();
+                for (value, disabled, next) in [
+                    (None, true, 660),
+                    (Some(serde_json::json!({"enabled":false,"params":invalid})), true, 720),
+                    (Some(serde_json::json!({"externalName":"Fixture"})), true, 780),
+                    (Some(serde_json::json!({"enabled":"true","params":own.params})), false, 840),
+                    (Some(serde_json::json!({"enabled":true})), false, 900),
+                    (Some(serde_json::json!({"enabled":true,"params":invalid})), false, 960),
+                ] {
+                    if let Some(value) = value {
+                        setups_db::settings_set(&db.pool, &own_key, &value).await.unwrap();
+                    }
+                    requests.lock().unwrap().clear();
+                    let Pass { long, short } = configured().await;
+                    let (result, peer) = if block_long { (long, short) } else { (short, long) };
+                    if disabled { assert_eq!(result.unwrap(), PageOutcome::Disabled); }
+                    else { assert!(matches!(result, Err(WorkerError::Source(_) | WorkerError::Json(_)))); }
+                    assert_eq!(*requests.lock().unwrap(), [peer_bytes, SCRATCH, SCRATCH]);
+                    assert_eq!(saved(block_long).await, unchanged);
+                    assert_eq!(peer.unwrap(), PageOutcome::Advanced(next));
+                    assert_eq!(saved(!block_long).await.1, next);
+                }
+                setups_db::settings_set(&db.pool, &own_key, &stored(own)).await.unwrap();
+                let Pass { long, short } = configured().await;
+                let (resumed, peer) = if block_long { (long, short) } else { (short, long) };
+                assert_eq!(resumed.unwrap(), PageOutcome::Advanced(300));
+                assert_eq!(peer.unwrap(), PageOutcome::Advanced(1020));
+                assert_eq!(saved(block_long).await.1, 300);
+                assert_eq!(saved(!block_long).await.1, 1020);
                 assert!(budget.try_acquire(1, capacity, 0).is_some());
             }
         };
