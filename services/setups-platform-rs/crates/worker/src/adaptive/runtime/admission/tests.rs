@@ -246,31 +246,48 @@ async fn check_directional_prefix<const B: bool>(pool: &PgPool, candidate: &live
     });
     let (fault, invalid) = tokio::sync::watch::channel(false);
     let (tail_fault, invalid_tail) = tokio::sync::watch::channel(false);
-    let app = Router::new().route("/v1/candles",get(move |Query(q):Query<std::collections::HashMap<String,i64>>| async move {
+    let (revision, head) = tokio::sync::watch::channel(1u8);
+    let inserts = revision.clone();
+    let app = Router::new().route("/v1/candles",get(move |Query(q):Query<std::collections::HashMap<String,i64>>| {
+        if q["fromUnix"] == page_end {
+            inserts.send_modify(|rev| { assert!(matches!(*rev,2|3)); *rev += 1; });
+        }
+        async move {
         assert_eq!(q["instrumentId"],id);
         let range = match (q["fromUnix"]-shift,q["toUnix"]-shift,q["limit"]) {
             (2880,3600,12) | (3840,4560,12) => 0..12,
             (3840,4380,9) => 0..9,
+            (4560,4620,1) => 12..13,
             (3600,3840,4) => 12..16, other => panic!("unexpected page {other:?}"),
         };
         let candles:Vec<_> = rows[range].iter().enumerate().map(|(i,c)| json!({"instrumentId":id,"source":"fixture",
             "openTimeUnix":q["fromUnix"]+i as i64*60,"open":c.open.unwrap().to_string(),"high":c.high.to_string(),
             "low":c.low.to_string(),"close":c.close.to_string(),"volume":"1","quoteTurnover":"0"})).collect();
         Json(json!({"candles":candles,"nextCursorUnix":null}))
+        }
     })).route("/v1/candles/tail-batch",post(move |Json(body):Json<Value>| {
         let changed = *invalid.borrow();
         let tail_changed = *invalid_tail.borrow();
+        let rev = *head.borrow();
         async move {
             let guard = &body["readGuards"][0];
             assert_eq!(guard["instrumentId"],id);
-            let token = json!({"epoch":"fixture","revision":"1"});
+            let token = json!({"epoch":"fixture","revision":rev.to_string()});
             if !guard["previous"].is_null() {
-                assert_eq!(guard["previous"],token);
+                let expected = if guard["toUnix"] == page_end+60 { rev-1 } else { 1 };
+                assert_eq!(guard["previous"],json!({"epoch":"fixture","revision":expected.to_string()}));
                 assert_eq!(guard["fromUnix"],shift+2880);
             }
-            let reject = (changed && guard["toUnix"]==anchor) || (tail_changed && guard["toUnix"]==advanced_at);
+            // Same half-open overlap rule as market-data readGuards: two appends, then a prefix repair.
+            let overlap = guard["previous"]["revision"].as_str().is_some_and(|s| {
+                let previous = s.parse::<u8>().unwrap();
+                [(2,page_end),(3,page_end+60),(4,signal_open)].into_iter().any(|(r,at)|
+                    previous < r && r <= rev && at < guard["toUnix"].as_i64().unwrap() && at+60 > guard["fromUnix"].as_i64().unwrap())
+            });
+            let reject = overlap || (changed && guard["toUnix"]==anchor) || (tail_changed && guard["toUnix"]==advanced_at);
+            let latest = match rev { 1 => page_end-60, 2 => page_end, _ => page_end+60 };
             Json(json!({"checkedAt":"fixture","instruments":[{"instrumentId":id,"status":"known",
-                "earliestStoredOpenTimeUnix":shift+2880,"latestStoredOpenTimeUnix":page_end-60,"candles":[],
+                "earliestStoredOpenTimeUnix":shift+2880,"latestStoredOpenTimeUnix":latest,"candles":[],
                 "missingRanges":[{"fromUnix":body["fromUnix"],"toUnix":body["toUnix"]}],
                 "readGuard":{"status":if reject {"invalid"} else {"valid"},"token":token}}]}))
         }
@@ -480,7 +497,8 @@ async fn check_directional_prefix<const B: bool>(pool: &PgPool, candidate: &live
             let err = VerifiedHistory::prepare_active_page::<B>(&market,&instrument,&active,advanced_at+1).await.unwrap_err();
             assert!(err.to_string().contains("triangle history changed or unproven"));
             tail_fault.send(false).unwrap();
-            let (next,bytes) = VerifiedHistory::prepare_active_page::<B>(&market,&instrument,&active,advanced_at+1).await.unwrap();
+            let (next,bytes,proof) = VerifiedHistory::prepare_active_page::<B>(&market,&instrument,&active,advanced_at+1).await.unwrap();
+            assert_eq!(proof,source);
             assert_eq!(next,advanced_at);
             for (i,&row) in rows[prefix.len()..].iter().enumerate() {
                 assert!(reference.step(cursor+i as i64*60,Some(row)).unwrap().is_empty());
@@ -504,7 +522,7 @@ async fn check_directional_prefix<const B: bool>(pool: &PgPool, candidate: &live
             assert_eq!(expected.len(),1,"{expected:?}");
             assert_eq!(expected[0].direction,if B {RecommendationDirection::Long} else {RecommendationDirection::Short});
             assert_eq!((expected[0].open_time_unix,expected[0].close_time_unix),(signal_open,shift+4440));
-            let (before_signal,_) = VerifiedHistory::prepare_active_page::<B>(&market,&instrument,&advanced,signal_open).await.unwrap();
+            let (before_signal,_,_) = VerifiedHistory::prepare_active_page::<B>(&market,&instrument,&advanced,signal_open).await.unwrap();
             assert_eq!(before_signal,signal_open);
             for _ in 0..2 {
                 let err = VerifiedHistory::prepare_active_page::<B>(&market,&instrument,&advanced,page_end).await.unwrap_err();
@@ -515,8 +533,9 @@ async fn check_directional_prefix<const B: bool>(pool: &PgPool, candidate: &live
                 assert_eq!(again.next_open_at(),advanced_at);
                 assert_eq!(replay(&mut again),expected);
             }
-            let (end,body,signal) = VerifiedHistory::prepare_publication_fixture::<B>(&market,&instrument,&advanced,page_end)
+            let (end,body,proof,signal) = VerifiedHistory::prepare_publication_fixture::<B>(&market,&instrument,&advanced,page_end)
                 .await.unwrap();
+            assert_eq!(proof,source);
             assert_eq!(signal,expected[0]);
             assert_eq!(end,page_end);
             assert_eq!(body,reference.encode_checkpoint(&source).unwrap());
@@ -529,6 +548,37 @@ async fn check_directional_prefix<const B: bool>(pool: &PgPool, candidate: &live
                 let durable = live::lost_triangle_ack_fixture(pool,name,rollback_first,&retry,p,&active,&advanced,&saved,&signal).await.unwrap();
                 let restored = VerifiedHistory::restore_active_triangle::<B>(&market,&instrument,&durable).await.unwrap();
                 assert_eq!(restored.encode_checkpoint(&source).unwrap(),body);
+                let readback = async || {
+                    let mut tx = pool.begin().await.unwrap();
+                    sqlx::query("set transaction isolation level repeatable read read only").execute(&mut *tx).await.unwrap();
+                    assert_eq!(live::read_active_triangle(&mut tx,p,id).await.unwrap().as_ref(),Some(&durable));
+                    let records = sqlx::query_scalar::<_,Value>("select jsonb_build_array(
+                        (select jsonb_agg(l order by l.id) from live_setups l where adaptive_slot_id=$1),
+                        (select jsonb_agg(o order by o.id) from adaptive_notification_outbox o where slot_id=$1))")
+                        .bind(p.slot_id).fetch_one(&mut *tx).await.unwrap();
+                    tx.rollback().await.unwrap();
+                    records
+                };
+                let committed = readback().await;
+                revision.send(2).unwrap();
+                let scan = async || VerifiedHistory::prepare_active_page::<B>(&market,&instrument,&durable,page_end+60).await;
+                let (next,prepared,proof) = scan().await.unwrap();
+                assert_eq!(next,page_end+60);
+                assert_eq!(proof.snapshot,format!("ft:{id}:fixture:3"));
+                assert!(reference.step(page_end,Some(rows[12])).unwrap().is_empty());
+                assert_eq!(prepared,reference.encode_checkpoint(&proof).unwrap());
+                assert_eq!(readback().await,committed);
+
+                // The next GET changes the already consumed prefix. Neither proof may be reused.
+                let err = scan().await.unwrap_err();
+                assert_eq!(*revision.borrow(),4);
+                assert!(err.to_string().contains("triangle history changed or unproven"),"{err}");
+                assert_eq!(readback().await,committed);
+                let err = VerifiedHistory::verify_fixture(&market,&instrument,&proof,None,next,next).await.unwrap_err();
+                assert!(err.to_string().contains("triangle history changed or unproven"),"{err}");
+                let err = scan().await.unwrap_err();
+                assert!(err.to_string().contains("triangle history changed or unproven"),"{err}");
+                assert_eq!(readback().await,committed);
             }
         } => result,
         result = &mut server => panic!("loopback stopped: {result:?}"),

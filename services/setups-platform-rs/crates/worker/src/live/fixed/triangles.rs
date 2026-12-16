@@ -323,6 +323,12 @@ impl VerifiedHistory<'_> {
     pub(crate) async fn restore_active_triangle<const B: bool>(market: &MarketDataClient,
         instrument: &CatalogInstrument, active: &setups_db::continuous::live::ActiveTriangleCheckpoint)
         -> Result<TriangleDetector, WorkerError> {
+        Self::restore_with_token::<B>(market,instrument,active).await.map(|(detector,_)| detector)
+    }
+
+    async fn restore_with_token<const B: bool>(market: &MarketDataClient,
+        instrument: &CatalogInstrument, active: &setups_db::continuous::live::ActiveTriangleCheckpoint)
+        -> Result<(TriangleDetector,TailReadToken), WorkerError> {
         let source = &active.source;
         if active.algorithm_id != DirectionalTrianglesParams::<B>::IDENTITY.algorithm_id
             || active.instrument_id != instrument.id || source.venue != instrument.exchange
@@ -334,18 +340,16 @@ impl VerifiedHistory<'_> {
         }
         let history = VerifiedHistory { source, instrument };
         let token = history.verify(market,history.token(source)?,active.cursor,active.cursor).await?;
-        if Self::snapshot(instrument.id,&token)? != source.snapshot {
-            return Err(super::invalid("active triangle snapshot changed"));
-        }
         let params: DirectionalTrianglesParams<B> = serde_json::from_value(active.winner.clone())
             .map_err(|_| super::invalid("invalid active triangle winner"))?;
-        TriangleDetector::from_directional_checkpoint(&active.body,source,&params,active.cursor).map_err(super::detector)
+        let detector = TriangleDetector::from_directional_checkpoint(&active.body,source,&params,active.cursor).map_err(super::detector)?;
+        Ok((detector,token))
     }
 
     /// Only complete, signal-free pages can advance without an atomic publication writer.
     pub(crate) async fn prepare_active_page<const B: bool>(market: &MarketDataClient,
         instrument: &CatalogInstrument, old: &setups_db::continuous::live::ActiveTriangleCheckpoint,
-        closed_through: i64) -> Result<(i64,Vec<u8>),WorkerError> {
+        closed_through: i64) -> Result<(i64,Vec<u8>,Identity),WorkerError> {
         Self::scan_active_page::<B>(market,instrument,old,closed_through,|_| {
             Err(super::invalid("active triangle page requires atomic publication"))
         }).await
@@ -354,25 +358,25 @@ impl VerifiedHistory<'_> {
     #[cfg(all(test, feature = "replay-test-support"))]
     pub(crate) async fn prepare_publication_fixture<const B: bool>(market: &MarketDataClient,
         instrument: &CatalogInstrument, old: &setups_db::continuous::live::ActiveTriangleCheckpoint,
-        closed_through: i64) -> Result<(i64,Vec<u8>,TriangleSetup),WorkerError> {
+        closed_through: i64) -> Result<(i64,Vec<u8>,Identity,TriangleSetup),WorkerError> {
         let mut signal = None;
-        let (next,bytes) = Self::scan_active_page::<B>(market,instrument,old,closed_through,|setup| {
+        let (next,bytes,source) = Self::scan_active_page::<B>(market,instrument,old,closed_through,|setup| {
             if signal.replace(setup).is_some() { return Err(super::invalid("multiple fixture signals")); }
             Ok(())
         }).await?;
-        Ok((next,bytes,signal.ok_or_else(|| super::invalid("missing fixture signal"))?))
+        Ok((next,bytes,source,signal.ok_or_else(|| super::invalid("missing fixture signal"))?))
     }
 
     async fn scan_active_page<const B: bool>(market: &MarketDataClient,
         instrument: &CatalogInstrument, old: &setups_db::continuous::live::ActiveTriangleCheckpoint,
         closed_through: i64, mut on_setup: impl FnMut(TriangleSetup) -> Result<(),WorkerError>)
-        -> Result<(i64,Vec<u8>),WorkerError> {
+        -> Result<(i64,Vec<u8>,Identity),WorkerError> {
         let from = old.cursor;
         let end = closed_through - closed_through % MINUTE_SECONDS;
         if from < 0 || end <= from || end-from > super::PAGE_BARS as i64 * MINUTE_SECONDS {
             return Err(super::invalid("invalid active triangle page"));
         }
-        let mut detector = Self::restore_active_triangle::<B>(market,instrument,old).await?;
+        let (mut detector,captured) = Self::restore_with_token::<B>(market,instrument,old).await?;
         let limit = ((end-from)/MINUTE_SECONDS) as u32;
         let query = CandlesQuery { instrument_id:instrument.id, from_unix:from, to_unix:end,
             after_unix:None, limit:Some(limit) };
@@ -393,10 +397,10 @@ impl VerifiedHistory<'_> {
                 open:c.open,high:c.high,low:c.low,close:c.close,volume:c.volume,quote_turnover:c.quote_turnover });
         }
         let history = VerifiedHistory { source:&old.source,instrument };
-        let confirmed = history.verify(market,history.token(&old.source)?,end,end).await?;
-        if Self::snapshot(instrument.id,&confirmed)? != old.source.snapshot {
-            return Err(super::invalid("active triangle snapshot changed"));
-        }
+        // Appends before the read are allowed. Validate the extended prefix from the pre-read token.
+        let confirmed = history.verify(market,captured,end,end).await?;
+        let mut source = old.source.clone();
+        source.snapshot = Self::snapshot(instrument.id,&confirmed)?;
         let invalid = |_| super::invalid("invalid active triangle OHLCV");
         for item in exact_minutes(instrument.id,from,end,&candles).map_err(invalid)? {
             let (at,row) = item.map_err(invalid)?;
@@ -405,7 +409,7 @@ impl VerifiedHistory<'_> {
                 on_setup(setup)?;
             }
         }
-        Ok((detector.next_open_at(),detector.encode_checkpoint(&old.source).map_err(super::detector)?))
+        Ok((detector.next_open_at(),detector.encode_checkpoint(&source).map_err(super::detector)?,source))
     }
 
     #[cfg(all(test, feature = "replay-test-support"))]
