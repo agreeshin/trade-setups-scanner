@@ -291,27 +291,27 @@ pub(super) async fn directional_no_winner_in(tx: &mut Transaction<'_, Postgres>,
 }
 
 /// A completed generation no longer has a runtime identity or an active process head.
-pub async fn completed_directional(pool: &PgPool, job: &ChainJob, accepted: bool) -> Result<Option<(Value,Value)>, DbError> {
+pub async fn completed_directional(pool: &PgPool, job: &ChainJob) -> Result<Option<(Value,Value,bool)>, DbError> {
     let mut tx = pool.begin().await?;
     if !scheduler::owns(&mut tx, &job.lease).await? { return Err(DbError::Json("directional lease lost".into())); }
-    let saved = sqlx::query_as::<_,(Value,Value)>(r#"select s.result,g.result from continuous_generations g
+    let saved = sqlx::query_as::<_,(Value,Value,bool)>(r#"select s.result,g.result,g.accepted from continuous_generations g
         join optimization_studies s on s.id=g.study_id and s.continuous_generation_id=g.id
         where g.id=$1 and g.owner_id=$2 and g.algorithm_id=$3 and g.config_revision=$4 and g.slot_id=$5
         and g.study_id=$6 and g.lease_token=$7 and g.spec=$8 and g.observation_cutoff=$9
-        and g.execution_started_at=$10 and g.research_deadline=$11 and g.status='completed' and g.accepted=$12
+        and g.execution_started_at=$10 and g.research_deadline=$11 and g.status='completed' and g.accepted is not null
         and s.status='completed' and s.origin='continuous' and s.owner_id=g.owner_id and s.progress=s.result->'progress'
         and case when g.accepted then exists(select 1 from adaptive_profile_handoffs h
             where h.generation_id=g.id and h.owner_id=g.owner_id and h.slot_id=g.slot_id and h.version=1)
             else not exists(select 1 from adaptive_profile_handoffs where generation_id=g.id) end
-        and (jsonb_typeof(g.result->'best')='object' or (g.result='{"best":null,"reason":"no_winner"}'::jsonb
+        and (jsonb_typeof(g.result->'best')='object' or (not g.accepted and g.result='{"best":null,"reason":"no_winner"}'::jsonb
         and g.replay_batch_id is null and g.replay_manifest is null and g.expectancy_artifact_id is null
         and not exists(select 1 from replay_batches where continuous_generation_id=g.id)
         and not exists(select 1 from replay_runs where continuous_generation_id=g.id)))"#)
         .bind(job.generation_id).bind(&job.lease.owner_id).bind(&job.algorithm_id).bind(job.config_revision)
         .bind(job.slot_id).bind(job.study_id).bind(job.lease.token).bind(&job.spec).bind(job.observation_cutoff)
-        .bind(job.execution_started_at).bind(job.research_deadline).bind(accepted).fetch_optional(&mut *tx).await?;
-    if let Some((_, result)) = &saved && result["best"].is_object() {
-        verify_directional_original(&mut tx, job, result, accepted).await?;
+        .bind(job.execution_started_at).bind(job.research_deadline).fetch_optional(&mut *tx).await?;
+    if let Some((_, result, accepted)) = &saved && result["best"].is_object() {
+        verify_directional_original(&mut tx, job, result, *accepted).await?;
     }
     tx.commit().await?;
     Ok(saved)

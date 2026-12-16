@@ -3518,12 +3518,13 @@ mod evaluation_tests {
         let cancel = CancellationToken::new();
         let mut previous_gate = None;
         let mut previous_batch = None;
-        for ((id, side, losses, threshold, min_closed, expired, integrated), interrupt_search) in [("triangles_bullish", "long"), ("triangles_bearish", "short")]
+        for ((id, side, losses, threshold, min_closed, expired, integrated), interrupt_search, unified) in [("triangles_bullish", "long"), ("triangles_bearish", "short")]
             .into_iter().flat_map(|(id, side)| [(0,1.125), (0,1.5), (1,1.125), (3,1.125), (1,1.5), (3,1.5)]
                 .map(|(losses,threshold)| (id, side, losses, threshold, 1, false, false)).into_iter()
                 .chain([(id, side, 0, 1.125, 2, false, false), (id, side, 0, 1.125, 1, true, false)])
                 .chain([(1.125,1),(1.5,1),(1.125,2)].map(|(t,m)| (id,side,0,t,m,false,true)))
-                .map(|case| (case,false)).chain([((id,side,0,1.125,1,false,true),true)])) {
+                .flat_map(|case| std::iter::once((case,false,false)).chain(case.6.then_some((case,false,true))))
+                .chain([((id,side,0,1.125,1,false,true),true,false)])) {
             let market = mixed_market().1;
             let config = serde_json::from_value(json!({
                 "minMeanExpectancy":threshold,
@@ -3603,10 +3604,56 @@ mod evaluation_tests {
                     owner_id=$2 and slot_id=$3 and status='pending' and version=1 and error is null
                     from adaptive_profile_handoffs where generation_id=$1")
                     .bind(job.generation_id).bind(id).bind(job.slot_id).fetch_all(&pool).await.unwrap();
-                assert_eq!(finalize(&resumed).await.unwrap_err().code,"search_result_missing");
                 let now = deadline - chrono::Duration::seconds(5);
                 let stopped = CancellationToken::new();
                 stopped.cancel();
+                if unified {
+                    let run = async |j: &scheduler::ChainJob, at, cancel: &CancellationToken, shutdown: &CancellationToken|
+                        crate::continuous::runtime::run_and_finalize_directional_chain(&pool,j,&runtime,&budget,cancel,shutdown,at).await;
+                    assert_eq!(run(&resumed,now,&stopped,&shutdown).await.unwrap_err().code,"chain_interrupted");
+                    assert_eq!(run(&resumed,now,&cancel,&stopped).await.unwrap_err().code,"chain_suspended");
+                    assert!(run(&job,now,&cancel,&shutdown).await.is_err());
+                    let initial = recovery::load(&pool,&resumed,&identity(&resumed)).await.unwrap();
+                    assert!(initial.snapshot_committed && initial.search_result.is_none() && initial.checkpoint.is_none()
+                        && !initial.replay_committed && initial.gate.is_none());
+                    let winner = min_closed == 1;
+                    let accepted = winner && threshold == 1.125;
+                    let committed = async || sqlx::query_as::<_,(String,String,String,i32,Option<i64>,Option<String>,Option<String>,serde_json::Value)>(
+                        "select g.xmin::text,s.xmin::text,p.xmin::text,p.next_slot,e.id,e.xmin::text,o.xmin::text,g.result
+                         from continuous_generations g join optimization_studies s on s.id=g.study_id
+                         join continuous_processes p on p.owner_id=g.owner_id and p.algorithm_id=g.algorithm_id
+                         left join study_expectancy_artifacts e on e.id=g.expectancy_artifact_id and e.source_study_id=s.id
+                         left join study_original_outcomes o on o.artifact_id=e.id and o.source_key=e.artifact_key
+                         where g.id=$1 and g.status='completed' and g.phase='completed' and g.accepted=$2 and s.status='completed'
+                         and g.result->'best'=s.result->'best' and (g.expectancy_artifact_id is not null)=$3
+                         and (g.replay_batch_id is not null)=$3 and p.active_generation_id is null and p.active_study_id is null
+                         and not exists(select 1 from continuous_runtime_artifacts where generation_id=g.id)
+                         and not exists(select 1 from continuous_frozen_chunks where generation_id=g.id)")
+                        .bind(job.generation_id).bind(accepted).bind(winner).fetch_one(&pool).await.unwrap();
+                    run(&resumed,now,&cancel,&shutdown).await.unwrap();
+                    let saved = committed().await;
+                    let pending = handoffs().await;
+                    assert_eq!(pending.len(),usize::from(accepted));
+                    assert!(pending.iter().all(|(xmin,valid)| *valid && xmin == &saved.0));
+                    assert_eq!(saved.7["recommendation"].is_object(),accepted);
+                    if accepted { assert_eq!(saved.7["recommendation"]["direction"],side); }
+                    if winner {
+                        assert_eq!(saved.7["meanExpectancy"],1.125);
+                        assert!(saved.6.is_some());
+                        let original = setups_db::study_display::original_observed(&pool,id,job.study_id,saved.4,"UTC").await.unwrap().unwrap();
+                        assert_eq!(original.daily[0].mean_r,Some(2.));
+                    } else { assert_eq!(saved.7,json!({"best":null,"reason":"no_winner"})); }
+                    assert!(run(&job,now,&cancel,&shutdown).await.is_err());
+                    run(&resumed,deadline+chrono::Duration::hours(1),&cancel,&shutdown).await.unwrap();
+                    assert_eq!(committed().await,saved);
+                    assert_eq!(handoffs().await,pending);
+                    budget.assert_compute_released();
+                    assert!(db::stop(&pool,id,id).await.unwrap());
+                    scheduler::drain_stops(&pool,&next).await.unwrap();
+                    scheduler::release(&pool,&next).await.unwrap();
+                    continue;
+                }
+                assert_eq!(finalize(&resumed).await.unwrap_err().code,"search_result_missing");
                 assert_eq!(chain(&resumed,now,&stopped,&shutdown).await.err().unwrap().code,"chain_interrupted");
                 assert_eq!(chain(&resumed,now,&cancel,&stopped).await.err().unwrap().code,"chain_suspended");
                 let initial = recovery::load(&pool,&resumed,&identity(&resumed)).await.unwrap();

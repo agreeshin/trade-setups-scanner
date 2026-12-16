@@ -201,13 +201,27 @@ pub(crate) async fn finalize_directional_accepted(
     finalize_directional(pool,job,config,budget,cancel,DirectionalExit::Accepted).await
 }
 
-enum DirectionalExit { NoWinner, Rejected, Accepted }
+/// Unlike run_directional_chain, this entry point commits the verified outcome.
+#[allow(dead_code)]
+pub(crate) async fn run_and_finalize_directional_chain(
+    pool: &PgPool, job: &ChainJob, config: &ContinuousRuntimeConfig,
+    budget: &Arc<crate::resources::ComputeBudget>, cancel: &CancellationToken, shutdown: &CancellationToken,
+    #[cfg(test)] now: chrono::DateTime<chrono::Utc>,
+) -> Result<(), JobError> {
+    finalize_directional(pool,job,config,budget,cancel,DirectionalExit::Run { shutdown, #[cfg(test)] now }).await
+}
+
+enum DirectionalExit<'a> {
+    NoWinner, Rejected, Accepted,
+    Run { shutdown: &'a CancellationToken, #[cfg(test)] now: chrono::DateTime<chrono::Utc> },
+}
 
 async fn finalize_directional(
     pool: &PgPool, job: &ChainJob, config: &ContinuousRuntimeConfig,
-    budget: &Arc<crate::resources::ComputeBudget>, cancel: &CancellationToken, expected: DirectionalExit,
+    budget: &Arc<crate::resources::ComputeBudget>, cancel: &CancellationToken, expected: DirectionalExit<'_>,
 ) -> Result<(), JobError> {
     if cancel.is_cancelled() { return Err(interrupted()); }
+    if let DirectionalExit::Run { shutdown, .. } = expected { check_shutdown(shutdown)?; }
     let (spec, context) = super::directional_study_request(job, &config.optimizer)
         .map_err(|e| JobError::new("invalid_persisted_spec", e))?;
     let persistence = Persistence::default();
@@ -215,13 +229,13 @@ async fn finalize_directional(
         .ok_or_else(|| JobError::new("resource_limit", "Directional finalization exceeds available budget"));
     {
         let _grant = reserve()?;
-        let accepted = matches!(expected, DirectionalExit::Accepted);
-        if let Some((value,saved)) = persistence.call("completed", || recovery::completed_directional(pool,job,accepted)).await? {
+        if let Some((value,saved,accepted)) = persistence.call("completed", || recovery::completed_directional(pool,job)).await? {
             let result = decode_directional_result(value.clone(), &spec)?;
             if json!(result) != value { return Err(invalid_gate()); }
-            match expected {
-                DirectionalExit::NoWinner if saved == json!({"best":null,"reason":"no_winner"}) => validate_no_winner(&result,&spec)?,
-                DirectionalExit::Rejected | DirectionalExit::Accepted => {
+            match (expected, saved["best"].is_object(), accepted) {
+                (DirectionalExit::NoWinner | DirectionalExit::Run { .. }, false, false) => validate_no_winner(&result,&spec)?,
+                (DirectionalExit::Rejected, true, false) | (DirectionalExit::Accepted, true, true)
+                | (DirectionalExit::Run { .. }, true, _) => {
                     let best = result.best.ok_or_else(invalid_gate)?;
                     let analysis = serde_json::from_value(saved["analytics"].clone()).map_err(|_|invalid_gate())?;
                     let selected: core::RobustCell = serde_json::from_value(saved["selectedCell"].clone()).map_err(|_|invalid_gate())?;
@@ -235,7 +249,11 @@ async fn finalize_directional(
             return Ok(());
         }
     }
-    let gate = directional_outcome(pool,job,config,budget,cancel).await?;
+    let gate = match expected {
+        DirectionalExit::Run { shutdown, #[cfg(test)] now } =>
+            run_directional_chain(pool,job,config,budget,cancel,shutdown,#[cfg(test)] now,#[cfg(test)] None).await?,
+        _ => directional_outcome(pool,job,config,budget,cancel).await?,
+    };
     match expected {
         DirectionalExit::NoWinner if gate.accepted || gate.mean.is_some() || gate.selected.is_some() || gate.result != json!({"best":null,"reason":"no_winner"}) =>
             return Err(JobError::new("directional_winner_present", "Only a confirmed no-winner search can be finalized")),
@@ -246,6 +264,7 @@ async fn finalize_directional(
         _ => (),
     }
     let _grant = reserve()?;
+    if let DirectionalExit::Run { shutdown, .. } = expected { check_shutdown(shutdown)?; }
     if cancel.is_cancelled() || !persistence.call("finalize", || db::finalize(pool,job,&gate.result,gate.accepted,gate.mean,gate.selected.as_ref())).await? {
         return Err(interrupted());
     }
