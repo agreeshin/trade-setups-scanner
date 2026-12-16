@@ -369,15 +369,48 @@ async fn pending_control_current(
         .bind(fence.config_revision).bind(fence.attempt).fetch_one(&mut **tx).await?)
 }
 
-/// Test-only pending bytes in the disposable worker database, not active checkpoints.
-#[cfg(feature = "replay-test-support")]
-pub async fn save_directional_fixture(
-    pool: &PgPool, fence: &WarmupLease, instrument: i64, source: &Value, bytes: &[u8],
+/// A pending anchor is write-once, including across releases and reclaims.
+pub async fn save_pending_triangle(
+    pool: &PgPool, fence: &WarmupLease, instrument: i64, source: &setups_indicators::Identity, bytes: &[u8],
 ) -> Result<bool, DbError> {
+    let init = &fence.initialization;
+    let at = init.anchor_close_unix;
+    let Some((category, symbol)) = source.instrument.split_once(':') else { return Ok(false) };
+    let key = format!("{}/{category}/{symbol}", source.venue);
+    if instrument <= 0 || bytes.is_empty() || bytes.len() > setups_indicators::MAX_CHECKPOINT_BYTES
+        || init.version != 1 || init.detector_from_open_unix != 0 || at.checked_add(60) != Some(init.emit_from_close_unix)
+        || source.timeframe != setups_indicators::Timeframe::MINUTE || source.source != "closed"
+        || source.canonical_start < 0 || source.canonical_start >= at || source.canonical_start % 60 != 0
+        || source.snapshot.len() + 20 > 128 || source.snapshot.chars().any(char::is_control)
+        || !source.snapshot.strip_prefix(&format!("ft:{instrument}:"))
+            .and_then(|s| s.rsplit_once(':')).is_some_and(|(epoch, rev)| !epoch.is_empty()
+                && rev.len() <= 19 && rev.bytes().all(|b| b.is_ascii_digit()) && rev.parse::<i64>().is_ok()) {
+        return Ok(false);
+    }
+    // Validate the actual codec, side and winner before taking the shared lane lock.
+    let Some((spec, winner)) = sqlx::query_as::<_,(Value,Value)>("select spec,result->'best'->'params'
+        from continuous_generations where id=$1 and slot_id=$2 and owner_id=$3 and algorithm_id=$4 and accepted")
+        .bind(fence.generation_id).bind(fence.slot_id).bind(&fence.owner_id).bind(&fence.algorithm_id)
+        .fetch_optional(pool).await? else { return Ok(false) };
+    fn matches<const B: bool>(spec: &Value, winner: &Value, source: &setups_indicators::Identity,
+        at: i64, bytes: &[u8]) -> Result<bool, DbError> {
+        use setups_domain::triangles::DirectionalTrianglesParams;
+        let identity = DirectionalTrianglesParams::<B>::IDENTITY;
+        let params: DirectionalTrianglesParams<B> = serde_json::from_value(winner.clone()).map_err(crate::json_error)?;
+        Ok(spec["algorithmId"] == identity.algorithm_id && spec["algorithmVersion"] == identity.version
+            && spec["direction"] == if B { "long" } else { "short" }
+            && setups_detector::triangles::TriangleDetector::from_directional_checkpoint(bytes, source, &params, at).is_ok())
+    }
+    if !scope_keys(&spec)?.contains(&key) || !match fence.algorithm_id.as_str() {
+        "triangles_bullish" => matches::<true>(&spec,&winner,source,at,bytes)?,
+        "triangles_bearish" => matches::<false>(&spec,&winner,source,at,bytes)?,
+        _ => false,
+    } { return Ok(false); }
     let mut tx = pool.begin().await?;
     control_timeouts(&mut tx).await?;
-    if !matches!(fence.algorithm_id.as_str(), "triangles_bullish" | "triangles_bearish")
-        || !lock_pending(&mut tx, fence).await? {
+    if !lock_pending(&mut tx, fence).await? || !sqlx::query_scalar::<_,bool>(
+        "select value->'enabled'='true'::jsonb from settings where key='live' for share")
+        .fetch_optional(&mut *tx).await?.unwrap_or(false) {
         return Ok(false);
     }
     sqlx::query("select id from adaptive_live_warmup_lane where id=1 for update")
@@ -385,18 +418,49 @@ pub async fn save_directional_fixture(
     if !pending_control_current(&mut tx, fence).await? || !lease_current(&mut tx, fence).await? {
         return Ok(false);
     }
-    let saved = sqlx::query("insert into directional_fixture(generation_id,instrument_id,source,cursor_at,body)
-        select id,$2,$3,$4,$5 from continuous_generations where id=$1 and accepted and status='completed'
-        and live_initialization=$6 and live_init_deadline>clock_timestamp()
-        on conflict(generation_id,instrument_id) do update set body=excluded.body
-        where directional_fixture.source=excluded.source and directional_fixture.cursor_at=excluded.cursor_at")
-        .bind(fence.generation_id).bind(instrument).bind(source).bind(fence.initialization.anchor_close_unix)
-        .bind(bytes).bind(json!(fence.initialization)).execute(&mut *tx).await?;
-    if saved.rows_affected() != 1 || !lease_current(&mut tx, fence).await? {
+    let current = sqlx::query("select g.id from continuous_generations g join adaptive_profiles p
+        on p.id=g.slot_id and p.accepted_generation_id=g.id where g.id=$1 and p.control_revision=$2
+        and g.accepted and g.status='completed' and g.live_initialization=$3 and g.live_init_deadline>clock_timestamp()
+        and g.spec=$4 and g.result->'best'->'params'=$5 for share of g")
+        .bind(fence.generation_id).bind(fence.config_revision).bind(json!(init)).bind(spec).bind(winner)
+        .fetch_optional(&mut *tx).await?;
+    if current.is_none() { return Ok(false); }
+    let source = json!(source);
+    let saved = sqlx::query("insert into triangle_pending_checkpoints(generation_id,instrument_id,instrument_key,source,cursor_at,body)
+        values($1,$2,$3,$4,$5,$6) on conflict do nothing")
+        .bind(fence.generation_id).bind(instrument).bind(&key).bind(&source).bind(at).bind(bytes).execute(&mut *tx).await?;
+    if saved.rows_affected() == 0 && !sqlx::query_scalar::<_,bool>("select exists(select 1 from triangle_pending_checkpoints
+        where generation_id=$1 and instrument_id=$2 and instrument_key=$3 and source=$4 and cursor_at=$5 and body=$6)")
+        .bind(fence.generation_id).bind(instrument).bind(key).bind(source).bind(at).bind(bytes).fetch_one(&mut *tx).await? {
+        return Ok(false);
+    }
+    if !lease_current(&mut tx, fence).await? {
         return Ok(false);
     }
     tx.commit().await?;
     Ok(true)
+}
+
+/// Return the original proof for guarded verification before decoding, never a fresh snapshot.
+pub async fn read_pending_triangle(pool: &PgPool, fence: &WarmupLease, instrument: i64)
+    -> Result<Option<(setups_indicators::Identity, i64, Vec<u8>)>, DbError> {
+    let row = sqlx::query_as::<_,(sqlx::types::Json<setups_indicators::Identity>,i64,Vec<u8>)>(
+        "select d.source,d.cursor_at,d.body from triangle_pending_checkpoints d
+         join continuous_generations g on g.id=d.generation_id
+         join continuous_slots s on s.id=g.slot_id and s.pending_generation_id=g.id
+         join adaptive_live_controls p on p.id=s.id
+         join adaptive_live_warmup_lane w on w.id=1 and w.generation_id=g.id and w.slot_id=s.id
+         where g.id=$1 and d.instrument_id=$2 and s.id=$3 and s.owner_id=$4 and s.algorithm_id=$5
+           and p.desired_running and p.config_revision=$6 and p.config->'adaptiveEnabled'='true'::jsonb
+           and w.lease_owner=$7 and w.lease_token=$8 and w.lease_until>clock_timestamp()
+           and g.live_init_status='running' and g.live_init_attempts=$9 and g.live_init_deadline>clock_timestamp()
+           and g.live_initialization=$10 and d.cursor_at=$11 and g.accepted and g.status='completed'
+           and exists(select 1 from adaptive_profiles a where a.id=s.id and a.accepted_generation_id=g.id)
+           and exists(select 1 from settings where key='live' and value->'enabled'='true'::jsonb)")
+        .bind(fence.generation_id).bind(instrument).bind(fence.slot_id).bind(&fence.owner_id).bind(&fence.algorithm_id)
+        .bind(fence.config_revision).bind(&fence.worker).bind(fence.token).bind(fence.attempt)
+        .bind(json!(fence.initialization)).bind(fence.initialization.anchor_close_unix).fetch_optional(pool).await?;
+    Ok(row.map(|(source,at,body)| (source.0,at,body)))
 }
 
 /// Capture control-plane facts BEFORE a terminal transition clears them. Never
@@ -983,7 +1047,7 @@ pub async fn prepare_directional_fixture(
     let spec = sqlx::query_scalar::<_,Value>("select g.spec from continuous_slots s
         join continuous_generations g on g.id=s.pending_generation_id
         join adaptive_profiles p on p.id=s.id and p.accepted_generation_id=g.id
-        join directional_fixture d on d.generation_id=g.id
+        join triangle_pending_checkpoints d on d.generation_id=g.id
         where s.id=$1 and s.pending_status='ready' and s.readiness_frontier=$2
           and s.active_generation_id is null and s.live_watermark is null and p.control_revision=$3
           and not exists(select 1 from adaptive_live_checkpoints c where c.slot_id=s.id)
@@ -1398,6 +1462,8 @@ pub(super) async fn supersede_pending(
     .fetch_one(&mut **tx)
     .await?;
     if let Some(previous) = previous {
+        sqlx::query("delete from triangle_pending_checkpoints where generation_id=$1")
+            .bind(previous).execute(&mut **tx).await?;
         sqlx::query("update continuous_generations set live_init_status='superseded',live_init_deadline=null,live_init_next_attempt_at=null where id=$1")
             .bind(previous).execute(&mut **tx).await?;
         // Fence the old worker now. Keep its occupied 30s lease until expiry;

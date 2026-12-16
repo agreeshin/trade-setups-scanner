@@ -41,6 +41,7 @@ const CHART_DRAWING_DEFAULTS: &str = "0046_chart_drawing_defaults.sql";
 const TRIANGLE_FIXED_CHECKPOINTS: &str = "0047_triangle_fixed_checkpoints.sql";
 const TRIANGLE_FIXED_IDENTITY: &str = "0048_triangle_fixed_identity.sql";
 const TRIANGLE_FIXED_EMIT_FROM: &str = "0049_triangle_fixed_emit_from.sql";
+const TRIANGLE_PENDING_CHECKPOINTS: &str = "0050_triangle_pending_checkpoints.sql";
 #[cfg(test)]
 #[path = "native_hot_schema_tests.rs"]
 mod native_hot_schema_tests;
@@ -85,6 +86,7 @@ const MIGRATIONS: &[&str] = &[
     TRIANGLE_FIXED_CHECKPOINTS,
     TRIANGLE_FIXED_IDENTITY,
     TRIANGLE_FIXED_EMIT_FROM,
+    TRIANGLE_PENDING_CHECKPOINTS,
 ];
 
 fn migration_source(name: &str) -> &'static str {
@@ -135,6 +137,7 @@ fn migration_source(name: &str) -> &'static str {
         TRIANGLE_FIXED_CHECKPOINTS => include_str!("../migrations/0047_triangle_fixed_checkpoints.sql"),
         TRIANGLE_FIXED_IDENTITY => include_str!("../migrations/0048_triangle_fixed_identity.sql"),
         TRIANGLE_FIXED_EMIT_FROM => include_str!("../migrations/0049_triangle_fixed_emit_from.sql"),
+        TRIANGLE_PENDING_CHECKPOINTS => include_str!("../migrations/0050_triangle_pending_checkpoints.sql"),
         other => unreachable!("unknown migration {other}"),
     }
 }
@@ -261,6 +264,7 @@ mod tests {
                 TRIANGLE_FIXED_CHECKPOINTS,
                 TRIANGLE_FIXED_IDENTITY,
                 TRIANGLE_FIXED_EMIT_FROM,
+                TRIANGLE_PENDING_CHECKPOINTS,
             ]
         );
         let source = migration_source(RUN_NAMES);
@@ -389,7 +393,7 @@ mod tests {
             .fetch_all(&pool).await.unwrap();
         assert_eq!(&after[..history.len()], &history);
         assert_eq!(after[history.len()].0, REPLAY_QUEUE_INDEXES);
-        assert_eq!(after.last().unwrap().0, TRIANGLE_FIXED_EMIT_FROM);
+        assert_eq!(after.last().unwrap().0, TRIANGLE_PENDING_CHECKPOINTS);
         assert_eq!(snapshot().await, before);
         pool.close().await;
         sqlx::query(&format!("drop database {name} with (force)"))

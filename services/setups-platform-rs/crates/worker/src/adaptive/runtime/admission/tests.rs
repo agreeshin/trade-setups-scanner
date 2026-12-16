@@ -323,31 +323,43 @@ async fn check_directional_prefix<const B: bool>(pool: &PgPool, candidate: &live
     assert_eq!(warm.next_open_at(),init.anchor_close_unix);
     let bytes = warm.encode_checkpoint(&source).unwrap();
     assert_eq!(bytes,reference.encode_checkpoint(&source).unwrap());
-    let identity = json!(source);
-    assert!(live::save_directional_fixture(pool,lease,id,&identity,&bytes).await.unwrap());
+    assert!(live::save_pending_triangle(pool,lease,id,&source,&bytes).await.unwrap());
+    assert!(live::save_pending_triangle(pool,lease,id,&source,&bytes).await.unwrap());
     drop(warm);
-    let load = async |generation:i64, instrument:i64| {
-        sqlx::query_as::<_,(Value,i64,Vec<u8>)>("select source,cursor_at,body from directional_fixture
-            where generation_id=$1 and instrument_id=$2")
-            .bind(generation).bind(instrument).fetch_optional(pool).await.unwrap()
+    // Same valid codec, winner, source and cursor, but different detector history.
+    let mut other = TriangleDetector::new_directional(params.clone(),start).unwrap();
+    for &(at,mut row) in &prefix {
+        if at+60 == init.anchor_close_unix { row.high = Fixed::from_units(row.high.units()+Fixed::SCALE).unwrap(); }
+        other.step(at,Some(row)).unwrap();
+    }
+    let changed = other.encode_checkpoint(&source).unwrap();
+    assert_ne!(changed,bytes);
+    TriangleDetector::from_directional_checkpoint(&changed,&source,&params,init.anchor_close_unix).unwrap();
+    assert!(!live::save_pending_triangle(pool,lease,id,&source,&changed).await.unwrap());
+    let load = async |holder:&live::WarmupLease, instrument:i64| {
+        live::read_pending_triangle(pool,holder,instrument).await.unwrap()
     };
-    assert!(load(-1,id).await.is_none());
-    assert!(load(p.generation_id,id+1).await.is_none());
-    let original = load(p.generation_id,id).await.unwrap();
-    assert_eq!(original,(identity.clone(),init.anchor_close_unix,bytes));
+    let mut wrong = lease.clone();
+    wrong.generation_id = -1;
+    assert!(load(&wrong,id).await.is_none());
+    assert!(load(lease,id+1).await.is_none());
+    let original = load(lease,id).await.unwrap();
+    assert_eq!(original,(source.clone(),init.anchor_close_unix,bytes));
     assert!(live::release_pending_warmup(pool,lease).await.unwrap());
     // Reuse stale metadata so only the durable initializer can preserve the first anchor.
     let retry = live::claim_directional_fixture(pool,candidate,"retry",7200).await.unwrap().unwrap();
     assert_eq!(&retry.initialization,init);
     assert!(retry.token > lease.token);
-    assert!(!live::save_directional_fixture(pool,lease,id,&identity,b"stale").await.unwrap());
+    assert!(load(lease,id).await.is_none());
+    assert!(!live::save_pending_triangle(pool,lease,id,&source,&original.2).await.unwrap());
+    assert!(live::save_pending_triangle(pool,&retry,id,&source,&original.2).await.unwrap());
     let mut foreign = source.clone();
-    foreign.snapshot.push_str("/2");
-    assert!(!live::save_directional_fixture(pool,&retry,id,&json!(foreign),b"foreign").await.unwrap());
-    let stored = load(retry.generation_id,id).await.unwrap();
+    foreign.snapshot = format!("ft:{id}:fixture:2");
+    let foreign_bytes = reference.encode_checkpoint(&foreign).unwrap();
+    assert!(!live::save_pending_triangle(pool,&retry,id,&foreign,&foreign_bytes).await.unwrap());
+    let stored = load(&retry,id).await.unwrap();
     assert_eq!(stored,original);
     let (saved,cursor,body) = stored;
-    let saved: setups_indicators::Identity = serde_json::from_value(saved).unwrap();
     assert_eq!(saved,source);
     assert_eq!(cursor,retry.initialization.anchor_close_unix);
     assert!(TriangleDetector::from_directional_checkpoint(&body,&foreign,&params,cursor).is_err());
@@ -372,7 +384,7 @@ async fn check_directional_prefix<const B: bool>(pool: &PgPool, candidate: &live
             fault.send(true).unwrap();
             let err = restore().await.err().expect("invalid source must prevent restore");
             assert!(err.to_string().contains("triangle history changed or unproven"));
-            assert_eq!(load(retry.generation_id,id).await.unwrap(),original);
+            assert_eq!(load(&retry,id).await.unwrap(),original);
             fault.send(false).unwrap();
             assert_pending("warming",None).await;
             let restored = restore().await.unwrap();
@@ -395,8 +407,7 @@ async fn check_directional_prefix<const B: bool>(pool: &PgPool, candidate: &live
             assert_pending("ready",Some(3600)).await;
             // Re-read after ready; the earlier restore is not a promotion proof.
             let prepare = async |holder: &live::WarmupLease, profile: &ActiveAdaptiveSlot| {
-                let (proof,at,bytes) = load(retry.generation_id,id).await.unwrap();
-                let proof: setups_indicators::Identity = serde_json::from_value(proof).unwrap();
+                let (proof,at,bytes) = load(&retry,id).await.unwrap();
                 assert_eq!(proof,saved);
                 assert_eq!(at,frontier);
                 let token = VerifiedHistory::verify_fixture(&market,&instrument,&proof,None,at,at).await?;
@@ -422,7 +433,7 @@ async fn check_directional_prefix<const B: bool>(pool: &PgPool, candidate: &live
             assert_pending("ready",Some(3600)).await;
             assert!(prepare(&retry,p).await.unwrap());
             assert_pending("ready",Some(3600)).await;
-            assert_eq!(load(retry.generation_id,id).await.unwrap(),original);
+            assert_eq!(load(&retry,id).await.unwrap(),original);
             restored
         } => result,
         result = &mut server => panic!("loopback stopped: {result:?}"),
@@ -502,9 +513,7 @@ async fn directional_claim_shared_lane_pg() {
             assert!(live::claim_directional_fixture(&pool,&wrong,"invalid",3600).await.unwrap().is_none());
             assert_eq!(snapshot(&pool,generation).await,before);
         }
-        sqlx::query("create table directional_fixture(generation_id bigint references continuous_generations(id),
-            instrument_id bigint, source jsonb not null, cursor_at bigint not null, body bytea not null,
-            primary key(generation_id,instrument_id))").execute(&pool).await.unwrap();
+        setups_db::settings_set(&pool,"live",&json!({"enabled":true})).await.unwrap();
         for i in 0..2 {
             let p = &candidates[i].profile;
             let peer = &candidates[1-i];
