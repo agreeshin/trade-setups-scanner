@@ -11,6 +11,40 @@ use tokio::sync::{Notify,watch};
 use tokio::time::Instant as LeaseInstant;
 use tokio_util::sync::CancellationToken;
 
+/// In-memory input only. Keep the reservation until the last prefix is dropped.
+#[allow(dead_code)]
+pub(crate) struct DirectionalSnapshot {
+    pub spec: StudyRequest,
+    pub context: ContinuousContext,
+    pub snapshots: Vec<snapshot::exact::ExactSnapshot>,
+    pub catalog: setups_mdclient::InstrumentsResponse,
+    _memory: crate::resources::ComputeLease,
+}
+
+#[allow(dead_code)]
+pub(crate) async fn acquire_directional_snapshot(
+    job: &ChainJob, config: &ContinuousRuntimeConfig, url: &str, key: &str,
+    budget: &Arc<crate::resources::ComputeBudget>, cancel: &CancellationToken,
+) -> Result<DirectionalSnapshot, JobError> {
+    let (spec, context) = super::directional_study_request(job, &config.optimizer)
+        .map_err(|message| JobError::new("invalid_persisted_spec", message))?;
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Err(JobError::new("cancelled", "Directional snapshot cancelled")),
+        result = async {
+            let limit = snapshot::exact::continuous_prefix_budget(&spec.instruments, context.observation_cutoff,
+                url, key, config.optimizer.max_snapshot_bytes, budget, cancel).await?;
+            let mut memory = budget.reserve_replay(limit as u64).await
+                .map_err(|_| JobError::new("resource_limit", "Continuous snapshot exceeds shared memory budget"))?;
+            let (snapshots, catalog, retained) = snapshot::exact::acquire_accounted(
+                &spec.instruments, context.observation_cutoff, url, key, limit, cancel, 0,
+            ).await?;
+            memory.trim_replay(retained as u64, 0);
+            Ok(DirectionalSnapshot { spec, context, snapshots, catalog, _memory: memory })
+        } => result,
+    }
+}
+
 // Continuous-only native dispatch; the optimizer registry remains unchanged.
 #[allow(dead_code)]
 #[path = "resistance_runtime.rs"]

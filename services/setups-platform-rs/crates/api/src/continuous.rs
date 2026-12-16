@@ -168,7 +168,6 @@ pub fn normalize_config(
 }
 
 /// Validate the scheduler's frozen coordinates without admitting a runtime adapter.
-#[allow(dead_code)]
 pub(crate) fn directional_study_request(
     job: &db::scheduler::ChainJob,
     limits: &OptimizationConfig,

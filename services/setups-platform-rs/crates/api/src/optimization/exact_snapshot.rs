@@ -575,23 +575,58 @@ pub(crate) async fn acquire_scope(
 /// Admission reads identity and prefix bounds only. The worker captures a fresh guarded snapshot.
 pub(crate) async fn actual_prefixes(instruments: &[setups_optimizer::StudyInstrument], cutoff: i64, url: &str, key: &str)
     -> Result<Vec<(i64,i64)>, JobError> {
+    guarded_prefixes(instruments, cutoff, url, key, 32 << 20, &CancellationToken::new()).await
+}
+
+async fn guarded_prefixes(instruments: &[setups_optimizer::StudyInstrument], cutoff: i64, url: &str, key: &str,
+    limit: usize, cancel: &CancellationToken) -> Result<Vec<(i64,i64)>, JobError> {
     use futures::{stream, StreamExt, TryStreamExt};
     let reader=Reader {client:reqwest::Client::new(),url:url.trim_end_matches('/'),key,
-        budget:SnapshotBudget {limit:32<<20,setting:"preflight_metadata_bytes"},cancel:&CancellationToken::new()};
-    let (catalog,_)=resolved_catalog(&reader,instruments).await?;
+        budget:SnapshotBudget {limit,setting:"preflight_metadata_bytes"},cancel};
+    let (catalog, retained)=resolved_catalog(&reader,instruments).await?;
+    // The catalog and collected bounds stay live while up to four guards decode.
+    let parallel = instruments.len().clamp(1, 4);
+    let available = limit.saturating_sub(retained + instruments.len() * size_of::<(i64, i64)>());
+    let guard_retained = limit - (available / parallel).saturating_sub(CONTROL_BYTES);
     let check=async |index:usize| {
         let id=catalog_id(&catalog,&instruments[index])?;
-        let (start,_)=reader.guard(id,cutoff,None,CONTROL_BYTES).await?;
+        let (start,_)=reader.guard(id,cutoff,None,guard_retained).await?;
         if start>=cutoff || !(1..=i32::MAX as i64).contains(&id) {return Err(invalid());}
         Ok((id,start))
     };
-    stream::iter((0..instruments.len()).map(|i|check(i))).buffered(4).try_collect().await
+    stream::iter((0..instruments.len()).map(|i|check(i))).buffered(parallel).try_collect().await
+}
+
+pub(crate) async fn continuous_prefix_budget(
+    instruments: &[setups_optimizer::StudyInstrument], cutoff: i64, url: &str, key: &str,
+    ceiling: usize, budget: &std::sync::Arc<crate::resources::ComputeBudget>, cancel: &CancellationToken,
+) -> Result<usize, JobError> {
+    // Drop the metadata reservation before waiting for the whole scope, never hold two grants.
+    let metadata = ceiling.min(32 << 20);
+    let _lease = budget.reserve_replay(metadata as u64).await
+        .map_err(|_| JobError::new("resource_limit", "Continuous catalog exceeds shared memory budget"))?;
+    let prefixes = guarded_prefixes(instruments, cutoff, url, key, metadata, cancel).await?;
+    // Sequential pages share one catalog / HTTP allowance. Count canonical warmup, spare
+    // vector capacity and both allocations during growth; never shorten the read range.
+    let peak = prefixes.into_iter().fold(metadata, |bytes, (_, origin)| {
+        let minutes = ((cutoff - origin) / 60) as usize;
+        bytes.saturating_add(CONTROL_BYTES).saturating_add(minutes.saturating_mul(4 * size_of::<(i64, ExactOhlcv)>()))
+    });
+    Ok(peak.min(ceiling))
 }
 
 pub(crate) async fn acquire_instruments(
     instruments: &[setups_optimizer::StudyInstrument], cutoff: i64, url: &str, key: &str,
     limit: usize, cancel: &CancellationToken, reserved_start: i64,
 ) -> Result<(Vec<ExactSnapshot>, InstrumentsResponse), JobError> {
+    let (snapshots, catalog, _) = acquire_accounted(instruments, cutoff, url, key, limit, cancel, reserved_start).await?;
+    Ok((snapshots, catalog))
+}
+
+pub(crate) async fn acquire_accounted(
+    instruments: &[setups_optimizer::StudyInstrument], cutoff: i64, url: &str, key: &str,
+    limit: usize, cancel: &CancellationToken, reserved_start: i64,
+) -> Result<(Vec<ExactSnapshot>, InstrumentsResponse, usize), JobError> {
     let reader = Reader {
         client: reqwest::Client::new(), url: url.trim_end_matches('/'), key,
         budget: SnapshotBudget { limit, setting: "max_snapshot_bytes" }, cancel,
@@ -604,7 +639,7 @@ pub(crate) async fn acquire_instruments(
         retained+=snapshot.retained_bytes()-size_of::<ExactSnapshot>();
         snapshots.push(snapshot);
     }
-    Ok((snapshots,catalog))
+    Ok((snapshots, catalog, retained))
 }
 
 pub(crate) fn catalog_id(catalog: &InstrumentsResponse, instrument: &setups_optimizer::StudyInstrument) -> Result<i64, JobError> {
@@ -3466,6 +3501,84 @@ mod evaluation_tests {
             second.stop().await;
         }).await.expect("directional pause/restart/play timed out");
         pool.close().await;
+    }
+
+    #[tokio::test]
+    async fn directional_continuous_snapshot_freezes_prefix_and_releases_budget() {
+        use crate::continuous::{ContinuousRuntimeConfig, normalize_config, runtime::acquire_directional_snapshot};
+        use crate::resources::ComputeBudget;
+        use setups_db::continuous::scheduler::{ChainJob, OwnerLease};
+        let mut runtime = ContinuousRuntimeConfig::default();
+        runtime.optimizer.max_snapshot_bytes = 8 << 30;
+        let budget = ComputeBudget::new(0, 0, 64 << 20);
+        let (url, server) = mock_market(None, false, None).await;
+        let start = chrono::DateTime::from_timestamp(48_757, 123_456_000).unwrap();
+        for (id, side) in [("triangles_bullish", "long"), ("triangles_bearish", "short")] {
+            let (sources, market) = mixed_market();
+            let config = serde_json::from_value(json!({
+                "lookbackDays":1.0/64.0,"minSetupsPerDay":[0,0.6],"adaptiveEnabled":false,
+                "study":{"algorithmId":id,"algorithmVersion":"1","direction":side,"seed":42,"maxSeconds":120,
+                    "instruments":market.instruments,"algorithmParams":market.algorithm_params,"analyticsParams":market.analytics_params}
+            })).unwrap();
+            let config = normalize_config(config, id, &runtime.optimizer).unwrap();
+            let mut spec = config.study.clone();
+            spec["fromUnix"] = json!(47_407);
+            spec["toUnix"] = json!(48_757);
+            spec["setupMaturity"] = json!(0);
+            spec["minSetupsPerDay"] = json!(0.6);
+            let job = ChainJob {
+                lease: OwnerLease { owner_id: "owner".into(), worker: "worker".into(), token: 1 },
+                algorithm_id: id.into(), generation_id: 2, slot_id: 3, study_id: 4, config_revision: 5,
+                execution_started_at: start, research_deadline: Some(start + chrono::Duration::seconds(120)),
+                observation_cutoff: 48_720, config: json!(config), spec,
+            };
+            let cancel = CancellationToken::new();
+            let acquire = async |job: &ChainJob, url: &str| acquire_directional_snapshot(job, &runtime, url, "fixture", &budget, &cancel).await;
+            let frozen = acquire(&job, &url).await.unwrap();
+            assert_eq!(frozen.spec.algorithm_id, id);
+            assert_eq!(json!(frozen.spec.direction), side);
+            assert_eq!((frozen.spec.from_unix, frozen.spec.to_unix, frozen.spec.min_setups_per_day), (47_407, 48_757, 0.6));
+            assert_eq!(frozen.context.observation_cutoff, 48_720);
+            assert_eq!(frozen.snapshots.len(), 2);
+            for (snapshot, source) in frozen.snapshots.iter().zip(sources) {
+                assert_eq!((snapshot.instrument_id, snapshot.canonical_start, snapshot.cutoff), (source.instrument_id, 0, 48_720));
+                assert_eq!(snapshot.rows.len(), 16 * 2 + 12);
+                assert_eq!(snapshot.rows[0], source.rows[0]);
+                assert_eq!(snapshot.rows.last(), Some(&(48_660, source.rows[11].1)));
+                assert!(snapshot.rows.iter().all(|(open, _)| open + 60 <= snapshot.cutoff));
+            }
+            assert_eq!(catalog_id(&frozen.catalog, &frozen.spec.instruments[1]).unwrap(), 43);
+            assert!(budget.try_acquire(1, 64 << 20, 0).is_none());
+            assert!(budget.try_acquire(1, 1 << 20, 0).is_some());
+            drop(frozen);
+            budget.assert_compute_released();
+            let too_small = ComputeBudget::new(0, 0, 32 << 20);
+            let refused = acquire_directional_snapshot(&job, &runtime, &url, "fixture", &too_small, &cancel).await;
+            assert_eq!(refused.err().unwrap().code, "resource_limit");
+            too_small.assert_compute_released();
+            let mut missing = job.clone();
+            missing.spec["instruments"][1]["symbol"] = json!("MISSING");
+            missing.config["study"]["instruments"][1]["symbol"] = json!("MISSING");
+            assert_eq!(acquire(&missing, &url).await.err().unwrap().code, "instrument_not_found");
+            budget.assert_compute_released();
+            let (tx, mut pages) = tokio::sync::mpsc::channel(1);
+            let (paused, task) = mock_market(None, false, Some(tx)).await;
+            let interrupt = async {
+                pages.recv().await.unwrap().send(()).unwrap();
+                let _second = pages.recv().await.unwrap();
+                assert_eq!(budget.io_reservation(), (32 << 20) + 2 * (CONTROL_BYTES + 812 * 4 * size_of::<(i64, ExactOhlcv)>()) as u64);
+                cancel.cancel();
+            };
+            let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                tokio::join!(acquire(&job, &paused), interrupt)
+            }).await.unwrap();
+            assert_eq!(result.err().unwrap().code, "cancelled");
+            budget.assert_compute_released();
+            task.abort();
+            let _ = task.await;
+        }
+        server.abort();
+        let _ = server.await;
     }
 
     async fn mock_market(pause:Option<(sqlx::PgPool,i64,i64,std::sync::Arc<std::sync::atomic::AtomicBool>)>, bybit: bool,
