@@ -153,7 +153,7 @@ fn history_algorithm(id: &str) -> bool {
     manual_algorithm_version(id).is_some() || triangle_direction(id).is_some()
 }
 
-fn triangle_direction(id: &str) -> Option<&'static str> {
+pub(crate) fn triangle_direction(id: &str) -> Option<&'static str> {
     use setups_domain::triangles::DirectionalTrianglesParams;
     if id == DirectionalTrianglesParams::<true>::IDENTITY.algorithm_id {
         Some("long")

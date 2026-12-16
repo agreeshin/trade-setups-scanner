@@ -55,10 +55,18 @@ fn eligibility(row: &PgRow, owner: &str) -> Result<Option<&'static str>, sqlx::E
     }
     let algorithm: String = row.try_get("algorithm_id")?;
     let version: Option<String> = row.try_get("algorithm_version")?;
-    let supported = match algorithm.as_str() {
-        SPIKE_ALGORITHM_ID => version.as_deref() == Some(SPIKE_ALGORITHM_VERSION),
-        SPIKE_DROP_ALGORITHM_ID => version.as_deref() == Some(SPIKE_DROP_ALGORITHM_VERSION),
-        _ => false,
+    let supported = if let Some(direction) = crate::optimization::triangle_direction(&algorithm) {
+        if !row.try_get::<bool, _>("complete_manual")? {
+            return Ok(Some("study_actual_source_invalid"));
+        }
+        version.is_some() && version.as_deref() == crate::controls::manual_algorithm_version(&algorithm)
+            && row.try_get::<Option<&str>, _>("direction")? == Some(direction)
+    } else {
+        match algorithm.as_str() {
+            SPIKE_ALGORITHM_ID => version.as_deref() == Some(SPIKE_ALGORITHM_VERSION),
+            SPIKE_DROP_ALGORITHM_ID => version.as_deref() == Some(SPIKE_DROP_ALGORITHM_VERSION),
+            _ => false,
+        }
     };
     if !supported || !row.try_get::<bool, _>("algorithm_matches")? {
         return Ok(Some("algorithm_version_unavailable"));
@@ -105,6 +113,8 @@ pub(crate) async fn enrich(
     // bounded legacy event scan never transfers events/matrices/frozen models.
     let rows = sqlx::query(&[r#"
         select s.id,s.owner_id,s.status,s.algorithm_id,s.spec->>'algorithmVersion' algorithm_version,
+          s.spec->>'direction' direction,
+          coalesce(s.origin='manual' and s.status='completed' and s.result#>'{best,partial}'='false'::jsonb,false) complete_manual,
           coalesce(s.spec->>'algorithmId'=s.algorithm_id,false) algorithm_matches,
           coalesce(g.execution_started_at,s.execution_started_at) execution_start,
           (select case when length(e.value->>'at')<=128 then e.value->>'at' end

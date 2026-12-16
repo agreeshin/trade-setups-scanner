@@ -5,6 +5,7 @@ import { studyActualFixture } from "../../test/study-actual-fixture";
 import { applyInterfaceSettings, DEFAULT_INTERFACE_SETTINGS } from "../lib/datetime-format";
 import type { OptimizationStudySummary } from "../lib/optimization-api";
 import type { StudyPresentationSnapshot } from "../lib/study-presentation-api";
+import { AlgorithmsPage } from "./algorithms-page";
 import { OptimizationHistory } from "./optimization-history";
 import { RouteActiveContext } from "./route-active";
 import type { OptimizationController } from "./use-optimization-studies";
@@ -57,6 +58,56 @@ beforeEach(() => {
   }));
 });
 afterEach(() => { cleanup(); vi.useRealTimers(); vi.restoreAllMocks(); vi.unstubAllGlobals(); applyInterfaceSettings(DEFAULT_INTERFACE_SETTINGS); });
+
+it.each([
+  ["triangles_bullish", "Бычьи треугольники", "long", 1.8, "+1.80R"],
+  ["triangles_bearish", "Медвежьи треугольники", "short", -1, "-1.00R"],
+] as const)("refreshes %s manually and updates the open combined PNG independently of the post-study fact", async (algorithmId, name, direction, meanR, fact) => {
+  const spec = { ...row().spec, algorithmId, direction, instruments: [{ exchange: "fixture", category: "linear", symbol: "ABC" }] };
+  const study = { ...row(), origin: "manual" as const, spec, currentPresentation: { status: "available" as const,
+    snapshot: { ...snapshot, source: "initial" as const, sourceRevision: null, observationCutoff: spec.toUnix } } };
+  rows = [study, { ...study, id: 48, actual: studyActualFixture(48, { eligibility: { eligible: false, reason: "study_actual_source_invalid" } }) }];
+  vi.mocked(fetch).mockResolvedValueOnce(json({ algorithms: [{ id: algorithmId, name, version: "1", description: name, enabled: false,
+    manualOnly: true, manualSupported: true, studyDirections: [direction], params: {}, fields: [] }] }));
+  render(<AlgorithmsPage />); await settle();
+  expect(screen.getByRole("button", { name: `Запустить новое исследование ${name}` })).toBeEnabled();
+  expect(screen.getByRole("button", { name: /Расчёт после исследования 48 недоступен: study_actual_source_invalid/ })).toBeDisabled();
+  expect(requests.some(({ path }) => path.includes(`algorithmId=${algorithmId}`))).toBe(true);
+  expect(requests.every(({ init }) => (init.method ?? "GET") === "GET")).toBe(true);
+  const refresh = screen.getByRole("button", { name: "Пересчитать матожидание после исследования 49" });
+  expect(refresh).toBeEnabled();
+  const queued = studyActualFixture(49, { jobId: "manual-49", revision: 4, status: "queued", stage: "queued", observedThroughUnix: snapshot.observationCutoff });
+  rows[0] = { ...study, actual: queued };
+  vi.mocked(fetch).mockImplementationOnce(async (path, init = {}) => {
+    requests.push({ path: String(path), init }); return json(queued, 202);
+  });
+  fireEvent.click(refresh); await settle();
+  expect(refresh).toBeDisabled(); expect(refresh).toHaveAttribute("aria-busy", "true");
+  expect(screen.getByText("В очереди")).toBeVisible();
+  fireEvent.click(refresh);
+  rows[0] = { ...study, actual: { ...queued, status: "running", stage: "replaying" } };
+  await settle(3000);
+  expect(refresh).toBeDisabled(); expect(screen.getByText("Исторический прогон")).toBeVisible();
+  fireEvent.click(trigger()); await settle();
+  expect(screen.getByText("7 / исходный снимок")).toBeVisible();
+  const tp = direction === "long" ? 1 : 0;
+  rows[0] = { ...study, actual: { ...queued, status: "completed", stage: "completed", meanR,
+    counts: { total: 1, closed: 1, tp, sl: 1 - tp, gateFailed: 0, unclosed: 0, noData: 0 } },
+    currentPresentation: { status: "available", snapshot: { ...snapshot, revision: 8, sourceRevision: 4,
+      meanR: (1 + meanR) / 5, counts: { closed: 5, tp: 2 + tp, sl: 3 - tp } } } };
+  await settle(3000);
+  const dialog = within(screen.getByRole("dialog"));
+  expect(dialog.getByText("8 / 4")).toBeVisible();
+  expect(dialog.getByText(direction === "long" ? "+0.56R" : "+0.00R")).toBeVisible();
+  expect(dialog.getByRole("img", { name: /ревизия 8$/ })).toHaveAttribute("src", "blob:study-2");
+  expect(pngRequests().map(({ path }) => path)).toEqual([7, 8].map(revision => `/v1/optimization-studies/49/presentation.png?revision=${revision}`));
+  fireEvent.click(dialog.getByRole("button", { name: "Закрыть" })); await settle();
+  expect(refresh).toBeEnabled();
+  const result = within(refresh.closest("tr")!);
+  expect(result.getByText(fact)).toBeVisible(); expect(result.getByText("1/1")).toBeVisible();
+  expect(requests.filter(({ init }) => init.method === "POST")).toMatchObject([{ path: "/v1/optimization-studies/49/actual/refresh", init: { body: "{}" } }]);
+  expect(requests.some(({ path }) => path.includes("continuous"))).toBe(false);
+});
 
 it("adds one dedicated compact column without fetching images/details or changing the ordinary study action, including StrictMode", async () => {
   render(<StrictMode>{history()}</StrictMode>); await settle();

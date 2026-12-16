@@ -2694,6 +2694,12 @@ mod evaluation_tests {
                     .bind(id).fetch_one(&pool).await.unwrap();
                 let mut png_hashes=std::collections::BTreeSet::from([legacy_hash]);
                 let client=reqwest::Client::builder().no_proxy().build().unwrap();
+                let history=async |query:&str,study:i64| {
+                    let page=client.get(format!("{url}{query}")).header("x-api-key","fixture")
+                        .send().await.unwrap().error_for_status().unwrap().json::<Value>().await.unwrap();
+                    page["studies"].as_array().unwrap().iter().find(|row|row["id"]==study).unwrap()["actual"].clone()
+                };
+                assert_eq!(history("",id).await["eligibility"]["eligible"],false);
                 for (algorithm,side,other,symbol,frames,own,foreign,baseline,shift) in [
                     ("triangles_bullish","long","short","ABC",["2m","1m"],"bullishAscending","bearishAscending",1.125,0),
                     ("triangles_bearish","short","long","DEF",["1m","2m"],"bearishAscending","bullishAscending",-1.0,1),
@@ -2734,6 +2740,15 @@ mod evaluation_tests {
                     assert_eq!(saved.spec["algorithmId"],algorithm);
                     assert_eq!(saved.spec["direction"],side);
                     assert_eq!(saved.spec["algorithmParams"]["timeframes"],json!(frames));
+                    let query=format!("?algorithmId={algorithm}");
+                    let idle=history(&query,id).await;
+                    assert_eq!(idle["status"],"not_calculated");
+                    assert_eq!(idle["eligibility"],json!({"eligible":true,"reason":null}),"{algorithm}");
+                    sqlx::query("update optimization_studies set result=jsonb_set(result,'{best,partial}','true') where id=$1")
+                        .bind(id).execute(&pool).await.unwrap();
+                    assert_eq!(history(&query,id).await["eligibility"]["eligible"],false);
+                    sqlx::query("update optimization_studies set result=jsonb_set(result,'{best,partial}','false') where id=$1")
+                        .bind(id).execute(&pool).await.unwrap();
                     let best=&detail["result"]["best"];
                     assert_eq!(best,&saved.result.unwrap()["best"]);
                     assert_eq!(best["params"]["timeframes"],json!(frames),"{algorithm}: {best}");
