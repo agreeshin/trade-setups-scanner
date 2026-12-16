@@ -2,6 +2,7 @@
 use setups_detector::triangles::{TriangleDetector, TriangleSetup};
 use setups_domain::{MINUTE_SECONDS, triangles::DirectionalTrianglesParams};
 use setups_indicators::{Error, Identity, Timeframe, TriangleMinute};
+use sha2::{Digest, Sha256};
 
 pub(crate) struct FixedTriangles<const B: bool> {
     source: Identity,
@@ -9,12 +10,10 @@ pub(crate) struct FixedTriangles<const B: bool> {
     emit_from: i64,
 }
 
-// Keep the publication floor across a restart during warmup. The detector
-// checkpoint already binds the source, direction, mode, parameters and cursor.
-pub(crate) struct Checkpoint {
-    detector: Vec<u8>,
-    emit_from: i64,
-}
+// Append in place: detector bytes | FTv1 | emit_from (i64 LE) | SHA-256 of all preceding bytes.
+const FORMAT: &[u8; 4] = b"FTv1";
+const TRAILER: usize = FORMAT.len() + 8 + 32;
+const MAX_BYTES: usize = setups_indicators::MAX_CHECKPOINT_BYTES + TRAILER;
 
 impl<const B: bool> FixedTriangles<B> {
     pub(crate) fn new(
@@ -35,23 +34,49 @@ impl<const B: bool> FixedTriangles<B> {
         Ok(Self { source: source.clone(), detector, emit_from })
     }
 
-    pub(crate) fn checkpoint(&self) -> Result<Checkpoint, Error> {
-        Ok(Checkpoint {
-            detector: self.detector.encode_checkpoint(&self.source)?,
-            emit_from: self.emit_from,
-        })
+    pub(crate) fn checkpoint(&self) -> Result<Vec<u8>, Error> {
+        let mut bytes = self.detector.encode_checkpoint(&self.source)?;
+        if bytes.len() > setups_indicators::MAX_CHECKPOINT_BYTES {
+            return Err(Error::CheckpointTooLarge);
+        }
+        bytes.reserve_exact(TRAILER);
+        bytes.extend_from_slice(FORMAT);
+        bytes.extend_from_slice(&self.emit_from.to_le_bytes());
+        let checksum = Sha256::digest(&bytes);
+        bytes.extend_from_slice(&checksum);
+        Ok(bytes)
     }
 
     pub(crate) fn restore(
         source: &Identity,
         params: &DirectionalTrianglesParams<B>,
         next_open: i64,
-        saved: &Checkpoint,
+        expected_emit_from: i64,
+        saved: &[u8],
     ) -> Result<Self, Error> {
-        let detector = TriangleDetector::from_directional_checkpoint(
-            &saved.detector, source, params, next_open,
-        )?;
-        Ok(Self { source: source.clone(), detector, emit_from: saved.emit_from })
+        if saved.len() > MAX_BYTES {
+            return Err(Error::CheckpointTooLarge);
+        }
+        if saved.len() <= TRAILER {
+            return Err(Error::InvalidCheckpoint);
+        }
+        let (payload, checksum) = saved.split_at(saved.len() - 32);
+        let (inner, metadata) = payload.split_at(saved.len() - TRAILER);
+        if !metadata.starts_with(FORMAT) {
+            return Err(Error::IncompatibleCheckpoint);
+        }
+        if Sha256::digest(payload)[..] != *checksum {
+            return Err(Error::ChecksumMismatch);
+        }
+        let emit_from = i64::from_le_bytes(metadata[FORMAT.len()..].try_into().unwrap());
+        if emit_from < source.canonical_start || emit_from % MINUTE_SECONDS != 0 {
+            return Err(Error::InvalidCheckpoint);
+        }
+        if emit_from != expected_emit_from {
+            return Err(Error::IncompatibleCheckpoint);
+        }
+        let detector = TriangleDetector::from_directional_checkpoint(inner, source, params, next_open)?;
+        Ok(Self { source: source.clone(), detector, emit_from })
     }
 
     pub(crate) fn next_open_at(&self) -> i64 {
@@ -117,13 +142,16 @@ mod tests {
                 if matches!(i, 9 | 51 | 52 | 72) {
                     let a = long.checkpoint().unwrap();
                     let b = short.checkpoint().unwrap();
-                    assert!(FixedTriangles::restore(&source, &bear, at, &a).is_err());
-                    assert!(FixedTriangles::restore(&source, &bull, at, &b).is_err());
-                    assert!(FixedTriangles::restore(&other, &bull, at, &a).is_err());
-                    assert!(FixedTriangles::<true>::restore(&source, &changed, at, &a).is_err());
-                    assert!(FixedTriangles::restore(&source, &bear, at-60, &b).is_err());
-                    long = FixedTriangles::restore(&source, &bull, at, &a).unwrap();
-                    short = FixedTriangles::restore(&source, &bear, at, &b).unwrap();
+                    drop((long, short));
+                    assert!(FixedTriangles::restore(&source, &bear, at, floor, &a).is_err());
+                    assert!(FixedTriangles::restore(&source, &bull, at, floor, &b).is_err());
+                    assert!(FixedTriangles::restore(&other, &bull, at, floor, &a).is_err());
+                    assert!(FixedTriangles::<true>::restore(&source, &changed, at, floor, &a).is_err());
+                    assert!(FixedTriangles::restore(&source, &bear, at-60, floor, &b).is_err());
+                    long = FixedTriangles::restore(&source, &bull, at, floor, &a).unwrap();
+                    short = FixedTriangles::restore(&source, &bear, at, floor, &b).unwrap();
+                    assert_eq!(long.checkpoint().unwrap(), a);
+                    assert_eq!(short.checkpoint().unwrap(), b);
                 }
                 let a = long.step(at, row).unwrap();
                 assert_eq!(short.next_open_at(), at);
@@ -143,6 +171,40 @@ mod tests {
             for results in [history, emitted] {
                 assert_eq!(results.iter().map(|s| s.direction).collect::<Vec<_>>(), order);
             }
+        }
+    }
+
+    #[test]
+    fn fixed_triangles_checkpoint_rejects_corruption_and_wrong_floor() {
+        let source = Identity { venue: "fixture".into(), instrument: "ABC".into(), source: "closed".into(),
+            snapshot: "v1".into(), timeframe: Timeframe::MINUTE, canonical_start: 0 };
+        let params = DirectionalTrianglesParams::<true>::default();
+        let run = FixedTriangles::new(&source, params.clone(), 120).unwrap();
+        let bytes = run.checkpoint().unwrap();
+        let inner = run.detector.encode_checkpoint(&source).unwrap();
+        assert_eq!(bytes.len(), inner.len() + 44);
+        assert!(bytes.starts_with(&inner));
+        let restore = |saved: &[u8], floor| FixedTriangles::restore(&source, &params, 0, floor, saved);
+        assert!(matches!(restore(&bytes, 60), Err(Error::IncompatibleCheckpoint)));
+        assert!(matches!(restore(&vec![0; MAX_BYTES+1], 120), Err(Error::CheckpointTooLarge)));
+        for invalid in [&bytes[..TRAILER], &bytes[..bytes.len()-1], &inner[..]] {
+            assert!(restore(invalid, 120).is_err());
+        }
+        let mut damaged = bytes.clone();
+        damaged[inner.len()+3] = b'2';
+        assert!(matches!(restore(&damaged, 120), Err(Error::IncompatibleCheckpoint)));
+        for index in [0, inner.len()+4, bytes.len()-1] {
+            let mut damaged = bytes.clone();
+            damaged[index] ^= 1;
+            assert!(matches!(restore(&damaged, 120), Err(Error::ChecksumMismatch)));
+        }
+        // Even a valid outer digest cannot authorize an invalid publication boundary.
+        for invalid in [-60_i64, 121] {
+            let mut damaged = bytes.clone();
+            let (payload, checksum) = damaged.split_at_mut(bytes.len()-32);
+            payload[inner.len()+4..].copy_from_slice(&invalid.to_le_bytes());
+            checksum.copy_from_slice(&Sha256::digest(payload));
+            assert!(matches!(restore(&damaged, invalid), Err(Error::InvalidCheckpoint)));
         }
     }
 }
