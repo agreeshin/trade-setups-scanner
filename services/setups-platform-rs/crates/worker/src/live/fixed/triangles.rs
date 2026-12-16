@@ -1445,10 +1445,11 @@ mod tests {
                 let stopped = Arc::new(AtomicBool::new(false));
                 let notify = Arc::new(tokio::sync::Notify::new());
                 let fixed = super::super::run(pool.clone(), market.clone(), stopped.clone(), notify.clone(), reserve);
+                let slots = budget.try_acquire(usize::MAX, 0, 0).unwrap().threads();
                 let now = std::sync::atomic::AtomicI64::new(660_000);
                 let (send, mut received) = tokio::sync::mpsc::channel(2);
                 let worker = startup.run(CurrentCutoff, &stopped, &notify, || now.load(Ordering::SeqCst), |item, pass| {
-                    send.try_send((item.id, pass.long.unwrap(), pass.short.unwrap())).unwrap();
+                    send.try_send((item.id, pass.long, pass.short)).unwrap();
                 });
                 let drive = async {
                     let mut ids = Vec::new();
@@ -1456,8 +1457,8 @@ mod tests {
                         for id in [1,2] {
                             let (actual, long, short) = received.recv().await.unwrap();
                             assert_eq!(actual, id);
-                            assert_eq!(long, expected);
-                            assert_eq!(short, expected);
+                            assert_eq!(long.unwrap(), expected);
+                            assert_eq!(short.unwrap(), expected);
                         }
                         let heads = sqlx::query_as::<_,(i64,i64)>("select emit_from_open,next_open from triangle_fixed_checkpoints")
                             .fetch_all(pool).await.unwrap();
@@ -1488,7 +1489,28 @@ mod tests {
                             // No clock crossing while the first pass is busy. The worker must
                             // already be asleep with 60s remaining before we advance and notify.
                             assert!(tokio::time::timeout(Duration::from_millis(50), received.recv()).await.is_err());
-                            now.store(720_000, Ordering::SeqCst);
+                            for resource in ["CPU", "memory"] {
+                                let holder = if resource == "CPU" {
+                                    budget.try_acquire(usize::MAX, 0, 0).unwrap()
+                                } else {
+                                    budget.try_reserve_memory(1 << 30).unwrap()
+                                };
+                                now.store(720_000, Ordering::SeqCst);
+                                notify.notify_waiters();
+                                let message = format!("fixed triangle {resource} budget exhausted");
+                                for id in [1,2] {
+                                    let (actual, long, short) = received.recv().await.unwrap();
+                                    assert_eq!(actual, id);
+                                    for lane in [long, short] {
+                                        assert!(matches!(&lane, Err(WorkerError::Source(s)) if s == &message), "{lane:?}");
+                                    }
+                                }
+                                assert_eq!(sqlx::query_as::<_,(i64,i64)>("select emit_from_open,next_open from triangle_fixed_checkpoints")
+                                    .fetch_all(pool).await.unwrap(), heads);
+                                assert_eq!(sqlx::query_scalar::<_,i64>("select count(*) from live_setups").fetch_one(pool).await.unwrap(), 0);
+                                drop(holder);
+                                assert_eq!(budget.try_acquire(slots, 1 << 30, 0).unwrap().threads(), slots);
+                            }
                         }
                         if round == 2 { stopped.store(true, Ordering::SeqCst); }
                         notify.notify_waiters();
@@ -1509,7 +1531,7 @@ mod tests {
                 assert_eq!(setups_db::settings_get(pool, "live-status").await.unwrap().unwrap(),
                     json!({"running":false,"lastScanAt":null,"lastError":null}));
                 assert!(received.try_recv().is_err());
-                assert!(budget.try_acquire(1, 1 << 30, 0).is_some());
+                assert_eq!(budget.try_acquire(slots, 1 << 30, 0).unwrap().threads(), slots);
                 db.close().await;
             }
             for (long, short, symbol, algorithm) in [(660,720,"UP","triangles_bullish"), (720,660,"DOWN","triangles_bearish")] {
