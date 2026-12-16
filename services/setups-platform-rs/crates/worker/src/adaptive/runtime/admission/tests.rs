@@ -210,7 +210,8 @@ async fn migrate_claim_database(pool: &PgPool) {
 }
 
 #[cfg(feature = "replay-test-support")]
-async fn check_directional_prefix<const B: bool>(p: &ActiveAdaptiveSlot, lease: &live::WarmupLease) {
+async fn check_directional_prefix<const B: bool>(pool: &PgPool, candidate: &live::PendingAdaptiveSlot,
+    lease: &live::WarmupLease) -> live::WarmupLease {
     use axum::{Json, Router, extract::Query, routing::{get,post}};
     use crate::live::VerifiedHistory;
     use setups_mdclient::{CandlesQuery, CatalogInstrument, MarketDataClient};
@@ -219,6 +220,7 @@ async fn check_directional_prefix<const B: bool>(p: &ActiveAdaptiveSlot, lease: 
     use setups_domain::{RecommendationDirection, triangles::DirectionalTrianglesParams};
     use setups_indicators::{Fixed, TriangleMinute};
 
+    let p = &candidate.profile;
     assert_eq!(lease.algorithm_id, DirectionalTrianglesParams::<B>::IDENTITY.algorithm_id);
     assert_eq!((lease.slot_id, lease.generation_id), (p.slot_id, p.generation_id));
     assert_eq!(p.params, p.result["best"]["params"]);
@@ -293,38 +295,85 @@ async fn check_directional_prefix<const B: bool>(p: &ActiveAdaptiveSlot, lease: 
         assert_eq!(prefix.len(),12);
         (source,prefix)
     };
+    let server = async move { axum::serve(listener,app).await };
+    tokio::pin!(server);
     let (source,prefix) = tokio::select! {
         result = read => result,
-        result = axum::serve(listener,app) => panic!("loopback stopped: {result:?}"),
+        result = &mut server => panic!("loopback stopped: {result:?}"),
     };
     let start = source.canonical_start.max(init.detector_from_open_unix);
     let mut warm = TriangleDetector::new_directional(params.clone(), start).unwrap();
     let mut reference = TriangleDetector::new_directional(params.clone(), source.canonical_start).unwrap();
     let mut recognized = Vec::new();
-    for (i,candle) in rows.into_iter().enumerate() {
+    for (i,&(open,row)) in prefix.iter().enumerate() {
+        let candle = rows[i];
         let at = source.canonical_start + i as i64 * 60;
         let expected = reference.step(at,Some(candle)).unwrap();
-        let (open,row) = if at < init.anchor_close_unix {prefix[i]} else {(at,candle)};
         assert_eq!((open,row.open,row.high,row.low,row.close,row.volume),
             (at,candle.open,candle.high,candle.low,candle.close,candle.volume));
         let actual = warm.step(open,Some(row)).unwrap();
         assert_eq!(actual,expected);
-        if at + 60 <= init.anchor_close_unix {
-            assert!(!actual.iter().any(|s| s.close_time_unix >= init.emit_from_close_unix));
-            recognized.extend(actual);
-        }
-        if at + 60 == init.anchor_close_unix {
-            assert_eq!(recognized.len(),1);
-            assert_eq!(recognized[0].close_time_unix,init.anchor_close_unix);
-            assert_eq!(recognized[0].direction,if B {RecommendationDirection::Long} else {RecommendationDirection::Short});
-            assert_eq!(warm.next_open_at(),init.anchor_close_unix);
-            let bytes = warm.encode_checkpoint(&source).unwrap();
-            assert_eq!(bytes,reference.encode_checkpoint(&source).unwrap());
-            warm = TriangleDetector::from_directional_checkpoint(&bytes,&source,&params,init.anchor_close_unix).unwrap();
-        }
+        assert!(at + 60 <= init.anchor_close_unix);
+        assert!(!actual.iter().any(|s| s.close_time_unix >= init.emit_from_close_unix));
+        recognized.extend(actual);
+    }
+    assert_eq!(recognized.len(),1);
+    assert_eq!(recognized[0].close_time_unix,init.anchor_close_unix);
+    assert_eq!(recognized[0].direction,if B {RecommendationDirection::Long} else {RecommendationDirection::Short});
+    assert_eq!(warm.next_open_at(),init.anchor_close_unix);
+    let bytes = warm.encode_checkpoint(&source).unwrap();
+    assert_eq!(bytes,reference.encode_checkpoint(&source).unwrap());
+    let identity = json!(source);
+    assert!(live::save_directional_fixture(pool,lease,id,&identity,&bytes).await.unwrap());
+    drop(warm);
+    let load = async |generation:i64, instrument:i64| {
+        sqlx::query_as::<_,(Value,i64,Vec<u8>)>("select source,cursor_at,body from directional_fixture
+            where generation_id=$1 and instrument_id=$2")
+            .bind(generation).bind(instrument).fetch_optional(pool).await.unwrap()
+    };
+    assert!(load(-1,id).await.is_none());
+    assert!(load(p.generation_id,id+1).await.is_none());
+    let original = load(p.generation_id,id).await.unwrap();
+    assert_eq!(original,(identity.clone(),init.anchor_close_unix,bytes));
+    assert!(live::release_pending_warmup(pool,lease).await.unwrap());
+    // Reuse stale metadata so only the durable initializer can preserve the first anchor.
+    let retry = live::claim_directional_fixture(pool,candidate,"retry",7200).await.unwrap().unwrap();
+    assert_eq!(&retry.initialization,init);
+    assert!(retry.token > lease.token);
+    assert!(!live::save_directional_fixture(pool,lease,id,&identity,b"stale").await.unwrap());
+    let mut foreign = source.clone();
+    foreign.snapshot.push_str("/2");
+    assert!(!live::save_directional_fixture(pool,&retry,id,&json!(foreign),b"foreign").await.unwrap());
+    let stored = load(retry.generation_id,id).await.unwrap();
+    assert_eq!(stored,original);
+    let (saved,cursor,body) = stored;
+    let saved: setups_indicators::Identity = serde_json::from_value(saved).unwrap();
+    assert_eq!(saved,source);
+    assert_eq!(cursor,retry.initialization.anchor_close_unix);
+    assert!(TriangleDetector::from_directional_checkpoint(&body,&foreign,&params,cursor).is_err());
+    let restore = async || {
+        VerifiedHistory::verify_fixture(&market,&instrument,&saved,None,cursor,cursor).await?;
+        Ok::<_,crate::WorkerError>(TriangleDetector::from_directional_checkpoint(&body,&saved,&params,cursor).unwrap())
+    };
+    let mut warm = tokio::select! {
+        result = async {
+            fault.send(true).unwrap();
+            let err = restore().await.err().expect("invalid source must prevent restore");
+            assert!(err.to_string().contains("triangle history changed or unproven"));
+            assert_eq!(load(retry.generation_id,id).await.unwrap(),original);
+            fault.send(false).unwrap();
+            restore().await.unwrap()
+        } => result,
+        result = &mut server => panic!("loopback stopped: {result:?}"),
+    };
+    assert_eq!(warm.next_open_at(),cursor);
+    for (i,&row) in rows[prefix.len()..].iter().enumerate() {
+        let at = cursor + i as i64 * 60;
+        assert_eq!(warm.step(at,Some(row)).unwrap(),reference.step(at,Some(row)).unwrap());
     }
     assert_eq!(warm.next_open_at(),init.anchor_close_unix+4*60);
     assert_eq!(warm.encode_checkpoint(&source).unwrap(),reference.encode_checkpoint(&source).unwrap());
+    retry
 }
 
 #[cfg(feature = "replay-test-support")]
@@ -391,6 +440,9 @@ async fn directional_claim_shared_lane_pg() {
             assert!(live::claim_directional_fixture(&pool,&wrong,"invalid",3600).await.unwrap().is_none());
             assert_eq!(snapshot(&pool,generation).await,before);
         }
+        sqlx::query("create table directional_fixture(generation_id bigint references continuous_generations(id),
+            instrument_id bigint, source jsonb not null, cursor_at bigint not null, body bytea not null,
+            primary key(generation_id,instrument_id))").execute(&pool).await.unwrap();
         for i in 0..2 {
             let p = &candidates[i].profile;
             let peer = &candidates[1-i];
@@ -399,21 +451,16 @@ async fn directional_claim_shared_lane_pg() {
             assert_eq!(lease.algorithm_id,p.algorithm_id);
             assert_eq!(lease.initialization,init);
             assert_eq!(lease.attempt,1);
-            match p.direction.as_str() {
-                "long" => check_directional_prefix::<true>(p,&lease).await,
-                "short" => check_directional_prefix::<false>(p,&lease).await,
-                other => panic!("unexpected direction: {other}"),
-            }
             let before = snapshot(&pool,peer.profile.generation_id).await;
             assert_eq!(before["attempt"],0);
             assert_eq!(before["generation"],p.generation_id);
             assert!(live::claim_directional_fixture(&pool,peer,"contender",3600).await.unwrap().is_none());
             assert_eq!(snapshot(&pool,peer.profile.generation_id).await,before);
-            assert!(live::release_pending_warmup(&pool,&lease).await.unwrap());
-            // Reuse stale metadata so only the durable initializer can preserve the first anchor.
-            let retry = live::claim_directional_fixture(&pool,&candidates[i],"retry",7200).await.unwrap().unwrap();
-            assert_eq!(retry.initialization,init);
-            assert!(retry.token > lease.token);
+            let retry = match p.direction.as_str() {
+                "long" => check_directional_prefix::<true>(&pool,&candidates[i],&lease).await,
+                "short" => check_directional_prefix::<false>(&pool,&candidates[i],&lease).await,
+                other => panic!("unexpected direction: {other}"),
+            };
             assert!(live::release_pending_warmup(&pool,&retry).await.unwrap());
             let released = snapshot(&pool,p.generation_id).await;
             assert_eq!(released["attempt"],0);

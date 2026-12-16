@@ -369,6 +369,36 @@ async fn pending_control_current(
         .bind(fence.config_revision).bind(fence.attempt).fetch_one(&mut **tx).await?)
 }
 
+/// Test-only pending bytes in the disposable worker database, not active checkpoints.
+#[cfg(feature = "replay-test-support")]
+pub async fn save_directional_fixture(
+    pool: &PgPool, fence: &WarmupLease, instrument: i64, source: &Value, bytes: &[u8],
+) -> Result<bool, DbError> {
+    let mut tx = pool.begin().await?;
+    control_timeouts(&mut tx).await?;
+    if !matches!(fence.algorithm_id.as_str(), "triangles_bullish" | "triangles_bearish")
+        || !lock_pending(&mut tx, fence).await? {
+        return Ok(false);
+    }
+    sqlx::query("select id from adaptive_live_warmup_lane where id=1 for update")
+        .execute(&mut *tx).await?;
+    if !pending_control_current(&mut tx, fence).await? || !lease_current(&mut tx, fence).await? {
+        return Ok(false);
+    }
+    let saved = sqlx::query("insert into directional_fixture(generation_id,instrument_id,source,cursor_at,body)
+        select id,$2,$3,$4,$5 from continuous_generations where id=$1 and accepted and status='completed'
+        and live_initialization=$6 and live_init_deadline>clock_timestamp()
+        on conflict(generation_id,instrument_id) do update set body=excluded.body
+        where directional_fixture.source=excluded.source and directional_fixture.cursor_at=excluded.cursor_at")
+        .bind(fence.generation_id).bind(instrument).bind(source).bind(fence.initialization.anchor_close_unix)
+        .bind(bytes).bind(json!(fence.initialization)).execute(&mut *tx).await?;
+    if saved.rows_affected() != 1 || !lease_current(&mut tx, fence).await? {
+        return Ok(false);
+    }
+    tx.commit().await?;
+    Ok(true)
+}
+
 /// Capture control-plane facts BEFORE a terminal transition clears them. Never
 /// include scientific inputs/results or an error's potentially raw SQL/body.
 async fn attempt_diagnostics(
