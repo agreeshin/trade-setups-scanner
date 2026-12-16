@@ -241,6 +241,73 @@ mod tests {
     }
 
     #[test]
+    fn directional_same_close_across_timeframes() {
+        fn run<const B: bool>(mode: SignalMode, frames: &[&str], rows: &[TriangleMinute]) -> Vec<TriangleSetup> {
+            let params: DirectionalTrianglesParams<B> = serde_json::from_value(serde_json::json!({
+                "signalMode":mode,"timeframes":frames,"atrPeriod":2,"leftBars":1,"rightBars":1,
+                "minHeightAtr":1.0,"minWaveAtr":0.2,"breakoutAtr":0.0,"minCompressionPct":20.0,
+                "gapLeftMinutes":0,"gapRightMinutes":0,"touchAtr":0.01
+            })).unwrap();
+            let mut detector = TriangleDetector::new_directional(params, 0).unwrap();
+            rows.iter().enumerate().flat_map(|(i, row)| detector.step(i as i64 * 60, Some(*row)).unwrap()).collect()
+        }
+        fn check<const B: bool>() {
+            // Both neutral candidates are independently confirmed on the same close.
+            let tie: Vec<_> = (0..70).map(|i| minute(match i {
+                10 | 20 | 30 | 40 | 50 => i / 5,
+                69 => 13,
+                _ => 1,
+            }, !B, true)).collect();
+            for frames in [["5m", "1m"], ["1m", "5m"]] {
+                for selected in [&frames[..1], &frames[..]] {
+                    let out = run::<B>(Breakout, selected, &tie);
+                    assert_eq!(out.len(), 1, "{selected:?}");
+                    assert_eq!(out[0].figure.timeframe, frames[0]);
+                    assert_eq!(out[0].close_time_unix, 70 * 60);
+                    assert!(run::<B>(Recognition, selected, &tie).is_empty());
+                }
+            }
+            // With a pole the 1m candidate is already active before the 5m close.
+            let mut directed = tie;
+            directed[..5].fill(minute(0, !B, false));
+            for frames in [["5m", "1m"], ["1m", "5m"]] {
+                for selected in [&frames[..1], &frames[..]] {
+                    let out = run::<B>(Recognition, selected, &directed);
+                    let (winner, close) = if selected == ["5m"] { ("5m", 60) } else { ("1m", 52) };
+                    assert_eq!(out.len(), 1);
+                    assert_eq!((out[0].figure.timeframe.as_str(), out[0].close_time_unix), (winner, close * 60));
+                }
+            }
+            // After the 5m breakout a second 1m triangle forms without
+            // touching the old boundary. One wick then crosses both boundaries.
+            let mut rows: Vec<_> = (0..70).map(|i| minute(i / 5, !B, false)).collect();
+            for i in 0..15 {
+                let mut row = minute(i, !B, false);
+                let shift = |v: Fixed| Fixed::from_units(v.units() + if B { f(54).units() } else { -f(54).units() }).unwrap();
+                row.high = shift(row.high);
+                row.low = shift(row.low);
+                row.close = shift(row.close);
+                if i == 14 && B { row.low = f(90); }
+                if i == 14 && !B { row.high = f(110); }
+                row.open = Some(row.close);
+                rows.push(row);
+            }
+            for frames in [["5m", "1m"], ["1m", "5m"]] {
+                for (mode, closes) in [(Recognition,[60,82]), (Breakout,[70,84]), (Retest,[85,85])] {
+                    let out = run::<B>(mode, &frames, &rows);
+                    let events: Vec<_> = out.iter().map(|s| (s.figure.timeframe.as_str(), s.close_time_unix / 60)).collect();
+                    let order = if mode == Retest { frames } else { ["5m","1m"] };
+                    assert_eq!(events, [(order[0],closes[0]),(order[1],closes[1])], "{mode:?} {frames:?}");
+                    assert_ne!(out[0].figure.id, out[1].figure.id);
+                    assert!(out.iter().all(|s| s.direction == if B { RecommendationDirection::Long } else { RecommendationDirection::Short }));
+                }
+            }
+        }
+        check::<true>();
+        check::<false>();
+    }
+
+    #[test]
     fn directional_pair_matches_solo_and_indicator_across_every_resume() {
         fn config<const B: bool>(mode: SignalMode) -> DirectionalTrianglesParams<B> {
             serde_json::from_value(serde_json::json!({"signalMode":mode,"timeframes":["2m","1m"],
