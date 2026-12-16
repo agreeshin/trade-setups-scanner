@@ -1017,12 +1017,49 @@ pub(super) async fn run(
     notify: Arc<Notify>,
     fixed_reserve: super::FixedReserve,
 ) {
+    let client = Arc::new(client);
+    // Bind both directions without admitting a lane or reserving any resources.
+    let _triangles = triangles::Startup::new(&pool, &client, fixed_reserve);
+    run_fixed(&pool, &client, &stopped, &notify).await;
+}
+
+#[cfg(test)]
+async fn run_with_triangles(
+    pool: PgPool, client: MarketDataClient, stopped: Arc<AtomicBool>, notify: Arc<Notify>,
+    reserve: super::FixedReserve, now_ms: impl FnMut() -> i64,
+    report: impl FnMut(&CatalogInstrument, triangles::Pass),
+) {
+    let client = Arc::new(client);
+    let fixed = run_fixed(&pool, &client, &stopped, &notify);
+    let mut startup = triangles::Startup::new(&pool, &client, reserve);
+    let worker = startup.run(triangles::RunAdmission::CurrentCutoff, &stopped, &notify, now_ms, report);
+    tokio::pin!(fixed, worker);
+    let stop_peer = || {
+        let early = !stopped.swap(true, Ordering::SeqCst);
+        notify.notify_waiters();
+        early
+    };
+    let (first, early, result) = tokio::select! {
+        () = &mut fixed => ("fixed", stop_peer(), worker.await),
+        result = &mut worker => {
+            let early = stop_peer();
+            fixed.await;
+            ("triangles", early, result)
+        }
+    };
+    result.expect("triangle controller failed");
+    assert!(!early, "{first} exited before shared stop");
+}
+
+async fn run_fixed(pool: &PgPool, client: &Arc<MarketDataClient>, stopped: &Arc<AtomicBool>,
+    notify: &Arc<Notify>,
+) {
     let max_bytes = match std::env::var("FIXED_LIVE_MAX_HISTORY_BYTES") {
         Ok(value) => {
             match value.parse::<usize>() {
                 Ok(v) if (64 * 1024 * 1024..=64 * 1024 * 1024 * 1024).contains(&v) => v,
                 _ => {
-                    let _ = settings_set(&pool,"live-status",&json!({"running":false,"lastError":"invalid FIXED_LIVE_MAX_HISTORY_BYTES"})).await;
+                    let _ = settings_set(pool,"live-status",&json!({"running":false,"lastError":"invalid FIXED_LIVE_MAX_HISTORY_BYTES"})).await;
                     return;
                 }
             }
@@ -1031,9 +1068,6 @@ pub(super) async fn run(
     };
     let mut runtime = Runtime::default();
     let mut preparation = crate::preparation::Preparation::default();
-    let client = Arc::new(client);
-    // Bind both directions without admitting a lane or reserving any resources.
-    let _triangles = triangles::Startup::new(&pool, &client, fixed_reserve);
     let native = tokio::spawn(resistance::controller::run(pool.clone(),client.clone(),stopped.clone(),notify.clone()));
     let mut catalog = Vec::new();
     let mut catalog_at = Instant::now() - Duration::from_secs(60);
@@ -1046,7 +1080,7 @@ pub(super) async fn run(
         if Instant::now() >= next_refresh {
             let mut global_error: Option<String> = None;
             let refresh = async {
-                let enabled = settings_get(&pool, "live")
+                let enabled = settings_get(pool, "live")
                     .await?
                     .as_ref()
                     .and_then(|v| v.get("enabled"))
@@ -1054,7 +1088,7 @@ pub(super) async fn run(
                 if !enabled {
                     return Ok::<_, WorkerError>((Vec::new(), Vec::new()));
                 }
-                let algorithms = active_live_algorithms(&pool).await?;
+                let algorithms = active_live_algorithms(pool).await?;
                 if catalog_at.elapsed() >= Duration::from_secs(30) {
                     catalog = client.instruments().await.map_err(detector)?;
                     if catalog.len() > 10000 {
@@ -1062,12 +1096,12 @@ pub(super) async fn run(
                     }
                     catalog_at = Instant::now();
                 }
-                let configured = settings_get(&pool, "instrument-list:live")
+                let configured = settings_get(pool, "instrument-list:live")
                     .await?
                     .as_ref()
                     .and_then(|v| v.get("configured"))
                     == Some(&Value::Bool(true));
-                let selected: HashSet<_> = instrument_list_by_kind(&pool, "live")
+                let selected: HashSet<_> = instrument_list_by_kind(pool, "live")
                     .await?
                     .into_iter()
                     .map(|v| (v.exchange_code, v.category, v.symbol))
@@ -1124,7 +1158,7 @@ pub(super) async fn run(
                         }
                     }
                     algorithms = next_algorithms;
-                    if let Err(error) = prefetch(&mut runtime, &client, &stopped).await {
+                    if let Err(error) = prefetch(&mut runtime, client, stopped).await {
                         global_error = Some(error.to_string());
                     }
                     // runtime.entries excludes in-flight cold workers. Scope
@@ -1149,7 +1183,7 @@ pub(super) async fn run(
             if global_error.is_some() {
                 status["lastError"] = serde_json::to_value(&global_error).unwrap_or(Value::Null);
             }
-            let _ = settings_set(&pool, "live-status", &status).await;
+            let _ = settings_set(pool, "live-status", &status).await;
             next_refresh = Instant::now() + POLL;
         }
         while tasks.len() < IO_WORKERS {
@@ -1215,7 +1249,7 @@ pub(super) async fn run(
     runtime.clear();
     preparation.clear();
     let _ = settings_set(
-        &pool,
+        pool,
         "live-status",
         &json!({"running":false,"lastScanAt":Value::Null,"lastError":Value::Null}),
     )

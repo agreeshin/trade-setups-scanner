@@ -1441,10 +1441,8 @@ mod tests {
                     setups_db::settings_set(pool, &format!("algorithm:{id}"), &valid).await.unwrap();
                 }
                 let reserve = budget.fixed_reserve();
-                let mut startup = Startup::new(pool, &market, reserve.clone());
                 let stopped = Arc::new(AtomicBool::new(false));
                 let notify = Arc::new(tokio::sync::Notify::new());
-                let fixed = super::super::run(pool.clone(), market.clone(), stopped.clone(), notify.clone(), reserve);
                 let slots = budget.try_acquire(usize::MAX, 0, 0).unwrap().threads();
                 let now = std::sync::atomic::AtomicI64::new(660_000);
                 let (send, mut received) = tokio::sync::mpsc::channel(2);
@@ -1462,13 +1460,15 @@ mod tests {
                     }
                     ms
                 };
-                let worker = startup.run(CurrentCutoff, &stopped, &notify, clock, |item, pass| {
+                let report = |item: &CatalogInstrument, pass: Pass| {
                     if timer_recovery && item.id == 2 && matches!(&pass.long,
                         Err(WorkerError::Source(s)) if s == "fixed triangle memory budget exhausted") {
                         now.store(779_900, Ordering::SeqCst);
                     }
                     send.try_send((item.id, pass.long, pass.short)).unwrap();
-                });
+                };
+                let fixed = super::super::run_with_triangles(pool.clone(), market.clone(), stopped.clone(),
+                    notify.clone(), reserve, clock, report);
                 let drive = async {
                     let mut ids = Vec::new();
                     let recovered = if timer_recovery { 780 } else { 720 };
@@ -1537,16 +1537,13 @@ mod tests {
                     }
                 };
                 {
-                    tokio::pin!(fixed, worker);
+                    tokio::pin!(fixed);
                     tokio::select! {
                         () = &mut fixed => panic!("fixed exited before shared stop"),
-                        result = &mut worker => panic!("triangles exited before shared stop: {result:?}"),
                         () = drive => (),
                     }
-                    tokio::time::timeout(Duration::from_secs(3), async {
-                        let ((), result) = tokio::join!(&mut fixed, &mut worker);
-                        result.unwrap();
-                    }).await.expect("shared stop did not drain both loops");
+                    tokio::time::timeout(Duration::from_secs(3), fixed).await
+                        .expect("shared stop did not drain both loops");
                 }
                 assert_eq!(setups_db::settings_get(pool, "live-status").await.unwrap().unwrap(),
                     json!({"running":false,"lastScanAt":null,"lastError":null}));
