@@ -202,7 +202,6 @@ pub(crate) async fn finalize_directional_accepted(
 }
 
 /// Unlike run_directional_chain, this entry point commits the verified outcome.
-#[allow(dead_code)]
 pub(crate) async fn run_and_finalize_directional_chain(
     pool: &PgPool, job: &ChainJob, config: &ContinuousRuntimeConfig,
     budget: &Arc<crate::resources::ComputeBudget>, cancel: &CancellationToken, shutdown: &CancellationToken,
@@ -873,7 +872,7 @@ async fn run_owner(pool:&PgPool,lease:&OwnerLease,url:&str,key:&str,config:&Cont
     // Keep renewing while cooperative CPU/materialization work joins, including Stop.
     let monitor_stop=CancellationToken::new();
     let monitor=tokio::spawn(monitor_job(pool.clone(),job.clone(),cancel.clone(),monitor_stop.clone(),claim_started));
-    let outcome=run_chain(pool,&job,url,key,config,&cancel,stop,persistence).await;
+    let outcome=run_chain(pool,&job,url,key,config,&cancel,stop,persistence,#[cfg(test)] chrono::Utc::now()).await;
     monitor_stop.cancel();
     let monitor_reason=monitor.await.map_err(|error|JobError::new("monitor_failed",error.to_string()))?;
     // A final current=false can race a successful finalizer clearing its pointer.
@@ -1087,8 +1086,20 @@ async fn change_phase(pool:&PgPool,job:&ChainJob,phase:&str,persistence:&Persist
     }else{Err(interrupted())}
 }
 
+#[cfg(test)]
+pub(crate) async fn run_chain_offline(pool:&PgPool,job:&ChainJob,config:&ContinuousRuntimeConfig,cancel:&CancellationToken,
+    shutdown:&CancellationToken,now:chrono::DateTime<chrono::Utc>)->Result<(),JobError> {
+    Box::pin(run_chain(pool,job,"http://127.0.0.1:0","unused",config,cancel,shutdown,&Persistence::default(),now)).await
+}
+
 #[allow(clippy::too_many_arguments)]
-async fn run_chain(pool:&PgPool,job:&ChainJob,url:&str,key:&str,config:&ContinuousRuntimeConfig,cancel:&CancellationToken,shutdown:&CancellationToken,persistence:&Persistence)->Result<(),JobError> {
+async fn run_chain(pool:&PgPool,job:&ChainJob,url:&str,key:&str,config:&ContinuousRuntimeConfig,cancel:&CancellationToken,shutdown:&CancellationToken,persistence:&Persistence,
+    #[cfg(test)] now:chrono::DateTime<chrono::Utc>)->Result<(),JobError> {
+    // Recovery only: the directional reader requires a committed manifest. Never acquire a replacement.
+    if crate::optimization::triangle_direction(&job.algorithm_id).is_some() {
+        return Box::pin(run_and_finalize_directional_chain(pool,job,config,crate::resources::ComputeBudget::process(),
+            cancel,shutdown,#[cfg(test)] now)).await;
+    }
     if matches!(crate::controls::continuous_adapter(&job.algorithm_id), Some(crate::controls::ContinuousAdapter::Resistance)) {
         let admitted = resistance_admission::map_job(job, config, &resistance_resources(config))?;
         return resistance::run(pool, job, admitted, url, key, config, cancel, shutdown, persistence).await;
@@ -2198,7 +2209,7 @@ mod persistence_tests {
                 Ok(())
             })) };
             let no_market = "http://127.0.0.1:1";
-            let error = run_chain(&pool,&job,no_market,"unused",&config,&cancel,&shutdown,&lose_ack).await.unwrap_err();
+            let error = run_chain(&pool,&job,no_market,"unused",&config,&cancel,&shutdown,&lose_ack,chrono::Utc::now()).await.unwrap_err();
             assert_eq!(error.code,"persistence_unconfirmed", "{error:?}");
             assert_eq!(acks.load(Ordering::SeqCst),3);
             assert_eq!(passes.load(Ordering::SeqCst),1);

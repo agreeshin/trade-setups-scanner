@@ -3506,6 +3506,11 @@ mod evaluation_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[ignore = "requires fresh triangle_frozen_continuous_test on native-http-admission socket"]
     async fn directional_continuous_frozen_pg_offline() {
+        // Keep the combined lifecycle fixture off the test thread's stack.
+        Box::pin(directional_frozen_scenarios()).await;
+    }
+
+    async fn directional_frozen_scenarios() {
         use crate::continuous::{ContinuousRuntimeConfig, frozen::{directional, identity}, normalize_config, runtime::acquire_directional_snapshot};
         use crate::resources::ComputeBudget;
         use setups_db::continuous::{self as db, scheduler, recovery};
@@ -3524,7 +3529,7 @@ mod evaluation_tests {
                 .chain([(id, side, 0, 1.125, 2, false, false), (id, side, 0, 1.125, 1, true, false)])
                 .chain([(1.125,1),(1.5,1),(1.125,2)].map(|(t,m)| (id,side,0,t,m,false,true)))
                 .flat_map(|case| std::iter::once((case,false,false)).chain(case.6.then_some((case,false,true))))
-                .chain([((id,side,0,1.125,1,false,true),true,false)])) {
+                .chain([false,true].map(|unified| ((id,side,0,1.125,1,false,true),true,unified)))) {
             let market = mixed_market().1;
             let config = serde_json::from_value(json!({
                 "minMeanExpectancy":threshold,
@@ -3548,6 +3553,12 @@ mod evaluation_tests {
                 .bind(job.generation_id).bind(&job.spec).bind(start).bind(start+chrono::Duration::seconds(120)).execute(&pool).await.unwrap();
             sqlx::query("update optimization_studies set spec=$2 where id=$1").bind(job.study_id).bind(&job.spec).execute(&pool).await.unwrap();
             let job = recovery::active_job(&pool,&lease).await.unwrap().unwrap();
+            let offline = async |j: &scheduler::ChainJob, at, cancel: &CancellationToken, shutdown: &CancellationToken|
+                crate::continuous::runtime::run_chain_offline(&pool,j,&runtime,cancel,shutdown,at).await;
+            if interrupt_search && unified {
+                assert_eq!(offline(&job,start,&cancel,&CancellationToken::new()).await.unwrap_err().code,"invalid_search_stage");
+                ComputeBudget::process().assert_compute_released();
+            }
             let (url, server) = mock_market(None,false,None).await;
             let input = Arc::new(acquire_directional_snapshot(&job,&runtime,&url,"fixture",&budget,&cancel).await.unwrap());
             server.abort(); let _ = server.await;
@@ -3913,6 +3924,40 @@ mod evaluation_tests {
                 assert_eq!(identity(&resumed),identity(&job));
                 assert_eq!(resumed.research_deadline,Some(deadline));
                 assert_eq!(recovery::load(&pool,&resumed,&identity(&resumed)).await.unwrap().checkpoint.unwrap(),bytes);
+                if unified {
+                    let process = ComputeBudget::process();
+                    assert!(offline(&job,now,&cancel,&shutdown).await.is_err());
+                    assert_eq!(offline(&resumed,now,&stop,&shutdown).await.unwrap_err().code,"chain_interrupted");
+                    assert_eq!(offline(&resumed,now,&cancel,&stop).await.unwrap_err().code,"chain_suspended");
+                    let busy = process.try_acquire(usize::MAX,0,0).unwrap();
+                    assert_eq!(offline(&resumed,now,&cancel,&shutdown).await.unwrap_err().code,"resource_limit");
+                    drop(busy);
+                    assert_eq!(recovery::load(&pool,&resumed,&identity(&resumed)).await.unwrap().checkpoint.unwrap(),bytes);
+                    offline(&resumed,now,&cancel,&shutdown).await.unwrap();
+                    process.assert_compute_released();
+                    let saved = async || sqlx::query_as::<_,(serde_json::Value,String,String,String)>("select s.result,g.xmin::text,s.xmin::text,h.xmin::text
+                        from continuous_generations g join optimization_studies s on s.id=g.study_id
+                        join adaptive_profile_handoffs h on h.generation_id=g.id and h.status='pending'
+                        where g.id=$1 and s.id=$2 and g.research_deadline=$3 and g.lease_token=$4 and g.status='completed' and g.accepted
+                        and g.result->'best'=s.result->'best' and g.result->'recommendation'->>'direction'=$5
+                        and g.expectancy_artifact_id is not null and not exists(select 1 from continuous_runtime_artifacts where generation_id=g.id)")
+                        .bind(job.generation_id).bind(job.study_id).bind(deadline).bind(next.token).bind(side).fetch_one(&pool).await.unwrap();
+                    let committed = saved().await;
+                    let result: core::StudyOutcome = serde_json::from_value(committed.0.clone()).unwrap();
+                    assert_eq!((result.progress.evaluated_candidates,result.detector_passes),(2,4));
+                    assert!(result.progress.elapsed_seconds >= 115.0);
+                    let mut reference = reference;
+                    reference.progress.elapsed_seconds = result.progress.elapsed_seconds;
+                    assert_eq!(result,reference);
+                    offline(&resumed,late,&cancel,&shutdown).await.unwrap();
+                    assert_eq!(saved().await,committed);
+                    process.assert_compute_released();
+                    budget.assert_compute_released();
+                    assert!(db::stop(&pool,id,id).await.unwrap());
+                    scheduler::drain_stops(&pool,&next).await.unwrap();
+                    scheduler::release(&pool,&next).await.unwrap();
+                    continue;
+                }
                 let saves = Arc::new(std::sync::atomic::AtomicUsize::new(0));
                 let count = saves.clone();
                 let hook = Arc::new(move |stage: &'static str| {
