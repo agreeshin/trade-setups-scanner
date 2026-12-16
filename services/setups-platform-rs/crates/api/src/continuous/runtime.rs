@@ -62,6 +62,64 @@ fn directional_digest(job: &ChainJob, best: &core::StudyBest, raw: &core::Direct
     Ok(format!("{:x}", hash.finalize()))
 }
 
+#[allow(dead_code)]
+pub(crate) async fn analyze_directional_replay(
+    pool: &PgPool, job: &ChainJob, config: &ContinuousRuntimeConfig,
+    budget: &Arc<crate::resources::ComputeBudget>, cancel: &CancellationToken,
+) -> Result<(core::ContinuousEvaluation, core::RobustCell), JobError> {
+    use snapshot::exact::ExactSnapshot;
+    if cancel.is_cancelled() { return Err(interrupted()); }
+    let (spec, _) = super::frozen::directional::validate(pool, job, config).await?;
+    let best = read_directional_result(pool, job, &spec, config, budget).await?
+        .and_then(|result| result.best).ok_or_else(|| JobError::new("winner_missing", "No completed directional winner"))?;
+    let params = json!(best.params);
+    let persistence = Persistence::default();
+    if !persistence.call("replay_head", || db::directional_replay_committed(pool,job,&params)).await? {
+        return Err(JobError::new("replay_missing", "Directional analytics requires committed replay"));
+    }
+    // Load the snapshot before taking the working grant; never wait for memory holding both.
+    let input = super::frozen::directional::load(pool, job, config, budget, cancel).await?;
+    let limits = config.optimizer.study_limits();
+    let grant = budget.try_acquire(1, limits.max_working_bytes as u64, 0)
+        .ok_or_else(|| JobError::new("resource_limit", "Directional analytics exceeds available budget"))?;
+    let raw = load_directional_replay(pool, job, &spec, input.context, &best, &limits, &persistence).await?;
+    let (output, _) = blocking(cancel, None, move |token| {
+        let _grant = grant;
+        core::analyze_directional_replay(&input.spec, input.context, &best, &raw,
+            ExactSnapshot::catalog_rows(&input.catalog), ExactSnapshot::prefixes(&input.snapshots), &limits, &token)
+    }).await?;
+    if cancel.is_cancelled() { return Err(interrupted()); }
+    super::frozen::directional::validate(pool, job, config).await?;
+    output.ok_or_else(|| JobError::new("analytics_timeout", "Directional analytics interrupted"))
+}
+
+async fn load_directional_replay(
+    pool: &PgPool, job: &ChainJob, spec: &StudyRequest, context: ContinuousContext,
+    best: &core::StudyBest, limits: &core::StudyLimits, persistence: &Persistence,
+) -> Result<core::DirectionalWinnerReplay, JobError> {
+    let corrupt = || JobError::new("invalid_persisted_replay", "Directional replay differs from saved winner or scope");
+    let stored = persistence.call("load_replay", || db::load_replay(pool,job,limits.max_working_bytes / 16)).await?;
+    let expected = stored["directionalSha256"].as_str().ok_or_else(corrupt)?.to_owned();
+    let raw: core::DirectionalWinnerReplay = serde_json::from_value(stored).map_err(|_| corrupt())?;
+    let side = match spec.direction {
+        setups_analytics::TradeDirection::Long => setups_domain::RecommendationDirection::Long,
+        setups_analytics::TradeDirection::Short => setups_domain::RecommendationDirection::Short,
+    };
+    let params = json!(best.params);
+    if raw.context != context || raw.from_unix != spec.from_unix || raw.to_unix != spec.to_unix
+        || raw.params != best.params || raw.provenance != best.provenance
+        || raw.instruments.len() != spec.instruments.len()
+        || raw.instruments.iter().zip(&spec.instruments).any(|(row, instrument)| {
+            row.instrument != *instrument || row.setups.iter().any(|s| s.direction != side
+                || !(spec.from_unix..spec.to_unix).contains(&s.close_time_unix)
+                || s.close_time_unix > context.observation_cutoff)
+        }) || directional_digest(job,best,&raw)? != expected
+        || !persistence.call("replay_head", || db::directional_replay_committed(pool,job,&params)).await? {
+        return Err(corrupt());
+    }
+    Ok(raw)
+}
+
 /// No acquisition or search fallback: only the winner of this committed generation.
 #[allow(dead_code)]
 pub(crate) async fn replay_directional_winner(
@@ -82,23 +140,7 @@ pub(crate) async fn replay_directional_winner(
     if committed().await? {
         let grant = budget.try_acquire(1, limits.max_working_bytes as u64, 0)
             .ok_or_else(|| JobError::new("resource_limit", "Directional replay restore exceeds available budget"))?;
-        let stored = persistence.call("load_replay", || db::load_replay(pool,job,limits.max_working_bytes / 16)).await?;
-        let expected = stored["directionalSha256"].as_str().ok_or_else(corrupt)?.to_owned();
-        let raw: core::DirectionalWinnerReplay = serde_json::from_value(stored).map_err(|_| corrupt())?;
-        let side = match spec.direction {
-            setups_analytics::TradeDirection::Long => setups_domain::RecommendationDirection::Long,
-            setups_analytics::TradeDirection::Short => setups_domain::RecommendationDirection::Short,
-        };
-        if raw.context != context || raw.from_unix != spec.from_unix || raw.to_unix != spec.to_unix
-            || raw.params != best.params || raw.provenance != best.provenance
-            || raw.instruments.len() != spec.instruments.len()
-            || raw.instruments.iter().zip(&spec.instruments).any(|(row, instrument)| {
-                row.instrument != *instrument || row.setups.iter().any(|s| s.direction != side
-                    || !(spec.from_unix..spec.to_unix).contains(&s.close_time_unix)
-                    || s.close_time_unix > context.observation_cutoff)
-            }) || directional_digest(job,&best,&raw)? != expected || !committed().await? {
-            return Err(corrupt());
-        }
+        let raw = load_directional_replay(pool,job,&spec,context,&best,&limits,&persistence).await?;
         if cancel.is_cancelled() { return Err(interrupted()); }
         let evaluation = core::CandidateEvaluation { summary: best.support, matrix: best.matrix };
         return Ok(DirectionalReplay { raw, evaluation, _memory: grant });

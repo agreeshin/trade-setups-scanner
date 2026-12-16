@@ -3523,7 +3523,7 @@ mod evaluation_tests {
                 "lookbackDays":1.0/64.0,"minSetupsPerDay":[0.6],"adaptiveEnabled":false,
                 "study":{"algorithmId":id,"algorithmVersion":"1","direction":side,"seed":42,"maxSeconds":120,
                     "maxTrials":2,"analyticsSearch":{"timeShiftMinutes":[0,1]},
-                    "tpLevels":[5],"slLevels":[5],"minClosedPerCell":1,"horizonMinutes":2,
+                    "tpLevels":[5,10],"slLevels":[5,10],"minClosedPerCell":1,"horizonMinutes":2,
                     "instruments":market.instruments,"algorithmParams":market.algorithm_params,"analyticsParams":market.analytics_params}
             })).unwrap();
             let config = normalize_config(config, id, &runtime.optimizer).unwrap();
@@ -3672,7 +3672,7 @@ mod evaluation_tests {
             let mut reference = reference;
             reference.progress.elapsed_seconds = active.progress.elapsed_seconds;
             assert_eq!(active,reference);
-            assert_eq!(active.best.as_ref().unwrap().matrix.len(),1);
+            assert_eq!(active.best.as_ref().unwrap().matrix.len(),4);
             budget.assert_compute_released();
             scheduler::release(&pool,&next).await.unwrap();
             let next = scheduler::claim_owner(&pool,"fourth").await.unwrap().unwrap();
@@ -3689,6 +3689,10 @@ mod evaluation_tests {
             assert!(state.search_result.is_some() && state.gate.is_none() && !state.replay_committed);
             assert_eq!(finish(&resumed,late).await.unwrap(),Completed(active.clone()));
             let best = active.best.as_ref().unwrap();
+            let analyze = async |j: &scheduler::ChainJob| crate::continuous::runtime::analyze_directional_replay(
+                &pool,j,&runtime,&budget,&cancel).await;
+            assert_eq!(analyze(&resumed).await.err().unwrap().code,"replay_missing");
+            assert!(!recovery::load(&pool,&resumed,&identity(&resumed)).await.unwrap().replay_committed);
             let output = replay(&resumed).await.unwrap();
             assert_eq!((output.raw.from_unix,output.raw.to_unix,output.raw.context.observation_cutoff),(47587,48937,48900));
             assert_eq!(output.raw.params,best.params);
@@ -3722,6 +3726,7 @@ mod evaluation_tests {
             scheduler::recover_owner(&pool,&next).await.unwrap();
             assert!(next.token > resumed.lease.token);
             assert!(replay(&resumed).await.is_err());
+            assert!(analyze(&resumed).await.is_err());
             let resumed = recovery::active_job(&pool,&next).await.unwrap().unwrap();
             assert_eq!(identity(&resumed),identity(&job));
             let recovered = replay(&resumed).await.unwrap();
@@ -3729,15 +3734,26 @@ mod evaluation_tests {
             assert_eq!(recovered.evaluation.summary,best.support);
             assert_eq!(recovered.evaluation.matrix,best.matrix);
             drop(recovered);
+            let (analysis, selected) = analyze(&resumed).await.unwrap();
+            assert_eq!(analysis.evaluation.matrix,best.matrix);
+            assert_eq!(analysis.evaluation.summary,best.support);
+            let expected_pair = core::select_robust_cell(&best.matrix,&[5.,10.],&[5.,10.],1).unwrap().unwrap();
+            assert_eq!(selected,expected_pair);
+            assert_eq!((best.trial_index,best.analytics.time_shift_minutes),if side == "long" { (0,0) } else { (1,1) });
+            assert_eq!(analysis.evaluation.matrix.iter().map(|cell| cell.risk_expectancy.unwrap()).collect::<Vec<_>>(),[1.,0.5,2.,1.]);
+            assert_eq!((selected.tp_pct,selected.sl_pct,selected.raw_r,selected.mean_r),(10.,5.,2.,1.125));
+            budget.assert_compute_released();
             assert_eq!(batch().await,saved_batch);
             sqlx::query("update optimization_studies set result=jsonb_set(result,'{best,provenance,snapshotHash}',to_jsonb('wrong'::text)) where id=$1")
                 .bind(job.study_id).execute(&pool).await.unwrap();
             assert_eq!(replay(&resumed).await.err().unwrap().code,"invalid_persisted_replay");
+            assert_eq!(analyze(&resumed).await.err().unwrap().code,"invalid_persisted_replay");
             sqlx::query("update optimization_studies set result=$2 where id=$1").bind(job.study_id).bind(json!(active)).execute(&pool).await.unwrap();
             assert_eq!(cursor(&resumed).await,end);
             budget.assert_compute_released();
             sqlx::query("update continuous_frozen_chunks set checksum=repeat('0',64) where generation_id=$1").bind(job.generation_id).execute(&pool).await.unwrap();
             assert_eq!(restore(&resumed).await.err().unwrap().code,"frozen_input_storage");
+            assert_eq!(analyze(&resumed).await.err().unwrap().code,"frozen_input_storage");
             assert_eq!(replay(&resumed).await.unwrap().raw,original);
             // Even when the input cannot be decoded, reading the completed study never reruns it.
             assert_eq!(finish(&resumed,late).await.unwrap(),Completed(active));

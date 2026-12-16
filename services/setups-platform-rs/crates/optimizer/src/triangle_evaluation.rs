@@ -503,12 +503,7 @@ pub fn search_directional_continuous<'a, I: Iterator<Item = (i64, Option<ExactOh
 
 pub type DirectionalWinnerReplay = ContinuousReplay<TriangleSetup>;
 
-pub fn replay_directional_winner<'a, I: Iterator<Item = (i64, Option<ExactOhlcv>)> + Clone>(
-    spec: &StudyRequest, context: ContinuousContext, best: &StudyBest,
-    catalog: impl Iterator<Item = (i64, &'a str, &'a str, &'a str)>,
-    prefixes: impl ExactSizeIterator<Item = TrianglePrefix<I>>,
-    limits: &StudyLimits, cancel: &CancelToken,
-) -> Result<Option<(DirectionalWinnerReplay, CandidateEvaluation)>, StudyError> {
+fn directional_candidate(spec: &StudyRequest, context: ContinuousContext, best: &StudyBest) -> Result<StudyCandidate, StudyError> {
     normalize_continuous_triangles(&mut spec.clone(), context)?;
     let analytics = &best.analytics;
     if best.partial || best.provenance.seed != spec.seed || best.provenance.optimizer_version != CONTINUOUS_OPTIMIZER_VERSION
@@ -519,11 +514,66 @@ pub fn replay_directional_winner<'a, I: Iterator<Item = (i64, Option<ExactOhlcv>
         || analytics.cluster_enabled != analytics.cluster_gap_minutes.is_some() {
         return Err(invalid("incompatible directional winner"));
     }
-    let candidate = StudyCandidate { params: best.params.clone(), analytics: AnalyticsParams {
+    Ok(StudyCandidate { params: best.params.clone(), analytics: AnalyticsParams {
         cluster_enabled: analytics.cluster_enabled,
         cluster_gap_minutes: analytics.cluster_gap_minutes.unwrap_or(spec.analytics_params.cluster_gap_minutes),
         time_shift_minutes: analytics.time_shift_minutes, price_change_pct: analytics.price_change_pct,
-    }};
+    }})
+}
+
+/// Consume committed signals directly. Only the candle projection is rebuilt.
+pub fn analyze_directional_replay<'a, I: Iterator<Item = (i64, Option<ExactOhlcv>)> + Clone>(
+    spec: &StudyRequest, context: ContinuousContext, best: &StudyBest, raw: &DirectionalWinnerReplay,
+    catalog: impl Iterator<Item = (i64, &'a str, &'a str, &'a str)>,
+    prefixes: impl ExactSizeIterator<Item = TrianglePrefix<I>>,
+    limits: &StudyLimits, cancel: &CancelToken,
+) -> Result<Option<(ContinuousEvaluation, RobustCell)>, StudyError> {
+    let candidate = directional_candidate(spec, context, best)?;
+    if raw.context != context || raw.from_unix != spec.from_unix || raw.to_unix != spec.to_unix
+        || raw.provenance != best.provenance || raw.params != best.params
+        || !raw.instruments.iter().map(|row| &row.instrument).eq(&spec.instruments) {
+        return Err(invalid("incompatible directional replay"));
+    }
+    let passes = std::sync::atomic::AtomicUsize::new(0);
+    let control = Control { cancel, detector_passes: &passes,
+        deadline: Instant::now() + std::time::Duration::from_secs(spec.max_seconds) };
+    with_input(spec, catalog, prefixes, limits, || control.stopped(), |input, working, bindings| {
+        if input.snapshot_hash != raw.provenance.snapshot_hash || input.captured_at != raw.provenance.captured_at
+            || bindings.values().any(|v| v.is_none_or(|p| p.cutoff != context.observation_cutoff)) {
+            return Err(StudyError::InvalidInput("directional analytics snapshot mismatch".into()));
+        }
+        let mut available = limits.clone();
+        let details = raw.instruments.iter().flat_map(|row| &row.setups).map(|s| s.figure.id.capacity()
+            + s.figure.timeframe.capacity() + s.figure.touches.capacity() * size_of::<TriangleTouch>()).sum::<usize>();
+        available.max_working_bytes = available.max_working_bytes.saturating_sub(working + details);
+        let Some(result) = continuous::analyze_projected(spec, input, raw, &candidate, &available, &control,
+            None, size_of::<TriangleSetup>(), |id, event| Ok(AnalyticsSetup {
+                exchange_code: id.exchange.clone(), category: id.category.clone(), symbol: id.symbol.clone(),
+                open_time_unix: event.open_time_unix, close_time_unix: event.close_time_unix,
+                close_price: event.close_price.to_string(),
+            }))? else { return Ok(None) };
+        let evaluation = result.evaluation;
+        if evaluation.evaluation.summary != best.support || evaluation.evaluation.summary.score != Some(best.score)
+            || evaluation.evaluation.matrix != best.matrix {
+            return Err(StudyError::InvalidInput("directional analytics differs from winner".into()));
+        }
+        let matrix = &evaluation.evaluation.matrix;
+        let selected = if spec.forecast.is_some() {
+            select_robust_cell_for_mode(matrix, &spec.tp_levels, &spec.sl_levels, spec.min_closed_per_cell, spec.trend_mode)
+        } else {
+            select_robust_cell(matrix, &spec.tp_levels, &spec.sl_levels, spec.min_closed_per_cell)
+        }?.ok_or_else(|| invalid("directional winner has no robust cell"))?;
+        Ok(Some((evaluation, selected)))
+    })
+}
+
+pub fn replay_directional_winner<'a, I: Iterator<Item = (i64, Option<ExactOhlcv>)> + Clone>(
+    spec: &StudyRequest, context: ContinuousContext, best: &StudyBest,
+    catalog: impl Iterator<Item = (i64, &'a str, &'a str, &'a str)>,
+    prefixes: impl ExactSizeIterator<Item = TrianglePrefix<I>>,
+    limits: &StudyLimits, cancel: &CancelToken,
+) -> Result<Option<(DirectionalWinnerReplay, CandidateEvaluation)>, StudyError> {
+    let candidate = directional_candidate(spec, context, best)?;
     let params = DetectorParams::decode(spec, &best.params)?;
     let passes = std::sync::atomic::AtomicUsize::new(0);
     let control = Control { cancel, detector_passes: &passes,

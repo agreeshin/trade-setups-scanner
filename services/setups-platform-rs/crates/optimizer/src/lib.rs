@@ -29,7 +29,7 @@ pub use evaluation::manual_forecast_observation_cutoff;
 pub use evaluation::{DetectorEvent, InputStats, PrepareDetector, PreparedDetector};
 pub use evaluation::triangles::{TrianglePrefix, evaluate_triangle_candidate, search_triangles, search_triangles_resumable, search_triangles_budgeted};
 pub use evaluation::triangles::search_directional_continuous;
-pub use evaluation::triangles::{DirectionalWinnerReplay, replay_directional_winner};
+pub use evaluation::triangles::{DirectionalWinnerReplay, analyze_directional_replay, replay_directional_winner};
 mod trend;
 pub use trend::score_period_mean;
 pub use input_codec::{
