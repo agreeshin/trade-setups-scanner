@@ -144,6 +144,52 @@ pub(super) async fn isolated_pool(database: &str) -> PgPool {
 }
 
 #[tokio::test]
+#[ignore = "requires fresh triangle_fixed_identity_test on native-http-admission Unix socket"]
+async fn triangle_fixed_identity_pg_isolates_same_minute() {
+    use setups_domain::triangles::DirectionalTrianglesParams;
+    let pool = isolated_pool("triangle_fixed_identity_test").await;
+    let sides = [
+        (DirectionalTrianglesParams::<true>::IDENTITY, serde_json::json!(DirectionalTrianglesParams::<true>::default())),
+        (DirectionalTrianglesParams::<false>::IDENTITY, serde_json::json!(DirectionalTrianglesParams::<false>::default())),
+    ];
+    // Storage boundary only: triangles have no fixed writer yet. Exercise the migrated
+    // partial index and the actual fixed seed lookup, not a synthetic SpikeSetup.
+    let insert = async |conn: &mut sqlx::PgConnection, side: usize, at: i64| {
+        let (id, params) = &sides[side];
+        sqlx::query_scalar::<_,i32>("insert into live_setups(exchange_code,category,symbol,algorithm_id,
+            algorithm_version,params,open_time,close_time,close_price) values
+            ('test','linear','ABC',$1,$2,$3,to_timestamp($4),to_timestamp($5),'100')
+            on conflict(exchange_code,category,symbol,algorithm_id,algorithm_version,open_time)
+            where adaptive_slot_id is null do nothing returning id")
+            .bind(id.algorithm_id).bind(id.version).bind(params).bind(at as f64).bind((at+60) as f64)
+            .fetch_optional(conn).await.unwrap()
+    };
+    let last = async |side: usize| {
+        let (id, params) = &sides[side];
+        setups_db::runs::last_live_setup_open_time(&pool,"test","linear","ABC",id.algorithm_id,id.version,params).await.unwrap()
+    };
+    for (first,second,at,previous) in [(0,1,660,None),(1,0,720,Some(660))] {
+        let mut pending = pool.begin().await.unwrap();
+        let a = insert(&mut pending,first,at).await.unwrap();
+        let mut other = pool.begin().await.unwrap();
+        sqlx::query("set local lock_timeout='1s'").execute(&mut *other).await.unwrap();
+        let b = insert(&mut other,second,at).await.unwrap();
+        assert_ne!(a,b);
+        other.commit().await.unwrap();
+        assert_eq!(last(second).await,Some(at));
+        assert_eq!(last(first).await,previous);
+        pending.commit().await.unwrap();
+        for side in [first,second] {
+            assert_eq!(last(side).await,Some(at));
+            assert_eq!(insert(&mut *pool.acquire().await.unwrap(),side,at).await,None);
+        }
+        eprintln!("fixed index open={at} first={} second={} independent_commit=true duplicates=0",sides[first].0.algorithm_id,sides[second].0.algorithm_id);
+    }
+    assert_eq!(sqlx::query_scalar::<_,i64>("select count(*) from live_setups where adaptive_slot_id is null").fetch_one(&pool).await.unwrap(),4);
+    pool.close().await;
+}
+
+#[tokio::test]
 #[ignore = "requires fresh triangle_original_test on native-http-admission Unix socket"]
 async fn triangle_original_pg_http_read_only() {
     use crate::study_actual::model;
