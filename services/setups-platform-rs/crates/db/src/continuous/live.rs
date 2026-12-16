@@ -510,6 +510,42 @@ async fn claim_pending_warmup_inner(
         .clone()
         .map(Ok)
         .unwrap_or_else(|| initialization_at(p, path, anchor_close_unix))?;
+    claim_initialized_pending(pool, p, worker, initialization, attempt_seconds, fields).await
+}
+
+#[cfg(feature = "replay-test-support")]
+pub async fn claim_directional_fixture(
+    pool: &PgPool,
+    pending: &PendingAdaptiveSlot,
+    worker: &str,
+    initialization: LiveInitialization,
+) -> Result<Option<WarmupLease>, DbError> {
+    use setups_domain::triangles::DirectionalTrianglesParams;
+    valid_worker(worker)?;
+    let p = &pending.profile;
+    let identity = match p.direction.as_str() {
+        "long" => DirectionalTrianglesParams::<true>::IDENTITY,
+        "short" => DirectionalTrianglesParams::<false>::IDENTITY,
+        _ => return Ok(None),
+    };
+    if p.algorithm_id != identity.algorithm_id || p.spec["algorithmId"] != identity.algorithm_id
+        || p.spec["algorithmVersion"] != identity.version || p.spec["direction"] != p.direction
+    {
+        return Ok(None);
+    }
+    recover_pending_warmups(pool, &p.owner_id).await?;
+    claim_initialized_pending(pool, p, worker, initialization, DEFAULT_INITIALIZATION_ATTEMPT_SECONDS,
+        &mut claim_diagnostics(pending, worker)).await
+}
+
+async fn claim_initialized_pending(
+    pool: &PgPool,
+    p: &ActiveAdaptiveSlot,
+    worker: &str,
+    initialization: LiveInitialization,
+    attempt_seconds: i64,
+    fields: &mut Value,
+) -> Result<Option<WarmupLease>, DbError> {
     let mut fence = WarmupLease {
         owner_id: p.owner_id.clone(),
         algorithm_id: p.algorithm_id.clone(),

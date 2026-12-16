@@ -173,10 +173,7 @@ async fn snapshot(pool: &PgPool, generation: i64) -> Value {
         .bind(generation).fetch_one(pool).await.unwrap()
 }
 
-#[tokio::test]
-#[ignore = "requires explicit private loopback/socket TEST_DATABASE_URL ending _test with CREATEDB"]
-async fn native_claim_caller_actual_paid_selection_adopts_once_and_preserves_owned_attempt() {
-    use futures::FutureExt;
+async fn claim_database() -> (sqlx::PgConnection, String, PgPool) {
     use sqlx::Connection;
     let options: sqlx::postgres::PgConnectOptions = std::env::var("TEST_DATABASE_URL")
         .expect("private TEST_DATABASE_URL required")
@@ -202,12 +199,97 @@ async fn native_claim_caller_actual_paid_selection_adopts_once_and_preserves_own
         .connect_with(options.database(&name))
         .await
         .unwrap();
-    let mut owner = AdaptiveLiveRuntime::new(AdaptiveRuntimeLimits::default());
-    let result=std::panic::AssertUnwindSafe(async {
-        let baseline=include_str!("../../../../../db/migrations/0010_baseline.sql").lines()
+    (admin, name, pool)
+}
+
+async fn migrate_claim_database(pool: &PgPool) {
+    let baseline=include_str!("../../../../../db/migrations/0010_baseline.sql").lines()
             .filter(|line|!line.starts_with('\\')&&!line.starts_with("SET transaction_timeout")).collect::<Vec<_>>().join("\n");
         sqlx::raw_sql(&format!("{baseline}\nset search_path=public;create table kysely_migration(name varchar(255) primary key,timestamp varchar(255) not null);insert into kysely_migration values('0010_baseline.sql','fixture');"))
-            .execute(&pool).await.unwrap();setups_db::migrate::ensure_migrations(&pool).await.unwrap();
+            .execute(pool).await.unwrap();setups_db::migrate::ensure_migrations(pool).await.unwrap();
+}
+
+#[cfg(feature = "replay-test-support")]
+#[tokio::test]
+#[ignore = "requires isolated TEST_DATABASE_URL ending _test with CREATEDB"]
+async fn directional_claim_shared_lane_pg() {
+    use futures::FutureExt;
+    use setups_domain::triangles::DirectionalTrianglesParams;
+    use sqlx::Connection;
+    let (mut admin, name, pool) = claim_database().await;
+    let result = std::panic::AssertUnwindSafe(async {
+        migrate_claim_database(&pool).await;
+        let owner = continuous::ADMIN_OWNER;
+        let mut expected = Vec::new();
+        for (identity, direction, params) in [
+            (DirectionalTrianglesParams::<true>::IDENTITY, "long", json!(DirectionalTrianglesParams::<true>::default())),
+            (DirectionalTrianglesParams::<false>::IDENTITY, "short", json!(DirectionalTrianglesParams::<false>::default())),
+        ] {
+            let id = identity.algorithm_id;
+            continuous::configure(&pool,owner,id,&json!({"adaptiveEnabled":true}),&[0.0]).await.unwrap();
+            continuous::profiles::set_permission(&pool,owner,id,true).await.unwrap();
+            let slot:i64 = sqlx::query_scalar("select id from continuous_slots where owner_id=$1 and algorithm_id=$2")
+                .bind(owner).bind(id).fetch_one(&pool).await.unwrap();
+            let spec = json!({"algorithmId":id,"algorithmVersion":identity.version,"direction":direction,"algorithmParams":params});
+            let outcome = json!({"best":{"params":params,"analytics":{"clusterEnabled":false}},"selectedCell":{"tpPct":2,"slPct":1},"meanExpectancy":0.5});
+            let study:i64 = sqlx::query_scalar("insert into optimization_studies(owner_id,algorithm_id,status,spec,progress,origin) values($1,$2,'completed',$3,'{}','continuous') returning id")
+                .bind(owner).bind(id).bind(&spec).fetch_one(&pool).await.unwrap();
+            let generation:i64 = sqlx::query_scalar("insert into continuous_generations(owner_id,algorithm_id,slot_id,study_id,config_revision,lease_token,status,phase,spec,result,accepted,execution_started_at,observation_cutoff) values($1,$2,$3,$4,1,1,'completed','completed',$5,$6,true,now(),180) returning id")
+                .bind(owner).bind(id).bind(slot).bind(study).bind(&spec).bind(&outcome).fetch_one(&pool).await.unwrap();
+            sqlx::query("insert into adaptive_profile_handoffs(generation_id,owner_id,slot_id) values($1,$2,$3)")
+                .bind(generation).bind(owner).bind(slot).execute(&pool).await.unwrap();
+            expected.push((slot,generation,study,id,direction,spec));
+        }
+        assert_eq!(continuous::profiles::accept_handoffs(&pool,owner).await.unwrap(),2);
+        let roster = pending_candidates(live::pending_adaptive_slots(&pool,owner).await.unwrap(),vec![]).unwrap();
+        assert_eq!(roster.len(),2);
+        let candidates = [roster[0].claim_metadata(),roster[1].claim_metadata()];
+        let init = live::LiveInitialization { version:1, anchor_close_unix:3600, detector_from_open_unix:0, emit_from_close_unix:3660 };
+        for (candidate,(slot,generation,study,id,direction,spec)) in candidates.iter().zip(expected) {
+            let p = &candidate.profile;
+            assert_eq!((p.slot_id,p.generation_id,p.study_id),(slot,generation,study));
+            assert_eq!((p.owner_id.as_str(),p.algorithm_id.as_str(),p.direction.as_str()),(owner,id,direction));
+            assert_eq!(p.spec,spec);
+            let before = snapshot(&pool,generation).await;
+            assert_eq!(before["attempt"],0);
+            assert!(live::claim_pending_warmup_at(&pool,candidate,"ordinary",3600).await.unwrap().is_none());
+            assert_eq!(snapshot(&pool,generation).await,before);
+        }
+        for i in 0..2 {
+            let p = &candidates[i].profile;
+            let peer = &candidates[1-i];
+            let lease = live::claim_directional_fixture(&pool,&candidates[i],"holder",init.clone()).await.unwrap().unwrap();
+            assert_eq!((lease.slot_id,lease.generation_id,lease.config_revision),(p.slot_id,p.generation_id,p.config_revision));
+            assert_eq!(lease.algorithm_id,p.algorithm_id);
+            assert_eq!(lease.initialization,init);
+            assert_eq!(lease.attempt,1);
+            let before = snapshot(&pool,peer.profile.generation_id).await;
+            assert_eq!(before["attempt"],0);
+            assert_eq!(before["generation"],p.generation_id);
+            assert!(live::claim_directional_fixture(&pool,peer,"contender",init.clone()).await.unwrap().is_none());
+            assert_eq!(snapshot(&pool,peer.profile.generation_id).await,before);
+            assert!(live::release_pending_warmup(&pool,&lease).await.unwrap());
+            let released = snapshot(&pool,p.generation_id).await;
+            assert_eq!(released["attempt"],0);
+            assert!(released["deadline"].is_null() && released["owner"].is_null() && released["generation"].is_null());
+            assert!(sqlx::query_scalar::<_,bool>("select slot_id is null and lease_until is null from adaptive_live_warmup_lane where id=1").fetch_one(&pool).await.unwrap());
+        }
+    }).catch_unwind().await;
+    pool.close().await;
+    sqlx::query(&format!("drop database {name} with (force)")).execute(&mut admin).await.unwrap();
+    admin.close().await.unwrap();
+    if let Err(panic) = result { std::panic::resume_unwind(panic); }
+}
+
+#[tokio::test]
+#[ignore = "requires explicit private loopback/socket TEST_DATABASE_URL ending _test with CREATEDB"]
+async fn native_claim_caller_actual_paid_selection_adopts_once_and_preserves_owned_attempt() {
+    use futures::FutureExt;
+    use sqlx::Connection;
+    let (mut admin, name, pool) = claim_database().await;
+    let mut owner = AdaptiveLiveRuntime::new(AdaptiveRuntimeLimits::default());
+    let result=std::panic::AssertUnwindSafe(async {
+        migrate_claim_database(&pool).await;
         continuous::configure(&pool,"admin","resistance_short",&json!({"adaptiveEnabled":true}),&[0.0]).await.unwrap();
         let permission = continuous::profiles::set_permission(&pool,"admin","resistance_short",true).await.unwrap();
         assert!(matches!(permission, continuous::profiles::PermissionOutcome::Conflict("native_activation_authority_cut_closed")));
