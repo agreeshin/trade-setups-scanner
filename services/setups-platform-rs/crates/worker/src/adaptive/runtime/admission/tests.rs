@@ -351,6 +351,18 @@ async fn check_directional_prefix<const B: bool>(pool: &PgPool, candidate: &live
     assert_eq!(saved,source);
     assert_eq!(cursor,retry.initialization.anchor_close_unix);
     assert!(TriangleDetector::from_directional_checkpoint(&body,&foreign,&params,cursor).is_err());
+    let assert_pending = async |status: &str, frontier: Option<i64>| {
+        let state = sqlx::query_as::<_,(String,Option<i64>,Value,bool)>(
+            "select s.pending_status,s.readiness_frontier,g.live_initialization,
+                s.active_generation_id is null and s.live_watermark is null and s.status <> 'active'
+                and not exists(select 1 from adaptive_live_checkpoints c where c.slot_id=s.id)
+             from continuous_slots s join continuous_generations g on g.id=s.pending_generation_id
+             where s.id=$1 and g.id=$2 and g.live_init_status='running'")
+            .bind(retry.slot_id).bind(retry.generation_id).fetch_one(pool).await.unwrap();
+        assert_eq!(state,(status.to_owned(),frontier,json!(init),true));
+    };
+    assert_eq!(retry.initialization.emit_from_close_unix,3660);
+    assert_pending("warming",None).await;
     let restore = async || {
         VerifiedHistory::verify_fixture(&market,&instrument,&saved,None,cursor,cursor).await?;
         Ok::<_,crate::WorkerError>(TriangleDetector::from_directional_checkpoint(&body,&saved,&params,cursor).unwrap())
@@ -362,7 +374,27 @@ async fn check_directional_prefix<const B: bool>(pool: &PgPool, candidate: &live
             assert!(err.to_string().contains("triangle history changed or unproven"));
             assert_eq!(load(retry.generation_id,id).await.unwrap(),original);
             fault.send(false).unwrap();
-            restore().await.unwrap()
+            assert_pending("warming",None).await;
+            let restored = restore().await.unwrap();
+            let frontier = restored.next_open_at();
+            assert_eq!(frontier,cursor);
+            assert_eq!(frontier+60,retry.initialization.emit_from_close_unix);
+            // A valid restore does not prove the prefix is still current at report time.
+            let report = async |holder: &live::WarmupLease| {
+                let token = VerifiedHistory::verify_fixture(&market,&instrument,&saved,None,frontier,frontier).await?;
+                assert_eq!(VerifiedHistory::snapshot(id,&token).unwrap(),saved.snapshot);
+                Ok::<_,crate::WorkerError>(live::report_warmup(pool,holder,"ready",Some(frontier),None).await.unwrap())
+            };
+            fault.send(true).unwrap();
+            assert!(report(&retry).await.unwrap_err().to_string().contains("triangle history changed or unproven"));
+            assert_pending("warming",None).await;
+            fault.send(false).unwrap();
+            assert!(!report(lease).await.unwrap());
+            assert_pending("warming",None).await;
+            assert!(report(&retry).await.unwrap());
+            assert_pending("ready",Some(3600)).await;
+            assert_eq!(load(retry.generation_id,id).await.unwrap(),original);
+            restored
         } => result,
         result = &mut server => panic!("loopback stopped: {result:?}"),
     };
