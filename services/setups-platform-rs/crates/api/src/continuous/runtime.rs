@@ -1088,6 +1088,14 @@ async fn change_phase(pool:&PgPool,job:&ChainJob,phase:&str,persistence:&Persist
 }
 
 #[cfg(test)]
+pub(crate) async fn run_queued_owner(pool:&PgPool,lease:&OwnerLease,url:&str,config:&ContinuousRuntimeConfig) -> Result<(),JobError> {
+    let (pool,lease,url,config) = (pool.clone(),lease.clone(),url.to_owned(),config.clone());
+    tokio::spawn(async move {
+        run_owner(&pool,&lease,&url,"fixture",&config,&CancellationToken::new(),LeaseInstant::now(),&Persistence::default()).await
+    }).await.unwrap()
+}
+
+#[cfg(test)]
 pub(crate) async fn run_owner_offline(pool:&PgPool,lease:&OwnerLease,config:&ContinuousRuntimeConfig,
     stop:&CancellationToken,now:chrono::DateTime<chrono::Utc>)->Result<(),JobError> {
     let persistence = Persistence {

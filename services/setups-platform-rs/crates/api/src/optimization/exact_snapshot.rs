@@ -3531,7 +3531,8 @@ mod evaluation_tests {
                 .flat_map(|case| std::iter::once((case,false,false,false)).chain(case.6.then_some((case,false,true,false))))
                 .chain([(false,false),(true,false),(true,true)].map(|(unified,owner)| ((id,side,0,1.125,1,false,true),true,unified,owner)))
                 .map(|(case,interrupt,unified,owner)| (case,interrupt,unified,owner,None))
-                .chain([false,true].map(|partial| ((id,side,0,1.125,1,false,false),false,false,false,Some(partial))))) {
+                .chain([false,true].map(|partial| ((id,side,0,1.125,1,false,false),false,false,false,Some(partial))))
+                .chain([((id,side,0,1.125,1,false,false),false,false,true,None)])) {
             let market = mixed_market().1;
             let config = serde_json::from_value(json!({
                 "minMeanExpectancy":threshold,
@@ -3545,6 +3546,13 @@ mod evaluation_tests {
             assert!(db::configure(&pool,id,id,&json!(config),&[0.6]).await.unwrap());
             assert!(db::start(&pool,id,id).await.unwrap());
             let lease = scheduler::claim_owner(&pool,"first").await.unwrap().unwrap();
+            if via_owner && !interrupt_search {
+                Box::pin(first_queued_study(&pool,&lease,&runtime,id,side)).await;
+                assert!(db::stop(&pool,id,id).await.unwrap());
+                scheduler::drain_stops(&pool,&lease).await.unwrap();
+                scheduler::release(&pool,&lease).await.unwrap();
+                continue;
+            }
             let mut job = scheduler::prepare_next(&pool,&lease).await.unwrap().unwrap();
             assert_eq!(job.algorithm_id,id);
             // Pin only the disposable generation to the fixture's second-precision window.
@@ -4487,8 +4495,67 @@ mod evaluation_tests {
         let _ = server.await;
     }
 
+    async fn first_queued_study(pool:&sqlx::PgPool, lease:&setups_db::continuous::scheduler::OwnerLease,
+        runtime:&crate::continuous::ContinuousRuntimeConfig, id:&str, side:&str) {
+        use setups_db::continuous::recovery;
+        assert_eq!(lease.owner_id,id);
+        let counts = async || sqlx::query_as::<_,(i64,i64,i64)>("select (select count(*) from continuous_generations),
+            (select count(*) from optimization_studies),(select count(*) from adaptive_profile_handoffs)")
+            .fetch_one(pool).await.unwrap();
+        let (generations,studies,handoffs) = counts().await;
+        assert!(recovery::active_job(pool,lease).await.unwrap().is_none());
+        assert!(sqlx::query_scalar::<_,bool>("select active_generation_id is null and active_study_id is null
+            from continuous_processes where owner_id=$1 and algorithm_id=$1").bind(id).fetch_one(pool).await.unwrap());
+        // Pause the first candle response to observe the scheduler's actual job without modifying it.
+        let (tx,mut rx) = tokio::sync::mpsc::channel(1);
+        let (url,server) = market_server(None,false,Some(tx),true).await;
+        let owner = crate::continuous::runtime::run_queued_owner(pool,lease,&url,runtime);
+        tokio::pin!(owner);
+        let release = tokio::select! {
+            result = &mut owner => panic!("owner returned before reading candles: {result:?}"),
+            release = rx.recv() => release.unwrap(),
+        };
+        let job = recovery::active_job(pool,lease).await.unwrap().unwrap();
+        assert_eq!(job.algorithm_id,id);
+        assert_eq!(counts().await,(generations+1,studies+1,handoffs));
+        let start = job.execution_started_at;
+        assert_eq!(job.research_deadline,Some(start+chrono::Duration::seconds(120)));
+        assert_eq!(job.observation_cutoff,start.timestamp().div_euclid(60)*60);
+        assert_eq!(job.spec["fromUnix"],start.timestamp()-1350);
+        assert_eq!(job.spec["toUnix"],start.timestamp());
+        assert_eq!(job.spec["direction"],side);
+        release.send(()).unwrap();
+        loop {
+            tokio::select! {
+                result = &mut owner => { result.unwrap(); break; },
+                Some(release) = rx.recv() => release.send(()).unwrap(),
+            }
+        }
+        server.abort(); let _ = server.await;
+        crate::resources::ComputeBudget::process().assert_compute_released();
+        assert!(recovery::active_job(pool,lease).await.unwrap().is_none());
+        assert_eq!(counts().await,(generations+1,studies+1,handoffs+1));
+        let result = sqlx::query_scalar::<_,serde_json::Value>("select s.result from continuous_generations g
+            join optimization_studies s on s.id=g.study_id and s.continuous_generation_id=g.id
+            join adaptive_profile_handoffs h on h.generation_id=g.id and h.status='pending' and h.owner_id=g.owner_id
+            join continuous_processes p on p.owner_id=g.owner_id and p.algorithm_id=g.algorithm_id
+            where g.id=$1 and s.id=$2 and g.execution_started_at=$3 and g.research_deadline=$4 and g.observation_cutoff=$5
+            and g.spec=$6 and s.spec=g.spec and g.status='completed' and s.status='completed' and g.accepted
+            and g.result->'recommendation'->>'direction'=$7 and g.result->'best'=s.result->'best'
+            and p.active_generation_id is null and p.active_study_id is null")
+            .bind(job.generation_id).bind(job.study_id).bind(start).bind(job.research_deadline).bind(job.observation_cutoff)
+            .bind(job.spec).bind(side).fetch_one(pool).await.unwrap();
+        assert_eq!(result["best"]["trialIndex"],if side=="long" {0} else {1});
+        assert_eq!(result["detectorPasses"],4);
+    }
+
     async fn mock_market(pause:Option<(sqlx::PgPool,i64,i64,std::sync::Arc<std::sync::atomic::AtomicBool>)>, bybit: bool,
         gate: Option<tokio::sync::mpsc::Sender<tokio::sync::oneshot::Sender<()>>>) -> (String,tokio::task::JoinHandle<()>) {
+        market_server(pause,bybit,gate,false).await
+    }
+
+    async fn market_server(pause:Option<(sqlx::PgPool,i64,i64,std::sync::Arc<std::sync::atomic::AtomicBool>)>, bybit: bool,
+        gate: Option<tokio::sync::mpsc::Sender<tokio::sync::oneshot::Sender<()>>>, relative:bool) -> (String,tokio::task::JoinHandle<()>) {
         use axum::{Json,Router,extract::Query,routing::{get,post}};
         use setups_db::optimization::manual as db;
         use serde_json::Value;
@@ -4499,11 +4566,13 @@ mod evaluation_tests {
                 if bybit { data.instruments[0].exchange = "bybit".into(); }
                 Json(data)
             }))
-            .route("/v1/candles/tail-batch",post(|Json(body):Json<Value>|async move {
+            .route("/v1/candles/tail-batch",post(move |Json(body):Json<Value>|async move {
                 let guard=&body["readGuards"][0];
-                assert!(matches!(guard["toUnix"].as_i64(),Some(900|12720|48660|48720|48780|48840|48900)));
+                let to=guard["toUnix"].as_i64().unwrap();
+                if !relative { assert!(matches!(to,900|12720|48660|48720|48780|48840|48900)); }
+                let origin=if relative {to-48900} else {0};
                 Json(json!({"checkedAt":"2026-12-04T00:00:00Z","instruments":[{
-                    "instrumentId":guard["instrumentId"],"status":"known","earliestStoredOpenTimeUnix":0,
+                    "instrumentId":guard["instrumentId"],"status":"known","earliestStoredOpenTimeUnix":origin,
                     "readGuard":{"status":"valid","token":{"epoch":"fixture","revision":"1"}}}]}))
             }))
             .route("/v1/candles",get(move|Query(query):Query<std::collections::HashMap<String,i64>>| {
@@ -4517,8 +4586,9 @@ mod evaluation_tests {
                     }
                     let source=query["instrumentId"];
                     let to=query["toUnix"];
-                    assert!(matches!(to,900|12720|48660|48720|48780|48840|48900));
-                    assert_eq!(query["fromUnix"],0);
+                    if !relative { assert!(matches!(to,900|12720|48660|48720|48780|48840|48900)); }
+                    let origin=if relative {to-48900} else {0};
+                    assert_eq!(query["fromUnix"],origin);
                     let directional_short=source==43 && pause.is_none();
                     if let Some((connection,id,rev,reading))=pause {
                         if source==42 && !reading.load(std::sync::atomic::Ordering::SeqCst) {
@@ -4526,7 +4596,7 @@ mod evaluation_tests {
                         }
                     }
                     let snapshot=if directional_short { mixed_market().0.into_iter().nth(1).unwrap() } else { fixture().0 };
-                    let rows:Vec<_>=[0,12000,48000].into_iter().flat_map(|offset|snapshot.rows.iter().map(move |(at,r)|(at+offset,r)))
+                    let rows:Vec<_>=[0,12000,48000].into_iter().flat_map(|offset|snapshot.rows.iter().map(move |(at,r)|(at+offset+origin,r)))
                         .filter(|(at,_)|*at<to).map(|(at,r)|json!({
                         "instrumentId":source,"openTimeUnix":at,"open":r.open.to_string(),"high":r.high.to_string(),
                         "low":r.low.to_string(),"close":r.close.to_string(),"volume":r.volume.to_string(),"quoteTurnover":"2.00"
