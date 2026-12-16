@@ -32,6 +32,14 @@ pub(super) struct Pass {
     pub short: Result<PageOutcome, WorkerError>,
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct FixedInput<'a> {
+    pub algorithm_id: &'a str,
+    pub version: &'a str,
+    pub params: &'a serde_json::Value,
+    pub emit_from: i64,
+}
+
 impl<'a> Startup<'a> {
     pub(super) fn new(pool: &'a PgPool, market: &'a MarketDataClient, reserve: Reserve) -> Self {
         Self { pool, market, reserve }
@@ -44,21 +52,26 @@ impl<'a> Startup<'a> {
     }
 
     pub(super) async fn pass(&self, instrument: &CatalogInstrument, known_at: i64,
-        long: Option<(&DirectionalTrianglesParams<true>, i64)>, short: Option<(&DirectionalTrianglesParams<false>, i64)>,
+        long: Option<FixedInput<'_>>, short: Option<FixedInput<'_>>,
     ) -> Pass {
         let (long, short) = tokio::join!(
-            self.page(instrument, known_at, long),
-            self.page(instrument, known_at, short),
+            self.page::<true>(instrument, known_at, long),
+            self.page::<false>(instrument, known_at, short),
         );
         Pass { long, short }
     }
 
     async fn page<const B: bool>(&self, instrument: &CatalogInstrument, known_at: i64,
-        config: Option<(&DirectionalTrianglesParams<B>, i64)>,
+        config: Option<FixedInput<'_>>,
     ) -> Result<PageOutcome, WorkerError> {
-        let Some((params, emit_from)) = config else { return Ok(PageOutcome::Disabled) };
+        let Some(input) = config else { return Ok(PageOutcome::Disabled) };
+        let id = DirectionalTrianglesParams::<B>::IDENTITY;
+        if input.algorithm_id != id.algorithm_id || input.version != id.version {
+            return Err(super::invalid("fixed triangle algorithm identity mismatch"));
+        }
+        let params = <DirectionalTrianglesParams<B> as serde::Deserialize>::deserialize(input.params)?;
         // A pass never retains a head across attempts, including uncertain commits.
-        let Some(mut lane) = self.cold_start(instrument, params, emit_from, known_at).await? else {
+        let Some(mut lane) = self.cold_start(instrument, &params, input.emit_from, known_at).await? else {
             return Ok(PageOutcome::Waiting);
         };
         let from = lane.next_open_at().await?;
@@ -863,7 +876,13 @@ mod tests {
                     log.lock().unwrap().push(bytes);
                     reserve(bytes)
                 }));
-                let pass = || startup.pass(&item, 600, Some((&bull, 0)), Some((&bear, 60)));
+                let long_id = DirectionalTrianglesParams::<true>::IDENTITY;
+                let short_id = DirectionalTrianglesParams::<false>::IDENTITY;
+                let long_input = FixedInput { algorithm_id: long_id.algorithm_id, version: long_id.version,
+                    params: &params(block_long), emit_from: 0 };
+                let short_input = FixedInput { algorithm_id: short_id.algorithm_id, version: short_id.version,
+                    params: &params(!block_long), emit_from: 60 };
+                let pass = || startup.pass(&item, 600, Some(long_input), Some(short_input));
                 let saved = async |long: bool| sqlx::query_as::<_, (i64,i64,Vec<u8>)>(
                     "select generation,next_open,checkpoint from triangle_fixed_checkpoints
                      where algorithm_id=$1 and instrument=$2")
@@ -892,7 +911,7 @@ mod tests {
                 let paused = saved(block_long).await;
                 requests.lock().unwrap().clear();
                 let Pass { long, short } = startup.pass(&item, 600,
-                    (!block_long).then_some((&bull, 0)), block_long.then_some((&bear, 60))).await;
+                    (!block_long).then_some(long_input), block_long.then_some(short_input)).await;
                 let (disabled, peer) = if block_long { (long, short) } else { (short, long) };
                 assert_eq!(disabled.unwrap(), PageOutcome::Disabled);
                 assert_eq!(peer.unwrap(), PageOutcome::Advanced(240));
@@ -914,6 +933,34 @@ mod tests {
                 assert_eq!(peer.unwrap(), PageOutcome::Advanced(300));
                 assert_eq!(saved(block_long).await.1, 180);
                 assert_eq!(saved(!block_long).await.1, 300);
+                let before = saved(block_long).await;
+                let (own, other) = if block_long { (long_input, short_input) } else { (short_input, long_input) };
+                let invalid = serde_json::json!({"timeframes":["1m","1m"]});
+                for (bad, next) in [
+                    (FixedInput { version: "999", ..own }, 360),
+                    (FixedInput { algorithm_id: other.algorithm_id, ..own }, 420),
+                    (FixedInput { algorithm_id: setups_domain::triangles::TRIANGLES_IDENTITY.algorithm_id, ..own }, 480),
+                    (FixedInput { params: &invalid, ..own }, 540),
+                ] {
+                    requests.lock().unwrap().clear();
+                    let (l, s) = if block_long { (bad, other) } else { (other, bad) };
+                    let Pass { long, short } = startup.pass(&item, 600, Some(l), Some(s)).await;
+                    let (failed, peer) = if block_long { (long, short) } else { (short, long) };
+                    if bad.params == &invalid {
+                        assert!(matches!(failed, Err(WorkerError::Json(_))));
+                    } else {
+                        assert!(matches!(failed, Err(WorkerError::Source(s)) if s == "fixed triangle algorithm identity mismatch"));
+                    }
+                    assert_eq!(*requests.lock().unwrap(), [peer_bytes, SCRATCH, SCRATCH]);
+                    assert_eq!(saved(block_long).await, before);
+                    assert_eq!(peer.unwrap(), PageOutcome::Advanced(next));
+                    assert_eq!(saved(!block_long).await.1, next);
+                }
+                let Pass { long, short } = pass().await;
+                let (resumed, peer) = if block_long { (long, short) } else { (short, long) };
+                assert_eq!(resumed.unwrap(), PageOutcome::Advanced(240));
+                assert_eq!(saved(block_long).await.1, 240);
+                assert_eq!(peer.unwrap(), PageOutcome::Advanced(600));
                 assert!(budget.try_acquire(1, capacity, 0).is_some());
             }
         };
