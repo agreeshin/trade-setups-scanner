@@ -19,6 +19,10 @@ use tokio_util::sync::CancellationToken;
 #[path = "resistance_frozen.rs"]
 pub(crate) mod resistance;
 
+#[allow(dead_code)]
+#[path = "directional_frozen.rs"]
+pub(crate) mod directional;
+
 fn error(code: &'static str, message: impl std::fmt::Display) -> JobError {
     JobError::new(
         code,
@@ -104,6 +108,9 @@ pub fn identity(job: &ChainJob) -> Value {
         identity["optimizerVersion"] = json!("resistance-native-study-v1");
         identity["checkpointVersion"] = json!(core::RESISTANCE_STUDY_VERSION);
         identity.as_object_mut().unwrap().remove("checkpointRngVersion");
+    }
+    if crate::optimization::triangle_direction(&job.algorithm_id).is_some() {
+        identity["inputFormat"] = json!("directional-exact-1m-v2");
     }
     identity
 }
@@ -211,6 +218,19 @@ pub(crate) async fn persist(
             "invalid bounded input provenance",
         ));
     }
+    let snapshot_hash = input.snapshot_hash.clone();
+    let captured_at = input.captured_at.clone();
+    persist_stream(pool, job, max_snapshot_bytes, max_runtime_bytes, max_database_bytes, replay_admission,
+        cancel, captured_at, Some(snapshot_hash), move |writer, limits| core::write_frozen_input(&input, writer, limits)).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn persist_stream(
+    pool: &PgPool, job: &ChainJob, max_snapshot_bytes: usize, max_runtime_bytes: i64,
+    max_database_bytes: i64, replay_admission: &setups_db::admission::ReplayAdmissionLimits,
+    cancel: &CancellationToken, captured_at: String, snapshot_hash: Option<String>,
+    encode: impl FnOnce(&mut ChunkWriter, &FrozenInputCodecLimits) -> Result<FrozenInputDigest, core::StudyError> + Send + 'static,
+) -> Result<(), JobError> {
     let max_encoded_bytes = persistence_cap(max_snapshot_bytes, max_runtime_bytes)?;
     let identity = identity(job);
     let existing = tokio::select! {
@@ -218,8 +238,6 @@ pub(crate) async fn persist(
         _ = cancel.cancelled() => return Err(cancelled()),
         result = storage::reserve(pool, job, &identity, max_encoded_bytes, max_runtime_bytes, max_database_bytes, replay_admission) => result.map_err(database)?,
     };
-    let snapshot_hash = input.snapshot_hash.clone();
-    let captured_at = input.captured_at.clone();
     let codec_limits = limits(max_snapshot_bytes, max_encoded_bytes);
     let (sender, mut receiver) = mpsc::channel::<Chunk>(1);
     let worker = tokio::task::spawn_blocking(move || {
@@ -228,7 +246,7 @@ pub(crate) async fn persist(
             buffer: Vec::with_capacity(storage::CHUNK_BYTES),
             next: 0,
         };
-        let digest = core::write_frozen_input(&input, &mut writer, &codec_limits)?;
+        let digest = encode(&mut writer, &codec_limits)?;
         writer
             .flush()
             .map_err(|e| core::StudyError::InvalidInput(e.to_string()))?;
@@ -273,7 +291,7 @@ pub(crate) async fn persist(
         chunks,
         encoded_bytes: digest.encoded_bytes,
         sha256: hex_digest(&digest),
-        snapshot_hash,
+        snapshot_hash: snapshot_hash.unwrap_or_else(|| hex_digest(&digest)),
         captured_at,
     };
     if existing.as_ref().is_some_and(|old| old != &snapshot) {
@@ -337,7 +355,24 @@ pub(crate) async fn load(
         _ = cancel.cancelled() => return Err(cancelled()),
         result = storage::load_manifest(pool, job, &identity, max_encoded_bytes) => result.map_err(database)?,
     };
-    let codec_limits = limits(max_snapshot_bytes, max_encoded_bytes);
+    let (input, digest) = load_stream(pool, job, &identity, &snapshot, max_encoded_bytes, cancel, move |reader| {
+        core::read_frozen_input(reader, &limits(max_snapshot_bytes, max_encoded_bytes))
+    }).await?;
+    if digest.encoded_bytes != snapshot.encoded_bytes
+        || hex_digest(&digest) != snapshot.sha256
+        || input.snapshot_hash != snapshot.snapshot_hash
+        || input.captured_at != snapshot.captured_at
+    {
+        return Err(error("frozen_input_corrupt", "snapshot checksum/provenance mismatch"));
+    }
+    Ok(input)
+}
+
+async fn load_stream<T: Send + 'static>(
+    pool: &PgPool, job: &ChainJob, identity: &Value, snapshot: &storage::SnapshotManifest,
+    max_encoded_bytes: usize, cancel: &CancellationToken,
+    decode: impl FnOnce(&mut ChunkReader) -> Result<T, core::StudyError> + Send + 'static,
+) -> Result<T, JobError> {
     let (sender, receiver) = mpsc::channel::<Chunk>(1);
     let worker = tokio::task::spawn_blocking(move || {
         let mut reader = ChunkReader {
@@ -345,14 +380,14 @@ pub(crate) async fn load(
             current: None,
             position: 0,
         };
-        core::read_frozen_input(&mut reader, &codec_limits)
+        decode(&mut reader)
     });
     let pumped = async {
         for index in 0..snapshot.chunks {
             let bytes = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => return Err(cancelled()),
-                result = storage::read_chunk(pool, job, &identity, &snapshot, index) => result.map_err(database)?,
+                result = storage::read_chunk(pool, job, identity, snapshot, index) => result.map_err(database)?,
             };
             let (ack, received) = oneshot::channel();
             tokio::select! {
@@ -373,24 +408,14 @@ pub(crate) async fn load(
         .await
         .map_err(|e| error("frozen_input_codec_join", e));
     pumped?;
-    let (input, digest) = decoded?.map_err(|e| error("frozen_input_decode", e))?;
-    if digest.encoded_bytes != snapshot.encoded_bytes
-        || hex_digest(&digest) != snapshot.sha256
-        || input.snapshot_hash != snapshot.snapshot_hash
-        || input.captured_at != snapshot.captured_at
-    {
-        return Err(error(
-            "frozen_input_corrupt",
-            "snapshot checksum/provenance mismatch",
-        ));
-    }
+    let input = decoded?.map_err(|e| error("frozen_input_decode", e))?;
     // Recheck the authoritative fence/manifest after the last chunk, before
     // returning any decoded input to evaluation (also covers Stop during decode).
     tokio::select! {
         biased;
         _ = cancel.cancelled() => return Err(cancelled()),
-        result = storage::load_manifest(pool, job, &identity, max_encoded_bytes) => {
-            if result.map_err(database)? != snapshot { return Err(error("frozen_input_corrupt", "snapshot changed during restore")); }
+        result = storage::load_manifest(pool, job, identity, max_encoded_bytes) => {
+            if result.map_err(database)? != *snapshot { return Err(error("frozen_input_corrupt", "snapshot changed during restore")); }
         }
     }
     Ok(input)

@@ -14,11 +14,12 @@ use tokio_util::sync::CancellationToken;
 /// In-memory input only. Keep the reservation until the last prefix is dropped.
 #[allow(dead_code)]
 pub(crate) struct DirectionalSnapshot {
+    pub(super) binding: [u8; 32],
     pub spec: StudyRequest,
     pub context: ContinuousContext,
     pub snapshots: Vec<snapshot::exact::ExactSnapshot>,
     pub catalog: setups_mdclient::InstrumentsResponse,
-    _memory: crate::resources::ComputeLease,
+    pub(super) _memory: crate::resources::ComputeLease,
 }
 
 #[allow(dead_code)]
@@ -40,7 +41,8 @@ pub(crate) async fn acquire_directional_snapshot(
                 &spec.instruments, context.observation_cutoff, url, key, limit, cancel, 0,
             ).await?;
             memory.trim_replay(retained as u64, 0);
-            Ok(DirectionalSnapshot { spec, context, snapshots, catalog, _memory: memory })
+            let binding = super::frozen::directional::binding(job);
+            Ok(DirectionalSnapshot { binding, spec, context, snapshots, catalog, _memory: memory })
         } => result,
     }
 }

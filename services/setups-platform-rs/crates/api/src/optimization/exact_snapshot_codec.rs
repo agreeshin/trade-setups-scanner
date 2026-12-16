@@ -90,8 +90,15 @@ impl ExactSnapshot {
         writer: &mut impl Write,
         limits: &FrozenInputCodecLimits,
     ) -> Result<FrozenInputDigest, StudyError> {
-        let mut frames = Frames::new(limits)?;
         let request = request_hash(spec)?;
+        Self::write_bound(snapshots, catalog, spec, request, writer, limits)
+    }
+
+    pub(crate) fn write_bound(
+        snapshots: &[Self], catalog: &InstrumentsResponse, spec: &StudyRequest, request: [u8; 32],
+        writer: &mut impl Write, limits: &FrozenInputCodecLimits,
+    ) -> Result<FrozenInputDigest, StudyError> {
+        let mut frames = Frames::new(limits)?;
         let cutoff = snapshots.first().ok_or_else(invalid)?.cutoff;
         if snapshots.len() != spec.instruments.len() || cutoff < spec.to_unix - 60 {
             return Err(invalid());
@@ -162,6 +169,13 @@ impl ExactSnapshot {
         expected: &FrozenInputDigest,
         limits: &FrozenInputCodecLimits,
     ) -> Result<(Vec<Self>, InstrumentsResponse), StudyError> {
+        Self::read_bound(reader, spec, request_hash(spec)?, expected, limits)
+    }
+
+    pub(crate) fn read_bound(
+        reader: &mut impl Read, spec: &StudyRequest, expected_request: [u8; 32],
+        expected: &FrozenInputDigest, limits: &FrozenInputCodecLimits,
+    ) -> Result<(Vec<Self>, InstrumentsResponse), StudyError> {
         if expected.encoded_bytes > limits.max_encoded_bytes {
             return Err(invalid());
         }
@@ -179,7 +193,7 @@ impl ExactSnapshot {
         else {
             return Err(invalid());
         };
-        if request != request_hash(spec)?
+        if request != expected_request
             || instruments != spec.instruments.len()
             || cutoff < spec.to_unix - 60
         {

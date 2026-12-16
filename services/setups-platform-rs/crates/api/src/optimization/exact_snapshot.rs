@@ -3504,6 +3504,88 @@ mod evaluation_tests {
     }
 
     #[tokio::test]
+    #[ignore = "requires fresh triangle_frozen_continuous_test on native-http-admission socket"]
+    async fn directional_continuous_frozen_pg_offline() {
+        use crate::continuous::{ContinuousRuntimeConfig, frozen::{directional, identity}, normalize_config, runtime::acquire_directional_snapshot};
+        use crate::resources::ComputeBudget;
+        use setups_db::continuous::{self as db, scheduler, recovery};
+        use std::sync::Arc;
+        let pool = crate::optimization::native_http_admission_tests::isolated_pool("triangle_frozen_continuous_test").await;
+        let mut runtime = ContinuousRuntimeConfig::default();
+        runtime.optimizer.max_snapshot_bytes = 8 << 30;
+        let budget = ComputeBudget::new(0, 0, 64 << 20);
+        let cancel = CancellationToken::new();
+        for (id, side) in [("triangles_bullish", "long"), ("triangles_bearish", "short")] {
+            let market = mixed_market().1;
+            let config = serde_json::from_value(json!({
+                "lookbackDays":1.0/64.0,"minSetupsPerDay":[0.6],"adaptiveEnabled":false,
+                "study":{"algorithmId":id,"algorithmVersion":"1","direction":side,"seed":42,"maxSeconds":120,
+                    "instruments":market.instruments,"algorithmParams":market.algorithm_params,"analyticsParams":market.analytics_params}
+            })).unwrap();
+            let config = normalize_config(config, id, &runtime.optimizer).unwrap();
+            assert!(db::configure(&pool,id,id,&json!(config),&[0.6]).await.unwrap());
+            assert!(db::start(&pool,id,id).await.unwrap());
+            let lease = scheduler::claim_owner(&pool,"first").await.unwrap().unwrap();
+            let mut job = scheduler::prepare_next(&pool,&lease).await.unwrap().unwrap();
+            assert_eq!(job.algorithm_id,id);
+            // Pin only the disposable generation to the fixture's second-precision window.
+            let start = chrono::DateTime::from_timestamp(48_757, 123_456_000).unwrap();
+            job.spec["fromUnix"] = json!(47_407);
+            job.spec["toUnix"] = json!(48_757);
+            sqlx::query("update continuous_generations set spec=$2,execution_started_at=$3,observation_cutoff=48720,research_deadline=$4 where id=$1")
+                .bind(job.generation_id).bind(&job.spec).bind(start).bind(start+chrono::Duration::seconds(120)).execute(&pool).await.unwrap();
+            sqlx::query("update optimization_studies set spec=$2 where id=$1").bind(job.study_id).bind(&job.spec).execute(&pool).await.unwrap();
+            let job = recovery::active_job(&pool,&lease).await.unwrap().unwrap();
+            let (url, server) = mock_market(None,false,None).await;
+            let input = Arc::new(acquire_directional_snapshot(&job,&runtime,&url,"fixture",&budget,&cancel).await.unwrap());
+            server.abort(); let _ = server.await;
+            let weak = Arc::downgrade(&input);
+            let digest = |input: &crate::continuous::runtime::DirectionalSnapshot| ExactSnapshot::write_bound(
+                &input.snapshots,&input.catalog,&input.spec,[0;32],&mut std::io::sink(),
+                &setups_optimizer::FrozenInputCodecLimits { max_encoded_bytes: 8<<20, max_decoded_bytes: 8<<20, max_record_bytes:4096, max_records:10000 }).unwrap();
+            let expected = digest(&input);
+            directional::persist(&pool,&job,input,&runtime,&budget,&cancel).await.unwrap();
+            assert!(weak.upgrade().is_none());
+            budget.assert_compute_released();
+            scheduler::release(&pool,&lease).await.unwrap();
+            let next = scheduler::claim_owner(&pool,"second").await.unwrap().unwrap();
+            scheduler::recover_owner(&pool,&next).await.unwrap();
+            let resumed = recovery::active_job(&pool,&next).await.unwrap().unwrap();
+            assert!(next.token > lease.token);
+            assert_eq!(identity(&resumed),identity(&job));
+            let restore = async |j: &scheduler::ChainJob| directional::load(&pool,j,&runtime,&budget,&cancel).await;
+            assert!(restore(&job).await.is_err());
+            let mut wrong = resumed.clone(); wrong.slot_id += 1;
+            assert!(restore(&wrong).await.is_err());
+            sqlx::query("update continuous_slots set min_setups_per_day=0.7 where id=$1")
+                .bind(job.slot_id).execute(&pool).await.unwrap();
+            assert_eq!(restore(&resumed).await.err().unwrap().code,"frozen_input_slot_mismatch");
+            budget.assert_compute_released();
+            sqlx::query("update continuous_slots set min_setups_per_day=0.6 where id=$1")
+                .bind(job.slot_id).execute(&pool).await.unwrap();
+            let restored = restore(&resumed).await.unwrap();
+            assert_eq!(digest(&restored),expected);
+            assert_eq!((restored.spec.from_unix,restored.spec.to_unix,restored.context.observation_cutoff),(47407,48757,48720));
+            assert_eq!(restored.spec.min_setups_per_day,0.6);
+            assert_eq!(restored.snapshots.iter().map(|s| (s.instrument_id,s.rows.len())).collect::<Vec<_>>(),[(42,44),(43,44)]);
+            drop(restored);
+            budget.assert_compute_released();
+            sqlx::query("update continuous_frozen_chunks set checksum=repeat('0',64) where generation_id=$1").bind(job.generation_id).execute(&pool).await.unwrap();
+            assert_eq!(restore(&resumed).await.err().unwrap().code,"frozen_input_storage");
+            budget.assert_compute_released();
+            assert!(db::stop(&pool,id,id).await.unwrap());
+            scheduler::drain_stops(&pool,&next).await.unwrap();
+            scheduler::release(&pool,&next).await.unwrap();
+            assert!(sqlx::query_scalar::<_,bool>("select not exists(select 1 from continuous_generations where status='running')
+                and not exists(select 1 from continuous_processes where active_generation_id is not null or active_study_id is not null)
+                and not exists(select 1 from continuous_owner_lanes where lease_owner is not null)
+                and not exists(select 1 from continuous_runtime_artifacts) and not exists(select 1 from continuous_frozen_chunks)")
+                .fetch_one(&pool).await.unwrap());
+        }
+        pool.close().await;
+    }
+
+    #[tokio::test]
     async fn directional_continuous_snapshot_freezes_prefix_and_releases_budget() {
         use crate::continuous::{ContinuousRuntimeConfig, normalize_config, runtime::acquire_directional_snapshot};
         use crate::resources::ComputeBudget;
