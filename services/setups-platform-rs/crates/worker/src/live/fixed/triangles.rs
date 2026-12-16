@@ -52,6 +52,12 @@ pub(super) enum EmitFrom {
 }
 
 #[derive(Clone, Copy)]
+pub(super) enum RunAdmission {
+    CurrentCutoff,
+    Explicit(EmitFrom, EmitFrom),
+}
+
+#[derive(Clone, Copy)]
 pub(super) struct FixedInput<'a> {
     pub algorithm_id: &'a str,
     pub version: &'a str,
@@ -70,7 +76,7 @@ impl<'a> Startup<'a> {
         Controller::cold_start(self.pool, self.market, instrument, params, emit_from, known_at, &self.reserve).await
     }
 
-    pub(super) async fn run(&mut self, long_emit_from: EmitFrom, short_emit_from: EmitFrom,
+    pub(super) async fn run(&mut self, admission: RunAdmission,
         stopped: &AtomicBool, notify: &tokio::sync::Notify, mut now_ms: impl FnMut() -> i64,
         mut report: impl FnMut(&CatalogInstrument, Pass),
     ) -> Result<(), WorkerError> {
@@ -83,6 +89,10 @@ impl<'a> Startup<'a> {
             let cancelled = |err: &WorkerError| matches!(err, WorkerError::Source(s) if s == STOPPED)
                 && stopped.load(Ordering::SeqCst);
             let cutoff = minute * MINUTE_SECONDS;
+            let (long_emit_from, short_emit_from) = match admission {
+                RunAdmission::CurrentCutoff => (EmitFrom::Initial(cutoff), EmitFrom::Initial(cutoff)),
+                RunAdmission::Explicit(long, short) => (long, short),
+            };
             let mut catching_up = false;
             let result = self.live_catalog_pass(cutoff, long_emit_from, short_emit_from,
                 stopped, |item, mut pass| {
@@ -879,6 +889,7 @@ impl<const B: bool> FixedTriangles<B> {
 #[cfg(test)]
 mod tests {
     use super::EmitFrom::{Initial, Restore, Strict};
+    use super::RunAdmission::{CurrentCutoff, Explicit};
     use super::*;
     use setups_api::resources::ComputeBudget;
 
@@ -1253,7 +1264,7 @@ mod tests {
             let mut mixed = Startup::new(pool, &market, budget.fixed_reserve());
             let notify = tokio::sync::Notify::new();
             let mut reports = 0;
-            mixed.run(Initial(120), Initial(180), &stopped, &notify, || 900_000, |item, pass| {
+            mixed.run(Explicit(Initial(120), Initial(180)), &stopped, &notify, || 900_000, |item, pass| {
                 reports += 1;
                 let expected = if item.id == 1 { (600,780) } else { (60,60) };
                 assert_eq!(pass.long.unwrap(), PageOutcome::Advanced(expected.0));
@@ -1359,13 +1370,63 @@ mod tests {
         let market = MarketDataClient::new(format!("http://{}", listener.local_addr().unwrap()), "fixture");
         let verify = async {
             let budget = ComputeBudget::new(1, 0, 1 << 30);
+            let valid = json!({"enabled":true,"params":{"signalMode":"recognition","timeframes":["1m"],
+                "atrPeriod":2,"leftBars":1,"rightBars":1,"minHeightAtr":1.0,"minWaveAtr":0.2,
+                "breakoutAtr":0.0,"minCompressionPct":20.0}});
+            {
+                let db = database().await;
+                let pool = &db.pool;
+                setups_db::settings_set(pool, "live", &json!({"enabled":true})).await.unwrap();
+                setups_db::settings_set(pool, "instrument-list:live", &json!({"configured":true})).await.unwrap();
+                sqlx::query("insert into instrument_lists(list_type,exchange_code,category,symbol) values('live','fixture','linear','DOWN')")
+                    .execute(pool).await.unwrap();
+                setups_db::settings_set(pool, "algorithm:triangles_bullish", &valid).await.unwrap();
+                setups_db::settings_set(pool, "algorithm:triangles_bearish", &json!({"enabled":false})).await.unwrap();
+                let mut startup = Startup::new(pool, &market, budget.fixed_reserve());
+                let stopped = AtomicBool::new(false);
+                let notify = tokio::sync::Notify::new();
+                let now = std::sync::atomic::AtomicI64::new(680_000);
+                let (send, mut received) = tokio::sync::mpsc::channel(2);
+                let worker = startup.run(CurrentCutoff, &stopped, &notify, || now.load(Ordering::SeqCst), |item, pass| {
+                    send.try_send((item.id, pass.long.unwrap(), pass.short.unwrap())).unwrap();
+                });
+                let drive = async {
+                    for cutoff in [660,720,780,840] {
+                        if cutoff >= 780 {
+                            assert_eq!(received.recv().await.unwrap(), (1, Advanced(cutoff), Advanced(cutoff)));
+                        }
+                        let short = if cutoff == 660 { PageOutcome::Disabled } else { Advanced(cutoff) };
+                        assert_eq!(received.recv().await.unwrap(), (2, Advanced(cutoff), short));
+                        let rows = sqlx::query_as::<_,(String,String,i64,i64)>("select instrument,algorithm_id,emit_from_open,next_open
+                            from triangle_fixed_checkpoints order by instrument,algorithm_id desc").fetch_all(pool).await.unwrap();
+                        let mut expected = vec![("linear:DOWN".to_owned(),"triangles_bullish".to_owned(),660,cutoff)];
+                        if cutoff >= 720 { expected.push(("linear:DOWN".into(),"triangles_bearish".into(),720,cutoff)); }
+                        if cutoff >= 780 {
+                            for id in ["triangles_bullish", "triangles_bearish"] {
+                                expected.push(("linear:UP".into(),id.into(),780,cutoff));
+                            }
+                        }
+                        assert_eq!(rows, expected);
+                        assert_eq!(sqlx::query_scalar::<_,i64>("select count(*) from live_setups").fetch_one(pool).await.unwrap(), 0);
+                        match cutoff {
+                            660 => setups_db::settings_set(pool, "algorithm:triangles_bearish", &valid).await.unwrap(),
+                            720 => setups_db::settings_set(pool, "instrument-list:live", &json!({"configured":false})).await.unwrap(),
+                            840 => stopped.store(true, Ordering::SeqCst),
+                            _ => (),
+                        }
+                        now.store((cutoff + 80) * 1000, Ordering::SeqCst);
+                        notify.notify_waiters();
+                    }
+                };
+                let (result, ()) = tokio::join!(worker, drive);
+                result.unwrap();
+                assert!(budget.try_acquire(1, 1 << 30, 0).is_some());
+                db.close().await;
+            }
             for (long, short, symbol, algorithm) in [(660,720,"UP","triangles_bullish"), (720,660,"DOWN","triangles_bearish")] {
                 let db = database().await;
                 let pool = &db.pool;
                 setups_db::settings_set(pool, "live", &json!({"enabled":true})).await.unwrap();
-                let valid = json!({"enabled":true,"params":{"signalMode":"recognition","timeframes":["1m"],
-                    "atrPeriod":2,"leftBars":1,"rightBars":1,"minHeightAtr":1.0,"minWaveAtr":0.2,
-                    "breakoutAtr":0.0,"minCompressionPct":20.0}});
                 for id in ["triangles_bullish", "triangles_bearish"] {
                     setups_db::settings_set(pool, &format!("algorithm:{id}"), &valid).await.unwrap();
                 }
@@ -1396,7 +1457,7 @@ mod tests {
                 let now = std::sync::atomic::AtomicI64::new(720_000);
                 let (send, mut received) = tokio::sync::mpsc::channel(2);
                 let mut rounds = 0;
-                let worker = startup.run(Strict(long), Strict(short), &stopped, &notify, || now.load(Ordering::SeqCst), |item, pass| {
+                let worker = startup.run(Explicit(Strict(long), Strict(short)), &stopped, &notify, || now.load(Ordering::SeqCst), |item, pass| {
                     let outcome = pass.long.unwrap();
                     assert_eq!(outcome, pass.short.unwrap());
                     if item.id == 1 {
@@ -1436,7 +1497,7 @@ mod tests {
                 for cutoff in [1020, 1080] {
                     stopped.store(false, Ordering::SeqCst);
                     let (send, mut received) = tokio::sync::mpsc::channel(6);
-                    let worker = startup.run(Strict(long), Strict(short), &stopped, &notify, || cutoff * 1000, |item, pass| {
+                    let worker = startup.run(Explicit(Strict(long), Strict(short)), &stopped, &notify, || cutoff * 1000, |item, pass| {
                         let outcome = pass.long.unwrap();
                         assert_eq!(outcome, pass.short.unwrap());
                         send.try_send((item.id, outcome)).unwrap();
@@ -1470,7 +1531,7 @@ mod tests {
                     stopped.store(false, Ordering::SeqCst);
                     let (send, mut received) = tokio::sync::mpsc::channel(4);
                     let (l, s, now) = if first == 1 { (Restore, Restore, 780_000) } else { (Strict(long), Strict(short), 720_000) };
-                    let worker = startup.run(l, s, &stopped, &notify, || now, |item, pass| {
+                    let worker = startup.run(Explicit(l, s), &stopped, &notify, || now, |item, pass| {
                         assert_eq!(pass.long.as_ref().unwrap(), pass.short.as_ref().unwrap());
                         send.try_send((item.id, pass.long.unwrap())).unwrap();
                     });
