@@ -59,6 +59,30 @@ impl<'a> Startup<'a> {
         Controller::cold_start(self.pool, self.market, instrument, params, emit_from, known_at, &self.reserve).await
     }
 
+    pub(super) async fn live_catalog_pass(&self, known_at: i64, long_emit_from: i64, short_emit_from: i64,
+        stopped: &AtomicBool, report: impl FnMut(&CatalogInstrument, Pass),
+    ) -> Result<(), WorkerError> {
+        check_stop(Some(stopped))?;
+        let live = setups_db::settings_get(self.pool, "live").await?;
+        check_stop(Some(stopped))?;
+        if !live.is_some_and(|v| v["enabled"] == true) { return Ok(()); }
+        let mut catalog = tokio::time::timeout(super::READ_TIMEOUT, self.market.instruments()).await
+            .map_err(|_| super::invalid("fixed triangle catalog timeout"))?.map_err(super::detector)?;
+        check_stop(Some(stopped))?;
+        if catalog.len() > 10_000 {
+            return Err(super::invalid("fixed instrument catalog exceeds budget"));
+        }
+        let selection = setups_db::settings_get(self.pool, "instrument-list:live").await?;
+        if selection.is_some_and(|v| v["configured"] == true) {
+            let rows = setups_db::controls::instrument_list_by_kind(self.pool, "live").await?;
+            let selected: std::collections::HashSet<_> = rows.iter()
+                .map(|v| (&v.exchange_code, &v.category, &v.symbol)).collect();
+            catalog.retain(|v| selected.contains(&(&v.exchange, &v.category, &v.symbol)));
+        }
+        // catalog_pass filters inactive entries before deduplication and dispatch.
+        self.catalog_pass(&catalog, known_at, long_emit_from, short_emit_from, stopped, report).await
+    }
+
     pub(super) async fn catalog_pass(&self, catalog: &[CatalogInstrument], known_at: i64,
         long_emit_from: i64, short_emit_from: i64, stopped: &AtomicBool, mut report: impl FnMut(&CatalogInstrument, Pass),
     ) -> Result<(), WorkerError> {
@@ -923,6 +947,7 @@ mod tests {
         use axum::{Json, Router, extract::Query, routing::{get, post}};
         use serde_json::json;
         use std::collections::HashMap;
+        use std::sync::{Arc, atomic::AtomicUsize};
         let db = database().await;
         let pool = &db.pool;
         setups_db::settings_set(pool, "live", &json!({"enabled":true})).await.unwrap();
@@ -931,17 +956,29 @@ mod tests {
             setups_db::settings_set(pool, &format!("algorithm:{id}"),
                 &json!({"enabled":true,"params":params})).await.unwrap();
         }
-        let app = Router::new().route("/v1/candles/tail-batch", post(|Json(body): Json<serde_json::Value>| async move {
+        let (publish, instruments) = tokio::sync::watch::channel(Vec::<CatalogInstrument>::new());
+        let catalogs = Arc::new(AtomicUsize::new(0));
+        let reads = Arc::new(AtomicUsize::new(0));
+        let requests = catalogs.clone();
+        let pages = reads.clone();
+        let app = Router::new().route("/v1/instruments", get(move || {
+            requests.fetch_add(1, Ordering::SeqCst);
+            let list = instruments.borrow().clone();
+            async move { Json(json!({"instruments":list})) }
+        })).route("/v1/candles/tail-batch", post(|Json(body): Json<serde_json::Value>| async move {
             let id = &body["readGuards"][0]["instrumentId"];
             Json(json!({"checkedAt":"fixture","instruments":[{
                 "instrumentId":id,"status":"known","earliestStoredOpenTimeUnix":if id == 2 { 1 } else { 0 },
                 "candles":[],"missingRanges":[{"fromUnix":body["fromUnix"],"toUnix":body["toUnix"]}],
                 "readGuard":{"status":"valid","token":{"epoch":"fixture","revision":"1"}}
             }]}))
-        })).route("/v1/candles", get(|Query(q): Query<HashMap<String,i64>>| async move {
+        })).route("/v1/candles", get(move |Query(q): Query<HashMap<String,i64>>| {
+            pages.fetch_add(1, Ordering::SeqCst);
+            async move {
             Json(json!({"candles":[{"instrumentId":q["instrumentId"],"source":"fixture","openTimeUnix":q["fromUnix"],
                 "open":"70","high":"72","low":"68","close":"70","volume":"1","quoteTurnover":"0"}],
                 "nextCursorUnix":null}))
+            }
         }));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let market = MarketDataClient::new(format!("http://{}", listener.local_addr().unwrap()), "fixture");
@@ -1037,6 +1074,50 @@ mod tests {
                 assert_eq!(pass.long.unwrap(), PageOutcome::Advanced(360));
                 assert_eq!(pass.short.unwrap(), PageOutcome::Advanced(360));
             }).await.unwrap();
+            let a = &catalog[0];
+            let b = &catalog[2];
+            let run = async || {
+                let mut results = Vec::new();
+                reads.store(0, Ordering::SeqCst);
+                startup.live_catalog_pass(600, 0, 60, &stopped, |item, pass| {
+                    let long = pass.long.unwrap();
+                    assert_eq!(pass.short.unwrap(), long);
+                    results.push((item.id, long));
+                }).await?;
+                assert_eq!(reads.load(Ordering::SeqCst), 2 * results.len());
+                assert!(budget.try_acquire(1, capacity, 0).is_some());
+                Ok::<_, WorkerError>(results)
+            };
+            live_control(pool, a, "stop").await;
+            assert!(run().await.unwrap().is_empty());
+            live_control(pool, a, "resume").await;
+            stopped.store(true, Ordering::SeqCst);
+            assert!(run().await.is_err());
+            assert_eq!(catalogs.load(Ordering::SeqCst), 0);
+            stopped.store(false, Ordering::SeqCst);
+            publish.send(catalog.clone()).unwrap();
+            assert!(matches!(run().await, Err(WorkerError::Source(s)) if s == "fixed instrument catalog exceeds budget"));
+            assert_eq!(reads.load(Ordering::SeqCst), 0);
+            publish.send(vec![a.clone(), b.clone(), catalog[9].clone(),
+                CatalogInstrument { id:11, exchange:"other".into(), ..a.clone() },
+                CatalogInstrument { id:12, category:"spot".into(), ..a.clone() }]).unwrap();
+            assert_eq!(run().await.unwrap(), [(1, PageOutcome::Advanced(420))]);
+            let saved = async || sqlx::query_as::<_, (i64,i64,Vec<u8>)>(
+                "select generation,next_open,checkpoint from triangle_fixed_checkpoints where instrument='linear:T1' order by algorithm_id")
+                .fetch_all(pool).await.unwrap();
+            let before = saved().await;
+            assert_eq!(before.len(), 2);
+            live_control(pool, b, "resume").await;
+            assert_eq!(run().await.unwrap(), [(3, PageOutcome::Advanced(300))]);
+            live_control(pool, a, "exclude").await;
+            assert!(run().await.unwrap().is_empty());
+            assert_eq!(saved().await, before);
+            live_control(pool, a, "resume").await;
+            assert_eq!(run().await.unwrap(), [(1, PageOutcome::Advanced(480))]);
+            publish.send(vec![a.clone(), b.clone(), catalog[9].clone()]).unwrap();
+            setups_db::settings_set(pool, "instrument-list:live", &json!({"configured":false})).await.unwrap();
+            assert_eq!(run().await.unwrap(), [(1, PageOutcome::Advanced(540)), (3, PageOutcome::Advanced(360))]);
+            assert_eq!(catalogs.load(Ordering::SeqCst), 6);
         };
         tokio::select! {
             result = tokio::time::timeout(std::time::Duration::from_secs(15), verify) => result.expect("catalog timed out"),
