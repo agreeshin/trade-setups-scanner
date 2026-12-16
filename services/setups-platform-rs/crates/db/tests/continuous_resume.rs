@@ -810,6 +810,8 @@ async fn uncertain_recovery_claims_are_bounded_keep_head_and_explicit_recovery_r
             "new Start cannot silently retry an exhausted head"
         );
         assert!(db::retry_recovery(&pool, OWNER, ALGORITHM).await.unwrap());
+        assert_eq!(sqlx::query_scalar::<_,i32>("select retry_count from continuous_processes").fetch_one(&pool).await.unwrap(),3);
+        assert!(!db::retry_recovery(&pool, OWNER, ALGORITHM).await.unwrap());
         let lease = scheduler::claim_owner(&pool, "explicit-same-head-retry")
             .await
             .unwrap()
@@ -831,6 +833,8 @@ async fn uncertain_recovery_claims_are_bounded_keep_head_and_explicit_recovery_r
                 .unwrap(),
             1
         );
+        assert!(recovery::defer(&pool,&same,&json!({"code":"persistence_unconfirmed"})).await.unwrap());
+        assert_eq!(db::get(&pool,OWNER,ALGORITHM).await.unwrap().unwrap().error.unwrap()["code"],"durable_resume_retry_exhausted");
         db::stop(&pool, OWNER, ALGORITHM).await.unwrap();
         scheduler::drain_stops(&pool, &lease).await.unwrap();
         assert_eq!(
@@ -968,15 +972,16 @@ async fn third_recovery_crash_before_defer_gets_metadata_only_latch_not_a_fourth
                 .unwrap(),
                 b"third-attempt-head"
             );
-            scheduler::release(&pool, &latch).await.unwrap();
-            assert!(
-                scheduler::claim_owner(&pool, "no-metadata-spin")
-                    .await
-                    .unwrap()
-                    .is_none()
-            );
+            if !stop_other {
+                scheduler::release(&pool, &latch).await.unwrap();
+                assert!(scheduler::claim_owner(&pool, "no-metadata-spin").await.unwrap().is_none());
+            }
             assert!(!db::start(&pool, OWNER, ALGORITHM).await.unwrap());
             assert!(db::retry_recovery(&pool, OWNER, ALGORITHM).await.unwrap());
+            if stop_other {
+                assert!(recovery::active_job(&pool,&latch).await.unwrap().is_none());
+                expire(&pool).await; // Unconsumed request survives abandonment of housekeeping.
+            }
             let retry = scheduler::claim_owner(&pool, "explicit-after-crash")
                 .await
                 .unwrap()
@@ -987,6 +992,14 @@ async fn third_recovery_crash_before_defer_gets_metadata_only_latch_not_a_fourth
                 (same.generation_id, same.study_id, same.research_deadline),
                 (old.generation_id, old.study_id, old.research_deadline)
             );
+            assert_eq!(sqlx::query_scalar::<_,Vec<u8>>("select checkpoint from continuous_runtime_artifacts").fetch_one(&pool).await.unwrap(),b"third-attempt-head");
+            expire(&pool).await; // Once claimed, a crash must not give another execution.
+            let metadata = scheduler::claim_owner(&pool,"explicit-crash").await.unwrap().unwrap();
+            scheduler::recover_owner(&pool,&metadata).await.unwrap();
+            assert!(recovery::active_job(&pool,&metadata).await.unwrap().is_none());
+            assert_eq!(db::get(&pool,OWNER,ALGORITHM).await.unwrap().unwrap().error.unwrap()["code"],"durable_resume_retry_exhausted");
+            scheduler::release(&pool,&metadata).await.unwrap();
+            assert!(scheduler::claim_owner(&pool,"no-extra-execution").await.unwrap().is_none());
         })
         .await;
     }

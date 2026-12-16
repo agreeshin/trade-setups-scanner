@@ -73,19 +73,27 @@ pub async fn claim_owner(pool: &PgPool, worker: &str) -> Result<Option<OwnerLeas
     };
     // A third attempt that died before its failure handler still needs a single
     // metadata-only latch. This claim must not authorize a fourth execution.
-    sqlx::query("update continuous_processes p set status='error',error=jsonb_build_object('code','durable_resume_retry_exhausted','message','Durable recovery retries exhausted; explicit Start retries the retained study without changing its input or deadline'),updated_at=now() from continuous_generations g where p.owner_id=$1 and p.active_generation_id=g.id and g.status='running' and g.resume_version=1 and p.desired_running and p.status<>'stopping' and p.retry_count>=3 and coalesce(p.error->>'code','')<>'durable_resume_retry_exhausted' and ($2 or g.recovery_pending or g.recovery_lease_token is null)")
-        .bind(&owner_id).bind(abandoned).execute(&mut *tx).await?;
+    // Only explicit retry sets pending with a revoked token and cleared errors.
+    // Consume it atomically at claim, even if the previous lease was abandoned.
+    let explicit: Option<i64> = sqlx::query_scalar("select g.id from continuous_processes p
+        join continuous_generations g on g.id=p.active_generation_id where p.owner_id=$1
+        and p.retry_count=3 and p.status='running' and p.error is null and p.desired_running
+        and g.status='running' and g.resume_version=1 and g.recovery_pending and g.recovery_lease_token is null
+        and g.error is null and p.config_revision=g.config_revision and p.next_attempt_at<=now()")
+        .bind(&owner_id).fetch_optional(&mut *tx).await?;
+    sqlx::query("update continuous_processes p set status='error',error=jsonb_build_object('code','durable_resume_retry_exhausted','message','Durable recovery retries exhausted; use recovery/retry to resume the retained study'),updated_at=now() from continuous_generations g where p.owner_id=$1 and p.active_generation_id=g.id and g.status='running' and g.resume_version=1 and p.desired_running and p.status<>'stopping' and p.retry_count>=3 and coalesce(p.error->>'code','')<>'durable_resume_retry_exhausted' and ($2 or g.recovery_pending or g.recovery_lease_token is null) and g.id is distinct from $3")
+        .bind(&owner_id).bind(abandoned).bind(explicit).execute(&mut *tx).await?;
     sqlx::query("update continuous_generations g set error=p.error from continuous_processes p where g.owner_id=$1 and p.active_generation_id=g.id and g.status='running' and p.error->>'code'='durable_resume_retry_exhausted'")
         .bind(&owner_id).execute(&mut *tx).await?;
     // Only an eligible active chain gets an execution epoch. A clean release
     // continues its already-charged attempt (including attempt three), whereas
     // pending retry or an abandoned non-null owner charges the next attempt.
-    let active=sqlx::query("select g.id,p.algorithm_id,g.recovery_pending from continuous_processes p join continuous_generations g on g.id=p.active_generation_id where p.owner_id=$1 and p.desired_running and p.status<>'stopping' and p.config_revision=g.config_revision and g.status='running' and g.resume_version=1 and p.next_attempt_at<=now() and coalesce(p.error->>'code','')<>'durable_resume_retry_exhausted' and (p.retry_count<3 or (p.retry_count=3 and not $2 and not g.recovery_pending and g.recovery_lease_token is not null)) for update of p")
-        .bind(&owner_id).bind(abandoned).fetch_optional(&mut *tx).await?;
+    let active=sqlx::query("select g.id,p.algorithm_id,g.recovery_pending from continuous_processes p join continuous_generations g on g.id=p.active_generation_id where p.owner_id=$1 and p.desired_running and p.status<>'stopping' and p.config_revision=g.config_revision and g.status='running' and g.resume_version=1 and p.next_attempt_at<=now() and coalesce(p.error->>'code','')<>'durable_resume_retry_exhausted' and (p.retry_count<3 or g.id=$3 or (p.retry_count=3 and not $2 and not g.recovery_pending and g.recovery_lease_token is not null)) for update of p")
+        .bind(&owner_id).bind(abandoned).bind(explicit).fetch_optional(&mut *tx).await?;
     if let Some(active) = active {
         let generation: i64 = active.try_get("id")?;
         if abandoned || active.try_get::<bool, _>("recovery_pending")? {
-            sqlx::query("update continuous_processes set retry_count=retry_count+1,status='error',error=jsonb_build_object('code','persistence_unconfirmed','message','Recovering the retained durable head after an unavailable or abandoned executor'),updated_at=now() where owner_id=$1 and algorithm_id=$2")
+            sqlx::query("update continuous_processes set retry_count=least(retry_count+1,3),status='error',error=jsonb_build_object('code','persistence_unconfirmed','message','Recovering the retained durable head after an unavailable or abandoned executor'),updated_at=now() where owner_id=$1 and algorithm_id=$2")
                 .bind(&owner_id).bind(active.try_get::<String,_>("algorithm_id")?).execute(&mut *tx).await?;
         }
         sqlx::query("update continuous_generations set recovery_lease_token=$2,recovery_pending=false where id=$1")

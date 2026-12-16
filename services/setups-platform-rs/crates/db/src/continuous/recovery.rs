@@ -53,7 +53,7 @@ pub async fn defer(pool: &PgPool, job: &ChainJob, error: &Value) -> Result<bool,
     error["deferredLeaseToken"] = job.lease.token.into();
     if row.try_get::<i32, _>("retry_count")? >= scheduler::MAX_TECHNICAL_ATTEMPTS {
         error["code"] = "durable_resume_retry_exhausted".into();
-        error["message"]="Durable recovery retries exhausted; explicit Start retries the retained study without changing its input or deadline".into();
+        error["message"]="Durable recovery retries exhausted; use recovery/retry to resume the retained study".into();
     }
     sqlx::query("update continuous_generations set error=$2,recovery_pending=true,updated_at=now() where id=$1")
         .bind(job.generation_id).bind(&error).execute(&mut *tx).await?;

@@ -387,7 +387,7 @@ async fn profile_play(State(state):State<Arc<ContinuousState>>,headers:HeaderMap
 }
 async fn retry_recovery(State(state):State<Arc<ContinuousState>>,headers:HeaderMap,Path(id):Path<String>)->Response {
     if let Err(error)=guard_auth(&state.auth,&headers,true) {return error;}
-    if !research_algorithm(&id) {return response(StatusCode::BAD_REQUEST,json!({"error":"invalid_algorithm_id"}));}
+    if !research_control_algorithm(&id) {return response(StatusCode::BAD_REQUEST,json!({"error":"invalid_algorithm_id"}));}
     match db::retry_recovery(&state.pool,ADMIN_OWNER,&id).await {
         Ok(true)=>{state.notify.notify_waiters();current_response(&state,&id,StatusCode::ACCEPTED).await},
         Ok(false)=>response(StatusCode::CONFLICT,json!({"error":"research_recovery_not_eligible"})),
@@ -807,7 +807,7 @@ mod tests {
             }
             assert!(!super::registered(id) && !super::research_algorithm(id));
             assert_eq!(super::normalize_config_with_runtime(config.clone(), id, &runtime).unwrap(), normalized);
-            for command in ["start", "pause", "stop"] {
+            for command in ["start", "pause", "stop", "recovery/retry"] {
                 let request = axum::http::Request::post(format!("/v1/continuous-studies/{id}/{command}"))
                     .body(axum::body::Body::empty()).unwrap();
                 let result = app.clone().oneshot(request).await.unwrap();
@@ -878,6 +878,7 @@ mod tests {
             for command in ["start","pause","stop"] {
                 assert_eq!(call(&app,"POST",&format!("/v1/continuous-studies/triangles/{command}"),&Value::Null,400).await["error"],"unknown_algorithm");
             }
+            assert_eq!(call(&app,"POST","/v1/continuous-studies/triangles/recovery/retry",&Value::Null,400).await["error"],"invalid_algorithm_id");
             let list = "/v1/continuous-studies";
             let all = call(&app,"GET",list,&Value::Null,200).await;
             let processes = all["processes"].as_array().unwrap();
@@ -906,7 +907,7 @@ mod tests {
                 and not exists(select from live_setups)").fetch_one(&pool).await.unwrap());
 
             // Flat candles exercise search without a winner.
-            use super::db::scheduler;
+            use super::db::{recovery, scheduler};
             use axum::{Json, Router, extract::Query, routing::{get, post}};
             use tokio_util::sync::CancellationToken;
             let market = Router::new()
@@ -972,6 +973,35 @@ mod tests {
                     let to = start.timestamp();
                     assert_eq!((spec.from_unix,spec.to_unix,context.observation_cutoff), (to-129600,to,to.div_euclid(60)*60));
                     assert_eq!(job.research_deadline, Some(start + chrono::Duration::seconds(120)));
+                    let retry = format!("{path}/recovery/retry");
+                    let peer = &saved[1-index].0;
+                    let prior = call(&app,"GET",peer,&Value::Null,200).await;
+                    assert_eq!(call(&app,"POST",&retry,&Value::Null,409).await["error"],"research_recovery_not_eligible");
+                    // Set up the third admitted attempt; exhaustion itself goes through the real failure handler.
+                    sqlx::query("update continuous_processes set retry_count=3 where active_generation_id=$1")
+                        .bind(job.generation_id).execute(&pool).await.unwrap();
+                    let failure = json!({"code":"persistence_unconfirmed"});
+                    assert!(recovery::defer(&pool,&job,&failure).await.unwrap());
+                    assert_eq!(call(&app,"GET",path,&Value::Null,200).await["error"]["code"],"durable_resume_retry_exhausted");
+                    let count = async || sqlx::query_scalar::<_,i32>("select retry_count from continuous_processes where active_generation_id=$1")
+                        .bind(job.generation_id).fetch_one(&pool).await.unwrap();
+                    let accepted = call(&app,"POST",&retry,&Value::Null,202).await;
+                    assert_eq!(accepted["activeStudyId"],job.study_id);
+                    assert_eq!(count().await,3);
+                    assert_eq!(call(&app,"POST",&retry,&Value::Null,409).await["error"],"research_recovery_not_eligible");
+                    assert!(!recovery::defer(&pool,&job,&failure).await.unwrap());
+                    scheduler::release(&pool,&lease).await.unwrap();
+                    let lease = scheduler::claim_owner(&pool,"config-retry").await.unwrap().unwrap();
+                    assert!(lease.token > job.lease.token);
+                    scheduler::recover_owner(&pool,&lease).await.unwrap();
+                    let same = recovery::active_job(&pool,&lease).await.unwrap().unwrap();
+                    assert_eq!(count().await,3);
+                    assert_eq!((same.generation_id,same.study_id,same.execution_started_at,same.observation_cutoff,same.research_deadline),
+                               (job.generation_id,job.study_id,job.execution_started_at,job.observation_cutoff,job.research_deadline));
+                    assert_eq!(same.spec,job.spec);
+                    assert_eq!(same.config,job.config);
+                    assert_eq!(call(&app,"GET",peer,&Value::Null,200).await,prior);
+                    let job = same;
                     super::runtime::run_chain_fixture(&pool,&job,&url,&runtime,&CancellationToken::new(),
                         &CancellationToken::new(),start).await.unwrap();
                     assert!(sqlx::query_scalar::<_,bool>("select exists(select from continuous_generations g

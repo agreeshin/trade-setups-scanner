@@ -414,10 +414,16 @@ pub async fn stop(pool: &PgPool, owner: &str, algorithm: &str) -> Result<bool, D
 pub async fn retry_recovery(pool: &PgPool, owner: &str, algorithm: &str) -> Result<bool, DbError> {
     let mut tx = pool.begin().await?;
     owner_lock(&mut tx, owner).await?;
-    let changed=sqlx::query("update continuous_processes p set status='running',error=null,retry_count=0,next_attempt_at=now(),updated_at=now() where p.owner_id=$1 and p.algorithm_id=$2 and p.desired_running and p.error->>'code'='durable_resume_retry_exhausted' and exists(select 1 from continuous_generations g where g.id=p.active_generation_id and g.status='running' and g.resume_version=1)")
+    let changed=sqlx::query("update continuous_processes p set status='running',error=null,next_attempt_at=now(),updated_at=now()
+        where p.owner_id=$1 and p.algorithm_id=$2 and p.desired_running and p.retry_count=3
+        and p.error->>'code'='durable_resume_retry_exhausted' and exists(select 1 from continuous_generations g
+            where g.id=p.active_generation_id and g.owner_id=p.owner_id and g.algorithm_id=p.algorithm_id
+            and g.config_revision=p.config_revision and g.study_id=p.active_study_id and g.research_deadline is not null
+            and g.status='running' and g.resume_version=1)")
         .bind(owner).bind(algorithm).execute(&mut *tx).await?.rows_affected()==1;
     if changed {
-        sqlx::query("update continuous_generations g set recovery_pending=true,error=null from continuous_processes p where p.owner_id=$1 and p.algorithm_id=$2 and p.active_generation_id=g.id")
+        // Revoke the old executor even if its lease has not yet been released.
+        sqlx::query("update continuous_generations g set recovery_pending=true,recovery_lease_token=null,error=null from continuous_processes p where p.owner_id=$1 and p.algorithm_id=$2 and p.active_generation_id=g.id")
         .bind(owner).bind(algorithm).execute(&mut *tx).await?;
     }
     tx.commit().await?;
