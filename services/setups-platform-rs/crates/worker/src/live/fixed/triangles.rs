@@ -19,6 +19,18 @@ pub(super) struct Startup<'a> {
     reserve: Reserve,
 }
 
+#[derive(Debug, PartialEq)]
+pub(super) enum PageOutcome {
+    Waiting,
+    Advanced(i64),
+    FenceLost,
+}
+
+pub(super) struct Pass {
+    pub long: Result<PageOutcome, WorkerError>,
+    pub short: Result<PageOutcome, WorkerError>,
+}
+
 impl<'a> Startup<'a> {
     pub(super) fn new(pool: &'a PgPool, market: &'a MarketDataClient, reserve: Reserve) -> Self {
         Self { pool, market, reserve }
@@ -28,6 +40,31 @@ impl<'a> Startup<'a> {
         params: &DirectionalTrianglesParams<B>, emit_from: i64, known_at: i64,
     ) -> Result<Option<Controller<B>>, WorkerError> {
         Controller::cold_start(self.pool, self.market, instrument, params, emit_from, known_at, &self.reserve).await
+    }
+
+    pub(super) async fn pass(&self, instrument: &CatalogInstrument, known_at: i64,
+        long: (&DirectionalTrianglesParams<true>, i64), short: (&DirectionalTrianglesParams<false>, i64),
+    ) -> Pass {
+        let (long, short) = tokio::join!(
+            self.page(instrument, known_at, long),
+            self.page(instrument, known_at, short),
+        );
+        Pass { long, short }
+    }
+
+    async fn page<const B: bool>(&self, instrument: &CatalogInstrument, known_at: i64,
+        (params, emit_from): (&DirectionalTrianglesParams<B>, i64),
+    ) -> Result<PageOutcome, WorkerError> {
+        // A pass never retains a head across attempts, including uncertain commits.
+        let Some(mut lane) = self.cold_start(instrument, params, emit_from, known_at).await? else {
+            return Ok(PageOutcome::Waiting);
+        };
+        let from = lane.next_open_at().await?;
+        Ok(match lane.advance_history(self.market, instrument, known_at).await? {
+            None => PageOutcome::FenceLost,
+            Some(next) if next == from => PageOutcome::Waiting,
+            Some(next) => PageOutcome::Advanced(next),
+        })
     }
 }
 
@@ -806,6 +843,46 @@ mod tests {
         let verify = async {
             race::<true,false>(&db.pool, &market, &gate).await;
             race::<false,true>(&db.pool, &market, &gate).await;
+            for block_long in [true, false] {
+                let item = CatalogInstrument { id:42, exchange:"fixture".into(), category:"linear".into(),
+                    symbol:if block_long { "GHI" } else { "JKL" }.into(), status:"active".into() };
+                let params = |large| serde_json::json!({"signalMode":"recognition",
+                    "timeframes":if large { vec!["2m","1m"] } else { vec!["1m"] },
+                    "atrPeriod":2,"leftBars":1,"rightBars":1,"minHeightAtr":1.0,"minWaveAtr":0.2,
+                    "breakoutAtr":0.0,"minCompressionPct":20.0});
+                let bull: DirectionalTrianglesParams<true> = serde_json::from_value(params(block_long)).unwrap();
+                let bear: DirectionalTrianglesParams<false> = serde_json::from_value(params(!block_long)).unwrap();
+                let capacity = retained(&bull) + retained(&bear) + 2 * SCRATCH;
+                let budget = ComputeBudget::new(usize::MAX, 0, capacity);
+                let startup = Startup::new(&db.pool, &market, budget.fixed_reserve());
+                let pass = || startup.pass(&item, 600, (&bull, 0), (&bear, 60));
+                let saved = async |long: bool| sqlx::query_as::<_, (i64,i64,Vec<u8>)>(
+                    "select generation,next_open,checkpoint from triangle_fixed_checkpoints
+                     where algorithm_id=$1 and instrument=$2")
+                    .bind(if long { "triangles_bullish" } else { "triangles_bearish" })
+                    .bind(format!("linear:{}", item.symbol)).fetch_one(&db.pool).await.unwrap();
+                let first = pass().await;
+                assert_eq!(first.long.unwrap(), PageOutcome::Advanced(60));
+                assert_eq!(first.short.unwrap(), PageOutcome::Advanced(60));
+                let before = saved(block_long).await;
+                let available = retained(&bull).min(retained(&bear)) + SCRATCH;
+                let pressure = budget.try_reserve_memory(capacity - available).unwrap();
+                let Pass { long, short } = pass().await;
+                let (blocked, peer) = if block_long { (long, short) } else { (short, long) };
+                assert!(matches!(blocked, Err(WorkerError::Source(s)) if s == "fixed triangle memory budget exhausted"));
+                assert_eq!(peer.unwrap(), PageOutcome::Advanced(120));
+                assert_eq!(saved(block_long).await, before);
+                assert_eq!(saved(!block_long).await.1, 120);
+                assert!(budget.try_acquire(1, available, 0).is_some());
+                drop(pressure);
+                let Pass { long, short } = pass().await;
+                let (resumed, peer) = if block_long { (long, short) } else { (short, long) };
+                assert_eq!(resumed.unwrap(), PageOutcome::Advanced(120));
+                assert_eq!(peer.unwrap(), PageOutcome::Advanced(180));
+                assert_eq!(saved(block_long).await.1, 120);
+                assert_eq!(saved(!block_long).await.1, 180);
+                assert!(budget.try_acquire(1, capacity, 0).is_some());
+            }
         };
         tokio::select! {
             result = tokio::time::timeout(Duration::from_secs(15), verify) => result.expect("cold claim race timed out"),
