@@ -375,8 +375,8 @@ async fn shared_tail_batch_reads_both_profiles_once_and_surfaces_transport_error
     let _ = server.await;
 }
 
-struct Database {
-    pool: PgPool,
+pub(super) struct Database {
+    pub(super) pool: PgPool,
     admin: PgConnection,
     name: String,
 }
@@ -387,6 +387,9 @@ impl Database {
             return None;
         };
         let options = PgConnectOptions::from_str(&url).unwrap();
+        Some(Self::create(options).await)
+    }
+    pub(super) async fn create(options: PgConnectOptions) -> Self {
         assert!(options.get_database().unwrap_or("").ends_with("_test"));
         static SERIAL: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let name = format!(
@@ -418,9 +421,9 @@ impl Database {
             .execute(&mut *connection).await.unwrap();
         drop(connection);
         setups_db::migrate::ensure_migrations(&pool).await.unwrap();
-        Some(Self { pool, admin, name })
+        Self { pool, admin, name }
     }
-    async fn close(mut self) {
+    pub(super) async fn close(mut self) {
         self.pool.close().await;
         sqlx::query(&format!("DROP DATABASE {} WITH (FORCE)", self.name))
             .execute(&mut self.admin)

@@ -38,6 +38,7 @@ const STUDY_ACTUAL_NATIVE_DISABLED: &str = "0043_study_actual_native_disabled.sq
 const REPLAY_QUEUE_INDEXES: &str = "0044_replay_queue_indexes.sql";
 const CHART_DRAWINGS: &str = "0045_chart_drawings.sql";
 const CHART_DRAWING_DEFAULTS: &str = "0046_chart_drawing_defaults.sql";
+const TRIANGLE_FIXED_CHECKPOINTS: &str = "0047_triangle_fixed_checkpoints.sql";
 #[cfg(test)]
 #[path = "native_hot_schema_tests.rs"]
 mod native_hot_schema_tests;
@@ -79,6 +80,7 @@ const MIGRATIONS: &[&str] = &[
     REPLAY_QUEUE_INDEXES,
     CHART_DRAWINGS,
     CHART_DRAWING_DEFAULTS,
+    TRIANGLE_FIXED_CHECKPOINTS,
 ];
 
 fn migration_source(name: &str) -> &'static str {
@@ -126,6 +128,7 @@ fn migration_source(name: &str) -> &'static str {
         REPLAY_QUEUE_INDEXES => include_str!("../migrations/0044_replay_queue_indexes.sql"),
         CHART_DRAWINGS => include_str!("../migrations/0045_chart_drawings.sql"),
         CHART_DRAWING_DEFAULTS => include_str!("../migrations/0046_chart_drawing_defaults.sql"),
+        TRIANGLE_FIXED_CHECKPOINTS => include_str!("../migrations/0047_triangle_fixed_checkpoints.sql"),
         other => unreachable!("unknown migration {other}"),
     }
 }
@@ -249,6 +252,7 @@ mod tests {
                 REPLAY_QUEUE_INDEXES,
                 CHART_DRAWINGS,
                 CHART_DRAWING_DEFAULTS,
+                TRIANGLE_FIXED_CHECKPOINTS,
             ]
         );
         let source = migration_source(RUN_NAMES);
@@ -377,7 +381,7 @@ mod tests {
             .fetch_all(&pool).await.unwrap();
         assert_eq!(&after[..history.len()], &history);
         assert_eq!(after[history.len()].0, REPLAY_QUEUE_INDEXES);
-        assert_eq!(after.last().unwrap().0, CHART_DRAWING_DEFAULTS);
+        assert_eq!(after.last().unwrap().0, TRIANGLE_FIXED_CHECKPOINTS);
         assert_eq!(snapshot().await, before);
         pool.close().await;
         sqlx::query(&format!("drop database {name} with (force)"))

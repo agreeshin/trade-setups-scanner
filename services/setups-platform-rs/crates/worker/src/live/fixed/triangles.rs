@@ -3,6 +3,63 @@ use setups_detector::triangles::{TriangleDetector, TriangleSetup};
 use setups_domain::{MINUTE_SECONDS, triangles::DirectionalTrianglesParams};
 use setups_indicators::{Error, Identity, Timeframe, TriangleMinute};
 use sha2::{Digest, Sha256};
+use sqlx::{PgPool, Postgres, Transaction};
+use crate::WorkerError;
+
+pub(crate) struct ClaimedTriangles<const B: bool> {
+    run: FixedTriangles<B>,
+    generation: i64,
+}
+
+impl<const B: bool> ClaimedTriangles<B> {
+    /// Take ownership only after validating the existing FTv1. A failed restore
+    /// rolls back the fence change and never replaces an incompatible checkpoint.
+    pub(crate) async fn claim(
+        pool: &PgPool, source: &Identity, params: &DirectionalTrianglesParams<B>, emit_from: i64,
+    ) -> Result<Self, WorkerError> {
+        let id = DirectionalTrianglesParams::<B>::IDENTITY;
+        let initial = FixedTriangles::new(source, params.clone(), emit_from)
+            .and_then(|run| run.checkpoint()).map_err(super::detector)?;
+        let mut tx = pool.begin().await?;
+        let (generation, next, bytes): (i64, i64, Vec<u8>) = sqlx::query_as(
+            "insert into triangle_fixed_checkpoints as c
+             (algorithm_id,algorithm_version,venue,instrument,generation,next_open,checkpoint)
+             values ($1,$2,$3,$4,1,$5,$6)
+             on conflict (algorithm_id,algorithm_version,venue,instrument)
+             do update set generation=c.generation+1 returning generation,next_open,checkpoint")
+            .bind(id.algorithm_id).bind(id.version).bind(&source.venue).bind(&source.instrument)
+            .bind(source.canonical_start).bind(initial).fetch_one(&mut *tx).await?;
+        let run = FixedTriangles::restore(source, params, next, emit_from, &bytes)
+            .map_err(super::detector)?;
+        tx.commit().await?;
+        Ok(Self { run, generation })
+    }
+
+    pub(crate) fn next_open_at(&self) -> i64 {
+        self.run.next_open_at()
+    }
+
+    pub(crate) fn step(&mut self, open: i64, row: Option<TriangleMinute>) -> Result<Vec<TriangleSetup>, Error> {
+        self.run.step(open, row)
+    }
+
+    /// Caller owns commit. Roll back the entire batch on a lost fence or cursor conflict.
+    pub(crate) async fn save(
+        &self, tx: &mut Transaction<'_, Postgres>, expected_next: i64,
+    ) -> Result<bool, WorkerError> {
+        let id = DirectionalTrianglesParams::<B>::IDENTITY;
+        let source = &self.run.source;
+        let bytes = self.run.checkpoint().map_err(super::detector)?;
+        let updated = sqlx::query(
+            "update triangle_fixed_checkpoints set next_open=$7, checkpoint=$8
+             where algorithm_id=$1 and algorithm_version=$2 and venue=$3 and instrument=$4
+             and generation=$5 and next_open=$6 and next_open < $7")
+            .bind(id.algorithm_id).bind(id.version).bind(&source.venue).bind(&source.instrument)
+            .bind(self.generation).bind(expected_next).bind(self.next_open_at()).bind(bytes)
+            .execute(&mut **tx).await?;
+        Ok(updated.rows_affected() == 1)
+    }
+}
 
 pub(crate) struct FixedTriangles<const B: bool> {
     source: Identity,
@@ -206,5 +263,76 @@ mod tests {
             checksum.copy_from_slice(&Sha256::digest(payload));
             assert!(matches!(restore(&damaged, invalid), Err(Error::InvalidCheckpoint)));
         }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires fresh triangle_fixed_checkpoint_test on isolated PG16 Unix socket"]
+    async fn fixed_triangles_pg_fenced_resume() {
+        let socket = std::env::var("TRIANGLE_TEST_SOCKET").unwrap();
+        let suffix = socket.strip_prefix("/tmp/opencode/native-http-admission.").unwrap();
+        assert!(!suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_alphanumeric()));
+        let options = sqlx::postgres::PgConnectOptions::new().socket(&socket).port(5432)
+            .username("postgres").database("triangle_fixed_checkpoint_test");
+        let db = super::super::tests::Database::create(options).await;
+        let pool = db.pool.clone();
+        let source = Identity { venue: "fixture".into(), instrument: "ABC".into(), source: "closed".into(),
+            snapshot: "v1".into(), timeframe: Timeframe::MINUTE, canonical_start: 0 };
+        let other = Identity { instrument: "DEF".into(), ..source.clone() };
+        let params = serde_json::json!({"signalMode":"recognition","timeframes":["2m","1m"],
+            "atrPeriod":2,"leftBars":1,"rightBars":1,"minHeightAtr":1.0,"minWaveAtr":0.2,
+            "breakoutAtr":0.0,"minCompressionPct":20.0});
+        let bull: DirectionalTrianglesParams<true> = serde_json::from_value(params.clone()).unwrap();
+        let bear: DirectionalTrianglesParams<false> = serde_json::from_value(params).unwrap();
+        let mut old = ClaimedTriangles::claim(&pool, &source, &bull, 660).await.unwrap();
+        let mut short = ClaimedTriangles::claim(&pool, &source, &bear, 660).await.unwrap();
+        let mut second = ClaimedTriangles::claim(&pool, &other, &bull, 660).await.unwrap();
+        for i in 0..10 {
+            assert!(old.step(i*60, minute(i, false)).unwrap().is_empty());
+        }
+        let mut tx = pool.begin().await.unwrap();
+        assert!(old.save(&mut tx, 0).await.unwrap());
+        tx.commit().await.unwrap();
+        let mut long = ClaimedTriangles::claim(&pool, &source, &bull, 660).await.unwrap();
+        assert_eq!(long.next_open_at(), 600);
+        assert_eq!(long.run.checkpoint().unwrap(), old.run.checkpoint().unwrap());
+        assert!(ClaimedTriangles::claim(&pool, &source, &bull, 0).await.is_err());
+        for i in 10..15 { old.step(i*60, minute(i, false)).unwrap(); }
+        let mut tx = pool.begin().await.unwrap();
+        assert!(!old.save(&mut tx, 600).await.unwrap()); // stale even though ahead
+        assert!(!long.save(&mut tx, 600).await.unwrap()); // equal cursor
+        tx.rollback().await.unwrap();
+        let mut signals = vec![];
+        for i in 0..32 {
+            let row = minute(i%20, i >= 20);
+            if (10..12).contains(&i) { signals.extend(long.step(i*60, row).unwrap()); }
+            signals.extend(short.step(i*60, row).unwrap());
+        }
+        second.step(0, None).unwrap();
+        let mut tx = pool.begin().await.unwrap();
+        assert!(!long.save(&mut tx, 0).await.unwrap());
+        assert!(long.save(&mut tx, 600).await.unwrap());
+        assert!(short.save(&mut tx, 0).await.unwrap());
+        assert!(second.save(&mut tx, 0).await.unwrap());
+        tx.commit().await.unwrap();
+        assert_eq!(signals.iter().map(|s| (s.direction, s.open_time_unix)).collect::<Vec<_>>(),
+            [(Long, 660), (Short, 1860)]);
+        // Simulate a delayed earlier snapshot of the current generation.
+        let earlier = ClaimedTriangles { generation: long.generation,
+            run: FixedTriangles::new(&source, bull.clone(), 660).unwrap() };
+        let mut tx = pool.begin().await.unwrap();
+        assert!(!earlier.save(&mut tx, 720).await.unwrap());
+        long.step(720, minute(12, false)).unwrap();
+        assert!(long.save(&mut tx, 720).await.unwrap());
+        tx.rollback().await.unwrap();
+        drop((old, long, short, second));
+        let mut long = ClaimedTriangles::claim(&pool, &source, &bull, 660).await.unwrap();
+        let mut short = ClaimedTriangles::claim(&pool, &source, &bear, 660).await.unwrap();
+        let second = ClaimedTriangles::claim(&pool, &other, &bull, 660).await.unwrap();
+        assert_eq!((long.next_open_at(), short.next_open_at(), second.next_open_at()), (720,1920,60));
+        for i in 12..20 {
+            assert!(long.step(i*60, minute(i, false)).unwrap().is_empty());
+            assert!(short.step((i+20)*60, minute(i, true)).unwrap().is_empty());
+        }
+        db.close().await;
     }
 }
