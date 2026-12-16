@@ -2055,6 +2055,59 @@ mod evaluation_tests {
         pool.close().await;
     }
 
+    #[tokio::test]
+    #[ignore = "requires fresh triangle_cache_test on private native-http-admission Unix socket"]
+    async fn triangle_directional_pg_cache_parity() {
+        use setups_worker::{RunOutcome, TriangleRoute, TriangleRun};
+        let pool = crate::optimization::native_http_admission_tests::isolated_pool("triangle_cache_test").await;
+        let budget = crate::resources::ComputeBudget::new(0,0,32 << 20);
+        let sides = [directional_expected::<true>(),directional_expected::<false>()];
+        let mut baseline = [None,None];
+        let mut sources = [0;2];
+        for order in [[0,1],[1,0]] {
+            for (index,hit) in [(order[0],false),(order[1],false),(0,true),(1,true),(0,true),(1,true)] {
+                let (id,params,expected) = &sides[index];
+                // Bind only our own fixture row. No queue consumer, market service or cache hint.
+                let row: i32 = sqlx::query_scalar("insert into replay_runs
+                    (exchange_code,category,symbol,from_ts,to_ts,algorithm_id,algorithm_version,params,status,cache_hit)
+                    values ('test','linear','ABC',to_timestamp(660),to_timestamp(12960),$1,'1',$2,'running',false) returning id")
+                    .bind(id).bind(params).fetch_one(&pool).await.unwrap();
+                let run = setups_db::ReplayRun {
+                    id: row.into(), batch_id: None, exchange_code: "test".into(), category: "linear".into(), symbol: "ABC".into(),
+                    from_ts: chrono::DateTime::from_timestamp(660,0).unwrap(), to_ts: chrono::DateTime::from_timestamp(12960,0).unwrap(),
+                    algorithm_id: (*id).into(), algorithm_version: "1".into(), params: params.clone(), status: "running".into(), cache_hit: false,
+                };
+                match TriangleRun::route_directional(&pool,&run,"admin",&Default::default(),||false).await.unwrap() {
+                    TriangleRoute::Miss(claim) => {
+                        assert!(!hit,"unexpected miss: {id}");
+                        let result = directional_replay_fixture().0.execute_directional_triangle_replay(
+                            &pool,claim,&catalog(),&budget,1,65536,&CancellationToken::new()).await.unwrap();
+                        assert_eq!(result,RunOutcome::Completed);
+                        sources[index] = row;
+                    }
+                    TriangleRoute::Finished(outcome) => {
+                        assert!(hit,"unexpected hit: {id}");
+                        assert_eq!(outcome,RunOutcome::Completed);
+                    }
+                }
+                budget.assert_compute_released();
+                let (actual,source,setups,quality): (bool,i32,serde_json::Value,serde_json::Value) = sqlx::query_as(
+                    "select r.cache_hit,r.quality_source_run_id,r.setups,r.quality from replay_runs r
+                     join replay_cache c on c.quality_source_run_id=r.quality_source_run_id
+                     where r.id=$1 and r.status='done' and r.error is null and r.algorithm_id=c.algorithm_id
+                     and r.algorithm_version=c.algorithm_version and r.params=c.params and r.setups=c.setups
+                     and r.quality=c.quality and r.warmup_minutes=11 and r.processed_minutes=21")
+                    .bind(row).fetch_one(&pool).await.unwrap();
+                assert_eq!((actual,source),(hit,sources[index]));
+                assert_eq!(&setups,expected); // Independent uncached detector over the same minutes.
+                assert_eq!(baseline[index].get_or_insert_with(||quality.clone()),&quality);
+                eprintln!("{id} run={row} hit={actual} source={source} open={}",setups[0]["openTimeUnix"]);
+            }
+            assert_eq!(setups_db::runs::cache_clear_all(&pool).await.unwrap(),2);
+        }
+        pool.close().await;
+    }
+
     #[test]
     fn triangle_replay_setups_open_bounds_limits_and_cancel() {
         let (snapshot, params) = replay_fixture();
