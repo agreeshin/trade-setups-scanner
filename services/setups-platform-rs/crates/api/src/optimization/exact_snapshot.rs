@@ -3745,6 +3745,9 @@ mod evaluation_tests {
                  gate_expectancy_required,checkpoint_sequence,checkpoint_hash)::text
                  from continuous_runtime_artifacts where generation_id=$1 and gate_result is not null")
                 .bind(generation).fetch_all(pool).await;
+            let recommend = async |j: &scheduler::ChainJob| crate::continuous::runtime::directional_recommendation(
+                &pool,j,&runtime,&budget,&cancel).await;
+            assert_eq!(recommend(&resumed).await.unwrap_err().code,"gate_missing");
             assert!(gate_row(&pool).await.unwrap().is_empty());
             let observed = Arc::new(std::sync::Mutex::new(Vec::new()));
             let fault = {
@@ -3788,6 +3791,20 @@ mod evaluation_tests {
             assert_eq!(analysis.evaluation.matrix.iter().map(|cell| cell.risk_expectancy.unwrap()).collect::<Vec<_>>(),[1.,0.5,2.,1.]);
             assert_eq!((selected.tp_pct,selected.sl_pct,selected.raw_r,selected.mean_r),(10.,5.,2.,1.125));
             assert_eq!(accepted,threshold == 1.125, "{id} threshold={threshold}");
+            let recommendation = recommend(&resumed).await.unwrap();
+            assert_eq!(recommendation.is_some(),accepted);
+            if let Some(rec) = &recommendation {
+                use setups_domain::{RecommendationDirection, RecommendationProvenance};
+                assert_eq!(rec.direction, if side == "long" { RecommendationDirection::Long } else { RecommendationDirection::Short });
+                assert_eq!((rec.tp_pct,rec.sl_pct,rec.raw_r,rec.mean_r,rec.robust_score),(10.,5.,2.,1.125,selected.robust_score));
+                assert_eq!((rec.time_shift_minutes,rec.price_change_pct,rec.cluster_enabled,rec.cluster_gap_minutes),
+                    (best.analytics.time_shift_minutes,best.analytics.price_change_pct,best.analytics.cluster_enabled,best.analytics.cluster_gap_minutes));
+                assert_eq!(rec.provenance, RecommendationProvenance {
+                    algorithm_id: id.into(), algorithm_version: "1".into(), optimizer_version: best.provenance.optimizer_version.clone(),
+                    seed: 42, snapshot_hash: best.provenance.snapshot_hash.clone(), captured_at: best.provenance.captured_at.clone(),
+                    from_unix: 47587, to_unix: 48937, observation_cutoff: 48900,
+                });
+            }
             let head = recovery::active_job(&pool,&next).await.unwrap().unwrap();
             assert_eq!(identity(&head),identity(&job));
             let state = recovery::load(&pool,&head,&identity(&head)).await.unwrap();
@@ -3797,10 +3814,12 @@ mod evaluation_tests {
             scheduler::recover_owner(&pool,&next).await.unwrap();
             assert!(next.token > resumed.lease.token);
             assert!(analyze(&resumed).await.is_err());
+            assert!(recommend(&resumed).await.is_err());
             assert!(!recovery::save_gate(&pool,&resumed,&identity(&resumed),&decision).await.unwrap());
             let resumed = recovery::active_job(&pool,&next).await.unwrap().unwrap();
             assert_eq!(identity(&resumed),identity(&job));
             let verify_gate = async || {
+                assert_eq!(recommend(&resumed).await.unwrap(),recommendation);
                 let saved = analyze(&resumed).await.unwrap();
                 assert_eq!((saved.accepted,saved.mean,saved.selected),(accepted,Some(1.125),decision.selected.clone()));
                 assert_eq!(saved.result["sha256"],decision.result["sha256"]);
@@ -3815,6 +3834,7 @@ mod evaluation_tests {
                 .bind(job.study_id).execute(&pool).await.unwrap();
             assert_eq!(replay(&resumed).await.err().unwrap().code,"invalid_persisted_replay");
             assert_eq!(analyze(&resumed).await.err().unwrap().code,"invalid_directional_gate");
+            assert_eq!(recommend(&resumed).await.unwrap_err().code,"invalid_directional_gate");
             sqlx::query("update optimization_studies set result=$2 where id=$1").bind(job.study_id).bind(json!(active)).execute(&pool).await.unwrap();
             assert_eq!(cursor(&resumed).await,end);
             budget.assert_compute_released();
@@ -3823,7 +3843,7 @@ mod evaluation_tests {
             verify_gate().await;
             assert_eq!(replay(&resumed).await.unwrap().raw,original);
             // Even when the input cannot be decoded, reading the completed study never reruns it.
-            assert_eq!(finish(&resumed,late).await.unwrap(),Completed(active));
+            assert_eq!(finish(&resumed,late).await.unwrap(),Completed(active.clone()));
             assert_eq!(sqlx::query("update replay_runs set setups=jsonb_set(setups,'{0,figure,id}',to_jsonb('wrong'::text))
                 where continuous_generation_id=$1 and jsonb_array_length(setups)>0")
                 .bind(job.generation_id).execute(&pool).await.unwrap().rows_affected(),1);
@@ -3839,6 +3859,7 @@ mod evaluation_tests {
                 sqlx::query("update continuous_runtime_artifacts set gate_result=$2 where generation_id=$1")
                     .bind(job.generation_id).bind(other).execute(&pool).await.unwrap();
                 assert_eq!(analyze(&resumed).await.err().unwrap().code,"invalid_directional_gate");
+                assert_eq!(recommend(&resumed).await.unwrap_err().code,"invalid_directional_gate");
                 sqlx::query("update continuous_runtime_artifacts set gate_result=$2 where generation_id=$1")
                     .bind(job.generation_id).bind(&decision.result).execute(&pool).await.unwrap();
                 verify_gate().await;
@@ -3846,6 +3867,15 @@ mod evaluation_tests {
             sqlx::query("update continuous_runtime_artifacts set gate_accepted=not gate_accepted where generation_id=$1")
                 .bind(job.generation_id).execute(&pool).await.unwrap();
             assert_eq!(analyze(&resumed).await.err().unwrap().code,"invalid_directional_gate");
+            assert_eq!(recommend(&resumed).await.unwrap_err().code,"invalid_directional_gate");
+            // Even a matching checksum cannot override the original job threshold.
+            use sha2::{Digest, Sha256};
+            let checksum = |flag: bool| format!("{:x}",Sha256::digest(serde_json::to_vec(
+                &("directional-gate-v1",identity(&resumed),best,&analysis,selected,flag)).unwrap()));
+            assert_eq!(decision.result["sha256"],checksum(accepted));
+            sqlx::query("update continuous_runtime_artifacts set gate_result=jsonb_set(gate_result,'{sha256}',to_jsonb($2::text)) where generation_id=$1")
+                .bind(job.generation_id).bind(checksum(!accepted)).execute(&pool).await.unwrap();
+            assert_eq!(recommend(&resumed).await.unwrap_err().code,"invalid_directional_gate");
             assert_eq!(identity(&recovery::active_job(&pool,&next).await.unwrap().unwrap()),identity(&job));
             assert_eq!(batch().await,saved_batch);
             assert_eq!(cursor(&resumed).await,end);

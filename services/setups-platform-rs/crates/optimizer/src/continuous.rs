@@ -1642,7 +1642,7 @@ pub fn recommend_continuous(
     Ok(Some(recommendation_snapshot(spec, &candidate.analytics, cell, provenance, context)))
 }
 
-fn recommendation_snapshot(
+pub(crate) fn recommendation_snapshot(
     spec: &StudyRequest,
     analytics: &AnalyticsParams,
     cell: RobustCell,

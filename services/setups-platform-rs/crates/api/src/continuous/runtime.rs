@@ -62,6 +62,52 @@ fn directional_digest(job: &ChainJob, best: &core::StudyBest, raw: &core::Direct
     Ok(format!("{:x}", hash.finalize()))
 }
 
+fn invalid_gate() -> JobError {
+    JobError::new("invalid_directional_gate", "Incompatible directional decision or winner")
+}
+
+fn gate_digest(id: &Value, best: &core::StudyBest, analysis: &core::ContinuousEvaluation,
+    selected: core::RobustCell, accepted: bool) -> Result<String, JobError> {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    serde_json::to_writer(&mut hash, &("directional-gate-v1", id, best, analysis, selected, accepted))
+        .map_err(|_| invalid_gate())?;
+    Ok(format!("{:x}", hash.finalize()))
+}
+
+fn verified_gate(id: &Value, best: &core::StudyBest, gate: &recovery::Gate)
+    -> Result<(core::ContinuousEvaluation, core::RobustCell), JobError> {
+    let analysis: core::ContinuousEvaluation = serde_json::from_value(gate.result["analysis"].clone()).map_err(|_| invalid_gate())?;
+    let selected: core::RobustCell = serde_json::from_value(gate.selected.clone().ok_or_else(invalid_gate)?).map_err(|_| invalid_gate())?;
+    if gate.mean != Some(selected.mean_r) || analysis.evaluation.summary != best.support
+        || analysis.evaluation.matrix != best.matrix || gate.result["sha256"] != gate_digest(id, best, &analysis, selected, gate.accepted)? {
+        return Err(invalid_gate());
+    }
+    Ok((analysis, selected))
+}
+
+/// Read only: a missing decision must not trigger the analytics path.
+#[allow(dead_code)]
+pub(crate) async fn directional_recommendation(
+    pool: &PgPool, job: &ChainJob, config: &ContinuousRuntimeConfig,
+    budget: &Arc<crate::resources::ComputeBudget>, cancel: &CancellationToken,
+) -> Result<Option<setups_domain::AdaptiveRecommendationSnapshot>, JobError> {
+    if cancel.is_cancelled() { return Err(interrupted()); }
+    let (spec, context) = super::frozen::directional::validate(pool, job, config).await?;
+    let id = super::frozen::identity(job);
+    let _grant = budget.try_acquire(1, config.optimizer.max_working_bytes as u64, 0)
+        .ok_or_else(|| JobError::new("resource_limit", "Directional recommendation exceeds available budget"))?;
+    let state = Persistence::default().call("load", || recovery::load(pool, job, &id)).await?;
+    if cancel.is_cancelled() { return Err(interrupted()); }
+    let gate = state.gate.ok_or_else(|| JobError::new("gate_missing", "Directional decision not committed"))?;
+    if !state.replay_committed || !state.snapshot_committed { return Err(invalid_gate()); }
+    let best = decode_directional_result(state.search_result.ok_or_else(invalid_gate)?, &spec)?.best.ok_or_else(invalid_gate)?;
+    let (analysis, selected) = verified_gate(&id, &best, &gate)?;
+    let threshold = job.config["minMeanExpectancy"].as_f64().ok_or_else(invalid_gate)?;
+    core::recommend_directional(&spec, context, &best, &analysis, selected, gate.accepted, threshold)
+        .map_err(|_| invalid_gate())
+}
+
 /// A committed quality decision is independent of the lifetime of the replay payload.
 #[allow(dead_code)]
 pub(crate) async fn directional_gate(
@@ -69,7 +115,6 @@ pub(crate) async fn directional_gate(
     budget: &Arc<crate::resources::ComputeBudget>, cancel: &CancellationToken,
     #[cfg(test)] after_success: Option<PersistenceFault>,
 ) -> Result<recovery::Gate, JobError> {
-    use sha2::{Digest, Sha256};
     if cancel.is_cancelled() { return Err(interrupted()); }
     let (spec, _) = super::frozen::directional::validate(pool, job, config).await?;
     let id = super::frozen::identity(job);
@@ -86,29 +131,17 @@ pub(crate) async fn directional_gate(
     if !state.replay_committed || !state.snapshot_committed {
         return Err(JobError::new("replay_missing", "Directional gate requires committed replay"));
     }
-    let invalid = || JobError::new("invalid_directional_gate", "Incompatible directional decision or winner");
-    let result = decode_directional_result(state.search_result.ok_or_else(invalid)?, &spec)?;
-    let best = result.best.ok_or_else(invalid)?;
-    let digest = |analysis: &core::ContinuousEvaluation, selected: core::RobustCell, accepted: bool| {
-        let mut hash = Sha256::new();
-        serde_json::to_writer(&mut hash, &("directional-gate-v1", &id, &best, analysis, selected, accepted))
-            .map_err(|_| invalid())?;
-        Ok::<_, JobError>(format!("{:x}", hash.finalize()))
-    };
+    let result = decode_directional_result(state.search_result.ok_or_else(invalid_gate)?, &spec)?;
+    let best = result.best.ok_or_else(invalid_gate)?;
     if let Some(gate) = state.gate {
-        let analysis: core::ContinuousEvaluation = serde_json::from_value(gate.result["analysis"].clone()).map_err(|_| invalid())?;
-        let selected: core::RobustCell = serde_json::from_value(gate.selected.clone().ok_or_else(invalid)?).map_err(|_| invalid())?;
-        if gate.mean != Some(selected.mean_r) || analysis.evaluation.summary != best.support
-            || analysis.evaluation.matrix != best.matrix || gate.result["sha256"] != digest(&analysis, selected, gate.accepted)? {
-            return Err(invalid());
-        }
+        verified_gate(&id, &best, &gate)?;
         return Ok(gate);
     }
     drop(grant);
     let (analysis, selected, accepted) = analyze_directional_replay(pool, job, config, budget, cancel, &spec, &best).await?;
     let _grant = reserve()?;
     let gate = recovery::Gate {
-        result: json!({"analysis":analysis,"sha256":digest(&analysis, selected, accepted)?}),
+        result: json!({"analysis":analysis,"sha256":gate_digest(&id, &best, &analysis, selected, accepted)?}),
         accepted, mean: Some(selected.mean_r), selected: Some(json!(selected)),
     };
     if cancel.is_cancelled() || !persistence.call("gate", || recovery::save_gate(pool, job, &id, &gate)).await? {

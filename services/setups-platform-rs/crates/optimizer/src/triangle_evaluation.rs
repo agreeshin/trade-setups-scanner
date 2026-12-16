@@ -521,6 +521,22 @@ fn directional_candidate(spec: &StudyRequest, context: ContinuousContext, best: 
     }})
 }
 
+/// Verify the decision against the winner's saved matrix, without replay or candle access.
+pub fn recommend_directional(
+    spec: &StudyRequest, context: ContinuousContext, best: &StudyBest,
+    analysis: &ContinuousEvaluation, selected: RobustCell, accepted: bool, minimum_mean_r: f64,
+) -> Result<Option<setups_domain::AdaptiveRecommendationSnapshot>, StudyError> {
+    let candidate = directional_candidate(spec, context, best)?;
+    if analysis.evaluation.summary != best.support || analysis.evaluation.summary.score != Some(best.score)
+        || analysis.evaluation.matrix != best.matrix
+        || continuous::evaluate_gate(spec, analysis, minimum_mean_r)? != accepted.then_some(selected) {
+        return Err(invalid("directional decision differs from winner or threshold"));
+    }
+    Ok(accepted.then(|| continuous::recommendation_snapshot(
+        spec, &candidate.analytics, selected, &best.provenance, context,
+    )))
+}
+
 /// Consume committed signals directly. Only the candle projection is rebuilt.
 pub fn analyze_directional_replay<'a, I: Iterator<Item = (i64, Option<ExactOhlcv>)> + Clone>(
     spec: &StudyRequest, context: ContinuousContext, best: &StudyBest, raw: &DirectionalWinnerReplay,
