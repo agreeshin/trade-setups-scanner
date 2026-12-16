@@ -1202,6 +1202,7 @@ mod tests {
         use serde_json::json;
         use std::collections::HashMap;
         use PageOutcome::{Advanced, Waiting};
+        let (publish, available) = tokio::sync::watch::channel(1020_i64);
         let app = Router::new().route("/v1/instruments", get(|| async {
             Json(json!({"instruments":[
                 {"id":1,"exchange":"fixture","category":"linear","symbol":"UP","status":"active"},
@@ -1213,10 +1214,10 @@ mod tests {
                 "candles":[],"missingRanges":[{"fromUnix":body["fromUnix"],"toUnix":body["toUnix"]}],
                 "readGuard":{"status":"valid","token":{"epoch":"fixture","revision":"1"}}
             }]}))
-        })).route("/v1/candles", get(|Query(q): Query<HashMap<String,i64>>| async move {
+        })).route("/v1/candles", get(move |Query(q): Query<HashMap<String,i64>>| {
             let id = q["instrumentId"];
             let from = q["fromUnix"];
-            let mut end = q["toUnix"].min(1020);
+            let mut end = q["toUnix"].min(*available.borrow());
             if id == 1 && from >= 840 { end = end.min(from + 60); }
             let candles: Vec<_> = (from..end).step_by(60).map(|at| {
                 let c = minute(at/60, id == 2).unwrap();
@@ -1225,7 +1226,7 @@ mod tests {
                     "close":c.close.to_string(),"volume":"1","quoteTurnover":"0"})
             }).collect();
             let next = (end > from && end < q["toUnix"]).then_some(end - 60);
-            Json(json!({"candles":candles,"nextCursorUnix":next}))
+            async move { Json(json!({"candles":candles,"nextCursorUnix":next})) }
         }));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let market = MarketDataClient::new(format!("http://{}", listener.local_addr().unwrap()), "fixture");
@@ -1333,6 +1334,48 @@ mod tests {
                         .fetch_all(pool).await.unwrap(), vec![1020; 4]);
                 }
                 assert_eq!(sqlx::query_scalar::<_,i64>("select count(*) from live_setups").fetch_one(pool).await.unwrap(), 1);
+                db.close().await;
+
+                // Same closed minute throughout: only publication + Notify can expose the signal.
+                let db = database().await;
+                let pool = &db.pool;
+                setups_db::settings_set(pool, "live", &json!({"enabled":true})).await.unwrap();
+                for id in ["triangles_bullish", "triangles_bearish"] {
+                    setups_db::settings_set(pool, &format!("algorithm:{id}"), &valid).await.unwrap();
+                }
+                publish.send(660).unwrap();
+                let mut startup = Startup::new(pool, &market, budget.fixed_reserve());
+                stopped.store(false, Ordering::SeqCst);
+                let (send, mut received) = tokio::sync::mpsc::channel(4);
+                let worker = startup.run(long, short, &stopped, &notify, || 720_000, |item, pass| {
+                    assert_eq!(pass.long.as_ref().unwrap(), pass.short.as_ref().unwrap());
+                    send.try_send((item.id, pass.long.unwrap())).unwrap();
+                });
+                let drive = async {
+                    for (round, expected) in [Advanced(660), Waiting, Advanced(720), Waiting].into_iter().enumerate() {
+                        for id in [1,2] {
+                            let (actual, outcome) = received.recv().await.unwrap();
+                            assert_eq!(actual, id);
+                            assert_eq!(outcome, expected);
+                        }
+                        if round == 0 { continue; }
+                        let rows = sqlx::query_as::<_,(String,String,i64,i64)>("select symbol,algorithm_id,
+                            extract(epoch from open_time)::bigint,extract(epoch from close_time)::bigint from live_setups")
+                            .fetch_all(pool).await.unwrap();
+                        if round == 1 { assert!(rows.is_empty()); }
+                        else { assert_eq!(rows, [(symbol.to_owned(), algorithm.to_owned(), 660, 720)]); }
+                        assert_eq!(sqlx::query_scalar::<_,i64>("select next_open from triangle_fixed_checkpoints")
+                            .fetch_all(pool).await.unwrap(), vec![if round == 1 { 660 } else { 720 }; 4]);
+                        if round == 1 { publish.send(720).unwrap(); }
+                        if round == 3 { stopped.store(true, Ordering::SeqCst); }
+                        notify.notify_waiters();
+                    }
+                };
+                let (result, ()) = tokio::join!(worker, drive);
+                result.unwrap();
+                assert!(received.try_recv().is_err());
+                assert!(budget.try_acquire(1, 1 << 30, 0).is_some());
+                publish.send(1020).unwrap();
                 db.close().await;
             }
         };
