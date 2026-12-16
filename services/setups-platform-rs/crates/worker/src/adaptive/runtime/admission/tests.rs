@@ -210,6 +210,54 @@ async fn migrate_claim_database(pool: &PgPool) {
 }
 
 #[cfg(feature = "replay-test-support")]
+fn check_directional_prefix<const B: bool>(p: &ActiveAdaptiveSlot, lease: &live::WarmupLease) {
+    use setups_detector::triangles::TriangleDetector;
+    use setups_domain::{RecommendationDirection, triangles::DirectionalTrianglesParams};
+    use setups_indicators::{Fixed, Identity, Timeframe, TriangleMinute};
+
+    assert_eq!(lease.algorithm_id, DirectionalTrianglesParams::<B>::IDENTITY.algorithm_id);
+    assert_eq!((lease.slot_id, lease.generation_id), (p.slot_id, p.generation_id));
+    assert_eq!(p.params, p.result["best"]["params"]);
+    assert_ne!(p.params, p.spec["algorithmParams"]);
+    let params: DirectionalTrianglesParams<B> = serde_json::from_value(p.params.clone()).unwrap();
+    let source = Identity { venue:"test".into(), instrument:if B {"ABC"} else {"DEF"}.into(),
+        source:"saved".into(), snapshot:"v1".into(), timeframe:Timeframe::MINUTE, canonical_start:2880 };
+    let init = &lease.initialization;
+    let start = source.canonical_start.max(init.detector_from_open_unix);
+    let mut warm = TriangleDetector::new_directional(params.clone(), start).unwrap();
+    let mut reference = TriangleDetector::new_directional(params.clone(), source.canonical_start).unwrap();
+    let mut recognized = Vec::new();
+    // Mirrored five-pivot fixture from the detector tests, with confirmation at the anchor.
+    for (i,(h,l,c)) in [(72,68,70),(102,98,100),(120,98,100),(102,98,100),
+        (102,80,100),(102,98,100),(120,98,100),(102,98,100),(102,88,100),(102,98,100),
+        (120,98,100),(102,98,100),(145,98,100),(145,98,140),(145,139,140),(145,90,135)]
+        .into_iter().enumerate() {
+        let (h,l,c) = if B {(h,l,c)} else {(200-l,200-h,200-c)};
+        let f = |n:i128| Fixed::from_units(n * Fixed::SCALE).unwrap();
+        let row = Some(TriangleMinute { open:Some(f(c)),high:f(h),low:f(l),close:f(c),volume:f(1) });
+        let at = source.canonical_start + i as i64 * 60;
+        let expected = reference.step(at,row).unwrap();
+        let actual = warm.step(at,row).unwrap();
+        assert_eq!(actual,expected);
+        if at + 60 <= init.anchor_close_unix {
+            assert!(!actual.iter().any(|s| s.close_time_unix >= init.emit_from_close_unix));
+            recognized.extend(actual);
+        }
+        if at + 60 == init.anchor_close_unix {
+            assert_eq!(recognized.len(),1);
+            assert_eq!(recognized[0].close_time_unix,init.anchor_close_unix);
+            assert_eq!(recognized[0].direction,if B {RecommendationDirection::Long} else {RecommendationDirection::Short});
+            assert_eq!(warm.next_open_at(),init.anchor_close_unix);
+            let bytes = warm.encode_checkpoint(&source).unwrap();
+            assert_eq!(bytes,reference.encode_checkpoint(&source).unwrap());
+            warm = TriangleDetector::from_directional_checkpoint(&bytes,&source,&params,init.anchor_close_unix).unwrap();
+        }
+    }
+    assert_eq!(warm.next_open_at(),init.anchor_close_unix+4*60);
+    assert_eq!(warm.encode_checkpoint(&source).unwrap(),reference.encode_checkpoint(&source).unwrap());
+}
+
+#[cfg(feature = "replay-test-support")]
 #[tokio::test]
 #[ignore = "requires isolated TEST_DATABASE_URL ending _test with CREATEDB"]
 async fn directional_claim_shared_lane_pg() {
@@ -231,6 +279,8 @@ async fn directional_claim_shared_lane_pg() {
             let slot:i64 = sqlx::query_scalar("select id from continuous_slots where owner_id=$1 and algorithm_id=$2")
                 .bind(owner).bind(id).fetch_one(&pool).await.unwrap();
             let spec = json!({"algorithmId":id,"algorithmVersion":identity.version,"direction":direction,"algorithmParams":params});
+            let params = json!({"signalMode":"recognition","timeframes":["2m","1m"],"atrPeriod":2,
+                "leftBars":1,"rightBars":1,"minHeightAtr":1,"minWaveAtr":0.2,"breakoutAtr":0,"minCompressionPct":20});
             let outcome = json!({"best":{"params":params,"analytics":{"clusterEnabled":false}},"selectedCell":{"tpPct":2,"slPct":1},"meanExpectancy":0.5});
             let study:i64 = sqlx::query_scalar("insert into optimization_studies(owner_id,algorithm_id,status,spec,progress,origin) values($1,$2,'completed',$3,'{}','continuous') returning id")
                 .bind(owner).bind(id).bind(&spec).fetch_one(&pool).await.unwrap();
@@ -279,6 +329,11 @@ async fn directional_claim_shared_lane_pg() {
             assert_eq!(lease.algorithm_id,p.algorithm_id);
             assert_eq!(lease.initialization,init);
             assert_eq!(lease.attempt,1);
+            match p.direction.as_str() {
+                "long" => check_directional_prefix::<true>(p,&lease),
+                "short" => check_directional_prefix::<false>(p,&lease),
+                other => panic!("unexpected direction: {other}"),
+            }
             let before = snapshot(&pool,peer.profile.generation_id).await;
             assert_eq!(before["attempt"],0);
             assert_eq!(before["generation"],p.generation_id);
