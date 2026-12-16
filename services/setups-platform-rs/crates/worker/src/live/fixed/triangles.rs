@@ -141,8 +141,8 @@ impl<'a> Startup<'a> {
             let rows = setups_db::controls::instrument_list_by_kind(self.pool, "live").await?;
             let selected: std::collections::HashSet<_> = rows.iter()
                 .map(|v| (&v.exchange_code, &v.category, &v.symbol)).collect();
-            let items = catalog.iter().filter(|v| selected.contains(&(&v.exchange, &v.category, &v.symbol)));
-            return self.run_items(items, known_at, long_emit_from, short_emit_from, stopped, report).await;
+            let items: Vec<_> = catalog.iter().filter(|v| selected.contains(&(&v.exchange, &v.category, &v.symbol))).collect();
+            return self.run_items(items.into_iter(), known_at, long_emit_from, short_emit_from, stopped, report).await;
         }
         self.catalog_pass(catalog, known_at, long_emit_from, short_emit_from, stopped, report).await
     }
@@ -159,35 +159,34 @@ impl<'a> Startup<'a> {
     async fn run_items<'i>(&self, items: impl Iterator<Item = &'i CatalogInstrument>, known_at: i64,
         long_emit_from: EmitFrom, short_emit_from: EmitFrom, stopped: &AtomicBool, mut report: impl FnMut(&CatalogInstrument, Pass),
     ) -> Result<(), WorkerError> {
-        use futures::{StreamExt, stream};
         use std::collections::HashSet;
         let mut ids = HashSet::new();
         let mut keys = HashSet::new();
-        let active = items.filter(|item| item.status == "active");
+        let active: Vec<_> = items.filter(|item| item.status == "active").collect();
         let window = super::IO_WORKERS / 2;
-        let mut windows = stream::iter(active).map(|item| {
-            // Claim both identities in catalog order, regardless of completion order.
-            let key = (&item.exchange, &item.category, &item.symbol);
-            let duplicate = ids.contains(&item.id) || keys.contains(&key);
-            if !duplicate {
-                ids.insert(item.id);
-                keys.insert(key);
-            }
-            (item, duplicate)
-        }).chunks(window);
-        while !stopped.load(Ordering::SeqCst) {
-            let Some(items) = windows.next().await else { break };
-            let attempts = items.into_iter().map(|(item, duplicate)| async move {
-                if duplicate {
-                    let error = || Err(super::invalid("duplicate fixed triangle instrument"));
-                    return (item, Pass { long: error(), short: error() }, false, false);
+        for batch in active.chunks(window) {
+            if stopped.load(Ordering::SeqCst) { break; }
+            let mut attempts = Vec::with_capacity(batch.len());
+            for &item in batch {
+                // Claim both identities in catalog order, regardless of completion order.
+                let key = (&item.exchange, &item.category, &item.symbol);
+                let duplicate = ids.contains(&item.id) || keys.contains(&key);
+                if !duplicate {
+                    ids.insert(item.id);
+                    keys.insert(key);
                 }
-                let ((long, retry_long), (short, retry_short)) = tokio::join!(
-                    self.catalog_attempt::<true>(item, known_at, long_emit_from, stopped),
-                    self.catalog_attempt::<false>(item, known_at, short_emit_from, stopped),
-                );
-                (item, Pass { long, short }, retry_long, retry_short)
-            });
+                attempts.push(async move {
+                    if duplicate {
+                        let error = || Err(super::invalid("duplicate fixed triangle instrument"));
+                        return (item, Pass { long: error(), short: error() }, false, false);
+                    }
+                    let ((long, retry_long), (short, retry_short)) = tokio::join!(
+                        self.catalog_attempt::<true>(item, known_at, long_emit_from, stopped),
+                        self.catalog_attempt::<false>(item, known_at, short_emit_from, stopped),
+                    );
+                    (item, Pass { long, short }, retry_long, retry_short)
+                });
+            }
             // Release every lease in this window before retrying one lane at a time.
             for (item, mut pass, retry_long, retry_short) in futures::future::join_all(attempts).await {
                 if retry_long {
@@ -1444,31 +1443,43 @@ mod tests {
                 let stopped = Arc::new(AtomicBool::new(false));
                 let notify = Arc::new(tokio::sync::Notify::new());
                 let slots = budget.try_acquire(usize::MAX, 0, 0).unwrap().threads();
-                let now = std::sync::atomic::AtomicI64::new(660_000);
+                let now = Arc::new(std::sync::atomic::AtomicI64::new(660_000));
+                let clock_time = now.clone();
+                let report_time = now.clone();
                 let (send, mut received) = tokio::sync::mpsc::channel(2);
                 let mut timer_start = None;
-                let clock = || {
-                    let ms = now.load(Ordering::SeqCst);
+                let clock = move || {
+                    let ms = clock_time.load(Ordering::SeqCst);
                     if ms == 779_900 {
                         // Finish the denied pass in the same minute. Measure until the next
                         // pass starts, excluding any time spent reading candles or writing PG.
                         timer_start = Some(std::time::Instant::now());
-                        now.store(780_000, Ordering::SeqCst);
+                        clock_time.store(780_000, Ordering::SeqCst);
                     } else if let Some(start) = timer_start.take() {
                         assert_eq!(ms, 780_000);
                         assert!(start.elapsed() >= Duration::from_millis(100));
                     }
                     ms
                 };
-                let report = |item: &CatalogInstrument, pass: Pass| {
+                let report = move |item: &CatalogInstrument, pass: Pass| {
                     if timer_recovery && item.id == 2 && matches!(&pass.long,
                         Err(WorkerError::Source(s)) if s == "fixed triangle memory budget exhausted") {
-                        now.store(779_900, Ordering::SeqCst);
+                        report_time.store(779_900, Ordering::SeqCst);
                     }
                     send.try_send((item.id, pass.long, pass.short)).unwrap();
                 };
-                let fixed = super::super::run_with_triangles(pool.clone(), market.clone(), stopped.clone(),
-                    notify.clone(), reserve, clock, report);
+                let mut fixed = tokio::spawn(super::super::run_with_triangles(pool.clone(), market.clone(), stopped.clone(),
+                    notify.clone(), reserve, clock, report));
+                // Dropping a JoinHandle alone detaches the controller on a fixture panic or timeout.
+                struct Cleanup(Arc<AtomicBool>, Arc<tokio::sync::Notify>, tokio::task::AbortHandle);
+                impl Drop for Cleanup {
+                    fn drop(&mut self) {
+                        self.0.store(true, Ordering::SeqCst);
+                        self.1.notify_waiters();
+                        self.2.abort();
+                    }
+                }
+                let _cleanup = Cleanup(stopped.clone(), notify.clone(), fixed.abort_handle());
                 let drive = async {
                     let mut ids = Vec::new();
                     let recovered = if timer_recovery { 780 } else { 720 };
@@ -1537,13 +1548,17 @@ mod tests {
                     }
                 };
                 {
-                    tokio::pin!(fixed);
                     tokio::select! {
-                        () = &mut fixed => panic!("fixed exited before shared stop"),
+                        result = &mut fixed => panic!("fixed exited before shared stop: {result:?}"),
                         () = drive => (),
                     }
-                    tokio::time::timeout(Duration::from_secs(3), fixed).await
-                        .expect("shared stop did not drain both loops");
+                    match tokio::time::timeout(Duration::from_secs(3), &mut fixed).await {
+                        Ok(result) => result.expect("fixed controller task failed"),
+                        Err(_) => {
+                            fixed.abort();
+                            panic!("shared stop did not drain both loops: {:?}", fixed.await);
+                        }
+                    }
                 }
                 assert_eq!(setups_db::settings_get(pool, "live-status").await.unwrap().unwrap(),
                     json!({"running":false,"lastScanAt":null,"lastError":null}));
