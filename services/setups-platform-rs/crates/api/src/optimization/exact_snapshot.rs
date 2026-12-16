@@ -3643,6 +3643,10 @@ mod evaluation_tests {
             let resumed = recovery::active_job(&pool,&next).await.unwrap().unwrap();
             assert_eq!(identity(&resumed),identity(&job));
             assert_eq!(cursor(&resumed).await,saved);
+            let replay = async |j: &scheduler::ChainJob| crate::continuous::runtime::replay_directional_winner(
+                &pool,j,&runtime,&budget,&cancel).await;
+            assert_eq!(replay(&resumed).await.err().unwrap().code,"search_result_missing");
+            assert_eq!(cursor(&resumed).await,saved);
             let restored = Arc::new(restore(&resumed).await.unwrap());
             assert_eq!(digest(&restored),expected);
             let Completed(expired) = search(&resumed, restored.clone(), late, None, None).await.unwrap() else { panic!() };
@@ -3675,6 +3679,7 @@ mod evaluation_tests {
             scheduler::recover_owner(&pool,&next).await.unwrap();
             assert!(next.token > resumed.lease.token);
             assert!(finish(&resumed,late).await.is_err());
+            assert!(replay(&resumed).await.is_err());
             assert!(scheduler::finish_search(&pool,&resumed,&json!(active),true).await.is_err());
             let resumed = recovery::active_job(&pool,&next).await.unwrap().unwrap();
             assert_eq!(identity(&resumed),identity(&job));
@@ -3683,10 +3688,37 @@ mod evaluation_tests {
             let state = recovery::load(&pool,&resumed,&identity(&resumed)).await.unwrap();
             assert!(state.search_result.is_some() && state.gate.is_none() && !state.replay_committed);
             assert_eq!(finish(&resumed,late).await.unwrap(),Completed(active.clone()));
+            let best = active.best.as_ref().unwrap();
+            let output = replay(&resumed).await.unwrap();
+            assert_eq!((output.raw.from_unix,output.raw.to_unix,output.raw.context.observation_cutoff),(47587,48937,48900));
+            assert_eq!(output.raw.params,best.params);
+            assert_eq!(output.raw.provenance,best.provenance);
+            assert_eq!(output.evaluation.summary,best.support);
+            assert_eq!(output.evaluation.summary.score,Some(best.score));
+            assert_eq!(output.evaluation.matrix,best.matrix);
+            assert_eq!(output.raw.instruments.len(),2);
+            for (row,symbol) in output.raw.instruments.iter().zip(["ABC","DEF"]) {
+                assert_eq!(row.instrument.symbol,symbol);
+                if (side == "long") == (symbol == "ABC") {
+                    assert_eq!(row.setups.len(),1);
+                    let setup = &row.setups[0];
+                    assert_eq!((setup.open_time_unix,setup.close_time_unix),(48660,48720));
+                    assert_eq!(setup.direction, if side == "long" { setups_domain::RecommendationDirection::Long }
+                        else { setups_domain::RecommendationDirection::Short });
+                    assert_eq!(setup.figure.available_at,setup.close_time_unix);
+                } else { assert!(row.setups.is_empty()); }
+            }
+            drop(output);
+            budget.assert_compute_released();
+            sqlx::query("update optimization_studies set result=jsonb_set(result,'{best,provenance,snapshotHash}',to_jsonb('wrong'::text)) where id=$1")
+                .bind(job.study_id).execute(&pool).await.unwrap();
+            assert_eq!(replay(&resumed).await.err().unwrap().code,"evaluation_failed");
+            sqlx::query("update optimization_studies set result=$2 where id=$1").bind(job.study_id).bind(json!(active)).execute(&pool).await.unwrap();
             assert_eq!(cursor(&resumed).await,end);
             budget.assert_compute_released();
             sqlx::query("update continuous_frozen_chunks set checksum=repeat('0',64) where generation_id=$1").bind(job.generation_id).execute(&pool).await.unwrap();
             assert_eq!(restore(&resumed).await.err().unwrap().code,"frozen_input_storage");
+            assert_eq!(replay(&resumed).await.err().unwrap().code,"frozen_input_storage");
             // Even when the input cannot be decoded, reading the completed study never reruns it.
             assert_eq!(finish(&resumed,late).await.unwrap(),Completed(active));
             assert_eq!(cursor(&resumed).await,end);

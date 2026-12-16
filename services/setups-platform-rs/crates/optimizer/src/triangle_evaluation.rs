@@ -496,14 +496,61 @@ pub fn search_directional_continuous<'a, I: Iterator<Item = (i64, Option<ExactOh
                 &mut checkpoint, packet,
                 &|group, limits, control, _| {
                     let params = DetectorParams::decode(spec, &group[0].params)?;
-                    evaluate_continuous_group(spec, context, input, bindings, group, limits, control, &params)
+                    evaluate_continuous_group(spec, context, input, bindings, group, limits, control, &params, None)
                 }).map(Some)
         })
+}
+
+pub type DirectionalWinnerReplay = ContinuousReplay<TriangleSetup>;
+
+pub fn replay_directional_winner<'a, I: Iterator<Item = (i64, Option<ExactOhlcv>)> + Clone>(
+    spec: &StudyRequest, context: ContinuousContext, best: &StudyBest,
+    catalog: impl Iterator<Item = (i64, &'a str, &'a str, &'a str)>,
+    prefixes: impl ExactSizeIterator<Item = TrianglePrefix<I>>,
+    limits: &StudyLimits, cancel: &CancelToken,
+) -> Result<Option<(DirectionalWinnerReplay, CandidateEvaluation)>, StudyError> {
+    normalize_continuous_triangles(&mut spec.clone(), context)?;
+    let analytics = &best.analytics;
+    if best.partial || best.provenance.seed != spec.seed || best.provenance.optimizer_version != CONTINUOUS_OPTIMIZER_VERSION
+        || best.trend_mode != spec.trend_mode || best.forecast != spec.forecast
+        || best.observation_cutoff != spec.forecast.map(|_| context.observation_cutoff)
+        || context.observation_cutoff != spec.to_unix / 60 * 60 || analytics.horizon_minutes != spec.horizon_minutes
+        || analytics.setup_maturity != analytics.cluster_enabled.then_some(spec.setup_maturity)
+        || analytics.cluster_enabled != analytics.cluster_gap_minutes.is_some() {
+        return Err(invalid("incompatible directional winner"));
+    }
+    let candidate = StudyCandidate { params: best.params.clone(), analytics: AnalyticsParams {
+        cluster_enabled: analytics.cluster_enabled,
+        cluster_gap_minutes: analytics.cluster_gap_minutes.unwrap_or(spec.analytics_params.cluster_gap_minutes),
+        time_shift_minutes: analytics.time_shift_minutes, price_change_pct: analytics.price_change_pct,
+    }};
+    let params = DetectorParams::decode(spec, &best.params)?;
+    let passes = std::sync::atomic::AtomicUsize::new(0);
+    let control = Control { cancel, detector_passes: &passes,
+        deadline: Instant::now() + std::time::Duration::from_secs(spec.max_seconds) };
+    with_input(spec, catalog, prefixes, limits, || control.stopped(), |input, working, bindings| {
+        if input.snapshot_hash != best.provenance.snapshot_hash || input.captured_at != best.provenance.captured_at
+            || bindings.values().any(|v| v.is_none_or(|p| p.cutoff != context.observation_cutoff)) {
+            return Err(StudyError::InvalidInput("directional winner snapshot mismatch".into()));
+        }
+        let mut available = limits.clone();
+        available.max_working_bytes -= working;
+        let mut capture = ContinuousReplay { from_unix: spec.from_unix, to_unix: spec.to_unix, context,
+            params: best.params.clone(), provenance: best.provenance.clone(), instruments: Vec::with_capacity(spec.instruments.len()) };
+        let mut values = evaluate_continuous_group(spec, context, input, bindings, &[&candidate],
+            &available, &control, &params, Some(&mut capture))?;
+        let Some(value) = values.pop().flatten() else { return Ok(None) };
+        if value.summary != best.support || value.summary.score != Some(best.score) || value.matrix != best.matrix {
+            return Err(StudyError::InvalidInput("directional winner replay differs from search".into()));
+        }
+        Ok(Some((capture, value)))
+    })
 }
 
 fn evaluate_continuous_group<I: Iterator<Item = (i64, Option<ExactOhlcv>)> + Clone>(
     spec: &StudyRequest, context: ContinuousContext, input: &StudyInput, bindings: &Bindings<'_, I>,
     group: &[&StudyCandidate], limits: &StudyLimits, control: &Control<'_>, params: &DetectorParams,
+    mut capture: Option<&mut DirectionalWinnerReplay>,
 ) -> Result<Vec<Option<CandidateEvaluation>>, StudyError> {
     let mut raw = ContinuousReplay {
         from_unix: spec.from_unix, to_unix: spec.to_unix, context, params: group[0].params.clone(),
@@ -515,11 +562,14 @@ fn evaluate_continuous_group<I: Iterator<Item = (i64, Option<ExactOhlcv>)> + Clo
     let matrices = (group.len()-1) * spec.tp_levels.len() * spec.sl_levels.len() * size_of::<MatrixCell>();
     available.max_working_bytes = available.max_working_bytes.saturating_sub(matrices);
     let mut retained = detector_bytes(params) + spec.instruments.len() * (size_of::<ContinuousInstrumentReplay<DetectorEvent>>() + 720) + 4096;
+    let mut captured = capture.as_ref().map_or(0, |_| spec.instruments.len() * (size_of::<ContinuousInstrumentReplay<TriangleSetup>>() + 720) + 4096);
+    retained += captured;
     limit("continuous_working_bytes", retained, available.max_working_bytes)?;
     let mut count = 0;
     let setup_bytes = size_of::<DetectorEvent>() + 64;
     for instrument in &spec.instruments {
         let prefix = bindings[&key(instrument)].expect("validated triangle binding");
+        let mut signals = Vec::new();
         let mut setups = Vec::new();
         let mut previous = None;
         control.detector_passes.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -534,6 +584,16 @@ fn evaluate_continuous_group<I: Iterator<Item = (i64, Option<ExactOhlcv>)> + Clo
             }
             setups.push(DetectorEvent { open_time_unix: signal.open_time_unix,
                 close_time_unix: signal.close_time_unix, close_price: signal.close_price.to_string() });
+            if capture.is_some() {
+                let extra = if signals.len() == signals.capacity() { signals.len().max(4) } else { 0 };
+                let bytes = extra * size_of::<TriangleSetup>() + signal.figure.id.capacity()
+                    + signal.figure.timeframe.capacity() + signal.figure.touches.capacity() * size_of::<TriangleTouch>();
+                retained += bytes;
+                captured += bytes;
+                limit("continuous_working_bytes", retained, available.max_working_bytes)?;
+                signals.reserve_exact(extra);
+                signals.push(signal);
+            }
             Ok(())
         }, |start| match params {
             DetectorParams::Long(p) => TriangleDetector::new_directional(p.clone(), start),
@@ -541,12 +601,20 @@ fn evaluate_continuous_group<I: Iterator<Item = (i64, Option<ExactOhlcv>)> + Clo
             DetectorParams::Legacy(_) => unreachable!("validated directional search"),
         }, |_, _| {}, Some(&mut previous))?;
         let Some(stats) = stats else { return Ok(vec![None; group.len()]); };
+        if let Some(output) = capture.as_deref_mut() {
+            output.instruments.push(ContinuousInstrumentReplay {
+                instrument: instrument.clone(), previous_raw_close_unix: previous,
+                last_raw_close_unix: signals.last().map(|s| s.close_time_unix).or(previous), setups: signals,
+                evaluated_minutes: stats.evaluated_minutes, warmup_minutes: stats.warmup_minutes,
+            });
+        }
         raw.instruments.push(ContinuousInstrumentReplay {
             instrument: instrument.clone(), previous_raw_close_unix: previous,
             last_raw_close_unix: setups.last().map(|s| s.close_time_unix).or(previous), setups,
             evaluated_minutes: stats.evaluated_minutes, warmup_minutes: stats.warmup_minutes,
         });
     }
+    available.max_working_bytes -= captured;
     group.iter().map(|candidate| {
         Ok(continuous::analyze_projected(spec, input, &raw, candidate, &available, control, None,
             setup_bytes, |id, event| Ok(AnalyticsSetup {

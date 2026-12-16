@@ -47,6 +47,40 @@ pub(crate) async fn acquire_directional_snapshot(
     }
 }
 
+#[allow(dead_code)]
+pub(crate) struct DirectionalReplay {
+    pub raw: core::DirectionalWinnerReplay,
+    pub evaluation: core::CandidateEvaluation,
+    _memory: crate::resources::ComputeLease,
+}
+
+/// No acquisition or search fallback: only the winner of this committed generation.
+#[allow(dead_code)]
+pub(crate) async fn replay_directional_winner(
+    pool: &PgPool, job: &ChainJob, config: &ContinuousRuntimeConfig,
+    budget: &Arc<crate::resources::ComputeBudget>, cancel: &CancellationToken,
+) -> Result<DirectionalReplay, JobError> {
+    use snapshot::exact::ExactSnapshot;
+    if cancel.is_cancelled() { return Err(interrupted()); }
+    let (spec, _) = super::frozen::directional::validate(pool, job, config).await?;
+    let result = read_directional_result(pool, job, &spec, config, budget).await?
+        .ok_or_else(|| JobError::new("search_result_missing", "Directional search not completed"))?;
+    let best = result.best.ok_or_else(|| JobError::new("winner_missing", "No directional winner"))?;
+    let input = super::frozen::directional::load(pool, job, config, budget, cancel).await?;
+    let limits = config.optimizer.study_limits();
+    let grant = budget.try_acquire(1, limits.max_working_bytes as u64, 0)
+        .ok_or_else(|| JobError::new("resource_limit", "Directional replay exceeds available budget"))?;
+    let (output, _) = blocking(cancel, None, move |token| {
+        Ok(core::replay_directional_winner(&input.spec, input.context, &best,
+            ExactSnapshot::catalog_rows(&input.catalog), ExactSnapshot::prefixes(&input.snapshots),
+            &limits, &token)?.map(|(raw, evaluation)| DirectionalReplay { raw, evaluation, _memory: grant }))
+    }).await?;
+    if cancel.is_cancelled() { return Err(interrupted()); }
+    let replay = output.ok_or_else(|| JobError::new("replay_timeout", "Directional replay interrupted"))?;
+    super::frozen::directional::validate(pool, job, config).await?;
+    Ok(replay)
+}
+
 /// A completed study is a durable boundary, not permission to finalize its generation.
 #[allow(dead_code)]
 pub(crate) async fn directional_search_result(
@@ -54,13 +88,33 @@ pub(crate) async fn directional_search_result(
     budget: &Arc<crate::resources::ComputeBudget>, cancel: &CancellationToken, shutdown: &CancellationToken,
     #[cfg(test)] now: chrono::DateTime<chrono::Utc>,
 ) -> Result<core::ContinuousSearchExit, JobError> {
-    use super::frozen::{directional, identity};
+    use super::frozen::directional;
     use core::ContinuousSearchExit::Completed;
     if cancel.is_cancelled() { return Err(interrupted()); }
     let (spec, _) = directional::validate(pool, job, config).await?;
-    let id = identity(job);
     let persistence = Persistence::default();
-    let read = async || {
+    let read = async || read_directional_result(pool, job, &spec, config, budget).await;
+    if let Some(result) = read().await? { return Ok(Completed(result)); }
+    let input = directional::load(pool, job, config, budget, cancel).await?;
+    let exit = search_directional_snapshot(pool, job, Arc::new(input), config, budget, cancel, shutdown,
+        #[cfg(test)] now, #[cfg(test)] None, #[cfg(test)] None).await?;
+    let Completed(outcome) = &exit else { return Ok(exit) };
+    if cancel.is_cancelled() || outcome.reason == TerminationReason::Cancelled { return Err(interrupted()); }
+    let value = json!(outcome);
+    persistence.call("finish_search", || db::finish_search(pool, job, &value, true)).await?;
+    // finish_search also succeeds on an already advanced row; verify the authoritative result.
+    if read().await?.as_ref() != Some(outcome) {
+        return Err(JobError::new("resume_search_result_invalid", "Directional search commit differs"));
+    }
+    Ok(exit)
+}
+
+async fn read_directional_result(
+    pool: &PgPool, job: &ChainJob, spec: &StudyRequest, config: &ContinuousRuntimeConfig,
+    budget: &Arc<crate::resources::ComputeBudget>,
+) -> Result<Option<core::StudyOutcome>, JobError> {
+        let id = super::frozen::identity(job);
+        let persistence = Persistence::default();
         // Release this grant before loading the exact input or scheduling CPU work.
         let _grant = budget.try_acquire(1, config.optimizer.max_working_bytes as u64, 0)
             .ok_or_else(|| JobError::new("resource_limit", "Directional result exceeds available budget"))?;
@@ -80,20 +134,6 @@ pub(crate) async fn directional_search_result(
             return Err(JobError::new("resume_search_result_invalid", "Incompatible directional search result"));
         }
         Ok(Some(result))
-    };
-    if let Some(result) = read().await? { return Ok(Completed(result)); }
-    let input = directional::load(pool, job, config, budget, cancel).await?;
-    let exit = search_directional_snapshot(pool, job, Arc::new(input), config, budget, cancel, shutdown,
-        #[cfg(test)] now, #[cfg(test)] None, #[cfg(test)] None).await?;
-    let Completed(outcome) = &exit else { return Ok(exit) };
-    if cancel.is_cancelled() || outcome.reason == TerminationReason::Cancelled { return Err(interrupted()); }
-    let value = json!(outcome);
-    persistence.call("finish_search", || db::finish_search(pool, job, &value, true)).await?;
-    // finish_search also succeeds on an already advanced row; verify the authoritative result.
-    if read().await?.as_ref() != Some(outcome) {
-        return Err(JobError::new("resume_search_result_invalid", "Directional search commit differs"));
-    }
-    Ok(exit)
 }
 
 /// Internal only. Freeze the remaining wall budget before admission and blocking dispatch.
