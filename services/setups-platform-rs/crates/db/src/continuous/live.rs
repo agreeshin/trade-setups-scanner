@@ -1380,6 +1380,105 @@ pub async fn rollback_triangle_publication(pool: &PgPool, fence: &WarmupLease, p
 }
 
 #[cfg(feature = "replay-test-support")]
+pub async fn lost_triangle_ack_fixture(pool: &PgPool, database: &str, fence: &WarmupLease,
+    profile: &ActiveAdaptiveSlot, anchor: &ActiveTriangleCheckpoint, old: &ActiveTriangleCheckpoint,
+    expected: &ActiveTriangleCheckpoint, signal: &setups_detector::triangles::TriangleSetup)
+    -> Result<ActiveTriangleCheckpoint,DbError> {
+    use sqlx::Acquire;
+    let prefix = format!("native_claim_caller_{}_",std::process::id());
+    assert!(database.strip_prefix(&prefix).and_then(|s| s.strip_suffix("_test"))
+        .is_some_and(|s| (1..=16).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_hexdigit())));
+    let mut writer = pool.acquire().await?;
+    let mut reader = pool.acquire().await?;
+    let guard = "select pg_backend_pid() where current_database()=$1 and
+        (inet_server_addr() is null or inet_server_addr() <<= '127.0.0.0/8'::inet or inet_server_addr()='::1'::inet)";
+    let pid = sqlx::query_scalar::<_,i32>(guard).bind(database).fetch_one(&mut *writer).await?;
+    assert_ne!(pid,sqlx::query_scalar::<_,i32>(guard).bind(database).fetch_one(&mut *reader).await?);
+    let mut init = writer.begin().await?;
+    assert!(stage_first_triangle(&mut init,fence,profile,anchor.instrument_id,&anchor.source,&anchor.body).await?);
+    assert!(advance_triangle_in(&mut init,profile,anchor,old.cursor,&old.body).await?);
+    init.commit().await?;
+
+    #[derive(Debug,PartialEq)]
+    enum Outcome { Previous, Confirmed, Conflict }
+    let close = signal.close_time_unix;
+    let expired = close == 4440;
+    let recommendation = triangle_recommendation(profile,old,expected.cursor,signal)?;
+    let (category,symbol) = old.source.instrument.split_once(':').unwrap();
+    let payload = json!({"instrument":{"exchange":old.source.venue,"category":category,"symbol":symbol},
+        "raw":signal,"recommendation":recommendation,"externalName":profile.external_name,
+        "chartPresentation":super::outbox::OBSERVED_CHART_PRESENTATION});
+    let slot = profile.slot_id;
+    // The intent survives the lost ACK. Never derive expected fields from the recovery snapshot.
+    let reconcile = async |tx: &mut Transaction<'_,Postgres>| -> Result<Outcome,DbError> {
+        let Some(current) = read_active_triangle(tx,profile,old.instrument_id).await? else { return Ok(Outcome::Conflict) };
+        if !sqlx::query_scalar::<_,bool>("select result=$2 and observation_cutoff=$3 from continuous_generations where id=$1")
+            .bind(profile.generation_id).bind(&profile.result).bind(recommendation["provenance"]["observationCutoff"].as_i64())
+            .fetch_one(&mut **tx).await? { return Ok(Outcome::Conflict); }
+        let counts: (i64,i64) = sqlx::query_as("select (select count(*) from live_setups where adaptive_slot_id=$1),
+            (select count(*) from adaptive_notification_outbox where slot_id=$1)")
+            .bind(slot).fetch_one(&mut **tx).await?;
+        if &current == old && counts == (0,0) { return Ok(Outcome::Previous); }
+        if &current != expected || counts != (1,if expired {0} else {1}) { return Ok(Outcome::Conflict); }
+        let exact: bool = sqlx::query_scalar("select exists(select 1 from live_setups l
+            left join adaptive_notification_outbox o on o.setup_id=l.id
+            where l.adaptive_slot_id=$1 and l.adaptive_generation_id=$2 and l.algorithm_id=$3 and l.algorithm_version=$4
+              and l.exchange_code=$5 and l.category=$6 and l.symbol=$7 and l.params=$8 and l.details=$9
+              and l.recommendation=$10 and l.external_name=$11 and l.close_price=$12 and l.close_time=to_timestamp($13)
+              and l.open_time=l.close_time-interval '60 seconds' and l.expectancy_artifact_id is null
+              and case when $14 then l.notification_delivery_status='expired' and o.id is null
+                  else l.notification_delivery_status='pending' and o.slot_id=l.adaptive_slot_id
+                    and o.generation_id=l.adaptive_generation_id and o.algorithm_id=l.algorithm_id and o.fixed_config is null
+                    and o.owner_id=$15 and o.config_revision=$16 and o.payload=$17 and o.attempts=0
+                    and to_timestamp(o.raw_close_unix)=l.close_time and o.expires_at=l.close_time+interval '600 seconds' end)")
+            .bind(slot).bind(profile.generation_id).bind(&profile.algorithm_id).bind(profile.spec["algorithmVersion"].as_str())
+            .bind(&old.source.venue).bind(category).bind(symbol).bind(&old.winner).bind(json!(signal)).bind(&recommendation)
+            .bind(&profile.external_name).bind(signal.close_price.to_string()).bind(close as f64).bind(expired)
+            .bind(&profile.owner_id).bind(old.control_revision).bind(&payload).fetch_one(&mut **tx).await?;
+        Ok(if exact { Outcome::Confirmed } else { Outcome::Conflict })
+    };
+    let snapshot = "set transaction isolation level repeatable read";
+    let mut before = reader.begin().await?;
+    sqlx::query(snapshot).execute(&mut *before).await?;
+    assert_eq!(reconcile(&mut before).await?,Outcome::Previous);
+    before.rollback().await?;
+
+    let mut tx = writer.begin().await?;
+    assert!(publish_triangle_in(&mut tx,profile,old,expected.cursor,&expected.body,signal).await?);
+    // Withhold the COMMIT result from recovery; check the harness itself only after reconciliation.
+    let ack = tx.commit().await;
+    let mut check = reader.begin().await?;
+    sqlx::query(snapshot).execute(&mut *check).await?;
+    assert_eq!(reconcile(&mut check).await?,Outcome::Confirmed);
+    ack?;
+    let saved = read_active_triangle(&mut check,profile,old.instrument_id).await?.unwrap();
+    for sql in [
+        "update triangle_active_checkpoints set body=set_byte(body,0,get_byte(body,0)#1) where slot_id=$1",
+        "update adaptive_profiles set control_revision=control_revision+1 where id=$1",
+        "update live_setups set recommendation=recommendation-'rawSignalAt' where adaptive_slot_id=$1",
+        "delete from live_setups where adaptive_slot_id=$1",
+        if expired { "update live_setups set notification_delivery_status='pending' where adaptive_slot_id=$1" }
+        else { "delete from adaptive_notification_outbox where slot_id=$1" },
+        if expired { "update live_setups set details='{}' where adaptive_slot_id=$1" }
+        else { "update adaptive_notification_outbox set payload='{}' where slot_id=$1" },
+    ] {
+        let mut fault = check.begin().await?;
+        assert_eq!(sqlx::query(sql).bind(slot).execute(&mut *fault).await?.rows_affected(),1);
+        assert_eq!(reconcile(&mut fault).await?,Outcome::Conflict,"{sql}");
+        fault.rollback().await?;
+    }
+    check.rollback().await?;
+    let mut retry = writer.begin().await?;
+    assert!(!publish_triangle_in(&mut retry,profile,old,expected.cursor,&expected.body,signal).await?);
+    retry.commit().await?;
+    let mut after = reader.begin().await?;
+    sqlx::query(snapshot).execute(&mut *after).await?;
+    assert_eq!(reconcile(&mut after).await?,Outcome::Confirmed);
+    after.rollback().await?;
+    Ok(saved)
+}
+
+#[cfg(feature = "replay-test-support")]
 pub async fn rollback_first_triangle(pool: &PgPool, fence: &WarmupLease, candidate: &ActiveAdaptiveSlot,
     instrument: i64, source: &setups_indicators::Identity, body: &[u8]) -> Result<Option<ActiveTriangleCheckpoint>, DbError> {
     let mut tx = pool.begin().await?;

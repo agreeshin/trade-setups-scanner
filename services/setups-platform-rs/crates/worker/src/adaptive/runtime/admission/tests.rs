@@ -211,7 +211,7 @@ async fn migrate_claim_database(pool: &PgPool) {
 
 #[cfg(feature = "replay-test-support")]
 async fn check_directional_prefix<const B: bool>(pool: &PgPool, candidate: &live::PendingAdaptiveSlot,
-    lease: &live::WarmupLease) -> live::WarmupLease {
+    lease: &live::WarmupLease, ack_db: Option<&str>) -> live::WarmupLease {
     use axum::{Json, Router, extract::Query, routing::{get,post}};
     use crate::live::VerifiedHistory;
     use setups_mdclient::{CandlesQuery, CatalogInstrument, MarketDataClient};
@@ -525,6 +525,11 @@ async fn check_directional_prefix<const B: bool>(pool: &PgPool, candidate: &live
             assert_eq!(resumed.encode_checkpoint(&source).unwrap(),body);
             assert_pending("ready",Some(anchor)).await;
             assert_eq!(load(&retry,id).await.unwrap(),original);
+            if let Some(name) = ack_db {
+                let durable = live::lost_triangle_ack_fixture(pool,name,&retry,p,&active,&advanced,&saved,&signal).await.unwrap();
+                let restored = VerifiedHistory::restore_active_triangle::<B>(&market,&instrument,&durable).await.unwrap();
+                assert_eq!(restored.encode_checkpoint(&source).unwrap(),body);
+            }
         } => result,
         result = &mut server => panic!("loopback stopped: {result:?}"),
     };
@@ -535,12 +540,14 @@ async fn check_directional_prefix<const B: bool>(pool: &PgPool, candidate: &live
 #[tokio::test]
 #[ignore = "requires isolated TEST_DATABASE_URL ending _test with CREATEDB"]
 async fn directional_claim_shared_lane_pg() {
-    directional_lane(false).await;
-    directional_lane(true).await;
+    for ack in [false,true] {
+        directional_lane(false,ack).await;
+        directional_lane(true,ack).await;
+    }
 }
 
 #[cfg(feature = "replay-test-support")]
-async fn directional_lane(fresh: bool) {
+async fn directional_lane(fresh: bool, ack: bool) {
     use futures::FutureExt;
     use setups_domain::triangles::DirectionalTrianglesParams;
     use sqlx::Connection;
@@ -625,19 +632,23 @@ async fn directional_lane(fresh: bool) {
             assert_eq!(lease.initialization,init);
             assert_eq!(lease.attempt,1);
             let before = snapshot(&pool,peer.profile.generation_id).await;
-            assert_eq!(before["attempt"],0);
+            // A committed first activation consumes its attempt; neutral release refunds it.
+            assert_eq!(before["attempt"],if ack && i == 1 { 1 } else { 0 });
             assert_eq!(before["generation"],p.generation_id);
             assert!(live::claim_directional_fixture(&pool,peer,"contender",anchor).await.unwrap().is_none());
             assert_eq!(snapshot(&pool,peer.profile.generation_id).await,before);
+            let ack_db = ack.then_some(name.as_str());
             let retry = match p.direction.as_str() {
-                "long" => check_directional_prefix::<true>(&pool,&candidates[i],&lease).await,
-                "short" => check_directional_prefix::<false>(&pool,&candidates[i],&lease).await,
+                "long" => check_directional_prefix::<true>(&pool,&candidates[i],&lease,ack_db).await,
+                "short" => check_directional_prefix::<false>(&pool,&candidates[i],&lease,ack_db).await,
                 other => panic!("unexpected direction: {other}"),
             };
-            assert!(live::release_pending_warmup(&pool,&retry).await.unwrap());
-            let released = snapshot(&pool,p.generation_id).await;
-            assert_eq!(released["attempt"],0);
-            assert!(released["deadline"].is_null() && released["owner"].is_null() && released["generation"].is_null());
+            if !ack {
+                assert!(live::release_pending_warmup(&pool,&retry).await.unwrap());
+                let released = snapshot(&pool,p.generation_id).await;
+                assert_eq!(released["attempt"],0);
+                assert!(released["deadline"].is_null() && released["owner"].is_null() && released["generation"].is_null());
+            }
             assert!(sqlx::query_scalar::<_,bool>("select slot_id is null and lease_until is null from adaptive_live_warmup_lane where id=1").fetch_one(&pool).await.unwrap());
         }
     }).catch_unwind().await;
