@@ -4062,6 +4062,24 @@ mod evaluation_tests {
             if interrupt_search {
                 use crate::continuous::runtime::run_directional_chain;
                 drop(restored);
+                let paused = if via_owner {
+                    // Same owner, independent research settings and admission intent.
+                    let (other, direction) = if side == "long" { ("triangles_bearish", "short") }
+                        else { ("triangles_bullish", "long") };
+                    let mut peer = config.clone();
+                    peer.study["algorithmId"] = json!(other);
+                    peer.study["direction"] = json!(direction);
+                    peer.study["algorithmParams"] = json!({"timeframes":["5m"]});
+                    peer.min_setups_per_day = vec![0.3];
+                    let peer = normalize_config(peer,other,&runtime.optimizer).unwrap();
+                    assert!(db::configure(&pool,id,other,&json!(peer),&peer.min_setups_per_day).await.unwrap());
+                    assert!(db::start(&pool,id,other).await.unwrap());
+                    assert!(db::pause(&pool,id,other).await.unwrap());
+                    let state = db::get(&pool,id,other).await.unwrap().unwrap();
+                    assert!(state.desired_running && state.pause_requested && state.active_study_id.is_none());
+                    assert_eq!(state.config,json!(peer));
+                    Some((other,json!(state)))
+                } else { None };
                 let stop = CancellationToken::new();
                 let signal = stop.clone();
                 let hook = Arc::new(move |stage: &'static str| {
@@ -4101,6 +4119,8 @@ mod evaluation_tests {
                     // Give the new executor only its lease. It must discover and fence the interrupted head itself.
                     crate::continuous::runtime::run_owner_offline(&pool,&next,&runtime,&shutdown,now).await.unwrap();
                     assert_eq!(ids().await,before);
+                    let (other, prior) = paused.unwrap();
+                    assert_eq!(json!(db::get(&pool,id,other).await.unwrap().unwrap()),prior);
                     ComputeBudget::process().assert_compute_released();
                     None
                 } else {
