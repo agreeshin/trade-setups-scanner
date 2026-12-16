@@ -9,6 +9,8 @@ use crate::WorkerError;
 pub(crate) struct ClaimedTriangles<const B: bool> {
     run: FixedTriangles<B>,
     generation: i64,
+    pool: PgPool,
+    params: serde_json::Value,
 }
 
 impl<const B: bool> ClaimedTriangles<B> {
@@ -18,6 +20,11 @@ impl<const B: bool> ClaimedTriangles<B> {
         pool: &PgPool, source: &Identity, params: &DirectionalTrianglesParams<B>, emit_from: i64,
     ) -> Result<Self, WorkerError> {
         let id = DirectionalTrianglesParams::<B>::IDENTITY;
+        // Same source key as chart indicators: venue = exchange, instrument = category:symbol.
+        if !matches!(source.instrument.split_once(':'), Some((category, symbol))
+            if !category.is_empty() && !symbol.is_empty() && !symbol.contains(':')) {
+            return Err(super::invalid("invalid fixed triangle instrument"));
+        }
         let initial = FixedTriangles::new(source, params.clone(), emit_from)
             .and_then(|run| run.checkpoint()).map_err(super::detector)?;
         let mut tx = pool.begin().await?;
@@ -31,20 +38,60 @@ impl<const B: bool> ClaimedTriangles<B> {
             .bind(source.canonical_start).bind(initial).fetch_one(&mut *tx).await?;
         let run = FixedTriangles::restore(source, params, next, emit_from, &bytes)
             .map_err(super::detector)?;
+        let params = serde_json::to_value(params).map_err(|e| WorkerError::Json(e.to_string()))?;
         tx.commit().await?;
-        Ok(Self { run, generation })
+        Ok(Self { run, generation, pool: pool.clone(), params })
     }
 
     pub(crate) fn next_open_at(&self) -> i64 {
         self.run.next_open_at()
     }
 
-    pub(crate) fn step(&mut self, open: i64, row: Option<TriangleMinute>) -> Result<Vec<TriangleSetup>, Error> {
-        self.run.step(open, row)
+    /// Only a committed successor can be reused. On conflict, failure or lost ACK,
+    /// reclaim the durable head before selecting the next input page.
+    pub(crate) async fn commit_page(
+        mut self, source: &Identity, rows: &[(i64, Option<TriangleMinute>)],
+    ) -> Result<Option<Self>, WorkerError> {
+        if source != &self.run.source || rows.is_empty() || rows.len() > super::PAGE_BARS {
+            return Err(super::invalid("invalid fixed triangle page"));
+        }
+        let (category, symbol) = source.instrument.split_once(':').ok_or_else(|| super::invalid("invalid instrument"))?;
+        let id = DirectionalTrianglesParams::<B>::IDENTITY;
+        let expected_next = self.next_open_at();
+        let mut setups = Vec::new();
+        for &(open, row) in rows {
+            let signals = self.run.step(open, row).map_err(super::detector)?;
+            if setups.len() + signals.len() > super::MAX_SETUP_COMMITS {
+                return Err(super::invalid("fixed triangle page exceeds setup limit; retry a shorter page"));
+            }
+            setups.extend(signals);
+        }
+        let mut tx = self.pool.begin().await?;
+        if !self.save(&mut tx, expected_next).await? {
+            tx.rollback().await?;
+            return Ok(None);
+        }
+        for setup in setups {
+            // A unique conflict is not proof of an identical figure. Never skip it.
+            sqlx::query_scalar::<_, i32>(
+                "insert into live_setups(exchange_code,category,symbol,algorithm_id,algorithm_version,
+                 params,open_time,close_time,close_price,details) values
+                 ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) returning id")
+                .bind(&source.venue).bind(category).bind(symbol).bind(id.algorithm_id).bind(id.version)
+                .bind(&self.params)
+                .bind(chrono::DateTime::<chrono::Utc>::from_timestamp(setup.open_time_unix, 0)
+                    .ok_or_else(|| super::invalid("invalid triangle open time"))?)
+                .bind(chrono::DateTime::<chrono::Utc>::from_timestamp(setup.close_time_unix, 0)
+                    .ok_or_else(|| super::invalid("invalid triangle close time"))?)
+                .bind(setup.close_price.to_string()).bind(sqlx::types::Json(&setup))
+                .fetch_one(&mut *tx).await?;
+        }
+        tx.commit().await?;
+        Ok(Some(self))
     }
 
     /// Caller owns commit. Roll back the entire batch on a lost fence or cursor conflict.
-    pub(crate) async fn save(
+    async fn save(
         &self, tx: &mut Transaction<'_, Postgres>, expected_next: i64,
     ) -> Result<bool, WorkerError> {
         let id = DirectionalTrianglesParams::<B>::IDENTITY;
@@ -275,63 +322,83 @@ mod tests {
             .username("postgres").database("triangle_fixed_checkpoint_test");
         let db = super::super::tests::Database::create(options).await;
         let pool = db.pool.clone();
-        let source = Identity { venue: "fixture".into(), instrument: "ABC".into(), source: "closed".into(),
+        let source = Identity { venue: "fixture".into(), instrument: "linear:ABC".into(), source: "closed".into(),
             snapshot: "v1".into(), timeframe: Timeframe::MINUTE, canonical_start: 0 };
-        let other = Identity { instrument: "DEF".into(), ..source.clone() };
+        let other = Identity { instrument: "linear:DEF".into(), ..source.clone() };
         let params = serde_json::json!({"signalMode":"recognition","timeframes":["2m","1m"],
             "atrPeriod":2,"leftBars":1,"rightBars":1,"minHeightAtr":1.0,"minWaveAtr":0.2,
             "breakoutAtr":0.0,"minCompressionPct":20.0});
         let bull: DirectionalTrianglesParams<true> = serde_json::from_value(params.clone()).unwrap();
         let bear: DirectionalTrianglesParams<false> = serde_json::from_value(params).unwrap();
-        let mut old = ClaimedTriangles::claim(&pool, &source, &bull, 660).await.unwrap();
-        let mut short = ClaimedTriangles::claim(&pool, &source, &bear, 660).await.unwrap();
-        let mut second = ClaimedTriangles::claim(&pool, &other, &bull, 660).await.unwrap();
-        for i in 0..10 {
-            assert!(old.step(i*60, minute(i, false)).unwrap().is_empty());
-        }
-        let mut tx = pool.begin().await.unwrap();
-        assert!(old.save(&mut tx, 0).await.unwrap());
-        tx.commit().await.unwrap();
-        let mut long = ClaimedTriangles::claim(&pool, &source, &bull, 660).await.unwrap();
+        let rows: Vec<_> = (0..80).map(|i| (i*60, minute(i%20, i/20%2 == 1))).collect();
+        let old = ClaimedTriangles::claim(&pool, &source, &bull, 660).await.unwrap();
+        let short = ClaimedTriangles::claim(&pool, &source, &bear, 660).await.unwrap();
+        let second = ClaimedTriangles::claim(&pool, &other, &bull, 660).await.unwrap();
+        assert!(second.commit_page(&source, &rows[..12]).await.is_err());
+        let second = ClaimedTriangles::claim(&pool, &other, &bull, 660).await.unwrap();
+        let old = old.commit_page(&source, &rows[..10]).await.unwrap().unwrap();
+        let long = ClaimedTriangles::claim(&pool, &source, &bull, 660).await.unwrap();
         assert_eq!(long.next_open_at(), 600);
         assert_eq!(long.run.checkpoint().unwrap(), old.run.checkpoint().unwrap());
         assert!(ClaimedTriangles::claim(&pool, &source, &bull, 0).await.is_err());
-        for i in 10..15 { old.step(i*60, minute(i, false)).unwrap(); }
+        assert!(old.commit_page(&source, &rows[10..15]).await.unwrap().is_none());
         let mut tx = pool.begin().await.unwrap();
-        assert!(!old.save(&mut tx, 600).await.unwrap()); // stale even though ahead
         assert!(!long.save(&mut tx, 600).await.unwrap()); // equal cursor
-        tx.rollback().await.unwrap();
-        let mut signals = vec![];
-        for i in 0..32 {
-            let row = minute(i%20, i >= 20);
-            if (10..12).contains(&i) { signals.extend(long.step(i*60, row).unwrap()); }
-            signals.extend(short.step(i*60, row).unwrap());
-        }
-        second.step(0, None).unwrap();
-        let mut tx = pool.begin().await.unwrap();
-        assert!(!long.save(&mut tx, 0).await.unwrap());
-        assert!(long.save(&mut tx, 600).await.unwrap());
-        assert!(short.save(&mut tx, 0).await.unwrap());
-        assert!(second.save(&mut tx, 0).await.unwrap());
-        tx.commit().await.unwrap();
-        assert_eq!(signals.iter().map(|s| (s.direction, s.open_time_unix)).collect::<Vec<_>>(),
-            [(Long, 660), (Short, 1860)]);
         // Simulate a delayed earlier snapshot of the current generation.
         let earlier = ClaimedTriangles { generation: long.generation,
+            pool: pool.clone(), params: long.params.clone(),
             run: FixedTriangles::new(&source, bull.clone(), 660).unwrap() };
-        let mut tx = pool.begin().await.unwrap();
-        assert!(!earlier.save(&mut tx, 720).await.unwrap());
-        long.step(720, minute(12, false)).unwrap();
-        assert!(long.save(&mut tx, 720).await.unwrap());
+        assert!(!earlier.save(&mut tx, 600).await.unwrap());
         tx.rollback().await.unwrap();
-        drop((old, long, short, second));
-        let mut long = ClaimedTriangles::claim(&pool, &source, &bull, 660).await.unwrap();
-        let mut short = ClaimedTriangles::claim(&pool, &source, &bear, 660).await.unwrap();
+        let before = long.run.checkpoint().unwrap();
+        // Fail the second LONG insert after the CAS and first real setup insert.
+        sqlx::query("alter table live_setups add constraint fail_second check(open_time <> to_timestamp(3060))")
+            .execute(&pool).await.unwrap();
+        let failure = long.commit_page(&source, &rows[10..52]).await.err().unwrap();
+        assert!(failure.to_string().contains("fail_second"), "{failure}");
+        assert_eq!(sqlx::query_scalar::<_, i64>("select count(*) from live_setups").fetch_one(&pool).await.unwrap(), 0);
+        sqlx::query("alter table live_setups drop constraint fail_second").execute(&pool).await.unwrap();
+        let long = ClaimedTriangles::claim(&pool, &source, &bull, 660).await.unwrap();
+        assert_eq!(long.run.checkpoint().unwrap(), before);
+        let long = long.commit_page(&source, &rows[10..52]).await.unwrap().unwrap();
+        let short = short.commit_page(&source, &rows[..72]).await.unwrap().unwrap();
+        let second = second.commit_page(&other, &rows[..12]).await.unwrap().unwrap();
+        let mut tx = pool.begin().await.unwrap();
+        assert!(!long.save(&mut tx, 0).await.unwrap());
+        tx.rollback().await.unwrap();
+        drop((long, short, second));
+        let long = ClaimedTriangles::claim(&pool, &source, &bull, 660).await.unwrap();
+        let short = ClaimedTriangles::claim(&pool, &source, &bear, 660).await.unwrap();
         let second = ClaimedTriangles::claim(&pool, &other, &bull, 660).await.unwrap();
-        assert_eq!((long.next_open_at(), short.next_open_at(), second.next_open_at()), (720,1920,60));
-        for i in 12..20 {
-            assert!(long.step(i*60, minute(i, false)).unwrap().is_empty());
-            assert!(short.step((i+20)*60, minute(i, true)).unwrap().is_empty());
+        assert_eq!((long.next_open_at(), short.next_open_at(), second.next_open_at()), (3120,4320,720));
+        assert!(long.commit_page(&source, &rows[10..52]).await.is_err());
+        let long = ClaimedTriangles::claim(&pool, &source, &bull, 660).await.unwrap();
+        assert!(long.commit_page(&source, &rows[52..]).await.unwrap().is_some());
+        assert!(short.commit_page(&source, &rows[72..]).await.unwrap().is_some());
+        let saved = sqlx::query_as::<_, (String,String,serde_json::Value,i64,i64,String,sqlx::types::Json<TriangleSetup>)>(
+            "select symbol,algorithm_id,params,extract(epoch from open_time)::bigint,
+             extract(epoch from close_time)::bigint,close_price,details from live_setups
+             where exchange_code='fixture' and category='linear' and algorithm_version='1'
+             and adaptive_slot_id is null order by symbol,open_time")
+            .fetch_all(&pool).await.unwrap();
+        let mut reference = [TriangleDetector::new_directional(bull.clone(), 0).unwrap(),
+            TriangleDetector::new_directional(bear.clone(), 0).unwrap()];
+        let mut expected = Vec::new();
+        for &(at,row) in &rows {
+            for detector in &mut reference { expected.extend(detector.step(at,row).unwrap()); }
+        }
+        assert_eq!(expected.len(), 4);
+        expected.push(expected[0].clone());
+        assert_eq!(saved.len(), expected.len());
+        for (i, ((symbol,id,params,open,close,price,details), signal)) in saved.into_iter().zip(expected).enumerate() {
+            assert_eq!(symbol, if i == 4 { "DEF" } else { "ABC" });
+            let (algorithm, config) = if signal.direction == Long {
+                ("triangles_bullish", serde_json::json!(bull))
+            } else { ("triangles_bearish", serde_json::json!(bear)) };
+            assert_eq!(id, algorithm);
+            assert_eq!(params, config);
+            assert_eq!((open,close,price), (signal.open_time_unix,signal.close_time_unix,signal.close_price.to_string()));
+            assert_eq!(details.0, signal);
         }
         db.close().await;
     }
