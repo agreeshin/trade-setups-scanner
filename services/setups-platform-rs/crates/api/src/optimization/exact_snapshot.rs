@@ -4418,6 +4418,9 @@ mod evaluation_tests {
         Box::pin(alternating_queued_studies(&pool,&runtime,"triangle-queue",[&[0.6],&[0.8]],1.125,4)).await;
         Box::pin(alternating_queued_studies(&pool,&runtime,"triangle-mixed",[&[0.6,0.9],&[0.8,1.0,1.2]],1.5,8)).await;
         Box::pin(background_queued_studies(&pool,&runtime)).await;
+        for id in ["triangles_bullish","triangles_bearish"] {
+            Box::pin(restart_after_checkpoint(&pool,&runtime,id)).await;
+        }
         pool.close().await;
     }
 
@@ -4497,6 +4500,77 @@ mod evaluation_tests {
         }
         server.abort();
         let _ = server.await;
+    }
+
+    async fn restart_after_checkpoint(pool:&sqlx::PgPool,runtime:&crate::continuous::ContinuousRuntimeConfig,id:&str) {
+        use crate::continuous::runtime::start_continuous_runtime;
+        use setups_db::continuous::{self as db,maintenance};
+        use tokio::time::{Duration,timeout};
+        let owner = format!("restart-{id}");
+        let config = sqlx::query_scalar::<_,serde_json::Value>("select config from continuous_processes
+            where owner_id='triangle-queue' and algorithm_id=$1").bind(id).fetch_one(pool).await.unwrap();
+        let frequency = config["minSetupsPerDay"][0].as_f64().unwrap();
+        assert!(db::configure(pool,&owner,id,&config,&[frequency]).await.unwrap());
+        assert!(db::start(pool,&owner,id).await.unwrap());
+        let (tx,mut rx) = tokio::sync::mpsc::channel(1);
+        let mut runtime = runtime.clone();
+        runtime.checkpoint_barrier = Some(tx);
+        let limit = Duration::from_secs(30);
+        let budget = crate::resources::ComputeBudget::process();
+        let (url,server) = market_server(None,false,None,true).await;
+        let first = start_continuous_runtime(pool.clone(),url.clone(),"fixture".into(),runtime.clone()).await.unwrap();
+        let (sequence,hold) = timeout(limit,rx.recv()).await.unwrap().unwrap();
+        assert_eq!(sequence,1);
+        let status = maintenance::set_paused(pool,&owner,true).await.unwrap();
+        assert_eq!((status.active_chains,status.resumable_chains),(1,1));
+        let head = async || sqlx::query_as::<_,(serde_json::Value,i64,bool,i64,Vec<u8>)>("select
+            jsonb_build_array(g.id,s.id,g.slot_id,g.spec,g.execution_started_at,g.observation_cutoff,g.research_deadline,a.identity,a.snapshot_manifest),
+            g.lease_token,l.lease_owner is not null,a.checkpoint_sequence,a.checkpoint
+            from continuous_generations g join continuous_owner_lanes l on l.owner_id=g.owner_id and l.lease_token=g.lease_token
+            join continuous_processes p on p.active_generation_id=g.id and p.active_study_id=g.study_id
+            join optimization_studies s on s.id=g.study_id join continuous_runtime_artifacts a on a.generation_id=g.id
+            where g.owner_id=$1 and g.algorithm_id=$2 and g.status='running' and s.status='running' and s.result is null
+            and p.retry_count=0 and p.error is null and not g.recovery_pending and a.snapshot_manifest is not null
+            and not exists(select 1 from adaptive_profile_handoffs where owner_id=$1)")
+            .bind(&owner).bind(id).fetch_one(pool).await.unwrap();
+        let mut saved = head().await;
+        assert!(saved.2);
+        assert_eq!((saved.3,setups_optimizer::directional_checkpoint_sequence(&saved.4).unwrap()),(2,1));
+        // Keep the barrier closed: only the real runtime shutdown can release the first worker.
+        timeout(limit,first.stop()).await.unwrap();
+        drop(hold);
+        budget.assert_compute_released();
+        saved.2 = false;
+        assert_eq!(head().await,saved);
+        server.abort(); let _ = server.await;
+        let second = start_continuous_runtime(pool.clone(),url,"fixture".into(),runtime).await.unwrap();
+        let (sequence,release) = timeout(limit,rx.recv()).await.unwrap().unwrap();
+        assert_eq!(sequence,2);
+        let resumed = head().await;
+        assert_eq!(resumed.0,saved.0);
+        assert!(resumed.2 && resumed.1==saved.1+1);
+        assert_eq!((resumed.3,setups_optimizer::directional_checkpoint_sequence(&resumed.4).unwrap()),(3,2));
+        release.send(()).unwrap();
+        timeout(limit,async {
+            while maintenance::status(pool,&owner).await.unwrap().state!="drained" {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }).await.unwrap();
+        timeout(limit,second.stop()).await.unwrap();
+        budget.assert_compute_released();
+        let rows = sqlx::query_as::<_,(String,i64,i64,i64)>("select g.result->'recommendation'->>'direction',
+            (select count(*) from continuous_generations where owner_id=$1),(select count(*) from optimization_studies where owner_id=$1),
+            (select count(*) from adaptive_profile_handoffs where owner_id=$1)
+            from continuous_generations g join optimization_studies s on s.id=g.study_id and s.continuous_generation_id=g.id
+            join continuous_owner_lanes l on l.owner_id=g.owner_id and l.lease_owner is null and l.lease_token=g.lease_token
+            join continuous_processes p on p.owner_id=g.owner_id and p.algorithm_id=g.algorithm_id
+            join adaptive_profile_handoffs h on h.owner_id=g.owner_id and h.generation_id=g.id and h.slot_id=g.slot_id
+            where g.owner_id=$1 and g.lease_token=$2 and g.status='completed' and s.status='completed' and g.accepted
+            and p.retry_count=0 and p.active_generation_id is null and p.active_study_id is null and h.status='pending'
+            and s.result->>'detectorPasses'='4' and s.result->'progress'->>'evaluatedCandidates'='2'
+            and jsonb_build_array(g.id,s.id,g.slot_id,g.spec,g.execution_started_at,g.observation_cutoff,g.research_deadline)=$3")
+            .bind(&owner).bind(resumed.1).bind(json!(&saved.0.as_array().unwrap()[..7])).fetch_all(pool).await.unwrap();
+        assert_eq!(rows,vec![(config["study"]["direction"].as_str().unwrap().to_owned(),1,1,1)]);
     }
 
     async fn background_queued_studies(pool:&sqlx::PgPool,runtime:&crate::continuous::ContinuousRuntimeConfig) {

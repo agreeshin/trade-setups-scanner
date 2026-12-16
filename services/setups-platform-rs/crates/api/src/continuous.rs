@@ -25,6 +25,8 @@ use tokio::sync::Notify;
 
 #[derive(Debug, Clone)]
 pub struct ContinuousRuntimeConfig {
+    #[cfg(test)]
+    pub(crate) checkpoint_barrier: Option<tokio::sync::mpsc::Sender<(u64,tokio::sync::oneshot::Sender<()>)>>,
     /// This lane never borrows the manual optimizer's admission or worker budget.
     pub optimizer: OptimizationConfig,
     pub workers: usize,
@@ -39,6 +41,8 @@ pub struct ContinuousRuntimeConfig {
 impl Default for ContinuousRuntimeConfig {
     fn default() -> Self {
         Self {
+            #[cfg(test)]
+            checkpoint_barrier: None,
             optimizer: OptimizationConfig {
                 cpu_threads: 1,
                 batch_size: 1,

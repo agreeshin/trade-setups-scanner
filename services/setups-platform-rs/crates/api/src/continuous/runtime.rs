@@ -573,6 +573,8 @@ pub(crate) async fn search_directional_snapshot(
     }
     let handle = tokio::runtime::Handle::current();
     let (pool, job, shutdown) = (pool.clone(), job.clone(), shutdown.clone());
+    #[cfg(test)]
+    let barrier = config.checkpoint_barrier.clone();
     let max_runtime = config.max_runtime_bytes;
     let persistence = Persistence {
         #[cfg(test)]
@@ -597,6 +599,16 @@ pub(crate) async fn search_directional_snapshot(
                         failure = Some(error);
                         return Err(core::StudyError::Execution("checkpoint_persistence_failed".into()));
                     }
+                }
+                #[cfg(test)]
+                if info.sequence > 0 && let Some(tx) = &barrier {
+                    // Observe the committed batch without substituting a synthetic Suspend action.
+                    let (release,wait) = tokio::sync::oneshot::channel();
+                    tx.try_send((info.sequence,release)).unwrap();
+                    handle.block_on(async { tokio::select! {
+                        _ = shutdown.cancelled() => (),
+                        _ = wait => (),
+                    }});
                 }
                 #[cfg(test)]
                 if suspend_after == Some(info.progress.evaluated_candidates) { return Ok(core::CheckpointAction::Suspend); }
