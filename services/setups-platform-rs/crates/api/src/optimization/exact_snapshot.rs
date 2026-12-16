@@ -3597,6 +3597,12 @@ mod evaluation_tests {
                     &pool,j,&runtime,&budget,&cancel).await;
                 let reject = async |j: &scheduler::ChainJob| crate::continuous::runtime::finalize_directional_rejected(
                     &pool,j,&runtime,&budget,&cancel).await;
+                let accept = async |j: &scheduler::ChainJob| crate::continuous::runtime::finalize_directional_accepted(
+                    &pool,j,&runtime,&budget,&cancel).await;
+                let handoffs = async || sqlx::query_as::<_,(String,bool)>("select xmin::text,
+                    owner_id=$2 and slot_id=$3 and status='pending' and version=1 and error is null
+                    from adaptive_profile_handoffs where generation_id=$1")
+                    .bind(job.generation_id).bind(id).bind(job.slot_id).fetch_all(&pool).await.unwrap();
                 assert_eq!(finalize(&resumed).await.unwrap_err().code,"search_result_missing");
                 let now = deadline - chrono::Duration::seconds(5);
                 let stopped = CancellationToken::new();
@@ -3643,6 +3649,7 @@ mod evaluation_tests {
                 let stale = resumed.clone();
                 assert!(finalize(&stale).await.is_err());
                 assert!(reject(&stale).await.is_err());
+                assert!(accept(&stale).await.is_err());
                 let resumed = recovery::active_job(&pool,&next).await.unwrap().unwrap();
                 assert_eq!(identity(&resumed),identity(&job));
                 let again = chain(&resumed,deadline+chrono::Duration::hours(1),&cancel,&shutdown).await.unwrap();
@@ -3652,11 +3659,17 @@ mod evaluation_tests {
                     assert_eq!(reject(&resumed).await.unwrap_err().code,"directional_not_rejected");
                     assert_eq!(rows().await,saved);
                 }
+                if !first.accepted {
+                    assert_eq!(accept(&resumed).await.unwrap_err().code,"directional_not_accepted");
+                    assert_eq!(rows().await,saved);
+                }
+                assert!(handoffs().await.is_empty());
                 if winner {
                     assert_eq!(finalize(&resumed).await.unwrap_err().code,"directional_winner_present");
                     assert_eq!(rows().await,saved);
-                }
-                if winner && !first.accepted {
+                    let finish_winner = async |j: &scheduler::ChainJob| {
+                        if first.accepted { accept(j).await } else { reject(j).await }
+                    };
                     let archive = async || sqlx::query_as::<_,(i64,String,String,String)>("select e.id,e.xmin::text,o.xmin::text,o.payload_sha256
                         from continuous_generations g join study_expectancy_artifacts e on e.id=g.expectancy_artifact_id
                         join study_original_outcomes o on o.artifact_id=e.id join replay_batches b on b.id=g.replay_batch_id
@@ -3668,31 +3681,35 @@ mod evaluation_tests {
                     let link = async |artifact: Option<i64>| sqlx::query("update replay_batches set expectancy_artifact_id=$2 where id=$1")
                         .bind(saved.0.unwrap()).bind(artifact).execute(&pool).await.unwrap();
                     link(None).await;
-                    assert!(reject(&resumed).await.is_err());
+                    assert!(finish_winner(&resumed).await.is_err());
+                    assert!(handoffs().await.is_empty());
                     assert_eq!(rows().await,saved);
                     link(Some(before.0)).await;
                     let completed = async || sqlx::query_as::<_,(String,String,String,i32)>("select g.xmin::text,s.xmin::text,p.xmin::text,p.next_slot
                         from continuous_generations g join optimization_studies s on s.id=g.study_id
                         join continuous_processes p on p.owner_id=g.owner_id and p.algorithm_id=g.algorithm_id
-                        where g.id=$1 and g.status='completed' and g.phase='completed' and g.accepted=false and g.result=$2
+                        where g.id=$1 and g.status='completed' and g.phase='completed' and g.accepted=$3 and g.result=$2
                         and p.active_generation_id is null and p.active_study_id is null and p.phase='queued'
-                        and not exists(select 1 from adaptive_profile_handoffs where generation_id=g.id)
                         and not exists(select 1 from continuous_runtime_artifacts where generation_id=g.id)
                         and not exists(select 1 from continuous_frozen_chunks where generation_id=g.id)")
-                        .bind(job.generation_id).bind(&first.result).fetch_one(&pool).await.unwrap();
-                    reject(&resumed).await.unwrap();
+                        .bind(job.generation_id).bind(&first.result).bind(first.accepted).fetch_one(&pool).await.unwrap();
+                    finish_winner(&resumed).await.unwrap();
                     let committed = completed().await;
+                    let pending = handoffs().await;
+                    assert_eq!(pending.len(),usize::from(first.accepted));
+                    assert!(pending.iter().all(|(xmin,valid)| *valid && xmin == &committed.0));
                     assert_eq!(committed.1,saved.5);
-                    assert!(reject(&stale).await.is_err());
+                    assert!(finish_winner(&stale).await.is_err());
                     assert!(finalize(&resumed).await.is_err());
-                    reject(&resumed).await.unwrap();
+                    finish_winner(&resumed).await.unwrap();
+                    assert_eq!(handoffs().await,pending);
                     assert_eq!(completed().await,committed);
                     assert_eq!(archive().await,before);
                     let after = read().await;
                     assert_eq!(after.source_identity,original.source_identity);
                     assert_eq!(json!(after.daily),json!(original.daily));
                     assert_eq!(after.daily[0].mean_r,Some(2.));
-                } else if !winner {
+                } else {
                     let completed = async || sqlx::query_as::<_,(String,String,String,i32)>(r#"select g.xmin::text,s.xmin::text,p.xmin::text,p.next_slot
                         from continuous_generations g join optimization_studies s on s.id=g.study_id
                         join continuous_processes p on p.owner_id=g.owner_id and p.algorithm_id=g.algorithm_id

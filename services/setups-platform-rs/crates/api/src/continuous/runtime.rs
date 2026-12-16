@@ -182,7 +182,7 @@ pub(crate) async fn finalize_directional_no_winner(
     pool: &PgPool, job: &ChainJob, config: &ContinuousRuntimeConfig,
     budget: &Arc<crate::resources::ComputeBudget>, cancel: &CancellationToken,
 ) -> Result<(), JobError> {
-    finalize_directional_nonpass(pool,job,config,budget,cancel,Nonpass::NoWinner).await
+    finalize_directional(pool,job,config,budget,cancel,DirectionalExit::NoWinner).await
 }
 
 #[allow(dead_code)]
@@ -190,14 +190,22 @@ pub(crate) async fn finalize_directional_rejected(
     pool: &PgPool, job: &ChainJob, config: &ContinuousRuntimeConfig,
     budget: &Arc<crate::resources::ComputeBudget>, cancel: &CancellationToken,
 ) -> Result<(), JobError> {
-    finalize_directional_nonpass(pool,job,config,budget,cancel,Nonpass::Rejected).await
+    finalize_directional(pool,job,config,budget,cancel,DirectionalExit::Rejected).await
 }
 
-enum Nonpass { NoWinner, Rejected }
-
-async fn finalize_directional_nonpass(
+#[allow(dead_code)]
+pub(crate) async fn finalize_directional_accepted(
     pool: &PgPool, job: &ChainJob, config: &ContinuousRuntimeConfig,
-    budget: &Arc<crate::resources::ComputeBudget>, cancel: &CancellationToken, expected: Nonpass,
+    budget: &Arc<crate::resources::ComputeBudget>, cancel: &CancellationToken,
+) -> Result<(), JobError> {
+    finalize_directional(pool,job,config,budget,cancel,DirectionalExit::Accepted).await
+}
+
+enum DirectionalExit { NoWinner, Rejected, Accepted }
+
+async fn finalize_directional(
+    pool: &PgPool, job: &ChainJob, config: &ContinuousRuntimeConfig,
+    budget: &Arc<crate::resources::ComputeBudget>, cancel: &CancellationToken, expected: DirectionalExit,
 ) -> Result<(), JobError> {
     if cancel.is_cancelled() { return Err(interrupted()); }
     let (spec, context) = super::directional_study_request(job, &config.optimizer)
@@ -207,18 +215,20 @@ async fn finalize_directional_nonpass(
         .ok_or_else(|| JobError::new("resource_limit", "Directional finalization exceeds available budget"));
     {
         let _grant = reserve()?;
-        if let Some((value,saved)) = persistence.call("completed", || recovery::completed_directional_nonpass(pool,job)).await? {
+        let accepted = matches!(expected, DirectionalExit::Accepted);
+        if let Some((value,saved)) = persistence.call("completed", || recovery::completed_directional(pool,job,accepted)).await? {
             let result = decode_directional_result(value.clone(), &spec)?;
             if json!(result) != value { return Err(invalid_gate()); }
             match expected {
-                Nonpass::NoWinner if saved == json!({"best":null,"reason":"no_winner"}) => validate_no_winner(&result,&spec)?,
-                Nonpass::Rejected => {
+                DirectionalExit::NoWinner if saved == json!({"best":null,"reason":"no_winner"}) => validate_no_winner(&result,&spec)?,
+                DirectionalExit::Rejected | DirectionalExit::Accepted => {
                     let best = result.best.ok_or_else(invalid_gate)?;
                     let analysis = serde_json::from_value(saved["analytics"].clone()).map_err(|_|invalid_gate())?;
                     let selected: core::RobustCell = serde_json::from_value(saved["selectedCell"].clone()).map_err(|_|invalid_gate())?;
                     if saved["meanExpectancy"].as_f64() != Some(selected.mean_r) { return Err(invalid_gate()); }
-                    core::recommend_directional(&spec,context,&best,&analysis,selected,false,
+                    let recommendation = core::recommend_directional(&spec,context,&best,&analysis,selected,accepted,
                         job.config["minMeanExpectancy"].as_f64().ok_or_else(invalid_gate)?).map_err(|_|invalid_gate())?;
+                    if saved["recommendation"] != json!(recommendation) { return Err(invalid_gate()); }
                 }
                 _ => return Err(invalid_gate()),
             }
@@ -227,14 +237,16 @@ async fn finalize_directional_nonpass(
     }
     let gate = directional_outcome(pool,job,config,budget,cancel).await?;
     match expected {
-        Nonpass::NoWinner if gate.accepted || gate.mean.is_some() || gate.selected.is_some() || gate.result != json!({"best":null,"reason":"no_winner"}) =>
+        DirectionalExit::NoWinner if gate.accepted || gate.mean.is_some() || gate.selected.is_some() || gate.result != json!({"best":null,"reason":"no_winner"}) =>
             return Err(JobError::new("directional_winner_present", "Only a confirmed no-winner search can be finalized")),
-        Nonpass::Rejected if gate.accepted || gate.mean.is_none() || gate.selected.is_none() || !gate.result["best"].is_object() =>
+        DirectionalExit::Rejected if gate.accepted || gate.mean.is_none() || gate.selected.is_none() || !gate.result["best"].is_object() =>
             return Err(JobError::new("directional_not_rejected", "Expected a quality-rejected winner")),
+        DirectionalExit::Accepted if !gate.accepted || !gate.result["recommendation"].is_object() =>
+            return Err(JobError::new("directional_not_accepted", "Expected an accepted winner")),
         _ => (),
     }
     let _grant = reserve()?;
-    if cancel.is_cancelled() || !persistence.call("finalize", || db::finalize(pool,job,&gate.result,false,gate.mean,gate.selected.as_ref())).await? {
+    if cancel.is_cancelled() || !persistence.call("finalize", || db::finalize(pool,job,&gate.result,gate.accepted,gate.mean,gate.selected.as_ref())).await? {
         return Err(interrupted());
     }
     Ok(())

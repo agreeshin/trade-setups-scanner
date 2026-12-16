@@ -291,31 +291,33 @@ pub(super) async fn directional_no_winner_in(tx: &mut Transaction<'_, Postgres>,
 }
 
 /// A completed generation no longer has a runtime identity or an active process head.
-pub async fn completed_directional_nonpass(pool: &PgPool, job: &ChainJob) -> Result<Option<(Value,Value)>, DbError> {
+pub async fn completed_directional(pool: &PgPool, job: &ChainJob, accepted: bool) -> Result<Option<(Value,Value)>, DbError> {
     let mut tx = pool.begin().await?;
     if !scheduler::owns(&mut tx, &job.lease).await? { return Err(DbError::Json("directional lease lost".into())); }
     let saved = sqlx::query_as::<_,(Value,Value)>(r#"select s.result,g.result from continuous_generations g
         join optimization_studies s on s.id=g.study_id and s.continuous_generation_id=g.id
         where g.id=$1 and g.owner_id=$2 and g.algorithm_id=$3 and g.config_revision=$4 and g.slot_id=$5
         and g.study_id=$6 and g.lease_token=$7 and g.spec=$8 and g.observation_cutoff=$9
-        and g.execution_started_at=$10 and g.research_deadline=$11 and g.status='completed' and g.accepted=false
+        and g.execution_started_at=$10 and g.research_deadline=$11 and g.status='completed' and g.accepted=$12
         and s.status='completed' and s.origin='continuous' and s.owner_id=g.owner_id and s.progress=s.result->'progress'
-        and not exists(select 1 from adaptive_profile_handoffs where generation_id=g.id)
+        and case when g.accepted then exists(select 1 from adaptive_profile_handoffs h
+            where h.generation_id=g.id and h.owner_id=g.owner_id and h.slot_id=g.slot_id and h.version=1)
+            else not exists(select 1 from adaptive_profile_handoffs where generation_id=g.id) end
         and (jsonb_typeof(g.result->'best')='object' or (g.result='{"best":null,"reason":"no_winner"}'::jsonb
         and g.replay_batch_id is null and g.replay_manifest is null and g.expectancy_artifact_id is null
         and not exists(select 1 from replay_batches where continuous_generation_id=g.id)
         and not exists(select 1 from replay_runs where continuous_generation_id=g.id)))"#)
         .bind(job.generation_id).bind(&job.lease.owner_id).bind(&job.algorithm_id).bind(job.config_revision)
         .bind(job.slot_id).bind(job.study_id).bind(job.lease.token).bind(&job.spec).bind(job.observation_cutoff)
-        .bind(job.execution_started_at).bind(job.research_deadline).fetch_optional(&mut *tx).await?;
+        .bind(job.execution_started_at).bind(job.research_deadline).bind(accepted).fetch_optional(&mut *tx).await?;
     if let Some((_, result)) = &saved && result["best"].is_object() {
-        verify_rejected_original(&mut tx, job, result).await?;
+        verify_directional_original(&mut tx, job, result, accepted).await?;
     }
     tx.commit().await?;
     Ok(saved)
 }
 
-pub(super) async fn verify_rejected_original(tx: &mut Transaction<'_,Postgres>, job: &ChainJob, result: &Value) -> Result<(),DbError> {
+pub(super) async fn verify_directional_original(tx: &mut Transaction<'_,Postgres>, job: &ChainJob, result: &Value, accepted: bool) -> Result<(),DbError> {
     let (artifact,hash,key,identity) = sqlx::query_as::<_,(i64,String,String,Value)>(r#"select e.id,o.payload_sha256,e.artifact_key,e.identity
         from continuous_generations g join optimization_studies s on s.id=g.study_id and s.owner_id=g.owner_id
         join replay_batches b on b.id=g.replay_batch_id and b.continuous_generation_id=g.id and b.owner_id=g.owner_id
@@ -323,14 +325,14 @@ pub(super) async fn verify_rejected_original(tx: &mut Transaction<'_,Postgres>, 
         join study_original_outcomes o on o.artifact_id=e.id
         where g.id=$1 and g.owner_id=$2 and s.id=$3 and g.slot_id=$4 and g.algorithm_id=$5
         and e.owner_id=g.owner_id and e.source_generation_id=g.id and e.source_study_id=s.id and e.source_slot_id=g.slot_id
-        and s.result->'best'=$6::jsonb->'best' and $6->'recommendation'='null'::jsonb
+        and s.result->'best'=$6::jsonb->'best' and jsonb_typeof($6->'recommendation')=case when $7 then 'object' else 'null' end
         and $6->>'setupSetId'='batch-'||b.id and g.replay_manifest is not null
         and (g.status='completed' or exists(select 1 from continuous_runtime_artifacts a where a.generation_id=g.id
-            and a.gate_expectancy_required and a.gate_accepted=false and a.gate_selected=$6->'selectedCell'
+            and a.gate_expectancy_required and a.gate_accepted=$7 and a.gate_selected=$6->'selectedCell'
             and a.gate_result->'analysis'=$6->'analytics' and a.gate_mean=($6->>'meanExpectancy')::float8))
         for share of g,s,b,e,o"#)
         .bind(job.generation_id).bind(&job.lease.owner_id).bind(job.study_id).bind(job.slot_id).bind(&job.algorithm_id)
-        .bind(result).fetch_optional(&mut **tx).await?.ok_or_else(||DbError::Json("directional_original_missing".into()))?;
+        .bind(result).bind(accepted).fetch_optional(&mut **tx).await?.ok_or_else(||DbError::Json("directional_original_missing".into()))?;
     let source: crate::expectancy::ArtifactIdentity = serde_json::from_value(identity).map_err(crate::json_error)?;
     if crate::expectancy::artifact_key(&source)? != key || source.owner_id != job.lease.owner_id
         || source.generation_id != job.generation_id || source.study_id != job.study_id || source.slot_id != job.slot_id

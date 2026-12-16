@@ -691,8 +691,8 @@ async fn finalize_inner(
     sqlx::query("select owner_id from continuous_processes where owner_id=$1 and algorithm_id=$2 for update")
         .bind(&job.lease.owner_id).bind(&job.algorithm_id).execute(&mut *tx).await?;
     let directional = matches!(job.algorithm_id.as_str(), "triangles_bullish" | "triangles_bearish");
-    if directional && reason == "quality_gate_nonpass" {
-        super::recovery::verify_rejected_original(&mut tx,job,result).await?;
+    if directional && reason != "no_winner" {
+        super::recovery::verify_directional_original(&mut tx,job,result,accepted).await?;
     }
     if reason == "no_winner" && directional
         && (result != &json!({"best":null,"reason":"no_winner"}) || mean.is_some() || selected.is_some()
@@ -715,8 +715,11 @@ async fn finalize_inner(
     sqlx::query("update continuous_generations set status='completed',phase='completed',result=$2,accepted=$3,error=null,updated_at=now() where id=$1")
         .bind(job.generation_id).bind(result).bind(accepted).execute(&mut *tx).await?;
     if accepted {
-        sqlx::query("insert into adaptive_profile_handoffs(generation_id,owner_id,slot_id) values($1,$2,$3) on conflict do nothing")
+        let inserted = sqlx::query("insert into adaptive_profile_handoffs(generation_id,owner_id,slot_id) values($1,$2,$3) on conflict do nothing")
             .bind(job.generation_id).bind(&job.lease.owner_id).bind(job.slot_id).execute(&mut *tx).await?;
+        if directional && inserted.rows_affected() != 1 {
+            return Err(DbError::Json("directional_handoff_conflict".into()));
+        }
     }
     // Deferred research configuration applies before the next generation is
     // queued: the slot rotation below then runs over the new thresholds.
