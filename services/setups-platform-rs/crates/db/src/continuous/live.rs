@@ -1216,6 +1216,78 @@ pub async fn rollback_triangle_advance(pool: &PgPool, fence: &WarmupLease, profi
     Ok(saved)
 }
 
+fn triangle_recommendation(p: &ActiveAdaptiveSlot, old: &ActiveTriangleCheckpoint, next: i64,
+    signal: &setups_detector::triangles::TriangleSetup) -> Result<Value,DbError> {
+    let r: setups_domain::AdaptiveRecommendationSnapshot = serde_json::from_value(p.result["recommendation"].clone())
+        .map_err(crate::json_error)?;
+    let origin = &r.provenance;
+    let cell = &p.selected_cell;
+    let analytics = &p.analytics;
+    let close = signal.close_time_unix;
+    if p.generation_id != old.generation_id || p.algorithm_id != old.algorithm_id || old.winner != p.params
+        || p.params != p.result["best"]["params"] || analytics != &p.result["best"]["analytics"]
+        || cell != &p.result["selectedCell"] || p.result["meanExpectancy"].as_f64() != Some(r.mean_r)
+        || p.mean_expectancy != r.mean_r || origin.algorithm_id != p.algorithm_id
+        || p.spec["algorithmVersion"] != origin.algorithm_version || p.spec["seed"] != origin.seed
+        || p.spec["fromUnix"] != origin.from_unix || p.spec["toUnix"] != origin.to_unix
+        || origin.from_unix >= origin.to_unix || origin.snapshot_hash.is_empty() || origin.optimizer_version.is_empty()
+        || origin.captured_at.is_empty() || origin.observation_cutoff > close
+        || json!(r.direction) != p.direction || signal.direction != r.direction
+        || json!(signal.signal_mode) != p.params["signalMode"]
+        || signal.open_time_unix < old.cursor || signal.open_time_unix.checked_add(60) != Some(close)
+        || close % 60 != 0 || close < old.emit_from || close > next
+        || setups_detector::triangles::signal_at_close(signal.signal_mode,close,signal.close_price,&signal.figure).as_ref() != Some(signal)
+        || cell["tpPct"].as_f64()!=Some(r.tp_pct) || cell["slPct"].as_f64()!=Some(r.sl_pct)
+        || cell["rawR"].as_f64()!=Some(r.raw_r) || cell["robustScore"].as_f64()!=Some(r.robust_score)
+        || !(0.0 < r.tp_pct && r.tp_pct <= 100.0 && 0.0 < r.sl_pct && r.sl_pct <= 100.0)
+        || analytics["timeShiftMinutes"] != r.time_shift_minutes || !(0..=43200).contains(&r.time_shift_minutes)
+        || analytics["priceChangePct"].as_f64()!=r.price_change_pct || r.price_change_pct.is_some_and(|x| !(-100.0..=1000.0).contains(&x))
+        || analytics["clusterEnabled"] != r.cluster_enabled || r.cluster_enabled || r.cluster_gap_minutes.is_some()
+        || r.search_forecast.is_some() || r.forecast.is_some() || !p.spec["forecast"].is_null() {
+        return Err(DbError::Json("inconsistent or unsupported triangle recommendation".into()));
+    }
+    let entry = close.checked_add(r.time_shift_minutes*60).ok_or_else(|| DbError::Json("triangle entry overflow".into()))?;
+    let mut value = serde_json::to_value(r).map_err(crate::json_error)?;
+    value["params"] = p.params.clone();
+    value["ownerId"] = json!(p.owner_id);
+    value["slotId"] = json!(p.slot_id);
+    value["generationId"] = json!(p.generation_id);
+    value["studyId"] = json!(p.study_id);
+    value["externalName"] = json!(p.external_name);
+    value["rawSignalAt"] = json!(close);
+    value["recommendedEntryAt"] = json!(entry);
+    Ok(value)
+}
+
+/// Single guarded signal. The caller owns the transaction and must roll it back on error.
+#[allow(dead_code)]
+async fn publish_triangle_in(tx: &mut Transaction<'_,Postgres>, profile: &ActiveAdaptiveSlot,
+    old: &ActiveTriangleCheckpoint, next: i64, bytes: &[u8], signal: &setups_detector::triangles::TriangleSetup)
+    -> Result<bool,DbError> {
+    let recommendation = triangle_recommendation(profile,old,next,signal)?;
+    let (category,symbol) = old.source.instrument.split_once(':').ok_or_else(|| DbError::Json("triangle instrument".into()))?;
+    if !advance_triangle_in(tx,profile,old,next,bytes).await? { return Ok(false); }
+    let close = signal.close_time_unix;
+    let expiry = super::outbox::notification_expiry(tx,close).await?;
+    let payload = json!({"instrument":{"exchange":old.source.venue,"category":category,"symbol":symbol},
+        "raw":signal,"recommendation":recommendation,"externalName":profile.external_name,
+        "chartPresentation":super::outbox::OBSERVED_CHART_PRESENTATION});
+    let id: i32 = sqlx::query_scalar("insert into live_setups(exchange_code,category,symbol,algorithm_id,
+        algorithm_version,params,open_time,close_time,close_price,details,adaptive_slot_id,adaptive_generation_id,
+        recommendation,external_name) select $1,$2,$3,g.algorithm_id,g.spec->>'algorithmVersion',$4,to_timestamp($5),
+        to_timestamp($6),$7,$8,g.slot_id,g.id,$9,$10 from continuous_generations g where g.id=$11
+        and g.observation_cutoff=$12 and to_timestamp($13)<=clock_timestamp() returning id")
+        .bind(&old.source.venue).bind(category).bind(symbol).bind(&old.winner)
+        .bind(signal.open_time_unix as f64).bind(close as f64).bind(signal.close_price.to_string())
+        .bind(json!(signal)).bind(&recommendation).bind(&profile.external_name).bind(old.generation_id)
+        .bind(recommendation["provenance"]["observationCutoff"].as_i64()).bind(next as f64).fetch_one(&mut **tx).await?;
+    sqlx::query("insert into adaptive_notification_outbox(setup_id,owner_id,algorithm_id,slot_id,
+        generation_id,config_revision,raw_close_unix,expires_at,payload) values($1,$2,$3,$4,$5,$6,$7,to_timestamp($8),$9)")
+        .bind(id).bind(&profile.owner_id).bind(&profile.algorithm_id).bind(profile.slot_id).bind(old.generation_id)
+        .bind(old.control_revision).bind(close).bind(expiry as f64).bind(&payload).execute(&mut **tx).await?;
+    Ok(true)
+}
+
 #[cfg(feature = "replay-test-support")]
 pub async fn rollback_triangle_publication(pool: &PgPool, fence: &WarmupLease, profile: &ActiveAdaptiveSlot,
     anchor: &ActiveTriangleCheckpoint, old: &ActiveTriangleCheckpoint, next: i64, bytes: &[u8],
@@ -1237,8 +1309,14 @@ pub async fn rollback_triangle_publication(pool: &PgPool, fence: &WarmupLease, p
     assert!(signal.open_time_unix >= old.cursor && signal.close_time_unix >= old.emit_from
         && signal.close_time_unix <= next && signal.open_time_unix + 60 == signal.close_time_unix);
     let raw = json!(signal);
-    let recommendation = json!({"direction":profile.direction,"selectedCell":profile.selected_cell,
-        "meanExpectancy":profile.mean_expectancy});
+    let recommendation = triangle_recommendation(profile,old,next,signal)?;
+    let close = signal.close_time_unix;
+    let expired = close == 4440;
+    assert_eq!(recommendation["rawSignalAt"],close);
+    assert_eq!(recommendation["recommendedEntryAt"],close+180);
+    assert_eq!(recommendation["params"],old.winner);
+    assert_eq!(recommendation["priceChangePct"],0.25);
+    assert_eq!(recommendation["provenance"],profile.result["recommendation"]["provenance"]);
     let payload = json!({"instrument":{"exchange":old.source.venue,"category":category,"symbol":symbol},
         "raw":raw,"recommendation":recommendation,"externalName":profile.external_name,
         "chartPresentation":super::outbox::OBSERVED_CHART_PRESENTATION});
@@ -1247,59 +1325,55 @@ pub async fn rollback_triangle_publication(pool: &PgPool, fence: &WarmupLease, p
     assert!(advance_triangle_in(&mut tx,profile,anchor,old.cursor,&old.body).await?);
     let baseline = counts(&mut tx,profile.slot_id).await?;
     assert_eq!((baseline.0,baseline.1),(0,0));
+    let mut wrong = signal.clone();
+    wrong.direction = if signal.direction == RecommendationDirection::Long { RecommendationDirection::Short } else { RecommendationDirection::Long };
+    assert!(matches!(publish_triangle_in(&mut tx,profile,old,next,bytes,&wrong).await,Err(DbError::Json(_))));
+    let mut wrong = profile.clone();
+    wrong.result["recommendation"]["tpPct"] = json!(99);
+    assert!(matches!(publish_triangle_in(&mut tx,&wrong,old,next,bytes,signal).await,Err(DbError::Json(_))));
     for (inject,stale) in [(true,false),(false,false),(false,true)] {
+        if expired && inject { continue; } // The trigger suppresses expired rows before CHECK.
         let mut attempt = tx.begin().await?;
         if inject {
             // Rolled back with this savepoint. CHECK runs after the real BEFORE INSERT budget trigger.
             sqlx::query("alter table adaptive_notification_outbox add constraint triangle_fixture_failure
-                check (raw_close_unix <> 4440) not valid").execute(&mut *attempt).await?;
+                check (false) not valid").execute(&mut *attempt).await?;
         }
-        if !advance_triangle_in(&mut attempt,profile,old,next,bytes).await? {
-            assert!(stale);
-            attempt.rollback().await?;
-            continue;
-        }
-        assert!(!stale);
-        let id: i32 = sqlx::query_scalar("insert into live_setups(exchange_code,category,symbol,algorithm_id,
-            algorithm_version,params,open_time,close_time,close_price,details,adaptive_slot_id,adaptive_generation_id,
-            recommendation,external_name) values($1,$2,$3,$4,$5,$6,to_timestamp($7),to_timestamp($8),$9,$10,$11,$12,$13,$14)
-            returning id")
-            .bind(&old.source.venue).bind(category).bind(symbol).bind(&profile.algorithm_id)
-            .bind(profile.spec["algorithmVersion"].as_str().unwrap()).bind(&old.winner)
-            .bind(signal.open_time_unix as f64).bind(signal.close_time_unix as f64).bind(signal.close_price.to_string())
-            .bind(&raw).bind(profile.slot_id).bind(old.generation_id).bind(&recommendation).bind(&profile.external_name)
-            .fetch_one(&mut *attempt).await?;
-        // Synthetic epoch candles would expire immediately under the production raw-close TTL.
-        let queued = sqlx::query("insert into adaptive_notification_outbox(setup_id,owner_id,algorithm_id,slot_id,
-            generation_id,config_revision,raw_close_unix,expires_at,payload)
-            values($1,$2,$3,$4,$5,$6,$7,clock_timestamp()+interval '60 seconds',$8)")
-            .bind(id).bind(&profile.owner_id).bind(&profile.algorithm_id).bind(profile.slot_id).bind(old.generation_id)
-            .bind(old.control_revision).bind(signal.close_time_unix).bind(&payload).execute(&mut *attempt).await;
+        let queued = publish_triangle_in(&mut attempt,profile,old,next,bytes,signal).await;
         if inject {
-            let err = queued.unwrap_err();
+            let DbError::Sqlx(err) = queued.unwrap_err() else { panic!("expected outbox constraint") };
             assert_eq!(err.as_database_error().and_then(|e| e.constraint()),Some("triangle_fixture_failure"),"{err}");
             attempt.rollback().await?;
             assert_eq!(counts(&mut tx,profile.slot_id).await?,baseline);
             assert_eq!(read_active_triangle(&mut tx,profile,old.instrument_id).await?.as_ref(),Some(old));
         } else {
-            assert_eq!(queued?.rows_affected(),1);
+            assert_eq!(queued?,!stale);
             attempt.commit().await?; // RELEASE SAVEPOINT only
         }
     }
     let saved = read_active_triangle(&mut tx,profile,old.instrument_id).await?.unwrap();
     assert_eq!(saved.body,bytes);
     assert_eq!((saved.cursor,saved.watermark,saved.emit_from),(next,old.watermark,old.emit_from));
+    if expired {
+        assert!(sqlx::query_scalar::<_,bool>("select notification_delivery_status='expired' and details=$2 and recommendation=$3
+            and close_time=to_timestamp(4440) and open_time=to_timestamp(4380) and adaptive_generation_id=$4
+            from live_setups where adaptive_slot_id=$1").bind(profile.slot_id).bind(&raw).bind(&recommendation)
+            .bind(old.generation_id).fetch_one(&mut *tx).await?);
+        assert_eq!(counts(&mut tx,profile.slot_id).await?,(1,0,baseline.2,baseline.3));
+    } else {
     let size: i32 = sqlx::query_scalar("select octet_length(o.payload::text) from live_setups l
         join adaptive_notification_outbox o on o.setup_id=l.id and o.slot_id=l.adaptive_slot_id
             and o.generation_id=l.adaptive_generation_id and o.algorithm_id=l.algorithm_id
         where o.slot_id=$1 and o.generation_id=$2 and o.owner_id=$3 and o.algorithm_id=$4 and o.config_revision=$5
-            and o.raw_close_unix=4440 and o.payload=$6 and o.attempts=0 and l.notification_delivery_status='pending'
-            and l.open_time=to_timestamp(4380) and l.close_time=to_timestamp(4440) and l.details=$7 and l.params=$8
+            and o.raw_close_unix=$14 and o.payload=$6 and o.attempts=0 and l.notification_delivery_status='pending'
+            and o.expires_at=l.close_time+interval '600 seconds' and o.payload->'recommendation'=l.recommendation
+            and l.open_time=to_timestamp(o.raw_close_unix-60) and l.close_time=to_timestamp(o.raw_close_unix) and l.details=$7 and l.params=$8
             and l.recommendation=$9 and l.exchange_code=$10 and l.category=$11 and l.symbol=$12 and l.close_price=$13")
         .bind(profile.slot_id).bind(old.generation_id).bind(&profile.owner_id).bind(&profile.algorithm_id)
         .bind(old.control_revision).bind(&payload).bind(&raw).bind(&old.winner).bind(&recommendation)
-        .bind(&old.source.venue).bind(category).bind(symbol).bind(signal.close_price.to_string()).fetch_one(&mut *tx).await?;
+        .bind(&old.source.venue).bind(category).bind(symbol).bind(signal.close_price.to_string()).bind(close).fetch_one(&mut *tx).await?;
     assert_eq!(counts(&mut tx,profile.slot_id).await?,(1,1,baseline.2+1,baseline.3+i64::from(size)));
+    }
     tx.rollback().await?;
     assert_eq!(counts(&mut *pool.acquire().await?,profile.slot_id).await?,baseline);
     Ok(saved)

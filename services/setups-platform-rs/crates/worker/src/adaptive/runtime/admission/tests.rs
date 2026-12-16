@@ -227,6 +227,11 @@ async fn check_directional_prefix<const B: bool>(pool: &PgPool, candidate: &live
     assert_ne!(p.params, p.spec["algorithmParams"]);
     let params: DirectionalTrianglesParams<B> = serde_json::from_value(p.params.clone()).unwrap();
     let init = &lease.initialization;
+    let anchor = init.anchor_close_unix;
+    let shift = anchor - 3600;
+    let advanced_at = shift + 3840;
+    let signal_open = shift + 4380;
+    let page_end = shift + 4560;
     let instrument = CatalogInstrument { id:if B {42} else {43}, exchange:"test".into(),
         category:"linear".into(), symbol:if B {"ABC"} else {"DEF"}.into(), status:"active".into() };
     let id = instrument.id;
@@ -243,7 +248,7 @@ async fn check_directional_prefix<const B: bool>(pool: &PgPool, candidate: &live
     let (tail_fault, invalid_tail) = tokio::sync::watch::channel(false);
     let app = Router::new().route("/v1/candles",get(move |Query(q):Query<std::collections::HashMap<String,i64>>| async move {
         assert_eq!(q["instrumentId"],id);
-        let range = match (q["fromUnix"],q["toUnix"],q["limit"]) {
+        let range = match (q["fromUnix"]-shift,q["toUnix"]-shift,q["limit"]) {
             (2880,3600,12) | (3840,4560,12) => 0..12,
             (3840,4380,9) => 0..9,
             (3600,3840,4) => 12..16, other => panic!("unexpected page {other:?}"),
@@ -261,11 +266,11 @@ async fn check_directional_prefix<const B: bool>(pool: &PgPool, candidate: &live
             let token = json!({"epoch":"fixture","revision":"1"});
             if !guard["previous"].is_null() {
                 assert_eq!(guard["previous"],token);
-                assert_eq!(guard["fromUnix"],2880);
+                assert_eq!(guard["fromUnix"],shift+2880);
             }
-            let reject = (changed && guard["toUnix"]==3600) || (tail_changed && guard["toUnix"]==3840);
+            let reject = (changed && guard["toUnix"]==anchor) || (tail_changed && guard["toUnix"]==advanced_at);
             Json(json!({"checkedAt":"fixture","instruments":[{"instrumentId":id,"status":"known",
-                "earliestStoredOpenTimeUnix":2880,"latestStoredOpenTimeUnix":4500,"candles":[],
+                "earliestStoredOpenTimeUnix":shift+2880,"latestStoredOpenTimeUnix":page_end-60,"candles":[],
                 "missingRanges":[{"fromUnix":body["fromUnix"],"toUnix":body["toUnix"]}],
                 "readGuard":{"status":if reject {"invalid"} else {"valid"},"token":token}}]}))
         }
@@ -275,7 +280,7 @@ async fn check_directional_prefix<const B: bool>(pool: &PgPool, candidate: &live
     let read = async {
         let end = init.anchor_close_unix;
         let source = VerifiedHistory::capture(&market,&instrument,end).await.unwrap().unwrap();
-        assert_eq!(source.canonical_start,2880);
+        assert_eq!(source.canonical_start,shift+2880);
         let from = source.canonical_start;
         let read_page = async || {
             let token = VerifiedHistory::verify_fixture(&market,&instrument,&source,None,from,end).await?;
@@ -354,7 +359,7 @@ async fn check_directional_prefix<const B: bool>(pool: &PgPool, candidate: &live
     assert_eq!(original,(source.clone(),init.anchor_close_unix,bytes));
     assert!(live::release_pending_warmup(pool,lease).await.unwrap());
     // Reuse stale metadata so only the durable initializer can preserve the first anchor.
-    let retry = live::claim_directional_fixture(pool,candidate,"retry",7200).await.unwrap().unwrap();
+    let retry = live::claim_directional_fixture(pool,candidate,"retry",shift+7200).await.unwrap().unwrap();
     assert_eq!(&retry.initialization,init);
     assert!(retry.token > lease.token);
     assert!(load(lease,id).await.is_none());
@@ -380,7 +385,7 @@ async fn check_directional_prefix<const B: bool>(pool: &PgPool, candidate: &live
             .bind(retry.slot_id).bind(retry.generation_id).fetch_one(pool).await.unwrap();
         assert_eq!(state,(status.to_owned(),frontier,json!(init),true));
     };
-    assert_eq!(retry.initialization.emit_from_close_unix,3660);
+    assert_eq!(retry.initialization.emit_from_close_unix,anchor+60);
     assert_pending("warming",None).await;
     let restore = async || {
         VerifiedHistory::verify_fixture(&market,&instrument,&saved,None,cursor,cursor).await?;
@@ -411,7 +416,7 @@ async fn check_directional_prefix<const B: bool>(pool: &PgPool, candidate: &live
             assert!(!report(lease).await.unwrap());
             assert_pending("warming",None).await;
             assert!(report(&retry).await.unwrap());
-            assert_pending("ready",Some(3600)).await;
+            assert_pending("ready",Some(anchor)).await;
             // Re-read after ready; the earlier restore is not a promotion proof.
             let prepare = async |holder: &live::WarmupLease, profile: &ActiveAdaptiveSlot| {
                 let (proof,at,bytes) = load(&retry,id).await.unwrap();
@@ -422,7 +427,7 @@ async fn check_directional_prefix<const B: bool>(pool: &PgPool, candidate: &live
                 let detector = TriangleDetector::from_directional_checkpoint(&bytes,&proof,&params,at).unwrap();
                 assert_eq!(detector.encode_checkpoint(&proof).unwrap(),body);
                 let next = detector.next_open_at();
-                assert_eq!(next+60,3660);
+                assert_eq!(next+60,anchor+60);
                 Ok::<_,crate::WorkerError>(live::rollback_first_triangle(pool,holder,profile,id,&proof,&bytes).await.unwrap())
             };
             fault.send(true).unwrap();
@@ -450,13 +455,13 @@ async fn check_directional_prefix<const B: bool>(pool: &PgPool, candidate: &live
             assert_eq!(sqlx::query("delete from adaptive_live_checkpoints where slot_id=$1 and instrument_key='test/linear/EXISTING'
                 and generation_id=$2 and state='{}'").bind(retry.slot_id).bind(retry.generation_id)
                 .execute(pool).await.unwrap().rows_affected(),1);
-            assert_pending("ready",Some(3600)).await;
+            assert_pending("ready",Some(anchor)).await;
             let mut active = prepare(&retry,p).await.unwrap().unwrap();
-            assert_pending("ready",Some(3600)).await;
+            assert_pending("ready",Some(anchor)).await;
             assert!(!sqlx::query_scalar::<_,bool>("select exists(select 1 from triangle_active_checkpoints where slot_id=$1)")
                 .bind(retry.slot_id).fetch_one(pool).await.unwrap());
             assert_eq!(load(&retry,id).await.unwrap(),original);
-            assert_eq!((active.cursor,active.emit_from),(3600,3660));
+            assert_eq!((active.cursor,active.emit_from),(anchor,anchor+60));
             assert_eq!(active.winner,p.params);
             drop(restored);
             fault.send(true).unwrap();
@@ -472,18 +477,18 @@ async fn check_directional_prefix<const B: bool>(pool: &PgPool, candidate: &live
             assert_eq!(detector.next_open_at(),cursor);
             drop(detector);
             tail_fault.send(true).unwrap();
-            let err = VerifiedHistory::prepare_active_page::<B>(&market,&instrument,&active,3841).await.unwrap_err();
+            let err = VerifiedHistory::prepare_active_page::<B>(&market,&instrument,&active,advanced_at+1).await.unwrap_err();
             assert!(err.to_string().contains("triangle history changed or unproven"));
             tail_fault.send(false).unwrap();
-            let (next,bytes) = VerifiedHistory::prepare_active_page::<B>(&market,&instrument,&active,3841).await.unwrap();
-            assert_eq!(next,3840);
+            let (next,bytes) = VerifiedHistory::prepare_active_page::<B>(&market,&instrument,&active,advanced_at+1).await.unwrap();
+            assert_eq!(next,advanced_at);
             for (i,&row) in rows[prefix.len()..].iter().enumerate() {
                 assert!(reference.step(cursor+i as i64*60,Some(row)).unwrap().is_empty());
             }
             assert_eq!(bytes,reference.encode_checkpoint(&source).unwrap());
             let advanced = live::rollback_triangle_advance(pool,&retry,p,&active,next,&bytes).await.unwrap();
-            assert_eq!((advanced.cursor,advanced.watermark,advanced.emit_from),(3840,3600,3660));
-            assert_pending("ready",Some(3600)).await;
+            assert_eq!((advanced.cursor,advanced.watermark,advanced.emit_from),(advanced_at,anchor,anchor+60));
+            assert_pending("ready",Some(anchor)).await;
             assert_eq!(load(&retry,id).await.unwrap(),original);
             tail_fault.send(true).unwrap();
             assert!(VerifiedHistory::restore_active_triangle::<B>(&market,&instrument,&advanced).await.is_err());
@@ -494,31 +499,31 @@ async fn check_directional_prefix<const B: bool>(pool: &PgPool, candidate: &live
 
             // Repeat the five pivots at new timestamps without resetting the reference stream.
             let replay = |detector: &mut TriangleDetector| rows[..12].iter().enumerate()
-                .flat_map(|(i,&row)| detector.step(3840+i as i64*60,Some(row)).unwrap()).collect::<Vec<_>>();
+                .flat_map(|(i,&row)| detector.step(advanced_at+i as i64*60,Some(row)).unwrap()).collect::<Vec<_>>();
             let expected = replay(&mut reference);
             assert_eq!(expected.len(),1,"{expected:?}");
             assert_eq!(expected[0].direction,if B {RecommendationDirection::Long} else {RecommendationDirection::Short});
-            assert_eq!((expected[0].open_time_unix,expected[0].close_time_unix),(4380,4440));
-            let (before_signal,_) = VerifiedHistory::prepare_active_page::<B>(&market,&instrument,&advanced,4380).await.unwrap();
-            assert_eq!(before_signal,4380);
+            assert_eq!((expected[0].open_time_unix,expected[0].close_time_unix),(signal_open,shift+4440));
+            let (before_signal,_) = VerifiedHistory::prepare_active_page::<B>(&market,&instrument,&advanced,signal_open).await.unwrap();
+            assert_eq!(before_signal,signal_open);
             for _ in 0..2 {
-                let err = VerifiedHistory::prepare_active_page::<B>(&market,&instrument,&advanced,4560).await.unwrap_err();
+                let err = VerifiedHistory::prepare_active_page::<B>(&market,&instrument,&advanced,page_end).await.unwrap_err();
                 assert!(err.to_string().contains("active triangle page requires atomic publication"),"{err}");
-                assert_eq!((advanced.cursor,advanced.watermark,advanced.emit_from),(3840,3600,3660));
+                assert_eq!((advanced.cursor,advanced.watermark,advanced.emit_from),(advanced_at,anchor,anchor+60));
                 assert_eq!(advanced.body,bytes);
                 let mut again = VerifiedHistory::restore_active_triangle::<B>(&market,&instrument,&advanced).await.unwrap();
-                assert_eq!(again.next_open_at(),3840);
+                assert_eq!(again.next_open_at(),advanced_at);
                 assert_eq!(replay(&mut again),expected);
             }
-            let (end,body,signal) = VerifiedHistory::prepare_publication_fixture::<B>(&market,&instrument,&advanced,4560)
+            let (end,body,signal) = VerifiedHistory::prepare_publication_fixture::<B>(&market,&instrument,&advanced,page_end)
                 .await.unwrap();
             assert_eq!(signal,expected[0]);
-            assert_eq!(end,4560);
+            assert_eq!(end,page_end);
             assert_eq!(body,reference.encode_checkpoint(&source).unwrap());
             let saved = live::rollback_triangle_publication(pool,&retry,p,&active,&advanced,end,&body,&signal).await.unwrap();
             let resumed = VerifiedHistory::restore_active_triangle::<B>(&market,&instrument,&saved).await.unwrap();
             assert_eq!(resumed.encode_checkpoint(&source).unwrap(),body);
-            assert_pending("ready",Some(3600)).await;
+            assert_pending("ready",Some(anchor)).await;
             assert_eq!(load(&retry,id).await.unwrap(),original);
         } => result,
         result = &mut server => panic!("loopback stopped: {result:?}"),
@@ -530,12 +535,24 @@ async fn check_directional_prefix<const B: bool>(pool: &PgPool, candidate: &live
 #[tokio::test]
 #[ignore = "requires isolated TEST_DATABASE_URL ending _test with CREATEDB"]
 async fn directional_claim_shared_lane_pg() {
+    directional_lane(false).await;
+    directional_lane(true).await;
+}
+
+#[cfg(feature = "replay-test-support")]
+async fn directional_lane(fresh: bool) {
     use futures::FutureExt;
     use setups_domain::triangles::DirectionalTrianglesParams;
     use sqlx::Connection;
     let (mut admin, name, pool) = claim_database().await;
     let result = std::panic::AssertUnwindSafe(async {
         migrate_claim_database(&pool).await;
+        setups_db::settings_set(&pool,"notifications",&json!({"maxAgeSeconds":600})).await.unwrap();
+        let shift = if fresh {
+            sqlx::query_scalar::<_,i64>("select floor(extract(epoch from clock_timestamp())/120)::bigint*120-4560")
+                .fetch_one(&pool).await.unwrap()
+        } else { 0 };
+        let anchor = shift+3600;
         let owner = continuous::ADMIN_OWNER;
         let mut expected = Vec::new();
         for (identity, direction, params) in [
@@ -548,10 +565,17 @@ async fn directional_claim_shared_lane_pg() {
             let slot:i64 = sqlx::query_scalar("select id from continuous_slots where owner_id=$1 and algorithm_id=$2")
                 .bind(owner).bind(id).fetch_one(&pool).await.unwrap();
             let spec = json!({"algorithmId":id,"algorithmVersion":identity.version,"direction":direction,"algorithmParams":params,
+                "fromUnix":0,"toUnix":120,"seed":7,
                 "instruments":[{"exchange":"test","category":"linear","symbol":if direction=="long" {"ABC"} else {"DEF"}}]});
             let params = json!({"signalMode":"recognition","timeframes":["2m","1m"],"atrPeriod":2,
                 "leftBars":1,"rightBars":1,"minHeightAtr":1,"minWaveAtr":0.2,"breakoutAtr":0,"minCompressionPct":20});
-            let outcome = json!({"best":{"params":params,"analytics":{"clusterEnabled":false}},"selectedCell":{"tpPct":2,"slPct":1},"meanExpectancy":0.5});
+            let outcome = json!({"best":{"params":params,"analytics":{"clusterEnabled":false,"timeShiftMinutes":3,"priceChangePct":0.25}},
+                "selectedCell":{"tpPct":2,"slPct":1,"rawR":0.75,"meanR":0.5,"robustScore":0.4},"meanExpectancy":0.5,
+                "recommendation":{"direction":direction,"tpPct":2,"slPct":1,"rawR":0.75,"meanR":0.5,"robustScore":0.4,
+                    "timeShiftMinutes":3,"priceChangePct":0.25,"clusterEnabled":false,"clusterGapMinutes":null,
+                    "provenance":{"algorithmId":id,"algorithmVersion":identity.version,"optimizerVersion":"fixture-v1",
+                        "seed":7,"snapshotHash":"fixture-input","capturedAt":"1970-01-01T00:03:00Z",
+                        "fromUnix":0,"toUnix":120,"observationCutoff":180}}});
             let study:i64 = sqlx::query_scalar("insert into optimization_studies(owner_id,algorithm_id,status,spec,progress,origin) values($1,$2,'completed',$3,'{}','continuous') returning id")
                 .bind(owner).bind(id).bind(&spec).fetch_one(&pool).await.unwrap();
             let generation:i64 = sqlx::query_scalar("insert into continuous_generations(owner_id,algorithm_id,slot_id,study_id,config_revision,lease_token,status,phase,spec,result,accepted,execution_started_at,observation_cutoff) values($1,$2,$3,$4,1,1,'completed','completed',$5,$6,true,now(),180) returning id")
@@ -564,7 +588,7 @@ async fn directional_claim_shared_lane_pg() {
         let roster = pending_candidates(live::pending_adaptive_slots(&pool,owner).await.unwrap(),vec![]).unwrap();
         assert_eq!(roster.len(),2);
         let candidates = [roster[0].claim_metadata(),roster[1].claim_metadata()];
-        let init = live::LiveInitialization { version:1, anchor_close_unix:3600, detector_from_open_unix:0, emit_from_close_unix:3660 };
+        let init = live::LiveInitialization { version:1, anchor_close_unix:anchor, detector_from_open_unix:0, emit_from_close_unix:anchor+60 };
         for (candidate,(slot,generation,study,id,direction,spec)) in candidates.iter().zip(expected) {
             let p = &candidate.profile;
             assert_eq!((p.slot_id,p.generation_id,p.study_id),(slot,generation,study));
@@ -595,7 +619,7 @@ async fn directional_claim_shared_lane_pg() {
         for i in 0..2 {
             let p = &candidates[i].profile;
             let peer = &candidates[1-i];
-            let lease = live::claim_directional_fixture(&pool,&candidates[i],"holder",3600).await.unwrap().unwrap();
+            let lease = live::claim_directional_fixture(&pool,&candidates[i],"holder",anchor).await.unwrap().unwrap();
             assert_eq!((lease.slot_id,lease.generation_id,lease.config_revision),(p.slot_id,p.generation_id,p.config_revision));
             assert_eq!(lease.algorithm_id,p.algorithm_id);
             assert_eq!(lease.initialization,init);
@@ -603,7 +627,7 @@ async fn directional_claim_shared_lane_pg() {
             let before = snapshot(&pool,peer.profile.generation_id).await;
             assert_eq!(before["attempt"],0);
             assert_eq!(before["generation"],p.generation_id);
-            assert!(live::claim_directional_fixture(&pool,peer,"contender",3600).await.unwrap().is_none());
+            assert!(live::claim_directional_fixture(&pool,peer,"contender",anchor).await.unwrap().is_none());
             assert_eq!(snapshot(&pool,peer.profile.generation_id).await,before);
             let retry = match p.direction.as_str() {
                 "long" => check_directional_prefix::<true>(&pool,&candidates[i],&lease).await,
