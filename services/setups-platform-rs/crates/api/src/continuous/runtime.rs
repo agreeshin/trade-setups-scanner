@@ -50,10 +50,12 @@ pub(crate) async fn acquire_directional_snapshot(
 /// Internal only. Freeze the remaining wall budget before admission and blocking dispatch.
 #[allow(dead_code)]
 pub(crate) async fn search_directional_snapshot(
-    job: &ChainJob, input: Arc<DirectionalSnapshot>, config: &ContinuousRuntimeConfig,
+    pool: &PgPool, job: &ChainJob, input: Arc<DirectionalSnapshot>, config: &ContinuousRuntimeConfig,
     budget: &Arc<crate::resources::ComputeBudget>, cancel: &CancellationToken,
+    shutdown: &CancellationToken,
     #[cfg(test)] now: chrono::DateTime<chrono::Utc>,
-) -> Result<core::StudyOutcome, JobError> {
+    #[cfg(test)] suspend_after: Option<usize>,
+) -> Result<core::ContinuousSearchExit, JobError> {
     use snapshot::exact::ExactSnapshot;
     let start = Instant::now();
     #[cfg(not(test))]
@@ -72,18 +74,50 @@ pub(crate) async fn search_directional_snapshot(
         best: None, reason: TerminationReason::TimeBudget, baseline: None, invalid_proposals: 0, detector_passes: 0,
     };
     if cancel.is_cancelled() { return Err(interrupted()); }
-    if Instant::now() >= deadline { return Ok(expired()); }
-    let mut limits = config.optimizer.study_limits();
+    let limits = config.optimizer.study_limits();
     let grant = budget.try_acquire(limits.cpu_threads.min(limits.batch_size), limits.max_working_bytes as u64, 0)
         .ok_or_else(|| JobError::new("resource_limit", "Directional search exceeds available compute budget"))?;
-    limits.cpu_threads = grant.threads();
+    let identity = super::frozen::identity(job);
+    let state = recovery::load(pool, job, &identity).await.map_err(persistence_error)?;
+    if !state.snapshot_committed || state.search_result.is_some() || state.replay_committed || state.gate.is_some() {
+        return Err(JobError::new("invalid_search_stage", "Expected committed input before search completion"));
+    }
+    let checkpoint = state.checkpoint;
+    let expected = match &checkpoint {
+        Some(bytes) => core::directional_checkpoint_sequence(bytes).map_err(compute_error)?.checked_add(1),
+        None => Some(0),
+    };
+    if expected.is_none() || expected != u64::try_from(state.checkpoint_sequence).ok() {
+        return Err(JobError::new("checkpoint_incompatible", "Directional checkpoint sequence mismatch"));
+    }
+    let handle = tokio::runtime::Handle::current();
+    let (pool, job, shutdown) = (pool.clone(), job.clone(), shutdown.clone());
+    let max_runtime = config.max_runtime_bytes;
     let (result, _) = blocking(cancel, None, move |token| {
-        let _grant = grant;
-        core::search_directional_continuous(&input.spec, context, ExactSnapshot::catalog_rows(&input.catalog),
-            ExactSnapshot::prefixes(&input.snapshots), &limits, &token, deadline)
+        let mut failure = None;
+        let pause = CancelToken::new();
+        if shutdown.is_cancelled() { pause.cancel(); }
+        let result = core::search_directional_continuous(&input.spec, context, ExactSnapshot::catalog_rows(&input.catalog),
+            ExactSnapshot::prefixes(&input.snapshots), &limits, core::ContinuousSearchControl {
+                cancel: &token, pause: &pause, remaining_budget: deadline.saturating_duration_since(Instant::now()),
+                resume_checkpoint: checkpoint.as_deref(), max_checkpoint_bytes: recovery::MAX_CHECKPOINT_BYTES,
+            }, deadline, |info, bytes| {
+                match handle.block_on(recovery::save_checkpoint(&pool, &job, &identity, bytes, max_runtime)) {
+                    Ok(seq) if u64::try_from(seq).ok() == info.sequence.checked_add(1) => (),
+                    Ok(_) => return Err(core::StudyError::Execution("directional checkpoint sequence mismatch".into())),
+                    Err(error) => {
+                        failure = Some(persistence_error(error));
+                        return Err(core::StudyError::Execution("checkpoint_persistence_failed".into()));
+                    }
+                }
+                #[cfg(test)]
+                if suspend_after == Some(info.progress.evaluated_candidates) { return Ok(core::CheckpointAction::Suspend); }
+                Ok(if shutdown.is_cancelled() { core::CheckpointAction::Suspend } else { core::CheckpointAction::Continue })
+            }, &|wanted, _, _| Some((wanted.min(grant.threads()), Box::new(()))));
+        Ok(match failure { Some(error) => Err(error), None => result.map_err(compute_error) })
     }).await?;
     if cancel.is_cancelled() { return Err(interrupted()); }
-    Ok(result.unwrap_or_else(expired))
+    Ok(result?.unwrap_or_else(|| core::ContinuousSearchExit::Completed(expired())))
 }
 
 // Continuous-only native dispatch; the optimizer registry remains unchanged.

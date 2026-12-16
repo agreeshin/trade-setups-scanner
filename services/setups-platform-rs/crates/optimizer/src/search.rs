@@ -1017,19 +1017,19 @@ pub(crate) fn run_triangles(
 }
 
 pub(crate) fn run_directional_continuous(
-    spec: &StudyRequest, input: &StudyInput, limits: &StudyLimits, cancel: &CancelToken,
+    spec: &StudyRequest, input: &StudyInput, limits: &StudyLimits, control: ContinuousSearchControl<'_>,
     context: ContinuousContext, start: Instant, deadline: Instant,
+    checkpoint: &mut CheckpointCallback<'_>, packet: &PacketAdmission<'_>,
     evaluate: &crate::evaluation::triangles::ExactGroup<'_>,
-) -> Result<StudyOutcome, StudyError> {
-    match run_engine(spec, input, limits, cancel, |_| {}, EngineMode {
-        continuous: Some(context), resume: None, manual_minutes: None,
+) -> Result<ContinuousSearchExit, StudyError> {
+    let cancel = control.cancel;
+    let resume = ResumeHooks { packet: Some(packet), pair: None, control: control.into(), checkpoint };
+    run_engine(spec, input, limits, cancel, |_| {}, EngineMode {
+        continuous: Some(context), resume: Some(resume), manual_minutes: None,
         prepare_detector: Evaluator::Triangles(start, evaluate, Some(deadline)),
         parameters: SearchParameters::Directional(spec.direction),
         #[cfg(test)] manual_capture_observer: None,
-    })? {
-        ContinuousSearchExit::Completed(outcome) => Ok(outcome),
-        ContinuousSearchExit::Suspended(_) => Err(invalid("unexpected directional suspension")),
-    }
+    })
 }
 
 fn reject_directional_execution(spec: &StudyRequest) -> Result<(), StudyError> {
@@ -1058,7 +1058,7 @@ fn run_engine(
     match (continuous, parameters) {
         (Some(context), SearchParameters::Directional(side)) if side == spec.direction
             && matches!(prepare_detector, Evaluator::Triangles(_, _, Some(_)))
-            && mode.resume.is_none() && mode.manual_minutes.is_none() =>
+            && mode.resume.is_some() && mode.manual_minutes.is_none() =>
                 continuous::validate_continuous_context(spec, context)?,
         (None, SearchParameters::Directional(side)) if matches!(prepare_detector, Evaluator::Triangles(..))
             && mode.resume.is_some() == mode.manual_minutes.is_some() && side == spec.direction => (),
@@ -1204,13 +1204,13 @@ fn run_engine(
             h.control.remaining_budget.min(Duration::from_secs(spec.max_seconds).saturating_sub(elapsed_before))
         } else { h.control.remaining_budget }
     });
-    // A frozen directional generation has a wall deadline even without resume hooks.
+    // Include time spent restoring the exact projection in the original wall budget.
     let deadline = match prepare_detector {
         Evaluator::Triangles(_, _, Some(end)) => end.min(start + remaining_budget),
         _ => start + remaining_budget,
     };
     let elapsed_before = if matches!(prepare_detector, Evaluator::Triangles(_, _, Some(_))) {
-        remaining_budget.saturating_sub(deadline.saturating_duration_since(start))
+        elapsed_before.max(Duration::from_secs(spec.max_seconds).saturating_sub(deadline.saturating_duration_since(start)))
     } else { elapsed_before };
     snapshot.elapsed_seconds = elapsed_before.as_secs_f64();
     let elapsed = || elapsed_before.saturating_add(start.elapsed());
@@ -1863,6 +1863,14 @@ fn manual_kind(parameters: SearchParameters<'_>) -> &'static str {
     }
 }
 
+/// Continuous storage counts the initial (sequence zero) checkpoint as its first write.
+pub fn directional_checkpoint_sequence(bytes: &[u8]) -> Result<u64, StudyError> {
+    #[derive(Deserialize)]
+    struct Cursor { sequence: u64 }
+    let cursor: Cursor = ciborium::de::from_reader(bytes).map_err(checkpoint_error)?;
+    Ok(cursor.sequence)
+}
+
 /// Compare the storage cursor before run_engine restores and validates the full state.
 pub fn triangle_checkpoint_sequence(bytes: &[u8]) -> Result<u64, StudyError> {
     #[derive(Deserialize)]
@@ -2094,7 +2102,7 @@ fn validate_checkpoint(state: &Checkpoint<Search>, spec: &StudyRequest,
             "incompatible version/request/input/context/limits",
         ));
     }
-    let expected = Search::with_rng(spec, true, parameters)?;
+    let expected = Search::with_scope(spec, true, parameters, !manual)?;
     let search = &state.search;
     let dimensions = search.dimensions.len();
     if search.baseline != expected.baseline

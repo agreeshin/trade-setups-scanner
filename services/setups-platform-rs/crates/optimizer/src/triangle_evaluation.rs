@@ -471,22 +471,29 @@ pub fn search_directional_continuous<'a, I: Iterator<Item = (i64, Option<ExactOh
     spec: &StudyRequest, context: ContinuousContext,
     catalog: impl Iterator<Item = (i64, &'a str, &'a str, &'a str)>,
     prefixes: impl ExactSizeIterator<Item = TrianglePrefix<I>>,
-    limits: &StudyLimits, cancel: &CancelToken, deadline: Instant,
-) -> Result<Option<StudyOutcome>, StudyError> {
+    limits: &StudyLimits, control: ContinuousSearchControl<'_>, deadline: Instant,
+    mut checkpoint: impl FnMut(&ContinuousCheckpointInfo, &[u8]) -> Result<CheckpointAction, StudyError>,
+    packet: &crate::search::PacketAdmission<'_>,
+) -> Result<Option<ContinuousSearchExit>, StudyError> {
     let start = Instant::now();
     let mut normalized = spec.clone();
     normalize_continuous_triangles(&mut normalized, context)?;
     if context.observation_cutoff != spec.to_unix / 60 * 60 {
         return Err(invalid("directional cutoff differs from actual start"));
     }
-    with_input(spec, catalog, prefixes, limits, || cancel.is_cancelled() || Instant::now() >= deadline,
+    // Even after expiry, reconstruct the projection to validate the saved input hash
+    // and settle the last joined incumbent. run_engine admits no expired trials.
+    let restoring = control.resume_checkpoint.is_some();
+    let cancel = control.cancel;
+    with_input(spec, catalog, prefixes, limits, || cancel.is_cancelled() || (!restoring && Instant::now() >= deadline),
         |input, working, bindings| {
             if bindings.values().any(|v| v.is_none_or(|p| p.cutoff != context.observation_cutoff)) {
                 return Err(invalid("directional prefix cutoff mismatch"));
             }
             let mut available = limits.clone();
             available.max_working_bytes -= working;
-            crate::search::run_directional_continuous(spec, input, &available, cancel, context, start, deadline,
+            crate::search::run_directional_continuous(spec, input, &available, control, context, start, deadline,
+                &mut checkpoint, packet,
                 &|group, limits, control, _| {
                     let params = DetectorParams::decode(spec, &group[0].params)?;
                     evaluate_continuous_group(spec, context, input, bindings, group, limits, control, &params)

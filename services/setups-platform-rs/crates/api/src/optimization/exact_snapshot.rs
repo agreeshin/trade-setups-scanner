@@ -3522,6 +3522,7 @@ mod evaluation_tests {
                 "lookbackDays":1.0/64.0,"minSetupsPerDay":[0.6],"adaptiveEnabled":false,
                 "study":{"algorithmId":id,"algorithmVersion":"1","direction":side,"seed":42,"maxSeconds":120,
                     "maxTrials":2,"analyticsSearch":{"timeShiftMinutes":[0,1]},
+                    "tpLevels":[5],"slLevels":[5],"minClosedPerCell":1,"horizonMinutes":2,
                     "instruments":market.instruments,"algorithmParams":market.algorithm_params,"analyticsParams":market.analytics_params}
             })).unwrap();
             let config = normalize_config(config, id, &runtime.optimizer).unwrap();
@@ -3531,10 +3532,10 @@ mod evaluation_tests {
             let mut job = scheduler::prepare_next(&pool,&lease).await.unwrap().unwrap();
             assert_eq!(job.algorithm_id,id);
             // Pin only the disposable generation to the fixture's second-precision window.
-            let start = chrono::DateTime::from_timestamp(48_757, 123_456_000).unwrap();
-            job.spec["fromUnix"] = json!(47_407);
-            job.spec["toUnix"] = json!(48_757);
-            sqlx::query("update continuous_generations set spec=$2,execution_started_at=$3,observation_cutoff=48720,research_deadline=$4 where id=$1")
+            let start = chrono::DateTime::from_timestamp(48_937, 123_456_000).unwrap();
+            job.spec["fromUnix"] = json!(47_587);
+            job.spec["toUnix"] = json!(48_937);
+            sqlx::query("update continuous_generations set spec=$2,execution_started_at=$3,observation_cutoff=48900,research_deadline=$4 where id=$1")
                 .bind(job.generation_id).bind(&job.spec).bind(start).bind(start+chrono::Duration::seconds(120)).execute(&pool).await.unwrap();
             sqlx::query("update optimization_studies set spec=$2 where id=$1").bind(job.study_id).bind(&job.spec).execute(&pool).await.unwrap();
             let job = recovery::active_job(&pool,&lease).await.unwrap().unwrap();
@@ -3567,26 +3568,72 @@ mod evaluation_tests {
                 .bind(job.slot_id).execute(&pool).await.unwrap();
             let restored = restore(&resumed).await.unwrap();
             assert_eq!(digest(&restored),expected);
-            assert_eq!((restored.spec.from_unix,restored.spec.to_unix,restored.context.observation_cutoff),(47407,48757,48720));
+            assert_eq!((restored.spec.from_unix,restored.spec.to_unix,restored.context.observation_cutoff),(47587,48937,48900));
             assert_eq!(restored.spec.min_setups_per_day,0.6);
-            assert_eq!(restored.snapshots.iter().map(|s| (s.instrument_id,s.rows.len())).collect::<Vec<_>>(),[(42,44),(43,44)]);
+            assert_eq!(restored.snapshots.iter().map(|s| (s.instrument_id,s.rows.len())).collect::<Vec<_>>(),[(42,47),(43,47)]);
             use crate::continuous::runtime::search_directional_snapshot;
-            use setups_optimizer::TerminationReason;
+            use setups_optimizer::{self as core, TerminationReason, ContinuousSearchExit::{Completed, Suspended}};
             let restored = Arc::new(restored);
             let deadline = resumed.research_deadline.unwrap();
             assert_eq!(deadline, start + chrono::Duration::seconds(120));
-            let active = search_directional_snapshot(&resumed, restored.clone(), &runtime, &budget, &cancel,
-                deadline - chrono::Duration::seconds(10)).await.unwrap();
+            let shutdown = CancellationToken::new();
+            let reference = {
+                let limits = runtime.optimizer.study_limits();
+                let _grant = budget.try_acquire(1, limits.max_working_bytes as u64, 0).unwrap();
+                let token = core::CancelToken::new();
+                let duration = std::time::Duration::from_secs(10);
+                let result = core::search_directional_continuous(&restored.spec, restored.context,
+                    ExactSnapshot::catalog_rows(&restored.catalog), ExactSnapshot::prefixes(&restored.snapshots),
+                    &limits, core::ContinuousSearchControl { cancel: &token, pause: &token, remaining_budget: duration,
+                        resume_checkpoint: None, max_checkpoint_bytes: recovery::MAX_CHECKPOINT_BYTES },
+                    std::time::Instant::now() + duration, |_,_| Ok(core::CheckpointAction::Continue),
+                    &|_,_,_| Some((1, Box::new(())))).unwrap().unwrap();
+                let Completed(value) = result else { panic!("reference suspended") };
+                value
+            };
+            let search = async |j: &scheduler::ChainJob, input, now, suspend| search_directional_snapshot(
+                &pool,j,input,&runtime,&budget,&cancel,&shutdown,now,suspend).await;
+            let late = deadline + chrono::Duration::microseconds(1);
+            let Completed(empty) = search(&resumed, restored.clone(), late, None).await.unwrap() else { panic!() };
+            assert_eq!((empty.reason,empty.progress.evaluated_candidates,empty.detector_passes),(TerminationReason::TimeBudget,0,0));
+            let Suspended(first) = search(&resumed, restored, deadline-chrono::Duration::seconds(10), Some(1)).await.unwrap() else { panic!() };
+            assert_eq!((first.sequence, first.progress.evaluated_candidates),(1,1));
+            assert!(first.progress.best_score.is_some(), "{id}: {reference:?}");
+            budget.assert_compute_released();
+            let cursor = async |j: &scheduler::ChainJob| {
+                let state = recovery::load(&pool,j,&identity(j)).await.unwrap();
+                let bytes = state.checkpoint.unwrap();
+                (state.checkpoint_sequence,core::directional_checkpoint_sequence(&bytes).unwrap(),db::frozen::checksum(&bytes))
+            };
+            let saved = cursor(&resumed).await;
+            assert_eq!((saved.0,saved.1),(2,1));
+            scheduler::release(&pool,&next).await.unwrap();
+            let next = scheduler::claim_owner(&pool,"third").await.unwrap().unwrap();
+            scheduler::recover_owner(&pool,&next).await.unwrap();
+            assert!(recovery::load(&pool,&resumed,&identity(&resumed)).await.is_err());
+            let resumed = recovery::active_job(&pool,&next).await.unwrap().unwrap();
+            assert_eq!(identity(&resumed),identity(&job));
+            assert_eq!(cursor(&resumed).await,saved);
+            let restored = Arc::new(restore(&resumed).await.unwrap());
+            assert_eq!(digest(&restored),expected);
+            let Completed(expired) = search(&resumed, restored.clone(), late, None).await.unwrap() else { panic!() };
+            assert_eq!(expired.reason, TerminationReason::TimeBudget);
+            assert_eq!((expired.progress.evaluated_candidates, expired.detector_passes), (1,2));
+            assert_eq!(expired.baseline, reference.baseline);
+            let winner = expired.best.unwrap();
+            assert_eq!(winner.trial_index,0);
+            assert_eq!(Some(winner.score),first.progress.best_score);
+            assert_eq!(cursor(&resumed).await,saved);
+            let Completed(mut active) = search(&resumed, restored.clone(), deadline-chrono::Duration::seconds(5), None).await.unwrap() else { panic!() };
             assert_eq!(active.reason, TerminationReason::TrialBudget);
             assert_eq!(active.progress.evaluated_candidates, 2);
-            assert!(active.progress.elapsed_seconds >= 110.0);
+            assert!(active.progress.elapsed_seconds >= 115.0);
             assert_eq!(active.detector_passes, 4);
-            assert_eq!(active.baseline.as_ref().unwrap().evaluated_minutes, 24);
-            let expired = search_directional_snapshot(&resumed, restored.clone(), &runtime, &budget, &cancel,
-                deadline + chrono::Duration::microseconds(1)).await.unwrap();
-            assert_eq!(expired.reason, TerminationReason::TimeBudget);
-            assert_eq!((expired.progress.evaluated_candidates, expired.detector_passes), (0,0));
-            assert!(expired.baseline.is_none() && expired.best.is_none());
+            assert_eq!(active.baseline.as_ref().unwrap().evaluated_minutes, 30);
+            let end = cursor(&resumed).await;
+            assert_eq!((end.0,end.1),(3,2));
+            active.progress.elapsed_seconds = reference.progress.elapsed_seconds;
+            assert_eq!(active,reference);
             drop(restored);
             budget.assert_compute_released();
             sqlx::query("update continuous_frozen_chunks set checksum=repeat('0',64) where generation_id=$1").bind(job.generation_id).execute(&pool).await.unwrap();

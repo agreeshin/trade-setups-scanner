@@ -36,7 +36,7 @@ pub use input_codec::{
 };
 pub use search::run_study;
 pub use search::{admit_manual_triangles, canonical_triangle_candidate_key, normalize_continuous_triangles, prepare_directional_triangle_search};
-pub use search::triangle_checkpoint_sequence;
+pub use search::{directional_checkpoint_sequence, triangle_checkpoint_sequence};
 #[cfg(feature = "replay-test-support")]
 pub use search::triangle_checkpoint_frontier;
 pub use search::run_study_with_original_minutes;
