@@ -77,6 +77,7 @@ pub(crate) async fn directional_gate(
         .ok_or_else(|| JobError::new("resource_limit", "Directional gate exceeds available budget"));
     let grant = reserve()?;
     let state = persistence.call("load", || recovery::load(pool, job, &id)).await?;
+    drop(state.checkpoint);
     if !state.replay_committed || !state.snapshot_committed {
         return Err(JobError::new("replay_missing", "Directional gate requires committed replay"));
     }

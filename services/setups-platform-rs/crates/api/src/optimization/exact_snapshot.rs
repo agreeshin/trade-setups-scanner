@@ -3516,6 +3516,7 @@ mod evaluation_tests {
         runtime.optimizer.max_snapshot_bytes = 8 << 30;
         let budget = ComputeBudget::new(0, 0, 64 << 20);
         let cancel = CancellationToken::new();
+        let mut previous_gate = None;
         for (id, side, losses, threshold) in [("triangles_bullish", "long"), ("triangles_bearish", "short")]
             .into_iter().flat_map(|(id, side)| [(0,1.125), (0,1.5), (1,1.125), (3,1.125)]
                 .map(|(losses,threshold)| (id, side, losses, threshold))) {
@@ -3790,6 +3791,19 @@ mod evaluation_tests {
             assert_eq!(replay(&resumed).await.err().unwrap().code,"invalid_persisted_replay");
             verify_gate().await;
             verify_gate().await;
+            if threshold == 1.125 && losses == 0 {
+                previous_gate = Some((job.generation_id, decision.result.clone()));
+            } else if losses == 1 {
+                let (generation, other) = previous_gate.take().unwrap();
+                assert_ne!(generation, job.generation_id);
+                assert_eq!(other["analysis"], decision.result["analysis"]);
+                sqlx::query("update continuous_runtime_artifacts set gate_result=$2 where generation_id=$1")
+                    .bind(job.generation_id).bind(other).execute(&pool).await.unwrap();
+                assert_eq!(analyze(&resumed).await.err().unwrap().code,"invalid_directional_gate");
+                sqlx::query("update continuous_runtime_artifacts set gate_result=$2 where generation_id=$1")
+                    .bind(job.generation_id).bind(&decision.result).execute(&pool).await.unwrap();
+                verify_gate().await;
+            }
             sqlx::query("update continuous_runtime_artifacts set gate_accepted=not gate_accepted where generation_id=$1")
                 .bind(job.generation_id).execute(&pool).await.unwrap();
             assert_eq!(analyze(&resumed).await.err().unwrap().code,"invalid_directional_gate");
