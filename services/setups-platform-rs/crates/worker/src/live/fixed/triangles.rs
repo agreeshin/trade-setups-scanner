@@ -1423,7 +1423,8 @@ mod tests {
                 db.close().await;
             }
             // Both mirrored signals open exactly at admission. Only close makes them visible.
-            for timer_recovery in [false, true] {
+            for recovery in [None, Some(false), Some(true)] {
+                let timer_recovery = recovery == Some(true);
                 use setups_domain::parameter_metadata::{ALGORITHMS, FixedLivePath};
                 use std::{sync::Arc, time::Duration};
                 let db = database().await;
@@ -1468,8 +1469,11 @@ mod tests {
                     }
                     send.try_send((item.id, pass.long, pass.short)).unwrap();
                 };
-                let mut fixed = tokio::spawn(super::super::run_with_triangles(pool.clone(), market.clone(), stopped.clone(),
-                    notify.clone(), reserve, clock, report));
+                let admission = recovery.map(|_| super::super::TriangleTestAdmission {
+                    now_ms: Box::new(clock), report: Box::new(report),
+                });
+                let mut fixed = tokio::spawn(super::super::run(pool.clone(), market.clone(), stopped.clone(),
+                    notify.clone(), reserve, admission));
                 // Dropping a JoinHandle alone detaches the controller on a fixture panic or timeout.
                 struct Cleanup(Arc<AtomicBool>, Arc<tokio::sync::Notify>, tokio::task::AbortHandle);
                 impl Drop for Cleanup {
@@ -1481,6 +1485,22 @@ mod tests {
                 }
                 let _cleanup = Cleanup(stopped.clone(), notify.clone(), fixed.abort_handle());
                 let drive = async {
+                    if recovery.is_none() {
+                        // Enabled direction settings alone must not admit triangle work.
+                        let mut first = None;
+                        loop {
+                            if let Some(status) = setups_db::settings_get(pool, "live-status").await.unwrap() {
+                                assert_eq!(status["lastError"], json!(null), "{status}");
+                                assert_eq!(status["scanned"], 0);
+                                let scan = status["lastScanAt"].as_str().unwrap();
+                                if first.get_or_insert_with(|| scan.to_owned()) != scan { break; }
+                            }
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                        }
+                        stopped.store(true, Ordering::SeqCst);
+                        notify.notify_waiters();
+                        return;
+                    }
                     let mut ids = Vec::new();
                     let recovered = if timer_recovery { 780 } else { 720 };
                     for (round, expected) in [Advanced(660), Advanced(recovered), Waiting].into_iter().enumerate() {
@@ -1562,6 +1582,10 @@ mod tests {
                 }
                 assert_eq!(setups_db::settings_get(pool, "live-status").await.unwrap().unwrap(),
                     json!({"running":false,"lastScanAt":null,"lastError":null}));
+                if recovery.is_none() {
+                    assert_eq!(sqlx::query_as::<_,(i64,i64)>("select (select count(*) from triangle_fixed_checkpoints),
+                        (select count(*) from live_setups)").fetch_one(pool).await.unwrap(), (0,0));
+                }
                 assert!(received.try_recv().is_err());
                 assert_eq!(budget.try_acquire(slots, 1 << 30, 0).unwrap().threads(), slots);
                 db.close().await;

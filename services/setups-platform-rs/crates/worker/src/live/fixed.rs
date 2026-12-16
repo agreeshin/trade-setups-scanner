@@ -1010,45 +1010,47 @@ async fn work(
     Ok(())
 }
 
+#[cfg(test)]
+pub(super) struct TriangleTestAdmission {
+    now_ms: Box<dyn FnMut() -> i64 + Send>,
+    report: Box<dyn FnMut(&CatalogInstrument, triangles::Pass) + Send>,
+}
+
 pub(super) async fn run(
     pool: PgPool,
     client: MarketDataClient,
     stopped: Arc<AtomicBool>,
     notify: Arc<Notify>,
     fixed_reserve: super::FixedReserve,
+    #[cfg(test)] admission: Option<TriangleTestAdmission>,
 ) {
     let client = Arc::new(client);
     // Bind both directions without admitting a lane or reserving any resources.
     let _triangles = triangles::Startup::new(&pool, &client, fixed_reserve);
-    run_fixed(&pool, &client, &stopped, &notify).await;
-}
-
-#[cfg(test)]
-async fn run_with_triangles(
-    pool: PgPool, client: MarketDataClient, stopped: Arc<AtomicBool>, notify: Arc<Notify>,
-    reserve: super::FixedReserve, now_ms: impl FnMut() -> i64,
-    report: impl FnMut(&CatalogInstrument, triangles::Pass),
-) {
-    let client = Arc::new(client);
     let fixed = run_fixed(&pool, &client, &stopped, &notify);
-    let mut startup = triangles::Startup::new(&pool, &client, reserve);
-    let worker = startup.run(triangles::RunAdmission::CurrentCutoff, &stopped, &notify, now_ms, report);
-    tokio::pin!(fixed, worker);
-    let stop_peer = || {
-        let early = !stopped.swap(true, Ordering::SeqCst);
-        notify.notify_waiters();
-        early
-    };
-    let (first, early, result) = tokio::select! {
-        () = &mut fixed => ("fixed", stop_peer(), worker.await),
-        result = &mut worker => {
-            let early = stop_peer();
-            fixed.await;
-            ("triangles", early, result)
-        }
-    };
-    result.expect("triangle controller failed");
-    assert!(!early, "{first} exited before shared stop");
+    #[cfg(test)]
+    if let Some(TriangleTestAdmission { now_ms, report }) = admission {
+        let mut startup = _triangles;
+        let worker = startup.run(triangles::RunAdmission::CurrentCutoff, &stopped, &notify, now_ms, report);
+        tokio::pin!(fixed, worker);
+        let stop_peer = || {
+            let early = !stopped.swap(true, Ordering::SeqCst);
+            notify.notify_waiters();
+            early
+        };
+        let (first, early, result) = tokio::select! {
+            () = &mut fixed => ("fixed", stop_peer(), worker.await),
+            result = &mut worker => {
+                let early = stop_peer();
+                fixed.await;
+                ("triangles", early, result)
+            }
+        };
+        result.expect("triangle controller failed");
+        assert!(!early, "{first} exited before shared stop");
+        return;
+    }
+    fixed.await;
 }
 
 async fn run_fixed(pool: &PgPool, client: &Arc<MarketDataClient>, stopped: &Arc<AtomicBool>,

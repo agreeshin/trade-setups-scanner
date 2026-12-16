@@ -211,7 +211,8 @@ pub fn start_live_runtime(data_pool: PgPool, control_pool: PgPool, market_url: S
                 setups_mdclient::MarketDataClient::new(&market_url, &market_key).with_fresh_pressure(pressure.clone()),
                 task_stopped.clone(),
                 task_notify.clone(),
-                fixed_reserve
+                fixed_reserve,
+                #[cfg(test)] None,
             ),
             crate::adaptive::adaptive_live_loop(
                 data_pool.clone(),
