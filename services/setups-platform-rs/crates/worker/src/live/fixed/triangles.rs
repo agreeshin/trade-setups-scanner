@@ -1340,6 +1340,8 @@ mod tests {
         // Numeric fixed uses UTC, while the triangle clock below exercises the epoch fixture.
         let numeric_end = chrono::Utc::now().timestamp().div_euclid(60) * 60 - 300;
         let numeric_start = numeric_end - 600;
+        let origin = numeric_start - 86400;
+        let (append, appended) = tokio::sync::watch::channel(false);
         let reads = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let trace = reads.clone();
         let app = Router::new().route("/v1/instruments", get(|| async {
@@ -1347,23 +1349,40 @@ mod tests {
                 {"id":1,"exchange":"fixture","category":"linear","symbol":"UP","status":"active"},
                 {"id":2,"exchange":"fixture","category":"linear","symbol":"DOWN","status":"active"}
             ]}))
-        })).route("/v1/candles/tail-batch", post(|Json(body): Json<serde_json::Value>| async move {
-            Json(json!({"checkedAt":"fixture","instruments":[{
-                "instrumentId":body["readGuards"][0]["instrumentId"],"status":"known","earliestStoredOpenTimeUnix":0,
-                "candles":[],"missingRanges":[{"fromUnix":body["fromUnix"],"toUnix":body["toUnix"]}],
+        })).route("/v1/candles/tail-batch", post(move |Json(body): Json<serde_json::Value>| {
+            let extra = *appended.borrow();
+            let from = body["fromUnix"].as_i64().unwrap();
+            let to = body["toUnix"].as_i64().unwrap();
+            let rows = body["readGuards"].as_array().unwrap().iter().map(|guard| {
+                let id = &guard["instrumentId"];
+                let mut row = json!({"instrumentId":id,"status":"known","earliestStoredOpenTimeUnix":0,
+                "candles":[],"missingRanges":[{"fromUnix":from,"toUnix":to}],
                 "readGuard":{"status":"valid","token":{"epoch":"fixture","revision":"1"}}
-            }]}))
+                });
+                if extra && from == numeric_end {
+                    row["candles"] = json!([{"instrumentId":id,"openTimeUnix":from,"open":"100","high":"100",
+                        "low":"100","close":"100","volume":"1","quoteTurnover":"100"}]);
+                    row["latestStoredOpenTimeUnix"] = json!(from);
+                    row["contiguousThroughOpenTimeUnix"] = json!(from);
+                    row["missingRanges"] = json!([{"fromUnix":from+60,"toUnix":to}]);
+                }
+                row
+            }).collect::<Vec<_>>();
+            std::future::ready(Json(json!({"checkedAt":"fixture","instruments":rows})))
         })).route("/v1/candles", get(move |Query(q): Query<HashMap<String,i64>>| {
             let id = q["instrumentId"];
             let from = q["fromUnix"];
             trace.lock().unwrap().push((id, from));
             if q["toUnix"] >= numeric_start {
-                let begin = from.max(numeric_start - 600).max(q.get("afterUnix").map_or(0, |after| after + 60));
-                let candles: Vec<_> = (begin..q["toUnix"].min(numeric_end)).step_by(60).map(|at| {
+                let begin = from.max(origin).max(q.get("afterUnix").map_or(0, |after| after + 60));
+                let end = q["toUnix"].min(numeric_end);
+                let page_end = end.min(begin + q["limit"] * 60);
+                let candles: Vec<_> = (begin..page_end).step_by(60).map(|at| {
+                    let turnover = if id == 1 && at == numeric_end - 60 { "1000" } else { "100" };
                     json!({"instrumentId":id,"source":"fixture","openTimeUnix":at,
-                        "open":"70","high":"70","low":"70","close":"70","volume":"1","quoteTurnover":"70"})
+                        "open":"100","high":"100","low":"100","close":"100","volume":"1","quoteTurnover":turnover})
                 }).collect();
-                return std::future::ready(Json(json!({"candles":candles,"nextCursorUnix":null})));
+                return std::future::ready(Json(json!({"candles":candles,"nextCursorUnix":(page_end < end).then_some(page_end-60)})));
             }
             let mut end = q["toUnix"].min(*available.borrow());
             if id == 1 && from >= 840 { end = end.min(from + 60); }
@@ -1452,14 +1471,18 @@ mod tests {
                     setups_db::settings_set(pool, &format!("algorithm:{id}"), &valid).await.unwrap();
                 }
                 if mixed {
-                    let params = setups_domain::AlgorithmParams::Spike(setups_domain::SpikeParams::default());
+                    let params = setups_domain::AlgorithmParams::Spike(setups_domain::SpikeParams {
+                        baseline_long_days:1, baseline_short_days:1, window_minutes:1, price_growth_pct:"0".into(),
+                        volume_multiplier:"3".into(), cooldown_minutes:3, max_gap_percent:"2".into(),
+                        required_recent_minutes:0, ..Default::default()
+                    });
                     setups_db::settings_set(pool, "algorithm:price_volume_spike", &json!({"enabled":true,"params":params})).await.unwrap();
                     let algorithms = crate::live::active_live_algorithms(pool).await.unwrap();
                     assert_eq!(algorithms.len(), 1);
                     for id in [1,2] {
                         let key = super::super::checkpoint_key(id, &algorithms[0]);
                         setups_db::settings_set(pool, &key, &json!({"configHash":algorithms[0].config_hash,
-                            "nextUnix":numeric_start,"warmupFromUnix":numeric_start-600,
+                            "nextUnix":numeric_start,"warmupFromUnix":origin,
                             "consumedThroughUnix":numeric_start,"reconstructionSeedOpenUnix":null})).await.unwrap();
                     }
                 }
@@ -1539,7 +1562,7 @@ mod tests {
                         let rows = sqlx::query_as::<_,(i32,String,String,String,i64,i64,sqlx::types::Json<TriangleSetup>)>(
                             "select id,exchange_code || '/' || category || '/' || symbol,algorithm_id,algorithm_version,
                              extract(epoch from open_time)::bigint,extract(epoch from close_time)::bigint,details
-                             from live_setups order by symbol desc").fetch_all(pool).await.unwrap();
+                             from live_setups where algorithm_id <> 'price_volume_spike' order by symbol desc").fetch_all(pool).await.unwrap();
                         assert_eq!(rows.len(), if round == 0 { 0 } else { 2 });
                         for (index, (id, key, algorithm, version, open, close, setup)) in rows.into_iter().enumerate() {
                             let identity = if index == 0 { ("fixture/linear/UP", "triangles_bullish", Long) }
@@ -1580,30 +1603,51 @@ mod tests {
                                 }
                                 assert_eq!(sqlx::query_as::<_,(i64,i64)>("select emit_from_open,next_open from triangle_fixed_checkpoints")
                                     .fetch_all(pool).await.unwrap(), heads);
-                                assert_eq!(sqlx::query_scalar::<_,i64>("select count(*) from live_setups").fetch_one(pool).await.unwrap(), 0);
+                                assert_eq!(sqlx::query_scalar::<_,i64>("select count(*) from live_setups where algorithm_id <> 'price_volume_spike'").fetch_one(pool).await.unwrap(), 0);
                                 drop(holder);
                                 assert_eq!(budget.try_acquire(slots, 1 << 30, 0).unwrap().threads(), slots);
                             }
                             if timer_recovery { continue; } // no Notify until both instruments have caught up
                         }
-                        if mixed && round == 1 {
+                        if mixed && round > 0 {
+                            let target = if round == 1 { numeric_end } else { numeric_end + 60 };
                             for id in [1,2] {
                                 let key = format!("live-checkpoint:{id}");
                                 let wait = async {
                                     loop {
                                         let cp = setups_db::settings_get(pool, &key).await.unwrap().unwrap();
-                                        if cp["nextUnix"] == numeric_end {
-                                            assert_eq!(cp["consumedThroughUnix"], numeric_end);
-                                            assert_eq!(cp["warmupFromUnix"], numeric_start - 600);
+                                        if cp["nextUnix"] == target {
+                                            assert_eq!(cp["consumedThroughUnix"], target);
+                                            assert_eq!(cp["warmupFromUnix"], origin);
                                             break;
                                         }
                                         tokio::time::sleep(Duration::from_millis(20)).await;
                                     }
                                 };
                                 if tokio::time::timeout(Duration::from_secs(5), wait).await.is_err() {
-                                    panic!("{key} did not reach {numeric_end}: {:?}, status {:?}",
+                                    panic!("{key} did not reach {target}: {:?}, status {:?}",
                                         setups_db::settings_get(pool, &key).await, setups_db::settings_get(pool, "live-status").await);
                                 }
+                            }
+                            let spikes = sqlx::query_as::<_,(i32,String,String,i64,i64)>("select id,
+                                exchange_code || '/' || category || '/' || symbol, algorithm_version,
+                                extract(epoch from open_time)::bigint,extract(epoch from close_time)::bigint
+                                from live_setups where algorithm_id='price_volume_spike'").fetch_all(pool).await.unwrap();
+                            assert_eq!(spikes.len(), 1);
+                            let (id, key, version, open, close) = &spikes[0];
+                            assert_eq!(key, "fixture/linear/UP");
+                            assert_eq!(version, setups_domain::AlgorithmParams::Spike(Default::default()).algorithm_version());
+                            assert_eq!((*open,*close), (numeric_end - 60,numeric_end));
+                            if round == 1 {
+                                ids.push(*id);
+                                append.send(true).unwrap();
+                            } else {
+                                assert_eq!(*id, ids[2]);
+                                let mut persisted = sqlx::query_scalar::<_,i32>("select id from live_setups")
+                                    .fetch_all(pool).await.unwrap();
+                                persisted.sort_unstable();
+                                ids.sort_unstable();
+                                assert_eq!(persisted, ids);
                             }
                         }
                         if round == 2 { stopped.store(true, Ordering::SeqCst); }
@@ -1802,7 +1846,7 @@ mod tests {
             }
         };
         tokio::select! {
-            result = tokio::time::timeout(std::time::Duration::from_secs(15), verify) => result.expect("minute passes timed out"),
+            result = tokio::time::timeout(std::time::Duration::from_secs(25), verify) => result.expect("minute passes timed out"),
             result = axum::serve(listener, app) => panic!("fixture stopped: {result:?}"),
         }
     }
