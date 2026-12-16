@@ -346,6 +346,27 @@ impl VerifiedHistory<'_> {
     pub(crate) async fn prepare_active_page<const B: bool>(market: &MarketDataClient,
         instrument: &CatalogInstrument, old: &setups_db::continuous::live::ActiveTriangleCheckpoint,
         closed_through: i64) -> Result<(i64,Vec<u8>),WorkerError> {
+        Self::scan_active_page::<B>(market,instrument,old,closed_through,|_| {
+            Err(super::invalid("active triangle page requires atomic publication"))
+        }).await
+    }
+
+    #[cfg(all(test, feature = "replay-test-support"))]
+    pub(crate) async fn prepare_publication_fixture<const B: bool>(market: &MarketDataClient,
+        instrument: &CatalogInstrument, old: &setups_db::continuous::live::ActiveTriangleCheckpoint,
+        closed_through: i64) -> Result<(i64,Vec<u8>,TriangleSetup),WorkerError> {
+        let mut signal = None;
+        let (next,bytes) = Self::scan_active_page::<B>(market,instrument,old,closed_through,|setup| {
+            if signal.replace(setup).is_some() { return Err(super::invalid("multiple fixture signals")); }
+            Ok(())
+        }).await?;
+        Ok((next,bytes,signal.ok_or_else(|| super::invalid("missing fixture signal"))?))
+    }
+
+    async fn scan_active_page<const B: bool>(market: &MarketDataClient,
+        instrument: &CatalogInstrument, old: &setups_db::continuous::live::ActiveTriangleCheckpoint,
+        closed_through: i64, mut on_setup: impl FnMut(TriangleSetup) -> Result<(),WorkerError>)
+        -> Result<(i64,Vec<u8>),WorkerError> {
         let from = old.cursor;
         let end = closed_through - closed_through % MINUTE_SECONDS;
         if from < 0 || end <= from || end-from > super::PAGE_BARS as i64 * MINUTE_SECONDS {
@@ -380,8 +401,8 @@ impl VerifiedHistory<'_> {
         for item in exact_minutes(instrument.id,from,end,&candles).map_err(invalid)? {
             let (at,row) = item.map_err(invalid)?;
             let row = row.ok_or_else(|| super::invalid("missing active triangle minute"))?;
-            if !detector.step(at,Some(row.into())).map_err(super::detector)?.is_empty() {
-                return Err(super::invalid("active triangle page requires atomic publication"));
+            for setup in detector.step(at,Some(row.into())).map_err(super::detector)? {
+                on_setup(setup)?;
             }
         }
         Ok((detector.next_open_at(),detector.encode_checkpoint(&old.source).map_err(super::detector)?))

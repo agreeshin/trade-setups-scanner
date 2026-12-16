@@ -3969,6 +3969,14 @@ async fn outbox_is_atomic_bounded_raw_close_ttl_and_reclaims_expired_delivery_le
         assert_eq!(retried.expires_at_unix,job.expires_at_unix);
         assert!(!finish_notification(&pool,"delivery-old",&job,NotificationOutcome::Sent).await.unwrap());
         assert!(db::stop(&pool,OWNER,ALGORITHM).await.unwrap());
+        assert!(notification_permitted(&pool,"delivery-new",&retried).await.unwrap(),"research Stop must not stop live delivery");
+        let stop = db::profiles::ProfileCommand {
+            expected_revision: active.config_revision,
+            expected_generation_id: active.generation_id,
+            request_id: "outbox-stop-00000001".into(),
+        };
+        assert!(matches!(db::profiles::command(&pool,OWNER,active.slot_id,false,&stop).await.unwrap(),
+            db::profiles::CommandOutcome::Applied(_)));
         assert!(!notification_permitted(&pool,"delivery-new",&retried).await.unwrap());
         assert!(finish_notification(&pool,"delivery-new",&retried,NotificationOutcome::Skipped).await.unwrap());
         assert_eq!(sqlx::query_scalar::<_,i64>("select pending_jobs from adaptive_notification_budget").fetch_one(&pool).await.unwrap(),0);

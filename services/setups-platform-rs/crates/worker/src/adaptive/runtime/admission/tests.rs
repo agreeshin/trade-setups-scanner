@@ -510,6 +510,15 @@ async fn check_directional_prefix<const B: bool>(pool: &PgPool, candidate: &live
                 assert_eq!(again.next_open_at(),3840);
                 assert_eq!(replay(&mut again),expected);
             }
+            let (end,body,signal) = VerifiedHistory::prepare_publication_fixture::<B>(&market,&instrument,&advanced,4560)
+                .await.unwrap();
+            assert_eq!(signal,expected[0]);
+            assert_eq!(end,4560);
+            assert_eq!(body,reference.encode_checkpoint(&source).unwrap());
+            let saved = live::rollback_triangle_publication(pool,&retry,p,&active,&advanced,end,&body,&signal).await.unwrap();
+            let resumed = VerifiedHistory::restore_active_triangle::<B>(&market,&instrument,&saved).await.unwrap();
+            assert_eq!(resumed.encode_checkpoint(&source).unwrap(),body);
+            assert_pending("ready",Some(3600)).await;
             assert_eq!(load(&retry,id).await.unwrap(),original);
         } => result,
         result = &mut server => panic!("loopback stopped: {result:?}"),

@@ -1217,6 +1217,95 @@ pub async fn rollback_triangle_advance(pool: &PgPool, fence: &WarmupLease, profi
 }
 
 #[cfg(feature = "replay-test-support")]
+pub async fn rollback_triangle_publication(pool: &PgPool, fence: &WarmupLease, profile: &ActiveAdaptiveSlot,
+    anchor: &ActiveTriangleCheckpoint, old: &ActiveTriangleCheckpoint, next: i64, bytes: &[u8],
+    signal: &setups_detector::triangles::TriangleSetup) -> Result<ActiveTriangleCheckpoint,DbError> {
+    use sqlx::Acquire;
+    use setups_domain::RecommendationDirection;
+
+    async fn counts(conn: &mut sqlx::PgConnection, slot: i64) -> Result<(i64,i64,i64,i64),DbError> {
+        Ok(sqlx::query_as("select (select count(*) from live_setups where adaptive_slot_id=$1),
+            (select count(*) from adaptive_notification_outbox where slot_id=$1),pending_jobs::bigint,pending_bytes::bigint
+            from adaptive_notification_budget where id=1").bind(slot).fetch_one(conn).await?)
+    }
+
+    let (category,symbol) = old.source.instrument.split_once(':').expect("fixture instrument");
+    assert_eq!(signal.direction,match profile.direction.as_str() {
+        "long" => RecommendationDirection::Long, "short" => RecommendationDirection::Short,
+        _ => panic!("invalid triangle direction"),
+    });
+    assert!(signal.open_time_unix >= old.cursor && signal.close_time_unix >= old.emit_from
+        && signal.close_time_unix <= next && signal.open_time_unix + 60 == signal.close_time_unix);
+    let raw = json!(signal);
+    let recommendation = json!({"direction":profile.direction,"selectedCell":profile.selected_cell,
+        "meanExpectancy":profile.mean_expectancy});
+    let payload = json!({"instrument":{"exchange":old.source.venue,"category":category,"symbol":symbol},
+        "raw":raw,"recommendation":recommendation,"externalName":profile.external_name,
+        "chartPresentation":super::outbox::OBSERVED_CHART_PRESENTATION});
+    let mut tx = pool.begin().await?;
+    assert!(stage_first_triangle(&mut tx,fence,profile,anchor.instrument_id,&anchor.source,&anchor.body).await?);
+    assert!(advance_triangle_in(&mut tx,profile,anchor,old.cursor,&old.body).await?);
+    let baseline = counts(&mut tx,profile.slot_id).await?;
+    assert_eq!((baseline.0,baseline.1),(0,0));
+    for (inject,stale) in [(true,false),(false,false),(false,true)] {
+        let mut attempt = tx.begin().await?;
+        if inject {
+            // Rolled back with this savepoint. CHECK runs after the real BEFORE INSERT budget trigger.
+            sqlx::query("alter table adaptive_notification_outbox add constraint triangle_fixture_failure
+                check (raw_close_unix <> 4440) not valid").execute(&mut *attempt).await?;
+        }
+        if !advance_triangle_in(&mut attempt,profile,old,next,bytes).await? {
+            assert!(stale);
+            attempt.rollback().await?;
+            continue;
+        }
+        assert!(!stale);
+        let id: i32 = sqlx::query_scalar("insert into live_setups(exchange_code,category,symbol,algorithm_id,
+            algorithm_version,params,open_time,close_time,close_price,details,adaptive_slot_id,adaptive_generation_id,
+            recommendation,external_name) values($1,$2,$3,$4,$5,$6,to_timestamp($7),to_timestamp($8),$9,$10,$11,$12,$13,$14)
+            returning id")
+            .bind(&old.source.venue).bind(category).bind(symbol).bind(&profile.algorithm_id)
+            .bind(profile.spec["algorithmVersion"].as_str().unwrap()).bind(&old.winner)
+            .bind(signal.open_time_unix as f64).bind(signal.close_time_unix as f64).bind(signal.close_price.to_string())
+            .bind(&raw).bind(profile.slot_id).bind(old.generation_id).bind(&recommendation).bind(&profile.external_name)
+            .fetch_one(&mut *attempt).await?;
+        // Synthetic epoch candles would expire immediately under the production raw-close TTL.
+        let queued = sqlx::query("insert into adaptive_notification_outbox(setup_id,owner_id,algorithm_id,slot_id,
+            generation_id,config_revision,raw_close_unix,expires_at,payload)
+            values($1,$2,$3,$4,$5,$6,$7,clock_timestamp()+interval '60 seconds',$8)")
+            .bind(id).bind(&profile.owner_id).bind(&profile.algorithm_id).bind(profile.slot_id).bind(old.generation_id)
+            .bind(old.control_revision).bind(signal.close_time_unix).bind(&payload).execute(&mut *attempt).await;
+        if inject {
+            let err = queued.unwrap_err();
+            assert_eq!(err.as_database_error().and_then(|e| e.constraint()),Some("triangle_fixture_failure"),"{err}");
+            attempt.rollback().await?;
+            assert_eq!(counts(&mut tx,profile.slot_id).await?,baseline);
+            assert_eq!(read_active_triangle(&mut tx,profile,old.instrument_id).await?.as_ref(),Some(old));
+        } else {
+            assert_eq!(queued?.rows_affected(),1);
+            attempt.commit().await?; // RELEASE SAVEPOINT only
+        }
+    }
+    let saved = read_active_triangle(&mut tx,profile,old.instrument_id).await?.unwrap();
+    assert_eq!(saved.body,bytes);
+    assert_eq!((saved.cursor,saved.watermark,saved.emit_from),(next,old.watermark,old.emit_from));
+    let size: i32 = sqlx::query_scalar("select octet_length(o.payload::text) from live_setups l
+        join adaptive_notification_outbox o on o.setup_id=l.id and o.slot_id=l.adaptive_slot_id
+            and o.generation_id=l.adaptive_generation_id and o.algorithm_id=l.algorithm_id
+        where o.slot_id=$1 and o.generation_id=$2 and o.owner_id=$3 and o.algorithm_id=$4 and o.config_revision=$5
+            and o.raw_close_unix=4440 and o.payload=$6 and o.attempts=0 and l.notification_delivery_status='pending'
+            and l.open_time=to_timestamp(4380) and l.close_time=to_timestamp(4440) and l.details=$7 and l.params=$8
+            and l.recommendation=$9 and l.exchange_code=$10 and l.category=$11 and l.symbol=$12 and l.close_price=$13")
+        .bind(profile.slot_id).bind(old.generation_id).bind(&profile.owner_id).bind(&profile.algorithm_id)
+        .bind(old.control_revision).bind(&payload).bind(&raw).bind(&old.winner).bind(&recommendation)
+        .bind(&old.source.venue).bind(category).bind(symbol).bind(signal.close_price.to_string()).fetch_one(&mut *tx).await?;
+    assert_eq!(counts(&mut tx,profile.slot_id).await?,(1,1,baseline.2+1,baseline.3+i64::from(size)));
+    tx.rollback().await?;
+    assert_eq!(counts(&mut *pool.acquire().await?,profile.slot_id).await?,baseline);
+    Ok(saved)
+}
+
+#[cfg(feature = "replay-test-support")]
 pub async fn rollback_first_triangle(pool: &PgPool, fence: &WarmupLease, candidate: &ActiveAdaptiveSlot,
     instrument: i64, source: &setups_indicators::Identity, body: &[u8]) -> Result<Option<ActiveTriangleCheckpoint>, DbError> {
     let mut tx = pool.begin().await?;
