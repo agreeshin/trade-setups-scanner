@@ -193,8 +193,9 @@ pub fn normalize_config(
         json!(config.min_setups_per_day[0]),
     );
     object.insert("setupMaturity".into(), json!(0));
-    let spec: StudyRequest = serde_json::from_value(config.study).map_err(|e| e.to_string())?;
-    if spec.algorithm_id != algorithm || !registered(algorithm) {
+    let mut spec: StudyRequest = serde_json::from_value(config.study).map_err(|e| e.to_string())?;
+    let directional = crate::optimization::triangle_direction(algorithm).is_some();
+    if spec.algorithm_id != algorithm || (!directional && !registered(algorithm)) {
         return Err("algorithmId differs from process identity".into());
     }
     if spec.instruments.len() > limits.max_instruments
@@ -208,12 +209,12 @@ pub fn normalize_config(
     {
         return Err("continuous instrument/domain resource limit exceeded".into());
     }
-    setups_optimizer::validate_continuous_request(
-        &spec,
-        ContinuousContext {
-            observation_cutoff: to.div_euclid(60) * 60,
-        },
-    )
+    let context = ContinuousContext { observation_cutoff: to.div_euclid(60) * 60 };
+    if directional {
+        setups_optimizer::normalize_continuous_triangles(&mut spec, context)
+    } else {
+        setups_optimizer::validate_continuous_request(&spec, context)
+    }
     .map_err(|e| e.to_string())?;
     config.study = serde_json::to_value(spec).map_err(|e| e.to_string())?;
     for field in ["fromUnix", "toUnix", "minSetupsPerDay", "setupMaturity"] {
@@ -639,15 +640,76 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn native_continuous_auth_and_invalid_config_precede_database() {
-        use tower::ServiceExt;
+    fn test_router() -> axum::Router {
         let state = std::sync::Arc::new(super::ContinuousState {
             pool:sqlx::postgres::PgPoolOptions::new().connect_lazy("postgres://invalid:invalid@127.0.0.1:1/never_connect_test").unwrap(),
             auth:std::sync::Arc::new(crate::auth::SessionAuth::new(&["fixture-key".into()])),config:ContinuousRuntimeConfig::default(),
             notify:std::sync::Arc::new(tokio::sync::Notify::new()),available:std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
         });
-        let app = super::continuous_router(state);
+        super::continuous_router(state)
+    }
+
+    #[tokio::test]
+    async fn directional_continuous_config_is_typed_isolated_and_not_public() {
+        use serde_json::json;
+        use tower::ServiceExt;
+        let runtime = ContinuousRuntimeConfig::default();
+        let app = test_router();
+        for (id, side, opposite, other, own, foreign) in [
+            ("triangles_bullish", "long", "short", "triangles_bearish", "bullishAscending", "bearishAscending"),
+            ("triangles_bearish", "short", "long", "triangles_bullish", "bearishAscending", "bullishAscending"),
+        ] {
+            let mut config = native_config();
+            config.lookback_days = 87_750.0 / 86_400.0; // Not a whole number of minutes.
+            config.study["algorithmId"] = json!(id);
+            config.study["algorithmVersion"] = json!("1");
+            config.study["direction"] = json!(side);
+            config.study["algorithmParams"] = json!({(own):true,"timeframes":["2m","1m"]});
+            config.study["algorithmSearch"] = json!({(own):[true,false],"signalMode":["recognition","retest"]});
+            let normalize = |c| super::normalize_config(c, id, &runtime.optimizer);
+            let normalized = normalize(config.clone()).unwrap();
+            assert_eq!(normalize(normalized.clone()).unwrap(), normalized);
+            assert_eq!(normalized.study["direction"], side);
+            assert_eq!(normalized.study["algorithmId"], id);
+            assert_eq!(normalized.study["algorithmSearch"], config.study["algorithmSearch"]);
+            let params = &normalized.study["algorithmParams"];
+            assert_eq!(params["timeframes"], json!(["2m","1m"]));
+            assert_eq!(params["signalMode"], "recognition");
+            assert_eq!(params[own], true);
+            assert!(params.get(foreign).is_none());
+            for field in ["fromUnix", "toUnix", "minSetupsPerDay", "setupMaturity"] {
+                assert!(normalized.study.get(field).is_none());
+                let mut invalid = config.clone();
+                invalid.study[field] = json!(0);
+                assert!(normalize(invalid).is_err(), "{id} {field}");
+            }
+            assert!(super::normalize_config(config.clone(), other, &runtime.optimizer).is_err());
+            for (field, value) in [
+                ("direction", json!(opposite)), ("algorithmVersion", json!("2")),
+                ("algorithmParams", json!({(foreign):true})), ("algorithmSearch", json!({(foreign):[true]})),
+                ("algorithmSearch", json!({"direction":[side,opposite]})),
+            ] {
+                let mut invalid = config.clone();
+                invalid.study[field] = value;
+                assert!(normalize(invalid).is_err(), "{id} {field}");
+            }
+            assert!(!super::registered(id) && !super::research_algorithm(id));
+            assert_eq!(super::normalize_config_with_runtime(config.clone(), id, &runtime).unwrap_err(), "unknown_algorithm");
+            for (method, suffix, error) in [("PUT", "", "invalid_config"), ("POST", "/start", "unknown_algorithm")] {
+                let request = axum::http::Request::builder().method(method).uri(format!("/v1/continuous-studies/{id}{suffix}"))
+                    .header("x-api-key", "fixture-key").body(axum::body::Body::from(serde_json::to_string(&config).unwrap())).unwrap();
+                let result = app.clone().oneshot(request).await.unwrap();
+                assert_eq!(result.status(), axum::http::StatusCode::BAD_REQUEST);
+                let bytes = axum::body::to_bytes(result.into_body(), 4096).await.unwrap();
+                assert_eq!(serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["error"], error);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn native_continuous_auth_and_invalid_config_precede_database() {
+        use tower::ServiceExt;
+        let app = test_router();
         for authenticated in [false,true] {
             let mut builder = axum::http::Request::builder().method("PUT").uri("/v1/continuous-studies/resistance_short");
             if authenticated {builder = builder.header("x-api-key", "fixture-key");}

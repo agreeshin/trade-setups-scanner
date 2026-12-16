@@ -72,15 +72,15 @@ fn triangle_axes(spec: &StudyRequest, side: Option<TradeDirection>) -> Result<(P
     Ok((decode(&spec.algorithm_params)?, domains))
 }
 
-fn validate_triangle_scope(spec: &StudyRequest) -> Result<(), StudyError> {
-    validation::validate_study_coordinates(spec, false)?;
+fn validate_triangle_scope(spec: &StudyRequest, continuous: bool) -> Result<(), StudyError> {
+    validation::validate_study_coordinates(spec, continuous)?;
     validation::validate_analytics_domains(spec, spec.algorithm_search.values().map(Vec::len).sum())?;
     validation::input_bounds_with_warmup(spec, 0)?;
     Ok(())
 }
 
 pub(crate) fn validate_directional_search(spec: &StudyRequest) -> Result<(), StudyError> {
-    validate_triangle_scope(spec)?;
+    validate_triangle_scope(spec, false)?;
     triangle_axes(spec, Some(spec.direction)).map(drop)
 }
 
@@ -94,10 +94,18 @@ pub fn prepare_directional_triangle_search(spec: &mut StudyRequest) -> Result<()
 }
 
 pub fn admit_manual_triangles(spec: &mut StudyRequest) -> Result<(), StudyError> {
-    validate_triangle_scope(spec)?;
+    validate_triangle_scope(spec, false)?;
     // Expand baseline defaults but preserve the submitted lists in the receipt.
     let side = (spec.algorithm_id != TRIANGLES_IDENTITY.algorithm_id).then_some(spec.direction);
     spec.algorithm_params = triangle_axes(spec, side)?.0;
+    Ok(())
+}
+
+/// Configuration only: continuous windows need not start on a minute boundary.
+pub fn normalize_continuous_triangles(spec: &mut StudyRequest, context: ContinuousContext) -> Result<(), StudyError> {
+    continuous::validate_continuous_context(spec, context)?;
+    validate_triangle_scope(spec, true)?;
+    spec.algorithm_params = triangle_axes(spec, Some(spec.direction))?.0;
     Ok(())
 }
 
@@ -227,7 +235,7 @@ impl Search {
         let normalized_domains;
         let (params, algorithm_search) = if matches!(parameters, SearchParameters::Triangles | SearchParameters::Directional(_)) {
             let side = parameters.triangle_side();
-            if side.is_some() { validate_triangle_scope(spec)?; }
+            if side.is_some() { validate_triangle_scope(spec, false)?; }
             let (params, domains) = triangle_axes(spec, side)?;
             normalized_domains = domains.dimensions().map(|(key, values)| (key.to_owned(), values.to_vec())).collect();
             (params, &normalized_domains)

@@ -543,7 +543,7 @@ pub fn validate_continuous_request(
     validate_continuous_context(spec, context)
 }
 
-fn validate_continuous_context(spec: &StudyRequest, context: ContinuousContext) -> Result<(), StudyError> {
+pub(crate) fn validate_continuous_context(spec: &StudyRequest, context: ContinuousContext) -> Result<(), StudyError> {
     if spec.setup_maturity != 0.0 {
         return Err(invalid("continuous maturity must be locked at zero"));
     }
