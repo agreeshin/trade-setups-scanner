@@ -3548,7 +3548,7 @@ mod evaluation_tests {
             let lease = scheduler::claim_owner(&pool,"first").await.unwrap().unwrap();
             if via_owner && !interrupt_search {
                 assert_eq!(lease.owner_id,id);
-                assert_eq!(Box::pin(first_queued_study(&pool,&lease,&runtime)).await,id);
+                assert_eq!(Box::pin(first_queued_study(&pool,&lease,&runtime)).await.algorithm_id,id);
                 assert!(db::stop(&pool,id,id).await.unwrap());
                 scheduler::drain_stops(&pool,&lease).await.unwrap();
                 scheduler::release(&pool,&lease).await.unwrap();
@@ -4415,7 +4415,8 @@ mod evaluation_tests {
                 and not exists(select 1 from continuous_runtime_artifacts) and not exists(select 1 from continuous_frozen_chunks)")
                 .fetch_one(&pool).await.unwrap());
         }
-        Box::pin(alternating_queued_studies(&pool,&runtime)).await;
+        Box::pin(alternating_queued_studies(&pool,&runtime,"triangle-queue",[&[0.6],&[0.8]],1.125,4)).await;
+        Box::pin(alternating_queued_studies(&pool,&runtime,"triangle-mixed",[&[0.6,0.9],&[0.8,1.0,1.2]],1.5,8)).await;
         pool.close().await;
     }
 
@@ -4497,22 +4498,24 @@ mod evaluation_tests {
         let _ = server.await;
     }
 
-    async fn alternating_queued_studies(pool:&sqlx::PgPool,runtime:&crate::continuous::ContinuousRuntimeConfig) {
+    async fn alternating_queued_studies(pool:&sqlx::PgPool,runtime:&crate::continuous::ContinuousRuntimeConfig,
+        owner:&str, frequencies:[&[f64];2], short_gate:f64, turns:usize) {
         use setups_db::continuous::{self as db,scheduler};
-        let owner = "triangle-queue";
-        let algorithms = [("triangles_bullish",0.6,120),("triangles_bearish",0.8,180)];
-        for (id,frequency,seconds) in algorithms {
+        let algorithms = [("triangles_bullish",frequencies[0],120,1.125),("triangles_bearish",frequencies[1],180,short_gate)];
+        for (id,list,seconds,gate) in algorithms {
             // Reuse the normalized single-side fixture, not a previously prepared job.
             let mut config = sqlx::query_scalar::<_,serde_json::Value>("select config from continuous_processes
                 where owner_id=$1 and algorithm_id=$1").bind(id).fetch_one(pool).await.unwrap();
-            config["minSetupsPerDay"] = json!([frequency]);
+            config["minSetupsPerDay"] = json!(list);
+            config["minMeanExpectancy"] = json!(gate);
             config["study"]["maxSeconds"] = json!(seconds);
             let config = crate::continuous::normalize_config(serde_json::from_value(config).unwrap(),id,&runtime.optimizer).unwrap();
-            assert!(db::configure(pool,owner,id,&json!(config),&[frequency]).await.unwrap());
+            assert!(db::configure(pool,owner,id,&json!(config),list).await.unwrap());
             assert!(db::start(pool,owner,id).await.unwrap());
         }
-        let mut order = Vec::new();
-        for turn in 0..4 {
+        let mut positions = [0usize;2];
+        let mut previous = None;
+        for turn in 0..turns {
             // Both sides must be eligible, not just the one outside its post-finalize cooldown.
             if turn != 0 { tokio::time::sleep(std::time::Duration::from_millis(1050)).await; }
             assert_eq!(sqlx::query_scalar::<_,i64>("select count(*) from continuous_processes p where owner_id=$1
@@ -4521,30 +4524,45 @@ mod evaluation_tests {
                 .bind(owner).fetch_one(pool).await.unwrap(),2);
             let lease = scheduler::claim_owner(pool,"alternating").await.unwrap().unwrap();
             assert_eq!(lease.owner_id,owner);
-            order.push(first_queued_study(pool,&lease,runtime).await);
-            if turn == 3 {
-                for (id,_,_) in algorithms { assert!(db::stop(pool,owner,id).await.unwrap()); }
+            let job = first_queued_study(pool,&lease,runtime).await;
+            let index = algorithms.iter().position(|a| a.0==job.algorithm_id).unwrap();
+            assert_ne!(previous,Some(index));
+            previous = Some(index);
+            let (_,list,seconds,gate) = algorithms[index];
+            assert_eq!(job.config["minMeanExpectancy"],gate);
+            assert_eq!(job.spec["maxSeconds"],seconds);
+            assert_eq!(job.spec["minSetupsPerDay"],list[positions[index]]);
+            positions[index] = (positions[index]+1)%list.len();
+            // The unselected process must retain its cursor even when its peer failed the quality gate.
+            for (i,(id,_,_,_)) in algorithms.iter().enumerate() {
+                let cursor = sqlx::query_scalar::<_,i32>("select next_slot from continuous_processes where owner_id=$1
+                    and algorithm_id=$2 and retry_count=0 and error is null and desired_running")
+                    .bind(owner).bind(id).fetch_one(pool).await.unwrap();
+                assert_eq!(cursor,positions[i] as i32);
+            }
+            if turn+1 == turns {
+                for (id,_,_,_) in algorithms { assert!(db::stop(pool,owner,id).await.unwrap()); }
                 scheduler::drain_stops(pool,&lease).await.unwrap();
             }
             scheduler::release(pool,&lease).await.unwrap();
         }
-        assert_ne!(order[0],order[1]);
-        assert_eq!(order[..2],order[2..]);
-        for (id,frequency,seconds) in algorithms {
+        for (id,list,seconds,gate) in algorithms {
             let counts = sqlx::query_as::<_,(i64,i64,i64,i64)>("select count(distinct g.id),count(distinct s.id),
                 count(distinct g.slot_id),count(distinct h.generation_id) from continuous_generations g
                 join optimization_studies s on s.id=g.study_id and s.continuous_generation_id=g.id and s.spec=g.spec
-                join adaptive_profile_handoffs h on h.generation_id=g.id and h.owner_id=g.owner_id and h.slot_id=g.slot_id
-                where g.owner_id=$1 and g.algorithm_id=$2 and g.accepted and h.status='pending'
-                and g.spec->'minSetupsPerDay'=$3 and g.spec->'maxSeconds'=$4 and g.result->'best'=s.result->'best'
-                and g.result->'recommendation'->>'direction'=g.spec->>'direction'")
-                .bind(owner).bind(id).bind(json!(frequency)).bind(json!(seconds)).fetch_one(pool).await.unwrap();
-            assert_eq!(counts,(2,2,1,2));
+                left join adaptive_profile_handoffs h on h.generation_id=g.id
+                where g.owner_id=$1 and g.algorithm_id=$2 and g.accepted=$3
+                and (h.generation_id is null or (h.status='pending' and h.owner_id=g.owner_id and h.slot_id=g.slot_id))
+                and g.spec->'maxSeconds'=$4 and g.result->'best'=s.result->'best'
+                and (not g.accepted or g.result->'recommendation'->>'direction'=g.spec->>'direction')")
+                .bind(owner).bind(id).bind(gate==1.125).bind(json!(seconds)).fetch_one(pool).await.unwrap();
+            let n = (turns/2) as i64;
+            assert_eq!(counts,(n,n,list.len() as i64,if gate==1.125 {n} else {0}));
         }
     }
 
     async fn first_queued_study(pool:&sqlx::PgPool, lease:&setups_db::continuous::scheduler::OwnerLease,
-        runtime:&crate::continuous::ContinuousRuntimeConfig) -> String {
+        runtime:&crate::continuous::ContinuousRuntimeConfig) -> setups_db::continuous::scheduler::ChainJob {
         use setups_db::continuous::recovery;
         let counts = async || sqlx::query_as::<_,(i64,i64,i64)>("select (select count(*) from continuous_generations),
             (select count(*) from optimization_studies),(select count(*) from adaptive_profile_handoffs)")
@@ -4586,23 +4604,32 @@ mod evaluation_tests {
         server.abort(); let _ = server.await;
         crate::resources::ComputeBudget::process().assert_compute_released();
         assert!(recovery::active_job(pool,lease).await.unwrap().is_none());
-        assert_eq!(counts().await,(generations+1,studies+1,handoffs+1));
-        let result = sqlx::query_scalar::<_,serde_json::Value>("select s.result from continuous_generations g
+        let accepted = job.config["minMeanExpectancy"]==1.125;
+        if lease.owner_id==job.algorithm_id { assert!(accepted); }
+        assert_eq!(counts().await,(generations+1,studies+1,handoffs+i64::from(accepted)));
+        let (result,artifact) = sqlx::query_as::<_,(serde_json::Value,i64)>("select s.result,g.expectancy_artifact_id from continuous_generations g
             join optimization_studies s on s.id=g.study_id and s.continuous_generation_id=g.id
             join continuous_slots slot on slot.id=g.slot_id and slot.owner_id=g.owner_id and slot.algorithm_id=g.algorithm_id
-            join adaptive_profile_handoffs h on h.generation_id=g.id and h.status='pending' and h.owner_id=g.owner_id and h.slot_id=g.slot_id
+            left join adaptive_profile_handoffs h on h.generation_id=g.id
             join continuous_processes p on p.owner_id=g.owner_id and p.algorithm_id=g.algorithm_id
             where g.id=$1 and s.id=$2 and g.execution_started_at=$3 and g.research_deadline=$4 and g.observation_cutoff=$5
             and g.owner_id=$8 and g.slot_id=$9 and g.algorithm_id=$10 and s.owner_id=g.owner_id
             and s.algorithm_id=g.algorithm_id and s.continuous_slot_id=g.slot_id and slot.min_setups_per_day=(g.spec->>'minSetupsPerDay')::numeric
-            and g.spec=$6 and s.spec=g.spec and g.status='completed' and s.status='completed' and g.accepted
-            and g.result->'recommendation'->>'direction'=$7 and g.result->'best'=s.result->'best'
+            and g.spec=$6 and s.spec=g.spec and g.status='completed' and s.status='completed' and g.accepted=$11
+            and g.result->'best'=s.result->'best' and g.result->>'meanExpectancy'='1.125'
+            and case when g.accepted then h.status='pending' and h.owner_id=g.owner_id and h.slot_id=g.slot_id
+                and g.result->'recommendation'->>'direction'=$7
+                else h.generation_id is null and g.result->>'recommendation' is null end
             and p.active_generation_id is null and p.active_study_id is null")
             .bind(job.generation_id).bind(job.study_id).bind(start).bind(job.research_deadline).bind(job.observation_cutoff)
-            .bind(job.spec).bind(side).bind(&lease.owner_id).bind(job.slot_id).bind(&job.algorithm_id).fetch_one(pool).await.unwrap();
+            .bind(&job.spec).bind(side).bind(&lease.owner_id).bind(job.slot_id).bind(&job.algorithm_id).bind(accepted).fetch_one(pool).await.unwrap();
+        if !accepted {
+            let original = setups_db::study_display::original_observed(pool,&lease.owner_id,job.study_id,Some(artifact),"UTC").await.unwrap().unwrap();
+            assert!(original.daily.iter().any(|day| day.mean_r==Some(2.0)));
+        }
         assert_eq!(result["best"]["trialIndex"],if side=="long" {0} else {1});
         assert_eq!(result["detectorPasses"],4);
-        job.algorithm_id
+        job
     }
 
     async fn mock_market(pause:Option<(sqlx::PgPool,i64,i64,std::sync::Arc<std::sync::atomic::AtomicBool>)>, bybit: bool,
