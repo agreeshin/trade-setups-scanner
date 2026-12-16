@@ -1337,6 +1337,9 @@ mod tests {
         use std::collections::HashMap;
         use PageOutcome::{Advanced, Waiting};
         let (publish, available) = tokio::sync::watch::channel(1020_i64);
+        // Numeric fixed uses UTC, while the triangle clock below exercises the epoch fixture.
+        let numeric_end = chrono::Utc::now().timestamp().div_euclid(60) * 60 - 300;
+        let numeric_start = numeric_end - 600;
         let reads = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let trace = reads.clone();
         let app = Router::new().route("/v1/instruments", get(|| async {
@@ -1354,6 +1357,14 @@ mod tests {
             let id = q["instrumentId"];
             let from = q["fromUnix"];
             trace.lock().unwrap().push((id, from));
+            if q["toUnix"] >= numeric_start {
+                let begin = from.max(numeric_start - 600).max(q.get("afterUnix").map_or(0, |after| after + 60));
+                let candles: Vec<_> = (begin..q["toUnix"].min(numeric_end)).step_by(60).map(|at| {
+                    json!({"instrumentId":id,"source":"fixture","openTimeUnix":at,
+                        "open":"70","high":"70","low":"70","close":"70","volume":"1","quoteTurnover":"70"})
+                }).collect();
+                return std::future::ready(Json(json!({"candles":candles,"nextCursorUnix":null})));
+            }
             let mut end = q["toUnix"].min(*available.borrow());
             if id == 1 && from >= 840 { end = end.min(from + 60); }
             let candles: Vec<_> = (from..end).step_by(60).map(|at| {
@@ -1363,7 +1374,7 @@ mod tests {
                     "close":c.close.to_string(),"volume":"1","quoteTurnover":"0"})
             }).collect();
             let next = (end > from && end < q["toUnix"]).then_some(end - 60);
-            async move { Json(json!({"candles":candles,"nextCursorUnix":next})) }
+            std::future::ready(Json(json!({"candles":candles,"nextCursorUnix":next})))
         }));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let market = MarketDataClient::new(format!("http://{}", listener.local_addr().unwrap()), "fixture");
@@ -1423,14 +1434,14 @@ mod tests {
                 db.close().await;
             }
             // Both mirrored signals open exactly at admission. Only close makes them visible.
-            for recovery in [None, Some(false), Some(true)] {
+            for (recovery, mixed) in [(None,false), (Some(false),false), (Some(true),false), (Some(false),true)] {
                 let timer_recovery = recovery == Some(true);
                 use setups_domain::parameter_metadata::{ALGORITHMS, FixedLivePath};
                 use std::{sync::Arc, time::Duration};
                 let db = database().await;
                 let pool = &db.pool;
                 setups_db::settings_set(pool, "live", &json!({"enabled":true})).await.unwrap();
-                // Exercise the real fixed catalog/status loop, not numeric history ingestion.
+                // Only the mixed case admits numeric history ingestion.
                 for entry in ALGORITHMS {
                     if matches!(entry.fixed, FixedLivePath::Numeric { .. }) {
                         setups_db::settings_set(pool, &format!("algorithm:{}", entry.identity.algorithm_id),
@@ -1439,6 +1450,18 @@ mod tests {
                 }
                 for id in ["triangles_bullish", "triangles_bearish"] {
                     setups_db::settings_set(pool, &format!("algorithm:{id}"), &valid).await.unwrap();
+                }
+                if mixed {
+                    let params = setups_domain::AlgorithmParams::Spike(setups_domain::SpikeParams::default());
+                    setups_db::settings_set(pool, "algorithm:price_volume_spike", &json!({"enabled":true,"params":params})).await.unwrap();
+                    let algorithms = crate::live::active_live_algorithms(pool).await.unwrap();
+                    assert_eq!(algorithms.len(), 1);
+                    for id in [1,2] {
+                        let key = super::super::checkpoint_key(id, &algorithms[0]);
+                        setups_db::settings_set(pool, &key, &json!({"configHash":algorithms[0].config_hash,
+                            "nextUnix":numeric_start,"warmupFromUnix":numeric_start-600,
+                            "consumedThroughUnix":numeric_start,"reconstructionSeedOpenUnix":null})).await.unwrap();
+                    }
                 }
                 let reserve = budget.fixed_reserve();
                 let stopped = Arc::new(AtomicBool::new(false));
@@ -1531,7 +1554,7 @@ mod tests {
                                 if let Some(status) = setups_db::settings_get(pool, "live-status").await.unwrap() {
                                     assert_eq!(status["lastError"], json!(null), "{status}");
                                     assert!(status["lastScanAt"].is_string());
-                                    assert_eq!(status["scanned"], 0);
+                                    assert_eq!(status["scanned"], if mixed { 2 } else { 0 });
                                     break;
                                 }
                                 tokio::time::sleep(Duration::from_millis(10)).await;
@@ -1562,6 +1585,26 @@ mod tests {
                                 assert_eq!(budget.try_acquire(slots, 1 << 30, 0).unwrap().threads(), slots);
                             }
                             if timer_recovery { continue; } // no Notify until both instruments have caught up
+                        }
+                        if mixed && round == 1 {
+                            for id in [1,2] {
+                                let key = format!("live-checkpoint:{id}");
+                                let wait = async {
+                                    loop {
+                                        let cp = setups_db::settings_get(pool, &key).await.unwrap().unwrap();
+                                        if cp["nextUnix"] == numeric_end {
+                                            assert_eq!(cp["consumedThroughUnix"], numeric_end);
+                                            assert_eq!(cp["warmupFromUnix"], numeric_start - 600);
+                                            break;
+                                        }
+                                        tokio::time::sleep(Duration::from_millis(20)).await;
+                                    }
+                                };
+                                if tokio::time::timeout(Duration::from_secs(5), wait).await.is_err() {
+                                    panic!("{key} did not reach {numeric_end}: {:?}, status {:?}",
+                                        setups_db::settings_get(pool, &key).await, setups_db::settings_get(pool, "live-status").await);
+                                }
+                            }
                         }
                         if round == 2 { stopped.store(true, Ordering::SeqCst); }
                         notify.notify_waiters();
