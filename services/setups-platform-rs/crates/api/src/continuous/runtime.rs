@@ -815,6 +815,8 @@ type WinnerReplayFixture = Arc<dyn Fn(&StudyRequest, &core::StudyInput, &StudyCa
 #[derive(Clone,Default)]
 struct Persistence {
     #[cfg(test)]
+    directional_now: Option<chrono::DateTime<chrono::Utc>>,
+    #[cfg(test)]
     after_success:Option<PersistenceFault>,
     #[cfg(test)]
     winner_replay_fixture: Option<WinnerReplayFixture>,
@@ -872,7 +874,7 @@ async fn run_owner(pool:&PgPool,lease:&OwnerLease,url:&str,key:&str,config:&Cont
     // Keep renewing while cooperative CPU/materialization work joins, including Stop.
     let monitor_stop=CancellationToken::new();
     let monitor=tokio::spawn(monitor_job(pool.clone(),job.clone(),cancel.clone(),monitor_stop.clone(),claim_started));
-    let outcome=run_chain(pool,&job,url,key,config,&cancel,stop,persistence,#[cfg(test)] chrono::Utc::now()).await;
+    let outcome=run_chain(pool,&job,url,key,config,&cancel,stop,persistence,#[cfg(test)] persistence.directional_now.unwrap_or_else(chrono::Utc::now)).await;
     monitor_stop.cancel();
     let monitor_reason=monitor.await.map_err(|error|JobError::new("monitor_failed",error.to_string()))?;
     // A final current=false can race a successful finalizer clearing its pointer.
@@ -1084,6 +1086,25 @@ async fn change_phase(pool:&PgPool,job:&ChainJob,phase:&str,persistence:&Persist
         println!("continuous chain phase: generation={} study={} phase={phase}",job.generation_id,job.study_id);
         Ok(())
     }else{Err(interrupted())}
+}
+
+#[cfg(test)]
+pub(crate) async fn run_owner_offline(pool:&PgPool,lease:&OwnerLease,config:&ContinuousRuntimeConfig,
+    stop:&CancellationToken,now:chrono::DateTime<chrono::Utc>)->Result<(),JobError> {
+    let persistence = Persistence {
+        directional_now: Some(now),
+        after_success: Some(Arc::new(|stage| {
+            assert_ne!(stage,"prepare_next", "checkpoint recovery must use the active job");
+            Ok(())
+        })),
+        ..Persistence::default()
+    };
+    let (pool,lease,config,stop) = (pool.clone(),lease.clone(),config.clone(),stop.clone());
+    let claim_started = LeaseInstant::now();
+    // Match the owner worker's task boundary rather than nesting its stack inside the fixture.
+    tokio::spawn(async move {
+        run_owner(&pool,&lease,"http://127.0.0.1:0","unused",&config,&stop,claim_started,&persistence).await
+    }).await.unwrap()
 }
 
 #[cfg(test)]
@@ -2207,7 +2228,7 @@ mod persistence_tests {
                     return Err(sqlx::Error::PoolTimedOut.into());
                 }
                 Ok(())
-            })) };
+            })), ..Persistence::default() };
             let no_market = "http://127.0.0.1:1";
             let error = run_chain(&pool,&job,no_market,"unused",&config,&cancel,&shutdown,&lose_ack,chrono::Utc::now()).await.unwrap_err();
             assert_eq!(error.code,"persistence_unconfirmed", "{error:?}");
@@ -2228,7 +2249,7 @@ mod persistence_tests {
             let resumed = Persistence { winner_replay_fixture: Some(fixture), after_success: Some(Arc::new(|stage| {
                 assert!(!matches!(stage, "initial_checkpoint" | "checkpoint" | "finish_search" | "replay"));
                 Ok(())
-            })) };
+            })), ..Persistence::default() };
             run_owner(&pool,&lease,no_market,"unused",&config,&shutdown,LeaseInstant::now(),&resumed).await.unwrap();
             assert_eq!(passes.load(Ordering::SeqCst),1);
             let done = sqlx::query("select status,study_id,observation_cutoff,research_deadline,result,error from continuous_generations where id=$1")

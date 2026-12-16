@@ -3523,13 +3523,13 @@ mod evaluation_tests {
         let cancel = CancellationToken::new();
         let mut previous_gate = None;
         let mut previous_batch = None;
-        for ((id, side, losses, threshold, min_closed, expired, integrated), interrupt_search, unified) in [("triangles_bullish", "long"), ("triangles_bearish", "short")]
+        for ((id, side, losses, threshold, min_closed, expired, integrated), interrupt_search, unified, via_owner) in [("triangles_bullish", "long"), ("triangles_bearish", "short")]
             .into_iter().flat_map(|(id, side)| [(0,1.125), (0,1.5), (1,1.125), (3,1.125), (1,1.5), (3,1.5)]
                 .map(|(losses,threshold)| (id, side, losses, threshold, 1, false, false)).into_iter()
                 .chain([(id, side, 0, 1.125, 2, false, false), (id, side, 0, 1.125, 1, true, false)])
                 .chain([(1.125,1),(1.5,1),(1.125,2)].map(|(t,m)| (id,side,0,t,m,false,true)))
-                .flat_map(|case| std::iter::once((case,false,false)).chain(case.6.then_some((case,false,true))))
-                .chain([false,true].map(|unified| ((id,side,0,1.125,1,false,true),true,unified)))) {
+                .flat_map(|case| std::iter::once((case,false,false,false)).chain(case.6.then_some((case,false,true,false))))
+                .chain([(false,false),(true,false),(true,true)].map(|(unified,owner)| ((id,side,0,1.125,1,false,true),true,unified,owner)))) {
             let market = mixed_market().1;
             let config = serde_json::from_value(json!({
                 "minMeanExpectancy":threshold,
@@ -3915,16 +3915,29 @@ mod evaluation_tests {
                 assert_eq!(prefix.best.unwrap().trial_index,0);
                 budget.assert_compute_released();
                 scheduler::release(&pool,&next).await.unwrap();
-                let next = scheduler::claim_owner(&pool,"resume-chain").await.unwrap().unwrap();
-                scheduler::recover_owner(&pool,&next).await.unwrap();
+                let ids = async || sqlx::query_as::<_,(Vec<i64>,Vec<i64>)>("select
+                    array(select id from continuous_generations order by id),
+                    array(select id from optimization_studies order by id)").fetch_one(&pool).await.unwrap();
+                let before = if via_owner { Some(ids().await) } else { None };
+                let next = scheduler::claim_owner(&pool,if via_owner {"resume-owner"} else {"resume-chain"}).await.unwrap().unwrap();
                 assert!(next.token > resumed.lease.token);
                 let now = deadline-chrono::Duration::seconds(5);
-                assert!(chain(&resumed,now,&cancel,&shutdown).await.is_err());
-                let resumed = recovery::active_job(&pool,&next).await.unwrap().unwrap();
-                assert_eq!(identity(&resumed),identity(&job));
-                assert_eq!(resumed.research_deadline,Some(deadline));
-                assert_eq!(recovery::load(&pool,&resumed,&identity(&resumed)).await.unwrap().checkpoint.unwrap(),bytes);
-                if unified {
+                let resumed = if let Some(before) = before {
+                    // Give the new executor only its lease. It must discover and fence the interrupted head itself.
+                    crate::continuous::runtime::run_owner_offline(&pool,&next,&runtime,&shutdown,now).await.unwrap();
+                    assert_eq!(ids().await,before);
+                    ComputeBudget::process().assert_compute_released();
+                    None
+                } else {
+                    scheduler::recover_owner(&pool,&next).await.unwrap();
+                    assert!(chain(&resumed,now,&cancel,&shutdown).await.is_err());
+                    let resumed = recovery::active_job(&pool,&next).await.unwrap().unwrap();
+                    assert_eq!(identity(&resumed),identity(&job));
+                    assert_eq!(resumed.research_deadline,Some(deadline));
+                    assert_eq!(recovery::load(&pool,&resumed,&identity(&resumed)).await.unwrap().checkpoint.unwrap(),bytes);
+                    Some(resumed)
+                };
+                if unified && let Some(resumed) = &resumed {
                     let process = ComputeBudget::process();
                     assert!(offline(&job,now,&cancel,&shutdown).await.is_err());
                     assert_eq!(offline(&resumed,now,&stop,&shutdown).await.unwrap_err().code,"chain_interrupted");
@@ -3935,9 +3948,12 @@ mod evaluation_tests {
                     assert_eq!(recovery::load(&pool,&resumed,&identity(&resumed)).await.unwrap().checkpoint.unwrap(),bytes);
                     offline(&resumed,now,&cancel,&shutdown).await.unwrap();
                     process.assert_compute_released();
+                }
+                if unified {
                     let saved = async || sqlx::query_as::<_,(serde_json::Value,String,String,String)>("select s.result,g.xmin::text,s.xmin::text,h.xmin::text
                         from continuous_generations g join optimization_studies s on s.id=g.study_id
-                        join adaptive_profile_handoffs h on h.generation_id=g.id and h.status='pending'
+                        join adaptive_profile_handoffs h on h.generation_id=g.id and h.status='pending' and h.owner_id=g.owner_id
+                        and h.slot_id=g.slot_id and h.version=1 and h.error is null
                         where g.id=$1 and s.id=$2 and g.research_deadline=$3 and g.lease_token=$4 and g.status='completed' and g.accepted
                         and g.result->'best'=s.result->'best' and g.result->'recommendation'->>'direction'=$5
                         and g.expectancy_artifact_id is not null and not exists(select 1 from continuous_runtime_artifacts where generation_id=g.id)")
@@ -3949,15 +3965,18 @@ mod evaluation_tests {
                     let mut reference = reference;
                     reference.progress.elapsed_seconds = result.progress.elapsed_seconds;
                     assert_eq!(result,reference);
-                    offline(&resumed,late,&cancel,&shutdown).await.unwrap();
-                    assert_eq!(saved().await,committed);
-                    process.assert_compute_released();
+                    if let Some(resumed) = resumed {
+                        offline(&resumed,late,&cancel,&shutdown).await.unwrap();
+                        assert_eq!(saved().await,committed);
+                    }
+                    ComputeBudget::process().assert_compute_released();
                     budget.assert_compute_released();
                     assert!(db::stop(&pool,id,id).await.unwrap());
                     scheduler::drain_stops(&pool,&next).await.unwrap();
                     scheduler::release(&pool,&next).await.unwrap();
                     continue;
                 }
+                let resumed = resumed.unwrap();
                 let saves = Arc::new(std::sync::atomic::AtomicUsize::new(0));
                 let count = saves.clone();
                 let hook = Arc::new(move |stage: &'static str| {
