@@ -1598,7 +1598,7 @@ fn select_robust_cell_inner(
     Ok(best)
 }
 
-fn evaluate_gate(
+pub(crate) fn evaluate_gate(
     spec: &StudyRequest,
     result: &ContinuousEvaluation,
     minimum_mean_r: f64,

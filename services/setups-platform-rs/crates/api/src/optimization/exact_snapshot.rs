@@ -3516,10 +3516,12 @@ mod evaluation_tests {
         runtime.optimizer.max_snapshot_bytes = 8 << 30;
         let budget = ComputeBudget::new(0, 0, 64 << 20);
         let cancel = CancellationToken::new();
-        for (id, side, losses) in [("triangles_bullish", "long"), ("triangles_bearish", "short")]
-            .into_iter().flat_map(|(id, side)| [0, 1, 3].map(|losses| (id, side, losses))) {
+        for (id, side, losses, threshold) in [("triangles_bullish", "long"), ("triangles_bearish", "short")]
+            .into_iter().flat_map(|(id, side)| [(0,1.125), (0,1.5), (1,1.125), (3,1.125)]
+                .map(|(losses,threshold)| (id, side, losses, threshold))) {
             let market = mixed_market().1;
             let config = serde_json::from_value(json!({
+                "minMeanExpectancy":threshold,
                 "lookbackDays":1.0/64.0,"minSetupsPerDay":[0.6],"adaptiveEnabled":false,
                 "study":{"algorithmId":id,"algorithmVersion":"1","direction":side,"seed":42,"maxSeconds":120,
                     "maxTrials":2,"analyticsSearch":{"timeShiftMinutes":[0,1]},
@@ -3734,7 +3736,8 @@ mod evaluation_tests {
             assert_eq!(recovered.evaluation.summary,best.support);
             assert_eq!(recovered.evaluation.matrix,best.matrix);
             drop(recovered);
-            let (analysis, selected) = analyze(&resumed).await.unwrap();
+            assert_eq!(resumed.config["minMeanExpectancy"].as_f64(),Some(threshold));
+            let (analysis, selected, accepted) = analyze(&resumed).await.unwrap();
             assert_eq!(analysis.evaluation.matrix,best.matrix);
             assert_eq!(analysis.evaluation.summary,best.support);
             let expected_pair = core::select_robust_cell(&best.matrix,&[5.,10.],&[5.,10.],1).unwrap().unwrap();
@@ -3742,6 +3745,11 @@ mod evaluation_tests {
             assert_eq!((best.trial_index,best.analytics.time_shift_minutes),if side == "long" { (0,0) } else { (1,1) });
             assert_eq!(analysis.evaluation.matrix.iter().map(|cell| cell.risk_expectancy.unwrap()).collect::<Vec<_>>(),[1.,0.5,2.,1.]);
             assert_eq!((selected.tp_pct,selected.sl_pct,selected.raw_r,selected.mean_r),(10.,5.,2.,1.125));
+            assert_eq!(accepted,threshold == 1.125, "{id} threshold={threshold}");
+            let head = recovery::active_job(&pool,&next).await.unwrap().unwrap();
+            assert_eq!(identity(&head),identity(&job));
+            let state = recovery::load(&pool,&head,&identity(&head)).await.unwrap();
+            assert!(state.replay_committed && state.gate.is_none());
             budget.assert_compute_released();
             assert_eq!(batch().await,saved_batch);
             sqlx::query("update optimization_studies set result=jsonb_set(result,'{best,provenance,snapshotHash}',to_jsonb('wrong'::text)) where id=$1")

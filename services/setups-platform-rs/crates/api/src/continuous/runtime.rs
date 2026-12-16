@@ -66,10 +66,12 @@ fn directional_digest(job: &ChainJob, best: &core::StudyBest, raw: &core::Direct
 pub(crate) async fn analyze_directional_replay(
     pool: &PgPool, job: &ChainJob, config: &ContinuousRuntimeConfig,
     budget: &Arc<crate::resources::ComputeBudget>, cancel: &CancellationToken,
-) -> Result<(core::ContinuousEvaluation, core::RobustCell), JobError> {
+) -> Result<(core::ContinuousEvaluation, core::RobustCell, bool), JobError> {
     use snapshot::exact::ExactSnapshot;
     if cancel.is_cancelled() { return Err(interrupted()); }
     let (spec, _) = super::frozen::directional::validate(pool, job, config).await?;
+    let minimum_mean_r = job.config["minMeanExpectancy"].as_f64()
+        .ok_or_else(|| JobError::new("invalid_persisted_config", "Missing directional mean threshold"))?;
     let best = read_directional_result(pool, job, &spec, config, budget).await?
         .and_then(|result| result.best).ok_or_else(|| JobError::new("winner_missing", "No completed directional winner"))?;
     let params = json!(best.params);
@@ -85,7 +87,7 @@ pub(crate) async fn analyze_directional_replay(
     let raw = load_directional_replay(pool, job, &spec, input.context, &best, &limits, &persistence).await?;
     let (output, _) = blocking(cancel, None, move |token| {
         let _grant = grant;
-        core::analyze_directional_replay(&input.spec, input.context, &best, &raw,
+        core::analyze_directional_replay(&input.spec, input.context, &best, &raw, minimum_mean_r,
             ExactSnapshot::catalog_rows(&input.catalog), ExactSnapshot::prefixes(&input.snapshots), &limits, &token)
     }).await?;
     if cancel.is_cancelled() { return Err(interrupted()); }

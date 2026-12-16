@@ -524,10 +524,11 @@ fn directional_candidate(spec: &StudyRequest, context: ContinuousContext, best: 
 /// Consume committed signals directly. Only the candle projection is rebuilt.
 pub fn analyze_directional_replay<'a, I: Iterator<Item = (i64, Option<ExactOhlcv>)> + Clone>(
     spec: &StudyRequest, context: ContinuousContext, best: &StudyBest, raw: &DirectionalWinnerReplay,
+    minimum_mean_r: f64,
     catalog: impl Iterator<Item = (i64, &'a str, &'a str, &'a str)>,
     prefixes: impl ExactSizeIterator<Item = TrianglePrefix<I>>,
     limits: &StudyLimits, cancel: &CancelToken,
-) -> Result<Option<(ContinuousEvaluation, RobustCell)>, StudyError> {
+) -> Result<Option<(ContinuousEvaluation, RobustCell, bool)>, StudyError> {
     let candidate = directional_candidate(spec, context, best)?;
     if raw.context != context || raw.from_unix != spec.from_unix || raw.to_unix != spec.to_unix
         || raw.provenance != best.provenance || raw.params != best.params
@@ -563,7 +564,12 @@ pub fn analyze_directional_replay<'a, I: Iterator<Item = (i64, Option<ExactOhlcv
         } else {
             select_robust_cell(matrix, &spec.tp_levels, &spec.sl_levels, spec.min_closed_per_cell)
         }?.ok_or_else(|| invalid("directional winner has no robust cell"))?;
-        Ok(Some((evaluation, selected)))
+        let accepted = match continuous::evaluate_gate(spec, &evaluation, minimum_mean_r)? {
+            None => false,
+            Some(cell) if cell == selected => true,
+            Some(_) => return Err(StudyError::InvalidInput("directional gate selected a different cell".into())),
+        };
+        Ok(Some((evaluation, selected, accepted)))
     })
 }
 
