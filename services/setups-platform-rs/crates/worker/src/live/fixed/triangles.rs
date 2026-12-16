@@ -1424,7 +1424,7 @@ mod tests {
                 db.close().await;
             }
             // Both mirrored signals open exactly at admission. Only close makes them visible.
-            {
+            for timer_recovery in [false, true] {
                 use setups_domain::parameter_metadata::{ALGORITHMS, FixedLivePath};
                 use std::{sync::Arc, time::Duration};
                 let db = database().await;
@@ -1448,12 +1448,31 @@ mod tests {
                 let slots = budget.try_acquire(usize::MAX, 0, 0).unwrap().threads();
                 let now = std::sync::atomic::AtomicI64::new(660_000);
                 let (send, mut received) = tokio::sync::mpsc::channel(2);
-                let worker = startup.run(CurrentCutoff, &stopped, &notify, || now.load(Ordering::SeqCst), |item, pass| {
+                let mut timer_start = None;
+                let clock = || {
+                    let ms = now.load(Ordering::SeqCst);
+                    if ms == 779_900 {
+                        // Finish the denied pass in the same minute. Measure until the next
+                        // pass starts, excluding any time spent reading candles or writing PG.
+                        timer_start = Some(std::time::Instant::now());
+                        now.store(780_000, Ordering::SeqCst);
+                    } else if let Some(start) = timer_start.take() {
+                        assert_eq!(ms, 780_000);
+                        assert!(start.elapsed() >= Duration::from_millis(100));
+                    }
+                    ms
+                };
+                let worker = startup.run(CurrentCutoff, &stopped, &notify, clock, |item, pass| {
+                    if timer_recovery && item.id == 2 && matches!(&pass.long,
+                        Err(WorkerError::Source(s)) if s == "fixed triangle memory budget exhausted") {
+                        now.store(779_900, Ordering::SeqCst);
+                    }
                     send.try_send((item.id, pass.long, pass.short)).unwrap();
                 });
                 let drive = async {
                     let mut ids = Vec::new();
-                    for (round, expected) in [Advanced(660), Advanced(720), Waiting].into_iter().enumerate() {
+                    let recovered = if timer_recovery { 780 } else { 720 };
+                    for (round, expected) in [Advanced(660), Advanced(recovered), Waiting].into_iter().enumerate() {
                         for id in [1,2] {
                             let (actual, long, short) = received.recv().await.unwrap();
                             assert_eq!(actual, id);
@@ -1462,7 +1481,7 @@ mod tests {
                         }
                         let heads = sqlx::query_as::<_,(i64,i64)>("select emit_from_open,next_open from triangle_fixed_checkpoints")
                             .fetch_all(pool).await.unwrap();
-                        assert_eq!(heads, [(660, if round == 0 { 660 } else { 720 }); 4]);
+                        assert_eq!(heads, [(660, if round == 0 { 660 } else { recovered }); 4]);
                         let rows = sqlx::query_as::<_,(i32,String,String,String,i64,i64,sqlx::types::Json<TriangleSetup>)>(
                             "select id,exchange_code || '/' || category || '/' || symbol,algorithm_id,algorithm_version,
                              extract(epoch from open_time)::bigint,extract(epoch from close_time)::bigint,details
@@ -1511,6 +1530,7 @@ mod tests {
                                 drop(holder);
                                 assert_eq!(budget.try_acquire(slots, 1 << 30, 0).unwrap().threads(), slots);
                             }
+                            if timer_recovery { continue; } // no Notify until both instruments have caught up
                         }
                         if round == 2 { stopped.store(true, Ordering::SeqCst); }
                         notify.notify_waiters();
