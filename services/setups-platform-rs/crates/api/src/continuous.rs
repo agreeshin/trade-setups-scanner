@@ -142,7 +142,7 @@ fn research_algorithm(id: &str) -> bool {
     crate::controls::continuous_adapter(id).is_some()
 }
 
-fn configuration_algorithm(id: &str) -> bool {
+fn research_control_algorithm(id: &str) -> bool {
     research_algorithm(id) || crate::optimization::triangle_direction(id).is_some()
 }
 
@@ -509,7 +509,7 @@ async fn detail(
     if let Err(e) = guard_auth(&state.auth, &headers, false) {
         return e;
     }
-    if !configuration_algorithm(&id) {
+    if !research_control_algorithm(&id) {
         return response(
             StatusCode::BAD_REQUEST,
             json!({"error":"unknown_algorithm"}),
@@ -529,7 +529,7 @@ async fn configure(
     let config = serde_json::from_str::<ContinuousConfig>(&body)
         .map_err(|e| e.to_string())
         .and_then(|c| {
-            if !configuration_algorithm(&id) {
+            if !research_control_algorithm(&id) {
                 return Err("algorithmId differs from process identity".into());
             }
             normalize_config_with_runtime(c, &id, &state.config)
@@ -568,7 +568,7 @@ async fn start(
     if let Err(e) = guard_auth(&state.auth, &headers, true) {
         return e;
     }
-    if !research_algorithm(&id) {
+    if !research_control_algorithm(&id) {
         return response(
             StatusCode::BAD_REQUEST,
             json!({"error":"unknown_algorithm"}),
@@ -600,7 +600,7 @@ async fn pause(
     if let Err(error) = guard_auth(&state.auth, &headers, true) {
         return error;
     }
-    if !research_algorithm(&id) {
+    if !research_control_algorithm(&id) {
         return response(StatusCode::BAD_REQUEST, json!({"error":"unknown_algorithm"}));
     }
     match db::pause(&state.pool, ADMIN_OWNER, &id).await {
@@ -620,7 +620,7 @@ async fn stop(
     if let Err(e) = guard_auth(&state.auth, &headers, true) {
         return e;
     }
-    if !research_algorithm(&id) {
+    if !research_control_algorithm(&id) {
         return response(
             StatusCode::BAD_REQUEST,
             json!({"error":"unknown_algorithm"}),
@@ -762,7 +762,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn directional_continuous_config_is_typed_and_configuration_only() {
+    async fn directional_continuous_config_is_typed_and_controls_require_auth() {
         use serde_json::json;
         use tower::ServiceExt;
         let runtime = ContinuousRuntimeConfig::default();
@@ -807,13 +807,11 @@ mod tests {
             }
             assert!(!super::registered(id) && !super::research_algorithm(id));
             assert_eq!(super::normalize_config_with_runtime(config.clone(), id, &runtime).unwrap(), normalized);
-            for (method, suffix, error) in [("POST", "/pause", "unknown_algorithm"), ("POST", "/start", "unknown_algorithm")] {
-                let request = axum::http::Request::builder().method(method).uri(format!("/v1/continuous-studies/{id}{suffix}"))
-                    .header("x-api-key", "fixture-key").body(axum::body::Body::from(serde_json::to_string(&config).unwrap())).unwrap();
+            for command in ["start", "pause", "stop"] {
+                let request = axum::http::Request::post(format!("/v1/continuous-studies/{id}/{command}"))
+                    .body(axum::body::Body::empty()).unwrap();
                 let result = app.clone().oneshot(request).await.unwrap();
-                assert_eq!(result.status(), axum::http::StatusCode::BAD_REQUEST);
-                let bytes = axum::body::to_bytes(result.into_body(), 4096).await.unwrap();
-                assert_eq!(serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["error"], error);
+                assert_eq!(result.status(), axum::http::StatusCode::UNAUTHORIZED);
             }
         }
     }
@@ -843,6 +841,7 @@ mod tests {
             ] {
                 let path = format!("/v1/continuous-studies/{id}");
                 assert_eq!(call(&app,"GET",&path,&Value::Null,200).await, super::unconfigured(id));
+                assert_eq!(call(&app,"POST",&format!("{path}/start"),&Value::Null,409).await["error"],"configure_required_or_stopping");
                 let mut config = native_config();
                 config.min_setups_per_day = vec![if direction == "long" { 0.3 } else { 0.6 }];
                 config.study["algorithmId"] = json!(id);
@@ -857,7 +856,8 @@ mod tests {
                 assert_eq!(result["status"], "stopped");
                 assert_eq!(result["desiredRunning"], false);
                 assert_eq!(result["algorithmId"], id);
-                assert_eq!(call(&app,"POST",&format!("{path}/start"),&Value::Null,400).await["error"],"unknown_algorithm");
+                assert_eq!(call(&app,"POST",&format!("{path}/pause"),&Value::Null,409).await["error"],"research_pause_not_running");
+                assert_eq!(call(&app,"PUT",&format!("/v1/adaptive-live/{id}/permission"),&json!({"enabled":true}),400).await["error"],"invalid_algorithm_id");
                 for url in [format!("/v1/adaptive-profiles?algorithmId={id}"), format!("/v1/adaptive-live/{id}/permission")] {
                     call(&app,"GET",&url,&Value::Null,400).await;
                 }
@@ -875,10 +875,14 @@ mod tests {
             for method in ["GET","PUT"] {
                 call(&app,method,"/v1/continuous-studies/triangles",&saved[0].1["config"],400).await;
             }
+            for command in ["start","pause","stop"] {
+                assert_eq!(call(&app,"POST",&format!("/v1/continuous-studies/triangles/{command}"),&Value::Null,400).await["error"],"unknown_algorithm");
+            }
             for (path,result) in &saved {
                 assert_eq!(call(&app,"GET",path,&Value::Null,200).await,*result);
             }
             for id in ["price_volume_spike","price_drop_volume_spike","resistance_short"] {
+                assert!(super::research_control_algorithm(id));
                 assert_eq!(call(&app,"GET",&format!("/v1/continuous-studies/{id}"),&Value::Null,200).await,super::unconfigured(id));
             }
             assert!(sqlx::query_scalar::<_,bool>("select (select count(*) from continuous_processes)=2
@@ -888,8 +892,8 @@ mod tests {
                 and not exists(select from adaptive_profiles) and not exists(select from replay_runs)
                 and not exists(select from live_setups)").fetch_one(&pool).await.unwrap());
 
-            // Only the isolated fixture starts research. Flat candles exercise search without a winner.
-            use super::db::{self, scheduler};
+            // Flat candles exercise search without a winner.
+            use super::db::scheduler;
             use axum::{Json, Router, extract::Query, routing::{get, post}};
             use tokio_util::sync::CancellationToken;
             let market = Router::new()
@@ -912,11 +916,35 @@ mod tests {
             let url = format!("http://{}", listener.local_addr().unwrap());
             let verify = async {
                 let runtime = ContinuousRuntimeConfig::default();
-                for (_, result) in saved {
+                let permissions = async || sqlx::query_as::<_,(String,bool)>(
+                    "select algorithm_id,enabled from adaptive_live_permissions order by algorithm_id")
+                    .fetch_all(&pool).await.unwrap();
+                let before = permissions().await;
+                let maintenance = "/v1/continuous-studies/maintenance";
+                call(&app,"POST",&format!("{maintenance}/drain"),&Value::Null,200).await;
+                for (index,(path, result)) in saved.iter().enumerate() {
                     let id = result["algorithmId"].as_str().unwrap();
-                    assert!(db::start(&pool, super::ADMIN_OWNER, id).await.unwrap());
+                    let started = call(&app,"POST",&format!("{path}/start"),&Value::Null,202).await;
+                    assert_eq!(started["desiredRunning"],true);
+                    assert_eq!(started["pauseRequested"],false);
+                    assert_eq!(permissions().await,before);
+                    if index == 0 {
+                        assert!(scheduler::claim_owner(&pool,"config-fixture").await.unwrap().is_none());
+                        call(&app,"POST",&format!("{maintenance}/resume"),&Value::Null,200).await;
+                    }
                     let lease = scheduler::claim_owner(&pool,"config-fixture").await.unwrap().unwrap();
                     let job = scheduler::prepare_next(&pool,&lease).await.unwrap().unwrap();
+                    if index == 0 {
+                        let other = &saved[1].0;
+                        let active = call(&app,"GET",path,&Value::Null,200).await;
+                        assert_eq!(active["activeStudyId"],job.study_id);
+                        call(&app,"POST",&format!("{other}/start"),&Value::Null,202).await;
+                        let paused = call(&app,"POST",&format!("{other}/pause"),&Value::Null,202).await;
+                        assert_eq!(paused["desiredRunning"],true);
+                        assert_eq!(paused["pauseRequested"],true);
+                        assert_eq!(call(&app,"GET",path,&Value::Null,200).await,active);
+                        assert_eq!(permissions().await,before);
+                    }
                     assert_eq!(job.algorithm_id, id);
                     assert_eq!(job.config, result["config"]);
                     assert_eq!(job.config_revision, result["configRevision"].as_i64().unwrap());
@@ -941,10 +969,19 @@ mod tests {
                         and (s.result->>'detectorPasses')::int>0)")
                         .bind(job.generation_id).bind(job.study_id).bind(job.slot_id).bind(id).bind(&job.spec)
                         .fetch_one(&pool).await.unwrap(), "{id}");
-                    assert!(db::stop(&pool,super::ADMIN_OWNER,id).await.unwrap());
+                    let stopped = call(&app,"POST",&format!("{path}/stop"),&Value::Null,202).await;
+                    assert_eq!(stopped["desiredRunning"],false);
                     scheduler::drain_stops(&pool,&lease).await.unwrap();
+                    assert_eq!(call(&app,"GET",path,&Value::Null,200).await["status"],"stopped");
+                    if index == 0 {
+                        let paused = call(&app,"GET",&saved[1].0,&Value::Null,200).await;
+                        assert_eq!(paused["pauseRequested"],true);
+                        assert_eq!(paused["desiredRunning"],true);
+                        assert!(scheduler::prepare_next(&pool,&lease).await.unwrap().is_none());
+                    }
                     scheduler::release(&pool,&lease).await.unwrap();
                 }
+                assert_eq!(permissions().await,before);
             };
             tokio::select! {
                 result = tokio::time::timeout(std::time::Duration::from_secs(30),verify) => result.unwrap(),
