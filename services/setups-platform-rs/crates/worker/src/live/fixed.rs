@@ -29,6 +29,10 @@ mod guard;
 // Typed native entry is opt-in via explicit resistance settings, not registry defaults.
 pub(crate) mod resistance;
 
+// Internal only until the fixed writer and runtime admission are available.
+#[allow(dead_code)]
+pub(crate) mod triangles;
+
 fn invalid(message: impl Into<String>) -> WorkerError {
     WorkerError::Source(message.into())
 }
