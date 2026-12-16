@@ -79,21 +79,21 @@ impl<'a> Startup<'a> {
             .ok_or_else(|| super::invalid("missing or invalid triangle params"))?;
         self.page::<B>(instrument, known_at, Some(FixedInput {
             algorithm_id: id.algorithm_id, version: id.version, params, emit_from,
-        })).await
+        }), true).await
     }
 
     pub(super) async fn pass(&self, instrument: &CatalogInstrument, known_at: i64,
         long: Option<FixedInput<'_>>, short: Option<FixedInput<'_>>,
     ) -> Pass {
         let (long, short) = tokio::join!(
-            self.page::<true>(instrument, known_at, long),
-            self.page::<false>(instrument, known_at, short),
+            self.page::<true>(instrument, known_at, long, false),
+            self.page::<false>(instrument, known_at, short, false),
         );
         Pass { long, short }
     }
 
     async fn page<const B: bool>(&self, instrument: &CatalogInstrument, known_at: i64,
-        config: Option<FixedInput<'_>>,
+        config: Option<FixedInput<'_>>, guard_settings: bool,
     ) -> Result<PageOutcome, WorkerError> {
         let Some(input) = config else { return Ok(PageOutcome::Disabled) };
         let id = DirectionalTrianglesParams::<B>::IDENTITY;
@@ -106,7 +106,7 @@ impl<'a> Startup<'a> {
             return Ok(PageOutcome::Waiting);
         };
         let from = lane.next_open_at().await?;
-        Ok(match lane.advance_history(self.market, instrument, known_at).await? {
+        Ok(match lane.advance_page(self.market, instrument, known_at, guard_settings).await? {
             None => PageOutcome::FenceLost,
             Some(next) if next == from => PageOutcome::Waiting,
             Some(next) => PageOutcome::Advanced(next),
@@ -290,6 +290,12 @@ impl<const B: bool> Controller<B> {
     pub(crate) async fn advance_history(
         &mut self, market: &MarketDataClient, instrument: &CatalogInstrument, known_at: i64,
     ) -> Result<Option<i64>, WorkerError> {
+        self.advance_page(market, instrument, known_at, false).await
+    }
+
+    async fn advance_page(
+        &mut self, market: &MarketDataClient, instrument: &CatalogInstrument, known_at: i64, guard_settings: bool,
+    ) -> Result<Option<i64>, WorkerError> {
         if instrument.id <= 0 || instrument.exchange != self.source.venue
             || self.source.instrument.split_once(':') != Some((&instrument.category, &instrument.symbol)) {
             return Err(super::invalid("fixed triangle history instrument mismatch"));
@@ -356,7 +362,7 @@ impl<const B: bool> Controller<B> {
         let mut head = self.head.take().unwrap();
         head.run.source.snapshot = format!("{}/{}", self.source.snapshot, confirmed.revision);
         let source = head.run.source.clone();
-        self.head = head.commit_reserved(&source, &rows, grant).await?;
+        self.head = head.commit_reserved(&source, &rows, grant, guard_settings.then_some(&self.params)).await?;
         Ok(self.head.as_ref().map(ClaimedTriangles::next_open_at))
     }
 
@@ -375,7 +381,7 @@ impl<const B: bool> Controller<B> {
         let scratch = memory(&self.reserve, SCRATCH)?;
         let grant = cpu(&scratch)?;
         let head = self.head.take().unwrap();
-        self.head = head.commit_reserved(source, &rows[..rows.len().min(super::PAGE_BARS)], grant).await?;
+        self.head = head.commit_reserved(source, &rows[..rows.len().min(super::PAGE_BARS)], grant, None).await?;
         Ok(self.head.as_ref().map(ClaimedTriangles::next_open_at))
     }
 }
@@ -463,11 +469,12 @@ impl<const B: bool> ClaimedTriangles<B> {
     #[cfg(test)]
     async fn commit_page(self, source: &Identity, rows: &[(i64, Option<TriangleMinute>)], reserve: &Reserve) -> Result<Option<Self>, WorkerError> {
         let scratch = memory(reserve, SCRATCH)?;
-        self.commit_reserved(source, rows, cpu(&scratch)?).await
+        self.commit_reserved(source, rows, cpu(&scratch)?, None).await
     }
 
     async fn commit_reserved(
         mut self, source: &Identity, rows: &[(i64, Option<TriangleMinute>)], grant: Cpu,
+        expected_settings: Option<&DirectionalTrianglesParams<B>>,
     ) -> Result<Option<Self>, WorkerError> {
         if source != &self.run.source || rows.is_empty() || rows.len() > super::PAGE_BARS {
             return Err(super::invalid("invalid fixed triangle page"));
@@ -493,6 +500,19 @@ impl<const B: bool> ClaimedTriangles<B> {
         let bytes = self.run.checkpoint().map_err(super::detector)?;
         drop(grant);
         let mut tx = self.pool.begin().await?;
+        if let Some(expected) = expected_settings {
+            // Hold the settings row through both the cursor CAS and setup inserts, never over HTTP.
+            let stored = sqlx::query_scalar::<_, serde_json::Value>(
+                "select value from settings where key=$1 for share")
+                .bind(format!("algorithm:{}", id.algorithm_id)).fetch_optional(&mut *tx).await?;
+            let current = stored.as_ref().filter(|v| v["enabled"].as_bool() == Some(true))
+                .and_then(|v| v.get("params")).filter(|p| p.is_object())
+                .map(<DirectionalTrianglesParams<B> as serde::Deserialize>::deserialize).transpose()?;
+            if current.as_ref() != Some(expected) {
+                tx.rollback().await?;
+                return Err(super::invalid("fixed triangle settings changed during page"));
+            }
+        }
         if !self.save_bytes(&mut tx, expected_next, bytes).await? {
             tx.rollback().await?;
             return Ok(None);
@@ -752,6 +772,108 @@ mod tests {
         let options = sqlx::postgres::PgConnectOptions::new().socket(&socket).port(5432)
             .username("postgres").database("triangle_fixed_checkpoint_test");
         super::super::tests::Database::create(options).await
+    }
+
+    #[tokio::test]
+    #[ignore = "isolated PG16 and loopback settings changes"]
+    async fn fixed_triangles_pg_settings_commit() {
+        use axum::{Json, Router, extract::Query, routing::{get, post}};
+        use serde_json::json;
+        use std::{collections::HashMap, time::Duration};
+        use tokio::sync::{mpsc, oneshot};
+        let db = database().await;
+        let pool = &db.pool;
+        for bull in [true, false] {
+            let (entered, mut waiting) = mpsc::channel::<oneshot::Sender<()>>(1);
+            let app = Router::new().route("/v1/candles/tail-batch", post(|Json(body): Json<serde_json::Value>| async move {
+                Json(json!({"checkedAt":"fixture","instruments":[{
+                    "instrumentId":42,"status":"known","earliestStoredOpenTimeUnix":0,
+                    "candles":[],"missingRanges":[{"fromUnix":body["fromUnix"],"toUnix":body["toUnix"]}],
+                    "readGuard":{"status":"valid","token":{"epoch":"fixture","revision":"1"}}
+                }]}))
+            })).route("/v1/candles", get(move |Query(q): Query<HashMap<String,i64>>| {
+                let entered = entered.clone();
+                async move {
+                    let from = q["fromUnix"];
+                    if from == 660 {
+                        let (release, paused) = oneshot::channel();
+                        entered.send(release).await.unwrap();
+                        paused.await.unwrap();
+                    }
+                    // Warm the target to 660; the peer advances one real candle per pass.
+                    let end = if q["toUnix"] == 660 { 660 } else { from + 60 };
+                    let candles: Vec<_> = (from..end).step_by(60).map(|at| {
+                        let c = minute(at/60, !bull).unwrap();
+                        json!({"instrumentId":42,"source":"fixture","openTimeUnix":at,
+                            "open":c.open.unwrap().to_string(),"high":c.high.to_string(),"low":c.low.to_string(),
+                            "close":c.close.to_string(),"volume":"1","quoteTurnover":"0"})
+                    }).collect();
+                    Json(json!({"candles":candles,"nextCursorUnix":(end < q["toUnix"]).then_some(end-60)}))
+                }
+            }));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let market = MarketDataClient::new(format!("http://{}", listener.local_addr().unwrap()), "fixture");
+            let verify = async {
+                let item = CatalogInstrument { id:42, exchange:"fixture".into(), category:"linear".into(),
+                    symbol:if bull { "UP" } else { "DOWN" }.into(), status:"active".into() };
+                let startup = Startup::new(pool, &market, ComputeBudget::new(1, 0, 1 << 30).fixed_reserve());
+                let (own, peer) = if bull { ("triangles_bullish", "triangles_bearish") }
+                    else { ("triangles_bearish", "triangles_bullish") };
+                let key = format!("algorithm:{own}");
+                let other = format!("algorithm:{peer}");
+                let valid = json!({"enabled":true,"params":{"signalMode":"recognition","timeframes":["1m"],
+                    "atrPeriod":2,"leftBars":1,"rightBars":1,"minHeightAtr":1.0,"minWaveAtr":0.2,
+                    "breakoutAtr":0.0,"minCompressionPct":20.0}});
+                let saved = async || sqlx::query_as::<_, (i64,Vec<u8>)>(
+                    "select next_open,checkpoint from triangle_fixed_checkpoints where algorithm_id=$1 and instrument=$2")
+                    .bind(own).bind(format!("linear:{}", item.symbol)).fetch_one(pool).await.unwrap();
+                let count = async || sqlx::query_scalar::<_,i64>(
+                    "select count(*) from live_setups where algorithm_id=$1 and symbol=$2")
+                    .bind(own).bind(&item.symbol).fetch_one(pool).await.unwrap();
+                setups_db::settings_set(pool, &key, &valid).await.unwrap();
+                setups_db::settings_set(pool, &other, &json!({"enabled":false})).await.unwrap();
+                let warm = startup.settings_pass(&item, 660, 0, 0).await;
+                assert_eq!(if bull { warm.long } else { warm.short }.unwrap(), PageOutcome::Advanced(660));
+                let before = saved().await;
+                setups_db::settings_set(pool, &other, &valid).await.unwrap();
+                for (change, next) in [("params",60), ("disable",120), ("delete",180), ("rename",240)] {
+                    setups_db::settings_set(pool, &key, &valid).await.unwrap();
+                    let (pass, ()) = tokio::join!(startup.settings_pass(&item, 720, 0, 0), async {
+                        let release = waiting.recv().await.unwrap();
+                        let mut updated = valid.clone();
+                        match change {
+                            "params" => updated["params"]["atrPeriod"] = json!(3),
+                            "disable" => updated["enabled"] = json!(false),
+                            "rename" => {
+                                updated["externalName"] = json!("Renamed");
+                                updated["params"].as_object_mut().unwrap().remove("signalMode"); // same default
+                            }
+                            _ => (),
+                        }
+                        if change == "delete" {
+                            sqlx::query("delete from settings where key=$1").bind(&key).execute(pool).await.unwrap();
+                        } else { setups_db::settings_set(pool, &key, &updated).await.unwrap(); }
+                        release.send(()).unwrap();
+                    });
+                    let (target, independent) = if bull { (pass.long,pass.short) } else { (pass.short,pass.long) };
+                    assert_eq!(independent.unwrap(), PageOutcome::Advanced(next));
+                    if change == "rename" {
+                        assert_eq!(target.unwrap(), PageOutcome::Advanced(720));
+                        assert_eq!(saved().await.0, 720);
+                        assert_eq!(count().await, 1);
+                    } else {
+                        assert!(matches!(target, Err(WorkerError::Source(s)) if s == "fixed triangle settings changed during page"));
+                        assert_eq!(saved().await, before);
+                        assert_eq!(count().await, 0);
+                    }
+                }
+            };
+            tokio::select! {
+                result = tokio::time::timeout(Duration::from_secs(15), verify) => result.expect("settings race timed out"),
+                result = axum::serve(listener, app) => panic!("fixture stopped: {result:?}"),
+            }
+        }
+        db.close().await;
     }
 
     #[tokio::test]
