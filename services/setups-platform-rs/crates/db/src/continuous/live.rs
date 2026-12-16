@@ -392,20 +392,9 @@ pub async fn save_pending_triangle(
         from continuous_generations where id=$1 and slot_id=$2 and owner_id=$3 and algorithm_id=$4 and accepted")
         .bind(fence.generation_id).bind(fence.slot_id).bind(&fence.owner_id).bind(&fence.algorithm_id)
         .fetch_optional(pool).await? else { return Ok(false) };
-    fn matches<const B: bool>(spec: &Value, winner: &Value, source: &setups_indicators::Identity,
-        at: i64, bytes: &[u8]) -> Result<bool, DbError> {
-        use setups_domain::triangles::DirectionalTrianglesParams;
-        let identity = DirectionalTrianglesParams::<B>::IDENTITY;
-        let params: DirectionalTrianglesParams<B> = serde_json::from_value(winner.clone()).map_err(crate::json_error)?;
-        Ok(spec["algorithmId"] == identity.algorithm_id && spec["algorithmVersion"] == identity.version
-            && spec["direction"] == if B { "long" } else { "short" }
-            && setups_detector::triangles::TriangleDetector::from_directional_checkpoint(bytes, source, &params, at).is_ok())
+    if !scope_keys(&spec)?.contains(&key) || !valid_triangle_body(&spec,&winner,source,at,bytes,&fence.algorithm_id)? {
+        return Ok(false);
     }
-    if !scope_keys(&spec)?.contains(&key) || !match fence.algorithm_id.as_str() {
-        "triangles_bullish" => matches::<true>(&spec,&winner,source,at,bytes)?,
-        "triangles_bearish" => matches::<false>(&spec,&winner,source,at,bytes)?,
-        _ => false,
-    } { return Ok(false); }
     let mut tx = pool.begin().await?;
     control_timeouts(&mut tx).await?;
     if !lock_pending(&mut tx, fence).await? || !sqlx::query_scalar::<_,bool>(
@@ -1021,27 +1010,56 @@ fn validate_promotion(
     Ok(())
 }
 
-/// Single-instrument fixture only. Never transfer authority or install the test payload.
-#[cfg(feature = "replay-test-support")]
-pub async fn prepare_directional_fixture(
-    pool: &PgPool, fence: &WarmupLease, candidate: &ActiveAdaptiveSlot,
-    initial: &InitialAdaptiveCheckpoint, body: &[u8],
+fn valid_triangle_body(spec: &Value, winner: &Value, source: &setups_indicators::Identity,
+    at: i64, bytes: &[u8], algorithm: &str) -> Result<bool, DbError> {
+    fn matches<const B: bool>(spec: &Value, winner: &Value, source: &setups_indicators::Identity,
+        at: i64, bytes: &[u8]) -> Result<bool, DbError> {
+        use setups_domain::triangles::DirectionalTrianglesParams;
+        let identity = DirectionalTrianglesParams::<B>::IDENTITY;
+        let params: DirectionalTrianglesParams<B> = serde_json::from_value(winner.clone()).map_err(crate::json_error)?;
+        Ok(spec["algorithmId"] == identity.algorithm_id && spec["algorithmVersion"] == identity.version
+            && spec["direction"] == if B { "long" } else { "short" }
+            && setups_detector::triangles::TriangleDetector::from_directional_checkpoint(bytes, source, &params, at).is_ok())
+    }
+    match algorithm {
+        "triangles_bullish" => matches::<true>(spec,winner,source,at,bytes),
+        "triangles_bearish" => matches::<false>(spec,winner,source,at,bytes),
+        _ => Ok(false),
+    }
+}
+
+/// Dormant until directional admission exists. The caller must roll back on rejection.
+#[allow(dead_code)]
+async fn stage_first_triangle(
+    tx: &mut Transaction<'_, Postgres>, fence: &WarmupLease, candidate: &ActiveAdaptiveSlot,
+    instrument: i64, source: &setups_indicators::Identity, body: &[u8],
 ) -> Result<bool, DbError> {
     let frontier = fence.initialization.anchor_close_unix;
+    let Some((category,symbol)) = source.instrument.split_once(':') else { return Ok(false) };
+    let key = format!("{}/{category}/{symbol}",source.venue);
     if candidate.generation_id != fence.generation_id || candidate.slot_id != fence.slot_id
         || candidate.config_revision != fence.config_revision || candidate.owner_id != fence.owner_id
         || candidate.algorithm_id != fence.algorithm_id || candidate.params != candidate.result["best"]["params"]
-        || initial.state["emitFromCloseUnix"] != fence.initialization.emit_from_close_unix
+        || candidate.spec["direction"] != candidate.direction
+        || scope_keys(&candidate.spec)? != BTreeSet::from([key.clone()])
+        || body.is_empty() || body.len() > setups_indicators::MAX_CHECKPOINT_BYTES
+        || !source.snapshot.starts_with(&format!("ft:{instrument}:"))
+        || !valid_triangle_body(&candidate.spec,&candidate.params,source,frontier,body,&fence.algorithm_id)?
         || frontier.checked_add(60) != Some(fence.initialization.emit_from_close_unix) {
         return Ok(false);
     }
-    let absent = CheckpointExpectation { instrument_key: initial.instrument_key.clone(), checkpoint: None };
-    validate_promotion(&[absent], frontier, std::slice::from_ref(initial), fence.generation_id, &[], &[])?;
-    let mut tx = pool.begin().await?;
-    control_timeouts(&mut tx).await?;
-    if !lock_pending(&mut tx, fence).await? { return Ok(false); }
-    sqlx::query("select id from adaptive_live_warmup_lane where id=1 for update").execute(&mut *tx).await?;
-    if !pending_control_current(&mut tx, fence).await? || !lease_current(&mut tx, fence).await? {
+    let initial = InitialAdaptiveCheckpoint { instrument_key:key.clone(), state:json!({
+        "generationId":fence.generation_id,"nextOpenUnix":frontier,"instrumentId":instrument,
+        "source":source,"emitFromCloseUnix":fence.initialization.emit_from_close_unix}) };
+    let absent = CheckpointExpectation { instrument_key:key.clone(), checkpoint:None };
+    validate_promotion(&[absent], frontier, std::slice::from_ref(&initial), fence.generation_id, &[], &[])?;
+    control_timeouts(tx).await?;
+    if !lock_pending(tx, fence).await? || sqlx::query("select key from settings where key='live'
+        and value->'enabled'='true'::jsonb for share").fetch_optional(&mut **tx).await?.is_none() {
+        return Ok(false);
+    }
+    sqlx::query("select id from adaptive_live_warmup_lane where id=1 for update").execute(&mut **tx).await?;
+    if !pending_control_current(tx, fence).await? || !lease_current(tx, fence).await? {
         return Ok(false);
     }
     let spec = sqlx::query_scalar::<_,Value>("select g.spec from continuous_slots s
@@ -1052,13 +1070,62 @@ pub async fn prepare_directional_fixture(
           and s.active_generation_id is null and s.live_watermark is null and p.control_revision=$3
           and not exists(select 1 from adaptive_live_checkpoints c where c.slot_id=s.id)
           and g.status='completed' and g.accepted and g.study_id=$4 and g.result=$5 and g.live_initialization=$6
-          and d.cursor_at=$2 and d.instrument_id=$7 and d.source=$8 and d.body=$9 for update of g,d")
+          and g.slot_id=s.id and g.owner_id=s.owner_id and g.algorithm_id=s.algorithm_id
+          and g.live_init_deadline>clock_timestamp() and g.live_readiness='[]'::jsonb
+          and not exists(select 1 from triangle_pending_checkpoints x where x.generation_id=g.id and x.instrument_id<>$7)
+          and d.cursor_at=$2 and d.instrument_id=$7 and d.source=$8 and d.body=$9 and d.instrument_key=$10 for update of g,d")
         .bind(fence.slot_id).bind(frontier).bind(fence.config_revision).bind(candidate.study_id)
-        .bind(&candidate.result).bind(json!(fence.initialization)).bind(initial.state["instrumentId"].as_i64())
-        .bind(&initial.state["source"]).bind(body).fetch_optional(&mut *tx).await?;
-    let prepared = spec.as_ref() == Some(&candidate.spec)
-        && scope_keys(&candidate.spec)? == BTreeSet::from([initial.instrument_key.clone()])
-        && lease_current(&mut tx, fence).await?;
+        .bind(&candidate.result).bind(json!(fence.initialization)).bind(instrument)
+        .bind(&initial.state["source"]).bind(body).bind(&key).fetch_optional(&mut **tx).await?;
+    if spec.as_ref() != Some(&candidate.spec) { return Ok(false); }
+    sqlx::query("insert into adaptive_live_checkpoints(slot_id,instrument_key,generation_id,state) values($1,$2,$3,$4)")
+        .bind(fence.slot_id).bind(&key).bind(fence.generation_id).bind(initial.state).execute(&mut **tx).await?;
+    let moved = sqlx::query("with moved as (delete from triangle_pending_checkpoints where generation_id=$1
+        and instrument_id=$2 returning generation_id,instrument_id,instrument_key,source,cursor_at,body)
+        insert into triangle_active_checkpoints(slot_id,generation_id,instrument_id,instrument_key,source,cursor_at,body)
+        select $3,moved.* from moved").bind(fence.generation_id).bind(instrument).bind(fence.slot_id)
+        .execute(&mut **tx).await?;
+    if moved.rows_affected()!=1 { return Ok(false); }
+    let readiness = LiveInstrumentReadiness { instrument_key:key, status:"ready".into(), reason:None,
+        publication_floor_close_unix:frontier };
+    sqlx::query("update continuous_generations set live_readiness=$2,live_init_status='active',
+        live_init_next_attempt_at=null,live_init_error=null where id=$1")
+        .bind(fence.generation_id).bind(json!([readiness])).execute(&mut **tx).await?;
+    let switched = sqlx::query("update continuous_slots s set active_generation_id=g.id,pending_generation_id=null,
+        pending_status=null,pending_error=null,readiness_frontier=null,live_watermark=$2,status='active',
+        mean_expectancy=(g.result->>'meanExpectancy')::double precision,selected_cell=g.result->'selectedCell',updated_at=now()
+        from continuous_generations g where s.id=$1 and g.id=$3 and s.pending_generation_id=g.id and s.active_generation_id is null")
+        .bind(fence.slot_id).bind(frontier).bind(fence.generation_id).execute(&mut **tx).await?;
+    if switched.rows_affected()!=1 || !lease_current(tx,fence).await? { return Ok(false); }
+    sqlx::query("update continuous_generations set live_init_deadline=null where id=$1")
+        .bind(fence.generation_id).execute(&mut **tx).await?;
+    sqlx::query("update adaptive_live_warmup_lane set slot_id=null,generation_id=null,lease_owner=null,lease_until=null where id=1")
+        .execute(&mut **tx).await?;
+    Ok(true)
+}
+
+#[cfg(feature = "replay-test-support")]
+pub async fn rollback_first_triangle(pool: &PgPool, fence: &WarmupLease, candidate: &ActiveAdaptiveSlot,
+    instrument: i64, source: &setups_indicators::Identity, body: &[u8]) -> Result<bool, DbError> {
+    let mut tx = pool.begin().await?;
+    let prepared = stage_first_triangle(&mut tx,fence,candidate,instrument,source,body).await?;
+    if prepared {
+        let row = sqlx::query_as::<_,(Value,Value,i64,Vec<u8>)>("select c.state,g.live_readiness,s.live_watermark,d.body
+            from continuous_slots s join continuous_generations g on g.id=s.active_generation_id
+            join adaptive_live_checkpoints c on c.slot_id=s.id and c.generation_id=g.id
+            join triangle_active_checkpoints d on d.slot_id=c.slot_id and d.instrument_key=c.instrument_key and d.generation_id=g.id
+            where s.id=$1 and g.id=$2 and d.instrument_id=$3 and d.source=$4 and d.cursor_at=s.live_watermark
+              and s.status='active' and s.pending_generation_id is null and s.pending_status is null and s.readiness_frontier is null
+              and g.live_init_status='active' and g.live_init_deadline is null
+              and not exists(select 1 from triangle_pending_checkpoints where generation_id=g.id)
+              and exists(select 1 from adaptive_live_warmup_lane where id=1 and generation_id is null and lease_owner is null)")
+            .bind(fence.slot_id).bind(fence.generation_id).bind(instrument).bind(json!(source)).fetch_one(&mut *tx).await?;
+        assert_eq!(row.2,fence.initialization.anchor_close_unix);
+        assert_eq!(row.3,body);
+        assert_eq!(row.0,json!({"generationId":fence.generation_id,"instrumentId":instrument,"source":source,
+            "nextOpenUnix":row.2,"emitFromCloseUnix":row.2+60}));
+        assert_eq!(row.1[0]["publicationFloorCloseUnix"],row.2);
+    }
     tx.rollback().await?;
     Ok(prepared)
 }

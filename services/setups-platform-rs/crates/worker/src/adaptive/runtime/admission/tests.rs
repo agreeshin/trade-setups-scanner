@@ -416,12 +416,7 @@ async fn check_directional_prefix<const B: bool>(pool: &PgPool, candidate: &live
                 assert_eq!(detector.encode_checkpoint(&proof).unwrap(),body);
                 let next = detector.next_open_at();
                 assert_eq!(next+60,3660);
-                let initial = live::InitialAdaptiveCheckpoint {
-                    instrument_key:format!("{}/{}/{}",instrument.exchange,instrument.category,instrument.symbol),
-                    state:json!({"generationId":retry.generation_id,"nextOpenUnix":next,
-                        "instrumentId":id,"source":proof,"emitFromCloseUnix":next+60}),
-                };
-                Ok::<_,crate::WorkerError>(live::prepare_directional_fixture(pool,holder,profile,&initial,&bytes).await.unwrap())
+                Ok::<_,crate::WorkerError>(live::rollback_first_triangle(pool,holder,profile,id,&proof,&bytes).await.unwrap())
             };
             fault.send(true).unwrap();
             assert!(prepare(&retry,p).await.unwrap_err().to_string().contains("triangle history changed or unproven"));
@@ -430,9 +425,29 @@ async fn check_directional_prefix<const B: bool>(pool: &PgPool, candidate: &live
             let mut stale = p.clone();
             stale.study_id += 1;
             assert!(!prepare(&retry,&stale).await.unwrap());
+            let mut multiple = p.clone();
+            multiple.spec["instruments"].as_array_mut().unwrap().push(json!({"exchange":"test","category":"linear","symbol":"OTHER"}));
+            assert!(!prepare(&retry,&multiple).await.unwrap());
+            let mut shifted = retry.clone();
+            shifted.initialization.emit_from_close_unix += 60;
+            assert!(!prepare(&shifted,p).await.unwrap());
+            assert!(!live::rollback_first_triangle(pool,&retry,p,id,&saved,&changed).await.unwrap());
+            assert!(!live::rollback_first_triangle(pool,&retry,p,id,&foreign,&foreign_bytes).await.unwrap());
+            setups_db::settings_set(pool,"live",&json!({"enabled":false})).await.unwrap();
+            assert!(!live::rollback_first_triangle(pool,&retry,p,id,&saved,&body).await.unwrap());
+            setups_db::settings_set(pool,"live",&json!({"enabled":true})).await.unwrap();
+            sqlx::query("insert into adaptive_live_checkpoints(slot_id,instrument_key,generation_id,state)
+                values($1,'test/linear/EXISTING',$2,'{}')").bind(retry.slot_id).bind(retry.generation_id)
+                .execute(pool).await.unwrap();
+            assert!(!prepare(&retry,p).await.unwrap());
+            assert_eq!(sqlx::query("delete from adaptive_live_checkpoints where slot_id=$1 and instrument_key='test/linear/EXISTING'
+                and generation_id=$2 and state='{}'").bind(retry.slot_id).bind(retry.generation_id)
+                .execute(pool).await.unwrap().rows_affected(),1);
             assert_pending("ready",Some(3600)).await;
             assert!(prepare(&retry,p).await.unwrap());
             assert_pending("ready",Some(3600)).await;
+            assert!(!sqlx::query_scalar::<_,bool>("select exists(select 1 from triangle_active_checkpoints where slot_id=$1)")
+                .bind(retry.slot_id).fetch_one(pool).await.unwrap());
             assert_eq!(load(&retry,id).await.unwrap(),original);
             restored
         } => result,
