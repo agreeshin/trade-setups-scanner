@@ -10,9 +10,11 @@ use setups_optimizer::{SnapshotCandle, exact_minutes};
 use crate::live::{FixedMemory as Memory, FixedReserve as Reserve};
 use std::sync::atomic::{AtomicBool, Ordering};
 
+const STOPPED: &str = "fixed live stopped before persistence";
+
 fn check_stop(stopped: Option<&AtomicBool>) -> Result<(), WorkerError> {
     if stopped.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
-        return Err(super::invalid("fixed live stopped before persistence"));
+        return Err(super::invalid(STOPPED));
     }
     Ok(())
 }
@@ -30,6 +32,7 @@ pub(super) struct Startup<'a> {
 
 #[derive(Debug, PartialEq)]
 pub(super) enum PageOutcome {
+    Stopped,
     Disabled,
     Waiting,
     Advanced(i64),
@@ -58,6 +61,38 @@ impl<'a> Startup<'a> {
         params: &DirectionalTrianglesParams<B>, emit_from: i64, known_at: i64,
     ) -> Result<Option<Controller<B>>, WorkerError> {
         Controller::cold_start(self.pool, self.market, instrument, params, emit_from, known_at, &self.reserve).await
+    }
+
+    pub(super) async fn run(&mut self, long_emit_from: i64, short_emit_from: i64,
+        stopped: &AtomicBool, notify: &tokio::sync::Notify, mut now_ms: impl FnMut() -> i64,
+        mut report: impl FnMut(&CatalogInstrument, Pass),
+    ) -> Result<(), WorkerError> {
+        let minute_ms = MINUTE_SECONDS * 1000;
+        loop {
+            // notify_waiters also wakes a Notified created but not yet polled.
+            let wake = notify.notified();
+            if stopped.load(Ordering::SeqCst) { return Ok(()); }
+            let minute = now_ms().div_euclid(minute_ms);
+            let cancelled = |err: &WorkerError| matches!(err, WorkerError::Source(s) if s == STOPPED)
+                && stopped.load(Ordering::SeqCst);
+            let result = self.live_catalog_pass(minute * MINUTE_SECONDS, long_emit_from, short_emit_from,
+                stopped, |item, mut pass| {
+                    for lane in [&mut pass.long, &mut pass.short] {
+                        if lane.as_ref().is_err_and(cancelled) { *lane = Ok(PageOutcome::Stopped); }
+                    }
+                    report(item, pass);
+                }).await;
+            if let Err(err) = result {
+                return if cancelled(&err) { Ok(()) } else { Err(err) };
+            }
+            let now = now_ms();
+            if now.div_euclid(minute_ms) != minute { continue; }
+            let remaining = minute_ms - now.rem_euclid(minute_ms);
+            tokio::select! {
+                _ = wake => {},
+                _ = tokio::time::sleep(std::time::Duration::from_millis(remaining as u64)) => {},
+            }
+        }
     }
 
     pub(super) async fn live_catalog_pass(&mut self, known_at: i64, long_emit_from: i64, short_emit_from: i64,
@@ -1219,6 +1254,47 @@ mod tests {
                     if cursor == 660 { assert!(rows.is_empty()); }
                     else { assert_eq!(rows, [(symbol.to_owned(), algorithm.to_owned(), 660, 720)]); }
                 }
+                let notify = tokio::sync::Notify::new();
+                let now = std::sync::atomic::AtomicI64::new(720_000);
+                let (send, mut received) = tokio::sync::mpsc::channel(2);
+                let mut rounds = 0;
+                let worker = startup.run(long, short, &stopped, &notify, || now.load(Ordering::SeqCst), |item, pass| {
+                    let outcome = pass.long.unwrap();
+                    assert_eq!(outcome, pass.short.unwrap());
+                    if item.id == 1 {
+                        rounds += 1;
+                        match rounds {
+                            2 => notify.notify_waiters(), // wake during the pass
+                            3 => now.store(780_000, Ordering::SeqCst), // crossed while busy
+                            4 => now.store(839_900, Ordering::SeqCst), // 100 ms to timer
+                            _ => (),
+                        }
+                    }
+                    send.try_send((item.id, outcome)).unwrap();
+                });
+                let drive = async {
+                    for (round, expected) in [Waiting, Waiting, Waiting, Advanced(780), Advanced(840)].into_iter().enumerate() {
+                        for id in [1,2] {
+                            let (actual, outcome) = received.recv().await.unwrap();
+                            assert_eq!(actual, id);
+                            assert_eq!(outcome, expected);
+                        }
+                        if round == 0 {
+                            assert!(tokio::time::timeout(std::time::Duration::from_millis(80), received.recv()).await.is_err());
+                            notify.notify_waiters();
+                        } else if round == 3 {
+                            now.store(840_000, Ordering::SeqCst);
+                        }
+                    }
+                    stopped.store(true, Ordering::SeqCst);
+                    notify.notify_waiters();
+                };
+                let (result, ()) = tokio::join!(worker, drive);
+                result.unwrap();
+                assert!(budget.try_acquire(1, 1 << 30, 0).is_some());
+                assert_eq!(sqlx::query_scalar::<_,i64>("select next_open from triangle_fixed_checkpoints")
+                    .fetch_all(pool).await.unwrap(), vec![840; 4]);
+                assert_eq!(sqlx::query_scalar::<_,i64>("select count(*) from live_setups").fetch_one(pool).await.unwrap(), 1);
                 db.close().await;
             }
         };
