@@ -5001,6 +5001,7 @@ mod evaluation_tests {
             assert_eq!(response.status(),StatusCode::OK,"{url}");
             serde_json::from_slice::<serde_json::Value>(&to_bytes(response.into_body(),1024*1024).await.unwrap()).unwrap()
         };
+        let mut winners = Vec::new();
         for (generation,study,algorithm) in &jobs {
             let (slot,spec,result) = sqlx::query_as::<_,(i64,serde_json::Value,serde_json::Value)>(
                 "select slot_id,spec,result from continuous_generations where owner_id=$1 and id=$2 and accepted")
@@ -5022,8 +5023,59 @@ mod evaluation_tests {
             assert_eq!(detail["ownerId"],owner);
             assert_eq!(detail["spec"],spec);
             assert_eq!(detail["result"],result);
+            winners.push((slot,detail));
         }
         assert_eq!(profiles().await,jobs);
+
+        for (index,(slot,winner)) in winners.iter().enumerate() {
+            let path = format!("/v1/adaptive-profiles/{slot}");
+            let peer = format!("/v1/adaptive-profiles/{}",winners[1-index].0);
+            let unchanged = get_profile(peer.clone()).await;
+            let mut revision = winner["controlRevision"].as_i64().unwrap();
+            for (action,play,status) in [("stop",false,"stopping"),("play",true,"warming")] {
+                let body = json!({"requestId":format!("triangle-profile-{slot}-{action}"),
+                    "expectedRevision":revision,"expectedGenerationId":winner["acceptedGenerationId"]});
+                let post = async || {
+                    let request = Request::post(format!("{path}/{action}"))
+                        .header("x-api-key","fixture-key").header("content-type","application/json")
+                        .body(Body::from(body.to_string())).unwrap();
+                    let response = app.clone().oneshot(request).await.unwrap();
+                    assert_eq!(response.status(),StatusCode::OK,"{path}/{action}");
+                    serde_json::from_slice::<serde_json::Value>(&to_bytes(response.into_body(),8192).await.unwrap()).unwrap()
+                };
+                let receipt = post().await;
+                assert_eq!(receipt["profileId"],*slot);
+                assert_eq!(receipt["action"],action);
+                assert_eq!(receipt["acceptedGenerationId"],winner["acceptedGenerationId"]);
+                assert_eq!(receipt["controlRevision"],revision+1);
+                assert_eq!(receipt["desiredRunning"],play);
+                assert_eq!(receipt["status"],status);
+                assert_eq!(receipt["grantedAttempts"],0);
+                assert_eq!(get_profile(peer.clone()).await,unchanged);
+                if !play {
+                    assert_eq!(get_profile(path.clone()).await["status"],"stopping");
+                    db::profiles::acknowledge_stops(pool,owner).await.unwrap();
+                }
+                let current = get_profile(path.clone()).await;
+                assert_eq!(current["status"],if play {"warming"} else {"stopped"});
+                assert_eq!(current["desiredRunning"],play);
+                assert_eq!(current["controlRevision"],revision+1);
+                for key in ["id","algorithmId","acceptedGenerationId","spec","result"] {
+                    assert_eq!(current[key],winner[key],"{action}: {key}");
+                }
+                assert_eq!(current["pendingGenerationId"],if play {winner["acceptedGenerationId"].clone()} else {json!(null)});
+                assert_eq!(post().await,receipt);
+                assert_eq!(get_profile(path.clone()).await,current);
+                assert_eq!(get_profile(peer.clone()).await,unchanged);
+                assert!(sqlx::query_scalar::<_,bool>("select count(*)=2 and bool_and(not a.enabled and s.active_generation_id is null and g.live_init_attempts=0)
+                    from adaptive_profiles p join adaptive_live_permissions a using(owner_id,algorithm_id)
+                    join continuous_slots s on s.id=p.id join continuous_generations g on g.id=p.accepted_generation_id where p.owner_id=$1")
+                    .bind(owner).fetch_one(pool).await.unwrap());
+                revision += 1;
+            }
+            assert_eq!(profiles().await,jobs);
+            assert_eq!(counts().await,(2,2,2));
+        }
     }
 
     async fn alternating_queued_studies(pool:&sqlx::PgPool,runtime:&crate::continuous::ContinuousRuntimeConfig,
