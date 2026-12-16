@@ -1423,6 +1423,58 @@ mod tests {
                 assert!(budget.try_acquire(1, 1 << 30, 0).is_some());
                 db.close().await;
             }
+            // Both mirrored signals open exactly at admission. Only close makes them visible.
+            {
+                let db = database().await;
+                let pool = &db.pool;
+                setups_db::settings_set(pool, "live", &json!({"enabled":true})).await.unwrap();
+                for id in ["triangles_bullish", "triangles_bearish"] {
+                    setups_db::settings_set(pool, &format!("algorithm:{id}"), &valid).await.unwrap();
+                }
+                let mut startup = Startup::new(pool, &market, budget.fixed_reserve());
+                let stopped = AtomicBool::new(false);
+                let notify = tokio::sync::Notify::new();
+                let now = std::sync::atomic::AtomicI64::new(719_000);
+                let (send, mut received) = tokio::sync::mpsc::channel(2);
+                let worker = startup.run(CurrentCutoff, &stopped, &notify, || now.load(Ordering::SeqCst), |item, pass| {
+                    send.try_send((item.id, pass.long.unwrap(), pass.short.unwrap())).unwrap();
+                });
+                let drive = async {
+                    let mut ids = Vec::new();
+                    for (round, expected) in [Advanced(660), Advanced(720), Waiting].into_iter().enumerate() {
+                        for id in [1,2] {
+                            let (actual, long, short) = received.recv().await.unwrap();
+                            assert_eq!(actual, id);
+                            assert_eq!(long, expected);
+                            assert_eq!(short, expected);
+                        }
+                        let heads = sqlx::query_as::<_,(i64,i64)>("select emit_from_open,next_open from triangle_fixed_checkpoints")
+                            .fetch_all(pool).await.unwrap();
+                        assert_eq!(heads, [(660, if round == 0 { 660 } else { 720 }); 4]);
+                        let rows = sqlx::query_as::<_,(i32,String,String,String,i64,i64,sqlx::types::Json<TriangleSetup>)>(
+                            "select id,exchange_code || '/' || category || '/' || symbol,algorithm_id,algorithm_version,
+                             extract(epoch from open_time)::bigint,extract(epoch from close_time)::bigint,details
+                             from live_setups order by symbol desc").fetch_all(pool).await.unwrap();
+                        assert_eq!(rows.len(), if round == 0 { 0 } else { 2 });
+                        for (index, (id, key, algorithm, version, open, close, setup)) in rows.into_iter().enumerate() {
+                            let identity = if index == 0 { ("fixture/linear/UP", "triangles_bullish", Long) }
+                                else { ("fixture/linear/DOWN", "triangles_bearish", Short) };
+                            assert_eq!((key.as_str(), algorithm.as_str(), setup.direction), identity);
+                            assert_eq!((version.as_str(), open, close), ("1", 660, 720));
+                            assert_eq!((setup.open_time_unix, setup.close_time_unix), (660, 720));
+                            if round == 1 { ids.push(id); } else { assert_eq!(id, ids[index]); }
+                        }
+                        if round == 0 { now.store(720_000, Ordering::SeqCst); }
+                        if round == 2 { stopped.store(true, Ordering::SeqCst); }
+                        notify.notify_waiters();
+                    }
+                };
+                let (result, ()) = tokio::join!(worker, drive);
+                result.unwrap();
+                assert!(received.try_recv().is_err());
+                assert!(budget.try_acquire(1, 1 << 30, 0).is_some());
+                db.close().await;
+            }
             for (long, short, symbol, algorithm) in [(660,720,"UP","triangles_bullish"), (720,660,"DOWN","triangles_bearish")] {
                 let db = database().await;
                 let pool = &db.pool;
