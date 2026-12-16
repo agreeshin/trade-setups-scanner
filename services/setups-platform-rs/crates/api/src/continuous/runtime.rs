@@ -99,7 +99,7 @@ pub(crate) async fn directional_recommendation(
     pool: &PgPool, job: &ChainJob, config: &ContinuousRuntimeConfig,
     budget: &Arc<crate::resources::ComputeBudget>, cancel: &CancellationToken,
 ) -> Result<Option<setups_domain::AdaptiveRecommendationSnapshot>, JobError> {
-    Ok(read_directional_decision(pool, job, config, budget, cancel).await?.recommendation)
+    Ok(read_directional_decision(pool, job, config, budget, cancel).await?.and_then(|d| d.recommendation))
 }
 
 /// Assemble the internal result without writing it to the generation or publishing a profile.
@@ -108,7 +108,11 @@ pub(crate) async fn directional_outcome(
     pool: &PgPool, job: &ChainJob, config: &ContinuousRuntimeConfig,
     budget: &Arc<crate::resources::ComputeBudget>, cancel: &CancellationToken,
 ) -> Result<recovery::Gate, JobError> {
-    let decision = read_directional_decision(pool, job, config, budget, cancel).await?;
+    let Some(decision) = read_directional_decision(pool, job, config, budget, cancel).await? else {
+        return Ok(recovery::Gate {
+            result: json!({"best":null,"reason":"no_winner"}), accepted: false, mean: None, selected: None,
+        });
+    };
     let params = json!(decision.best.params);
     let batch = Persistence::default().call("replay_head", || db::directional_replay_batch(pool, job, &params)).await?
         .ok_or_else(|| JobError::new("replay_missing", "Directional outcome requires a committed batch"))?;
@@ -126,7 +130,7 @@ pub(crate) async fn directional_outcome(
 async fn read_directional_decision(
     pool: &PgPool, job: &ChainJob, config: &ContinuousRuntimeConfig,
     budget: &Arc<crate::resources::ComputeBudget>, cancel: &CancellationToken,
-) -> Result<DirectionalDecision, JobError> {
+) -> Result<Option<DirectionalDecision>, JobError> {
     if cancel.is_cancelled() { return Err(interrupted()); }
     let (spec, context) = super::frozen::directional::validate(pool, job, config).await?;
     let id = super::frozen::identity(job);
@@ -134,14 +138,33 @@ async fn read_directional_decision(
         .ok_or_else(|| JobError::new("resource_limit", "Directional recommendation exceeds available budget"))?;
     let state = Persistence::default().call("load", || recovery::load(pool, job, &id)).await?;
     if cancel.is_cancelled() { return Err(interrupted()); }
+    let value = state.search_result.ok_or_else(|| JobError::new("search_result_missing", "Directional search not completed"))?;
+    // Missing Option fields deserialize as None, but only explicit null is a completed nonpass.
+    let empty = value.get("best").is_some_and(Value::is_null);
+    let result = decode_directional_result(value, &spec)?;
+    let Some(best) = result.best else {
+        let progress = &result.progress;
+        if !empty || progress.phase != core::StudyPhase::Cleanup || progress.scorable_candidates != 0
+            || progress.elapsed_seconds < 0.0 || result.baseline.as_ref().is_some_and(|b| b.score.is_some())
+            || (progress.evaluated_candidates == 0 && (result.baseline.is_some() || result.reason != TerminationReason::TimeBudget))
+            || (result.reason == TerminationReason::TrialBudget && progress.evaluated_candidates != spec.max_trials) {
+            return Err(JobError::new("resume_search_result_invalid", "Inconsistent directional no-winner result"));
+        }
+        let saved = json!(result);
+        if !state.snapshot_committed || state.replay_committed || state.gate.is_some()
+            || !Persistence::default().call("no_winner", || recovery::directional_no_winner(pool, job, &saved)).await? {
+            return Err(JobError::new("invalid_search_stage", "Incompatible directional no-winner state"));
+        }
+        if cancel.is_cancelled() { return Err(interrupted()); }
+        return Ok(None);
+    };
     let gate = state.gate.ok_or_else(|| JobError::new("gate_missing", "Directional decision not committed"))?;
     if !state.replay_committed || !state.snapshot_committed { return Err(invalid_gate()); }
-    let best = decode_directional_result(state.search_result.ok_or_else(invalid_gate)?, &spec)?.best.ok_or_else(invalid_gate)?;
     let (analysis, selected) = verified_gate(&id, &best, &gate)?;
     let threshold = job.config["minMeanExpectancy"].as_f64().ok_or_else(invalid_gate)?;
     let recommendation = core::recommend_directional(&spec, context, &best, &analysis, selected, gate.accepted, threshold)
         .map_err(|_| invalid_gate())?;
-    Ok(DirectionalDecision { best, analysis, selected, recommendation, _grant })
+    Ok(Some(DirectionalDecision { best, analysis, selected, recommendation, _grant }))
 }
 
 /// A committed quality decision is independent of the lifetime of the replay payload.

@@ -264,6 +264,26 @@ pub async fn save_checkpoint(
     Ok(sequence)
 }
 
+/// A no-winner outcome has no downstream artifacts, including partially written ones.
+pub async fn directional_no_winner(pool: &PgPool, job: &ChainJob, result: &Value) -> Result<bool, DbError> {
+    let mut tx = pool.begin().await?;
+    if !scheduler::fenced(&mut tx, job).await? { return Ok(false); }
+    let valid = sqlx::query_scalar(r#"select exists(
+        select 1 from continuous_generations g join optimization_studies s on s.id=g.study_id
+        join continuous_runtime_artifacts a on a.generation_id=g.id
+        where g.id=$1 and s.id=$2 and s.continuous_generation_id=g.id and s.origin='continuous'
+        and s.status='completed' and s.result=$3 and s.progress=s.result->'progress'
+        and g.result is null and g.accepted is null and g.expectancy_artifact_id is null
+        and g.replay_manifest is null and g.replay_batch_id is null
+        and a.gate_result is null and a.gate_accepted is null and a.gate_selected is null
+        and a.gate_mean is null and not coalesce(a.gate_expectancy_required,false)
+        and not exists(select 1 from replay_batches where continuous_generation_id=g.id)
+        and not exists(select 1 from replay_runs where continuous_generation_id=g.id))"#)
+        .bind(job.generation_id).bind(job.study_id).bind(result).fetch_one(&mut *tx).await?;
+    tx.commit().await?;
+    Ok(valid)
+}
+
 pub async fn save_gate(
     pool: &PgPool,
     job: &ChainJob,
