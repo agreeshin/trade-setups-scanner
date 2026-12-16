@@ -172,6 +172,15 @@ impl ComputeBudget {
         self.wait_for(|| self.acquire_with(wanted, shared, scratch, &sample)).await
     }
 
+    /// Nonblocking live I/O reservation. Do not jump an existing admission turn.
+    pub fn try_reserve_memory(self: &Arc<Self>, bytes: u64) -> Option<ComputeLease> {
+        if bytes == 0 { return None; }
+        let _turn = self.admission.try_lock().ok()?;
+        self.admit_kind(Admission::Memory, 0, bytes, 0, |history| {
+            (HostCapacity::detect_with_history(history), self.fresh_pressure.overloaded(), Instant::now())
+        })
+    }
+
     pub(crate) async fn reserve_replay(self: &Arc<Self>, bytes: u64) -> Result<ComputeLease, u64> {
         if bytes > self.memory_ceiling { return Err(self.memory_ceiling); }
         self.wait_for(|| {
@@ -509,6 +518,14 @@ impl ComputeLease {
         self.pending = scratch;
         drop(usage);
         self.owner.released.notify_waiters();
+    }
+
+    pub fn try_reserved_cpu(&self) -> Option<ComputeLease> {
+        if self.threads != 0 || self.bytes == 0 { return None; }
+        let _turn = self.owner.admission.try_lock().ok()?;
+        self.owner.admit_kind(Admission::ReservedCpu, 1, 0, 0, |history| {
+            (HostCapacity::detect_with_history(history), self.owner.fresh_pressure.overloaded(), Instant::now())
+        })
     }
 
     pub(crate) async fn acquire_reserved_cpu(&self) -> ComputeLease {

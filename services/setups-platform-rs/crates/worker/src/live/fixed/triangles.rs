@@ -7,6 +7,28 @@ use sqlx::{PgPool, Postgres, Transaction};
 use crate::WorkerError;
 use setups_mdclient::{CandlesQuery, CatalogInstrument, MarketDataClient, TailReadGuardQuery, TailReadToken};
 use setups_optimizer::{SnapshotCandle, exact_minutes};
+use std::sync::Arc;
+
+// The CPU callback owns its memory lease. Both callbacks must use the same
+// platform budget; no implicit serial lane or worker-local pool.
+type Cpu = Box<dyn Send>;
+pub(crate) type Memory = Box<dyn Fn() -> Option<Cpu> + Send + Sync>;
+pub(crate) type Reserve = Arc<dyn Fn(u64) -> Option<Memory> + Send + Sync>;
+
+// Detector working set plus per-frame state (same allowance as triangle replay).
+// Keep growth pending. SQL bytes, codec payload/re-encode and page buffers are transient.
+fn retained<const B: bool>(params: &DirectionalTrianglesParams<B>) -> u64 {
+    MAX_BYTES as u64 + ((params.indicator.params().timeframes.len() as u64 + 1) << 21)
+}
+const SCRATCH: u64 = 4 * MAX_BYTES as u64 + super::PAGE_BARS as u64 * 4096;
+
+fn memory(reserve: &Reserve, bytes: u64) -> Result<Memory, WorkerError> {
+    reserve(bytes).ok_or_else(|| super::invalid("fixed triangle memory budget exhausted"))
+}
+
+fn cpu(memory: &Memory) -> Result<Cpu, WorkerError> {
+    memory().ok_or_else(|| super::invalid("fixed triangle CPU budget exhausted"))
+}
 
 /// A later real closed candle proves interior gaps; EOF never proves a tail.
 pub(crate) struct VerifiedHistory<'a> {
@@ -83,13 +105,18 @@ pub(crate) struct Controller<const B: bool> {
     params: DirectionalTrianglesParams<B>,
     emit_from: i64,
     head: Option<ClaimedTriangles<B>>,
+    reserve: Reserve,
+    _resident: Memory,
 }
 
 impl<const B: bool> Controller<B> {
     pub(crate) async fn cold_start(
         pool: &PgPool, market: &MarketDataClient, instrument: &CatalogInstrument,
-        params: &DirectionalTrianglesParams<B>, emit_from: i64, known_at: i64,
+        params: &DirectionalTrianglesParams<B>, emit_from: i64, known_at: i64, reserve: &Reserve,
     ) -> Result<Option<Self>, WorkerError> {
+        let resident = memory(reserve, retained(params))?;
+        let scratch = memory(reserve, SCRATCH)?;
+        drop(cpu(&scratch)?);
         let id = DirectionalTrianglesParams::<B>::IDENTITY;
         let key = format!("{}:{}", instrument.category, instrument.symbol);
         let saved: Option<(i64, i64, Vec<u8>)> = sqlx::query_as(
@@ -99,11 +126,13 @@ impl<const B: bool> Controller<B> {
             .fetch_optional(pool).await?;
         let Some((generation, next, bytes)) = saved else {
             let Some(source) = VerifiedHistory::capture(market, instrument, known_at).await? else { return Ok(None) };
-            let head = ClaimedTriangles::claim_inner(pool, &source, params, emit_from, true).await?;
-            return Ok(Some(Self { pool: pool.clone(), source, params: params.clone(), emit_from, head: Some(head) }));
+            let head = ClaimedTriangles::claim_inner(pool, &source, params, emit_from, true, &scratch).await?;
+            return Ok(Some(Self { pool: pool.clone(), source, params: params.clone(), emit_from, head: Some(head),
+                reserve: reserve.clone(), _resident: resident }));
         };
         // Only origin and snapshot are hints. Rebuild the remaining identity
         // independently, then validate the entire FTv1 before claiming ownership.
+        let grant = cpu(&scratch)?;
         let hint = checkpoint_identity(&bytes)?;
         let expected = Identity { venue: instrument.exchange.clone(), instrument: key,
             source: "closed".into(), timeframe: Timeframe::MINUTE, canonical_start: hint.canonical_start,
@@ -117,9 +146,10 @@ impl<const B: bool> Controller<B> {
         let history = VerifiedHistory { source: &source, instrument };
         let previous = history.token(&run.source)?;
         if known_at < MINUTE_SECONDS || next > known_at { return Err(super::invalid("triangle cursor beyond knowledge")); }
-        history.verify(market, previous, next, known_at - known_at % MINUTE_SECONDS).await?;
         let frames = params.indicator.params().timeframes.len();
         let settings = serde_json::to_value(params).map_err(|e| WorkerError::Json(e.to_string()))?;
+        drop(grant);
+        history.verify(market, previous, next, known_at - known_at % MINUTE_SECONDS).await?;
         // No DB lock across HTTP. A concurrent claim or page invalidates the proof.
         let generation = sqlx::query_scalar::<_, i64>(
             "update triangle_fixed_checkpoints set generation=generation+1
@@ -129,19 +159,29 @@ impl<const B: bool> Controller<B> {
             .bind(generation).bind(next).bind(bytes).fetch_optional(pool).await?
             .ok_or_else(|| super::invalid("triangle checkpoint changed during cold claim"))?;
         let head = ClaimedTriangles { run, generation, pool: pool.clone(), params: settings, frames };
-        Ok(Some(Self { pool: pool.clone(), source, params: params.clone(), emit_from, head: Some(head) }))
+        Ok(Some(Self { pool: pool.clone(), source, params: params.clone(), emit_from, head: Some(head),
+            reserve: reserve.clone(), _resident: resident }))
     }
 
-    pub(crate) async fn start(
-        pool: &PgPool, source: &Identity, params: &DirectionalTrianglesParams<B>, emit_from: i64,
+    #[cfg(test)]
+    async fn start(
+        pool: &PgPool, source: &Identity, params: &DirectionalTrianglesParams<B>, emit_from: i64, reserve: &Reserve,
     ) -> Result<Self, WorkerError> {
-        let head = ClaimedTriangles::claim(pool, source, params, emit_from).await?;
-        Ok(Self { pool: pool.clone(), source: source.clone(), params: params.clone(), emit_from, head: Some(head) })
+        let resident = memory(reserve, retained(params))?;
+        let head = ClaimedTriangles::claim(pool, source, params, emit_from, reserve).await?;
+        Ok(Self { pool: pool.clone(), source: source.clone(), params: params.clone(), emit_from,
+            head: Some(head), reserve: reserve.clone(), _resident: resident })
     }
 
     pub(crate) async fn next_open_at(&mut self) -> Result<i64, WorkerError> {
+        if self.head.is_some() { return Ok(self.head.as_ref().unwrap().next_open_at()); }
+        let scratch = memory(&self.reserve, SCRATCH)?;
+        self.cursor(&scratch).await
+    }
+
+    async fn cursor(&mut self, scratch: &Memory) -> Result<i64, WorkerError> {
         if self.head.is_none() {
-            self.head = Some(ClaimedTriangles::claim(&self.pool, &self.source, &self.params, self.emit_from).await?);
+            self.head = Some(ClaimedTriangles::claim_inner(&self.pool, &self.source, &self.params, self.emit_from, false, scratch).await?);
         }
         Ok(self.head.as_ref().unwrap().next_open_at())
     }
@@ -155,7 +195,9 @@ impl<const B: bool> Controller<B> {
             || self.source.instrument.split_once(':') != Some((&instrument.category, &instrument.symbol)) {
             return Err(super::invalid("fixed triangle history instrument mismatch"));
         }
-        let from = self.next_open_at().await?;
+        let scratch = memory(&self.reserve, SCRATCH)?;
+        drop(cpu(&scratch)?);
+        let from = self.cursor(&scratch).await?;
         let history = VerifiedHistory { source: &self.source, instrument };
         let previous = history.token(&self.head.as_ref().unwrap().run.source)?;
         let cutoff = known_at.checked_sub(known_at.rem_euclid(MINUTE_SECONDS))
@@ -170,6 +212,7 @@ impl<const B: bool> Controller<B> {
         let page = tokio::time::timeout(super::READ_TIMEOUT, market.chart_canonical_page(&query)).await
             .map_err(|_| super::invalid("fixed triangle history timeout"))?
             .map_err(|e| super::invalid(e.to_string()))?;
+        let grant = cpu(&scratch)?;
         if page.candles.len() > limit as usize {
             return Err(super::invalid("oversized fixed triangle history page"));
         }
@@ -208,11 +251,13 @@ impl<const B: bool> Controller<B> {
             rows.push((at, row.map(Into::into)));
         }
         drop(candles);
+        drop(grant);
         let confirmed = history.verify(market, captured, through, through).await?;
+        let grant = cpu(&scratch)?;
         let mut head = self.head.take().unwrap();
         head.run.source.snapshot = format!("{}/{}", self.source.snapshot, confirmed.revision);
         let source = head.run.source.clone();
-        self.head = head.commit_page(&source, &rows).await?;
+        self.head = head.commit_reserved(&source, &rows, grant).await?;
         Ok(self.head.as_ref().map(ClaimedTriangles::next_open_at))
     }
 
@@ -228,8 +273,10 @@ impl<const B: bool> Controller<B> {
         if rows[0].0 != next {
             return Err(super::invalid("fixed triangle page does not start at committed cursor"));
         }
+        let scratch = memory(&self.reserve, SCRATCH)?;
+        let grant = cpu(&scratch)?;
         let head = self.head.take().unwrap();
-        self.head = head.commit_page(source, &rows[..rows.len().min(super::PAGE_BARS)]).await?;
+        self.head = head.commit_reserved(source, &rows[..rows.len().min(super::PAGE_BARS)], grant).await?;
         Ok(self.head.as_ref().map(ClaimedTriangles::next_open_at))
     }
 }
@@ -257,14 +304,17 @@ fn checkpoint_identity(bytes: &[u8]) -> Result<Identity, WorkerError> {
 impl<const B: bool> ClaimedTriangles<B> {
     /// Take ownership only after validating the existing FTv1. A failed restore
     /// rolls back the fence change and never replaces an incompatible checkpoint.
-    pub(crate) async fn claim(
-        pool: &PgPool, source: &Identity, params: &DirectionalTrianglesParams<B>, emit_from: i64,
+    #[cfg(test)]
+    async fn claim(
+        pool: &PgPool, source: &Identity, params: &DirectionalTrianglesParams<B>, emit_from: i64, reserve: &Reserve,
     ) -> Result<Self, WorkerError> {
-        Self::claim_inner(pool, source, params, emit_from, false).await
+        let scratch = memory(reserve, SCRATCH)?;
+        Self::claim_inner(pool, source, params, emit_from, false, &scratch).await
     }
 
     async fn claim_inner(
         pool: &PgPool, source: &Identity, params: &DirectionalTrianglesParams<B>, emit_from: i64, insert_only: bool,
+        scratch: &Memory,
     ) -> Result<Self, WorkerError> {
         let id = DirectionalTrianglesParams::<B>::IDENTITY;
         // Same source key as chart indicators: venue = exchange, instrument = category:symbol.
@@ -272,8 +322,10 @@ impl<const B: bool> ClaimedTriangles<B> {
             if !category.is_empty() && !symbol.is_empty() && !symbol.contains(':')) {
             return Err(super::invalid("invalid fixed triangle instrument"));
         }
+        let grant = cpu(scratch)?;
         let initial = FixedTriangles::new(source, params.clone(), emit_from)
             .and_then(|run| run.checkpoint()).map_err(super::detector)?;
+        drop(grant);
         let mut tx = pool.begin().await?;
         let (generation, next, bytes): (i64, i64, Vec<u8>) = sqlx::query_as(
             "insert into triangle_fixed_checkpoints as c
@@ -283,6 +335,7 @@ impl<const B: bool> ClaimedTriangles<B> {
              do update set generation=c.generation+1 where not $7 returning generation,next_open,checkpoint")
             .bind(id.algorithm_id).bind(id.version).bind(&source.venue).bind(&source.instrument)
             .bind(source.canonical_start).bind(initial).bind(insert_only).fetch_one(&mut *tx).await?;
+        let grant = cpu(scratch)?;
         let mut expected = source.clone();
         if source.snapshot.starts_with("ft:") && next > source.canonical_start {
             // Read only the revision hint; full FTv1 and detector validation below
@@ -297,6 +350,7 @@ impl<const B: bool> ClaimedTriangles<B> {
             .map_err(super::detector)?;
         let frames = params.indicator.params().timeframes.len();
         let params = serde_json::to_value(params).map_err(|e| WorkerError::Json(e.to_string()))?;
+        drop(grant);
         tx.commit().await?;
         Ok(Self { run, generation, pool: pool.clone(), params, frames })
     }
@@ -307,8 +361,14 @@ impl<const B: bool> ClaimedTriangles<B> {
 
     /// Only a committed successor can be reused. On conflict, failure or lost ACK,
     /// reclaim the durable head before selecting the next input page.
-    pub(crate) async fn commit_page(
-        mut self, source: &Identity, rows: &[(i64, Option<TriangleMinute>)],
+    #[cfg(test)]
+    async fn commit_page(self, source: &Identity, rows: &[(i64, Option<TriangleMinute>)], reserve: &Reserve) -> Result<Option<Self>, WorkerError> {
+        let scratch = memory(reserve, SCRATCH)?;
+        self.commit_reserved(source, rows, cpu(&scratch)?).await
+    }
+
+    async fn commit_reserved(
+        mut self, source: &Identity, rows: &[(i64, Option<TriangleMinute>)], grant: Cpu,
     ) -> Result<Option<Self>, WorkerError> {
         if source != &self.run.source || rows.is_empty() || rows.len() > super::PAGE_BARS {
             return Err(super::invalid("invalid fixed triangle page"));
@@ -331,8 +391,10 @@ impl<const B: bool> ClaimedTriangles<B> {
             }
             setups.extend(signals);
         }
+        let bytes = self.run.checkpoint().map_err(super::detector)?;
+        drop(grant);
         let mut tx = self.pool.begin().await?;
-        if !self.save(&mut tx, expected_next).await? {
+        if !self.save_bytes(&mut tx, expected_next, bytes).await? {
             tx.rollback().await?;
             return Ok(None);
         }
@@ -356,12 +418,17 @@ impl<const B: bool> ClaimedTriangles<B> {
     }
 
     /// Caller owns commit. Roll back the entire batch on a lost fence or cursor conflict.
-    async fn save(
+    #[cfg(test)]
+    async fn save(&self, tx: &mut Transaction<'_, Postgres>, expected_next: i64) -> Result<bool, WorkerError> {
+        self.save_bytes(tx, expected_next, self.run.checkpoint().map_err(super::detector)?).await
+    }
+
+    async fn save_bytes(
         &self, tx: &mut Transaction<'_, Postgres>, expected_next: i64,
+        bytes: Vec<u8>,
     ) -> Result<bool, WorkerError> {
         let id = DirectionalTrianglesParams::<B>::IDENTITY;
         let source = &self.run.source;
-        let bytes = self.run.checkpoint().map_err(super::detector)?;
         let updated = sqlx::query(
             "update triangle_fixed_checkpoints set next_open=$7, checkpoint=$8
              where algorithm_id=$1 and algorithm_version=$2 and venue=$3 and instrument=$4
@@ -462,6 +529,15 @@ impl<const B: bool> FixedTriangles<B> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use setups_api::resources::ComputeBudget;
+
+    pub(super) fn platform(budget: &Arc<ComputeBudget>) -> Reserve {
+        let budget = budget.clone();
+        Arc::new(move |bytes| {
+            let lease = budget.try_reserve_memory(bytes)?;
+            Some(Box::new(move || lease.try_reserved_cpu().map(|grant| Box::new(grant) as Cpu)) as Memory)
+        })
+    }
     use setups_domain::RecommendationDirection::{Long, Short};
     use setups_indicators::Fixed;
 
@@ -602,7 +678,7 @@ mod tests {
             async move {
                 if let Some((entered, release)) = pause {
                     entered.send(body["readGuards"][0].clone()).unwrap();
-                    release.await.unwrap();
+                    let _cancelled = release.await.is_err();
                 }
                 Json(serde_json::json!({"checkedAt":"fixture","instruments":[{
                     "instrumentId":42,"status":"known","earliestStoredOpenTimeUnix":0,
@@ -626,8 +702,11 @@ mod tests {
                 "breakoutAtr":0.0,"minCompressionPct":20.0});
             let own: DirectionalTrianglesParams<B> = serde_json::from_value(params.clone()).unwrap();
             let other: DirectionalTrianglesParams<OTHER> = serde_json::from_value(params).unwrap();
-            let start = || Controller::cold_start(pool, market, &item, &own, 0, 600);
-            let mut peer = Controller::cold_start(pool, market, &item, &other, 0, 600).await.unwrap().unwrap();
+            let capacity = retained(&own) * 4 + SCRATCH * 2;
+            let budget = ComputeBudget::new(usize::MAX, 0, capacity);
+            let reserve = platform(&budget);
+            let start = || Controller::cold_start(pool, market, &item, &own, 0, 600, &reserve);
+            let mut peer = Controller::cold_start(pool, market, &item, &other, 0, 600, &reserve).await.unwrap().unwrap();
             let saved = async |id: &str| sqlx::query_as::<_, (i64,i64,Vec<u8>)>(
                 "select generation,next_open,checkpoint from triangle_fixed_checkpoints
                  where algorithm_id=$1 and instrument=$2")
@@ -635,6 +714,12 @@ mod tests {
             let id = DirectionalTrianglesParams::<B>::IDENTITY.algorithm_id;
             let peer_id = DirectionalTrianglesParams::<OTHER>::IDENTITY.algorithm_id;
             let untouched = saved(peer_id).await;
+            let free = capacity - retained(&other);
+            let blocker = budget.try_reserve_memory(free - retained(&own)).unwrap();
+            assert!(matches!(start().await, Err(WorkerError::Source(s)) if s.contains("memory budget")));
+            drop(blocker);
+            assert_eq!(saved(peer_id).await, untouched);
+            assert!(budget.try_reserve_memory(free).is_some());
             let mut winner = None::<Controller<B>>;
             for case in ["insert", "generation", "page"] {
                 let (entered, waiting) = oneshot::channel();
@@ -669,8 +754,44 @@ mod tests {
             }
             let final_head = saved(id).await;
             assert_eq!((final_head.0, final_head.1), (2,180));
-            assert_eq!(peer.advance_history(market, &item, 60).await.unwrap(), Some(60));
+            let free = free - retained(&own);
+            assert!(budget.try_reserve_memory(free + 1).is_none());
+            let lane = winner.as_mut().unwrap();
+            let block = budget.try_reserve_memory(free - SCRATCH + 1).unwrap();
+            assert!(matches!(lane.advance_history(market, &item, 240).await, Err(WorkerError::Source(s)) if s.contains("memory budget")));
+            drop(block);
+            let busy = budget.try_acquire(1, 0, 0).unwrap();
+            assert!(matches!(lane.advance_history(market, &item, 240).await, Err(WorkerError::Source(s)) if s.contains("CPU budget")));
+            drop(busy);
+            assert!(budget.try_reserve_memory(free).is_some());
+            let (entered, waiting) = oneshot::channel();
+            let (release, paused) = oneshot::channel();
+            *gate.lock().unwrap() = Some((entered, paused));
+            {
+                // select! drops owned losers before the winning branch runs.
+                let page = lane.advance_history(market, &item, 240);
+                tokio::pin!(page);
+                tokio::select! {
+                    result = &mut page => panic!("expected paused guard: {result:?}"),
+                    guard = waiting => assert_eq!(guard.unwrap()["toUnix"], 180),
+                }
+                assert!(budget.try_reserve_memory(free - SCRATCH + 1).is_none());
+                assert!(budget.try_acquire(1, 0, 0).is_some());
+                assert_eq!(peer.advance_history(market, &item, 60).await.unwrap(), Some(60));
+            }
+            drop(release);
+            assert!(budget.try_reserve_memory(free).is_some());
+            assert_eq!(peer.advance_history(market, &item, 120).await.unwrap(), Some(120));
             assert_eq!(saved(id).await, final_head);
+            lane.head = None;
+            let block = budget.try_reserve_memory(free).unwrap();
+            assert!(lane.next_open_at().await.is_err());
+            assert_eq!(saved(id).await, final_head);
+            drop(block);
+            assert_eq!(lane.advance_history(market, &item, 240).await.unwrap(), Some(240));
+            drop(winner);
+            drop(peer);
+            assert!(budget.try_acquire(1, capacity, 0).is_some());
         }
         let verify = async {
             race::<true,false>(&db.pool, &market, &gate).await;
@@ -703,10 +824,11 @@ mod tests {
             row.open = Some(row.close);
             rows.push(((70+i)*60, Some(row)));
         }
-        let claim = async || ClaimedTriangles::claim(pool, &source, &params, 0).await.unwrap();
-        let head = claim().await.commit_page(&source, &rows[..84]).await.unwrap().unwrap();
+        let reserve = platform(&ComputeBudget::new(1, 0, 1 << 30));
+        let claim = async || ClaimedTriangles::claim(pool, &source, &params, 0, &reserve).await.unwrap();
+        let head = claim().await.commit_page(&source, &rows[..84], &reserve).await.unwrap().unwrap();
         let before = head.run.checkpoint().unwrap();
-        let head = match head.commit_page(&source, &rows[84..]).await {
+        let head = match head.commit_page(&source, &rows[84..], &reserve).await {
             Ok(Some(head)) => head,
             Err(error) => {
                 assert_eq!(claim().await.run.checkpoint().unwrap(), before);
@@ -718,7 +840,7 @@ mod tests {
         let resumed = claim().await;
         assert_eq!(resumed.next_open_at(), 5100);
         assert_eq!(resumed.run.checkpoint().unwrap(), head.run.checkpoint().unwrap());
-        assert!(resumed.commit_page(&source, &rows[84..]).await.is_err());
+        assert!(resumed.commit_page(&source, &rows[84..], &reserve).await.is_err());
         let saved = sqlx::query_scalar::<_,sqlx::types::Json<TriangleSetup>>(
             "select details from live_setups order by id").fetch_all(pool).await.unwrap();
         assert_eq!(saved.len(), 2);
@@ -822,8 +944,9 @@ mod tests {
                 "breakoutAtr":0.0,"minCompressionPct":20.0});
             let bull: DirectionalTrianglesParams<true> = serde_json::from_value(params.clone()).unwrap();
             let bear: DirectionalTrianglesParams<false> = serde_json::from_value(params).unwrap();
-            let start_long = || Controller::cold_start(&db.pool, &market, &item, &bull, 0, 216000);
-            let start_short = || Controller::cold_start(&db.pool, &market, &item, &bear, 0, 216000);
+            let reserve = platform(&ComputeBudget::new(1, 0, 1 << 30));
+            let start_long = || Controller::cold_start(&db.pool, &market, &item, &bull, 0, 216000, &reserve);
+            let start_short = || Controller::cold_start(&db.pool, &market, &item, &bear, 0, 216000, &reserve);
             drop(start_long().await.unwrap().unwrap());
             drop(start_short().await.unwrap().unwrap());
             fault.send("unknown").unwrap();
@@ -833,11 +956,11 @@ mod tests {
             let mut long = start_long().await.unwrap().unwrap();
             assert_eq!(long.source.snapshot, "ft:42:fixture:1");
             assert_eq!(long.next_open_at().await.unwrap(), 0);
-            assert!(Controller::cold_start(&db.pool, &market, &item, &bull, 60, 216000).await.is_err());
+            assert!(Controller::cold_start(&db.pool, &market, &item, &bull, 60, 216000, &reserve).await.is_err());
             let wrong = CatalogInstrument { symbol: "DEF".into(), ..item.clone() };
             assert!(long.advance_history(&market, &wrong, 719).await.is_err());
             let wrong_id = CatalogInstrument { id:43, ..item.clone() };
-            assert!(Controller::cold_start(&db.pool, &market, &wrong_id, &bull, 0, 216000).await.is_err());
+            assert!(Controller::cold_start(&db.pool, &market, &wrong_id, &bull, 0, 216000, &reserve).await.is_err());
             assert!(long.advance_history(&market, &wrong_id, 719).await.is_err());
             assert_eq!(long.advance_history(&market, &item, 59).await.unwrap(), Some(0));
             assert!(reads.lock().unwrap().is_empty());
@@ -892,7 +1015,7 @@ mod tests {
             finish(&mut short, &market, &item, &reads).await;
             fault.send("repair").unwrap();
             let fresh = Identity { snapshot: "ft:42:fixture:3".into(), ..long.source.clone() };
-            assert!(Controller::start(&db.pool, &fresh, &bull, 0).await.is_err());
+            assert!(Controller::start(&db.pool, &fresh, &bull, 0, &reserve).await.is_err());
             let n = reads.lock().unwrap().len();
             for _ in 0..2 {
                 assert!(long.advance_history(&market, &item, 216060).await.is_err());
@@ -944,11 +1067,12 @@ mod tests {
         let bull: DirectionalTrianglesParams<true> = serde_json::from_value(params.clone()).unwrap();
         let bear: DirectionalTrianglesParams<false> = serde_json::from_value(params).unwrap();
         let rows: Vec<_> = (0..1600).map(|i| (i*60, minute(i%20, i >= 800))).collect();
-        let mut long = Controller::start(pool, &source, &bull, 0).await.unwrap();
-        let mut short = Controller::start(pool, &source, &bear, 0).await.unwrap();
+        let reserve = platform(&ComputeBudget::new(1, 0, 1 << 30));
+        let mut long = Controller::start(pool, &source, &bull, 0, &reserve).await.unwrap();
+        let mut short = Controller::start(pool, &source, &bear, 0, &reserve).await.unwrap();
         let wrong = Identity { snapshot: "other".into(), ..source.clone() };
         assert!(long.advance(&wrong, &rows).await.is_err());
-        let mut replacement = Controller::start(pool, &source, &bull, 0).await.unwrap();
+        let mut replacement = Controller::start(pool, &source, &bull, 0, &reserve).await.unwrap();
         assert_eq!(replacement.advance(&source, &rows[..10]).await.unwrap(), Some(600));
         assert_eq!(long.advance(&source, &rows[..12]).await.unwrap(), None);
         assert!(long.head.is_none());
@@ -994,7 +1118,7 @@ mod tests {
                 .bind(id).fetch_all(pool).await.unwrap();
             assert_eq!(saved.into_iter().map(|s| s.0).collect::<Vec<_>>(), expected);
         }
-        let mut restarted = Controller::start(pool, &source, &bull, 0).await.unwrap();
+        let mut restarted = Controller::start(pool, &source, &bull, 0, &reserve).await.unwrap();
         assert_eq!(restarted.next_open_at().await.unwrap(), 96000);
         assert!(restarted.advance(&source, &rows).await.is_err());
         db.close().await;
@@ -1022,17 +1146,19 @@ mod tests {
         let bull: DirectionalTrianglesParams<true> = serde_json::from_value(params.clone()).unwrap();
         let bear: DirectionalTrianglesParams<false> = serde_json::from_value(params).unwrap();
         let rows: Vec<_> = (0..80).map(|i| (i*60, minute(i%20, i/20%2 == 1))).collect();
-        let old = ClaimedTriangles::claim(&pool, &source, &bull, 660).await.unwrap();
-        let short = ClaimedTriangles::claim(&pool, &source, &bear, 660).await.unwrap();
-        let second = ClaimedTriangles::claim(&pool, &other, &bull, 660).await.unwrap();
-        assert!(second.commit_page(&source, &rows[..12]).await.is_err());
-        let second = ClaimedTriangles::claim(&pool, &other, &bull, 660).await.unwrap();
-        let old = old.commit_page(&source, &rows[..10]).await.unwrap().unwrap();
-        let long = ClaimedTriangles::claim(&pool, &source, &bull, 660).await.unwrap();
+        let reserve = platform(&ComputeBudget::new(1, 0, 1 << 30));
+        let claim = || ClaimedTriangles::claim(&pool, &source, &bull, 660, &reserve);
+        let old = claim().await.unwrap();
+        let short = ClaimedTriangles::claim(&pool, &source, &bear, 660, &reserve).await.unwrap();
+        let second = ClaimedTriangles::claim(&pool, &other, &bull, 660, &reserve).await.unwrap();
+        assert!(second.commit_page(&source, &rows[..12], &reserve).await.is_err());
+        let second = ClaimedTriangles::claim(&pool, &other, &bull, 660, &reserve).await.unwrap();
+        let old = old.commit_page(&source, &rows[..10], &reserve).await.unwrap().unwrap();
+        let long = claim().await.unwrap();
         assert_eq!(long.next_open_at(), 600);
         assert_eq!(long.run.checkpoint().unwrap(), old.run.checkpoint().unwrap());
-        assert!(ClaimedTriangles::claim(&pool, &source, &bull, 0).await.is_err());
-        assert!(old.commit_page(&source, &rows[10..15]).await.unwrap().is_none());
+        assert!(ClaimedTriangles::claim(&pool, &source, &bull, 0, &reserve).await.is_err());
+        assert!(old.commit_page(&source, &rows[10..15], &reserve).await.unwrap().is_none());
         let mut tx = pool.begin().await.unwrap();
         assert!(!long.save(&mut tx, 600).await.unwrap()); // equal cursor
         // Simulate a delayed earlier snapshot of the current generation.
@@ -1045,27 +1171,27 @@ mod tests {
         // Fail the second LONG insert after the CAS and first real setup insert.
         sqlx::query("alter table live_setups add constraint fail_second check(open_time <> to_timestamp(3060))")
             .execute(&pool).await.unwrap();
-        let failure = long.commit_page(&source, &rows[10..52]).await.err().unwrap();
+        let failure = long.commit_page(&source, &rows[10..52], &reserve).await.err().unwrap();
         assert!(failure.to_string().contains("fail_second"), "{failure}");
         assert_eq!(sqlx::query_scalar::<_, i64>("select count(*) from live_setups").fetch_one(&pool).await.unwrap(), 0);
         sqlx::query("alter table live_setups drop constraint fail_second").execute(&pool).await.unwrap();
-        let long = ClaimedTriangles::claim(&pool, &source, &bull, 660).await.unwrap();
+        let long = claim().await.unwrap();
         assert_eq!(long.run.checkpoint().unwrap(), before);
-        let long = long.commit_page(&source, &rows[10..52]).await.unwrap().unwrap();
-        let short = short.commit_page(&source, &rows[..72]).await.unwrap().unwrap();
-        let second = second.commit_page(&other, &rows[..12]).await.unwrap().unwrap();
+        let long = long.commit_page(&source, &rows[10..52], &reserve).await.unwrap().unwrap();
+        let short = short.commit_page(&source, &rows[..72], &reserve).await.unwrap().unwrap();
+        let second = second.commit_page(&other, &rows[..12], &reserve).await.unwrap().unwrap();
         let mut tx = pool.begin().await.unwrap();
         assert!(!long.save(&mut tx, 0).await.unwrap());
         tx.rollback().await.unwrap();
         drop((long, short, second));
-        let long = ClaimedTriangles::claim(&pool, &source, &bull, 660).await.unwrap();
-        let short = ClaimedTriangles::claim(&pool, &source, &bear, 660).await.unwrap();
-        let second = ClaimedTriangles::claim(&pool, &other, &bull, 660).await.unwrap();
+        let long = claim().await.unwrap();
+        let short = ClaimedTriangles::claim(&pool, &source, &bear, 660, &reserve).await.unwrap();
+        let second = ClaimedTriangles::claim(&pool, &other, &bull, 660, &reserve).await.unwrap();
         assert_eq!((long.next_open_at(), short.next_open_at(), second.next_open_at()), (3120,4320,720));
-        assert!(long.commit_page(&source, &rows[10..52]).await.is_err());
-        let long = ClaimedTriangles::claim(&pool, &source, &bull, 660).await.unwrap();
-        assert!(long.commit_page(&source, &rows[52..]).await.unwrap().is_some());
-        assert!(short.commit_page(&source, &rows[72..]).await.unwrap().is_some());
+        assert!(long.commit_page(&source, &rows[10..52], &reserve).await.is_err());
+        let long = claim().await.unwrap();
+        assert!(long.commit_page(&source, &rows[52..], &reserve).await.unwrap().is_some());
+        assert!(short.commit_page(&source, &rows[72..], &reserve).await.unwrap().is_some());
         let saved = sqlx::query_as::<_, (String,String,serde_json::Value,i64,i64,String,sqlx::types::Json<TriangleSetup>)>(
             "select symbol,algorithm_id,params,extract(epoch from open_time)::bigint,
              extract(epoch from close_time)::bigint,close_price,details from live_setups
