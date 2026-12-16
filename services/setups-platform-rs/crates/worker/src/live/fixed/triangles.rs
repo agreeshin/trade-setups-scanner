@@ -51,6 +51,41 @@ impl<'a> Startup<'a> {
         Controller::cold_start(self.pool, self.market, instrument, params, emit_from, known_at, &self.reserve).await
     }
 
+    pub(super) async fn catalog_pass(&self, catalog: &[CatalogInstrument], known_at: i64,
+        long_emit_from: i64, short_emit_from: i64, mut report: impl FnMut(&CatalogInstrument, Pass),
+    ) -> Result<(), WorkerError> {
+        use futures::{StreamExt, stream};
+        use std::collections::HashSet;
+        if catalog.len() > 10_000 {
+            return Err(super::invalid("fixed instrument catalog exceeds budget"));
+        }
+        let mut ids = HashSet::new();
+        let mut keys = HashSet::new();
+        let active = catalog.iter().filter(|item| item.status == "active");
+        let mut pending = stream::iter(active).map(|item| {
+            // Claim both identities in catalog order, regardless of completion order.
+            let key = (&item.exchange, &item.category, &item.symbol);
+            let duplicate = ids.contains(&item.id) || keys.contains(&key);
+            if !duplicate {
+                ids.insert(item.id);
+                keys.insert(key);
+            }
+            async move {
+                let pass = if duplicate {
+                    let error = || Err(super::invalid("duplicate fixed triangle instrument"));
+                    Pass { long: error(), short: error() }
+                } else {
+                    self.settings_pass(item, known_at, long_emit_from, short_emit_from).await
+                };
+                (item, pass)
+            }
+        }).buffer_unordered(super::IO_WORKERS / 2);
+        while let Some((item, pass)) = pending.next().await {
+            report(item, pass);
+        }
+        Ok(())
+    }
+
     pub(super) async fn settings_pass(&self, instrument: &CatalogInstrument, known_at: i64,
         long_emit_from: i64, short_emit_from: i64,
     ) -> Pass {
@@ -810,6 +845,79 @@ mod tests {
             sqlx::query("insert into instrument_lists(list_type,exchange_code,category,symbol) values('live',$1,$2,$3)")
                 .bind(&item.exchange).bind(&item.category).bind(&item.symbol).execute(pool).await.unwrap();
         }
+    }
+
+    #[tokio::test]
+    #[ignore = "isolated PG16 and loopback catalog"]
+    async fn fixed_triangles_pg_catalog() {
+        use axum::{Json, Router, extract::Query, routing::{get, post}};
+        use serde_json::json;
+        use std::collections::HashMap;
+        let db = database().await;
+        let pool = &db.pool;
+        setups_db::settings_set(pool, "live", &json!({"enabled":true})).await.unwrap();
+        let params = json!({"timeframes":["1m"],"atrPeriod":2});
+        for id in ["triangles_bullish", "triangles_bearish"] {
+            setups_db::settings_set(pool, &format!("algorithm:{id}"),
+                &json!({"enabled":true,"params":params})).await.unwrap();
+        }
+        let app = Router::new().route("/v1/candles/tail-batch", post(|Json(body): Json<serde_json::Value>| async move {
+            let id = &body["readGuards"][0]["instrumentId"];
+            Json(json!({"checkedAt":"fixture","instruments":[{
+                "instrumentId":id,"status":"known","earliestStoredOpenTimeUnix":if id == 2 { 1 } else { 0 },
+                "candles":[],"missingRanges":[{"fromUnix":body["fromUnix"],"toUnix":body["toUnix"]}],
+                "readGuard":{"status":"valid","token":{"epoch":"fixture","revision":"1"}}
+            }]}))
+        })).route("/v1/candles", get(|Query(q): Query<HashMap<String,i64>>| async move {
+            Json(json!({"candles":[{"instrumentId":q["instrumentId"],"source":"fixture","openTimeUnix":q["fromUnix"],
+                "open":"70","high":"72","low":"68","close":"70","volume":"1","quoteTurnover":"0"}],
+                "nextCursorUnix":null}))
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let market = MarketDataClient::new(format!("http://{}", listener.local_addr().unwrap()), "fixture");
+        let verify = async {
+            let lane = serde_json::from_value::<DirectionalTrianglesParams<true>>(params).unwrap();
+            let capacity = (retained(&lane) + SCRATCH) * super::super::IO_WORKERS as u64;
+            let budget = ComputeBudget::new(usize::MAX, 0, capacity);
+            let startup = Startup::new(pool, &market, budget.fixed_reserve());
+            let mut catalog: Vec<_> = (1..=6).map(|id| CatalogInstrument { id, exchange:"fixture".into(),
+                category:"linear".into(), symbol:format!("T{id}"), status:"active".into() }).collect();
+            let first = catalog[0].clone();
+            catalog.push(first.clone());
+            catalog.push(CatalogInstrument { id:7, ..first.clone() });
+            catalog.push(CatalogInstrument { symbol:"ALIAS".into(), ..first.clone() });
+            catalog.resize(10_001, CatalogInstrument { id:8, symbol:"OFF".into(), status:"inactive".into(), ..first });
+            assert!(startup.catalog_pass(&catalog, 600, 0, 60, |_, _| panic!("oversized catalog ran")).await.is_err());
+            for next in [60,120] {
+                let mut advanced = Vec::new();
+                let mut duplicates = 0;
+                let mut failed = 0;
+                startup.catalog_pass(&catalog[..10_000], 600, 0, 60, |item, pass| {
+                    match (pass.long, pass.short) {
+                        (Err(_), Err(_)) if item.id == 2 => failed += 1,
+                        (Err(WorkerError::Source(l)), Err(WorkerError::Source(s)))
+                            if l == "duplicate fixed triangle instrument" && s == l => duplicates += 1,
+                        (Ok(PageOutcome::Advanced(l)), Ok(PageOutcome::Advanced(s))) => {
+                            assert_eq!((l,s), (next,next));
+                            advanced.push(item.id);
+                        }
+                        result => panic!("unexpected catalog result for {}: {result:?}", item.id),
+                    }
+                }).await.unwrap();
+                advanced.sort_unstable();
+                assert_eq!(advanced, [1,3,4,5,6]);
+                assert_eq!((duplicates, failed), (3,1));
+                assert!(budget.try_acquire(1, capacity, 0).is_some());
+                let cursors = sqlx::query_scalar::<_,i64>("select next_open from triangle_fixed_checkpoints")
+                    .fetch_all(pool).await.unwrap();
+                assert_eq!(cursors, vec![next; 10]);
+            }
+        };
+        tokio::select! {
+            result = tokio::time::timeout(std::time::Duration::from_secs(15), verify) => result.expect("catalog timed out"),
+            result = axum::serve(listener, app) => panic!("fixture stopped: {result:?}"),
+        }
+        db.close().await;
     }
 
     #[tokio::test]
