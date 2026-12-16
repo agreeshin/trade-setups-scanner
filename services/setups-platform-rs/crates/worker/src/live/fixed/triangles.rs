@@ -1203,6 +1203,8 @@ mod tests {
         use std::collections::HashMap;
         use PageOutcome::{Advanced, Waiting};
         let (publish, available) = tokio::sync::watch::channel(1020_i64);
+        let reads = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let trace = reads.clone();
         let app = Router::new().route("/v1/instruments", get(|| async {
             Json(json!({"instruments":[
                 {"id":1,"exchange":"fixture","category":"linear","symbol":"UP","status":"active"},
@@ -1217,6 +1219,7 @@ mod tests {
         })).route("/v1/candles", get(move |Query(q): Query<HashMap<String,i64>>| {
             let id = q["instrumentId"];
             let from = q["fromUnix"];
+            trace.lock().unwrap().push((id, from));
             let mut end = q["toUnix"].min(*available.borrow());
             if id == 1 && from >= 840 { end = end.min(from + 60); }
             let candles: Vec<_> = (from..end).step_by(60).map(|at| {
@@ -1337,46 +1340,64 @@ mod tests {
                 db.close().await;
 
                 // Same closed minute throughout: only publication + Notify can expose the signal.
-                let db = database().await;
-                let pool = &db.pool;
-                setups_db::settings_set(pool, "live", &json!({"enabled":true})).await.unwrap();
-                for id in ["triangles_bullish", "triangles_bearish"] {
-                    setups_db::settings_set(pool, &format!("algorithm:{id}"), &valid).await.unwrap();
-                }
-                publish.send(660).unwrap();
-                let mut startup = Startup::new(pool, &market, budget.fixed_reserve());
-                stopped.store(false, Ordering::SeqCst);
-                let (send, mut received) = tokio::sync::mpsc::channel(4);
-                let worker = startup.run(long, short, &stopped, &notify, || 720_000, |item, pass| {
-                    assert_eq!(pass.long.as_ref().unwrap(), pass.short.as_ref().unwrap());
-                    send.try_send((item.id, pass.long.unwrap())).unwrap();
-                });
-                let drive = async {
-                    for (round, expected) in [Advanced(660), Waiting, Advanced(720), Waiting].into_iter().enumerate() {
-                        for id in [1,2] {
-                            let (actual, outcome) = received.recv().await.unwrap();
-                            assert_eq!(actual, id);
-                            assert_eq!(outcome, expected);
+                let session = async |pool: &PgPool, first: usize, last: usize| {
+                    reads.lock().unwrap().clear();
+                    let mut startup = Startup::new(pool, &market, budget.fixed_reserve());
+                    stopped.store(false, Ordering::SeqCst);
+                    let (send, mut received) = tokio::sync::mpsc::channel(4);
+                    let worker = startup.run(long, short, &stopped, &notify, || 720_000, |item, pass| {
+                        assert_eq!(pass.long.as_ref().unwrap(), pass.short.as_ref().unwrap());
+                        send.try_send((item.id, pass.long.unwrap())).unwrap();
+                    });
+                    let drive = async {
+                        for round in first..=last {
+                            let expected = match round { 0 => Advanced(660), 2 => Advanced(720), _ => Waiting };
+                            for id in [1,2] {
+                                let (actual, outcome) = received.recv().await.unwrap();
+                                assert_eq!(actual, id);
+                                assert_eq!(outcome, expected);
+                            }
+                            if round == 0 { continue; }
+                            let rows = sqlx::query_as::<_,(String,String,i64,i64)>("select symbol,algorithm_id,
+                                extract(epoch from open_time)::bigint,extract(epoch from close_time)::bigint from live_setups")
+                                .fetch_all(pool).await.unwrap();
+                            if round == 1 { assert!(rows.is_empty()); }
+                            else { assert_eq!(rows, [(symbol.to_owned(), algorithm.to_owned(), 660, 720)]); }
+                            assert_eq!(sqlx::query_scalar::<_,i64>("select next_open from triangle_fixed_checkpoints")
+                                .fetch_all(pool).await.unwrap(), vec![if round == 1 { 660 } else { 720 }; 4]);
+                            if first == 1 {
+                                let mut actual = std::mem::take(&mut *reads.lock().unwrap());
+                                actual.sort_unstable();
+                                if round == 3 { assert!(actual.is_empty()); }
+                                else { assert_eq!(actual, [(1,660),(1,660),(2,660),(2,660)]); }
+                            }
+                            if round == last { stopped.store(true, Ordering::SeqCst); }
+                            else if round == 1 { publish.send(720).unwrap(); }
+                            notify.notify_waiters();
                         }
-                        if round == 0 { continue; }
-                        let rows = sqlx::query_as::<_,(String,String,i64,i64)>("select symbol,algorithm_id,
-                            extract(epoch from open_time)::bigint,extract(epoch from close_time)::bigint from live_setups")
-                            .fetch_all(pool).await.unwrap();
-                        if round == 1 { assert!(rows.is_empty()); }
-                        else { assert_eq!(rows, [(symbol.to_owned(), algorithm.to_owned(), 660, 720)]); }
-                        assert_eq!(sqlx::query_scalar::<_,i64>("select next_open from triangle_fixed_checkpoints")
-                            .fetch_all(pool).await.unwrap(), vec![if round == 1 { 660 } else { 720 }; 4]);
-                        if round == 1 { publish.send(720).unwrap(); }
-                        if round == 3 { stopped.store(true, Ordering::SeqCst); }
-                        notify.notify_waiters();
-                    }
+                    };
+                    let (result, ()) = tokio::join!(worker, drive);
+                    result.unwrap();
+                    assert!(received.try_recv().is_err());
+                    assert!(budget.try_acquire(1, 1 << 30, 0).is_some());
                 };
-                let (result, ()) = tokio::join!(worker, drive);
-                result.unwrap();
-                assert!(received.try_recv().is_err());
-                assert!(budget.try_acquire(1, 1 << 30, 0).is_some());
+                for restart in [false, true] {
+                    let db = database().await;
+                    setups_db::settings_set(&db.pool, "live", &json!({"enabled":true})).await.unwrap();
+                    for id in ["triangles_bullish", "triangles_bearish"] {
+                        setups_db::settings_set(&db.pool, &format!("algorithm:{id}"), &valid).await.unwrap();
+                    }
+                    publish.send(660).unwrap();
+                    if restart {
+                        session(&db.pool, 0, 1).await;
+                        // Drop the first Startup before restoring the same four heads.
+                        session(&db.pool, 1, 3).await;
+                    } else {
+                        session(&db.pool, 0, 3).await;
+                    }
+                    db.close().await;
+                }
                 publish.send(1020).unwrap();
-                db.close().await;
             }
         };
         tokio::select! {
