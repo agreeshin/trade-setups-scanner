@@ -4417,6 +4417,7 @@ mod evaluation_tests {
         }
         Box::pin(alternating_queued_studies(&pool,&runtime,"triangle-queue",[&[0.6],&[0.8]],1.125,4)).await;
         Box::pin(alternating_queued_studies(&pool,&runtime,"triangle-mixed",[&[0.6,0.9],&[0.8,1.0,1.2]],1.5,8)).await;
+        Box::pin(background_queued_studies(&pool,&runtime)).await;
         pool.close().await;
     }
 
@@ -4496,6 +4497,75 @@ mod evaluation_tests {
         }
         server.abort();
         let _ = server.await;
+    }
+
+    async fn background_queued_studies(pool:&sqlx::PgPool,runtime:&crate::continuous::ContinuousRuntimeConfig) {
+        use setups_db::continuous::{self as db,maintenance};
+        use tokio::time::{Duration,timeout};
+        let owner = "triangle-background";
+        for id in ["triangles_bullish","triangles_bearish"] {
+            let config = sqlx::query_scalar::<_,serde_json::Value>("select config from continuous_processes
+                where owner_id='triangle-queue' and algorithm_id=$1").bind(id).fetch_one(pool).await.unwrap();
+            let frequency = config["minSetupsPerDay"][0].as_f64().unwrap();
+            assert!(db::configure(pool,owner,id,&config,&[frequency]).await.unwrap());
+            assert!(db::start(pool,owner,id).await.unwrap());
+        }
+        let counts = async || sqlx::query_as::<_,(i64,i64,i64)>("select
+            (select count(*) from continuous_generations where owner_id=$1),
+            (select count(*) from optimization_studies where owner_id=$1),
+            (select count(*) from adaptive_profile_handoffs where owner_id=$1)")
+            .bind(owner).fetch_one(pool).await.unwrap();
+        assert_eq!(counts().await,(0,0,0));
+        let (tx,mut rx) = tokio::sync::mpsc::channel(1);
+        let (url,server) = market_server(None,false,Some(tx),true).await;
+        let handle = crate::continuous::runtime::start_continuous_runtime(pool.clone(),url,"fixture".into(),runtime.clone()).await.unwrap();
+        let observed = timeout(Duration::from_secs(30),async {
+            let mut jobs = Vec::new();
+            loop {
+                tokio::select! {
+                    release = rx.recv() => {
+                        let release = release.unwrap();
+                        let job = sqlx::query_as::<_,(i64,i64,String)>("select g.id,g.study_id,g.algorithm_id
+                            from continuous_generations g join continuous_owner_lanes l using(owner_id)
+                            where g.owner_id=$1 and g.status='running' and l.lease_owner is not null")
+                            .bind(owner).fetch_one(pool).await.unwrap();
+                        // Multiple instrument reads belong to one generation. Drain only on the next generation.
+                        if jobs.last()!=Some(&job) {
+                            jobs.push(job);
+                            if jobs.len()==2 {
+                                let status = maintenance::set_paused(pool,owner,true).await.unwrap();
+                                assert_eq!((status.state,status.active_chains),("draining",1));
+                                assert_eq!(counts().await,(2,2,1));
+                            }
+                        }
+                        release.send(()).unwrap();
+                    },
+                    _ = tokio::time::sleep(Duration::from_millis(50)), if jobs.len()>=2 => {
+                        if maintenance::status(pool,owner).await.unwrap().state=="drained" { break jobs; }
+                    }
+                }
+            }
+        }).await;
+        let joined = timeout(Duration::from_secs(15),handle.stop()).await;
+        server.abort(); let _ = server.await;
+        joined.expect("continuous runtime did not join");
+        crate::resources::ComputeBudget::process().assert_compute_released();
+        let jobs = observed.expect("scheduler did not complete both sides");
+        assert_eq!(counts().await,(2,2,2));
+        assert!(sqlx::query_scalar::<_,bool>("select lease_owner is null from continuous_owner_lanes where owner_id=$1")
+            .bind(owner).fetch_one(pool).await.unwrap());
+        let completed = sqlx::query_as::<_,(i64,i64,String)>("select g.id,s.id,g.algorithm_id from continuous_generations g
+            join optimization_studies s on s.id=g.study_id and s.continuous_generation_id=g.id and s.owner_id=g.owner_id
+            join adaptive_profile_handoffs h on h.generation_id=g.id and h.owner_id=g.owner_id and h.slot_id=g.slot_id
+            join continuous_processes p on p.owner_id=g.owner_id and p.algorithm_id=g.algorithm_id
+            where g.owner_id=$1 and g.status='completed' and s.status='completed' and g.accepted and h.status='pending'
+            and p.active_generation_id is null and p.active_study_id is null and p.retry_count=0
+            and g.result->'recommendation'->>'direction'=case g.algorithm_id when 'triangles_bullish' then 'long'
+                when 'triangles_bearish' then 'short' end order by g.id")
+            .bind(owner).fetch_all(pool).await.unwrap();
+        assert_eq!(completed,jobs);
+        assert_eq!(jobs.len(),2);
+        assert_ne!(jobs[0].2,jobs[1].2);
     }
 
     async fn alternating_queued_studies(pool:&sqlx::PgPool,runtime:&crate::continuous::ContinuousRuntimeConfig,
