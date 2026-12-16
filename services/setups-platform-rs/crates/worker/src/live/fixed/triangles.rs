@@ -1155,6 +1155,80 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "isolated PG16 and loopback closed-minute passes"]
+    async fn fixed_triangles_pg_catalog_minutes() {
+        use axum::{Json, Router, extract::Query, routing::{get, post}};
+        use serde_json::json;
+        use std::collections::HashMap;
+        use PageOutcome::{Advanced, Waiting};
+        let app = Router::new().route("/v1/instruments", get(|| async {
+            Json(json!({"instruments":[
+                {"id":1,"exchange":"fixture","category":"linear","symbol":"UP","status":"active"},
+                {"id":2,"exchange":"fixture","category":"linear","symbol":"DOWN","status":"active"}
+            ]}))
+        })).route("/v1/candles/tail-batch", post(|Json(body): Json<serde_json::Value>| async move {
+            Json(json!({"checkedAt":"fixture","instruments":[{
+                "instrumentId":body["readGuards"][0]["instrumentId"],"status":"known","earliestStoredOpenTimeUnix":0,
+                "candles":[],"missingRanges":[{"fromUnix":body["fromUnix"],"toUnix":body["toUnix"]}],
+                "readGuard":{"status":"valid","token":{"epoch":"fixture","revision":"1"}}
+            }]}))
+        })).route("/v1/candles", get(|Query(q): Query<HashMap<String,i64>>| async move {
+            let id = q["instrumentId"];
+            let candles: Vec<_> = (q["fromUnix"]..q["toUnix"]).step_by(60).map(|at| {
+                let c = minute(at/60, id == 2).unwrap();
+                json!({"instrumentId":id,"source":"fixture","openTimeUnix":at,
+                    "open":c.open.unwrap().to_string(),"high":c.high.to_string(),"low":c.low.to_string(),
+                    "close":c.close.to_string(),"volume":"1","quoteTurnover":"0"})
+            }).collect();
+            Json(json!({"candles":candles,"nextCursorUnix":null}))
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let market = MarketDataClient::new(format!("http://{}", listener.local_addr().unwrap()), "fixture");
+        let verify = async {
+            let budget = ComputeBudget::new(1, 0, 1 << 30);
+            for (long, short, symbol, algorithm) in [(660,720,"UP","triangles_bullish"), (720,660,"DOWN","triangles_bearish")] {
+                let db = database().await;
+                let pool = &db.pool;
+                setups_db::settings_set(pool, "live", &json!({"enabled":true})).await.unwrap();
+                let valid = json!({"enabled":true,"params":{"signalMode":"recognition","timeframes":["1m"],
+                    "atrPeriod":2,"leftBars":1,"rightBars":1,"minHeightAtr":1.0,"minWaveAtr":0.2,
+                    "breakoutAtr":0.0,"minCompressionPct":20.0}});
+                for id in ["triangles_bullish", "triangles_bearish"] {
+                    setups_db::settings_set(pool, &format!("algorithm:{id}"), &valid).await.unwrap();
+                }
+                let mut startup = Startup::new(pool, &market, budget.fixed_reserve());
+                let stopped = AtomicBool::new(false);
+                for (known, stop, expected, cursor) in [(719,false,Advanced(660),660), (719,false,Waiting,660),
+                    (720,true,Waiting,660), (720,false,Advanced(720),720), (720,false,Waiting,720)] {
+                    stopped.store(stop, Ordering::SeqCst);
+                    let mut reports = 0;
+                    let result = startup.live_catalog_pass(known, long, short, &stopped, |_, pass| {
+                        reports += 1;
+                        assert_eq!(pass.long.unwrap(), expected);
+                        assert_eq!(pass.short.unwrap(), expected);
+                    }).await;
+                    if stop { assert!(matches!(result, Err(WorkerError::Source(s)) if s.contains("live stopped"))); }
+                    else { result.unwrap(); }
+                    assert_eq!(reports, if stop { 0 } else { 2 });
+                    assert!(budget.try_acquire(1, 1 << 30, 0).is_some());
+                    assert_eq!(sqlx::query_scalar::<_,i64>("select next_open from triangle_fixed_checkpoints")
+                        .fetch_all(pool).await.unwrap(), vec![cursor; 4]);
+                    let rows = sqlx::query_as::<_,(String,String,i64,i64)>("select symbol,algorithm_id,
+                        extract(epoch from open_time)::bigint,extract(epoch from close_time)::bigint from live_setups")
+                        .fetch_all(pool).await.unwrap();
+                    if cursor == 660 { assert!(rows.is_empty()); }
+                    else { assert_eq!(rows, [(symbol.to_owned(), algorithm.to_owned(), 660, 720)]); }
+                }
+                db.close().await;
+            }
+        };
+        tokio::select! {
+            result = tokio::time::timeout(std::time::Duration::from_secs(15), verify) => result.expect("minute passes timed out"),
+            result = axum::serve(listener, app) => panic!("fixture stopped: {result:?}"),
+        }
+    }
+
+    #[tokio::test]
     #[ignore = "isolated PG16 and loopback settings changes"]
     async fn fixed_triangles_pg_settings_commit() {
         use axum::{Json, Router, extract::Query, routing::{get, post}};
