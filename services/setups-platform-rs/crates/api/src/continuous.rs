@@ -351,7 +351,7 @@ async fn profiles(State(state):State<Arc<ContinuousState>>,headers:HeaderMap,que
     if let Err(error)=guard_auth(&state.auth,&headers,false) {return error;}
     let Ok(Query(query))=query else {return response(StatusCode::BAD_REQUEST,json!({"error":"invalid_query"}));};
     let offset=query.offset.unwrap_or(0);let limit=query.limit.unwrap_or(50);
-    if offset<0 || !(1..=100).contains(&limit) || query.algorithm_id.as_deref().is_some_and(|a|!research_algorithm(a)) {
+    if offset<0 || !(1..=100).contains(&limit) || query.algorithm_id.as_deref().is_some_and(|a|!research_control_algorithm(a)) {
         return response(StatusCode::BAD_REQUEST,json!({"error":"invalid_query"}));
     }
     match db::profiles::list(&state.pool,ADMIN_OWNER,query.algorithm_id.as_deref(),offset,limit).await {
@@ -636,7 +636,7 @@ async fn stop(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::ContinuousRuntimeConfig;
 
     fn native_config() -> super::ContinuousConfig {
@@ -694,7 +694,7 @@ mod tests {
         router_with_pool(sqlx::postgres::PgPoolOptions::new().connect_lazy("postgres://invalid:invalid@127.0.0.1:1/never_connect_test").unwrap())
     }
 
-    fn router_with_pool(pool: sqlx::PgPool) -> axum::Router {
+    pub(crate) fn router_with_pool(pool: sqlx::PgPool) -> axum::Router {
         let state = std::sync::Arc::new(super::ContinuousState {
             pool,
             auth:std::sync::Arc::new(crate::auth::SessionAuth::new(&["fixture-key".into()])),config:ContinuousRuntimeConfig::default(),
@@ -858,9 +858,9 @@ mod tests {
                 assert_eq!(result["algorithmId"], id);
                 assert_eq!(call(&app,"POST",&format!("{path}/pause"),&Value::Null,409).await["error"],"research_pause_not_running");
                 assert_eq!(call(&app,"PUT",&format!("/v1/adaptive-live/{id}/permission"),&json!({"enabled":true}),400).await["error"],"invalid_algorithm_id");
-                for url in [format!("/v1/adaptive-profiles?algorithmId={id}"), format!("/v1/adaptive-live/{id}/permission")] {
-                    call(&app,"GET",&url,&Value::Null,400).await;
-                }
+                let profiles = call(&app,"GET",&format!("/v1/adaptive-profiles?algorithmId={id}"),&Value::Null,200).await;
+                assert_eq!(profiles["profiles"],json!([]));
+                call(&app,"GET",&format!("/v1/adaptive-live/{id}/permission"),&Value::Null,400).await;
                 saved.push((path,result));
             }
             for (index,(path, result)) in saved.iter().enumerate() {
@@ -891,6 +891,7 @@ mod tests {
                 assert_eq!(filtered["processes"],json!([result]));
             }
             for id in ["triangles","unknown"] {
+                assert_eq!(call(&app,"GET",&format!("/v1/adaptive-profiles?algorithmId={id}"),&Value::Null,400).await["error"],"invalid_query");
                 assert_eq!(call(&app,"GET",&format!("{list}?algorithmId={id}"),&Value::Null,400).await["error"],"unknown_algorithm");
             }
             assert_eq!(call(&app,"GET",&format!("{list}?algorithm_id=triangles_bullish"),&Value::Null,400).await["error"],"invalid_query");

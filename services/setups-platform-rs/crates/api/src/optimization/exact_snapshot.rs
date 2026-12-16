@@ -4904,7 +4904,7 @@ mod evaluation_tests {
     async fn background_queued_studies(pool:&sqlx::PgPool,runtime:&crate::continuous::ContinuousRuntimeConfig) {
         use setups_db::continuous::{self as db,maintenance};
         use tokio::time::{Duration,timeout};
-        let owner = "triangle-background";
+        let owner = db::ADMIN_OWNER;
         for id in ["triangles_bullish","triangles_bearish"] {
             let config = sqlx::query_scalar::<_,serde_json::Value>("select config from continuous_processes
                 where owner_id='triangle-queue' and algorithm_id=$1").bind(id).fetch_one(pool).await.unwrap();
@@ -4989,6 +4989,41 @@ mod evaluation_tests {
                 .bind(owner).fetch_one(pool).await.unwrap(),2);
             assert_eq!(counts().await,(2,2,2));
         }
+
+        use axum::{body::{Body,to_bytes},http::{Request,StatusCode}};
+        use tower::ServiceExt;
+        let app = crate::continuous::tests::router_with_pool(pool.clone());
+        let get_profile = async |url:String| {
+            let request = || Request::get(&url);
+            let denied = app.clone().oneshot(request().body(Body::empty()).unwrap()).await.unwrap();
+            assert_eq!(denied.status(),StatusCode::UNAUTHORIZED);
+            let response = app.clone().oneshot(request().header("x-api-key","fixture-key").body(Body::empty()).unwrap()).await.unwrap();
+            assert_eq!(response.status(),StatusCode::OK,"{url}");
+            serde_json::from_slice::<serde_json::Value>(&to_bytes(response.into_body(),1024*1024).await.unwrap()).unwrap()
+        };
+        for (generation,study,algorithm) in &jobs {
+            let (slot,spec,result) = sqlx::query_as::<_,(i64,serde_json::Value,serde_json::Value)>(
+                "select slot_id,spec,result from continuous_generations where owner_id=$1 and id=$2 and accepted")
+                .bind(owner).bind(generation).fetch_one(pool).await.unwrap();
+            let list = get_profile(format!("/v1/adaptive-profiles?algorithmId={algorithm}")).await;
+            assert_eq!(list["total"],1);
+            assert_eq!(list["profiles"].as_array().unwrap().len(),1);
+            let summary = &list["profiles"][0];
+            assert_eq!(summary["studyId"],*study);
+            assert_eq!(summary["direction"],result["recommendation"]["direction"]);
+            assert!(summary.get("spec").is_none() && summary.get("result").is_none());
+            let detail = get_profile(format!("/v1/adaptive-profiles/{slot}")).await;
+            for profile in [summary,&detail] {
+                assert_eq!(profile["id"],slot);
+                assert_eq!(profile["algorithmId"],algorithm.as_str());
+                assert_eq!(profile["acceptedGenerationId"],*generation);
+                assert_eq!(profile["pendingGenerationId"],*generation);
+            }
+            assert_eq!(detail["ownerId"],owner);
+            assert_eq!(detail["spec"],spec);
+            assert_eq!(detail["result"],result);
+        }
+        assert_eq!(profiles().await,jobs);
     }
 
     async fn alternating_queued_studies(pool:&sqlx::PgPool,runtime:&crate::continuous::ContinuousRuntimeConfig,
