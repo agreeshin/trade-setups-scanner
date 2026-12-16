@@ -73,6 +73,12 @@ impl ComputeBudget {
     }
 
     #[cfg(test)]
+    pub(crate) fn compute_usage(&self) -> (usize,u64,u64) {
+        let usage = self.usage.lock().unwrap();
+        (usage.threads,usage.bytes,usage.pending)
+    }
+
+    #[cfg(test)]
     pub(crate) fn assert_compute_released(&self) {
         let usage = self.usage.lock().unwrap();
         assert_eq!((usage.threads, usage.bytes, usage.pending), (0, 0, 0));

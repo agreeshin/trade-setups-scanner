@@ -4421,6 +4421,7 @@ mod evaluation_tests {
         for id in ["triangles_bullish","triangles_bearish"] {
             Box::pin(restart_after_checkpoint(&pool,&runtime,id)).await;
         }
+        Box::pin(competing_studies(&pool,&runtime)).await;
         pool.close().await;
     }
 
@@ -4500,6 +4501,108 @@ mod evaluation_tests {
         }
         server.abort();
         let _ = server.await;
+    }
+
+    async fn competing_studies(pool:&sqlx::PgPool,runtime:&crate::continuous::ContinuousRuntimeConfig) {
+        use setups_db::continuous::{self as db,maintenance};
+        use tokio::time::{Duration,timeout};
+        let sides = [("parallel-long","triangles_bullish","long",0),("parallel-short","triangles_bearish","short",1)];
+        for (owner,id,_,_) in sides {
+            let config = sqlx::query_scalar::<_,serde_json::Value>("select config from continuous_processes
+                where owner_id='triangle-queue' and algorithm_id=$1").bind(id).fetch_one(pool).await.unwrap();
+            let frequency = config["minSetupsPerDay"][0].as_f64().unwrap();
+            assert!(db::configure(pool,owner,id,&config,&[frequency]).await.unwrap());
+            assert!(db::start(pool,owner,id).await.unwrap());
+        }
+        let budget = crate::resources::ComputeBudget::process();
+        budget.assert_compute_released();
+        let (tx,mut checkpoints) = tokio::sync::mpsc::channel(2);
+        let mut runtime = runtime.clone();
+        runtime.workers = 2;
+        runtime.max_concurrent_chains = 2;
+        runtime.checkpoint_barrier = Some(tx);
+        let working = runtime.optimizer.max_working_bytes as u64;
+        let (tx,mut reads) = tokio::sync::mpsc::channel(2);
+        let (url,server) = market_server(None,false,Some(tx),true).await;
+        let handle = crate::continuous::runtime::start_continuous_runtime(pool.clone(),url,"fixture".into(),runtime).await.unwrap();
+        let limit = Duration::from_secs(30);
+        let observed = timeout(limit,async {
+            // Each chain fetches its instruments serially, so two blocked requests imply distinct chains.
+            let first = reads.recv().await.unwrap();
+            let second = reads.recv().await.unwrap();
+            let io = budget.io_reservation();
+            assert!(io>=2*(32<<20));
+            for (owner,_,_,_) in sides {
+                assert_eq!(maintenance::set_paused(pool,owner,true).await.unwrap().active_chains,1);
+            }
+            let advance = async |reads:&mut tokio::sync::mpsc::Receiver<tokio::sync::oneshot::Sender<()>>,
+                checkpoints:&mut tokio::sync::mpsc::Receiver<(u64,tokio::sync::oneshot::Sender<()>)>| {
+                reads.recv().await.unwrap().send(()).unwrap();
+                let (seq,release) = checkpoints.recv().await.unwrap();
+                assert_eq!(seq,1);
+                release
+            };
+            first.send(()).unwrap();
+            let a = advance(&mut reads,&mut checkpoints).await;
+            let one = budget.compute_usage();
+            assert_eq!(one.0,1);
+            assert!(one.1>one.2 && one.2>=working+(32<<20));
+            // Never make a one-CPU host wait for a second CPU while the first grant is held.
+            let parallel = budget.try_acquire(1,working+(8<<20),0).is_some();
+            let finish = async |checkpoints:&mut tokio::sync::mpsc::Receiver<(u64,tokio::sync::oneshot::Sender<()>)>| {
+                let (seq,release) = checkpoints.recv().await.unwrap();
+                assert_eq!(seq,2);
+                release.send(()).unwrap();
+            };
+            let mut held = Some(a);
+            if !parallel {
+                held.take().unwrap().send(()).unwrap();
+                finish(&mut checkpoints).await;
+                while sqlx::query_scalar::<_,i64>("select count(*) from continuous_generations where owner_id in ('parallel-long','parallel-short') and status='completed'")
+                    .fetch_one(pool).await.unwrap()==0 { tokio::time::sleep(Duration::from_millis(25)).await; }
+            }
+            second.send(()).unwrap();
+            let b = advance(&mut reads,&mut checkpoints).await;
+            let both = budget.compute_usage();
+            let active = if parallel {2} else {1};
+            assert_eq!(both.0,active);
+            assert_eq!(both.2,working*active as u64);
+            assert!(both.1>both.2);
+            let heads = sqlx::query_as::<_,(String,i64,i64,Vec<u8>)>("select g.owner_id,g.id,g.study_id,a.checkpoint
+                from continuous_generations g join continuous_runtime_artifacts a on a.generation_id=g.id
+                join continuous_owner_lanes l on l.owner_id=g.owner_id and l.lease_token=g.lease_token
+                where g.owner_id in ('parallel-long','parallel-short') and l.lease_owner is not null and g.status='running'
+                and a.snapshot_manifest is not null and a.checkpoint_sequence=2 order by g.owner_id").fetch_all(pool).await.unwrap();
+            assert_eq!(heads.len(),active);
+            for (_,_,_,bytes) in &heads { assert_eq!(setups_optimizer::directional_checkpoint_sequence(bytes).unwrap(),1); }
+            eprintln!("competing directional io={io} first={one:?} checkpoint={both:?} heads={active}");
+            if let Some(a) = held { a.send(()).unwrap(); }
+            b.send(()).unwrap();
+            for _ in 0..active { finish(&mut checkpoints).await; }
+            for (owner,_,_,_) in sides {
+                while maintenance::status(pool,owner).await.unwrap().state!="drained" { tokio::time::sleep(Duration::from_millis(25)).await; }
+            }
+        }).await;
+        timeout(limit,handle.stop()).await.unwrap();
+        server.abort(); let _ = server.await;
+        observed.unwrap();
+        budget.assert_compute_released();
+        for (owner,id,side,trial) in sides {
+            let rows = sqlx::query_as::<_,(i64,i64,i64,serde_json::Value)>("select
+                (select count(*) from continuous_generations where owner_id=$1),(select count(*) from optimization_studies where owner_id=$1),
+                (select count(*) from adaptive_profile_handoffs where owner_id=$1),s.result->'best'->'trialIndex'
+                from continuous_generations g join optimization_studies s on s.id=g.study_id and s.continuous_generation_id=g.id
+                join continuous_owner_lanes l on l.owner_id=g.owner_id and l.lease_owner is null
+                join continuous_processes p on p.owner_id=g.owner_id and p.algorithm_id=g.algorithm_id
+                join adaptive_profile_handoffs h on h.generation_id=g.id and h.owner_id=g.owner_id and h.slot_id=g.slot_id
+                where g.owner_id=$1 and g.algorithm_id=$2 and s.owner_id=g.owner_id and s.algorithm_id=g.algorithm_id
+                and s.continuous_slot_id=g.slot_id and s.spec=g.spec and g.spec->>'direction'=$3 and g.status='completed'
+                and s.status='completed' and g.accepted and h.status='pending' and p.retry_count=0 and p.active_generation_id is null
+                and g.result->'recommendation'->>'direction'=$3 and g.result->'best'=s.result->'best'
+                and s.result->>'detectorPasses'='4' and s.result->'progress'->>'evaluatedCandidates'='2'")
+                .bind(owner).bind(id).bind(side).fetch_all(pool).await.unwrap();
+            assert_eq!(rows,vec![(1,1,1,json!(trial))]);
+        }
     }
 
     async fn restart_after_checkpoint(pool:&sqlx::PgPool,runtime:&crate::continuous::ContinuousRuntimeConfig,id:&str) {
