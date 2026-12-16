@@ -4,9 +4,10 @@ version.workspace = true
 edition.workspace = true
 
 [features]
-replay-test-support = ["setups-detector/replay-test-support"]
+replay-test-support = ["setups-detector/replay-test-support", "dep:tokio"]
 
 [dependencies]
+tokio = { workspace = true, optional = true }
 setups-domain.workspace = true
 setups-indicators.workspace = true
 setups-detector.workspace = true

@@ -1393,7 +1393,10 @@ pub async fn lost_triangle_ack_fixture(pool: &PgPool, database: &str, fence: &Wa
     let guard = "select pg_backend_pid() where current_database()=$1 and
         (inet_server_addr() is null or inet_server_addr() <<= '127.0.0.0/8'::inet or inet_server_addr()='::1'::inet)";
     let pid = sqlx::query_scalar::<_,i32>(guard).bind(database).fetch_one(&mut *writer).await?;
-    assert_ne!(pid,sqlx::query_scalar::<_,i32>(guard).bind(database).fetch_one(&mut *reader).await?);
+    let observer = sqlx::query_scalar::<_,i32>(guard).bind(database).fetch_one(&mut *reader).await?;
+    let mut contender = pool.acquire().await?;
+    let waiting = sqlx::query_scalar::<_,i32>(guard).bind(database).fetch_one(&mut *contender).await?;
+    assert_eq!(BTreeSet::from([pid,observer,waiting]).len(),3);
     let mut init = writer.begin().await?;
     assert!(stage_first_triangle(&mut init,fence,profile,anchor.instrument_id,&anchor.source,&anchor.body).await?);
     assert!(advance_triangle_in(&mut init,profile,anchor,old.cursor,&old.body).await?);
@@ -1443,10 +1446,30 @@ pub async fn lost_triangle_ack_fixture(pool: &PgPool, database: &str, fence: &Wa
     assert_eq!(reconcile(&mut before).await?,Outcome::Previous);
     before.rollback().await?;
 
+    let mut second = contender.begin().await?;
+    assert_eq!(read_active_triangle(&mut second,profile,old.instrument_id).await?.as_ref(),Some(old));
     let mut tx = writer.begin().await?;
     assert!(publish_triangle_in(&mut tx,profile,old,expected.cursor,&expected.body,signal).await?);
+    // Keep the first write uncommitted until PostgreSQL confirms the competing writer is blocked by it.
+    let mut competing = std::pin::pin!(async {
+        let won = publish_triangle_in(&mut second,profile,old,expected.cursor,&expected.body,signal).await?;
+        second.commit().await?;
+        Ok::<_,DbError>(won)
+    });
+    let blocked = async {
+        while !sqlx::query_scalar::<_,bool>("select $1::int = any(pg_blocking_pids($2))")
+            .bind(pid).bind(waiting).fetch_one(&mut *reader).await? {}
+        Ok::<_,DbError>(())
+    };
+    tokio::select! {
+        early = &mut competing => panic!("second writer finished before first commit: {early:?}"),
+        proof = tokio::time::timeout(std::time::Duration::from_millis(750),blocked) =>
+            proof.expect("no observed writer lock dependency")?,
+    }
     // Withhold the COMMIT result from recovery; check the harness itself only after reconciliation.
     let ack = tx.commit().await;
+    assert!(!tokio::time::timeout(std::time::Duration::from_secs(3),competing).await
+        .expect("second writer did not finish after lock release")?);
     let mut check = reader.begin().await?;
     sqlx::query(snapshot).execute(&mut *check).await?;
     assert_eq!(reconcile(&mut check).await?,Outcome::Confirmed);
