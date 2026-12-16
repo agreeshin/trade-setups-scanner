@@ -244,7 +244,9 @@ async fn check_directional_prefix<const B: bool>(pool: &PgPool, candidate: &live
     let app = Router::new().route("/v1/candles",get(move |Query(q):Query<std::collections::HashMap<String,i64>>| async move {
         assert_eq!(q["instrumentId"],id);
         let range = match (q["fromUnix"],q["toUnix"],q["limit"]) {
-            (2880,3600,12) => 0..12, (3600,3840,4) => 12..16, other => panic!("unexpected page {other:?}"),
+            (2880,3600,12) | (3840,4560,12) => 0..12,
+            (3840,4380,9) => 0..9,
+            (3600,3840,4) => 12..16, other => panic!("unexpected page {other:?}"),
         };
         let candles:Vec<_> = rows[range].iter().enumerate().map(|(i,c)| json!({"instrumentId":id,"source":"fixture",
             "openTimeUnix":q["fromUnix"]+i as i64*60,"open":c.open.unwrap().to_string(),"high":c.high.to_string(),
@@ -263,7 +265,7 @@ async fn check_directional_prefix<const B: bool>(pool: &PgPool, candidate: &live
             }
             let reject = (changed && guard["toUnix"]==3600) || (tail_changed && guard["toUnix"]==3840);
             Json(json!({"checkedAt":"fixture","instruments":[{"instrumentId":id,"status":"known",
-                "earliestStoredOpenTimeUnix":2880,"latestStoredOpenTimeUnix":3780,"candles":[],
+                "earliestStoredOpenTimeUnix":2880,"latestStoredOpenTimeUnix":4500,"candles":[],
                 "missingRanges":[{"fromUnix":body["fromUnix"],"toUnix":body["toUnix"]}],
                 "readGuard":{"status":if reject {"invalid"} else {"valid"},"token":token}}]}))
         }
@@ -384,7 +386,7 @@ async fn check_directional_prefix<const B: bool>(pool: &PgPool, candidate: &live
         VerifiedHistory::verify_fixture(&market,&instrument,&saved,None,cursor,cursor).await?;
         Ok::<_,crate::WorkerError>(TriangleDetector::from_directional_checkpoint(&body,&saved,&params,cursor).unwrap())
     };
-    let warm = tokio::select! {
+    tokio::select! {
         result = async {
             fault.send(true).unwrap();
             let err = restore().await.err().expect("invalid source must prevent restore");
@@ -486,12 +488,32 @@ async fn check_directional_prefix<const B: bool>(pool: &PgPool, candidate: &live
             tail_fault.send(true).unwrap();
             assert!(VerifiedHistory::restore_active_triangle::<B>(&market,&instrument,&advanced).await.is_err());
             tail_fault.send(false).unwrap();
-            VerifiedHistory::restore_active_triangle::<B>(&market,&instrument,&advanced).await.unwrap()
+            let warm = VerifiedHistory::restore_active_triangle::<B>(&market,&instrument,&advanced).await.unwrap();
+            assert_eq!(warm.next_open_at(),init.anchor_close_unix+4*60);
+            assert_eq!(warm.encode_checkpoint(&source).unwrap(),reference.encode_checkpoint(&source).unwrap());
+
+            // Repeat the five pivots at new timestamps without resetting the reference stream.
+            let replay = |detector: &mut TriangleDetector| rows[..12].iter().enumerate()
+                .flat_map(|(i,&row)| detector.step(3840+i as i64*60,Some(row)).unwrap()).collect::<Vec<_>>();
+            let expected = replay(&mut reference);
+            assert_eq!(expected.len(),1,"{expected:?}");
+            assert_eq!(expected[0].direction,if B {RecommendationDirection::Long} else {RecommendationDirection::Short});
+            assert_eq!((expected[0].open_time_unix,expected[0].close_time_unix),(4380,4440));
+            let (before_signal,_) = VerifiedHistory::prepare_active_page::<B>(&market,&instrument,&advanced,4380).await.unwrap();
+            assert_eq!(before_signal,4380);
+            for _ in 0..2 {
+                let err = VerifiedHistory::prepare_active_page::<B>(&market,&instrument,&advanced,4560).await.unwrap_err();
+                assert!(err.to_string().contains("active triangle page requires atomic publication"),"{err}");
+                assert_eq!((advanced.cursor,advanced.watermark,advanced.emit_from),(3840,3600,3660));
+                assert_eq!(advanced.body,bytes);
+                let mut again = VerifiedHistory::restore_active_triangle::<B>(&market,&instrument,&advanced).await.unwrap();
+                assert_eq!(again.next_open_at(),3840);
+                assert_eq!(replay(&mut again),expected);
+            }
+            assert_eq!(load(&retry,id).await.unwrap(),original);
         } => result,
         result = &mut server => panic!("loopback stopped: {result:?}"),
     };
-    assert_eq!(warm.next_open_at(),init.anchor_close_unix+4*60);
-    assert_eq!(warm.encode_checkpoint(&source).unwrap(),reference.encode_checkpoint(&source).unwrap());
     retry
 }
 
