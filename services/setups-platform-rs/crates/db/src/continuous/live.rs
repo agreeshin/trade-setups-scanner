@@ -957,6 +957,48 @@ fn validate_promotion(
     Ok(())
 }
 
+/// Single-instrument fixture only. Never transfer authority or install the test payload.
+#[cfg(feature = "replay-test-support")]
+pub async fn prepare_directional_fixture(
+    pool: &PgPool, fence: &WarmupLease, candidate: &ActiveAdaptiveSlot,
+    initial: &InitialAdaptiveCheckpoint, body: &[u8],
+) -> Result<bool, DbError> {
+    let frontier = fence.initialization.anchor_close_unix;
+    if candidate.generation_id != fence.generation_id || candidate.slot_id != fence.slot_id
+        || candidate.config_revision != fence.config_revision || candidate.owner_id != fence.owner_id
+        || candidate.algorithm_id != fence.algorithm_id || candidate.params != candidate.result["best"]["params"]
+        || initial.state["emitFromCloseUnix"] != fence.initialization.emit_from_close_unix
+        || frontier.checked_add(60) != Some(fence.initialization.emit_from_close_unix) {
+        return Ok(false);
+    }
+    let absent = CheckpointExpectation { instrument_key: initial.instrument_key.clone(), checkpoint: None };
+    validate_promotion(&[absent], frontier, std::slice::from_ref(initial), fence.generation_id, &[], &[])?;
+    let mut tx = pool.begin().await?;
+    control_timeouts(&mut tx).await?;
+    if !lock_pending(&mut tx, fence).await? { return Ok(false); }
+    sqlx::query("select id from adaptive_live_warmup_lane where id=1 for update").execute(&mut *tx).await?;
+    if !pending_control_current(&mut tx, fence).await? || !lease_current(&mut tx, fence).await? {
+        return Ok(false);
+    }
+    let spec = sqlx::query_scalar::<_,Value>("select g.spec from continuous_slots s
+        join continuous_generations g on g.id=s.pending_generation_id
+        join adaptive_profiles p on p.id=s.id and p.accepted_generation_id=g.id
+        join directional_fixture d on d.generation_id=g.id
+        where s.id=$1 and s.pending_status='ready' and s.readiness_frontier=$2
+          and s.active_generation_id is null and s.live_watermark is null and p.control_revision=$3
+          and not exists(select 1 from adaptive_live_checkpoints c where c.slot_id=s.id)
+          and g.status='completed' and g.accepted and g.study_id=$4 and g.result=$5 and g.live_initialization=$6
+          and d.cursor_at=$2 and d.instrument_id=$7 and d.source=$8 and d.body=$9 for update of g,d")
+        .bind(fence.slot_id).bind(frontier).bind(fence.config_revision).bind(candidate.study_id)
+        .bind(&candidate.result).bind(json!(fence.initialization)).bind(initial.state["instrumentId"].as_i64())
+        .bind(&initial.state["source"]).bind(body).fetch_optional(&mut *tx).await?;
+    let prepared = spec.as_ref() == Some(&candidate.spec)
+        && scope_keys(&candidate.spec)? == BTreeSet::from([initial.instrument_key.clone()])
+        && lease_current(&mut tx, fence).await?;
+    tx.rollback().await?;
+    Ok(prepared)
+}
+
 /// A short transactional CAS only: caller must finish independent live warmup outside this call.
 /// `expected_checkpoints` describes the complete old durable cursor set (plus optional absent keys).
 pub async fn promote_pending(

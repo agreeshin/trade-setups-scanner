@@ -393,6 +393,35 @@ async fn check_directional_prefix<const B: bool>(pool: &PgPool, candidate: &live
             assert_pending("warming",None).await;
             assert!(report(&retry).await.unwrap());
             assert_pending("ready",Some(3600)).await;
+            // Re-read after ready; the earlier restore is not a promotion proof.
+            let prepare = async |holder: &live::WarmupLease, profile: &ActiveAdaptiveSlot| {
+                let (proof,at,bytes) = load(retry.generation_id,id).await.unwrap();
+                let proof: setups_indicators::Identity = serde_json::from_value(proof).unwrap();
+                assert_eq!(proof,saved);
+                assert_eq!(at,frontier);
+                let token = VerifiedHistory::verify_fixture(&market,&instrument,&proof,None,at,at).await?;
+                assert_eq!(VerifiedHistory::snapshot(id,&token).unwrap(),proof.snapshot);
+                let detector = TriangleDetector::from_directional_checkpoint(&bytes,&proof,&params,at).unwrap();
+                assert_eq!(detector.encode_checkpoint(&proof).unwrap(),body);
+                let next = detector.next_open_at();
+                assert_eq!(next+60,3660);
+                let initial = live::InitialAdaptiveCheckpoint {
+                    instrument_key:format!("{}/{}/{}",instrument.exchange,instrument.category,instrument.symbol),
+                    state:json!({"generationId":retry.generation_id,"nextOpenUnix":next,
+                        "instrumentId":id,"source":proof,"emitFromCloseUnix":next+60}),
+                };
+                Ok::<_,crate::WorkerError>(live::prepare_directional_fixture(pool,holder,profile,&initial,&bytes).await.unwrap())
+            };
+            fault.send(true).unwrap();
+            assert!(prepare(&retry,p).await.unwrap_err().to_string().contains("triangle history changed or unproven"));
+            fault.send(false).unwrap();
+            assert!(!prepare(lease,p).await.unwrap());
+            let mut stale = p.clone();
+            stale.study_id += 1;
+            assert!(!prepare(&retry,&stale).await.unwrap());
+            assert_pending("ready",Some(3600)).await;
+            assert!(prepare(&retry,p).await.unwrap());
+            assert_pending("ready",Some(3600)).await;
             assert_eq!(load(retry.generation_id,id).await.unwrap(),original);
             restored
         } => result,
@@ -429,7 +458,8 @@ async fn directional_claim_shared_lane_pg() {
             continuous::profiles::set_permission(&pool,owner,id,true).await.unwrap();
             let slot:i64 = sqlx::query_scalar("select id from continuous_slots where owner_id=$1 and algorithm_id=$2")
                 .bind(owner).bind(id).fetch_one(&pool).await.unwrap();
-            let spec = json!({"algorithmId":id,"algorithmVersion":identity.version,"direction":direction,"algorithmParams":params});
+            let spec = json!({"algorithmId":id,"algorithmVersion":identity.version,"direction":direction,"algorithmParams":params,
+                "instruments":[{"exchange":"test","category":"linear","symbol":if direction=="long" {"ABC"} else {"DEF"}}]});
             let params = json!({"signalMode":"recognition","timeframes":["2m","1m"],"atrPeriod":2,
                 "leftBars":1,"rightBars":1,"minHeightAtr":1,"minWaveAtr":0.2,"breakoutAtr":0,"minCompressionPct":20});
             let outcome = json!({"best":{"params":params,"analytics":{"clusterEnabled":false}},"selectedCell":{"tpPct":2,"slPct":1},"meanExpectancy":0.5});
