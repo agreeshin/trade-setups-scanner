@@ -483,6 +483,36 @@ pub async fn persist_replay(
     Ok(Some(i64::from(batch)))
 }
 
+/// A missing manifest is not a fresh replay if any part of the batch already exists.
+pub async fn directional_replay_committed(pool: &PgPool, job: &ChainJob, params: &Value) -> Result<bool, DbError> {
+    let mut tx = pool.begin().await?;
+    if !fenced(&mut tx, job).await? { return Err(DbError::Json("directional replay fence lost".into())); }
+    let status: i32 = sqlx::query_scalar(r#"
+        select case when g.replay_manifest is null and g.replay_batch_id is null
+            and not exists(select 1 from replay_batches where continuous_generation_id=g.id)
+            and not exists(select 1 from replay_runs where continuous_generation_id=g.id) then 0
+        when b.origin='continuous' and b.continuous_generation_id=g.id and b.owner_id=g.owner_id
+            and b.algorithm_id=g.algorithm_id and b.algorithm_version=g.spec->>'algorithmVersion' and b.params=$2
+            and b.from_ts=to_timestamp((g.spec->>'fromUnix')::double precision)
+            and b.to_ts=to_timestamp((g.spec->>'toUnix')::double precision)
+            and b.instrument_count=jsonb_array_length(g.replay_manifest->'instruments')
+            and 1=(select count(*) from replay_batches where continuous_generation_id=g.id)
+            and b.instrument_count=(select count(*) from replay_runs where continuous_generation_id=g.id or batch_id=b.id)
+            and b.instrument_count=(select count(distinct r.id) from jsonb_array_elements(g.replay_manifest->'instruments') i
+                join replay_runs r on r.id=(i->>'runId')::int where r.batch_id=b.id and r.continuous_generation_id=g.id
+                and r.origin='continuous' and r.status='done' and r.owner_id=g.owner_id and r.params=b.params
+                and r.algorithm_id=b.algorithm_id and r.algorithm_version=b.algorithm_version
+                and r.from_ts=b.from_ts and r.to_ts=b.to_ts and r.exchange_code=i#>>'{instrument,exchange}'
+                and r.category=i#>>'{instrument,category}' and r.symbol=i#>>'{instrument,symbol}'
+                and r.warmup_minutes=(i->>'warmupMinutes')::bigint and r.processed_minutes=(i->>'evaluatedMinutes')::bigint)
+        then 1 else -1 end from continuous_generations g left join replay_batches b on b.id=g.replay_batch_id where g.id=$1"#)
+        .bind(job.generation_id).bind(params).fetch_one(&mut *tx).await?;
+    tx.commit().await?;
+    match status {
+        0 => Ok(false), 1 => Ok(true), _ => Err(DbError::Json("inconsistent directional replay batch".into())),
+    }
+}
+
 /// Read the actual durable completed setup set. No market-data/cache reread is involved.
 pub async fn load_replay(
     pool: &PgPool,

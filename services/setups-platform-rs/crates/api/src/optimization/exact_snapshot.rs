@@ -3708,19 +3708,44 @@ mod evaluation_tests {
                     assert_eq!(setup.figure.available_at,setup.close_time_unix);
                 } else { assert!(row.setups.is_empty()); }
             }
+            let original = output.raw.clone();
             drop(output);
             budget.assert_compute_released();
+            let batch = async || sqlx::query_as::<_,(i32,i64,i64)>("select replay_batch_id,
+                (select count(*) from replay_batches where continuous_generation_id=$1),
+                (select count(*) from replay_runs where continuous_generation_id=$1)
+                from continuous_generations where id=$1").bind(job.generation_id).fetch_one(&pool).await.unwrap();
+            let saved_batch = batch().await;
+            assert_eq!((saved_batch.1,saved_batch.2),(1,2));
+            scheduler::release(&pool,&next).await.unwrap();
+            let next = scheduler::claim_owner(&pool,"fifth").await.unwrap().unwrap();
+            scheduler::recover_owner(&pool,&next).await.unwrap();
+            assert!(next.token > resumed.lease.token);
+            assert!(replay(&resumed).await.is_err());
+            let resumed = recovery::active_job(&pool,&next).await.unwrap().unwrap();
+            assert_eq!(identity(&resumed),identity(&job));
+            let recovered = replay(&resumed).await.unwrap();
+            assert_eq!(recovered.raw, original);
+            assert_eq!(recovered.evaluation.summary,best.support);
+            assert_eq!(recovered.evaluation.matrix,best.matrix);
+            drop(recovered);
+            assert_eq!(batch().await,saved_batch);
             sqlx::query("update optimization_studies set result=jsonb_set(result,'{best,provenance,snapshotHash}',to_jsonb('wrong'::text)) where id=$1")
                 .bind(job.study_id).execute(&pool).await.unwrap();
-            assert_eq!(replay(&resumed).await.err().unwrap().code,"evaluation_failed");
+            assert_eq!(replay(&resumed).await.err().unwrap().code,"invalid_persisted_replay");
             sqlx::query("update optimization_studies set result=$2 where id=$1").bind(job.study_id).bind(json!(active)).execute(&pool).await.unwrap();
             assert_eq!(cursor(&resumed).await,end);
             budget.assert_compute_released();
             sqlx::query("update continuous_frozen_chunks set checksum=repeat('0',64) where generation_id=$1").bind(job.generation_id).execute(&pool).await.unwrap();
             assert_eq!(restore(&resumed).await.err().unwrap().code,"frozen_input_storage");
-            assert_eq!(replay(&resumed).await.err().unwrap().code,"frozen_input_storage");
+            assert_eq!(replay(&resumed).await.unwrap().raw,original);
             // Even when the input cannot be decoded, reading the completed study never reruns it.
             assert_eq!(finish(&resumed,late).await.unwrap(),Completed(active));
+            assert_eq!(sqlx::query("update replay_runs set setups=jsonb_set(setups,'{0,figure,id}',to_jsonb('wrong'::text))
+                where continuous_generation_id=$1 and jsonb_array_length(setups)>0")
+                .bind(job.generation_id).execute(&pool).await.unwrap().rows_affected(),1);
+            assert_eq!(replay(&resumed).await.err().unwrap().code,"invalid_persisted_replay");
+            assert_eq!(batch().await,saved_batch);
             assert_eq!(cursor(&resumed).await,end);
             budget.assert_compute_released();
             assert!(db::stop(&pool,id,id).await.unwrap());
