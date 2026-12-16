@@ -329,14 +329,62 @@ impl VerifiedHistory<'_> {
             || source.instrument != format!("{}:{}",instrument.category,instrument.symbol)
             || source.source != "closed" || source.timeframe != Timeframe::MINUTE
             || source.canonical_start < 0 || source.canonical_start >= active.cursor
-            || active.cursor.checked_add(MINUTE_SECONDS) != Some(active.emit_from) {
+            || active.cursor < active.watermark || active.watermark.checked_add(MINUTE_SECONDS) != Some(active.emit_from) {
             return Err(super::detector(Error::IncompatibleCheckpoint));
         }
         let history = VerifiedHistory { source, instrument };
-        history.verify(market,history.token(source)?,active.cursor,active.cursor).await?;
+        let token = history.verify(market,history.token(source)?,active.cursor,active.cursor).await?;
+        if Self::snapshot(instrument.id,&token)? != source.snapshot {
+            return Err(super::invalid("active triangle snapshot changed"));
+        }
         let params: DirectionalTrianglesParams<B> = serde_json::from_value(active.winner.clone())
             .map_err(|_| super::invalid("invalid active triangle winner"))?;
         TriangleDetector::from_directional_checkpoint(&active.body,source,&params,active.cursor).map_err(super::detector)
+    }
+
+    /// Only complete, signal-free pages can advance without an atomic publication writer.
+    pub(crate) async fn prepare_active_page<const B: bool>(market: &MarketDataClient,
+        instrument: &CatalogInstrument, old: &setups_db::continuous::live::ActiveTriangleCheckpoint,
+        closed_through: i64) -> Result<(i64,Vec<u8>),WorkerError> {
+        let from = old.cursor;
+        let end = closed_through - closed_through % MINUTE_SECONDS;
+        if from < 0 || end <= from || end-from > super::PAGE_BARS as i64 * MINUTE_SECONDS {
+            return Err(super::invalid("invalid active triangle page"));
+        }
+        let mut detector = Self::restore_active_triangle::<B>(market,instrument,old).await?;
+        let limit = ((end-from)/MINUTE_SECONDS) as u32;
+        let query = CandlesQuery { instrument_id:instrument.id, from_unix:from, to_unix:end,
+            after_unix:None, limit:Some(limit) };
+        let page = tokio::time::timeout(super::READ_TIMEOUT,market.chart_canonical_page(&query)).await
+            .map_err(|_| super::invalid("active triangle history timeout"))?
+            .map_err(|e| super::invalid(e.to_string()))?;
+        if page.next_cursor_unix.is_some() || page.candles.len()!=limit as usize {
+            return Err(super::invalid("incomplete active triangle page"));
+        }
+        let mut candles = Vec::with_capacity(page.candles.len());
+        for row in page.candles {
+            let c = row.candle;
+            if row.instrument_id != instrument.id || row.source.is_empty() || row.source.len()>128
+                || c.open_time_unix != from + candles.len() as i64 * MINUTE_SECONDS {
+                return Err(super::invalid("invalid active triangle minute"));
+            }
+            candles.push(SnapshotCandle { instrument_id:row.instrument_id,open_time_unix:c.open_time_unix,
+                open:c.open,high:c.high,low:c.low,close:c.close,volume:c.volume,quote_turnover:c.quote_turnover });
+        }
+        let history = VerifiedHistory { source:&old.source,instrument };
+        let confirmed = history.verify(market,history.token(&old.source)?,end,end).await?;
+        if Self::snapshot(instrument.id,&confirmed)? != old.source.snapshot {
+            return Err(super::invalid("active triangle snapshot changed"));
+        }
+        let invalid = |_| super::invalid("invalid active triangle OHLCV");
+        for item in exact_minutes(instrument.id,from,end,&candles).map_err(invalid)? {
+            let (at,row) = item.map_err(invalid)?;
+            let row = row.ok_or_else(|| super::invalid("missing active triangle minute"))?;
+            if !detector.step(at,Some(row.into())).map_err(super::detector)?.is_empty() {
+                return Err(super::invalid("active triangle page requires atomic publication"));
+            }
+        }
+        Ok((detector.next_open_at(),detector.encode_checkpoint(&old.source).map_err(super::detector)?))
     }
 
     #[cfg(all(test, feature = "replay-test-support"))]

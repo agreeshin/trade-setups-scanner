@@ -240,14 +240,19 @@ async fn check_directional_prefix<const B: bool>(pool: &PgPool, candidate: &live
         TriangleMinute { open:Some(f(c)),high:f(h),low:f(l),close:f(c),volume:f(1) }
     });
     let (fault, invalid) = tokio::sync::watch::channel(false);
+    let (tail_fault, invalid_tail) = tokio::sync::watch::channel(false);
     let app = Router::new().route("/v1/candles",get(move |Query(q):Query<std::collections::HashMap<String,i64>>| async move {
-        assert_eq!((q["instrumentId"],q["fromUnix"],q["toUnix"],q["limit"]),(id,2880,3600,12));
-        let candles:Vec<_> = rows[..12].iter().enumerate().map(|(i,c)| json!({"instrumentId":id,"source":"fixture",
-            "openTimeUnix":2880+i*60,"open":c.open.unwrap().to_string(),"high":c.high.to_string(),
+        assert_eq!(q["instrumentId"],id);
+        let range = match (q["fromUnix"],q["toUnix"],q["limit"]) {
+            (2880,3600,12) => 0..12, (3600,3840,4) => 12..16, other => panic!("unexpected page {other:?}"),
+        };
+        let candles:Vec<_> = rows[range].iter().enumerate().map(|(i,c)| json!({"instrumentId":id,"source":"fixture",
+            "openTimeUnix":q["fromUnix"]+i as i64*60,"open":c.open.unwrap().to_string(),"high":c.high.to_string(),
             "low":c.low.to_string(),"close":c.close.to_string(),"volume":"1","quoteTurnover":"0"})).collect();
         Json(json!({"candles":candles,"nextCursorUnix":null}))
     })).route("/v1/candles/tail-batch",post(move |Json(body):Json<Value>| {
         let changed = *invalid.borrow();
+        let tail_changed = *invalid_tail.borrow();
         async move {
             let guard = &body["readGuards"][0];
             assert_eq!(guard["instrumentId"],id);
@@ -256,7 +261,7 @@ async fn check_directional_prefix<const B: bool>(pool: &PgPool, candidate: &live
                 assert_eq!(guard["previous"],token);
                 assert_eq!(guard["fromUnix"],2880);
             }
-            let reject = changed && guard["toUnix"]==3600;
+            let reject = (changed && guard["toUnix"]==3600) || (tail_changed && guard["toUnix"]==3840);
             Json(json!({"checkedAt":"fixture","instruments":[{"instrumentId":id,"status":"known",
                 "earliestStoredOpenTimeUnix":2880,"latestStoredOpenTimeUnix":3780,"candles":[],
                 "missingRanges":[{"fromUnix":body["fromUnix"],"toUnix":body["toUnix"]}],
@@ -379,7 +384,7 @@ async fn check_directional_prefix<const B: bool>(pool: &PgPool, candidate: &live
         VerifiedHistory::verify_fixture(&market,&instrument,&saved,None,cursor,cursor).await?;
         Ok::<_,crate::WorkerError>(TriangleDetector::from_directional_checkpoint(&body,&saved,&params,cursor).unwrap())
     };
-    let mut warm = tokio::select! {
+    let warm = tokio::select! {
         result = async {
             fault.send(true).unwrap();
             let err = restore().await.err().expect("invalid source must prevent restore");
@@ -462,15 +467,29 @@ async fn check_directional_prefix<const B: bool>(pool: &PgPool, candidate: &live
             active.winner = winner;
             let detector = VerifiedHistory::restore_active_triangle::<B>(&market,&instrument,&active).await.unwrap();
             assert_eq!(detector.encode_checkpoint(&active.source).unwrap(),reference.encode_checkpoint(&source).unwrap());
-            detector
+            assert_eq!(detector.next_open_at(),cursor);
+            drop(detector);
+            tail_fault.send(true).unwrap();
+            let err = VerifiedHistory::prepare_active_page::<B>(&market,&instrument,&active,3841).await.unwrap_err();
+            assert!(err.to_string().contains("triangle history changed or unproven"));
+            tail_fault.send(false).unwrap();
+            let (next,bytes) = VerifiedHistory::prepare_active_page::<B>(&market,&instrument,&active,3841).await.unwrap();
+            assert_eq!(next,3840);
+            for (i,&row) in rows[prefix.len()..].iter().enumerate() {
+                assert!(reference.step(cursor+i as i64*60,Some(row)).unwrap().is_empty());
+            }
+            assert_eq!(bytes,reference.encode_checkpoint(&source).unwrap());
+            let advanced = live::rollback_triangle_advance(pool,&retry,p,&active,next,&bytes).await.unwrap();
+            assert_eq!((advanced.cursor,advanced.watermark,advanced.emit_from),(3840,3600,3660));
+            assert_pending("ready",Some(3600)).await;
+            assert_eq!(load(&retry,id).await.unwrap(),original);
+            tail_fault.send(true).unwrap();
+            assert!(VerifiedHistory::restore_active_triangle::<B>(&market,&instrument,&advanced).await.is_err());
+            tail_fault.send(false).unwrap();
+            VerifiedHistory::restore_active_triangle::<B>(&market,&instrument,&advanced).await.unwrap()
         } => result,
         result = &mut server => panic!("loopback stopped: {result:?}"),
     };
-    assert_eq!(warm.next_open_at(),cursor);
-    for (i,&row) in rows[prefix.len()..].iter().enumerate() {
-        let at = cursor + i as i64 * 60;
-        assert_eq!(warm.step(at,Some(row)).unwrap(),reference.step(at,Some(row)).unwrap());
-    }
     assert_eq!(warm.next_open_at(),init.anchor_close_unix+4*60);
     assert_eq!(warm.encode_checkpoint(&source).unwrap(),reference.encode_checkpoint(&source).unwrap());
     retry
