@@ -159,6 +159,42 @@ pub fn normalize_config(
     algorithm: &str,
     limits: &OptimizationConfig,
 ) -> Result<ContinuousConfig, String> {
+    let (spec, _) = study_at(&mut config, algorithm, limits, chrono::Utc::now().timestamp(), None)?;
+    config.study = serde_json::to_value(spec).map_err(|e| e.to_string())?;
+    for field in ["fromUnix", "toUnix", "minSetupsPerDay", "setupMaturity"] {
+        config.study.as_object_mut().unwrap().remove(field);
+    }
+    Ok(config)
+}
+
+/// Validate the scheduler's frozen coordinates without admitting a runtime adapter.
+#[allow(dead_code)]
+pub(crate) fn directional_study_request(
+    job: &db::scheduler::ChainJob,
+    limits: &OptimizationConfig,
+) -> Result<(StudyRequest, ContinuousContext), String> {
+    if crate::optimization::triangle_direction(&job.algorithm_id).is_none()
+        || job.generation_id <= 0 || job.study_id <= 0 || job.slot_id <= 0 || job.config_revision <= 0
+        || job.lease.token <= 0 || job.lease.owner_id.is_empty() || job.lease.worker.is_empty()
+    {
+        return Err("invalid directional continuous job identity".into());
+    }
+    let mut config = serde_json::from_value(job.config.clone()).map_err(|e| e.to_string())?;
+    let (spec, context) = study_at(&mut config, &job.algorithm_id, limits, job.execution_started_at.timestamp(), Some(&job.spec))?;
+    let deadline = job.execution_started_at.checked_add_signed(chrono::Duration::seconds(spec.max_seconds as i64));
+    if job.observation_cutoff != context.observation_cutoff || deadline.is_none() || deadline != job.research_deadline {
+        return Err("continuous cutoff or deadline differs from execution start".into());
+    }
+    Ok((spec, context))
+}
+
+fn study_at(
+    config: &mut ContinuousConfig,
+    algorithm: &str,
+    limits: &OptimizationConfig,
+    to: i64,
+    materialized: Option<&Value>,
+) -> Result<(StudyRequest, ContinuousContext), String> {
     let seconds = config.lookback_days * 86400.0;
     if !config.lookback_days.is_finite()
         || seconds < 60.0
@@ -185,15 +221,25 @@ pub fn normalize_config(
             return Err(format!("{field} is owned by continuous execution"));
         }
     }
-    let to = chrono::Utc::now().timestamp();
     object.insert("fromUnix".into(), json!(to - seconds as i64));
     object.insert("toUnix".into(), json!(to));
-    object.insert(
-        "minSetupsPerDay".into(),
-        json!(config.min_setups_per_day[0]),
-    );
-    object.insert("setupMaturity".into(), json!(0));
-    let mut spec: StudyRequest = serde_json::from_value(config.study).map_err(|e| e.to_string())?;
+    if let Some(saved) = materialized {
+        if !saved["minSetupsPerDay"].as_f64().is_some_and(|value| config.min_setups_per_day.contains(&value))
+            || saved["setupMaturity"].as_f64() != Some(0.0)
+        {
+            return Err("invalid continuous slot frequency or maturity".into());
+        }
+        for field in ["minSetupsPerDay", "setupMaturity"] {
+            object.insert(field.into(), saved[field].clone());
+        }
+        if saved != &config.study {
+            return Err("materialized continuous study differs from configuration or execution window".into());
+        }
+    } else {
+        object.insert("minSetupsPerDay".into(), json!(config.min_setups_per_day[0]));
+        object.insert("setupMaturity".into(), json!(0));
+    }
+    let mut spec: StudyRequest = serde_json::from_value(config.study.take()).map_err(|e| e.to_string())?;
     let directional = crate::optimization::triangle_direction(algorithm).is_some();
     if spec.algorithm_id != algorithm || (!directional && !registered(algorithm)) {
         return Err("algorithmId differs from process identity".into());
@@ -216,11 +262,7 @@ pub fn normalize_config(
         setups_optimizer::validate_continuous_request(&spec, context)
     }
     .map_err(|e| e.to_string())?;
-    config.study = serde_json::to_value(spec).map_err(|e| e.to_string())?;
-    for field in ["fromUnix", "toUnix", "minSetupsPerDay", "setupMaturity"] {
-        config.study.as_object_mut().unwrap().remove(field);
-    }
-    Ok(config)
+    Ok((spec, context))
 }
 
 fn response(status: StatusCode, body: Value) -> Response {
@@ -647,6 +689,64 @@ mod tests {
             notify:std::sync::Arc::new(tokio::sync::Notify::new()),available:std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
         });
         super::continuous_router(state)
+    }
+
+    #[test]
+    fn directional_continuous_job_preserves_start_slot_and_saved_recipe() {
+        use super::db::scheduler::{ChainJob, OwnerLease};
+        use serde_json::json;
+        let limits = crate::config::OptimizationConfig::default();
+        let start = chrono::DateTime::from_timestamp(1_800_000_037, 123_456_000).unwrap();
+        for (id, side, other, own) in [
+            ("triangles_bullish", "long", "triangles_bearish", "bullishAscending"),
+            ("triangles_bearish", "short", "triangles_bullish", "bearishAscending"),
+        ] {
+            let mut config = native_config();
+            config.lookback_days = 87_750.0 / 86_400.0;
+            config.study["algorithmId"] = json!(id);
+            config.study["algorithmVersion"] = json!("1");
+            config.study["direction"] = json!(side);
+            config.study["algorithmParams"] = json!({(own):true,"timeframes":["2m","1m"],"signalMode":"retest"});
+            config.study["algorithmSearch"] = json!({(own):[true,false]});
+            config.study["analyticsSearch"] = json!({"timeShiftMinutes":[0,1]});
+            let config = super::normalize_config(config, id, &limits).unwrap();
+            let mut spec = config.study.clone();
+            spec["fromUnix"] = json!(1_799_912_287);
+            spec["toUnix"] = json!(1_800_000_037);
+            spec["minSetupsPerDay"] = json!(0.6);
+            spec["setupMaturity"] = json!(0);
+            let job = ChainJob {
+                lease: OwnerLease { owner_id: "owner".into(), worker: "worker".into(), token: 1 },
+                algorithm_id: id.into(), generation_id: 2, slot_id: 3, study_id: 4, config_revision: 5,
+                execution_started_at: start, research_deadline: Some(start + chrono::Duration::seconds(120)),
+                observation_cutoff: 1_800_000_000, config: json!(config), spec,
+            };
+            let request = |job: &ChainJob| super::directional_study_request(job, &limits);
+            let (study, context) = request(&job).unwrap();
+            assert_eq!((study.from_unix, study.to_unix, context.observation_cutoff), (1_799_912_287, 1_800_000_037, 1_800_000_000));
+            assert_eq!((study.min_setups_per_day, study.setup_maturity), (0.6, 0.0));
+            let actual = json!(study);
+            for (key, value) in config.study.as_object().unwrap() {
+                assert_eq!(&actual[key], value, "{id} {key}");
+            }
+            for (field, value) in [("fromUnix",json!(1_799_912_288)), ("toUnix",json!(1_800_000_000)),
+                ("minSetupsPerDay",json!(0.7)), ("minSetupsPerDay",json!(null)), ("setupMaturity",json!(0.1)),
+                ("algorithmId",json!(other)), ("algorithmVersion",json!("2")), ("seed",json!(43))] {
+                let mut invalid = job.clone();
+                invalid.spec[field] = value;
+                assert!(request(&invalid).is_err(), "{id} {field}");
+            }
+            let mut invalid = job.clone();
+            invalid.config["study"]["direction"] = json!(if side == "long" { "short" } else { "long" });
+            invalid.spec["direction"] = invalid.config["study"]["direction"].clone();
+            assert!(request(&invalid).is_err());
+            for invalid in [ChainJob { algorithm_id: other.into(), ..job.clone() },
+                ChainJob { slot_id: 0, ..job.clone() }, ChainJob { research_deadline: None, ..job.clone() },
+                ChainJob { observation_cutoff: job.observation_cutoff - 60, ..job.clone() },
+                ChainJob { execution_started_at: start + chrono::Duration::microseconds(1), ..job.clone() }] {
+                assert!(request(&invalid).is_err());
+            }
+        }
     }
 
     #[tokio::test]
