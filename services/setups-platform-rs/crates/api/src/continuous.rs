@@ -486,7 +486,7 @@ async fn list(
     if query
         .algorithm_id
         .as_deref()
-        .is_some_and(|id| !research_algorithm(id))
+        .is_some_and(|id| !research_control_algorithm(id))
     {
         return response(
             StatusCode::BAD_REQUEST,
@@ -878,11 +878,24 @@ mod tests {
             for command in ["start","pause","stop"] {
                 assert_eq!(call(&app,"POST",&format!("/v1/continuous-studies/triangles/{command}"),&Value::Null,400).await["error"],"unknown_algorithm");
             }
+            let list = "/v1/continuous-studies";
+            let all = call(&app,"GET",list,&Value::Null,200).await;
+            let processes = all["processes"].as_array().unwrap();
+            assert_eq!(processes.len(), saved.len());
             for (path,result) in &saved {
                 assert_eq!(call(&app,"GET",path,&Value::Null,200).await,*result);
+                assert!(processes.contains(result));
+                let id = result["algorithmId"].as_str().unwrap();
+                let filtered = call(&app,"GET",&format!("{list}?algorithmId={id}"),&Value::Null,200).await;
+                assert_eq!(filtered["processes"],json!([result]));
             }
+            for id in ["triangles","unknown"] {
+                assert_eq!(call(&app,"GET",&format!("{list}?algorithmId={id}"),&Value::Null,400).await["error"],"unknown_algorithm");
+            }
+            assert_eq!(call(&app,"GET",&format!("{list}?algorithm_id=triangles_bullish"),&Value::Null,400).await["error"],"invalid_query");
             for id in ["price_volume_spike","price_drop_volume_spike","resistance_short"] {
                 assert!(super::research_control_algorithm(id));
+                assert_eq!(call(&app,"GET",&format!("{list}?algorithmId={id}"),&Value::Null,200).await["processes"],json!([]));
                 assert_eq!(call(&app,"GET",&format!("/v1/continuous-studies/{id}"),&Value::Null,200).await,super::unconfigured(id));
             }
             assert!(sqlx::query_scalar::<_,bool>("select (select count(*) from continuous_processes)=2
