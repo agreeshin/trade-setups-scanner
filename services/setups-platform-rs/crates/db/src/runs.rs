@@ -1013,6 +1013,7 @@ pub async fn insert_live_setup(
         "insert into live_setups (exchange_code, category, symbol, algorithm_id, algorithm_version, \
          params, open_time, close_time, close_price, details, external_name) values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, coalesce((select value->>'externalName' from settings where key='algorithm:'||$4),$11)) \
          on conflict (exchange_code, category, symbol, algorithm_id, algorithm_version, open_time) where adaptive_slot_id is null \
+         and algorithm_id not in ('triangles_bullish','triangles_bearish') \
          do nothing returning id",
     )
     .bind(exchange)

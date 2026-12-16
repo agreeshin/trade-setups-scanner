@@ -312,15 +312,75 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    #[ignore = "requires fresh triangle_fixed_checkpoint_test on isolated PG16 Unix socket"]
-    async fn fixed_triangles_pg_fenced_resume() {
+    async fn database() -> super::super::tests::Database {
         let socket = std::env::var("TRIANGLE_TEST_SOCKET").unwrap();
         let suffix = socket.strip_prefix("/tmp/opencode/native-http-admission.").unwrap();
         assert!(!suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_alphanumeric()));
         let options = sqlx::postgres::PgConnectOptions::new().socket(&socket).port(5432)
             .username("postgres").database("triangle_fixed_checkpoint_test");
-        let db = super::super::tests::Database::create(options).await;
+        super::super::tests::Database::create(options).await
+    }
+
+    async fn same_close<const B: bool>() {
+        let db = database().await;
+        let pool = &db.pool;
+        let source = Identity { venue: "fixture".into(), instrument: "linear:ABC".into(), source: "closed".into(),
+            snapshot: "v1".into(), timeframe: Timeframe::MINUTE, canonical_start: 0 };
+        let params: DirectionalTrianglesParams<B> = serde_json::from_value(serde_json::json!({
+            "signalMode":"retest","timeframes":["5m","1m"],"atrPeriod":2,"leftBars":1,"rightBars":1,
+            "minHeightAtr":1.0,"minWaveAtr":0.2,"breakoutAtr":0.0,"minCompressionPct":20.0,
+            "gapLeftMinutes":0,"gapRightMinutes":0,"touchAtr":0.01
+        })).unwrap();
+        let mut rows: Vec<_> = (0..70).map(|i| (i*60, minute(i/5, !B))).collect();
+        let shift = |v: Fixed| Fixed::from_units(v.units() + (if B {54} else {-54}) * Fixed::SCALE).unwrap();
+        for i in 0..15 {
+            let mut row = minute(i, !B).unwrap();
+            row.high = if i == 14 && !B { Fixed::from_units(110*Fixed::SCALE).unwrap() } else { shift(row.high) };
+            row.low = if i == 14 && B { Fixed::from_units(90*Fixed::SCALE).unwrap() } else { shift(row.low) };
+            row.close = shift(row.close);
+            row.open = Some(row.close);
+            rows.push(((70+i)*60, Some(row)));
+        }
+        let claim = async || ClaimedTriangles::claim(pool, &source, &params, 0).await.unwrap();
+        let head = claim().await.commit_page(&source, &rows[..84]).await.unwrap().unwrap();
+        let before = head.run.checkpoint().unwrap();
+        let head = match head.commit_page(&source, &rows[84..]).await {
+            Ok(Some(head)) => head,
+            Err(error) => {
+                assert_eq!(claim().await.run.checkpoint().unwrap(), before);
+                assert_eq!(sqlx::query_scalar::<_, i64>("select count(*) from live_setups").fetch_one(pool).await.unwrap(), 0);
+                panic!("rollback verified at 5040: {error}");
+            }
+            Ok(None) => panic!("unexpected fence loss"),
+        };
+        let resumed = claim().await;
+        assert_eq!(resumed.next_open_at(), 5100);
+        assert_eq!(resumed.run.checkpoint().unwrap(), head.run.checkpoint().unwrap());
+        assert!(resumed.commit_page(&source, &rows[84..]).await.is_err());
+        let saved = sqlx::query_scalar::<_,sqlx::types::Json<TriangleSetup>>(
+            "select details from live_setups order by id").fetch_all(pool).await.unwrap();
+        assert_eq!(saved.len(), 2);
+        assert_ne!(saved[0].figure.id, saved[1].figure.id);
+        for (setup, frame) in saved.iter().zip(["5m", "1m"]) {
+            assert_eq!(setup.figure.timeframe, frame);
+            assert_eq!(setup.direction, if B {Long} else {Short});
+            assert_eq!((setup.open_time_unix,setup.close_time_unix), (5040,5100));
+        }
+        db.close().await;
+    }
+
+    #[tokio::test]
+    #[ignore = "isolated PG16"]
+    async fn fixed_triangles_pg_same_close_long() { same_close::<true>().await; }
+
+    #[tokio::test]
+    #[ignore = "isolated PG16"]
+    async fn fixed_triangles_pg_same_close_short() { same_close::<false>().await; }
+
+    #[tokio::test]
+    #[ignore = "requires fresh triangle_fixed_checkpoint_test on isolated PG16 Unix socket"]
+    async fn fixed_triangles_pg_fenced_resume() {
+        let db = database().await;
         let pool = db.pool.clone();
         let source = Identity { venue: "fixture".into(), instrument: "linear:ABC".into(), source: "closed".into(),
             snapshot: "v1".into(), timeframe: Timeframe::MINUTE, canonical_start: 0 };

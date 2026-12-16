@@ -169,7 +169,7 @@ pub async fn commit_fixed_setup(
         return Err(DbError::Json("invalid fixed setup external name".into()));
     }
     let params = serde_json::to_value(&setup.params).map_err(crate::json_error)?;
-    let id: Option<i32> = sqlx::query_scalar("insert into live_setups(exchange_code,category,symbol,algorithm_id,algorithm_version,params,open_time,close_time,close_price,details,external_name) values($1,$2,$3,$4,$5,$6,to_timestamp($7),to_timestamp($8),$9,$10,$11) on conflict(exchange_code,category,symbol,algorithm_id,algorithm_version,open_time) where adaptive_slot_id is null do nothing returning id")
+    let id: Option<i32> = sqlx::query_scalar("insert into live_setups(exchange_code,category,symbol,algorithm_id,algorithm_version,params,open_time,close_time,close_price,details,external_name) values($1,$2,$3,$4,$5,$6,to_timestamp($7),to_timestamp($8),$9,$10,$11) on conflict(exchange_code,category,symbol,algorithm_id,algorithm_version,open_time) where adaptive_slot_id is null and algorithm_id not in ('triangles_bullish','triangles_bearish') do nothing returning id")
         .bind(exchange).bind(category).bind(symbol).bind(&setup.algorithm_id).bind(&setup.algorithm_version).bind(&params)
         .bind(setup.open_time_unix as f64).bind(setup.close_time_unix as f64).bind(&setup.close_price)
         .bind(details).bind(&external_name).fetch_optional(&mut *tx).await?;

@@ -152,16 +152,18 @@ async fn triangle_fixed_identity_pg_isolates_same_minute() {
         (DirectionalTrianglesParams::<true>::IDENTITY, serde_json::json!(DirectionalTrianglesParams::<true>::default())),
         (DirectionalTrianglesParams::<false>::IDENTITY, serde_json::json!(DirectionalTrianglesParams::<false>::default())),
     ];
-    // Storage boundary only: triangles have no fixed writer yet. Exercise the migrated
-    // partial index and the actual fixed seed lookup, not a synthetic SpikeSetup.
+    // Both sides deliberately use the same figure ID to exercise algorithm isolation.
     let insert = async |conn: &mut sqlx::PgConnection, side: usize, at: i64| {
         let (id, params) = &sides[side];
         sqlx::query_scalar::<_,i32>("insert into live_setups(exchange_code,category,symbol,algorithm_id,
-            algorithm_version,params,open_time,close_time,close_price) values
-            ('test','linear','ABC',$1,$2,$3,to_timestamp($4),to_timestamp($5),'100')
-            on conflict(exchange_code,category,symbol,algorithm_id,algorithm_version,open_time)
-            where adaptive_slot_id is null do nothing returning id")
+            algorithm_version,params,open_time,close_time,close_price,details) values
+            ('test','linear','ABC',$1,$2,$3,to_timestamp($4),to_timestamp($5),'100',$6)
+            on conflict(exchange_code,category,symbol,algorithm_id,algorithm_version,open_time,
+                (coalesce(details #>> '{figure,id}', '')))
+            where adaptive_slot_id is null and algorithm_id in ('triangles_bullish','triangles_bearish')
+            do nothing returning id")
             .bind(id.algorithm_id).bind(id.version).bind(params).bind(at as f64).bind((at+60) as f64)
+            .bind(serde_json::json!({"figure":{"id":format!("tri:v1:1m:0:{at}")}}))
             .fetch_optional(conn).await.unwrap()
     };
     let last = async |side: usize| {
@@ -186,6 +188,21 @@ async fn triangle_fixed_identity_pg_isolates_same_minute() {
         eprintln!("fixed index open={at} first={} second={} independent_commit=true duplicates=0",sides[first].0.algorithm_id,sides[second].0.algorithm_id);
     }
     assert_eq!(sqlx::query_scalar::<_,i64>("select count(*) from live_setups where adaptive_slot_id is null").fetch_one(&pool).await.unwrap(),4);
+    // The old fixed conflict target must still infer its partial index, even
+    // when an unrelated details field changes between attempts.
+    for algorithm in ["price_volume_spike", "price_drop_volume_spike", "resistance_short"] {
+        for attempt in 0..2 {
+            let inserted = sqlx::query_scalar::<_,i32>("insert into live_setups(exchange_code,category,symbol,
+                algorithm_id,algorithm_version,params,open_time,close_time,close_price,details) values
+                ('test','linear','ABC',$1,'1','{}',to_timestamp(660),to_timestamp(720),'100',$2)
+                on conflict(exchange_code,category,symbol,algorithm_id,algorithm_version,open_time)
+                where adaptive_slot_id is null and algorithm_id not in ('triangles_bullish','triangles_bearish')
+                do nothing returning id")
+                .bind(algorithm).bind(serde_json::json!({"figure":{"id":attempt.to_string()}}))
+                .fetch_optional(&pool).await.unwrap();
+            assert_eq!(inserted.is_some(), attempt == 0, "{algorithm}");
+        }
+    }
     pool.close().await;
 }
 
