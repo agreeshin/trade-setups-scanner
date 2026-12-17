@@ -243,6 +243,7 @@ async fn admit_inner(
 
 #[derive(Debug, Clone)]
 pub struct Job {
+    pub work_minutes: i64,
     pub owner: String,
     pub study: i64,
     pub revision: i64,
@@ -311,6 +312,7 @@ async fn claim_connection(
             sqlx::query("update study_actualizations set status='failed',stage='failed',token=token+1,reserved_bytes=0,completed_at=clock_timestamp(),error='{\"code\":\"study_actual_automatic_admission_changed\"}' where owner_id=$1 and study_id=$2 and status='queued'")
                 .bind(&owner).bind(candidate.get::<i64,_>("study_id")).execute(&mut *tx).await?;
             let stale = Job {
+                work_minutes: candidate.try_get("work_minutes")?,
                 owner: owner.clone(),
                 study: candidate.try_get("study_id")?,
                 revision: candidate.try_get("revision")?,
@@ -330,6 +332,7 @@ async fn claim_connection(
     let job = row
         .map(|r| {
             Ok::<_, DbError>(Job {
+                work_minutes: r.try_get("work_minutes")?,
                 owner: r.try_get("owner_id")?,
                 study: r.try_get("study_id")?,
                 revision: r.try_get("revision")?,
@@ -534,6 +537,7 @@ pub async fn recover_owned(connection: &mut PgConnection) -> Result<(), DbError>
             return Ok(());
         };
         let job = Job {
+            work_minutes: r.try_get("work_minutes")?,
             owner: r.try_get("owner_id")?,
             study: r.try_get("study_id")?,
             revision: r.try_get("revision")?,
@@ -555,6 +559,7 @@ pub async fn recover(pool: &PgPool) -> Result<(), DbError> {
         let row=sqlx::query("select * from study_actualizations where status='running' order by requested_at limit 1").fetch_optional(pool).await?;
         let Some(r) = row else { break };
         let job = Job {
+            work_minutes: r.try_get("work_minutes")?,
             owner: r.try_get("owner_id")?,
             study: r.try_get("study_id")?,
             revision: r.try_get("revision")?,
