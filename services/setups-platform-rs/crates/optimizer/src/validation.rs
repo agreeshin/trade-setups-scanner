@@ -18,6 +18,15 @@ pub fn default_parameter_descriptors(
     descriptors(&metadata)
 }
 
+fn descriptor(field: &Value) -> Result<ParameterDescriptor, StudyError> {
+    let kind = match field["type"].as_str() {
+        Some("integer") => ParameterKind::Integer,
+        Some("decimal") => ParameterKind::Decimal,
+        _ => return Err(invalid("unsupported module field kind")),
+    };
+    Ok(ParameterDescriptor { kind, min: field["min"].clone(), max: field["max"].clone() })
+}
+
 fn descriptors(metadata: &Value) -> Result<BTreeMap<String, ParameterDescriptor>, StudyError> {
     metadata
         .as_array()
@@ -25,19 +34,7 @@ fn descriptors(metadata: &Value) -> Result<BTreeMap<String, ParameterDescriptor>
         .iter()
         .map(|field| {
             let key = field["key"].as_str().expect("module field key").to_string();
-            let kind = match field["type"].as_str() {
-                Some("integer") => ParameterKind::Integer,
-                Some("decimal") => ParameterKind::Decimal,
-                _ => return Err(invalid("unsupported module field kind")),
-            };
-            Ok((
-                key,
-                ParameterDescriptor {
-                    kind,
-                    min: field["min"].clone(),
-                    max: field["max"].clone(),
-                },
-            ))
+            Ok((key, descriptor(field)?))
         })
         .collect()
 }
@@ -291,9 +288,93 @@ pub struct ManualParameterContract {
     pub max_warmup_minutes: fn(&StudyRequest) -> Result<i64, StudyError>,
 }
 
+// Search domains use the descriptor key. Only the resolved object pointer is
+// needed to rebuild a proposal from its baseline and checkpoint dimensions.
+pub(crate) struct ManualFields {
+    pub paths: BTreeMap<String, String>,
+    numeric: BTreeMap<String, ParameterDescriptor>,
+}
+
+impl ManualFields {
+    fn validate(&self, params: &ParamMap) -> Result<(), StudyError> {
+        // Reconstruct the declared projection. Equality rejects undeclared
+        // siblings, including empty objects, without walking unknown subtrees.
+        let mut projection = serde_json::json!({});
+        for (key, pointer) in &self.paths {
+            let mut parts = pointer[1..].split('/').map(|s| s.replace("~1", "/").replace("~0", "~"));
+            let mut name = parts.next().unwrap();
+            let mut value = params.get(&name);
+            let mut parent = &mut projection;
+            for part in parts {
+                parent = parent.as_object_mut().ok_or_else(|| invalid("overlapping field pointers"))?
+                    .entry(name).or_insert_with(|| serde_json::json!({}));
+                name = part;
+                value = value.and_then(|v| v.as_object()?.get(&name));
+            }
+            let value = value.ok_or_else(|| invalid(format!("missing field {pointer}")))?;
+            if let Some(field) = self.numeric.get(key) {
+                validate_field(key, value, field)?;
+            } else if !value.is_string() {
+                return Err(invalid(format!("{key} must be a string")));
+            }
+            if parent.as_object_mut().ok_or_else(|| invalid("overlapping field pointers"))?
+                .insert(name, value.clone()).is_some() {
+                return Err(invalid("duplicate or overlapping field pointers"));
+            }
+        }
+        let root = projection.as_object().unwrap();
+        if root.len() != params.len() || params.iter().any(|(key, value)| root.get(key) != Some(value)) {
+            return Err(invalid("unexpected module fields"));
+        }
+        Ok(())
+    }
+
+    pub fn canonical_params(&self, params: &ParamMap) -> Result<Value, StudyError> {
+        let mut tree = serde_json::json!(params);
+        for (key, field) in &self.numeric {
+            if field.kind == ParameterKind::Decimal {
+                let value = tree.pointer_mut(&self.paths[key]).ok_or_else(|| invalid("missing decimal"))?;
+                *value = Value::String(normalized_decimal(value.as_str().ok_or_else(|| invalid("expected decimal"))?)?);
+            }
+        }
+        tree.sort_all_objects();
+        Ok(tree)
+    }
+}
+
 impl ManualParameterContract {
+    pub(crate) fn tree_fields(metadata: &Value) -> Result<Option<ManualFields>, StudyError> {
+        let fields = metadata.as_array().ok_or_else(|| invalid("module metadata array"))?;
+        if !fields.iter().any(|f| f.get("pointer").is_some() || f.get("static").is_some()) {
+            return Ok(None);
+        }
+        let mut paths = BTreeMap::new();
+        let mut numeric = BTreeMap::new();
+        for field in fields {
+            let key = field["key"].as_str().filter(|k| !k.is_empty()).ok_or_else(|| invalid("missing field key"))?;
+            let path = match field.get("pointer") {
+                None => format!("/{}", key.replace('~', "~0").replace('/', "~1")),
+                Some(Value::String(p)) if p.starts_with('/') && p[1..].split('/').all(|s| !s.is_empty())
+                    && p.split('~').skip(1).all(|s| s.starts_with('0') || s.starts_with('1')) => p.clone(),
+                _ => return Err(invalid("invalid module field pointer")),
+            };
+            if paths.insert(key.to_owned(), path).is_some() { return Err(invalid("duplicate module field key")); }
+            match field.get("static") {
+                Some(Value::Bool(true)) if field["type"] == "string" => (),
+                None | Some(Value::Bool(false)) => { numeric.insert(key.to_owned(), descriptor(field)?); }
+                _ => return Err(invalid("invalid static field")),
+            }
+        }
+        Ok(Some(ManualFields { paths, numeric }))
+    }
+
     pub fn validate_params(&self, params: &ParamMap) -> Result<(), StudyError> {
-        validate_module_fields(params, &descriptors(&(self.fields)())?)?;
+        let metadata = (self.fields)();
+        if let Some(tree) = Self::tree_fields(&metadata)? {
+            tree.validate(params)?;
+        } else {
+            validate_module_fields(params, &descriptors(&metadata)?)?;
+        }
         (self.validate_candidate)(params)
     }
 
@@ -301,7 +382,15 @@ impl ManualParameterContract {
         if spec.algorithm_id != self.algorithm_id {
             return Err(invalid("unknown_algorithm"));
         }
-        let fields = descriptors(&(self.fields)())?;
+        let metadata = (self.fields)();
+        if let Some(tree) = Self::tree_fields(&metadata)? {
+            tree.validate(&spec.algorithm_params)?;
+            if spec.algorithm_version != self.algorithm_version { return Err(invalid("algorithm_version_changed")); }
+            (self.validate_candidate)(&spec.algorithm_params)?;
+            validate_study_coordinates(spec, false)?;
+            return validate_domains(spec, &tree.numeric, &tree.numeric);
+        }
+        let fields = descriptors(&metadata)?;
         validate_request_fields(spec, &fields, &fields, false, || {
             if spec.algorithm_version != self.algorithm_version {
                 return Err(invalid("algorithm_version_changed"));
@@ -411,6 +500,11 @@ fn validate_search_fields(
         }
         validate_field(key, value, descriptor)?;
     }
+    validate_domains(spec, fields, builtin)
+}
+
+fn validate_domains(spec: &StudyRequest, fields: &BTreeMap<String, ParameterDescriptor>,
+    builtin: &BTreeMap<String, ParameterDescriptor>) -> Result<(), StudyError> {
     let mut total_values = 0usize;
     for (key, values) in &spec.algorithm_search {
         let field = fields

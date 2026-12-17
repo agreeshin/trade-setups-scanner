@@ -133,6 +133,12 @@ impl SearchParameters<'_> {
     }
 
     fn key(self, candidate: &StudyCandidate) -> Result<String, StudyError> {
+        if let Self::Numeric(Some(module)) = self
+            && let Some(tree) = ManualParameterContract::tree_fields(&(module.fields)())?
+        {
+            return crate::evaluation::candidate_key_with_analytics(
+                tree.canonical_params(&candidate.params)?, &candidate.analytics);
+        }
         match self {
             Self::Numeric(_) => canonical_candidate_key(candidate),
             Self::Triangles | Self::Directional(_) => {
@@ -250,6 +256,10 @@ impl Search {
             params,
             analytics: spec.analytics_params.clone(),
         };
+        let tree = match parameters {
+            SearchParameters::Numeric(Some(module)) => ManualParameterContract::tree_fields(&(module.fields)())?,
+            _ => None,
+        };
         let mut dimensions = Vec::new();
         for (algorithm, domains) in [
             (true, algorithm_search),
@@ -308,19 +318,26 @@ impl Search {
                     }
                 });
                 dimensions.push(Dimension {
-                    key: key.clone(),
+                    key: match (algorithm, &tree) {
+                        (true, Some(fields)) => fields.paths.get(key).ok_or_else(|| invalid("unknown field path"))?.clone(),
+                        _ => key.clone(),
+                    },
                     algorithm,
                     values,
                 });
             }
         }
+        let baseline_tree = tree.map(|_| serde_json::json!(baseline.params));
         let baseline_analytics = serde_json::to_value(&baseline.analytics)
             .map_err(|error| invalid(error.to_string()))?;
         let baseline_coordinates: Option<Vec<usize>> = dimensions
             .iter()
             .map(|dimension| {
                 let mut value = if dimension.algorithm {
-                    baseline.params[&dimension.key].clone()
+                    match &baseline_tree {
+                        Some(tree) => tree.pointer(&dimension.key)?.clone(),
+                        None => baseline.params[&dimension.key].clone(),
+                    }
                 } else {
                     baseline_analytics[&dimension.key].clone()
                 };
@@ -388,9 +405,15 @@ impl Search {
         let mut candidate = self.baseline.clone();
         for (dim, &index) in self.dimensions.iter().zip(&coordinates) {
             if dim.algorithm {
-                candidate
-                    .params
-                    .insert(dim.key.clone(), dim.values[index].clone());
+                if let Some(path) = dim.key.strip_prefix('/') {
+                    let (root, rest) = path.split_at(path.find('/').unwrap_or(path.len()));
+                    let root = root.replace("~1", "/").replace("~0", "~");
+                    let target = candidate.params.get_mut(&root).and_then(|v| v.pointer_mut(rest))
+                        .ok_or_else(|| invalid("missing candidate parameter path"))?;
+                    *target = dim.values[index].clone();
+                } else {
+                    candidate.params.insert(dim.key.clone(), dim.values[index].clone());
+                }
             } else {
                 analytics_with_value(&mut candidate.analytics, &dim.key, &dim.values[index])?;
             }
@@ -2630,6 +2653,64 @@ mod tests {
         let input=StudyInput{instruments:vec![InstrumentInput{instrument:spec.instruments[0].clone(),detector_bars:bars,candles}],
             snapshot_hash:"manual-promotion-fixture".into(),captured_at:"2026-11-21T00:00:00Z".into()};
         (spec,input)
+    }
+
+    #[test]
+    fn manual_pointer_search_preserves_static_fields_and_rejects_ambiguous_domains() {
+        let module = ManualParameterContract {
+            algorithm_id: "nested-fixture", algorithm_version: "1",
+            fields: || json!([
+                {"key":"historyMinutes","pointer":"/history/minutes","type":"integer","min":0,"max":1440},
+                {"key":"label","type":"string","static":true}
+            ]),
+            validate_candidate: |_| Ok(()), max_warmup_minutes: |_| Ok(4),
+        };
+        let (mut spec, _) = manual_fixture();
+        spec.algorithm_id = module.algorithm_id.into();
+        spec.algorithm_version = module.algorithm_version.into();
+        spec.algorithm_params = serde_json::from_value(json!({"history":{"minutes":3},"label":"second"})).unwrap();
+        spec.algorithm_search = serde_json::from_value(json!({"historyMinutes":[2,3,4,4]})).unwrap();
+        spec.analytics_search.clear();
+        spec.max_trials = 8;
+        module.validate(&spec).unwrap();
+        let parameters = SearchParameters::Numeric(Some(&module));
+        let mut search = Search::with_rng(&spec, true, parameters).unwrap();
+        assert_eq!(search.baseline_coordinates, Some(vec![1]));
+        let mut seen = BTreeSet::new();
+        while let Some(proposal) = search.next_controlled(|| false, parameters).unwrap() {
+            let params = &proposal.candidate.params;
+            let minutes = params["history"]["minutes"].as_u64().unwrap();
+            assert_eq!(json!(params), json!({"history":{"minutes":minutes},"label":"second"}));
+            assert!(seen.insert(minutes));
+            search.observe(&proposal, Some(minutes as f64), seen.len() - 1);
+            let mut bytes = Vec::new();
+            ciborium::ser::into_writer(&search, &mut bytes).unwrap();
+            search = ciborium::de::from_reader(bytes.as_slice()).unwrap();
+        }
+        assert_eq!(seen, BTreeSet::from([2,3,4]));
+        for bad in [json!({"history":{"minutes":3}}), json!({"history":{},"label":"second"}),
+            json!({"history":[3],"label":"second"}), json!({"history":{"minutes":3},"label":1}),
+            json!({"history":{"minutes":3,"extra":0},"label":"second"}),
+            json!({"history":{"minutes":3},"label":"second","historyMinutes":3}),
+            json!({"history":{"minutes":false},"label":"second"}), json!({"history":{"minutes":1441},"label":"second"})] {
+            let mut wrong = spec.clone();
+            wrong.algorithm_params = serde_json::from_value(bad).unwrap();
+            assert!(module.validate(&wrong).is_err());
+            assert!(module.validate_params(&wrong.algorithm_params).is_err());
+        }
+        for bad in [json!({"label":["other"]}), json!({"/history/minutes":[3]}), json!({"history":[3]}),
+            json!({"historyMinutes":[]}), json!({"historyMinutes":["3"]}), json!({"historyMinutes":[1441]})] {
+            let mut wrong = spec.clone();
+            wrong.algorithm_search = serde_json::from_value(bad).unwrap();
+            assert!(module.validate(&wrong).is_err());
+        }
+        let mut ambiguous = module;
+        ambiguous.fields = || json!([
+            {"key":"historyMinutes","pointer":"/history/minutes","type":"integer","min":0,"max":1440},
+            {"key":"alias","pointer":"/history/minutes","type":"integer","min":0,"max":1440},
+            {"key":"label","type":"string","static":true}
+        ]);
+        assert!(ambiguous.validate(&spec).is_err());
     }
 
     #[test]
