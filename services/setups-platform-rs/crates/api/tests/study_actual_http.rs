@@ -93,6 +93,10 @@ mod actual_seed;
 use actual_seed::seed_numeric;
 
 struct Market {
+    parallel_fixture: AtomicBool,
+    pressure: AtomicBool,
+    active: AtomicUsize,
+    peak: AtomicUsize,
     start: i64,
     spike_drop: bool,
     ready: AtomicBool,
@@ -112,10 +116,18 @@ async fn candles(
     Query(q): Query<HashMap<String, String>>,
 ) -> Response {
     m.calls.fetch_add(1, Ordering::SeqCst);
+    let measured = m.parallel_fixture.load(Ordering::SeqCst);
+    if measured {
+        let active = m.active.fetch_add(1, Ordering::SeqCst) + 1;
+        m.peak.fetch_max(active, Ordering::SeqCst);
+        let id = q["instrumentId"].parse::<u64>().unwrap();
+        tokio::time::sleep(Duration::from_millis(100 + (id % 2) * 50)).await;
+        m.active.fetch_sub(1, Ordering::SeqCst);
+    }
     if m.hold.load(Ordering::SeqCst) {
         tokio::select! {_=m.release.notified()=>{},_=m.stop.cancelled()=>return StatusCode::SERVICE_UNAVAILABLE.into_response(),_=tokio::time::sleep(Duration::from_secs(10))=>return StatusCode::SERVICE_UNAVAILABLE.into_response()}
     }
-    if m.fail.load(Ordering::SeqCst) {
+    if m.fail.load(Ordering::SeqCst) && (!measured || q["instrumentId"] == "3") {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
     let from = q["fromUnix"].parse::<i64>().unwrap();
@@ -145,7 +157,12 @@ async fn candles(
         };
         rows.push(json!({"openTimeUnix":open,"open":o,"high":h,"low":l,"close":c,"volume":"1","quoteTurnover":quote}));
     }
-    Json(json!({"candles":rows,"nextCursorUnix":null})).into_response()
+    let mut response = Json(json!({"candles":rows,"nextCursorUnix":null})).into_response();
+    if measured {
+        let pressure = if m.pressure.load(Ordering::SeqCst) { "1" } else { "0" };
+        response.headers_mut().insert("x-fresh-pressure", pressure.parse().unwrap());
+    }
+    response
 }
 async fn fixture(
     pool: &PgPool,
@@ -188,6 +205,10 @@ async fn numeric_fixture(
         .unwrap();
     }
     let market = Arc::new(Market {
+        parallel_fixture: AtomicBool::new(false),
+        pressure: AtomicBool::new(true),
+        active: AtomicUsize::new(0),
+        peak: AtomicUsize::new(0),
         start,
         spike_drop,
         ready: AtomicBool::new(true),
@@ -198,7 +219,12 @@ async fn numeric_fixture(
         stop: CancellationToken::new(),
         release: tokio::sync::Notify::new(),
     });
-    let md=Router::new().route("/ready",get(ready)).route("/v1/instruments",get(||async {Json(json!({"instruments":[{"id":1,"exchange":"fixture","category":"linear","symbol":"FIX","status":"trading"}]}))})).route("/v1/candles",get(candles)).with_state(market.clone());
+    let md=Router::new().route("/ready",get(ready)).route("/v1/instruments",get(|State(m): State<Arc<Market>>|async move {
+        let count = if m.parallel_fixture.load(Ordering::SeqCst) { 14 } else { 1 };
+        let instruments = (1..=count).map(|id| json!({"id":id,"exchange":"fixture","category":"linear",
+            "symbol":if id == 1 { "FIX".to_owned() } else { format!("FIX{id}") },"status":"trading"})).collect::<Vec<_>>();
+        Json(json!({"instruments": instruments}))
+    })).route("/v1/candles",get(candles)).with_state(market.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let server = tokio::spawn(async move {
@@ -851,6 +877,63 @@ async fn actual_shutdown_cancels_compute_wait() {
         drop(held);
         assert!(budget.try_acquire(1, 0, 0).is_some());
         market.stop.cancel();
+        server.abort();
+    }).await;
+}
+
+#[tokio::test]
+#[ignore = "isolated PostgreSQL, run alone with at least four CPUs and 2 GiB free"]
+async fn parallel_actual_preserves_serial_publication() {
+    isolated(|pool| async move {
+        let start = chrono::Utc::now().timestamp().div_euclid(60) * 60 - 600;
+        let id = seed(&pool, start).await;
+        let instruments = (1..=14).map(|i| json!({"exchange":"fixture","category":"linear",
+            "symbol":if i == 1 { "FIX".to_owned() } else { format!("FIX{i}") }})).collect::<Vec<_>>();
+        sqlx::query("update optimization_studies set spec=jsonb_set(spec,'{instruments}',$2) where id=$1")
+            .bind(id).bind(json!(instruments)).execute(&pool).await.unwrap();
+        let (app, state, market, server) = fixture(&pool, start).await;
+        market.parallel_fixture.store(true, Ordering::SeqCst);
+        let path = format!("/v1/optimization-studies/{id}/actual/refresh");
+        let mut results = Vec::new();
+        let budget = setups_api::resources::ComputeBudget::process();
+        let competing = budget.try_acquire(1, 32 << 20, 0).unwrap();
+        for pressure in [true, false] {
+            market.pressure.store(pressure, Ordering::SeqCst);
+            market.peak.store(0, Ordering::SeqCst);
+            let (code, response) = http(&app, "POST", &path).await;
+            assert_eq!(code, StatusCode::ACCEPTED, "{response}");
+            // Hold the observation boundary fixed even if the run crosses a UTC minute.
+            sqlx::query("update study_actualizations set observed_through_unix=$2 where study_id=$1 and status='queued'")
+                .bind(id).bind(start + 600).execute(&pool).await.unwrap();
+            let runtime = start_actual_runtime(state.clone(), 2).await.unwrap();
+            wait(&pool, id, "completed").await;
+            runtime.stop().await;
+            let (mut manifest, totals, elapsed): (Value, Value, f64) = sqlx::query_as(
+                "select report->'provenance'->'manifest', totals, extract(epoch from completed_at-started_at)::float8 from study_actualizations where study_id=$1")
+                .bind(id).fetch_one(&pool).await.unwrap();
+            assert_eq!(manifest.as_array().unwrap().len(), 14);
+            assert!(totals["total"].as_u64().unwrap() > 0);
+            for (index, item) in manifest.as_array_mut().unwrap().iter_mut().enumerate() {
+                assert_eq!(item["instrumentId"], index + 1);
+                item.as_object_mut().unwrap().remove("capturedAt");
+            }
+            let peak = market.peak.load(Ordering::SeqCst);
+            eprintln!("pressure={pressure} peak={peak} elapsed={elapsed}");
+            if pressure { assert_eq!(peak, 1); } else { assert!((2..=4).contains(&peak)); }
+            results.push((manifest, totals, elapsed));
+        }
+        assert_eq!(results[0].0, results[1].0);
+        assert_eq!(results[0].1, results[1].1);
+        assert!(results[1].2 < results[0].2);
+        drop(competing);
+        market.fail.store(true, Ordering::SeqCst);
+        assert_eq!(http(&app, "POST", &path).await.0, StatusCode::ACCEPTED);
+        let runtime = start_actual_runtime(state, 2).await.unwrap();
+        let failed = wait(&pool, id, "failed").await;
+        assert_eq!(failed["status"], "failed");
+        assert!(sqlx::query_scalar::<_, bool>("select totals is null and report is null and batch_id is null from study_actualizations where study_id=$1")
+            .bind(id).fetch_one(&pool).await.unwrap());
+        runtime.stop().await;
         server.abort();
     }).await;
 }

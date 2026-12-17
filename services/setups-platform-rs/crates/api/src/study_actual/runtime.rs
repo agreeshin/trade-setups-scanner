@@ -240,14 +240,17 @@ async fn observe_stage<F: Future>(
     (result, slow_stage(job, index, stage, started))
 }
 
-fn job_seconds(source: &Value, cutoff: i64) -> u64 {
-    // Older revisions keep their original deadline policy. Longer new replay
-    // ranges get more time without changing any input/output memory caps.
+fn job_seconds(source: &Value, cutoff: i64, work_minutes: i64) -> u64 {
+    // Admission counts warmup for every instrument, unlike the weekly floor.
+    const WORK_MINUTES_PER_SECOND: u64 = 27_000;
     const WEEK: i64 = 7 * 86400;
     let weeks = source["researchPeriodEndUnix"].as_i64().map_or(1, |end| {
         cutoff.saturating_sub(end).saturating_add(WEEK - 1).div_euclid(WEEK).max(1) as u64
     });
-    JOB_SECONDS.saturating_mul(weeks).min(MAX_JOB_SECONDS)
+    let volume_seconds = u64::try_from(work_minutes)
+        .expect("study_actualizations.work_minutes is nonnegative")
+        .div_ceil(WORK_MINUTES_PER_SECOND);
+    JOB_SECONDS.saturating_mul(weeks).max(volume_seconds).min(MAX_JOB_SECONDS)
 }
 const MARKET_REQUEST_ATTEMPTS: usize = 4;
 pub struct ActualHandle {
@@ -338,9 +341,10 @@ async fn run_job(
     let directional = matches!(job.source["algorithmId"].as_str(), Some("triangles_bullish" | "triangles_bearish"));
     let stop = CancellationToken::new();
     let mut tasks = ReplayTasks::new();
+    let deadline_seconds = job_seconds(&job.source, job.cutoff, job.work_minutes);
     eprintln!(
-        "study_actual event=started study_id={} revision={}",
-        job.study, job.revision
+        "study_actual event=started study_id={} revision={} work_minutes={} deadline_seconds={}",
+        job.study, job.revision, job.work_minutes, deadline_seconds
     );
     let outcome = {
         let compute = AssertUnwindSafe(async {
@@ -357,7 +361,7 @@ async fn run_job(
             biased;
             _=root.cancelled()=>Err("study_actual_interrupted_by_shutdown"),
             _=epoch.cancelled()=>Err("study_actual_runtime_ownership_lost"),
-            result=tokio::time::timeout(Duration::from_secs(job_seconds(&job.source, job.cutoff)),compute)=>match result {
+            result=tokio::time::timeout(Duration::from_secs(deadline_seconds),compute)=>match result {
                 Ok(Ok(result))=>result,Ok(Err(_))=>Err("study_actual_compute_panicked"),Err(_)=>Err("study_actual_deadline_exceeded"),
             }
         }
@@ -1467,7 +1471,9 @@ async fn compute(
         (Some(params), minutes)
     };
     let (warmup, read_from) = source.read_bounds(warmup_minutes)?;
-    let client = MarketDataClient::new(&state.market_url, &state.market_key);
+    let budget = crate::resources::ComputeBudget::process();
+    let client = MarketDataClient::new(&state.market_url, &state.market_key)
+        .with_fresh_pressure(budget.fresh_pressure().clone());
     let catalog = observe_stage(job, 0, "catalog", market_request(|| client.instruments(), None))
         .await
         .0?;
@@ -1482,18 +1488,9 @@ async fn compute(
     let mut present_minutes = 0u64;
     let mut manifest_bytes = 0usize;
     let mut total_timings = InstrumentTimings::default();
+    let mut group = Vec::new().into_iter();
+    let mut width = 1usize;
     for (index, instrument) in source.instruments.iter().enumerate() {
-        let matches: Vec<_> = catalog
-            .iter()
-            .filter(|c| {
-                c.exchange == instrument.exchange
-                    && c.category == instrument.category
-                    && c.symbol == instrument.symbol
-            })
-            .collect();
-        if matches.len() != 1 {
-            return Err("study_actual_instrument_unavailable");
-        }
         let context_open = source.selection_from_open_unix;
         let progress = json!({"instrumentsTotal":source.instruments.len(),"instrumentsDone":index,"rawDetectedCount":raw_total,"clusterExcludedCount":excluded_total,"evaluatedSetups":aggregate.total});
         let (progress_result, progress_ms) = observe_stage(
@@ -1506,15 +1503,37 @@ async fn compute(
         if !progress_result.map_err(|_| "study_actual_storage_unavailable")? {
             return Err("study_actual_fence_lost");
         }
-        let (input, fingerprint, read_timings) = if first_open >= job.cutoff {
-            (
-                Vec::new(),
-                format!("{:x}", Sha256::digest([])),
-                InstrumentTimings::default(),
-            )
-        } else {
-            candles(job, index, &client, matches[0].id, read_from, job.cutoff).await?
-        };
+        if group.len() == 0 {
+            let mut reads = Vec::new();
+            for (offset, item) in source.instruments[index..].iter().take(width).enumerate() {
+                let reservation = if offset == 0 { None } else {
+                    let Some(extra) = budget.try_actual_read(2 * MAX_INPUT_BYTES as u64) else { break };
+                    Some(extra)
+                };
+                let mut matches = catalog.iter().filter(|c| c.exchange == item.exchange
+                    && c.category == item.category && c.symbol == item.symbol);
+                let id = matches.next().ok_or("study_actual_instrument_unavailable")?.id;
+                if matches.next().is_some() { return Err("study_actual_instrument_unavailable"); }
+                let client = &client;
+                reads.push(async move {
+                    let page = if first_open >= job.cutoff {
+                        (Vec::new(), format!("{:x}", Sha256::digest([])), InstrumentTimings::default())
+                    } else {
+                        candles(job, index + offset, client, id, read_from, job.cutoff).await?
+                    };
+                    Ok::<_, &'static str>((id, page, reservation))
+                });
+            }
+            // Ordered, scoped futures: no detached requests on error or timeout.
+            let inputs = futures::future::try_join_all(reads).await?;
+            width = if inputs.iter().any(|(_, (_, _, t), _)| t.retries > 0 || t.max_page_ms >= 500) {
+                1
+            } else { inputs.len() + 1 };
+            group = inputs.into_iter();
+        }
+        let (instrument_id, (input, fingerprint, read_timings), reservation) =
+            group.next().expect("each group starts with the current instrument");
+        drop(reservation); // This input now occupies the serial lane.
         // Input is already resident. Reserve the replay copy, OHLC and output scratch.
         let scratch = MAX_INPUT_BYTES + input.len() * std::mem::size_of::<OhlcCandle>()
             + 2 * MAX_INSTRUMENT_OUTPUT;
@@ -1652,7 +1671,7 @@ async fn compute(
             timings.evaluate_ms,
             timings.append_ms,
         );
-        let item = json!({"exchange":instrument.exchange,"category":instrument.category,"symbol":instrument.symbol,"instrumentId":matches[0].id,"readFromUnix":read_from,"observedThroughUnix":job.cutoff,"capturedAt":chrono::Utc::now(),"inputSha256":fingerprint,"candles":input.len(),"quality":quality,"rawDetectedCount":raw_count,"clusterExcludedCount":excluded,"artifactSetupCount":rows.len()});
+        let item = json!({"exchange":instrument.exchange,"category":instrument.category,"symbol":instrument.symbol,"instrumentId":instrument_id,"readFromUnix":read_from,"observedThroughUnix":job.cutoff,"capturedAt":chrono::Utc::now(),"inputSha256":fingerprint,"candles":input.len(),"quality":quality,"rawDetectedCount":raw_count,"clusterExcludedCount":excluded,"artifactSetupCount":rows.len()});
         manifest_bytes = manifest_bytes.saturating_add(
             serde_json::to_vec(&item)
                 .map_err(|_| "study_actual_manifest_invalid")?
@@ -1923,9 +1942,20 @@ mod tests {
         let (selected, raw, excluded) = emitted(&source, &[setup(60), setup(120), setup(180), setup(420)], 180).unwrap();
         assert_eq!((raw, excluded), (2, 0));
         assert_eq!(selected.iter().map(|s| s.close_time_unix).collect::<Vec<_>>(), vec![120, 180]);
-        assert_eq!(job_seconds(&json!({}), 90 * 86400), JOB_SECONDS);
-        assert_eq!(job_seconds(&json!(source), 86400), JOB_SECONDS);
-        assert_eq!(job_seconds(&json!(source), 75 * 86400), MAX_JOB_SECONDS);
+        assert_eq!(job_seconds(&json!({}), 90 * 86400, 0), JOB_SECONDS);
+        assert_eq!(job_seconds(&json!(source), 86400, 1), JOB_SECONDS);
+        assert_eq!(job_seconds(&json!(source), 75 * 86400, 1), MAX_JOB_SECONDS);
+    }
+    #[test]
+    fn deadline_counts_warmup_and_preserves_weekly_floor_and_cap() {
+        let source = json!({"researchPeriodEndUnix": 0});
+        let week = 7 * 86400;
+        assert_eq!(job_seconds(&source, 165_102, 33_183_756), 1230);
+        assert_eq!(job_seconds(&source, 148_431, 38_617_092), 1431);
+        assert_eq!(job_seconds(&source, week, 16_200_000), 600);
+        assert_eq!(job_seconds(&source, week, 16_200_001), 601);
+        assert_eq!(job_seconds(&source, week + 1, 16_200_001), 1200);
+        assert_eq!(job_seconds(&source, week, i64::MAX), MAX_JOB_SECONDS);
     }
     #[test]
     fn manual_maturity_is_preserved_and_gate_is_not_a_selection_stage() {
@@ -2044,6 +2074,7 @@ mod tests {
             trigger.cancel();
         });
         let job = Job {
+            work_minutes: 200_000,
             owner: "fixture".into(),
             study: 1,
             revision: 1,
