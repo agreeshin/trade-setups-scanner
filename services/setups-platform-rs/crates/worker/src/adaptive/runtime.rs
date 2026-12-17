@@ -264,12 +264,17 @@ impl AdaptiveLiveRuntime {
     }
     async fn refresh_warmup(&mut self,pool:&PgPool,data_pool:&PgPool,pending:Vec<live::PendingAdaptiveSlot>,native_pending:Option<Vec<live::resistance::PendingSlotProjection>>,catalog:&[CatalogInstrument],active:&[SymbolPlan],slots:&[Arc<ActiveAdaptiveSlot>],target:i64,stopped:&AtomicBool)->Result<(),WorkerError> {
         self.refresh_warmup_inner(pool,data_pool,pending,native_pending,catalog,active,slots,target,stopped,
-            #[cfg(all(test, feature = "replay-test-support"))] None,
+            #[cfg(all(test, feature = "replay-test-support"))] false,
         ).await
     }
     async fn refresh_warmup_inner(&mut self,pool:&PgPool,data_pool:&PgPool,pending:Vec<live::PendingAdaptiveSlot>,native_pending:Option<Vec<live::resistance::PendingSlotProjection>>,catalog:&[CatalogInstrument],active:&[SymbolPlan],slots:&[Arc<ActiveAdaptiveSlot>],target:i64,stopped:&AtomicBool,
-        #[cfg(all(test, feature = "replay-test-support"))] mut replay:Option<&mut Option<live::WarmupLease>>,
+        #[cfg(all(test, feature = "replay-test-support"))] replay:bool,
     )->Result<(),WorkerError> {
+        #[cfg(all(test, feature = "replay-test-support"))]
+        if replay && stopped.load(Ordering::SeqCst) {
+            self.shutdown_warmup(pool).await?;
+            return Ok(());
+        }
         if let Some(owner)=self.warmup.as_ref().filter(|owner|owner.native.is_some()) {
             owner.supervisor.permit().check()?;
             if live::resistance::pending_lease_current(pool,&owner.lease).await.map_err(|error|shared_control("native_pending_fence",error))? {return Ok(());}
@@ -317,10 +322,10 @@ impl AdaptiveLiveRuntime {
             let index=admission::candidate_index(self.next_pending,offset,pending_count);
             let mut candidate=pending[index].claim_metadata();
             #[cfg(all(test, feature = "replay-test-support"))]
-            let directional = replay.as_deref_mut().filter(|_| matches!(candidate.profile.algorithm_id.as_str(), "triangles_bullish" | "triangles_bearish"));
+            let directional = replay && matches!(candidate.profile.algorithm_id.as_str(), "triangles_bullish" | "triangles_bearish");
             let claim = async {
                 #[cfg(all(test, feature = "replay-test-support"))]
-                if directional.is_some() {
+                if directional {
                     return live::claim_directional_fixture(pool,&candidate,&self.worker,target).await;
                 }
                 live::claim_pending_warmup_at(pool,&candidate,&self.worker,target).await
@@ -330,11 +335,6 @@ impl AdaptiveLiveRuntime {
             self.next_pending=(index+1)%pending_count;self.admission_wait_reported=false;
             if stopped.load(Ordering::SeqCst) {
                 live::release_pending_warmup(pool,&lease).await.map_err(|error|shared_control("unadopted_claim_release",error))?;return Ok(());
-            }
-            #[cfg(all(test, feature = "replay-test-support"))]
-            if let Some(output) = directional {
-                *output = Some(lease);
-                return Ok(());
             }
             if let admission::PendingCandidate::Native(native)=pending.swap_remove(index) {
                 drop(candidate);
@@ -351,6 +351,14 @@ impl AdaptiveLiveRuntime {
             // The claim, not the pre-claim pending DTO, owns the stable anchor.
             candidate.profile.live_initialization=Some(lease.initialization.clone());
             let started=Instant::now();
+            #[cfg(all(test, feature = "replay-test-support"))]
+            if directional {
+                let candidate_key=json!([lease.owner_id,lease.algorithm_id,lease.slot_id,lease.generation_id,lease.config_revision]).to_string();
+                self.warmup=Some(Warmup {pending:candidate,native:None,lease,supervisor,plans:vec![],candidate_key,
+                    cohort,barrier_attempts:0,waiting:BTreeMap::new(),retired:BTreeMap::new(),started,progress_reported_at:started});
+                if stopped.load(Ordering::SeqCst) {self.shutdown_warmup(pool).await?;}
+                return Ok(());
+            }
             let mut fields=live::warmup_diagnostic_fields(&lease);
             fields["study_id"]=candidate.profile.study_id.into();fields["stage"]="plan_build".into();
             fields["outcome"]="started".into();lifecycle::emit(Level::Info,"adaptive_warmup_started",fields);

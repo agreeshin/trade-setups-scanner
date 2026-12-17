@@ -1118,35 +1118,53 @@ async fn directional_mixed_rotor_pg() {
         // Continue from the ordinary rotor's cursor, now explicitly accepting directional grants.
         for (i,next) in [(2,3),(3,4),(4,0),(0,1),(1,2)] {
             let pending = live::pending_adaptive_slots(&pool,owner).await.unwrap();
-            let mut directional = None;
             runtime.refresh_warmup_inner(&pool,&pool,pending,None,&[],&[],&[],base+3600,
-                &AtomicBool::new(false),Some(&mut directional)).await.unwrap();
+                &AtomicBool::new(false),true).await.unwrap();
             assert_eq!(runtime.next_pending,next);
-            assert_eq!(directional.is_some(),matches!(i,0|2));
-            let lease = if let Some(lease) = &directional {
-                assert!(runtime.warmup.is_none());
+            let warmup = runtime.warmup.as_ref().unwrap();
+            let lease = warmup.lease.clone();
+            let permit = warmup.supervisor.permit().clone();
+            assert_eq!(warmup.native.is_some(),i==3);
+            let directional = warmup.native.is_none() && warmup.plans.is_empty();
+            assert_eq!(directional,matches!(i,0|2));
+            if directional {
+                let p = &warmup.pending.profile;
+                assert_eq!((&p.algorithm_id,p.slot_id,p.generation_id),(&lease.algorithm_id,lease.slot_id,lease.generation_id));
+                assert_eq!(p.params,roster[i].profile().params);
+                assert_eq!(p.live_initialization.as_ref(),Some(&lease.initialization));
                 assert_eq!(lease.initialization,live::LiveInitialization {version:1,anchor_close_unix:base+3600,
                     detector_from_open_unix:0,emit_from_close_unix:base+3660});
-                lease
-            } else {
-                let warmup = runtime.warmup.as_ref().unwrap();
-                assert_eq!(warmup.native.is_some(),i==3);
-                &warmup.lease
-            };
+            }
             assert_eq!((lease.algorithm_id.as_str(),lease.generation_id,lease.attempt),(order[i].algorithm_id,generations[i],1));
             let held = snapshot(&pool,generations[i]).await;
             assert_eq!(held["generation"],generations[i]);
             assert_eq!(held["attempt"],1);
             assert_eq!(held["owner"],runtime.worker);
             assert_eq!(held["token"],lease.token);
-            if let Some(lease) = directional {
+            if directional {
+                permit.confirmed_lease(&lease).unwrap();
+                let pending = live::pending_adaptive_slots(&pool,owner).await.unwrap();
+                runtime.refresh_warmup_inner(&pool,&pool,pending,None,&[],&[],&[],base+3660,
+                    &AtomicBool::new(false),true).await.unwrap();
+                let same = runtime.warmup.as_ref().unwrap();
+                assert!(same.supervisor.permit().fixture_same_owner(&permit));
+                assert_eq!(runtime.next_pending,next);
+                assert_eq!((same.lease.attempt,same.lease.token,same.lease.attempt_deadline_unix,&same.lease.initialization),
+                    (lease.attempt,lease.token,lease.attempt_deadline_unix,&lease.initialization));
+                assert_eq!(same.pending.profile.live_initialization.as_ref(),Some(&lease.initialization));
                 let peer = roster[2-i].claim_metadata();
                 assert!(live::claim_directional_fixture(&pool,&peer,"contender",base+3600).await.unwrap().is_none());
                 assert_eq!(snapshot(&pool,peer.profile.generation_id).await["attempt"],0);
-                assert!(live::release_pending_warmup(&pool,&lease).await.unwrap());
+                assert_eq!(snapshot(&pool,generations[i]).await,held);
+            }
+            if i==0 {
+                runtime.refresh_warmup_inner(&pool,&pool,vec![],None,&[],&[],&[],base+3660,
+                    &AtomicBool::new(true),true).await.unwrap();
             } else {
                 assert!(runtime.shutdown_warmup(&pool).await.unwrap());
             }
+            assert!(runtime.warmup.is_none());
+            assert!(permit.check().is_err());
             let released = snapshot(&pool,generations[i]).await;
             assert_eq!(released["attempt"],0);
             assert!(released["deadline"].is_null() && released["owner"].is_null() && released["generation"].is_null());
