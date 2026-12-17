@@ -1388,11 +1388,8 @@ async fn advance_triangle_pair(conn:&mut sqlx::PgConnection,profile:&ActiveAdapt
     mut pages:[TriangleAdvance<'_>;2]) -> Result<Result<(),i64>,DbError> {
     use sqlx::Connection;
     let mut remaining = 32 * 1024 * 1024usize;
-    let mut has_signal = false;
     for (old,(next,bytes,source),signal) in pages {
         if let Some(raw) = signal {
-            if has_signal { return Ok(Err(old.instrument_id)); }
-            has_signal = true;
             // Reserve both copies of raw and the bounded recommendation in setup and outbox.
             let size = serde_json::to_vec(raw).map_err(crate::json_error)?.len()
                 .saturating_add(32768).saturating_mul(2);
@@ -2304,15 +2301,16 @@ pub async fn triangle_pair_fixture(pool:&PgPool,database:&str,p:&ActiveAdaptiveS
     assert_ne!(first.0.cursor,second.0.cursor);
     assert_ne!(first.0.emit_from,second.0.emit_from);
     assert!(first.0.source.instrument<second.0.source.instrument);
-    assert!(second.2.is_none());
     let check = async |tx:&mut Transaction<'_,Postgres>,committed:bool| {
         assert_eq!(read_active_triangle(tx,p,peer.instrument_id).await?.as_ref(),Some(peer));
         let counts = sqlx::query_as::<_,(i64,i64)>("select
             (select count(*) from live_setups where adaptive_slot_id=$1),
             (select count(*) from adaptive_notification_outbox where slot_id=$1)")
             .bind(p.slot_id).fetch_one(&mut **tx).await?;
-        if let Some(raw) = first.2.filter(|_| committed) {
-            assert_eq!(counts,(1,1));
+        let mut expected = 0;
+        for (old,_,signal) in [first,second] {
+            let Some(raw) = signal.filter(|_| committed) else { continue };
+            expected+=1;
             assert!(sqlx::query_scalar::<_,bool>("select exists(select 1 from live_setups l
                 join adaptive_notification_outbox o on o.setup_id=l.id and o.slot_id=l.adaptive_slot_id
                 where l.adaptive_slot_id=$1 and l.adaptive_generation_id=$2 and o.generation_id=$2
@@ -2322,9 +2320,10 @@ pub async fn triangle_pair_fixture(pool:&PgPool,database:&str,p:&ActiveAdaptiveS
                 and o.payload->'instrument'=jsonb_build_object('exchange',l.exchange_code,'category',l.category,'symbol',l.symbol)
                 and o.payload->'recommendation'=l.recommendation)")
                 .bind(p.slot_id).bind(p.generation_id).bind(&p.algorithm_id).bind(&p.owner_id).bind(p.config_revision)
-                .bind(&first.0.source.venue).bind(&first.0.source.instrument).bind(json!(raw)).bind(raw.close_time_unix)
+                .bind(&old.source.venue).bind(&old.source.instrument).bind(json!(raw)).bind(raw.close_time_unix)
                 .fetch_one(&mut **tx).await?);
-        } else { assert_eq!(counts,(0,0)); }
+        }
+        assert_eq!(counts,(expected,expected));
         Ok::<_,DbError>(())
     };
     let mut tx = conn.begin().await?;
@@ -2332,7 +2331,7 @@ pub async fn triangle_pair_fixture(pool:&PgPool,database:&str,p:&ActiveAdaptiveS
     tx.commit().await?;
     stale.emit_from-=60;
     assert_eq!(advance_triangle_pair(&mut conn,p,[first,first]).await?,Err(first.0.instrument_id));
-    assert_eq!(advance_triangle_pair(&mut conn,p,[(&stale,second.1,None),first]).await?,Err(second.0.instrument_id));
+    assert_eq!(advance_triangle_pair(&mut conn,p,[(&stale,second.1,second.2),first]).await?,Err(second.0.instrument_id));
     let mut tx = conn.begin().await?;
     for (old,..) in [first,second] { assert_eq!(read_active_triangle(&mut tx,p,old.instrument_id).await?.as_ref(),Some(old)); }
     check(&mut tx,false).await?;
