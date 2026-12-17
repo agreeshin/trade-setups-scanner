@@ -471,6 +471,7 @@ async fn triangle_catalog_pg_manual_and_drafts() {
 #[tokio::test]
 #[ignore = "requires isolated Unix-socket TEST_DATABASE_URL and loopback HTTP"]
 async fn manual_registry_http_queue_and_history_roundtrip() {
+    use setups_detector::replay_test_support::SECOND_FIXTURE;
     let pool = isolated_pool("manual_registry_test").await;
     let config = OptimizationConfig { batch_size: 1, ..Default::default() };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -478,19 +479,35 @@ async fn manual_registry_http_queue_and_history_roundtrip() {
     let market = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let market_url = format!("http://{}", market.local_addr().unwrap());
     let from = request()["fromUnix"].as_i64().unwrap();
+    let nested_warmup_requested = Arc::new(AtomicBool::new(false));
+    let nested_market = nested_warmup_requested.clone();
     let market_app = Router::new()
         .route("/v1/instruments", axum::routing::get(|| async {
             Json(json!({"instruments":[{"id":42,"exchange":"fixture","category":"linear","symbol":"NATIVE","status":"active"}]}))
         }))
-        .route("/v1/candles", axum::routing::get(move |axum::extract::Query(query): axum::extract::Query<std::collections::HashMap<String, String>>| async move {
-            if query.get("fromUnix").and_then(|value| value.parse::<i64>().ok()) != Some(from - 3 * 60) {
+        .route("/v1/candles", axum::routing::get(move |axum::extract::Query(query): axum::extract::Query<std::collections::HashMap<String, String>>| {
+            let nested_market = nested_market.clone();
+            async move {
+            let requested_from = query.get("fromUnix").and_then(|value| value.parse::<i64>().ok());
+            if requested_from == Some(from - 5 * 60) {
+                nested_market.store(true, Ordering::SeqCst);
+                // Manual from_open is from-60; the maximum history is four
+                // bars, then SECOND_FIXTURE emits on the second evaluated bar.
+                let candles: Vec<_> = (-5..=1).map(|offset| json!({
+                    "instrumentId":42,"openTimeUnix":from + offset * 60,"open":"100","high":"100",
+                    "low":if offset == 1 {"90"} else {"100"},
+                    "close":if offset == 1 {"95"} else {"100"},"volume":"1","quoteTurnover":"100"
+                })).collect();
+                return (StatusCode::OK, Json(json!({"candles":candles,"nextCursorUnix":null})));
+            }
+            if requested_from != Some(from - 3 * 60) {
                 return (StatusCode::BAD_REQUEST, Json(json!({"error":"wrong module lookback"})));
             }
             let candles = [(from - 60, "100", "100"), (from, "90", "95")].map(|(time, low, close)| json!({
                 "instrumentId":42,"openTimeUnix":time,"open":"100","high":"100","low":low,"close":close,"volume":"1","quoteTurnover":"100"
             }));
             (StatusCode::OK, Json(json!({"candles":candles,"nextCursorUnix":null})))
-        }));
+        }}));
     let market_server = tokio::spawn(async move { axum::serve(market, market_app).await.unwrap(); });
     let runtime = start_optimization_runtime(pool.clone(), market_url, "fixture-key".into(), config.clone()).await.unwrap();
     let app = optimization_router(Arc::new(OptimizationState {
@@ -533,13 +550,91 @@ async fn manual_registry_http_queue_and_history_roundtrip() {
         assert_eq!(history["studies"][0]["id"], id);
         assert_eq!(history["studies"][0]["status"], "completed");
 
-        // Request a pause just as the first winning checkpoint commits. The
-        // next batch acknowledges it through the real worker and Stop scanner.
+        // Request pause at the first checkpoint; the worker may acknowledge it on the next batch.
         sqlx::raw_sql("create function pause_fixture_checkpoint() returns trigger language plpgsql as $$
             begin if new.checkpoint_sequence=1 then update optimization_studies set status='pausing'
             where id=new.study_id and status='running'; end if; return new; end $$;
             create trigger pause_fixture_checkpoint after update of checkpoint_sequence on manual_runtime_artifacts
             for each row execute function pause_fixture_checkpoint()").execute(&pool).await.unwrap();
+        let mut nested = spec.clone();
+        let mut params = (SECOND_FIXTURE.defaults)();
+        assert_eq!(params, json!({"history":{"minutes":3},"label":"second"}));
+        params["label"] = json!("manual-http-nested");
+        nested["algorithmId"] = json!(SECOND_FIXTURE.identity.algorithm_id);
+        nested["algorithmVersion"] = json!(SECOND_FIXTURE.identity.version);
+        nested["algorithmParams"] = params.clone();
+        nested["algorithmSearch"] = json!({"historyMinutes":[2,3,4]});
+        nested["maxTrials"] = json!(3);
+        let response = client.post(format!("{base}/v1/optimization-studies")).header("x-api-key", KEY)
+            .json(&nested).send().await.unwrap();
+        let status = response.status();
+        let queued: Value = response.json().await.unwrap();
+        assert_eq!(status, StatusCode::ACCEPTED, "{queued}");
+        assert_eq!(queued["status"], "queued");
+        let nested_id = queued["id"].as_i64().unwrap();
+        assert_ne!(nested_id, id);
+        let nested_detail = tokio::time::timeout(Duration::from_secs(5), async {
+            let mut resumed = false;
+            loop {
+                let detail: Value = client.get(format!("{base}/v1/optimization-studies/{nested_id}"))
+                    .header("x-api-key", KEY).send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+                match detail["status"].as_str() {
+                    Some("completed") if resumed => break detail,
+                    Some("paused") if !resumed => {
+                        assert!(matches!(detail["progress"]["evaluatedCandidates"].as_u64(), Some(1 | 2)), "{detail}");
+                        let play = client.post(format!("{base}/v1/optimization-studies/{nested_id}/play"))
+                            .header("x-api-key", KEY).json(&json!({"expectedControlRevision":detail["manualControl"]["revision"]}))
+                            .send().await.unwrap();
+                        assert_eq!(play.status(), StatusCode::ACCEPTED, "{detail}");
+                        resumed = true;
+                    }
+                    Some("queued" | "running" | "pausing") => tokio::time::sleep(Duration::from_millis(20)).await,
+                    _ => panic!("unexpected nested fixture outcome: {detail}"),
+                }
+            }
+        }).await.expect("runtime must complete the nested replay module through the numeric executor");
+        assert!(nested_warmup_requested.load(Ordering::SeqCst), "input must include maximum history 4 plus the from_open minute");
+        assert_eq!(nested_detail["id"], nested_id);
+        assert_eq!(nested_detail["spec"]["algorithmId"], SECOND_FIXTURE.identity.algorithm_id);
+        assert_eq!(nested_detail["spec"]["algorithmVersion"], SECOND_FIXTURE.identity.version);
+        assert_eq!(nested_detail["spec"]["algorithmParams"], params);
+        assert_eq!(nested_detail["spec"]["algorithmSearch"], nested["algorithmSearch"]);
+        assert_eq!(nested_detail["progress"]["evaluatedCandidates"], 3);
+        let best = &nested_detail["result"]["best"];
+        let winner = &best["params"];
+        let minutes = winner["history"]["minutes"].as_i64().unwrap();
+        assert!([2,3,4].contains(&minutes));
+        assert_eq!(winner, &json!({"history":{"minutes":minutes},"label":"manual-http-nested"}));
+        assert_eq!(best["score"], 1.0);
+        assert_eq!(best["matrix"][0]["closedCount"], 1);
+        assert_eq!(best["matrix"][0]["tpCount"], 1);
+        assert_eq!(best["matrix"][0]["slCount"], 0);
+        assert_eq!(best["support"]["warmupMinutes"], minutes);
+        let (mut detector, warmup) = SECOND_FIXTURE.detector(winner).unwrap();
+        assert_eq!(warmup, minutes as u64);
+        let signals: Vec<_> = (-(minutes+1)..=1).filter_map(|offset| {
+            let bar = setups_domain::DetectorBar { open_time_unix:from + offset * 60,
+                close:(if offset == 1 {"95"} else {"100"}).into(), quote_turnover:"100".into() };
+            detector(&bar).1
+        }).collect();
+        assert_eq!(signals, vec![json!({
+            "algorithmId":SECOND_FIXTURE.identity.algorithm_id,"algorithmVersion":SECOND_FIXTURE.identity.version,
+            "openTimeUnix":from,"closeTimeUnix":from+60,"closePrice":"100",
+            "params":winner,"label":"manual-http-nested"
+        })]);
+        assert_eq!(best["support"]["setupCount"], signals.len());
+        let reopened: Value = client.get(format!("{base}/v1/optimization-studies/{nested_id}"))
+            .header("x-api-key", KEY).send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+        assert_eq!(reopened["id"], nested_id);
+        assert_eq!(reopened["status"], "completed");
+        assert_eq!(reopened["result"], nested_detail["result"]);
+        let nested_history: Value = client.get(format!("{base}/v1/optimization-studies?algorithmId={}", SECOND_FIXTURE.identity.algorithm_id))
+            .header("x-api-key", KEY).send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+        assert_eq!(nested_history["total"], 1);
+        assert_eq!(nested_history["studies"][0]["id"], nested_id);
+        assert_eq!(nested_history["studies"][0]["status"], "completed");
+        assert_eq!(nested_history["studies"][0]["spec"]["algorithmParams"]["label"], "manual-http-nested");
+
         spec["maxTrials"] = json!(4);
         spec["analyticsSearch"] = json!({"clusterEnabled":[true],"clusterGapMinutes":[20,30,40]});
         let queued: Value = client.post(format!("{base}/v1/optimization-studies")).header("x-api-key", KEY)

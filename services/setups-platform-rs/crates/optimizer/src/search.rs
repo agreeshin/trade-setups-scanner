@@ -2655,6 +2655,48 @@ mod tests {
         (spec,input)
     }
 
+    #[cfg(feature = "replay-test-support")]
+    #[test]
+    fn manual_replay_matches_factory_on_effective_params_and_rejects_wrong_version() {
+        use crate::manual_replay::{ManualReplay, SecondFixture};
+        let module = SecondFixture::MODULE;
+        let replay = SecondFixture::REPLAY;
+        let (mut spec, input) = manual_fixture();
+        spec.algorithm_id = replay.identity.algorithm_id.into();
+        spec.algorithm_version = replay.identity.version.into();
+        let effective = json!({"history":{"minutes":5},"label":"saved-label"});
+        spec.algorithm_params = serde_json::from_value(effective.clone()).unwrap();
+        spec.algorithm_search = serde_json::from_value(json!({"historyMinutes":[2,9,4]})).unwrap();
+        assert_eq!(module.parameters.required_input_bounds(&spec).unwrap().max_warmup_minutes, 9);
+        spec.algorithm_search.get_mut("historyMinutes").unwrap().remove(1);
+        assert_eq!(module.parameters.required_input_bounds(&spec).unwrap().max_warmup_minutes, 5);
+        let stats = validate_input(&spec, &input, &StudyLimits::default(), &CancelToken::new()).unwrap().unwrap();
+        let prepared = (module.prepare_detector)(&spec, &spec.algorithm_params, &stats).unwrap();
+        assert_eq!(prepared.warmup_minutes, 5);
+        let mut manual = (prepared.create)().unwrap();
+        let (mut direct, _) = replay.detector(&effective).unwrap();
+        let mut events = 0;
+        for bar in input.instruments[0].detector_bars.iter().skip(1434).take(16) {
+            let (status, event) = manual(bar).unwrap();
+            let (expected, setup) = direct(bar);
+            assert_eq!(status, expected);
+            assert_eq!(event.is_some(), setup.is_some());
+            if let Some(setup) = setup {
+                events += 1;
+                let event = event.unwrap();
+                assert_eq!(setup["params"], effective);
+                assert_eq!(setup["label"], "saved-label");
+                assert_eq!(setup["openTimeUnix"], event.open_time_unix);
+                assert_eq!(setup["closeTimeUnix"], event.close_time_unix);
+                assert_eq!(setup["closePrice"], event.close_price);
+            }
+        }
+        assert_eq!(events, 1);
+        spec.algorithm_version = "unknown".into();
+        assert!(module.parameters.required_input_bounds(&spec).is_err());
+        assert!((module.prepare_detector)(&spec, &spec.algorithm_params, &stats).is_err());
+    }
+
     #[test]
     fn manual_pointer_search_preserves_static_fields_and_rejects_ambiguous_domains() {
         let module = ManualParameterContract {

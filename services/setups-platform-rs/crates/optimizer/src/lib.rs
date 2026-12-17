@@ -9,6 +9,7 @@ mod frequency;
 mod input_codec;
 pub use input_codec::triangles as triangle_input_codec;
 mod search;
+pub mod manual_replay;
 mod types;
 mod validation;
 pub mod resistance_evaluation;

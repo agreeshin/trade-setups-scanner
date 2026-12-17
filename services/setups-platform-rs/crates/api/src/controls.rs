@@ -97,6 +97,8 @@ const ALGORITHMS: &[AlgorithmRegistration] = &[
 
 fn algorithm_registration(id: &str) -> Option<&'static AlgorithmRegistration> {
     #[cfg(test)]
+    use setups_optimizer::manual_replay::{ManualReplay, SecondFixture};
+    #[cfg(test)]
     static FIXTURES: &[AlgorithmRegistration] = &[AlgorithmRegistration {
         identity: AlgorithmIdentity { algorithm_id: "manual-dispatch-fixture", version: SPIKE_ALGORITHM_VERSION },
         name: "Manual dispatch fixture",
@@ -144,6 +146,17 @@ fn algorithm_registration(id: &str) -> Option<&'static AlgorithmRegistration> {
                 })
             },
         }),
+        manual_executor: crate::optimization::manual_runtime::numeric,
+    }, AlgorithmRegistration {
+        identity: SecondFixture::REPLAY.identity,
+        name: "Manual replay fixture",
+        study_directions: BOTH_STUDY_DIRECTIONS,
+        description: "Exercises the shared replay detector in manual search",
+        replay: None,
+        continuous: None,
+        actual_refresh: false,
+        manual_study: ManualStudyFormat::Numeric,
+        numeric_module: Some(SecondFixture::MODULE),
         manual_executor: crate::optimization::manual_runtime::numeric,
     }];
     #[cfg(not(test))]

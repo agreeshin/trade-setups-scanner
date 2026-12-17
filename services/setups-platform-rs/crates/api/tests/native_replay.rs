@@ -391,7 +391,18 @@ async fn module_declaration_drives_http_preflight_queue_and_cache() {
         assert_eq!(terminal(&pool, hit).await, "done");
         let cached: (bool, Value) = sqlx::query_as("select cache_hit,setups from replay_runs where id=$1")
             .bind(hit as i32).fetch_one(&pool).await.unwrap();
-        assert_eq!(cached, (true, setups));
+        assert_eq!(cached, (true, setups.clone()));
+        // History remains readable even when the module is closed to new runs.
+        for run_id in [id, hit] {
+            let (status, page) = request(&default_app, "GET", &format!("/v1/replay-runs/{run_id}"), Value::Null).await;
+            assert_eq!(status, StatusCode::OK, "{page}");
+            assert_eq!(page["run"]["id"], run_id);
+            assert_eq!(page["run"]["params"], setups[0]["params"]);
+            assert_eq!(page["total"], 1);
+            for field in ["algorithmId", "algorithmVersion", "params", "openTimeUnix", "closeTimeUnix", "closePrice"] {
+                assert_eq!(page["setups"][0][field], setups[0][field], "{field}");
+            }
+        }
         assert_eq!(market.calls.load(Ordering::SeqCst), calls);
         }
     }).catch_unwind().await;

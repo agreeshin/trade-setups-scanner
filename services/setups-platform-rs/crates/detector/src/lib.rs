@@ -3,9 +3,8 @@ pub mod resistance;
 pub mod shared;
 pub mod triangles;
 
-#[cfg(feature = "replay-test-support")]
-pub mod replay_test_support {
-    use serde_json::{Value, json};
+pub mod replay {
+    use serde_json::Value;
     use setups_domain::{DetectorBar, PushStatus, parameter_metadata::AlgorithmIdentity};
 
     pub type ModuleReplayDetector = Box<dyn FnMut(&DetectorBar) -> (PushStatus, Option<Value>) + Send>;
@@ -14,12 +13,12 @@ pub mod replay_test_support {
         pub identity: AlgorithmIdentity,
         pub defaults: fn() -> Value,
         pub warmup_minutes: fn(&Value) -> Result<i64, &'static str>,
-        factory: fn(AlgorithmIdentity, &Value, u64) -> ModuleReplayDetector,
+        pub factory: fn(AlgorithmIdentity, &Value, u64) -> ModuleReplayDetector,
     }
 
     impl ReplayModule {
         pub fn prepare<'a>(&'a self, params: &'a Value) -> Result<(impl Fn() -> ModuleReplayDetector + use<'a>, u64), &'static str> {
-            let warmup = (self.warmup_minutes)(params)? as u64;
+            let warmup = u64::try_from((self.warmup_minutes)(params)?).map_err(|_| "invalid replay warmup")?;
             Ok((move || (self.factory)(self.identity, params, warmup), warmup))
         }
 
@@ -28,6 +27,14 @@ pub mod replay_test_support {
             Ok((factory(), warmup))
         }
     }
+
+}
+
+#[cfg(feature = "replay-test-support")]
+pub mod replay_test_support {
+    pub use super::replay::{ModuleReplayDetector, ReplayModule};
+    use serde_json::{Value, json};
+    use setups_domain::{PushStatus, parameter_metadata::AlgorithmIdentity};
 
     pub static FIXTURE: ReplayModule = ReplayModule {
         identity: AlgorithmIdentity { algorithm_id: "replay-reservation-fixture", version: "1" },
