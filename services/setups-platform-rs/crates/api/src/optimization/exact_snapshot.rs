@@ -2739,8 +2739,15 @@ mod evaluation_tests {
             notify:runtime.notify.clone(),available:runtime.available.clone(),
         }));
         if browser {
+            assert!(setups_domain::parameter_metadata::directional_adaptive_enabled());
+            assert!(!setups_domain::parameter_metadata::directional_fixed_enabled());
             app=app.merge(crate::controls::controls_router(Arc::new(crate::controls::ControlsState {
-                pool:pool.clone(), auth, market_url:market_url.clone(), market_key:"fixture".into(),
+                pool:pool.clone(), auth:auth.clone(), market_url:market_url.clone(), market_key:"fixture".into(),
+            }))).merge(crate::continuous::continuous_router(Arc::new(crate::continuous::ContinuousState {
+                pool:pool.clone(), auth:auth.clone(), config:Default::default(), notify:Arc::new(tokio::sync::Notify::new()),
+                available:Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            }))).merge(crate::study_actual::study_actual_router(Arc::new(crate::replay::ReplayState {
+                pool:pool.clone(), auth, market_url:market_url.clone(), market_key:"fixture".into(), limits:Default::default(),
             })));
         } else {
             let actual=|minutes,at| crate::study_actual::study_actual_router(Arc::new(crate::replay::ReplayState {
@@ -2754,7 +2761,7 @@ mod evaluation_tests {
         let deadline=if browser { Duration::from_secs(120) } else { Duration::from_secs(30) };
         let outcome=std::panic::AssertUnwindSafe(timeout(deadline,async {
             assert!(setups_db::optimization::runtime_owned(&pool).await.unwrap());
-            let id = if browser {
+            let ids = if browser {
                 let mut child = tokio::process::Command::new("node")
                     .current_dir(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../apps/web"))
                     .args(["test/triangle-browser.mjs", &base])
@@ -2768,14 +2775,33 @@ mod evaluation_tests {
                     }
                 };
                 assert!(status.success(), "triangle-browser.mjs: {status}");
-                let id = sqlx::query_scalar::<_,i64>("select id from optimization_studies").fetch_one(&pool).await.unwrap();
-                let study = setups_db::optimization::get(&pool,id).await.unwrap().unwrap();
-                assert_eq!(study.spec["algorithmId"], "triangles");
-                assert_eq!(study.status, "completed", "{:?}", study.error);
-                let result = study.result.unwrap();
-                assert!(result["best"].is_object());
-                assert_eq!(result["progress"]["evaluatedCandidates"], 2);
-                id
+                let ids=sqlx::query_scalar::<_,i64>("select id from optimization_studies order by id").fetch_all(&pool).await.unwrap();
+                assert_eq!(ids.len(),2);
+                let mut studies=Vec::new();
+                for &study_id in &ids {
+                    studies.push(setups_db::optimization::get(&pool,study_id).await.unwrap().unwrap());
+                }
+                let mut results=Vec::new();
+                for (algorithm,side,symbol,own,foreign) in [
+                    ("triangles_bullish","long","ABC","bullishAscending","bearishAscending"),
+                    ("triangles_bearish","short","DEF","bearishAscending","bullishAscending"),
+                ] {
+                    let index=studies.iter().position(|study|study.spec["algorithmId"]==algorithm)
+                        .expect("directional browser study");
+                    let study=studies.remove(index);
+                    assert_eq!(study.status,"completed","{algorithm}: {:?}",study.error);
+                    assert_eq!(study.spec["algorithmId"],algorithm);
+                    assert_eq!(study.spec["direction"],side);
+                    assert_eq!(study.spec["instruments"],json!([{"exchange":"bybit","category":"linear","symbol":symbol}]));
+                    let result=study.result.unwrap();
+                    assert!(result["best"].is_object(),"{algorithm}: {result}");
+                    assert_eq!(result["progress"]["evaluatedCandidates"],2);
+                    assert!(result["best"]["params"][own].is_boolean());
+                    assert!(result["best"]["params"].get(foreign).is_none());
+                    results.push(result["best"].clone());
+                }
+                assert_ne!(results[0],results[1]);
+                ids
             } else {
             let mut body=json!(fixture().1);
             body["maxTrials"]=json!(2);
@@ -2835,11 +2861,14 @@ mod evaluation_tests {
                     _=>panic!("unexpected status: {}, {}",detail["status"],detail["error"]),
                 }
             }
-            id
+            vec![id]
             };
-            assert!(setups_db::study_display::original_observed(&pool,"admin",id,None,"UTC").await.unwrap().is_some());
-            assert_eq!(sqlx::query_scalar::<_,i64>("select count(*) from optimization_studies").fetch_one(&pool).await.unwrap(),1);
+            for &id in &ids {
+                assert!(setups_db::study_display::original_observed(&pool,"admin",id,None,"UTC").await.unwrap().is_some());
+            }
+            assert_eq!(sqlx::query_scalar::<_,i64>("select count(*) from optimization_studies").fetch_one(&pool).await.unwrap(),ids.len() as i64);
             if !browser {
+                let id=ids[0];
                 use sha2::{Digest, Sha256};
                 let legacy_hash:String=sqlx::query_scalar("select png_sha256 from study_current_presentations where study_id=$1 and owner_id='admin'")
                     .bind(id).fetch_one(&pool).await.unwrap();
@@ -5425,7 +5454,7 @@ mod evaluation_tests {
             .route("/ready",get(||async {"ok"}))
             .route("/v1/instruments",get(move ||async move {
                 let mut data = catalog();
-                if bybit { data.instruments[0].exchange = "bybit".into(); }
+                if bybit { for instrument in &mut data.instruments {instrument.exchange="bybit".into();} }
                 Json(data)
             }))
             .route("/v1/candles/tail-batch",post(move |Json(body):Json<Value>|async move {
