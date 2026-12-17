@@ -1223,14 +1223,21 @@ async fn supervised_first_page<const B: bool>(pool:&PgPool, warmup:&Warmup,
 #[tokio::test]
 #[ignore = "requires isolated TEST_DATABASE_URL ending _test with CREATEDB"]
 async fn directional_mixed_rotor_pg() {
-    directional_rotor(false).await;
+    directional_rotor(RotorCase::Claims).await;
+}
+
+#[cfg(feature = "replay-test-support")]
+#[tokio::test]
+#[ignore = "requires isolated TEST_DATABASE_URL ending _test with CREATEDB"]
+async fn directional_mixed_rotor_pages_pg() {
+    directional_rotor(RotorCase::MixedPages).await;
 }
 
 #[cfg(feature = "replay-test-support")]
 #[tokio::test]
 #[ignore = "requires isolated TEST_DATABASE_URL ending _test with CREATEDB"]
 async fn directional_worker_warmup_pg() {
-    directional_rotor(true).await;
+    directional_rotor(RotorCase::Directional).await;
 }
 
 #[cfg(feature = "replay-test-support")]
@@ -1400,7 +1407,11 @@ async fn directional_partial_scope_pg() {
 }
 
 #[cfg(feature = "replay-test-support")]
-async fn directional_rotor(worker_only:bool) {
+enum RotorCase { Claims, Directional, MixedPages }
+
+#[cfg(feature = "replay-test-support")]
+async fn directional_rotor(case: RotorCase) {
+    let worker_only = matches!(case, RotorCase::Directional);
     use futures::FutureExt;
     use setups_domain::{parameter_metadata::*, triangles::DirectionalTrianglesParams};
     use sqlx::Connection;
@@ -1465,6 +1476,10 @@ async fn directional_rotor(worker_only:bool) {
         }
         if worker_only {
             worker_warmup(&mut runtime,&pool,&generations,base).await;
+            return;
+        }
+        if matches!(case, RotorCase::MixedPages) {
+            mixed_pages(&mut runtime, &pool, &generations, base + 3600).await;
             return;
         }
         let roster = pending_candidates(live::pending_adaptive_slots(&pool,owner).await.unwrap(),
@@ -1581,6 +1596,111 @@ async fn directional_rotor(worker_only:bool) {
     sqlx::query(&format!("drop database {name} with (force)")).execute(&mut admin).await.unwrap();
     admin.close().await.unwrap();
     if let Err(panic) = result { std::panic::resume_unwind(panic); }
+}
+
+#[cfg(feature = "replay-test-support")]
+async fn mixed_pages(runtime: &mut AdaptiveLiveRuntime, pool: &PgPool, generations: &[i64], target: i64) {
+    use axum::{Json, Router, extract::Query, routing::{get, post}};
+    let start = move |id| target - if id == 42 { 2004 * 60 } else { 20_000 * 60 };
+    let (reads, observed) = tokio::sync::watch::channel((0usize, 0i64, 0i64, 0i64));
+    let app = Router::new()
+        .route("/v1/instruments", get(|| async { Json(json!({"instruments":[
+            {"id":42,"exchange":"test","category":"linear","symbol":"ABC","status":"active"},
+            {"id":1,"exchange":"bybit","category":"linear","symbol":"TEST","status":"active"},
+            {"id":2,"exchange":"bybit","category":"linear","symbol":"OTHER","status":"active"}]})) }))
+        .route("/v1/candles/tail-batch", post(move |Json(body): Json<Value>| async move {
+            let id = body["instrumentIds"][0].as_i64().unwrap();
+            Json(json!({"checkedAt":"fixture","instruments":[{"instrumentId":id,"status":"known",
+                "earliestStoredOpenTimeUnix":start(id),"latestStoredOpenTimeUnix":target-60,"candles":[],
+                "missingRanges":[{"fromUnix":body["fromUnix"],"toUnix":body["toUnix"]}],
+                "readGuard":{"status":"valid","token":{"epoch":"fixture","revision":"1"}}}]}))
+        }))
+        .route("/v1/candles", get(move |Query(q): Query<std::collections::HashMap<String,i64>>| {
+            let id = q["instrumentId"];
+            let from = q["fromUnix"].max(start(id));
+            let end = q["toUnix"].min(from + q["limit"].min(1000) * 60);
+            reads.send_modify(|state| *state = (state.0 + 1, id, from, end));
+            async move {
+                assert!(from < end && end <= target && end - from <= 5000 * 60);
+                let candles: Vec<_> = (from..end).step_by(60).map(|t| json!({"instrumentId":q["instrumentId"],
+                    "source":"fixture","openTimeUnix":t,"open":"100","high":"102","low":"98","close":"100",
+                    "volume":"1","quoteTurnover":"1"})).collect();
+                Json(json!({"candles":candles,"nextCursorUnix":(end < q["toUnix"]).then_some(end-60)}))
+            }
+        }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let market = MarketDataClient::new(format!("http://{}", listener.local_addr().unwrap()), "fixture");
+    runtime.state.limits.warmup_pages_per_turn = 1;
+    runtime.directional_warmup = true;
+    let run = async {
+        assert_eq!(generations.len(), 5);
+        // Round one exercises cancellation. In round two both triangles exhaust their own prefix.
+        let mut native_cursors = BTreeMap::new();
+        for round in 1..=2 {
+            for (index, &generation) in generations.iter().enumerate() {
+                let mut token = None;
+                let mut previous = start(42);
+                for tick in 1..=if index == 3 { 4 } else { 2 } {
+                    let before = observed.borrow().0;
+                    runtime.tick_at(pool, &market, &AtomicBool::new(false), target).await.unwrap();
+                    let owner = runtime.warmup.as_ref().unwrap();
+                    assert_eq!(owner.lease.generation_id, generation);
+                    assert_eq!(runtime.next_pending, (index + 1) % generations.len());
+                    assert_eq!(*token.get_or_insert(owner.lease.token), owner.lease.token);
+                    let (count, id, from, end) = *observed.borrow();
+                    let cursor = if let Some(native) = &owner.native {
+                        let fields = native.fields();
+                        assert_eq!(fields["confirmed_progress_pages"], tick);
+                        let key = match id { 1 => "bybit/linear/TEST", 2 => "bybit/linear/OTHER", _ => unreachable!() };
+                        previous = *native_cursors.entry(id).or_insert(start(id));
+                        let next = live::resistance::load_progress(pool, generation, key).await.unwrap().unwrap().head.next_open_unix;
+                        native_cursors.insert(id, next);
+                        next
+                    } else if let Some(progress) = &owner.directional {
+                        progress.head.as_ref().unwrap().cursor
+                    } else {
+                        runtime.candidate_cursor(&owner.plans[0]).unwrap()
+                    };
+                    eprintln!("mixed round={round} id={} instrument={id} tick={tick} reads={} from={from} end={end} cursor={cursor}", owner.lease.algorithm_id, count-before);
+                    assert_eq!(count-before, 1);
+                    assert_eq!((from, cursor), (previous, end));
+                    assert!(cursor > previous);
+                    previous = cursor;
+                    let held = snapshot(pool, generation).await;
+                    assert_eq!(held["generation"], generation);
+                    assert_eq!(held["owner"], runtime.worker);
+                }
+                let permit = runtime.warmup.as_ref().unwrap().supervisor.permit().clone();
+                if round == 2 && matches!(index, 0 | 2) {
+                    let before = observed.borrow().0;
+                    runtime.tick_at(pool, &market, &AtomicBool::new(false), target).await.unwrap();
+                    assert_eq!(*observed.borrow(), (before + 1, 42, previous, target));
+                    let cursor: i64 = sqlx::query_scalar("select c.cursor_at from triangle_pending_checkpoints c
+                        join continuous_slots s on s.pending_generation_id=c.generation_id where c.instrument_id=42 and c.generation_id=$1
+                        and s.pending_status='ready' and s.readiness_frontier=c.cursor_at and s.active_generation_id is null")
+                        .bind(generation).fetch_one(pool).await.unwrap();
+                    assert!(cursor > previous);
+                    assert_eq!(cursor, target);
+                    eprintln!("mixed ready generation={generation} cursor={cursor} natural release");
+                } else {
+                    assert!(runtime.shutdown_warmup(pool).await.unwrap());
+                }
+                assert!(runtime.warmup.is_none() && permit.check().is_err());
+                assert_eq!((runtime.retained_history_epochs(),runtime.retained_profile_bytes()), (0,0));
+                let released = snapshot(pool, generation).await;
+                assert!(released["owner"].is_null() && released["generation"].is_null() && released["deadline"].is_null());
+                assert_eq!(released["attempt"], 0);
+            }
+        }
+        assert_eq!(native_cursors.len(), 2);
+        assert_eq!(observed.borrow().0, 26);
+        assert_eq!(sqlx::query_as::<_,(i64,i64)>("select (select count(*) from live_setups),(select count(*) from adaptive_notification_outbox)")
+            .fetch_one(pool).await.unwrap(), (0,0));
+    };
+    tokio::select! {
+        () = run => (),
+        result = async { axum::serve(listener, app).await } => panic!("loopback stopped: {result:?}"),
+    }
 }
 
 #[cfg(feature = "replay-test-support")]
