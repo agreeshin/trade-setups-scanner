@@ -138,8 +138,13 @@ pub fn registered(id: &str) -> bool {
     numeric_parameters(id).is_some()
 }
 
-fn research_algorithm(id: &str) -> bool {
+fn research_algorithm_with(id: &str, directional_adaptive: bool) -> bool {
     crate::controls::continuous_adapter(id).is_some()
+        || directional_adaptive && crate::optimization::triangle_direction(id).is_some()
+}
+
+fn research_algorithm(id: &str) -> bool {
+    research_algorithm_with(id, setups_domain::parameter_metadata::directional_adaptive_enabled())
 }
 
 fn research_control_algorithm(id: &str) -> bool {
@@ -805,7 +810,9 @@ pub(crate) mod tests {
                 invalid.study[field] = value;
                 assert!(normalize(invalid).is_err(), "{id} {field}");
             }
-            assert!(!super::registered(id) && !super::research_algorithm(id));
+            assert!(!super::registered(id));
+            assert!(!super::research_algorithm_with(id,false));
+            assert!(super::research_algorithm_with(id,true));
             assert_eq!(super::normalize_config_with_runtime(config.clone(), id, &runtime).unwrap(), normalized);
             for command in ["start", "pause", "stop", "recovery/retry"] {
                 let request = axum::http::Request::post(format!("/v1/continuous-studies/{id}/{command}"))
@@ -857,10 +864,23 @@ pub(crate) mod tests {
                 assert_eq!(result["desiredRunning"], false);
                 assert_eq!(result["algorithmId"], id);
                 assert_eq!(call(&app,"POST",&format!("{path}/pause"),&Value::Null,409).await["error"],"research_pause_not_running");
-                assert_eq!(call(&app,"PUT",&format!("/v1/adaptive-live/{id}/permission"),&json!({"enabled":true}),400).await["error"],"invalid_algorithm_id");
                 let profiles = call(&app,"GET",&format!("/v1/adaptive-profiles?algorithmId={id}"),&Value::Null,200).await;
                 assert_eq!(profiles["profiles"],json!([]));
-                call(&app,"GET",&format!("/v1/adaptive-live/{id}/permission"),&Value::Null,400).await;
+                let permission=format!("/v1/adaptive-live/{id}/permission");
+                if setups_domain::parameter_metadata::directional_adaptive_enabled() {
+                    assert_eq!(call(&app,"GET",&permission,&Value::Null,200).await,
+                        json!({"algorithmId":id,"enabled":false}));
+                    assert_eq!(call(&app,"PUT",&permission,&json!({"enabled":true}),200).await,
+                        json!({"algorithmId":id,"enabled":true}));
+                    assert_eq!(call(&app,"GET",&permission,&Value::Null,200).await["enabled"],true);
+                    assert!(sqlx::query_scalar::<_,bool>("select enabled from adaptive_live_permissions where owner_id='admin' and algorithm_id=$1")
+                        .bind(id).fetch_one(&pool).await.unwrap());
+                    assert_eq!(call(&app,"PUT",&permission,&json!({"enabled":false}),200).await["enabled"],false);
+                    assert_eq!(call(&app,"GET",&permission,&Value::Null,200).await["enabled"],false);
+                } else {
+                    assert_eq!(call(&app,"PUT",&permission,&json!({"enabled":true}),400).await["error"],"invalid_algorithm_id");
+                    assert_eq!(call(&app,"GET",&permission,&Value::Null,400).await["error"],"invalid_algorithm_id");
+                }
                 saved.push((path,result));
             }
             for (index,(path, result)) in saved.iter().enumerate() {

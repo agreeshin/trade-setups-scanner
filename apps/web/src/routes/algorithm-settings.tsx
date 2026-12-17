@@ -36,7 +36,8 @@ function AlgorithmHeading({ algorithm }: { algorithm: Algorithm }) {
 
 type SavedAlgorithm = Partial<Pick<Algorithm, "enabled" | "externalName">> & { adaptiveEnabled?: boolean };
 function AlgorithmForm({ algorithm, optimization, onSaved, onActivity, continuousRevision, cleanupRevision, selected, onCleanup, refreshStates }: { algorithm: Algorithm; optimization: OptimizationController; onSaved: (id: string, patch: SavedAlgorithm) => void; onActivity: (id: string, active: boolean) => void; continuousRevision: number; cleanupRevision: number; selected: boolean; onCleanup: () => void; refreshStates: () => void }) {
-  const fixedOnly = algorithm.manualOnly === true;
+  const fixedOnly = !supportsAdaptive(algorithm);
+  const fixed = supportsFixed(algorithm);
   const [liveMode, setLiveMode] = useState(fixedOnly ? "constant" : "flexible");
   const adaptiveActive = !fixedOnly && selected && liveMode === "flexible";
   const continuous = useContinuousStudy(algorithm.id, continuousRevision, adaptiveActive);
@@ -75,6 +76,7 @@ function AlgorithmForm({ algorithm, optimization, onSaved, onActivity, continuou
   };
   async function save(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    if (!fixed || liveMode !== "constant") return;
     setError(null);
     setSaved(false);
     let values = baseline;
@@ -90,7 +92,7 @@ function AlgorithmForm({ algorithm, optimization, onSaved, onActivity, continuou
     finally { setBusy(false); }
   }
   async function saveName() {
-    if (nameRequest.current) return;
+    if (!fixed || nameRequest.current) return;
     const name = externalName.trim();
     setNameError(null); setNameSaved(false);
     if ([...name].length < 1 || [...name].length > 120 || /\p{Cc}/u.test(name)) { setNameError("Название: от 1 до 120 символов, без управляющих символов."); return; }
@@ -106,14 +108,16 @@ function AlgorithmForm({ algorithm, optimization, onSaved, onActivity, continuou
   }
   const liveTabs = [
     { id: "flexible", label: fixedOnly ? "Ручные исследования" : "Live-сканирование с гибкими параметрами", enabled: adaptiveSaved === true },
-    { id: "constant", label: "Live-сканирование с постоянными параметрами", enabled: algorithm.enabled },
+    ...(fixed ? [{ id: "constant", label: "Live-сканирование с постоянными параметрами", enabled: algorithm.enabled }] : []),
   ];
   return <><form onSubmit={(event) => { void save(event); }} className="grid min-w-0 gap-4">
     <AlgorithmHeading algorithm={algorithm} />
+    {fixed && <>
     <Field label="Внешнее название алгоритма" hint="До 120 символов. Сохраняется при потере фокуса. Отдельная пользовательская подпись; служебное имя, ID, версия и старые сетапы не меняются.">{(control) => <Input {...control} maxLength={240} disabled={nameBusy} value={externalName} onChange={(event) => { setExternalName(event.target.value); setNameSaved(false); setNameError(null); }} onBlur={() => { void saveName(); }} onKeyDown={(event) => { if (event.key === "Enter") { event.preventDefault(); event.stopPropagation(); event.currentTarget.blur(); } }} />}</Field>
     {nameBusy && <p role="status" className="text-sm">Сохранение названия…</p>}
     {nameError && <Alert variant="destructive" role="alert">{nameError}</Alert>}
     {nameSaved && <p role="status" className="text-sm">Название алгоритма сохранено.</p>}
+    </>}
     <Tabs value={liveMode} onValueChange={setLiveMode} className="grid min-w-0 gap-4">
     <TabsList aria-label={`Режим live · ${displayName}`} className="h-auto w-full min-w-0 justify-start gap-0 rounded-none border-0 border-b bg-transparent p-0 sm:w-fit sm:justify-center-safe sm:justify-self-center">
       {liveTabs.map((tab) => <TabsTrigger key={tab.id} value={tab.id} aria-label={tab.label}
@@ -122,7 +126,7 @@ function AlgorithmForm({ algorithm, optimization, onSaved, onActivity, continuou
         {tab.label}{tab.enabled && <><StatusDot active data-slot="tabs-status-dot" /><span id={`${optimizerTriggerId}-status-${tab.id}`} className="sr-only">Live-сканирование включено</span></>}
       </TabsTrigger>)}
     </TabsList>
-    <TabsContent value="constant" forceMount hidden={liveMode !== "constant"} className="mt-0 min-w-0">
+    {fixed && <TabsContent value="constant" forceMount hidden={liveMode !== "constant"} className="mt-0 min-w-0">
     <section className="grid min-w-0 gap-4">
     <div className="flex items-center justify-center gap-2 text-center"><h4 className="font-semibold">Live-сканирование с постоянными параметрами</h4>
     <InfoNote>{triangles ? "Выберите направления, формы и условия отбора фигур. " : algorithm.id === "resistance_short" ? "Сопротивления и медвежья дивергенция рассчитываются сервером. Направление алгоритма фиксировано: SHORT. " : "Порог цены задаётся в процентах — рост или падение, зависит от алгоритма; окно в минутах. Множитель объёма 3 означает 3× (300% базового объёма). "}Изменения общие для live и новых исторических запусков; завершённые запуски сохраняют свой снимок параметров.</InfoNote></div>
@@ -139,7 +143,7 @@ function AlgorithmForm({ algorithm, optimization, onSaved, onActivity, continuou
     {error && <Alert variant="destructive" role="alert">{error}</Alert>}
     {saved && <Alert variant="success" role="status">Настройки алгоритма сохранены.</Alert>}
     <div><Button disabled={busy} type="submit">{busy ? "Сохранение…" : "Сохранить алгоритм"}</Button></div>
-    </section></TabsContent>
+    </section></TabsContent>}
     <TabsContent value="flexible" forceMount hidden={liveMode !== "flexible"} className="mt-0 grid min-w-0 gap-4">
     {!fixedOnly && <><section aria-labelledby={`${optimizerTriggerId}-flexible`} className="grid min-w-0 gap-3">
       <div className="flex items-center justify-center gap-2 text-center"><h4 id={`${optimizerTriggerId}-flexible`} className="min-w-0 font-semibold">Live-сканирование с гибкими параметрами</h4>
@@ -188,7 +192,7 @@ function useResearchPanel(algorithm: Algorithm, optimization: OptimizationContro
   const history = <section aria-labelledby={`${optimizerTriggerId}-optimizations`} className="grid min-w-0 gap-4">
     <h4 id={`${optimizerTriggerId}-optimizations`} className="text-center font-semibold">Список проведённых исследований</h4>
     {optimization.error && <Alert variant="destructive" role="alert">{optimization.error}<Button type="button" variant="outline" onClick={optimization.refresh}>Обновить статус оптимизации</Button></Alert>}
-    <OptimizationHistory id={historyRegionId} algorithmId={algorithm.id} algorithmName={displayName} manualOnly={algorithm.manualOnly === true} controller={optimization} active={active && selectedHistory?.open !== true && selectedDeleteTarget === null} onSelect={selectHistory} onDelete={requestDelete} actions={<div className="flex flex-wrap gap-2">
+    <OptimizationHistory id={historyRegionId} algorithmId={algorithm.id} algorithmName={displayName} actualRefreshSupported={!algorithm.manualOnly && algorithm.actualRefreshSupported !== false} controller={optimization} active={active && selectedHistory?.open !== true && selectedDeleteTarget === null} onSelect={selectHistory} onDelete={requestDelete} actions={<div className="flex flex-wrap gap-2">
       <Button id={optimizerTriggerId} type="button" variant="outline" aria-label={`Запустить новое исследование ${displayName}`} onClick={() => { setHistorySelection((previous) => previous ? { ...previous, open: false } : null); setOptimizationIntent((value) => value + 1); setOptimizationOpen(true); }}>Запустить новое исследование</Button>
     </div>} />
     </section>;
@@ -212,8 +216,16 @@ function catalogOnly(algorithm: Algorithm) {
   return algorithm.manualOnly === true && algorithm.manualSupported === false;
 }
 
+function supportsAdaptive(algorithm: Algorithm) {
+  return !algorithm.manualOnly && (algorithm.liveSupport?.adaptive ?? true);
+}
+
+function supportsFixed(algorithm: Algorithm) {
+  return algorithm.liveSupport?.fixed ?? !algorithm.manualOnly;
+}
+
 function researchOnly(algorithm: Algorithm) {
-  return algorithm.manualOnly && !algorithm.liveSupport?.fixed;
+  return !supportsAdaptive(algorithm) && !supportsFixed(algorithm);
 }
 
 function AlgorithmForms({ algorithms }: { algorithms: Algorithm[] }) {
@@ -231,7 +243,7 @@ function AlgorithmForms({ algorithms }: { algorithms: Algorithm[] }) {
   const displayAlgorithms = useMemo(() => algorithms.map((algorithm) => researchOnly(algorithm) ? algorithm : ({ ...algorithm, enabled: saved[algorithm.id]?.enabled ?? algorithm.enabled, externalName: saved[algorithm.id]?.externalName ?? algorithmDisplayName(algorithm) })), [algorithms, saved]);
   const refreshStates = () => { optimization.refresh(); setContinuousRevision((value) => value + 1); };
   const items = algorithms.map((algorithm) => ({ id: algorithm.id, label: saved[algorithm.id]?.externalName ?? algorithmDisplayName(algorithm),
-    ...(!researchOnly(algorithm) && hasEnabledLiveMode({ enabled: saved[algorithm.id]?.enabled ?? algorithm.enabled, adaptiveEnabled: saved[algorithm.id]?.adaptiveEnabled ?? false }) ? { status: "Live-сканирование включено" } : {}),
+    ...(!researchOnly(algorithm) && hasEnabledLiveMode({ enabled: supportsFixed(algorithm) && (saved[algorithm.id]?.enabled ?? algorithm.enabled), adaptiveEnabled: saved[algorithm.id]?.adaptiveEnabled ?? false }) ? { status: "Live-сканирование включено" } : {}),
   }));
   return <>
     <PageSidebar label="Алгоритмы" items={items} value={selected} onValueChange={setSelected}>

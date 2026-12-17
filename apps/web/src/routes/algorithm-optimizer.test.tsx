@@ -2,7 +2,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { summarizeOptimizationStudy, type OptimizationBest, type OptimizationResult, type OptimizationSpec, type OptimizationStudy } from "../lib/optimization-api";
-import { actualContinuousFixture, notCalculatedActualResponse } from "../../test/study-actual-fixture";
+import { actualContinuousFixture, notCalculatedActualResponse, studyActualFixture } from "../../test/study-actual-fixture";
 import { applyInterfaceSettings, formatUnix, interfaceSettings } from "../lib/datetime-format";
 import { AlgorithmsPage } from "./algorithms-page";
 import type { Algorithm } from "./platform-controls";
@@ -181,6 +181,47 @@ it("saves directional triangle drafts independently on blur and close without st
   expect(Object.keys(drafts).sort()).toEqual(["triangles_bearish", "triangles_bullish"]);
   expect(requests.filter(({ method, path }) => method === "POST" || (path.includes("triangles") && !path.startsWith("/v1/optimization-drafts/triangles_")))).toEqual([]);
 }, 15000);
+
+it.each(["long", "short"].flatMap((direction) => [false, true].map((fixed) => ({ direction, fixed }))))(
+  "opens adaptive $direction with fixed=$fixed and saves only continuous settings", async ({ direction, fixed }) => {
+    const side = direction === "long" ? "bullish" : "bearish";
+    const id = `triangles_${side}`;
+    const name = `Треугольники ${direction.toUpperCase()}`;
+    listedAlgorithms = [{ ...triangles, id, name, manualOnly: false, manualSupported: true, actualRefreshSupported: false,
+      liveSupport: { fixed, adaptive: true }, studyDirections: [direction === "long" ? "long" : "short"],
+      params: { signalMode: "recognition" }, fields: [{ key: "signalMode", label: "Режим выдачи сигнала", unit: "", type: "enum",
+        options: ["recognition", "breakout", "retest"], optimization: { enabledByDefault: true, values: ["recognition", "breakout"] } }] }];
+    studies = [{ ...record("completed"), actual: studyActualFixture(17), spec: { ...spec, algorithmId: id, algorithmVersion: "1",
+      direction: listedAlgorithms[0]!.studyDirections[0]!, algorithmParams: listedAlgorithms[0]!.params, algorithmSearch: {} } }];
+    render(<AlgorithmsPage />);
+    const profiles = await screen.findByRole("table", { name: `Адаптивные профили · ${name}` });
+    expect(within(profiles).getByText(`${direction.toUpperCase()} · TP 14% / SL 4% · 0.32 R`)).toBeInTheDocument();
+    expect(within(profiles).getByRole("button", { name: "Остановить адаптивный профиль 7" })).toBeEnabled();
+    expect(await screen.findByText("Остановлено")).toBeInTheDocument();
+    expect(await screen.findByText("Адаптивный live разрешён · принято профилей: 1.")).toBeInTheDocument();
+    expect(screen.queryAllByRole("tab", { name: /с постоянными параметрами/ })).toHaveLength(Number(fixed));
+    expect(screen.queryAllByText("Сохранить алгоритм")).toHaveLength(Number(fixed));
+    expect(screen.queryAllByLabelText("Внешнее название алгоритма")).toHaveLength(Number(fixed));
+    fireEvent.click(screen.getByRole("button", { name: "Настроить непрерывное исследование" }));
+    const select = await screen.findByRole("combobox", { name: /Направление сделки/ });
+    expect(select).toBeDisabled();
+    expect(select).toHaveValue(direction);
+    const save = screen.getByRole("button", { name: "Сохранить параметры" });
+    await waitFor(() => expect(save).toBeEnabled());
+    expect(requests.filter(({ method }) => method !== "GET")).toEqual([]);
+    fireEvent.click(save);
+    await waitFor(() => expect(requests.filter(({ method }) => method !== "GET")).toEqual([
+      expect.objectContaining({ method: "PUT", path: `/v1/continuous-studies/${id}`, body: expect.objectContaining({
+        study: expect.objectContaining({ algorithmId: id, algorithmVersion: "1", direction, algorithmParams: { signalMode: "recognition" } }),
+      }) }),
+    ]));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(await historyButton("Пересчитать матожидание после исследования 17")).toBeEnabled();
+    fireEvent.click(await historyButton("Результат исследования 17"));
+    await waitFor(() => expect(requests.some(({ path }) => path.startsWith("/v1/optimization-studies/17/actual"))).toBe(true));
+    expect(requests.some(({ path }) => path.includes("/actual/continuous"))).toBe(false);
+    expect(requests.filter(({ method }) => method !== "GET")).toHaveLength(1);
+  }, 15000);
 
 it.each(["bullish", "bearish"])("saves fixed %s without opening adaptive or continuous controls", async (side) => {
   const fixed = { ...triangles, id: `triangles_${side}`, manualOnly: true, manualSupported: true,
@@ -391,6 +432,21 @@ beforeEach(() => {
     requests.push({ path, method, body, key: new Headers(init?.headers).get("Idempotency-Key"), ...(init?.signal ? { signal: init.signal } : {}) });
     const json = (value: unknown, status = 200) => Promise.resolve(new Response(JSON.stringify(value), { status }));
     if (path === "/v1/algorithms?scope=manual") return json({ algorithms: listedAlgorithms });
+    const card = listedAlgorithms[0];
+    if (card?.liveSupport?.adaptive && listedAlgorithms.length === 1) {
+      const algorithmId = card.id;
+      const process = { algorithmId, status: "stopped", config: null, configRevision: 0, activeStudyId: null, phase: null, error: null, slots: [] };
+      if (path === `/v1/continuous-studies?algorithmId=${algorithmId}`) return json({ processes: [process] });
+      if (path === `/v1/continuous-studies/${algorithmId}` && method === "PUT") return json({ ...process, config: body, configRevision: 1 });
+      if (path === `/v1/adaptive-live/${algorithmId}/permission`) return json({ algorithmId, enabled: true });
+      if (path === `/v1/adaptive-profiles?algorithmId=${algorithmId}&offset=0&limit=50`) return json({
+        profiles: [{ algorithmId, id: 7, direction: card.studyDirections[0], minSetupsPerDay: 4, desiredRunning: true, controlRevision: 1,
+          acceptedGenerationId: 20, activeGenerationId: 20, pendingGenerationId: null, studyId: 17, status: "active", activeStatus: "active",
+          adaptiveEnabled: true, inResearchQueue: true, blockingReason: null, pendingAttempts: 0, attemptLimit: 3, initializationStatus: "active",
+          meanExpectancy: 0.21, selectedCell: { tpPct: 14, slPct: 4, rawR: 0.32, meanR: 0.21, robustScore: 0.29 }, updatedAt: "2026-11-12T12:00:00Z" }],
+        total: 1, offset: 0, limit: 50, limits: { totalProfiles: 50, runningProfiles: 30 }, blockedHandoffs: [],
+      });
+    }
     if (path.startsWith("/v1/optimization-studies/actual/continuous?")) return json(actualContinuousFixture(new URL(path, "http://localhost").searchParams.get("algorithmId")!));
     if (path === "/v1/instruments") return json({ instruments });
     if (path === "/v1/continuous-studies/cleanup") {

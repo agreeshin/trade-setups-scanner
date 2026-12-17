@@ -59,6 +59,22 @@ pub fn directional_fixed_enabled() -> bool {
     std::env::var("FIXED_DIRECTIONAL_LIVE").as_deref() == Ok("1")
 }
 
+fn directional_adaptive_enabled_with(get: &mut dyn FnMut(&str) -> Option<String>) -> bool {
+    [
+        "ADAPTIVE_DIRECTIONAL_WARMUP",
+        "ADAPTIVE_DIRECTIONAL_PROMOTION",
+        "ADAPTIVE_DIRECTIONAL_PUBLICATION",
+    ]
+    .into_iter()
+    .all(|key| get(key).as_deref() == Some("1"))
+}
+
+/// Stand-only admission is fail-closed unless the complete directional
+/// warmup, handoff and atomic publication path is enabled in this process.
+pub fn directional_adaptive_enabled() -> bool {
+    directional_adaptive_enabled_with(&mut |key| std::env::var(key).ok())
+}
+
 pub fn directional_warmup_registration(
     id: &str,
     version: &str,
@@ -329,6 +345,31 @@ mod tests {
             assert!(directional_warmup_registration(identity.algorithm_id, identity.version).is_none());
         }
         assert!(directional_warmup_registration("unknown", "1").is_none());
+    }
+
+    #[test]
+    fn directional_adaptive_capability_requires_all_exact_stage_flags() {
+        let enabled = |values: &[(&str, &str)]| {
+            directional_adaptive_enabled_with(&mut |key| {
+                values.iter().find(|(name, _)| *name == key).map(|(_, value)| (*value).into())
+            })
+        };
+        let complete = [
+            ("ADAPTIVE_DIRECTIONAL_WARMUP", "1"),
+            ("ADAPTIVE_DIRECTIONAL_PROMOTION", "1"),
+            ("ADAPTIVE_DIRECTIONAL_PUBLICATION", "1"),
+        ];
+        assert!(enabled(&complete));
+        for missing in 0..complete.len() {
+            let partial: Vec<_> = complete.iter().enumerate()
+                .filter(|(index, _)| *index != missing).map(|(_, value)| *value).collect();
+            assert!(!enabled(&partial));
+        }
+        for value in ["0", "true", "01", " 1"] {
+            let mut invalid = complete;
+            invalid[2].1 = value;
+            assert!(!enabled(&invalid));
+        }
     }
 
     #[test]
