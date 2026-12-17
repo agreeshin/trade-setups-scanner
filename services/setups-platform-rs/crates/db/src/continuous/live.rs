@@ -2559,7 +2559,7 @@ pub async fn triangle_pair_fixture(pool:&PgPool,database:&str,p:&ActiveAdaptiveS
         for deferred in [false,true] {
             if deferred {
                 assert!(finish_notification(pool,worker,&job,NotificationOutcome::Retry {
-                    delay_seconds:60,error:error.into(),
+                    delay_seconds:2,error:error.into(),
                 }).await?);
             }
             let mut check = reader.begin().await?;
@@ -2590,6 +2590,37 @@ pub async fn triangle_pair_fixture(pool:&PgPool,database:&str,p:&ActiveAdaptiveS
             sqlx::query(snapshot).execute(&mut *after).await?;
             assert_eq!(reconcile(&mut after).await?,Outcome::Confirmed);
             assert_eq!(pending(&mut after).await?,original);
+            assert_eq!(sent(&mut after).await?,delivered);
+            verify_history(&mut after,true,true).await?;
+            after.rollback().await?;
+        }
+        // Wait on the database clock without changing the retry schedule or holding row locks.
+        sqlx::query("select pg_sleep(greatest(0,extract(epoch from not_before-clock_timestamp()))::float8)
+            from adaptive_notification_outbox where id=$1 and not_before<=clock_timestamp()+interval '2 seconds'")
+            .bind(job.id).fetch_one(&mut *reader).await?;
+        let reclaimed = claim(retry_target).await?;
+        assert_eq!((reclaimed.id,reclaimed.setup_id),(job.id,job.setup_id));
+        assert_eq!((reclaimed.attempts,reclaimed.lease_token),(job.attempts+1,job.lease_token+1));
+        assert_eq!(reclaimed.payload,job.payload);
+        let mut check = reader.begin().await?;
+        sqlx::query(snapshot).execute(&mut *check).await?;
+        assert_eq!(reconcile(&mut check).await?,Outcome::Confirmed);
+        let leased = pending(&mut check).await?;
+        assert_eq!(leased[1]["lease_owner"],worker);
+        assert_eq!(leased[1]["attempts"],reclaimed.attempts);
+        assert_eq!(leased[1]["lease_token"],reclaimed.lease_token);
+        assert_eq!(leased[1]["last_error"],error);
+        check.rollback().await?;
+        // Same worker and job: only the old token fences the late completion.
+        assert!(!finish_notification(pool,worker,&job,NotificationOutcome::Sent).await?);
+        for replay in [false,true] {
+            if replay {
+                assert_eq!(advance_triangle_pair(&mut conn,p,[second,first],false).await?,Err(first.0.instrument_id));
+            }
+            let mut after = reader.begin().await?;
+            sqlx::query(snapshot).execute(&mut *after).await?;
+            assert_eq!(reconcile(&mut after).await?,Outcome::Confirmed);
+            assert_eq!(pending(&mut after).await?,leased);
             assert_eq!(sent(&mut after).await?,delivered);
             verify_history(&mut after,true,true).await?;
             after.rollback().await?;
