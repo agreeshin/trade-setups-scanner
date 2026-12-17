@@ -385,11 +385,13 @@ pub async fn save_pending_triangle(
         return Ok(false);
     }
     // Validate the actual codec, side and winner before taking the shared lane lock.
-    let Some((spec, winner)) = sqlx::query_as::<_,(Value,Value)>("select spec,result->'best'->'params'
+    let Some((spec, winner, analytics)) = sqlx::query_as::<_,(Value,Value,Value)>("select spec,result->'best'->'params',result->'best'->'analytics'
         from continuous_generations where id=$1 and slot_id=$2 and owner_id=$3 and algorithm_id=$4 and accepted")
         .bind(fence.generation_id).bind(fence.slot_id).bind(&fence.owner_id).bind(&fence.algorithm_id)
         .fetch_optional(pool).await? else { return Ok(false) };
-    if !scope_keys(&spec)?.contains(&key) || !valid_triangle_body(&spec,&winner,source,at,bytes,&fence.algorithm_id)? {
+    let gap = triangle_gap(&analytics)?;
+    let Ok((detector,_)) = triangle_parts(bytes,gap,fence.generation_id,source.canonical_start,at) else { return Ok(false) };
+    if !scope_keys(&spec)?.contains(&key) || !valid_triangle_body(&spec,&winner,source,at,detector,&fence.algorithm_id)? {
         return Ok(false);
     }
     let mut tx = pool.begin().await?;
@@ -407,8 +409,9 @@ pub async fn save_pending_triangle(
     let current = sqlx::query("select g.id from continuous_generations g join adaptive_profiles p
         on p.id=g.slot_id and p.accepted_generation_id=g.id where g.id=$1 and p.control_revision=$2
         and g.accepted and g.status='completed' and g.live_initialization=$3 and g.live_init_deadline>clock_timestamp()
-        and g.spec=$4 and g.result->'best'->'params'=$5 for share of g")
+        and g.spec=$4 and g.result->'best'->'params'=$5 and g.result->'best'->'analytics'=$6 for share of g")
         .bind(fence.generation_id).bind(fence.config_revision).bind(json!(init)).bind(spec).bind(winner)
+        .bind(analytics)
         .fetch_optional(&mut *tx).await?;
     if current.is_none() { return Ok(false); }
     let source = json!(source);
@@ -1007,6 +1010,45 @@ fn validate_promotion(
     Ok(())
 }
 
+fn triangle_gap(analytics: &Value) -> Result<Option<i64>,DbError> {
+    match (analytics["clusterEnabled"].as_bool(),&analytics["clusterGapMinutes"]) {
+        (Some(false),Value::Null) if analytics["setupMaturity"].is_null() => Ok(None),
+        (Some(true),gap) if analytics["setupMaturity"].as_f64()==Some(0.0)
+            && matches!(gap.as_i64(),Some(1..=10080)) => Ok(gap.as_i64()),
+        _ => Err(DbError::Json("invalid triangle cluster settings".into())),
+    }
+}
+
+// Only clustered adaptive checkpoints have a trailer. Bind it to the exact detector
+// bytes (including source, side and cursor), generation and effective winner gap.
+fn triangle_digest(body: &[u8], generation: i64, gap: i64) -> [u8;32] {
+    use sha2::{Digest,Sha256};
+    Sha256::new().chain_update(b"triangle-cluster-v1").chain_update(generation.to_le_bytes())
+        .chain_update(gap.to_le_bytes()).chain_update(body).finalize().into()
+}
+
+pub fn triangle_body(mut detector: Vec<u8>, gap: Option<i64>, generation: i64, last: Option<i64>) -> Vec<u8> {
+    if let Some(gap) = gap {
+        detector.extend_from_slice(&last.unwrap_or(-1).to_le_bytes());
+        let digest = triangle_digest(&detector,generation,gap);
+        detector.extend_from_slice(&digest);
+    }
+    detector
+}
+
+pub fn triangle_parts(body: &[u8], gap: Option<i64>, generation: i64, start: i64, cursor: i64)
+    -> Result<(&[u8],Option<i64>),DbError> {
+    let Some(gap) = gap else { return Ok((body,None)) };
+    let invalid = || DbError::Json("inconsistent triangle cluster checkpoint".into());
+    if body.len()<=40 || body.len()>setups_indicators::MAX_CHECKPOINT_BYTES || !(1..=10080).contains(&gap) { return Err(invalid()); }
+    let (data,digest) = body.split_at(body.len()-32);
+    if triangle_digest(data,generation,gap)!=digest { return Err(invalid()); }
+    let (detector,time) = data.split_at(data.len()-8);
+    let last = i64::from_le_bytes(time.try_into().unwrap());
+    if last != -1 && (last<=start || last>cursor || last%60!=0) { return Err(invalid()); }
+    Ok((detector,(last!=-1).then_some(last)))
+}
+
 fn valid_triangle_body(spec: &Value, winner: &Value, source: &setups_indicators::Identity,
     at: i64, bytes: &[u8], algorithm: &str) -> Result<bool, DbError> {
     fn matches<const B: bool>(spec: &Value, winner: &Value, source: &setups_indicators::Identity,
@@ -1047,6 +1089,9 @@ async fn stage_triangle(tx: &mut Transaction<'_,Postgres>, fence: &WarmupLease, 
     -> Result<bool,DbError> {
     let anchor = fence.initialization.anchor_close_unix;
     let frontier = replacement.as_ref().map_or(anchor,|r| r.frontier);
+    let gap = triangle_gap(&candidate.analytics)?;
+    if candidate.analytics != candidate.result["best"]["analytics"] || (gap.is_some() && replacement.is_some()) { return Ok(false); }
+    let Ok((detector,_)) = triangle_parts(body,gap,candidate.generation_id,source.canonical_start,frontier) else { return Ok(false) };
     let Some(emit_from) = frontier.checked_add(60) else { return Ok(false) };
     let Some((category,symbol)) = source.instrument.split_once(':') else { return Ok(false) };
     let key = format!("{}/{category}/{symbol}",source.venue);
@@ -1057,7 +1102,7 @@ async fn stage_triangle(tx: &mut Transaction<'_,Postgres>, fence: &WarmupLease, 
         || scope_keys(&candidate.spec)? != BTreeSet::from([key.clone()])
         || body.is_empty() || body.len() > setups_indicators::MAX_CHECKPOINT_BYTES
         || !source.snapshot.starts_with(&format!("ft:{instrument}:"))
-        || !valid_triangle_body(&candidate.spec,&candidate.params,source,frontier,body,&fence.algorithm_id)?
+        || !valid_triangle_body(&candidate.spec,&candidate.params,source,frontier,detector,&fence.algorithm_id)?
         || frontier < anchor || anchor.checked_add(60) != Some(fence.initialization.emit_from_close_unix) {
         return Ok(false);
     }
@@ -1144,6 +1189,7 @@ async fn stage_triangle(tx: &mut Transaction<'_,Postgres>, fence: &WarmupLease, 
 
 #[derive(Debug, PartialEq)]
 pub struct ActiveTriangleCheckpoint {
+    pub gap_minutes: Option<i64>,
     pub generation_id: i64,
     pub control_revision: i64,
     pub watermark: i64,
@@ -1160,7 +1206,8 @@ pub struct ActiveTriangleCheckpoint {
 pub async fn read_active_triangle(tx: &mut Transaction<'_,Postgres>, profile: &ActiveAdaptiveSlot,
     instrument: i64) -> Result<Option<ActiveTriangleCheckpoint>,DbError> {
     let Some(row) = sqlx::query("select c.state,c.instrument_key,g.live_readiness,s.live_watermark,d.body,
-            d.source,d.cursor_at,d.instrument_id,g.live_initialization,g.result->'best'->'params' winner,g.algorithm_id
+            d.source,d.cursor_at,d.instrument_id,g.live_initialization,g.result->'best'->'params' winner,g.algorithm_id,
+            g.result->'best'->'analytics' analytics
             from continuous_slots s join continuous_generations g on g.id=s.active_generation_id
             join adaptive_live_controls p on p.id=s.id and p.desired_running and p.config->'adaptiveEnabled'='true'::jsonb
             join adaptive_live_checkpoints c on c.slot_id=s.id and c.generation_id=g.id
@@ -1186,6 +1233,7 @@ pub async fn read_active_triangle(tx: &mut Transaction<'_,Postgres>, profile: &A
         || init.anchor_close_unix < 0 || init.anchor_close_unix % 60 != 0 || watermark % 60 != 0
         || init.anchor_close_unix.checked_add(60) != Some(init.emit_from_close_unix)
         || winner != profile.params || winner != profile.result["best"]["params"]
+        || row.try_get::<Value,_>("analytics")? != profile.analytics || profile.analytics != profile.result["best"]["analytics"]
         || profile.spec["algorithmId"] != profile.algorithm_id || profile.spec["direction"] != profile.direction
         || !matches!((profile.algorithm_id.as_str(),profile.direction.as_str()),("triangles_bullish","long") | ("triangles_bearish","short"))
         || profile.spec["algorithmVersion"] != "1" || scope_keys(&profile.spec)? != BTreeSet::from([key.clone()])
@@ -1195,9 +1243,12 @@ pub async fn read_active_triangle(tx: &mut Transaction<'_,Postgres>, profile: &A
             "source":source,"nextOpenUnix":cursor,"emitFromCloseUnix":emit_from}) {
         return Err(DbError::Json("inconsistent active triangle checkpoint".into()));
     }
-    Ok(Some(ActiveTriangleCheckpoint { algorithm_id:row.try_get("algorithm_id")?, instrument_id:row.try_get("instrument_id")?,
+    let gap_minutes = triangle_gap(&profile.analytics)?;
+    let body: Vec<u8> = row.try_get("body")?;
+    triangle_parts(&body,gap_minutes,profile.generation_id,source.canonical_start,cursor)?;
+    Ok(Some(ActiveTriangleCheckpoint { gap_minutes,algorithm_id:row.try_get("algorithm_id")?, instrument_id:row.try_get("instrument_id")?,
         generation_id:profile.generation_id,control_revision:profile.config_revision,watermark,
-        source,cursor,emit_from,winner,body:row.try_get("body")? }))
+        source,cursor,emit_from,winner,body }))
 }
 
 fn triangle_revision(snapshot: &str, instrument: i64) -> Option<(&str,i64)> {
@@ -1218,12 +1269,22 @@ fn compatible_triangle_source(old: &setups_indicators::Identity, confirmed: &set
 #[allow(dead_code)]
 async fn advance_triangle_in(tx: &mut Transaction<'_,Postgres>, profile: &ActiveAdaptiveSlot,
     old: &ActiveTriangleCheckpoint, confirmed: &setups_indicators::Identity, next: i64, bytes: &[u8]) -> Result<bool,DbError> {
+    move_triangle_in(tx,profile,old,confirmed,next,bytes,None).await
+}
+
+async fn move_triangle_in(tx: &mut Transaction<'_,Postgres>, profile: &ActiveAdaptiveSlot,
+    old: &ActiveTriangleCheckpoint, confirmed: &setups_indicators::Identity, next: i64, bytes: &[u8], raw: Option<i64>) -> Result<bool,DbError> {
+    let gap = triangle_gap(&profile.analytics)?;
+    let parts = |body,at| triangle_parts(body,gap,old.generation_id,old.source.canonical_start,at);
+    let Ok((detector,last)) = parts(bytes,next) else { return Ok(false) };
+    let Ok((_,before)) = parts(&old.body,old.cursor) else { return Ok(false) };
+    if old.gap_minutes!=gap || (gap.is_some() && last!=raw.or(before)) { return Ok(false); }
     if old.cursor < 0 || next <= old.cursor || next % 60 != 0 || next-old.cursor > 1000*60
         || !compatible_triangle_source(&old.source,confirmed,old.instrument_id)
         || old.generation_id != profile.generation_id || old.control_revision != profile.config_revision
         || old.winner != profile.params || old.algorithm_id != profile.algorithm_id
         || bytes.len() > setups_indicators::MAX_CHECKPOINT_BYTES
-        || !valid_triangle_body(&profile.spec,&old.winner,confirmed,next,bytes,&old.algorithm_id)? {
+        || !valid_triangle_body(&profile.spec,&old.winner,confirmed,next,detector,&old.algorithm_id)? {
         return Ok(false);
     }
     control_timeouts(tx).await?;
@@ -1303,7 +1364,7 @@ fn validate_triangle_objective(p: &ActiveAdaptiveSlot, r: &setups_domain::Adapti
         || !matches("forecastMatrixR",search.map(|s| s.matrix_r)) || !matches("blendR",blend.map(|s| s.cell_r))
         || !matches("blendMatrixR",blend.map(|s| s.matrix_r))
         || (r.forecast.is_some() && best["observationCutoff"] != r.provenance.observation_cutoff)
-        || best["partial"] == true || (!best["analytics"]["clusterGapMinutes"].is_null()) {
+        || best["partial"] == true {
         return Err(invalid());
     }
     if let Some(s) = search {
@@ -1355,7 +1416,8 @@ fn triangle_recommendation(p: &ActiveAdaptiveSlot, old: &ActiveTriangleCheckpoin
         || !(0.0 < r.tp_pct && r.tp_pct <= 100.0 && 0.0 < r.sl_pct && r.sl_pct <= 100.0)
         || analytics["timeShiftMinutes"] != r.time_shift_minutes || !(0..=43200).contains(&r.time_shift_minutes)
         || analytics["priceChangePct"].as_f64()!=r.price_change_pct || r.price_change_pct.is_some_and(|x| !(-100.0..=1000.0).contains(&x))
-        || analytics["clusterEnabled"] != r.cluster_enabled || r.cluster_enabled || r.cluster_gap_minutes.is_some() {
+        || analytics["clusterEnabled"] != r.cluster_enabled || triangle_gap(analytics)? != r.cluster_gap_minutes
+        || old.gap_minutes != r.cluster_gap_minutes || (r.cluster_enabled && p.spec["setupMaturity"].as_f64()!=Some(0.0)) {
         return Err(DbError::Json("inconsistent or unsupported triangle recommendation".into()));
     }
     validate_triangle_objective(p,&r)?;
@@ -1380,8 +1442,14 @@ async fn publish_triangle_in(tx: &mut Transaction<'_,Postgres>, profile: &Active
     -> Result<bool,DbError> {
     let recommendation = triangle_recommendation(profile,old,next,signal)?;
     let (category,symbol) = old.source.instrument.split_once(':').ok_or_else(|| DbError::Json("triangle instrument".into()))?;
-    if !advance_triangle_in(tx,profile,old,confirmed,next,bytes).await? { return Ok(false); }
     let close = signal.close_time_unix;
+    let first = if let Some(gap) = old.gap_minutes {
+        let (_,last) = triangle_parts(&old.body,Some(gap),old.generation_id,old.source.canonical_start,old.cursor)?;
+        setups_analytics::CausalCluster::new(gap*60,last).and_then(|mut cluster| cluster.observe_raw(close))
+            .map_err(|e| DbError::Json(e.to_string()))?
+    } else { true };
+    if !move_triangle_in(tx,profile,old,confirmed,next,bytes,Some(close)).await? { return Ok(false); }
+    if !first { return Ok(true); }
     let expiry = super::outbox::notification_expiry(tx,close).await?;
     let payload = json!({"instrument":{"exchange":old.source.venue,"category":category,"symbol":symbol},
         "raw":signal,"recommendation":recommendation,"externalName":profile.external_name,
@@ -1400,6 +1468,45 @@ async fn publish_triangle_in(tx: &mut Transaction<'_,Postgres>, profile: &Active
         .bind(id).bind(&profile.owner_id).bind(&profile.algorithm_id).bind(profile.slot_id).bind(old.generation_id)
         .bind(old.control_revision).bind(close).bind(expiry as f64).bind(&payload).execute(&mut **tx).await?;
     Ok(true)
+}
+
+#[cfg(feature = "replay-test-support")]
+pub async fn cluster_triangle_fixture(pool: &PgPool, database: &str, profile: &ActiveAdaptiveSlot,
+    init: Option<(&WarmupLease,&ActiveTriangleCheckpoint)>, old: &ActiveTriangleCheckpoint,
+    confirmed: &setups_indicators::Identity, next: i64, bytes: &[u8], signal: &setups_detector::triangles::TriangleSetup,
+    published: i64) -> Result<ActiveTriangleCheckpoint,DbError> {
+    use sqlx::Acquire;
+    let mut writer = pool.acquire().await?;
+    triangle_fixture_pid(&mut writer,database).await?;
+    if let Some((lease,anchor)) = init {
+        let mut tx = writer.begin().await?;
+        assert!(stage_first_triangle(&mut tx,lease,profile,anchor.instrument_id,&anchor.source,&anchor.body).await?);
+        assert!(advance_triangle_in(&mut tx,profile,anchor,&old.source,old.cursor,&old.body).await?);
+        tx.commit().await?;
+    }
+    let counts = async || sqlx::query_as::<_,(i64,i64)>("select
+        (select count(*) from live_setups where adaptive_slot_id=$1),
+        (select count(*) from adaptive_notification_outbox where slot_id=$1)")
+        .bind(profile.slot_id).fetch_one(pool).await;
+    let before = counts().await?;
+    for rollback in [true,false] {
+        let mut tx = writer.begin().await?;
+        assert_eq!(read_active_triangle(&mut tx,profile,old.instrument_id).await?.as_ref(),Some(old));
+        assert!(!advance_triangle_in(&mut tx,profile,old,confirmed,next,bytes).await?);
+        let mut corrupt = bytes.to_vec();
+        *corrupt.last_mut().unwrap() ^= 1;
+        assert!(!publish_triangle_in(&mut tx,profile,old,confirmed,next,&corrupt,signal).await?);
+        assert!(publish_triangle_in(&mut tx,profile,old,confirmed,next,bytes,signal).await?);
+        if rollback { tx.rollback().await?; assert_eq!(counts().await?,before); } else { tx.commit().await?; }
+    }
+    let mut tx = writer.begin().await?;
+    assert!(!publish_triangle_in(&mut tx,profile,old,confirmed,next,bytes,signal).await?);
+    let saved = read_active_triangle(&mut tx,profile,old.instrument_id).await?.unwrap();
+    tx.rollback().await?;
+    assert_eq!(saved.body,bytes);
+    assert_eq!(saved.cursor,next);
+    assert_eq!(counts().await?,(published,published));
+    Ok(saved)
 }
 
 #[cfg(feature = "replay-test-support")]

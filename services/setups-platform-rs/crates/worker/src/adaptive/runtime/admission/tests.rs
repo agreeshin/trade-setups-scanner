@@ -221,6 +221,8 @@ async fn check_directional_prefix<const B: bool>(pool: &PgPool, candidate: &live
     use setups_indicators::{Fixed, TriangleMinute};
 
     let p = &candidate.profile;
+    let gap = p.analytics["clusterGapMinutes"].as_i64();
+    let wrap = |bytes,last| live::triangle_body(bytes,gap,p.generation_id,last);
     assert_eq!(lease.algorithm_id, DirectionalTrianglesParams::<B>::IDENTITY.algorithm_id);
     assert_eq!((lease.slot_id, lease.generation_id), (p.slot_id, p.generation_id));
     assert_eq!(p.params, p.result["best"]["params"]);
@@ -255,6 +257,8 @@ async fn check_directional_prefix<const B: bool>(pool: &PgPool, candidate: &live
         if q["fromUnix"] == advanced_at && q["toUnix"] == page_end && *publishing.borrow() {
             // A new candle at the exclusive page end does not invalidate the signal page.
             assert_eq!(inserts.send_replace(2),1);
+        } else if gap.is_some() && q["fromUnix"] == page_end {
+            assert_eq!(q["toUnix"],page_end+960);
         } else if q["fromUnix"] == page_end && *inserts.borrow() == 3 {
             assert_eq!(post_read.send_replace(3),2);
         } else if q["fromUnix"] >= page_end {
@@ -268,11 +272,12 @@ async fn check_directional_prefix<const B: bool>(pool: &PgPool, candidate: &live
         let range = match (q["fromUnix"]-shift,q["toUnix"]-shift,q["limit"]) {
             (2880,3600,12) | (3840,4560,12) => 0..12,
             (3840,4380,9) => 0..9,
+            (4560,5520,16) => 12..28,
             (4560,4620,1) => 12..13,
             (4620,4680,1) => 13..14,
             (3600,3840,4) => 12..16, other => panic!("unexpected page {other:?}"),
         };
-        let candles:Vec<_> = rows[range].iter().enumerate().map(|(i,c)| json!({"instrumentId":id,"source":"fixture",
+        let candles:Vec<_> = range.map(|j| &rows[j%16]).enumerate().map(|(i,c)| json!({"instrumentId":id,"source":"fixture",
             "openTimeUnix":q["fromUnix"]+i as i64*60,"open":c.open.unwrap().to_string(),"high":c.high.to_string(),
             "low":c.low.to_string(),"close":c.close.to_string(),"volume":"1","quoteTurnover":"0"})).collect();
         Json(json!({"candles":candles,"nextCursorUnix":null}))
@@ -298,7 +303,7 @@ async fn check_directional_prefix<const B: bool>(pool: &PgPool, candidate: &live
                     previous < r && r <= rev && at < guard["toUnix"].as_i64().unwrap() && at+60 > guard["fromUnix"].as_i64().unwrap())
             });
             let reject = overlap || (changed && guard["toUnix"]==anchor) || (tail_changed && guard["toUnix"]==advanced_at);
-            let latest = match rev { 1 => page_end-60, 2 => page_end, _ => page_end+60 };
+            let latest = match rev { 1 if gap==Some(16) => page_end+900, 1 => page_end-60, 2 => page_end, _ => page_end+60 };
             Json(json!({"checkedAt":"fixture","instruments":[{"instrumentId":id,"status":"known",
                 "earliestStoredOpenTimeUnix":shift+2880,"latestStoredOpenTimeUnix":latest,"candles":[],
                 "missingRanges":[{"fromUnix":body["fromUnix"],"toUnix":body["toUnix"]}],
@@ -365,6 +370,9 @@ async fn check_directional_prefix<const B: bool>(pool: &PgPool, candidate: &live
     assert_eq!(warm.next_open_at(),init.anchor_close_unix);
     let bytes = warm.encode_checkpoint(&source).unwrap();
     assert_eq!(bytes,reference.encode_checkpoint(&source).unwrap());
+    let last = recognized.last().map(|s| s.close_time_unix);
+    if gap.is_some() { assert!(!live::save_pending_triangle(pool,lease,id,&source,&bytes).await.unwrap()); }
+    let bytes = wrap(bytes,last);
     assert!(live::save_pending_triangle(pool,lease,id,&source,&bytes).await.unwrap());
     assert!(live::save_pending_triangle(pool,lease,id,&source,&bytes).await.unwrap());
     drop(warm);
@@ -377,6 +385,7 @@ async fn check_directional_prefix<const B: bool>(pool: &PgPool, candidate: &live
     let changed = other.encode_checkpoint(&source).unwrap();
     assert_ne!(changed,bytes);
     TriangleDetector::from_directional_checkpoint(&changed,&source,&params,init.anchor_close_unix).unwrap();
+    let changed = wrap(changed,last);
     assert!(!live::save_pending_triangle(pool,lease,id,&source,&changed).await.unwrap());
     let load = async |holder:&live::WarmupLease, instrument:i64| {
         live::read_pending_triangle(pool,holder,instrument).await.unwrap()
@@ -397,14 +406,15 @@ async fn check_directional_prefix<const B: bool>(pool: &PgPool, candidate: &live
     assert!(live::save_pending_triangle(pool,&retry,id,&source,&original.2).await.unwrap());
     let mut foreign = source.clone();
     foreign.snapshot = format!("ft:{id}:fixture:2");
-    let foreign_bytes = reference.encode_checkpoint(&foreign).unwrap();
+    let foreign_bytes = wrap(reference.encode_checkpoint(&foreign).unwrap(),last);
     assert!(!live::save_pending_triangle(pool,&retry,id,&foreign,&foreign_bytes).await.unwrap());
     let stored = load(&retry,id).await.unwrap();
     assert_eq!(stored,original);
     let (saved,cursor,body) = stored;
     assert_eq!(saved,source);
     assert_eq!(cursor,retry.initialization.anchor_close_unix);
-    assert!(TriangleDetector::from_directional_checkpoint(&body,&foreign,&params,cursor).is_err());
+    let decode = |bytes: &[u8]| live::triangle_parts(bytes,gap,p.generation_id,start,cursor).unwrap().0.to_vec();
+    assert!(TriangleDetector::from_directional_checkpoint(&decode(&body),&foreign,&params,cursor).is_err());
     let assert_pending = async |status: &str, frontier: Option<i64>| {
         let state = sqlx::query_as::<_,(String,Option<i64>,Value,bool)>(
             "select s.pending_status,s.readiness_frontier,g.live_initialization,
@@ -419,7 +429,7 @@ async fn check_directional_prefix<const B: bool>(pool: &PgPool, candidate: &live
     assert_pending("warming",None).await;
     let restore = async || {
         VerifiedHistory::verify_fixture(&market,&instrument,&saved,None,cursor,cursor).await?;
-        Ok::<_,crate::WorkerError>(TriangleDetector::from_directional_checkpoint(&body,&saved,&params,cursor).unwrap())
+        Ok::<_,crate::WorkerError>(TriangleDetector::from_directional_checkpoint(&decode(&body),&saved,&params,cursor).unwrap())
     };
     tokio::select! {
         result = async {
@@ -454,8 +464,8 @@ async fn check_directional_prefix<const B: bool>(pool: &PgPool, candidate: &live
                 assert_eq!(at,frontier);
                 let token = VerifiedHistory::verify_fixture(&market,&instrument,&proof,None,at,at).await?;
                 assert_eq!(VerifiedHistory::snapshot(id,&token).unwrap(),proof.snapshot);
-                let detector = TriangleDetector::from_directional_checkpoint(&bytes,&proof,&params,at).unwrap();
-                assert_eq!(detector.encode_checkpoint(&proof).unwrap(),body);
+                let detector = TriangleDetector::from_directional_checkpoint(&decode(&bytes),&proof,&params,at).unwrap();
+                assert_eq!(wrap(detector.encode_checkpoint(&proof).unwrap(),last),body);
                 let next = detector.next_open_at();
                 assert_eq!(next+60,anchor+60);
                 Ok::<_,crate::WorkerError>(live::rollback_first_triangle(pool,holder,profile,id,&proof,&bytes).await.unwrap())
@@ -516,7 +526,7 @@ async fn check_directional_prefix<const B: bool>(pool: &PgPool, candidate: &live
             for (i,&row) in rows[prefix.len()..].iter().enumerate() {
                 assert!(reference.step(cursor+i as i64*60,Some(row)).unwrap().is_empty());
             }
-            assert_eq!(bytes,reference.encode_checkpoint(&source).unwrap());
+            assert_eq!(bytes,wrap(reference.encode_checkpoint(&source).unwrap(),last));
             let advanced = live::rollback_triangle_advance(pool,&retry,p,&active,next,&bytes).await.unwrap();
             assert_eq!((advanced.cursor,advanced.watermark,advanced.emit_from),(advanced_at,anchor,anchor+60));
             assert_pending("ready",Some(anchor)).await;
@@ -555,7 +565,24 @@ async fn check_directional_prefix<const B: bool>(pool: &PgPool, candidate: &live
             assert_eq!(proof,expected_source);
             assert_eq!(signal,expected[0]);
             assert_eq!(end,page_end);
-            assert_eq!(body,reference.encode_checkpoint(&proof).unwrap());
+            assert_eq!(body,wrap(reference.encode_checkpoint(&proof).unwrap(),Some(signal.close_time_unix)));
+            if let Some(minutes) = gap {
+                let (database,_) = race.expect("cluster commit requires disposable database");
+                assert_eq!(signal.close_time_unix-anchor,14*60);
+                let saved = live::cluster_triangle_fixture(pool,database,p,Some((&retry,&active)),&advanced,&proof,end,&body,&signal,
+                    i64::from(minutes<14)).await.unwrap();
+                let restored = VerifiedHistory::restore_active_triangle::<B>(&market,&instrument,&saved).await.unwrap();
+                assert_eq!(restored.encode_checkpoint(&proof).unwrap(),reference.encode_checkpoint(&proof).unwrap());
+                if minutes==16 {
+                    // This is > gap from warmup but exactly gap from the suppressed close.
+                    let (at,bytes,source,second) = VerifiedHistory::prepare_publication_fixture::<B>(&market,&instrument,&saved,end+960).await.unwrap();
+                    assert_eq!(second.close_time_unix-signal.close_time_unix,minutes*60);
+                    let head = live::cluster_triangle_fixture(pool,database,p,None,&saved,&source,at,&bytes,&second,0).await.unwrap();
+                    assert_eq!(live::triangle_parts(&head.body,gap,p.generation_id,start,at).unwrap().1,Some(second.close_time_unix));
+                    assert_eq!(VerifiedHistory::restore_active_triangle::<B>(&market,&instrument,&head).await.unwrap().next_open_at(),at);
+                }
+                return;
+            }
             let saved = live::rollback_triangle_publication(pool,&retry,p,&active,&advanced,&proof,end,&body,&signal).await.unwrap();
             expected_revision.send(signal_revision).unwrap();
             let resumed = VerifiedHistory::restore_active_triangle::<B>(&market,&instrument,&saved).await.unwrap();
@@ -612,7 +639,7 @@ async fn check_directional_prefix<const B: bool>(pool: &PgPool, candidate: &live
                     let holder = live::claim_directional_fixture(pool,&pending,"replacement-retry",page_end).await.unwrap().unwrap();
                     let (origin,at,body) = live::read_pending_triangle(pool,&holder,id).await.unwrap().unwrap();
                     assert_eq!((&origin,at,&body),(&proof,page_end,&bytes));
-                    let head = live::ActiveTriangleCheckpoint { generation_id:generation,control_revision:holder.config_revision,
+                    let head = live::ActiveTriangleCheckpoint { gap_minutes:None,generation_id:generation,control_revision:holder.config_revision,
                         watermark:at,algorithm_id:p.algorithm_id.clone(),instrument_id:id,source:origin,cursor:at,emit_from:at+60,
                         winner:pending.profile.params.clone(),body };
                     Some((pending,stale,holder,head,warming))
@@ -675,20 +702,21 @@ async fn directional_claim_shared_lane_pg() {
     // None keeps the original rollback-only lane; the races differ only in who commits.
     for rollback_first in [None,Some(false),Some(true)] {
         for fresh in [false,true] {
-            directional_lane(fresh,rollback_first,false,Mean).await;
-            if rollback_first.is_some() { directional_lane(fresh,rollback_first,true,Mean).await; }
+            directional_lane(fresh,rollback_first,false,Mean,None).await;
+            if rollback_first.is_some() { directional_lane(fresh,rollback_first,true,Mean,None).await; }
             if let Some(rollback) = rollback_first {
-                for mode in [Forecast,Blend] { directional_lane(fresh,Some(rollback),rollback,mode).await; }
+                for mode in [Forecast,Blend] { directional_lane(fresh,Some(rollback),rollback,mode,None).await; }
             }
         }
     }
+    for gap in [13,14,16] { directional_lane(true,Some(false),false,Mean,Some(gap)).await; }
 }
 
 #[cfg(feature = "replay-test-support")]
-fn directional_outcome(mut spec: Value, params: Value, mode: setups_optimizer::TrendMode, explicit: bool) -> (Value,Value) {
+fn directional_outcome(mut spec: Value, params: Value, mode: setups_optimizer::TrendMode, explicit: bool, gap: Option<i64>) -> (Value,Value) {
     use setups_optimizer::{self as core,TrendMode};
     use setups_domain::{forecast::ForecastRecipe,trend::TrendBendDays};
-    spec["analyticsParams"] = json!({"clusterEnabled":false,"clusterGapMinutes":480,"timeShiftMinutes":3,"priceChangePct":0.25});
+    spec["analyticsParams"] = json!({"clusterEnabled":gap.is_some(),"clusterGapMinutes":gap.unwrap_or(480),"timeShiftMinutes":3,"priceChangePct":0.25});
     spec["toUnix"] = json!(180);
     spec["tpLevels"] = json!([2,3]);
     spec["slLevels"] = json!([1]);
@@ -717,7 +745,8 @@ fn directional_outcome(mut spec: Value, params: Value, mode: setups_optimizer::T
         _ if mode.is_mean()=>TrendBendDays::Linear, None=>spec.trend_bend_days,
         Some(ForecastRecipe::Trend {bend_days,..})=>bend_days,_=>TrendBendDays::Linear,
     };
-    let best: core::StudyBest = serde_json::from_value(json!({"params":params,"analytics":{"clusterEnabled":false,
+    let best: core::StudyBest = serde_json::from_value(json!({"params":params,"analytics":{"clusterEnabled":gap.is_some(),
+        "clusterGapMinutes":gap,"setupMaturity":gap.map(|_|0.0),
         "timeShiftMinutes":3,"priceChangePct":0.25,"horizonMinutes":spec.horizon_minutes},"support":evaluation.evaluation.summary,
         "score":score,"meanScore":(!mode.is_mean()).then_some(selected.mean_r),"matrix":matrix,"partial":false,
         "trendMode":mode,"trendBendDays":bend,"trendBlendLambda":spec.trend_blend_lambda,"forecast":spec.forecast,
@@ -732,7 +761,7 @@ fn directional_outcome(mut spec: Value, params: Value, mode: setups_optimizer::T
 }
 
 #[cfg(feature = "replay-test-support")]
-async fn directional_lane(fresh: bool, rollback_first: Option<bool>, revise_signal: bool, mode: setups_optimizer::TrendMode) {
+async fn directional_lane(fresh: bool, rollback_first: Option<bool>, revise_signal: bool, mode: setups_optimizer::TrendMode, gap: Option<i64>) {
     use futures::FutureExt;
     use setups_domain::triangles::DirectionalTrianglesParams;
     use sqlx::Connection;
@@ -743,7 +772,7 @@ async fn directional_lane(fresh: bool, rollback_first: Option<bool>, revise_sign
         let shift = if fresh {
             sqlx::query_scalar::<_,i64>("select floor(extract(epoch from clock_timestamp())/120)::bigint*120-4560")
                 .fetch_one(&pool).await.unwrap()
-        } else { 0 };
+        } else { 0 } - if gap==Some(16) { 960 } else { 0 };
         let anchor = shift+3600;
         let owner = continuous::ADMIN_OWNER;
         let mut expected = Vec::new();
@@ -761,7 +790,7 @@ async fn directional_lane(fresh: bool, rollback_first: Option<bool>, revise_sign
                 "instruments":[{"exchange":"test","category":"linear","symbol":if direction=="long" {"ABC"} else {"DEF"}}]});
             let params = json!({"signalMode":"recognition","timeframes":["2m","1m"],"atrPeriod":2,
                 "leftBars":1,"rightBars":1,"minHeightAtr":1,"minWaveAtr":0.2,"breakoutAtr":0,"minCompressionPct":20});
-            let (spec,outcome) = directional_outcome(spec,params,mode,revise_signal);
+            let (spec,outcome) = directional_outcome(spec,params,mode,revise_signal,gap);
             let study:i64 = sqlx::query_scalar("insert into optimization_studies(owner_id,algorithm_id,status,spec,progress,origin) values($1,$2,'completed',$3,'{}','continuous') returning id")
                 .bind(owner).bind(id).bind(&spec).fetch_one(&pool).await.unwrap();
             let generation:i64 = sqlx::query_scalar("insert into continuous_generations(owner_id,algorithm_id,slot_id,study_id,config_revision,lease_token,status,phase,spec,result,accepted,execution_started_at,observation_cutoff) values($1,$2,$3,$4,1,1,'completed','completed',$5,$6,true,now(),180) returning id")

@@ -342,7 +342,8 @@ impl VerifiedHistory<'_> {
         let token = history.verify(market,history.token(source)?,active.cursor,active.cursor).await?;
         let params: DirectionalTrianglesParams<B> = serde_json::from_value(active.winner.clone())
             .map_err(|_| super::invalid("invalid active triangle winner"))?;
-        let detector = TriangleDetector::from_directional_checkpoint(&active.body,source,&params,active.cursor).map_err(super::detector)?;
+        let (body,_) = setups_db::continuous::live::triangle_parts(&active.body,active.gap_minutes,active.generation_id,source.canonical_start,active.cursor)?;
+        let detector = TriangleDetector::from_directional_checkpoint(body,source,&params,active.cursor).map_err(super::detector)?;
         Ok((detector,token))
     }
 
@@ -377,6 +378,7 @@ impl VerifiedHistory<'_> {
             return Err(super::invalid("invalid active triangle page"));
         }
         let (mut detector,captured) = Self::restore_with_token::<B>(market,instrument,old).await?;
+        let (_,mut last) = setups_db::continuous::live::triangle_parts(&old.body,old.gap_minutes,old.generation_id,old.source.canonical_start,from)?;
         let limit = ((end-from)/MINUTE_SECONDS) as u32;
         let query = CandlesQuery { instrument_id:instrument.id, from_unix:from, to_unix:end,
             after_unix:None, limit:Some(limit) };
@@ -406,10 +408,12 @@ impl VerifiedHistory<'_> {
             let (at,row) = item.map_err(invalid)?;
             let row = row.ok_or_else(|| super::invalid("missing active triangle minute"))?;
             for setup in detector.step(at,Some(row.into())).map_err(super::detector)? {
+                last = Some(setup.close_time_unix);
                 on_setup(setup)?;
             }
         }
-        Ok((detector.next_open_at(),detector.encode_checkpoint(&source).map_err(super::detector)?,source))
+        let body = setups_db::continuous::live::triangle_body(detector.encode_checkpoint(&source).map_err(super::detector)?,old.gap_minutes,old.generation_id,last);
+        Ok((detector.next_open_at(),body,source))
     }
 
     #[cfg(all(test, feature = "replay-test-support"))]
