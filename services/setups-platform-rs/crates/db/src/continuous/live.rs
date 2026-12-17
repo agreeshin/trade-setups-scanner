@@ -2358,31 +2358,68 @@ pub async fn triangle_pair_fixture(pool:&PgPool,database:&str,p:&ActiveAdaptiveS
                 return Ok(Outcome::Conflict);
             }
         }
-        let counts = sqlx::query_as::<_,(i64,i64)>("select
-            (select count(*) from live_setups where adaptive_slot_id=$1),
-            (select count(*) from adaptive_notification_outbox where slot_id=$1)")
-            .bind(p.slot_id).fetch_one(&mut **tx).await?;
-        if previous==2 && counts==(0,0) { return Ok(Outcome::Previous); }
-        if previous!=0 { return Ok(Outcome::Conflict); }
-        let mut expected = 0;
+        if previous==1 { return Ok(Outcome::Conflict); }
         for (old,page,signal) in [first,second] {
             let Some(raw) = signal else { continue };
-            expected+=1;
-            if !exact_triangle_publication(tx,p,old,page.0,raw,false,if both {1500} else {600}).await? {
+            // 0052 deduplicates across generations. Only a successor must match generation and payload.
+            let (category,symbol) = old.source.instrument.split_once(':').unwrap();
+            let occupied = sqlx::query_scalar::<_,bool>("select exists(select 1 from live_setups
+                where adaptive_slot_id=$1 and exchange_code=$2 and category=$3 and symbol=$4 and open_time=to_timestamp($5)
+                and coalesce(details #>> '{figure,id}','')=$6 and algorithm_id in ('triangles_bullish','triangles_bearish'))")
+                .bind(p.slot_id).bind(&old.source.venue).bind(category).bind(symbol).bind(raw.open_time_unix as f64)
+                .bind(&raw.figure.id).fetch_one(&mut **tx).await?;
+            if occupied!=(previous==0) || (occupied && !exact_triangle_publication(tx,p,old,page.0,raw,false,if both {1500} else {600}).await?) {
                 return Ok(Outcome::Conflict);
             }
         }
-        Ok(if counts==(expected,expected) { Outcome::Confirmed } else { Outcome::Conflict })
+        Ok(if previous==2 { Outcome::Previous } else { Outcome::Confirmed })
     };
     let mut tx = conn.begin().await?;
     let mut stale = read_active_triangle(&mut tx,p,second.0.instrument_id).await?.unwrap();
+    // Keep an unrelated figure on the very same candle in the previous generation.
+    let history = if let Some(raw) = first.2 {
+        let prior:i64 = sqlx::query_scalar("select id from continuous_generations where slot_id=$1 and id<$2 order by id desc limit 1")
+            .bind(p.slot_id).bind(p.generation_id).fetch_one(&mut *tx).await?;
+        let mut prior_position = read_active_triangle(&mut tx,p,first.0.instrument_id).await?.unwrap();
+        prior_position.generation_id=prior;
+        let mut other = raw.clone();
+        other.figure.id.push_str(":prior");
+        let mut recommendation = triangle_recommendation(p,first.0,first.1.0,raw)?;
+        recommendation["generationId"]=json!(prior);
+        insert_triangle_in(&mut tx,p,&prior_position,first.1.0,&other,recommendation).await?;
+        Some(sqlx::query_as::<_,(i32,Value)>("select l.id,jsonb_build_array(to_jsonb(l),to_jsonb(o)) from live_setups l
+            join adaptive_notification_outbox o on o.setup_id=l.id where l.adaptive_slot_id=$1 and l.adaptive_generation_id=$2")
+            .bind(p.slot_id).bind(prior).fetch_one(&mut *tx).await?)
+    } else { None };
     tx.commit().await?;
+    // Fixture-only accounting, never an input to reconciliation.
+    let verify_history = async |tx:&mut Transaction<'_,Postgres>,committed:bool| {
+        if let Some((id,original)) = &history {
+            let current:Value = sqlx::query_scalar("select jsonb_build_array(to_jsonb(l),to_jsonb(o)) from live_setups l
+                join adaptive_notification_outbox o on o.setup_id=l.id where l.id=$1")
+                .bind(id).fetch_one(&mut **tx).await?;
+            assert_eq!(&current,original);
+        }
+        let n = i64::from(history.is_some()) + if committed { i64::from(first.2.is_some())+i64::from(second.2.is_some()) } else { 0 };
+        let counts = sqlx::query_as::<_,(i64,i64)>("select (select count(*) from live_setups where adaptive_slot_id=$1),
+            (select count(*) from adaptive_notification_outbox where slot_id=$1)").bind(p.slot_id).fetch_one(&mut **tx).await?;
+        assert_eq!(counts,(n,n));
+        Ok::<_,DbError>(())
+    };
     stale.emit_from-=60;
     assert_eq!(advance_triangle_pair(&mut conn,p,[first,first],false).await?,Err(first.0.instrument_id));
     assert_eq!(advance_triangle_pair(&mut conn,p,[(&stale,second.1,second.2),first],false).await?,Err(second.0.instrument_id));
     let mut tx = reader.begin().await?;
     sqlx::query(snapshot).execute(&mut *tx).await?;
     assert_eq!(reconcile(&mut tx).await?,Outcome::Previous);
+    verify_history(&mut tx,false).await?;
+    if let Some((id,_)) = &history {
+        let mut fault = tx.begin().await?;
+        assert_eq!(sqlx::query("update live_setups set details=$2 where id=$1 and adaptive_generation_id<>$3")
+            .bind(id).bind(json!(first.2.unwrap())).bind(p.generation_id).execute(&mut *fault).await?.rows_affected(),1);
+        assert_eq!(reconcile(&mut fault).await?,Outcome::Conflict);
+        fault.rollback().await?;
+    }
     tx.commit().await?;
     for rollback in [true,false] {
         if rollback && !both { continue; }
@@ -2392,6 +2429,7 @@ pub async fn triangle_pair_fixture(pool:&PgPool,database:&str,p:&ActiveAdaptiveS
         let outcome = reconcile(&mut check).await?;
         assert_eq!(ack?,Ok(()));
         assert_eq!(outcome,if rollback { Outcome::Previous } else { Outcome::Confirmed });
+        verify_history(&mut check,!rollback).await?;
         if outcome==Outcome::Previous {
             // A partial publication must never authorize the retry of both pages.
             let (old,(next,body,source),raw) = first;
@@ -2427,6 +2465,7 @@ pub async fn triangle_pair_fixture(pool:&PgPool,database:&str,p:&ActiveAdaptiveS
     let mut tx = reader.begin().await?;
     sqlx::query(snapshot).execute(&mut *tx).await?;
     assert_eq!(reconcile(&mut tx).await?,Outcome::Confirmed);
+    verify_history(&mut tx,true).await?;
     let a = read_active_triangle(&mut tx,p,first.0.instrument_id).await?.unwrap();
     let b = read_active_triangle(&mut tx,p,second.0.instrument_id).await?.unwrap();
     for (saved,(old,(next,body,source),_)) in [(&a,first),(&b,second)] {
