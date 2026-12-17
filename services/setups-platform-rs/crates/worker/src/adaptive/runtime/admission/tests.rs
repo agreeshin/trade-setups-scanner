@@ -211,7 +211,7 @@ async fn migrate_claim_database(pool: &PgPool) {
 
 #[cfg(feature = "replay-test-support")]
 async fn check_directional_prefix<const B: bool>(pool: &PgPool, candidate: &live::PendingAdaptiveSlot,
-    lease: &live::WarmupLease, race: Option<(&str,bool)>, revise_signal: bool, batch: bool) -> live::WarmupLease {
+    lease: &live::WarmupLease, race: Option<(&str,bool)>, revise_signal: bool, batch: bool, expiry:live::TriangleExpiry) -> live::WarmupLease {
     use axum::{Json, Router, extract::Query, routing::{get,post}};
     use crate::live::VerifiedHistory;
     use setups_mdclient::{CandlesQuery, CatalogInstrument, MarketDataClient};
@@ -581,8 +581,7 @@ async fn check_directional_prefix<const B: bool>(pool: &PgPool, candidate: &live
                     };
                     assert_ne!(a.2.snapshot,peer.source.snapshot);
                     assert_ne!(b.2.snapshot,advanced.source.snapshot);
-                    let expire_leased = signal.is_some() && other.is_none() && race.unwrap().1;
-                    let heads = live::triangle_pair_fixture(pool,database,&active,&saved,(&peer,&a,signal.as_ref()),(&advanced,&b,other.as_ref()),expire_leased).await.unwrap();
+                    let heads = live::triangle_pair_fixture(pool,database,&active,&saved,(&peer,&a,signal.as_ref()),(&advanced,&b,other.as_ref()),expiry).await.unwrap();
                     for (head,target) in heads.iter().zip([&instrument,&second]) {
                         let detector = VerifiedHistory::restore_active_triangle::<B>(&market,target,head).await.unwrap();
                         assert_eq!(detector.next_open_at(),head.cursor);
@@ -1042,21 +1041,21 @@ async fn directional_claim_shared_lane_pg() {
             }
         }
     }
-    directional_case(true,Some(false),false,Mean,Some(16),false,None,true).await;
-    // The mixed pair uses the two race variants for queued and leased expiry in separate databases.
-    for leased in [false,true] {
-        directional_case(true,Some(leased),false,Mean,Some(13),false,None,true).await;
+    use live::TriangleExpiry::{Queued,BeforeCleanup,AfterCleanup};
+    directional_case(true,Some(false),false,Mean,Some(16),false,None,Some(Queued)).await;
+    for expiry in [Queued,BeforeCleanup,AfterCleanup] {
+        directional_case(true,Some(false),false,Mean,Some(13),false,None,Some(expiry)).await;
     }
-    directional_case(true,Some(false),false,Mean,Some(12),false,None,true).await;
+    directional_case(true,Some(false),false,Mean,Some(12),false,None,Some(Queued)).await;
     for rollback_first in [false,true] {
-        directional_case(true,Some(rollback_first),true,Mean,Some(16),false,None,true).await;
+        directional_case(true,Some(rollback_first),true,Mean,Some(16),false,None,Some(Queued)).await;
     }
-    directional_case(true,Some(false),false,Mean,Some(16),true,None,true).await;
-    directional_case(true,Some(true),false,Mean,Some(16),true,None,true).await;
+    directional_case(true,Some(false),false,Mean,Some(16),true,None,Some(Queued)).await;
+    directional_case(true,Some(true),false,Mean,Some(16),true,None,Some(Queued)).await;
     for gap in [13,14,16] { directional_lane(true,Some(false),false,Mean,Some(gap),false).await; }
     for gap in [None,Some(14),Some(16)] { directional_lane(true,Some(false),false,Mean,gap,true).await; }
     for frames in [["5m","1m"],["1m","5m"]] {
-        for gap in [None,Some(14)] { directional_case(true,Some(false),false,Mean,gap,true,Some(frames),false).await; }
+        for gap in [None,Some(14)] { directional_case(true,Some(false),false,Mean,gap,true,Some(frames),None).await; }
     }
 }
 
@@ -1129,12 +1128,13 @@ fn directional_outcome(mut spec: Value, params: Value, mode: setups_optimizer::T
 
 #[cfg(feature = "replay-test-support")]
 async fn directional_lane(fresh: bool, rollback_first: Option<bool>, revise_signal: bool, mode: setups_optimizer::TrendMode, gap: Option<i64>, batch: bool) {
-    directional_case(fresh,rollback_first,revise_signal,mode,gap,batch,None,false).await;
+    directional_case(fresh,rollback_first,revise_signal,mode,gap,batch,None,None).await;
 }
 
 #[cfg(feature = "replay-test-support")]
 async fn directional_case(fresh: bool, rollback_first: Option<bool>, revise_signal: bool, mode: setups_optimizer::TrendMode,
-    gap: Option<i64>, batch: bool, frames: Option<[&str;2]>, multi:bool) {
+    gap: Option<i64>, batch: bool, frames: Option<[&str;2]>, pair:Option<live::TriangleExpiry>) {
+    let multi = pair.is_some();
     use futures::FutureExt;
     use setups_domain::triangles::DirectionalTrianglesParams;
     use sqlx::Connection;
@@ -1235,8 +1235,8 @@ async fn directional_case(fresh: bool, rollback_first: Option<bool>, revise_sign
             assert_eq!(snapshot(&pool,peer.profile.generation_id).await,before);
             let race = rollback_first.map(|rollback| (name.as_str(),rollback));
             let retry = match p.direction.as_str() {
-                "long" => check_directional_prefix::<true>(&pool,&candidates[i],&lease,race,revise_signal,batch).await,
-                "short" => check_directional_prefix::<false>(&pool,&candidates[i],&lease,race,revise_signal,batch).await,
+                "long" => check_directional_prefix::<true>(&pool,&candidates[i],&lease,race,revise_signal,batch,pair.unwrap_or(live::TriangleExpiry::Queued)).await,
+                "short" => check_directional_prefix::<false>(&pool,&candidates[i],&lease,race,revise_signal,batch,pair.unwrap_or(live::TriangleExpiry::Queued)).await,
                 other => panic!("unexpected direction: {other}"),
             };
             if race.is_none() {

@@ -2339,8 +2339,12 @@ async fn exact_triangle_publication(tx:&mut Transaction<'_,Postgres>,profile:&Ac
 }
 
 #[cfg(feature = "replay-test-support")]
+#[derive(Clone,Copy,PartialEq)]
+pub enum TriangleExpiry { Queued, BeforeCleanup, AfterCleanup }
+
+#[cfg(feature = "replay-test-support")]
 pub async fn triangle_pair_fixture(pool:&PgPool,database:&str,p:&ActiveAdaptiveSlot,peer:&ActiveTriangleCheckpoint,
-    first:TriangleAdvance<'_>,second:TriangleAdvance<'_>,expire_leased:bool) -> Result<[ActiveTriangleCheckpoint;2],DbError> {
+    first:TriangleAdvance<'_>,second:TriangleAdvance<'_>,expiry:TriangleExpiry) -> Result<[ActiveTriangleCheckpoint;2],DbError> {
     use sqlx::Acquire;
     let mut conn = pool.acquire().await?;
     let mut reader = pool.acquire().await?;
@@ -2488,7 +2492,7 @@ pub async fn triangle_pair_fixture(pool:&PgPool,database:&str,p:&ActiveAdaptiveS
     }
     tx.commit().await?;
     if let Some(raw) = first.2 {
-        use super::outbox::{claim_notifications,finish_notification,NotificationOutcome};
+        use super::outbox::{claim_notifications,finish_notification,notification_permitted,NotificationOutcome};
         let target:i32 = sqlx::query_scalar("select id from live_setups where adaptive_slot_id=$1
             and adaptive_generation_id=$2 and details=$3")
             .bind(p.slot_id).bind(p.generation_id).bind(json!(raw)).fetch_one(&mut *conn).await?;
@@ -2512,10 +2516,11 @@ pub async fn triangle_pair_fixture(pool:&PgPool,database:&str,p:&ActiveAdaptiveS
                 and l.notification_delivery_status='pending' and o.attempts=0 and o.lease_owner is null
                 and o.expires_at>clock_timestamp() and o.expires_at=l.close_time+interval '600 seconds'")
                 .bind(target).fetch_one(&mut *conn).await?;
-            let leased = if expire_leased {
+            let leased = if expiry!=TriangleExpiry::Queued {
                 let job = try_claim(target).await?.expect("expected first lease before notification expiry");
                 assert_eq!((job.setup_id,job.attempts,job.lease_token),(i64::from(target),1,1));
                 assert_eq!(job.payload["raw"],json!(raw));
+                assert!(notification_permitted(pool,worker,&job).await?);
                 let mut check = reader.begin().await?;
                 sqlx::query(snapshot).execute(&mut *check).await?;
                 assert_eq!(reconcile(&mut check).await?,Outcome::Confirmed);
@@ -2524,6 +2529,7 @@ pub async fn triangle_pair_fixture(pool:&PgPool,database:&str,p:&ActiveAdaptiveS
                     where id=$1 and setup_id=$2 and lease_owner=$3 and lease_token=$4 and attempts=1
                     and expires_at>clock_timestamp() and lease_until>clock_timestamp()")
                     .bind(job.id).bind(target).bind(worker).bind(job.lease_token).execute(&mut *conn).await?.rows_affected(),1);
+                assert!(!notification_permitted(pool,worker,&job).await?);
                 Some(job)
             } else {
                 assert_eq!(sqlx::query("update adaptive_notification_outbox set expires_at=clock_timestamp()
@@ -2531,8 +2537,18 @@ pub async fn triangle_pair_fixture(pool:&PgPool,database:&str,p:&ActiveAdaptiveS
                     .bind(target).bind(p.slot_id).bind(p.generation_id).execute(&mut *conn).await?.rows_affected(),1);
                 None
             };
+            if expiry==TriangleExpiry::BeforeCleanup {
+                // Record the result of the previously permitted send, not a new send after TTL.
+                let job = leased.as_ref().unwrap();
+                assert!(sqlx::query_scalar::<_,bool>("select expires_at<clock_timestamp() and lease_until>clock_timestamp()
+                    from adaptive_notification_outbox where id=$1 and lease_owner=$2 and lease_token=$3")
+                    .bind(job.id).bind(worker).bind(job.lease_token).fetch_one(&mut *reader).await?);
+                assert!(finish_notification(pool,worker,job,NotificationOutcome::Sent).await?);
+                expected["notification_delivery_status"]=json!("sent");
+            } else {
+                expected["notification_delivery_status"]=json!("expired");
+            }
             assert!(try_claim(target).await?.is_none());
-            expected["notification_delivery_status"]=json!("expired");
             for replay in [false,true] {
                 if replay {
                     assert_eq!(advance_triangle_pair(&mut conn,p,[second,first],false).await?,Err(first.0.instrument_id));
