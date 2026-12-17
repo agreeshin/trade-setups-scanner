@@ -53,10 +53,15 @@ pub struct DirectionalWarmupRegistration {
     pub direction: RecommendationDirection,
 }
 
-pub const DIRECTIONAL_ALGORITHMS: [AlgorithmIdentity; 2] = [
-    DirectionalTrianglesParams::<true>::IDENTITY,
-    DirectionalTrianglesParams::<false>::IDENTITY,
+const DIRECTIONAL_DESCRIPTIONS: [AlgorithmDescription; 2] = [
+    directional::<true>(),
+    directional::<false>(),
 ];
+
+pub const DIRECTIONAL_ALGORITHMS: [AlgorithmIdentity; 2] = {
+    let [long, short] = DIRECTIONAL_DESCRIPTIONS;
+    [long.identity, short.identity]
+};
 
 /// Temporary stand-only admission for directional fixed live controls.
 /// Runtime execution remains unavailable unless the process opts in explicitly.
@@ -103,9 +108,7 @@ pub fn directional_warmup_registration(
     version: &str,
 ) -> Option<DirectionalWarmupRegistration> {
     let description = algorithm_description(id, version)?;
-    let ParameterSchema::Directional { direction, .. } = description.parameters else {
-        return None;
-    };
+    let (_, direction) = description.directional_metadata()?;
     Some(DirectionalWarmupRegistration {
         identity: description.identity,
         direction,
@@ -194,6 +197,7 @@ enum ParameterSchema {
     Resistance,
     Triangles,
     Directional {
+        name: &'static str,
         direction: RecommendationDirection,
         defaults: fn() -> Value,
         decode: fn(Value) -> serde_json::Result<Value>,
@@ -201,6 +205,13 @@ enum ParameterSchema {
 }
 
 impl AlgorithmDescription {
+    pub fn directional_metadata(&self) -> Option<(&'static str, RecommendationDirection)> {
+        match &self.parameters {
+            ParameterSchema::Directional { name, direction, .. } => Some((*name, *direction)),
+            _ => None,
+        }
+    }
+
     pub fn defaults(&self) -> Value {
         match &self.parameters {
             ParameterSchema::Numeric(module) => json!((module.defaults)()),
@@ -220,19 +231,21 @@ impl AlgorithmDescription {
     }
 }
 
-pub fn algorithm_description(id: &str, version: &str) -> Option<AlgorithmDescription> {
-    fn directional<const B: bool>() -> AlgorithmDescription {
-        AlgorithmDescription {
-            identity: DirectionalTrianglesParams::<B>::IDENTITY,
-            fields: DirectionalTrianglesParams::<B>::fields,
-            parameters: ParameterSchema::Directional {
-                direction: if B { RecommendationDirection::Long } else { RecommendationDirection::Short },
-                defaults: || json!(DirectionalTrianglesParams::<B>::default()),
-                decode: |v| serde_json::to_value(serde_json::from_value::<DirectionalTrianglesParams<B>>(v)?),
-            },
-        }
+const fn directional<const B: bool>() -> AlgorithmDescription {
+    AlgorithmDescription {
+        identity: DirectionalTrianglesParams::<B>::IDENTITY,
+        fields: DirectionalTrianglesParams::<B>::fields,
+        parameters: ParameterSchema::Directional {
+            name: setups_indicators::DirectionalTriangles::<B>::NAME,
+            direction: if B { RecommendationDirection::Long } else { RecommendationDirection::Short },
+            defaults: || json!(DirectionalTrianglesParams::<B>::default()),
+            decode: |v| serde_json::to_value(serde_json::from_value::<DirectionalTrianglesParams<B>>(v)?),
+        },
     }
-    for schema in [directional::<true>(), directional::<false>()] {
+}
+
+pub fn algorithm_description(id: &str, version: &str) -> Option<AlgorithmDescription> {
+    for schema in DIRECTIONAL_DESCRIPTIONS {
         if (id, version) == (schema.identity.algorithm_id, schema.identity.version) {
             return Some(schema);
         }

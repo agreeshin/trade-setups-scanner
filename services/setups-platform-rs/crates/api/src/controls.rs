@@ -21,8 +21,6 @@ use setups_domain::resistance::{
     RESISTANCE_SHORT_ALGORITHM_ID, resistance_short_fields,
 };
 use setups_optimizer::ManualNumericModule;
-use setups_domain::triangles::DirectionalTrianglesParams;
-use setups_indicators::DirectionalTriangles;
 use setups_mdclient::MarketDataClient;
 use sqlx::postgres::PgPool;
 use std::collections::{HashMap, HashSet};
@@ -376,13 +374,10 @@ fn directional_cards_visible(manual_scope: bool, fixed: bool, adaptive: bool) ->
     manual_scope || fixed || adaptive
 }
 
-fn triangle_card_with<const B: bool>(stored: Option<Value>, fixed: bool, adaptive: bool) -> Option<Value> {
-    use setups_domain::RecommendationDirection::{Long, Short};
-    let identity = DirectionalTrianglesParams::<B>::IDENTITY;
+fn directional_card_with(identity: AlgorithmIdentity, stored: Option<Value>, fixed: bool, adaptive: bool) -> Option<Value> {
     let id = identity.algorithm_id;
     let schema = parameter_metadata::algorithm_description(id, identity.version)?;
-    let name = DirectionalTriangles::<B>::NAME;
-    let direction = if B { Long } else { Short };
+    let (name, direction) = schema.directional_metadata()?;
     let params = match stored.as_ref().and_then(|value| value.get("params")) {
         Some(params) => schema.decode(params.clone()).ok()?,
         None => schema.defaults(),
@@ -404,19 +399,9 @@ fn triangle_card_with<const B: bool>(stored: Option<Value>, fixed: bool, adaptiv
     }))
 }
 
-fn triangle_card<const B: bool>(stored: Option<Value>) -> Option<Value> {
-    triangle_card_with::<B>(stored, parameter_metadata::directional_fixed_enabled(),
-        parameter_metadata::directional_adaptive_enabled())
-}
-
 fn directional_card(identity: AlgorithmIdentity, stored: Option<Value>) -> Option<Value> {
-    if identity == DirectionalTrianglesParams::<true>::IDENTITY {
-        triangle_card::<true>(stored)
-    } else if identity == DirectionalTrianglesParams::<false>::IDENTITY {
-        triangle_card::<false>(stored)
-    } else {
-        None
-    }
+    directional_card_with(identity, stored, parameter_metadata::directional_fixed_enabled(),
+        parameter_metadata::directional_adaptive_enabled())
 }
 
 async fn list_algorithms(
@@ -1725,11 +1710,52 @@ mod tests {
     }
 
     #[test]
+    fn current_algorithm_registry_is_complete_and_versioned() {
+        use setups_domain::RecommendationDirection::{Long, Short};
+        let expected = [
+            ("price_volume_spike", "1.1.1", &[Short, Long][..]),
+            ("price_drop_volume_spike", "1.1.1", &[Short, Long][..]),
+            ("resistance_short", "1.0.0", &[Short][..]),
+            ("triangles_bullish", "1", &[Long][..]),
+            ("triangles_bearish", "1", &[Short][..]),
+        ];
+        let mut seen = HashSet::new();
+        for identity in parameter_metadata::actual_algorithms() {
+            let id = identity.algorithm_id;
+            assert!(seen.insert(id), "duplicate {id}");
+            let &(_, version, directions) = expected.iter().find(|entry| entry.0 == id).unwrap();
+            assert_eq!(identity.version, version);
+            assert_eq!(manual_algorithm_version(id), Some(version));
+            let schema = parameter_metadata::algorithm_description(id, version).unwrap();
+            assert_eq!(schema.identity, identity);
+            assert!(parameter_metadata::algorithm_description(id, "unknown").is_none());
+            let defaults = schema.defaults();
+            assert_eq!(schema.decode(defaults.clone()).unwrap(), defaults);
+            let fields = (schema.fields)();
+            assert!(!fields.as_array().unwrap().is_empty());
+            if let Some(entry) = algorithm_registration(id) {
+                assert_eq!(entry.identity, identity);
+                assert_eq!(entry.study_directions, directions);
+                assert!(schema.directional_metadata().is_none());
+            } else {
+                let card = directional_card_with(identity, None, false, false).unwrap();
+                assert_eq!(card["version"], version);
+                assert_eq!(card["studyDirections"], json!(directions));
+                assert_eq!(card["params"], defaults);
+                assert_eq!(card["fields"], fields);
+                assert_eq!(parameter_metadata::algorithm_direction(id), Some(directions[0]));
+            }
+        }
+        assert_eq!(seen.len(), expected.len());
+    }
+
+    #[test]
     fn directional_cards_support_manual_only() {
-        for (card, id, name, direction) in [
-            (triangle_card_with::<true>(None, false, false).unwrap(), "triangles_bullish", "Бычьи треугольники", "long"),
-            (triangle_card_with::<false>(None, false, false).unwrap(), "triangles_bearish", "Медвежьи треугольники", "short"),
+        for (id, name, direction) in [
+            ("triangles_bullish", "Бычьи треугольники", "long"),
+            ("triangles_bearish", "Медвежьи треугольники", "short"),
         ] {
+            let card = directional_card_with(directional_identity(id).unwrap(), None, false, false).unwrap();
             assert_eq!(card["id"], id);
             assert_eq!(card["name"], name);
             assert_eq!(card["externalName"], name);
@@ -1755,15 +1781,15 @@ mod tests {
         assert!(directional_cards_visible(true,false,false));
         assert!(directional_cards_visible(false,true,false));
         assert!(directional_cards_visible(false,false,true));
-        for card in [triangle_card_with::<true>(None, false, true).unwrap(),
-            triangle_card_with::<false>(None, false, true).unwrap()] {
+        for identity in DIRECTIONAL_ALGORITHMS {
+            let card = directional_card_with(identity, None, false, true).unwrap();
             assert_eq!(card["manualOnly"], false);
             assert_eq!(card["manualSupported"], true);
             assert_eq!(card["actualRefreshSupported"], true);
             assert_eq!(card["liveSupport"], json!({"fixed":false,"adaptive":true}));
             assert_eq!(card["enabled"], false);
         }
-        let fixed = triangle_card_with::<true>(Some(json!({"enabled":true})), true, true).unwrap();
+        let fixed = directional_card_with(DIRECTIONAL_ALGORITHMS[0], Some(json!({"enabled":true})), true, true).unwrap();
         assert_eq!(fixed["manualOnly"], false);
         assert_eq!(fixed["liveSupport"], json!({"fixed":true,"adaptive":true}));
         assert_eq!(fixed["enabled"], true);

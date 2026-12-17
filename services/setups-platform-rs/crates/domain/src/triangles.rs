@@ -8,8 +8,9 @@ mod search;
 pub use search::{MAX_COORDINATE_CHOICES, TriangleSearchDomains, triangles_fields};
 
 pub fn manual_triangle_identity(id: &str) -> Option<AlgorithmIdentity> {
-    [TRIANGLES_IDENTITY, DirectionalTrianglesParams::<true>::IDENTITY, DirectionalTrianglesParams::<false>::IDENTITY]
-        .into_iter().find(|identity| identity.algorithm_id == id)
+    std::iter::once(TRIANGLES_IDENTITY)
+        .chain(crate::parameter_metadata::DIRECTIONAL_ALGORITHMS)
+        .find(|identity| identity.algorithm_id == id)
 }
 
 pub const TRIANGLES_IDENTITY: AlgorithmIdentity = AlgorithmIdentity {
