@@ -8,6 +8,7 @@ export function useContinuousStudy(algorithmId: string, refreshRevision = 0, act
   const routeActive = useContext(RouteActiveContext);
   const [process, setProcess] = useState<ContinuousProcess | null>(null);
   const [available, setAvailable] = useState(false);
+  const [admissionPaused, setAdmissionPaused] = useState<boolean>();
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState<"save" | "start" | "pause" | "stop" | "recovery" | null>(null);
@@ -34,8 +35,9 @@ export function useContinuousStudy(algorithmId: string, refreshRevision = 0, act
       const observedVersion = version.current;
       let succeeded = false;
       try {
-        const processes = await listContinuousStudies(algorithmId, current.signal);
+        const { processes, admissionPaused } = await listContinuousStudies(algorithmId, current.signal);
         if (disposed || current.signal.aborted || observedVersion !== version.current) return;
+        setAdmissionPaused(admissionPaused);
         const next = processes[0] ?? null;
         if (observed.current && (snapshot.current?.status !== next?.status || snapshot.current?.activeStudyId !== next?.activeStudyId
           || snapshot.current?.pauseState !== next?.pauseState)) setRevision((value) => value + 1);
@@ -87,7 +89,7 @@ export function useContinuousStudy(algorithmId: string, refreshRevision = 0, act
     return false;
   }
   const refresh = useCallback(() => refreshRef.current(), []);
-  return { process, available, loading, error, busy, revision, refresh,
+  return { process, admissionPaused, available, loading, error, busy, revision, refresh,
     save: (config: ContinuousConfig) => command("save", config), start: () => command("start"), pause: () => command("pause"), stop: () => command("stop"), retryRecovery: () => command("recovery") };
 }
 export type ContinuousController = ReturnType<typeof useContinuousStudy>;

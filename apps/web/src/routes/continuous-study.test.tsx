@@ -331,7 +331,7 @@ function profileController(patch: Partial<ContinuousSlot> = {}, processPatch: Pa
       slots: [{ id: 1, minSetupsPerDay: 4, status: "warming", activeGenerationId: 7, studyId: 42,
         runningStudyId: null, finalizedGenerationId: 8, activeStudyId: 41, pendingStudyId: null, meanExpectancy: 0.21,
         selectedCell: { tpPct: 14, slPct: 4, rawR: 0.32, meanR: 0.21, robustScore: 0.01 }, updatedAt: "2026-11-12T12:00:00Z", ...patch }], ...processPatch },
-    available: true, loading: false, error: null, busy: null, revision: 0,
+    available: true, admissionPaused: false, loading: false, error: null, busy: null, revision: 0,
     refresh: vi.fn(), save: vi.fn(() => Promise.resolve(true)), start: vi.fn(() => Promise.resolve(true)), pause: vi.fn(() => Promise.resolve(true)), stop: vi.fn(() => Promise.resolve(true)), retryRecovery: vi.fn(() => Promise.resolve(true)),
     ...controllerPatch,
   };

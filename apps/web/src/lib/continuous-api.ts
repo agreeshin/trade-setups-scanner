@@ -1,4 +1,5 @@
 import { apiFetch } from "./platform-api";
+import { isStatus as isMaintenanceStatus } from "./continuous-maintenance-api";
 import type { OptimizationSpec } from "./optimization-api";
 import { isTrendBlendLambda } from "./optimization-api";
 
@@ -168,12 +169,16 @@ async function processRequest(algorithmId: string, signal: AbortSignal, method =
   if (!isProcess(value) || value.algorithmId !== algorithmId) throw new ContinuousApiError("Сервер вернул неподдерживаемый статус непрерывного исследования. Управление недоступно до обновления статуса.");
   return value;
 }
-export async function listContinuousStudies(algorithmId: string, signal: AbortSignal): Promise<ContinuousProcess[]> {
+export async function listContinuousStudies(algorithmId: string, signal: AbortSignal) {
   const value = await request(`/v1/continuous-studies?${new URLSearchParams({ algorithmId })}`, signal);
   if (value === null || typeof value !== "object" || !("processes" in value) || !Array.isArray(value.processes) || !value.processes.every(isProcess)) {
     throw new ContinuousApiError("Сервер не поддерживает контракт непрерывных исследований. Ручная оптимизация и постоянный live остаются доступны.");
   }
-  return value.processes.filter((process) => process.algorithmId === algorithmId);
+  const maintenance = "maintenance" in value ? value.maintenance : undefined;
+  if (maintenance !== undefined && !isMaintenanceStatus(maintenance)) {
+    throw new ContinuousApiError("Не удалось подтвердить состояние обслуживания непрерывных исследований.");
+  }
+  return { processes: value.processes.filter((process) => process.algorithmId === algorithmId), admissionPaused: maintenance?.admissionPaused };
 }
 export const getContinuousStudy = (algorithmId: string, signal: AbortSignal): Promise<ContinuousProcess> => processRequest(algorithmId, signal);
 export const saveContinuousStudy = (algorithmId: string, config: ContinuousConfig, signal: AbortSignal): Promise<ContinuousProcess> => processRequest(algorithmId, signal, "PUT", config);

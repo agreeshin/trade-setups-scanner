@@ -3750,7 +3750,20 @@ mod evaluation_tests {
             let configured=sqlx::query_as::<_,(String,serde_json::Value)>("select algorithm_id,config from continuous_processes
                 where owner_id='admin' order by algorithm_id").fetch_all(&pool).await.unwrap().into_iter().collect();
             background_queued_studies_started(&pool,&runtime,lifecycle_app,"fixture",configured,true).await;
-            node("profiles").await;
+            // Maintenance blocks new studies but the scheduler must still finish user Stops.
+            let handle = crate::continuous::runtime::start_continuous_runtime(
+                pool.clone(), market_url, "fixture".into(), runtime.clone(),
+            ).await.unwrap();
+            let result = std::panic::AssertUnwindSafe(node("profiles")).catch_unwind().await;
+            timeout(Duration::from_secs(15),handle.stop()).await.expect("stop cleanup did not join");
+            if let Err(panic) = result { std::panic::resume_unwind(panic); }
+            assert_eq!(db::maintenance::status(&pool,db::ADMIN_OWNER).await.unwrap().state,"drained");
+            assert_eq!(sqlx::query_as::<_,(i64,i64,i64)>("select
+                (select count(*) from continuous_processes where status='stopped' and not desired_running and not pause_requested),
+                (select count(*) from continuous_generations),
+                (select count(*) from adaptive_profiles p join continuous_generations g on g.id=p.accepted_generation_id
+                    join optimization_studies s on s.id=g.study_id where s.status='completed' and g.accepted)")
+                .fetch_one(&pool).await.unwrap(),(2,2,2));
             assert_eq!(sqlx::query_as::<_,(i64,i64,i64)>("select (select count(*) from live_setups),
                 (select count(*) from adaptive_notification_outbox),(select count(*) from telegram_delivery_outbox)")
                 .fetch_one(&pool).await.unwrap(),(0,0,0));

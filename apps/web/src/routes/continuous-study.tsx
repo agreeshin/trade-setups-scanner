@@ -334,6 +334,7 @@ export function ContinuousResearch({ controller, children }: { algorithm?: Algor
       <InfoNote label="Об остановке и расчёте доходности">Pause даёт текущей цепочке завершиться и блокирует следующие исследования; Play снимает только пользовательскую паузу, не обслуживание. Stop отменяет только исследовательскую цепочку и очищает её незавершённые данные после drain. Профили и завершённая история сохраняются. Следующий Start после Stop создаёт новое исследование; техническое восстановление — отдельное действие. R рассчитан только по наблюдавшимся закрытым TP/SL-сделкам, без вымышленных нулей или SL на правом краю.</InfoNote></div>
     {controller.available && !(process?.status === "running" && process.pauseRequested === true) && <p role="status" className="flex items-center gap-2 text-sm">{process?.status === "running" && <CircleCheck aria-hidden="true" className="size-5 shrink-0 fill-success text-success-foreground" />}{process ? statuses[process.status] : "Процесс не настроен. Исследование не запущено."}</p>}
     {children}
+    {controller.available && controller.admissionPaused && process?.status === "running" && <p role="status" className="text-sm">Идёт обслуживание. Новые исследования не начнутся до его завершения.</p>}
     {controller.loading && <Spinner label="Проверка непрерывного процесса" />}
     {controller.error && <Alert variant="destructive" role="alert">{controller.error}</Alert>}
     {!controller.available && process && <p className="text-sm">Показан последний подтверждённый снимок; актуальность не подтверждена.</p>}

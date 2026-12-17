@@ -15,7 +15,7 @@ it("uses authenticated real endpoints and preserves the date-free configuration"
   const fetch = vi.fn((path: string) => Promise.resolve(new Response(JSON.stringify(path.includes("?") ? { processes: [process] } : process))));
   vi.stubGlobal("fetch", fetch);
   const signal = new AbortController().signal;
-  expect(await listContinuousStudies("future", signal)).toEqual([process]);
+  expect((await listContinuousStudies("future", signal)).processes).toEqual([process]);
   await getContinuousStudy("future", signal);
   await saveContinuousStudy("future", config, signal);
   await startContinuousStudy("future", signal);
@@ -53,7 +53,7 @@ it.each([
   vi.stubGlobal("fetch", vi.fn((path: string) => Promise.resolve(new Response(JSON.stringify(path.includes("?") ? { processes: [configured] } : configured)))));
   const signal = new AbortController().signal;
   expect(await getContinuousStudy("future", signal)).toEqual(configured);
-  expect(await listContinuousStudies("future", signal)).toEqual([configured]);
+  expect((await listContinuousStudies("future", signal)).processes).toEqual([configured]);
 });
 it.each([
   { pauseRequested: "true", pauseState: "pausing" },
@@ -106,7 +106,7 @@ it.each(["mean", "forecast", null, undefined])("preserves saved slot mode %s ind
   vi.stubGlobal("fetch", vi.fn((path: string) => Promise.resolve(new Response(JSON.stringify(path.includes("?") ? { processes: [configured] } : configured)))));
   const signal = new AbortController().signal;
   expect(await getContinuousStudy("future", signal)).toEqual(configured);
-  expect(await listContinuousStudies("future", signal)).toEqual([configured]);
+  expect((await listContinuousStudies("future", signal)).processes).toEqual([configured]);
 });
 it.each(["active", "inactive", "error"])("accepts explicit live status %s for status-only badge rendering", async (activeStatus) => {
   const configured = { ...process, slots: [{ ...incumbentSlot, activeStatus }] };

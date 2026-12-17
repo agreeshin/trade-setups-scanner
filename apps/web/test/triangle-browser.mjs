@@ -51,13 +51,16 @@ try {
       || (method === "POST" && path === `/v1/continuous-studies/${active.id}/start` && active.saved && !posts.includes(active.id)));
     if (continuous && method === "PUT") active.saved = true;
     if (continuous && method === "POST") posts.push(active.id);
+    const control = mode === "profiles" && method === "POST" && !url.search && active?.command
+      && path === `/v1/continuous-studies/${active.id}/${active.command}`;
+    if (control) active.command = null; // One request per armed UI action.
     const read = method === "GET" && (["/v1/algorithms", "/v1/instruments", "/v1/settings/ui", "/v1/continuous-studies",
       "/v1/adaptive-profiles", "/v1/optimization-studies/actual/continuous"].includes(path)
       || (mode === "profiles" && active?.profileId && path === `/v1/adaptive-profiles/${active.profileId}`)
       || /^\/v1\/optimization-studies(?:\/\d+(?:\/actual|\/presentation\.png)?)?$/.test(path)
       || /^\/v1\/adaptive-live\/[^/]+\/permission$/.test(path)
       || sides.some(({ id }) => path === `/v1/optimization-drafts/${id}`));
-    if (create || update || continuous || read) {
+    if (create || update || continuous || control || read) {
       const response = await route.fetch({ url: api + path + url.search, headers: { ...request.headers(), "x-api-key": "fixture" }, maxRedirects: 0 });
       if (!response.ok()) errors.push(`${method} ${path}: ${response.status()}`);
       return route.fulfill({ response });
@@ -72,7 +75,7 @@ try {
   assert.ok(!algorithms.some(({ id }) => id === "triangles"));
   for (const side of sides) {
     active = side;
-    await runSide(page, origin, algorithms.find(({ id }) => id === side.id), side, posts);
+    await runSide(page, origin, algorithms.find(({ id }) => id === side.id), side, posts, sides.find((item) => item !== side));
   }
   assert.deepEqual(posts, mode === "profiles" ? [] : sides.map(({ id }) => id));
   assert.deepEqual(errors, []);
@@ -82,7 +85,7 @@ try {
   await web.close();
 }
 
-async function runSide(page, origin, algorithm, side, posts) {
+async function runSide(page, origin, algorithm, side, posts, other) {
   const { id, direction, symbol, instrumentId, frames, initialThreshold, threshold } = side;
   assert.ok(algorithm, id);
   assert.deepEqual(algorithm.studyDirections, [direction]);
@@ -190,7 +193,76 @@ async function runSide(page, origin, algorithm, side, posts) {
       .getByText("Минимум сетапов в день", { exact: true }).locator("..").locator("dd")).toHaveText(String(threshold));
     await button("Закрыть").click();
     await expect(dialog).toHaveCount(0);
-    console.log(`${id}: ${direction} ${threshold}, profile #${profile.id}, generation #${acceptedGenerationId}, study #${studyId}, live disabled`);
+    const get = (path) => page.evaluate(async (url) => (await fetch(url)).json(), path);
+    const snapshot = async () => {
+      const { processes, maintenance } = await get("/v1/continuous-studies");
+      assert.deepEqual([maintenance.admissionPaused, maintenance.state, maintenance.activeChains], [true, "drained", 0]);
+      const current = processes.find((p) => p.algorithmId === id);
+      const peer = processes.find((p) => p.algorithmId === other.id);
+      assert.ok(current && peer);
+      return { current, peer };
+    };
+    const retained = async (algorithmId) => {
+      const { profiles } = await get(`/v1/adaptive-profiles?algorithmId=${algorithmId}&offset=0&limit=50`);
+      const { studies } = await get(`/v1/optimization-studies?limit=20&offset=0&algorithmId=${algorithmId}`);
+      assert.equal(profiles.length, 1);
+      const accepted = studies.find((s) => s.id === profiles[0].studyId);
+      assert.equal(accepted?.status, "completed");
+      assert.equal(accepted.continuousSlotId, profiles[0].id);
+      assert.equal(accepted.continuousGenerationId, profiles[0].acceptedGenerationId);
+      return { profiles, history: studies.map((s) => [s.id, s.status, s.continuousSlotId, s.continuousGenerationId, s.spec]) };
+    };
+    const { current, peer } = await snapshot();
+    assert.deepEqual([current.status, current.desiredRunning, current.activeStudyId, current.pauseRequested], ["running", true, null, false]);
+    const before = await Promise.all([retained(id), retained(other.id)]);
+    assert.deepEqual(before[0].profiles, [profile]);
+    const pause = button("Приостановить непрерывное исследование");
+    const play = button("Возобновить непрерывное исследование");
+    const stop = button("Остановить непрерывное исследование");
+    for (const action of ["pause", "start", "pause", "stop"]) {
+      const paused = action === "pause", stopping = action === "stop";
+      if (action !== "start") {
+        await (paused ? pause : stop).click();
+        await expect(dialog).toContainText(`Алгоритм: ${name}.`);
+      }
+      const trigger = action === "start" ? play : dialog.getByRole("button", {
+        name: paused ? "Приостановить исследование" : "Остановить исследование", exact: true,
+      });
+      side.command = action;
+      const [response] = await Promise.all([
+        page.waitForResponse((r) => r.request().method() === "POST" && r.url() === `${origin}/v1/continuous-studies/${id}/${action}`),
+        trigger.click(),
+      ]);
+      assert.equal(response.status(), 202);
+      const state = await response.json();
+      assert.ok(stopping ? ["stopping", "stopped"].includes(state.status) : state.status === "running", state.status);
+      assert.deepEqual([state.algorithmId, state.desiredRunning, state.activeStudyId, state.pauseRequested, state.pauseState],
+        [id, !stopping, null, paused, paused ? "paused" : null]);
+      assert.equal(state.configRevision, current.configRevision + Number(stopping));
+      assert.deepEqual(state.config, current.config);
+      await expect(dialog).toHaveCount(0);
+      if (stopping) {
+        const start = button("Запустить непрерывное исследование");
+        await expect.poll(async () => {
+          await button("Обновить статус непрерывного процесса").click();
+          return await start.isVisible() && await start.isEnabled();
+        }, { timeout: 15000 }).toBe(true);
+      }
+      await expect(page.getByRole("status").filter({ hasText: paused ? "На паузе" : stopping ? "Остановлено" : "Непрерывное исследование включено" })).toBeVisible();
+      await expect(pause).toBeEnabled({ enabled: action === "start" });
+      await expect(page.getByText("Идёт обслуживание. Новые исследования не начнутся до его завершения.", { exact: true })).toBeVisible({ visible: !stopping });
+      if (paused) await expect(play).toBeEnabled();
+      else await expect(play).toHaveCount(0);
+      if (!stopping) await expect(stop).toBeEnabled();
+      const after = await snapshot();
+      assert.deepEqual(after.current, stopping ? { ...state, status: "stopped", phase: null } : state);
+      assert.deepEqual(after.peer, peer);
+    }
+    assert.deepEqual(await Promise.all([retained(id), retained(other.id)]), before);
+    assert.deepEqual(await get(`/v1/adaptive-profiles/${profile.id}`), detail);
+    await expect(row).toBeVisible();
+    await expect(button(`Результат исследования ${studyId}`)).toBeVisible();
+    console.log(`${id}: ${direction} ${threshold}, profile #${profile.id}, generation #${acceptedGenerationId}, study #${studyId}, pause/play/pause/stopped, peer and history preserved, live disabled`);
     return;
   }
   const instrument = dialog.getByRole("checkbox", { name: new RegExp(`^${symbol} `) });

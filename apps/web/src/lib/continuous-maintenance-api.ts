@@ -13,7 +13,7 @@ export class ContinuousMaintenanceApiError extends Error {
   constructor(message: string, readonly status?: number) { super(message); }
 }
 
-function isStatus(value: unknown): value is ContinuousMaintenanceStatus {
+export function isStatus(value: unknown): value is ContinuousMaintenanceStatus {
   if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
   const status = value as ContinuousMaintenanceStatus;
   const count = (number: unknown) => typeof number === "number" && Number.isSafeInteger(number) && number >= 0;
