@@ -1,7 +1,7 @@
 //! The module-owned parameter definitions used by both controls and optimizer.
 use crate::{
     AlgorithmParams, SPIKE_ALGORITHM_ID, SPIKE_ALGORITHM_VERSION, SPIKE_DROP_ALGORITHM_ID,
-    SPIKE_DROP_ALGORITHM_VERSION,
+    SPIKE_DROP_ALGORITHM_VERSION, RecommendationDirection,
     resistance::{RESISTANCE_SHORT_ALGORITHM_ID, RESISTANCE_SHORT_ALGORITHM_VERSION},
     triangles::{DirectionalTrianglesParams, TRIANGLES_IDENTITY, TrianglesParams, triangles_fields},
 };
@@ -43,6 +43,28 @@ pub struct AlgorithmRegistration {
     pub numeric: Option<NumericParameters>,
     pub fixed: FixedLivePath,
     pub adaptive: AdaptiveLivePath,
+}
+
+/// A narrow capability registry: it enables only the directional adaptive
+/// warmup handler, not fixed live, activation, or another execution mode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DirectionalWarmupRegistration {
+    pub identity: AlgorithmIdentity,
+    pub direction: RecommendationDirection,
+}
+
+pub fn directional_warmup_registration(
+    id: &str,
+    version: &str,
+) -> Option<DirectionalWarmupRegistration> {
+    let description = algorithm_description(id, version)?;
+    let ParameterSchema::Directional { direction, .. } = description.parameters else {
+        return None;
+    };
+    Some(DirectionalWarmupRegistration {
+        identity: description.identity,
+        direction,
+    })
 }
 
 /// Module capabilities do not grant permission to start live.
@@ -127,6 +149,7 @@ enum ParameterSchema {
     Resistance,
     Triangles,
     Directional {
+        direction: RecommendationDirection,
         defaults: fn() -> Value,
         decode: fn(Value) -> serde_json::Result<Value>,
     },
@@ -158,6 +181,7 @@ pub fn algorithm_description(id: &str, version: &str) -> Option<AlgorithmDescrip
             identity: DirectionalTrianglesParams::<B>::IDENTITY,
             fields: DirectionalTrianglesParams::<B>::fields,
             parameters: ParameterSchema::Directional {
+                direction: if B { RecommendationDirection::Long } else { RecommendationDirection::Short },
                 defaults: || json!(DirectionalTrianglesParams::<B>::default()),
                 decode: |v| serde_json::to_value(serde_json::from_value::<DirectionalTrianglesParams<B>>(v)?),
             },
@@ -271,6 +295,34 @@ mod tests {
             common
         }
         assert_eq!(check::<true>("bullish", "bearish"), check::<false>("bearish", "bullish"));
+    }
+
+    #[test]
+    fn directional_warmup_capability_is_exact_and_does_not_expand_other_algorithms() {
+        use crate::RecommendationDirection::{Long, Short};
+        let expected = [
+            (DirectionalTrianglesParams::<true>::IDENTITY, Long),
+            (DirectionalTrianglesParams::<false>::IDENTITY, Short),
+        ];
+        for (identity, direction) in expected {
+            let registration = directional_warmup_registration(identity.algorithm_id, identity.version).unwrap();
+            assert_eq!(registration.identity, identity);
+            assert_eq!(registration.direction, direction);
+            assert_eq!(
+                directional_warmup_registration(identity.algorithm_id, identity.version),
+                Some(registration)
+            );
+            assert!(directional_warmup_registration(identity.algorithm_id, "legacy").is_none());
+        }
+        for identity in [
+            TRIANGLES_IDENTITY,
+            SPIKE_IDENTITY,
+            SPIKE_DROP_IDENTITY,
+            RESISTANCE_SHORT_IDENTITY,
+        ] {
+            assert!(directional_warmup_registration(identity.algorithm_id, identity.version).is_none());
+        }
+        assert!(directional_warmup_registration("unknown", "1").is_none());
     }
 
     #[test]

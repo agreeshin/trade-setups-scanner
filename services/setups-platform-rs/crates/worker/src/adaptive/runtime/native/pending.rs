@@ -311,6 +311,7 @@ impl AdaptiveLiveRuntime {
             lease: lease.clone(),
             supervisor,
             native: Some(native),
+            directional: None,
             plans: Vec::new(),
             cohort: BTreeSet::new(),
             barrier_attempts: 0,

@@ -26,7 +26,6 @@ use web_push::{
 };
 
 mod fixed;
-#[cfg(all(test, feature = "replay-test-support"))]
 pub(crate) use fixed::triangles::VerifiedHistory;
 
 /// One algorithm participating in a live tick. The spike checkpoint suffix

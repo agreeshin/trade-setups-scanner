@@ -596,7 +596,22 @@ async fn claim_pending_warmup_inner(
     claim_initialized_pending(pool, p, worker, initialization, attempt_seconds, fields).await
 }
 
-#[cfg(feature = "replay-test-support")]
+/// Whether this exact saved profile identity is registered for the dedicated
+/// directional warmup handler. This does not grant activation or fixed live.
+pub fn directional_warmup_supported(p: &ActiveAdaptiveSlot) -> bool {
+    let Some(version) = p.spec["algorithmVersion"].as_str() else { return false };
+    let Some(registration) = setups_domain::parameter_metadata::directional_warmup_registration(
+        &p.algorithm_id,
+        version,
+    ) else { return false };
+    p.spec["algorithmId"] == registration.identity.algorithm_id
+        && p.spec["direction"] == p.direction
+        && p.direction == match registration.direction {
+            setups_domain::RecommendationDirection::Long => "long",
+            setups_domain::RecommendationDirection::Short => "short",
+        }
+}
+
 fn directional_initialization_at(
     p: &ActiveAdaptiveSlot,
     anchor: i64,
@@ -605,22 +620,7 @@ fn directional_initialization_at(
     if anchor < 0 || anchor % 60 != 0 {
         return Err(DbError::Json("invalid directional live anchor".into()));
     }
-    let initialization = LiveInitialization {
-        version: 1,
-        anchor_close_unix: anchor,
-        // As for native admission, the instrument owns its canonical history origin.
-        detector_from_open_unix: 0,
-        emit_from_close_unix: anchor.checked_add(60)
-            .ok_or_else(|| DbError::Json("directional live anchor overflow".into()))?,
-    };
-    let identity = match p.direction.as_str() {
-        "long" => DirectionalTrianglesParams::<true>::IDENTITY,
-        "short" => DirectionalTrianglesParams::<false>::IDENTITY,
-        _ => return Ok(None),
-    };
-    if p.algorithm_id != identity.algorithm_id || p.spec["algorithmId"] != identity.algorithm_id
-        || p.spec["algorithmVersion"] != identity.version || p.spec["direction"] != p.direction
-    {
+    if !directional_warmup_supported(p) {
         return Ok(None);
     }
     let winner = &p.result["best"]["params"];
@@ -632,11 +632,30 @@ fn directional_initialization_at(
     } else {
         serde_json::from_value::<DirectionalTrianglesParams<false>>(winner.clone()).map_err(crate::json_error)?;
     }
+    let initialization = match p.live_initialization.clone() {
+        Some(initialization) => initialization,
+        None => LiveInitialization {
+            version: 1,
+            anchor_close_unix: anchor,
+            // The instrument owns its canonical history origin.
+            detector_from_open_unix: 0,
+            emit_from_close_unix: anchor.checked_add(60)
+                .ok_or_else(|| DbError::Json("directional live anchor overflow".into()))?,
+        },
+    };
+    if initialization.version != 1
+        || initialization.anchor_close_unix < 0
+        || initialization.anchor_close_unix % 60 != 0
+        || initialization.detector_from_open_unix != 0
+        || initialization.anchor_close_unix.checked_add(60)
+            != Some(initialization.emit_from_close_unix)
+    {
+        return Err(DbError::Json("invalid persisted directional live initialization".into()));
+    }
     Ok(Some(initialization))
 }
 
-#[cfg(feature = "replay-test-support")]
-pub async fn claim_directional_fixture(
+pub async fn claim_directional_warmup_at(
     pool: &PgPool,
     pending: &PendingAdaptiveSlot,
     worker: &str,
@@ -658,6 +677,16 @@ pub async fn claim_directional_fixture(
     recover_pending_warmups(pool, &p.owner_id).await?;
     claim_initialized_pending(pool, p, worker, initialization, DEFAULT_INITIALIZATION_ATTEMPT_SECONDS,
         &mut claim_diagnostics(pending, worker)).await
+}
+
+#[cfg(feature = "replay-test-support")]
+pub async fn claim_directional_fixture(
+    pool: &PgPool,
+    pending: &PendingAdaptiveSlot,
+    worker: &str,
+    anchor: i64,
+) -> Result<Option<WarmupLease>, DbError> {
+    claim_directional_warmup_at(pool, pending, worker, anchor).await
 }
 
 async fn claim_initialized_pending(
@@ -3484,7 +3513,6 @@ pub(super) async fn supersede_pending(
 mod tests {
     use super::*;
 
-    #[cfg(feature = "replay-test-support")]
     #[test]
     fn directional_initialization_at_checks_identity_winner_and_anchor() {
         use setups_domain::triangles::DirectionalTrianglesParams;
@@ -3502,6 +3530,7 @@ mod tests {
                 live_initialization: None, live_readiness: vec![],
             };
             for anchor in [0, 3600] {
+                assert!(directional_warmup_supported(&p));
                 assert_eq!(directional_initialization_at(&p, anchor).unwrap(), Some(LiveInitialization {
                     version: 1, anchor_close_unix: anchor, detector_from_open_unix: 0,
                     emit_from_close_unix: anchor + 60,
@@ -3521,11 +3550,43 @@ mod tests {
             wrong = p.clone();
             wrong.direction = "unknown".into();
             assert_eq!(directional_initialization_at(&wrong, 3600).unwrap(), None);
+            assert!(!directional_warmup_supported(&wrong));
             p.params = json!({"atrPeriod":0});
             assert_eq!(directional_initialization_at(&p, 3600).unwrap(), None);
             p.result["best"]["params"] = p.params.clone();
             assert!(directional_initialization_at(&p, 3600).is_err());
         }
+        let legacy = ActiveAdaptiveSlot {
+            owner_id: "fixture".into(), algorithm_id: "triangles".into(),
+            slot_id: 1, generation_id: 2, study_id: 3, config_revision: 1,
+            min_setups_per_day: 1.0, direction: "long".into(),
+            spec: json!({"algorithmId":"triangles","algorithmVersion":"1","direction":"long"}),
+            result: json!({"best":{"params":{}}}), params: json!({}), analytics: json!({}),
+            selected_cell: Value::Null, mean_expectancy: 0.0, external_name: String::new(),
+            live_initialization: None, live_readiness: vec![],
+        };
+        assert!(!directional_warmup_supported(&legacy));
+        assert_eq!(directional_initialization_at(&legacy, 3600).unwrap(), None);
+    }
+
+    #[test]
+    fn directional_initialization_reuses_and_validates_durable_anchor() {
+        use setups_domain::triangles::DirectionalTrianglesParams;
+        let identity = DirectionalTrianglesParams::<true>::IDENTITY;
+        let saved = LiveInitialization { version: 1, anchor_close_unix: 1200,
+            detector_from_open_unix: 0, emit_from_close_unix: 1260 };
+        let mut p = ActiveAdaptiveSlot {
+            owner_id: "fixture".into(), algorithm_id: identity.algorithm_id.into(),
+            slot_id: 1, generation_id: 2, study_id: 3, config_revision: 1,
+            min_setups_per_day: 1.0, direction: "long".into(),
+            spec: json!({"algorithmId":identity.algorithm_id,"algorithmVersion":identity.version,"direction":"long"}),
+            result: json!({"best":{"params":{}}}), params: json!({}), analytics: json!({}),
+            selected_cell: Value::Null, mean_expectancy: 0.0, external_name: String::new(),
+            live_initialization: Some(saved.clone()), live_readiness: vec![],
+        };
+        assert_eq!(directional_initialization_at(&p, 3600).unwrap(), Some(saved));
+        p.live_initialization.as_mut().unwrap().emit_from_close_unix += 60;
+        assert!(directional_initialization_at(&p, 3600).is_err());
     }
 
     #[test]

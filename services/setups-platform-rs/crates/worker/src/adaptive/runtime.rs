@@ -22,6 +22,7 @@ mod enrichment;
 mod diagnostics;
 mod supervision;
 mod admission;
+mod directional;
 pub(super) mod native;
 use setups_db::diagnostics::{self as lifecycle,Level};
 use profile::{LiveProfile,RecommendationEnvelope};
@@ -101,6 +102,7 @@ fn preparation_source_ready<'a>(state:&AdaptiveRuntime,plans:impl Iterator<Item=
     found
 }
 struct Warmup {
+    directional:Option<directional::Progress>,
     pending:live::PendingAdaptiveSlot,
     native:Option<native::Pending>,
     lease:live::WarmupLease,
@@ -116,6 +118,7 @@ struct Warmup {
     progress_reported_at:Instant,
 }
 pub struct AdaptiveLiveRuntime {
+    directional_warmup:bool,
     warm_pairs: u64,
     try_extra: Option<crate::live::TryLiveExtra>,
     state:AdaptiveRuntime,
@@ -133,7 +136,7 @@ pub struct AdaptiveLiveRuntime {
 }
 impl AdaptiveLiveRuntime {
     pub fn new(limits:AdaptiveRuntimeLimits)->Self {
-        Self {warm_pairs:0,try_extra:None,state:AdaptiveRuntime::new(limits),native:Default::default(),native_followup:false,warmup:None,
+        Self {directional_warmup:false,warm_pairs:0,try_extra:None,state:AdaptiveRuntime::new(limits),native:Default::default(),native_followup:false,warmup:None,
             worker:format!("adaptive-live-{}-{:016x}",std::process::id(),rand::random::<u64>()),next_pending:0,cold_schedule:schedule::ColdSchedule::default(),join_cursor:0,peak_staging_epochs:0,preparation:Default::default(),diagnostic_summary_at:Instant::now(),admission_wait_reported:false}
     }
     pub fn peak_staging_epochs(&self)->usize {self.peak_staging_epochs}
@@ -263,15 +266,7 @@ impl AdaptiveLiveRuntime {
         Ok(())
     }
     async fn refresh_warmup(&mut self,pool:&PgPool,data_pool:&PgPool,pending:Vec<live::PendingAdaptiveSlot>,native_pending:Option<Vec<live::resistance::PendingSlotProjection>>,catalog:&[CatalogInstrument],active:&[SymbolPlan],slots:&[Arc<ActiveAdaptiveSlot>],target:i64,stopped:&AtomicBool)->Result<(),WorkerError> {
-        self.refresh_warmup_inner(pool,data_pool,pending,native_pending,catalog,active,slots,target,stopped,
-            #[cfg(all(test, feature = "replay-test-support"))] false,
-        ).await
-    }
-    async fn refresh_warmup_inner(&mut self,pool:&PgPool,data_pool:&PgPool,pending:Vec<live::PendingAdaptiveSlot>,native_pending:Option<Vec<live::resistance::PendingSlotProjection>>,catalog:&[CatalogInstrument],active:&[SymbolPlan],slots:&[Arc<ActiveAdaptiveSlot>],target:i64,stopped:&AtomicBool,
-        #[cfg(all(test, feature = "replay-test-support"))] replay:bool,
-    )->Result<(),WorkerError> {
-        #[cfg(all(test, feature = "replay-test-support"))]
-        if replay && stopped.load(Ordering::SeqCst) {
+        if self.directional_warmup && stopped.load(Ordering::SeqCst) {
             self.shutdown_warmup(pool).await?;
             return Ok(());
         }
@@ -286,6 +281,7 @@ impl AdaptiveLiveRuntime {
                 && p.profile.config_revision==warmup.lease.config_revision);
             warmup.supervisor.permit().check()?;
             if current {
+                if warmup.directional.is_some() {return Ok(());}
                 // A waiting sibling may have joined while this candidate was
                 // warming. Refresh only durable control fields, NEVER origins
                 // or reconstructed scalar state from the candidate's recipe.
@@ -321,12 +317,11 @@ impl AdaptiveLiveRuntime {
             if stopped.load(Ordering::SeqCst) {return Ok(());}
             let index=admission::candidate_index(self.next_pending,offset,pending_count);
             let mut candidate=pending[index].claim_metadata();
-            #[cfg(all(test, feature = "replay-test-support"))]
-            let directional = replay && matches!(candidate.profile.algorithm_id.as_str(), "triangles_bullish" | "triangles_bearish");
+            let directional = live::directional_warmup_supported(&candidate.profile);
+            if directional && (!self.directional_warmup || candidate.warmup_status=="ready") {continue;}
             let claim = async {
-                #[cfg(all(test, feature = "replay-test-support"))]
                 if directional {
-                    return live::claim_directional_fixture(pool,&candidate,&self.worker,target).await;
+                    return live::claim_directional_warmup_at(pool,&candidate,&self.worker,target).await;
                 }
                 live::claim_pending_warmup_at(pool,&candidate,&self.worker,target).await
             };
@@ -351,10 +346,9 @@ impl AdaptiveLiveRuntime {
             // The claim, not the pre-claim pending DTO, owns the stable anchor.
             candidate.profile.live_initialization=Some(lease.initialization.clone());
             let started=Instant::now();
-            #[cfg(all(test, feature = "replay-test-support"))]
             if directional {
                 let candidate_key=json!([lease.owner_id,lease.algorithm_id,lease.slot_id,lease.generation_id,lease.config_revision]).to_string();
-                self.warmup=Some(Warmup {pending:candidate,native:None,lease,supervisor,plans:vec![],candidate_key,
+                self.warmup=Some(Warmup {pending:candidate,native:None,directional:Some(Default::default()),lease,supervisor,plans:vec![],candidate_key,
                     cohort,barrier_attempts:0,waiting:BTreeMap::new(),retired:BTreeMap::new(),started,progress_reported_at:started});
                 if stopped.load(Ordering::SeqCst) {self.shutdown_warmup(pool).await?;}
                 return Ok(());
@@ -371,7 +365,7 @@ impl AdaptiveLiveRuntime {
                         .map(|p|(instrument_key(&p.instrument),if p.catalog_id==0 {"unavailable_catalog".into()}else{"not_listed".into()})).collect();
                     let retired=plans.iter().filter(|p|!p.specs.iter().any(|s|s.key()==candidate_key) && !p.specs.iter().any(|s|s.publish_enabled))
                         .map(|p|(instrument_key(&p.instrument),if p.catalog_id==0 {"unavailable_catalog".into()}else{"not_listed".into()})).collect();
-                    self.warmup=Some(Warmup {pending:candidate,native:None,lease,supervisor,plans,candidate_key,cohort:cohort.clone(),barrier_attempts:0,waiting,retired,started,progress_reported_at:started});
+                    self.warmup=Some(Warmup {pending:candidate,native:None,directional:None,lease,supervisor,plans,candidate_key,cohort:cohort.clone(),barrier_attempts:0,waiting,retired,started,progress_reported_at:started});
                     let mut fields=diagnostics::warmup_fields(self.warmup.as_ref().unwrap(),&self.state,target);
                     fields["stage"]="plan_build".into();fields["outcome"]="admitted".into();
                     lifecycle::emit(Level::Info,"adaptive_warmup_plan_finished",fields);
@@ -704,8 +698,8 @@ impl AdaptiveLiveRuntime {
         let mut cold=self.cold_plans(&active,target,&completed);
         let serving_live = active.iter().any(|plan| self.state.is_current(&plan.epoch, target-1800));
         let started=Instant::now();
-        let mut pages=0;
-        let mut cold_progress=false;
+        let mut pages=self.directional_tick(pool,data_pool,client,&catalog,stopped,started,!cold.is_empty()).await?;
+        let mut cold_progress=pages>0;
         while !cold.is_empty() && pages<self.state.limits.warmup_pages_per_turn && started.elapsed()<WARMUP_TIME_SLICE && !stopped.load(Ordering::SeqCst) {
             let wave_started = Instant::now();
             self.check_supervision()?;
@@ -819,7 +813,7 @@ impl AdaptiveLiveRuntime {
         // reference/body readiness may now enter the shared promotion CAS.
         trace.enter("native_promotion");
         self.native_promotion_tick(pool,data_pool,client,&catalog,target,stopped).await?;
-        let delay = scan_delay(cold_progress,!cold.is_empty());
+        let delay = scan_delay(cold_progress,!cold.is_empty() || self.warmup.as_ref().is_some_and(|w|w.directional.is_some()));
         self.native_followup = more && !followup && delay == SCAN_DELAY;
         Ok(if self.native_followup { Duration::ZERO } else { delay })
     }
@@ -923,7 +917,7 @@ impl AdaptiveLiveRuntime {
         first_error.map_or(Ok(()),Err)
     }
     async fn try_promote(&mut self,pool:&PgPool,_active:&[Arc<ActiveAdaptiveSlot>],_catalog:&[CatalogInstrument],frontier:i64,stopped:&AtomicBool)->Result<(),WorkerError> {
-        if self.warmup.as_ref().is_some_and(|owner|owner.native.is_some()) {return Ok(());}
+        if self.warmup.as_ref().is_some_and(|owner|owner.native.is_some() || owner.directional.is_some()) {return Ok(());}
         self.check_supervision()?;
         let Some(warmup)=self.warmup.as_ref() else {return Ok(());};
         let promotion_started=Instant::now();
@@ -1089,6 +1083,7 @@ pub(crate) async fn adaptive_live_loop(data_pool:PgPool,control_pool:PgPool,clie
     let scan_pool=control_pool;let scan_data_pool=data_pool.clone();let scan_stopped=stopped.clone();let scan_notify=notify.clone();
     let scan=async move {
         let mut owner=AdaptiveLiveRuntime::new(AdaptiveRuntimeLimits::default()).with_extra_workers(try_extra);
+        owner.directional_warmup=std::env::var("ADAPTIVE_DIRECTIONAL_WARMUP").as_deref()==Ok("1");
         lifecycle::emit(Level::Info,"adaptive_runtime_started",json!({"runtime_instance":owner.worker}));
         while !scan_stopped.load(Ordering::SeqCst) {
             let tick=owner.tick_with_delay(&scan_data_pool,&scan_pool,&client,&scan_stopped,chrono::Utc::now().timestamp()).await;
@@ -1376,7 +1371,7 @@ mod tests {
         owner.state.install(&f.epoch,&plan.specs).unwrap();feed(&mut owner.state,&f.epoch,&f.instrument,&f.bars,f.frontier).unwrap();
         let checkpoint=owner.state.checkpoint_for(&f.epoch,&incumbent_key).unwrap();let history_bytes=owner.retained_history_bytes();
         let supervisor=supervision::Supervisor::fixture(&lease);let permit=supervisor.permit().clone();
-        owner.warmup=Some(Warmup {pending:live::PendingAdaptiveSlot {profile,expected_active_generation_id:Some(1),warmup_status:"warming".into(),readiness_frontier:None},native:None,lease,supervisor,
+        owner.warmup=Some(Warmup {pending:live::PendingAdaptiveSlot {profile,expected_active_generation_id:Some(1),warmup_status:"warming".into(),readiness_frontier:None},native:None,directional:None,lease,supervisor,
              plans:vec![plan.clone()],candidate_key:candidate_key.clone(),cohort:BTreeSet::new(),barrier_attempts:0,waiting:BTreeMap::new(),retired:BTreeMap::new(),started:Instant::now(),progress_reported_at:Instant::now()});
         let trace=diagnostics::TickTrace::new("owned-drain-test");
         let (_,fields)=diagnostics::failure_report(invalid("history_lookup_evicted: fixture"),&Ok(true),trace.fields(&owner,f.frontier));
