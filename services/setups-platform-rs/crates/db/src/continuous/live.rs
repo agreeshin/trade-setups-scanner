@@ -2154,12 +2154,20 @@ pub async fn join_triangle_fixture(pool:&PgPool,database:&str,p:&ActiveAdaptiveS
 }
 
 #[cfg(feature = "replay-test-support")]
+async fn triangle_writer_blocked(reader:&mut sqlx::PgConnection,pid:i32,waiting:i32) -> Result<(),DbError> {
+    while !sqlx::query_scalar::<_,bool>("select $1::int = any(pg_blocking_pids($2))")
+        .bind(pid).bind(waiting).fetch_one(&mut *reader).await? {}
+    Ok(())
+}
+
+#[cfg(feature = "replay-test-support")]
 pub async fn cold_triangle_fixture(pool:&PgPool,database:&str,p:&ActiveAdaptiveSlot,peers:[&ActiveTriangleCheckpoint;2],
-    old:&ActiveTriangleCheckpoint,through:i64,page:&(i64,Vec<u8>,setups_indicators::Identity,Option<i64>))
+    old:&ActiveTriangleCheckpoint,through:i64,page:&(i64,Vec<u8>,setups_indicators::Identity,Option<i64>),
+    race:Option<(bool,&ActiveTriangleCheckpoint,&(i64,Vec<u8>,setups_indicators::Identity,Option<i64>))>)
     -> Result<ActiveTriangleCheckpoint,DbError> {
     use sqlx::Acquire;
     let mut conn = pool.acquire().await?;
-    triangle_fixture_pid(&mut conn,database).await?;
+    let observer = triangle_fixture_pid(&mut conn,database).await?;
     let (at,bytes,source,raw) = page;
     let check = async |tx:&mut Transaction<'_,Postgres>,count:i64| {
         for peer in peers { assert_eq!(read_active_triangle(tx,p,peer.instrument_id).await?.as_ref(),Some(peer)); }
@@ -2172,6 +2180,42 @@ pub async fn cold_triangle_fixture(pool:&PgPool,database:&str,p:&ActiveAdaptiveS
         assert_eq!(counts,(count,count,0,0));
         Ok::<_,DbError>(())
     };
+    if let Some((rollback_first,alternate,short)) = race {
+        assert!(old.body.is_empty() && alternate.body.is_empty());
+        assert_eq!((old.instrument_id,&old.source),(alternate.instrument_id,&alternate.source));
+        assert_ne!(short.0,*at);
+        assert_ne!(short.3,*raw);
+        let mut writer = pool.acquire().await?;
+        let mut contender = pool.acquire().await?;
+        let pid = triangle_fixture_pid(&mut writer,database).await?;
+        let waiting = triangle_fixture_pid(&mut contender,database).await?;
+        assert_eq!(BTreeSet::from([pid,observer,waiting]).len(),3);
+        // The long page must win both scenarios, but from different writers.
+        let (first,a,second,b) = if rollback_first {(alternate,short,old,page)} else {(old,page,alternate,short)};
+        let mut one = writer.begin().await?;
+        let mut two = contender.begin().await?;
+        check(&mut one,0).await?;
+        check(&mut two,0).await?;
+        assert!(move_triangle_in(&mut one,p,first,&a.2,a.0,&a.1,a.3,first.catch_up_through).await?);
+        check(&mut one,1).await?;
+        let staged = read_active_triangle(&mut one,p,old.instrument_id).await?.unwrap();
+        assert_eq!((staged.cursor,&staged.body,staged.emit_from),(a.0,&a.1,a.0+60));
+        check(&mut two,0).await?;
+        let mut competing = std::pin::pin!(async {
+            let won = move_triangle_in(&mut two,p,second,&b.2,b.0,&b.1,b.3,second.catch_up_through).await?;
+            two.commit().await?;
+            Ok::<_,DbError>(won)
+        });
+        tokio::select! {
+            early = &mut competing => panic!("cold writer finished before lock release: {early:?}"),
+            proof = tokio::time::timeout(std::time::Duration::from_millis(750),triangle_writer_blocked(&mut conn,pid,waiting)) =>
+                proof.expect("no observed cold writer lock dependency")?,
+        }
+        if rollback_first { one.rollback().await?; } else { one.commit().await?; }
+        let won = tokio::time::timeout(std::time::Duration::from_secs(3),competing).await
+            .expect("cold writer did not finish after lock release")?;
+        assert_eq!(won,rollback_first);
+    } else {
     for commit in [false,true] {
         let mut tx = conn.begin().await?;
         check(&mut tx,i64::from(!old.body.is_empty())).await?;
@@ -2186,6 +2230,7 @@ pub async fn cold_triangle_fixture(pool:&PgPool,database:&str,p:&ActiveAdaptiveS
         assert!(move_triangle_in(&mut tx,p,old,source,*at,bytes,*raw,Some(through)).await?);
         check(&mut tx,1).await?;
         if commit { tx.commit().await?; } else { tx.rollback().await?; }
+    }
     }
     let mut tx = conn.begin().await?;
     assert!(!move_triangle_in(&mut tx,p,old,source,*at,bytes,*raw,Some(through)).await?);
@@ -2391,11 +2436,7 @@ pub async fn lost_triangle_ack_fixture(pool: &PgPool, database: &str, rollback_f
         second.commit().await?;
         Ok::<_,DbError>(won)
     });
-    let blocked = async {
-        while !sqlx::query_scalar::<_,bool>("select $1::int = any(pg_blocking_pids($2))")
-            .bind(pid).bind(waiting).fetch_one(&mut *reader).await? {}
-        Ok::<_,DbError>(())
-    };
+    let blocked = triangle_writer_blocked(&mut reader,pid,waiting);
     tokio::select! {
         early = &mut competing => panic!("second writer finished before lock release: {early:?}"),
         proof = tokio::time::timeout(std::time::Duration::from_millis(750),blocked) =>

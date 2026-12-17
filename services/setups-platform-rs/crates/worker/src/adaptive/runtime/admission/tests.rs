@@ -531,7 +531,17 @@ async fn check_directional_prefix<const B: bool>(pool: &PgPool, candidate: &live
                     }
                     assert_eq!(page.3,previous.filter(|&t| t>head.cursor));
                     assert_eq!(page.1,live::triangle_body(uninterrupted.encode_checkpoint(&page.2).unwrap(),gap,active.generation_id,previous));
-                    head=live::cold_triangle_fixture(pool,database,&active,[&peer,&advanced],&head,through,&page).await.unwrap();
+                    let alternate;
+                    let short;
+                    let competing = if revise_signal {
+                        assert!(!batch);
+                        let earlier = through-4*60;
+                        alternate = VerifiedHistory::capture_waiting_triangle::<B>(&market,&cold,&active,peer.watermark,earlier).await.unwrap().unwrap();
+                        short = VerifiedHistory::catch_up_triangle::<B>(&market,&cold,&alternate,earlier).await.unwrap();
+                        assert_eq!((short.0,short.3),(earlier,Some(anchor)));
+                        Some((race.unwrap().1,&alternate,&short))
+                    } else { None };
+                    head=live::cold_triangle_fixture(pool,database,&active,[&peer,&advanced],&head,through,&page,competing).await.unwrap();
                 }
                 assert_eq!(previous,Some(through-120));
                 assert!(head.emit_from>head.watermark+60);
@@ -994,6 +1004,9 @@ async fn directional_claim_shared_lane_pg() {
         }
     }
     directional_case(true,Some(false),false,Mean,Some(16),false,None,true).await;
+    for rollback_first in [false,true] {
+        directional_case(true,Some(rollback_first),true,Mean,Some(16),false,None,true).await;
+    }
     directional_case(true,Some(false),false,Mean,Some(16),true,None,true).await;
     directional_case(true,Some(true),false,Mean,Some(16),true,None,true).await;
     for gap in [13,14,16] { directional_lane(true,Some(false),false,Mean,Some(gap),false).await; }
@@ -1119,7 +1132,8 @@ async fn directional_case(fresh: bool, rollback_first: Option<bool>, revise_sign
                 params["gapRightMinutes"] = json!(0);
                 params["touchAtr"] = json!(0.01);
             }
-            let (spec,outcome) = directional_outcome(spec,params,mode,revise_signal,gap);
+            // Multi-instrument races vary writer order, not the forecast recipe.
+            let (spec,outcome) = directional_outcome(spec,params,mode,revise_signal && !multi,gap);
             let study:i64 = sqlx::query_scalar("insert into optimization_studies(owner_id,algorithm_id,status,spec,progress,origin) values($1,$2,'completed',$3,'{}','continuous') returning id")
                 .bind(owner).bind(id).bind(&spec).fetch_one(&pool).await.unwrap();
             let generation:i64 = sqlx::query_scalar("insert into continuous_generations(owner_id,algorithm_id,slot_id,study_id,config_revision,lease_token,status,phase,spec,result,accepted,execution_started_at,observation_cutoff) values($1,$2,$3,$4,1,1,'completed','completed',$5,$6,true,now(),180) returning id")
