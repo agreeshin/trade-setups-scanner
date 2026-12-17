@@ -383,6 +383,23 @@ impl VerifiedHistory<'_> {
         Ok((next,bytes,source,signals))
     }
 
+    /// Detached origin only. Never persist it as a consumed checkpoint.
+    pub(crate) async fn capture_waiting_triangle<const B: bool>(market:&MarketDataClient,instrument:&CatalogInstrument,
+        profile:&setups_db::continuous::ActiveAdaptiveSlot,watermark:i64,through:i64)
+        -> Result<Option<setups_db::continuous::live::ActiveTriangleCheckpoint>,WorkerError> {
+        if profile.algorithm_id!=DirectionalTrianglesParams::<B>::IDENTITY.algorithm_id || through<watermark
+            || watermark<0 || watermark%60!=0 || through%60!=0 || through.checked_add(60).is_none() {
+            return Err(super::invalid("invalid triangle cold frontier"));
+        }
+        let Some(source)=Self::capture(market,instrument,through).await? else { return Ok(None) };
+        Ok(Some(setups_db::continuous::live::ActiveTriangleCheckpoint {
+            catch_up_through:Some(through),gap_minutes:setups_db::continuous::live::triangle_gap(&profile.analytics)?,
+            generation_id:profile.generation_id,control_revision:profile.config_revision,watermark,
+            algorithm_id:profile.algorithm_id.clone(),instrument_id:instrument.id,cursor:source.canonical_start,
+            source,emit_from:watermark+60,winner:profile.params.clone(),body:Vec::new(),
+        }))
+    }
+
     /// Catch-up consumes candidate or waiting raws without handing any to the publication path.
     pub(crate) async fn catch_up_triangle<const B: bool>(market: &MarketDataClient,
         instrument: &CatalogInstrument, anchor: &setups_db::continuous::live::ActiveTriangleCheckpoint,
@@ -393,8 +410,10 @@ impl VerifiedHistory<'_> {
             return Err(super::invalid("invalid triangle catch-up frontier"));
         }
         let end = if waiting { frontier.min(anchor.cursor.saturating_add(super::PAGE_BARS as i64*MINUTE_SECONDS)) } else { frontier };
-        let (_,previous) = setups_db::continuous::live::triangle_parts(&anchor.body,anchor.gap_minutes,
-            anchor.generation_id,anchor.source.canonical_start,anchor.cursor)?;
+        let previous = if anchor.body.is_empty() { None } else {
+            setups_db::continuous::live::triangle_parts(&anchor.body,anchor.gap_minutes,
+                anchor.generation_id,anchor.source.canonical_start,anchor.cursor)?.1
+        };
         let mut cluster = anchor.gap_minutes.map(|gap| setups_analytics::CausalCluster::new(gap*60,previous))
             .transpose().map_err(|e| super::invalid(e.to_string()))?;
         let (at,body,source) = Self::scan_active_page::<B>(market,instrument,anchor,end,true,|setup| {
@@ -416,8 +435,20 @@ impl VerifiedHistory<'_> {
         if from < 0 || end <= from || end-from > super::PAGE_BARS as i64 * MINUTE_SECONDS {
             return Err(super::invalid("invalid active triangle page"));
         }
-        let (mut detector,captured) = Self::restore_with_token::<B>(market,instrument,old,muted).await?;
-        let (_,mut last) = setups_db::continuous::live::triangle_parts(&old.body,old.gap_minutes,old.generation_id,old.source.canonical_start,from)?;
+        let history = VerifiedHistory { source:&old.source,instrument };
+        let (mut detector,captured,mut last) = if muted && old.body.is_empty() {
+            if old.catch_up_through.is_none() || from!=old.source.canonical_start || old.instrument_id!=instrument.id
+                || old.algorithm_id!=DirectionalTrianglesParams::<B>::IDENTITY.algorithm_id || old.source.venue!=instrument.exchange
+                || old.source.instrument!=format!("{}:{}",instrument.category,instrument.symbol) {
+                return Err(super::invalid("invalid triangle cold source"));
+            }
+            let params = serde_json::from_value(old.winner.clone())?;
+            (TriangleDetector::new_directional::<B>(params,from).map_err(super::detector)?,history.token(&old.source)?,None)
+        } else {
+            let (detector,token) = Self::restore_with_token::<B>(market,instrument,old,muted).await?;
+            let (_,last) = setups_db::continuous::live::triangle_parts(&old.body,old.gap_minutes,old.generation_id,old.source.canonical_start,from)?;
+            (detector,token,last)
+        };
         let limit = ((end-from)/MINUTE_SECONDS) as u32;
         let query = CandlesQuery { instrument_id:instrument.id, from_unix:from, to_unix:end,
             after_unix:None, limit:Some(limit) };
@@ -437,7 +468,6 @@ impl VerifiedHistory<'_> {
             candles.push(SnapshotCandle { instrument_id:row.instrument_id,open_time_unix:c.open_time_unix,
                 open:c.open,high:c.high,low:c.low,close:c.close,volume:c.volume,quote_turnover:c.quote_turnover });
         }
-        let history = VerifiedHistory { source:&old.source,instrument };
         // Appends before the read are allowed. Validate the extended prefix from the pre-read token.
         let confirmed = history.verify(market,captured,end,end).await?;
         let mut source = old.source.clone();

@@ -264,9 +264,11 @@ async fn check_directional_prefix<const B: bool>(pool: &PgPool, candidate: &live
     let inserts = revision.clone();
     let post_read = expected_revision.clone();
     let app = Router::new().route("/v1/candles",get(move |Query(q):Query<std::collections::HashMap<String,i64>>| {
-        let late = multi && q["instrumentId"]==id+100;
+        let cold = multi && q["instrumentId"]==id+200;
+        let late = cold || (multi && q["instrumentId"]==id+100);
         if late {
-            assert!(q["fromUnix"]>=anchor && q["toUnix"]<=through+60 && q["limit"]<=1000);
+            assert!(q["fromUnix"]>=if cold {shift+2880} else {anchor});
+            assert!(q["toUnix"]<=through+60 && q["limit"]<=1000);
         } else if q["fromUnix"] == advanced_at && q["toUnix"] == page_end && *publishing.borrow() {
             // A new candle at the exclusive page end does not invalidate the signal page.
             assert_eq!(inserts.send_replace(2),1);
@@ -281,7 +283,7 @@ async fn check_directional_prefix<const B: bool>(pool: &PgPool, candidate: &live
             });
         }
         async move {
-        let id = if late {id+100} else {id};
+        let id = if cold {id+200} else if late {id+100} else {id};
         assert_eq!(q["instrumentId"],id);
         let range = match (q["fromUnix"]-shift,q["toUnix"]-shift,q["limit"]) {
             (3840,63600,996) if multi => 0..996,
@@ -312,7 +314,7 @@ async fn check_directional_prefix<const B: bool>(pool: &PgPool, candidate: &live
         let previous = *previous_revision.borrow();
         async move {
             let guard = &body["readGuards"][0];
-            let id = if multi && guard["instrumentId"]==id+100 {id+100} else {id};
+            let id = if multi && guard["instrumentId"]==id+200 {id+200} else if multi && guard["instrumentId"]==id+100 {id+100} else {id};
             assert_eq!(guard["instrumentId"],id);
             let token = json!({"epoch":"fixture","revision":rev.to_string()});
             if !guard["previous"].is_null() {
@@ -502,6 +504,44 @@ async fn check_directional_prefix<const B: bool>(pool: &PgPool, candidate: &live
             let advanced = live::advance_joined_triangle_fixture(pool,database,&active,&joined,next,&source,&bytes).await.unwrap();
             let restored = VerifiedHistory::restore_active_triangle::<B>(&market,&second,&advanced).await.unwrap();
             assert_eq!(restored.encode_checkpoint(&source).unwrap(),reference.encode_checkpoint(&source).unwrap());
+            if !swap {
+                expected_revision.send(2).unwrap();
+                let cold = CatalogInstrument {id:id+200,symbol:"WAIT".into(),..instrument.clone()};
+                let mut head = VerifiedHistory::capture_waiting_triangle::<B>(&market,&cold,&active,peer.watermark,through).await.unwrap().unwrap();
+                assert!(head.body.is_empty());
+                assert_eq!(head.cursor,shift+2880);
+                let mut uninterrupted = TriangleDetector::new_directional::<B>(serde_json::from_value(active.params.clone()).unwrap(),head.cursor).unwrap();
+                let mut previous = None;
+                let mut index = 0;
+                for count in if batch { &[1000,1000,28][..] } else { &[28][..] } {
+                    assert!(VerifiedHistory::restore_active_triangle::<B>(&market,&cold,&head).await.is_err());
+                    if *count==28 {
+                        tail_fault.send(true).unwrap();
+                        assert!(VerifiedHistory::catch_up_triangle::<B>(&market,&cold,&head,through).await.unwrap_err()
+                            .to_string().contains("triangle history changed or unproven"));
+                        tail_fault.send(false).unwrap();
+                    }
+                    let page = VerifiedHistory::catch_up_triangle::<B>(&market,&cold,&head,through).await.unwrap();
+                    assert_eq!(page.0,head.cursor+count*60);
+                    while uninterrupted.next_open_at()<page.0 {
+                        for signal in uninterrupted.step(uninterrupted.next_open_at(),Some(rows[index%16])).unwrap() {
+                            previous=Some(signal.close_time_unix);
+                        }
+                        index+=1;
+                    }
+                    assert_eq!(page.3,previous.filter(|&t| t>head.cursor));
+                    assert_eq!(page.1,live::triangle_body(uninterrupted.encode_checkpoint(&page.2).unwrap(),gap,active.generation_id,previous));
+                    head=live::cold_triangle_fixture(pool,database,&active,[&peer,&advanced],&head,through,&page).await.unwrap();
+                }
+                assert_eq!(previous,Some(through-120));
+                assert!(head.emit_from>head.watermark+60);
+                let (next,bytes,source) = VerifiedHistory::prepare_active_page::<B>(&market,&cold,&head,through+60).await.unwrap();
+                assert!(uninterrupted.step(through,Some(rows[12])).unwrap().is_empty());
+                assert_eq!(bytes,live::triangle_body(uninterrupted.encode_checkpoint(&source).unwrap(),gap,active.generation_id,previous));
+                let saved = live::advance_joined_triangle_fixture(pool,database,&active,&head,next,&source,&bytes).await.unwrap();
+                let restored = VerifiedHistory::restore_active_triangle::<B>(&market,&cold,&saved).await.unwrap();
+                assert_eq!(restored.encode_checkpoint(&source).unwrap(),uninterrupted.encode_checkpoint(&source).unwrap());
+            }
         };
         tokio::select! { () = check => (), result = &mut server => panic!("loopback stopped: {result:?}") }
         return lease.clone();
