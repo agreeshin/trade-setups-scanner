@@ -1,23 +1,25 @@
-// Invoked by triangle_browser_pg_http_manual against its disposable Rust server.
+// Invoked against a disposable Rust server; Rust runs the scheduler between configure and profiles.
 import assert from "node:assert/strict";
 import { chromium, expect } from "@playwright/test";
 import { createServer } from "vite";
 
 const api = process.argv[2];
+const mode = process.argv[3] ?? "manual";
+assert.ok(["manual", "configure", "profiles"].includes(mode));
 assert.match(api, /^http:\/\/127\.0\.0\.1:\d+$/);
 const web = await createServer({ envFile: false, server: { host: "127.0.0.1", port: 0, hmr: false }, logLevel: "error" });
-let browser;
+let browser, page;
 try {
   await web.listen();
   const origin = new URL(web.resolvedUrls.local[0]).origin;
   browser = await chromium.launch();
-  const page = await browser.newPage({ timezoneId: "UTC", serviceWorkers: "block" });
+  page = await browser.newPage({ timezoneId: "UTC", serviceWorkers: "block" });
   page.setDefaultTimeout(10000);
   const errors = [];
   const posts = [];
   const sides = [
-    { id: "triangles_bullish", direction: "long", symbol: "ABC", instrumentId: 42, frames: ["2m", "1m"] },
-    { id: "triangles_bearish", direction: "short", symbol: "DEF", instrumentId: 43, frames: ["1m", "2m"] },
+    { id: "triangles_bullish", direction: "long", symbol: "ABC", instrumentId: 42, frames: ["2m", "1m"], initialThreshold: 0.6, threshold: 0.7 },
+    { id: "triangles_bearish", direction: "short", symbol: "DEF", instrumentId: 43, frames: ["1m", "2m"], initialThreshold: 0.8, threshold: 0.9 },
   ];
   let active;
   page.on("pageerror", (error) => errors.push(error.message));
@@ -27,24 +29,35 @@ try {
     const path = url.pathname;
     const method = request.method();
     if (url.origin !== origin) { errors.push("external request"); return route.abort(); }
-    if (!path.startsWith("/v1/")) return route.continue();
+    if (!path.startsWith("/v1/") && method === "GET") return route.continue();
     const json = (body) => route.fulfill({ json: body });
     if (method === "GET") {
       if (path === "/v1/session") return json({ authenticated: true, expiresAt: Date.now() + 3600000 });
       if (path === "/v1/status") return json({ platform: "ready", marketData: "ready" });
     }
-    const create = path === "/v1/optimization-studies" && method === "POST" && active
+    const create = mode === "manual" && path === "/v1/optimization-studies" && method === "POST" && active
       && request.postDataJSON().algorithmId === active.id && request.postDataJSON().direction === active.direction
       && !posts.includes(active.id);
     if (create) posts.push(active.id);
-    const update = method === "PUT" && active && (path === `/v1/optimization-drafts/${active.id}`
-      || (path === "/v1/optimization-studies/actual/continuous" && url.searchParams.get("algorithmId") === active.id));
+    const body = method === "PUT" && mode === "configure" ? request.postDataJSON() : null;
+    const update = method === "PUT" && active && mode !== "profiles" && ((path === `/v1/optimization-drafts/${active.id}`
+      && (mode === "manual" || (body?.value?.shared?.scope?.direction === active.direction
+        && [String(active.initialThreshold), String(active.threshold)].includes(body.value.continuous?.minSetupsPerDay))))
+      || (mode === "manual" && path === "/v1/optimization-studies/actual/continuous" && url.searchParams.get("algorithmId") === active.id));
+    const continuous = mode === "configure" && active && !url.search && (
+      (method === "PUT" && path === `/v1/continuous-studies/${active.id}` && !active.saved
+        && body?.study?.algorithmId === active.id && body.study.direction === active.direction
+        && body.adaptiveEnabled === false && body.minSetupsPerDay?.length === 1 && body.minSetupsPerDay[0] === active.threshold)
+      || (method === "POST" && path === `/v1/continuous-studies/${active.id}/start` && active.saved && !posts.includes(active.id)));
+    if (continuous && method === "PUT") active.saved = true;
+    if (continuous && method === "POST") posts.push(active.id);
     const read = method === "GET" && (["/v1/algorithms", "/v1/instruments", "/v1/settings/ui", "/v1/continuous-studies",
       "/v1/adaptive-profiles", "/v1/optimization-studies/actual/continuous"].includes(path)
+      || (mode === "profiles" && active?.profileId && path === `/v1/adaptive-profiles/${active.profileId}`)
       || /^\/v1\/optimization-studies(?:\/\d+(?:\/actual|\/presentation\.png)?)?$/.test(path)
       || /^\/v1\/adaptive-live\/[^/]+\/permission$/.test(path)
       || sides.some(({ id }) => path === `/v1/optimization-drafts/${id}`));
-    if (create || update || read) {
+    if (create || update || continuous || read) {
       const response = await route.fetch({ url: api + path + url.search, headers: { ...request.headers(), "x-api-key": "fixture" }, maxRedirects: 0 });
       if (!response.ok()) errors.push(`${method} ${path}: ${response.status()}`);
       return route.fulfill({ response });
@@ -61,14 +74,16 @@ try {
     active = side;
     await runSide(page, origin, algorithms.find(({ id }) => id === side.id), side, posts);
   }
-  assert.deepEqual(posts, sides.map(({ id }) => id));
+  assert.deepEqual(posts, mode === "profiles" ? [] : sides.map(({ id }) => id));
   assert.deepEqual(errors, []);
 } finally {
+  await page?.unrouteAll({ behavior: "wait" });
   await browser?.close();
   await web.close();
 }
 
-async function runSide(page, origin, algorithm, { id, direction, symbol, instrumentId, frames }, posts) {
+async function runSide(page, origin, algorithm, side, posts) {
+  const { id, direction, symbol, instrumentId, frames, initialThreshold, threshold } = side;
   assert.ok(algorithm, id);
   assert.deepEqual(algorithm.studyDirections, [direction]);
   assert.deepEqual(algorithm.liveSupport, { fixed: false, adaptive: true });
@@ -85,6 +100,99 @@ async function runSide(page, origin, algorithm, { id, direction, symbol, instrum
     await expect(page.getByRole("tab", { name: /с постоянными параметрами/ })).toHaveCount(0);
     await expect(button("Настроить непрерывное исследование")).toBeEnabled();
   };
+  if (mode !== "manual") {
+    await select();
+    await expect(page.getByRole("status").filter({ hasText: "Адаптивный live не разрешён." })).toBeVisible();
+    if (mode === "configure") {
+      await button("Настроить непрерывное исследование").click();
+      await expect(button("Сохранить параметры")).toBeEnabled();
+      await expect(input("Направление сделки")).toBeDisabled();
+      await expect(input("Направление сделки")).toHaveValue(direction);
+      const frequency = input("Минимум сетапов в день — список профилей");
+      await expect(frequency).toHaveValue(String(initialThreshold));
+      await frequency.fill(String(threshold));
+      const endpoint = `${origin}/v1/continuous-studies/${id}`;
+      for (const [method, url, label, status] of [
+        ["PUT", endpoint, "Сохранить параметры", "stopped"],
+        ["POST", `${endpoint}/start`, "Запустить непрерывное исследование", "running"],
+      ]) {
+        const [response] = await Promise.all([
+          page.waitForResponse((r) => r.url() === url && r.request().method() === method), button(label).click(),
+        ]);
+        const state = await response.json();
+        assert.ok(response.ok(), `${method} ${url}: ${response.status()} ${state.error}`);
+        assert.equal(state.algorithmId, id);
+        assert.equal(state.status, status);
+        assert.equal(state.config.study.algorithmId, id);
+        assert.equal(state.config.study.direction, direction);
+        assert.deepEqual(state.config.minSetupsPerDay, [threshold]);
+        assert.equal(state.config.adaptiveEnabled, false);
+        await expect(dialog).toHaveCount(0);
+        await expect(page.getByText(`Очередь порогов: ${threshold} ·`)).toBeVisible();
+      }
+      await expect(button("Остановить непрерывное исследование")).toBeEnabled();
+      console.log(`${id}: ${direction} ${initialThreshold} -> ${threshold}, saved and started, live disabled`);
+      return;
+    }
+
+    const [list] = await Promise.all([
+      page.waitForResponse(`${origin}/v1/adaptive-profiles?algorithmId=${id}&offset=0&limit=50`),
+      button("Обновить статус адаптивных профилей").click(),
+    ]);
+    const { profiles, total } = await list.json();
+    assert.equal(total, 1);
+    assert.equal(profiles.length, 1);
+    const [profile] = profiles;
+    const { studyId, acceptedGenerationId } = profile;
+    assert.ok(Number.isSafeInteger(studyId) && studyId > 0);
+    assert.equal(profile.direction, direction);
+    assert.equal(profile.activeStatus, "inactive");
+    assert.equal(profile.adaptiveEnabled, false);
+    const row = page.getByRole("table", { name: `Адаптивные профили · ${name}`, exact: true })
+      .getByRole("row").filter({ hasText: `Исследование #${studyId} принято` });
+    await expect(row.getByRole("cell").first()).toHaveText(String(threshold));
+    await row.getByRole("button", { name: /Нет действующего поколения/ }).click();
+    await expect(page.getByRole("tooltip")).toContainText("Адаптивные сигналы этого профиля не формируются.");
+    await page.keyboard.press("Escape");
+
+    // The card exposes the accepted study through history, not a separate profile dialog.
+    side.profileId = profile.id;
+    const detail = await page.evaluate(async (path) => (await fetch(path)).json(), `/v1/adaptive-profiles/${profile.id}`);
+    const endpoint = `${origin}/v1/optimization-studies/${studyId}`;
+    const [studyResponse, actualResponse] = await Promise.all([
+      page.waitForResponse(endpoint), page.waitForResponse((r) => r.url().startsWith(`${endpoint}/actual?`)),
+      button(`Результат исследования ${studyId}`).click(),
+    ]);
+    const study = await studyResponse.json();
+    assert.equal(study.id, studyId);
+    assert.equal(study.origin, "continuous");
+    assert.equal(study.status, "completed");
+    assert.equal(study.continuousSlotId, profile.id);
+    assert.equal(study.continuousGenerationId, acceptedGenerationId);
+    for (const value of [profile, detail]) {
+      assert.equal(value.id, profile.id);
+      assert.equal(value.algorithmId, id);
+      assert.equal(value.acceptedGenerationId, acceptedGenerationId);
+      assert.equal(value.minSetupsPerDay, threshold);
+      assert.equal(value.activeGenerationId, null);
+      assert.equal(value.liveWatermark, null);
+    }
+    assert.equal(detail.result.recommendation.direction, direction);
+    for (const spec of [detail.spec, study.spec]) {
+      assert.equal(spec.algorithmId, id);
+      assert.equal(spec.direction, direction);
+      assert.equal(spec.minSetupsPerDay, threshold);
+    }
+    assert.equal((await actualResponse.json()).studyId, studyId);
+    await expect(dialog.getByRole("heading", { name: `Исследование #${studyId} · ${name}`, exact: true })).toBeVisible();
+    await expect(dialog.getByRole("region", { name: "Статус исследования" })).toContainText(`${id} · версия ${algorithm.version} · ${direction.toUpperCase()}`);
+    await expect(dialog.getByRole("region", { name: "Фиксированные требования исследования" })
+      .getByText("Минимум сетапов в день", { exact: true }).locator("..").locator("dd")).toHaveText(String(threshold));
+    await button("Закрыть").click();
+    await expect(dialog).toHaveCount(0);
+    console.log(`${id}: ${direction} ${threshold}, profile #${profile.id}, generation #${acceptedGenerationId}, study #${studyId}, live disabled`);
+    return;
+  }
   const instrument = dialog.getByRole("checkbox", { name: new RegExp(`^${symbol} `) });
   const open = async () => {
     await select();

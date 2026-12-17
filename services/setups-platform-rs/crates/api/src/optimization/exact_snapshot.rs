@@ -3689,6 +3689,78 @@ mod evaluation_tests {
         Box::pin(directional_frozen_scenarios(true)).await;
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "requires fresh triangle_browser_continuous_test, Chromium, and all directional adaptive flags"]
+    async fn triangle_browser_continuous_pg() {
+        use crate::continuous::{ContinuousRuntimeConfig,normalize_config};
+        use crate::optimization::{OptimizationState,native_http_admission_tests::isolated_pool,optimization_router};
+        use futures::FutureExt;
+        use setups_db::continuous as db;
+        use std::sync::{Arc,atomic::AtomicBool};
+        use tokio::time::{Duration,timeout};
+        assert!(setups_domain::parameter_metadata::directional_adaptive_enabled());
+        assert!(!setups_domain::parameter_metadata::directional_fixed_enabled());
+        let pool=isolated_pool("triangle_browser_continuous_test").await;
+        let mut runtime=ContinuousRuntimeConfig::default();
+        runtime.optimizer.max_working_bytes=32<<20;
+        runtime.optimizer.max_snapshot_bytes=8<<30;
+        let mut market=mixed_market().1;
+        for instrument in &mut market.instruments { instrument.exchange="bybit".into(); }
+        for (id,side,frequency,seconds) in [("triangles_bullish","long",0.6,120),("triangles_bearish","short",0.8,180)] {
+            let config=serde_json::from_value(json!({"minMeanExpectancy":1.125,"lookbackDays":1.0/64.0,
+                "minSetupsPerDay":[frequency],"adaptiveEnabled":false,"study":{"algorithmId":id,"algorithmVersion":"1",
+                "direction":side,"seed":42,"maxSeconds":seconds,"maxTrials":2,"analyticsSearch":{"timeShiftMinutes":[0,1]},
+                "tpLevels":[5,10],"slLevels":[5,10],"minClosedPerCell":1,"horizonMinutes":2,
+                "instruments":market.instruments,"algorithmParams":market.algorithm_params,"analyticsParams":market.analytics_params}})).unwrap();
+            let config=normalize_config(config,id,&runtime.optimizer).unwrap();
+            assert!(db::configure(&pool,db::ADMIN_OWNER,id,&json!(config),&[frequency]).await.unwrap());
+        }
+        let (market_url,market_server)=market_server(None,true,None,true).await;
+        let auth=Arc::new(crate::auth::SessionAuth::new(&["fixture".into()]));
+        let available=Arc::new(AtomicBool::new(true));
+        let app=axum::Router::new()
+            .merge(crate::controls::controls_router(Arc::new(crate::controls::ControlsState {pool:pool.clone(),auth:auth.clone(),
+                market_url:market_url.clone(),market_key:"fixture".into()})))
+            .merge(crate::continuous::continuous_router(Arc::new(crate::continuous::ContinuousState {pool:pool.clone(),auth:auth.clone(),
+                config:runtime.clone(),notify:Arc::new(tokio::sync::Notify::new()),available:available.clone()})))
+            .merge(optimization_router(Arc::new(OptimizationState {pool:pool.clone(),auth:auth.clone(),config:runtime.optimizer.clone(),
+                notify:Arc::new(tokio::sync::Notify::new()),available})))
+            .merge(crate::study_actual::study_actual_router(Arc::new(crate::replay::ReplayState {pool:pool.clone(),auth,
+                market_url:market_url.clone(),market_key:"fixture".into(),limits:Default::default()})));
+        let lifecycle_app=app.clone();
+        let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base=format!("http://{}",listener.local_addr().unwrap());
+        let server=tokio::spawn(async move {axum::serve(listener,app).await.unwrap()});
+        let node=async |mode:&str| {
+            let mut child=tokio::process::Command::new("node")
+                .current_dir(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../apps/web"))
+                .args(["test/triangle-browser.mjs",&base,mode]).env_remove("TEST_DATABASE_URL")
+                .kill_on_drop(true).spawn().expect("spawn triangle-browser.mjs");
+            let status=match timeout(Duration::from_secs(110),child.wait()).await {
+                Ok(status)=>status.unwrap(),Err(_)=>{child.kill().await.unwrap();panic!("triangle-browser.mjs {mode} timed out");}
+            };
+            assert!(status.success(),"triangle-browser.mjs {mode}: {status}");
+        };
+        let outcome=std::panic::AssertUnwindSafe(async {
+            node("configure").await;
+            let rows=sqlx::query_as::<_,(String,f64,i64,bool)>("select algorithm_id,(config->'minSetupsPerDay'->>0)::double precision,
+                (config->'study'->>'maxSeconds')::bigint,desired_running from continuous_processes where owner_id='admin' order by algorithm_id")
+                .fetch_all(&pool).await.unwrap();
+            assert_eq!(rows,vec![("triangles_bearish".into(),0.9,180,true),("triangles_bullish".into(),0.7,120,true)]);
+            let configured=sqlx::query_as::<_,(String,serde_json::Value)>("select algorithm_id,config from continuous_processes
+                where owner_id='admin' order by algorithm_id").fetch_all(&pool).await.unwrap().into_iter().collect();
+            background_queued_studies_started(&pool,&runtime,lifecycle_app,"fixture",configured,true).await;
+            node("profiles").await;
+            assert_eq!(sqlx::query_as::<_,(i64,i64,i64)>("select (select count(*) from live_setups),
+                (select count(*) from adaptive_notification_outbox),(select count(*) from telegram_delivery_outbox)")
+                .fetch_one(&pool).await.unwrap(),(0,0,0));
+        }).catch_unwind().await;
+        server.abort();let _=server.await;
+        market_server.abort();let _=market_server.await;
+        pool.close().await;
+        if let Err(panic)=outcome {std::panic::resume_unwind(panic);}
+    }
+
     async fn directional_frozen_scenarios(automatic_actual: bool) {
         use crate::continuous::{ContinuousRuntimeConfig, frozen::{directional, identity}, normalize_config, runtime::acquire_directional_snapshot};
         use crate::resources::ComputeBudget;
@@ -5041,10 +5113,8 @@ mod evaluation_tests {
     }
 
     async fn background_queued_studies(pool:&sqlx::PgPool,runtime:&crate::continuous::ContinuousRuntimeConfig) {
-        use setups_db::continuous::{self as db,maintenance};
         use axum::{body::{Body,to_bytes},http::{Request,StatusCode}};
         use tower::ServiceExt;
-        use tokio::time::{Duration,timeout};
         async fn call(app:&axum::Router,method:&str,path:&str,body:Option<&serde_json::Value>,status:StatusCode)->serde_json::Value {
             let request=Request::builder().method(method).uri(path).header("x-api-key","fixture-key");
             let request=if let Some(body)=body {request.header("content-type","application/json").body(Body::from(body.to_string())).unwrap()}
@@ -5055,7 +5125,6 @@ mod evaluation_tests {
             assert_eq!(code,status,"{method} {path}: {value}");
             value
         }
-        let owner = db::ADMIN_OWNER;
         let app=crate::continuous::tests::router_with_pool(pool.clone());
         let mut configured=std::collections::BTreeMap::new();
         for id in ["triangles_bullish","triangles_bearish"] {
@@ -5071,6 +5140,16 @@ mod evaluation_tests {
             assert_eq!(started["config"],saved["config"]);
             configured.insert(id.to_owned(),saved["config"].clone());
         }
+        background_queued_studies_started(pool,runtime,app,"fixture-key",configured,false).await;
+    }
+
+    async fn background_queued_studies_started(pool:&sqlx::PgPool,runtime:&crate::continuous::ContinuousRuntimeConfig,
+        app:axum::Router,key:&str,configured:std::collections::BTreeMap<String,serde_json::Value>,browser:bool) {
+        use setups_db::continuous::{self as db,maintenance};
+        use axum::{body::{Body,to_bytes},http::{Request,StatusCode}};
+        use tower::ServiceExt;
+        use tokio::time::{Duration,timeout};
+        let owner = db::ADMIN_OWNER;
         let counts = async || sqlx::query_as::<_,(i64,i64,i64)>("select
             (select count(*) from continuous_generations where owner_id=$1),
             (select count(*) from optimization_studies where owner_id=$1),
@@ -5078,7 +5157,7 @@ mod evaluation_tests {
             .bind(owner).fetch_one(pool).await.unwrap();
         assert_eq!(counts().await,(0,0,0));
         let (tx,mut rx) = tokio::sync::mpsc::channel(1);
-        let (url,server) = market_server(None,false,Some(tx),true).await;
+        let (url,server) = market_server(None,browser,Some(tx),true).await;
         let handle = crate::continuous::runtime::start_continuous_runtime(pool.clone(),url,"fixture".into(),runtime.clone()).await.unwrap();
         let observed = timeout(Duration::from_secs(30),async {
             let mut jobs = Vec::new();
@@ -5153,7 +5232,7 @@ mod evaluation_tests {
             let request = || Request::get(&url);
             let denied = app.clone().oneshot(request().body(Body::empty()).unwrap()).await.unwrap();
             assert_eq!(denied.status(),StatusCode::UNAUTHORIZED);
-            let response = app.clone().oneshot(request().header("x-api-key","fixture-key").body(Body::empty()).unwrap()).await.unwrap();
+            let response = app.clone().oneshot(request().header("x-api-key",key).body(Body::empty()).unwrap()).await.unwrap();
             assert_eq!(response.status(),StatusCode::OK,"{url}");
             serde_json::from_slice::<serde_json::Value>(&to_bytes(response.into_body(),1024*1024).await.unwrap()).unwrap()
         };
@@ -5180,6 +5259,8 @@ mod evaluation_tests {
             assert_eq!(detail["spec"],spec);
             assert_eq!(detail["result"],result);
             let configured=configured.get(algorithm).unwrap();
+            assert_eq!(detail["minSetupsPerDay"],configured["minSetupsPerDay"][0]);
+            assert_eq!(detail["spec"]["minSetupsPerDay"],configured["minSetupsPerDay"][0]);
             for (key,value) in configured["study"].as_object().unwrap() {
                 assert_eq!(detail["spec"].get(key).unwrap(),value,"{algorithm}: {key}");
             }
@@ -5189,6 +5270,8 @@ mod evaluation_tests {
 
         // Exercise the worker's pending projection only; never claim a warmup lease.
         assert!(db::live::pending_adaptive_slots(pool,owner).await.unwrap().is_empty());
+        // Let Chromium inspect the original profiles before the offline fault injections.
+        if browser { return; }
         for (index,enabled,visible) in [(0,true,0..1),(1,true,0..2),(0,false,1..2),(1,false,0..0)] {
             assert!(matches!(db::profiles::set_permission(pool,owner,&jobs[index].2,enabled).await.unwrap(),
                 db::profiles::PermissionOutcome::Saved));
@@ -5218,7 +5301,7 @@ mod evaluation_tests {
 
         let post_profile = async |path:&str,action:&str,body:&serde_json::Value| {
             let request = Request::post(format!("{path}/{action}"))
-                .header("x-api-key","fixture-key").header("content-type","application/json")
+                .header("x-api-key",key).header("content-type","application/json")
                 .body(Body::from(body.to_string())).unwrap();
             let response = app.clone().oneshot(request).await.unwrap();
             assert_eq!(response.status(),StatusCode::OK,"{path}/{action}");
