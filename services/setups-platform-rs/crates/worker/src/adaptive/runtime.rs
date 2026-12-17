@@ -263,6 +263,13 @@ impl AdaptiveLiveRuntime {
         Ok(())
     }
     async fn refresh_warmup(&mut self,pool:&PgPool,data_pool:&PgPool,pending:Vec<live::PendingAdaptiveSlot>,native_pending:Option<Vec<live::resistance::PendingSlotProjection>>,catalog:&[CatalogInstrument],active:&[SymbolPlan],slots:&[Arc<ActiveAdaptiveSlot>],target:i64,stopped:&AtomicBool)->Result<(),WorkerError> {
+        self.refresh_warmup_inner(pool,data_pool,pending,native_pending,catalog,active,slots,target,stopped,
+            #[cfg(all(test, feature = "replay-test-support"))] None,
+        ).await
+    }
+    async fn refresh_warmup_inner(&mut self,pool:&PgPool,data_pool:&PgPool,pending:Vec<live::PendingAdaptiveSlot>,native_pending:Option<Vec<live::resistance::PendingSlotProjection>>,catalog:&[CatalogInstrument],active:&[SymbolPlan],slots:&[Arc<ActiveAdaptiveSlot>],target:i64,stopped:&AtomicBool,
+        #[cfg(all(test, feature = "replay-test-support"))] mut replay:Option<&mut Option<live::WarmupLease>>,
+    )->Result<(),WorkerError> {
         if let Some(owner)=self.warmup.as_ref().filter(|owner|owner.native.is_some()) {
             owner.supervisor.permit().check()?;
             if live::resistance::pending_lease_current(pool,&owner.lease).await.map_err(|error|shared_control("native_pending_fence",error))? {return Ok(());}
@@ -309,11 +316,25 @@ impl AdaptiveLiveRuntime {
             if stopped.load(Ordering::SeqCst) {return Ok(());}
             let index=admission::candidate_index(self.next_pending,offset,pending_count);
             let mut candidate=pending[index].claim_metadata();
-            let Some(lease)=live::claim_pending_warmup_at(pool,&candidate,&self.worker,target).await.map_err(|e|shared_control("claim",e))? else {continue;};
+            #[cfg(all(test, feature = "replay-test-support"))]
+            let directional = replay.as_deref_mut().filter(|_| matches!(candidate.profile.algorithm_id.as_str(), "triangles_bullish" | "triangles_bearish"));
+            let claim = async {
+                #[cfg(all(test, feature = "replay-test-support"))]
+                if directional.is_some() {
+                    return live::claim_directional_fixture(pool,&candidate,&self.worker,target).await;
+                }
+                live::claim_pending_warmup_at(pool,&candidate,&self.worker,target).await
+            };
+            let Some(lease)=claim.await.map_err(|e|shared_control("claim",e))? else {continue;};
             // Only a paid grant advances the single shared rotor.
             self.next_pending=(index+1)%pending_count;self.admission_wait_reported=false;
             if stopped.load(Ordering::SeqCst) {
                 live::release_pending_warmup(pool,&lease).await.map_err(|error|shared_control("unadopted_claim_release",error))?;return Ok(());
+            }
+            #[cfg(all(test, feature = "replay-test-support"))]
+            if let Some(output) = directional {
+                *output = Some(lease);
+                return Ok(());
             }
             if let admission::PendingCandidate::Native(native)=pending.swap_remove(index) {
                 drop(candidate);
