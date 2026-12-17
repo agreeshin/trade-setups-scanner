@@ -1026,6 +1026,108 @@ async fn check_directional_prefix<const B: bool>(pool: &PgPool, candidate: &live
 #[cfg(feature = "replay-test-support")]
 #[tokio::test]
 #[ignore = "requires isolated TEST_DATABASE_URL ending _test with CREATEDB"]
+async fn directional_mixed_rotor_pg() {
+    use futures::FutureExt;
+    use setups_domain::{parameter_metadata::*, triangles::DirectionalTrianglesParams};
+    use sqlx::Connection;
+    let (mut admin, name, pool) = claim_database().await;
+    let mut runtime = AdaptiveLiveRuntime::new(AdaptiveRuntimeLimits::default());
+    let result = std::panic::AssertUnwindSafe(async {
+        migrate_claim_database(&pool).await;
+        let owner = continuous::ADMIN_OWNER;
+        setups_db::settings_set(&pool,"live",&json!({"enabled":true})).await.unwrap();
+        let base = (chrono::Utc::now().timestamp()-6000).div_euclid(900)*900;
+        let order = [DirectionalTrianglesParams::<true>::IDENTITY, SPIKE_IDENTITY,
+            DirectionalTrianglesParams::<false>::IDENTITY, RESISTANCE_SHORT_IDENTITY, SPIKE_DROP_IDENTITY];
+        let mut generations = Vec::new();
+        for identity in &order {
+            let id = identity.algorithm_id;
+            continuous::configure(&pool,owner,id,&json!({"adaptiveEnabled":true}),&[0.0]).await.unwrap();
+            let slot:i64 = sqlx::query_scalar("select id from continuous_slots where owner_id=$1 and algorithm_id=$2")
+                .bind(owner).bind(id).fetch_one(&pool).await.unwrap();
+            let permission = continuous::profiles::set_permission(&pool,owner,id,true).await.unwrap();
+            if id == "resistance_short" {
+                assert!(matches!(permission, continuous::profiles::PermissionOutcome::Conflict("native_activation_authority_cut_closed")));
+                // Model a previously admitted native neighbour only in this disposable DB.
+                assert_eq!(sqlx::query("update adaptive_live_permissions set enabled=true where owner_id=$1 and algorithm_id=$2 and not enabled")
+                    .bind(owner).bind(id).execute(&pool).await.unwrap().rows_affected(),1);
+                generations.push(crate::adaptive::resistance::tests::accepted(&pool,slot,"OTHER",false,base).await.generation_id);
+                continue;
+            }
+            let mut spec = json!({"algorithmId":id,"algorithmVersion":identity.version,
+                "instruments":[{"exchange":"test","category":"linear","symbol":"ABC"}]});
+            let (spec,outcome) = if let Some(numeric) = numeric_parameters(id) {
+                let (envelope,_,_,_,slot) = super::super::enrichment::tests::fixture();
+                let mut rec = envelope.snapshot;
+                rec.provenance.algorithm_id = id.into();
+                rec.provenance.algorithm_version = identity.version.into();
+                let params = (numeric.defaults)();
+                spec["algorithmParams"] = json!(params);
+                spec["analyticsParams"] = slot.analytics.clone();
+                spec["analyticsParams"].as_object_mut().unwrap().remove("horizonMinutes");
+                spec["direction"] = json!(rec.direction);
+                spec["fromUnix"] = json!(rec.provenance.from_unix);
+                spec["toUnix"] = json!(rec.provenance.to_unix);
+                spec["seed"] = json!(rec.provenance.seed);
+                spec["forecast"] = json!(rec.forecast);
+                (spec,json!({"best":{"params":params,"analytics":slot.analytics},"selectedCell":slot.selected_cell,
+                    "meanExpectancy":rec.mean_r,"recommendation":rec}))
+            } else {
+                spec["direction"] = json!(if id=="triangles_bullish" {"long"} else {"short"});
+                spec["fromUnix"] = json!(0);
+                spec["seed"] = json!(7);
+                spec["algorithmParams"] = json!({});
+                directional_outcome(spec,json!({"atrPeriod":2}),setups_optimizer::TrendMode::Mean,false,None)
+            };
+            let study:i64 = sqlx::query_scalar("insert into optimization_studies(owner_id,algorithm_id,status,spec,progress,origin) values($1,$2,'completed',$3,'{}','continuous') returning id")
+                .bind(owner).bind(id).bind(&spec).fetch_one(&pool).await.unwrap();
+            let generation:i64 = sqlx::query_scalar("insert into continuous_generations(owner_id,algorithm_id,slot_id,study_id,config_revision,lease_token,status,phase,spec,result,accepted,execution_started_at,observation_cutoff) values($1,$2,$3,$4,1,1,'completed','completed',$5,$6,true,now(),180) returning id")
+                .bind(owner).bind(id).bind(slot).bind(study).bind(spec).bind(outcome).fetch_one(&pool).await.unwrap();
+            sqlx::query("insert into adaptive_profile_handoffs(generation_id,owner_id,slot_id) values($1,$2,$3)")
+                .bind(generation).bind(owner).bind(slot).execute(&pool).await.unwrap();
+            assert_eq!(continuous::profiles::accept_handoffs(&pool,owner).await.unwrap(),1);
+            generations.push(generation);
+        }
+        let roster = pending_candidates(live::pending_adaptive_slots(&pool,owner).await.unwrap(),
+            AdaptiveLiveRuntime::native_pending_candidates(&pool).await.unwrap()).unwrap();
+        assert_eq!(roster.len(),order.len());
+        for (i,direction) in [(0,"long"),(2,"short")] {
+            let p = roster[i].claim_metadata().profile;
+            assert_eq!((p.algorithm_id.as_str(),p.direction.as_str(),p.generation_id),(order[i].algorithm_id,direction,generations[i]));
+            assert_eq!(p.spec["algorithmVersion"],order[i].version);
+            assert_eq!(p.params,p.result["best"]["params"]);
+            assert!(p.live_initialization.is_none());
+        }
+        // Expected paid grants, including wraparound. Only refresh_warmup chooses the slot.
+        for (i,next) in [(1,2),(3,4),(4,0),(1,2)] {
+            let pending = live::pending_adaptive_slots(&pool,owner).await.unwrap();
+            runtime.refresh_warmup(&pool,&pool,pending,None,&[],&[],&[],base+3600,&AtomicBool::new(false)).await.unwrap();
+            let warmup = runtime.warmup.as_ref().unwrap();
+            assert_eq!(runtime.next_pending,next);
+            assert_eq!((warmup.lease.algorithm_id.as_str(),warmup.lease.generation_id),(order[i].algorithm_id,generations[i]));
+            assert_eq!(warmup.native.is_some(),i==3);
+            assert_eq!(warmup.lease.attempt,1);
+            for j in [0,2] {
+                let state = snapshot(&pool,generations[j]).await;
+                assert_eq!(state["generation"],generations[i]);
+                assert_eq!(state["attempt"],0);
+                assert!(state["deadline"].is_null() && state["initializer"].is_null());
+            }
+            assert!(runtime.shutdown_warmup(&pool).await.unwrap());
+        }
+    }).catch_unwind().await;
+    if runtime.shutdown_warmup(&pool).await.is_err() {
+        let _ = runtime.discard_warmup("mixed_fixture_cleanup").await;
+    }
+    pool.close().await;
+    sqlx::query(&format!("drop database {name} with (force)")).execute(&mut admin).await.unwrap();
+    admin.close().await.unwrap();
+    if let Err(panic) = result { std::panic::resume_unwind(panic); }
+}
+
+#[cfg(feature = "replay-test-support")]
+#[tokio::test]
+#[ignore = "requires isolated TEST_DATABASE_URL ending _test with CREATEDB"]
 async fn directional_claim_shared_lane_pg() {
     use setups_optimizer::TrendMode::*;
     // None keeps the original rollback-only lane; the races differ only in who commits.
