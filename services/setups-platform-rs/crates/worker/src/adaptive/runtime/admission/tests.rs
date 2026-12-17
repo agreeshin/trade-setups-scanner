@@ -250,10 +250,13 @@ async fn check_directional_prefix<const B: bool>(pool: &PgPool, candidate: &live
     let (expected_revision, previous_revision) = tokio::sync::watch::channel(1u8);
     let (publish, publishing) = tokio::sync::watch::channel(false);
     let inserts = revision.clone();
+    let post_read = expected_revision.clone();
     let app = Router::new().route("/v1/candles",get(move |Query(q):Query<std::collections::HashMap<String,i64>>| {
         if q["fromUnix"] == advanced_at && q["toUnix"] == page_end && *publishing.borrow() {
             // A new candle at the exclusive page end does not invalidate the signal page.
             assert_eq!(inserts.send_replace(2),1);
+        } else if q["fromUnix"] == page_end && *inserts.borrow() == 3 {
+            assert_eq!(post_read.send_replace(3),2);
         } else if q["fromUnix"] >= page_end {
             inserts.send_modify(|rev| {
                 assert_eq!((q["fromUnix"]-page_end,*rev),if *rev == 2 { (0,2) } else { (60,3) });
@@ -284,7 +287,7 @@ async fn check_directional_prefix<const B: bool>(pool: &PgPool, candidate: &live
             assert_eq!(guard["instrumentId"],id);
             let token = json!({"epoch":"fixture","revision":rev.to_string()});
             if !guard["previous"].is_null() {
-                let expected = if previous != 3 && guard["toUnix"] == page_end+60 { 2 } else { previous };
+                let expected = if guard["toUnix"] == page_end+60 { previous.max(2) } else { previous };
                 assert_eq!(guard["previous"],json!({"epoch":"fixture","revision":expected.to_string()}));
                 assert_eq!(guard["fromUnix"],shift+2880);
             }
@@ -564,10 +567,10 @@ async fn check_directional_prefix<const B: bool>(pool: &PgPool, candidate: &live
                 let restored = VerifiedHistory::restore_active_triangle::<B>(&market,&instrument,&durable).await.unwrap();
                 assert_eq!(durable.source,proof);
                 assert_eq!(restored.encode_checkpoint(&proof).unwrap(),body);
-                let readback = async |expected: &live::ActiveTriangleCheckpoint| {
+                let readback = async |profile: &ActiveAdaptiveSlot, expected: &live::ActiveTriangleCheckpoint| {
                     let mut tx = pool.begin().await.unwrap();
                     sqlx::query("set transaction isolation level repeatable read read only").execute(&mut *tx).await.unwrap();
-                    assert_eq!(live::read_active_triangle(&mut tx,p,id).await.unwrap().as_ref(),Some(expected));
+                    assert_eq!(live::read_active_triangle(&mut tx,profile,id).await.unwrap().as_ref(),Some(expected));
                     let records = sqlx::query_scalar::<_,Value>("select jsonb_build_array(
                         (select jsonb_agg(l order by l.id) from live_setups l where adaptive_slot_id=$1),
                         (select jsonb_agg(o order by o.id) from adaptive_notification_outbox o where slot_id=$1))")
@@ -575,32 +578,88 @@ async fn check_directional_prefix<const B: bool>(pool: &PgPool, candidate: &live
                     tx.rollback().await.unwrap();
                     records
                 };
-                let committed = readback(&durable).await;
+                let committed = readback(p,&durable).await;
+                // Only seed the research result. Handoff, claim and progress use the real slot and lease.
+                let replacement = if revise_signal {
+                    let mut outcome = p.result.clone();
+                    outcome["best"]["params"]["atrPeriod"] = json!(3);
+                    let study: i64 = sqlx::query_scalar("insert into optimization_studies(owner_id,algorithm_id,status,spec,progress,origin)
+                        values($1,$2,'completed',$3,'{}','continuous') returning id")
+                        .bind(&p.owner_id).bind(&p.algorithm_id).bind(&p.spec).fetch_one(pool).await.unwrap();
+                    let generation: i64 = sqlx::query_scalar("insert into continuous_generations(owner_id,algorithm_id,slot_id,study_id,
+                        config_revision,lease_token,status,phase,spec,result,accepted,execution_started_at,observation_cutoff)
+                        values($1,$2,$3,$4,1,2,'completed','completed',$5,$6,true,now(),180) returning id")
+                        .bind(&p.owner_id).bind(&p.algorithm_id).bind(p.slot_id).bind(study).bind(&p.spec).bind(&outcome)
+                        .fetch_one(pool).await.unwrap();
+                    sqlx::query("insert into adaptive_profile_handoffs(generation_id,owner_id,slot_id) values($1,$2,$3)")
+                        .bind(generation).bind(&p.owner_id).bind(p.slot_id).execute(pool).await.unwrap();
+                    assert_eq!(continuous::profiles::accept_handoffs(pool,&p.owner_id).await.unwrap(),1);
+                    let pending = live::pending_adaptive_slots(pool,&p.owner_id).await.unwrap().into_iter()
+                        .find(|c| c.profile.generation_id==generation).unwrap();
+                    assert_eq!(pending.expected_active_generation_id,Some(p.generation_id));
+                    let stale = live::claim_directional_fixture(pool,&pending,"replacement",page_end).await.unwrap().unwrap();
+                    let winner: DirectionalTrianglesParams<B> = serde_json::from_value(pending.profile.params.clone()).unwrap();
+                    let mut warming = TriangleDetector::new_directional(winner.clone(),proof.canonical_start).unwrap();
+                    for (i,&row) in rows.iter().chain(&rows[..12]).enumerate() {
+                        warming.step(proof.canonical_start+i as i64*60,Some(row)).unwrap();
+                    }
+                    assert_eq!(warming.next_open_at(),page_end);
+                    let token = VerifiedHistory::verify_fixture(&market,&instrument,&proof,None,page_end,page_end).await.unwrap();
+                    assert_eq!(VerifiedHistory::snapshot(id,&token).unwrap(),proof.snapshot);
+                    let bytes = warming.encode_checkpoint(&proof).unwrap();
+                    assert!(live::save_pending_triangle(pool,&stale,id,&proof,&bytes).await.unwrap());
+                    assert!(live::release_pending_warmup(pool,&stale).await.unwrap());
+                    let holder = live::claim_directional_fixture(pool,&pending,"replacement-retry",page_end).await.unwrap().unwrap();
+                    let (origin,at,body) = live::read_pending_triangle(pool,&holder,id).await.unwrap().unwrap();
+                    assert_eq!((&origin,at,&body),(&proof,page_end,&bytes));
+                    let head = live::ActiveTriangleCheckpoint { generation_id:generation,control_revision:holder.config_revision,
+                        watermark:at,algorithm_id:p.algorithm_id.clone(),instrument_id:id,source:origin,cursor:at,emit_from:at+60,
+                        winner:pending.profile.params.clone(),body };
+                    Some((pending,stale,holder,head,warming))
+                } else { None };
                 if !revise_signal { revision.send(2).unwrap(); }
                 let (next,prepared,proof) = VerifiedHistory::prepare_active_page::<B>(&market,&instrument,&durable,page_end+60).await.unwrap();
                 assert_eq!(next,page_end+60);
                 assert_eq!(proof.snapshot,format!("ft:{id}:fixture:3"));
                 assert!(reference.step(page_end,Some(rows[12])).unwrap().is_empty());
                 assert_eq!(prepared,reference.encode_checkpoint(&proof).unwrap());
-                assert_eq!(readback(&durable).await,committed);
+                assert_eq!(readback(p,&durable).await,committed);
                 let appended = live::triangle_append_fixture(pool,name,p,&durable,&proof,next,&prepared,&reference).await.unwrap();
                 expected_revision.send(3).unwrap();
-                assert_eq!(readback(&appended).await,committed);
+                assert_eq!(readback(p,&appended).await,committed);
                 let restored = VerifiedHistory::restore_active_triangle::<B>(&market,&instrument,&appended).await.unwrap();
                 assert_eq!(restored.next_open_at(),next);
                 assert_eq!(restored.encode_checkpoint(&proof).unwrap(),prepared);
 
+                let (owner,head) = if let Some((pending,stale,holder,anchor,mut warming)) = replacement {
+                    // Re-read the same minute from the candidate's older anchor at revision 2.
+                    expected_revision.send(2).unwrap();
+                    let (at,bytes,confirmed) = VerifiedHistory::prepare_active_page::<B>(&market,&instrument,&anchor,next).await.unwrap();
+                    assert_eq!((at,&confirmed),(next,&proof));
+                    assert!(warming.step(page_end,Some(rows[12])).unwrap().is_empty());
+                    assert_eq!(bytes,warming.encode_checkpoint(&proof).unwrap());
+                    let mut late = restored;
+                    assert!(late.step(next,Some(rows[13])).unwrap().is_empty());
+                    let late = late.encode_checkpoint(&proof).unwrap();
+                    let token = VerifiedHistory::verify_fixture(&market,&instrument,&confirmed,None,next,next).await.unwrap();
+                    assert_eq!(VerifiedHistory::snapshot(id,&token).unwrap(),proof.snapshot);
+                    let saved = live::replace_triangle_fixture(pool,name,p,&appended,&pending,&stale,&holder,&anchor,&bytes,&late).await.unwrap();
+                    let resumed = VerifiedHistory::restore_active_triangle::<B>(&market,&instrument,&saved).await.unwrap();
+                    assert_eq!(resumed.encode_checkpoint(&proof).unwrap(),bytes);
+                    assert_eq!(readback(&pending.profile,&saved).await,committed);
+                    (pending.profile,saved)
+                } else { (p.clone(),appended) };
                 // The next GET changes the already consumed prefix after the append committed.
-                let scan = async || VerifiedHistory::prepare_active_page::<B>(&market,&instrument,&appended,next+60).await;
+                let scan = async || VerifiedHistory::prepare_active_page::<B>(&market,&instrument,&head,next+60).await;
                 let err = scan().await.unwrap_err();
                 assert_eq!(*revision.borrow(),4);
                 assert!(err.to_string().contains("triangle history changed or unproven"),"{err}");
-                assert_eq!(readback(&appended).await,committed);
+                assert_eq!(readback(&owner,&head).await,committed);
                 let err = VerifiedHistory::verify_fixture(&market,&instrument,&proof,None,next,next).await.unwrap_err();
                 assert!(err.to_string().contains("triangle history changed or unproven"),"{err}");
                 let err = scan().await.unwrap_err();
                 assert!(err.to_string().contains("triangle history changed or unproven"),"{err}");
-                assert_eq!(readback(&appended).await,committed);
+                assert_eq!(readback(&owner,&head).await,committed);
             }
         } => result,
         result = &mut server => panic!("loopback stopped: {result:?}"),

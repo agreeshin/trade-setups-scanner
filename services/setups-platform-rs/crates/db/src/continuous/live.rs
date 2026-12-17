@@ -1031,7 +1031,23 @@ async fn stage_first_triangle(
     tx: &mut Transaction<'_, Postgres>, fence: &WarmupLease, candidate: &ActiveAdaptiveSlot,
     instrument: i64, source: &setups_indicators::Identity, body: &[u8],
 ) -> Result<bool, DbError> {
-    let frontier = fence.initialization.anchor_close_unix;
+    stage_triangle(tx,fence,candidate,instrument,source,body,None).await
+}
+
+struct TriangleReplacement<'a> {
+    profile: &'a ActiveAdaptiveSlot,
+    incumbent: &'a ActiveTriangleCheckpoint,
+    anchor_source: &'a setups_indicators::Identity,
+    anchor_body: &'a [u8],
+    frontier: i64,
+}
+
+async fn stage_triangle(tx: &mut Transaction<'_,Postgres>, fence: &WarmupLease, candidate: &ActiveAdaptiveSlot,
+    instrument: i64, source: &setups_indicators::Identity, body: &[u8], replacement: Option<TriangleReplacement<'_>>)
+    -> Result<bool,DbError> {
+    let anchor = fence.initialization.anchor_close_unix;
+    let frontier = replacement.as_ref().map_or(anchor,|r| r.frontier);
+    let Some(emit_from) = frontier.checked_add(60) else { return Ok(false) };
     let Some((category,symbol)) = source.instrument.split_once(':') else { return Ok(false) };
     let key = format!("{}/{category}/{symbol}",source.venue);
     if candidate.generation_id != fence.generation_id || candidate.slot_id != fence.slot_id
@@ -1042,14 +1058,27 @@ async fn stage_first_triangle(
         || body.is_empty() || body.len() > setups_indicators::MAX_CHECKPOINT_BYTES
         || !source.snapshot.starts_with(&format!("ft:{instrument}:"))
         || !valid_triangle_body(&candidate.spec,&candidate.params,source,frontier,body,&fence.algorithm_id)?
-        || frontier.checked_add(60) != Some(fence.initialization.emit_from_close_unix) {
+        || frontier < anchor || anchor.checked_add(60) != Some(fence.initialization.emit_from_close_unix) {
         return Ok(false);
     }
     let initial = InitialAdaptiveCheckpoint { instrument_key:key.clone(), state:json!({
         "generationId":fence.generation_id,"nextOpenUnix":frontier,"instrumentId":instrument,
-        "source":source,"emitFromCloseUnix":fence.initialization.emit_from_close_unix}) };
-    let absent = CheckpointExpectation { instrument_key:key.clone(), checkpoint:None };
-    validate_promotion(&[absent], frontier, std::slice::from_ref(&initial), fence.generation_id, &[], &[])?;
+        "source":source,"emitFromCloseUnix":emit_from}) };
+    let prior = replacement.as_ref().map(|r| r.incumbent.generation_id);
+    let (pending_source,pending_body) = replacement.as_ref().map_or((source,body),|r| (r.anchor_source,r.anchor_body));
+    let checkpoint = if let Some(r) = &replacement {
+        let old = r.incumbent;
+        if old.cursor != frontier || old.generation_id == fence.generation_id || old.instrument_id != instrument
+            || r.profile.slot_id != fence.slot_id || r.profile.algorithm_id != fence.algorithm_id
+            || old.source != *source || !compatible_triangle_source(pending_source,source,instrument)
+            || !valid_triangle_body(&candidate.spec,&candidate.params,pending_source,anchor,pending_body,&fence.algorithm_id)? {
+            return Ok(false);
+        }
+        Some(AdaptiveCheckpoint { generation_id:old.generation_id,state:json!({"generationId":old.generation_id,
+            "nextOpenUnix":old.cursor,"instrumentId":instrument,"source":old.source,"emitFromCloseUnix":old.emit_from}) })
+    } else { None };
+    validate_promotion(&[CheckpointExpectation { instrument_key:key.clone(),checkpoint }],frontier,
+        std::slice::from_ref(&initial),fence.generation_id,&[],&[])?;
     control_timeouts(tx).await?;
     if !lock_pending(tx, fence).await? || sqlx::query("select key from settings where key='live'
         and value->'enabled'='true'::jsonb for share").fetch_optional(&mut **tx).await?.is_none() {
@@ -1064,23 +1093,35 @@ async fn stage_first_triangle(
         join adaptive_profiles p on p.id=s.id and p.accepted_generation_id=g.id
         join triangle_pending_checkpoints d on d.generation_id=g.id
         where s.id=$1 and s.pending_status='ready' and s.readiness_frontier=$2
-          and s.active_generation_id is null and s.live_watermark is null and p.control_revision=$3
-          and not exists(select 1 from adaptive_live_checkpoints c where c.slot_id=s.id)
+          and s.active_generation_id is not distinct from $11::bigint and p.control_revision=$3
+          and ($11 is not null or s.live_watermark is null)
+          and not exists(select 1 from adaptive_live_checkpoints c where c.slot_id=s.id and ($11 is null or c.instrument_key<>$10))
           and g.status='completed' and g.accepted and g.study_id=$4 and g.result=$5 and g.live_initialization=$6
           and g.slot_id=s.id and g.owner_id=s.owner_id and g.algorithm_id=s.algorithm_id
           and g.live_init_deadline>clock_timestamp() and g.live_readiness='[]'::jsonb
           and not exists(select 1 from triangle_pending_checkpoints x where x.generation_id=g.id and x.instrument_id<>$7)
-          and d.cursor_at=$2 and d.instrument_id=$7 and d.source=$8 and d.body=$9 and d.instrument_key=$10 for update of g,d")
+          and d.cursor_at=$12 and d.instrument_id=$7 and d.source=$8 and d.body=$9 and d.instrument_key=$10 for update of g,d")
         .bind(fence.slot_id).bind(frontier).bind(fence.config_revision).bind(candidate.study_id)
         .bind(&candidate.result).bind(json!(fence.initialization)).bind(instrument)
-        .bind(&initial.state["source"]).bind(body).bind(&key).fetch_optional(&mut **tx).await?;
+        .bind(json!(pending_source)).bind(pending_body).bind(&key).bind(prior).bind(anchor).fetch_optional(&mut **tx).await?;
     if spec.as_ref() != Some(&candidate.spec) { return Ok(false); }
+    if let Some(r) = replacement {
+        if read_active_triangle(tx,r.profile,instrument).await?.as_ref() != Some(r.incumbent) { return Ok(false); }
+        // The slot lock serializes incumbent writes. Delete only its exact cursor; payload cascades.
+        let removed = sqlx::query("delete from adaptive_live_checkpoints c using triangle_active_checkpoints d
+            where c.slot_id=$1 and c.instrument_key=$2 and c.generation_id=$3 and d.slot_id=c.slot_id
+              and d.instrument_key=c.instrument_key and d.generation_id=$3 and d.cursor_at=$4 and d.source=$5 and d.body=$6")
+            .bind(fence.slot_id).bind(&key).bind(prior).bind(frontier).bind(json!(source)).bind(&r.incumbent.body)
+            .execute(&mut **tx).await?;
+        if removed.rows_affected()!=1 { return Ok(false); }
+    }
     sqlx::query("insert into adaptive_live_checkpoints(slot_id,instrument_key,generation_id,state) values($1,$2,$3,$4)")
         .bind(fence.slot_id).bind(&key).bind(fence.generation_id).bind(initial.state).execute(&mut **tx).await?;
     let moved = sqlx::query("with moved as (delete from triangle_pending_checkpoints where generation_id=$1
         and instrument_id=$2 returning generation_id,instrument_id,instrument_key,source,cursor_at,body)
         insert into triangle_active_checkpoints(slot_id,generation_id,instrument_id,instrument_key,source,cursor_at,body)
-        select $3,moved.* from moved").bind(fence.generation_id).bind(instrument).bind(fence.slot_id)
+        select $3,generation_id,instrument_id,instrument_key,$4,$5,$6 from moved").bind(fence.generation_id).bind(instrument).bind(fence.slot_id)
+        .bind(json!(source)).bind(frontier).bind(body)
         .execute(&mut **tx).await?;
     if moved.rows_affected()!=1 { return Ok(false); }
     let readiness = LiveInstrumentReadiness { instrument_key:key, status:"ready".into(), reason:None,
@@ -1091,8 +1132,8 @@ async fn stage_first_triangle(
     let switched = sqlx::query("update continuous_slots s set active_generation_id=g.id,pending_generation_id=null,
         pending_status=null,pending_error=null,readiness_frontier=null,live_watermark=$2,status='active',
         mean_expectancy=(g.result->>'meanExpectancy')::double precision,selected_cell=g.result->'selectedCell',updated_at=now()
-        from continuous_generations g where s.id=$1 and g.id=$3 and s.pending_generation_id=g.id and s.active_generation_id is null")
-        .bind(fence.slot_id).bind(frontier).bind(fence.generation_id).execute(&mut **tx).await?;
+        from continuous_generations g where s.id=$1 and g.id=$3 and s.pending_generation_id=g.id and s.active_generation_id is not distinct from $4")
+        .bind(fence.slot_id).bind(frontier).bind(fence.generation_id).bind(prior).execute(&mut **tx).await?;
     if switched.rows_affected()!=1 || !lease_current(tx,fence).await? { return Ok(false); }
     sqlx::query("update continuous_generations set live_init_deadline=null where id=$1")
         .bind(fence.generation_id).execute(&mut **tx).await?;
@@ -1140,8 +1181,10 @@ pub async fn read_active_triangle(tx: &mut Transaction<'_,Postgres>, profile: &A
     let winner: Value = row.try_get("winner")?;
     let readiness = LiveInstrumentReadiness { instrument_key:key.clone(),status:"ready".into(),reason:None,
         publication_floor_close_unix:watermark };
-    if init.version != 1 || init.detector_from_open_unix != 0 || init.anchor_close_unix != watermark
-        || watermark.checked_add(60) != Some(init.emit_from_close_unix)
+    let emit_from = watermark.checked_add(60).ok_or_else(|| DbError::Json("invalid triangle watermark".into()))?;
+    if init.version != 1 || init.detector_from_open_unix != 0 || init.anchor_close_unix > watermark
+        || init.anchor_close_unix < 0 || init.anchor_close_unix % 60 != 0 || watermark % 60 != 0
+        || init.anchor_close_unix.checked_add(60) != Some(init.emit_from_close_unix)
         || winner != profile.params || winner != profile.result["best"]["params"]
         || profile.spec["algorithmId"] != profile.algorithm_id || profile.spec["direction"] != profile.direction
         || !matches!((profile.algorithm_id.as_str(),profile.direction.as_str()),("triangles_bullish","long") | ("triangles_bearish","short"))
@@ -1149,12 +1192,12 @@ pub async fn read_active_triangle(tx: &mut Transaction<'_,Postgres>, profile: &A
         || key != format!("{}/{}",source.venue,source.instrument.replacen(':',"/",1))
         || row.try_get::<Value,_>("live_readiness")? != json!([readiness])
         || row.try_get::<Value,_>("state")? != json!({"generationId":profile.generation_id,"instrumentId":instrument,
-            "source":source,"nextOpenUnix":cursor,"emitFromCloseUnix":init.emit_from_close_unix}) {
+            "source":source,"nextOpenUnix":cursor,"emitFromCloseUnix":emit_from}) {
         return Err(DbError::Json("inconsistent active triangle checkpoint".into()));
     }
     Ok(Some(ActiveTriangleCheckpoint { algorithm_id:row.try_get("algorithm_id")?, instrument_id:row.try_get("instrument_id")?,
         generation_id:profile.generation_id,control_revision:profile.config_revision,watermark,
-        source,cursor,emit_from:init.emit_from_close_unix,winner,body:row.try_get("body")? }))
+        source,cursor,emit_from,winner,body:row.try_get("body")? }))
 }
 
 fn triangle_revision(snapshot: &str, instrument: i64) -> Option<(&str,i64)> {
@@ -1164,16 +1207,19 @@ fn triangle_revision(snapshot: &str, instrument: i64) -> Option<(&str,i64)> {
     Some((epoch,rev.parse().ok()?))
 }
 
+fn compatible_triangle_source(old: &setups_indicators::Identity, confirmed: &setups_indicators::Identity, id: i64) -> bool {
+    let Some((epoch,rev)) = triangle_revision(&old.snapshot,id) else { return false };
+    let Some((new_epoch,new_rev)) = triangle_revision(&confirmed.snapshot,id) else { return false };
+    epoch == new_epoch && new_rev >= rev && confirmed.instrument == old.instrument && confirmed.venue == old.venue
+        && confirmed.source == old.source && confirmed.canonical_start == old.canonical_start && confirmed.timeframe == old.timeframe
+}
+
 /// The caller checks the market guard before SQL; only the revision may advance.
 #[allow(dead_code)]
 async fn advance_triangle_in(tx: &mut Transaction<'_,Postgres>, profile: &ActiveAdaptiveSlot,
     old: &ActiveTriangleCheckpoint, confirmed: &setups_indicators::Identity, next: i64, bytes: &[u8]) -> Result<bool,DbError> {
-    let Some((epoch,rev)) = triangle_revision(&old.source.snapshot,old.instrument_id) else { return Ok(false) };
-    let Some((new_epoch,new_rev)) = triangle_revision(&confirmed.snapshot,old.instrument_id) else { return Ok(false) };
     if old.cursor < 0 || next <= old.cursor || next % 60 != 0 || next-old.cursor > 1000*60
-        || epoch != new_epoch || new_rev < rev || confirmed.instrument != old.source.instrument
-        || confirmed.venue != old.source.venue || confirmed.source != old.source.source
-        || confirmed.canonical_start != old.source.canonical_start || confirmed.timeframe != old.source.timeframe
+        || !compatible_triangle_source(&old.source,confirmed,old.instrument_id)
         || old.generation_id != profile.generation_id || old.control_revision != profile.config_revision
         || old.winner != profile.params || old.algorithm_id != profile.algorithm_id
         || bytes.len() > setups_indicators::MAX_CHECKPOINT_BYTES
@@ -1403,6 +1449,59 @@ async fn triangle_fixture_pid(conn: &mut sqlx::PgConnection, database: &str) -> 
     Ok(sqlx::query_scalar("select pg_backend_pid() where current_database()=$1 and
         (inet_server_addr() is null or inet_server_addr() <<= '127.0.0.0/8'::inet or inet_server_addr()='::1'::inet)")
         .bind(database).fetch_one(conn).await?)
+}
+
+#[cfg(feature = "replay-test-support")]
+pub async fn replace_triangle_fixture(pool: &PgPool, database: &str, profile: &ActiveAdaptiveSlot,
+    old: &ActiveTriangleCheckpoint, pending: &PendingAdaptiveSlot, stale: &WarmupLease, fence: &WarmupLease,
+    anchor: &ActiveTriangleCheckpoint, caught_up: &[u8], late: &[u8]) -> Result<ActiveTriangleCheckpoint,DbError> {
+    use sqlx::Acquire;
+    let mut writer = pool.acquire().await?;
+    let mut reader = pool.acquire().await?;
+    assert_ne!(triangle_fixture_pid(&mut writer,database).await?,triangle_fixture_pid(&mut reader,database).await?);
+    let id = old.instrument_id;
+    let candidate = &pending.profile;
+    assert_eq!(pending.expected_active_generation_id,Some(old.generation_id));
+    assert!(anchor.cursor < old.cursor && stale.token < fence.token);
+    assert_ne!(candidate.params,old.winner);
+    assert_ne!(caught_up,old.body);
+    let stage = async |tx: &mut Transaction<'_,Postgres>, holder: &WarmupLease, at: i64, data: &[u8]| {
+        let source = if at == anchor.cursor { &anchor.source } else { &old.source };
+        stage_triangle(tx,holder,candidate,id,source,data,Some(TriangleReplacement {
+            profile,incumbent:old,anchor_source:&anchor.source,anchor_body:&anchor.body,frontier:at,
+        })).await
+    };
+    assert!(report_warmup(pool,fence,"ready",Some(anchor.cursor),None).await?);
+    let mut tx = writer.begin().await?;
+    assert!(!stage(&mut tx,fence,anchor.cursor,&anchor.body).await?);
+    tx.rollback().await?;
+    assert!(report_warmup(pool,fence,"ready",Some(old.cursor),None).await?);
+    for commit in [false,true] {
+        let mut tx = writer.begin().await?;
+        assert!(!stage(&mut tx,stale,old.cursor,caught_up).await?);
+        assert!(!stage(&mut tx,fence,old.cursor,&old.body).await?);
+        assert_eq!(read_active_triangle(&mut tx,profile,id).await?.as_ref(),Some(old));
+        assert!(stage(&mut tx,fence,old.cursor,caught_up).await?);
+        let staged = read_active_triangle(&mut tx,candidate,id).await?.unwrap();
+        assert_eq!((staged.cursor,staged.watermark,staged.emit_from),(old.cursor,old.cursor,old.cursor+60));
+        assert_eq!(staged.body,caught_up);
+        let mut before = reader.begin().await?;
+        assert_eq!(read_active_triangle(&mut before,profile,id).await?.as_ref(),Some(old));
+        assert!(read_active_triangle(&mut before,candidate,id).await?.is_none());
+        before.rollback().await?;
+        if commit { tx.commit().await?; } else {
+            tx.rollback().await?;
+            assert!(read_pending_triangle(pool,fence,id).await?.is_some());
+        }
+    }
+    let mut tx = reader.begin().await?;
+    assert!(read_active_triangle(&mut tx,profile,id).await?.is_none());
+    assert!(valid_triangle_body(&profile.spec,&old.winner,&old.source,old.cursor+60,late,&old.algorithm_id)?);
+    assert!(!advance_triangle_in(&mut tx,profile,old,&old.source,old.cursor+60,late).await?);
+    let saved = read_active_triangle(&mut tx,candidate,id).await?.unwrap();
+    assert_eq!((&saved.source,saved.cursor,saved.body.as_slice()),(&old.source,old.cursor,caught_up));
+    tx.commit().await?;
+    Ok(saved)
 }
 
 #[cfg(feature = "replay-test-support")]
