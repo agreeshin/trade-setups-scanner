@@ -1301,12 +1301,17 @@ async fn read_triangle_position(tx: &mut Transaction<'_,Postgres>, profile: &Act
     let mut seen = BTreeSet::new();
     for entry in &readiness {
         if !scope.contains(&entry.instrument_key) || !seen.insert(&entry.instrument_key)
-            || entry.publication_floor_close_unix!=watermark || match entry.status.as_str() {
-                "ready"=>entry.reason.is_some(), "waiting"=>entry.reason.as_deref().is_none_or(|s| s.trim().is_empty()), _=>true,
+            || entry.publication_floor_close_unix<watermark || entry.publication_floor_close_unix%60!=0
+            || match entry.status.as_str() {
+                "ready"=>entry.reason.is_some(),
+                "waiting"=>entry.publication_floor_close_unix!=watermark || entry.reason.as_deref().is_none_or(|s| s.trim().is_empty()), _=>true,
             } { return Err(DbError::Json("invalid triangle readiness".into())); }
     }
-    let ready = readiness.iter().any(|r| r.instrument_key==key && r.status=="ready");
-    let emit_from = watermark.checked_add(60).ok_or_else(|| DbError::Json("invalid triangle watermark".into()))?;
+    let entry = readiness.iter().find(|r| r.instrument_key==key)
+        .ok_or_else(|| DbError::Json("missing triangle readiness".into()))?;
+    let ready = entry.status=="ready";
+    let emit_from = entry.publication_floor_close_unix.checked_add(60)
+        .ok_or_else(|| DbError::Json("invalid triangle publication floor".into()))?;
     if init.version != 1 || init.detector_from_open_unix != 0 || init.anchor_close_unix > watermark
         || init.anchor_close_unix < 0 || init.anchor_close_unix % 60 != 0 || watermark % 60 != 0
         || init.anchor_close_unix.checked_add(60) != Some(init.emit_from_close_unix)
@@ -1315,7 +1320,7 @@ async fn read_triangle_position(tx: &mut Transaction<'_,Postgres>, profile: &Act
         || profile.spec["algorithmId"] != profile.algorithm_id || profile.spec["direction"] != profile.direction
         || !matches!((profile.algorithm_id.as_str(),profile.direction.as_str()),("triangles_bullish","long") | ("triangles_bearish","short"))
         || profile.spec["algorithmVersion"] != "1" || !scope.contains(&key) || seen.len()!=scope.len()
-        || ready!=(cursor>=watermark) || cursor<init.anchor_close_unix
+        || ready!=(cursor>=entry.publication_floor_close_unix) || cursor<init.anchor_close_unix
         || key != format!("{}/{}",source.venue,source.instrument.replacen(':',"/",1))
         || row.try_get::<Value,_>("state")? != json!({"generationId":profile.generation_id,"instrumentId":instrument,
             "source":source,"nextOpenUnix":cursor,"emitFromCloseUnix":emit_from}) {
@@ -1348,11 +1353,17 @@ fn compatible_triangle_source(old: &setups_indicators::Identity, confirmed: &set
 #[allow(dead_code)]
 async fn advance_triangle_in(tx: &mut Transaction<'_,Postgres>, profile: &ActiveAdaptiveSlot,
     old: &ActiveTriangleCheckpoint, confirmed: &setups_indicators::Identity, next: i64, bytes: &[u8]) -> Result<bool,DbError> {
-    move_triangle_in(tx,profile,old,confirmed,next,bytes,None).await
+    move_triangle_in(tx,profile,old,confirmed,next,bytes,None,None).await
 }
 
 async fn move_triangle_in(tx: &mut Transaction<'_,Postgres>, profile: &ActiveAdaptiveSlot,
-    old: &ActiveTriangleCheckpoint, confirmed: &setups_indicators::Identity, next: i64, bytes: &[u8], raw: Option<i64>) -> Result<bool,DbError> {
+    old: &ActiveTriangleCheckpoint, confirmed: &setups_indicators::Identity, next: i64, bytes: &[u8], raw: Option<i64>,
+    join_through: Option<i64>) -> Result<bool,DbError> {
+    let joining = join_through.is_some();
+    if joining && (join_through!=Some(next) || old.cursor>=old.watermark || next<old.watermark
+        || next.checked_add(60).is_none() || raw.is_some_and(|at| old.gap_minutes.is_none() || at<=old.cursor || at>next)) {
+        return Ok(false);
+    }
     let gap = triangle_gap(&profile.analytics)?;
     let parts = |body,at| triangle_parts(body,gap,old.generation_id,old.source.canonical_start,at);
     let Ok((detector,last)) = parts(bytes,next) else { return Ok(false) };
@@ -1380,14 +1391,28 @@ async fn move_triangle_in(tx: &mut Transaction<'_,Postgres>, profile: &ActiveAda
         where s.id=$1 and g.id=$2 and d.instrument_id=$3 and g.result=$4 for update of s,g,c,d")
         .bind(profile.slot_id).bind(old.generation_id).bind(old.instrument_id).bind(&profile.result)
         .fetch_optional(&mut **tx).await?.is_none()
-        || read_active_triangle(tx,profile,old.instrument_id).await?.as_ref() != Some(old) { return Ok(false); }
+        || read_triangle_position(tx,profile,old.instrument_id,joining).await?.as_ref() != Some(old) { return Ok(false); }
+    let emit_from = if joining {
+        let key = format!("{}/{}",old.source.venue,old.source.instrument.replacen(':',"/",1));
+        // Full readiness and the exact predecessor were checked under the generation lock.
+        let changed = sqlx::query("update continuous_generations g set live_readiness=
+            jsonb_set(g.live_readiness,array[(r.ord-1)::text],r.entry || jsonb_build_object(
+                'status','ready','reason',null,'publicationFloorCloseUnix',$3::bigint))
+            from (select entry,ord from continuous_generations,
+                jsonb_array_elements(live_readiness) with ordinality as x(entry,ord)
+                where id=$1 and entry->>'instrumentKey'=$2 and entry->>'status'='waiting'
+                and entry->>'reason'='catch_up_pending') r where g.id=$1")
+            .bind(old.generation_id).bind(key).bind(next).execute(&mut **tx).await?;
+        if changed.rows_affected()!=1 { return Ok(false); }
+        next+60
+    } else { old.emit_from };
     let updated = sqlx::query_scalar::<_,i64>("with moved as (
         update triangle_active_checkpoints set cursor_at=$4,body=$5,source=$9 where slot_id=$1 and generation_id=$2
         and instrument_id=$3 and cursor_at=$6 and body=$7 and source=$8 returning instrument_key
-    ) update adaptive_live_checkpoints c set state=state || jsonb_build_object('nextOpenUnix',$4::bigint,'source',$9::jsonb),updated_at=now()
+    ) update adaptive_live_checkpoints c set state=state || jsonb_build_object('nextOpenUnix',$4::bigint,'source',$9::jsonb,'emitFromCloseUnix',$10::bigint),updated_at=now()
         from moved where c.slot_id=$1 and c.generation_id=$2 and c.instrument_key=moved.instrument_key returning c.slot_id")
         .bind(profile.slot_id).bind(old.generation_id).bind(old.instrument_id).bind(next).bind(bytes)
-        .bind(old.cursor).bind(&old.body).bind(json!(old.source)).bind(json!(confirmed)).fetch_one(&mut **tx).await?;
+        .bind(old.cursor).bind(&old.body).bind(json!(old.source)).bind(json!(confirmed)).bind(emit_from).fetch_one(&mut **tx).await?;
     Ok(updated == profile.slot_id)
 }
 
@@ -1566,7 +1591,7 @@ async fn publish_triangle_page_in(tx: &mut Transaction<'_,Postgres>, profile: &A
         selected.push((signal,recommendation));
     }
     let raw = signals.last().map(|s| s.close_time_unix);
-    if !move_triangle_in(tx,profile,old,confirmed,next,bytes,raw).await? { return Ok(false); }
+    if !move_triangle_in(tx,profile,old,confirmed,next,bytes,raw,None).await? { return Ok(false); }
     for (signal,recommendation) in selected {
         insert_triangle_in(tx,profile,old,next,signal,recommendation).await?;
     }
@@ -1963,6 +1988,78 @@ pub async fn replace_triangle_scope_fixture(pool:&PgPool,database:&str,p:&Active
     assert_eq!(counts,(2,2,0,0,0));
     tx.commit().await?;
     Ok([a,b])
+}
+
+#[cfg(feature = "replay-test-support")]
+pub async fn join_triangle_fixture(pool:&PgPool,database:&str,p:&ActiveAdaptiveSlot,peer:&ActiveTriangleCheckpoint,
+    old:&ActiveTriangleCheckpoint,through:i64,at:i64,source:&setups_indicators::Identity,bytes:&[u8],raw:Option<i64>)
+    -> Result<ActiveTriangleCheckpoint,DbError> {
+    use sqlx::Acquire;
+    let mut conn = pool.acquire().await?;
+    triangle_fixture_pid(&mut conn,database).await?;
+    assert!(at>old.watermark && old.cursor<old.watermark);
+    let id = old.instrument_id;
+    let check = async |tx:&mut Transaction<'_,Postgres>| {
+        assert_eq!(read_active_triangle(tx,p,peer.instrument_id).await?.as_ref(),Some(peer));
+        let counts = sqlx::query_as::<_,(i64,i64,i64,i64)>("select
+            (select count(*) from adaptive_live_checkpoints where slot_id=$1),
+            (select count(*) from triangle_active_checkpoints where slot_id=$1),
+            (select count(*) from live_setups where adaptive_slot_id=$1),
+            (select count(*) from adaptive_notification_outbox where slot_id=$1)")
+            .bind(p.slot_id).fetch_one(&mut **tx).await?;
+        assert_eq!(counts,(2,2,0,0));
+        let readiness = sqlx::query_scalar::<_,Value>("select live_readiness from continuous_generations where id=$1")
+            .bind(p.generation_id).fetch_one(&mut **tx).await?;
+        assert!(readiness.as_array().unwrap().iter().any(|e| e["instrumentKey"]=="test/linear/WAIT"
+            && e["status"]=="waiting" && e["reason"]=="no_data" && e["publicationFloorCloseUnix"]==old.watermark));
+        Ok::<_,DbError>(())
+    };
+    for commit in [false,true] {
+        let mut tx = conn.begin().await?;
+        check(&mut tx).await?;
+        assert_eq!(read_triangle_position(&mut tx,p,id,true).await?.as_ref(),Some(old));
+        assert!(read_active_triangle(&mut tx,p,id).await?.is_none());
+        assert!(!move_triangle_in(&mut tx,p,old,source,at,bytes,raw,None).await?);
+        assert!(!move_triangle_in(&mut tx,p,old,source,at,bytes,raw,Some(through+60)).await?);
+        assert!(!move_triangle_in(&mut tx,p,old,source,at,bytes,None,Some(through)).await?);
+        let mut stale = read_triangle_position(&mut tx,p,id,true).await?.unwrap();
+        stale.control_revision+=1;
+        assert!(!move_triangle_in(&mut tx,p,&stale,source,at,bytes,raw,Some(through)).await?);
+        stale.control_revision=old.control_revision;
+        stale.source.snapshot=format!("ft:{id}:fixture:0");
+        assert!(!move_triangle_in(&mut tx,p,&stale,source,at,bytes,raw,Some(through)).await?);
+        let mut partial = p.clone();
+        partial.spec["instruments"].as_array_mut().unwrap().pop();
+        assert!(!move_triangle_in(&mut tx,&partial,old,source,at,bytes,raw,Some(through)).await?);
+        assert!(move_triangle_in(&mut tx,p,old,source,at,bytes,raw,Some(through)).await?);
+        check(&mut tx).await?;
+        if commit { tx.commit().await?; } else { tx.rollback().await?; }
+    }
+    let mut tx = conn.begin().await?;
+    assert!(!move_triangle_in(&mut tx,p,old,source,at,bytes,raw,Some(through)).await?);
+    let head = read_active_triangle(&mut tx,p,id).await?.unwrap();
+    assert_eq!((head.watermark,head.cursor,head.emit_from),(old.watermark,at,at+60));
+    assert_eq!((&head.source,head.body.as_slice()),(source,bytes));
+    check(&mut tx).await?;
+    tx.commit().await?;
+    Ok(head)
+}
+
+#[cfg(feature = "replay-test-support")]
+pub async fn advance_joined_triangle_fixture(pool:&PgPool,database:&str,p:&ActiveAdaptiveSlot,old:&ActiveTriangleCheckpoint,
+    next:i64,source:&setups_indicators::Identity,bytes:&[u8]) -> Result<ActiveTriangleCheckpoint,DbError> {
+    use sqlx::Acquire;
+    let mut conn = pool.acquire().await?;
+    triangle_fixture_pid(&mut conn,database).await?;
+    let mut tx = conn.begin().await?;
+    assert!(advance_triangle_in(&mut tx,p,old,source,next,bytes).await?);
+    tx.commit().await?;
+    let mut tx = conn.begin().await?;
+    let saved = read_active_triangle(&mut tx,p,old.instrument_id).await?.unwrap();
+    assert_eq!((saved.cursor,saved.watermark,saved.emit_from),(next,old.watermark,old.emit_from));
+    assert_eq!((&saved.source,saved.body.as_slice()),(source,bytes));
+    tx.commit().await?;
+    Ok(saved)
 }
 
 #[cfg(feature = "replay-test-support")]

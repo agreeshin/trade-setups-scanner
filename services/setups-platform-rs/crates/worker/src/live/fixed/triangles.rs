@@ -323,19 +323,21 @@ impl VerifiedHistory<'_> {
     pub(crate) async fn restore_active_triangle<const B: bool>(market: &MarketDataClient,
         instrument: &CatalogInstrument, active: &setups_db::continuous::live::ActiveTriangleCheckpoint)
         -> Result<TriangleDetector, WorkerError> {
-        Self::restore_with_token::<B>(market,instrument,active).await.map(|(detector,_)| detector)
+        Self::restore_with_token::<B>(market,instrument,active,false).await.map(|(detector,_)| detector)
     }
 
     async fn restore_with_token<const B: bool>(market: &MarketDataClient,
-        instrument: &CatalogInstrument, active: &setups_db::continuous::live::ActiveTriangleCheckpoint)
+        instrument: &CatalogInstrument, active: &setups_db::continuous::live::ActiveTriangleCheckpoint, muted: bool)
         -> Result<(TriangleDetector,TailReadToken), WorkerError> {
         let source = &active.source;
+        let floor = active.emit_from.checked_sub(MINUTE_SECONDS).ok_or_else(|| super::invalid("invalid triangle floor"))?;
         if active.algorithm_id != DirectionalTrianglesParams::<B>::IDENTITY.algorithm_id
             || active.instrument_id != instrument.id || source.venue != instrument.exchange
             || source.instrument != format!("{}:{}",instrument.category,instrument.symbol)
             || source.source != "closed" || source.timeframe != Timeframe::MINUTE
             || source.canonical_start < 0 || source.canonical_start >= active.cursor
-            || active.cursor < active.watermark || active.watermark.checked_add(MINUTE_SECONDS) != Some(active.emit_from) {
+            || active.watermark<0 || floor<active.watermark || floor%MINUTE_SECONDS!=0
+            || (active.cursor<floor && !(muted && floor==active.watermark)) {
             return Err(super::detector(Error::IncompatibleCheckpoint));
         }
         let history = VerifiedHistory { source, instrument };
@@ -351,7 +353,7 @@ impl VerifiedHistory<'_> {
     pub(crate) async fn prepare_active_page<const B: bool>(market: &MarketDataClient,
         instrument: &CatalogInstrument, old: &setups_db::continuous::live::ActiveTriangleCheckpoint,
         closed_through: i64) -> Result<(i64,Vec<u8>,Identity),WorkerError> {
-        Self::scan_active_page::<B>(market,instrument,old,closed_through,|_| {
+        Self::scan_active_page::<B>(market,instrument,old,closed_through,false,|_| {
             Err(super::invalid("active triangle page requires atomic publication"))
         }).await
     }
@@ -369,7 +371,7 @@ impl VerifiedHistory<'_> {
         instrument: &CatalogInstrument, old: &setups_db::continuous::live::ActiveTriangleCheckpoint,
         closed_through: i64) -> Result<(i64,Vec<u8>,Identity,Vec<TriangleSetup>),WorkerError> {
         let mut signals = Vec::new();
-        let (next,bytes,source) = Self::scan_active_page::<B>(market,instrument,old,closed_through,|setup| {
+        let (next,bytes,source) = Self::scan_active_page::<B>(market,instrument,old,closed_through,false,|setup| {
             if signals.len()>=setups_db::continuous::live::MAX_TRIANGLE_PAGE_RAWS {
                 return Err(super::invalid("invalid triangle page size"));
             }
@@ -380,7 +382,7 @@ impl VerifiedHistory<'_> {
         Ok((next,bytes,source,signals))
     }
 
-    /// Catch-up consumes all candidate raws without handing any to the publication path.
+    /// Catch-up consumes candidate or waiting raws without handing any to the publication path.
     pub(crate) async fn catch_up_triangle<const B: bool>(market: &MarketDataClient,
         instrument: &CatalogInstrument, anchor: &setups_db::continuous::live::ActiveTriangleCheckpoint,
         frontier: i64) -> Result<(i64,Vec<u8>,Identity,Option<i64>),WorkerError> {
@@ -388,7 +390,7 @@ impl VerifiedHistory<'_> {
             anchor.generation_id,anchor.source.canonical_start,anchor.cursor)?;
         let mut cluster = anchor.gap_minutes.map(|gap| setups_analytics::CausalCluster::new(gap*60,previous))
             .transpose().map_err(|e| super::invalid(e.to_string()))?;
-        let (at,body,source) = Self::scan_active_page::<B>(market,instrument,anchor,frontier,|setup| {
+        let (at,body,source) = Self::scan_active_page::<B>(market,instrument,anchor,frontier,true,|setup| {
             if let Some(state) = &mut cluster {
                 setups_db::continuous::live::observe_triangle_close(state,setup.close_time_unix)?;
             }
@@ -400,14 +402,14 @@ impl VerifiedHistory<'_> {
 
     async fn scan_active_page<const B: bool>(market: &MarketDataClient,
         instrument: &CatalogInstrument, old: &setups_db::continuous::live::ActiveTriangleCheckpoint,
-        closed_through: i64, mut on_setup: impl FnMut(TriangleSetup) -> Result<(),WorkerError>)
+        closed_through: i64, muted: bool, mut on_setup: impl FnMut(TriangleSetup) -> Result<(),WorkerError>)
         -> Result<(i64,Vec<u8>,Identity),WorkerError> {
         let from = old.cursor;
         let end = closed_through - closed_through % MINUTE_SECONDS;
         if from < 0 || end <= from || end-from > super::PAGE_BARS as i64 * MINUTE_SECONDS {
             return Err(super::invalid("invalid active triangle page"));
         }
-        let (mut detector,captured) = Self::restore_with_token::<B>(market,instrument,old).await?;
+        let (mut detector,captured) = Self::restore_with_token::<B>(market,instrument,old,muted).await?;
         let (_,mut last) = setups_db::continuous::live::triangle_parts(&old.body,old.gap_minutes,old.generation_id,old.source.canonical_start,from)?;
         let limit = ((end-from)/MINUTE_SECONDS) as u32;
         let query = CandlesQuery { instrument_id:instrument.id, from_unix:from, to_unix:end,
