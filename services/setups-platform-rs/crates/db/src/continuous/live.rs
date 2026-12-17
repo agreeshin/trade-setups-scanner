@@ -1271,11 +1271,12 @@ fn triangle_recommendation(p: &ActiveAdaptiveSlot, old: &ActiveTriangleCheckpoin
 /// Single guarded signal. The caller owns the transaction and must roll it back on error.
 #[allow(dead_code)]
 async fn publish_triangle_in(tx: &mut Transaction<'_,Postgres>, profile: &ActiveAdaptiveSlot,
-    old: &ActiveTriangleCheckpoint, next: i64, bytes: &[u8], signal: &setups_detector::triangles::TriangleSetup)
+    old: &ActiveTriangleCheckpoint, confirmed: &setups_indicators::Identity, next: i64, bytes: &[u8],
+    signal: &setups_detector::triangles::TriangleSetup)
     -> Result<bool,DbError> {
     let recommendation = triangle_recommendation(profile,old,next,signal)?;
     let (category,symbol) = old.source.instrument.split_once(':').ok_or_else(|| DbError::Json("triangle instrument".into()))?;
-    if !advance_triangle_in(tx,profile,old,&old.source,next,bytes).await? { return Ok(false); }
+    if !advance_triangle_in(tx,profile,old,confirmed,next,bytes).await? { return Ok(false); }
     let close = signal.close_time_unix;
     let expiry = super::outbox::notification_expiry(tx,close).await?;
     let payload = json!({"instrument":{"exchange":old.source.venue,"category":category,"symbol":symbol},
@@ -1299,7 +1300,7 @@ async fn publish_triangle_in(tx: &mut Transaction<'_,Postgres>, profile: &Active
 
 #[cfg(feature = "replay-test-support")]
 pub async fn rollback_triangle_publication(pool: &PgPool, fence: &WarmupLease, profile: &ActiveAdaptiveSlot,
-    anchor: &ActiveTriangleCheckpoint, old: &ActiveTriangleCheckpoint, next: i64, bytes: &[u8],
+    anchor: &ActiveTriangleCheckpoint, old: &ActiveTriangleCheckpoint, confirmed: &setups_indicators::Identity, next: i64, bytes: &[u8],
     signal: &setups_detector::triangles::TriangleSetup) -> Result<ActiveTriangleCheckpoint,DbError> {
     use sqlx::Acquire;
     use setups_domain::RecommendationDirection;
@@ -1336,10 +1337,15 @@ pub async fn rollback_triangle_publication(pool: &PgPool, fence: &WarmupLease, p
     assert_eq!((baseline.0,baseline.1),(0,0));
     let mut wrong = signal.clone();
     wrong.direction = if signal.direction == RecommendationDirection::Long { RecommendationDirection::Short } else { RecommendationDirection::Long };
-    assert!(matches!(publish_triangle_in(&mut tx,profile,old,next,bytes,&wrong).await,Err(DbError::Json(_))));
+    assert!(matches!(publish_triangle_in(&mut tx,profile,old,confirmed,next,bytes,&wrong).await,Err(DbError::Json(_))));
     let mut wrong = profile.clone();
     wrong.result["recommendation"]["tpPct"] = json!(99);
-    assert!(matches!(publish_triangle_in(&mut tx,&wrong,old,next,bytes,signal).await,Err(DbError::Json(_))));
+    assert!(matches!(publish_triangle_in(&mut tx,&wrong,old,confirmed,next,bytes,signal).await,Err(DbError::Json(_))));
+    if confirmed != &old.source {
+        assert!(!publish_triangle_in(&mut tx,profile,old,&old.source,next,bytes,signal).await?);
+        assert_eq!(read_active_triangle(&mut tx,profile,old.instrument_id).await?.as_ref(),Some(old));
+        assert_eq!(counts(&mut tx,profile.slot_id).await?,baseline);
+    }
     for (inject,stale) in [(true,false),(false,false),(false,true)] {
         if expired && inject { continue; } // The trigger suppresses expired rows before CHECK.
         let mut attempt = tx.begin().await?;
@@ -1348,7 +1354,7 @@ pub async fn rollback_triangle_publication(pool: &PgPool, fence: &WarmupLease, p
             sqlx::query("alter table adaptive_notification_outbox add constraint triangle_fixture_failure
                 check (false) not valid").execute(&mut *attempt).await?;
         }
-        let queued = publish_triangle_in(&mut attempt,profile,old,next,bytes,signal).await;
+        let queued = publish_triangle_in(&mut attempt,profile,old,confirmed,next,bytes,signal).await;
         if inject {
             let DbError::Sqlx(err) = queued.unwrap_err() else { panic!("expected outbox constraint") };
             assert_eq!(err.as_database_error().and_then(|e| e.constraint()),Some("triangle_fixture_failure"),"{err}");
@@ -1361,6 +1367,7 @@ pub async fn rollback_triangle_publication(pool: &PgPool, fence: &WarmupLease, p
         }
     }
     let saved = read_active_triangle(&mut tx,profile,old.instrument_id).await?.unwrap();
+    assert_eq!(&saved.source,confirmed);
     assert_eq!(saved.body,bytes);
     assert_eq!((saved.cursor,saved.watermark,saved.emit_from),(next,old.watermark,old.emit_from));
     if expired {
@@ -1408,7 +1415,7 @@ pub async fn triangle_append_fixture(pool: &PgPool, database: &str, profile: &Ac
     let pid = triangle_fixture_pid(&mut writer,database).await?;
     assert_ne!(pid,triangle_fixture_pid(&mut reader,database).await?);
     let id = old.instrument_id;
-    assert_eq!(old.source.snapshot,format!("ft:{id}:fixture:1"));
+    assert!(matches!(triangle_revision(&old.source.snapshot,id),Some(("fixture",1|2))));
     assert_eq!(confirmed.snapshot,format!("ft:{id}:fixture:3"));
     let mut tx = writer.begin().await?;
     for snapshot in [format!("ft:{id}:fixture:0"),format!("ft:{id}:other:3"),format!("ft:{}:fixture:3",id+1)] {
@@ -1502,10 +1509,10 @@ pub async fn lost_triangle_ack_fixture(pool: &PgPool, database: &str, rollback_f
     let mut second = contender.begin().await?;
     assert_eq!(read_active_triangle(&mut second,profile,old.instrument_id).await?.as_ref(),Some(old));
     let mut tx = writer.begin().await?;
-    assert!(publish_triangle_in(&mut tx,profile,old,expected.cursor,&expected.body,signal).await?);
+    assert!(publish_triangle_in(&mut tx,profile,old,&expected.source,expected.cursor,&expected.body,signal).await?);
     // Keep the first write uncommitted until PostgreSQL confirms the competing writer is blocked by it.
     let mut competing = std::pin::pin!(async {
-        let won = publish_triangle_in(&mut second,profile,old,expected.cursor,&expected.body,signal).await?;
+        let won = publish_triangle_in(&mut second,profile,old,&expected.source,expected.cursor,&expected.body,signal).await?;
         second.commit().await?;
         Ok::<_,DbError>(won)
     });
@@ -1546,7 +1553,7 @@ pub async fn lost_triangle_ack_fixture(pool: &PgPool, database: &str, rollback_f
     }
     check.rollback().await?;
     let mut retry = writer.begin().await?;
-    assert!(!publish_triangle_in(&mut retry,profile,old,expected.cursor,&expected.body,signal).await?);
+    assert!(!publish_triangle_in(&mut retry,profile,old,&expected.source,expected.cursor,&expected.body,signal).await?);
     retry.commit().await?;
     let mut after = reader.begin().await?;
     sqlx::query(snapshot).execute(&mut *after).await?;

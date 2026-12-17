@@ -211,7 +211,7 @@ async fn migrate_claim_database(pool: &PgPool) {
 
 #[cfg(feature = "replay-test-support")]
 async fn check_directional_prefix<const B: bool>(pool: &PgPool, candidate: &live::PendingAdaptiveSlot,
-    lease: &live::WarmupLease, race: Option<(&str,bool)>) -> live::WarmupLease {
+    lease: &live::WarmupLease, race: Option<(&str,bool)>, revise_signal: bool) -> live::WarmupLease {
     use axum::{Json, Router, extract::Query, routing::{get,post}};
     use crate::live::VerifiedHistory;
     use setups_mdclient::{CandlesQuery, CatalogInstrument, MarketDataClient};
@@ -247,10 +247,14 @@ async fn check_directional_prefix<const B: bool>(pool: &PgPool, candidate: &live
     let (fault, invalid) = tokio::sync::watch::channel(false);
     let (tail_fault, invalid_tail) = tokio::sync::watch::channel(false);
     let (revision, head) = tokio::sync::watch::channel(1u8);
-    let (committed_append, after_append) = tokio::sync::watch::channel(false);
+    let (expected_revision, previous_revision) = tokio::sync::watch::channel(1u8);
+    let (publish, publishing) = tokio::sync::watch::channel(false);
     let inserts = revision.clone();
     let app = Router::new().route("/v1/candles",get(move |Query(q):Query<std::collections::HashMap<String,i64>>| {
-        if q["fromUnix"] >= page_end {
+        if q["fromUnix"] == advanced_at && q["toUnix"] == page_end && *publishing.borrow() {
+            // A new candle at the exclusive page end does not invalidate the signal page.
+            assert_eq!(inserts.send_replace(2),1);
+        } else if q["fromUnix"] >= page_end {
             inserts.send_modify(|rev| {
                 assert_eq!((q["fromUnix"]-page_end,*rev),if *rev == 2 { (0,2) } else { (60,3) });
                 *rev += 1;
@@ -274,13 +278,13 @@ async fn check_directional_prefix<const B: bool>(pool: &PgPool, candidate: &live
         let changed = *invalid.borrow();
         let tail_changed = *invalid_tail.borrow();
         let rev = *head.borrow();
-        let appended = *after_append.borrow();
+        let previous = *previous_revision.borrow();
         async move {
             let guard = &body["readGuards"][0];
             assert_eq!(guard["instrumentId"],id);
             let token = json!({"epoch":"fixture","revision":rev.to_string()});
             if !guard["previous"].is_null() {
-                let expected = if appended { 3 } else if guard["toUnix"] == page_end+60 { 2 } else { 1 };
+                let expected = if previous != 3 && guard["toUnix"] == page_end+60 { 2 } else { previous };
                 assert_eq!(guard["previous"],json!({"epoch":"fixture","revision":expected.to_string()}));
                 assert_eq!(guard["fromUnix"],shift+2880);
             }
@@ -539,21 +543,27 @@ async fn check_directional_prefix<const B: bool>(pool: &PgPool, candidate: &live
                 assert_eq!(again.next_open_at(),advanced_at);
                 assert_eq!(replay(&mut again),expected);
             }
+            publish.send(revise_signal).unwrap();
             let (end,body,proof,signal) = VerifiedHistory::prepare_publication_fixture::<B>(&market,&instrument,&advanced,page_end)
                 .await.unwrap();
-            assert_eq!(proof,source);
+            let signal_revision = if revise_signal { 2 } else { 1 };
+            let mut expected_source = source.clone();
+            expected_source.snapshot = format!("ft:{id}:fixture:{signal_revision}");
+            assert_eq!(proof,expected_source);
             assert_eq!(signal,expected[0]);
             assert_eq!(end,page_end);
-            assert_eq!(body,reference.encode_checkpoint(&source).unwrap());
-            let saved = live::rollback_triangle_publication(pool,&retry,p,&active,&advanced,end,&body,&signal).await.unwrap();
+            assert_eq!(body,reference.encode_checkpoint(&proof).unwrap());
+            let saved = live::rollback_triangle_publication(pool,&retry,p,&active,&advanced,&proof,end,&body,&signal).await.unwrap();
+            expected_revision.send(signal_revision).unwrap();
             let resumed = VerifiedHistory::restore_active_triangle::<B>(&market,&instrument,&saved).await.unwrap();
-            assert_eq!(resumed.encode_checkpoint(&source).unwrap(),body);
+            assert_eq!(resumed.encode_checkpoint(&proof).unwrap(),body);
             assert_pending("ready",Some(anchor)).await;
             assert_eq!(load(&retry,id).await.unwrap(),original);
             if let Some((name,rollback_first)) = race {
                 let durable = live::lost_triangle_ack_fixture(pool,name,rollback_first,&retry,p,&active,&advanced,&saved,&signal).await.unwrap();
                 let restored = VerifiedHistory::restore_active_triangle::<B>(&market,&instrument,&durable).await.unwrap();
-                assert_eq!(restored.encode_checkpoint(&source).unwrap(),body);
+                assert_eq!(durable.source,proof);
+                assert_eq!(restored.encode_checkpoint(&proof).unwrap(),body);
                 let readback = async |expected: &live::ActiveTriangleCheckpoint| {
                     let mut tx = pool.begin().await.unwrap();
                     sqlx::query("set transaction isolation level repeatable read read only").execute(&mut *tx).await.unwrap();
@@ -566,7 +576,7 @@ async fn check_directional_prefix<const B: bool>(pool: &PgPool, candidate: &live
                     records
                 };
                 let committed = readback(&durable).await;
-                revision.send(2).unwrap();
+                if !revise_signal { revision.send(2).unwrap(); }
                 let (next,prepared,proof) = VerifiedHistory::prepare_active_page::<B>(&market,&instrument,&durable,page_end+60).await.unwrap();
                 assert_eq!(next,page_end+60);
                 assert_eq!(proof.snapshot,format!("ft:{id}:fixture:3"));
@@ -574,7 +584,7 @@ async fn check_directional_prefix<const B: bool>(pool: &PgPool, candidate: &live
                 assert_eq!(prepared,reference.encode_checkpoint(&proof).unwrap());
                 assert_eq!(readback(&durable).await,committed);
                 let appended = live::triangle_append_fixture(pool,name,p,&durable,&proof,next,&prepared,&reference).await.unwrap();
-                committed_append.send(true).unwrap();
+                expected_revision.send(3).unwrap();
                 assert_eq!(readback(&appended).await,committed);
                 let restored = VerifiedHistory::restore_active_triangle::<B>(&market,&instrument,&appended).await.unwrap();
                 assert_eq!(restored.next_open_at(),next);
@@ -604,13 +614,15 @@ async fn check_directional_prefix<const B: bool>(pool: &PgPool, candidate: &live
 async fn directional_claim_shared_lane_pg() {
     // None keeps the original rollback-only lane; the races differ only in who commits.
     for rollback_first in [None,Some(false),Some(true)] {
-        directional_lane(false,rollback_first).await;
-        directional_lane(true,rollback_first).await;
+        for fresh in [false,true] {
+            directional_lane(fresh,rollback_first,false).await;
+            if rollback_first.is_some() { directional_lane(fresh,rollback_first,true).await; }
+        }
     }
 }
 
 #[cfg(feature = "replay-test-support")]
-async fn directional_lane(fresh: bool, rollback_first: Option<bool>) {
+async fn directional_lane(fresh: bool, rollback_first: Option<bool>, revise_signal: bool) {
     use futures::FutureExt;
     use setups_domain::triangles::DirectionalTrianglesParams;
     use sqlx::Connection;
@@ -702,8 +714,8 @@ async fn directional_lane(fresh: bool, rollback_first: Option<bool>) {
             assert_eq!(snapshot(&pool,peer.profile.generation_id).await,before);
             let race = rollback_first.map(|rollback| (name.as_str(),rollback));
             let retry = match p.direction.as_str() {
-                "long" => check_directional_prefix::<true>(&pool,&candidates[i],&lease,race).await,
-                "short" => check_directional_prefix::<false>(&pool,&candidates[i],&lease,race).await,
+                "long" => check_directional_prefix::<true>(&pool,&candidates[i],&lease,race,revise_signal).await,
+                "short" => check_directional_prefix::<false>(&pool,&candidates[i],&lease,race,revise_signal).await,
                 other => panic!("unexpected direction: {other}"),
             };
             if race.is_none() {
