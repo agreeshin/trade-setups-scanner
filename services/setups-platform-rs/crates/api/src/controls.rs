@@ -155,8 +155,30 @@ pub(crate) fn algorithm_version(id: &str) -> Option<&'static str> {
     algorithm_registration(id).map(|registration| registration.identity.version)
 }
 
+pub(crate) enum ManualAdmission {
+    Numeric(&'static ManualNumericModule),
+    ResistanceV1(fn(&[u8], &crate::config::OptimizationConfig, setups_optimizer::ResistanceStudyLimits)
+        -> Result<crate::optimization::manual_resistance_request::AdmittedManualResistanceRequest, setups_optimizer::StudyError>),
+    Triangles(fn(&mut setups_optimizer::StudyRequest) -> Result<(), setups_optimizer::StudyError>),
+    Unsupported,
+}
+
+pub(crate) fn resolve_manual(id: &str) -> Option<(AlgorithmIdentity, ManualAdmission)> {
+    if let Some(identity) = setups_domain::triangles::manual_triangle_identity(id) {
+        return Some((identity, ManualAdmission::Triangles(setups_optimizer::admit_manual_triangles)));
+    }
+    let entry = algorithm_registration(id)?;
+    let handler = match entry.manual_study {
+        ManualStudyFormat::Numeric => entry.numeric_module.as_ref()
+            .map_or(ManualAdmission::Unsupported, ManualAdmission::Numeric),
+        ManualStudyFormat::ResistanceV1 => ManualAdmission::ResistanceV1(
+            crate::optimization::manual_resistance_request::decode_admitted_manual_request),
+    };
+    Some((entry.identity, handler))
+}
+
 pub(crate) fn manual_algorithm_version(id: &str) -> Option<&'static str> {
-    setups_domain::triangles::manual_triangle_identity(id).map(|identity| identity.version).or_else(|| algorithm_version(id))
+    resolve_manual(id).map(|(identity, _)| identity.version)
 }
 
 pub(crate) fn replay_adapter(id: &str) -> Option<(AlgorithmIdentity, crate::replay::ReplayAdapter)> {
@@ -1726,6 +1748,21 @@ mod tests {
             let &(_, version, directions) = expected.iter().find(|entry| entry.0 == id).unwrap();
             assert_eq!(identity.version, version);
             assert_eq!(manual_algorithm_version(id), Some(version));
+            let (resolved, handler) = resolve_manual(id).unwrap();
+            assert_eq!(resolved, identity);
+            match handler {
+                ManualAdmission::Numeric(module) => {
+                    assert_eq!(module.parameters.algorithm_id, id);
+                    assert_eq!(module.parameters.algorithm_version, version);
+                    assert!(manual_executor(id).is_some());
+                }
+                ManualAdmission::ResistanceV1(_) => {
+                    assert_eq!(identity, RESISTANCE_SHORT_IDENTITY);
+                    assert!(manual_executor(id).is_some());
+                }
+                ManualAdmission::Triangles(_) => assert_eq!(parameter_metadata::algorithm_direction(id), Some(directions[0])),
+                ManualAdmission::Unsupported => panic!("missing manual admission for {id}"),
+            }
             let schema = parameter_metadata::algorithm_description(id, version).unwrap();
             assert_eq!(schema.identity, identity);
             assert!(parameter_metadata::algorithm_description(id, "unknown").is_none());
@@ -1747,6 +1784,7 @@ mod tests {
             }
         }
         assert_eq!(seen.len(), expected.len());
+        assert!(resolve_manual("unknown-algorithm").is_none());
     }
 
     #[test]
@@ -1809,6 +1847,7 @@ mod tests {
     fn triangle_description_does_not_admit_api_operations() {
         let identity = setups_domain::triangles::TRIANGLES_IDENTITY;
         let id = identity.algorithm_id;
+        assert!(matches!(resolve_manual(id), Some((legacy, ManualAdmission::Triangles(_))) if legacy == identity));
         assert!(parameter_metadata::algorithm_description(id, identity.version).is_some());
         assert!(!algorithm_ids().any(|entry| entry == id));
         assert!(algorithm_registration(id).is_none());

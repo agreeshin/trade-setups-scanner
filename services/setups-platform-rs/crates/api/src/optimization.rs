@@ -6,7 +6,7 @@ pub mod manual_resistance_request;
 
 use crate::{
     auth::SessionAuth, config::OptimizationConfig,
-    controls::{ManualStudyFormat, algorithm_version as version, manual_algorithm_version, manual_study_format, optimization_descriptors},
+    controls::{ManualAdmission, ManualStudyFormat, manual_algorithm_version, manual_study_format, optimization_descriptors, resolve_manual},
     replay::guard_auth,
 };
 use axum::{
@@ -204,14 +204,14 @@ mod native_readside_history_tests {
     #[test]
     fn history_accepts_manual_triangles_without_global_registration() {
         assert!(super::history_algorithm("triangles"));
-        assert!(super::version("triangles").is_none());
+        assert!(crate::controls::algorithm_version("triangles").is_none());
     }
 
     #[test]
     fn native_http_admission_uses_catalog_version_without_numeric_registry() {
         let native = setups_domain::resistance::RESISTANCE_SHORT_ALGORITHM_ID;
         assert!(super::history_algorithm(native));
-        assert_eq!(super::version(native), Some(setups_domain::resistance::RESISTANCE_SHORT_ALGORITHM_VERSION));
+        assert_eq!(crate::controls::algorithm_version(native), Some(setups_domain::resistance::RESISTANCE_SHORT_ALGORITHM_VERSION));
         assert!(crate::controls::algorithm_ids().any(|id| id == native));
         assert!(crate::controls::optimization_descriptors(native).is_none());
         assert_eq!(super::manual_study_format(native), Some(super::ManualStudyFormat::ResistanceV1));
@@ -342,16 +342,18 @@ async fn create_study(
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
     struct Identity { algorithm_id: String, algorithm_version: String }
-    let native = serde_json::from_str::<Identity>(&body).ok()
-        .filter(|identity| manual_study_format(&identity.algorithm_id) == Some(ManualStudyFormat::ResistanceV1));
-    let (algorithm_id, normalized, progress) = if let Some(identity) = native {
-        let current = version(&identity.algorithm_id).expect("registered manual algorithm");
+    let Ok(identity) = serde_json::from_str::<Identity>(&body) else {
+        return response(StatusCode::BAD_REQUEST, json!({"error":"invalid_body"}));
+    };
+    let registration = resolve_manual(&identity.algorithm_id);
+    let (algorithm_id, normalized, progress) = if let Some((registered, ManualAdmission::ResistanceV1(decode))) = registration {
+        let current = registered.version;
         if identity.algorithm_version != current {
             return response(StatusCode::CONFLICT, json!({"error":"algorithm_version_changed","algorithmVersion":current}));
         }
         // Match the native executor's hard limits; the mapper intersects every
         // applicable ceiling with the trusted server config, never request JSON.
-        let admitted = match manual_resistance_request::decode_admitted_manual_request(
+        let admitted = match decode(
             body.as_bytes(), &state.config, state.config.manual_resistance_limits(),
         ) {
             Ok(admitted) => admitted,
@@ -373,14 +375,13 @@ async fn create_study(
         Ok(spec) => spec,
         Err(_) => return response(StatusCode::BAD_REQUEST, json!({"error":"invalid_body"})),
     };
-    // Manual creation only: do not advertise other executable adapters.
-    let exact = setups_domain::triangles::manual_triangle_identity(&spec.algorithm_id).is_some();
-    let Some(current) = manual_algorithm_version(&spec.algorithm_id) else {
+    let Some((registered, handler)) = registration else {
         return response(
             StatusCode::BAD_REQUEST,
             json!({"error":"unknown_algorithm"}),
         );
     };
+    let current = registered.version;
     if current != spec.algorithm_version {
         return response(
             StatusCode::CONFLICT,
@@ -407,12 +408,11 @@ async fn create_study(
             domain_values,
         );
     }
-    let validation = if exact {
-        setups_optimizer::admit_manual_triangles(&mut spec)
-    } else if let Some(module) = crate::controls::manual_numeric_module(&spec.algorithm_id) {
-        module.parameters.validate(&spec)
-    } else {
-        return response(StatusCode::BAD_REQUEST, json!({"error":"unsupported_manual_algorithm"}));
+    let validation = match handler {
+        ManualAdmission::Triangles(admit) => admit(&mut spec),
+        ManualAdmission::Numeric(module) => module.parameters.validate(&spec),
+        ManualAdmission::Unsupported | ManualAdmission::ResistanceV1(_) =>
+            return response(StatusCode::BAD_REQUEST, json!({"error":"unsupported_manual_algorithm"})),
     };
     if let Err(error) = validation {
         return response(
