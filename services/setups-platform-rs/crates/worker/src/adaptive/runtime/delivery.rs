@@ -111,13 +111,20 @@ fn payload(job: &NotificationJob) -> Result<Vec<u8>, WorkerError> {
     Ok(payload)
 }
 
+fn push_ttl(expires_at_unix: i64, now: chrono::DateTime<chrono::Utc>) -> Option<u32> {
+    let deadline = chrono::DateTime::from_timestamp(expires_at_unix, 0)?;
+    // Reject negative durations before rounding: zero TTL still permits immediate delivery.
+    let remaining = (deadline - now).to_std().ok()?;
+    Some(remaining.as_secs().min(28 * 24 * 60 * 60) as u32)
+}
+
 async fn send_job(
     pool: &PgPool,
     worker: &str,
     job: &NotificationJob,
     stopped: Arc<AtomicBool>,
 ) -> Result<NotificationOutcome, WorkerError> {
-    if chrono::Utc::now().timestamp() >= job.expires_at_unix
+    if push_ttl(job.expires_at_unix, chrono::Utc::now()).is_none()
         || !notification_permitted(pool, worker, job).await?
     {
         return Ok(NotificationOutcome::Skipped);
@@ -165,14 +172,13 @@ impl SendContext {
         let mut signature=VapidSignatureBuilder::from_base64(&self.private_key,&info).map_err(|_|invalid("invalid push signing keys"))?;
         signature.add_claim("sub","mailto:admin@example.invalid");
         let signature=signature.build().map_err(|_|invalid("invalid push signature"))?;
-        if self.stopped.load(Ordering::SeqCst) || chrono::Utc::now().timestamp()>=self.job.expires_at_unix
+        if self.stopped.load(Ordering::SeqCst) || push_ttl(self.job.expires_at_unix, chrono::Utc::now()).is_none()
             || !outbox::renew_notification(&self.pool,&self.worker,&self.job).await?
             || !notification_permitted(&self.pool,&self.worker,&self.job).await? {return Ok(false);}
-        let remaining=self.job.expires_at_unix-chrono::Utc::now().timestamp();
-        if remaining<=0 {return Ok(false);}
+        let Some(ttl) = push_ttl(self.job.expires_at_unix, chrono::Utc::now()) else { return Ok(false); };
         let mut builder=WebPushMessageBuilder::new(&info);
         builder.set_payload(ContentEncoding::Aes128Gcm,&self.payload);
-        builder.set_ttl(remaining.min(28*24*60*60) as u32);builder.set_vapid_signature(signature);
+        builder.set_ttl(ttl);builder.set_vapid_signature(signature);
         let notification=builder.build().map_err(|_|invalid("invalid push message"))?;
         match tokio::time::timeout(SEND_TIMEOUT,self.client.send(notification)).await {
             Ok(Ok(()))=>Ok(true),
@@ -187,6 +193,28 @@ impl SendContext {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn push_ttl_includes_deadline_and_floors_remaining_seconds() {
+        let expiry = 1_800_000_060;
+        let deadline = chrono::DateTime::from_timestamp(expiry, 0).unwrap();
+        for (offset_us, expected) in [
+            (-1_999_999, Some(1)), (-1_000_000, Some(1)), (-500_000, Some(0)),
+            (-1, Some(0)), (0, Some(0)), (1, None),
+        ] {
+            let now = deadline + chrono::TimeDelta::microseconds(offset_us);
+            assert_eq!(push_ttl(expiry, now), expected, "offset_us={offset_us}");
+        }
+    }
+
+    #[test]
+    fn push_ttl_caps_storage_at_28_days() {
+        let now = chrono::DateTime::UNIX_EPOCH;
+        assert_eq!(push_ttl(2_419_199, now), Some(2_419_199));
+        assert_eq!(push_ttl(2_419_200, now), Some(2_419_200));
+        assert_eq!(push_ttl(2_419_201, now), Some(2_419_200));
+    }
+
     fn fixed()->NotificationJob {
         let raw=SpikeSetup {algorithm_id:"price_volume_spike".into(),algorithm_version:"1.1.1".into(),
             open_time_unix:86340,close_time_unix:86400,close_price:"100".into(),params:AlgorithmParams::default(),details:None};
