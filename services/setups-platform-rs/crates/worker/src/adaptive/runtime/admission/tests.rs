@@ -239,6 +239,7 @@ async fn check_directional_prefix<const B: bool>(pool: &PgPool, candidate: &live
     let id = instrument.id;
     let tied = p.params["signalMode"]=="retest";
     let multi = p.spec["instruments"].as_array().unwrap().len()>1;
+    let mixed = multi && gap==Some(13);
     let through = page_end + if multi && batch {2000*60} else {0};
     // Mirrored five-pivot fixture from the detector tests, with confirmation at the anchor.
     let rows = [(72,68,70),(102,98,100),(120,98,100),(102,98,100),
@@ -303,7 +304,7 @@ async fn check_directional_prefix<const B: bool>(pool: &PgPool, candidate: &live
             (4620,4680,1) => 13..14,
             (3600,3840,4) => 12..16, other => panic!("unexpected page {other:?}"),
         };
-        let candles:Vec<_> = range.map(|j| if tied { &wick } else if multi && !late && (q["fromUnix"]>=advanced_at || j>=16) { &rows[14] } else { &rows[j%16] }).enumerate().map(|(i,c)| json!({"instrumentId":id,"source":"fixture",
+        let candles:Vec<_> = range.map(|j| if tied { &wick } else if multi && !mixed && !late && (q["fromUnix"]>=advanced_at || j>=16) { &rows[14] } else { &rows[j%16] }).enumerate().map(|(i,c)| json!({"instrumentId":id,"source":"fixture",
             "openTimeUnix":q["fromUnix"]+i as i64*60,"open":c.open.unwrap().to_string(),"high":c.high.to_string(),
             "low":c.low.to_string(),"close":c.close.to_string(),"volume":"1","quoteTurnover":"0"})).collect();
         Json(json!({"candles":candles,"nextCursorUnix":null}))
@@ -323,7 +324,7 @@ async fn check_directional_prefix<const B: bool>(pool: &PgPool, candidate: &live
                     match guard["toUnix"].as_i64().unwrap() {
                         t if t==advanced_at => 1,
                         t if t==through+60 => 2,
-                        t if t==advanced_at+60 || t==through+120 => 3,
+                        t if t==advanced_at+60 || t==through+120 || (mixed && t==page_end) => 3,
                         t => panic!("unexpected pair frontier {t}"),
                     }
                 } else if guard["toUnix"] == through+60 { previous.max(2) } else { previous };
@@ -562,11 +563,17 @@ async fn check_directional_prefix<const B: bool>(pool: &PgPool, candidate: &live
                 if !batch && !revise_signal {
                     revision.send(3).unwrap();
                     // Finish both guarded reads before opening the pair transaction.
-                    let a = VerifiedHistory::prepare_active_page::<B>(&market,&instrument,&peer,peer.cursor+60).await.unwrap();
+                    let (a,signal) = if mixed {
+                        let (end,body,proof,raw) = VerifiedHistory::prepare_publication_fixture::<B>(&market,&instrument,&peer,page_end).await.unwrap();
+                        assert_eq!((end,raw.open_time_unix,raw.close_time_unix),(page_end,signal_open,signal_open+60));
+                        ((end,body,proof),Some(raw))
+                    } else {
+                        (VerifiedHistory::prepare_active_page::<B>(&market,&instrument,&peer,peer.cursor+60).await.unwrap(),None)
+                    };
                     let b = VerifiedHistory::prepare_active_page::<B>(&market,&second,&advanced,advanced.cursor+60).await.unwrap();
                     assert_ne!(a.2.snapshot,peer.source.snapshot);
                     assert_ne!(b.2.snapshot,advanced.source.snapshot);
-                    let heads = live::triangle_pair_fixture(pool,database,&active,&saved,(&peer,&a),(&advanced,&b)).await.unwrap();
+                    let heads = live::triangle_pair_fixture(pool,database,&active,&saved,(&peer,&a,signal.as_ref()),(&advanced,&b,None)).await.unwrap();
                     for (head,target) in heads.iter().zip([&instrument,&second]) {
                         let detector = VerifiedHistory::restore_active_triangle::<B>(&market,target,head).await.unwrap();
                         assert_eq!(detector.next_open_at(),head.cursor);
@@ -1027,6 +1034,7 @@ async fn directional_claim_shared_lane_pg() {
         }
     }
     directional_case(true,Some(false),false,Mean,Some(16),false,None,true).await;
+    directional_case(true,Some(false),false,Mean,Some(13),false,None,true).await;
     for rollback_first in [false,true] {
         directional_case(true,Some(rollback_first),true,Mean,Some(16),false,None,true).await;
     }
