@@ -284,6 +284,8 @@ async fn check_directional_prefix<const B: bool>(pool: &PgPool, candidate: &live
         let id = if late {id+100} else {id};
         assert_eq!(q["instrumentId"],id);
         let range = match (q["fromUnix"]-shift,q["toUnix"]-shift,q["limit"]) {
+            (3840,63600,996) if multi => 0..996,
+            (3600,63600,1000) if multi && !late => 12..1012,
             (from,to,n) if late => {
                 assert_eq!(to-from,n*60);
                 let start = ((from-2880)/60) as usize;
@@ -298,7 +300,7 @@ async fn check_directional_prefix<const B: bool>(pool: &PgPool, candidate: &live
             (4620,4680,1) => 13..14,
             (3600,3840,4) => 12..16, other => panic!("unexpected page {other:?}"),
         };
-        let candles:Vec<_> = range.map(|j| if tied { &wick } else { &rows[j%16] }).enumerate().map(|(i,c)| json!({"instrumentId":id,"source":"fixture",
+        let candles:Vec<_> = range.map(|j| if tied { &wick } else if multi && !late && (q["fromUnix"]>=advanced_at || j>=16) { &rows[14] } else { &rows[j%16] }).enumerate().map(|(i,c)| json!({"instrumentId":id,"source":"fixture",
             "openTimeUnix":q["fromUnix"]+i as i64*60,"open":c.open.unwrap().to_string(),"high":c.high.to_string(),
             "low":c.low.to_string(),"close":c.close.to_string(),"volume":"1","quoteTurnover":"0"})).collect();
         Json(json!({"candles":candles,"nextCursorUnix":null}))
@@ -412,7 +414,7 @@ async fn check_directional_prefix<const B: bool>(pool: &PgPool, candidate: &live
             assert_eq!(previous,Some(anchor));
             assert_eq!((cursor,&proof,raw),(at,&source,None));
             assert_eq!(body,live::triangle_body(reference.encode_checkpoint(&proof).unwrap(),gap,fast.generation_id,previous));
-            let saved = live::replace_triangle_scope_fixture(pool,database,p,&old,&slow,&pending,&stale,&holder,&fast,&lag,&body,raw).await.unwrap();
+            let saved = live::replace_triangle_scope_fixture(pool,database,p,&old,&slow,&pending,&stale,&holder,&fast,&lag,&body,raw,&lag.body).await.unwrap();
             for (head,target,expected,last) in [(&saved[0],&instrument,&body,previous),(&saved[1],&second,&lag.body,None)] {
                 let token = VerifiedHistory::verify_fixture(&market,target,&head.source,None,head.cursor,head.cursor).await.unwrap();
                 assert_eq!(VerifiedHistory::snapshot(target.id,&token).unwrap(),head.source.snapshot);
@@ -422,7 +424,9 @@ async fn check_directional_prefix<const B: bool>(pool: &PgPool, candidate: &live
                 assert_eq!(restored.next_open_at(),head.cursor);
                 assert_eq!(&live::triangle_body(restored.encode_checkpoint(&head.source).unwrap(),gap,head.generation_id,seen),expected);
             }
-            let [peer,mut waiting] = saved;
+            let [mut peer,mut waiting] = saved;
+            let mut active = pending.profile;
+            let swap = batch && race.unwrap().1;
             let mut reference = TriangleDetector::new_directional::<B>(serde_json::from_value(waiting.winner.clone()).unwrap(),waiting.source.canonical_start).unwrap();
             let mut last = None;
             let mut i = 0;
@@ -449,9 +453,45 @@ async fn check_directional_prefix<const B: bool>(pool: &PgPool, candidate: &live
                 }
                 assert_eq!(raw,last.filter(|&t| t>waiting.cursor));
                 assert_eq!(body,live::triangle_body(reference.encode_checkpoint(&proof).unwrap(),gap,waiting.generation_id,last));
-                waiting = live::join_triangle_fixture(pool,database,&pending.profile,&peer,&waiting,through,end,&proof,&body,raw).await.unwrap();
+                waiting = live::join_triangle_fixture(pool,database,&active,&peer,&waiting,through,end,&proof,&body,raw).await.unwrap();
+                if swap && end==anchor+1000*60 {
+                    let stale_page = VerifiedHistory::catch_up_triangle::<B>(&market,&second,&waiting,through).await.unwrap();
+                    let mut winner = active.params.clone();
+                    winner["minCompressionPct"]=json!(100);
+                    let (spec,outcome) = directional_outcome(active.spec.clone(),winner,setups_optimizer::TrendMode::Mean,false,gap);
+                    assert_eq!(spec,active.spec);
+                    let next = triangle_handoff(pool,&active,outcome).await;
+                    let stale = live::claim_directional_fixture(pool,&next,"swap",anchor).await.unwrap().unwrap();
+                    let fast = build(&stale,&next.profile,&instrument).await;
+                    let lag = build(&stale,&next.profile,&second).await;
+                    assert!(live::release_pending_warmup(pool,&stale).await.unwrap());
+                    let holder = live::claim_directional_fixture(pool,&next,"swap-retry",anchor).await.unwrap().unwrap();
+                    let (_,short,_,_) = VerifiedHistory::catch_up_triangle::<B>(&market,&instrument,&fast,peer.cursor).await.unwrap();
+                    let (cursor,lag_bytes,lag_source,lag_raw) = VerifiedHistory::catch_up_triangle::<B>(&market,&second,&lag,end).await.unwrap();
+                    live::reject_unready_triangle_fixture(pool,database,&active,&peer,&waiting,&next.profile,&holder,&fast,&lag,&short,&lag_bytes).await.unwrap();
+                    let (w,bytes,source) = VerifiedHistory::prepare_active_page::<B>(&market,&instrument,&peer,end).await.unwrap();
+                    peer = live::advance_joined_triangle_fixture(pool,database,&active,&peer,w,&source,&bytes).await.unwrap();
+                    let (at,fast_bytes,fast_source,fast_raw) = VerifiedHistory::catch_up_triangle::<B>(&market,&instrument,&fast,w).await.unwrap();
+                    assert_eq!((at,cursor,fast_source,lag_source,lag_raw),(w,w,source,proof,None));
+                    assert!(last.is_some());
+                    let [ready,resumed] = live::replace_triangle_scope_fixture(pool,database,&active,&peer,&waiting,&next,&stale,&holder,
+                        &fast,&lag,&fast_bytes,fast_raw,&lag_bytes).await.unwrap();
+                    live::stale_triangle_page_fixture(pool,database,&active,&waiting,&stale_page).await.unwrap();
+                    assert_eq!((resumed.cursor,resumed.watermark,resumed.catch_up_through),(w,w,Some(through)));
+                    assert_ne!(resumed.winner,waiting.winner);
+                    reference = TriangleDetector::new_directional::<B>(serde_json::from_value(resumed.winner.clone()).unwrap(),resumed.source.canonical_start).unwrap();
+                    for j in 0..i {
+                        let row = if j<12 {rows[1]} else {rows[j%16]};
+                        assert!(reference.step(reference.next_open_at(),Some(row)).unwrap().is_empty());
+                    }
+                    last=None;
+                    assert_eq!(resumed.body,live::triangle_body(reference.encode_checkpoint(&resumed.source).unwrap(),gap,resumed.generation_id,last));
+                    active=next.profile;
+                    peer=ready;
+                    waiting=resumed;
+                }
             }
-            assert_eq!(last,Some(through-120));
+            assert_eq!(last,(!swap).then_some(through-120));
             let joined = waiting;
             let restored = VerifiedHistory::restore_active_triangle::<B>(&market,&second,&joined).await.unwrap();
             assert_eq!(restored.encode_checkpoint(&joined.source).unwrap(),reference.encode_checkpoint(&joined.source).unwrap());
@@ -459,7 +499,7 @@ async fn check_directional_prefix<const B: bool>(pool: &PgPool, candidate: &live
             let (next,bytes,source) = VerifiedHistory::prepare_active_page::<B>(&market,&second,&joined,through+60).await.unwrap();
             assert!(reference.step(through,Some(rows[12])).unwrap().is_empty());
             assert_eq!(bytes,live::triangle_body(reference.encode_checkpoint(&source).unwrap(),gap,joined.generation_id,last));
-            let advanced = live::advance_joined_triangle_fixture(pool,database,&pending.profile,&joined,next,&source,&bytes).await.unwrap();
+            let advanced = live::advance_joined_triangle_fixture(pool,database,&active,&joined,next,&source,&bytes).await.unwrap();
             let restored = VerifiedHistory::restore_active_triangle::<B>(&market,&second,&advanced).await.unwrap();
             assert_eq!(restored.encode_checkpoint(&source).unwrap(),reference.encode_checkpoint(&source).unwrap());
         };
@@ -915,6 +955,7 @@ async fn directional_claim_shared_lane_pg() {
     }
     directional_case(true,Some(false),false,Mean,Some(16),false,None,true).await;
     directional_case(true,Some(false),false,Mean,Some(16),true,None,true).await;
+    directional_case(true,Some(true),false,Mean,Some(16),true,None,true).await;
     for gap in [13,14,16] { directional_lane(true,Some(false),false,Mean,Some(gap),false).await; }
     for gap in [None,Some(14),Some(16)] { directional_lane(true,Some(false),false,Mean,gap,true).await; }
     for frames in [["5m","1m"],["1m","5m"]] {

@@ -1101,8 +1101,7 @@ async fn stage_triangle(tx: &mut Transaction<'_,Postgres>, fence: &WarmupLease, 
     let anchor = fence.initialization.anchor_close_unix;
     let scope = scope_keys(&candidate.spec)?;
     let prior = profile.map(|p| p.generation_id);
-    if positions.is_empty() || positions.len()+absent.len()!=scope.len() || watermark<anchor || watermark%60!=0
-        || !positions.iter().any(|p| p.cursor==watermark) { return Ok(false); }
+    if positions.is_empty() || positions.len()+absent.len()!=scope.len() || watermark<anchor || watermark%60!=0 { return Ok(false); }
     if let Some(p) = profile {
         if p.slot_id!=fence.slot_id || p.algorithm_id!=fence.algorithm_id || p.owner_id!=fence.owner_id
             || p.config_revision!=fence.config_revision || p.generation_id==fence.generation_id
@@ -1140,7 +1139,7 @@ async fn stage_triangle(tx: &mut Transaction<'_,Postgres>, fence: &WarmupLease, 
         || frontier < anchor {
         return Ok(false);
     }
-    let initial = InitialAdaptiveCheckpoint { instrument_key:key.clone(), state:json!({
+    let mut initial = InitialAdaptiveCheckpoint { instrument_key:key.clone(), state:json!({
         "generationId":fence.generation_id,"nextOpenUnix":frontier,"instrumentId":instrument,
         "source":source,"emitFromCloseUnix":emit_from}) };
     let (pending_source,pending_body) = replacement.as_ref().map_or((source,body),|r| (r.anchor_source,r.anchor_body));
@@ -1159,17 +1158,24 @@ async fn stage_triangle(tx: &mut Transaction<'_,Postgres>, fence: &WarmupLease, 
             || !valid_triangle_body(&candidate.spec,&candidate.params,pending_source,anchor,initial_detector,&fence.algorithm_id)? {
             return Ok(false);
         }
-        Some(AdaptiveCheckpoint { generation_id:old.generation_id,state:json!({"generationId":old.generation_id,
-            "nextOpenUnix":old.cursor,"instrumentId":instrument,"source":old.source,"emitFromCloseUnix":old.emit_from}) })
+        let mut state = json!({"generationId":old.generation_id,"nextOpenUnix":old.cursor,
+            "instrumentId":instrument,"source":old.source,"emitFromCloseUnix":old.emit_from});
+        // Carry only the unfinished publication barrier, never the incumbent detector or cluster.
+        if let Some(target) = old.catch_up_through {
+            state["catchUpThrough"] = json!(target);
+            initial.state["catchUpThrough"] = json!(target.max(watermark));
+        }
+        Some(AdaptiveCheckpoint { generation_id:old.generation_id,state })
     } else { None };
     validate_promotion(&[CheckpointExpectation { instrument_key:key.clone(),checkpoint }],frontier,
         std::slice::from_ref(&initial),fence.generation_id,&[],&[])?;
-    let waiting = frontier<watermark;
+    let waiting = frontier<watermark || initial.state.get("catchUpThrough").is_some();
     readiness.insert(key.clone(),LiveInstrumentReadiness { instrument_key:key.clone(),
         status:if waiting {"waiting"} else {"ready"}.into(),reason:waiting.then(|| "catch_up_pending".into()),
         publication_floor_close_unix:watermark });
     prepared.insert(key,(position,pending_source,pending_body,initial.state));
     }
+    if !readiness.values().any(|entry| entry.status=="ready") { return Ok(false); }
     control_timeouts(tx).await?;
     if !lock_pending(tx, fence).await? || sqlx::query("select key from settings where key='live'
         and value->'enabled'='true'::jsonb for share").fetch_optional(&mut **tx).await?.is_none() {
@@ -1943,19 +1949,41 @@ pub async fn start_triangle_scope_fixture(pool:&PgPool,database:&str,p:&ActiveAd
 }
 
 #[cfg(feature = "replay-test-support")]
+pub async fn reject_unready_triangle_fixture(pool:&PgPool,database:&str,p:&ActiveAdaptiveSlot,
+    peer:&ActiveTriangleCheckpoint,slow:&ActiveTriangleCheckpoint,candidate:&ActiveAdaptiveSlot,
+    fence:&WarmupLease,fast:&ActiveTriangleCheckpoint,lag:&ActiveTriangleCheckpoint,fast_body:&[u8],lag_body:&[u8])
+    -> Result<(),DbError> {
+    use sqlx::Acquire;
+    let mut conn = pool.acquire().await?;
+    triangle_fixture_pid(&mut conn,database).await?;
+    let w = slow.cursor;
+    assert!(peer.cursor<w && slow.catch_up_through.is_some_and(|target| target>w));
+    assert!(report_warmup(pool,fence,"ready",Some(w),None).await?);
+    let positions = [(slow,lag,lag_body),(peer,fast,fast_body)].map(|(old,anchor,body)| TrianglePosition {
+        instrument:old.instrument_id,source:&old.source,cursor:old.cursor,body,
+        replacement:Some(TriangleReplacement { incumbent:old,anchor_source:&anchor.source,anchor_body:&anchor.body,catch_up_raw:None }) });
+    let absent = [WaitingInstrument { instrument_key:"test/linear/WAIT".into(),reason:"no_data".into() }];
+    let mut tx = conn.begin().await?;
+    assert!(!stage_triangle(&mut tx,fence,candidate,w,Some(p),&positions,&absent).await?);
+    for head in [peer,slow] { assert_eq!(read_triangle_position(&mut tx,p,head.instrument_id,true).await?.as_ref(),Some(head)); }
+    tx.rollback().await?;
+    Ok(())
+}
+
+#[cfg(feature = "replay-test-support")]
 pub async fn replace_triangle_scope_fixture(pool:&PgPool,database:&str,p:&ActiveAdaptiveSlot,
     old:&ActiveTriangleCheckpoint,slow:&ActiveTriangleCheckpoint,pending:&PendingAdaptiveSlot,
     stale:&WarmupLease,fence:&WarmupLease,fast:&ActiveTriangleCheckpoint,lag:&ActiveTriangleCheckpoint,
-    body:&[u8],raw:Option<i64>) -> Result<[ActiveTriangleCheckpoint;2],DbError> {
+    body:&[u8],raw:Option<i64>,lag_body:&[u8]) -> Result<[ActiveTriangleCheckpoint;2],DbError> {
     use sqlx::Acquire;
     let mut writer = pool.acquire().await?;
     let mut reader = pool.acquire().await?;
     assert_ne!(triangle_fixture_pid(&mut writer,database).await?,triangle_fixture_pid(&mut reader,database).await?);
     let candidate = &pending.profile;
     let w = old.cursor;
-    assert!(slow.cursor<w);
-    assert!(report_warmup(pool,fence,"ready",Some(w),None).await?);
-    let positions = [TrianglePosition { instrument:slow.instrument_id,source:&lag.source,cursor:lag.cursor,body:&lag.body,
+    assert!(slow.cursor<w || slow.catch_up_through.is_some());
+    if slow.catch_up_through.is_none() { assert!(report_warmup(pool,fence,"ready",Some(w),None).await?); }
+    let positions = [TrianglePosition { instrument:slow.instrument_id,source:&slow.source,cursor:slow.cursor,body:lag_body,
         replacement:Some(TriangleReplacement { incumbent:slow,anchor_source:&lag.source,anchor_body:&lag.body,catch_up_raw:None }) },
         TrianglePosition { instrument:old.instrument_id,source:&old.source,cursor:w,body,
         replacement:Some(TriangleReplacement { incumbent:old,anchor_source:&fast.source,anchor_body:&fast.body,catch_up_raw:raw }) }];
@@ -1966,19 +1994,24 @@ pub async fn replace_triangle_scope_fixture(pool:&PgPool,database:&str,p:&Active
     let foreign = WaitingInstrument { instrument_key:"test/linear/FOREIGN".into(),reason:"no_data".into() };
     assert!(!stage_triangle(&mut tx,fence,candidate,w,Some(p),&positions,&[foreign]).await?);
     assert!(!stage_triangle(&mut tx,fence,candidate,w,Some(p),&[positions[1];2],&absent).await?);
-    let mut outdated = read_active_triangle(&mut tx,p,slow.instrument_id).await?.unwrap();
-    outdated.body[0]^=1;
+    let mut outdated = read_triangle_position(&mut tx,p,slow.instrument_id,true).await?.unwrap();
+    if outdated.catch_up_through.is_some() {
+        outdated.catch_up_through=None;
+        let mut copied = positions;
+        copied[0].body=&slow.body;
+        assert!(!stage_triangle(&mut tx,fence,candidate,w,Some(p),&copied,&absent).await?);
+    } else { outdated.body[0]^=1; }
     let mut wrong = positions;
     wrong[0].replacement.as_mut().unwrap().incumbent=&outdated;
     assert!(!stage_triangle(&mut tx,fence,candidate,w,Some(p),&wrong,&absent).await?);
-    for head in [old,slow] { assert_eq!(read_active_triangle(&mut tx,p,head.instrument_id).await?.as_ref(),Some(head)); }
+    for head in [old,slow] { assert_eq!(read_triangle_position(&mut tx,p,head.instrument_id,true).await?.as_ref(),Some(head)); }
     tx.commit().await?;
     for commit in [false,true] {
         let mut tx = writer.begin().await?;
         assert!(stage_triangle(&mut tx,fence,candidate,w,Some(p),&positions,&absent).await?);
         let mut other = reader.begin().await?;
         for head in [old,slow] {
-            assert_eq!(read_active_triangle(&mut other,p,head.instrument_id).await?.as_ref(),Some(head));
+            assert_eq!(read_triangle_position(&mut other,p,head.instrument_id,true).await?.as_ref(),Some(head));
             assert!(read_active_triangle(&mut other,candidate,head.instrument_id).await?.is_none());
         }
         other.rollback().await?;
@@ -1994,10 +2027,11 @@ pub async fn replace_triangle_scope_fixture(pool:&PgPool,database:&str,p:&Active
     let a = read_active_triangle(&mut tx,candidate,old.instrument_id).await?.unwrap();
     assert!(read_active_triangle(&mut tx,candidate,slow.instrument_id).await?.is_none());
     let b = read_triangle_position(&mut tx,candidate,slow.instrument_id,true).await?.unwrap();
+    assert_eq!(b.catch_up_through,slow.catch_up_through.map(|target| target.max(w)));
     for (saved,pos) in [(&a,positions[1]),(&b,positions[0])] {
         assert_eq!((saved.cursor,saved.watermark,saved.emit_from),(pos.cursor,w,w+60));
         assert_eq!((&saved.source,saved.body.as_slice()),(pos.source,pos.body));
-        assert!(read_active_triangle(&mut tx,p,pos.instrument).await?.is_none());
+        assert!(read_triangle_position(&mut tx,p,pos.instrument,true).await?.is_none());
     }
     let counts = sqlx::query_as::<_,(i64,i64,i64,i64,i64)>("select
         (select count(*) from adaptive_live_checkpoints where slot_id=$1),
@@ -2009,6 +2043,18 @@ pub async fn replace_triangle_scope_fixture(pool:&PgPool,database:&str,p:&Active
     assert_eq!(counts,(2,2,0,0,0));
     tx.commit().await?;
     Ok([a,b])
+}
+
+#[cfg(feature = "replay-test-support")]
+pub async fn stale_triangle_page_fixture(pool:&PgPool,database:&str,p:&ActiveAdaptiveSlot,
+    old:&ActiveTriangleCheckpoint,page:&(i64,Vec<u8>,setups_indicators::Identity,Option<i64>)) -> Result<(),DbError> {
+    use sqlx::Acquire;
+    let mut conn = pool.acquire().await?;
+    triangle_fixture_pid(&mut conn,database).await?;
+    let mut tx = conn.begin().await?;
+    assert!(!move_triangle_in(&mut tx,p,old,&page.2,page.0,&page.1,page.3,old.catch_up_through).await?);
+    tx.commit().await?;
+    Ok(())
 }
 
 #[cfg(feature = "replay-test-support")]
@@ -2045,7 +2091,8 @@ pub async fn join_triangle_fixture(pool:&PgPool,database:&str,p:&ActiveAdaptiveS
             assert!(!move_triangle_in(&mut tx,p,old,source,at,bytes,raw,Some(through-60)).await?);
         }
         if at==through { assert!(!move_triangle_in(&mut tx,p,old,source,at,bytes,raw,Some(through+60)).await?); }
-        assert!(!move_triangle_in(&mut tx,p,old,source,at,bytes,None,Some(through)).await?);
+        let wrong_raw = if raw.is_some() {None} else {Some(at)};
+        assert!(!move_triangle_in(&mut tx,p,old,source,at,bytes,wrong_raw,Some(through)).await?);
         let mut stale = read_triangle_position(&mut tx,p,id,true).await?.unwrap();
         stale.control_revision+=1;
         assert!(!move_triangle_in(&mut tx,p,&stale,source,at,bytes,raw,Some(through)).await?);
