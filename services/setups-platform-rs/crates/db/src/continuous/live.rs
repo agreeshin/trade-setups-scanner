@@ -597,14 +597,11 @@ async fn claim_pending_warmup_inner(
 }
 
 #[cfg(feature = "replay-test-support")]
-pub async fn claim_directional_fixture(
-    pool: &PgPool,
-    pending: &PendingAdaptiveSlot,
-    worker: &str,
+fn directional_initialization_at(
+    p: &ActiveAdaptiveSlot,
     anchor: i64,
-) -> Result<Option<WarmupLease>, DbError> {
+) -> Result<Option<LiveInitialization>, DbError> {
     use setups_domain::triangles::DirectionalTrianglesParams;
-    valid_worker(worker)?;
     if anchor < 0 || anchor % 60 != 0 {
         return Err(DbError::Json("invalid directional live anchor".into()));
     }
@@ -616,7 +613,6 @@ pub async fn claim_directional_fixture(
         emit_from_close_unix: anchor.checked_add(60)
             .ok_or_else(|| DbError::Json("directional live anchor overflow".into()))?,
     };
-    let p = &pending.profile;
     let identity = match p.direction.as_str() {
         "long" => DirectionalTrianglesParams::<true>::IDENTITY,
         "short" => DirectionalTrianglesParams::<false>::IDENTITY,
@@ -636,6 +632,21 @@ pub async fn claim_directional_fixture(
     } else {
         serde_json::from_value::<DirectionalTrianglesParams<false>>(winner.clone()).map_err(crate::json_error)?;
     }
+    Ok(Some(initialization))
+}
+
+#[cfg(feature = "replay-test-support")]
+pub async fn claim_directional_fixture(
+    pool: &PgPool,
+    pending: &PendingAdaptiveSlot,
+    worker: &str,
+    anchor: i64,
+) -> Result<Option<WarmupLease>, DbError> {
+    valid_worker(worker)?;
+    let p = &pending.profile;
+    let Some(initialization) = directional_initialization_at(p, anchor)? else {
+        return Ok(None);
+    };
     let matches: bool = sqlx::query_scalar("select exists(select 1 from continuous_generations
         where id=$1 and slot_id=$2 and study_id=$3 and owner_id=$4 and algorithm_id=$5 and accepted
         and spec=$6 and result=$7)")
@@ -3472,6 +3483,50 @@ pub(super) async fn supersede_pending(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "replay-test-support")]
+    #[test]
+    fn directional_initialization_at_checks_identity_winner_and_anchor() {
+        use setups_domain::triangles::DirectionalTrianglesParams;
+        for (identity, direction) in [
+            (DirectionalTrianglesParams::<true>::IDENTITY, "long"),
+            (DirectionalTrianglesParams::<false>::IDENTITY, "short"),
+        ] {
+            let mut p = ActiveAdaptiveSlot {
+                owner_id: "fixture".into(), algorithm_id: identity.algorithm_id.into(),
+                slot_id: 1, generation_id: 2, study_id: 3, config_revision: 1,
+                min_setups_per_day: 1.0, direction: direction.into(),
+                spec: json!({"algorithmId":identity.algorithm_id,"algorithmVersion":identity.version,"direction":direction}),
+                result: json!({"best":{"params":{}}}), params: json!({}), analytics: json!({}),
+                selected_cell: Value::Null, mean_expectancy: 0.0, external_name: String::new(),
+                live_initialization: None, live_readiness: vec![],
+            };
+            for anchor in [0, 3600] {
+                assert_eq!(directional_initialization_at(&p, anchor).unwrap(), Some(LiveInitialization {
+                    version: 1, anchor_close_unix: anchor, detector_from_open_unix: 0,
+                    emit_from_close_unix: anchor + 60,
+                }));
+            }
+            for anchor in [-60, 3601, i64::MAX / 60 * 60] {
+                assert!(matches!(directional_initialization_at(&p, anchor), Err(DbError::Json(_))));
+            }
+            for key in ["algorithmId", "algorithmVersion", "direction"] {
+                let mut wrong = p.clone();
+                wrong.spec[key] = json!("wrong");
+                assert_eq!(directional_initialization_at(&wrong, 3600).unwrap(), None);
+            }
+            let mut wrong = p.clone();
+            wrong.algorithm_id = "wrong".into();
+            assert_eq!(directional_initialization_at(&wrong, 3600).unwrap(), None);
+            wrong = p.clone();
+            wrong.direction = "unknown".into();
+            assert_eq!(directional_initialization_at(&wrong, 3600).unwrap(), None);
+            p.params = json!({"atrPeriod":0});
+            assert_eq!(directional_initialization_at(&p, 3600).unwrap(), None);
+            p.result["best"]["params"] = p.params.clone();
+            assert!(directional_initialization_at(&p, 3600).is_err());
+        }
+    }
 
     #[test]
     fn abandonment_reasons_distinguish_fixed_deadline_expired_lease_and_missing_lane() {
