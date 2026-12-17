@@ -21,6 +21,8 @@ use setups_domain::resistance::{
     RESISTANCE_SHORT_ALGORITHM_ID, resistance_short_fields,
 };
 use setups_optimizer::ManualNumericModule;
+use setups_optimizer::manual_replay::ManualReplay;
+use setups_detector::replay::ReplayModule;
 use setups_mdclient::MarketDataClient;
 use sqlx::postgres::PgPool;
 use std::collections::{HashMap, HashSet};
@@ -95,9 +97,47 @@ const ALGORITHMS: &[AlgorithmRegistration] = &[
     },
 ];
 
+pub struct ModuleRegistration {
+    pub replay: &'static ReplayModule,
+    manual: Option<AlgorithmRegistration>,
+}
+
+impl ModuleRegistration {
+    pub const fn manual_replay<M: ManualReplay>(name: &'static str, description: &'static str) -> Self {
+        Self {
+            replay: M::REPLAY,
+            manual: Some(AlgorithmRegistration {
+                identity: M::REPLAY.identity, name, description,
+                study_directions: BOTH_STUDY_DIRECTIONS,
+                manual_study: ManualStudyFormat::Numeric,
+                numeric_module: Some(M::MODULE),
+                manual_executor: crate::optimization::manual_runtime::numeric,
+                replay: None, continuous: None, actual_refresh: false,
+            }),
+        }
+    }
+
+    pub const fn replay_only(replay: &'static ReplayModule) -> Self {
+        Self { replay, manual: None }
+    }
+
+    pub fn numeric_module(&self) -> Option<&ManualNumericModule> {
+        self.manual.as_ref()?.numeric_module.as_ref()
+    }
+
+    pub fn find(entries: &'static [Self], id: &str) -> Option<&'static Self> {
+        entries.iter().find(|entry| entry.replay.identity.algorithm_id == id)
+    }
+}
+
+#[cfg(any(test, feature = "replay-test-support"))]
+pub(crate) static FIXTURE_MODULES: &[ModuleRegistration] = &[
+    ModuleRegistration::manual_replay::<setups_optimizer::manual_replay::SecondFixture>(
+        "Manual replay fixture", "Exercises the shared replay detector in manual search"),
+    ModuleRegistration::replay_only(&setups_detector::replay_test_support::FIXTURE),
+];
+
 fn algorithm_registration(id: &str) -> Option<&'static AlgorithmRegistration> {
-    #[cfg(test)]
-    use setups_optimizer::manual_replay::{ManualReplay, SecondFixture};
     #[cfg(test)]
     static FIXTURES: &[AlgorithmRegistration] = &[AlgorithmRegistration {
         identity: AlgorithmIdentity { algorithm_id: "manual-dispatch-fixture", version: SPIKE_ALGORITHM_VERSION },
@@ -147,18 +187,11 @@ fn algorithm_registration(id: &str) -> Option<&'static AlgorithmRegistration> {
             },
         }),
         manual_executor: crate::optimization::manual_runtime::numeric,
-    }, AlgorithmRegistration {
-        identity: SecondFixture::REPLAY.identity,
-        name: "Manual replay fixture",
-        study_directions: BOTH_STUDY_DIRECTIONS,
-        description: "Exercises the shared replay detector in manual search",
-        replay: None,
-        continuous: None,
-        actual_refresh: false,
-        manual_study: ManualStudyFormat::Numeric,
-        numeric_module: Some(SecondFixture::MODULE),
-        manual_executor: crate::optimization::manual_runtime::numeric,
     }];
+    #[cfg(test)]
+    if let Some(module) = ModuleRegistration::find(FIXTURE_MODULES, id) {
+        return module.manual.as_ref();
+    }
     #[cfg(not(test))]
     const FIXTURES: &[AlgorithmRegistration] = &[];
     ALGORITHMS.iter().chain(FIXTURES).find(|registration| registration.identity.algorithm_id == id)
@@ -1879,6 +1912,23 @@ mod tests {
         assert!(continuous_adapter(id).is_none());
         assert!(actual_refresh_supported(id).is_none());
         assert_eq!(catalog_live_support(id), json!({"fixed":false,"adaptive":false}));
+    }
+
+    #[test]
+    fn shared_module_registration_is_not_a_default_replay_or_catalog_entry() {
+        use setups_detector::replay_test_support::{FIXTURE, SECOND_FIXTURE};
+        for module in [&FIXTURE, &SECOND_FIXTURE] {
+            let id = module.identity.algorithm_id;
+            let entry = ModuleRegistration::find(FIXTURE_MODULES, id).unwrap();
+            assert!(std::ptr::eq(entry.replay, module));
+            assert!(replay_adapter(id).is_none());
+            assert!(!algorithm_ids().any(|listed| listed == id));
+        }
+        assert!(resolve_manual(FIXTURE.identity.algorithm_id).is_none());
+        let id = SECOND_FIXTURE.identity.algorithm_id;
+        let Some((identity, ManualAdmission::Numeric(manual))) = resolve_manual(id) else { panic!("missing manual module") };
+        assert_eq!(identity, SECOND_FIXTURE.identity);
+        assert!(std::ptr::eq(manual, ModuleRegistration::find(FIXTURE_MODULES, id).unwrap().numeric_module().unwrap()));
     }
 
     #[test]

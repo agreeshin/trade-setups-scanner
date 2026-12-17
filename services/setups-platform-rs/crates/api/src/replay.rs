@@ -20,7 +20,7 @@ use setups_db::runs::{
 };
 use setups_db::{DbError, cache_lookup, run_query, settings_get, settings_set};
 #[cfg(feature = "replay-test-support")]
-use setups_detector::replay_test_support::ReplayModule;
+use setups_detector::replay::ReplayModule;
 use setups_analytics::TradeDirection;
 use setups_domain::parameter_metadata::{self, AlgorithmDescription, AlgorithmIdentity};
 use setups_domain::{
@@ -296,7 +296,7 @@ pub(crate) enum ReplayAdapter {
     Numeric,
     Resistance,
     #[cfg(feature = "replay-test-support")]
-    Module(&'static ReplayModule),
+    Module(&'static crate::controls::ModuleRegistration),
 }
 
 trait ReplaySelector:
@@ -349,7 +349,7 @@ async fn prepare_replay_request(
     let mut params_value = match adapter {
         ReplayAdapter::Numeric => serde_json::to_value((registration.expect("numeric replay metadata").defaults)()).unwrap_or(Value::Null),
         #[cfg(feature = "replay-test-support")]
-        ReplayAdapter::Module(declaration) => (declaration.defaults)(),
+        ReplayAdapter::Module(entry) => (entry.replay.defaults)(),
         ReplayAdapter::Resistance => unreachable!("typed replay uses its own preparation"),
     };
     if let Some(stored) = settings_get(pool, &format!("algorithm:{algorithm_id}")).await?
@@ -371,7 +371,12 @@ async fn prepare_replay_request(
             PreparedReplayParams::Numeric(params)
         }
         #[cfg(feature = "replay-test-support")]
-        ReplayAdapter::Module(declaration) => {
+        ReplayAdapter::Module(entry) => {
+            if let Some(module) = entry.numeric_module() {
+                let Ok(params) = serde_json::from_value(params_value.clone()) else { return invalid("invalid_params"); };
+                if module.parameters.validate_params(&params).is_err() { return invalid("invalid_params"); }
+            }
+            let declaration = entry.replay;
             let Ok(warmup_minutes) = (declaration.warmup_minutes)(&params_value) else {
                 return invalid("invalid_params");
             };
@@ -953,13 +958,12 @@ pub fn replay_router(state: Arc<ReplayState>) -> Router {
 }
 
 #[cfg(feature = "replay-test-support")]
-pub fn fixture_replay_router(state: Arc<ReplayState>, allowed: &'static [AlgorithmIdentity]) -> Router {
-    replay_router_with_selector(state, move |body: &ReplayRequestBody| {
-        if let Some(identity) = allowed.iter().find(|identity| body.algorithm_id.as_deref() == Some(identity.algorithm_id)) {
-            use setups_detector::replay_test_support::replay_module;
-            let declaration = replay_module(identity.algorithm_id, identity.version)
-                .expect("explicit test admission must refer to a registered replay module");
-            return Ok((declaration.identity, ReplayAdapter::Module(declaration)));
+pub fn fixture_replay_router(state: Arc<ReplayState>) -> Router {
+    replay_router_with_selector(state, |body: &ReplayRequestBody| {
+        if let Some(id) = body.algorithm_id.as_deref()
+            && let Some(entry) = crate::controls::ModuleRegistration::find(crate::controls::FIXTURE_MODULES, id)
+        {
+            return Ok((entry.replay.identity, ReplayAdapter::Module(entry)));
         }
         replay_selection(body)
     })

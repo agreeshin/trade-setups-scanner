@@ -282,9 +282,7 @@ async fn terminal(pool: &PgPool, id: i64) -> String {
 #[ignore = "requires fresh replay_http_fixture_test on a local socket"]
 async fn module_declaration_drives_http_preflight_queue_and_cache() {
     use setups_api::replay::fixture_replay_router;
-    use setups_detector::replay_test_support::{FIXTURE, SECOND_FIXTURE};
-    static ALLOWED: [setups_domain::parameter_metadata::AlgorithmIdentity; 2] =
-        [FIXTURE.identity, SECOND_FIXTURE.identity];
+    use setups_detector::replay_test_support::{CONTINUOUS_FIXTURE, FIXTURE, SECOND_FIXTURE};
 
     let options: PgConnectOptions = std::env::var("TEST_DATABASE_URL").unwrap().parse().unwrap();
     assert!(options.get_socket().is_some());
@@ -310,7 +308,7 @@ async fn module_declaration_drives_http_preflight_queue_and_cache() {
     });
     let jobs = setups_worker::start_replay_jobs(pool.clone(), base, state.market_key.clone(), 1, Duration::from_millis(10)).await.unwrap();
     let result = std::panic::AssertUnwindSafe(async {
-        let app = fixture_replay_router(state.clone(), &ALLOWED);
+        let app = fixture_replay_router(state.clone());
         let default_app = replay_router(state.clone());
         let from = 600;
         let to = 720;
@@ -333,6 +331,17 @@ async fn module_declaration_drives_http_preflight_queue_and_cache() {
         wrong["instruments"].as_array_mut().unwrap().push(json!({"exchange":"bybit","category":"linear","symbol":"TESTFAIL"}));
         let calls = market.calls.load(Ordering::SeqCst);
         for path in ["/v1/replay-preflight", "/v1/replay-runs"] {
+            let mut unsupported = body.clone();
+            unsupported["algorithmId"] = json!(CONTINUOUS_FIXTURE.identity.algorithm_id);
+            unsupported["algorithmVersion"] = json!(CONTINUOUS_FIXTURE.identity.version);
+            assert_eq!(request(&app, "POST", path, unsupported).await,
+                (StatusCode::BAD_REQUEST, json!({"error":"unknown_algorithm"})));
+            if identity == SECOND_FIXTURE.identity {
+                let mut invalid = body.clone();
+                invalid["params"] = json!({"label":42});
+                assert_eq!(request(&app, "POST", path, invalid).await,
+                    (StatusCode::BAD_REQUEST, json!({"error":"invalid_params"})));
+            }
             assert_eq!(request(&default_app, "POST", path, body.clone()).await,
                 (StatusCode::BAD_REQUEST, json!({"error":"unknown_algorithm"})));
             assert_eq!(request(&app, "POST", path, wrong.clone()).await,
@@ -356,7 +365,7 @@ async fn module_declaration_drives_http_preflight_queue_and_cache() {
             pool: pool.clone(), auth: state.auth.clone(), market_url: state.market_url.clone(),
             market_key: state.market_key.clone(),
             limits: ReplayAdmissionLimits { max_work_minutes: i64::from(expected_warmup) + 1, ..state.limits },
-        }), &ALLOWED);
+        }));
         let (status, rejected) = request(&limited, "POST", "/v1/replay-runs", launch.clone()).await;
         assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{rejected}");
         assert_eq!(rejected["requested"], expected_warmup + 2);
