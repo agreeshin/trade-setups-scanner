@@ -1422,9 +1422,12 @@ async fn worker_warmup(runtime:&mut AdaptiveLiveRuntime,pool:&PgPool,generations
     use axum::{Json,Router,extract::Query,routing::{get,post}};
     use setups_detector::triangles::TriangleDetector;
     let start=base-1004*60;
+    let (fault,reject)=tokio::sync::watch::channel(-1i64);
     let app=Router::new().route("/v1/instruments",get(||async {Json(json!({"instruments":[{
         "id":42,"exchange":"test","category":"linear","symbol":"ABC","status":"active"}]}))}))
-        .route("/v1/candles/tail-batch",post(move |Json(body):Json<Value>|async move {
+        .route("/v1/candles/tail-batch",post(move |Json(body):Json<Value>| {
+            let invalid=*reject.borrow();
+            async move {
             let guard=&body["readGuards"][0];
             let token=json!({"epoch":"fixture","revision":"1"});
             assert_eq!(guard["instrumentId"],42);
@@ -1433,14 +1436,21 @@ async fn worker_warmup(runtime:&mut AdaptiveLiveRuntime,pool:&PgPool,generations
                 assert_eq!(guard["fromUnix"],start);
             }
             Json(json!({"checkedAt":"fixture","instruments":[{"instrumentId":42,"status":"known",
-                "earliestStoredOpenTimeUnix":start,"latestStoredOpenTimeUnix":base,"candles":[],
+                "earliestStoredOpenTimeUnix":start,"latestStoredOpenTimeUnix":base+1080,"candles":[],
                 "missingRanges":[{"fromUnix":body["fromUnix"],"toUnix":body["toUnix"]}],
-                "readGuard":{"status":"valid","token":token}}]}))
+                "readGuard":{"status":if guard["toUnix"]==invalid {"invalid"} else {"valid"},"token":token}}]}))
+            }
         })).route("/v1/candles",get(move |Query(q):Query<std::collections::HashMap<String,i64>>|async move {
             let from=q["fromUnix"];
             let n=q["limit"];
             assert_eq!(q["instrumentId"],42);
-            assert!(from==start && n==1000 || from==start+60000 && n==4);
+            if from==base+360 && n==12 {
+                let candles:Vec<_>=directional_rows::<true>()[..12].iter().enumerate().map(|(i,c)|json!({"instrumentId":42,
+                    "source":"fixture","openTimeUnix":from+i as i64*60,"open":c.open.unwrap().to_string(),"high":c.high.to_string(),
+                    "low":c.low.to_string(),"close":c.close.to_string(),"volume":"1","quoteTurnover":"0"})).collect();
+                return Json(json!({"candles":candles,"nextCursorUnix":null}));
+            }
+            assert!(from==start && n==1000 || from==start+60000 && (4..=10).contains(&n) || from>=base && (1..=6).contains(&n));
             assert_eq!(q["toUnix"],from+n*60);
             let candles:Vec<_>=(0..n).map(|i|json!({"instrumentId":42,"source":"fixture","openTimeUnix":from+i*60,
                 "open":"100","high":"102","low":"98","close":"100","volume":"1","quoteTurnover":"0"})).collect();
@@ -1489,6 +1499,83 @@ async fn worker_warmup(runtime:&mut AdaptiveLiveRuntime,pool:&PgPool,generations
         runtime.tick_at(pool,&market,&stopped,base+120).await.unwrap();
         assert!(runtime.warmup.is_none());
         assert_eq!(snapshot(pool,generations[0]).await,before);
+        runtime.directional_promotion=true;
+        let profiles=async || continuous::active_adaptive_slots(pool,continuous::ADMIN_OWNER).await.unwrap();
+        for count in 1..=2 {
+            runtime.tick_at(pool,&market,&stopped,base+120).await.unwrap();
+            assert_eq!(profiles().await.len(),count);
+            assert!(runtime.warmup.is_none());
+        }
+        let position=async |p:&ActiveAdaptiveSlot| {
+            let mut tx=pool.begin().await.unwrap();
+            let old=live::read_active_triangle(&mut tx,p,42).await.unwrap().unwrap();
+            tx.commit().await.unwrap();
+            old
+        };
+        for _ in 0..2 {runtime.tick_at(pool,&market,&stopped,base+120).await.unwrap();}
+        let initial=profiles().await;
+        for (p,generation) in initial.iter().zip(generations) {
+            assert_eq!(p.generation_id,*generation);
+            let old=position(p).await;
+            assert_eq!((old.watermark,old.cursor,old.emit_from),(base,base+120,base+60));
+            assert_eq!(old.winner,directional_winner());
+        }
+        *runtime=AdaptiveLiveRuntime::new(AdaptiveRuntimeLimits::default());
+        runtime.tick_at(pool,&market,&stopped,base+180).await.unwrap();
+        assert_eq!(runtime.retained_history_epochs(),0);
+        runtime.directional_warmup=true;
+        runtime.directional_promotion=true;
+        let mut winner=directional_winner();
+        winner["timeframes"]=json!(["1m"]);
+        for (i,p) in initial.iter().enumerate() {
+            let target=base+180+i as i64*120;
+            let old=position(p).await;
+            let (_,outcome)=directional_outcome(p.spec.clone(),winner.clone(),setups_optimizer::TrendMode::Mean,false,Some(12));
+            let pending=triangle_handoff(pool,p,outcome).await;
+            // Hold the incumbent at its last proven minute. The candidate may
+            // warm up, but a failed incumbent guard must never switch ownership.
+            fault.send(old.cursor).unwrap();
+            runtime.directional_cursor=i;
+            runtime.tick_at(pool,&market,&stopped,target).await.unwrap();
+            assert!(runtime.warmup.is_none());
+            assert_eq!(position(p).await,old);
+            let ready=live::pending_adaptive_slots(pool,continuous::ADMIN_OWNER).await.unwrap();
+            assert_eq!(ready[0].warmup_status,"ready");
+            assert_eq!(ready[0].readiness_frontier,Some(target));
+            fault.send(-1).unwrap();
+            for _ in 0..3 {
+                runtime.tick_at(pool,&market,&stopped,target+60).await.unwrap();
+                if profiles().await.iter().any(|a|a.generation_id==pending.profile.generation_id) {break;}
+            }
+            let next=profiles().await.into_iter().find(|a|a.slot_id==p.slot_id).unwrap();
+            assert_eq!(next.generation_id,pending.profile.generation_id);
+            let adopted=position(&next).await;
+            assert_eq!(adopted.winner,winner);
+            assert_eq!((adopted.cursor,adopted.watermark,adopted.emit_from),(target+60,target+60,target+120));
+            assert!(runtime.warmup.is_none());
+        }
+        assert_eq!(sqlx::query_scalar::<_,i64>("select count(*) from triangle_pending_checkpoints").fetch_one(pool).await.unwrap(),0);
+        for _ in 0..2 {runtime.tick_at(pool,&market,&stopped,base+360).await.unwrap();}
+        // Fresh, aligned winners switch on the same tick as the final warmup page.
+        winner["minCompressionPct"]=json!(25);
+        for p in profiles().await {
+            let (_,outcome)=directional_outcome(p.spec.clone(),winner.clone(),setups_optimizer::TrendMode::Mean,false,Some(12));
+            let pending=triangle_handoff(pool,&p,outcome).await;
+            runtime.tick_at(pool,&market,&stopped,base+360).await.unwrap();
+            let next=profiles().await.into_iter().find(|a|a.slot_id==p.slot_id).unwrap();
+            assert_eq!(next.generation_id,pending.profile.generation_id);
+            assert_eq!(position(&next).await.winner,winner);
+            assert!(runtime.warmup.is_none());
+        }
+        let long=profiles().await.remove(0);
+        let before=position(&long).await;
+        assert_eq!(before.cursor,base+360);
+        let instrument=market.instruments().await.unwrap().remove(0);
+        let signal=crate::live::VerifiedHistory::prepare_active_page::<true>(&market,&instrument,&before,base+1080).await.unwrap_err();
+        assert!(signal.to_string().contains("requires atomic publication"),"{signal}");
+        runtime.directional_cursor=0;
+        runtime.tick_at(pool,&market,&stopped,base+1080).await.unwrap();
+        assert_eq!(position(&long).await,before);
         assert_eq!(sqlx::query_as::<_,(i64,i64)>("select (select count(*) from live_setups),(select count(*) from adaptive_notification_outbox)")
             .fetch_one(pool).await.unwrap(),(0,0));
     };

@@ -119,6 +119,8 @@ struct Warmup {
 }
 pub struct AdaptiveLiveRuntime {
     directional_warmup:bool,
+    directional_promotion:bool,
+    directional_cursor:usize,
     warm_pairs: u64,
     try_extra: Option<crate::live::TryLiveExtra>,
     state:AdaptiveRuntime,
@@ -136,7 +138,7 @@ pub struct AdaptiveLiveRuntime {
 }
 impl AdaptiveLiveRuntime {
     pub fn new(limits:AdaptiveRuntimeLimits)->Self {
-        Self {directional_warmup:false,warm_pairs:0,try_extra:None,state:AdaptiveRuntime::new(limits),native:Default::default(),native_followup:false,warmup:None,
+        Self {directional_warmup:false,directional_promotion:false,directional_cursor:0,warm_pairs:0,try_extra:None,state:AdaptiveRuntime::new(limits),native:Default::default(),native_followup:false,warmup:None,
             worker:format!("adaptive-live-{}-{:016x}",std::process::id(),rand::random::<u64>()),next_pending:0,cold_schedule:schedule::ColdSchedule::default(),join_cursor:0,peak_staging_epochs:0,preparation:Default::default(),diagnostic_summary_at:Instant::now(),admission_wait_reported:false}
     }
     pub fn peak_staging_epochs(&self)->usize {self.peak_staging_epochs}
@@ -318,7 +320,7 @@ impl AdaptiveLiveRuntime {
             let index=admission::candidate_index(self.next_pending,offset,pending_count);
             let mut candidate=pending[index].claim_metadata();
             let directional = live::directional_warmup_supported(&candidate.profile);
-            if directional && (!self.directional_warmup || candidate.warmup_status=="ready") {continue;}
+            if directional && (!self.directional_warmup || (candidate.warmup_status=="ready" && !self.directional_promotion)) {continue;}
             let claim = async {
                 if directional {
                     return live::claim_directional_warmup_at(pool,&candidate,&self.worker,target).await;
@@ -638,14 +640,17 @@ impl AdaptiveLiveRuntime {
         if self.warmup.is_none() {live::recover_pending_warmups(pool,continuous::ADMIN_OWNER).await.map_err(|e|shared_control("recovery",e))?;}
         let target=observation_unix.div_euclid(60)*60;
         trace.enter("projection");
-        let slots:Vec<_>=continuous::active_adaptive_slots(pool,continuous::ADMIN_OWNER).await.map_err(|e|shared_control("active_projection",e))?.into_iter().map(Arc::new).collect();
+        let (mut directional,slots):(Vec<_>,Vec<_>)=continuous::active_adaptive_slots(pool,continuous::ADMIN_OWNER).await
+            .map_err(|e|shared_control("active_projection",e))?.into_iter().map(Arc::new)
+            .partition(|p|live::directional_warmup_supported(p));
+        if !self.directional_warmup || !self.directional_promotion {directional.clear();}
         let pending=live::pending_adaptive_slots(pool,continuous::ADMIN_OWNER).await.map_err(|e|shared_control("pending_projection",e))?;
         // An empty legacy projection does not mean no typed native candidate.
         let mut native_cohort=if slots.is_empty() && pending.is_empty() && self.warmup.as_ref().is_none_or(|owner|owner.native.is_none()) {
             Some(live::resistance::slot_projections(pool,continuous::ADMIN_OWNER).await.map_err(|error|shared_control("native_pending_projection",error))?)
         } else {None};
         let native_pending=native_cohort.as_mut().map(|cohort|std::mem::take(&mut cohort.pending));
-        if slots.is_empty() && pending.is_empty() && native_pending.as_ref().is_some_and(Vec::is_empty) && self.warmup.as_ref().is_none_or(|owner|owner.native.is_none()) {
+        if directional.is_empty() && slots.is_empty() && pending.is_empty() && native_pending.as_ref().is_some_and(Vec::is_empty) && self.warmup.as_ref().is_none_or(|owner|owner.native.is_none()) {
             self.discard_warmup("no_enabled_profiles").await?;self.state.clear();self.preparation.clear();self.admission_wait_reported=false;
             continuous::profiles::acknowledge_stops(pool,continuous::ADMIN_OWNER).await.map_err(|e|shared_control("stop_ack",e))?;
             trace.enter("native_active");
@@ -697,8 +702,9 @@ impl AdaptiveLiveRuntime {
         let mut completed=BTreeSet::new();
         let mut cold=self.cold_plans(&active,target,&completed);
         let serving_live = active.iter().any(|plan| self.state.is_current(&plan.epoch, target-1800));
+        self.advance_directional(data_pool,client,&catalog,&directional,target,stopped).await;
         let started=Instant::now();
-        let mut pages=self.directional_tick(pool,data_pool,client,&catalog,stopped,started,!cold.is_empty()).await?;
+        let mut pages=self.directional_tick(pool,data_pool,client,&catalog,stopped,started,!cold.is_empty(),&directional,target).await?;
         let mut cold_progress=pages>0;
         while !cold.is_empty() && pages<self.state.limits.warmup_pages_per_turn && started.elapsed()<WARMUP_TIME_SLICE && !stopped.load(Ordering::SeqCst) {
             let wave_started = Instant::now();
@@ -1084,6 +1090,7 @@ pub(crate) async fn adaptive_live_loop(data_pool:PgPool,control_pool:PgPool,clie
     let scan=async move {
         let mut owner=AdaptiveLiveRuntime::new(AdaptiveRuntimeLimits::default()).with_extra_workers(try_extra);
         owner.directional_warmup=std::env::var("ADAPTIVE_DIRECTIONAL_WARMUP").as_deref()==Ok("1");
+        owner.directional_promotion=owner.directional_warmup && std::env::var("ADAPTIVE_DIRECTIONAL_PROMOTION").as_deref()==Ok("1");
         lifecycle::emit(Level::Info,"adaptive_runtime_started",json!({"runtime_instance":owner.worker}));
         while !scan_stopped.load(Ordering::SeqCst) {
             let tick=owner.tick_with_delay(&scan_data_pool,&scan_pool,&client,&scan_stopped,chrono::Utc::now().timestamp()).await;

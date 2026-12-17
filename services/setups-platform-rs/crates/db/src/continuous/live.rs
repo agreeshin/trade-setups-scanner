@@ -1119,20 +1119,41 @@ async fn stage_first_triangle(
 }
 
 #[derive(Clone,Copy)]
-struct TriangleReplacement<'a> {
-    incumbent: &'a ActiveTriangleCheckpoint,
-    anchor_source: &'a setups_indicators::Identity,
-    anchor_body: &'a [u8],
-    catch_up_raw: Option<i64>,
+pub struct TriangleReplacement<'a> {
+    pub incumbent: &'a ActiveTriangleCheckpoint,
+    pub anchor_source: &'a setups_indicators::Identity,
+    pub anchor_body: &'a [u8],
+    pub catch_up_raw: Option<i64>,
 }
 
 #[derive(Clone,Copy)]
-struct TrianglePosition<'a> {
-    instrument: i64,
-    source: &'a setups_indicators::Identity,
-    body: &'a [u8],
-    cursor: i64,
-    replacement: Option<TriangleReplacement<'a>>,
+pub struct TrianglePosition<'a> {
+    pub instrument: i64,
+    pub source: &'a setups_indicators::Identity,
+    pub body: &'a [u8],
+    pub cursor: i64,
+    pub replacement: Option<TriangleReplacement<'a>>,
+}
+
+/// Atomically adopts a fully prepared directional candidate. A normal
+/// validation/fence rejection leaves both generations and the shared lane
+/// unchanged; only the successful transaction releases the lane.
+pub async fn promote_triangle(
+    pool: &PgPool,
+    fence: &WarmupLease,
+    candidate: &ActiveAdaptiveSlot,
+    watermark: i64,
+    profile: Option<&ActiveAdaptiveSlot>,
+    positions: &[TrianglePosition<'_>],
+) -> Result<bool, DbError> {
+    let mut tx = pool.begin().await?;
+    if stage_triangle(&mut tx, fence, candidate, watermark, profile, positions, &[]).await? {
+        tx.commit().await?;
+        Ok(true)
+    } else {
+        tx.rollback().await?;
+        Ok(false)
+    }
 }
 
 async fn stage_triangle(tx: &mut Transaction<'_,Postgres>, fence: &WarmupLease, candidate: &ActiveAdaptiveSlot,
@@ -1416,6 +1437,26 @@ fn compatible_triangle_source(old: &setups_indicators::Identity, confirmed: &set
 async fn advance_triangle_in(tx: &mut Transaction<'_,Postgres>, profile: &ActiveAdaptiveSlot,
     old: &ActiveTriangleCheckpoint, confirmed: &setups_indicators::Identity, next: i64, bytes: &[u8]) -> Result<bool,DbError> {
     move_triangle_in(tx,profile,old,confirmed,next,bytes,None,None).await
+}
+
+/// Commits one signal-free detector page. Signal publication remains behind
+/// its separate guarded path and is not reachable through this API.
+pub async fn advance_triangle(
+    pool: &PgPool,
+    profile: &ActiveAdaptiveSlot,
+    old: &ActiveTriangleCheckpoint,
+    confirmed: &setups_indicators::Identity,
+    next: i64,
+    bytes: &[u8],
+) -> Result<bool, DbError> {
+    let mut tx = pool.begin().await?;
+    if advance_triangle_in(&mut tx, profile, old, confirmed, next, bytes).await? {
+        tx.commit().await?;
+        Ok(true)
+    } else {
+        tx.rollback().await?;
+        Ok(false)
+    }
 }
 
 #[cfg(feature = "replay-test-support")]
@@ -3512,6 +3553,22 @@ pub(super) async fn supersede_pending(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn directional_profiles_remain_in_the_shared_active_projection() {
+        use setups_domain::{
+            parameter_metadata::RESISTANCE_SHORT_IDENTITY,
+            triangles::DirectionalTrianglesParams,
+        };
+        let excluded = native_adaptive_ids();
+        assert!(excluded.contains(&RESISTANCE_SHORT_IDENTITY.algorithm_id));
+        for identity in [
+            DirectionalTrianglesParams::<true>::IDENTITY,
+            DirectionalTrianglesParams::<false>::IDENTITY,
+        ] {
+            assert!(!excluded.contains(&identity.algorithm_id));
+        }
+    }
 
     #[test]
     fn directional_initialization_at_checks_identity_winner_and_anchor() {
