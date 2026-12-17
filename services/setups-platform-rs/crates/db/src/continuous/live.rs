@@ -1271,6 +1271,64 @@ pub async fn rollback_triangle_advance(pool: &PgPool, fence: &WarmupLease, profi
     Ok(saved)
 }
 
+fn validate_triangle_objective(p: &ActiveAdaptiveSlot, r: &setups_domain::AdaptiveRecommendationSnapshot) -> Result<(),DbError> {
+    use setups_domain::{expectancy::ExpectancyObjective,forecast::ForecastRecipe,trend::{TrendMode,TrendBendDays,TrendBlendLambda}};
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all="camelCase")]
+    struct Objective {
+        #[serde(default)] trend_mode: TrendMode,
+        #[serde(default)] trend_bend_days: TrendBendDays,
+        #[serde(default)] trend_blend_lambda: TrendBlendLambda,
+        forecast: Option<ForecastRecipe>,
+        #[serde(default)] min_forecast_expectancy: f64,
+    }
+    let invalid = || DbError::Json("inconsistent triangle objective".into());
+    let best = &p.result["best"];
+    let spec = Objective::deserialize(&p.spec).map_err(crate::json_error)?;
+    let winner = Objective::deserialize(best).map_err(crate::json_error)?;
+    let objective = ExpectancyObjective::from_recommendation(r).map_err(|_| invalid())?;
+    let cell = &p.selected_cell;
+    let search = r.search_forecast;
+    let blend = search.and_then(|s| s.blend);
+    let matches = |key: &str, expected: Option<f64>| match expected {
+        Some(x) => cell[key].as_f64()==Some(x), None => cell[key].is_null(),
+    };
+    if spec.trend_mode != objective.trend_mode || winner.trend_mode != objective.trend_mode
+        || spec.forecast != r.forecast || winner.forecast != r.forecast
+        || winner.trend_bend_days != objective.trend_bend_days || winner.trend_blend_lambda != objective.trend_blend_lambda
+        || (search.is_some() && r.forecast.is_none() && spec.trend_bend_days != objective.trend_bend_days)
+        || (blend.is_some() && spec.trend_blend_lambda != objective.trend_blend_lambda)
+        || !(0.0..=100.0).contains(&spec.min_forecast_expectancy)
+        || !matches("meanR",Some(r.mean_r)) || !matches("forecastR",search.map(|s| s.cell_r))
+        || !matches("forecastMatrixR",search.map(|s| s.matrix_r)) || !matches("blendR",blend.map(|s| s.cell_r))
+        || !matches("blendMatrixR",blend.map(|s| s.matrix_r))
+        || (r.forecast.is_some() && best["observationCutoff"] != r.provenance.observation_cutoff)
+        || best["partial"] == true || (!best["analytics"]["clusterGapMinutes"].is_null()) {
+        return Err(invalid());
+    }
+    if let Some(s) = search {
+        let score = blend.map_or(s.matrix_r,|b| b.matrix_r);
+        if score <= spec.min_forecast_expectancy || best["score"].as_f64()!=Some(score)
+            || best["meanScore"].as_f64()!=Some(r.mean_r) || best["support"]["score"].as_f64()!=Some(score)
+            || blend.is_some_and(|b| b.lambda.combine(r.raw_r,s.cell_r)!=b.cell_r) {
+            return Err(invalid());
+        }
+        // Check the frozen pair, never rank the matrix again. Legacy forecast stores F only in riskExpectancy.
+        let matrix = best["matrix"].as_array().filter(|m| m.len()<=4096).ok_or_else(invalid)?;
+        let mut pairs = matrix.iter().filter(|c| c["tpPct"].as_f64()==Some(r.tp_pct) && c["slPct"].as_f64()==Some(r.sl_pct));
+        let pair = pairs.next().ok_or_else(invalid)?;
+        if pairs.next().is_some() || pair["meanRiskExpectancy"].as_f64()!=Some(r.raw_r)
+            || pair["riskExpectancy"].as_f64()!=Some(blend.map_or(s.cell_r,|b| b.cell_r))
+            || ((blend.is_some() || r.forecast.is_some() || !pair["forecastRiskExpectancy"].is_null())
+                && pair["forecastRiskExpectancy"].as_f64()!=Some(s.cell_r)) {
+            return Err(invalid());
+        }
+    } else if !best["meanScore"].is_null() || best.get("score").is_some_and(|v| v.as_f64()!=Some(r.mean_r))
+        || best["matrix"].as_array().is_some_and(|m| m.iter().any(|c|
+        !c["meanRiskExpectancy"].is_null() || !c["forecastRiskExpectancy"].is_null())) { return Err(invalid()); }
+    Ok(())
+}
+
 fn triangle_recommendation(p: &ActiveAdaptiveSlot, old: &ActiveTriangleCheckpoint, next: i64,
     signal: &setups_detector::triangles::TriangleSetup) -> Result<Value,DbError> {
     let r: setups_domain::AdaptiveRecommendationSnapshot = serde_json::from_value(p.result["recommendation"].clone())
@@ -1297,10 +1355,10 @@ fn triangle_recommendation(p: &ActiveAdaptiveSlot, old: &ActiveTriangleCheckpoin
         || !(0.0 < r.tp_pct && r.tp_pct <= 100.0 && 0.0 < r.sl_pct && r.sl_pct <= 100.0)
         || analytics["timeShiftMinutes"] != r.time_shift_minutes || !(0..=43200).contains(&r.time_shift_minutes)
         || analytics["priceChangePct"].as_f64()!=r.price_change_pct || r.price_change_pct.is_some_and(|x| !(-100.0..=1000.0).contains(&x))
-        || analytics["clusterEnabled"] != r.cluster_enabled || r.cluster_enabled || r.cluster_gap_minutes.is_some()
-        || r.search_forecast.is_some() || r.forecast.is_some() || !p.spec["forecast"].is_null() {
+        || analytics["clusterEnabled"] != r.cluster_enabled || r.cluster_enabled || r.cluster_gap_minutes.is_some() {
         return Err(DbError::Json("inconsistent or unsupported triangle recommendation".into()));
     }
+    validate_triangle_objective(p,&r)?;
     let entry = close.checked_add(r.time_shift_minutes*60).ok_or_else(|| DbError::Json("triangle entry overflow".into()))?;
     let mut value = serde_json::to_value(r).map_err(crate::json_error)?;
     value["params"] = p.params.clone();
@@ -1373,6 +1431,30 @@ pub async fn rollback_triangle_publication(pool: &PgPool, fence: &WarmupLease, p
     assert_eq!(recommendation["params"],old.winner);
     assert_eq!(recommendation["priceChangePct"],0.25);
     assert_eq!(recommendation["provenance"],profile.result["recommendation"]["provenance"]);
+    for (key,value) in profile.result["recommendation"].as_object().unwrap() {
+        assert_eq!(recommendation.get(key),Some(value));
+    }
+    for (path,value) in [("/recommendation/searchForecast",Value::Null),
+        ("/recommendation/searchForecast/cellR",json!(-2)),("/recommendation/searchForecast/matrixR",json!(-2)),
+        ("/recommendation/searchForecast/bendDays",json!("bad")),("/recommendation/searchForecast/blend/lambda",json!(0.25)),
+        ("/recommendation/searchForecast/blend/cellR",json!(0)),("/recommendation/searchForecast/blend/matrixR",json!(0)),
+        ("/recommendation/forecast",Value::Null),("/best/trendMode",json!("mean")),("/best/meanScore",json!(-3)),
+        ("/best/score",json!(-4)),("/selectedCell/meanR",json!(-2)),("/selectedCell/forecastMatrixR",json!(0))] {
+        let mut wrong = profile.clone();
+        let Some(field) = wrong.result.pointer_mut(path) else { continue };
+        if *field == value { continue; }
+        *field = value;
+        wrong.selected_cell = wrong.result["selectedCell"].clone();
+        assert!(triangle_recommendation(&wrong,old,next,signal).is_err(),"{path}");
+    }
+    for (key,value) in [("trendMode",json!("unknown")),("forecast",json!({"method":"trend_sum_r","version":1,"bendDays":7})),
+        ("minForecastExpectancy",json!(profile.result["best"]["score"])),("trendBlendLambda",json!(0.25))] {
+        if key=="trendBlendLambda" && recommendation["searchForecast"]["blend"].is_null()
+            || key=="minForecastExpectancy" && recommendation["searchForecast"].is_null() { continue; }
+        let mut wrong = profile.clone();
+        wrong.spec[key] = value;
+        assert!(triangle_recommendation(&wrong,old,next,signal).is_err(),"{key}");
+    }
     let payload = json!({"instrument":{"exchange":old.source.venue,"category":category,"symbol":symbol},
         "raw":raw,"recommendation":recommendation,"externalName":profile.external_name,
         "chartPresentation":super::outbox::OBSERVED_CHART_PRESENTATION});

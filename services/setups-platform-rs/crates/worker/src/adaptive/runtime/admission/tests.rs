@@ -671,17 +671,68 @@ async fn check_directional_prefix<const B: bool>(pool: &PgPool, candidate: &live
 #[tokio::test]
 #[ignore = "requires isolated TEST_DATABASE_URL ending _test with CREATEDB"]
 async fn directional_claim_shared_lane_pg() {
+    use setups_optimizer::TrendMode::*;
     // None keeps the original rollback-only lane; the races differ only in who commits.
     for rollback_first in [None,Some(false),Some(true)] {
         for fresh in [false,true] {
-            directional_lane(fresh,rollback_first,false).await;
-            if rollback_first.is_some() { directional_lane(fresh,rollback_first,true).await; }
+            directional_lane(fresh,rollback_first,false,Mean).await;
+            if rollback_first.is_some() { directional_lane(fresh,rollback_first,true,Mean).await; }
+            if let Some(rollback) = rollback_first {
+                for mode in [Forecast,Blend] { directional_lane(fresh,Some(rollback),rollback,mode).await; }
+            }
         }
     }
 }
 
 #[cfg(feature = "replay-test-support")]
-async fn directional_lane(fresh: bool, rollback_first: Option<bool>, revise_signal: bool) {
+fn directional_outcome(mut spec: Value, params: Value, mode: setups_optimizer::TrendMode, explicit: bool) -> (Value,Value) {
+    use setups_optimizer::{self as core,TrendMode};
+    use setups_domain::{forecast::ForecastRecipe,trend::TrendBendDays};
+    spec["analyticsParams"] = json!({"clusterEnabled":false,"clusterGapMinutes":480,"timeShiftMinutes":3,"priceChangePct":0.25});
+    spec["toUnix"] = json!(180);
+    spec["tpLevels"] = json!([2,3]);
+    spec["slLevels"] = json!([1]);
+    spec["minSetupsPerDay"] = json!(0);
+    spec["minClosedPerCell"] = json!(1);
+    let mut spec: core::StudyRequest = serde_json::from_value(spec).unwrap();
+    spec.trend_mode = mode;
+    spec.trend_bend_days = TrendBendDays::Seven;
+    if explicit {
+        spec.forecast = Some(if mode==TrendMode::Blend {
+            ForecastRecipe::Trend { version:1,bend_days:TrendBendDays::Fourteen }
+        } else { ForecastRecipe::engineering_baseline() });
+        if mode==TrendMode::Blend { spec.trend_blend_lambda = 0.6.try_into().unwrap(); }
+    }
+    let matrix: Vec<_> = [(2,0.75,1.0),(3,0.25,0.5)].into_iter().map(|(tp,m,f)| {
+        let score = match mode { TrendMode::Mean=>m, TrendMode::Forecast=>f, TrendMode::Blend=>spec.trend_blend_lambda.combine(m,f) };
+        json!({"tpPct":tp,"slPct":1,"riskExpectancy":score,"meanRiskExpectancy":(!mode.is_mean()).then_some(m),
+            "forecastRiskExpectancy":(mode==TrendMode::Blend || (explicit && !mode.is_mean())).then_some(f),
+            "closedCount":48,"tpCount":28,"slCount":20,"unclosedCount":0,"noDataCount":0,"priceChangeFilteredCount":0})
+    }).collect();
+    let score = matrix.iter().map(|v|v["riskExpectancy"].as_f64().unwrap()).sum::<f64>()/2.0;
+    let evaluation: core::ContinuousEvaluation = serde_json::from_value(json!({"evaluation":{"matrix":matrix,
+        "summary":{"score":score,"setupCount":48,"selectedSetupCount":48,"evaluatedMinutes":3,"warmupMinutes":0}},"diagnostics":[]})).unwrap();
+    let selected = core::select_robust_cell_for_mode(&evaluation.evaluation.matrix,&spec.tp_levels,&spec.sl_levels,1,mode).unwrap().unwrap();
+    let bend = match spec.forecast {
+        _ if mode.is_mean()=>TrendBendDays::Linear, None=>spec.trend_bend_days,
+        Some(ForecastRecipe::Trend {bend_days,..})=>bend_days,_=>TrendBendDays::Linear,
+    };
+    let best: core::StudyBest = serde_json::from_value(json!({"params":params,"analytics":{"clusterEnabled":false,
+        "timeShiftMinutes":3,"priceChangePct":0.25,"horizonMinutes":spec.horizon_minutes},"support":evaluation.evaluation.summary,
+        "score":score,"meanScore":(!mode.is_mean()).then_some(selected.mean_r),"matrix":matrix,"partial":false,
+        "trendMode":mode,"trendBendDays":bend,"trendBlendLambda":spec.trend_blend_lambda,"forecast":spec.forecast,
+        "observationCutoff":explicit.then_some(180),"conclusions":[],"trialIndex":0,"provenance":{
+            "optimizerVersion":core::CONTINUOUS_OPTIMIZER_VERSION,"seed":7,"snapshotHash":"fixture-input","capturedAt":"1970-01-01T00:03:00Z"}})).unwrap();
+    let recommendation = core::recommend_directional(&spec,core::ContinuousContext { observation_cutoff:180 },
+        &best,&evaluation,selected,true,0.0).unwrap().unwrap();
+    assert_eq!(recommendation.search_forecast.is_some(),!mode.is_mean());
+    assert_eq!(recommendation.forecast.is_some(),explicit);
+    (json!(spec),json!({"best":best,"analytics":evaluation,"selectedCell":selected,"meanExpectancy":selected.mean_r,
+        "recommendation":recommendation,"setupSetId":"batch-1"}))
+}
+
+#[cfg(feature = "replay-test-support")]
+async fn directional_lane(fresh: bool, rollback_first: Option<bool>, revise_signal: bool, mode: setups_optimizer::TrendMode) {
     use futures::FutureExt;
     use setups_domain::triangles::DirectionalTrianglesParams;
     use sqlx::Connection;
@@ -710,13 +761,7 @@ async fn directional_lane(fresh: bool, rollback_first: Option<bool>, revise_sign
                 "instruments":[{"exchange":"test","category":"linear","symbol":if direction=="long" {"ABC"} else {"DEF"}}]});
             let params = json!({"signalMode":"recognition","timeframes":["2m","1m"],"atrPeriod":2,
                 "leftBars":1,"rightBars":1,"minHeightAtr":1,"minWaveAtr":0.2,"breakoutAtr":0,"minCompressionPct":20});
-            let outcome = json!({"best":{"params":params,"analytics":{"clusterEnabled":false,"timeShiftMinutes":3,"priceChangePct":0.25}},
-                "selectedCell":{"tpPct":2,"slPct":1,"rawR":0.75,"meanR":0.5,"robustScore":0.4},"meanExpectancy":0.5,
-                "recommendation":{"direction":direction,"tpPct":2,"slPct":1,"rawR":0.75,"meanR":0.5,"robustScore":0.4,
-                    "timeShiftMinutes":3,"priceChangePct":0.25,"clusterEnabled":false,"clusterGapMinutes":null,
-                    "provenance":{"algorithmId":id,"algorithmVersion":identity.version,"optimizerVersion":"fixture-v1",
-                        "seed":7,"snapshotHash":"fixture-input","capturedAt":"1970-01-01T00:03:00Z",
-                        "fromUnix":0,"toUnix":120,"observationCutoff":180}}});
+            let (spec,outcome) = directional_outcome(spec,params,mode,revise_signal);
             let study:i64 = sqlx::query_scalar("insert into optimization_studies(owner_id,algorithm_id,status,spec,progress,origin) values($1,$2,'completed',$3,'{}','continuous') returning id")
                 .bind(owner).bind(id).bind(&spec).fetch_one(&pool).await.unwrap();
             let generation:i64 = sqlx::query_scalar("insert into continuous_generations(owner_id,algorithm_id,slot_id,study_id,config_revision,lease_token,status,phase,spec,result,accepted,execution_started_at,observation_cutoff) values($1,$2,$3,$4,1,1,'completed','completed',$5,$6,true,now(),180) returning id")
