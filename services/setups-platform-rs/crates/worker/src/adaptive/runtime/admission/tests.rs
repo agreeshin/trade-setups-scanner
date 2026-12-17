@@ -1040,7 +1040,7 @@ type PendingPage = (setups_indicators::Identity,i64,Vec<u8>);
 
 #[cfg(feature = "replay-test-support")]
 async fn supervised_first_page<const B: bool>(pool:&PgPool, warmup:&Warmup,
-    previous:Option<(&live::WarmupLease,&PendingPage)>) -> PendingPage {
+    previous:Option<(&live::WarmupLease,&PendingPage)>, repair:bool) -> PendingPage {
     use axum::{Json, Router, extract::Query, routing::{get,post}};
     use crate::live::VerifiedHistory;
     use setups_detector::triangles::TriangleDetector;
@@ -1068,7 +1068,8 @@ async fn supervised_first_page<const B: bool>(pool:&PgPool, warmup:&Warmup,
         Json(json!({"candles":candles,"nextCursorUnix":null}))
         }
     })).route("/v1/candles/tail-batch",post(move |Json(body):Json<Value>| {
-        let guarded_end = if restoring && *seen.borrow() { through } else { end };
+        let extended = restoring && *seen.borrow();
+        let guarded_end = if extended { through } else { end };
         async move {
         let guard = &body["readGuards"][0];
         let token = json!({"epoch":"fixture","revision":"1"});
@@ -1078,10 +1079,15 @@ async fn supervised_first_page<const B: bool>(pool:&PgPool, warmup:&Warmup,
             assert_eq!(guard["previous"],token);
             assert_eq!((&guard["fromUnix"],&guard["toUnix"]),(&json!(from),&json!(guarded_end)));
         }
+        // Revision 2 repairs the second new minute while the page is in flight.
+        let changed = repair && extended;
+        let overlap = changed && end+60 < guard["toUnix"].as_i64().unwrap()
+            && end+120 > guard["fromUnix"].as_i64().unwrap();
+        let token = if changed { json!({"epoch":"fixture","revision":"2"}) } else { token };
         Json(json!({"checkedAt":"fixture","instruments":[{"instrumentId":id,"status":"known",
             "earliestStoredOpenTimeUnix":from,"latestStoredOpenTimeUnix":if restoring {through-60} else {end-60},"candles":[],
             "missingRanges":[{"fromUnix":body["fromUnix"],"toUnix":body["toUnix"]}],
-            "readGuard":{"status":"valid","token":token}}]}))
+            "readGuard":{"status":if overlap {"invalid"} else {"valid"},"token":token}}]}))
         }
     }));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1115,12 +1121,24 @@ async fn supervised_first_page<const B: bool>(pool:&PgPool, warmup:&Warmup,
                     to_unix:through,after_unix:None,limit:Some(4) }).await.unwrap();
                 assert!(page.next_cursor_unix.is_none());
                 assert_eq!(page.candles.len(),4);
-                let confirmed = VerifiedHistory::verify_fixture(&market,&instrument,source,Some(token),through,through).await.unwrap();
+                let confirmed = VerifiedHistory::verify_fixture(&market,&instrument,source,Some(token),through,through).await?;
                 assert_eq!(VerifiedHistory::snapshot(id,&confirmed).unwrap(),source.snapshot);
-                page
+                Ok::<_,crate::WorkerError>(page)
             } => result,
             result = &mut server => panic!("loopback stopped: {result:?}"),
         };
+        let page = match page {
+            Err(error) if repair => {
+                assert!(error.to_string().contains("triangle history changed or unproven"),"{error}");
+                permit.confirmed_lease(&warmup.lease).unwrap();
+                assert_eq!(restored.next_open_at(),*cursor);
+                assert_eq!(restored.encode_checkpoint(source).unwrap(),bytes);
+                assert_eq!(live::read_pending_triangle(pool,&lease,id).await.unwrap().as_ref(),Some(original));
+                return saved;
+            }
+            result => result.unwrap(),
+        };
+        assert!(!repair,"extended guard accepted a repaired minute");
         let candles:Vec<_> = page.candles.into_iter().map(|r| {
             let c = r.candle;
             SnapshotCandle { instrument_id:r.instrument_id,open_time_unix:c.open_time_unix,open:c.open,
@@ -1314,11 +1332,13 @@ async fn directional_mixed_rotor_pg() {
                     assert!(prior_permit.check().is_err());
                     (prior,page)
                 });
-                let page = match same.pending.profile.direction.as_str() {
-                    "long" => supervised_first_page::<true>(&pool,same,resume).await,
-                    "short" => supervised_first_page::<false>(&pool,same,resume).await,
+                let read_page = async |repair| match same.pending.profile.direction.as_str() {
+                    "long" => supervised_first_page::<true>(&pool,same,resume,repair).await,
+                    "short" => supervised_first_page::<false>(&pool,same,resume,repair).await,
                     other => panic!("unexpected direction: {other}"),
                 };
+                let page = read_page(false).await;
+                if resume.is_some() { assert_eq!(read_page(true).await,page); }
                 if old.is_none() { previous.insert(i,(lease.clone(),permit.clone(),page)); }
                 assert_eq!(sqlx::query_as::<_,(i64,i64)>("select (select count(*) from live_setups),(select count(*) from adaptive_notification_outbox)")
                     .fetch_one(&pool).await.unwrap(),(0,0));
