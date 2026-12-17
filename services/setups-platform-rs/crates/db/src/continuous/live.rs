@@ -1082,6 +1082,7 @@ struct TriangleReplacement<'a> {
     anchor_source: &'a setups_indicators::Identity,
     anchor_body: &'a [u8],
     frontier: i64,
+    catch_up_raw: Option<i64>,
 }
 
 async fn stage_triangle(tx: &mut Transaction<'_,Postgres>, fence: &WarmupLease, candidate: &ActiveAdaptiveSlot,
@@ -1090,8 +1091,8 @@ async fn stage_triangle(tx: &mut Transaction<'_,Postgres>, fence: &WarmupLease, 
     let anchor = fence.initialization.anchor_close_unix;
     let frontier = replacement.as_ref().map_or(anchor,|r| r.frontier);
     let gap = triangle_gap(&candidate.analytics)?;
-    if candidate.analytics != candidate.result["best"]["analytics"] || (gap.is_some() && replacement.is_some()) { return Ok(false); }
-    let Ok((detector,_)) = triangle_parts(body,gap,candidate.generation_id,source.canonical_start,frontier) else { return Ok(false) };
+    if candidate.analytics != candidate.result["best"]["analytics"] { return Ok(false); }
+    let Ok((detector,last)) = triangle_parts(body,gap,candidate.generation_id,source.canonical_start,frontier) else { return Ok(false) };
     let Some(emit_from) = frontier.checked_add(60) else { return Ok(false) };
     let Some((category,symbol)) = source.instrument.split_once(':') else { return Ok(false) };
     let key = format!("{}/{category}/{symbol}",source.venue);
@@ -1113,10 +1114,17 @@ async fn stage_triangle(tx: &mut Transaction<'_,Postgres>, fence: &WarmupLease, 
     let (pending_source,pending_body) = replacement.as_ref().map_or((source,body),|r| (r.anchor_source,r.anchor_body));
     let checkpoint = if let Some(r) = &replacement {
         let old = r.incumbent;
+        let Ok((initial_detector,previous)) = triangle_parts(pending_body,gap,candidate.generation_id,pending_source.canonical_start,anchor)
+            else { return Ok(false) };
+        // Only the candidate's guarded scan can advance its anchor, never the incumbent watermark.
+        if r.catch_up_raw.is_some_and(|at| gap.is_none() || at<=anchor || at>frontier)
+            || last != r.catch_up_raw.or(previous) || (gap.is_some() && frontier==anchor && body!=pending_body) {
+            return Ok(false);
+        }
         if old.cursor != frontier || old.generation_id == fence.generation_id || old.instrument_id != instrument
             || r.profile.slot_id != fence.slot_id || r.profile.algorithm_id != fence.algorithm_id
             || old.source != *source || !compatible_triangle_source(pending_source,source,instrument)
-            || !valid_triangle_body(&candidate.spec,&candidate.params,pending_source,anchor,pending_body,&fence.algorithm_id)? {
+            || !valid_triangle_body(&candidate.spec,&candidate.params,pending_source,anchor,initial_detector,&fence.algorithm_id)? {
             return Ok(false);
         }
         Some(AdaptiveCheckpoint { generation_id:old.generation_id,state:json!({"generationId":old.generation_id,
@@ -1202,7 +1210,7 @@ pub struct ActiveTriangleCheckpoint {
     pub body: Vec<u8>,
 }
 
-/// Single-instrument first activation only. Finish the transaction before checking market history.
+/// Single instrument only. Finish the transaction before checking market history.
 pub async fn read_active_triangle(tx: &mut Transaction<'_,Postgres>, profile: &ActiveAdaptiveSlot,
     instrument: i64) -> Result<Option<ActiveTriangleCheckpoint>,DbError> {
     let Some(row) = sqlx::query("select c.state,c.instrument_key,g.live_readiness,s.live_watermark,d.body,
@@ -1643,7 +1651,7 @@ async fn triangle_fixture_pid(conn: &mut sqlx::PgConnection, database: &str) -> 
 #[cfg(feature = "replay-test-support")]
 pub async fn replace_triangle_fixture(pool: &PgPool, database: &str, profile: &ActiveAdaptiveSlot,
     old: &ActiveTriangleCheckpoint, pending: &PendingAdaptiveSlot, stale: &WarmupLease, fence: &WarmupLease,
-    anchor: &ActiveTriangleCheckpoint, caught_up: &[u8], late: &[u8]) -> Result<ActiveTriangleCheckpoint,DbError> {
+    anchor: &ActiveTriangleCheckpoint, caught_up: &[u8], catch_up_raw: Option<i64>, late: &[u8]) -> Result<ActiveTriangleCheckpoint,DbError> {
     use sqlx::Acquire;
     let mut writer = pool.acquire().await?;
     let mut reader = pool.acquire().await?;
@@ -1657,7 +1665,7 @@ pub async fn replace_triangle_fixture(pool: &PgPool, database: &str, profile: &A
     let stage = async |tx: &mut Transaction<'_,Postgres>, holder: &WarmupLease, at: i64, data: &[u8]| {
         let source = if at == anchor.cursor { &anchor.source } else { &old.source };
         stage_triangle(tx,holder,candidate,id,source,data,Some(TriangleReplacement {
-            profile,incumbent:old,anchor_source:&anchor.source,anchor_body:&anchor.body,frontier:at,
+            profile,incumbent:old,anchor_source:&anchor.source,anchor_body:&anchor.body,frontier:at,catch_up_raw,
         })).await
     };
     assert!(report_warmup(pool,fence,"ready",Some(anchor.cursor),None).await?);
@@ -1669,6 +1677,16 @@ pub async fn replace_triangle_fixture(pool: &PgPool, database: &str, profile: &A
         let mut tx = writer.begin().await?;
         assert!(!stage(&mut tx,stale,old.cursor,caught_up).await?);
         assert!(!stage(&mut tx,fence,old.cursor,&old.body).await?);
+        if let Some(raw) = catch_up_raw {
+            let (detector,last) = triangle_parts(caught_up,anchor.gap_minutes,candidate.generation_id,old.source.canonical_start,old.cursor)?;
+            let (_,incumbent) = triangle_parts(&old.body,old.gap_minutes,old.generation_id,old.source.canonical_start,old.cursor)?;
+            assert_eq!(last,Some(raw));
+            assert_ne!(last,incumbent);
+            for wrong in [None,incumbent] {
+                let forged = triangle_body(detector.to_vec(),anchor.gap_minutes,candidate.generation_id,wrong);
+                assert!(!stage(&mut tx,fence,old.cursor,&forged).await?);
+            }
+        }
         assert_eq!(read_active_triangle(&mut tx,profile,id).await?.as_ref(),Some(old));
         assert!(stage(&mut tx,fence,old.cursor,caught_up).await?);
         let staged = read_active_triangle(&mut tx,candidate,id).await?.unwrap();
@@ -1680,12 +1698,13 @@ pub async fn replace_triangle_fixture(pool: &PgPool, database: &str, profile: &A
         before.rollback().await?;
         if commit { tx.commit().await?; } else {
             tx.rollback().await?;
-            assert!(read_pending_triangle(pool,fence,id).await?.is_some());
+            assert_eq!(read_pending_triangle(pool,fence,id).await?,Some((anchor.source.clone(),anchor.cursor,anchor.body.clone())));
         }
     }
     let mut tx = reader.begin().await?;
     assert!(read_active_triangle(&mut tx,profile,id).await?.is_none());
-    assert!(valid_triangle_body(&profile.spec,&old.winner,&old.source,old.cursor+60,late,&old.algorithm_id)?);
+    let (detector,_) = triangle_parts(late,old.gap_minutes,old.generation_id,old.source.canonical_start,old.cursor+60)?;
+    assert!(valid_triangle_body(&profile.spec,&old.winner,&old.source,old.cursor+60,detector,&old.algorithm_id)?);
     assert!(!advance_triangle_in(&mut tx,profile,old,&old.source,old.cursor+60,late).await?);
     let saved = read_active_triangle(&mut tx,candidate,id).await?.unwrap();
     assert_eq!((&saved.source,saved.cursor,saved.body.as_slice()),(&old.source,old.cursor,caught_up));

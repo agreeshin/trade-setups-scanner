@@ -368,6 +368,24 @@ impl VerifiedHistory<'_> {
         Ok((next,bytes,source,signal.ok_or_else(|| super::invalid("missing fixture signal"))?))
     }
 
+    /// Catch-up consumes all candidate raws without handing any to the publication path.
+    pub(crate) async fn catch_up_triangle<const B: bool>(market: &MarketDataClient,
+        instrument: &CatalogInstrument, anchor: &setups_db::continuous::live::ActiveTriangleCheckpoint,
+        frontier: i64) -> Result<(i64,Vec<u8>,Identity,Option<i64>),WorkerError> {
+        let (_,previous) = setups_db::continuous::live::triangle_parts(&anchor.body,anchor.gap_minutes,
+            anchor.generation_id,anchor.source.canonical_start,anchor.cursor)?;
+        let mut cluster = anchor.gap_minutes.map(|gap| setups_analytics::CausalCluster::new(gap*60,previous))
+            .transpose().map_err(|e| super::invalid(e.to_string()))?;
+        let (at,body,source) = Self::scan_active_page::<B>(market,instrument,anchor,frontier,|setup| {
+            if let Some(state) = &mut cluster {
+                state.observe_raw(setup.close_time_unix).map_err(|e| super::invalid(e.to_string()))?;
+            }
+            Ok(())
+        }).await?;
+        let raw = cluster.and_then(|c| c.last_raw_close_unix()).filter(|&t| t>anchor.cursor);
+        Ok((at,body,source,raw))
+    }
+
     async fn scan_active_page<const B: bool>(market: &MarketDataClient,
         instrument: &CatalogInstrument, old: &setups_db::continuous::live::ActiveTriangleCheckpoint,
         closed_through: i64, mut on_setup: impl FnMut(TriangleSetup) -> Result<(),WorkerError>)
