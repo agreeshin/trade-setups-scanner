@@ -2300,7 +2300,7 @@ enum TriangleAck { Previous, Confirmed, Conflict }
 #[cfg(feature = "replay-test-support")]
 async fn exact_triangle_publication(tx:&mut Transaction<'_,Postgres>,profile:&ActiveAdaptiveSlot,
     old:&ActiveTriangleCheckpoint,next:i64,signal:&setups_detector::triangles::TriangleSetup,
-    expired:bool,max_age:i64,allow_sent:bool) -> Result<bool,DbError> {
+    expired:bool,max_age:i64,allow_delivery_progress:bool) -> Result<bool,DbError> {
     let recommendation = triangle_recommendation(profile,old,next,signal)?;
     let (category,symbol) = old.source.instrument.split_once(':').unwrap();
     let payload = json!({"instrument":{"exchange":old.source.venue,"category":category,"symbol":symbol},
@@ -2317,13 +2317,20 @@ async fn exact_triangle_publication(tx:&mut Transaction<'_,Postgres>,profile:&Ac
                 and l.notification_delivery_updated_at is not null and l.notification_delivery_error is null
               else l.notification_delivery_status='pending' and o.slot_id=l.adaptive_slot_id
                 and o.generation_id=l.adaptive_generation_id and o.algorithm_id=l.algorithm_id and o.fixed_config is null
-                and o.owner_id=$15 and o.config_revision=$16 and o.payload=$17 and o.attempts=0
+                and o.owner_id=$15 and o.config_revision=$16 and o.payload=$17
+                and o.last_error is not distinct from l.notification_delivery_error
+                and o.lease_token=o.attempts
+                and ((o.attempts=0 and o.lease_owner is null and o.lease_until is null and o.last_error is null)
+                  or ($19 and o.attempts between 1 and $20 and (
+                    (o.lease_owner is not null and o.lease_until>clock_timestamp() and o.not_before<=clock_timestamp())
+                    or (o.attempts<$20 and o.lease_owner is null and o.lease_until is null and o.last_error is not null
+                        and l.notification_delivery_updated_at is not null and o.not_before>l.notification_delivery_updated_at))))
                 and to_timestamp(o.raw_close_unix)=l.close_time and o.expires_at=to_timestamp($18) end)")
         .bind(profile.slot_id).bind(profile.generation_id).bind(&profile.algorithm_id).bind(profile.spec["algorithmVersion"].as_str())
         .bind(&old.source.venue).bind(category).bind(symbol).bind(&old.winner).bind(json!(signal)).bind(&recommendation)
         .bind(&profile.external_name).bind(signal.close_price.to_string()).bind(signal.close_time_unix as f64).bind(expired)
         .bind(&profile.owner_id).bind(old.control_revision).bind(&payload).bind((signal.close_time_unix+max_age) as f64)
-        .bind(allow_sent).fetch_one(&mut **tx).await?)
+        .bind(allow_delivery_progress).bind(super::outbox::MAX_NOTIFICATION_ATTEMPTS).fetch_one(&mut **tx).await?)
 }
 
 #[cfg(feature = "replay-test-support")]
@@ -2488,15 +2495,26 @@ pub async fn triangle_pair_fixture(pool:&PgPool,database:&str,p:&ActiveAdaptiveS
         let target:i32 = sqlx::query_scalar("select id from live_setups where adaptive_slot_id=$1
             and adaptive_generation_id=$2 and details=$3")
             .bind(p.slot_id).bind(p.generation_id).bind(json!(raw)).fetch_one(&mut *guard).await?;
-        // The global claimer skips these locked fixture rows, including the other direction's history.
-        sqlx::query("select id from adaptive_notification_outbox where setup_id<>$1 for update")
-            .bind(target).execute(&mut *guard).await?;
-        let worker = "triangle-pair-sent";
-        let jobs = claim_notifications(pool,worker,1).await?;
+        let retry_target:i32 = sqlx::query_scalar("select id from live_setups where adaptive_slot_id=$1
+            and adaptive_generation_id=$2 and details=$3")
+            .bind(p.slot_id).bind(p.generation_id).bind(json!(other)).fetch_one(&mut *guard).await?;
         guard.rollback().await?;
-        assert_eq!(jobs.len(),1);
-        let job = &jobs[0];
-        assert_eq!(job.setup_id,i64::from(target));
+        let worker = "triangle-pair-delivery";
+        let claim = async |target:i32| {
+            let mut locker = pool.acquire().await?;
+            triangle_fixture_pid(&mut locker,database).await?;
+            let mut guard = locker.begin().await?;
+            // The global claimer skips these locked fixture rows, including the other direction's history.
+            sqlx::query("select id from adaptive_notification_outbox where setup_id<>$1 for update")
+                .bind(target).execute(&mut *guard).await?;
+            let mut jobs = claim_notifications(pool,worker,1).await?;
+            guard.rollback().await?;
+            assert_eq!(jobs.len(),1);
+            let job = jobs.pop().unwrap();
+            assert_eq!(job.setup_id,i64::from(target));
+            Ok::<_,DbError>(job)
+        };
+        let job = &claim(target).await?;
         assert_eq!(job.payload["raw"],json!(raw));
         assert!(finish_notification(pool,worker,job,NotificationOutcome::Sent).await?);
         for retry in [false,true] {
@@ -2525,6 +2543,56 @@ pub async fn triangle_pair_fixture(pool:&PgPool,database:&str,p:&ActiveAdaptiveS
                 }
             }
             check.rollback().await?;
+        }
+        let sent = async |tx:&mut Transaction<'_,Postgres>| -> Result<Value,DbError> {
+            Ok(sqlx::query_scalar("select to_jsonb(l) from live_setups l where id=$1 and notification_delivery_status='sent'")
+                .bind(target).fetch_one(&mut **tx).await?)
+        };
+        let mut before = reader.begin().await?;
+        let delivered = sent(&mut before).await?;
+        before.rollback().await?;
+        let job = claim(retry_target).await?;
+        assert_eq!((job.attempts,job.lease_token),(1,1));
+        assert_eq!(job.payload["raw"],json!(other));
+        assert_eq!(job.payload,unchanged[1]["payload"]);
+        let error = "fixture-delivery-retry";
+        for deferred in [false,true] {
+            if deferred {
+                assert!(finish_notification(pool,worker,&job,NotificationOutcome::Retry {
+                    delay_seconds:60,error:error.into(),
+                }).await?);
+            }
+            let mut check = reader.begin().await?;
+            sqlx::query(snapshot).execute(&mut *check).await?;
+            assert_eq!(reconcile(&mut check).await?,Outcome::Confirmed);
+            let original = pending(&mut check).await?;
+            assert!(sqlx::query_scalar::<_,bool>("select exists(select 1 from adaptive_notification_outbox o
+                join live_setups l on l.id=o.setup_id where o.id=$1 and l.id=$2 and o.attempts=$3 and o.lease_token=$4
+                and case when $5 then o.lease_owner is null and o.lease_until is null and o.not_before>clock_timestamp()
+                    and o.last_error=$6 and l.notification_delivery_error=$6
+                else o.lease_owner=$7 and o.lease_until>clock_timestamp() and o.last_error is null end)")
+                .bind(job.id).bind(retry_target).bind(job.attempts).bind(job.lease_token).bind(deferred).bind(error).bind(worker)
+                .fetch_one(&mut *check).await?);
+            for sql in [
+                "update adaptive_notification_outbox set payload=payload-'raw' where id=$1",
+                "update adaptive_notification_outbox set config_revision=config_revision+1 where id=$1",
+                "update adaptive_notification_outbox set lease_token=lease_token+1 where id=$1",
+                "update adaptive_notification_outbox set last_error='wrong' where id=$1",
+            ] {
+                let mut fault = check.begin().await?;
+                assert_eq!(sqlx::query(sql).bind(job.id).execute(&mut *fault).await?.rows_affected(),1);
+                assert_eq!(reconcile(&mut fault).await?,Outcome::Conflict,"{sql}");
+                fault.rollback().await?;
+            }
+            check.rollback().await?;
+            assert_eq!(advance_triangle_pair(&mut conn,p,[second,first],false).await?,Err(first.0.instrument_id));
+            let mut after = reader.begin().await?;
+            sqlx::query(snapshot).execute(&mut *after).await?;
+            assert_eq!(reconcile(&mut after).await?,Outcome::Confirmed);
+            assert_eq!(pending(&mut after).await?,original);
+            assert_eq!(sent(&mut after).await?,delivered);
+            verify_history(&mut after,true,true).await?;
+            after.rollback().await?;
         }
     }
     Ok([a,b])
