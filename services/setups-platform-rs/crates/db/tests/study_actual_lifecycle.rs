@@ -1298,6 +1298,70 @@ async fn continuous_defaults_are_persistent_owner_isolated_and_share_api_headles
 
 #[tokio::test]
 #[ignore = "explicit loopback TEST_DATABASE_URL and CREATEDB required"]
+async fn continuous_headless_registry_admits_without_live_and_preserves_disabled_cursors() {
+    use setups_domain::parameter_metadata as registry;
+    use std::collections::BTreeMap;
+
+    async fn stored(pool: &PgPool) -> Value {
+        sqlx::query_scalar("select coalesce(jsonb_object_agg(algorithm_id,to_jsonb(c)), '{}') from study_actual_continuous c where owner_id='admin'")
+            .fetch_one(pool).await.unwrap()
+    }
+
+    isolated(|pool| async move {
+        // Inspect durable rows before ensure/configure can create missing defaults.
+        scheduler::bootstrap(&pool).await.unwrap();
+        let defaults = stored(&pool).await;
+        let mut pending = BTreeMap::new();
+        for entry in registry::actual_algorithms() {
+            let id = entry.algorithm_id;
+            assert!(scheduler::valid_algorithm(id));
+            if !registry::automatic_actual_supported(id) {
+                assert_eq!(entry, registry::RESISTANCE_SHORT_IDENTITY);
+                assert!(defaults.get(id).is_none());
+                assert!(!scheduler::ensure(&pool, "admin", id).await.unwrap().enabled);
+                assert!(matches!(scheduler::configure(&pool, "admin", id, 1, true, "1970-01-01", "UTC").await.unwrap(), scheduler::Configure::Unsupported));
+                continue;
+            }
+            assert_eq!(defaults[id]["enabled"], true, "{id}");
+            assert_eq!(defaults[id]["config_revision"], 1);
+            let schema = registry::algorithm_description(id, entry.version).unwrap();
+            let source = json!({"algorithmId":id,"algorithmVersion":entry.version,"params":schema.defaults(),
+                "direction":registry::algorithm_direction(id).unwrap_or(setups_domain::RecommendationDirection::Short)});
+            // DB-level eligibility only. The API validates the full winner recipe.
+            let (study, identity) = sqlx::query_as("insert into optimization_studies(algorithm_id,status,spec,progress,result,owner_id,execution_started_at) values($1,'completed',$2,'{}','{\"best\":{\"partial\":false}}','admin',clock_timestamp()) returning id,md5(spec::text||result::text)")
+                .bind(id).bind(&source).fetch_one(&pool).await.unwrap();
+            assert!(pending.insert(id, Study { owner: "admin", id: study, identity, source }).is_none());
+        }
+        assert_eq!(defaults.as_object().unwrap().len(), pending.len());
+        assert_eq!(pending.len(), 4);
+        while !pending.is_empty() {
+            let ticket = scheduler::next(&pool).await.unwrap().unwrap();
+            let settings = &ticket.settings;
+            let id = settings.algorithm_id.as_str();
+            let study = pending.remove(id).expect("unexpected or repeated registry turn");
+            assert_eq!(ticket.candidates.len(), 1);
+            let queued = created(auto(&pool, &ticket, &study, id).await);
+            assert_eq!(queued["request_origin"], "automatic");
+            assert_eq!(queued["automatic_config_revision"], 1);
+            let job = claim(&pool).await;
+            assert_eq!(job.study, study.id);
+            assert_eq!(job.source, study.source);
+            actual::fail(&pool, &job, "fixture terminal").await.unwrap();
+            let scheduler::Configure::Saved(off) = scheduler::configure(&pool, "admin", id, settings.revision,
+                false, &settings.from_date.to_string(), &settings.time_zone).await.unwrap() else { panic!("disable {id}") };
+            assert!(!off.enabled);
+            assert_eq!(off.revision, 2);
+            assert_eq!(off.cursor_study_id, Some(study.id));
+        }
+        let disabled = stored(&pool).await;
+        scheduler::bootstrap(&pool).await.unwrap();
+        assert_eq!(stored(&pool).await, disabled);
+        assert!(scheduler::next(&pool).await.unwrap().is_none());
+    }).await;
+}
+
+#[tokio::test]
+#[ignore = "explicit loopback TEST_DATABASE_URL and CREATEDB required"]
 async fn automatic_completed_exact_date_order_ties_new_study_wrap_and_cutoff_backoff() {
     isolated(|pool|async move {
         let a=seed(&pool,"admin","a").await;let b=seed(&pool,"admin","b").await;
