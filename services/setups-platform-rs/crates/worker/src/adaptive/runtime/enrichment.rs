@@ -2097,10 +2097,10 @@ pub(super) mod tests {
             .execute(&mut admin)
             .await
             .unwrap();
+        let options = options.database(&name);
         let pool = sqlx::postgres::PgPoolOptions::new()
             .max_connections(3)
-            .acquire_timeout(std::time::Duration::from_millis(150))
-            .connect_with(options.database(&name))
+            .connect_with(options.clone())
             .await
             .unwrap();
         let outcome=std::panic::AssertUnwindSafe(async {
@@ -2211,20 +2211,33 @@ pub(super) mod tests {
             // Four borrowed futures share ONE task, exactly like commit wave4.
             // Three sibling operations retain the data lane's original three
             // connections; only polling those siblings can release them.
+            // Let SQLx open the three connections in the background, outside
+            // the deliberately short acquire budget for the starvation probe.
+            let probe = sqlx::postgres::PgPoolOptions::new()
+                .max_connections(3).min_connections(3)
+                .idle_timeout(None).max_lifetime(None)
+                .acquire_timeout(std::time::Duration::from_millis(150))
+                .connect_lazy_with(options);
+            tokio::time::timeout(std::time::Duration::from_secs(30), async {
+                while probe.num_idle() < 3 {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            }).await.expect("pool3/join4 probe connections did not warm up");
             for old_nested_wait in [true,false] {
+                let pool = &probe;
                 let a=pool.acquire().await.unwrap();let b=pool.acquire().await.unwrap();let c=pool.acquire().await.unwrap();
                 let release=|connection:sqlx::pool::PoolConnection<sqlx::Postgres>|async move {
                     tokio::time::sleep(std::time::Duration::from_millis(20)).await;drop(connection);
                 };
                 let lookup=async {
                     if old_nested_wait {
-                        let captured=tokio::task::block_in_place(||tokio::runtime::Handle::current().block_on(load(&pool,&model_slot)));
+                        let captured=tokio::task::block_in_place(||tokio::runtime::Handle::current().block_on(load(pool,&model_slot)));
                         // The deliberately broken OLD branch can consume the
                         // joined task's wake while blocked. Restore a fresh
                         // wake so the diagnostic itself has bounded cleanup.
                         tokio::task::yield_now().await;
                         captured
-                    }else{load(&pool,&model_slot).await}
+                    }else{load(pool,&model_slot).await}
                 };
                 let (_,_,_,joined)=tokio::time::timeout(std::time::Duration::from_secs(2),async {
                     tokio::join!(release(a),release(b),release(c),lookup)
@@ -2239,6 +2252,8 @@ pub(super) mod tests {
                     assert_eq!(setup.recommendation["expectancy"]["forecastR"]["status"],"available");
                 }
             }
+
+            probe.close().await;
 
             // Optional current-PNG corruption must not roll back the actual
             // live CAS/checkpoint. Only this optional field degrades to text.

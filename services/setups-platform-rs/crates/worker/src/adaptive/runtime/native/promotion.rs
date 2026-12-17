@@ -26,7 +26,7 @@ pub(super) struct Fixture {
     pub(super) rereads: std::sync::atomic::AtomicUsize,
     pub(super) after_hot_attempt: std::sync::Mutex<Option<std::pin::Pin<Box<dyn std::future::Future<Output=()> + Send>>>>,
     pub(super) hot_reconciled: std::sync::Mutex<Option<setups_db::continuous::live::native_hot::commit_identity::Reconciled>>,
-    pub(super) hot_error: std::sync::Mutex<Option<&'static str>>,
+    pub(super) hot_error: std::sync::Mutex<Option<String>>,
     pub(super) hot_preparation_timeout: AtomicBool,
 }
 

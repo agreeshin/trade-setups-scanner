@@ -28,6 +28,7 @@ case!(strong_v2_transaction_rollback_identity);
 case!(strong_v2_identity_conflict);
 case!(strong_runtime_lost_reply_exact);
 case!(strong_runtime_lost_reply_advanced);
+case!(strong_runtime_lost_reply_advanced_after_renewal_rejected);
 case!(strong_runtime_predecessor_no_second_attempt);
 case!(strong_runtime_conflict_no_second_attempt);
 case!(strong_runtime_source_race_held);
@@ -280,12 +281,26 @@ async fn fixture(case: &str) {
                 sqlx::raw_sql("create function pg_temp.strong_runtime_fault() returns trigger language plpgsql as $$begin raise exception 'actual runtime rollback after identity' using errcode='23514';end$$;create trigger strong_runtime_fault after insert on adaptive_native_hot_commit_identity for each row execute function pg_temp.strong_runtime_fault();").execute(&mut *connection).await.unwrap();
                 trigger=Some(connection);
             }
+            let wait_for_renewal = case == "strong_runtime_lost_reply_advanced_after_renewal_rejected";
             if case.contains("advanced") {
+                let permit = permit.clone();
                 let source=md.source.clone();let waiting=md.waiting_source.clone();let pool=pool.clone();let client=md.client.clone();let catalog=catalog.clone();
                 *fixture.after_hot_attempt.lock().unwrap()=Some(Box::pin(async move {
                     source.append(62);waiting.append(62);
                     let mut active=AdaptiveLiveRuntime::new(AdaptiveRuntimeLimits::default());
                     for _ in 0..4 {active.native_active_tick(&pool,&pool,&client,None,Some(&catalog),f+120,&AtomicBool::new(false)).await.unwrap();}
+                    if wait_for_renewal {
+                        // The COMMIT consumed the paid lane. Let the real heartbeat
+                        // observe that before the first strong-reread snapshot.
+                        tokio::time::timeout(std::time::Duration::from_secs(15), async {
+                            while permit.current() {
+                                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                            }
+                        }).await.expect("heartbeat did not observe the consumed lease");
+                        assert!(matches!(permit.check(), Err(crate::WorkerError::WarmupControl(
+                            crate::adaptive::WarmupControlOutcome::RenewalRejected
+                        ))));
+                    }
                 }));
             } else if case.contains("source_race") {
                 let source=md.source.clone();
@@ -317,18 +332,31 @@ async fn fixture(case: &str) {
             let expected=match case {
                 "strong_runtime_lost_reply_exact"=>Some(Reconciled::ExactSuccessor),
                 "strong_runtime_lost_reply_advanced"=>Some(Reconciled::AdvancedSuccessor),
+                "strong_runtime_lost_reply_advanced_after_renewal_rejected"=>Some(Reconciled::Lost),
                 "strong_runtime_predecessor_no_second_attempt"=>Some(Reconciled::PredecessorCurrent),
                 "strong_runtime_conflict_no_second_attempt"=>Some(Reconciled::Conflict),
                 "strong_runtime_lost_after_stop"=>Some(Reconciled::Lost),
                 _=>None,
             };
-            assert_eq!(observed,expected);
-            if case.contains("source_race") {assert_eq!(*fixture.hot_error.lock().unwrap(),Some("source_changed"));}
+            let hot_error=fixture.hot_error.lock().unwrap().clone();
+            assert_eq!(observed,expected,"{case}: hot_error={hot_error:?}, committed={}",fixture.committed.load(Ordering::SeqCst));
+            if case.contains("source_race") {assert_eq!(hot_error.as_deref(),Some("source_changed"));}
             assert_eq!(owner.warmup.is_some(),rollback||case.contains("source_race"));
             let paid=claim_snapshot(&pool,lease.generation_id).await;
             owner.native_promotion_tick(&pool,&pool,&md.client,&catalog,f,&stopped).await.unwrap();
             assert_eq!(fixture.attempts.load(Ordering::SeqCst),1,"next tick must not repeat COMMIT");
             assert_eq!(claim_snapshot(&pool,lease.generation_id).await,paid,"no additional paid credit, attempt, deadline or token");
+            if wait_for_renewal {
+                assert_eq!(fixture.committed.load(Ordering::SeqCst), 1);
+                assert!(hot_error.is_none());
+                let active = native_store::slot_projections(&pool,"admin").await.unwrap().active.remove(0).slot;
+                assert_eq!(active.generation_id, lease.generation_id);
+                assert_eq!(active.live_readiness.len(), 2);
+                for ready in &active.live_readiness {
+                    let progress = native_store::load_progress(&pool, lease.generation_id, &ready.instrument_key).await.unwrap().unwrap();
+                    assert_eq!(progress.head.next_open_unix, f+120);
+                }
+            }
             if let Some(mut connection)=trigger.take() {sqlx::raw_sql("drop trigger strong_runtime_fault on adaptive_native_hot_commit_identity;drop function pg_temp.strong_runtime_fault();").execute(&mut *connection).await.unwrap();}
             return;
         }

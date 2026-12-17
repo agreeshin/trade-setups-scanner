@@ -184,24 +184,6 @@ impl AdaptiveLiveRuntime {
                 .lock()
                 .unwrap() = Some(*value);
         }
-        #[cfg(test)]
-        if let Err(error) = &result {
-            *owner
-                .native
-                .as_ref()
-                .unwrap()
-                .promotion_fixture
-                .hot_error
-                .lock()
-                .unwrap() = Some(match error {
-                WorkerError::NativeAdaptive(error)
-                    if matches!(**error, engine::Error::SourceChanged) =>
-                {
-                    "source_changed"
-                }
-                _ => "other",
-            });
-        }
         let mut fields = live::warmup_diagnostic_fields(&owner.lease);
         fields["stage"] = "native_hot_reconcile".into();
         fields["outcome"] = match &result {
@@ -211,6 +193,30 @@ impl AdaptiveLiveRuntime {
         .into();
         if let Err(error) = &result {
             fields["error_code"] = diagnostics::error_code(error).into();
+            // Keep the invariant code, never the serialized payload or driver message.
+            let reason = match error {
+                WorkerError::NativeAdaptive(native) => match native.as_ref() {
+                    engine::Error::Invalid(code) => *code,
+                    engine::Error::SourceChanged => "source_changed",
+                    engine::Error::Sqlx(sqlx::Error::PoolTimedOut) => "pool_timeout",
+                    engine::Error::State(_) => "native_state",
+                    engine::Error::Detector(_) => "native_detector",
+                    engine::Error::Replay(_) => "native_replay",
+                    engine::Error::Market(_) => "native_market",
+                    engine::Error::Carrier(_) => "native_carrier",
+                    _ => diagnostics::error_code(error),
+                },
+                WorkerError::Json(message) if message.starts_with("strong_reread_") => {
+                    message.split(':').next().unwrap_or("strong_reread_invalid")
+                }
+                _ => diagnostics::error_code(error),
+            };
+            fields["reason"] = reason.into();
+            #[cfg(test)]
+            {
+                let fixture = &owner.native.as_ref().unwrap().promotion_fixture;
+                *fixture.hot_error.lock().unwrap() = Some(reason.to_owned());
+            }
         }
         lifecycle::emit(
             if result.is_err() {
