@@ -53,6 +53,12 @@ pub struct DirectionalWarmupRegistration {
     pub direction: RecommendationDirection,
 }
 
+/// Temporary stand-only admission for directional fixed live controls.
+/// Runtime execution remains unavailable unless the process opts in explicitly.
+pub fn directional_fixed_enabled() -> bool {
+    std::env::var("FIXED_DIRECTIONAL_LIVE").as_deref() == Ok("1")
+}
+
 pub fn directional_warmup_registration(
     id: &str,
     version: &str,

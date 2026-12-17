@@ -182,6 +182,22 @@ it("saves directional triangle drafts independently on blur and close without st
   expect(requests.filter(({ method, path }) => method === "POST" || (path.includes("triangles") && !path.startsWith("/v1/optimization-drafts/triangles_")))).toEqual([]);
 }, 15000);
 
+it.each(["bullish", "bearish"])("saves fixed %s without opening adaptive or continuous controls", async (side) => {
+  const fixed = { ...triangles, id: `triangles_${side}`, manualOnly: true, manualSupported: true,
+    liveSupport: { fixed: true, adaptive: false }, params: { signalMode: "recognition" },
+    fields: [{ key: "signalMode", label: "Режим выдачи сигнала", unit: "", type: "enum" as const, options: ["recognition", "breakout", "retest"] }] };
+  listedAlgorithms = [fixed];
+  render(<AlgorithmsPage />);
+  fireEvent.click(await screen.findByRole("checkbox", { name: /Включён для live/ }));
+  fireEvent.click(screen.getByRole("button", { name: "Сохранить алгоритм" }));
+  await screen.findByText("Настройки алгоритма сохранены.");
+  expect(requests).toContainEqual(expect.objectContaining({ path: `/v1/algorithms/${fixed.id}`, method: "PUT", body: { params: fixed.params, enabled: true } }));
+  await userEvent.click(screen.getByRole("tab", { name: "Ручные исследования" }));
+  await historyButton(`Запустить новое исследование ${fixed.name}`);
+  expect(screen.queryByRole("tab", { name: /с гибкими параметрами/ })).toBeNull();
+  expect(requests.some(({ path }) => /adaptive|continuous/.test(path))).toBe(false);
+});
+
 it("keeps manual-only triangles isolated while restoring drafts, submitting and reopening history", async () => {
   const manual: Algorithm = {
     ...triangles, name: "Треугольники и вымпелы", manualOnly: true,

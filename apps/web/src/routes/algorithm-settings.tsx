@@ -36,9 +36,11 @@ function AlgorithmHeading({ algorithm }: { algorithm: Algorithm }) {
 
 type SavedAlgorithm = Partial<Pick<Algorithm, "enabled" | "externalName">> & { adaptiveEnabled?: boolean };
 function AlgorithmForm({ algorithm, optimization, onSaved, onActivity, continuousRevision, cleanupRevision, selected, onCleanup, refreshStates }: { algorithm: Algorithm; optimization: OptimizationController; onSaved: (id: string, patch: SavedAlgorithm) => void; onActivity: (id: string, active: boolean) => void; continuousRevision: number; cleanupRevision: number; selected: boolean; onCleanup: () => void; refreshStates: () => void }) {
-  const [liveMode, setLiveMode] = useState("flexible");
-  const continuous = useContinuousStudy(algorithm.id, continuousRevision, selected && liveMode === "flexible");
-  const profiles = useAdaptiveProfiles(algorithm.id, selected && liveMode === "flexible", continuousRevision);
+  const fixedOnly = algorithm.manualOnly === true;
+  const [liveMode, setLiveMode] = useState(fixedOnly ? "constant" : "flexible");
+  const adaptiveActive = !fixedOnly && selected && liveMode === "flexible";
+  const continuous = useContinuousStudy(algorithm.id, continuousRevision, adaptiveActive);
+  const profiles = useAdaptiveProfiles(algorithm.id, adaptiveActive, continuousRevision);
   const displayName = algorithmDisplayName(algorithm);
   const [externalName, setExternalName] = useState(displayName);
   const [nameBusy, setNameBusy] = useState(false);
@@ -59,7 +61,7 @@ function AlgorithmForm({ algorithm, optimization, onSaved, onActivity, continuou
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [saved, setSaved] = useState(false);
-  const triangles = algorithm.id === "triangles";
+  const triangles = algorithm.id === "triangles" || algorithm.fields.some((field) => field.key === "signalMode" && field.options?.includes("retest"));
   const indicatorParameters = triangles ? groupTriangleParameters(algorithm.fields) : groupIndicatorParameters(algorithm.fields);
   const indicatorKeys = new Set(indicatorParameters.groups.flatMap((group) => group.fields.map((field) => field.key)));
   const general = triangles ? [] : groups;
@@ -103,7 +105,7 @@ function AlgorithmForm({ algorithm, optimization, onSaved, onActivity, continuou
     finally { nameRequest.current = false; setNameBusy(false); }
   }
   const liveTabs = [
-    { id: "flexible", label: "Live-сканирование с гибкими параметрами", enabled: adaptiveSaved === true },
+    { id: "flexible", label: fixedOnly ? "Ручные исследования" : "Live-сканирование с гибкими параметрами", enabled: adaptiveSaved === true },
     { id: "constant", label: "Live-сканирование с постоянными параметрами", enabled: algorithm.enabled },
   ];
   return <><form onSubmit={(event) => { void save(event); }} className="grid min-w-0 gap-4">
@@ -139,7 +141,7 @@ function AlgorithmForm({ algorithm, optimization, onSaved, onActivity, continuou
     <div><Button disabled={busy} type="submit">{busy ? "Сохранение…" : "Сохранить алгоритм"}</Button></div>
     </section></TabsContent>
     <TabsContent value="flexible" forceMount hidden={liveMode !== "flexible"} className="mt-0 grid min-w-0 gap-4">
-    <section aria-labelledby={`${optimizerTriggerId}-flexible`} className="grid min-w-0 gap-3">
+    {!fixedOnly && <><section aria-labelledby={`${optimizerTriggerId}-flexible`} className="grid min-w-0 gap-3">
       <div className="flex items-center justify-center gap-2 text-center"><h4 id={`${optimizerTriggerId}-flexible`} className="min-w-0 font-semibold">Live-сканирование с гибкими параметрами</h4>
         <InfoNote label="О самостоятельных адаптивных профилях">Профиль появляется только после полного принятого исследования. Stop/Play каждой строки не управляет исследованием. Research Stop и изменение очереди сохраняют профили, их рекомендации и историю. Кандидат инициализируется независимо, без повторной проверки исторического результата. Дата профиля — изменение состояния, не дата исследования.</InfoNote></div>
       <AdaptiveLive controller={profiles} />
@@ -152,7 +154,7 @@ function AlgorithmForm({ algorithm, optimization, onSaved, onActivity, continuou
         {selected && <ContinuousHistoryCleanup disabled={optimization.creating || optimization.cancelling !== null || optimization.deleting !== null} onRefreshStates={refreshStates} onDeleted={onCleanup} />}
       </ContinuousControls>
     </ContinuousResearch>
-    <Separator />
+    <Separator /></>}
     {history}
     </TabsContent>
     </Tabs>
@@ -210,6 +212,10 @@ function catalogOnly(algorithm: Algorithm) {
   return algorithm.manualOnly === true && algorithm.manualSupported === false;
 }
 
+function researchOnly(algorithm: Algorithm) {
+  return algorithm.manualOnly && !algorithm.liveSupport?.fixed;
+}
+
 function AlgorithmForms({ algorithms }: { algorithms: Algorithm[] }) {
   // One boolean per registered algorithm; hidden panels remain mounted and report their own work.
   const [continuousActivity, setContinuousActivity] = useState<Record<string, boolean>>({});
@@ -222,10 +228,10 @@ function AlgorithmForms({ algorithms }: { algorithms: Algorithm[] }) {
   const [saved, setSaved] = useState<Record<string, SavedAlgorithm>>({});
   const onSaved = useCallback((id: string, patch: SavedAlgorithm) => setSaved((previous) => ({ ...previous, [id]: { ...previous[id], ...patch } })), []);
   // Keep metadata identity stable during refresh: open forms must not restore their draft over local edits.
-  const displayAlgorithms = useMemo(() => algorithms.map((algorithm) => algorithm.manualOnly ? algorithm : ({ ...algorithm, enabled: saved[algorithm.id]?.enabled ?? algorithm.enabled, externalName: saved[algorithm.id]?.externalName ?? algorithmDisplayName(algorithm) })), [algorithms, saved]);
+  const displayAlgorithms = useMemo(() => algorithms.map((algorithm) => researchOnly(algorithm) ? algorithm : ({ ...algorithm, enabled: saved[algorithm.id]?.enabled ?? algorithm.enabled, externalName: saved[algorithm.id]?.externalName ?? algorithmDisplayName(algorithm) })), [algorithms, saved]);
   const refreshStates = () => { optimization.refresh(); setContinuousRevision((value) => value + 1); };
   const items = algorithms.map((algorithm) => ({ id: algorithm.id, label: saved[algorithm.id]?.externalName ?? algorithmDisplayName(algorithm),
-    ...(!algorithm.manualOnly && hasEnabledLiveMode({ enabled: saved[algorithm.id]?.enabled ?? algorithm.enabled, adaptiveEnabled: saved[algorithm.id]?.adaptiveEnabled ?? false }) ? { status: "Live-сканирование включено" } : {}),
+    ...(!researchOnly(algorithm) && hasEnabledLiveMode({ enabled: saved[algorithm.id]?.enabled ?? algorithm.enabled, adaptiveEnabled: saved[algorithm.id]?.adaptiveEnabled ?? false }) ? { status: "Live-сканирование включено" } : {}),
   }));
   return <>
     <PageSidebar label="Алгоритмы" items={items} value={selected} onValueChange={setSelected}>
@@ -235,7 +241,7 @@ function AlgorithmForms({ algorithms }: { algorithms: Algorithm[] }) {
         <p>{algorithm.description}</p>
         {algorithm.draftSupported && <OptimizationDraftButton algorithm={algorithm} />}
         <p className="text-sm text-muted-foreground">Запуск исследования пока недоступен.</p>
-      </section> : algorithm.manualOnly ? <ManualResearch algorithm={algorithm} optimization={optimization} selected={selected === algorithm.id} />
+      </section> : researchOnly(algorithm) ? <ManualResearch algorithm={algorithm} optimization={optimization} selected={selected === algorithm.id} />
         : <AlgorithmForm algorithm={algorithm} optimization={optimization} onSaved={onSaved} onActivity={onActivity} continuousRevision={continuousRevision} cleanupRevision={cleanupRevision} selected={selected === algorithm.id} refreshStates={refreshStates} onCleanup={() => { refreshStates(); setCleanupRevision((value) => value + 1); }} />}
     </PageSidebarPanel>)}
     {algorithms.length === 0 && <p className="text-sm text-muted-foreground">Алгоритмов пока нет.</p>}

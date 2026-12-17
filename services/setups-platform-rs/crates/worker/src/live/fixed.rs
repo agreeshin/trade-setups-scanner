@@ -29,7 +29,7 @@ mod guard;
 // Typed native entry is opt-in via explicit resistance settings, not registry defaults.
 pub(crate) mod resistance;
 
-// Internal only until the fixed writer and runtime admission are available.
+// Directional algorithms have their own typed checkpoints, never Numeric profiles.
 #[allow(dead_code)]
 pub(crate) mod triangles;
 
@@ -1010,10 +1010,15 @@ async fn work(
     Ok(())
 }
 
-#[cfg(test)]
-pub(super) struct TriangleTestAdmission {
-    now_ms: Box<dyn FnMut() -> i64 + Send>,
-    report: Box<dyn FnMut(&CatalogInstrument, triangles::Pass) + Send>,
+fn report_directional_error(stage: &str, instrument: Option<i64>, error: &WorkerError) {
+    let code = match error {
+        WorkerError::Db(_) => "database",
+        WorkerError::Json(_) => "invalid_settings_or_payload",
+        WorkerError::Source(_) => "source_or_budget",
+        _ => "worker",
+    };
+    setups_db::diagnostics::emit(setups_db::diagnostics::Level::Warn, "fixed_directional_deferred",
+        json!({"stage":stage,"instrument_id":instrument,"error_code":code}));
 }
 
 pub(super) async fn run(
@@ -1022,35 +1027,39 @@ pub(super) async fn run(
     stopped: Arc<AtomicBool>,
     notify: Arc<Notify>,
     fixed_reserve: super::FixedReserve,
-    #[cfg(test)] admission: Option<TriangleTestAdmission>,
+) {
+    run_with(pool, client, stopped, notify, fixed_reserve,
+        setups_domain::parameter_metadata::directional_fixed_enabled(),
+        || chrono::Utc::now().timestamp_millis(), |item, pass| {
+            for (side, lane) in [("long", pass.long), ("short", pass.short)] {
+                if let Err(error) = lane { report_directional_error(side, Some(item.id), &error); }
+            }
+        }).await;
+}
+
+async fn run_with(
+    pool: PgPool, client: MarketDataClient, stopped: Arc<AtomicBool>, notify: Arc<Notify>,
+    fixed_reserve: super::FixedReserve, enabled: bool, mut now_ms: impl FnMut() -> i64,
+    mut report: impl FnMut(&CatalogInstrument, triangles::Pass),
 ) {
     let client = Arc::new(client);
-    // Bind both directions without admitting a lane or reserving any resources.
-    let _triangles = triangles::Startup::new(&pool, &client, fixed_reserve);
     let fixed = run_fixed(&pool, &client, &stopped, &notify);
-    #[cfg(test)]
-    if let Some(TriangleTestAdmission { now_ms, report }) = admission {
-        let mut startup = _triangles;
-        let worker = startup.run(triangles::RunAdmission::CurrentCutoff, &stopped, &notify, now_ms, report);
-        tokio::pin!(fixed, worker);
-        let stop_peer = || {
-            let early = !stopped.swap(true, Ordering::SeqCst);
-            notify.notify_waiters();
-            early
-        };
-        let (first, early, result) = tokio::select! {
-            () = &mut fixed => ("fixed", stop_peer(), worker.await),
-            result = &mut worker => {
-                let early = stop_peer();
-                fixed.await;
-                ("triangles", early, result)
+    if !enabled { return fixed.await; }
+    let directional = async {
+        let mut startup = triangles::Startup::new(&pool, &client, fixed_reserve);
+        while let Err(error) = startup.run(triangles::RunAdmission::CurrentCutoff,
+            &stopped, &notify, &mut now_ms, &mut report).await {
+            // Catalog/control failures belong to this controller, not the shared stop flag.
+            let wake = notify.notified();
+            if stopped.load(Ordering::SeqCst) { break; }
+            report_directional_error("catalog", None, &error);
+            tokio::select! {
+                _ = wake => {},
+                _ = tokio::time::sleep(POLL) => {},
             }
-        };
-        result.expect("triangle controller failed");
-        assert!(!early, "{first} exited before shared stop");
-        return;
-    }
-    fixed.await;
+        }
+    };
+    tokio::join!(fixed, directional);
 }
 
 async fn run_fixed(pool: &PgPool, client: &Arc<MarketDataClient>, stopped: &Arc<AtomicBool>,

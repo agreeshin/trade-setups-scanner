@@ -28,6 +28,15 @@ pub async fn verify_directional_setups(pool: &sqlx::PgPool) {
     setups_analytics::verify_directional_setups(pool).await;
 }
 
+#[cfg(feature = "directional-analytics-test-support")]
+pub async fn save_directional_fixed_settings(
+    pool: &sqlx::PgPool,
+    id: &str,
+    params: serde_json::Value,
+) {
+    controls::save_directional_fixed_settings(pool, id, params).await;
+}
+
 use axum::extract::State;
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};

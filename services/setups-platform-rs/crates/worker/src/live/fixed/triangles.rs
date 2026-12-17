@@ -1183,6 +1183,11 @@ mod tests {
     }
 
     async fn database() -> super::super::tests::Database {
+        if let Ok(url) = std::env::var("TEST_DATABASE_URL") {
+            let options: sqlx::postgres::PgConnectOptions = url.parse().unwrap();
+            assert!(matches!(options.get_host(), "localhost" | "127.0.0.1" | "::1"));
+            return super::super::tests::Database::create(options).await;
+        }
         let socket = std::env::var("TRIANGLE_TEST_SOCKET").unwrap();
         let suffix = socket.strip_prefix("/tmp/opencode/native-http-admission.").unwrap();
         assert!(!suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_alphanumeric()));
@@ -1507,6 +1512,18 @@ mod tests {
     #[tokio::test]
     #[ignore = "isolated PG16 and loopback closed-minute passes"]
     async fn fixed_triangles_pg_catalog_minutes() {
+        catalog_minutes(false).await;
+    }
+
+    #[cfg(feature = "replay-test-support")]
+    #[tokio::test]
+    #[ignore = "isolated PG16, FIXED_DIRECTIONAL_LIVE=1 and loopback market"]
+    async fn fixed_triangles_pg_runtime_settings() {
+        assert!(setups_domain::parameter_metadata::directional_fixed_enabled());
+        catalog_minutes(true).await;
+    }
+
+    async fn catalog_minutes(api_settings: bool) {
         use axum::{Json, Router, extract::Query, routing::{get, post}};
         use serde_json::json;
         use std::collections::HashMap;
@@ -1657,6 +1674,11 @@ mod tests {
                     }
                 }
                 for id in ["triangles_bullish", "triangles_bearish"] {
+                    #[cfg(feature = "replay-test-support")]
+                    if api_settings && !mixed {
+                        setups_api::save_directional_fixed_settings(pool, id, valid["params"].clone()).await;
+                        continue;
+                    }
                     setups_db::settings_set(pool, &format!("algorithm:{id}"), &valid).await.unwrap();
                 }
                 if mixed {
@@ -1706,11 +1728,13 @@ mod tests {
                     }
                     send.try_send((item.id, pass.long, pass.short)).unwrap();
                 };
-                let admission = recovery.map(|_| super::super::TriangleTestAdmission {
-                    now_ms: Box::new(clock), report: Box::new(report),
-                });
-                let mut fixed = tokio::spawn(super::super::run(pool.clone(), market.clone(), stopped.clone(),
-                    notify.clone(), reserve, admission));
+                let enabled = recovery.is_some() && (!api_settings || setups_domain::parameter_metadata::directional_fixed_enabled());
+                let mut fixed = if recovery.is_none() && !setups_domain::parameter_metadata::directional_fixed_enabled() {
+                    tokio::spawn(super::super::run(pool.clone(), market.clone(), stopped.clone(), notify.clone(), reserve))
+                } else {
+                    tokio::spawn(super::super::run_with(pool.clone(), market.clone(), stopped.clone(),
+                        notify.clone(), reserve, enabled, clock, report))
+                };
                 // Dropping a JoinHandle alone detaches the controller on a fixture panic or timeout.
                 struct Cleanup(Arc<AtomicBool>, Arc<tokio::sync::Notify>, tokio::task::AbortHandle);
                 impl Drop for Cleanup {
@@ -1760,7 +1784,11 @@ mod tests {
                         let rows = sqlx::query_as::<_,(i32,String,String,String,i64,i64,sqlx::types::Json<TriangleSetup>)>(
                             "select id,exchange_code || '/' || category || '/' || symbol,algorithm_id,algorithm_version,
                              extract(epoch from open_time)::bigint,extract(epoch from close_time)::bigint,details
-                             from live_setups where algorithm_id <> 'price_volume_spike' order by symbol desc").fetch_all(pool).await.unwrap();
+                             from live_setups where algorithm_id <> 'price_volume_spike' and adaptive_slot_id is null
+                             and adaptive_generation_id is null order by symbol desc").fetch_all(pool).await.unwrap();
+                        if !mixed {
+                            assert_eq!(sqlx::query_scalar::<_,i64>("select count(*) from live_setups").fetch_one(pool).await.unwrap(), rows.len() as i64);
+                        }
                         assert_eq!(rows.len(), if round == 0 { 0 } else { 2 });
                         for (index, (id, key, algorithm, version, open, stored_close, setup)) in rows.into_iter().enumerate() {
                             let identity = if index == 0 { ("fixture/linear/UP", "triangles_bullish", Long) }
@@ -1882,11 +1910,9 @@ mod tests {
                     let (send, mut received) = tokio::sync::mpsc::channel(2);
                     reads.lock().unwrap().clear();
                     reset_tails.send([false; 2]).unwrap();
-                    let mut fixed = tokio::spawn(super::super::run(pool.clone(), market.clone(), stopped.clone(),
-                        notify.clone(), budget.fixed_reserve(), Some(super::super::TriangleTestAdmission {
-                            now_ms: Box::new(move || *clock.borrow() * 1000),
-                            report: Box::new(move |item, pass| send.try_send((item.id, pass.long, pass.short)).unwrap()),
-                        })));
+                    let mut fixed = tokio::spawn(super::super::run_with(pool.clone(), market.clone(), stopped.clone(),
+                        notify.clone(), budget.fixed_reserve(), true, move || *clock.borrow() * 1000,
+                        move |item, pass| send.try_send((item.id, pass.long, pass.short)).unwrap()));
                     let _cleanup = Cleanup(stopped.clone(), notify.clone(), fixed.abort_handle());
                     for target in [restored, restored + 60] {
                         if target == restored {

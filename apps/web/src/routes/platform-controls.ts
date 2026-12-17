@@ -11,6 +11,7 @@ export interface Algorithm {
   name: string;
   externalName?: string;
   manualOnly?: boolean;
+  liveSupport?: { fixed: boolean; adaptive: boolean };
   manualSupported?: boolean;
   draftSupported?: boolean;
   version: string;

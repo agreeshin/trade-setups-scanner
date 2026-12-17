@@ -312,15 +312,40 @@ fn algorithm_dto(id: &str, stored: Option<Value>) -> Value {
     })
 }
 
+const DIRECTIONAL_ALGORITHMS: [AlgorithmIdentity; 2] = [
+    DirectionalTrianglesParams::<true>::IDENTITY,
+    DirectionalTrianglesParams::<false>::IDENTITY,
+];
+
+fn directional_identity(id: &str) -> Option<AlgorithmIdentity> {
+    DIRECTIONAL_ALGORITHMS.into_iter().find(|identity| identity.algorithm_id == id)
+}
+
+fn fixed_directional_identity(id: &str) -> Option<AlgorithmIdentity> {
+    parameter_metadata::directional_fixed_enabled()
+        .then(|| directional_identity(id))
+        .flatten()
+}
+
 async fn get_algorithm(pool: &PgPool, id: &str) -> Result<Option<Value>, DbError> {
-    if algorithm_registration(id).is_none() {
-        return Ok(None);
+    if algorithm_registration(id).is_some() {
+        let stored = settings_get(pool, &format!("algorithm:{id}")).await?;
+        return Ok(Some(algorithm_dto(id, stored)));
     }
+    let Some(identity) = fixed_directional_identity(id) else {
+        return Ok(None);
+    };
     let stored = settings_get(pool, &format!("algorithm:{id}")).await?;
-    Ok(Some(algorithm_dto(id, stored)))
+    Ok(directional_card(identity, stored))
 }
 
 fn catalog_live_support(id: &str) -> Value {
+    if directional_identity(id).is_some() {
+        return json!({
+            "fixed": parameter_metadata::directional_fixed_enabled(),
+            "adaptive": false,
+        });
+    }
     let registration = parameter_metadata::algorithm_registration(id);
     // Executor support is independent of settings and permission to start live.
     json!({
@@ -330,29 +355,58 @@ fn catalog_live_support(id: &str) -> Value {
 }
 
 #[derive(serde::Deserialize)]
-struct CatalogQuery { scope: Option<String> }
+struct CatalogQuery {
+    scope: Option<String>,
+}
 
-fn triangle_card<const B: bool>() -> Option<Value> {
+fn triangle_card<const B: bool>(stored: Option<Value>) -> Option<Value> {
     use setups_domain::RecommendationDirection::{Long, Short};
     let identity = DirectionalTrianglesParams::<B>::IDENTITY;
     let id = identity.algorithm_id;
     let schema = parameter_metadata::algorithm_description(id, identity.version)?;
     let name = DirectionalTriangles::<B>::NAME;
     let direction = if B { Long } else { Short };
+    let params = match stored.as_ref().and_then(|value| value.get("params")) {
+        Some(params) => schema.decode(params.clone()).ok()?,
+        None => schema.defaults(),
+    };
+    let external_name = stored
+        .as_ref()
+        .and_then(|value| value.get("externalName"))
+        .and_then(Value::as_str)
+        .unwrap_or(name);
+    let enabled = parameter_metadata::directional_fixed_enabled()
+        && stored.as_ref().and_then(|value| value.get("enabled")) == Some(&Value::Bool(true));
     Some(json!({
-        "id": id, "version": identity.version, "name": name, "externalName": name,
+        "id": id, "version": identity.version, "name": name,
         "description": "Поиск треугольников и вымпелов при распознавании, пробое или ретесте.",
-        "studyDirections": [direction], "params": schema.defaults(), "fields": (schema.fields)(),
-        "draftSupported": true, "manualSupported": true, "manualOnly": true, "enabled": false, "liveSupport": catalog_live_support(id),
+        "studyDirections": [direction], "params": params, "fields": (schema.fields)(),
+        "draftSupported": true, "manualSupported": true, "manualOnly": true,
+        "enabled": enabled, "liveSupport": catalog_live_support(id), "externalName": external_name,
     }))
 }
 
-async fn list_algorithms(State(state): State<Arc<ControlsState>>, headers: HeaderMap,
-    query: Result<axum::extract::Query<CatalogQuery>, axum::extract::rejection::QueryRejection>) -> Response {
+fn directional_card(identity: AlgorithmIdentity, stored: Option<Value>) -> Option<Value> {
+    if identity == DirectionalTrianglesParams::<true>::IDENTITY {
+        triangle_card::<true>(stored)
+    } else if identity == DirectionalTrianglesParams::<false>::IDENTITY {
+        triangle_card::<false>(stored)
+    } else {
+        None
+    }
+}
+
+async fn list_algorithms(
+    State(state): State<Arc<ControlsState>>,
+    headers: HeaderMap,
+    query: Result<axum::extract::Query<CatalogQuery>, axum::extract::rejection::QueryRejection>,
+) -> Response {
     if let Err(response) = guard(&state, &headers, false) {
         return response;
     }
-    let Ok(axum::extract::Query(query)) = query else { return error_response(StatusCode::BAD_REQUEST, "invalid_query"); };
+    let Ok(axum::extract::Query(query)) = query else {
+        return error_response(StatusCode::BAD_REQUEST, "invalid_query");
+    };
     if !matches!(query.scope.as_deref(), None | Some("manual")) {
         return error_response(StatusCode::BAD_REQUEST, "invalid_query");
     }
@@ -367,11 +421,23 @@ async fn list_algorithms(State(state): State<Arc<ControlsState>>, headers: Heade
             Err(_) => return internal_error(),
         }
     }
-    if query.scope.is_some() {
-        let (Some(bull), Some(bear)) = (triangle_card::<true>(), triangle_card::<false>()) else {
-            return internal_error();
-        };
-        algorithms.extend([bull, bear]);
+    if query.scope.is_some() || parameter_metadata::directional_fixed_enabled() {
+        for identity in DIRECTIONAL_ALGORITHMS {
+            let stored = if parameter_metadata::directional_fixed_enabled() {
+                match settings_get(&state.pool, &format!("algorithm:{}", identity.algorithm_id))
+                    .await
+                {
+                    Ok(stored) => stored,
+                    Err(_) => return internal_error(),
+                }
+            } else {
+                None
+            };
+            let Some(card) = directional_card(identity, stored) else {
+                return internal_error();
+            };
+            algorithms.push(card);
+        }
     }
     Json(json!({ "algorithms": algorithms })).into_response()
 }
@@ -442,7 +508,7 @@ async fn update_algorithm(
     if let Err(response) = guard(&state, &headers, true) {
         return response;
     }
-    if algorithm_registration(&id).is_none() {
+    if algorithm_registration(&id).is_none() && fixed_directional_identity(&id).is_none() {
         return error_response(StatusCode::NOT_FOUND, "unknown_algorithm");
     }
     let parsed: AlgorithmUpdateBody = match serde_json::from_str(&body) {
@@ -464,7 +530,15 @@ async fn update_algorithm(
     .fetch_one(&state.pool)
     .await;
     match stored {
-        Ok(value) => Json(algorithm_dto(&id, Some(value))).into_response(),
+        Ok(value) => match algorithm_registration(&id) {
+            Some(_) => Json(algorithm_dto(&id, Some(value))).into_response(),
+            None => match fixed_directional_identity(&id)
+                .and_then(|identity| directional_card(identity, Some(value)))
+            {
+                Some(dto) => Json(dto).into_response(),
+                None => internal_error(),
+            },
+        },
         Err(_) => internal_error(),
     }
 }
@@ -483,16 +557,29 @@ fn algorithm_update_value(id: &str, body: AlgorithmUpdateBody) -> Result<Value, 
     }
     let mut value = serde_json::Map::new();
     if let Some(raw) = body.params {
-        let params = if id == RESISTANCE_SHORT_ALGORITHM_ID {
-            // Serde default structs also accept sequences; the UI wire contract does not.
-            if !raw.is_object() || ["pivot", "imbalance", "divergence"].iter()
-                .any(|key| raw.get(*key).is_some_and(|value| !value.is_object())) {
+        let params = if let Some(identity) = fixed_directional_identity(id) {
+            if !raw.is_object() {
                 return Err("invalid_body");
             }
-            let params: ResistanceShortParams = serde_json::from_value(raw).map_err(|_| "invalid_body")?;
+            parameter_metadata::algorithm_description(identity.algorithm_id, identity.version)
+                .ok_or("invalid_body")?
+                .decode(raw)
+                .map_err(|_| "invalid_body")?
+        } else if id == RESISTANCE_SHORT_ALGORITHM_ID {
+            // Serde default structs also accept sequences; the UI wire contract does not.
+            if !raw.is_object()
+                || ["pivot", "imbalance", "divergence"]
+                    .iter()
+                    .any(|key| raw.get(*key).is_some_and(|value| !value.is_object()))
+            {
+                return Err("invalid_body");
+            }
+            let params: ResistanceShortParams =
+                serde_json::from_value(raw).map_err(|_| "invalid_body")?;
             serde_json::to_value(params).map_err(|_| "invalid_body")?
         } else {
-            let registration = numeric_parameters(id).expect("registered numeric algorithm parameters");
+            let registration =
+                numeric_parameters(id).expect("registered numeric algorithm parameters");
             let params = (registration.decode)(raw).map_err(|_| "invalid_body")?;
             if let Some(error) = validate_algorithm_params(&params) {
                 return Err(error);
@@ -515,6 +602,87 @@ fn algorithm_update_value(id: &str, body: AlgorithmUpdateBody) -> Result<Value, 
         return Err("invalid_body");
     }
     Ok(Value::Object(value))
+}
+
+#[cfg(feature = "directional-analytics-test-support")]
+pub(crate) async fn save_directional_fixed_settings(pool: &PgPool, id: &str, params: Value) {
+    let identity = fixed_directional_identity(id)
+        .expect("directional fixed live test support requires FIXED_DIRECTIONAL_LIVE=1 and a directional id");
+    let expected =
+        parameter_metadata::algorithm_description(identity.algorithm_id, identity.version)
+            .expect("directional description")
+            .decode(params.clone())
+            .expect("valid directional parameters");
+    let key = "directional-fixed-test-key";
+    let state = Arc::new(ControlsState {
+        pool: pool.clone(),
+        auth: Arc::new(SessionAuth::new(&[key.into()])),
+        market_url: "http://127.0.0.1:1".into(),
+        market_key: "unused".into(),
+    });
+    let mut headers = HeaderMap::new();
+    headers.insert("x-api-key", key.parse().expect("test api key"));
+    let response = update_algorithm(
+        State(state.clone()),
+        headers.clone(),
+        Path(id.to_owned()),
+        json!({"params":params,"enabled":true}).to_string(),
+    )
+    .await;
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "directional settings update failed"
+    );
+    let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+        .await
+        .expect("directional update response");
+    let updated: Value = serde_json::from_slice(&body).expect("directional update json");
+    assert_eq!(updated["id"], id);
+    assert_eq!(updated["params"], expected);
+    assert_eq!(updated["enabled"], true);
+    assert_eq!(updated["manualOnly"], true);
+    assert_eq!(
+        updated["liveSupport"],
+        json!({"fixed":true,"adaptive":false})
+    );
+
+    for scope in [None, Some("manual".to_owned())] {
+        let response = list_algorithms(
+            State(state.clone()),
+            headers.clone(),
+            Ok(axum::extract::Query(CatalogQuery { scope })),
+        )
+        .await;
+        assert_eq!(
+            response.status(),
+            StatusCode::OK,
+            "directional catalog readback failed"
+        );
+        let body = axum::body::to_bytes(response.into_body(), 4 * 1024 * 1024)
+            .await
+            .expect("directional catalog response");
+        let catalog: Value = serde_json::from_slice(&body).expect("directional catalog json");
+        let matches: Vec<_> = catalog["algorithms"]
+            .as_array()
+            .expect("algorithm catalog")
+            .iter()
+            .filter(|entry| entry["id"] == id)
+            .collect();
+        assert_eq!(
+            matches.len(),
+            1,
+            "directional catalog must contain exactly one card"
+        );
+        let readback = matches[0];
+        assert_eq!(readback["params"], expected);
+        assert_eq!(readback["enabled"], true);
+        assert_eq!(readback["manualOnly"], true);
+        assert_eq!(
+            readback["liveSupport"],
+            json!({"fixed":true,"adaptive":false})
+        );
+    }
 }
 
 async fn get_ui_settings(State(state): State<Arc<ControlsState>>, headers: HeaderMap) -> Response {
@@ -1534,8 +1702,8 @@ mod tests {
     #[test]
     fn directional_cards_support_manual_only() {
         for (card, id, name, direction) in [
-            (triangle_card::<true>().unwrap(), "triangles_bullish", "Бычьи треугольники", "long"),
-            (triangle_card::<false>().unwrap(), "triangles_bearish", "Медвежьи треугольники", "short"),
+            (triangle_card::<true>(None).unwrap(), "triangles_bullish", "Бычьи треугольники", "long"),
+            (triangle_card::<false>(None).unwrap(), "triangles_bearish", "Медвежьи треугольники", "short"),
         ] {
             assert_eq!(card["id"], id);
             assert_eq!(card["name"], name);

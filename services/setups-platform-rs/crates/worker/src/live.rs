@@ -213,7 +213,6 @@ pub fn start_live_runtime(data_pool: PgPool, control_pool: PgPool, market_url: S
                 task_stopped.clone(),
                 task_notify.clone(),
                 fixed_reserve,
-                #[cfg(test)] None,
             ),
             crate::adaptive::adaptive_live_loop(
                 data_pool.clone(),
