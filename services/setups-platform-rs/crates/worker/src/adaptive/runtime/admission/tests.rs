@@ -203,10 +203,7 @@ async fn claim_database() -> (sqlx::PgConnection, String, PgPool) {
 }
 
 async fn migrate_claim_database(pool: &PgPool) {
-    let baseline=include_str!("../../../../../db/migrations/0010_baseline.sql").lines()
-            .filter(|line|!line.starts_with('\\')&&!line.starts_with("SET transaction_timeout")).collect::<Vec<_>>().join("\n");
-        sqlx::raw_sql(&format!("{baseline}\nset search_path=public;create table kysely_migration(name varchar(255) primary key,timestamp varchar(255) not null);insert into kysely_migration values('0010_baseline.sql','fixture');"))
-            .execute(pool).await.unwrap();setups_db::migrate::ensure_migrations(pool).await.unwrap();
+    setups_db::migrate::ensure_migrations(pool).await.unwrap();
 }
 
 #[cfg(feature = "replay-test-support")]
