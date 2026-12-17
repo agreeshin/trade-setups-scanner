@@ -1406,6 +1406,15 @@ mod evaluation_tests {
             let limits = ReplayAdmissionLimits { max_work_minutes:15, ..Default::default() };
             let before = totals().await;
             let initial = calls();
+            let mut incomplete = mixed.clone();
+            incomplete["params"].as_object_mut().unwrap().remove("signalMode").unwrap();
+            assert!(matches!(confirm(limits, &incomplete).await,
+                Err(setups_db::admission::QueueError::Json(code)) if code == "invalid_request"));
+            let mut stale = mixed.clone();
+            stale["algorithmVersion"] = json!("unknown");
+            assert!(matches!(confirm(limits, &stale).await,
+                Err(setups_db::admission::QueueError::Json(code)) if code == "invalid_directional_confirmation"));
+            assert_eq!(totals().await, before);
             for field in ["exchange","category","symbol"] {
                 let mut bad = mixed.clone();
                 bad["instruments"][1][field] = json!(if field=="symbol" {"DEF"} else {"other"});

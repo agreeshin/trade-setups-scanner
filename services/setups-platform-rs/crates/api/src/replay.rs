@@ -21,8 +21,8 @@ use setups_db::runs::{
 use setups_db::{DbError, cache_lookup, run_query, settings_get, settings_set};
 #[cfg(feature = "replay-test-support")]
 use setups_detector::replay_test_support::ReplayModule;
-use setups_domain::parameter_metadata::AlgorithmIdentity;
-use setups_domain::triangles::DirectionalTrianglesParams;
+use setups_analytics::TradeDirection;
+use setups_domain::parameter_metadata::{self, AlgorithmDescription, AlgorithmIdentity};
 use setups_domain::{
     AlgorithmParams, SPIKE_ALGORITHM_ID, SpikeDropParams, SpikeParams,
 };
@@ -144,8 +144,7 @@ pub(crate) fn batch_dto(batch: &BatchSummary) -> Value {
     // History distinguishes incomplete batches without changing analytics eligibility.
     let partial = batch.origin == "manual" && batch.active_instruments == 0 && batch.done_instruments > 0
         && (batch.cancelled_instruments > 0 || batch.failed_instruments > 0)
-        && [DirectionalTrianglesParams::<true>::IDENTITY, DirectionalTrianglesParams::<false>::IDENTITY]
-            .iter().any(|id| id.algorithm_id == batch.algorithm_id);
+        && parameter_metadata::algorithm_direction(&batch.algorithm_id).is_some();
     json!({
         "id": batch.id,
         "name": batch.name,
@@ -310,6 +309,17 @@ impl<T> ReplaySelector for T where T:
     + Copy + Send + Sync + 'static
 {}
 
+fn directional_replay(body: &ReplayRequestBody) -> Option<(AlgorithmDescription, TradeDirection)> {
+    let id = body.algorithm_id.as_deref()?;
+    let identity = parameter_metadata::DIRECTIONAL_ALGORITHMS.into_iter().find(|entry| entry.algorithm_id == id)?;
+    let schema = parameter_metadata::algorithm_description(id, identity.version)?;
+    let side = match schema.directional_metadata()?.1 {
+        setups_domain::RecommendationDirection::Long => TradeDirection::Long,
+        setups_domain::RecommendationDirection::Short => TradeDirection::Short,
+    };
+    Some((schema, side))
+}
+
 fn replay_selection(body: &ReplayRequestBody) -> Result<(AlgorithmIdentity, ReplayAdapter), &'static str> {
     let id = body.algorithm_id.as_deref().unwrap_or(SPIKE_ALGORITHM_ID);
     crate::controls::replay_adapter(id).ok_or(if body.instruments.is_empty() {
@@ -419,9 +429,7 @@ async fn create_replay_runs(
         Ok(value) => value,
         Err(_) => return error_response(StatusCode::BAD_REQUEST, "invalid_body"),
     };
-    if parsed.algorithm_id.as_deref().is_some_and(|id| id == DirectionalTrianglesParams::<true>::IDENTITY.algorithm_id
-        || id == DirectionalTrianglesParams::<false>::IDENTITY.algorithm_id)
-    {
+    if directional_replay(&parsed).is_some() {
         let admitted = match confirm_directional_replay(&state, parsed).await {
             Ok(runs) => runs,
             Err(QueueError::Admission(error)) => return admission_error(error),
@@ -1113,17 +1121,13 @@ pub(crate) async fn confirm_directional_replay(
     state: &ReplayState, body: ReplayRequestBody,
 ) -> Result<Vec<setups_db::ReplayRun>, QueueError> {
     use crate::optimization::snapshot::resistance::exact::{DirectionalPreflight, ExactSnapshot};
-    use setups_analytics::TradeDirection::{Long, Short};
     let invalid = || QueueError::Json("invalid_directional_confirmation".into());
     let first = body.instruments.first().ok_or_else(invalid)?;
-    let (identity, side) = [(DirectionalTrianglesParams::<true>::IDENTITY, Long),
-        (DirectionalTrianglesParams::<false>::IDENTITY, Short)].into_iter()
-        .find(|(id, _)| body.algorithm_id.as_deref() == Some(id.algorithm_id)
-            && body.algorithm_version.as_deref() == Some(id.version)).ok_or_else(invalid)?;
+    let (schema, side) = directional_replay(&body).ok_or_else(invalid)?;
+    let identity = schema.identity;
+    if body.algorithm_version.as_deref() != Some(identity.version) { return Err(invalid()); }
     if body.async_run != Some(true) || body.instruments.len() > 1000 { return Err(invalid()); }
     let submitted = body.params.ok_or_else(invalid)?;
-    let schema = setups_domain::parameter_metadata::algorithm_description(identity.algorithm_id, identity.version)
-        .ok_or_else(invalid)?;
     let bad_params = || QueueError::Json("invalid_request".into());
     let params = schema.decode(submitted.clone()).map_err(|_| bad_params())?;
     // JSON.stringify sends integral floats as integers. Restore the typed preview
@@ -1168,11 +1172,11 @@ pub(crate) async fn confirm_directional_replay(
     Err(QueueError::Json("replay_cache_changed_repeat_preflight".into()))
 }
 
-async fn directional_preflight<const B: bool>(state: &ReplayState, body: &ReplayRequestBody) -> Response {
+async fn directional_preflight(state: &ReplayState, body: &ReplayRequestBody,
+    schema: AlgorithmDescription, side: TradeDirection) -> Response {
     use crate::optimization::snapshot::resistance::exact::ExactSnapshot;
-    use setups_analytics::TradeDirection::{Long, Short};
 
-    let AlgorithmIdentity { algorithm_id, version } = DirectionalTrianglesParams::<B>::IDENTITY;
+    let AlgorithmIdentity { algorithm_id, version } = schema.identity;
     let bad = |code| error_response(StatusCode::BAD_REQUEST, code);
     if !(1..=1000).contains(&body.instruments.len()) { return bad("invalid_body"); }
     if body.algorithm_version.as_deref().is_some_and(|v| v != version) {
@@ -1188,7 +1192,7 @@ async fn directional_preflight<const B: bool>(state: &ReplayState, body: &Replay
         });
     }
     let (from, to) = (body.from_unix, body.to_unix);
-    let mut params = json!(DirectionalTrianglesParams::<B>::default());
+    let mut params = schema.defaults();
     let Ok(stored) = settings_get(&state.pool, &format!("algorithm:{algorithm_id}")).await else {
         return internal_error();
     };
@@ -1196,12 +1200,11 @@ async fn directional_preflight<const B: bool>(state: &ReplayState, body: &Replay
         if !overlay.is_object() { return bad("invalid_params"); }
         merge_objects(&mut params, overlay);
     }
-    let Ok(typed) = serde_json::from_value::<DirectionalTrianglesParams<B>>(params) else {
+    let Ok(params) = schema.decode(params) else {
         return bad("invalid_params");
     };
-    let params = json!(typed);
     let outcomes = match ExactSnapshot::directional_preflights(
-        &state.pool, (algorithm_id, version, if B { Long } else { Short }), &params, &instruments,
+        &state.pool, (algorithm_id, version, side), &params, &instruments,
         from..to, &state.market_url, &state.market_key, &tokio_util::sync::CancellationToken::new(),
     ).await {
         Ok(items) => items,
@@ -1268,11 +1271,8 @@ async fn preflight_replay(
         Ok(value) => value,
         Err(_) => return error_response(StatusCode::BAD_REQUEST, "invalid_body"),
     };
-    if parsed.algorithm_id.as_deref() == Some(DirectionalTrianglesParams::<true>::IDENTITY.algorithm_id) {
-        return directional_preflight::<true>(&state, &parsed).await;
-    }
-    if parsed.algorithm_id.as_deref() == Some(DirectionalTrianglesParams::<false>::IDENTITY.algorithm_id) {
-        return directional_preflight::<false>(&state, &parsed).await;
+    if let Some((schema, side)) = directional_replay(&parsed) {
+        return directional_preflight(&state, &parsed, schema, side).await;
     }
     let prepared = match select(&parsed) {
         Err(code) => return error_response(StatusCode::BAD_REQUEST, code),
@@ -1539,6 +1539,41 @@ async fn run_preflight(state: &ReplayState, prepared: &PreparedReplay) -> Result
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn replay_routes_cover_current_registry_without_legacy_or_unknown_ids() {
+        let request = |id: &str| serde_json::from_value::<ReplayRequestBody>(json!({
+            "algorithmId":id, "instruments":[{"exchange":"bybit","category":"linear","symbol":"TEST"}],
+            "fromUnix":60, "toUnix":120
+        })).unwrap();
+        let mut seen = std::collections::HashSet::new();
+        for identity in parameter_metadata::actual_algorithms() {
+            let id = identity.algorithm_id;
+            assert!(seen.insert(id));
+            let body = request(id);
+            if let Some((schema, side)) = directional_replay(&body) {
+                assert_eq!(schema.identity, identity);
+                assert_eq!(json!(side), json!(parameter_metadata::algorithm_direction(id).unwrap()));
+                assert_eq!(schema.decode(schema.defaults()).unwrap(), schema.defaults());
+                assert!(replay_selection(&body).is_err());
+            } else {
+                let (resolved, adapter) = replay_selection(&body).unwrap();
+                assert_eq!(resolved, identity);
+                if identity == parameter_metadata::RESISTANCE_SHORT_IDENTITY {
+                    assert!(matches!(adapter, ReplayAdapter::Resistance));
+                } else {
+                    assert!(parameter_metadata::numeric_parameters(id).is_some());
+                    assert!(matches!(adapter, ReplayAdapter::Numeric));
+                }
+            }
+        }
+        assert_eq!(seen.len(), 5);
+        for id in ["triangles", "unknown-algorithm", "triangles_bullish@1"] {
+            let body = request(id);
+            assert!(directional_replay(&body).is_none());
+            assert_eq!(replay_selection(&body).err(), Some("unknown_algorithm"));
+        }
+    }
+
     #[test]
     fn replay_fixture_preflight_inputs_share_defaults_and_warmup_contract() {
         use setups_detector::replay_test_support::FIXTURE;
