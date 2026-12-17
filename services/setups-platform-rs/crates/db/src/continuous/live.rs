@@ -2340,7 +2340,7 @@ async fn exact_triangle_publication(tx:&mut Transaction<'_,Postgres>,profile:&Ac
 
 #[cfg(feature = "replay-test-support")]
 pub async fn triangle_pair_fixture(pool:&PgPool,database:&str,p:&ActiveAdaptiveSlot,peer:&ActiveTriangleCheckpoint,
-    first:TriangleAdvance<'_>,second:TriangleAdvance<'_>) -> Result<[ActiveTriangleCheckpoint;2],DbError> {
+    first:TriangleAdvance<'_>,second:TriangleAdvance<'_>,expire_leased:bool) -> Result<[ActiveTriangleCheckpoint;2],DbError> {
     use sqlx::Acquire;
     let mut conn = pool.acquire().await?;
     let mut reader = pool.acquire().await?;
@@ -2512,9 +2512,25 @@ pub async fn triangle_pair_fixture(pool:&PgPool,database:&str,p:&ActiveAdaptiveS
                 and l.notification_delivery_status='pending' and o.attempts=0 and o.lease_owner is null
                 and o.expires_at>clock_timestamp() and o.expires_at=l.close_time+interval '600 seconds'")
                 .bind(target).fetch_one(&mut *conn).await?;
-            assert_eq!(sqlx::query("update adaptive_notification_outbox set expires_at=clock_timestamp()
-                where setup_id=$1 and slot_id=$2 and generation_id=$3 and attempts=0 and expires_at>clock_timestamp()")
-                .bind(target).bind(p.slot_id).bind(p.generation_id).execute(&mut *conn).await?.rows_affected(),1);
+            let leased = if expire_leased {
+                let job = try_claim(target).await?.expect("expected first lease before notification expiry");
+                assert_eq!((job.setup_id,job.attempts,job.lease_token),(i64::from(target),1,1));
+                assert_eq!(job.payload["raw"],json!(raw));
+                let mut check = reader.begin().await?;
+                sqlx::query(snapshot).execute(&mut *check).await?;
+                assert_eq!(reconcile(&mut check).await?,Outcome::Confirmed);
+                check.rollback().await?;
+                assert_eq!(sqlx::query("update adaptive_notification_outbox set expires_at=clock_timestamp()
+                    where id=$1 and setup_id=$2 and lease_owner=$3 and lease_token=$4 and attempts=1
+                    and expires_at>clock_timestamp() and lease_until>clock_timestamp()")
+                    .bind(job.id).bind(target).bind(worker).bind(job.lease_token).execute(&mut *conn).await?.rows_affected(),1);
+                Some(job)
+            } else {
+                assert_eq!(sqlx::query("update adaptive_notification_outbox set expires_at=clock_timestamp()
+                    where setup_id=$1 and slot_id=$2 and generation_id=$3 and attempts=0 and expires_at>clock_timestamp()")
+                    .bind(target).bind(p.slot_id).bind(p.generation_id).execute(&mut *conn).await?.rows_affected(),1);
+                None
+            };
             assert!(try_claim(target).await?.is_none());
             expected["notification_delivery_status"]=json!("expired");
             for replay in [false,true] {
@@ -2543,6 +2559,13 @@ pub async fn triangle_pair_fixture(pool:&PgPool,database:&str,p:&ActiveAdaptiveS
                 }
                 assert_eq!(actual,expected);
                 check.rollback().await?;
+                if !replay {
+                    if let Some(job) = &leased {
+                        assert!(!finish_notification(pool,worker,job,NotificationOutcome::Sent).await?);
+                        assert_eq!(sqlx::query_scalar::<_,Value>("select to_jsonb(l) from live_setups l where id=$1")
+                            .bind(target).fetch_one(&mut *reader).await?,expected);
+                    }
+                }
             }
             return Ok([a,b]);
         };

@@ -581,7 +581,8 @@ async fn check_directional_prefix<const B: bool>(pool: &PgPool, candidate: &live
                     };
                     assert_ne!(a.2.snapshot,peer.source.snapshot);
                     assert_ne!(b.2.snapshot,advanced.source.snapshot);
-                    let heads = live::triangle_pair_fixture(pool,database,&active,&saved,(&peer,&a,signal.as_ref()),(&advanced,&b,other.as_ref())).await.unwrap();
+                    let expire_leased = signal.is_some() && other.is_none() && race.unwrap().1;
+                    let heads = live::triangle_pair_fixture(pool,database,&active,&saved,(&peer,&a,signal.as_ref()),(&advanced,&b,other.as_ref()),expire_leased).await.unwrap();
                     for (head,target) in heads.iter().zip([&instrument,&second]) {
                         let detector = VerifiedHistory::restore_active_triangle::<B>(&market,target,head).await.unwrap();
                         assert_eq!(detector.next_open_at(),head.cursor);
@@ -1042,7 +1043,10 @@ async fn directional_claim_shared_lane_pg() {
         }
     }
     directional_case(true,Some(false),false,Mean,Some(16),false,None,true).await;
-    directional_case(true,Some(false),false,Mean,Some(13),false,None,true).await;
+    // The mixed pair uses the two race variants for queued and leased expiry in separate databases.
+    for leased in [false,true] {
+        directional_case(true,Some(leased),false,Mean,Some(13),false,None,true).await;
+    }
     directional_case(true,Some(false),false,Mean,Some(12),false,None,true).await;
     for rollback_first in [false,true] {
         directional_case(true,Some(rollback_first),true,Mean,Some(16),false,None,true).await;
