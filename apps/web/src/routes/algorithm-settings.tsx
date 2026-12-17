@@ -36,12 +36,13 @@ function AlgorithmHeading({ algorithm }: { algorithm: Algorithm }) {
 
 type SavedAlgorithm = Partial<Pick<Algorithm, "enabled" | "externalName">> & { adaptiveEnabled?: boolean };
 function AlgorithmForm({ algorithm, optimization, onSaved, onActivity, continuousRevision, cleanupRevision, selected, onCleanup, refreshStates }: { algorithm: Algorithm; optimization: OptimizationController; onSaved: (id: string, patch: SavedAlgorithm) => void; onActivity: (id: string, active: boolean) => void; continuousRevision: number; cleanupRevision: number; selected: boolean; onCleanup: () => void; refreshStates: () => void }) {
-  const fixedOnly = !supportsAdaptive(algorithm);
+  const adaptive = supportsAdaptive(algorithm);
+  const fixedOnly = !supportsContinuous(algorithm);
   const fixed = supportsFixed(algorithm);
   const [liveMode, setLiveMode] = useState(fixedOnly ? "constant" : "flexible");
-  const adaptiveActive = !fixedOnly && selected && liveMode === "flexible";
-  const continuous = useContinuousStudy(algorithm.id, continuousRevision, adaptiveActive);
-  const profiles = useAdaptiveProfiles(algorithm.id, adaptiveActive, continuousRevision);
+  const researchActive = !fixedOnly && selected && liveMode === "flexible";
+  const continuous = useContinuousStudy(algorithm.id, continuousRevision, researchActive);
+  const profiles = useAdaptiveProfiles(algorithm.id, researchActive, continuousRevision, adaptive);
   const displayName = algorithmDisplayName(algorithm);
   const [externalName, setExternalName] = useState(displayName);
   const [nameBusy, setNameBusy] = useState(false);
@@ -49,7 +50,7 @@ function AlgorithmForm({ algorithm, optimization, onSaved, onActivity, continuou
   const [nameSaved, setNameSaved] = useState(false);
   const nameRequest = useRef(false);
   const { refresh: refreshOptimization } = optimization;
-  const adaptiveSaved = profiles.available ? profiles.permission ?? undefined : undefined;
+  const adaptiveSaved = adaptive && profiles.available ? profiles.permission ?? undefined : undefined;
   const continuousActive = isContinuousWorkActive(continuous.process);
   useEffect(() => { onActivity(algorithm.id, continuousActive); }, [algorithm.id, continuousActive, onActivity]);
   useEffect(() => { if (adaptiveSaved !== undefined) onSaved(algorithm.id, { adaptiveEnabled: adaptiveSaved }); }, [adaptiveSaved, algorithm.id, onSaved]);
@@ -107,7 +108,7 @@ function AlgorithmForm({ algorithm, optimization, onSaved, onActivity, continuou
     finally { nameRequest.current = false; setNameBusy(false); }
   }
   const liveTabs = [
-    { id: "flexible", label: fixedOnly ? "Ручные исследования" : "Live-сканирование с гибкими параметрами", enabled: adaptiveSaved === true },
+    { id: "flexible", label: fixedOnly ? "Ручные исследования" : adaptive ? "Live-сканирование с гибкими параметрами" : "Исследования с гибкими параметрами", enabled: adaptiveSaved === true },
     ...(fixed ? [{ id: "constant", label: "Live-сканирование с постоянными параметрами", enabled: algorithm.enabled }] : []),
   ];
   return <><form onSubmit={(event) => { void save(event); }} className="grid min-w-0 gap-4">
@@ -146,9 +147,9 @@ function AlgorithmForm({ algorithm, optimization, onSaved, onActivity, continuou
     </section></TabsContent>}
     <TabsContent value="flexible" forceMount hidden={liveMode !== "flexible"} className="mt-0 grid min-w-0 gap-4">
     {!fixedOnly && <><section aria-labelledby={`${optimizerTriggerId}-flexible`} className="grid min-w-0 gap-3">
-      <div className="flex items-center justify-center gap-2 text-center"><h4 id={`${optimizerTriggerId}-flexible`} className="min-w-0 font-semibold">Live-сканирование с гибкими параметрами</h4>
+      <div className="flex items-center justify-center gap-2 text-center"><h4 id={`${optimizerTriggerId}-flexible`} className="min-w-0 font-semibold">{liveTabs[0]!.label}</h4>
         <InfoNote label="О самостоятельных адаптивных профилях">Профиль появляется только после полного принятого исследования. Stop/Play каждой строки не управляет исследованием. Research Stop и изменение очереди сохраняют профили, их рекомендации и историю. Кандидат инициализируется независимо, без повторной проверки исторического результата. Дата профиля — изменение состояния, не дата исследования.</InfoNote></div>
-      <AdaptiveLive controller={profiles} />
+      {adaptive ? <AdaptiveLive controller={profiles} /> : <p role="status" className="text-sm">Адаптивный live недоступен.</p>}
       <Separator />
       <AdaptiveProfiles algorithm={optimizerAlgorithm} controller={profiles} />
     </section>
@@ -224,8 +225,12 @@ function supportsFixed(algorithm: Algorithm) {
   return algorithm.liveSupport?.fixed ?? !algorithm.manualOnly;
 }
 
+function supportsContinuous(algorithm: Algorithm) {
+  return supportsAdaptive(algorithm) || (!algorithm.manualOnly && algorithm.continuousSupported === true);
+}
+
 function researchOnly(algorithm: Algorithm) {
-  return !supportsAdaptive(algorithm) && !supportsFixed(algorithm);
+  return !supportsContinuous(algorithm) && !supportsFixed(algorithm);
 }
 
 function AlgorithmForms({ algorithms }: { algorithms: Algorithm[] }) {

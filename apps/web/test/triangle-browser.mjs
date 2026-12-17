@@ -4,6 +4,7 @@ import { chromium, expect } from "@playwright/test";
 import { createServer } from "vite";
 
 const api = process.argv[2];
+const adaptive = ["WARMUP", "PROMOTION", "PUBLICATION"].every(stage => process.env[`ADAPTIVE_DIRECTIONAL_${stage}`] === "1");
 const mode = process.argv[3] ?? "manual";
 assert.ok(["manual", "configure", "profiles"].includes(mode));
 assert.match(api, /^http:\/\/127\.0\.0\.1:\d+$/);
@@ -58,7 +59,7 @@ try {
       "/v1/adaptive-profiles", "/v1/optimization-studies/actual/continuous"].includes(path)
       || (mode === "profiles" && active?.profileId && path === `/v1/adaptive-profiles/${active.profileId}`)
       || /^\/v1\/optimization-studies(?:\/\d+(?:\/actual|\/presentation\.png)?)?$/.test(path)
-      || /^\/v1\/adaptive-live\/[^/]+\/permission$/.test(path)
+      || (adaptive && /^\/v1\/adaptive-live\/[^/]+\/permission$/.test(path))
       || sides.some(({ id }) => path === `/v1/optimization-drafts/${id}`));
     if (create || update || continuous || control || read) {
       const response = await route.fetch({ url: api + path + url.search, headers: { ...request.headers(), "x-api-key": "fixture" }, maxRedirects: 0 });
@@ -89,7 +90,9 @@ async function runSide(page, origin, algorithm, side, posts, other) {
   const { id, direction, symbol, instrumentId, frames, initialThreshold, threshold } = side;
   assert.ok(algorithm, id);
   assert.deepEqual(algorithm.studyDirections, [direction]);
-  assert.deepEqual(algorithm.liveSupport, { fixed: false, adaptive: true });
+  assert.deepEqual(algorithm.liveSupport, { fixed: false, adaptive });
+  assert.equal(algorithm.continuousSupported, true);
+  assert.equal(algorithm.actualRefreshSupported, true);
   assert.equal(algorithm.manualOnly, false);
   assert.equal(algorithm.manualSupported, true);
   assert.equal(algorithm.draftSupported, true);
@@ -105,7 +108,8 @@ async function runSide(page, origin, algorithm, side, posts, other) {
   };
   if (mode !== "manual") {
     await select();
-    await expect(page.getByRole("status").filter({ hasText: "Адаптивный live не разрешён." })).toBeVisible();
+    await expect(page.getByRole("status").filter({ hasText: adaptive ? "Адаптивный live не разрешён." : "Адаптивный live недоступен." })).toBeVisible();
+    if (!adaptive) await expect(button("Сохранить разрешение адаптивного live")).toHaveCount(0);
     if (mode === "configure") {
       await button("Настроить непрерывное исследование").click();
       await expect(button("Сохранить параметры")).toBeEnabled();
@@ -154,6 +158,7 @@ async function runSide(page, origin, algorithm, side, posts, other) {
     const row = page.getByRole("table", { name: `Адаптивные профили · ${name}`, exact: true })
       .getByRole("row").filter({ hasText: `Исследование #${studyId} принято` });
     await expect(row.getByRole("cell").first()).toHaveText(String(threshold));
+    if (!adaptive) await expect(row.getByRole("button", { name: /^(Запустить|Остановить) адаптивный профиль/ })).toHaveCount(0);
     await row.getByRole("button", { name: /Нет действующего поколения/ }).click();
     await expect(page.getByRole("tooltip")).toContainText("Адаптивные сигналы этого профиля не формируются.");
     await page.keyboard.press("Escape");

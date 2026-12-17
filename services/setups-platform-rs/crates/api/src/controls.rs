@@ -393,8 +393,8 @@ fn directional_card_with(identity: AlgorithmIdentity, stored: Option<Value>, fix
         "id": id, "version": identity.version, "name": name,
         "description": "Поиск треугольников и вымпелов при распознавании, пробое или ретесте.",
         "studyDirections": [direction], "params": params, "fields": (schema.fields)(),
-        "draftSupported": true, "manualSupported": true, "manualOnly": !adaptive,
-        "actualRefreshSupported": adaptive,
+        "draftSupported": true, "manualSupported": true, "manualOnly": false,
+        "continuousSupported": true, "actualRefreshSupported": parameter_metadata::automatic_actual_supported(id),
         "enabled": enabled, "liveSupport": catalog_live_support_with(id, fixed, adaptive), "externalName": external_name,
     }))
 }
@@ -651,7 +651,7 @@ pub(crate) async fn save_directional_fixed_settings(pool: &PgPool, id: &str, par
     assert_eq!(updated["id"], id);
     assert_eq!(updated["params"], expected);
     assert_eq!(updated["enabled"], true);
-    assert_eq!(updated["manualOnly"], !adaptive);
+    assert_eq!(updated["manualOnly"], false);
     assert_eq!(
         updated["liveSupport"],
         json!({"fixed":true,"adaptive":adaptive})
@@ -687,7 +687,7 @@ pub(crate) async fn save_directional_fixed_settings(pool: &PgPool, id: &str, par
         let readback = matches[0];
         assert_eq!(readback["params"], expected);
         assert_eq!(readback["enabled"], true);
-        assert_eq!(readback["manualOnly"], !adaptive);
+        assert_eq!(readback["manualOnly"], false);
         assert_eq!(
             readback["liveSupport"],
             json!({"fixed":true,"adaptive":adaptive})
@@ -1750,7 +1750,7 @@ mod tests {
     }
 
     #[test]
-    fn directional_cards_support_manual_only() {
+    fn directional_cards_support_research_without_live() {
         for (id, name, direction) in [
             ("triangles_bullish", "Бычьи треугольники", "long"),
             ("triangles_bearish", "Медвежьи треугольники", "short"),
@@ -1760,7 +1760,9 @@ mod tests {
             assert_eq!(card["name"], name);
             assert_eq!(card["externalName"], name);
             assert_eq!(card["studyDirections"], json!([direction]));
-            assert_eq!(card["manualOnly"], true);
+            assert_eq!(card["manualOnly"], false);
+            assert_eq!(card["continuousSupported"], true);
+            assert_eq!(card["actualRefreshSupported"], true);
             assert_eq!(card["manualSupported"], true);
             assert_eq!(card["draftSupported"], true);
             assert_eq!(card["enabled"], false);

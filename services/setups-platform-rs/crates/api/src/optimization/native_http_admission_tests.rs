@@ -367,7 +367,9 @@ async fn triangle_catalog_pg_manual_and_drafts() {
         ] {
             assert_eq!(triangle["id"], id);
             assert_eq!(triangle["version"], "1");
-            assert_eq!(triangle["manualOnly"], true);
+            assert_eq!(triangle["manualOnly"], false);
+            assert_eq!(triangle["continuousSupported"], true);
+            assert_eq!(triangle["actualRefreshSupported"], true);
             assert_eq!(triangle["manualSupported"], true);
             assert_eq!(triangle["draftSupported"], true);
             assert_eq!(triangle["enabled"], false);

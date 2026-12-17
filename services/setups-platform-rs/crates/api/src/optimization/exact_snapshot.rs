@@ -2739,7 +2739,6 @@ mod evaluation_tests {
             notify:runtime.notify.clone(),available:runtime.available.clone(),
         }));
         if browser {
-            assert!(setups_domain::parameter_metadata::directional_adaptive_enabled());
             assert!(!setups_domain::parameter_metadata::directional_fixed_enabled());
             app=app.merge(crate::controls::controls_router(Arc::new(crate::controls::ControlsState {
                 pool:pool.clone(), auth:auth.clone(), market_url:market_url.clone(), market_key:"fixture".into(),
@@ -3119,12 +3118,6 @@ mod evaluation_tests {
                     crate::study_actual::model::source(&pool,id,"admin",48900).await.unwrap();
                     let configure=async |enabled:bool,revision:i64| client.put(format!("{url}/actual/continuous?algorithmId={algorithm}")).header("x-api-key","fixture")
                         .json(&json!({"enabled":enabled,"fromDate":"1970-01-01","timeZone":"UTC","revision":revision})).send().await.unwrap();
-                    let automatic=setups_domain::parameter_metadata::directional_adaptive_enabled();
-                    if !automatic {
-                        let auto=configure(true,1).await;
-                        assert_eq!(auto.status(),409);
-                        assert_eq!(auto.json::<Value>().await.unwrap()["error"],"study_actual_native_refresh_unsupported");
-                    }
                     let report=&data["originalReport"];
                     assert_eq!(report["researchPeriodEndUnix"],saved.spec["toUnix"],"{algorithm}: {}",data["originalReportUnavailableReason"]);
                     let days=report["display"]["daily"].as_array().unwrap();
@@ -3202,7 +3195,7 @@ mod evaluation_tests {
                     }
                     assert_eq!(sqlx::query("delete from study_actualizations where study_id=$1 and status='failed' and batch_id is null")
                         .bind(id).execute(&pool).await.unwrap().rows_affected(),1);
-                    if automatic {
+                    {
                         let settings=configure(true,1).await.error_for_status().unwrap().json::<Value>().await.unwrap();
                         assert_eq!(settings["enabled"],true);
                         sqlx::query("update study_actual_continuous set next_due_at=to_timestamp(0) where algorithm_id=$1")
@@ -3244,7 +3237,7 @@ mod evaluation_tests {
                     publish_directional_stage(&pool,pair_id,side,&url,&market_url).await;
                 }
                 assert_eq!(sqlx::query_scalar::<_,i64>("select count(*) from optimization_studies").fetch_one(&pool).await.unwrap(),5);
-                assert_eq!(sqlx::query_scalar::<_,i64>("select count(*) from study_actualizations").fetch_one(&pool).await.unwrap(),if setups_domain::parameter_metadata::directional_adaptive_enabled() {2} else {0});
+                assert_eq!(sqlx::query_scalar::<_,i64>("select count(*) from study_actualizations").fetch_one(&pool).await.unwrap(),2);
                 assert!(setups_db::study_actual::continuous::next(&pool).await.unwrap().is_none());
             }
         })).catch_unwind().await;
@@ -3683,14 +3676,13 @@ mod evaluation_tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    #[ignore = "requires fresh triangle_actual_chain_test and all directional adaptive flags"]
+    #[ignore = "requires fresh triangle_actual_chain_test"]
     async fn directional_continuous_actual_pg() {
-        assert!(setups_domain::parameter_metadata::directional_adaptive_enabled());
         Box::pin(directional_frozen_scenarios(true)).await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    #[ignore = "requires fresh triangle_browser_continuous_test, Chromium, and all directional adaptive flags"]
+    #[ignore = "requires fresh triangle_browser_continuous_test and Chromium"]
     async fn triangle_browser_continuous_pg() {
         use crate::continuous::{ContinuousRuntimeConfig,normalize_config};
         use crate::optimization::{OptimizationState,native_http_admission_tests::isolated_pool,optimization_router};
@@ -3698,7 +3690,6 @@ mod evaluation_tests {
         use setups_db::continuous as db;
         use std::sync::{Arc,atomic::AtomicBool};
         use tokio::time::{Duration,timeout};
-        assert!(setups_domain::parameter_metadata::directional_adaptive_enabled());
         assert!(!setups_domain::parameter_metadata::directional_fixed_enabled());
         let pool=isolated_pool("triangle_browser_continuous_test").await;
         let mut runtime=ContinuousRuntimeConfig::default();

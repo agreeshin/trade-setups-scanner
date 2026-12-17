@@ -6,7 +6,7 @@ import { randomRequestId as profileRequestId } from "../lib/utils";
 
 type Action = "stop" | "play";
 /** One bounded page plus per-visible-row requests. No scientific payload/history in RAM. */
-export function useAdaptiveProfiles(algorithmId: string, active = true, refreshRevision = 0) {
+export function useAdaptiveProfiles(algorithmId: string, active = true, refreshRevision = 0, adaptive = true) {
   const routeActive = useContext(RouteActiveContext);
   const [page, setPage] = useState<ProfilePage | null>(null);
   const [permission, setPermission] = useState<boolean | null>(null);
@@ -41,7 +41,7 @@ export function useAdaptiveProfiles(algorithmId: string, active = true, refreshR
       try {
         // Serial, independent endpoints; neither GET starts any work.
         const next = await listAdaptiveProfiles(algorithmId, offset, current.signal);
-        const enabled = await adaptivePermission(algorithmId, current.signal);
+        const enabled = adaptive ? await adaptivePermission(algorithmId, current.signal) : null;
         if (disposed || current.signal.aborted || observed !== version.current) return;
         setPage(next); setPermission(enabled); setAvailable(true); setError(null);
         setRowErrors((rows) => Object.fromEntries(Object.entries(rows).filter(([id]) => next.profiles.some((p) => p.id === Number(id)))));
@@ -61,10 +61,10 @@ export function useAdaptiveProfiles(algorithmId: string, active = true, refreshR
     const visibility = () => { request?.abort(); clearTimeout(timer); if (document.visibilityState !== "hidden") void load(); };
     void load(); document.addEventListener("visibilitychange", visibility);
     return () => { disposed = true; request?.abort(); clearTimeout(timer); document.removeEventListener("visibilitychange", visibility); };
-  }, [algorithmId, active, routeActive, offset, revision, refreshRevision]);
+  }, [algorithmId, active, routeActive, offset, revision, refreshRevision, adaptive]);
 
   async function command(profile: AdaptiveProfile, action: Action) {
-    if (!available || requests.current.has(profile.id)) return;
+    if (!adaptive || !available || requests.current.has(profile.id)) return;
     const current = new AbortController(); requests.current.set(profile.id, current);
     try {
       const previous = retries.current.get(profile.id);
@@ -82,7 +82,7 @@ export function useAdaptiveProfiles(algorithmId: string, active = true, refreshR
     }
   }
   async function savePermission(enabled: boolean): Promise<boolean> {
-    if (!available || requests.current.has("permission")) return false;
+    if (!adaptive || !available || requests.current.has("permission")) return false;
     const current = new AbortController(); requests.current.set("permission", current); setPermissionBusy(true); setPermissionError(null); version.current += 1;
     try {
       const confirmed = await adaptivePermission(algorithmId, current.signal, enabled);

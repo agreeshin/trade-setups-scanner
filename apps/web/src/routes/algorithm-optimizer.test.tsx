@@ -182,13 +182,15 @@ it("saves directional triangle drafts independently on blur and close without st
   expect(requests.filter(({ method, path }) => method === "POST" || (path.includes("triangles") && !path.startsWith("/v1/optimization-drafts/triangles_")))).toEqual([]);
 }, 15000);
 
-it.each(["long", "short"].flatMap((direction) => [false, true].map((fixed) => ({ direction, fixed }))))(
-  "opens adaptive $direction with fixed=$fixed and saves only continuous settings", async ({ direction, fixed }) => {
+it.each(["long", "short"].flatMap((direction) => [
+  { direction, fixed: false, adaptive: false }, { direction, fixed: false, adaptive: true }, { direction, fixed: true, adaptive: true },
+]))(
+  "opens continuous $direction with fixed=$fixed adaptive=$adaptive and saves only continuous settings", async ({ direction, fixed, adaptive }) => {
     const side = direction === "long" ? "bullish" : "bearish";
     const id = `triangles_${side}`;
     const name = `Треугольники ${direction.toUpperCase()}`;
-    listedAlgorithms = [{ ...triangles, id, name, manualOnly: false, manualSupported: true, actualRefreshSupported: fixed,
-      liveSupport: { fixed, adaptive: true }, studyDirections: [direction === "long" ? "long" : "short"],
+    listedAlgorithms = [{ ...triangles, id, name, manualOnly: false, manualSupported: true, actualRefreshSupported: fixed || !adaptive,
+      ...(!adaptive && { continuousSupported: true }), liveSupport: { fixed, adaptive }, studyDirections: [direction === "long" ? "long" : "short"],
       params: { signalMode: "recognition" }, fields: [{ key: "signalMode", label: "Режим выдачи сигнала", unit: "", type: "enum",
         options: ["recognition", "breakout", "retest"], optimization: { enabledByDefault: true, values: ["recognition", "breakout"] } }] }];
     studies = [{ ...record("completed"), actual: studyActualFixture(17), spec: { ...spec, algorithmId: id, algorithmVersion: "1",
@@ -196,9 +198,18 @@ it.each(["long", "short"].flatMap((direction) => [false, true].map((fixed) => ({
     render(<AlgorithmsPage />);
     const profiles = await screen.findByRole("table", { name: `Адаптивные профили · ${name}` });
     expect(within(profiles).getByText(`${direction.toUpperCase()} · TP 14% / SL 4% · 0.32 R`)).toBeInTheDocument();
-    expect(within(profiles).getByRole("button", { name: "Остановить адаптивный профиль 7" })).toBeEnabled();
+    expect(within(profiles).getByText("Исследование #17 принято")).toBeInTheDocument();
+    if (adaptive) {
+      expect(within(profiles).getByRole("button", { name: "Остановить адаптивный профиль 7" })).toBeEnabled();
+      expect(await screen.findByText("Адаптивный live разрешён · принято профилей: 1.")).toBeInTheDocument();
+    } else {
+      expect(screen.getByText("Адаптивный live недоступен.")).toHaveAttribute("role", "status");
+      expect(screen.queryByText("Разрешить адаптивное live-сканирование")).toBeNull();
+      expect(screen.queryByText("Сохранить разрешение адаптивного live")).toBeNull();
+      expect(within(profiles).queryByRole("button", { name: /адаптивный профиль/ })).toBeNull();
+      expect(within(profiles).queryByText("Управление профилем")).toBeNull();
+    }
     expect(await screen.findByText("Остановлено")).toBeInTheDocument();
-    expect(await screen.findByText("Адаптивный live разрешён · принято профилей: 1.")).toBeInTheDocument();
     expect(screen.queryAllByRole("tab", { name: /с постоянными параметрами/ })).toHaveLength(Number(fixed));
     expect(screen.queryAllByText("Сохранить алгоритм")).toHaveLength(Number(fixed));
     expect(screen.queryAllByLabelText("Внешнее название алгоритма")).toHaveLength(Number(fixed));
@@ -219,7 +230,8 @@ it.each(["long", "short"].flatMap((direction) => [false, true].map((fixed) => ({
     expect(await historyButton("Пересчитать матожидание после исследования 17")).toBeEnabled();
     fireEvent.click(await historyButton("Результат исследования 17"));
     await waitFor(() => expect(requests.some(({ path }) => path.startsWith("/v1/optimization-studies/17/actual"))).toBe(true));
-    expect(requests.some(({ path }) => path === `/v1/optimization-studies/actual/continuous?algorithmId=${id}`)).toBe(fixed);
+    expect(requests.some(({ path }) => path === `/v1/optimization-studies/actual/continuous?algorithmId=${id}`)).toBe(fixed || !adaptive);
+    expect(requests.some(({ path }) => path === `/v1/adaptive-live/${id}/permission`)).toBe(adaptive);
     expect(requests.filter(({ method }) => method !== "GET")).toHaveLength(1);
   }, 15000);
 
@@ -433,7 +445,7 @@ beforeEach(() => {
     const json = (value: unknown, status = 200) => Promise.resolve(new Response(JSON.stringify(value), { status }));
     if (path === "/v1/algorithms?scope=manual") return json({ algorithms: listedAlgorithms });
     const card = listedAlgorithms[0];
-    if (card?.liveSupport?.adaptive && listedAlgorithms.length === 1) {
+    if ((card?.liveSupport?.adaptive || card?.continuousSupported) && listedAlgorithms.length === 1) {
       const algorithmId = card.id;
       const process = { algorithmId, status: "stopped", config: null, configRevision: 0, activeStudyId: null, phase: null, error: null, slots: [] };
       if (path === `/v1/continuous-studies?algorithmId=${algorithmId}`) return json({ processes: [process] });

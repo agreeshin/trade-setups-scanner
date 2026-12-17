@@ -89,12 +89,8 @@ pub fn actual_algorithms() -> impl Iterator<Item = AlgorithmIdentity> {
     ALGORITHMS.iter().map(|entry| entry.identity).chain(DIRECTIONAL_ALGORITHMS)
 }
 
-fn automatic_actual_supported_with(id: &str, directional_adaptive: bool) -> bool {
-    numeric_parameters(id).is_some() || directional_adaptive && DIRECTIONAL_ALGORITHMS.iter().any(|entry| entry.algorithm_id == id)
-}
-
 pub fn automatic_actual_supported(id: &str) -> bool {
-    automatic_actual_supported_with(id, directional_adaptive_enabled())
+    numeric_parameters(id).is_some() || algorithm_direction(id).is_some()
 }
 
 /// Current registry metadata only; persisted versions still require exact lookup.
@@ -413,19 +409,19 @@ mod tests {
     }
 
     #[test]
-    fn automatic_actual_registry_is_complete_and_directional_is_fail_closed() {
+    fn automatic_actual_registry_is_independent_of_live() {
         assert_eq!(actual_algorithms().count(),5);
         for id in [SPIKE_IDENTITY.algorithm_id,SPIKE_DROP_IDENTITY.algorithm_id] {
-            assert!(automatic_actual_supported_with(id,false));
+            assert!(automatic_actual_supported(id));
         }
-        assert!(!automatic_actual_supported_with(RESISTANCE_SHORT_IDENTITY.algorithm_id,true));
+        assert!(!automatic_actual_supported(RESISTANCE_SHORT_IDENTITY.algorithm_id));
         for id in [DirectionalTrianglesParams::<true>::IDENTITY.algorithm_id,
             DirectionalTrianglesParams::<false>::IDENTITY.algorithm_id] {
             assert!(actual_algorithms().any(|entry| entry.algorithm_id == id));
-            assert!(!automatic_actual_supported_with(id,false));
-            assert!(automatic_actual_supported_with(id,true));
+            assert!(automatic_actual_supported(id));
         }
-        assert!(!automatic_actual_supported_with("unknown",true));
+        assert!(!automatic_actual_supported(TRIANGLES_IDENTITY.algorithm_id));
+        assert!(!automatic_actual_supported("unknown"));
     }
 
     #[test]

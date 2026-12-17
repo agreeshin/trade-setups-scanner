@@ -209,6 +209,7 @@ export function AdaptiveLive({ controller }: { controller: AdaptiveProfilesContr
 
 export function AdaptiveProfiles({ algorithm, controller }: { algorithm: Algorithm; controller: AdaptiveProfilesController }) {
   const profiles = controller.page?.profiles ?? [];
+  const adaptive = algorithm.liveSupport?.adaptive ?? true;
   return <div className="grid min-w-0 gap-3">
     <div className="flex items-center justify-center gap-2 text-center"><h5 className="font-semibold">Адаптивные профили</h5><InfoNote label="О настроенных адаптивных профилях">Исследование принято — это готовность рекомендаций, а не live. Кандидат инициализируется независимо, без повторной проверки исторического результата. Сохранённое исследование относится к последнему полностью завершённому поколению после replay, аналитики и gate. Дата ниже — изменение состояния профиля, не дата исследования. Stop исследования и удаление порога из очереди сохраняют самостоятельный профиль.</InfoNote></div>
     {controller.loading && <Spinner label="Проверка самостоятельных профилей" />}
@@ -217,7 +218,7 @@ export function AdaptiveProfiles({ algorithm, controller }: { algorithm: Algorit
     <div><IconButton label="Обновить статус адаптивных профилей" icon={RefreshCw} onClick={controller.refresh} /></div>
     {controller.page && <>
       <div className="overflow-x-auto"><Table aria-label={`Адаптивные профили · ${algorithmDisplayName(algorithm)}`}>
-        <TableHeader><TableRow>{["Минимум сетапов в день", "Принятый результат", "Принятое поколение / live", "Кандидат / инициализация live", "Среднее матрицы", "Рекомендация", "Изменение состояния профиля", "Управление профилем"].map((title) => <TableHead key={title}>{title}</TableHead>)}</TableRow></TableHeader>
+        <TableHeader><TableRow>{["Минимум сетапов в день", "Принятый результат", "Принятое поколение / live", "Кандидат / инициализация live", "Среднее матрицы", "Рекомендация", "Изменение состояния профиля"].map((title) => <TableHead key={title}>{title}</TableHead>)}{adaptive && <TableHead>Управление профилем</TableHead>}</TableRow></TableHeader>
         <TableBody>{profiles.map((profile) => <TableRow key={profile.id}>
           <TableCell>{profile.minSetupsPerDay === 0 ? "0 · без частотного допуска" : profile.minSetupsPerDay}{!profile.inResearchQueue && <p className="text-xs text-muted-foreground">Вне исследовательской очереди</p>}</TableCell>
           <TableCell><SlotResearch slot={{ ...profile, finalizedGenerationId: profile.acceptedGenerationId, runningStudyId: null }} /></TableCell>
@@ -226,7 +227,7 @@ export function AdaptiveProfiles({ algorithm, controller }: { algorithm: Algorit
           <TableCell><SlotMatrixMean slot={profile} /></TableCell>
           <TableCell>{profile.activeGenerationId !== null && profile.selectedCell ? <>{`${profile.direction?.toUpperCase() ?? ""} · TP ${profile.selectedCell.tpPct}% / SL ${profile.selectedCell.slPct}% · ${profile.selectedCell.rawR.toFixed(2)} R`}{profile.selectedCell.forecastR !== undefined && <p className="text-xs">Выбор по прогнозу: {profile.selectedCell.forecastR.toFixed(2)} R · score матрицы {profile.selectedCell.forecastMatrixR?.toFixed(2) ?? "—"} R</p>}</> : "Нет пригодного результата"}</TableCell>
           <TableCell>{profile.updatedAt ? formatIsoDateTime(profile.updatedAt) : "—"}</TableCell>
-          <TableCell><ProfileControl profile={profile} controller={controller} /></TableCell>
+          {adaptive && <TableCell><ProfileControl profile={profile} controller={controller} /></TableCell>}
         </TableRow>)}</TableBody>
       </Table></div>
       {profiles.length === 0 && <p className="text-sm text-muted-foreground">Принятых адаптивных профилей пока нет. Настройка исследования сама по себе профиль не создаёт.</p>}
