@@ -5,6 +5,8 @@ use super::capacity::HISTORY_PAGE_MAX;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+const MAX_EXTRA_ACTUAL_READS: usize = 3;
+
 #[derive(Default)]
 struct Usage {
     #[cfg(test)]
@@ -41,6 +43,7 @@ impl HistoryPage {
 
 /// Share one instance across compute lanes. Waiters belong to the calling futures.
 pub struct ComputeBudget {
+    actual_reads: tokio::sync::Semaphore,
     admission: tokio::sync::Mutex<()>,
     fresh_pressure: setups_mdclient::FreshPressure,
     cpu_reserve: usize,
@@ -90,6 +93,7 @@ impl ComputeBudget {
 
     pub fn new(cpu_reserve: usize, memory_reserve: u64, memory_ceiling: u64) -> Arc<Self> {
         Arc::new(Self {
+            actual_reads: tokio::sync::Semaphore::new(MAX_EXTRA_ACTUAL_READS),
             admission: tokio::sync::Mutex::new(()),
             fresh_pressure: Default::default(),
             cpu_reserve,
@@ -102,6 +106,32 @@ impl ComputeBudget {
 
     pub fn fresh_pressure(&self) -> &setups_mdclient::FreshPressure {
         &self.fresh_pressure
+    }
+
+    // Only speculative inputs use this allowance. Keep room for the serial
+    // input and its replay, and never wait for CPU while reserving extra I/O.
+    pub(crate) fn try_actual_read(self: &Arc<Self>, bytes: u64) -> Option<impl Send + '_> {
+        self.actual_read_with(bytes, HostCapacity::detect, self.fresh_pressure.overloaded())
+    }
+
+    fn actual_read_with(
+        self: &Arc<Self>, bytes: u64, sample: impl FnOnce() -> HostCapacity, pressure: Option<bool>,
+    ) -> Option<(tokio::sync::SemaphorePermit<'_>, ComputeLease)> {
+        if pressure != Some(false) { return None; }
+        let permit = self.actual_reads.try_acquire().ok()?;
+        let _turn = self.admission.try_lock().ok()?;
+        let mut usage = self.usage.lock().expect("compute budget poisoned");
+        let host = sample();
+        let readers = MAX_EXTRA_ACTUAL_READS - self.actual_reads.available_permits();
+        if readers >= host.cpu_threads.saturating_sub(self.cpu_reserve)
+            || host.available_bytes?.saturating_sub(self.memory_reserve).saturating_sub(usage.pending)
+                .min(self.memory_ceiling.saturating_sub(usage.bytes)) < bytes.checked_mul(3)?
+        {
+            return None;
+        }
+        usage.bytes += bytes;
+        usage.pending += bytes;
+        Some((permit, ComputeLease { owner: self.clone(), threads: 0, bytes, pending: bytes }))
     }
 
     // Called only by blocking search workers. Keep FIFO position across control polls.
@@ -943,6 +973,29 @@ mod tests {
         HostCapacity {
             cpu_threads: 8,
             available_bytes: Some(free),
+        }
+    }
+
+    #[test]
+    fn actual_reads_share_memory_without_taking_cpu_and_release_on_cancel() {
+        let pool = ComputeBudget::new(1, 0, 512);
+        let read = |pressure| pool.actual_read_with(100, || capacity(512), pressure);
+        assert!(read(None).is_none());
+        assert!(read(Some(true)).is_none());
+        assert!(pool.actual_read_with(100, || capacity(299), Some(false)).is_none());
+        for _ in 0..10 {
+            let leases = (0..3).map(|_| read(Some(false)).unwrap()).collect::<Vec<_>>();
+            assert!(read(Some(false)).is_none());
+            let compute = pool.acquire_with(7, 212, 0, |_| capacity(512)).unwrap();
+            assert_eq!(compute.threads(), 7);
+            drop(compute);
+            let pending = async move {
+                std::future::pending::<()>().await;
+                drop(leases);
+            };
+            drop(pending);
+            pool.assert_compute_released();
+            assert_eq!(pool.actual_reads.available_permits(), MAX_EXTRA_ACTUAL_READS);
         }
     }
 

@@ -1060,7 +1060,9 @@ async fn compute(
         (Some(params), minutes)
     };
     let (warmup, read_from) = source.read_bounds(warmup_minutes)?;
-    let client = MarketDataClient::new(&state.market_url, &state.market_key);
+    let budget = crate::resources::ComputeBudget::process();
+    let client = MarketDataClient::new(&state.market_url, &state.market_key)
+        .with_fresh_pressure(budget.fresh_pressure().clone());
     let catalog = observe_stage(job, 0, "catalog", market_request(|| client.instruments(), None))
         .await
         .0?;
@@ -1075,18 +1077,9 @@ async fn compute(
     let mut present_minutes = 0u64;
     let mut manifest_bytes = 0usize;
     let mut total_timings = InstrumentTimings::default();
+    let mut group = Vec::new().into_iter();
+    let mut width = 1usize;
     for (index, instrument) in source.instruments.iter().enumerate() {
-        let matches: Vec<_> = catalog
-            .iter()
-            .filter(|c| {
-                c.exchange == instrument.exchange
-                    && c.category == instrument.category
-                    && c.symbol == instrument.symbol
-            })
-            .collect();
-        if matches.len() != 1 {
-            return Err("study_actual_instrument_unavailable");
-        }
         let context_open = source.selection_from_open_unix;
         let progress = json!({"instrumentsTotal":source.instruments.len(),"instrumentsDone":index,"rawDetectedCount":raw_total,"clusterExcludedCount":excluded_total,"evaluatedSetups":aggregate.total});
         let (progress_result, progress_ms) = observe_stage(
@@ -1099,15 +1092,37 @@ async fn compute(
         if !progress_result.map_err(|_| "study_actual_storage_unavailable")? {
             return Err("study_actual_fence_lost");
         }
-        let (input, fingerprint, read_timings) = if first_open >= job.cutoff {
-            (
-                Vec::new(),
-                format!("{:x}", Sha256::digest([])),
-                InstrumentTimings::default(),
-            )
-        } else {
-            candles(job, index, &client, matches[0].id, read_from, job.cutoff).await?
-        };
+        if group.len() == 0 {
+            let mut reads = Vec::new();
+            for (offset, item) in source.instruments[index..].iter().take(width).enumerate() {
+                let reservation = if offset == 0 { None } else {
+                    let Some(extra) = budget.try_actual_read(2 * MAX_INPUT_BYTES as u64) else { break };
+                    Some(extra)
+                };
+                let mut matches = catalog.iter().filter(|c| c.exchange == item.exchange
+                    && c.category == item.category && c.symbol == item.symbol);
+                let id = matches.next().ok_or("study_actual_instrument_unavailable")?.id;
+                if matches.next().is_some() { return Err("study_actual_instrument_unavailable"); }
+                let client = &client;
+                reads.push(async move {
+                    let page = if first_open >= job.cutoff {
+                        (Vec::new(), format!("{:x}", Sha256::digest([])), InstrumentTimings::default())
+                    } else {
+                        candles(job, index + offset, client, id, read_from, job.cutoff).await?
+                    };
+                    Ok::<_, &'static str>((id, page, reservation))
+                });
+            }
+            // Ordered, scoped futures: no detached requests on error or timeout.
+            let inputs = futures::future::try_join_all(reads).await?;
+            width = if inputs.iter().any(|(_, (_, _, t), _)| t.retries > 0 || t.max_page_ms >= 500) {
+                1
+            } else { inputs.len() + 1 };
+            group = inputs.into_iter();
+        }
+        let (instrument_id, (input, fingerprint, read_timings), reservation) =
+            group.next().expect("each group starts with the current instrument");
+        drop(reservation); // This input now occupies the serial lane.
         // Input is already resident. Reserve the replay copy, OHLC and output scratch.
         let scratch = MAX_INPUT_BYTES + input.len() * std::mem::size_of::<OhlcCandle>()
             + 2 * MAX_INSTRUMENT_OUTPUT;
@@ -1259,7 +1274,7 @@ async fn compute(
             timings.evaluate_ms,
             timings.append_ms,
         );
-        let item = json!({"exchange":instrument.exchange,"category":instrument.category,"symbol":instrument.symbol,"instrumentId":matches[0].id,"readFromUnix":read_from,"observedThroughUnix":job.cutoff,"capturedAt":chrono::Utc::now(),"inputSha256":fingerprint,"candles":input.len(),"quality":quality,"rawDetectedCount":raw_count,"clusterExcludedCount":excluded,"artifactSetupCount":rows.len()});
+        let item = json!({"exchange":instrument.exchange,"category":instrument.category,"symbol":instrument.symbol,"instrumentId":instrument_id,"readFromUnix":read_from,"observedThroughUnix":job.cutoff,"capturedAt":chrono::Utc::now(),"inputSha256":fingerprint,"candles":input.len(),"quality":quality,"rawDetectedCount":raw_count,"clusterExcludedCount":excluded,"artifactSetupCount":rows.len()});
         manifest_bytes = manifest_bytes.saturating_add(
             serde_json::to_vec(&item)
                 .map_err(|_| "study_actual_manifest_invalid")?
