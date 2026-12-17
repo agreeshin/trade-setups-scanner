@@ -239,6 +239,7 @@ async fn check_directional_prefix<const B: bool>(pool: &PgPool, candidate: &live
     let id = instrument.id;
     let tied = p.params["signalMode"]=="retest";
     let multi = p.spec["instruments"].as_array().unwrap().len()>1;
+    let through = page_end + if multi && batch {2000*60} else {0};
     // Mirrored five-pivot fixture from the detector tests, with confirmation at the anchor.
     let rows = [(72,68,70),(102,98,100),(120,98,100),(102,98,100),
         (102,80,100),(102,98,100),(120,98,100),(102,98,100),(102,88,100),(102,98,100),
@@ -265,7 +266,7 @@ async fn check_directional_prefix<const B: bool>(pool: &PgPool, candidate: &live
     let app = Router::new().route("/v1/candles",get(move |Query(q):Query<std::collections::HashMap<String,i64>>| {
         let late = multi && q["instrumentId"]==id+100;
         if late {
-            assert!(matches!((q["fromUnix"]-shift,q["toUnix"]-shift),(3600,4560)|(4560,4620)));
+            assert!(q["fromUnix"]>=anchor && q["toUnix"]<=through+60 && q["limit"]<=1000);
         } else if q["fromUnix"] == advanced_at && q["toUnix"] == page_end && *publishing.borrow() {
             // A new candle at the exclusive page end does not invalidate the signal page.
             assert_eq!(inserts.send_replace(2),1);
@@ -283,7 +284,11 @@ async fn check_directional_prefix<const B: bool>(pool: &PgPool, candidate: &live
         let id = if late {id+100} else {id};
         assert_eq!(q["instrumentId"],id);
         let range = match (q["fromUnix"]-shift,q["toUnix"]-shift,q["limit"]) {
-            (3600,4560,16) if late => 12..28,
+            (from,to,n) if late => {
+                assert_eq!(to-from,n*60);
+                let start = ((from-2880)/60) as usize;
+                start..start+n as usize
+            },
             (3600,3660,1) if tied => 0..1,
             (2880,3600,12) | (3840,4560,12) => 0..12,
             (3840,6480,44) if batch => 0..44,
@@ -309,18 +314,18 @@ async fn check_directional_prefix<const B: bool>(pool: &PgPool, candidate: &live
             assert_eq!(guard["instrumentId"],id);
             let token = json!({"epoch":"fixture","revision":rev.to_string()});
             if !guard["previous"].is_null() {
-                let expected = if guard["toUnix"] == page_end+60 { previous.max(2) } else { previous };
+                let expected = if guard["toUnix"] == through+60 { previous.max(2) } else { previous };
                 assert_eq!(guard["previous"],json!({"epoch":"fixture","revision":expected.to_string()}));
                 assert_eq!(guard["fromUnix"],if tied {tie_start} else {shift+2880});
             }
             // Same half-open overlap rule as market-data readGuards: two appends, then a prefix repair.
             let overlap = guard["previous"]["revision"].as_str().is_some_and(|s| {
                 let previous = s.parse::<u8>().unwrap();
-                [(2,page_end),(3,page_end+60),(4,signal_open)].into_iter().any(|(r,at)|
+                [(2,through),(3,through+60),(4,signal_open)].into_iter().any(|(r,at)|
                     previous < r && r <= rev && at < guard["toUnix"].as_i64().unwrap() && at+60 > guard["fromUnix"].as_i64().unwrap())
             });
-            let reject = overlap || (changed && guard["toUnix"]==anchor) || (tail_changed && guard["toUnix"]==if multi {page_end} else {advanced_at});
-            let latest = match rev { 1 if !multi && (batch || gap==Some(16)) => page_end+1860, 1 => page_end-60, 2 => page_end, _ => page_end+60 };
+            let reject = overlap || (changed && guard["toUnix"]==anchor) || (tail_changed && guard["toUnix"]==if multi {through} else {advanced_at});
+            let latest = match rev { 1 if !multi && (batch || gap==Some(16)) => page_end+1860, 1 => through-60, 2 => through, _ => through+60 };
             Json(json!({"checkedAt":"fixture","instruments":[{"instrumentId":id,"status":"known",
                 "earliestStoredOpenTimeUnix":if tied {tie_start} else {shift+2880},"latestStoredOpenTimeUnix":if tied {anchor} else {latest},"candles":[],
                 "missingRanges":[{"fromUnix":body["fromUnix"],"toUnix":body["toUnix"]}],
@@ -377,7 +382,7 @@ async fn check_directional_prefix<const B: bool>(pool: &PgPool, candidate: &live
                 assert_eq!(VerifiedHistory::snapshot(target.id,&token).unwrap(),source.snapshot);
                 let body = live::triangle_body(detector.encode_checkpoint(&source).unwrap(),gap,profile.generation_id,last);
                 assert!(live::save_pending_triangle(pool,holder,target.id,&source,&body).await.unwrap());
-                live::ActiveTriangleCheckpoint { gap_minutes:gap,generation_id:profile.generation_id,control_revision:holder.config_revision,
+                live::ActiveTriangleCheckpoint { catch_up_through:None,gap_minutes:gap,generation_id:profile.generation_id,control_revision:holder.config_revision,
                     watermark:anchor,algorithm_id:p.algorithm_id.clone(),instrument_id:target.id,source,cursor:anchor,emit_from:anchor+60,
                     winner:profile.params.clone(),body }
             };
@@ -417,31 +422,43 @@ async fn check_directional_prefix<const B: bool>(pool: &PgPool, candidate: &live
                 assert_eq!(restored.next_open_at(),head.cursor);
                 assert_eq!(&live::triangle_body(restored.encode_checkpoint(&head.source).unwrap(),gap,head.generation_id,seen),expected);
             }
-            let waiting = &saved[1];
-            assert!(VerifiedHistory::restore_active_triangle::<B>(&market,&second,waiting).await.is_err());
-            tail_fault.send(true).unwrap();
-            assert!(VerifiedHistory::catch_up_triangle::<B>(&market,&second,waiting,page_end).await.unwrap_err()
-                .to_string().contains("triangle history changed or unproven"));
-            tail_fault.send(false).unwrap();
-            let (end,body,proof,raw) = VerifiedHistory::catch_up_triangle::<B>(&market,&second,waiting,page_end).await.unwrap();
-            let mut reference = TriangleDetector::new_directional::<B>(serde_json::from_value(waiting.winner.clone()).unwrap(),proof.canonical_start).unwrap();
+            let [peer,mut waiting] = saved;
+            let mut reference = TriangleDetector::new_directional::<B>(serde_json::from_value(waiting.winner.clone()).unwrap(),waiting.source.canonical_start).unwrap();
             let mut last = None;
-            for i in 0..28 {
-                let row = if i<12 {rows[1]} else {rows[i%16]};
-                for signal in reference.step(proof.canonical_start+i as i64*60,Some(row)).unwrap() {
-                    last=Some(signal.close_time_unix);
+            let mut i = 0;
+            for count in if batch { &[1000,1000,16][..] } else { &[16][..] } {
+                assert!(VerifiedHistory::restore_active_triangle::<B>(&market,&second,&waiting).await.is_err());
+                if waiting.catch_up_through.is_some() {
+                    assert!(VerifiedHistory::catch_up_triangle::<B>(&market,&second,&waiting,through-60).await.unwrap_err()
+                        .to_string().contains("invalid triangle catch-up frontier"));
                 }
+                if *count==16 {
+                    tail_fault.send(true).unwrap();
+                    assert!(VerifiedHistory::catch_up_triangle::<B>(&market,&second,&waiting,through).await.unwrap_err()
+                        .to_string().contains("triangle history changed or unproven"));
+                    tail_fault.send(false).unwrap();
+                }
+                let (end,body,proof,raw) = VerifiedHistory::catch_up_triangle::<B>(&market,&second,&waiting,through).await.unwrap();
+                assert_eq!(end,waiting.cursor+count*60);
+                while reference.next_open_at()<end {
+                    let row = if i<12 {rows[1]} else {rows[i%16]};
+                    for signal in reference.step(reference.next_open_at(),Some(row)).unwrap() {
+                        last=Some(signal.close_time_unix);
+                    }
+                    i+=1;
+                }
+                assert_eq!(raw,last.filter(|&t| t>waiting.cursor));
+                assert_eq!(body,live::triangle_body(reference.encode_checkpoint(&proof).unwrap(),gap,waiting.generation_id,last));
+                waiting = live::join_triangle_fixture(pool,database,&pending.profile,&peer,&waiting,through,end,&proof,&body,raw).await.unwrap();
             }
-            assert_eq!(last,Some(signal_open+60));
-            assert_eq!(raw,last);
-            assert_eq!(body,live::triangle_body(reference.encode_checkpoint(&proof).unwrap(),gap,waiting.generation_id,last));
-            let joined = live::join_triangle_fixture(pool,database,&pending.profile,&saved[0],waiting,page_end,end,&proof,&body,raw).await.unwrap();
+            assert_eq!(last,Some(through-120));
+            let joined = waiting;
             let restored = VerifiedHistory::restore_active_triangle::<B>(&market,&second,&joined).await.unwrap();
-            assert_eq!(restored.encode_checkpoint(&proof).unwrap(),reference.encode_checkpoint(&proof).unwrap());
+            assert_eq!(restored.encode_checkpoint(&joined.source).unwrap(),reference.encode_checkpoint(&joined.source).unwrap());
             revision.send(2).unwrap();
-            let (next,bytes,source) = VerifiedHistory::prepare_active_page::<B>(&market,&second,&joined,page_end+60).await.unwrap();
-            assert!(reference.step(page_end,Some(rows[12])).unwrap().is_empty());
-            assert_eq!(bytes,live::triangle_body(reference.encode_checkpoint(&source).unwrap(),gap,waiting.generation_id,last));
+            let (next,bytes,source) = VerifiedHistory::prepare_active_page::<B>(&market,&second,&joined,through+60).await.unwrap();
+            assert!(reference.step(through,Some(rows[12])).unwrap().is_empty());
+            assert_eq!(bytes,live::triangle_body(reference.encode_checkpoint(&source).unwrap(),gap,joined.generation_id,last));
             let advanced = live::advance_joined_triangle_fixture(pool,database,&pending.profile,&joined,next,&source,&bytes).await.unwrap();
             let restored = VerifiedHistory::restore_active_triangle::<B>(&market,&second,&advanced).await.unwrap();
             assert_eq!(restored.encode_checkpoint(&source).unwrap(),reference.encode_checkpoint(&source).unwrap());
@@ -748,7 +765,7 @@ async fn check_directional_prefix<const B: bool>(pool: &PgPool, candidate: &live
                 let holder = live::claim_directional_fixture(pool,&pending,"replacement-retry",page_end).await.unwrap().unwrap();
                 let (origin,at,body) = live::read_pending_triangle(pool,&holder,id).await.unwrap().unwrap();
                 assert_eq!((&origin,at,&body),(&proof,page_end,&bytes));
-                let head = live::ActiveTriangleCheckpoint { gap_minutes:gap,generation_id:generation,control_revision:holder.config_revision,
+                let head = live::ActiveTriangleCheckpoint { catch_up_through:None,gap_minutes:gap,generation_id:generation,control_revision:holder.config_revision,
                     watermark:at,algorithm_id:p.algorithm_id.clone(),instrument_id:id,source:origin,cursor:at,emit_from:at+60,
                     winner:pending.profile.params.clone(),body };
                 (pending,stale,holder,head,warming)
@@ -897,6 +914,7 @@ async fn directional_claim_shared_lane_pg() {
         }
     }
     directional_case(true,Some(false),false,Mean,Some(16),false,None,true).await;
+    directional_case(true,Some(false),false,Mean,Some(16),true,None,true).await;
     for gap in [13,14,16] { directional_lane(true,Some(false),false,Mean,Some(gap),false).await; }
     for gap in [None,Some(14),Some(16)] { directional_lane(true,Some(false),false,Mean,gap,true).await; }
     for frames in [["5m","1m"],["1m","5m"]] {
@@ -989,7 +1007,7 @@ async fn directional_case(fresh: bool, rollback_first: Option<bool>, revise_sign
         let shift = if fresh {
             sqlx::query_scalar::<_,i64>("select floor(extract(epoch from clock_timestamp())/120)::bigint*120-4560")
                 .fetch_one(&pool).await.unwrap()
-        } else { 0 } - if !multi && (batch || gap==Some(16)) { 1920 } else { 0 };
+        } else { 0 } - if multi && batch {2000*60} else if !multi && (batch || gap==Some(16)) { 1920 } else { 0 };
         let anchor = if frames.is_some() {
             sqlx::query_scalar::<_,i64>("select floor(extract(epoch from clock_timestamp())/300)::bigint*300-60")
                 .fetch_one(&pool).await.unwrap()

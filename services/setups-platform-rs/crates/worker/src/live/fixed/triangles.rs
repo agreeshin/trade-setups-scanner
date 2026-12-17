@@ -337,6 +337,7 @@ impl VerifiedHistory<'_> {
             || source.source != "closed" || source.timeframe != Timeframe::MINUTE
             || source.canonical_start < 0 || source.canonical_start >= active.cursor
             || active.watermark<0 || floor<active.watermark || floor%MINUTE_SECONDS!=0
+            || active.catch_up_through.is_some_and(|target| !muted || target<=active.cursor || floor!=active.watermark)
             || (active.cursor<floor && !(muted && floor==active.watermark)) {
             return Err(super::detector(Error::IncompatibleCheckpoint));
         }
@@ -386,11 +387,17 @@ impl VerifiedHistory<'_> {
     pub(crate) async fn catch_up_triangle<const B: bool>(market: &MarketDataClient,
         instrument: &CatalogInstrument, anchor: &setups_db::continuous::live::ActiveTriangleCheckpoint,
         frontier: i64) -> Result<(i64,Vec<u8>,Identity,Option<i64>),WorkerError> {
+        let waiting = anchor.cursor<anchor.watermark || anchor.catch_up_through.is_some();
+        if waiting && (frontier<anchor.watermark || frontier%MINUTE_SECONDS!=0
+            || anchor.catch_up_through.is_some_and(|target| frontier<target)) {
+            return Err(super::invalid("invalid triangle catch-up frontier"));
+        }
+        let end = if waiting { frontier.min(anchor.cursor.saturating_add(super::PAGE_BARS as i64*MINUTE_SECONDS)) } else { frontier };
         let (_,previous) = setups_db::continuous::live::triangle_parts(&anchor.body,anchor.gap_minutes,
             anchor.generation_id,anchor.source.canonical_start,anchor.cursor)?;
         let mut cluster = anchor.gap_minutes.map(|gap| setups_analytics::CausalCluster::new(gap*60,previous))
             .transpose().map_err(|e| super::invalid(e.to_string()))?;
-        let (at,body,source) = Self::scan_active_page::<B>(market,instrument,anchor,frontier,true,|setup| {
+        let (at,body,source) = Self::scan_active_page::<B>(market,instrument,anchor,end,true,|setup| {
             if let Some(state) = &mut cluster {
                 setups_db::continuous::live::observe_triangle_close(state,setup.close_time_unix)?;
             }

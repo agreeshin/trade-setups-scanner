@@ -1254,6 +1254,8 @@ async fn stage_triangle(tx: &mut Transaction<'_,Postgres>, fence: &WarmupLease, 
 
 #[derive(Debug, PartialEq)]
 pub struct ActiveTriangleCheckpoint {
+    /// Only present between committed, muted catch-up pages.
+    pub catch_up_through: Option<i64>,
     pub gap_minutes: Option<i64>,
     pub generation_id: i64,
     pub control_revision: i64,
@@ -1312,6 +1314,20 @@ async fn read_triangle_position(tx: &mut Transaction<'_,Postgres>, profile: &Act
     let ready = entry.status=="ready";
     let emit_from = entry.publication_floor_close_unix.checked_add(60)
         .ok_or_else(|| DbError::Json("invalid triangle publication floor".into()))?;
+    let state: Value = row.try_get("state")?;
+    let catch_up_through = state["catchUpThrough"].as_i64();
+    let mut expected = json!({"generationId":profile.generation_id,"instrumentId":instrument,
+        "source":source,"nextOpenUnix":cursor,"emitFromCloseUnix":emit_from});
+    if !ready && entry.reason.as_deref()!=Some("catch_up_pending") {
+        return Err(DbError::Json("invalid waiting triangle position".into()));
+    }
+    if let Some(target) = catch_up_through {
+        if ready || target<=cursor || target<watermark
+            || target%60!=0 || target.checked_add(60).is_none() {
+            return Err(DbError::Json("invalid triangle catch-up target".into()));
+        }
+        expected["catchUpThrough"] = json!(target);
+    }
     if init.version != 1 || init.detector_from_open_unix != 0 || init.anchor_close_unix > watermark
         || init.anchor_close_unix < 0 || init.anchor_close_unix % 60 != 0 || watermark % 60 != 0
         || init.anchor_close_unix.checked_add(60) != Some(init.emit_from_close_unix)
@@ -1320,17 +1336,16 @@ async fn read_triangle_position(tx: &mut Transaction<'_,Postgres>, profile: &Act
         || profile.spec["algorithmId"] != profile.algorithm_id || profile.spec["direction"] != profile.direction
         || !matches!((profile.algorithm_id.as_str(),profile.direction.as_str()),("triangles_bullish","long") | ("triangles_bearish","short"))
         || profile.spec["algorithmVersion"] != "1" || !scope.contains(&key) || seen.len()!=scope.len()
-        || ready!=(cursor>=entry.publication_floor_close_unix) || cursor<init.anchor_close_unix
+        || ready!=(catch_up_through.is_none() && cursor>=entry.publication_floor_close_unix) || cursor<init.anchor_close_unix
         || key != format!("{}/{}",source.venue,source.instrument.replacen(':',"/",1))
-        || row.try_get::<Value,_>("state")? != json!({"generationId":profile.generation_id,"instrumentId":instrument,
-            "source":source,"nextOpenUnix":cursor,"emitFromCloseUnix":emit_from}) {
+        || state!=expected {
         return Err(DbError::Json("inconsistent active triangle checkpoint".into()));
     }
     let gap_minutes = triangle_gap(&profile.analytics)?;
     if !ready && !include_waiting { return Ok(None); }
     let body: Vec<u8> = row.try_get("body")?;
     triangle_parts(&body,gap_minutes,profile.generation_id,source.canonical_start,cursor)?;
-    Ok(Some(ActiveTriangleCheckpoint { gap_minutes,algorithm_id:row.try_get("algorithm_id")?, instrument_id:row.try_get("instrument_id")?,
+    Ok(Some(ActiveTriangleCheckpoint { catch_up_through,gap_minutes,algorithm_id:row.try_get("algorithm_id")?, instrument_id:row.try_get("instrument_id")?,
         generation_id:profile.generation_id,control_revision:profile.config_revision,watermark,
         source,cursor,emit_from,winner,body }))
 }
@@ -1360,9 +1375,13 @@ async fn move_triangle_in(tx: &mut Transaction<'_,Postgres>, profile: &ActiveAda
     old: &ActiveTriangleCheckpoint, confirmed: &setups_indicators::Identity, next: i64, bytes: &[u8], raw: Option<i64>,
     join_through: Option<i64>) -> Result<bool,DbError> {
     let joining = join_through.is_some();
-    if joining && (join_through!=Some(next) || old.cursor>=old.watermark || next<old.watermark
-        || next.checked_add(60).is_none() || raw.is_some_and(|at| old.gap_minutes.is_none() || at<=old.cursor || at>next)) {
-        return Ok(false);
+    if let Some(target) = join_through {
+        if target<old.watermark || target%60!=0 || target.checked_add(60).is_none()
+            || old.catch_up_through.map_or(old.cursor>=old.watermark,|saved| target<saved)
+            || next!=target.min(old.cursor.saturating_add(1000*60))
+            || raw.is_some_and(|at| old.gap_minutes.is_none() || at<=old.cursor || at>next) {
+            return Ok(false);
+        }
     }
     let gap = triangle_gap(&profile.analytics)?;
     let parts = |body,at| triangle_parts(body,gap,old.generation_id,old.source.canonical_start,at);
@@ -1392,7 +1411,8 @@ async fn move_triangle_in(tx: &mut Transaction<'_,Postgres>, profile: &ActiveAda
         .bind(profile.slot_id).bind(old.generation_id).bind(old.instrument_id).bind(&profile.result)
         .fetch_optional(&mut **tx).await?.is_none()
         || read_triangle_position(tx,profile,old.instrument_id,joining).await?.as_ref() != Some(old) { return Ok(false); }
-    let emit_from = if joining {
+    let pending = join_through.filter(|&target| next<target);
+    let emit_from = if join_through==Some(next) {
         let key = format!("{}/{}",old.source.venue,old.source.instrument.replacen(':',"/",1));
         // Full readiness and the exact predecessor were checked under the generation lock.
         let changed = sqlx::query("update continuous_generations g set live_readiness=
@@ -1409,10 +1429,11 @@ async fn move_triangle_in(tx: &mut Transaction<'_,Postgres>, profile: &ActiveAda
     let updated = sqlx::query_scalar::<_,i64>("with moved as (
         update triangle_active_checkpoints set cursor_at=$4,body=$5,source=$9 where slot_id=$1 and generation_id=$2
         and instrument_id=$3 and cursor_at=$6 and body=$7 and source=$8 returning instrument_key
-    ) update adaptive_live_checkpoints c set state=state || jsonb_build_object('nextOpenUnix',$4::bigint,'source',$9::jsonb,'emitFromCloseUnix',$10::bigint),updated_at=now()
+    ) update adaptive_live_checkpoints c set state=(state-'catchUpThrough') || jsonb_build_object('nextOpenUnix',$4::bigint,'source',$9::jsonb,'emitFromCloseUnix',$10::bigint)
+        || jsonb_strip_nulls(jsonb_build_object('catchUpThrough',$11::bigint)),updated_at=now()
         from moved where c.slot_id=$1 and c.generation_id=$2 and c.instrument_key=moved.instrument_key returning c.slot_id")
         .bind(profile.slot_id).bind(old.generation_id).bind(old.instrument_id).bind(next).bind(bytes)
-        .bind(old.cursor).bind(&old.body).bind(json!(old.source)).bind(json!(confirmed)).bind(emit_from).fetch_one(&mut **tx).await?;
+        .bind(old.cursor).bind(&old.body).bind(json!(old.source)).bind(json!(confirmed)).bind(emit_from).bind(pending).fetch_one(&mut **tx).await?;
     Ok(updated == profile.slot_id)
 }
 
@@ -1997,7 +2018,7 @@ pub async fn join_triangle_fixture(pool:&PgPool,database:&str,p:&ActiveAdaptiveS
     use sqlx::Acquire;
     let mut conn = pool.acquire().await?;
     triangle_fixture_pid(&mut conn,database).await?;
-    assert!(at>old.watermark && old.cursor<old.watermark);
+    assert!(at>old.watermark && at<=through);
     let id = old.instrument_id;
     let check = async |tx:&mut Transaction<'_,Postgres>| {
         assert_eq!(read_active_triangle(tx,p,peer.instrument_id).await?.as_ref(),Some(peer));
@@ -2020,7 +2041,10 @@ pub async fn join_triangle_fixture(pool:&PgPool,database:&str,p:&ActiveAdaptiveS
         assert_eq!(read_triangle_position(&mut tx,p,id,true).await?.as_ref(),Some(old));
         assert!(read_active_triangle(&mut tx,p,id).await?.is_none());
         assert!(!move_triangle_in(&mut tx,p,old,source,at,bytes,raw,None).await?);
-        assert!(!move_triangle_in(&mut tx,p,old,source,at,bytes,raw,Some(through+60)).await?);
+        if old.catch_up_through.is_some() {
+            assert!(!move_triangle_in(&mut tx,p,old,source,at,bytes,raw,Some(through-60)).await?);
+        }
+        if at==through { assert!(!move_triangle_in(&mut tx,p,old,source,at,bytes,raw,Some(through+60)).await?); }
         assert!(!move_triangle_in(&mut tx,p,old,source,at,bytes,None,Some(through)).await?);
         let mut stale = read_triangle_position(&mut tx,p,id,true).await?.unwrap();
         stale.control_revision+=1;
@@ -2037,8 +2061,10 @@ pub async fn join_triangle_fixture(pool:&PgPool,database:&str,p:&ActiveAdaptiveS
     }
     let mut tx = conn.begin().await?;
     assert!(!move_triangle_in(&mut tx,p,old,source,at,bytes,raw,Some(through)).await?);
-    let head = read_active_triangle(&mut tx,p,id).await?.unwrap();
-    assert_eq!((head.watermark,head.cursor,head.emit_from),(old.watermark,at,at+60));
+    let head = read_triangle_position(&mut tx,p,id,true).await?.unwrap();
+    assert_eq!(head.catch_up_through,(at<through).then_some(through));
+    assert_eq!(read_active_triangle(&mut tx,p,id).await?.as_ref(),(at==through).then_some(&head));
+    assert_eq!((head.watermark,head.cursor,head.emit_from),(old.watermark,at,if at==through {at+60} else {old.emit_from}));
     assert_eq!((&head.source,head.body.as_slice()),(source,bytes));
     check(&mut tx).await?;
     tx.commit().await?;
