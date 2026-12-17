@@ -1036,7 +1036,11 @@ fn directional_winner() -> Value {
 }
 
 #[cfg(feature = "replay-test-support")]
-async fn supervised_first_page<const B: bool>(pool:&PgPool, warmup:&Warmup) {
+type PendingPage = (setups_indicators::Identity,i64,Vec<u8>);
+
+#[cfg(feature = "replay-test-support")]
+async fn supervised_first_page<const B: bool>(pool:&PgPool, warmup:&Warmup,
+    previous:Option<(&live::WarmupLease,&PendingPage)>) -> PendingPage {
     use axum::{Json, Router, extract::Query, routing::{get,post}};
     use crate::live::VerifiedHistory;
     use setups_detector::triangles::TriangleDetector;
@@ -1048,7 +1052,9 @@ async fn supervised_first_page<const B: bool>(pool:&PgPool, warmup:&Warmup) {
     let id = 42;
     let instrument = CatalogInstrument {id,exchange:"test".into(),category:"linear".into(),symbol:"ABC".into(),status:"active".into()};
     let rows = directional_rows::<B>();
+    let restoring = previous.is_some();
     let app = Router::new().route("/v1/candles",get(move |Query(q):Query<std::collections::HashMap<String,i64>>| async move {
+        assert!(!restoring, "restore must not fetch candles");
         assert_eq!((q["instrumentId"],q["fromUnix"],q["toUnix"],q["limit"]),(id,from,end,12));
         let candles:Vec<_> = rows[..12].iter().enumerate().map(|(i,c)| json!({"instrumentId":id,"source":"fixture",
             "openTimeUnix":from+i as i64*60,"open":c.open.unwrap().to_string(),"high":c.high.to_string(),
@@ -1058,6 +1064,7 @@ async fn supervised_first_page<const B: bool>(pool:&PgPool, warmup:&Warmup) {
         let guard = &body["readGuards"][0];
         let token = json!({"epoch":"fixture","revision":"1"});
         assert_eq!(guard["instrumentId"],id);
+        assert!(!restoring || !guard["previous"].is_null());
         if !guard["previous"].is_null() {
             assert_eq!(guard["previous"],token);
             assert_eq!((&guard["fromUnix"],&guard["toUnix"]),(&json!(from),&json!(end)));
@@ -1069,6 +1076,29 @@ async fn supervised_first_page<const B: bool>(pool:&PgPool, warmup:&Warmup) {
     }));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let market = MarketDataClient::new(format!("http://{}",listener.local_addr().unwrap()),"fixture");
+    if let Some((old,original)) = previous {
+        let lease = permit.confirmed_lease(&warmup.lease).unwrap();
+        assert!(live::read_pending_triangle(pool,old,id).await.unwrap().is_none());
+        let saved = live::read_pending_triangle(pool,&lease,id).await.unwrap().unwrap();
+        assert_eq!(&saved,original);
+        let (source,cursor,body) = &saved;
+        assert_eq!(*cursor,end);
+        let token = tokio::select! {
+            result = VerifiedHistory::verify_fixture(&market,&instrument,source,None,end,end) => result.unwrap(),
+            result = async { axum::serve(listener,app).await } => panic!("loopback stopped: {result:?}"),
+        };
+        assert_eq!(VerifiedHistory::snapshot(id,&token).unwrap(),source.snapshot);
+        let (bytes,last) = live::triangle_parts(body,live::triangle_gap(&p.analytics).unwrap(),p.generation_id,source.canonical_start,end).unwrap();
+        let params = serde_json::from_value::<setups_domain::triangles::DirectionalTrianglesParams<B>>(p.params.clone()).unwrap();
+        let restored = TriangleDetector::from_directional_checkpoint(bytes,source,&params,end).unwrap();
+        assert_eq!((restored.next_open_at(),last),(end,Some(end)));
+        assert_eq!(restored.encode_checkpoint(source).unwrap(),bytes);
+        assert!(!live::save_pending_triangle(pool,old,id,source,body).await.unwrap());
+        permit.check().unwrap();
+        assert!(live::save_pending_triangle(pool,&lease,id,source,body).await.unwrap());
+        assert_eq!(live::read_pending_triangle(pool,&lease,id).await.unwrap().as_ref(),Some(original));
+        return saved;
+    }
     let (at,body,source,last) = tokio::select! {
         result = async {
             permit.confirmed_lease(&warmup.lease).unwrap();
@@ -1094,8 +1124,7 @@ async fn supervised_first_page<const B: bool>(pool:&PgPool, warmup:&Warmup) {
     assert_eq!(recognized[0].close_time_unix,end);
     let expected = live::triangle_body(reference.encode_checkpoint(&source).unwrap(),live::triangle_gap(&p.analytics).unwrap(),p.generation_id,Some(end));
     assert_eq!(saved,(source,end,expected));
-    assert_eq!(sqlx::query_as::<_,(i64,i64)>("select (select count(*) from live_setups),(select count(*) from adaptive_notification_outbox)")
-        .fetch_one(pool).await.unwrap(),(0,0));
+    saved
 }
 
 #[cfg(feature = "replay-test-support")]
@@ -1191,9 +1220,11 @@ async fn directional_mixed_rotor_pg() {
             assert!(runtime.shutdown_warmup(&pool).await.unwrap());
         }
         // Continue from the ordinary rotor's cursor, now explicitly accepting directional grants.
+        let mut previous = BTreeMap::new();
+        for target in [base+3600,base+7200] {
         for (i,next) in [(2,3),(3,4),(4,0),(0,1),(1,2)] {
             let pending = live::pending_adaptive_slots(&pool,owner).await.unwrap();
-            runtime.refresh_warmup_inner(&pool,&pool,pending,None,&[],&[],&[],base+3600,
+            runtime.refresh_warmup_inner(&pool,&pool,pending,None,&[],&[],&[],target,
                 &AtomicBool::new(false),true).await.unwrap();
             assert_eq!(runtime.next_pending,next);
             let warmup = runtime.warmup.as_ref().unwrap();
@@ -1219,7 +1250,7 @@ async fn directional_mixed_rotor_pg() {
             if directional {
                 permit.confirmed_lease(&lease).unwrap();
                 let pending = live::pending_adaptive_slots(&pool,owner).await.unwrap();
-                runtime.refresh_warmup_inner(&pool,&pool,pending,None,&[],&[],&[],base+3660,
+                runtime.refresh_warmup_inner(&pool,&pool,pending,None,&[],&[],&[],target+60,
                     &AtomicBool::new(false),true).await.unwrap();
                 let same = runtime.warmup.as_ref().unwrap();
                 assert!(same.supervisor.permit().fixture_same_owner(&permit));
@@ -1227,11 +1258,24 @@ async fn directional_mixed_rotor_pg() {
                 assert_eq!((same.lease.attempt,same.lease.token,same.lease.attempt_deadline_unix,&same.lease.initialization),
                     (lease.attempt,lease.token,lease.attempt_deadline_unix,&lease.initialization));
                 assert_eq!(same.pending.profile.live_initialization.as_ref(),Some(&lease.initialization));
-                match same.pending.profile.direction.as_str() {
-                    "long" => supervised_first_page::<true>(&pool,same).await,
-                    "short" => supervised_first_page::<false>(&pool,same).await,
+                let old = previous.remove(&i);
+                assert_eq!(old.is_some(),target>base+3600);
+                let resume = old.as_ref().map(|(prior,prior_permit,page): &(live::WarmupLease,supervision::Permit,PendingPage)| {
+                    assert!(lease.token>prior.token);
+                    assert_eq!(lease.worker,prior.worker);
+                    assert_eq!(lease.initialization,prior.initialization);
+                    assert!(!permit.fixture_same_owner(prior_permit));
+                    assert!(prior_permit.check().is_err());
+                    (prior,page)
+                });
+                let page = match same.pending.profile.direction.as_str() {
+                    "long" => supervised_first_page::<true>(&pool,same,resume).await,
+                    "short" => supervised_first_page::<false>(&pool,same,resume).await,
                     other => panic!("unexpected direction: {other}"),
-                }
+                };
+                if old.is_none() { previous.insert(i,(lease.clone(),permit.clone(),page)); }
+                assert_eq!(sqlx::query_as::<_,(i64,i64)>("select (select count(*) from live_setups),(select count(*) from adaptive_notification_outbox)")
+                    .fetch_one(&pool).await.unwrap(),(0,0));
                 let peer = roster[2-i].claim_metadata();
                 assert!(live::claim_directional_fixture(&pool,&peer,"contender",base+3600).await.unwrap().is_none());
                 assert_eq!(snapshot(&pool,peer.profile.generation_id).await["attempt"],0);
@@ -1249,6 +1293,8 @@ async fn directional_mixed_rotor_pg() {
             assert_eq!(released["attempt"],0);
             assert!(released["deadline"].is_null() && released["owner"].is_null() && released["generation"].is_null());
         }
+        }
+        assert!(previous.is_empty());
     }).catch_unwind().await;
     if runtime.shutdown_warmup(&pool).await.is_err() {
         let _ = runtime.discard_warmup("mixed_fixture_cleanup").await;
