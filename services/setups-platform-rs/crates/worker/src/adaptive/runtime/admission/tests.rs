@@ -1422,8 +1422,11 @@ async fn worker_warmup(runtime:&mut AdaptiveLiveRuntime,pool:&PgPool,generations
     use axum::{Json,Router,extract::Query,routing::{get,post}};
     use setups_detector::triangles::TriangleDetector;
     let start=base-1004*60;
+    let replacement_step=1005*60;
+    let replacement_limit=base+2040+2*replacement_step;
     setups_db::settings_set(pool,"notifications",&json!({"maxAgeSeconds":60})).await.unwrap();
     let (reads,observed)=tokio::sync::watch::channel(0usize);
+    let (page_requests,requested)=tokio::sync::watch::channel((0i64,0i64));
     let (fault,reject)=tokio::sync::watch::channel(-1i64);
     let app=Router::new().route("/v1/instruments",get(||async {Json(json!({"instruments":[{
         "id":42,"exchange":"test","category":"linear","symbol":"ABC","status":"active"}]}))}))
@@ -1438,12 +1441,13 @@ async fn worker_warmup(runtime:&mut AdaptiveLiveRuntime,pool:&PgPool,generations
                 assert_eq!(guard["fromUnix"],start);
             }
             Json(json!({"checkedAt":"fixture","instruments":[{"instrumentId":42,"status":"known",
-                "earliestStoredOpenTimeUnix":start,"latestStoredOpenTimeUnix":base+1980,"candles":[],
+                "earliestStoredOpenTimeUnix":start,"latestStoredOpenTimeUnix":replacement_limit,"candles":[],
                 "missingRanges":[{"fromUnix":body["fromUnix"],"toUnix":body["toUnix"]}],
                 "readGuard":{"status":if guard["toUnix"]==invalid {"invalid"} else {"valid"},"token":token}}]}))
             }
         })).route("/v1/candles",get(move |Query(q):Query<std::collections::HashMap<String,i64>>| {
             reads.send_modify(|n|*n+=1);
+            page_requests.send_replace((q["fromUnix"],q["limit"]));
             async move {
             let from=q["fromUnix"];
             let n=q["limit"];
@@ -1460,7 +1464,7 @@ async fn worker_warmup(runtime:&mut AdaptiveLiveRuntime,pool:&PgPool,generations
                     "low":c.low.to_string(),"close":c.close.to_string(),"volume":"1","quoteTurnover":"0"})).collect();
                 return Json(json!({"candles":candles,"nextCursorUnix":null}));
             }
-            assert!(from==start && n==1000 || from==start+60000 && (4..=10).contains(&n) || from>=base && (1..=6).contains(&n));
+            assert!(from>=start && (1..=1000).contains(&n) && from+n*60<=replacement_limit);
             assert_eq!(q["toUnix"],from+n*60);
             let candles:Vec<_>=(0..n).map(|i|json!({"instrumentId":42,"source":"fixture","openTimeUnix":from+i*60,
                 "open":"100","high":"102","low":"98","close":"100","volume":"1","quoteTurnover":"0"})).collect();
@@ -1630,6 +1634,80 @@ async fn worker_warmup(runtime:&mut AdaptiveLiveRuntime,pool:&PgPool,generations
             assert_eq!(setups().await,published);
             assert_eq!(*observed.borrow(),start_reads+4);
         }
+        // A lease anchor is the frontier of its first tick. Make each candidate
+        // ready at that frontier, then move the incumbent 1005 minutes ahead.
+        // Promotion must keep the incumbent until the candidate reads 1000+5.
+        let slots:Vec<_>=profiles().await.into_iter().map(|p|p.slot_id).collect();
+        let mut frontier=base+2040;
+        runtime.state.limits.warmup_pages_per_turn=1;
+        let catalog=market.instruments().await.unwrap();
+        for (i,slot) in slots.into_iter().enumerate() {
+            // The second side starts only after it has reached the new frontier,
+            // so its durable anchor is not backdated to the first side's lease.
+            for _ in 0..2 {
+                let p=profiles().await.into_iter().find(|p|p.slot_id==slot).unwrap();
+                if position(&p).await.cursor==frontier {break;}
+                runtime.directional_cursor=i;
+                runtime.tick_at(pool,&market,&stopped,frontier).await.unwrap();
+            }
+            let p=profiles().await.into_iter().find(|p|p.slot_id==slot).unwrap();
+            let old=position(&p).await;
+            assert_eq!(old.cursor,frontier);
+            let mut replacement=p.params.clone();
+            replacement["minCompressionPct"]=json!(31+i as i64);
+            let (_,outcome)=directional_outcome(p.spec.clone(),replacement.clone(),setups_optimizer::TrendMode::Mean,false,Some(12));
+            let pending=triangle_handoff(pool,&p,outcome).await;
+            let mut ready=false;
+            for _ in 0..4 {
+                runtime.directional_cursor=i;
+                runtime.tick_at(pool,&market,&stopped,frontier).await.unwrap();
+                let current=profiles().await.into_iter().find(|active|active.slot_id==slot).unwrap();
+                assert_eq!(current.generation_id,p.generation_id);
+                assert_eq!(position(&current).await,old,"warmup must preserve the incumbent");
+                let state=live::pending_adaptive_slots(pool,continuous::ADMIN_OWNER).await.unwrap().into_iter()
+                    .find(|candidate|candidate.profile.generation_id==pending.profile.generation_id).unwrap();
+                if state.warmup_status=="ready" {ready=true;break;}
+            }
+            assert!(ready,"candidate did not reach its durable anchor");
+            assert_eq!(sqlx::query_scalar::<_,i64>("select cursor_at from triangle_pending_checkpoints where generation_id=$1 and instrument_id=42")
+                .bind(pending.profile.generation_id).fetch_one(pool).await.unwrap(),frontier);
+            let target=frontier+replacement_step;
+            let cohort:Vec<_>=profiles().await.into_iter().map(std::sync::Arc::new).collect();
+            for expected in [frontier+1000*60,target] {
+                runtime.directional_cursor=i;
+                runtime.advance_directional(pool,&market,&catalog,&cohort,target,&stopped).await;
+                let current=profiles().await.into_iter().find(|active|active.slot_id==slot).unwrap();
+                assert_eq!(current.generation_id,p.generation_id);
+                assert_eq!(position(&current).await.cursor,expected,"incumbent page must commit before candidate catch-up");
+            }
+            let incumbent=profiles().await.into_iter().find(|active|active.slot_id==slot).unwrap();
+            let old=position(&incumbent).await;
+            let reads_before=*observed.borrow();
+            runtime.directional_cursor=i;
+            runtime.tick_at(pool,&market,&stopped,target).await.unwrap();
+            let still_old=profiles().await.into_iter().find(|active|active.slot_id==slot).unwrap();
+            assert_eq!(still_old.generation_id,p.generation_id);
+            assert_eq!(position(&still_old).await,old,"first candidate page must preserve the incumbent");
+            assert_eq!(*observed.borrow(),reads_before+1,"first candidate page must be read once");
+            assert_eq!(*requested.borrow(),(frontier,1000));
+            runtime.directional_cursor=i;
+            runtime.tick_at(pool,&market,&stopped,target).await.unwrap();
+            assert!(runtime.warmup.is_none());
+            assert_eq!(*observed.borrow(),reads_before+2,"second candidate page must be read once");
+            assert_eq!(*requested.borrow(),(frontier+1000*60,5));
+            let adopted=profiles().await.into_iter().find(|active|active.slot_id==slot).unwrap();
+            assert_eq!(adopted.generation_id,pending.profile.generation_id);
+            assert_eq!(adopted.params,replacement);
+            assert_eq!(position(&adopted).await.cursor,target);
+            assert_eq!(sqlx::query_scalar::<_,i64>("select count(*) from triangle_active_checkpoints where slot_id=$1")
+                .bind(slot).fetch_one(pool).await.unwrap(),1);
+            assert_eq!(sqlx::query_scalar::<_,i64>("select count(*) from adaptive_live_checkpoints where slot_id=$1")
+                .bind(slot).fetch_one(pool).await.unwrap(),1);
+            assert_eq!(setups().await,published,"replacement catch-up must not duplicate signals");
+            frontier=target;
+        }
+        assert_eq!(sqlx::query_scalar::<_,i64>("select count(*) from triangle_pending_checkpoints")
+            .fetch_one(pool).await.unwrap(),0);
         assert_eq!(sqlx::query_as::<_,(i64,i64)>("select (select count(*) from adaptive_notification_outbox),(select count(*) from telegram_delivery_outbox)")
             .fetch_one(pool).await.unwrap(),(0,0));
         setups_api::verify_directional_setups(pool).await;
