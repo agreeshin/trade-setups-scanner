@@ -1790,6 +1790,29 @@ async fn publish_triangle_page_in(tx: &mut Transaction<'_,Postgres>, profile: &A
     Ok(true)
 }
 
+/// Atomically advances one validated page and persists its selected signals.
+/// A stale guard or any validation/write error leaves the checkpoint, setups,
+/// and notification outbox unchanged.
+pub async fn publish_triangle_page(pool: &PgPool, profile: &ActiveAdaptiveSlot,
+    old: &ActiveTriangleCheckpoint, confirmed: &setups_indicators::Identity, next: i64, bytes: &[u8],
+    signals: &[setups_detector::triangles::TriangleSetup]) -> Result<bool,DbError> {
+    let mut tx = pool.begin().await?;
+    match publish_triangle_page_in(&mut tx,profile,old,confirmed,next,bytes,signals).await {
+        Ok(true) => {
+            tx.commit().await?;
+            Ok(true)
+        }
+        Ok(false) => {
+            tx.rollback().await?;
+            Ok(false)
+        }
+        Err(error) => {
+            let _ = tx.rollback().await;
+            Err(error)
+        }
+    }
+}
+
 /// Only for validated detector order. A tie cannot replace a suppressed representative.
 pub fn observe_triangle_close(state: &mut setups_analytics::CausalCluster, close: i64) -> Result<bool,DbError> {
     if state.last_raw_close_unix()==Some(close) { return Ok(false); }

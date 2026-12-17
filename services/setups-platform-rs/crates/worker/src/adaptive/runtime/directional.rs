@@ -1,4 +1,4 @@
-//! Muted bootstrap and fenced handoff. No publication authority.
+//! Muted bootstrap, fenced handoff and opt-in atomic active pages.
 use super::*;
 use crate::live::VerifiedHistory;
 
@@ -93,8 +93,7 @@ async fn incumbent(pool:&PgPool,p:&ActiveAdaptiveSlot,id:i64)->Result<Option<liv
 }
 
 impl AdaptiveLiveRuntime {
-    // At most one incumbent page per turn. A signal leaves the entire page at
-    // its original cursor for the future atomic publication writer.
+    // One guarded scan per turn. Never advance past unpublished signals.
     pub(super) async fn advance_directional(&mut self,pool:&PgPool,client:&MarketDataClient,
         catalog:&[CatalogInstrument],active:&[Arc<ActiveAdaptiveSlot>],target:i64,stopped:&AtomicBool) {
         let members=||active.iter().flat_map(|p|p.spec["instruments"].as_array().into_iter().flatten().map(move |key|(p,key)));
@@ -108,13 +107,16 @@ impl AdaptiveLiveRuntime {
             let Some(old)=incumbent(pool,p,item.id).await? else {return Ok::<_,WorkerError>(())};
             if old.cursor>=target {return Ok(());}
             let end=target.min(old.cursor.saturating_add(1000*60));
-            let (at,body,source)=match p.direction.as_str() {
-                "long"=>VerifiedHistory::prepare_active_page::<true>(client,item,&old,end).await?,
-                "short"=>VerifiedHistory::prepare_active_page::<false>(client,item,&old,end).await?,
+            let (at,body,source,signals)=match p.direction.as_str() {
+                "long"=>VerifiedHistory::prepare_triangle_publication::<true>(client,item,&old,end).await?,
+                "short"=>VerifiedHistory::prepare_triangle_publication::<false>(client,item,&old,end).await?,
                 _=>return Err(invalid("invalid registered warmup direction")),
             };
-            if !stopped.load(Ordering::SeqCst) {
+            if stopped.load(Ordering::SeqCst) {return Ok(());}
+            if signals.is_empty() {
                 live::advance_triangle(pool,p,&old,&source,at,&body).await?;
+            } else if self.directional_publication {
+                live::publish_triangle_page(pool,p,&old,&source,at,&body,&signals).await?;
             }
             Ok(())
         };
@@ -148,7 +150,7 @@ async fn promote<const B:bool>(pool:&PgPool,client:&MarketDataClient,catalog:&[C
         let old=if let Some(profile)=prior {
             let Some(old)=incumbent(pool,profile,item.id).await? else {return Ok(false)};
             // Never hand off across an unread incumbent minute (including a
-            // signal page that requires the future atomic publication writer).
+            // signal page with publication disabled).
             if old.cursor!=target || old.cursor<anchor || old.cursor-anchor>1000*60 {return Ok(false);}
             VerifiedHistory::restore_active_triangle::<B>(client,item,&old).await?;
             Some(old)

@@ -23,6 +23,11 @@ pub mod study_actual;
 mod study_actual_summary;
 pub mod telegram;
 
+#[cfg(feature = "directional-analytics-test-support")]
+pub async fn verify_directional_setups(pool: &sqlx::PgPool) {
+    setups_analytics::verify_directional_setups(pool).await;
+}
+
 use axum::extract::State;
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};

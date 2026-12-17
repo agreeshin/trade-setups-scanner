@@ -337,6 +337,35 @@ async fn load_setup_rows(
         .collect()
 }
 
+#[cfg(feature = "directional-analytics-test-support")]
+pub(crate) async fn verify_directional_setups(pool: &sqlx::PgPool) {
+    use setups_domain::triangles::DirectionalTrianglesParams;
+
+    for (identity, direction) in [
+        (DirectionalTrianglesParams::<true>::IDENTITY, "long"),
+        (DirectionalTrianglesParams::<false>::IDENTITY, "short"),
+    ] {
+        let rows = load_setup_rows(pool, identity.algorithm_id, None, None, None, false, None, None)
+            .await
+            .unwrap_or_else(|_| panic!("analytics reader rejected {} setups", identity.algorithm_id));
+        assert!(!rows.is_empty(), "analytics reader returned no {} setups", identity.algorithm_id);
+        for row in rows {
+            assert_eq!(row.algorithm_id, identity.algorithm_id);
+            let recommendation = parse_recommendation(&row.recommendation)
+                .unwrap_or_else(|error| panic!("invalid {} recommendation: {error}", identity.algorithm_id));
+            assert_eq!(recommendation.direction_raw, direction);
+            assert_eq!(row.recommendation["direction"], direction);
+            assert_eq!(row.recommendation["provenance"]["algorithmId"], identity.algorithm_id);
+            assert_eq!(row.recommendation["provenance"]["algorithmVersion"], identity.version);
+            assert!(row.recommendation["params"].is_object());
+            assert_eq!(row.recommendation["slotId"].as_i64(), Some(row.slot_id));
+            assert_eq!(row.recommendation["generationId"].as_i64(), row.generation_id);
+            assert_eq!(row.recommendation["rawSignalAt"].as_i64(), Some(row.close_unix));
+            assert!(row.recommendation["recommendedEntryAt"].as_i64().is_some_and(|at| at >= row.close_unix));
+        }
+    }
+}
+
 async fn study_map(
     pool: &sqlx::PgPool,
     generation_ids: &[i64],

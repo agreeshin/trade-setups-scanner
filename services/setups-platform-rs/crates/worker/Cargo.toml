@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 
 [features]
-replay-test-support = ["setups-detector/replay-test-support", "setups-db/replay-test-support"]
+replay-test-support = ["setups-detector/replay-test-support", "setups-db/replay-test-support", "setups-api/directional-analytics-test-support"]
 
 [dependencies]
 setups-domain.workspace = true

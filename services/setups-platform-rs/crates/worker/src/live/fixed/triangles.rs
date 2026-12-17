@@ -379,7 +379,6 @@ impl VerifiedHistory<'_> {
             signals.push(setup);
             Ok(())
         }).await?;
-        if signals.is_empty() { return Err(super::invalid("missing triangle signal")); }
         Ok((next,bytes,source,signals))
     }
 

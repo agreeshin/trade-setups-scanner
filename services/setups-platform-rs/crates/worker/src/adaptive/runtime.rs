@@ -120,6 +120,7 @@ struct Warmup {
 pub struct AdaptiveLiveRuntime {
     directional_warmup:bool,
     directional_promotion:bool,
+    directional_publication:bool,
     directional_cursor:usize,
     warm_pairs: u64,
     try_extra: Option<crate::live::TryLiveExtra>,
@@ -138,7 +139,7 @@ pub struct AdaptiveLiveRuntime {
 }
 impl AdaptiveLiveRuntime {
     pub fn new(limits:AdaptiveRuntimeLimits)->Self {
-        Self {directional_warmup:false,directional_promotion:false,directional_cursor:0,warm_pairs:0,try_extra:None,state:AdaptiveRuntime::new(limits),native:Default::default(),native_followup:false,warmup:None,
+        Self {directional_warmup:false,directional_promotion:false,directional_publication:false,directional_cursor:0,warm_pairs:0,try_extra:None,state:AdaptiveRuntime::new(limits),native:Default::default(),native_followup:false,warmup:None,
             worker:format!("adaptive-live-{}-{:016x}",std::process::id(),rand::random::<u64>()),next_pending:0,cold_schedule:schedule::ColdSchedule::default(),join_cursor:0,peak_staging_epochs:0,preparation:Default::default(),diagnostic_summary_at:Instant::now(),admission_wait_reported:false}
     }
     pub fn peak_staging_epochs(&self)->usize {self.peak_staging_epochs}
@@ -1091,6 +1092,7 @@ pub(crate) async fn adaptive_live_loop(data_pool:PgPool,control_pool:PgPool,clie
         let mut owner=AdaptiveLiveRuntime::new(AdaptiveRuntimeLimits::default()).with_extra_workers(try_extra);
         owner.directional_warmup=std::env::var("ADAPTIVE_DIRECTIONAL_WARMUP").as_deref()==Ok("1");
         owner.directional_promotion=owner.directional_warmup && std::env::var("ADAPTIVE_DIRECTIONAL_PROMOTION").as_deref()==Ok("1");
+        owner.directional_publication=owner.directional_promotion && std::env::var("ADAPTIVE_DIRECTIONAL_PUBLICATION").as_deref()==Ok("1");
         lifecycle::emit(Level::Info,"adaptive_runtime_started",json!({"runtime_instance":owner.worker}));
         while !scan_stopped.load(Ordering::SeqCst) {
             let tick=owner.tick_with_delay(&scan_data_pool,&scan_pool,&client,&scan_stopped,chrono::Utc::now().timestamp()).await;

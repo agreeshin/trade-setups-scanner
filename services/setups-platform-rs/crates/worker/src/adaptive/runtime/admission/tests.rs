@@ -1422,6 +1422,8 @@ async fn worker_warmup(runtime:&mut AdaptiveLiveRuntime,pool:&PgPool,generations
     use axum::{Json,Router,extract::Query,routing::{get,post}};
     use setups_detector::triangles::TriangleDetector;
     let start=base-1004*60;
+    setups_db::settings_set(pool,"notifications",&json!({"maxAgeSeconds":60})).await.unwrap();
+    let (reads,observed)=tokio::sync::watch::channel(0usize);
     let (fault,reject)=tokio::sync::watch::channel(-1i64);
     let app=Router::new().route("/v1/instruments",get(||async {Json(json!({"instruments":[{
         "id":42,"exchange":"test","category":"linear","symbol":"ABC","status":"active"}]}))}))
@@ -1436,16 +1438,24 @@ async fn worker_warmup(runtime:&mut AdaptiveLiveRuntime,pool:&PgPool,generations
                 assert_eq!(guard["fromUnix"],start);
             }
             Json(json!({"checkedAt":"fixture","instruments":[{"instrumentId":42,"status":"known",
-                "earliestStoredOpenTimeUnix":start,"latestStoredOpenTimeUnix":base+1080,"candles":[],
+                "earliestStoredOpenTimeUnix":start,"latestStoredOpenTimeUnix":base+1980,"candles":[],
                 "missingRanges":[{"fromUnix":body["fromUnix"],"toUnix":body["toUnix"]}],
                 "readGuard":{"status":if guard["toUnix"]==invalid {"invalid"} else {"valid"},"token":token}}]}))
             }
-        })).route("/v1/candles",get(move |Query(q):Query<std::collections::HashMap<String,i64>>|async move {
+        })).route("/v1/candles",get(move |Query(q):Query<std::collections::HashMap<String,i64>>| {
+            reads.send_modify(|n|*n+=1);
+            async move {
             let from=q["fromUnix"];
             let n=q["limit"];
             assert_eq!(q["instrumentId"],42);
-            if from==base+360 && n==12 {
-                let candles:Vec<_>=directional_rows::<true>()[..12].iter().enumerate().map(|(i,c)|json!({"instrumentId":42,
+            if from==base+360 || from==base+1080 {
+                // Finish tracking the bullish figure before the mirrored recognition.
+                let first=directional_rows::<true>();
+                let second=directional_rows::<false>();
+                let offset=(from-base-360) as usize/60;
+                assert_eq!(n,if offset==0 {12} else {16});
+                assert_eq!(q["toUnix"],from+n*60);
+                let candles:Vec<_>=first.iter().chain(&second[..12]).skip(offset).take(n as usize).enumerate().map(|(i,c)|json!({"instrumentId":42,
                     "source":"fixture","openTimeUnix":from+i as i64*60,"open":c.open.unwrap().to_string(),"high":c.high.to_string(),
                     "low":c.low.to_string(),"close":c.close.to_string(),"volume":"1","quoteTurnover":"0"})).collect();
                 return Json(json!({"candles":candles,"nextCursorUnix":null}));
@@ -1455,6 +1465,7 @@ async fn worker_warmup(runtime:&mut AdaptiveLiveRuntime,pool:&PgPool,generations
             let candles:Vec<_>=(0..n).map(|i|json!({"instrumentId":42,"source":"fixture","openTimeUnix":from+i*60,
                 "open":"100","high":"102","low":"98","close":"100","volume":"1","quoteTurnover":"0"})).collect();
             Json(json!({"candles":candles,"nextCursorUnix":null}))
+            }
         }));
     let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let market=MarketDataClient::new(format!("http://{}",listener.local_addr().unwrap()),"fixture");
@@ -1578,6 +1589,50 @@ async fn worker_warmup(runtime:&mut AdaptiveLiveRuntime,pool:&PgPool,generations
         assert_eq!(position(&long).await,before);
         assert_eq!(sqlx::query_as::<_,(i64,i64)>("select (select count(*) from live_setups),(select count(*) from adaptive_notification_outbox)")
             .fetch_one(pool).await.unwrap(),(0,0));
+        runtime.directional_publication=true;
+        let active=profiles().await;
+        let start_reads=*observed.borrow();
+        for target in [base+1080,base+2040] {
+            for _ in 0..2 {runtime.tick_at(pool,&market,&stopped,target).await.unwrap();}
+            for p in &active {assert_eq!(position(p).await.cursor,target);}
+        }
+        assert_eq!(*observed.borrow(),start_reads+4,"one scan per profile and page");
+        let setups=async || sqlx::query_scalar::<_,Value>("select to_jsonb(l) from live_setups l order by adaptive_slot_id")
+            .fetch_all(pool).await.unwrap();
+        let published=setups().await;
+        assert_eq!(published.len(),2);
+        for (i,(row,p)) in published.iter().zip(&active).enumerate() {
+            let close=base+1080+i as i64*960;
+            assert_eq!(row["algorithm_id"],p.algorithm_id);
+            assert_eq!(row["adaptive_slot_id"],p.slot_id);
+            assert_eq!(row["adaptive_generation_id"],p.generation_id);
+            assert_eq!(row["params"],p.params);
+            assert_eq!(row["details"]["direction"],p.direction);
+            assert_eq!(row["notification_delivery_status"],"expired");
+            let rec=&row["recommendation"];
+            assert_eq!(rec["slotId"],p.slot_id);
+            assert_eq!(rec["generationId"],p.generation_id);
+            assert_eq!(rec["studyId"],p.study_id);
+            assert_eq!(rec["direction"],p.direction);
+            assert_eq!(rec["params"],p.params);
+            assert_eq!(rec["rawSignalAt"],close);
+            assert_eq!(rec["recommendedEntryAt"],close+180);
+            for (key,value) in p.result["recommendation"].as_object().unwrap() {assert_eq!(&rec[key],value,"{key}");}
+        }
+        for restart in [false,true] {
+            if restart {
+                *runtime=AdaptiveLiveRuntime::new(AdaptiveRuntimeLimits::default());
+                runtime.directional_warmup=true;
+                runtime.directional_promotion=true;
+                runtime.directional_publication=true;
+            }
+            for _ in 0..2 {runtime.tick_at(pool,&market,&stopped,base+2040).await.unwrap();}
+            assert_eq!(setups().await,published);
+            assert_eq!(*observed.borrow(),start_reads+4);
+        }
+        assert_eq!(sqlx::query_as::<_,(i64,i64)>("select (select count(*) from adaptive_notification_outbox),(select count(*) from telegram_delivery_outbox)")
+            .fetch_one(pool).await.unwrap(),(0,0));
+        setups_api::verify_directional_setups(pool).await;
     };
     tokio::select! { ()=run=>{}, result=async {axum::serve(listener,app).await}=>panic!("loopback stopped: {result:?}") }
 }
