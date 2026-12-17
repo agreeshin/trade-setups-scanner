@@ -360,12 +360,25 @@ impl VerifiedHistory<'_> {
     pub(crate) async fn prepare_publication_fixture<const B: bool>(market: &MarketDataClient,
         instrument: &CatalogInstrument, old: &setups_db::continuous::live::ActiveTriangleCheckpoint,
         closed_through: i64) -> Result<(i64,Vec<u8>,Identity,TriangleSetup),WorkerError> {
-        let mut signal = None;
+        let (next,bytes,source,signals) = Self::prepare_triangle_publication::<B>(market,instrument,old,closed_through).await?;
+        let [signal] = signals.try_into().map_err(|_| super::invalid("expected one fixture signal"))?;
+        Ok((next,bytes,source,signal))
+    }
+
+    pub(crate) async fn prepare_triangle_publication<const B: bool>(market: &MarketDataClient,
+        instrument: &CatalogInstrument, old: &setups_db::continuous::live::ActiveTriangleCheckpoint,
+        closed_through: i64) -> Result<(i64,Vec<u8>,Identity,Vec<TriangleSetup>),WorkerError> {
+        let mut signals = Vec::new();
         let (next,bytes,source) = Self::scan_active_page::<B>(market,instrument,old,closed_through,|setup| {
-            if signal.replace(setup).is_some() { return Err(super::invalid("multiple fixture signals")); }
+            if signals.len()>=setups_db::continuous::live::MAX_TRIANGLE_PAGE_RAWS
+                || signals.last().is_some_and(|s: &TriangleSetup| s.close_time_unix>=setup.close_time_unix) {
+                return Err(super::invalid("invalid triangle page size or close order"));
+            }
+            signals.push(setup);
             Ok(())
         }).await?;
-        Ok((next,bytes,source,signal.ok_or_else(|| super::invalid("missing fixture signal"))?))
+        if signals.is_empty() { return Err(super::invalid("missing triangle signal")); }
+        Ok((next,bytes,source,signals))
     }
 
     /// Catch-up consumes all candidate raws without handing any to the publication path.

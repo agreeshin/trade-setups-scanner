@@ -1442,22 +1442,53 @@ fn triangle_recommendation(p: &ActiveAdaptiveSlot, old: &ActiveTriangleCheckpoin
     Ok(value)
 }
 
-/// Single guarded signal. The caller owns the transaction and must roll it back on error.
-#[allow(dead_code)]
+pub const MAX_TRIANGLE_PAGE_RAWS: usize = 64;
+
+#[cfg(feature = "replay-test-support")]
 async fn publish_triangle_in(tx: &mut Transaction<'_,Postgres>, profile: &ActiveAdaptiveSlot,
     old: &ActiveTriangleCheckpoint, confirmed: &setups_indicators::Identity, next: i64, bytes: &[u8],
     signal: &setups_detector::triangles::TriangleSetup)
     -> Result<bool,DbError> {
-    let recommendation = triangle_recommendation(profile,old,next,signal)?;
+    publish_triangle_page_in(tx,profile,old,confirmed,next,bytes,std::slice::from_ref(signal)).await
+}
+
+/// Validate the whole guarded page before its sole CAS. Roll back the transaction on any error.
+#[allow(dead_code)]
+async fn publish_triangle_page_in(tx: &mut Transaction<'_,Postgres>, profile: &ActiveAdaptiveSlot,
+    old: &ActiveTriangleCheckpoint, confirmed: &setups_indicators::Identity, next: i64, bytes: &[u8],
+    signals: &[setups_detector::triangles::TriangleSetup]) -> Result<bool,DbError> {
+    if signals.is_empty() || signals.len()>MAX_TRIANGLE_PAGE_RAWS
+        || signals.windows(2).any(|pair| pair[0].close_time_unix>=pair[1].close_time_unix) {
+        return Err(DbError::Json("invalid triangle page size or close order".into()));
+    }
+    let gap = old.gap_minutes;
+    let (_,last) = triangle_parts(&old.body,gap,old.generation_id,old.source.canonical_start,old.cursor)?;
+    let mut cluster = gap.map(|g| setups_analytics::CausalCluster::new(g*60,last)).transpose()
+        .map_err(|e| DbError::Json(e.to_string()))?;
+    let mut selected = Vec::with_capacity(signals.len());
+    for signal in signals {
+        let recommendation = triangle_recommendation(profile,old,next,signal)?;
+        if let Some(state) = &mut cluster {
+            if !state.observe_raw(signal.close_time_unix).map_err(|e| DbError::Json(e.to_string()))? { continue; }
+        }
+        if serde_json::to_vec(&recommendation).map_err(crate::json_error)?.len()>32768 {
+            return Err(DbError::Json("oversized triangle recommendation".into()));
+        }
+        selected.push((signal,recommendation));
+    }
+    let raw = signals.last().map(|s| s.close_time_unix);
+    if !move_triangle_in(tx,profile,old,confirmed,next,bytes,raw).await? { return Ok(false); }
+    for (signal,recommendation) in selected {
+        insert_triangle_in(tx,profile,old,next,signal,recommendation).await?;
+    }
+    Ok(true)
+}
+
+async fn insert_triangle_in(tx: &mut Transaction<'_,Postgres>, profile: &ActiveAdaptiveSlot,
+    old: &ActiveTriangleCheckpoint, next: i64, signal: &setups_detector::triangles::TriangleSetup,
+    recommendation: Value) -> Result<(),DbError> {
     let (category,symbol) = old.source.instrument.split_once(':').ok_or_else(|| DbError::Json("triangle instrument".into()))?;
     let close = signal.close_time_unix;
-    let first = if let Some(gap) = old.gap_minutes {
-        let (_,last) = triangle_parts(&old.body,Some(gap),old.generation_id,old.source.canonical_start,old.cursor)?;
-        setups_analytics::CausalCluster::new(gap*60,last).and_then(|mut cluster| cluster.observe_raw(close))
-            .map_err(|e| DbError::Json(e.to_string()))?
-    } else { true };
-    if !move_triangle_in(tx,profile,old,confirmed,next,bytes,Some(close)).await? { return Ok(false); }
-    if !first { return Ok(true); }
     let expiry = super::outbox::notification_expiry(tx,close).await?;
     let payload = json!({"instrument":{"exchange":old.source.venue,"category":category,"symbol":symbol},
         "raw":signal,"recommendation":recommendation,"externalName":profile.external_name,
@@ -1475,7 +1506,85 @@ async fn publish_triangle_in(tx: &mut Transaction<'_,Postgres>, profile: &Active
         generation_id,config_revision,raw_close_unix,expires_at,payload) values($1,$2,$3,$4,$5,$6,$7,to_timestamp($8),$9)")
         .bind(id).bind(&profile.owner_id).bind(&profile.algorithm_id).bind(profile.slot_id).bind(old.generation_id)
         .bind(old.control_revision).bind(close).bind(expiry as f64).bind(&payload).execute(&mut **tx).await?;
-    Ok(true)
+    Ok(())
+}
+
+#[cfg(feature = "replay-test-support")]
+pub async fn triangle_page_fixture(pool: &PgPool, database: &str, profile: &ActiveAdaptiveSlot,
+    lease: &WarmupLease, anchor: &ActiveTriangleCheckpoint, old: &ActiveTriangleCheckpoint,
+    confirmed: &setups_indicators::Identity, next: i64, bytes: &[u8], signals: &[setups_detector::triangles::TriangleSetup])
+    -> Result<ActiveTriangleCheckpoint,DbError> {
+    use sqlx::Acquire;
+    let mut writer = pool.acquire().await?;
+    triangle_fixture_pid(&mut writer,database).await?;
+    let mut tx = writer.begin().await?;
+    assert!(stage_first_triangle(&mut tx,lease,profile,anchor.instrument_id,&anchor.source,&anchor.body).await?);
+    assert!(advance_triangle_in(&mut tx,profile,anchor,&old.source,old.cursor,&old.body).await?);
+    tx.commit().await?;
+    let counts = async || sqlx::query_as::<_,(i64,i64,i64,i64)>("select
+        (select count(*) from live_setups where adaptive_slot_id=$1),
+        (select count(*) from adaptive_notification_outbox where slot_id=$1),pending_jobs::bigint,pending_bytes::bigint
+        from adaptive_notification_budget where id=1").bind(profile.slot_id).fetch_one(pool).await;
+    let baseline = counts().await?;
+    assert_eq!((baseline.0,baseline.1),(0,0));
+    let mut tx = writer.begin().await?;
+    let mut duplicate = signals.to_vec();
+    duplicate[2] = signals[1].clone();
+    let mut invalid = signals.to_vec();
+    invalid[2].open_time_unix += 60;
+    for bad in [duplicate,invalid,vec![signals[0].clone();MAX_TRIANGLE_PAGE_RAWS+1]] {
+        assert!(matches!(publish_triangle_page_in(&mut tx,profile,old,confirmed,next,bytes,&bad).await,Err(DbError::Json(_))));
+        assert_eq!(read_active_triangle(&mut tx,profile,old.instrument_id).await?.as_ref(),Some(old));
+    }
+    tx.commit().await?;
+    let expected = match old.gap_minutes { None=>&signals[..],Some(14)=>&signals[1..],Some(16)=>&signals[3..],_=>unreachable!() };
+    if !expected.is_empty() {
+        // Fail the last fresh outbox insert after the preceding fresh row and its budget update.
+        let mut tx = writer.begin().await?;
+        sqlx::query(&format!("alter table adaptive_notification_outbox add constraint triangle_page_failure
+            check (raw_close_unix <> {}) not valid",signals[2].close_time_unix)).execute(&mut *tx).await?;
+        let DbError::Sqlx(err) = publish_triangle_page_in(&mut tx,profile,old,confirmed,next,bytes,signals).await.unwrap_err()
+            else { panic!("expected last outbox constraint") };
+        assert_eq!(err.as_database_error().and_then(|e| e.constraint()),Some("triangle_page_failure"));
+        tx.rollback().await?;
+    }
+    for rollback in [true,false] {
+        assert_eq!(counts().await?,baseline);
+        let mut tx = writer.begin().await?;
+        assert_eq!(read_active_triangle(&mut tx,profile,old.instrument_id).await?.as_ref(),Some(old));
+        assert!(publish_triangle_page_in(&mut tx,profile,old,confirmed,next,bytes,signals).await?);
+        assert_eq!(counts().await?,baseline);
+        if rollback { tx.rollback().await?; } else { tx.commit().await?; }
+    }
+    let mut tx = writer.begin().await?;
+    assert!(!publish_triangle_page_in(&mut tx,profile,old,confirmed,next,bytes,signals).await?);
+    let saved = read_active_triangle(&mut tx,profile,old.instrument_id).await?.unwrap();
+    assert_eq!((&saved.source,saved.cursor,saved.body.as_slice()),(confirmed,next,bytes));
+    let rows = sqlx::query_as::<_,(Value,Value,String,Option<i64>,Option<Value>,Option<i64>)>("select l.details,l.recommendation,
+        l.notification_delivery_status,o.raw_close_unix,o.payload,extract(epoch from o.expires_at)::bigint
+        from live_setups l left join adaptive_notification_outbox o on o.setup_id=l.id
+        where l.adaptive_slot_id=$1 order by l.close_time").bind(profile.slot_id).fetch_all(&mut *tx).await?;
+    assert_eq!(rows.len(),expected.len());
+    for ((details,recommendation,status,queued,payload,expiry),signal) in rows.into_iter().zip(expected) {
+        let close = signal.close_time_unix;
+        assert_eq!(details,json!(signal));
+        assert_eq!(recommendation,triangle_recommendation(profile,old,next,signal)?);
+        if close==signals[0].close_time_unix {
+            assert_eq!(status,"expired");
+            assert!(queued.is_none() && payload.is_none() && expiry.is_none());
+        } else {
+            assert_eq!(status,"pending");
+            assert_eq!((queued,expiry),(Some(close),Some(close+1500)));
+            let payload = payload.unwrap();
+            assert_eq!(payload["raw"],details);
+            assert_eq!(payload["recommendation"],recommendation);
+        }
+    }
+    tx.rollback().await?;
+    let after = counts().await?;
+    let jobs = if expected.is_empty() { 0 } else { 2 };
+    assert_eq!((after.0,after.1,after.2),(expected.len() as i64,jobs,baseline.2+jobs));
+    Ok(saved)
 }
 
 #[cfg(feature = "replay-test-support")]

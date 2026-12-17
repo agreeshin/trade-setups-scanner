@@ -211,7 +211,7 @@ async fn migrate_claim_database(pool: &PgPool) {
 
 #[cfg(feature = "replay-test-support")]
 async fn check_directional_prefix<const B: bool>(pool: &PgPool, candidate: &live::PendingAdaptiveSlot,
-    lease: &live::WarmupLease, race: Option<(&str,bool)>, revise_signal: bool) -> live::WarmupLease {
+    lease: &live::WarmupLease, race: Option<(&str,bool)>, revise_signal: bool, batch: bool) -> live::WarmupLease {
     use axum::{Json, Router, extract::Query, routing::{get,post}};
     use crate::live::VerifiedHistory;
     use setups_mdclient::{CandlesQuery, CatalogInstrument, MarketDataClient};
@@ -271,6 +271,7 @@ async fn check_directional_prefix<const B: bool>(pool: &PgPool, candidate: &live
         assert_eq!(q["instrumentId"],id);
         let range = match (q["fromUnix"]-shift,q["toUnix"]-shift,q["limit"]) {
             (2880,3600,12) | (3840,4560,12) => 0..12,
+            (3840,6480,44) if batch => 0..44,
             (3840,4380,9) => 0..9,
             (4560,5520,16) | (5520,6480,16) => 12..28,
             (4560,4620,1) => 12..13,
@@ -303,7 +304,7 @@ async fn check_directional_prefix<const B: bool>(pool: &PgPool, candidate: &live
                     previous < r && r <= rev && at < guard["toUnix"].as_i64().unwrap() && at+60 > guard["fromUnix"].as_i64().unwrap())
             });
             let reject = overlap || (changed && guard["toUnix"]==anchor) || (tail_changed && guard["toUnix"]==advanced_at);
-            let latest = match rev { 1 if gap==Some(16) => page_end+1860, 1 => page_end-60, 2 => page_end, _ => page_end+60 };
+            let latest = match rev { 1 if batch || gap==Some(16) => page_end+1860, 1 => page_end-60, 2 => page_end, _ => page_end+60 };
             Json(json!({"checkedAt":"fixture","instruments":[{"instrumentId":id,"status":"known",
                 "earliestStoredOpenTimeUnix":shift+2880,"latestStoredOpenTimeUnix":latest,"candles":[],
                 "missingRanges":[{"fromUnix":body["fromUnix"],"toUnix":body["toUnix"]}],
@@ -556,6 +557,24 @@ async fn check_directional_prefix<const B: bool>(pool: &PgPool, candidate: &live
                 assert_eq!(again.next_open_at(),advanced_at);
                 assert_eq!(replay(&mut again),expected);
             }
+            if batch {
+                let (database,_) = race.unwrap();
+                let (end,body,proof,signals) = VerifiedHistory::prepare_triangle_publication::<B>(&market,&instrument,&advanced,page_end+1920).await.unwrap();
+                assert_eq!(end,start+60*60);
+                assert_eq!(proof,source);
+                let mut continuous = expected;
+                for i in 28..60 {
+                    continuous.extend(reference.step(start+i*60,Some(rows[i as usize%16])).unwrap());
+                }
+                assert_eq!(signals,continuous);
+                assert_eq!(signals.iter().map(|s| (s.close_time_unix-start)/60).collect::<Vec<_>>(),[26,42,58]);
+                assert_eq!(body,wrap(reference.encode_checkpoint(&proof).unwrap(),Some(signals[2].close_time_unix)));
+                let head = live::triangle_page_fixture(pool,database,p,&retry,&active,&advanced,&proof,end,&body,&signals).await.unwrap();
+                let restored = VerifiedHistory::restore_active_triangle::<B>(&market,&instrument,&head).await.unwrap();
+                assert_eq!(restored.next_open_at(),end);
+                assert_eq!(restored.encode_checkpoint(&proof).unwrap(),reference.encode_checkpoint(&proof).unwrap());
+                return;
+            }
             publish.send(revise_signal).unwrap();
             let (end,body,proof,signal) = VerifiedHistory::prepare_publication_fixture::<B>(&market,&instrument,&advanced,page_end)
                 .await.unwrap();
@@ -740,14 +759,15 @@ async fn directional_claim_shared_lane_pg() {
     // None keeps the original rollback-only lane; the races differ only in who commits.
     for rollback_first in [None,Some(false),Some(true)] {
         for fresh in [false,true] {
-            directional_lane(fresh,rollback_first,false,Mean,None).await;
-            if rollback_first.is_some() { directional_lane(fresh,rollback_first,true,Mean,None).await; }
+            directional_lane(fresh,rollback_first,false,Mean,None,false).await;
+            if rollback_first.is_some() { directional_lane(fresh,rollback_first,true,Mean,None,false).await; }
             if let Some(rollback) = rollback_first {
-                for mode in [Forecast,Blend] { directional_lane(fresh,Some(rollback),rollback,mode,None).await; }
+                for mode in [Forecast,Blend] { directional_lane(fresh,Some(rollback),rollback,mode,None,false).await; }
             }
         }
     }
-    for gap in [13,14,16] { directional_lane(true,Some(false),false,Mean,Some(gap)).await; }
+    for gap in [13,14,16] { directional_lane(true,Some(false),false,Mean,Some(gap),false).await; }
+    for gap in [None,Some(14),Some(16)] { directional_lane(true,Some(false),false,Mean,gap,true).await; }
 }
 
 #[cfg(feature = "replay-test-support")]
@@ -799,18 +819,18 @@ fn directional_outcome(mut spec: Value, params: Value, mode: setups_optimizer::T
 }
 
 #[cfg(feature = "replay-test-support")]
-async fn directional_lane(fresh: bool, rollback_first: Option<bool>, revise_signal: bool, mode: setups_optimizer::TrendMode, gap: Option<i64>) {
+async fn directional_lane(fresh: bool, rollback_first: Option<bool>, revise_signal: bool, mode: setups_optimizer::TrendMode, gap: Option<i64>, batch: bool) {
     use futures::FutureExt;
     use setups_domain::triangles::DirectionalTrianglesParams;
     use sqlx::Connection;
     let (mut admin, name, pool) = claim_database().await;
     let result = std::panic::AssertUnwindSafe(async {
         migrate_claim_database(&pool).await;
-        setups_db::settings_set(&pool,"notifications",&json!({"maxAgeSeconds":600})).await.unwrap();
+        setups_db::settings_set(&pool,"notifications",&json!({"maxAgeSeconds":if batch {1500} else {600}})).await.unwrap();
         let shift = if fresh {
             sqlx::query_scalar::<_,i64>("select floor(extract(epoch from clock_timestamp())/120)::bigint*120-4560")
                 .fetch_one(&pool).await.unwrap()
-        } else { 0 } - if gap==Some(16) { 1920 } else { 0 };
+        } else { 0 } - if batch || gap==Some(16) { 1920 } else { 0 };
         let anchor = shift+3600;
         let owner = continuous::ADMIN_OWNER;
         let mut expected = Vec::new();
@@ -885,8 +905,8 @@ async fn directional_lane(fresh: bool, rollback_first: Option<bool>, revise_sign
             assert_eq!(snapshot(&pool,peer.profile.generation_id).await,before);
             let race = rollback_first.map(|rollback| (name.as_str(),rollback));
             let retry = match p.direction.as_str() {
-                "long" => check_directional_prefix::<true>(&pool,&candidates[i],&lease,race,revise_signal).await,
-                "short" => check_directional_prefix::<false>(&pool,&candidates[i],&lease,race,revise_signal).await,
+                "long" => check_directional_prefix::<true>(&pool,&candidates[i],&lease,race,revise_signal,batch).await,
+                "short" => check_directional_prefix::<false>(&pool,&candidates[i],&lease,race,revise_signal,batch).await,
                 other => panic!("unexpected direction: {other}"),
             };
             if race.is_none() {
