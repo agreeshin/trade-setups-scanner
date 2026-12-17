@@ -268,7 +268,7 @@ async fn check_directional_prefix<const B: bool>(pool: &PgPool, candidate: &live
         let late = cold || (multi && q["instrumentId"]==id+100);
         if late {
             assert!(q["fromUnix"]>=if cold {shift+2880} else {anchor});
-            assert!(q["toUnix"]<=through+60 && q["limit"]<=1000);
+            assert!(q["toUnix"]<=through+120 && q["limit"]<=1000);
         } else if q["fromUnix"] == advanced_at && q["toUnix"] == page_end && *publishing.borrow() {
             // A new candle at the exclusive page end does not invalidate the signal page.
             assert_eq!(inserts.send_replace(2),1);
@@ -286,6 +286,7 @@ async fn check_directional_prefix<const B: bool>(pool: &PgPool, candidate: &live
         let id = if cold {id+200} else if late {id+100} else {id};
         assert_eq!(q["instrumentId"],id);
         let range = match (q["fromUnix"]-shift,q["toUnix"]-shift,q["limit"]) {
+            (3840,3900,1) if multi && !late => 0..1,
             (3840,63600,996) if multi => 0..996,
             (3600,63600,1000) if multi && !late => 12..1012,
             (from,to,n) if late => {
@@ -318,7 +319,14 @@ async fn check_directional_prefix<const B: bool>(pool: &PgPool, candidate: &live
             assert_eq!(guard["instrumentId"],id);
             let token = json!({"epoch":"fixture","revision":rev.to_string()});
             if !guard["previous"].is_null() {
-                let expected = if guard["toUnix"] == through+60 { previous.max(2) } else { previous };
+                let expected = if multi && rev==3 {
+                    match guard["toUnix"].as_i64().unwrap() {
+                        t if t==advanced_at => 1,
+                        t if t==through+60 => 2,
+                        t if t==advanced_at+60 || t==through+120 => 3,
+                        t => panic!("unexpected pair frontier {t}"),
+                    }
+                } else if guard["toUnix"] == through+60 { previous.max(2) } else { previous };
                 assert_eq!(guard["previous"],json!({"epoch":"fixture","revision":expected.to_string()}));
                 assert_eq!(guard["fromUnix"],if tied {tie_start} else {shift+2880});
             }
@@ -551,6 +559,21 @@ async fn check_directional_prefix<const B: bool>(pool: &PgPool, candidate: &live
                 let saved = live::advance_joined_triangle_fixture(pool,database,&active,&head,next,&source,&bytes).await.unwrap();
                 let restored = VerifiedHistory::restore_active_triangle::<B>(&market,&cold,&saved).await.unwrap();
                 assert_eq!(restored.encode_checkpoint(&source).unwrap(),uninterrupted.encode_checkpoint(&source).unwrap());
+                if !batch && !revise_signal {
+                    revision.send(3).unwrap();
+                    // Finish both guarded reads before opening the pair transaction.
+                    let a = VerifiedHistory::prepare_active_page::<B>(&market,&instrument,&peer,peer.cursor+60).await.unwrap();
+                    let b = VerifiedHistory::prepare_active_page::<B>(&market,&second,&advanced,advanced.cursor+60).await.unwrap();
+                    assert_ne!(a.2.snapshot,peer.source.snapshot);
+                    assert_ne!(b.2.snapshot,advanced.source.snapshot);
+                    let heads = live::triangle_pair_fixture(pool,database,&active,&saved,(&peer,&a),(&advanced,&b)).await.unwrap();
+                    for (head,target) in heads.iter().zip([&instrument,&second]) {
+                        let detector = VerifiedHistory::restore_active_triangle::<B>(&market,target,head).await.unwrap();
+                        assert_eq!(detector.next_open_at(),head.cursor);
+                        let (bytes,_) = live::triangle_parts(&head.body,gap,head.generation_id,head.source.canonical_start,head.cursor).unwrap();
+                        assert_eq!(detector.encode_checkpoint(&head.source).unwrap(),bytes);
+                    }
+                }
             }
         };
         tokio::select! { () = check => (), result = &mut server => panic!("loopback stopped: {result:?}") }
