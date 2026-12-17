@@ -2300,7 +2300,7 @@ enum TriangleAck { Previous, Confirmed, Conflict }
 #[cfg(feature = "replay-test-support")]
 async fn exact_triangle_publication(tx:&mut Transaction<'_,Postgres>,profile:&ActiveAdaptiveSlot,
     old:&ActiveTriangleCheckpoint,next:i64,signal:&setups_detector::triangles::TriangleSetup,
-    expired:bool,max_age:i64) -> Result<bool,DbError> {
+    expired:bool,max_age:i64,allow_sent:bool) -> Result<bool,DbError> {
     let recommendation = triangle_recommendation(profile,old,next,signal)?;
     let (category,symbol) = old.source.instrument.split_once(':').unwrap();
     let payload = json!({"instrument":{"exchange":old.source.venue,"category":category,"symbol":symbol},
@@ -2313,6 +2313,8 @@ async fn exact_triangle_publication(tx:&mut Transaction<'_,Postgres>,profile:&Ac
           and l.recommendation=$10 and l.external_name=$11 and l.close_price=$12 and l.close_time=to_timestamp($13)
           and l.open_time=l.close_time-interval '60 seconds' and l.expectancy_artifact_id is null
           and case when $14 then l.notification_delivery_status='expired' and o.id is null
+              when $19 and l.notification_delivery_status='sent' then o.id is null
+                and l.notification_delivery_updated_at is not null and l.notification_delivery_error is null
               else l.notification_delivery_status='pending' and o.slot_id=l.adaptive_slot_id
                 and o.generation_id=l.adaptive_generation_id and o.algorithm_id=l.algorithm_id and o.fixed_config is null
                 and o.owner_id=$15 and o.config_revision=$16 and o.payload=$17 and o.attempts=0
@@ -2321,7 +2323,7 @@ async fn exact_triangle_publication(tx:&mut Transaction<'_,Postgres>,profile:&Ac
         .bind(&old.source.venue).bind(category).bind(symbol).bind(&old.winner).bind(json!(signal)).bind(&recommendation)
         .bind(&profile.external_name).bind(signal.close_price.to_string()).bind(signal.close_time_unix as f64).bind(expired)
         .bind(&profile.owner_id).bind(old.control_revision).bind(&payload).bind((signal.close_time_unix+max_age) as f64)
-        .fetch_one(&mut **tx).await?)
+        .bind(allow_sent).fetch_one(&mut **tx).await?)
 }
 
 #[cfg(feature = "replay-test-support")]
@@ -2368,7 +2370,7 @@ pub async fn triangle_pair_fixture(pool:&PgPool,database:&str,p:&ActiveAdaptiveS
                 and coalesce(details #>> '{figure,id}','')=$6 and algorithm_id in ('triangles_bullish','triangles_bearish'))")
                 .bind(p.slot_id).bind(&old.source.venue).bind(category).bind(symbol).bind(raw.open_time_unix as f64)
                 .bind(&raw.figure.id).fetch_one(&mut **tx).await?;
-            if occupied!=(previous==0) || (occupied && !exact_triangle_publication(tx,p,old,page.0,raw,false,if both {1500} else {600}).await?) {
+            if occupied!=(previous==0) || (occupied && !exact_triangle_publication(tx,p,old,page.0,raw,false,if both {1500} else {600},true).await?) {
                 return Ok(Outcome::Conflict);
             }
         }
@@ -2393,7 +2395,7 @@ pub async fn triangle_pair_fixture(pool:&PgPool,database:&str,p:&ActiveAdaptiveS
     } else { None };
     tx.commit().await?;
     // Fixture-only accounting, never an input to reconciliation.
-    let verify_history = async |tx:&mut Transaction<'_,Postgres>,committed:bool| {
+    let verify_history = async |tx:&mut Transaction<'_,Postgres>,committed:bool,sent:bool| {
         if let Some((id,original)) = &history {
             let current:Value = sqlx::query_scalar("select jsonb_build_array(to_jsonb(l),to_jsonb(o)) from live_setups l
                 join adaptive_notification_outbox o on o.setup_id=l.id where l.id=$1")
@@ -2403,7 +2405,7 @@ pub async fn triangle_pair_fixture(pool:&PgPool,database:&str,p:&ActiveAdaptiveS
         let n = i64::from(history.is_some()) + if committed { i64::from(first.2.is_some())+i64::from(second.2.is_some()) } else { 0 };
         let counts = sqlx::query_as::<_,(i64,i64)>("select (select count(*) from live_setups where adaptive_slot_id=$1),
             (select count(*) from adaptive_notification_outbox where slot_id=$1)").bind(p.slot_id).fetch_one(&mut **tx).await?;
-        assert_eq!(counts,(n,n));
+        assert_eq!(counts,(n,n-i64::from(sent)));
         Ok::<_,DbError>(())
     };
     stale.emit_from-=60;
@@ -2412,7 +2414,7 @@ pub async fn triangle_pair_fixture(pool:&PgPool,database:&str,p:&ActiveAdaptiveS
     let mut tx = reader.begin().await?;
     sqlx::query(snapshot).execute(&mut *tx).await?;
     assert_eq!(reconcile(&mut tx).await?,Outcome::Previous);
-    verify_history(&mut tx,false).await?;
+    verify_history(&mut tx,false,false).await?;
     if let Some((id,_)) = &history {
         let mut fault = tx.begin().await?;
         assert_eq!(sqlx::query("update live_setups set details=$2 where id=$1 and adaptive_generation_id<>$3")
@@ -2429,7 +2431,7 @@ pub async fn triangle_pair_fixture(pool:&PgPool,database:&str,p:&ActiveAdaptiveS
         let outcome = reconcile(&mut check).await?;
         assert_eq!(ack?,Ok(()));
         assert_eq!(outcome,if rollback { Outcome::Previous } else { Outcome::Confirmed });
-        verify_history(&mut check,!rollback).await?;
+        verify_history(&mut check,!rollback,false).await?;
         if outcome==Outcome::Previous {
             // A partial publication must never authorize the retry of both pages.
             let (old,(next,body,source),raw) = first;
@@ -2465,7 +2467,7 @@ pub async fn triangle_pair_fixture(pool:&PgPool,database:&str,p:&ActiveAdaptiveS
     let mut tx = reader.begin().await?;
     sqlx::query(snapshot).execute(&mut *tx).await?;
     assert_eq!(reconcile(&mut tx).await?,Outcome::Confirmed);
-    verify_history(&mut tx,true).await?;
+    verify_history(&mut tx,true,false).await?;
     let a = read_active_triangle(&mut tx,p,first.0.instrument_id).await?.unwrap();
     let b = read_active_triangle(&mut tx,p,second.0.instrument_id).await?.unwrap();
     for (saved,(old,(next,body,source),_)) in [(&a,first),(&b,second)] {
@@ -2473,6 +2475,58 @@ pub async fn triangle_pair_fixture(pool:&PgPool,database:&str,p:&ActiveAdaptiveS
         assert_eq!((saved.watermark,saved.emit_from),(old.watermark,old.emit_from));
     }
     tx.commit().await?;
+    if let (Some(raw),Some(other)) = (first.2,second.2) {
+        use super::outbox::{claim_notifications,finish_notification,NotificationOutcome};
+        let pending = async |tx:&mut Transaction<'_,Postgres>| -> Result<Value,DbError> {
+            Ok(sqlx::query_scalar("select jsonb_build_array(to_jsonb(l),to_jsonb(o)) from live_setups l
+                join adaptive_notification_outbox o on o.setup_id=l.id where l.adaptive_slot_id=$1
+                and l.adaptive_generation_id=$2 and l.details=$3")
+                .bind(p.slot_id).bind(p.generation_id).bind(json!(other)).fetch_one(&mut **tx).await?)
+        };
+        let mut guard = conn.begin().await?;
+        let unchanged = pending(&mut guard).await?;
+        let target:i32 = sqlx::query_scalar("select id from live_setups where adaptive_slot_id=$1
+            and adaptive_generation_id=$2 and details=$3")
+            .bind(p.slot_id).bind(p.generation_id).bind(json!(raw)).fetch_one(&mut *guard).await?;
+        // The global claimer skips these locked fixture rows, including the other direction's history.
+        sqlx::query("select id from adaptive_notification_outbox where setup_id<>$1 for update")
+            .bind(target).execute(&mut *guard).await?;
+        let worker = "triangle-pair-sent";
+        let jobs = claim_notifications(pool,worker,1).await?;
+        guard.rollback().await?;
+        assert_eq!(jobs.len(),1);
+        let job = &jobs[0];
+        assert_eq!(job.setup_id,i64::from(target));
+        assert_eq!(job.payload["raw"],json!(raw));
+        assert!(finish_notification(pool,worker,job,NotificationOutcome::Sent).await?);
+        for retry in [false,true] {
+            if retry {
+                assert_eq!(advance_triangle_pair(&mut conn,p,[second,first],false).await?,Err(first.0.instrument_id));
+            }
+            let mut check = reader.begin().await?;
+            sqlx::query(snapshot).execute(&mut *check).await?;
+            assert_eq!(reconcile(&mut check).await?,Outcome::Confirmed);
+            verify_history(&mut check,true,true).await?;
+            assert_eq!(pending(&mut check).await?,unchanged);
+            assert!(sqlx::query_scalar::<_,bool>("select exists(select 1 from live_setups l where l.id=$1
+                and notification_delivery_status='sent' and not exists(select 1 from adaptive_notification_outbox where setup_id=l.id))")
+                .bind(target).fetch_one(&mut *check).await?);
+            if !retry {
+                for sql in [
+                    "update live_setups set notification_delivery_status='pending' where id=$1",
+                    "update live_setups set recommendation=recommendation-'rawSignalAt' where id=$1",
+                    "update live_setups l set adaptive_generation_id=(select max(g.id) from continuous_generations g
+                        where g.slot_id=l.adaptive_slot_id and g.id<l.adaptive_generation_id) where l.id=$1",
+                ] {
+                    let mut fault = check.begin().await?;
+                    assert_eq!(sqlx::query(sql).bind(target).execute(&mut *fault).await?.rows_affected(),1);
+                    assert_eq!(reconcile(&mut fault).await?,Outcome::Conflict,"{sql}");
+                    fault.rollback().await?;
+                }
+            }
+            check.rollback().await?;
+        }
+    }
     Ok([a,b])
 }
 
@@ -2630,7 +2684,7 @@ pub async fn lost_triangle_ack_fixture(pool: &PgPool, database: &str, rollback_f
             .bind(slot).fetch_one(&mut **tx).await?;
         if &current == old && counts == (0,0) { return Ok(Outcome::Previous); }
         if &current != expected || counts != (1,if expired {0} else {1}) { return Ok(Outcome::Conflict); }
-        let exact = exact_triangle_publication(tx,profile,old,expected.cursor,signal,expired,600).await?;
+        let exact = exact_triangle_publication(tx,profile,old,expected.cursor,signal,expired,600,false).await?;
         Ok(if exact { Outcome::Confirmed } else { Outcome::Conflict })
     };
     let snapshot = "set transaction isolation level repeatable read";
