@@ -326,6 +326,8 @@ fn algorithm_dto(id: &str, stored: Option<Value>) -> Value {
         "version": identity.version,
         "description": description,
         "studyDirections": study_directions,
+        "continuousSupported": crate::continuous::research_control_algorithm(id),
+        "actualRefreshSupported": parameter_metadata::automatic_actual_supported(id),
         "params": params,
         "enabled": enabled,
         "fields": algorithm_fields(id),
@@ -416,7 +418,8 @@ fn directional_card_with(identity: AlgorithmIdentity, stored: Option<Value>, fix
         "description": "Поиск треугольников и вымпелов при распознавании, пробое или ретесте.",
         "studyDirections": [direction], "params": params, "fields": (schema.fields)(),
         "draftSupported": true, "manualSupported": true, "manualOnly": false,
-        "continuousSupported": true, "actualRefreshSupported": parameter_metadata::automatic_actual_supported(id),
+        "continuousSupported": crate::continuous::research_control_algorithm(id),
+        "actualRefreshSupported": parameter_metadata::automatic_actual_supported(id),
         "enabled": enabled, "liveSupport": catalog_live_support_with(id, fixed, adaptive), "externalName": external_name,
     }))
 }
@@ -1770,18 +1773,22 @@ mod tests {
             assert_eq!(schema.decode(defaults.clone()).unwrap(), defaults);
             let fields = (schema.fields)();
             assert!(!fields.as_array().unwrap().is_empty());
-            if let Some(entry) = algorithm_registration(id) {
+            let card = if let Some(entry) = algorithm_registration(id) {
                 assert_eq!(entry.identity, identity);
                 assert_eq!(entry.study_directions, directions);
                 assert!(schema.directional_metadata().is_none());
+                algorithm_dto(id, None)
             } else {
                 let card = directional_card_with(identity, None, false, false).unwrap();
-                assert_eq!(card["version"], version);
-                assert_eq!(card["studyDirections"], json!(directions));
                 assert_eq!(card["params"], defaults);
                 assert_eq!(card["fields"], fields);
                 assert_eq!(parameter_metadata::algorithm_direction(id), Some(directions[0]));
-            }
+                card
+            };
+            assert_eq!(card["version"], version);
+            assert_eq!(card["studyDirections"], json!(directions));
+            assert_eq!(card["continuousSupported"], true, "{id}");
+            assert_eq!(card["actualRefreshSupported"], identity != RESISTANCE_SHORT_IDENTITY, "{id}");
         }
         assert_eq!(seen.len(), expected.len());
         assert!(resolve_manual("unknown-algorithm").is_none());

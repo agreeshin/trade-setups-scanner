@@ -147,8 +147,8 @@ fn research_algorithm(id: &str) -> bool {
     research_algorithm_with(id, setups_domain::parameter_metadata::directional_adaptive_enabled())
 }
 
-fn research_control_algorithm(id: &str) -> bool {
-    research_algorithm(id) || crate::optimization::triangle_direction(id).is_some()
+pub(crate) fn research_control_algorithm(id: &str) -> bool {
+    crate::controls::continuous_adapter(id).is_some() || crate::optimization::triangle_direction(id).is_some()
 }
 
 // HTTP research admission is separate from the legacy numeric optimizer registry.

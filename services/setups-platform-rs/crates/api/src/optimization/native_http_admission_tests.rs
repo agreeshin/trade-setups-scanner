@@ -360,6 +360,11 @@ async fn triangle_catalog_pg_manual_and_drafts() {
         let cards = catalog["algorithms"].as_array().unwrap();
         assert_eq!(cards.len(), 5);
         assert_eq!(&cards[..3], rows.as_slice());
+        for card in cards {
+            let id = card["id"].as_str().unwrap();
+            assert_eq!(card["continuousSupported"], true, "{id}");
+            assert_eq!(card["actualRefreshSupported"], id != RESISTANCE_SHORT_ALGORITHM_ID, "{id}");
+        }
         let mut saved_drafts = Vec::new();
         for (triangle, id, direction, params, fields) in [
             (&cards[3], "triangles_bullish", "long", json!(DirectionalTrianglesParams::<true>::default()), DirectionalTrianglesParams::<true>::fields()),
