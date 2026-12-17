@@ -240,15 +240,7 @@ async fn check_directional_prefix<const B: bool>(pool: &PgPool, candidate: &live
     let first_signal = both || (multi && gap==Some(13));
     let through = page_end + if multi && batch {2000*60} else {0};
     let second_end = through + if both { 16*60 } else { 120 };
-    // Mirrored five-pivot fixture from the detector tests, with confirmation at the anchor.
-    let rows = [(72,68,70),(102,98,100),(120,98,100),(102,98,100),
-        (102,80,100),(102,98,100),(120,98,100),(102,98,100),(102,88,100),(102,98,100),
-        (120,98,100),(102,98,100),(145,98,100),(145,98,140),(145,139,140),(145,90,135)]
-        .map(|(h,l,c)| {
-        let (h,l,c) = if B {(h,l,c)} else {(200-l,200-h,200-c)};
-        let f = |n:i128| Fixed::from_units(n * Fixed::SCALE).unwrap();
-        TriangleMinute { open:Some(f(c)),high:f(h),low:f(l),close:f(c),volume:f(1) }
-    });
+    let rows = directional_rows::<B>();
     let tie_start = anchor-84*60;
     let mut wick = rows[14];
     let offset = |v: Fixed| Fixed::from_units(v.units()+(if B {54} else {-54})*Fixed::SCALE).unwrap();
@@ -1024,6 +1016,89 @@ async fn check_directional_prefix<const B: bool>(pool: &PgPool, candidate: &live
 }
 
 #[cfg(feature = "replay-test-support")]
+fn directional_rows<const B: bool>() -> [setups_indicators::TriangleMinute;16] {
+    use setups_indicators::{Fixed, TriangleMinute};
+    // Mirrored five-pivot fixture from the detector tests, with confirmation at the anchor.
+    [(72,68,70),(102,98,100),(120,98,100),(102,98,100),
+        (102,80,100),(102,98,100),(120,98,100),(102,98,100),(102,88,100),(102,98,100),
+        (120,98,100),(102,98,100),(145,98,100),(145,98,140),(145,139,140),(145,90,135)]
+        .map(|(h,l,c)| {
+        let (h,l,c) = if B {(h,l,c)} else {(200-l,200-h,200-c)};
+        let f = |n:i128| Fixed::from_units(n * Fixed::SCALE).unwrap();
+        TriangleMinute { open:Some(f(c)),high:f(h),low:f(l),close:f(c),volume:f(1) }
+    })
+}
+
+#[cfg(feature = "replay-test-support")]
+fn directional_winner() -> Value {
+    json!({"signalMode":"recognition","timeframes":["2m","1m"],"atrPeriod":2,
+        "leftBars":1,"rightBars":1,"minHeightAtr":1,"minWaveAtr":0.2,"breakoutAtr":0,"minCompressionPct":20})
+}
+
+#[cfg(feature = "replay-test-support")]
+async fn supervised_first_page<const B: bool>(pool:&PgPool, warmup:&Warmup) {
+    use axum::{Json, Router, extract::Query, routing::{get,post}};
+    use crate::live::VerifiedHistory;
+    use setups_detector::triangles::TriangleDetector;
+    use setups_mdclient::{CatalogInstrument,MarketDataClient};
+    let permit = warmup.supervisor.permit();
+    let p = &warmup.pending.profile;
+    let end = warmup.lease.initialization.anchor_close_unix;
+    let from = end-12*60;
+    let id = 42;
+    let instrument = CatalogInstrument {id,exchange:"test".into(),category:"linear".into(),symbol:"ABC".into(),status:"active".into()};
+    let rows = directional_rows::<B>();
+    let app = Router::new().route("/v1/candles",get(move |Query(q):Query<std::collections::HashMap<String,i64>>| async move {
+        assert_eq!((q["instrumentId"],q["fromUnix"],q["toUnix"],q["limit"]),(id,from,end,12));
+        let candles:Vec<_> = rows[..12].iter().enumerate().map(|(i,c)| json!({"instrumentId":id,"source":"fixture",
+            "openTimeUnix":from+i as i64*60,"open":c.open.unwrap().to_string(),"high":c.high.to_string(),
+            "low":c.low.to_string(),"close":c.close.to_string(),"volume":"1","quoteTurnover":"0"})).collect();
+        Json(json!({"candles":candles,"nextCursorUnix":null}))
+    })).route("/v1/candles/tail-batch",post(move |Json(body):Json<Value>| async move {
+        let guard = &body["readGuards"][0];
+        let token = json!({"epoch":"fixture","revision":"1"});
+        assert_eq!(guard["instrumentId"],id);
+        if !guard["previous"].is_null() {
+            assert_eq!(guard["previous"],token);
+            assert_eq!((&guard["fromUnix"],&guard["toUnix"]),(&json!(from),&json!(end)));
+        }
+        Json(json!({"checkedAt":"fixture","instruments":[{"instrumentId":id,"status":"known",
+            "earliestStoredOpenTimeUnix":from,"latestStoredOpenTimeUnix":end-60,"candles":[],
+            "missingRanges":[{"fromUnix":body["fromUnix"],"toUnix":body["toUnix"]}],
+            "readGuard":{"status":"valid","token":token}}]}))
+    }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let market = MarketDataClient::new(format!("http://{}",listener.local_addr().unwrap()),"fixture");
+    let (at,body,source,last) = tokio::select! {
+        result = async {
+            permit.confirmed_lease(&warmup.lease).unwrap();
+            let cold = VerifiedHistory::capture_waiting_triangle::<B>(&market,&instrument,p,end,end).await.unwrap().unwrap();
+            assert_eq!(cold.cursor,from);
+            permit.check().unwrap();
+            VerifiedHistory::catch_up_triangle::<B>(&market,&instrument,&cold,end).await.unwrap()
+        } => result,
+        result = async { axum::serve(listener,app).await } => panic!("loopback stopped: {result:?}"),
+    };
+    assert_eq!((at,last),(end,Some(end)));
+    let lease = permit.confirmed_lease(&warmup.lease).unwrap();
+    assert!(live::save_pending_triangle(pool,&lease,id,&source,&body).await.unwrap());
+    permit.progress();
+    permit.check().unwrap();
+    let saved = live::read_pending_triangle(pool,&lease,id).await.unwrap().unwrap();
+    let mut reference = TriangleDetector::new_directional::<B>(serde_json::from_value(p.params.clone()).unwrap(),from).unwrap();
+    let mut recognized = Vec::new();
+    for (i,row) in rows[..12].iter().enumerate() {
+        recognized.extend(reference.step(from+i as i64*60,Some(*row)).unwrap());
+    }
+    assert_eq!(recognized.len(),1);
+    assert_eq!(recognized[0].close_time_unix,end);
+    let expected = live::triangle_body(reference.encode_checkpoint(&source).unwrap(),live::triangle_gap(&p.analytics).unwrap(),p.generation_id,Some(end));
+    assert_eq!(saved,(source,end,expected));
+    assert_eq!(sqlx::query_as::<_,(i64,i64)>("select (select count(*) from live_setups),(select count(*) from adaptive_notification_outbox)")
+        .fetch_one(pool).await.unwrap(),(0,0));
+}
+
+#[cfg(feature = "replay-test-support")]
 #[tokio::test]
 #[ignore = "requires isolated TEST_DATABASE_URL ending _test with CREATEDB"]
 async fn directional_mixed_rotor_pg() {
@@ -1077,7 +1152,7 @@ async fn directional_mixed_rotor_pg() {
                 spec["fromUnix"] = json!(0);
                 spec["seed"] = json!(7);
                 spec["algorithmParams"] = json!({});
-                directional_outcome(spec,json!({"atrPeriod":2}),setups_optimizer::TrendMode::Mean,false,None)
+                directional_outcome(spec,directional_winner(),setups_optimizer::TrendMode::Mean,false,Some(12))
             };
             let study:i64 = sqlx::query_scalar("insert into optimization_studies(owner_id,algorithm_id,status,spec,progress,origin) values($1,$2,'completed',$3,'{}','continuous') returning id")
                 .bind(owner).bind(id).bind(&spec).fetch_one(&pool).await.unwrap();
@@ -1152,6 +1227,11 @@ async fn directional_mixed_rotor_pg() {
                 assert_eq!((same.lease.attempt,same.lease.token,same.lease.attempt_deadline_unix,&same.lease.initialization),
                     (lease.attempt,lease.token,lease.attempt_deadline_unix,&lease.initialization));
                 assert_eq!(same.pending.profile.live_initialization.as_ref(),Some(&lease.initialization));
+                match same.pending.profile.direction.as_str() {
+                    "long" => supervised_first_page::<true>(&pool,same).await,
+                    "short" => supervised_first_page::<false>(&pool,same).await,
+                    other => panic!("unexpected direction: {other}"),
+                }
                 let peer = roster[2-i].claim_metadata();
                 assert!(live::claim_directional_fixture(&pool,&peer,"contender",base+3600).await.unwrap().is_none());
                 assert_eq!(snapshot(&pool,peer.profile.generation_id).await["attempt"],0);
@@ -1321,8 +1401,7 @@ async fn directional_case(fresh: bool, rollback_first: Option<bool>, revise_sign
             if multi {
                 for symbol in ["ZZZ","WAIT"] { spec["instruments"].as_array_mut().unwrap().push(json!({"exchange":"test","category":"linear","symbol":symbol})); }
             }
-            let mut params = json!({"signalMode":"recognition","timeframes":["2m","1m"],"atrPeriod":2,
-                "leftBars":1,"rightBars":1,"minHeightAtr":1,"minWaveAtr":0.2,"breakoutAtr":0,"minCompressionPct":20});
+            let mut params = directional_winner();
             if let Some(frames) = frames {
                 params["signalMode"] = json!("retest");
                 params["timeframes"] = json!(frames);
