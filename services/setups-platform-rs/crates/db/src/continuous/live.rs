@@ -2313,6 +2313,8 @@ async fn exact_triangle_publication(tx:&mut Transaction<'_,Postgres>,profile:&Ac
           and l.recommendation=$10 and l.external_name=$11 and l.close_price=$12 and l.close_time=to_timestamp($13)
           and l.open_time=l.close_time-interval '60 seconds' and l.expectancy_artifact_id is null
           and case when $14 then l.notification_delivery_status='expired' and o.id is null
+              when $19 and l.notification_delivery_status='expired' then o.id is null
+                and l.notification_delivery_updated_at is not null
               when $19 and l.notification_delivery_status='sent' then o.id is null
                 and l.notification_delivery_updated_at is not null and l.notification_delivery_error is null
               when $19 and l.notification_delivery_status='failed' then o.id is null
@@ -2485,23 +2487,11 @@ pub async fn triangle_pair_fixture(pool:&PgPool,database:&str,p:&ActiveAdaptiveS
         assert_eq!((saved.watermark,saved.emit_from),(old.watermark,old.emit_from));
     }
     tx.commit().await?;
-    if let (Some(raw),Some(other)) = (first.2,second.2) {
+    if let Some(raw) = first.2 {
         use super::outbox::{claim_notifications,finish_notification,NotificationOutcome};
-        let pending = async |tx:&mut Transaction<'_,Postgres>| -> Result<Value,DbError> {
-            Ok(sqlx::query_scalar("select jsonb_build_array(to_jsonb(l),to_jsonb(o)) from live_setups l
-                join adaptive_notification_outbox o on o.setup_id=l.id where l.adaptive_slot_id=$1
-                and l.adaptive_generation_id=$2 and l.details=$3")
-                .bind(p.slot_id).bind(p.generation_id).bind(json!(other)).fetch_one(&mut **tx).await?)
-        };
-        let mut guard = conn.begin().await?;
-        let unchanged = pending(&mut guard).await?;
         let target:i32 = sqlx::query_scalar("select id from live_setups where adaptive_slot_id=$1
             and adaptive_generation_id=$2 and details=$3")
-            .bind(p.slot_id).bind(p.generation_id).bind(json!(raw)).fetch_one(&mut *guard).await?;
-        let retry_target:i32 = sqlx::query_scalar("select id from live_setups where adaptive_slot_id=$1
-            and adaptive_generation_id=$2 and details=$3")
-            .bind(p.slot_id).bind(p.generation_id).bind(json!(other)).fetch_one(&mut *guard).await?;
-        guard.rollback().await?;
+            .bind(p.slot_id).bind(p.generation_id).bind(json!(raw)).fetch_one(&mut *conn).await?;
         let worker = "triangle-pair-delivery";
         let try_claim = async |target:i32| {
             let mut locker = pool.acquire().await?;
@@ -2515,6 +2505,59 @@ pub async fn triangle_pair_fixture(pool:&PgPool,database:&str,p:&ActiveAdaptiveS
             assert!(jobs.len()<=1);
             Ok::<_,DbError>(jobs.pop())
         };
+        let Some(other) = second.2 else {
+            // Unlike expiry at insert, this job was actually queued. Only move its deadline.
+            let mut expected:Value = sqlx::query_scalar("select to_jsonb(l) from live_setups l
+                join adaptive_notification_outbox o on o.setup_id=l.id where l.id=$1
+                and l.notification_delivery_status='pending' and o.attempts=0 and o.lease_owner is null
+                and o.expires_at>clock_timestamp() and o.expires_at=l.close_time+interval '600 seconds'")
+                .bind(target).fetch_one(&mut *conn).await?;
+            assert_eq!(sqlx::query("update adaptive_notification_outbox set expires_at=clock_timestamp()
+                where setup_id=$1 and slot_id=$2 and generation_id=$3 and attempts=0 and expires_at>clock_timestamp()")
+                .bind(target).bind(p.slot_id).bind(p.generation_id).execute(&mut *conn).await?.rows_affected(),1);
+            assert!(try_claim(target).await?.is_none());
+            expected["notification_delivery_status"]=json!("expired");
+            for replay in [false,true] {
+                if replay {
+                    assert_eq!(advance_triangle_pair(&mut conn,p,[second,first],false).await?,Err(first.0.instrument_id));
+                }
+                let mut check = reader.begin().await?;
+                sqlx::query(snapshot).execute(&mut *check).await?;
+                assert_eq!(reconcile(&mut check).await?,Outcome::Confirmed);
+                verify_history(&mut check,true,1).await?;
+                let actual:Value = sqlx::query_scalar("select to_jsonb(l) from live_setups l where l.id=$1
+                    and not exists(select 1 from adaptive_notification_outbox where setup_id=l.id)")
+                    .bind(target).fetch_one(&mut *check).await?;
+                if !replay {
+                    expected["notification_delivery_updated_at"]=actual["notification_delivery_updated_at"].clone();
+                    for sql in [
+                        "update live_setups set notification_delivery_status='pending' where id=$1",
+                        "update live_setups set recommendation=recommendation-'rawSignalAt' where id=$1",
+                        "update live_setups set details=details-'direction' where id=$1",
+                    ] {
+                        let mut fault = check.begin().await?;
+                        assert_eq!(sqlx::query(sql).bind(target).execute(&mut *fault).await?.rows_affected(),1);
+                        assert_eq!(reconcile(&mut fault).await?,Outcome::Conflict,"{sql}");
+                        fault.rollback().await?;
+                    }
+                }
+                assert_eq!(actual,expected);
+                check.rollback().await?;
+            }
+            return Ok([a,b]);
+        };
+        let pending = async |tx:&mut Transaction<'_,Postgres>| -> Result<Value,DbError> {
+            Ok(sqlx::query_scalar("select jsonb_build_array(to_jsonb(l),to_jsonb(o)) from live_setups l
+                join adaptive_notification_outbox o on o.setup_id=l.id where l.adaptive_slot_id=$1
+                and l.adaptive_generation_id=$2 and l.details=$3")
+                .bind(p.slot_id).bind(p.generation_id).bind(json!(other)).fetch_one(&mut **tx).await?)
+        };
+        let mut guard = conn.begin().await?;
+        let unchanged = pending(&mut guard).await?;
+        let retry_target:i32 = sqlx::query_scalar("select id from live_setups where adaptive_slot_id=$1
+            and adaptive_generation_id=$2 and details=$3")
+            .bind(p.slot_id).bind(p.generation_id).bind(json!(other)).fetch_one(&mut *guard).await?;
+        guard.rollback().await?;
         let claim = async |target:i32| {
             let job = try_claim(target).await?.expect("expected a claimable notification");
             assert_eq!(job.setup_id,i64::from(target));
