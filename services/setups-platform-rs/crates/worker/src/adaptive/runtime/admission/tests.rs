@@ -1055,9 +1055,16 @@ async fn supervised_first_page<const B: bool>(pool:&PgPool, warmup:&Warmup,
     let rows = directional_rows::<B>();
     let restoring = previous.is_some();
     let through = end+4*60;
-    let (read,seen) = tokio::sync::watch::channel(false);
+    let mut corrected = rows;
+    corrected[13].close = rows[12].close;
+    assert_ne!(corrected[13].close,rows[13].close);
+    let (read,seen) = tokio::sync::watch::channel(0u8);
     let app = Router::new().route("/v1/candles",get(move |Query(q):Query<std::collections::HashMap<String,i64>>| {
-        assert!(!read.send_replace(true));
+        read.send_modify(|count| *count+=1);
+        let count = *read.borrow();
+        assert!(count==1 || (repair && count==2));
+        let retry = count==2;
+        let rows = if retry { corrected } else { rows };
         async move {
         let (start,stop,page) = if restoring { (end,through,&rows[12..]) } else { (from,end,&rows[..12]) };
         assert_eq!((q["instrumentId"],q["fromUnix"],q["toUnix"],q["limit"]),(id,start,stop,page.len() as i64));
@@ -1068,11 +1075,12 @@ async fn supervised_first_page<const B: bool>(pool:&PgPool, warmup:&Warmup,
         Json(json!({"candles":candles,"nextCursorUnix":null}))
         }
     })).route("/v1/candles/tail-batch",post(move |Json(body):Json<Value>| {
-        let extended = restoring && *seen.borrow();
-        let guarded_end = if extended { through } else { end };
+        let reads = *seen.borrow();
         async move {
         let guard = &body["readGuards"][0];
-        let token = json!({"epoch":"fixture","revision":"1"});
+        let extended = restoring && reads>0 && !(repair && reads==1 && guard["toUnix"]==end);
+        let guarded_end = if extended { through } else { end };
+        let token = json!({"epoch":"fixture","revision":if extended && reads==2 {"2"} else {"1"}});
         assert_eq!(guard["instrumentId"],id);
         assert!(!restoring || !guard["previous"].is_null());
         if !guard["previous"].is_null() {
@@ -1080,8 +1088,8 @@ async fn supervised_first_page<const B: bool>(pool:&PgPool, warmup:&Warmup,
             assert_eq!((&guard["fromUnix"],&guard["toUnix"]),(&json!(from),&json!(guarded_end)));
         }
         // Revision 2 repairs the second new minute while the page is in flight.
-        let changed = repair && extended;
-        let overlap = changed && end+60 < guard["toUnix"].as_i64().unwrap()
+        let changed = repair && reads>0;
+        let overlap = changed && guard["previous"]["revision"]=="1" && end+60 < guard["toUnix"].as_i64().unwrap()
             && end+120 > guard["fromUnix"].as_i64().unwrap();
         let token = if changed { json!({"epoch":"fixture","revision":"2"}) } else { token };
         Json(json!({"checkedAt":"fixture","instruments":[{"instrumentId":id,"status":"known",
@@ -1115,30 +1123,48 @@ async fn supervised_first_page<const B: bool>(pool:&PgPool, warmup:&Warmup,
         permit.check().unwrap();
         assert!(live::save_pending_triangle(pool,&lease,id,source,body).await.unwrap());
         permit.check().unwrap();
-        let page = tokio::select! {
-            result = async {
+        let read_page = async |token:setups_mdclient::TailReadToken| {
+                let revision = token.revision.clone();
                 let page = market.chart_canonical_page(&CandlesQuery { instrument_id:id,from_unix:*cursor,
                     to_unix:through,after_unix:None,limit:Some(4) }).await.unwrap();
                 assert!(page.next_cursor_unix.is_none());
                 assert_eq!(page.candles.len(),4);
+                let expected = if revision=="2" { corrected[13] } else { rows[13] };
+                assert_eq!(page.candles[1].candle.close,expected.close.to_string());
                 let confirmed = VerifiedHistory::verify_fixture(&market,&instrument,source,Some(token),through,through).await?;
-                assert_eq!(VerifiedHistory::snapshot(id,&confirmed).unwrap(),source.snapshot);
-                Ok::<_,crate::WorkerError>(page)
-            } => result,
+                assert_eq!(confirmed.revision,revision);
+                Ok::<_,crate::WorkerError>((page,confirmed))
+        };
+        let page = tokio::select! {
+            result = read_page(token) => result,
             result = &mut server => panic!("loopback stopped: {result:?}"),
         };
-        let page = match page {
+        let (page,confirmed) = match page {
             Err(error) if repair => {
                 assert!(error.to_string().contains("triangle history changed or unproven"),"{error}");
                 permit.confirmed_lease(&warmup.lease).unwrap();
                 assert_eq!(restored.next_open_at(),*cursor);
                 assert_eq!(restored.encode_checkpoint(source).unwrap(),bytes);
                 assert_eq!(live::read_pending_triangle(pool,&lease,id).await.unwrap().as_ref(),Some(original));
-                return saved;
+                tokio::select! {
+                    result = async {
+                        let retry = VerifiedHistory::verify_fixture(&market,&instrument,source,None,*cursor,*cursor).await.unwrap();
+                        assert_eq!(retry.revision,"2");
+                        permit.check().unwrap();
+                        read_page(retry).await.unwrap()
+                    } => result,
+                    result = &mut server => panic!("loopback stopped: {result:?}"),
+                }
             }
-            result => result.unwrap(),
+            result => {
+                assert!(!repair,"extended guard accepted a repaired minute");
+                result.unwrap()
+            }
         };
-        assert!(!repair,"extended guard accepted a repaired minute");
+        let mut current = source.clone();
+        current.snapshot = VerifiedHistory::snapshot(id,&confirmed).unwrap();
+        if repair { assert_ne!(current.snapshot,source.snapshot); } else { assert_eq!(current.snapshot,source.snapshot); }
+        let rows = if repair { corrected } else { rows };
         let candles:Vec<_> = page.candles.into_iter().map(|r| {
             let c = r.candle;
             SnapshotCandle { instrument_id:r.instrument_id,open_time_unix:c.open_time_unix,open:c.open,
@@ -1153,12 +1179,14 @@ async fn supervised_first_page<const B: bool>(pool:&PgPool, warmup:&Warmup,
                 permit.check().unwrap();
                 let (open,candle) = minutes.next().unwrap().unwrap();
                 assert_eq!(open,at);
-                assert_eq!(restored.step(open,Some(candle.unwrap().into())).unwrap(),expected);
+                let candle = candle.unwrap();
+                assert_eq!(candle.close,row.close);
+                assert_eq!(restored.step(open,Some(candle.into())).unwrap(),expected);
             }
         }
         assert!(minutes.next().is_none());
         assert_eq!(restored.next_open_at(),through);
-        assert_eq!(restored.encode_checkpoint(source).unwrap(),reference.encode_checkpoint(source).unwrap());
+        assert_eq!(restored.encode_checkpoint(&current).unwrap(),reference.encode_checkpoint(&current).unwrap());
         permit.confirmed_lease(&warmup.lease).unwrap();
         assert_eq!(live::read_pending_triangle(pool,&lease,id).await.unwrap().as_ref(),Some(original));
         return saved;
