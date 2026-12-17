@@ -1090,12 +1090,24 @@ async fn supervised_first_page<const B: bool>(pool:&PgPool, warmup:&Warmup,
         assert_eq!(VerifiedHistory::snapshot(id,&token).unwrap(),source.snapshot);
         let (bytes,last) = live::triangle_parts(body,live::triangle_gap(&p.analytics).unwrap(),p.generation_id,source.canonical_start,end).unwrap();
         let params = serde_json::from_value::<setups_domain::triangles::DirectionalTrianglesParams<B>>(p.params.clone()).unwrap();
-        let restored = TriangleDetector::from_directional_checkpoint(bytes,source,&params,end).unwrap();
+        let mut restored = TriangleDetector::from_directional_checkpoint(bytes,source,&params,end).unwrap();
         assert_eq!((restored.next_open_at(),last),(end,Some(end)));
         assert_eq!(restored.encode_checkpoint(source).unwrap(),bytes);
         assert!(!live::save_pending_triangle(pool,old,id,source,body).await.unwrap());
         permit.check().unwrap();
         assert!(live::save_pending_triangle(pool,&lease,id,source,body).await.unwrap());
+        let mut reference = TriangleDetector::new_directional::<B>(params,from).unwrap();
+        for (i,row) in rows.iter().enumerate() {
+            let at = from+i as i64*60;
+            let expected = reference.step(at,Some(*row)).unwrap();
+            if at >= *cursor {
+                permit.check().unwrap();
+                assert_eq!(restored.step(at,Some(*row)).unwrap(),expected);
+            }
+        }
+        assert_eq!(restored.next_open_at(),end+4*60);
+        assert_eq!(restored.encode_checkpoint(source).unwrap(),reference.encode_checkpoint(source).unwrap());
+        permit.confirmed_lease(&warmup.lease).unwrap();
         assert_eq!(live::read_pending_triangle(pool,&lease,id).await.unwrap().as_ref(),Some(original));
         return saved;
     }
