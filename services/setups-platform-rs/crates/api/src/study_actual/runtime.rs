@@ -542,7 +542,8 @@ pub(crate) async fn schedule_ticket(
             }
             Err(Resource) => return db::continuous::backoff(&state.pool, &ticket, "resource_limit").await,
             Err(Timeout) => return db::continuous::backoff(&state.pool, &ticket, "market_data_unavailable").await,
-            Err(Market(code) | Ineligible(code @ ("study_actual_storage_unavailable" | "study_presentation_source_unavailable" | "combined_cutoff_invalid"))) => {
+            Err(Market(code) | Ineligible(code @ ("study_actual_storage_unavailable" | "study_presentation_source_unavailable"
+                | "study_actual_generation_pending" | "combined_cutoff_invalid"))) => {
                 return db::continuous::backoff(&state.pool, &ticket, code).await;
             }
             Err(Ineligible(code)) => {

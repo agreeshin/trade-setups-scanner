@@ -3650,15 +3650,24 @@ mod evaluation_tests {
     #[ignore = "requires fresh triangle_frozen_continuous_test on native-http-admission socket"]
     async fn directional_continuous_frozen_pg_offline() {
         // Keep the combined lifecycle fixture off the test thread's stack.
-        Box::pin(directional_frozen_scenarios()).await;
+        Box::pin(directional_frozen_scenarios(false)).await;
     }
 
-    async fn directional_frozen_scenarios() {
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "requires fresh triangle_actual_chain_test and all directional adaptive flags"]
+    async fn directional_continuous_actual_pg() {
+        assert!(setups_domain::parameter_metadata::directional_adaptive_enabled());
+        Box::pin(directional_frozen_scenarios(true)).await;
+    }
+
+    async fn directional_frozen_scenarios(automatic_actual: bool) {
         use crate::continuous::{ContinuousRuntimeConfig, frozen::{directional, identity}, normalize_config, runtime::acquire_directional_snapshot};
         use crate::resources::ComputeBudget;
         use setups_db::continuous::{self as db, scheduler, recovery};
         use std::sync::Arc;
-        let pool = crate::optimization::native_http_admission_tests::isolated_pool("triangle_frozen_continuous_test").await;
+        let pool = crate::optimization::native_http_admission_tests::isolated_pool(if automatic_actual {
+            "triangle_actual_chain_test"
+        } else { "triangle_frozen_continuous_test" }).await;
         let mut runtime = ContinuousRuntimeConfig::default();
         runtime.optimizer.max_working_bytes = 32 << 20;
         runtime.optimizer.max_snapshot_bytes = 8 << 30;
@@ -3666,6 +3675,7 @@ mod evaluation_tests {
         let cancel = CancellationToken::new();
         let mut previous_gate = None;
         let mut previous_batch = None;
+        let mut automatic_actualized = Vec::new();
         for ((id, side, losses, threshold, min_closed, expired, integrated), interrupt_search, unified, via_owner, acquisition, manual_retry) in [("triangles_bullish", "long"), ("triangles_bearish", "short")]
             .into_iter().flat_map(|(id, side)| [(0,1.125), (0,1.5), (1,1.125), (3,1.125), (1,1.5), (3,1.5)]
                 .map(|(losses,threshold)| (id, side, losses, threshold, 1, false, false)).into_iter()
@@ -3678,6 +3688,10 @@ mod evaluation_tests {
                 .chain([((id,side,0,1.125,1,false,false),false,false,true,None)])
                 .map(|(case,interrupt,unified,owner,acquisition)| (case,interrupt,unified,owner,acquisition,false))
                 .chain([((id,side,0,1.125,1,false,true),true,true,true,None,true)])) {
+            if automatic_actual && !(integrated && !interrupt_search && !unified && threshold == 1.125 && min_closed == 1) {
+                continue;
+            }
+            let owner = if automatic_actual { "admin" } else { id };
             let market = mixed_market().1;
             let config = serde_json::from_value(json!({
                 "minMeanExpectancy":threshold,
@@ -3688,13 +3702,13 @@ mod evaluation_tests {
                     "instruments":market.instruments,"algorithmParams":market.algorithm_params,"analyticsParams":market.analytics_params}
             })).unwrap();
             let config = normalize_config(config, id, &runtime.optimizer).unwrap();
-            assert!(db::configure(&pool,id,id,&json!(config),&[0.6]).await.unwrap());
-            assert!(db::start(&pool,id,id).await.unwrap());
+            assert!(db::configure(&pool,owner,id,&json!(config),&[0.6]).await.unwrap());
+            assert!(db::start(&pool,owner,id).await.unwrap());
             let lease = scheduler::claim_owner(&pool,"first").await.unwrap().unwrap();
             if via_owner && !interrupt_search {
                 assert_eq!(lease.owner_id,id);
                 assert_eq!(Box::pin(first_queued_study(&pool,&lease,&runtime)).await.algorithm_id,id);
-                assert!(db::stop(&pool,id,id).await.unwrap());
+                assert!(db::stop(&pool,owner,id).await.unwrap());
                 scheduler::drain_stops(&pool,&lease).await.unwrap();
                 scheduler::release(&pool,&lease).await.unwrap();
                 continue;
@@ -3745,7 +3759,7 @@ mod evaluation_tests {
                 offline(&job,deadline+chrono::Duration::hours(1),&cancel,&shutdown).await.unwrap();
                 assert_eq!(read().await,saved);
                 ComputeBudget::process().assert_compute_released();
-                assert!(db::stop(&pool,id,id).await.unwrap());
+                assert!(db::stop(&pool,owner,id).await.unwrap());
                 scheduler::drain_stops(&pool,&lease).await.unwrap();
                 scheduler::release(&pool,&lease).await.unwrap();
                 continue;
@@ -3818,7 +3832,7 @@ mod evaluation_tests {
                 let handoffs = async || sqlx::query_as::<_,(String,bool)>("select xmin::text,
                     owner_id=$2 and slot_id=$3 and status='pending' and version=1 and error is null
                     from adaptive_profile_handoffs where generation_id=$1")
-                    .bind(job.generation_id).bind(id).bind(job.slot_id).fetch_all(&pool).await.unwrap();
+                    .bind(job.generation_id).bind(owner).bind(job.slot_id).fetch_all(&pool).await.unwrap();
                 let now = deadline - chrono::Duration::seconds(5);
                 let stopped = CancellationToken::new();
                 stopped.cancel();
@@ -3855,7 +3869,7 @@ mod evaluation_tests {
                     if winner {
                         assert_eq!(saved.7["meanExpectancy"],1.125);
                         assert!(saved.6.is_some());
-                        let original = setups_db::study_display::original_observed(&pool,id,job.study_id,saved.4,"UTC").await.unwrap().unwrap();
+                        let original = setups_db::study_display::original_observed(&pool,owner,job.study_id,saved.4,"UTC").await.unwrap().unwrap();
                         assert_eq!(original.daily[0].mean_r,Some(2.));
                     } else { assert_eq!(saved.7,json!({"best":null,"reason":"no_winner"})); }
                     assert!(run(&job,now,&cancel,&shutdown).await.is_err());
@@ -3863,7 +3877,7 @@ mod evaluation_tests {
                     assert_eq!(committed().await,saved);
                     assert_eq!(handoffs().await,pending);
                     budget.assert_compute_released();
-                    assert!(db::stop(&pool,id,id).await.unwrap());
+                    assert!(db::stop(&pool,owner,id).await.unwrap());
                     scheduler::drain_stops(&pool,&next).await.unwrap();
                     scheduler::release(&pool,&next).await.unwrap();
                     continue;
@@ -3938,7 +3952,11 @@ mod evaluation_tests {
                         where g.id=$1 and e.source_study_id=g.study_id and b.expectancy_artifact_id=e.id")
                         .bind(job.generation_id).fetch_one(&pool).await.unwrap();
                     let before = archive().await;
-                    let read = async || setups_db::study_display::original_observed(&pool,id,job.study_id,Some(before.0),"UTC").await.unwrap().unwrap();
+                    if automatic_actual {
+                        assert_eq!(crate::study_actual::model::original_source(&pool,job.study_id,owner).await.err(),
+                            Some("study_actual_generation_pending"));
+                    }
+                    let read = async || setups_db::study_display::original_observed(&pool,owner,job.study_id,Some(before.0),"UTC").await.unwrap().unwrap();
                     let original = read().await;
                     let link = async |artifact: Option<i64>| sqlx::query("update replay_batches set expectancy_artifact_id=$2 where id=$1")
                         .bind(saved.0.unwrap()).bind(artifact).execute(&pool).await.unwrap();
@@ -3953,7 +3971,7 @@ mod evaluation_tests {
                         where g.id=$1 and g.status='completed' and g.phase='completed' and g.accepted=$3 and g.result=$2
                         and p.active_generation_id is null and p.active_study_id is null and p.phase='queued'
                         and not exists(select 1 from continuous_runtime_artifacts where generation_id=g.id)
-                        and not exists(select 1 from continuous_frozen_chunks where generation_id=g.id)")
+                         and not exists(select 1 from continuous_frozen_chunks where generation_id=g.id)")
                         .bind(job.generation_id).bind(&first.result).bind(first.accepted).fetch_one(&pool).await.unwrap();
                     finish_winner(&resumed).await.unwrap();
                     let committed = completed().await;
@@ -3971,6 +3989,65 @@ mod evaluation_tests {
                     assert_eq!(after.source_identity,original.source_identity);
                     assert_eq!(json!(after.daily),json!(original.daily));
                     assert_eq!(after.daily[0].mean_r,Some(2.));
+                    if automatic_actual {
+                        use crate::study_actual::model::Source;
+                        use setups_db::study_actual as actual_db;
+                        use tower::ServiceExt;
+                        assert!(sqlx::query_scalar::<_,bool>("select s.origin='continuous' and g.expectancy_artifact_id is not null
+                            and e.source_study_id=s.id and o.artifact_id=e.id from optimization_studies s
+                            join continuous_generations g on g.id=s.continuous_generation_id
+                            join study_expectancy_artifacts e on e.id=g.expectancy_artifact_id
+                            join study_original_outcomes o on o.artifact_id=e.id where s.id=$1 and s.owner_id='admin'")
+                            .bind(job.study_id).fetch_one(&pool).await.unwrap());
+                        let actual_db::continuous::Configure::Saved(settings)=actual_db::continuous::configure(
+                            &pool,"admin",id,1,true,"1970-01-01","UTC").await.unwrap() else { panic!("directional automatic actual configure") };
+                        sqlx::query("update study_actual_continuous set next_due_at=to_timestamp(0) where owner_id='admin' and algorithm_id=$1")
+                            .bind(id).execute(&pool).await.unwrap();
+                        let mut ticket=actual_db::continuous::next(&pool).await.unwrap().expect("directional automatic actual ticket");
+                        assert_eq!(ticket.settings.algorithm_id,id);
+                        assert_eq!(ticket.candidates.len(),1);
+                        assert_eq!(ticket.candidates[0].study,job.study_id);
+                        let cursor_start=ticket.candidates[0].start;
+                        // Leave more than the 480-minute cluster gap after the original signal.
+                        ticket.cutoff=84_900;
+                        let (market_url,market_server)=mock_market(None,false,None).await;
+                        let state=Arc::new(crate::replay::ReplayState {pool:pool.clone(),market_url:market_url.clone(),market_key:"fixture".into(),
+                            auth:Arc::new(crate::auth::SessionAuth::new(&["fixture".into()])),limits:Default::default()});
+                        crate::study_actual::schedule_ticket(&state,ticket).await.unwrap();
+                        let actual_job=actual_db::claim(&pool,1).await.unwrap().expect("directional automatic actual job");
+                        assert_eq!(actual_job.study,job.study_id);
+                        assert_eq!(actual_job.source["algorithmId"],id);
+                        assert_eq!(actual_job.source["sourceArtifactId"],before.0);
+                        let actual_stop=CancellationToken::new();
+                        let stage=Source::stage_directional(&pool,&actual_job,&market_url,"fixture",&actual_stop,&mut Default::default()).await.unwrap();
+                        let expected=stage.result().clone();
+                        stage.publish(&pool,&actual_stop).await.unwrap();
+                        let response=crate::study_actual::study_actual_router(state).oneshot(axum::http::Request::builder()
+                            .uri(format!("/v1/optimization-studies/{}/actual",job.study_id)).header("x-api-key","fixture")
+                            .body(axum::body::Body::empty()).unwrap()).await.unwrap();
+                        assert_eq!(response.status(),axum::http::StatusCode::OK);
+                        let actual:serde_json::Value=serde_json::from_slice(&axum::body::to_bytes(response.into_body(),1<<20).await.unwrap()).unwrap();
+                        assert_eq!(actual["status"],"completed");
+                        assert_eq!(actual["source"]["algorithmId"],id);
+                        assert_eq!(actual["counts"],expected["totals"]);
+                        assert_eq!(actual["meanR"],expected["totals"]["meanR"]);
+                        assert_eq!(actual["observedThroughUnix"],84_900);
+                        assert_eq!(actual["counts"]["closed"],1,"{id}: {}",actual["counts"]);
+                        assert_eq!(actual["meanR"],if side=="long" {json!(2.0)} else {json!(-1.0)});
+                        let cursor:(Option<i64>,Option<chrono::DateTime<chrono::Utc>>,i64)=sqlx::query_as(
+                            "select cursor_study_id,cursor_execution_started_at,cursor_generation from study_actual_continuous where owner_id='admin' and algorithm_id=$1")
+                            .bind(id).fetch_one(&pool).await.unwrap();
+                        assert_eq!(cursor,(Some(job.study_id),Some(cursor_start),settings.cursor_generation));
+                        assert!(sqlx::query_scalar::<_,bool>("select request_origin='automatic' and status='completed' and reserved_bytes=0
+                            from study_actualizations where owner_id='admin' and study_id=$1")
+                            .bind(job.study_id).fetch_one(&pool).await.unwrap());
+                        let actual_db::continuous::Configure::Saved(disabled)=actual_db::continuous::configure(
+                            &pool,"admin",id,settings.revision,false,"1970-01-01","UTC").await.unwrap() else { panic!("directional automatic actual disable") };
+                        assert!(!disabled.enabled);
+                        market_server.abort();
+                        let _=market_server.await;
+                        automatic_actualized.push((id,job.study_id));
+                    }
                 } else {
                     let completed = async || sqlx::query_as::<_,(String,String,String,i32)>(r#"select g.xmin::text,s.xmin::text,p.xmin::text,p.next_slot
                         from continuous_generations g join optimization_studies s on s.id=g.study_id
@@ -3994,7 +4071,7 @@ mod evaluation_tests {
                     assert_eq!(completed().await,committed);
                 }
                 budget.assert_compute_released();
-                assert!(db::stop(&pool,id,id).await.unwrap());
+                assert!(db::stop(&pool,owner,id).await.unwrap());
                 scheduler::drain_stops(&pool,&next).await.unwrap();
                 scheduler::release(&pool,&next).await.unwrap();
                 continue;
@@ -4066,7 +4143,7 @@ mod evaluation_tests {
                     .bind(job.generation_id).execute(&pool).await.unwrap();
                 assert_eq!(outcome(&resumed).await.err().unwrap().code,"invalid_search_stage");
                 budget.assert_compute_released();
-                assert!(db::stop(&pool,id,id).await.unwrap());
+                assert!(db::stop(&pool,owner,id).await.unwrap());
                 scheduler::drain_stops(&pool,&next).await.unwrap();
                 scheduler::release(&pool,&next).await.unwrap();
                 continue;
@@ -4101,10 +4178,10 @@ mod evaluation_tests {
                     peer.study["algorithmParams"] = json!({"timeframes":["5m"]});
                     peer.min_setups_per_day = vec![0.3];
                     let peer = normalize_config(peer,other,&runtime.optimizer).unwrap();
-                    assert!(db::configure(&pool,id,other,&json!(peer),&peer.min_setups_per_day).await.unwrap());
-                    assert!(db::start(&pool,id,other).await.unwrap());
-                    assert!(db::pause(&pool,id,other).await.unwrap());
-                    let state = db::get(&pool,id,other).await.unwrap().unwrap();
+                    assert!(db::configure(&pool,owner,other,&json!(peer),&peer.min_setups_per_day).await.unwrap());
+                    assert!(db::start(&pool,owner,other).await.unwrap());
+                    assert!(db::pause(&pool,owner,other).await.unwrap());
+                    let state = db::get(&pool,owner,other).await.unwrap().unwrap();
                     assert!(state.desired_running && state.pause_requested && state.active_study_id.is_none());
                     assert_eq!(state.config,json!(peer));
                     Some((other,json!(state)))
@@ -4157,7 +4234,7 @@ mod evaluation_tests {
                     }
                     assert!(recovery::defer(&pool,&current,&json!({"code":"persistence_unconfirmed"})).await.unwrap());
                     scheduler::release(&pool,&current.lease).await.unwrap();
-                    assert_eq!(db::get(&pool,id,id).await.unwrap().unwrap().error.unwrap()["code"],"durable_resume_retry_exhausted");
+                    assert_eq!(db::get(&pool,owner,id).await.unwrap().unwrap().error.unwrap()["code"],"durable_resume_retry_exhausted");
                     assert!(db::retry_recovery(&pool,id,id).await.unwrap());
                 } else {
                     scheduler::release(&pool,&next).await.unwrap();
@@ -4182,7 +4259,7 @@ mod evaluation_tests {
                     crate::continuous::runtime::run_owner_offline(&pool,&next,&runtime,&shutdown,now).await.unwrap();
                     assert_eq!(ids().await,before);
                     let (other, prior) = paused.unwrap();
-                    assert_eq!(json!(db::get(&pool,id,other).await.unwrap().unwrap()),prior);
+                    assert_eq!(json!(db::get(&pool,owner,other).await.unwrap().unwrap()),prior);
                     ComputeBudget::process().assert_compute_released();
                     None
                 } else {
@@ -4228,7 +4305,7 @@ mod evaluation_tests {
                     }
                     ComputeBudget::process().assert_compute_released();
                     budget.assert_compute_released();
-                    assert!(db::stop(&pool,id,id).await.unwrap());
+                    assert!(db::stop(&pool,owner,id).await.unwrap());
                     scheduler::drain_stops(&pool,&next).await.unwrap();
                     scheduler::release(&pool,&next).await.unwrap();
                     continue;
@@ -4256,7 +4333,7 @@ mod evaluation_tests {
                 assert_eq!(result,reference);
                 assert_eq!(identity(&recovery::active_job(&pool,&next).await.unwrap().unwrap()),identity(&job));
                 budget.assert_compute_released();
-                assert!(db::stop(&pool,id,id).await.unwrap());
+                assert!(db::stop(&pool,owner,id).await.unwrap());
                 scheduler::drain_stops(&pool,&next).await.unwrap();
                 scheduler::release(&pool,&next).await.unwrap();
                 continue;
@@ -4604,7 +4681,7 @@ mod evaluation_tests {
             assert_eq!(batch().await,saved_batch);
             assert_eq!(cursor(&resumed).await,end);
             budget.assert_compute_released();
-            assert!(db::stop(&pool,id,id).await.unwrap());
+            assert!(db::stop(&pool,owner,id).await.unwrap());
             scheduler::drain_stops(&pool,&next).await.unwrap();
             scheduler::release(&pool,&next).await.unwrap();
             assert!(sqlx::query_scalar::<_,bool>("select not exists(select 1 from continuous_generations where status='running')
@@ -4612,6 +4689,12 @@ mod evaluation_tests {
                 and not exists(select 1 from continuous_owner_lanes where lease_owner is not null)
                 and not exists(select 1 from continuous_runtime_artifacts) and not exists(select 1 from continuous_frozen_chunks)")
                 .fetch_one(&pool).await.unwrap());
+        }
+        if automatic_actual {
+            assert_eq!(automatic_actualized.iter().map(|(id,_)|*id).collect::<Vec<_>>(),
+                vec!["triangles_bullish","triangles_bearish"]);
+            pool.close().await;
+            return;
         }
         Box::pin(alternating_queued_studies(&pool,&runtime,"triangle-queue",[&[0.6],&[0.8]],1.125,4)).await;
         Box::pin(alternating_queued_studies(&pool,&runtime,"triangle-mixed",[&[0.6,0.9],&[0.8,1.0,1.2]],1.5,8)).await;
@@ -5348,7 +5431,7 @@ mod evaluation_tests {
             .route("/v1/candles/tail-batch",post(move |Json(body):Json<Value>|async move {
                 let guard=&body["readGuards"][0];
                 let to=guard["toUnix"].as_i64().unwrap();
-                if !relative { assert!(matches!(to,900|12720|48660|48720|48780|48840|48900)); }
+                if !relative { assert!(matches!(to,900|12720|48660|48720|48780|48840|48900|84900)); }
                 let origin=if relative {to-48900} else {0};
                 Json(json!({"checkedAt":"2026-12-04T00:00:00Z","instruments":[{
                     "instrumentId":guard["instrumentId"],"status":"known","earliestStoredOpenTimeUnix":origin,
@@ -5365,7 +5448,7 @@ mod evaluation_tests {
                     }
                     let source=query["instrumentId"];
                     let to=query["toUnix"];
-                    if !relative { assert!(matches!(to,900|12720|48660|48720|48780|48840|48900)); }
+                    if !relative { assert!(matches!(to,900|12720|48660|48720|48780|48840|48900|84900)); }
                     let origin=if relative {to-48900} else {0};
                     assert_eq!(query["fromUnix"],origin);
                     let directional_short=source==43 && pause.is_none();
@@ -5375,7 +5458,7 @@ mod evaluation_tests {
                         }
                     }
                     let snapshot=if directional_short { mixed_market().0.into_iter().nth(1).unwrap() } else { fixture().0 };
-                    let rows:Vec<_>=[0,12000,48000].into_iter().flat_map(|offset|snapshot.rows.iter().map(move |(at,r)|(at+offset+origin,r)))
+                    let rows:Vec<_>=[0,12000,48000,84000].into_iter().flat_map(|offset|snapshot.rows.iter().map(move |(at,r)|(at+offset+origin,r)))
                         .filter(|(at,_)|*at<to).map(|(at,r)|json!({
                         "instrumentId":source,"openTimeUnix":at,"open":r.open.to_string(),"high":r.high.to_string(),
                         "low":r.low.to_string(),"close":r.close.to_string(),"volume":r.volume.to_string(),"quoteTurnover":"2.00"

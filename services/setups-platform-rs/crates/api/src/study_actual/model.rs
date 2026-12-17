@@ -272,8 +272,15 @@ async fn load_source(
     view_only: bool,
     _allowed: ActualFixtures,
 ) -> Result<LoadedSource, &'static str> {
-    let row=sqlx::query("select s.spec,s.result,s.events,s.status,s.origin,s.algorithm_id,g.id generation_id,g.expectancy_artifact_id,coalesce(g.execution_started_at,s.execution_started_at) execution_start,md5(s.spec::text||coalesce(s.result::text,'null')) identity from optimization_studies s left join continuous_generations g on g.id=s.continuous_generation_id and g.owner_id=s.owner_id and g.study_id=s.id where s.id=$1 and s.owner_id=$2")
-        .bind(study).bind(owner).fetch_optional(pool).await.map_err(|_|"study_actual_storage_unavailable")?.ok_or("study_not_found")?;
+    let row=sqlx::query("select s.spec,s.result,s.events,s.status,s.origin,s.algorithm_id,g.id generation_id,g.expectancy_artifact_id,
+        g.status generation_status, case when not $3 and s.algorithm_id in ($4,$5) and g.algorithm_id=s.algorithm_id
+            and g.slot_id=s.continuous_slot_id and g.result->'best'=s.result->'best' then g.result->'selectedCell' end generation_pair,
+        coalesce(g.execution_started_at,s.execution_started_at) execution_start,md5(s.spec::text||coalesce(s.result::text,'null')) identity
+        from optimization_studies s left join continuous_generations g on g.id=s.continuous_generation_id and g.owner_id=s.owner_id and g.study_id=s.id
+        where s.id=$1 and s.owner_id=$2")
+        .bind(study).bind(owner).bind(view_only).bind(DirectionalTrianglesParams::<true>::IDENTITY.algorithm_id)
+        .bind(DirectionalTrianglesParams::<false>::IDENTITY.algorithm_id)
+        .fetch_optional(pool).await.map_err(|_|"study_actual_storage_unavailable")?.ok_or("study_not_found")?;
     if !matches!(
         row.get::<String, _>("status").as_str(),
         "completed" | "cancelled" | "failed"
@@ -320,6 +327,14 @@ async fn load_source(
     let row_id: &str = row.get("algorithm_id");
     let directional_chain = origin == "continuous" && crate::optimization::triangle_direction(row_id).is_some();
     let triangle = directional_chain || origin == "manual" && (triangle_id(&spec.algorithm_id) || triangle_id(row_id));
+    // finish_search completes the study before the generation seals its original and final decision.
+    let generation_pair = if directional_chain && !view_only {
+        match row.get::<Option<&str>, _>("generation_status") {
+            Some("running") => return Err("study_actual_generation_pending"),
+            Some("completed") => Some(row.get::<Option<Value>, _>("generation_pair").ok_or("study_actual_source_invalid")?),
+            _ => return Err("study_actual_source_invalid"),
+        }
+    } else { None };
     let params = if triangle {
         validate_triangle_winner(row_id, &spec.algorithm_id, &spec.algorithm_version, spec.direction, &result["best"]["params"])?;
         if !view_only && spec.algorithm_id != TRIANGLES_IDENTITY.algorithm_id
@@ -391,6 +406,10 @@ async fn load_source(
     }
     .map_err(|_| "recommended_pair_unavailable")?
     .ok_or("recommended_pair_unavailable")?;
+    if generation_pair.is_some_and(|pair| pair["tpPct"].as_f64() != Some(selected.tp_pct)
+        || pair["slPct"].as_f64() != Some(selected.sl_pct)) {
+        return Err("original_pair_mismatch");
+    }
     let objective = source_objective(&spec)?;
     let cell = best
         .matrix
