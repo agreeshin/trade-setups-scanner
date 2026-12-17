@@ -85,7 +85,7 @@ function OptimizationHistoryRow({ study, latest, controller, busy, instanceId, o
 /** One replaceable page of compact summaries per card; no full detail or page archive. */
 export function OptimizationHistory({ id, algorithmId, algorithmName, controller, onSelect, onDelete, pageSize = 20, pagination = true, active = true, actions, actualRefreshSupported = true }: {
   id?: string;
-  actualRefreshSupported?: boolean;
+  actualRefreshSupported?: boolean | null;
   algorithmId: string; algorithmName: string; controller: OptimizationController;
   onSelect: (id: number, triggerId: string, continuous: boolean) => void; onDelete: (study: OptimizationStudyAction) => void;
   pageSize?: number; pagination?: boolean; active?: boolean; actions?: ReactNode;
@@ -184,7 +184,11 @@ export function OptimizationHistory({ id, algorithmId, algorithmName, controller
     ? currentPage?.studies.find((study) => study.id === presentationSelection.id) : undefined;
   return <section id={regionId} tabIndex={-1} aria-label={`История оптимизации · ${algorithmName}`} className="grid min-w-0 gap-3">
     {error && <Alert variant="destructive" role="alert">{error}<Button type="button" variant="outline" onClick={() => setRetry((value) => value + 1)}>Повторить загрузку истории</Button></Alert>}
-    {actions && <div className="flex min-w-0 flex-wrap items-start justify-between gap-3">{actions}{actualRefreshSupported && <StudyActualContinuousControls algorithmId={algorithmId} active={active && controller.ready} onChanged={() => refreshPage.current()} />}</div>}
+    {actions && <div className="flex min-w-0 flex-wrap items-start justify-between gap-3">
+      {actions}
+      {actualRefreshSupported && <StudyActualContinuousControls algorithmId={algorithmId} active={active && controller.ready} onChanged={() => refreshPage.current()} />}
+      {actualRefreshSupported === false && <p className="text-sm text-muted-foreground">Алгоритм не поддерживает автоматический пересчёт матожидания.</p>}
+    </div>}
     {/* Reserve 20 h-13 rows plus a header outside the table; real rows never inherit its height. */}
     <div className={pageSize === 20 ? "relative min-h-[68.25rem] overflow-x-auto" : "relative overflow-x-auto"}>
       <Table aria-label={`Исследования · ${algorithmName}`} aria-busy={fetching || placeholders} className="table-auto">

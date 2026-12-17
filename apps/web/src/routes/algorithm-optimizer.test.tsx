@@ -228,6 +228,7 @@ it.each(["long", "short"].flatMap((direction) => [
     ]));
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
     expect(await historyButton("Пересчитать матожидание после исследования 17")).toBeEnabled();
+    expect(screen.queryAllByText(/не поддерживает автоматический пересчёт матожидания/)).toHaveLength(Number(!fixed && adaptive));
     fireEvent.click(await historyButton("Результат исследования 17"));
     await waitFor(() => expect(requests.some(({ path }) => path.startsWith("/v1/optimization-studies/17/actual"))).toBe(true));
     expect(requests.some(({ path }) => path === `/v1/optimization-studies/actual/continuous?algorithmId=${id}`)).toBe(fixed || !adaptive);
@@ -247,6 +248,7 @@ it.each(["bullish", "bearish"])("saves fixed %s without opening adaptive or cont
   expect(requests).toContainEqual(expect.objectContaining({ path: `/v1/algorithms/${fixed.id}`, method: "PUT", body: { params: fixed.params, enabled: true } }));
   await userEvent.click(screen.getByRole("tab", { name: "Ручные исследования" }));
   await historyButton(`Запустить новое исследование ${fixed.name}`);
+  expect(screen.queryByText(/не поддерживает автоматический пересчёт матожидания/)).toBeNull();
   expect(screen.queryByRole("tab", { name: /с гибкими параметрами/ })).toBeNull();
   expect(requests.some(({ path }) => /adaptive|continuous/.test(path))).toBe(false);
 });
@@ -341,6 +343,15 @@ it.each([false, true])("groups triangle flags, explains them and saves independe
     expect(requests.find((r) => r.path === "/v1/algorithms/triangles" && r.method === "PUT")?.body).toEqual({ params: expected, enabled: false });
   }
 }, 15000);
+
+it("explains unsupported automatic refresh for resistance without requesting it", async () => {
+  listedAlgorithms = [{ ...resistanceAlgorithm, continuousSupported: true, actualRefreshSupported: false }];
+  render(<AlgorithmsPage />);
+  await userEvent.click(await screen.findByRole("tab", { name: /с гибкими параметрами/ }));
+  expect(await screen.findByText("Алгоритм не поддерживает автоматический пересчёт матожидания.")).toBeVisible();
+  expect(await historyButton(`Запустить новое исследование ${resistanceAlgorithm.name}`)).toBeEnabled();
+  expect(requests.some(({ path }) => path.startsWith("/v1/optimization-studies/actual/continuous"))).toBe(false);
+});
 
 it("saves all16 resistance fixed fields through pointers with native false and numeric JSON", async () => {
   listedAlgorithms = [resistanceAlgorithm];
