@@ -92,6 +92,12 @@ pub fn automatic_actual_supported(id: &str) -> bool {
     automatic_actual_supported_with(id, directional_adaptive_enabled())
 }
 
+/// Current registry metadata only; persisted versions still require exact lookup.
+pub fn algorithm_direction(id: &str) -> Option<RecommendationDirection> {
+    let identity = DIRECTIONAL_ALGORITHMS.iter().find(|entry| entry.algorithm_id == id)?;
+    Some(directional_warmup_registration(id, identity.version)?.direction)
+}
+
 pub fn directional_warmup_registration(
     id: &str,
     version: &str,
@@ -343,7 +349,9 @@ mod tests {
             (DirectionalTrianglesParams::<true>::IDENTITY, Long),
             (DirectionalTrianglesParams::<false>::IDENTITY, Short),
         ];
+        assert_eq!(DIRECTIONAL_ALGORITHMS.len(), expected.len());
         for (identity, direction) in expected {
+            assert_eq!(algorithm_direction(identity.algorithm_id), Some(direction));
             let registration = directional_warmup_registration(identity.algorithm_id, identity.version).unwrap();
             assert_eq!(registration.identity, identity);
             assert_eq!(registration.direction, direction);
@@ -359,8 +367,10 @@ mod tests {
             SPIKE_DROP_IDENTITY,
             RESISTANCE_SHORT_IDENTITY,
         ] {
+            assert!(algorithm_direction(identity.algorithm_id).is_none());
             assert!(directional_warmup_registration(identity.algorithm_id, identity.version).is_none());
         }
+        assert!(algorithm_direction("unknown").is_none());
         assert!(directional_warmup_registration("unknown", "1").is_none());
     }
 

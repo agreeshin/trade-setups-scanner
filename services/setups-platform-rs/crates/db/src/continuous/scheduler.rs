@@ -698,7 +698,7 @@ async fn finalize_inner(
     // Process -> slot, like scan commit and promotion. No market/CPU work here.
     sqlx::query("select owner_id from continuous_processes where owner_id=$1 and algorithm_id=$2 for update")
         .bind(&job.lease.owner_id).bind(&job.algorithm_id).execute(&mut *tx).await?;
-    let directional = matches!(job.algorithm_id.as_str(), "triangles_bullish" | "triangles_bearish");
+    let directional = setups_domain::parameter_metadata::algorithm_direction(&job.algorithm_id).is_some();
     if directional && reason != "no_winner" {
         super::recovery::verify_directional_original(&mut tx,job,result,accepted).await?;
     }

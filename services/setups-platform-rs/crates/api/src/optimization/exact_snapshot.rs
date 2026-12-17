@@ -5042,14 +5042,34 @@ mod evaluation_tests {
 
     async fn background_queued_studies(pool:&sqlx::PgPool,runtime:&crate::continuous::ContinuousRuntimeConfig) {
         use setups_db::continuous::{self as db,maintenance};
+        use axum::{body::{Body,to_bytes},http::{Request,StatusCode}};
+        use tower::ServiceExt;
         use tokio::time::{Duration,timeout};
+        async fn call(app:&axum::Router,method:&str,path:&str,body:Option<&serde_json::Value>,status:StatusCode)->serde_json::Value {
+            let request=Request::builder().method(method).uri(path).header("x-api-key","fixture-key");
+            let request=if let Some(body)=body {request.header("content-type","application/json").body(Body::from(body.to_string())).unwrap()}
+                else {request.body(Body::empty()).unwrap()};
+            let response=app.clone().oneshot(request).await.unwrap();
+            let code=response.status();
+            let value=serde_json::from_slice::<serde_json::Value>(&to_bytes(response.into_body(),1024*1024).await.unwrap()).unwrap();
+            assert_eq!(code,status,"{method} {path}: {value}");
+            value
+        }
         let owner = db::ADMIN_OWNER;
+        let app=crate::continuous::tests::router_with_pool(pool.clone());
+        let mut configured=std::collections::BTreeMap::new();
         for id in ["triangles_bullish","triangles_bearish"] {
             let config = sqlx::query_scalar::<_,serde_json::Value>("select config from continuous_processes
                 where owner_id='triangle-queue' and algorithm_id=$1").bind(id).fetch_one(pool).await.unwrap();
-            let frequency = config["minSetupsPerDay"][0].as_f64().unwrap();
-            assert!(db::configure(pool,owner,id,&config,&[frequency]).await.unwrap());
-            assert!(db::start(pool,owner,id).await.unwrap());
+            let path=format!("/v1/continuous-studies/{id}");
+            let saved=call(&app,"PUT",&path,Some(&config),StatusCode::OK).await;
+            assert_eq!(saved["algorithmId"],id);
+            assert_eq!(saved["desiredRunning"],false);
+            let started=call(&app,"POST",&format!("{path}/start"),None,StatusCode::ACCEPTED).await;
+            assert_eq!(started["algorithmId"],id);
+            assert_eq!(started["desiredRunning"],true);
+            assert_eq!(started["config"],saved["config"]);
+            configured.insert(id.to_owned(),saved["config"].clone());
         }
         let counts = async || sqlx::query_as::<_,(i64,i64,i64)>("select
             (select count(*) from continuous_generations where owner_id=$1),
@@ -5129,9 +5149,6 @@ mod evaluation_tests {
             assert_eq!(counts().await,(2,2,2));
         }
 
-        use axum::{body::{Body,to_bytes},http::{Request,StatusCode}};
-        use tower::ServiceExt;
-        let app = crate::continuous::tests::router_with_pool(pool.clone());
         let get_profile = async |url:String| {
             let request = || Request::get(&url);
             let denied = app.clone().oneshot(request().body(Body::empty()).unwrap()).await.unwrap();
@@ -5162,6 +5179,10 @@ mod evaluation_tests {
             assert_eq!(detail["ownerId"],owner);
             assert_eq!(detail["spec"],spec);
             assert_eq!(detail["result"],result);
+            let configured=configured.get(algorithm).unwrap();
+            for (key,value) in configured["study"].as_object().unwrap() {
+                assert_eq!(detail["spec"].get(key).unwrap(),value,"{algorithm}: {key}");
+            }
             winners.push((slot,detail));
         }
         assert_eq!(profiles().await,jobs);

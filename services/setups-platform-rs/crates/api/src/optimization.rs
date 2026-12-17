@@ -154,14 +154,11 @@ fn history_algorithm(id: &str) -> bool {
 }
 
 pub(crate) fn triangle_direction(id: &str) -> Option<&'static str> {
-    use setups_domain::triangles::DirectionalTrianglesParams;
-    if id == DirectionalTrianglesParams::<true>::IDENTITY.algorithm_id {
-        Some("long")
-    } else if id == DirectionalTrianglesParams::<false>::IDENTITY.algorithm_id {
-        Some("short")
-    } else {
-        None
-    }
+    use setups_domain::RecommendationDirection;
+    setups_domain::parameter_metadata::algorithm_direction(id).map(|direction| match direction {
+        RecommendationDirection::Long => "long",
+        RecommendationDirection::Short => "short",
+    })
 }
 
 fn valid_directional_draft(direction: &str, value: &Value) -> bool {
