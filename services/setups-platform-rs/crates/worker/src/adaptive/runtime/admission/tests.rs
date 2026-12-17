@@ -238,6 +238,7 @@ async fn check_directional_prefix<const B: bool>(pool: &PgPool, candidate: &live
         category:"linear".into(), symbol:if B {"ABC"} else {"DEF"}.into(), status:"active".into() };
     let id = instrument.id;
     let tied = p.params["signalMode"]=="retest";
+    let multi = p.spec["instruments"].as_array().unwrap().len()>1;
     // Mirrored five-pivot fixture from the detector tests, with confirmation at the anchor.
     let rows = [(72,68,70),(102,98,100),(120,98,100),(102,98,100),
         (102,80,100),(102,98,100),(120,98,100),(102,98,100),(102,88,100),(102,98,100),
@@ -299,6 +300,7 @@ async fn check_directional_prefix<const B: bool>(pool: &PgPool, candidate: &live
         let previous = *previous_revision.borrow();
         async move {
             let guard = &body["readGuards"][0];
+            let id = if multi && guard["instrumentId"]==id+100 {id+100} else {id};
             assert_eq!(guard["instrumentId"],id);
             let token = json!({"epoch":"fixture","revision":rev.to_string()});
             if !guard["previous"].is_null() {
@@ -354,6 +356,66 @@ async fn check_directional_prefix<const B: bool>(pool: &PgPool, candidate: &live
     };
     let server = async move { axum::serve(listener,app).await };
     tokio::pin!(server);
+    if multi {
+        let check = async {
+            let second = CatalogInstrument {id:id+100,symbol:"ZZZ".into(),..instrument.clone()};
+            let build = async |holder:&live::WarmupLease, profile:&ActiveAdaptiveSlot, target:&CatalogInstrument| {
+                let source = VerifiedHistory::capture(&market,target,anchor).await.unwrap().unwrap();
+                let mut detector = TriangleDetector::new_directional::<B>(serde_json::from_value(profile.params.clone()).unwrap(),source.canonical_start).unwrap();
+                let mut last = None;
+                for i in 0..12 {
+                    let at = source.canonical_start+i*60;
+                    let row = if target.id==id { rows[i as usize] } else { rows[1] };
+                    for raw in detector.step(at,Some(row)).unwrap() { last=Some(raw.close_time_unix); }
+                }
+                let token = VerifiedHistory::verify_fixture(&market,target,&source,None,anchor,anchor).await.unwrap();
+                assert_eq!(VerifiedHistory::snapshot(target.id,&token).unwrap(),source.snapshot);
+                let body = live::triangle_body(detector.encode_checkpoint(&source).unwrap(),gap,profile.generation_id,last);
+                assert!(live::save_pending_triangle(pool,holder,target.id,&source,&body).await.unwrap());
+                live::ActiveTriangleCheckpoint { gap_minutes:gap,generation_id:profile.generation_id,control_revision:holder.config_revision,
+                    watermark:anchor,algorithm_id:p.algorithm_id.clone(),instrument_id:target.id,source,cursor:anchor,emit_from:anchor+60,
+                    winner:profile.params.clone(),body }
+            };
+            let database = race.unwrap().0;
+            let first = build(lease,p,&instrument).await;
+            let slow = build(lease,p,&second).await;
+            let (at,bytes,source) = VerifiedHistory::prepare_active_page::<B>(&market,&instrument,&first,advanced_at).await.unwrap();
+            let old = live::start_triangle_scope_fixture(pool,database,p,lease,&first,&slow,at,&source,&bytes).await.unwrap();
+            let mut winner = p.params.clone();
+            winner["timeframes"] = json!(["1m"]);
+            let (spec,outcome) = directional_outcome(p.spec.clone(),winner,setups_optimizer::TrendMode::Mean,false,gap);
+            assert_eq!(spec,p.spec);
+            let pending = triangle_handoff(pool,p,outcome).await;
+            let stale = live::claim_directional_fixture(pool,&pending,"scope",anchor).await.unwrap().unwrap();
+            let fast = build(&stale,&pending.profile,&instrument).await;
+            let lag = build(&stale,&pending.profile,&second).await;
+            assert!(live::release_pending_warmup(pool,&stale).await.unwrap());
+            let holder = live::claim_directional_fixture(pool,&pending,"scope-retry",anchor).await.unwrap().unwrap();
+            let (cursor,body,proof,raw) = VerifiedHistory::catch_up_triangle::<B>(&market,&instrument,&fast,at).await.unwrap();
+            let mut reference = TriangleDetector::new_directional::<B>(serde_json::from_value(fast.winner.clone()).unwrap(),proof.canonical_start).unwrap();
+            let mut previous = None;
+            for (i,row) in rows.into_iter().enumerate() {
+                for signal in reference.step(proof.canonical_start+i as i64*60,Some(row)).unwrap() {
+                    previous=Some(signal.close_time_unix);
+                }
+            }
+            assert_eq!(previous,Some(anchor));
+            assert_eq!((cursor,&proof,raw),(at,&source,None));
+            assert_eq!(body,live::triangle_body(reference.encode_checkpoint(&proof).unwrap(),gap,fast.generation_id,previous));
+            let saved = live::replace_triangle_scope_fixture(pool,database,p,&old,&slow,&pending,&stale,&holder,&fast,&lag,&body,raw).await.unwrap();
+            for (head,target,expected,last) in [(&saved[0],&instrument,&body,previous),(&saved[1],&second,&lag.body,None)] {
+                let token = VerifiedHistory::verify_fixture(&market,target,&head.source,None,head.cursor,head.cursor).await.unwrap();
+                assert_eq!(VerifiedHistory::snapshot(target.id,&token).unwrap(),head.source.snapshot);
+                let (detector,seen) = live::triangle_parts(&head.body,gap,head.generation_id,head.source.canonical_start,head.cursor).unwrap();
+                assert_eq!(seen,last);
+                let restored = TriangleDetector::from_directional_checkpoint::<B>(detector,&head.source,&serde_json::from_value(head.winner.clone()).unwrap(),head.cursor).unwrap();
+                assert_eq!(restored.next_open_at(),head.cursor);
+                assert_eq!(&live::triangle_body(restored.encode_checkpoint(&head.source).unwrap(),gap,head.generation_id,seen),expected);
+            }
+        };
+        tokio::select! { () = check => (), result = &mut server => panic!("loopback stopped: {result:?}") }
+        return lease.clone();
+    }
     if tied {
         let check = async {
             let source = VerifiedHistory::capture(&market,&instrument,anchor).await.unwrap().unwrap();
@@ -633,20 +695,8 @@ async fn check_directional_prefix<const B: bool>(pool: &PgPool, candidate: &live
             assert_eq!(end,page_end);
             assert_eq!(body,wrap(reference.encode_checkpoint(&proof).unwrap(),Some(signal.close_time_unix)));
             let replacement = async |outcome: Value| {
-                let study: i64 = sqlx::query_scalar("insert into optimization_studies(owner_id,algorithm_id,status,spec,progress,origin)
-                    values($1,$2,'completed',$3,'{}','continuous') returning id")
-                    .bind(&p.owner_id).bind(&p.algorithm_id).bind(&p.spec).fetch_one(pool).await.unwrap();
-                let generation: i64 = sqlx::query_scalar("insert into continuous_generations(owner_id,algorithm_id,slot_id,study_id,
-                    config_revision,lease_token,status,phase,spec,result,accepted,execution_started_at,observation_cutoff)
-                    values($1,$2,$3,$4,1,2,'completed','completed',$5,$6,true,now(),180) returning id")
-                    .bind(&p.owner_id).bind(&p.algorithm_id).bind(p.slot_id).bind(study).bind(&p.spec).bind(&outcome)
-                    .fetch_one(pool).await.unwrap();
-                sqlx::query("insert into adaptive_profile_handoffs(generation_id,owner_id,slot_id) values($1,$2,$3)")
-                    .bind(generation).bind(&p.owner_id).bind(p.slot_id).execute(pool).await.unwrap();
-                assert_eq!(continuous::profiles::accept_handoffs(pool,&p.owner_id).await.unwrap(),1);
-                let pending = live::pending_adaptive_slots(pool,&p.owner_id).await.unwrap().into_iter()
-                    .find(|c| c.profile.generation_id==generation).unwrap();
-                assert_eq!(pending.expected_active_generation_id,Some(p.generation_id));
+                let pending = triangle_handoff(pool,p,outcome).await;
+                let generation = pending.profile.generation_id;
                 let stale = live::claim_directional_fixture(pool,&pending,"replacement",page_end).await.unwrap().unwrap();
                 let winner: DirectionalTrianglesParams<B> = serde_json::from_value(pending.profile.params.clone()).unwrap();
                 let mut warming = TriangleDetector::new_directional(winner,proof.canonical_start).unwrap();
@@ -813,11 +863,31 @@ async fn directional_claim_shared_lane_pg() {
             }
         }
     }
+    directional_case(true,Some(false),false,Mean,Some(16),false,None,true).await;
     for gap in [13,14,16] { directional_lane(true,Some(false),false,Mean,Some(gap),false).await; }
     for gap in [None,Some(14),Some(16)] { directional_lane(true,Some(false),false,Mean,gap,true).await; }
     for frames in [["5m","1m"],["1m","5m"]] {
-        for gap in [None,Some(14)] { directional_case(true,Some(false),false,Mean,gap,true,Some(frames)).await; }
+        for gap in [None,Some(14)] { directional_case(true,Some(false),false,Mean,gap,true,Some(frames),false).await; }
     }
+}
+
+#[cfg(feature = "replay-test-support")]
+async fn triangle_handoff(pool:&PgPool,p:&ActiveAdaptiveSlot,outcome:Value) -> live::PendingAdaptiveSlot {
+    let study: i64 = sqlx::query_scalar("insert into optimization_studies(owner_id,algorithm_id,status,spec,progress,origin)
+        values($1,$2,'completed',$3,'{}','continuous') returning id")
+        .bind(&p.owner_id).bind(&p.algorithm_id).bind(&p.spec).fetch_one(pool).await.unwrap();
+    let generation: i64 = sqlx::query_scalar("insert into continuous_generations(owner_id,algorithm_id,slot_id,study_id,
+        config_revision,lease_token,status,phase,spec,result,accepted,execution_started_at,observation_cutoff)
+        values($1,$2,$3,$4,1,2,'completed','completed',$5,$6,true,now(),180) returning id")
+        .bind(&p.owner_id).bind(&p.algorithm_id).bind(p.slot_id).bind(study).bind(&p.spec).bind(&outcome)
+        .fetch_one(pool).await.unwrap();
+    sqlx::query("insert into adaptive_profile_handoffs(generation_id,owner_id,slot_id) values($1,$2,$3)")
+        .bind(generation).bind(&p.owner_id).bind(p.slot_id).execute(pool).await.unwrap();
+    assert_eq!(continuous::profiles::accept_handoffs(pool,&p.owner_id).await.unwrap(),1);
+    let pending = live::pending_adaptive_slots(pool,&p.owner_id).await.unwrap().into_iter()
+        .find(|c| c.profile.generation_id==generation).unwrap();
+    assert_eq!(pending.expected_active_generation_id,Some(p.generation_id));
+    pending
 }
 
 #[cfg(feature = "replay-test-support")]
@@ -870,12 +940,12 @@ fn directional_outcome(mut spec: Value, params: Value, mode: setups_optimizer::T
 
 #[cfg(feature = "replay-test-support")]
 async fn directional_lane(fresh: bool, rollback_first: Option<bool>, revise_signal: bool, mode: setups_optimizer::TrendMode, gap: Option<i64>, batch: bool) {
-    directional_case(fresh,rollback_first,revise_signal,mode,gap,batch,None).await;
+    directional_case(fresh,rollback_first,revise_signal,mode,gap,batch,None,false).await;
 }
 
 #[cfg(feature = "replay-test-support")]
 async fn directional_case(fresh: bool, rollback_first: Option<bool>, revise_signal: bool, mode: setups_optimizer::TrendMode,
-    gap: Option<i64>, batch: bool, frames: Option<[&str;2]>) {
+    gap: Option<i64>, batch: bool, frames: Option<[&str;2]>, multi:bool) {
     use futures::FutureExt;
     use setups_domain::triangles::DirectionalTrianglesParams;
     use sqlx::Connection;
@@ -902,9 +972,12 @@ async fn directional_case(fresh: bool, rollback_first: Option<bool>, revise_sign
             continuous::profiles::set_permission(&pool,owner,id,true).await.unwrap();
             let slot:i64 = sqlx::query_scalar("select id from continuous_slots where owner_id=$1 and algorithm_id=$2")
                 .bind(owner).bind(id).fetch_one(&pool).await.unwrap();
-            let spec = json!({"algorithmId":id,"algorithmVersion":identity.version,"direction":direction,"algorithmParams":params,
+            let mut spec = json!({"algorithmId":id,"algorithmVersion":identity.version,"direction":direction,"algorithmParams":params,
                 "fromUnix":0,"toUnix":120,"seed":7,
                 "instruments":[{"exchange":"test","category":"linear","symbol":if direction=="long" {"ABC"} else {"DEF"}}]});
+            if multi {
+                for symbol in ["ZZZ","WAIT"] { spec["instruments"].as_array_mut().unwrap().push(json!({"exchange":"test","category":"linear","symbol":symbol})); }
+            }
             let mut params = json!({"signalMode":"recognition","timeframes":["2m","1m"],"atrPeriod":2,
                 "leftBars":1,"rightBars":1,"minHeightAtr":1,"minWaveAtr":0.2,"breakoutAtr":0,"minCompressionPct":20});
             if let Some(frames) = frames {
