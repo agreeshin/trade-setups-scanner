@@ -1121,7 +1121,18 @@ pub(crate) async fn confirm_directional_replay(
         .find(|(id, _)| body.algorithm_id.as_deref() == Some(id.algorithm_id)
             && body.algorithm_version.as_deref() == Some(id.version)).ok_or_else(invalid)?;
     if body.async_run != Some(true) || body.instruments.len() > 1000 { return Err(invalid()); }
-    let params = body.params.ok_or_else(invalid)?;
+    let submitted = body.params.ok_or_else(invalid)?;
+    let schema = setups_domain::parameter_metadata::algorithm_description(identity.algorithm_id, identity.version)
+        .ok_or_else(invalid)?;
+    let bad_params = || QueueError::Json("invalid_request".into());
+    let params = schema.decode(submitted.clone()).map_err(|_| bad_params())?;
+    // JSON.stringify sends integral floats as integers. Restore the typed preview
+    // before cache lookup, but never fill missing fields on confirmation.
+    let fields = submitted.as_object().ok_or_else(bad_params)?;
+    if params.as_object().is_none_or(|typed| typed.len() != fields.len() || typed.iter().any(|(key, value)| {
+        fields.get(key).is_none_or(|raw| raw != value && !(value.is_f64() && raw.is_i64()
+            && raw.as_i64().is_some_and(|n| n.unsigned_abs() < (1 << 53)) && raw.as_f64() == value.as_f64()))
+    })) { return Err(bad_params()); }
     let mut seen = std::collections::HashSet::new();
     let mut instruments = Vec::with_capacity(body.instruments.len());
     let mut targets = Vec::with_capacity(body.instruments.len());

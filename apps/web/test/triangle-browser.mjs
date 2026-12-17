@@ -6,7 +6,7 @@ import { createServer } from "vite";
 const api = process.argv[2];
 const adaptive = ["WARMUP", "PROMOTION", "PUBLICATION"].every(stage => process.env[`ADAPTIVE_DIRECTIONAL_${stage}`] === "1");
 const mode = process.argv[3] ?? "manual";
-assert.ok(["manual", "configure", "profiles"].includes(mode));
+assert.ok(["manual", "configure", "profiles", "replay"].includes(mode));
 assert.match(api, /^http:\/\/127\.0\.0\.1:\d+$/);
 const web = await createServer({ envFile: false, server: { host: "127.0.0.1", port: 0, hmr: false }, logLevel: "error" });
 let browser, page;
@@ -18,7 +18,7 @@ try {
   page.setDefaultTimeout(10000);
   const errors = [];
   const posts = [];
-  const sides = [
+  const sides = mode === "replay" ? JSON.parse(process.argv[4]) : [
     { id: "triangles_bullish", direction: "long", symbol: "ABC", instrumentId: 42, frames: ["2m", "1m"], initialThreshold: 0.6, threshold: 0.7 },
     { id: "triangles_bearish", direction: "short", symbol: "DEF", instrumentId: 43, frames: ["1m", "2m"], initialThreshold: 0.8, threshold: 0.9 },
   ];
@@ -36,6 +36,10 @@ try {
       if (path === "/v1/session") return json({ authenticated: true, expiresAt: Date.now() + 3600000 });
       if (path === "/v1/status") return json({ platform: "ready", marketData: "ready" });
     }
+    const replay = mode === "replay" && method === "POST" && !url.search && active
+      && ["/v1/replay-preflight", "/v1/replay-runs"].includes(path)
+      && request.postDataJSON().algorithmId === active.id && !posts.includes(active.id);
+    if (replay && path === "/v1/replay-runs") posts.push(active.id);
     const create = mode === "manual" && path === "/v1/optimization-studies" && method === "POST" && active
       && request.postDataJSON().algorithmId === active.id && request.postDataJSON().direction === active.direction
       && !posts.includes(active.id);
@@ -61,9 +65,11 @@ try {
       || /^\/v1\/optimization-studies(?:\/\d+(?:\/actual|\/presentation\.png)?)?$/.test(path)
       || (adaptive && /^\/v1\/adaptive-live\/[^/]+\/permission$/.test(path))
       || sides.some(({ id }) => path === `/v1/optimization-drafts/${id}`));
-    if (create || update || continuous || control || read) {
+    const replayRead = mode === "replay" && method === "GET" && /^\/v1\/(replay-runs|replay-batches)(\/\d+)?$/.test(path);
+    if (replay || replayRead || create || update || continuous || control || read) {
       const response = await route.fetch({ url: api + path + url.search, headers: { ...request.headers(), "x-api-key": "fixture" }, maxRedirects: 0 });
       if (!response.ok()) errors.push(`${method} ${path}: ${response.status()}`);
+      if (replay && !response.ok()) console.error(path, (await response.text()).slice(0, 180));
       return route.fulfill({ response });
     }
     if (method !== "GET" || url.href.includes("triangles")) errors.push(`${method} ${path}${url.search}`);
@@ -71,12 +77,13 @@ try {
   });
 
   const catalog = page.waitForResponse(`${origin}/v1/algorithms?scope=manual`);
-  await page.goto(`${origin}/algorithms`);
+  await page.goto(origin + (mode === "replay" ? "/runs" : "/algorithms"));
   const { algorithms } = await (await catalog).json();
   assert.ok(!algorithms.some(({ id }) => id === "triangles"));
   for (const side of sides) {
     active = side;
-    await runSide(page, origin, algorithms.find(({ id }) => id === side.id), side, posts, sides.find((item) => item !== side));
+    if (mode === "replay") await runReplay(page, origin, side);
+    else await runSide(page, origin, algorithms.find(({ id }) => id === side.id), side, posts, sides.find((item) => item !== side));
   }
   assert.deepEqual(posts, mode === "profiles" ? [] : sides.map(({ id }) => id));
   assert.deepEqual(errors, []);
@@ -84,6 +91,48 @@ try {
   await page?.unrouteAll({ behavior: "wait" });
   await browser?.close();
   await web.close();
+}
+
+async function runReplay(page, origin, { id, direction, symbol, fromUnix, toUnix }) {
+  const button = name => page.getByRole("button", { name, exact: true });
+  await page.getByLabel("Алгоритм", { exact: true }).selectOption(id);
+  await button("Убрать все").click();
+  await page.getByRole("checkbox", { name: new RegExp(`^${symbol} `) }).click();
+  for (const [label, unix] of [["Начало", fromUnix], ["Конец", toUnix]]) {
+    const input = page.getByLabel(label, { exact: true });
+    const date = new Date(unix * 1000).toISOString().slice(0, 16);
+    // Date changes reset the time to local midnight in the replay form.
+    await input.fill(date.slice(0, 10) + "T00:00");
+    await input.fill(date);
+  }
+  const post = async (path, label) => {
+    const response = page.waitForResponse(r => r.url() === origin + path && r.request().method() === "POST");
+    await button(label).click();
+    const result = await response;
+    assert.ok(result.ok(), `${id}: ${path} HTTP ${result.status()}`);
+    return result;
+  };
+  const check = await post("/v1/replay-preflight", "Проверить данные");
+  const request = check.request().postDataJSON();
+  assert.deepEqual(request.instruments.map(item => item.symbol), [symbol]);
+  assert.deepEqual([request.fromUnix, request.toUnix], [fromUnix, toUnix]);
+  const preview = await check.json();
+  assert.equal(preview.canRun, true);
+  const created = await post("/v1/replay-runs", "Запустить проверенный расчёт");
+  assert.deepEqual(created.request().postDataJSON(), preview.request);
+  const row = page.getByRole("row").filter({ hasText: id });
+  await expect(row).toContainText("done", { timeout: 30000 });
+  const trigger = row.getByRole("button", { name: /^Результаты запуска / });
+  const runId = Number((await trigger.innerText()).slice(1));
+  await page.reload();
+  const loaded = page.waitForResponse(r => new RegExp(`^/v1/replay-(runs|batches)/${runId}$`).test(new URL(r.url()).pathname));
+  await trigger.click();
+  const { run, setups, total } = await (await loaded).json();
+  assert.deepEqual([run.id, run.algorithmId, run.fromUnix, run.toUnix], [runId, id, fromUnix, toUnix]);
+  assert.ok(total > 0 && setups.length > 0 && setups.every(item => item.algorithmId === id && item.symbol === symbol));
+  await expect(page.getByRole("dialog").getByLabel(`Исходный сетап ${direction.toUpperCase()}`)).toHaveCount(setups.length);
+  await page.keyboard.press("Escape");
+  console.log(`${id}: reopened replay #${runId}, ${total} setups`);
 }
 
 async function runSide(page, origin, algorithm, side, posts, other) {

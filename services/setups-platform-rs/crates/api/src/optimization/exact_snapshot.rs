@@ -2719,6 +2719,99 @@ mod evaluation_tests {
         run_triangle_http(true).await;
     }
 
+    #[tokio::test]
+    #[ignore = "requires fresh triangle_browser_test on native-http-admission Unix socket and Chromium"]
+    async fn triangle_browser_pg_replay() {
+        use crate::optimization::native_http_admission_tests::isolated_pool;
+        use axum::{Json, Router, extract::{Path, Query}, routing::{get, post}};
+        use futures::FutureExt;
+        use serde_json::Value;
+        use std::{collections::HashMap, sync::Arc, time::Duration};
+
+        let pool = isolated_pool("triangle_browser_test").await;
+        assert!(!setups_domain::parameter_metadata::directional_fixed_enabled());
+        assert!(!setups_domain::parameter_metadata::directional_adaptive_enabled());
+        let sides = [("long", "ABC", directional_expected::<true>()),
+                     ("short", "DEF", directional_expected::<false>())];
+        let mut cases = Vec::new();
+        for (direction, symbol, (id, params, _)) in &sides {
+            setups_db::settings_set(&pool, &format!("algorithm:{id}"), &json!({"params":params})).await.unwrap();
+            cases.push(json!({"id":id,"direction":direction,"symbol":symbol,"fromUnix":660,"toUnix":12960}));
+        }
+        let market = Router::new()
+            .route("/v1/instruments", get(|| async {
+                let mut rows = catalog();
+                for item in &mut rows.instruments {
+                    item.exchange = "bybit".into();
+                    item.status = "active".into();
+                }
+                Json(rows)
+            }))
+            .route("/v1/candles/tail-batch", post(|Json(body): Json<Value>| async move {
+                let guard = &body["readGuards"][0];
+                assert_eq!(guard["toUnix"], 12960);
+                Json(json!({"checkedAt":"2026-12-15T00:00:00Z","instruments":[{
+                    "instrumentId":guard["instrumentId"],"status":"known","earliestStoredOpenTimeUnix":0,
+                    "readGuard":{"status":"valid","token":{"epoch":"fixture","revision":"1"}}}]}))
+            }))
+            .route("/v1/instruments/{id}/coverage-range", get(|Path(id): Path<i64>, Query(q): Query<HashMap<String,i64>>| async move {
+                assert_eq!((q["fromUnix"], q["splitUnix"], q["toUnix"]), (0, 660, 12960));
+                // Two 16-minute figures separated by the gap in directional_replay_fixture.
+                Json(json!({"instrumentId":id,"fromUnix":0,"toUnix":12960,"splitUnix":660,
+                    "expectedMinutes":216,"presentMinutes":32,"missingMinutes":184,"verifiedMinutes":0,
+                    "warmupExpectedMinutes":11,"warmupPresentMinutes":11,"signalExpectedMinutes":205,"signalPresentMinutes":21,
+                    "gaps":[{"fromUnix":960,"toUnix":12000}],"gapCount":1,"offset":0,"limit":50,
+                    "checkedAt":"2026-12-15T00:00:00Z"}))
+            }))
+            .route("/v1/candles", get(|Query(q): Query<HashMap<String,i64>>| async move {
+                assert_eq!((q["fromUnix"], q["toUnix"]), (0, 12960));
+                let candles: Vec<_> = directional_replay_fixture().0.rows.into_iter()
+                    .map(|(at,r)| json!({"instrumentId":q["instrumentId"],"openTimeUnix":at,"open":r.open,"high":r.high,
+                        "low":r.low,"close":r.close,"volume":r.volume,"quoteTurnover":"2.00"})).collect();
+                Json(json!({"candles":candles,"nextCursorUnix":null}))
+            }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let market_url = format!("http://{}", listener.local_addr().unwrap());
+        let market_server = tokio::spawn(async move { axum::serve(listener, market).await.unwrap() });
+        let auth = Arc::new(crate::SessionAuth::new(&["fixture".into()]));
+        let state = Arc::new(crate::replay::ReplayState { pool: pool.clone(), auth: auth.clone(),
+            market_url: market_url.clone(), market_key: "fixture".into(), limits: Default::default() });
+        let app = crate::replay::replay_router(state.clone()).merge(crate::batches::batches_router(state))
+            .merge(crate::controls::controls_router(Arc::new(crate::controls::ControlsState {
+                pool: pool.clone(), auth, market_url: market_url.clone(), market_key: "fixture".into(),
+            })));
+        let jobs = setups_worker::start_replay_jobs_with_routes(pool.clone(), market_url, "fixture".into(), 1,
+            Duration::from_millis(250), None, Some(crate::replay::directional_replay_executor(
+                &crate::config::OptimizationConfig::default(), Default::default()))).await.unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let outcome = std::panic::AssertUnwindSafe(async {
+            let mut child = tokio::process::Command::new("node")
+                .current_dir(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../apps/web"))
+                .args(["test/triangle-browser.mjs", &base, "replay"]).arg(json!(cases).to_string())
+                .env_remove("TEST_DATABASE_URL").env("TZ", "UTC").kill_on_drop(true).spawn().unwrap();
+            let status = match tokio::time::timeout(Duration::from_secs(110), child.wait()).await {
+                Ok(status) => status.unwrap(),
+                Err(_) => { child.kill().await.unwrap(); panic!("triangle-browser.mjs replay timed out"); }
+            };
+            assert!(status.success(), "triangle-browser.mjs replay: {status}");
+            assert_eq!(sqlx::query_scalar::<_,i64>("select count(*) from replay_runs").fetch_one(&pool).await.unwrap(), 2);
+            for (_, symbol, (id, params, expected)) in sides {
+                let saved: Value = sqlx::query_scalar("select setups from replay_runs where algorithm_id=$1 and algorithm_version='1'
+                    and exchange_code='bybit' and category='linear' and symbol=$2 and params=$3 and origin='manual'
+                    and from_ts=to_timestamp(660) and to_ts=to_timestamp(12960) and status='done' and not cache_hit")
+                    .bind(id).bind(symbol).bind(params).fetch_one(&pool).await.unwrap();
+                assert_eq!(saved, expected, "{id} {symbol}: persisted replay differs from detector");
+            }
+        }).catch_unwind().await;
+        server.abort(); let _ = server.await;
+        jobs.stop().await;
+        market_server.abort(); let _ = market_server.await;
+        pool.close().await;
+        if let Err(panic) = outcome { std::panic::resume_unwind(panic); }
+    }
+
     async fn run_triangle_http(browser: bool) {
         use crate::optimization::{OptimizationState, native_http_admission_tests::isolated_pool, optimization_router, start_optimization_runtime};
         use futures::FutureExt;
