@@ -1145,9 +1145,10 @@ pub async fn promote_triangle(
     watermark: i64,
     profile: Option<&ActiveAdaptiveSlot>,
     positions: &[TrianglePosition<'_>],
+    absent: &[WaitingInstrument],
 ) -> Result<bool, DbError> {
     let mut tx = pool.begin().await?;
-    if stage_triangle(&mut tx, fence, candidate, watermark, profile, positions, &[]).await? {
+    if stage_triangle(&mut tx, fence, candidate, watermark, profile, positions, absent).await? {
         tx.commit().await?;
         Ok(true)
     } else {
@@ -1342,6 +1343,14 @@ pub async fn read_active_triangle(tx: &mut Transaction<'_,Postgres>, profile: &A
     read_triangle_position(tx,profile,instrument,false).await
 }
 
+pub async fn read_joining_triangle(pool:&PgPool, profile:&ActiveAdaptiveSlot, instrument:i64)
+    -> Result<Option<ActiveTriangleCheckpoint>,DbError> {
+    let mut tx=pool.begin().await?;
+    let head=read_triangle_position(&mut tx,profile,instrument,true).await?;
+    tx.commit().await?;
+    Ok(head.filter(|h|h.catch_up_through.is_some() || h.cursor<h.watermark))
+}
+
 async fn read_triangle_position(tx: &mut Transaction<'_,Postgres>, profile: &ActiveAdaptiveSlot,
     instrument: i64, include_waiting: bool) -> Result<Option<ActiveTriangleCheckpoint>,DbError> {
     let Some(row) = sqlx::query("select c.state,c.instrument_key,g.live_readiness,s.live_watermark,d.body,
@@ -1508,6 +1517,21 @@ async fn advance_triangle_pair(conn:&mut sqlx::PgConnection,profile:&ActiveAdapt
     }).await.map_err(|_| DbError::Sqlx(sqlx::Error::Io(std::io::ErrorKind::TimedOut.into())))?
 }
 
+/// A muted join can only move a waiting member. Persist the paired cursor and
+/// checkpoint on every page, raising the publication floor on the final CAS.
+pub async fn join_triangle_page(pool:&PgPool, profile:&ActiveAdaptiveSlot, old:&ActiveTriangleCheckpoint,
+    through:i64, page:&(i64,Vec<u8>,setups_indicators::Identity,Option<i64>)) -> Result<bool,DbError> {
+    let mut tx=pool.begin().await?;
+    let (next,bytes,source,raw)=page;
+    if move_triangle_in(&mut tx,profile,old,source,*next,bytes,*raw,Some(through)).await? {
+        tx.commit().await?;
+        Ok(true)
+    } else {
+        tx.rollback().await?;
+        Ok(false)
+    }
+}
+
 async fn move_triangle_in(tx: &mut Transaction<'_,Postgres>, profile: &ActiveAdaptiveSlot,
     old: &ActiveTriangleCheckpoint, confirmed: &setups_indicators::Identity, next: i64, bytes: &[u8], raw: Option<i64>,
     join_through: Option<i64>) -> Result<bool,DbError> {
@@ -1550,6 +1574,10 @@ async fn move_triangle_in(tx: &mut Transaction<'_,Postgres>, profile: &ActiveAda
             .fetch_optional(&mut **tx).await?.is_none() { return Ok(false); }
     let pending = join_through.filter(|&target| next<target);
     let key = format!("{}/{}",old.source.venue,old.source.instrument.replacen(':',"/",1));
+    let waiting_reason = if !absent { "catch_up_pending" }
+        else if profile.live_readiness.iter().any(|r|r.instrument_key==key && r.status=="waiting" && r.reason.as_deref()==Some("not_listed")) {
+            "not_listed"
+        } else { "no_data" };
     if absent {
         // Lock the generation before testing absence. A ready sibling validates the whole
         // active scope through the same reader as an ordinary page, without advancing it.
@@ -1557,11 +1585,11 @@ async fn move_triangle_in(tx: &mut Transaction<'_,Postgres>, profile: &ActiveAda
             join continuous_generations g on g.id=s.active_generation_id
             join triangle_active_checkpoints d on d.slot_id=s.id and d.generation_id=g.id
             where s.id=$1 and g.id=$2 and s.live_watermark=$3 and g.live_readiness @> jsonb_build_array(
-                jsonb_build_object('instrumentKey',$4::text,'status','waiting','reason','no_data'),
+                jsonb_build_object('instrumentKey',$4::text,'status','waiting','reason',$6::text),
                 jsonb_build_object('instrumentKey',d.instrument_key,'status','ready'))
             and not exists(select 1 from triangle_active_checkpoints where slot_id=s.id and instrument_id=$5)
             limit 1 for update of s,g")
-            .bind(profile.slot_id).bind(old.generation_id).bind(old.watermark).bind(&key).bind(old.instrument_id)
+            .bind(profile.slot_id).bind(old.generation_id).bind(old.watermark).bind(&key).bind(old.instrument_id).bind(waiting_reason)
             .fetch_optional(&mut **tx).await? else { return Ok(false) };
         if read_active_triangle(tx,profile,peer).await?.is_none() { return Ok(false); }
         let mut state = json!({"generationId":old.generation_id,"instrumentId":old.instrument_id,
@@ -1592,7 +1620,7 @@ async fn move_triangle_in(tx: &mut Transaction<'_,Postgres>, profile: &ActiveAda
                 and entry->>'reason'=$4) r where g.id=$1")
             .bind(old.generation_id).bind(key).bind(if pending.is_some() {json!({"reason":"catch_up_pending"})}
                 else {json!({"status":"ready","reason":null,"publicationFloorCloseUnix":next})})
-            .bind(if absent {"no_data"} else {"catch_up_pending"}).execute(&mut **tx).await?;
+            .bind(waiting_reason).execute(&mut **tx).await?;
         if changed.rows_affected()!=1 { return Err(DbError::Json("triangle readiness CAS lost".into())); }
         if absent { return Ok(true); }
         next+60

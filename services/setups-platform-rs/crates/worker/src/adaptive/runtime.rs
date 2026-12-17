@@ -122,6 +122,8 @@ pub struct AdaptiveLiveRuntime {
     directional_promotion:bool,
     directional_publication:bool,
     directional_cursor:usize,
+    directional_waiting_cursor:usize,
+    directional_waiting_turn:bool,
     warm_pairs: u64,
     try_extra: Option<crate::live::TryLiveExtra>,
     state:AdaptiveRuntime,
@@ -139,7 +141,8 @@ pub struct AdaptiveLiveRuntime {
 }
 impl AdaptiveLiveRuntime {
     pub fn new(limits:AdaptiveRuntimeLimits)->Self {
-        Self {directional_warmup:false,directional_promotion:false,directional_publication:false,directional_cursor:0,warm_pairs:0,try_extra:None,state:AdaptiveRuntime::new(limits),native:Default::default(),native_followup:false,warmup:None,
+        Self {directional_warmup:false,directional_promotion:false,directional_publication:false,directional_cursor:0,
+            directional_waiting_cursor:0,directional_waiting_turn:false,warm_pairs:0,try_extra:None,state:AdaptiveRuntime::new(limits),native:Default::default(),native_followup:false,warmup:None,
             worker:format!("adaptive-live-{}-{:016x}",std::process::id(),rand::random::<u64>()),next_pending:0,cold_schedule:schedule::ColdSchedule::default(),join_cursor:0,peak_staging_epochs:0,preparation:Default::default(),diagnostic_summary_at:Instant::now(),admission_wait_reported:false}
     }
     pub fn peak_staging_epochs(&self)->usize {self.peak_staging_epochs}

@@ -12,6 +12,12 @@ pub(super) struct Progress {
 }
 
 enum Promotion { Yield, Deferred, Committed }
+enum Page { More, Ready, Absent(&'static str) }
+
+fn scope_key(key:&Value)->Result<String,WorkerError> {
+    let field=|name:&str|key[name].as_str().ok_or_else(||invalid("invalid triangle scope member"));
+    Ok(format!("{}/{}/{}",field("exchange")?,field("category")?,field("symbol")?))
+}
 
 impl AdaptiveLiveRuntime {
     pub(super) async fn directional_tick(&mut self, control:&PgPool, data:&PgPool,
@@ -51,21 +57,26 @@ impl AdaptiveLiveRuntime {
                 return Ok(pages);
             }
             let key=&scope[progress.completed];
-            let Some(instrument)=listed(catalog,key) else {
-                self.shutdown_warmup(control).await?;
-                return Ok(pages);
-            };
             let lease=permit.confirmed_lease(&owner.lease)?;
-            let complete=match profile.direction.as_str() {
-                "long"=>progress.page::<true>(data,client,instrument,profile,&lease,permit,stopped).await?,
-                "short"=>progress.page::<false>(data,client,instrument,profile,&lease,permit,stopped).await?,
+            let complete=match (listed(catalog,key)?,profile.direction.as_str()) {
+                (None,_)=>Page::Absent("not_listed"),
+                (Some(instrument),"long")=>progress.page::<true>(data,client,instrument,profile,&lease,permit,stopped).await?,
+                (Some(instrument),"short")=>progress.page::<false>(data,client,instrument,profile,&lease,permit,stopped).await?,
                 _=>return Err(invalid("invalid registered warmup direction")),
             };
             pages+=1;
             if stopped.load(Ordering::SeqCst) {break;}
-            if complete {
+            if let Page::Absent(reason)=complete {
+                progress.head=None;
+                owner.waiting.insert(scope_key(key)?,reason.into());
+            }
+            if !matches!(complete,Page::More) {
                 progress.completed+=1;
                 if progress.completed==scope.len() {
+                    if owner.waiting.len()==scope.len() {
+                        self.shutdown_warmup(control).await?;
+                        return Ok(pages);
+                    }
                     let lease=permit.confirmed_lease(&owner.lease)?;
                     if !live::report_warmup(control,&lease,"ready",Some(lease.initialization.anchor_close_unix),None).await? {
                         return Err(WorkerError::WarmupControl(WarmupControlOutcome::RenewalRejected));
@@ -82,9 +93,11 @@ impl AdaptiveLiveRuntime {
     }
 }
 
-fn listed<'a>(catalog:&'a [CatalogInstrument],key:&Value)->Option<&'a CatalogInstrument> {
+fn listed<'a>(catalog:&'a [CatalogInstrument],key:&Value)->Result<Option<&'a CatalogInstrument>,WorkerError> {
     let mut matches=catalog.iter().filter(|i|key["exchange"]==i.exchange && key["category"]==i.category && key["symbol"]==i.symbol);
-    matches.next().filter(|i|i.status=="active" && i.id>0 && matches.next().is_none())
+    let Some(item)=matches.next() else {return Ok(None)};
+    if item.id<=0 || matches.next().is_some() {return Err(invalid("ambiguous triangle catalog member"));}
+    Ok((item.status=="active").then_some(item))
 }
 
 async fn incumbent(pool:&PgPool,p:&ActiveAdaptiveSlot,id:i64)->Result<Option<live::ActiveTriangleCheckpoint>,WorkerError> {
@@ -94,18 +107,65 @@ async fn incumbent(pool:&PgPool,p:&ActiveAdaptiveSlot,id:i64)->Result<Option<liv
     Ok(old)
 }
 
+// Capture returns None for an empty prefix before inspecting its token. Only
+// accept a positive guarded absence proof, never a failed or ambiguous read.
+async fn confirm_absence(client:&MarketDataClient,id:i64,anchor:i64)->Result<(),WorkerError> {
+    let tail=client.tail_batch_guarded(&TailBatchQuery {instrument_ids:vec![id],from_unix:anchor-60,to_unix:anchor},
+        &[setups_mdclient::TailReadGuardQuery {instrument_id:id,from_unix:0,to_unix:0,previous:None}])
+        .await.map_err(|e|invalid(&e.to_string()))?;
+    if !tail.instruments.first().is_some_and(|row| row.instrument_id==id && row.status=="known"
+        && row.earliest_stored_open_time_unix.is_none_or(|at|at>=anchor && at%60==0)
+        && row.candles.is_empty() && row.read_guard.as_ref().is_some_and(|g|g.status==setups_mdclient::TailReadGuardStatus::Valid)) {
+        return Err(invalid("unproven triangle history absence"));
+    }
+    Ok(())
+}
+
+async fn join<const B:bool>(pool:&PgPool,client:&MarketDataClient,item:&CatalogInstrument,p:&ActiveAdaptiveSlot,
+    entry:&live::LiveInstrumentReadiness,target:i64,stopped:&AtomicBool)->Result<(),WorkerError> {
+    if target<entry.publication_floor_close_unix {return Ok(());}
+    let old=match entry.reason.as_deref() {
+        Some("no_data"|"not_listed")=>VerifiedHistory::capture_waiting_triangle::<B>(client,item,p,entry.publication_floor_close_unix,target).await?,
+        Some("catch_up_pending")=>live::read_joining_triangle(pool,p,item.id).await?,
+        _=>return Err(invalid("unknown triangle waiting state")),
+    };
+    let Some(old)=old else {return Ok(())};
+    if stopped.load(Ordering::SeqCst) || old.catch_up_through.is_some_and(|end|end>target) {return Ok(());}
+    let page=VerifiedHistory::catch_up_triangle::<B>(client,item,&old,target).await?;
+    if !stopped.load(Ordering::SeqCst) {live::join_triangle_page(pool,p,&old,target,&page).await?;}
+    Ok(())
+}
+
 impl AdaptiveLiveRuntime {
-    // One guarded scan per turn. Never advance past unpublished signals.
+    // Alternate independently rotating cohorts, starting with hot traffic.
     pub(super) async fn advance_directional(&mut self,pool:&PgPool,client:&MarketDataClient,
         catalog:&[CatalogInstrument],active:&[Arc<ActiveAdaptiveSlot>],target:i64,stopped:&AtomicBool) {
-        let members=||active.iter().flat_map(|p|p.spec["instruments"].as_array().into_iter().flatten().map(move |key|(p,key)));
-        let count=members().count();
-        if count==0 || stopped.load(Ordering::SeqCst) {return;}
-        let index=self.directional_cursor%count;
-        self.directional_cursor=(index+1)%count;
-        let Some((p,key))=members().nth(index) else {return};
-        let Some(item)=listed(catalog,key) else {return};
+        if active.is_empty() || stopped.load(Ordering::SeqCst) {return;}
+        let members=||active.iter().flat_map(|p|p.live_readiness.iter().map(move |entry|(p,entry)));
+        let ready=members().filter(|(_,r)|r.status=="ready").count();
+        let waiting=members().filter(|(_,r)|r.status=="waiting").count();
+        if ready+waiting==0 {return;}
+        let joining=ready==0 || (waiting>0 && self.directional_waiting_turn);
+        self.directional_waiting_turn=!joining;
+        let (cursor,count,status)=if joining {(&mut self.directional_waiting_cursor,waiting,"waiting")}
+            else {(&mut self.directional_cursor,ready,"ready")};
+        let index=*cursor%count;
+        *cursor=(index+1)%count;
+        let Some((p,entry))=members().filter(|(_,r)|r.status==status).nth(index) else {return};
         let step=async {
+            let key=p.spec["instruments"].as_array().and_then(|keys|keys.iter().find(|k|scope_key(k).is_ok_and(|s|s==entry.instrument_key)))
+                .ok_or_else(||invalid("triangle readiness outside scope"))?;
+            let Some(item)=listed(catalog,key)? else {return Ok(())};
+            if joining {
+                if self.state.limits.max_profile_bytes.saturating_sub(self.state.retained_profile_bytes())<2*setups_indicators::MAX_CHECKPOINT_BYTES {
+                    return Err(invalid("triangle join checkpoint budget"));
+                }
+                return match p.direction.as_str() {
+                    "long"=>join::<true>(pool,client,item,p,entry,target,stopped).await,
+                    "short"=>join::<false>(pool,client,item,p,entry,target,stopped).await,
+                    _=>Err(invalid("invalid registered join direction")),
+                };
+            }
             let Some(old)=incumbent(pool,p,item.id).await? else {return Ok::<_,WorkerError>(())};
             if old.cursor>=target {return Ok(());}
             let end=target.min(old.cursor.saturating_add(1000*60));
@@ -124,7 +184,7 @@ impl AdaptiveLiveRuntime {
         };
         if let Err(error)=step.await {
             lifecycle::emit(Level::Warn,"directional_active_deferred",json!({"generation_id":p.generation_id,
-                "instrument_id":item.id,"error_code":diagnostics::error_code(&error)}));
+                "instrument_key":entry.instrument_key,"error_code":diagnostics::error_code(&error)}));
         }
     }
 }
@@ -141,11 +201,14 @@ async fn promote<const B:bool>(pool:&PgPool,client:&MarketDataClient,catalog:&[C
     let heads=&mut owner.directional.as_mut().unwrap().catch_up;
     for (head,_) in heads.values() {available=available.saturating_sub(head.body.capacity());}
     let watermark=if prior.is_some() {target} else {anchor};
+    let absent:Vec<_>=owner.waiting.iter().map(|(key,reason)|live::WaitingInstrument {
+        instrument_key:key.clone(),reason:reason.clone()}).collect();
     let mut prepared=Vec::new();
     for key in scope {
+        if owner.waiting.contains_key(&scope_key(key)?) {continue;}
         if stopped.load(Ordering::SeqCst) || available<3*setups_indicators::MAX_CHECKPOINT_BYTES {return Ok(Deferred);}
         if started.elapsed()>=WARMUP_TIME_SLICE {return Ok(Yield);}
-        let Some(item)=listed(catalog,key) else {return Ok(Deferred)};
+        let Some(item)=listed(catalog,key)? else {return Ok(Deferred)};
         let lease=permit.confirmed_lease(&owner.lease)?;
         let Some((source,cursor,body))=live::read_pending_triangle(pool,&lease,item.id).await? else {return Ok(Deferred)};
         if cursor!=anchor {return Ok(Deferred);}
@@ -218,13 +281,13 @@ async fn promote<const B:bool>(pool:&PgPool,client:&MarketDataClient,catalog:&[C
     if watermark!=anchor && !live::report_warmup(pool,&lease,"ready",Some(watermark),None).await? {return Ok(Deferred);}
     let lease=permit.confirmed_lease(&lease)?;
     if stopped.load(Ordering::SeqCst) {return Ok(Deferred);}
-    Ok(if live::promote_triangle(pool,&lease,p,watermark,prior,&positions).await? {Committed} else {Deferred})
+    Ok(if live::promote_triangle(pool,&lease,p,watermark,prior,&positions,&absent).await? {Committed} else {Deferred})
 }
 
 impl Progress {
     async fn page<const B:bool>(&mut self,pool:&PgPool,client:&MarketDataClient,
         instrument:&CatalogInstrument,profile:&ActiveAdaptiveSlot,lease:&live::WarmupLease,
-        permit:&supervision::Permit,stopped:&AtomicBool) -> Result<bool,WorkerError> {
+        permit:&supervision::Permit,stopped:&AtomicBool) -> Result<Page,WorkerError> {
         let anchor=lease.initialization.anchor_close_unix;
         let mut head=match self.head.take() {
             Some(head)=>head,
@@ -236,20 +299,24 @@ impl Progress {
                         instrument_id:instrument.id,emit_from:lease.initialization.emit_from_close_unix,winner:profile.params.clone()};
                     VerifiedHistory::restore_active_triangle::<B>(client,instrument,&saved).await?;
                     permit.check()?;
-                    return Ok(true);
+                    return Ok(Page::Ready);
                 }
-                VerifiedHistory::capture_waiting_triangle::<B>(client,instrument,profile,anchor,anchor).await?
-                    .ok_or_else(||invalid("directional warmup history unavailable"))?
+                let Some(head)=VerifiedHistory::capture_waiting_triangle::<B>(client,instrument,profile,anchor,anchor).await? else {
+                    confirm_absence(client,instrument.id,anchor).await?;
+                    permit.check()?;
+                    return Ok(Page::Absent("no_data"));
+                };
+                head
             }
         };
         permit.check()?;
-        if stopped.load(Ordering::SeqCst) {return Ok(false);}
+        if stopped.load(Ordering::SeqCst) {return Ok(Page::More);}
         let (at,body,source,_)=VerifiedHistory::catch_up_triangle::<B>(client,instrument,&head,anchor).await?;
         if at<=head.cursor || at>anchor || body.len()>setups_indicators::MAX_CHECKPOINT_BYTES {
             return Err(invalid("invalid directional warmup page"));
         }
         let lease=permit.confirmed_lease(lease)?;
-        if stopped.load(Ordering::SeqCst) {return Ok(false);}
+        if stopped.load(Ordering::SeqCst) {return Ok(Page::More);}
         if at==anchor {
             if !live::save_pending_triangle(pool,&lease,instrument.id,&source,&body).await? {
                 return Err(invalid("directional pending checkpoint rejected"));
@@ -262,6 +329,6 @@ impl Progress {
         }
         permit.check()?;
         permit.progress();
-        Ok(at==anchor)
+        Ok(if at==anchor {Page::Ready} else {Page::More})
     }
 }

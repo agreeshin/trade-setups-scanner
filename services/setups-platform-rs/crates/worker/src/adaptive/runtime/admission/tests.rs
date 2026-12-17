@@ -1234,6 +1234,172 @@ async fn directional_worker_warmup_pg() {
 }
 
 #[cfg(feature = "replay-test-support")]
+#[tokio::test]
+#[ignore = "requires isolated TEST_DATABASE_URL ending _test with CREATEDB"]
+async fn directional_partial_scope_pg() {
+    use axum::{Json,Router,extract::Query,routing::{get,post}};
+    use futures::FutureExt;
+    use setups_domain::triangles::DirectionalTrianglesParams;
+    use sqlx::Connection;
+    let (mut admin,name,pool)=claim_database().await;
+    let mut runtime=AdaptiveLiveRuntime::new(AdaptiveRuntimeLimits::default());
+    let base=(chrono::Utc::now().timestamp()-1200).div_euclid(60)*60;
+    let start=base-1004*60;
+    let latest=base+600;
+    let (late,late_catalog)=tokio::sync::watch::channel(false);
+    let catalog_state=late_catalog.clone();
+    let tail_state=late_catalog.clone();
+    let candle_state=late_catalog.clone();
+    let app=Router::new().route("/v1/instruments",get(move || {
+        let connected=*catalog_state.borrow();
+        async move {Json(json!({"instruments":if connected {vec![
+            json!({"id":42,"exchange":"test","category":"linear","symbol":"READY","status":"active"}),
+            json!({"id":43,"exchange":"test","category":"linear","symbol":"LATE","status":"active"})]
+        } else {vec![json!({"id":42,"exchange":"test","category":"linear","symbol":"READY","status":"active"})]}}))}
+    })).route("/v1/candles/tail-batch",post(move |Json(body):Json<Value>| {
+        let connected=*tail_state.borrow();
+        async move {
+            let guards=body["readGuards"].as_array().unwrap();
+            let instruments:Vec<_>=guards.iter().map(|guard| {
+                let id=guard["instrumentId"].as_i64().unwrap();
+                assert!(id==42 || id==43 && connected);
+                let token=json!({"epoch":format!("partial{id}"),"revision":"1"});
+                if !guard["previous"].is_null() {
+                    assert_eq!(guard["previous"],token);
+                    assert_eq!(guard["fromUnix"],start);
+                }
+                json!({"instrumentId":id,"status":"known","earliestStoredOpenTimeUnix":start,
+                    "latestStoredOpenTimeUnix":latest,"candles":[],
+                    "missingRanges":[{"fromUnix":body["fromUnix"],"toUnix":body["toUnix"]}],
+                    "readGuard":{"status":"valid","token":token}})
+            }).collect();
+            Json(json!({"checkedAt":"partial-scope","instruments":instruments}))
+        }
+    })).route("/v1/candles",get(move |Query(q):Query<std::collections::HashMap<String,i64>>| {
+        let connected=*candle_state.borrow();
+        async move {
+            let id=q["instrumentId"];
+            let from=q["fromUnix"];
+            let count=q["limit"];
+            assert!(id==42 || id==43 && connected);
+            assert!(from>=start && (1..=1000).contains(&count) && from+count*60<=latest);
+            assert_eq!(q["toUnix"],from+count*60);
+            let candles:Vec<_>=(0..count).map(|i|json!({"instrumentId":id,"source":"partial-scope",
+                "openTimeUnix":from+i*60,"open":"100","high":"100","low":"100","close":"100",
+                "volume":"1","quoteTurnover":"0"})).collect();
+            Json(json!({"candles":candles,"nextCursorUnix":null}))
+        }
+    }));
+    let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let market=MarketDataClient::new(format!("http://{}",listener.local_addr().unwrap()),"partial-scope");
+    let server=tokio::spawn(async move {axum::serve(listener,app).await.unwrap()});
+    let result=std::panic::AssertUnwindSafe(async {
+        migrate_claim_database(&pool).await;
+        setups_db::settings_set(&pool,"live",&json!({"enabled":true})).await.unwrap();
+        let owner=continuous::ADMIN_OWNER;
+        for (identity,direction) in [(DirectionalTrianglesParams::<true>::IDENTITY,"long"),
+            (DirectionalTrianglesParams::<false>::IDENTITY,"short")] {
+            continuous::configure(&pool,owner,identity.algorithm_id,&json!({"adaptiveEnabled":true}),&[0.0]).await.unwrap();
+            let slot:i64=sqlx::query_scalar("select id from continuous_slots where owner_id=$1 and algorithm_id=$2")
+                .bind(owner).bind(identity.algorithm_id).fetch_one(&pool).await.unwrap();
+            assert!(matches!(continuous::profiles::set_permission(&pool,owner,identity.algorithm_id,true).await.unwrap(),
+                continuous::profiles::PermissionOutcome::Saved));
+            let spec=json!({"algorithmId":identity.algorithm_id,"algorithmVersion":identity.version,"direction":direction,
+                "fromUnix":0,"seed":7,"algorithmParams":{},"instruments":[
+                    {"exchange":"test","category":"linear","symbol":"READY"},
+                    {"exchange":"test","category":"linear","symbol":"LATE"}]});
+            let (spec,outcome)=directional_outcome(spec,directional_winner(),setups_optimizer::TrendMode::Mean,false,Some(12));
+            let study:i64=sqlx::query_scalar("insert into optimization_studies(owner_id,algorithm_id,status,spec,progress,origin)
+                values($1,$2,'completed',$3,'{}','continuous') returning id")
+                .bind(owner).bind(identity.algorithm_id).bind(&spec).fetch_one(&pool).await.unwrap();
+            let generation:i64=sqlx::query_scalar("insert into continuous_generations(owner_id,algorithm_id,slot_id,study_id,
+                config_revision,lease_token,status,phase,spec,result,accepted,execution_started_at,observation_cutoff)
+                values($1,$2,$3,$4,1,1,'completed','completed',$5,$6,true,now(),180) returning id")
+                .bind(owner).bind(identity.algorithm_id).bind(slot).bind(study).bind(spec).bind(outcome).fetch_one(&pool).await.unwrap();
+            sqlx::query("insert into adaptive_profile_handoffs(generation_id,owner_id,slot_id) values($1,$2,$3)")
+                .bind(generation).bind(owner).bind(slot).execute(&pool).await.unwrap();
+            assert_eq!(continuous::profiles::accept_handoffs(&pool,owner).await.unwrap(),1);
+        }
+        runtime.state.limits.warmup_pages_per_turn=1;
+        runtime.directional_warmup=true;
+        runtime.directional_promotion=true;
+        let stopped=AtomicBool::new(false);
+        let profiles=async ||continuous::active_adaptive_slots(&pool,owner).await.unwrap();
+        for _ in 0..24 {
+            runtime.tick_at(&pool,&market,&stopped,base).await.unwrap();
+            if profiles().await.len()==2 {break;}
+        }
+        let active=profiles().await;
+        assert_eq!(active.len(),2,"both directional profiles must activate with a partial scope");
+        for p in &active {
+            assert!(matches!((p.algorithm_id.as_str(),p.direction.as_str()),
+                ("triangles_bullish","long") | ("triangles_bearish","short")));
+            assert_eq!(p.live_readiness.len(),2);
+            let ready=p.live_readiness.iter().find(|r|r.instrument_key=="test/linear/READY").unwrap();
+            let waiting=p.live_readiness.iter().find(|r|r.instrument_key=="test/linear/LATE").unwrap();
+            assert_eq!((ready.status.as_str(),ready.publication_floor_close_unix),("ready",base));
+            assert_eq!(waiting.status,"waiting");
+            assert_eq!(waiting.reason.as_deref(),Some("not_listed"));
+            assert_eq!(waiting.publication_floor_close_unix,base);
+            assert_eq!(sqlx::query_scalar::<_,i64>("select count(*) from triangle_active_checkpoints where slot_id=$1 and instrument_id=42")
+                .bind(p.slot_id).fetch_one(&pool).await.unwrap(),1);
+            assert_eq!(sqlx::query_scalar::<_,i64>("select count(*) from triangle_active_checkpoints where slot_id=$1 and instrument_id=43")
+                .bind(p.slot_id).fetch_one(&pool).await.unwrap(),0);
+        }
+        let first_target=base+180;
+        for _ in 0..24 {
+            runtime.tick_at(&pool,&market,&stopped,first_target).await.unwrap();
+            let cursors:Vec<i64>=sqlx::query_scalar("select cursor_at from triangle_active_checkpoints where instrument_id=42 order by slot_id")
+                .fetch_all(&pool).await.unwrap();
+            if cursors.len()==2 && cursors.iter().all(|&cursor|cursor==first_target) {break;}
+        }
+        assert_eq!(sqlx::query_scalar::<_,i64>("select count(*) from triangle_active_checkpoints where instrument_id=42 and cursor_at=$1")
+            .bind(first_target).fetch_one(&pool).await.unwrap(),2,"ready members must progress while their sibling is absent");
+        for p in profiles().await {
+            let waiting=p.live_readiness.into_iter().find(|r|r.instrument_key=="test/linear/LATE").unwrap();
+            assert_eq!((waiting.status.as_str(),waiting.reason.as_deref()),("waiting",Some("not_listed")));
+        }
+        assert_eq!(sqlx::query_scalar::<_,i64>("select count(*) from live_setups").fetch_one(&pool).await.unwrap(),0);
+        late.send(true).unwrap();
+        let final_target=base+360;
+        for _ in 0..48 {
+            runtime.tick_at(&pool,&market,&stopped,final_target).await.unwrap();
+            let current=profiles().await;
+            let checkpoints=sqlx::query_scalar::<_,i64>("select count(*) from triangle_active_checkpoints where cursor_at=$1")
+                .bind(final_target).fetch_one(&pool).await.unwrap();
+            if current.len()==2 && current.iter().all(|p|p.live_readiness.len()==2 && p.live_readiness.iter().all(|r|r.status=="ready"))
+                && checkpoints==4 {break;}
+        }
+        let joined=profiles().await;
+        assert_eq!(joined.len(),2);
+        for p in &joined {
+            assert!(p.live_readiness.len()==2 && p.live_readiness.iter().all(|r|r.status=="ready"),"{:?}",p.live_readiness);
+        }
+        for p in &joined {
+            let late=p.live_readiness.iter().find(|r|r.instrument_key=="test/linear/LATE").unwrap();
+            assert_eq!(late.publication_floor_close_unix,final_target);
+            assert_eq!(sqlx::query_as::<_,(i64,i64)>("select count(*),count(distinct (instrument_id,generation_id))
+                from triangle_active_checkpoints where slot_id=$1 and cursor_at=$2")
+                .bind(p.slot_id).bind(final_target).fetch_one(&pool).await.unwrap(),(2,2));
+            assert_eq!(sqlx::query_scalar::<_,i64>("select count(*) from adaptive_live_checkpoints where slot_id=$1")
+                .bind(p.slot_id).fetch_one(&pool).await.unwrap(),2);
+            let snapshot:String=sqlx::query_scalar("select source->>'snapshot' from triangle_active_checkpoints
+                where slot_id=$1 and instrument_id=43").bind(p.slot_id).fetch_one(&pool).await.unwrap();
+            assert_eq!(snapshot,"ft:43:partial43:1");
+        }
+        assert_eq!(sqlx::query_as::<_,(i64,i64,i64)>("select (select count(*) from live_setups),
+            (select count(*) from adaptive_notification_outbox),(select count(*) from telegram_delivery_outbox)")
+            .fetch_one(&pool).await.unwrap(),(0,0,0));
+    }).catch_unwind().await;
+    if runtime.shutdown_warmup(&pool).await.is_err() {let _=runtime.discard_warmup("partial_scope_cleanup").await;}
+    server.abort();let _=server.await;
+    pool.close().await;
+    sqlx::query(&format!("drop database {name} with (force)")).execute(&mut admin).await.unwrap();
+    admin.close().await.unwrap();
+    if let Err(panic)=result {std::panic::resume_unwind(panic);}
+}
+
+#[cfg(feature = "replay-test-support")]
 async fn directional_rotor(worker_only:bool) {
     use futures::FutureExt;
     use setups_domain::{parameter_metadata::*, triangles::DirectionalTrianglesParams};
