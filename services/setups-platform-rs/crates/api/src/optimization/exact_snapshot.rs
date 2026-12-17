@@ -3088,10 +3088,14 @@ mod evaluation_tests {
                     assert_eq!(source.clone().directional_setups(0,12720,&market_url,"fixture",&cancel,&mut Default::default()).await.err(),Some("study_actual_cancelled"));
                     assert_eq!(data["eligibility"]["eligible"],false);
                     crate::study_actual::model::source(&pool,id,"admin",48900).await.unwrap();
-                    let auto=client.put(format!("{url}/actual/continuous?algorithmId={algorithm}")).header("x-api-key","fixture")
-                        .json(&json!({"enabled":true,"fromDate":"2026-12-01","timeZone":"UTC","revision":1})).send().await.unwrap();
-                    assert_eq!(auto.status(),400);
-                    assert_eq!(auto.json::<Value>().await.unwrap()["error"],"invalid_algorithm_id");
+                    let configure=async |enabled:bool,revision:i64| client.put(format!("{url}/actual/continuous?algorithmId={algorithm}")).header("x-api-key","fixture")
+                        .json(&json!({"enabled":enabled,"fromDate":"1970-01-01","timeZone":"UTC","revision":revision})).send().await.unwrap();
+                    let automatic=setups_domain::parameter_metadata::directional_adaptive_enabled();
+                    if !automatic {
+                        let auto=configure(true,1).await;
+                        assert_eq!(auto.status(),409);
+                        assert_eq!(auto.json::<Value>().await.unwrap()["error"],"study_actual_native_refresh_unsupported");
+                    }
                     let report=&data["originalReport"];
                     assert_eq!(report["researchPeriodEndUnix"],saved.spec["toUnix"],"{algorithm}: {}",data["originalReportUnavailableReason"]);
                     let days=report["display"]["daily"].as_array().unwrap();
@@ -3169,6 +3173,29 @@ mod evaluation_tests {
                     }
                     assert_eq!(sqlx::query("delete from study_actualizations where study_id=$1 and status='failed' and batch_id is null")
                         .bind(id).execute(&pool).await.unwrap().rows_affected(),1);
+                    if automatic {
+                        let settings=configure(true,1).await.error_for_status().unwrap().json::<Value>().await.unwrap();
+                        assert_eq!(settings["enabled"],true);
+                        sqlx::query("update study_actual_continuous set next_due_at=to_timestamp(0) where algorithm_id=$1")
+                            .bind(algorithm).execute(&pool).await.unwrap();
+                        let mut ticket=actual_db::continuous::next(&pool).await.unwrap().unwrap();
+                        assert_eq!(ticket.candidates[0].study,id);
+                        // The historical market fixture ends at this closed minute.
+                        ticket.cutoff=48900;
+                        let state=crate::replay::ReplayState {pool:pool.clone(),market_url:market_url.clone(),market_key:"fixture".into(),
+                            auth:Arc::new(crate::auth::SessionAuth::new(&["fixture".into()])),limits:Default::default()};
+                        crate::study_actual::schedule_ticket(&state,ticket).await.unwrap();
+                        let job=actual_db::claim(&pool,1).await.unwrap().expect("automatic job");
+                        assert_eq!(job.study,id);
+                        let stage=Source::stage_directional(&pool,&job,&market_url,"fixture",&stop,&mut Default::default()).await.unwrap();
+                        stage.publish(&pool,&stop).await.unwrap();
+                        let result=client.get(format!("{url}/{id}/actual")).header("x-api-key","fixture").send().await.unwrap().error_for_status().unwrap().json::<Value>().await.unwrap();
+                        assert_eq!(result["status"],"completed");
+                        assert_eq!(result["meanR"],if side=="long" {json!(1.8)} else {json!(-1.0)});
+                        assert!(sqlx::query_scalar::<_,bool>("select exists(select from study_actualizations a join study_actual_continuous c on c.owner_id=a.owner_id and c.cursor_study_id=a.study_id where a.study_id=$1 and a.request_origin='automatic' and c.algorithm_id=$2 and a.reserved_bytes=0)")
+                            .bind(id).bind(algorithm).fetch_one(&pool).await.unwrap());
+                        configure(false,settings["revision"].as_i64().unwrap()).await.error_for_status().unwrap();
+                    }
                     let mut pair=body.clone();
                     let mut second=pair["instruments"][0].clone();
                     second["symbol"]=json!(if side=="long" {"DEF"} else {"ABC"});
@@ -3188,7 +3215,7 @@ mod evaluation_tests {
                     publish_directional_stage(&pool,pair_id,side,&url,&market_url).await;
                 }
                 assert_eq!(sqlx::query_scalar::<_,i64>("select count(*) from optimization_studies").fetch_one(&pool).await.unwrap(),5);
-                assert_eq!(sqlx::query_scalar::<_,i64>("select count(*) from study_actualizations").fetch_one(&pool).await.unwrap(),0);
+                assert_eq!(sqlx::query_scalar::<_,i64>("select count(*) from study_actualizations").fetch_one(&pool).await.unwrap(),if setups_domain::parameter_metadata::directional_adaptive_enabled() {2} else {0});
                 assert!(setups_db::study_actual::continuous::next(&pool).await.unwrap().is_none());
             }
         })).catch_unwind().await;

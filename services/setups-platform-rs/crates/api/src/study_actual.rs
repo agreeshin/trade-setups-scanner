@@ -16,7 +16,7 @@ use axum::{
 };
 pub use runtime::{ActualHandle, start_actual_runtime};
 #[cfg(test)]
-pub(crate) use runtime::start_lost_ack_fixture;
+pub(crate) use runtime::{schedule_ticket, start_lost_ack_fixture};
 #[cfg(test)]
 pub(crate) async fn fixture_actual_owner(state: &ReplayState) -> sqlx::PgConnection {
     runtime::connect_owner(state).await.unwrap().unwrap()
@@ -258,7 +258,7 @@ async fn continuous_put(
     if b.revision <= 0 {
         return error(StatusCode::BAD_REQUEST, "invalid_revision");
     }
-    if b.enabled && crate::controls::actual_refresh_supported(&q.algorithm_id) != Some(true) {
+    if b.enabled && !db::continuous::automatic_supported(&q.algorithm_id) {
         return error(
             StatusCode::CONFLICT,
             "study_actual_native_refresh_unsupported",
@@ -371,6 +371,49 @@ async fn detail(
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Empty {}
+
+enum PreparationError {
+    Ineligible(&'static str),
+    Resource,
+    Market(&'static str),
+    Timeout,
+}
+
+async fn prepare_source(
+    state: &ReplayState, owner: &str, id: i64, cutoff: i64,
+) -> Result<(model::Source, i64), PreparationError> {
+    use PreparationError::*;
+    let (mut source, work) = model::source_with_work(&state.pool, id, owner, cutoff).await.map_err(Ineligible)?;
+    if crate::optimization::triangle_direction(&source.algorithm_id).is_none() {
+        return Ok((source, work));
+    }
+    let _permit = crate::resources::ComputeBudget::process().try_acquire(1, 64 << 20, 0).ok_or(Resource)?;
+    let (artifact, _, identity) = crate::study_presentation::original(
+        &state.pool, owner, id, &model::OriginalSource::from(&source),
+    ).await.map_err(Ineligible)?;
+    let original = &artifact.source;
+    if identity != source.source_identity || original.study_id != id.to_string()
+        || original.provenance.algorithm_id != source.algorithm_id
+        || original.provenance.algorithm_version != source.algorithm_version
+        || original.provenance.to_unix != source.replay_start().map_err(Ineligible)?.timestamp()
+        || json!(original.direction) != json!(source.direction)
+        || original.tp_pct != source.tp_pct || original.sl_pct != source.sl_pct
+    {
+        return Err(Ineligible("study_actual_source_invalid"));
+    }
+    if original.provenance.observation_cutoff > cutoff {
+        return Err(Ineligible("combined_cutoff_invalid"));
+    }
+    drop(artifact);
+    let inputs = crate::optimization::snapshot::exact::actual_prefixes(
+        &source.instruments, cutoff, &state.market_url, &state.market_key,
+    );
+    source.canonical_inputs = tokio::time::timeout(std::time::Duration::from_secs(15), inputs).await
+        .map_err(|_| Timeout)?.map_err(|e| Market(e.code))?;
+    let work = source.canonical_work(cutoff).map_err(Ineligible)?;
+    Ok((source, work))
+}
+
 async fn refresh(
     State(state): State<Arc<ReplayState>>,
     headers: HeaderMap,
@@ -400,42 +443,17 @@ async fn refresh(
     #[cfg(test)]
     let now = clock.map_or(now, |at|at.0);
     let cutoff = now.timestamp().div_euclid(60) * 60;
-    let (mut source, mut work) = match model::source_with_work(&state.pool, id, "admin", cutoff, true).await {
+    let (source, work) = match prepare_source(&state, "admin", id, cutoff).await {
         Ok(v) => v,
-        Err(reason) => {
+        Err(PreparationError::Resource) => return error(StatusCode::TOO_MANY_REQUESTS, "resource_limit"),
+        Err(PreparationError::Timeout) => return error(StatusCode::SERVICE_UNAVAILABLE, "market_data_unavailable"),
+        Err(PreparationError::Ineligible(reason) | PreparationError::Market(reason)) => {
             return reply(
                 StatusCode::UNPROCESSABLE_ENTITY,
                 json!({"error":"study_actual_ineligible","reason":reason}),
             );
         }
     };
-    if matches!(source.algorithm_id.as_str(),"triangles_bullish"|"triangles_bearish") {
-        let unavailable = |reason:&str| reply(StatusCode::UNPROCESSABLE_ENTITY,
-            json!({"error":"study_actual_ineligible","reason":reason}));
-        let Some(_permit)=crate::resources::ComputeBudget::process().try_acquire(1, 64<<20, 0) else {
-            return error(StatusCode::TOO_MANY_REQUESTS,"resource_limit");
-        };
-        match crate::study_presentation::original(&state.pool,"admin",id,&model::OriginalSource::from(&source)).await {
-            Ok((artifact,_,_)) if artifact.source.provenance.observation_cutoff<=cutoff=>{},
-            Ok(_)=>return unavailable("combined_cutoff_invalid"),
-            Err(reason)=>return unavailable(reason),
-        }
-        let inputs=crate::optimization::snapshot::exact::actual_prefixes(&source.instruments,cutoff,&state.market_url,&state.market_key);
-        source.canonical_inputs=match tokio::time::timeout(std::time::Duration::from_secs(15),inputs).await {
-            Ok(Ok(inputs))=>inputs,
-            Ok(Err(e))=>return unavailable(e.code),
-            Err(_)=>return error(StatusCode::SERVICE_UNAVAILABLE,"market_data_unavailable"),
-        };
-        work=0;
-        for &(_,start) in &source.canonical_inputs {
-            let minutes=setups_db::runs::resistance::work_minutes(start,cutoff);
-            if minutes>model::MAX_CANDLES {return unavailable("study_actual_period_budget_exceeded");}
-            work+=minutes;
-        }
-        if serde_json::to_vec(&source).map_or(true,|bytes|bytes.len()>1024*1024) {
-            return unavailable("study_actual_source_budget_exceeded");
-        }
-    }
     let job = format!("{:032x}", rand::random::<u128>());
     let value = json!(source);
     match db::admit(

@@ -53,6 +53,11 @@ pub struct DirectionalWarmupRegistration {
     pub direction: RecommendationDirection,
 }
 
+pub const DIRECTIONAL_ALGORITHMS: [AlgorithmIdentity; 2] = [
+    DirectionalTrianglesParams::<true>::IDENTITY,
+    DirectionalTrianglesParams::<false>::IDENTITY,
+];
+
 /// Temporary stand-only admission for directional fixed live controls.
 /// Runtime execution remains unavailable unless the process opts in explicitly.
 pub fn directional_fixed_enabled() -> bool {
@@ -73,6 +78,18 @@ fn directional_adaptive_enabled_with(get: &mut dyn FnMut(&str) -> Option<String>
 /// warmup, handoff and atomic publication path is enabled in this process.
 pub fn directional_adaptive_enabled() -> bool {
     directional_adaptive_enabled_with(&mut |key| std::env::var(key).ok())
+}
+
+pub fn actual_algorithms() -> impl Iterator<Item = AlgorithmIdentity> {
+    ALGORITHMS.iter().map(|entry| entry.identity).chain(DIRECTIONAL_ALGORITHMS)
+}
+
+fn automatic_actual_supported_with(id: &str, directional_adaptive: bool) -> bool {
+    numeric_parameters(id).is_some() || directional_adaptive && DIRECTIONAL_ALGORITHMS.iter().any(|entry| entry.algorithm_id == id)
+}
+
+pub fn automatic_actual_supported(id: &str) -> bool {
+    automatic_actual_supported_with(id, directional_adaptive_enabled())
 }
 
 pub fn directional_warmup_registration(
@@ -370,6 +387,22 @@ mod tests {
             invalid[2].1 = value;
             assert!(!enabled(&invalid));
         }
+    }
+
+    #[test]
+    fn automatic_actual_registry_is_complete_and_directional_is_fail_closed() {
+        assert_eq!(actual_algorithms().count(),5);
+        for id in [SPIKE_IDENTITY.algorithm_id,SPIKE_DROP_IDENTITY.algorithm_id] {
+            assert!(automatic_actual_supported_with(id,false));
+        }
+        assert!(!automatic_actual_supported_with(RESISTANCE_SHORT_IDENTITY.algorithm_id,true));
+        for id in [DirectionalTrianglesParams::<true>::IDENTITY.algorithm_id,
+            DirectionalTrianglesParams::<false>::IDENTITY.algorithm_id] {
+            assert!(actual_algorithms().any(|entry| entry.algorithm_id == id));
+            assert!(!automatic_actual_supported_with(id,false));
+            assert!(automatic_actual_supported_with(id,true));
+        }
+        assert!(!automatic_actual_supported_with("unknown",true));
     }
 
     #[test]

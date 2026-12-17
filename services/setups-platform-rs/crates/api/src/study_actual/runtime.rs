@@ -95,7 +95,7 @@ impl Source {
             .map_err(|_| "study_actual_source_invalid")?;
         let first = first_signal_open(self.replay_start()?);
         let from = self.selection_from_open_unix.max(0);
-        if self.continuous || cutoff <= 0 || cutoff % 60 != 0 || from % 60 != 0 || from > first.max(0) {
+        if cutoff <= 0 || cutoff % 60 != 0 || from % 60 != 0 || from > first.max(0) {
             return Err("study_actual_source_invalid");
         }
         if first >= cutoff { return Ok(None); }
@@ -338,7 +338,7 @@ async fn run_job(
 ) {
     let started = std::time::Instant::now();
     let cancel = setups_replay::CancelToken::new();
-    let directional = matches!(job.source["algorithmId"].as_str(), Some("triangles_bullish" | "triangles_bearish"));
+    let directional = job.source["algorithmId"].as_str().and_then(crate::optimization::triangle_direction).is_some();
     let stop = CancellationToken::new();
     let mut tasks = ReplayTasks::new();
     let deadline_seconds = job_seconds(&job.source, job.cutoff, job.work_minutes);
@@ -463,8 +463,10 @@ async fn coordinator(
                                         tokio::select! {
                                             biased;
                                             _=root.cancelled()=>{},_=epoch.cancelled()=>{},
-                                            result=tokio::time::timeout(Duration::from_secs(4),prepare)=>{
+                                            // Prefix discovery alone has a 15s deadline. This task never blocks claims.
+                                            result=tokio::time::timeout(Duration::from_secs(20),prepare)=>{
                                                 if let Ok(Err(e))=result {eprintln!("study_actual event=automatic_admission_failed cause={e}");}
+                                                else if result.is_err() {eprintln!("study_actual event=automatic_admission_timeout");}
                                             }
                                         }
                                     });
@@ -518,28 +520,32 @@ async fn schedule_automatic(state: &ReplayState) -> Result<(), setups_db::DbErro
     let Some(ticket) = db::continuous::next(&state.pool).await? else {
         return Ok(());
     };
+    schedule_ticket(state, ticket).await
+}
+
+pub(crate) async fn schedule_ticket(
+    state: &ReplayState, ticket: db::continuous::Ticket,
+) -> Result<(), setups_db::DbError> {
+    if !db::continuous::automatic_supported(&ticket.settings.algorithm_id) {
+        return db::continuous::backoff(&state.pool, &ticket, "study_actual_native_refresh_unsupported").await;
+    }
+    use super::PreparationError::*;
     let mut reason = "no_eligible_studies";
     for candidate in &ticket.candidates {
-        let (source, work) = match super::model::source_with_work(
-            &state.pool,
-            candidate.study,
-            &ticket.settings.owner_id,
-            ticket.cutoff,
-            false,
-        )
-        .await
-        {
-            Ok((source, work)) if source.execution_started_at == candidate.start => (source, work),
+        let (source, work) = match super::prepare_source(
+            state, &ticket.settings.owner_id, candidate.study, ticket.cutoff,
+        ).await {
+            Ok((source, work)) if source.execution_started_at == candidate.start
+                && source.algorithm_id == ticket.settings.algorithm_id => (source, work),
             Ok(_) => {
-                reason = "execution_start_changed";
-                continue;
+                return db::continuous::backoff(&state.pool, &ticket, "source_changed").await;
             }
-            Err("study_actual_storage_unavailable") => {
-                return Err(setups_db::DbError::Json(
-                    "study_actual_storage_unavailable".into(),
-                ));
+            Err(Resource) => return db::continuous::backoff(&state.pool, &ticket, "resource_limit").await,
+            Err(Timeout) => return db::continuous::backoff(&state.pool, &ticket, "market_data_unavailable").await,
+            Err(Market(code) | Ineligible(code @ ("study_actual_storage_unavailable" | "study_presentation_source_unavailable" | "combined_cutoff_invalid"))) => {
+                return db::continuous::backoff(&state.pool, &ticket, code).await;
             }
-            Err(code) => {
+            Err(Ineligible(code)) => {
                 reason = code;
                 continue;
             }
@@ -568,8 +574,7 @@ async fn schedule_automatic(state: &ReplayState) -> Result<(), setups_db::DbErro
         .await?
         {
             db::Admission::SourceChanged => {
-                reason = "source_changed";
-                continue;
+                return db::continuous::backoff(&state.pool, &ticket, "source_changed").await;
             }
             db::Admission::Resource => {
                 db::continuous::backoff(&state.pool, &ticket, "resource_limit").await?;
@@ -1181,10 +1186,12 @@ impl Source {
         let mut source = super::model::original_source(pool, job.study, &job.owner).await?;
         if let Some(inputs)=job.source.get("canonicalInputs") {
             source.canonical_inputs=serde_json::from_value(inputs.clone()).map_err(|_|"study_actual_source_invalid")?;
-            if source.canonical_inputs.len()!=source.instruments.len() {return Err("study_actual_source_invalid");}
+            source.canonical_work(job.cutoff)?;
+        } else if source.continuous {
+            return Err("study_actual_source_invalid");
         }
         let source = Arc::new(source);
-        if source.source_identity != job.identity || json!(&*source) != job.source || source.continuous
+        if source.source_identity != job.identity || json!(&*source) != job.source
             || job.cutoff % 60 != 0 || job.cutoff < source.replay_start()?.timestamp()
             || ExactSnapshot::directional_params((&source.algorithm_id, &source.algorithm_version, source.direction), &source.params).is_err()
         { return Err("study_actual_source_invalid"); }
@@ -1755,6 +1762,25 @@ mod tests {
             "direction":"short","analytics":{"clusterEnabled":true,"clusterGapMinutes":1,"timeShiftMinutes":1,"priceChangePct":null,"setupMaturity":0.0,"horizonMinutes":10},
             "tpPct":10.0,"slPct":10.0,"continuous":true,"objective":{"version":1,"trendMode":"mean","trendBendDays":"linear","trendBlendLambda":0.5},
             "originalEndpoint":{},"sourceArtifactId":null,"artifact":null,"sourceIdentity":"fixture"})).unwrap()
+    }
+    #[test]
+    fn directional_canonical_work_counts_full_prefix_and_rejects_invalid_bounds() {
+        let mut saved = source();
+        let cutoff = super::super::model::MAX_CANDLES * 60;
+        assert_eq!(saved.canonical_work(cutoff), Err("study_actual_source_invalid"));
+        saved.canonical_inputs = vec![(42, 0)];
+        assert_eq!(saved.canonical_work(cutoff), Ok(cutoff / 60));
+        assert_eq!(saved.canonical_work(cutoff + 60), Err("study_actual_period_budget_exceeded"));
+        assert_eq!(saved.canonical_work(cutoff - 1), Err("study_actual_source_invalid"));
+        let mut second = saved.instruments[0].clone();
+        second.symbol = "SECOND".into();
+        saved.instruments.push(second);
+        for pair in [(42, 0), (43, -60), (43, 1), (43, cutoff), (0, 0)] {
+            saved.canonical_inputs = vec![(42, 0), pair];
+            assert_eq!(saved.canonical_work(cutoff), Err("study_actual_source_invalid"));
+        }
+        saved.canonical_inputs = vec![(42, 0), (43, 60)];
+        assert_eq!(saved.canonical_work(cutoff), Ok(2 * (cutoff / 60) - 1));
     }
     #[test]
     fn original_view_adapter_preserves_legacy_executable_source_bytes() {

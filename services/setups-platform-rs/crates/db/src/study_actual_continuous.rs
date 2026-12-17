@@ -3,7 +3,7 @@
 use super::*;
 use chrono::NaiveDate;
 use serde::Serialize;
-use setups_domain::resistance::RESISTANCE_SHORT_ALGORITHM_ID;
+use setups_domain::parameter_metadata::{actual_algorithms, automatic_actual_supported};
 
 pub const CANDIDATE_PAGE: i64 = 16;
 pub const EXECUTION_START_SQL: &str = "coalesce(extract(epoch from g.execution_started_at),extract(epoch from s.execution_started_at),study_actual_execution_start(s.events))";
@@ -62,11 +62,16 @@ fn decode(r: &sqlx::postgres::PgRow) -> Result<Settings, DbError> {
     })
 }
 pub fn valid_algorithm(id: &str) -> bool {
-    matches!(id, "price_volume_spike" | "price_drop_volume_spike" | RESISTANCE_SHORT_ALGORITHM_ID)
+    actual_algorithms().any(|entry| entry.algorithm_id == id)
 }
 
 pub fn automatic_supported(id: &str) -> bool {
-    id != RESISTANCE_SHORT_ALGORITHM_ID
+    automatic_actual_supported(id)
+}
+
+fn supported_algorithms() -> Vec<String> {
+    actual_algorithms().filter(|entry| automatic_supported(entry.algorithm_id))
+        .map(|entry| entry.algorithm_id.to_owned()).collect()
 }
 
 /// Read-only effective defaults shared by GET and durable initialization.
@@ -131,7 +136,9 @@ pub async fn ensure(pool: &PgPool, owner: &str, algorithm: &str) -> Result<Setti
 
 /// Missing defaults are initialized in bounded pages, independently of visits.
 pub async fn bootstrap(pool: &PgPool) -> Result<(), DbError> {
-    let pairs:Vec<(String,String)>=sqlx::query_as("select owner_id,algorithm_id from (select 'admin'::text owner_id,unnest(array['price_volume_spike','price_drop_volume_spike']) algorithm_id union select owner_id,algorithm_id from optimization_studies where algorithm_id in ('price_volume_spike','price_drop_volume_spike')) p where not exists(select 1 from study_actual_continuous c where c.owner_id=p.owner_id and c.algorithm_id=p.algorithm_id) order by owner_id,algorithm_id limit 32").fetch_all(pool).await?;
+    let supported=supported_algorithms();
+    let pairs:Vec<(String,String)>=sqlx::query_as("select owner_id,algorithm_id from (select 'admin'::text owner_id,unnest($1::text[]) algorithm_id union select owner_id,algorithm_id from optimization_studies where algorithm_id=any($1::text[])) p where not exists(select 1 from study_actual_continuous c where c.owner_id=p.owner_id and c.algorithm_id=p.algorithm_id) order by owner_id,algorithm_id limit 32")
+        .bind(&supported).fetch_all(pool).await?;
     for (owner, algorithm) in pairs {
         ensure(pool, &owner, &algorithm).await?;
     }
@@ -247,10 +254,13 @@ pub struct Ticket {
 /// and last_checked_at prevent one always-due algorithm from starving another.
 pub async fn next(pool: &PgPool) -> Result<Option<Ticket>, DbError> {
     let mut tx = pool.begin().await?;
-    let pair:Option<(String,String)>=sqlx::query_as("select c.owner_id,c.algorithm_id from study_actual_continuous c where c.enabled and c.next_due_at<=clock_timestamp() and not exists(select 1 from continuous_maintenance m where m.owner_id=c.owner_id and m.admission_paused) and not exists(select 1 from study_actualizations a where a.owner_id=c.owner_id and a.status in ('queued','running')) order by c.next_due_at,c.last_checked_at nulls first,c.owner_id,c.algorithm_id limit 1").fetch_optional(&mut *tx).await?;
+    let supported=supported_algorithms();
+    let pair:Option<(String,String)>=sqlx::query_as("select c.owner_id,c.algorithm_id from study_actual_continuous c where c.enabled and c.algorithm_id=any($1::text[]) and c.next_due_at<=clock_timestamp() and not exists(select 1 from continuous_maintenance m where m.owner_id=c.owner_id and m.admission_paused) and not exists(select 1 from study_actualizations a where a.owner_id=c.owner_id and a.status in ('queued','running')) order by c.next_due_at,c.last_checked_at nulls first,c.owner_id,c.algorithm_id limit 1")
+        .bind(&supported).fetch_optional(&mut *tx).await?;
     let Some((owner, algorithm)) = pair else {
         return Ok(None);
     };
+    if !automatic_supported(&algorithm) { return Ok(None); }
     crate::continuous::owner_lock(&mut tx, &owner).await?;
     sqlx::query("select pg_advisory_xact_lock($1)")
         .bind(QUEUE_LOCK)
@@ -354,4 +364,20 @@ pub(super) async fn terminal(tx: &mut Transaction<'_, Postgres>, job: &Job) -> R
     sqlx::query("update study_actual_continuous c set cursor_study_id=a.study_id,cursor_execution_started_at=a.execution_started_at,scan_study_id=null,scan_execution_started_at=null,last_skip_reason=null,next_due_at=case when exists(select 1 from optimization_studies s left join continuous_generations g on g.id=s.continuous_generation_id and g.owner_id=s.owner_id where s.owner_id=c.owner_id and s.algorithm_id=c.algorithm_id and s.status='completed' and s.result->'best' is not null and s.result->'best'<>'null'::jsonb and coalesce(s.result#>'{best,partial}','false')<>'true'::jsonb and (coalesce(extract(epoch from g.execution_started_at),extract(epoch from s.execution_started_at),study_actual_execution_start(s.events)),s.id)>(coalesce(study_actual_execution_start(jsonb_build_array(jsonb_build_object('kind','started','at',a.source->>'executionStartedAt'))),extract(epoch from a.execution_started_at)),a.study_id)) then clock_timestamp() else greatest(clock_timestamp(),to_timestamp(a.observed_through_unix+60)) end from study_actualizations a where a.owner_id=$1 and a.study_id=$2 and a.revision=$3 and a.request_origin='automatic' and a.status in ('completed','failed') and c.owner_id=a.owner_id and c.algorithm_id=a.source->>'algorithmId' and c.cursor_generation=a.automatic_cursor_generation")
         .bind(&job.owner).bind(job.study).bind(job.revision).execute(&mut **tx).await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn algorithms_follow_the_domain_automatic_actual_registry() {
+        for entry in actual_algorithms() {
+            let id=entry.algorithm_id;
+            assert!(valid_algorithm(id));
+            assert_eq!(automatic_supported(id),setups_domain::parameter_metadata::automatic_actual_supported(id));
+        }
+        assert!(!valid_algorithm("unknown"));
+        assert!(!automatic_supported("unknown"));
+    }
 }

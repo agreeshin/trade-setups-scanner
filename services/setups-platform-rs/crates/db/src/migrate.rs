@@ -45,6 +45,7 @@ const TRIANGLE_PENDING_CHECKPOINTS: &str = "0050_triangle_pending_checkpoints.sq
 const TRIANGLE_ACTIVE_CHECKPOINTS: &str = "0051_triangle_active_checkpoints.sql";
 const TRIANGLE_ADAPTIVE_IDENTITY: &str = "0052_triangle_adaptive_identity.sql";
 const ADAPTIVE_NOTIFICATION_TTL: &str = "0053_adaptive_notification_ttl.sql";
+const TRIANGLE_STUDY_ACTUAL_CONTINUOUS: &str = "0054_triangle_study_actual_continuous.sql";
 #[cfg(test)]
 #[path = "native_hot_schema_tests.rs"]
 mod native_hot_schema_tests;
@@ -93,6 +94,7 @@ const MIGRATIONS: &[&str] = &[
     TRIANGLE_ACTIVE_CHECKPOINTS,
     TRIANGLE_ADAPTIVE_IDENTITY,
     ADAPTIVE_NOTIFICATION_TTL,
+    TRIANGLE_STUDY_ACTUAL_CONTINUOUS,
 ];
 
 fn migration_source(name: &str) -> &'static str {
@@ -147,6 +149,7 @@ fn migration_source(name: &str) -> &'static str {
         TRIANGLE_ACTIVE_CHECKPOINTS => include_str!("../migrations/0051_triangle_active_checkpoints.sql"),
         TRIANGLE_ADAPTIVE_IDENTITY => include_str!("../migrations/0052_triangle_adaptive_identity.sql"),
         ADAPTIVE_NOTIFICATION_TTL => include_str!("../migrations/0053_adaptive_notification_ttl.sql"),
+        TRIANGLE_STUDY_ACTUAL_CONTINUOUS => include_str!("../migrations/0054_triangle_study_actual_continuous.sql"),
         other => unreachable!("unknown migration {other}"),
     }
 }
@@ -277,6 +280,7 @@ mod tests {
                 TRIANGLE_ACTIVE_CHECKPOINTS,
                 TRIANGLE_ADAPTIVE_IDENTITY,
                 ADAPTIVE_NOTIFICATION_TTL,
+                TRIANGLE_STUDY_ACTUAL_CONTINUOUS,
             ]
         );
         let source = migration_source(RUN_NAMES);
@@ -326,6 +330,17 @@ mod tests {
         assert!(source.contains("intent_hash text not null"));
         assert!(!source.to_ascii_uppercase().contains("INSERT INTO"));
         assert!(!source.to_ascii_uppercase().contains("UPDATE "));
+    }
+
+    #[test]
+    fn triangle_study_actual_continuous_migration_expands_only_the_algorithm_constraint() {
+        assert!(MIGRATIONS.windows(2).any(|pair|pair==[ADAPTIVE_NOTIFICATION_TTL,TRIANGLE_STUDY_ACTUAL_CONTINUOUS]));
+        let source=migration_source(TRIANGLE_STUDY_ACTUAL_CONTINUOUS);
+        for id in ["price_volume_spike","price_drop_volume_spike","resistance_short","triangles_bullish","triangles_bearish"] {
+            assert!(source.contains(id));
+        }
+        assert!(!source.to_ascii_uppercase().contains("UPDATE "));
+        assert!(!source.to_ascii_uppercase().contains("INSERT INTO"));
     }
 
     #[test]

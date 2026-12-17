@@ -122,11 +122,11 @@ pub async fn source(
     owner: &str,
     cutoff: i64,
 ) -> Result<Source, &'static str> {
-    source_with_work(pool, study, owner, cutoff, true).await.map(|(source, _)| source)
+    source_with_work(pool, study, owner, cutoff).await.map(|(source, _)| source)
 }
 
 pub(super) async fn source_with_work(
-    pool: &PgPool, study: i64, owner: &str, cutoff: i64, manual: bool,
+    pool: &PgPool, study: i64, owner: &str, cutoff: i64,
 ) -> Result<(Source, i64), &'static str> {
     let (row_id, spec_id): (String, Option<String>) = sqlx::query_as(
         "select algorithm_id, spec->>'algorithmId' from optimization_studies where id=$1 and owner_id=$2",
@@ -137,11 +137,12 @@ pub(super) async fn source_with_work(
     .await
     .map_err(|_| "study_actual_storage_unavailable")?
     .ok_or("study_not_found")?;
-    if matches!(row_id.as_str(), "triangles_bullish" | "triangles_bearish") || matches!(spec_id.as_deref(),Some("triangles_bullish" | "triangles_bearish")) {
-        if !manual || spec_id.as_deref()!=Some(row_id.as_str()) { return Err("study_actual_native_refresh_unsupported"); }
+    if crate::optimization::triangle_direction(&row_id).is_some()
+        || spec_id.as_deref().and_then(crate::optimization::triangle_direction).is_some() {
+        if spec_id.as_deref()!=Some(row_id.as_str()) { return Err("study_actual_native_refresh_unsupported"); }
         let value=original_source(pool,study,owner).await?;
         let cutoff=cutoff.div_euclid(60)*60;
-        if value.continuous || value.algorithm_id!=row_id || cutoff < value.replay_start()?.timestamp() {
+        if value.algorithm_id!=row_id || cutoff < value.replay_start()?.timestamp() {
             return Err("study_actual_source_invalid");
         }
         crate::optimization::snapshot::exact::ExactSnapshot::directional_params(
@@ -271,7 +272,7 @@ async fn load_source(
     view_only: bool,
     _allowed: ActualFixtures,
 ) -> Result<LoadedSource, &'static str> {
-    let row=sqlx::query("select s.spec,s.result,s.events,s.status,s.origin,s.algorithm_id,coalesce(g.execution_started_at,s.execution_started_at) execution_start,md5(s.spec::text||coalesce(s.result::text,'null')) identity from optimization_studies s left join continuous_generations g on g.id=s.continuous_generation_id and g.owner_id=s.owner_id where s.id=$1 and s.owner_id=$2")
+    let row=sqlx::query("select s.spec,s.result,s.events,s.status,s.origin,s.algorithm_id,g.id generation_id,g.expectancy_artifact_id,coalesce(g.execution_started_at,s.execution_started_at) execution_start,md5(s.spec::text||coalesce(s.result::text,'null')) identity from optimization_studies s left join continuous_generations g on g.id=s.continuous_generation_id and g.owner_id=s.owner_id and g.study_id=s.id where s.id=$1 and s.owner_id=$2")
         .bind(study).bind(owner).fetch_optional(pool).await.map_err(|_|"study_actual_storage_unavailable")?.ok_or("study_not_found")?;
     if !matches!(
         row.get::<String, _>("status").as_str(),
@@ -317,7 +318,8 @@ async fn load_source(
         (module.warmup_minutes)(&json!(best.params)).map_err(|_| "winning_parameters_unavailable")?;
     }
     let row_id: &str = row.get("algorithm_id");
-    let triangle = origin == "manual" && (triangle_id(&spec.algorithm_id) || triangle_id(row_id));
+    let directional_chain = origin == "continuous" && crate::optimization::triangle_direction(row_id).is_some();
+    let triangle = directional_chain || origin == "manual" && (triangle_id(&spec.algorithm_id) || triangle_id(row_id));
     let params = if triangle {
         validate_triangle_winner(row_id, &spec.algorithm_id, &spec.algorithm_version, spec.direction, &result["best"]["params"])?;
         if !view_only && spec.algorithm_id != TRIANGLES_IDENTITY.algorithm_id
@@ -418,6 +420,18 @@ async fn load_source(
     let artifact_id = artifact
         .as_ref()
         .and_then(|_| artifact_row.as_ref().map(|r| r.get::<i64, _>("id")));
+    if directional_chain {
+        let generation = row.get::<Option<i64>, _>("generation_id").ok_or("study_actual_source_invalid")?;
+        let saved = &artifact.as_ref().ok_or("original_outcomes_not_persisted")?.source;
+        if artifact_id != row.get::<Option<i64>, _>("expectancy_artifact_id")
+            || saved.generation_id.as_deref() != Some(generation.to_string().as_str())
+            || saved.provenance.from_unix != spec.from_unix || saved.provenance.to_unix != spec.to_unix
+            || saved.provenance.algorithm_id != spec.algorithm_id || saved.provenance.algorithm_version != spec.algorithm_version
+            || saved.tp_pct != selected.tp_pct || saved.sl_pct != selected.sl_pct || json!(saved.direction) != json!(spec.direction)
+        {
+            return Err("study_actual_source_invalid");
+        }
+    }
     let mut analytics = best.analytics;
     analytics.setup_maturity = Some(maturity);
     let original = OriginalSource {
@@ -532,6 +546,26 @@ pub fn first_signal_open(start: DateTime<Utc>) -> i64 {
     first_close - 60
 }
 impl Source {
+    pub(super) fn canonical_work(&self, cutoff: i64) -> Result<i64, &'static str> {
+        if cutoff <= 0 || cutoff % 60 != 0 || self.canonical_inputs.len() != self.instruments.len() {
+            return Err("study_actual_source_invalid");
+        }
+        let mut ids = std::collections::BTreeSet::new();
+        let mut work = 0;
+        for &(id, start) in &self.canonical_inputs {
+            if !(1..=i32::MAX as i64).contains(&id) || !ids.insert(id) || !(0..cutoff).contains(&start) || start % 60 != 0 {
+                return Err("study_actual_source_invalid");
+            }
+            let minutes = setups_db::runs::resistance::work_minutes(start, cutoff);
+            if minutes > MAX_CANDLES { return Err("study_actual_period_budget_exceeded"); }
+            work += minutes;
+        }
+        if serde_json::to_vec(self).map_or(true, |bytes| bytes.len() > 1024 * 1024) {
+            return Err("study_actual_source_budget_exceeded");
+        }
+        Ok(work)
+    }
+
     pub fn replay_start(&self) -> Result<DateTime<Utc>, &'static str> {
         // Jobs already queued before the change keep their admitted boundary.
         match self.research_period_end_unix {

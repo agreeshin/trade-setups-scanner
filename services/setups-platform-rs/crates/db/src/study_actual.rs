@@ -174,6 +174,9 @@ async fn admit_inner(
         {
             return Ok(Admission::SourceChanged);
         }
+        if !continuous::automatic_supported(&ticket.settings.algorithm_id) {
+            return Ok(Admission::Deferred);
+        }
         let allowed:bool=sqlx::query_scalar("select exists(select 1 from study_actual_continuous c join optimization_studies s on s.owner_id=c.owner_id and s.algorithm_id=c.algorithm_id left join continuous_generations g on g.id=s.continuous_generation_id and g.owner_id=s.owner_id where c.owner_id=$1 and c.algorithm_id=$2 and c.config_revision=$3 and c.enabled and s.id=$4 and s.status='completed' and coalesce(s.result#>'{best,partial}','false')<>'true'::jsonb and coalesce(extract(epoch from g.execution_started_at),extract(epoch from s.execution_started_at),study_actual_execution_start(s.events))=$5::text::numeric and $5::text::numeric>=extract(epoch from c.from_boundary)) and not exists(select 1 from continuous_maintenance where owner_id=$1 and admission_paused) and not exists(select 1 from study_actualizations where owner_id=$1 and status in ('queued','running'))")
             .bind(owner).bind(&ticket.settings.algorithm_id).bind(ticket.settings.revision).bind(study).bind(continuous::start_key(start)).fetch_one(&mut *tx).await?;
         if !allowed {
@@ -304,6 +307,16 @@ async fn claim_connection(
     if candidate.get::<String, _>("request_origin") == "automatic" {
         let paused:bool=sqlx::query_scalar("select exists(select 1 from continuous_maintenance where owner_id=$1 and admission_paused)").bind(&owner).fetch_one(&mut *tx).await?;
         if paused {
+            return Ok(None);
+        }
+        let source:Value=candidate.try_get("source")?;
+        let supported=source["algorithmId"].as_str().is_some_and(continuous::automatic_supported);
+        if !supported {
+            // Capability withdrawal is not a terminal result for this source:
+            // keep the continuous cursor before it so re-enable can admit it again.
+            sqlx::query("update study_actualizations set status='failed',stage='failed',token=token+1,reserved_bytes=0,completed_at=clock_timestamp(),error='{\"code\":\"study_actual_automatic_capability_disabled\"}' where owner_id=$1 and study_id=$2 and status='queued'")
+                .bind(&owner).bind(candidate.get::<i64,_>("study_id")).execute(&mut *tx).await?;
+            tx.commit().await?;
             return Ok(None);
         }
         let allowed:bool=sqlx::query_scalar("select exists(select 1 from study_actualizations a join study_actual_continuous c on c.owner_id=a.owner_id and c.algorithm_id=a.source->>'algorithmId' join optimization_studies s on s.id=a.study_id and s.owner_id=a.owner_id left join continuous_generations g on g.id=s.continuous_generation_id and g.owner_id=s.owner_id where a.owner_id=$1 and a.study_id=$2 and c.enabled and c.config_revision=a.automatic_config_revision and s.status='completed' and a.source_identity=md5(s.spec::text||coalesce(s.result::text,'null')) and coalesce(extract(epoch from g.execution_started_at),extract(epoch from s.execution_started_at),study_actual_execution_start(s.events))=coalesce(study_actual_execution_start(jsonb_build_array(jsonb_build_object('kind','started','at',a.source->>'executionStartedAt'))),extract(epoch from a.execution_started_at)) and a.execution_started_at>=c.from_boundary)")

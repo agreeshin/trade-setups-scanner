@@ -187,7 +187,7 @@ it.each(["long", "short"].flatMap((direction) => [false, true].map((fixed) => ({
     const side = direction === "long" ? "bullish" : "bearish";
     const id = `triangles_${side}`;
     const name = `Треугольники ${direction.toUpperCase()}`;
-    listedAlgorithms = [{ ...triangles, id, name, manualOnly: false, manualSupported: true, actualRefreshSupported: false,
+    listedAlgorithms = [{ ...triangles, id, name, manualOnly: false, manualSupported: true, actualRefreshSupported: fixed,
       liveSupport: { fixed, adaptive: true }, studyDirections: [direction === "long" ? "long" : "short"],
       params: { signalMode: "recognition" }, fields: [{ key: "signalMode", label: "Режим выдачи сигнала", unit: "", type: "enum",
         options: ["recognition", "breakout", "retest"], optimization: { enabledByDefault: true, values: ["recognition", "breakout"] } }] }];
@@ -219,7 +219,7 @@ it.each(["long", "short"].flatMap((direction) => [false, true].map((fixed) => ({
     expect(await historyButton("Пересчитать матожидание после исследования 17")).toBeEnabled();
     fireEvent.click(await historyButton("Результат исследования 17"));
     await waitFor(() => expect(requests.some(({ path }) => path.startsWith("/v1/optimization-studies/17/actual"))).toBe(true));
-    expect(requests.some(({ path }) => path.includes("/actual/continuous"))).toBe(false);
+    expect(requests.some(({ path }) => path === `/v1/optimization-studies/actual/continuous?algorithmId=${id}`)).toBe(fixed);
     expect(requests.filter(({ method }) => method !== "GET")).toHaveLength(1);
   }, 15000);
 

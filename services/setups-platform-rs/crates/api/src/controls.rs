@@ -312,10 +312,7 @@ fn algorithm_dto(id: &str, stored: Option<Value>) -> Value {
     })
 }
 
-const DIRECTIONAL_ALGORITHMS: [AlgorithmIdentity; 2] = [
-    DirectionalTrianglesParams::<true>::IDENTITY,
-    DirectionalTrianglesParams::<false>::IDENTITY,
-];
+use setups_domain::parameter_metadata::DIRECTIONAL_ALGORITHMS;
 
 fn directional_identity(id: &str) -> Option<AlgorithmIdentity> {
     DIRECTIONAL_ALGORITHMS.into_iter().find(|identity| identity.algorithm_id == id)
@@ -402,7 +399,7 @@ fn triangle_card_with<const B: bool>(stored: Option<Value>, fixed: bool, adaptiv
         "description": "Поиск треугольников и вымпелов при распознавании, пробое или ретесте.",
         "studyDirections": [direction], "params": params, "fields": (schema.fields)(),
         "draftSupported": true, "manualSupported": true, "manualOnly": !adaptive,
-        "actualRefreshSupported": false,
+        "actualRefreshSupported": adaptive,
         "enabled": enabled, "liveSupport": catalog_live_support_with(id, fixed, adaptive), "externalName": external_name,
     }))
 }
@@ -1762,7 +1759,7 @@ mod tests {
             triangle_card_with::<false>(None, false, true).unwrap()] {
             assert_eq!(card["manualOnly"], false);
             assert_eq!(card["manualSupported"], true);
-            assert_eq!(card["actualRefreshSupported"], false);
+            assert_eq!(card["actualRefreshSupported"], true);
             assert_eq!(card["liveSupport"], json!({"fixed":false,"adaptive":true}));
             assert_eq!(card["enabled"], false);
         }
