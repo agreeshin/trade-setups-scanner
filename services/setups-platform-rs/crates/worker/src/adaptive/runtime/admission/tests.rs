@@ -237,6 +237,7 @@ async fn check_directional_prefix<const B: bool>(pool: &PgPool, candidate: &live
     let instrument = CatalogInstrument { id:if B {42} else {43}, exchange:"test".into(),
         category:"linear".into(), symbol:if B {"ABC"} else {"DEF"}.into(), status:"active".into() };
     let id = instrument.id;
+    let tied = p.params["signalMode"]=="retest";
     // Mirrored five-pivot fixture from the detector tests, with confirmation at the anchor.
     let rows = [(72,68,70),(102,98,100),(120,98,100),(102,98,100),
         (102,80,100),(102,98,100),(120,98,100),(102,98,100),(102,88,100),(102,98,100),
@@ -246,6 +247,13 @@ async fn check_directional_prefix<const B: bool>(pool: &PgPool, candidate: &live
         let f = |n:i128| Fixed::from_units(n * Fixed::SCALE).unwrap();
         TriangleMinute { open:Some(f(c)),high:f(h),low:f(l),close:f(c),volume:f(1) }
     });
+    let tie_start = anchor-84*60;
+    let mut wick = rows[14];
+    let offset = |v: Fixed| Fixed::from_units(v.units()+(if B {54} else {-54})*Fixed::SCALE).unwrap();
+    wick.high = if B { offset(wick.high) } else { Fixed::from_units(110*Fixed::SCALE).unwrap() };
+    wick.low = if B { Fixed::from_units(90*Fixed::SCALE).unwrap() } else { offset(wick.low) };
+    wick.close = offset(wick.close);
+    wick.open = Some(wick.close);
     let (fault, invalid) = tokio::sync::watch::channel(false);
     let (tail_fault, invalid_tail) = tokio::sync::watch::channel(false);
     let (revision, head) = tokio::sync::watch::channel(1u8);
@@ -270,6 +278,7 @@ async fn check_directional_prefix<const B: bool>(pool: &PgPool, candidate: &live
         async move {
         assert_eq!(q["instrumentId"],id);
         let range = match (q["fromUnix"]-shift,q["toUnix"]-shift,q["limit"]) {
+            (3600,3660,1) if tied => 0..1,
             (2880,3600,12) | (3840,4560,12) => 0..12,
             (3840,6480,44) if batch => 0..44,
             (3840,4380,9) => 0..9,
@@ -278,7 +287,7 @@ async fn check_directional_prefix<const B: bool>(pool: &PgPool, candidate: &live
             (4620,4680,1) => 13..14,
             (3600,3840,4) => 12..16, other => panic!("unexpected page {other:?}"),
         };
-        let candles:Vec<_> = range.map(|j| &rows[j%16]).enumerate().map(|(i,c)| json!({"instrumentId":id,"source":"fixture",
+        let candles:Vec<_> = range.map(|j| if tied { &wick } else { &rows[j%16] }).enumerate().map(|(i,c)| json!({"instrumentId":id,"source":"fixture",
             "openTimeUnix":q["fromUnix"]+i as i64*60,"open":c.open.unwrap().to_string(),"high":c.high.to_string(),
             "low":c.low.to_string(),"close":c.close.to_string(),"volume":"1","quoteTurnover":"0"})).collect();
         Json(json!({"candles":candles,"nextCursorUnix":null}))
@@ -295,7 +304,7 @@ async fn check_directional_prefix<const B: bool>(pool: &PgPool, candidate: &live
             if !guard["previous"].is_null() {
                 let expected = if guard["toUnix"] == page_end+60 { previous.max(2) } else { previous };
                 assert_eq!(guard["previous"],json!({"epoch":"fixture","revision":expected.to_string()}));
-                assert_eq!(guard["fromUnix"],shift+2880);
+                assert_eq!(guard["fromUnix"],if tied {tie_start} else {shift+2880});
             }
             // Same half-open overlap rule as market-data readGuards: two appends, then a prefix repair.
             let overlap = guard["previous"]["revision"].as_str().is_some_and(|s| {
@@ -306,7 +315,7 @@ async fn check_directional_prefix<const B: bool>(pool: &PgPool, candidate: &live
             let reject = overlap || (changed && guard["toUnix"]==anchor) || (tail_changed && guard["toUnix"]==advanced_at);
             let latest = match rev { 1 if batch || gap==Some(16) => page_end+1860, 1 => page_end-60, 2 => page_end, _ => page_end+60 };
             Json(json!({"checkedAt":"fixture","instruments":[{"instrumentId":id,"status":"known",
-                "earliestStoredOpenTimeUnix":shift+2880,"latestStoredOpenTimeUnix":latest,"candles":[],
+                "earliestStoredOpenTimeUnix":if tied {tie_start} else {shift+2880},"latestStoredOpenTimeUnix":if tied {anchor} else {latest},"candles":[],
                 "missingRanges":[{"fromUnix":body["fromUnix"],"toUnix":body["toUnix"]}],
                 "readGuard":{"status":if reject {"invalid"} else {"valid"},"token":token}}]}))
         }
@@ -345,6 +354,44 @@ async fn check_directional_prefix<const B: bool>(pool: &PgPool, candidate: &live
     };
     let server = async move { axum::serve(listener,app).await };
     tokio::pin!(server);
+    if tied {
+        let check = async {
+            let source = VerifiedHistory::capture(&market,&instrument,anchor).await.unwrap().unwrap();
+            assert_eq!(source.canonical_start,tie_start);
+            let mut reference = TriangleDetector::new_directional(params,tie_start).unwrap();
+            for i in 0..84 {
+                let mut row = if i<70 { rows[i/5] } else { rows[i-70] };
+                if i>=70 {
+                    row.high = offset(row.high);
+                    row.low = offset(row.low);
+                    row.close = offset(row.close);
+                    row.open = Some(row.close);
+                }
+                assert!(reference.step(tie_start+i as i64*60,Some(row)).unwrap().is_empty());
+            }
+            let bytes = wrap(reference.encode_checkpoint(&source).unwrap(),None);
+            assert!(live::save_pending_triangle(pool,lease,id,&source,&bytes).await.unwrap());
+            assert!(live::report_warmup(pool,lease,"ready",Some(anchor),None).await.unwrap());
+            let old = live::rollback_first_triangle(pool,lease,p,id,&source,&bytes).await.unwrap().unwrap();
+            let expected = reference.step(anchor,Some(wick)).unwrap();
+            assert_eq!(expected.len(),2);
+            assert_ne!(expected[0].figure.id,expected[1].figure.id);
+            for (i,s) in expected.iter().enumerate() {
+                assert_eq!(s.close_time_unix,tie_start+85*60);
+                assert_eq!(p.params["timeframes"][i],s.figure.timeframe);
+            }
+            let (at,body,proof,signals) = VerifiedHistory::prepare_triangle_publication::<B>(&market,&instrument,&old,anchor+60).await.unwrap();
+            assert_eq!(signals,expected);
+            assert_eq!(body,wrap(reference.encode_checkpoint(&proof).unwrap(),Some(at)));
+            let caught = VerifiedHistory::catch_up_triangle::<B>(&market,&instrument,&old,at).await.unwrap();
+            assert_eq!(caught,(at,body.clone(),proof.clone(),gap.map(|_|at)));
+            let head = live::triangle_page_fixture(pool,race.unwrap().0,p,lease,&old,&old,&proof,at,&body,&signals).await.unwrap();
+            let restored = VerifiedHistory::restore_active_triangle::<B>(&market,&instrument,&head).await.unwrap();
+            assert_eq!(restored.encode_checkpoint(&proof).unwrap(),reference.encode_checkpoint(&proof).unwrap());
+        };
+        tokio::select! { () = check => (), result = &mut server => panic!("loopback stopped: {result:?}") }
+        return lease.clone();
+    }
     let (source,prefix) = tokio::select! {
         result = read => result,
         result = &mut server => panic!("loopback stopped: {result:?}"),
@@ -768,6 +815,9 @@ async fn directional_claim_shared_lane_pg() {
     }
     for gap in [13,14,16] { directional_lane(true,Some(false),false,Mean,Some(gap),false).await; }
     for gap in [None,Some(14),Some(16)] { directional_lane(true,Some(false),false,Mean,gap,true).await; }
+    for frames in [["5m","1m"],["1m","5m"]] {
+        for gap in [None,Some(14)] { directional_case(true,Some(false),false,Mean,gap,true,Some(frames)).await; }
+    }
 }
 
 #[cfg(feature = "replay-test-support")]
@@ -820,6 +870,12 @@ fn directional_outcome(mut spec: Value, params: Value, mode: setups_optimizer::T
 
 #[cfg(feature = "replay-test-support")]
 async fn directional_lane(fresh: bool, rollback_first: Option<bool>, revise_signal: bool, mode: setups_optimizer::TrendMode, gap: Option<i64>, batch: bool) {
+    directional_case(fresh,rollback_first,revise_signal,mode,gap,batch,None).await;
+}
+
+#[cfg(feature = "replay-test-support")]
+async fn directional_case(fresh: bool, rollback_first: Option<bool>, revise_signal: bool, mode: setups_optimizer::TrendMode,
+    gap: Option<i64>, batch: bool, frames: Option<[&str;2]>) {
     use futures::FutureExt;
     use setups_domain::triangles::DirectionalTrianglesParams;
     use sqlx::Connection;
@@ -831,7 +887,10 @@ async fn directional_lane(fresh: bool, rollback_first: Option<bool>, revise_sign
             sqlx::query_scalar::<_,i64>("select floor(extract(epoch from clock_timestamp())/120)::bigint*120-4560")
                 .fetch_one(&pool).await.unwrap()
         } else { 0 } - if batch || gap==Some(16) { 1920 } else { 0 };
-        let anchor = shift+3600;
+        let anchor = if frames.is_some() {
+            sqlx::query_scalar::<_,i64>("select floor(extract(epoch from clock_timestamp())/300)::bigint*300-60")
+                .fetch_one(&pool).await.unwrap()
+        } else { shift+3600 };
         let owner = continuous::ADMIN_OWNER;
         let mut expected = Vec::new();
         for (identity, direction, params) in [
@@ -846,8 +905,15 @@ async fn directional_lane(fresh: bool, rollback_first: Option<bool>, revise_sign
             let spec = json!({"algorithmId":id,"algorithmVersion":identity.version,"direction":direction,"algorithmParams":params,
                 "fromUnix":0,"toUnix":120,"seed":7,
                 "instruments":[{"exchange":"test","category":"linear","symbol":if direction=="long" {"ABC"} else {"DEF"}}]});
-            let params = json!({"signalMode":"recognition","timeframes":["2m","1m"],"atrPeriod":2,
+            let mut params = json!({"signalMode":"recognition","timeframes":["2m","1m"],"atrPeriod":2,
                 "leftBars":1,"rightBars":1,"minHeightAtr":1,"minWaveAtr":0.2,"breakoutAtr":0,"minCompressionPct":20});
+            if let Some(frames) = frames {
+                params["signalMode"] = json!("retest");
+                params["timeframes"] = json!(frames);
+                params["gapLeftMinutes"] = json!(0);
+                params["gapRightMinutes"] = json!(0);
+                params["touchAtr"] = json!(0.01);
+            }
             let (spec,outcome) = directional_outcome(spec,params,mode,revise_signal,gap);
             let study:i64 = sqlx::query_scalar("insert into optimization_studies(owner_id,algorithm_id,status,spec,progress,origin) values($1,$2,'completed',$3,'{}','continuous') returning id")
                 .bind(owner).bind(id).bind(&spec).fetch_one(&pool).await.unwrap();

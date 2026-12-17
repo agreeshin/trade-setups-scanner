@@ -370,9 +370,8 @@ impl VerifiedHistory<'_> {
         closed_through: i64) -> Result<(i64,Vec<u8>,Identity,Vec<TriangleSetup>),WorkerError> {
         let mut signals = Vec::new();
         let (next,bytes,source) = Self::scan_active_page::<B>(market,instrument,old,closed_through,|setup| {
-            if signals.len()>=setups_db::continuous::live::MAX_TRIANGLE_PAGE_RAWS
-                || signals.last().is_some_and(|s: &TriangleSetup| s.close_time_unix>=setup.close_time_unix) {
-                return Err(super::invalid("invalid triangle page size or close order"));
+            if signals.len()>=setups_db::continuous::live::MAX_TRIANGLE_PAGE_RAWS {
+                return Err(super::invalid("invalid triangle page size"));
             }
             signals.push(setup);
             Ok(())
@@ -391,7 +390,7 @@ impl VerifiedHistory<'_> {
             .transpose().map_err(|e| super::invalid(e.to_string()))?;
         let (at,body,source) = Self::scan_active_page::<B>(market,instrument,anchor,frontier,|setup| {
             if let Some(state) = &mut cluster {
-                state.observe_raw(setup.close_time_unix).map_err(|e| super::invalid(e.to_string()))?;
+                setups_db::continuous::live::observe_triangle_close(state,setup.close_time_unix)?;
             }
             Ok(())
         }).await?;
@@ -438,7 +437,9 @@ impl VerifiedHistory<'_> {
         for item in exact_minutes(instrument.id,from,end,&candles).map_err(invalid)? {
             let (at,row) = item.map_err(invalid)?;
             let row = row.ok_or_else(|| super::invalid("missing active triangle minute"))?;
-            for setup in detector.step(at,Some(row.into())).map_err(super::detector)? {
+            let updates = detector.step(at,Some(row.into())).map_err(super::detector)?;
+            if !updates.is_empty() { setups_db::continuous::live::validate_triangle_order(&old.winner,&updates)?; }
+            for setup in updates {
                 last = Some(setup.close_time_unix);
                 on_setup(setup)?;
             }

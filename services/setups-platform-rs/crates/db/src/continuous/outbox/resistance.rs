@@ -469,7 +469,7 @@ pub async fn persist_in(
         }
     }
     let conflict = if event.slot_id.is_some() {
-        "on conflict(adaptive_slot_id,exchange_code,category,symbol,open_time) where adaptive_slot_id is not null do nothing returning id"
+        "on conflict(adaptive_slot_id,exchange_code,category,symbol,open_time) where adaptive_slot_id is not null and algorithm_id not in ('triangles_bullish','triangles_bearish') do nothing returning id"
     } else {
         "on conflict(exchange_code,category,symbol,algorithm_id,algorithm_version,open_time) where adaptive_slot_id is null and algorithm_id not in ('triangles_bullish','triangles_bearish') do nothing returning id"
     };
