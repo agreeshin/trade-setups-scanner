@@ -226,8 +226,8 @@ pub async fn claim_notifications(
     sqlx::query("select id from adaptive_notification_budget where id=1 for update")
         .execute(&mut *tx)
         .await?;
-    sqlx::query("with terminal as (delete from adaptive_notification_outbox where expires_at<=clock_timestamp() or (attempts>=5 and (lease_until is null or lease_until<=clock_timestamp())) returning setup_id,case when expires_at<=clock_timestamp() then 'expired' else 'failed' end status) update live_setups s set notification_delivery_status=t.status,notification_delivery_updated_at=clock_timestamp() from terminal t where s.id=t.setup_id").execute(&mut *tx).await?;
-    let rows = sqlx::query("with due as (select id from adaptive_notification_outbox where not_before<=clock_timestamp() and expires_at>clock_timestamp() and attempts<5 and (lease_owner is null or lease_until<=clock_timestamp()) order by not_before,id for update skip locked limit $1) update adaptive_notification_outbox o set lease_owner=$2,lease_token=lease_token+1,lease_until=clock_timestamp()+$3::bigint*interval '1 second',attempts=attempts+1 from due where o.id=due.id returning o.*,extract(epoch from o.expires_at)::bigint expires_at_unix")
+    sqlx::query("with terminal as (delete from adaptive_notification_outbox where expires_at<clock_timestamp() or (attempts>=5 and (lease_until is null or lease_until<=clock_timestamp())) returning setup_id,case when expires_at<clock_timestamp() then 'expired' else 'failed' end status) update live_setups s set notification_delivery_status=t.status,notification_delivery_updated_at=clock_timestamp() from terminal t where s.id=t.setup_id").execute(&mut *tx).await?;
+    let rows = sqlx::query("with due as (select id from adaptive_notification_outbox where not_before<=clock_timestamp() and expires_at>=clock_timestamp() and attempts<5 and (lease_owner is null or lease_until<=clock_timestamp()) order by not_before,id for update skip locked limit $1) update adaptive_notification_outbox o set lease_owner=$2,lease_token=lease_token+1,lease_until=clock_timestamp()+$3::bigint*interval '1 second',attempts=attempts+1 from due where o.id=due.id returning o.*,extract(epoch from o.expires_at)::bigint expires_at_unix")
         .bind(limit as i64).bind(worker).bind(NOTIFICATION_LEASE_SECONDS).fetch_all(&mut *tx).await?;
     let jobs = rows
         .into_iter()
@@ -278,7 +278,7 @@ pub async fn notification_permitted(
         }
     }
     if let Some(fence) = &job.fixed_config {
-        let current: bool = sqlx::query_scalar("select exists(select 1 from adaptive_notification_outbox where id=$1 and lease_owner=$2 and lease_token=$3 and lease_until>clock_timestamp() and expires_at>clock_timestamp())")
+        let current: bool = sqlx::query_scalar("select exists(select 1 from adaptive_notification_outbox where id=$1 and lease_owner=$2 and lease_token=$3 and lease_until>clock_timestamp() and expires_at>=clock_timestamp())")
             .bind(job.id).bind(worker).bind(job.lease_token).fetch_one(pool).await?;
         if !current {
             return Ok(false);
@@ -294,7 +294,7 @@ pub async fn notification_permitted(
             && fence["algorithmVersion"] == params.algorithm_version()
             && fence["params"] == serde_json::to_value(params).map_err(crate::json_error)?);
     }
-    Ok(sqlx::query_scalar("select exists(select 1 from adaptive_notification_outbox o join continuous_slots s on s.id=o.slot_id join adaptive_live_controls p on p.id=s.id where o.id=$1 and o.lease_owner=$2 and o.lease_token=$3 and o.lease_until>clock_timestamp() and o.expires_at>clock_timestamp() and s.active_generation_id is not null and p.desired_running and p.config_revision=o.config_revision and p.config->'adaptiveEnabled'='true'::jsonb and exists(select 1 from settings where key='live' and value->'enabled'='true'::jsonb))")
+    Ok(sqlx::query_scalar("select exists(select 1 from adaptive_notification_outbox o join continuous_slots s on s.id=o.slot_id join adaptive_live_controls p on p.id=s.id where o.id=$1 and o.lease_owner=$2 and o.lease_token=$3 and o.lease_until>clock_timestamp() and o.expires_at>=clock_timestamp() and s.active_generation_id is not null and p.desired_running and p.config_revision=o.config_revision and p.config->'adaptiveEnabled'='true'::jsonb and exists(select 1 from settings where key='live' and value->'enabled'='true'::jsonb))")
         .bind(job.id).bind(worker).bind(job.lease_token).fetch_one(pool).await?)
 }
 
@@ -303,7 +303,7 @@ pub async fn renew_notification(
     worker: &str,
     job: &NotificationJob,
 ) -> Result<bool, DbError> {
-    Ok(sqlx::query("update adaptive_notification_outbox set lease_until=clock_timestamp()+$4::bigint*interval '1 second' where id=$1 and lease_owner=$2 and lease_token=$3 and lease_until>clock_timestamp() and expires_at>clock_timestamp()")
+    Ok(sqlx::query("update adaptive_notification_outbox set lease_until=clock_timestamp()+$4::bigint*interval '1 second' where id=$1 and lease_owner=$2 and lease_token=$3 and lease_until>clock_timestamp() and expires_at>=clock_timestamp()")
         .bind(job.id).bind(worker).bind(job.lease_token).bind(NOTIFICATION_LEASE_SECONDS).execute(pool).await?.rows_affected()==1)
 }
 
@@ -356,7 +356,7 @@ pub async fn finish_notification(
             .bind(job.id).bind(worker).bind(job.lease_token).execute(&mut *tx).await?.rows_affected()
     };
     if changed == 1 {
-        sqlx::query("update live_setups set notification_delivery_status=case when $2='skipped' and to_timestamp($4)<=clock_timestamp() then 'expired' else $2 end,notification_delivery_error=$3,notification_delivery_updated_at=clock_timestamp() where id::bigint=$1")
+        sqlx::query("update live_setups set notification_delivery_status=case when $2='skipped' and to_timestamp($4)<clock_timestamp() then 'expired' else $2 end,notification_delivery_error=$3,notification_delivery_updated_at=clock_timestamp() where id::bigint=$1")
             .bind(job.setup_id).bind(terminal_status).bind(terminal_error).bind(job.expires_at_unix as f64).execute(&mut *tx).await?;
     }
     tx.commit().await?;

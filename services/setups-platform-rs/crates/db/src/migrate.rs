@@ -44,6 +44,7 @@ const TRIANGLE_FIXED_EMIT_FROM: &str = "0049_triangle_fixed_emit_from.sql";
 const TRIANGLE_PENDING_CHECKPOINTS: &str = "0050_triangle_pending_checkpoints.sql";
 const TRIANGLE_ACTIVE_CHECKPOINTS: &str = "0051_triangle_active_checkpoints.sql";
 const TRIANGLE_ADAPTIVE_IDENTITY: &str = "0052_triangle_adaptive_identity.sql";
+const ADAPTIVE_NOTIFICATION_TTL: &str = "0053_adaptive_notification_ttl.sql";
 #[cfg(test)]
 #[path = "native_hot_schema_tests.rs"]
 mod native_hot_schema_tests;
@@ -91,6 +92,7 @@ const MIGRATIONS: &[&str] = &[
     TRIANGLE_PENDING_CHECKPOINTS,
     TRIANGLE_ACTIVE_CHECKPOINTS,
     TRIANGLE_ADAPTIVE_IDENTITY,
+    ADAPTIVE_NOTIFICATION_TTL,
 ];
 
 fn migration_source(name: &str) -> &'static str {
@@ -144,6 +146,7 @@ fn migration_source(name: &str) -> &'static str {
         TRIANGLE_PENDING_CHECKPOINTS => include_str!("../migrations/0050_triangle_pending_checkpoints.sql"),
         TRIANGLE_ACTIVE_CHECKPOINTS => include_str!("../migrations/0051_triangle_active_checkpoints.sql"),
         TRIANGLE_ADAPTIVE_IDENTITY => include_str!("../migrations/0052_triangle_adaptive_identity.sql"),
+        ADAPTIVE_NOTIFICATION_TTL => include_str!("../migrations/0053_adaptive_notification_ttl.sql"),
         other => unreachable!("unknown migration {other}"),
     }
 }
@@ -273,6 +276,7 @@ mod tests {
                 TRIANGLE_PENDING_CHECKPOINTS,
                 TRIANGLE_ACTIVE_CHECKPOINTS,
                 TRIANGLE_ADAPTIVE_IDENTITY,
+                ADAPTIVE_NOTIFICATION_TTL,
             ]
         );
         let source = migration_source(RUN_NAMES);
@@ -401,7 +405,7 @@ mod tests {
             .fetch_all(&pool).await.unwrap();
         assert_eq!(&after[..history.len()], &history);
         assert_eq!(after[history.len()].0, REPLAY_QUEUE_INDEXES);
-        assert_eq!(after.last().unwrap().0, TRIANGLE_ADAPTIVE_IDENTITY);
+        assert_eq!(after.last().unwrap().0, ADAPTIVE_NOTIFICATION_TTL);
         assert_eq!(snapshot().await, before);
         pool.close().await;
         sqlx::query(&format!("drop database {name} with (force)"))

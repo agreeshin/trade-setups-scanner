@@ -632,7 +632,7 @@ pub(super) async fn adaptive_notification_binding(
         job.slot_id, job.generation_id, job.config_revision, job.raw_close_unix, &job.payload) {
         return Ok(false);
     }
-    let query = format!("select exists(select 1 from adaptive_notification_outbox o {ADAPTIVE_SAVED_JOIN} where {ADAPTIVE_SAVED_WHERE} and o.lease_until>clock_timestamp() and o.expires_at>clock_timestamp())");
+    let query = format!("select exists(select 1 from adaptive_notification_outbox o {ADAPTIVE_SAVED_JOIN} where {ADAPTIVE_SAVED_WHERE} and o.lease_until>clock_timestamp() and o.expires_at>=clock_timestamp())");
     sqlx::query_scalar(&query).bind(job.id).bind(worker).bind(job.lease_token)
         .bind(&job.owner_id).bind(&job.algorithm_id).bind(job.setup_id).bind(job.slot_id)
         .bind(job.generation_id).bind(job.config_revision).bind(job.raw_close_unix)
@@ -684,7 +684,7 @@ pub(super) async fn notification_permitted(
             error => DbError::Json(error.to_string()),
         })?;
     let leased = if allowed {
-        sqlx::query_scalar("select exists(select 1 from adaptive_notification_outbox where id=$1 and lease_owner=$2 and lease_token=$3 and lease_until>clock_timestamp() and expires_at>clock_timestamp() and fixed_config=$4 and payload=$5 and owner_id=$6 and algorithm_id=$7 and setup_id::bigint=$8 and raw_close_unix=$9 and extract(epoch from expires_at)::bigint=$10 and slot_id is null and generation_id is null and config_revision is null)")
+        sqlx::query_scalar("select exists(select 1 from adaptive_notification_outbox where id=$1 and lease_owner=$2 and lease_token=$3 and lease_until>clock_timestamp() and expires_at>=clock_timestamp() and fixed_config=$4 and payload=$5 and owner_id=$6 and algorithm_id=$7 and setup_id::bigint=$8 and raw_close_unix=$9 and extract(epoch from expires_at)::bigint=$10 and slot_id is null and generation_id is null and config_revision is null)")
             .bind(job.id).bind(worker).bind(job.lease_token).bind(config).bind(&job.payload).bind(&job.owner_id)
             .bind(&job.algorithm_id).bind(job.setup_id).bind(job.raw_close_unix).bind(job.expires_at_unix).fetch_one(&mut *tx).await?
     } else {

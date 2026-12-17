@@ -3929,6 +3929,79 @@ async fn warmup_expiry_restart_and_stop_fence_pending_without_replacing_incumben
 
 #[tokio::test]
 #[ignore = "requires isolated TEST_DATABASE_URL ending in _test with CREATEDB"]
+async fn adaptive_outbox_inclusive_ttl_and_strict_lease() {
+    use db::outbox::*;
+    isolated(|pool| async move {
+        setups_db::migrate::ensure_migrations(&pool).await.unwrap();
+        assert!(setups_db::migrate::ensure_migrations(&pool).await.unwrap().starts_with("0 applied,"));
+        setups_db::settings_set(&pool,"live",&json!({"enabled":true})).await.unwrap();
+        for algorithm in ["triangles_bullish", "triangles_bearish"] {
+            let slot = configured(&pool, OWNER, algorithm).await;
+            let generation = generation(&pool, OWNER, algorithm, slot, "completed").await;
+            sqlx::query("update continuous_slots set active_generation_id=$2 where id=$1")
+                .bind(slot).bind(generation).execute(&pool).await.unwrap();
+            sqlx::query("insert into adaptive_profiles(id,owner_id,algorithm_id,min_setups_per_day,accepted_generation_id)
+                select id,owner_id,algorithm_id,min_setups_per_day,$2 from continuous_slots where id=$1")
+                .bind(slot).bind(generation).execute(&pool).await.unwrap();
+        }
+        // Shadow only unqualified clock_timestamp() on this child DB's dedicated session.
+        let pool = PgPoolOptions::new().max_connections(1).connect_with((*pool.connect_options()).clone()).await.unwrap();
+        sqlx::raw_sql("create schema ttl_probe; set search_path=ttl_probe,pg_catalog,public;
+            create function ttl_probe.clock_timestamp() returns timestamptz language sql volatile as $$
+                select to_timestamp(1800000060)+current_setting('ttl_probe.us')::int*interval '1 microsecond' $$;
+            insert into live_setups(exchange_code,category,symbol,algorithm_id,algorithm_version,params,open_time,close_time,close_price,details,adaptive_slot_id,adaptive_generation_id)
+            select 'bybit','linear','BTCUSDT',algorithm_id,'1','{}',to_timestamp(1799999940),to_timestamp(1800000000),'100','{}',id,accepted_generation_id from adaptive_profiles")
+            .execute(&pool).await.unwrap();
+        let enqueue = "insert into adaptive_notification_outbox(setup_id,owner_id,algorithm_id,slot_id,generation_id,config_revision,raw_close_unix,expires_at,payload,not_before)
+            select l.id,p.owner_id,l.algorithm_id,p.id,p.accepted_generation_id,p.control_revision,1800000000,to_timestamp(1800000060),'{}',l.close_time
+            from live_setups l join adaptive_profiles p on p.id=l.adaptive_slot_id";
+        let statuses = async || sqlx::query_scalar::<_,String>("select notification_delivery_status from live_setups")
+            .fetch_all(&pool).await.unwrap();
+        for us in [-1, 0, 1] {
+            let allowed = us <= 0;
+            let count = if allowed { 2 } else { 0 };
+            let at = format!("set ttl_probe.us='{us}'");
+            sqlx::raw_sql(&at).execute(&pool).await.unwrap();
+            assert_eq!(sqlx::query(enqueue).execute(&pool).await.unwrap().rows_affected(),count);
+            assert_eq!(statuses().await, [if allowed {"pending"} else {"expired"}; 2]);
+            // Claim a previously queued job independently of the insert guard.
+            sqlx::raw_sql("delete from adaptive_notification_outbox;set ttl_probe.us='-1000000'").execute(&pool).await.unwrap();
+            assert_eq!(sqlx::query(enqueue).execute(&pool).await.unwrap().rows_affected(),2);
+            sqlx::raw_sql(&at).execute(&pool).await.unwrap();
+            let jobs = claim_notifications(&pool,"ttl",2).await.unwrap();
+            assert_eq!(jobs.len(),count as usize);
+            assert_eq!(statuses().await, [if allowed {"pending"} else {"expired"}; 2]);
+            sqlx::raw_sql("delete from adaptive_notification_outbox;set ttl_probe.us='-1000000'").execute(&pool).await.unwrap();
+            sqlx::query(enqueue).execute(&pool).await.unwrap();
+            let jobs = claim_notifications(&pool,"ttl",2).await.unwrap();
+            assert_eq!(jobs.len(),2);
+            sqlx::raw_sql(&at).execute(&pool).await.unwrap();
+            for job in jobs {
+                assert_eq!(notification_permitted(&pool,"ttl",&job).await.unwrap(),allowed);
+                assert_eq!(renew_notification(&pool,"ttl",&job).await.unwrap(),allowed);
+                if us == 0 {
+                    sqlx::query("update adaptive_notification_outbox set lease_until=clock_timestamp() where id=$1")
+                        .bind(job.id).execute(&pool).await.unwrap();
+                    assert!(!notification_permitted(&pool,"ttl",&job).await.unwrap());
+                    assert!(!renew_notification(&pool,"ttl",&job).await.unwrap());
+                    assert!(!finish_notification(&pool,"ttl",&job,NotificationOutcome::Sent).await.unwrap());
+                    let next = claim_notifications(&pool,"ttl",1).await.unwrap().remove(0);
+                    assert_eq!((next.id,next.lease_token),(job.id,job.lease_token+1));
+                    assert!(finish_notification(&pool,"ttl",&next,NotificationOutcome::Skipped).await.unwrap());
+                } else {
+                    assert!(finish_notification(&pool,"ttl",&job,NotificationOutcome::Skipped).await.unwrap());
+                }
+            }
+            assert_eq!(statuses().await, [if allowed {"skipped"} else {"expired"}; 2]);
+            assert_eq!(sqlx::query_as::<_,(i64,i64)>("select pending_jobs,pending_bytes from adaptive_notification_budget")
+                .fetch_one(&pool).await.unwrap(),(0,0));
+        }
+        pool.close().await;
+    }).await;
+}
+
+#[tokio::test]
+#[ignore = "requires isolated TEST_DATABASE_URL ending in _test with CREATEDB"]
 async fn outbox_is_atomic_bounded_raw_close_ttl_and_reclaims_expired_delivery_leases() {
     use db::outbox::*;
     isolated(|pool| async move {
