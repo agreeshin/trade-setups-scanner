@@ -4221,7 +4221,28 @@ mod evaluation_tests {
                         let state=Arc::new(crate::replay::ReplayState {pool:pool.clone(),market_url:market_url.clone(),market_key:"fixture".into(),
                             auth:Arc::new(crate::auth::SessionAuth::new(&["fixture".into()])),limits:Default::default()});
                         crate::study_actual::schedule_ticket(&state,ticket).await.unwrap();
-                        let actual_job=actual_db::claim(&pool,1).await.unwrap().expect("directional automatic actual job");
+                        let actual_job=if let Some(claimed)=actual_db::claim(&pool,1).await.unwrap() {
+                            claimed
+                        } else {
+                            let (reason,unchanged,delay_ms):(Option<String>,bool,i64)=sqlx::query_as(
+                                "select last_skip_reason,cursor_study_id is null and scan_study_id is null,
+                                 ceil(extract(epoch from next_due_at-clock_timestamp())*1000)::bigint
+                                 from study_actual_continuous where owner_id='admin' and algorithm_id=$1")
+                                .bind(id).fetch_one(&pool).await.unwrap();
+                            assert_eq!(reason.as_deref(),Some("resource_limit"),"{id} study {}: no automatic actual job, last_skip_reason={reason:?}",job.study_id);
+                            assert!(unchanged && (1..=30_000).contains(&delay_ms),"{id}: invalid resource backoff {delay_ms}ms");
+                            // Respect the scheduler's due time; never replay a consumed ticket or reset the cursor.
+                            eprintln!("{id} study {}: resource_limit, retry after {delay_ms}ms",job.study_id);
+                            tokio::time::sleep(std::time::Duration::from_millis(delay_ms as u64)).await;
+                            let mut retry=actual_db::continuous::next(&pool).await.unwrap().expect("automatic actual retry ticket");
+                            assert_eq!(retry.settings.algorithm_id,id);
+                            assert_eq!(retry.settings.revision,settings.revision);
+                            assert_eq!(retry.candidates.len(),1);
+                            assert_eq!((retry.candidates[0].study,retry.candidates[0].start),(job.study_id,cursor_start));
+                            retry.cutoff=84_900;
+                            crate::study_actual::schedule_ticket(&state,retry).await.unwrap();
+                            actual_db::claim(&pool,1).await.unwrap().expect("automatic actual job after resource backoff")
+                        };
                         assert_eq!(actual_job.study,job.study_id);
                         assert_eq!(actual_job.source["algorithmId"],id);
                         assert_eq!(actual_job.source["sourceArtifactId"],before.0);
