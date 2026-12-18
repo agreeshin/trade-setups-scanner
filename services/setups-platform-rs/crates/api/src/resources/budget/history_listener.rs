@@ -1,7 +1,7 @@
 use super::ComputeBudget;
 use std::fs::{self, File};
 use std::io;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::net::UnixListener;
@@ -9,8 +9,9 @@ use tokio::sync::Semaphore;
 use tokio::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
-// Only bind inside a private directory with a single writer. Never unlink on startup.
+// Serialize listener lifetimes independently of the market-data page owner lock.
 pub(super) struct HistoryListener {
+    _directory_lock: File,
     listener: UnixListener,
     owner: File,
     path: PathBuf,
@@ -56,9 +57,26 @@ impl ComputeBudget {
 
 impl HistoryListener {
     pub(super) fn bind(path: &Path, owner: File) -> io::Result<Self> {
-        let listener = UnixListener::bind(path)?;
+        let directory = File::open(path.parent().expect("absolute dispatcher socket"))?;
+        directory.try_lock()?;
+        let listener = match UnixListener::bind(path) {
+            Err(error) if error.kind() == io::ErrorKind::AddrInUse => {
+                let old = fs::symlink_metadata(path)?;
+                if !old.file_type().is_socket() || old.nlink() != 1
+                    || !std::os::unix::net::UnixStream::connect(path)
+                        .is_err_and(|e| e.kind() == io::ErrorKind::ConnectionRefused)
+                { return Err(error); }
+                let current = fs::symlink_metadata(path)?;
+                if (old.dev(), old.ino()) != (current.dev(), current.ino()) { return Err(error); }
+                fs::remove_file(path)?;
+                eprintln!("recovering stale history dispatcher socket");
+                UnixListener::bind(path)?
+            }
+            other => other?,
+        };
         let meta = fs::symlink_metadata(path)?;
         Ok(Self {
+            _directory_lock: directory,
             listener,
             owner,
             path: path.to_owned(),
@@ -105,4 +123,25 @@ impl Drop for HistoryListener {
             }
         }
     }
+}
+
+#[tokio::test]
+async fn history_listener_recovers_only_a_dead_socket() -> io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    let dir = std::env::temp_dir().join(format!("dispatch-{:x}", rand::random::<u64>()));
+    fs::DirBuilder::new().mode(0o700).create(&dir)?;
+    let path = dir.join("dispatcher.sock");
+    let bind = || HistoryListener::bind(&path, File::open(&dir)?);
+    fs::write(&path, b"keep")?;
+    assert!(bind().is_err());
+    assert_eq!(fs::read(&path)?, b"keep");
+    fs::remove_file(&path)?;
+    let legacy = UnixListener::bind(&path)?;
+    assert!(bind().is_err());
+    drop(legacy);
+    let recovered = bind()?;
+    assert!(bind().is_err());
+    tokio::net::UnixStream::connect(&path).await?;
+    drop(recovered);
+    fs::remove_dir(dir)
 }
