@@ -372,7 +372,7 @@ impl fmt::Debug for RelayMessage {
             .finish()
     }
 }
-fn required_attachment<'de, D: Deserializer<'de>>(
+pub(super) fn required_attachment<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<Attachment>, D::Error> {
     Option::<Attachment>::deserialize(deserializer)
@@ -393,34 +393,55 @@ impl RelayMessage {
     }
     pub fn validate(&self, now: i64) -> Result<(), Error> {
         check_version(self.version)?;
-        crate::check_id(&self.id)?;
-        let units = utf16_len(&self.text);
-        if self.text.is_empty() || units > MAX_TEXT_UTF16_UNITS {
-            return Err(crate::ProtocolError::InvalidText.into());
-        }
-        if self.attachment.is_some() && units > MAX_CAPTION_UTF16_UNITS {
-            return Err(Error::CaptionTooLong);
-        }
-        validate_entities(&self.text, &self.entities)?;
-        self.validate_expiry(now)?;
-        if let Some(attachment) = &self.attachment {
-            attachment.validate()?;
-        }
-        Ok(())
+        validate_content(
+            &self.id,
+            &self.text,
+            &self.entities,
+            self.expires_at,
+            self.attachment.as_ref(),
+            now,
+        )
     }
     /// Repeat immediately before the one Telegram call; never renew the expiry.
     pub fn validate_expiry(&self, now: i64) -> Result<(), Error> {
-        if now < 0 || self.expires_at < 0 {
-            return Err(crate::ProtocolError::InvalidExpiry.into());
-        }
-        if self.expires_at < now {
-            return Err(crate::ProtocolError::Expired.into());
-        }
-        if self.expires_at.saturating_sub(now) > MAX_EXPIRY_SECONDS {
-            return Err(crate::ProtocolError::InvalidExpiry.into());
-        }
-        Ok(())
+        validate_expiry(self.expires_at, now)
     }
+}
+
+pub(super) fn validate_content(
+    id: &str,
+    text: &str,
+    entities: &[TextEntity],
+    expires_at: i64,
+    attachment: Option<&Attachment>,
+    now: i64,
+) -> Result<(), Error> {
+    crate::check_id(id)?;
+    let units = utf16_len(text);
+    if text.is_empty() || units > MAX_TEXT_UTF16_UNITS {
+        return Err(crate::ProtocolError::InvalidText.into());
+    }
+    if attachment.is_some() && units > MAX_CAPTION_UTF16_UNITS {
+        return Err(Error::CaptionTooLong);
+    }
+    validate_entities(text, entities)?;
+    validate_expiry(expires_at, now)?;
+    if let Some(attachment) = attachment {
+        attachment.validate()?;
+    }
+    Ok(())
+}
+pub(super) fn validate_expiry(expires_at: i64, now: i64) -> Result<(), Error> {
+    if now < 0 || expires_at < 0 {
+        return Err(crate::ProtocolError::InvalidExpiry.into());
+    }
+    if expires_at < now {
+        return Err(crate::ProtocolError::Expired.into());
+    }
+    if expires_at.saturating_sub(now) > MAX_EXPIRY_SECONDS {
+        return Err(crate::ProtocolError::InvalidExpiry.into());
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -493,7 +514,7 @@ fn check_version(version: u8) -> Result<(), Error> {
     }
     Ok(())
 }
-fn check_body(body: &[u8], limit: usize) -> Result<(), Error> {
+pub(super) fn check_body(body: &[u8], limit: usize) -> Result<(), Error> {
     if body.len() > limit {
         return Err(crate::ProtocolError::BodyTooLarge.into());
     }
