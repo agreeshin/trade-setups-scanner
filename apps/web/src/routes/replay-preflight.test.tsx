@@ -95,6 +95,18 @@ it.each(["bullish", "bearish"])("confirms only the exact allowed triangles_%s re
   await screen.findByText(/Запрос запуска принят/);
   expect(writes).toEqual([preflight, preflight, { path: "/v1/replay-runs", body: request }]);
 });
+it("confirms a partial triangle replay without dropping instruments", async () => {
+  const instruments = Array.from({ length: 848 }, (_, i) => ({ ...identity, symbol: `S${i}` }));
+  const request = { ...preview.request, algorithmId: "triangles_bullish", instruments };
+  const results = instruments.map((item, i) => ({ ...item, cacheHit: false, status: i < 102 ? "no_usable_data" : "ready", coverage: i < 102 ? null : nativePreview.results[0]!.coverage }));
+  const { writes } = mockApi({ check: async () => Response.json({ ...preview, request, results }) });
+  await openForm();
+  await userEvent.click(screen.getByRole("button", { name: "Проверить данные" }));
+  expect(await screen.findByText(/Нет пригодных данных: 102 из 848/)).toHaveTextContent("746");
+  expect(writes).toHaveLength(1);
+  await userEvent.click(screen.getByRole("button", { name: "Запустить частичный расчёт" }));
+  expect(writes[1]).toEqual({ path: "/v1/replay-runs", body: request });
+});
 it("renders nested resistance preflight parameters without flattening native false or timeframe sets", async () => {
   const request: PreflightResponse["request"] = { ...preview.request, algorithmId: resistanceAlgorithm.id, params: { ...resistanceAlgorithm.params, requireDivergence: false } };
   render(<ReplayPreflight preview={{ ...preview, request }} />);

@@ -117,7 +117,11 @@ impl ExactSnapshot {
         id: i64, from: i64, to: i64) -> Result<DirectionalPreflight, JobError> {
         if !(1..=i64::from(i32::MAX)).contains(&id) { return Err(invalid()); }
         let (origin, capture) = reader.guard(id, to, None, CONTROL_BYTES).await?;
-        if origin >= to { return Ok(DirectionalPreflight::NoUsableData); }
+        if origin >= to {
+            let (confirmed, _) = reader.guard(id, to, Some(capture), CONTROL_BYTES).await?;
+            if confirmed != origin { return Err(JobError::new("source_changed_or_unproven", "Canonical origin changed")); }
+            return Ok(DirectionalPreflight::NoUsableData);
+        }
         let start = origin.min(from);
         let work_minutes = setups_db::runs::resistance::work_minutes(origin, to);
         if work_minutes > i32::MAX as i64 { return Err(invalid()); }
@@ -1200,7 +1204,7 @@ mod evaluation_tests {
             for (symbols,statuses,delta) in [
                 (vec!["OFFLINE","ABC"],vec!["cached","cached"],[0,0,0,0]),
                 (vec!["ERROR","ABC","UNKNOWN","DEF","EMPTY","OFFLINE","XYZ"],
-                 vec!["unavailable","cached","not_found","ready","no_usable_data","cached","ready"],[1,6,3,0]),
+                 vec!["unavailable","cached","not_found","ready","no_usable_data","cached","ready"],[1,7,3,0]),
                 (vec!["XYZ","DEF"],vec!["ready","ready"],[1,4,2,0]),
             ] {
                 let mut frozen = json!({"algorithmId":id,"algorithmVersion":"1","async":true,"params":params,
@@ -1361,7 +1365,12 @@ mod evaluation_tests {
             let mut bad = body.clone();
             bad["instruments"][1]["symbol"] = json!("UNKNOWN");
             create(&bad,409).await;
+            let mut empty = body.clone();
+            empty["instruments"] = json!([{"exchange":"test","category":"linear","symbol":"EMPTY"}]);
+            create(&empty,409).await;
+            body["instruments"].as_array_mut().unwrap().push(empty["instruments"][0].clone());
             let preview = post_json(path,&body,true,200).await;
+            assert_eq!(preview["results"][2]["status"],"no_usable_data");
             assert_eq!(preview["canRun"],true);
             assert_eq!(preview["request"],body);
             assert_eq!(preview["results"][0]["status"],"cached");
@@ -1377,7 +1386,9 @@ mod evaluation_tests {
             let pages = calls()[3];
             let accepted = create(&preview["request"],202).await;
             let runs = accepted["runs"].as_array().unwrap();
-            assert_eq!(runs.len(),2);
+            assert_eq!(runs.len(),3);
+            assert_eq!(runs[2]["status"],"done");
+            assert_eq!(runs[2]["quality"]["status"],"no_usable_data");
             assert_eq!(parents().await,n+1);
             tokio::time::timeout(std::time::Duration::from_secs(10),async {
                 for (i,run) in runs.iter().enumerate() {
@@ -1766,7 +1777,8 @@ mod evaluation_tests {
                     let targets: Vec<_> = instruments.iter().map(|symbol| setups_db::admission::AdmissionInstrument {
                         exchange:"test".into(),category:"linear".into(),symbol:symbol.to_string(),
                     }).collect();
-                    let starts = [None,Some(0),Some(0)];
+                    use setups_db::admission::DirectionalInput::{Cached, Ready};
+                    let starts = [Cached,Ready(0),Ready(0)];
                     let runs = setups_db::admission::reserve_directional_replay(&pool,identity,&targets,(660,12960),params,
                         &starts[..targets.len()],&Default::default()).await.unwrap().unwrap();
                     let parent = runs[0].batch_id.unwrap();
@@ -1985,7 +1997,7 @@ mod evaluation_tests {
                         else { DirectionalTrianglesParams::<false>::IDENTITY };
                     setups_db::admission::reserve_directional_replay(&pool,identity,&[setups_db::admission::AdmissionInstrument {
                         exchange:"test".into(),category:"linear".into(),symbol:"ABC".into(),
-                    }],(660,12960),params,&[Some(0)],&Default::default()).await.unwrap().unwrap().pop().unwrap()
+                    }],(660,12960),params,&[setups_db::admission::DirectionalInput::Ready(0)],&Default::default()).await.unwrap().unwrap().pop().unwrap()
                 } else { claim(id,params).await };
                 if case=="queued" {
                     http(run.id,"/cancel").await;

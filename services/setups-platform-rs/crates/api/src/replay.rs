@@ -1125,6 +1125,7 @@ pub(crate) async fn confirm_directional_replay(
     state: &ReplayState, body: ReplayRequestBody,
 ) -> Result<Vec<setups_db::ReplayRun>, QueueError> {
     use crate::optimization::snapshot::resistance::exact::{DirectionalPreflight, ExactSnapshot};
+    use setups_db::admission::DirectionalInput;
     let invalid = || QueueError::Json("invalid_directional_confirmation".into());
     let first = body.instruments.first().ok_or_else(invalid)?;
     let (schema, side) = directional_replay(&body).ok_or_else(invalid)?;
@@ -1163,9 +1164,9 @@ pub(crate) async fn confirm_directional_replay(
         let mut starts = Vec::with_capacity(outcomes.len());
         for outcome in outcomes {
             starts.push(match outcome.map_err(|e| QueueError::Json(e.code.into()))? {
-                DirectionalPreflight::Cached(_) => None,
-                DirectionalPreflight::Ready { canonical_start, .. } => Some(canonical_start),
-                DirectionalPreflight::NoUsableData => return Err(QueueError::Json("no_usable_data".into())),
+                DirectionalPreflight::Cached(_) => DirectionalInput::Cached,
+                DirectionalPreflight::Ready { canonical_start, .. } => DirectionalInput::Ready(canonical_start),
+                DirectionalPreflight::NoUsableData => DirectionalInput::Empty,
             });
         }
         if let Some(runs) = setups_db::admission::reserve_directional_replay(&state.pool, identity, &targets,
@@ -1221,7 +1222,8 @@ async fn directional_preflight(state: &ReplayState, body: &ReplayRequestBody,
     }
     let first = &instruments[0];
     let can_run = instruments.iter().all(|i| i.exchange == first.exchange && i.category == first.category)
-        && results.iter().all(|item| matches!(item["status"].as_str(), Some("cached" | "ready")));
+        && results.iter().any(|item| matches!(item["status"].as_str(), Some("cached" | "ready")))
+        && results.iter().all(|item| matches!(item["status"].as_str(), Some("cached" | "ready" | "no_usable_data")));
     Json(json!({
         "checkedAt": iso8601(&Utc::now()), "algorithmId": algorithm_id, "algorithmVersion": version,
         "params": params, "fromUnix": from, "toUnix": to, "requiredHistoryMinutes": null,

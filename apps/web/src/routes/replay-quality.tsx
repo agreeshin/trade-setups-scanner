@@ -38,7 +38,7 @@ interface WindowQuality {
 // Before the first worker page the reservation contains only the source boundary.
 interface PrefixQuality {
   source: { canonicalStart: number | null };
-  kind: "resistance_short/replay-v1";
+  kind: "resistance_short/replay-v1" | "triangles/replay-v1";
   complete: boolean;
   status?: "complete" | "partial" | "no_usable_data";
   evaluatedMinutes: number;
@@ -50,7 +50,7 @@ export type ReplayQuality = WindowQuality | PrefixReservation | PrefixQuality;
 function qualityState(quality: ReplayQuality | null | undefined): WindowQuality["state"] | undefined {
   if (!quality) return undefined;
   if ("state" in quality) return quality.state;
-  if (!("kind" in quality) || quality.kind !== "resistance_short/replay-v1") return undefined;
+  if (!("kind" in quality) || (quality.kind !== "resistance_short/replay-v1" && quality.kind !== "triangles/replay-v1")) return undefined;
   if (!quality.complete || !quality.status) return "in_progress";
   return quality.status === "no_usable_data" ? "no_eligible_data" : quality.status;
 }
@@ -123,7 +123,7 @@ export function ReplayQualitySummary({ run, panel, onPanel, revision }: {
       </dl>
       {quality.unassessedMinutes > 0 && <p className="text-sm">Нерассмотренный остаток не является пропуском данных. Для отменённого или ошибочного запуска показан только сохранённый результат обработанной части.</p>}
       <details><summary className="cursor-pointer font-medium">Причины пропуска минут ({quality.skippedMinutes})</summary><dl className="mt-2 grid gap-2 text-sm sm:grid-cols-2">{(Object.keys(qualityReasonLabels) as (keyof typeof qualityReasonLabels)[]).map((reason) => <div key={reason}><dt className="text-muted-foreground">{qualityReasonLabels[reason]}</dt><dd>{quality.reasonCounts[reason]}</dd></div>)}</dl></details>
-    </> : quality && "kind" in quality && quality.kind === "resistance_short/replay-v1" ? (
+    </> : quality && "kind" in quality && (quality.kind === "resistance_short/replay-v1" || quality.kind === "triangles/replay-v1") ? (
       <dl className="grid gap-2 text-sm sm:grid-cols-2">
         <div><dt className="text-muted-foreground">Оценено пригодных минут</dt><dd>{quality.evaluatedMinutes}</dd></div>
         <div><dt className="text-muted-foreground">Недоступно минут</dt><dd>{quality.unavailableMinutes}</dd></div>

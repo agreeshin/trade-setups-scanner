@@ -19,12 +19,18 @@ export interface PreflightResponse {
 }
 
 export function ReplayPreflight({ preview }: { preview: PreflightResponse }) {
+  const empty = preview.results.filter(item => item.status === "no_usable_data").length;
+  const errors = preview.results.filter(item => item.status === "unavailable" || item.status === "not_found").length;
   return <Card asChild><section aria-label="Предварительная проверка" className="grid gap-3">
     <div className="flex items-center gap-2"><h2 className="text-lg font-semibold">Предварительная проверка данных</h2>
     <InfoNote>Это снимок на момент проверки. Кеш и покрытие могут измениться до исполнения; исполнитель повторно проверяет кеш. Покрытие минут не гарантирует пригодность по допускам алгоритма. Частичный расчёт по имеющимся данным разрешён; история автоматически не догружается.</InfoNote></div>
     <p className="text-sm">Проверено: {formatIsoDateTime(preview.checkedAt)}. Версия алгоритма: {preview.algorithmVersion}. Требуемая история: {preview.requiredHistoryMinutes === null ? "канонический сохранённый префикс" : `${preview.requiredHistoryMinutes} мин`}.</p>
     <p className="text-sm">Период расчёта: {localTime(preview.request.fromUnix)} – {localTime(preview.request.toUnix)} ({localTimezoneLabel()}).</p>
     <details><summary className="cursor-pointer">Снимок параметров для подтверждения</summary><dl className="mt-2 grid gap-2 text-sm sm:grid-cols-2">{Object.entries(preview.request.params).map(([key, value]) => <div key={key}><dt className="break-words text-muted-foreground">{key}</dt><dd>{formatParameter(value)}</dd></div>)}</dl></details>
+    {empty > 0 && <Alert variant="warning">Нет пригодных данных: {empty} из {preview.results.length}. {preview.canRun
+      ? `Доступно для расчёта или из кеша: ${preview.results.length - empty}. В отчёте останутся все инструменты.`
+      : "Проверьте выбранный период и состав инструментов."}</Alert>}
+    {errors > 0 && <p>Не удалось проверить покрытие или найти инструмент: {errors}. Подробности в списке ниже.</p>}
     {preview.results.length > 0 && <Dialog>
       <DialogTrigger asChild><Button variant="outline" className="h-auto whitespace-normal py-2 text-left">Показать проверенные наборы свечей</Button></DialogTrigger>
       <DialogContent className="max-w-2xl">

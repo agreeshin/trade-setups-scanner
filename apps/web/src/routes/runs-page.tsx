@@ -373,7 +373,9 @@ export function RunsPage() {
         {error && <Alert variant="destructive" role="alert">{error}</Alert>}
         {message && <Alert variant="success" role="status">{message}</Alert>}
         <div className="flex flex-wrap gap-2"><Button type="submit" disabled={busy || checking || !ready || algorithms.kind !== "ready"}>{checking ? "Проверка…" : "Проверить данные"}</Button><Button type="button" variant="outline" disabled={busy || checking || !ready} onClick={() => { void saveForm(); }}>Сохранить форму</Button></div>
-        {preview && <><ReplayPreflight preview={preview} /><Button type="button" disabled={busy || !preview.canRun} onClick={() => { void launch(); }}>Запустить проверенный расчёт</Button></>}
+        {preview && <><ReplayPreflight preview={preview} /><Button type="button" disabled={busy || !preview.canRun} onClick={() => { void launch(); }}>
+          {preview.canRun && preview.results.some(item => item.status === "no_usable_data") ? "Запустить частичный расчёт" : "Запустить проверенный расчёт"}
+        </Button></>}
       </Card>
     </form>
     <div className="mt-10"><SectionHeader title="Последние запуски" actions={<>

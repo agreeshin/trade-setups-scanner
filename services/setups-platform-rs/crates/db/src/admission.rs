@@ -229,10 +229,17 @@ fn work_minutes_of(row: &PgRow) -> Result<i64, QueueError> {
     Ok(conservative)
 }
 
+#[derive(Clone, Copy)]
+pub enum DirectionalInput {
+    Cached,
+    Ready(i64),
+    Empty,
+}
+
 /// None means a prospective hit vanished: release both locks before resolving the market.
 pub async fn reserve_directional_replay(
     pool: &PgPool, identity: AlgorithmIdentity, instruments: &[AdmissionInstrument],
-    (from, to): (i64, i64), params: &serde_json::Value, starts: &[Option<i64>],
+    (from, to): (i64, i64), params: &serde_json::Value, starts: &[DirectionalInput],
     limits: &ReplayAdmissionLimits,
 ) -> Result<Option<Vec<ReplayRun>>, QueueError> {
     use crate::runs::resistance::{budget, reservation_quality, reservation_work_minutes};
@@ -243,7 +250,7 @@ pub async fn reserve_directional_replay(
         || instruments.iter().any(|i| i.exchange != first.exchange || i.category != first.category
             || !seen.insert(&i.symbol) || [&i.exchange,&i.category,&i.symbol].iter().any(|s|
                 s.trim().is_empty() || s.len()>128 || s.chars().any(|c| c.is_control() || c=='/')))
-        || starts.iter().flatten().any(|&s| s < 0 || s >= to || s % 60 != 0)
+        || starts.iter().any(|&s| matches!(s, DirectionalInput::Ready(t) if t < 0 || t >= to || t % 60 != 0))
     { return Err(QueueError::Json("invalid_directional_replay_binding".into())); }
     let AlgorithmIdentity { algorithm_id, version } = identity;
     saved_replay_work_minutes(algorithm_id, version, from, to, params)?;
@@ -262,11 +269,17 @@ pub async fn reserve_directional_replay(
     let mut work = 0i64;
     for (i, &start) in instruments.iter().zip(starts) {
         if hits.contains(&i.symbol) { continue; }
-        if start.is_none() {
-            tx.rollback().await?;
-            return Ok(None);
+        match start {
+            DirectionalInput::Cached => {
+                tx.rollback().await?;
+                return Ok(None);
+            }
+            DirectionalInput::Ready(t) => work = work.saturating_add(reservation_work_minutes(Some(t), to)),
+            DirectionalInput::Empty => (),
         }
-        work = work.saturating_add(reservation_work_minutes(start, to));
+    }
+    if hits.is_empty() && starts.iter().all(|s| matches!(s, DirectionalInput::Empty)) {
+        return Err(QueueError::Json("no_usable_data".into()));
     }
     budget(&mut tx, limits, instruments.len() as i64, work, None).await?;
     let batch: Option<i32> = if instruments.len() > 1 {
@@ -278,12 +291,23 @@ pub async fn reserve_directional_replay(
     let mut runs = Vec::with_capacity(instruments.len());
     for (i, &start) in instruments.iter().zip(starts) {
         let hit = hits.contains(&i.symbol);
+        // Empty inputs are terminal evidence for this batch, never reusable cache entries.
+        let empty = !hit && matches!(start, DirectionalInput::Empty);
+        let quality = match start {
+            DirectionalInput::Empty if !hit => Some(serde_json::json!({
+                "kind":"triangles/replay-v1", "status":"no_usable_data", "complete":true,
+                "source":{"canonicalStart":null}, "evaluatedMinutes":0, "unavailableMinutes":(to-from)/60
+            })),
+            DirectionalInput::Ready(t) if !hit => Some(reservation_quality(Some(t))),
+            _ => None,
+        };
         let row = sqlx::query("insert into replay_runs
-            (exchange_code,category,symbol,from_ts,to_ts,algorithm_id,algorithm_version,params,status,cache_hit,quality,batch_id)
-            values ($1,$2,$3,$4,$5,$6,$7,$8,'queued',$9,$10,$11) returning *")
+            (exchange_code,category,symbol,from_ts,to_ts,algorithm_id,algorithm_version,params,status,cache_hit,quality,batch_id,quality_computed_at,setups)
+            values ($1,$2,$3,$4,$5,$6,$7,$8,case when $12 then 'done' else 'queued' end,$9,$10,$11,
+                case when $12 then now() end,case when $12 then '[]'::jsonb end) returning *")
             .bind(&i.exchange).bind(&i.category).bind(&i.symbol)
             .bind(unix_to_ts(from)).bind(unix_to_ts(to)).bind(algorithm_id).bind(version).bind(params)
-            .bind(hit).bind((!hit).then(|| reservation_quality(start))).bind(batch).fetch_one(&mut *tx).await?;
+            .bind(hit).bind(quality).bind(batch).bind(empty).fetch_one(&mut *tx).await?;
         runs.push(replay_run_from_row(&row)?);
     }
     tx.commit().await?;
