@@ -22,7 +22,7 @@ import { AdaptiveLive, AdaptiveProfiles, ContinuousControls, ContinuousResearch 
 import { ContinuousHistoryCleanup } from "./continuous-history-cleanup";
 import { algorithmParameterDisplayLabel, getParameter, groupIndicatorParameters, parameterText, parseParameter, setParameter } from "../lib/algorithm-parameters";
 import { ParameterInput, TriangleCheckbox, TriangleFlag } from "../components/algorithm-parameter-input";
-import { groupTriangleParameters } from "../lib/triangle-parameter-groups";
+import { groupTriangleParameters, triangleSide } from "../lib/triangle-parameter-groups";
 
 const groups = [
   { title: "Цена и объём", keys: ["priceGrowthPct", "priceDropPct", "windowMinutes", "volumeMultiplier"] },
@@ -63,8 +63,9 @@ function AlgorithmForm({ algorithm, optimization, onSaved, onActivity, continuou
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [saved, setSaved] = useState(false);
-  const triangles = algorithm.id === "triangles" || algorithm.fields.some((field) => field.key === "signalMode" && field.options?.includes("retest"));
-  const indicatorParameters = triangles ? groupTriangleParameters(algorithm.fields) : groupIndicatorParameters(algorithm.fields);
+  const side = triangleSide(algorithm.id);
+  const triangles = side !== undefined || algorithm.id === "triangles" || algorithm.fields.some((field) => field.key === "signalMode" && field.options?.includes("retest"));
+  const indicatorParameters = triangles ? groupTriangleParameters(algorithm.fields, side) : groupIndicatorParameters(algorithm.fields);
   const indicatorKeys = new Set(indicatorParameters.groups.flatMap((group) => group.fields.map((field) => field.key)));
   const general = triangles ? [] : groups;
   const ungrouped = indicatorParameters.ungrouped.filter((field) => !general.some((group) => group.keys.includes(field.key)));
@@ -130,7 +131,7 @@ function AlgorithmForm({ algorithm, optimization, onSaved, onActivity, continuou
     {fixed && <TabsContent value="constant" forceMount hidden={liveMode !== "constant"} className="mt-0 min-w-0">
     <section className="grid min-w-0 gap-4">
     <div className="flex items-center justify-center gap-2 text-center"><h4 className="font-semibold">Live-сканирование с постоянными параметрами</h4>
-    <InfoNote>{triangles ? "Выберите направления, формы и условия отбора фигур. " : algorithm.id === "resistance_short" ? "Сопротивления и медвежья дивергенция рассчитываются сервером. Направление алгоритма фиксировано: SHORT. " : "Порог цены задаётся в процентах — рост или падение, зависит от алгоритма; окно в минутах. Множитель объёма 3 означает 3× (300% базового объёма). "}Изменения общие для live и новых исторических запусков; завершённые запуски сохраняют свой снимок параметров.</InfoNote></div>
+    <InfoNote>{triangles ? "Выберите формы и условия отбора фигур. Параметры можно сохранить и при выключенном сканировании. " : algorithm.id === "resistance_short" ? "Сопротивления и медвежья дивергенция рассчитываются сервером. Направление алгоритма фиксировано: SHORT. " : "Порог цены задаётся в процентах — рост или падение, зависит от алгоритма; окно в минутах. Множитель объёма 3 означает 3× (300% базового объёма). "}Изменения общие для live и новых исторических запусков; завершённые запуски сохраняют свой снимок параметров.</InfoNote></div>
     {triangles ? <TriangleCheckbox label="Включён для live-сканирования" hint="После сохранения искать фигуры на новых закрытых свечах." checked={enabled} onChange={(next) => { setEnabled(next); setSaved(false); }} />
       : <label className="flex items-center gap-2 text-sm"><Checkbox checked={enabled} onCheckedChange={(checked) => { setEnabled(checked === true); setSaved(false); }} />Включён для live-сканирования</label>}
     {fieldGroups.filter((group) => algorithm.fields.some((field) => group.keys.includes(field.key))).map((group) => <fieldset key={group.title} className="grid gap-3 sm:grid-cols-2">

@@ -9,7 +9,7 @@ import { ANALYTICS_SEARCH_FIELDS, restoreStudyDirection, type DomainDrafts, type
 import { localTimezoneLabel, nowOnTodayDateChange, type Algorithm } from "./platform-controls";
 import { algorithmParameterLabel, formatParameter, groupIndicatorParameters, unlistedParameters } from "../lib/algorithm-parameters";
 import { EnumChoices, ParameterInput, TimeframeChoices, TriangleCheckbox, TriangleFlag } from "../components/algorithm-parameter-input";
-import { groupTriangleParameters } from "../lib/triangle-parameter-groups";
+import { groupTriangleParameters, triangleSide } from "../lib/triangle-parameter-groups";
 
 function baselineHint(field: SearchField) {
   switch (field.type) {
@@ -66,7 +66,7 @@ export function OptimizationFields({ algorithm, scope, onScopeChange, catalog, r
   analyticsDomains: DomainDrafts; onAnalyticsDomainsChange: (next: DomainDrafts) => void; continuous?: boolean; expectationControls?: ReactNode;
 }) {
   const expectationId = useId();
-  const triangles = algorithm.id === "triangles_bullish" ? "bullish" : algorithm.id === "triangles_bearish" ? "bearish" : algorithm.id === "triangles";
+  const triangles = triangleSide(algorithm.id) ?? algorithm.id === "triangles";
   const numericFields: { key: "setupMaturity" | "horizonMinutes" | "minClosedPerCell" | "minSetupsPerDay" | "seed" | "maxTrials" | "maxSeconds"; label: string; min: number; max?: number; step?: number; hint?: string }[] = [
     { key: "setupMaturity", label: "Зрелость (фиксирована)", min: 0, max: 1, step: 0.1 },
     { key: "horizonMinutes", label: "Горизонт сделки, мин (фиксирован)", min: 1, max: 43200 },

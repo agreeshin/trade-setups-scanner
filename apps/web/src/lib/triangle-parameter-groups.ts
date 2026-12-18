@@ -32,6 +32,10 @@ export const triangleHints = {
   requireVolumeSpike: "Требовать роста объёма торгов при пробое в заданное число раз.",
 } as const;
 
+export function triangleSide(id: string) {
+  return id === "triangles_bullish" ? "bullish" : id === "triangles_bearish" ? "bearish" : undefined;
+}
+
 export function groupTriangleParameters<T extends { key: string }>(fields: T[], side?: "bullish" | "bearish") {
   const remaining = new Map(fields.map((field) => [field.key, field]));
   const shapes: T[] = [];
