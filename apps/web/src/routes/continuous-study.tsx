@@ -207,7 +207,7 @@ export function AdaptiveLive({ controller }: { controller: AdaptiveProfilesContr
   </div>;
 }
 
-export function AdaptiveProfiles({ algorithm, controller }: { algorithm: Algorithm; controller: AdaptiveProfilesController }) {
+export function AdaptiveProfiles({ algorithm, controller, telegramChannels }: { algorithm: Algorithm; controller: AdaptiveProfilesController; telegramChannels?: string }) {
   const profiles = controller.page?.profiles ?? [];
   const adaptive = algorithm.liveSupport?.adaptive ?? true;
   return <div className="grid min-w-0 gap-3">
@@ -218,7 +218,7 @@ export function AdaptiveProfiles({ algorithm, controller }: { algorithm: Algorit
     <div><IconButton label="Обновить статус адаптивных профилей" icon={RefreshCw} onClick={controller.refresh} /></div>
     {controller.page && <>
       <div className="overflow-x-auto"><Table aria-label={`Адаптивные профили · ${algorithmDisplayName(algorithm)}`}>
-        <TableHeader><TableRow>{["Минимум сетапов в день", "Принятый результат", "Принятое поколение / live", "Кандидат / инициализация live", "Среднее матрицы", "Рекомендация", "Изменение состояния профиля"].map((title) => <TableHead key={title}>{title}</TableHead>)}{adaptive && <TableHead>Управление профилем</TableHead>}</TableRow></TableHeader>
+        <TableHeader><TableRow>{["Минимум сетапов в день", "Принятый результат", "Принятое поколение / live", "Кандидат / инициализация live", "Среднее матрицы", "Рекомендация", "Изменение состояния профиля", "Telegram-каналы"].map((title) => <TableHead key={title}>{title}</TableHead>)}{adaptive && <TableHead>Управление профилем</TableHead>}</TableRow></TableHeader>
         <TableBody>{profiles.map((profile) => <TableRow key={profile.id}>
           <TableCell>{profile.minSetupsPerDay === 0 ? "0 · без частотного допуска" : profile.minSetupsPerDay}{!profile.inResearchQueue && <p className="text-xs text-muted-foreground">Вне исследовательской очереди</p>}</TableCell>
           <TableCell><SlotResearch slot={{ ...profile, finalizedGenerationId: profile.acceptedGenerationId, runningStudyId: null }} /></TableCell>
@@ -227,6 +227,7 @@ export function AdaptiveProfiles({ algorithm, controller }: { algorithm: Algorit
           <TableCell><SlotMatrixMean slot={profile} /></TableCell>
           <TableCell>{profile.activeGenerationId !== null && profile.selectedCell ? <>{`${profile.direction?.toUpperCase() ?? ""} · TP ${profile.selectedCell.tpPct}% / SL ${profile.selectedCell.slPct}% · ${profile.selectedCell.rawR.toFixed(2)} R`}{profile.selectedCell.forecastR !== undefined && <p className="text-xs">Выбор по прогнозу: {profile.selectedCell.forecastR.toFixed(2)} R · score матрицы {profile.selectedCell.forecastMatrixR?.toFixed(2) ?? "—"} R</p>}</> : "Нет пригодного результата"}</TableCell>
           <TableCell>{profile.updatedAt ? formatIsoDateTime(profile.updatedAt) : "—"}</TableCell>
+          <TableCell>{telegramChannels ?? "Нет данных"}</TableCell>
           {adaptive && <TableCell><ProfileControl profile={profile} controller={controller} /></TableCell>}
         </TableRow>)}</TableBody>
       </Table></div>

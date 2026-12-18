@@ -1,0 +1,179 @@
+import { useEffect, useRef, useState, type FormEvent } from "react";
+import { Button } from "../components/ui/button";
+import { Checkbox } from "../components/ui/checkbox";
+import { Field } from "../components/ui/field";
+import { Input } from "../components/ui/input";
+import { channelAction, getDeliveries, getRegistry, saveChannel, saveRoute, telegramError,
+  type Channel, type Delivery, type Registry, type Route } from "../lib/telegram-api";
+import { useRouteActive } from "./route-active";
+
+export function useTelegramRegistry(selected: boolean) {
+  const active = useRouteActive() && selected;
+  const [data, setData] = useState<Registry | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const [message, setMessage] = useState("");
+  const current = useRef<AbortController | null>(null);
+
+  async function run(command?: (signal: AbortSignal) => Promise<Response>, success = "") {
+    if (current.current) return;
+    const controller = new AbortController();
+    current.current = controller;
+    const { signal } = controller;
+    setBusy(true); setError(""); setMessage("");
+    let accepted = false;
+    try {
+      if (command) {
+        await command(signal);
+        if (signal.aborted) return;
+        accepted = true; setMessage(success);
+      }
+      const next = await getRegistry(signal);
+      if (!signal.aborted) setData(next);
+    } catch (cause) {
+      if (signal.aborted) return;
+      if (!command || accepted) setData(null);
+      setError((accepted ? "Не удалось обновить реестр. " : "") + telegramError(cause));
+    } finally {
+      if (!signal.aborted) { current.current = null; setBusy(false); }
+    }
+  }
+  useEffect(() => {
+    if (!active) return;
+    void run();
+    return () => { current.current?.abort(); current.current = null; };
+  }, [active]);
+  return { data, busy, error, message, run };
+}
+
+type Controller = ReturnType<typeof useTelegramRegistry>;
+function Feedback({ state }: { state: Controller }) {
+  return <>
+    {state.busy && <p role="status">Обновление Telegram…</p>}
+    {state.message && <p role="status">{state.message}</p>}
+    {state.error && <p role="alert" className="text-destructive">{state.error}</p>}
+    <Button type="button" variant="outline" disabled={state.busy} onClick={() => void state.run()}>Обновить список каналов</Button>
+  </>;
+}
+
+const readiness = { ready: "Доступен", unknown: "Права не подтверждены", error: "Ошибка доступа" };
+export function TelegramChannels({ disabled }: { disabled: boolean }) {
+  const state = useTelegramRegistry(true);
+  const [editing, setEditing] = useState<Channel | null>(null);
+  const [removing, setRemoving] = useState<string | null>(null);
+  const blocked = state.busy || disabled || !state.data;
+  function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (blocked) return;
+    const form = event.currentTarget;
+    const label = form.querySelector<HTMLInputElement>('input[name="channelName"]')!.value.trim();
+    const address = form.querySelector<HTMLInputElement>('input[data-address]')!;
+    const chatId = address.value.trim();
+    address.value = "";
+    void state.run(signal => saveChannel(editing?.id ?? null, label, chatId, signal), "Канал сохранён.");
+    form.reset(); setEditing(null);
+  }
+  return <section aria-label="Реестр Telegram-каналов" className="grid min-w-0 gap-3 text-sm">
+    <h3 className="font-semibold">Telegram-каналы</h3>
+    <p>Добавьте бота в закрытый канал с правом публикации. Проверка прав не отправляет сообщений. Тест публикует одно сообщение только в выбранном канале.</p>
+    <form key={editing?.id ?? ""} autoComplete="off" onSubmit={submit} className="grid gap-3 sm:grid-cols-2">
+      <Field label="Имя канала">{control => <Input {...control} name="channelName" defaultValue={editing?.name} required pattern=".*\S.*" disabled={blocked} />}</Field>
+      <Field label="Chat ID" hint={editing ? `Оставьте пустым, чтобы сохранить ${editing.maskedChatId}. Новый ID заменит адресата.` : "Числовой ID канала, не ссылка и не токен."}>
+        {control => <Input {...control} data-address="" autoComplete="off" spellCheck={false} required={!editing} pattern="-?[0-9]+" disabled={blocked} />}
+      </Field>
+      <div className="flex flex-wrap gap-2 sm:col-span-2">
+        <Button type="submit" disabled={blocked}>{editing ? "Сохранить канал" : "Добавить канал"}</Button>
+        {editing && <Button type="button" variant="outline" onClick={() => setEditing(null)}>Отменить правку</Button>}
+      </div>
+    </form>
+    <div className="flex flex-wrap items-center gap-2"><Feedback state={state} /></div>
+    {state.data?.channels.length === 0 && <p>Каналов пока нет.</p>}
+    {state.data?.channels.map(channel => <article key={channel.id} aria-label={channel.name} className="grid gap-2 rounded-md border p-3">
+      <p className="break-words"><strong>{channel.name}</strong> · {channel.telegramTitle || "Название неизвестно"} · {channel.maskedChatId}</p>
+      <p>{readiness[channel.status]} · Алгоритмов: {channel.algorithmIds.length}</p>
+      <div className="flex flex-wrap gap-2">
+        <Button type="button" variant="outline" disabled={blocked} onClick={() => { setEditing(channel); setRemoving(null); }}>Изменить</Button>
+        <Button type="button" variant="outline" disabled={blocked} onClick={() => void state.run(signal => channelAction(channel.id, "probe", signal), `Проверка прав: ${channel.name}.`)}>Проверить права</Button>
+        <Button type="button" variant="outline" disabled={blocked} onClick={() => void state.run(signal => channelAction(channel.id, "test", signal), `Тест для «${channel.name}» принят сервером. Проверьте канал.`)}>Отправить тест</Button>
+        <Button type="button" variant="outline" disabled={blocked} onClick={() => { setRemoving(channel.id); setEditing(null); }}>Удалить</Button>
+      </div>
+      {removing === channel.id && <div className="grid gap-2">
+        <p>Убрать «{channel.name}» из реестра и всех списков? Затронутые алгоритмы: {channel.algorithmIds.join(", ") || "нет"}. Канал и сообщения в Telegram останутся.</p>
+        <div className="flex gap-2"><Button type="button" disabled={blocked} onClick={() => void state.run(signal => channelAction(channel.id, "delete", signal), "Канал удалён из реестра.")}>Подтвердить удаление</Button>
+          <Button type="button" variant="outline" onClick={() => setRemoving(null)}>Отмена</Button></div>
+      </div>}
+    </article>)}
+  </section>;
+}
+
+export function inheritedChannels(data: Registry | null, algorithmId: string) {
+  if (!data) return "Нет данных";
+  const ids = data.routes.find(route => route.algorithmId === algorithmId)?.channelIds ?? [];
+  return data.channels.filter(channel => ids.includes(channel.id)).map(channel => channel.name).join(", ") || "Не настроено";
+}
+
+export function AlgorithmTelegram({ state, algorithmId }: { state: Controller; algorithmId: string }) {
+  const saved = state.data?.routes.find(route => route.algorithmId === algorithmId);
+  const [draft, setDraft] = useState<Route | null>(null);
+  const route: Route = draft ?? saved ?? { algorithmId, mode: "immediate", channelIds: [] };
+  return <section aria-label="Telegram" className="grid min-w-0 gap-2 rounded-md border p-3 text-sm">
+    <h4 className="font-semibold">Telegram</h4>
+    <p>Общие настройки для всех live-профилей алгоритма, включая постоянные, адаптивные и добавленные вручную. Без выбранных каналов отправок нет.</p>
+    {state.data && <>
+      <div className="flex flex-wrap gap-3">{state.data.channels.map(({ id, name }) => {
+        const checked = route.channelIds.includes(id);
+        return <label key={id} className="flex items-center gap-2"><Checkbox checked={checked} disabled={state.busy}
+          onCheckedChange={() => setDraft({ ...route, channelIds: checked ? route.channelIds.filter(value => value !== id) : [...route.channelIds, id] })} />{name}</label>;
+      })}</div>
+      {!state.data.channels.length && <p>Добавьте каналы в «Настройки → Уведомления».</p>}
+      <fieldset disabled={state.busy} className="grid gap-1">
+        <legend className="font-medium">Когда отправлять</legend>
+        {(["immediate", "confirmed"] as const).map(mode => <label key={mode} className="flex items-center gap-2">
+          <input type="radio" name={`telegram-${algorithmId}`} checked={route.mode === mode} onChange={() => setDraft({ ...route, mode })} />
+          {mode === "immediate" ? "Сразу после обнаружения сетапа" : "После подтверждения условий входа"}
+        </label>)}
+      </fieldset>
+      <p>Без рекомендации, включая WATCH, сообщение приходит сразу в обоих режимах. При подтверждении запаса времени до входа нет. Если условие цены не выполнено, сообщения не будет.</p>
+    </>}
+    <p className="text-muted-foreground">Прежний PNG сохраняется. Выбор матожидания, свечей, их сочетания, ТФ и индикаторов пока недоступен.</p>
+    <div className="flex flex-wrap items-center gap-2">
+      <Button type="button" variant="outline" disabled>Настройки изображения</Button>
+      <Button type="button" disabled={!state.data || !draft || state.busy} onClick={() => {
+        void state.run(async signal => {
+          const response = await saveRoute(route, signal);
+          if (!signal.aborted) setDraft(null);
+          return response;
+        }, "Настройки Telegram сохранены.");
+      }}>Сохранить Telegram</Button>
+      <Feedback state={state} />
+    </div>
+  </section>;
+}
+
+const deliveryLabels: Record<string, string> = {
+  waiting: "Ожидает подтверждения", pending: "Ожидает отправки", sent: "Отправлено", failed: "Ошибка отправки",
+  error: "Ошибка отправки", cancelled: "Отменено", expired: "Срок истёк", price_rejected: "Условие цены не выполнено",
+  missing_data: "Нет данных", unknown: "Результат неизвестен",
+};
+export function TelegramDeliveries({ setupId }: { setupId: number }) {
+  const [deliveries, setDeliveries] = useState<Delivery[] | null>(null);
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+  const current = useRef<AbortController | null>(null);
+  useEffect(() => () => current.current?.abort(), []);
+  async function load() {
+    const controller = new AbortController(); current.current = controller;
+    setBusy(true); setError(""); setDeliveries(null);
+    try {
+      const result = await getDeliveries(setupId, controller.signal);
+      if (!controller.signal.aborted) setDeliveries(result);
+    } catch (cause) { if (!controller.signal.aborted) setError(telegramError(cause)); }
+    finally { if (!controller.signal.aborted) setBusy(false); }
+  }
+  return <section className="grid gap-2 text-sm">
+    <div><Button type="button" variant="outline" disabled={busy} onClick={() => void load()}>{busy ? "Загрузка…" : "Доставка Telegram этого сетапа"}</Button></div>
+    {error && <p role="alert">{error}</p>}
+    {deliveries?.length === 0 && <p>Нет записей о доставке этого сетапа.</p>}
+    {deliveries?.map(({ channelId, name, status }) => <p key={channelId}>{name}: {Object.hasOwn(deliveryLabels, status) ? deliveryLabels[status] : status}</p>)}
+  </section>;
+}

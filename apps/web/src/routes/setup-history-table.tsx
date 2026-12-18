@@ -12,6 +12,7 @@ import { errorText, localTime } from "./platform-controls";
 import { useRouteActive } from "./route-active";
 import { formatOutcomeRisk, outcomeMeanClass } from "./setup-outcomes-table";
 import { SetupSavedDetails } from "./setup-table";
+import { TelegramDeliveries } from "./telegram-channels";
 
 function TelegramText({ message }: { message: NonNullable<SetupDetailsResponse["telegramMessage"]> }) {
   const parts: ReactNode[] = [];
@@ -46,6 +47,7 @@ function SetupDetailsDialog({ selection, close, restoreFocus }: { selection: { i
       {data === null && error === null && <p role="status">Загрузка подробностей…</p>}
       {data !== null && <div className="grid gap-4">
         {data.telegramMessage === null ? <p>Текст Telegram недоступен для сохранённой записи ({data.reason ?? "неподдерживаемый формат"}).</p> : <TelegramText message={data.telegramMessage} />}
+        <TelegramDeliveries key={selection.id} setupId={selection.id} />
         <div className="border-t border-input pt-3"><h3 className="font-medium">Сохранённые подробности</h3>
           <p className="text-sm text-muted-foreground">{data.setup.exchange} · {data.setup.algorithmId} · close сигнала: {data.setup.closePrice} · {localTime(data.setup.closeTimeUnix)}</p>
           <SetupSavedDetails setup={data.setup} showOutcome />

@@ -18,6 +18,7 @@ import { OptimizationDeleteDialog, OptimizationHistory } from "./optimization-hi
 import { useOptimizationStudies, type OptimizationController } from "./use-optimization-studies";
 import { useContinuousStudy } from "./use-continuous-study";
 import { useAdaptiveProfiles } from "./use-adaptive-profiles";
+import { AlgorithmTelegram, inheritedChannels, useTelegramRegistry } from "./telegram-channels";
 import { AdaptiveLive, AdaptiveProfiles, ContinuousControls, ContinuousResearch } from "./continuous-study";
 import { ContinuousHistoryCleanup } from "./continuous-history-cleanup";
 import { algorithmParameterDisplayLabel, getParameter, groupIndicatorParameters, parameterText, parseParameter, setParameter } from "../lib/algorithm-parameters";
@@ -43,6 +44,7 @@ function AlgorithmForm({ algorithm, optimization, onSaved, onActivity, continuou
   const researchActive = !fixedOnly && selected && liveMode === "flexible";
   const continuous = useContinuousStudy(algorithm.id, continuousRevision, researchActive);
   const profiles = useAdaptiveProfiles(algorithm.id, researchActive, continuousRevision, adaptive);
+  const telegram = useTelegramRegistry(selected);
   const displayName = algorithmDisplayName(algorithm);
   const [externalName, setExternalName] = useState(displayName);
   const [nameBusy, setNameBusy] = useState(false);
@@ -120,6 +122,7 @@ function AlgorithmForm({ algorithm, optimization, onSaved, onActivity, continuou
     {nameError && <Alert variant="destructive" role="alert">{nameError}</Alert>}
     {nameSaved && <p role="status" className="text-sm">Название алгоритма сохранено.</p>}
     </>}
+    <AlgorithmTelegram state={telegram} algorithmId={algorithm.id} />
     <Tabs value={liveMode} onValueChange={setLiveMode} className="grid min-w-0 gap-4">
     <TabsList aria-label={`Режим live · ${displayName}`} className="h-auto w-full min-w-0 justify-start gap-0 rounded-none border-0 border-b bg-transparent p-0 sm:w-fit sm:justify-center-safe sm:justify-self-center">
       {liveTabs.map((tab) => <TabsTrigger key={tab.id} value={tab.id} aria-label={tab.label}
@@ -152,7 +155,7 @@ function AlgorithmForm({ algorithm, optimization, onSaved, onActivity, continuou
         <InfoNote label="О самостоятельных адаптивных профилях">Профиль появляется только после полного принятого исследования. Stop/Play каждой строки не управляет исследованием. Research Stop и изменение очереди сохраняют профили, их рекомендации и историю. Кандидат инициализируется независимо, без повторной проверки исторического результата. Дата профиля — изменение состояния, не дата исследования.</InfoNote></div>
       {adaptive ? <AdaptiveLive controller={profiles} /> : <p role="status" className="text-sm">Адаптивный live недоступен.</p>}
       <Separator />
-      <AdaptiveProfiles algorithm={optimizerAlgorithm} controller={profiles} />
+      <AdaptiveProfiles algorithm={optimizerAlgorithm} controller={profiles} telegramChannels={inheritedChannels(telegram.data, algorithm.id)} />
     </section>
     <Separator />
     <ContinuousResearch controller={continuous}>

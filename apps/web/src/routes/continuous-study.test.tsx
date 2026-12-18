@@ -53,6 +53,7 @@ beforeEach(() => {
     if (path.startsWith("/v1/optimization-studies/actual/continuous?")) return json(actualContinuousFixture(new URL(path, "http://localhost").searchParams.get("algorithmId")!));
     if (path === "/v1/instruments") return json({ instruments: [{ id: 1, exchange: "bybit", category: "linear", symbol: "OLDUSDT", status: "Delisted" }] });
     if (path === "/v1/settings/ui") return json({ value: { replay: { symbols: "OLDUSDT" } } });
+    if (path === "/v1/telegram/channels") return json({ channels: [], routes: [] });
     const draft = /^\/v1\/optimization-drafts\/(.+)$/.exec(path);
     if (draft) {
       const id = decodeURIComponent(draft[1]!);
