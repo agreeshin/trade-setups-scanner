@@ -355,11 +355,11 @@ async fn triangle_catalog_pg_manual_and_drafts() {
         }
         let default = send(GET, "/v1/algorithms", Value::Null, StatusCode::OK).await;
         let rows = default["algorithms"].as_array().unwrap();
-        assert_eq!(rows.iter().map(|r| r["id"].as_str().unwrap()).collect::<Vec<_>>(), [SPIKE_ALGORITHM_ID, SPIKE_DROP_ALGORITHM_ID, RESISTANCE_SHORT_ALGORITHM_ID]);
+        assert_eq!(rows.iter().map(|r| r["id"].as_str().unwrap()).collect::<Vec<_>>(), [SPIKE_ALGORITHM_ID, SPIKE_DROP_ALGORITHM_ID, RESISTANCE_SHORT_ALGORITHM_ID,"triangles_bullish","triangles_bearish"]);
         let catalog = send(GET, manual, Value::Null, StatusCode::OK).await;
         let cards = catalog["algorithms"].as_array().unwrap();
         assert_eq!(cards.len(), 5);
-        assert_eq!(&cards[..3], rows.as_slice());
+        assert_eq!(cards, rows);
         for card in cards {
             let id = card["id"].as_str().unwrap();
             assert_eq!(card["continuousSupported"], true, "{id}");
@@ -378,11 +378,28 @@ async fn triangle_catalog_pg_manual_and_drafts() {
             assert_eq!(triangle["manualSupported"], true);
             assert_eq!(triangle["draftSupported"], true);
             assert_eq!(triangle["enabled"], false);
-            assert_eq!(triangle["liveSupport"], json!({"fixed":false,"adaptive":false}));
+            assert_eq!(triangle["liveSupport"], json!({"fixed":true,"adaptive":true}));
             assert_eq!(triangle["studyDirections"], json!([direction]));
             assert_eq!(triangle["params"], params);
             assert_eq!(triangle["fields"], fields);
-            send(PUT, &format!("/v1/algorithms/{id}"), json!({"enabled":false}), StatusCode::NOT_FOUND).await;
+            let settings = format!("/v1/algorithms/{id}");
+            assert_eq!(client.put(format!("{base}{settings}")).json(&json!({"enabled":true})).send().await.unwrap().status(),StatusCode::UNAUTHORIZED);
+            let toggle = async |enabled:bool| send(PUT,&settings,json!({"enabled":enabled}),StatusCode::OK).await;
+            assert_eq!(toggle(true).await["params"],params);
+            assert_eq!(setups_db::settings_get(&pool,&format!("algorithm:{id}")).await.unwrap().unwrap()["params"],params);
+            assert_eq!(&toggle(false).await,triangle);
+            let saved=send(PUT,&settings,json!({"params":{"atrPeriod":2}}),StatusCode::OK).await;
+            assert_eq!(saved["enabled"],false);
+            assert_eq!(saved["params"]["atrPeriod"],2);
+            let on=toggle(true).await;
+            assert_eq!(on["enabled"],true);
+            assert_eq!(on["params"],saved["params"]);
+            let mut expected=default.clone();
+            expected["algorithms"][if direction=="long" {3} else {4}]=on;
+            assert_eq!(send(GET,manual,Value::Null,StatusCode::OK).await,expected);
+            assert!(!setups_db::continuous::profiles::permission(&pool,"admin",id).await.unwrap());
+            assert_eq!(toggle(false).await,saved);
+            assert_eq!(&send(PUT,&settings,json!({"params":params}),StatusCode::OK).await,triangle);
             let path = format!("/v1/optimization-drafts/{id}");
             assert!(send(GET, &path, Value::Null, StatusCode::OK).await["value"].is_null());
             let (own, foreign, opposite, frames) = if direction == "long" {
@@ -422,7 +439,7 @@ async fn triangle_catalog_pg_manual_and_drafts() {
         for method in [GET, PUT] {
             assert_eq!(send(method, "/v1/optimization-drafts/unknown", json!({"value":{}}), StatusCode::BAD_REQUEST).await["error"], "unknown_algorithm");
         }
-        for row in rows {
+        for row in &rows[..3] {
             let path = format!("/v1/optimization-drafts/{}", row["id"].as_str().unwrap());
             assert!(send(GET, &path, Value::Null, StatusCode::OK).await["value"].is_null());
         }

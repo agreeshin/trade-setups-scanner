@@ -81,9 +81,6 @@ impl AdaptiveLiveRuntime {
                     if !live::report_warmup(control,&lease,"ready",Some(lease.initialization.anchor_close_unix),None).await? {
                         return Err(WorkerError::WarmupControl(WarmupControlOutcome::RenewalRejected));
                     }
-                    if self.directional_promotion {continue;}
-                    self.shutdown_warmup(control).await?;
-                    return Ok(pages);
                 }
             }
             tokio::task::yield_now().await;
@@ -177,7 +174,7 @@ impl AdaptiveLiveRuntime {
             if stopped.load(Ordering::SeqCst) {return Ok(());}
             if signals.is_empty() {
                 live::advance_triangle(pool,p,&old,&source,at,&body).await?;
-            } else if self.directional_publication {
+            } else {
                 live::publish_triangle_page(pool,p,&old,&source,at,&body,&signals).await?;
             }
             Ok(())
@@ -218,8 +215,7 @@ async fn promote<const B:bool>(pool:&PgPool,client:&MarketDataClient,catalog:&[C
             instrument_id:item.id,emit_from:lease.initialization.emit_from_close_unix,winner:p.params.clone()};
         let old=if let Some(profile)=prior {
             let Some(old)=incumbent(pool,profile,item.id).await? else {return Ok(Deferred)};
-            // Never hand off across an unread incumbent minute (including a
-            // signal page with publication disabled).
+            // Never hand off across an unread incumbent minute.
             if old.cursor!=target {return Ok(Deferred);}
             Some(old)
         } else {None};

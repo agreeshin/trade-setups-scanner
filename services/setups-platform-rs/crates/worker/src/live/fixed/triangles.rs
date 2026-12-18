@@ -125,6 +125,12 @@ impl<'a> Startup<'a> {
         let live = setups_db::settings_get(self.pool, "live").await?;
         check_stop(Some(stopped))?;
         if !live.is_some_and(|v| v["enabled"] == true) { return Ok(()); }
+        // Avoid catalog and per-instrument work while both sides are off. Each
+        // page still checks its own settings and locks them again at commit.
+        let keys = setups_domain::parameter_metadata::DIRECTIONAL_ALGORITHMS
+            .map(|identity| format!("algorithm:{}", identity.algorithm_id));
+        if !sqlx::query_scalar::<_, bool>("select exists(select from settings where key=any($1) and value->'enabled'='true'::jsonb)")
+            .bind(&keys[..]).fetch_one(self.pool).await? { return Ok(()); }
         if self.catalog.as_ref().is_none_or(|(at, _)| at.elapsed() >= std::time::Duration::from_secs(30)) {
             self.catalog = None;
             let catalog = tokio::time::timeout(super::READ_TIMEOUT, self.market.chart_instruments()).await
@@ -1517,9 +1523,8 @@ mod tests {
 
     #[cfg(feature = "replay-test-support")]
     #[tokio::test]
-    #[ignore = "isolated PG16, FIXED_DIRECTIONAL_LIVE=1 and loopback market"]
+    #[ignore = "isolated PG16 and loopback market"]
     async fn fixed_triangles_pg_runtime_settings() {
-        assert!(setups_domain::parameter_metadata::directional_fixed_enabled());
         catalog_minutes(true).await;
     }
 
@@ -1674,6 +1679,10 @@ mod tests {
                     }
                 }
                 for id in ["triangles_bullish", "triangles_bearish"] {
+                    if recovery.is_none() {
+                        setups_db::settings_set(pool, &format!("algorithm:{id}"), &json!({"params":valid["params"]})).await.unwrap();
+                        continue;
+                    }
                     #[cfg(feature = "replay-test-support")]
                     if api_settings && !mixed {
                         setups_api::save_directional_fixed_settings(pool, id, valid["params"].clone()).await;
@@ -1728,12 +1737,11 @@ mod tests {
                     }
                     send.try_send((item.id, pass.long, pass.short)).unwrap();
                 };
-                let enabled = recovery.is_some() && (!api_settings || setups_domain::parameter_metadata::directional_fixed_enabled());
-                let mut fixed = if recovery.is_none() && !setups_domain::parameter_metadata::directional_fixed_enabled() {
+                let mut fixed = if recovery.is_none() {
                     tokio::spawn(super::super::run(pool.clone(), market.clone(), stopped.clone(), notify.clone(), reserve))
                 } else {
                     tokio::spawn(super::super::run_with(pool.clone(), market.clone(), stopped.clone(),
-                        notify.clone(), reserve, enabled, clock, report))
+                        notify.clone(), reserve, clock, report))
                 };
                 // Dropping a JoinHandle alone detaches the controller on a fixture panic or timeout.
                 struct Cleanup(Arc<AtomicBool>, Arc<tokio::sync::Notify>, tokio::task::AbortHandle);
@@ -1748,7 +1756,7 @@ mod tests {
                 let mut ids = Vec::new();
                 let drive = async {
                     if recovery.is_none() {
-                        // Enabled direction settings alone must not admit triangle work.
+                        // Saving parameters without enabling either side must not admit work.
                         let mut first = None;
                         loop {
                             if let Some(status) = setups_db::settings_get(pool, "live-status").await.unwrap() {
@@ -1911,7 +1919,7 @@ mod tests {
                     reads.lock().unwrap().clear();
                     reset_tails.send([false; 2]).unwrap();
                     let mut fixed = tokio::spawn(super::super::run_with(pool.clone(), market.clone(), stopped.clone(),
-                        notify.clone(), budget.fixed_reserve(), true, move || *clock.borrow() * 1000,
+                        notify.clone(), budget.fixed_reserve(), move || *clock.borrow() * 1000,
                         move |item, pass| send.try_send((item.id, pass.long, pass.short)).unwrap()));
                     let _cleanup = Cleanup(stopped.clone(), notify.clone(), fixed.abort_handle());
                     for target in [restored, restored + 60] {

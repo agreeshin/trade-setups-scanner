@@ -2738,8 +2738,7 @@ mod evaluation_tests {
         use std::{collections::HashMap, sync::Arc, time::Duration};
 
         let pool = isolated_pool("triangle_browser_test").await;
-        assert!(!setups_domain::parameter_metadata::directional_fixed_enabled());
-        assert!(!setups_domain::parameter_metadata::directional_adaptive_enabled());
+        assert!(!setups_db::continuous::profiles::permission(&pool,"admin","triangles_bullish").await.unwrap());
         let sides = [("long", "ABC", directional_expected::<true>()),
                      ("short", "DEF", directional_expected::<false>())];
         let mut cases = Vec::new();
@@ -2841,7 +2840,6 @@ mod evaluation_tests {
             notify:runtime.notify.clone(),available:runtime.available.clone(),
         }));
         if browser {
-            assert!(!setups_domain::parameter_metadata::directional_fixed_enabled());
             app=app.merge(crate::controls::controls_router(Arc::new(crate::controls::ControlsState {
                 pool:pool.clone(), auth:auth.clone(), market_url:market_url.clone(), market_key:"fixture".into(),
             }))).merge(crate::continuous::continuous_router(Arc::new(crate::continuous::ContinuousState {
@@ -3792,7 +3790,6 @@ mod evaluation_tests {
         use setups_db::continuous as db;
         use std::sync::{Arc,atomic::AtomicBool};
         use tokio::time::{Duration,timeout};
-        assert!(!setups_domain::parameter_metadata::directional_fixed_enabled());
         let pool=isolated_pool("triangle_browser_continuous_test").await;
         let mut runtime=ContinuousRuntimeConfig::default();
         runtime.optimizer.max_working_bytes=32<<20;

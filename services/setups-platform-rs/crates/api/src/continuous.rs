@@ -138,15 +138,6 @@ pub fn registered(id: &str) -> bool {
     numeric_parameters(id).is_some()
 }
 
-fn research_algorithm_with(id: &str, directional_adaptive: bool) -> bool {
-    crate::controls::continuous_adapter(id).is_some()
-        || directional_adaptive && crate::optimization::triangle_direction(id).is_some()
-}
-
-fn research_algorithm(id: &str) -> bool {
-    research_algorithm_with(id, setups_domain::parameter_metadata::directional_adaptive_enabled())
-}
-
 pub(crate) fn research_control_algorithm(id: &str) -> bool {
     crate::controls::continuous_adapter(id).is_some() || crate::optimization::triangle_direction(id).is_some()
 }
@@ -337,14 +328,14 @@ struct ProfilesQuery {algorithm_id:Option<String>,offset:Option<i64>,limit:Optio
 struct LivePermissionRequest {enabled:bool}
 async fn live_permission(State(state):State<Arc<ContinuousState>>,headers:HeaderMap,Path(id):Path<String>)->Response {
     if let Err(error)=guard_auth(&state.auth,&headers,false) {return error;}
-    if !research_algorithm(&id) {return response(StatusCode::BAD_REQUEST,json!({"error":"invalid_algorithm_id"}));}
+    if !research_control_algorithm(&id) {return response(StatusCode::BAD_REQUEST,json!({"error":"invalid_algorithm_id"}));}
     match db::profiles::permission(&state.pool,ADMIN_OWNER,&id).await {
         Ok(enabled)=>response(StatusCode::OK,json!({"algorithmId":id,"enabled":enabled})),Err(error)=>failure("live permission",error),
     }
 }
 async fn save_live_permission(State(state):State<Arc<ContinuousState>>,headers:HeaderMap,Path(id):Path<String>,body:String)->Response {
     if let Err(error)=guard_auth(&state.auth,&headers,true) {return error;}
-    if !research_algorithm(&id) {return response(StatusCode::BAD_REQUEST,json!({"error":"invalid_algorithm_id"}));}
+    if !research_control_algorithm(&id) {return response(StatusCode::BAD_REQUEST,json!({"error":"invalid_algorithm_id"}));}
     let Ok(request)=serde_json::from_str::<LivePermissionRequest>(&body) else {return response(StatusCode::BAD_REQUEST,json!({"error":"invalid_live_permission"}));};
     match db::profiles::set_permission(&state.pool,ADMIN_OWNER,&id,request.enabled).await {
         Ok(db::profiles::PermissionOutcome::Saved)=>response(StatusCode::OK,json!({"algorithmId":id,"enabled":request.enabled})),
@@ -678,10 +669,10 @@ pub(crate) mod tests {
         for field in ["fromUnix","toUnix","minSetupsPerDay","setupMaturity","bootstrap","failurePolicy","limits","archiveRoot"] {
             assert!(actual.study.get(field).is_none(), "{field} stays server-owned");
         }
-        assert!(super::research_algorithm("resistance_short"));
-        assert!(super::research_algorithm(setups_domain::SPIKE_ALGORITHM_ID));
-        assert!(super::research_algorithm(setups_domain::SPIKE_DROP_ALGORITHM_ID));
-        assert!(!super::research_algorithm("missing"));
+        assert!(super::research_control_algorithm("resistance_short"));
+        assert!(super::research_control_algorithm(setups_domain::SPIKE_ALGORITHM_ID));
+        assert!(super::research_control_algorithm(setups_domain::SPIKE_DROP_ALGORITHM_ID));
+        assert!(!super::research_control_algorithm("missing"));
         assert!(!super::registered("resistance_short"));
         assert!(!super::registered("missing"));
         assert!(setups_optimizer::default_parameter_descriptors("resistance_short").is_err());
@@ -811,8 +802,7 @@ pub(crate) mod tests {
                 assert!(normalize(invalid).is_err(), "{id} {field}");
             }
             assert!(!super::registered(id));
-            assert!(!super::research_algorithm_with(id,false));
-            assert!(super::research_algorithm_with(id,true));
+            assert!(super::research_control_algorithm(id));
             assert_eq!(super::normalize_config_with_runtime(config.clone(), id, &runtime).unwrap(), normalized);
             for command in ["start", "pause", "stop", "recovery/retry"] {
                 let request = axum::http::Request::post(format!("/v1/continuous-studies/{id}/{command}"))
@@ -867,7 +857,7 @@ pub(crate) mod tests {
                 let profiles = call(&app,"GET",&format!("/v1/adaptive-profiles?algorithmId={id}"),&Value::Null,200).await;
                 assert_eq!(profiles["profiles"],json!([]));
                 let permission=format!("/v1/adaptive-live/{id}/permission");
-                if setups_domain::parameter_metadata::directional_adaptive_enabled() {
+                {
                     assert_eq!(call(&app,"GET",&permission,&Value::Null,200).await,
                         json!({"algorithmId":id,"enabled":false}));
                     assert_eq!(call(&app,"PUT",&permission,&json!({"enabled":true}),200).await,
@@ -877,9 +867,6 @@ pub(crate) mod tests {
                         .bind(id).fetch_one(&pool).await.unwrap());
                     assert_eq!(call(&app,"PUT",&permission,&json!({"enabled":false}),200).await["enabled"],false);
                     assert_eq!(call(&app,"GET",&permission,&Value::Null,200).await["enabled"],false);
-                } else {
-                    assert_eq!(call(&app,"PUT",&permission,&json!({"enabled":true}),400).await["error"],"invalid_algorithm_id");
-                    assert_eq!(call(&app,"GET",&permission,&Value::Null,400).await["error"],"invalid_algorithm_id");
                 }
                 saved.push((path,result));
             }

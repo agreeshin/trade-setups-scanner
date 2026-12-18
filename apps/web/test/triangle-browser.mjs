@@ -4,7 +4,6 @@ import { chromium, expect } from "@playwright/test";
 import { createServer } from "vite";
 
 const api = process.argv[2];
-const adaptive = ["WARMUP", "PROMOTION", "PUBLICATION"].every(stage => process.env[`ADAPTIVE_DIRECTIONAL_${stage}`] === "1");
 const mode = process.argv[3] ?? "manual";
 assert.ok(["manual", "configure", "profiles", "replay"].includes(mode));
 assert.match(api, /^http:\/\/127\.0\.0\.1:\d+$/);
@@ -35,6 +34,10 @@ try {
     if (method === "GET") {
       if (path === "/v1/session") return json({ authenticated: true, expiresAt: Date.now() + 3600000 });
       if (path === "/v1/status") return json({ platform: "ready", marketData: "ready" });
+      // The replay fixture mounts only the settings, instruments and replay routers.
+      if (mode === "replay" && /^\/v1\/(adaptive-|continuous-studies|optimization-studies)/.test(path)) {
+        return route.fulfill({ status: 404, json: { error: "not_in_fixture" } });
+      }
     }
     const replay = mode === "replay" && method === "POST" && !url.search && active
       && ["/v1/replay-preflight", "/v1/replay-runs"].includes(path)
@@ -63,10 +66,13 @@ try {
       "/v1/adaptive-profiles", "/v1/optimization-studies/actual/continuous"].includes(path)
       || (mode === "profiles" && active?.profileId && path === `/v1/adaptive-profiles/${active.profileId}`)
       || /^\/v1\/optimization-studies(?:\/\d+(?:\/actual|\/presentation\.png)?)?$/.test(path)
-      || (adaptive && /^\/v1\/adaptive-live\/[^/]+\/permission$/.test(path))
+      || /^\/v1\/adaptive-live\/[^/]+\/permission$/.test(path)
       || sides.some(({ id }) => path === `/v1/optimization-drafts/${id}`));
     const replayRead = mode === "replay" && method === "GET" && /^\/v1\/(replay-runs|replay-batches)(\/\d+)?$/.test(path);
-    if (replay || replayRead || create || update || continuous || control || read) {
+    const settings = method === "PUT" && active && !url.search && (
+      (mode === "replay" && path === `/v1/algorithms/${active.id}`)
+      || (mode === "manual" && path === `/v1/adaptive-live/${active.id}/permission`));
+    if (replay || replayRead || create || update || continuous || control || read || settings) {
       const response = await route.fetch({ url: api + path + url.search, headers: { ...request.headers(), "x-api-key": "fixture" }, maxRedirects: 0 });
       if (!response.ok()) errors.push(`${method} ${path}: ${response.status()}`);
       if (replay && !response.ok()) console.error(path, (await response.text()).slice(0, 180));
@@ -77,9 +83,16 @@ try {
   });
 
   const catalog = page.waitForResponse(`${origin}/v1/algorithms?scope=manual`);
-  await page.goto(origin + (mode === "replay" ? "/runs" : "/algorithms"));
+  await page.goto(origin + "/algorithms");
   const { algorithms } = await (await catalog).json();
   assert.ok(!algorithms.some(({ id }) => id === "triangles"));
+  if (mode === "replay") {
+    for (const side of sides) {
+      active = side;
+      await saveFixed(page, origin, algorithms.find(({ id }) => id === side.id), side);
+    }
+    await page.goto(origin + "/runs");
+  }
   for (const side of sides) {
     active = side;
     if (mode === "replay") await runReplay(page, origin, side);
@@ -91,6 +104,46 @@ try {
   await page?.unrouteAll({ behavior: "wait" });
   await browser?.close();
   await web.close();
+}
+
+async function saveFixed(page, origin, algorithm, side) {
+  const { id, params, fields } = algorithm;
+  const name = algorithm.externalName ?? algorithm.name;
+  const tab = page.getByRole("tab", { name: "Live-сканирование с постоянными параметрами", exact: true });
+  const enabled = page.getByRole("checkbox", { name: "Включён для live-сканирования" });
+  const save = page.getByRole("button", { name: "Сохранить алгоритм", exact: true });
+  const open = async () => {
+    await page.getByRole("tab", { name, exact: true }).click();
+    await tab.click();
+    await expect(enabled).not.toBeChecked();
+  };
+  await open();
+  const { algorithmParameterDisplayLabel } = await web.ssrLoadModule("/src/lib/algorithm-parameters.ts");
+  const input = key => page.getByRole("spinbutton", { name: algorithmParameterDisplayLabel(fields.find(f => f.key === key)), exact: true });
+  const changed = { ...params, maxPoleCorrectionPct: id === "triangles_bullish" ? 41 : 42 };
+  const submit = async (values, live) => {
+    const [response] = await Promise.all([
+      page.waitForResponse(r => r.url() === `${origin}/v1/algorithms/${id}` && r.request().method() === "PUT"), save.click(),
+    ]);
+    assert.equal(response.status(), 200);
+    const card = await response.json();
+    assert.deepEqual([card.id, card.params, card.enabled], [id, values, live]);
+  };
+  await input("maxPoleCorrectionPct").fill(String(changed.maxPoleCorrectionPct));
+  await submit(changed, false);
+  await page.reload();
+  await open();
+  await expect(input("maxPoleCorrectionPct")).toHaveValue(String(changed.maxPoleCorrectionPct));
+  const preview = await page.evaluate(async body => (await fetch("/v1/replay-preflight", {
+    method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
+  })).json(), { algorithmId: id, fromUnix: side.fromUnix, toUnix: side.toUnix,
+    instruments: [{ exchange: "bybit", category: "linear", symbol: side.symbol }] });
+  assert.deepEqual(preview.request.params, changed);
+  await enabled.click();
+  await submit(changed, true);
+  await enabled.click();
+  await input("maxPoleCorrectionPct").fill(String(params.maxPoleCorrectionPct));
+  await submit(params, false);
 }
 
 async function runReplay(page, origin, { id, direction, symbol, fromUnix, toUnix }) {
@@ -139,7 +192,8 @@ async function runSide(page, origin, algorithm, side, posts, other) {
   const { id, direction, symbol, instrumentId, frames, initialThreshold, threshold } = side;
   assert.ok(algorithm, id);
   assert.deepEqual(algorithm.studyDirections, [direction]);
-  assert.deepEqual(algorithm.liveSupport, { fixed: false, adaptive });
+  assert.deepEqual(algorithm.liveSupport, { fixed: true, adaptive: true });
+  assert.equal(algorithm.enabled, false);
   assert.equal(algorithm.continuousSupported, true);
   assert.equal(algorithm.actualRefreshSupported, true);
   assert.equal(algorithm.manualOnly, false);
@@ -149,16 +203,17 @@ async function runSide(page, origin, algorithm, side, posts, other) {
   const dialog = page.getByRole("dialog");
   const input = (label) => dialog.getByLabel(label, { exact: true });
   const button = (name) => page.getByRole("button", { name, exact: true });
+  const flexible = page.getByRole("tab", { name: "Live-сканирование с гибкими параметрами", exact: true });
+  const constant = page.getByRole("tab", { name: "Live-сканирование с постоянными параметрами", exact: true });
   const select = async () => {
     await page.getByRole("tab", { name, exact: true }).click();
-    await expect(page.getByRole("tab", { name: /с гибкими параметрами/ })).toHaveAttribute("aria-selected", "true");
-    await expect(page.getByRole("tab", { name: /с постоянными параметрами/ })).toHaveCount(0);
+    await expect(flexible).toHaveAttribute("aria-selected", "true");
+    await expect(constant).toBeVisible();
+    await expect(page.getByRole("status").filter({ hasText: "Адаптивный live не разрешён." })).toBeVisible();
     await expect(button("Настроить непрерывное исследование")).toBeEnabled();
   };
   if (mode !== "manual") {
     await select();
-    await expect(page.getByRole("status").filter({ hasText: adaptive ? "Адаптивный live не разрешён." : "Адаптивный live недоступен." })).toBeVisible();
-    if (!adaptive) await expect(button("Сохранить разрешение адаптивного live")).toHaveCount(0);
     if (mode === "configure") {
       await button("Настроить непрерывное исследование").click();
       await expect(button("Сохранить параметры")).toBeEnabled();
@@ -207,7 +262,7 @@ async function runSide(page, origin, algorithm, side, posts, other) {
     const row = page.getByRole("table", { name: `Адаптивные профили · ${name}`, exact: true })
       .getByRole("row").filter({ hasText: `Исследование #${studyId} принято` });
     await expect(row.getByRole("cell").first()).toHaveText(String(threshold));
-    if (!adaptive) await expect(row.getByRole("button", { name: /^(Запустить|Остановить) адаптивный профиль/ })).toHaveCount(0);
+    await expect(row.getByRole("button", { name: /^(Запустить|Остановить) адаптивный профиль/ })).toBeVisible();
     await row.getByRole("button", { name: /Нет действующего поколения/ }).click();
     await expect(page.getByRole("tooltip")).toContainText("Адаптивные сигналы этого профиля не формируются.");
     await page.keyboard.press("Escape");
@@ -320,6 +375,19 @@ async function runSide(page, origin, algorithm, side, posts, other) {
     return;
   }
   const instrument = dialog.getByRole("checkbox", { name: new RegExp(`^${symbol} `) });
+  await select();
+  const permission = page.getByRole("switch", { name: "Разрешить адаптивное live-сканирование" });
+  await expect(permission).not.toBeChecked();
+  for (const enabled of [true, false]) {
+    await permission.click();
+    const [response] = await Promise.all([
+      page.waitForResponse(r => r.url() === `${origin}/v1/adaptive-live/${id}/permission` && r.request().method() === "PUT"),
+      button("Сохранить разрешение адаптивного live").click(),
+    ]);
+    assert.deepEqual(await response.json(), { algorithmId: id, enabled });
+    await expect(permission).toBeEnabled();
+    await expect(permission).toBeChecked({ checked: enabled });
+  }
   const open = async () => {
     await select();
     const instruments = page.waitForResponse(`${origin}/v1/instruments`);

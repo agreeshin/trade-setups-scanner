@@ -1029,7 +1029,6 @@ pub(super) async fn run(
     fixed_reserve: super::FixedReserve,
 ) {
     run_with(pool, client, stopped, notify, fixed_reserve,
-        setups_domain::parameter_metadata::directional_fixed_enabled(),
         || chrono::Utc::now().timestamp_millis(), |item, pass| {
             for (side, lane) in [("long", pass.long), ("short", pass.short)] {
                 if let Err(error) = lane { report_directional_error(side, Some(item.id), &error); }
@@ -1039,12 +1038,11 @@ pub(super) async fn run(
 
 async fn run_with(
     pool: PgPool, client: MarketDataClient, stopped: Arc<AtomicBool>, notify: Arc<Notify>,
-    fixed_reserve: super::FixedReserve, enabled: bool, mut now_ms: impl FnMut() -> i64,
+    fixed_reserve: super::FixedReserve, mut now_ms: impl FnMut() -> i64,
     mut report: impl FnMut(&CatalogInstrument, triangles::Pass),
 ) {
     let client = Arc::new(client);
     let fixed = run_fixed(&pool, &client, &stopped, &notify);
-    if !enabled { return fixed.await; }
     let directional = async {
         let mut startup = triangles::Startup::new(&pool, &client, fixed_reserve);
         while let Err(error) = startup.run(triangles::RunAdmission::CurrentCutoff,

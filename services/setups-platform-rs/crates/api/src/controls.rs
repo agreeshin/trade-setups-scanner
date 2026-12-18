@@ -386,41 +386,21 @@ fn directional_identity(id: &str) -> Option<AlgorithmIdentity> {
     DIRECTIONAL_ALGORITHMS.into_iter().find(|identity| identity.algorithm_id == id)
 }
 
-fn fixed_directional_identity(id: &str) -> Option<AlgorithmIdentity> {
-    parameter_metadata::directional_fixed_enabled()
-        .then(|| directional_identity(id))
-        .flatten()
-}
-
-fn catalog_directional_identity(id: &str) -> Option<AlgorithmIdentity> {
-    (parameter_metadata::directional_fixed_enabled()
-        || parameter_metadata::directional_adaptive_enabled())
-        .then(|| directional_identity(id))
-        .flatten()
-}
-
 async fn get_algorithm(pool: &PgPool, id: &str) -> Result<Option<Value>, DbError> {
     if algorithm_registration(id).is_some() {
         let stored = settings_get(pool, &format!("algorithm:{id}")).await?;
         return Ok(Some(algorithm_dto(id, stored)));
     }
-    let Some(identity) = catalog_directional_identity(id) else {
+    let Some(identity) = directional_identity(id) else {
         return Ok(None);
     };
-    let stored = if parameter_metadata::directional_fixed_enabled() {
-        settings_get(pool, &format!("algorithm:{id}")).await?
-    } else {
-        None
-    };
+    let stored = settings_get(pool, &format!("algorithm:{id}")).await?;
     Ok(directional_card(identity, stored))
 }
 
-fn catalog_live_support_with(id: &str, directional_fixed: bool, directional_adaptive: bool) -> Value {
-    if directional_identity(id).is_some() {
-        return json!({
-            "fixed": directional_fixed,
-            "adaptive": directional_adaptive,
-        });
+fn catalog_live_support(id: &str) -> Value {
+    if parameter_metadata::algorithm_direction(id).is_some() {
+        return json!({"fixed":true,"adaptive":true});
     }
     let registration = parameter_metadata::algorithm_registration(id);
     // Executor support is independent of settings and permission to start live.
@@ -430,21 +410,12 @@ fn catalog_live_support_with(id: &str, directional_fixed: bool, directional_adap
     })
 }
 
-fn catalog_live_support(id: &str) -> Value {
-    catalog_live_support_with(id, parameter_metadata::directional_fixed_enabled(),
-        parameter_metadata::directional_adaptive_enabled())
-}
-
 #[derive(serde::Deserialize)]
 struct CatalogQuery {
     scope: Option<String>,
 }
 
-fn directional_cards_visible(manual_scope: bool, fixed: bool, adaptive: bool) -> bool {
-    manual_scope || fixed || adaptive
-}
-
-fn directional_card_with(identity: AlgorithmIdentity, stored: Option<Value>, fixed: bool, adaptive: bool) -> Option<Value> {
+fn directional_card(identity: AlgorithmIdentity, stored: Option<Value>) -> Option<Value> {
     let id = identity.algorithm_id;
     let schema = parameter_metadata::algorithm_description(id, identity.version)?;
     let (name, direction) = schema.directional_metadata()?;
@@ -457,8 +428,7 @@ fn directional_card_with(identity: AlgorithmIdentity, stored: Option<Value>, fix
         .and_then(|value| value.get("externalName"))
         .and_then(Value::as_str)
         .unwrap_or(name);
-    let enabled = fixed
-        && stored.as_ref().and_then(|value| value.get("enabled")) == Some(&Value::Bool(true));
+    let enabled = stored.as_ref().and_then(|value| value.get("enabled")) == Some(&Value::Bool(true));
     Some(json!({
         "id": id, "version": identity.version, "name": name,
         "description": "Поиск треугольников и вымпелов при распознавании, пробое или ретесте.",
@@ -466,13 +436,12 @@ fn directional_card_with(identity: AlgorithmIdentity, stored: Option<Value>, fix
         "draftSupported": true, "manualSupported": true, "manualOnly": false,
         "continuousSupported": crate::continuous::research_control_algorithm(id),
         "actualRefreshSupported": parameter_metadata::automatic_actual_supported(id),
-        "enabled": enabled, "liveSupport": catalog_live_support_with(id, fixed, adaptive), "externalName": external_name,
+        "enabled": enabled, "liveSupport": catalog_live_support(id), "externalName": external_name,
     }))
 }
 
-fn directional_card(identity: AlgorithmIdentity, stored: Option<Value>) -> Option<Value> {
-    directional_card_with(identity, stored, parameter_metadata::directional_fixed_enabled(),
-        parameter_metadata::directional_adaptive_enabled())
+fn catalog_ids() -> impl Iterator<Item = &'static str> {
+    algorithm_ids().chain(DIRECTIONAL_ALGORITHMS.map(|identity| identity.algorithm_id))
 }
 
 async fn list_algorithms(
@@ -490,33 +459,14 @@ async fn list_algorithms(
         return error_response(StatusCode::BAD_REQUEST, "invalid_query");
     }
     let mut algorithms: Vec<Value> = Vec::new();
-    for id in algorithm_ids() {
+    for id in catalog_ids() {
         match get_algorithm(&state.pool, id).await {
             Ok(Some(mut algorithm)) => {
                 algorithm["liveSupport"] = catalog_live_support(id);
                 algorithms.push(algorithm);
             }
-            Ok(None) => {}
+            Ok(None) => return internal_error(),
             Err(_) => return internal_error(),
-        }
-    }
-    if directional_cards_visible(query.scope.is_some(), parameter_metadata::directional_fixed_enabled(),
-        parameter_metadata::directional_adaptive_enabled()) {
-        for identity in DIRECTIONAL_ALGORITHMS {
-            let stored = if parameter_metadata::directional_fixed_enabled() {
-                match settings_get(&state.pool, &format!("algorithm:{}", identity.algorithm_id))
-                    .await
-                {
-                    Ok(stored) => stored,
-                    Err(_) => return internal_error(),
-                }
-            } else {
-                None
-            };
-            let Some(card) = directional_card(identity, stored) else {
-                return internal_error();
-            };
-            algorithms.push(card);
         }
     }
     Json(json!({ "algorithms": algorithms })).into_response()
@@ -527,7 +477,7 @@ async fn export_config(State(state): State<Arc<ControlsState>>, headers: HeaderM
         return response;
     }
     let mut algorithms_entries: Vec<Value> = Vec::new();
-    for id in algorithm_ids() {
+    for id in catalog_ids() {
         match get_algorithm(&state.pool, id).await {
             Ok(Some(value)) => algorithms_entries.push(json!({
                 "id": value["id"],
@@ -588,7 +538,7 @@ async fn update_algorithm(
     if let Err(response) = guard(&state, &headers, true) {
         return response;
     }
-    if algorithm_registration(&id).is_none() && fixed_directional_identity(&id).is_none() {
+    if algorithm_registration(&id).is_none() && directional_identity(&id).is_none() {
         return error_response(StatusCode::NOT_FOUND, "unknown_algorithm");
     }
     let parsed: AlgorithmUpdateBody = match serde_json::from_str(&body) {
@@ -599,20 +549,25 @@ async fn update_algorithm(
         Ok(value) => value,
         Err(error) => return error_response(StatusCode::BAD_REQUEST, error),
     };
-    // Merge only submitted fields atomically: renaming must not race a settings save.
+    // A first toggle needs executable defaults, but never overwrite an existing parameter set.
+    let defaults = directional_identity(&id)
+        .and_then(|identity| parameter_metadata::algorithm_description(&id, identity.version))
+        .map(|schema| json!({"params":schema.defaults()}))
+        .unwrap_or_else(|| json!({}));
     let stored = sqlx::query_scalar::<_, Value>(
-        "insert into settings (key, value, updated_at) values ($1, $2, now()) \
-         on conflict (key) do update set value = settings.value || excluded.value, \
+        "insert into settings (key, value, updated_at) values ($1, $3::jsonb || $2::jsonb, now()) \
+         on conflict (key) do update set value = $3::jsonb || settings.value || $2::jsonb, \
          updated_at = now() returning value",
     )
     .bind(format!("algorithm:{id}"))
     .bind(value)
+    .bind(defaults)
     .fetch_one(&state.pool)
     .await;
     match stored {
         Ok(value) => match algorithm_registration(&id) {
             Some(_) => Json(algorithm_dto(&id, Some(value))).into_response(),
-            None => match fixed_directional_identity(&id)
+            None => match directional_identity(&id)
                 .and_then(|identity| directional_card(identity, Some(value)))
             {
                 Some(dto) => Json(dto).into_response(),
@@ -637,7 +592,7 @@ fn algorithm_update_value(id: &str, body: AlgorithmUpdateBody) -> Result<Value, 
     }
     let mut value = serde_json::Map::new();
     if let Some(raw) = body.params {
-        let params = if let Some(identity) = fixed_directional_identity(id) {
+        let params = if let Some(identity) = directional_identity(id) {
             if !raw.is_object() {
                 return Err("invalid_body");
             }
@@ -686,8 +641,7 @@ fn algorithm_update_value(id: &str, body: AlgorithmUpdateBody) -> Result<Value, 
 
 #[cfg(feature = "directional-analytics-test-support")]
 pub(crate) async fn save_directional_fixed_settings(pool: &PgPool, id: &str, params: Value) {
-    let identity = fixed_directional_identity(id)
-        .expect("directional fixed live test support requires FIXED_DIRECTIONAL_LIVE=1 and a directional id");
+    let identity = directional_identity(id).expect("directional id");
     let expected =
         parameter_metadata::algorithm_description(identity.algorithm_id, identity.version)
             .expect("directional description")
@@ -718,14 +672,13 @@ pub(crate) async fn save_directional_fixed_settings(pool: &PgPool, id: &str, par
         .await
         .expect("directional update response");
     let updated: Value = serde_json::from_slice(&body).expect("directional update json");
-    let adaptive = parameter_metadata::directional_adaptive_enabled();
     assert_eq!(updated["id"], id);
     assert_eq!(updated["params"], expected);
     assert_eq!(updated["enabled"], true);
     assert_eq!(updated["manualOnly"], false);
     assert_eq!(
         updated["liveSupport"],
-        json!({"fixed":true,"adaptive":adaptive})
+        json!({"fixed":true,"adaptive":true})
     );
 
     for scope in [None, Some("manual".to_owned())] {
@@ -761,7 +714,7 @@ pub(crate) async fn save_directional_fixed_settings(pool: &PgPool, id: &str, par
         assert_eq!(readback["manualOnly"], false);
         assert_eq!(
             readback["liveSupport"],
-            json!({"fixed":true,"adaptive":adaptive})
+            json!({"fixed":true,"adaptive":true})
         );
     }
 }
@@ -1825,7 +1778,7 @@ mod tests {
                 assert!(schema.directional_metadata().is_none());
                 algorithm_dto(id, None)
             } else {
-                let card = directional_card_with(identity, None, false, false).unwrap();
+                let card = directional_card(identity, None).unwrap();
                 assert_eq!(card["params"], defaults);
                 assert_eq!(card["fields"], fields);
                 assert_eq!(parameter_metadata::algorithm_direction(id), Some(directions[0]));
@@ -1841,12 +1794,12 @@ mod tests {
     }
 
     #[test]
-    fn directional_cards_support_research_without_live() {
+    fn directional_cards_support_both_modes_without_starting_live() {
         for (id, name, direction) in [
             ("triangles_bullish", "Бычьи треугольники", "long"),
             ("triangles_bearish", "Медвежьи треугольники", "short"),
         ] {
-            let card = directional_card_with(directional_identity(id).unwrap(), None, false, false).unwrap();
+            let card = directional_card(directional_identity(id).unwrap(), None).unwrap();
             assert_eq!(card["id"], id);
             assert_eq!(card["name"], name);
             assert_eq!(card["externalName"], name);
@@ -1857,7 +1810,7 @@ mod tests {
             assert_eq!(card["manualSupported"], true);
             assert_eq!(card["draftSupported"], true);
             assert_eq!(card["enabled"], false);
-            assert_eq!(card["liveSupport"], json!({"fixed":false,"adaptive":false}));
+            assert_eq!(card["liveSupport"], json!({"fixed":true,"adaptive":true}));
             assert!(!algorithm_ids().any(|entry| entry == id));
             assert!(algorithm_registration(id).is_none());
             assert_eq!(manual_algorithm_version(id), Some("1"));
@@ -1869,30 +1822,13 @@ mod tests {
     }
 
     #[test]
-    fn directional_cards_expose_only_the_fully_enabled_adaptive_path() {
-        assert!(!directional_cards_visible(false,false,false));
-        assert!(directional_cards_visible(true,false,false));
-        assert!(directional_cards_visible(false,true,false));
-        assert!(directional_cards_visible(false,false,true));
+    fn directional_cards_require_explicit_boolean_permission() {
         for identity in DIRECTIONAL_ALGORITHMS {
-            let card = directional_card_with(identity, None, false, true).unwrap();
-            assert_eq!(card["manualOnly"], false);
-            assert_eq!(card["manualSupported"], true);
-            assert_eq!(card["actualRefreshSupported"], true);
-            assert_eq!(card["liveSupport"], json!({"fixed":false,"adaptive":true}));
-            assert_eq!(card["enabled"], false);
-        }
-        let fixed = directional_card_with(DIRECTIONAL_ALGORITHMS[0], Some(json!({"enabled":true})), true, true).unwrap();
-        assert_eq!(fixed["manualOnly"], false);
-        assert_eq!(fixed["liveSupport"], json!({"fixed":true,"adaptive":true}));
-        assert_eq!(fixed["enabled"], true);
-        for id in ["triangles_bullish", "triangles_bearish"] {
-            assert_eq!(catalog_live_support_with(id, false, true), json!({"fixed":false,"adaptive":true}));
-            assert!(algorithm_registration(id).is_none());
-            assert!(manual_executor(id).is_none());
-            assert!(replay_adapter(id).is_none());
-            assert!(continuous_adapter(id).is_none());
-            assert!(actual_refresh_supported(id).is_none());
+            for value in [json!({}),json!({"enabled":"true"}),json!({"enabled":false}),json!({"enabled":true})] {
+                let card = directional_card(identity, Some(value.clone())).unwrap();
+                assert_eq!(card["enabled"], value["enabled"] == true);
+                assert_eq!(card["liveSupport"], json!({"fixed":true,"adaptive":true}));
+            }
         }
     }
 

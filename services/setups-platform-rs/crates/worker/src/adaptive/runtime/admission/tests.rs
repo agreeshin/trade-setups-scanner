@@ -1328,8 +1328,6 @@ async fn directional_partial_scope_pg() {
             assert_eq!(continuous::profiles::accept_handoffs(&pool,owner).await.unwrap(),1);
         }
         runtime.state.limits.warmup_pages_per_turn=1;
-        runtime.directional_warmup=true;
-        runtime.directional_promotion=true;
         let stopped=AtomicBool::new(false);
         let profiles=async ||continuous::active_adaptive_slots(&pool,owner).await.unwrap();
         for _ in 0..24 {
@@ -1492,9 +1490,13 @@ async fn directional_rotor(case: RotorCase) {
             assert_eq!(p.params,p.result["best"]["params"]);
             assert!(p.live_initialization.is_none());
         }
-        // Expected paid grants, including wraparound. Only refresh_warmup chooses the slot.
-        for (i,next) in [(1,2),(3,4),(4,0),(1,2)] {
+        for i in [0,2] {
+            assert!(matches!(continuous::profiles::set_permission(&pool,owner,order[i].algorithm_id,false).await.unwrap(),continuous::profiles::PermissionOutcome::Saved));
+        }
+        // Only three eligible profiles remain in the shared rotor.
+        for (i,next) in [(1,1),(3,2),(4,0),(1,1),(3,2)] {
             let pending = live::pending_adaptive_slots(&pool,owner).await.unwrap();
+            assert_eq!(pending.len(),2);
             runtime.refresh_warmup(&pool,&pool,pending,None,&[],&[],&[],base+3600,&AtomicBool::new(false)).await.unwrap();
             let warmup = runtime.warmup.as_ref().unwrap();
             assert_eq!(runtime.next_pending,next);
@@ -1509,8 +1511,10 @@ async fn directional_rotor(case: RotorCase) {
             }
             assert!(runtime.shutdown_warmup(&pool).await.unwrap());
         }
-        // Continue from the ordinary rotor's cursor, now explicitly accepting directional grants.
-        runtime.directional_warmup=true;
+        for i in [0,2] {
+            assert!(matches!(continuous::profiles::set_permission(&pool,owner,order[i].algorithm_id,true).await.unwrap(),continuous::profiles::PermissionOutcome::Saved));
+        }
+        // Continue from the same rotor cursor in the expanded eligible set.
         let mut previous = BTreeMap::new();
         for target in [base+3600,base+7200] {
         for (i,next) in [(2,3),(3,4),(4,0),(0,1),(1,2)] {
@@ -1631,7 +1635,6 @@ async fn mixed_pages(runtime: &mut AdaptiveLiveRuntime, pool: &PgPool, generatio
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let market = MarketDataClient::new(format!("http://{}", listener.local_addr().unwrap()), "fixture");
     runtime.state.limits.warmup_pages_per_turn = 1;
-    runtime.directional_warmup = true;
     let run = async {
         assert_eq!(generations.len(), 5);
         // Round one exercises cancellation. In round two both triangles exhaust their own prefix.
@@ -1681,10 +1684,13 @@ async fn mixed_pages(runtime: &mut AdaptiveLiveRuntime, pool: &PgPool, generatio
                         .bind(generation).fetch_one(pool).await.unwrap();
                     assert!(cursor > previous);
                     assert_eq!(cursor, target);
-                    eprintln!("mixed ready generation={generation} cursor={cursor} natural release");
-                } else {
-                    assert!(runtime.shutdown_warmup(pool).await.unwrap());
+                    // The single-page budget ends before promotion. The same
+                    // supervised lease must remain valid until interrupted.
+                    let lease=&runtime.warmup.as_ref().unwrap().lease;
+                    assert_eq!(lease.generation_id,generation);
+                    permit.confirmed_lease(lease).unwrap();
                 }
+                assert!(runtime.shutdown_warmup(pool).await.unwrap());
                 assert!(runtime.warmup.is_none() && permit.check().is_err());
                 assert_eq!((runtime.retained_history_epochs(),runtime.retained_profile_bytes()), (0,0));
                 let released = snapshot(pool, generation).await;
@@ -1761,9 +1767,13 @@ async fn worker_warmup(runtime:&mut AdaptiveLiveRuntime,pool:&PgPool,generations
     let market=MarketDataClient::new(format!("http://{}",listener.local_addr().unwrap()),"fixture");
     let stopped=AtomicBool::new(false);
     runtime.state.limits.warmup_pages_per_turn=1;
-    runtime.directional_warmup=true;
     let run=async {
         assert_eq!(generations.len(),2);
+        let permission=async |enabled:bool| {
+            for identity in setups_domain::parameter_metadata::DIRECTIONAL_ALGORITHMS {
+                assert!(matches!(continuous::profiles::set_permission(pool,continuous::ADMIN_OWNER,identity.algorithm_id,enabled).await.unwrap(),continuous::profiles::PermissionOutcome::Saved));
+            }
+        };
         for (index,&generation) in generations.iter().enumerate() {
             runtime.tick_at(pool,&market,&stopped,base).await.unwrap();
             let owner=runtime.warmup.as_ref().unwrap();
@@ -1784,6 +1794,8 @@ async fn worker_warmup(runtime:&mut AdaptiveLiveRuntime,pool:&PgPool,generations
             for i in 0..1004 {assert!(reference.step(start+i*60,Some(minute)).unwrap().is_empty());}
             let expected=live::triangle_body(reference.encode_checkpoint(&head.source).unwrap(),Some(12),generation,None);
             runtime.tick_at(pool,&market,&stopped,base+60).await.unwrap();
+            // Interrupt after the last page, before the next turn can promote.
+            assert!(runtime.shutdown_warmup(pool).await.unwrap());
             assert!(runtime.warmup.is_none() && permit.check().is_err());
             let row=sqlx::query_as::<_,(i64,Vec<u8>)>("select c.cursor_at,c.body from triangle_pending_checkpoints c
                 join continuous_slots s on s.pending_generation_id=c.generation_id where c.instrument_id=42 and c.generation_id=$1
@@ -1794,13 +1806,13 @@ async fn worker_warmup(runtime:&mut AdaptiveLiveRuntime,pool:&PgPool,generations
             assert!(released["owner"].is_null() && released["generation"].is_null());
             assert_eq!(released["attempt"],0);
         }
+        permission(false).await;
         let before=snapshot(pool,generations[0]).await;
         *runtime=AdaptiveLiveRuntime::new(AdaptiveRuntimeLimits::default());
-        runtime.directional_warmup=true;
         runtime.tick_at(pool,&market,&stopped,base+120).await.unwrap();
         assert!(runtime.warmup.is_none());
         assert_eq!(snapshot(pool,generations[0]).await,before);
-        runtime.directional_promotion=true;
+        permission(true).await;
         let profiles=async || continuous::active_adaptive_slots(pool,continuous::ADMIN_OWNER).await.unwrap();
         for count in 1..=2 {
             runtime.tick_at(pool,&market,&stopped,base+120).await.unwrap();
@@ -1822,10 +1834,11 @@ async fn worker_warmup(runtime:&mut AdaptiveLiveRuntime,pool:&PgPool,generations
             assert_eq!(old.winner,directional_winner());
         }
         *runtime=AdaptiveLiveRuntime::new(AdaptiveRuntimeLimits::default());
+        permission(false).await;
         runtime.tick_at(pool,&market,&stopped,base+180).await.unwrap();
         assert_eq!(runtime.retained_history_epochs(),0);
-        runtime.directional_warmup=true;
-        runtime.directional_promotion=true;
+        assert!(profiles().await.is_empty());
+        permission(true).await;
         let mut winner=directional_winner();
         winner["timeframes"]=json!(["1m"]);
         for (i,p) in initial.iter().enumerate() {
@@ -1874,12 +1887,13 @@ async fn worker_warmup(runtime:&mut AdaptiveLiveRuntime,pool:&PgPool,generations
         let instrument=market.instruments().await.unwrap().remove(0);
         let signal=crate::live::VerifiedHistory::prepare_active_page::<true>(&market,&instrument,&before,base+1080).await.unwrap_err();
         assert!(signal.to_string().contains("requires atomic publication"),"{signal}");
+        permission(false).await;
         runtime.directional_cursor=0;
         runtime.tick_at(pool,&market,&stopped,base+1080).await.unwrap();
+        permission(true).await;
         assert_eq!(position(&long).await,before);
         assert_eq!(sqlx::query_as::<_,(i64,i64)>("select (select count(*) from live_setups),(select count(*) from adaptive_notification_outbox)")
             .fetch_one(pool).await.unwrap(),(0,0));
-        runtime.directional_publication=true;
         let active=profiles().await;
         let start_reads=*observed.borrow();
         for target in [base+1080,base+2040] {
@@ -1912,9 +1926,6 @@ async fn worker_warmup(runtime:&mut AdaptiveLiveRuntime,pool:&PgPool,generations
         for restart in [false,true] {
             if restart {
                 *runtime=AdaptiveLiveRuntime::new(AdaptiveRuntimeLimits::default());
-                runtime.directional_warmup=true;
-                runtime.directional_promotion=true;
-                runtime.directional_publication=true;
             }
             for _ in 0..2 {runtime.tick_at(pool,&market,&stopped,base+2040).await.unwrap();}
             assert_eq!(setups().await,published);
