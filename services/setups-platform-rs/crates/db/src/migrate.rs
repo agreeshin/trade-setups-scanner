@@ -420,7 +420,7 @@ mod tests {
             .fetch_all(&pool).await.unwrap();
         assert_eq!(&after[..history.len()], &history);
         assert_eq!(after[history.len()].0, REPLAY_QUEUE_INDEXES);
-        assert_eq!(after.last().unwrap().0, ADAPTIVE_NOTIFICATION_TTL);
+        assert_eq!(after.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(), MIGRATIONS);
         assert_eq!(snapshot().await, before);
         pool.close().await;
         sqlx::query(&format!("drop database {name} with (force)"))
