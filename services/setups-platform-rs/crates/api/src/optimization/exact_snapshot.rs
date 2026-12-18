@@ -569,7 +569,8 @@ pub(crate) async fn acquire_scope(
     spec: &setups_optimizer::StudyRequest, cutoff: i64, url: &str, key: &str,
     limit: usize, cancel: &CancellationToken,
 ) -> Result<(Vec<ExactSnapshot>, InstrumentsResponse), JobError> {
-    acquire_instruments(&spec.instruments, cutoff, url, key, limit, cancel, 0).await
+    let (snapshots, catalog, _) = acquire_catalog(&spec.instruments, cutoff, url, key, limit, cancel, 0, true).await?;
+    Ok((snapshots, catalog))
 }
 
 /// Admission reads identity and prefix bounds only. The worker captures a fresh guarded snapshot.
@@ -627,6 +628,13 @@ pub(crate) async fn acquire_accounted(
     instruments: &[setups_optimizer::StudyInstrument], cutoff: i64, url: &str, key: &str,
     limit: usize, cancel: &CancellationToken, reserved_start: i64,
 ) -> Result<(Vec<ExactSnapshot>, InstrumentsResponse, usize), JobError> {
+    acquire_catalog(instruments, cutoff, url, key, limit, cancel, reserved_start, false).await
+}
+
+async fn acquire_catalog(
+    instruments: &[setups_optimizer::StudyInstrument], cutoff: i64, url: &str, key: &str,
+    limit: usize, cancel: &CancellationToken, reserved_start: i64, manual: bool,
+) -> Result<(Vec<ExactSnapshot>, InstrumentsResponse, usize), JobError> {
     let reader = Reader {
         client: reqwest::Client::new(), url: url.trim_end_matches('/'), key,
         budget: SnapshotBudget { limit, setting: "max_snapshot_bytes" }, cancel,
@@ -635,7 +643,7 @@ pub(crate) async fn acquire_accounted(
     let mut snapshots=Vec::with_capacity(instruments.len());
     retained+=snapshots.capacity()*size_of::<ExactSnapshot>();
     for row in &catalog.instruments {
-        let snapshot=acquire_reserved(row.id,cutoff,url,key,limit.saturating_sub(retained),cancel,reserved_start).await?;
+        let snapshot=acquire_reserved(row.id,cutoff,url,key,limit.saturating_sub(retained),cancel,reserved_start,manual).await?;
         retained+=snapshot.retained_bytes()-size_of::<ExactSnapshot>();
         snapshots.push(snapshot);
     }
@@ -687,12 +695,12 @@ pub(crate) async fn acquire(
     max_snapshot_bytes: usize,
     cancel: &CancellationToken,
 ) -> Result<ExactSnapshot, JobError> {
-    acquire_reserved(instrument_id, cutoff, url, key, max_snapshot_bytes, cancel, 0).await
+    acquire_reserved(instrument_id, cutoff, url, key, max_snapshot_bytes, cancel, 0, false).await
 }
 
 async fn acquire_reserved(
     instrument_id: i64, cutoff: i64, url: &str, key: &str, max_snapshot_bytes: usize,
-    cancel: &CancellationToken, reserved_start: i64,
+    cancel: &CancellationToken, reserved_start: i64, manual: bool,
 ) -> Result<ExactSnapshot, JobError> {
     if !(1..=i64::from(i32::MAX)).contains(&instrument_id) || cutoff <= 0 || cutoff % 60 != 0 {
         return Err(JobError::new(
@@ -716,7 +724,7 @@ async fn acquire_reserved(
     if origin < reserved_start {
         return Err(JobError::new("replay_reservation_exceeded", "Earlier history requires fresh admission"));
     }
-    if origin >= cutoff {
+    if origin >= cutoff && !manual {
         return Err(JobError::new(
             "canonical_origin_unavailable",
             "No real minute before cutoff",
@@ -725,14 +733,15 @@ async fn acquire_reserved(
     let mut snapshot = ExactSnapshot {
         captured_at: chrono::Utc::now().to_rfc3339(),
         instrument_id,
-        canonical_start: origin,
+        // A manual empty prefix still needs the closing guard below. Never freeze a future origin.
+        canonical_start: origin.min(cutoff),
         cutoff,
         token: capture,
         rows: Vec::new(),
     };
     let mut cursor = None;
     let mut from = origin;
-    loop {
+    while origin < cutoff {
         let retained = snapshot.retained_bytes() + CONTROL_BYTES;
         let (page, bytes) = reader
             .page(instrument_id, origin, cutoff, cursor, retained)
@@ -741,6 +750,7 @@ async fn acquire_reserved(
             return Err(invalid());
         }
         let Some(last) = page.candles.last().map(|c| c.open_time_unix) else {
+            if manual { return Err(invalid()); }
             break;
         };
         if last < from
@@ -2483,6 +2493,121 @@ mod evaluation_tests {
         second.symbol = "DEF".into();
         spec.instruments.push(second);
         ([bull, bear], spec)
+    }
+
+    #[tokio::test]
+    async fn triangle_manual_empty_requires_two_guards() {
+        use axum::{Json, Router, extract::Query, routing::{get, post}};
+        use serde_json::Value;
+        use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+        let (_, mut spec) = mixed_market();
+        spec.algorithm_id = "triangles_bullish".into();
+        for case in ["at", "future", "changed", "invalid", "unknown", "null", "unaligned", "truncated"] {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let seen = calls.clone();
+            let app = Router::new()
+                .route("/v1/instruments", get(|| async { Json(catalog()) }))
+                .route("/v1/candles/tail-batch", post(move |Json(body): Json<Value>| {
+                    let seen = seen.clone();
+                    async move {
+                        let guard = &body["readGuards"][0];
+                        let late = guard["instrumentId"] == 43;
+                        let second = !guard["previous"].is_null();
+                        if late { seen.fetch_add(1, Ordering::SeqCst); }
+                        let origin = if !late { json!(0) } else { match case {
+                            "at" => json!(960), "null" => Value::Null, "unaligned" => json!(961),
+                            "changed" if second => json!(900), _ => json!(1200),
+                        }};
+                        let status = if late && second && matches!(case, "invalid" | "unknown") { case } else { "valid" };
+                        Json(json!({"checkedAt":"now","instruments":[{"instrumentId":guard["instrumentId"],
+                            "status":"known","earliestStoredOpenTimeUnix":origin,"readGuard":{"status":status,
+                            "token":{"epoch":"fixture","revision":if second {"2"} else {"1"}}}}]}))
+                    }
+                }))
+                .route("/v1/candles", get(move |Query(q): Query<std::collections::HashMap<String,i64>>| async move {
+                    assert_eq!(q["instrumentId"], 42);
+                    if q.contains_key("afterUnix") { return Json(json!({"candles":[],"nextCursorUnix":null})); }
+                    Json(json!({"candles":[{"instrumentId":42,"openTimeUnix":0,"open":"1","close":"1",
+                        "high":"1","low":"1","volume":"1","quoteTurnover":"1"}],
+                        "nextCursorUnix":(case=="truncated").then_some(0)}))
+                }));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let stop = CancellationToken::new();
+            let result = acquire_scope(&spec, 960, &url, "fixture", 8<<20, &stop).await;
+            if matches!(case, "at" | "future") {
+                let (data, _) = result.unwrap();
+                assert_eq!(calls.load(Ordering::SeqCst), 2);
+                assert_eq!((data.len(), data[0].rows.len(), data[1].instrument_id), (2,1,43));
+                assert_eq!((data[1].canonical_start, data[1].rows.len(), data[1].token.revision.as_str()), (960,0,"2"));
+                assert!(acquire(43,960,&url,"fixture",8<<20,&stop).await.is_err());
+            } else { assert!(result.is_err(), "{case}"); }
+            server.abort();
+            assert!(acquire_scope(&spec,960,&url,"fixture",8<<20,&stop).await.is_err());
+        }
+    }
+
+    #[test]
+    fn triangle_manual_empty_codec_preserves_nonempty_v2() {
+        let (mut data, spec) = mixed_market();
+        let request = setups_optimizer::triangle_input_codec::request_hash(&spec).unwrap();
+        let limits = setups_optimizer::FrozenInputCodecLimits {
+            max_encoded_bytes: 65536, max_decoded_bytes: 131072, max_records: 64, max_record_bytes: 1024,
+        };
+        let mut strict = Vec::new();
+        let digest = ExactSnapshot::write_bound(&data,&catalog(),&spec,request,&mut strict,&limits).unwrap();
+        let write = |rows: &[ExactSnapshot], out: &mut Vec<u8>| ExactSnapshot::write_frozen(rows,&catalog(),&spec,out,&limits);
+        let mut manual = Vec::new();
+        assert_eq!(write(&data,&mut manual).unwrap(),digest);
+        assert_eq!(strict,manual);
+        ExactSnapshot::read_frozen(&mut strict.as_slice(),&spec,&digest,&limits).unwrap();
+        data[1].canonical_start = 960;
+        assert!(write(&data,&mut Vec::new()).is_err());
+        data[1].rows.clear();
+        let mut empty = Vec::new();
+        let digest = write(&data,&mut empty).unwrap();
+        assert!(ExactSnapshot::read_bound(&mut empty.as_slice(),&spec,request,&digest,&limits).is_err());
+        assert!(ExactSnapshot::write_bound(&data,&catalog(),&spec,request,&mut Vec::new(),&limits).is_err());
+        for start in [0,900,1020] {
+            data[1].canonical_start = start;
+            assert!(write(&data,&mut Vec::new()).is_err());
+        }
+    }
+
+    #[test]
+    #[ignore = "requires disposable resistance-manifest Unix-socket TEST_DATABASE_URL"]
+    fn triangle_manual_empty_pg_mixed() {
+        use crate::optimization::manual_frozen::triangles as storage;
+        use setups_analytics::TradeDirection::{Long, Short};
+        use setups_db::optimization::manual as db;
+        for (empty, id, direction) in [(1,"triangles_bullish",Long),(0,"triangles_bearish",Short)] {
+            tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(isolated_pg::isolated(move |pool| async move {
+                let (mut data, mut spec) = mixed_market();
+                spec.algorithm_id = id.into();
+                spec.direction = direction;
+                spec.max_trials = 1;
+                data[empty].canonical_start = 960;
+                data[empty].rows.clear();
+                let limits = db::Limits::default();
+                db::create(&pool,"admin",id,&json!(spec),&json!({}),None,&limits).await.unwrap();
+                let job = db::claim(&pool,None).await.unwrap().unwrap();
+                let stop = CancellationToken::new();
+                let input = std::sync::Arc::new((Vec::from(data),catalog()));
+                let run = |input: &storage::Input| ExactSnapshot::search_triangles(&input.0,&input.1,&spec,&StudyLimits::default(),&CancelToken::new(),|_|{}).unwrap().unwrap();
+                let before = run(&input);
+                let manifest = storage::persist(&pool,&job,input.clone(),&spec,8<<20,&limits,&stop).await.unwrap();
+                let restored = storage::load(&pool,&job,&spec,960,8<<20,&limits,&stop).await.unwrap();
+                let s = &restored.0[empty];
+                assert_eq!((s.instrument_id,s.canonical_start,s.cutoff,s.rows.len()),(42+empty as i64,960,960,0));
+                let candidate = ExactSnapshot::evaluate_triangle_candidate(&restored.0,&restored.1,&spec,&StudyLimits::default(),&CancelToken::new()).unwrap().unwrap();
+                assert_eq!((candidate.summary.setup_count,candidate.summary.evaluated_minutes),(1,1));
+                let mut after = run(&restored);
+                assert_eq!(manifest.snapshot_hash,after.best.as_ref().unwrap().provenance.snapshot_hash);
+                after.progress.elapsed_seconds = before.progress.elapsed_seconds;
+                assert_eq!(before,after);
+            }));
+        }
     }
 
     #[test]

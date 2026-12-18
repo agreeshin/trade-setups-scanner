@@ -166,6 +166,7 @@ pub fn evaluate_triangle_candidate<'a, I: Iterator<Item = (i64, Option<ExactOhlc
         catalog,
         prefixes,
         limits,
+        true,
         || control.stopped(),
         |input, working, bindings| {
             let mut available = limits.clone();
@@ -261,6 +262,7 @@ fn search_inner<'a, I: Iterator<Item = (i64, Option<ExactOhlcv>)> + Clone + Sync
         catalog,
         prefixes,
         limits,
+        true,
         || control.stopped(),
         |input, working, bindings| {
             let mut available = limits.clone();
@@ -298,7 +300,7 @@ pub fn export_triangle_partial<'a, I: Iterator<Item = (i64, Option<ExactOhlcv>)>
     } else {
         crate::search::validate_directional_search(spec)?;
     }
-    with_input(spec, catalog, prefixes, limits, shutdown, |input, working, _| {
+    with_input(spec, catalog, prefixes, limits, true, shutdown, |input, working, _| {
         let mut available = limits.clone();
         available.max_working_bytes -= working;
         crate::search::triangle_partial(spec, input, &available, checkpoint, max_bytes).map(Some)
@@ -316,6 +318,7 @@ fn with_input<'a, I: Iterator<Item = (i64, Option<ExactOhlcv>)> + Clone, R>(
     catalog: impl Iterator<Item = (i64, &'a str, &'a str, &'a str)>,
     prefixes: impl ExactSizeIterator<Item = TrianglePrefix<I>>,
     limits: &StudyLimits,
+    manual: bool,
     stopped: impl Fn() -> bool,
     run: impl FnOnce(&StudyInput, usize, &Bindings<'_, I>) -> Result<Option<R>, StudyError>,
 ) -> Result<Option<R>, StudyError> {
@@ -326,7 +329,7 @@ fn with_input<'a, I: Iterator<Item = (i64, Option<ExactOhlcv>)> + Clone, R>(
         return Err(mismatch());
     }
     // Both indexes only cover the requested scope, never the entire market catalog.
-    let mut working =
+    let working =
         prefixes.len() * (size_of::<TrianglePrefix<I>>() * 2 + size_of::<InstrumentInput>() + 1024);
     limit("candidate_working_bytes", working, limits.max_working_bytes)?;
     let mut by_id = BTreeMap::new();
@@ -342,7 +345,9 @@ fn with_input<'a, I: Iterator<Item = (i64, Option<ExactOhlcv>)> + Clone, R>(
             || prefix.canonical_start < 0
             || prefix.canonical_start % 60 != 0
             || prefix.cutoff % 60 != 0
-            || prefix.canonical_start >= prefix.cutoff
+            || prefix.canonical_start > prefix.cutoff
+            || (prefix.canonical_start == prefix.cutoff
+                && (!manual || prefix.cutoff <= 0 || prefix.minutes.clone().next().is_some()))
             || prefix.cutoff < bounds.detector_to_unix
             || common_cutoff
                 .replace(prefix.cutoff)
@@ -376,6 +381,8 @@ fn with_input<'a, I: Iterator<Item = (i64, Option<ExactOhlcv>)> + Clone, R>(
     let mut hash = TriangleInputHash::new(spec)?;
     let captured_at = by_id.values().map(|p|&p.captured_at).max().ok_or_else(mismatch)?.clone();
     let mut instruments = Vec::with_capacity(spec.instruments.len());
+    let mut projection = 0usize;
+    let mut shared = false;
     for instrument in &spec.instruments {
         let prefix = bindings[&key(instrument)].ok_or_else(mismatch)?;
         let canonical_start = prefix.canonical_start;
@@ -404,12 +411,15 @@ fn with_input<'a, I: Iterator<Item = (i64, Option<ExactOhlcv>)> + Clone, R>(
             if let Some(row) = row {
                 if candles.len() == candles.capacity() {
                     let more = candles.len().max(16).min(((end - at) / 60) as usize);
-                    limit(
-                        "candidate_working_bytes",
-                        working
-                            + (candles.capacity() + candles.len() + more) * size_of::<OhlcCandle>(),
-                        limits.max_working_bytes,
-                    )?;
+                    // Preserve the effective limits pinned by existing checkpoints. Only
+                    // a projection that could not previously fit moves to snapshot RAM.
+                    let peak = projection.saturating_add((candles.capacity() + candles.len() + more) * size_of::<OhlcCandle>());
+                    shared |= manual && working.saturating_add(peak) > limits.max_working_bytes;
+                    if shared {
+                        limit("snapshot_bytes", retained.saturating_add(peak), limits.max_snapshot_bytes)?;
+                    } else {
+                        limit("candidate_working_bytes", working.saturating_add(peak), limits.max_working_bytes)?;
+                    }
                     candles.try_reserve_exact(more).map_err(|_| {
                         StudyError::Execution("triangle outcome allocation failed".into())
                     })?;
@@ -417,7 +427,7 @@ fn with_input<'a, I: Iterator<Item = (i64, Option<ExactOhlcv>)> + Clone, R>(
                 candles.push(row.analytics_candle(at));
             }
         }
-        working += candles.capacity() * size_of::<OhlcCandle>();
+        projection = projection.saturating_add(candles.capacity() * size_of::<OhlcCandle>());
         instruments.push(InstrumentInput {
             instrument: instrument.clone(),
             detector_bars: vec![],
@@ -429,6 +439,10 @@ fn with_input<'a, I: Iterator<Item = (i64, Option<ExactOhlcv>)> + Clone, R>(
         snapshot_hash: hash.finish().0,
         captured_at,
     };
+    if shared {
+        limit("snapshot_bytes", retained.saturating_add(projection), limits.max_snapshot_bytes)?;
+    }
+    let working = if shared { working } else { working.saturating_add(projection) };
     limit("candidate_working_bytes", working, limits.max_working_bytes)?;
     run(&input, working, &bindings)
 }
@@ -485,7 +499,7 @@ pub fn search_directional_continuous<'a, I: Iterator<Item = (i64, Option<ExactOh
     // and settle the last joined incumbent. run_engine admits no expired trials.
     let restoring = control.resume_checkpoint.is_some();
     let cancel = control.cancel;
-    with_input(spec, catalog, prefixes, limits, || cancel.is_cancelled() || (!restoring && Instant::now() >= deadline),
+    with_input(spec, catalog, prefixes, limits, false, || cancel.is_cancelled() || (!restoring && Instant::now() >= deadline),
         |input, working, bindings| {
             if bindings.values().any(|v| v.is_none_or(|p| p.cutoff != context.observation_cutoff)) {
                 return Err(invalid("directional prefix cutoff mismatch"));
@@ -554,7 +568,7 @@ pub fn analyze_directional_replay<'a, I: Iterator<Item = (i64, Option<ExactOhlcv
     let passes = std::sync::atomic::AtomicUsize::new(0);
     let control = Control { cancel, detector_passes: &passes,
         deadline: Instant::now() + std::time::Duration::from_secs(spec.max_seconds) };
-    with_input(spec, catalog, prefixes, limits, || control.stopped(), |input, working, bindings| {
+    with_input(spec, catalog, prefixes, limits, false, || control.stopped(), |input, working, bindings| {
         if input.snapshot_hash != raw.provenance.snapshot_hash || input.captured_at != raw.provenance.captured_at
             || bindings.values().any(|v| v.is_none_or(|p| p.cutoff != context.observation_cutoff)) {
             return Err(StudyError::InvalidInput("directional analytics snapshot mismatch".into()));
@@ -600,7 +614,7 @@ pub fn replay_directional_winner<'a, I: Iterator<Item = (i64, Option<ExactOhlcv>
     let passes = std::sync::atomic::AtomicUsize::new(0);
     let control = Control { cancel, detector_passes: &passes,
         deadline: Instant::now() + std::time::Duration::from_secs(spec.max_seconds) };
-    with_input(spec, catalog, prefixes, limits, || control.stopped(), |input, working, bindings| {
+    with_input(spec, catalog, prefixes, limits, false, || control.stopped(), |input, working, bindings| {
         if input.snapshot_hash != best.provenance.snapshot_hash || input.captured_at != best.provenance.captured_at
             || bindings.values().any(|v| v.is_none_or(|p| p.cutoff != context.observation_cutoff)) {
             return Err(StudyError::InvalidInput("directional winner snapshot mismatch".into()));
@@ -712,6 +726,7 @@ fn evaluate<I: Iterator<Item = (i64, Option<ExactOhlcv>)> + Clone>(
         spec, input, candidates, limits, control, minutes, detector_bytes,
         |data, summary, emit| {
             let prefix = bindings[&key(&data.instrument)].expect("validated triangle binding");
+            if prefix.canonical_start == prefix.cutoff { return Ok(!control.stopped()); }
             let closes = spec.from_unix..spec.to_unix;
             let stopped = || control.stopped();
             let mut forward = |signal: TriangleSetup| emit(DetectorEvent {
@@ -789,6 +804,38 @@ mod tests {
     }
 
     #[test]
+    fn triangle_manual_projection_uses_only_spare_snapshot_budget() {
+        let (_, rows) = fixture(false);
+        let spec: StudyRequest = serde_json::from_value(json!({
+            "algorithmId":"triangles_bullish","algorithmVersion":"1","algorithmParams":{},
+            "analyticsParams":AnalyticsParams::default(),"fromUnix":60,"toUnix":1080,
+            "instruments":[{"exchange":"test","category":"linear","symbol":"ABC"}],
+            "direction":"long","horizonMinutes":2,"tpLevels":[5],"slLevels":[5],
+            "minClosedPerCell":1,"minSetupsPerDay":0,"seed":1
+        })).unwrap();
+        let run = |manual, max_working_bytes, max_snapshot_bytes| {
+            let mut p = prefix(rows.iter().copied());
+            p.retained_bytes = 4096;
+            let limits = StudyLimits { max_working_bytes, max_snapshot_bytes, ..Default::default() };
+            with_input(&spec, std::iter::once((42,"test","linear","ABC")), std::iter::once(p),
+                &limits, manual, ||false, |input, working, _| {
+                    let candles = &input.instruments[0].candles;
+                    assert_eq!(candles.len(), 18);
+                    Ok(Some((working, candles.capacity() * size_of::<OhlcCandle>(), input.snapshot_hash.clone())))
+                })
+        };
+        let old = run(false, 65536, 65536).unwrap().unwrap();
+        assert_eq!(run(true,65536,65536).unwrap().unwrap(), old);
+        let base = old.0 - old.1;
+        let shared = run(true,base,65536).unwrap().unwrap();
+        assert_eq!(shared,(base,old.1,old.2));
+        assert!(run(false,base,65536).is_err());
+        assert!(run(true,base-1,65536).is_err());
+        // Even if the final allocation fits, the old vector coexists during growth.
+        assert!(run(true,base,4096+old.1).is_err());
+    }
+
+    #[test]
     fn directional_triangle_prefix_and_fixed_matrix_match_direct_detector() {
         fn check<const B: bool>() {
             let (legacy, rows) = fixture(!B);
@@ -836,7 +883,7 @@ mod tests {
                 let passes = std::sync::atomic::AtomicUsize::new(0);
                 let control = Control { cancel:&token, deadline:Instant::now()+std::time::Duration::from_secs(5), detector_passes:&passes };
                 let candidate = StudyCandidate { params:spec.algorithm_params.clone(), analytics:spec.analytics_params.clone() };
-                let direct = with_input(&spec,catalog(),prefixes(),&limits,||false,|input,_,_| {
+                let direct = with_input(&spec,catalog(),prefixes(),&limits,false,||false,|input,_,_| {
                     Ok(evaluate_event_group(&spec,input,&[&candidate],&limits,&control,None,0,|_,summary,emit| {
                         summary.warmup_minutes = (close/60-1) as _;
                         summary.evaluated_minutes = 1;

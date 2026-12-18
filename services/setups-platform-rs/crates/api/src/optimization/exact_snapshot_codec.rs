@@ -41,15 +41,16 @@ fn source(
     cutoff: i64,
     token: &TailReadToken,
     rows: usize,
+    manual: bool,
 ) -> Result<usize, StudyError> {
     if !(1..=i64::from(i32::MAX)).contains(&i.id)
         || i.status.len() > 256
         || token.validate().is_err()
         || start < 0
         || start % 60 != 0
-        || start >= cutoff
+        || start > cutoff
         || cutoff % 60 != 0
-        || rows == 0
+        || (rows == 0 && !(manual && start == cutoff && cutoff > 0))
         || rows as u64 > ((cutoff - start) / 60) as u64
     {
         return Err(invalid());
@@ -91,12 +92,19 @@ impl ExactSnapshot {
         limits: &FrozenInputCodecLimits,
     ) -> Result<FrozenInputDigest, StudyError> {
         let request = request_hash(spec)?;
-        Self::write_bound(snapshots, catalog, spec, request, writer, limits)
+        Self::encode(snapshots, catalog, spec, request, writer, limits, true)
     }
 
     pub(crate) fn write_bound(
         snapshots: &[Self], catalog: &InstrumentsResponse, spec: &StudyRequest, request: [u8; 32],
         writer: &mut impl Write, limits: &FrozenInputCodecLimits,
+    ) -> Result<FrozenInputDigest, StudyError> {
+        Self::encode(snapshots, catalog, spec, request, writer, limits, false)
+    }
+
+    fn encode(
+        snapshots: &[Self], catalog: &InstrumentsResponse, spec: &StudyRequest, request: [u8; 32],
+        writer: &mut impl Write, limits: &FrozenInputCodecLimits, manual: bool,
     ) -> Result<FrozenInputDigest, StudyError> {
         let mut frames = Frames::new(limits)?;
         let cutoff = snapshots.first().ok_or_else(invalid)?.cutoff;
@@ -138,6 +146,7 @@ impl ExactSnapshot {
                 cutoff,
                 &s.token,
                 s.rows.len(),
+                manual,
             )?)?;
             frames.charge(s.rows.capacity() * size_of::<(i64, ExactOhlcv)>())?;
             frames.charge(s.captured_at.capacity())?;
@@ -169,12 +178,19 @@ impl ExactSnapshot {
         expected: &FrozenInputDigest,
         limits: &FrozenInputCodecLimits,
     ) -> Result<(Vec<Self>, InstrumentsResponse), StudyError> {
-        Self::read_bound(reader, spec, request_hash(spec)?, expected, limits)
+        Self::decode(reader, spec, request_hash(spec)?, expected, limits, true)
     }
 
     pub(crate) fn read_bound(
         reader: &mut impl Read, spec: &StudyRequest, expected_request: [u8; 32],
         expected: &FrozenInputDigest, limits: &FrozenInputCodecLimits,
+    ) -> Result<(Vec<Self>, InstrumentsResponse), StudyError> {
+        Self::decode(reader, spec, expected_request, expected, limits, false)
+    }
+
+    fn decode(
+        reader: &mut impl Read, spec: &StudyRequest, expected_request: [u8; 32],
+        expected: &FrozenInputDigest, limits: &FrozenInputCodecLimits, manual: bool,
     ) -> Result<(Vec<Self>, InstrumentsResponse), StudyError> {
         if expected.encoded_bytes > limits.max_encoded_bytes {
             return Err(invalid());
@@ -220,7 +236,7 @@ impl ExactSnapshot {
             {
                 return Err(invalid());
             }
-            frames.charge(source(&i, start, cutoff, &token, rows)?)?;
+            frames.charge(source(&i, start, cutoff, &token, rows, manual)?)?;
             frames.charge(captured_at.capacity())?;
             let mut data = frames.reserve(rows)?;
             let mut previous = None;
