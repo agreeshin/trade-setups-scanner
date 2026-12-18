@@ -94,6 +94,8 @@ export class AggregationWorker {
   private planning: Promise<void>|undefined;
   private historyAllowed=true;
   private liveStreak=0;
+  private backgroundTurns=0;
+  private refillTurns=0;
   constructor(private readonly db: Kysely<MarketDataDB>, private readonly limits: AggregationLimits=DEFAULT_AGGREGATION_LIMITS,
     private readonly now: ()=>number=()=>Math.floor(Date.now()/1000),
     private readonly onError:(error:unknown)=>void=(error)=>console.error("aggregation worker failed",error),
@@ -142,7 +144,13 @@ export class AggregationWorker {
         await sql`UPDATE aggregation_jobs j SET error='waiting_raw_reserve_or_fresh_backpressure'
           WHERE status='queued' AND (kind<>'live' OR NOT (${this.freshLive()}))`.execute(this.db);
       }
-      let job:Job|undefined;
+      let job:(Job & {fresh:boolean})|undefined;
+      // Refill before claim: an always-runnable history queue otherwise prevents
+      // both catch-up and repair from ever reaching their admission checks.
+      if(this.historyAllowed && n%8===0 && (n>0 || Number(budget.pending)>0)) {
+        if(this.refillTurns++%4===3)await this.prepareRepair();
+        else await this.admitLiveWork();
+      }
       // Fresh work owns most turns, but a large initial live catch-up cannot
       // starve already-admitted history/repair forever. Raw pressure still
       // disables every background turn before this quota is considered.
@@ -162,7 +170,8 @@ export class AggregationWorker {
         if(!job&&advancedDirty)continue;
       }
       if(!job)break;
-      this.liveStreak=job.kind==="live"?this.liveStreak+1:0;
+      if(job.fresh)this.liveStreak++;
+      else {this.backgroundTurns++;this.liveStreak=0;}
       await this.runPage(job);
       // CPU/DB history yields to the event loop and fresh collector every page.
       await new Promise<void>((resolve)=>setImmediate(resolve));
@@ -315,12 +324,12 @@ export class AggregationWorker {
       return allowed;
     });
   }
-  private async claim(backgroundOnly=false,freshOnly=false):Promise<Job|undefined> {
+  private async claim(backgroundOnly=false,freshOnly=false):Promise<(Job & {fresh:boolean})|undefined> {
     return this.db.transaction().execute(async(tx)=>{
       await timeout(tx,this.limits.statementTimeoutMs);
       const token=randomUUID();
-      const result=await sql<Job>`WITH candidate AS (
-        SELECT j.id FROM aggregation_jobs j WHERE ((status='queued' AND (not_before<=now() OR (kind='live' AND (
+      const result=await sql<Job & {fresh:boolean}>`WITH candidate AS (
+        SELECT j.id,(${this.freshLive()}) AS fresh FROM aggregation_jobs j WHERE ((status='queued' AND (not_before<=now() OR (kind='live' AND (
           EXISTS(SELECT 1 FROM aggregation_dirty d WHERE d.instrument_id=j.instrument_id AND d.spans &&
             int8multirange(int8range(j.cursor_unix,greatest(j.cursor_unix,${Math.floor(this.now()/60)*60}::bigint),'[)')))
           OR EXISTS(SELECT 1 FROM aggregation_fences f WHERE f.job_id=j.id AND f.generation IS DISTINCT FROM j.source_generation)
@@ -330,10 +339,11 @@ export class AggregationWorker {
         AND (kind<>'live' OR EXISTS(SELECT 1 FROM collection_targets c WHERE c.instrument_id=j.instrument_id AND c.enabled))
         AND (NOT ${freshOnly} OR (${this.freshLive()}))
         AND (NOT ${backgroundOnly} OR NOT (${this.freshLive()}))
-        ORDER BY CASE WHEN (${this.freshLive()}) THEN 0 WHEN kind='repair' THEN 1 ELSE 2 END,j.updated_at,j.id FOR UPDATE SKIP LOCKED LIMIT 1
+        ORDER BY CASE WHEN (${this.freshLive()}) THEN 0
+          WHEN kind=${["history","live","live","repair"][this.backgroundTurns%4]} THEN 1 ELSE 2 END,j.updated_at,j.id FOR UPDATE SKIP LOCKED LIMIT 1
       ) UPDATE aggregation_jobs j SET status='running',lease_token=${token}::uuid,error=NULL,
         lease_until=now()+${this.limits.leaseMs}*interval '1 millisecond',updated_at=now()
-        FROM candidate c WHERE j.id=c.id RETURNING j.*`.execute(tx);
+        FROM candidate c WHERE j.id=c.id RETURNING j.*,c.fresh`.execute(tx);
       return result.rows[0];
     });
   }

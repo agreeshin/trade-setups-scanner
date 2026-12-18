@@ -62,7 +62,7 @@ export async function collectOnce(
   if (targets.length === 0) {
     return 0;
   }
-  await initializeCollectionTails(db, targets.filter((target) => !target.tail_initialized).map((target) => target.instrument_id));
+  await initializeCollectionTails(db, targets.filter((target) => target.tail_next_ts === null).map((target) => target.instrument_id));
   const lastClosedMinute = new Date(
     Math.floor(clock.nowMs() / MINUTE_MS) * MINUTE_MS - MINUTE_MS,
   );

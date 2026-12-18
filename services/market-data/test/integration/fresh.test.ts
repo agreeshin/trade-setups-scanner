@@ -106,6 +106,24 @@ describe.skipIf(!TEST_DATABASE_URL)("independent fresh collector", () => {
     expect(state.latest_open_time).toBeNull();
     expect(await db.selectFrom("gap_verifications").where("instrument_id", "=", id).selectAll().execute()).toHaveLength(0);
   });
+  it("recovers a legacy initialized NULL cursor before WS can hide the outage", async () => {
+    const id = await target();
+    await db.updateTable("collection_targets").set({ tail_initialized: true, tail_next_ts: null }).where("instrument_id", "=", id).execute();
+    await insertCandles(db, id, [candle(0)]);
+    const fresh = make(empty); await fresh.pollOnce(); await fresh.idle();
+    fresh.enqueue("FRESHUSDT", candle(9)); await fresh.idle(); await fresh.stop();
+    expect(await collectOnce(db, clock)).toBe(1);
+    const job = await db.selectFrom("backfill_jobs").where("instrument_id", "=", id).selectAll().executeTakeFirstOrThrow();
+    expect(job.from_ts).toEqual(minute(1)); expect(job.to_ts).toEqual(minute(9));
+  });
+  it("retries empty targets once a real watermark exists", async () => {
+    const id = await target();
+    expect(await collectOnce(db, clock)).toBe(0);
+    await insertCandles(db, id, [candle(5)]);
+    expect(await collectOnce(db, clock)).toBe(1);
+    const job = await db.selectFrom("backfill_jobs").where("instrument_id", "=", id).selectAll().executeTakeFirstOrThrow();
+    expect(job.from_ts).toEqual(minute(6)); expect(job.to_ts).toEqual(minute(9));
+  });
   it("preserves an old tail repair anchor after newer WS data and collector restart", async () => {
     const id = await target(); await insertCandles(db, id, [candle(0)]);
     const fresh = make(empty); await fresh.pollOnce(); await fresh.idle();

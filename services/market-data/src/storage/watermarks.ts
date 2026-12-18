@@ -24,5 +24,6 @@ export async function initializeCollectionTails(db: Kysely<MarketDataDB>, ids: n
   await sql`UPDATE collection_targets t SET tail_initialized = true,
     tail_next_ts = w.latest_open_time + interval '1 minute'
     FROM instrument_watermarks w WHERE t.instrument_id = w.instrument_id
-      AND t.instrument_id = ANY(${ids}::int[]) AND NOT t.tail_initialized`.execute(db);
+      AND t.instrument_id = ANY(${ids}::int[]) AND t.tail_next_ts IS NULL
+      AND w.latest_open_time IS NOT NULL`.execute(db);
 }

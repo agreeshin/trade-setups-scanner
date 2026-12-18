@@ -89,9 +89,9 @@ export class FreshCollector {
       .innerJoin("exchanges as e", "e.id", "i.exchange_id")
       .where("t.enabled", "=", true).where("i.status", "=", "active")
       .where("e.code", "=", "bybit").where("i.category", "=", "linear")
-      .select(["i.id", "i.symbol", "t.tail_initialized"]).limit(this.options.maxSymbols + 1).execute();
+      .select(["i.id", "i.symbol", "t.tail_next_ts"]).limit(this.options.maxSymbols + 1).execute();
     if (rows.length > this.options.maxSymbols) throw new Error("fresh symbol budget exceeded");
-    await initializeCollectionTails(this.db, rows.filter((row) => !row.tail_initialized).map((row) => row.id));
+    await initializeCollectionTails(this.db, rows.filter((row) => row.tail_next_ts === null).map((row) => row.id));
     if (this.lifetime.signal.aborted) return;
     const symbols = new Set(rows.map((row) => row.symbol));
     for (const [symbol, target] of this.targets) if (!symbols.has(symbol)) {

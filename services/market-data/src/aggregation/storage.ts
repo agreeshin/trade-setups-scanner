@@ -295,6 +295,16 @@ export async function createAggregationJob(db: Kysely<MarketDataDB>, input: Hist
       throw new AggregationError("instrument_not_found","Instrument not found",404);
     const b = await aggregationBudget(tx, limits);
     const minutes = (bounds.to-bounds.from)/60;
+    // Both planners refill independently. Leave the last slot for delayed live work
+    // even if history wins the admission lock immediately after each completion.
+    if (limits.maxPendingJobs > 1 && Number(b.pending) === limits.maxPendingJobs - 1 &&
+        (await sql`SELECT 1 FROM aggregation_jobs j JOIN collection_targets c USING(instrument_id)
+          LEFT JOIN instrument_watermarks w USING(instrument_id)
+          WHERE c.enabled AND j.kind='live' AND j.status='queued'
+            AND NOT coalesce((checkpoint->'live'->>'admitted')::boolean,false)
+            AND (checkpoint->'live'->>'phase' <> 'fresh' OR extract(epoch FROM w.latest_open_time)+60-j.cursor_unix > ${Math.max(120,limits.pageSize*60)})
+          LIMIT 1`.execute(tx)).rows.length)
+      throw new AggregationError("aggregation_capacity", "Waiting for live catch-up capacity",429);
     if (Number(b.pending) >= limits.maxPendingJobs || minutes > limits.maxWorkMinutes || Number(b.bytes)+Number(b.reserved)+minutes*limits.estimatedBytesPerMinute+limits.rawReserveBytes > limits.maxDatabaseBytes)
       throw new AggregationError("aggregation_capacity", "Aggregation admission is waiting for queue/disk capacity; raw disk reserve is protected",429);
     const targets=await sql<{n:string;known:boolean}>`SELECT count(distinct instrument_id)::text n,

@@ -685,6 +685,24 @@ describe.skipIf(!URL)("raw-authoritative saved live aggregation", () => {
     expect(await db.selectFrom("candle_insert_heads").select("revision").where("instrument_id", "=", b).executeTakeFirstOrThrow()).toEqual({ revision: "1" });
   }, 15_000);
 
+  it("admits catch-up and advances history even when the planner keeps refilling the queue", async () => {
+    const other = await instrument(), month = bucketBounds("1M", BASE).openTimeUnix;
+    await seed([...Array.from({ length: 10 }, (_, n) => month + n * 60), BASE]);
+    await setCollectionTarget(db, id, true);
+    const bounded = { ...limits, maxPendingJobs: 2 };
+    const w = new AggregationWorker(db, bounded, () => BASE + 60, error => errors.push(error)); workers.push(w);
+    const history = () => createAggregationJob(db, { instrumentId: other, timeframes: ["2m"], fromUnix: BASE - 86400, toUnix: BASE, idempotencyKey: randomUUID() }, bounded);
+    const first = await history();
+    await w.pollOnce(0);
+    await expect(history()).rejects.toMatchObject({ code: "aggregation_capacity" });
+    await w.pollOnce(4);
+    const jobs = await db.selectFrom("aggregation_jobs").selectAll().execute();
+    expect(Number(jobs.find(j => j.kind === "live")!.cursor_unix)).toBeGreaterThan(month);
+    expect(Number(jobs.find(j => j.id === first.id)!.cursor_unix)).toBeGreaterThan(BASE - 86400);
+    expect(Number((await aggregationBudget(db, limits)).pending)).toBeLessThanOrEqual(2);
+    expect(errors).toEqual([]);
+  });
+
   it("history and admitted bootstrap share queue reservations while pending raw intent is retained", async () => {
     const other = await instrument(), month = bucketBounds("1M", BASE).openTimeUnix;
     await seed([...Array.from({ length: 6 }, (_, n) => month + n * 60), BASE]); await setCollectionTarget(db, id, true);
