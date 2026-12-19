@@ -63,6 +63,7 @@ fn archive(archive:Option<core::ManualOriginalArchive>)->Option<setups_db::study
 enum Exit {Completed(StudyOutcome,Option<core::ManualOriginalArchive>),Suspended,Deferred}
 
 const STORAGE_RETRY_DELAY: Duration = Duration::from_millis(500);
+const TRIANGLE_PROGRESS_WRITE_TIMEOUT: Duration = Duration::from_millis(250);
 
 async fn wait_for_storage_retry(stop: &CancellationToken) -> bool {
     tokio::select! {
@@ -286,7 +287,7 @@ async fn inner(pool:&PgPool,job:&Job,spec:StudyRequest,url:&str,key:&str,fallbac
                     Ok(_)=>{},Err(error)=>{if !setups_db::continuous::recovery::is_transient(&error){persistence_error=Some(database(error));cancel.cancel();}},
                 }
                 *latest=receiver.borrow().clone();
-                if persistence_error.is_none(){if let Err(error)=storage::save_progress(pool,job,&json!(latest.progress),&json!(latest.events)).await {if !setups_db::continuous::recovery::is_transient(&error){persistence_error=Some(database(error));cancel.cancel();}}}
+                if persistence_error.is_none(){if let Err(error)=storage::save_progress_unfenced(pool,job,&json!(latest.progress),&json!(latest.events)).await {if !setups_db::continuous::recovery::is_transient(&error){persistence_error=Some(database(error));cancel.cancel();}}}
             }
         }
     };
@@ -366,18 +367,32 @@ async fn frozen_triangles(pool:&PgPool,job:&Job,spec:&StudyRequest,config:&Optim
         sender.send_replace(progress.clone());
     });
     tokio::pin!(search);
+    let mut progress_write:Option<tokio::task::JoinHandle<()>>=None;
     let result=loop {
         tokio::select! {
             result=&mut search=>break result,
             _=tokio::time::sleep(POLL), if !settling && !stop.is_cancelled()=>{
                 *latest=receiver.borrow().clone();
                 latest.progress.elapsed_seconds=job.elapsed_ms() as f64/1000.;
-                if let Err(e)=storage::save_progress(pool,job,&json!(latest.progress),&json!(latest.events)).await {
-                    eprintln!("manual progress write failed: id={} {e}",job.study.id);
+                // Keep the pinned search future being polled. A progress write
+                // is non-critical and must never await the same owner lane inline.
+                if progress_write.as_ref().is_none_or(|task| task.is_finished()) {
+                    let pool=pool.clone();
+                    let job=job.clone();
+                    let progress=json!(latest.progress);
+                    let events=json!(latest.events);
+                    progress_write=Some(tokio::spawn(async move {
+                        match tokio::time::timeout(TRIANGLE_PROGRESS_WRITE_TIMEOUT,storage::save_progress_unfenced(&pool,&job,&progress,&events)).await {
+                            Ok(Ok(()))=>{},
+                            Ok(Err(error))=>eprintln!("manual progress write failed: id={} {error}",job.study.id),
+                            Err(_)=>eprintln!("manual progress write timed out: id={}",job.study.id),
+                        }
+                    }));
                 }
             }
         }
     };
+    if let Some(task)=progress_write {if let Err(error)=task.await {eprintln!("manual progress writer join failed: id={} {error}",job.study.id);}}
     if stop.is_cancelled(){return Ok(Exit::Deferred);}
     *latest=receiver.borrow().clone();
     match result {
