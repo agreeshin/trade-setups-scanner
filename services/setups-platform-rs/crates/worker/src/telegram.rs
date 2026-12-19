@@ -6,7 +6,8 @@ use setups_db::telegram::{
     self as db, TelegramConfig, TelegramJob, TelegramOutcome, TelegramReason, TelegramStatusUpdate,
     TelegramTestAttempt, TelegramTestResult,
 };
-use setups_relay_protocol::v2;
+use setups_relay_protocol::{v2,v3};
+mod addressed;
 use setups_relay_protocol::{
     self as protocol, HEADER_NONCE, HEADER_SIGNATURE, HEADER_TIMESTAMP, HEADER_VERSION,
     MAX_BODY_BYTES, MESSAGES_PATH, ResponseAuth, SecretKey,
@@ -332,7 +333,8 @@ impl<'key> RelaySession<'key> {
         expires_at: Option<i64>,
     ) -> Result<SignedReply, ClientFailure> {
         let is_v2 = matches!(path, v2::STATUS_PATH | v2::MESSAGES_PATH);
-        let body_limit = if is_v2 {
+        let is_v3 = matches!(path, v3::STATUS_PATH | v3::MESSAGES_PATH);
+        let body_limit = if is_v3 { v3::MAX_REQUEST_BODY_BYTES } else if is_v2 {
             v2::MAX_BODY_BYTES
         } else {
             MAX_BODY_BYTES
@@ -348,7 +350,10 @@ impl<'key> RelaySession<'key> {
             return Err(ClientFailure::before("expired"));
         }
         let nonce = nonce();
-        let auth = if is_v2 {
+        let auth = if is_v3 {
+            v3::sign_request(self.key, method.as_str(), path, now, &nonce, body)
+                .map_err(|_| ClientFailure::before("invalid_relay_request"))
+        } else if is_v2 {
             v2::sign_request(self.key, method.as_str(), path, now, &nonce, body)
                 .map_err(|_| ClientFailure::before("invalid_relay_request"))
         } else {
@@ -359,7 +364,7 @@ impl<'key> RelaySession<'key> {
         for (name, value) in auth.headers() {
             request = request.header(name, value);
         }
-        if path == MESSAGES_PATH || path == v2::MESSAGES_PATH {
+        if path == MESSAGES_PATH || path == v2::MESSAGES_PATH || path==v3::MESSAGES_PATH {
             request = request
                 .header("content-type", "application/json")
                 .body(body.to_vec());
@@ -377,7 +382,10 @@ impl<'key> RelaySession<'key> {
             return Err(ClientFailure::after("relay_response_too_large"));
         }
         let body = bounded_body(response.bytes_stream()).await?;
-        let verified = if is_v2 {
+        let verified = if is_v3 {
+            v3::verify_response(self.key, &nonce, status, &auth, &body)
+                .map_err(|_| ClientFailure::after("relay_response_auth"))
+        } else if is_v2 {
             v2::verify_response(self.key, &nonce, status, &auth, &body)
                 .map_err(|_| ClientFailure::after("relay_response_auth"))
         } else {
@@ -533,6 +541,9 @@ async fn saved_presentation_with_lane(
     job: &TelegramJob,
     charts: Option<&ChartRenderLane>,
 ) -> Result<TelegramV2Presentation, ClientFailure> {
+    if setups_domain::triangles::manual_triangle_identity(&job.algorithm_id).is_some(){
+        return addressed::triangle(job);
+    }
     if job.algorithm_id == setups_domain::resistance::RESISTANCE_SHORT_ALGORITHM_ID
         || job.payload.get("rawKind").is_some()
     {
@@ -1525,6 +1536,7 @@ async fn send_job_via(
     match job.wire_version {
         1 => send_v1_job_via(pool, worker, job, stopped, access).await,
         2 => send_v2_job_via(pool, worker, job, stopped, access).await,
+        3 => addressed::send(pool, worker, job, stopped, access).await,
         _ => Ok(TelegramOutcome::Failed {
             reason: reason("unsupported_wire_version"),
         }),
@@ -1758,11 +1770,19 @@ async fn process_job(
     job: Option<TelegramJob>,
     stopped: &AtomicBool,
     access: &SecureRelayAccess,
+    market:&setups_mdclient::MarketDataClient,
 ) {
     let Some(job) = job else {
         return;
     };
     let started = std::time::Instant::now();
+    if job.waiting {
+        let passed=tokio::time::timeout(Duration::from_secs(3),addressed::check(&job,market)).await.ok().flatten();
+        match db::confirm(pool,worker,&job,passed).await {
+            Ok(true)=>(), Ok(false)=>return,
+            Err(_)=>{eprintln!("[telegram-delivery] job={} code=confirmation_unavailable",job.id);return;}
+        }
+    }
     let outcome = match tokio::time::timeout(
         Duration::from_secs(22),
         send_job(pool, worker, &job, stopped, access),
@@ -1809,7 +1829,7 @@ async fn process_job(
 /// raw body, key, client, DNS result and response is dropped at its turn's end.
 /// DNS answers, payload and bodies are bounded per job. Parsing, DB readback and
 /// transport can retain additional bounded copies; this is not a two-buffer peak.
-pub(crate) async fn run(pool: PgPool, stopped: Arc<AtomicBool>, notify: Arc<tokio::sync::Notify>) {
+pub(crate) async fn run(pool: PgPool, stopped: Arc<AtomicBool>, notify: Arc<tokio::sync::Notify>,market:setups_mdclient::MarketDataClient) {
     let worker = format!("telegram-delivery-{}", std::process::id());
     let access = SecureRelayAccess::default();
     while !stopped.load(Ordering::SeqCst) {
@@ -1817,8 +1837,8 @@ pub(crate) async fn run(pool: PgPool, stopped: Arc<AtomicBool>, notify: Arc<toki
             Ok(Ok(jobs)) => {
                 let mut jobs = jobs.into_iter();
                 tokio::join!(
-                    process_job(&pool, &worker, jobs.next(), &stopped, &access),
-                    process_job(&pool, &worker, jobs.next(), &stopped, &access)
+                    process_job(&pool, &worker, jobs.next(), &stopped, &access,&market),
+                    process_job(&pool, &worker, jobs.next(), &stopped, &access,&market)
                 );
             }
             _ => eprintln!("[telegram-delivery] code=claim_unavailable"),
@@ -1834,3 +1854,4 @@ mod tests;
 
 #[cfg(test)]
 pub(crate) mod resistance_delivery_tests;
+pub mod channels;

@@ -19,11 +19,24 @@ impl setups_api::telegram::TelegramTransport for WorkerTelegramTransport {
     fn test<'a>(&'a self,attempt:&'a setups_db::telegram::TelegramTestAttempt)->futures::future::BoxFuture<'a,setups_db::telegram::TelegramTestResult> {
         Box::pin(setups_worker::telegram::test_telegram_relay(attempt))
     }
+    fn channels<'a>(&'a self,config:&'a setups_db::telegram::TelegramConfig,command:Option<serde_json::Value>)
+        ->futures::future::BoxFuture<'a,Result<serde_json::Value,setups_api::telegram::RelayError>> {
+        use setups_worker::telegram::channels::{RelayFailure,RelayV3,relay_key};
+        Box::pin(async move {
+            let map=|RelayFailure {status,uncertain,..}| setups_api::telegram::RelayError {status,uncertain};
+            let key=relay_key().map_err(map)?;
+            RelayV3::connect(config,&key).await.map_err(map)?.registry(command).await.map_err(map)
+        })
+    }
+    fn test_channel<'a>(&'a self,attempt:&'a setups_db::telegram::TelegramTestAttempt,channel_id:&'a str)
+        ->futures::future::BoxFuture<'a,setups_db::telegram::TelegramTestResult> {
+        Box::pin(setups_worker::telegram::channels::test_channel(attempt,channel_id))
+    }
 }
 fn with_telegram_router(app:axum::Router,pool:sqlx::PgPool,auth:Arc<SessionAuth>)->axum::Router {
-    app.merge(setups_api::telegram::telegram_router(Arc::new(setups_api::telegram::TelegramState {
-        pool,auth,transport:Arc::new(WorkerTelegramTransport),
-    })))
+    app.merge(setups_api::telegram::telegram_router(Arc::new(setups_api::telegram::TelegramState::new(
+        pool,auth,Arc::new(WorkerTelegramTransport),
+    ))))
 }
 
 #[tokio::main]

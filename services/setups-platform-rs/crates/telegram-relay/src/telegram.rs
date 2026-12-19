@@ -9,7 +9,7 @@ pub(crate) struct Telegram {
     client: reqwest::Client,
     token: String,
     bot_id: i64,
-    chat_id: i64,
+    pub(crate) chat_id: i64,
     origin: String,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -119,6 +119,7 @@ impl Telegram {
     }
     pub async fn send_rich(
         &self,
+        chat_id: i64,
         message: &setups_relay_protocol::v2::RelayMessage,
         png: Option<Vec<u8>>,
     ) -> Result<i64, TelegramError> {
@@ -132,7 +133,7 @@ impl Telegram {
                 .mime_str("image/png")
                 .map_err(|_| TelegramError::InvalidResponse)?;
             let form = reqwest::multipart::Form::new()
-                .text("chat_id", self.chat_id.to_string())
+                .text("chat_id", chat_id.to_string())
                 .text("caption", message.text.clone())
                 .text("caption_entities", entities)
                 .part("photo", photo);
@@ -142,7 +143,7 @@ impl Telegram {
             self.call(
                 "sendMessage",
                 json!({
-                    "chat_id": self.chat_id,
+                    "chat_id": chat_id,
                     "text": message.text,
                     "entities": message.entities,
                     "link_preview_options": {"is_disabled": true},
@@ -153,10 +154,22 @@ impl Telegram {
         message_id(value)
     }
     pub async fn permission(&self) -> Result<(), TelegramError> {
+        self.permission_for(self.chat_id).await
+    }
+    pub async fn inspect(&self, chat_id:i64) -> Result<String,TelegramError> {
+        let value=self.call("getChat",json!({"chat_id":chat_id})).await?;
+        if value["id"].as_i64()!=Some(chat_id) || value["type"].as_str()!=Some("channel") || value.get("username").is_some_and(|v|!v.is_null()) || value["active_usernames"].as_array().is_some_and(|v|!v.is_empty()) {
+            return Err(TelegramError::Rejected);
+        }
+        let title=value["title"].as_str().filter(|s|!s.trim().is_empty() && s.chars().count()<=256 && !s.chars().any(char::is_control)).ok_or(TelegramError::InvalidResponse)?;
+        self.permission_for(chat_id).await?;
+        Ok(title.to_owned())
+    }
+    async fn permission_for(&self, chat_id:i64) -> Result<(),TelegramError> {
         let value = self
             .call(
                 "getChatMember",
-                json!({"chat_id":self.chat_id,"user_id":self.bot_id}),
+                json!({"chat_id":chat_id,"user_id":self.bot_id}),
             )
             .await?;
         if value.pointer("/user/id").and_then(Value::as_i64) != Some(self.bot_id)

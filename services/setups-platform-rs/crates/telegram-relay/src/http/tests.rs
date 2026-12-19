@@ -137,7 +137,7 @@ async fn mock_handler(
     {
         let mut calls = state.calls.lock().unwrap();
         assert!(calls.len() < 128);
-        calls.push((method.clone(), body));
+        calls.push((method.clone(), body.clone()));
     }
     // Recording the call models Telegram's external side effect. Signal it
     // before withholding its ACK so timeout tests prove commit-before-error.
@@ -147,6 +147,10 @@ async fn mock_handler(
     } else {
         state.permission_mode.load(Ordering::Relaxed)
     };
+    if method == "getChat" {
+        let chat_id = body["chat_id"].as_i64().unwrap_or(-10012345);
+        return Json(json!({"ok":true,"result":{"id":chat_id,"type":"channel","title":"Mock Channel"}})).into_response();
+    }
     match mode {
         1=>(StatusCode::TOO_MANY_REQUESTS,Json(json!({"ok":false,"error_code":429,"description":"SECRET-UPSTREAM-DESCRIPTION","parameters":{"retry_after":7}}))).into_response(),
         2=>(StatusCode::FORBIDDEN,Json(json!({"ok":false,"error_code":403,"description":"SECRET-UPSTREAM-DESCRIPTION"}))).into_response(),
@@ -275,6 +279,11 @@ fn request_nonce(
     let key = SecretKey::from_bytes([key; 32]);
     let auth = if matches!(
         path,
+        protocol::v3::MESSAGES_PATH | protocol::v3::STATUS_PATH | protocol::v3::CHANNELS_PATH
+    ) {
+        protocol::v3::sign_request(&key, method, path, timestamp, nonce, &body).unwrap()
+    } else if matches!(
+        path,
         protocol::v2::MESSAGES_PATH | protocol::v2::STATUS_PATH
     ) {
         protocol::v2::sign_request(&key, method, path, timestamp, nonce, &body).unwrap()
@@ -312,7 +321,10 @@ async fn execute(app: &Arc<App>, request: Request<Body>, authenticated: bool) ->
         assert_eq!(auth.version, version);
         assert!(bytes.len() <= protocol::MAX_BODY_BYTES);
         let key = SecretKey::from_bytes([7; 32]);
-        if version == "2" {
+        if version == "3" {
+            protocol::v3::verify_response(&key, &nonce, status, &auth, &bytes).unwrap();
+            assert!(protocol::v2::verify_response(&key, &nonce, status, &auth, &bytes).is_err());
+        } else if version == "2" {
             protocol::v2::verify_response(&key, &nonce, status, &auth, &bytes).unwrap();
             assert!(verify_response(&key, &nonce, status, &auth, &bytes).is_err());
         } else {
@@ -337,6 +349,204 @@ async fn send(f: &Fixture, body: Vec<u8>) -> (u16, Value) {
         true,
     )
     .await
+}
+
+#[tokio::test]
+async fn v3_status_advertises_the_channel_capability_without_message_egress() {
+    let f = Fixture::new().await;
+    let (status, value) = execute(
+        &f.app,
+        request("GET", protocol::v3::STATUS_PATH, vec![], NOW, 7),
+        true,
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(value["version"], 3);
+    assert_eq!(value["telegramReady"], true);
+    assert!(value["capabilities"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("channels")));
+    assert_eq!(f.mock.calls("sendMessage"), 0);
+}
+
+#[tokio::test]
+async fn v3_registry_create_update_delete_and_list_are_signed_and_replay_safe() {
+    let f = Fixture::new().await;
+    let create = serde_json::to_vec(&json!({
+        "action":"create","requestId":"11111111-1111-4111-8111-111111111111",
+        "name":"Second","chatId":"-100123456789"
+    }))
+    .unwrap();
+    let (status, created) = execute(
+        &f.app,
+        request(
+            "POST",
+            protocol::v3::CHANNELS_PATH,
+            create.clone(),
+            NOW,
+            7,
+        ),
+        true,
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(created["version"], 3);
+    let channels = created["channels"].as_array().unwrap();
+    assert_eq!(channels.len(), 2);
+    let second = channels
+        .iter()
+        .find(|channel| channel["name"] == json!("Second"))
+        .unwrap();
+    let id = second["id"].as_str().unwrap().to_owned();
+    assert_eq!(second["telegramTitle"], "Mock Channel");
+    assert_eq!(second["maskedChatId"], "-100*****6789");
+    assert_eq!(second["status"], "ready");
+    assert_eq!(f.mock.calls("getChat"), 1);
+
+    let replay = execute(
+        &f.app,
+        request(
+            "POST",
+            protocol::v3::CHANNELS_PATH,
+            create,
+            NOW,
+            7,
+        ),
+        true,
+    )
+    .await;
+    assert_eq!(replay.0, 200);
+    assert_eq!(replay.1["channels"].as_array().unwrap().len(), 2);
+    assert_eq!(f.mock.calls("getChat"), 1);
+
+    let update = serde_json::to_vec(&json!({
+        "action":"update","requestId":"22222222-2222-4222-8222-222222222222",
+        "channelId":id,"name":"Renamed"
+    }))
+    .unwrap();
+    let (status, updated) = execute(
+        &f.app,
+        request("POST", protocol::v3::CHANNELS_PATH, update, NOW, 7),
+        true,
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert!(updated["channels"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|channel| channel["name"] == json!("Renamed")));
+    assert_eq!(f.mock.calls("getChat"), 1);
+
+    let delete = serde_json::to_vec(&json!({
+        "action":"delete","requestId":"33333333-3333-4333-8333-333333333333",
+        "channelId":id
+    }))
+    .unwrap();
+    let (status, deleted) = execute(
+        &f.app,
+        request("POST", protocol::v3::CHANNELS_PATH, delete, NOW, 7),
+        true,
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(deleted["channels"].as_array().unwrap().len(), 1);
+
+    let list = serde_json::to_vec(&json!({
+        "action":"list","requestId":"44444444-4444-4444-8444-444444444444"
+    }))
+    .unwrap();
+    let (status, listed) = execute(
+        &f.app,
+        request("POST", protocol::v3::CHANNELS_PATH, list, NOW, 7),
+        true,
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(listed["channels"].as_array().unwrap().len(), 1);
+    assert_eq!(f.mock.calls("sendMessage"), 0);
+}
+
+#[tokio::test]
+async fn v3_message_routes_only_to_a_registered_channel_and_is_duplicate_safe() {
+    let f = Fixture::new().await;
+    let create = serde_json::to_vec(&json!({
+        "action":"create","requestId":"55555555-5555-4555-8555-555555555555",
+        "name":"Alerts","chatId":"-100888"
+    }))
+    .unwrap();
+    let (_, registry) = execute(
+        &f.app,
+        request("POST", protocol::v3::CHANNELS_PATH, create, NOW, 7),
+        true,
+    )
+    .await;
+    let channel = registry["channels"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|channel| channel["name"] == json!("Alerts"))
+        .unwrap();
+    let channel_id = channel["id"].as_str().unwrap().to_owned();
+
+    let message = serde_json::to_vec(&json!({
+        "version":3,"id":"v3-message-1","channelId":channel_id,
+        "text":"addressed relay","entities":[],"expiresAt":NOW+60,"attachment":null
+    }))
+    .unwrap();
+    let (status, receipt) = execute(
+        &f.app,
+        request(
+            "POST",
+            protocol::v3::MESSAGES_PATH,
+            message.clone(),
+            NOW,
+            7,
+        ),
+        true,
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(receipt["version"], 3);
+    assert_eq!(receipt["channelId"], channel_id);
+    assert_eq!(receipt["outcome"], "sent");
+    assert_eq!(receipt["telegramMessageId"], 42);
+    assert_eq!(f.mock.calls("sendMessage"), 1);
+    let calls = f.mock.state.calls.lock().unwrap();
+    let payload = &calls
+        .iter()
+        .find(|(name, _)| name == "sendMessage")
+        .unwrap()
+        .1;
+    assert_eq!(payload["chat_id"], -100888i64);
+    drop(calls);
+
+    let duplicate = execute(
+        &f.app,
+        request("POST", protocol::v3::MESSAGES_PATH, message, NOW, 7),
+        true,
+    )
+    .await;
+    assert_eq!(duplicate.0, 200);
+    assert_eq!(duplicate.1["outcome"], "duplicate");
+    assert_eq!(duplicate.1["channelId"], channel_id);
+    assert_eq!(f.mock.calls("sendMessage"), 1);
+
+    let missing = serde_json::to_vec(&json!({
+        "version":3,"id":"v3-message-missing","channelId":"missing-channel",
+        "text":"missing","entities":[],"expiresAt":NOW+60,"attachment":null
+    }))
+    .unwrap();
+    let (status, error) = execute(
+        &f.app,
+        request("POST", protocol::v3::MESSAGES_PATH, missing, NOW, 7),
+        true,
+    )
+    .await;
+    assert_eq!(status, 404);
+    assert_eq!(error["code"], "channel_not_registered");
+    assert_eq!(f.mock.calls("sendMessage"), 1);
 }
 
 #[tokio::test]

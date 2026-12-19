@@ -1869,6 +1869,9 @@ async fn insert_triangle_in(tx: &mut Transaction<'_,Postgres>, profile: &ActiveA
         generation_id,config_revision,raw_close_unix,expires_at,payload) values($1,$2,$3,$4,$5,$6,$7,to_timestamp($8),$9)")
         .bind(id).bind(&profile.owner_id).bind(&profile.algorithm_id).bind(profile.slot_id).bind(old.generation_id)
         .bind(old.control_revision).bind(close).bind(expiry as f64).bind(&payload).execute(&mut **tx).await?;
+    crate::telegram::enqueue(tx,crate::telegram::Enqueue{setup_id:id,owner_id:&profile.owner_id,algorithm_id:&profile.algorithm_id,
+        slot_id:Some(profile.slot_id),generation_id:Some(old.generation_id),config_revision:Some(old.control_revision),fixed_config:None,
+        raw_close_unix:close,expires_at_unix:expiry,payload:&payload}).await?;
     Ok(())
 }
 

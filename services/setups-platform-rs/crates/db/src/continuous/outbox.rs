@@ -50,7 +50,7 @@ pub async fn configure_limits(pool: &PgPool, max_jobs: i64, max_bytes: i64) -> R
     Ok(())
 }
 
-pub(super) async fn notification_expiry(
+pub(crate) async fn notification_expiry(
     tx: &mut Transaction<'_, Postgres>,
     raw_close: i64,
 ) -> Result<i64, DbError> {

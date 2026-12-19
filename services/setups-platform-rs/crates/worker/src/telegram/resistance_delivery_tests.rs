@@ -116,6 +116,7 @@ fn fixture_admitted(
     let config = event.fixed_config().cloned();
     (
         TelegramJob {
+            channel_id:None,target:None,waiting:false,
             id: 1,
             setup_id: 42,
             delivery_id: "source:setup:resistance:42".into(),
@@ -361,6 +362,7 @@ async fn native_delivery_postgres_permission_freeze_and_stop_start_without_trans
         setups_db::settings_set(&pool,"algorithm:resistance_short",&json!({"enabled":true,"params":fixture.payload["raw"]["params"]})).await.unwrap();
         let config = db::get_config(&pool).await.unwrap();
         db::set_config(&pool,config.revision,true,"https://relay.example").await.unwrap();
+        super::tests::route_fixture(&pool,"resistance_short").await;
         let control = fixed::read_control(&pool).await.unwrap(); assert_eq!(control.generation,3);
         let raw: setups_detector::ResistanceShortSetup = serde_json::from_value(fixture.payload["raw"].clone()).unwrap();
         let source = fixed::Source::from_detector(&raw.identity).unwrap();
@@ -377,6 +379,9 @@ async fn native_delivery_postgres_permission_freeze_and_stop_start_without_trans
         assert!(db::permitted(&pool,"native-delivery-fixture",&job).await.unwrap());
         let content = saved_presentation_with_lane(&pool,&job,None).await.unwrap();
         let body = render_v2_message(&job,job.raw_close_unix,content,true).unwrap().body;
+        let mut value:serde_json::Value=serde_json::from_slice(&body).unwrap();
+        value["version"]=json!(3);value["channelId"]=json!(job.channel_id);
+        let body=serde_json::to_vec(&value).unwrap();
         assert_eq!(db::freeze_message(&pool,"native-delivery-fixture",&job,&body).await.unwrap(),Some(body.clone()));
         assert_eq!(db::freeze_message(&pool,"native-delivery-fixture",&job,&body).await.unwrap(),Some(body.clone()));
         setups_db::settings_set(&pool,"live",&json!({"enabled":false})).await.unwrap();

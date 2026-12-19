@@ -40,7 +40,15 @@ https://{$RELAY_DOMAIN} {
     request_body @v2 {
         max_size 384KiB
     }
-    @outside not path /v1/messages /v1/status /v2/messages /v2/status
+    @v3 path /v3/messages
+    request_body @v3 {
+        max_size 384KiB
+    }
+    @registry path /v3/status /v3/channels
+    request_body @registry {
+        max_size 4KiB
+    }
+    @outside not path /v1/messages /v1/status /v2/messages /v2/status /v3/messages /v3/status /v3/channels
     respond @outside 404
     # Optional defence in depth, configured only after the sender IP is known:
     # @untrusted not remote_ip <MAIN_PUBLIC_IP_OR_CIDR>
@@ -49,7 +57,7 @@ https://{$RELAY_DOMAIN} {
     reverse_proxy relay:8080 {
         transport http {
             dial_timeout 2s
-            response_header_timeout 6s
+            response_header_timeout 9s
         }
     }
 }

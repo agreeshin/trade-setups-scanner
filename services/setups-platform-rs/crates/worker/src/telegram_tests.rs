@@ -1,4 +1,5 @@
 use super::*;
+use setups_relay_protocol::v3;
 use protocol::{RelayMessage, RelayMessageResponse, RelayOutcome, VERSION};
 use reqwest::header::HeaderValue;
 use sha2::Digest;
@@ -350,6 +351,7 @@ fn fixed_job(now: i64) -> TelegramJob {
         details: None,
     };
     TelegramJob {
+        channel_id:None,target:None,waiting:false,
         id: 1,
         setup_id: 42,
         delivery_id: "source:setup:42".into(),
@@ -874,7 +876,10 @@ async fn local_relay(mode: u8) -> (LocalRelay, tokio::task::JoinHandle<()>) {
             signature: headers[HEADER_SIGNATURE].to_str().unwrap().into(),
         };
         let is_v2 = path.starts_with("/v2/");
-        if is_v2 {
+        let is_v3 = path.starts_with("/v3/");
+        if is_v3 {
+            v3::verify_request(&SecretKey::from_bytes([7;32]),&method,&path,&auth,&body,chrono::Utc::now().timestamp()).unwrap();
+        } else if is_v2 {
             v2::verify_request(
                 &SecretKey::from_bytes([7; 32]),
                 &method,
@@ -904,7 +909,14 @@ async fn local_relay(mode: u8) -> (LocalRelay, tokio::task::JoinHandle<()>) {
         if method == "GET" && mode == 4 {
             relay.cancel.store(true, Ordering::SeqCst);
         }
-        let (status, body) = if is_v2 && mode == 5 {
+        let (status, body) = if is_v3 {
+            if method=="GET" {(200,serde_json::to_vec(&serde_json::json!({"version":3,"capabilities":v3::CAPABILITIES,"telegramReady":true,"checkedAt":chrono::Utc::now().timestamp(),"error":null})).unwrap())}
+            else {
+                let m=v3::RelayMessage::parse(&body,chrono::Utc::now().timestamp()).unwrap();
+                if mode==3 {(503,br#"{"version":3,"code":"telegram_transport_unknown"}"#.to_vec())}
+                else {(200,serde_json::to_vec(&serde_json::json!({"version":3,"id":m.id,"channelId":m.channel_id,"outcome":"sent","telegramMessageId":42})).unwrap())}
+            }
+        } else if is_v2 && mode == 5 {
             (
                 404,
                 br#"{"version":2,"code":"unsupported_version"}"#.to_vec(),
@@ -943,7 +955,9 @@ async fn local_relay(mode: u8) -> (LocalRelay, tokio::task::JoinHandle<()>) {
             )
         };
         let key = SecretKey::from_bytes([if mode == 1 { 8 } else { 7 }; 32]);
-        let auth = if is_v2 {
+        let auth = if is_v3 {
+            v3::sign_response(&key,&auth.nonce,status,&body).unwrap()
+        } else if is_v2 {
             v2::sign_response(&key, &auth.nonce, status, &body).unwrap()
         } else {
             protocol::sign_response(&key, &auth.nonce, status, &body).unwrap()
@@ -974,6 +988,8 @@ async fn local_relay(mode: u8) -> (LocalRelay, tokio::task::JoinHandle<()>) {
         .route(MESSAGES_PATH, post(handle))
         .route(v2::STATUS_PATH, get(handle))
         .route(v2::MESSAGES_PATH, post(handle))
+        .route(v3::STATUS_PATH, get(handle))
+        .route(v3::MESSAGES_PATH, post(handle))
         .with_state(relay.clone());
     let server = tokio::spawn(async move {
         axum::serve(listener, app).await.unwrap();
@@ -1022,6 +1038,11 @@ async fn empty_challenge_authenticates_before_any_text_and_test_has_one_post_no_
         server.abort();
         let _ = server.await;
     }
+}
+
+pub(super) async fn route_fixture(pool:&PgPool,algorithm:&str){
+    db::routes::sync_channels(pool,"admin",&serde_json::json!([{"id":"fixture","name":"Fixture","telegramTitle":"Channel","maskedChatId":"***123","status":"ready","isDefault":true}])).await.unwrap();
+    db::routes::set_route(pool,"admin",algorithm,&["fixture".into()],"immediate").await.unwrap();
 }
 
 #[tokio::test]
@@ -1082,6 +1103,7 @@ async fn postgres_sender_freezes_exact_retry_bytes_rechecks_stop_and_never_waits
     db::set_config(&pool, config.revision, true, "https://relay.example")
         .await
         .unwrap();
+    route_fixture(&pool,"price_volume_spike").await;
     let now = chrono::Utc::now().timestamp().div_euclid(60) * 60;
     let raw: setups_domain::SpikeSetup =
         serde_json::from_value(fixed_job(now).payload["raw"].clone()).unwrap();
@@ -1107,9 +1129,9 @@ async fn postgres_sender_freezes_exact_retry_bytes_rechecks_stop_and_never_waits
             .await
             .unwrap();
     assert_eq!(relay.calls.lock().unwrap()[1].1, frozen);
-    assert_eq!(job.wire_version, 2);
+    assert_eq!(job.wire_version, 3);
     assert!(
-        v2::RelayMessage::parse(&frozen, chrono::Utc::now().timestamp())
+        v3::RelayMessage::parse(&frozen, chrono::Utc::now().timestamp())
             .unwrap()
             .attachment
             .is_some()
@@ -1314,6 +1336,7 @@ async fn saved_png_regression(pool: &PgPool, relay: &LocalRelay) {
     db::set_config(pool, 0, true, "https://relay.example")
         .await
         .unwrap();
+    route_fixture(pool,"price_volume_spike").await;
     setups_db::settings_set(pool, "notifications", &json!({"maxAgeSeconds":3600}))
         .await
         .unwrap();
@@ -1331,7 +1354,7 @@ async fn saved_png_regression(pool: &PgPool, relay: &LocalRelay) {
     .unwrap()
     .unwrap();
     let fixed = db::claim(pool, worker, 1).await.unwrap().remove(0);
-    assert_eq!(fixed.wire_version, 2);
+    assert_eq!(fixed.wire_version, 3);
     assert!(fixed.slot_id.is_none());
     relay.mode.store(0, Ordering::SeqCst);
     let outcome = send_job_via(pool, worker, &fixed, &AtomicBool::new(false), relay)
@@ -1901,7 +1924,7 @@ async fn observed_new_delivery(
             .fetch_one(pool)
             .await
             .unwrap();
-    let attached = v2::RelayMessage::parse(&frozen, job.raw_close_unix)
+    let attached = v3::RelayMessage::parse(&frozen, job.expires_at_unix)
         .unwrap()
         .attachment
         .unwrap()

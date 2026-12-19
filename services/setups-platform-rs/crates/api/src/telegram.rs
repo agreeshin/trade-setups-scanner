@@ -7,14 +7,26 @@ use serde_json::json;
 use setups_db::telegram::{self as db,TelegramConfig,TelegramStatusUpdate,TelegramTestAttempt,TelegramTestResult,TelegramReason};
 use std::{sync::Arc,time::Duration};
 
+mod channels;
+
 /// Single typed transport boundary, implemented by the startup adapter around
 /// the worker's authenticated/pinned relay client. No raw external errors here.
 pub trait TelegramTransport:Send+Sync {
     fn secret_configured(&self)->bool;
     fn probe<'a>(&'a self,config:&'a TelegramConfig)->BoxFuture<'a,TelegramStatusUpdate>;
     fn test<'a>(&'a self,attempt:&'a TelegramTestAttempt)->BoxFuture<'a,TelegramTestResult>;
+    fn channels<'a>(&'a self,config:&'a TelegramConfig,command:Option<serde_json::Value>)
+        ->BoxFuture<'a,Result<serde_json::Value,channels::RelayError>>;
+    fn test_channel<'a>(&'a self,attempt:&'a TelegramTestAttempt,channel_id:&'a str)
+        ->BoxFuture<'a,TelegramTestResult>;
 }
-pub struct TelegramState {pub pool:sqlx::PgPool,pub auth:Arc<SessionAuth>,pub transport:Arc<dyn TelegramTransport>}
+pub use channels::RelayError;
+pub struct TelegramState {pub pool:sqlx::PgPool,pub auth:Arc<SessionAuth>,pub transport:Arc<dyn TelegramTransport>,registry:tokio::sync::Mutex<()>}
+impl TelegramState {
+    pub fn new(pool:sqlx::PgPool,auth:Arc<SessionAuth>,transport:Arc<dyn TelegramTransport>)->Self {
+        Self {pool,auth,transport,registry:tokio::sync::Mutex::new(())}
+    }
+}
 #[derive(Deserialize)]
 #[serde(rename_all="camelCase",deny_unknown_fields)]
 struct ConfigBody {enabled:bool,endpoint_url:String,expected_revision:i64}
@@ -26,7 +38,7 @@ struct RevisionBody {expected_revision:i64}
 struct TestBody {expected_revision:i64,request_id:String}
 fn error(status:StatusCode,code:&str)->Response {(status,[("cache-control","no-store")],Json(json!({"error":code}))).into_response()}
 fn internal(error_value:setups_db::DbError)->Response {
-    eprintln!("[telegram-api] database operation failed: {}",error_value.to_string().chars().take(240).collect::<String>());
+    eprintln!("[telegram-api] database operation failed: {}",setups_db::diagnostics::db_error_code(&error_value));
     error(StatusCode::INTERNAL_SERVER_ERROR,"telegram_relay_database_error")
 }
 fn origin(value:&str,enabled:bool)->Option<String> {
@@ -52,6 +64,17 @@ async fn put_settings(State(state):State<Arc<TelegramState>>,headers:HeaderMap,b
     let Ok(Json(body))=body else{return error(StatusCode::BAD_REQUEST,"invalid_telegram_relay_config");};
     let Some(endpoint)=origin(&body.endpoint_url,body.enabled) else{return error(StatusCode::BAD_REQUEST,"invalid_telegram_relay_origin");};
     if body.expected_revision<0 {return error(StatusCode::BAD_REQUEST,"invalid_settings_revision");}
+    let Ok(_guard)=state.registry.try_lock() else{return error(StatusCode::CONFLICT,"telegram_registry_busy");};
+    // Opaque channel IDs belong to one relay. Never carry configured routes
+    // across an origin change, including the interval before the next sync.
+    let current=match db::get_config(&state.pool).await {Ok(value)=>value,Err(value)=>return internal(value)};
+    if current.endpoint_url!=endpoint && !current.endpoint_url.is_empty() {
+        match channels::saved_registry(&state).await {
+            Ok(value) if value["channels"].as_array().is_some_and(Vec::is_empty)=>{},
+            Ok(_)=>return error(StatusCode::CONFLICT,"telegram_registry_origin_in_use"),
+            Err(value)=>return internal(value),
+        }
+    }
     match db::set_config(&state.pool,body.expected_revision,body.enabled,&endpoint).await {
         Ok(db::ConfigUpdate::Updated(_))=>envelope(&state).await,
         Ok(db::ConfigUpdate::Stale)=>error(StatusCode::CONFLICT,"telegram_relay_settings_stale"),
@@ -104,5 +127,6 @@ async fn test(State(state):State<Arc<TelegramState>>,headers:HeaderMap,body:Resu
 pub fn telegram_router(state:Arc<TelegramState>)->Router {
     Router::new().route("/v1/telegram-relay",get(get_settings).put(put_settings))
         .route("/v1/telegram-relay/probe",post(probe)).route("/v1/telegram-relay/test",post(test))
+        .merge(channels::router())
         .layer(DefaultBodyLimit::max(4096)).with_state(state)
 }

@@ -2,7 +2,7 @@ use axum::{Router,body::Body,http::{Request,StatusCode}};
 use futures::future::BoxFuture;
 use http_body_util::BodyExt;
 use serde_json::{Value,json};
-use setups_api::{SessionAuth,telegram::{TelegramState,TelegramTransport,telegram_router}};
+use setups_api::{SessionAuth,telegram::{RelayError,TelegramState,TelegramTransport,telegram_router}};
 use setups_db::telegram::{self as db,TelegramConfig,TelegramStatusUpdate,TelegramTestAttempt,TelegramTestResult,TelegramReason};
 use sqlx::{PgPool,postgres::{PgConnectOptions,PgPoolOptions}};
 use std::{str::FromStr,sync::{Arc,atomic::{AtomicBool,AtomicUsize,Ordering}}};
@@ -11,6 +11,7 @@ struct Transport {
     pool:PgPool,configured:bool,probes:AtomicUsize,tests:AtomicUsize,switch:AtomicBool,
     delay_test:AtomicBool,test_started:tokio::sync::Notify,test_release:tokio::sync::Notify,
     test_posts:AtomicUsize,test_target:std::sync::Mutex<Option<String>>,
+    registry:std::sync::Mutex<Option<Value>>,registry_calls:AtomicUsize,
 }
 impl TelegramTransport for Transport {
     fn secret_configured(&self)->bool {self.configured}
@@ -26,10 +27,106 @@ impl TelegramTransport for Transport {
         let raw:Value=serde_json::from_slice(&attempt.request_body).unwrap();assert_eq!(raw["text"],"Telegram relay delivery test.");assert_eq!(raw["id"],attempt.delivery_id);
         TelegramTestResult {request_id:attempt.request_id.clone(),state:"unknown".into(),reason:Some(TelegramReason::new("delivery_unconfirmed","Delivery could not be confirmed."))}
     })}
+    fn channels<'a>(&'a self,_:&'a TelegramConfig,command:Option<Value>)->BoxFuture<'a,Result<Value,RelayError>> {
+        Box::pin(async move {
+            self.registry_calls.fetch_add(1,Ordering::SeqCst);
+            let registry=self.registry.lock().unwrap();
+            assert!(registry.is_some(),"unexpected v3 registry egress");
+            if command.is_some() { return Err(RelayError {status:None,uncertain:true}); }
+            Ok(registry.clone().unwrap())
+        })
+    }
+    fn test_channel<'a>(&'a self,_:&'a TelegramTestAttempt,_:&'a str)->BoxFuture<'a,TelegramTestResult> {
+        Box::pin(async { panic!("unexpected v3 message egress") })
+    }
 }
 fn state(pool:PgPool,configured:bool)->(Arc<TelegramState>,Arc<Transport>) {
-    let transport=Arc::new(Transport {pool:pool.clone(),configured,probes:AtomicUsize::new(0),tests:AtomicUsize::new(0),switch:AtomicBool::new(false),delay_test:AtomicBool::new(false),test_started:tokio::sync::Notify::new(),test_release:tokio::sync::Notify::new(),test_posts:AtomicUsize::new(0),test_target:std::sync::Mutex::new(None)});
-    (Arc::new(TelegramState {pool,auth:Arc::new(SessionAuth::new(&["test-key".into()])),transport:transport.clone()}),transport)
+    let transport=Arc::new(Transport {pool:pool.clone(),configured,probes:AtomicUsize::new(0),tests:AtomicUsize::new(0),switch:AtomicBool::new(false),delay_test:AtomicBool::new(false),test_started:tokio::sync::Notify::new(),test_release:tokio::sync::Notify::new(),test_posts:AtomicUsize::new(0),test_target:std::sync::Mutex::new(None),registry:std::sync::Mutex::new(None),registry_calls:AtomicUsize::new(0)});
+    (Arc::new(TelegramState::new(pool,Arc::new(SessionAuth::new(&["test-key".into()])),transport.clone())),transport)
+}
+
+#[tokio::test]
+async fn channel_routes_reject_missing_auth_cross_site_and_invalid_payloads_before_io() {
+    let pool = PgPoolOptions::new().connect_lazy("postgres://unused:unused@127.0.0.1:1/unused_test").unwrap();
+    let (state, _) = state(pool, true);
+    let setups_api::auth::PostSessionResult::Issued {token,..}=state.auth.post_session(Some("test-key"),setups_api::now_ms()) else {panic!("fixture login")};
+    let router = telegram_router(state);
+    let endpoints = [
+        ("GET", "/v1/telegram/channels"), ("GET", "/v1/telegram/setups/7"),
+        ("POST", "/v1/telegram/channels"), ("POST", "/v1/telegram/channels/sync"),
+        ("PUT", "/v1/telegram/channels/channel-1"), ("DELETE", "/v1/telegram/channels/channel-1"),
+        ("POST", "/v1/telegram/channels/channel-1/probe"), ("POST", "/v1/telegram/channels/channel-1/test"),
+        ("PUT", "/v1/telegram/routes/price_volume_spike"),
+    ];
+    for (method, path) in endpoints {
+        let response = router.clone().oneshot(Request::builder().method(method).uri(path)
+            .header("content-type", "application/json").body(Body::from("{}")).unwrap()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{method} {path}");
+        if method != "GET" {
+            let response = router.clone().oneshot(Request::builder().method(method).uri(path)
+                .header("x-platform-request", "1").header("sec-fetch-site", "cross-site")
+                .header("cookie", format!("{}={token}", setups_api::COOKIE_NAME))
+                .header("content-type", "application/json").body(Body::from("{}")).unwrap()).await.unwrap();
+            assert_eq!(response.status(), StatusCode::FORBIDDEN, "{method} {path}");
+        }
+    }
+    let response = router.clone().oneshot(Request::builder().uri("/v1/telegram/channels/sync")
+        .header("x-api-key", "test-key").body(Body::empty()).unwrap()).await.unwrap();
+    assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
+    let id = "33333333-3333-4333-8333-333333333333";
+    for (method, path, body) in [
+        ("POST", "/v1/telegram/channels", json!({"name":"test","chatId":"-00001","requestId":id})),
+        ("POST", "/v1/telegram/channels", json!({"name":"test","requestId":id})),
+        ("PUT", "/v1/telegram/channels/channel-1", json!({"name":"test","requestId":id,"token":"forbidden"})),
+        ("POST", "/v1/telegram/channels/channel-1/probe", json!({"requestId":id,"chatId":"-12345"})),
+        ("POST", "/v1/telegram/channels/channel-1/test", json!({"requestId":id,"channelId":"channel-2"})),
+        ("PUT", "/v1/telegram/routes/price_volume_spike", json!({"channelIds":["test"],"mode":"unsupported"})),
+        ("GET", "/v1/telegram/setups/0", Value::Null),
+    ] {
+        assert_eq!(request(&router,method,path,body).await.0, StatusCode::BAD_REQUEST);
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires isolated TEST_DATABASE_URL ending in _test"]
+async fn channel_sync_is_explicit_recovers_a_lost_reply_and_rejects_an_invalid_snapshot() {
+    let fixture = TestDb::new().await;
+    let pool = fixture.pool.clone();
+    let result = tokio::spawn(async move {
+        let (app, transport) = state(pool, true);
+        let router = telegram_router(app);
+        assert_eq!(request(&router,"PUT","/v1/telegram-relay",json!({"enabled":false,"endpointUrl":"https://relay.example/","expectedRevision":0})).await.0, StatusCode::OK);
+        let before = request(&router,"GET","/v1/telegram/channels",Value::Null).await;
+        assert_eq!(before.0, StatusCode::OK);
+        assert_eq!(before.1["channels"], json!([]));
+        assert_eq!(transport.registry_calls.load(Ordering::SeqCst), 0);
+
+        let item = json!({"id":"b175f6fe-a34a-42a8-88d5-92a5bd4655db","name":"Main","telegramTitle":"Example","maskedChatId":"-100*****6789","status":"ready","isDefault":true});
+        *transport.registry.lock().unwrap() = Some(json!([item]));
+        let create = request(&router,"POST","/v1/telegram/channels",json!({"name":"Main","chatId":"-100123456789","requestId":"8a9704f4-abdd-49e3-981d-52dbe8489b22"})).await;
+        assert_eq!(create,(StatusCode::BAD_GATEWAY,json!({"error":"telegram_registry_sync_required"})));
+        assert_eq!(request(&router,"GET","/v1/telegram/channels",Value::Null).await,before);
+        assert_eq!(transport.registry_calls.load(Ordering::SeqCst), 1);
+
+        let synced = request(&router,"POST","/v1/telegram/channels/sync",Value::Null).await;
+        assert_eq!(synced.0, StatusCode::OK);
+        assert_eq!(synced.1["channels"][0]["id"], item["id"]);
+        assert_eq!(synced.1["channels"][0]["maskedChatId"], item["maskedChatId"]);
+        assert!(synced.1["channels"][0]["algorithmIds"].is_array());
+
+        let mut bad_item = item.clone();
+        bad_item["chatId"] = json!("-100123456789");
+        *transport.registry.lock().unwrap() = Some(json!([bad_item]));
+        assert_eq!(request(&router,"POST","/v1/telegram/channels/sync",Value::Null).await,
+            (StatusCode::BAD_GATEWAY,json!({"error":"telegram_registry_sync_required"})));
+        assert_eq!(request(&router,"GET","/v1/telegram/channels",Value::Null).await,synced);
+        let settings = request(&router,"GET","/v1/telegram-relay",Value::Null).await;
+        assert_eq!(settings.1["settings"]["enabled"], false);
+        assert_eq!(transport.registry_calls.load(Ordering::SeqCst), 3);
+        assert_eq!(transport.test_posts.load(Ordering::SeqCst), 0);
+    }).await;
+    fixture.cleanup().await;
+    result.expect("v3 registry reconciliation fixture failed after cleanup");
 }
 async fn request(router:&Router,method:&str,path:&str,body:Value)->(StatusCode,Value) {
     let response=router.clone().oneshot(Request::builder().method(method).uri(path).header("x-api-key","test-key").header("content-type","application/json").body(Body::from(body.to_string())).unwrap()).await.unwrap();

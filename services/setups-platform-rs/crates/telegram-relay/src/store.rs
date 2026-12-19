@@ -1,7 +1,9 @@
-//! Metadata only. Every SQLite operation finishes before any Telegram await.
+//! Private destination registry and receipts. No message bodies or media.
 //! A process-wide single connection has bounded admitted callers and no queue of
 //! payloads. DELETE journal avoids an independently growing WAL file.
 use crate::RelayError;
+mod registry;
+pub(crate) use registry::{Change, RegistryResult};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::{
     path::Path,
@@ -61,7 +63,7 @@ impl Store {
         {
             return Err(RelayError::Config("store_limits_invalid"));
         }
-        let connection = Connection::open(path).map_err(|_| RelayError::Storage)?;
+        let mut connection = Connection::open(path).map_err(|_| RelayError::Storage)?;
         connection
             .busy_timeout(Duration::from_millis(500))
             .map_err(|_| RelayError::Storage)?;
@@ -104,6 +106,7 @@ impl Store {
             Some((1, bot, chat)) if bot == bot_id && chat == chat_id => {}
             _ => return Err(RelayError::Config("state_destination_mismatch")),
         }
+        registry::upgrade(&mut connection, chat_id)?;
         Ok(Self {
             connection: Arc::new(Mutex::new(connection)),
             slots: Arc::new(tokio::sync::Semaphore::new(4)),
@@ -202,7 +205,8 @@ impl Store {
         self.operation(move|connection|{
             let deleted=connection.execute("DELETE FROM receipts WHERE id IN(SELECT id FROM receipts WHERE retain_until < ?1 AND lease_until < ?1 LIMIT 256)",[now]).map_err(|_|RelayError::Storage)?;
             let attempts=connection.execute("DELETE FROM post_attempts WHERE nonce IN(SELECT nonce FROM post_attempts WHERE valid_until < ?1 LIMIT 256)",[now]).map_err(|_|RelayError::Storage)?;
-            connection.execute_batch("PRAGMA incremental_vacuum(256)").map_err(|_|RelayError::Storage)?;Ok(deleted+attempts)
+            let commands=connection.execute("DELETE FROM channel_commands WHERE request_id IN(SELECT request_id FROM channel_commands WHERE retain_until < ?1 LIMIT 256)",[now]).map_err(|_|RelayError::Storage)?;
+            connection.execute_batch("PRAGMA incremental_vacuum(256)").map_err(|_|RelayError::Storage)?;Ok(deleted+attempts+commands)
         }).await
     }
     pub async fn health(&self) -> Result<(), RelayError> {

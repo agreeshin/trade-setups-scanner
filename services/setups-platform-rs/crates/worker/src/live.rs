@@ -217,12 +217,12 @@ pub fn start_live_runtime(data_pool: PgPool, control_pool: PgPool, market_url: S
             crate::adaptive::adaptive_live_loop(
                 data_pool.clone(),
                 control_pool,
-                setups_mdclient::MarketDataClient::new(market_url, market_key).with_fresh_pressure(pressure),
+                setups_mdclient::MarketDataClient::new(&market_url, &market_key).with_fresh_pressure(pressure),
                 task_stopped.clone(),
                 task_notify.clone(),
                 try_extra
             ),
-            crate::telegram::run(data_pool, task_stopped, task_notify),
+            crate::telegram::run(data_pool, task_stopped, task_notify, MarketDataClient::new(market_url, market_key)),
         );
     });
     LiveHandle {

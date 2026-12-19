@@ -1,6 +1,6 @@
 use crate::{
     RelayError,
-    store::{Claim, Completion, PostAttempt, Store},
+    store::{Change, Claim, Completion, PostAttempt, RegistryResult, Store},
     telegram::{Telegram, TelegramError},
 };
 use axum::{
@@ -71,10 +71,10 @@ impl DeliveryMessage {
             Self::V2(message, _) => message.validate_expiry(now).map_err(|error| error.code()),
         }
     }
-    async fn send(self, telegram: &Telegram) -> Result<i64, TelegramError> {
+    async fn send(self, telegram: &Telegram, chat_id: i64) -> Result<i64, TelegramError> {
         match self {
             Self::V1(message) => telegram.send(&message.text).await,
-            Self::V2(message, png) => telegram.send_rich(&message, png).await,
+            Self::V2(message, png) => telegram.send_rich(chat_id, &message, png).await,
         }
     }
 }
@@ -116,6 +116,9 @@ impl App {
             .route(protocol::STATUS_PATH, any(handle))
             .route(protocol::v2::MESSAGES_PATH, any(handle))
             .route(protocol::v2::STATUS_PATH, any(handle))
+            .route(protocol::v3::MESSAGES_PATH, any(handle))
+            .route(protocol::v3::STATUS_PATH, any(handle))
+            .route(protocol::v3::CHANNELS_PATH, any(handle))
             .with_state(self.clone())
     }
     async fn status(&self) -> Result<RelayStatus, RelayError> {
@@ -138,6 +141,118 @@ impl App {
         probe.cached = Some((Instant::now(), status.clone()));
         Ok(status)
     }
+    async fn channels(
+        &self,
+        command: protocol::v3::ChannelCommand,
+        digest: String,
+        attempt: PostAttempt,
+    ) -> Result<protocol::v3::ChannelsResponse, Failure> {
+        let now = (self.clock)();
+        let request_id = command.request_id().to_owned();
+        if let protocol::v3::ChannelCommand::List { .. } = command {
+            return self
+                .store
+                .channels(request_id)
+                .await
+                .map_err(Failure::storage);
+        }
+        let registry = self
+            .store
+            .registry_attempt(request_id.clone(), digest.clone(), attempt, now)
+            .await
+            .map_err(Failure::storage)?;
+        match registry {
+            RegistryResult::Proceed => {}
+            RegistryResult::Applied | RegistryResult::Replay => {
+                return self
+                    .store
+                    .channels(request_id)
+                    .await
+                    .map_err(Failure::storage);
+            }
+            RegistryResult::Conflict => return Err(Failure::new(409, "request_conflict", None)),
+            RegistryResult::Full => {
+                return Err(Failure::new(503, "registry_capacity", Some(30)));
+            }
+            RegistryResult::Missing => return Err(Failure::new(404, "channel_not_found", None)),
+        }
+        let change = match command {
+            protocol::v3::ChannelCommand::Create { chat_id, name, .. } => {
+                let chat = chat_id.parse::<i64>().expect("validated channel command");
+                let title = self.telegram.inspect(chat).await.map_err(telegram_failure)?;
+                Change::Create { chat, name, title }
+            }
+            protocol::v3::ChannelCommand::Update {
+                channel_id,
+                name,
+                chat_id,
+                ..
+            } => {
+                let old = self
+                    .store
+                    .destination(channel_id.clone())
+                    .await
+                    .map_err(Failure::storage)?
+                    .ok_or_else(|| Failure::new(404, "channel_not_found", None))?;
+                match chat_id {
+                    Some(chat_id) => {
+                        let chat = chat_id.parse::<i64>().expect("validated channel command");
+                        let title = self.telegram.inspect(chat).await.map_err(telegram_failure)?;
+                        Change::Update { id: channel_id, old, chat, name, title: Some(title) }
+                    }
+                    None => Change::Update { id: channel_id, old, chat: old, name, title: None },
+                }
+            }
+            protocol::v3::ChannelCommand::Delete { channel_id, .. } => Change::Delete(channel_id),
+            protocol::v3::ChannelCommand::Probe { channel_id, .. } => {
+                let chat = self
+                    .store
+                    .destination(channel_id.clone())
+                    .await
+                    .map_err(Failure::storage)?
+                    .ok_or_else(|| Failure::new(404, "channel_not_found", None))?;
+                let inspected = self.telegram.inspect(chat).await;
+                let title = inspected.as_ref().ok().cloned();
+                let change = Change::Probe { id: channel_id, title };
+                let applied = self
+                    .store
+                    .change(request_id.clone(), digest.clone(), change, now)
+                    .await
+                    .map_err(Failure::storage)?;
+                if let Err(error) = inspected {
+                    return Err(telegram_failure(error));
+                }
+                return match applied {
+                    RegistryResult::Applied | RegistryResult::Replay => self
+                        .store
+                        .channels(request_id)
+                        .await
+                        .map_err(Failure::storage),
+                    RegistryResult::Conflict => Err(Failure::new(409, "channel_conflict", None)),
+                    RegistryResult::Missing => Err(Failure::new(404, "channel_not_found", None)),
+                    RegistryResult::Full => Err(Failure::new(503, "registry_capacity", Some(30))),
+                    RegistryResult::Proceed => Err(Failure::new(500, "internal_error", None)),
+                };
+            }
+            protocol::v3::ChannelCommand::List { .. } => unreachable!("list handled above"),
+        };
+        let applied = self
+            .store
+            .change(request_id.clone(), digest, change, now)
+            .await
+            .map_err(Failure::storage)?;
+        match applied {
+            RegistryResult::Applied | RegistryResult::Replay => self
+                .store
+                .channels(request_id)
+                .await
+                .map_err(Failure::storage),
+            RegistryResult::Conflict => Err(Failure::new(409, "channel_conflict", None)),
+            RegistryResult::Missing => Err(Failure::new(404, "channel_not_found", None)),
+            RegistryResult::Full => Err(Failure::new(503, "registry_capacity", Some(30))),
+            RegistryResult::Proceed => Err(Failure::new(500, "internal_error", None)),
+        }
+    }
     fn actual_send_status(&self, result: Result<(), TelegramError>) {
         // Never wait behind an external status probe after committing a receipt.
         if let Ok(mut probe) = self.probe.try_lock() {
@@ -158,6 +273,7 @@ impl App {
         message: DeliveryMessage,
         hash: String,
         attempt: PostAttempt,
+        chat_id: i64,
     ) -> Result<RelayMessageResponse, Failure> {
         let now = (self.clock)();
         let id = message.id().to_owned();
@@ -230,7 +346,7 @@ impl App {
                 .map_err(Failure::storage)?;
             return Err(Failure::new(400, error, None));
         }
-        match message.send(&self.telegram).await {
+        match message.send(&self.telegram, chat_id).await {
             Ok(telegram_id) => {
                 self.store
                     .finish(
@@ -288,6 +404,15 @@ struct Failure {
     code: &'static str,
     retry: Option<u32>,
 }
+fn telegram_failure(error: TelegramError) -> Failure {
+    match error {
+        TelegramError::Permission | TelegramError::Rejected => {
+            Failure::new(403, error.code(), None)
+        }
+        TelegramError::RateLimited(after) => Failure::new(429, error.code(), Some(after)),
+        _ => Failure::new(503, error.code(), Some(1)),
+    }
+}
 impl Failure {
     fn new(status: u16, code: &'static str, retry: Option<u32>) -> Self {
         Self {
@@ -318,11 +443,24 @@ fn auth_headers(headers: &HeaderMap) -> Option<RequestAuth> {
 }
 async fn handle(State(app): State<Arc<App>>, request: Request<Body>) -> Response {
     let start = Instant::now();
+    let path = request
+        .uri()
+        .path_and_query()
+        .map(|p| p.as_str())
+        .unwrap_or("")
+        .to_owned();
     let version = if matches!(
-        request.uri().path(),
+        path.as_str(),
         protocol::v2::STATUS_PATH | protocol::v2::MESSAGES_PATH
     ) {
         2
+    } else if matches!(
+        path.as_str(),
+        protocol::v3::STATUS_PATH
+            | protocol::v3::MESSAGES_PATH
+            | protocol::v3::CHANNELS_PATH
+    ) {
+        3
     } else {
         1
     };
@@ -333,20 +471,15 @@ async fn handle(State(app): State<Arc<App>>, request: Request<Body>) -> Response
         return unsigned_error(version, 503, "relay_busy");
     };
     let method = request.method().as_str().to_owned();
-    let path = request
-        .uri()
-        .path_and_query()
-        .map(|p| p.as_str())
-        .unwrap_or("")
-        .to_owned();
     let body = match tokio::time::timeout(
         Duration::from_secs(2),
         to_bytes(
             request.into_body(),
-            if version == 2 {
-                protocol::v2::MAX_BODY_BYTES
-            } else {
-                protocol::MAX_BODY_BYTES
+            match (version, path.as_str()) {
+                (2, _) => protocol::v2::MAX_BODY_BYTES,
+                (3, protocol::v3::CHANNELS_PATH) => protocol::v3::MAX_COMMAND_BYTES,
+                (3, _) => protocol::v3::MAX_REQUEST_BODY_BYTES,
+                _ => protocol::MAX_BODY_BYTES,
             },
         ),
     )
@@ -356,16 +489,79 @@ async fn handle(State(app): State<Arc<App>>, request: Request<Body>) -> Response
         Ok(Err(_)) => return unsigned_error(version, 413, "body_too_large"),
         Ok(Ok(body)) => body,
     };
-    let verified = if version == 2 {
-        protocol::v2::verify_request(&app.key, &method, &path, &auth, &body, (app.clock)()).is_ok()
-    } else {
-        protocol::verify_request(&app.key, &method, &path, &auth, &body, (app.clock)()).is_ok()
+    let verified = match version {
+        2 => protocol::v2::verify_request(
+            &app.key,
+            &method,
+            &path,
+            &auth,
+            &body,
+            (app.clock)(),
+        )
+        .is_ok(),
+        3 => protocol::v3::verify_request(
+            &app.key,
+            &method,
+            &path,
+            &auth,
+            &body,
+            (app.clock)(),
+        )
+        .is_ok(),
+        _ => protocol::verify_request(
+            &app.key,
+            &method,
+            &path,
+            &auth,
+            &body,
+            (app.clock)(),
+        )
+        .is_ok(),
     };
     if !verified {
         return unsigned_error(version, 401, "unauthorized");
     }
     let response = if app.stopping.load(Ordering::Acquire) {
         signed_error(&app, &auth, Failure::new(503, "relay_stopping", Some(1)))
+    } else if path.as_str() == protocol::v3::STATUS_PATH {
+        match app.status().await {
+            Ok(status) => {
+                let status = protocol::v3::RelayStatus {
+                    version: protocol::v3::VERSION,
+                    capabilities: protocol::v3::CAPABILITIES
+                        .into_iter()
+                        .map(str::to_owned)
+                        .collect(),
+                    telegram_ready: status.telegram_ready,
+                    checked_at: status.checked_at,
+                    error: status.error,
+                };
+                signed(&app, &auth, 200, &status)
+            }
+            Err(error) => signed_error(&app, &auth, Failure::storage(error)),
+        }
+    } else if path.as_str() == protocol::v3::CHANNELS_PATH {
+        let digest = protocol::body_sha256(&body);
+        let command = protocol::v3::ChannelCommand::parse(&body)
+            .map_err(|error| Failure::new(400, error.code(), None));
+        drop(body);
+        match command {
+            Err(error) => signed_error(&app, &auth, error),
+            Ok(command) => match app
+                .channels(
+                    command,
+                    digest,
+                    PostAttempt {
+                        nonce: auth.nonce.clone(),
+                        signed_timestamp: auth.timestamp.parse().expect("verified timestamp"),
+                    },
+                )
+                .await
+            {
+                Ok(channels) => signed(&app, &auth, 200, &channels),
+                Err(error) => signed_error(&app, &auth, error),
+            },
+        }
     } else if matches!(
         path.as_str(),
         protocol::STATUS_PATH | protocol::v2::STATUS_PATH
@@ -384,6 +580,65 @@ async fn handle(State(app): State<Arc<App>>, request: Request<Body>) -> Response
                 signed(&app, &auth, 200, &status)
             }
             Err(error) => signed_error(&app, &auth, Failure::storage(error)),
+        }
+    } else if path.as_str() == protocol::v3::MESSAGES_PATH {
+        let parsed = protocol::v3::RelayMessage::parse(&body, (app.clock)())
+            .map_err(|error| error.code());
+        let hash = protocol::body_sha256(&body);
+        drop(body);
+        match parsed {
+            Err(code) => signed_error(&app, &auth, Failure::new(400, code, None)),
+            Ok(message) => {
+                let channel_id = message.channel_id.clone();
+                let chat_id = match app.store.destination(channel_id.clone()).await {
+                    Ok(Some(chat_id)) => chat_id,
+                    Ok(None) => {
+                        return signed_error(
+                            &app,
+                            &auth,
+                            Failure::new(404, "channel_not_registered", None),
+                        );
+                    }
+                    Err(error) => return signed_error(&app, &auth, Failure::storage(error)),
+                };
+                let v2_message = protocol::v2::RelayMessage {
+                    version: protocol::v2::VERSION,
+                    id: message.id,
+                    text: message.text,
+                    entities: message.entities,
+                    expires_at: message.expires_at,
+                    attachment: message.attachment,
+                };
+                let delivery = DeliveryMessage::rich(v2_message)
+                    .map_err(|error| error.code());
+                match delivery {
+                    Err(code) => signed_error(&app, &auth, Failure::new(400, code, None)),
+                    Ok(delivery) => match app
+                        .message(
+                            delivery,
+                            hash,
+                            PostAttempt {
+                                nonce: auth.nonce.clone(),
+                                signed_timestamp: auth.timestamp.parse().expect("verified timestamp"),
+                            },
+                            chat_id,
+                        )
+                        .await
+                    {
+                        Ok(receipt) => {
+                            let receipt = protocol::v3::RelayMessageResponse {
+                                version: protocol::v3::VERSION,
+                                id: receipt.id,
+                                channel_id,
+                                outcome: receipt.outcome,
+                                telegram_message_id: receipt.telegram_message_id,
+                            };
+                            signed(&app, &auth, 200, &receipt)
+                        }
+                        Err(error) => signed_error(&app, &auth, error),
+                    },
+                }
+            }
         }
     } else {
         let parsed = if version == 2 {
@@ -409,6 +664,7 @@ async fn handle(State(app): State<Arc<App>>, request: Request<Body>) -> Response
                         nonce: auth.nonce.clone(),
                         signed_timestamp: auth.timestamp.parse().expect("verified timestamp"),
                     },
+                    app.telegram.chat_id,
                 )
                 .await
             {
@@ -430,14 +686,14 @@ fn signed_error(app: &App, auth: &RequestAuth, error: Failure) -> Response {
         auth,
         error.status,
         &RelayErrorResponse {
-            version: if auth.version == "2" { 2 } else { 1 },
+            version: wire_version(auth),
             code: error.code.into(),
             retry_after: error.retry,
         },
     )
 }
 fn signed(app: &App, auth: &RequestAuth, status: u16, value: &impl Serialize) -> Response {
-    let version = if auth.version == "2" { 2 } else { 1 };
+    let version = wire_version(auth);
     let Ok(body) = serde_json::to_vec(value) else {
         return unsigned_error(version, 500, "internal_error");
     };
@@ -445,10 +701,10 @@ fn signed(app: &App, auth: &RequestAuth, status: u16, value: &impl Serialize) ->
     if body.len() > protocol::MAX_BODY_BYTES {
         return unsigned_error(version, 500, "internal_error");
     }
-    let mac = if version == 2 {
-        protocol::v2::sign_response(&app.key, &auth.nonce, status, &body).ok()
-    } else {
-        protocol::sign_response(&app.key, &auth.nonce, status, &body).ok()
+    let mac = match version {
+        2 => protocol::v2::sign_response(&app.key, &auth.nonce, status, &body).ok(),
+        3 => protocol::v3::sign_response(&app.key, &auth.nonce, status, &body).ok(),
+        _ => protocol::sign_response(&app.key, &auth.nonce, status, &body).ok(),
     };
     let Some(mac) = mac else {
         return unsigned_error(version, 500, "internal_error");
@@ -466,6 +722,13 @@ fn signed(app: &App, auth: &RequestAuth, status: u16, value: &impl Serialize) ->
         );
     }
     response
+}
+fn wire_version(auth: &RequestAuth) -> u8 {
+    match auth.version.as_str() {
+        "2" => 2,
+        "3" => 3,
+        _ => 1,
+    }
 }
 fn unsigned_error(version: u8, status: u16, code: &'static str) -> Response {
     (

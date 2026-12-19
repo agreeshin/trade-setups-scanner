@@ -46,6 +46,7 @@ const TRIANGLE_ACTIVE_CHECKPOINTS: &str = "0051_triangle_active_checkpoints.sql"
 const TRIANGLE_ADAPTIVE_IDENTITY: &str = "0052_triangle_adaptive_identity.sql";
 const ADAPTIVE_NOTIFICATION_TTL: &str = "0053_adaptive_notification_ttl.sql";
 const TRIANGLE_STUDY_ACTUAL_CONTINUOUS: &str = "0054_triangle_study_actual_continuous.sql";
+const TELEGRAM_ROUTES: &str = "0055_telegram_routes.sql";
 #[cfg(test)]
 #[path = "native_hot_schema_tests.rs"]
 mod native_hot_schema_tests;
@@ -95,6 +96,7 @@ const MIGRATIONS: &[&str] = &[
     TRIANGLE_ADAPTIVE_IDENTITY,
     ADAPTIVE_NOTIFICATION_TTL,
     TRIANGLE_STUDY_ACTUAL_CONTINUOUS,
+    TELEGRAM_ROUTES,
 ];
 
 fn migration_source(name: &str) -> &'static str {
@@ -150,6 +152,7 @@ fn migration_source(name: &str) -> &'static str {
         TRIANGLE_ADAPTIVE_IDENTITY => include_str!("../migrations/0052_triangle_adaptive_identity.sql"),
         ADAPTIVE_NOTIFICATION_TTL => include_str!("../migrations/0053_adaptive_notification_ttl.sql"),
         TRIANGLE_STUDY_ACTUAL_CONTINUOUS => include_str!("../migrations/0054_triangle_study_actual_continuous.sql"),
+        TELEGRAM_ROUTES => include_str!("../migrations/0055_telegram_routes.sql"),
         other => unreachable!("unknown migration {other}"),
     }
 }
@@ -281,6 +284,7 @@ mod tests {
                 TRIANGLE_ADAPTIVE_IDENTITY,
                 ADAPTIVE_NOTIFICATION_TTL,
                 TRIANGLE_STUDY_ACTUAL_CONTINUOUS,
+                TELEGRAM_ROUTES,
             ]
         );
         let source = migration_source(RUN_NAMES);

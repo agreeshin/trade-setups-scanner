@@ -1,5 +1,6 @@
 //! Independent bounded Telegram delivery. No network or secrets enter this module.
 use crate::DbError;
+pub mod routes;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -65,6 +66,9 @@ impl TelegramReason {
 }
 #[derive(Debug, Clone)]
 pub struct TelegramJob {
+    pub channel_id: Option<String>,
+    pub target: Option<i64>,
+    pub waiting: bool,
     pub id: i64,
     pub setup_id: i64,
     pub delivery_id: String,
@@ -187,11 +191,6 @@ pub async fn set_config(
         .ok_or_else(|| DbError::Json("Telegram settings revision overflow".into()))?;
     sqlx::query("update telegram_relay_config set enabled=$1,endpoint_url=$2,revision=$3,state='unknown',telegram_channel='unknown',checked_at=null,reason=null,updated_at=clock_timestamp() where id=1")
         .bind(enabled).bind(endpoint).bind(next).execute(&mut *tx).await?;
-    if enabled {
-        // Never reroute attempted work. Untouched jobs retain identity/raw body/TTL.
-        sqlx::query("update telegram_delivery_outbox set endpoint_url=$1,settings_revision=$2 where attempts=0 and lease_owner is null")
-            .bind(endpoint).bind(next).execute(&mut *tx).await?;
-    }
     cleanup(&mut tx).await?;
     tx.commit().await?;
     Ok(ConfigUpdate::Updated(TelegramConfig {
@@ -445,6 +444,9 @@ fn valid_worker(worker: &str) -> Result<(), DbError> {
 }
 fn job(row: sqlx::postgres::PgRow) -> Result<TelegramJob, DbError> {
     Ok(TelegramJob {
+        channel_id: row.try_get("channel_id")?,
+        target: row.try_get("target")?,
+        waiting: row.try_get("waiting")?,
         id: row.try_get("id")?,
         setup_id: i64::from(row.try_get::<i32, _>("setup_id")?),
         delivery_id: row.try_get("delivery_id")?,
@@ -476,7 +478,7 @@ async fn cleanup(tx: &mut Transaction<'_, Postgres>) -> Result<(), DbError> {
     // truncated. Lease deadlines, backoff and rate limits remain precise.
     // Keep unexpired active leases until the worker finishes/loses its lease.
     // Expired jobs never receive a new TTL or target, including on idle ticks.
-    sqlx::query("with terminal as (delete from telegram_delivery_outbox o using telegram_relay_config c where c.id=1 and (o.expires_at<date_trunc('second',clock_timestamp()) or ((o.lease_owner is null or o.lease_until<=clock_timestamp()) and (not c.enabled or o.settings_revision<>c.revision or o.attempts>=5))) returning o.setup_id,case when o.expires_at<date_trunc('second',clock_timestamp()) then 'expired' when not c.enabled or o.settings_revision<>c.revision then 'disabled' else 'failed' end status) update live_setups s set telegram_delivery_status=t.status,telegram_delivery_updated_at=clock_timestamp() from terminal t where s.id=t.setup_id")
+    sqlx::query("with terminal as (delete from telegram_delivery_outbox o using telegram_relay_config c where c.id=1 and (not o.sending or o.lease_until<=clock_timestamp()) and (o.cancelled or not c.enabled or o.settings_revision<>c.revision or o.expires_at<date_trunc('second',clock_timestamp()) or ((o.lease_owner is null or o.lease_until<=clock_timestamp()) and o.attempts>=5)) returning o.setup_id,o.channel_id,case when o.expires_at<date_trunc('second',clock_timestamp()) then 'expired' when not c.enabled or o.settings_revision<>c.revision then 'disabled' else 'failed' end status) update live_setups s set telegram_delivery_status=t.status,telegram_delivery_updated_at=clock_timestamp() from terminal t where s.id=t.setup_id and t.channel_id is null")
         .execute(&mut **tx).await?;
     sqlx::query("update telegram_relay_tests set in_flight_until=null where in_flight_until<date_trunc('second',clock_timestamp())").execute(&mut **tx).await?;
     sqlx::query(
@@ -494,7 +496,9 @@ pub async fn claim(pool: &PgPool, worker: &str, limit: usize) -> Result<Vec<Tele
     let mut tx = pool.begin().await?;
     lock_budget(&mut tx).await?;
     cleanup(&mut tx).await?;
-    let rows=sqlx::query("with due as (select o.id from telegram_delivery_outbox o join telegram_relay_config c on c.id=1 where c.enabled and o.settings_revision=c.revision and o.endpoint_url=c.endpoint_url and o.not_before<=clock_timestamp() and o.expires_at>=date_trunc('second',clock_timestamp()) and o.attempts<5 and (o.lease_owner is null or o.lease_until<=clock_timestamp()) order by o.not_before,o.id for update of o skip locked limit $1) update telegram_delivery_outbox o set lease_owner=$2,lease_token=lease_token+1,lease_until=clock_timestamp()+$3::bigint*interval '1 second',attempts=attempts+1 from due where o.id=due.id returning o.*,extract(epoch from o.expires_at)::bigint expires_at_unix")
+    // Only the first sibling can prepare an unfrozen setup. After freeze the
+    // independent byte-identical retries can run concurrently.
+    let rows=sqlx::query("with due as (select o.id from telegram_delivery_outbox o join telegram_relay_config c on c.id=1 where c.enabled and not o.cancelled and o.settings_revision=c.revision and o.endpoint_url=c.endpoint_url and o.not_before<=clock_timestamp() and o.expires_at>=date_trunc('second',clock_timestamp()) and o.attempts<5 and (o.lease_owner is null or o.lease_until<=clock_timestamp()) and (o.request_body is not null or not exists(select from telegram_delivery_outbox b where b.setup_id=o.setup_id and b.id<o.id)) order by o.not_before,o.id for update of o skip locked limit $1), claimed as (update telegram_delivery_outbox o set lease_owner=$2,sending=false,lease_token=lease_token+1,lease_until=clock_timestamp()+$3::bigint*interval '1 second',attempts=attempts+1 from due where o.id=due.id returning o.*) select o.*,extract(epoch from o.expires_at)::bigint expires_at_unix,c.target,coalesce(not c.confirmed,false) waiting from claimed o left join telegram_confirmation c using(setup_id)")
         .bind(limit as i64).bind(worker).bind(LEASE_SECONDS).fetch_all(&mut *tx).await?;
     let jobs = rows.into_iter().map(job).collect::<Result<Vec<_>, _>>()?;
     tx.commit().await?;
@@ -502,7 +506,7 @@ pub async fn claim(pool: &PgPool, worker: &str, limit: usize) -> Result<Vec<Tele
 }
 pub async fn permitted(pool: &PgPool, worker: &str, job: &TelegramJob) -> Result<bool, DbError> {
     valid_worker(worker)?;
-    let leased:bool=sqlx::query_scalar("select exists(select 1 from telegram_delivery_outbox o join telegram_relay_config c on c.id=1 where o.id=$1 and o.lease_owner=$2 and o.lease_token=$3 and o.settings_revision=$4 and o.endpoint_url=$5 and o.lease_until>clock_timestamp() and o.expires_at>=date_trunc('second',clock_timestamp()) and c.enabled and c.revision=o.settings_revision and c.endpoint_url=o.endpoint_url)")
+    let leased:bool=sqlx::query_scalar("select exists(select 1 from telegram_delivery_outbox o join telegram_relay_config c on c.id=1 where o.id=$1 and o.lease_owner=$2 and o.lease_token=$3 and o.settings_revision=$4 and o.endpoint_url=$5 and not o.cancelled and o.lease_until>clock_timestamp() and o.expires_at>=date_trunc('second',clock_timestamp()) and c.enabled and c.revision=o.settings_revision and c.endpoint_url=o.endpoint_url and not exists(select from telegram_confirmation where setup_id=o.setup_id and not confirmed))")
         .bind(job.id).bind(worker).bind(job.lease_token).bind(job.settings_revision).bind(&job.endpoint_url).fetch_one(pool).await?;
     if !leased {
         return Ok(false);
@@ -543,6 +547,9 @@ pub async fn permitted(pool: &PgPool, worker: &str, job: &TelegramJob) -> Result
             .bind(format!("algorithm:{}",job.algorithm_id)).fetch_one(pool).await?;
         let global: Option<Value> = row.try_get("global")?;
         let algorithm: Option<Value> = row.try_get("algorithm")?;
+        if setups_domain::triangles::manual_triangle_identity(&job.algorithm_id).is_some() {
+            return Ok(global.is_some_and(|g|g["enabled"]==true) && algorithm.is_some_and(|a|a["enabled"]==true && a["params"]==fence["params"]));
+        }
         let params =
             crate::runs::algorithm_params_from_settings(&job.algorithm_id, algorithm.as_ref());
         return Ok(global
@@ -602,7 +609,7 @@ pub fn resistance_fixed_fence(
 }
 pub async fn renew(pool: &PgPool, worker: &str, job: &TelegramJob) -> Result<bool, DbError> {
     valid_worker(worker)?;
-    Ok(sqlx::query("update telegram_delivery_outbox set lease_until=clock_timestamp()+$4::bigint*interval '1 second' where id=$1 and lease_owner=$2 and lease_token=$3 and lease_until>clock_timestamp() and expires_at>=date_trunc('second',clock_timestamp())")
+    Ok(sqlx::query("update telegram_delivery_outbox o set sending=true,lease_until=clock_timestamp()+$4::bigint*interval '1 second' where id=$1 and lease_owner=$2 and lease_token=$3 and not cancelled and lease_until>clock_timestamp() and expires_at>=date_trunc('second',clock_timestamp()) and exists(select from telegram_relay_config c where c.id=1 and c.enabled and c.revision=o.settings_revision and c.endpoint_url=o.endpoint_url) and (o.channel_id is null or exists(select from telegram_routes r where r.owner_id=o.owner_id and r.algorithm_id=o.algorithm_id and o.channel_id=any(r.channel_ids)))")
         .bind(job.id).bind(worker).bind(job.lease_token).bind(LEASE_SECONDS).execute(pool).await?.rows_affected()==1)
 }
 pub async fn freeze_message(
@@ -640,6 +647,15 @@ pub async fn freeze_message_with_diagnostic(
         diagnostic.validate()?;
     }
     validate_frozen_body(job, raw_body)?;
+    if job.wire_version==3 {
+        let mut message:Value=serde_json::from_slice(raw_body).map_err(crate::json_error)?;
+        for (id,delivery,channel) in sqlx::query_as::<_,(i64,String,String)>("select id,delivery_id,channel_id from telegram_delivery_outbox where setup_id=$1 and id<>$2 and request_body is null for update").bind(job.setup_id).bind(job.id).fetch_all(&mut *tx).await? {
+            message["id"]=json!(delivery);
+            message["channelId"]=json!(channel);
+            let bytes=serde_json::to_vec(&message).map_err(crate::json_error)?;
+            sqlx::query("update telegram_delivery_outbox set request_body=$2,request_body_hash=$3,render_diagnostic=$4 where id=$1").bind(id).bind(&bytes).bind(format!("{:x}",Sha256::digest(&bytes))).bind(diagnostic.map(|d|json!(d))).execute(&mut *tx).await?;
+        }
+    }
     let hash = format!("{:x}", Sha256::digest(raw_body));
     sqlx::query("update telegram_delivery_outbox set request_body=$2,request_body_hash=$3,render_diagnostic=$4 where id=$1")
         .bind(job.id).bind(raw_body).bind(hash).bind(diagnostic.map(|value|json!(value))).execute(&mut *tx).await?;
@@ -653,7 +669,7 @@ pub async fn freeze_message_with_diagnostic(
 fn validate_frozen_body(job: &TelegramJob, raw_body: &[u8]) -> Result<(), DbError> {
     let limit = match job.wire_version {
         1 => MAX_BODY_BYTES,
-        2 => MAX_V2_BODY_BYTES,
+        2 | 3 => MAX_V2_BODY_BYTES,
         _ => return Err(DbError::Json("unsupported Telegram wire version".into())),
     };
     if raw_body.len() > limit {
@@ -664,6 +680,8 @@ fn validate_frozen_body(job: &TelegramJob, raw_body: &[u8]) -> Result<(), DbErro
     let body: Value = serde_json::from_slice(raw_body).map_err(crate::json_error)?;
     let fields: &[&str] = if job.wire_version == 1 {
         &["version", "id", "text", "expiresAt", "attachment"]
+    } else if job.wire_version==3 {
+        &["version","id","channelId","text","entities","expiresAt","attachment"]
     } else {
         &[
             "version",
@@ -679,6 +697,7 @@ fn validate_frozen_body(job: &TelegramJob, raw_body: &[u8]) -> Result<(), DbErro
         object.len() != fields.len() || !fields.iter().all(|key| object.contains_key(*key))
     }) || body["version"] != i64::from(job.wire_version)
         || body["id"] != job.delivery_id
+        || (job.wire_version==3 && (job.channel_id.is_none() || body["channelId"].as_str()!=job.channel_id.as_deref()))
         || body["expiresAt"] != job.expires_at_unix
         || text.is_none_or(|text| {
             text.is_empty()
@@ -699,7 +718,7 @@ fn validate_frozen_body(job: &TelegramJob, raw_body: &[u8]) -> Result<(), DbErro
             "Telegram body differs from immutable delivery identity/expiry".into(),
         ));
     }
-    if job.wire_version == 2 {
+    if job.wire_version >= 2 {
         // The worker's shared v2 protocol validator owns PNG/base64 validation.
         // Storage separately bounds UTF-16 entities and immutable identity.
         let text = text.unwrap();
@@ -779,9 +798,10 @@ pub async fn finish(
     let mut tx = pool.begin().await?;
     lock_budget(&mut tx).await?;
     if let Some(delay) = retry {
-        let changed=sqlx::query("update telegram_delivery_outbox set lease_owner=null,lease_until=null,not_before=clock_timestamp()+$4::bigint*interval '1 second',last_error=$5 where id=$1 and lease_owner=$2 and lease_token=$3 and lease_until>clock_timestamp() and expires_at>=date_trunc('second',clock_timestamp()) and attempts<5")
+        let changed=sqlx::query("update telegram_delivery_outbox set sending=false,lease_owner=null,lease_until=null,not_before=clock_timestamp()+$4::bigint*interval '1 second',last_error=$5 where id=$1 and lease_owner=$2 and lease_token=$3 and lease_until>clock_timestamp() and expires_at>=date_trunc('second',clock_timestamp()) and attempts<5 and not cancelled")
             .bind(job.id).bind(worker).bind(job.lease_token).bind(delay).bind(&error).execute(&mut *tx).await?.rows_affected();
         if changed == 1 {
+            sqlx::query("update telegram_outcomes set attempts=$2,error=$3 where delivery_id=$1").bind(&job.delivery_id).bind(job.attempts).bind(&error).execute(&mut *tx).await?;
             sqlx::query("update live_setups set telegram_delivery_status='pending',telegram_delivery_error=$2,telegram_delivery_updated_at=clock_timestamp() where id::bigint=$1")
                 .bind(job.setup_id).bind(error).execute(&mut *tx).await?;
             tx.commit().await?;
@@ -797,8 +817,13 @@ pub async fn finish(
         } else {
             error
         };
+        if job.channel_id.is_some(){
+            sqlx::query("update telegram_outcomes set attempts=$2,status=case when $3='disabled' then 'cancelled' when status='cancelled' and $3<>'sent' then status else $3 end,error=$4 where delivery_id=$1").bind(&job.delivery_id).bind(job.attempts).bind(terminal).bind(&error).execute(&mut *tx).await?;
+            sqlx::query("select telegram_summary($1::integer)").bind(job.setup_id as i32).execute(&mut *tx).await?;
+        }else{
         sqlx::query("update live_setups set telegram_delivery_status=$2,telegram_delivery_error=$3,telegram_delivery_updated_at=clock_timestamp() where id::bigint=$1")
             .bind(job.setup_id).bind(terminal).bind(error).execute(&mut *tx).await?;
+        }
     }
     tx.commit().await?;
     Ok(deleted.is_some())
@@ -843,17 +868,63 @@ pub(crate) async fn enqueue(
             .bind(source.setup_id).execute(&mut **tx).await?;
         return Ok(());
     }
+    let channels=sqlx::query_as::<_,(String,String,String)>("select c->>'id',c->>'name',r.mode from telegram_routes r join telegram_registry g using(owner_id),lateral jsonb_array_elements(g.channels) c where owner_id=$1 and algorithm_id=$2 and c->>'id'=any(channel_ids) order by c->>'id'")
+        .bind(source.owner_id).bind(source.algorithm_id).fetch_all(&mut **tx).await?;
+    let Some((_,_,mode))=channels.first() else{return Ok(())};
+    if sqlx::query_scalar::<_,bool>("select exists(select from telegram_outcomes where setup_id=$1) or exists(select from telegram_delivery_outbox where setup_id=$1)").bind(source.setup_id).fetch_one(&mut **tx).await? {return Ok(())}
     let mut payload=source.payload.clone();
-    if payload["chartPresentation"]==crate::study_presentation::PRESENTATION {
+    let waiting=mode=="confirmed" && !payload["recommendation"].is_null();
+    let shift=if waiting {payload["recommendation"]["timeShiftMinutes"].as_i64().filter(|v|(0..=43200).contains(v)).ok_or_else(||DbError::Json("invalid Telegram entry shift".into()))?*60} else {0};
+    let target=source.raw_close_unix+shift;
+    let expiry=source.expires_at_unix+shift;
+    if payload["chartPresentation"]==crate::study_presentation::PRESENTATION && !payload["recommendation"].is_null() {
         let study=payload["recommendation"]["studyId"].as_i64().ok_or_else(||DbError::Json("study_presentation_missing_study".into()))?;
         let generation=source.generation_id.ok_or_else(||DbError::Json("study_presentation_missing_generation".into()))?;
         payload["studyPresentation"]=crate::study_presentation::freeze_in(tx,source.owner_id,study,generation,&payload["recommendation"],source.raw_close_unix).await?;
     }
-    sqlx::query("insert into telegram_delivery_outbox(setup_id,delivery_id,endpoint_url,settings_revision,owner_id,algorithm_id,slot_id,generation_id,config_revision,fixed_config,raw_close_unix,expires_at,payload,wire_version) select $1,'live:'||instance_id::text||':'||$1::text,$2,$3,$4,$5,$6,$7,$8,$9,$10,to_timestamp($11),$12,2 from telegram_delivery_budget where id=1")
+    let mut admitted=false;
+    for (channel,name,_) in channels {
+    let delivery:String=sqlx::query_scalar("select 'live:'||instance_id::text||':'||$1::integer::text||':'||encode(sha256(convert_to($2,'UTF8')),'hex') from telegram_delivery_budget where id=1").bind(source.setup_id).bind(&channel).fetch_one(&mut **tx).await?;
+    let inserted=sqlx::query("insert into telegram_delivery_outbox(setup_id,delivery_id,endpoint_url,settings_revision,owner_id,algorithm_id,slot_id,generation_id,config_revision,fixed_config,raw_close_unix,expires_at,payload,wire_version,channel_id,not_before) values($1,$13,$2,$3,$4,$5,$6,$7,$8,$9,$10,to_timestamp($11),$12,3,$14,to_timestamp($15))")
         .bind(source.setup_id).bind(config.try_get::<String,_>("endpoint_url")?).bind(config.try_get::<i64,_>("revision")?).bind(source.owner_id).bind(source.algorithm_id)
         .bind(source.slot_id).bind(source.generation_id).bind(source.config_revision).bind(source.fixed_config).bind(source.raw_close_unix)
-        .bind(source.expires_at_unix as f64).bind(&payload).execute(&mut **tx).await?;
+        .bind(expiry as f64).bind(&payload).bind(&delivery).bind(&channel).bind(target as f64).execute(&mut **tx).await?.rows_affected()==1;
+    admitted|=inserted;
+    sqlx::query("insert into telegram_outcomes(setup_id,owner_id,channel_id,name,delivery_id,expires_at,status) select id,$2,$3,$4,$5,to_timestamp($6),case when $7 then 'waiting' else telegram_delivery_status end from live_setups where id=$1")
+        .bind(source.setup_id).bind(source.owner_id).bind(channel).bind(name).bind(delivery).bind(expiry as f64).bind(inserted && waiting).execute(&mut **tx).await?;
+    }
+    if admitted && waiting {
+        sqlx::query("insert into telegram_confirmation(setup_id,target,needs_price) values($1,$2,$3)").bind(source.setup_id).bind(target).bind(!payload["recommendation"]["priceChangePct"].is_null()).execute(&mut **tx).await?;
+    }
+    sqlx::query("select telegram_summary($1)").bind(source.setup_id).execute(&mut **tx).await?;
     Ok(())
+}
+
+/// A missing minute consumes neither a SEND attempt nor a new TTL.
+pub async fn confirm(pool:&PgPool,worker:&str,job:&TelegramJob,passed:Option<bool>)->Result<bool,DbError>{
+    let mut tx=pool.begin().await?;
+    lock_budget(&mut tx).await?;
+    let setup=job.setup_id as i32;
+    if !sqlx::query_scalar::<_,bool>("select exists(select from telegram_delivery_outbox o join telegram_confirmation c using(setup_id) where o.id=$1 and o.lease_owner=$2 and o.lease_token=$3 and o.lease_until>clock_timestamp() and not o.cancelled and o.expires_at>=date_trunc('second',clock_timestamp()) and not c.confirmed and to_timestamp(c.target)<=clock_timestamp())").bind(job.id).bind(worker).bind(job.lease_token).fetch_one(&mut *tx).await?{return Ok(false)}
+    match passed {
+        None=>{sqlx::query("update telegram_delivery_outbox set attempts=attempts-1,lease_owner=null,lease_until=null,not_before=clock_timestamp()+interval '1 second' where id=$1").bind(job.id).execute(&mut *tx).await?;},
+        Some(false)=>{
+            sqlx::query("update telegram_outcomes set status='price_rejected' where setup_id=$1 and status='waiting'").bind(setup).execute(&mut *tx).await?;
+            sqlx::query("delete from telegram_delivery_outbox where setup_id=$1").bind(setup).execute(&mut *tx).await?;
+        },
+        Some(true)=>{
+            sqlx::query("update telegram_confirmation set confirmed=true where setup_id=$1").bind(setup).execute(&mut *tx).await?;
+            sqlx::query("update telegram_outcomes set status='pending' where setup_id=$1 and status='waiting'").bind(setup).execute(&mut *tx).await?;
+        }
+    }
+    tx.commit().await?;
+    Ok(passed==Some(true))
+}
+
+pub async fn fixed_triangle(tx:&mut Transaction<'_,Postgres>,setup_id:i32,algorithm:&str,params:&Value,close:i64,raw:Value)->Result<(),DbError>{
+    let expiry=crate::continuous::outbox::notification_expiry(tx,close).await?;
+    let payload:Value=sqlx::query_scalar("select jsonb_build_object('instrument',jsonb_build_object('exchange',exchange_code,'category',category,'symbol',symbol),'raw',$2::jsonb,'recommendation',null,'externalName',coalesce((select value->>'externalName' from settings where key='algorithm:'||algorithm_id),algorithm_id)) from live_setups where id=$1").bind(setup_id).bind(raw).fetch_one(&mut **tx).await?;
+    enqueue(tx,Enqueue{setup_id,owner_id:"admin",algorithm_id:algorithm,slot_id:None,generation_id:None,config_revision:None,fixed_config:Some(&json!({"params":params})),raw_close_unix:close,expires_at_unix:expiry,payload:&payload}).await
 }
 
 #[cfg(test)]
@@ -939,12 +1010,10 @@ mod tests {
         ] {
             sqlx::raw_sql(migration).execute(pool).await.unwrap();
         }
-        assert!(matches!(
-            set_config(pool, 0, true, "https://relay.example")
-                .await
-                .unwrap(),
-            ConfigUpdate::Updated(_)
-        ));
+        sqlx::query("update telegram_relay_config set enabled=true,endpoint_url='https://relay.example/',revision=1,state='unknown',telegram_channel='unknown',checked_at=null,reason=null,updated_at=clock_timestamp() where id=1")
+            .execute(pool)
+            .await
+            .unwrap();
         let now = Utc::now().timestamp();
         for (index, frozen) in [(1, false), (2, true)] {
             let setup = test_setup(pool, &format!("LEGACY{index}")).await;
@@ -972,6 +1041,18 @@ mod tests {
             .execute(pool)
             .await
             .unwrap();
+        sqlx::raw_sql(include_str!("../migrations/0055_telegram_routes.sql"))
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query("update telegram_registry set channels=jsonb_build_array(jsonb_build_object('id','fixture','name','Fixture')) where owner_id='admin'")
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query("insert into telegram_routes(owner_id,algorithm_id,channel_ids,mode) values('admin','price_volume_spike',array['fixture'],'immediate')")
+            .execute(pool)
+            .await
+            .unwrap();
         assert_eq!(
             sqlx::query_scalar::<_, Vec<i16>>(
                 "select array_agg(wire_version order by id) from telegram_delivery_outbox"
@@ -988,8 +1069,8 @@ mod tests {
                 .unwrap(),
             quota
         );
-        assert_eq!(sqlx::query_scalar::<_,Value>("select to_jsonb(o)-'wire_version'-'render_diagnostic' from telegram_delivery_outbox o order by id limit 1").fetch_one(pool).await.unwrap(),before[0]);
-        let after:Vec<Value>=sqlx::query_scalar("select to_jsonb(o)-'wire_version'-'render_diagnostic' from telegram_delivery_outbox o order by id").fetch_all(pool).await.unwrap();
+        assert_eq!(sqlx::query_scalar::<_,Value>("select to_jsonb(o)-'wire_version'-'render_diagnostic'-'channel_id'-'cancelled'-'sending' from telegram_delivery_outbox o order by id limit 1").fetch_one(pool).await.unwrap(),before[0]);
+        let after:Vec<Value>=sqlx::query_scalar("select to_jsonb(o)-'wire_version'-'render_diagnostic'-'channel_id'-'cancelled'-'sending' from telegram_delivery_outbox o order by id").fetch_all(pool).await.unwrap();
         assert_eq!(
             after, before,
             "upgrade must preserve every legacy row field and raw bytea/hash"
@@ -1061,7 +1142,7 @@ mod tests {
         .unwrap();
         tx.commit().await.unwrap();
         let job = claim(pool, "queue-fixture", 1).await.unwrap().remove(0);
-        assert_eq!(job.wire_version, 2);
+        assert_eq!(job.wire_version, 3);
         let reserved: i64 = sqlx::query_scalar(
             "select reserved_bytes-octet_length(payload::text) from telegram_delivery_outbox",
         )
@@ -1074,7 +1155,7 @@ mod tests {
             serde_json::to_vec(&json!({"version":2,"id":job.delivery_id,"text":"😀 text","entities":[{"type":"code","offset":1,"length":1}],"expiresAt":job.expires_at_unix,"attachment":null})).unwrap(),
             vec![b' ';MAX_V2_BODY_BYTES+1],
         ] {assert!(freeze_message(pool,"queue-fixture",&job,&invalid).await.is_err());}
-        let mut body=serde_json::to_vec(&json!({"version":2,"id":job.delivery_id,"text":"😀 literal *name*","entities":[{"type":"code","offset":3,"length":7}],"expiresAt":job.expires_at_unix,"attachment":null})).unwrap();
+        let mut body=serde_json::to_vec(&json!({"version":3,"id":job.delivery_id,"channelId":"fixture","text":"😀 literal *name*","entities":[{"type":"code","offset":3,"length":7}],"expiresAt":job.expires_at_unix,"attachment":null})).unwrap();
         body.resize(MAX_V2_BODY_BYTES, b' ');
         let diagnostic = TelegramReason::new("png_unavailable", "Chart unavailable; text only.");
         assert_eq!(
@@ -1107,7 +1188,7 @@ mod tests {
         );
         assert_eq!(
             sqlx::query_scalar::<_, Value>(
-                "select telegram_delivery_error from live_setups where id=$1"
+                "select error from telegram_outcomes where setup_id=$1"
             )
             .bind(setup)
             .fetch_one(pool)
