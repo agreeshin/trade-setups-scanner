@@ -153,6 +153,19 @@ pub async fn status(pool:&PgPool,job:&Job)->Result<String,DbError> {
     sqlx::query_scalar("select status from optimization_studies where id=$1 and owner_id=$2 and manual_execution_epoch=$3 and status in ('running','pausing','cancel_requested')")
         .bind(job.study.id).bind(&job.study.owner_id).bind(job.epoch).fetch_optional(pool).await?.ok_or_else(||invalid("execution epoch lost"))
 }
+
+/// Progress-only update. This deliberately does not take the owner-wide
+/// advisory lock: a research progress tick must not block adaptive live or
+/// starve a pinned frozen-input reader that is not holding that lock.
+pub async fn save_progress_unfenced(pool:&PgPool,job:&Job,progress:&Value,events:&Value)->Result<(),DbError> {
+    let progress_text=serde_json::to_string(progress).map_err(crate::json_error)?;
+    let events_text=serde_json::to_string(events).map_err(crate::json_error)?;
+    let updated:i64=sqlx::query_scalar("update optimization_studies set progress=$1::jsonb,events=$2::jsonb,updated_at=now() where id=$3::bigint and owner_id=$4::text and origin='manual' and manual_execution_epoch=$5::bigint and status in ('running','pausing','cancel_requested') returning 1::bigint")
+        .bind(progress_text).bind(events_text).bind(job.study.id).bind(&job.study.owner_id).bind(job.epoch).fetch_one(pool).await?;
+    if updated!=1 {return Err(invalid("execution epoch lost"));}
+    Ok(())
+}
+
 pub async fn save_progress(pool:&PgPool,job:&Job,progress:&Value,events:&Value)->Result<(),DbError> {
     let mut tx=pool.begin().await?;fence(&mut tx,job).await?;
     sqlx::query("update optimization_studies set progress=$2,events=$3,updated_at=now() where id=$1")
@@ -330,14 +343,22 @@ async fn read_chunk_manifest<M:StoredManifest>(pool:&PgPool,job:&Job,identity:Op
 }
 async fn read_chunk_for<M:StoredManifest>(pool:&PgPool,job:&Job,identity:Option<&Value>,manifest:&M,index:u32,settling:bool)->Result<Vec<u8>,DbError> {
     if index>=manifest.chunks() {return Err(invalid("chunk outside manifest"));}
-    let mut tx=pool.begin().await?;
-    if (fence(&mut tx,job).await?=="cancel_requested")!=settling {return Err(invalid("manual_snapshot_cancelled"));}
-    let row=sqlx::query("select a.identity,c.payload,c.checksum from manual_frozen_chunks c join manual_runtime_artifacts a using(study_id) where c.study_id=$1 and c.chunk_index=$2 and a.snapshot_manifest=$3")
-        .bind(job.study.id).bind(index as i32).bind(serde_json::to_value(manifest).map_err(crate::json_error)?).fetch_optional(&mut *tx).await?.ok_or_else(||invalid("missing chunk/changed manifest"))?;
+    // The payload read is read-only and bounded to one immutable chunk. It
+    // must not hold the owner-wide lock while PostgreSQL transfers 1 MiB.
+    let row=sqlx::query("select a.identity,c.payload,c.checksum from manual_frozen_chunks c join manual_runtime_artifacts a using(study_id) join optimization_studies s on s.id=a.study_id where c.study_id=$1 and c.chunk_index=$2 and a.snapshot_manifest=$3 and s.owner_id=$4 and s.origin='manual' and s.manual_execution_epoch=$5 and (case when $6 then s.status='cancel_requested' else s.status in ('running','pausing') end)")
+        .bind(job.study.id).bind(index as i32).bind(serde_json::to_value(manifest).map_err(crate::json_error)?).bind(&job.study.owner_id).bind(job.epoch).bind(settling).fetch_optional(pool).await?;
+    let Some(row)=row else {
+        let status:Option<String>=sqlx::query_scalar("select status from optimization_studies where id=$1 and owner_id=$2 and origin='manual' and manual_execution_epoch=$3")
+            .bind(job.study.id).bind(&job.study.owner_id).bind(job.epoch).fetch_optional(pool).await?;
+        let Some(status)=status else {return Err(invalid("execution epoch lost"))};
+        if !matches!(status.as_str(),"running"|"pausing"|"cancel_requested") {return Err(invalid("execution epoch lost"));}
+        if (status=="cancel_requested")!=settling {return Err(invalid("manual_snapshot_cancelled"));}
+        return Err(invalid("missing chunk/changed manifest"));
+    };
     if identity.is_some_and(|expected|row.get::<Value,_>("identity")!=*expected) {return Err(invalid("read identity mismatch"));}
     let bytes:Vec<u8>=row.get("payload");let expected=if index+1==manifest.chunks() {((manifest.encoded_bytes()-1)%CHUNK_BYTES as u64+1) as usize}else{CHUNK_BYTES};
     if bytes.len()!=expected || checksum(&bytes)!=row.get::<String,_>("checksum") {return Err(invalid("chunk checksum/length"));}
-    tx.commit().await?;Ok(bytes)
+    Ok(bytes)
 }
 pub async fn checkpoint(pool:&PgPool,job:&Job,sequence:u64,bytes:&[u8],limits:&Limits)->Result<String,DbError> {
     checkpoint_for(pool,job,sequence,bytes,limits,None).await

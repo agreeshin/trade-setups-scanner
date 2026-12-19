@@ -274,10 +274,20 @@ async fn pause_releases_lane_play_appends_same_id_once_and_preserves_active_budg
         let artifact = manual::artifact(&pool,&resumed_a,&manual::Limits::default()).await.unwrap().unwrap();
         let manifest = artifact.manifest.unwrap();
         assert_eq!(artifact.checkpoint.unwrap(),b"DB-only-acknowledged-boundary");
+        let mut owner_guard = pool.begin().await.unwrap();
+        sqlx::query("select pg_advisory_xact_lock(hashtextextended($1,72423415))")
+            .bind(OWNER).execute(&mut *owner_guard).await.unwrap();
+        assert_eq!(manual::read_chunk(&pool,&resumed_a,&manifest,0).await.unwrap(),b"snapshot",
+            "frozen chunk reads must not wait on the owner-wide live/research lock");
+        let unfenced_progress=manual::save_progress_unfenced(&pool,&resumed_a,&progress(1.0),&json!([])).await;
+        assert!(unfenced_progress.is_ok(),
+            "progress-only writes must not wait on the owner-wide live/research lock: {:?}",unfenced_progress.err());
+        owner_guard.rollback().await.unwrap();
         let stale_read = manual::read_chunk(&pool,&first_a,&manifest,0).await.unwrap_err();
         assert!(stale_read.to_string().contains("execution epoch lost"),"unexpected stale read error: {stale_read}");
         assert_eq!(manual::read_chunk(&pool,&resumed_a,&manifest,0).await.unwrap(),b"snapshot");
         assert!(manual::save_progress(&pool,&first_a,&progress(0.0),&json!([])).await.is_err(),"stale callback is fenced");
+        assert!(manual::save_progress_unfenced(&pool,&first_a,&progress(0.0),&json!([])).await.is_err(),"unfenced progress still checks epoch/status");
         finish(&pool,&resumed_a,"completed").await;
         assert_eq!(sqlx::query_scalar::<_,i64>("select count(*) from manual_runtime_artifacts").fetch_one(&pool).await.unwrap(),0);
         assert_eq!(sqlx::query_scalar::<_,i64>("select count(*) from manual_frozen_chunks").fetch_one(&pool).await.unwrap(),0);

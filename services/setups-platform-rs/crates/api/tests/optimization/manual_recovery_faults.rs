@@ -113,6 +113,12 @@ async fn manual_play_retries_terminated_frozen_chunk_read_without_losing_immutab
         assert_eq!(played["id"], id);
         let first_reader = blocked_chunk_reader(&database.pool, &database.name, lock_pid, id, None).await;
         assert_ne!(first_reader, lock_pid);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            let mut owner = database.pool.begin().await.unwrap();
+            sqlx::query("select pg_advisory_xact_lock(hashtextextended($1,72423415))")
+                .bind("admin").execute(&mut *owner).await.unwrap();
+            owner.rollback().await.unwrap();
+        }).await.expect("a blocked frozen chunk read must not hold the owner-wide live/research lock");
         // Scope the destructive injection to a currently blocked chunk SELECT
         // in THIS freshly created database, blocked by OUR lock transaction.
         let killed: Option<bool> = sqlx::query_scalar("select pg_terminate_backend(pid) from pg_stat_activity where datname=$1 and pid=$2 and pid<>pg_backend_pid() and wait_event_type='Lock' and query like 'select %c.payload,c.checksum from manual_frozen_chunks c join manual_runtime_artifacts%' and $3=any(pg_blocking_pids(pid))")
