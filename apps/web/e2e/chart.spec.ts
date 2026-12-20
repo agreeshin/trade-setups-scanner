@@ -1,7 +1,7 @@
 import { expect, test, type Page } from "@playwright/test";
 import { readFileSync } from "node:fs";
 import type { ChartWorkspace, ChartWorkspaceOperation } from "../src/lib/chart-workspace";
-import { chartIndicatorCatalogFixture, chartIndicatorResponseFixture } from "../test/chart-indicator-fixture";
+import { chartIndicatorCatalogFixture, chartIndicatorResponseFixture, geometryCatalog } from "../test/chart-indicator-fixture";
 import type { ChartIndicator, IndicatorComputation, IndicatorScope } from "../src/lib/chart-indicators";
 import type { ChartLiveCandle } from "../src/lib/chart-live";
 import { chartSetupContextFixture } from "../test/chart-setup-context-fixture";
@@ -1313,6 +1313,43 @@ test("same saved history renders the Rust oracle RSI and independent pivot rays"
   }
   await page.mouse.move(transform.x + x(scope.from + 2 * 60), rect.y + 20);
   await expect(page.getByLabel("Свеча под курсором")).toContainText(`RSI (2): ${rsi!.values[2]!.value}`);
+  expect(fixture.errors).toEqual([]);
+});
+
+for (const [name, score] of [["Бычьи", 88], ["Медвежьи", 0], ["Бычьи", undefined]] as const) test(`triangle quality ${name} ${score ?? "v1"} on canvas and hover`, async ({ page }) => {
+  await page.addInitScript(() => {
+    const draw = CanvasRenderingContext2D.prototype.fillText;
+    CanvasRenderingContext2D.prototype.fillText = function (text, x, y, maxWidth) {
+      draw.call(this, text, x, y, maxWidth);
+      if (text.endsWith("/100") && x >= 0 && y > 15 && x + this.measureText(text).width < this.canvas.clientWidth && y < this.canvas.clientHeight)
+        this.canvas.dataset.score = text;
+    };
+  });
+  const fixture = await chartFixture(page, undefined, response => {
+    const t = response.instances[0]!.triangles![0]!;
+    const end = Math.min(response.scope.to, response.scope.asOf) - 600;
+    const shift = end - 3600 - t.startAt;
+    t.startAt += shift; t.availableAt = t.endAt = end; t.pole = null;
+    for (const touch of t.touches) touch.at += shift;
+    if (score !== undefined) t.quality = score;
+  });
+  if (score !== undefined) await page.route("**/v1/chart/indicators?triangleVersion=2", route => route.fulfill({ json: geometryCatalog }));
+  await page.goto("/chart"); await pricePane(page);
+  await page.getByRole("button", { name: "Индикаторы", exact: true }).click();
+  const dialog = page.getByRole("dialog", { name: "Индикаторы" });
+  await dialog.getByRole("button", { name: `Добавить ${name} треугольники` }).click();
+  await expect(page.getByLabel("Состояние индикаторов")).toContainText(`${name} треугольники: готов`);
+  await dialog.getByRole("button", { name: "Закрыть", exact: true }).click();
+  const pane = await pricePane(page);
+  const label = plot(page).locator("canvas[data-score]");
+  if (score !== undefined) await expect(label).toHaveAttribute("data-score", `5m · ${score}/100`);
+  else await expect(label).toHaveCount(0);
+  const tooltip = page.getByLabel("Свеча под курсором");
+  for (let x = pane.width - 10; x > 0; x -= 24) {
+    await page.mouse.move(pane.x + x, pane.y + pane.height / 2);
+    if ((await tooltip.textContent())?.includes("Треугольник")) break;
+  }
+  await expect(tooltip).toContainText(score === undefined ? "Треугольник 5m · симметричный" : `Треугольник 5m · качество ${score}/100`);
   expect(fixture.errors).toEqual([]);
 });
 
