@@ -2,7 +2,7 @@ use crate::{CacheQuery, DbError, ReplayRun, canonical_cache_key, replay_run_from
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use setups_domain::{AlgorithmParams, SPIKE_ALGORITHM_ID, SPIKE_DROP_ALGORITHM_ID, parameter_metadata::AlgorithmIdentity};
-use setups_domain::triangles::DirectionalTrianglesParams;
+use setups_domain::triangles::{DirectionalTrianglesParams, VersionedTrianglesParams, directional_identity};
 use sqlx::postgres::{PgPool, PgRow};
 use sqlx::{PgConnection, Row};
 use std::collections::HashSet;
@@ -144,6 +144,10 @@ fn replay_work_minutes_with_baseline(from_unix: i64, to_unix: i64, baseline_long
     (to_unix - from_unix + 59) / 60 + i64::from(baseline_long_days) * 24 * 60
 }
 
+fn supported_directional_replay(id: &str, version: &str) -> bool {
+    directional_identity::<true>(id, version).is_some() || directional_identity::<false>(id, version).is_some()
+}
+
 fn saved_replay_work_minutes(
     algorithm_id: &str,
     algorithm_version: &str,
@@ -151,17 +155,20 @@ fn saved_replay_work_minutes(
     to_unix: i64,
     params: &serde_json::Value,
 ) -> Result<i64, QueueError> {
-    fn canonical<const B: bool>(params: &serde_json::Value) -> bool {
-        serde_json::from_value::<DirectionalTrianglesParams<B>>(params.clone())
+    fn canonical<const B: bool>(id: &str, version: &str, params: &serde_json::Value) -> bool {
+        VersionedTrianglesParams::<B>::decode(id, version, params.clone())
             .and_then(serde_json::to_value).is_ok_and(|value| value == *params)
     }
     let long = DirectionalTrianglesParams::<true>::IDENTITY;
     let short = DirectionalTrianglesParams::<false>::IDENTITY;
     if algorithm_id == long.algorithm_id || algorithm_id == short.algorithm_id {
-        let identity = (algorithm_id, algorithm_version);
+        let valid = if algorithm_id == long.algorithm_id {
+            canonical::<true>(algorithm_id, algorithm_version, params)
+        } else {
+            canonical::<false>(algorithm_id, algorithm_version, params)
+        };
         if from_unix < 0 || from_unix >= to_unix || from_unix % 60 != 0 || to_unix % 60 != 0
-            || !((identity == (long.algorithm_id, long.version) && canonical::<true>(params))
-                || (identity == (short.algorithm_id, short.version) && canonical::<false>(params)))
+            || !valid
         {
             return Err(QueueError::Json("invalid_directional_replay_binding".into()));
         }
@@ -245,7 +252,7 @@ pub async fn reserve_directional_replay(
     use crate::runs::resistance::{budget, reservation_quality, reservation_work_minutes};
     let first = instruments.first().ok_or_else(|| QueueError::Json("invalid_directional_confirmation".into()))?;
     let mut seen = HashSet::new();
-    if ![DirectionalTrianglesParams::<true>::IDENTITY, DirectionalTrianglesParams::<false>::IDENTITY].contains(&identity)
+    if !supported_directional_replay(identity.algorithm_id, identity.version)
         || instruments.len() > 1000 || starts.len() != instruments.len()
         || instruments.iter().any(|i| i.exchange != first.exchange || i.category != first.category
             || !seen.insert(&i.symbol) || [&i.exchange,&i.category,&i.symbol].iter().any(|s|
@@ -609,8 +616,7 @@ pub async fn cancel_replay_run(
         "cancel_requested"
     };
     if new_status == "cancelled"
-        && [DirectionalTrianglesParams::<true>::IDENTITY, DirectionalTrianglesParams::<false>::IDENTITY]
-            .iter().any(|id| id.algorithm_id == run.algorithm_id && id.version == run.algorithm_version)
+        && supported_directional_replay(&run.algorithm_id, &run.algorithm_version)
     {
         let empty = setups_detector::quality::ReplayQualityTracker::new(run.from_ts.timestamp(), run.to_ts.timestamp(), 0);
         sqlx::query("update replay_runs set quality=$2,quality_source_run_id=id,processed_minutes=0,warmup_minutes=0

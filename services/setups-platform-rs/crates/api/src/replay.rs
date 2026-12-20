@@ -312,7 +312,8 @@ impl<T> ReplaySelector for T where T:
 fn directional_replay(body: &ReplayRequestBody) -> Option<(AlgorithmDescription, TradeDirection)> {
     let id = body.algorithm_id.as_deref()?;
     let identity = parameter_metadata::DIRECTIONAL_ALGORITHMS.into_iter().find(|entry| entry.algorithm_id == id)?;
-    let schema = parameter_metadata::algorithm_description(id, identity.version)?;
+    let version = body.algorithm_version.as_deref().unwrap_or(identity.version);
+    let schema = parameter_metadata::algorithm_description(id, version)?;
     let side = match schema.directional_metadata()?.1 {
         setups_domain::RecommendationDirection::Long => TradeDirection::Long,
         setups_domain::RecommendationDirection::Short => TradeDirection::Short,
@@ -1198,9 +1199,13 @@ async fn directional_preflight(state: &ReplayState, body: &ReplayRequestBody,
     }
     let (from, to) = (body.from_unix, body.to_unix);
     let mut params = schema.defaults();
-    let Ok(stored) = settings_get(&state.pool, &format!("algorithm:{algorithm_id}")).await else {
-        return internal_error();
-    };
+    // Fixed settings belong to v1. A v2 preview starts from its own schema defaults.
+    let stored = if version == "1" {
+        let Ok(value) = settings_get(&state.pool, &format!("algorithm:{algorithm_id}")).await else {
+            return internal_error();
+        };
+        value
+    } else { None };
     for overlay in [stored.as_ref().and_then(|v| v.get("params")), body.params.as_ref()].into_iter().flatten() {
         if !overlay.is_object() { return bad("invalid_params"); }
         merge_objects(&mut params, overlay);

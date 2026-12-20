@@ -1164,7 +1164,7 @@ mod evaluation_tests {
             assert_eq!(post_json(path,&batch,true,400).await["error"],"invalid_body");
             batch["instruments"] = json!([]);
             post_json(path,&batch,true,400).await;
-            for (field, invalid) in [("algorithmVersion",json!("2")),("params",sides[1-index].1.1.clone()),
+            for (field, invalid) in [("algorithmVersion",json!("3")),("params",sides[1-index].1.1.clone()),
                 ("params",json!({"direction":"long"})),("fromUnix",json!(301))] {
                 let mut bad = form.clone();
                 bad[field] = invalid;
@@ -1326,12 +1326,36 @@ mod evaluation_tests {
             value
         };
         let budget = crate::resources::ComputeBudget::new(0,0,12 << 20);
+        // Nested geometry has no v1 exclusion bound on the result buffer.
+        let geometry_budget = crate::resources::ComputeBudget::new(0,0,320 << 20);
         let config = crate::config::OptimizationConfig::default();
         let execute = async |run: &setups_db::ReplayRun| ExactSnapshot::acquire_and_execute_triangle_replay(
-            &writer,"admin",run,&url,"fixture",&budget,config.max_snapshot_bytes.min(config.max_working_bytes),
+            &writer,"admin",run,&url,"fixture",if run.algorithm_version == "2" { &geometry_budget } else { &budget },config.max_snapshot_bytes.min(config.max_working_bytes),
             config.max_setups_per_candidate,config.max_working_bytes/16,Default::default(),&cancel).await;
         let count = async || sqlx::query_scalar::<_,i64>("select count(*) from replay_runs").fetch_one(&writer).await.unwrap();
         for (_, (id,params,setups)) in &sides {
+            first.store(60,SeqCst);
+            let geometry = json!({"algorithmId":id,"algorithmVersion":"2","instruments":[instrument],
+                "fromUnix":300,"toUnix":600,"params":{"minQuality":57}});
+            let preview = post_json(path,&geometry,true,200).await;
+            let frozen = &preview["request"];
+            let mut defaults = setups_domain::parameter_metadata::algorithm_description(id,"2").unwrap().defaults();
+            defaults["minQuality"] = json!(57);
+            assert_eq!(frozen["params"],defaults);
+            assert_eq!(frozen["algorithmVersion"],"2");
+            assert_eq!(preview["results"][0]["status"],"ready");
+            let mut mixed = frozen.clone();
+            mixed["algorithmVersion"] = json!("1");
+            post_json("/v1/replay-runs",&mixed,true,400).await;
+            for hit in [false,true] {
+                let accepted = submit(Default::default(),frozen,202).await;
+                assert_eq!(accepted["cacheHit"],hit);
+                let run = setups_db::claim_next_queued_run(&writer).await.unwrap().unwrap();
+                assert_eq!(accepted["id"],run.id);
+                assert!(matches!(execute(&run).await.unwrap(),setups_worker::RunOutcome::Completed));
+                assert_eq!(result(run.id,frozen,hit).await["run"]["algorithmVersion"],"2");
+                geometry_budget.assert_compute_released();
+            }
             first.store(120,SeqCst);
             let mut body = json!({"algorithmId":id,"instruments":[instrument],"fromUnix":300,"toUnix":600,"params":params});
             let cached = post_json(path,&body,true,200).await;
