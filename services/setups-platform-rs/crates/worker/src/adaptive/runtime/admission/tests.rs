@@ -1391,6 +1391,9 @@ async fn directional_scope(scope: DirectionalScope) {
                     {"exchange":"test","category":"linear","symbol":"READY"},
                     {"exchange":"test","category":"linear","symbol":"LATE"}]});
             if ready_only {spec["instruments"].as_array_mut().unwrap().truncate(1);}
+            if !geometry {
+                spec["instruments"].as_array_mut().unwrap().push(json!({"exchange":"test","category":"linear","symbol":"ABSENT"}));
+            }
             let mut winner=directional_winner();
             if geometry {
                 winner["timeframes"]=json!(["1m"]);
@@ -1792,7 +1795,7 @@ async fn directional_scope(scope: DirectionalScope) {
         for p in &active {
             assert!(matches!((p.algorithm_id.as_str(),p.direction.as_str()),
                 ("triangles_bullish","long") | ("triangles_bearish","short")));
-            assert_eq!(p.live_readiness.len(),2);
+            assert_eq!(p.live_readiness.len(),3);
             let ready=p.live_readiness.iter().find(|r|r.instrument_key=="test/linear/READY").unwrap();
             let waiting=p.live_readiness.iter().find(|r|r.instrument_key=="test/linear/LATE").unwrap();
             assert_eq!((ready.status.as_str(),ready.publication_floor_close_unix),("ready",base));
@@ -1822,13 +1825,20 @@ async fn directional_scope(scope: DirectionalScope) {
             let current=profiles().await;
             let checkpoints=sqlx::query_scalar::<_,i64>("select count(*) from triangle_active_checkpoints where cursor_at=$1")
                 .bind(final_target).fetch_one(&pool).await.unwrap();
-            if current.len()==2 && current.iter().all(|p|p.live_readiness.len()==2 && p.live_readiness.iter().all(|r|r.status=="ready"))
+            if current.len()==2 && current.iter().all(|p|p.live_readiness.iter().filter(|r|r.status=="ready").count()==2)
                 && checkpoints==4 {break;}
         }
         let joined=profiles().await;
         assert_eq!(joined.len(),2);
         for p in &joined {
-            assert!(p.live_readiness.len()==2 && p.live_readiness.iter().all(|r|r.status=="ready"),"{:?}",p.live_readiness);
+            assert_eq!(p.live_readiness.len(),3);
+            for entry in &p.live_readiness {
+                if entry.instrument_key=="test/linear/ABSENT" {
+                    assert_eq!((entry.status.as_str(),entry.reason.as_deref()),("waiting",Some("not_listed")));
+                } else {
+                    assert_eq!(entry.status,"ready");
+                }
+            }
         }
         for p in &joined {
             let late=p.live_readiness.iter().find(|r|r.instrument_key=="test/linear/LATE").unwrap();
