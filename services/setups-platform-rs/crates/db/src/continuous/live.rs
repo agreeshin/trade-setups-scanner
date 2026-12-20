@@ -668,8 +668,13 @@ pub async fn claim_directional_warmup_at(
     anchor: i64,
 ) -> Result<Option<WarmupLease>, DbError> {
     valid_worker(worker)?;
+    if !directional_warmup_supported(&pending.profile) { return Ok(None); }
+    claim_directional_checked(pool,pending,worker,anchor).await
+}
+
+async fn claim_directional_checked(pool: &PgPool, pending: &PendingAdaptiveSlot, worker: &str, anchor: i64)
+    -> Result<Option<WarmupLease>, DbError> {
     let p = &pending.profile;
-    if !directional_warmup_supported(p) { return Ok(None); }
     let Some(initialization) = directional_initialization_at(p, anchor)? else {
         return Ok(None);
     };
@@ -693,7 +698,12 @@ pub async fn claim_directional_fixture(
     worker: &str,
     anchor: i64,
 ) -> Result<Option<WarmupLease>, DbError> {
-    claim_directional_warmup_at(pool, pending, worker, anchor).await
+    valid_worker(worker)?;
+    if pending.profile.spec["algorithmVersion"] == "2" {
+        let database: String = sqlx::query_scalar("select current_database()") .fetch_one(pool).await?;
+        if !database.starts_with("native_claim_caller_") || !database.ends_with("_test") { return Ok(None); }
+    }
+    claim_directional_checked(pool, pending, worker, anchor).await
 }
 
 async fn claim_initialized_pending(
@@ -1421,7 +1431,7 @@ async fn read_triangle_position(tx: &mut Transaction<'_,Postgres>, profile: &Act
         || row.try_get::<Value,_>("analytics")? != profile.analytics || profile.analytics != profile.result["best"]["analytics"]
         || profile.spec["algorithmId"] != profile.algorithm_id || profile.spec["direction"] != profile.direction
         || !matches!((profile.algorithm_id.as_str(),profile.direction.as_str()),("triangles_bullish","long") | ("triangles_bearish","short"))
-        || profile.spec["algorithmVersion"] != "1" || !scope.contains(&key) || seen.len()!=scope.len()
+        || !matches!(profile.spec["algorithmVersion"].as_str(), Some("1" | "2")) || !scope.contains(&key) || seen.len()!=scope.len()
         || ready!=(catch_up_through.is_none() && cursor>=entry.publication_floor_close_unix)
         || cursor<=source.canonical_start || (cursor<init.anchor_close_unix && catch_up_through.is_none())
         || key != format!("{}/{}",source.venue,source.instrument.replacen(':',"/",1))

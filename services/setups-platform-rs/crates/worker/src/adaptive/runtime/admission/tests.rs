@@ -1244,6 +1244,18 @@ async fn directional_worker_warmup_pg() {
 #[tokio::test]
 #[ignore = "requires isolated TEST_DATABASE_URL ending _test with CREATEDB"]
 async fn directional_partial_scope_pg() {
+    directional_scope(false).await;
+}
+
+#[cfg(feature = "replay-test-support")]
+#[tokio::test]
+#[ignore = "requires isolated TEST_DATABASE_URL ending _test with CREATEDB"]
+async fn directional_geometry_promotion_pg() {
+    directional_scope(true).await;
+}
+
+#[cfg(feature = "replay-test-support")]
+async fn directional_scope(geometry: bool) {
     use axum::{Json,Router,extract::Query,routing::{get,post}};
     use futures::FutureExt;
     use setups_domain::triangles::DirectionalTrianglesParams;
@@ -1311,11 +1323,18 @@ async fn directional_partial_scope_pg() {
                 .bind(owner).bind(identity.algorithm_id).fetch_one(&pool).await.unwrap();
             assert!(matches!(continuous::profiles::set_permission(&pool,owner,identity.algorithm_id,true).await.unwrap(),
                 continuous::profiles::PermissionOutcome::Saved));
-            let spec=json!({"algorithmId":identity.algorithm_id,"algorithmVersion":identity.version,"direction":direction,
+            let version=if geometry {"2"} else {identity.version};
+            let mut spec=json!({"algorithmId":identity.algorithm_id,"algorithmVersion":version,"direction":direction,
                 "fromUnix":0,"seed":7,"algorithmParams":{},"instruments":[
                     {"exchange":"test","category":"linear","symbol":"READY"},
                     {"exchange":"test","category":"linear","symbol":"LATE"}]});
-            let (spec,outcome)=directional_outcome(spec,directional_winner(),setups_optimizer::TrendMode::Mean,false,Some(12));
+            let mut winner=directional_winner();
+            if geometry {
+                winner.as_object_mut().unwrap().extend(json!({"multiScale":true,"useWicks":true,
+                    "minAmplitudePct":60,"minWaveTransitions":2,"minQuality":0}).as_object().unwrap().clone());
+                spec["algorithmParams"]=winner.clone();
+            }
+            let (spec,outcome)=directional_outcome(spec,winner,setups_optimizer::TrendMode::Mean,false,Some(12));
             let study:i64=sqlx::query_scalar("insert into optimization_studies(owner_id,algorithm_id,status,spec,progress,origin)
                 values($1,$2,'completed',$3,'{}','continuous') returning id")
                 .bind(owner).bind(identity.algorithm_id).bind(&spec).fetch_one(&pool).await.unwrap();
@@ -1330,6 +1349,47 @@ async fn directional_partial_scope_pg() {
         runtime.state.limits.warmup_pages_per_turn=1;
         let stopped=AtomicBool::new(false);
         let profiles=async ||continuous::active_adaptive_slots(&pool,owner).await.unwrap();
+        if geometry {
+            let item=setups_mdclient::CatalogInstrument {id:42,exchange:"test".into(),category:"linear".into(),symbol:"READY".into(),status:"active".into()};
+            let candidates=live::pending_adaptive_slots(&pool,owner).await.unwrap();
+            assert_eq!(candidates.len(),2);
+            for mut pending in candidates {
+                assert!(live::claim_directional_warmup_at(&pool,&pending,"ordinary",base).await.unwrap().is_none());
+                let lease=live::claim_directional_fixture(&pool,&pending,"geometry",base).await.unwrap().unwrap();
+                pending.profile.live_initialization=Some(lease.initialization.clone());
+                let supervisor=supervision::Supervisor::start(&pool,&lease).unwrap();
+                let started=Instant::now();
+                runtime.warmup=Some(Warmup {pending,native:None,directional:Some(Default::default()),lease,supervisor,
+                    plans:vec![],candidate_key:String::new(),cohort:Default::default(),barrier_attempts:0,
+                    waiting:Default::default(),retired:Default::default(),started,progress_reported_at:started});
+                for _ in 0..12 {
+                    runtime.directional_tick(&pool,&pool,&market,std::slice::from_ref(&item),&stopped,Instant::now(),false,&[],base).await.unwrap();
+                    if runtime.warmup.is_none() {break;}
+                }
+                assert!(runtime.warmup.is_none());
+            }
+            let active=profiles().await;
+            assert_eq!(active.len(),2);
+            for p in active {
+                assert_eq!(p.spec["algorithmVersion"],"2");
+                let mut tx=pool.begin().await.unwrap();
+                let head=live::read_active_triangle(&mut tx,&p,42).await.unwrap().unwrap();
+                tx.commit().await.unwrap();
+                assert_eq!((head.cursor,head.watermark,head.emit_from),(base,base,base+60));
+                assert_eq!(head.winner,p.params);
+                async fn verify<const B:bool>(market:&MarketDataClient,item:&setups_mdclient::CatalogInstrument,head:&live::ActiveTriangleCheckpoint) {
+                    crate::live::VerifiedHistory::verify_pending_triangle::<B>(market,item,head,"2").await.unwrap();
+                    assert!(crate::live::VerifiedHistory::verify_pending_triangle::<B>(market,item,head,"1").await.is_err());
+                }
+                match p.direction.as_str() {
+                    "long"=>verify::<true>(&market,&item,&head).await,
+                    "short"=>verify::<false>(&market,&item,&head).await,
+                    _=>panic!("unexpected direction"),
+                }
+            }
+            assert_eq!(sqlx::query_scalar::<_,i64>("select count(*) from live_setups").fetch_one(&pool).await.unwrap(),0);
+            return;
+        }
         for _ in 0..24 {
             runtime.tick_at(&pool,&market,&stopped,base).await.unwrap();
             if profiles().await.len()==2 {break;}

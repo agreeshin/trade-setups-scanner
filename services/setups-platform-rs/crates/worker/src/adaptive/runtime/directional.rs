@@ -191,6 +191,7 @@ async fn promote<const B:bool>(pool:&PgPool,client:&MarketDataClient,catalog:&[C
     started:Instant,pages:&mut usize,budget:usize) ->Result<Promotion,WorkerError> {
     use Promotion::{Committed,Deferred,Yield};
     let p=&owner.pending.profile;
+    let version=p.spec["algorithmVersion"].as_str().ok_or_else(||invalid("missing triangle version"))?;
     let permit=owner.supervisor.permit();
     let anchor=owner.lease.initialization.anchor_close_unix;
     if prior.map(|old|old.generation_id)!=owner.pending.expected_active_generation_id || anchor>target {return Ok(Deferred);}
@@ -236,7 +237,7 @@ async fn promote<const B:bool>(pool:&PgPool,client:&MarketDataClient,catalog:&[C
                 if stopped.load(Ordering::SeqCst) {return Ok(Deferred);}
                 let end=watermark.min(head.cursor.saturating_add(1000*60));
                 let from=if head.cursor==anchor {&saved} else {&*head};
-                let (at,bytes,source,raw)=VerifiedHistory::catch_up_triangle::<B>(client,item,from,end).await?;
+                let (at,bytes,source,raw)=VerifiedHistory::warm_triangle::<B>(client,item,from,end,version).await?;
                 permit.confirmed_lease(&lease)?;
                 if stopped.load(Ordering::SeqCst) {return Ok(Deferred);}
                 if at!=end || bytes.capacity()>setups_indicators::MAX_CHECKPOINT_BYTES {return Err(invalid("invalid promotion page"));}
@@ -263,11 +264,13 @@ async fn promote<const B:bool>(pool:&PgPool,client:&MarketDataClient,catalog:&[C
         let (head,raw)=heads.get(&item.id).map_or((saved,None),|(head,last)|(head,*last));
         if head.cursor!=watermark {return Ok(Deferred);}
         if let Some(old)=old {
-            VerifiedHistory::restore_active_triangle::<B>(client,item,old).await?;
+            let incumbent_version=prior.and_then(|p|p.spec["algorithmVersion"].as_str())
+                .ok_or_else(||invalid("missing incumbent triangle version"))?;
+            VerifiedHistory::verify_pending_triangle::<B>(client,item,old,incumbent_version).await?;
             permit.check()?;
             if stopped.load(Ordering::SeqCst) {return Ok(Deferred);}
         }
-        VerifiedHistory::restore_active_triangle::<B>(client,item,head).await?;
+        VerifiedHistory::verify_pending_triangle::<B>(client,item,head,version).await?;
         positions.push(live::TrianglePosition {instrument:saved.instrument_id,source:&head.source,body:&head.body,cursor:watermark,
             replacement:old.as_ref().map(|incumbent|live::TriangleReplacement {incumbent,
                 anchor_source:&saved.source,anchor_body:&saved.body,catch_up_raw:raw})});
