@@ -1044,6 +1044,64 @@ mod tests {
     }
 
     #[test]
+    fn directional_continuous_resume_is_version_bound() {
+        use ContinuousSearchExit::{Completed, Suspended};
+        let limits = StudyLimits { cpu_threads: 1, batch_size: 1, ..Default::default() };
+        let token = CancelToken::new();
+        let context = ContinuousContext { observation_cutoff: 1080 };
+        for (bearish, id, direction) in [(false,"triangles_bullish","long"),(true,"triangles_bearish","short")] {
+            let (_, rows) = fixture(bearish);
+            let mut legacy: StudyRequest = serde_json::from_value(json!({
+                "algorithmId":id,"algorithmVersion":"1","direction":direction,
+                "algorithmParams":{"timeframes":["1m"],"atrPeriod":2,"leftBars":1,"rightBars":1,
+                    "minHeightAtr":1,"minWaveAtr":0.2,"breakoutAtr":0,"minCompressionPct":20},
+                "algorithmSearch":{"signalMode":["recognition","breakout","retest"]},
+                "analyticsParams":AnalyticsParams::default(),"fromUnix":720,"toUnix":1080,"setupMaturity":0,
+                "instruments":[{"exchange":"test","category":"linear","symbol":"ABC"}],
+                "horizonMinutes":2,"tpLevels":[5],"slLevels":[5],"minClosedPerCell":1,"minSetupsPerDay":0,
+                "seed":1,"maxTrials":3,"maxSeconds":30
+            })).unwrap();
+            normalize_continuous_triangles(&mut legacy, context).unwrap();
+            let mut geometry = legacy.clone();
+            geometry.algorithm_version = "2".into();
+            geometry.algorithm_params.extend(serde_json::from_value::<ParamMap>(json!({
+                "multiScale":true,"useWicks":true,"minAmplitudePct":60,"minWaveTransitions":2,"minQuality":0
+            })).unwrap());
+            normalize_continuous_triangles(&mut geometry, context).unwrap();
+            let deadline = Instant::now() + std::time::Duration::from_secs(30);
+            let run = |spec: &StudyRequest, resume: Option<&[u8]>, mut save: Option<&mut Vec<u8>>| {
+                search_directional_continuous(spec, context, std::iter::once((42,"test","linear","ABC")),
+                    std::iter::once(prefix(rows.iter().copied())), &limits, ContinuousSearchControl {
+                        cancel:&token, pause:&token, remaining_budget:deadline.saturating_duration_since(Instant::now()),
+                        resume_checkpoint:resume, max_checkpoint_bytes:4*1024*1024,
+                    }, deadline, |info, bytes| {
+                        if let Some(saved) = save.as_deref_mut() && info.progress.evaluated_candidates == 1 {
+                            saved.extend_from_slice(bytes);
+                            return Ok(CheckpointAction::Suspend);
+                        }
+                        Ok(CheckpointAction::Continue)
+                    }, &|_,_,_| Some((1,Box::new(()))))
+            };
+            let complete = |exit| {
+                let Some(Completed(mut outcome)) = exit else { panic!("expected completed search") };
+                assert_eq!(outcome.progress.evaluated_candidates, 3);
+                assert!(outcome.best.is_some());
+                outcome.progress.elapsed_seconds = 0.;
+                outcome
+            };
+            for (spec, other) in [(&geometry,&legacy), (&legacy,&geometry)] {
+                let reference = complete(run(spec,None,None).unwrap());
+                let mut saved = Vec::new();
+                let Some(Suspended(info)) = run(spec,None,Some(&mut saved)).unwrap() else { panic!("not suspended") };
+                assert_eq!(info.progress.evaluated_candidates,1);
+                assert_eq!(crate::search::directional_checkpoint_sequence(&saved).unwrap(),info.sequence);
+                assert!(run(other,Some(&saved),None).is_err());
+                assert_eq!(complete(run(spec,Some(&saved),None).unwrap()),reference);
+            }
+        }
+    }
+
+    #[test]
     fn directional_triangle_manual_resume_and_partial_preserve_winner_and_original() {
         let limits = StudyLimits { cpu_threads: 1, batch_size: 1, ..Default::default() };
         let token = CancelToken::new();
