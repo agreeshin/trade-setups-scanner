@@ -1309,8 +1309,7 @@ async fn directional_scope(scope: DirectionalScope) {
     let tail_state=late_catalog.clone();
     let candle_state=late_catalog.clone();
     let ws=matches!(scope,DirectionalScope::SharedSearch) && std::env::var_os("TRIANGLE_WS_TEST_URL").is_some();
-    let persisted=std::sync::Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
-    let candles_db=persisted.clone();
+    let (port,market_port)=tokio::sync::watch::channel(0u16);
     let app=Router::new().route("/v1/instruments",get(move || {
         let connected=*catalog_state.borrow();
         async move {Json(json!({"instruments":if connected {vec![
@@ -1338,14 +1337,20 @@ async fn directional_scope(scope: DirectionalScope) {
         }
     })).route("/v1/candles",get(move |Query(q):Query<std::collections::HashMap<String,i64>>| {
         let connected=*candle_state.borrow();
-        let candles_db=candles_db.clone();
+        let port=*market_port.borrow();
         async move {
+            use axum::response::{IntoResponse,Redirect};
             let id=q["instrumentId"];
             let from=q["fromUnix"];
             let count=q["limit"];
             assert!(id==42 || id==43 && connected);
             assert!(from>=start && (1..=1000).contains(&count) && from+count*60<=through);
             assert_eq!(q["toUnix"],from+count*60);
+            if ws && from<latest && q["toUnix"]>base {
+                assert!(port!=0 && from>=base && q["toUnix"]<=latest);
+                let query=q.iter().map(|(k,v)|format!("{k}={v}")).collect::<Vec<_>>().join("&");
+                return Redirect::temporary(&format!("http://127.0.0.1:{port}/v1/candles?{query}")).into_response();
+            }
             let candles:Vec<_>=(0..count).map(|i| {
                 let at=from+i*60;
                 let mut row=json!({"instrumentId":id,"source":"partial-scope",
@@ -1353,12 +1358,6 @@ async fn directional_scope(scope: DirectionalScope) {
                     "volume":"1","quoteTurnover":"0"});
                 if geometry && at>=base && at<latest {
                     let n=((at-base)/60) as usize;
-                    if ws {
-                        let stored=candles_db.lock().unwrap();
-                        assert_eq!(stored[n]["start"],at*1000);
-                        row.as_object_mut().unwrap().extend(stored[n]["row"].as_object().unwrap().clone());
-                        return row;
-                    }
                     let c=if n<16 {directional_rows::<true>()[n]} else {directional_rows::<false>()[n-16]};
                     row["open"]=json!(c.open.unwrap().to_string());
                     row["high"]=json!(c.high.to_string());
@@ -1367,7 +1366,7 @@ async fn directional_scope(scope: DirectionalScope) {
                 }
                 row
             }).collect();
-            Json(json!({"candles":candles,"nextCursorUnix":null}))
+            Json(json!({"candles":candles,"nextCursorUnix":null})).into_response()
         }
     }));
     let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1461,21 +1460,22 @@ async fn directional_scope(scope: DirectionalScope) {
                             .env("TEST_DATABASE_URL",std::env::var("TRIANGLE_WS_TEST_URL").unwrap())
                             .stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).spawn().unwrap();
                         let mut lines=std::io::BufReader::new(child.stdout.take().unwrap()).lines();
-                        assert_eq!(lines.next().unwrap().unwrap(),"ready");
+                        port.send(lines.next().unwrap().unwrap().parse().unwrap()).unwrap();
                         (child,lines)
                     });
                     let search=if shared {Some(search_probe::start().await)} else {None};
                     let started=Instant::now();
                     for target in (base+60..=latest).step_by(60) {
-                        if let Some((child,lines))=&mut bridge {
+                        let receipt=bridge.as_mut().map(|(child,lines)| {
                             let n=((target-base)/60-1) as usize;
                             let c=if n<16 {directional_rows::<true>()[n]} else {directional_rows::<false>()[n-16]};
                             let bar=json!({"start":(target-60)*1000,"open":c.open.unwrap().to_string(),"high":c.high.to_string(),"low":c.low.to_string(),"close":c.close.to_string()});
                             writeln!(child.stdin.as_mut().unwrap(),"{bar}").unwrap();
                             let saved:Value=serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
                             assert_eq!(saved["start"],bar["start"]);
-                            persisted.lock().unwrap().push(saved);
-                        }
+                            assert_eq!(saved["id"],42);
+                            saved
+                        });
                         let dispatched=Instant::now();
                         let advance=async {
                             let start=Instant::now();
@@ -1511,8 +1511,7 @@ async fn directional_scope(scope: DirectionalScope) {
                             assert!(close<=target);
                             if close==target {eprintln!("dispatch_to_feed_us {algorithm} {elapsed}");}
                             if ws && close==target {
-                                let saved=persisted.lock().unwrap();
-                                let entry=saved.last().unwrap();
+                                let entry=receipt.as_ref().unwrap();
                                 assert_eq!(row["openTimeUnix"],entry["start"].as_i64().unwrap()/1000);
                                 let received=entry["received"].as_i64().unwrap();
                                 let ack=entry["ack"].as_i64().unwrap();

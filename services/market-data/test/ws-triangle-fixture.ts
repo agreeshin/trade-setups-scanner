@@ -1,4 +1,5 @@
 import { once } from "node:events";
+import { sql } from "kysely";
 import { createInterface } from "node:readline";
 import { WebSocketServer } from "ws";
 import { buildApp } from "../src/app.js";
@@ -16,7 +17,7 @@ if (url.hostname !== "127.0.0.1" || url.search || url.pathname !== "/triangle_ws
 const db = createDb(url.href);
 // stdout is the line protocol with the Rust harness.
 process.env.LOG_LEVEL = "silent";
-const apiKey = "triangle-fixture";
+const apiKey = "partial-scope";
 const app = await buildApp({ db, apiKeys: [apiKey], openApiEnabled: false });
 const server = new WebSocketServer({ host: "127.0.0.1", port: 0 });
 const clock = new RealClock();
@@ -30,7 +31,10 @@ try {
   if (!addr || typeof addr === "string") throw new Error("missing socket");
   const migration = await createMigrator(db).migrateToLatest();
   if (migration.error) throw new Error("fixture migration failed", { cause: migration.error });
+  if (await db.selectFrom("instruments").select("id").executeTakeFirst()) throw new Error("empty fixture required");
+  await sql`alter table instruments alter column id restart with 42`.execute(db);
   const id = await ensureInstrument(db, { exchangeCode: "bybit", category: "linear", symbol: "READY" });
+  if (id !== 42) throw new Error("worker fixture identity mismatch");
   await setCollectionTarget(db, id, true);
   const origin = await app.listen({ host: "127.0.0.1", port: 0 });
   const subscribed = new Promise<import("ws").WebSocket>(resolve => server.once("connection", socket => socket.once("message", () => {
@@ -40,7 +44,7 @@ try {
   fresh = new FreshCollector(db, client, clock, { ...DEFAULT_FRESH_OPTIONS, ws: { ...DEFAULT_FRESH_OPTIONS.ws, url: `ws://127.0.0.1:${addr.port}` } }, () => undefined);
   await fresh.pollOnce();
   const socket = await subscribed;
-  console.log("ready");
+  console.log(new URL(origin).port);
   let count = 0;
   for await (const line of createInterface({ input: process.stdin })) {
     const bar = JSON.parse(line) as { start: number };
@@ -51,18 +55,7 @@ try {
     while (fresh.diagnostics().committed < count && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 2));
     const stats = fresh.diagnostics();
     if (stats.received !== count || stats.inserted !== count || stats.retries) throw new Error("unexpected WS batch");
-    const from = bar.start / 1000;
-    const response = await fetch(`${origin}/v1/candles?instrumentId=${id}&fromUnix=${from}&toUnix=${from + 60}`, {
-      headers: { "x-api-key": apiKey }, signal: AbortSignal.timeout(3000),
-    });
-    if (!response.ok) throw new Error(`candles HTTP ${response.status}`);
-    const page = await response.json() as { candles: Record<string, unknown>[]; nextCursorUnix: number | null };
-    const candle = page.candles[0];
-    if (page.candles.length !== 1 || page.nextCursorUnix !== null || candle?.instrumentId !== id || candle.openTimeUnix !== from)
-      throw new Error("unexpected candle identity or page");
-    const { open, high, low, close, volume, quoteTurnover } = candle;
-    const row = { open, high, low, close, volume, quoteTurnover };
-    console.log(JSON.stringify({ row, id, start: bar.start, received: stats.lastReceivedAtMs, ack: stats.lastAckAtMs }));
+    console.log(JSON.stringify({ id, start: bar.start, received: stats.lastReceivedAtMs, ack: stats.lastAckAtMs }));
   }
 } finally {
   await fresh?.stop(); client.close();
