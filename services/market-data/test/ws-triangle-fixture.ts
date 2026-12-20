@@ -1,6 +1,7 @@
 import { once } from "node:events";
 import { createInterface } from "node:readline";
 import { WebSocketServer } from "ws";
+import { buildApp } from "../src/app.js";
 import { createDb } from "../src/db/db.js";
 import { createMigrator } from "../src/db/migrator.js";
 import { ensureInstrument } from "../src/storage/instruments.js";
@@ -13,6 +14,10 @@ import { AdaptiveGate, DEFAULT_GATE_LIMITS } from "../src/ingest/gate.js";
 const url = new URL(process.env.TEST_DATABASE_URL!);
 if (url.hostname !== "127.0.0.1" || url.search || url.pathname !== "/triangle_ws_test") throw new Error("private fixture DB required");
 const db = createDb(url.href);
+// stdout is the line protocol with the Rust harness.
+process.env.LOG_LEVEL = "silent";
+const apiKey = "triangle-fixture";
+const app = await buildApp({ db, apiKeys: [apiKey], openApiEnabled: false });
 const server = new WebSocketServer({ host: "127.0.0.1", port: 0 });
 const clock = new RealClock();
 const watchdog = setTimeout(() => process.exit(1), 90_000);
@@ -27,6 +32,7 @@ try {
   if (migration.error) throw new Error("fixture migration failed", { cause: migration.error });
   const id = await ensureInstrument(db, { exchangeCode: "bybit", category: "linear", symbol: "READY" });
   await setCollectionTarget(db, id, true);
+  const origin = await app.listen({ host: "127.0.0.1", port: 0 });
   const subscribed = new Promise<import("ws").WebSocket>(resolve => server.once("connection", socket => socket.once("message", () => {
     socket.send(JSON.stringify({ op: "subscribe", req_id: "closed-1m", success: true }));
     resolve(socket);
@@ -45,13 +51,22 @@ try {
     while (fresh.diagnostics().committed < count && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 2));
     const stats = fresh.diagnostics();
     if (stats.received !== count || stats.inserted !== count || stats.retries) throw new Error("unexpected WS batch");
-    const row = await db.selectFrom("candles").where("instrument_id", "=", id).where("open_time", "=", new Date(bar.start))
-      .select(["open", "high", "low", "close", "volume", "quote_turnover as quoteTurnover"]).executeTakeFirstOrThrow();
+    const from = bar.start / 1000;
+    const response = await fetch(`${origin}/v1/candles?instrumentId=${id}&fromUnix=${from}&toUnix=${from + 60}`, {
+      headers: { "x-api-key": apiKey }, signal: AbortSignal.timeout(3000),
+    });
+    if (!response.ok) throw new Error(`candles HTTP ${response.status}`);
+    const page = await response.json() as { candles: Record<string, unknown>[]; nextCursorUnix: number | null };
+    const candle = page.candles[0];
+    if (page.candles.length !== 1 || page.nextCursorUnix !== null || candle?.instrumentId !== id || candle.openTimeUnix !== from)
+      throw new Error("unexpected candle identity or page");
+    const { open, high, low, close, volume, quoteTurnover } = candle;
+    const row = { open, high, low, close, volume, quoteTurnover };
     console.log(JSON.stringify({ row, id, start: bar.start, received: stats.lastReceivedAtMs, ack: stats.lastAckAtMs }));
   }
 } finally {
   await fresh?.stop(); client.close();
   for (const socket of server.clients) socket.terminate();
-  server.close(); await db.destroy();
+  server.close(); await app.close(); await db.destroy();
   clearTimeout(watchdog);
 }
