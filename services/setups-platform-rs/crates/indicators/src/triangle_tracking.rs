@@ -127,11 +127,9 @@ impl<const B: bool> GeometryStream<B> {
             candidates.sort_by_key(|g| std::cmp::Reverse(g.quality));
             for g in candidates {
                 let start = g.touches[0].at;
-                // Undisclosed hypotheses cannot reserve a start against a directional fit.
-                if tracks.iter().any(|(t, _)| {
-                    t.figure.start_at == start
-                        && (g.direction == Neutral || t.figure.direction != Neutral)
-                }) {
+                // Directional fits must reach geometric selection even with a shared start.
+                if g.direction == Neutral && tracks.iter().any(|(t, _)| t.figure.start_at == start)
+                {
                     continue;
                 }
                 let q = g.quality;

@@ -19,6 +19,46 @@ mod tests {
         (id, p)
     }
     #[test]
+    fn distinct_later_geometry_with_same_start_survives_resume() {
+        let (id, mut p) = setup();
+        p.multi_scale = false;
+        p.base.0.timeframes = vec!["1m".into()];
+        p.base.0.breakout_atr = 0.2;
+        let mut s = p.stream(0).unwrap();
+        let f = |v| Fixed::from_units(v * Fixed::SCALE).unwrap();
+        let mut ids = Vec::new();
+        for i in 0..27 {
+            let c = if i == 0 { 40 } else { 100 };
+            let v = if i % 3 == 2 {
+                [130, 76, 121, 85, 112, 88, 118, 92, 114][i / 3]
+            } else {
+                c
+            };
+            let at = i as i64 * 60;
+            let row = TriangleMinute {
+                open: Some(f(c)),
+                high: f(v.max(c + 1)),
+                low: f(v.min(c - 1)),
+                close: f(c),
+                volume: f(1),
+            };
+            let bytes = s.encode_checkpoint_for(&id, "stream").unwrap();
+            let mut restored =
+                GeometryStream::from_checkpoint_for(&bytes, &id, &p, at, "stream").unwrap();
+            let events = s.step(at, Some(row)).unwrap();
+            assert_eq!(events, restored.step(at, Some(row)).unwrap());
+            for (g, _) in events {
+                if g.start_at == 120 && g.available_at == at + 60 {
+                    assert!(!ids.contains(&g.id));
+                    ids.push(g.id);
+                }
+            }
+        }
+        assert!(ids.iter().any(|id| id == "tri:v2:1m:120:1020"));
+        assert!(ids.iter().any(|id| id == "tri:v2:1m:120:1560"));
+    }
+
+    #[test]
     fn every_prefix_resumes_partial_neutral_breakout_and_retest() {
         let (id, p) = setup();
         let mut reference = p.stream(0).unwrap();

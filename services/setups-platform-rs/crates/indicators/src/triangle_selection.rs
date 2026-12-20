@@ -160,10 +160,8 @@ impl<const B: bool> GeometrySelection<B> {
                     (self.left, self.right)
                 };
                 q.iter().any(|f| {
-                    (*i == j
-                        && f.start == new.start
-                        && f.upper[0] > new.lower[0]
-                        && new.upper[0] > f.lower[0])
+                    // Same timeframe, start and disclosure time share one figure ID.
+                    (*i == j && f.start == new.start && f.end == new.end)
                         || f.duplicate(&new, left, right)
                 })
             }) {
@@ -227,7 +225,7 @@ mod tests {
             .unwrap();
         assert_eq!(got, vec![(1, winner)]);
         assert!(
-            s.select(3660, vec![(0, fit(0, 0, 100))])
+            s.select(3660, vec![(0, fit(0, 0, 100)), (1, fit(0, 1, 100))])
                 .unwrap()
                 .is_empty()
         );
