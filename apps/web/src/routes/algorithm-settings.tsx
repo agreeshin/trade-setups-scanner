@@ -151,7 +151,7 @@ function AlgorithmForm({ algorithm, optimization, onSaved, onActivity, continuou
     </section></TabsContent>}
     <TabsContent value="flexible" forceMount hidden={liveMode !== "flexible"} className="mt-0 grid min-w-0 gap-4">
     {triangles && algorithm.version === "1" && algorithm.geometryDraft?.version === "2" &&
-      <OptimizationDraftButton algorithm={{ ...algorithm, ...algorithm.geometryDraft }} label="Настроить геометрию v2 · черновик" />}
+      <OptimizationDraftButton algorithm={{ ...algorithm, ...algorithm.geometryDraft }} controller={optimization} label="Настроить геометрию v2 · ручное исследование" />}
     {!fixedOnly && <><section aria-labelledby={`${optimizerTriggerId}-flexible`} className="grid min-w-0 gap-3">
       <div className="flex items-center justify-center gap-2 text-center"><h4 id={`${optimizerTriggerId}-flexible`} className="min-w-0 font-semibold">{liveTabs[0]!.label}</h4>
         <InfoNote label="О самостоятельных адаптивных профилях">Профиль появляется только после полного принятого исследования. Stop/Play каждой строки не управляет исследованием. Research Stop и изменение очереди сохраняют профили, их рекомендации и историю. Кандидат инициализируется независимо, без повторной проверки исторического результата. Дата профиля — изменение состояния, не дата исследования.</InfoNote></div>

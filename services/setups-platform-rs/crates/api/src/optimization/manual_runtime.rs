@@ -300,8 +300,8 @@ async fn inner(pool:&PgPool,job:&Job,spec:StudyRequest,url:&str,key:&str,fallbac
 }
 
 async fn frozen_triangles(pool:&PgPool,job:&Job,spec:&StudyRequest,config:&OptimizationConfig,stop:&CancellationToken,latest:&mut Latest,source:Option<(&str,&str)>)->Result<Exit,JobError> {
-    if job.limits.is_none() || spec.algorithm_version!="1" {
-        return Err(JobError::new("manual_limits_incompatible","Expected pinned triangles@1 configuration"));
+    if job.limits.is_none() || !super::supported_triangle_version(spec) {
+        return Err(JobError::new("manual_limits_incompatible","Expected pinned triangle configuration"));
     }
     if stop.is_cancelled(){return Ok(Exit::Deferred);}
     let state=storage::artifact(pool,job,&config.manual).await.map_err(database)?;

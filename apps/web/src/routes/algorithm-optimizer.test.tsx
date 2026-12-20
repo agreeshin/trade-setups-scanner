@@ -252,12 +252,20 @@ it.each(["bullish", "bearish"])("keeps %s geometry v2 edits separate from v1 and
     await waitFor(() => expect(input).toBeEnabled());
     if (restored) expect((input as HTMLInputElement).value).toBe("60");
     else fireEvent.change(input, { target: { value: "60" } });
-    fireEvent.submit(input.closest("form")!);
+    if (restored) {
+      expect(requests.filter(r => r.method !== "GET").every(r => r.path === `/v1/optimization-drafts/${key}`)).toBe(true);
+      enterDates();
+      fireEvent.click(dialog.getByRole("button", { name: "Начать исследование" }));
+      await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+      break;
+    }
     fireEvent.click(dialog.getByRole("button", { name: "Закрыть" }));
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
   }
   expect(drafts[key]).toMatchObject({ shared: { scope: { direction } } });
-  expect(requests.filter(r => r.method !== "GET").every(r => r.path === `/v1/optimization-drafts/${key}`)).toBe(true);
+  expect(requests.filter(r => r.method !== "GET" && r.path !== `/v1/optimization-drafts/${key}`)).toMatchObject([
+    { method: "POST", path: "/v1/optimization-studies", body: { algorithmId: id, algorithmVersion: "2", direction, algorithmParams: { minQuality: 60 } } },
+  ]);
 });
 
 it.each(["bullish", "bearish"])("saves fixed %s without opening adaptive or continuous controls", async (side) => {

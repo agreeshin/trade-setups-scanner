@@ -7,6 +7,12 @@ use setups_indicators::{DirectionalTriangles, GeometryTriangles, TriangleParams}
 mod search;
 pub use search::{MAX_COORDINATE_CHOICES, TriangleSearchDomains, triangles_fields};
 
+pub fn manual_triangle_version(id: &str, version: &str) -> Option<AlgorithmIdentity> {
+    directional_identity::<true>(id, version)
+        .or_else(|| directional_identity::<false>(id, version))
+        .or_else(|| ((id, version) == (TRIANGLES_IDENTITY.algorithm_id, TRIANGLES_IDENTITY.version)).then_some(TRIANGLES_IDENTITY))
+}
+
 pub fn manual_triangle_identity(id: &str) -> Option<AlgorithmIdentity> {
     std::iter::once(TRIANGLES_IDENTITY)
         .chain(crate::parameter_metadata::DIRECTIONAL_ALGORITHMS)

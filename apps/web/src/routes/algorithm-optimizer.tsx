@@ -17,17 +17,17 @@ import { StudyActualSection } from "./study-actual-section";
 import type { OptimizationController } from "./use-optimization-studies";
 import { applyOptimizationDraftScope, createOptimizationDraft, restoreOptimizationDraft, useOptimizationDraftSave, type OptimizationFormDraft } from "./optimization-draft";
 
-export function OptimizationDraftButton({ algorithm, label = "Настроить исследование" }: { algorithm: Algorithm; label?: string }) {
+export function OptimizationDraftButton({ algorithm, controller, label = "Настроить исследование" }: { algorithm: Algorithm; controller?: OptimizationController; label?: string }) {
   const [draft, setDraft] = useState<Algorithm | null>(null);
   return <div>
     <Button type="button" variant="outline" onClick={() => setDraft(algorithm)}>{label}</Button>
-    {draft && <OptimizerForm algorithm={draft} onClose={() => setDraft(null)} />}
+    {draft && <OptimizerForm algorithm={draft} controller={controller} onClose={() => setDraft(null)} />}
   </div>;
 }
 
 function OptimizerForm({ algorithm, controller, onStarted, onClose }: { algorithm: Algorithm } & (
   { controller: OptimizationController; onStarted: () => void; onClose?: never } |
-  { controller?: never; onStarted?: never; onClose: () => void }
+  { controller?: OptimizationController | undefined; onStarted?: never; onClose: () => void }
 )) {
   const [closing, setClosing] = useState(false);
   const mutationBusy = controller && (controller.creating || controller.cancelling !== null || controller.deleting !== null || controller.controlling != null);
@@ -79,11 +79,11 @@ function OptimizerForm({ algorithm, controller, onStarted, onClose }: { algorith
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     event.stopPropagation();
-    if (!controller || !ready || mutationBusy || !controller.ready) return;
+    if (!controller || !ready || closing || mutationBusy || !controller.ready) return;
     setError(null);
     try {
       const spec = buildOptimizationSpec(algorithm, scope, catalog, algorithmDomains, analyticsDomains);
-      if (await controller.start(spec)) onStarted();
+      if (await controller.start(spec)) (onStarted ?? onClose)();
     } catch (cause) { setError(errorText(cause)); }
   }
   function saveDraft() {
@@ -99,11 +99,11 @@ function OptimizerForm({ algorithm, controller, onStarted, onClose }: { algorith
     {loadError && <Alert variant="destructive" role="alert">{loadError}<Button type="button" variant="outline" onClick={() => setRevision((value) => value + 1)}>Повторить загрузку</Button></Alert>}
     <OptimizationFields algorithm={algorithm} scope={scope} onScopeChange={change} catalog={catalog} ready={ready} disabled={controller?.creating ?? (closing || !ready)} algorithmDomains={algorithmDomains} onAlgorithmDomainsChange={setAlgorithmDomains} analyticsDomains={analyticsDomains} onAnalyticsDomainsChange={setAnalyticsDomains} />
     {(error ?? draftSave.saveError) && <Alert variant="destructive" role="alert">{error ?? draftSave.saveError}</Alert>}
-    {controller && <div><Button type="submit" disabled={!ready || !controller.ready || mutationBusy}>{controller.creating ? "Создание исследования…" : "Начать исследование"}</Button></div>}
+    {controller && <div><Button type="submit" disabled={closing || !ready || !controller.ready || mutationBusy}>{controller.creating ? "Создание исследования…" : "Начать исследование"}</Button></div>}
   </form>;
   if (!onClose) return form;
   return <Dialog open onOpenChange={(open) => {
-    if (open || closing) return;
+    if (open || closing || controller?.creating) return;
     const saved = saveDraft();
     if (!saved) return onClose();
     setClosing(true);
@@ -112,8 +112,9 @@ function OptimizerForm({ algorithm, controller, onStarted, onClose }: { algorith
     <DialogContent className="max-w-4xl">
       <DialogHeader>
         <DialogTitle>Настроить исследование · {algorithmDisplayName(algorithm)}{algorithm.geometryDraft?.version === algorithm.version && " · v2"}</DialogTitle>
-        <DialogDescription>Черновик сохраняется при выходе из поля и закрытии окна. Запуск исследования пока недоступен.</DialogDescription>
+        <DialogDescription>Черновик сохраняется при выходе из поля и закрытии окна. {controller ? "Ручное исследование не меняет настройки live. Результат появится в списке исследований." : "Запуск исследования пока недоступен."}</DialogDescription>
       </DialogHeader>
+      {controller?.error && <Alert variant="destructive" role="alert">{controller.error}</Alert>}
       {form}
       {draftSave.saveError && <Button type="button" variant="outline" disabled={closing} onClick={onClose}>Закрыть без сохранения</Button>}
     </DialogContent>

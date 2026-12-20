@@ -56,6 +56,29 @@ async fn native_http_admission_auth_version_unknown_and_validation_precede_datab
             .header("content-type","application/json").body(Body::from("{}")).unwrap()).await.unwrap();
         assert_eq!(response.status(),StatusCode::UNAUTHORIZED,"{method} {path}");
     }
+    use setups_domain::triangles::{DirectionalTrianglesParams, GeometryTrianglesParams};
+    for (id,side,v1,v2) in [
+        ("triangles_bullish","long",json!(DirectionalTrianglesParams::<true>::default()),json!(GeometryTrianglesParams::<true>::default())),
+        ("triangles_bearish","short",json!(DirectionalTrianglesParams::<false>::default()),json!(GeometryTrianglesParams::<false>::default())),
+    ] {
+        for (version,params,status) in [("1",&v1,StatusCode::SERVICE_UNAVAILABLE),("2",&v2,StatusCode::SERVICE_UNAVAILABLE),
+            ("2",&v1,StatusCode::BAD_REQUEST),("1",&v2,StatusCode::BAD_REQUEST),("3",&v2,StatusCode::CONFLICT)] {
+            let mut r=request();
+            r["algorithmId"]=json!(id);
+            r["algorithmVersion"]=json!(version);
+            r["direction"]=json!(side);
+            r["algorithmParams"]=params.clone();
+            r["algorithmSearch"]=json!({});
+            let response=app.clone().oneshot(Request::builder().method("POST").uri("/v1/optimization-studies")
+                .header("x-api-key",KEY).header("content-type","application/json")
+                .body(Body::from(r.to_string())).unwrap()).await.unwrap();
+            assert_eq!(response.status(),status,"{id}@{version}");
+            if status==StatusCode::SERVICE_UNAVAILABLE {
+                let bytes=axum::body::to_bytes(response.into_body(),4096).await.unwrap();
+                assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap()["error"],"optimization_runtime_unavailable");
+            }
+        }
+    }
     let mut legacy=request();
     legacy["algorithmId"]=json!(SPIKE_ALGORITHM_ID);
     legacy["algorithmParams"]=json!(setups_domain::SpikeParams::default());

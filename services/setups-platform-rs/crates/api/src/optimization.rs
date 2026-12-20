@@ -401,7 +401,7 @@ async fn create_study(
         );
     };
     let current = registered.version;
-    if current != spec.algorithm_version {
+    if current != spec.algorithm_version && !(matches!(handler, ManualAdmission::Triangles(_)) && supported_triangle_version(&spec)) {
         return response(
             StatusCode::CONFLICT,
             json!({"error":"algorithm_version_changed","algorithmVersion":current}),
@@ -1177,6 +1177,10 @@ async fn execute_inner(
         return Err(JobError::new("original_archive_missing","Завершённый победитель не содержит исходного временного архива"));
     }
     Ok((outcome,archive))
+}
+
+fn supported_triangle_version(spec: &StudyRequest) -> bool {
+    setups_domain::triangles::manual_triangle_version(&spec.algorithm_id, &spec.algorithm_version).is_some()
 }
 
 #[cfg(test)]

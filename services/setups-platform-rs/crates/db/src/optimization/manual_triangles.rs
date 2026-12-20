@@ -4,9 +4,9 @@ pub const CODEC: &str = "triangles@1/precise-1m-cbor-2";
 
 fn validate_spec(job: &Job) -> Result<(),DbError> {
     let spec = &job.study.spec;
-    let identity = spec["algorithmId"].as_str().and_then(setups_domain::triangles::manual_triangle_identity)
+    let id = spec["algorithmId"].as_str()
         .ok_or_else(||invalid("triangle study identity mismatch"))?;
-    if spec["algorithmVersion"] != identity.version {
+    if spec["algorithmVersion"].as_str().and_then(|v| setups_domain::triangles::manual_triangle_version(id, v)).is_none() {
         return Err(invalid("triangle study version mismatch"));
     }
     Ok(())

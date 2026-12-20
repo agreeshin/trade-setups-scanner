@@ -3187,6 +3187,26 @@ mod evaluation_tests {
                     body["analyticsSearch"]=json!({"timeShiftMinutes":[0,1]});
                     assert_eq!(client.post(&url).json(&body).send().await.unwrap().status().as_u16(),401);
                     let post=async |request:&Value| client.post(&url).header("x-api-key","fixture").json(request).send().await.unwrap();
+                    let mut geometry=body.clone();
+                    geometry["algorithmVersion"]=json!("2");
+                    geometry["algorithmParams"]=setups_domain::parameter_metadata::algorithm_description(algorithm,"2").unwrap().defaults();
+                    geometry["algorithmParams"]["timeframes"]=json!(frames);
+                    geometry["algorithmSearch"]=json!({"minQuality":[0,60]});
+                    let accepted=post(&geometry).await;
+                    assert_eq!(accepted.status().as_u16(),202,"{}",accepted.text().await.unwrap());
+                    let study=accepted.json::<Value>().await.unwrap()["id"].as_i64().unwrap();
+                    loop {
+                        let row=setups_db::optimization::get(&pool,study).await.unwrap().unwrap();
+                        if matches!(row.status.as_str(),"queued"|"running") {
+                            tokio::time::sleep(Duration::from_millis(25)).await;
+                            continue;
+                        }
+                        assert_eq!(row.status,"completed","{algorithm} v2: {:?}",row.error);
+                        assert_eq!(row.spec["algorithmVersion"],"2");
+                        assert_eq!(row.spec["direction"],side);
+                        assert_eq!(row.result.unwrap()["progress"]["evaluatedCandidates"],2);
+                        break;
+                    }
                     let response=post(&body).await;
                     let status=response.status();
                     let queued=response.json::<Value>().await.unwrap();
@@ -3529,7 +3549,7 @@ mod evaluation_tests {
                     interrupted_directional_stage(&pool,pair_id,symbol,side).await;
                     publish_directional_stage(&pool,pair_id,side,&url,&market_url).await;
                 }
-                assert_eq!(sqlx::query_scalar::<_,i64>("select count(*) from optimization_studies").fetch_one(&pool).await.unwrap(),5);
+                assert_eq!(sqlx::query_as::<_,(i64,i64)>("select count(*), count(*) filter (where spec->>'algorithmVersion'='2' and status='completed') from optimization_studies").fetch_one(&pool).await.unwrap(),(7,2));
                 assert_eq!(sqlx::query_scalar::<_,i64>("select count(*) from study_actualizations").fetch_one(&pool).await.unwrap(),2);
                 assert!(setups_db::study_actual::continuous::next(&pool).await.unwrap().is_none());
             }
