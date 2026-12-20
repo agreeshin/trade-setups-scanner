@@ -74,6 +74,65 @@ async function fixture(page: Page, baseURL: string, initialStudies: Optimization
   return state;
 }
 
+test("triangle geometry v2 drafts survive reload without touching v1 or live", async ({ page, baseURL }) => {
+  const state = await fixture(page, baseURL!);
+  const fields = [
+    ["multiScale", "Поиск на нескольких масштабах", true],
+    ["useWicks", "Учитывать тени свечей", true],
+    ["minAmplitudePct", "Минимальная амплитуда", 60],
+    ["minWaveTransitions", "Минимум переходов между границами", 2],
+    ["minQuality", "Минимальное качество", 0],
+  ] as const;
+  const geometryDraft = { version: "2", params: Object.fromEntries(fields.map(([key, , value]) => [key, value])),
+    fields: fields.map(([key, label, value]) => ({ key, label, unit: "", type: typeof value === "boolean" ? "boolean" : "integer",
+      optimization: { enabledByDefault: false, values: typeof value === "boolean" ? [true, false] : [value, value + 1] } })) };
+  const cards = ["long", "short"].map((direction, i) => ({
+    id: i ? "triangles_bearish" : "triangles_bullish", name: i ? "Медвежьи треугольники" : "Бычьи треугольники",
+    version: "1", description: "", studyDirections: [direction], enabled: false, params: {}, fields: [], geometryDraft,
+    liveSupport: { fixed: true, adaptive: true }, continuousSupported: true, manualSupported: true, draftSupported: true,
+  }));
+  const drafts = new Map<string, unknown>();
+  await page.route(`${baseURL}/v1/**`, async route => {
+    const request = route.request();
+    const { pathname, search } = new URL(request.url());
+    const card = cards.find(c => pathname === `/v1/optimization-drafts/${c.id}` && search === "?algorithmVersion=2");
+    if (card && ["GET", "PUT"].includes(request.method())) {
+      if (request.method() === "PUT") drafts.set(card.id, request.postDataJSON().value);
+      return route.fulfill({ json: { algorithmId: card.id, value: drafts.get(card.id) ?? null } });
+    }
+    if (request.method() !== "GET") { state.blocked.push(pathname); return route.abort(); }
+    if (pathname === "/v1/algorithms") return route.fulfill({ json: { algorithms: cards } });
+    return route.fallback();
+  });
+  await page.goto("/algorithms");
+  for (const restored of [false, true]) {
+    if (restored) await page.reload();
+    for (const [index, card] of cards.entries()) {
+      await page.getByRole("tab", { name: card.name }).click();
+      await page.getByRole("button", { name: /Настроить геометрию v2/ }).click();
+      const dialog = page.getByRole("dialog", { name: /v2/ });
+      await expect(dialog.getByLabel("Направление сделки")).toHaveValue(card.studyDirections[0]!);
+      for (const [key, label, initial] of fields) {
+        const input = dialog.getByLabel(`Baseline: ${label}`, { exact: true });
+        await expect(input).toBeEnabled();
+        if (typeof initial === "boolean") {
+          if (!restored) await input.click();
+          await expect(input).not.toBeChecked();
+        } else {
+          const value = String(initial + 3 + index);
+          if (!restored) await input.fill(value);
+          await expect(input, key).toHaveValue(value);
+        }
+      }
+      await dialog.getByRole("button", { name: "Закрыть", exact: true }).click();
+      await expect(dialog).toHaveCount(0);
+      expect(drafts.get(card.id)).toMatchObject({ shared: { scope: { direction: card.studyDirections[0] } } });
+    }
+  }
+  expect(state.blocked).toEqual([]);
+  expect(state.errors).toEqual([]);
+});
+
 async function subsets(dialog: Locator, label: string, selected: string[]) {
   const group = dialog.getByRole("group", { name: label, exact: true });
   for (const option of await group.getByRole("checkbox").all()) {
