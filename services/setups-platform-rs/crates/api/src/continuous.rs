@@ -1041,6 +1041,32 @@ pub(crate) mod tests {
                     assert_eq!(applied["config"],geometry);
                     assert_eq!(applied["configRevision"],job.config_revision+1);
                     assert!(applied["pendingConfig"].is_null());
+                    let previous = async || sqlx::query_scalar::<_,Value>("select jsonb_build_array(g.spec,g.result,s.spec,s.result)
+                        from continuous_generations g join optimization_studies s on s.id=g.study_id
+                        where g.id=$1 and s.id=$2 and g.status='completed' and s.status='completed'")
+                        .bind(job.generation_id).bind(job.study_id).fetch_one(&pool).await.unwrap();
+                    let frozen = previous().await;
+                    assert_eq!(frozen[0]["algorithmVersion"],"1");
+                    // Respect the scheduler's one-second gap without restarting the process.
+                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                    let next = scheduler::prepare_next(&pool,&lease).await.unwrap().unwrap();
+                    assert_ne!(next.generation_id,job.generation_id);
+                    assert_ne!(next.study_id,job.study_id);
+                    assert_eq!(next.algorithm_id,id);
+                    assert_eq!(next.config_revision,job.config_revision+1);
+                    assert_eq!(next.config,geometry);
+                    for (key,value) in geometry["study"].as_object().unwrap() {
+                        assert_eq!(&next.spec[key],value,"{id} v2 {key}");
+                    }
+                    super::runtime::run_chain_fixture(&pool,&next,&url,&runtime,&CancellationToken::new(),
+                        &CancellationToken::new(),next.execution_started_at).await.unwrap();
+                    assert!(sqlx::query_scalar::<_,bool>("select exists(select from continuous_generations g
+                        join optimization_studies s on s.id=g.study_id and s.continuous_generation_id=g.id
+                        where g.id=$1 and s.id=$2 and g.spec=$3 and s.spec=g.spec
+                        and g.status='completed' and s.status='completed' and g.result->>'reason'='no_winner'
+                        and (s.result->>'detectorPasses')::int>0)")
+                        .bind(next.generation_id).bind(next.study_id).bind(&next.spec).fetch_one(&pool).await.unwrap(),"{id} v2");
+                    assert_eq!(previous().await,frozen);
                     let stopped = call(&app,"POST",&format!("{path}/stop"),&Value::Null,202).await;
                     assert_eq!(stopped["desiredRunning"],false);
                     scheduler::drain_stops(&pool,&lease).await.unwrap();
