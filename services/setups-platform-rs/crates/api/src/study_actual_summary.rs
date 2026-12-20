@@ -59,7 +59,7 @@ fn eligibility(row: &PgRow, owner: &str) -> Result<Option<&'static str>, sqlx::E
         if !row.try_get::<bool, _>("complete_manual")? {
             return Ok(Some("study_actual_source_invalid"));
         }
-        version.is_some() && version.as_deref() == crate::controls::manual_algorithm_version(&algorithm)
+        version.as_deref().is_some_and(|v| setups_domain::parameter_metadata::algorithm_description(&algorithm, v).is_some())
             && row.try_get::<Option<&str>, _>("direction")? == Some(direction)
     } else {
         match algorithm.as_str() {

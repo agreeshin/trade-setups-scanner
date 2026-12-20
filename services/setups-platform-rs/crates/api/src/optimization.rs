@@ -161,8 +161,24 @@ pub(crate) fn triangle_direction(id: &str) -> Option<&'static str> {
     })
 }
 
-fn valid_directional_draft(direction: &str, value: &Value) -> bool {
-    use setups_domain::triangles::DirectionalTrianglesParams;
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct DraftQuery {
+    algorithm_version: Option<String>,
+}
+
+fn draft_key(id: &str, version: Option<&str>) -> Option<String> {
+    let key = format!("optimization-draft:{id}");
+    if triangle_direction(id).is_some() {
+        let version = version.unwrap_or("1");
+        setups_domain::parameter_metadata::algorithm_description(id, version)?;
+        return Some(if version == "1" { key } else { format!("{key}@{version}") });
+    }
+    let current = manual_algorithm_version(id)?;
+    version.is_none_or(|v| v == current).then_some(key)
+}
+
+fn valid_directional_draft(id: &str, version: &str, direction: &str, value: &Value) -> bool {
     let Some(shared) = value.get("shared") else { return true };
     if !shared.is_object() || shared.get("scope").is_some_and(|scope| {
         !scope.is_object() || scope.get("direction").is_some_and(|d| d != direction)
@@ -170,11 +186,8 @@ fn valid_directional_draft(direction: &str, value: &Value) -> bool {
         return false;
     }
     let Some(domains) = shared.get("algorithmDomains") else { return true };
-    let defaults = if direction == "long" {
-        json!(DirectionalTrianglesParams::<true>::default())
-    } else {
-        json!(DirectionalTrianglesParams::<false>::default())
-    };
+    let Some(schema) = setups_domain::parameter_metadata::algorithm_description(id, version) else { return false };
+    let defaults = schema.defaults();
     domains.as_object().is_some_and(|map| map.keys().all(|key| defaults.get(key).is_some()))
 }
 
@@ -190,12 +203,22 @@ mod native_readside_history_tests {
             assert_eq!(super::triangle_direction(id), Some(direction));
             assert!(super::history_algorithm(id));
             assert_eq!(super::manual_algorithm_version(id), Some("1"));
-            let valid = |d: &str, key: &str| super::valid_directional_draft(direction, &json!({"shared":{
+            let legacy = format!("optimization-draft:{id}");
+            assert_eq!(super::draft_key(id, None), Some(legacy.clone()));
+            assert_eq!(super::draft_key(id, Some("1")), Some(legacy.clone()));
+            assert_eq!(super::draft_key(id, Some("2")), Some(format!("{legacy}@2")));
+            assert!(super::draft_key(id, Some("3")).is_none());
+            let valid = |version: &str, d: &str, key: &str| super::valid_directional_draft(id, version, direction, &json!({"shared":{
                 "scope":{"direction":d}, "algorithmDomains":{key:{"baseline":"false"},"touchAtr":{"baseline":"0."}}
             }}));
-            assert!(valid(direction, own));
-            assert!(!valid(if direction == "long" { "short" } else { "long" }, own));
-            for key in [other, "bullish", "bearish", "direction"] { assert!(!valid(direction, key)); }
+            for version in ["1", "2"] {
+                assert!(valid(version, direction, own));
+                assert!(!valid(version, if direction == "long" { "short" } else { "long" }, own));
+                for key in [other, "bullish", "bearish", "direction"] { assert!(!valid(version, direction, key)); }
+                for key in ["multiScale", "useWicks", "minAmplitudePct", "minWaveTransitions", "minQuality"] {
+                    assert_eq!(valid(version, direction, key), version == "2");
+                }
+            }
         }
         assert!(super::triangle_direction("triangles").is_none());
         assert!(!super::history_algorithm("triangles_bullish@1"));
@@ -236,17 +259,15 @@ async fn get_draft(
     State(state): State<Arc<OptimizationState>>,
     headers: HeaderMap,
     Path(algorithm): Path<String>,
+    query: Result<Query<DraftQuery>, QueryRejection>,
 ) -> Response {
     if let Err(error) = guard_auth(&state.auth, &headers, false) {
         return error;
     }
-    if triangle_direction(&algorithm).is_none() && manual_algorithm_version(&algorithm).is_none() {
-        return response(
-            StatusCode::BAD_REQUEST,
-            json!({"error":"unknown_algorithm"}),
-        );
-    }
-    let key = format!("optimization-draft:{algorithm}");
+    let Ok(Query(query)) = query else { return response(StatusCode::BAD_REQUEST, json!({"error":"invalid_query"})); };
+    let Some(key) = draft_key(&algorithm, query.algorithm_version.as_deref()) else {
+        return response(StatusCode::BAD_REQUEST, json!({"error":"unknown_algorithm"}));
+    };
     match setups_db::settings_get(&state.pool, &key).await {
         Ok(value) => response(
             StatusCode::OK,
@@ -260,18 +281,17 @@ async fn put_draft(
     State(state): State<Arc<OptimizationState>>,
     headers: HeaderMap,
     Path(algorithm): Path<String>,
+    query: Result<Query<DraftQuery>, QueryRejection>,
     body: Result<Json<DraftBody>, JsonRejection>,
 ) -> Response {
     if let Err(error) = guard_auth(&state.auth, &headers, true) {
         return error;
     }
     let direction = triangle_direction(&algorithm);
-    if direction.is_none() && manual_algorithm_version(&algorithm).is_none() {
-        return response(
-            StatusCode::BAD_REQUEST,
-            json!({"error":"unknown_algorithm"}),
-        );
-    }
+    let Ok(Query(query)) = query else { return response(StatusCode::BAD_REQUEST, json!({"error":"invalid_query"})); };
+    let Some(key) = draft_key(&algorithm, query.algorithm_version.as_deref()) else {
+        return response(StatusCode::BAD_REQUEST, json!({"error":"unknown_algorithm"}));
+    };
     let value = match body {
         Ok(Json(body)) => Value::Object(body.value),
         Err(error) if error.status() == StatusCode::PAYLOAD_TOO_LARGE => {
@@ -282,7 +302,7 @@ async fn put_draft(
         }
         Err(_) => return response(StatusCode::BAD_REQUEST, json!({"error":"invalid_body"})),
     };
-    if direction.is_some_and(|d| !valid_directional_draft(d, &value)) {
+    if direction.is_some_and(|d| !valid_directional_draft(&algorithm, query.algorithm_version.as_deref().unwrap_or("1"), d, &value)) {
         return response(StatusCode::BAD_REQUEST, json!({"error":"invalid_directional_draft"}));
     }
     // Drafts carry string-valued form numbers (not the submitted recipe DTO).
@@ -294,7 +314,6 @@ async fn put_draft(
         }
     }
     // Replace only this algorithm's draft atomically; never merge the shared UI settings.
-    let key = format!("optimization-draft:{algorithm}");
     match setups_db::settings_set(&state.pool, &key, &value).await {
         Ok(()) => response(
             StatusCode::OK,
