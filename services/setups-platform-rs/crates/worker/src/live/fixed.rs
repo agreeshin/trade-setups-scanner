@@ -32,6 +32,7 @@ pub(crate) mod resistance;
 // Directional algorithms have their own typed checkpoints, never Numeric profiles.
 #[allow(dead_code)]
 pub(crate) mod triangles;
+pub(crate) mod triangle_frames;
 
 fn invalid(message: impl Into<String>) -> WorkerError {
     WorkerError::Source(message.into())
@@ -1038,25 +1039,18 @@ pub(super) async fn run(
 
 async fn run_with(
     pool: PgPool, client: MarketDataClient, stopped: Arc<AtomicBool>, notify: Arc<Notify>,
-    fixed_reserve: super::FixedReserve, mut now_ms: impl FnMut() -> i64,
-    mut report: impl FnMut(&CatalogInstrument, triangles::Pass),
+    fixed_reserve: super::FixedReserve, _now_ms: impl FnMut() -> i64,
+    _report: impl FnMut(&CatalogInstrument, triangles::Pass),
 ) {
     let client = Arc::new(client);
     let fixed = run_fixed(&pool, &client, &stopped, &notify);
-    let directional = async {
-        let mut startup = triangles::Startup::new(&pool, &client, fixed_reserve);
-        while let Err(error) = startup.run(triangles::RunAdmission::CurrentCutoff,
-            &stopped, &notify, &mut now_ms, &mut report).await {
-            // Catalog/control failures belong to this controller, not the shared stop flag.
-            let wake = notify.notified();
-            if stopped.load(Ordering::SeqCst) { break; }
-            report_directional_error("catalog", None, &error);
-            tokio::select! {
-                _ = wake => {},
-                _ = tokio::time::sleep(POLL) => {},
-            }
-        }
-    };
+    let directional = triangle_frames::run(
+        pool.clone(),
+        client.as_ref().clone(),
+        fixed_reserve,
+        stopped.clone(),
+        notify.clone(),
+    );
     tokio::join!(fixed, directional);
 }
 

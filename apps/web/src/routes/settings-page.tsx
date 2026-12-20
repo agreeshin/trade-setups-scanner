@@ -20,8 +20,10 @@ import { PushSettings } from "../components/push-settings";
 import { TelegramRelaySettingsSection } from "./telegram-relay-settings";
 import { BackupSettings } from "./backup-settings";
 
-interface LiveStatus { enabled: boolean; running: boolean; lastScanAt: string | null; lastError: string | null; stale?: boolean; scanned?: number; setupCount?: number; instruments?: { symbol: string; state: string; lastClosedUnix?: number; error?: string }[] }
+interface DirectionalLiveStatus { state: "disabled" | "live_disabled" | "warming" | "ready" | "error" | string; running?: boolean; total?: number; ready?: number; waiting?: number; errors?: number; targetUnix?: number; lastScanAt?: string; warmupFrames?: { timeframe: string; requiredBars: number; startUnix: number }[] }
+interface LiveStatus { enabled: boolean; running: boolean; lastScanAt: string | null; lastError: string | null; stale?: boolean; scanned?: number; setupCount?: number; instruments?: { symbol: string; state: string; lastClosedUnix?: number; error?: string }[]; directional?: Record<string, DirectionalLiveStatus> }
 const instrumentStateLabels: Record<string, string> = { ready: "Готов", waiting_data: "Ожидание данных", insufficient_history: "Недостаточно истории", stale: "Устаревшие данные", error: "Ошибка" };
+const directionalStateLabel = (state: string) => state === "disabled" ? "Алгоритм выключен" : state === "live_disabled" ? "Live выключен" : state === "warming" ? "Прогревается" : state === "ready" ? "Готов" : state === "error" ? "Ошибка" : state;
 
 function LiveSettings() {
   const [state, setState] = useState<PlatformState<LiveStatus>>({ kind: "loading" });
@@ -51,6 +53,14 @@ function LiveSettings() {
         {state.data.stale === true && <Alert variant="warning" role="alert">Статус live устарел; текущее выполнение не подтверждено.</Alert>}
         {state.data.scanned !== undefined && <p className="text-sm">Проверено инструментов: {state.data.scanned}</p>}
         {state.data.setupCount !== undefined && <p className="text-sm">Сетапов в последнем отчёте: {state.data.setupCount}</p>}
+        {state.data.directional && <details><summary className="cursor-pointer font-medium">Статус треугольников</summary>
+          <div className="mt-2 grid gap-2">{Object.entries(state.data.directional).map(([id, status]) => <div key={id} className="rounded-md border border-input/80 bg-background/40 p-3 text-sm">
+            <p className="font-medium">{id}</p>
+            <p>Состояние: {directionalStateLabel(status.state)} · готовы {status.ready ?? 0} из {status.total ?? 0} · ожидают {status.waiting ?? 0} · ошибок {status.errors ?? 0}</p>
+            {status.warmupFrames?.length ? <p className="text-muted-foreground">Прогрев: {status.warmupFrames.map((frame) => `${frame.timeframe} ${frame.requiredBars}`).join(", ")} свечей</p> : null}
+            {status.lastScanAt ? <p className="text-muted-foreground">Последний проход: {formatIsoDateTime(status.lastScanAt)}</p> : null}
+          </div>)}</div>
+        </details>}
         {state.data.instruments !== undefined && <details><summary className="cursor-pointer font-medium">Состояния live-инструментов ({state.data.instruments.length})</summary>
           <div className="mt-2 max-h-80 overflow-auto"><Table>
             <caption className="text-left text-muted-foreground">До 1000 строк из последнего ответа сервера</caption>

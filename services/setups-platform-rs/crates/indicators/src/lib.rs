@@ -11,7 +11,7 @@ mod atr;
 mod triangles;
 pub use triangles::{TriangleMinute, TriangleStream};
 pub use atr::AtrWilder;
-pub use triangles::{DirectionalTriangles, Triangle, TriangleBar, TriangleEngine, TriangleParams, TriangleKind, TriangleDirection, TriangleState, TriangleTouch, TrianglePole, TriangleSide};
+pub use triangles::{DirectionalTriangles, Triangle, TriangleBar, TriangleEngine, TriangleParams, TriangleKind, TriangleDirection, TriangleState, TriangleTouch, TrianglePole, TriangleSide, TriangleWarmupFrame};
 mod divergence;
 mod wave_divergence;
 mod fixed;

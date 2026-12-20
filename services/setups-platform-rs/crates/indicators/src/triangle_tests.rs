@@ -548,6 +548,29 @@ fn directional_selection_precedes_cross_frame_reservations() {
 }
 
 #[test]
+fn bounded_warmup_is_per_timeframe_and_includes_cross_frame_gap() {
+    let p = TriangleParams {
+        timeframes: vec!["4h".into(), "15m".into()],
+        max_pole_bars: 12,
+        max_bars: 180,
+        atr_period: 14,
+        gap_left_minutes: 60,
+        gap_right_minutes: 60,
+        ..params()
+    };
+    let target = 1_797_734_220; // 2026-12-20 02:37:00 UTC
+    let frames = p.warmup_frames(target).unwrap();
+    assert_eq!(frames.len(), 2);
+    assert_eq!(frames[0].timeframe, "4h");
+    assert_eq!(frames[0].bars, 192);
+    assert_eq!(frames[0].start_unix, 1_794_960_000); // 2026-11-18 00:00:00 UTC
+    assert_eq!(frames[1].timeframe, "15m");
+    assert_eq!(frames[1].bars, 192);
+    assert_eq!(frames[1].start_unix, 1_797_553_800); // 2026-12-18 00:30:00 UTC
+    assert!(TriangleParams { timeframes: vec!["1m".into()], ..p }.warmup_frames(target).is_ok());
+}
+
+#[test]
 fn ordered_tie_break_and_bounded_streams() {
     for order in [["2m", "1m"], ["1m", "2m"]] {
         let mut e = TriangleEngine::new(TriangleParams {

@@ -4,8 +4,8 @@ use setups_domain::{
     triangles::{DirectionalTrianglesParams, SignalMode, TrianglesParams},
 };
 use setups_indicators::{
-    Error, Fixed, Identity, Triangle, TriangleDirection, TriangleMinute, TriangleState,
-    TriangleStream,
+    Error, Fixed, Identity, Triangle, TriangleBar, TriangleDirection, TriangleEngine,
+    TriangleMinute, TriangleState, TriangleStream,
 };
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -57,6 +57,13 @@ pub fn signal_at_close(
 
 pub struct TriangleDetector {
     stream: TriangleStream,
+    mode: SignalMode,
+}
+
+/// Direct consumer of already materialized closed candles. Unlike
+/// `TriangleDetector`, it never reduces higher timeframes from minutes.
+pub struct TriangleFrameDetector {
+    engine: TriangleEngine,
     mode: SignalMode,
 }
 
@@ -131,6 +138,35 @@ impl TriangleDetector {
             .filter_map(|figure| {
                 signal_at_close(self.mode, open_at + MINUTE_SECONDS, row.close, figure)
             })
+            .collect())
+    }
+}
+
+impl TriangleFrameDetector {
+    pub fn new_directional<const B: bool>(
+        params: DirectionalTrianglesParams<B>,
+    ) -> Result<Self, Error> {
+        Ok(Self {
+            engine: TriangleEngine::directional(params.indicator.params().clone())?,
+            mode: params.signal_mode,
+        })
+    }
+
+    /// Feed one exact closed aggregate boundary in global close-time order.
+    /// At equal close times, use the configured timeframe order.
+    pub fn step(
+        &mut self,
+        timeframe: &str,
+        close_at: i64,
+        bar: Option<TriangleBar>,
+    ) -> Result<Vec<TriangleSetup>, Error> {
+        let updates = self.engine.step(timeframe, close_at, bar)?;
+        let Some(bar) = bar else {
+            return Ok(Vec::new());
+        };
+        Ok(updates
+            .iter()
+            .filter_map(|figure| signal_at_close(self.mode, close_at, bar.close, figure))
             .collect())
     }
 }
@@ -238,6 +274,43 @@ mod tests {
             close: f(c),
             volume: f(1),
         }
+    }
+
+    #[test]
+    fn frame_detector_matches_minute_stream_on_saved_closed_bars() {
+        let params: DirectionalTrianglesParams<true> = serde_json::from_value(
+            serde_json::json!({
+                "signalMode":"recognition","timeframes":["2m"],"atrPeriod":2,"leftBars":1,"rightBars":1,
+                "minHeightAtr":1.0,"minWaveAtr":0.2,"breakoutAtr":0.0,"minCompressionPct":20.0
+            }),
+        )
+        .unwrap();
+        let mut minute_detector = TriangleDetector::new_directional(params.clone(), 0).unwrap();
+        let mut frame_detector = TriangleFrameDetector::new_directional(params).unwrap();
+        let mut expected = Vec::new();
+        for i in 0..40 {
+            let row = minute(i, false, false);
+            expected.extend(minute_detector.step(i * 60, Some(row)).unwrap());
+        }
+        let mut actual = Vec::new();
+        for i in 0..20 {
+            let first = minute(i * 2, false, false);
+            let second = minute(i * 2 + 1, false, false);
+            let open = first.open.unwrap();
+            let high = if first.high > second.high { first.high } else { second.high };
+            let low = if first.low < second.low { first.low } else { second.low };
+            let volume = Fixed::from_units(first.volume.units() + second.volume.units()).unwrap();
+            let bar = TriangleBar {
+                open_at: i * 120,
+                open,
+                high,
+                low,
+                close: second.close,
+                volume,
+            };
+            actual.extend(frame_detector.step("2m", (i + 1) * 120, Some(bar)).unwrap());
+        }
+        assert_eq!(actual, expected);
     }
 
     #[test]
