@@ -1,5 +1,20 @@
 use super::*;
 
+fn directional_definition(version: u16, id: &str, context: &str) -> String {
+    format!("directional-triangle-stream/v{version}/{id}/{context}")
+}
+
+#[test]
+fn directional_checkpoint_rejects_other_version_even_with_identical_payload() {
+    let id = DirectionalTriangles::<false>::ID;
+    let old = directional_definition(1, id, "stream");
+    let new = directional_definition(GeometryTriangles::<false>::VERSION, id, "stream");
+    for (write, read) in [(&old, &new), (&new, &old)] {
+        let bytes = checkpoint::encode(write, 17u32).unwrap();
+        assert_eq!(checkpoint::decode::<u32>(&bytes, read), Err(Error::IncompatibleCheckpoint));
+    }
+}
+
 #[test]
 fn directional_restore_rejects_misbound_and_impossible_slots() {
     let source = Identity { venue: "test".into(), instrument: "abc".into(), source: "saved".into(),
@@ -252,7 +267,7 @@ impl TriangleStream {
         if let Some(pending) = &self.engine.1 {
             let id = if self.engine.0.params.bullish { DirectionalTriangles::<true>::ID } else { DirectionalTriangles::<false>::ID };
             return checkpoint::encode(
-                &format!("directional-triangle-stream/v1/{id}/{context}"),
+                &directional_definition(1, id, context),
                 (source, &self.engine.0, &self.buckets, self.next, pending),
             );
         }
@@ -291,7 +306,7 @@ impl TriangleStream {
     ) -> Result<Self, Error> {
         source.validate()?;
         params.params().validate()?;
-        let definition = format!("directional-triangle-stream/v1/{}/{context}", DirectionalTriangles::<B>::ID);
+        let definition = directional_definition(1, DirectionalTriangles::<B>::ID, context);
         let (identity, run, buckets, next, pending) = checkpoint::decode(bytes, &definition)?;
         Self::restore(source, params.params(), expected_next_open_at, (identity, run, buckets, next), Some(pending))
     }

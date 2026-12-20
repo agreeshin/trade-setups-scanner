@@ -15,6 +15,48 @@ fn identity() -> Identity {
     }
 }
 #[test]
+fn directional_v1_wire_format() {
+    use sha2::{Digest, Sha256};
+    let p = DirectionalTriangles::<true>::default();
+    let mut stream = p.stream(0).unwrap();
+    stream.step(0, Some(TriangleMinute {
+        open: Some(f(100)), high: f(102), low: f(98), close: f(101), volume: f(4),
+    })).unwrap();
+    let bytes = stream.encode_checkpoint(&identity()).unwrap();
+    let hash = Sha256::new().chain_update(serde_json::to_vec(&p).unwrap()).chain_update(&bytes);
+    assert_eq!(format!("{:x}", hash.finalize()), "fb17b4b1ae3ebbc313b2cb7c27d8631a8dcbe1d537e80cc01a6c39e6ea6a6f8f");
+    let restored = TriangleStream::from_directional_checkpoint_for(&bytes, &identity(), &p, 60, "stream").unwrap();
+    assert_eq!(restored.encode_checkpoint(&identity()).unwrap(), bytes);
+}
+
+#[test]
+fn geometry_parameters_are_explicit_and_directional() {
+    fn check<const B: bool>() {
+        let mut p = GeometryTriangles::<B>::default();
+        p.validate().unwrap();
+        assert_eq!(p.pivot_windows().collect::<Vec<_>>(), [(2, 2), (3, 2), (4, 3), (6, 4)]);
+        let mut json = serde_json::to_value(&p).unwrap();
+        assert_eq!(serde_json::from_value::<GeometryTriangles<B>>(json.clone()).unwrap(), p);
+        assert!(serde_json::from_value::<DirectionalTriangles<B>>(json.clone()).is_err());
+        let old = serde_json::to_value(DirectionalTriangles::<B>::default()).unwrap();
+        assert!(serde_json::from_value::<GeometryTriangles<B>>(old).is_err());
+        json["leftBars"] = 256.into();
+        json["touchAtr"] = 0.125.into();
+        let large: GeometryTriangles<B> = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(large.params().touch_atr, 0.125);
+        assert_eq!(large.pivot_windows().collect::<Vec<_>>(), [(256, 2)]);
+        json[if B { "bearishAscending" } else { "bullishAscending" }] = true.into();
+        assert!(serde_json::from_value::<GeometryTriangles<B>>(json).is_err());
+        p.multi_scale = false;
+        assert_eq!(p.pivot_windows().collect::<Vec<_>>(), [(2, 2)]);
+        p.min_quality = 101;
+        assert_eq!(p.validate(), Err(Error::InvalidParams));
+    }
+    check::<true>();
+    check::<false>();
+}
+
+#[test]
 fn stream_checkpoint_preserves_partial_frames_gaps_and_every_prefix() {
     let id = Identity { canonical_start: 60, ..identity() };
     let p = TriangleParams { timeframes: vec!["2m".into(), "1m".into(), "1M".into()], ..params() };

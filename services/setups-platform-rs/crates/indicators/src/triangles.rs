@@ -180,6 +180,67 @@ impl TriangleParams {
 #[derive(Debug, Clone, PartialEq)]
 pub struct DirectionalTriangles<const BULLISH: bool>(TriangleParams);
 
+/// Separate wire type: a frozen v1 parameter map must never opt into v2 by default.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GeometryTriangles<const B: bool> {
+    #[serde(flatten)]
+    base: DirectionalTriangles<B>,
+    pub multi_scale: bool,
+    pub min_amplitude_pct: u8,
+    pub min_wave_transitions: u16,
+    pub use_wicks: bool,
+    pub min_quality: u8,
+}
+
+impl<const B: bool> Default for GeometryTriangles<B> {
+    fn default() -> Self {
+        Self {
+            base: DirectionalTriangles::default(),
+            multi_scale: true,
+            min_amplitude_pct: 60,
+            min_wave_transitions: 2,
+            use_wicks: true,
+            min_quality: 0,
+        }
+    }
+}
+
+impl<const B: bool> GeometryTriangles<B> {
+    pub const VERSION: u16 = 2;
+
+    pub fn params(&self) -> &TriangleParams {
+        self.base.params()
+    }
+
+    pub fn validate(&self) -> Result<(), Error> {
+        self.params().validate()?;
+        if !(1..=100).contains(&self.min_amplitude_pct)
+            || self.min_wave_transitions > 511 || self.min_quality > 100
+        {
+            return Err(Error::InvalidParams);
+        }
+        Ok(())
+    }
+
+    pub fn pivot_windows(&self) -> impl Iterator<Item = (usize, usize)> {
+        let p = self.params();
+        let (l, r) = (p.left_bars, p.right_bars);
+        let mut previous = None;
+        [(l, r), ((3 * l).div_ceil(2), r), (2 * l, (3 * r).div_ceil(2)), (3 * l, 2 * r)]
+            .into_iter()
+            .take(if self.multi_scale { 4 } else { 1 })
+            .filter(move |&(left, right)| {
+                let pair = (left, right);
+                if left > 256 || right > 256 || previous == Some(pair) {
+                    return false;
+                }
+                previous = Some(pair);
+                true
+            })
+    }
+}
+
 impl<const B: bool> DirectionalTriangles<B> {
     pub const ID: &'static str = if B { "triangles_bullish" } else { "triangles_bearish" };
     pub const NAME: &'static str = if B { "Бычьи треугольники" } else { "Медвежьи треугольники" };
