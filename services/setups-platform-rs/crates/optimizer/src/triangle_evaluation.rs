@@ -1,9 +1,9 @@
 use super::*;
 use setups_analytics::OhlcCandle;
-use setups_detector::triangles::{TriangleDetector, TriangleSetup};
+use setups_detector::triangles::{GeometryDetector, TriangleDetector, TriangleSetup};
 use setups_domain::{
     RecommendationDirection,
-    triangles::{DirectionalTrianglesParams, TRIANGLES_IDENTITY, TrianglesParams},
+    triangles::{DirectionalTrianglesParams, GeometryTrianglesParams, TRIANGLES_IDENTITY, TrianglesParams},
 };
 use setups_indicators::{Fixed, TriangleBar, TriangleTouch};
 
@@ -46,7 +46,7 @@ pub fn replay_triangle_prefix<I: Iterator<Item = (i64, Option<ExactOhlcv>)> + Cl
     stopped: impl FnMut() -> bool,
     emit: impl FnMut(TriangleSetup) -> Result<(), StudyError>,
 ) -> Result<Option<TriangleReplayStats>, StudyError> {
-    replay(prefix, closes, stopped, emit, |start| TriangleDetector::new(params.clone(), start), |_, _| {}, None)
+    replay(prefix, closes, stopped, emit, |start| TriangleDetector::new(params.clone(), start).map(ReplayDetector::V1), |_, _| {}, None)
 }
 
 /// Same close window and cancellation contract as `replay_triangle_prefix`.
@@ -65,7 +65,13 @@ pub fn replay_directional_observed<const B: bool, I: Iterator<Item = (i64, Optio
     stopped: impl FnMut() -> bool, emit: impl FnMut(TriangleSetup) -> Result<(), StudyError>,
     assessed: impl FnMut(i64, bool),
 ) -> Result<Option<TriangleReplayStats>, StudyError> {
-    replay(prefix, closes, stopped, emit, |start| TriangleDetector::new_directional(params.clone(), start), assessed, None)
+    replay(prefix, closes, stopped, emit, |start| TriangleDetector::new_directional(params.clone(), start).map(ReplayDetector::V1), assessed, None)
+}
+
+enum ReplayDetector {
+    V1(TriangleDetector),
+    Bull(GeometryDetector<true>),
+    Bear(GeometryDetector<false>),
 }
 
 fn replay<I: Iterator<Item = (i64, Option<ExactOhlcv>)> + Clone>(
@@ -73,7 +79,7 @@ fn replay<I: Iterator<Item = (i64, Option<ExactOhlcv>)> + Clone>(
     closes: std::ops::Range<i64>,
     mut stopped: impl FnMut() -> bool,
     mut emit: impl FnMut(TriangleSetup) -> Result<(), StudyError>,
-    detector: impl FnOnce(i64) -> Result<TriangleDetector, setups_indicators::Error>,
+    detector: impl FnOnce(i64) -> Result<ReplayDetector, setups_indicators::Error>,
     mut assessed: impl FnMut(i64, bool),
     mut previous: Option<&mut Option<i64>>,
 ) -> Result<Option<TriangleReplayStats>, StudyError> {
@@ -89,12 +95,18 @@ fn replay<I: Iterator<Item = (i64, Option<ExactOhlcv>)> + Clone>(
         .map_err(|e| StudyError::Detector(e.to_string()))?;
     let mut stats = TriangleReplayStats::default();
     let mut minutes = prefix.minutes.clone();
-    while detector.next_open_at() < closes.end - 60 {
+    let mut next = prefix.canonical_start;
+    while next < closes.end - 60 {
         if stopped() { return Ok(None); }
         let (at, row) = minutes.next()
             .ok_or_else(|| StudyError::InvalidInput("incomplete exact minutes".into()))?;
-        let signals = detector.step(at, row.map(Into::into))
-            .map_err(|e| StudyError::Detector(e.to_string()))?;
+        let minute = row.map(Into::into);
+        let signals = match &mut detector {
+            ReplayDetector::V1(d) => d.step(at, minute),
+            ReplayDetector::Bull(d) => d.step(at, minute),
+            ReplayDetector::Bear(d) => d.step(at, minute),
+        }.map_err(|e| StudyError::Detector(e.to_string()))?;
+        next = at + 60;
         if at < closes.start - 60 {
             if let Some(seed) = previous.as_deref_mut() {
                 for signal in signals { *seed = Some(signal.close_time_unix); }
@@ -116,9 +128,21 @@ enum DetectorParams {
     Legacy(TrianglesParams),
     Long(DirectionalTrianglesParams<true>),
     Short(DirectionalTrianglesParams<false>),
+    Bull(GeometryTrianglesParams<true>),
+    Bear(GeometryTrianglesParams<false>),
 }
 
 impl DetectorParams {
+    fn start(&self, start: i64) -> Result<ReplayDetector, setups_indicators::Error> {
+        match self {
+            Self::Legacy(p) => TriangleDetector::new(p.clone(), start).map(ReplayDetector::V1),
+            Self::Long(p) => TriangleDetector::new_directional(p.clone(), start).map(ReplayDetector::V1),
+            Self::Short(p) => TriangleDetector::new_directional(p.clone(), start).map(ReplayDetector::V1),
+            Self::Bull(p) => GeometryDetector::new(p, start).map(ReplayDetector::Bull),
+            Self::Bear(p) => GeometryDetector::new(p, start).map(ReplayDetector::Bear),
+        }
+    }
+
     fn decode(spec: &StudyRequest, values: &ParamMap) -> Result<Self, StudyError> {
         let matches = |id: setups_domain::parameter_metadata::AlgorithmIdentity| {
             spec.algorithm_id == id.algorithm_id && spec.algorithm_version == id.version
@@ -130,6 +154,10 @@ impl DetectorParams {
             serde_json::from_value(params).map(Self::Long)
         } else if matches(DirectionalTrianglesParams::<false>::IDENTITY) && spec.direction == TradeDirection::Short {
             serde_json::from_value(params).map(Self::Short)
+        } else if matches(GeometryTrianglesParams::<true>::IDENTITY) && spec.direction == TradeDirection::Long {
+            serde_json::from_value(params).map(Self::Bull)
+        } else if matches(GeometryTrianglesParams::<false>::IDENTITY) && spec.direction == TradeDirection::Short {
+            serde_json::from_value(params).map(Self::Bear)
         } else {
             return Err(invalid("invalid triangle identity or direction"));
         }.map_err(|e| invalid(e.to_string()))
@@ -681,11 +709,7 @@ fn evaluate_continuous_group<I: Iterator<Item = (i64, Option<ExactOhlcv>)> + Clo
                 signals.push(signal);
             }
             Ok(())
-        }, |start| match params {
-            DetectorParams::Long(p) => TriangleDetector::new_directional(p.clone(), start),
-            DetectorParams::Short(p) => TriangleDetector::new_directional(p.clone(), start),
-            DetectorParams::Legacy(_) => unreachable!("validated directional search"),
-        }, |_, _| {}, Some(&mut previous))?;
+        }, |start| params.start(start), |_, _| {}, Some(&mut previous))?;
         let Some(stats) = stats else { return Ok(vec![None; group.len()]); };
         if let Some(output) = capture.as_deref_mut() {
             output.instruments.push(ContinuousInstrumentReplay {
@@ -735,8 +759,8 @@ fn evaluate<I: Iterator<Item = (i64, Option<ExactOhlcv>)> + Clone>(
                 close_price: signal.close_price.to_string(),
             });
             let result = match params {
-                DetectorParams::Long(p) => replay_directional_triangle_prefix(prefix, p, closes, stopped, forward),
-                DetectorParams::Short(p) => replay_directional_triangle_prefix(prefix, p, closes, stopped, forward),
+                DetectorParams::Long(_) | DetectorParams::Short(_) | DetectorParams::Bull(_) | DetectorParams::Bear(_) =>
+                    replay(prefix, closes, stopped, forward, |start| params.start(start), |_, _| {}, None),
                 DetectorParams::Legacy(p) => replay_triangle_prefix(prefix, p, closes, stopped, |signal| {
                     match (spec.direction, signal.direction) {
                         (TradeDirection::Long, RecommendationDirection::Long)
@@ -760,9 +784,15 @@ fn detector_bytes(params: &DetectorParams) -> usize {
         DetectorParams::Legacy(p) => &p.indicator,
         DetectorParams::Long(p) => p.indicator.params(),
         DetectorParams::Short(p) => p.indicator.params(),
+        DetectorParams::Bull(p) => p.indicator.params(),
+        DetectorParams::Bear(p) => p.indicator.params(),
     };
+    // v2 tracks up to 256 concurrent figures and their selection fingerprints per frame.
+    let tracking = if matches!(params, DetectorParams::Bull(_) | DetectorParams::Bear(_)) {
+        256 * (size_of::<TriangleSetup>() + 256 + 512 * size_of::<TriangleTouch>())
+    } else { 0 };
     p.timeframes.len()
-        * (4096
+        * (4096 + tracking
             + 2 * (p.max_bars + p.max_pole_bars) * size_of::<TriangleBar>()
             + (2 * p.max_bars + 4 * 512) * size_of::<TriangleTouch>())
 }
@@ -899,6 +929,55 @@ mod tests {
             assert_eq!(replay_directional_triangle_prefix(&input,&params,0..1080,||cancel.is_cancelled(),|_| {
                 cancel.cancel(); Ok(())
             }).unwrap(),None);
+        }
+        check::<true>();
+        check::<false>();
+    }
+
+    #[test]
+    fn geometry_search_and_fixed_replay_match_direct_signals() {
+        fn check<const B: bool>() {
+            let (_, rows) = fixture(!B);
+            let catalog = || std::iter::once((42,"test","linear","ABC"));
+            let prefixes = || std::iter::once(prefix(rows.iter().copied()));
+            let limits = StudyLimits::default();
+            let token = CancelToken::new();
+            let id = GeometryTrianglesParams::<B>::IDENTITY;
+            for (mode, close) in [(Recognition,720), (Breakout,840), (Retest,960)] {
+                let params: GeometryTrianglesParams<B> = serde_json::from_value(json!({
+                    "signalMode":mode,"timeframes":["1m"],"atrPeriod":2,"leftBars":1,"rightBars":1,
+                    "minHeightAtr":1,"minWaveAtr":0.2,"breakoutAtr":0,"minCompressionPct":20,
+                    "multiScale":true,"useWicks":true,"minAmplitudePct":60,"minWaveTransitions":2,"minQuality":0
+                })).unwrap();
+                let mut direct = GeometryDetector::new(&params,0).unwrap();
+                let signals: Vec<_> = rows.iter().flat_map(|&(at,row)| direct.step(at,row.map(Into::into)).unwrap()).collect();
+                assert_eq!(signals.len(),1);
+                assert_eq!(signals[0].close_time_unix,close);
+                let quality = signals[0].quality.unwrap();
+                assert!(quality < 100);
+                let mut spec: StudyRequest = serde_json::from_value(json!({
+                    "algorithmId":id.algorithm_id,"algorithmVersion":id.version,"algorithmParams":params,
+                    "analyticsParams":AnalyticsParams::default(),"fromUnix":close,"toUnix":close+60,
+                    "instruments":[{"exchange":"test","category":"linear","symbol":"ABC"}],
+                    "direction":if B {"long"} else {"short"},"horizonMinutes":2,"tpLevels":[5],"slLevels":[5],
+                    "minClosedPerCell":1,"minSetupsPerDay":0,"seed":1,"maxTrials":2
+                })).unwrap();
+                let decoded = DetectorParams::decode(&spec,&spec.algorithm_params).unwrap();
+                let mut actual = Vec::new();
+                replay(&prefix(rows.iter().copied()),close..close+60,||false,|s| {actual.push(s); Ok(())},
+                    |start| decoded.start(start),|_,_|{},None).unwrap().unwrap();
+                assert_eq!(actual,signals);
+                let fixed = evaluate_triangle_candidate(&spec,catalog(),prefixes(),&limits,&token).unwrap().unwrap();
+                assert_eq!(fixed.summary.setup_count,1);
+                spec.algorithm_search.insert("minQuality".into(),vec![json!(0),json!(quality+1)]);
+                let result = search_triangles(&spec,catalog(),prefixes(),&limits,&token,|_|{}).unwrap().unwrap();
+                assert_eq!(result.progress.evaluated_candidates,2);
+                assert_eq!(result.progress.scorable_candidates,1);
+                assert_eq!(result.best.unwrap().matrix,fixed.matrix);
+                spec.algorithm_version = "1".into();
+                assert!(DetectorParams::decode(&spec,&spec.algorithm_params).is_err());
+                assert!(search_triangles(&spec,catalog(),prefixes(),&limits,&token,|_|{}).is_err());
+            }
         }
         check::<true>();
         check::<false>();

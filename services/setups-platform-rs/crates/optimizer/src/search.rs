@@ -1076,7 +1076,7 @@ pub(crate) fn run_directional_continuous(
     run_engine(spec, input, limits, cancel, |_| {}, EngineMode {
         continuous: Some(context), resume: Some(resume), manual_minutes: None,
         prepare_detector: Evaluator::Triangles(start, evaluate, Some(deadline)),
-        parameters: SearchParameters::Directional(spec.direction),
+        parameters: directional_parameters(spec),
         #[cfg(test)] manual_capture_observer: None,
     })
 }
@@ -1101,15 +1101,15 @@ fn run_engine(
     let continuous = mode.continuous;
     let prepare_detector = mode.prepare_detector;
     let parameters = mode.parameters;
-    if !matches!(parameters, SearchParameters::Directional(_)) {
+    if parameters.triangle_side().is_none() {
         reject_directional_execution(spec)?;
     }
     match (continuous, parameters) {
-        (Some(context), SearchParameters::Directional(side)) if side == spec.direction
+        (Some(context), SearchParameters::Directional(side) | SearchParameters::Geometry(side)) if side == spec.direction
             && matches!(prepare_detector, Evaluator::Triangles(_, _, Some(_)))
             && mode.resume.is_some() && mode.manual_minutes.is_none() =>
                 continuous::validate_continuous_context(spec, context)?,
-        (None, SearchParameters::Directional(side)) if matches!(prepare_detector, Evaluator::Triangles(..))
+        (None, SearchParameters::Directional(side) | SearchParameters::Geometry(side)) if matches!(prepare_detector, Evaluator::Triangles(..))
             && mode.resume.is_some() == mode.manual_minutes.is_some() && side == spec.direction => (),
         #[cfg(feature = "replay-test-support")]
         (Some(context), SearchParameters::Fixture) => crate::continuous::fixture::validate_search(spec, context, input)?,
