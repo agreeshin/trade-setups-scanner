@@ -162,12 +162,12 @@ export function applyOptimizationDraftScope(scope: ScopeDraft, draft: Optimizati
   };
 }
 
-export function useOptimizationDraftSave(algorithmId: string) {
+export function useOptimizationDraftSave(algorithmId: string, version?: string) {
   const queue = useRef<Promise<void>>(Promise.resolve());
   const [saveError, setSaveError] = useState<string | null>(null);
   function saveAndWait(value: OptimizationFormDraft): Promise<boolean> {
     setSaveError(null);
-    const pending = queue.current.then(() => putOptimizationDraft(algorithmId, value));
+    const pending = queue.current.then(() => putOptimizationDraft(algorithmId, value, version));
     queue.current = pending.catch((cause: unknown) => {
       setSaveError(cause instanceof Error ? cause.message : "Не удалось сохранить настройки оптимизации.");
     });

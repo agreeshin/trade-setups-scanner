@@ -429,8 +429,10 @@ fn directional_card(identity: AlgorithmIdentity, stored: Option<Value>) -> Optio
         .and_then(Value::as_str)
         .unwrap_or(name);
     let enabled = stored.as_ref().and_then(|value| value.get("enabled")) == Some(&Value::Bool(true));
+    let geometry = parameter_metadata::algorithm_description(id, "2")?;
     Some(json!({
         "id": id, "version": identity.version, "name": name,
+        "geometryDraft": {"version":"2", "params":geometry.defaults(), "fields":(geometry.fields)()},
         "description": "Поиск треугольников и вымпелов при распознавании, пробое или ретесте.",
         "studyDirections": [direction], "params": params, "fields": (schema.fields)(),
         "draftSupported": true, "manualSupported": true, "manualOnly": false,
@@ -1800,6 +1802,11 @@ mod tests {
             ("triangles_bearish", "Медвежьи треугольники", "short"),
         ] {
             let card = directional_card(directional_identity(id).unwrap(), None).unwrap();
+            let geometry = parameter_metadata::algorithm_description(id, "2").unwrap();
+            assert_eq!(card["geometryDraft"]["params"], geometry.defaults());
+            assert_eq!(card["geometryDraft"]["fields"], (geometry.fields)());
+            assert_eq!(card["geometryDraft"]["version"], "2");
+            assert!(card["params"].get("minQuality").is_none());
             assert_eq!(card["id"], id);
             assert_eq!(card["name"], name);
             assert_eq!(card["externalName"], name);

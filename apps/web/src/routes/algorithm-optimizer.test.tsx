@@ -236,6 +236,30 @@ it.each(["long", "short"].flatMap((direction) => [
     expect(requests.filter(({ method }) => method !== "GET")).toHaveLength(1);
   }, 15000);
 
+it.each(["bullish", "bearish"])("keeps %s geometry v2 edits separate from v1 and live", async (side) => {
+  const id = `triangles_${side}`;
+  const direction = side === "bullish" ? "long" : "short";
+  listedAlgorithms = [{ ...triangles, id, version: "1", studyDirections: [direction], manualOnly: true, manualSupported: true,
+    liveSupport: { fixed: true, adaptive: false }, geometryDraft: { version: "2", params: { minQuality: 0 },
+      fields: [{ key: "minQuality", type: "integer", label: "Качество", unit: "", optimization: { enabledByDefault: false, values: [0, 60] } }] } }];
+  render(<AlgorithmsPage />);
+  await userEvent.click(await screen.findByRole("tab", { name: "Ручные исследования" }));
+  const key = `${id}?algorithmVersion=2`;
+  for (const restored of [false, true]) {
+    fireEvent.click(screen.getByRole("button", { name: /Настроить геометрию v2/ }));
+    const dialog = within(await screen.findByRole("dialog"));
+    const input = dialog.getByLabelText("Baseline: Качество");
+    await waitFor(() => expect(input).toBeEnabled());
+    if (restored) expect((input as HTMLInputElement).value).toBe("60");
+    else fireEvent.change(input, { target: { value: "60" } });
+    fireEvent.submit(input.closest("form")!);
+    fireEvent.click(dialog.getByRole("button", { name: "Закрыть" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  }
+  expect(drafts[key]).toMatchObject({ shared: { scope: { direction } } });
+  expect(requests.filter(r => r.method !== "GET").every(r => r.path === `/v1/optimization-drafts/${key}`)).toBe(true);
+});
+
 it.each(["bullish", "bearish"])("saves fixed %s without opening adaptive or continuous controls", async (side) => {
   const fixed = { ...triangles, id: `triangles_${side}`, manualOnly: true, manualSupported: true,
     liveSupport: { fixed: true, adaptive: false }, params: { signalMode: "recognition" },

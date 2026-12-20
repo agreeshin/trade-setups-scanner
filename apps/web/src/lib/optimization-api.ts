@@ -294,13 +294,18 @@ export const playOptimizationStudy = (study: OptimizationStudyAction, signal: Ab
 export const deleteOptimizationStudy = (id: number, signal: AbortSignal): Promise<{ deleted: true; id: number }> =>
   request(`/v1/optimization-studies/${id}`, { method: "DELETE", signal });
 
-export async function getOptimizationDraft(algorithmId: string, signal: AbortSignal): Promise<unknown> {
-  const result = await request<{ algorithmId: string; value?: unknown }>(`/v1/optimization-drafts/${encodeURIComponent(algorithmId)}`, { signal });
+function draftPath(id: string, version?: string) {
+  const geometry = version === "2" && (id === "triangles_bullish" || id === "triangles_bearish");
+  return `/v1/optimization-drafts/${encodeURIComponent(id)}${geometry ? "?algorithmVersion=2" : ""}`;
+}
+
+export async function getOptimizationDraft(algorithmId: string, signal: AbortSignal, version?: string): Promise<unknown> {
+  const result = await request<{ algorithmId: string; value?: unknown }>(draftPath(algorithmId, version), { signal });
   return result.value ?? null;
 }
 
-export async function putOptimizationDraft(algorithmId: string, value: object): Promise<void> {
-  await request(`/v1/optimization-drafts/${encodeURIComponent(algorithmId)}`, {
+export async function putOptimizationDraft(algorithmId: string, value: object, version?: string): Promise<void> {
+  await request(draftPath(algorithmId, version), {
     method: "PUT",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ value }),

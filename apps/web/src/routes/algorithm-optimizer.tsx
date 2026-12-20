@@ -17,11 +17,11 @@ import { StudyActualSection } from "./study-actual-section";
 import type { OptimizationController } from "./use-optimization-studies";
 import { applyOptimizationDraftScope, createOptimizationDraft, restoreOptimizationDraft, useOptimizationDraftSave, type OptimizationFormDraft } from "./optimization-draft";
 
-export function OptimizationDraftButton({ algorithm }: { algorithm: Algorithm }) {
-  const [open, setOpen] = useState(false);
+export function OptimizationDraftButton({ algorithm, label = "Настроить исследование" }: { algorithm: Algorithm; label?: string }) {
+  const [draft, setDraft] = useState<Algorithm | null>(null);
   return <div>
-    <Button type="button" variant="outline" onClick={() => setOpen(true)}>Настроить исследование</Button>
-    {open && <OptimizerForm algorithm={algorithm} onClose={() => setOpen(false)} />}
+    <Button type="button" variant="outline" onClick={() => setDraft(algorithm)}>{label}</Button>
+    {draft && <OptimizerForm algorithm={draft} onClose={() => setDraft(null)} />}
   </div>;
 }
 
@@ -40,13 +40,13 @@ function OptimizerForm({ algorithm, controller, onStarted, onClose }: { algorith
   const [revision, setRevision] = useState(0);
   const [error, setError] = useState<string | null>(null);
   const storedDraft = useRef<OptimizationFormDraft | null>(null);
-  const draftSave = useOptimizationDraftSave(algorithm.id);
+  const draftSave = useOptimizationDraftSave(algorithm.id, algorithm.version);
   useEffect(() => {
     const controller = new AbortController();
     void Promise.all([
       fetchPlatform<{ instruments: CatalogInstrument[] }>("/v1/instruments", controller.signal),
       fetchPlatform<{ value: { replay?: { symbols?: string; instruments?: { symbol: string; exchange: string; category: string }[]; fromUnix?: number; toUnix?: number; from?: string; to?: string } } }>("/v1/settings/ui", controller.signal),
-      getOptimizationDraft(algorithm.id, controller.signal),
+      getOptimizationDraft(algorithm.id, controller.signal, algorithm.version),
     ]).then(([instruments, preferences, rawDraft]) => {
       if (controller.signal.aborted) return;
       if (instruments.kind !== "ready" || preferences.kind !== "ready") {
@@ -78,6 +78,7 @@ function OptimizerForm({ algorithm, controller, onStarted, onClose }: { algorith
   const change = (patch: Partial<ScopeDraft>) => { setScope({ ...scope, ...patch }); setError(null); };
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    event.stopPropagation();
     if (!controller || !ready || mutationBusy || !controller.ready) return;
     setError(null);
     try {
@@ -110,7 +111,7 @@ function OptimizerForm({ algorithm, controller, onStarted, onClose }: { algorith
   }}>
     <DialogContent className="max-w-4xl">
       <DialogHeader>
-        <DialogTitle>Настроить исследование · {algorithmDisplayName(algorithm)}</DialogTitle>
+        <DialogTitle>Настроить исследование · {algorithmDisplayName(algorithm)}{algorithm.geometryDraft?.version === algorithm.version && " · v2"}</DialogTitle>
         <DialogDescription>Черновик сохраняется при выходе из поля и закрытии окна. Запуск исследования пока недоступен.</DialogDescription>
       </DialogHeader>
       {form}
