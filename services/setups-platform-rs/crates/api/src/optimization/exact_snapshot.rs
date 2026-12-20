@@ -4004,34 +4004,52 @@ mod evaluation_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[ignore = "requires fresh triangle_browser_continuous_test and Chromium"]
     async fn triangle_browser_continuous_pg() {
-        run_continuous_browser(false).await;
+        run_continuous_browser(ContinuousBrowser::Original).await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[ignore = "requires fresh triangle_geometry_config_test and Chromium"]
     async fn triangle_geometry_config_pg() {
-        run_continuous_browser(true).await;
+        run_continuous_browser(ContinuousBrowser::ConfigureGeometry).await;
     }
 
-    async fn run_continuous_browser(geometry: bool) {
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "requires fresh triangle_geometry_history_test and Chromium"]
+    async fn triangle_geometry_history_pg() {
+        run_continuous_browser(ContinuousBrowser::GeometryHistory).await;
+    }
+
+    enum ContinuousBrowser { Original, ConfigureGeometry, GeometryHistory }
+
+    async fn run_continuous_browser(scenario: ContinuousBrowser) {
         use crate::continuous::{ContinuousRuntimeConfig,normalize_config};
         use crate::optimization::{OptimizationState,native_http_admission_tests::isolated_pool,optimization_router};
         use futures::FutureExt;
         use setups_db::continuous as db;
         use std::sync::{Arc,atomic::AtomicBool};
         use tokio::time::{Duration,timeout};
-        let pool=isolated_pool(if geometry { "triangle_geometry_config_test" } else { "triangle_browser_continuous_test" }).await;
+        let pool=isolated_pool(match scenario {
+            ContinuousBrowser::Original => "triangle_browser_continuous_test",
+            ContinuousBrowser::ConfigureGeometry => "triangle_geometry_config_test",
+            ContinuousBrowser::GeometryHistory => "triangle_geometry_history_test",
+        }).await;
+        let history = matches!(scenario, ContinuousBrowser::GeometryHistory);
         let mut runtime=ContinuousRuntimeConfig::default();
         runtime.optimizer.max_working_bytes=32<<20;
         runtime.optimizer.max_snapshot_bytes=8<<30;
         let mut market=mixed_market().1;
         for instrument in &mut market.instruments { instrument.exchange="bybit".into(); }
         for (id,side,frequency,seconds) in [("triangles_bullish","long",0.6,120),("triangles_bearish","short",0.8,180)] {
+            let mut params = json!(market.algorithm_params);
+            if history {
+                params.as_object_mut().unwrap().extend(json!({"multiScale":true,"useWicks":true,
+                    "minAmplitudePct":60,"minWaveTransitions":2,"minQuality":if side=="long" {1} else {2}}).as_object().unwrap().clone());
+            }
             let config=serde_json::from_value(json!({"minMeanExpectancy":1.125,"lookbackDays":1.0/64.0,
-                "minSetupsPerDay":[frequency],"adaptiveEnabled":false,"study":{"algorithmId":id,"algorithmVersion":"1",
+                "minSetupsPerDay":[frequency],"adaptiveEnabled":false,"study":{"algorithmId":id,"algorithmVersion":if history {"2"} else {"1"},
                 "direction":side,"seed":42,"maxSeconds":seconds,"maxTrials":2,"analyticsSearch":{"timeShiftMinutes":[0,1]},
                 "tpLevels":[5,10],"slLevels":[5,10],"minClosedPerCell":1,"horizonMinutes":2,
-                "instruments":market.instruments,"algorithmParams":market.algorithm_params,"analyticsParams":market.analytics_params}})).unwrap();
+                "instruments":market.instruments,"algorithmParams":params,"analyticsParams":market.analytics_params}})).unwrap();
             let config=normalize_config(config,id,&runtime.optimizer).unwrap();
             assert!(db::configure(&pool,db::ADMIN_OWNER,id,&json!(config),&[frequency]).await.unwrap());
         }
@@ -4054,7 +4072,7 @@ mod evaluation_tests {
         let node=async |mode:&str| {
             let mut child=tokio::process::Command::new("node")
                 .current_dir(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../apps/web"))
-                .args(["test/triangle-browser.mjs",&base,mode]).env_remove("TEST_DATABASE_URL")
+                .args(["test/triangle-browser.mjs",&base,mode,if history {"2"} else {"1"}]).env_remove("TEST_DATABASE_URL")
                 .kill_on_drop(true).spawn().expect("spawn triangle-browser.mjs");
             let status=match timeout(Duration::from_secs(110),child.wait()).await {
                 Ok(status)=>status.unwrap(),Err(_)=>{child.kill().await.unwrap();panic!("triangle-browser.mjs {mode} timed out");}
@@ -4062,7 +4080,7 @@ mod evaluation_tests {
             assert!(status.success(),"triangle-browser.mjs {mode}: {status}");
         };
         let outcome=std::panic::AssertUnwindSafe(async {
-            if geometry {
+            if matches!(scenario, ContinuousBrowser::ConfigureGeometry) {
                 node("configure-geometry").await;
                 assert!(sqlx::query_scalar::<_,bool>("select (select count(*) from continuous_processes
                     where status='stopped' and not desired_running and config#>>'{study,algorithmVersion}'='2'

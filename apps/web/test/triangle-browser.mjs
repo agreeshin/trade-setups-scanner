@@ -7,6 +7,7 @@ const api = process.argv[2];
 const mode = process.argv[3] ?? "manual";
 const geometry = mode === "geometry";
 const configureGeometry = mode === "configure-geometry";
+const continuousVersion = process.argv[4] ?? "1";
 assert.ok(geometry || configureGeometry || ["manual", "configure", "profiles", "replay"].includes(mode));
 assert.match(api, /^http:\/\/127\.0\.0\.1:\d+$/);
 const web = await createServer({ envFile: false, server: { host: "127.0.0.1", port: 0, hmr: false }, logLevel: "error" });
@@ -58,7 +59,7 @@ try {
       || (mode === "manual" && path === "/v1/optimization-studies/actual/continuous" && url.searchParams.get("algorithmId") === active.id));
     const continuous = (mode === "configure" || configureGeometry) && active && !url.search && (
       (method === "PUT" && path === `/v1/continuous-studies/${active.id}` && !active.saved
-        && (!configureGeometry || body.study.algorithmVersion === "2")
+        && body.study.algorithmVersion === (configureGeometry ? "2" : continuousVersion)
         && body?.study?.algorithmId === active.id && body.study.direction === active.direction
         && body.adaptiveEnabled === false && body.minSetupsPerDay?.length === 1 && body.minSetupsPerDay[0] === active.threshold)
       || (mode === "configure" && method === "POST" && path === `/v1/continuous-studies/${active.id}/start` && active.saved && !posts.includes(active.id)));
@@ -271,6 +272,7 @@ async function runSide(page, origin, algorithm, side, posts, other) {
     if (mode === "configure") {
       await button("Настроить непрерывное исследование").click();
       await expect(button("Сохранить параметры")).toBeEnabled();
+      await expect(input("Версия треугольников")).toHaveValue(continuousVersion);
       await expect(input("Направление сделки")).toBeDisabled();
       await expect(input("Направление сделки")).toHaveValue(direction);
       const frequency = input("Минимум сетапов в день — список профилей");
@@ -289,6 +291,8 @@ async function runSide(page, origin, algorithm, side, posts, other) {
         assert.equal(state.algorithmId, id);
         assert.equal(state.status, status);
         assert.equal(state.config.study.algorithmId, id);
+        assert.equal(state.config.study.algorithmVersion, continuousVersion);
+        if (continuousVersion === "2") assert.equal(state.config.study.algorithmParams.minQuality, direction === "long" ? 1 : 2);
         assert.equal(state.config.study.direction, direction);
         assert.deepEqual(state.config.minSetupsPerDay, [threshold]);
         assert.equal(state.config.adaptiveEnabled, false);
@@ -346,12 +350,18 @@ async function runSide(page, origin, algorithm, side, posts, other) {
     assert.equal(detail.result.recommendation.direction, direction);
     for (const spec of [detail.spec, study.spec]) {
       assert.equal(spec.algorithmId, id);
+      assert.equal(spec.algorithmVersion, continuousVersion);
+      if (continuousVersion === "2") assert.equal(spec.algorithmParams.minQuality, direction === "long" ? 1 : 2);
       assert.equal(spec.direction, direction);
       assert.equal(spec.minSetupsPerDay, threshold);
     }
     assert.equal((await actualResponse.json()).studyId, studyId);
     await expect(dialog.getByRole("heading", { name: `Исследование #${studyId} · ${name}`, exact: true })).toBeVisible();
-    await expect(dialog.getByRole("region", { name: "Статус исследования" })).toContainText(`${id} · версия ${algorithm.version} · ${direction.toUpperCase()}`);
+    await expect(dialog.getByRole("region", { name: "Статус исследования" })).toContainText(`${id} · версия ${continuousVersion} · ${direction.toUpperCase()}`);
+    if (continuousVersion === "2") {
+      assert.deepEqual(study.result.best.params, study.spec.algorithmParams);
+      await expect(dialog.getByRole("heading", { name: /^Лучший score:/ })).toBeVisible();
+    }
     await expect(dialog.getByRole("region", { name: "Фиксированные требования исследования" })
       .getByText("Минимум сетапов в день", { exact: true }).locator("..").locator("dd")).toHaveText(String(threshold));
     await button("Закрыть").click();
