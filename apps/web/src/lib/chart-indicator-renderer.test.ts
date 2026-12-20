@@ -1,8 +1,8 @@
 import { describe, expect, it, vi } from "vitest";
 import type { IChartApi, ISeriesApi, ISeriesPrimitive, SeriesAttachedParameter } from "lightweight-charts";
-import { chartIndicatorCatalogFixture, chartIndicatorResponseFixture, divergenceComputation, imbalanceComputation, pivotComputation, rsiComputation, triangleComputation } from "../../test/chart-indicator-fixture";
+import { chartIndicatorCatalogFixture, chartIndicatorResponseFixture, divergenceComputation, geometryCatalog, imbalanceComputation, pivotComputation, rsiComputation, triangleComputation } from "../../test/chart-indicator-fixture";
 import { ChartDivergencePrimitive, ChartImbalancePrimitive, ChartIndicatorRenderer, ChartRayPrimitive, ChartRsiPrimitive, ChartTrianglePrimitive, indicatorTimeCoordinate } from "./chart-indicator-renderer";
-import { createChartIndicator, imbalanceSegmentKey, parseIndicatorCatalog, type IndicatorId, type IndicatorScope, type IndicatorValue } from "./chart-indicators";
+import { createChartIndicator, imbalanceSegmentKey, parseIndicatorCatalog, parseIndicatorResponse, type IndicatorId, type IndicatorScope, type IndicatorValue } from "./chart-indicators";
 
 function fixture() {
   const panes: ReturnType<typeof pane>[] = [];
@@ -52,6 +52,20 @@ const scope: IndicatorScope = { instrumentId: 7, timeframe: "5m", from: 60_000, 
 const config = (id: IndicatorId, instanceId: string) => createChartIndicator(parseIndicatorCatalog(chartIndicatorCatalogFixture).definitions.find((item) => item.id === id)!, instanceId);
 
 describe("bounded indicator Canvas primitives", () => {
+  it("validates and renders the server score on boundaries and in the tooltip", () => {
+    const f = fixture(); const layer = new ChartIndicatorRenderer(f.chart, f.candles, "5m", () => scope, 0.25, vi.fn(), f.volumes);
+    const bull = createChartIndicator(parseIndicatorCatalog(geometryCatalog).definitions.find(d => d.id === "triangles_bullish")!, "bull");
+    const response = chartIndicatorResponseFixture(scope, [bull.computation]);
+    const figure = response.instances[0]!.triangles![0]!;
+    expect(() => parseIndicatorResponse(response, scope, [bull.computation])).toThrow();
+    figure.quality = 88;
+    layer.update([bull], parseIndicatorResponse(response, scope, [bull.computation]));
+    const primitive = f.actualCandles.primitives.find(item => item instanceof ChartTrianglePrimitive)!;
+    const { target, context } = canvasTarget(); primitive.draw(target);
+    expect(context.fillText).toHaveBeenCalledWith("5m · 88/100", 10, 55);
+    expect(primitive.describe("bull/triangle-a")).toContain("качество 88/100");
+    layer.dispose();
+  });
   it("isolates equal figure ids, styles and visibility by directional instance", () => {
     const f = fixture(); const layer = new ChartIndicatorRenderer(f.chart, f.candles, "5m", () => scope, 0.25, vi.fn(), f.volumes);
     const bull = config("triangles_bullish", "bull"); const bear = config("triangles_bearish", "bear");

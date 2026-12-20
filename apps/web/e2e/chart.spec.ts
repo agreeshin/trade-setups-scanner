@@ -1318,7 +1318,7 @@ test("same saved history renders the Rust oracle RSI and independent pivot rays"
 
 test("directional triangles restore independent layers and visibility after reload", async ({ page }) => {
   const fixture = await chartFixture(page);
-  await page.route("**/v1/chart/indicators", route => route.fulfill({ json: { ...chartIndicatorCatalogFixture,
+  await page.route("**/v1/chart/indicators?triangleVersion=2", route => route.fulfill({ json: { ...chartIndicatorCatalogFixture,
     definitions: chartIndicatorCatalogFixture.definitions.filter(d => d.id !== "triangles") } }));
   await page.goto("/chart"); await pricePane(page);
   const open = page.getByRole("button", { name: "Индикаторы", exact: true });
@@ -1359,7 +1359,7 @@ test("directional triangles restore independent layers and visibility after relo
 
 test("server rays, real RSI gap/width 5, native price-RSI resize and style changes preserve loaded navigation", async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 900 }); const fixture = await chartFixture(page);
-  await page.route("**/v1/chart/indicators", (route) => route.fulfill({ json: { ...chartIndicatorCatalogFixture, definitions: chartIndicatorCatalogFixture.definitions.map((definition) => definition.id === "pivot-high-ray" ? { ...definition, version: 2, parameters: [...definition.parameters, { name: "confirmationMinutes", kind: "integer", default: 60, minimum: 1, maximum: 1440 }] } : definition) } }));
+  await page.route("**/v1/chart/indicators?triangleVersion=2", (route) => route.fulfill({ json: { ...chartIndicatorCatalogFixture, definitions: chartIndicatorCatalogFixture.definitions.map((definition) => definition.id === "pivot-high-ray" ? { ...definition, version: 2, parameters: [...definition.parameters, { name: "confirmationMinutes", kind: "integer", default: 60, minimum: 1, maximum: 1440 }] } : definition) } }));
   await page.goto("/chart"); await expect.poll(async () => (await canvasPixels(page)).green).toBeGreaterThan(100);
   await page.getByRole("button", { name: "Индикаторы", exact: true }).click();
   const dialog = page.getByRole("dialog", { name: "Индикаторы", exact: true });

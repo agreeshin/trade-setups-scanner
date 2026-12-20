@@ -58,6 +58,10 @@ export const chartIndicatorCatalogFixture = { ...baseCatalog, definitions: [...b
     presentationDefaults: { ...legacy.presentationDefaults, color: side === "bullish" ? "#22c55e" : "#ef4444" },
   })),
 ] };
+export const geometryCatalog = { ...chartIndicatorCatalogFixture, definitions: chartIndicatorCatalogFixture.definitions.map(d => d.id.startsWith("triangles_") ? {
+  ...d, version: 2, parameters: [...d.parameters, ...Object.entries({ multiScale: true, useWicks: true, minAmplitudePct: 60, minWaveTransitions: 2, minQuality: 0 })
+    .map(([name, value]) => ({ name, kind: typeof value === "boolean" ? "boolean" : "integer", default: value }))],
+} : d) };
 export const pivotComputation = { instanceId: "pivot-1", definitionId: "pivot-high-ray", version: 1, params: { leftMinutes: 720, rightMinutes: 720 } } satisfies IndicatorComputation;
 export const rsiComputation = { instanceId: "rsi-1", definitionId: "rsi-wilder", version: 1, params: { length: 14 } } satisfies IndicatorComputation;
 export const divergenceComputation = { instanceId: "divergence-1", definitionId: "rsi-divergence", version: 2, params: { length: 14, leftBars: 3, rightBars: 2, maxLag: 1, maxDistance: 60, minMultiplicity: 2 } } satisfies IndicatorComputation;

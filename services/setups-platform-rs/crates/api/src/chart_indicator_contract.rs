@@ -30,29 +30,7 @@ pub struct Scope {
     pub as_of: i64,
 }
 
-#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
-#[serde(untagged)]
-pub enum DirectionalParams<const B: bool> {
-    V2(setups_indicators::GeometryTriangles<B>),
-    V1(setups_indicators::DirectionalTriangles<B>),
-}
-
-impl<const B: bool> Default for DirectionalParams<B> {
-    fn default() -> Self { Self::V1(Default::default()) }
-}
-
-impl<const B: bool> DirectionalParams<B> {
-    pub fn params(&self) -> &setups_indicators::TriangleParams {
-        match self { Self::V1(p) => p.params(), Self::V2(p) => p.params() }
-    }
-
-    fn valid(&self, version: u16) -> bool {
-        match self {
-            Self::V1(p) => version == 1 && p.params().validate().is_ok(),
-            Self::V2(p) => version == 2 && p.validate().is_ok(),
-        }
-    }
-}
+pub use setups_db::chart_workspace::DirectionalParams;
 
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(tag = "definitionId", deny_unknown_fields)]

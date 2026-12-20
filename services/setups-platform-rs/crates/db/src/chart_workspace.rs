@@ -147,6 +147,30 @@ pub struct Indicator {
     pub presentation: IndicatorPresentation,
 }
 
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(untagged)]
+pub enum DirectionalParams<const B: bool> {
+    V2(setups_indicators::GeometryTriangles<B>),
+    V1(setups_indicators::DirectionalTriangles<B>),
+}
+
+impl<const B: bool> Default for DirectionalParams<B> {
+    fn default() -> Self { Self::V1(Default::default()) }
+}
+
+impl<const B: bool> DirectionalParams<B> {
+    pub fn params(&self) -> &setups_indicators::TriangleParams {
+        match self { Self::V1(p) => p.params(), Self::V2(p) => p.params() }
+    }
+
+    pub fn valid(&self, version: u16) -> bool {
+        match self {
+            Self::V1(p) => version == 1 && p.params().validate().is_ok(),
+            Self::V2(p) => version == 2 && p.validate().is_ok(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(
     tag = "definitionId",
@@ -158,13 +182,13 @@ pub enum IndicatorComputation {
     TrianglesBullish {
         instance_id: String,
         version: u16,
-        params: setups_indicators::DirectionalTriangles<true>,
+        params: DirectionalParams<true>,
     },
     #[serde(rename = "triangles_bearish")]
     TrianglesBearish {
         instance_id: String,
         version: u16,
-        params: setups_indicators::DirectionalTriangles<false>,
+        params: DirectionalParams<false>,
     },
     #[serde(rename = "triangles")]
     Triangles {
@@ -323,17 +347,17 @@ fn validate_indicators(indicators: &[Indicator]) -> Result<(), Error> {
     let mut ids = BTreeSet::new();
     for indicator in indicators {
         let style = &indicator.presentation;
-        let valid_triangle = |id: &str, version: u16, params: &setups_indicators::TriangleParams| {
-            version == 1 && id.len() <= 64 && params.validate().is_ok()
+        let valid_triangle = |id: &str| {
+            id.len() <= 64
                 && style.triangle_style.as_ref().is_some_and(TriangleStyle::valid)
         };
         let (id, params_valid) = match &indicator.computation {
             IndicatorComputation::Triangles { instance_id, version, params } =>
-                (instance_id, valid_triangle(instance_id, *version, params)),
+                (instance_id, valid_triangle(instance_id) && *version == 1 && params.validate().is_ok()),
             IndicatorComputation::TrianglesBullish { instance_id, version, params } =>
-                (instance_id, valid_triangle(instance_id, *version, params.params())),
+                (instance_id, valid_triangle(instance_id) && params.valid(*version)),
             IndicatorComputation::TrianglesBearish { instance_id, version, params } =>
-                (instance_id, valid_triangle(instance_id, *version, params.params())),
+                (instance_id, valid_triangle(instance_id) && params.valid(*version)),
             IndicatorComputation::Imbalance { instance_id, version, params } => (instance_id,
                 *version == 1 && params.min_width_percent.is_finite() && params.min_width_percent >= 0.0
                     && !params.timeframes.is_empty() && params.timeframes.len() <= IMBALANCE_TFS.len()
@@ -1125,6 +1149,19 @@ mod tests {
             directed["computation"]["definitionId"] = json!(format!("triangles_{side}"));
             directed["computation"]["params"] = json!({"timeframes":["2m","1m"],"touchAtr":0.125});
             indicator_patch(json!([directed])).unwrap();
+            let mut geometry = directed.clone();
+            geometry["computation"]["instanceId"] = json!("geometry");
+            geometry["computation"]["version"] = json!(2);
+            geometry["computation"]["params"] = if side == "bullish" {
+                json!(setups_indicators::GeometryTriangles::<true>::default())
+            } else { json!(setups_indicators::GeometryTriangles::<false>::default()) };
+            geometry["computation"]["params"]["minQuality"] = json!(88);
+            workspace.apply(indicator_patch(json!([directed, geometry])).unwrap().operation).unwrap();
+            let restored: Workspace = serde_json::from_value(json!(workspace)).unwrap();
+            restored.validate().unwrap();
+            assert_eq!(json!(restored.indicators[1]), geometry);
+            geometry["computation"]["version"] = json!(1);
+            assert!(indicator_patch(json!([geometry])).is_err());
             for key in ["bullish".into(), "bearish".into(), "direction".into(), format!("{other}Ascending"),
                 format!("{other}Descending"), format!("{other}Symmetrical")] {
                 let mut bad = directed.clone();

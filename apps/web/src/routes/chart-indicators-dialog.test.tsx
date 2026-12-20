@@ -2,7 +2,7 @@ import { useState } from "react";
 import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, expect, it, vi } from "vitest";
-import { chartIndicatorCatalogFixture } from "../../test/chart-indicator-fixture";
+import { chartIndicatorCatalogFixture, geometryCatalog } from "../../test/chart-indicator-fixture";
 import { createChartIndicator, parseIndicatorCatalog, triangleBooleanKeys, TRIANGLE_NUMBER_KEYS, type ChartIndicator } from "../lib/chart-indicators";
 import { ChartIndicatorsDialog } from "./chart-indicators-dialog";
 import { parseChartWorkspace } from "../lib/chart-workspace";
@@ -13,8 +13,9 @@ function Harness({ initial = [] }: { initial?: ChartIndicator[] }) {
   return <><output data-testid="settings">{JSON.stringify(settings)}</output><ChartIndicatorsDialog indicators={settings} onChange={setSettings} timeframe="5m" /></>;
 }
 const settings = () => JSON.parse(screen.getByTestId("settings").textContent) as ChartIndicator[];
-async function open(initial: ChartIndicator[] = []) {
-  const catalog = { ...chartIndicatorCatalogFixture, definitions: chartIndicatorCatalogFixture.definitions.filter(d => d.id !== "triangles") };
+async function open(initial: ChartIndicator[] = [], geometry = false) {
+  const source = geometry ? geometryCatalog : chartIndicatorCatalogFixture;
+  const catalog = { ...source, definitions: source.definitions.filter(d => d.id !== "triangles") };
   const fetch = vi.fn(() => Promise.resolve(new Response(JSON.stringify(catalog)))); vi.stubGlobal("fetch", fetch);
   const user = userEvent.setup(); render(<Harness initial={initial} />); await user.click(screen.getByRole("button", { name: "Индикаторы" }));
   await screen.findByRole("button", { name: "Добавить RSI" }); return { user, fetch, dialog: screen.getByRole("dialog", { name: "Индикаторы" }) };
@@ -36,7 +37,7 @@ it("adds independent instances, validates final settings, hides without losing t
   await user.click(within(first).getByRole("button", { name: "Показать RSI 1" })); expect(settings()[0]!.computation.instanceId).toBe(firstId); expect(settings()[0]!.presentation.width).toBe(5);
   expect(within(first).getAllByRole("checkbox")).toHaveLength(3); for (const control of within(first).getAllByRole("checkbox")) expect(control).toBeDisabled();
   await user.click(within(first).getByRole("button", { name: "Удалить RSI 1" })); expect(settings()).toHaveLength(1); expect(settings()[0]!.computation.instanceId).not.toBe(firstId);
-  expect(fetch).toHaveBeenCalledTimes(1); expect(fetch).toHaveBeenCalledWith("/v1/chart/indicators", expect.anything());
+  expect(fetch).toHaveBeenCalledTimes(1); expect(fetch).toHaveBeenCalledWith("/v1/chart/indicators?triangleVersion=2", expect.anything());
 });
 it("bounds the page-owned instance list at the catalog limit and explains absent optional outputs", async () => {
   const { user, dialog } = await open();
@@ -124,6 +125,18 @@ it("keeps legacy visible without a catalog entry and isolates directional forms 
   expect(settings()[0]).toEqual({ ...legacy, visible: false });
   await user.click(ui.getByRole("button", { name: "Удалить Треугольники 1" }));
   expect(settings()).toHaveLength(2); expect(settings()[1]).toEqual(bull);
+});
+it("saves geometry settings alongside an unchanged v1 indicator", async () => {
+  const old = createChartIndicator(parseIndicatorCatalog(chartIndicatorCatalogFixture).definitions.find(d => d.id === "triangles_bullish")!, "old");
+  const { user, dialog } = await open([old], true);
+  await user.click(within(dialog).getByRole("button", { name: "Добавить Медвежьи треугольники" }));
+  const score = within(dialog).getByLabelText("Минимальное качество, баллы");
+  fireEvent.change(score, { target: { value: "88" } });
+  await user.click(within(dialog).getByLabelText("Учитывать тени свечей"));
+  await user.click(within(dialog).getByRole("button", { name: "Применить Медвежьи треугольники 2" }));
+  const saved = parseChartWorkspace({ revision: 1, selectedInstrumentId: 7, pins: [], views: {}, indicators: settings(), rsiPanelRatio: 0.25 });
+  expect(saved.indicators[0]).toEqual(old);
+  expect(saved.indicators[1]!.computation).toMatchObject({ version: 2, params: { minQuality: 88, minWaveTransitions: 2, minAmplitudePct: 60, multiScale: true, useWicks: false } });
 });
 it("keeps triangle filters with their thresholds and opens help without applying changes", async () => {
   const { user, dialog } = await open();

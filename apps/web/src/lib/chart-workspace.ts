@@ -47,7 +47,7 @@ function parseWorkspaceIndicators(value: unknown): ChartIndicator[] {
       || !record(indicator.presentation)) throw invalidIndicators();
     const computation = indicator.computation; const style = indicator.presentation;
     if (typeof computation.instanceId !== "string" || !/^[A-Za-z0-9_.:-]{1,128}$/.test(computation.instanceId) || ids.has(computation.instanceId)
-      || (computation.version !== 1 && !(["pivot-high-ray", "rsi-divergence"].includes(String(computation.definitionId)) && computation.version === 2)) || !record(computation.params)) throw invalidIndicators();
+      || (computation.version !== 1 && !(["pivot-high-ray", "rsi-divergence", "triangles_bullish", "triangles_bearish"].includes(String(computation.definitionId)) && computation.version === 2)) || !record(computation.params)) throw invalidIndicators();
     const params = computation.params;
     if (computation.definitionId === "pivot-high-ray") {
       if (!keys(params, ["leftMinutes", "rightMinutes", ...(computation.version === 2 ? ["confirmationMinutes"] : [])]) || !integer(params.leftMinutes, 1, 10080) || !integer(params.rightMinutes, 1, 10080) || (computation.version === 2 && !integer(params.confirmationMinutes, 1, 1440))) throw invalidIndicators();
@@ -61,7 +61,7 @@ function parseWorkspaceIndicators(value: unknown): ChartIndicator[] {
       if (!keys(params, ["timeframes", "minWidthPercent"]) || !validImbalanceTimeframes(params.timeframes) || typeof params.minWidthPercent !== "number" || !Number.isFinite(params.minWidthPercent) || params.minWidthPercent < 0) throw invalidIndicators();
     } else if (isTriangleId(computation.definitionId)) {
       const effective = computation.definitionId === "triangles" ? { ...triangleFilterDefaults, ...params } : params;
-      if (computation.instanceId.length > 64 || !validTriangleParams(effective, computation.definitionId)) throw invalidIndicators();
+      if (computation.instanceId.length > 64 || !validTriangleParams(effective, computation.definitionId, computation.version)) throw invalidIndicators();
     } else throw invalidIndicators();
     if (typeof style.color !== "string" || !indicatorColor(style.color) || !integer(style.width, 1, 5) || typeof style.lineStyle !== "string" || !["solid", "dashed", "dotted"].includes(style.lineStyle)
       || typeof style.oversold !== "number" || typeof style.overbought !== "number" || !Number.isFinite(style.oversold) || !Number.isFinite(style.overbought)

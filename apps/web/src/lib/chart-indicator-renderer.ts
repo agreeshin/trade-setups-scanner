@@ -81,13 +81,19 @@ export class ChartTrianglePrimitive implements ISeriesPrimitive, IPrimitivePaneR
           : triangle.direction === "bullish"
             ? { color: style.bullishColor, width: style.bullishWidth, lineStyle: style.bullishLineStyle, textColor: style.bullishTextColor }
             : { color: style.neutralArrowColor, width: style.bullishWidth, lineStyle: style.bullishLineStyle, textColor: style.neutralArrowColor };
+        const label = triangle.quality === undefined ? triangle.timeframe : `${triangle.timeframe} · ${triangle.quality}/100`;
         if (item.marker) {
           const color = triangle.direction === "bullish" ? style.bullishArrowColor : triangle.direction === "bearish" ? style.bearishArrowColor : style.neutralArrowColor;
           context.fillStyle = color; context.textAlign = "center"; context.textBaseline = "middle"; context.font = `${style.arrowSize}px sans-serif`;
           context.fillText(triangle.direction === "bullish" ? "▼" : triangle.direction === "bearish" ? "▲" : "◆", item.marker.x, item.marker.y);
           const offset = (style.arrowSize + style.textSize) / 2 + 3;
           context.fillStyle = directionStyle.textColor; context.font = `${style.textSize}px sans-serif`;
-          context.fillText(`▷ ${triangle.timeframe}`, item.marker.x, item.marker.y + (triangle.direction === "bearish" ? offset : -offset)); continue;
+          context.fillText(`▷ ${label}`, item.marker.x, item.marker.y + (triangle.direction === "bearish" ? offset : -offset)); continue;
+        }
+        if (triangle.quality !== undefined) {
+          context.fillStyle = directionStyle.textColor; context.font = `${style.textSize}px sans-serif`;
+          context.textAlign = "left"; context.textBaseline = "bottom";
+          context.fillText(label, item.startX, item.upperStartY - 5);
         }
         context.strokeStyle = directionStyle.color; context.lineWidth = directionStyle.width; context.setLineDash(indicatorLineDash({ width: directionStyle.width, lineStyle: directionStyle.lineStyle }));
         context.beginPath(); context.moveTo(item.startX, item.upperStartY); context.lineTo(item.endX, item.upperEndY); context.stroke();
@@ -119,7 +125,8 @@ export class ChartTrianglePrimitive implements ISeriesPrimitive, IPrimitivePaneR
     const triangle = item.triangle; const kind = triangle.kind === "ascending" ? "восходящий" : triangle.kind === "descending" ? "нисходящий" : "симметричный";
     const direction = triangle.direction === "bullish" ? "бычий" : triangle.direction === "bearish" ? "медвежий" : "нейтральный";
     const state = { active: "активен", breakoutUp: "пробой вверх", breakoutDown: "пробой вниз", invalidated: "разрушен", expired: "истёк" }[triangle.state];
-    return `Треугольник ${triangle.timeframe} · ${kind}, ${direction} · ${state} · сжатие ${triangle.compressionPct}% · касаний ${triangle.touches.length} · флагшток ${triangle.poleRatio} · распознан ${formatUnix(triangle.availableAt)}${triangle.retestAt === null ? "" : ` · ретест ${formatUnix(triangle.retestAt)}`}`;
+    const quality = triangle.quality === undefined ? "" : ` · качество ${triangle.quality}/100`;
+    return `Треугольник ${triangle.timeframe}${quality} · ${kind}, ${direction} · ${state} · сжатие ${triangle.compressionPct}% · касаний ${triangle.touches.length} · флагшток ${triangle.poleRatio} · распознан ${formatUnix(triangle.availableAt)}${triangle.retestAt === null ? "" : ` · ретест ${formatUnix(triangle.retestAt)}`}`;
   }
 }
 

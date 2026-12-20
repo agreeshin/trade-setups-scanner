@@ -23,7 +23,8 @@ export function triangleBooleanKeys(id: TriangleId): readonly TriangleFlag[] {
   const side = id === "triangles_bullish" ? "bullish" : "bearish";
   return TRIANGLE_BOOLEAN_KEYS.filter(key => key.startsWith("require") || (key !== side && key.startsWith(side)));
 }
-export type TriangleParams = { timeframes: ChartTimeframe[] } & Record<Extract<TriangleFlag, `require${string}`>, boolean>
+const geometryKeys = ["multiScale", "useWicks", "minAmplitudePct", "minWaveTransitions", "minQuality"] as const;
+export type TriangleParams = { timeframes: ChartTimeframe[]; multiScale?: boolean; useWicks?: boolean; minAmplitudePct?: number; minWaveTransitions?: number; minQuality?: number } & Record<Extract<TriangleFlag, `require${string}`>, boolean>
   & Partial<Record<Exclude<TriangleFlag, `require${string}`>, boolean>> & Record<typeof TRIANGLE_NUMBER_KEYS[number], number>;
 export interface TrianglePresentation {
   bullishColor: string; bullishWidth: number; bullishLineStyle: IndicatorLineStyle;
@@ -37,7 +38,7 @@ export type IndicatorComputation = { instanceId: string; definitionId: "pivot-hi
   | { instanceId: string; definitionId: "rsi-wilder"; version: 1; params: { length: number } }
   | { instanceId: string; definitionId: "rsi-divergence"; version: 1 | 2; params: DivergenceParams }
   | { instanceId: string; definitionId: "imbalance"; version: 1; params: { timeframes: ImbalanceTimeframe[]; minWidthPercent: number } }
-  | { [K in TriangleId]: { instanceId: string; definitionId: K; version: 1; params: TriangleParams } }[TriangleId];
+  | { [K in TriangleId]: { instanceId: string; definitionId: K; version: 1 | 2; params: TriangleParams } }[TriangleId];
 export function isTriangleComputation(instance: IndicatorComputation): instance is Extract<IndicatorComputation, { definitionId: TriangleId }> {
   return isTriangleId(instance.definitionId);
 }
@@ -72,6 +73,7 @@ export interface IndicatorImbalanceSegment {
 export interface IndicatorTriangleTouch { at: number; price: string; side: "upper" | "lower" }
 export interface IndicatorTrianglePole { startAt: number; endAt: number; startPrice: string; endPrice: string }
 export interface IndicatorTriangle {
+  quality?: number;
   id: string; timeframe: ChartTimeframe; kind: "ascending" | "descending" | "symmetrical"; direction: "bullish" | "bearish" | "neutral";
   state: "active" | "breakoutUp" | "breakoutDown" | "invalidated" | "expired"; startAt: number; availableAt: number; endAt: number;
   upperStart: string; upperEnd: string; lowerStart: string; lowerEnd: string; touches: IndicatorTriangleTouch[];
@@ -117,9 +119,12 @@ export function validImbalanceStyles(value: unknown): value is ImbalanceStyles {
 }
 export const validTriangleTimeframes = (value: unknown): value is ChartTimeframe[] => Array.isArray(value) && value.length > 0 && value.length <= TRIANGLE_TIMEFRAMES.length
   && new Set(value).size === value.length && value.every((tf: unknown) => TRIANGLE_TIMEFRAMES.includes(tf as ChartTimeframe));
-export function validTriangleParams(value: unknown, id: TriangleId = "triangles"): value is TriangleParams {
+export function validTriangleParams(value: unknown, id: TriangleId = "triangles", version: number = 1): value is TriangleParams {
   const flags = triangleBooleanKeys(id);
-  if (!isTriangleId(id) || !record(value) || Object.keys(value).length !== 1 + flags.length + TRIANGLE_NUMBER_KEYS.length || !validTriangleTimeframes(value.timeframes)
+  if (!isTriangleId(id) || !record(value) || (version !== 1 && version !== 2) || !validTriangleTimeframes(value.timeframes)
+    || Object.keys(value).length !== 1 + flags.length + TRIANGLE_NUMBER_KEYS.length + (version === 2 ? geometryKeys.length : 0)
+    || (version === 2 && (id === "triangles" || typeof value.multiScale !== "boolean" || typeof value.useWicks !== "boolean"
+      || !integer(value.minAmplitudePct, 1, 100) || !integer(value.minWaveTransitions, 0, 511) || !integer(value.minQuality, 0, 100)))
     || !flags.every((key) => typeof value[key] === "boolean") || !TRIANGLE_NUMBER_KEYS.every((key) => typeof value[key] === "number" && Number.isFinite(value[key]))) return false;
   const params = value as unknown as TriangleParams;
   return Number.isSafeInteger(params.atrPeriod) && params.atrPeriod >= 1 && params.atrPeriod <= 10_080
@@ -148,7 +153,7 @@ export function computationKey(instance: IndicatorComputation): string {
   return JSON.stringify(instance.definitionId === "pivot-high-ray" ? [instance.instanceId, instance.definitionId, instance.version, instance.params.leftMinutes, instance.params.rightMinutes, instance.params.confirmationMinutes]
     : instance.definitionId === "rsi-wilder" ? [instance.instanceId, instance.definitionId, instance.version, instance.params.length]
     : instance.definitionId === "imbalance" ? [instance.instanceId, instance.definitionId, instance.version, [...instance.params.timeframes].sort(), instance.params.minWidthPercent]
-    : isTriangleComputation(instance) ? [instance.instanceId, instance.definitionId, instance.version, instance.params.timeframes, ...triangleBooleanKeys(instance.definitionId).map((key) => instance.params[key]), ...TRIANGLE_NUMBER_KEYS.map((key) => instance.params[key])]
+    : isTriangleComputation(instance) ? [instance.instanceId, instance.definitionId, instance.version, instance.params.timeframes, ...triangleBooleanKeys(instance.definitionId).map((key) => instance.params[key]), ...TRIANGLE_NUMBER_KEYS.map((key) => instance.params[key]), ...(instance.version === 2 ? geometryKeys.map(key => instance.params[key]) : [])]
     : [instance.instanceId, instance.definitionId, instance.version, instance.params.length, instance.params.leftBars, instance.params.rightBars, instance.params.maxLag, instance.params.maxDistance, instance.params.minMultiplicity]);
 }
 export function scopeKey(scope: IndicatorScope): string { return JSON.stringify([scope.instrumentId, scope.timeframe, scope.from, scope.to, scope.asOf]); }
@@ -190,17 +195,18 @@ export function parseIndicatorCatalog(raw: unknown): IndicatorCatalog {
     || !integer(raw.limits.maxInstances, 1, MAX_CHART_INDICATORS) || !integer(raw.limits.maxViewportBuckets, 1, 1000)) throw new Error("Неподдерживаемый каталог индикаторов.");
   const definitions: IndicatorDefinition[] = [];
   for (const value of raw.definitions) {
-    if (!record(value) || typeof value.id !== "string" || (!isTriangleId(value.id) && !["pivot-high-ray", "rsi-wilder", "rsi-divergence", "imbalance"].includes(value.id)) || (value.version !== 1 && !(["pivot-high-ray", "rsi-divergence"].includes(value.id) && value.version === 2))) continue;
+    if (!record(value) || typeof value.id !== "string" || (!isTriangleId(value.id) && !["pivot-high-ray", "rsi-wilder", "rsi-divergence", "imbalance"].includes(value.id)) || (value.version !== 1 && !(["pivot-high-ray", "rsi-divergence", "triangles_bullish", "triangles_bearish"].includes(value.id) && value.version === 2))) continue;
     if (definitions.some((item) => item.id === value.id)) throw new Error("Повтор определения в каталоге индикаторов.");
     const parameters = Array.isArray(value.parameters) ? value.parameters : [];
     const expected = isTriangleId(value.id) ? ["timeframes", ...triangleBooleanKeys(value.id), ...TRIANGLE_NUMBER_KEYS] : value.id === "imbalance" ? ["timeframes", "minWidthPercent"] : value.id === "pivot-high-ray" ? ["leftMinutes", "rightMinutes", ...(value.version === 2 ? ["confirmationMinutes"] : [])] : value.id === "rsi-wilder" ? ["length"] : ["length", "leftBars", "rightBars", "maxLag", "maxDistance", "minMultiplicity"];
+    if (isTriangleId(value.id) && value.version === 2) expected.push(...geometryKeys);
     const triangleDefaults = isTriangleId(value.id) ? Object.fromEntries(parameters.filter(record).map((parameter) => [String(parameter.name), parameter.default])) : undefined;
     const validParameters = isTriangleId(value.id)
       ? parameters.length === expected.length && expected.every((name) => parameters.some((parameter: unknown) => record(parameter) && parameter.name === name))
         && parameters.every((parameter: unknown) => record(parameter) && (parameter.name === "timeframes" ? parameter.kind === "timeframes" && validTriangleTimeframes(parameter.default) && validTriangleTimeframes(parameter.choices) && parameter.choices.length === TRIANGLE_TIMEFRAMES.length
-          : TRIANGLE_BOOLEAN_KEYS.includes(parameter.name as typeof TRIANGLE_BOOLEAN_KEYS[number]) ? parameter.kind === "boolean" && typeof parameter.default === "boolean"
-            : TRIANGLE_NUMBER_KEYS.includes(parameter.name as typeof TRIANGLE_NUMBER_KEYS[number]) && ["integer", "number"].includes(String(parameter.kind)) && typeof parameter.default === "number" && Number.isFinite(parameter.default)))
-        && validTriangleParams(triangleDefaults, value.id)
+          : typeof parameter.default === "boolean" ? parameter.kind === "boolean"
+            : ["integer", "number"].includes(String(parameter.kind)) && typeof parameter.default === "number" && Number.isFinite(parameter.default)))
+        && validTriangleParams(triangleDefaults, value.id, value.version)
       : parameters.length === expected.length && expected.every((name) => parameters.some((p: unknown) => record(p) && p.name === name))
         && parameters.every((p: unknown) => record(p) && (value.id === "imbalance"
           ? p.name === "timeframes" ? p.kind === "timeframes" && validImbalanceTimeframes(p.default)
@@ -224,7 +230,7 @@ export function parseIndicatorCatalog(raw: unknown): IndicatorCatalog {
   return { schemaVersion: 1, definitions, limits: { maxInstances: raw.limits.maxInstances, maxViewportBuckets: raw.limits.maxViewportBuckets } };
 }
 export async function getIndicatorCatalog(signal: AbortSignal): Promise<IndicatorCatalog> {
-  const response = await apiFetch("/v1/chart/indicators", { signal });
+  const response = await apiFetch("/v1/chart/indicators?triangleVersion=2", { signal });
   signal.throwIfAborted();
   if (!response.ok) return httpError(response);
   return parseIndicatorCatalog(await boundedJson(response, 128 * 1024));
@@ -232,13 +238,13 @@ export async function getIndicatorCatalog(signal: AbortSignal): Promise<Indicato
 export function createChartIndicator(definition: IndicatorDefinition, instanceId: string): ChartIndicator {
   const parameter = (name: string) => { const p = definition.parameters.find((p) => p.name === name)!; if (p.kind === "timeframes" || p.kind === "boolean") throw new Error("Ожидался числовой параметр индикатора."); return p.default; };
   const triangleParams = isTriangleId(definition.id) ? Object.fromEntries(definition.parameters.map((item) => [item.name, item.kind === "timeframes" ? [...item.default] : item.default])) : undefined;
-  if (isTriangleId(definition.id) && (definition.version !== 1 || !validTriangleParams(triangleParams, definition.id))) throw new Error("Некорректные параметры треугольников в каталоге.");
+  if (isTriangleId(definition.id) && !validTriangleParams(triangleParams, definition.id, definition.version)) throw new Error("Некорректные параметры треугольников в каталоге.");
   const computation: IndicatorComputation = definition.id === "pivot-high-ray"
     ? { instanceId, definitionId: definition.id, version: definition.version, params: { leftMinutes: parameter("leftMinutes"), rightMinutes: parameter("rightMinutes"), ...(definition.version === 2 ? { confirmationMinutes: parameter("confirmationMinutes") } : {}) } }
     : definition.id === "rsi-wilder"
       ? { instanceId, definitionId: definition.id, version: 1, params: { length: parameter("length") } }
       : definition.id === "imbalance" ? { instanceId, definitionId: "imbalance", version: 1, params: { timeframes: [...definition.parameters.find((p) => p.kind === "timeframes")!.default] as ImbalanceTimeframe[], minWidthPercent: parameter("minWidthPercent") } }
-      : isTriangleId(definition.id) ? { instanceId, definitionId: definition.id, version: 1, params: triangleParams as TriangleParams }
+      : isTriangleId(definition.id) ? { instanceId, definitionId: definition.id, version: definition.version, params: triangleParams as TriangleParams }
       : { instanceId, definitionId: definition.id, version: definition.version, params: { length: parameter("length"), leftBars: parameter("leftBars"), rightBars: parameter("rightBars"), maxLag: parameter("maxLag"), maxDistance: parameter("maxDistance"), minMultiplicity: parameter("minMultiplicity") } };
   const { color, width, lineStyle, overbought, oversold } = definition.presentationDefaults;
   const presentation = { color, width, lineStyle, overbought: Number(overbought ?? 70), oversold: Number(oversold ?? 30) };
@@ -254,8 +260,8 @@ export function parseIndicatorResponse(raw: unknown, scope: IndicatorScope, requ
     const instanceId = result.instance.instanceId;
     const instance = requested.find((item) => item.instanceId === instanceId);
     if (!instance || result.instance.definitionId !== instance.definitionId
-      || (isTriangleComputation(instance) && (result.instance.version !== 1 || Object.keys(result.instance).length !== 4
-        || !validTriangleParams(result.instance.params, instance.definitionId) || !validTriangleParams(instance.params, instance.definitionId)))
+      || (isTriangleComputation(instance) && (result.instance.version !== instance.version || Object.keys(result.instance).length !== 4
+        || !validTriangleParams(result.instance.params, instance.definitionId, instance.version) || !validTriangleParams(instance.params, instance.definitionId, instance.version)))
       || computationKey(result.instance as unknown as IndicatorComputation) !== computationKey(instance) || !quality(result.quality)
       || !Array.isArray(result.outputs) || !Array.isArray(result.values) || !Array.isArray(result.objects) || !Array.isArray(result.events)) throw invalid();
     seen.add(instance.instanceId);
@@ -312,6 +318,7 @@ export function parseIndicatorResponse(raw: unknown, scope: IndicatorScope, requ
     const triangleIds = new Set<string>();
     if (isTriangleComputation(instance)) for (const triangle of triangles) {
       if (!record(triangle) || !identifier(triangle.id) || triangleIds.has(triangle.id) || !instance.params.timeframes.includes(triangle.timeframe as ChartTimeframe)
+        || (instance.version === 2 ? !integer(triangle.quality, instance.params.minQuality ?? 0, 100) : triangle.quality !== undefined)
         || typeof triangle.kind !== "string" || !["ascending", "descending", "symmetrical"].includes(triangle.kind)
         || typeof triangle.direction !== "string" || !["bullish", "bearish", "neutral"].includes(triangle.direction)
         || typeof triangle.state !== "string" || !["active", "breakoutUp", "breakoutDown", "invalidated", "expired"].includes(triangle.state)
@@ -350,7 +357,7 @@ function compareDecimal(a: string, b: string): number {
   return x === y ? 0 : x < y ? -1 : 1;
 }
 export async function requestChartIndicators(scope: IndicatorScope, instances: readonly IndicatorComputation[], signal: AbortSignal): Promise<IndicatorResponse> {
-  if (instances.some(i => isTriangleComputation(i) && (i.version !== 1 || !validTriangleParams(i.params, i.definitionId)))) throw new Error("Некорректные параметры треугольников.");
+  if (instances.some(i => isTriangleComputation(i) && !validTriangleParams(i.params, i.definitionId, i.version))) throw new Error("Некорректные параметры треугольников.");
   if (instances.length < 1 || instances.length > MAX_CHART_INDICATORS || bucketDistance(scope.from, scope.to, scope.timeframe) > 1000 || scope.to - scope.from > 1830 * 86400) throw new Error("Окно индикаторов превышает лимит: приблизьте график или выберите старший таймфрейм.");
   const response = await apiFetch("/v1/chart/indicator-requests", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ scope, instances }), signal });
   signal.throwIfAborted();

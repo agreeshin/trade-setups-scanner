@@ -134,7 +134,7 @@ describe("server-only indicator wire", () => {
   });
   it("authenticates catalog/POST, excludes presentation and preserves exact decimal strings and gaps", async () => {
     const response = chartIndicatorResponseFixture(scope, [rsiComputation, pivotComputation]);
-    const fetch = vi.fn<(url: string, init?: RequestInit) => Promise<Response>>((url) => Promise.resolve(new Response(JSON.stringify(url.endsWith("/indicators") ? chartIndicatorCatalogFixture : response)))); vi.stubGlobal("fetch", fetch);
+    const fetch = vi.fn<(url: string, init?: RequestInit) => Promise<Response>>((url) => Promise.resolve(new Response(JSON.stringify(url.endsWith("/indicators?triangleVersion=2") ? chartIndicatorCatalogFixture : response)))); vi.stubGlobal("fetch", fetch);
     const signal = new AbortController().signal;
     await getIndicatorCatalog(signal);
     const result = await requestChartIndicators(scope, [rsiComputation, pivotComputation], signal);

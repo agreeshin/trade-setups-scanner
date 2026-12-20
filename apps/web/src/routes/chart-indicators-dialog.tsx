@@ -99,7 +99,11 @@ function TriangleSettings({ indicator, definition, name, onChange }: { indicator
   const move = (index: number, direction: number) => setTimeframes((current) => { const next = [...current]; const target = index + direction; if (target < 0 || target >= next.length) return current; [next[index], next[target]] = [next[target]!, next[index]!]; return next; });
   function apply(event: FormEvent<HTMLFormElement>) {
     event.preventDefault(); const data = new FormData(event.currentTarget); const numeric = Object.fromEntries(TRIANGLE_NUMBER_KEYS.map((key) => [key, key === "minTouches" ? minTouches : key === "minCompressionPct" ? minCompressionPct : Number(data.get(key))]));
-    const params = { timeframes, ...Object.fromEntries(flags.map((key) => [key, data.has(key)])), ...numeric };
+    const geometry = computation.version === 2 ? {
+      multiScale: data.has("multiScale"), useWicks: data.has("useWicks"),
+      minAmplitudePct: Number(data.get("minAmplitudePct")), minWaveTransitions: Number(data.get("minWaveTransitions")), minQuality: Number(data.get("minQuality")),
+    } : {};
+    const params = { timeframes, ...Object.fromEntries(flags.map((key) => [key, data.has(key)])), ...numeric, ...geometry };
     if (numeric.minUpperThirdPct! + numeric.minLowerThirdPct! > 100) {
       setError("Сумма долей свечей в верхней и нижней третях не должна превышать 100%."); return;
     }
@@ -107,7 +111,7 @@ function TriangleSettings({ indicator, definition, name, onChange }: { indicator
     const nextStyle = { ...style, [`${side}Color`]: text(`${side}Color`), [`${side}Width`]: Number(data.get(`${side}Width`)), [`${side}LineStyle`]: text(`${side}LineStyle`),
       [`${side}ArrowColor`]: text(`${side}ArrowColor`), [`${side}TextColor`]: text(`${side}TextColor`), arrowSize: Number(data.get("arrowSize")), textSize: Number(data.get("textSize")),
       showTouches: data.has("showTouches"), showPole: data.has("showPole"), showAvailableAt: data.has("showAvailableAt"), showCompleted: data.has("showCompleted"), showInvalidated: data.has("showInvalidated") };
-    if (!definition || !validTriangleParams(params, computation.definitionId) || !validTriangleStyle(nextStyle)) { setError("Проверьте периоды без дублей, числовые пороги, цвета, толщину линий 1–5 и размеры меток."); return; }
+    if (!definition || !validTriangleParams(params, computation.definitionId, computation.version) || !validTriangleStyle(nextStyle)) { setError("Проверьте периоды без дублей, числовые пороги, цвета, толщину линий 1–5 и размеры меток."); return; }
     setError(null); onChange({ ...indicator, computation: { ...computation, params }, presentation: { ...indicator.presentation, triangleStyle: nextStyle } });
   }
   const preset = trianglePresets.find(([touches, compression]) => touches === minTouches && compression === minCompressionPct);
@@ -132,6 +136,15 @@ function TriangleSettings({ indicator, definition, name, onChange }: { indicator
       <div className="flex gap-2"><Select aria-label="Добавить период" value={candidate} onChange={(event) => setCandidate(event.target.value as ChartTimeframe)}>{TRIANGLE_TIMEFRAMES.filter((tf) => !timeframes.includes(tf)).map((tf) => <option key={tf} value={tf}>{tf}</option>)}</Select><Button type="button" variant="outline" size="sm" disabled={timeframes.includes(candidate) || timeframes.length === TRIANGLE_TIMEFRAMES.length} onClick={() => { if (!timeframes.includes(candidate)) { const next = [...timeframes, candidate]; setTimeframes(next); setCandidate(TRIANGLE_TIMEFRAMES.find((tf) => !next.includes(tf)) ?? candidate); } }}>Добавить период</Button></div>
     </fieldset>
     {parameterGroup({ title: "Направления и формы", keys: [`${side}Ascending`, `${side}Symmetrical`, `${side}Descending`] })}
+    {computation.version === 2 && <fieldset className="grid min-w-0 gap-2 rounded-md border border-input p-3 sm:grid-cols-2">
+      <legend className="px-1 text-xs font-semibold">Геометрия и качество</legend>
+      <label className="flex items-center gap-2 text-xs"><Checkbox name="multiScale" defaultChecked={computation.params.multiScale} />Поиск на нескольких масштабах</label>
+      <label className="flex items-center gap-2 text-xs"><Checkbox name="useWicks" defaultChecked={computation.params.useWicks} />Учитывать тени свечей</label>
+      <Field label="Минимальная амплитуда, %">{control => <Input {...control} name="minAmplitudePct" type="number" min={1} max={100} required defaultValue={computation.params.minAmplitudePct} />}</Field>
+      <Field label="Минимум переходов между границами">{control => <Input {...control} name="minWaveTransitions" type="number" min={0} max={511} required defaultValue={computation.params.minWaveTransitions} />}</Field>
+      <Field label="Минимальное качество, баллы">{control => <Input {...control} name="minQuality" type="number" min={0} max={100} required defaultValue={computation.params.minQuality} />}</Field>
+      <p className="self-center text-xs text-muted-foreground">От 0 до 100. Балл оценивает форму и импульс, а не вероятность прибыли.</p>
+    </fieldset>}
     <Field label="Пресет касаний / сжатия">{(control) => <Select {...control} value={preset ? `${preset[0]}:${preset[1]}` : "custom"} onChange={(event) => { if (event.target.value === "custom") return; const [touches, compression] = event.target.value.split(":").map(Number); setMinTouches(touches!); setMinCompressionPct(compression!); }}><option value="4:10">4 / 10%</option><option value="4:20">4 / 20%</option><option value="5:25">5 / 25% (по умолчанию)</option><option value="6:35">6 / 35%</option><option value="8:45">8 / 45%</option><option value="custom">Расширенный</option></Select>}</Field>
     <details className="rounded border border-input p-2"><summary className="cursor-pointer text-xs font-semibold">Расширенные параметры расчёта</summary><div className="mt-3 grid gap-3">
       <p className="text-xs text-muted-foreground">Для каждого ограничения коррекции или отката нужен валидный флагшток, даже если «Требовать флагшток» выключено. Оба порога заданы в процентах от высоты импульса.</p>
