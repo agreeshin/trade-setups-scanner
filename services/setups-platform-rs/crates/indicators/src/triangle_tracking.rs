@@ -1,7 +1,12 @@
 use super::*;
 
+#[path = "triangle_checkpoint.rs"]
+mod snapshot;
+
 #[derive(Clone)]
 pub struct GeometryStream<const B: bool> {
+    start: i64,
+    params: GeometryTriangles<B>,
     frames: Vec<GeometryPivots>,
     selection: GeometrySelection<B>,
     tracked: Vec<Vec<(Tracking, u8)>>,
@@ -17,6 +22,8 @@ impl<const B: bool> GeometryTriangles<B> {
             .map(|tf| GeometryPivots::new(self, tf, start))
             .collect::<Result<Vec<_>, _>>()?;
         Ok(GeometryStream {
+            start,
+            params: self.clone(),
             tracked: vec![Vec::new(); frames.len()],
             frames,
             selection,

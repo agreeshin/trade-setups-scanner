@@ -8,7 +8,7 @@ pub use geometry::TriangleGeometry;
 mod tracking;
 pub use tracking::GeometryStream;
 
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 struct Scale {
     left: usize,
     right: usize,
@@ -16,7 +16,7 @@ struct Scale {
 }
 
 /// One source timeframe. All scales share minute aggregation, bars and Wilder ATR.
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct GeometryPivots {
     next: i64,
     partial: Bucket,

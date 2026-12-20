@@ -42,7 +42,7 @@ impl Footprint {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct GeometrySelection<const B: bool> {
     recent: Vec<VecDeque<Footprint>>,
     left: i64,
@@ -52,6 +52,26 @@ pub struct GeometrySelection<const B: bool> {
 
 impl<const B: bool> GeometrySelection<B> {
     const LIMIT: usize = 256;
+
+    pub(super) fn valid(&self, expected: &Self, start: i64, last: Option<i64>) -> bool {
+        self.last == last
+            && self.left == expected.left
+            && self.right == expected.right
+            && self.recent.len() == expected.recent.len()
+            && self.recent.iter().all(|q| {
+                q.len() <= Self::LIMIT
+                    && q.iter().all(|f| {
+                        f.start >= start
+                            && f.start < f.end
+                            && last.is_some_and(|at| f.end <= at)
+                            && f.start % 60 == 0
+                            && f.end % 60 == 0
+                            && f.upper[0] > f.lower[0]
+                            && f.upper[1] > f.lower[1]
+                    })
+                    && q.iter().zip(q.iter().skip(1)).all(|(a, b)| a.end <= b.end)
+            })
+    }
 
     pub fn new(params: &GeometryTriangles<B>) -> Result<Self, Error> {
         params.validate()?;
