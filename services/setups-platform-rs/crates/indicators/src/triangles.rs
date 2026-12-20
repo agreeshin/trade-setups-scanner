@@ -633,66 +633,9 @@ impl Stream {
             {
                 continue;
             }
-            let mut direction = Neutral;
-            let mut pole = None;
-            let mut ratio = 0.;
-            if first > 1 {
-                let last = self.bars[first - 1].close;
-                let base = first.saturating_sub(p.max_pole_bars + 1);
-                let mut origin = base;
-                for j in base..first - 1 {
-                    if (last.units() - self.bars[j].close.units()).abs()
-                        > (last.units() - self.bars[origin].close.units()).abs()
-                    {
-                        origin = j
-                    }
-                }
-                let delta = last.units() - self.bars[origin].close.units();
-                ratio = delta.abs() as f64 / height;
-                if delta != 0 && delta.abs() as f64 >= atr * p.min_wave_atr {
-                    direction = if delta > 0 { Bullish } else { Bearish };
-                    if ratio >= p.min_pole_ratio {
-                        pole = Some(TrianglePole {
-                            start_at: self.bars[origin + 1].open_at,
-                            end_at: start,
-                            start_price: self.bars[origin].close,
-                            end_price: last,
-                        })
-                    }
-                }
-            }
-            if (p.require_pole && pole.is_none()) || !p.allowed(kind, direction) {
+            let Some((direction, pole, ratio, _)) = impulse(&self.bars, first, p, atr, upper, lower, kind, false) else {
                 continue;
-            }
-            if p.require_pole_correction || p.require_counter_candle {
-                let Some(impulse) = &pole else { continue };
-                let sign = if direction == Bullish { 1. } else { -1. };
-                let base = sign * impulse.start_price.units() as f64;
-                let mut extreme = base;
-                let mut largest_body = 0.0_f64;
-                // A new extreme starts a new pullback. Equal highs/lows keep the first one.
-                let begin = self.bars.partition_point(|b| b.open_at < impulse.start_at);
-                for b in self.bars.range(begin..) {
-                    if b.open_at < start {
-                        let price = if direction == Bullish { b.high } else { b.low };
-                        let level = sign * price.units() as f64;
-                        if level > extreme {
-                            extreme = level;
-                            largest_body = 0.;
-                        }
-                    }
-                    let body = sign * (b.open.units() - b.close.units()) as f64;
-                    largest_body = largest_body.max(body);
-                }
-                let size = extreme - base;
-                let correction = extreme - sign * (upper.base + lower.base) / 2.;
-                if size <= 0.
-                    || (p.require_pole_correction && correction > size * p.max_pole_correction_pct / 100.)
-                    || (p.require_counter_candle && largest_body > size * p.max_counter_candle_pct / 100.)
-                {
-                    continue;
-                }
-            }
+            };
             let (Some(us), Some(ls), Some(ue), Some(le)) = (
                 price(upper.base),
                 price(lower.base),
@@ -741,6 +684,66 @@ impl Stream {
         }
         None
     }
+}
+
+fn impulse(
+    bars: &VecDeque<TriangleBar>, first: usize, p: &TriangleParams, atr: f64,
+    upper: Line, lower: Line, kind: TriangleKind, measure_correction: bool,
+) -> Option<(TriangleDirection, Option<TrianglePole>, f64, Option<f64>)> {
+    let start = bars[first].open_at;
+    let mut direction = Neutral;
+    let mut pole = None;
+    let mut ratio = 0.;
+    if first > 1 {
+        let last = bars[first - 1].close;
+        let mut origin = first.saturating_sub(p.max_pole_bars + 1);
+        for j in origin..first - 1 {
+            if (last.units() - bars[j].close.units()).abs() > (last.units() - bars[origin].close.units()).abs() {
+                origin = j;
+            }
+        }
+        let delta = last.units() - bars[origin].close.units();
+        ratio = delta.abs() as f64 / (upper.base - lower.base);
+        if delta != 0 && delta.abs() as f64 >= atr * p.min_wave_atr {
+            direction = if delta > 0 { Bullish } else { Bearish };
+            if ratio >= p.min_pole_ratio {
+                pole = Some(TrianglePole {
+                    start_at: bars[origin + 1].open_at, end_at: start,
+                    start_price: bars[origin].close, end_price: last,
+                });
+            }
+        }
+    }
+    if (p.require_pole && pole.is_none()) || !p.allowed(kind, direction) { return None; }
+    let mut correction_pct = None;
+    if p.require_pole_correction || p.require_counter_candle || (measure_correction && pole.is_some()) {
+        let impulse = pole.as_ref()?;
+        let sign = if direction == Bullish { 1. } else { -1. };
+        let base = sign * impulse.start_price.units() as f64;
+        let mut extreme = base;
+        let mut largest_body = 0.0_f64;
+        // A new extreme starts a new pullback. Equal highs/lows keep the first one.
+        let begin = bars.partition_point(|b| b.open_at < impulse.start_at);
+        for b in bars.range(begin..) {
+            if b.open_at < start {
+                let price = if direction == Bullish { b.high } else { b.low };
+                let level = sign * price.units() as f64;
+                if level > extreme {
+                    extreme = level;
+                    largest_body = 0.;
+                }
+            }
+            largest_body = largest_body.max(sign * (b.open.units() - b.close.units()) as f64);
+        }
+        let size = extreme - base;
+        let correction = extreme - sign * (upper.base + lower.base) / 2.;
+        if size <= 0.
+            || (p.require_pole_correction && correction > size * p.max_pole_correction_pct / 100.)
+            || (p.require_counter_candle && largest_body > size * p.max_counter_candle_pct / 100.)
+        { return None; }
+        correction_pct = Some(100. * correction.max(0.) / size);
+    }
+    Some((direction, pole, ratio, correction_pct))
 }
 
 impl Tracking {

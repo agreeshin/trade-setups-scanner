@@ -1,6 +1,6 @@
 use super::*;
 
-/// A fit at the current close, not yet a directional detection.
+/// A filtered fit at the current close, not yet registered for tracking.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TriangleGeometry {
     pub touches: Vec<TriangleTouch>,
@@ -12,6 +12,38 @@ pub struct TriangleGeometry {
     pub compression_pct: f64,
     pub inside: usize,
     pub length: usize,
+    pub direction: TriangleDirection,
+    pub pole: Option<TrianglePole>,
+    pub pole_ratio: f64,
+    pub correction_pct: Option<f64>,
+    pub wave_transitions: usize,
+    pub mean_volume: f64,
+    pub volume_faded: bool,
+}
+
+#[derive(Default)]
+struct Crossings {
+    last: Option<TriangleSide>,
+    count: usize,
+}
+
+impl Crossings {
+    fn visit(&mut self, side: TriangleSide) {
+        self.count += usize::from(self.last.is_some_and(|prev| prev != side));
+        self.last = Some(side);
+    }
+
+    fn bar(&mut self, low: bool, high: bool, first: Option<TriangleSide>) {
+        match (low, high, first) {
+            (true, true, Some(side)) => {
+                self.visit(side);
+                self.visit(if side == Upper { Lower } else { Upper });
+            }
+            (true, false, _) => self.visit(Lower),
+            (false, true, _) => self.visit(Upper),
+            _ => {} // A tied minute cannot establish an intrabar sequence.
+        }
+    }
 }
 
 impl GeometryPivots {
@@ -135,21 +167,72 @@ impl GeometryPivots {
                 return None;
             }
         }
+        let length = self.bars.len() - first;
         let mut inside = 0;
-        for b in self.bars.range(first..) {
+        let mut waves = Crossings::default();
+        let mut thirds = Crossings::default();
+        let (mut lows, mut highs) = (0, 0);
+        let mut volume = [0., 0.];
+        let zone = (100. - f64::from(self.min_amplitude_pct)) / 200.;
+        for (j, b) in self.bars.range(first..).enumerate() {
             let x = b.open_at - start;
             let close = b.close.units() as f64;
-            if close >= l.at(x) - 0.5 && close <= u.at(x) + 0.5 {
+            let open = b.open.units() as f64;
+            let (lo, hi) = (l.at(x), u.at(x));
+            let span = hi - lo;
+            let (bottom, top, order) = if self.use_wicks {
+                (
+                    b.low.units() as f64,
+                    b.high.units() as f64,
+                    self.first[first + j],
+                )
+            } else {
+                (
+                    open.min(close),
+                    open.max(close),
+                    Some(if open < close { Lower } else { Upper }),
+                )
+            };
+            waves.bar(bottom <= lo + span * zone, top >= hi - span * zone, order);
+            if p.require_oscillations {
+                let center = (open + close) / 2.;
+                if (lo..=lo + span / 3.).contains(&center) {
+                    lows += 1;
+                    thirds.visit(Lower);
+                } else if (hi - span / 3.0..=hi).contains(&center) {
+                    highs += 1;
+                    thirds.visit(Upper);
+                }
+            }
+            volume[usize::from(j >= length / 2)] += b.volume.units() as f64;
+            if close >= lo - 0.5 && close <= hi + 0.5 {
                 inside += 1;
             } else if b.open_at >= points.last()?.at {
                 return None;
             }
         }
-        let length = self.bars.len() - first;
-        if (inside as f64) * 100. < p.min_inside_pct * length as f64 {
+        let volume_faded =
+            volume[1] / ((length - length / 2) as f64) < volume[0] / (length / 2) as f64;
+        if (inside as f64) * 100. < p.min_inside_pct * length as f64
+            || waves.count < usize::from(self.min_wave_transitions)
+            || (p.require_volume_fade && !volume_faded)
+            || (p.require_oscillations
+                && (thirds.count < p.min_transitions
+                    || f64::from(lows) * 100. < p.min_lower_third_pct * length as f64
+                    || f64::from(highs) * 100. < p.min_upper_third_pct * length as f64))
+        {
             return None;
         }
+        let (direction, pole, pole_ratio, correction_pct) =
+            impulse(&self.bars, first, p, atr, u, l, kind, true)?;
         let g = TriangleGeometry {
+            direction,
+            pole,
+            pole_ratio,
+            correction_pct,
+            wave_transitions: waves.count,
+            mean_volume: (volume[0] + volume[1]) / length as f64,
+            volume_faded,
             touches: points.to_vec(),
             kind,
             upper_start: price(u.base)?,
@@ -167,6 +250,35 @@ impl GeometryPivots {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tied_extremes_do_not_invent_transitions() {
+        let mut waves = Crossings::default();
+        waves.visit(Upper);
+        waves.bar(true, true, None);
+        assert_eq!(waves.count, 0);
+        waves.bar(true, true, Some(Upper));
+        assert_eq!(waves.count, 1);
+        waves.bar(true, true, Some(Upper));
+        assert_eq!(waves.count, 3);
+    }
+
+    #[test]
+    fn optional_filters_are_independent() {
+        let mut s = sample([130, 92, 107, 76, 118, 88, 112]);
+        assert!(!s.candidates().is_empty());
+        s.use_wicks = false;
+        assert!(s.candidates().is_empty());
+        s.use_wicks = true;
+        s.params.require_oscillations = true;
+        assert!(s.candidates().is_empty());
+        s.params.require_oscillations = false;
+        s.params.require_volume_fade = true;
+        assert!(s.candidates().is_empty());
+        s.params.require_volume_fade = false;
+        s.params.require_pole = true;
+        assert!(s.candidates().is_empty());
+    }
 
     fn sample(prices: [i128; 7]) -> GeometryPivots {
         let mut p = GeometryTriangles::<true>::default();
