@@ -265,7 +265,7 @@ impl<'a> Startup<'a> {
         let params = fields.get("params").filter(|p| p.is_object())
             .ok_or_else(|| super::invalid("missing or invalid triangle params"))?;
         self.page::<B>(instrument, known_at, Some(FixedInput {
-            algorithm_id: id.algorithm_id, version: id.version, params, emit_from,
+            algorithm_id: id.algorithm_id, version: fixed_version(&stored)?, params, emit_from,
         }), Some(stopped)).await
     }
 
@@ -594,6 +594,13 @@ pub(crate) struct Controller<const B: bool> {
     _resident: Memory,
 }
 
+fn fixed_version(stored: &serde_json::Value) -> Result<&str, WorkerError> {
+    match stored.get("algorithmVersion") {
+        None => Ok("1"), // Existing fixed settings predate version selection.
+        Some(value) => value.as_str().ok_or_else(|| super::invalid("invalid fixed triangle version")),
+    }
+}
+
 // Lock only after HTTP. The caller holds this row through the claim or page commit.
 async fn lock_settings<const B: bool>(tx: &mut Transaction<'_, Postgres>, instrument: &CatalogInstrument,
     expected: &VersionedTrianglesParams<B>)
@@ -606,6 +613,7 @@ async fn lock_settings<const B: bool>(tx: &mut Transaction<'_, Postgres>, instru
         "select value from settings where key=$1 for share")
         .bind(format!("algorithm:{}", id.algorithm_id)).fetch_optional(&mut **tx).await?;
     let current = stored.as_ref().filter(|v| v["enabled"].as_bool() == Some(true))
+        .filter(|v| fixed_version(v).is_ok_and(|version| version == id.version))
         .and_then(|v| v.get("params")).filter(|p| p.is_object())
         .map(|p| VersionedTrianglesParams::<B>::decode(id.algorithm_id, id.version, p.clone())).transpose()?;
     if current.as_ref() != Some(expected) {
@@ -2422,15 +2430,17 @@ mod tests {
                     live_control(pool, &item, "resume").await;
                 }
                 setups_db::settings_set(pool, &other, &valid).await.unwrap();
-                for (change, next) in [("params",60), ("disable",120), ("delete",180), ("rename",240)] {
+                for (change, next) in [("params",60), ("disable",120), ("delete",180), ("version",240), ("rename",300)] {
                     setups_db::settings_set(pool, &key, &valid).await.unwrap();
                     let (pass, ()) = tokio::join!(startup.settings_pass(&item, 720, 0, 0), async {
                         let release = waiting.recv().await.unwrap();
                         let mut updated = valid.clone();
                         match change {
                             "params" => updated["params"]["atrPeriod"] = json!(3),
+                            "version" => updated["algorithmVersion"] = json!("2"),
                             "disable" => updated["enabled"] = json!(false),
                             "rename" => {
+                                updated["algorithmVersion"] = json!("1");
                                 updated["externalName"] = json!("Renamed");
                                 updated["params"].as_object_mut().unwrap().remove("signalMode"); // same default
                             }
@@ -2453,6 +2463,22 @@ mod tests {
                         assert_eq!(count().await, 0);
                     }
                 }
+                setups_db::settings_set(pool, &other, &json!({"enabled":false})).await.unwrap();
+                let mut geometry = valid.clone();
+                geometry["params"].as_object_mut().unwrap().extend(json!({"multiScale":true,"useWicks":true,
+                    "minAmplitudePct":60,"minWaveTransitions":2,"minQuality":0}).as_object().unwrap().clone());
+                for version in [json!(null), json!(2), json!("3"), json!("1"), json!("2")] {
+                    geometry["algorithmVersion"] = version.clone();
+                    setups_db::settings_set(pool, &key, &geometry).await.unwrap();
+                    let pass = startup.settings_pass(&item, 660, 0, 0).await;
+                    let target = if bull { pass.long } else { pass.short };
+                    if version == "2" { assert_eq!(target.unwrap(), PageOutcome::Advanced(660)); }
+                    else { assert!(target.is_err()); }
+                }
+                let heads: Vec<(String,i64)> = sqlx::query_as("select algorithm_version,next_open from triangle_fixed_checkpoints
+                    where algorithm_id=$1 and instrument=$2 order by algorithm_version")
+                    .bind(own).bind(format!("linear:{}",item.symbol)).fetch_all(pool).await.unwrap();
+                assert_eq!(heads, [("1".into(),720),("2".into(),660)]);
             };
             tokio::select! {
                 result = tokio::time::timeout(Duration::from_secs(15), verify) => result.expect("settings race timed out"),
