@@ -5241,7 +5241,9 @@ mod evaluation_tests {
         Box::pin(alternating_queued_studies(&pool,&runtime,"triangle-mixed",[&[0.6,0.9],&[0.8,1.0,1.2]],1.5,8)).await;
         Box::pin(background_queued_studies(&pool,&runtime)).await;
         for id in ["triangles_bullish","triangles_bearish"] {
-            Box::pin(restart_after_checkpoint(&pool,&runtime,id)).await;
+            let config = sqlx::query_scalar::<_,serde_json::Value>("select config from continuous_processes
+                where owner_id='triangle-queue' and algorithm_id=$1").bind(id).fetch_one(&pool).await.unwrap();
+            Box::pin(restart_after_checkpoint(&pool,&runtime,id,&config)).await;
         }
         Box::pin(competing_studies(&pool,&runtime)).await;
         pool.close().await;
@@ -5481,15 +5483,14 @@ mod evaluation_tests {
         }
     }
 
-    async fn restart_after_checkpoint(pool:&sqlx::PgPool,runtime:&crate::continuous::ContinuousRuntimeConfig,id:&str) {
+    async fn restart_after_checkpoint(pool:&sqlx::PgPool,runtime:&crate::continuous::ContinuousRuntimeConfig,id:&str,
+        config:&serde_json::Value) {
         use crate::continuous::runtime::start_continuous_runtime;
         use setups_db::continuous::{self as db,maintenance};
         use tokio::time::{Duration,timeout};
         let owner = format!("restart-{id}");
-        let config = sqlx::query_scalar::<_,serde_json::Value>("select config from continuous_processes
-            where owner_id='triangle-queue' and algorithm_id=$1").bind(id).fetch_one(pool).await.unwrap();
         let frequency = config["minSetupsPerDay"][0].as_f64().unwrap();
-        assert!(db::configure(pool,&owner,id,&config,&[frequency]).await.unwrap());
+        assert!(db::configure(pool,&owner,id,config,&[frequency]).await.unwrap());
         assert!(db::start(pool,&owner,id).await.unwrap());
         let (tx,mut rx) = tokio::sync::mpsc::channel(1);
         let mut runtime = runtime.clone();
@@ -5514,6 +5515,8 @@ mod evaluation_tests {
             .bind(&owner).bind(id).fetch_one(pool).await.unwrap();
         let mut saved = head().await;
         assert!(saved.2);
+        assert_eq!(saved.0[3]["algorithmVersion"],config["study"]["algorithmVersion"]);
+        assert_eq!(saved.0[3]["algorithmParams"],config["study"]["algorithmParams"]);
         assert_eq!((saved.3,setups_optimizer::directional_checkpoint_sequence(&saved.4).unwrap()),(2,1));
         // Keep the barrier closed: only the real runtime shutdown can release the first worker.
         timeout(limit,first.stop()).await.unwrap();
@@ -5950,6 +5953,17 @@ mod evaluation_tests {
             assert!(db::stop(&pool,id,id).await.unwrap());
             scheduler::drain_stops(&pool,&lease).await.unwrap();
             scheduler::release(&pool,&lease).await.unwrap();
+            Box::pin(restart_after_checkpoint(&pool,&runtime,id,&json!(config))).await;
+            let owner = format!("restart-{id}");
+            let recovered = sqlx::query_scalar::<_,serde_json::Value>("select s.result->'best' from optimization_studies s
+                join replay_batches b on b.continuous_generation_id=s.continuous_generation_id
+                where s.owner_id=$1 and s.algorithm_id=$2 and s.spec->>'algorithmVersion'='2'
+                and b.algorithm_id=s.algorithm_id and b.algorithm_version='2' and b.params=s.result#>'{best,params}'")
+                .bind(&owner).bind(id).fetch_one(&pool).await.unwrap();
+            assert_eq!(recovered["params"],best["params"]);
+            assert_eq!(recovered["analytics"],best["analytics"]);
+            assert!(!db::profiles::permission(&pool,&owner,id).await.unwrap());
+            eprintln!("{id} v2 checkpoint 1 -> 2 offline, winner shift={shift}, quality={quality}");
         }
         pool.close().await;
     }
