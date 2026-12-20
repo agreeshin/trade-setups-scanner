@@ -1269,7 +1269,14 @@ async fn directional_geometry_tick_pg() {
 }
 
 #[cfg(feature = "replay-test-support")]
-enum DirectionalScope { Legacy, Geometry, Upgrade, Tick }
+#[tokio::test]
+#[ignore = "requires isolated TEST_DATABASE_URL ending _test with CREATEDB"]
+async fn directional_geometry_latency_pg() {
+    directional_scope(DirectionalScope::Latency).await;
+}
+
+#[cfg(feature = "replay-test-support")]
+enum DirectionalScope { Legacy, Geometry, Upgrade, Tick, Latency }
 
 #[cfg(feature = "replay-test-support")]
 async fn directional_scope(scope: DirectionalScope) {
@@ -1390,13 +1397,73 @@ async fn directional_scope(scope: DirectionalScope) {
         runtime.state.limits.warmup_pages_per_turn=1;
         let stopped=AtomicBool::new(false);
         let profiles=async ||continuous::active_adaptive_slots(&pool,owner).await.unwrap();
-        if matches!(scope, DirectionalScope::Tick) {
+        if matches!(scope, DirectionalScope::Tick | DirectionalScope::Latency) {
             for _ in 0..24 {
                 Box::pin(runtime.tick_at(&pool,&market,&stopped,base)).await.unwrap();
                 if profiles().await.len()==2 {break;}
             }
             let active=profiles().await;
             assert_eq!(active.len(),2);
+            if matches!(scope, DirectionalScope::Latency) {
+                use setups_api::controls::{ControlsState,controls_router};
+                let key="local-latency-fixture";
+                let api=controls_router(std::sync::Arc::new(ControlsState {
+                    pool:pool.clone(),auth:std::sync::Arc::new(setups_api::SessionAuth::new(&[key.into()])),
+                    market_url:String::new(),market_key:String::new(),
+                }));
+                let socket=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let url=format!("http://{}/v1/algorithms",socket.local_addr().unwrap());
+                let client=reqwest::Client::builder().no_proxy().timeout(std::time::Duration::from_secs(5)).build().unwrap();
+                let probe=async || {
+                    let start=Instant::now();
+                    let body=client.get(&url).header("x-api-key",key).send().await.unwrap().error_for_status().unwrap().json::<Value>().await.unwrap();
+                    assert!(body["algorithms"].as_array().unwrap().len()>=2);
+                    start.elapsed().as_micros()
+                };
+                let read=async || {
+                    let start=Instant::now();
+                    let count:i64=sqlx::query_scalar("select count(*) from live_setups").fetch_one(&pool).await.unwrap();
+                    (start.elapsed().as_micros(),count)
+                };
+                let measure=async {
+                    let mut samples=[Vec::new(),Vec::new(),Vec::new()];
+                    for target in (base+60..=latest).step_by(60) {
+                        let advance=async {
+                            let start=Instant::now();
+                            for _ in 0..4 {
+                                Box::pin(runtime.tick_at(&pool,&market,&stopped,target)).await.unwrap();
+                                let mut tx=pool.begin().await.unwrap();
+                                let mut ready=true;
+                                for p in &active {
+                                    let head=live::read_active_triangle(&mut tx,p,42).await.unwrap().unwrap();
+                                    assert!(head.cursor<=target);
+                                    ready &= head.cursor==target;
+                                }
+                                tx.commit().await.unwrap();
+                                if ready {return start.elapsed().as_micros();}
+                            }
+                            panic!("missing checkpoint at {target}");
+                        };
+                        let (tick,http,(db,_))=tokio::join!(advance,probe(),read());
+                        for (series,value) in samples.iter_mut().zip([tick,http,db]) {series.push(value);}
+                    }
+                    for p in &active {
+                        let count:i64=sqlx::query_scalar("select count(*) from live_setups where adaptive_generation_id=$1")
+                            .bind(p.generation_id).fetch_one(&pool).await.unwrap();
+                        assert_eq!(count,1);
+                    }
+                    for (label,mut series) in ["tick_readback","catalog","sql"].into_iter().zip(samples) {
+                        series.sort_unstable();
+                        assert_eq!(series.len(),32);
+                        eprintln!("latency_us {label} n=32 p50={} p95={} max={}",series[15],series[30],series[31]);
+                    }
+                };
+                tokio::select! {
+                    result=axum::serve(socket,api).into_future()=>panic!("API stopped: {result:?}"),
+                    _=measure=>(),
+                }
+                return;
+            }
             for target in [base,latest] {
                 if target==latest {
                     for _ in 0..4 {
