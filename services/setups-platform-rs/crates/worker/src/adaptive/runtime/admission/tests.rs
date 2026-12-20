@@ -1244,18 +1244,30 @@ async fn directional_worker_warmup_pg() {
 #[tokio::test]
 #[ignore = "requires isolated TEST_DATABASE_URL ending _test with CREATEDB"]
 async fn directional_partial_scope_pg() {
-    directional_scope(false).await;
+    directional_scope(DirectionalScope::Legacy).await;
 }
 
 #[cfg(feature = "replay-test-support")]
 #[tokio::test]
 #[ignore = "requires isolated TEST_DATABASE_URL ending _test with CREATEDB"]
 async fn directional_geometry_promotion_pg() {
-    directional_scope(true).await;
+    directional_scope(DirectionalScope::Geometry).await;
 }
 
 #[cfg(feature = "replay-test-support")]
-async fn directional_scope(geometry: bool) {
+#[tokio::test]
+#[ignore = "requires isolated TEST_DATABASE_URL ending _test with CREATEDB"]
+async fn directional_geometry_upgrade_pg() {
+    directional_scope(DirectionalScope::Upgrade).await;
+}
+
+#[cfg(feature = "replay-test-support")]
+enum DirectionalScope { Legacy, Geometry, Upgrade }
+
+#[cfg(feature = "replay-test-support")]
+async fn directional_scope(scope: DirectionalScope) {
+    let geometry = !matches!(scope, DirectionalScope::Legacy);
+    let upgrade = matches!(scope, DirectionalScope::Upgrade);
     use axum::{Json,Router,extract::Query,routing::{get,post}};
     use futures::FutureExt;
     use setups_domain::triangles::DirectionalTrianglesParams;
@@ -1330,6 +1342,7 @@ async fn directional_scope(geometry: bool) {
         migrate_claim_database(&pool).await;
         setups_db::settings_set(&pool,"live",&json!({"enabled":true})).await.unwrap();
         let owner=continuous::ADMIN_OWNER;
+        let mut upgrades=Vec::new();
         for (identity,direction) in [(DirectionalTrianglesParams::<true>::IDENTITY,"long"),
             (DirectionalTrianglesParams::<false>::IDENTITY,"short")] {
             continuous::configure(&pool,owner,identity.algorithm_id,&json!({"adaptiveEnabled":true}),&[0.0]).await.unwrap();
@@ -1347,6 +1360,12 @@ async fn directional_scope(geometry: bool) {
                 winner["timeframes"]=json!(["1m"]);
                 winner.as_object_mut().unwrap().extend(json!({"multiScale":true,"useWicks":true,
                     "minAmplitudePct":60,"minWaveTransitions":2,"minQuality":0}).as_object().unwrap().clone());
+                spec["algorithmParams"]=winner.clone();
+            }
+            if upgrade {
+                upgrades.push(directional_outcome(spec.clone(),winner,setups_optimizer::TrendMode::Mean,false,Some(12)));
+                spec["algorithmVersion"]=json!("1");
+                winner=directional_winner();
                 spec["algorithmParams"]=winner.clone();
             }
             let (spec,outcome)=directional_outcome(spec,winner,setups_optimizer::TrendMode::Mean,false,Some(12));
@@ -1368,6 +1387,33 @@ async fn directional_scope(geometry: bool) {
             // Both mirrored events must still be eligible for the outbox rollback test.
             setups_db::settings_set(&pool,"notifications",&json!({"maxAgeSeconds":3600})).await.unwrap();
             let item=setups_mdclient::CatalogInstrument {id:42,exchange:"test".into(),category:"linear".into(),symbol:"READY".into(),status:"active".into()};
+            if upgrade {
+                for _ in 0..24 {
+                    runtime.tick_at(&pool,&market,&stopped,base-60).await.unwrap();
+                    if profiles().await.len()==2 {break;}
+                }
+                let old=profiles().await;
+                assert_eq!(old.len(),2);
+                for (spec,outcome) in upgrades {
+                    let p=old.iter().find(|p|spec["algorithmId"]==p.algorithm_id).unwrap();
+                    assert_eq!(p.spec["algorithmVersion"],"1");
+                    let mut candidate=p.clone();
+                    candidate.spec=spec;
+                    triangle_handoff(&pool,&candidate,outcome).await;
+                    let cohort=[std::sync::Arc::new(p.clone())];
+                    let mut tx=pool.begin().await.unwrap();
+                    assert_eq!(live::read_active_triangle(&mut tx,p,42).await.unwrap().unwrap().cursor,base-60);
+                    tx.commit().await.unwrap();
+                    // The ready member alternates with the missing instrument.
+                    for _ in 0..2 {
+                        runtime.advance_directional(&pool,&market,std::slice::from_ref(&item),&cohort,base,&stopped).await;
+                    }
+                    let mut tx=pool.begin().await.unwrap();
+                    let head=live::read_active_triangle(&mut tx,p,42).await.unwrap().unwrap();
+                    assert_eq!((head.cursor,head.winner),(base,p.params.clone()));
+                    tx.commit().await.unwrap();
+                }
+            }
             let candidates=live::pending_adaptive_slots(&pool,owner).await.unwrap();
             assert_eq!(candidates.len(),2);
             let promote=async |runtime:&mut AdaptiveLiveRuntime,mut pending:live::PendingAdaptiveSlot,
@@ -1387,7 +1433,17 @@ async fn directional_scope(geometry: bool) {
                 assert!(runtime.warmup.is_none());
             };
             for pending in candidates {
-                promote(&mut runtime,pending,&[],base).await;
+                let old=profiles().await.into_iter().filter(|p|p.slot_id==pending.profile.slot_id)
+                    .map(std::sync::Arc::new).collect::<Vec<_>>();
+                assert_eq!(old.len(),usize::from(upgrade));
+                let generation=pending.profile.generation_id;
+                promote(&mut runtime,pending,&old,base).await;
+                if let Some(p)=old.first() {
+                    let mut tx=pool.begin().await.unwrap();
+                    assert!(live::read_active_triangle(&mut tx,p,42).await.unwrap().is_none());
+                    tx.commit().await.unwrap();
+                    assert!(profiles().await.iter().any(|a|a.slot_id==p.slot_id && a.generation_id==generation));
+                }
             }
             let active=profiles().await;
             assert_eq!(active.len(),2);
