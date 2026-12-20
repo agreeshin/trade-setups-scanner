@@ -1308,6 +1308,9 @@ async fn directional_scope(scope: DirectionalScope) {
     let catalog_state=late_catalog.clone();
     let tail_state=late_catalog.clone();
     let candle_state=late_catalog.clone();
+    let ws=matches!(scope,DirectionalScope::SharedSearch) && std::env::var_os("TRIANGLE_WS_TEST_URL").is_some();
+    let persisted=std::sync::Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+    let candles_db=persisted.clone();
     let app=Router::new().route("/v1/instruments",get(move || {
         let connected=*catalog_state.borrow();
         async move {Json(json!({"instruments":if connected {vec![
@@ -1335,6 +1338,7 @@ async fn directional_scope(scope: DirectionalScope) {
         }
     })).route("/v1/candles",get(move |Query(q):Query<std::collections::HashMap<String,i64>>| {
         let connected=*candle_state.borrow();
+        let candles_db=candles_db.clone();
         async move {
             let id=q["instrumentId"];
             let from=q["fromUnix"];
@@ -1349,6 +1353,12 @@ async fn directional_scope(scope: DirectionalScope) {
                     "volume":"1","quoteTurnover":"0"});
                 if geometry && at>=base && at<latest {
                     let n=((at-base)/60) as usize;
+                    if ws {
+                        let stored=candles_db.lock().unwrap();
+                        assert_eq!(stored[n]["start"],at*1000);
+                        row.as_object_mut().unwrap().extend(stored[n]["row"].as_object().unwrap().clone());
+                        return row;
+                    }
                     let c=if n<16 {directional_rows::<true>()[n]} else {directional_rows::<false>()[n-16]};
                     row["open"]=json!(c.open.unwrap().to_string());
                     row["high"]=json!(c.high.to_string());
@@ -1444,9 +1454,28 @@ async fn directional_scope(scope: DirectionalScope) {
                 };
                 let measure=async {
                     let mut samples=[Vec::new(),Vec::new(),Vec::new()];
+                    use std::io::{BufRead,Write};
+                    let mut bridge=ws.then(|| {
+                        let mut child=std::process::Command::new("node").args(["--import","tsx","test/ws-triangle-fixture.ts"])
+                            .current_dir(concat!(env!("CARGO_MANIFEST_DIR"),"/../../../market-data"))
+                            .env("TEST_DATABASE_URL",std::env::var("TRIANGLE_WS_TEST_URL").unwrap())
+                            .stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).spawn().unwrap();
+                        let mut lines=std::io::BufReader::new(child.stdout.take().unwrap()).lines();
+                        assert_eq!(lines.next().unwrap().unwrap(),"ready");
+                        (child,lines)
+                    });
                     let search=if shared {Some(search_probe::start().await)} else {None};
                     let started=Instant::now();
                     for target in (base+60..=latest).step_by(60) {
+                        if let Some((child,lines))=&mut bridge {
+                            let n=((target-base)/60-1) as usize;
+                            let c=if n<16 {directional_rows::<true>()[n]} else {directional_rows::<false>()[n-16]};
+                            let bar=json!({"start":(target-60)*1000,"open":c.open.unwrap().to_string(),"high":c.high.to_string(),"low":c.low.to_string(),"close":c.close.to_string()});
+                            writeln!(child.stdin.as_mut().unwrap(),"{bar}").unwrap();
+                            let saved:Value=serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
+                            assert_eq!(saved["start"],bar["start"]);
+                            persisted.lock().unwrap().push(saved);
+                        }
                         let dispatched=Instant::now();
                         let advance=async {
                             let start=Instant::now();
@@ -1467,6 +1496,7 @@ async fn directional_scope(scope: DirectionalScope) {
                         let (tick,http,(db,_))=tokio::join!(advance,probe(),read());
                         let body=client.get(&feed).header("x-api-key",key).send().await.unwrap().error_for_status().unwrap().json::<Value>().await.unwrap();
                         let elapsed=dispatched.elapsed().as_micros();
+                        let observed=chrono::Utc::now().timestamp_millis();
                         let rows=body["setups"].as_array().unwrap();
                         let saved:Vec<(i64,String,i64,i64)>=sqlx::query_as("select id::bigint,algorithm_id,adaptive_generation_id,extract(epoch from close_time)::bigint from live_setups")
                             .fetch_all(&pool).await.unwrap();
@@ -1480,10 +1510,20 @@ async fn directional_scope(scope: DirectionalScope) {
                             assert_eq!(row["closeTimeUnix"],close);
                             assert!(close<=target);
                             if close==target {eprintln!("dispatch_to_feed_us {algorithm} {elapsed}");}
+                            if ws && close==target {
+                                let saved=persisted.lock().unwrap();
+                                let entry=saved.last().unwrap();
+                                assert_eq!(row["openTimeUnix"],entry["start"].as_i64().unwrap()/1000);
+                                let received=entry["received"].as_i64().unwrap();
+                                let ack=entry["ack"].as_i64().unwrap();
+                                assert!(received<=ack && ack<=observed);
+                                eprintln!("ws_to_feed_ms {algorithm} id={id} ack={} total={}",ack-received,observed-received);
+                            }
                         }
                         for (series,value) in samples.iter_mut().zip([tick,http,db]) {series.push(value);}
                     }
                     let finished=Instant::now();
+                    if let Some((mut child,_))=bridge {assert!(child.wait().unwrap().success());}
                     if let Some(search)=search {
                         let checkpoints=search.await.unwrap();
                         let overlap=checkpoints.iter().filter(|(_,at)| (started..=finished).contains(at)).count();
