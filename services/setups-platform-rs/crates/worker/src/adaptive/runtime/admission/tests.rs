@@ -1262,10 +1262,11 @@ async fn directional_scope(geometry: bool) {
     use sqlx::Connection;
     let (mut admin,name,pool)=claim_database().await;
     let mut runtime=AdaptiveLiveRuntime::new(AdaptiveRuntimeLimits::default());
-    let history_seconds=if geometry {33*60} else {1200};
+    let history_seconds=if geometry {34*60} else {1200};
     let base=(chrono::Utc::now().timestamp()-history_seconds).div_euclid(60)*60;
     let start=base-1004*60;
     let latest=base+if geometry {32*60} else {600};
+    let through=if geometry {latest+60} else {latest};
     let (late,late_catalog)=tokio::sync::watch::channel(false);
     let catalog_state=late_catalog.clone();
     let tail_state=late_catalog.clone();
@@ -1289,7 +1290,7 @@ async fn directional_scope(geometry: bool) {
                     assert_eq!(guard["fromUnix"],start);
                 }
                 json!({"instrumentId":id,"status":"known","earliestStoredOpenTimeUnix":start,
-                    "latestStoredOpenTimeUnix":latest,"candles":[],
+                    "latestStoredOpenTimeUnix":through,"candles":[],
                     "missingRanges":[{"fromUnix":body["fromUnix"],"toUnix":body["toUnix"]}],
                     "readGuard":{"status":"valid","token":token}})
             }).collect();
@@ -1302,14 +1303,14 @@ async fn directional_scope(geometry: bool) {
             let from=q["fromUnix"];
             let count=q["limit"];
             assert!(id==42 || id==43 && connected);
-            assert!(from>=start && (1..=1000).contains(&count) && from+count*60<=latest);
+            assert!(from>=start && (1..=1000).contains(&count) && from+count*60<=through);
             assert_eq!(q["toUnix"],from+count*60);
             let candles:Vec<_>=(0..count).map(|i| {
                 let at=from+i*60;
                 let mut row=json!({"instrumentId":id,"source":"partial-scope",
                     "openTimeUnix":at,"open":"100","high":"100","low":"100","close":"100",
                     "volume":"1","quoteTurnover":"0"});
-                if geometry && at>=base {
+                if geometry && at>=base && at<latest {
                     let n=((at-base)/60) as usize;
                     let c=if n<16 {directional_rows::<true>()[n]} else {directional_rows::<false>()[n-16]};
                     row["open"]=json!(c.open.unwrap().to_string());
@@ -1369,7 +1370,8 @@ async fn directional_scope(geometry: bool) {
             let item=setups_mdclient::CatalogInstrument {id:42,exchange:"test".into(),category:"linear".into(),symbol:"READY".into(),status:"active".into()};
             let candidates=live::pending_adaptive_slots(&pool,owner).await.unwrap();
             assert_eq!(candidates.len(),2);
-            for mut pending in candidates {
+            let promote=async |runtime:&mut AdaptiveLiveRuntime,mut pending:live::PendingAdaptiveSlot,
+                active:&[std::sync::Arc<ActiveAdaptiveSlot>],target:i64| {
                 assert!(live::claim_directional_warmup_at(&pool,&pending,"ordinary",base).await.unwrap().is_none());
                 let lease=live::claim_directional_fixture(&pool,&pending,"geometry",base).await.unwrap().unwrap();
                 pending.profile.live_initialization=Some(lease.initialization.clone());
@@ -1379,10 +1381,13 @@ async fn directional_scope(geometry: bool) {
                     plans:vec![],candidate_key:String::new(),cohort:Default::default(),barrier_attempts:0,
                     waiting:Default::default(),retired:Default::default(),started,progress_reported_at:started});
                 for _ in 0..12 {
-                    runtime.directional_tick(&pool,&pool,&market,std::slice::from_ref(&item),&stopped,Instant::now(),false,&[],base).await.unwrap();
+                    runtime.directional_tick(&pool,&pool,&market,std::slice::from_ref(&item),&stopped,Instant::now(),false,active,target).await.unwrap();
                     if runtime.warmup.is_none() {break;}
                 }
                 assert!(runtime.warmup.is_none());
+            };
+            for pending in candidates {
+                promote(&mut runtime,pending,&[],base).await;
             }
             let active=profiles().await;
             assert_eq!(active.len(),2);
@@ -1439,6 +1444,43 @@ async fn directional_scope(geometry: bool) {
                     from live_setups l join adaptive_notification_outbox o on o.setup_id=l.id where l.adaptive_generation_id=$1 order by l.id")
                     .bind(p.generation_id).fetch_all(&pool).await.unwrap();
                 assert_eq!(rows,[("2".into(),json!(signals[0]),json!(signals[0]))]);
+
+                // Replay the incumbent's signal window silently with a distinct winner.
+                let mut winner=p.params.clone();
+                winner["minQuality"]=json!(1);
+                let (_,outcome)=directional_outcome(p.spec.clone(),winner.clone(),setups_optimizer::TrendMode::Mean,false,Some(12));
+                let pending=triangle_handoff(&pool,&p,outcome).await;
+                let generation=pending.profile.generation_id;
+                promote(&mut runtime,pending,&cohort,latest).await;
+                let next=profiles().await.into_iter().find(|a|a.slot_id==p.slot_id).unwrap();
+                assert_eq!(next.generation_id,generation);
+                let mut tx=pool.begin().await.unwrap();
+                assert!(live::read_active_triangle(&mut tx,&p,42).await.unwrap().is_none());
+                let adopted=live::read_active_triangle(&mut tx,&next,42).await.unwrap().unwrap();
+                tx.commit().await.unwrap();
+                assert_eq!((adopted.cursor,adopted.watermark,adopted.emit_from),(latest,latest,through));
+                assert_eq!(adopted.winner,winner);
+                let (old_detector,_)=live::triangle_parts(&saved.body,saved.gap_minutes,saved.generation_id,start,latest).unwrap();
+                let (_,last)=live::triangle_parts(&adopted.body,adopted.gap_minutes,generation,start,latest).unwrap();
+                let foreign=live::triangle_body(old_detector.to_vec(),adopted.gap_minutes,generation,last);
+                async fn check_swap<const B:bool>(market:&MarketDataClient,item:&setups_mdclient::CatalogInstrument,
+                    mut adopted:live::ActiveTriangleCheckpoint,foreign:Vec<u8>) {
+                    VerifiedHistory::verify_pending_triangle::<B>(market,item,&adopted,"2").await.unwrap();
+                    adopted.body=foreign;
+                    assert!(VerifiedHistory::verify_pending_triangle::<B>(market,item,&adopted,"2").await.is_err());
+                }
+                if p.direction=="long" {check_swap::<true>(&market,&item,adopted,foreign).await;}
+                else {check_swap::<false>(&market,&item,adopted,foreign).await;}
+                let replacement=[std::sync::Arc::new(next)];
+                for _ in 0..2 {
+                    runtime.advance_directional(&pool,&market,std::slice::from_ref(&item),&replacement,through,&stopped).await;
+                }
+                let mut tx=pool.begin().await.unwrap();
+                let advanced=live::read_active_triangle(&mut tx,&replacement[0],42).await.unwrap().unwrap();
+                tx.commit().await.unwrap();
+                assert_eq!((advanced.cursor,advanced.emit_from),(through,through));
+                assert_eq!(sqlx::query_scalar::<_,i64>("select adaptive_generation_id from live_setups where adaptive_slot_id=$1")
+                    .bind(p.slot_id).fetch_all(&pool).await.unwrap(),[p.generation_id]);
             }
             return;
         }
