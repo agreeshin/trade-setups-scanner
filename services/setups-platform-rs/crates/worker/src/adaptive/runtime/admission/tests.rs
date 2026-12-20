@@ -1250,6 +1250,13 @@ async fn directional_partial_scope_pg() {
 #[cfg(feature = "replay-test-support")]
 #[tokio::test]
 #[ignore = "requires isolated TEST_DATABASE_URL ending _test with CREATEDB"]
+async fn directional_partial_scope_v2_pg() {
+    directional_scope(DirectionalScope::MixedGeometry).await;
+}
+
+#[cfg(feature = "replay-test-support")]
+#[tokio::test]
+#[ignore = "requires isolated TEST_DATABASE_URL ending _test with CREATEDB"]
 async fn directional_geometry_promotion_pg() {
     directional_scope(DirectionalScope::Geometry).await;
 }
@@ -1287,11 +1294,12 @@ async fn directional_geometry_shared_search_pg() {
 }
 
 #[cfg(feature = "replay-test-support")]
-enum DirectionalScope { Legacy, Geometry, Upgrade, Tick, Latency, SharedSearch }
+enum DirectionalScope { Legacy, MixedGeometry, Geometry, Upgrade, Tick, Latency, SharedSearch }
 
 #[cfg(feature = "replay-test-support")]
 async fn directional_scope(scope: DirectionalScope) {
     let geometry = !matches!(scope, DirectionalScope::Legacy);
+    let mixed = matches!(scope,DirectionalScope::MixedGeometry);
     let upgrade = matches!(scope, DirectionalScope::Upgrade);
     use axum::{Json,Router,extract::Query,routing::{get,post}};
     use futures::FutureExt;
@@ -1391,7 +1399,7 @@ async fn directional_scope(scope: DirectionalScope) {
                     {"exchange":"test","category":"linear","symbol":"READY"},
                     {"exchange":"test","category":"linear","symbol":"LATE"}]});
             if ready_only {spec["instruments"].as_array_mut().unwrap().truncate(1);}
-            if !geometry {
+            if !geometry || mixed {
                 spec["instruments"].as_array_mut().unwrap().push(json!({"exchange":"test","category":"linear","symbol":"ABSENT"}));
             }
             let mut winner=directional_winner();
@@ -1630,7 +1638,7 @@ async fn directional_scope(scope: DirectionalScope) {
             }
             return;
         }
-        if geometry {
+        if geometry && !mixed {
             // Both mirrored events must still be eligible for the outbox rollback test.
             setups_db::settings_set(&pool,"notifications",&json!({"maxAgeSeconds":3600})).await.unwrap();
             let item=setups_mdclient::CatalogInstrument {id:42,exchange:"test".into(),category:"linear".into(),symbol:"READY".into(),status:"active".into()};
@@ -1807,7 +1815,7 @@ async fn directional_scope(scope: DirectionalScope) {
             assert_eq!(sqlx::query_scalar::<_,i64>("select count(*) from triangle_active_checkpoints where slot_id=$1 and instrument_id=43")
                 .bind(p.slot_id).fetch_one(&pool).await.unwrap(),0);
         }
-        let first_target=base+180;
+        let first_target=if mixed {latest} else {base+180};
         for expected in 1..=2 {
             runtime.tick_at(&pool,&market,&stopped,first_target).await.unwrap();
             assert_eq!(sqlx::query_scalar::<_,i64>("select count(*) from triangle_active_checkpoints where instrument_id=42 and cursor_at=$1")
@@ -1817,9 +1825,20 @@ async fn directional_scope(scope: DirectionalScope) {
             let waiting=p.live_readiness.into_iter().find(|r|r.instrument_key=="test/linear/LATE").unwrap();
             assert_eq!((waiting.status.as_str(),waiting.reason.as_deref()),("waiting",Some("not_listed")));
         }
-        assert_eq!(sqlx::query_scalar::<_,i64>("select count(*) from live_setups").fetch_one(&pool).await.unwrap(),0);
+        let publications=async || sqlx::query_as::<_,(Vec<i64>,i64,i64)>("select array(select id::bigint from live_setups order by id),
+            (select count(*) from adaptive_notification_outbox),(select count(*) from telegram_delivery_outbox)")
+            .fetch_one(&pool).await.unwrap();
+        let before=publications().await;
+        if mixed {
+            assert_eq!(before.0.len(),2);
+            for p in &active {
+                assert_eq!(p.spec["algorithmVersion"],"2");
+                assert_eq!(sqlx::query_scalar::<_,i64>("select count(*) from live_setups where adaptive_generation_id=$1")
+                    .bind(p.generation_id).fetch_one(&pool).await.unwrap(),1);
+            }
+        } else {assert_eq!(before,(vec![],0,0));}
         late.send(true).unwrap();
-        let final_target=base+360;
+        let final_target=if mixed {through} else {base+360};
         for _ in 0..48 {
             runtime.tick_at(&pool,&market,&stopped,final_target).await.unwrap();
             let current=profiles().await;
@@ -1852,9 +1871,7 @@ async fn directional_scope(scope: DirectionalScope) {
                 where slot_id=$1 and instrument_id=43").bind(p.slot_id).fetch_one(&pool).await.unwrap();
             assert_eq!(snapshot,"ft:43:partial43:1");
         }
-        assert_eq!(sqlx::query_as::<_,(i64,i64,i64)>("select (select count(*) from live_setups),
-            (select count(*) from adaptive_notification_outbox),(select count(*) from telegram_delivery_outbox)")
-            .fetch_one(&pool).await.unwrap(),(0,0,0));
+        assert_eq!(publications().await,before);
     }).catch_unwind().await;
     if runtime.shutdown_warmup(&pool).await.is_err() {let _=runtime.discard_warmup("partial_scope_cleanup").await;}
     server.abort();let _=server.await;
