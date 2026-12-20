@@ -9,7 +9,9 @@ import * as candleStorage from "../../src/storage/candles.js";
 import { collectOnce, setCollectionTarget, setCollectionTargets } from "../../src/ingest/continuous.js";
 import { BybitClient, type KlineBar } from "../../src/ingest/bybit.js";
 import { AdaptiveGate, DEFAULT_GATE_LIMITS } from "../../src/ingest/gate.js";
-import { FakeClock } from "../../src/ingest/clock.js";
+import { FakeClock, RealClock } from "../../src/ingest/clock.js";
+import { once } from "node:events";
+import { WebSocketServer } from "ws";
 import { FreshCollector, DEFAULT_FRESH_OPTIONS } from "../../src/ingest/fresh.js";
 import { runBackfillJobOnce } from "../../src/ingest/backfill.js";
 import type { Transport } from "../../src/ingest/transport.js";
@@ -62,6 +64,39 @@ describe.skipIf(!TEST_DATABASE_URL)("independent fresh collector", () => {
     return collector;
   }
   const empty: Transport = { fetch: () => Promise.resolve({ status: 200, headers: new Map(), bodyText: JSON.stringify({ retCode: 0, result: { list: [] } }) }) };
+
+  it("correlates one confirmed WebSocket minute with its PostgreSQL acknowledgement", async () => {
+    const id = await target();
+    const start = Math.floor(Date.now() / MINUTE) * MINUTE - MINUTE;
+    const server = new WebSocketServer({ host: "127.0.0.1", port: 0 });
+    await once(server, "listening");
+    try {
+      const address = server.address();
+      if (!address || typeof address === "string") throw new Error("missing socket address");
+      server.on("connection", socket => socket.once("message", () => {
+        socket.send(JSON.stringify({ op: "subscribe", req_id: "closed-1m", success: true }));
+        socket.send(JSON.stringify({ topic: "kline.1.FRESHUSDT", ts: Date.now(), data: [{ start, end: start + MINUTE - 1,
+          interval: "1", confirm: true, open: "1", high: "2", low: "1", close: "1.25", volume: "1", turnover: "1.25" }] }));
+      }));
+      const real = new RealClock();
+      client = new BybitClient(empty, new AdaptiveGate(DEFAULT_GATE_LIMITS, real), real);
+      const fresh = collector = new FreshCollector(db, client, real, { ...DEFAULT_FRESH_OPTIONS,
+        ws: { ...DEFAULT_FRESH_OPTIONS.ws, url: `ws://127.0.0.1:${address.port}` } }, () => undefined);
+      await fresh.pollOnce();
+      await vi.waitFor(() => expect(fresh.diagnostics().committed).toBe(1), { timeout: 3000 });
+      const stats = fresh.diagnostics();
+      expect(stats).toMatchObject({ received: 1, inserted: 1, retries: 0 });
+      const row = await db.selectFrom("candles").where("instrument_id", "=", id).where("open_time", "=", new Date(start))
+        .select("close").executeTakeFirstOrThrow();
+      expect(Number(row.close)).toBe(1.25);
+      expect(stats.lastAckAtMs! - stats.lastReceivedAtMs!).toBe(stats.maxReceivedToAckMs);
+      console.info("confirmed WS to PG ACK ms", stats.maxReceivedToAckMs);
+    } finally {
+      await collector?.stop(); collector = undefined;
+      for (const socket of server.clients) socket.terminate();
+      await new Promise<void>(resolve => server.close(() => resolve()));
+    }
+  });
 
   it("stores latest closed minutes while the historical job queue is saturated", async () => {
     const id = await target();
