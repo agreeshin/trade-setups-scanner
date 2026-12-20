@@ -1805,14 +1805,11 @@ async fn directional_scope(scope: DirectionalScope) {
                 .bind(p.slot_id).fetch_one(&pool).await.unwrap(),0);
         }
         let first_target=base+180;
-        for _ in 0..24 {
+        for expected in 1..=2 {
             runtime.tick_at(&pool,&market,&stopped,first_target).await.unwrap();
-            let cursors:Vec<i64>=sqlx::query_scalar("select cursor_at from triangle_active_checkpoints where instrument_id=42 order by slot_id")
-                .fetch_all(&pool).await.unwrap();
-            if cursors.len()==2 && cursors.iter().all(|&cursor|cursor==first_target) {break;}
+            assert_eq!(sqlx::query_scalar::<_,i64>("select count(*) from triangle_active_checkpoints where instrument_id=42 and cursor_at=$1")
+                .bind(first_target).fetch_one(&pool).await.unwrap(),expected,"one ready member per turn while LATE is absent");
         }
-        assert_eq!(sqlx::query_scalar::<_,i64>("select count(*) from triangle_active_checkpoints where instrument_id=42 and cursor_at=$1")
-            .bind(first_target).fetch_one(&pool).await.unwrap(),2,"ready members must progress while their sibling is absent");
         for p in profiles().await {
             let waiting=p.live_readiness.into_iter().find(|r|r.instrument_key=="test/linear/LATE").unwrap();
             assert_eq!((waiting.status.as_str(),waiting.reason.as_deref()),("waiting",Some("not_listed")));

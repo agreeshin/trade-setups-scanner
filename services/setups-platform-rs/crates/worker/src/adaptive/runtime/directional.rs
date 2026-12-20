@@ -145,15 +145,26 @@ impl AdaptiveLiveRuntime {
         if ready+waiting==0 {return;}
         let joining=ready==0 || (waiting>0 && self.directional_waiting_turn);
         self.directional_waiting_turn=!joining;
-        let (cursor,count,status)=if joining {(&mut self.directional_waiting_cursor,waiting,"waiting")}
-            else {(&mut self.directional_cursor,ready,"ready")};
-        let index=*cursor%count;
-        *cursor=(index+1)%count;
-        let Some((p,entry))=members().filter(|(_,r)|r.status==status).nth(index) else {return};
+        let select=|cursor:&mut usize,count:usize,status:&str| {
+            let index=*cursor%count;
+            *cursor=(index+1)%count;
+            let (p,entry)=members().filter(|(_,r)|r.status==status).nth(index)?;
+            let item=p.spec["instruments"].as_array().and_then(|keys|keys.iter().find(|k|scope_key(k).is_ok_and(|s|s==entry.instrument_key)))
+                .ok_or_else(||invalid("triangle readiness outside scope")).and_then(|key|listed(catalog,key));
+            Some((p,entry,item))
+        };
+        // A missing catalog entry consumes its waiting turn, not the ready work budget.
+        let candidate=if joining {select(&mut self.directional_waiting_cursor,waiting,"waiting")} else {None};
+        let (p,entry,item,joining)=match candidate {
+            None | Some((_,_,Ok(None))) if ready>0 => {
+                let Some((p,entry,item))=select(&mut self.directional_cursor,ready,"ready") else {return};
+                (p,entry,item,false)
+            }
+            Some((p,entry,item))=>(p,entry,item,true),
+            None=>return,
+        };
         let step=async {
-            let key=p.spec["instruments"].as_array().and_then(|keys|keys.iter().find(|k|scope_key(k).is_ok_and(|s|s==entry.instrument_key)))
-                .ok_or_else(||invalid("triangle readiness outside scope"))?;
-            let Some(item)=listed(catalog,key)? else {return Ok(())};
+            let Some(item)=item? else {return Ok(())};
             if joining {
                 if self.state.limits.max_profile_bytes.saturating_sub(self.state.retained_profile_bytes())<2*setups_indicators::MAX_CHECKPOINT_BYTES {
                     return Err(invalid("triangle join checkpoint budget"));
