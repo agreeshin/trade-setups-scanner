@@ -1,10 +1,10 @@
 use serde::{Deserialize, Serialize};
 use setups_domain::{
     MINUTE_SECONDS, RecommendationDirection,
-    triangles::{DirectionalTrianglesParams, SignalMode, TrianglesParams},
+    triangles::{DirectionalTrianglesParams, GeometryTrianglesParams, SignalMode, TrianglesParams},
 };
 use setups_indicators::{
-    Error, Fixed, Identity, Triangle, TriangleDirection, TriangleMinute, TriangleState,
+    Error, Fixed, GeometryStream, Identity, Triangle, TriangleDirection, TriangleMinute, TriangleState,
     TriangleStream,
 };
 
@@ -16,6 +16,8 @@ pub struct TriangleSetup {
     pub close_price: Fixed,
     pub direction: RecommendationDirection,
     pub signal_mode: SignalMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quality: Option<u8>,
     pub figure: Triangle,
 }
 
@@ -51,8 +53,56 @@ pub fn signal_at_close(
         close_price,
         direction,
         signal_mode: mode,
+        quality: None,
         figure: figure.clone(),
     })
+}
+
+pub struct GeometryDetector<const B: bool> {
+    stream: GeometryStream<B>,
+    mode: SignalMode,
+}
+
+impl<const B: bool> GeometryDetector<B> {
+    pub fn new(params: &GeometryTrianglesParams<B>, canonical_start: i64) -> Result<Self, Error> {
+        Ok(Self { stream: params.indicator.stream(canonical_start)?, mode: params.signal_mode })
+    }
+
+    fn context(mode: SignalMode) -> &'static str {
+        match mode {
+            SignalMode::Recognition => "triangles/v2/recognition",
+            SignalMode::Breakout => "triangles/v2/breakout",
+            SignalMode::Retest => "triangles/v2/retest",
+        }
+    }
+
+    pub fn next_open_at(&self) -> i64 {
+        self.stream.next_open_at()
+    }
+
+    pub fn encode_checkpoint(&self, source: &Identity) -> Result<Vec<u8>, Error> {
+        self.stream.encode_checkpoint_for(source, Self::context(self.mode))
+    }
+
+    pub fn from_checkpoint(
+        bytes: &[u8], source: &Identity, params: &GeometryTrianglesParams<B>, expected_next_open_at: i64,
+    ) -> Result<Self, Error> {
+        let stream = GeometryStream::from_checkpoint_for(
+            bytes, source, &params.indicator, expected_next_open_at, Self::context(params.signal_mode),
+        )?;
+        Ok(Self { stream, mode: params.signal_mode })
+    }
+
+    /// Push each closed minute in order, including gaps (`None`). Discard on error.
+    pub fn step(&mut self, open_at: i64, row: Option<TriangleMinute>) -> Result<Vec<TriangleSetup>, Error> {
+        let updates = self.stream.step(open_at, row)?;
+        let Some(row) = row else { return Ok(Vec::new()) };
+        Ok(updates.into_iter().filter_map(|(figure, quality)| {
+            let mut setup = signal_at_close(self.mode, open_at + MINUTE_SECONDS, row.close, &figure)?;
+            setup.quality = Some(quality);
+            Some(setup)
+        }).collect())
+    }
 }
 
 pub struct TriangleDetector {
@@ -197,6 +247,11 @@ mod tests {
                 let row = (i != 18).then(|| minute(i, false, false));
                 let out = resumed.step(at, row).unwrap();
                 assert_eq!(out, reference.step(at, row).unwrap());
+                for setup in &out {
+                    let legacy = serde_json::json!(setup);
+                    assert!(legacy.get("quality").is_none());
+                    assert_eq!(serde_json::from_value::<TriangleSetup>(legacy).unwrap(), *setup);
+                }
                 times.extend(out.iter().map(|s| s.close_time_unix));
             }
             assert_eq!(times, [expected]);
@@ -237,6 +292,58 @@ mod tests {
             low: f(l),
             close: f(c),
             volume: f(1),
+        }
+    }
+
+    #[test]
+    fn geometry_signals_match_chart_across_every_resume() {
+        fn config<const B: bool>(mode: SignalMode) -> GeometryTrianglesParams<B> {
+            serde_json::from_value(serde_json::json!({
+                "signalMode":mode,"timeframes":["1m"],"atrPeriod":2,"leftBars":1,"rightBars":1,
+                "minHeightAtr":1.0,"minWaveAtr":0.2,"breakoutAtr":0.0,"minCompressionPct":20.0,
+                "multiScale":true,"useWicks":true,"minAmplitudePct":60,"minWaveTransitions":2,"minQuality":0
+            })).unwrap()
+        }
+        fn check<const B: bool>(mode: SignalMode, expected: i64, neutral: bool) -> Option<u8> {
+            let id = Identity { venue:"test".into(), instrument:"abc".into(), source:"saved".into(),
+                snapshot:"same".into(), timeframe:setups_indicators::Timeframe::MINUTE, canonical_start:0 };
+            let p = config::<B>(mode);
+            let mut chart = p.indicator.stream(0).unwrap();
+            let mut run = GeometryDetector::new(&p, 0).unwrap();
+            let v1 = DirectionalTrianglesParams::<B> { signal_mode: mode, ..Default::default() };
+            let legacy = TriangleDetector::new_directional(v1.clone(), 0).unwrap().encode_checkpoint(&id).unwrap();
+            assert!(GeometryDetector::from_checkpoint(&legacy, &id, &p, 0).is_err());
+            let mut signals = Vec::new();
+            for i in 0..22 {
+                let at = i * 60;
+                let bytes = run.encode_checkpoint(&id).unwrap();
+                if i == 12 {
+                    let other = if mode == Recognition { Breakout } else { Recognition };
+                    assert!(GeometryDetector::from_checkpoint(&bytes, &id, &config::<B>(other), at).is_err());
+                    assert!(TriangleDetector::from_directional_checkpoint(&bytes, &id, &v1, at).is_err());
+                    if B { assert!(GeometryDetector::from_checkpoint(&bytes, &id, &config::<false>(mode), at).is_err()); }
+                }
+                run = GeometryDetector::from_checkpoint(&bytes, &id, &p, at).unwrap();
+                assert_eq!(run.next_open_at(), at);
+                let row = (i != 18).then(|| minute(i, !B, neutral));
+                let updates = chart.step(at, row).unwrap();
+                for setup in run.step(at, row).unwrap() {
+                    assert!(updates.contains(&(setup.figure.clone(), setup.quality.unwrap())));
+                    assert_eq!(setup.direction, if B { RecommendationDirection::Long } else { RecommendationDirection::Short });
+                    assert_eq!((setup.open_time_unix, setup.close_time_unix, setup.close_price), (at, expected, row.unwrap().close));
+                    let details = serde_json::json!(setup);
+                    assert_eq!(details["figure"]["availableAt"], if neutral { 840 } else { 720 });
+                    assert_eq!(details["quality"], setup.quality.unwrap());
+                    signals.push(setup);
+                }
+            }
+            assert_eq!(signals.len(), usize::from(!neutral || mode != Recognition));
+            signals.first().and_then(|s| s.quality)
+        }
+        for neutral in [false, true] {
+            for (mode, expected) in [(Recognition, 720), (Breakout, 840), (Retest, 960)] {
+                assert_eq!(check::<true>(mode, expected, neutral), check::<false>(mode, expected, neutral));
+            }
         }
     }
 
