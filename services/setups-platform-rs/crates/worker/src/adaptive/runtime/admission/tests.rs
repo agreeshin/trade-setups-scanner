@@ -1307,11 +1307,13 @@ async fn directional_scope(scope: DirectionalScope) {
     use sqlx::Connection;
     let (mut admin,name,pool)=claim_database().await;
     let mut runtime=AdaptiveLiveRuntime::new(AdaptiveRuntimeLimits::default());
-    let history_seconds=if geometry {34*60} else {1200};
+    let history_seconds=if mixed {100*60} else if geometry {34*60} else {1200};
     let base=(chrono::Utc::now().timestamp()-history_seconds).div_euclid(60)*60;
     let start=base-1004*60;
     let latest=base+if geometry {32*60} else {600};
     let through=if geometry {latest+60} else {latest};
+    let late_start=through+32*60;
+    let end=if mixed {late_start+32*60} else {through};
     let (late,late_catalog)=tokio::sync::watch::channel(false);
     let catalog_state=late_catalog.clone();
     let tail_state=late_catalog.clone();
@@ -1338,7 +1340,7 @@ async fn directional_scope(scope: DirectionalScope) {
                     assert_eq!(guard["fromUnix"],start);
                 }
                 json!({"instrumentId":id,"status":"known","earliestStoredOpenTimeUnix":start,
-                    "latestStoredOpenTimeUnix":through,"candles":[],
+                    "latestStoredOpenTimeUnix":end,"candles":[],
                     "missingRanges":[{"fromUnix":body["fromUnix"],"toUnix":body["toUnix"]}],
                     "readGuard":{"status":"valid","token":token}})
             }).collect();
@@ -1353,7 +1355,7 @@ async fn directional_scope(scope: DirectionalScope) {
             let from=q["fromUnix"];
             let count=q["limit"];
             assert!(id==42 || id==43 && connected);
-            assert!(from>=start && (1..=1000).contains(&count) && from+count*60<=through);
+            assert!(from>=start && (1..=1000).contains(&count) && from+count*60<=end);
             assert_eq!(q["toUnix"],from+count*60);
             if ws && from<latest && q["toUnix"]>base {
                 assert!(port!=0 && from>=base && q["toUnix"]<=latest);
@@ -1365,8 +1367,9 @@ async fn directional_scope(scope: DirectionalScope) {
                 let mut row=json!({"instrumentId":id,"source":"partial-scope",
                     "openTimeUnix":at,"open":"100","high":"100","low":"100","close":"100",
                     "volume":"1","quoteTurnover":"0"});
-                if geometry && at>=base && at<latest {
-                    let n=((at-base)/60) as usize;
+                let fresh=mixed && id==43 && (late_start..end).contains(&at);
+                if fresh || (geometry && at>=base && at<latest) {
+                    let n=((at-if fresh {late_start} else {base})/60) as usize;
                     let c=if n<16 {directional_rows::<true>()[n]} else {directional_rows::<false>()[n-16]};
                     row["open"]=json!(c.open.unwrap().to_string());
                     row["high"]=json!(c.high.to_string());
@@ -1872,6 +1875,21 @@ async fn directional_scope(scope: DirectionalScope) {
             assert_eq!(snapshot,"ft:43:partial43:1");
         }
         assert_eq!(publications().await,before);
+        if mixed {
+            for _ in 0..4 {runtime.tick_at(&pool,&market,&stopped,end).await.unwrap();}
+            let after=publications().await;
+            assert_eq!(after.0.len(),6);
+            assert!(before.0.iter().all(|id|after.0.contains(id)));
+            for p in &joined {
+                let closes:Vec<i64>=sqlx::query_scalar("select extract(epoch from close_time)::bigint from live_setups
+                    where adaptive_generation_id=$1 and symbol='LATE' order by close_time")
+                    .bind(p.generation_id).fetch_all(&pool).await.unwrap();
+                assert_eq!(closes.len(),2);
+                assert!(late_start<closes[0] && closes[0]<closes[1] && closes[1]<=end);
+            }
+            for _ in 0..4 {runtime.tick_at(&pool,&market,&stopped,end).await.unwrap();}
+            assert_eq!(publications().await,after);
+        }
     }).catch_unwind().await;
     if runtime.shutdown_warmup(&pool).await.is_err() {let _=runtime.discard_warmup("partial_scope_cleanup").await;}
     server.abort();let _=server.await;
