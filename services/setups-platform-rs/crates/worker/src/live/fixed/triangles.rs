@@ -1,6 +1,6 @@
 //! One fixed detector per directional algorithm and immutable minute source.
-use setups_detector::triangles::{TriangleDetector, TriangleSetup};
-use setups_domain::{MINUTE_SECONDS, triangles::DirectionalTrianglesParams};
+use setups_detector::triangles::{GeometryDetector, TriangleDetector, TriangleSetup};
+use setups_domain::{MINUTE_SECONDS, triangles::{DirectionalTrianglesParams, VersionedTrianglesParams}};
 use setups_indicators::{Error, Identity, Timeframe, TriangleMinute};
 use sha2::{Digest, Sha256};
 use sqlx::{PgPool, Postgres, Transaction};
@@ -981,9 +981,23 @@ impl<const B: bool> ClaimedTriangles<B> {
     }
 }
 
+enum FixedDetector<const B: bool> {
+    V1(TriangleDetector),
+    V2(GeometryDetector<B>),
+}
+
+impl<const B: bool> FixedDetector<B> {
+    fn encode_checkpoint(&self, source: &Identity) -> Result<Vec<u8>, Error> {
+        match self {
+            Self::V1(d) => d.encode_checkpoint(source),
+            Self::V2(d) => d.encode_checkpoint(source),
+        }
+    }
+}
+
 pub(crate) struct FixedTriangles<const B: bool> {
     source: Identity,
-    detector: TriangleDetector,
+    detector: FixedDetector<B>,
     emit_from: i64,
 }
 
@@ -998,6 +1012,12 @@ impl<const B: bool> FixedTriangles<B> {
         params: DirectionalTrianglesParams<B>,
         emit_from: i64,
     ) -> Result<Self, Error> {
+        Self::new_versioned(source, VersionedTrianglesParams::V1(params), emit_from)
+    }
+
+    pub(crate) fn new_versioned(
+        source: &Identity, params: VersionedTrianglesParams<B>, emit_from: i64,
+    ) -> Result<Self, Error> {
         if source.timeframe != Timeframe::MINUTE
             || [&source.venue, &source.instrument, &source.source, &source.snapshot]
                 .iter().any(|name| name.is_empty() || name.len() > 128)
@@ -1007,7 +1027,10 @@ impl<const B: bool> FixedTriangles<B> {
         if emit_from < source.canonical_start || emit_from % MINUTE_SECONDS != 0 {
             return Err(Error::InvalidTimestamp);
         }
-        let detector = TriangleDetector::new_directional(params, source.canonical_start)?;
+        let detector = match params {
+            VersionedTrianglesParams::V1(p) => FixedDetector::V1(TriangleDetector::new_directional(p, source.canonical_start)?),
+            VersionedTrianglesParams::V2(p) => FixedDetector::V2(GeometryDetector::new(&p, source.canonical_start)?),
+        };
         Ok(Self { source: source.clone(), detector, emit_from })
     }
 
@@ -1031,6 +1054,13 @@ impl<const B: bool> FixedTriangles<B> {
         expected_emit_from: i64,
         saved: &[u8],
     ) -> Result<Self, Error> {
+        Self::restore_versioned(source, &VersionedTrianglesParams::V1(params.clone()), next_open, expected_emit_from, saved)
+    }
+
+    pub(crate) fn restore_versioned(
+        source: &Identity, params: &VersionedTrianglesParams<B>, next_open: i64,
+        expected_emit_from: i64, saved: &[u8],
+    ) -> Result<Self, Error> {
         if saved.len() > MAX_BYTES {
             return Err(Error::CheckpointTooLarge);
         }
@@ -1052,17 +1082,26 @@ impl<const B: bool> FixedTriangles<B> {
         if emit_from != expected_emit_from {
             return Err(Error::IncompatibleCheckpoint);
         }
-        let detector = TriangleDetector::from_directional_checkpoint(inner, source, params, next_open)?;
+        let detector = match params {
+            VersionedTrianglesParams::V1(p) => FixedDetector::V1(TriangleDetector::from_directional_checkpoint(inner, source, p, next_open)?),
+            VersionedTrianglesParams::V2(p) => FixedDetector::V2(GeometryDetector::from_checkpoint(inner, source, p, next_open)?),
+        };
         Ok(Self { source: source.clone(), detector, emit_from })
     }
 
     pub(crate) fn next_open_at(&self) -> i64 {
-        self.detector.next_open_at()
+        match &self.detector {
+            FixedDetector::V1(d) => d.next_open_at(),
+            FixedDetector::V2(d) => d.next_open_at(),
+        }
     }
 
     /// Feed closed minutes including explicit gaps. Discard on detector error.
     pub(crate) fn step(&mut self, open: i64, row: Option<TriangleMinute>) -> Result<Vec<TriangleSetup>, Error> {
-        let setups = self.detector.step(open, row)?;
+        let setups = match &mut self.detector {
+            FixedDetector::V1(d) => d.step(open, row)?,
+            FixedDetector::V2(d) => d.step(open, row)?,
+        };
         Ok(if open < self.emit_from { Vec::new() } else { setups })
     }
 }
@@ -1094,6 +1133,55 @@ mod tests {
         let (high, low, close) = if bear { (200-low, 200-high, 200-close) } else { (high, low, close) };
         let f = |n: i128| Fixed::from_units(n * Fixed::SCALE).unwrap();
         Some(TriangleMinute { open: Some(f(close)), high: f(high), low: f(low), close: f(close), volume: f(1) })
+    }
+
+    #[test]
+    fn fixed_triangles_geometry_resume_preserves_first_admitted_open() {
+        fn check<const B: bool>() {
+            let source = Identity { venue: "fixture".into(), instrument: "ABC".into(), source: "closed".into(),
+                snapshot: "same".into(), timeframe: Timeframe::MINUTE, canonical_start: 0 };
+            let id = DirectionalTrianglesParams::<B>::IDENTITY.algorithm_id;
+            for (mode, index) in [("recognition",11), ("breakout",13), ("retest",15)] {
+                let mut value = serde_json::json!({"signalMode":mode,"timeframes":["1m"],"atrPeriod":2,
+                    "leftBars":1,"rightBars":1,"minHeightAtr":1,"minWaveAtr":0.2,"breakoutAtr":0,"minCompressionPct":20});
+                let old = VersionedTrianglesParams::<B>::decode(id,"1",value.clone()).unwrap();
+                value.as_object_mut().unwrap().extend(serde_json::json!({"multiScale":true,"useWicks":true,
+                    "minAmplitudePct":60,"minWaveTransitions":2,"minQuality":0}).as_object().unwrap().clone());
+                let params = VersionedTrianglesParams::<B>::decode(id,"2",value).unwrap();
+                let VersionedTrianglesParams::V2(p) = &params else { panic!("expected geometry") };
+                let mut direct = GeometryDetector::new(p,0).unwrap();
+                let floor = (20 + index) * 60;
+                let mut run = FixedTriangles::new_versioned(&source,params.clone(),floor).unwrap();
+                let legacy = FixedTriangles::new_versioned(&source,old.clone(),floor).unwrap().checkpoint().unwrap();
+                assert!(FixedTriangles::restore_versioned(&source,&params,0,floor,&legacy).is_err());
+                let mut emitted = Vec::new();
+                for i in 0..40 {
+                    let at = i * 60;
+                    if at == floor || at == floor + 60 || i == 9 {
+                        let bytes = run.checkpoint().unwrap();
+                        assert!(FixedTriangles::restore_versioned(&source,&old,at,floor,&bytes).is_err());
+                        assert!(FixedTriangles::restore_versioned(&source,&params,at,floor+60,&bytes).is_err());
+                        run = FixedTriangles::restore_versioned(&source,&params,at,floor,&bytes).unwrap();
+                        assert_eq!(run.next_open_at(),at);
+                    }
+                    let row = minute(i%20,!B);
+                    let expected = direct.step(at,row).unwrap();
+                    let out = run.step(at,row).unwrap();
+                    if at < floor {
+                        if i == index { assert_eq!(expected.len(),1); }
+                        assert!(out.is_empty());
+                    } else {
+                        assert_eq!(out,expected);
+                        emitted.extend(out);
+                    }
+                }
+                assert_eq!(emitted.len(),1);
+                assert_eq!(emitted[0].open_time_unix,floor);
+                assert!(emitted[0].quality.is_some());
+            }
+        }
+        check::<true>();
+        check::<false>();
     }
 
     #[test]
