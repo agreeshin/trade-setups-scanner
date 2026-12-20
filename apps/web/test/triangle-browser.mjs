@@ -76,7 +76,7 @@ try {
       || sides.some(({ id }) => path === `/v1/optimization-drafts/${id}`));
     const replayRead = mode === "replay" && method === "GET" && /^\/v1\/(replay-runs|replay-batches)(\/\d+)?$/.test(path);
     const settings = method === "PUT" && active && !url.search && (
-      (mode === "replay" && path === `/v1/algorithms/${active.id}`)
+      (mode === "replay" && (active.geometry ? path === "/v1/settings/ui" && request.postDataJSON().value.replay.algorithmId === active.id : path === `/v1/algorithms/${active.id}`))
       || (mode === "manual" && path === `/v1/adaptive-live/${active.id}/permission`));
     if (replay || replayRead || create || update || continuous || control || read || settings) {
       const response = await route.fetch({ url: api + path + url.search, headers: { ...request.headers(), "x-api-key": "fixture" }, maxRedirects: 0 });
@@ -94,6 +94,7 @@ try {
   assert.ok(!algorithms.some(({ id }) => id === "triangles"));
   if (mode === "replay") {
     for (const side of sides) {
+      if (side.geometry) continue;
       active = side;
       await saveFixed(page, origin, algorithms.find(({ id }) => id === side.id), side);
     }
@@ -101,7 +102,7 @@ try {
   }
   for (const side of sides) {
     active = side;
-    if (mode === "replay") await runReplay(page, origin, side);
+    if (mode === "replay") await runReplay(page, origin, side, algorithms.find(item => item.id === side.id).geometryDraft);
     else await runSide(page, origin, algorithms.find(({ id }) => id === side.id), side, posts, sides.find((item) => item !== side));
   }
   assert.deepEqual(posts, mode === "profiles" || configureGeometry ? [] : sides.map(({ id }) => id));
@@ -152,7 +153,7 @@ async function saveFixed(page, origin, algorithm, side) {
   await submit(params, false);
 }
 
-async function runReplay(page, origin, { id, direction, symbol, fromUnix, toUnix }) {
+async function runReplay(page, origin, { id, direction, symbol, fromUnix, toUnix, geometry }, draft) {
   const button = name => page.getByRole("button", { name, exact: true });
   await page.getByLabel("Алгоритм", { exact: true }).selectOption(id);
   await button("Убрать все").click();
@@ -163,6 +164,31 @@ async function runReplay(page, origin, { id, direction, symbol, fromUnix, toUnix
     // Date changes reset the time to local midnight in the replay form.
     await input.fill(date.slice(0, 10) + "T00:00");
     await input.fill(date);
+  }
+  if (geometry) {
+    const version = page.getByLabel("Версия треугольников");
+    await version.selectOption("2");
+    const expand = page.getByText("Параметры геометрии v2 для этого запуска");
+    await expand.click();
+    const { algorithmParameterDisplayLabel } = await web.ssrLoadModule("/src/lib/algorithm-parameters.ts");
+    for (const field of draft.fields) {
+      const value = geometry[field.key];
+      if (JSON.stringify(value) === JSON.stringify(draft.params[field.key])) continue;
+      const label = algorithmParameterDisplayLabel(field);
+      const input = page.getByLabel(label, { exact: true });
+      if (field.type === "timeframe_list") {
+        for (const tf of value) if (!draft.params[field.key].includes(tf)) await button(`${label}: добавить ${tf}`).click();
+        for (const tf of draft.params[field.key]) if (!value.includes(tf)) await button(`${label}: удалить ${tf}`).click();
+      } else if (["boolean", "enum"].includes(field.type)) await input.selectOption(String(value));
+      else await input.fill(String(value));
+    }
+    await button("Сохранить форму").click();
+    await expect(page.getByText("Форма сохранена в базе сигналов.")).toBeVisible();
+    await page.reload();
+    await expect(version).toHaveValue("2");
+    await expand.click();
+    const quality = draft.fields.find(field => field.key === "minQuality");
+    await expect(page.getByLabel(algorithmParameterDisplayLabel(quality), { exact: true })).toHaveValue(String(geometry.minQuality));
   }
   const post = async (path, label) => {
     const response = page.waitForResponse(r => r.url() === origin + path && r.request().method() === "POST");
@@ -176,6 +202,7 @@ async function runReplay(page, origin, { id, direction, symbol, fromUnix, toUnix
   assert.deepEqual(request.instruments.map(item => item.symbol), [symbol]);
   assert.deepEqual([request.fromUnix, request.toUnix], [fromUnix, toUnix]);
   const preview = await check.json();
+  if (geometry) assert.deepEqual([request.algorithmVersion, request.params, preview.request.params], ["2", geometry, geometry]);
   assert.equal(preview.canRun, true);
   const created = await post("/v1/replay-runs", "Запустить проверенный расчёт");
   assert.deepEqual(created.request().postDataJSON(), preview.request);
@@ -187,6 +214,7 @@ async function runReplay(page, origin, { id, direction, symbol, fromUnix, toUnix
   const loaded = page.waitForResponse(r => new RegExp(`^/v1/replay-(runs|batches)/${runId}$`).test(new URL(r.url()).pathname));
   await trigger.click();
   const { run, setups, total } = await (await loaded).json();
+  if (geometry) assert.deepEqual([run.algorithmVersion, run.params], ["2", geometry]);
   assert.deepEqual([run.id, run.algorithmId, run.fromUnix, run.toUnix], [runId, id, fromUnix, toUnix]);
   assert.ok(total > 0 && setups.length > 0 && setups.every(item => item.algorithmId === id && item.symbol === symbol));
   await expect(page.getByRole("dialog").getByLabel(`Исходный сетап ${direction.toUpperCase()}`)).toHaveCount(setups.length);

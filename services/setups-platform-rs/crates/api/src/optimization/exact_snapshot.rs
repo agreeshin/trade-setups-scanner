@@ -2166,11 +2166,7 @@ mod evaluation_tests {
         pool.close().await;
     }
 
-    #[tokio::test]
-    #[ignore = "requires fresh triangle_cache_test on private native-http-admission Unix socket"]
-    async fn triangle_directional_pg_cache_parity() {
-        use setups_worker::{RunOutcome, TriangleRoute, TriangleRun};
-        fn geometry<const B: bool>() -> (&'static str, serde_json::Value, serde_json::Value) {
+    fn geometry_expected<const B: bool>() -> (&'static str, serde_json::Value, serde_json::Value) {
             let snapshot = directional_replay_fixture().0;
             let id = GeometryTrianglesParams::<B>::IDENTITY.algorithm_id;
             let params: GeometryTrianglesParams<B> = serde_json::from_value(json!({
@@ -2186,9 +2182,14 @@ mod evaluation_tests {
                 "openTimeUnix":s.open_time_unix,"closeTimeUnix":s.close_time_unix,"closePrice":s.close_price.to_string(),
                 "details":{"direction":s.direction,"signalMode":s.signal_mode,"figure":s.figure,"quality":s.quality.unwrap()}}]))
         }
+
+    #[tokio::test]
+    #[ignore = "requires fresh triangle_cache_test on private native-http-admission Unix socket"]
+    async fn triangle_directional_pg_cache_parity() {
+        use setups_worker::{RunOutcome, TriangleRoute, TriangleRun};
         let pool = crate::optimization::native_http_admission_tests::isolated_pool("triangle_cache_test").await;
         let budget = crate::resources::ComputeBudget::new(0,0,32 << 20);
-        let sides = [directional_expected::<true>(),directional_expected::<false>(),geometry::<true>(),geometry::<false>()];
+        let sides = [directional_expected::<true>(),directional_expected::<false>(),geometry_expected::<true>(),geometry_expected::<false>()];
         let mut baseline = [None,None,None,None];
         let mut sources = [0;4];
         let running = async |index:usize| {
@@ -2971,21 +2972,36 @@ mod evaluation_tests {
     #[tokio::test]
     #[ignore = "requires fresh triangle_browser_test on native-http-admission Unix socket and Chromium"]
     async fn triangle_browser_pg_replay() {
+        browser_replay(false).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires fresh triangle_geometry_browser_test on native-http-admission Unix socket and Chromium"]
+    async fn triangle_geometry_browser_pg_replay() {
+        browser_replay(true).await;
+    }
+
+    async fn browser_replay(geometry: bool) {
         use crate::optimization::native_http_admission_tests::isolated_pool;
         use axum::{Json, Router, extract::{Path, Query}, routing::{get, post}};
         use futures::FutureExt;
         use serde_json::Value;
         use std::{collections::HashMap, sync::Arc, time::Duration};
 
-        let pool = isolated_pool("triangle_browser_test").await;
+        let pool = isolated_pool(if geometry { "triangle_geometry_browser_test" } else { "triangle_browser_test" }).await;
         assert!(!setups_db::continuous::profiles::permission(&pool,"admin","triangles_bullish").await.unwrap());
-        let sides = [("long", "ABC", directional_expected::<true>()),
-                     ("short", "DEF", directional_expected::<false>())];
+        let sides = if geometry { [("long", "ABC", geometry_expected::<true>()), ("short", "DEF", geometry_expected::<false>())] }
+            else { [("long", "ABC", directional_expected::<true>()), ("short", "DEF", directional_expected::<false>())] };
         let mut cases = Vec::new();
         for (direction, symbol, (id, params, _)) in &sides {
-            setups_db::settings_set(&pool, &format!("algorithm:{id}"), &json!({"params":params})).await.unwrap();
-            cases.push(json!({"id":id,"direction":direction,"symbol":symbol,"fromUnix":660,"toUnix":12960}));
+            if !geometry { setups_db::settings_set(&pool, &format!("algorithm:{id}"), &json!({"params":params})).await.unwrap(); }
+            cases.push(json!({"id":id,"direction":direction,"symbol":symbol,"fromUnix":660,"toUnix":12960,"geometry":geometry.then_some(params)}));
         }
+        let live_state = async || sqlx::query_scalar::<_,Value>("select jsonb_build_array(
+            (select jsonb_object_agg(key,value) from settings where key like 'algorithm:%' or key='live'),
+            (select jsonb_agg(to_jsonb(p) order by algorithm_id) from adaptive_live_permissions p),
+            (select count(*) from live_setups))").fetch_one(&pool).await.unwrap();
+        let before = live_state().await;
         let market = Router::new()
             .route("/v1/instruments", get(|| async {
                 let mut rows = catalog();
@@ -3044,12 +3060,13 @@ mod evaluation_tests {
                 Err(_) => { child.kill().await.unwrap(); panic!("triangle-browser.mjs replay timed out"); }
             };
             assert!(status.success(), "triangle-browser.mjs replay: {status}");
+            if geometry { assert_eq!(live_state().await,before); }
             assert_eq!(sqlx::query_scalar::<_,i64>("select count(*) from replay_runs").fetch_one(&pool).await.unwrap(), 2);
             for (_, symbol, (id, params, expected)) in sides {
-                let saved: Value = sqlx::query_scalar("select setups from replay_runs where algorithm_id=$1 and algorithm_version='1'
+                let saved: Value = sqlx::query_scalar("select setups from replay_runs where algorithm_id=$1 and algorithm_version=$4
                     and exchange_code='bybit' and category='linear' and symbol=$2 and params=$3 and origin='manual'
                     and from_ts=to_timestamp(660) and to_ts=to_timestamp(12960) and status='done' and not cache_hit")
-                    .bind(id).bind(symbol).bind(params).fetch_one(&pool).await.unwrap();
+                    .bind(id).bind(symbol).bind(params).bind(if geometry {"2"} else {"1"}).fetch_one(&pool).await.unwrap();
                 assert_eq!(saved, expected, "{id} {symbol}: persisted replay differs from detector");
             }
         }).catch_unwind().await;
