@@ -329,12 +329,21 @@ impl VerifiedHistory<'_> {
     pub(crate) async fn restore_active_triangle<const B: bool>(market: &MarketDataClient,
         instrument: &CatalogInstrument, active: &setups_db::continuous::live::ActiveTriangleCheckpoint)
         -> Result<TriangleDetector, WorkerError> {
-        Self::restore_with_token::<B>(market,instrument,active,false).await.map(|(detector,_)| detector)
+        match Self::restore_with_token::<B>(market,instrument,active,false,"1").await?.0 {
+            FixedDetector::V1(d) => Ok(d),
+            _ => Err(super::detector(Error::IncompatibleCheckpoint)),
+        }
+    }
+
+    pub(crate) async fn verify_pending_triangle<const B: bool>(market: &MarketDataClient,
+        instrument: &CatalogInstrument, saved: &setups_db::continuous::live::ActiveTriangleCheckpoint,
+        version: &str) -> Result<(), WorkerError> {
+        Self::restore_with_token::<B>(market,instrument,saved,false,version).await.map(|_| ())
     }
 
     async fn restore_with_token<const B: bool>(market: &MarketDataClient,
-        instrument: &CatalogInstrument, active: &setups_db::continuous::live::ActiveTriangleCheckpoint, muted: bool)
-        -> Result<(TriangleDetector,TailReadToken), WorkerError> {
+        instrument: &CatalogInstrument, active: &setups_db::continuous::live::ActiveTriangleCheckpoint, muted: bool, version: &str)
+        -> Result<(FixedDetector<B>,TailReadToken), WorkerError> {
         let source = &active.source;
         let floor = active.emit_from.checked_sub(MINUTE_SECONDS).ok_or_else(|| super::invalid("invalid triangle floor"))?;
         if active.algorithm_id != DirectionalTrianglesParams::<B>::IDENTITY.algorithm_id
@@ -349,10 +358,10 @@ impl VerifiedHistory<'_> {
         }
         let history = VerifiedHistory { source, instrument };
         let token = history.verify(market,history.token(source)?,active.cursor,active.cursor).await?;
-        let params: DirectionalTrianglesParams<B> = serde_json::from_value(active.winner.clone())
+        let params = VersionedTrianglesParams::<B>::decode(&active.algorithm_id,version,active.winner.clone())
             .map_err(|_| super::invalid("invalid active triangle winner"))?;
         let (body,_) = setups_db::continuous::live::triangle_parts(&active.body,active.gap_minutes,active.generation_id,source.canonical_start,active.cursor)?;
-        let detector = TriangleDetector::from_directional_checkpoint(body,source,&params,active.cursor).map_err(super::detector)?;
+        let detector = FixedDetector::restore(body,source,&params,active.cursor).map_err(super::detector)?;
         Ok((detector,token))
     }
 
@@ -360,7 +369,7 @@ impl VerifiedHistory<'_> {
     pub(crate) async fn prepare_active_page<const B: bool>(market: &MarketDataClient,
         instrument: &CatalogInstrument, old: &setups_db::continuous::live::ActiveTriangleCheckpoint,
         closed_through: i64) -> Result<(i64,Vec<u8>,Identity),WorkerError> {
-        Self::scan_active_page::<B>(market,instrument,old,closed_through,false,|_| {
+        Self::scan_active_page::<B>(market,instrument,old,closed_through,false,"1",|_| {
             Err(super::invalid("active triangle page requires atomic publication"))
         }).await
     }
@@ -378,7 +387,7 @@ impl VerifiedHistory<'_> {
         instrument: &CatalogInstrument, old: &setups_db::continuous::live::ActiveTriangleCheckpoint,
         closed_through: i64) -> Result<(i64,Vec<u8>,Identity,Vec<TriangleSetup>),WorkerError> {
         let mut signals = Vec::new();
-        let (next,bytes,source) = Self::scan_active_page::<B>(market,instrument,old,closed_through,false,|setup| {
+        let (next,bytes,source) = Self::scan_active_page::<B>(market,instrument,old,closed_through,false,"1",|setup| {
             if signals.len()>=setups_db::continuous::live::MAX_TRIANGLE_PAGE_RAWS {
                 return Err(super::invalid("invalid triangle page size"));
             }
@@ -409,6 +418,12 @@ impl VerifiedHistory<'_> {
     pub(crate) async fn catch_up_triangle<const B: bool>(market: &MarketDataClient,
         instrument: &CatalogInstrument, anchor: &setups_db::continuous::live::ActiveTriangleCheckpoint,
         frontier: i64) -> Result<(i64,Vec<u8>,Identity,Option<i64>),WorkerError> {
+        Self::warm_triangle::<B>(market,instrument,anchor,frontier,"1").await
+    }
+
+    pub(crate) async fn warm_triangle<const B: bool>(market: &MarketDataClient,
+        instrument: &CatalogInstrument, anchor: &setups_db::continuous::live::ActiveTriangleCheckpoint,
+        frontier: i64, version: &str) -> Result<(i64,Vec<u8>,Identity,Option<i64>),WorkerError> {
         let waiting = anchor.cursor<anchor.watermark || anchor.catch_up_through.is_some();
         if waiting && (frontier<anchor.watermark || frontier%MINUTE_SECONDS!=0
             || anchor.catch_up_through.is_some_and(|target| frontier<target)) {
@@ -421,7 +436,7 @@ impl VerifiedHistory<'_> {
         };
         let mut cluster = anchor.gap_minutes.map(|gap| setups_analytics::CausalCluster::new(gap*60,previous))
             .transpose().map_err(|e| super::invalid(e.to_string()))?;
-        let (at,body,source) = Self::scan_active_page::<B>(market,instrument,anchor,end,true,|setup| {
+        let (at,body,source) = Self::scan_active_page::<B>(market,instrument,anchor,end,true,version,|setup| {
             if let Some(state) = &mut cluster {
                 setups_db::continuous::live::observe_triangle_close(state,setup.close_time_unix)?;
             }
@@ -433,7 +448,7 @@ impl VerifiedHistory<'_> {
 
     async fn scan_active_page<const B: bool>(market: &MarketDataClient,
         instrument: &CatalogInstrument, old: &setups_db::continuous::live::ActiveTriangleCheckpoint,
-        closed_through: i64, muted: bool, mut on_setup: impl FnMut(TriangleSetup) -> Result<(),WorkerError>)
+        closed_through: i64, muted: bool, version: &str, mut on_setup: impl FnMut(TriangleSetup) -> Result<(),WorkerError>)
         -> Result<(i64,Vec<u8>,Identity),WorkerError> {
         let from = old.cursor;
         let end = closed_through - closed_through % MINUTE_SECONDS;
@@ -447,10 +462,10 @@ impl VerifiedHistory<'_> {
                 || old.source.instrument!=format!("{}:{}",instrument.category,instrument.symbol) {
                 return Err(super::invalid("invalid triangle cold source"));
             }
-            let params = serde_json::from_value(old.winner.clone())?;
-            (TriangleDetector::new_directional::<B>(params,from).map_err(super::detector)?,history.token(&old.source)?,None)
+            let params = VersionedTrianglesParams::<B>::decode(&old.algorithm_id,version,old.winner.clone())?;
+            (FixedDetector::new(params,from).map_err(super::detector)?,history.token(&old.source)?,None)
         } else {
-            let (detector,token) = Self::restore_with_token::<B>(market,instrument,old,muted).await?;
+            let (detector,token) = Self::restore_with_token::<B>(market,instrument,old,muted,version).await?;
             let (_,last) = setups_db::continuous::live::triangle_parts(&old.body,old.gap_minutes,old.generation_id,old.source.canonical_start,from)?;
             (detector,token,last)
         };
@@ -482,7 +497,7 @@ impl VerifiedHistory<'_> {
             let (at,row) = item.map_err(invalid)?;
             let row = row.ok_or_else(|| super::invalid("missing active triangle minute"))?;
             let updates = detector.step(at,Some(row.into())).map_err(super::detector)?;
-            if !updates.is_empty() { setups_db::continuous::live::validate_triangle_order(&old.winner,&updates)?; }
+            if !updates.is_empty() { setups_db::continuous::live::validate_versioned_triangle_order(&old.winner,&updates,version)?; }
             for setup in updates {
                 last = Some(setup.close_time_unix);
                 on_setup(setup)?;
@@ -992,6 +1007,34 @@ enum FixedDetector<const B: bool> {
 }
 
 impl<const B: bool> FixedDetector<B> {
+    fn next_open_at(&self) -> i64 {
+        match self {
+            Self::V1(d) => d.next_open_at(),
+            Self::V2(d) => d.next_open_at(),
+        }
+    }
+
+    fn new(params: VersionedTrianglesParams<B>, start: i64) -> Result<Self, Error> {
+        match params {
+            VersionedTrianglesParams::V1(p) => TriangleDetector::new_directional(p,start).map(Self::V1),
+            VersionedTrianglesParams::V2(p) => GeometryDetector::new(&p,start).map(Self::V2),
+        }
+    }
+
+    fn restore(bytes: &[u8], source: &Identity, params: &VersionedTrianglesParams<B>, next: i64) -> Result<Self, Error> {
+        match params {
+            VersionedTrianglesParams::V1(p) => TriangleDetector::from_directional_checkpoint(bytes,source,p,next).map(Self::V1),
+            VersionedTrianglesParams::V2(p) => GeometryDetector::from_checkpoint(bytes,source,p,next).map(Self::V2),
+        }
+    }
+
+    fn step(&mut self, open: i64, row: Option<TriangleMinute>) -> Result<Vec<TriangleSetup>, Error> {
+        match self {
+            Self::V1(d) => d.step(open,row),
+            Self::V2(d) => d.step(open,row),
+        }
+    }
+
     fn encode_checkpoint(&self, source: &Identity) -> Result<Vec<u8>, Error> {
         match self {
             Self::V1(d) => d.encode_checkpoint(source),
@@ -1040,10 +1083,7 @@ impl<const B: bool> FixedTriangles<B> {
         if emit_from < source.canonical_start || emit_from % MINUTE_SECONDS != 0 {
             return Err(Error::InvalidTimestamp);
         }
-        let detector = match params {
-            VersionedTrianglesParams::V1(p) => FixedDetector::V1(TriangleDetector::new_directional(p, source.canonical_start)?),
-            VersionedTrianglesParams::V2(p) => FixedDetector::V2(GeometryDetector::new(&p, source.canonical_start)?),
-        };
+        let detector = FixedDetector::new(params,source.canonical_start)?;
         Ok(Self { source: source.clone(), detector, emit_from })
     }
 
@@ -1096,26 +1136,17 @@ impl<const B: bool> FixedTriangles<B> {
         if emit_from != expected_emit_from {
             return Err(Error::IncompatibleCheckpoint);
         }
-        let detector = match params {
-            VersionedTrianglesParams::V1(p) => FixedDetector::V1(TriangleDetector::from_directional_checkpoint(inner, source, p, next_open)?),
-            VersionedTrianglesParams::V2(p) => FixedDetector::V2(GeometryDetector::from_checkpoint(inner, source, p, next_open)?),
-        };
+        let detector = FixedDetector::restore(inner,source,params,next_open)?;
         Ok(Self { source: source.clone(), detector, emit_from })
     }
 
     pub(crate) fn next_open_at(&self) -> i64 {
-        match &self.detector {
-            FixedDetector::V1(d) => d.next_open_at(),
-            FixedDetector::V2(d) => d.next_open_at(),
-        }
+        self.detector.next_open_at()
     }
 
     /// Feed closed minutes including explicit gaps. Discard on detector error.
     pub(crate) fn step(&mut self, open: i64, row: Option<TriangleMinute>) -> Result<Vec<TriangleSetup>, Error> {
-        let setups = match &mut self.detector {
-            FixedDetector::V1(d) => d.step(open, row)?,
-            FixedDetector::V2(d) => d.step(open, row)?,
-        };
+        let setups = self.detector.step(open,row)?;
         Ok(if open < self.emit_from { Vec::new() } else { setups })
     }
 }
@@ -1196,6 +1227,64 @@ mod tests {
         }
         check::<true>();
         check::<false>();
+    }
+
+    #[tokio::test]
+    async fn adaptive_triangle_warmup_matches_direct_after_resume() {
+        use axum::{Json,Router,extract::Query,routing::{get,post}};
+        use serde_json::{Value,json};
+        use setups_db::continuous::live::{ActiveTriangleCheckpoint,triangle_parts};
+        async fn check<const B: bool>() {
+            let app = Router::new().route("/v1/candles",get(|Query(q):Query<std::collections::HashMap<String,i64>>| async move {
+                let candles: Vec<_> = (q["fromUnix"]..q["toUnix"]).step_by(60).map(|at| {
+                    let c = minute(at/60,!B).unwrap();
+                    json!({"instrumentId":42,"source":"fixture","openTimeUnix":at,"open":c.open.unwrap().to_string(),
+                        "high":c.high.to_string(),"low":c.low.to_string(),"close":c.close.to_string(),"volume":"1","quoteTurnover":"0"})
+                }).collect();
+                Json(json!({"candles":candles,"nextCursorUnix":null}))
+            })).route("/v1/candles/tail-batch",post(|Json(body):Json<Value>| async move {
+                Json(json!({"checkedAt":"fixture","instruments":[{"instrumentId":42,"status":"known",
+                    "earliestStoredOpenTimeUnix":0,"latestStoredOpenTimeUnix":900,"candles":[],
+                    "missingRanges":[{"fromUnix":body["fromUnix"],"toUnix":body["toUnix"]}],
+                    "readGuard":{"status":"valid","token":{"epoch":"fixture","revision":"1"}}}]}))
+            }));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let market = MarketDataClient::new(format!("http://{}",listener.local_addr().unwrap()),"fixture");
+            let item = CatalogInstrument {id:42,exchange:"test".into(),category:"linear".into(),symbol:"ABC".into(),status:"active".into()};
+            let verify = async {
+                let id = DirectionalTrianglesParams::<B>::IDENTITY.algorithm_id;
+                let mut value = json!({"timeframes":["1m"],"atrPeriod":2,"leftBars":1,"rightBars":1,
+                    "minHeightAtr":1,"minWaveAtr":0.2,"breakoutAtr":0,"minCompressionPct":20});
+                let legacy = VersionedTrianglesParams::<B>::decode(id,"1",value.clone()).unwrap();
+                value.as_object_mut().unwrap().extend(json!({"multiScale":true,"useWicks":true,
+                    "minAmplitudePct":60,"minWaveTransitions":2,"minQuality":0}).as_object().unwrap().clone());
+                let geometry = VersionedTrianglesParams::<B>::decode(id,"2",value).unwrap();
+                for (params,other) in [(&legacy,&geometry),(&geometry,&legacy)] {
+                    let version = params.identity().version;
+                    let mut head = ActiveTriangleCheckpoint {source:Identity {venue:"test".into(),instrument:"linear:ABC".into(),
+                        source:"closed".into(),snapshot:"ft:42:fixture:1".into(),timeframe:Timeframe::MINUTE,canonical_start:0},
+                        cursor:0,body:vec![],catch_up_through:Some(600),gap_minutes:Some(5),generation_id:7,control_revision:1,
+                        watermark:600,algorithm_id:id.into(),instrument_id:42,emit_from:660,winner:json!(params)};
+                    let mut direct = FixedDetector::new(params.clone(),0).unwrap();
+                    for end in [600,960] {
+                        let (at,body,source,_) = VerifiedHistory::warm_triangle::<B>(&market,&item,&head,end,version).await.unwrap();
+                        assert_eq!(at,end);
+                        for open in (head.cursor..at).step_by(60) { direct.step(open,minute(open/60,!B)).unwrap(); }
+                        let (bytes,last) = triangle_parts(&body,Some(5),7,0,at).unwrap();
+                        assert_eq!(last,if end==600 { None } else { Some(720) });
+                        assert_eq!(bytes,direct.encode_checkpoint(&source).unwrap());
+                        head.cursor=at; head.body=body; head.source=source; head.catch_up_through=None;
+                        VerifiedHistory::verify_pending_triangle::<B>(&market,&item,&head,version).await.unwrap();
+                        head.winner=json!(other);
+                        assert!(VerifiedHistory::verify_pending_triangle::<B>(&market,&item,&head,other.identity().version).await.is_err());
+                        head.winner=json!(params);
+                    }
+                }
+            };
+            tokio::select! { _=verify=>(), result=axum::serve(listener,app)=>panic!("fixture stopped: {result:?}") }
+        }
+        check::<true>().await;
+        check::<false>().await;
     }
 
     #[test]

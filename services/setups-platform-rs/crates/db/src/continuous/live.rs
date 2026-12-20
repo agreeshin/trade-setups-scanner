@@ -616,11 +616,17 @@ fn directional_initialization_at(
     p: &ActiveAdaptiveSlot,
     anchor: i64,
 ) -> Result<Option<LiveInitialization>, DbError> {
-    use setups_domain::triangles::DirectionalTrianglesParams;
+    use setups_domain::triangles::{directional_identity,VersionedTrianglesParams};
     if anchor < 0 || anchor % 60 != 0 {
         return Err(DbError::Json("invalid directional live anchor".into()));
     }
-    if !directional_warmup_supported(p) {
+    let Some(version) = p.spec["algorithmVersion"].as_str() else { return Ok(None) };
+    let identity = match p.direction.as_str() {
+        "long" => directional_identity::<true>(&p.algorithm_id,version),
+        "short" => directional_identity::<false>(&p.algorithm_id,version),
+        _ => None,
+    };
+    if identity.is_none() || p.spec["direction"] != p.direction || p.spec["algorithmId"] != p.algorithm_id {
         return Ok(None);
     }
     let winner = &p.result["best"]["params"];
@@ -628,9 +634,9 @@ fn directional_initialization_at(
         return Ok(None);
     }
     if p.direction == "long" {
-        serde_json::from_value::<DirectionalTrianglesParams<true>>(winner.clone()).map_err(crate::json_error)?;
+        VersionedTrianglesParams::<true>::decode(&p.algorithm_id,version,winner.clone()).map_err(crate::json_error)?;
     } else {
-        serde_json::from_value::<DirectionalTrianglesParams<false>>(winner.clone()).map_err(crate::json_error)?;
+        VersionedTrianglesParams::<false>::decode(&p.algorithm_id,version,winner.clone()).map_err(crate::json_error)?;
     }
     let initialization = match p.live_initialization.clone() {
         Some(initialization) => initialization,
@@ -663,6 +669,7 @@ pub async fn claim_directional_warmup_at(
 ) -> Result<Option<WarmupLease>, DbError> {
     valid_worker(worker)?;
     let p = &pending.profile;
+    if !directional_warmup_supported(p) { return Ok(None); }
     let Some(initialization) = directional_initialization_at(p, anchor)? else {
         return Ok(None);
     };
@@ -1093,12 +1100,15 @@ fn valid_triangle_body(spec: &Value, winner: &Value, source: &setups_indicators:
     at: i64, bytes: &[u8], algorithm: &str) -> Result<bool, DbError> {
     fn matches<const B: bool>(spec: &Value, winner: &Value, source: &setups_indicators::Identity,
         at: i64, bytes: &[u8]) -> Result<bool, DbError> {
-        use setups_domain::triangles::DirectionalTrianglesParams;
-        let identity = DirectionalTrianglesParams::<B>::IDENTITY;
-        let params: DirectionalTrianglesParams<B> = serde_json::from_value(winner.clone()).map_err(crate::json_error)?;
-        Ok(spec["algorithmId"] == identity.algorithm_id && spec["algorithmVersion"] == identity.version
-            && spec["direction"] == if B { "long" } else { "short" }
-            && setups_detector::triangles::TriangleDetector::from_directional_checkpoint(bytes, source, &params, at).is_ok())
+        use setups_domain::triangles::{DirectionalTrianglesParams, VersionedTrianglesParams};
+        let id = DirectionalTrianglesParams::<B>::IDENTITY.algorithm_id;
+        if spec["algorithmId"] != id || spec["direction"] != (if B { "long" } else { "short" }) { return Ok(false); }
+        let Some(version) = spec["algorithmVersion"].as_str() else { return Ok(false) };
+        let Ok(params) = VersionedTrianglesParams::<B>::decode(id,version,winner.clone()) else { return Ok(false) };
+        Ok(match params {
+            VersionedTrianglesParams::V1(p) => setups_detector::triangles::TriangleDetector::from_directional_checkpoint(bytes,source,&p,at).is_ok(),
+            VersionedTrianglesParams::V2(p) => setups_detector::triangles::GeometryDetector::from_checkpoint(bytes,source,&p,at).is_ok(),
+        })
     }
     match algorithm {
         "triangles_bullish" => matches::<true>(spec,winner,source,at,bytes),
@@ -1762,7 +1772,16 @@ pub const MAX_TRIANGLE_PAGE_RAWS: usize = 64;
 
 /// A directional stream emits at most one figure per frame and close, in winner order.
 pub fn validate_triangle_order(winner: &Value, signals: &[setups_detector::triangles::TriangleSetup]) -> Result<(),DbError> {
+    validate_versioned_triangle_order(winner,signals,"1")
+}
+
+pub fn validate_versioned_triangle_order(winner: &Value, signals: &[setups_detector::triangles::TriangleSetup], version: &str) -> Result<(),DbError> {
     let invalid = || DbError::Json("invalid triangle figure identity or detector order".into());
+    let prefixes = match version {
+        "1" => ["tri:v1","tri:confirmed:v1"],
+        "2" => ["tri:v2","tri:confirmed:v2"],
+        _ => return Err(invalid()),
+    };
     let frames = winner["timeframes"].as_array().ok_or_else(invalid)?;
     let mut previous = None;
     let mut ids = BTreeSet::new();
@@ -1770,8 +1789,8 @@ pub fn validate_triangle_order(winner: &Value, signals: &[setups_detector::trian
         let f = &signal.figure;
         let rank = frames.iter().position(|tf| tf==&f.timeframe).ok_or_else(invalid)?;
         let key = (signal.close_time_unix,rank);
-        if previous.is_some_and(|p| p>=key) || !ids.insert(&f.id)
-            || !["tri:v1","tri:confirmed:v1"].iter().any(|prefix|
+        if previous.is_some_and(|p| p>key || (p==key && version=="1")) || !ids.insert(&f.id)
+            || !prefixes.iter().any(|prefix|
                 f.id==format!("{prefix}:{}:{}:{}",f.timeframe,f.start_at,f.available_at)) {
             return Err(invalid());
         }
@@ -3622,6 +3641,37 @@ mod tests {
         ] {
             assert!(!excluded.contains(&identity.algorithm_id));
         }
+    }
+
+    #[test]
+    fn directional_geometry_winner_and_pending_snapshot_are_version_bound() {
+        use setups_domain::triangles::GeometryTrianglesParams;
+        fn check<const B: bool>() {
+            let params = GeometryTrianglesParams::<B>::default();
+            let id = GeometryTrianglesParams::<B>::IDENTITY.algorithm_id;
+            let direction = if B { "long" } else { "short" };
+            let mut p = ActiveAdaptiveSlot {
+                owner_id:"fixture".into(), algorithm_id:id.into(), slot_id:1, generation_id:2, study_id:3,
+                config_revision:1, min_setups_per_day:1., direction:direction.into(),
+                spec:json!({"algorithmId":id,"algorithmVersion":"2","direction":direction}),
+                result:json!({"best":{"params":params}}), params:json!(params), analytics:json!({}),
+                selected_cell:Value::Null, mean_expectancy:0., external_name:String::new(),
+                live_initialization:None, live_readiness:vec![],
+            };
+            assert!(!directional_warmup_supported(&p));
+            assert_eq!(directional_initialization_at(&p,60).unwrap().unwrap().emit_from_close_unix,120);
+            let source = setups_indicators::Identity {venue:"test".into(), instrument:"linear:ABC".into(),
+                source:"closed".into(),snapshot:"ft:42:fixture:1".into(),timeframe:setups_indicators::Timeframe::MINUTE,canonical_start:0};
+            let mut detector = setups_detector::triangles::GeometryDetector::new(&params,0).unwrap();
+            detector.step(0,None).unwrap();
+            let bytes = detector.encode_checkpoint(&source).unwrap();
+            assert!(valid_triangle_body(&p.spec,&p.params,&source,60,&bytes,id).unwrap());
+            p.spec["algorithmVersion"] = json!("1");
+            assert!(directional_initialization_at(&p,60).is_err());
+            assert!(!valid_triangle_body(&p.spec,&json!(setups_domain::triangles::DirectionalTrianglesParams::<B>::default()),&source,60,&bytes,id).unwrap());
+        }
+        check::<true>();
+        check::<false>();
     }
 
     #[test]

@@ -285,6 +285,12 @@ impl Progress {
         instrument:&CatalogInstrument,profile:&ActiveAdaptiveSlot,lease:&live::WarmupLease,
         permit:&supervision::Permit,stopped:&AtomicBool) -> Result<Page,WorkerError> {
         let anchor=lease.initialization.anchor_close_unix;
+        let version = profile.spec["algorithmVersion"].as_str().ok_or_else(||invalid("missing triangle version"))?;
+        if profile.algorithm_id != lease.algorithm_id || profile.spec["algorithmId"] != profile.algorithm_id
+            || profile.spec["direction"] != (if B { "long" } else { "short" })
+            || profile.result["best"]["params"] != profile.params {
+            return Err(invalid("inconsistent triangle warmup winner"));
+        }
         let mut head=match self.head.take() {
             Some(head)=>head,
             None=>{
@@ -293,7 +299,7 @@ impl Progress {
                         gap_minutes:live::triangle_gap(&profile.analytics)?,generation_id:lease.generation_id,
                         control_revision:lease.config_revision,watermark:anchor,algorithm_id:lease.algorithm_id.clone(),
                         instrument_id:instrument.id,emit_from:lease.initialization.emit_from_close_unix,winner:profile.params.clone()};
-                    VerifiedHistory::restore_active_triangle::<B>(client,instrument,&saved).await?;
+                    VerifiedHistory::verify_pending_triangle::<B>(client,instrument,&saved,version).await?;
                     permit.check()?;
                     return Ok(Page::Ready);
                 }
@@ -307,7 +313,7 @@ impl Progress {
         };
         permit.check()?;
         if stopped.load(Ordering::SeqCst) {return Ok(Page::More);}
-        let (at,body,source,_)=VerifiedHistory::catch_up_triangle::<B>(client,instrument,&head,anchor).await?;
+        let (at,body,source,_)=VerifiedHistory::warm_triangle::<B>(client,instrument,&head,anchor,version).await?;
         if at<=head.cursor || at>anchor || body.len()>setups_indicators::MAX_CHECKPOINT_BYTES {
             return Err(invalid("invalid directional warmup page"));
         }
