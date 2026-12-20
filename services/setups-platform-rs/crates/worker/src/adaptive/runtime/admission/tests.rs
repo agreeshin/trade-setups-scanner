@@ -1881,11 +1881,36 @@ async fn directional_scope(scope: DirectionalScope) {
             assert_eq!(after.0.len(),6);
             assert!(before.0.iter().all(|id|after.0.contains(id)));
             for p in &joined {
-                let closes:Vec<i64>=sqlx::query_scalar("select extract(epoch from close_time)::bigint from live_setups
+                let saved:Vec<(i64,Value)>=sqlx::query_as("select extract(epoch from close_time)::bigint,details->'figure' from live_setups
                     where adaptive_generation_id=$1 and symbol='LATE' order by close_time")
                     .bind(p.generation_id).fetch_all(&pool).await.unwrap();
-                assert_eq!(closes.len(),2);
-                assert!(late_start<closes[0] && closes[0]<closes[1] && closes[1]<=end);
+                fn replay<const B:bool>(params:Value,gap:i64,start:i64,base:i64,latest:i64,final_target:i64,late_start:i64,end:i64)->Vec<(i64,Value)> {
+                    let mut cluster=setups_analytics::CausalCluster::new(gap*60,None).unwrap();
+                    use setups_detector::triangles::GeometryDetector;
+                    let mut detector=GeometryDetector::<B>::new(&serde_json::from_value(params).unwrap(),start).unwrap();
+                    let mut events=Vec::new();
+                    let pattern:Vec<_>=directional_rows::<true>().into_iter().chain(directional_rows::<false>()).collect();
+                    let mut flat=pattern[1];
+                    flat.high=flat.close;
+                    flat.low=flat.close;
+                    for at in (start..end).step_by(60) {
+                        let row=if at<base {flat} else if at<latest {pattern[((at-base)/60) as usize]}
+                            else if at<late_start {flat} else {pattern[((at-late_start)/60) as usize]};
+                        for signal in detector.step(at,Some(row)).unwrap() {
+                            let first=cluster.observe_raw(signal.close_time_unix).unwrap();
+                            if signal.close_time_unix>final_target {
+                                eprintln!("late bullish={B} gap={gap} offset={} first={first} id={}",(signal.close_time_unix-late_start)/60,signal.figure.id);
+                                if first {events.push((signal.close_time_unix,json!(signal.figure)));}
+                            }
+                        }
+                    }
+                    events
+                }
+                let run=if p.direction=="long" {replay::<true>} else {replay::<false>};
+                assert_eq!(saved,run(p.params.clone(),live::triangle_gap(&p.analytics).unwrap().unwrap(),start,base,latest,final_target,late_start,end));
+                assert_eq!(saved.len(),2);
+                assert!(late_start<saved[0].0 && saved[0].0<saved[1].0);
+                assert_eq!(saved[1].0,late_start+27*60);
             }
             for _ in 0..4 {runtime.tick_at(&pool,&market,&stopped,end).await.unwrap();}
             assert_eq!(publications().await,after);
