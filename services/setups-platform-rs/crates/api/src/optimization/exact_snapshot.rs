@@ -2146,31 +2146,48 @@ mod evaluation_tests {
     #[ignore = "requires fresh triangle_cache_test on private native-http-admission Unix socket"]
     async fn triangle_directional_pg_cache_parity() {
         use setups_worker::{RunOutcome, TriangleRoute, TriangleRun};
+        fn geometry<const B: bool>() -> (&'static str, serde_json::Value, serde_json::Value) {
+            let snapshot = directional_replay_fixture().0;
+            let id = GeometryTrianglesParams::<B>::IDENTITY.algorithm_id;
+            let params: GeometryTrianglesParams<B> = serde_json::from_value(json!({
+                "signalMode":"recognition","timeframes":["1m"],"atrPeriod":2,"leftBars":1,"rightBars":1,
+                "minHeightAtr":1,"minWaveAtr":0.2,"breakoutAtr":0,"minCompressionPct":20,
+                "multiScale":true,"useWicks":true,"minAmplitudePct":60,"minWaveTransitions":2,"minQuality":1
+            })).unwrap();
+            let mut detector = setups_detector::triangles::GeometryDetector::new(&params,snapshot.canonical_start).unwrap();
+            let signals: Vec<_> = snapshot.minutes().flat_map(|(at,row)| detector.step(at,row.map(Into::into)).unwrap()).collect();
+            assert_eq!(signals.len(),1);
+            let s = &signals[0];
+            (id,json!(params),json!([{"algorithmId":id,"algorithmVersion":"2","params":params,
+                "openTimeUnix":s.open_time_unix,"closeTimeUnix":s.close_time_unix,"closePrice":s.close_price.to_string(),
+                "details":{"direction":s.direction,"signalMode":s.signal_mode,"figure":s.figure,"quality":s.quality.unwrap()}}]))
+        }
         let pool = crate::optimization::native_http_admission_tests::isolated_pool("triangle_cache_test").await;
         let budget = crate::resources::ComputeBudget::new(0,0,32 << 20);
-        let sides = [directional_expected::<true>(),directional_expected::<false>()];
-        let mut baseline = [None,None];
-        let mut sources = [0;2];
+        let sides = [directional_expected::<true>(),directional_expected::<false>(),geometry::<true>(),geometry::<false>()];
+        let mut baseline = [None,None,None,None];
+        let mut sources = [0;4];
         let running = async |index:usize| {
                 let (id,params,_) = &sides[index];
+                let version = if index < 2 { "1" } else { "2" };
                 // Bind only our own fixture row. No queue consumer, market service or cache hint.
                 let row: i32 = sqlx::query_scalar("insert into replay_runs
                     (exchange_code,category,symbol,from_ts,to_ts,algorithm_id,algorithm_version,params,status,cache_hit)
-                    values ('test','linear','ABC',to_timestamp(660),to_timestamp(12960),$1,'1',$2,'running',false) returning id")
-                    .bind(id).bind(params).fetch_one(&pool).await.unwrap();
+                    values ('test','linear','ABC',to_timestamp(660),to_timestamp(12960),$1,$3,$2,'running',false) returning id")
+                    .bind(id).bind(params).bind(version).fetch_one(&pool).await.unwrap();
                 setups_db::ReplayRun {
                     id: row.into(), batch_id: None, exchange_code: "test".into(), category: "linear".into(), symbol: "ABC".into(),
                     from_ts: chrono::DateTime::from_timestamp(660,0).unwrap(), to_ts: chrono::DateTime::from_timestamp(12960,0).unwrap(),
-                    algorithm_id: (*id).into(), algorithm_version: "1".into(), params: params.clone(), status: "running".into(), cache_hit: false,
+                    algorithm_id: (*id).into(), algorithm_version: version.into(), params: params.clone(), status: "running".into(), cache_hit: false,
                 }
         };
-        for order in [[0,1],[1,0]] {
+        for order in [[0,1,2,3],[3,2,1,0]] {
             // A concurrent miss must not overwrite a later publication when cancelled.
             let pending = running(order[0]).await;
             let TriangleRoute::Miss(claim) = TriangleRun::route_directional(&pool,&pending,"admin",&Default::default(),||false)
                 .await.unwrap() else { panic!("expected cold cache") };
             let mut claim = Some(claim);
-            for (index,hit) in [(order[0],false),(order[1],false),(0,true),(1,true),(0,true),(1,true)] {
+            for (index,hit) in order.map(|i|(i,false)).into_iter().chain((0..4).cycle().take(8).map(|i|(i,true))) {
                 if hit && let Some(claim) = claim.take() {
                     cancel_directional_miss(&pool,&budget,claim).await;
                 }
@@ -2203,7 +2220,7 @@ mod evaluation_tests {
                 assert_eq!(baseline[index].get_or_insert_with(||quality.clone()),&quality);
                 eprintln!("{id} run={row} hit={actual} source={source} open={}",setups[0]["openTimeUnix"]);
             }
-            assert_eq!(setups_db::runs::cache_clear_all(&pool).await.unwrap(),2);
+            assert_eq!(setups_db::runs::cache_clear_all(&pool).await.unwrap(),4);
         }
         pool.close().await;
     }
@@ -2214,16 +2231,16 @@ mod evaluation_tests {
         use tower::ServiceExt;
         use std::{sync::Arc,time::Duration};
         let published = async || sqlx::query_scalar::<_,serde_json::Value>("select jsonb_build_array(to_jsonb(c),to_jsonb(r))
-            from replay_cache c join replay_runs r on r.id=c.quality_source_run_id where r.status='done' order by c.algorithm_id")
+            from replay_cache c join replay_runs r on r.id=c.quality_source_run_id where r.status='done' order by c.algorithm_id,c.algorithm_version")
             .fetch_all(pool).await.unwrap();
         let before = published().await;
-        assert_eq!(before.len(),2);
+        assert_eq!(before.len(),4);
         let run = claim.binding();
         let id = run.id as i32;
         let side = if run.algorithm_id == DirectionalTrianglesParams::<true>::IDENTITY.algorithm_id {
             setups_analytics::TradeDirection::Long
         } else { setups_analytics::TradeDirection::Short };
-        let params = ExactSnapshot::directional_params((&run.algorithm_id,"1",side),&run.params).unwrap();
+        let params = ExactSnapshot::directional_params((&run.algorithm_id,&run.algorithm_version,side),&run.params).unwrap();
         let snapshot = directional_replay_fixture().0;
         let mut memory = budget.reserve_replay(12<<20).await.unwrap();
         memory.trim_replay(snapshot.retained_bytes() as u64,8<<20);
@@ -2255,7 +2272,7 @@ mod evaluation_tests {
         assert_eq!(quality["reasonCounts"]["missing_candle"],2);
         assert_eq!(quality["unassessedMinutes"],198);
         assert_eq!(published().await,before);
-        eprintln!("{side:?} cancelled={id} evaluated=5 missing=2 unassessed=198 unchanged_sources=2");
+        eprintln!("{side:?} cancelled={id} evaluated=5 missing=2 unassessed=198 unchanged_sources=4");
     }
 
     #[test]

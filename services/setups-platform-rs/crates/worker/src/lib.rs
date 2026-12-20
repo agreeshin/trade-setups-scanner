@@ -883,16 +883,17 @@ impl<'a> TriangleRun<'a> {
     }
 
     async fn directional_claim(pool: &PgPool, run: &'a ReplayRun, owner: &'a str) -> Result<Self, WorkerError> {
-        use setups_domain::triangles::DirectionalTrianglesParams;
+        use setups_domain::triangles::{DirectionalTrianglesParams, VersionedTrianglesParams};
         fn canonical<const B: bool>(run: &ReplayRun) -> bool {
-            serde_json::from_value::<DirectionalTrianglesParams<B>>(run.params.clone())
+            VersionedTrianglesParams::<B>::decode(&run.algorithm_id, &run.algorithm_version, run.params.clone())
                 .and_then(serde_json::to_value).is_ok_and(|value| value == run.params)
         }
-        let long = DirectionalTrianglesParams::<true>::IDENTITY;
-        let short = DirectionalTrianglesParams::<false>::IDENTITY;
-        let identity = if run.algorithm_id == long.algorithm_id && canonical::<true>(run) { long }
-            else if run.algorithm_id == short.algorithm_id && canonical::<false>(run) { short }
-            else { return Err(WorkerError::UnsupportedReplayAlgorithm); };
+        let valid = if run.algorithm_id == DirectionalTrianglesParams::<true>::IDENTITY.algorithm_id {
+            canonical::<true>(run)
+        } else {
+            canonical::<false>(run)
+        };
+        if !valid { return Err(WorkerError::UnsupportedReplayAlgorithm); }
         let (from, to) = (run.from_ts.timestamp(), run.to_ts.timestamp());
         if from < 0 || from >= to || from % 60 != 0 || to % 60 != 0 || (to-from)/60 > i32::MAX as i64
             || run.from_ts.timestamp_subsec_nanos() != 0 || run.to_ts.timestamp_subsec_nanos() != 0
@@ -900,7 +901,6 @@ impl<'a> TriangleRun<'a> {
         {
             return Err(WorkerError::Source("invalid directional replay range".into()));
         }
-        if run.algorithm_version != identity.version { return Err(WorkerError::UnsupportedReplayAlgorithm); }
         Ok(Self { run, owner, generation: current_generation(pool).await?, expected_hit: run.cache_hit })
     }
 
@@ -1054,7 +1054,7 @@ impl<'a> TriangleRun<'a> {
                 Err(error) => failure = Some(error),
             }
         }
-        if directional_id(&self.run.algorithm_id) && self.run.algorithm_version == "1" {
+        if directional_id(&self.run.algorithm_id) {
             for page in intervals.chunks(1024) {
                 insert_intervals_merged(&mut tx, self.run.id, page).await?;
             }
@@ -1082,6 +1082,8 @@ impl<'a> TriangleRun<'a> {
                 setup["algorithmId"] == run.algorithm_id && setup["algorithmVersion"] == run.algorithm_version
                     && setup["params"] == run.params && setup["details"]["direction"] == side
                     && setup["details"]["signalMode"] == run.params["signalMode"]
+                    && (run.algorithm_version != "2" || setup["details"]["quality"].as_u64()
+                        .is_some_and(|score| score <= 100 && run.params["minQuality"].as_u64().is_some_and(|min| score >= min)))
                     && setup["openTimeUnix"].as_i64().is_some_and(|at| (from..to).contains(&at)
                         && at % 60 == 0 && setup["closeTimeUnix"] == at + 60)
             })
