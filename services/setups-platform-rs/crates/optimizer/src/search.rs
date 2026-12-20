@@ -7,7 +7,7 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use setups_analytics::TradeDirection;
-use setups_domain::triangles::{DirectionalTrianglesParams, TRIANGLES_IDENTITY, TriangleSearchDomains, TrianglesParams};
+use setups_domain::triangles::{DirectionalTrianglesParams, GeometryTrianglesParams, TRIANGLES_IDENTITY, TriangleSearchDomains, TrianglesParams};
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -31,6 +31,7 @@ enum SearchParameters<'a> {
     Numeric(Option<&'a ManualParameterContract>),
     Triangles,
     Directional(TradeDirection),
+    Geometry(TradeDirection),
     #[cfg(feature = "replay-test-support")]
     Fixture,
 }
@@ -57,13 +58,30 @@ fn triangle_contract(side: Option<TradeDirection>) -> TriangleContract {
     }
 }
 
-fn triangle_axes(spec: &StudyRequest, side: Option<TradeDirection>) -> Result<(ParamMap, TriangleSearchDomains), StudyError> {
-    let (identity, decode) = triangle_contract(side);
+fn directional_parameters(spec: &StudyRequest) -> SearchParameters<'static> {
+    if spec.algorithm_version == GeometryTrianglesParams::<true>::IDENTITY.version {
+        SearchParameters::Geometry(spec.direction)
+    } else {
+        SearchParameters::Directional(spec.direction)
+    }
+}
+
+fn triangle_axes(spec: &StudyRequest, parameters: SearchParameters<'_>) -> Result<(ParamMap, TriangleSearchDomains), StudyError> {
+    let side = parameters.triangle_side();
+    let (identity, decode) = parameters.contract();
     if spec.algorithm_id != identity.algorithm_id || spec.algorithm_version != identity.version
         || side.is_some_and(|direction| direction != spec.direction) {
         return Err(invalid(format!("expected {}@{}", identity.algorithm_id, identity.version)));
     }
-    let domains = TriangleSearchDomains::new(spec.algorithm_search.clone()).map_err(invalid)?;
+    let axes = spec.algorithm_search.clone();
+    let domains = match parameters {
+        SearchParameters::Geometry(TradeDirection::Long) => GeometryTrianglesParams::<true>::search_domains(axes),
+        SearchParameters::Geometry(TradeDirection::Short) => GeometryTrianglesParams::<false>::search_domains(axes),
+        _ => TriangleSearchDomains::new(axes),
+    }.map_err(invalid)?;
+    if matches!(parameters, SearchParameters::Geometry(_)) {
+        return Ok((decode(&spec.algorithm_params)?, domains));
+    }
     match side {
         Some(TradeDirection::Long) => DirectionalTrianglesParams::<true>::validate_domains(&domains),
         Some(TradeDirection::Short) => DirectionalTrianglesParams::<false>::validate_domains(&domains),
@@ -81,12 +99,12 @@ fn validate_triangle_scope(spec: &StudyRequest, continuous: bool) -> Result<(), 
 
 pub(crate) fn validate_directional_search(spec: &StudyRequest) -> Result<(), StudyError> {
     validate_triangle_scope(spec, false)?;
-    triangle_axes(spec, Some(spec.direction)).map(drop)
+    triangle_axes(spec, directional_parameters(spec)).map(drop)
 }
 
 /// Prepare the directional search space only. No evaluator or checkpoint admission.
 pub fn prepare_directional_triangle_search(spec: &mut StudyRequest) -> Result<(), StudyError> {
-    let space = Search::with_rng(spec, true, SearchParameters::Directional(spec.direction))?;
+    let space = Search::with_rng(spec, true, directional_parameters(spec))?;
     spec.algorithm_params = space.baseline.params;
     spec.algorithm_search = space.dimensions.into_iter().filter(|d| d.algorithm)
         .map(|d| (d.key, d.values)).collect();
@@ -96,8 +114,7 @@ pub fn prepare_directional_triangle_search(spec: &mut StudyRequest) -> Result<()
 pub fn admit_manual_triangles(spec: &mut StudyRequest) -> Result<(), StudyError> {
     validate_triangle_scope(spec, false)?;
     // Expand baseline defaults but preserve the submitted lists in the receipt.
-    let side = (spec.algorithm_id != TRIANGLES_IDENTITY.algorithm_id).then_some(spec.direction);
-    spec.algorithm_params = triangle_axes(spec, side)?.0;
+    spec.algorithm_params = triangle_axes(spec, triangle_parameters(spec))?.0;
     Ok(())
 }
 
@@ -105,7 +122,7 @@ pub fn admit_manual_triangles(spec: &mut StudyRequest) -> Result<(), StudyError>
 pub fn normalize_continuous_triangles(spec: &mut StudyRequest, context: ContinuousContext) -> Result<(), StudyError> {
     continuous::validate_continuous_context(spec, context)?;
     validate_triangle_scope(spec, true)?;
-    spec.algorithm_params = triangle_axes(spec, Some(spec.direction))?.0;
+    spec.algorithm_params = triangle_axes(spec, directional_parameters(spec))?.0;
     Ok(())
 }
 
@@ -116,7 +133,16 @@ pub fn canonical_triangle_candidate_key(candidate: &StudyCandidate) -> Result<St
 
 impl SearchParameters<'_> {
     fn triangle_side(self) -> Option<TradeDirection> {
-        if let Self::Directional(side) = self { Some(side) } else { None }
+        if let Self::Directional(side) | Self::Geometry(side) = self { Some(side) } else { None }
+    }
+
+    fn contract(self) -> TriangleContract {
+        match self {
+            Self::Geometry(TradeDirection::Long) => (GeometryTrianglesParams::<true>::IDENTITY, triangle_params::<GeometryTrianglesParams<true>>),
+            Self::Geometry(TradeDirection::Short) => (GeometryTrianglesParams::<false>::IDENTITY, triangle_params::<GeometryTrianglesParams<false>>),
+            Self::Directional(_) | Self::Triangles => triangle_contract(self.triangle_side()),
+            _ => unreachable!("not a triangle search"),
+        }
     }
 
     fn normalize(self, value: &mut Value) -> Result<(), StudyError> {
@@ -125,7 +151,7 @@ impl SearchParameters<'_> {
                 if let Value::String(text) = value { *text = normalized_decimal(text)?; }
             }
             // Typed baseline and domains are normalized before dimension construction.
-            Self::Triangles | Self::Directional(_) => (),
+            Self::Triangles | Self::Directional(_) | Self::Geometry(_) => (),
             #[cfg(feature = "replay-test-support")]
             Self::Fixture => value.sort_all_objects(),
         }
@@ -141,8 +167,8 @@ impl SearchParameters<'_> {
         }
         match self {
             Self::Numeric(_) => canonical_candidate_key(candidate),
-            Self::Triangles | Self::Directional(_) => {
-                let (identity, decode) = triangle_contract(self.triangle_side());
+            Self::Triangles | Self::Directional(_) | Self::Geometry(_) => {
+                let (identity, decode) = self.contract();
                 crate::validation::validate_analytics(&candidate.analytics)?;
                 crate::evaluation::candidate_key_with_analytics(
                     (identity.algorithm_id, identity.version, decode(&candidate.params)?),
@@ -162,8 +188,8 @@ impl SearchParameters<'_> {
         match self {
             Self::Numeric(Some(module)) => module.validate_params(params),
             Self::Numeric(None) => parse_params(id, params).map(|_| ()),
-            Self::Triangles | Self::Directional(_) => {
-                let (identity, decode) = triangle_contract(self.triangle_side());
+            Self::Triangles | Self::Directional(_) | Self::Geometry(_) => {
+                let (identity, decode) = self.contract();
                 if id != identity.algorithm_id { return Err(invalid("unknown_algorithm")); }
                 decode(params).map(drop)
             }
@@ -243,10 +269,10 @@ impl Search {
 
     fn with_scope(spec: &StudyRequest, durable: bool, parameters: SearchParameters<'_>, continuous: bool) -> Result<Self, StudyError> {
         let normalized_domains;
-        let (params, algorithm_search) = if matches!(parameters, SearchParameters::Triangles | SearchParameters::Directional(_)) {
+        let (params, algorithm_search) = if matches!(parameters, SearchParameters::Triangles | SearchParameters::Directional(_) | SearchParameters::Geometry(_)) {
             let side = parameters.triangle_side();
             if side.is_some() { validate_triangle_scope(spec, continuous)?; }
-            let (params, domains) = triangle_axes(spec, side)?;
+            let (params, domains) = triangle_axes(spec, parameters)?;
             normalized_domains = domains.dimensions().map(|(key, values)| (key.to_owned(), values.to_vec())).collect();
             (params, &normalized_domains)
         } else {
@@ -1090,7 +1116,7 @@ fn run_engine(
         (None, SearchParameters::Triangles) if matches!(prepare_detector, Evaluator::Triangles(..))
             && spec.algorithm_id == TRIANGLES_IDENTITY.algorithm_id && spec.algorithm_version == TRIANGLES_IDENTITY.version
             && mode.manual_minutes.is_some() == mode.resume.is_some() => (),
-        (_, SearchParameters::Triangles | SearchParameters::Directional(_)) => return Err(invalid("triangle search execution unavailable")),
+        (_, SearchParameters::Triangles | SearchParameters::Directional(_) | SearchParameters::Geometry(_)) => return Err(invalid("triangle search execution unavailable")),
         (Some(context), SearchParameters::Numeric(_)) => validate_continuous_request(spec, context)?,
         (None, SearchParameters::Numeric(Some(module))) => { module.required_input_bounds(spec)?; }
         (None, SearchParameters::Numeric(None)) => validate_request(spec, &default_parameter_descriptors(&spec.algorithm_id)?)?,
@@ -1394,7 +1420,7 @@ fn run_engine(
                             .max_working_bytes
                             .saturating_sub(retained_matrices);
                         let raw = match match parameters {
-                            SearchParameters::Triangles | SearchParameters::Directional(_) => Err(invalid("triangle search execution unavailable")),
+                            SearchParameters::Triangles | SearchParameters::Directional(_) | SearchParameters::Geometry(_) => Err(invalid("triangle search execution unavailable")),
                             SearchParameters::Numeric(_) => crate::continuous::materialize_inner(
                                 spec, input, candidates[0], context, &continuous_limits,
                                 stats.as_ref().expect("validated stats"), &control, pair,
@@ -1722,8 +1748,8 @@ fn execution_limits(limits: &StudyLimits) -> [usize; 6] {
 fn request_hash(spec: &StudyRequest, parameters: SearchParameters<'_>) -> Result<String, StudyError> {
     use sha2::{Digest, Sha256};
     let bytes = match parameters {
-        SearchParameters::Directional(side) => {
-            let identity = triangle_contract(Some(side)).0;
+        SearchParameters::Directional(side) | SearchParameters::Geometry(side) => {
+            let identity = parameters.contract().0;
             if spec.direction != side || spec.algorithm_id != identity.algorithm_id || spec.algorithm_version != identity.version {
                 return Err(invalid("incompatible directional triangle checkpoint identity"));
             }
@@ -1882,6 +1908,8 @@ fn manual_kind(parameters: SearchParameters<'_>) -> &'static str {
         SearchParameters::Triangles => "manual/triangles@1/exact-v2/original-v1",
         SearchParameters::Directional(TradeDirection::Long) => "manual/triangles_bullish@1/exact-v2/original-v1",
         SearchParameters::Directional(TradeDirection::Short) => "manual/triangles_bearish@1/exact-v2/original-v1",
+        SearchParameters::Geometry(TradeDirection::Long) => "manual/triangles_bullish@2/exact-v2/original-v1",
+        SearchParameters::Geometry(TradeDirection::Short) => "manual/triangles_bearish@2/exact-v2/original-v1",
         _ => "manual",
     }
 }
@@ -1933,7 +1961,7 @@ fn decode_manual_checkpoint(bytes: &[u8], spec: &StudyRequest,
         return Err(checkpoint_error("incompatible manual envelope/version/trailing bytes"));
     }
     validate_checkpoint(&checkpoint.state, spec, identity, OPTIMIZER_VERSION, limits, parameters)?;
-    validate_manual_checkpoint(&checkpoint, spec, identity, limits, matches!(parameters, SearchParameters::Triangles | SearchParameters::Directional(_)))?;
+    validate_manual_checkpoint(&checkpoint, spec, identity, limits, matches!(parameters, SearchParameters::Triangles | SearchParameters::Directional(_) | SearchParameters::Geometry(_)))?;
     Ok(checkpoint)
 }
 
@@ -1970,7 +1998,7 @@ fn triangle_parameters(spec: &StudyRequest) -> SearchParameters<'static> {
     if spec.algorithm_id == TRIANGLES_IDENTITY.algorithm_id {
         SearchParameters::Triangles
     } else {
-        SearchParameters::Directional(spec.direction)
+        directional_parameters(spec)
     }
 }
 
@@ -2423,6 +2451,58 @@ mod tests {
         let keys = [SearchParameters::Directional(Long), SearchParameters::Directional(Short), SearchParameters::Triangles]
             .map(|p| p.key(&empty).unwrap());
         assert_eq!(HashSet::from(keys).len(),3);
+    }
+
+    #[test]
+    fn geometry_search_uses_versioned_axes_and_candidate_keys() {
+        use TradeDirection::{Long, Short};
+        let mut keys = BTreeSet::new();
+        for (direction, id, foreign) in [(Long, "triangles_bullish", "bearishAscending"),
+            (Short, "triangles_bearish", "bullishAscending")] {
+            let mut spec = toy_spec();
+            spec.direction = direction;
+            spec.algorithm_id = id.into();
+            spec.algorithm_version = "2".into();
+            spec.algorithm_params = serde_json::from_value(json!({"multiScale":true,"useWicks":true,
+                "minAmplitudePct":60,"minWaveTransitions":2,"minQuality":0,"touchAtr":0.125})).unwrap();
+            spec.algorithm_search = serde_json::from_value(json!({"multiScale":[true,false], "useWicks":[true,false],
+                "minAmplitudePct":[80,60],"minWaveTransitions":[4,2],"minQuality":[88,0]})).unwrap();
+            let mut manual = spec.clone();
+            admit_manual_triangles(&mut manual).unwrap();
+            prepare_directional_triangle_search(&mut spec).unwrap();
+            assert_eq!(manual.algorithm_params, spec.algorithm_params);
+            assert_eq!(spec.algorithm_search["minQuality"], [json!(0),json!(88)]);
+            let p = triangle_parameters(&spec);
+            let old = SearchParameters::Directional(direction);
+            assert_ne!(manual_kind(p), manual_kind(old));
+            assert!(request_hash(&spec, old).is_err());
+            assert!(request_hash(&spec, p).is_ok());
+            let mut search = Search::with_rng(&spec, true, p).unwrap();
+            let mut count = 0;
+            while let Some(proposal) = search.next_controlled(|| false, p).unwrap() {
+                let c = &proposal.candidate;
+                assert_eq!(c.params["touchAtr"], 0.125);
+                assert!(old.key(c).is_err());
+                let key = p.key(c).unwrap();
+                assert_eq!(key, crate::evaluation::candidate_key_with_analytics((id, "2", &c.params), &c.analytics).unwrap());
+                assert!(keys.insert(key));
+                search.observe(&proposal, None, count);
+                count += 1;
+            }
+            assert_eq!(count, 32);
+            for version in ["1", "3"] {
+                let mut bad = spec.clone();
+                bad.algorithm_version = version.into();
+                assert!(prepare_directional_triangle_search(&mut bad).is_err());
+            }
+            for (key, value) in [(foreign, json!(true)), ("minQuality", json!(101))] {
+                let mut bad = spec.clone();
+                bad.algorithm_search.insert(key.into(), vec![value]);
+                assert!(prepare_directional_triangle_search(&mut bad).is_err());
+            }
+            spec.direction = if direction == Long { Short } else { Long };
+            assert!(prepare_directional_triangle_search(&mut spec).is_err());
+        }
     }
 
     #[test]
