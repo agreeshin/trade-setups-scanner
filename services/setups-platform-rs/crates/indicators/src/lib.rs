@@ -9,7 +9,7 @@
 mod checkpoint;
 mod atr;
 mod triangles;
-pub use triangles::{GeometryPivots, GeometryTriangles, TriangleMinute, TriangleStream};
+pub use triangles::{GeometryPivots, GeometryTriangles, TriangleGeometry, TriangleMinute, TriangleStream};
 pub use atr::AtrWilder;
 pub use triangles::{DirectionalTriangles, Triangle, TriangleBar, TriangleEngine, TriangleParams, TriangleKind, TriangleDirection, TriangleState, TriangleTouch, TrianglePole, TriangleSide};
 mod divergence;

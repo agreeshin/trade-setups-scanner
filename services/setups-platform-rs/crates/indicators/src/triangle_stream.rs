@@ -2,7 +2,7 @@ use super::*;
 
 #[path = "triangle_pivots.rs"]
 mod pivots;
-pub use pivots::GeometryPivots;
+pub use pivots::{GeometryPivots, TriangleGeometry};
 
 fn directional_definition(version: u16, id: &str, context: &str) -> String {
     format!("directional-triangle-stream/v{version}/{id}/{context}")

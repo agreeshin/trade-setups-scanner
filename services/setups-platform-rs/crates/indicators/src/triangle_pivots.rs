@@ -1,5 +1,9 @@
 use super::*;
 
+#[path = "triangle_geometry.rs"]
+mod geometry;
+pub use geometry::TriangleGeometry;
+
 #[derive(Clone)]
 struct Scale {
     left: usize,
@@ -15,12 +19,12 @@ pub struct GeometryPivots {
     high_at: i64,
     low_at: i64,
     atr: AtrState,
+    close_atr: Option<Fixed>,
+    params: TriangleParams,
     bars: VecDeque<TriangleBar>,
     first: VecDeque<Option<TriangleSide>>,
     scales: Vec<Scale>,
-    max_bars: usize,
     history: usize,
-    min_wave_atr: f64,
 }
 
 impl GeometryPivots {
@@ -58,12 +62,12 @@ impl GeometryPivots {
             high_at: start,
             low_at: start,
             atr: AtrState::new(base.atr_period)?,
+            close_atr: None,
+            params: base.clone(),
             bars: VecDeque::new(),
             first: VecDeque::new(),
             scales,
-            max_bars: base.max_bars,
             history: window.max(base.max_bars + base.max_pole_bars),
-            min_wave_atr: base.min_wave_atr,
         })
     }
 
@@ -98,6 +102,7 @@ impl GeometryPivots {
         (b.open, b.end) = bucket(b.frame, self.next)?;
         let bar = b.bar.take();
         let atr = self.atr.update(bar.map(|v| (v.high, v.low, v.close)))?;
+        self.close_atr = atr;
         b.gap = bar.is_none();
         let Some(bar) = bar else {
             b.observed = 0;
@@ -121,8 +126,8 @@ impl GeometryPivots {
             std::cmp::Ordering::Equal => None,
         });
         let Some(atr) = atr else { return Ok(false) };
-        let wave = atr.units() as f64 * self.min_wave_atr;
-        let floor = self.bars[self.bars.len().saturating_sub(self.max_bars)].open_at;
+        let wave = atr.units() as f64 * self.params.min_wave_atr;
+        let floor = self.bars[self.bars.len().saturating_sub(self.params.max_bars)].open_at;
         let mut changed = false;
         for s in &mut self.scales {
             for path in &mut s.paths {
@@ -130,7 +135,7 @@ impl GeometryPivots {
                     path.pop_front();
                 }
             }
-            if self.bars.len() <= s.left + s.right || s.right >= self.max_bars {
+            if self.bars.len() <= s.left + s.right || s.right >= self.params.max_bars {
                 continue;
             }
             let i = self.bars.len() - 1 - s.right;
