@@ -1851,6 +1851,8 @@ pub(crate) async fn run(pool: PgPool, stopped: Arc<AtomicBool>, notify: Arc<toki
 #[cfg(test)]
 #[path = "telegram_tests.rs"]
 mod tests;
+#[cfg(test)]
+pub(crate) use tests::route_fixture;
 
 #[cfg(test)]
 pub(crate) mod resistance_delivery_tests;

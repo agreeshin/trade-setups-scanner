@@ -351,6 +351,7 @@ async fn fixed_controller_fixture(version: u16) {
         setups_db::settings_set(&pool,"algorithm:resistance_short",&json!({"enabled":true,"params":params})).await.unwrap();
         setups_db::settings_set(&pool,"notifications",&json!({"maxAgeSeconds":86400})).await.unwrap();
         let relay=setups_db::telegram::get_config(&pool).await.unwrap();setups_db::telegram::set_config(&pool,relay.revision,true,"https://relay.example").await.unwrap();
+        crate::telegram::route_fixture(&pool, "resistance_short").await;
         assert!(matches!(step_with_ack(&pool,&source,&instrument,first,None,lost_ack).await.unwrap(),Step::Admitted {..}));
         let admitted=record(&pool).await;assert!(admitted.stamp.head.is_none());
         assert_eq!(admitted.admission.bootstrap.emission_floor(),first);assert_eq!(admitted.admission.reconstruction_cutoff,first);

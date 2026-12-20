@@ -655,6 +655,7 @@ async fn fixed_sql_fixture(compact: bool) {
         setups_db::settings_set(&pool,"notifications",&json!({"maxAgeSeconds":3600})).await.unwrap();
         let relay=setups_db::telegram::get_config(&pool).await.unwrap();
         setups_db::telegram::set_config(&pool,relay.revision,true,"https://relay.example").await.unwrap();
+        crate::telegram::route_fixture(&pool, "resistance_short").await;
 
         let origin=chrono::Utc::now().timestamp().div_euclid(900)*900-75*60;
         let floor=origin+45*60;let cutoff=origin+60*60;let source=Source::new(origin);

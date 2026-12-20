@@ -1040,7 +1040,7 @@ async fn empty_challenge_authenticates_before_any_text_and_test_has_one_post_no_
     }
 }
 
-pub(super) async fn route_fixture(pool:&PgPool,algorithm:&str){
+pub(crate) async fn route_fixture(pool:&PgPool,algorithm:&str){
     db::routes::sync_channels(pool,"admin",&serde_json::json!([{"id":"fixture","name":"Fixture","telegramTitle":"Channel","maskedChatId":"***123","status":"ready","isDefault":true}])).await.unwrap();
     db::routes::set_route(pool,"admin",algorithm,&["fixture".into()],"immediate").await.unwrap();
 }
