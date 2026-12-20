@@ -18,8 +18,11 @@ import { ChartLiveHub } from "./ingest/chart-live.js";
 const config = loadConfig();
 const db = createDb(config.databaseUrl);
 // Aggregation shares the service/database, not the raw/API connection budget.
-// One serial page owner and one connection bound history CPU/I/O contention.
-const aggregationDb = createDb(config.databaseUrl, {max:1,statementTimeoutMs:config.aggregation.statementTimeoutMs,applicationName:"market-data-aggregation"});
+// The first worker owns history/repair plus fresh live; the remaining bounded
+// owners are fresh-live only. DB claims/fences prevent duplicate page work.
+const aggregationLiveWorkers = Math.max(1, config.aggregation.liveWorkers);
+const aggregationDb = createDb(config.databaseUrl, {max:aggregationLiveWorkers,statementTimeoutMs:config.aggregation.statementTimeoutMs,applicationName:"market-data-aggregation"});
+const aggregationHistoryOwner = configuredHistoryOwner(process.env.HISTORY_DISPATCH_DIR);
 
 const migrator = createMigrator(db);
 const migration = await migrator.migrateToLatest();
@@ -51,11 +54,20 @@ const app = await buildApp({
 const summaryBuilder = startCoverageSummaryBuilder(db, (error, instrumentId) => {
   app.log.error({ err: error, instrumentId }, "coverage summary page failed; retrying with backoff");
 });
-const aggregation = new AggregationWorker(aggregationDb,config.aggregation,undefined,(error)=>app.log.error({err:error},"market-data aggregation"),{
-  backfillLimits:config.backfillLimits,
-  canRunHistory:()=>ingestRuntime?.canRunHistory() ?? true,
-}, undefined, configuredHistoryOwner(process.env.HISTORY_DISPATCH_DIR));
-aggregation.start();
+const aggregationWorkers = Array.from({length:aggregationLiveWorkers},(_,index)=>new AggregationWorker(
+  aggregationDb,
+  config.aggregation,
+  undefined,
+  (error)=>app.log.error({err:error},"market-data aggregation"),
+  {
+    backfillLimits:config.backfillLimits,
+    canRunHistory:()=>ingestRuntime?.canRunHistory() ?? true,
+    liveOnly:index>0,
+  },
+  undefined,
+  aggregationHistoryOwner,
+));
+for(const worker of aggregationWorkers) worker.start();
 
 if (process.env.BYBIT_INGEST_ENABLED === "1") {
   ingestRuntime = await startIngestRuntime({ db, databaseUrl: config.databaseUrl, client: bybit,
@@ -71,7 +83,7 @@ if (process.env.BYBIT_INGEST_ENABLED === "1") {
 
 async function shutdown(): Promise<void> {
   await summaryBuilder.stop();
-  await aggregation.stop();
+  await Promise.all(aggregationWorkers.map((worker)=>worker.stop()));
   bybit.close();
   if (ingestRuntime) {
     await ingestRuntime.stop();

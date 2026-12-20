@@ -37,7 +37,7 @@ function AlgorithmHeading({ algorithm }: { algorithm: Algorithm }) {
 }
 
 type SavedAlgorithm = Partial<Pick<Algorithm, "enabled" | "externalName">> & { adaptiveEnabled?: boolean };
-type DirectionalLiveStatus = { state: string; running?: boolean; total?: number; ready?: number; waiting?: number; errors?: number; targetUnix?: number; lastScanAt?: string; warmupFrames?: { timeframe: string; requiredBars: number; startUnix: number }[] };
+type DirectionalLiveStatus = { state: string; running?: boolean; total?: number; ready?: number; waiting?: number; errors?: number; deferred?: number; targetUnix?: number; lastScanAt?: string; warmupFrames?: { timeframe: string; requiredBars: number; startUnix: number }[]; waitingFrames?: Record<string, number> };
 function AlgorithmForm({ algorithm, optimization, onSaved, onActivity, continuousRevision, cleanupRevision, selected, onCleanup, refreshStates }: { algorithm: Algorithm; optimization: OptimizationController; onSaved: (id: string, patch: SavedAlgorithm) => void; onActivity: (id: string, active: boolean) => void; continuousRevision: number; cleanupRevision: number; selected: boolean; onCleanup: () => void; refreshStates: () => void }) {
   const adaptive = supportsAdaptive(algorithm);
   const fixedOnly = !supportsContinuous(algorithm);
@@ -152,8 +152,9 @@ function AlgorithmForm({ algorithm, optimization, onSaved, onActivity, continuou
       : <label className="flex items-center gap-2 text-sm"><Checkbox checked={enabled} onCheckedChange={(checked) => { setEnabled(checked === true); setSaved(false); }} />Включён для live-сканирования</label>}
     {directionalStatus && <div className="grid gap-1 rounded-lg border border-input p-3 text-sm">
       <p className="font-medium">Статус bounded-прогрева</p>
-      <p>{directionalStatus.state === "warming" ? "Прогревается" : directionalStatus.state === "ready" ? "Готов" : directionalStatus.state === "error" ? "Ошибка" : "Ожидает включения"} · готовы {directionalStatus.ready ?? 0} из {directionalStatus.total ?? 0} · ожидают {directionalStatus.waiting ?? 0} · ошибок {directionalStatus.errors ?? 0}</p>
+      <p>{directionalStatus.state === "warming" ? "Прогревается" : directionalStatus.state === "ready" ? "Готов" : directionalStatus.state === "lagging" ? "Отстаёт" : directionalStatus.state === "error" ? "Ошибка" : "Ожидает включения"} · готовы {directionalStatus.ready ?? 0} из {directionalStatus.total ?? 0} · ожидают {directionalStatus.waiting ?? 0} · ошибок {directionalStatus.errors ?? 0}</p>
       {directionalStatus.warmupFrames?.length ? <p className="text-muted-foreground">Требуется: {directionalStatus.warmupFrames.map((frame) => `${frame.timeframe} — ${frame.requiredBars} свечей`).join("; ")}.</p> : null}
+      {directionalStatus.waitingFrames && Object.keys(directionalStatus.waitingFrames).length ? <p className="text-muted-foreground">Ожидают по ТФ: {Object.entries(directionalStatus.waitingFrames).map(([timeframe, count]) => `${timeframe} — ${count}`).join(", ")}.</p> : null}
       {directionalStatus.lastScanAt ? <p className="text-muted-foreground">Последний проход: {formatIsoDateTime(directionalStatus.lastScanAt)}</p> : null}
     </div>}
     {fieldGroups.filter((group) => algorithm.fields.some((field) => group.keys.includes(field.key))).map((group) => <fieldset key={group.title} className="grid gap-3 sm:grid-cols-2">

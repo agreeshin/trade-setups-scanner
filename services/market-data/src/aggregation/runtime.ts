@@ -99,7 +99,7 @@ export class AggregationWorker {
   constructor(private readonly db: Kysely<MarketDataDB>, private readonly limits: AggregationLimits=DEFAULT_AGGREGATION_LIMITS,
     private readonly now: ()=>number=()=>Math.floor(Date.now()/1000),
     private readonly onError:(error:unknown)=>void=(error)=>console.error("aggregation worker failed",error),
-    private readonly hooks: { afterRead?: (job: Job)=>Promise<void>; canRunHistory?:()=>boolean; backfillLimits?: BackfillAdmissionLimits } = {},
+    private readonly hooks: { afterRead?: (job: Job)=>Promise<void>; canRunHistory?:()=>boolean; backfillLimits?: BackfillAdmissionLimits; liveOnly?: boolean } = {},
     private readonly historyMemory = new HistoryPageMemory(),
     private readonly historyOwner?: Pick<HistoryOwner, "runPage">) {}
 
@@ -121,6 +121,17 @@ export class AggregationWorker {
     this.active=this.poll(maxPages).finally(()=>{this.active=undefined;});return this.active;
   }
   private async poll(maxPages:number):Promise<number> {
+    if(this.hooks.liveOnly) {
+      let n=0;
+      for(;n<maxPages&&!this.stopped;n++) {
+        const fresh=await this.claim(false,true);
+        if(!fresh)break;
+        await this.runPage(fresh);
+        n++;
+        await new Promise<void>((resolve)=>setImmediate(resolve));
+      }
+      return n;
+    }
     // A settings lock or a broken legacy projection must not prevent an
     // already-fresh raw-authoritative owner from committing its next page.
     let n=0;

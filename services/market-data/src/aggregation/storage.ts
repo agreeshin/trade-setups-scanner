@@ -7,11 +7,13 @@ export interface AggregationLimits {
   pageSize: number; maxPendingJobs: number; maxWorkMinutes: number;
   maxDatabaseBytes: number; rawReserveBytes: number; estimatedBytesPerMinute: number;
   statementTimeoutMs: number; leaseMs: number; tickMs: number; maxTargets: number;
+  liveWorkers: number;
 }
 export const DEFAULT_AGGREGATION_LIMITS: AggregationLimits = {
   pageSize: 1000, maxPendingJobs: 100, maxWorkMinutes: 5_270_400,
   maxDatabaseBytes: 100 * 1024 ** 3, rawReserveBytes: 5 * 1024 ** 3,
   estimatedBytesPerMinute: 512, statementTimeoutMs: 5000, leaseMs: 30_000, tickMs: 1000, maxTargets: 4096,
+  liveWorkers: 1,
 };
 export class AggregationError extends Error {
   constructor(public readonly code: string, message: string, public readonly statusCode = 400) { super(message); }

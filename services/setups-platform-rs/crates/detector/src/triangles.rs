@@ -314,6 +314,45 @@ mod tests {
     }
 
     #[test]
+    fn frame_detector_gap_in_one_timeframe_does_not_block_other_frames() {
+        let params: DirectionalTrianglesParams<true> = serde_json::from_value(
+            serde_json::json!({
+                "signalMode":"recognition","timeframes":["5m","1m"],"atrPeriod":2,"leftBars":1,"rightBars":1,
+                "minHeightAtr":1.0,"minWaveAtr":0.2,"breakoutAtr":0.0,"minCompressionPct":20.0,
+                "gapLeftMinutes":0,"gapRightMinutes":0,"touchAtr":0.01
+            }),
+        )
+        .unwrap();
+        let mut rows: Vec<_> = (0..70).map(|i| minute(match i {
+            10 | 20 | 30 | 40 | 50 => i / 5,
+            69 => 13,
+            _ => 1,
+        }, false, true)).collect();
+        rows[..5].fill(minute(0, false, false));
+        let mut detector = TriangleFrameDetector::new_directional(params).unwrap();
+        let mut setups = Vec::new();
+        for (i, row) in rows.into_iter().enumerate() {
+            let close = (i as i64 + 1) * 60;
+            if close % 300 == 0 {
+                setups.extend(detector.step("5m", close, None).unwrap());
+            }
+            if close % 60 == 0 {
+                let bar = TriangleBar {
+                    open_at: i as i64 * 60,
+                    open: row.open.unwrap(),
+                    high: row.high,
+                    low: row.low,
+                    close: row.close,
+                    volume: row.volume,
+                };
+                setups.extend(detector.step("1m", close, Some(bar)).unwrap());
+            }
+        }
+        assert_eq!(setups.len(), 1);
+        assert_eq!((setups[0].figure.timeframe.as_str(), setups[0].close_time_unix), ("1m", 52 * 60));
+    }
+
+    #[test]
     fn directional_same_close_across_timeframes() {
         fn run<const B: bool>(mode: SignalMode, frames: &[&str], rows: &[TriangleMinute]) -> Vec<TriangleSetup> {
             let params: DirectionalTrianglesParams<B> = serde_json::from_value(serde_json::json!({

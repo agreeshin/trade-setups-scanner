@@ -13,6 +13,7 @@ use setups_domain::triangles::DirectionalTrianglesParams;
 use setups_mdclient::{CatalogInstrument, MarketDataClient};
 use sha2::{Digest, Sha256};
 use sqlx::{PgPool, Postgres, Row, Transaction};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -36,6 +37,12 @@ struct FrameCheckpoint {
     emit_from_open: i64,
     last_target: i64,
     ready: bool,
+}
+
+#[derive(Debug, Clone)]
+struct ProcessOutcome {
+    ready: bool,
+    waiting_frames: Vec<String>,
 }
 
 fn config_hash<const B: bool>(
@@ -176,9 +183,7 @@ async fn publish_marker<const B: bool>(
     let key = format!("{}:{}", instrument.category, instrument.symbol);
     let mut marker = expected.clone();
     marker.ready = ready;
-    if ready {
-        marker.last_target = marker.last_target.max(target);
-    }
+    marker.last_target = marker.last_target.max(target);
     let bytes = encode_checkpoint(&marker)?;
     let mut tx = pool.begin().await?;
     if let Some(reason) = super::live_rejection(&mut tx, instrument).await? {
@@ -259,7 +264,7 @@ async fn process_item<const B: bool>(
     target: i64,
     reserve: &Reserve,
     stopped: &AtomicBool,
-) -> Result<(bool, Option<String>), WorkerError> {
+) -> Result<ProcessOutcome, WorkerError> {
     if stopped.load(Ordering::SeqCst) {
         return Err(invalid("fixed triangle frame live stopped"));
     }
@@ -272,58 +277,54 @@ async fn process_item<const B: bool>(
         target,
     )
     .await?;
-    let ready = snapshot
+    let waiting_frames: Vec<_> = snapshot
         .readiness
         .iter()
-        .all(|frame| frame.complete_bars >= frame.required_bars && frame.latest_complete);
-    let mut result = Ok((ready, None::<String>));
-    if ready {
-        let bytes = snapshot.retained_bytes as u64 + SCRATCH_BYTES;
-        let Some(memory): Option<Memory> = reserve(bytes) else {
-            return Ok((
-                false,
-                Some("fixed triangle frame memory budget exhausted".into()),
-            ));
-        };
-        let Some(_cpu) = memory() else {
-            return Ok((
-                false,
-                Some("fixed triangle frame CPU budget exhausted".into()),
-            ));
-        };
-        let raw =
-            replay_directional_triangle_frames(&snapshot, params, marker.emit_from_open, target)?;
-        let setups: Vec<_> = raw
-            .into_iter()
-            .filter(|setup| {
-                setup.close_time_unix > marker.last_target && setup.close_time_unix <= target
-            })
-            .collect();
-        let params_value =
-            serde_json::to_value(params).map_err(|error| WorkerError::Json(error.to_string()))?;
-        if !publish_marker::<B>(
-            pool,
-            instrument,
-            &marker,
-            generation,
-            &stored,
-            target,
-            ready,
-            &setups,
-            &params_value,
-            stopped,
-        )
-        .await?
-        {
-            result = Ok((
-                false,
-                Some("fixed triangle frame checkpoint CAS lost".into()),
-            ));
-        }
-    } else {
-        result = Ok((false, Some("waiting for saved complete aggregates".into())));
-    }
-    result
+        .filter(|frame| frame.complete_bars < frame.required_bars || !frame.latest_complete)
+        .map(|frame| frame.timeframe.clone())
+        .collect();
+    let ready = waiting_frames.is_empty();
+    let bytes = snapshot.retained_bytes as u64 + SCRATCH_BYTES;
+    let Some(memory): Option<Memory> = reserve(bytes) else {
+        return Ok(ProcessOutcome {
+            ready: false,
+            waiting_frames,
+        });
+    };
+    let Some(_cpu) = memory() else {
+        return Ok(ProcessOutcome {
+            ready: false,
+            waiting_frames,
+        });
+    };
+    // A missing bucket is an explicit gap for its own timeframe. Other frames
+    // remain causal and can publish a setup on the same closed boundary.
+    let raw = replay_directional_triangle_frames(&snapshot, params, marker.emit_from_open, target)?;
+    let setups: Vec<_> = raw
+        .into_iter()
+        .filter(|setup| {
+            setup.close_time_unix > marker.last_target && setup.close_time_unix <= target
+        })
+        .collect();
+    let params_value =
+        serde_json::to_value(params).map_err(|error| WorkerError::Json(error.to_string()))?;
+    let published = publish_marker::<B>(
+        pool,
+        instrument,
+        &marker,
+        generation,
+        &stored,
+        target,
+        ready,
+        &setups,
+        &params_value,
+        stopped,
+    )
+    .await?;
+    Ok(ProcessOutcome {
+        ready: ready && published,
+        waiting_frames,
+    })
 }
 
 async fn run_side<const B: bool>(
@@ -427,6 +428,8 @@ async fn run_side<const B: bool>(
                 };
                 let hash = config_hash::<B>(&params).unwrap_or_default();
                 let mut errors = 0usize;
+                let mut deferred = 0usize;
+                let mut waiting_frames: BTreeMap<String, usize> = BTreeMap::new();
                 for batch in work.chunks(WINDOW) {
                     if stopped.load(Ordering::SeqCst) {
                         break;
@@ -449,11 +452,18 @@ async fn run_side<const B: bool>(
                     let ids: Vec<_> = batch.iter().map(|instrument| instrument.id).collect();
                     for (id, result) in ids.iter().zip(join_all(futures).await) {
                         match result {
-                            Ok((true, _)) => {
+                            Ok(outcome) => {
+                                for timeframe in &outcome.waiting_frames {
+                                    *waiting_frames.entry(timeframe.clone()).or_default() += 1;
+                                }
+                                if !outcome.ready && outcome.waiting_frames.is_empty() {
+                                    deferred += 1;
+                                }
+                                if outcome.ready {
                                 not_ready.remove(id);
-                            }
-                            Ok((false, _)) => {
-                                not_ready.insert(*id);
+                                } else {
+                                    not_ready.insert(*id);
+                                }
                             }
                             Err(_) => {
                                 errors += 1;
@@ -466,6 +476,8 @@ async fn run_side<const B: bool>(
                 let ready = selected.len().saturating_sub(waiting);
                 let state = if errors > 0 {
                     "error"
+                } else if deferred > 0 {
+                    "lagging"
                 } else if waiting > 0 {
                     "warming"
                 } else {
@@ -477,6 +489,8 @@ async fn run_side<const B: bool>(
                     "total": selected.len(),
                     "ready": ready,
                     "waiting": waiting,
+                    "waitingFrames": waiting_frames,
+                    "deferred": deferred,
                     "errors": errors,
                     "targetUnix": target,
                     "lastScanAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
