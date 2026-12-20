@@ -416,7 +416,7 @@ async fn run_side<const B: bool>(
                 let selected_ids: std::collections::HashSet<_> =
                     selected.iter().map(|item| item.id).collect();
                 not_ready.retain(|id| selected_ids.contains(id));
-                let work: Vec<_> = if boundary {
+                let work: Vec<_> = if boundary || first_pass {
                     selected.clone()
                 } else {
                     selected
