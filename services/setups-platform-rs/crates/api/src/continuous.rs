@@ -981,6 +981,23 @@ pub(crate) mod tests {
                     let to = start.timestamp();
                     assert_eq!((spec.from_unix,spec.to_unix,context.observation_cutoff), (to-129600,to,to.div_euclid(60)*60));
                     assert_eq!(job.research_deadline, Some(start + chrono::Duration::seconds(120)));
+                    // A geometry edit belongs to the next generation, even across recovery.
+                    let mut geometry = result["config"].clone();
+                    geometry["study"]["algorithmVersion"] = json!("2");
+                    geometry["study"]["algorithmParams"] = setups_domain::parameter_metadata::algorithm_description(id,"2").unwrap().defaults();
+                    geometry["study"]["algorithmParams"]["minQuality"] = json!(65 + index);
+                    geometry["study"]["algorithmSearch"] = json!({"minQuality":[60,70],"useWicks":[true,false]});
+                    let pending = call(&app,"PUT",path,&geometry,200).await;
+                    assert_eq!(pending["config"],result["config"]);
+                    assert_eq!(pending["configRevision"],result["configRevision"]);
+                    assert_eq!(pending["activeStudyId"],job.study_id);
+                    assert_eq!(pending["pendingConfig"],geometry);
+                    for version in ["1","3"] {
+                        let mut invalid = geometry.clone();
+                        invalid["study"]["algorithmVersion"] = json!(version);
+                        assert_eq!(call(&app,"PUT",path,&invalid,400).await["error"],"invalid_config");
+                    }
+                    assert_eq!(call(&app,"GET",path,&Value::Null,200).await["pendingConfig"],geometry);
                     let retry = format!("{path}/recovery/retry");
                     let peer = &saved[1-index].0;
                     let prior = call(&app,"GET",peer,&Value::Null,200).await;
@@ -1020,6 +1037,10 @@ pub(crate) mod tests {
                         and (s.result->>'detectorPasses')::int>0)")
                         .bind(job.generation_id).bind(job.study_id).bind(job.slot_id).bind(id).bind(&job.spec)
                         .fetch_one(&pool).await.unwrap(), "{id}");
+                    let applied = call(&app,"GET",path,&Value::Null,200).await;
+                    assert_eq!(applied["config"],geometry);
+                    assert_eq!(applied["configRevision"],job.config_revision+1);
+                    assert!(applied["pendingConfig"].is_null());
                     let stopped = call(&app,"POST",&format!("{path}/stop"),&Value::Null,202).await;
                     assert_eq!(stopped["desiredRunning"],false);
                     scheduler::drain_stops(&pool,&lease).await.unwrap();
