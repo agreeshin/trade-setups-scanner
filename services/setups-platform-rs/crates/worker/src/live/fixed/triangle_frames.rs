@@ -336,6 +336,7 @@ async fn run_side<const B: bool>(
     let identity = DirectionalTrianglesParams::<B>::IDENTITY;
     let status_key = format!("live-directional-status:{}", identity.algorithm_id);
     let mut catalog: Option<(Instant, Vec<CatalogInstrument>)> = None;
+    let mut first_pass = true;
     let mut not_ready: std::collections::HashSet<i64> = std::collections::HashSet::new();
     loop {
         if stopped.load(Ordering::SeqCst) {
@@ -372,7 +373,7 @@ async fn run_side<const B: bool>(
                         .is_ok_and(|mut closes| closes.pop() == Some(target))
                 })
             });
-            if boundary || !not_ready.is_empty() {
+            if boundary || first_pass || !not_ready.is_empty() {
                 if catalog
                     .as_ref()
                     .is_none_or(|(at, _)| at.elapsed() >= CATALOG_TTL)
@@ -483,6 +484,7 @@ async fn run_side<const B: bool>(
                         "timeframe": frame.timeframe, "requiredBars": frame.bars, "startUnix": frame.start_unix
                     })).collect::<Vec<_>>()).unwrap_or_default(),
                 })).await;
+                first_pass = false;
             }
         }
         let wake = notify.notified();
