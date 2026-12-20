@@ -1420,11 +1420,15 @@ async fn directional_scope(scope: DirectionalScope) {
             if shared || matches!(scope, DirectionalScope::Latency) {
                 use setups_api::controls::{ControlsState,controls_router};
                 let key="local-latency-fixture";
+                let auth=std::sync::Arc::new(setups_api::SessionAuth::new(&[key.into()]));
                 let api=controls_router(std::sync::Arc::new(ControlsState {
-                    pool:pool.clone(),auth:std::sync::Arc::new(setups_api::SessionAuth::new(&[key.into()])),
+                    pool:pool.clone(),auth:auth.clone(),
                     market_url:String::new(),market_key:String::new(),
-                }));
+                })).merge(setups_api::batches::batches_router(std::sync::Arc::new(setups_api::replay::ReplayState {
+                    pool:pool.clone(),auth,market_url:String::new(),market_key:String::new(),limits:Default::default(),
+                })));
                 let socket=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let feed=format!("http://{}/v1/setups?limit=25&offset=0",socket.local_addr().unwrap());
                 let url=format!("http://{}/v1/algorithms",socket.local_addr().unwrap());
                 let client=reqwest::Client::builder().no_proxy().timeout(std::time::Duration::from_secs(5)).build().unwrap();
                 let probe=async || {
@@ -1443,6 +1447,7 @@ async fn directional_scope(scope: DirectionalScope) {
                     let search=if shared {Some(search_probe::start().await)} else {None};
                     let started=Instant::now();
                     for target in (base+60..=latest).step_by(60) {
+                        let dispatched=Instant::now();
                         let advance=async {
                             let start=Instant::now();
                             for _ in 0..4 {
@@ -1460,6 +1465,22 @@ async fn directional_scope(scope: DirectionalScope) {
                             panic!("missing checkpoint at {target}");
                         };
                         let (tick,http,(db,_))=tokio::join!(advance,probe(),read());
+                        let body=client.get(&feed).header("x-api-key",key).send().await.unwrap().error_for_status().unwrap().json::<Value>().await.unwrap();
+                        let elapsed=dispatched.elapsed().as_micros();
+                        let rows=body["setups"].as_array().unwrap();
+                        let saved:Vec<(i64,String,i64,i64)>=sqlx::query_as("select id::bigint,algorithm_id,adaptive_generation_id,extract(epoch from close_time)::bigint from live_setups")
+                            .fetch_all(&pool).await.unwrap();
+                        assert_eq!(rows.len(),saved.len());
+                        for (id,algorithm,generation,close) in saved {
+                            let row=rows.iter().find(|r|r["id"]==id).unwrap();
+                            assert_eq!(row["algorithmId"],algorithm);
+                            assert_eq!(row["algorithmVersion"],"2");
+                            assert_eq!(row["adaptiveGenerationId"],generation);
+                            assert_eq!(row["symbol"],"READY");
+                            assert_eq!(row["closeTimeUnix"],close);
+                            assert!(close<=target);
+                            if close==target {eprintln!("dispatch_to_feed_us {algorithm} {elapsed}");}
+                        }
                         for (series,value) in samples.iter_mut().zip([tick,http,db]) {series.push(value);}
                     }
                     let finished=Instant::now();
