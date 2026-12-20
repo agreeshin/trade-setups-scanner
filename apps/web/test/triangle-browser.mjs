@@ -6,7 +6,8 @@ import { createServer } from "vite";
 const api = process.argv[2];
 const mode = process.argv[3] ?? "manual";
 const geometry = mode === "geometry";
-assert.ok(geometry || ["manual", "configure", "profiles", "replay"].includes(mode));
+const configureGeometry = mode === "configure-geometry";
+assert.ok(geometry || configureGeometry || ["manual", "configure", "profiles", "replay"].includes(mode));
 assert.match(api, /^http:\/\/127\.0\.0\.1:\d+$/);
 const web = await createServer({ envFile: false, server: { host: "127.0.0.1", port: 0, hmr: false }, logLevel: "error" });
 let browser, page;
@@ -49,16 +50,18 @@ try {
       && request.postDataJSON().algorithmId === active.id && request.postDataJSON().direction === active.direction
       && !posts.includes(active.id);
     if (create) posts.push(active.id);
-    const body = method === "PUT" && mode === "configure" ? request.postDataJSON() : null;
+    const body = method === "PUT" && (mode === "configure" || configureGeometry) ? request.postDataJSON() : null;
     const update = method === "PUT" && active && mode !== "profiles" && ((path === `/v1/optimization-drafts/${active.id}`
-      && (mode === "manual" || (geometry && url.search === "?algorithmVersion=2") || (body?.value?.shared?.scope?.direction === active.direction
+      && (mode === "manual" || (geometry && url.search === "?algorithmVersion=2") || (configureGeometry && ["", "?algorithmVersion=2"].includes(url.search)
+        && body?.value?.shared?.scope?.direction === active.direction) || (mode === "configure" && body?.value?.shared?.scope?.direction === active.direction
         && [String(active.initialThreshold), String(active.threshold)].includes(body.value.continuous?.minSetupsPerDay))))
       || (mode === "manual" && path === "/v1/optimization-studies/actual/continuous" && url.searchParams.get("algorithmId") === active.id));
-    const continuous = mode === "configure" && active && !url.search && (
+    const continuous = (mode === "configure" || configureGeometry) && active && !url.search && (
       (method === "PUT" && path === `/v1/continuous-studies/${active.id}` && !active.saved
+        && (!configureGeometry || body.study.algorithmVersion === "2")
         && body?.study?.algorithmId === active.id && body.study.direction === active.direction
         && body.adaptiveEnabled === false && body.minSetupsPerDay?.length === 1 && body.minSetupsPerDay[0] === active.threshold)
-      || (method === "POST" && path === `/v1/continuous-studies/${active.id}/start` && active.saved && !posts.includes(active.id)));
+      || (mode === "configure" && method === "POST" && path === `/v1/continuous-studies/${active.id}/start` && active.saved && !posts.includes(active.id)));
     if (continuous && method === "PUT") active.saved = true;
     if (continuous && method === "POST") posts.push(active.id);
     const control = mode === "profiles" && method === "POST" && !url.search && active?.command
@@ -100,7 +103,7 @@ try {
     if (mode === "replay") await runReplay(page, origin, side);
     else await runSide(page, origin, algorithms.find(({ id }) => id === side.id), side, posts, sides.find((item) => item !== side));
   }
-  assert.deepEqual(posts, mode === "profiles" ? [] : sides.map(({ id }) => id));
+  assert.deepEqual(posts, mode === "profiles" || configureGeometry ? [] : sides.map(({ id }) => id));
   assert.deepEqual(errors, []);
 } finally {
   await page?.unrouteAll({ behavior: "wait" });
@@ -216,6 +219,55 @@ async function runSide(page, origin, algorithm, side, posts, other) {
   };
   if (mode !== "manual" && !geometry) {
     await select();
+    if (configureGeometry) {
+      const version = input("Версия треугольников");
+      const frequency = input("Минимум сетапов в день — список профилей");
+      const quality = input(`Baseline: ${algorithm.geometryDraft.fields.find(field => field.key === "minQuality").label}`);
+      const save = button("Сохранить параметры");
+      const open = button("Настроить непрерывное исследование");
+      const value = direction === "long" ? "67" : "73";
+      const writeDraft = async (suffix, n) => {
+        await frequency.fill(String(n));
+        const [response] = await Promise.all([
+          page.waitForResponse(r => r.url() === `${origin}/v1/optimization-drafts/${id}${suffix}` && r.request().method() === "PUT"
+            && r.request().postDataJSON().value.continuous.minSetupsPerDay === String(n)), frequency.blur(),
+        ]);
+        assert.equal(response.status(), 200);
+      };
+      await open.click();
+      await expect(save).toBeEnabled();
+      await expect(version).toHaveValue("1");
+      await expect(frequency).toHaveValue(String(initialThreshold));
+      await writeDraft("", 3);
+      await version.selectOption("2");
+      await expect(save).toBeEnabled();
+      await expect(input("Направление сделки")).toHaveValue(direction);
+      await quality.fill(value);
+      await writeDraft("?algorithmVersion=2", threshold);
+      const [response] = await Promise.all([
+        page.waitForResponse(r => r.url() === `${origin}/v1/continuous-studies/${id}` && r.request().method() === "PUT"), save.click(),
+      ]);
+      const state = await response.json();
+      assert.equal(response.status(), 200, state.error);
+      assert.equal(state.status, "stopped");
+      assert.equal(state.config.study.algorithmVersion, "2");
+      assert.equal(state.config.study.algorithmParams.minQuality, Number(value));
+      await expect(dialog).toHaveCount(0);
+      await page.reload();
+      await select();
+      await open.click();
+      await expect(save).toBeEnabled();
+      await expect(version).toHaveValue("2");
+      await expect(frequency).toHaveValue(String(threshold));
+      await expect(quality).toHaveValue(value);
+      await version.selectOption("1");
+      await expect(save).toBeEnabled();
+      await expect(frequency).toHaveValue("3");
+      await expect(quality).toHaveCount(0);
+      await dialog.getByRole("button", { name: "Закрыть", exact: true }).click();
+      await expect(dialog).toHaveCount(0);
+      return;
+    }
     if (mode === "configure") {
       await button("Настроить непрерывное исследование").click();
       await expect(button("Сохранить параметры")).toBeEnabled();

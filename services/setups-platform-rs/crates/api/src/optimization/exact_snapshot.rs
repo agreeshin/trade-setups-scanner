@@ -4004,13 +4004,23 @@ mod evaluation_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[ignore = "requires fresh triangle_browser_continuous_test and Chromium"]
     async fn triangle_browser_continuous_pg() {
+        run_continuous_browser(false).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "requires fresh triangle_geometry_config_test and Chromium"]
+    async fn triangle_geometry_config_pg() {
+        run_continuous_browser(true).await;
+    }
+
+    async fn run_continuous_browser(geometry: bool) {
         use crate::continuous::{ContinuousRuntimeConfig,normalize_config};
         use crate::optimization::{OptimizationState,native_http_admission_tests::isolated_pool,optimization_router};
         use futures::FutureExt;
         use setups_db::continuous as db;
         use std::sync::{Arc,atomic::AtomicBool};
         use tokio::time::{Duration,timeout};
-        let pool=isolated_pool("triangle_browser_continuous_test").await;
+        let pool=isolated_pool(if geometry { "triangle_geometry_config_test" } else { "triangle_browser_continuous_test" }).await;
         let mut runtime=ContinuousRuntimeConfig::default();
         runtime.optimizer.max_working_bytes=32<<20;
         runtime.optimizer.max_snapshot_bytes=8<<30;
@@ -4052,6 +4062,16 @@ mod evaluation_tests {
             assert!(status.success(),"triangle-browser.mjs {mode}: {status}");
         };
         let outcome=std::panic::AssertUnwindSafe(async {
+            if geometry {
+                node("configure-geometry").await;
+                assert!(sqlx::query_scalar::<_,bool>("select (select count(*) from continuous_processes
+                    where status='stopped' and not desired_running and config#>>'{study,algorithmVersion}'='2'
+                    and config#>>'{study,algorithmParams,minQuality}'=case algorithm_id when 'triangles_bullish' then '67' when 'triangles_bearish' then '73' end)=2
+                    and not exists(select from adaptive_live_permissions where enabled)
+                    and not exists(select from optimization_studies) and not exists(select from live_setups)")
+                    .fetch_one(&pool).await.unwrap());
+                return;
+            }
             node("configure").await;
             let rows=sqlx::query_as::<_,(String,f64,i64,bool)>("select algorithm_id,(config->'minSetupsPerDay'->>0)::double precision,
                 (config->'study'->>'maxSeconds')::bigint,desired_running from continuous_processes where owner_id='admin' order by algorithm_id")
