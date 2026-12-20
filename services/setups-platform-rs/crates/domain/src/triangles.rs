@@ -80,6 +80,20 @@ pub enum VersionedTrianglesParams<const B: bool> {
 }
 
 impl<const B: bool> VersionedTrianglesParams<B> {
+    pub fn identity(&self) -> AlgorithmIdentity {
+        match self {
+            Self::V1(_) => DirectionalTrianglesParams::<B>::IDENTITY,
+            Self::V2(_) => GeometryTrianglesParams::<B>::IDENTITY,
+        }
+    }
+
+    pub fn indicator_params(&self) -> &TriangleParams {
+        match self {
+            Self::V1(p) => p.indicator.params(),
+            Self::V2(p) => p.indicator.params(),
+        }
+    }
+
     pub fn decode(id: &str, version: &str, value: Value) -> serde_json::Result<Self> {
         match directional_identity::<B>(id, version) {
             Some(key) if key == DirectionalTrianglesParams::<B>::IDENTITY => serde_json::from_value(value).map(Self::V1),

@@ -283,11 +283,10 @@ impl<'a> Startup<'a> {
         config: Option<FixedInput<'_>>, stopped: Option<&AtomicBool>,
     ) -> Result<PageOutcome, WorkerError> {
         let Some(input) = config else { return Ok(PageOutcome::Disabled) };
-        let id = DirectionalTrianglesParams::<B>::IDENTITY;
-        if input.algorithm_id != id.algorithm_id || input.version != id.version {
+        if setups_domain::triangles::directional_identity::<B>(input.algorithm_id, input.version).is_none() {
             return Err(super::invalid("fixed triangle algorithm identity mismatch"));
         }
-        let params = <DirectionalTrianglesParams<B> as serde::Deserialize>::deserialize(input.params)?;
+        let params = VersionedTrianglesParams::<B>::decode(input.algorithm_id, input.version, input.params.clone())?;
         // A pass never retains a head across attempts, including uncertain commits.
         let Some(mut lane) = Controller::cold_claim(self.pool, self.market, instrument, &params,
             input.emit_from, known_at, &self.reserve, stopped).await? else {
@@ -305,6 +304,7 @@ impl<'a> Startup<'a> {
 
 // Detector working set plus per-frame state (same allowance as triangle replay).
 // Keep growth pending. SQL bytes, codec payload/re-encode and page buffers are transient.
+#[cfg(test)]
 fn retained<const B: bool>(params: &DirectionalTrianglesParams<B>) -> u64 {
     MAX_BYTES as u64 + ((params.indicator.params().timeframes.len() as u64 + 1) << 21)
 }
@@ -565,7 +565,7 @@ impl VerifiedHistory<'_> {
 pub(crate) struct Controller<const B: bool> {
     pool: PgPool,
     source: Identity,
-    params: DirectionalTrianglesParams<B>,
+    params: VersionedTrianglesParams<B>,
     emit_from: i64,
     head: Option<ClaimedTriangles<B>>,
     reserve: Reserve,
@@ -574,18 +574,18 @@ pub(crate) struct Controller<const B: bool> {
 
 // Lock only after HTTP. The caller holds this row through the claim or page commit.
 async fn lock_settings<const B: bool>(tx: &mut Transaction<'_, Postgres>, instrument: &CatalogInstrument,
-    expected: &DirectionalTrianglesParams<B>)
+    expected: &VersionedTrianglesParams<B>)
     -> Result<(), WorkerError> {
     if let Some(reason) = super::live_rejection(tx, instrument).await? {
         return Err(super::invalid(reason));
     }
-    let id = DirectionalTrianglesParams::<B>::IDENTITY;
+    let id = expected.identity();
     let stored = sqlx::query_scalar::<_, serde_json::Value>(
         "select value from settings where key=$1 for share")
         .bind(format!("algorithm:{}", id.algorithm_id)).fetch_optional(&mut **tx).await?;
     let current = stored.as_ref().filter(|v| v["enabled"].as_bool() == Some(true))
         .and_then(|v| v.get("params")).filter(|p| p.is_object())
-        .map(<DirectionalTrianglesParams<B> as serde::Deserialize>::deserialize).transpose()?;
+        .map(|p| VersionedTrianglesParams::<B>::decode(id.algorithm_id, id.version, p.clone())).transpose()?;
     if current.as_ref() != Some(expected) {
         return Err(super::invalid("fixed triangle settings changed during page"));
     }
@@ -597,18 +597,23 @@ impl<const B: bool> Controller<B> {
         pool: &PgPool, market: &MarketDataClient, instrument: &CatalogInstrument,
         params: &DirectionalTrianglesParams<B>, emit_from: i64, known_at: i64, reserve: &Reserve,
     ) -> Result<Option<Self>, WorkerError> {
-        Self::cold_claim(pool, market, instrument, params, EmitFrom::Strict(emit_from), known_at, reserve, None).await
+        Self::cold_claim(pool, market, instrument, &VersionedTrianglesParams::V1(params.clone()), EmitFrom::Strict(emit_from), known_at, reserve, None).await
     }
 
     async fn cold_claim(
         pool: &PgPool, market: &MarketDataClient, instrument: &CatalogInstrument,
-        params: &DirectionalTrianglesParams<B>, requested: EmitFrom, known_at: i64, reserve: &Reserve, stopped: Option<&AtomicBool>,
+        params: &VersionedTrianglesParams<B>, requested: EmitFrom, known_at: i64, reserve: &Reserve, stopped: Option<&AtomicBool>,
     ) -> Result<Option<Self>, WorkerError> {
         check_stop(stopped)?;
-        let resident = memory(reserve, retained(params))?;
+        let frames = params.indicator_params().timeframes.len();
+        let tracking = match params {
+            VersionedTrianglesParams::V1(_) => 0,
+            VersionedTrianglesParams::V2(_) => frames * setups_optimizer::GEOMETRY_TRACKING_BYTES_PER_FRAME,
+        };
+        let resident = memory(reserve, MAX_BYTES as u64 + ((frames as u64 + 1) << 21) + tracking as u64)?;
         let scratch = memory(reserve, SCRATCH)?;
         drop(cpu(&scratch)?);
-        let id = DirectionalTrianglesParams::<B>::IDENTITY;
+        let id = params.identity();
         let key = format!("{}:{}", instrument.category, instrument.symbol);
         let saved: Option<(i64, i64, Vec<u8>, Option<i64>)> = sqlx::query_as(
             "select generation,next_open,checkpoint,emit_from_open from triangle_fixed_checkpoints
@@ -651,11 +656,10 @@ impl<const B: bool> Controller<B> {
             let (base, _) = source.snapshot.rsplit_once('/').ok_or_else(|| super::detector(Error::InvalidCheckpoint))?;
             source.snapshot.truncate(base.len());
         }
-        let run = FixedTriangles::restore(&expected, params, next, emit_from, &bytes).map_err(super::detector)?;
+        let run = FixedTriangles::restore_versioned(&expected, params, next, emit_from, &bytes).map_err(super::detector)?;
         let history = VerifiedHistory { source: &source, instrument };
         let previous = history.token(&run.source)?;
         if known_at < MINUTE_SECONDS || next > known_at { return Err(super::invalid("triangle cursor beyond knowledge")); }
-        let frames = params.indicator.params().timeframes.len();
         let settings = serde_json::to_value(params).map_err(|e| WorkerError::Json(e.to_string()))?;
         drop(grant);
         history.verify(market, previous, next, known_at - known_at % MINUTE_SECONDS).await?;
@@ -684,7 +688,7 @@ impl<const B: bool> Controller<B> {
     ) -> Result<Self, WorkerError> {
         let resident = memory(reserve, retained(params))?;
         let head = ClaimedTriangles::claim(pool, source, params, emit_from, reserve).await?;
-        Ok(Self { pool: pool.clone(), source: source.clone(), params: params.clone(), emit_from,
+        Ok(Self { pool: pool.clone(), source: source.clone(), params: VersionedTrianglesParams::V1(params.clone()), emit_from,
             head: Some(head), reserve: reserve.clone(), _resident: resident })
     }
 
@@ -835,21 +839,21 @@ impl<const B: bool> ClaimedTriangles<B> {
         pool: &PgPool, source: &Identity, params: &DirectionalTrianglesParams<B>, emit_from: i64, reserve: &Reserve,
     ) -> Result<Self, WorkerError> {
         let scratch = memory(reserve, SCRATCH)?;
-        Self::claim_inner(pool, source, params, emit_from, false, &scratch, None).await
+        Self::claim_inner(pool, source, &VersionedTrianglesParams::V1(params.clone()), emit_from, false, &scratch, None).await
     }
 
     async fn claim_inner(
-        pool: &PgPool, source: &Identity, params: &DirectionalTrianglesParams<B>, emit_from: i64, insert_only: bool,
+        pool: &PgPool, source: &Identity, params: &VersionedTrianglesParams<B>, emit_from: i64, insert_only: bool,
         scratch: &Memory, guarded: Option<(&CatalogInstrument, &AtomicBool)>,
     ) -> Result<Self, WorkerError> {
-        let id = DirectionalTrianglesParams::<B>::IDENTITY;
+        let id = params.identity();
         // Same source key as chart indicators: venue = exchange, instrument = category:symbol.
         if !matches!(source.instrument.split_once(':'), Some((category, symbol))
             if !category.is_empty() && !symbol.is_empty() && !symbol.contains(':')) {
             return Err(super::invalid("invalid fixed triangle instrument"));
         }
         let grant = cpu(scratch)?;
-        let initial = FixedTriangles::new(source, params.clone(), emit_from)
+        let initial = FixedTriangles::new_versioned(source, params.clone(), emit_from)
             .and_then(|run| run.checkpoint()).map_err(super::detector)?;
         drop(grant);
         let mut tx = pool.begin().await?;
@@ -877,9 +881,9 @@ impl<const B: bool> ClaimedTriangles<B> {
             if base != source.snapshot || revision.parse::<i64>().is_err() { return Err(invalid()); }
             expected.snapshot = saved.snapshot;
         }
-        let run = FixedTriangles::restore(&expected, params, next, emit_from, &bytes)
+        let run = FixedTriangles::restore_versioned(&expected, params, next, emit_from, &bytes)
             .map_err(super::detector)?;
-        let frames = params.indicator.params().timeframes.len();
+        let frames = params.indicator_params().timeframes.len();
         let params = serde_json::to_value(params).map_err(|e| WorkerError::Json(e.to_string()))?;
         drop(grant);
         check_stop(guarded.map(|(_, flag)| flag))?;
@@ -901,20 +905,21 @@ impl<const B: bool> ClaimedTriangles<B> {
 
     async fn commit_reserved(
         mut self, source: &Identity, rows: &[(i64, Option<TriangleMinute>)], grant: Cpu,
-        expected_settings: Option<(&CatalogInstrument, &DirectionalTrianglesParams<B>, &AtomicBool)>,
+        expected_settings: Option<(&CatalogInstrument, &VersionedTrianglesParams<B>, &AtomicBool)>,
     ) -> Result<Option<Self>, WorkerError> {
         if source != &self.run.source || rows.is_empty() || rows.len() > super::PAGE_BARS {
             return Err(super::invalid("invalid fixed triangle page"));
         }
         let (category, symbol) = source.instrument.split_once(':').ok_or_else(|| super::invalid("invalid instrument"))?;
-        let id = DirectionalTrianglesParams::<B>::IDENTITY;
+        let id = self.run.identity();
         let expected_next = self.next_open_at();
         let mut setups = Vec::new();
         let started = std::time::Instant::now();
         for &(open, row) in rows {
-            // A single signal mode emits at most one setup per timeframe per close.
+            // Nested v2 figures may share a close. End the page after a nonempty minute.
             // Never split a minute (simultaneous retests) or advance past an unsaved setup.
-            if self.next_open_at() != expected_next && (setups.len() + self.frames > super::MAX_SETUP_COMMITS
+            if self.next_open_at() != expected_next && ((!setups.is_empty() && matches!(self.run.detector, FixedDetector::V2(_)))
+                || setups.len() + self.frames > super::MAX_SETUP_COMMITS
                 || started.elapsed() >= super::SLICE_TIME) {
                 break;
             }
@@ -968,7 +973,7 @@ impl<const B: bool> ClaimedTriangles<B> {
         &self, tx: &mut Transaction<'_, Postgres>, expected_next: i64,
         bytes: Vec<u8>,
     ) -> Result<bool, WorkerError> {
-        let id = DirectionalTrianglesParams::<B>::IDENTITY;
+        let id = self.run.identity();
         let source = &self.run.source;
         let updated = sqlx::query(
             "update triangle_fixed_checkpoints set next_open=$7, checkpoint=$8
@@ -1007,6 +1012,14 @@ const TRAILER: usize = FORMAT.len() + 8 + 32;
 const MAX_BYTES: usize = setups_indicators::MAX_CHECKPOINT_BYTES + TRAILER;
 
 impl<const B: bool> FixedTriangles<B> {
+    fn identity(&self) -> setups_domain::parameter_metadata::AlgorithmIdentity {
+        match self.detector {
+            FixedDetector::V1(_) => DirectionalTrianglesParams::<B>::IDENTITY,
+            FixedDetector::V2(_) => setups_domain::triangles::GeometryTrianglesParams::<B>::IDENTITY,
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) fn new(
         source: &Identity,
         params: DirectionalTrianglesParams<B>,
@@ -1047,6 +1060,7 @@ impl<const B: bool> FixedTriangles<B> {
         Ok(bytes)
     }
 
+    #[cfg(test)]
     pub(crate) fn restore(
         source: &Identity,
         params: &DirectionalTrianglesParams<B>,
@@ -2990,6 +3004,43 @@ mod tests {
             _ = verify => (),
             result = axum::serve(listener, app) => panic!("fixture stopped: {result:?}"),
         }
+        db.close().await;
+    }
+
+    #[tokio::test]
+    #[ignore = "isolated PG16"]
+    async fn fixed_triangles_pg_versions() {
+        async fn check<const B: bool>(pool: &PgPool) {
+            let source = Identity { venue: "fixture".into(), instrument: "linear:ABC".into(), source: "closed".into(),
+                snapshot: "same".into(), timeframe: Timeframe::MINUTE, canonical_start: 0 };
+            let id = DirectionalTrianglesParams::<B>::IDENTITY.algorithm_id;
+            let reserve = ComputeBudget::new(1, 0, 1 << 30).fixed_reserve();
+            let scratch = memory(&reserve, SCRATCH).unwrap();
+            let mut value = serde_json::json!({"timeframes":["1m"],"atrPeriod":2,"leftBars":1,"rightBars":1,
+                "minHeightAtr":1,"minWaveAtr":0.2,"breakoutAtr":0,"minCompressionPct":20});
+            let old = VersionedTrianglesParams::<B>::decode(id,"1",value.clone()).unwrap();
+            value.as_object_mut().unwrap().extend(serde_json::json!({"multiScale":true,"useWicks":true,
+                "minAmplitudePct":60,"minWaveTransitions":2,"minQuality":0}).as_object().unwrap().clone());
+            let new = VersionedTrianglesParams::<B>::decode(id,"2",value).unwrap();
+            let rows: Vec<_> = (0..13).map(|i| (i*60,minute(i,!B))).collect();
+            for (p,floor,end) in [(&old,0,13),(&new,660,12)] {
+                let head = ClaimedTriangles::claim_inner(pool,&source,p,floor,false,&scratch,None).await.unwrap();
+                let head = head.commit_page(&source,&rows[..end],&reserve).await.unwrap().unwrap();
+                assert_eq!(head.next_open_at(),end as i64 * 60);
+                assert_eq!(checkpoint_identity(&head.run.checkpoint().unwrap()).unwrap(),source);
+            }
+            for (p,floor,next) in [(&old,0,780),(&new,660,720)] {
+                assert!(ClaimedTriangles::claim_inner(pool,&source,p,floor+60,false,&scratch,None).await.is_err());
+                let head = ClaimedTriangles::claim_inner(pool,&source,p,floor,false,&scratch,None).await.unwrap();
+                assert_eq!((head.next_open_at(),head.run.emit_from,head.generation),(next,floor,2));
+            }
+            let saved: Vec<(String,bool)> = sqlx::query_as("select algorithm_version,details ? 'quality' from live_setups where algorithm_id=$1 order by algorithm_version")
+                .bind(id).fetch_all(pool).await.unwrap();
+            assert_eq!(saved,[("1".into(),false),("2".into(),true)]);
+        }
+        let db = database().await;
+        check::<true>(&db.pool).await;
+        check::<false>(&db.pool).await;
         db.close().await;
     }
 
