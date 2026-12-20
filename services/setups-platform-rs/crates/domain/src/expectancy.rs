@@ -388,12 +388,12 @@ fn validate_source(source: &ExpectancySource) -> Result<(i64, f64), ExpectancyEr
 // The manual archive includes the outcome horizon after the last signal.
 // This presentation-only source must never authorize a live forecast.
 fn manual_presentation_tail(source: &ExpectancySource) -> bool {
-    use crate::triangles::DirectionalTrianglesParams;
+    use crate::triangles::directional_identity;
     let p = &source.provenance;
     let triangles = crate::triangles::TRIANGLES_IDENTITY;
     let directional = match source.direction {
-        RecommendationDirection::Long => DirectionalTrianglesParams::<true>::IDENTITY,
-        RecommendationDirection::Short => DirectionalTrianglesParams::<false>::IDENTITY,
+        RecommendationDirection::Long => directional_identity::<true>(&p.algorithm_id, &p.algorithm_version),
+        RecommendationDirection::Short => directional_identity::<false>(&p.algorithm_id, &p.algorithm_version),
     };
     source.forecast.is_none()
         && p.observation_cutoff > p.to_unix
@@ -401,7 +401,7 @@ fn manual_presentation_tail(source: &ExpectancySource) -> bool {
         && source.profile_id.is_none()
         && source.derived_snapshot_id.starts_with("current-manual-")
         && ((p.algorithm_id == triangles.algorithm_id && p.algorithm_version == triangles.version)
-            || (p.algorithm_id == directional.algorithm_id && p.algorithm_version == directional.version)
+            || directional.is_some()
             || crate::parameter_metadata::numeric_parameters(&p.algorithm_id)
                 .is_some_and(|params| params.version == p.algorithm_version))
 }
@@ -991,10 +991,14 @@ mod tests {
         reject(|s| s.profile_id = Some("profile".into()));
         reject(|s| s.derived_snapshot_id = "other".into());
         use RecommendationDirection::{Long, Short};
-        for (id, side, opposite) in [("triangles_bullish", Long, Short), ("triangles_bearish", Short, Long)] {
+        for (id, side, opposite, version) in [
+            ("triangles_bullish", Long, Short, "1"), ("triangles_bearish", Short, Long, "1"),
+            ("triangles_bullish", Long, Short, "2"), ("triangles_bearish", Short, Long, "2"),
+        ] {
             let mut directed = input.clone();
             directed.source.provenance.algorithm_id = id.into();
             directed.source.direction = side;
+            directed.source.provenance.algorithm_version = version.into();
             let artifact = build_expectancy_artifact(directed.clone()).unwrap();
             artifact.validate().unwrap();
             assert_eq!(artifact.forecast_at_raw_signal(directed.source.provenance.observation_cutoff), Err(ExpectancyError::InvalidSource));
@@ -1002,7 +1006,7 @@ mod tests {
             wrong.source.direction = opposite;
             assert_eq!(build_expectancy_artifact(wrong), Err(ExpectancyError::InvalidSource));
             for change in [
-                (|s: &mut ExpectancySource| s.provenance.algorithm_version = "2".into()) as fn(&mut ExpectancySource),
+                (|s: &mut ExpectancySource| s.provenance.algorithm_version = "3".into()) as fn(&mut ExpectancySource),
                 |s| s.generation_id = Some("generation".into()),
                 |s| s.profile_id = Some("profile".into()),
                 |s| s.derived_snapshot_id = "other".into(),

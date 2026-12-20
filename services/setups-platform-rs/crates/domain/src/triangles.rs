@@ -1,7 +1,7 @@
 use crate::parameter_metadata::AlgorithmIdentity;
 use serde::{Deserialize, Deserializer, Serialize, de::Error};
 use serde_json::{Map, Value};
-use setups_indicators::{DirectionalTriangles, TriangleParams};
+use setups_indicators::{DirectionalTriangles, GeometryTriangles, TriangleParams};
 
 #[path = "triangle_search.rs"]
 mod search;
@@ -50,6 +50,54 @@ impl<const B: bool> DirectionalTrianglesParams<B> {
     };
 }
 
+#[derive(Debug, Clone, PartialEq, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GeometryTrianglesParams<const B: bool> {
+    pub signal_mode: SignalMode,
+    #[serde(flatten)]
+    pub indicator: GeometryTriangles<B>,
+}
+
+impl<const B: bool> GeometryTrianglesParams<B> {
+    pub const IDENTITY: AlgorithmIdentity = AlgorithmIdentity {
+        algorithm_id: DirectionalTriangles::<B>::ID,
+        version: "2",
+    };
+}
+
+/// Exact persisted identity, independent of which version is enabled for new runs.
+pub fn directional_identity<const B: bool>(id: &str, version: &str) -> Option<AlgorithmIdentity> {
+    [DirectionalTrianglesParams::<B>::IDENTITY, GeometryTrianglesParams::<B>::IDENTITY]
+        .into_iter()
+        .find(|key| (key.algorithm_id, key.version) == (id, version))
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(untagged)]
+pub enum VersionedTrianglesParams<const B: bool> {
+    V1(DirectionalTrianglesParams<B>),
+    V2(GeometryTrianglesParams<B>),
+}
+
+impl<const B: bool> VersionedTrianglesParams<B> {
+    pub fn decode(id: &str, version: &str, value: Value) -> serde_json::Result<Self> {
+        match directional_identity::<B>(id, version) {
+            Some(key) if key == DirectionalTrianglesParams::<B>::IDENTITY => serde_json::from_value(value).map(Self::V1),
+            Some(key) if key == GeometryTrianglesParams::<B>::IDENTITY => serde_json::from_value(value).map(Self::V2),
+            _ => Err(serde_json::Error::custom("unsupported directional triangle identity")),
+        }
+    }
+}
+
+impl<'de, const B: bool> Deserialize<'de> for GeometryTrianglesParams<B> {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let (signal_mode, fields) = split_params(d)?;
+        let indicator: GeometryTriangles<B> = serde_json::from_value(fields).map_err(D::Error::custom)?;
+        indicator.validate().map_err(D::Error::custom)?;
+        Ok(Self { signal_mode, indicator })
+    }
+}
+
 // Avoid serde flatten's buffered maps for arbitrary-precision decimals.
 fn split_params<'de, D: Deserializer<'de>>(d: D) -> Result<(SignalMode, Value), D::Error> {
     let mut fields = Map::<String, Value>::deserialize(d)?;
@@ -86,6 +134,41 @@ impl<'de> Deserialize<'de> for TrianglesParams {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn persisted_direction_and_version_select_exactly_one_schema() {
+        fn check<const B: bool>(id: &str, other: &str, foreign: &str) {
+            let decode = VersionedTrianglesParams::<B>::decode;
+            let v1 = json!(DirectionalTrianglesParams::<B>::default());
+            let mut v2 = json!(GeometryTriangles::<B>::default());
+            assert_eq!(GeometryTrianglesParams::<B>::IDENTITY.version, GeometryTriangles::<B>::VERSION.to_string());
+            assert_eq!(json!(decode(id, "1", json!({})).unwrap()), v1);
+            assert!(decode(id, "2", v1).is_err());
+            for mode in ["recognition", "breakout", "retest"] {
+                v2["signalMode"] = json!(mode);
+                v2["timeframes"] = json!(["1h", "30m", "15m", "4h"]);
+                v2["touchAtr"] = json!(0.125);
+                v2["minQuality"] = json!(88);
+                let decoded = decode(id, "2", v2.clone()).unwrap();
+                assert!(matches!(decoded, VersionedTrianglesParams::V2(_)));
+                assert_eq!(json!(decoded), v2);
+            }
+            for (name, version) in [(id, "1"), (id, "3"), (other, "2"), ("triangles", "2")] {
+                assert!(decode(name, version, v2.clone()).is_err());
+            }
+            for (field, bad) in [(foreign, json!(false)), ("minQuality", json!(101)),
+                ("minAmplitudePct", json!(0)), ("minWaveTransitions", json!(512)),
+                ("signalMode", json!("long")), ("useWicks", json!(1))] {
+                let mut invalid = v2.clone();
+                invalid[field] = bad;
+                assert!(decode(id, "2", invalid).is_err(), "{field}");
+            }
+            v2.as_object_mut().unwrap().remove("multiScale");
+            assert!(decode(id, "2", v2).is_err());
+        }
+        check::<true>("triangles_bullish", "triangles_bearish", "bearishAscending");
+        check::<false>("triangles_bearish", "triangles_bullish", "bullishDescending");
+    }
 
     #[test]
     fn directional_flat_params_bind_only_own_forms() {
