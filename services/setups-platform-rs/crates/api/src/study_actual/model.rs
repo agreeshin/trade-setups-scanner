@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 use setups_domain::{
     AlgorithmParams,
     expectancy::{ExpectancyArtifact, ExpectancyObjective, MetricAvailability},
-    triangles::{DirectionalTrianglesParams, TRIANGLES_IDENTITY, TrianglesParams},
+    triangles::{DirectionalTrianglesParams, GeometryTrianglesParams, TRIANGLES_IDENTITY, TrianglesParams},
 };
 use setups_optimizer::{EffectiveAnalytics, StudyBest, StudyInstrument, StudyRequest};
 use sqlx::{PgPool, Row};
@@ -243,6 +243,10 @@ fn validate_triangle_winner(row_id: &str, spec_id: &str, version: &str, directio
         complete_winner::<DirectionalTrianglesParams<true>>(params)
     } else if matches(DirectionalTrianglesParams::<false>::IDENTITY) && direction == Short {
         complete_winner::<DirectionalTrianglesParams<false>>(params)
+    } else if matches(GeometryTrianglesParams::<true>::IDENTITY) && direction == Long {
+        complete_winner::<GeometryTrianglesParams<true>>(params)
+    } else if matches(GeometryTrianglesParams::<false>::IDENTITY) && direction == Short {
+        complete_winner::<GeometryTrianglesParams<false>>(params)
     } else {
         Err("algorithm_version_unavailable")
     }
@@ -678,13 +682,18 @@ mod tests {
     #[test]
     fn directional_triangle_original_requires_own_complete_winner() {
         use setups_analytics::TradeDirection::{Long, Short};
-        for (id, side, opposite, valid, foreign) in [
-            ("triangles_bullish", Long, Short, json!(DirectionalTrianglesParams::<true>::default()), "bearishAscending"),
-            ("triangles_bearish", Short, Long, json!(DirectionalTrianglesParams::<false>::default()), "bullishDescending"),
+        for (id, version, side, opposite, valid, foreign) in [
+            ("triangles_bullish", "1", Long, Short, json!(DirectionalTrianglesParams::<true>::default()), "bearishAscending"),
+            ("triangles_bearish", "1", Short, Long, json!(DirectionalTrianglesParams::<false>::default()), "bullishDescending"),
+            ("triangles_bullish", "2", Long, Short, json!(GeometryTrianglesParams::<true>::default()), "bearishAscending"),
+            ("triangles_bearish", "2", Short, Long, json!(GeometryTrianglesParams::<false>::default()), "bullishDescending"),
         ] {
-            let check = |params: &Value| validate_triangle_winner(id,id,"1",side,params);
+            let check = |params: &Value| validate_triangle_winner(id,id,version,side,params);
             assert_eq!(check(&valid),Ok(()));
-            for (row,spec,version,direction) in [("triangles",id,"1",side),(id,"other","1",side),(id,id,"2",side),(id,id,"1",opposite)] {
+            assert!(crate::optimization::snapshot::exact::ExactSnapshot::directional_params((id,version,side), &valid).is_ok());
+            let other = if version == "1" { "2" } else { "1" };
+            assert_eq!(validate_triangle_winner(id,id,other,side,&valid),Err("winning_parameters_unavailable"));
+            for (row,spec,version,direction) in [("triangles",id,version,side),(id,"other",version,side),(id,id,"3",side),(id,id,version,opposite)] {
                 assert_eq!(validate_triangle_winner(row,spec,version,direction,&valid),Err("algorithm_version_unavailable"));
             }
             for key in valid.as_object().unwrap().keys() {
