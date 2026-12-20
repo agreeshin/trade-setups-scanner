@@ -5,7 +5,8 @@ import { createServer } from "vite";
 
 const api = process.argv[2];
 const mode = process.argv[3] ?? "manual";
-assert.ok(["manual", "configure", "profiles", "replay"].includes(mode));
+const geometry = mode === "geometry";
+assert.ok(geometry || ["manual", "configure", "profiles", "replay"].includes(mode));
 assert.match(api, /^http:\/\/127\.0\.0\.1:\d+$/);
 const web = await createServer({ envFile: false, server: { host: "127.0.0.1", port: 0, hmr: false }, logLevel: "error" });
 let browser, page;
@@ -43,13 +44,14 @@ try {
       && ["/v1/replay-preflight", "/v1/replay-runs"].includes(path)
       && request.postDataJSON().algorithmId === active.id && !posts.includes(active.id);
     if (replay && path === "/v1/replay-runs") posts.push(active.id);
-    const create = mode === "manual" && path === "/v1/optimization-studies" && method === "POST" && active
+    const create = (mode === "manual" || geometry) && path === "/v1/optimization-studies" && method === "POST" && active
+      && request.postDataJSON().algorithmVersion === (geometry ? "2" : "1")
       && request.postDataJSON().algorithmId === active.id && request.postDataJSON().direction === active.direction
       && !posts.includes(active.id);
     if (create) posts.push(active.id);
     const body = method === "PUT" && mode === "configure" ? request.postDataJSON() : null;
     const update = method === "PUT" && active && mode !== "profiles" && ((path === `/v1/optimization-drafts/${active.id}`
-      && (mode === "manual" || (body?.value?.shared?.scope?.direction === active.direction
+      && (mode === "manual" || (geometry && url.search === "?algorithmVersion=2") || (body?.value?.shared?.scope?.direction === active.direction
         && [String(active.initialThreshold), String(active.threshold)].includes(body.value.continuous?.minSetupsPerDay))))
       || (mode === "manual" && path === "/v1/optimization-studies/actual/continuous" && url.searchParams.get("algorithmId") === active.id));
     const continuous = mode === "configure" && active && !url.search && (
@@ -212,7 +214,7 @@ async function runSide(page, origin, algorithm, side, posts, other) {
     await expect(page.getByRole("status").filter({ hasText: "Адаптивный live не разрешён." })).toBeVisible();
     await expect(button("Настроить непрерывное исследование")).toBeEnabled();
   };
-  if (mode !== "manual") {
+  if (mode !== "manual" && !geometry) {
     await select();
     if (mode === "configure") {
       await button("Настроить непрерывное исследование").click();
@@ -378,7 +380,8 @@ async function runSide(page, origin, algorithm, side, posts, other) {
   await select();
   const permission = page.getByRole("switch", { name: "Разрешить адаптивное live-сканирование" });
   await expect(permission).not.toBeChecked();
-  for (const enabled of [true, false]) {
+  if (geometry) algorithm = { ...algorithm, ...algorithm.geometryDraft };
+  else for (const enabled of [true, false]) {
     await permission.click();
     const [response] = await Promise.all([
       page.waitForResponse(r => r.url() === `${origin}/v1/adaptive-live/${id}/permission` && r.request().method() === "PUT"),
@@ -391,7 +394,7 @@ async function runSide(page, origin, algorithm, side, posts, other) {
   const open = async () => {
     await select();
     const instruments = page.waitForResponse(`${origin}/v1/instruments`);
-    await button(`Запустить новое исследование ${name}`).click();
+    await button(geometry ? "Настроить геометрию v2 · ручное исследование" : `Запустить новое исследование ${name}`).click();
     const list = (await (await instruments).json()).instruments;
     assert.ok(list.some((item) => item.id === instrumentId && item.symbol === symbol && item.exchange === "bybit" && item.category === "linear"));
     await expect(button("Начать исследование")).toBeEnabled();
@@ -427,7 +430,7 @@ async function runSide(page, origin, algorithm, side, posts, other) {
   for (const label of ["Кластеризация", "Разрыв кластера, мин", "Гейт цены, %"]) await input(`Подбирать: ${label}`).uncheck();
   await input("Значения: Time-shift, мин").fill("0, 1");
   await input("Бюджет trials").fill("2");
-  const saved = page.waitForResponse((response) => response.url().endsWith(`/v1/optimization-drafts/${id}`)
+  const saved = page.waitForResponse((response) => response.url().endsWith(`/v1/optimization-drafts/${id}${geometry ? "?algorithmVersion=2" : ""}`)
     && response.request().method() === "PUT" && response.request().postDataJSON().value.shared.scope.maxTrials === "2");
   await input("Бюджет trials").blur();
   const draft = await saved;
@@ -452,6 +455,25 @@ async function runSide(page, origin, algorithm, side, posts, other) {
   assert.deepEqual(queued.spec.algorithmParams, { ...algorithm.params, ...values, timeframes: frames });
   assert.deepEqual(queued.spec.analyticsSearch.timeShiftMinutes, [0, 1]);
   const score = dialog.getByRole("heading", { name: /^Лучший score:/ });
+  if (geometry) {
+    await expect(dialog).toHaveCount(0);
+    const path = `/v1/optimization-studies/${queued.id}`;
+    await expect.poll(() => page.evaluate(async url => (await (await fetch(url)).json()).status, path), { timeout: 20000 }).toBe("completed");
+    await page.reload();
+    await select();
+    const [detail] = await Promise.all([page.waitForResponse(origin + path), button(`Результат исследования ${queued.id}`).click()]);
+    const study = await detail.json();
+    assert.equal(study.id, queued.id);
+    assert.deepEqual(study.spec, queued.spec);
+    assert.equal(study.spec.algorithmVersion, "2");
+    assert.equal(study.result.progress.evaluatedCandidates, 2);
+    await expect(dialog.getByRole("region", { name: "Статус исследования" })).toContainText(`${id} · версия 2 · ${direction.toUpperCase()}`);
+    await expect(dialog.getByText("Завершено", { exact: true })).toBeVisible();
+    await expect(score).toBeVisible();
+    await button("Закрыть").click();
+    await expect(permission).not.toBeChecked();
+    return;
+  }
   await expect(score).toBeVisible({ timeout: 20000 });
   const winner = await score.innerText();
   await button("Закрыть").click();

@@ -2912,13 +2912,19 @@ mod evaluation_tests {
     #[tokio::test]
     #[ignore = "requires fresh triangle_runtime_test on native-http-admission Unix socket"]
     async fn triangle_runtime_pg_http_auto_runtime() {
-        run_triangle_http(false).await;
+        run_triangle_http(false, false).await;
     }
 
     #[tokio::test]
     #[ignore = "requires fresh triangle_browser_test on native-http-admission Unix socket and Chromium"]
     async fn triangle_browser_pg_http_manual() {
-        run_triangle_http(true).await;
+        run_triangle_http(true, false).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires fresh triangle_geometry_browser_test on native-http-admission Unix socket and Chromium"]
+    async fn triangle_geometry_browser_pg_http_manual() {
+        run_triangle_http(true, true).await;
     }
 
     #[tokio::test]
@@ -3013,13 +3019,13 @@ mod evaluation_tests {
         if let Err(panic) = outcome { std::panic::resume_unwind(panic); }
     }
 
-    async fn run_triangle_http(browser: bool) {
+    async fn run_triangle_http(browser: bool, geometry: bool) {
         use crate::optimization::{OptimizationState, native_http_admission_tests::isolated_pool, optimization_router, start_optimization_runtime};
         use futures::FutureExt;
         use serde_json::Value;
         use std::{sync::Arc, time::Duration};
         use tokio::time::timeout;
-        let pool=isolated_pool(if browser { "triangle_browser_test" } else { "triangle_runtime_test" }).await;
+        let pool=isolated_pool(if geometry { "triangle_geometry_browser_test" } else if browser { "triangle_browser_test" } else { "triangle_runtime_test" }).await;
         let config=crate::config::OptimizationConfig{batch_size:2,max_snapshot_bytes:8<<20,..Default::default()};
         let (market_url,market)=mock_market(None, browser, None).await;
         let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -3056,7 +3062,7 @@ mod evaluation_tests {
             let ids = if browser {
                 let mut child = tokio::process::Command::new("node")
                     .current_dir(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../apps/web"))
-                    .args(["test/triangle-browser.mjs", &base])
+                    .args(["test/triangle-browser.mjs", &base, if geometry { "geometry" } else { "manual" }])
                     .env_remove("TEST_DATABASE_URL")
                     .kill_on_drop(true).spawn().expect("spawn triangle-browser.mjs");
                 let status = match timeout(Duration::from_secs(110), child.wait()).await {
@@ -3081,6 +3087,7 @@ mod evaluation_tests {
                     let index=studies.iter().position(|study|study.spec["algorithmId"]==algorithm)
                         .expect("directional browser study");
                     let study=studies.remove(index);
+                    assert_eq!(study.spec["algorithmVersion"], if geometry { "2" } else { "1" });
                     assert_eq!(study.status,"completed","{algorithm}: {:?}",study.error);
                     assert_eq!(study.spec["algorithmId"],algorithm);
                     assert_eq!(study.spec["direction"],side);
