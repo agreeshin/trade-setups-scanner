@@ -382,6 +382,10 @@ pub struct TriangleEngine(Run, Option<Vec<Option<Tracking>>>);
 mod minute_stream;
 pub use minute_stream::{GeometryPivots, TriangleGeometry, TriangleMinute, TriangleStream};
 
+#[path = "triangle_selection.rs"]
+mod selection;
+pub use selection::GeometrySelection;
+
 #[cfg(test)]
 #[path = "triangle_tests.rs"]
 mod tests;
