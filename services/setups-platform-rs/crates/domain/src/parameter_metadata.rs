@@ -3,7 +3,7 @@ use crate::{
     AlgorithmParams, SPIKE_ALGORITHM_ID, SPIKE_ALGORITHM_VERSION, SPIKE_DROP_ALGORITHM_ID,
     SPIKE_DROP_ALGORITHM_VERSION, RecommendationDirection,
     resistance::{RESISTANCE_SHORT_ALGORITHM_ID, RESISTANCE_SHORT_ALGORITHM_VERSION},
-    triangles::{DirectionalTrianglesParams, TRIANGLES_IDENTITY, TrianglesParams, triangles_fields},
+    triangles::{DirectionalTrianglesParams, GeometryTrianglesParams, TRIANGLES_IDENTITY, TrianglesParams, triangles_fields},
 };
 use serde_json::{Value, json};
 
@@ -54,8 +54,13 @@ pub struct DirectionalWarmupRegistration {
 }
 
 const DIRECTIONAL_DESCRIPTIONS: [AlgorithmDescription; 2] = [
-    directional::<true>(),
-    directional::<false>(),
+    directional::<true, DirectionalTrianglesParams<true>>(DirectionalTrianglesParams::<true>::IDENTITY, DirectionalTrianglesParams::<true>::fields),
+    directional::<false, DirectionalTrianglesParams<false>>(DirectionalTrianglesParams::<false>::IDENTITY, DirectionalTrianglesParams::<false>::fields),
+];
+
+const GEOMETRY_DESCRIPTIONS: [AlgorithmDescription; 2] = [
+    directional::<true, GeometryTrianglesParams<true>>(GeometryTrianglesParams::<true>::IDENTITY, GeometryTrianglesParams::<true>::fields),
+    directional::<false, GeometryTrianglesParams<false>>(GeometryTrianglesParams::<false>::IDENTITY, GeometryTrianglesParams::<false>::fields),
 ];
 
 pub const DIRECTIONAL_ALGORITHMS: [AlgorithmIdentity; 2] = {
@@ -81,7 +86,10 @@ pub fn directional_warmup_registration(
     id: &str,
     version: &str,
 ) -> Option<DirectionalWarmupRegistration> {
-    let description = algorithm_description(id, version)?;
+    // A readable schema alone does not grant live warmup capability.
+    let description = DIRECTIONAL_DESCRIPTIONS.into_iter().find(|schema| {
+        (schema.identity.algorithm_id, schema.identity.version) == (id, version)
+    })?;
     let (_, direction) = description.directional_metadata()?;
     Some(DirectionalWarmupRegistration {
         identity: description.identity,
@@ -205,21 +213,23 @@ impl AlgorithmDescription {
     }
 }
 
-const fn directional<const B: bool>() -> AlgorithmDescription {
+const fn directional<const B: bool, T: Default + serde::Serialize + serde::de::DeserializeOwned>(
+    identity: AlgorithmIdentity, fields: fn() -> Value,
+) -> AlgorithmDescription {
     AlgorithmDescription {
-        identity: DirectionalTrianglesParams::<B>::IDENTITY,
-        fields: DirectionalTrianglesParams::<B>::fields,
+        identity,
+        fields,
         parameters: ParameterSchema::Directional {
             name: setups_indicators::DirectionalTriangles::<B>::NAME,
             direction: if B { RecommendationDirection::Long } else { RecommendationDirection::Short },
-            defaults: || json!(DirectionalTrianglesParams::<B>::default()),
-            decode: |v| serde_json::to_value(serde_json::from_value::<DirectionalTrianglesParams<B>>(v)?),
+            defaults: || json!(T::default()),
+            decode: |v| serde_json::to_value(serde_json::from_value::<T>(v)?),
         },
     }
 }
 
 pub fn algorithm_description(id: &str, version: &str) -> Option<AlgorithmDescription> {
-    for schema in DIRECTIONAL_DESCRIPTIONS {
+    for schema in DIRECTIONAL_DESCRIPTIONS.into_iter().chain(GEOMETRY_DESCRIPTIONS) {
         if (id, version) == (schema.identity.algorithm_id, schema.identity.version) {
             return Some(schema);
         }
@@ -287,7 +297,7 @@ mod tests {
             let identity = DirectionalTrianglesParams::<B>::IDENTITY;
             let id = identity.algorithm_id;
             assert!(algorithm_registration(id).is_none());
-            assert!(algorithm_description(id, "2").is_none());
+            assert!(algorithm_description(id, "3").is_none());
             let schema = algorithm_description(id, "1").unwrap();
             assert_eq!(schema.identity, identity);
             let defaults = schema.defaults();
@@ -327,6 +337,30 @@ mod tests {
             common
         }
         assert_eq!(check::<true>("bullish", "bearish"), check::<false>("bearish", "bullish"));
+    }
+
+    #[test]
+    fn geometry_description_is_readable_without_live_admission() {
+        fn check<const B: bool>(direction: RecommendationDirection) {
+            let identity = GeometryTrianglesParams::<B>::IDENTITY;
+            let id = identity.algorithm_id;
+            let schema = algorithm_description(id, "2").unwrap();
+            let legacy = algorithm_description(id, "1").unwrap();
+            assert_eq!(schema.identity, identity);
+            assert_eq!(schema.directional_metadata(), Some((setups_indicators::DirectionalTriangles::<B>::NAME, direction)));
+            assert_eq!((schema.fields)(), GeometryTrianglesParams::<B>::fields());
+            let defaults = schema.defaults();
+            assert_eq!(defaults, json!(GeometryTrianglesParams::<B>::default()));
+            assert_eq!(schema.decode(defaults.clone()).unwrap(), defaults);
+            assert!(schema.decode(legacy.defaults()).is_err());
+            assert!(legacy.decode(defaults).is_err());
+            assert!(directional_warmup_registration(id, "2").is_none());
+            assert_eq!(crate::triangles::manual_triangle_identity(id), Some(legacy.identity));
+            assert_eq!(actual_algorithms().filter(|a| a.algorithm_id == id).collect::<Vec<_>>(), [legacy.identity]);
+        }
+        check::<true>(RecommendationDirection::Long);
+        check::<false>(RecommendationDirection::Short);
+        assert!(algorithm_description(TRIANGLES_IDENTITY.algorithm_id, "2").is_none());
     }
 
     #[test]
