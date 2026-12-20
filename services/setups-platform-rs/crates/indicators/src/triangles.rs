@@ -380,7 +380,7 @@ pub struct TriangleEngine(Run, Option<Vec<Option<Tracking>>>);
 
 #[path = "triangle_stream.rs"]
 mod minute_stream;
-pub use minute_stream::{TriangleMinute, TriangleStream};
+pub use minute_stream::{GeometryPivots, TriangleMinute, TriangleStream};
 
 #[cfg(test)]
 #[path = "triangle_tests.rs"]
