@@ -41,8 +41,8 @@ function mockApi(options: { offline?: boolean; legacy?: boolean; native?: boolea
       { id: "price_volume_spike", name: "Алгоритм", version: "current-v1" },
       { id: "price_drop_volume_spike", name: "Падение цены", version: "1" },
       resistanceAlgorithm,
-      { id: "triangles_bullish", name: "Бычьи треугольники", version: "1", manualOnly: true, enabled: false },
-      { id: "triangles_bearish", name: "Медвежьи треугольники", version: "1", manualOnly: true, enabled: false },
+      ...["bullish", "bearish"].map(side => ({ id: `triangles_${side}`, name: side === "bullish" ? "Бычьи треугольники" : "Медвежьи треугольники", version: "1", manualOnly: true, enabled: false,
+        geometryDraft: { version: "2", params: { minQuality: 0, useWicks: true }, fields: [{ key: "minQuality", type: "integer", label: "Качество", min: 0, max: 100 }] } })),
     ] }));
     if (path === "/v1/instruments") return Promise.resolve(new Response(JSON.stringify({ instruments: [{ ...identity, id: 1, status: "active" }] }), { status: options.offline ? 503 : 200 }));
     if (path === "/v1/settings/ui") return Promise.resolve(new Response(JSON.stringify({ value: { replay: { symbols: "BTCUSDT", algorithmId: "price_volume_spike", from: "2026-11-01T12:00", to: "2026-11-01T13:00", ...(options.legacy ? {} : { instruments: [identity] }) } } })));
@@ -95,6 +95,32 @@ it.each(["bullish", "bearish"])("confirms only the exact allowed triangles_%s re
   await screen.findByText(/Запрос запуска принят/);
   expect(writes).toEqual([preflight, preflight, { path: "/v1/replay-runs", body: request }]);
 });
+it.each(["triangles_bullish", "triangles_bearish"])("launches %s v2 only from its current preview", async algorithmId => {
+  const input = { algorithmId, algorithmVersion: "2", instruments: [identity], params: { minQuality: 67, useWicks: true },
+    ...replayRange("2026-11-01T12:00", "2026-11-01T13:00") };
+  const request = { ...input, async: true };
+  const { writes } = mockApi({ check: async () => Response.json({ ...preview, algorithmVersion: "2", request }) });
+  await openForm();
+  await userEvent.selectOptions(screen.getByLabelText("Алгоритм"), algorithmId);
+  const version = screen.getByLabelText("Версия треугольников");
+  expect(version).toHaveValue("1");
+  await userEvent.selectOptions(version, "2");
+  await userEvent.click(screen.getByText("Параметры геометрии v2 для этого запуска"));
+  fireEvent.change(screen.getByLabelText("Качество"), { target: { value: "67" } });
+  const check = screen.getByRole("button", { name: "Проверить данные" });
+  await userEvent.click(check);
+  await screen.findByText("Запустить проверенный расчёт");
+  await userEvent.selectOptions(version, "1");
+  expect(screen.queryByText("Запустить проверенный расчёт")).toBeNull();
+  await userEvent.selectOptions(version, "2");
+  await userEvent.click(screen.getByText("Параметры геометрии v2 для этого запуска"));
+  fireEvent.change(screen.getByLabelText("Качество"), { target: { value: "67" } });
+  await userEvent.click(check);
+  await userEvent.click(await screen.findByText("Запустить проверенный расчёт"));
+  const preflight = { path: "/v1/replay-preflight", body: input };
+  expect(writes).toEqual([preflight, preflight, { path: "/v1/replay-runs", body: request }]);
+});
+
 it("confirms a partial triangle replay without dropping instruments", async () => {
   const instruments = Array.from({ length: 848 }, (_, i) => ({ ...identity, symbol: `S${i}` }));
   const request = { ...preview.request, algorithmId: "triangles_bullish", instruments };

@@ -13,7 +13,8 @@ import { Select } from "../components/ui/select";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "../components/ui/table";
 import { apiFetch, fetchPlatform, type PlatformState } from "../lib/platform-api";
 import { parameterLabels } from "../lib/parameter-labels";
-import { formatParameter, type AlgorithmParams } from "../lib/algorithm-parameters";
+import { algorithmParameterDisplayLabel, formatParameter, getParameter, parameterText, parseParameter, setParameter, type AlgorithmParams } from "../lib/algorithm-parameters";
+import { ParameterInput } from "../components/algorithm-parameter-input";
 import { endOfRangeDateChange, errorText, localDateInput, localTime, localTimezoneLabel, replayRange, savePreference, utcMidnightOnDateChange, writePlatform, type Algorithm, type ReplaySetupRow } from "./platform-controls";
 import { SetupTable } from "./setup-table";
 import { InstrumentPicker, type CatalogInstrument } from "./instrument-picker";
@@ -50,7 +51,7 @@ interface RunRow {
   actualRevision?: number | null;
   actualJobId?: string | null;
 }
-interface ReplayForm { symbols: string; from: string; to: string; algorithmId: string }
+interface ReplayForm { symbols: string; from: string; to: string; algorithmId: string; geometry?: Record<string, string> | undefined }
 interface RunDetail { run: RunRow; setups: ReplaySetupRow[]; offset: number; limit: number; total: number }
 const RUN_STATUS_LABELS: Record<string, string> = { queued: "В очереди", running: "Выполняется", cancel_requested: "Отмена запрошена" };
 
@@ -209,6 +210,8 @@ export function RunsPage() {
   const [form, setForm] = useState<ReplayForm>({ symbols: "", from: "", to: "", algorithmId: "" });
   const normalizedSymbols = new Set(form.symbols.split(/[\s,;]+/).map((item) => item.trim().toUpperCase()).filter(Boolean));
   const [algorithms, setAlgorithms] = useState<PlatformState<{ algorithms: Algorithm[] }>>({ kind: "loading" });
+  const selectedAlgorithm = algorithms.kind === "ready" ? algorithms.data.algorithms.find(item => item.id === form.algorithmId) : undefined;
+  const geometry = selectedAlgorithm?.geometryDraft;
   const [catalog, setCatalog] = useState<PlatformState<{ instruments: CatalogInstrument[] }>>({ kind: "loading" });
   const [ready, setReady] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -249,6 +252,10 @@ export function RunsPage() {
       setKnownInstruments(instrumentsResult.kind === "ready" ? instruments : savedIdentities);
       setForm({ symbols: typeof saved?.symbols === "string" ? saved.symbols : (instrumentsResult.kind === "ready" ? instruments : savedIdentities).map((instrument) => instrument.symbol).join("\n"), from: typeof saved?.fromUnix === "number" ? localDateInput(saved.fromUnix) : typeof saved?.from === "string" ? saved.from : "", to: typeof saved?.toUnix === "number" ? localDateInput(saved.toUnix) : typeof saved?.to === "string" ? saved.to : "", algorithmId: typeof saved?.algorithmId === "string" ? saved.algorithmId : algorithmsResult.kind === "ready" ? algorithmsResult.data.algorithms[0]?.id ?? "" : "" });
       if (preferences.kind === "unreachable") setError(`Не удалось загрузить сохранённую форму (${preferences.detail})`);
+      if (saved?.geometry && typeof saved.geometry === "object" && !Array.isArray(saved.geometry)
+        && Object.values(saved.geometry).every(value => typeof value === "string")) {
+        setForm(current => ({ ...current, geometry: saved.geometry }));
+      }
       setReady(true);
     });
     return () => { cancelled = true; };
@@ -266,11 +273,22 @@ export function RunsPage() {
       if (!symbols.length || symbols.some((symbol) => !/^[A-Z0-9]{2,40}$/.test(symbol))) throw new Error("Укажите хотя бы один корректный символ, например BTCUSDT.");
       const instruments = symbols.map((symbol) => knownInstruments.find((instrument) => instrument.symbol === symbol));
       if (instruments.some((instrument) => !instrument)) throw new Error("Нужен каталог либо сохранённые полные идентификаторы выбранных инструментов. По одним символам offline-проверка невозможна.");
-      if (algorithms.kind !== "ready" || !algorithms.data.algorithms.some((algorithm) => algorithm.id === form.algorithmId)) throw new Error("Выберите доступный алгоритм.");
+      if (!selectedAlgorithm) throw new Error("Выберите доступный алгоритм.");
+      let params: AlgorithmParams | undefined;
+      if (form.geometry) {
+        if (!geometry) throw new Error("Геометрия v2 недоступна. Выберите алгоритм заново.");
+        params = geometry.params;
+        for (const field of geometry.fields) {
+          const value = form.geometry[field.key];
+          if (value !== undefined) params = setParameter(params, field, parseParameter(field, value));
+        }
+      }
       setChecking(true);
-      const response = await apiFetch("/v1/replay-preflight", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ algorithmId: form.algorithmId, instruments: instruments.map((item) => ({ exchange: item!.exchange, category: item!.category, symbol: item!.symbol })), ...range }), signal: controller.signal });
+      const response = await apiFetch("/v1/replay-preflight", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ algorithmId: form.algorithmId, ...(params && { algorithmVersion: "2", params }), instruments: instruments.map((item) => ({ exchange: item!.exchange, category: item!.category, symbol: item!.symbol })), ...range }), signal: controller.signal });
       if (!response.ok) throw new Error(`Проверка данных недоступна: HTTP ${response.status}`);
       const result = await response.json() as PreflightResponse;
+      if (geometry && (result.request.algorithmId !== form.algorithmId || result.request.algorithmVersion !== (form.geometry ? "2" : "1")
+        || result.algorithmVersion !== result.request.algorithmVersion)) throw new Error("Версия или направление не совпадают с проверенным запуском.");
       if (!controller.signal.aborted) setPreview(result);
     } catch (cause) { if (!controller.signal.aborted) setError(errorText(cause)); }
     finally { if (!controller.signal.aborted) setChecking(false); }
@@ -286,7 +304,7 @@ export function RunsPage() {
   }
   async function saveForm() {
     setBusy(true); setError(null); setMessage(null);
-    try { await savePreference("replay", { symbols: [...normalizedSymbols].join("\n"), instruments: knownInstruments.filter((item) => normalizedSymbols.has(item.symbol)).map(({ exchange, category, symbol }) => ({ exchange, category, symbol })), algorithmId: form.algorithmId, ...replayRange(form.from, form.to) }); setMessage("Форма сохранена в базе сигналов."); }
+    try { await savePreference("replay", { symbols: [...normalizedSymbols].join("\n"), instruments: knownInstruments.filter((item) => normalizedSymbols.has(item.symbol)).map(({ exchange, category, symbol }) => ({ exchange, category, symbol })), algorithmId: form.algorithmId, geometry: form.geometry, ...replayRange(form.from, form.to) }); setMessage("Форма сохранена в базе сигналов."); }
     catch (cause) { setError(errorText(cause)); }
     finally { setBusy(false); }
   }
@@ -355,13 +373,27 @@ export function RunsPage() {
     <form onSubmit={(event) => { void submit(event); }} className="mt-6">
       <Card className="grid gap-4">
         <Field label="Алгоритм">
-          {(control) => <Select required disabled={busy || !ready || algorithms.kind !== "ready"} value={form.algorithmId} onChange={(event) => changeForm({ ...form, algorithmId: event.target.value })} {...control}>
+          {(control) => <Select required disabled={busy || !ready || algorithms.kind !== "ready"} value={form.algorithmId} onChange={(event) => changeForm({ ...form, algorithmId: event.target.value, geometry: undefined })} {...control}>
             <option value="">Выберите алгоритм</option>
-            {algorithms.kind === "ready" && algorithms.data.algorithms.map((algorithm) => <option key={algorithm.id} value={algorithm.id}>{algorithm.name} · {algorithm.version}</option>)}
+            {algorithms.kind === "ready" && algorithms.data.algorithms.map((algorithm) => <option key={algorithm.id} value={algorithm.id}>{algorithm.geometryDraft ? algorithm.name : `${algorithm.name} · ${algorithm.version}`}</option>)}
           </Select>}
         </Field>
         {algorithms.kind === "unreachable" && <Alert variant="destructive" role="alert">Алгоритмы недоступны ({algorithms.detail})</Alert>}
-        <div className="flex flex-wrap items-center gap-2"><InfoNote>Запуск использует сохранённый снимок общих параметров.</InfoNote><Link className="font-medium text-primary underline underline-offset-2" to="/settings">Настроить алгоритмы</Link></div>
+        {geometry && <Field label="Версия треугольников">{control => <Select {...control} disabled={busy} value={form.geometry ? "2" : "1"}
+          onChange={event => changeForm({ ...form, geometry: event.target.value === "2" ? {} : undefined })}>
+          <option value="1">v1</option><option value="2">v2 · Геометрия</option>
+        </Select>}</Field>}
+        {geometry && form.geometry ? <details>
+          <summary className="cursor-pointer font-medium">Параметры геометрии v2 для этого запуска</summary>
+          <fieldset disabled={busy} className="mt-3 grid min-w-0 gap-3 sm:grid-cols-2">
+            {geometry.fields.map(field => {
+              const label = algorithmParameterDisplayLabel(field);
+              return <Field key={field.key} label={label}>{control => <ParameterInput {...control} field={field} label={label}
+                value={form.geometry?.[field.key] ?? parameterText(getParameter(geometry.params, field))}
+                onChange={value => changeForm({ ...form, geometry: { ...form.geometry, [field.key]: value } })} />}</Field>;
+            })}
+          </fieldset>
+        </details> : <div className="flex flex-wrap items-center gap-2"><InfoNote>Запуск использует сохранённый снимок общих параметров.</InfoNote><Link className="font-medium text-primary underline underline-offset-2" to="/settings">Настроить алгоритмы</Link></div>}
         {catalog.kind === "loading" && <p className="text-sm text-muted-foreground">Загрузка инструментов из БД…</p>}
         {catalog.kind === "unreachable" && <Alert variant="warning" role="status">Каталог БД недоступен ({catalog.detail}). Проверка кеша возможна только для ранее сохранённых полных идентификаторов: {knownInstruments.map((item) => `${item.exchange}/${item.category}/${item.symbol}`).join(", ") || "не сохранены"}. Выбор: {form.symbols || "пусто"}.</Alert>}
         {catalog.kind === "ready" && <InstrumentPicker catalog={catalog.data.instruments} symbols={form.symbols} onChange={(symbols) => changeForm({ ...form, symbols })} disabled={!ready || busy} limit={null} />}
