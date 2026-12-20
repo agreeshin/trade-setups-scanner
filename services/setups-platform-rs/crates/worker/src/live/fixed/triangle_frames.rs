@@ -21,7 +21,7 @@ use tokio::sync::Notify;
 const FORMAT: &str = "triangle-frame-v1";
 const STATUS_POLL: Duration = Duration::from_secs(15);
 const CATALOG_TTL: Duration = Duration::from_secs(30);
-const WINDOW: usize = 4;
+const WINDOW: usize = 8;
 const SCRATCH_BYTES: u64 = 1 << 20;
 
 fn invalid(message: impl Into<String>) -> WorkerError {
