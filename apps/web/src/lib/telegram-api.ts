@@ -1,4 +1,5 @@
 import { apiFetch } from "./platform-api";
+import { randomRequestId } from "./utils";
 
 export interface Channel {
   id: string; name: string; telegramTitle: string; maskedChatId: string;
@@ -46,11 +47,11 @@ export async function getRegistry(signal: AbortSignal): Promise<Registry> {
 
 export function saveChannel(id: string | null, name: string, chatId: string, signal: AbortSignal) {
   return request(id === null ? "channels" : `channels/${encodeURIComponent(id)}`, signal, id === null ? "POST" : "PUT",
-    { name, ...(chatId && { chatId }), requestId: crypto.randomUUID() });
+    { name, ...(chatId && { chatId }), requestId: randomRequestId() });
 }
 export function channelAction(id: string, action: "probe" | "test" | "delete", signal: AbortSignal) {
   const path = `channels/${encodeURIComponent(id)}`;
-  return action === "delete" ? request(path, signal, "DELETE") : request(`${path}/${action}`, signal, "POST", { requestId: crypto.randomUUID() });
+  return action === "delete" ? request(path, signal, "DELETE") : request(`${path}/${action}`, signal, "POST", { requestId: randomRequestId() });
 }
 export function saveRoute({ algorithmId, mode, channelIds }: Route, signal: AbortSignal) {
   return request(`routes/${encodeURIComponent(algorithmId)}`, signal, "PUT", { mode, channelIds });
