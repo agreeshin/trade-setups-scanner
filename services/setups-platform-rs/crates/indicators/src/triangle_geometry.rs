@@ -3,6 +3,7 @@ use super::*;
 /// A filtered fit at the current close, not yet registered for tracking.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TriangleGeometry {
+    pub quality: u8,
     pub touches: Vec<TriangleTouch>,
     pub kind: TriangleKind,
     pub upper_start: Fixed,
@@ -161,11 +162,17 @@ impl GeometryPivots {
         if !p.allowed(kind, Neutral) {
             return None;
         }
+        let mut quarters = 0u8;
+        let mut error = 0.;
         for t in points {
             let line = if t.side == Upper { u } else { l };
-            if (line.at(t.at - start) - t.price.units() as f64).abs() > tolerance {
+            let offset = t.at - start;
+            let deviation = (line.at(offset) - t.price.units() as f64).abs();
+            if deviation > tolerance {
                 return None;
             }
+            error += deviation / tolerance;
+            quarters |= 1 << (4 * offset / end);
         }
         let length = self.bars.len() - first;
         let mut inside = 0;
@@ -225,7 +232,30 @@ impl GeometryPivots {
         }
         let (direction, pole, pole_ratio, correction_pct) =
             impulse(&self.bars, first, p, atr, u, l, kind, true)?;
+        // Fixed saturation points keep the score independent of the admission threshold.
+        let fit = 1. - error / points.len() as f64;
+        let support = (points.len().min(6) as f64 / 6.) * f64::from(quarters.count_ones()) / 4.;
+        let oscillation = waves.count.min(4) as f64 / 4.;
+        let strength = if direction == Neutral {
+            0.
+        } else {
+            (pole_ratio / 3.).min(1.)
+        };
+        let recovery = correction_pct.map_or(0., |pct| (1. - pct / 100.).max(0.));
+        let quality = (20. * fit
+            + 15. * support
+            + 15. * oscillation
+            + 10. * compression_pct / 100.
+            + 10. * inside as f64 / length as f64
+            + 15. * strength
+            + 10. * recovery
+            + if volume_faded { 5. } else { 0. })
+        .round() as u8;
+        if quality < self.min_quality {
+            return None;
+        }
         let g = TriangleGeometry {
+            quality,
             direction,
             pole,
             pole_ratio,
@@ -261,6 +291,21 @@ mod tests {
         assert_eq!(waves.count, 1);
         waves.bar(true, true, Some(Upper));
         assert_eq!(waves.count, 3);
+    }
+
+    #[test]
+    fn quality_threshold_includes_equality_without_changing_the_fit() {
+        let mut s = sample([130, 92, 107, 76, 118, 88, 112]);
+        let best = s
+            .candidates()
+            .into_iter()
+            .max_by_key(|g| g.quality)
+            .unwrap();
+        assert!(best.quality > 0 && best.quality < 100);
+        s.min_quality = best.quality;
+        assert!(s.candidates().contains(&best));
+        s.min_quality += 1;
+        assert!(s.candidates().is_empty());
     }
 
     #[test]
