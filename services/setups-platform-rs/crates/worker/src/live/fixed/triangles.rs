@@ -383,11 +383,18 @@ impl VerifiedHistory<'_> {
         Ok((next,bytes,source,signal))
     }
 
+    #[cfg(all(test, feature = "replay-test-support"))]
     pub(crate) async fn prepare_triangle_publication<const B: bool>(market: &MarketDataClient,
         instrument: &CatalogInstrument, old: &setups_db::continuous::live::ActiveTriangleCheckpoint,
         closed_through: i64) -> Result<(i64,Vec<u8>,Identity,Vec<TriangleSetup>),WorkerError> {
+        Self::publication_page::<B>(market,instrument,old,closed_through,"1").await
+    }
+
+    pub(crate) async fn publication_page<const B: bool>(market: &MarketDataClient,
+        instrument: &CatalogInstrument, old: &setups_db::continuous::live::ActiveTriangleCheckpoint,
+        closed_through: i64, version: &str) -> Result<(i64,Vec<u8>,Identity,Vec<TriangleSetup>),WorkerError> {
         let mut signals = Vec::new();
-        let (next,bytes,source) = Self::scan_active_page::<B>(market,instrument,old,closed_through,false,"1",|setup| {
+        let (next,bytes,source) = Self::scan_active_page::<B>(market,instrument,old,closed_through,false,version,|setup| {
             if signals.len()>=setups_db::continuous::live::MAX_TRIANGLE_PAGE_RAWS {
                 return Err(super::invalid("invalid triangle page size"));
             }

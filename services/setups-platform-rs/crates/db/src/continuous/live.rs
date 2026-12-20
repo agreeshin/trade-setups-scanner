@@ -1742,6 +1742,13 @@ fn triangle_recommendation(p: &ActiveAdaptiveSlot, old: &ActiveTriangleCheckpoin
     let cell = &p.selected_cell;
     let analytics = &p.analytics;
     let close = signal.close_time_unix;
+    let mut expected = setups_detector::triangles::signal_at_close(signal.signal_mode,close,signal.close_price,&signal.figure)
+        .ok_or_else(|| DbError::Json("invalid triangle event".into()))?;
+    if origin.algorithm_version == "2" {
+        let quality = signal.quality.filter(|&q| q<=100 && p.params["minQuality"].as_u64().is_some_and(|min| u64::from(q)>=min))
+            .ok_or_else(|| DbError::Json("invalid triangle quality".into()))?;
+        expected.quality = Some(quality);
+    }
     if p.generation_id != old.generation_id || p.algorithm_id != old.algorithm_id || old.winner != p.params
         || p.params != p.result["best"]["params"] || analytics != &p.result["best"]["analytics"]
         || cell != &p.result["selectedCell"] || p.result["meanExpectancy"].as_f64() != Some(r.mean_r)
@@ -1754,7 +1761,7 @@ fn triangle_recommendation(p: &ActiveAdaptiveSlot, old: &ActiveTriangleCheckpoin
         || json!(signal.signal_mode) != p.params["signalMode"]
         || signal.open_time_unix < old.cursor || signal.open_time_unix.checked_add(60) != Some(close)
         || close % 60 != 0 || close < old.emit_from || close > next
-        || setups_detector::triangles::signal_at_close(signal.signal_mode,close,signal.close_price,&signal.figure).as_ref() != Some(signal)
+        || &expected != signal
         || cell["tpPct"].as_f64()!=Some(r.tp_pct) || cell["slPct"].as_f64()!=Some(r.sl_pct)
         || cell["rawR"].as_f64()!=Some(r.raw_r) || cell["robustScore"].as_f64()!=Some(r.robust_score)
         || !(0.0 < r.tp_pct && r.tp_pct <= 100.0 && 0.0 < r.sl_pct && r.sl_pct <= 100.0)
@@ -1825,7 +1832,8 @@ async fn publish_triangle_page_in(tx: &mut Transaction<'_,Postgres>, profile: &A
     if signals.is_empty() || signals.len()>MAX_TRIANGLE_PAGE_RAWS {
         return Err(DbError::Json("invalid triangle page size".into()));
     }
-    validate_triangle_order(&old.winner,signals)?;
+    let version = profile.spec["algorithmVersion"].as_str().ok_or_else(|| DbError::Json("missing triangle version".into()))?;
+    validate_versioned_triangle_order(&old.winner,signals,version)?;
     let gap = old.gap_minutes;
     let (_,last) = triangle_parts(&old.body,gap,old.generation_id,old.source.canonical_start,old.cursor)?;
     let mut cluster = gap.map(|g| setups_analytics::CausalCluster::new(g*60,last)).transpose()

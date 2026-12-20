@@ -1262,9 +1262,10 @@ async fn directional_scope(geometry: bool) {
     use sqlx::Connection;
     let (mut admin,name,pool)=claim_database().await;
     let mut runtime=AdaptiveLiveRuntime::new(AdaptiveRuntimeLimits::default());
-    let base=(chrono::Utc::now().timestamp()-1200).div_euclid(60)*60;
+    let history_seconds=if geometry {33*60} else {1200};
+    let base=(chrono::Utc::now().timestamp()-history_seconds).div_euclid(60)*60;
     let start=base-1004*60;
-    let latest=base+600;
+    let latest=base+if geometry {32*60} else {600};
     let (late,late_catalog)=tokio::sync::watch::channel(false);
     let catalog_state=late_catalog.clone();
     let tail_state=late_catalog.clone();
@@ -1303,9 +1304,21 @@ async fn directional_scope(geometry: bool) {
             assert!(id==42 || id==43 && connected);
             assert!(from>=start && (1..=1000).contains(&count) && from+count*60<=latest);
             assert_eq!(q["toUnix"],from+count*60);
-            let candles:Vec<_>=(0..count).map(|i|json!({"instrumentId":id,"source":"partial-scope",
-                "openTimeUnix":from+i*60,"open":"100","high":"100","low":"100","close":"100",
-                "volume":"1","quoteTurnover":"0"})).collect();
+            let candles:Vec<_>=(0..count).map(|i| {
+                let at=from+i*60;
+                let mut row=json!({"instrumentId":id,"source":"partial-scope",
+                    "openTimeUnix":at,"open":"100","high":"100","low":"100","close":"100",
+                    "volume":"1","quoteTurnover":"0"});
+                if geometry && at>=base {
+                    let n=((at-base)/60) as usize;
+                    let c=if n<16 {directional_rows::<true>()[n]} else {directional_rows::<false>()[n-16]};
+                    row["open"]=json!(c.open.unwrap().to_string());
+                    row["high"]=json!(c.high.to_string());
+                    row["low"]=json!(c.low.to_string());
+                    row["close"]=json!(c.close.to_string());
+                }
+                row
+            }).collect();
             Json(json!({"candles":candles,"nextCursorUnix":null}))
         }
     }));
@@ -1330,6 +1343,7 @@ async fn directional_scope(geometry: bool) {
                     {"exchange":"test","category":"linear","symbol":"LATE"}]});
             let mut winner=directional_winner();
             if geometry {
+                winner["timeframes"]=json!(["1m"]);
                 winner.as_object_mut().unwrap().extend(json!({"multiScale":true,"useWicks":true,
                     "minAmplitudePct":60,"minWaveTransitions":2,"minQuality":0}).as_object().unwrap().clone());
                 spec["algorithmParams"]=winner.clone();
@@ -1350,6 +1364,8 @@ async fn directional_scope(geometry: bool) {
         let stopped=AtomicBool::new(false);
         let profiles=async ||continuous::active_adaptive_slots(&pool,owner).await.unwrap();
         if geometry {
+            // Both mirrored events must still be eligible for the outbox rollback test.
+            setups_db::settings_set(&pool,"notifications",&json!({"maxAgeSeconds":3600})).await.unwrap();
             let item=setups_mdclient::CatalogInstrument {id:42,exchange:"test".into(),category:"linear".into(),symbol:"READY".into(),status:"active".into()};
             let candidates=live::pending_adaptive_slots(&pool,owner).await.unwrap();
             assert_eq!(candidates.len(),2);
@@ -1370,6 +1386,7 @@ async fn directional_scope(geometry: bool) {
             }
             let active=profiles().await;
             assert_eq!(active.len(),2);
+            assert_eq!(sqlx::query_scalar::<_,i64>("select count(*) from live_setups").fetch_one(&pool).await.unwrap(),0);
             for p in active {
                 assert_eq!(p.spec["algorithmVersion"],"2");
                 let mut tx=pool.begin().await.unwrap();
@@ -1381,13 +1398,48 @@ async fn directional_scope(geometry: bool) {
                     crate::live::VerifiedHistory::verify_pending_triangle::<B>(market,item,head,"2").await.unwrap();
                     assert!(crate::live::VerifiedHistory::verify_pending_triangle::<B>(market,item,head,"1").await.is_err());
                 }
-                match p.direction.as_str() {
-                    "long"=>verify::<true>(&market,&item,&head).await,
-                    "short"=>verify::<false>(&market,&item,&head).await,
+                use crate::live::VerifiedHistory;
+                let (at,bytes,source,signals)=match p.direction.as_str() {
+                    "long"=>{
+                        verify::<true>(&market,&item,&head).await;
+                        VerifiedHistory::publication_page::<true>(&market,&item,&head,latest,"2").await.unwrap()
+                    },
+                    "short"=>{
+                        verify::<false>(&market,&item,&head).await;
+                        VerifiedHistory::publication_page::<false>(&market,&item,&head,latest,"2").await.unwrap()
+                    },
                     _=>panic!("unexpected direction"),
+                };
+                assert_eq!(at,latest);
+                assert!(!signals.is_empty(),"{}",p.direction);
+                let mut bad=signals.clone();
+                bad[0].quality=None;
+                assert!(live::publish_triangle_page(&pool,&p,&head,&source,at,&bytes,&bad).await.is_err());
+                let publish=async ||live::publish_triangle_page(&pool,&p,&head,&source,at,&bytes,&signals).await;
+                sqlx::query("alter table adaptive_notification_outbox add constraint reject_test_page check(false) not valid").execute(&pool).await.unwrap();
+                let error=publish().await.unwrap_err();
+                assert!(error.to_string().contains("reject_test_page"),"{error:?}");
+                sqlx::query("alter table adaptive_notification_outbox drop constraint reject_test_page").execute(&pool).await.unwrap();
+                let read=async || {
+                    let mut tx=pool.begin().await.unwrap();
+                    let saved=live::read_active_triangle(&mut tx,&p,42).await.unwrap().unwrap();
+                    tx.commit().await.unwrap();
+                    saved
+                };
+                assert_eq!(read().await,head);
+                assert_eq!(sqlx::query_scalar::<_,i64>("select count(*) from live_setups where adaptive_generation_id=$1").bind(p.generation_id).fetch_one(&pool).await.unwrap(),0);
+                let cohort=[std::sync::Arc::new(p.clone())];
+                for _ in 0..2 {
+                    runtime.advance_directional(&pool,&market,std::slice::from_ref(&item),&cohort,latest,&stopped).await;
                 }
+                let saved=read().await;
+                assert_eq!((saved.cursor,&saved.body),(at,&bytes));
+                assert!(!publish().await.unwrap());
+                let rows:Vec<(String,Value,Value)>=sqlx::query_as("select l.algorithm_version,l.details,o.payload->'raw'
+                    from live_setups l join adaptive_notification_outbox o on o.setup_id=l.id where l.adaptive_generation_id=$1 order by l.id")
+                    .bind(p.generation_id).fetch_all(&pool).await.unwrap();
+                assert_eq!(rows,[("2".into(),json!(signals[0]),json!(signals[0]))]);
             }
-            assert_eq!(sqlx::query_scalar::<_,i64>("select count(*) from live_setups").fetch_one(&pool).await.unwrap(),0);
             return;
         }
         for _ in 0..24 {

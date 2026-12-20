@@ -128,7 +128,8 @@ async fn join<const B:bool>(pool:&PgPool,client:&MarketDataClient,item:&CatalogI
     };
     let Some(old)=old else {return Ok(())};
     if stopped.load(Ordering::SeqCst) || old.catch_up_through.is_some_and(|end|end>target) {return Ok(());}
-    let page=VerifiedHistory::catch_up_triangle::<B>(client,item,&old,target).await?;
+    let version=p.spec["algorithmVersion"].as_str().ok_or_else(||invalid("missing triangle version"))?;
+    let page=VerifiedHistory::warm_triangle::<B>(client,item,&old,target,version).await?;
     if !stopped.load(Ordering::SeqCst) {live::join_triangle_page(pool,p,&old,target,&page).await?;}
     Ok(())
 }
@@ -166,9 +167,10 @@ impl AdaptiveLiveRuntime {
             let Some(old)=incumbent(pool,p,item.id).await? else {return Ok::<_,WorkerError>(())};
             if old.cursor>=target {return Ok(());}
             let end=target.min(old.cursor.saturating_add(1000*60));
+            let version=p.spec["algorithmVersion"].as_str().ok_or_else(||invalid("missing triangle version"))?;
             let (at,body,source,signals)=match p.direction.as_str() {
-                "long"=>VerifiedHistory::prepare_triangle_publication::<true>(client,item,&old,end).await?,
-                "short"=>VerifiedHistory::prepare_triangle_publication::<false>(client,item,&old,end).await?,
+                "long"=>VerifiedHistory::publication_page::<true>(client,item,&old,end,version).await?,
+                "short"=>VerifiedHistory::publication_page::<false>(client,item,&old,end,version).await?,
                 _=>return Err(invalid("invalid registered warmup direction")),
             };
             if stopped.load(Ordering::SeqCst) {return Ok(());}
