@@ -1276,7 +1276,18 @@ async fn directional_geometry_latency_pg() {
 }
 
 #[cfg(feature = "replay-test-support")]
-enum DirectionalScope { Legacy, Geometry, Upgrade, Tick, Latency }
+#[path = "../native/pending/strong_tests/search_probe.rs"]
+mod search_probe;
+
+#[cfg(feature = "replay-test-support")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires isolated TEST_DATABASE_URL ending _test with CREATEDB"]
+async fn directional_geometry_shared_search_pg() {
+    directional_scope(DirectionalScope::SharedSearch).await;
+}
+
+#[cfg(feature = "replay-test-support")]
+enum DirectionalScope { Legacy, Geometry, Upgrade, Tick, Latency, SharedSearch }
 
 #[cfg(feature = "replay-test-support")]
 async fn directional_scope(scope: DirectionalScope) {
@@ -1397,14 +1408,16 @@ async fn directional_scope(scope: DirectionalScope) {
         runtime.state.limits.warmup_pages_per_turn=1;
         let stopped=AtomicBool::new(false);
         let profiles=async ||continuous::active_adaptive_slots(&pool,owner).await.unwrap();
-        if matches!(scope, DirectionalScope::Tick | DirectionalScope::Latency) {
+        let shared=matches!(scope, DirectionalScope::SharedSearch);
+        if shared {runtime.try_extra=Some(|n,bytes| setups_api::resources::ComputeBudget::process().try_live_extra(n,bytes));}
+        if shared || matches!(scope, DirectionalScope::Tick | DirectionalScope::Latency) {
             for _ in 0..24 {
                 Box::pin(runtime.tick_at(&pool,&market,&stopped,base)).await.unwrap();
                 if profiles().await.len()==2 {break;}
             }
             let active=profiles().await;
             assert_eq!(active.len(),2);
-            if matches!(scope, DirectionalScope::Latency) {
+            if shared || matches!(scope, DirectionalScope::Latency) {
                 use setups_api::controls::{ControlsState,controls_router};
                 let key="local-latency-fixture";
                 let api=controls_router(std::sync::Arc::new(ControlsState {
@@ -1427,6 +1440,8 @@ async fn directional_scope(scope: DirectionalScope) {
                 };
                 let measure=async {
                     let mut samples=[Vec::new(),Vec::new(),Vec::new()];
+                    let search=if shared {Some(search_probe::start().await)} else {None};
+                    let started=Instant::now();
                     for target in (base+60..=latest).step_by(60) {
                         let advance=async {
                             let start=Instant::now();
@@ -1446,6 +1461,13 @@ async fn directional_scope(scope: DirectionalScope) {
                         };
                         let (tick,http,(db,_))=tokio::join!(advance,probe(),read());
                         for (series,value) in samples.iter_mut().zip([tick,http,db]) {series.push(value);}
+                    }
+                    let finished=Instant::now();
+                    if let Some(search)=search {
+                        let checkpoints=search.await.unwrap();
+                        let overlap=checkpoints.iter().filter(|(_,at)| (started..=finished).contains(at)).count();
+                        assert!(overlap>0,"no search progress during live processing");
+                        eprintln!("search checkpoints during live: {overlap}/{}",checkpoints.len());
                     }
                     for p in &active {
                         let count:i64=sqlx::query_scalar("select count(*) from live_setups where adaptive_generation_id=$1")
