@@ -1,4 +1,4 @@
-use super::{DirectionalTrianglesParams, SignalMode, TrianglesParams};
+use super::{DirectionalTrianglesParams, GeometryTrianglesParams, SignalMode, TrianglesParams};
 use serde::{
     Deserialize, Deserializer, Serialize,
     de::{self, MapAccess, SeqAccess, Visitor},
@@ -136,22 +136,48 @@ const FIELDS: &[(&str, &str, &str, Kind)] = &[
     ("volumeMultiplier", "Множитель объёма", "×", Decimal(10000)),
 ];
 
+const GEOMETRY_FIELDS: &[(&str, &str, &str, Kind)] = &[
+    ("multiScale", "Поиск на нескольких масштабах", "", Flag),
+    ("useWicks", "Учитывать тени свечей", "", Flag),
+    ("minAmplitudePct", "Минимальная амплитуда", "%", Integer(1, 100)),
+    ("minWaveTransitions", "Минимум переходов между границами", "", Integer(0, 511)),
+    ("minQuality", "Минимальное качество", "баллов", Integer(0, 100)),
+];
+
 pub fn triangles_fields() -> Value {
     fields(json!(TrianglesParams::default()))
 }
 
+impl<const B: bool> GeometryTrianglesParams<B> {
+    pub fn fields() -> Value {
+        directional_fields(json!(Self::default()))
+    }
+
+    /// Only v2 admits geometry axes. Legacy parsing must reject them before search.
+    pub fn search_domains(axes: BTreeMap<String, Vec<Value>>) -> Result<TriangleSearchDomains, &'static str> {
+        let defaults = json!(Self::default());
+        if axes.keys().any(|key| defaults.get(key).is_none()) {
+            return Err("unknown_triangle_coordinate");
+        }
+        TriangleSearchDomains::normalize_axes(axes, GEOMETRY_FIELDS)
+    }
+}
+
+fn directional_fields(defaults: Value) -> Value {
+    let mut result = fields(defaults);
+    result.as_array_mut().unwrap().sort_by_key(|field| match field["key"].as_str() {
+        Some("signalMode" | "timeframes") => 0,
+        Some(key) if key.ends_with("Ascending") => 1,
+        Some(key) if key.ends_with("Symmetrical") => 2,
+        Some(key) if key.ends_with("Descending") => 3,
+        _ => 4,
+    });
+    result
+}
+
 impl<const B: bool> DirectionalTrianglesParams<B> {
     pub fn fields() -> Value {
-        let mut result = fields(json!(Self::default()));
-        // Keep the legacy descriptor order unchanged.
-        result.as_array_mut().unwrap().sort_by_key(|field| match field["key"].as_str() {
-            Some("signalMode" | "timeframes") => 0,
-            Some(key) if key.ends_with("Ascending") => 1,
-            Some(key) if key.ends_with("Symmetrical") => 2,
-            Some(key) if key.ends_with("Descending") => 3,
-            _ => 4,
-        });
-        result
+        directional_fields(json!(Self::default()))
     }
 
     pub fn validate_domains(domains: &TriangleSearchDomains) -> Result<(), &'static str> {
@@ -164,7 +190,7 @@ impl<const B: bool> DirectionalTrianglesParams<B> {
 }
 
 fn fields(defaults: Value) -> Value {
-    Value::Array(FIELDS.iter().filter(|f| defaults.get(f.0).is_some()).map(|&(key,label,unit,kind)| {
+    Value::Array(FIELDS.iter().chain(GEOMETRY_FIELDS).filter(|f| defaults.get(f.0).is_some()).map(|&(key,label,unit,kind)| {
         let mut field = match kind {
             Mode => json!({"type":"enum","wireType":"string","options":[SignalMode::Recognition,SignalMode::Breakout,SignalMode::Retest],
                 "optionLabels":["Распознавание","Подтверждённый пробой","Ретест"]}),
@@ -190,9 +216,10 @@ fn fields(defaults: Value) -> Value {
     }).collect())
 }
 
-fn kind(key: &str) -> Result<Kind, &'static str> {
+fn kind(key: &str, extra: &[(&str, &str, &str, Kind)]) -> Result<Kind, &'static str> {
     FIELDS
         .iter()
+        .chain(extra)
         .find(|f| f.0 == key)
         .map(|f| f.3)
         .ok_or("unknown_triangle_coordinate")
@@ -235,9 +262,13 @@ fn normalize(kind: Kind, value: Value) -> Result<Value, &'static str> {
 pub struct TriangleSearchDomains(BTreeMap<String, Vec<Value>>);
 
 impl TriangleSearchDomains {
-    pub fn new(mut axes: BTreeMap<String, Vec<Value>>) -> Result<Self, &'static str> {
+    pub fn new(axes: BTreeMap<String, Vec<Value>>) -> Result<Self, &'static str> {
+        Self::normalize_axes(axes, &[])
+    }
+
+    fn normalize_axes(mut axes: BTreeMap<String, Vec<Value>>, extra: &[(&str, &str, &str, Kind)]) -> Result<Self, &'static str> {
         for (key, values) in &mut axes {
-            let kind = kind(key)?;
+            let kind = kind(key, extra)?;
             if !(1..=MAX_COORDINATE_CHOICES).contains(&values.len()) {
                 return Err("invalid_triangle_domain_size");
             }
@@ -338,7 +369,7 @@ impl<'de> Deserialize<'de> for TriangleSearchDomains {
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
                 let mut axes = BTreeMap::new();
                 while let Some(key) = map.next_key::<String>()? {
-                    kind(&key).map_err(de::Error::custom)?;
+                    kind(&key, &[]).map_err(de::Error::custom)?;
                     if axes.contains_key(&key) {
                         return Err(de::Error::custom("duplicate_triangle_coordinate"));
                     }
@@ -357,6 +388,52 @@ mod tests {
 
     fn domains(value: Value) -> TriangleSearchDomains {
         serde_json::from_value(value).unwrap()
+    }
+
+    #[test]
+    fn geometry_metadata_and_domains_match_each_indicator_without_expanding_v1() {
+        fn check<const B: bool>(foreign: &str) {
+            let fields = GeometryTrianglesParams::<B>::fields();
+            let fields = fields.as_array().unwrap();
+            let legacy = DirectionalTrianglesParams::<B>::fields();
+            let old = legacy.as_array().unwrap();
+            assert_eq!(&fields[..old.len()], old);
+            assert_eq!(fields.len(), old.len() + 5);
+            let mut defaults = json!(setups_indicators::GeometryTriangles::<B>::default());
+            defaults["signalMode"] = json!("recognition");
+            let parse = |v| GeometryTrianglesParams::<B>::search_domains(serde_json::from_value(v).unwrap());
+            for field in fields {
+                let key = field["key"].as_str().unwrap();
+                assert_eq!(defaults.as_object_mut().unwrap().remove(key).unwrap(), field["default"]);
+                let choices = json!({(key):field["optimization"]["values"]});
+                parse(choices.clone()).unwrap();
+                if GEOMETRY_FIELDS.iter().any(|f| f.0 == key) {
+                    assert!(serde_json::from_value::<TriangleSearchDomains>(choices).is_err());
+                    let values = if field["type"] == "boolean" {
+                        vec![json!(true), json!(false), json!(1), json!("false")]
+                    } else {
+                        let min = field["min"].as_i64().unwrap();
+                        let max = field["max"].as_i64().unwrap();
+                        vec![json!(min), json!(max), json!(min-1), json!(max+1), json!(1.5)]
+                    };
+                    for (i, value) in values.into_iter().enumerate() {
+                        let mut p = json!(GeometryTrianglesParams::<B>::default());
+                        p[key] = value.clone();
+                        assert_eq!(parse(json!({(key):[value]})).is_ok(), i < 2, "{key}");
+                        assert_eq!(serde_json::from_value::<GeometryTrianglesParams<B>>(p).is_ok(), i < 2, "{key}");
+                    }
+                }
+            }
+            assert!(defaults.as_object().unwrap().is_empty());
+            let axes = parse(json!({"minQuality":[88,0],"useWicks":[true,false],"minTransitions":[2,3],"minWaveTransitions":[1,4]})).unwrap();
+            assert_eq!(axes.combination_count(), Some(16));
+            assert_eq!(json!(axes)["minQuality"], json!([0,88]));
+            assert!(DirectionalTrianglesParams::<B>::validate_domains(&axes).is_err());
+            assert!(parse(json!({(foreign):[true]})).is_err());
+            assert!(parse(json!({"minQuality":[88,88]})).is_err());
+        }
+        check::<true>("bearishAscending");
+        check::<false>("bullishDescending");
     }
 
     #[test]
