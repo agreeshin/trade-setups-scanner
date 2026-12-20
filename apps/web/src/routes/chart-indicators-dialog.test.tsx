@@ -126,14 +126,14 @@ it("keeps legacy visible without a catalog entry and isolates directional forms 
   await user.click(ui.getByRole("button", { name: "Удалить Треугольники 1" }));
   expect(settings()).toHaveLength(2); expect(settings()[1]).toEqual(bull);
 });
-it("saves geometry settings alongside an unchanged v1 indicator", async () => {
+it.each(["Бычьи", "Медвежьи"])("saves geometry settings alongside an unchanged v1 indicator: %s", async (side) => {
   const old = createChartIndicator(parseIndicatorCatalog(chartIndicatorCatalogFixture).definitions.find(d => d.id === "triangles_bullish")!, "old");
   const { user, dialog } = await open([old], true);
-  await user.click(within(dialog).getByRole("button", { name: "Добавить Медвежьи треугольники" }));
+  await user.click(within(dialog).getByRole("button", { name: `Добавить ${side} треугольники` }));
   const score = within(dialog).getByLabelText("Минимальное качество, баллы");
   fireEvent.change(score, { target: { value: "88" } });
   await user.click(within(dialog).getByLabelText("Учитывать тени свечей"));
-  await user.click(within(dialog).getByRole("button", { name: "Применить Медвежьи треугольники 2" }));
+  await user.click(within(dialog).getByRole("button", { name: `Применить ${side} треугольники 2` }));
   const saved = parseChartWorkspace({ revision: 1, selectedInstrumentId: 7, pins: [], views: {}, indicators: settings(), rsiPanelRatio: 0.25 });
   expect(saved.indicators[0]).toEqual(old);
   expect(saved.indicators[1]!.computation).toMatchObject({ version: 2, params: { minQuality: 88, minWaveTransitions: 2, minAmplitudePct: 60, multiScale: true, useWicks: false } });
