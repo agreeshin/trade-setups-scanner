@@ -3,7 +3,7 @@
 use super::super::TIMEFRAMES;
 use super::contract::*;
 use serde::Serialize;
-use setups_indicators::DirectionalTriangles;
+use setups_indicators::{DirectionalTriangles, GeometryTriangles};
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -123,7 +123,7 @@ fn triangle_parameters(defaults: serde_json::Value) -> Vec<serde_json::Value> {
     }).collect()
 }
 
-pub fn catalog() -> Catalog {
+pub fn catalog(triangle_version: u16) -> Catalog {
     let parameter = |name, default| serde_json::json!(Parameter {
         name,
         kind: "integer",
@@ -140,7 +140,7 @@ pub fn catalog() -> Catalog {
         gaps,
     };
     let triangles = |id, name, defaults, color| Definition {
-        id, name: Some(name), version: 1,
+        id, name: Some(name), version: triangle_version,
         parameters: triangle_parameters(defaults),
         input: input("1m", "explicit_gap_then_new_warmup"),
         outputs: vec![output("triangles", "objects", "quote", "price_overlay", true)],
@@ -254,8 +254,8 @@ pub fn catalog() -> Catalog {
                 outputs: vec![output("imbalance-segments", "objects", "quote", "price_overlay", true)],
                 presentation_defaults: Presentation { color: "#ef4444", width: 1, line_style: "dashed", overbought: None, oversold: None, scale_min: None, scale_max: None, show_divergences: false, based_on_price_extrema: false, show_bollinger_bands: false, multiplier: None, bullish_color: None, bearish_color: None, bullish_opacity: None, bearish_opacity: None },
             },
-            triangles(Bull::ID, Bull::NAME, serde_json::json!(Bull::default()), "#22c55e"),
-            triangles(Bear::ID, Bear::NAME, serde_json::json!(Bear::default()), "#ef4444"),
+            triangles(Bull::ID, Bull::NAME, if triangle_version == 2 { serde_json::json!(GeometryTriangles::<true>::default()) } else { serde_json::json!(Bull::default()) }, "#22c55e"),
+            triangles(Bear::ID, Bear::NAME, if triangle_version == 2 { serde_json::json!(GeometryTriangles::<false>::default()) } else { serde_json::json!(Bear::default()) }, "#ef4444"),
         ],
         limits: Limits {
             max_instances: 8,

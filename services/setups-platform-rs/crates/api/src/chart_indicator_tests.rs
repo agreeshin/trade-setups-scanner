@@ -246,7 +246,7 @@ fn triangle_contract_preserves_priority_and_rejects_bad_periods() {
     let tfs = json!(["1M","1w","1d","4h","2h","1h","30m","15m","10m","5m","2m","1m"]);
     let req = normalize(tfs.clone()).unwrap();
     assert_eq!(json!(req.instances[0])["params"]["timeframes"], tfs);
-    let defs = json!(catalog::catalog());
+    let defs = json!(catalog::catalog(1));
     let defs = defs["definitions"].as_array().unwrap();
     assert!(!defs.iter().any(|d| d["id"] == "triangles"));
     for (side, other, label) in [("bullish", "bearish", "Бычьи треугольники"), ("bearish", "bullish", "Медвежьи треугольники")] {
@@ -315,6 +315,66 @@ async fn triangle_joint_cache_reuses_both_streams_and_only_steps_the_tail() {
     }
     assert_eq!(get(1560).await, extended);
     assert_eq!(cache.lock().await.steps, 104);
+}
+
+#[tokio::test]
+async fn triangle_v2_catalog_and_scored_tail_are_isolated_from_v1() {
+    for (winner, price) in [(0, "140"), (1, "60")] {
+        let mut rows: Vec<_> = (0..12).map(|i| {
+            let high = if matches!(i, 2 | 6 | 10) { "120" } else { "102" };
+            let low = match i { 4 => "80", 8 => "88", _ => "98" };
+            candle_low(i * 60, low, high, "100")
+        }).collect();
+        rows.push(candle_low(720, "55", "145", price));
+        let f = fixture(rows, vec![], 0).await;
+        let (code, catalog) = http(&f.app, "GET", "/v1/chart/indicators?triangleVersion=2",
+            Value::Null, Some("test-key"), None, false).await;
+        assert_eq!(code, StatusCode::OK);
+        let mut nodes = Vec::new();
+        for id in ["triangles_bullish", "triangles_bearish"] {
+            let def = catalog["definitions"].as_array().unwrap().iter().find(|d| d["id"] == id).unwrap();
+            assert_eq!(def["version"], 2);
+            let mut params = json!({});
+            for param in def["parameters"].as_array().unwrap() {
+                params[param["name"].as_str().unwrap()] = param["default"].clone();
+            }
+            assert_eq!(params["minAmplitudePct"], 60);
+            params.as_object_mut().unwrap().extend(json!({"timeframes":["1m"],"leftBars":1,"rightBars":1,
+                "atrPeriod":2,"minWaveAtr":0.2,"breakoutAtr":0.0,"minHeightAtr":1.0,"minCompressionPct":20.0}).as_object().unwrap().clone());
+            nodes.push(json!({"definitionId":id,"instanceId":id,"version":2,"params":params}));
+        }
+        let mut old = nodes[winner].clone();
+        old["version"] = json!(1);
+        old["instanceId"] = json!("old");
+        let valid = |n| serde_json::from_value::<Request>(body("1h", 0, 3600, 780, vec![n])).unwrap().normalize().is_ok();
+        assert!(!valid(old.clone()));
+        for key in ["multiScale", "minAmplitudePct", "minWaveTransitions", "useWicks", "minQuality"] {
+            old["params"].as_object_mut().unwrap().remove(key);
+        }
+        nodes.push(old);
+        let get = async |at, instances| {
+            let (code, response) = request(&f, body("1h", 0, 3600, at, instances)).await;
+            assert_eq!(code, StatusCode::OK, "{response}");
+            response["instances"].clone()
+        };
+        let before = get(720, nodes.clone()).await;
+        assert!(before.as_array().unwrap().iter().all(|i| i["triangles"] == json!([])));
+        let after = get(780, nodes.clone()).await;
+        let figure = &after[winner]["triangles"][0];
+        assert_eq!(figure["availableAt"], 780, "{after}");
+        let score = figure["quality"].as_u64().unwrap();
+        assert!((1..100).contains(&score));
+        assert_eq!(after[1-winner]["triangles"], json!([]));
+        assert_eq!(after[2]["triangles"][0]["availableAt"], 780);
+        assert!(after[2]["triangles"][0].get("quality").is_none());
+        assert_eq!(get(780, nodes.clone()).await, after);
+        assert_eq!(f.state.indicator_triangles.lock().await.steps, 39);
+        let mut strict = nodes[winner].clone();
+        strict["params"]["minQuality"] = json!(score + 1);
+        assert_eq!(get(780, vec![strict.clone()]).await[0]["triangles"], json!([]));
+        strict["params"]["minQuality"] = json!(101);
+        assert!(!valid(strict));
+    }
 }
 
 #[tokio::test]

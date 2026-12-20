@@ -5,7 +5,7 @@ use super::{
     contract::*,
     source::{MinutePrefix, Prepared, SourceBar},
 };
-use setups_indicators::{Triangle, TriangleMinute, TriangleStream};
+use setups_indicators::{GeometryStream, TriangleMinute, TriangleStream};
 #[cfg(test)]
 use setups_indicators::TriangleParams;
 use std::{collections::BTreeMap, sync::Arc};
@@ -20,14 +20,41 @@ fn minute(row: &SourceBar) -> Result<TriangleMinute, setups_indicators::Error> {
     })
 }
 
+#[derive(Clone)]
+enum Stream {
+    Legacy(TriangleStream),
+    Bull(GeometryStream<true>),
+    Bear(GeometryStream<false>),
+}
+
+impl Stream {
+    fn step(&mut self, at: i64, row: Option<TriangleMinute>) -> Result<Vec<ChartTriangle>, setups_indicators::Error> {
+        let scored = match self {
+            Self::Legacy(s) => return Ok(s.step(at, row)?.into_iter()
+                .map(|figure| ChartTriangle { figure, quality: None }).collect()),
+            Self::Bull(s) => s.step(at, row)?,
+            Self::Bear(s) => s.step(at, row)?,
+        };
+        Ok(scored.into_iter().map(|(figure, q)| ChartTriangle { figure, quality: Some(q) }).collect())
+    }
+
+    fn readiness(&self) -> (u32, bool) {
+        match self {
+            Self::Legacy(s) => (s.observed(), s.has_gap()),
+            Self::Bull(s) => (s.observed(), s.has_gap()),
+            Self::Bear(s) => (s.observed(), s.has_gap()),
+        }
+    }
+}
+
 #[cfg_attr(test, derive(Clone))]
 pub struct History {
     manifest: Manifest,
     prefix: Arc<MinutePrefix>,
-    stream: TriangleStream,
+    stream: Stream,
     instance: Instance,
     quality: Readiness,
-    figures: Vec<(Arc<Triangle>, usize)>,
+    figures: Vec<(Arc<ChartTriangle>, usize)>,
     bytes: usize,
     #[cfg(test)]
     pub(super) processed_minutes: usize,
@@ -86,7 +113,8 @@ impl Cache {
     }
 }
 
-fn visible(t: &Triangle, scope: &Scope) -> bool {
+fn visible(item: &ChartTriangle, scope: &Scope) -> bool {
+    let t = &item.figure;
     t.available_at <= scope.as_of && t.start_at < scope.to && t.end_at > scope.from
 }
 
@@ -127,16 +155,18 @@ pub async fn calculate(
     let (mut stream, offset) =
         if let Some(h) = compatible.filter(|h| input.extends_minutes(&h.manifest, &h.prefix)) {
             for (index, (t, size)) in h.figures.iter().enumerate() {
-                figures.insert(t.id.clone(), (t.clone(), *size, index + 1));
+                figures.insert(t.figure.id.clone(), (t.clone(), *size, index + 1));
                 bytes += size;
             }
             (h.stream.clone(), h.manifest.input_count)
         } else {
             (
                 match instance {
-                    Instance::Bullish { params, .. } => params.stream(start),
-                    Instance::Bearish { params, .. } => params.stream(start),
-                    _ => TriangleStream::new(params.clone(), start),
+                    Instance::Bullish { params: DirectionalParams::V2(p), .. } => p.stream(start).map(Stream::Bull),
+                    Instance::Bearish { params: DirectionalParams::V2(p), .. } => p.stream(start).map(Stream::Bear),
+                    Instance::Bullish { params: DirectionalParams::V1(p), .. } => p.stream(start).map(Stream::Legacy),
+                    Instance::Bearish { params: DirectionalParams::V1(p), .. } => p.stream(start).map(Stream::Legacy),
+                    _ => TriangleStream::new(params.clone(), start).map(Stream::Legacy),
                 }.map_err(core_error)?,
                 0,
             )
@@ -159,7 +189,7 @@ pub async fn calculate(
                 _ => core_error(e),
             })?;
         for triangle in events {
-            if triangle.available_at > at + 60 {
+            if triangle.figure.available_at > at + 60 {
                 return Err(ChartError::source());
             }
             if !full && !visible(&triangle, scope) {
@@ -168,7 +198,7 @@ pub async fn calculate(
             let size = serde_json::to_vec(&triangle)
                 .map_err(|_| ChartError::source())?
                 .len();
-            let order = match figures.remove(&triangle.id) {
+            let order = match figures.remove(&triangle.figure.id) {
                 Some((_, old, order)) => {
                     bytes -= old;
                     order
@@ -178,7 +208,7 @@ pub async fn calculate(
                     next_order
                 }
             };
-            figures.insert(triangle.id.clone(), (Arc::new(triangle), size, order));
+            figures.insert(triangle.figure.id.clone(), (Arc::new(triangle), size, order));
             bytes += size;
             if full && (figures.len() > MAX_OUTPUT_ITEMS || bytes > MAX_RESPONSE_BYTES) {
                 // Dense histories still answer narrow viewports without caching a partial projection.
@@ -201,8 +231,8 @@ pub async fn calculate(
     #[cfg(test)]
     { state.indicator_triangles.lock().await.steps += processed_minutes; }
     let required = params.atr_period as u32;
-    let observed = stream.observed();
-    result.quality = if stream.has_gap() {
+    let (observed, gap) = stream.readiness();
+    result.quality = if gap {
         Readiness::Unavailable {
             reason: "missing_bucket",
         }

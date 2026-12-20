@@ -31,6 +31,30 @@ pub struct Scope {
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(untagged)]
+pub enum DirectionalParams<const B: bool> {
+    V2(setups_indicators::GeometryTriangles<B>),
+    V1(setups_indicators::DirectionalTriangles<B>),
+}
+
+impl<const B: bool> Default for DirectionalParams<B> {
+    fn default() -> Self { Self::V1(Default::default()) }
+}
+
+impl<const B: bool> DirectionalParams<B> {
+    pub fn params(&self) -> &setups_indicators::TriangleParams {
+        match self { Self::V1(p) => p.params(), Self::V2(p) => p.params() }
+    }
+
+    fn valid(&self, version: u16) -> bool {
+        match self {
+            Self::V1(p) => version == 1 && p.params().validate().is_ok(),
+            Self::V2(p) => version == 2 && p.validate().is_ok(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(tag = "definitionId", deny_unknown_fields)]
 pub enum Instance {
     #[serde(rename = "triangles_bullish")]
@@ -39,7 +63,7 @@ pub enum Instance {
         instance_id: String,
         version: u16,
         #[serde(default)]
-        params: setups_indicators::DirectionalTriangles<true>,
+        params: DirectionalParams<true>,
     },
     #[serde(rename = "triangles_bearish")]
     Bearish {
@@ -47,7 +71,7 @@ pub enum Instance {
         instance_id: String,
         version: u16,
         #[serde(default)]
-        params: setups_indicators::DirectionalTriangles<false>,
+        params: DirectionalParams<false>,
     },
     #[serde(rename = "triangles")]
     Triangles {
@@ -273,8 +297,8 @@ impl Request {
                         && (1..=10_080).contains(&params.max_distance)
                         && (1..=32).contains(&params.min_multiplicity)
                 }
-                Instance::Bullish { version, params, .. } => *version == 1 && params.params().validate().is_ok(),
-                Instance::Bearish { version, params, .. } => *version == 1 && params.params().validate().is_ok(),
+                Instance::Bullish { version, params, .. } => params.valid(*version),
+                Instance::Bearish { version, params, .. } => params.valid(*version),
                 Instance::Triangles { version, params, .. } => {
                     *version == 1 && params.validate().is_ok()
                         && params.timeframes.iter().all(|tf| TIMEFRAMES.contains(&tf.as_str()))
@@ -395,7 +419,15 @@ pub struct ResultInstance {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub imbalance_segments: Option<Vec<setups_indicators::ImbalanceSegment>>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub triangles: Option<Vec<setups_indicators::Triangle>>,
+    pub triangles: Option<Vec<ChartTriangle>>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ChartTriangle {
+    #[serde(flatten)]
+    pub figure: setups_indicators::Triangle,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quality: Option<u8>,
 }
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]

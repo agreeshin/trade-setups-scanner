@@ -22,14 +22,24 @@ use axum::{
 use contract::*;
 use std::{sync::Arc, time::Duration};
 
-pub(super) async fn catalog(State(state): State<Arc<ChartState>>, headers: HeaderMap) -> Response {
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct CatalogQuery {
+    triangle_version: Option<u16>,
+}
+
+pub(super) async fn catalog(State(state): State<Arc<ChartState>>, headers: HeaderMap, axum::extract::Query(query): axum::extract::Query<CatalogQuery>) -> Response {
     if let Err(response) = guard_auth(&state.auth, &headers, false) {
         return response;
     }
     let Ok(_permit) = state.requests.try_acquire() else {
         return ChartError(StatusCode::TOO_MANY_REQUESTS, "chart_busy").into_response();
     };
-    ([("cache-control", "no-store")], Json(catalog::catalog())).into_response()
+    let version = query.triangle_version.unwrap_or(1);
+    if !matches!(version, 1 | 2) {
+        return ChartError(StatusCode::BAD_REQUEST, "invalid_indicator_request").into_response();
+    }
+    ([("cache-control", "no-store")], Json(catalog::catalog(version))).into_response()
 }
 
 pub(super) async fn request(
@@ -185,7 +195,7 @@ async fn prepare(state: &ChartState, request: Request) -> Result<contract::Respo
         output_items += result.values.len()
             + result.events.len()
             + result.objects.len()
-            + result.triangles.iter().flatten().map(|t| 1 + t.touches.len() + usize::from(t.pole.is_some())).sum::<usize>()
+            + result.triangles.iter().flatten().map(|t| 1 + t.figure.touches.len() + usize::from(t.figure.pole.is_some())).sum::<usize>()
             + result.zones.as_ref().map_or(0, Vec::len)
             + result.imbalance_segments.as_ref().map_or(0, Vec::len);
         if output_items > MAX_OUTPUT_ITEMS {
