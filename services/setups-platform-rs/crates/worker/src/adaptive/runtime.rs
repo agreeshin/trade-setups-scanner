@@ -1086,11 +1086,16 @@ pub async fn adaptive_live_tick(pool:&PgPool,market_url:&str,market_key:&str,sto
 
 pub(crate) async fn adaptive_live_loop(data_pool:PgPool,control_pool:PgPool,client:MarketDataClient,stopped:Arc<AtomicBool>,notify:Arc<tokio::sync::Notify>,try_extra:crate::live::TryLiveExtra) {
     let scan_pool=control_pool;let scan_data_pool=data_pool.clone();let scan_stopped=stopped.clone();let scan_notify=notify.clone();
-    let scan=async move {
-        let mut owner=AdaptiveLiveRuntime::new(AdaptiveRuntimeLimits::default()).with_extra_workers(try_extra);
+    let owner=AdaptiveLiveRuntime::new(AdaptiveRuntimeLimits::default()).with_extra_workers(try_extra);
+    let scan=scan_loop(owner,scan_data_pool,scan_pool,client,scan_stopped,scan_notify,||chrono::Utc::now().timestamp());
+    tokio::join!(scan,delivery::run(data_pool,stopped,notify));
+}
+
+async fn scan_loop(mut owner:AdaptiveLiveRuntime,scan_data_pool:PgPool,scan_pool:PgPool,client:MarketDataClient,
+    scan_stopped:Arc<AtomicBool>,scan_notify:Arc<tokio::sync::Notify>,now:impl Fn()->i64) {
         lifecycle::emit(Level::Info,"adaptive_runtime_started",json!({"runtime_instance":owner.worker}));
         while !scan_stopped.load(Ordering::SeqCst) {
-            let tick=owner.tick_with_delay(&scan_data_pool,&scan_pool,&client,&scan_stopped,chrono::Utc::now().timestamp()).await;
+            let tick=owner.tick_with_delay(&scan_data_pool,&scan_pool,&client,&scan_stopped,now()).await;
             match tick {
                 Ok(delay)=>tokio::select! {_=scan_notify.notified()=>{},_=tokio::time::sleep(delay)=>{}},
                 Err(error)=>{
@@ -1114,8 +1119,6 @@ pub(crate) async fn adaptive_live_loop(data_pool:PgPool,control_pool:PgPool,clie
         fields["outcome"]=if release.is_ok(){"drained"}else{"release_error"}.into();
         fields["history_bytes"]=0.into();fields["profile_bytes"]=0.into();
         lifecycle::emit(if release.is_ok(){Level::Info}else{Level::Error},"adaptive_shutdown_finished",fields);
-    };
-    tokio::join!(scan,delivery::run(data_pool,stopped,notify));
 }
 
 #[cfg(test)]

@@ -1464,6 +1464,14 @@ async fn directional_scope(scope: DirectionalScope) {
                         (child,lines)
                     });
                     let search=if shared {Some(search_probe::start().await)} else {None};
+                    use std::sync::{Arc,atomic::{AtomicI64,Ordering}};
+                    let clock=AtomicI64::new(base);
+                    let stop=Arc::new(AtomicBool::new(false));
+                    let notify=Arc::new(tokio::sync::Notify::new());
+                    let mut scan=ws.then(|| {
+                        let owner=std::mem::replace(&mut runtime,AdaptiveLiveRuntime::new(AdaptiveRuntimeLimits::default()));
+                        Box::pin(super::super::scan_loop(owner,pool.clone(),pool.clone(),market.clone(),stop.clone(),notify.clone(),||clock.load(Ordering::SeqCst)))
+                    });
                     let started=Instant::now();
                     for target in (base+60..=latest).step_by(60) {
                         let receipt=bridge.as_mut().map(|(child,lines)| {
@@ -1479,8 +1487,16 @@ async fn directional_scope(scope: DirectionalScope) {
                         let dispatched=Instant::now();
                         let advance=async {
                             let start=Instant::now();
-                            for _ in 0..4 {
-                                Box::pin(runtime.tick_at(&pool,&market,&stopped,target)).await.unwrap();
+                            clock.store(target,Ordering::SeqCst);
+                            for _ in 0..if ws {500} else {4} {
+                                if let Some(task)=scan.as_mut() {
+                                    tokio::select! {
+                                        _=task.as_mut()=>panic!("scan stopped early"),
+                                        _=tokio::time::sleep(std::time::Duration::from_millis(10))=>{}
+                                    }
+                                } else {
+                                    Box::pin(runtime.tick_at(&pool,&market,&stopped,target)).await.unwrap();
+                                }
                                 let mut tx=pool.begin().await.unwrap();
                                 let mut ready=true;
                                 for p in &active {
@@ -1522,6 +1538,11 @@ async fn directional_scope(scope: DirectionalScope) {
                         for (series,value) in samples.iter_mut().zip([tick,http,db]) {series.push(value);}
                     }
                     let finished=Instant::now();
+                    if let Some(task)=scan {
+                        stop.store(true,Ordering::SeqCst);
+                        notify.notify_one();
+                        task.await;
+                    }
                     if let Some((mut child,_))=bridge {assert!(child.wait().unwrap().success());}
                     if let Some(search)=search {
                         let checkpoints=search.await.unwrap();

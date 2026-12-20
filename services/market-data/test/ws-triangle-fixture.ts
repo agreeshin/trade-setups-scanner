@@ -38,6 +38,9 @@ try {
   await setCollectionTarget(db, id, true);
   const origin = await app.listen({ host: "127.0.0.1", port: 0 });
   const subscribed = new Promise<import("ws").WebSocket>(resolve => server.once("connection", socket => socket.once("message", () => {
+    socket.on("message", data => {
+      if (Buffer.isBuffer(data) && (JSON.parse(data.toString()) as { op: string }).op === "ping") socket.send('{"op":"pong"}');
+    });
     socket.send(JSON.stringify({ op: "subscribe", req_id: "closed-1m", success: true }));
     resolve(socket);
   })));
@@ -47,6 +50,7 @@ try {
   console.log(new URL(origin).port);
   let count = 0;
   for await (const line of createInterface({ input: process.stdin })) {
+    watchdog.refresh();
     const bar = JSON.parse(line) as { start: number };
     socket.send(JSON.stringify({ topic: "kline.1.READY", ts: Date.now(), data: [{ ...bar, end: bar.start + 59999,
       interval: "1", confirm: true, volume: "1", turnover: "0" }] }));
