@@ -36,6 +36,24 @@ beforeEach(() => {
 afterEach(async () => { await collector?.stop(); vi.useRealTimers(); });
 
 describe("bounded confirmed WS microbatches", () => {
+  it("measures ACK from first receipt, not minute close or a later pending duplicate", async () => {
+    const fresh = await make(1, { batchMaxRows: 1 });
+    writer.mockImplementationOnce(async () => {
+      await new Promise(resolve => setTimeout(resolve, 120));
+      return { inserted: 1, conflicting: 0 };
+    });
+    await vi.advanceTimersByTimeAsync(3500);
+    const first = Date.now();
+    fresh.enqueue("TEST0USDT", bar());
+    await vi.advanceTimersByTimeAsync(80);
+    fresh.enqueue("TEST0USDT", bar());
+    await vi.advanceTimersByTimeAsync(40);
+    await fresh.idle();
+    expect(writer).toHaveBeenCalledTimes(1);
+    expect(fresh.diagnostics()).toMatchObject({ duplicates: 1, committed: 1, pending: 0,
+      lastReceivedAtMs: first + 80, lastAckAtMs: first + 120, maxReceivedToAckMs: 120 });
+  });
+
   it("leases a view-only symbol on the existing socket without enabling storage and releases it after expiry", async () => {
     const live = new ChartLiveHub();
     live.lease(1, "VIEWUSDT");
