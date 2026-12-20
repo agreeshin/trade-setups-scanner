@@ -190,7 +190,7 @@ async fn publish_marker<const B: bool>(
     let updated = sqlx::query(
         "update triangle_fixed_checkpoints set generation=generation+1,next_open=$7,checkpoint=$8 \
          where algorithm_id=$1 and algorithm_version=$2 and venue=$3 and instrument=$4 \
-         and generation=$5 and checkpoint=$6 and emit_from_open=$9",
+         and generation=$5 and checkpoint=$6 and emit_from_open=$9 and next_open <= $7",
     )
     .bind(id.algorithm_id)
     .bind(id.version)
@@ -336,7 +336,7 @@ async fn run_side<const B: bool>(
     let identity = DirectionalTrianglesParams::<B>::IDENTITY;
     let status_key = format!("live-directional-status:{}", identity.algorithm_id);
     let mut catalog: Option<(Instant, Vec<CatalogInstrument>)> = None;
-    let mut retry_not_ready = true;
+    let mut not_ready: std::collections::HashSet<i64> = std::collections::HashSet::new();
     loop {
         if stopped.load(Ordering::SeqCst) {
             break;
@@ -362,7 +362,7 @@ async fn run_side<const B: bool>(
                 "state": if enabled { "disabled" } else { "live_disabled" },
                 "lastScanAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
             })).await;
-            retry_not_ready = true;
+            not_ready.clear();
         } else if let Some(params) = params {
             let frames = params.indicator.warmup_frames(target).ok();
             let boundary = frames.as_ref().is_some_and(|frames| {
@@ -372,7 +372,7 @@ async fn run_side<const B: bool>(
                         .is_ok_and(|mut closes| closes.pop() == Some(target))
                 })
             });
-            if boundary || retry_not_ready {
+            if boundary || !not_ready.is_empty() {
                 if catalog
                     .as_ref()
                     .is_none_or(|(at, _)| at.elapsed() >= CATALOG_TTL)
@@ -412,12 +412,21 @@ async fn run_side<const B: bool>(
                         .cloned()
                         .collect()
                 };
+                let selected_ids: std::collections::HashSet<_> =
+                    selected.iter().map(|item| item.id).collect();
+                not_ready.retain(|id| selected_ids.contains(id));
+                let work: Vec<_> = if boundary {
+                    selected.clone()
+                } else {
+                    selected
+                        .iter()
+                        .filter(|item| not_ready.contains(&item.id))
+                        .cloned()
+                        .collect()
+                };
                 let hash = config_hash::<B>(&params).unwrap_or_default();
-                let mut ready = 0usize;
-                let mut waiting = 0usize;
                 let mut errors = 0usize;
-                let mut any_not_ready = false;
-                for batch in selected.chunks(WINDOW) {
+                for batch in work.chunks(WINDOW) {
                     if stopped.load(Ordering::SeqCst) {
                         break;
                     }
@@ -436,19 +445,24 @@ async fn run_side<const B: bool>(
                             .await
                         }
                     });
-                    for result in join_all(futures).await {
+                    let ids: Vec<_> = batch.iter().map(|instrument| instrument.id).collect();
+                    for (id, result) in ids.iter().zip(join_all(futures).await) {
                         match result {
-                            Ok((true, _)) => ready += 1,
-                            Ok((false, reason)) => {
-                                waiting += 1;
-                                any_not_ready |= reason.as_deref()
-                                    != Some("fixed triangle frame checkpoint CAS lost");
+                            Ok((true, _)) => {
+                                not_ready.remove(id);
                             }
-                            Err(_) => errors += 1,
+                            Ok((false, _)) => {
+                                not_ready.insert(*id);
+                            }
+                            Err(_) => {
+                                errors += 1;
+                                not_ready.insert(*id);
+                            }
                         }
                     }
                 }
-                retry_not_ready = any_not_ready;
+                let waiting = not_ready.len();
+                let ready = selected.len().saturating_sub(waiting);
                 let state = if errors > 0 {
                     "error"
                 } else if waiting > 0 {
